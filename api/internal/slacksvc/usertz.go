@@ -207,7 +207,7 @@ func (p *slackPoster) LookupUserTZ(ctx context.Context, slackID string) (string,
 type SlackTZStore interface {
 	GetSlackNotifyContext(ctx context.Context, userID uuid.UUID) (store.GetSlackNotifyContextRow, error)
 	SetUserSlackTZ(ctx context.Context, arg store.SetUserSlackTZParams) (int64, error)
-	RecordSlackTZAttempt(ctx context.Context, arg store.RecordSlackTZAttemptParams) (int64, error)
+	RecordSlackTZAttempt(ctx context.Context, arg store.RecordSlackTZAttemptParams) (pgtype.Timestamptz, error)
 }
 
 var _ SlackTZStore = (*store.Queries)(nil)
@@ -255,10 +255,11 @@ type tzFlight struct {
 	done chan struct{}
 	err  error
 
-	force    bool   // the leader was called with force
-	read     bool   // the leader read the link (link is what it read)
-	link     tzLink // the link the leader's fetch was fenced on
-	ctxEnded bool   // err is the leader's own context ending
+	force    bool               // the leader was called with force
+	read     bool               // the leader read the link (link is what it read)
+	link     tzLink             // the link the leader's fetch was fenced on
+	ctxEnded bool               // err is the leader's own context ending
+	stamped  pgtype.Timestamptz // the attempt stamp the leader recorded, if it recorded one
 }
 
 // RefreshUserTZ fetches the user's Slack time zone and persists the outcome. It is single-flight
@@ -266,7 +267,9 @@ type tzFlight struct {
 // instead of fetching again, and takes that result unless it does not answer the caller: the link
 // the leader read is no longer the current one (a relink, or an unlink and re-confirm, since), the
 // caller forces a fetch the leader did not, or the leader's own context ended it. The caller then
-// leads a fetch of its own (or joins the next flight and asks again).
+// leads a fetch of its own (or joins the next flight and asks again). After a leader whose deadline
+// ended it, that fetch looks past the one attempt stamp the deadline recorded (it is no verdict on
+// Slack); any other stamp, a success or a real Slack failure since, keeps its cooldown.
 //
 // It skips, with no Slack call and a nil error, when the user is not linked or the link is not
 // confirmed, when the store or the poster cannot do the fetch, and, unless force is set, when an
@@ -282,6 +285,7 @@ type tzFlight struct {
 // so a handler whose 5 s bound expired mid-call still records the attempt.
 func (n *Notifier) RefreshUserTZ(ctx context.Context, userID uuid.UUID, force bool) error {
 	key := tzFlightKey{n: n, user: userID}
+	var skip pgtype.Timestamptz // a leader's deadline stamp this caller may look past
 	for {
 		tzFlights.mu.Lock()
 		f, ok := tzFlights.m[key]
@@ -289,7 +293,7 @@ func (n *Notifier) RefreshUserTZ(ctx context.Context, userID uuid.UUID, force bo
 			f = &tzFlight{done: make(chan struct{}), force: force}
 			tzFlights.m[key] = f
 			tzFlights.mu.Unlock()
-			return n.leadTZFlight(ctx, key, f, userID, force)
+			return n.leadTZFlight(ctx, key, f, userID, force, skip)
 		}
 		tzFlights.mu.Unlock()
 		select {
@@ -303,18 +307,21 @@ func (n *Notifier) RefreshUserTZ(ctx context.Context, userID uuid.UUID, force bo
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if f.ctxEnded && errors.Is(f.err, context.DeadlineExceeded) && f.stamped.Valid {
+			skip = f.stamped
+		}
 	}
 }
 
 // leadTZFlight runs the fetch for the flight f this caller registered, then ends the flight.
-func (n *Notifier) leadTZFlight(ctx context.Context, key tzFlightKey, f *tzFlight, userID uuid.UUID, force bool) error {
+func (n *Notifier) leadTZFlight(ctx context.Context, key tzFlightKey, f *tzFlight, userID uuid.UUID, force bool, skip pgtype.Timestamptz) error {
 	defer func() {
 		tzFlights.mu.Lock()
 		delete(tzFlights.m, key)
 		tzFlights.mu.Unlock()
 		close(f.done)
 	}()
-	f.err = n.refreshUserTZ(ctx, userID, force, f)
+	f.err = n.refreshUserTZ(ctx, userID, force, skip, f)
 	f.ctxEnded = f.err != nil && ctx.Err() != nil && errors.Is(f.err, ctx.Err())
 	return f.err
 }
@@ -342,7 +349,7 @@ func (n *Notifier) flightServes(ctx context.Context, f *tzFlight, userID uuid.UU
 	return err == nil && f.link.same(tzLinkOf(row))
 }
 
-func (n *Notifier) refreshUserTZ(ctx context.Context, userID uuid.UUID, force bool, f *tzFlight) error {
+func (n *Notifier) refreshUserTZ(ctx context.Context, userID uuid.UUID, force bool, skip pgtype.Timestamptz, f *tzFlight) error {
 	st := n.tzStore()
 	looker, _ := n.poster.(userTZLooker)
 	if st == nil || looker == nil {
@@ -361,7 +368,8 @@ func (n *Notifier) refreshUserTZ(ctx context.Context, userID uuid.UUID, force bo
 		return nil
 	}
 	slackID := row.SlackResolvedID.String
-	if !force && row.SlackTzFetchedAt.Valid && row.SlackTzForID.Valid && row.SlackTzForID.String == slackID &&
+	deadlineStamp := skip.Valid && row.SlackTzFetchedAt.Valid && row.SlackTzFetchedAt.Time.Equal(skip.Time)
+	if !force && !deadlineStamp && row.SlackTzFetchedAt.Valid && row.SlackTzForID.Valid && row.SlackTzForID.String == slackID &&
 		time.Since(row.SlackTzFetchedAt.Time) < tzRefreshEvery {
 		return nil
 	}
@@ -373,9 +381,14 @@ func (n *Notifier) refreshUserTZ(ctx context.Context, userID uuid.UUID, force bo
 		if errors.Is(lerr, context.Canceled) {
 			return lerr
 		}
-		if _, err := st.RecordSlackTZAttempt(wctx, store.RecordSlackTZAttemptParams{
+		stamped, err := st.RecordSlackTZAttempt(wctx, store.RecordSlackTZAttemptParams{
 			ForID: slackID, ID: userID, ConfirmedAt: row.SlackLinkConfirmedAt,
-		}); err != nil {
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = nil // a fence miss: the link moved, nothing recorded
+		}
+		f.stamped = stamped
+		if err != nil {
 			return errors.Join(fmt.Errorf("slack time zone lookup: %w", lerr), fmt.Errorf("record slack time zone attempt: %w", err))
 		}
 		return fmt.Errorf("slack time zone lookup: %w", lerr)

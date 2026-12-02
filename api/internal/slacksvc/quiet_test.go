@@ -1557,7 +1557,7 @@ func (s *cardTZStore) SetUserSlackTZ(ctx context.Context, a store.SetUserSlackTZ
 	return s.tz.SetUserSlackTZ(ctx, a)
 }
 
-func (s *cardTZStore) RecordSlackTZAttempt(ctx context.Context, a store.RecordSlackTZAttemptParams) (int64, error) {
+func (s *cardTZStore) RecordSlackTZAttempt(ctx context.Context, a store.RecordSlackTZAttemptParams) (pgtype.Timestamptz, error) {
 	return s.tz.RecordSlackTZAttempt(ctx, a)
 }
 

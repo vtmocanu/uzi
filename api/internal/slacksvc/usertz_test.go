@@ -373,19 +373,19 @@ func (s *tzFakeStore) SetUserSlackTZ(ctx context.Context, arg store.SetUserSlack
 	return 1, nil
 }
 
-func (s *tzFakeStore) RecordSlackTZAttempt(ctx context.Context, arg store.RecordSlackTZAttemptParams) (int64, error) {
+func (s *tzFakeStore) RecordSlackTZAttempt(ctx context.Context, arg store.RecordSlackTZAttemptParams) (pgtype.Timestamptz, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.records = append(s.records, arg)
 	s.writeCtxs = append(s.writeCtxs, ctx.Err())
 	if !s.fenced(arg.ForID, arg.ConfirmedAt) {
-		return 0, nil
+		return pgtype.Timestamptz{}, pgx.ErrNoRows
 	}
 	if !s.forID.Valid || s.forID.String != arg.ForID {
 		s.tz = pgtype.Text{} // a zone fetched for another id is dropped
 	}
 	s.fetched, s.forID = tzTime(time.Now()), pgtype.Text{String: arg.ForID, Valid: true}
-	return 1, nil
+	return s.fetched, nil
 }
 
 // relink changes the link under a fetch in flight: a new confirmation instant (and optionally a
@@ -800,6 +800,70 @@ func TestRefreshUserTZWaiterRerunsWhenTheLeaderWasCancelled(t *testing.T) {
 	}
 	if sets, records := st.counts(); sets != 1 || records != 0 || st.tz.String != "Europe/Bucharest" {
 		t.Fatalf("sets %d records %d tz %+v, want only the waiter's answer stored", sets, records, st.tz)
+	}
+}
+
+// deadlineCtx is cancellable by the test and reports its end as a deadline, as a handler's bound
+// would, without the test racing a real timer.
+type deadlineCtx struct {
+	context.Context
+}
+
+func (c deadlineCtx) Err() error {
+	if c.Context.Err() != nil {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// A leader whose own deadline ended it records an attempt; that stamp must not stop a live,
+// unforced waiter from fetching the zone (it would otherwise skip as "attempted under 24 h ago"
+// and leave the owner on the UTC fallback).
+func TestRefreshUserTZWaiterFetchesPastTheLeadersDeadlineStamp(t *testing.T) {
+	st := newTZUser()
+	entered := make(chan struct{})
+	p := &tzLooker{}
+	p.fn = func(ctx context.Context, _ string) (string, error) {
+		if p.lookups.Load() == 1 {
+			close(entered)
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		return "Europe/Bucharest", nil
+	}
+	n := &Notifier{store: st, poster: p}
+	inner, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lerr, werr := tzJoinedWaiter(deadlineCtx{inner}, t, n, uuid.New(), entered, false, false, cancel)
+	if !errors.Is(lerr, context.DeadlineExceeded) {
+		t.Fatalf("leader err = %v, want its own deadline", lerr)
+	}
+	if werr != nil {
+		t.Fatalf("waiter err = %v", werr)
+	}
+	if p.lookups.Load() != 2 || st.tz.String != "Europe/Bucharest" {
+		t.Fatalf("lookups %d tz %+v, want the waiter to fetch and store the zone", p.lookups.Load(), st.tz)
+	}
+	if sets, records := st.counts(); sets != 1 || records != 1 {
+		t.Fatalf("sets %d records %d, want the leader's attempt and the waiter's answer", sets, records)
+	}
+}
+
+// The look-past applies to the leader's own deadline stamp only: a stamp written since (a success, or
+// a real Slack failure) keeps its cooldown.
+func TestRefreshUserTZLooksPastOnlyTheLeadersDeadlineStamp(t *testing.T) {
+	st := newTZUser()
+	deadline := tzTime(time.Now().Add(-time.Minute))
+	st.fetched, st.forID = deadline, pgtype.Text{String: "U1", Valid: true}
+	p := &tzLooker{fn: answerTZ("Europe/Bucharest")}
+	n := &Notifier{store: st, poster: p}
+
+	other := tzTime(deadline.Time.Add(-time.Second))
+	if err := n.refreshUserTZ(context.Background(), uuid.New(), false, other, &tzFlight{}); err != nil || p.lookups.Load() != 0 {
+		t.Fatalf("another stamp's cooldown was bypassed: err=%v lookups=%d", err, p.lookups.Load())
+	}
+	if err := n.refreshUserTZ(context.Background(), uuid.New(), false, deadline, &tzFlight{}); err != nil || p.lookups.Load() != 1 {
+		t.Fatalf("the leader's deadline stamp held the fetch: err=%v lookups=%d", err, p.lookups.Load())
 	}
 }
 

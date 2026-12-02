@@ -107,7 +107,7 @@ func (n *Notifier) handleDecisionRetry(ctx context.Context, ev schedEvent) {
 		return // decisions wait for the window to end
 	}
 	for i, r := range ev.rows {
-		if !in && retryOwesFlush(r, n.now()) {
+		if !in && retryOwesFlush(r) {
 			continue // the flush that is due attempts it first
 		}
 		res := n.attemptDecision(ctx, decisionRef{id: r.ID, user: r.UserID, run: r.RunID, key: r.ItemKey}, channel, view)
@@ -124,19 +124,21 @@ func (n *Notifier) handleDecisionRetry(ctx context.Context, ev schedEvent) {
 	}
 }
 
-// retryOwesFlush reports whether a row's flush attempt is still owed at now: its flush is due (the
-// window it was deferred in has ended) and it was not attempted since. A row whose window has not
-// ended is owed nothing: no flush selects it before then, so when the owner left the window early
-// (quiet hours turned off, the zone changed) the retry pass posts it now.
-func retryOwesFlush(r store.ClaimPendingSlackDecisionsRow, now time.Time) bool {
-	end := r.WindowEnd
-	if !end.Valid {
-		end = r.CreatedAt
-	}
-	if end.Valid && end.Time.After(now) {
+// retryOwesFlush reports whether the retry pass should leave a row to the owner's flush: a flush is
+// due and claimable now (flush_slot_end), its slot covers the row (the flush lists decisions whose
+// window ended by the slot end, a NULL window included), and that flush still owes the row its
+// attempt (flushOwes' cutoff). Otherwise no flush will attempt it soon, so the retry pass posts it:
+// the owner left the window early, a newer row's later window holds the slot open, or the slot is
+// already final.
+func retryOwesFlush(r store.ClaimPendingSlackDecisionsRow) bool {
+	if !r.FlushSlotEnd.Valid {
 		return false
 	}
-	return !r.AttemptedAt.Valid || (end.Valid && r.AttemptedAt.Time.Before(end.Time))
+	slotEnd := r.FlushSlotEnd.Time
+	if r.WindowEnd.Valid && r.WindowEnd.Time.After(slotEnd) {
+		return false
+	}
+	return !r.AttemptedAt.Valid || r.AttemptedAt.Time.Before(slotEnd)
 }
 
 // decisionRef names one pending decision row.

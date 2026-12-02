@@ -55,17 +55,19 @@ WHERE id = @id::uuid
   AND slack_resolved_id = @for_id::text
   AND slack_link_confirmed_at = @confirmed_at::timestamptz;
 
--- name: RecordSlackTZAttempt :execrows
+-- name: RecordSlackTZAttempt :one
 -- The failure path of the zone fetch (transport error, 5xx): stamps only the attempt time and the
 -- id it was for, so the next fetch waits a day, and keeps the previous zone while it was fetched
--- for the same id (a zone fetched for another id is dropped). Same fence as SetUserSlackTZ.
+-- for the same id (a zone fetched for another id is dropped). Same fence as SetUserSlackTZ; a fence
+-- miss returns no row. Returns the stamp it wrote, so a caller can recognise that exact attempt.
 UPDATE users
 SET slack_tz = CASE WHEN slack_tz_for_id IS NOT DISTINCT FROM @for_id::text THEN slack_tz END,
     slack_tz_fetched_at = now(),
     slack_tz_for_id = @for_id::text
 WHERE id = @id::uuid
   AND slack_resolved_id = @for_id::text
-  AND slack_link_confirmed_at = @confirmed_at::timestamptz;
+  AND slack_link_confirmed_at = @confirmed_at::timestamptz
+RETURNING slack_tz_fetched_at;
 
 -- name: DeferSlackItem :one
 -- Defer one item into the owner's quiet-hours summary AND hold the per-user bound, in ONE
@@ -337,8 +339,12 @@ SELECT (SELECT count(*) FROM anc)::int AS anchored,
 -- pass sorts last next pass); attempts and the failure times move only through
 -- RecordSlackDeferredFailure after a real failed post. The selection is MATERIALIZED so its LIMIT and
 -- row locks are evaluated exactly once (the ClaimSlackCardSweep pattern).
+-- flush_slot_end is the owner's quiet flush slot when a flush is due and claimable now, else NULL:
+-- the retry pass yields a decision only to a flush that will attempt it. cand, slot and flush_slot
+-- mirror ClaimSlackFlushCandidates' cand, per, eligible and claimable (candidate rules, slot
+-- rounding, claimability); keep them in step.
 WITH picked AS MATERIALIZED (
-    SELECT d.id
+    SELECT d.id, d.user_id
     FROM slack_deferred_items d
     JOIN users u ON u.id = d.user_id
                 AND u.is_active = true AND u.slack_notify = true
@@ -349,13 +355,49 @@ WITH picked AS MATERIALIZED (
     ORDER BY d.checked_at NULLS FIRST, d.created_at, d.id
     LIMIT @lim::int
     FOR UPDATE OF d SKIP LOCKED
+), cand AS (
+    SELECT d.user_id, COALESCE(d.window_end, d.created_at) AS wend
+    FROM slack_deferred_items d
+    WHERE d.user_id IN (SELECT pk.user_id FROM picked pk)
+      AND d.route = 'quiet' AND d.consumed_at IS NULL AND d.summary_claim_id IS NULL
+      AND d.class NOT IN ('decision', 'overflow')
+    UNION ALL
+    SELECT d.user_id, COALESCE(d.window_end, d.created_at)
+    FROM slack_deferred_items d
+    WHERE d.user_id IN (SELECT pk.user_id FROM picked pk)
+      AND d.class = 'decision' AND d.route = 'quiet'
+      AND d.summarized_at IS NULL AND d.decision_state <> 'stale'
+      AND (d.decision_state = 'pending'
+           OR EXISTS (
+               SELECT 1 FROM runs r
+               WHERE r.id = d.run_id
+                 AND ((r.status = 'awaiting_approval'
+                       AND d.item_key = 'gate:' || d.run_id::text || ':' || r.gate_revision::text)
+                   OR (r.status = 'awaiting_input' AND r.open_question_id IS NOT NULL
+                       AND d.item_key = 'question:' || d.run_id::text || ':' || r.open_question_id))))
+), slot AS (
+    SELECT c.user_id,
+           date_trunc('second', max(c.wend) + interval '0.999999 seconds')::timestamptz AS slot_end
+    FROM cand c
+    GROUP BY c.user_id
+    HAVING max(c.wend) <= now()
+), flush_slot AS (
+    SELECT sl.user_id, sl.slot_end
+    FROM slot sl
+    WHERE NOT EXISTS (
+        SELECT 1 FROM slack_scheduled_sends s
+        WHERE s.user_id = sl.user_id AND s.kind = 'quiet_flush'
+          AND s.slot = to_char(sl.slot_end AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+          AND NOT (s.state = 'failed_definite' AND s.attempts < 3))
 )
 UPDATE slack_deferred_items d
 SET checked_at = now()
 FROM picked p
+LEFT JOIN flush_slot fs ON fs.user_id = p.user_id
 WHERE d.id = p.id
 RETURNING d.id, d.user_id, d.run_id, d.item_key, d.kind, d.window_end, d.created_at,
-          d.attempts, d.attempted_at, d.first_failed_at, d.last_failed_at;
+          d.attempts, d.attempted_at, d.first_failed_at, d.last_failed_at,
+          fs.slot_end AS flush_slot_end;
 
 -- name: RecordSlackDeferredFailure :execrows
 -- A REAL failed delivery attempt for these rows (a post failed, or the DM could not be opened):

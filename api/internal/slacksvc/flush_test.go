@@ -353,6 +353,7 @@ func TestDecisionRetryLeavesAnOwedFlushAttemptToTheFlush(t *testing.T) {
 	row := store.ClaimPendingSlackDecisionsRow{
 		ID: e.fs.item(e.key("gate") + ":2").id, UserID: parityUser, RunID: pgtype.UUID{Bytes: e.id, Valid: true},
 		ItemKey: e.key("gate") + ":2", WindowEnd: tstzOrNull(quietWindowEnd), CreatedAt: tstzOrNull(quietInside),
+		FlushSlotEnd: tstzOrNull(quietWindowEnd),
 	}
 	e.n.handleScheduled(context.Background(), schedEvent{kind: schedRetry, owner: parityUser, rows: []store.ClaimPendingSlackDecisionsRow{row}})
 	if len(e.sp.requests("")) != 0 || e.fs.callCount("SetSlackDecisionAttempted") != 0 {
@@ -363,6 +364,77 @@ func TestDecisionRetryLeavesAnOwedFlushAttemptToTheFlush(t *testing.T) {
 	e.n.handleScheduled(context.Background(), schedEvent{kind: schedRetry, owner: parityUser, rows: []store.ClaimPendingSlackDecisionsRow{row}})
 	if len(e.sp.requests("blocks")) != 2 {
 		t.Fatalf("the retry must post the gate pair: %+v", e.sp.requests(""))
+	}
+}
+
+// The retry pass yields a decision only to a flush that will attempt it. It posts the decision now
+// when no flush is due and claimable (a newer row's later window holds the slot open, or the slot is
+// already final), or when the due slot does not cover the row.
+func TestDecisionRetryDoesNotWaitOnAFlushThatWillNotAttemptIt(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		slotEnd time.Time
+	}{
+		{"no flush is due or claimable", time.Time{}},
+		{"the due slot ends before the row's window", quietWindowEnd.Add(-time.Hour)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newQuietSched(t, true)
+			e.gate(2)
+			e.fire("awaiting_approval")
+			e.afterWindow()
+			row := store.ClaimPendingSlackDecisionsRow{
+				ID: e.fs.item(e.key("gate") + ":2").id, UserID: parityUser, RunID: pgtype.UUID{Bytes: e.id, Valid: true},
+				ItemKey: e.key("gate") + ":2", WindowEnd: tstzOrNull(quietWindowEnd), CreatedAt: tstzOrNull(quietInside),
+				FlushSlotEnd: tstzOrNull(tc.slotEnd),
+			}
+			e.n.handleScheduled(context.Background(), schedEvent{kind: schedRetry, owner: parityUser, rows: []store.ClaimPendingSlackDecisionsRow{row}})
+			if len(e.sp.requests("blocks")) != 2 {
+				t.Fatalf("the retry must post the gate pair now: %+v", e.sp.requests(""))
+			}
+		})
+	}
+}
+
+// Through the fake store's selection: with the owner's flush due and claimable the overdue gate is
+// left to it; a newer quiet row whose window ends later, or a final send for the slot, means no flush
+// will attempt it soon, so the retry pass posts it.
+func TestDecisionRetryYieldsOnlyToAFlushThatIsDueAndClaimable(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(e *schedEnv)
+		yield bool
+	}{
+		{"flush due and claimable", func(*schedEnv) {}, true},
+		{"a newer row's later window holds the slot open", func(e *schedEnv) {
+			e.fs.add(parityUser, e.id, "progress", "progress:later", "k", e.fs.now().Add(12*time.Hour))
+		}, false},
+		{"the slot is already final", func(e *schedEnv) {
+			e.fs.mu.Lock()
+			e.fs.sends = append(e.fs.sends, &fsSend{id: uuid.New(), user: parityUser, kind: kindQuietFlush,
+				slot: quietWindowEnd.UTC().Format("2006-01-02T15:04:05Z"), state: "posted", attempts: 1})
+			e.fs.mu.Unlock()
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newQuietSched(t, true)
+			e.gate(2)
+			e.fire("awaiting_approval")
+			e.afterWindow()
+			tc.setup(e)
+			rows, err := e.fs.ClaimPendingSlackDecisions(context.Background(), 10)
+			if err != nil || len(rows) != 1 || rows[0].FlushSlotEnd.Valid != tc.yield {
+				t.Fatalf("claim = %+v (%v), want a due flush slot %v", rows, err, tc.yield)
+			}
+			e.n.handleScheduled(context.Background(), schedEvent{kind: schedRetry, owner: parityUser, rows: rows})
+			want := 2
+			if tc.yield {
+				want = 0
+			}
+			if got := len(e.sp.requests("blocks")); got != want {
+				t.Fatalf("%d gate posts, want %d", got, want)
+			}
+		})
 	}
 }
 

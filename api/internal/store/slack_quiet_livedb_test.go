@@ -742,11 +742,11 @@ func TestSlackQuietTZLiveDB(t *testing.T) {
 	}
 	set("America/New_York", resolved, confirmed)
 	fx.exec(t, `UPDATE users SET slack_tz_fetched_at = now() - interval '2 days' WHERE id = $1`, u)
-	if n, err := q.RecordSlackTZAttempt(fx.ctx, store.RecordSlackTZAttemptParams{ID: u, ForID: resolved, ConfirmedAt: other}); err != nil || n != 0 {
-		t.Fatalf("RecordSlackTZAttempt with another generation: n=%d err=%v", n, err)
+	if ts, err := q.RecordSlackTZAttempt(fx.ctx, store.RecordSlackTZAttemptParams{ID: u, ForID: resolved, ConfirmedAt: other}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("RecordSlackTZAttempt with another generation: ts=%+v err=%v, want no row", ts, err)
 	}
-	if n, err := q.RecordSlackTZAttempt(fx.ctx, store.RecordSlackTZAttemptParams{ID: u, ForID: resolved, ConfirmedAt: confirmed}); err != nil || n != 1 {
-		t.Fatalf("RecordSlackTZAttempt: n=%d err=%v", n, err)
+	if ts, err := q.RecordSlackTZAttempt(fx.ctx, store.RecordSlackTZAttemptParams{ID: u, ForID: resolved, ConfirmedAt: confirmed}); err != nil || !ts.Valid {
+		t.Fatalf("RecordSlackTZAttempt: ts=%+v err=%v", ts, err)
 	}
 	c, _ = q.GetSlackNotifyContext(fx.ctx, u)
 	if c.FencedTz != "America/New_York" || time.Since(c.SlackTzFetchedAt.Time) > time.Minute {
@@ -757,8 +757,8 @@ func TestSlackQuietTZLiveDB(t *testing.T) {
 	if c, _ = q.GetSlackNotifyContext(fx.ctx, u); c.FencedTz != "" {
 		t.Fatalf("a zone fetched for another id must not be trusted: %+v", c)
 	}
-	if n, err := q.RecordSlackTZAttempt(fx.ctx, store.RecordSlackTZAttemptParams{ID: u, ForID: resolved, ConfirmedAt: confirmed}); err != nil || n != 1 {
-		t.Fatalf("RecordSlackTZAttempt after for-id drift: n=%d err=%v", n, err)
+	if ts, err := q.RecordSlackTZAttempt(fx.ctx, store.RecordSlackTZAttemptParams{ID: u, ForID: resolved, ConfirmedAt: confirmed}); err != nil || !ts.Valid {
+		t.Fatalf("RecordSlackTZAttempt after for-id drift: ts=%+v err=%v", ts, err)
 	}
 	if got := quietScalar[bool](t, fx, `SELECT slack_tz IS NULL AND slack_tz_for_id = slack_resolved_id FROM users WHERE id = $1`, u); !got {
 		t.Fatal("a failed attempt kept a zone fetched for another id")
@@ -2389,6 +2389,47 @@ func TestSlackQuietPendingDecisionRetryLiveDB(t *testing.T) {
 	fx.exec(t, `UPDATE slack_deferred_items SET checked_at = NULL WHERE class = 'decision'`)
 	got, _ = q.ClaimPendingSlackDecisions(fx.ctx, 10)
 	want("backoff elapsed", got, a, b, c)
+}
+
+// flush_slot_end is the owner's flush slot when that flush is due and claimable now, so the retry
+// pass yields a decision only to a flush that will attempt it.
+func TestSlackQuietPendingDecisionFlushSlotEndLiveDB(t *testing.T) {
+	fx := newQuietFx(t)
+	q := fx.q
+	u := fx.user(t)
+	past := time.Now().Add(-24 * time.Hour).Truncate(time.Minute)
+	gate := fx.deferItem(t, u, pgtype.UUID{}, "decision", "gate:fs:1", past).ID
+	slotEnd := func(name string) pgtype.Timestamptz {
+		t.Helper()
+		fx.exec(t, `UPDATE slack_deferred_items SET checked_at = NULL WHERE class = 'decision'`)
+		got, err := q.ClaimPendingSlackDecisions(fx.ctx, 10)
+		if err != nil || len(got) != 1 || got[0].ID != gate {
+			t.Fatalf("%s: claim = %+v (%v), want the gate alone", name, got, err)
+		}
+		return got[0].FlushSlotEnd
+	}
+	if got := slotEnd("only the overdue gate"); !got.Valid || !got.Time.Equal(past) {
+		t.Fatalf("flush_slot_end = %+v, want the gate's window end %v", got, past)
+	}
+
+	// A newer quiet row whose window ends later holds the flush slot open: no due flush.
+	later := fx.deferItem(t, u, pgtype.UUID{}, "progress", "progress:fs", time.Now().Add(12*time.Hour)).ID
+	if got := slotEnd("a later window end is outstanding"); got.Valid {
+		t.Fatalf("flush_slot_end = %+v, want NULL while a later window is outstanding", got)
+	}
+	// Consumed, overflow and other owners' rows do not hold it.
+	fx.exec(t, `UPDATE slack_deferred_items SET consumed_at = now() WHERE id = $1`, later)
+	fx.deferItem(t, u, pgtype.UUID{}, "overflow", "overflow:quiet", time.Now().Add(12*time.Hour))
+	fx.deferItem(t, fx.user(t), pgtype.UUID{}, "progress", "progress:other", time.Now().Add(12*time.Hour))
+	if got := slotEnd("overflow and another owner's rows"); !got.Valid || !got.Time.Equal(past) {
+		t.Fatalf("flush_slot_end = %+v, want %v", got, past)
+	}
+
+	// A slot already claimed (in flight or final) is not claimable: no due flush will attempt the gate.
+	fx.claim(t, u, past.UTC().Format("2006-01-02T15:04:05Z"), past)
+	if got := slotEnd("the slot is claimed"); got.Valid {
+		t.Fatalf("flush_slot_end = %+v, want NULL for a claimed slot", got)
+	}
 }
 
 func TestSlackQuietDecisionAttemptedLiveDB(t *testing.T) {

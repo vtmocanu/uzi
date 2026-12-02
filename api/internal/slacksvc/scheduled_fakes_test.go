@@ -693,6 +693,50 @@ func (f *fakeSched) ReleaseSlackSendUnsent(ctx context.Context, a store.ReleaseS
 
 // --- decisions
 
+// flushSlotEndLocked mirrors ClaimPendingSlackDecisions' flush_slot_end: the owner's flush slot end
+// when its flush is due and claimable now (ClaimSlackFlushCandidates' candidate, slot and claim
+// rules), else the zero time. The caller holds mu.
+func (f *fakeSched) flushSlotEndLocked(owner uuid.UUID) time.Time {
+	var latest time.Time
+	found := false
+	for _, it := range f.items {
+		if it.user != owner {
+			continue
+		}
+		cand := false
+		switch {
+		case it.route == routeQuiet && !it.consumed && it.claim == uuid.Nil && it.class != "decision" && it.class != "overflow":
+			cand = true
+		case it.class == "decision" && it.route == routeQuiet && it.summarizedAt.IsZero() && it.decisionState != "stale":
+			cand = it.decisionState == "pending" || (f.awaits != nil && f.awaits(it))
+		}
+		if !cand {
+			continue
+		}
+		w := it.windowEnd
+		if w.IsZero() {
+			w = it.created
+		}
+		if !found || w.After(latest) {
+			latest, found = w, true
+		}
+	}
+	if !found || latest.After(f.now()) {
+		return time.Time{}
+	}
+	slotEnd := latest.Truncate(time.Second)
+	if slotEnd.Before(latest) {
+		slotEnd = slotEnd.Add(time.Second)
+	}
+	slot := slotEnd.UTC().Format("2006-01-02T15:04:05Z")
+	for _, sd := range f.sends {
+		if sd.user == owner && sd.kind == kindQuietFlush && sd.slot == slot && (sd.state != "failed_definite" || sd.attempts >= 3) {
+			return time.Time{}
+		}
+	}
+	return slotEnd
+}
+
 func (f *fakeSched) ClaimPendingSlackDecisions(_ context.Context, lim int32) ([]store.ClaimPendingSlackDecisionsRow, error) {
 	if err := f.enter("ClaimPendingSlackDecisions"); err != nil {
 		return nil, err
@@ -729,6 +773,7 @@ func (f *fakeSched) ClaimPendingSlackDecisions(_ context.Context, lim int32) ([]
 			ID: it.id, UserID: it.user, RunID: it.run, ItemKey: it.key, Kind: it.kind, WindowEnd: tstzOrNull(it.windowEnd),
 			CreatedAt: tstzOrNull(it.created), Attempts: it.attempts, AttemptedAt: tstzOrNull(it.attemptedAt),
 			FirstFailedAt: tstzOrNull(it.firstFailed), LastFailedAt: tstzOrNull(it.lastFailed),
+			FlushSlotEnd: tstzOrNull(f.flushSlotEndLocked(it.user)),
 		})
 	}
 	return out, nil
@@ -847,11 +892,11 @@ func (f *fakeSched) SetUserSlackTZ(context.Context, store.SetUserSlackTZParams) 
 	return 1, nil
 }
 
-func (f *fakeSched) RecordSlackTZAttempt(context.Context, store.RecordSlackTZAttemptParams) (int64, error) {
+func (f *fakeSched) RecordSlackTZAttempt(context.Context, store.RecordSlackTZAttemptParams) (pgtype.Timestamptz, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.tzRecords++
-	return 1, nil
+	return tstzOrNull(f.now()), nil
 }
 
 // --- the poster
