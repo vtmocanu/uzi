@@ -89,7 +89,7 @@ func newHoldoutTrialExecutables(t *testing.T, router http.Handler, ownerToken, b
 				t.Fatal("holdout changed the normal data root or retained offline package seed")
 			}
 		}
-		dependency, err := os.ReadFile(packagePath)
+		dependency, err := os.ReadFile(packagePath) // #nosec G304 -- fixed fixture package path inside this test's private offline image directory.
 		if err != nil || string(dependency) != packageContents {
 			t.Fatal("holdout changed the retained offline package seed")
 		}
