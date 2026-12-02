@@ -2546,10 +2546,11 @@ export class FakeApi {
       if (forced !== undefined && forced.flag === handoffFlag && forced.times > 0) { forced.times--; return refuse(forced.reason, forced.echo); }
       if (handoffFlag === "S2" && this.switchPendingRuns.has(runId)) return refuse("switch_pending");
       if (handoffFlag === "S3") {
+        // Both arms (a `claimed` source and the exact retry from `awaiting_approval`) require the claim generation and
+        // the gate's presentation id, as the api's admitRetainedHandoff (workersvc/retained_handoff.go) does.
         const owned = this.ownershipByRun.get(runId);
-        const claimed = rowStatus === "claimed" && owned?.generation === body.claim_generation;
-        const retry = rowStatus === "awaiting_approval" && this.gateByRun.get(runId)?.currentId === body.presentation_id;
-        if (!claimed && !retry) return refuse("retained_handoff_refused");
+        const exact = owned?.generation === body.claim_generation && this.gateByRun.get(runId)?.currentId === body.presentation_id;
+        if (!exact || (rowStatus !== "claimed" && rowStatus !== "awaiting_approval")) return refuse("retained_handoff_refused");
       }
     }
     // Issue #4158 (opt-in, modelCrossCheckRunningRule): the api's SetRunRunning refuses a running

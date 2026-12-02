@@ -155,4 +155,16 @@ describe("retained handoff single send", () => {
     const { c } = await make([{ status: 200, body: { run: { id: RUN, status: "claimed" } } }]);
     assert.equal((await c.reportState(RUN, s2)).status, "claimed");
   });
+
+  it("a 200 ACK whose applied is present but not a boolean is unreadable on both flagged sends; an omitted applied is not", async () => {
+    for (const value of [null, "false", "true", 0, 1]) {
+      for (const [what, body, options, status] of [["S2", s2, undefined, "running"], ["S3", s3(), SESSION, "awaiting_approval"]] as const) {
+        const { c, wires } = await make([{ status: 200, body: { applied: value, gate_revision: 2, run: { id: RUN, status } } }]);
+        await assert.rejects(c.reportState(RUN, body as never, undefined, options as never), RetainedHandoffSendError, `${what} applied=${JSON.stringify(value)}`);
+        assert.equal(wires.length, 1, `${what}: one request, never re-sent`);
+      }
+    }
+    const { c } = await make([{ status: 200, body: { gate_revision: 2, run: { id: RUN, status: "awaiting_approval" } } }]);
+    assert.equal((await c.reportState(RUN, s3() as never, undefined, SESSION as never)).status, "awaiting_approval");
+  });
 });

@@ -15035,10 +15035,15 @@ export class RunRunner {
         // revision the claim re-presented, with the flight's newest ordinal; running only for an applied running ACK.
         if (handoffReport && ack.applied === true) {
           const hm = flight.workerMemory;
+          // The registry entry is written only while this flight's registration still owns the run: a replacement entry (a newer
+          // token, or a re-registered worker's nonce) is never moved by this flight's late ACK.
+          const ownsEntry = (): boolean => flight.registrationToken !== undefined &&
+            this.snapshotRegistry?.currentRegistrationToken(runId) === flight.registrationToken &&
+            (flight.registerNonce === undefined || this.client.registrationNonce() === flight.registerNonce);
           if (body.status === "awaiting_approval" && ack.status === "awaiting_approval" &&
               ack.gateRevision !== undefined && ack.gateRevision === flight.handoffGateResume?.revision &&
               flight.stateReportOrdinal === reportOrdinal) {
-            this.snapshotRegistry?.setPhase(runId, "awaiting_approval");
+            if (ownsEntry()) this.snapshotRegistry?.setPhase(runId, "awaiting_approval");
             if (hm) {
               hm.running = false;
               hm.resumeReady = false;
@@ -15047,7 +15052,7 @@ export class RunRunner {
               if (hm.context) hm.phaseToken = this.memoryRuntime!.commands.holdPhase(hm.context);
             }
           } else if (body.status === "running" && ack.status === "running") {
-            if (flight.stateReportOrdinal === reportOrdinal) this.snapshotRegistry?.setPhase(runId, "running");
+            if (flight.stateReportOrdinal === reportOrdinal && ownsEntry()) this.snapshotRegistry?.setPhase(runId, "running");
             if (hm) {
               hm.running = true;
               if (hm.phaseToken && this.memoryRuntime!.commands.releasePhase(hm.phaseToken)) hm.phaseToken = undefined;
@@ -33202,16 +33207,12 @@ export class RunRunner {
       // 3. Wait for a bound approve (or an end of the gate).
       const ended = await this.awaitHandoffGate(flight, hold, generation, revision, deadlineAt);
       this.retainedLifecycleGuard(flight);
-      if (ended === "timeout") throw new PlanRejectedError(PLAN_APPROVAL_TIMEOUT_REASON);
-      if (ended === "reject") {
-        const verdict = steering.takeResumedGateEvent();
-        if (verdict?.kind === "reject") throw new PlanRejectedError(verdict.reason, verdict.sourceGateRevision);
-        stop("reject_unreadable");
-      }
-      if (ended !== "approve") stop("gate_wait_ended");
+      if (ended !== "approve" && ended !== "reject" && ended !== "timeout") stop("gate_wait_ended");
       recheck("gate_wait");
       // The wait polls ownership on an interval, so a heartbeat can have readopted the row to running since the last read and an
-      // approve can win the wait before the next poll. One fresh read runs BEFORE the take, so take, check and commit stay synchronous.
+      // approve, a reject or the deadline can win the wait before the next poll. One fresh read runs BEFORE any verdict acts (and
+      // before the approve's take, so take, check and commit stay synchronous): a run no longer at this presented gate at this
+      // claim is a custody stop, never a failed report.
       let reread: RunOwnershipResponse | undefined;
       try {
         reread = await this.getObservedRunOwnership(flight, lifecycle());
@@ -33221,8 +33222,14 @@ export class RunRunner {
       }
       this.retainedLifecycleGuard(flight);
       if (reread === undefined || reread.status !== "awaiting_approval" || reread.claim_generation !== generation ||
-          reread.claim_released !== false || reread.gate_revision !== revision) stop("approve_ownership_diverged");
-      recheck("approve_read");
+          reread.claim_released !== false || reread.gate_revision !== revision) stop(`${ended}_ownership_diverged`);
+      recheck(`${ended}_read`);
+      if (ended === "timeout") throw new PlanRejectedError(PLAN_APPROVAL_TIMEOUT_REASON, revision);
+      if (ended === "reject") {
+        const verdict = steering.takeResumedGateEvent();
+        if (verdict?.kind === "reject") throw new PlanRejectedError(verdict.reason, verdict.sourceGateRevision);
+        stop("reject_unreadable");
+      }
       // 4. Approve: take, check and commit in one tick; the verdict acts only on a durable APPLIED.
       const taken = steering.takeHandoffApprove();
       if (taken === undefined || taken.verdict.kind !== "approve") {
@@ -33331,7 +33338,7 @@ export class RunRunner {
       if (!same() || hold === undefined || hold.state !== "open" || hold.hold_id !== expected.holdId || hold.repo_id !== expected.repoId ||
           hold.run_id !== runId || hold.generation !== generation || hold.live_run_id !== runId ||
           hold.live_worker_id !== hold.original_worker_id || hold.current_claim_generation !== generation ||
-          hold.claim_released !== false || TERMINAL_RUN_STATUSES.has(hold.run_status)) return undefined;
+          hold.claim_released !== false || hold.run_status !== "claimed") return undefined;
       exact = expected;
     } catch (err) {
       flight.runLog.debug?.("retained same-gate handoff: admission read failed; not admitted", { run_id: runId, error: errMessage(err) });

@@ -131,6 +131,10 @@ func milestoneForms() map[string]*[]Milestone {
 // runRetainableControls is the S1 matrix. It is invoked from TestGateRevisionSameGateReclaimLiveDB
 // (the shared fixture) and runs every control through the real svc.Claim.
 func runRetainableControls(t *testing.T, f *gateFix) {
+	// The fixture is shared with later subtests: restore the worker's capabilities (DB row and
+	// in-memory worker) once this matrix ends.
+	saved := append([]string(nil), f.wkr.ProtocolCapabilities...)
+	t.Cleanup(func() { f.setCaps(saved...) })
 	f.setCaps(handoffCaps...)
 
 	for _, lane := range []string{"gated", "required"} {

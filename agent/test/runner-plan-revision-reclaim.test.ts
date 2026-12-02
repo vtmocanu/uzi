@@ -558,6 +558,7 @@ const bootstrap: [string, (rig: Rigged, claim: Awaited<ReturnType<Rigged["resume
   ["another repo", rig => api.setGuardedHold(rig.runId, { holdId: HOLD_ID, repoId: OTHER, generation: 2 })],
   ["a closed hold", rig => api.setGuardedHold(rig.runId, { holdId: HOLD_ID, repoId: REPO_ID, generation: 2, exact: { state: "released" } })],
   ["a terminal run status", rig => api.setGuardedHold(rig.runId, { holdId: HOLD_ID, repoId: REPO_ID, generation: 2, exact: { run_status: "completed" } })],
+  ["a hold whose run was readopted to running", rig => api.setGuardedHold(rig.runId, { holdId: HOLD_ID, repoId: REPO_ID, generation: 2, exact: { run_status: "running" } })],
   ["a newer current claim generation", rig => api.setGuardedHold(rig.runId, { holdId: HOLD_ID, repoId: REPO_ID, generation: 2, exact: { current_claim_generation: 3 } })],
   ["a registry token replaced across the exact read", (rig, _claim, t) => {
     const exact = client.getExactRecoveryHold.bind(client);
@@ -723,6 +724,8 @@ it("16: a lost S2 acknowledgement is answered by the identical retry and the run
   api.afterPersistState(rig.runId, body => body.require_no_switch_pending === true, "drop");
   send(rig.runId, bound());
   await rig.runner.execute(claim);
+  const s2 = api.handoffRequests.filter(r => r.flag === "S2");
+  assert.ok(s2.length >= 2 && s2.every(r => JSON.stringify(r.body) === JSON.stringify(s2[0]!.body)), "the same body, sent again");
   assert.equal(rig.executor.starts[0]?.implementation, true);
 });
 
@@ -1329,28 +1332,53 @@ for (const [what, mutate] of [
 }
 
 it("13: the admission predicate refuses a restore-route, a restore-predecessor, a memory-receipt, a fresh-resume and an eval-trial flight", async () => {
-  // An opaque restore-route journal is impractical to stage here, so the predicate is exercised directly: each shape returns
-  // undefined before anything is read or installed.
+  // An opaque restore-route journal is impractical to stage here, so the predicate is exercised directly on the real
+  // admission call's own flight and claim: each case varies only its targeted field on an otherwise-eligible copy, and
+  // the unchanged pair (the control) is then admitted.
   const rig = await handoffRig();
+  await rig.park();
   const claim = rig.resume(2);
-  const bareFlight = (extra: Record<string, unknown>) => ({ runId: rig.runId, claimGeneration: 2, ...extra });
-  for (const [what, flight, c] of [
-    ["restore route", bareFlight({ restoreRoute: {} }), claim],
-    ["restore predecessor", bareFlight({ restorePredecessor: {} }), claim],
-    ["memory receipt", bareFlight({ memoryReceipt: {} }), claim],
-    ["fresh resume", bareFlight({ freshResume: {} }), claim],
-    ["eval trial", bareFlight({}), { ...claim, eval_trial: { id: "x" } }],
-  ] as const) {
-    assert.equal(await internals(rig).admitRetainedHandoff(c, flight), undefined, `${what}: not admitted`);
-    assert.equal(client.custody()?.isProtected(rig.runId), false, `${what}: nothing installed`);
+  offerClaimed(rig, 2, claim);
+  const runnerInternals = internals(rig);
+  const admit = runnerInternals.admitRetainedHandoff.bind(rig.runner);
+  const refused: Array<[string, unknown, boolean]> = [];
+  let control: unknown;
+  let calls = 0;
+  runnerInternals.admitRetainedHandoff = async (c, f) => {
+    calls += 1;
+    const live = f as Record<string, unknown>;
+    const eligible = c as Record<string, unknown>;
+    for (const [what, flight, cl] of [
+      ["restore route", { ...live, restoreRoute: {} }, eligible],
+      ["restore predecessor", { ...live, restorePredecessor: {} }, eligible],
+      ["memory receipt", { ...live, memoryReceipt: {} }, eligible],
+      ["fresh resume", { ...live, freshResume: {} }, eligible],
+      ["eval trial", live, { ...eligible, eval_trial: { id: "x" } }],
+    ] as const) {
+      const result = await admit(cl, flight);
+      refused.push([what, result, client.custody()?.isProtected(rig.runId) === true]);
+    }
+    control = await admit(c, f);
+    return control;
+  };
+  const done = rig.runner.execute(claim);
+  assert.ok(await until(() => control !== undefined), "the control (no exclusion) was admitted");
+  api.requestCredentialSwitch(rig.runId, 2, "op-13");
+  assert.equal(await settled(done, 8000), true, "the flight ended");
+  assert.equal(calls, 1, "admission was evaluated once");
+  assert.equal(refused.length, 5);
+  for (const [what, result, installed] of refused) {
+    assert.equal(result, undefined, `${what}: not admitted`);
+    assert.equal(installed, false, `${what}: nothing installed`);
   }
+  assert.deepEqual(control, { revision: REVISION, generation: 2 }, "the unchanged flight and claim are admitted");
 });
 
 // ===== Issue #4158 m3c2 rework =====
 
 // --- the barrier hears a latch and a shutdown after a pause-class abort ---------------------------------------------------------
 
-it("1 R1: a disk stop during the barrier does not blind it: a later latch ends the flight as a custody stop", async () => {
+it("1 R1: a disk stop alone ends the barrier as a custody stop", async () => {
   const rig = await handoffRig();
   await rig.park();
   const claim = rig.resume(2);
@@ -1367,7 +1395,7 @@ it("1 R1: a disk stop during the barrier does not blind it: a later latch ends t
   assert.equal(api.handoffRequests.length, 0, "the gate was never presented");
 });
 
-it("1 R2: a disk stop during an unreadable barrier, then a shutdown, ends the flight as a custody stop", async () => {
+it("1 R2: a disk stop alone ends the barrier as a custody stop", async () => {
   const rig = await handoffRig();
   await rig.park();
   const claim = rig.resume(2);
@@ -1548,4 +1576,85 @@ it("19: an otherwise-eligible reclaim with no in-place prologue switch hold is n
   offerClaimed(rig, 2, claim);
   await rig.runner.execute(claim);
   assertNotAdmitted(rig, "no switch hold");
+});
+
+// ===== Issue #4158 landing review =====
+
+// --- the gate wait's timeout and reject re-read the gate before failing the run ----------------------------------------------
+
+it("20: a handoff gate timeout after the row was readopted elsewhere is a custody stop, never a failed report", async () => {
+  const { rig, done } = await presented({ runner: { planApprovalTimeoutMs: 1500, handoffOwnershipIntervalMs: 600_000 } });
+  api.setOwnershipStatus(rig.runId, "running", 2);
+  assert.equal(await settled(done, 8000), true, "the flight ended");
+  assertCustodyStop(rig, "stale timeout");
+  assert.ok(rig.lines.some(l => (l as { reason?: string }).reason === "timeout_ownership_diverged"), "stopped at the ownership re-read");
+});
+
+it("20: a handoff gate timeout at the current gate still fails the run as today", async () => {
+  const { rig, done } = await presented({ runner: { planApprovalTimeoutMs: 1500, handoffOwnershipIntervalMs: 600_000 } });
+  assert.equal(await settled(done, 8000), true, "the flight ended");
+  assert.notEqual(failedWith(rig.runId), undefined, "the run was failed");
+  assert.equal(rig.executor.starts.length, 0);
+  assert.equal(api.handoffRequests.some(r => r.flag === "S2"), false);
+});
+
+it("20: a bound reject that wins the wait after the row was readopted elsewhere is a custody stop, never a failed report", async () => {
+  const { rig, done } = await presented({ runner: { handoffOwnershipIntervalMs: 600_000 } });
+  api.setOwnershipStatus(rig.runId, "running", 2);
+  send(rig.runId, row("reject_plan", "not this one", { gate_binding: "bound", gate_revision: REVISION }));
+  assert.equal(await settled(done, 8000), true, "the flight ended");
+  assertCustodyStop(rig, "stale reject");
+  assert.ok(rig.lines.some(l => (l as { reason?: string }).reason === "reject_ownership_diverged"), "stopped at the ownership re-read");
+});
+
+// --- a present but non-boolean `applied` on a flagged ACK is unreadable -------------------------------------------------------
+
+for (const malformed of [null, "false"] as const) {
+  it(`21: an S3 ACK whose applied is ${JSON.stringify(malformed)} is a custody stop: the phase does not advance`, async () => {
+    const rig = await handoffRig();
+    await rig.park();
+    const claim = rig.resume(2);
+    offerClaimed(rig, 2, claim);
+    api.stateAckWire = (body, run) => body.require_claimed_source === true
+      ? { status: 200, body: { applied: malformed, gate_revision: REVISION, run } } : undefined;
+    assert.equal(await settled(rig.runner.execute(claim), 8000), true, "the flight ended");
+    api.stateAckWire = undefined;
+    assertCustodyStop(rig, "malformed S3 ACK");
+    assert.notEqual(listedPhase(rig), "awaiting_approval", "the registry phase never advanced");
+  });
+
+  it(`21: an S2 ACK whose applied is ${JSON.stringify(malformed)} is a custody stop: custody is not lifted`, async () => {
+    const rig = await handoffRig();
+    await rig.park();
+    const claim = rig.resume(2);
+    offerClaimed(rig, 2, claim);
+    api.stateAckWire = (body, run) => body.require_no_switch_pending === true
+      ? { status: 200, body: { applied: malformed, run } } : undefined;
+    send(rig.runId, bound());
+    assert.equal(await settled(rig.runner.execute(claim), 8000), true, "the flight ended");
+    api.stateAckWire = undefined;
+    assert.equal(client.custody()?.isProtected(rig.runId), true, "the custody entry stays installed");
+    assert.equal(rig.executor.starts.length, 0, "no recovery or provider start");
+    assert.equal(reportedFailed(rig.runId), false, "no failed report");
+    assert.notEqual(listedPhase(rig), "running", "the registry phase never moved to running on the malformed ACK");
+  });
+}
+
+// --- the handoff's post-ACK phase write never moves a replacement registry entry ----------------------------------------------
+
+it("22: a registry entry replaced while the S3 ACK is in flight is not moved to awaiting_approval", async t => {
+  const rig = await handoffRig();
+  await rig.park();
+  const claim = rig.resume(2);
+  offerClaimed(rig, 2, claim);
+  const report = client.reportState.bind(client);
+  t.mock.method(client, "reportState", (async (...args: Parameters<typeof report>) => {
+    const ack = await report(...args);
+    if ((args[1] as { require_claimed_source?: boolean }).require_claimed_source === true) rig.registry.add(rig.runId, 2);
+    return ack;
+  }) as never);
+  assert.equal(await settled(rig.runner.execute(claim), 8000), true, "the flight ended");
+  assert.equal(api.handoffRequests.filter(r => r.flag === "S3" && r.outcome === "applied").length, 1, "the presentation was applied");
+  assert.equal(listedPhase(rig), "running", "the replacement entry keeps its own phase");
+  assertCustodyStop(rig, "replaced registry entry");
 });

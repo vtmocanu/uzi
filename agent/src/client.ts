@@ -1582,6 +1582,9 @@ const PUBLICATION_HOLD_FORGE_AUTH_FEATURE = "publication_hold_forge_auth_v1";
 /** Issue #4158: ACKs whose 200 body carried an explicit `applied:false`; the retained handoff's
  *  single send reads this as a refusal (the api's success ack omits the field). */
 const EXPLICIT_UNAPPLIED_ACKS = new WeakSet<StateAck>();
+/** Issue #4158: ACKs whose 200 body carried an `applied` field that is not a boolean; the retained handoff's strict send
+ *  reads this as an unreadable acknowledgement (other callers keep reading it as the field's omission). */
+const MALFORMED_APPLIED_ACKS = new WeakSet<StateAck>();
 
 /** Transport for the worker→API control plane (PRD §Worker protocol). */
 export class WorkerClient {
@@ -3753,8 +3756,9 @@ export class WorkerClient {
     }
     if (!ack.applied || EXPLICIT_UNAPPLIED_ACKS.has(ack))
       throw new RetainedHandoffSendError("retained handoff report refused", { status: 409, reason: ack.reason, ack });
-    // The api's success ack always names the run, so an absent or different id is unreadable.
-    if (ack.status === undefined || ack.runId !== runId)
+    // The api's success ack always names the run, so an absent or different id is unreadable; so is an `applied` field that
+    // is present but not a boolean (the api's success ack omits it).
+    if (ack.status === undefined || ack.runId !== runId || MALFORMED_APPLIED_ACKS.has(ack))
       throw new RetainedHandoffSendError("retained handoff report answered with an unreadable acknowledgement", { ack });
     return ack;
   }
@@ -3955,6 +3959,7 @@ export class WorkerClient {
             Object.defineProperty(ack, "memoryParkAccepted", { value: memoryPark.binding, enumerable: true });
           }
           if (res.status === 200 && fields.applied === false) EXPLICIT_UNAPPLIED_ACKS.add(ack);
+          if (res.status === 200 && fields.appliedMalformed === true) MALFORMED_APPLIED_ACKS.add(ack);
           if (typeof fields.runId === "string" && fields.runId.trim().length > 0)
             ack.runId = fields.runId;
           if (typeof fields.workerId === "string" && fields.workerId.trim().length > 0) {
@@ -6946,6 +6951,7 @@ function parseOwnershipPublicationHold(raw: RunOwnershipResponse): RunOwnershipR
  */
 export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
   applied?: boolean;
+  appliedMalformed?: true;
   semanticGate?: StateAck["semanticGate"];
   semanticGateMalformed?: true;
   completionPending?: CompletionPending;
@@ -7052,6 +7058,7 @@ export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
     const run = parsed?.run;
     const out: {
       applied?: boolean;
+      appliedMalformed?: true;
       semanticGate?: StateAck["semanticGate"];
       semanticGateMalformed?: true;
       completionPending?: CompletionPending;
@@ -7116,6 +7123,8 @@ export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
     if (semanticMarker !== null && (semanticMarker !== "semantic_v1" || !out.semanticGate))
       out.semanticGateMalformed = true;
     if (typeof parsed?.applied === "boolean") out.applied = parsed.applied;
+    // Present but not a boolean (null, "false", 0): never read as the legacy omission.
+    else if (parsed !== null && typeof parsed === "object" && Object.hasOwn(parsed, "applied")) out.appliedMalformed = true;
     if (parsed?.completed_publication_receipt !== undefined && parsed.completed_publication_reason === undefined) out.completedPublicationCandidate = parsed.completed_publication_receipt;
     const completionReason = decodeCompletedPublicationReason(parsed?.completed_publication_reason);
     if (completionReason) out.completedPublicationReason = completionReason;
