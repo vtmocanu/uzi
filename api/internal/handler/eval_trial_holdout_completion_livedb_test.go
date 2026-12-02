@@ -315,13 +315,43 @@ func TestTrialHoldoutCompletionLegacyArtifactAndGradeLiveDB(t *testing.T) {
 			mustExec("UPDATE eval_trials SET failure_reason='cancelled' WHERE id=$1", row.Trials[1].ID)
 			if writer == "grade" {
 				mustExec("UPDATE evals SET status='grading' WHERE id=$1", row.ID)
-				_, err = tx.Exec(ctx, `UPDATE evals SET status='completed',finished_at=clock_timestamp()
-					WHERE id=$1 AND status='grading'`, row.ID)
+				// Pre-M2 FinishEvalAfterGrades required a lead receipt
+				// for a nonempty patch even without grade_config.
+				mustExec(`INSERT INTO eval_gradings (eval_id,trial_id,reviewer,result,finished_at)
+					VALUES ($1,$2,'lead','{"rubric_version":1,"verdict":"unknown","reason":"worker_lost"}',clock_timestamp())`,
+					row.ID, row.Trials[0].ID)
+				_, err = tx.Exec(ctx, `UPDATE evals e SET status='completed',finished_at=clock_timestamp()
+					WHERE e.id=$1 AND e.status='grading'
+					AND NOT EXISTS (
+						SELECT 1 FROM eval_trials t WHERE t.eval_id=e.id
+							AND (t.status='running' OR (t.status='not_started' AND t.failure_reason IS NULL)
+								OR (t.run_id IS NOT NULL AND t.usage_finalized_at IS NULL))
+					)
+					AND NOT EXISTS (SELECT 1 FROM eval_gradings g WHERE g.eval_id=e.id AND g.finished_at IS NULL)
+					AND NOT EXISTS (
+						SELECT 1 FROM eval_expected_preferences expected
+						LEFT JOIN eval_preferences p USING (eval_id,ordinal,reviewer,comparison_order)
+						LEFT JOIN eval_gradings g ON g.run_id=p.run_id AND g.mode='pairwise'
+						WHERE expected.eval_id=e.id AND p.skip_reason IS NULL AND g.finished_at IS NULL
+					)
+					AND NOT EXISTS (
+						SELECT 1 FROM eval_trials t CROSS JOIN (VALUES ('lead'::text), ('cross'::text)) AS expected(reviewer)
+						WHERE t.eval_id=e.id AND t.status='completed' AND t.patch_size > 0
+							AND (expected.reviewer='lead' OR e.grade_config ? 'cross_reviewer')
+							AND NOT EXISTS (
+								SELECT 1 FROM eval_gradings g WHERE g.eval_id=e.id AND g.mode='single'
+									AND g.trial_id=t.id AND g.reviewer=expected.reviewer AND g.finished_at IS NOT NULL
+							)
+					)`, row.ID)
 			} else {
 				_, err = tx.Exec(ctx, `UPDATE evals SET
 					status=CASE WHEN grade_config IS NULL THEN 'completed' ELSE 'grading' END,
 					finished_at=CASE WHEN grade_config IS NULL THEN clock_timestamp() END
-					WHERE id=$1 AND status='running'`, row.ID)
+					WHERE id=$1 AND status='running' AND NOT EXISTS (
+					SELECT 1 FROM eval_trials WHERE eval_id=$1
+						AND (status='running' OR (status='not_started' AND failure_reason IS NULL)
+							OR (run_id IS NOT NULL AND usage_finalized_at IS NULL))
+				)`, row.ID)
 			}
 			var pgErr *pgconn.PgError
 			if !errors.As(err, &pgErr) || pgErr.Code != "P0001" || pgErr.Message != "trial holdout settlement pending" {
@@ -331,8 +361,10 @@ func TestTrialHoldoutCompletionLegacyArtifactAndGradeLiveDB(t *testing.T) {
 				t.Fatalf("commit after refused legacy %s writer = %v, want rollback", writer, err)
 			}
 			report := f.report(t, "running")
-			if report.Trials[1].FailureReason != nil {
-				t.Fatal("refused transaction retained its prior trial write")
+			var gradeRows int
+			err = f.pool.QueryRow(ctx, "SELECT count(*) FROM eval_gradings WHERE eval_id=$1", row.ID).Scan(&gradeRows)
+			if err != nil || gradeRows != 0 || report.Trials[1].FailureReason != nil {
+				t.Fatalf("refused transaction retained its prior writes: grades=%d, err=%v", gradeRows, err)
 			}
 		})
 	}
@@ -562,6 +594,7 @@ func TestTrialHoldoutReviewerChargeBlocksLaunchLiveDB(t *testing.T) {
 	p.worker(t, http.MethodPost, "/launch", claim.ClaimGeneration, "", http.StatusConflict)
 	var activeWithoutGrant bool
 	err := f.pool.QueryRow(t.Context(), `SELECT state='active' AND trial_launch_reserved_at IS NULL
+		AND profile_verified_at > clock_timestamp()-interval '30 seconds'
 		FROM eval_holdout_attempts WHERE id=$1`, p.provision.AttemptID).Scan(&activeWithoutGrant)
 	if err != nil || !activeWithoutGrant {
 		t.Fatalf("late reviewer charge changed custody or granted launch: %v", err)

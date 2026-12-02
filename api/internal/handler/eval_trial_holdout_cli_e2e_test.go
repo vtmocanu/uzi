@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/pem"
@@ -192,7 +193,11 @@ func (h holdoutTrialExecutables) assertReports(t *testing.T, id uuid.UUID, asser
 			"UZI_URL=" + h.url, "UZI_TOKEN=" + h.ownerToken, "SSL_CERT_FILE=" + h.caFile,
 			"XDG_CONFIG_HOME=" + configDir, "TMPDIR=" + os.Getenv("TMPDIR"),
 		}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
 		out, err := cmd.Output()
+		assertNoHoldoutModelInput(t, "CLI report stderr", stderr.Bytes())
+		assertNoHoldoutSourceCredential(t, "CLI report stderr", stderr.Bytes())
 		if err != nil {
 			t.Fatalf("compiled CLI could not fetch the report: %v", err)
 		}
