@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -74,6 +75,12 @@ func (h *evHarness) validateStatsRef() error {
 // worker such as the logical replication launcher can briefly hold a backend_xmin and is not a
 // writer). PostgreSQL 18 shows backend_xid and backend_xmin of every session to every role, so no
 // role check is made. In a paired or stats-only run autovacuum must also be off.
+//
+// A backend holding a transaction id, a replication slot or a prepared transaction fails it at once. A
+// backend that holds only a snapshot (backend_xmin without backend_xid, which a REPEATABLE READ
+// request whose client deadline expired keeps until the server sees pgx's asynchronous cancel) is
+// re-checked every evQuiescentPoll for up to evQuiescentSettle and fails, naming each offender, only
+// if it persists.
 func (h *evHarness) assertQuiescent(when string) error {
 	if h.requireQuiet {
 		var av string
@@ -84,17 +91,68 @@ func (h *evHarness) assertQuiescent(when string) error {
 			return fmt.Errorf("quiescence %s: autovacuum = %s, a paired or stats-only run needs the database started with autovacuum off", when, av)
 		}
 	}
-	var busy, slots, prepared int64
-	err := h.evQuery(`SELECT (SELECT count(*) FROM pg_stat_activity WHERE (datname = current_database() OR backend_type = 'walsender') AND pid <> pg_backend_pid()
-	                         AND (backend_xmin IS NOT NULL OR backend_xid IS NOT NULL)),
-	                        (SELECT count(*) FROM pg_replication_slots), (SELECT count(*) FROM pg_prepared_xacts)`, &busy, &slots, &prepared)
+	deadline := time.Now().Add(evQuiescentSettle)
+	for {
+		var xidHolders, xminHolders, slots, prepared int64
+		err := h.evQuery(`SELECT (SELECT count(*) FROM pg_stat_activity WHERE `+evQuiescentScope+` AND backend_xid IS NOT NULL),
+		                        (SELECT count(*) FROM pg_stat_activity WHERE `+evQuiescentScope+` AND backend_xid IS NULL AND backend_xmin IS NOT NULL),
+		                        (SELECT count(*) FROM pg_replication_slots), (SELECT count(*) FROM pg_prepared_xacts)`, &xidHolders, &xminHolders, &slots, &prepared)
+		if err != nil {
+			return fmt.Errorf("quiescence %s: %w", when, err)
+		}
+		if xidHolders != 0 || slots != 0 || prepared != 0 {
+			return fmt.Errorf("the database is not quiescent %s: %d other backends hold an xid, %d hold only a snapshot, %d replication slots, %d prepared transactions%s",
+				when, xidHolders, xminHolders, slots, prepared, h.quiescentOffenders())
+		}
+		if xminHolders == 0 {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("the database is not quiescent %s: %d other backends still hold a snapshot after %s%s", when, xminHolders, evQuiescentSettle, h.quiescentOffenders())
+		}
+		select {
+		case <-h.ctx.Done():
+			return fmt.Errorf("quiescence %s: %w", when, h.ctx.Err())
+		case <-time.After(evQuiescentPoll):
+		}
+	}
+}
+
+// assertQuietIfRequired is assertQuiescent for the checks that only a paired or stats-only run needs
+// (the pin start and the index build and drop): an ordinary unpaired run may have autovacuum on, whose
+// workers hold a snapshot, so it skips them.
+func (h *evHarness) assertQuietIfRequired(when string) error {
+	if !h.requireQuiet {
+		return nil
+	}
+	return h.assertQuiescent(when)
+}
+
+// evQuiescentScope is the pg_stat_activity filter of assertQuiescent: the backends of this database
+// and every walsender, never the harness connection itself.
+const evQuiescentScope = `(datname = current_database() OR backend_type = 'walsender') AND pid <> pg_backend_pid()`
+
+// evQuiescentSettle bounds how long assertQuiescent waits for a snapshot-only holder to go away and
+// evQuiescentPoll is the pause between its re-checks.
+const (
+	evQuiescentSettle = 5 * time.Second
+	evQuiescentPoll   = 50 * time.Millisecond
+)
+
+// quiescentOffenders renders each backend holding an xid or a snapshot (pid, type, state, xact_start
+// and the first 80 characters of its query) as an error suffix; a failed read renders its error.
+func (h *evHarness) quiescentOffenders() string {
+	var list string
+	err := h.evQuery(`SELECT coalesce(string_agg(format('pid=%s type=%s state=%s xact_start=%s xid=%s xmin=%s query=%L', pid, backend_type, coalesce(state, '-'), coalesce(xact_start::text, '-'),
+	         coalesce(backend_xid::text, '-'), coalesce(backend_xmin::text, '-'), left(coalesce(query, ''), 80)), '; ' ORDER BY pid), '')
+	 FROM pg_stat_activity WHERE `+evQuiescentScope+` AND (backend_xid IS NOT NULL OR backend_xmin IS NOT NULL)`, &list)
 	if err != nil {
-		return fmt.Errorf("quiescence %s: %w", when, err)
+		return fmt.Sprintf(" (offenders unreadable: %v)", err)
 	}
-	if busy != 0 || slots != 0 || prepared != 0 {
-		return fmt.Errorf("the database is not quiescent %s: %d other backends hold an xid or xmin, %d replication slots, %d prepared transactions", when, busy, slots, prepared)
+	if list == "" {
+		return ""
 	}
-	return nil
+	return " (offenders: " + list + ")"
 }
 
 // ---- pin ----
@@ -235,8 +293,9 @@ func (h *evHarness) pinTable(p *evPin, table string) error {
 // pinStats is evPinStats: analyze every covered table to a full sample and prove it.
 func (h *evHarness) pinStats(phase string) error {
 	// Nothing but this process may have written since the previous check: a writer between the
-	// landable step and this pin would change the rows the full-sample ANALYZE reads.
-	if err := h.assertQuiescent("at the start of the " + phase + " pin"); err != nil {
+	// landable step and this pin would change the rows the full-sample ANALYZE reads. Only a paired
+	// or stats-only run is quiet by contract; an unpaired run may have autovacuum on.
+	if err := h.assertQuietIfRequired("at the start of the " + phase + " pin"); err != nil {
 		return err
 	}
 	p, err := h.pinConnection()
@@ -359,7 +418,7 @@ const evIndexRecordSQL = `SELECT jsonb_build_object(
  'size_bytes', pg_relation_size(c.oid)::text,
  'reloptions', coalesce(c.reloptions::text, 'none'),
  'oid_rank', (SELECT count(*) FROM pg_index i2 WHERE i2.indrelid = i.indrelid AND i2.indexrelid <= i.indexrelid)::text,
- 'def_md5', md5(pg_get_indexdef(c.oid) || ' valid=' || i.indisvalid::text || ' ready=' || i.indisready::text),
+ 'def_md5', md5(pg_get_indexdef(c.oid) || ' valid=' || i.indisvalid::text || ' ready=' || i.indisready::text || ' checkxmin=' || i.indcheckxmin::text),
  'target_overrides', coalesce((SELECT string_agg(a.attname::text || '=' || a.attstattarget::text, ',' ORDER BY a.attnum) FROM pg_attribute a
      WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND a.attstattarget IS NOT NULL AND a.attstattarget <> -1), ''),
  'expr_stats_md5', (SELECT coalesce(md5(string_agg(s::text, E'\n' ORDER BY s.attname, s.inherited)), 'none')
@@ -1109,13 +1168,13 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 	// The self-test must never damage a real evidence run: it reseeds (TRUNCATE users CASCADE),
 	// drops the terminal-end index and runs the Reliability phases on a database of its own. It
 	// never writes the operator's UZI_EVIDENCE_LOG (the harness reads the knob when it is built, so
-	// it is cleared first; the tap below still sees every line), and the guard below refuses the
-	// knobs of a reference or measured run and a retained seed.
+	// it is cleared first; the tap below still sees every line), and the guard refuses the knobs of
+	// a reference or measured run and a retained seed before the harness connects or migrates.
 	t.Setenv("UZI_EVIDENCE_LOG", "")
-	h := newEvidenceHarness(t)
 	if err := evSelfTestEnvGuard(os.Getenv); err != nil {
 		t.Fatal(err)
 	}
+	h := newEvidenceHarness(t)
 	// Autovacuum would analyze or vacuum a covered table between a pin and its records and move
 	// the statistics the check compares: the database must run with it off.
 	var autovacuum string

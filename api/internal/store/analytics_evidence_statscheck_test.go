@@ -2293,6 +2293,23 @@ func TestEvidenceStatsCheckPlanDocuments(t *testing.T) {
 	if err := evOnlySeqScanOn(update(scan("Seq Scan", "runs", "")), "runs"); err != nil {
 		t.Errorf("a single Seq Scan on runs must pass: %v", err)
 	}
+	// A plain EXPLAIN of the landable UPDATE: the Seq Scan of runs carries subplans that aggregate a
+	// sorted generate_series Function Scan. That node has a "Function Name" and no "Relation Name",
+	// so it is not a scan of a relation and the plan still holds exactly one Seq Scan on runs.
+	genSeries := `{"Node Type": "Aggregate", "Parent Relationship": "SubPlan", "Subplan Name": "SubPlan 1", "Plans": [
+	  {"Node Type": "Sort", "Parent Relationship": "Outer", "Plans": [
+	    {"Node Type": "Function Scan", "Parent Relationship": "Outer", "Function Name": "generate_series", "Alias": "g"}]}]}`
+	withSubplans := func(sub string) []byte {
+		return update(`{"Node Type": "Seq Scan", "Parent Relationship": "Outer", "Relation Name": "runs", "Alias": "runs", "Plans": [` + sub + `]}`)
+	}
+	if err := evOnlySeqScanOn(withSubplans(genSeries), "runs"); err != nil {
+		t.Errorf("a Seq Scan on runs with generate_series subplans must pass: %v", err)
+	}
+	otherScan := `{"Node Type": "Aggregate", "Parent Relationship": "SubPlan", "Subplan Name": "SubPlan 1", "Plans": [
+	  {"Node Type": "Seq Scan", "Parent Relationship": "Outer", "Relation Name": "users", "Alias": "users"}]}`
+	if err := evOnlySeqScanOn(withSubplans(otherScan), "runs"); err == nil {
+		t.Error("a subplan that scans another relation must fail")
+	}
 	for name, child := range map[string]string{
 		"index scan":   scan("Index Scan", "runs", "runs_pkey"),
 		"bitmap scan":  scan("Bitmap Heap Scan", "runs", ""),

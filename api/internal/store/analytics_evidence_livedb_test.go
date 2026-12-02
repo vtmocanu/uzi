@@ -106,9 +106,13 @@ import (
 //     run id, and the ONE UPDATE of runs (its three changes folded into one statement, so no row
 //     is rewritten twice) runs with index, bitmap and index-only scans off after a plain EXPLAIN
 //     showed one Seq Scan of runs, on a connection with synchronize_seqscans = off and no parallel
-//     workers, with no other writer: no backend with an xid or xmin, no replication slot, no
-//     prepared transaction, asserted before and after the writes, at the start of every statistics
-//     pin and immediately before the rel-idx index build and the rel-final index drop), identical
+//     workers, with no other writer: no backend with an xid, no replication slot, no prepared
+//     transaction, and no backend with only a snapshot (an xmin) that outlasts a 5 s settle with a
+//     re-check every 50 ms, because a request whose 8 s client deadline expired is cancelled by pgx
+//     asynchronously and its backend can hold a snapshot for a moment. The check runs before and
+//     after the writes; in a paired or stats-only run, which needs a quiet database, it also runs at
+//     the start of every statistics pin and immediately before the rel-idx index build and the
+//     rel-final index drop, and an ordinary unpaired run skips those three), identical
 //     effective targets, identical collation and planner settings, one pinned database image
 //     digest. Equality is PROVEN by per-phase records; any mismatch is an instrument failure,
 //     never a measurement.
@@ -221,18 +225,24 @@ import (
 // command names its test with -run, so the harness and the call-site self-test below never run in
 // one invocation:
 //
-//	reference: UZI_ANALYTICS_PLAN_EVIDENCE=1 UZI_EVIDENCE_STATS_ONLY=1 UZI_EVIDENCE_SPEND=0 \
-//	  UZI_EVIDENCE_RESEED=0 UZI_EVIDENCE_LOG=ref.log go test -tags analyticsevidence -count=1 \
+//	reference: UZI_ANALYTICS_PLAN_EVIDENCE=1 UZI_TEST_DATABASE_URL=... UZI_EVIDENCE_STATS_ONLY=1 \
+//	  UZI_EVIDENCE_SPEND=0 UZI_EVIDENCE_RESEED=0 UZI_EVIDENCE_LOG=ref.log \
+//	  go test -tags analyticsevidence -count=1 -v -timeout 50m \
 //	  -run TestAnalyticsPlanEvidenceLiveDB ./internal/store
 //	measured side: the same with UZI_EVIDENCE_STATS_ONLY unset, UZI_EVIDENCE_STATS_REF=ref.log and
-//	  its own UZI_EVIDENCE_LOG, -run TestAnalyticsPlanEvidenceLiveDB
-//	compare: UZI_EVIDENCE_COMPARE_A=<log> UZI_EVIDENCE_COMPARE_B=<log> UZI_EVIDENCE_COMPARE_MODE=...
-//	  UZI_EVIDENCE_COMPARE_EXPECT=... go test -tags analyticsevidence -count=1 \
-//	  -run TestAnalyticsPlanEvidenceCompare ./internal/store
+//	  its own UZI_EVIDENCE_LOG (UZI_ANALYTICS_PLAN_EVIDENCE=1 and UZI_TEST_DATABASE_URL stay set),
+//	  -run TestAnalyticsPlanEvidenceLiveDB
+//	compare (reads two logs and needs no database; it skips when either log variable is unset, so
+//	  confirm --- PASS in the -v output): UZI_EVIDENCE_COMPARE_A=<log> UZI_EVIDENCE_COMPARE_B=<log>
+//	  UZI_EVIDENCE_COMPARE_MODE=... UZI_EVIDENCE_COMPARE_EXPECT=... \
+//	  go test -tags analyticsevidence -count=1 -v -run TestAnalyticsPlanEvidenceCompare ./internal/store
 //	self-test of the phase gate (throwaway database with autovacuum off, never a retained seed: it
 //	  reseeds and truncates; it refuses UZI_EVIDENCE_STATS_REF, UZI_EVIDENCE_STATS_ONLY and
-//	  UZI_EVIDENCE_KEEP=1, and never writes UZI_EVIDENCE_LOG): go test -tags analyticsevidence \
-//	  -count=1 -run TestAnalyticsEvidenceStatsCheckLiveDB ./internal/store
+//	  UZI_EVIDENCE_KEEP=1, and never writes UZI_EVIDENCE_LOG):
+//	  UZI_ANALYTICS_PLAN_EVIDENCE=1 UZI_TEST_DATABASE_URL=... go test -tags analyticsevidence \
+//	  -count=1 -v -timeout 50m -run TestAnalyticsEvidenceStatsCheckLiveDB ./internal/store
+//	  Without UZI_ANALYTICS_PLAN_EVIDENCE=1 the test skips and go test still prints ok, so read the
+//	  -v output for "--- PASS: TestAnalyticsEvidenceStatsCheckLiveDB" and treat "--- SKIP" as no run.
 //
 // Quality workloads run with jit = off like production (store.RunAnalyticsSnapshot); the store
 // Quality table recorded in PRD #4730 was JIT-on and is
@@ -2048,7 +2058,8 @@ type evReqStep struct{ auth, hist, cohort, latest, supporting time.Duration }
 
 // evReqState carries what a request's later statements take from its earlier ones: the history
 // start and the bounds computed from it. given is set when earliest was read in advance (the
-// plan-only capture, whose QueryRow returns no rows), so the history statement leaves it alone.
+// plan-only capture, whose QueryRow returns a zero row whose Scan returns nil, not "no rows"), so
+// the history statement leaves it alone.
 type evReqState struct {
 	earliest *time.Time
 	b        analytics.Bounds
@@ -2174,7 +2185,9 @@ func (h *evHarness) evRequestOps(spec evRelSpec, breakdown string) []evReqOp {
 
 // relRequestOnce runs the production request sequence (evRequestOps) through
 // store.RunAnalyticsSnapshot (8 s deadline, statement_timeout '8s', jit off), adding each
-// statement's time to its step of the returned evReqStep.
+// statement's time to its step of the returned evReqStep. A statement that times out has its elapsed
+// time (up to the 8 s deadline) added to its step as well, so the step medians that timeRequests
+// reports include timeouts.
 func (h *evHarness) relRequestOnce(spec evRelSpec, breakdown string) (time.Duration, evReqStep, error) {
 	h.attempt()
 	var st evReqStep
@@ -2217,7 +2230,8 @@ func evStats(d []time.Duration) (median, p95, maxD time.Duration) {
 
 // timeRequests measures the request sequence on the production pool (default plan_cache_mode).
 // A request that hits the 8 s deadline or statement_timeout is counted as a timeout and its
-// elapsed time kept; any other error fails the harness.
+// elapsed time kept; any other error fails the harness. The elapsed time of a timed-out statement
+// (up to the 8 s deadline) is added to its step, so the per-step medians include timeouts.
 func (h *evHarness) timeRequests(phase string, spec evRelSpec, breakdown string) {
 	h.t.Helper()
 	name := "rel-" + spec.name + "-" + breakdown
@@ -2662,7 +2676,7 @@ func (h *evHarness) reliabilityEvidence() (err error) {
 	h.logf("\n######## CANDIDATE: %s ########", evTerminalIdxDDL)
 	h.beginPhase("rel-idx")
 	// The index build is a write the statistics depend on: nothing but this connection may be writing.
-	if err := h.assertQuiescent("before the rel-idx index build"); err != nil {
+	if err := h.assertQuietIfRequired("before the rel-idx index build"); err != nil {
 		return err
 	}
 	start := time.Now()
@@ -2698,7 +2712,7 @@ func (h *evHarness) reliabilityEvidence() (err error) {
 		}
 	}
 	h.beginPhase("rel-final")
-	if err := h.assertQuiescent("before the rel-final index drop"); err != nil {
+	if err := h.assertQuietIfRequired("before the rel-final index drop"); err != nil {
 		return err
 	}
 	h.simple("DROP INDEX " + evTerminalIdxName)
@@ -2803,8 +2817,9 @@ func (h *evHarness) evRequestStmts(spec evRelSpec, breakdown string) []evStmt {
 			}
 		}
 		c := &evQueryCapture{}
-		// The capture refuses to run a :many query and answers a :one query with an empty row, so
-		// the error run returns is the capture's, not a failure; only the arguments it recorded matter.
+		// The capture refuses to run a :many query and answers a :one query with a zero row whose
+		// Scan returns nil, so the error run returns is the capture's, not a failure; only the
+		// arguments it recorded matter.
 		_ = op.run(h.ctx, store.New(c), st)
 		lits := make([]string, len(c.args))
 		for i, a := range c.args {
