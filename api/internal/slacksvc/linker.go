@@ -9,6 +9,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/slack-go/slack"
 
@@ -99,6 +102,90 @@ type Linker struct {
 	// onConfirmed is told the Slack id of a link that was just confirmed (PRD #4845), off the
 	// inbound path. Set once at startup, before the Linker handles anything.
 	onConfirmed func(slackID string)
+	// onLinkChanged is told every write that changed which uzi user a Slack id resolves to
+	// (PRD #4848). Set once at startup, before the Linker handles anything.
+	onLinkChanged LinkChangedFunc
+}
+
+// LinkChangedFunc is told that the link between a set of Slack ids and a uzi owner changed, so
+// whatever the App Home shows for those ids (or that owner) must be re-checked.
+//
+//   - slackIDs are every Slack id the write touched: the id confirmed or cleared, or the old and
+//     the new id of an auto-match.
+//   - owner is the uzi user the write concerned, or uuid.Nil when the writer could not name one
+//     (a link that was never confirmed has no owner a Home row could be keyed to). The ids still
+//     identify the rows to re-check.
+//
+// It is called AFTER the write committed, on its own goroutine, so a slow or panicking listener
+// can never hold up or break a link write. The listener must only record the change and return.
+// It is also called after a write that failed in a way that does not prove nothing was written (a
+// lost connection, a cancelled context): the write may have committed, and a spurious re-check is
+// harmless, while a missed one would leave the old link's Home view up.
+type LinkChangedFunc func(slackIDs []string, owner uuid.UUID)
+
+// SetOnLinkChanged registers the listener told when a link's Slack id or owner changed. It is
+// separate from SetOnLinkConfirmed, which is single-listener and bound to the notifier, and it
+// fires for Not me and auto-match as well as Confirm.
+func (l *Linker) SetOnLinkChanged(fn LinkChangedFunc) { l.onLinkChanged = fn }
+
+// linkOwnerStore is the optional read the linker uses to name the owner of a link it changed. It
+// is not part of LinkerStore (which fakes elsewhere implement); *store.Queries satisfies it. Without
+// it the hook still fires, with uuid.Nil as the owner.
+type linkOwnerStore interface {
+	GetConfirmedUserBySlackID(ctx context.Context, slackResolvedID pgtype.Text) (store.User, error)
+}
+
+// ownerOf is the active user whose CONFIRMED link resolves to slackID right now, or uuid.Nil when
+// there is none (or the read fails: the hook then carries the ids alone).
+func (l *Linker) ownerOf(ctx context.Context, slackID string) uuid.UUID {
+	rs, ok := l.store.(linkOwnerStore)
+	if !ok || l.onLinkChanged == nil { // nobody to tell: skip the read
+		return uuid.Nil
+	}
+	u, err := rs.GetConfirmedUserBySlackID(ctx, pgtype.Text{String: slackID, Valid: true})
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			l.logf("resolve link owner", err)
+		}
+		return uuid.Nil
+	}
+	return u.ID
+}
+
+// linkChanged tells the onLinkChanged listener, if any, on its own goroutine. Blank ids (an
+// auto-match that had no previous id) are dropped; with none left nothing is sent.
+func (l *Linker) linkChanged(owner uuid.UUID, ids ...string) {
+	fn := l.onLinkChanged
+	if fn == nil {
+		return
+	}
+	uniq := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			uniq = append(uniq, id)
+		}
+	}
+	if len(uniq) == 0 {
+		return
+	}
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				l.logger.Error("slack linker: link-changed listener panicked", "panic", Redact(fmt.Sprint(r)))
+			}
+		}()
+		fn(uniq, owner)
+	}()
+}
+
+// provablyUnwritten reports whether err proves the write changed nothing: the database answered
+// with an error of its own (a PgError: the statement failed and, in autocommit, rolled back, as a
+// unique-index collision does) or the row the write targets was not there. Any other error (a
+// dropped connection, a cancelled or timed-out context) leaves it unknown whether the write
+// committed.
+func provablyUnwritten(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) || errors.Is(err, pgx.ErrNoRows)
 }
 
 // SetOnLinkConfirmed registers the listener told when a Confirm press linked an account, so the
@@ -188,10 +275,18 @@ func (l *Linker) AutoMatch(ctx context.Context) {
 		if u.SlackResolvedID.Valid && u.SlackResolvedID.String == slackID {
 			continue
 		}
-		if _, err := l.store.SetUserSlackResolvedID(ctx, store.SetUserSlackResolvedIDParams{
+		_, err = l.store.SetUserSlackResolvedID(ctx, store.SetUserSlackResolvedIDParams{
 			SlackResolvedID: pgtype.Text{String: slackID, Valid: true},
 			ID:              u.ID,
-		}); err != nil {
+		})
+		if err == nil || !provablyUnwritten(err) {
+			// The user's link moved from the old id (when they had one) to the new: both ids'
+			// Home views, and the owner's, are stale. On an error that does not prove the write
+			// failed it may have committed, so the same ids go out. This is before the
+			// confirmation DM, so a slow Slack call never delays the re-check.
+			l.linkChanged(u.ID, u.SlackResolvedID.String, slackID)
+		}
+		if err != nil {
 			// A unique-index collision (another user already resolves to this id) or
 			// any other write error is non-fatal: skip this user.
 			l.logf("auto-match: cache resolved id", err)
@@ -254,24 +349,37 @@ func (l *Linker) HandleBlockAction(ctx context.Context, a BlockAction) {
 		n, err := l.store.ConfirmUserSlackLink(ctx, id)
 		if err != nil {
 			l.logf("confirm link", err)
+			if !provablyUnwritten(err) {
+				// The confirm may have committed: the owner is findable now if it did.
+				l.linkChanged(l.ownerOf(ctx, slackID), slackID)
+			}
 			return
 		}
 		if n > 0 {
 			if l.onConfirmed != nil {
 				go l.onConfirmed(slackID)
 			}
+			// The link is confirmed now, so the owner resolves.
+			l.linkChanged(l.ownerOf(ctx, slackID), slackID)
 			l.updateDM(ctx, a, "✅ Linked — run notifications will arrive here.")
 		} else {
 			// 0 rows: already confirmed, or the link was cleared / never existed.
 			l.updateDM(ctx, a, "This link was already handled.")
 		}
 	case ActionLinkReject:
+		// The owner is read BEFORE the clear: afterwards no row carries the id. A link that was
+		// never confirmed has no owner (uuid.Nil), and no Home row either.
+		owner := l.ownerOf(ctx, slackID)
 		n, err := l.store.ClearUserSlackLink(ctx, id)
 		if err != nil {
 			l.logf("clear link", err)
+			if !provablyUnwritten(err) {
+				l.linkChanged(owner, slackID) // the clear may have committed
+			}
 			return
 		}
 		if n > 0 {
+			l.linkChanged(owner, slackID)
 			l.updateDM(ctx, a, "Removed — uzi won't message you here.")
 		} else {
 			l.updateDM(ctx, a, "This link was already handled.")

@@ -1514,6 +1514,36 @@ describe("buildLeadSystemPrompt", () => {
     }
   });
 
+  it("issue #4919: the shared hygiene rule forbids copying the run's actual secret values", () => {
+    const flat = SECRET_FIXTURE_HYGIENE_APPEND.replace(/\s+/g, " ");
+    for (const clause of [
+      "NEVER copy an actual credential, token or configured secret value available in this run (provider credentials, secret run variables)",
+      "into tracked files, fixtures, snapshots, test output kept in the tree, or commit messages",
+      "Tests use independent synthetic data, never a secret value read from the environment and persisted",
+      "ordinary non-secret configuration values remain legitimate fixture inputs",
+      "match the exact values of the run's secret run variables and of a configured provider credential on the outgoing candidate",
+      "a copied value blocks publication even when it looks harmless",
+    ]) {
+      assert.ok(flat.includes(clause), clause);
+    }
+  });
+
+  it("issue #4919 guard: the hygiene rule carries no complete provider-token shape", () => {
+    // The alternatives of scripts/check-token-literals.sh PATTERN (gitleaks provider rules).
+    const tokenShape = new RegExp(
+      [
+        "glpat-[0-9A-Za-z_-]{20}",
+        "ghp_[0-9A-Za-z]{36}",
+        "github_pat_[0-9A-Za-z_]{82}",
+        "sk-ant-(api03|admin01)-[0-9A-Za-z_-]{93}AA",
+        "xoxb-[0-9]{10,13}-[0-9]{10,13}[0-9A-Za-z-]*",
+      ].join("|"),
+    );
+    // Calibration: a joined literal assembled at runtime is caught.
+    assert.match(`see ${"glpat-" + "A".repeat(20)} here`, tokenShape);
+    assert.doesNotMatch(SECRET_FIXTURE_HYGIENE_APPEND, tokenShape);
+  });
+
   it("PRD #457: the findings nudge is unconditional across run kinds", () => {
     // The tool name is the discoverability payload — assert it reaches the append on
     // the issue path AND a non-issue path, proving the push is not kind-gated.

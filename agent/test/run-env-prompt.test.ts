@@ -32,8 +32,13 @@ function assertClean(text: string): void {
   assert.ok(!text.includes("[31m") && !text.includes("title"), "an ANSI sequence body survived");
 }
 
+// Issue #4919: the fixed rule added outside the fence when any listed variable is secret.
+const SECRET_WRITE_RULE =
+  "Never write a secret variable's value, or output containing it, into a file, fixture, snapshot or commit message: the worker's checks match those exact values on an outgoing candidate and block publication.";
+
 function assertBlockFacts(prompt: string): void {
   assert.match(prompt, /<run_env_[0-9a-f]+>/);
+  assert.ok(prompt.includes(SECRET_WRITE_RULE), "a listed secret carries the no-write rule");
   assert.ok(prompt.includes("DB_PASSWORD"), "a secret's name is listed");
   assert.ok(prompt.includes("database login"));
   assert.ok(!prompt.includes(SECRET), "a secret value never appears");
@@ -110,6 +115,28 @@ describe("buildRunEnvBlock", () => {
 
   it("does not list a name the injection would refuse", () => {
     assert.equal(buildRunEnvBlock([v("PATH"), v("lowercase")]), "");
+  });
+
+  it("issue #4919: a listed secret adds the no-write rule on its own line, before the fence opens", () => {
+    const lines = buildRunEnvBlock(VARS).split("\n");
+    const open = lines.findIndex((l) => /^<run_env_[0-9a-f]+>$/.test(l));
+    const close = lines.findIndex((l) => /^<\/run_env_[0-9a-f]+>$/.test(l));
+    const rule = lines.indexOf(SECRET_WRITE_RULE);
+    assert.ok(open > 0 && close > open, "the fence delimiters are standalone lines");
+    assert.equal(rule, open - 1, "the rule is the line immediately before the open delimiter");
+    assert.equal(lines.filter((l) => l.includes(SECRET_WRITE_RULE)).length, 1, "the rule appears once, outside the fence");
+  });
+
+  it("issue #4919: no no-write rule when only plain variables are listed", () => {
+    const block = buildRunEnvBlock([v("REGION"), v("ZONE")]);
+    assert.notEqual(block, "");
+    assert.ok(!block.includes(SECRET_WRITE_RULE));
+  });
+
+  it("issue #4919: no no-write rule when the only secret's name is not listable", () => {
+    const block = buildRunEnvBlock([v("REGION"), v("PATH", { value: SECRET, secret: true }), v("lowercase", { value: SECRET, secret: true })]);
+    assert.match(block, /- REGION \(repo scope\)/);
+    assert.ok(!block.includes(SECRET_WRITE_RULE));
   });
 });
 

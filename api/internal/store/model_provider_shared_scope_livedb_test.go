@@ -1386,8 +1386,10 @@ func TestSharedCatalogueRacesLiveDB(t *testing.T) {
 	if n, err := q.CountSharedModelProviders(ctx); err != nil || n != cap {
 		t.Errorf("CountSharedModelProviders after the operator create = %d (%v), want %d", n, err, cap)
 	}
-	if got := scalar[int](ctx, t, pool, `SELECT count(*) FROM model_providers WHERE owner_user_id IS NULL AND credential_mode = 'operator_key'`); got < 1 {
-		t.Errorf("organization-funded definitions after the create = %d, want at least 1", got)
+	// Read the freed slot's filler by name. The racers above alternate modes, so organization-funded rows
+	// can already exist and a count over the mode could pass whatever mode this create used.
+	if got := scalar[string](ctx, t, pool, `SELECT credential_mode FROM model_providers WHERE owner_user_id IS NULL AND name = $1`, "operator-fills-the-slot"); got != "operator_key" {
+		t.Errorf("credential_mode of the definition created into the freed slot = %q, want %q", got, "operator_key")
 	}
 	for _, operator := range []bool{false, true} {
 		if ok, err := create(fmt.Sprintf("over-cap-%t", operator), cap, operator); err != nil || ok {

@@ -1,7 +1,7 @@
 # PRD #4848: Slack App Home dashboard
 
 **Issue**: #4848
-**Status**: Draft
+**Status**: Done (2026-12-01; M1 and M2 implemented and reviewed on `agent/issue-4848`; live Slack checks are the maintainer's, #4851)
 **Priority**: Medium
 **Umbrella**: #4844
 **Blocked by**: #4845 (live run card: `RunCardSource`, `cardView`, `slackBudget`, `VerifiedDM`, the anchor fence `(run_id, channel_id, root_ts)`)
@@ -107,3 +107,48 @@ Acceptance examples:
 - **D6. Links, not actions, in v1.** Gate decisions stay thread-bound (`gate_ts`), and #4846/#4847 own control and modal semantics; Home buttons only navigate.
 - **D7. Always publish an empty view to an unlinked identity.** Slack keeps the last published view, so "publish nothing" would leave a previous owner's runs visible after unlink, deactivation or relink. Rejected: publishing nothing.
 - **D8. Web links first, thread permalinks only when verified and cached.** A permalink costs an API call and can point at an invalidated anchor; the web link is always correct. Rejected: always linking the stored anchor; fetching every permalink on every publish.
+
+### Implementation decisions (recorded at close-out)
+
+Where the shipped M1 and M2 work departs from the text above or fills a gap in it. The letters follow the implementation plan, so the gaps are the items withdrawn during planning (listed below).
+
+- (a) `HomeData` adds two fields to the module 1 shape: `MoreDecisions` and `ReadAt`.
+- (b) The "More decisions waiting in uzi" line also shows when the decision fetch was full or the run list holds a decision that is not displayed, not only when more than 10 decisions survive the revising filter.
+- (c) The Runs list's kind filter applies to decisions too, so a run kind the Runs page hides never shows under Waiting on you.
+- (d) A ledger row populated for another owner or generation is cleared first and never overwritten by the next owner's fence.
+- (g) The ledger has columns beyond module 3's list: `install_key` (part of the key), `publish_seq`, `pending_publish`, `ambiguous_until`, `latest_send_at` and `last_clear_at`.
+- (h) The status glyph and the held-line facts are shared with the run card.
+- (i) `overlayListDecorations` takes `(ctx, items)` instead of the request.
+- (j) `homeLinkBlocks` is a static view, and the static neutral `homeBlankBlocks` is the empty view for a Slack id that is currently linked.
+- (k) Deactivating an account also fires the link-change hook.
+- (m) One MR-link helper is shared with the card.
+- (n) Populated publishes carry the view hash.
+- (o) The change index is process-local, as D4 says, and is not read from `slack_home_views` as module 3 says; a restart forgets it and revocation relies on the persisted ledger alone.
+- (p) A null `mr_web_url` shows no MR link, as on the web.
+- (r) Each publish carries a per-publish nonce.
+- (s) The end-to-end decision proof (real open-decision SQL with the real revising detection) lives in `workersvc`, not `store`.
+- (t) The hashless bootstrap takes two calls: a neutral view whose acknowledgement returns the hash, then the populated publish.
+- (v) Ledger rows are per installation, keyed `enterprise_id|team_id|app_id`, and the table key is `(install_key, slack_user_id)`.
+- (w) A ledger row is retired only once every ambiguous populated request on it is 24 hours past its `latest_send_at`.
+- (x) Clears are exempt from the 10 second per-Slack-id spacing.
+- (y) A relinked Slack id is populated for the new owner only after an empty view sent after the previous owner's `latest_send_at`; while the new owner stays linked, a late application of the previous owner's ambiguous request is prevented only by Slack's hash compare-and-swap.
+- (z) The `hash_conflict` re-run is exempt from spacing, and the bootstrap pair counts as one publish.
+- (aa) Opens beyond 4096 pending are dropped and a sweep is requested.
+- (ab) Clears and courtesy views are recheck requests against the current link.
+- (ac) Opens carry the installation they originated in and change jobs carry their index entry's installation; either is dropped on a mismatch.
+- (ad) The link-change hooks also pass the owner, and the publisher rechecks every populated row of that owner.
+
+Withdrawn during planning, with nothing shipped under them:
+
+- (e) Claiming only mismatched rows in the re-check; the claim stays literal to module 4 (up to 200 rows, `checked_at` advanced on every row examined).
+- (f), (l) and (q): withdrawn before implementation.
+- (u) A database-lock fence, replaced by the final-read fence plus the serialized clear: a revocation that commits after the fence's read allows at most one send, which the queued clear then overwrites.
+
+Implementation notes:
+
+- With no bot token the publisher idles quietly: queued clears are kept, opens are dropped, and it looks again every 5 minutes.
+- Permalink fills are also queued when a refresh is skipped as unchanged, so a re-anchored row whose link was a web link before and is one now can still regain its thread link.
+- The viewer index is also set for an open whose render equals the last acknowledged one.
+- The publisher, like the run notifier, does not consult `slack_enabled`.
+- Permalink fills are bounded at 10 calls per refresh (module 3 "Links" says per publish), since a refresh skipped as unchanged also queues them; the 10-second spacing, the 10-minute failure memo and the `chat.getPermalink` budget still bound the total.
+- Cached permalinks are evicted when a run is re-anchored (the #4845 swap). An invalidated anchor is not evicted (module 3 says it is), but it can never be shown: the anchor query returns live anchors only, and a swap installs new coordinates.

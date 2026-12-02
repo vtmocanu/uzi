@@ -392,10 +392,37 @@ type AnalyticsReliabilityNeedsLandingDTO struct {
 	Caveat string `json:"caveat"`
 }
 
+// AnalyticsReliabilitySupportingLatestDTO is one supporting kind's most recent failure over its
+// lifetime (not bounded by the window), restricted by the repo and harness filters.
+type AnalyticsReliabilitySupportingLatestDTO struct {
+	FailedAt time.Time `json:"failed_at"`
+	RunID    string    `json:"run_id"`
+	Origin   string    `json:"origin"`
+	UserID   string    `json:"user_id"`
+}
+
+// AnalyticsReliabilitySupportingKindDTO is one supporting run kind's failures. Finished and
+// Failed count the window's terminal runs of that kind (the created_at cohort, the same failure
+// predicate as the delivery figures); Latest is its lifetime latest failure, null when the scope
+// has none. None of these numbers is part of any delivery figure.
+type AnalyticsReliabilitySupportingKindDTO struct {
+	Kind     string                                   `json:"kind"`
+	Finished int64                                    `json:"finished"`
+	Failed   int64                                    `json:"failed"`
+	Latest   *AnalyticsReliabilitySupportingLatestDTO `json:"latest"`
+}
+
+// AnalyticsReliabilitySupportingFailuresDTO lists the supporting kinds the request's kind
+// filter selects, in the fixed order cross_check, judge, chat, eval_trial, eval_grade. Kinds is
+// empty, never null, when the filter selects none.
+type AnalyticsReliabilitySupportingFailuresDTO struct {
+	Kinds []AnalyticsReliabilitySupportingKindDTO `json:"kinds"`
+}
+
 // AnalyticsReliabilityDTO is the Reliability response: the calendar envelope plus every panel.
 // Applicable is false, with Reason "supporting_kinds_only", when the kind filter selects no
-// delivery kind: every count is then zero and every rate null with reason "not_applicable",
-// which is not a zero failure rate.
+// delivery kind: every delivery count is then zero and every rate null with reason
+// "not_applicable", which is not a zero failure rate. SupportingFailures is still populated then.
 type AnalyticsReliabilityDTO struct {
 	AnalyticsEnvelopeDTO
 	// SelectedUser matches the options response: "all" for an admin response spanning every
@@ -413,6 +440,10 @@ type AnalyticsReliabilityDTO struct {
 	// LatestFailure is null when the scope has no failure (never a zero timestamp).
 	LatestFailure *AnalyticsReliabilityLatestFailureDTO `json:"latest_failure"`
 	NeedsLanding  AnalyticsReliabilityNeedsLandingDTO   `json:"needs_landing"`
+	// SupportingFailures is the per-supporting-kind failure panel (issue #4898), never folded into
+	// a delivery figure. Always present on a live response; absent on a stored all-time document
+	// built before it existed.
+	SupportingFailures *AnalyticsReliabilitySupportingFailuresDTO `json:"supporting_failures,omitempty"`
 }
 
 // AnalyticsSpendDTO is the Spend response: the calendar envelope plus every panel. Chat runs

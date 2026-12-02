@@ -4,6 +4,8 @@ package store_test
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,6 +70,16 @@ import (
 //	                        UZI_EVIDENCE_QUALITY_SEED=1 UZI_EVIDENCE_SPEND=0
 //	                        UZI_EVIDENCE_RELIABILITY=0 UZI_EVIDENCE_KEEP=1 (the Reliability
 //	                        phase rewrites fail_origin, which the Quality statements read).
+//
+// The Reliability phase also logs comparison-only evidence lines (no behaviour change, no extra
+// ANALYZE): EVIDENCE-ENV and PLANNER-SETTINGS once; INPUT-FINGERPRINT (row counts, index
+// definitions, runs by kind/status/fail_origin, recovery tables by state, value distributions of
+// the non-uuid, non-timestamp, non-json, non-bytea columns) before and after the landable step;
+// PLAN-SHAPE-INVENTORY (the required group/workload/stmt/mode keys, taken before UZI_EVIDENCE_ONLY
+// filters) and one PLAN-SHAPE line per EXPLAIN (sql and args md5, full pre-order plan-node tree
+// without timings); INDEX-FINGERPRINT (the effective index definitions) at rel-base and rel-idx; and
+// PLANNER-STATS after the ANALYZE before rel-base and before rel-idx (diagnostic only, never an
+// equality input).
 //
 // Quality workloads run with jit = off like production (store.RunAnalyticsSnapshot); the store
 // Quality table recorded in PRD #4730 was JIT-on and is
@@ -353,6 +365,9 @@ type evHarness struct {
 	topOwner uuid.UUID
 	runs     int
 	modes    []string
+	// shapeGroup labels the PLAN-SHAPE lines (rel-base, sup-base, rel-idx); empty falls back to
+	// the measure phase.
+	shapeGroup string
 	// jitOff mirrors the production snapshot (store.RunAnalyticsSnapshot sets jit = off) for the
 	// Reliability phase; the Spend phase keeps the server default so its figures stay comparable.
 	// The Quality workloads switch jit off per workload (evWorkload.jitOff), whatever this says.
@@ -1063,6 +1078,12 @@ func (h *evHarness) measure(phase string, w evWorkload, modes []string, fullPlan
 			var pid int64
 			h.scalar(`SELECT current_setting('jit'), pg_backend_pid()`, &jit, &pid)
 			p := h.explain(mode, st)
+			group := h.shapeGroup
+			if group == "" {
+				group = phase
+			}
+			h.logf("PLAN-SHAPE group=%s key=%s/%s/%s workload=%s stmt=%s mode=%s sql=%s args=%s tree=%s",
+				group, w.name, st.name, mode, w.name, st.name, mode, evMD5(st.sql), evMD5(st.args), p.tree)
 			if h.onPlan != nil {
 				h.onPlan(w, mode, st, p)
 			}
@@ -1221,6 +1242,7 @@ type evPlan struct {
 	sortDisk              int
 	totalMs               float64
 	root                  map[string]any // the EXPLAIN plan root, for checks that need the tree
+	tree                  string         // complete pre-order node list (evShapeNodes), no timings or rows
 }
 
 func (p *evPlan) loopsOf(label string) float64 {
@@ -1283,6 +1305,9 @@ func (h *evHarness) explain(mode string, st evStmt) *evPlan {
 	p.root = root
 	p.sharedHit, p.sharedRead = int64(evNum(root, "Shared Hit Blocks")), int64(evNum(root, "Shared Read Blocks"))
 	p.walk(root, 0)
+	var nodes []string
+	evShapeNodes(root, 0, &nodes)
+	p.tree = strings.Join(nodes, ";")
 	return p
 }
 
@@ -1465,6 +1490,9 @@ type evRelSpec struct {
 	reveal     bool // the admin route with user=<uuid>: owner-shaped statement, repo names revealed
 	breakdowns []string
 	idx        bool // re-measured with the runs_terminal_end_idx candidate
+	// supportingOnly (issue #4898) is the production kind=supporting request shape: authorize,
+	// ComputeBounds(now, UTC, window, nil) and only the supporting-failures statement.
+	supportingOnly bool
 }
 
 func evRepoArg(id uuid.UUID) pgtype.UUID {
@@ -1700,11 +1728,12 @@ func (h *evHarness) relSpecs() ([]evRelSpec, []evLatestSpec) {
 	return specs, latest
 }
 
-type evReqStep struct{ auth, hist, cohort, latest time.Duration }
+type evReqStep struct{ auth, hist, cohort, latest, supporting time.Duration }
 
 // relRequestOnce runs the production request sequence through store.RunAnalyticsSnapshot (8 s
 // deadline, statement_timeout '8s', jit off): the authorize-equivalent reads, the history start,
-// the cohort statement plus its document decode, and the latest-failure statement.
+// the cohort statement plus its document decode, the latest-failure statement and (issue #4898)
+// the supporting-failures statement.
 func (h *evHarness) relRequestOnce(spec evRelSpec, breakdown string) (time.Duration, evReqStep, error) {
 	var st evReqStep
 	kinds := runkind.Delivery()
@@ -1731,6 +1760,17 @@ func (h *evHarness) relRequestOnce(spec evRelSpec, breakdown string) (time.Durat
 			}
 		}
 		st.auth = time.Since(t0)
+		if spec.supportingOnly {
+			// The production supporting-only path: no history start, no cohort, no latest-failure read.
+			b, err := analytics.ComputeBounds(h.now, time.UTC, spec.window, nil)
+			if err != nil {
+				return err
+			}
+			t0 = time.Now()
+			err = evSupportingRead(ctx, s.Q, spec, b)
+			st.supporting = time.Since(t0)
+			return err
+		}
 		t0 = time.Now()
 		earliest, err := evRelHistory(ctx, s.Q, spec)
 		if err != nil {
@@ -1762,6 +1802,16 @@ func (h *evHarness) relRequestOnce(spec evRelSpec, breakdown string) (time.Durat
 			_, err = s.Q.AnalyticsAllLatestFailure(ctx, store.AnalyticsAllLatestFailureParams{RepoID: evRepoArg(spec.repo), Kinds: kinds})
 		}
 		st.latest = time.Since(t0)
+		if err != nil {
+			return err
+		}
+		if !evSupportingOn() {
+			return nil
+		}
+		// Issue #4898: the supporting-failures statement, after the latest-failure read on the same snapshot.
+		t0 = time.Now()
+		err = evSupportingRead(ctx, s.Q, spec, b)
+		st.supporting = time.Since(t0)
 		return err
 	})
 	return time.Since(start), st, err
@@ -1792,7 +1842,7 @@ func (h *evHarness) timeRequests(phase string, spec evRelSpec, breakdown string)
 		return
 	}
 	warm, n := 3, h.runs
-	var totals, auth, hist, cohort, latest []time.Duration
+	var totals, auth, hist, cohort, latest, supporting []time.Duration
 	timeouts, warmTimeouts := 0, 0
 	for i := 0; i < warm+n; i++ {
 		d, st, err := h.relRequestOnce(spec, breakdown)
@@ -1816,24 +1866,247 @@ func (h *evHarness) timeRequests(phase string, spec evRelSpec, breakdown string)
 			timeouts++
 		}
 		totals, auth, hist, cohort, latest = append(totals, d), append(auth, st.auth), append(hist, st.hist), append(cohort, st.cohort), append(latest, st.latest)
+		supporting = append(supporting, st.supporting)
 	}
 	med, p95, mx := evStats(totals)
 	ma, _, _ := evStats(auth)
 	mh, _, _ := evStats(hist)
 	mc, _, _ := evStats(cohort)
 	ml, _, _ := evStats(latest)
-	h.logf("REQUEST %s%s %s n=%d timeouts=%d warm_timeouts=%d total median=%.1fms p95=%.1fms max=%.1fms | step medians: auth=%.1fms history=%.1fms cohort+decode=%.1fms latest=%.1fms",
-		os.Getenv("UZI_EVIDENCE_LABEL"), phase, name, len(totals), timeouts, warmTimeouts, ms(med), ms(p95), ms(mx), ms(ma), ms(mh), ms(mc), ms(ml))
+	msup, _, _ := evStats(supporting)
+	h.logf("REQUEST %s%s %s n=%d timeouts=%d warm_timeouts=%d total median=%.1fms p95=%.1fms max=%.1fms | step medians: auth=%.1fms history=%.1fms cohort+decode=%.1fms latest=%.1fms supporting=%.1fms",
+		os.Getenv("UZI_EVIDENCE_LABEL"), phase, name, len(totals), timeouts, warmTimeouts, ms(med), ms(p95), ms(mx), ms(ma), ms(mh), ms(mc), ms(ml), ms(msup))
+}
+
+// ---- comparison-only evidence lines (see the header) ----
+
+func evMD5(s string) string {
+	sum := md5.Sum([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// evShapeNodes appends the pre-order node list of an EXPLAIN plan tree, one entry per node:
+// <depth>:<Node Type>[,join=..][,rel=..][,idx=..][,strat=..][,parent=..].
+func evShapeNodes(n map[string]any, depth int, out *[]string) {
+	s := fmt.Sprintf("%d:%s", depth, evStr(n, "Node Type"))
+	for _, f := range [...]struct{ key, label string }{
+		{"Join Type", "join"}, {"Relation Name", "rel"}, {"Index Name", "idx"},
+		{"Strategy", "strat"}, {"Parent Relationship", "parent"},
+	} {
+		if v := evStr(n, f.key); v != "" {
+			s += "," + f.label + "=" + v
+		}
+	}
+	*out = append(*out, s)
+	for _, k := range evKids(n) {
+		evShapeNodes(k, depth+1, out)
+	}
+}
+
+// logShapeInventory logs the required PLAN-SHAPE keys of a workload list: every statement in both
+// plan modes (measure EXPLAINs both whatever its modes argument says).
+func (h *evHarness) logShapeInventory(group string, ws []evWorkload) {
+	for _, w := range ws {
+		for _, st := range w.stmts {
+			for _, mode := range []string{"custom", "generic"} {
+				h.logf("PLAN-SHAPE-INVENTORY group=%s key=%s/%s/%s", group, w.name, st.name, mode)
+			}
+		}
+	}
+}
+
+func (h *evHarness) logEvidenceEnv() {
+	e := os.Getenv
+	h.logf("EVIDENCE-ENV ONLY=%s REL_INDEX=%s RUNS=%d RESEED=%s KEEP=%s SPEND=%s SUPPORTING=%s MODES=%s",
+		e("UZI_EVIDENCE_ONLY"), e("UZI_EVIDENCE_REL_INDEX"), h.runs, e("UZI_EVIDENCE_RESEED"),
+		e("UZI_EVIDENCE_KEEP"), e("UZI_EVIDENCE_SPEND"), e("UZI_EVIDENCE_SUPPORTING"), strings.Join(h.modes, ","))
+}
+
+func (h *evHarness) logPlannerSettings() {
+	var s string
+	h.scalar(`SELECT coalesce(string_agg(name||'='||setting, ';' ORDER BY name), '') FROM pg_settings
+	 WHERE category LIKE 'Query Tuning%' OR name IN ('jit','work_mem','shared_buffers')`, &s)
+	h.logf("PLANNER-SETTINGS %s", s)
+}
+
+// evFingerprintTables are the tables the input fingerprints and planner stats cover.
+var evFingerprintTables = []string{"runs", "users", "repos", "cross_checks", "run_reviews", "judge_skips",
+	"recovery_custody_holds", "recovery_captures"}
+
+// evRecoveryStateTables carry a `state` column (migration 00223_recovery_archive.sql).
+var evRecoveryStateTables = map[string]bool{"recovery_custody_holds": true, "recovery_captures": true}
+
+// evQuery runs one single-row query on the pinned connection and returns the error instead of
+// failing the test: the fingerprint and stats lines are evidence, so one unreadable column logs
+// itself rather than aborting the measurement.
+func (h *evHarness) evQuery(sql string, dst ...any) error {
+	return h.conn.QueryRow(h.ctx, sql, pgx.QueryExecModeSimpleProtocol).Scan(dst...)
+}
+
+func (h *evHarness) tableExists(table string) bool {
+	var ok bool
+	h.scalar(fmt.Sprintf(`SELECT to_regclass(%s) IS NOT NULL`, evQuoteLit(table)), &ok)
+	return ok
+}
+
+func evQuoteLit(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+
+// inputFingerprint logs the stable inputs of the measured statements: exact row counts, effective
+// index definitions, runs grouped by kind/status/fail_origin, the recovery tables by state and the
+// value distribution of every non-uuid, non-timestamp, non-date, non-json, non-bytea column.
+// Generated UUIDs and wall-clock timestamps are excluded.
+func (h *evHarness) inputFingerprint(label string) {
+	h.t.Helper()
+	start := time.Now()
+	defer func() { h.logf("INPUT-FINGERPRINT %s took %s", label, time.Since(start).Round(time.Millisecond)) }()
+	for _, t := range evFingerprintTables {
+		if !h.tableExists(t) {
+			h.logf("INPUT-FINGERPRINT %s rows %s=absent", label, t)
+			continue
+		}
+		var n int64
+		h.scalar("SELECT count(*) FROM "+pgx.Identifier{t}.Sanitize(), &n)
+		h.logf("INPUT-FINGERPRINT %s rows %s=%d", label, t, n)
+	}
+	h.indexDefs("INPUT-FINGERPRINT " + label + " indexes")
+	if h.tableExists("runs") {
+		var raw, sum string
+		var groups int64
+		h.scalar(`SELECT coalesce(string_agg(kind || '|' || status || '|' || coalesce(fail_origin, '<null>') || '|' || c, ';' ORDER BY kind, status, fail_origin), ''),
+		 coalesce(md5(string_agg(kind || '|' || status || '|' || coalesce(fail_origin, '<null>') || '|' || c, ';' ORDER BY kind, status, fail_origin)), 'none'),
+		 count(*)
+		 FROM (SELECT kind::text AS kind, status::text AS status, fail_origin::text AS fail_origin, count(*) AS c FROM runs GROUP BY 1, 2, 3) g`, &raw, &sum, &groups)
+		h.logf("INPUT-FINGERPRINT %s runs-by-kind-status-origin %s n=%d", label, sum, groups)
+		h.logf("INPUT-FINGERPRINT %s runs-by-kind-status-origin-rows %s", label, raw)
+	}
+	for _, t := range evFingerprintTables {
+		if !evRecoveryStateTables[t] {
+			continue
+		}
+		if !h.tableExists(t) {
+			h.logf("INPUT-FINGERPRINT %s by-state %s.state=absent", label, t)
+			continue
+		}
+		var s string
+		h.scalar(fmt.Sprintf(`SELECT coalesce(string_agg(state || '=' || c, ';' ORDER BY state), '') FROM (SELECT state::text AS state, count(*) AS c FROM %s GROUP BY 1) g`,
+			pgx.Identifier{t}.Sanitize()), &s)
+		h.logf("INPUT-FINGERPRINT %s by-state %s.state=%s", label, t, s)
+	}
+	for _, t := range evFingerprintTables {
+		if !h.tableExists(t) {
+			continue
+		}
+		for _, col := range h.distColumns(t) {
+			var sum string
+			var distinct int64
+			err := h.evQuery(fmt.Sprintf(`SELECT coalesce(md5(string_agg(coalesce(v::text, '<null>') || '#' || c::text, ',' ORDER BY v::text NULLS FIRST, c)), 'empty'), count(*)
+			 FROM (SELECT v, count(*) AS c FROM (SELECT %s AS v FROM %s) x GROUP BY v) y`,
+				pgx.Identifier{col}.Sanitize(), pgx.Identifier{t}.Sanitize()), &sum, &distinct)
+			if err != nil {
+				h.logf("INPUT-FINGERPRINT %s dist %s.%s=error distinct=0 err=%v", label, t, col, err)
+				continue
+			}
+			h.logf("INPUT-FINGERPRINT %s dist %s.%s=%s distinct=%d", label, t, col, sum, distinct)
+		}
+	}
+}
+
+// indexDefs logs, per covered table, an md5 of its ordered index definitions with validity under
+// the given line prefix.
+func (h *evHarness) indexDefs(prefix string) {
+	h.t.Helper()
+	for _, t := range evFingerprintTables {
+		if !h.tableExists(t) {
+			h.logf("%s %s=absent", prefix, t)
+			continue
+		}
+		var sum string
+		h.scalar(fmt.Sprintf(`SELECT coalesce(md5(string_agg(i.indexdef || ' valid=' || x.indisvalid, E'\n' ORDER BY i.indexname)), 'none')
+		 FROM pg_indexes i JOIN pg_index x ON x.indexrelid = (quote_ident(i.schemaname) || '.' || quote_ident(i.indexname))::regclass
+		 WHERE i.schemaname = current_schema() AND i.tablename = %s`, evQuoteLit(t)), &sum)
+		h.logf("%s %s=%s", prefix, t, sum)
+	}
+}
+
+// distColumns lists the columns of a table whose values are stable inputs (not uuid, timestamp,
+// date, json or bytea), in ordinal order.
+func (h *evHarness) distColumns(table string) []string {
+	rows, err := h.conn.Query(h.ctx, `SELECT column_name::text FROM information_schema.columns
+	 WHERE table_schema = current_schema() AND table_name = $1
+	   AND data_type NOT IN ('uuid', 'timestamp with time zone', 'timestamp without time zone', 'date', 'json', 'jsonb', 'bytea')
+	 ORDER BY ordinal_position`, table)
+	if err != nil {
+		h.t.Fatalf("list columns of %s: %v", table, err)
+	}
+	cols, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		h.t.Fatalf("list columns of %s: %v", table, err)
+	}
+	return cols
+}
+
+// plannerStats logs, per covered table, the planner inputs after an ANALYZE: reltuples, relpages,
+// the analyze timestamps, the pg_stats row count and an md5 of the ordered pg_stats rows; for runs
+// also one line per column of interest. Diagnostic only: two ANALYZEs sample differently, so these
+// never gate a comparison.
+func (h *evHarness) plannerStats(phase string) {
+	h.t.Helper()
+	for _, t := range evFingerprintTables {
+		if !h.tableExists(t) {
+			h.logf("PLANNER-STATS %s %s absent", phase, t)
+			continue
+		}
+		lit := evQuoteLit(t)
+		var tuples float64
+		var pages, statRows int64
+		var la, laa, statMD5 string
+		if err := h.evQuery(fmt.Sprintf(`SELECT c.reltuples::float8, c.relpages::bigint,
+		   coalesce((SELECT last_analyze::text FROM pg_stat_user_tables WHERE relid = c.oid), 'n/a'),
+		   coalesce((SELECT last_autoanalyze::text FROM pg_stat_user_tables WHERE relid = c.oid), 'n/a'),
+		   (SELECT count(*) FROM pg_stats s WHERE s.schemaname = current_schema() AND s.tablename = %[1]s),
+		   (SELECT coalesce(md5(string_agg(format('%%s|%%s|%%s|%%s|%%s|%%s|%%s|%%s', attname, inherited, null_frac, n_distinct, correlation, most_common_vals::text, most_common_freqs::text, histogram_bounds::text), E'\n' ORDER BY attname, inherited)), 'none')
+		    FROM pg_stats s WHERE s.schemaname = current_schema() AND s.tablename = %[1]s)
+		 FROM pg_class c WHERE c.oid = to_regclass(%[1]s)`, lit), &tuples, &pages, &la, &laa, &statRows, &statMD5); err != nil {
+			h.logf("PLANNER-STATS %s %s error err=%v", phase, t, err)
+			continue
+		}
+		h.logf("PLANNER-STATS %s %s reltuples=%.0f relpages=%d last_analyze=%s last_autoanalyze=%s pg_stats_rows=%d pg_stats_md5=%s",
+			phase, t, tuples, pages, la, laa, statRows, statMD5)
+	}
+	if !h.tableExists("runs") {
+		return
+	}
+	for _, col := range []string{"kind", "status", "user_id", "repo_id", "created_at", "finished_at", "status_since", "fail_origin"} {
+		var line string
+		err := h.evQuery(fmt.Sprintf(`SELECT format('null_frac=%%s n_distinct=%%s correlation=%%s mcv_md5=%%s mcf_md5=%%s hist_md5=%%s',
+		   null_frac, n_distinct, correlation, coalesce(md5(most_common_vals::text), '<null>'),
+		   coalesce(md5(most_common_freqs::text), '<null>'), coalesce(md5(histogram_bounds::text), '<null>'))
+		 FROM pg_stats WHERE schemaname = current_schema() AND tablename = 'runs' AND attname = %s AND NOT inherited`, evQuoteLit(col)), &line)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			h.logf("PLANNER-STATS %s runs.%s absent", phase, col)
+		case err != nil:
+			h.logf("PLANNER-STATS %s runs.%s error err=%v", phase, col, err)
+		default:
+			h.logf("PLANNER-STATS %s runs.%s %s", phase, col, line)
+		}
+	}
 }
 
 func (h *evHarness) reliabilityEvidence() {
 	h.t.Helper()
+	h.logEvidenceEnv()
+	h.inputFingerprint("pre-landable")
 	h.landableStep()
+	h.inputFingerprint("post-landable")
 	h.jitOff = true
 	h.simple(`SET jit = off`)
+	h.logPlannerSettings()
 	h.logf("Reliability phase runs with jit = off, as store.RunAnalyticsSnapshot does")
 	h.simple("DROP INDEX IF EXISTS " + evTerminalIdxName)
 	h.simple(`ANALYZE runs`)
+	h.indexDefs("INDEX-FINGERPRINT rel-base")
+	h.plannerStats("rel-base")
 	var idxList string
 	h.scalar(`SELECT string_agg(indexname || '=' || pg_relation_size(indexname::regclass), ' ' ORDER BY indexname) FROM pg_indexes WHERE tablename = 'runs'`, &idxList)
 	h.logf("runs indexes (bytes): %s", idxList)
@@ -1849,16 +2122,66 @@ func (h *evHarness) reliabilityEvidence() {
 	for _, ls := range latest {
 		ws = append(ws, h.latestWorkloads(ls)...)
 	}
+	h.logShapeInventory("rel-base", ws)
+	var idxWs []evWorkload
+	for _, w := range ws {
+		if w.idx {
+			idxWs = append(idxWs, w)
+		}
+	}
+	h.logShapeInventory("rel-idx", idxWs)
 	ws = evOnly(ws)
 
 	h.logf("\n######## RELIABILITY BASELINE (no %s) ########", evTerminalIdxName)
+	h.shapeGroup = "rel-base"
 	for _, w := range ws {
 		h.measure("rel-base", w, h.modes, true)
 	}
+	h.shapeGroup = ""
 	h.logf("\n######## RELIABILITY REQUEST-LEVEL (baseline) ########")
 	for _, sp := range specs {
 		for _, bd := range sp.breakdowns {
 			h.timeRequests("rel-base", sp, bd)
+		}
+	}
+	if evSupportingOn() {
+		// The statement-level supporting additions (the population scans, the sup- workloads and
+		// the supporting-only request shapes) run here, so no candidate work precedes the
+		// statement-level baseline above (review NB-1). The request-level rows above already
+		// include the supporting step by design (relRequestOnce times it after the latest
+		// read), so their per-step medians are not base-equivalent: later iterations follow a
+		// supporting read. Planner statistics still differ between two databases, since each
+		// side's ANALYZE samples on its own.
+		supAll := h.supportingWorkloads()
+		h.logShapeInventory("sup-base", supAll)
+		sws := evOnly(supAll)
+		h.logSupportingSettings("rel-base")
+		prevOnPlan := h.onPlan
+		h.onPlan = func(w evWorkload, mode string, st evStmt, p *evPlan) {
+			if prevOnPlan != nil {
+				prevOnPlan(w, mode, st, p)
+			}
+			h.logSupportingPlan(w, mode, st, p)
+		}
+		prevOnTiming := h.onTiming
+		h.onTiming = func(phase string, w evWorkload, mode string, tm evTiming) {
+			if prevOnTiming != nil {
+				prevOnTiming(phase, w, mode, tm)
+			}
+			if note := evSupportingInformational(w.name, mode); note != "" {
+				h.logf("SUPPORTING-RESULT-NOTE %s %s mode=%s INFORMATIONAL: %s", phase, w.name, mode, note)
+			}
+		}
+		h.logf("\n######## SUPPORTING BASELINE (statement level) ########")
+		h.shapeGroup = "sup-base"
+		for _, w := range sws {
+			h.measure("rel-base", w, h.modes, true)
+		}
+		h.shapeGroup = ""
+		h.onPlan, h.onTiming = prevOnPlan, prevOnTiming
+		h.logf("\n######## SUPPORTING-ONLY REQUEST-LEVEL (kind=supporting: authorize, ComputeBounds, supporting statement) ########")
+		for _, sp := range h.supportingSpecs() {
+			h.timeRequests("rel-base", sp, "only")
 		}
 	}
 	if os.Getenv("UZI_EVIDENCE_REL_INDEX") == "0" {
@@ -1869,15 +2192,20 @@ func (h *evHarness) reliabilityEvidence() {
 	start := time.Now()
 	h.simple(evTerminalIdxDDL)
 	h.simple(`ANALYZE runs`)
+	took := time.Since(start)
 	var size int64
 	h.scalar(fmt.Sprintf("SELECT pg_relation_size('%s')", evTerminalIdxName), &size)
-	h.logf("CREATE INDEX + ANALYZE took %s; index size %d bytes", time.Since(start).Round(time.Millisecond), size)
+	h.logf("CREATE INDEX + ANALYZE took %s; index size %d bytes", took.Round(time.Millisecond), size)
+	h.indexDefs("INDEX-FINGERPRINT rel-idx")
+	h.plannerStats("rel-idx")
 	h.logDisk("with " + evTerminalIdxName)
+	h.shapeGroup = "rel-idx"
 	for _, w := range ws {
 		if w.idx {
 			h.measure("rel-idx", w, h.modes, true, evTerminalIdxName)
 		}
 	}
+	h.shapeGroup = ""
 	h.logf("\n######## RELIABILITY REQUEST-LEVEL (with %s) ########", evTerminalIdxName)
 	for _, sp := range specs {
 		if !sp.idx {
@@ -1889,4 +2217,297 @@ func (h *evHarness) reliabilityEvidence() {
 	}
 	h.simple("DROP INDEX " + evTerminalIdxName)
 	h.simple(`ANALYZE runs`)
+}
+
+// ---- Issue #4898: Reliability supporting_failures evidence ----
+//
+// The supporting-failures statements run after the latest-failure read on the request's snapshot
+// whenever the kind filter selects a supporting kind (the default filter, kind=supporting and the
+// single supporting kinds do). The harness measures them three ways: as a step of every Reliability
+// request shape (evReqStep.supporting), as the production kind=supporting request shape (authorize,
+// ComputeBounds with no earliest run, only the supporting statement), and as statement-level
+// workloads in custom and generic plan modes whose EXPLAIN (ANALYZE, BUFFERS) plans log the
+// `latest` CTE's sort method, memory and spill (logSupportingPlan). The retained seed must carry
+// cross_check runs (TestAnalyticsCrossCheckSeedEvidenceLiveDB adds them): the seed itself has none,
+// and the repo-filtered shapes need a repo that does.
+//
+//	UZI_EVIDENCE_SUPPORTING=0   leave the supporting step, request shape and workloads out (default on)
+
+// evSupportingKinds is the kind list the handler passes, in the handler's fixed order.
+var evSupportingKinds = []string{runkind.CrossCheck, runkind.Judge, runkind.Chat, runkind.EvalTrial, runkind.EvalGrade}
+
+func evSupportingOn() bool { return os.Getenv("UZI_EVIDENCE_SUPPORTING") != "0" }
+
+// evSupportingFrom is the statement's lower bound as the handler passes it: NULL for window=all,
+// the calendar's From otherwise.
+func evSupportingFrom(window analytics.Window, b analytics.Bounds) pgtype.Timestamptz {
+	if window == analytics.WindowAll {
+		return pgtype.Timestamptz{}
+	}
+	return spendTS(b.From)
+}
+
+func evSupportingOwnerParams(owner, repo uuid.UUID, window analytics.Window, b analytics.Bounds) store.AnalyticsOwnerSupportingFailuresParams {
+	return store.AnalyticsOwnerSupportingFailuresParams{
+		Kinds: evSupportingKinds, UserID: owner, RepoID: evRepoArg(repo), WindowFrom: evSupportingFrom(window, b), Now: spendTS(b.Now),
+	}
+}
+
+func evSupportingAllParams(repo uuid.UUID, window analytics.Window, b analytics.Bounds) store.AnalyticsAllSupportingFailuresParams {
+	return store.AnalyticsAllSupportingFailuresParams{
+		Kinds: evSupportingKinds, RepoID: evRepoArg(repo), WindowFrom: evSupportingFrom(window, b), Now: spendTS(b.Now),
+	}
+}
+
+// evSupportingRead runs the owner or all-scope supporting statement for the spec on q and checks
+// that it returned one row per kind (the handler's mapping refuses anything else).
+func evSupportingRead(ctx context.Context, q *store.Queries, spec evRelSpec, b analytics.Bounds) error {
+	var n int
+	if spec.owner != uuid.Nil {
+		rows, err := q.AnalyticsOwnerSupportingFailures(ctx, evSupportingOwnerParams(spec.owner, spec.repo, spec.window, b))
+		if err != nil {
+			return err
+		}
+		n = len(rows)
+	} else {
+		rows, err := q.AnalyticsAllSupportingFailures(ctx, evSupportingAllParams(spec.repo, spec.window, b))
+		if err != nil {
+			return err
+		}
+		n = len(rows)
+	}
+	if n != len(evSupportingKinds) {
+		return fmt.Errorf("supporting failures returned %d rows for %d kinds", n, len(evSupportingKinds))
+	}
+	return nil
+}
+
+// evQueryCapture records the arguments of the last Query or QueryRow, so the argument order of a
+// generated :many method can be rendered as EXECUTE literals (capturingDBTX records QueryRow only).
+type evQueryCapture struct{ capturingDBTX }
+
+func (c *evQueryCapture) Query(_ context.Context, _ string, args ...interface{}) (pgx.Rows, error) {
+	c.args = args
+	return nil, errors.New("evQueryCapture: arguments captured, query not run")
+}
+
+// crossCheckRepo returns the repo with the most cross_check runs for owner (uuid.Nil: all users),
+// ties broken by path_with_namespace so the pick is a function of the data, not of ids.
+func (h *evHarness) crossCheckRepo(owner uuid.UUID) uuid.UUID {
+	h.t.Helper()
+	where := ""
+	if owner != uuid.Nil {
+		where = " AND r.user_id = '" + owner.String() + "'"
+	}
+	var total int64
+	h.scalar(`SELECT count(*) FROM runs r WHERE r.kind = 'cross_check'`+where, &total)
+	if total == 0 {
+		h.t.Fatalf("the retained seed carries no cross_check runs (owner=%s); run TestAnalyticsCrossCheckSeedEvidenceLiveDB first, or set UZI_EVIDENCE_SUPPORTING=0", owner)
+	}
+	var id uuid.UUID
+	var path string
+	var n int64
+	h.scalar(`SELECT r.repo_id, p.path_with_namespace, count(*) FROM runs r JOIN repos p ON p.id = r.repo_id WHERE r.kind = 'cross_check'`+where+
+		` GROUP BY r.repo_id, p.path_with_namespace ORDER BY count(*) DESC, p.path_with_namespace LIMIT 1`, &id, &path, &n)
+	h.logf("cross_check repo (owner=%s): %s (%s) with %d cross_check runs", owner, id, path, n)
+	return id
+}
+
+// logSupportingPopulation logs the supporting populations the statements read.
+func (h *evHarness) logSupportingPopulation() {
+	h.t.Helper()
+	h.logf("\n######## SUPPORTING POPULATIONS ########")
+	for _, q := range []string{
+		`SELECT 'runs by supporting kind', string_agg(kind || '=' || c, ' ' ORDER BY kind) FROM (SELECT kind, count(*) c FROM runs WHERE kind = ANY(` + evSQLTextArray(evSupportingKinds) + `) GROUP BY 1) x`,
+		`SELECT 'cross_check by status', string_agg(status || '=' || c, ' ' ORDER BY status) FROM (SELECT status, count(*) c FROM runs WHERE kind = 'cross_check' GROUP BY 1) x`,
+		`SELECT 'cross_check failed by origin', string_agg(coalesce(fail_origin, 'NULL') || '=' || c, ' ' ORDER BY fail_origin) FROM (SELECT fail_origin, count(*) c FROM runs WHERE kind = 'cross_check' AND status = 'failed' GROUP BY 1) x`,
+		`SELECT 'cross_check repos / owners', (SELECT count(DISTINCT repo_id) FROM runs WHERE kind = 'cross_check') || ' / ' || (SELECT count(DISTINCT user_id) FROM runs WHERE kind = 'cross_check')`,
+		`SELECT 'cross_check runs of the top owner', count(*) FROM runs WHERE kind = 'cross_check' AND user_id = '` + h.topOwner.String() + `'`,
+	} {
+		h.logf("%s", h.shape(q))
+	}
+}
+
+// supportingWorkloads returns the statement-level workloads: owner and all-users, window 30d and
+// all, each unfiltered and filtered to a repo that has cross_check runs.
+func (h *evHarness) supportingWorkloads() []evWorkload {
+	h.t.Helper()
+	h.logSupportingPopulation()
+	ownRepo, allRepo := h.crossCheckRepo(h.topOwner), h.crossCheckRepo(uuid.Nil)
+	var ws []evWorkload
+	for _, c := range []struct {
+		name   string
+		owner  uuid.UUID
+		window analytics.Window
+		repo   uuid.UUID
+	}{
+		{"sup-owner-30d", h.topOwner, analytics.Window30d, uuid.Nil},
+		{"sup-owner-window-all", h.topOwner, analytics.WindowAll, uuid.Nil},
+		{"sup-admin-all-30d", uuid.Nil, analytics.Window30d, uuid.Nil},
+		{"sup-admin-all-window-all", uuid.Nil, analytics.WindowAll, uuid.Nil},
+		{"sup-owner-30d-repo", h.topOwner, analytics.Window30d, ownRepo},
+		{"sup-owner-window-all-repo", h.topOwner, analytics.WindowAll, ownRepo},
+		{"sup-admin-all-30d-repo", uuid.Nil, analytics.Window30d, allRepo},
+		{"sup-admin-all-window-all-repo", uuid.Nil, analytics.WindowAll, allRepo},
+	} {
+		ws = append(ws, h.supportingWorkload(c.name, c.owner, c.window, c.repo))
+	}
+	return ws
+}
+
+func (h *evHarness) supportingWorkload(name string, owner uuid.UUID, window analytics.Window, repo uuid.UUID) evWorkload {
+	h.t.Helper()
+	// The supporting-only production path computes its bounds with no earliest run.
+	b, err := analytics.ComputeBounds(h.now, time.UTC, window, nil)
+	if err != nil {
+		h.t.Fatalf("ComputeBounds: %v", err)
+	}
+	capture := &evQueryCapture{}
+	cq := store.New(capture)
+	w := evWorkload{name: name, jitOff: true}
+	var rows []store.AnalyticsOwnerSupportingFailuresRow
+	if owner != uuid.Nil {
+		p := evSupportingOwnerParams(owner, repo, window, b)
+		_, _ = cq.AnalyticsOwnerSupportingFailures(h.ctx, p)
+		w.stmts = []evStmt{{name: "AnalyticsOwnerSupportingFailures", sql: store.AnalyticsOwnerSupportingFailuresSQL}}
+		w.run = func(ctx context.Context, q *store.Queries) error {
+			_, err := q.AnalyticsOwnerSupportingFailures(ctx, p)
+			return err
+		}
+		rows, err = h.q.AnalyticsOwnerSupportingFailures(h.ctx, p)
+	} else {
+		p := evSupportingAllParams(repo, window, b)
+		_, _ = cq.AnalyticsAllSupportingFailures(h.ctx, p)
+		w.stmts = []evStmt{{name: "AnalyticsAllSupportingFailures", sql: store.AnalyticsAllSupportingFailuresSQL}}
+		w.run = func(ctx context.Context, q *store.Queries) error {
+			_, err := q.AnalyticsAllSupportingFailures(ctx, p)
+			return err
+		}
+		var allRows []store.AnalyticsAllSupportingFailuresRow
+		allRows, err = h.q.AnalyticsAllSupportingFailures(h.ctx, p)
+		for _, r := range allRows {
+			rows = append(rows, store.AnalyticsOwnerSupportingFailuresRow(r))
+		}
+	}
+	if err != nil {
+		h.t.Fatalf("%s: %v", name, err)
+	}
+	if len(rows) != len(evSupportingKinds) {
+		h.t.Fatalf("%s: %d rows for %d kinds", name, len(rows), len(evSupportingKinds))
+	}
+	lits := make([]string, len(capture.args))
+	for i, a := range capture.args {
+		lits[i] = sqlLiteral(h.t, a)
+	}
+	w.stmts[0].args = strings.Join(lits, ", ")
+	h.logf("WORKLOAD %s: owner=%s window=%s from=%s now=%s repo=%s", name, owner, window, evSupportingFrom(window, b).Time.Format(time.RFC3339), b.Now.Format(time.RFC3339), repo)
+	for _, r := range rows {
+		h.logf("  SUPPORTING-RESULT %s kind=%s finished=%d failed=%d found=%v failed_at=%s origin=%s", name, r.Kind, r.Finished, r.Failed, r.Found, r.FailedAt.Time.UTC().Format(time.RFC3339), r.Origin)
+	}
+	return w
+}
+
+// supportingSpecs are the production kind=supporting request shapes: owner and all-users, window
+// 30d and all. The admin all-users window=all shape is stored-only for unfiltered requests and a
+// kind filter refuses it in production, so it is NOT a production route: it is measured (and tagged
+// -informational in its REQUEST line) only for the statement's cost in that scope.
+func (h *evHarness) supportingSpecs() []evRelSpec {
+	return []evRelSpec{
+		{name: "supporting-owner-30d", owner: h.topOwner, window: analytics.Window30d, supportingOnly: true},
+		{name: "supporting-owner-all", owner: h.topOwner, window: analytics.WindowAll, supportingOnly: true},
+		{name: "supporting-admin-all-30d", window: analytics.Window30d, supportingOnly: true},
+		{name: "supporting-admin-all-all-informational", window: analytics.WindowAll, supportingOnly: true},
+	}
+}
+
+// evPlanScope walks an EXPLAIN plan and appends one line per node of interest inside the named CTE
+// (sorts and incremental sorts with their method and memory or disk use, unique nodes, scans).
+func evPlanScope(n map[string]any, cte string, inScope bool, out *[]string) {
+	if sn := evStr(n, "Subplan Name"); strings.HasPrefix(sn, "CTE ") {
+		inScope = sn == "CTE "+cte
+	}
+	nodeType := evStr(n, "Node Type")
+	if inScope {
+		switch nodeType {
+		case "Sort":
+			*out = append(*out, fmt.Sprintf("Sort method=%s space_type=%s space_kB=%.0f key=%v rows=%.0f loops=%.0f temp_read_blocks=%.0f temp_written_blocks=%.0f",
+				evStr(n, "Sort Method"), evStr(n, "Sort Space Type"), evNum(n, "Sort Space Used"), n["Sort Key"],
+				evNum(n, "Actual Rows"), evNum(n, "Actual Loops"), evNum(n, "Temp Read Blocks"), evNum(n, "Temp Written Blocks")))
+			// Per-worker sort stats: a parallel sort's leader line says nothing about a worker's spill.
+			ws, _ := n["Workers"].([]any)
+			for _, raw := range ws {
+				if wk, ok := raw.(map[string]any); ok {
+					*out = append(*out, fmt.Sprintf("  worker=%.0f Sort method=%s space_type=%s space_kB=%.0f",
+						evNum(wk, "Worker Number"), evStr(wk, "Sort Method"), evStr(wk, "Sort Space Type"), evNum(wk, "Sort Space Used")))
+				}
+			}
+		case "Gather", "Gather Merge":
+			*out = append(*out, fmt.Sprintf("%s workers_planned=%.0f workers_launched=%.0f rows=%.0f loops=%.0f",
+				nodeType, evNum(n, "Workers Planned"), evNum(n, "Workers Launched"), evNum(n, "Actual Rows"), evNum(n, "Actual Loops")))
+		case "Incremental Sort":
+			*out = append(*out, fmt.Sprintf("Incremental Sort key=%v presorted=%v rows=%.0f loops=%.0f full_sort_groups=%v pre_sorted_groups=%v temp_written_blocks=%.0f",
+				n["Sort Key"], n["Presorted Key"], evNum(n, "Actual Rows"), evNum(n, "Actual Loops"), n["Full-sort Groups"], n["Pre-sorted Groups"], evNum(n, "Temp Written Blocks")))
+		case "Unique", "WindowAgg":
+			*out = append(*out, fmt.Sprintf("%s rows=%.0f loops=%.0f", nodeType, evNum(n, "Actual Rows"), evNum(n, "Actual Loops")))
+		case "Aggregate": // EXPLAIN JSON reports every aggregate as Aggregate with a Strategy
+			// A hashed aggregate over its memory budget spills in batches: HashAgg Batches > 1 and a
+			// non-zero Disk Usage are the signature (both absent on a plain or sorted aggregate).
+			*out = append(*out, fmt.Sprintf("%s strategy=%s rows=%.0f loops=%.0f hashagg_batches=%.0f planned_partitions=%.0f peak_memory_kB=%.0f disk_usage_kB=%.0f",
+				nodeType, evStr(n, "Strategy"), evNum(n, "Actual Rows"), evNum(n, "Actual Loops"),
+				evNum(n, "HashAgg Batches"), evNum(n, "Planned Partitions"), evNum(n, "Peak Memory Usage"), evNum(n, "Disk Usage")))
+		default:
+			if evStr(n, "Relation Name") != "" || evStr(n, "Index Name") != "" {
+				*out = append(*out, fmt.Sprintf("%s rows=%.0f loops=%.0f rows_removed_by_filter=%.0f rows_removed_by_index_recheck=%.0f exact_heap_blocks=%.0f lossy_heap_blocks=%.0f",
+					evLabel(n), evNum(n, "Actual Rows"), evNum(n, "Actual Loops"),
+					evNum(n, "Rows Removed by Filter"), evNum(n, "Rows Removed by Index Recheck"), evNum(n, "Exact Heap Blocks"), evNum(n, "Lossy Heap Blocks")))
+			}
+		}
+	}
+	for _, k := range evKids(n) {
+		evPlanScope(k, cte, inScope, out)
+	}
+}
+
+// evSupportingInformational returns a non-empty note when a sup- workload's result in the given plan
+// mode is informational only: production builds the admin all-users window=all document under
+// plan_cache_mode = force_custom_plan (api/internal/store/analytics_precomputed.go,
+// AnalyticsPrecomputeSession.RunBuildObserved), so its generic-plan figures are not a production path.
+// The repo-filtered all-users window=all shape is not a production request in either mode: the route
+// refuses a filter on the all-users all-time view (msgAnalyticsAllTimeUnfilteredUTC).
+func evSupportingInformational(name, mode string) string {
+	if name == "sup-admin-all-window-all-repo" {
+		return "not a production request: the all-users window=all view refuses a repo filter (msgAnalyticsAllTimeUnfilteredUTC)"
+	}
+	if name == "sup-admin-all-window-all" && mode == "generic" {
+		return "generic plan is not a production path for the admin all-users window=all document (built under force_custom_plan, analytics_precomputed.go RunBuildObserved)"
+	}
+	return ""
+}
+
+// logSupportingSettings logs the memory settings the supporting plans' sort and hash spill
+// behaviour depends on, as seen by the pinned EXPLAIN connection (called for the rel-base phase).
+func (h *evHarness) logSupportingSettings(phase string) {
+	h.t.Helper()
+	var wm, hmm, mpw string
+	h.scalar(`SELECT current_setting('work_mem'), coalesce(current_setting('hash_mem_multiplier', true), 'unset'), current_setting('max_parallel_workers_per_gather')`, &wm, &hmm, &mpw)
+	h.logf("SUPPORTING-PLAN-SETTINGS phase=%s work_mem=%s hash_mem_multiplier=%s max_parallel_workers_per_gather=%s (the EXPLAIN connection)", phase, wm, hmm, mpw)
+}
+
+// logSupportingPlan logs, for every sup- workload EXPLAIN, the `latest` CTE's sort and scan nodes
+// and the plan-wide spill counters (the harness's own EXPLAIN line logs the totals too).
+func (h *evHarness) logSupportingPlan(w evWorkload, mode string, _ evStmt, p *evPlan) {
+	if !strings.HasPrefix(w.name, "sup-") || p.root == nil {
+		return
+	}
+	if note := evSupportingInformational(w.name, mode); note != "" {
+		h.logf("SUPPORTING-PLAN %s mode=%s INFORMATIONAL: %s", w.name, mode, note)
+	}
+	for _, cte := range []string{"latest", "win"} {
+		var lines []string
+		evPlanScope(p.root, cte, false, &lines)
+		h.logf("SUPPORTING-PLAN %s mode=%s cte=%s plan_temp_written_blocks=%d plan_temp_read_blocks=%d plan_disk_sorts=%d nodes=%d", w.name, mode, cte, p.tempW, p.tempR, p.sortDisk, len(lines))
+		for _, l := range lines {
+			h.logf("SUPPORTING-PLAN %s mode=%s cte=%s   %s", w.name, mode, cte, l)
+		}
+	}
 }
