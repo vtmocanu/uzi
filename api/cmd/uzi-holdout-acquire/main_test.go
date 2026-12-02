@@ -209,6 +209,35 @@ func TestAcquireReservesWorkspace(t *testing.T) {
 	}
 }
 
+func TestCheckLooseObjectsRefusesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	const pin = "0123456789abcdef0123456789abcdef01234567"
+	for _, name := range []string{"alternate/info", "alternate/pack", "alternate/" + pin[:2]} {
+		if err := root.MkdirAll(name, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := root.WriteFile("alternate/"+pin[:2]+"/"+pin[2:], []byte("loose object fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Symlink("alternate", "objects"); err != nil {
+		t.Fatal(err)
+	}
+	if checkLooseObjects(t.Context(), root, ".", pin) {
+		t.Fatal("loose-object inventory followed an objects symlink")
+	}
+	for _, name := range []string{"alternate/info", "alternate/pack"} {
+		if info, err := root.Lstat(name); err != nil || !info.IsDir() {
+			t.Fatal("refused inventory removed data behind the symlink")
+		}
+	}
+}
+
 func TestAcquireShallowGitHistory(t *testing.T) {
 	dir := t.TempDir()
 	fixtureGit(t, dir, "", "init", "--bare", "--initial-branch=main", "--object-format=sha1", "--template=")

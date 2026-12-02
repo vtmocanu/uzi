@@ -7,10 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -170,7 +172,7 @@ func acquire(ctx context.Context, root string, req request, fetch func(context.C
 		return badRequest
 	}
 	canonical, err := filepath.EvalSymlinks(root)
-	if err != nil || !filepath.IsAbs(root) || canonical != root || !directoryContainsOnly(root, "") {
+	if err != nil || !filepath.IsAbs(root) || canonical != root {
 		return badWorkspace
 	}
 	rootFS, err := os.OpenRoot(root)
@@ -178,6 +180,9 @@ func acquire(ctx context.Context, root string, req request, fetch func(context.C
 		return badWorkspace
 	}
 	defer func() { _ = rootFS.Close() }()
+	if !directoryContainsOnly(rootFS, ".", "") {
+		return badWorkspace
+	}
 	// A fixed reservation excludes simultaneous writers. The second check
 	// catches publication between the first check and Mkdir.
 	const pendingName = ".pending"
@@ -190,7 +195,7 @@ func acquire(ctx context.Context, root string, req request, fetch func(context.C
 			result = cleanupFailed
 		}
 	}()
-	if !directoryContainsOnly(root, pendingName) {
+	if !directoryContainsOnly(rootFS, ".", pendingName) {
 		return badWorkspace
 	}
 
@@ -219,7 +224,7 @@ func acquire(ctx context.Context, root string, req request, fetch func(context.C
 	if req.treeSHA != "" && !reconstructTrial(ingestCtx, pending, req) {
 		return ingestFailed
 	}
-	if !checkLooseObjects(ingestCtx, pending, req.sha) {
+	if !checkLooseObjects(ingestCtx, rootFS, pendingName, req.sha) {
 		return ingestFailed
 	}
 	// A type lookup on the exact OID does not peel tags pointing at commits.
@@ -239,12 +244,12 @@ func checkShallowCommits(ctx context.Context, dir string, ids []string) bool {
 	return err == nil && string(out) == strings.Join(ids, " commit\n")+" commit\n"
 }
 
-func directoryContainsOnly(dir, name string) bool {
-	info, err := os.Lstat(dir)
+func directoryContainsOnly(root *os.Root, dir, name string) bool {
+	info, err := root.Lstat(dir)
 	if err != nil || !info.IsDir() {
 		return false
 	}
-	d, err := os.Open(dir) //nolint:gosec // The helper controls the private workspace and its subdirectories.
+	d, err := root.Open(dir)
 	if err != nil {
 		return false
 	}
@@ -281,34 +286,39 @@ func git(ctx context.Context, dir string, stdin io.Reader, args ...string) *exec
 	return cmd
 }
 
-func checkLooseObjects(ctx context.Context, dir, pin string) bool {
-	objects := filepath.Join(dir, "objects")
+func checkLooseObjects(ctx context.Context, root *os.Root, dir, pin string) bool {
+	objects := path.Join(dir, "objects")
+	info, err := root.Lstat(objects)
+	if err != nil || !info.IsDir() {
+		return false
+	}
 	// Bare init creates these empty directories. Require that they stayed empty
 	// and remove them, leaving only loose objects for the stager.
 	for _, name := range []string{"info", "pack"} {
-		if !directoryContainsOnly(filepath.Join(objects, name), "") || os.Remove(filepath.Join(objects, name)) != nil {
+		subdir := path.Join(objects, name)
+		if !directoryContainsOnly(root, subdir, "") || root.Remove(subdir) != nil {
 			return false
 		}
 	}
 	count := 0
 	found := false
-	err := filepath.WalkDir(objects, func(path string, entry os.DirEntry, err error) error {
+	err = fs.WalkDir(root.FS(), objects, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if path == objects && entry.IsDir() {
+		if name == objects && entry.IsDir() {
 			return nil
 		}
-		if filepath.Dir(path) == objects && entry.IsDir() && bucketPattern.MatchString(entry.Name()) {
+		bucket := path.Dir(name)
+		if bucket == objects && entry.IsDir() && bucketPattern.MatchString(entry.Name()) {
 			return nil
 		}
-		bucket := filepath.Dir(path)
-		oid := filepath.Base(bucket) + entry.Name()
+		oid := path.Base(bucket) + entry.Name()
 		count++
-		if count > maxEntries || !entry.Type().IsRegular() || filepath.Dir(bucket) != objects ||
+		if count > maxEntries || !entry.Type().IsRegular() || path.Dir(bucket) != objects ||
 			!sha1Pattern.MatchString(oid) {
 			return os.ErrInvalid
 		}
