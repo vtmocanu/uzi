@@ -314,11 +314,14 @@ api:
       #
       # 6Gi is sized from the memory evidence measured for issue #4910: the worst measured
       # overlap of those five publications plus the measured per-request terms gives
-      # G ~= 3.9 GiB (3983 MiB); the GOMEMLIMIT below sits ~1.5 GiB (39%) above G. G holds
-      # within the tested range only: delta chains up to depth 50, a largest object up to
-      # 96 MiB, up to 500,000 fetched objects and up to 200,001 advertised refs. Beyond that
-      # range memory is NOT bounded (deep delta chains, huge objects and a very large ref
-      # advertisement can still take the api past this limit and OOM-kill it).
+      # G = 3804.7 MiB (3.72 GiB), 320 MiB of it an assumed baseline. The GOMEMLIMIT below
+      # (5529.6 MiB) sits 1724.9 MiB (1.68 GiB, 45%) above G, so G is 68.8% of it, and the
+      # limit itself is 2339.3 MiB above G. It is the default chosen with headroom over G, not
+      # the smallest limit that passed: 5Gi passed the same checks (25 cases) and 4Gi was not
+      # run. G holds within the tested range only: delta chains up to depth 50, a largest
+      # object up to 96 MiB, up to 500,000 fetched objects and up to 200,001 advertised refs.
+      # Beyond that range memory is NOT bounded (deep delta chains, huge objects and a very
+      # large ref advertisement can still take the api past this limit and OOM-kill it).
       #
       # requests.memory above stays 320Mi, so the pod is burstable: running above that
       # request raises the api's eviction risk under node memory pressure. Lowering this
