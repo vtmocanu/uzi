@@ -1541,6 +1541,10 @@ func TestRejectFanOutConcurrentFullReplaysLiveDB(t *testing.T) {
 		if !res.started {
 			t.Fatalf("a replay did not start: %+v", res)
 		}
+		// Both must reach the finish step, so the loser's 0-row delete is what is tested.
+		if res.judge == judgeTransient {
+			t.Fatalf("a replay took a transient judge outcome and skipped finish: %+v", res)
+		}
 		if res.finished {
 			finished++
 		}

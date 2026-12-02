@@ -415,6 +415,24 @@ func (b rfFailBeginner) Begin(context.Context) (pgx.Tx, error) { return nil, b.e
 
 // The replay keeps the marker only while the judge decision is transient: a vanished run, a spend
 // guard refusal and a judge-skip transaction that cannot open map as below.
+// A finish that deletes nothing (a racing replay already did) is not this attempt's finish.
+func TestReplayRejectFanOutZeroRowFinishIsNotFinished(t *testing.T) {
+	st := newRfPassStore()
+	var finishes atomic.Int32
+	st.finish = func(context.Context, uuid.UUID) (int64, error) { finishes.Add(1); return 0, nil }
+	svc := New(st, newBox(t), testParams())
+	svc.SetSettings(fakeSettings{enabled: true})
+	svc.SetRetentionLockPool((*pgxpool.Pool)(nil))
+	svc.SetForgeBaseURLAllowed(func(string) bool { return true })
+	svc.SetBackground(func(fn func()) { fn() })
+	svc.SetDeleteCheckpointFn(func(context.Context, pushbroker.DeleteOptions) error { return nil })
+	st.runByIDPlainErr = pgx.ErrNoRows // definitive, so finish is reached
+	res := svc.replayRejectFanOut(context.Background(), uuid.New(), false)
+	if finishes.Load() != 1 || res.finished || res.err != nil {
+		t.Fatalf("replay = %+v after %d finish calls, want one call, not finished, no error", res, finishes.Load())
+	}
+}
+
 func TestReplayRejectFanOutFinishRuleByJudgeOutcome(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
