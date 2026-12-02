@@ -179,8 +179,9 @@ func TestPlanCrossCheckReadoptDeclineLiveDB(t *testing.T) {
 			if got := f.heartbeat(t, e, f.nonce, f.listEntry(run, n)); got != e {
 				t.Fatalf("listing heartbeat at %d not accepted (worker epoch %d)", e, got)
 			}
-			if a := f.activeRow(t, run); a.gen != n || a.phase != "running" || a.pending {
-				t.Fatalf("worker_active_runs = %+v, want (gen %d, running, not terminal_pending)", a, n)
+			listed := f.activeRow(t, run)
+			if listed.gen != n || listed.phase != "running" || listed.pending {
+				t.Fatalf("worker_active_runs = %+v, want (gen %d, running, not terminal_pending)", listed, n)
 			}
 			if got := f.run(t, run); got.Status != "claimed" {
 				t.Fatalf("a listing heartbeat moved the claimed run to %s", got.Status)
@@ -200,7 +201,8 @@ func TestPlanCrossCheckReadoptDeclineLiveDB(t *testing.T) {
 
 			// OWNER PIN: two consecutive accepted heartbeats, no sweep between them, each listing
 			// N/running at a strictly increasing epoch. The row must stay queued and unwritten.
-			prev := time.Time{}
+			// Seeded from the pre-sweep listing so every pinned heartbeat proves its own snapshot landed.
+			prev := listed.reportedAt
 			for i := 1; i <= 2; i++ {
 				e := f.next()
 				if got := f.heartbeat(t, e, f.nonce, f.listEntry(run, n)); got != e {
@@ -210,7 +212,7 @@ func TestPlanCrossCheckReadoptDeclineLiveDB(t *testing.T) {
 				if a.gen != n || a.phase != "running" || a.pending {
 					t.Fatalf("pin heartbeat %d: worker_active_runs = %+v, want (gen %d, running, not terminal_pending)", i, a, n)
 				}
-				if i > 1 && !a.reportedAt.After(prev) {
+				if !a.reportedAt.After(prev) {
 					t.Fatalf("pin heartbeat %d: reported_at %v did not advance past %v", i, a.reportedAt, prev)
 				}
 				prev = a.reportedAt
