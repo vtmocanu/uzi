@@ -1347,6 +1347,7 @@ func (h *Handler) Routes(authLimiter, forgeLimiter, slackDMLimiter, chatLimiter,
 		h.mountAnalyticsRoutes(r)
 
 		h.mountWorkerRoutes(r, proposalLimiter)
+		h.mountHoldoutWorkerRoutes(r)
 		h.mountControllerRoutes(r)
 		h.mountFetcherRoutes(r)
 	})
@@ -1382,6 +1383,7 @@ func (h *Handler) WorkerRoutes(proposalLimiter *mw.Limiter) http.Handler {
 
 	r.Route("/api", func(r chi.Router) {
 		h.mountWorkerRoutes(r, proposalLimiter)
+		h.mountHoldoutWorkerRoutes(r)
 		h.mountControllerRoutes(r)
 		h.mountFetcherRoutes(r)
 	})
@@ -1750,6 +1752,11 @@ func (h *Handler) mountControllerRoutes(r chi.Router) {
 	r.Route("/controller", func(r chi.Router) {
 		r.Use(mw.RequireController(h.cfg.ControllerTokenSHA256))
 		r.Get("/poll", h.ControllerPoll)
+		r.Get("/holdouts", h.controllerHoldoutWork)
+		r.Post("/holdouts/{attemptID}/reserve", h.controllerHoldoutReserve)
+		r.Get("/holdouts/{attemptID}/provision", h.controllerHoldoutProvision)
+		r.Post("/holdouts/{attemptID}/provision", h.controllerHoldoutProvision)
+		r.Post("/holdouts/{attemptID}/transition", h.controllerHoldoutTransition)
 		// Roll-health report (PRD #113 M4). Display-only; see ControllerStatus.
 		r.Post("/status", h.ControllerStatus)
 		// Cordon control-write (PRD #422 M4). Marks a hosted worker draining so it

@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
@@ -81,6 +83,9 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := newSettingsResponse(view, h.slackState(), n)
+	if !h.appendHoldoutSetting(w, r, &resp) {
+		return
+	}
 	resp.OIDCStatus = h.oidcStatus()
 	resp.OIDCProviderName = h.cfg.OIDCProviderName
 	httpx.JSON(w, http.StatusOK, resp)
@@ -184,6 +189,13 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// runs before validation so an env-sourced key is refused as policy (409)
 	// rather than incidentally passing/failing a value rule.
 	for key, value := range req.Settings {
+		if key == evalsvc.HoldoutsEnabledKey {
+			if value != "true" && value != "false" {
+				httpx.Error(w, http.StatusBadRequest, "eval_holdouts_enabled must be true or false")
+				return
+			}
+			continue
+		}
 		if !settings.Known(key) {
 			httpx.Error(w, http.StatusBadRequest, fmt.Sprintf("unknown setting: %s", key))
 			return
@@ -327,6 +339,13 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for key, value := range req.Settings {
+		if key == evalsvc.HoldoutsEnabledKey {
+			if err := evalsvc.WriteHoldoutsEnabled(ctx, tx, actor.ID, value); err != nil {
+				writeHoldoutError(w, err)
+				return
+			}
+			continue
+		}
 		// Secret keys are sealed here (never stored in the clear); non-secret keys
 		// pass through verbatim. Single write-side seam — see settings.ValueForStorage.
 		toStore, sealErr := settings.ValueForStorage(h.box, key, value)
@@ -376,5 +395,25 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	httpx.JSON(w, http.StatusOK, newSettingsResponse(view, h.slackState(), n))
+	resp := newSettingsResponse(view, h.slackState(), n)
+	if h.appendHoldoutSetting(w, r, &resp) {
+		httpx.JSON(w, http.StatusOK, resp)
+	}
+}
+
+// Read the holdout switch directly from its durable policy store.
+func (h *Handler) appendHoldoutSetting(w http.ResponseWriter, r *http.Request, resp *settingsResponse) bool {
+	if h.pool == nil {
+		return true
+	}
+	enabled, err := evalsvc.HoldoutsEnabled(r.Context(), h.pool)
+	if err != nil {
+		writeHoldoutError(w, err)
+		return false
+	}
+	const key = evalsvc.HoldoutsEnabledKey
+	resp.Settings[key] = strconv.FormatBool(enabled)
+	resp.Sources[key] = "db"
+	resp.Defaults[key] = "false"
+	return true
 }

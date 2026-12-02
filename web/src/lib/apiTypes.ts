@@ -7382,7 +7382,7 @@ export interface AnalyticsReliabilityNeedsLandingDTO {
 }
 
 /** The supporting run kinds that carry a failure panel (issue #4898), in the server's fixed order. */
-export type AnalyticsSupportingRunKind = "cross_check" | "judge" | "chat" | "eval_trial" | "eval_grade";
+export type AnalyticsSupportingRunKind = "cross_check" | "judge" | "chat" | "eval_trial" | "eval_grade" | "eval_holdout";
 
 /** One supporting kind's lifetime latest failure (not bounded by the window). */
 export interface AnalyticsReliabilitySupportingLatestDTO {

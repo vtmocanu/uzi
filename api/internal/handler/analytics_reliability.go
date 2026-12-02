@@ -26,8 +26,7 @@ import (
 
 const (
 	// analyticsReasonSupportingOnly is the reason of an inapplicable response: the kind filter
-	// selected only supporting kinds (judge, cross_check, chat, eval_trial, eval_grade), which
-	// have no delivery outcome.
+	// selected only supporting kinds, which have no delivery outcome.
 	analyticsReasonSupportingOnly = "supporting_kinds_only"
 	// analyticsNeedsLandingCaveat qualifies needs_landing: the work may have landed by other means.
 	analyticsNeedsLandingCaveat = "work_may_already_have_landed"
@@ -38,7 +37,7 @@ func analyticsRollHarnesses() []string { return slices.Clone(analyticsHarnesses)
 
 // reliabilityKinds is the request's kind filter restricted to the Delivery kinds. The store's
 // cohort does not filter fn_outcome_kind itself, so this intersection is what keeps every
-// supporting kind (judge, cross_check, chat, eval_trial, eval_grade) out of every delivery figure.
+// supporting kind out of every delivery figure.
 func reliabilityKinds(kinds []string) []string {
 	out := make([]string, 0, len(kinds))
 	for _, k := range runkind.Delivery() {
@@ -52,7 +51,7 @@ func reliabilityKinds(kinds []string) []string {
 // supportingReliabilityOrder is the fixed order of the supporting_failures kinds. It is
 // explicit, not runkind.Supporting(), so the wire order cannot change when that list is
 // reordered; a unit test pins that it holds exactly the members of runkind.Supporting().
-var supportingReliabilityOrder = [...]string{runkind.CrossCheck, runkind.Judge, runkind.Chat, runkind.EvalTrial, runkind.EvalGrade}
+var supportingReliabilityOrder = [...]string{runkind.CrossCheck, runkind.Judge, runkind.Chat, runkind.EvalTrial, runkind.EvalGrade, runkind.EvalHoldout}
 
 // supportingReliabilityKinds is the request's kind filter restricted to the supporting kinds, in
 // supportingReliabilityOrder. It is empty (never nil) when the filter selects no supporting kind.

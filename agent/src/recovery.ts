@@ -2277,7 +2277,7 @@ export class RecoveryCoordinator {
    * caller treats undefined as "no capture to drive", never as a release authority).
    */
   async pin(input: PinInput): Promise<RecoveryRecord | undefined> {
-    if (!this.enabled) return undefined;
+    if (!this.enabled || input.kind === "eval_holdout") return undefined;
     if (!(await this.guardedGeneration(input))) return this.pinCycle(input);
     return runCaptureCycle(await this.cycleKey({ ...input, captureId: "" }), "wait", () => this.pinCycle(input));
   }
@@ -2368,8 +2368,8 @@ export class RecoveryCoordinator {
     /** Foreground cancellation budget belongs to the flight, including later FINAL work. */
     onCancellationObserved?: () => MaintenanceBudget;
   }): Promise<RecoveryRecord | undefined> {
-    if (!this.enabled) return undefined;
     const { context } = input;
+    if (!this.enabled || context.kind === "eval_holdout") return undefined;
     // No A: the only authority hook this cycle reaches is assertBareClear (buildRecoveryCoverage), a read.
     return this.withCancellationAttempt({ runId: context.runId, generation: context.generation, inventoryGuarded: true } as RecoveryRecord, async () =>
       runCaptureCycle(await this.cycleKey({ runId: context.runId, generation: context.generation, captureId: "", inventoryGuarded: true }), "wait", async () => {
@@ -8793,7 +8793,7 @@ function validInventoryContext(value: unknown, runId: string, barePath?: string)
     : "barePath,branch,defaultIdentity,generation,kind,runId";
   if (Object.keys(c).sort().join(",") !== expected ||
       (c.generation === null ? c.legacy !== true : !Number.isSafeInteger(c.generation) || (c.generation as number) <= 0) ||
-      !RUN_KINDS.includes(c.kind as RunKind)) return false;
+      c.kind === "eval_holdout" || !RUN_KINDS.includes(c.kind as RunKind)) return false;
   const identity = c.defaultIdentity as Record<string, unknown> | undefined;
   return !!identity && Object.keys(identity).sort().join(",") === "ref,sha" &&
     typeof identity.ref === "string" && identity.ref.startsWith("refs/") &&
@@ -8888,7 +8888,7 @@ function coerceRecord(obj: Record<string, unknown>): RecoveryRecord | null {
   const str = (v: unknown): v is string => typeof v === "string";
   const num = (v: unknown): v is number => typeof v === "number";
   if (obj.version !== JOURNAL_VERSION) return null;
-  if (!str(obj.runId) || !str(obj.captureId) || !str(obj.sourceSha) || !str(obj.kind) || !str(obj.branch)) {
+  if (!str(obj.runId) || !str(obj.captureId) || !str(obj.sourceSha) || !str(obj.kind) || obj.kind === "eval_holdout" || !str(obj.branch)) {
     return null;
   }
   if (!num(obj.createdAt) || !str(obj.state)) return null;

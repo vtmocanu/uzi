@@ -436,14 +436,14 @@ describe("crossCheckTag", () => {
     }
   });
 
-  it("never counts a cross_check child run anywhere", () => {
+  it.each(["cross_check", "eval_holdout"] as const)("keeps %s runs off the line", (kind) => {
     for (const status of ["queued", "running", "awaiting_approval", "paused", "completed"] as const) {
-      const child = aRun({ id: "c", kind: "cross_check" as never, status });
+      const child = aRun({ id: "c", kind, status });
       expect(issueLineStage(child, new Set(["c"])), status).toBe("none");
     }
     const model = issueLineModel({
-      ownRuns: [aRun({ id: "c", kind: "cross_check" as never, status: "running" })],
-      otherRuns: [aRun({ id: "d", kind: "cross_check" as never, status: "queued", owner_email: "mira@uzi.local" })],
+      ownRuns: [aRun({ id: "c", kind, status: "running" })],
+      otherRuns: [aRun({ id: "d", kind, status: "queued", owner_email: "mira@uzi.local" })],
     });
     expect(model.onLine).toBe(0);
     expect(model.entries.other).toHaveLength(0);
