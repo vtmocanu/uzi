@@ -252,6 +252,9 @@ func TestPlanCrossCheckReadoptRefundLiveDB(t *testing.T) {
 		env := setupCodexLiveDB(t)
 		f := newCNCFixture(t, env, 5)
 		run := f.seedRun("queued", 1)
+		// An earlier retry charge (1, baseline 0) distinguishes a provenance refund (2 -> 1) from a
+		// reset to the baseline (2 -> 0).
+		f.env.exec(`UPDATE runs SET requeue_count = 1, requeue_episode_baseline = 0 WHERE id = $1`, run)
 		const n = int64(2)
 		f.claimRun(t, run, n)
 		g := n
@@ -259,7 +262,8 @@ func TestPlanCrossCheckReadoptRefundLiveDB(t *testing.T) {
 			t.Fatalf("running report: %v", err)
 		}
 		before := f.run(t, run)
-		if before.Status != "running" || before.PlanCrossCheckGated || before.PlanCrossCheckRequired {
+		if before.Status != "running" || before.RequeueCount != 1 || before.RequeueEpisodeBaseline != 0 ||
+			before.PlanCrossCheckGated || before.PlanCrossCheckRequired {
 			t.Fatalf("premise: status=%s gated=%v required=%v, want an ungated running run",
 				before.Status, before.PlanCrossCheckGated, before.PlanCrossCheckRequired)
 		}
@@ -280,7 +284,8 @@ func TestPlanCrossCheckReadoptRefundLiveDB(t *testing.T) {
 			t.Fatal("production stale-worker requeue did not requeue the run")
 		}
 		charged := f.run(t, run)
-		if charged.Status != "queued" || charged.ClaimGeneration != n || charged.RequeueCount != before.RequeueCount+1 ||
+		if charged.Status != "queued" || charged.ClaimGeneration != n || charged.ClaimReleasedAt.Valid ||
+			charged.RequeueCount != before.RequeueCount+1 ||
 			!charged.StaleRequeueGeneration.Valid || charged.StaleRequeueGeneration.Int64 != n {
 			t.Fatalf("after stale requeue: status=%s gen=%d requeue_count=%d stale_gen=%v, want queued/%d/%d/%d",
 				charged.Status, charged.ClaimGeneration, charged.RequeueCount, charged.StaleRequeueGeneration,
@@ -304,6 +309,11 @@ func TestPlanCrossCheckReadoptRefundLiveDB(t *testing.T) {
 		f.claimRun(t, run, n)
 		f.env.exec(`UPDATE runs SET status = 'queued', requeue_count = 1, requeue_episode_baseline = 1,
 			stale_requeue_generation = claim_generation WHERE id = $1`, run)
+		if got := f.run(t, run); got.Status != "queued" || got.ClaimGeneration != n || got.ClaimReleasedAt.Valid ||
+			got.PlanCrossCheckGated || got.PlanCrossCheckRequired {
+			t.Fatalf("premise: status=%s gen=%d released=%v gated=%v required=%v", got.Status, got.ClaimGeneration,
+				got.ClaimReleasedAt.Valid, got.PlanCrossCheckGated, got.PlanCrossCheckRequired)
+		}
 		e := f.next()
 		if got := f.heartbeat(t, e, f.nonce, f.listEntry(run, n)); got != e {
 			t.Fatalf("heartbeat at %d not accepted (worker epoch %d)", e, got)
