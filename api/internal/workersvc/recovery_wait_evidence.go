@@ -93,7 +93,7 @@ const (
 )
 
 // The worker-input grammars, mirrored by the rrwe_* CHECK constraints of migration
-// 00593_run_recovery_wait_evidence.sql. Go's $ matches only at the end of the text, as PostgreSQL's
+// 00594_run_recovery_wait_evidence.sql. Go's $ matches only at the end of the text, as PostgreSQL's
 // does by default, so neither accepts a trailing newline.
 var (
 	evidenceCommitRE   = regexp.MustCompile(`^[0-9a-f]{12}$`)
