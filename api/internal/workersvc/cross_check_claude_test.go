@@ -197,3 +197,36 @@ func TestSingleFamilyCheckerCustodyCodexProvider(t *testing.T) {
 		})
 	}
 }
+
+// PRD #4322 M2: a Claude child may hold its Claude credential as a provider binding instead of the
+// Anthropic token, but exactly one of the two, never beside a Codex block, and never a provider binding
+// of the other engine.
+func TestSingleFamilyCheckerCustodyClaudeProvider(t *testing.T) {
+	codex := &ClaimCodexSecrets{Capability: "cap"}
+	for _, tc := range []struct {
+		name      string
+		anthropic string
+		codex     *ClaimCodexSecrets
+		provider  *ClaimProviderBinding
+		want      bool
+	}{
+		{"anthropic token only", "tok", nil, nil, true},
+		{"claude-engine provider only", "", nil, &ClaimProviderBinding{Engine: "claude"}, true},
+		{"token and claude-engine provider", "tok", nil, &ClaimProviderBinding{Engine: "claude"}, false},
+		{"neither", "", nil, nil, false},
+		{"codex-engine provider only", "", nil, &ClaimProviderBinding{Engine: "codex"}, false},
+		{"codex-engine provider with the token", "tok", nil, &ClaimProviderBinding{Engine: "codex"}, false},
+		{"claude-engine provider beside a codex block", "", codex, &ClaimProviderBinding{Engine: "claude"}, false},
+		{"token, claude-engine provider and a codex block", "tok", codex, &ClaimProviderBinding{Engine: "claude"}, false},
+		{"codex block only", "", codex, nil, false},
+		{"provider with an empty engine", "", nil, &ClaimProviderBinding{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := &ClaimPayload{}
+			payload.Secrets.AnthropicOAuthToken, payload.Secrets.Codex, payload.Secrets.Provider = tc.anthropic, tc.codex, tc.provider
+			if got := singleFamilyCheckerCustody("claude", payload); got != tc.want {
+				t.Fatalf("singleFamilyCheckerCustody(claude, %s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
