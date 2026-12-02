@@ -408,8 +408,10 @@ export class CodexCrossCheck {
  async run(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
   postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
     /** Activity recorder (PRD #3166); fed paths, line ranges and counts only: never a query or file content. */
-    activity?: CheckActivityRecorder): Promise<string> {
-  return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, activity);
+    activity?: CheckActivityRecorder,
+    /** The logger of THIS claim, in place of the checker's own (PRD #4322 D33: a provider-bound claim hands its guarded one). */
+    log?: Logger): Promise<string> {
+  return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, activity, undefined, undefined, log);
  }
 
  async runGrade(claim: EvalGradeClaim, prompt: string, checkout: string, home: string, signal: AbortSignal,
@@ -439,7 +441,8 @@ export class CodexCrossCheck {
  private async runChecker(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
   postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
   activity?: CheckActivityRecorder, grade?: { prompt: string; capability?: undefined; authMode?: undefined } | { prompt: string; capability: string; authMode: "api_key" | "subscription" },
-  observeModel?: (model: string) => void): Promise<string> {
+  observeModel?: (model: string) => void, runLog?: Logger): Promise<string> {
+  const log = runLog ?? this.log;
   const grading = grade !== undefined;
   let selected: ReturnType<typeof selectCodexExecutionAuthority> | undefined;
   try {
@@ -483,7 +486,7 @@ export class CodexCrossCheck {
   const model = providerEntry ? providerEntry.model : logicalModel!;
   const secrets = new Set<string>();
   const registerToken = (token: string): void => {
-   if (!secrets.has(token)) { secrets.add(token); this.log.addSecret(token); }
+   if (!secrets.has(token)) { secrets.add(token); log.addSecret(token); }
   };
   if (grade?.capability !== undefined) registerToken(grade.capability);
   if (binding) {
@@ -525,9 +528,9 @@ export class CodexCrossCheck {
     cpOffered++;
     cpLastAt = cpNow();
     void Promise.resolve(gradeUsage({ event: CODEX_USAGE_CHECKPOINT_EVENT, subtype: "cross_check", modelUsage }))
-     .catch((error: unknown) => this.log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) }));
+     .catch((error: unknown) => log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) }));
    } catch (error) {
-    this.log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) });
+    log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) });
    }
   };
   const noteUsageAdopted = (): void => {
@@ -544,7 +547,7 @@ export class CodexCrossCheck {
   let completedText: string | undefined;
   let failure: { error: unknown } | undefined;
   const operation = !grading && binding?.authMode === "subscription"
-   ? acquireCodexOperationScope(this.client, claim.run_id, claim.claim_generation ?? 0, {}, undefined, undefined, this.log, codexOperationAuthorityIdentity(binding.capability)) : undefined;
+   ? acquireCodexOperationScope(this.client, claim.run_id, claim.claim_generation ?? 0, {}, undefined, undefined, log, codexOperationAuthorityIdentity(binding.capability)) : undefined;
   const failedRoot = new AbortController();
   signal = AbortSignal.any([signal, failedRoot.signal]);
   const stopAdmission = (): void => {
@@ -890,7 +893,7 @@ export class CodexCrossCheck {
    } catch (error) {
     failure ??= { error };
    } finally {
-    for (const secret of secrets) this.log.removeSecret(secret);
+    for (const secret of secrets) log.removeSecret(secret);
    }
   }
   if (!cleanupOK) throw new Error("cross-check cleanup unconfirmed");

@@ -1,19 +1,21 @@
-import { crossCheckDiagnostic } from "./cross-check-diagnostic.js";
+import { crossCheckDiagnostic, crossCheckExecutionError } from "./cross-check-diagnostic.js";
 import { acquireCodexOperationScope, codexOperationAuthorityIdentity } from "./codex-operation-scope.js";
 import fs from "node:fs/promises";
-import { collectCodeInventory, normalizeCodeCoverage, type CodeInventory } from "./code-cross-check-coverage.js";
+import { CODE_COVERAGE_LIMITS, collectCodeInventory, normalizeCodeCoverage, type CodeInventory } from "./code-cross-check-coverage.js";
+import { boundedWalk, PAYLOAD_WALK_LIMITS, someString } from "./bounded-json.js";
+import { makeProviderKeyCheck, makeProviderRawCheck } from "./provider-verdict-guard.js";
+import { emptyCounts, sanitizePayload } from "./sanitize.js";
 import { decodeCrossCheckClaim, decodeCodeSnapshotCleanup } from "./code-cross-check-contract.js";
 import { planRepoInstructionsConsent, readPlanRepoInstructions } from "./plan-cross-check-instructions.js";
 import os from "node:os";
 import path from "node:path";
 import { RequestError, type WorkerClient, type PlanCrossCheckFindings } from "./client.js";
 import type { ClaimResponse } from "./protocol.js";
-import { PROVIDER_LANE_UNSUPPORTED } from "./provider-binding.js";
 import type { GitCache, CodeSnapshotBootCandidate } from "./git.js";
-import type { Logger } from "./log.js";
+import type { LogGuard, Logger } from "./log.js";
 import type { ActiveRunRegistry } from "./active-run-registry.js";
 import type { Outbox } from "./outbox.js";
-import { CODEX_USAGE_CHECKPOINT_EVENT, CodexCrossCheck, CrossCheckMalformedError, validateCodeVerdict } from "./codex/cross-check.js";
+import { CODEX_USAGE_CHECKPOINT_EVENT, CodexCrossCheck, CrossCheckMalformedError, guardedProviderVerdict, validateCodeVerdict } from "./codex/cross-check.js";
 import type { SdkQueryFn } from "./sdk-executor.js";
 import { ClaudeCrossCheck } from "./claude-cross-check.js";
 import { SECRET_PATH_PREFIXES } from "./guardrails.js";
@@ -27,7 +29,7 @@ import { errMessage } from "./util.js";
 import { rmHomeTree } from "./rmtree.js";
 import { uidSplitActive } from "./runner-uid.js";
 import { MessageBatcher } from "./batcher.js";
-import { makeRedactor, makeTextRedactor, providerKeyForms, redactStrings } from "./redact.js";
+import { makeRedactor, makeTextRedactor, providerKeyForms, redactStrings, type PayloadRedactor, type TextRedactor } from "./redact.js";
 import { RUN_ENV_FORMS_OVER_BUDGET, runEnvClaimForms } from "./run-env-forms.js";
 import { CheckActivityRecorder } from "./cross-check-activity.js";
 
@@ -39,6 +41,78 @@ function checkerClaimRefused(err: unknown): boolean {
     const body = JSON.parse(err.body) as { reason?: unknown };
     return body.reason === "cross_check_refused" || body.reason === "interrupted";
   } catch { return false; }
+}
+
+/** The plan verdict byte cap of both checker engines (claude-cross-check.ts MAX_VERDICT_BYTES, codex/cross-check.ts verdictLimit). */
+const PLAN_VERDICT_BYTES = 64 * 1024;
+
+/** The diagnostic codes of the worker's own provider-key refusals of a verdict, a frame or a record. */
+const PROVIDER_KEY_REFUSALS: ReadonlySet<string> = new Set(["provider_redaction_withheld", "provider_key_residual", "provider_key_sink"]);
+
+/** The msg of the fixed record a field-checking logger writes in place of a record that carried a form of the provider key. */
+const LOG_KEY_WITHHELD_MSG = "log record withheld: provider key form";
+
+/**
+ * `serialized` as the api serves it back: it stores each string decoded and writes it with Go's encoding/json, which spells `<`, `>`,
+ * `&`, U+2028 and U+2029 as a backslash, a u and four lower-case hex digits. batcher.ts holds the same rewrite, module-private.
+ */
+const GO_HTML_UNSAFE = new RegExp(`[<>&${String.fromCharCode(0x2028, 0x2029)}]`, "g");
+const goHtmlEscaped = (serialized: string): string =>
+  serialized.replace(GO_HTML_UNSAFE, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+
+/**
+ * PRD #4322 D33: the final-sink check of a provider-bound check, for a value about to leave the worker (a verdict body, a usage
+ * checkpoint). It is a hit when any decoded string or member name of `value` carries a form of the key, or when the value's
+ * serialization, as sent and as the api re-encodes it, spells one (a key that holds a quote, a backslash or a control character, or
+ * spans a member name and its value, exists only there). A value that cannot be serialized is a hit: fail closed. `forms` is
+ * providerKeyForms(credential). The caller passes a value that is already bounded.
+ */
+function providerSinkCheck(forms: readonly string[]): (value: unknown) => boolean {
+  const decoded = makeProviderKeyCheck(forms);
+  const serialized = makeProviderRawCheck(forms);
+  return (value) => {
+    if (someString(value, decoded)) return true;
+    let wire: string | undefined;
+    try { wire = JSON.stringify(value); } catch { return true; }
+    if (wire === undefined) return false;
+    if (serialized(wire)) return true;
+    const served = goHtmlEscaped(wire);
+    return served !== wire && serialized(served);
+  };
+}
+
+/**
+ * The logger of one provider-bound claim: `base.guarded` when it has one (the real logger checks every record it writes, after its own
+ * scrub), else a wrapper that does the same over the fields it is handed. A logger that cannot guard is never used bare.
+ */
+function guardedClaimLog(base: Logger, guard: LogGuard): Logger {
+  return base.guarded?.(guard) ?? fieldGuardedLogger(base, guard);
+}
+
+/**
+ * The guard for a logger with no `guarded` of its own (a test fake): a record whose message and fields do not fit the payload walk
+ * (it refuses a Date, an Error or any class instance), or carry a form of the key in a decoded string, a member name or the
+ * serialized record, is replaced by a fixed record that names none of it, and the guard is told. Its secret registry and child
+ * loggers are the base logger's; the fixed record is written through `root`, the logger as it was handed in, never through a
+ * child whose own fields would be written beside it. It cannot see what the base logger's own scrub does to a record afterwards.
+ */
+function fieldGuardedLogger(base: Logger, guard: LogGuard, bound: Record<string, unknown> = {}, root: Logger = base): Logger {
+  const sinkHit = providerSinkCheck(guard.forms);
+  const write = (level: "debug" | "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>): void => {
+    const record = { msg, ...bound, ...fields };
+    if (boundedWalk(record, PAYLOAD_WALK_LIMITS).ok && !sinkHit(record)) base[level](msg, fields);
+    else { guard.onRefusal(); root[level](LOG_KEY_WITHHELD_MSG); }
+  };
+  return {
+    debug: (msg, fields) => { write("debug", msg, fields); },
+    info: (msg, fields) => { write("info", msg, fields); },
+    warn: (msg, fields) => { write("warn", msg, fields); },
+    error: (msg, fields) => { write("error", msg, fields); },
+    addSecret: (secret) => { base.addSecret(secret); },
+    removeSecret: (secret) => { base.removeSecret(secret); },
+    child: (fields) => fieldGuardedLogger(base.child(fields), guard, { ...bound, ...fields }, root),
+    guarded: (extra) => fieldGuardedLogger(base, { forms: [...guard.forms, ...extra.forms], onRefusal: () => { guard.onRefusal(); extra.onRefusal(); } }, bound, root),
+  };
 }
 
 interface CrossCheckRunnerOptions {
@@ -68,6 +142,12 @@ interface CrossCheckRunnerOptions {
   rearm?: Map<string, () => void>;
   /** Validated private-CA bundle (config.codexExtraCa); reaches only a provider-bound Codex checker's launch. */
   codexExtraCa?: import("./codex/extra-ca.js").ValidatedExtraCa;
+  /**
+   * TEST ONLY: main.ts never sets it. Replaces the production redactors (makeRedactor and makeTextRedactor over the claim's
+   * secrets) behind the claim's batcher and its verdict body, so a test can show what a final sink (the batcher's envelope check, the
+   * checkpoint check, the verdict check) refuses when the production redaction has not already masked the value.
+   */
+  redactorsForTest?: (secrets: Array<string | undefined | null>) => { payload: PayloadRedactor; text: TextRedactor };
 }
 
 /** Report-only plan checker. The child owns its checkout, usage and terminal journal. */
@@ -178,6 +258,20 @@ export class CrossCheckRunner {
     let recorder: CheckActivityRecorder | undefined;
     let familyName = "unknown";
     let stageName = "unknown";
+    const providerForms = claim.secrets.provider?.credential ? providerKeyForms(claim.secrets.provider.credential) : [];
+    let providerRegistered = false;
+    // PRD #4322 D36: every provider-bound check, on both engines and at both stages, is a final-sink check for the
+    // key. The trigger is the key, so a vendor check and a grade are unchanged. One counter per claim is fed by the claim's
+    // batcher (a message it refused), the checkpoint check and the claim's logger (a record it withheld); a non-zero
+    // count fails the check, at the end of the model's run and again before the verdict leaves.
+    const providerBound = providerForms.length > 0;
+    let sinkRefusals = 0;
+    const onSinkRefusal = (): void => { sinkRefusals++; };
+    // Every log line of this claim, the batcher's and the checker's included, goes through this one logger. Its fields stay
+    // plain (strings, numbers, booleans, frozen plain objects): the guard's walk refuses a Date, an Error or a class instance,
+    // and a refused pre-verdict record fails the check.
+    const claimLog: Logger = providerBound ? guardedClaimLog(this.log, { forms: providerForms, onRefusal: onSinkRefusal }) : this.log;
+    const sinkHit = providerBound ? providerSinkCheck(providerForms) : undefined;
     const usageSeqs: number[] = [];
     const checkpointSeqs = new Set<number>();
     // Latest checkpoint offer not yet emitted, and the unref'd timer that retries it.
@@ -199,7 +293,7 @@ export class CrossCheckRunner {
       if (!batcher || batcherClosed) return;
       batcherClosed = true;
       await batcher.close().catch((err) => {
-        this.log.warn("cross-check message batcher close failed", { run_id: runId, error: errMessage(err) });
+        claimLog.warn("cross-check message batcher close failed", { run_id: runId, error: errMessage(err) });
       });
     };
     const fence = (): number => batcher?.currentSeq() ?? claim.last_seq ?? 0;
@@ -217,10 +311,15 @@ export class CrossCheckRunner {
     const runEnvClaim = runEnvClaimForms(claim.secrets.run_env, claim.secrets.run_env_redact);
     const runEnvForms = runEnvClaim.redaction;
     let runEnvRegistered = false;
-    const providerForms = claim.secrets.provider?.credential ? providerKeyForms(claim.secrets.provider.credential) : [];
-    let providerRegistered = false;
     // Identity until the secrets are known; every verdict body passes through it before it is reported.
     let redactVerdict: <T>(v: T) => T = (v) => v;
+    // The last gate of a provider-bound verdict body, after the redaction above (see providerSinkCheck): the redaction masks the forge
+    // PAT and the other secrets without rescanning, so `<PAT><suffix>` leaves it as `***REDACTED***<suffix>`, which can itself spell a key.
+    // A hit, or any refusal counted so far, is the fixed model error, raised before the client call, so no success verdict is sent.
+    const finalize = <T>(body: T): T => {
+      if (sinkHit !== undefined && (sinkRefusals > 0 || sinkHit(body))) throw crossCheckExecutionError("provider_key_sink");
+      return body;
+    };
     let verdictDelivered = false;
     let modelInvoked = false;
     let nativeCleanupConfirmed = false;
@@ -258,19 +357,18 @@ export class CrossCheckRunner {
       for (const s of runEnvForms) this.log.addSecret(s);
       runEnvRegistered = true;
       const secrets = [claim.secrets.forge_pat, claim.secrets.anthropic_oauth_token, ...providerForms, claim.secrets.codex?.capability, ...runEnvForms];
-      const scrubVerdictText = makeTextRedactor(secrets);
-      redactVerdict = (v) => redactStrings(v, scrubVerdictText);
-      // PRD #4320: a Claude-engine provider binding cannot serve the cross-check lane; the server refuses
-      // it first, this is the worker's second layer. Reported as an unavailable checker, never run. A
-      // Codex-engine binding (issue #4574 M2) is routed through selectCodexExecutionAuthority below.
-      if (claim.secrets.provider && claim.secrets.provider.engine !== "codex") throw new Error(PROVIDER_LANE_UNSUPPORTED);
+      const redactors = this.opts.redactorsForTest?.(secrets) ?? { payload: makeRedactor(secrets), text: makeTextRedactor(secrets) };
+      redactVerdict = (v) => redactStrings(v, redactors.text);
       // An over-budget claim registered its raw values above and never runs: reported as an unavailable checker.
       if (runEnvClaim.overBudget) throw new Error(RUN_ENV_FORMS_OVER_BUDGET);
-      const b = new MessageBatcher(this.client, runId, claim.last_seq ?? 0, this.opts.batchMs ?? 500, this.log,
-        makeRedactor(secrets), makeTextRedactor(secrets), {
+      // A provider-bound batcher is a final sink for the key: it refuses a message whose final envelope carries a form of it, takes
+      // no seq for it, and tells the counter (see MessageBatcherOptions.providerKeyForms).
+      const b = new MessageBatcher(this.client, runId, claim.last_seq ?? 0, this.opts.batchMs ?? 500, claimLog,
+        redactors.payload, redactors.text, {
           ...(this.opts.outbox ? { outbox: this.opts.outbox } : {}),
           generation,
           ...(this.opts.transientTripMs !== undefined ? { transientTripMs: this.opts.transientTripMs } : {}),
+          ...(providerBound ? { providerKeyForms: providerForms, onProviderRefusal: onSinkRefusal } : {}),
         });
       batcher = b;
       rearmFn = () => b.rearm();
@@ -281,11 +379,13 @@ export class CrossCheckRunner {
       rec.start();
       const candidate = decodeCrossCheckClaim(claim.cross_check);
       // Single-family custody: a Codex checker holds only a Codex credential, a Claude checker only
-      // the Anthropic token (PRD #2460); a claim carrying both, or neither, is invalid.
+      // the Anthropic token (PRD #2460) or only a Claude-engine provider binding (PRD #4322); a claim carrying
+      // both, or neither, is invalid. A binding next to a token or a Codex block is refused by the decoder inside the selection.
       const family = selectCodexExecutionAuthority(claim.secrets).kind;
       const hasAnthropic = Boolean(claim.secrets.anthropic_oauth_token);
+      const hasClaudeProvider = claim.secrets.provider?.engine === "claude";
       const checker = family === "codex" ? (hasAnthropic ? undefined : this.model)
-        : hasAnthropic ? this.claudeModel : undefined;
+        : hasAnthropic !== hasClaudeProvider ? this.claudeModel : undefined;
       familyName = checker === this.model ? "codex" : checker === this.claudeModel ? "claude" : "unknown";
       if (candidate?.stage === "plan" || candidate?.stage === "code") stageName = candidate.stage;
       if (claim.kind !== "cross_check" || !checker || !candidate
@@ -306,8 +406,8 @@ export class CrossCheckRunner {
       const armedAt = Date.now();
       armTimer(timeout);
       cancel.signal.throwIfAborted();
-      steering = new ChatSteering(this.client, runId, this.opts.pollMs ?? 1000, this.log, cancel,
-        { onFollowUp: () => this.log.warn("cross-check ignores follow-up input", { run_id: runId }) }, generation);
+      steering = new ChatSteering(this.client, runId, this.opts.pollMs ?? 1000, claimLog, cancel,
+        { onFollowUp: () => claimLog.warn("cross-check ignores follow-up input", { run_id: runId }) }, generation);
       steering.start();
       const bare = code ? codeBare!
         : await this.git.ensureClone(claim.repo.clone_url, claim.secrets.forge_pat, claim.secrets.forge_username);
@@ -352,6 +452,14 @@ export class CrossCheckRunner {
       modelInvoked = true;
       rec.attach(checkout, home);
       let initSeq: number | undefined;
+      // A provider-bound checkpoint is bounded, then sanitized and redacted the way the batcher builds its envelope, and the
+      // envelope goes through the same final-sink check as a verdict body, when it is OFFERED. The batcher refuses the same frame
+      // again when it is emitted; this keeps one that could not pass out of the pending slot. A vendor claim has no such check.
+      const checkpointRefused = (payload: Record<string, unknown>): boolean => {
+        if (sinkHit === undefined) return false;
+        if (!boundedWalk(payload, PAYLOAD_WALK_LIMITS).ok) return true;
+        return sinkHit({ kind: "status", agent: "cross-checker", payload: redactors.payload(sanitizePayload(payload, emptyCounts())) });
+      };
       const attemptPending = (): void => {
         if (!pendingCheckpoint) return;
         if (batcherClosed || b.isTripped() || b.hasEverSpilled()) { clearPending(); return; }
@@ -378,7 +486,10 @@ export class CrossCheckRunner {
           // Issue #4842: a checkpoint is best-effort and cumulative, so the latest offer wins. An
           // offer that is not yet eligible (init still in flight, channel busy) is kept pending and
           // retried until it is emitted, superseded, or dropped for good; it never joins usageSeqs,
-          // so its loss cannot fail the check.
+          // so its loss cannot fail the check. A provider-bound offer that cannot pass the final-sink
+          // check (see checkpointRefused) is never kept: the pending slot is left as it was, and the
+          // counter fails the check.
+          if (checkpointRefused(payload)) { onSinkRefusal(); return; }
           pendingCheckpoint = payload;
           attemptPending();
           return;
@@ -386,10 +497,14 @@ export class CrossCheckRunner {
         // The final result carries the totals: a still-pending checkpoint is stale and must not
         // follow it.
         if (payload.event === "result") clearPending();
+        const refusedBefore = sinkRefusals;
         b.emit({ kind: "status", agent: "cross-checker", payload });
+        // A provider-bound batcher refuses a frame it cannot send without taking a seq, and it tells the counter
+        // before emit() returns: a refused frame has no seq to record, and the counter fails the check.
+        if (sinkRefusals !== refusedBefore) return;
         usageSeqs.push(b.currentSeq());
         if (payload.event === "init") initSeq = b.currentSeq();
-      }, code ?() => { nativeCleanupConfirmed = true; } : undefined, rec).finally(() => { sessionEnded = true; });
+      }, code ?() => { nativeCleanupConfirmed = true; } : undefined, rec, providerBound ? claimLog : undefined).finally(() => { sessionEnded = true; });
       cancel.signal.throwIfAborted();
       // Summary, then the one close: every row is delivered (or journaled) before the verdict and the
       // fence. The model timer is paused across the close so a slow post cannot turn a finished
@@ -403,11 +518,21 @@ export class CrossCheckRunner {
       if (remaining > 0) armTimer(remaining);
       else { timedOut = true; cancel.abort(new Error("cross-check timed out")); }
       cancel.signal.throwIfAborted();
+      // PRD #4322 D36: every record, frame and checkpoint the claim's final sinks refused fails the check, before the verdict is
+      // read: a refused frame's row (CheckActivityRecorder.settle records its path as read) never reaches a verdict built from
+      // recordedReads. Ahead of usageUndelivered, which does not see a frame that was refused and so never numbered.
+      if (sinkRefusals > 0) throw crossCheckExecutionError("provider_key_sink");
       if (usageUndelivered()) throw new Error("cross-check usage frames were not delivered");
+      if (code && !nativeCleanupConfirmed) throw new CrossCheckConfinementError("cleanup_callback_missing");
+      // A provider-bound verdict text is screened here whatever the engine did with it: byte cap, bounded scan of the text as
+      // returned, key mask, residual-key check of the decoded masked text. The validators and the JSON.parse below read the
+      // screened text only. The guard's own errors are the verdict's: a malformed one is `malformed`, a residual key or a
+      // redaction that was withheld is the fixed model error, which `reason` (still model_error here) keeps.
+      const verdictText = providerBound
+        ? guardedProviderVerdict(text, code ? CODE_COVERAGE_LIMITS.verdictBytes : PLAN_VERDICT_BYTES, providerForms) : text;
       reason = "malformed";
       if (code) {
-        if (!nativeCleanupConfirmed) throw new CrossCheckConfinementError("cleanup_callback_missing");
-        const verdict = validateCodeVerdict(text);
+        const verdict = validateCodeVerdict(verdictText);
         reason = "model_error";
         verdictParsed = true;
         const findings = verdict.findings;
@@ -423,7 +548,7 @@ export class CrossCheckRunner {
         const probe = await this.client.reportState(runId, { status: "running", claim_generation: claim.claim_generation }, cancel.signal);
         cancel.signal.throwIfAborted();
         if (probe?.staleClaim || steering.claimLost()) return;
-        await this.client.reportCodeCrossCheckVerdict(runId, generation, redactVerdict({ outcome: "completed" as const, findings, ...(code.coverage_supported === true ? { coverage } : {}) }), cancel.signal);
+        await this.client.reportCodeCrossCheckVerdict(runId, generation, finalize(redactVerdict({ outcome: "completed" as const, findings, ...(code.coverage_supported === true ? { coverage } : {}) })), cancel.signal);
         verdictDelivered = true;
         await postTerminalState(this.terminalDeps, this.client, {
           runId, claimGeneration: generation, phase: "running", messagesThroughSeq: fence(),
@@ -431,7 +556,7 @@ export class CrossCheckRunner {
         });
         return;
       }
-      const parsed = JSON.parse(text) as PlanCrossCheckFindings & { verdict: "approve" | "revise" | "block" };
+      const parsed = JSON.parse(verdictText) as PlanCrossCheckFindings & { verdict: "approve" | "revise" | "block" };
       if (!parsed || !["approve", "revise", "block"].includes(parsed.verdict)
         || typeof parsed.summary !== "string" || !Array.isArray(parsed.items)
         || Object.keys(parsed).sort().join(",") !== "items,summary,verdict") throw new Error("invalid cross-check verdict");
@@ -444,7 +569,7 @@ export class CrossCheckRunner {
       const decision = parsed.verdict === "approve" ? { verdict: "approve", reason_class: "approve" } as const
         : parsed.verdict === "revise" ? { verdict: "revise", reason_class: "revise" } as const
         : { verdict: "block", reason_class: "block" } as const;
-      await this.client.reportCrossCheckVerdict(runId, generation, redactVerdict({ ...parsed, ...decision }), cancel.signal);
+      await this.client.reportCrossCheckVerdict(runId, generation, finalize(redactVerdict({ ...parsed, ...decision })), cancel.signal);
       verdictDelivered = true;
       await postTerminalState(this.terminalDeps, this.client, {
         runId, claimGeneration: generation, phase: "running", messagesThroughSeq: fence(),
@@ -464,17 +589,21 @@ export class CrossCheckRunner {
       if (timer) clearTimeout(timer);
       timer = undefined;
       if (reason === "model_error") {
-        const diagnostic = crossCheckDiagnostic(batcherClosed ? undefined : err,
-          code ? "code" : "plan", familyName === "claude" ? "claude" : "codex");
+        // Once the telemetry has closed nothing is persisted and the log mirrors the unknown pair, whatever the error; but for the
+        // worker's own provider-key refusals (the screening of the verdict text, the final sinks, all raised after the close), which
+        // name no part of the data, the log carries the code: it is the one fact an operator needs about such a failure.
+        const named = crossCheckDiagnostic(err, code ? "code" : "plan", familyName === "claude" ? "claude" : "codex");
+        const diagnostic = batcherClosed && !PROVIDER_KEY_REFUSALS.has(named.code)
+          ? crossCheckDiagnostic(undefined, code ? "code" : "plan", familyName === "claude" ? "claude" : "codex") : named;
         if (batcher && !batcherClosed) batcher.emit({ kind: "status", agent: "cross-checker", payload: diagnostic });
-        this.log.warn("cross-check execution incomplete", { run_id: runId, ...diagnostic, ...identity });
+        claimLog.warn("cross-check execution incomplete", { run_id: runId, ...diagnostic, ...identity });
       }
       await finishTelemetry();
       if (reason === "malformed") {
         const typed = err instanceof CrossCheckMalformedError;
         const details = typed ? crossCheckMalformedDetails(err) : undefined;
         const shape = !code && familyName === "codex" ? details?.finalTextShape : undefined;
-        this.log.warn("cross-check verdict malformed", { run_id: runId, stage: code ? "code" : "plan",
+        claimLog.warn("cross-check verdict malformed", { run_id: runId, stage: code ? "code" : "plan",
           ...(shape ? {
             final_text_bytes: shape.final_text_bytes,
             final_text_empty: shape.final_text_empty,
@@ -486,7 +615,7 @@ export class CrossCheckRunner {
       }
       if (err instanceof CrossCheckConfinementError || reason === "confinement_failed") {
         // The Claude token has already left the secret registry. Do not log errMessage(err).
-        this.log.warn("cross-check confinement refused", { run_id: runId, stage: code ? "code" : "plan",
+        claimLog.warn("cross-check confinement refused", { run_id: runId, stage: code ? "code" : "plan",
           subreason: err instanceof CrossCheckConfinementError ? err.subreason : "unknown",
           ...(err instanceof CrossCheckConfinementError && err.priorFailure ? { prior_failure: err.priorFailure } : {}),
         });
@@ -501,7 +630,7 @@ export class CrossCheckRunner {
         }
       } catch (delivery) {
         if (isStaleClaimRefusal(delivery) || (checkerClaimRefused(delivery) && await custodyLost())) return;
-        this.log.warn("cross-check failed verdict delivery failed", { run_id: runId, error: errMessage(delivery) });
+        claimLog.warn("cross-check failed verdict delivery failed", { run_id: runId, error: errMessage(delivery) });
       }
       const failureReason = reason === "checker_unavailable" && err instanceof CrossCheckCheckerUnavailableError
         ? "plan cross-check: checker unavailable" : "The cross-check did not complete.";
@@ -511,7 +640,7 @@ export class CrossCheckRunner {
           body: { status: "failed", failure_reason: failureReason, claim_generation: claim.claim_generation },
         });
       } catch (terminal) {
-        this.log.warn("cross-check failed-state delivery pending", { run_id: runId, error: errMessage(terminal) });
+        claimLog.warn("cross-check failed-state delivery pending", { run_id: runId, error: errMessage(terminal) });
       }
     } finally {
       if (timer) clearTimeout(timer);
@@ -523,15 +652,15 @@ export class CrossCheckRunner {
       signal?.removeEventListener("abort", abort);
       await steering?.stop().catch((err) => {
         readersClean = false;
-        this.log.warn("cross-check steering cleanup failed", { error: errMessage(err) });
+        claimLog.warn("cross-check steering cleanup failed", { error: errMessage(err) });
       });
       if (checkout) await this.git.removeRunnerClone(checkout).catch((err) => {
         readersClean = false;
-        this.log.warn("cross-check checkout cleanup failed", { error: errMessage(err) });
+        claimLog.warn("cross-check checkout cleanup failed", { error: errMessage(err) });
       });
       if (home) await rmHomeTree(home).catch((err) => {
         readersClean = false;
-        this.log.warn("cross-check home cleanup failed", { error: errMessage(err) });
+        claimLog.warn("cross-check home cleanup failed", { error: errMessage(err) });
       });
       if (code && snapshotOwned && checkout && readersClean && (!modelInvoked || nativeCleanupConfirmed)) {
         // One bounded server read; unknown responses retain the exact reader and ref.
@@ -555,7 +684,7 @@ export class CrossCheckRunner {
             });
           }
         } catch (err) {
-          this.log.warn("code snapshot retained after cleanup error", { error: errMessage(err) });
+          claimLog.warn("code snapshot retained after cleanup error", { error: errMessage(err) });
         }
       }
       if (runEnvRegistered) for (const s of runEnvForms) this.log.removeSecret(s);

@@ -508,8 +508,10 @@ export class ClaudeCrossCheck {
   async run(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
     postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
     /** Activity recorder (PRD #3166): fed paths, line ranges and counts from SDK frames, never queries or content. */
-    activity?: CheckActivityRecorder): Promise<string> {
-    return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, activity);
+    activity?: CheckActivityRecorder,
+    /** The logger of THIS claim, in place of the checker's own (PRD #4322 D33: a provider-bound claim hands its guarded one). */
+    log?: Logger): Promise<string> {
+    return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, activity, undefined, undefined, log);
   }
 
   async runGrade(claim: ClaimResponse, prompt: string, checkout: string, home: string, signal: AbortSignal,
@@ -520,7 +522,8 @@ export class ClaudeCrossCheck {
 
   private async runChecker(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
     postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
-    activity?: CheckActivityRecorder, gradePrompt?: string, observeModel?: (model: string) => void): Promise<string> {
+    activity?: CheckActivityRecorder, gradePrompt?: string, observeModel?: (model: string) => void, runLog?: Logger): Promise<string> {
+    const log = runLog ?? this.log;
     const grading = gradePrompt !== undefined;
     if (claim.kind !== (grading ? "eval_grade" : "cross_check")) throw new Error("cross-check requires a cross_check claim");
     if (claim.secrets.codex) {
@@ -558,7 +561,7 @@ export class ClaudeCrossCheck {
       throw new CrossCheckCheckerUnavailableError();
     }
     const protectedValues = provider ? providerKeyForms(provider.credential) : [token!];
-    for (const value of protectedValues) this.log.addSecret(value);
+    for (const value of protectedValues) log.addSecret(value);
     const scrub = grading ? makeTextRedactor(protectedValues) : undefined;
     const gradeUsage = (payload: Record<string, unknown>) => postUsage(scrub ? redactStrings(payload, scrub) : payload);
     const gate: InitGate = { passed: false };
@@ -590,7 +593,7 @@ export class ClaudeCrossCheck {
     // kills or confirms the process group of every pid recorded in `pids`, exactly as for any other failure.
     const refuseStdout = (reason: string): void => {
       stdoutRefused = true;
-      this.log.warn("cross-check Claude stdout refused", { reason });
+      log.warn("cross-check Claude stdout refused", { reason });
       abort.abort(crossCheckExecutionError("provider_stdout_refused"));
     };
     const mapper = activity ? new ActivityMapper(activity, checkout, budget) : undefined;
@@ -602,7 +605,7 @@ export class ClaudeCrossCheck {
     let nativeClean = false;
     try {
       const options = buildClaudeCrossCheckOptions({
-        cwd: checkout, homeDir: home, credential, log: this.log, secretPaths: this.opts.secretPaths, gate,
+        cwd: checkout, homeDir: home, credential, log, secretPaths: this.opts.secretPaths, gate,
         grading, brief: grading ? EVAL_GRADE_BRIEF : code ? codeCrossCheckBriefWithGuidance("Read, Grep and Glob", codeGuidanceOf(claim)) : crossCheckBrief("Read, Grep and Glob"), maxTurns: this.opts.maxTurns,
         outputSchema: schema,
         ...(budget ? { toolBudgetHook: budget.hook } : {}),
@@ -766,7 +769,7 @@ export class ClaudeCrossCheck {
       } catch (error) {
         failure ??= { error };
       } finally {
-        for (const value of protectedValues) this.log.removeSecret(value);
+        for (const value of protectedValues) log.removeSecret(value);
       }
     }
     if ((code || confirmNativeCleanup) && !nativeClean) throw new CrossCheckConfinementError("cleanup_unconfirmed", failure ? priorCrossCheckFailure(failure.error) : undefined);
