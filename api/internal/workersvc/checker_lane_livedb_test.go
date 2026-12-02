@@ -1194,3 +1194,30 @@ func TestCheckerLaneLeadBindingMismatchIsRefusedLiveDB(t *testing.T) {
 		})
 	}
 }
+
+// A matching submission can commit after preflight but before this submission resolves
+// credentials. An unavailable source must not hide that already committed attempt.
+func TestPlanCrossCheckConcurrentReplayWithUnusableSourceLiveDB(t *testing.T) {
+	fx := newCLFix(t)
+	lead := fx.codexLead("plan")
+	fx.selectClaude()
+	worker := fx.worker(clCaps(clClaudeCaps...))
+	before := fx.runCount()
+	var committed store.CrossCheck
+	fx.svc.planCrossCheckAfterPreflightHook = func() {
+		fx.svc.planCrossCheckAfterPreflightHook = nil
+		var err error
+		committed, err = fx.submit(worker, lead.ID, "plan")
+		if err != nil || !committed.CheckerRunID.Valid {
+			t.Fatalf("concurrent plan submission: checker=%v err=%v", committed.CheckerRunID.Valid, err)
+		}
+		fx.env.exec(`UPDATE user_secrets SET disabled_at = now() WHERE id = $1`, fx.claudeKey)
+	}
+	got, err := fx.submit(worker, lead.ID, "plan")
+	if err != nil || got.ID != committed.ID || got.CheckerRunID != committed.CheckerRunID {
+		t.Fatalf("concurrent replay = (%v, %v), want committed attempt %v", got.ID, err, committed.ID)
+	}
+	if count := fx.runCount(); count != before+1 {
+		t.Fatalf("runs = %d, want %d with one checker child", count, before+1)
+	}
+}
