@@ -294,9 +294,9 @@ only; it never stops, fails or requeues the run.
     this path, introducing commit unknown`). `N` counts the other findings (at most 999).
   - A restricted commit reads `<class>: restricted commit <commit>[, earlier finding:
     <detector>[, <qualifier>]]`.
-  - **A path is never shown**, nor a matched value or a scanner message. A finding the worker
-    restored from a saved publication intent has no attribution record and is not shown, so
-    that line reads just `(<class>)`.
+  - **A path is never shown**, nor a matched value or a scanner message. A hold the worker can
+    explain only by findings restored from a saved publication intent has no recorded scan
+    tip, so it reads `(proof_unavailable)`.
   - A repeated hold of the same shape is posted once until the next confirmed publish. A
     routine publish (tick, milestone or iteration) posts at most 16 distinct hold lines
     between confirmed publishes, then one `(further routine holds not shown until the next

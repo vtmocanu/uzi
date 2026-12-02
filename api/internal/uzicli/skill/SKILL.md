@@ -573,7 +573,7 @@ uzi version
   an integrity refusal, `retained_recovery_adoption_failed`, owner Resume/Cancel
   with no automatic retry regardless of retry timing (on `recovery_wait_detail`
   `secret_remediation_active` Resume is refused, 409; the owner's `uzi run get` then says
-  which proof held it, see the integrity-refusal paragraph below) — or an unwitnessed
+  which proof held it once the worker's evidence is stored, see the integrity-refusal paragraph below) — or an unwitnessed
   retained-custody continuation, `retained_continuation_unwitnessed` (server-only; claim
   released, work and custody kept), owner Resume/Cancel only, no automatic retry, not an
   integrity refusal — or

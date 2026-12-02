@@ -174,7 +174,8 @@ terminal preservation packs, recovery archives and the preserved patch.
   final push the run fails as `push_secret_blocked`; a checkpoint hit is held by
   the existing secret-remediation hold. A secret that is a common word can
   trigger this; pick a longer value.
-- A held checkpoint says which variable on the run's activity feed, for example
+- When a held checkpoint's first finding is a run-variable match, the run's activity feed
+  says which variable, for example
   `checkpoint publish skipped: secret_remediation_pending (finding_on_source: exact-value match of run variable API_TOKEN, commit 1a2b3c4d5e6f, scanned tip, introducing commit unknown)`.
   It names the reason class, the variable **name** (only one of this run's secret
   variables; the line reads `exact-value match of a run variable` when a name cannot be
