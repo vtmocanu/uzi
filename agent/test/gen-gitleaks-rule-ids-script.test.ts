@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { GITLEAKS_DEFAULT_RULE_IDS, GITLEAKS_MODULE_SUM, GITLEAKS_RULE_IDS_VERSION } from "../src/gitleaks-rule-ids.js";
 
 // issue #4918: scripts/gen-gitleaks-rule-ids.sh falls back to the baked gitleaks binary only when the module
-// download is UNAVAILABLE, including a checksum database Go could not reach. A verification failure is terminal:
+// download is UNAVAILABLE, including a checksum database Go could not reach (subject to the limit below). A verification failure is terminal:
 // a hash mismatch or a missing checksum-database entry, or a failure of Go's verification step whose text names no
 // recognised transport shape (so an unrecognised one fails closed). The classification is a text match; the
 // script's header records the limit that server-supplied detail inside Go's errors can steer it, and that the fall
@@ -43,8 +43,10 @@ const TERMINALS: Record<string, string> = {
   "checksum database lookup refused": `${V}: verifying module: ${V}: reading https://sum.golang.org/lookup/x: 410 Gone`,
   "forged checksum database record": `${V}: verifying module: ${V}: cannot authenticate record data in server response`,
   "unsigned checksum database tree": `${V}: verifying module: ${V}: reading tree note: note has no verifiable signatures\\nnote:\\ngo.sum database tree\\n42\\nAAAA=`,
-  "local ziphash mismatch": `verifying ${V}: unexpected ziphash: "AAAA"`,
-  "unrecognised checksum database failure": `${V}: verifying module: ${V}: Get "https://sum.golang.org/lookup/x": read: connection reset by peer`,
+  // Go reports this only for a 47-byte value that does not start with `h1:`.
+  "local ziphash mismatch": `verifying ${V}: unexpected ziphash: "h2:${"A".repeat(43)}="`,
+  // A transport failure the script does not recognise as unavailability: fails closed.
+  "unrecognised checksum database failure": `${V}: verifying module: ${V}: Get "https://sum.golang.org/lookup/x": read tcp 10.0.0.1:40000->10.0.0.2:443: read: connection reset by peer`,
   // A mismatch marker is terminal even beside a transport-shaped detail: one row per marker, so each is pinned.
   "checksum mismatch beside a transport error": `verifying ${V}: checksum mismatch (after dial tcp: lookup proxy.golang.org: no such host)`,
   "SECURITY ERROR beside a transport error": `${V}: SECURITY ERROR (after dial tcp: lookup proxy.golang.org: no such host)`,
@@ -56,7 +58,7 @@ const GENERIC = "exit status 1";
 let tmp: string;
 let repo: string;
 
-function install(failure: string, stderrFailure = failure): void {
+function install(failure: string, stderrFailure = failure, ids: readonly string[] = [...GITLEAKS_DEFAULT_RULE_IDS]): void {
   const bin = path.join(tmp, "bin");
   fs.mkdirSync(bin, { recursive: true });
   // The stand-in `go`: `mod download -json` fails with the chosen text in the stdout JSON `Error` and `stderrFailure`
@@ -76,9 +78,9 @@ function install(failure: string, stderrFailure = failure): void {
     "exit 99",
     "",
   ].join("\n"), { mode: 0o755 });
-  // The "baked binary": the config lines the script reads, one [[rules]] table per vendored id.
+  // The "baked binary": the config lines the script reads, one [[rules]] table per id (by default the vendored ids).
   fs.writeFileSync(path.join(tmp, "gitleaks"),
-    ['title = "gitleaks config"', ...[...GITLEAKS_DEFAULT_RULE_IDS].flatMap((id) => ["[[rules]]", `id = "${id}"`])].join("\n") + "\n");
+    ['title = "gitleaks config"', ...ids.flatMap((id) => ["[[rules]]", `id = "${id}"`])].join("\n") + "\n");
 }
 
 function generate(): { status: number | null; stderr: string; generated: string | undefined } {
@@ -138,4 +140,16 @@ describe("gen-gitleaks-rule-ids.sh: when the baked binary stands in for the modu
     terminal(TERMINALS["checksum mismatch beside a transport error"]!, GENERIC));
   it("a verification failure is terminal when only stderr names it",
     terminal(GENERIC, TERMINALS["checksum mismatch beside a transport error"]!));
+
+  it("a fall back binary with the pinned identity but a different list is refused by the digest, and nothing is written", () => {
+    // Same count and grammar, one id renamed: only the list digest can refuse it.
+    const ids = [...GITLEAKS_DEFAULT_RULE_IDS];
+    ids[0] = "zz-renamed-rule";
+    install(FALLBACKS["proxy unreachable"]!, FALLBACKS["proxy unreachable"]!, ids);
+    const run = generate();
+    assert.notEqual(run.status, 0, "exits non-zero");
+    assert.match(run.stderr, /trying the baked binary/);
+    assert.match(run.stderr, /rule id list digest mismatch/);
+    assert.equal(run.generated, undefined, "nothing was written");
+  });
 });

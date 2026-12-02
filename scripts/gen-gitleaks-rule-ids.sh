@@ -18,26 +18,28 @@
 #      hash (`.Sum`) must equal the pinned module sum, then `config/gitleaks.toml` of that module
 #      is read. GOSUMDB, GOFLAGS and the like are left exactly as the caller set them.
 #   2. ONLY when that download is unavailable (no network, no proxy, no module cache, a checksum
-#      database Go could not reach): the baked binary named by GITLEAKS_RULE_IDS_FALLBACK_BIN
+#      database Go could not reach; subject to LIMIT below): the baked binary named by GITLEAKS_RULE_IDS_FALLBACK_BIN
 #      (default /usr/local/bin/gitleaks). Its Go build info must carry exactly one `mod` row, the
 #      pinned module path, version and sum, and no `=>` replacement (the identity check of
 #      scripts/scan-secrets.sh); the config it embeds is read.
 #      A download that SUCCEEDS with a different sum is a hard failure, never a fall back. A download
-#      that FAILS exits non-zero as blocked, without reading the baked binary, when Go's error text
-#      (stdout JSON `Error` and stderr) names a hash mismatch or a missing checksum-database entry
+#      that FAILS exits non-zero as blocked, without reading the baked binary, when Go's output
+#      (the whole stdout JSON and stderr) names a hash mismatch or a missing checksum-database entry
 #      (`checksum mismatch`, `SECURITY ERROR`, `checksum missing from sumdb`), or names Go's module
 #      verification step (`verifying ...`) without one of the transport shapes `dial tcp`,
 #      `i/o timeout`, `TLS handshake timeout` or an HTTP 5xx with a reason phrase. So a
-#      checksum-database answer that does not authenticate is blocked, and so, failing closed, is
+#      checksum-database answer that does not authenticate is blocked (subject to LIMIT below), and
+#      so, failing closed, is
 #      any checksum-database failure not recognised as unavailability (a reset connection, an EOF, a
 #      429 or 403); GONOSUMDB or GOSUMDB=off is a safe workaround there, because step 1 checks the
 #      pinned sum itself. Every other download failure falls back.
 #      LIMIT: this is a text match, and Go embeds server-supplied text in some of these errors (the
 #      rejected tree note, an HTTP reason phrase or response body), so whoever answers the
 #      checksum-database requests can make a rejected answer read as unavailability and fall back.
-#      That party can force the fall back anyway by withholding its answer, and the fall back output
-#      is pinned regardless: it checks the same module sum, count and list digest, so it can only
-#      reproduce the vendored list.
+#      That party can force the fall back anyway without forging text (by refusing the connection,
+#      stalling the TLS handshake or answering 5xx), and the fall back output is pinned regardless:
+#      it checks the same module sum, count and list digest, so it can only reproduce the vendored
+#      list.
 # Either way the `id` of every `[[rules]]` table is extracted (allowlist tables have none), every
 # id must match ^[A-Za-z0-9._-]{1,64}$, the sorted unique list must hold the expected count and its
 # sha256 (LF-joined, trailing LF) must equal the pinned digest. Otherwise this exits non-zero and
