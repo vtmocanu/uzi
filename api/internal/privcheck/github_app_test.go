@@ -9,7 +9,7 @@ import (
 )
 
 func appTestPermissions() map[string]string {
-	return map[string]string{"contents": "write", "issues": "write", "pull_requests": "write", "metadata": "read", "actions": "read", "checks": "read", "statuses": "read", "administration": "read"}
+	return map[string]string{"contents": "write", "issues": "write", "pull_requests": "write", "metadata": "read", "actions": "read", "checks": "read", "statuses": "read"}
 }
 
 func TestGitHubAppTokenPrivilegeEvaluationUsesPermissionsAndRenewableExpiry(t *testing.T) {
@@ -23,6 +23,7 @@ func TestGitHubAppTokenPrivilegeEvaluationUsesPermissionsAndRenewableExpiry(t *t
 		"missing-permission": func(i *forge.TokenInfo) { delete(i.AppPermissions, "issues") },
 		"read-only-content":  func(i *forge.TokenInfo) { i.AppPermissions["contents"] = "read" },
 		"extra-admin-write":  func(i *forge.TokenInfo) { i.AppPermissions["administration"] = "write" },
+		"extra-admin-read":   func(i *forge.TokenInfo) { i.AppPermissions["administration"] = "read" },
 		"inactive":           func(i *forge.TokenInfo) { i.Active = false },
 		"expired":            func(i *forge.TokenInfo) { i.ExpiresAt = clock },
 	} {

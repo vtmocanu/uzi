@@ -120,18 +120,14 @@ func parseGitHubAppCredential(value string) (GitHubAppCredential, *rsa.PrivateKe
 // githubAppPermissions is the exact permission map uzi requests when it mints an
 // installation token, and the map the minted token must come back holding.
 //
-// administration:read is requested so the ruleset endpoints the branch-protection
-// check reads (github_app_access.go) answer this token. It does NOT make
-// bypass_actors readable: GitHub returns that list only to a caller with write
-// access to the ruleset, which an installation token never holds, so the check
-// decides from current_user_can_bypass instead and treats anything but "never"
-// as unverified.
-//
-// It is read-only and the App is installed per-repository, so the blast radius is
-// the repos the installer selected — the same scope the rest of this map already
-// covers. Do not widen it to administration:write.
+// There is no administration permission. The branch-protection check
+// (github_app_access.go) reads effective rules, rulesets by ID and
+// current_user_can_bypass with metadata:read alone: verified on a live private,
+// organization-owned repository with a token minted without administration:read.
+// bypass_actors stays withheld from an installation token either way, so the check
+// decides from current_user_can_bypass and treats anything but "never" as unverified.
 func githubAppPermissions() map[string]string {
-	return map[string]string{"contents": "write", "issues": "write", "pull_requests": "write", "metadata": "read", "actions": "read", "checks": "read", "statuses": "read", "administration": "read"}
+	return map[string]string{"contents": "write", "issues": "write", "pull_requests": "write", "metadata": "read", "actions": "read", "checks": "read", "statuses": "read"}
 }
 
 // ErrCredentialTransient marks a credential exchange that failed for a reason that may clear by

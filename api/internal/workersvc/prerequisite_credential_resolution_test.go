@@ -120,7 +120,7 @@ func TestPrerequisiteBindingHandsTheBrokerAMintedInstallationToken(t *testing.T)
 	}
 
 	const minted = "ghs_" + "prerequisite-broker-fixture"
-	permissions := map[string]string{"contents": "write", "issues": "write", "pull_requests": "write", "metadata": "read", "actions": "read", "checks": "read", "statuses": "read", "administration": "read"}
+	permissions := map[string]string{"contents": "write", "issues": "write", "pull_requests": "write", "metadata": "read", "actions": "read", "checks": "read", "statuses": "read"}
 	var mints int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var out any
