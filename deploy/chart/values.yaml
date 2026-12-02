@@ -297,6 +297,9 @@ api:
   # api replicas x value against Postgres max_connections. Unset means the DATABASE_URL
   # pool_max_conns, else 20. Per-connection memory, statement-cache overrides and the sizing
   # estimate: docs/configuration.md "Database connection memory and sizing".
+  # DB_MIN_IDLE_CONNS (optional, QUOTED string, e.g. "2"): idle connections each api replica
+  # keeps warm; default 2, "0" disables. Unset means the DATABASE_URL pool_min_idle_conns, else 2.
+  # Clamped to the effective pool size. Warm connections count within replicas x DB_MAX_CONNS.
   config:
     API_ADDR: ":8080"
     # Optional startup forge seed type: gitlab (default), forgejo, or github.
