@@ -117,11 +117,12 @@ func (s *Service) replayRejectFanOutForce(ctx context.Context, runID uuid.UUID, 
 		if s.finishRejectFanOutFn != nil {
 			finish = s.finishRejectFanOutFn
 		}
-		if _, err := finish(ctx, runID); err != nil {
+		if n, err := finish(ctx, runID); err != nil {
 			slog.Warn("reject fan-out: finish marker", "run", runID, "error", err)
 			res.err = err
 		} else {
-			res.finished = true
+			// Only a delete this call performed counts: a racing replay may have finished it.
+			res.finished = n == 1
 		}
 	}
 	return res

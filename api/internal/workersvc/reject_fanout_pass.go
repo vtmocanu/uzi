@@ -90,11 +90,12 @@ func (s *Service) replayDueRejectFanOuts(ctx context.Context, deadline time.Time
 		return fmt.Errorf("list due reject fan-outs: %w", err)
 	}
 	for _, row := range rows {
-		if ctx.Err() != nil || !time.Now().Before(deadline) {
-			return nil // out of budget: the rest stay due for the next tick
-		}
 		if row.CreatedAt.Valid && time.Since(row.CreatedAt.Time) > rejectReplayWarnAge {
 			slog.Warn("server-side reject fan-out still pending", "run", row.RunID, "attempts", row.Attempts)
+		}
+		// Checked after the warning so the log call can never push a start past the deadline.
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			return nil // out of budget: the rest stay due for the next tick
 		}
 		ictx, cancel := context.WithTimeout(ctx, rejectReplayItemTimeout)
 		res := s.replayRejectFanOutForce(ictx, row.RunID, false, false)
