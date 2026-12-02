@@ -41,11 +41,14 @@
 // line longer than 16 KiB at a raw BYTE boundary (moby daemon/logger/copier.go, defaultBufSize) and writes each broken UTF-8 byte of a
 // multibyte character the cut splits as the text backslash-ufffd, so a key that begins with a suffix of `ufffd` (`d`, `fd`, `ffd`, `fffd`,
 // `ufffd`) is spelled across such a cut by the escape's tail and the text that follows. The guarded logger therefore writes its line
-// ASCII-only (log.ts asciiOnly: every UTF-16 code unit past U+007F as a backslash-u escape, after the registry's scrub and before the
+// ASCII-only (log.ts asciiOnly: every UTF-16 code unit past U+007F as a backslash-u escape, between two registry scrubs and before the
 // checks), so no multibyte character exists to be split, and it checks that line. Every json-file entry is then a byte substring of the
-// checked line, written differently only for `"`, a backslash, a control character, `<`, `>` and `&`: a key holds none of the first
-// three, and the Go-HTML rewrite reads the last three, so the raw checks over the whole line read anything a split entry can spell
-// (test/log.test.ts models the driver and asserts on every entry).
+// checked line, written differently only for `"`, a backslash, a control character, `<`, `>` and `&`. The driver writes `"` and a
+// backslash as an escape whose tail is that character, which a key never holds. It writes `<`, `>` and `&` as a `\u00XX`-style escape
+// whose tail a key can start with, which the Go-HTML rewrite reads. It writes a control character as `\n`, `\r` or `\u00XX`, whose tail is
+// visible ASCII a key can also start with; that is safe because the line holds no raw character below U+0020 (JSON.stringify escapes
+// them) and the one newline the driver appends is followed by the `"` that closes the log string, which a key never holds. So the raw
+// checks over the whole line read anything a split entry can spell (test/log.test.ts models the driver and asserts on every entry).
 //
 // The cross-check runner refuses a bound key of any other shape before any model or gateway request, and is the only caller of the
 // rule (the batcher does not apply it); the judge, job, chat and main-run lanes do not apply the rule and do not use these checks.

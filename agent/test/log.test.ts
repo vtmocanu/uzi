@@ -291,6 +291,19 @@ describe("a guarded logger (PRD #4322 D33)", () => {
       assert.equal(out.includes(RECON_KEY), false);
       assert.equal(refusals.count, 1);
     });
+
+    it("a key the first scrub assembled is withheld and counted even when the registry holds it too, so the second scrub would mask it", () => {
+      const root = createLogger("info");
+      root.addSecret(PAT);
+      for (const form of RECON_FORMS) root.addSecret(form);
+      assert.equal(only(capture(() => root.info("x", { v: PAT + SUFFIX })))["v"], RECON_KEY, "control: one scrub makes the key");
+      assert.equal(root.redactDiagnostic!(RECON_KEY), MASK, "control: and a second scrub masks it, the registry holding it");
+      const { log, refusals } = guardedLogger(RECON_FORMS, root);
+      const out = capture(() => log.info("x", { v: PAT + SUFFIX }));
+      withheldRecord(out);
+      assert.equal(out.includes(RECON_KEY), false);
+      assert.equal(refusals.count, 1);
+    });
   });
 
   describe("the raw characters and the decoded string tokens are each enough, and each is needed", () => {
@@ -579,6 +592,63 @@ describe("a guarded logger (PRD #4322 D33)", () => {
       assert.deepEqual(guarded, unguarded);
       assert.equal(guarded["pair"], PAIR);
       assert.equal(guarded[E], 1);
+    });
+  });
+
+  // PRD #4322 D33, the registry scrubs twice. asciiOnly writes the text of an escape (a backslash, a u, four hex digits) where a
+  // character stood, after the registry's first scrub, so the text it writes can complete a registered secret that starts with
+  // lower-case hex digits (the last digits of the escape, then the text after it), or hold a registered secret whole. The first scrub
+  // stays before asciiOnly so a registered secret that holds a non-ASCII character still matches.
+  describe("the registry scrubs the line again after it is written ASCII-only", () => {
+    const HEX_SECRET = ["4e2d9c1f77abe0d4", "run", "env", "value"].join("-");
+    const registered = (secret: string): Logger => {
+      const root = createLogger("debug");
+      root.addSecret(secret);
+      return root;
+    };
+    /** A character past U+007F whose escape ends in the first `k` characters of HEX_SECRET (padded on the left with f). */
+    const lead = (k: number): string => String.fromCharCode(parseInt(HEX_SECRET.slice(0, k).padStart(4, "f"), 16));
+
+    for (const k of [1, 2, 3, 4]) {
+      it(`a hex-leading registered secret whose first ${k} character(s) an escape supplies is never written, whole or in part`, () => {
+        const value = lead(k) + HEX_SECRET.slice(k);
+        const spelled = "\\u" + "f".repeat(4 - k) + HEX_SECRET;
+        assert.equal(value.includes(HEX_SECRET), false, "control: the logged value does not hold the secret");
+        assert.equal(JSON.parse(`"${spelled}"`), value, "control: the escape text the ASCII line holds decodes to the logged value");
+        assert.equal(spelled.includes(HEX_SECRET), true, "control: and that text holds the secret");
+        const unguarded = capture(() => registered(HEX_SECRET).info("x", { v: value }));
+        assert.equal(unguarded.includes(HEX_SECRET), false, "control: the unguarded line holds no secret");
+        const { log, refusals } = guardedLogger(FORMS, registered(HEX_SECRET));
+        const out = capture(() => log.info("x", { v: value }));
+        assert.equal(out.includes(HEX_SECRET), false, "the written line never holds the secret");
+        // The second scrub masks the secret inside the escape, which leaves a line that no longer parses: the existing fail-closed path.
+        withheldRecord(out);
+        assert.equal(refusals.count, 1);
+      });
+    }
+
+    it("a registered secret that holds an escape whole is masked in the ASCII line, which is then written", () => {
+      const secret = ["\\u00e9", "run", "env", "value"].join("-");
+      const value = String.fromCharCode(0xe9) + "-run-env-value";
+      assert.ok(capture(() => registered(secret).info("x", { v: value })).includes(value), "control: the unguarded line writes the character, unmasked");
+      const { log, refusals } = guardedLogger(FORMS, registered(secret));
+      const out = capture(() => log.info("x", { v: value }));
+      assert.equal(only(out)["v"], MASK);
+      assert.equal(out.includes(secret), false);
+      assert.equal(refusals.count, 0);
+    });
+
+    it("a registered secret that holds non-ASCII characters is masked, never written as its escaped spelling (the first scrub is before asciiOnly)", () => {
+      const secret = "p" + String.fromCharCode(0xe4) + "ssw" + String.fromCharCode(0xf6) + "rt-geheim-123";
+      const escapedSpelling = "p\\u00e4ssw\\u00f6rt-geheim-123";
+      assert.ok(capture(() => createLogger("info").info("x", { v: secret })).includes(secret), "control: unregistered, the unguarded line writes the secret");
+      const { log, refusals } = guardedLogger(FORMS, registered(secret));
+      const out = capture(() => log.info("x", { v: secret, nested: { s: `said ${secret}` } }));
+      assert.equal(out.includes(escapedSpelling), false, "the escaped spelling is not written");
+      const record = only(out);
+      assert.equal(record["v"], MASK);
+      assert.deepEqual(record["nested"], { s: `said ${MASK}` });
+      assert.equal(refusals.count, 0);
     });
   });
 
