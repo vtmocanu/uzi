@@ -334,8 +334,9 @@ api:
       # G is sized from measurements in this range only: delta chains up to depth 50 of
       # objects up to 32 MiB, a single object up to 96 MiB, up to 500,000 fetched objects and
       # up to 200,001 advertised refs on the live and held paths (12,001 on the terminal
-      # path, a tested point and not a bound: the 1 MiB advertisement cap covers only that
-      # path's preflight and read-back). Beyond that range memory is NOT bounded (deep delta
+      # path, a tested point and not a bound: the 1 MiB advertisement cap covers that path's
+      # preflight, read-back and reconcile listing, not its base fetch's advertisement or any
+      # send's discovery). Beyond that range memory is NOT bounded (deep delta
       # chains, huge objects and a very large ref advertisement can still take the api past
       # this limit and OOM-kill it), except the fetched-object count, which the 500,000 cap
       # refuses as busy. Not run: a five-way mix at the object cap, a broker-only five-way
