@@ -1,6 +1,6 @@
 # PRD #4812: Owner-curated eval holdouts
 
-**Status**: Complete (2026-12-02)\
+**Status**: Active (M1 and M2 implemented; enablement gated on #4815)\
 **Priority**: Normal  
 **Umbrella**: #4808  
 **Prerequisites merged**: #4809, #4810
