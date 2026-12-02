@@ -40,7 +40,7 @@ re-checked on demand and periodically — see
 | Second human account | Required | Not required — the App is the identity |
 | Credential | Classic PAT (`ghp_…`), valid until it expires or is revoked | RSA private key; uzi mints one-hour installation tokens from it |
 | Permission scoping | Coarse classic scopes (`repo`, optionally `project`) | Per-permission and per-repository; every token is downscoped to the exact set uzi requests |
-| Repository access | Every repo the bot is a collaborator on | Only the repositories selected at install, narrowed further by the names on the connection |
+| Repository access | Every repo the bot is a collaborator on | Only the repositories selected at install, narrowed further by the names on the connection. Each Git token covers one repository |
 | Audit trail | Actions attributed to the bot user account | Actions attributed to `<app-slug>[bot]`; the App appears in the org audit log |
 | Seat cost | Consumes a user seat on paid plans | Does not consume a user seat |
 | Projects v2 sync | Supported with the `project` scope | Not supported — installation tokens carry no `project` scope |
@@ -58,9 +58,12 @@ read it at write role; classic protection is invisible to the bot beyond a bare
 required pull request stops a merge without review, but it does not stop a
 credential from updating the branch ref directly, so uzi's App path treats a
 ruleset without **Restrict updates** as unreadable and refuses the repo. Add that
-rule to the same ruleset. Leave the App out of the ruleset's **bypass list** — an
-App listed there with `always` can push and merge, and uzi reports that as a
-violation. A PAT connection does not need this rule; it is checked by role
+rule to the same ruleset. Leave the App out of the ruleset's **bypass list**. uzi
+counts the branch as protected only when GitHub reports that the App can never
+bypass every ruleset with **Restrict updates**. A bypass-listed App, or any other
+answer, reads as unverified and the repo is refused. On a fork, also leave
+**Allow fetch and merge** off in that rule, because it lets the branch take
+upstream changes. A PAT connection does not need this rule; it is checked by role
 instead.
 
 ## Personal access token
@@ -238,11 +241,9 @@ every other permission at **No access**:
 | Actions | Read-only |
 | Checks | Read-only |
 | Statuses | Read-only |
-| Administration | Read-only |
 
-`Administration: Read-only` is for reading the rulesets that protect your default
-branch. uzi requests it with every installation token and refuses a token that
-lacks it, so an App without it fails verification. uzi never writes with it.
+uzi does not need **Administration**. `Metadata: Read-only` is enough to read the
+rulesets that protect your default branch.
 
 `Metadata: Read-only` is mandatory on every GitHub App and is granted
 automatically. uzi requests exactly this set when it mints each installation
@@ -305,14 +306,19 @@ every repository you named, and the PEM is the complete file.
   JWT for an installation token valid for one hour, and mints a fresh one when
   fewer than five minutes remain. Only the installation token ever leaves the API.
 - **Workers do not receive App tokens yet.** The API uses the App itself for the
-  branch-protection check and for prerequisite recovery. A run on a repository whose
-  connection is a GitHub App fails at claim time until worker delivery and token
-  renewal ship. PAT connections are unaffected.
-- **Tokens are shared per connection, not per run.** An installation token is
-  valid for every repository selected on that connection, and uzi does not revoke
-  it early; it expires within the hour. To cut access sooner, uninstall the App
-  or remove the repository from its selection, which invalidates every token at
-  once.
+  branch-protection check, prerequisite recovery, publication and checkpoint
+  retention. A run on a repository whose connection is a GitHub App fails at claim
+  time until worker delivery and token renewal ship. PAT connections are unaffected.
+- **Two kinds of token, both inside the API.** The branch-protection check uses a
+  connection-wide token that covers every repository named on the connection. It
+  never leaves the API. Git operations use a token minted for one repository by
+  its GitHub repository ID. GitHub must return that ID and the repository's
+  `owner/name`, and the Git destination must be that repository's
+  `https://github.com/<owner>/<name>.git`, or nothing is pushed. Runs on the same
+  repository share its token.
+- **uzi does not revoke tokens early.** Each token expires within the hour.
+- **A renamed repository fails closed until its name is edited.** uzi matches the
+  repository by ID and by name, so after a rename, edit the name on the connection.
 - **The private key never leaves the API server.** It is sealed at rest with a
   distinct encryption context from a PAT, so an App credential can never be
   opened as a PAT envelope, or the reverse.
@@ -346,10 +352,12 @@ installation token.
 
 - **The installation token's permissions must equal the required minimum
   exactly** — `contents: write`, `issues: write`, `pull_requests: write`,
-  `metadata: read`, `actions: read`, `checks: read`, `statuses: read`,
-  `administration: read`. A token carrying anything more or less is a violation.
+  `metadata: read`, `actions: read`, `checks: read` and `statuses: read`. A
+  token carrying anything more or less is a violation.
 - **The token's repository set must match the names configured on the
   connection exactly.** A missing or unexpected repository is refused.
+- **A Git token is minted for one repository ID** and refused unless GitHub
+  returns that ID and the expected `owner/name`.
 - **The installation must belong to the configured App ID and must not be
   suspended.**
 - **The bot identity must be a Bot account and not a site admin.**
@@ -358,9 +366,11 @@ installation token.
 **Push/merge rights on the protected default branch, when uzi can determine
 them.** If a **ruleset** covering `main` is readable, uzi reports whether the
 credential can push or merge — authoritative. For a PAT that means the write
-role; for an App it means the App itself, read from the ruleset's bypass actors
-(`always` → can push and merge, `pull_request` → can merge, no bypass entry →
-protected and safe). If `main` is protected only by **classic branch
+role. For an App it means the App itself: GitHub does not show an App the
+ruleset's bypass list, so uzi reads `current_user_can_bypass` instead. The branch
+is protected only when every ruleset with **Restrict updates** reports `never`.
+Any other value, or a missing one, reads as unverified, not as a violation. If
+`main` is protected only by **classic branch
 protection**, uzi cannot read who may push or merge at write role (that detail
 needs admin), so it reports the branch as protected but the push/merge finding
 as **unverified**, never a false "safe".
