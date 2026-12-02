@@ -453,6 +453,15 @@ regardless of the worker.
   journal there). Those keep the previous behaviour, where the api refuses the
   restarted flight's `running` report unless an applied approval is bound to
   the gate's current revision.
+  On that previous path, if you had requested changes (a revise) before the
+  release and the worker and api both support plan revision recovery, the
+  restarted flight re-presents the unchanged gate and, once the api confirms
+  it, revises (#4917). The flight still stops without revising, usually with
+  a feed notice naming why, for a legacy gate without a presentation id, a
+  claim with frozen execution milestones, a flight enrolled in the worker
+  memory guard, or a re-presentation the api refuses or that cannot be
+  confirmed; the run is then requeued or parked, and after an unconfirmed
+  re-presentation the plan gate may already be shown again.
   Retiring that release path is tracked in
   [#4201](https://github.com/vtmocanu/uzi/issues/4201). Cancelling
   such a run is a separate decision from what happens to work it preserved:

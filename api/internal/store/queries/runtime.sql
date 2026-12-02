@@ -576,7 +576,7 @@ LIMIT 10;
 -- badge is a strict subset of what /runs lists.
 SELECT count(*) FROM runs
 WHERE user_id = @user_id
-  AND kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
+  AND kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade', 'eval_holdout')
   AND status NOT IN ('completed', 'failed', 'cancelled');
 
 -- name: MarkStaleWorkersOffline :execrows
@@ -841,7 +841,7 @@ LEFT JOIN run_reviews rv
 WHERE r.user_id = @user_id
   -- Chat and judge are repo-less meta-runs; cross-check children surface through their lead.
   -- Self-improve and job remain listed (runkind.Listed mirrors this filter).
-  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade', 'eval_holdout')
   AND (sqlc.narg('repo_id')::uuid IS NULL OR r.repo_id = sqlc.narg('repo_id'))
   AND (sqlc.narg('issue_iid')::bigint IS NULL OR r.issue_iid = sqlc.narg('issue_iid'))
 ORDER BY r.created_at DESC
@@ -861,7 +861,7 @@ SELECT r.id
 FROM runs r
 WHERE r.user_id = @user_id
   AND r.status IN ('awaiting_approval', 'awaiting_input')
-  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade', 'eval_holdout')
 ORDER BY r.status_since, r.id
 LIMIT 50;
 
@@ -944,7 +944,7 @@ LEFT JOIN run_reviews rv
       AND rv.user_id = r.user_id       -- self-standing owner scope; see the note above
 WHERE r.user_id = @user_id
   AND r.id = ANY(@ids::uuid[])
-  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade', 'eval_holdout')
 ORDER BY r.created_at DESC, r.id;
 
 -- name: ListPlanRevisionStateForRuns :many
@@ -1105,7 +1105,7 @@ LEFT JOIN workers w ON w.id = r.worker_id
 JOIN users u ON u.id = r.user_id
 WHERE r.status NOT IN ('completed', 'failed', 'cancelled')
   -- Omit chat and judge meta-runs and cross-check children, as in ListRunsForUser.
-  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade', 'eval_holdout')
 ORDER BY r.created_at DESC
 LIMIT 500;
 
@@ -1170,7 +1170,7 @@ LEFT JOIN forge_connections c ON c.id = rp.connection_id   -- forge_type for the
 LEFT JOIN issues i ON i.repo_id = r.repo_id AND i.forge_issue_iid = r.issue_iid   -- PRD #411: 1:1 (issues UNIQUE (repo_id, forge_issue_iid)); yields the issue web URL for the run's #<iid> link
 LEFT JOIN workers w ON w.id = r.worker_id
 JOIN users u ON u.id = r.user_id
-WHERE r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
+WHERE r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade', 'eval_holdout')
   AND (sqlc.narg(user_id)::uuid IS NULL OR r.user_id = sqlc.narg(user_id)::uuid)
   AND (sqlc.narg(since)::timestamptz IS NULL OR r.created_at >= sqlc.narg(since)::timestamptz)
   AND (sqlc.narg(statuses)::text[] IS NULL OR r.status = ANY(sqlc.narg(statuses)::text[]))
@@ -1396,6 +1396,8 @@ WITH checker_template_pins AS MATERIALIZED (
       -- unaffected (dispatched_at is only ever set on a task run).
       AND (r.kind <> 'task' OR r.dispatched_at IS NOT NULL)
       AND r.status = 'queued'
+      -- Holdouts require a dedicated claim bound to hosted pod custody.
+      AND r.kind <> 'eval_holdout'
       -- #4628 fresh resume: the fresh claim targets exactly one pending transfer's run (NULL: ordinary claim),
       AND (sqlc.narg(only_run_id)::uuid IS NULL OR r.id = sqlc.narg(only_run_id)::uuid)
       -- and after a seeded transfer the predecessor and holders of an older hold never take the run again
@@ -3949,7 +3951,7 @@ WHERE id = @id AND worker_id = @worker_id
 -- a requeue.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.status = 'limit_wait' AND runs.retry_not_before <= @now
 ), parent_mapping AS MATERIALIZED (
@@ -4044,7 +4046,7 @@ RETURNING runs.id, runs.user_id, runs.status;
 -- as a 409 (raced), and a foreign run can never be promoted.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND runs.id = @id AND runs.user_id = @user_id AND runs.status = 'limit_wait'
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
@@ -4211,7 +4213,7 @@ UPDATE runs SET
 WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
   AND runs.id = @id AND runs.worker_id = @worker_id
   AND runs.status = 'running'
-  AND runs.kind NOT IN ('judge', 'job', 'cross_check')
+  AND runs.kind NOT IN ('judge', 'job', 'cross_check', 'eval_holdout')
   -- PRD #1247 M5a-1 rework (reviewer NB1): the per-query generation fence, identical to
   -- SetRunLimitWait's and the SAME nil-guarded shape as InsertRunMessage. A stale report from an
   -- OLD flight — reclaimed to a NEW generation under same-worker affinity, or against a released
@@ -4636,7 +4638,7 @@ WHERE id = @id AND user_id = @user_id AND status = @status::text;
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
     WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
-      AND runs.status = 'recovery_wait' AND runs.recovery_wait_cause IS DISTINCT FROM 'codex_account_unavailable'
+      AND runs.status = 'recovery_wait' AND runs.kind <> 'eval_holdout' AND runs.recovery_wait_cause IS DISTINCT FROM 'codex_account_unavailable'
   AND runs.recovery_wait_cause IS DISTINCT FROM 'worker_requeue_exhausted'
   AND runs.recovery_wait_cause IS DISTINCT FROM 'worker_memory_pressure'
   AND runs.recovery_wait_cause IS DISTINCT FROM 'retained_recovery_adoption_failed'
@@ -4692,7 +4694,7 @@ UPDATE runs SET
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
-  AND runs.status = 'recovery_wait' AND runs.recovery_wait_cause IS DISTINCT FROM 'codex_account_unavailable'
+  AND runs.status = 'recovery_wait' AND runs.kind <> 'eval_holdout' AND runs.recovery_wait_cause IS DISTINCT FROM 'codex_account_unavailable'
   AND runs.recovery_wait_cause IS DISTINCT FROM 'worker_requeue_exhausted'
   AND runs.recovery_wait_cause IS DISTINCT FROM 'worker_memory_pressure'
   AND runs.recovery_wait_cause IS DISTINCT FROM 'retained_recovery_adoption_failed'
@@ -6973,6 +6975,9 @@ WHERE runs.id = @id
 -- stamped 'plan_rejected' in the same statement as the status/failure_reason write
 -- (PRD #33 Decision 3), so this failed run is recognised as a deliberate stop
 -- regardless of the failure_reason text.
+-- #4868: the same statement inserts a server_side_reject_fanouts marker for every run it
+-- failed, so a reject whose COMMIT reply was lost still has its terminal fan-out replayed.
+-- The :execrows count is the marker insert's row count (one per rejected run).
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
     WHERE runs.id = @id AND runs.user_id = @user_id
@@ -7000,7 +7005,7 @@ WITH candidates AS MATERIALIZED (
     SELECT DISTINCT mapping.run_id
     FROM parent_mapping mapping CROSS JOIN parent_lock_set locks
     WHERE (mapping.parent_id IS NULL OR mapping.parent_id = ANY(locks.ids))
-)
+), rejected AS (
 UPDATE runs SET plan_cross_check_gate_reason = NULL,
     status = 'failed', status_since = now(), stop_kind = 'plan_rejected',
     -- PRD #69 M7a: trusted failure class, overlapping stop_kind deliberately (see 00126).
@@ -7021,7 +7026,61 @@ WHERE runs.id = @id AND runs.user_id = @user_id
   -- the run (0 rows; the caller re-reads and answers gate_revision_mismatch).
   AND (sqlc.narg('expected_gate_revision')::bigint IS NULL
        OR (runs.status = 'awaiting_approval' AND runs.gate_revision = sqlc.narg('expected_gate_revision')::bigint))
-  AND runs.id IN (SELECT run_id FROM eligible_candidates);
+  AND runs.id IN (SELECT run_id FROM eligible_candidates)
+  RETURNING runs.id
+)
+INSERT INTO server_side_reject_fanouts (run_id) SELECT id FROM rejected;
+
+-- name: StartRejectFanOutAttempt :one
+-- #4868: begin one fan-out replay attempt for a committed server-side reject. Bumps the
+-- attempt counter and pushes next_attempt_at out (exponential, capped) in the same statement,
+-- so a crashed attempt is retried later and concurrent sweeps skip it. force bypasses the due
+-- check (inline path, Slack path). No row = already finished or not due.
+UPDATE server_side_reject_fanouts
+SET attempts = attempts + 1,
+    next_attempt_at = clock_timestamp() + LEAST(interval '30 seconds' * power(2, LEAST(attempts, 5)), interval '10 minutes')
+WHERE run_id = @run_id AND (@force::bool OR next_attempt_at <= now())
+RETURNING broadcast_claimed_at, attempts;
+
+-- name: LockRunForRejectClaim :one
+-- #4868: first statement of the broadcast-claim transaction. A key-share lock on the run row
+-- waits only behind a FOR UPDATE row lock (or a delete of the run), for example
+-- RejectRunServerSide's `FOR UPDATE OF lead` (its locked_parents CTE) or the Slack claim's
+-- GetRunByIDForUpdate. A plain UPDATE's FOR NO KEY
+-- UPDATE does not block it. The replay never races an uncommitted reject anyway, because
+-- StartRejectFanOutAttempt cannot see an uncommitted marker.
+SELECT id FROM runs WHERE id = @run_id FOR KEY SHARE;
+
+-- name: ClaimRejectFanOutBroadcast :one
+-- #4868: claim the one-time broadcast of a server-side reject and settle the pending scope
+-- audit row in the same statement, so both land or neither does. Returns 1 for the winner
+-- and 0 when the marker is absent or already claimed.
+WITH claimed AS (
+    UPDATE server_side_reject_fanouts f
+    SET broadcast_claimed_at = clock_timestamp()
+    WHERE f.run_id = @run_id AND f.broadcast_claimed_at IS NULL
+    RETURNING f.run_id AS claimed_run_id
+), settled AS (
+    UPDATE run_user_inputs SET disposition = 'declined'
+    WHERE run_id IN (SELECT claimed_run_id FROM claimed)
+      AND kind = 'scope' AND disposition IS NULL
+)
+SELECT count(*) FROM claimed;
+
+-- name: FinishRejectFanOut :execrows
+-- #4868: delete the marker once its broadcast was claimed (the judge decision is checked by the caller).
+DELETE FROM server_side_reject_fanouts WHERE run_id = @run_id AND broadcast_claimed_at IS NOT NULL;
+
+-- name: ListDueServerSideRejectFanOuts :many
+-- #4868: markers whose next attempt is due, oldest first.
+SELECT run_id, created_at, attempts FROM server_side_reject_fanouts
+WHERE next_attempt_at <= now()
+ORDER BY next_attempt_at, created_at
+LIMIT @lim;
+
+-- name: ServerSideRejectFanOutPending :one
+-- #4868: whether a fan-out marker exists for the run (replay assist and tests).
+SELECT EXISTS (SELECT 1 FROM server_side_reject_fanouts WHERE run_id = @run_id);
 
 -- name: UpdateRunLastSeq :execrows
 -- Advance the message high-water mark (never regresses) AND bump last_activity_at
@@ -7060,7 +7119,7 @@ WHERE id = @id
 -- fan-out (PRD #25 M3: sweeper-driven transitions were previously silent).
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.status = 'claimed' AND runs.claimed_at < @cutoff
   AND (runs.kind = 'chat'
@@ -7220,7 +7279,7 @@ RETURNING runs.id, runs.user_id, runs.status;
 -- reviewed PRD #32 M3 behavior — it is a rare lock-race requeue, not a sweep).
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.id = @id AND runs.status = 'claimed'
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -7907,7 +7966,7 @@ WITH requested AS (
                                       (LEAST(sqlc.arg('now')::timestamptz, cc.deadline_at) - cc.created_at)))::int))::int
                                       FROM cross_checks cc WHERE cc.lead_run_id = runs.id
                                         AND ((cc.stage = 'plan' AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = cc.lead_run_id AND latest.stage = cc.stage) AND (cc.round = 1 OR (cc.automatic_rounds_enabled AND cc.round <= cc.automatic_revision_limit + 1)) AND cc.verdict = 'pending') OR (cc.stage = 'code' AND cc.outcome = 'pending' AND cc.interrupted_at IS NULL)) AND NOT cc.wait_credited), 0)))
-      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
+      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > sqlc.arg('now')::timestamptz)
       AND runs.interactive = false
       -- idempotent across ticks: a row already carrying a 'wall' request is not re-requested.
@@ -7975,7 +8034,7 @@ WITH locked AS (
         WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
           AND r.worker_id = w.id
           AND r.status = 'running'
-          AND r.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
+          AND r.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade', 'eval_holdout')
           AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = r.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > now())
           AND r.interactive = false
           AND r.started_at < (sqlc.arg('now')::timestamptz
@@ -8011,7 +8070,7 @@ parked AS (
     WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = l.id
       AND runs.status = 'running'
-      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
+      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > now())
       AND runs.interactive = false
       AND runs.started_at < (sqlc.arg('now')::timestamptz
@@ -8105,7 +8164,7 @@ WHERE status = 'running'
                                   (LEAST(sqlc.arg('now')::timestamptz, cc.deadline_at) - cc.created_at)))::int))::int
                                   FROM cross_checks cc WHERE cc.lead_run_id = runs.id
                                     AND ((cc.stage = 'plan' AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = cc.lead_run_id AND latest.stage = cc.stage) AND (cc.round = 1 OR (cc.automatic_rounds_enabled AND cc.round <= cc.automatic_revision_limit + 1)) AND cc.verdict = 'pending') OR (cc.stage = 'code' AND cc.outcome = 'pending' AND cc.interrupted_at IS NULL)) AND NOT cc.wait_credited), 0)))
-  AND kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
+  AND kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade', 'eval_holdout')
   AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > now())
   AND interactive = false
   AND completion_attempts > 0
@@ -8139,7 +8198,7 @@ WITH locked AS (
     FOR UPDATE
 ), candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+WHERE runs.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
   AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND (runs.requeue_count - runs.requeue_episode_baseline) >= @max_requeues
@@ -8216,7 +8275,7 @@ WITH locked AS (
     FOR UPDATE
 ), candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
       AND (runs.requeue_count - runs.requeue_episode_baseline) >= @max_requeues
@@ -8358,7 +8417,7 @@ WITH locked AS (
     FOR UPDATE
 ), candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
       AND (runs.requeue_count - runs.requeue_episode_baseline) < @max_requeues
@@ -8479,7 +8538,7 @@ RETURNING runs.id, runs.user_id, runs.status;
 -- Lock parent leads before checker targets; the separate writer reads a fresh custody snapshot.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+WHERE runs.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
   AND runs.worker_id = @worker_id
   AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
@@ -8542,7 +8601,7 @@ FOR UPDATE OF runs;
 -- as the sweeper's FailRunsOfStaleWorkersOverCap does.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = @worker_id
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
@@ -8699,7 +8758,7 @@ RETURNING runs.id, runs.status;
 -- run held when re-queued; claim_generation is unchanged until the next ClaimRun).
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = @worker_id
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -8818,7 +8877,7 @@ RETURNING runs.id, (runs.worker_recovery_episode = 0 AND @max_requeues > 0 AND (
 -- Lock parent leads before checker targets; the separate writer reads a fresh custody snapshot.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+WHERE runs.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
   AND runs.worker_id = @worker_id
   AND runs.claim_released_at IS NULL
@@ -8879,7 +8938,7 @@ FOR UPDATE OF runs;
 -- as FailWorkerRunsOverCap fails it.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = @worker_id
   AND runs.claim_released_at IS NULL
@@ -9023,7 +9082,7 @@ RETURNING runs.id, runs.status;
 -- closing the gap where a register-time requeue reached no live channel.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = @worker_id
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -9312,7 +9371,7 @@ FOR UPDATE OF runs;
 -- Restore running for that already-admitted generation; do not recreate a park or change its seq.
 WITH candidates AS MATERIALIZED (
     SELECT r.id, r.kind FROM runs r, worker_active_runs a
-    WHERE r.kind NOT IN ('eval_trial', 'eval_grade')
+    WHERE r.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
       AND a.worker_id = @worker_id AND a.run_id = r.id AND a.terminal_pending = false
   AND r.hold_reason IS DISTINCT FROM 'codex_policy_hold'
@@ -9435,7 +9494,7 @@ RETURNING r.id, r.user_id, r.status;
 -- name: LockFailRunsMissingFromSnapshot :many
 -- Lock parent leads before checker targets; the separate writer reads a fresh custody snapshot.
 WITH candidates AS MATERIALIZED (
-    SELECT runs.id, runs.kind FROM runs    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+    SELECT runs.id, runs.kind FROM runs    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND runs.worker_id = @worker_id
   AND runs.kind <> 'chat'
   AND runs.status IN ('running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
@@ -9525,7 +9584,7 @@ FOR UPDATE OF runs;
 -- window plus one heartbeat interval (D4); @max_requeues is RUN_MAX_REQUEUES.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.worker_id = @worker_id
   AND runs.kind <> 'chat'
@@ -9723,7 +9782,7 @@ RETURNING runs.id, runs.user_id, runs.status;
 -- never refunded (D2). Chat is a target restriction (kind <> 'chat', D10).
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade', 'eval_holdout')
       AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
       AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
@@ -10840,7 +10899,7 @@ SELECT r.id, r.kind, r.status, r.issue_iid, r.issue_title, r.branch, r.mr_iid,
        rp.path_with_namespace AS repo_path, rp.web_url AS repo_web_url
 FROM runs r
 LEFT JOIN repos rp ON rp.id = r.repo_id
-WHERE r.user_id = @user_id AND r.kind NOT IN ('judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
+WHERE r.user_id = @user_id AND r.kind NOT IN ('judge', 'job', 'cross_check', 'eval_trial', 'eval_grade', 'eval_holdout')
 ORDER BY r.created_at DESC
 LIMIT @lim;
 
@@ -10854,7 +10913,7 @@ SELECT r.id, r.kind, r.status, r.issue_iid, r.issue_title, r.branch, r.mr_iid, r
        rp.path_with_namespace AS repo_path, rp.web_url AS repo_web_url
 FROM runs r
 LEFT JOIN repos rp ON rp.id = r.repo_id
-WHERE r.id = @id AND r.user_id = @user_id AND r.kind NOT IN ('judge', 'job', 'cross_check', 'eval_trial', 'eval_grade');
+WHERE r.id = @id AND r.user_id = @user_id AND r.kind NOT IN ('judge', 'job', 'cross_check', 'eval_trial', 'eval_grade', 'eval_holdout');
 
 -- name: ListRunMessagesForWorkerPage :many
 -- A bounded page of a run's messages after a seq (the worker read tool's paging).
@@ -11397,7 +11456,7 @@ WITH extended AS (
                     updated_at = now()
     WHERE id = sqlc.arg('id')
       AND status NOT IN ('completed', 'failed', 'cancelled')
-      AND kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
+      AND kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade', 'eval_holdout')
       AND interactive = false
       AND sqlc.arg('secs')::int <= sqlc.arg('cap')::int
       AND GREATEST(COALESCE(budget_wall_seconds, 0), sqlc.arg('base_wall_upper_seconds')::int)::bigint
@@ -12489,6 +12548,7 @@ CROSS JOIN LATERAL (
       AND pr.kind <> 'chat' AND NOT pr.cross_check_lane
 ) wa
 WHERE run.id = @run_id
+  AND run.kind <> 'eval_holdout'
   -- Manual diagnostics include statically suitable hard-fenced peers in their denominator.
   -- strict_candidate retains fn_cross_check_child_eligible's actual fence for existing counts.
   AND (run.kind <> 'cross_check' OR fn_cross_check_child_eligible(jsonb_populate_record(w, '{"maintenance_fenced":false}'::jsonb), run, false, 'any', (SELECT stage FROM cross_checks WHERE checker_run_id = run.id), @cross_check_evaluated_at::timestamptz, @cross_check_affinity_cutoff::timestamptz))
@@ -12915,6 +12975,7 @@ WHERE w.user_id = @user_id
         AND 'codex_runtime_v3' = ANY(w.protocol_capabilities)
         AND (@kind::text <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (@kind::text <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities)))
   )
+  AND @kind::text <> 'eval_holdout'
   AND (@kind::text <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, @engine::text, true, sqlc.narg(eval_grade_run_id)::uuid));
 
 -- name: CountOnlineWorkersSatisfyingCodexRuntime :one
@@ -13091,6 +13152,7 @@ FROM runs r
 JOIN users u ON u.id = r.user_id AND u.ephemeral_workers_enabled
 LEFT JOIN checker_template_pins ctp ON ctp.user_id = r.user_id
 WHERE r.status = 'queued'
+  AND r.kind <> 'eval_holdout'
   -- Issue #1324 D5: an enrolled run with no handoff is claimable only by its custodian, so a new
   -- ephemeral worker could never serve it (ClaimRun bars it and the reaper removes the worker).
   AND NOT EXISTS (SELECT 1 FROM run_publication_resume pc WHERE pc.run_id = r.id AND pc.state = 'active' AND pc.handoff IS NULL)
@@ -13322,6 +13384,7 @@ SELECT r.id, r.user_id, r.required_capabilities, r.repo_id, r.kind, u.ephemeral_
 FROM runs r
 JOIN users u ON u.id = r.user_id AND u.ephemeral_workers_enabled
 WHERE r.status = 'queued'
+  AND r.kind <> 'eval_holdout'
   -- Issue #1324 D5: an enrolled run with no handoff is claimable only by its custodian, so a new
   -- ephemeral worker could never serve it (ClaimRun bars it and the reaper removes the worker).
   AND NOT EXISTS (SELECT 1 FROM run_publication_resume pc WHERE pc.run_id = r.id AND pc.state = 'active' AND pc.handoff IS NULL)
@@ -13671,6 +13734,7 @@ LIMIT @max_rows;
 SELECT r.id, r.user_id, r.required_capabilities
 FROM runs r
 WHERE r.status = 'queued'
+  AND r.kind <> 'eval_holdout'
   -- Issue #1324 D5: an enrolled run with no handoff is claimable only by its custodian, so a new
   -- ephemeral worker could never serve it (ClaimRun bars it and the reaper removes the worker).
   AND NOT EXISTS (SELECT 1 FROM run_publication_resume pc WHERE pc.run_id = r.id AND pc.state = 'active' AND pc.handoff IS NULL)

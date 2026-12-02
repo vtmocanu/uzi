@@ -615,9 +615,10 @@ describe("Worker — duplicate-claim assertion (PRD #1390 M3, blocker 7)", () =>
     const activeRuns = new ActiveRunRegistry();
     activeRuns.add("dup-1", 3);
 
-    // The claim loop is offered the already-live "dup-1" FIRST, then a fresh "fresh-2".
+    // Only the fresh ordinary claim may reach the runner.
     const claims: Array<ClaimResponse | null> = [
       { run_id: "dup-1" } as unknown as ClaimResponse,
+      { run_id: "holdout", kind: "eval_holdout" } as ClaimResponse,
       { run_id: "fresh-2" } as unknown as ClaimResponse,
     ];
     let i = 0;
@@ -659,7 +660,7 @@ describe("Worker — duplicate-claim assertion (PRD #1390 M3, blocker 7)", () =>
     await done;
 
     assert.ok(!executed.includes("dup-1"), "the already-live run was NOT executed (no double-execute)");
-    assert.deepStrictEqual(executed, ["fresh-2"], "only the fresh, not-yet-live id executed");
+    assert.deepStrictEqual(executed, ["fresh-2"], "only the fresh ordinary claim executed");
     assert.ok(
       lines.some(
         (l) =>

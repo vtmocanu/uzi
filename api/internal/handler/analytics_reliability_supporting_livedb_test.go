@@ -46,7 +46,7 @@ func TestAnalyticsReliabilitySupportingFailuresSmokeLiveDB(t *testing.T) {
 	for _, k := range sf.Kinds {
 		kinds = append(kinds, k.Kind)
 	}
-	if want := []string{"cross_check", "judge", "chat", "eval_trial", "eval_grade"}; !slices.Equal(kinds, want) {
+	if want := []string{"cross_check", "judge", "chat", "eval_trial", "eval_grade", "eval_holdout"}; !slices.Equal(kinds, want) {
 		t.Fatalf("supporting kinds = %v, want %v in order", kinds, want)
 	}
 	for _, k := range sf.Kinds {
@@ -63,16 +63,16 @@ func TestAnalyticsReliabilitySupportingFailuresSmokeLiveDB(t *testing.T) {
 	}
 }
 
-// supFiveKinds is the documented default selection and order, a literal independent of the
+// supKinds is the documented default selection and order, a literal independent of the
 // handler's own list.
-var supFiveKinds = []string{"cross_check", "judge", "chat", "eval_trial", "eval_grade"}
+var supKinds = []string{"cross_check", "judge", "chat", "eval_trial", "eval_grade", "eval_holdout"}
 
 // supSeed is one supporting run to seed. The zero value of each field is the common case: a
 // failed run on the claude harness that ended an hour after it was created.
 type supSeed struct {
 	id           uuid.UUID // zero: generated
 	user         uuid.UUID
-	repo         uuid.UUID // required for cross_check, eval_trial and eval_grade; forbidden for chat and judge
+	repo         uuid.UUID // required for cross_check and evaluation runs; forbidden for chat and judge
 	target       uuid.UUID // required for cross_check and judge: a delivery run in the "before" state
 	kind         string
 	status       string    // default failed
@@ -84,10 +84,10 @@ type supSeed struct {
 	statusSince  time.Time // zero: finished_at, else created_at
 }
 
-// supInsert inserts one supporting run that satisfies runs_kind_shape (migration 00569): judge
-// and chat are repo-less, a judge and a cross_check name their target, a cross_check and the two
-// eval kinds are report-only, and a cross_check carries a wall-clock budget. The eval kinds need
-// no eval row: the only foreign key is from eval_trials/eval_gradings to runs, not the reverse.
+// supInsert inserts one supporting run that satisfies runs_kind_shape: judge
+// and chat are repo-less, a judge and a cross_check name their target, a cross_check and the
+// eval supporting kinds are report-only, and a cross_check carries a wall-clock budget. The eval kinds need
+// no eval row: the only foreign key is from the eval tables to runs.
 func supInsert(t *testing.T, pool *pgxpool.Pool, s supSeed) uuid.UUID {
 	t.Helper()
 	id := s.id
@@ -122,7 +122,7 @@ func supInsert(t *testing.T, pool *pgxpool.Pool, s supSeed) uuid.UUID {
 		}
 		repo, target, report = s.repo, s.target, true
 		budget = 600
-	case runkind.EvalTrial, runkind.EvalGrade:
+	case runkind.EvalTrial, runkind.EvalGrade, runkind.EvalHoldout:
 		if s.repo == uuid.Nil || s.target != uuid.Nil {
 			t.Fatalf("%s run takes a repo and no target: %+v", s.kind, s)
 		}
@@ -259,7 +259,7 @@ func supMember(t *testing.T, body []byte, name string) []byte {
 	return v
 }
 
-// Failed cross_check, judge, chat and both eval kinds in scope: each kind reports its own
+// Failed cross_check, judge, chat and all eval supporting kinds in scope: each kind reports its own
 // finished, failed and latest (run, origin, user and failed_at = finished_at).
 func TestAnalyticsReliabilitySupportingFailedKindsLiveDB(t *testing.T) {
 	f := newAnFixture(t, 2063)
@@ -273,14 +273,16 @@ func TestAnalyticsReliabilitySupportingFailedKindsLiveDB(t *testing.T) {
 	ch := f.sup(supSeed{user: owner, kind: runkind.Chat, origin: "history_rewritten", created: end(10), finished: end(9)})
 	et := f.sup(supSeed{user: owner, repo: repo, kind: runkind.EvalTrial, origin: "agent_failure", created: end(12), finished: end(11)})
 	eg := f.sup(supSeed{user: owner, repo: repo, kind: runkind.EvalGrade, origin: "worker_lost", created: end(14), finished: end(13)})
+	eh := f.sup(supSeed{user: owner, repo: repo, kind: runkind.EvalHoldout, origin: "worker_lost", created: end(16), finished: end(15)})
 
 	dto, _ := f.rel(owner, "/api/analytics/reliability")
-	supWantKinds(t, "default", dto, supFiveKinds)
+	supWantKinds(t, "default", dto, supKinds)
 	supWant(t, "default", dto, "cross_check", 1, 1, &supLatest{cc, "agent_failure", owner, end(5)})
 	supWant(t, "default", dto, "judge", 1, 1, &supLatest{jd, "worker_lost", owner, end(7)})
 	supWant(t, "default", dto, "chat", 1, 1, &supLatest{ch, "history_rewritten", owner, end(9)})
 	supWant(t, "default", dto, "eval_trial", 1, 1, &supLatest{et, "agent_failure", owner, end(11)})
 	supWant(t, "default", dto, "eval_grade", 1, 1, &supLatest{eg, "worker_lost", owner, end(13)})
+	supWant(t, "default", dto, "eval_holdout", 1, 1, &supLatest{eh, "worker_lost", owner, end(15)})
 	// The delivery population holds only the target run.
 	if c := dto.Totals.Current; c.Finished != 1 || c.Outcomes.Failed != 0 || dto.LatestFailure != nil {
 		t.Fatalf("delivery totals %+v latest %+v, want only the completed target and no failure", c, dto.LatestFailure)
@@ -310,7 +312,7 @@ func TestAnalyticsReliabilitySupportingFinishedBreadthLiveDB(t *testing.T) {
 
 	dto, _ := f.rel(owner, "/api/analytics/reliability")
 	supWant(t, "breadth", dto, "cross_check", 3, 1, &supLatest{failed, "agent_failure", owner, at.Add(time.Hour)})
-	for _, k := range []string{"judge", "chat", "eval_trial", "eval_grade"} {
+	for _, k := range []string{"judge", "chat", "eval_trial", "eval_grade", "eval_holdout"} {
 		supWant(t, "breadth", dto, k, 0, 0, nil)
 	}
 }
@@ -367,7 +369,7 @@ func supOrderedIDs() (hi, lo uuid.UUID) {
 	return a, b
 }
 
-// A failed delivery run beside a failed cross_check: the default selection is exactly the five
+// A failed delivery run beside a failed cross_check: the default selection is exactly the
 // supporting kinds, no delivery kind is listed or reported as a latest failure, and kind=delivery
 // selects none while the delivery figures still report the failure.
 func TestAnalyticsReliabilitySupportingNeverIncludesDeliveryKindsLiveDB(t *testing.T) {
@@ -386,7 +388,7 @@ func TestAnalyticsReliabilitySupportingNeverIncludesDeliveryKindsLiveDB(t *testi
 	}
 	var extra, leaked []string
 	for _, k := range dto.SupportingFailures.Kinds {
-		if !slices.Contains(supFiveKinds, k.Kind) {
+		if !slices.Contains(supKinds, k.Kind) {
 			extra = append(extra, fmt.Sprintf("%s(finished=%d failed=%d latest=%+v)", k.Kind, k.Finished, k.Failed, k.Latest))
 		}
 		if k.Latest != nil && k.Latest.RunID == issue.String() {
@@ -394,12 +396,12 @@ func TestAnalyticsReliabilitySupportingNeverIncludesDeliveryKindsLiveDB(t *testi
 		}
 	}
 	if len(extra) > 0 {
-		t.Fatalf("supporting_failures lists delivery kinds %s, want only %v", strings.Join(extra, ", "), supFiveKinds)
+		t.Fatalf("supporting_failures lists delivery kinds %s, want only %v", strings.Join(extra, ", "), supKinds)
 	}
 	if len(leaked) > 0 {
 		t.Fatalf("kinds %s report the failed issue run %s as their latest failure", strings.Join(leaked, ", "), issue)
 	}
-	supWantKinds(t, "default", dto, supFiveKinds)
+	supWantKinds(t, "default", dto, supKinds)
 	supWant(t, "default", dto, "cross_check", 1, 1, &supLatest{cc, "worker_lost", owner, f.now.Add(-5 * time.Hour)})
 	if c := dto.Totals.Current; c.Finished != 2 || c.Outcomes.Failed != 1 || dto.LatestFailure == nil || dto.LatestFailure.RunID != issue.String() {
 		t.Fatalf("delivery totals %+v latest %+v, want the issue failure and the target", c, dto.LatestFailure)
@@ -549,7 +551,7 @@ func TestAnalyticsReliabilitySupportingScopingLiveDB(t *testing.T) {
 	} {
 		dto, _ = f.rel(a, "/api/analytics/reliability?repo="+c.repo.String())
 		supWant(t, label, dto, "cross_check", c.finish, c.finish, c.latest)
-		for _, k := range []string{"judge", "chat", "eval_trial", "eval_grade"} {
+		for _, k := range []string{"judge", "chat", "eval_trial", "eval_grade", "eval_holdout"} {
 			supWant(t, label, dto, k, 0, 0, nil)
 		}
 	}
@@ -582,7 +584,7 @@ func TestAnalyticsReliabilitySupportingSelectionLiveDB(t *testing.T) {
 	f.sup(supSeed{user: owner, kind: runkind.Chat, origin: "agent_failure", created: at})
 
 	dto, _ := f.rel(owner, "/api/analytics/reliability")
-	supWantKinds(t, "default", dto, supFiveKinds)
+	supWantKinds(t, "default", dto, supKinds)
 	if !dto.Applicable {
 		t.Fatal("default selection must be applicable")
 	}
@@ -604,7 +606,7 @@ func TestAnalyticsReliabilitySupportingSelectionLiveDB(t *testing.T) {
 	if d.Applicable {
 		t.Fatal("kind=supporting must be inapplicable")
 	}
-	supWantKinds(t, "kind=supporting", d, supFiveKinds)
+	supWantKinds(t, "kind=supporting", d, supKinds)
 
 	d, _ = f.rel(owner, "/api/analytics/reliability?kind=judge")
 	supWantKinds(t, "kind=judge", d, []string{"judge"})

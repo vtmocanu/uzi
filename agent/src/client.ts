@@ -2814,6 +2814,15 @@ export class WorkerClient {
         ? JSON.parse(await readCrossCheckText(res, 2 * 1024 * 1024, deadline,
           dedicated || marker === "cross_check" ? "claim" : undefined, steeringAllowance))
         : JSON.parse(await readBoundedText(res, CLAIM_RESPONSE_MAX_BYTES, true, deadline))) as ClaimResponse;
+      if (claim?.kind === "eval_holdout") {
+        // Completion admission can otherwise accept an identity with no recorded claim.
+        if (incarnation === this.completionIncarnation && terminalUUID(claim.run_id) &&
+            terminalGeneration(claim.claim_generation) && claim.claim_generation > 0) {
+          const key = `${claim.run_id}:${claim.claim_generation}`;
+          if (!ticket.exclusions.has(key)) this.rememberIneligibleCompletionClaim(key);
+        }
+        throw new Error("eval_holdout requires a dedicated claim lane");
+      }
       if (isRecord(claim) && (!Number.isSafeInteger(claim.worker_recovery_episode) ||
           (claim.worker_recovery_episode as number) < 0)) delete claim.worker_recovery_episode;
       if (isRecord(claim) && (!Number.isSafeInteger(claim.worker_recovery_owner_episode) ||
@@ -2914,12 +2923,7 @@ export class WorkerClient {
         if (ticket.exclusions.has(key)) {
           // This request preceded retirement of this exact identity.
         } else if (!eligible) {
-          if (this.completionReservations.has(key)) this.completionClaims.set(key, null);
-          else {
-            for (const bit of this.ineligibleCompletionClaimBits(key)) {
-              this.ineligibleCompletionClaims[bit >>> 3] = (this.ineligibleCompletionClaims[bit >>> 3] ?? 0) | (1 << (bit & 7));
-            }
-          }
+          this.rememberIneligibleCompletionClaim(key);
         } else if (this.allowCompletionBinding(key)) {
           const next = {
             repoId: repoId as string | undefined, forgeType: forgeType as string, branch: branch as string | undefined,
@@ -2942,7 +2946,9 @@ export class WorkerClient {
     const res = await this.fetchRaw("POST", path, {});
     if (res.status === 204) return null;
     if (res.status >= 400) throw await this.toError("POST", path, res);
-    const claim = JSON.parse(await readBoundedText(res, CLAIM_RESPONSE_MAX_BYTES, true)) as ChatClaimResponse;
+    const wire: unknown = JSON.parse(await readBoundedText(res, CLAIM_RESPONSE_MAX_BYTES, true));
+    if (isRecord(wire) && wire.kind === "eval_holdout") throw new Error("eval_holdout requires a dedicated claim lane");
+    const claim = wire as ChatClaimResponse;
     if (isRecord(claim) && (!Number.isSafeInteger(claim.worker_recovery_episode) ||
         (claim.worker_recovery_episode as number) < 0)) delete claim.worker_recovery_episode;
     if (isRecord(claim) && (!Number.isSafeInteger(claim.worker_recovery_owner_episode) ||
@@ -4650,6 +4656,16 @@ export class WorkerClient {
       reservation.tickets.add(ticket);
     }
     if (reservation.tickets.size === 0) this.completionReservations.delete(key);
+  }
+
+  private rememberIneligibleCompletionClaim(key: string): void {
+    if (this.completionReservations.has(key)) {
+      this.completionClaims.set(key, null);
+      return;
+    }
+    for (const bit of this.ineligibleCompletionClaimBits(key)) {
+      this.ineligibleCompletionClaims[bit >>> 3] = (this.ineligibleCompletionClaims[bit >>> 3] ?? 0) | (1 << (bit & 7));
+    }
   }
 
   private ineligibleCompletionClaimBits(key: string): number[] {

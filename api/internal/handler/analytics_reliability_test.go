@@ -190,7 +190,7 @@ func statementName(sql string) string {
 // supporting kind must never reach the delivery statements.
 func TestAnalyticsReliabilitySupportingOnlyRunsOnlySupportingStatement(t *testing.T) {
 	wantKinds := map[string][]string{
-		"supporting":  {runkind.CrossCheck, runkind.Judge, runkind.Chat, runkind.EvalTrial, runkind.EvalGrade},
+		"supporting":  {runkind.CrossCheck, runkind.Judge, runkind.Chat, runkind.EvalTrial, runkind.EvalGrade, runkind.EvalHoldout},
 		"chat":        {runkind.Chat},
 		"judge":       {runkind.Judge},
 		"cross_check": {runkind.CrossCheck},

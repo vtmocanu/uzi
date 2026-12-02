@@ -208,6 +208,7 @@ describe("SwitchTokenAction — refused lanes are hidden", () => {
   it.each([
     ["chat", run({ kind: "chat" })],
     ["judge", run({ kind: "judge" })],
+    ["eval_holdout", run({ kind: "eval_holdout", issue_iid: null })],
     ["self_improve", run({ kind: "self_improve" })],
     ["task_review (trigger_source)", run({ kind: "task", trigger_source: "task_review" })],
   ])("renders nothing for a %s run", (_name, refused) => {

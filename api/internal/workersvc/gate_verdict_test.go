@@ -113,8 +113,8 @@ func TestServerSideRejectZeroRowsNeverFansOut(t *testing.T) {
 		if fs.rejected == nil {
 			t.Fatal("precondition: the server-side reject must have been attempted")
 		}
-		if res.ServerSide || fs.settledScope != nil {
-			t.Fatalf("a 0-row reject fanned out as failed: res %+v settled %+v", res, fs.settledScope)
+		if res.ServerSide || fs.settledScope != nil || fs.rejectFanOutStarted {
+			t.Fatalf("a 0-row reject fanned out as failed: res %+v settled %+v fan-out started %v", res, fs.settledScope, fs.rejectFanOutStarted)
 		}
 	})
 	t.Run("without an expected revision", func(t *testing.T) {
@@ -124,15 +124,17 @@ func TestServerSideRejectZeroRowsNeverFansOut(t *testing.T) {
 		if !errors.Is(err, ErrRunTerminal) {
 			t.Fatalf("err = %v (res %+v), want ErrRunTerminal", err, res)
 		}
-		if res.ServerSide || fs.settledScope != nil {
-			t.Fatalf("a 0-row reject fanned out as failed: res %+v settled %+v", res, fs.settledScope)
+		if res.ServerSide || fs.settledScope != nil || fs.rejectFanOutStarted {
+			t.Fatalf("a 0-row reject fanned out as failed: res %+v settled %+v fan-out started %v", res, fs.settledScope, fs.rejectFanOutStarted)
 		}
 	})
 	t.Run("control: an applied reject still fans out", func(t *testing.T) {
 		fs, svc, user, runID := staleGatedRun(t)
 		res, err := svc.SubmitInput(context.Background(), user, runID, "reject_plan", "no", nil)
-		if err != nil || !res.ServerSide || fs.settledScope == nil {
-			t.Fatalf("applied reject: err %v res %+v settled %+v, want ServerSide and a settled scope", err, res, fs.settledScope)
+		// The scope audit row is settled inside the broadcast claim statement now (#4868), covered
+		// by the live-DB replay tests; here the fan-out entering the replay is the observable.
+		if err != nil || !res.ServerSide || !fs.rejectFanOutStarted {
+			t.Fatalf("applied reject: err %v res %+v fan-out started %v, want ServerSide and the reject fan-out replay", err, res, fs.rejectFanOutStarted)
 		}
 	})
 }

@@ -293,7 +293,7 @@ func TestJudgeSkipLateWriterLiveDB(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				svc.recordJudgeSkip(env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential)
+				_ = svc.recordJudgeSkipMode(env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential, false)
 			}()
 			waitForJudgeSkipLockWait(t, env) // the writer is parked behind the uncommitted judge INSERT
 		}
@@ -317,7 +317,7 @@ func TestJudgeSkipLateWriterLiveDB(t *testing.T) {
 			t.Fatal("no judge was created")
 		}
 		env.exec(`UPDATE runs SET status = 'completed' WHERE id = $1`, judgeID)
-		svc.recordJudgeSkip(env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential)
+		_ = svc.recordJudgeSkipMode(env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential, false)
 		if n := judgeSkipCount(t, env, target.ID); n != 0 {
 			t.Fatalf("judge_skips rows = %d, want 0 once any judge exists", n)
 		}
@@ -326,7 +326,7 @@ func TestJudgeSkipLateWriterLiveDB(t *testing.T) {
 		env := setupCodexLiveDB(t)
 		svc := judgeEnqueueSvc(env, env.seedUser(t))
 		gone := uuid.New()
-		svc.recordJudgeSkip(env.ctx, gone, HarnessCodex, JudgeSkipNoUsableCredential) // must not panic or write
+		_ = svc.recordJudgeSkipMode(env.ctx, gone, HarnessCodex, JudgeSkipNoUsableCredential, false) // must not panic or write
 		if n := judgeSkipCount(t, env, gone); n != 0 {
 			t.Fatalf("judge_skips rows = %d, want 0", n)
 		}
@@ -336,7 +336,7 @@ func TestJudgeSkipLateWriterLiveDB(t *testing.T) {
 		userID, repoID := seedClaudeJudgeUser(t, env)
 		svc := New(env.q, env.box, testParams())
 		target := seedJudgeTarget(t, env, userID, repoID, "claude", 9543)
-		svc.recordJudgeSkip(env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential)
+		_ = svc.recordJudgeSkipMode(env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential, false)
 		if n := judgeSkipCount(t, env, target.ID); n != 0 {
 			t.Fatalf("judge_skips rows = %d, want 0 without a txBeginner", n)
 		}
@@ -487,7 +487,9 @@ func (b repeatableReadBeginner) Begin(ctx context.Context) (pgx.Tx, error) {
 }
 
 // TestJudgeCreateIsolationGuardFailsClosedLiveDB: a creation transaction that is not READ
-// COMMITTED rolls back: no judge, no skip, for the automatic path (logged) and the rerun. Since
+// COMMITTED rolls back: no judge, no skip, for the replayed reject fan-out (judgeEnqueueOutcome
+// with firstJudgeOnly, which must classify it definitive), the fire-once automatic path
+// (maybeEnqueueJudge, logged) and the rerun. Since
 // issue #4488 the judge create takes the consumer gate first, which pins READ COMMITTED itself and
 // refuses (store.ErrTerminalConsumerGateIsolation) a transaction whose level is already fixed; the
 // closure's own errJudgeCreateIsolation check stays as the second line.
@@ -498,9 +500,21 @@ func TestJudgeCreateIsolationGuardFailsClosedLiveDB(t *testing.T) {
 	svc.SetTxBeginner(repeatableReadBeginner{pool: env.pool})
 
 	auto := seedJudgeTarget(t, env, userID, repoID, "claude", 9561)
-	svc.maybeEnqueueJudge(env.ctx, auto)
-	noJudgeAnywhere(t, env, auto.ID, "automatic create at REPEATABLE READ")
+	// #4868: the isolation refusal is a deterministic misconfiguration, so the replayed reject
+	// fan-out must classify it definitive (finish the marker) rather than retry it forever.
+	if got := svc.judgeEnqueueOutcome(env.ctx, auto, true); got != judgeDefinitiveNoop {
+		t.Fatalf("judgeEnqueueOutcome at REPEATABLE READ = %v, want judgeDefinitiveNoop", got)
+	}
+	noJudgeAnywhere(t, env, auto.ID, "replayed create at REPEATABLE READ")
 	if n := judgeSkipCount(t, env, auto.ID); n != 0 {
+		t.Fatalf("replayed: judge_skips rows = %d, want 0", n)
+	}
+
+	// The fire-once path, on its own target so neither attempt masks the other.
+	fireOnce := seedJudgeTarget(t, env, userID, repoID, "claude", 9563)
+	svc.maybeEnqueueJudge(env.ctx, fireOnce)
+	noJudgeAnywhere(t, env, fireOnce.ID, "automatic create at REPEATABLE READ")
+	if n := judgeSkipCount(t, env, fireOnce.ID); n != 0 {
 		t.Fatalf("automatic: judge_skips rows = %d, want 0", n)
 	}
 
