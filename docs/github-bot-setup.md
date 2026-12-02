@@ -318,7 +318,7 @@ every repository you named, and the PEM is the complete file.
   repository share its token.
 - **uzi does not revoke tokens early.** Each token expires within the hour.
 - **A renamed repository fails closed until its name is edited.** uzi matches the
-  repository by ID and by name, so after a rename, edit the name on the connection.
+  repository by ID and by name, so after a rename, edit the name in uzi.
 - **The private key never leaves the API server.** It is sealed at rest with a
   distinct encryption context from a PAT, so an App credential can never be
   opened as a PAT envelope, or the reverse.

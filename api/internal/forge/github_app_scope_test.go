@@ -213,4 +213,19 @@ func TestConnectionSecretValuesCoverRepositoryScopedTokens(t *testing.T) {
 			t.Fatal("artifact scrubbing omitted a repository-scoped installation token")
 		}
 	}
+
+	// Filling the cache with providers that hold no token evicts those, not the live ones.
+	for i := range githubAppCacheLimit {
+		filler := c
+		filler.Repositories = []string{"filler" + strconv.Itoa(i)}
+		if _, err := githubAppProvider(appTestDocument(t, filler), time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	values = ConnectionSecretValues(doc)
+	for _, token := range tokens {
+		if !containsAppTestSecret(values, token) {
+			t.Fatal("a full cache evicted a provider whose token is still valid")
+		}
+	}
 }

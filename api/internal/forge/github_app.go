@@ -46,7 +46,8 @@ func IsGitHubAppCredential(credential string) bool {
 // returning plaintext credentials to their callers. For an App connection it covers the stored
 // document, its PEM key and key lines, and the recent JWTs and held tokens of every provider for
 // this connection still in the provider cache: the connection-wide provider and each
-// repository-scoped one. The cache is cleared when it passes githubAppCacheLimit entries, so a
+// repository-scoped one. When the cache passes githubAppCacheLimit entries it drops providers with
+// no live token first. Only if every entry still holds a live token is the cache cleared, and a
 // token minted by a provider dropped then is no longer listed, though it stays valid until expiry.
 func ConnectionSecretValues(credential string) []string {
 	values := []string{credential}
@@ -206,10 +207,26 @@ func cachedGitHubAppProvider(cacheKey, baseKey, value string, repoID int64, time
 	}
 	p.baseKey, p.repoID = baseKey, repoID
 	if len(githubAppCache.entries) >= githubAppCacheLimit {
-		clear(githubAppCache.entries)
+		// Drop providers holding no live token first, so the tokens still valid stay listed for
+		// ConnectionSecretValues. Clear everything only if that frees nothing.
+		now := time.Now()
+		for key, cached := range githubAppCache.entries {
+			if !cached.holdsLiveToken(now) {
+				delete(githubAppCache.entries, key)
+			}
+		}
+		if len(githubAppCache.entries) >= githubAppCacheLimit {
+			clear(githubAppCache.entries)
+		}
 	}
 	githubAppCache.entries[cacheKey] = p
 	return p, nil
+}
+
+func (a *githubAppAuth) holdsLiveToken(now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.token != "" && a.expires.After(now)
 }
 
 func newGitHubAppAuth(value, apiURL string, timeout time.Duration) (*githubAppAuth, error) {
