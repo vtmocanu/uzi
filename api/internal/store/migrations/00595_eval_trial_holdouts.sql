@@ -40,7 +40,22 @@ ALTER TABLE eval_holdout_provisions ADD COLUMN trial boolean NOT NULL DEFAULT fa
 CREATE UNIQUE INDEX eval_holdout_attempt_trial_idx ON eval_holdout_attempts (eval_id, trial_id)
     WHERE trial_id IS NOT NULL;
 
-ALTER TABLE eval_trials ADD CONSTRAINT eval_trials_eval_id_id_key UNIQUE (eval_id, id);
+-- Reference the standalone unique index directly. It remains available when
+-- this migration rolls back and the preceding index migration is still applied.
+-- +goose StatementBegin
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_index i
+        WHERE i.indexrelid = to_regclass('eval_trials_eval_id_id_key')
+          AND i.indrelid = 'eval_trials'::regclass
+          AND i.indisvalid AND i.indisunique
+    ) THEN
+        RAISE EXCEPTION 'eval_trials_eval_id_id_key is missing, invalid or not unique; repair the concurrent parent index before retrying';
+    END IF;
+END;
+$$;
+-- +goose StatementEnd
 
 CREATE TABLE eval_trial_holdout_outcomes (
     eval_id uuid NOT NULL,
@@ -142,12 +157,15 @@ BEGIN
     IF EXISTS (SELECT 1 FROM evals WHERE holdout_version IS NOT NULL)
         OR EXISTS (SELECT 1 FROM eval_holdout_attempts WHERE trial_id IS NOT NULL)
         OR EXISTS (SELECT 1 FROM eval_trial_holdout_outcomes)
-        OR EXISTS (SELECT 1 FROM eval_holdout_provisions WHERE trial) THEN
+        OR EXISTS (SELECT 1 FROM eval_holdout_provisions WHERE trial AND NOT stopped) THEN
         RAISE EXCEPTION 'cannot remove trial holdout storage while trial attempts or outcomes remain';
     END IF;
 END;
 $$;
 -- +goose StatementEnd
+
+-- Only acknowledged teardown records can be retired by the downgrade.
+DELETE FROM eval_holdout_provisions WHERE trial AND stopped;
 
 -- +goose StatementBegin
 CREATE OR REPLACE FUNCTION fence_eval_holdout_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -169,7 +187,6 @@ ALTER TABLE evals
     DROP COLUMN holdout_version;
 DROP TABLE eval_trial_holdout_outcomes;
 ALTER TABLE eval_holdout_provisions DROP COLUMN trial;
-ALTER TABLE eval_trials DROP CONSTRAINT eval_trials_eval_id_id_key;
 DROP INDEX eval_holdout_attempt_trial_idx;
 DROP INDEX eval_holdout_verification_ordinal_idx;
 ALTER TABLE eval_holdout_attempts

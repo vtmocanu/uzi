@@ -204,6 +204,7 @@ export function createHoldoutRunner(docker: HoldoutDockerClient) {
     }
 
     const deadline = new AbortController();
+    let trialDeadline: number | undefined;
     let timeout = input.trial ? undefined : setTimeout(() => deadline.abort(), deadlineMs);
     const signal = input.signal ? AbortSignal.any([input.signal, deadline.signal]) : deadline.signal;
     let cleanup: HoldoutRunResult["cleanup"] = null;
@@ -235,7 +236,12 @@ export function createHoldoutRunner(docker: HoldoutDockerClient) {
         if (input.trial) {
           // Use the acknowledged grant as the execution boundary. Charge the
           // bounded round trip conservatively to leave room for the result RPC.
-          const executionBudget = Math.max(1, deadlineMs - (performance.now() - reservationStarted));
+          trialDeadline = reservationStarted + deadlineMs;
+          const executionBudget = trialDeadline - performance.now();
+          if (executionBudget <= 0) {
+            deadline.abort();
+            return "timeout";
+          }
           timeout = setTimeout(() => deadline.abort(), executionBudget);
         }
         const name = `uzi-holdout-${randomUUID()}`;
@@ -264,6 +270,9 @@ export function createHoldoutRunner(docker: HoldoutDockerClient) {
       const verdict = await Promise.race([aborted, launch()]);
       if (signal.aborted) {
         return { verdict: input.trial && deadline.signal.aborted ? "timeout" : setupFailed, cleanup };
+      }
+      if (trialDeadline !== undefined && performance.now() >= trialDeadline) {
+        return { verdict: "timeout", cleanup };
       }
       return { verdict, cleanup };
     } finally {

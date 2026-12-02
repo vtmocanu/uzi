@@ -63,7 +63,9 @@ func newHoldoutTrialExecutables(t *testing.T, router http.Handler, ownerToken, b
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(h.offlineImages, image, holdoutTrialDependency), []byte("offline package v1\n"), 0o600); err != nil {
+	const packageContents = "offline package v1\n"
+	packagePath := filepath.Join(h.offlineImages, image, holdoutTrialDependency)
+	if err := os.WriteFile(packagePath, []byte(packageContents), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -86,6 +88,10 @@ func newHoldoutTrialExecutables(t *testing.T, router http.Handler, ownerToken, b
 				dir.want != "" && (len(entries) != 1 || entries[0].Name() != dir.want) {
 				t.Fatal("holdout changed the normal data root or retained offline package seed")
 			}
+		}
+		dependency, err := os.ReadFile(packagePath)
+		if err != nil || string(dependency) != packageContents {
+			t.Fatal("holdout changed the retained offline package seed")
 		}
 		probe, err := data.ReadFile("repos/public-probe")
 		if err != nil || string(probe) != "public cache marker" {

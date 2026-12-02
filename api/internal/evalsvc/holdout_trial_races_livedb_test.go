@@ -362,7 +362,7 @@ func (f trialHoldoutRaceFixture) freezeTrial(t *testing.T, running View) (TrialV
 	return trial, receipt, digest
 }
 
-func (f trialHoldoutRaceFixture) reserveTrialLaunch(t *testing.T) (uuid.UUID, HoldoutCustodyIdentity) {
+func (f trialHoldoutRaceFixture) prepareTrialLaunch(t *testing.T) (uuid.UUID, HoldoutCustodyIdentity) {
 	t.Helper()
 	ctx := t.Context()
 	meta := f.attach(t)
@@ -406,12 +406,18 @@ func (f trialHoldoutRaceFixture) reserveTrialLaunch(t *testing.T) (uuid.UUID, Ho
 		t.Fatal("custody released a different bundle")
 	}
 	requireHoldoutRaceError(t, "verify trial stage", f.svc.VerifyTrialHoldoutStage(ctx, id, proof, true), nil)
-	image, err := f.svc.ReserveTrialHoldoutLaunch(ctx, id)
+	return trial.ID, id
+}
+
+func (f trialHoldoutRaceFixture) reserveTrialLaunch(t *testing.T) (uuid.UUID, HoldoutCustodyIdentity) {
+	t.Helper()
+	trialID, id := f.prepareTrialLaunch(t)
+	image, err := f.svc.ReserveTrialHoldoutLaunch(t.Context(), id)
 	requireHoldoutRaceError(t, "reserve V2 launch", err, nil)
 	if image != f.image {
 		t.Fatal("reservation returned a different image")
 	}
-	return trial.ID, id
+	return trialID, id
 }
 
 func TestTrialHoldoutV2ResultVersusCancelLiveDB(t *testing.T) {
@@ -478,5 +484,52 @@ func TestTrialHoldoutV2ResultVersusCancelLiveDB(t *testing.T) {
 				t.Fatalf("outcome = %+v (reason %q), want %q/%q/%d", got, gotReason, wantVerdict, wantReason, wantElapsed)
 			}
 		})
+	}
+}
+
+// An expiry poll may see the old row while launch owns the attempt lock.
+func TestTrialHoldoutExpiryDiscoveryLiveDB(t *testing.T) {
+	f := newTrialHoldoutRaceFixture(t)
+	_, id := f.prepareTrialLaunch(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	f.exec(`UPDATE eval_holdout_attempts SET deadline_at=clock_timestamp()+interval '1 second' WHERE id=$1`, id.AttemptID)
+	barrier := holdoutRaceCommitBarrier{DB: f.pool, reached: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() {
+		_, err := New(barrier, nil, nil).ReserveTrialHoldoutLaunch(ctx, id)
+		done <- err
+	}()
+	select {
+	case <-barrier.reached:
+	case err := <-done:
+		t.Fatalf("launch did not reach commit: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	_, err := f.pool.Exec(ctx, `SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM deadline_at-clock_timestamp())))
+		FROM eval_holdout_attempts WHERE id=$1`, id.AttemptID)
+	requireHoldoutRaceError(t, "wait for old committed deadline", err, nil)
+	work, err := f.svc.ListHoldoutControllerWork(ctx, HoldoutTrialProfile, uuid.Nil)
+	requireHoldoutRaceError(t, "list during uncommitted launch", err, nil)
+	close(barrier.release)
+	select {
+	case err := <-done:
+		requireHoldoutRaceError(t, "commit launch", err, nil)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if slices.Contains(work, HoldoutControllerWork{AttemptID: id.AttemptID, Stop: true}) {
+		t.Error("discovery advertised a stale expiry stop")
+	}
+
+	f.exec(`UPDATE eval_holdout_attempts SET deadline_at=clock_timestamp()-interval '1 second' WHERE id=$1`, id.AttemptID)
+	work, err = f.svc.ListHoldoutControllerWork(ctx, HoldoutTrialProfile, uuid.Nil)
+	requireHoldoutRaceError(t, "list genuinely expired attempt", err, nil)
+	var state string
+	err = f.pool.QueryRow(ctx, "SELECT state FROM eval_holdout_attempts WHERE id=$1", id.AttemptID).Scan(&state)
+	requireHoldoutRaceError(t, "read expired attempt state", err, nil)
+	if state != "revoked" || !slices.Contains(work, HoldoutControllerWork{AttemptID: id.AttemptID, Stop: true}) {
+		t.Fatalf("expiry should commit revocation before discovery: state=%s work=%+v", state, work)
 	}
 }

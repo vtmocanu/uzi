@@ -343,6 +343,24 @@ test("trial execution times out only after launch authority returns", async (t) 
   reply.resolve(red);
 });
 
+test("trial completion uses the monotonic deadline even before the abort callback", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  for (const [completedAt, verdict] of [[179_999, "base_green"], [180_001, "timeout"]] as const) {
+    now = 0;
+    const { docker } = fakeDocker({
+      async startAndWait(_id, _input, signal) {
+        now = completedAt;
+        assert.equal(signal.aborted, false);
+        return { kind: "test_completed", exitCode: 0, declaredCase: "passed" };
+      },
+    });
+    const result = await createHoldoutRunner(docker)({ ...input, trial: true });
+    assert.equal(result.verdict, verdict);
+  }
+});
+
 test("sends only bounded execution metadata to the launcher", async () => {
   const { docker, calls } = fakeDocker({
     async startAndWait(_id, payload) {

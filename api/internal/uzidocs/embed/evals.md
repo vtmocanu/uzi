@@ -85,8 +85,8 @@ After a completed trial's artifact and usage settle, the hosted worker reconstru
 | Overlay conflicts with a candidate change | `ungradable` (`overlay_conflict`) |
 | Required dependency is absent from the pinned image | `ungradable` (`dependency_unavailable`) |
 | Test exit and declared JUnit assertion disagree | `ungradable` (`inconsistent_result`) |
-| Deadline expires or the sandbox runs out of memory | `ungradable` (`timeout` or `oom`) |
-| Missing, invalid or unreadable report, ambiguous build failure, or other setup failure | `ungradable` (`setup_failed`) |
+| The execution deadline expires after launch reservation, or the sandbox runs out of memory | `ungradable` (`timeout` or `oom`) |
+| Deadline expires before launch reservation, the report is missing, invalid or unreadable, or setup or build evidence is inconclusive | `ungradable` (`setup_failed`) |
 | Frozen artifact is unavailable | `ungradable` (`artifact_unavailable`) |
 | Holdout policy is revoked before a result settles | `ungradable` (`policy_revoked`) |
 | The spend threshold prevents a new holdout attempt | `ungradable` (`spend_threshold`) |

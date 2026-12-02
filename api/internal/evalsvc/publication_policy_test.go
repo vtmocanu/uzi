@@ -525,8 +525,8 @@ func TestPublicationAdmissionImplicitBasePolicyLiveDB(t *testing.T) {
 }
 
 func TestPublicationBaseRefreshRetiresHoldoutLiveDB(t *testing.T) {
-	for _, verified := range []bool{false, true} {
-		t.Run(fmt.Sprintf("verified=%t", verified), func(t *testing.T) {
+	for _, mode := range []string{"unverified", "verified", "provisioned"} {
+		t.Run(mode, func(t *testing.T) {
 			f := newPublicationAdmissionFixture(t)
 			ctx := t.Context()
 			baseA, baseB := strings.Repeat("a", 40), strings.Repeat("b", 40)
@@ -546,6 +546,9 @@ func TestPublicationBaseRefreshRetiresHoldoutLiveDB(t *testing.T) {
 			image := fmt.Sprintf("sha256:%x", key)
 			f.exec(`INSERT INTO eval_holdout_images (digest) VALUES ($1)`, image)
 			t.Cleanup(func() {
+				execHoldoutPlacement(t, context.Background(), f.pool,
+					`DELETE FROM eval_holdout_provisions WHERE attempt_id IN
+					 (SELECT a.id FROM eval_holdout_attempts a JOIN evals e ON e.id=a.eval_id WHERE e.owner_user_id=$1)`, f.owner)
 				execHoldoutPlacement(t, context.Background(), f.pool,
 					`DELETE FROM eval_holdout_attempts WHERE eval_id IN (SELECT id FROM evals WHERE owner_user_id=$1)`, f.owner)
 				execHoldoutPlacement(t, context.Background(), f.pool, `DELETE FROM eval_holdout_images WHERE digest=$1`, image)
@@ -590,16 +593,53 @@ func TestPublicationBaseRefreshRetiresHoldoutLiveDB(t *testing.T) {
 				return view
 			}
 			meta := upload()
-			if verified {
+			var provisioned uuid.UUID
+			switch mode {
+			case "verified":
 				verifyRed()
+			case "provisioned":
+				queued, err := svc.RequestHoldoutVerification(ctx, f.owner, draft.ID)
+				if err != nil || queued.AttemptID == nil {
+					t.Fatalf("queue verification: %+v, %v", queued, err)
+				}
+				provisioned = *queued.AttemptID
+				if _, err := svc.ReserveHoldoutProvision(ctx, provisioned, HoldoutPlacementProfile, "holdout-test"); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					execHoldoutPlacement(t, context.Background(), f.pool,
+						`DELETE FROM eval_holdout_provisions WHERE attempt_id=$1`, provisioned)
+				})
 			}
 			target, src.draftRepo.TargetRef = baseB, "refs/heads/next"
 			moved := refresh(meta.Revision, baseB)
+			if provisioned != uuid.Nil {
+				var state string
+				err := f.pool.QueryRow(ctx, "SELECT state FROM eval_holdout_attempts WHERE id=$1", provisioned).Scan(&state)
+				if err != nil || state != "revoked" {
+					t.Errorf("provisioned verification state=%q err=%v, want revoked", state, err)
+				}
+				work, err := svc.ListHoldoutControllerWork(ctx, HoldoutPlacementProfile, uuid.Nil)
+				if err != nil || !slices.Contains(work, HoldoutControllerWork{AttemptID: provisioned, Stop: true}) {
+					t.Fatalf("controller did not discover revoked verification: work=%+v err=%v", work, err)
+				}
+				provision, err := svc.LoadHoldoutProvision(ctx, provisioned)
+				if err != nil {
+					t.Fatal(err)
+				}
+				stopping, err := svc.StopHoldoutProvision(ctx, provisioned, provision.Revision)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := svc.AcknowledgeHoldoutCleanup(ctx, provisioned, stopping.Revision, HoldoutCleanupEvidence{}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if _, err := svc.RequestHoldoutVerification(ctx, f.owner, draft.ID); !errors.Is(err, ErrHoldoutReupload) {
 				t.Fatalf("verify against changed base: %v", err)
 			}
 			var charged, expectedCharges int32
-			if verified {
+			if mode != "unverified" {
 				expectedCharges = 1
 			}
 			if err := f.pool.QueryRow(ctx, `SELECT verification_attempts FROM eval_holdouts WHERE eval_id=$1 AND version=$2`,
