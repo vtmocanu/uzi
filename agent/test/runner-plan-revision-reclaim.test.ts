@@ -1713,3 +1713,38 @@ it("22: a registry entry replaced while the S3 ACK is in flight is not moved to 
   assert.equal(listedPhase(rig), "running", "the replacement entry keeps its own phase");
   assertCustodyStop(rig, "replaced registry entry");
 });
+
+// --- 22: known limit, pinned: a revise queued at a claimed retained gate stops every reclaim, on both routes ---------------
+
+/** Re-offer the run at `generation` (claimed, guarded hold) and execute it. */
+function reclaimAt(rig: Awaited<ReturnType<typeof handoffRig>>, generation: number) {
+  const next = rig.resume(generation);
+  offerClaimed(rig, generation, next);
+  return rig.runner.execute(next);
+}
+
+for (const [name, retainable] of [["handoff", true], ["legacy (not retainable)", false]] as const) {
+  it(`22: ${name}: a revise and a buffered approve queued at a claimed retained gate stop every reclaim, applying neither`, async () => {
+    // Known behaviour, pinned (follow-up issue): a guarded retained claim whose first running report is declined stays claimed,
+    // and retained recovery needs running before the executor can take the revise, so #4931's claimed acknowledgment never runs.
+    // Each reclaim takes the same custody stop: no provider turn, no terminal report, the revise and the approve stay unapplied.
+    const rig = await handoffRig({ retainable });
+    await rig.park();
+    const [rev, app] = send(rig.runId, reviseBound(), bound());
+    for (const generation of [2, 3]) {
+      assert.equal(await settled(reclaimAt(rig, generation), 8000), true, `flight at g${generation} ended`);
+      assert.equal(reportedFailed(rig.runId), false, `g${generation}: no failed report`);
+      assert.equal(wires(rig.runId).some(w => w.status === "completed"), false, `g${generation}: no terminal report`);
+      assert.equal(rig.executor.starts.length, 0, `g${generation}: no executor start`);
+      assert.equal(rig.sdkStarts.length, 0, `g${generation}: no provider turn`);
+      assert.equal(api.isApplied(rig.runId, rev!.id), false, `g${generation}: the revise stays unapplied`);
+      assert.equal(api.isApplied(rig.runId, app!.id), false, `g${generation}: the buffered approve stays unapplied`);
+      assert.deepEqual(receiptFor(rig.runId, app!.id), [], `g${generation}: the approve was not disposed of`);
+      assert.equal(api.handoffRequests.some(r => r.flag === "S2" || r.flag === "S3"), false, `g${generation}: nothing was presented or run`);
+    }
+    if (retainable) {
+      assert.equal(client.custody()?.isProtected(rig.runId), true, "the custody entry stays installed");
+      assert.equal(rig.lines.filter(l => (l as { reason?: string }).reason === "revise_pending").length, 2, "both reclaims took the revise stop");
+    }
+  });
+}

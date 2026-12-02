@@ -33197,6 +33197,9 @@ export class RunRunner {
       if (pending?.kind === "revise" || steering.hasCurrentRevise()) {
         batcher.emit({ kind: "status", agent: "worker", payload: {
           text: "a plan revision is queued for this gate; leaving the retained plan gate to the next claim" } });
+        // Known limit: while the row stays claimed the next claim's legacy retained recovery also stops before the executor can
+        // take the revise (it needs running), so later reclaims can repeat this stop until the owner acts. Revision-only handling
+        // at a claimed gate is a follow-up.
         stop("revise_pending");
       }
       if (pending?.kind === "reject") {
