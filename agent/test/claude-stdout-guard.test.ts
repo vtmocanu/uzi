@@ -1104,6 +1104,25 @@ describe("no error is ever unhandled", () => {
     assert.deepEqual(await probe.stop(), [], "the destroy error was handled, not uncaught");
   });
 
+  it("a guard destroyed AFTER the child's stdout has emitted 'close' parks no listener: nothing is left to take it off again", async () => {
+    const probe = unhandledProbe();
+    const source = new PassThrough();
+    const baseError = source.listenerCount("error");
+    const baseClose = source.listenerCount("close");
+    const abort = new AbortController();
+    const guard = new ClaudeStdoutGuard(source, abort.signal, () => {});
+    const closing = new Promise<void>((resolve) => { source.once("close", () => { resolve(); }); });
+    source.destroy();
+    await within(closing, "the child's stdout to close");
+    assert.equal(guard.destroyed, false, "the pin's premise: the guard outlives the close of the stdout it reads");
+    assert.equal(source.listenerCount("close"), baseClose, "the guard's own 'close' listener took itself off at the close");
+    abort.abort();
+    assert.equal(guard.destroyed, true);
+    assert.equal(source.listenerCount("error"), baseError, "no no-op 'error' listener stays on a stream that has already closed");
+    assert.equal(source.listenerCount("close"), baseClose);
+    assert.deepEqual(await probe.stop(), []);
+  });
+
   it("the same on a real child's stdout: destroy(error) and abort in one synchronous segment raise no uncaught exception", async () => {
     const probe = unhandledProbe();
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["ignore", "pipe", "ignore"] });

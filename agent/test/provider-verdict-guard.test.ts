@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { guardProviderVerdictText, makeProviderKeyCheck, type ProviderVerdictGuard } from "../src/provider-verdict-guard.js";
+import {
+  goHtmlEscaped, guardProviderVerdictText, makeProviderKeyCheck, makeProviderRawCheck, makeProviderSerializationCheck,
+  providerKeyShapeRefusal, type ProviderVerdictGuard,
+} from "../src/provider-verdict-guard.js";
 import { scanJsonText } from "../src/bounded-json.js";
 import { REDACTION_WITHHELD, makeTextRedactor, providerKeyForms } from "../src/redact.js";
 import { crossCheckDiagnostic, crossCheckExecutionError } from "../src/cross-check-diagnostic.js";
@@ -44,6 +47,14 @@ describe("makeProviderKeyCheck", () => {
   it("documented limit: a key split across two string tokens is not seen by a per-string check", () => {
     assert.equal(hit(KEY.slice(0, 11)), false);
     assert.equal(hit(KEY.slice(11)), false);
+  });
+  it("documented limit: a spelling only a markdown renderer would turn into the key (a backslash escape, a character reference, an emphasis split) is not seen", () => {
+    const withUnderscore = "gw_" + "k".repeat(20) + "_9f3a1c7e";
+    const underscoreHit = makeProviderKeyCheck(providerKeyForms(withUnderscore));
+    assert.equal(underscoreHit(withUnderscore), true, "control: the literal key is a hit");
+    for (const rendered of ["gw\\_" + "k".repeat(20) + "_9f3a1c7e", "gw&#95;" + "k".repeat(20) + "_9f3a1c7e", "gw*_*" + "k".repeat(20) + "_9f3a1c7e"]) {
+      assert.equal(underscoreHit(rendered), false, JSON.stringify(rendered));
+    }
   });
   it("counts a withheld redaction as a hit (the work budget is exceeded: fail closed)", () => {
     const long = "a".repeat(4096);
@@ -159,7 +170,150 @@ describe("guardProviderVerdictText", () => {
   });
 });
 
+/** Every key below is assembled at run time. */
+describe("providerKeyShapeRefusal: the key-shape rule (PRD #4322 D38)", () => {
+  const BODY = "9f3a1c7e";
+  const withChar = (c: string): string => "gw-fixture-key" + c + BODY;
+  const ASCII_REFUSED = ['"', "\\", ",", ":", "[", "]", "{", "}"];
+
+  it("(a) length: 15 is refused, 16 and 4096 are accepted, 4097 is refused, and so is the empty key", () => {
+    assert.equal(providerKeyShapeRefusal("k".repeat(15)), "length");
+    assert.equal(providerKeyShapeRefusal("k".repeat(16)), undefined);
+    assert.equal(providerKeyShapeRefusal("k".repeat(4096)), undefined);
+    assert.equal(providerKeyShapeRefusal("k".repeat(4097)), "length");
+    assert.equal(providerKeyShapeRefusal(""), "length");
+  });
+
+  it("(a) characters: a space, DEL, a control character and a character past ASCII are refused; 0x21 and 0x7e are accepted", () => {
+    for (const refused of [" ", String.fromCharCode(0x7f), String.fromCharCode(0x1f), String.fromCharCode(0), "\t", "\n", "\r", "é", String.fromCharCode(0x200b), "\u{1f511}"]) {
+      assert.equal(providerKeyShapeRefusal(withChar(refused)), "character", JSON.stringify(refused));
+    }
+    assert.equal(providerKeyShapeRefusal(" " + "k".repeat(16)), "character", "a leading space");
+    assert.equal(providerKeyShapeRefusal("k".repeat(16) + " "), "character", "a trailing space");
+    assert.equal(providerKeyShapeRefusal(withChar("!")), undefined, "0x21");
+    assert.equal(providerKeyShapeRefusal(withChar("~")), undefined, "0x7e");
+  });
+
+  it("(a) a value that is not a string is refused: a missing, null, numeric or object credential", () => {
+    for (const unusable of [undefined, null, 1234567890123456, {}, ["k".repeat(20)], true]) {
+      assert.equal(providerKeyShapeRefusal(unusable), "not_a_string", String(unusable));
+    }
+  });
+
+  it("(b) each of the eight characters is refused, at the start, in the middle and at the end", () => {
+    assert.equal(ASCII_REFUSED.length, 8);
+    for (const c of ASCII_REFUSED) {
+      for (const key of [c + "k".repeat(16), withChar(c), "k".repeat(16) + c]) {
+        assert.equal(providerKeyShapeRefusal(key), "structural_character", JSON.stringify(key));
+      }
+    }
+  });
+
+  it("(b) the other printable punctuation is accepted: the rule names eight characters, not punctuation", () => {
+    for (const c of "!#$%&'()*+-./;<=>?@^_`|~") assert.equal(providerKeyShapeRefusal(withChar(c)), undefined, c);
+  });
+
+  it("(c) a key of only JSON number characters is refused", () => {
+    for (const key of ["1234567890123456", "1.5e+10000000000", "-0000000000000001", "0.00000000000001", "eeeeeeeeeeeeeeee", "+.+.+.+.+.+.+.+.", "1E5555555555555555"]) {
+      assert.equal(providerKeyShapeRefusal(key), "number_only", key);
+    }
+  });
+
+  it("(c) one character outside [0-9.eE+-] makes a digit key acceptable", () => {
+    for (const key of ["123456789012345a", "1234567890123456_", "x234567890123456", "1.5e+1000000000f", "0123456789abcdef0123456789abcdef"]) {
+      assert.equal(providerKeyShapeRefusal(key), undefined, key);
+    }
+  });
+
+  it("ordinary keys are accepted: an sk-ant-like key, base64url, a UUID, hex with a letter outside e and E", () => {
+    const anthropicLike = ["sk", "ant", "fixture-" + "ab12".repeat(10)].join("-");
+    const base64url = "dGhpcy1pcy1hLWJhc2U2NHVybC1rZXk_-Zm9vYmFy";
+    const uuid = ["123e4567", "e89b", "12d3", "a456", "426614174000"].join("-");
+    const hex = "0123456789abcdef".repeat(2);
+    for (const key of [anthropicLike, base64url, uuid, hex, "gw/fixture/key-9f3a1c7e", ["gw", "fixture", "key-9f3a1c7e", "x/y"].join("-")]) {
+      assert.equal(providerKeyShapeRefusal(key), undefined, key.length + " characters");
+    }
+  });
+
+  it("the result is a fixed word, never a part of the key", () => {
+    const secret = "secret-" + "k".repeat(12) + ",tail";
+    const words = new Set([providerKeyShapeRefusal(secret), providerKeyShapeRefusal("short"), providerKeyShapeRefusal(" " + secret), providerKeyShapeRefusal("1".repeat(20))]);
+    assert.deepEqual([...words].sort(), ["character", "length", "number_only", "structural_character"]);
+  });
+});
+
+describe("goHtmlEscaped: Go's HTML escapes written out", () => {
+  it("each of the five characters becomes a backslash, a u and four lower-case hex digits, and nothing else changes", () => {
+    const LS = String.fromCharCode(0x2028);
+    const PS = String.fromCharCode(0x2029);
+    assert.equal(goHtmlEscaped(`a<b>c&d${LS}e${PS}f`), "a\\u003cb\\u003ec\\u0026d\\u2028e\\u2029f");
+    assert.equal(goHtmlEscaped('{"a":"plain \\n text / é"}'), '{"a":"plain \\n text / é"}');
+  });
+});
+
+describe("makeProviderSerializationCheck: the three halves, each needed (PRD #4322 D38)", () => {
+  /** A key that begins in the escape tail Go writes for `&`: no backslash, so the key-shape rule accepts it. */
+  const AMP_KEY = ["u0026", "key-9f3a1c7e"].join("");
+  /** A key that begins in the escape tail JSON.stringify writes for a line feed. */
+  const LF_KEY = ["nkey", "9f3a1c7e", "xyz"].join("-");
+  const LF = String.fromCharCode(10);
+
+  it("the Go-HTML half only: a value whose HTML-escaped serialization spells the key", () => {
+    const forms = providerKeyForms(AMP_KEY);
+    const value = { note: "gw-fixture&key-9f3a1c7e" };
+    assert.equal(providerKeyShapeRefusal(AMP_KEY), undefined, "control: the rule accepts the key");
+    assert.equal(someDecoded(forms, value), false, "control: no decoded string holds it");
+    assert.equal(makeProviderRawCheck(forms)(JSON.stringify(value)), false, "control: JSON.stringify does not spell it");
+    assert.equal(makeProviderRawCheck(forms)(goHtmlEscaped(JSON.stringify(value))), true, "control: the escaped serialization does");
+    assert.equal(makeProviderSerializationCheck(forms)(value), true);
+  });
+
+  it("the raw JSON half only: a value whose serialization spells the key in an escape tail", () => {
+    const forms = providerKeyForms(LF_KEY);
+    const value = { note: "gw" + LF + "key-9f3a1c7e-xyz" };
+    assert.equal(providerKeyShapeRefusal(LF_KEY), undefined, "control: the rule accepts the key");
+    assert.equal(someDecoded(forms, value), false, "control: no decoded string holds it");
+    assert.equal(makeProviderRawCheck(forms)(JSON.stringify(value)), true, "control: JSON.stringify spells it");
+    assert.equal(makeProviderSerializationCheck(forms)(value), true);
+  });
+
+  it("the decoded half only: a key split by a NUL serializes as an escape the raw checks never join", () => {
+    const forms = providerKeyForms(KEY);
+    const value = { note: KEY.slice(0, 9) + String.fromCharCode(0) + KEY.slice(9) };
+    assert.equal(makeProviderRawCheck(forms)(JSON.stringify(value)), false, "control: the raw check reads the six-character escape");
+    assert.equal(makeProviderRawCheck(forms)(goHtmlEscaped(JSON.stringify(value))), false);
+    assert.equal(makeProviderSerializationCheck(forms)(value), true);
+  });
+
+  it("a member name is read like a value, and a clean value is not a hit", () => {
+    const forms = providerKeyForms(KEY);
+    assert.equal(makeProviderSerializationCheck(forms)({ [KEY]: 1 }), true);
+    assert.equal(makeProviderSerializationCheck(forms)({ a: [{ b: "clean", c: 1, d: null, e: true }] }), false);
+    assert.equal(makeProviderSerializationCheck(forms)(undefined), false, "a value with no serialization holds nothing");
+  });
+
+  it("a value that cannot be serialized is a hit (fail closed); the caller bounds the value first, as the walk does", () => {
+    const check = makeProviderSerializationCheck(providerKeyForms(KEY));
+    assert.equal(check({ n: BigInt(1) }), true);
+    assert.equal(check({ toJSON() { throw new Error("no"); } }), true);
+  });
+
+  /** The decoded half alone, over every string and member name of `value`. */
+  function someDecoded(forms: readonly string[], value: Record<string, unknown>): boolean {
+    const hit = makeProviderKeyCheck(forms);
+    return Object.entries(value).some(([name, v]) => hit(name) || (typeof v === "string" && hit(v)));
+  }
+});
+
 describe("the provider key guards' diagnostic codes", () => {
+  it("provider_key_shape is a fixed worker-authored text that is checker_unavailable, not a model error", () => {
+    for (const [stage, harness] of [["plan", "claude"], ["code", "codex"]] as const) {
+      const d = crossCheckDiagnostic(crossCheckExecutionError("provider_key_shape"), stage, harness);
+      assert.deepEqual({ ...d }, { event: "cross_check_diagnostic", stage, harness, reason_class: "checker_unavailable", code: "provider_key_shape", text: d.text });
+      assert.match(d.text, /^Cross-check incomplete: .+\.$/);
+    }
+    assert.equal(crossCheckDiagnostic(new Error("provider_key_shape"), "plan", "codex").code, "unknown_execution_error", "a forged error never carries it");
+  });
   const codes = ["provider_redaction_withheld", "provider_key_residual", "provider_key_sink", "provider_frame_bound", "provider_stdout_refused"] as const;
   it("each is a fixed worker-authored model_error with its own text, distinct from every older code", () => {
     const older = ["provider_error", "checker_error_result", "transport_ended", "no_complete_verdict", "tool_budget_exceeded", "unknown_execution_error"] as const;

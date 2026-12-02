@@ -20,9 +20,27 @@
 //
 // Documented limit, not a regression (redact.ts, header): a key split across two string tokens, or split
 // by VISIBLE characters, is not covered. Invisible (Cc/Cf) splits and ANSI sequences are.
+//
+// Documented limit of the same class: text that a consumer RENDERS (the web's react-markdown) is not what these checks see. The
+// renderer decodes a backslash escape (`\_` shows `_`), a character reference (`&#45;` shows `-`) and drops emphasis markers, so
+// text that holds no form of the key can be shown as one, for instance by emphasis that splits the key in two. Like a visible split,
+// that is a spelling made by the reader of the text, not a form the worker can enumerate; it is not covered.
+//
+// KEY SHAPE (providerKeyShapeRefusal). Every check below reads ONE serialization or ONE string token at a time: a decoded string, the
+// serialization of one envelope, one verdict or one log line. A key that holds a JSON structural character could be spelled ACROSS
+// tokens in serializations the worker never sees: the same message with its real seq in place of a placeholder, two messages batched in
+// one POST, the api's field order for a message, Postgres jsonb with its members reordered, a map re-sorted by Go, or text the api's
+// own secret scrub rewrote. A key that is only number characters could be spelled by a number the api expands (`1.5e+3` stored as
+// `1500`). Compact JSON separates tokens with nothing but a quote and `,:[]{}`, so a key without those characters (and not a number)
+// can only ever be spelled INSIDE one string token. Within that token it is either a substring of the decoded string (the per-string
+// check sees it) or it starts in an escape tail the serializer wrote (a backslash-n, Go's backslash-u0026): the raw checks over
+// JSON.stringify and over its Go-HTML rewrite see that. So both checks are needed for each token, whatever the member order, the seq,
+// the batching or the order of messages. The worker refuses a bound key of any other shape before it makes a request; the runner
+// calls it for a provider binding, the batcher does not. Terminal-outbox, GitCache and the vendor-only operation scope log through the
+// runner's base logger and carry no model text; they are outside this argument.
 
 import { REDACTION_WITHHELD, makeTextRedactor } from "./redact.js";
-import { scanJsonText, verdictScanLimits } from "./bounded-json.js";
+import { scanJsonText, someString, verdictScanLimits } from "./bounded-json.js";
 
 /** The refusal a guarded verdict text earned. The engines map each onto its error class. */
 export type ProviderVerdictRefusal = "result_cap" | "invalid_json" | "redaction_withheld" | "key_residual";
@@ -46,10 +64,12 @@ export function makeProviderKeyCheck(forms: readonly string[]): (decoded: string
 
 /**
  * The per-serialization key check: the log sink's line and the batcher's wire envelope. `serialized` is JSON TEXT, so a key
- * holding a quote, a backslash or a control character is spelled there by its escape, and a key that spans a member name
- * and its value is spelled across the two tokens; no decoded string holds either. A serialization is a hit when redacting it
- * changes it (a form of the key, or the JSON-escaped spelling of a form, is in it), or when the redactor withheld it (the
- * work budget was exceeded: fail closed). `forms` is providerKeyForms(credential).
+ * that starts in an escape the serializer wrote (a backslash-n, a backslash-u001b) is spelled there by a string that does not hold
+ * it, and a key a caller handed over with a quote, a backslash or a control character is spelled by its escape; no decoded
+ * string holds either. A serialization is a hit when redacting it changes it (a form of the key, or the JSON-escaped spelling
+ * of a form, is in it), or when the redactor withheld it (the work budget was exceeded: fail closed). `forms` is
+ * providerKeyForms(credential). It reads one serialization, so a key that spans tokens needs the key-shape rule
+ * (providerKeyShapeRefusal) to be refused before it is used.
  */
 export function makeProviderRawCheck(forms: readonly string[]): (serialized: string) => boolean {
   const escaped = forms.map((form) => JSON.stringify(form).slice(1, -1));
@@ -58,6 +78,79 @@ export function makeProviderRawCheck(forms: readonly string[]): (serialized: str
     const out = redact(serialized);
     return out !== serialized || out === REDACTION_WITHHELD;
   };
+}
+
+/** What Go's encoding/json writes for the characters it HTML-escapes, which JSON.stringify writes as the characters themselves. */
+const GO_HTML_ESCAPES: Readonly<Record<string, string>> = Object.freeze({
+  "<": "\\u003c", ">": "\\u003e", "&": "\\u0026",
+  [String.fromCharCode(0x2028)]: "\\u2028", [String.fromCharCode(0x2029)]: "\\u2029",
+});
+const GO_HTML_UNSAFE = new RegExp(`[<>&${String.fromCharCode(0x2028, 0x2029)}]`, "g");
+
+/**
+ * `serialized` as a Go encoder that escapes HTML writes it: `<`, `>`, `&`, U+2028 and U+2029 are each a backslash, a u and four
+ * lower-case hex digits where JSON.stringify writes the character itself. The api stores each string decoded and writes it back
+ * that way, and the docker json-file log driver re-encodes a line the same way, so a key that holds the escape TEXT (a key
+ * `u0026key...`, which holds no backslash) is spelled in that output by a string that does not hold it. providerKeyForms covers a
+ * key that holds the CHARACTER (its htmlSafe forms), not one that holds the escape text. The same string, by identity, when it holds
+ * none of the five.
+ */
+export function goHtmlEscaped(serialized: string): string {
+  return serialized.replace(GO_HTML_UNSAFE, (c) => GO_HTML_ESCAPES[c]!);
+}
+
+/**
+ * The key check of a provider-bound value that is about to leave the worker (a batcher envelope, a verdict body, a usage
+ * checkpoint, a log record the runner's fallback logger writes). It is a hit when any decoded string or member name of `value` holds a
+ * form of the key (makeProviderKeyCheck), or when the value's JSON.stringify holds one (makeProviderRawCheck), or when that
+ * serialization with Go's HTML escapes written out (goHtmlEscaped) holds one. The three are separate: each catches a spelling the other two
+ * read as no key. A value that cannot be serialized is a hit: fail closed. It reads the value a caller has already bounded (a
+ * boundedWalk pass), and it reads one string token at a time, which is why a bound key is refused up front when it could span
+ * tokens (providerKeyShapeRefusal). `forms` is providerKeyForms(credential).
+ */
+export function makeProviderSerializationCheck(forms: readonly string[]): (value: unknown) => boolean {
+  const decoded = makeProviderKeyCheck(forms);
+  const serialized = makeProviderRawCheck(forms);
+  return (value) => {
+    if (someString(value, decoded)) return true;
+    let wire: string | undefined;
+    try { wire = JSON.stringify(value); } catch { return true; }
+    if (wire === undefined) return false;
+    if (serialized(wire)) return true;
+    const served = goHtmlEscaped(wire);
+    return served !== wire && serialized(served);
+  };
+}
+
+/** The reasons providerKeyShapeRefusal gives: a fixed vocabulary, never any of the key. */
+export type ProviderKeyShapeRefusal = "not_a_string" | "length" | "character" | "structural_character" | "number_only";
+
+/** A provider key's length in UTF-16 units: the bounds decodeProviderBinding enforces. */
+const KEY_MIN_LENGTH = 16;
+const KEY_MAX_LENGTH = 4096;
+/** Printable ASCII with no space: 0x21 to 0x7e. */
+const KEY_CHARACTERS = /^[\x21-\x7e]+$/;
+/** The characters compact JSON separates tokens with, besides the quote that opens and closes a string: `"`, a backslash (it begins every escape), `,`, `:`, `[`, `]`, `{`, `}`. */
+const KEY_STRUCTURAL = /["\\,:[\]{}]/;
+/** A key that is nothing but the characters of a JSON number: the api can spell such a key by a number it expands. */
+const KEY_NUMBER_ONLY = /^[0-9.eE+-]+$/;
+
+/**
+ * PRD #4322 D38: why the worker will not use `key` as a provider key, or undefined when it will. A provider key is refused when
+ *   (a) it is not a string, its length is outside 16..4096, or it holds a character outside printable ASCII (0x21 to 0x7e: no
+ *       space, no control character, no DEL, nothing past ASCII);
+ *   (b) it holds any of the eight characters `"` `\` `,` `:` `[` `]` `{` `}`; or
+ *   (c) it is only JSON number characters (`[0-9.eE+-]`).
+ * (a) repeats what decodeProviderBinding enforces, so this predicate stands alone. See the KEY SHAPE note in this file's header for
+ * why (b) and (c) let the per-token checks cover every place such a key could be spelled. The result carries no part of the key.
+ */
+export function providerKeyShapeRefusal(key: unknown): ProviderKeyShapeRefusal | undefined {
+  if (typeof key !== "string") return "not_a_string";
+  if (key.length < KEY_MIN_LENGTH || key.length > KEY_MAX_LENGTH) return "length";
+  if (!KEY_CHARACTERS.test(key)) return "character";
+  if (KEY_STRUCTURAL.test(key)) return "structural_character";
+  if (KEY_NUMBER_ONLY.test(key)) return "number_only";
+  return undefined;
 }
 
 /** Thrown by the step-4 visitor to stop the scan at the first residual key. Never leaves this module. */

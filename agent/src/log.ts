@@ -7,7 +7,7 @@
 // that embedded a token cannot leak it.
 
 import { boundedWalk, PAYLOAD_WALK_LIMITS, scanJsonText } from "./bounded-json.js";
-import { makeProviderKeyCheck, makeProviderRawCheck } from "./provider-verdict-guard.js";
+import { goHtmlEscaped, makeProviderKeyCheck, makeProviderRawCheck } from "./provider-verdict-guard.js";
 import { LiteralIndex, PER_SECRET_MAX, REDACTION_WITHHELD, replaceSpans, runWithinBudget, spansOfEach } from "./redact.js";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
@@ -84,10 +84,15 @@ function guardState(guard: LogGuard): GuardState {
   return { guard, rawHit: makeProviderRawCheck(guard.forms), stringHit: makeProviderKeyCheck(guard.forms) };
 }
 
-/** Whether a serialized, scrubbed log line carries a key form, on both of its representations; a line the scan cannot
- *  decode or bound counts as carrying one (fail closed). */
+/** Whether a serialized, scrubbed log line carries a key form: in its raw characters, in those characters with Go's HTML
+ *  escapes written out (docker's json-file driver, which re-encodes a container's lines with Go's encoder, writes `<`, `>`, `&`,
+ *  U+2028 and U+2029 that way, so a key that holds the escape text, like `u003c...`, is spelled in the stored line by a string that
+ *  does not hold it), or in one of its decoded string tokens; a line the scan cannot decode or bound counts as carrying one
+ *  (fail closed). The checks are per line and per token: a key that could span tokens is refused up front by the runner. */
 function lineCarriesKey(line: string, state: GuardState): boolean {
   if (state.rawHit(line)) return true;
+  const served = goHtmlEscaped(line);
+  if (served !== line && state.rawHit(served)) return true;
   try {
     return scanJsonText(line, { ...LINE_SCAN_LIMITS, visit: (decoded) => { if (state.stringHit(decoded)) throw new KeyFound(); } }) !== "ok";
   } catch (error) {
@@ -196,9 +201,9 @@ class ConsoleLogger implements Logger {
   /** The line to write for `record` under `state`; the withheld line carries the logger's own `ts` and `level`, never the record's. */
   private guardedLine(state: GuardState, record: object, scrubbed: () => string, ts: string, level: LogLevel): string {
     const line = boundedWalk(record, PAYLOAD_WALK_LIMITS).ok ? scrubbed() : undefined;
-    // The raw characters and the decoded string tokens are both checked: the registry's scrub and the raw check read the
-    // serialization, in which a control character inside a key is an escape sequence (a backslash-u-0000), so a split key
-    // reads as no key at all; the tokens are decoded first.
+    // The raw characters (as written, and with Go's HTML escapes written out) and the decoded string tokens are all checked: the
+    // registry's scrub and the raw check read the serialization, in which a control character inside a key is an escape sequence (a
+    // backslash-u-0000), so a split key reads as no key at all; the tokens are decoded first.
     if (line !== undefined && !lineCarriesKey(line, state)) return line;
     state.guard.onRefusal();
     return JSON.stringify({ ts, level, msg: LOG_KEY_WITHHELD_MSG });

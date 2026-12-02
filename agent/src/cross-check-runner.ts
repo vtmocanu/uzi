@@ -2,8 +2,8 @@ import { crossCheckDiagnostic, crossCheckExecutionError } from "./cross-check-di
 import { acquireCodexOperationScope, codexOperationAuthorityIdentity } from "./codex-operation-scope.js";
 import fs from "node:fs/promises";
 import { CODE_COVERAGE_LIMITS, collectCodeInventory, normalizeCodeCoverage, type CodeInventory } from "./code-cross-check-coverage.js";
-import { boundedWalk, PAYLOAD_WALK_LIMITS, someString } from "./bounded-json.js";
-import { makeProviderKeyCheck, makeProviderRawCheck } from "./provider-verdict-guard.js";
+import { boundedWalk, PAYLOAD_WALK_LIMITS } from "./bounded-json.js";
+import { makeProviderSerializationCheck, providerKeyShapeRefusal } from "./provider-verdict-guard.js";
 import { emptyCounts, sanitizePayload } from "./sanitize.js";
 import { decodeCrossCheckClaim, decodeCodeSnapshotCleanup } from "./code-cross-check-contract.js";
 import { planRepoInstructionsConsent, readPlanRepoInstructions } from "./plan-cross-check-instructions.js";
@@ -53,32 +53,14 @@ const PROVIDER_KEY_REFUSALS: ReadonlySet<string> = new Set(["provider_redaction_
 const LOG_KEY_WITHHELD_MSG = "log record withheld: provider key form";
 
 /**
- * `serialized` as the api serves it back: it stores each string decoded and writes it with Go's encoding/json, which spells `<`, `>`,
- * `&`, U+2028 and U+2029 as a backslash, a u and four lower-case hex digits. batcher.ts holds the same rewrite, module-private.
+ * PRD #4322 D38: the key of a provider binding has a shape providerKeyShapeRefusal refuses, so the worker would not be able to say
+ * whether a serialization it never sees spells it. The checker is unavailable for such a claim: nothing was sent to a model or a gateway.
  */
-const GO_HTML_UNSAFE = new RegExp(`[<>&${String.fromCharCode(0x2028, 0x2029)}]`, "g");
-const goHtmlEscaped = (serialized: string): string =>
-  serialized.replace(GO_HTML_UNSAFE, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
-
-/**
- * PRD #4322 D33: the final-sink check of a provider-bound check, for a value about to leave the worker (a verdict body, a usage
- * checkpoint). It is a hit when any decoded string or member name of `value` carries a form of the key, or when the value's
- * serialization, as sent and as the api re-encodes it, spells one (a key that holds a quote, a backslash or a control character, or
- * spans a member name and its value, exists only there). A value that cannot be serialized is a hit: fail closed. `forms` is
- * providerKeyForms(credential). The caller passes a value that is already bounded.
- */
-function providerSinkCheck(forms: readonly string[]): (value: unknown) => boolean {
-  const decoded = makeProviderKeyCheck(forms);
-  const serialized = makeProviderRawCheck(forms);
-  return (value) => {
-    if (someString(value, decoded)) return true;
-    let wire: string | undefined;
-    try { wire = JSON.stringify(value); } catch { return true; }
-    if (wire === undefined) return false;
-    if (serialized(wire)) return true;
-    const served = goHtmlEscaped(wire);
-    return served !== wire && serialized(served);
-  };
+class ProviderKeyShapeError extends CrossCheckCheckerUnavailableError {
+  constructor() {
+    super();
+    this.name = "ProviderKeyShapeError";
+  }
 }
 
 /**
@@ -86,21 +68,39 @@ function providerSinkCheck(forms: readonly string[]): (value: unknown) => boolea
  * scrub), else a wrapper that does the same over the fields it is handed. A logger that cannot guard is never used bare.
  */
 function guardedClaimLog(base: Logger, guard: LogGuard): Logger {
-  return base.guarded?.(guard) ?? fieldGuardedLogger(base, guard);
+  return base.guarded?.(guard) ?? fieldGuardedLogger(base, guard, {}, base);
 }
 
 /**
- * The guard for a logger with no `guarded` of its own (a test fake): a record whose message and fields do not fit the payload walk
- * (it refuses a Date, an Error or any class instance), or carry a form of the key in a decoded string, a member name or the
- * serialized record, is replaced by a fixed record that names none of it, and the guard is told. Its secret registry and child
- * loggers are the base logger's; the fixed record is written through `root`, the logger as it was handed in, never through a
- * child whose own fields would be written beside it. It cannot see what the base logger's own scrub does to a record afterwards.
+ * One data-only copy of `value`, or undefined when it does not fit PAYLOAD_WALK_LIMITS or cannot be serialized. The walk comes first,
+ * so nothing serializes a value past the limits; the copy is a JSON round trip, which reads each member once more and leaves plain
+ * data (no getter, proxy or class instance of the caller's), and the copy is walked again, because a getter may answer a second
+ * read with more than it answered the first.
  */
-function fieldGuardedLogger(base: Logger, guard: LogGuard, bound: Record<string, unknown> = {}, root: Logger = base): Logger {
-  const sinkHit = providerSinkCheck(guard.forms);
+function dataSnapshot(value: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!boundedWalk(value, PAYLOAD_WALK_LIMITS).ok) return undefined;
+  let copy: unknown;
+  try { copy = JSON.parse(JSON.stringify(value)); } catch { return undefined; }
+  return boundedWalk(copy, PAYLOAD_WALK_LIMITS).ok ? copy as Record<string, unknown> : undefined;
+}
+
+/**
+ * The guard for a logger with no `guarded` of its own (a test fake). A record whose fields do not fit the payload walk (it refuses a
+ * Date, an Error or any class instance), or hold a form of the key in a decoded string, a member name or the serialized record
+ * (makeProviderSerializationCheck), is replaced by a fixed record that names none of it, and the guard is told. The fields are taken
+ * ONCE as a data-only snapshot, the snapshot is what is checked and the snapshot is what is written, so an accessor that answers
+ * the check with one value cannot answer the write with another; a child's fields are snapshotted once too, and the same copy is
+ * handed to the base logger and kept as the child's `bound`. A child whose fields cannot be bounded has `bound` null: every record of
+ * it is withheld. Its secret registry and child loggers are the base logger's; the fixed record is written through `root`, the logger as
+ * it was handed in, never through a child whose own fields would be written beside it. It cannot see what the base logger's own scrub
+ * does to a record afterwards.
+ */
+function fieldGuardedLogger(base: Logger, guard: LogGuard, bound: Record<string, unknown> | null, root: Logger): Logger {
+  const hit = makeProviderSerializationCheck(guard.forms);
   const write = (level: "debug" | "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>): void => {
-    const record = { msg, ...bound, ...fields };
-    if (boundedWalk(record, PAYLOAD_WALK_LIMITS).ok && !sinkHit(record)) base[level](msg, fields);
+    const snapshot = fields === undefined ? undefined : dataSnapshot(fields);
+    const record = bound === null || (fields !== undefined && snapshot === undefined) ? undefined : { msg, ...bound, ...snapshot };
+    if (record !== undefined && boundedWalk(record, PAYLOAD_WALK_LIMITS).ok && !hit(record)) base[level](msg, snapshot);
     else { guard.onRefusal(); root[level](LOG_KEY_WITHHELD_MSG); }
   };
   return {
@@ -110,7 +110,10 @@ function fieldGuardedLogger(base: Logger, guard: LogGuard, bound: Record<string,
     error: (msg, fields) => { write("error", msg, fields); },
     addSecret: (secret) => { base.addSecret(secret); },
     removeSecret: (secret) => { base.removeSecret(secret); },
-    child: (fields) => fieldGuardedLogger(base.child(fields), guard, { ...bound, ...fields }, root),
+    child: (fields) => {
+      const snapshot = dataSnapshot(fields);
+      return fieldGuardedLogger(base.child(snapshot ?? {}), guard, snapshot === undefined || bound === null ? null : { ...bound, ...snapshot }, root);
+    },
     guarded: (extra) => fieldGuardedLogger(base, { forms: [...guard.forms, ...extra.forms], onRefusal: () => { guard.onRefusal(); extra.onRefusal(); } }, bound, root),
   };
 }
@@ -259,6 +262,11 @@ export class CrossCheckRunner {
     let familyName = "unknown";
     let stageName = "unknown";
     const providerForms = claim.secrets.provider?.credential ? providerKeyForms(claim.secrets.provider.credential) : [];
+    // A provider BINDING is present (the decoder's own test, an own `provider` member) whatever its credential holds: a binding whose
+    // credential is empty or not a string has no forms above, and is refused by the key-shape rule below as an unusable one, not run
+    // as a vendor claim. The binding is read once more, here, so that the rule and the refusal's diagnostic read the same object.
+    const providerBinding = claim.secrets.provider;
+    const providerPresent = Object.hasOwn(claim.secrets, "provider");
     let providerRegistered = false;
     // PRD #4322 D36: every provider-bound check, on both engines and at both stages, is a final-sink check for the
     // key. The trigger is the key, so a vendor check and a grade are unchanged. One counter per claim is fed by the claim's
@@ -267,11 +275,12 @@ export class CrossCheckRunner {
     const providerBound = providerForms.length > 0;
     let sinkRefusals = 0;
     const onSinkRefusal = (): void => { sinkRefusals++; };
-    // Every log line of this claim, the batcher's and the checker's included, goes through this one logger. Its fields stay
-    // plain (strings, numbers, booleans, frozen plain objects): the guard's walk refuses a Date, an Error or a class instance,
-    // and a refused pre-verdict record fails the check.
+    // The log lines of this claim that the checker, the batcher and the runner write through the claim's logger go through this one
+    // logger: its fields stay plain (strings, numbers, booleans, frozen plain objects), since the guard's walk refuses a Date, an Error
+    // or a class instance, and a refused pre-verdict record fails the check. The terminal outbox, GitCache and the vendor-only
+    // operation scope log through the runner's base logger and carry no model text.
     const claimLog: Logger = providerBound ? guardedClaimLog(this.log, { forms: providerForms, onRefusal: onSinkRefusal }) : this.log;
-    const sinkHit = providerBound ? providerSinkCheck(providerForms) : undefined;
+    const sinkHit = providerBound ? makeProviderSerializationCheck(providerForms) : undefined;
     const usageSeqs: number[] = [];
     const checkpointSeqs = new Set<number>();
     // Latest checkpoint offer not yet emitted, and the unref'd timer that retries it.
@@ -313,9 +322,11 @@ export class CrossCheckRunner {
     let runEnvRegistered = false;
     // Identity until the secrets are known; every verdict body passes through it before it is reported.
     let redactVerdict: <T>(v: T) => T = (v) => v;
-    // The last gate of a provider-bound verdict body, after the redaction above (see providerSinkCheck): the redaction masks the forge
-    // PAT and the other secrets without rescanning, so `<PAT><suffix>` leaves it as `***REDACTED***<suffix>`, which can itself spell a key.
-    // A hit, or any refusal counted so far, is the fixed model error, raised before the client call, so no success verdict is sent.
+    // The last gate of a provider-bound verdict body, after the redaction above (see makeProviderSerializationCheck): the redaction masks
+    // the forge PAT and the other secrets without rescanning, so `<PAT><suffix>` leaves it as `***REDACTED***<suffix>`, which can itself
+    // spell a key. The check reads this one body, one string token at a time; a key that could be spelled across tokens never gets here,
+    // because the key-shape rule refused it before the model ran. A hit, or any refusal counted so far, is the fixed model error, raised
+    // before the client call, so no success verdict is sent.
     const finalize = <T>(body: T): T => {
       if (sinkHit !== undefined && (sinkRefusals > 0 || sinkHit(body))) throw crossCheckExecutionError("provider_key_sink");
       return body;
@@ -373,6 +384,11 @@ export class CrossCheckRunner {
       batcher = b;
       rearmFn = () => b.rearm();
       this.opts.rearm?.set(runId, rearmFn);
+      // PRD #4322 D38: a provider binding whose key has a shape the per-token checks cannot answer for is refused here, before the
+      // recorder starts, a clone is made or the checker is chosen, so no model or gateway request happens. The failure is classified
+      // checker_unavailable (ProviderKeyShapeError), and the catch below writes the fixed code and diagnostic. The reason is
+      // never logged: it would say which character the key holds.
+      if (providerPresent && providerKeyShapeRefusal(providerBinding?.credential) !== undefined) throw new ProviderKeyShapeError();
       const rec = new CheckActivityRecorder((payload) => b.emit({ kind: "status", agent: "cross-checker", payload }),
         { generation });
       recorder = rec;
@@ -597,6 +613,13 @@ export class CrossCheckRunner {
           ? crossCheckDiagnostic(undefined, code ? "code" : "plan", familyName === "claude" ? "claude" : "codex") : named;
         if (batcher && !batcherClosed) batcher.emit({ kind: "status", agent: "cross-checker", payload: diagnostic });
         claimLog.warn("cross-check execution incomplete", { run_id: runId, ...diagnostic, ...identity });
+      } else if (err instanceof ProviderKeyShapeError) {
+        // PRD #4322 D38: the one fixed line and the one fixed diagnostic of a refused key shape. Neither names the key or the clause it
+        // broke, and the harness is the binding's engine, read only as one of two literals (the claim is not decoded yet).
+        const refused = crossCheckDiagnostic(crossCheckExecutionError("provider_key_shape"), code ? "code" : "plan",
+          providerBinding?.engine === "claude" ? "claude" : "codex");
+        if (batcher && !batcherClosed) batcher.emit({ kind: "status", agent: "cross-checker", payload: refused });
+        claimLog.warn("cross-check provider key shape refused", { run_id: runId, ...refused });
       }
       await finishTelemetry();
       if (reason === "malformed") {

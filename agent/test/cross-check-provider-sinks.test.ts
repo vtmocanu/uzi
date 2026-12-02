@@ -7,14 +7,22 @@
 // passes, and the redaction itself writes the key. The tests with no seam run the real redactors and show that; the ones with the
 // `redactorsForTest` seam take the production redaction out of the picture to show that each sink refuses on its own.
 //
+// PRD #4322 D38 (the key-shape rule): the checks of those sinks read one string token at a time, so a provider binding whose key
+// could be spelled across tokens is refused up front (providerKeyShapeRefusal), as checker_unavailable, before any model request.
+// The fixtures that follow it are keys the rule ACCEPTS, spelled by one token only through the escape a serializer wrote: they are
+// what the raw halves of the shared check are for, and each half is shown to be needed.
+//
 // Every key and token below is assembled from fragments at run time.
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { MessageBatcher } from "../src/batcher.js";
+import { PAYLOAD_WALK_LIMITS } from "../src/bounded-json.js";
 import { CODEX_USAGE_CHECKPOINT_EVENT, type CodexCrossCheck } from "../src/codex/cross-check.js";
 import { CrossCheckRunner } from "../src/cross-check-runner.js";
 import { createLogger, type Logger } from "../src/log.js";
+import { providerKeyShapeRefusal } from "../src/provider-verdict-guard.js";
 import { makeTextRedactor, providerKeyForms } from "../src/redact.js";
 import type { WorkerClient } from "../src/client.js";
 import type { GitCache } from "../src/git.js";
@@ -33,6 +41,14 @@ const FORMS = providerKeyForms(KEY);
 const NUL = String.fromCharCode(0);
 const ZWSP = String.fromCharCode(0x200b);
 const LOG_WITHHELD = "log record withheld: provider key form";
+// Two keys the key-shape rule ACCEPTS (no structural character, not a number), each spelled by ONE string token only through an
+// escape a serializer wrote. The first starts in the tail of the escape Go's encoder writes for `&` (a backslash, a u and 0026): it
+// holds no backslash itself. The second starts in the tail JSON.stringify writes for a line feed (a backslash and an n).
+const AMP_KEY = ["u0026", "key-9f3a1c7e"].join("");
+const AMP_VALUE = "gw-fixture&key-9f3a1c7e";
+const LF = String.fromCharCode(10);
+const LF_KEY = ["nkey", "9f3a1c7e", "xyz"].join("-");
+const LF_VALUE = "gw" + LF + "key-9f3a1c7e-xyz";
 const escaped = (s: string): string => [...s].map((c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")).join("");
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -93,15 +109,24 @@ interface Wire {
   readonly git: GitCache;
   cleanup(): Promise<void>;
 }
-async function wire(getInputs?: () => Promise<unknown>): Promise<Wire> {
+/** Seams on the fake worker client: each runs BEFORE the default behaviour (a throw or a delay there is the client's). */
+interface Hooks {
+  getInputs?: () => Promise<unknown>;
+  /** `nth` is the 1-based number of this report. */
+  reportState?: (nth: number) => Promise<void>;
+  /** `nth` is the 1-based number of this call. */
+  postMessages?: (nth: number) => Promise<void>;
+}
+async function wire(hooks: Hooks = {}): Promise<Wire> {
   const root = await fs.mkdtemp(path.join(scratch, "cross-check-sinks-"));
   const posted: OutgoingMessage[] = [];
   const verdicts: any[] = [];
   const states: any[] = [];
+  let postCalls = 0;
   const client = {
-    reportState: async (_id: string, body: unknown) => { states.push(body); return { applied: true }; },
-    getInputs: getInputs ?? (async () => ({ inputs: [] })),
-    postMessages: async (_id: string, messages: OutgoingMessage[]) => { posted.push(...messages); },
+    reportState: async (_id: string, body: unknown) => { states.push(body); await hooks.reportState?.(states.length); return { applied: true }; },
+    getInputs: hooks.getInputs ?? (async () => ({ inputs: [] })),
+    postMessages: async (_id: string, messages: OutgoingMessage[]) => { await hooks.postMessages?.(++postCalls); posted.push(...messages); },
     reportCrossCheckVerdict: async (_id: string, _gen: number, v: unknown) => { verdicts.push(v); },
     reportCodeCrossCheckVerdict: async (_id: string, _gen: number, v: unknown) => { verdicts.push(v); },
     getCodeSnapshotCleanup: async () => { throw new Error("unused"); },
@@ -146,11 +171,12 @@ interface Drive {
   isolated?: boolean;
   log?: Logger;
   getInputs?: () => Promise<unknown>;
+  hooks?: Hooks;
   checkpointRetryMs?: number;
 }
 async function drive(d: Drive): Promise<Driven> {
   const engine = d.engine ?? "codex";
-  const w = await wire(d.getInputs);
+  const w = await wire({ ...d.hooks, ...(d.getInputs ? { getInputs: d.getInputs } : {}) });
   const rec = recordingLogger();
   let ran = 0;
   const model = modelOf(async (ctx) => { ran++; return d.script(ctx); });
@@ -191,6 +217,29 @@ function assertRefused(d: Driven, stage: Stage, code = "provider_key_sink"): voi
   assert.equal(incomplete.length, 1);
   assert.equal(incomplete[0]!["code"], code);
   assert.equal(incomplete[0]!["reason_class"], "model_error");
+}
+/**
+ * The one fixed outcome of a refused key shape (PRD #4322 D38): the checker never ran (no model or gateway request), the one verdict is
+ * the failed one as an UNAVAILABLE checker, one warn line carries the fixed code, one fixed diagnostic frame was delivered, and none of
+ * them carries the key. `key` is the credential the claim carried, checked for leaks when it is a non-empty string.
+ */
+function assertKeyShapeRefused(d: Driven, stage: Stage, key: unknown): void {
+  assert.equal(d.ran, 0, "the checker never ran");
+  assert.deepEqual(d.verdicts, [failedBody(stage, "checker_unavailable")], "exactly one verdict, the failed one, as an unavailable checker");
+  assert.ok(d.states.some((s) => s.status === "failed"), "the run was reported failed");
+  assert.equal(d.states.some((s) => s.status === "completed"), false, "and never completed");
+  const refused = logged(d, "cross-check provider key shape refused");
+  assert.equal(refused.length, 1, "one warn line");
+  assert.equal(refused[0]!["level"], "warn");
+  assert.equal(refused[0]!["code"], "provider_key_shape");
+  assert.equal(refused[0]!["reason_class"], "checker_unavailable");
+  assert.equal(logged(d, "cross-check execution incomplete").length, 0, "it is not a model error");
+  const frames = d.posted.map((m) => m.payload as Record<string, unknown>);
+  assert.deepEqual(frames.map((p) => p["event"]), ["cross_check_diagnostic"], "the one fixed diagnostic frame, and no activity frame");
+  assert.equal(frames[0]!["code"], "provider_key_shape");
+  assert.equal(frames[0]!["reason_class"], "checker_unavailable");
+  assert.equal(frames[0]!["stage"], stage);
+  if (typeof key === "string" && key !== "") assert.equal(leaked(d, key), false, "no verdict, frame or log record carries the key");
 }
 const resultUsage = (extra: Record<string, unknown> = {}): Record<string, unknown> =>
   ({ event: "result", subtype: "cross_check", is_error: false, modelUsage: { m: { inputTokens: 1, outputTokens: 1, ...extra } } });
@@ -244,21 +293,130 @@ describe("the verdict body is a final sink: finalize runs after the production r
     });
   }
 
-  // A key whose Go encoding spells it: the api stores the decoded string and writes it back with Go's encoding/json, which
-  // writes `&` as a backslash, a u and 0026. The key holds that escape text, so the value `...&...` is not the key and its
-  // serialization is not either; only the re-encoded serialization is.
+  // A key that holds Go's escape text WITH its backslash (the api stores the decoded string and writes it back with Go's
+  // encoding/json, which writes `&` as a backslash, a u and 0026) is refused up front by the key-shape rule: the old fixture of this
+  // file, now a pin of the rule's refusal. The two fixtures after it are keys the rule accepts.
   for (const [engine, stage] of COMBOS) {
-    it(`${engine} ${stage}: a value whose Go-HTML-escaped serialization spells the key is refused (the key holds the escape text)`, async () => {
+    it(`${engine} ${stage}: a key that holds Go's escape text, with its backslash, is refused up front by the key-shape rule: no checker runs`, async () => {
       const goKey = "gw-fixture" + String.fromCharCode(92) + "u0026key-9f3a1c7e";
-      const value = "gw-fixture&key-9f3a1c7e";
       assert.equal(goKey, "gw-fixture\\u0026key-9f3a1c7e");
-      const text = verdictWith(stage, value);
-      assert.deepEqual(providerKeyForms(goKey).filter((f) => text.includes(f)), [], "control: the text carries no form of the key");
-      const d = await drive({ engine, stage, key: goKey, isolated: true, script: async () => text });
+      assert.equal(providerKeyShapeRefusal(goKey), "structural_character");
+      const d = await drive({ engine, stage, key: goKey, isolated: true, script: async () => verdictWith(stage, AMP_VALUE) });
+      assertKeyShapeRefused(d, stage, goKey);
+    });
+
+    // The Go-HTML half alone: the decoded value and JSON.stringify of it hold no form of the key; the serialization with Go's escape
+    // written out does, and starts inside the escape's tail (`u0026key-...`).
+    it(`${engine} ${stage}: a verdict value whose Go-HTML-escaped serialization spells a key that starts in the escape's tail is refused (the key holds no backslash)`, async () => {
+      assert.equal(providerKeyShapeRefusal(AMP_KEY), undefined, "control: the key-shape rule accepts the key");
+      const text = verdictWith(stage, AMP_VALUE);
+      assert.deepEqual(providerKeyForms(AMP_KEY).filter((f) => text.includes(f)), [], "control: the text carries no form of the key");
+      const d = await drive({ engine, stage, key: AMP_KEY, script: async () => text });
       assertRefused(d, stage);
-      assert.equal(JSON.stringify(d.verdicts).includes(value), false, "no verdict carries the value");
+      assert.equal(JSON.stringify(d.verdicts).includes(AMP_VALUE), false, "no verdict carries the value");
+      assert.equal(d.ran, 1);
+    });
+
+    // The raw JSON half alone: the decoded value (a line feed inside) holds no form of the key; JSON.stringify writes the line feed as
+    // a backslash and an n, and the key starts at that n. The verdict text spells the line feed as \u000a so that the text screening
+    // (which reads the text as returned) sees no form either.
+    it(`${engine} ${stage}: a verdict value whose JSON serialization spells a key that starts in a line feed's escape tail is refused`, async () => {
+      assert.equal(providerKeyShapeRefusal(LF_KEY), undefined, "control: the key-shape rule accepts the key");
+      const text = verdictWith(stage, "PLACEHOLDER").replace('"PLACEHOLDER"', '"gw\\u000akey-9f3a1c7e-xyz"');
+      assert.ok(text.includes("\\u000a"), "control: the text spells the line feed as an escape");
+      assert.deepEqual(providerKeyForms(LF_KEY).filter((f) => text.includes(f)), [], "control: the text carries no form of the key");
+      const d = await drive({ engine, stage, key: LF_KEY, script: async () => text });
+      assertRefused(d, stage);
+      assert.equal(JSON.stringify(d.verdicts).includes("key-9f3a1c7e-xyz"), false, "no verdict carries the value");
+      assert.equal(d.ran, 1);
     });
   }
+
+  // The decoded half alone (PRD #4322 D36): `<PAT>` + NUL + suffix is, once the redaction has masked the PAT, a reconstructed key split
+  // by a control character. JSON.stringify spells the NUL as a six-character escape, so neither raw half joins it.
+  for (const [engine, stage] of COMBOS) {
+    it(`${engine} ${stage}: a verdict value <PAT>, a NUL, then the suffix is a reconstructed key split by a NUL, and only the decoded half sees it`, async () => {
+      const text = verdictWith(stage, "see " + PAT + NUL + SUFFIX);
+      assert.ok(text.includes("\\u0000"), "control: the NUL is an escape in the text");
+      const d = await drive({ engine, stage, script: async () => text });
+      assertRefused(d, stage);
+      assert.equal(leaked(d, RECON_KEY), false);
+      assert.equal(d.ran, 1);
+    });
+  }
+});
+
+describe("the key-shape rule at the runner (PRD #4322 D38): a refused key is checker_unavailable before any request", () => {
+  const BS = String.fromCharCode(92);
+  const SHAPES: ReadonlyArray<readonly [string, string]> = [
+    ["a length of 15", "k".repeat(15)],
+    ["a length of 4097", "k".repeat(4097)],
+    ["a space", "gw-fixture key-9f3a1c7e"],
+    ["a quote", 'gw-fixture-key"9f3a1c7e-xy'],
+    ["a backslash", `gw-fixture-key${BS}9f3a1c7e-xy`],
+    ["a comma", "gw-fixture-key,9f3a1c7e-xy"],
+    ["a colon", "gw-fixture-key:9f3a1c7e-xy"],
+    ["an opening bracket", "gw-fixture-key[9f3a1c7e-xy"],
+    ["a closing bracket", "gw-fixture-key]9f3a1c7e-xy"],
+    ["an opening brace", "gw-fixture-key{9f3a1c7e-xy"],
+    ["a closing brace", "gw-fixture-key}9f3a1c7e-xy"],
+    ["only digits", "1234567890123456"],
+    ["only number characters, an exponent", "1.5e+10000000000"],
+    ["only number characters, a sign", "-0000000000000001"],
+  ];
+  for (const [engine, stage] of COMBOS) {
+    for (const [name, key] of SHAPES) {
+      it(`${engine} ${stage}: a key with ${name} is refused as checker_unavailable; the checker never runs, and only the fixed code and diagnostic are written`, async () => {
+        assert.notEqual(providerKeyShapeRefusal(key), undefined, "control: the rule refuses the key");
+        const d = await drive({ engine, stage, key, script: async () => cleanText(stage) });
+        assertKeyShapeRefused(d, stage, key);
+      });
+    }
+
+    // (A credential that is not a string cannot reach the runner: the decoder in client.ts has already refused such a claim.)
+    for (const [name, credential] of [["an empty credential", ""], ["a missing credential", undefined]] as const) {
+      it(`${engine} ${stage}: a binding with ${name} is refused the same way (the trigger is the binding, not the key's forms)`, async () => {
+        const binding = bindingOf(engine, KEY);
+        if (credential === undefined) delete binding["credential"]; else binding["credential"] = credential;
+        const claim = claimOf(stage, { provider: binding }, engine === "codex" ? "gpt-6-astra" : "sonnet");
+        const d = await drive({ engine, stage, claim, script: async () => cleanText(stage) });
+        assertKeyShapeRefused(d, stage, credential);
+      });
+    }
+
+    it(`${engine} ${stage}: a key the rule accepts runs the checker, with no code and no diagnostic of it (control)`, async () => {
+      const d = await drive({ engine, stage, key: KEY, script: async () => cleanText(stage) });
+      assert.equal(d.ran, 1);
+      assert.equal(logged(d, "cross-check provider key shape refused").length, 0);
+      assert.equal(d.posted.some((m) => (m.payload as Record<string, unknown>)["code"] === "provider_key_shape"), false);
+      assert.equal(stage === "plan" ? d.verdicts[0].verdict : d.verdicts[0].outcome, stage === "plan" ? "approve" : "completed");
+    });
+  }
+
+  it("a vendor claim is not subject to the rule: no binding, no refusal", async () => {
+    for (const stage of STAGES) {
+      const d = await drive({ stage, claim: vendorClaim(stage), script: async () => cleanText(stage) });
+      assert.equal(d.ran, 1, stage);
+      assert.equal(logged(d, "cross-check provider key shape refused").length, 0, stage);
+    }
+  });
+
+  it("the forms of a refused key are still registered with the logger before the first request, and evicted at the end", async () => {
+    const key = 'gw-fixture-key"9f3a1c7e-xy';
+    for (const engine of ENGINES) {
+      const events: string[] = [];
+      const held = new Map<string, number>();
+      const rec = recordingLogger();
+      const log: Logger = { ...rec.logger,
+        addSecret: (s) => { events.push("add"); held.set(s, (held.get(s) ?? 0) + 1); },
+        removeSecret: (s) => { const n = held.get(s) ?? 0; if (n <= 1) held.delete(s); else held.set(s, n - 1); } };
+      const d = await drive({ engine, stage: "plan", key, log, hooks: { reportState: async () => { events.push("report"); } }, script: async () => planText });
+      assert.equal(d.ran, 0, engine);
+      assert.equal(events[0], "add", engine + ": the first thing the runner did was to register the key's forms");
+      assert.ok(events.indexOf("add") < events.indexOf("report"), engine);
+      assert.deepEqual([...held.keys()], [], engine + ": and every registration was evicted");
+    }
+  });
 });
 
 describe("the batcher is a final sink: a frame that carries the key is dropped with no seq, and the check fails", () => {
@@ -290,6 +448,31 @@ describe("the batcher is a final sink: a frame that carries the key is dropped w
     assertRefused(d, "plan");
     assert.equal(leaked(d, RECON_KEY), false);
   });
+
+  // The two raw halves of the shared check, each alone, through the batcher: the keys are ones the key-shape rule accepts, and no
+  // decoded string of the frame holds either. Deleting either half from makeProviderSerializationCheck lets its frame through.
+  for (const [engine, stage] of COMBOS) {
+    for (const [half, key, value] of [
+      ["Go-HTML", AMP_KEY, AMP_VALUE],
+      ["raw JSON", LF_KEY, LF_VALUE],
+    ] as const) {
+      it(`${engine} ${stage}: a usage value whose ${half} serialization spells a key that starts in an escape tail is dropped with no seq (the ${half} half alone)`, async () => {
+        assert.equal(providerKeyShapeRefusal(key), undefined, "control: the key-shape rule accepts the key");
+        const d = await drive({ engine, stage, key, script: async ({ postUsage }) => {
+          await postUsage(initUsage());
+          await sleep(30);
+          await postUsage(resultUsage({ note: value }));
+          await sleep(30);
+          return cleanText(stage);
+        } });
+        assertRefused(d, stage);
+        assert.equal(d.posted.some((m) => (m.payload as Record<string, unknown>)["event"] === "result"), false, "the refused result frame was dropped");
+        assert.ok(d.posted.some((m) => (m.payload as Record<string, unknown>)["event"] === "init"), "the clean init frame was delivered");
+        const seqs = seqsOf(d);
+        assert.deepEqual(seqs, seqs.map((_, i) => i + 1), "the stream stays gapless: the refused frame took no seq");
+      });
+    }
+  }
 });
 
 describe("the checkpoint check: an offer that cannot pass the final sink is never kept", () => {
@@ -330,6 +513,37 @@ describe("the checkpoint check: an offer that cannot pass the final sink is neve
       assert.equal(d.verdicts.length, 1);
       assert.equal(stage === "plan" ? d.verdicts[0].verdict : d.verdicts[0].outcome, stage === "plan" ? "approve" : "completed");
       assert.equal(checkpoints(d).length, 1, "the clean checkpoint reached the wire");
+    });
+
+    // Offered before init is delivered and cleared by the result frame that follows at once, an offer never reaches the batcher: only the
+    // early check sees it, so what it refuses is counted there or nowhere.
+    it(`${engine} ${stage}: an over-bound offer, cleared by the result before it could be emitted, is refused when offered and counted (the early walk)`, async () => {
+      const big = { ...checkpoint("fine"), rows: Object.assign([], { length: PAYLOAD_WALK_LIMITS.maxNodes + 1 }) };
+      const d = await drive({ engine, stage, script: offered(stage, [big], true), checkpointRetryMs: 5 });
+      assertRefused(d, stage);
+      assert.deepEqual(checkpoints(d), [], "no checkpoint was emitted");
+    });
+
+    it(`${engine} ${stage}: a key split by a NUL in an offer, cleared by the result before it could be emitted, is refused when offered and counted`, async () => {
+      const d = await drive({ engine, stage, key: KEY, isolated: true, script: offered(stage, [checkpoint(KEY.slice(0, 9) + NUL + KEY.slice(9))], true), checkpointRetryMs: 5 });
+      assertRefused(d, stage);
+      assert.equal(leaked(d, KEY), false);
+      assert.deepEqual(checkpoints(d), []);
+    });
+
+    // The early check reads the envelope the batcher would send, not the offer as it came: a lone surrogate is replaced before anything is
+    // sent, so a key that begins in the escape JSON.stringify writes for one (a backslash, a u, d800) is not on the wire, and an offer that
+    // would only look like one unsanitized must not fail the check.
+    it(`${engine} ${stage}: an offer whose lone surrogate sanitation replaces holds no key: the early check is made on the sanitized envelope, and the checkpoint is emitted`, async () => {
+      const key = ["ud800", "abcdefgh", "ijklmnop"].join("");
+      const offer = checkpoint(String.fromCharCode(0xd800) + "abcdefghijklmnop");
+      assert.equal(providerKeyShapeRefusal(key), undefined, "control: the key-shape rule accepts the key");
+      assert.ok(JSON.stringify(offer).includes(key), "control: the offer as it came spells the key in its JSON");
+      const d = await drive({ engine, stage, key, isolated: true, script: offered(stage, [offer]) });
+      assert.equal(d.verdicts.length, 1, "the check was not failed");
+      assert.equal(stage === "plan" ? d.verdicts[0].verdict : d.verdicts[0].outcome, stage === "plan" ? "approve" : "completed");
+      assert.equal(checkpoints(d).length, 1, "the checkpoint reached the wire, sanitized");
+      assert.equal(JSON.stringify(checkpoints(d)).includes(key), false);
     });
   }
 
@@ -455,6 +669,58 @@ describe("the claim's logger is a final sink: a record that carries the key is w
     assertFailedOnly(d!, "plan");
   });
 
+  for (const [engine, stage] of COMBOS) {
+    // P1: the counter clause of finalize. The end-of-run check has passed and the verdict is clean; a steering poll error that carries
+    // <PAT><suffix> arrives during the state probe that precedes the verdict, so only the counter read inside finalize can fail it.
+    it(`${engine} ${stage}: a steering error <PAT><suffix> that arrives during the verdict's state probe fails a check whose verdict is clean`, async () => {
+      const log = realLogger();
+      let armed = false;
+      let d: Driven | undefined;
+      const out = await captured(async () => {
+        d = await drive({ engine, stage, log, script: async () => cleanText(stage),
+          getInputs: async () => { if (armed) throw new Error("poll failed: " + PAT + SUFFIX); return { inputs: [] }; },
+          hooks: { reportState: async (nth) => { if (nth === 2) { armed = true; await sleep(60); } } } });
+      });
+      assert.equal(out.includes(RECON_KEY), false, "the written output carries no key");
+      assert.ok(out.includes(LOG_WITHHELD), "the steering record was withheld");
+      assert.equal(d!.states.filter((s) => s.status === "running").length, 2, "the probe was made: the record was withheld after the end-of-run check");
+      assertFailedOnly(d!, stage);
+    });
+
+    // P3: the batcher writes through the claim's logger.
+    it(`${engine} ${stage}: the batcher's own log line is the claim logger's: a failed post whose error text is <PAT><suffix> is withheld and counted`, async () => {
+      const log = realLogger();
+      let d: Driven | undefined;
+      const out = await captured(async () => {
+        d = await drive({ engine, stage, log, hooks: { postMessages: async (nth) => { if (nth === 1) throw new Error("post failed: " + PAT + SUFFIX); } },
+          script: async ({ postUsage }) => { await postUsage(initUsage()); await sleep(40); return cleanText(stage); } });
+      });
+      assert.equal(out.includes(RECON_KEY), false, "the written output carries no key");
+      assert.ok(out.includes(LOG_WITHHELD));
+      assert.ok(out.includes('"code":"provider_key_sink"'), "the failure is logged, with its own code");
+      assertFailedOnly(d!, stage);
+    });
+
+    it(`${engine} ${stage}: the batcher-close error line is the claim logger's: a close that rejects with <PAT><suffix> is withheld and counted`, async () => {
+      const log = realLogger();
+      const original = MessageBatcher.prototype.close;
+      const closing = mock.method(MessageBatcher.prototype, "close", async function (this: MessageBatcher, ...args: Parameters<MessageBatcher["close"]>) {
+        await original.apply(this, args);
+        throw new Error("close failed: " + PAT + SUFFIX);
+      });
+      let d: Driven | undefined;
+      let out: string;
+      try {
+        out = await captured(async () => { d = await drive({ engine, stage, log, script: async () => cleanText(stage) }); });
+      } finally { closing.mock.restore(); }
+      assert.ok(closing.mock.callCount() >= 1, "the batcher was closed through the rejecting close");
+      assert.equal(out.includes(RECON_KEY), false, "the written output carries no key");
+      assert.ok(out.includes(LOG_WITHHELD));
+      assert.ok(out.includes('"code":"provider_key_sink"'), "the failure is logged, with its own code");
+      assertFailedOnly(d!, stage);
+    });
+  }
+
   describe("a logger with no `guarded` of its own is still guarded, by its fields", () => {
     it("a key in a field, a name, or a child's fields is withheld and counted; a clean record and a plain frozen object pass", async () => {
       const rec = recordingLogger();
@@ -476,6 +742,41 @@ describe("the claim's logger is a final sink: a record that carries the key is w
       for (const refused of ["value", "name", "child", "instance", "error object"]) assert.equal(written.includes(refused), false, refused + " was not written");
       assert.equal(written.filter((m) => m === LOG_WITHHELD).length, 5, "each refused record was replaced by the fixed one");
       assert.equal(JSON.stringify(rec.lines).includes(KEY), false, "no recorded line carries the key, the child's base fields included");
+    });
+
+    // W: the fields are read ONCE, into a snapshot, and the snapshot is what is checked and what is written. A getter that answers the
+    // check with a clean value and the write with the key (or the other way round) is the attack; which read of the getter the check
+    // makes, and which the write, is the logger's business, so the probe sweeps the number of reads before the answer changes.
+    it("a getter that changes its answer between reads never gets the key written: top level, nested and a child's, in both directions", async () => {
+      const rec = recordingLogger();
+      const log: Logger = { ...rec.logger };
+      const answers = (first: string, then: string, reads: number): (() => string) => { let n = 0; return () => (n++ < reads ? first : then); };
+      const probes: string[] = [];
+      const d = await drive({ stage: "plan", key: KEY, log, script: async ({ log: claimLog }) => {
+        for (const [direction, first, then] of [["clean-then-key", "clean", KEY], ["key-then-clean", KEY, "clean"]] as const) {
+          for (let reads = 0; reads <= 7; reads++) {
+            const next = answers(first, then, reads);
+            claimLog!.warn(`top ${direction} ${reads}`, { get v() { return next(); } });
+            const nextNested = answers(first, then, reads);
+            claimLog!.warn(`nested ${direction} ${reads}`, { outer: { get v() { return nextNested(); } } });
+            const nextChild = answers(first, then, reads);
+            claimLog!.child({ get at() { return nextChild(); } }).warn(`child ${direction} ${reads}`);
+            probes.push(`top ${direction} ${reads}`, `nested ${direction} ${reads}`, `child ${direction} ${reads}`);
+          }
+        }
+        return planText;
+      } });
+      assert.equal(JSON.stringify(rec.lines).includes(KEY), false, "no recorded line carries the key, however the getter answers");
+      const lines = rec.lines as Array<Record<string, unknown>>;
+      const written = new Set(lines.map((l) => l["msg"]));
+      const withheld = probes.filter((p) => !written.has(p));
+      assert.equal(lines.filter((l) => l["msg"] === LOG_WITHHELD).length, withheld.length, "each probe was written whole or replaced by exactly one fixed record");
+      assert.ok(withheld.length > 0, "and a getter that answers with the key is withheld, not written");
+      const probed = (line: Record<string, unknown>): unknown => line["v"] ?? (line["outer"] as Record<string, unknown> | undefined)?.["v"] ?? line["at"];
+      for (const p of probes.filter((q) => written.has(q))) {
+        assert.equal(probed(lines.find((l) => l["msg"] === p)!), "clean", `${p} was written as the clean value it was checked as`);
+      }
+      assertFailedOnly(d, "plan");
     });
   });
 });
@@ -517,10 +818,12 @@ describe("the sinks refuse on their own, with the production redaction taken out
     });
   }
 
-  // Keys with a character JSON escapes (a quote, a backslash), one the key forms spell differently (a slash) or Go's encoder escapes (&).
-  for (const [engine, stage] of COMBOS) for (const [name, ch] of [["slash", "/"], ["quote", "\""], ["backslash", "\\"], ["ampersand", "&"]] as const) {
+  // Keys one the key forms spell differently (a slash) or Go's encoder escapes (&): the key-shape rule accepts both, so the frame is
+  // the batcher's to refuse, in every spelling it could be sent.
+  for (const [engine, stage] of COMBOS) for (const [name, ch] of [["slash", "/"], ["ampersand", "&"]] as const) {
     it(`${engine} ${stage}: a key containing a ${name} in a usage frame is refused, in every spelling it could be sent`, async () => {
       const key = `gw-fixture-key${ch}9f3a1c7e-xy`;
+      assert.equal(providerKeyShapeRefusal(key), undefined, "control: the key-shape rule accepts the key");
       const d = await drive({ engine, stage, key, isolated: true, script: async ({ postUsage }) => {
         await postUsage(initUsage());
         await sleep(30);
@@ -531,6 +834,22 @@ describe("the sinks refuse on their own, with the production redaction taken out
       assertRefused(d, stage);
       assert.equal(leaked(d, key), false);
       assert.equal(JSON.stringify(d.posted).includes(key.replace("&", "\\u0026")), false, "nor as the api would write it");
+    });
+  }
+
+  // A quote or a backslash in the key: spelled in the serialization by an escape, so the old fixtures of this file asserted the
+  // batcher's refusal of the frame. The key-shape rule now refuses such a key before the checker runs (the batcher alone is covered in
+  // batcher-provider-guard.test.ts, driven directly, as unit coverage).
+  for (const [engine, stage] of COMBOS) for (const [name, ch] of [["quote", "\""], ["backslash", "\\"]] as const) {
+    it(`${engine} ${stage}: a key containing a ${name} is refused up front by the key-shape rule, so no usage frame is ever produced`, async () => {
+      const key = `gw-fixture-key${ch}9f3a1c7e-xy`;
+      assert.equal(providerKeyShapeRefusal(key), "structural_character");
+      const d = await drive({ engine, stage, key, isolated: true, script: async ({ postUsage }) => {
+        await postUsage(initUsage());
+        await postUsage(resultUsage({ note: "x " + key + " y" }));
+        return cleanText(stage);
+      } });
+      assertKeyShapeRefused(d, stage, key);
     });
   }
 });

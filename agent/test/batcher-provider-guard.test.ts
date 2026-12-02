@@ -17,6 +17,7 @@ import { crossCheckDiagnostic, crossCheckExecutionError } from "../src/cross-che
 import type { EmittedMessage } from "../src/executor.js";
 import { Outbox } from "../src/outbox.js";
 import type { OutgoingMessage } from "../src/protocol.js";
+import { providerKeyShapeRefusal } from "../src/provider-verdict-guard.js";
 import { REDACTION_WITHHELD, makeRedactor, makeTextRedactor, providerKeyForms } from "../src/redact.js";
 import { mapSdkMessage } from "../src/sdk-messages.js";
 import { sleep } from "../src/util.js";
@@ -286,9 +287,12 @@ describe("the guarded batcher refuses a message that carries a key form", () => 
 });
 
 describe("the serialization is checked too, not only the decoded strings", () => {
-  // JSON.stringify(S) can spell a key K that no decoded string of the message holds: K holds a backslash escape that S's
-  // serialization writes (an escaped quote, a newline, a control character, a backslash), or K spans a member name and its value.
-  // client.ts sends and the outbox writes that serialization, so it is what must not spell the key.
+  // UNIT COVERAGE of the batcher's own check, which this file drives directly. JSON.stringify(S) can spell a key K that no decoded
+  // string of the message holds: K holds a backslash escape that S's serialization writes (an escaped quote, a newline, a control
+  // character, a backslash), or K spans a member name and its value. The envelope is checked as it is built here, one string token at
+  // a time, under a placeholder seq. A key like those of the first loops below (a quote, a backslash, a member-name-and-value span)
+  // never reaches a batcher in production: the runner refuses it before any request (providerKeyShapeRefusal), which each loop asserts
+  // about its own key. The keys the rule accepts and that only an escape tail can spell are in the describe after these.
   const BS = "\\";
   const MASKED_TAIL = `"-suffix-0123`;
 
@@ -333,7 +337,8 @@ describe("the serialization is checked too, not only the decoded strings", () =>
   ];
   for (const shape of shapes) {
     for (const [where, build] of placements) {
-      it(`${shape.name} in ${where}: unguarded the frame's serialization spells the key; guarded it is refused with no seq`, async () => {
+      it(`${shape.name} in ${where}: unguarded the frame's serialization spells the key; guarded it is refused with no seq (unit coverage; the runner refuses the key first)`, async () => {
+        assert.notEqual(providerKeyShapeRefusal(shape.key), undefined, "the key-shape rule refuses this key before any frame exists");
         assert.equal(shape.stored.includes(shape.key), false, "control: the decoded string is not the key");
         const msg = build(shape.stored);
         assert.ok((await wireOf(msg)).includes(shape.key), "control: the serialization of the delivered frame spells the key");
@@ -342,8 +347,33 @@ describe("the serialization is checked too, not only the decoded strings", () =>
     }
   }
 
-  it("a key that spans a member name and its value: neither decoded string holds it", async () => {
+  // Keys the key-shape rule ACCEPTS, spelled by one string token only through the escape the serializer wrote: no decoded string holds
+  // the key, and the key holds no backslash. `key` is "<tail><rest>" and `stored` is "xy<character><rest>" (the prefix holds no tail letter,
+  // which the decoded check's invisible-character matching would otherwise join to the rest).
+  describe("a key the rule accepts that begins in an escape tail of JSON.stringify", () => {
+    const REST = "klmnopqrstuvwxyz";
+    const tails: Array<[string, string, string]> = [
+      ["a line feed", "n", String.fromCharCode(10)], ["a tab", "t", String.fromCharCode(9)], ["a carriage return", "r", String.fromCharCode(13)],
+      ["a backspace", "b", String.fromCharCode(8)], ["a form feed", "f", String.fromCharCode(12)], ["an escape character", "u001b", String.fromCharCode(27)],
+    ];
+    for (const [what, tail, character] of tails) {
+      for (const [where, build] of placements.slice(0, 3)) {
+        it(`${what} in ${where}: no decoded string holds the key, the serialization does, and it is refused with no seq`, async () => {
+          const key = tail + REST;
+          const stored = "xy" + character + REST;
+          assert.equal(providerKeyShapeRefusal(key), undefined, "control: the key-shape rule accepts the key");
+          assert.equal(makeTextRedactor(providerKeyForms(key))(stored), stored, "control: no decoded string holds the key");
+          const msg = build(stored);
+          assert.ok((await wireOf(msg)).includes(key), "control: the serialization of the delivered frame spells the key");
+          await assertRefused(msg, key, [], [key, stored]);
+        });
+      }
+    }
+  });
+
+  it("a key that spans a member name and its value: neither decoded string holds it (unit coverage; the key-shape rule refuses the key first)", async () => {
     const key = 'abcdefghij":"klmnopqrst';
+    assert.notEqual(providerKeyShapeRefusal(key), undefined, "the key-shape rule refuses this key before any frame exists");
     assert.equal(["abcdefghij", "klmnopqrst"].some((s) => s.includes(key)), false, "control: neither token holds the key");
     const msg: EmittedMessage = { kind: "status", agent: "worker", payload: { abcdefghij: "klmnopqrst" } };
     assert.ok((await wireOf(msg)).includes(key), "control: the serialization of the delivered frame spells the key");
@@ -352,10 +382,12 @@ describe("the serialization is checked too, not only the decoded strings", () =>
 
   describe("a key the production redaction assembles with a JSON escape in it: <PAT>\", masked, is the mask and a backslash-quote", () => {
     // `<PAT>"-suffix-0123` is masked to `***REDACTED***"-suffix-0123`, whose serialization is the key `***REDACTED***\"-suffix-0123`.
+    // Unit coverage: the key holds a backslash and a quote, so the runner refuses it before any frame exists.
     const reconKey = MASK + BS + MASKED_TAIL;
     const secrets = [PAT, ...providerKeyForms(reconKey)];
     for (const [where, build] of placements.slice(0, 4)) {
       it(`${where}: unguarded the serialization spells the key; guarded it is refused with no seq`, async () => {
+        assert.equal(providerKeyShapeRefusal(reconKey), "structural_character", "the key-shape rule refuses this key before any frame exists");
         const msg = build(PAT + MASKED_TAIL);
         assert.equal((MASK + MASKED_TAIL).includes(reconKey), false, "control: the decoded, masked string is not the key");
         assert.ok((await wireOf(msg, secrets)).includes(reconKey), "control: production redaction and serialization spell the key");
@@ -374,9 +406,24 @@ describe("the serialization is checked too, not only the decoded strings", () =>
     ];
     for (const [char, escape, what] of escapes) {
       for (const [where, build] of placements.slice(0, 3)) {
-        it(`${what} in ${where}: the serialization the worker sends does not spell the key, the api's does, and it is refused`, async () => {
+        // Unit coverage: this key holds the escape's backslash, so the runner refuses it before any frame exists.
+        it(`${what} in ${where}: the serialization the worker sends does not spell the key, a Go encoder's does, and it is refused (unit coverage; the runner refuses the key first)`, async () => {
           const key = `abcdefgh${BS}${escape}ijklmnop`;
           const stored = `abcdefgh${char}ijklmnop`;
+          assert.equal(providerKeyShapeRefusal(key), "structural_character", "the key-shape rule refuses this key before any frame exists");
+          const msg = build(stored);
+          const wire = await wireOf(msg);
+          assert.equal(providerKeyForms(key).some((form) => wire.includes(form)), false, "control: no registered form of the key is in what the worker sends");
+          await assertRefused(msg, key, [], [key, stored]);
+        });
+
+        // The same escape, as a key the rule ACCEPTS: it holds no backslash and begins in the escape's tail (`u003c...`), so only the
+        // Go-HTML half of the check can see it.
+        it(`${what} in ${where}: a key that begins in the escape's tail (no backslash) is accepted by the rule and refused by the Go-HTML half`, async () => {
+          const key = `${escape}ijklmnopqrstuvwx`;
+          const stored = `abcdefgh${char}ijklmnopqrstuvwx`;
+          assert.equal(providerKeyShapeRefusal(key), undefined, "control: the key-shape rule accepts the key");
+          assert.equal(makeTextRedactor(providerKeyForms(key))(stored), stored, "control: no decoded string holds the key");
           const msg = build(stored);
           const wire = await wireOf(msg);
           assert.equal(providerKeyForms(key).some((form) => wire.includes(form)), false, "control: no registered form of the key is in what the worker sends");
@@ -407,7 +454,8 @@ describe("the serialization is checked too, not only the decoded strings", () =>
     const forms = providerKeyForms(spanKey);
     const escapedForms = forms.map((f) => JSON.stringify(f).slice(1, -1));
 
-    it("the over-budget serialization is refused as the within-budget one is; an unguarded batcher delivers both", async () => {
+    it("the over-budget serialization is refused as the within-budget one is; an unguarded batcher delivers both (unit coverage of the budget: the runner refuses this key first)", async () => {
+      assert.notEqual(providerKeyShapeRefusal(spanKey), undefined, "the key-shape rule refuses this key before any frame exists");
       const bare = { [NAME]: "b" };
       const padded = { [NAME]: "b", ...padding };
       const redactRaw = makeTextRedactor([...forms, ...escapedForms]);
@@ -424,6 +472,25 @@ describe("the serialization is checked too, not only the decoded strings", () =>
         assert.equal(r.refusals.count, 1);
         assert.equal(r.batcher.currentSeq(), 0);
       }
+    });
+
+    it("a key the rule accepts is refused the same way when the serialization passes the budget, though each decoded string stays inside it", async () => {
+      const key = "a".repeat(2500);
+      assert.equal(providerKeyShapeRefusal(key), undefined, "control: the key-shape rule accepts the key");
+      const keyForms = providerKeyForms(key);
+      const payload = Object.fromEntries(Array.from({ length: 16 }, (_, i) => ["pad" + i, "a".repeat(2000)]));
+      const decoded = makeTextRedactor(keyForms);
+      for (const value of Object.values(payload)) assert.equal(decoded(value), value, "control: each decoded string alone is inside the budget and holds no key");
+      const redactRaw = makeTextRedactor([...keyForms, ...keyForms.map((f) => JSON.stringify(f).slice(1, -1))]);
+      assert.equal(redactRaw(JSON.stringify(payload)), REDACTION_WITHHELD, "control: the whole serialization passes the work budget");
+      const msg: EmittedMessage = { kind: "status", agent: "worker", payload };
+      await wireOf(msg);
+      const r = rig({ forms: keyForms });
+      r.batcher.emit(msg);
+      await r.batcher.close();
+      assert.equal(r.sent.length, 0, "nothing was delivered");
+      assert.equal(r.refusals.count, 1);
+      assert.equal(r.batcher.currentSeq(), 0);
     });
   });
 });

@@ -12,8 +12,12 @@ const DIAGNOSTICS = Object.freeze({
   provider_key_sink: "Cross-check incomplete: provider key found in checker output at delivery.",
   provider_frame_bound: "Cross-check incomplete: checker event frame exceeded its size or nesting bound.",
   provider_stdout_refused: "Cross-check incomplete: checker output stream was refused.",
+  // PRD #4322 D38: the provider key's shape, refused before any request (providerKeyShapeRefusal). The text names the rule, never the key or the clause the key broke.
+  provider_key_shape: "Cross-check incomplete: the provider key cannot be screened safely. Use a key of 16 to 4096 visible ASCII characters with no quote, backslash, comma, colon, bracket or brace, and not only digits and number punctuation.",
 });
 type DiagnosticCode = keyof typeof DIAGNOSTICS;
+/** The codes whose check never reached a model: the checker is unavailable, not failed. Every other code is a model error. */
+const CHECKER_UNAVAILABLE: ReadonlySet<DiagnosticCode> = new Set<DiagnosticCode>(["provider_key_shape"]);
 const trusted = new WeakMap<object, DiagnosticCode>();
 
 /** Only worker-created errors carry a diagnostic; copying properties or prototypes cannot brand one. */
@@ -31,6 +35,7 @@ export function crossCheckExecutionError(code: DiagnosticCode): Error {
     provider_key_sink: "cross-check output carries the provider key at delivery",
     provider_frame_bound: "cross-check event frame exceeds its bound",
     provider_stdout_refused: "cross-check output stream refused",
+    provider_key_shape: "cross-check provider key shape refused",
   };
   const error = new Error(messages[code]);
   trusted.set(error, code);
@@ -41,8 +46,9 @@ export function crossCheckExecutionError(code: DiagnosticCode): Error {
 export function crossCheckDiagnostic(error: unknown, stage: "plan" | "code", harness: "claude" | "codex") {
   const code = ((typeof error === "object" && error !== null) || typeof error === "function")
     ? trusted.get(error) ?? "unknown_execution_error" : "unknown_execution_error";
+  const reasonClass: "model_error" | "checker_unavailable" = CHECKER_UNAVAILABLE.has(code) ? "checker_unavailable" : "model_error";
   return Object.freeze({
-    event: "cross_check_diagnostic" as const, stage, harness, reason_class: "model_error" as const,
+    event: "cross_check_diagnostic" as const, stage, harness, reason_class: reasonClass,
     code, text: DIAGNOSTICS[code],
   });
 }

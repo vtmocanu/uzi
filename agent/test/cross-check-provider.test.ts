@@ -418,6 +418,35 @@ describe("CrossCheckRunner on a provider-bound Codex claim", () => {
     } finally { await h.cleanup(); }
   });
 
+  it("a key the key-shape rule refuses is checker_unavailable through the real Codex checker, and nothing is launched: no login RPC, no gateway request", async () => {
+    const claim = claimOf("plan", { provider: binding(MAP, { credential: 'gw-fixture-key"9f3a1c7e' }) }, ASTRA);
+    const h = await harness();
+    const r = rig(claim);
+    try {
+      await runnerOf(h, nullLogger(), r.checker).execute(claim);
+      assert.equal(r.specs.length, 0, "nothing launched");
+      assert.equal(r.requests.length, 0, "no RPC reached a provider root");
+      assert.deepEqual(h.verdicts, [{ verdict: "failed", reason_class: "checker_unavailable", summary: "The cross-check did not complete.", items: [] }]);
+    } finally { await h.cleanup(); }
+  });
+
+  it("a key the key-shape rule refuses is checker_unavailable through the real Claude checker, and no query is made", async () => {
+    for (const stage of ["plan", "code"] as const) {
+      const h = await harness();
+      let queries = 0;
+      const claim = claimOf(stage, { provider: claudeBinding({ credential: "1234567890123456" }) }, "sonnet");
+      try {
+        await new CrossCheckRunner(h.client, h.git, nullLogger(), { homeRoot: h.root, pollMs: 1, batchMs: 5, modelTimeoutMs: 2000,
+          claudeQueryFn: (() => { queries++; return (async function* () {})(); }) as never,
+          model: { run: async () => { assert.fail("wrong family"); } } }).execute(claim);
+        assert.equal(queries, 0, stage + ": no SDK query was made");
+        assert.deepEqual(h.verdicts, [stage === "plan"
+          ? { verdict: "failed", reason_class: "checker_unavailable", summary: "The cross-check did not complete.", items: [] }
+          : { outcome: "failed", reason_class: "checker_unavailable", findings: [] }]);
+      } finally { await h.cleanup(); }
+    }
+  });
+
   // The two canaries use the REAL logger: a stub logger's addSecret is a no-op, so only the real
   // registry can show whether a log record leaks.
   it("canary (startup): the key is registered before the first await, so a failed start cannot log it", async () => {

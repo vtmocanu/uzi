@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { scanJsonText } from "../src/bounded-json.js";
 import { createLogger, type Logger } from "../src/log.js";
-import { makeProviderKeyCheck } from "../src/provider-verdict-guard.js";
+import { goHtmlEscaped, makeProviderKeyCheck, makeProviderRawCheck, providerKeyShapeRefusal } from "../src/provider-verdict-guard.js";
 import { REDACTION_WITHHELD, makeTextRedactor, providerKeyForms } from "../src/redact.js";
 
 /** Capture everything the logger writes to stdout+stderr while `fn` runs, so a
@@ -336,6 +336,36 @@ describe("a guarded logger (PRD #4322 D33)", () => {
       const { log, refusals } = guardedLogger();
       withheldRecord(capture(() => log.info("x", { [split]: 1 })));
       assert.equal(refusals.count, 1);
+    });
+
+    it("GO-HTML only: a key that begins in the escape Go writes for `<` is spelled by the line a json-file driver stores, not by the line written", () => {
+      // The key holds no backslash (the key-shape rule accepts it); a record field holds the character the escape stands for.
+      const letters = ["abcdefgh", "ijklmnop"].join("");
+      const key = "u003c" + letters;
+      const forms = providerKeyForms(key);
+      const record = { v: "<" + letters };
+      const line = JSON.stringify(record);
+      const redactRaw = makeProviderRawCheck(forms);
+      assert.equal(providerKeyShapeRefusal(key), undefined, "control: the key-shape rule accepts the key");
+      assert.equal(redactRaw(line), false, "control: the line as written holds no key");
+      const tokens: string[] = [];
+      assert.equal(scanJsonText(line, { maxDepth: 8, maxNodes: 64, visit: (s) => { tokens.push(s); } }), "ok");
+      assert.equal(tokens.some(makeProviderKeyCheck(forms)), false, "control: and neither does a decoded string");
+      assert.equal(redactRaw(goHtmlEscaped(line)), true, "control: the line with Go's escapes written out does");
+      const { log, refusals } = guardedLogger(forms);
+      const out = capture(() => log.info("x", record));
+      withheldRecord(out);
+      assert.equal(out.includes(letters), false, "nothing of the record is written");
+      assert.equal(refusals.count, 1);
+      // Control: the same record on an unguarded logger is written, as the characters.
+      assert.ok(capture(() => createLogger("info").info("x", record)).includes("<" + letters));
+    });
+
+    it("a record that holds the HTML-unsafe characters and no key is written whole", () => {
+      const { log, refusals } = guardedLogger(providerKeyForms("u003c" + "abcdefghijklmnop"));
+      const out = capture(() => log.info("x", { v: "a < b && c > d " + String.fromCharCode(0x2028) + String.fromCharCode(0x2029) }));
+      assert.equal(only(out)["msg"], "x");
+      assert.equal(refusals.count, 0);
     });
 
     it("a raw check that passes the redaction work budget withholds the record, on a key the decoded check cannot see", () => {
