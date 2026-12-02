@@ -1128,6 +1128,34 @@ func TestDecisionRetryHonoursABackoffRecordedSinceItsSelection(t *testing.T) {
 	}
 }
 
+// A quiet window that opens after handleFlush's check (during the claim, render or channel wait)
+// stops the summary before it is marked sending: the attempt is given back and the rows wait,
+// unconsumed and failure-free.
+func TestFlushSummaryReleasesUnsentWhenAWindowOpensBeforeSending(t *testing.T) {
+	e := newQuietSched(t, false)
+	e.notif("schedule_error", "")
+	e.afterWindow()
+	nextWindow := time.Date(2026, 12, 2, 21, 0, 0, 0, time.UTC) // 23:00 in Bucharest, inside 22:00-08:00
+	e.fs.hooks["ListSlackOwnedItems"] = func() { e.setNow(nextWindow) }
+	e.tick()
+	if n := len(e.summaries()); n != 0 {
+		t.Fatalf("%d summaries posted inside the new window", n)
+	}
+	if e.fs.callCount("MarkSlackSendStarted") != 0 {
+		t.Fatal("the send was marked started inside the new window")
+	}
+	e.fs.mu.Lock()
+	defer e.fs.mu.Unlock()
+	if len(e.fs.sends) != 1 || e.fs.sends[0].state != "failed_definite" || e.fs.sends[0].attempts != 0 {
+		t.Fatalf("sends = %+v, want one failed_definite claim with its attempt given back", e.fs.sends)
+	}
+	for _, it := range e.fs.items {
+		if it.consumed || it.claim != uuid.Nil || it.attempts != 0 || !it.lastFailed.IsZero() {
+			t.Fatalf("row %s must wait unconsumed, unowned and failure-free: %+v", it.key, it)
+		}
+	}
+}
+
 // The bound repair runs inline on the drain, so it is time-bounded: a row lock held elsewhere must not
 // stall every other owner's events until shutdown.
 func TestBoundRepairIsTimeBounded(t *testing.T) {

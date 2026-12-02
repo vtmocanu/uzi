@@ -1433,7 +1433,7 @@ func (q *Queries) RecoverSlackSends(ctx context.Context, arg RecoverSlackSendsPa
 const releaseSlackSendUnsent = `-- name: ReleaseSlackSendUnsent :one
 WITH f AS (
     UPDATE slack_scheduled_sends s SET state = 'failed_definite', attempts = GREATEST(s.attempts - 1, 0)
-    WHERE s.id = $1::uuid AND s.owner_instance = $2::uuid AND s.state = 'sending'
+    WHERE s.id = $1::uuid AND s.owner_instance = $2::uuid AND s.state IN ('claimed', 'sending')
     RETURNING s.id
 ), rel AS (
     UPDATE slack_deferred_items d SET summary_claim_id = NULL
@@ -1454,10 +1454,11 @@ type ReleaseSlackSendUnsentRow struct {
 	Released int32 `json:"released"`
 }
 
-// sending -> failed_definite for a send the in-poster pacer REFUSED before any Slack request: the
-// attempt is given back (attempts - 1, floor 0) and the owned rows are released with no failure
-// stamped, so a budget refusal never burns an attempt. Fenced on the claim id, boot id and the
-// sending state. Returns fenced (0 or 1) and released counts.
+// claimed|sending -> failed_definite for a send that made no Slack request: the in-poster pacer
+// REFUSED it (sending), or a quiet window opened while it waited for the channel (still claimed).
+// The attempt is given back (attempts - 1, floor 0) and the owned rows are released with no failure
+// stamped, so neither burns an attempt. Fenced on the claim id, boot id and those two states.
+// Returns fenced (0 or 1) and released counts.
 func (q *Queries) ReleaseSlackSendUnsent(ctx context.Context, arg ReleaseSlackSendUnsentParams) (ReleaseSlackSendUnsentRow, error) {
 	row := q.db.QueryRow(ctx, releaseSlackSendUnsent, arg.ID, arg.Boot)
 	var i ReleaseSlackSendUnsentRow

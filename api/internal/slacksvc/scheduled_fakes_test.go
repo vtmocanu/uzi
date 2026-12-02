@@ -696,6 +696,9 @@ func (f *fakeSched) ReleaseSlackSendUnsent(ctx context.Context, a store.ReleaseS
 	defer f.mu.Unlock()
 	s := f.fenced(a.ID, a.Boot, "sending")
 	if s == nil {
+		s = f.fenced(a.ID, a.Boot, "claimed")
+	}
+	if s == nil {
 		return store.ReleaseSlackSendUnsentRow{}, nil
 	}
 	s.state = "failed_definite"

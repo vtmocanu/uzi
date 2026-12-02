@@ -418,6 +418,16 @@ func (n *Notifier) flushSummary(ctx context.Context, ev schedEvent, channel, sla
 			}
 		}
 	}
+	// handleFlush checked the window before the claim; a newer one may have opened (or the owner
+	// changed their hours) during the claim, the render and the wait. Re-read and give the attempt back
+	// unsent: the rows wait for that window to end.
+	if in, _ := n.viewFor(ctx, ev.owner)().quiet.inWindow(n.now()); in {
+		s.finish(ctx, "released unsent (quiet window opened)", func(c context.Context) (int32, error) {
+			r, e := qs.ReleaseSlackSendUnsent(c, store.ReleaseSlackSendUnsentParams{ID: id, Boot: s.boot})
+			return r.Fenced, e
+		})
+		return
+	}
 	started, err := qs.MarkSlackSendStarted(ctx, store.MarkSlackSendStartedParams{
 		ID: id, Boot: s.boot, ListedDecisions: sum.listed, OverflowReported: sum.overflow,
 	})

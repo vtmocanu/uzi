@@ -1689,9 +1689,13 @@ func TestSlackQuietFinishLiveDB(t *testing.T) {
 					boot = wrongBoot
 				} else {
 					// The right boot, but the send is in the other state.
-					if f.from == "claimed" {
+					switch {
+					case f.name == "release unsent":
+						// It takes a claimed or a sending send: any other state is the wrong one.
+						fx.exec(t, `UPDATE slack_scheduled_sends SET state = 'failed_definite' WHERE id = $1`, s.claim)
+					case f.from == "claimed":
 						fx.start(t, s.claim, s.decision[:], 5)
-					} else {
+					default:
 						fx.exec(t, `UPDATE slack_scheduled_sends SET state = 'claimed', send_started_at = NULL WHERE id = $1`, s.claim)
 					}
 				}
@@ -1808,6 +1812,22 @@ func TestSlackQuietFinishLiveDB(t *testing.T) {
 		for _, id := range s.owned {
 			if fx.owner(t, id).Valid || quietScalar[bool](t, fx, `SELECT attempts <> 0 OR last_failed_at IS NOT NULL FROM slack_deferred_items WHERE id = $1`, id) {
 				t.Errorf("row %s released with a stamp or still owned", id)
+			}
+		}
+	})
+
+	t.Run("ReleaseSlackSendUnsent gives a claimed send's attempt back", func(t *testing.T) {
+		s := build(t)
+		r, err := q.ReleaseSlackSendUnsent(fx.ctx, store.ReleaseSlackSendUnsentParams{ID: s.claim, Boot: fx.boot})
+		if err != nil || r.Fenced != 1 || r.Released != 3 {
+			t.Fatalf("release: %+v %v", r, err)
+		}
+		if state, attempts := fx.sendState(t, s.claim); state != "failed_definite" || attempts != 0 {
+			t.Fatalf("send = %s/%d, want failed_definite/0", state, attempts)
+		}
+		for _, id := range s.owned {
+			if fx.owner(t, id).Valid || quietScalar[bool](t, fx, `SELECT consumed_at IS NOT NULL OR attempts <> 0 OR last_failed_at IS NOT NULL FROM slack_deferred_items WHERE id = $1`, id) {
+				t.Errorf("row %s must be released unconsumed and failure-free", id)
 			}
 		}
 	})
