@@ -49,6 +49,7 @@ FROM run_fresh_resumes t
 JOIN runs r ON r.id = t.run_id AND r.user_id = t.user_id
 WHERE t.user_id = @user_id AND t.state = 'pending' AND t.admission_deadline > now()
   AND r.status = 'recovery_wait'
+  AND r.kind <> 'eval_holdout'
   AND (r.worker_id IS NULL OR r.worker_id <> @worker_id::uuid)
   AND (r.released_worker_id IS NULL OR r.released_worker_id <> @worker_id::uuid)
   AND NOT EXISTS (SELECT 1 FROM recovery_custody_holds h
@@ -165,6 +166,7 @@ WITH cur AS MATERIALIZED (
     -- transfer writer uses), and read the saved tuple from the post-lock row version.
     SELECT r.* FROM runs r
     WHERE r.id = @run_id AND r.status = 'recovery_wait'
+      AND r.kind <> 'eval_holdout'
     FOR UPDATE
 ), saved AS (
     UPDATE run_fresh_resumes t SET
@@ -402,7 +404,7 @@ SELECT EXISTS (SELECT 1 FROM run_fresh_resumes t
 
 -- name: FreshResumeRunBaseEligible :one
 -- fn_fresh_resume_run_base (00535) over one owner run. No row: not the owner's run.
-SELECT fn_fresh_resume_run_base(r, @global_timeout_seconds::int)::boolean AS eligible
+SELECT (r.kind <> 'eval_holdout' AND fn_fresh_resume_run_base(r, @global_timeout_seconds::int))::boolean AS eligible
 FROM runs r WHERE r.id = @id AND r.user_id = @user_id;
 
 -- name: ListFreshResumeCaptureEvidence :many

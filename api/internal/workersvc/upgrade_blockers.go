@@ -89,6 +89,9 @@ func blockerTime(t pgtype.Timestamptz) string {
 }
 
 func blockerAction(r store.ListWorkerUpgradeBlockersRow) string {
+	if r.Kind.String == runkind.EvalHoldout {
+		return "holdout assignment must clear"
+	}
 	switch r.Status.String {
 	case "awaiting_approval":
 		return "owner approves or reviews the plan"

@@ -1212,6 +1212,15 @@ workers:
     # images); takes effect at the next worker startup.
     retireScratchReclaim: true
     deletionCanaryWorkerId: ""
+  # A pinned workerImage installs the dedicated holdout profile. The API
+  # setting controls admission. Keep the profile installed and pinned while
+  # custody drains, with the instance switch off.
+  holdouts:
+    namespace: uzi-holdout-workers
+    evidenceNamespace: uzi-holdout-evidence
+    workerImage: ""
+    forgeCIDRs: []
+
   docker:
     podEpochReclaim:
       # The pass runs by default and keeping trees needs no declaration: unset keeps every
