@@ -1062,3 +1062,89 @@ func TestSlackPosterLookupUserTZ(t *testing.T) {
 		t.Fatal("expected the token error")
 	}
 }
+
+// pausingWaiterCtx is a waiter's context that parks inside its first join (until release) and
+// reports its second join, so a test can let another caller start a flight in between.
+type pausingWaiterCtx struct {
+	context.Context
+	joined, release, joinedAgain chan struct{}
+	calls                        int
+}
+
+func (c *pausingWaiterCtx) Done() <-chan struct{} {
+	c.calls++
+	switch c.calls {
+	case 1:
+		close(c.joined)
+		<-c.release
+	case 2:
+		close(c.joinedAgain)
+	}
+	return c.Context.Done()
+}
+
+// interimReadTZStore parks the read of the caller whose context is interim, so a waiter can join
+// that caller's flight before it decides anything.
+type interimReadTZStore struct {
+	*tzFakeStore
+	interim       context.Context
+	read, release chan struct{}
+}
+
+func (s *interimReadTZStore) GetSlackNotifyContext(ctx context.Context, id uuid.UUID) (store.GetSlackNotifyContextRow, error) {
+	if ctx == s.interim {
+		close(s.read)
+		<-s.release
+	}
+	return s.tzFakeStore.GetSlackNotifyContext(ctx, id)
+}
+
+// After a leader's deadline, a fresh unforced caller can lead the next flight before the original
+// waiter does. That caller skips the lookup on the deadline stamp; the waiter must not take its nil
+// as an answer while the stamp it may look past is still the one on record.
+func TestRefreshUserTZDeadlineWaiterDoesNotTakeAnInterveningCooldownSkip(t *testing.T) {
+	interim, cancelInterim := context.WithCancel(context.Background())
+	defer cancelInterim()
+	st := &interimReadTZStore{newTZUser(), interim, make(chan struct{}), make(chan struct{})}
+	p := &tzLooker{}
+	lookup := make(chan struct{})
+	p.fn = func(ctx context.Context, _ string) (string, error) {
+		if p.lookups.Load() == 1 {
+			close(lookup)
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		return "Europe/Bucharest", nil
+	}
+	n := &Notifier{store: st, poster: p}
+	user := uuid.New()
+	leaderCtx, expire := context.WithCancel(context.Background())
+	defer expire()
+	leader, waiter, newcomer := make(chan error, 1), make(chan error, 1), make(chan error, 1)
+	go func() { leader <- n.RefreshUserTZ(deadlineCtx{leaderCtx}, user, false) }()
+	awaitTZ(t, lookup, "leader lookup")
+	wctx := &pausingWaiterCtx{Context: context.Background(), joined: make(chan struct{}), release: make(chan struct{}), joinedAgain: make(chan struct{})}
+	releaseWaiter, releaseRead := sync.OnceFunc(func() { close(wctx.release) }), sync.OnceFunc(func() { close(st.release) })
+	t.Cleanup(releaseWaiter)
+	t.Cleanup(releaseRead)
+	go func() { waiter <- n.RefreshUserTZ(wctx, user, false) }()
+	awaitTZ(t, wctx.joined, "waiter to join deadline leader")
+	expire()
+	if err := awaitTZ(t, leader, "leader deadline"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	go func() { newcomer <- n.RefreshUserTZ(interim, user, false) }()
+	awaitTZ(t, st.read, "intervening flight to begin its read")
+	releaseWaiter()
+	awaitTZ(t, wctx.joinedAgain, "waiter to join intervening flight")
+	releaseRead()
+	if err := awaitTZ(t, newcomer, "intervening flight"); err != nil {
+		t.Fatal(err)
+	}
+	if err := awaitTZ(t, waiter, "original waiter"); err != nil {
+		t.Fatal(err)
+	}
+	if p.lookups.Load() != 2 || st.tz.String != "Europe/Bucharest" {
+		t.Fatalf("waiter did not refresh after the deadline: lookups=%d zone=%q", p.lookups.Load(), st.tz.String)
+	}
+}

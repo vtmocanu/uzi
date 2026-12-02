@@ -301,7 +301,7 @@ func (n *Notifier) RefreshUserTZ(ctx context.Context, userID uuid.UUID, force bo
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-		if n.flightServes(ctx, f, userID, force) {
+		if n.flightServes(ctx, f, userID, force, skip) {
 			return f.err
 		}
 		if err := ctx.Err(); err != nil {
@@ -330,8 +330,10 @@ func (n *Notifier) leadTZFlight(ctx context.Context, key tzFlightKey, f *tzFligh
 // when the leader's own context ended it (that is the leader's verdict, not Slack's), when the
 // waiter forces a fetch the leader did not, or when the link the leader read differs from the
 // current one: the leader's answer was fetched for, and fenced on, a link that is gone. A link
-// that cannot be read now is not known to match.
-func (n *Notifier) flightServes(ctx context.Context, f *tzFlight, userID uuid.UUID, force bool) bool {
+// that cannot be read now is not known to match. Nor does it when the waiter may look past a
+// deadline stamp (skip) that is still the one on record after a successful flight: that flight
+// skipped its lookup on that very stamp, so its nil is no answer (a newer stamp is one).
+func (n *Notifier) flightServes(ctx context.Context, f *tzFlight, userID uuid.UUID, force bool, skip pgtype.Timestamptz) bool {
 	if f.ctxEnded || (force && !f.force) {
 		return false
 	}
@@ -346,7 +348,10 @@ func (n *Notifier) flightServes(ctx context.Context, f *tzFlight, userID uuid.UU
 	if errors.Is(err, pgx.ErrNoRows) {
 		row, err = store.GetSlackNotifyContextRow{}, nil
 	}
-	return err == nil && f.link.same(tzLinkOf(row))
+	if err != nil || !f.link.same(tzLinkOf(row)) {
+		return false
+	}
+	return f.err != nil || !skip.Valid || !row.SlackTzFetchedAt.Valid || !row.SlackTzFetchedAt.Time.Equal(skip.Time)
 }
 
 func (n *Notifier) refreshUserTZ(ctx context.Context, userID uuid.UUID, force bool, skip pgtype.Timestamptz, f *tzFlight) error {
