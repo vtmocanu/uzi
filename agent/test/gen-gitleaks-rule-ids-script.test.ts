@@ -9,10 +9,12 @@ import { GITLEAKS_DEFAULT_RULE_IDS, GITLEAKS_MODULE_SUM, GITLEAKS_RULE_IDS_VERSI
 
 // issue #4918: scripts/gen-gitleaks-rule-ids.sh falls back to the baked gitleaks binary only when the module
 // download is UNAVAILABLE, including a checksum database Go could not reach. A verification failure is terminal:
-// a hash mismatch or a missing checksum-database entry, or any failure of Go's verification step that is not a
-// transport-level unavailability (so an unrecognised one fails closed). Hermetic: the real script is copied into a
-// scratch tree, `go` is a stand-in on PATH, and the "baked binary" is a file holding the vendored ids in the config
-// shape the script reads. Nothing touches the network, the module cache or the real agent/src.
+// a hash mismatch or a missing checksum-database entry, or a failure of Go's verification step whose text names no
+// recognised transport shape (so an unrecognised one fails closed). The classification is a text match; the
+// script's header records the limit that server-supplied detail inside Go's errors can steer it, and that the fall
+// back output is pinned regardless. Hermetic: the real script is copied into a scratch tree, `go` is a stand-in on
+// PATH, and the "baked binary" is a file holding the vendored ids in the config shape the script reads. Nothing
+// touches the network, the module cache or the real agent/src.
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const realScript = path.resolve(here, "../../scripts/gen-gitleaks-rule-ids.sh");
@@ -25,6 +27,8 @@ const SUMDB = `${V}: verifying module: ${V}: Get "https://sum.golang.org/lookup/
 /** Unavailability: each falls back. One row per transport shape the script accepts, so each shape is pinned. */
 const FALLBACKS: Record<string, string> = {
   "proxy unreachable": `${V}: Get "https://proxy.golang.org/x": dial tcp: lookup proxy.golang.org: no such host`,
+  // No transport shape and no verification step: falls back only because it never names `verifying `.
+  "module proxy disabled": `${V}: module lookup disabled by GOPROXY=off`,
   "checksum database unreachable": `${SUMDB}: dial tcp: lookup sum.golang.org: no such host`,
   "checksum database read timeout": `${SUMDB}: read tcp 10.0.0.1:40000->10.0.0.2:443: i/o timeout`,
   "checksum database TLS handshake timeout": `${SUMDB}: net/http: TLS handshake timeout`,
@@ -38,8 +42,9 @@ const TERMINALS: Record<string, string> = {
   // Go's verification step failed for a reason that is not a transport-level unavailability.
   "checksum database lookup refused": `${V}: verifying module: ${V}: reading https://sum.golang.org/lookup/x: 410 Gone`,
   "forged checksum database record": `${V}: verifying module: ${V}: cannot authenticate record data in server response`,
-  "unsigned checksum database tree": `${V}: verifying module: ${V}: reading tree note: note has no verifiable signatures`,
-  "local ziphash mismatch": `verifying ${V}: unexpected ziphash: "h1:AAAA"`,
+  "unsigned checksum database tree": `${V}: verifying module: ${V}: reading tree note: note has no verifiable signatures\\nnote:\\ngo.sum database tree\\n42\\nAAAA=`,
+  "local ziphash mismatch": `verifying ${V}: unexpected ziphash: "AAAA"`,
+  "unrecognised checksum database failure": `${V}: verifying module: ${V}: Get "https://sum.golang.org/lookup/x": read: connection reset by peer`,
   // A mismatch marker is terminal even beside a transport-shaped detail: one row per marker, so each is pinned.
   "checksum mismatch beside a transport error": `verifying ${V}: checksum mismatch (after dial tcp: lookup proxy.golang.org: no such host)`,
   "SECURITY ERROR beside a transport error": `${V}: SECURITY ERROR (after dial tcp: lookup proxy.golang.org: no such host)`,
