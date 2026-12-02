@@ -330,11 +330,11 @@ jobs:
 
   # The live-DB gate (required check `test-api-store-it`). The *LiveDB tests
   # self-skip unless UZI_TEST_DATABASE_URL is set, so `go test` above prints a green
-  # `ok` while every one of them is skipped. The serial eight-package LiveDB sweep, with
+  # `ok` while every one of them is skipped. The serial thirteen-package LiveDB sweep, with
   # its ran/skipped guards, runs exactly ONCE per CI run, split across two producers by
   # e2e/run-store-it.sh's UZI_STORE_IT_GROUP (#4232): test-livedb-workersvc sweeps
-  # workersvc alone, and test-codex-refresh-lostreply-e2e sweeps the other seven packages
-  # and then runs the combined proofs on that same database (ADR-1766 amendment). This
+  # workersvc then handler (#4142 moved handler here to balance the jobs), and
+  # test-codex-refresh-lostreply-e2e sweeps the other eleven packages and then runs the combined proofs on that same database (ADR-1766 amendment). This
   # job runs nothing: it turns both executions' results into this required context. It
   # fails unless EACH producer's result is exactly `success`, so a failed, cancelled,
   # timed-out or (when this job runs) skipped producer reddens it. Like `test-agent`, it
@@ -360,16 +360,16 @@ jobs:
         run: |
           rc=0
           if [ "$WORKERSVC_RESULT" != success ]; then
-            echo "test-livedb-workersvc (LiveDB sweep, workersvc) result: ${WORKERSVC_RESULT:-<missing>}"
+            echo "test-livedb-workersvc (LiveDB sweep, workersvc + handler) result: ${WORKERSVC_RESULT:-<missing>}"
             rc=1
           fi
           if [ "$REST_RESULT" != success ]; then
-            echo "test-codex-refresh-lostreply-e2e (LiveDB sweep of the other seven packages + combined proofs) result: ${REST_RESULT:-<missing>}"
+            echo "test-codex-refresh-lostreply-e2e (LiveDB sweep of the other eleven packages + combined proofs) result: ${REST_RESULT:-<missing>}"
             rc=1
           fi
           exit "$rc"
 
-  # LiveDB producer 1 of 2 (#4232): workersvc, the longest package, alone on its own
+  # LiveDB producer 1 of 2 (#4232, #4142): workersvc then handler on their own
   # throwaway Postgres (`task test:livedb-workersvc`, UZI_STORE_IT_GROUP=workersvc). Go
   # only; the combined proofs and the bridge stay in the other producer. Same pinned
   # Postgres, pull fallback and component-skip condition as that job.
@@ -380,9 +380,10 @@ jobs:
       (github.event_name != 'pull_request' || needs.changes.result != 'success' ||
       needs.changes.outputs.skip_components != '1')
     runs-on: ubuntu-latest
-    # workersvc alone measured 936s of the 2026-11 combined sweep (run 43367001027) plus
-    # about 4m of setup; its own package deadline in run-store-it.sh is 45m.
-    timeout-minutes: 60
+    # workersvc measured 26-41m per run; handler (moved here by #4142) measured 12-21.5m
+    # per run, so this job's projected max is about 58.5m. 75m is job-level headroom for the
+    # pilot; the per-package caps in run-store-it.sh (workersvc 45m, handler 30m) are unchanged.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
@@ -415,10 +416,10 @@ jobs:
   # LiveDB producer 2 of 2 (for itself and for test-api-store-it): the canonical recipe
   # `task test:codex-refresh-lostreply-e2e` = checkpoint-chain bridge, then
   # e2e/run-store-it.sh with UZI_CODEX_REFRESH_LOSTREPLY_E2E=1 and UZI_STORE_IT_GROUP=rest:
-  # the serial LiveDB sweep of every package except workersvc (-race -p 1, per-package
-  # timeouts, aggregate and per-package no-skip guards), then the four combined proofs on
+  # the serial LiveDB sweep of every package except the workersvc group, workersvc and handler (-race -p 1, per-package
+  # timeouts, aggregate and per-package no-skip guards), then the five combined proofs on
   # that same throwaway database (ADR-1766 "Required combined acceptance proof" and its
-  # #4232 amendment; test-livedb-workersvc sweeps workersvc). Run on every PR/main push
+  # #4232 amendment; test-livedb-workersvc sweeps workersvc and handler, #4142). Run on every PR/main push
   # except audited component-independent PRs; ubuntu-latest supplies Docker for the
   # throwaway database, which uses the pinned Postgres digest.
   test-codex-refresh-lostreply-e2e:

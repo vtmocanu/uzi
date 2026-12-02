@@ -526,7 +526,7 @@ assert.call(jobs.values.flat_map { |j| j.fetch('steps', []).map { |s| s['run'].t
 aggregator = jobs.fetch('test-api-store-it')
 assert.call(Array(aggregator['needs']).sort, %w[changes test-codex-refresh-lostreply-e2e test-livedb-workersvc], 'store-it context waits for both producers')
 assert.call(producer.fetch('timeout-minutes'), 90, 'rest producer headroom')
-assert.call(workersvc_producer.fetch('timeout-minutes'), 60, 'workersvc producer headroom')
+assert.call(workersvc_producer.fetch('timeout-minutes'), 75, 'workersvc producer headroom')
 agg_run = aggregator.fetch('steps').first.fetch('run')
 assert.call(aggregator.fetch('steps').first.fetch('env'), {'WORKERSVC_RESULT' => "${{ needs['test-livedb-workersvc'].result }}", 'REST_RESULT' => "${{ needs['test-codex-refresh-lostreply-e2e'].result }}"}, 'aggregator reads both producer results')
 results = ['success', 'failure', 'cancelled', 'skipped', '']

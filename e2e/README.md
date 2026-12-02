@@ -243,8 +243,8 @@ is `./e2e/run-e2e.sh` **and** `./e2e/run-store-it.sh`.
 The script has since grown past that one query: it sweeps **every `*LiveDB` test in
 the thirteen packages that carry one**, `store`, `handler`, `forgesvc`, `evalsvc`, `schedsvc`,
 `workersvc`, `recovery`, `poller`, `hostedsvc`, `issuetrackersvc`, `runlifecycle`, `weeklywarn` and `analyticsprecompute`, serially (`-p 1`, one shared database). CI splits that one sweep across two jobs with
-`UZI_STORE_IT_GROUP`: `test-livedb-workersvc` (`workersvc`) and
-`test-codex-refresh-lostreply-e2e` (`rest`, every other package, then the combined
+`UZI_STORE_IT_GROUP`: `test-livedb-workersvc` (`workersvc`, then `handler`, #4142) and
+`test-codex-refresh-lostreply-e2e` (`rest`, every package outside the workersvc group, then the combined
 proofs). `test-api-store-it` is a thin context that requires both to have succeeded.
 Unset, the script sweeps every package; any other value, empty included, refuses. A
 `*LiveDB` test in a package the script's list does not name runs nowhere and still

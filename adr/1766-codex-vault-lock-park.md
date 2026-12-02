@@ -525,7 +525,7 @@ Note (2026-11-04): CI runs the dedicated target once, in `test-codex-refresh-los
 
 Amendment (2026-11-13, issue #4232): CI splits that sweep across two jobs, each on its own
 throwaway database, through `e2e/run-store-it.sh`'s `UZI_STORE_IT_GROUP`. `test-livedb-workersvc`
-sweeps `workersvc` alone; `test-codex-refresh-lostreply-e2e` sweeps the other seven packages, in
+sweeps `workersvc` alone (issue #4142 later moved `handler` into that job, after workersvc); `test-codex-refresh-lostreply-e2e` sweeps the other packages, in
 their existing order, then runs the combined proofs on that database. `test-api-store-it`
 requires both to succeed. The combined proofs now follow a partial sweep, and the `workersvc`
 sweep runs concurrently on its own database, so the former global sweep-then-proof order
@@ -536,7 +536,7 @@ per-test schema, and `TestPrerequisiteClosureReleaseE2E` and
 `newPrerequisiteClosureEnv`. The no-skip guards and every package's coverage per CI run are
 unchanged. The script refuses an opt-in proof with the `workersvc` group, and refuses any
 other group value, the empty string included. Without the variable the local target still
-runs the full eight-package sweep before the proofs.
+runs the full thirteen-package sweep (every `ALL_PKGS` entry, `workersvc` and `handler` included) before the proofs.
 
 The dedicated target, including LiveDB, remains required acceptance before merge. If Docker is
 actually unavailable, record blocked/not run rather than passed and leave acceptance required

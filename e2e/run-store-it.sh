@@ -15,7 +15,7 @@
 # real goose migrations, seeds fixtures, and runs every *LiveDB test in the thirteen
 # packages that carry one (store, handler, forgesvc, evalsvc, schedsvc, workersvc, recovery, poller,
 # hostedsvc, issuetrackersvc, runlifecycle, weeklywarn, analyticsprecompute -- the ALL_PKGS list below). ci.yml splits that list across two jobs with UZI_STORE_IT_GROUP:
-# `task test:livedb-workersvc` and `task test:codex-refresh-lostreply-e2e` (group rest);
+# `task test:livedb-workersvc` (group workersvc: workersvc then handler) and `task test:codex-refresh-lostreply-e2e` (group rest);
 # `test-api-store-it` requires both.
 # Isolated: unique container + published loopback port, torn down on exit; never
 # touches the user's own stacks or DBs.
@@ -45,10 +45,12 @@ PGWAIT="${UZI_STORE_IT_PG_WAIT_SECS:-120}"
 say() { printf '\n\033[1m==> %s\033[0m\n' "$1"; }
 
 # ALL_PKGS is the ONE list of packages carrying *LiveDB tests (see the sweep comment
-# below). UZI_STORE_IT_GROUP splits it for CI's two LiveDB jobs (#4232):
+# below). UZI_STORE_IT_GROUP splits it for CI's two LiveDB jobs (#4232, #4142):
 #   unset      every package (the local default; unchanged behavior)
-#   workersvc  ./internal/workersvc/... alone (the longest package)
-#   rest       every other package, in list order; the opt-in combined proofs below
+#   workersvc  WORKERSVC_GROUP below, in that order: ./internal/workersvc/... then
+#              ./internal/handler/... (handler moved here from rest by #4142 to
+#              balance the two jobs)
+#   rest       every ALL_PKGS entry not in the workersvc group, in list order; the opt-in combined proofs below
 #              follow this group's sweep on the same database (ADR-1766 amendment)
 # Any other value, the empty string included, refuses before Docker starts: a typo
 # must not quietly run nothing or everything. The opt-in proofs are refused with
@@ -68,33 +70,76 @@ ALL_PKGS=(
   ./internal/weeklywarn/...
   ./internal/analyticsprecompute/...
 )
+# The workersvc group's members, in run order (workersvc first keeps its established
+# fresh-database starting state). Each must match exactly one ALL_PKGS entry.
+WORKERSVC_GROUP=(
+  ./internal/workersvc/...
+  ./internal/handler/...
+)
+# A duplicate entry would sweep a package twice (and the aggregate guard would count it twice).
+for ((i = 0; i < ${#ALL_PKGS[@]}; i++)); do
+  for ((j = i + 1; j < ${#ALL_PKGS[@]}; j++)); do
+    if [ "${ALL_PKGS[i]}" = "${ALL_PKGS[j]}" ]; then
+      echo "run-store-it: ALL_PKGS lists ${ALL_PKGS[i]} more than once" >&2
+      exit 2
+    fi
+  done
+done
 if [ -z "${UZI_STORE_IT_GROUP+set}" ]; then
   PKGS=("${ALL_PKGS[@]}")
 else
   case "$UZI_STORE_IT_GROUP" in
-    workersvc)
-      # Derived from ALL_PKGS, never a second copy: exactly one entry must match.
-      PKGS=()
-      for p in "${ALL_PKGS[@]}"; do
-        [ "$p" != ./internal/workersvc/... ] || PKGS+=("$p")
-      done
-      if [ "${#PKGS[@]}" -ne 1 ]; then
-        echo "run-store-it: UZI_STORE_IT_GROUP=workersvc matched ${#PKGS[@]} ALL_PKGS entries (want exactly 1)" >&2
+    workersvc | rest)
+      # Both groups derive from ALL_PKGS and the one named member list above, never a
+      # second copy of the package strings. Each member must match exactly one entry, and
+      # the rest group (the complement) must be nonempty; any failure refuses before
+      # Docker starts.
+      # The group is pinned to exactly these two members in this order, so shortening or
+      # reordering it refuses instead of silently moving a package into the rest group.
+      if [ "${#WORKERSVC_GROUP[@]}" -ne 2 ] ||
+        [ "${WORKERSVC_GROUP[0]}" != ./internal/workersvc/... ] ||
+        [ "${WORKERSVC_GROUP[1]}" != ./internal/handler/... ]; then
+        echo "run-store-it: UZI_STORE_IT_GROUP=$UZI_STORE_IT_GROUP: WORKERSVC_GROUP must be exactly ./internal/workersvc/... then ./internal/handler/... (got: ${WORKERSVC_GROUP[*]})" >&2
         exit 2
       fi
-      for opt in UZI_TASK_CHECKPOINT_RECOVERY_E2E UZI_CODEX_REFRESH_LOSTREPLY_E2E \
-        UZI_HEARTBEAT_PROTOCOL_REFRESH_E2E UZI_CI_ARTIFACTS_E2E UZI_STALE_WORKER_CANCEL_E2E; do
-        if [ -n "${!opt:-}" ]; then
-          echo "run-store-it: $opt is not allowed with UZI_STORE_IT_GROUP=workersvc (combined proofs follow the rest group or the full sweep)" >&2
+      WS_PKGS=()
+      REST_PKGS=()
+      for m in "${WORKERSVC_GROUP[@]}"; do
+        n=0
+        for p in "${ALL_PKGS[@]}"; do
+          [ "$p" != "$m" ] || n=$((n + 1))
+        done
+        if [ "$n" -ne 1 ]; then
+          echo "run-store-it: UZI_STORE_IT_GROUP=$UZI_STORE_IT_GROUP: workersvc group member $m matched $n ALL_PKGS entries (want exactly 1)" >&2
           exit 2
         fi
+        WS_PKGS+=("$m")
       done
-      ;;
-    rest)
-      PKGS=()
       for p in "${ALL_PKGS[@]}"; do
-        [ "$p" = ./internal/workersvc/... ] || PKGS+=("$p")
+        in_ws=0
+        for m in "${WORKERSVC_GROUP[@]}"; do
+          [ "$p" != "$m" ] || in_ws=1
+        done
+        [ "$in_ws" -eq 1 ] || REST_PKGS+=("$p")
       done
+      # With unique ALL_PKGS and each member matching once, the groups partition the list;
+      # the one remaining way to break that is an empty rest group.
+      if [ "${#REST_PKGS[@]}" -eq 0 ]; then
+        echo "run-store-it: the rest group is empty (ALL_PKGS holds only the workersvc group members)" >&2
+        exit 2
+      fi
+      if [ "$UZI_STORE_IT_GROUP" = workersvc ]; then
+        PKGS=("${WS_PKGS[@]}")
+        for opt in UZI_TASK_CHECKPOINT_RECOVERY_E2E UZI_CODEX_REFRESH_LOSTREPLY_E2E \
+          UZI_HEARTBEAT_PROTOCOL_REFRESH_E2E UZI_CI_ARTIFACTS_E2E UZI_STALE_WORKER_CANCEL_E2E; do
+          if [ -n "${!opt:-}" ]; then
+            echo "run-store-it: $opt is not allowed with UZI_STORE_IT_GROUP=workersvc (combined proofs follow the rest group or the full sweep)" >&2
+            exit 2
+          fi
+        done
+      else
+        PKGS=("${REST_PKGS[@]}")
+      fi
       ;;
     *)
       echo "run-store-it: invalid UZI_STORE_IT_GROUP='$UZI_STORE_IT_GROUP' (want workersvc or rest; unset it to run every package)" >&2

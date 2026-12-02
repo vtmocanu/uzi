@@ -497,8 +497,8 @@ for scenario in group-unset group-workersvc group-rest group-rest-proof group-em
   : > "$case_dir/expected"
   case "$scenario" in
     group-unset) want=(store:45m handler:30m forgesvc:10m evalsvc:10m schedsvc:10m workersvc:45m recovery:10m poller:10m hostedsvc:10m issuetrackersvc:10m runlifecycle:10m weeklywarn:10m analyticsprecompute:10m) ;;
-    group-workersvc) want=(workersvc:45m) ;;
-    group-rest|group-rest-proof) want=(store:45m handler:30m forgesvc:10m evalsvc:10m schedsvc:10m recovery:10m poller:10m hostedsvc:10m issuetrackersvc:10m runlifecycle:10m weeklywarn:10m analyticsprecompute:10m) ;;
+    group-workersvc) want=(workersvc:45m handler:30m) ;;
+    group-rest|group-rest-proof) want=(store:45m forgesvc:10m evalsvc:10m schedsvc:10m recovery:10m poller:10m hostedsvc:10m issuetrackersvc:10m runlifecycle:10m weeklywarn:10m analyticsprecompute:10m) ;;
   esac
   for entry in "${want[@]}"; do group_line "$dsn" "${entry%%:*}" "${entry#*:}" >> "$case_dir/expected"; done
   if [ "$scenario" = group-rest-proof ]; then
@@ -511,22 +511,73 @@ for scenario in group-unset group-workersvc group-rest group-rest-proof group-em
     grep -qF "LiveDB: ${#want[@]} passed, 0 skipped" "$case_dir/output"
 done
 
-# The workersvc group is derived from ALL_PKGS, not a second list: a copy of the script
-# whose ALL_PKGS lost (or duplicated) the entry must refuse the group before Docker.
-for scenario in group-workersvc-missing group-workersvc-duplicate; do
+# The workersvc group (workersvc then handler) is derived from ALL_PKGS, not a second
+# list: a copy of the script whose ALL_PKGS lost (or duplicated) a member must refuse
+# BOTH groups before Docker, so the groups can never leave a gap or an overlap.
+for scenario in group-workersvc-missing group-workersvc-duplicate group-handler-missing group-handler-duplicate group-rest-handler-missing; do
   case_dir="$TMP/$scenario"
   mkdir -p "$case_dir/copy/e2e"
-  awk -v mode="$scenario" '
-    $0 == "  ./internal/workersvc/..." { n++; if (mode == "group-workersvc-missing") next; print; print; next }
+  member="  ./internal/workersvc/..."
+  case "$scenario" in group-handler-* | group-rest-handler-*) member="  ./internal/handler/..." ;; esac
+  group=workersvc
+  [ "$scenario" != group-rest-handler-missing ] || group=rest
+  awk -v mode="$scenario" -v member="$member" '
+    $0 == "ALL_PKGS=(" { in_all = 1 }
+    $0 == ")" { in_all = 0 }
+    in_all && $0 == member { n++; if (mode ~ /missing/) next; print; print; next }
     { print }
     END { if (n != 1) exit 1 }' "$SCRIPT" > "$case_dir/copy/e2e/run-store-it.sh"
   rc=0
-  env UZI_STORE_IT_GROUP=workersvc PATH="$READYBIN:$PATH" CASE_DIR="$case_dir" SCENARIO="$scenario" \
+  env UZI_STORE_IT_GROUP="$group" PATH="$READYBIN:$PATH" CASE_DIR="$case_dir" SCENARIO="$scenario" \
     TMPDIR="$case_dir" UZI_STORE_IT_PG_WAIT_SECS=1 bash "$case_dir/copy/e2e/run-store-it.sh" > "$case_dir/output" 2>&1 || rc=$?
-  assert_case "workersvc group without exactly one ALL_PKGS entry exits 2" test "$rc" -eq 2
-  assert_case "workersvc group names the ALL_PKGS mismatch" grep -qF 'ALL_PKGS entries (want exactly 1)' "$case_dir/output"
-  assert_case "workersvc ALL_PKGS mismatch starts no database" \
+  assert_case "group member without exactly one ALL_PKGS entry exits 2" test "$rc" -eq 2
+  case "$scenario" in
+    *-duplicate) msg='more than once' ;;
+    *) msg='ALL_PKGS entries (want exactly 1)' ;;
+  esac
+  assert_case "group names the ALL_PKGS mismatch" grep -qF "$msg" "$case_dir/output"
+  assert_case "ALL_PKGS mismatch starts no database" \
     bash -c '! grep -qs "^run " "$1"' _ "$case_dir/docker.log"
+done
+
+# Pinned group and list shape: a duplicate ALL_PKGS entry (any group, unset included), a
+# WORKERSVC_GROUP shortened or reordered, and an empty rest group all refuse with exit 2
+# before any docker or go call, each with its own message.
+for scenario in dup-entry-rest dup-entry-unset group-short group-reordered rest-empty; do
+  case_dir="$TMP/$scenario"
+  mkdir -p "$case_dir/copy/e2e"
+  group=rest
+  case "$scenario" in
+    dup-entry-rest)
+      awk '$0 == "ALL_PKGS=(" { a = 1 } $0 == ")" { a = 0 } a && $0 == "  ./internal/store/..." { print } { print }' "$SCRIPT" ;;
+    dup-entry-unset)
+      awk '$0 == "ALL_PKGS=(" { a = 1 } $0 == ")" { a = 0 } a && $0 == "  ./internal/store/..." { print } { print }' "$SCRIPT" ;;
+    group-short)
+      awk '$0 == "WORKERSVC_GROUP=(" { g = 1 } $0 == ")" { g = 0 } g && $0 == "  ./internal/handler/..." { next } { print }' "$SCRIPT" ;;
+    group-reordered)
+      awk '$0 == "WORKERSVC_GROUP=(" { g = 1; print; print "  ./internal/handler/..."; print "  ./internal/workersvc/..."; next } g && /^  \.\// { next } $0 == ")" { g = 0 } { print }' "$SCRIPT" ;;
+    rest-empty)
+      awk '$0 == "ALL_PKGS=(" { a = 1; print; print "  ./internal/workersvc/..."; print "  ./internal/handler/..."; next } a && /^  \.\// { next } $0 == ")" { a = 0 } { print }' "$SCRIPT" ;;
+  esac > "$case_dir/copy/e2e/run-store-it.sh"
+  msg='' ; unset_group=0
+  case "$scenario" in
+    dup-entry-*) msg='ALL_PKGS lists ./internal/store/... more than once' ;;
+    group-*) msg='WORKERSVC_GROUP must be exactly ./internal/workersvc/... then ./internal/handler/...' ;;
+    rest-empty) msg='the rest group is empty' ;;
+  esac
+  [ "$scenario" != dup-entry-unset ] || unset_group=1
+  rc=0
+  if [ "$unset_group" -eq 1 ]; then
+    env -u UZI_STORE_IT_GROUP PATH="$READYBIN:$PATH" CASE_DIR="$case_dir" SCENARIO="$scenario" \
+      TMPDIR="$case_dir" UZI_STORE_IT_PG_WAIT_SECS=1 bash "$case_dir/copy/e2e/run-store-it.sh" > "$case_dir/output" 2>&1 || rc=$?
+  else
+    env UZI_STORE_IT_GROUP="$group" PATH="$READYBIN:$PATH" CASE_DIR="$case_dir" SCENARIO="$scenario" \
+      TMPDIR="$case_dir" UZI_STORE_IT_PG_WAIT_SECS=1 bash "$case_dir/copy/e2e/run-store-it.sh" > "$case_dir/output" 2>&1 || rc=$?
+  fi
+  assert_case "$scenario exits 2" test "$rc" -eq 2
+  assert_case "$scenario names its validation failure" grep -qF "$msg" "$case_dir/output"
+  assert_case "$scenario starts no database" bash -c '! grep -qs "^run " "$1"' _ "$case_dir/docker.log"
+  assert_case "$scenario runs no Go" test ! -e "$case_dir/go.log"
 done
 
 if [ "$fails" -eq 0 ]; then
