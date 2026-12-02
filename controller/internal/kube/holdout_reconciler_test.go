@@ -23,6 +23,23 @@ import (
 	"github.com/vtmocanu/uzi/controller/internal/apiclient"
 )
 
+func TestTrialHoldoutPodUsesTrialProtocol(t *testing.T) {
+	r := HoldoutReconciler{workerImage: "fixture-worker"}
+	base := apiclient.HoldoutProvision{AttemptID: "attempt", RunID: "run", WorkerID: "worker", ImageDigest: "fixture-image"}
+	legacy := r.podSpec(base)
+	if want := []string{"attempt", "run", "worker", "fixture-image"}; !slices.Equal(legacy.WorkerArgs, want) {
+		t.Fatalf("base arguments = %v, want %v", legacy.WorkerArgs, want)
+	}
+	trial := base
+	trial.Trial = true
+	if got := r.podSpec(trial).WorkerArgs; !slices.Equal(got, append(legacy.WorkerArgs, apiclient.HoldoutTrialProfile)) {
+		t.Fatalf("trial arguments = %v", got)
+	}
+	if sameHoldoutReservation(base, trial) {
+		t.Fatal("changing the holdout mode must invalidate the reservation")
+	}
+}
+
 type holdoutReconcileAPI struct {
 	t            *testing.T
 	p            apiclient.HoldoutProvision

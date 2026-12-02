@@ -20,7 +20,7 @@ type HoldoutControllerWork struct {
 // Discovery confers no authority to create resources. Placement admission
 // rechecks policy and parent custody under the lifecycle locks.
 func (s *Service) ListHoldoutControllerWork(ctx context.Context, profile string, after uuid.UUID) ([]HoldoutControllerWork, error) {
-	if profile != HoldoutPlacementProfile {
+	if !validHoldoutControllerProfile(profile) {
 		return nil, ErrHoldoutUnavailable
 	}
 	tx, err := s.db.Begin(ctx)
@@ -42,13 +42,16 @@ func (s *Service) ListHoldoutControllerWork(ctx context.Context, profile string,
 		LEFT JOIN eval_holdouts h ON h.eval_id=a.eval_id AND h.version=a.version
 		LEFT JOIN eval_holdout_images i ON i.digest=h.image_digest
 		WHERE a.id > $2 AND a.teardown_confirmed_at IS NULL
+		  AND (a.trial_id IS NULL OR $4::boolean)
 		  AND (a.run_id IS NOT NULL OR a.state='pending')
 		  AND ((a.run_id IS NOT NULL AND (a.state IN ('finished','revoked') OR a.delete_requested
 		          OR e.id IS NULL OR a.deadline_at <= statement_timestamp() OR NOT $1::boolean))
-		       OR ($1::boolean AND e.status='draft' AND h.ciphertext IS NOT NULL AND i.digest IS NOT NULL
+		       OR ($1::boolean AND h.ciphertext IS NOT NULL AND i.digest IS NOT NULL
+		          AND ((a.trial_id IS NULL AND e.status='draft')
+		               OR (a.trial_id IS NOT NULL AND e.holdout_version=a.version AND e.status IN ('running','grading')))
 		          AND a.state IN ('pending','active') AND NOT a.delete_requested AND a.deadline_at > statement_timestamp()
 		          AND (a.run_id IS NOT NULL OR NOT fn_instance_intake_paused())))
-		ORDER BY a.id LIMIT $3`, enabled, after, maintenanceBatchSize)
+		ORDER BY a.id LIMIT $3`, enabled, after, maintenanceBatchSize, profile == HoldoutTrialProfile)
 	if err != nil {
 		return nil, err
 	}

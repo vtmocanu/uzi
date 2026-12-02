@@ -25,20 +25,23 @@ import (
 const CostNotice = "Only metered costs count toward the soft spend threshold. Subscription and unreported costs are unknown."
 
 type TrialView struct {
-	Disagree       *bool        `json:"disagree,omitempty"`
-	ID             uuid.UUID    `json:"id"`
-	Candidate      string       `json:"candidate"`
-	Ordinal        int32        `json:"ordinal"`
-	RunID          *uuid.UUID   `json:"run_id,omitempty"`
-	Status         string       `json:"status"`
-	FailureReason  *string      `json:"failure_reason,omitempty"`
-	QueueMS        *int64       `json:"queue_ms,omitempty"`
-	ActiveMS       *int64       `json:"active_ms,omitempty"`
-	ElapsedMS      *int64       `json:"elapsed_ms,omitempty"`
-	LimitWaitCount *int32       `json:"limit_wait_count,omitempty"`
-	CostStatus     *string      `json:"cost_status,omitempty"`
-	CostUSD        *json.Number `json:"cost_usd,omitempty"`
-	PatchSize      *int64       `json:"patch_size,omitempty"`
+	Holdout        *TrialHoldoutReport `json:"holdout,omitempty"`
+	ModelVerdict   *string             `json:"model_verdict,omitempty"`
+	JoinedVerdict  *string             `json:"joined_verdict,omitempty"`
+	Disagree       *bool               `json:"disagree,omitempty"`
+	ID             uuid.UUID           `json:"id"`
+	Candidate      string              `json:"candidate"`
+	Ordinal        int32               `json:"ordinal"`
+	RunID          *uuid.UUID          `json:"run_id,omitempty"`
+	Status         string              `json:"status"`
+	FailureReason  *string             `json:"failure_reason,omitempty"`
+	QueueMS        *int64              `json:"queue_ms,omitempty"`
+	ActiveMS       *int64              `json:"active_ms,omitempty"`
+	ElapsedMS      *int64              `json:"elapsed_ms,omitempty"`
+	LimitWaitCount *int32              `json:"limit_wait_count,omitempty"`
+	CostStatus     *string             `json:"cost_status,omitempty"`
+	CostUSD        *json.Number        `json:"cost_usd,omitempty"`
+	PatchSize      *int64              `json:"patch_size,omitempty"`
 }
 
 func listTrialViews(ctx context.Context, db store.DBTX, row store.Eval) ([]TrialView, error) {
@@ -217,6 +220,11 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 		return Report{}, err
 	}
 	report := Report{View: view, CostNotice: CostNotice, TimingNotice: "Active time includes any usage-limit waits."}
+	var attached bool
+	if err := tx.QueryRow(ctx, `SELECT holdout_version IS NOT NULL FROM evals WHERE id=$1 AND owner_user_id=$2`,
+		id, owner).Scan(&attached); err != nil {
+		return Report{}, err
+	}
 	grading := view.AdmissionSummary.Grading != nil
 	results := make(map[uuid.UUID]trialGradeResults)
 	if grading {
@@ -280,6 +288,11 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 			}
 		}
 	}
+	if attached {
+		if err := attachTrialHoldoutReport(ctx, tx, owner, id, crossEnabled, results, report.Trials); err != nil {
+			return Report{}, err
+		}
+	}
 	candidates := view.AdmissionSummary.Candidates
 	if len(candidates) == 0 && view.AdmissionSummary.Candidate != nil {
 		candidates = []AdmissionCandidate{{Candidate: *view.AdmissionSummary.Candidate}}
@@ -291,6 +304,10 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 		}
 		for _, t := range view.Trials {
 			if t.Candidate != c.Label {
+				continue
+			}
+			if attached {
+				countJoinedHoldoutTrial(&count, t)
 				continue
 			}
 			if grading {
@@ -313,7 +330,7 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 				count.Denominator++
 			}
 		}
-		if grading {
+		if grading || attached {
 			switch {
 			case count.Passes < count.Denominator:
 				count.AllTrialsPassed = "no"

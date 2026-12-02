@@ -89,6 +89,69 @@ test("stages the exact pinned objects and overlays files without exporting histo
   assert.equal(await readFile(path.join(f.repo, "keep.txt"), "utf8"), "dirty checkout");
 });
 
+test("stages the exact trial tree with safe overlays and candidate changes in sibling paths", async t => {
+  const f = await fixture(t);
+  await mkdir(path.join(f.repo, "checks"));
+  await f.write("checks/assertion", "base assertion");
+  await f.write("checks/implementation", "base implementation");
+  await f.write("deleted", "base only");
+  const commit = f.commit();
+
+  await f.write("checks/implementation", "candidate implementation");
+  await f.write("added", Buffer.from([0x61, 0x00, 0xff]));
+  f.git(["rm", "-q", "--", "deleted"]);
+  f.commit();
+  f.git(["commit", "-qm", "remove base-only file"]);
+  const treeSha = f.git(["rev-parse", "HEAD^{tree}"]);
+  await f.write("checks/implementation", "dirty checkout");
+
+  await f.stager()({ commit, treeSha, files: [
+    { path: "checks/assertion", content: "private assertion" },
+    { path: "checks/new/case", content: "new assertion" },
+  ] });
+  assert.equal(await readFile(path.join(f.stagePath, "checks/implementation"), "utf8"), "candidate implementation");
+  assert.equal(await readFile(path.join(f.stagePath, "checks/assertion"), "utf8"), "private assertion");
+  assert.equal(await readFile(path.join(f.stagePath, "checks/new/case"), "utf8"), "new assertion");
+  assert.deepEqual(await readFile(path.join(f.stagePath, "added")), Buffer.from([0x61, 0x00, 0xff]));
+  assert.deepEqual((await readdir(f.stagePath)).sort(), ["added", "checks"]);
+});
+
+test("rejects overwriting trial edits, removals, additions, mode changes and altered directory topology", async t => {
+  const f = await fixture(t);
+  await mkdir(path.join(f.repo, "checks"));
+  await mkdir(path.join(f.repo, "removed-dir"));
+  await f.write("checks/changed", "base file");
+  await f.write("checks/removed", "base file");
+  await f.write("checks/mode", "base file");
+  await f.write("checks/linked", "base file");
+  await f.write("removed-dir/file", "base file");
+  const commit = f.commit();
+  await f.write("checks/changed", "edited");
+  f.git(["rm", "-qr", "--", "checks/removed", "removed-dir"]);
+  await chmod(path.join(f.repo, "checks/mode"), 0o755);
+  await rm(path.join(f.repo, "checks/linked"));
+  await symlink("changed", path.join(f.repo, "checks/linked"));
+  await f.write("checks/added", "candidate file");
+  await mkdir(path.join(f.repo, "new-dir"));
+  await f.write("new-dir/file", "candidate file");
+  f.commit();
+  f.git(["commit", "-qm", "remove base-only directory"]);
+  const treeSha = f.git(["rev-parse", "HEAD^{tree}"]);
+
+  for (const name of [
+    "checks/changed", "checks/removed", "checks/mode", "checks/linked", "checks/linked/child",
+    "checks/added", "checks/added/child", "removed-dir/new", "new-dir/new",
+  ]) {
+    await assert.rejects(f.stager()({ commit, treeSha, files: [{ path: name, content: "private" }] }),
+      { message: "overlay_conflict" }, name);
+    assert.deepEqual(await readdir(f.stagePath), []);
+  }
+
+  await assert.rejects(f.stager()({ commit, treeSha, files: [] }), baseError);
+  await assert.rejects(f.stager()({ commit, treeSha: "a".repeat(40), files: [] }), baseError);
+  assert.deepEqual(await readdir(f.stagePath), []);
+});
+
 test("requires a real commit object and an empty trusted mount", async t => {
   const f = await fixture(t);
   await f.write("base", "content");

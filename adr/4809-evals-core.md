@@ -96,7 +96,7 @@ bytes together, while preserving summary fields.
 - **I4, blinding.** A future grader gets the frozen task, rubric, and anonymous
   diff. Harness, model, provider, branch, commit metadata, PR URL, and cost
   stay outside that input. Eval-generated commits omit co-author trailers.
-- **I5, holdout secrecy.** [#4812](../prds/4812-evals-hidden-tests.md) will keep
+- **I5, holdout secrecy.** [#4812](../prds/done/4812-evals-hidden-tests.md) will keep
   the hidden bundle out of trial workspaces, traces, prompts, PRs, and grader
   inputs. Any aggregate pass/fail counts belong to that later decision.
 - **I6, ownership and consent.** Owner-scoped `/api/evals` will serve cookie

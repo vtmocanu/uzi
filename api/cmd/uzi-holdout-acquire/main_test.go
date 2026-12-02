@@ -22,7 +22,7 @@ func TestReadRequest(t *testing.T) {
 	const sha = "0123456789abcdef0123456789abcdef01234567"
 	const good = `{"repoUrl":"https://example.test/org/repo.git","authorization":"Bearer fixture","sha":"` + sha + `"}`
 	got, ok := readRequest(strings.NewReader(good))
-	if !ok || got != (request{"https://example.test/org/repo.git", "Bearer fixture", sha}) {
+	if !ok || got.repoURL != "https://example.test/org/repo.git" || got.authorization != "Bearer fixture" || got.sha != sha || got.treeSHA != "" || got.patch != nil {
 		t.Fatal("valid request rejected or changed")
 	}
 	for name, input := range map[string]string{

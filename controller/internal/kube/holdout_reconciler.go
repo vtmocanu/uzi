@@ -188,12 +188,16 @@ func (r *HoldoutReconciler) stopProvision(ctx context.Context, p apiclient.Holdo
 }
 
 func (r *HoldoutReconciler) podSpec(p apiclient.HoldoutProvision) HoldoutPodSpec {
+	args := []string{p.AttemptID, p.RunID, p.WorkerID, p.ImageDigest}
+	if p.Trial {
+		args = append(args, apiclient.HoldoutTrialProfile)
+	}
 	return HoldoutPodSpec{
 		AttemptID: p.AttemptID, WorkerID: p.WorkerID, JoinSecretName: holdoutSecretName(p.AttemptID),
 		WorkerImage:   r.workerImage,
 		ImageDigest:   p.ImageDigest,
 		WorkerCommand: []string{"node", "--import", "tsx", "/app/src/eval-holdout-worker.ts"},
-		WorkerArgs:    []string{p.AttemptID, p.RunID, p.WorkerID, p.ImageDigest},
+		WorkerArgs:    args,
 	}
 }
 
@@ -295,7 +299,7 @@ func (r *HoldoutReconciler) acknowledge(ctx context.Context, p apiclient.Holdout
 
 func sameHoldoutReservation(a, b apiclient.HoldoutProvision) bool {
 	return a.AttemptID == b.AttemptID && a.Namespace == b.Namespace && a.SecretUID == b.SecretUID &&
-		a.WorkerID == b.WorkerID && a.RunID == b.RunID && a.ImageDigest == b.ImageDigest
+		a.WorkerID == b.WorkerID && a.RunID == b.RunID && a.ImageDigest == b.ImageDigest && a.Trial == b.Trial
 }
 
 type holdoutAPIIntentStore struct {

@@ -120,22 +120,37 @@ func TestStopBuildDescendants(t *testing.T) {
 }
 
 func TestLauncherStream(t *testing.T) {
-	l, manifest := fixtureLauncher(t, "build", "fail")
+	for _, tc := range []struct {
+		build, want string
+	}{
+		{"build", `{"kind":"test_completed","exitCode":7,"declaredCase":"failed"}`},
+		{"build-compile-diagnostic", `{"kind":"setup_failed"}`},
+		{"build-dependency-diagnostic", `{"kind":"setup_failed"}`},
+	} {
+		t.Run(tc.build, func(t *testing.T) {
+			l, manifest := fixtureLauncher(t, tc.build, "fail")
+			assertLauncherFrame(t, l, manifest, tc.want)
+		})
+	}
+}
+
+func assertLauncherFrame(t *testing.T, l launcher, manifest evalholdout.Manifest, want string) {
+	t.Helper()
 	raw, err := json.Marshal(manifest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(filepath.Join(l.binPath, "fixture"), "-test.run=^TestFixture$", "--", "serve", l.stage, l.scratch, l.binPath) // #nosec G204 -- The fixture executable is this test binary and its arguments are controlled by the test.
+	cmd := exec.Command(filepath.Join(l.binPath, "fixture"), "-test.run=^TestFixture$", "--", "serve", l.stage, l.scratch, l.binPath, l.python.executable, l.python.inventory) // #nosec G204 -- The fixture executable is this test binary and its arguments are controlled by the test.
+	cmd.Env = []string{"GORACE=atexit_sleep_ms=0"}
 	cmd.Stdin = bytes.NewReader(raw)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.Output()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("launcher fixture exited with %v, stderr %q", err, stderr.Bytes())
 	}
-	const want = "{\"kind\":\"test_completed\",\"exitCode\":7,\"declaredCase\":\"failed\"}\n"
-	if string(stdout) != want || stderr.Len() != 0 {
-		t.Fatalf("expected one frame and empty stderr, got stdout %q, stderr %q", stdout, stderr.Bytes())
+	if string(stdout) != want+"\n" || stderr.Len() != 0 {
+		t.Fatalf("got stdout %q and stderr %q, want %q and empty stderr", stdout, stderr.Bytes(), want+"\n")
 	}
 }
 
@@ -224,7 +239,11 @@ func TestFixture(t *testing.T) {
 		return
 	}
 	if os.Args[3] == "serve" {
-		l := launcher{stage: os.Args[4], scratch: os.Args[5], binPath: os.Args[6], namespace: quiescentNamespace()}
+		l := launcher{
+			stage: os.Args[4], scratch: os.Args[5], binPath: os.Args[6],
+			python:    pythonBuild{executable: os.Args[7], inventory: os.Args[8]},
+			namespace: quiescentNamespace(),
+		}
 		if l.serve(nil, os.Stdin, os.Stdout) != nil {
 			os.Exit(1)
 		}
@@ -241,6 +260,12 @@ func TestFixture(t *testing.T) {
 		os.Exit(0)
 	case "build-fails":
 		os.Exit(2)
+	case "build-compile-diagnostic":
+		_, _ = fmt.Fprintln(os.Stdout, `{"kind":"compile_failed"}`)
+		os.Exit(20)
+	case "build-dependency-diagnostic":
+		_, _ = fmt.Fprintln(os.Stderr, `{"kind":"dependency_unavailable"}`)
+		os.Exit(21)
 	}
 	path, ok := strings.CutPrefix(os.Args[4], "--report=")
 	if !ok || !filepath.IsAbs(path) {

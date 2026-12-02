@@ -9,7 +9,7 @@ import { z } from "zod";
 import { createHoldoutDockerClient } from "./eval-holdout-docker.js";
 import { createHoldoutRunner } from "./eval-holdout-runner.js";
 import type { HoldoutDockerClient } from "./eval-holdout-runner.js";
-import { createHoldoutStager } from "./eval-holdout-stage.js";
+import { createHoldoutStager, isHoldoutOverlayConflict } from "./eval-holdout-stage.js";
 
 const acquisitionGitPath = "/var/lib/uzi-holdout/acquisition/git";
 const socketPath = "/run/dind/docker.sock";
@@ -21,6 +21,14 @@ const receiptBytes = 16 * 1024;
 const uuid = z.string().length(36).regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
 const digest = z.string().length(71).regex(/^sha256:[a-f0-9]{64}$/);
 const tokenPattern = /^[A-Za-z0-9_-]{1,128}$/;
+const trialProtocol = "eval_holdout_v2";
+const sha = z.string().length(40).regex(/^[a-f0-9]{40}$/).refine(value => value !== "0".repeat(40));
+const hexDigest = z.string().length(64).regex(/^[a-f0-9]{64}$/);
+const source = z.strictObject({
+  repo_url: z.string().max(receiptBytes),
+  authorization: z.string().max(receiptBytes).regex(/^Basic [A-Za-z0-9+/]+={0,2}$/)
+    .refine(value => value.trim() === value),
+});
 const receipt = z.strictObject({
   attempt_id: uuid,
   run_id: uuid,
@@ -31,14 +39,21 @@ const receipt = z.strictObject({
   version: z.number().int().positive().max(2 ** 31 - 1),
   image_digest: digest,
   claim_generation: z.literal(1),
-  base_sha: z.string().length(40).regex(/^[a-f0-9]{40}$/).refine(sha => sha !== "0".repeat(40)),
-  bundle_digest: z.string().length(64).regex(/^[a-f0-9]{64}$/),
+  base_sha: sha,
+  bundle_digest: hexDigest,
   deadline_at: z.iso.datetime({ offset: true }),
-  source: z.strictObject({
-    repo_url: z.string().max(receiptBytes),
-    authorization: z.string().max(receiptBytes).regex(/^Basic [A-Za-z0-9+/]+={0,2}$/),
-  }),
 });
+const baseReceipt = receipt.extend({ source });
+const trialReceipt = receipt.extend({
+  trial: z.literal(true),
+  trial_id: uuid,
+  artifact_receipt_id: uuid,
+  artifact_digest: hexDigest,
+  patch_sha: hexDigest,
+  tree_sha: sha,
+  local_image_id: digest,
+});
+const launchReceipt = z.strictObject({ local_image_id: digest });
 const argument = z.string().refine(value =>
   Buffer.byteLength(value) <= 512 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}]/u.test(value));
 const argv = z.array(argument).min(1).max(32).refine(args => Boolean(args[0]?.trim()));
@@ -52,7 +67,8 @@ const manifestSchema = z.strictObject({
     value.trim().slice(1, -1).includes(".") && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}]/u.test(value)),
 });
 
-type Acquisition = { repoUrl: string; authorization: string; sha: string };
+type AcquisitionSource = { repoUrl: string; authorization: string; sha: string };
+type Acquisition = AcquisitionSource & ({ treeSha: string; patch: Buffer } | { treeSha?: never; patch?: never });
 type StageInput = Parameters<ReturnType<typeof createHoldoutStager>>[0];
 type Frame = Awaited<ReturnType<HoldoutDockerClient["startAndWait"]>>;
 type ReserveLaunch = HoldoutDockerClient["reserveLaunch"];
@@ -122,10 +138,11 @@ async function readToken(path: string): Promise<string> {
 }
 
 function acquire(input: Acquisition, signal: AbortSignal): Promise<void> {
-  const payload = JSON.stringify(input);
-  if (Buffer.byteLength(payload) > receiptBytes) refused();
+  const { patch, ...header } = input;
+  const payload = JSON.stringify(header);
+  if (Buffer.byteLength(payload) + (patch ? 1 : 0) > receiptBytes || (patch && patch.length > bundleBytes)) refused();
   return new Promise((resolve, reject) => {
-    const child = spawn("/usr/local/bin/uzi-holdout-acquire", [], {
+    const child = spawn("/usr/local/bin/uzi-holdout-acquire", patch ? ["--trial"] : [], {
       env: {},
       stdio: ["pipe", "ignore", "ignore"],
       signal,
@@ -138,7 +155,12 @@ function acquire(input: Acquisition, signal: AbortSignal): Promise<void> {
       if (code === 0 && !failed && !signal.aborted) resolve();
       else reject(new Error("Holdout acquisition failed"));
     });
-    child.stdin.end(payload);
+    if (patch) {
+      child.stdin.write(payload + "\n");
+      child.stdin.end(patch);
+    } else {
+      child.stdin.end(payload);
+    }
   });
 }
 
@@ -162,7 +184,9 @@ export async function runHoldoutWorker(
   acquiredGitPath = acquisitionGitPath,
 ): Promise<0 | 1> {
   try {
-    const [attemptId, runId, workerId, imageDigest] = z.tuple([uuid, uuid, uuid, digest]).parse(args);
+    const [attemptId, runId, workerId, imageDigest, protocol] = z.tuple([
+      uuid, uuid, uuid, digest, z.literal(trialProtocol).optional(),
+    ]).parse(args);
     const podUid = z.string().min(1).max(128).refine(uid => !/[^A-Za-z0-9._-]/.test(uid)).parse(env.UZI_POD_UID);
     const base = endpoint(env.UZI_API_URL ?? "");
     const tokenPath = env.UZI_WORKER_TOKEN_FILE ?? "";
@@ -179,13 +203,16 @@ export async function runHoldoutWorker(
       "X-Uzi-Holdout-Image": imageDigest,
     });
 
+    if (protocol) headers.set("X-Uzi-Holdout-Protocol", protocol);
+
     async function request(
-      route: "claim" | "bundle" | "launch" | "result", signal: AbortSignal, body?: string,
+      route: "claim" | "artifact" | "artifact-verified" | "bundle" | "stage-verified" | "launch" | "result",
+      signal: AbortSignal, body?: string,
     ): Promise<Response> {
       signal.throwIfAborted();
       const response = await deps.fetch(new URL(`/api/holdout-worker/${attemptId}/${route}`, base), {
-        method: route === "bundle" ? "GET" : "POST",
-        headers,
+        method: route === "bundle" || route === "artifact" ? "GET" : "POST",
+        headers: body === undefined ? headers : new Headers([...headers, ["Content-Type", "application/json"]]),
         body,
         signal,
         redirect: "error",
@@ -203,7 +230,7 @@ export async function runHoldoutWorker(
       void response.body?.cancel().catch(() => {});
     }
 
-    async function claimOnceBound(): Promise<z.infer<typeof receipt>> {
+    async function claimOnceBound() {
       const budget = AbortSignal.timeout(60_000);
       // Only definitive pre-claim refusals can be retried. Both the attempt
       // count and wall clock bound this wait, including the response bodies.
@@ -211,7 +238,7 @@ export async function runHoldoutWorker(
         const signal = AbortSignal.any([budget, AbortSignal.timeout(transportMs)]);
         const response = await request("claim", signal);
         if (response.status === 200) {
-          const claim = receipt.parse(parseJson(await readBody(response, receiptBytes)));
+          const claim = (protocol ? trialReceipt : baseReceipt).parse(parseJson(await readBody(response, receiptBytes)));
           signal.throwIfAborted();
           return claim;
         }
@@ -232,9 +259,9 @@ export async function runHoldoutWorker(
     const deadline = Date.parse(claim.deadline_at);
     if (claim.attempt_id !== attemptId || claim.run_id !== runId || claim.worker_id !== workerId ||
         claim.image_digest !== imageDigest || !Number.isFinite(deadline) ||
-        deadline <= deps.now() || deadline - deps.now() > 300_000 ||
-        claim.source.authorization.trim() !== claim.source.authorization) refused();
-    endpoint(claim.source.repo_url, true);
+        deadline <= deps.now() || deadline - deps.now() > 300_000) refused();
+    if ("source" in claim) endpoint(claim.source.repo_url, true);
+    const trial = "trial" in claim ? claim : undefined;
     headers.set("X-Uzi-Holdout-Generation", String(claim.claim_generation));
 
     // Leave a short transport window before the API's attempt deadline.
@@ -242,40 +269,99 @@ export async function runHoldoutWorker(
     const preparationEnd = performance.now() + preparationMs;
     const preparation = AbortSignal.any([authority, AbortSignal.timeout(preparationMs)]);
     const launch = { requested: false, reserved: false };
+    let releaseUnconfirmed = false;
+
+    function preparationTransport(): AbortSignal {
+      return AbortSignal.any([preparation, AbortSignal.timeout(transportMs)]);
+    }
+
+    async function submitProof(route: "artifact-verified" | "stage-verified", body: string): Promise<void> {
+      const transport = preparationTransport();
+      releaseUnconfirmed = true;
+      const response = await request(route, transport, body);
+      discard(response);
+      if (response.status !== 204 || transport.aborted) refused();
+      releaseUnconfirmed = false;
+    }
+
     const docker = deps.docker(async signal => {
       if (deadline - deps.now() <= transportMs) return false;
       launch.requested = true;
       const transport = AbortSignal.any([signal, authority, AbortSignal.timeout(transportMs)]);
       const response = await request("launch", transport);
-      discard(response);
-      if (response.status !== 204 || transport.aborted) return false;
+      if (trial && response.status === 200) {
+        const grant = launchReceipt.parse(parseJson(await readBody(response, receiptBytes)));
+        if (grant.local_image_id !== trial.local_image_id) return false;
+      } else {
+        discard(response);
+        if (trial || response.status !== 204) return false;
+      }
+      if (transport.aborted) return false;
       launch.reserved = true;
       return true;
     });
 
     let elapsed = 0;
-    let verdict: "red" | "green" | "ungradable" = "ungradable";
-    let reason: "base_setup_failed" | "inconsistent_result" | undefined = "base_setup_failed";
+    const setupFailure = trial ? "setup_failed" : "base_setup_failed";
+    let verdict: "red" | "green" | "pass" | "fail" | "ungradable" = "ungradable";
+    let reason: typeof setupFailure | "inconsistent_result" | "overlay_conflict" |
+      "compile_failed" | "dependency_unavailable" | "timeout" | "oom" | undefined = setupFailure;
     let frame: Frame | undefined;
-    let bundleUnconfirmed = false;
+    const proof = trial && JSON.stringify({
+      attempt_id: attemptId,
+      artifact_receipt_id: trial.artifact_receipt_id,
+      artifact_digest: trial.artifact_digest,
+      tree_sha: trial.tree_sha,
+    });
 
     try {
       if (deadline - deps.now() <= transportMs) refused();
       preparation.throwIfAborted();
       const image = await docker.inspectLocalImage(imageDigest, preparation);
       if (!image || !digest.safeParse(image.id).success || image.volumes.length !== 0 ||
+          (trial && image.id !== trial.local_image_id) ||
           !image.repoDigests.some(ref => ref.endsWith(`@${imageDigest}`))) refused();
 
-      await deps.acquire({
-        repoUrl: claim.source.repo_url,
-        authorization: claim.source.authorization,
-        sha: claim.base_sha,
-      }, preparation);
+      if ("source" in claim) {
+        await deps.acquire({
+          repoUrl: claim.source.repo_url,
+          authorization: claim.source.authorization,
+          sha: claim.base_sha,
+        }, preparation);
+      } else {
+        const transport = preparationTransport();
+        releaseUnconfirmed = true;
+        const response = await request("artifact", transport);
+        if (response.status !== 200) {
+          discard(response);
+          refused();
+        }
+        // A frozen trial may have an empty patch.
+        const patch = response.body === null ? Buffer.alloc(0) : await readBody(response, bundleBytes);
+        transport.throwIfAborted();
+        releaseUnconfirmed = false;
+        if (response.headers.get("content-type") !== "application/octet-stream" ||
+            createHash("sha256").update(patch).digest("hex") !== claim.patch_sha) refused();
+        const fetchSource = source.parse({
+          repo_url: response.headers.get("X-Uzi-Holdout-Repo"),
+          authorization: response.headers.get("X-Uzi-Holdout-Authorization"),
+        });
+        endpoint(fetchSource.repo_url, true);
+        preparation.throwIfAborted();
+        await deps.acquire({
+          repoUrl: fetchSource.repo_url,
+          authorization: fetchSource.authorization,
+          sha: claim.base_sha,
+          treeSha: claim.tree_sha,
+          patch,
+        }, preparation);
+      }
       const prepared = await docker.inspectLocalImage(imageDigest, preparation);
       if (!prepared || prepared.id !== image.id || prepared.volumes.length !== 0 ||
           !prepared.repoDigests.some(ref => ref.endsWith(`@${imageDigest}`))) refused();
-      const transport = AbortSignal.any([preparation, AbortSignal.timeout(transportMs)]);
-      bundleUnconfirmed = true;
+      if (proof) await submitProof("artifact-verified", proof);
+      const transport = preparationTransport();
+      releaseUnconfirmed = true;
       const response = await request("bundle", transport);
       if (response.status !== 200) {
         discard(response);
@@ -283,7 +369,7 @@ export async function runHoldoutWorker(
       }
       const bytes = await readBody(response, bundleBytes);
       transport.throwIfAborted();
-      bundleUnconfirmed = false;
+      releaseUnconfirmed = false;
       if (response.headers.get("content-type") !== "application/json" ||
           createHash("sha256").update(bytes).digest("hex") !== claim.bundle_digest) refused();
 
@@ -292,17 +378,20 @@ export async function runHoldoutWorker(
       const stageBudget = Math.floor(Math.min(preparationEnd - performance.now(), deadline - deps.now() - transportMs));
       if (stageBudget < 1) refused();
       preparation.throwIfAborted();
-      const stagePath = await deps.stage({ commit: claim.base_sha, files: manifest.files }, stageBudget);
+      const stagePath = await deps.stage({
+        commit: claim.base_sha, files: manifest.files, ...(trial ? { treeSha: trial.tree_sha } : {}),
+      }, stageBudget);
       if (deps.retireAcquisition) await deps.retireAcquisition();
       else await rm(acquiredGitPath, { recursive: true, force: true });
       preparation.throwIfAborted();
+      if (proof) await submitProof("stage-verified", proof);
 
       const run = createHoldoutRunner({
         ...docker,
         // Launch by the immutable ID resolved before acquisition and bundle release.
         inspectLocalImage: async () => image,
-        async startAndWait(id, input, signal) {
-          const outcome = await docker.startAndWait(id, input, signal);
+        async startAndWait(id, input, signal, trialMode) {
+          const outcome = await docker.startAndWait(id, input, signal, trialMode);
           signal.throwIfAborted();
           frame = outcome;
           return outcome;
@@ -312,34 +401,52 @@ export async function runHoldoutWorker(
       const result = await run({
         manifest,
         stagePath,
+        ...(trial ? { trial: true } : {}),
         // Fixed profile ceilings. The API checks controller evidence before
         // launch. Results are fenced by custody, policy and result deadline.
         outerLimits: { cpuMillis: 1000, memoryBytes: 2 * 1024 ** 3, pids: 128 },
       });
-      elapsed = Math.min(executionMs, Math.floor(performance.now() - started));
-      if (result.verdict === "base_red" || result.verdict === "base_green") {
-        verdict = result.verdict === "base_red" ? "red" : "green";
-        reason = undefined;
-      } else if (result.verdict === "inconsistent_result") {
-        reason = "inconsistent_result";
+      elapsed = result.verdict === "timeout" ? executionMs : Math.min(executionMs, Math.floor(performance.now() - started));
+      switch (result.verdict) {
+        case "base_red":
+          verdict = trial ? "fail" : "red";
+          reason = undefined;
+          break;
+        case "base_green":
+          verdict = trial ? "pass" : "green";
+          reason = undefined;
+          break;
+        case "compile_failed":
+          verdict = "fail";
+          reason = "compile_failed";
+          break;
+        case "inconsistent_result":
+        case "dependency_unavailable":
+        case "oom":
+        case "timeout":
+          reason = result.verdict;
+          break;
       }
       // The pod owner fences and tears down the private daemon, including
       // containers that might have been created after an ambiguous Docker reply.
-    } catch {
-      // Preparation failures after a confirmed claim have a fixed result.
+    } catch (error) {
+      if (trial && isHoldoutOverlayConflict(error)) reason = "overlay_conflict";
     }
     // Successful reservation opens a separate result window on the server.
     // The receipt's preparation deadline still governs results sent before launch.
-    if (bundleUnconfirmed || (launch.requested && !launch.reserved)) return 1;
+    if (releaseUnconfirmed || (launch.requested && !launch.reserved)) return 1;
     const remaining = launch.reserved ? transportMs : Math.min(transportMs, deadline - deps.now());
     if (remaining < 1) return 1;
 
-    const evidence = frame?.kind === "test_completed" &&
-      (reason !== "base_setup_failed" || frame.declaredCase === "invalid")
-      ? { build_succeeded: true, exit_code: frame.exitCode, declared_case: frame.declaredCase }
-      : undefined;
-    if (reason !== "base_setup_failed" && !evidence) refused();
-    headers.set("Content-Type", "application/json");
+    let evidence: object | undefined;
+    if (frame?.kind === "test_completed" &&
+        (reason === undefined || reason === "inconsistent_result" ||
+          (reason === setupFailure && frame.declaredCase === "invalid"))) {
+      evidence = { build_succeeded: true, exit_code: frame.exitCode, declared_case: frame.declaredCase };
+    } else if (reason === "compile_failed" || reason === "dependency_unavailable") {
+      evidence = { build_failure: reason };
+    }
+    if ((reason === undefined || reason === "inconsistent_result") && !evidence) refused();
     const signal = AbortSignal.timeout(remaining);
     const response = await request("result", signal, JSON.stringify({
       verdict, reason, elapsed_ms: elapsed, evidence,

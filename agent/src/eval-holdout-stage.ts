@@ -16,7 +16,7 @@ const inflateObject = promisify(inflate);
 const maxLooseHeader = 6 + 1 + 9 + 1;
 
 type Failure = "holdout_stage_precondition" | "holdout_stage_invalid_base" |
-  "holdout_stage_invalid_overlay" | "holdout_stage_budget" | "holdout_stage_io";
+  "holdout_stage_invalid_overlay" | "holdout_stage_budget" | "holdout_stage_io" | "overlay_conflict";
 
 class StageError extends Error {
   constructor(readonly code: Failure) {
@@ -24,15 +24,44 @@ class StageError extends Error {
   }
 }
 
+export function isHoldoutOverlayConflict(error: unknown): boolean {
+  return error instanceof StageError && error.code === "overlay_conflict";
+}
+
 interface StageInput {
   readonly commit: string;
+  /** The tree reconstructed and verified by the trial acquisition helper. */
+  readonly treeSha?: string;
   /** The files of a validated API v1 manifest, including its configuration path policy. */
   readonly files: readonly { readonly path: string; readonly content: string }[];
 }
 
 type Entry =
   | { kind: "tree"; oid?: string }
-  | { kind: "blob"; oid?: string; executable: boolean; overlay?: Buffer };
+  | { kind: "blob"; oid?: string; executable: boolean; overlay?: Buffer }
+  | { kind: "unsupported" };
+
+function checkOverlayPaths(overlay: ReadonlyMap<string, Buffer>, base: Map<string, Entry>, trial: Map<string, Entry>): void {
+  for (const name of overlay.keys()) {
+    const parts = name.split("/");
+    let parent = "";
+    for (const part of parts.slice(0, -1)) {
+      parent = parent ? `${parent}/${part}` : part;
+      const before = base.get(parent)?.kind;
+      const after = trial.get(parent)?.kind;
+      if (before !== after || (after !== undefined && after !== "tree")) {
+        throw new StageError("overlay_conflict");
+      }
+    }
+    const before = base.get(name);
+    const after = trial.get(name);
+    if (!before && !after) continue;
+    if (before?.kind !== "blob" || after?.kind !== "blob" ||
+        before.oid !== after.oid || before.executable !== after.executable) {
+      throw new StageError("overlay_conflict");
+    }
+  }
+}
 
 function validComponent(component: string): boolean {
   return component !== "" && component !== "." && component !== ".." &&
@@ -176,8 +205,9 @@ export function createHoldoutStager(
 ): (input: StageInput) => Promise<string> {
   const root = provisioning.stagePath ?? stagePath;
   const budget = { ...limits, ...provisioning.limits };
-  return async ({ commit, files }) => {
+  return async ({ commit, treeSha, files }) => {
     if (typeof commit !== "string" || ![40, 64].includes(commit.length) || /[^a-f0-9]/.test(commit) ||
+        (treeSha !== undefined && (typeof treeSha !== "string" || treeSha.length !== commit.length || /[^a-f0-9]/.test(treeSha))) ||
         activeStages.has(root) ||
         Object.entries(limits).some(([key, ceiling]) => {
           const value = budget[key as keyof typeof limits];
@@ -247,46 +277,60 @@ export function createHoldoutStager(
         return raw.subarray(nul + 1);
       };
 
-      const treeOid = commitTree(await readObject("commit", commit), commit.length);
-      const entries = new Map<string, Entry>();
-      const add = (name: string, entry: Entry) => {
+      const baseTree = commitTree(await readObject("commit", commit), commit.length);
+      const add = (entries: Map<string, Entry>, name: string, entry: Entry) => {
         if (entries.size === budget.entries || Buffer.byteLength(name) + Buffer.byteLength(root) > 4094 ||
             name.split("/").length > 64) {
           throw new StageError("holdout_stage_budget");
         }
         entries.set(name, entry);
       };
-      const pending = [{ name: "", oid: treeOid }];
-      while (pending.length) {
-        const { name: parent, oid } = pending.pop()!;
-        const tree = await readObject("tree", oid);
-        for (let offset = 0; offset < tree.length;) {
-          const space = tree.subarray(offset, offset + 7).indexOf(32) + offset;
-          const nul = tree.subarray(space + 1, space + 257).indexOf(0) + space + 1;
-          if (space < offset || nul <= space + 1 || nul + 1 + oidSize > tree.length) {
-            throw new StageError("holdout_stage_invalid_base");
-          }
-          const mode = tree.toString("latin1", offset, space);
-          const component = decodePath(tree.subarray(space + 1, nul));
-          const name = parent ? `${parent}/${component}` : component;
-          if (!validComponent(component) || Buffer.byteLength(component) > 255 || entries.has(name)) {
-            throw new StageError("holdout_stage_invalid_base");
-          }
-          offset = nul + 1 + oidSize;
-          const child = tree.toString("hex", nul + 1, offset);
-          switch (mode) {
-            case "40000":
-              add(name, { kind: "tree", oid: child });
-              pending.push({ name, oid: child });
-              break;
-            case "100644":
-            case "100755":
-              add(name, { kind: "blob", oid: child, executable: mode === "100755" });
-              break;
-            default:
+      async function listTree(treeOid: string): Promise<Map<string, Entry>> {
+        const entries = new Map<string, Entry>();
+        const pending = [{ name: "", oid: treeOid }];
+        while (pending.length) {
+          const { name: parent, oid } = pending.pop()!;
+          const tree = await readObject("tree", oid);
+          for (let offset = 0; offset < tree.length;) {
+            const space = tree.subarray(offset, offset + 7).indexOf(32) + offset;
+            const nul = tree.subarray(space + 1, space + 257).indexOf(0) + space + 1;
+            if (space < offset || nul <= space + 1 || nul + 1 + oidSize > tree.length) {
               throw new StageError("holdout_stage_invalid_base");
+            }
+            const mode = tree.toString("latin1", offset, space);
+            const component = decodePath(tree.subarray(space + 1, nul));
+            const name = parent ? `${parent}/${component}` : component;
+            if (!validComponent(component) || Buffer.byteLength(component) > 255 || entries.has(name)) {
+              throw new StageError("holdout_stage_invalid_base");
+            }
+            offset = nul + 1 + oidSize;
+            const child = tree.toString("hex", nul + 1, offset);
+            switch (mode) {
+              case "40000":
+                add(entries, name, { kind: "tree", oid: child });
+                pending.push({ name, oid: child });
+                break;
+              case "100644":
+              case "100755":
+                add(entries, name, { kind: "blob", oid: child, executable: mode === "100755" });
+                break;
+              case "120000":
+              case "160000":
+                if (treeSha === undefined) throw new StageError("holdout_stage_invalid_base");
+                add(entries, name, { kind: "unsupported" });
+                break;
+              default:
+                throw new StageError("holdout_stage_invalid_base");
+            }
           }
         }
+        return entries;
+      }
+
+      const entries = await listTree(treeSha ?? baseTree);
+      if (treeSha !== undefined && overlay.size > 0) {
+        const baseEntries = treeSha === baseTree ? entries : await listTree(baseTree);
+        checkOverlayPaths(overlay, baseEntries, entries);
       }
 
       for (const [name, content] of overlay) {
@@ -295,13 +339,13 @@ export function createHoldoutStager(
         for (const part of parts.slice(0, -1)) {
           parent = parent ? `${parent}/${part}` : part;
           const entry = entries.get(parent);
-          if (entry?.kind === "blob") throw new StageError("holdout_stage_invalid_overlay");
-          if (!entry) add(parent, { kind: "tree" });
+          if (entry && entry.kind !== "tree") throw new StageError("holdout_stage_invalid_overlay");
+          if (!entry) add(entries, parent, { kind: "tree" });
         }
         const entry = entries.get(name);
-        if (entry?.kind === "tree") throw new StageError("holdout_stage_invalid_overlay");
+        if (entry && entry.kind !== "blob") throw new StageError("holdout_stage_invalid_overlay");
         if (entry) entry.overlay = content;
-        else add(name, { kind: "blob", executable: false, overlay: content });
+        else add(entries, name, { kind: "blob", executable: false, overlay: content });
         stageBytes += content.length;
         if (stageBytes > budget.stageBytes) throw new StageError("holdout_stage_budget");
       }
@@ -318,7 +362,8 @@ export function createHoldoutStager(
           await chmod(target, 0o755);
           continue;
         }
-        const base = entry.oid === undefined ? undefined : await readObject("blob", entry.oid, !entry.overlay);
+        if (entry.kind === "unsupported") throw new StageError("holdout_stage_invalid_base");
+        const base = entry.oid === undefined ? undefined : await readObject("blob", entry.oid, entry.overlay === undefined);
         const content = entry.overlay ?? base!;
         const mode = entry.executable ? 0o755 : 0o644;
         const file = await open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);

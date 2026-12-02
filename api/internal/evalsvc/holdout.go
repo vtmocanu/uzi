@@ -26,7 +26,7 @@ var (
 	ErrHoldoutDisabled          = errors.New("holdouts_disabled")
 	ErrHoldoutImageDenied       = errors.New("holdout_image_not_allowed")
 	ErrHoldoutUnavailable       = errors.New("holdout_verifier_unavailable")
-	ErrHoldoutConfirm           = errors.New("holdout_admission_unavailable")
+	ErrHoldoutConfirm           = errors.New("holdout_verification_required")
 	ErrHoldoutTeardown          = errors.New("holdout_teardown_pending")
 	ErrHoldoutReupload          = errors.New("holdout_reupload_required")
 	ErrHoldoutAttemptsExhausted = errors.New("holdout_verification_attempts_exhausted")
@@ -63,8 +63,9 @@ func (s *Service) GetHoldoutAttempt(ctx context.Context, owner, id, attempt uuid
 			FROM eval_holdout_attempts a LEFT JOIN eval_holdout_results r
 			  ON r.attempt_id=a.id
 			WHERE a.eval_id=h.eval_id AND a.version=h.version
-			  AND ($3='00000000-0000-0000-0000-000000000000'::uuid OR a.id=$3)
-			ORDER BY a.created_at DESC,a.id DESC LIMIT 1
+			  AND a.trial_id IS NULL
+			  AND (($3='00000000-0000-0000-0000-000000000000'::uuid AND a.verification_ordinal=h.verification_attempts) OR a.id=$3)
+			LIMIT 1
 		) latest ON true
 		WHERE e.id=$1 AND e.owner_user_id=$2
 		  AND h.version=(SELECT max(version) FROM eval_holdouts WHERE eval_id=e.id)
@@ -75,6 +76,11 @@ func (s *Service) GetHoldoutAttempt(ctx context.Context, owner, id, attempt uuid
 }
 
 func (s *Service) holdoutDraft(ctx context.Context, tx pgx.Tx, owner, id uuid.UUID) (store.Eval, error) {
+	return s.lockHoldoutParent(ctx, tx, owner, id, false)
+}
+
+// lockHoldoutParent takes the common settings, owner and eval lock prefix.
+func (s *Service) lockHoldoutParent(ctx context.Context, tx pgx.Tx, owner, id uuid.UUID, trial bool) (store.Eval, error) {
 	if err := store.LockSettingsAdmission(ctx, tx); err != nil {
 		return store.Eval{}, err
 	}
@@ -86,12 +92,15 @@ func (s *Service) holdoutDraft(ctx context.Context, tx pgx.Tx, owner, id uuid.UU
 	if err != nil {
 		return store.Eval{}, mapNotFound(err)
 	}
-	if row.Status != "draft" {
+	if trial {
+		if !row.HoldoutVersion.Valid || (row.Status != "running" && row.Status != "grading") {
+			return store.Eval{}, ErrStateConflict
+		}
+	} else if row.Status != "draft" {
 		return store.Eval{}, ErrStateConflict
 	}
-	var deleting bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM eval_holdout_attempts
-		WHERE eval_id=$1 AND delete_requested)`, id).Scan(&deleting); err != nil {
+	deleting, err := holdoutDeleteRequested(ctx, tx, id)
+	if err != nil {
 		return store.Eval{}, err
 	}
 	if deleting {
@@ -207,7 +216,7 @@ func (s *Service) RequestHoldoutVerification(ctx context.Context, owner, id uuid
 		return HoldoutMetadata{}, err
 	}
 	err = tx.QueryRow(ctx, `SELECT id,state FROM eval_holdout_attempts
-		WHERE eval_id=$1 AND version=$2 AND state IN ('pending','active')
+		WHERE eval_id=$1 AND version=$2 AND trial_id IS NULL AND state IN ('pending','active')
 		  AND deadline_at > clock_timestamp()`, id, out.Version).Scan(&out.AttemptID, &out.Verification)
 	if err == nil {
 		return out, tx.Commit(ctx)
@@ -231,25 +240,26 @@ func (s *Service) RequestHoldoutVerification(ctx context.Context, owner, id uuid
 	}
 	// Charge only new intents. The attachment keeps the count after attempt
 	// rows are pruned, and a failed insert rolls back the charge.
-	charged, err := tx.Exec(ctx, `UPDATE eval_holdouts
+	var ordinal int32
+	err = tx.QueryRow(ctx, `UPDATE eval_holdouts
 		SET verification_attempts=verification_attempts+1
-		WHERE eval_id=$1 AND version=$2 AND verification_attempts < $3`,
-		id, out.Version, holdoutVerificationAttemptLimit)
-	if err != nil {
-		return HoldoutMetadata{}, err
-	}
-	if charged.RowsAffected() == 0 {
+		WHERE eval_id=$1 AND version=$2 AND verification_attempts < $3
+		RETURNING verification_attempts`, id, out.Version, holdoutVerificationAttemptLimit).Scan(&ordinal)
+	if errors.Is(err, pgx.ErrNoRows) {
 		// Preserve any expiry revocation performed above.
 		if err := tx.Commit(ctx); err != nil {
 			return HoldoutMetadata{}, err
 		}
 		return HoldoutMetadata{}, ErrHoldoutAttemptsExhausted
 	}
-	if err := tx.QueryRow(ctx, `INSERT INTO eval_holdout_attempts (eval_id,version,state,deadline_at,instance_generation,image_generation)
+	if err != nil {
+		return HoldoutMetadata{}, err
+	}
+	if err := tx.QueryRow(ctx, `INSERT INTO eval_holdout_attempts (eval_id,version,state,deadline_at,instance_generation,image_generation,verification_ordinal)
 		VALUES ($1,$2,'pending',clock_timestamp()+interval '300 seconds',
 		        COALESCE((SELECT generation FROM eval_holdout_policy_generations WHERE policy_key=''),0),
-		        COALESCE((SELECT generation FROM eval_holdout_policy_generations WHERE policy_key=$3),0))
-		RETURNING id`, id, out.Version, out.ImageDigest).Scan(&out.AttemptID); err != nil {
+		        COALESCE((SELECT generation FROM eval_holdout_policy_generations WHERE policy_key=$3),0),$4)
+		RETURNING id`, id, out.Version, out.ImageDigest, ordinal).Scan(&out.AttemptID); err != nil {
 		return HoldoutMetadata{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {

@@ -281,37 +281,35 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	issueChecked := false
 	var observed publicationObservation
 	if pre.Status == "draft" && pre.Revision == revision {
-		var attached bool
-		if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM eval_holdouts WHERE eval_id=$1)`, id).
-			Scan(&attached); err != nil {
+		deleting, err := holdoutDeleteRequested(ctx, s.db, id)
+		if err != nil {
 			return View{}, err
 		}
-		// Attached drafts are ineligible in M1. The locked check below
-		// remains authoritative, including after concurrent attachment.
-		if !attached {
-			repo, err := getOwnedRepo(ctx, s.q, ownerID, pre.RepoID)
+		if deleting {
+			return View{}, ErrHoldoutTeardown
+		}
+		repo, err := getOwnedRepo(ctx, s.q, ownerID, pre.RepoID)
+		if err != nil {
+			return View{}, err
+		}
+		if _, err := s.openIssue(ctx, ownerID, repo, pre.IssueIid); err != nil {
+			return View{}, err
+		}
+		issueChecked = true
+		var prior storedAdmission
+		if err := json.Unmarshal(pre.AdmissionSummary, &prior); err != nil {
+			return View{}, err
+		}
+		if prior.Publication != nil {
+			observed, err = s.observePublication(ctx, ownerID, repo.ID, prior.RequestedPublication)
 			if err != nil {
 				return View{}, err
 			}
-			if _, err := s.openIssue(ctx, ownerID, repo, pre.IssueIid); err != nil {
-				return View{}, err
-			}
-			issueChecked = true
-			var prior storedAdmission
-			if err := json.Unmarshal(pre.AdmissionSummary, &prior); err != nil {
-				return View{}, err
-			}
-			if prior.Publication != nil {
-				observed, err = s.observePublication(ctx, ownerID, repo.ID, prior.RequestedPublication)
+			if prior.Publication.ImplicitBase && observed.reason == "" &&
+				(prior.Publication.TargetRef != observed.repository.TargetRef || prior.Publication.Repository != observed.repository.Path) {
+				observed.targetHead, err = s.observeDraftTargetHead(ctx, ownerID, repo.ID, observed)
 				if err != nil {
 					return View{}, err
-				}
-				if prior.Publication.ImplicitBase && observed.reason == "" &&
-					(prior.Publication.TargetRef != observed.repository.TargetRef || prior.Publication.Repository != observed.repository.Path) {
-					observed.targetHead, err = s.observeDraftTargetHead(ctx, ownerID, repo.ID, observed)
-					if err != nil {
-						return View{}, err
-					}
 				}
 			}
 		}
@@ -322,6 +320,9 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return View{}, err
+	}
+	if err := store.LockSettingsAdmission(ctx, tx); err != nil {
 		return View{}, err
 	}
 	q := s.q.WithTx(tx)
@@ -343,22 +344,14 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if row.Revision != revision {
 		return View{}, ErrRevisionConflict
 	}
+	var holdout store.GetEvalHoldoutAdmissionRow
 	if row.Status == "draft" {
-		var attached, deleting bool
-		if err := tx.QueryRow(ctx, `SELECT
-			EXISTS(SELECT 1 FROM eval_holdouts WHERE eval_id=$1),
-			EXISTS(SELECT 1 FROM eval_holdout_attempts WHERE eval_id=$1 AND delete_requested)`, id).
-			Scan(&attached, &deleting); err != nil {
-			return View{}, err
-		}
-		if deleting {
-			return View{}, ErrHoldoutTeardown
-		}
-		if attached {
-			return View{}, ErrHoldoutConfirm
-		}
 		if !issueChecked {
 			return View{}, ErrAdmissionChanged
+		}
+		holdout, err = checkHoldoutConfirmation(ctx, tx, q, row)
+		if err != nil {
+			return View{}, err
 		}
 	}
 	if err := s.checkGradingConsent(ctx, q, row, confirmGrading, confirmCrossGrading, len(confirmPairwise) > 0 && confirmPairwise[0]); err != nil {
@@ -427,7 +420,15 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 			return View{}, err
 		}
 	}
-	row, err = q.ConfirmEval(ctx, store.ConfirmEvalParams{ID: id, OwnerUserID: ownerID, Revision: revision})
+	if holdout.VerificationAttemptID != uuid.Nil {
+		row, err = q.ConfirmEvalWithHoldout(ctx, store.ConfirmEvalWithHoldoutParams{
+			ID: id, OwnerUserID: ownerID, Revision: revision,
+			HoldoutVersion:               pgtype.Int4{Int32: holdout.Version, Valid: true},
+			HoldoutVerificationAttemptID: pgconv.UUID(holdout.VerificationAttemptID),
+		})
+	} else {
+		row, err = q.ConfirmEval(ctx, store.ConfirmEvalParams{ID: id, OwnerUserID: ownerID, Revision: revision})
+	}
 	if err != nil {
 		return View{}, err
 	}
@@ -437,7 +438,7 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 		}
 	}
 	var stopped bool
-	if admission.Grading != nil && admission.Grading.MaxPairwiseRuns > 0 && row.SpendThresholdUsd.Valid {
+	if (admission.Grading != nil && admission.Grading.MaxPairwiseRuns > 0 || row.HoldoutVersion.Valid) && row.SpendThresholdUsd.Valid {
 		stopped, err = s.stopGradedEvalAtSpendThreshold(ctx, tx, q, row)
 		if err != nil {
 			return View{}, err

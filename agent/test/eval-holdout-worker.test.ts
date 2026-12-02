@@ -24,6 +24,15 @@ const env = {
   DOCKER_HOST: "unix:///run/dind/docker.sock",
 };
 const args = [attemptId, runId, workerId, imageDigest];
+const trialProtocol = "eval_holdout_v2";
+const trialArgs = [...args, trialProtocol];
+const trialPatch = Buffer.from([0x61, 0x0a, 0xff, 0x0a]);
+const proof = {
+  attempt_id: attemptId,
+  artifact_receipt_id: "dddddddd-1111-4111-8111-dddddddddddd",
+  artifact_digest: "a".repeat(64),
+  tree_sha: "b".repeat(40),
+};
 const manifest = {
   version: 1,
   image_digest: imageDigest,
@@ -58,6 +67,10 @@ function fixture(options: {
   claim?: () => Response;
   bundle?: () => Response;
   launch?: () => Response;
+  trial?: boolean;
+  patch?: Buffer;
+  artifact?: () => Response;
+  proof?: () => Response;
   image?: "missing" | "wrong-digest" | "volume" | "removed-during-fetch";
 } = {}) {
   const events: string[] = [];
@@ -74,7 +87,7 @@ function fixture(options: {
       assert.equal(init?.redirect, "error");
       assert.equal(init.cache, "no-store");
       assert.equal(init.credentials, "omit");
-      assert.equal(init.method, route === "bundle" ? "GET" : "POST");
+      assert.equal(init.method, route === "bundle" || route === "artifact" ? "GET" : "POST");
       const headers = new Headers(init.headers);
       assert.deepEqual(Object.fromEntries(headers), {
         authorization: "Bearer " + token,
@@ -83,18 +96,27 @@ function fixture(options: {
         "x-uzi-holdout-pod": env.UZI_POD_UID,
         "x-uzi-holdout-image": imageDigest,
         ...(route === "claim" ? {} : { "x-uzi-holdout-generation": "1" }),
-        ...(route === "result" ? { "content-type": "application/json" } : {}),
+        ...(options.trial ? { "x-uzi-holdout-protocol": trialProtocol } : {}),
+        ...(route === "result" || route?.endsWith("-verified") ? { "content-type": "application/json" } : {}),
       });
       switch (route) {
         case "claim":
           events.push(route);
-          return options.claim?.() ?? claimReply();
+          return options.claim?.() ?? (options.trial ? trialClaimReply(options.patch) : claimReply());
+        case "artifact":
+          events.push(route);
+          return options.artifact?.() ?? artifactReply(options.patch);
+        case "artifact-verified":
+        case "stage-verified":
+          events.push(route);
+          assert.deepEqual(JSON.parse(String(init.body)), proof);
+          return options.proof?.() ?? reply(204);
         case "bundle":
           events.push(route);
           return options.bundle?.() ?? reply(200, bundle);
         case "launch":
           events.push(route);
-          return options.launch?.() ?? reply(204);
+          return options.launch?.() ?? (options.trial ? reply(200, JSON.stringify({ local_image_id: imageId })) : reply(204));
         case "result":
           events.push(route);
           results.push(JSON.parse(String(init.body)));
@@ -128,9 +150,10 @@ function fixture(options: {
           assert.equal(spec.config.Image, imageId);
           return { id: "f".repeat(64) };
         },
-        async startAndWait(id, input) {
+        async startAndWait(id, input, _signal, trial) {
           events.push("start");
           assert.equal(id, "f".repeat(64));
+          assert.equal(trial, options.trial ? true : undefined);
           assert.deepEqual(JSON.parse(input.toString()), { ...manifest, files: [] });
           options.onStart?.();
           return options.frame ?? { kind: "setup_failed" };
@@ -139,14 +162,19 @@ function fixture(options: {
     },
     async acquire(input) {
       events.push("acquire");
-      assert.deepEqual(input, { repoUrl, authorization, sha: commit });
+      assert.deepEqual(input, {
+        repoUrl, authorization, sha: commit,
+        ...(options.trial ? { treeSha: proof.tree_sha, patch: options.patch ?? trialPatch } : {}),
+      });
     },
     async retireAcquisition() {
       events.push("retire-acquisition");
     },
     async stage(input, timeoutMs) {
       events.push("stage");
-      assert.deepEqual(input, { commit, files: manifest.files });
+      assert.deepEqual(input, {
+        commit, files: manifest.files, ...(options.trial ? { treeSha: proof.tree_sha } : {}),
+      });
       assert.ok(timeoutMs > 0 && timeoutMs <= 120_000);
       return "/var/lib/uzi-holdout/stage";
     },
@@ -158,6 +186,32 @@ function claimReply(overrides: Record<string, unknown> = {}) {
   return reply(200, JSON.stringify({
     ...receipt, deadline_at: new Date(Date.now() + 298_000).toISOString(), ...overrides,
   }));
+}
+
+function trialClaimReply(patch: Buffer = trialPatch, overrides: Record<string, unknown> = {}) {
+  const { source: _source, ...common } = receipt;
+  return reply(200, JSON.stringify({
+    ...common,
+    ...proof,
+    trial: true,
+    trial_id: "eeeeeeee-1111-4111-8111-eeeeeeeeeeee",
+    patch_sha: createHash("sha256").update(patch).digest("hex"),
+    local_image_id: imageId,
+    deadline_at: new Date(Date.now() + 298_000).toISOString(),
+    ...overrides,
+  }));
+}
+
+function artifactReply(patch: Buffer = trialPatch) {
+  return new Response(new Uint8Array(patch), {
+    status: 200,
+    headers: {
+      "cache-control": "no-store",
+      "content-type": "application/octet-stream",
+      "X-Uzi-Holdout-Repo": repoUrl,
+      "X-Uzi-Holdout-Authorization": authorization,
+    },
+  });
 }
 
 const completed = (exitCode: number, declaredCase: "passed" | "failed" | "invalid"): Frame =>
@@ -180,6 +234,83 @@ test("executes exactly one stage and reservation and submits only fixed launcher
     assert.ok(Number.isInteger(elapsed_ms) && elapsed_ms >= 0 && elapsed_ms <= 180_000);
     assert.deepEqual(outcome, expected);
   }
+});
+
+const trialPreparation = [
+  "claim", "inspect", "artifact", "acquire", "inspect", "artifact-verified", "bundle", "stage",
+  "retire-acquisition", "stage-verified",
+];
+
+test("V2 binds the frozen patch, stage proofs and launch grant before emitting typed results", async () => {
+  for (const [frame, expected] of [
+    [completed(0, "passed"), { verdict: "pass", evidence: { build_succeeded: true, exit_code: 0, declared_case: "passed" } }],
+    [completed(1, "failed"), { verdict: "fail", evidence: { build_succeeded: true, exit_code: 1, declared_case: "failed" } }],
+    [completed(0, "failed"), { verdict: "ungradable", reason: "inconsistent_result", evidence: { build_succeeded: true, exit_code: 0, declared_case: "failed" } }],
+    [completed(1, "invalid"), { verdict: "ungradable", reason: "setup_failed", evidence: { build_succeeded: true, exit_code: 1, declared_case: "invalid" } }],
+    [{ kind: "compile_failed" }, { verdict: "fail", reason: "compile_failed", evidence: { build_failure: "compile_failed" } }],
+    [{ kind: "dependency_unavailable" }, { verdict: "ungradable", reason: "dependency_unavailable", evidence: { build_failure: "dependency_unavailable" } }],
+    [{ kind: "oom" }, { verdict: "ungradable", reason: "oom" }],
+    [{ kind: "setup_failed" }, { verdict: "ungradable", reason: "setup_failed" }],
+  ] as const) {
+    const { deps, events, results } = fixture({ trial: true, frame });
+    assert.equal(await runHoldoutWorker(trialArgs, env, deps), 0);
+    assert.deepEqual(events, [...trialPreparation, "launch", "create", "start", "result"]);
+    assert.equal(results.length, 1);
+    const { elapsed_ms, ...outcome } = results[0] as { elapsed_ms: number };
+    assert.ok(Number.isInteger(elapsed_ms) && elapsed_ms >= 0 && elapsed_ms <= 180_000);
+    assert.deepEqual(outcome, expected);
+  }
+});
+
+test("V2 execution timeout takes precedence over late passing evidence", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { deps, events, results } = fixture({
+    trial: true,
+    onStart: () => t.mock.timers.tick(180_000),
+    frame: completed(0, "passed"),
+  });
+  assert.equal(await runHoldoutWorker(trialArgs, env, deps), 0);
+  assert.deepEqual(events, [...trialPreparation, "launch", "create", "start", "result"]);
+  assert.deepEqual(results, [{ verdict: "ungradable", reason: "timeout", elapsed_ms: 180_000 }]);
+});
+
+test("V2 accepts empty frozen patches and rejects tampering before acquisition", async () => {
+  const empty = fixture({ trial: true, patch: Buffer.alloc(0) });
+  assert.equal(await runHoldoutWorker(trialArgs, env, empty.deps), 0);
+  assert.deepEqual(empty.events, [...trialPreparation, "launch", "create", "start", "result"]);
+
+  const tampered = fixture({ trial: true, artifact: () => artifactReply(Buffer.from("different")) });
+  assert.equal(await runHoldoutWorker(trialArgs, env, tampered.deps), 0);
+  assert.deepEqual(tampered.events, ["claim", "inspect", "artifact", "result"]);
+  assert.deepEqual(tampered.results, [{ verdict: "ungradable", reason: "setup_failed", elapsed_ms: 0 }]);
+
+  const oversized = fixture({ trial: true, artifact: () => artifactReply(Buffer.alloc(2 * 1024 ** 2 + 1)) });
+  assert.equal(await runHoldoutWorker(trialArgs, env, oversized.deps), 1);
+  assert.deepEqual(oversized.events, ["claim", "inspect", "artifact"]);
+});
+
+test("V2 rejects mixed receipts, unknown images, refused proofs and mismatched launch grants", async () => {
+  const mixed = fixture({ trial: true, claim: () => trialClaimReply(trialPatch, { source: receipt.source }) });
+  assert.equal(await runHoldoutWorker(trialArgs, env, mixed.deps), 1);
+  assert.deepEqual(mixed.events, ["claim"]);
+
+  const anotherImage = "sha256:" + "f".repeat(64);
+  const localMismatch = fixture({ trial: true, claim: () => trialClaimReply(trialPatch, { local_image_id: anotherImage }) });
+  assert.equal(await runHoldoutWorker(trialArgs, env, localMismatch.deps), 0);
+  assert.deepEqual(localMismatch.events, ["claim", "inspect", "result"]);
+
+  const earlyRefusal = fixture({ trial: true, proof: () => reply(409) });
+  assert.equal(await runHoldoutWorker(trialArgs, env, earlyRefusal.deps), 1);
+  assert.deepEqual(earlyRefusal.events, trialPreparation.slice(0, 6));
+
+  let proofCount = 0;
+  const lateRefusal = fixture({ trial: true, proof: () => reply(++proofCount === 1 ? 204 : 409) });
+  assert.equal(await runHoldoutWorker(trialArgs, env, lateRefusal.deps), 1);
+  assert.deepEqual(lateRefusal.events, trialPreparation);
+
+  const unapproved = fixture({ trial: true, launch: () => reply(200, JSON.stringify({ local_image_id: anotherImage })) });
+  assert.equal(await runHoldoutWorker(trialArgs, env, unapproved.deps), 1);
+  assert.deepEqual(unapproved.events, [...trialPreparation, "launch"]);
 });
 
 test("uses the reserved result window after the preparation deadline has passed", async () => {

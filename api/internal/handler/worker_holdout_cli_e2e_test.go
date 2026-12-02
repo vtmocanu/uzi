@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -71,7 +72,7 @@ func startHoldoutCLIRouteHarness(t *testing.T, router http.Handler, ownerPath, t
 	t.Cleanup(cancel)
 	done := make(chan holdoutCLIOutput, 1)
 	cmd := exec.CommandContext(ctx, binary, "eval", "holdout", "verify", evalID.String(), "--json") //nolint:gosec // Explicit test-built executable and fixed synthetic command.
-	cmd.Env = []string{"UZI_URL=" + server.URL, "UZI_TOKEN=" + token, "SSL_CERT_FILE=" + caFile, "XDG_CONFIG_HOME=" + t.TempDir()}
+	cmd.Env = []string{"UZI_URL=" + server.URL, "UZI_TOKEN=" + token, "SSL_CERT_FILE=" + caFile, "XDG_CONFIG_HOME=" + t.TempDir(), "TMPDIR=" + os.Getenv("TMPDIR")}
 	go func() {
 		out, err := cmd.Output()
 		done <- holdoutCLIOutput{stdout: out, err: err}
@@ -92,7 +93,12 @@ func (h *holdoutCLIRouteHarness) obtainQueue(t *testing.T) *httptest.ResponseRec
 	return nil
 }
 
-func (h *holdoutCLIRouteHarness) runWorker(t *testing.T, attempt, run, worker uuid.UUID, image, token, podUID string) {
+type baseHoldoutDriverInput struct {
+	sha               string
+	missingDependency bool
+}
+
+func (h *holdoutCLIRouteHarness) runWorker(t *testing.T, attempt, run, worker uuid.UUID, image, token, podUID string, inputs ...baseHoldoutDriverInput) {
 	t.Helper()
 	agentDir, err := filepath.Abs("../../../agent")
 	if err != nil {
@@ -109,14 +115,35 @@ func (h *holdoutCLIRouteHarness) runWorker(t *testing.T, attempt, run, worker uu
 	cmd.Dir = agentDir
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
+		"TMPDIR=" + os.Getenv("TMPDIR"),
 		"UZI_API_URL=" + h.url,
 		"NODE_EXTRA_CA_CERTS=" + h.caFile,
 		"UZI_POD_UID=" + podUID,
 		"UZI_WORKER_TOKEN_FILE=" + tokenFile,
 		"DOCKER_HOST=unix:///run/dind/docker.sock",
 	}
+	if len(inputs) == 1 {
+		cmd.Env = append(cmd.Env, "UZI_HOLDOUT_FIXTURE_BASE_SHA="+inputs[0].sha)
+		if inputs[0].missingDependency {
+			cmd.Env = append(cmd.Env, "UZI_HOLDOUT_FIXTURE_MISSING_DEPENDENCY=1")
+		}
+	}
 	if err := cmd.Run(); err != nil {
 		t.Fatal("fake-backed one-shot worker did not report success")
+	}
+}
+
+func (h *holdoutCLIRouteHarness) wantMissingDependency(t *testing.T) {
+	t.Helper()
+	select {
+	case done := <-h.done:
+		var exit *exec.ExitError
+		if !errors.As(done.err, &exit) || !bytes.Contains(exit.Stderr, []byte("base_setup_failed: choose an approved image with the base's offline prerequisites")) {
+			t.Fatal("compiled CLI did not explain how to choose offline base prerequisites")
+		}
+		t.Log("compiled CLI returned the approved-image guidance for the real worker's base setup refusal")
+	case <-time.After(20 * time.Second):
+		t.Fatal("compiled CLI did not receive the terminal base setup result")
 	}
 }
 
