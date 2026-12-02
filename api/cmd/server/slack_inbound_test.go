@@ -26,4 +26,20 @@ func TestSlackInboundWiringPassesInteractive(t *testing.T) {
 	if i.Views == nil {
 		t.Error("a view router must be wired")
 	}
+
+	// A live run card press (PRD #4846) draws on the per-user flood window in the interactive
+	// transport, which reads Interactive.Limiter and nothing else; CardActions holds no limiter. So
+	// the window the Interactive holds must be the one the Replier and the question buttons use: a
+	// budget spent on the shared instance is spent for the Interactive's card presses too.
+	const card = "Ucard"
+	spent := 0
+	for lim.Allow(card) {
+		spent++
+	}
+	if spent != 20 {
+		t.Fatalf("the shared limiter admitted %d events in a window, want its 20-per-minute budget", spent)
+	}
+	if i.Limiter.Allow(card) {
+		t.Error("a card press must draw on the shared limiter passed to newSlackInbound: its budget was spent, yet the Interactive's window admitted another event")
+	}
 }

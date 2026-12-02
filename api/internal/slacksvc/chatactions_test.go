@@ -41,8 +41,10 @@ type fakeChatActionSubmitter struct {
 	startedRun uuid.UUID
 	startErr   error
 
-	cancels   []endCall
-	cancelErr error
+	cancels       []endCall
+	cancelReasons []string
+	cancelFences  []*CardFence
+	cancelErr     error
 
 	ends         []endCall
 	endErr       error
@@ -78,9 +80,11 @@ func (f *fakeChatActionSubmitter) StartRunFromCard(_ context.Context, userID uui
 	f.starts = append(f.starts, startCall{userID, repoPath, issueIID})
 	return f.startedRun, f.startErr
 }
-func (f *fakeChatActionSubmitter) CancelRunFromCard(_ context.Context, userID, runID uuid.UUID) error {
+func (f *fakeChatActionSubmitter) CancelRunFromCard(_ context.Context, userID, runID uuid.UUID, reason string, fence *CardFence) (bool, error) {
 	f.cancels = append(f.cancels, endCall{userID, runID})
-	return f.cancelErr
+	f.cancelReasons = append(f.cancelReasons, reason)
+	f.cancelFences = append(f.cancelFences, fence)
+	return true, f.cancelErr
 }
 func (f *fakeChatActionSubmitter) EndChat(_ context.Context, userID, runID uuid.UUID) error {
 	f.ends = append(f.ends, endCall{userID, runID})
@@ -534,6 +538,10 @@ func TestChatActionCancelRun(t *testing.T) {
 
 	if len(sub.cancels) != 1 || sub.cancels[0].runID != runID || sub.cancels[0].userID != user.ID {
 		t.Fatalf("cancel mis-routed: %+v", sub.cancels)
+	}
+	// The chat cancel card keeps today's behaviour: no stop reason and no card fence (PRD #4846 D3).
+	if sub.cancelReasons[0] != "" || sub.cancelFences[0] != nil {
+		t.Fatalf("chat cancel must pass reason %q and a nil fence, got %q and %+v", "", sub.cancelReasons[0], sub.cancelFences[0])
 	}
 	if len(fp.updateBlocks) != 1 || len(fp.updateBlocks[0].actionIDs) != 0 {
 		t.Fatalf("card should be edited button-free on cancel, got %+v", fp.updateBlocks)
