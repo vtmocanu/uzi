@@ -303,6 +303,8 @@ test("the 180-second deadline aborts an in-flight launcher and returns cleanup i
 
 test("trial execution times out only after launch authority returns", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
   const requesting = deferred<AbortSignal>();
   const grant = deferred<boolean>();
   const running = deferred<AbortSignal>();
@@ -323,11 +325,12 @@ test("trial execution times out only after launch authority returns", async (t) 
   t.mock.timers.tick(180_000);
   assert.equal(prelaunch.aborted, false);
   assert.equal(requests.length, 0);
+  now = 3_500;
   grant.resolve(true);
   const execution = await running.promise;
-  t.mock.timers.tick(179_000);
+  t.mock.timers.tick(176_499);
   assert.equal(execution.aborted, false);
-  t.mock.timers.tick(1_000);
+  t.mock.timers.tick(1);
   assert.equal(execution.aborted, true);
   assert.deepEqual(await pending, {
     verdict: "timeout",

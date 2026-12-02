@@ -120,7 +120,14 @@ func TestTrialHoldoutResultSettlementMatrixLiveDB(t *testing.T) {
 				body, err := json.Marshal(proof)
 				must(err)
 				p.worker(t, http.MethodPost, "/stage-verified", claim.ClaimGeneration, string(body), http.StatusNoContent)
+				const invalidOverlay = `{"verdict":"ungradable","reason":"overlay_conflict","elapsed_ms":4}`
+				if tc.name == "pass" {
+					p.worker(t, http.MethodPost, "/result", claim.ClaimGeneration, invalidOverlay, http.StatusConflict)
+				}
 				p.worker(t, http.MethodPost, "/launch", claim.ClaimGeneration, "", http.StatusOK)
+				if tc.name == "pass" {
+					p.worker(t, http.MethodPost, "/result", claim.ClaimGeneration, invalidOverlay, http.StatusConflict)
+				}
 			}
 			cleanupFirst := tc.name == "cleanup before spend settlement"
 			if tc.name == "lost launch reply" || cleanupFirst {

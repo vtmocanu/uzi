@@ -40,8 +40,8 @@ func newHoldoutTrialExecutables(t *testing.T, router http.Handler, ownerToken, b
 	if h.cli != "" && !filepath.IsAbs(h.cli) {
 		t.Fatal("UZI_HOLDOUT_E2E_CLI must name an absolute executable path")
 	}
-	if !filepath.IsAbs(h.acquisition) {
-		t.Fatal("mounted M2 proof requires UZI_HOLDOUT_E2E_ACQUISITION to name an absolute test executable path")
+	if h.acquisition != "" && !filepath.IsAbs(h.acquisition) {
+		t.Fatal("UZI_HOLDOUT_E2E_ACQUISITION must name an absolute test executable path")
 	}
 	h.offlineImages = t.TempDir()
 	for _, digest := range []string{image, missingImage} {

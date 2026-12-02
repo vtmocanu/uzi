@@ -310,9 +310,9 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 	if maxPairwise != 2 {
 		t.Fatalf("pairwise runs = %d, want 2", maxPairwise)
 	}
-	for i := range len(running.Trials) + int(maxPairwise) {
+	for range running.Trials {
 		advance()
-		modelWorker.grade(t, i >= len(running.Trials))
+		modelWorker.grade(t, false)
 	}
 	pending := decodeHoldoutReply[evalsvc.Report](t, callOwner(http.MethodGet, evalPath+"/report", "", http.StatusOK))
 	if pending.Status != "grading" || len(pending.Grades) != 2 {
@@ -351,6 +351,21 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 		}
 		assertNoHoldoutModelInput(t, "recovery archive summary", archives.Body.Bytes())
 		advance()
+	}
+
+	beforePairwise := decodeHoldoutReply[evalsvc.Report](t, callOwner(http.MethodGet, evalPath+"/report", "", http.StatusOK))
+	if beforePairwise.Status != "grading" || len(beforePairwise.Trials) != 2 {
+		t.Fatal("settled holdouts should wait for pairwise grading")
+	}
+	conflict := beforePairwise.Trials[1]
+	if conflict.Holdout == nil || conflict.Holdout.Reason == nil ||
+		*conflict.Holdout.Reason != "overlay_conflict" || conflict.ModelVerdict == nil || *conflict.ModelVerdict != "pass" ||
+		conflict.JoinedVerdict == nil || *conflict.JoinedVerdict != "ungraded" {
+		t.Fatal("joined overlay conflict did not remain a model pass while grading")
+	}
+	for range maxPairwise {
+		advance()
+		modelWorker.grade(t, true)
 	}
 
 	eval, err = fixture.q.GetEvalForOwner(ctx, store.GetEvalForOwnerParams{ID: draft.ID, OwnerUserID: owner})
@@ -460,6 +475,9 @@ func (w holdoutReportModelWorker) grade(t *testing.T, pairwise bool) {
 		t.Fatalf("grader input omitted the public issue body (pairwise=%v)", pairwise)
 	}
 	assertNoHoldoutModelInput(t, "grader input", rec.Body.Bytes())
+	if bytes.Contains(rec.Body.Bytes(), []byte("overlay_conflict")) {
+		t.Fatal("grader input contained the settled holdout reason")
+	}
 	assertNoHoldoutModelInput(t, "grader prompt", []byte(input.Prompt))
 	assertNoHoldoutModelInput(t, "grader patch", input.Patch)
 	for _, artifact := range input.Artifacts {

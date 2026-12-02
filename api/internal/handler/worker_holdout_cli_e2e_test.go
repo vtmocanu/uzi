@@ -93,12 +93,7 @@ func (h *holdoutCLIRouteHarness) obtainQueue(t *testing.T) *httptest.ResponseRec
 	return nil
 }
 
-type baseHoldoutDriverInput struct {
-	sha               string
-	missingDependency bool
-}
-
-func (h *holdoutCLIRouteHarness) runWorker(t *testing.T, attempt, run, worker uuid.UUID, image, token, podUID string, inputs ...baseHoldoutDriverInput) {
+func (h *holdoutCLIRouteHarness) runWorker(t *testing.T, attempt, run, worker uuid.UUID, image, token, podUID string) {
 	t.Helper()
 	agentDir, err := filepath.Abs("../../../agent")
 	if err != nil {
@@ -121,12 +116,6 @@ func (h *holdoutCLIRouteHarness) runWorker(t *testing.T, attempt, run, worker uu
 		"UZI_POD_UID=" + podUID,
 		"UZI_WORKER_TOKEN_FILE=" + tokenFile,
 		"DOCKER_HOST=unix:///run/dind/docker.sock",
-	}
-	if len(inputs) == 1 {
-		cmd.Env = append(cmd.Env, "UZI_HOLDOUT_FIXTURE_BASE_SHA="+inputs[0].sha)
-		if inputs[0].missingDependency {
-			cmd.Env = append(cmd.Env, "UZI_HOLDOUT_FIXTURE_MISSING_DEPENDENCY=1")
-		}
 	}
 	if err := cmd.Run(); err != nil {
 		t.Fatal("fake-backed one-shot worker did not report success")

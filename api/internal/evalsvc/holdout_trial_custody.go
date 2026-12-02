@@ -156,13 +156,14 @@ func (s *Service) FinishTrialHoldout(ctx context.Context, id HoldoutCustodyIdent
 		return err
 	}
 	earlySetup := !atCap && result.Evidence == nil && result.Reason == "setup_failed"
-	overlayConflict := !atCap && result.Evidence == nil && result.Reason == "overlay_conflict"
+	overlayConflict := result.Reason == "overlay_conflict"
 	tag, err := tx.Exec(ctx, `UPDATE eval_holdout_attempts a SET state='finished'
 		WHERE id=$1 AND (
-		  (launch_reserved_at IS NOT NULL AND stage_verified_at IS NOT NULL)
+		  (launch_reserved_at IS NOT NULL AND stage_verified_at IS NOT NULL AND NOT $3::boolean)
 		  OR (launch_reserved_at IS NULL AND ($2::boolean
-		    OR ($3::boolean AND artifact_verified_at IS NOT NULL AND bundle_validated_at IS NOT NULL))))`+
-		holdoutResultTimeFence, id.AttemptID, earlySetup, overlayConflict)
+		    OR ($3::boolean AND NOT $4::boolean AND stage_verified_at IS NULL
+		      AND artifact_verified_at IS NOT NULL AND bundle_validated_at IS NOT NULL))))`+
+		holdoutResultTimeFence, id.AttemptID, earlySetup, overlayConflict, atCap)
 	if err != nil {
 		return err
 	}
@@ -197,7 +198,7 @@ func (r HoldoutVerificationResult) validTrial() bool {
 		}
 		switch e.BuildFailure {
 		case "compile_failed":
-			return r.Verdict == "fail" && (r.Reason == "" || r.Reason == "compile_failed")
+			return r.Verdict == "fail" && r.Reason == "compile_failed"
 		case "dependency_unavailable":
 			return r.Verdict == "ungradable" && r.Reason == "dependency_unavailable"
 		default:

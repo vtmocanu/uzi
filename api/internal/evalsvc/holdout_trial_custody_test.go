@@ -27,6 +27,7 @@ func TestTrialHoldoutResultEvidence(t *testing.T) {
 		{"pass with no proof", "pass", "", nil, false},
 		{"incorrect exit status", "fail", "", mismatch, false},
 		{"generic build diagnostic", "fail", "compile_failed", nil, false},
+		{"unlabelled compiler failure", "fail", "", &HoldoutVerificationEvidence{BuildFailure: "compile_failed"}, false},
 		{"unconfirmed dependency", "ungradable", "dependency_unavailable", nil, false},
 		{"base-only verdict", "red", "", failure, false},
 	} {
