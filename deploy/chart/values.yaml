@@ -302,26 +302,35 @@ api:
       # limit): raise it when you raise sizeLimit, and keep a set limit at or above it.
       ephemeral-storage: 2560Mi
     limits:
-      # 512Mi -> 1Gi (PRD #122 M8). On top of that steady state, the M8 checkpoint
-      # push broker (pushbroker) spikes ~194 MB RSS per publish
-      # (a shallow go-git base fetch + thin-pack apply + push; the pre-shallow full
-      # fetch spiked 742 MB and OOM-killed this pod). 1Gi is headroom for a few
-      # CONCURRENT publishes (single-publish already fits under 512Mi post-shallow-fix).
+      # 1Gi -> 6Gi (issue #4910). The api's checkpoint publication paths (the push broker,
+      # pushbroker) hold at most ONE live checkpoint upload plus up to FOUR held or terminal
+      # publications at once. The live publish route admits one upload at a time per api
+      # process (a request that finds the slot taken after a 3 s wait is drained and
+      # answered 200 skipped "busy", not queued), and the held-publication and
+      # terminal-preservation routes share a pool of 4 slots, one per worker. Both caps are
+      # fixed in code, not chart values; a release that raises one must raise this limit
+      # with it. How the single live slot is shared between runs is a fairness question
+      # tracked as #3892.
       #
-      # The api now caps that concurrency itself (issue #4910): the live checkpoint publish
-      # route admits ONE upload at a time per api process (a request that finds the slot
-      # taken after a 3 s wait is drained and answered 200 skipped "busy", not queued), and
-      # the held-publication and terminal-preservation routes share a pool of 4 slots, one
-      # per worker. An admitted upload holds its pack, up to 64 MiB, in memory on top of the
-      # broker's spike. Both caps are fixed in code, not chart values; a release that raises
-      # one must raise this limit with it. How the single live slot is
-      # shared between runs is a fairness question tracked as #3892.
+      # 6Gi is sized from the memory evidence measured for issue #4910: the worst measured
+      # overlap of those five publications plus the measured per-request terms gives
+      # G ~= 3.9 GiB (3983 MiB); the GOMEMLIMIT below sits ~1.5 GiB (39%) above G. G holds
+      # within the tested range only: delta chains up to depth 50, a largest object up to
+      # 96 MiB, up to 500,000 fetched objects and up to 200,001 advertised refs. Beyond that
+      # range memory is NOT bounded (deep delta chains, huge objects and a very large ref
+      # advertisement can still take the api past this limit and OOM-kill it).
       #
-      # The chart renders the api's GOMEMLIMIT as 90% of this limit (since #4910), so the Go
-      # GC collects harder as the heap nears the limit instead of growing past it between
-      # collections. It is skipped when this limit is unset or its spelling is not one the
-      # chart parses, and api.config / api.secretEnv GOMEMLIMIT overrides it.
-      memory: 1Gi
+      # requests.memory above stays 320Mi, so the pod is burstable: running above that
+      # request raises the api's eviction risk under node memory pressure. Lowering this
+      # limit needs a re-measurement: see docs/configuration.md "API memory budget" and
+      # scripts/broker-mem-evidence.sh.
+      #
+      # The chart renders the api's GOMEMLIMIT as 90% of this limit (since #4910; 5798205849
+      # bytes, ~5.4 GiB, at 6Gi), so the Go GC collects harder as the heap nears the limit
+      # instead of growing past it between collections. It is skipped when this limit is
+      # unset or its spelling is not one the chart parses, and api.config / api.secretEnv
+      # GOMEMLIMIT overrides it.
+      memory: 6Gi
   # The api Service. Named "api" (see uzi.apiServiceName) so the web nginx
   # `proxy_pass http://api:8080` resolves it — same-origin, no CORS.
   service:

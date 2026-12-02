@@ -166,3 +166,218 @@ therefore strictly stronger.
   needs a Forge-interface change across both drivers and five test fakes. The
   pack-shipping broker preserves real history and stays fast-forward-compatible with
   the final push.
+
+## Extension (2026-12-02, #4910): disk-backed request scratch, publication slots and the api memory budget
+
+**Problem.** The broker built every request's object store in memory, and the api admitted
+any number of live checkpoint uploads at once. The container limit (`1Gi`) was sized for
+"a few concurrent publishes". Measured on the commit before this change (the in-memory
+store), one live publish of a repository whose tip holds a delta chain of depth 50 of
+32 MiB objects (with a near-cap upload) took 3167 MiB of gate memory by itself, the heap
+grew about 1.4 bytes per byte of fetched tip and about 5 bytes per byte of the largest
+object, and five overlapping publications of that repository (one live, two held, two
+terminal) were OOM-killed in an 8 GiB container. The owner chose a
+**disk-backed object store** over refusing individual large objects or writing a custom
+indexer, and measured the result before fixing the limit. The operator-facing form of all of
+this is [docs/configuration.md](../docs/configuration.md#api-memory-budget-issue-4910).
+
+### Decisions
+
+1. **Disk-backed, request-scoped scratch on an `os.Root` handle.** Each request gets a
+   private `req-<32 hex>` directory under `<UZI_BROKER_SCRATCH_DIR>/uzi-pushbroker`, which
+   is `0700`, a real directory owned by the api's user, and held under an exclusive lock
+   taken at boot (two processes must never share a scratch root). go-git runs on a
+   billy adapter over the request's `*os.Root`, so every access is relative to the handle
+   and a swapped directory or symlink cannot redirect it. The adapter returns `os.Root`'s
+   errors unwrapped (go-git detects absence with `os.IsNotExist`, which does not see through
+   `%w`) and reports root-relative `Name()`s (go-git reopens files by name). Boot removes
+   the `req-<32 hex>` directories a crashed process left. A held or terminal prepared pack
+   owns its open store until after its send, so scratch occupancy extends through the send
+   (R2). The store settings are kept (`ExclusiveAccess` false, `KeepDescriptors` true,
+   `LargeObjectThreshold` 1 MiB, object LRU 8 MiB): no tuning was measured, so no default
+   changed. `newOriginRemote`, `eval_fetch`, the eval artifact publication and `agentsource`
+   still use an in-memory store.
+2. **Install after fetch success.** A fetched pack is written to a reserved temporary file
+   and indexed synchronously, only after `FetchContext` returns nil. A cut connection, a
+   fetch error, a done context or `already up to date` installs nothing, and no go-git
+   goroutine touches the store. The worker's pack is applied through
+   `packfile.NewParserWithStorage` under a recover that turns a panic into `ErrPackInvalid`;
+   thin-pack acceptance is unchanged.
+3. **Ancestry fails closed through the advertised set and an I/O latch.** `resolveHash`
+   became `resolveExpected(repo, name, expected)`. A ref the fetch did not advertise
+   resolves to the zero hash (absent), as before. A ref it advertised and fetched must
+   resolve to a non-zero hash: any error, `ErrReferenceNotFound` included, fails `Publish`
+   before the ancestry checks and before the send. This closes a fail-open: go-git's
+   `DotGit.Ref` turns any loose-ref read failure into a `packed-refs` lookup, a request
+   store has no `packed-refs`, and that lookup returned a bare `ErrReferenceNotFound`
+   that the old rule read as "the ref is absent". A separate **I/O latch** records the errors
+   the request's OS calls return (not `io.EOF`, not-exist, exist, the adapter's own budget
+   refusals, or `ENOSPC`/`EDQUOT`), logs the first errno once per request, and is checked,
+   deferred, on every pre-send return of `Publish`, `prepareFetchedPack`, `PrepareHeldPack`
+   and `PrepareTerminalPack`, and once before the send. A set latch turns the result into
+   `ErrScratchIO` (live `500`; held and terminal `forge_unavailable`, retryable) and
+   releases the store, so a disk error the latch records does not become a stored
+   `foreign_tip`, `pack_invalid` or `ci_config_guard` refusal. Budget and `ENOSPC` sentinels
+   and context errors keep their precedence.
+4. **A 500,000 fetched-object cap.** The broker checks the declared object count once the
+   first 12 bytes of the pack header have accumulated, and again before parsing, and
+   aborts the fetch above `maxFetchedObjects = 500_000`. The cap bounds the parser's
+   per-object index metadata, which the disk budget does not limit (it reuses
+   the terminal walk's 500,000-object precedent). The refusal is `ErrFetchedPackTooLarge`,
+   answered as `busy` (R2). **Contract change:** the cap counts the union of the depth-1
+   base snapshots, so a terminal tip whose fetched bases alone exceed 500,000 objects now
+   gets the retryable `429` `busy` instead of the definitive `422` `walk_too_large`; a tip
+   that exceeds the count only because of the worker's pack still gets `422`.
+5. **Margin accounting, not a filesystem-proof bound.** The broker reserves bytes before
+   each write (chunks of at most 1 MiB, plus one measured allocation unit per file or
+   directory created), against the request budget and the process total under one mutex, and
+   after each phase (fetch-and-install, worker-pack apply), on success and error exits alike,
+   raises the request's charge to the walked `st_blocks` of its own directory. A charge is
+   lowered only by a verified cleanup (or by a `begin()` that created nothing); a cleanup that
+   cannot be verified stays charged in a retry list that a background loop drains. In the
+   chart the process total is 50% of the volume's `sizeLimit` and one request gets the
+   smaller of 1 GiB and that total. Allocation the reservations under-count until the next
+   reconciliation is covered only by the margin (R7).
+   A refusal on any of these grounds is answered before anything is sent: the live publish
+   answers `200` `skipped: busy`, and held and terminal answer the slot refusal's own
+   `429` `busy`, before any publication row, invoke marker or terminal binding exists
+   ([ADR-2545](2545-failed-run-held-publication.md), [ADR-4007](4007-terminal-preservation.md)).
+6. **One live upload at a time, and a `200` `busy` skip.** `POST /api/worker/runs/{id}/publish`
+   admits one upload per api process. A request that finds the slot taken after a 3 s wait
+   has its body drained (capped at the pack limit, never buffered) and gets `200`
+   `{"published": false, "ref": "", "skipped": "busy"}` rather than queueing: the live
+   checkpoint is best effort, and the worker sends a busy skip once, records no tip and never
+   treats it as confirmed, so a later checkpoint attempt publishes the work. The slot is taken
+   before the body is read and held through the publish's return, its detached tail included,
+   and a client that cancels does not free it.
+   Held and terminal keep their existing pool of four, one in flight per worker. The two caps
+   are fixed in code: a release that raises either must raise the api memory limit with it.
+7. **`GOMEMLIMIT` at 90% of the memory limit** in the chart, so the collector works harder
+   before the container limit instead of growing past it between collections. It is a soft
+   limit and does not replace sizing the limit.
+8. **The api memory limit is `6Gi`, set from measured evidence.** The first measurement
+   pass ran at the previous `1Gi` limit and fired the owner gate (see "Budget"); the owner
+   raised the limit rather than cut the slots, and the limit was set from the completed
+   evidence with headroom over the measured `G`.
+
+### Stated ceiling and tested range
+
+The ceiling is stated for the tested range only. Its terms are the fixed ones (the 96 MiB
+parser cache, the object LRU, pools), the object-count term (bytes of index metadata per
+object, up to the 500,000 cap), the largest-object transient, the delta-chain transient by
+depth, the copy of the worker's pack, and the open store during the send. Measured shapes:
+heap is flat in fetched tip bytes (2.7 to 3.1 MiB from 16 to 256 MiB of tip, against 23 to
+361 MiB before); the count term is linear up to the cap (about 499 B per object, 237.9 MiB at
+500,000 objects, against about 732 B and 349.2 MiB before); the largest object costs about
+1.0 B per B (97.6 MiB at 96 MiB, against 468.5 MiB before); a delta chain grows the heap
+with its depth, sublinearly in the range measured (depth 1 to 50 is a factor of 10.1 at 8 MiB
+objects and 4.6 at 32 MiB objects; depth 50 of 32 MiB objects is 448.4 MiB, against
+2742.1 MiB before).
+
+| Axis | Tested up to | Beyond it |
+|---|---|---|
+| Delta chain depth | 50 (measured on a host-side replica of the fixture, not on the installed pack) | Not bounded (R1) |
+| Largest object | 96 MiB | Not bounded (R1) |
+| Fetched objects | 500,000, measured directly | Bounded by the cap |
+| Advertised refs | 200,001 (live, held); 12,001 (terminal, whose discovery is capped at 1 MiB) | Not bounded on live and held (R8) |
+| Worker pack | about 59 MiB near-cap, and a 50,000-object pack | The pack caps |
+| Terminal body | the largest valid escaped body (about 90.5 MB) | The body cap |
+| Overlap | 1 live with 2 held and 2 terminal through the real handlers, broker and service; 1 live with 4 held or terminal, broker only | The slot caps |
+
+### Budget
+
+The budget covers overlapping live, held and terminal publications. Measured for #4910 on one
+host (Linux 6.12, ext4, Go 1.27.4), one container per case, `GOMEMLIMIT` at 90%, single
+samples that vary by about 60 to 150 MiB run to run, with `scripts/broker-mem-evidence.sh`.
+"Gate" is `anon + shmem + kernel + sock + file_dirty + file_writeback`, and Δ is a peak minus
+the container's idle baseline. In an 8 GiB container the worst single of each kind is the
+depth-50 chain of 32 MiB objects with a near-cap worker pack: `P_live` 645.8 MiB, `P_held`
+700.1 MiB, `P_term` 696.1 MiB.
+
+`P_svc` is 43.4 MiB per call. With stub brokers the service layer costs 0.4 MiB per call, but
+the full path (real handlers, real broker, production-wired service, Postgres) cost 87.8 to
+217.2 MiB more than the broker-only mix of the same composition on the 64 MiB-tip fixture, in
+three same-set pairs, for a cause the evidence does not isolate. The gate rule says the larger
+measured value is used, so the largest gap is spread over five calls (217.2 / 5).
+
+```text
+Δ_additive = (P_live + P_svc) + 4 × (max(P_held, P_term) + P_svc) = 3663 MiB
+Δ_max      = largest Δ over every candidate case                  = 2888 to 2971 MiB
+G          = B + max(Δ_additive, Δ_max) = 320 + 3663              = 3983 MiB (3.89 GiB)
+```
+
+`B = 320 MiB` is the api's scheduling request, assumed and not measured. `Δ_max` is the
+full-path mix of 1 live, 2 held and 2 terminal on the depth-50 fixture; it sits at 84% of the
+sum of its five singles because the requests do not peak together. With the stub-broker
+`P_svc` (1.3 MiB per call) `G` is 3773 MiB, so the choice adds about 210 MiB. Out of the
+budget: the analytics spike, the eval path and `agentsource`.
+
+**Owner gate.** It fires when `G` exceeds 90% of the limit, when any case's `memory.peak`
+exceeds 90% of it, or when any case other than a deliberate harness self-test is OOM-killed.
+At `1Gi` it fired (`G` was about 3.6 GiB, a lower bound, before `P_svc` was measured). The
+owner decided to raise the limit and keep the slots at 1 live plus 4 held or terminal. The
+options not taken were fewer held or terminal slots, a bounded terminal decode, a lower
+object cap and a bounded advertisement reader. At `6Gi` the rule holds (`G` is 65% of the
+limit, `GOMEMLIMIT` is 1.5 GiB above `G`), and the disk-store build ran with no OOM and no
+reclaim at container limits of 5 GiB (13 cases, highest `memory.peak` 3094 MiB), 6 GiB (13
+cases, 2991 MiB) and 8 GiB (the 58-case matrix, 3016 MiB). The smallest limit with `G` at
+most 90% of it is 4.32 GiB. The in-memory store was OOM-killed on the same depth-50 cases at
+`1Gi` and on the full-path mix at 8 GiB.
+
+The disk store adds page cache that the in-memory store never had. A control that writes 1 GiB
+of scratch with no broker raised `memory.peak` by about 1 GiB. The dirty part counts in `G`;
+clean cache does not, and is reclaimable. Reclaim under a hard limit was observed in one run
+(the control at a `1Gi` limit completed with about 4,000 `max` events and no OOM) and is not
+guaranteed.
+
+### Residual risks
+
+- **R1. Object and chain terms are not bounded.** go-git v5.19.3's indexer inflates every
+  fetched object whole and recurses through delta chains, one buffer per level, up to
+  `maxDeltaChainDepth` = 4095. The scratch budget counts disk, not heap. The budget holds only
+  within the tested range (largest object up to 96 MiB, chain depth up to 50, up to 500,000
+  objects). The cap bounds the count term at about 251 MB per request (502 B per object
+  in an audit), but five concurrent requests at the cap would need about 1.25 GB, so the cap
+  is a safety bound, not a budget fit by itself. Measured, the worst single at the cap is
+  445 MiB of gate Δ, below the 700 MiB the budget already charges each slot for the depth-50
+  chain, so five of them (2.2 GiB, derived) fall inside the additive term. A five-way mix at
+  the cap was not run.
+- **R2. Deterministic per-request overflow.** A snapshot larger than the per-request budget
+  gets `busy` on every attempt, and each attempt holds a slot and uses shared budget while it
+  runs. The same `busy` applies to a fetched pack declaring more than 500,000 objects. A worker
+  pack near `maxPackObjects` (50,000 loose objects) charges about 200 MiB (197 MiB measured)
+  and took about 5 s to apply on ext4 in a probe (the measured case took 7.7 s end to end);
+  five at once can exhaust the 1 GiB total the chart sets by default, so ordinary packs get
+  `busy` meanwhile. A held or terminal request also keeps its scratch until after its send, up
+  to 150 s. The warning carries the repository's UUID.
+- **R3. Live slot occupancy.** Any authenticated worker can hold the one live slot for its
+  upload (up to 60 s) plus the authority's answer. How the slot is shared between runs is a
+  fairness question, tracked as #3892.
+- **R4. A cancelled run's one-shot shutdown checkpoint is skipped** after a 3 s busy wait.
+  Custody is kept.
+- **R5. Node disk.** Repository content sits on node disk while a request runs, and after a
+  crash until the next boot reclaims it.
+- **R6. Node-pressure eviction.** kubelet can evict the pod for node disk pressure before any
+  `ENOSPC`, and the broker does not control that.
+- **R7. The scratch budget is a margin.** The broker reserves bytes before writing and
+  reconciles to walked `st_blocks` after each phase. What the reservations under-count until
+  the next reconciliation (filesystem metadata, directory growth, XFS speculative
+  preallocation) is covered only by the margin: 50% of `sizeLimit` by default, at least 256Mi
+  enforced by the render. On XFS the speculative preallocation of one near-budget fetch can
+  use the whole margin transiently, and exceeding the `emptyDir` `sizeLimit` evicts the single
+  api replica. This is disclosed, not prevented; the docs advise a larger `sizeLimit` on XFS.
+- **R8. The ref advertisement is decoded without a bound** on the live and held paths, about
+  341 B of heap per ref (measured at 200,001 refs; an audit estimated 345 B, 138 MB at 400,000
+  refs). Above the measured count the term is unbounded and unmeasured.
+
+### Not shipped, not claimed
+
+- A per-object size refusal and a custom indexer (the owner's options B and C) are not built;
+  R1 stays open for them. The advertisement bound (R8) is not built on the live and held
+  paths. The live slot's fairness is #3892.
+- No filesystem-proof bound on scratch allocation (R7), and no durability or atomicity claim:
+  scratch is disposable, custody, attempts, markers and refs stay in Postgres and on the
+  forge. Recovery from a process crash or container restart with the filesystem intact is
+  claimed; recovery after storage or power loss is not.
+- The installed pack's delta depth is not part of the cited evidence (the depth is the host
+  replica's), and `B = 320 MiB` is assumed. Every figure is a single sample from one host.

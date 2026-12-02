@@ -263,14 +263,16 @@ expect_refused() {
   fi
 }
 
-# --- (a) default values: the chart's 1Gi limit derives 966367641, and only the Deployment has it
+# --- (a) default values: the chart's 6Gi limit derives 5798205849, and only the Deployment has it
+# 6Gi is 6442450944 bytes; 0.9 x that is 5798205849.6, floored to 5798205849. The 1Gi cases
+# below (966367641) pass the limit explicitly, so they stay pinned whatever the default is.
 render "$WORK/default.yaml" api-deployment.yaml || {
   echo "BROKEN: the default api-deployment render failed" >&2
   cat "$WORK/default.yaml.err" >&2
   exit 2
 }
 sanity "(a) default" "$WORK/default.yaml"
-expect_gomemlimit "(a) default values (limits.memory 1Gi)" 966367641 1Gi
+expect_gomemlimit "(a) default values (limits.memory 6Gi)" 5798205849 6Gi
 render "$WORK/cm.yaml" api-configmap.yaml || {
   echo "BROKEN: the default api-configmap render failed" >&2
   cat "$WORK/cm.yaml.err" >&2
@@ -386,7 +388,7 @@ expect_gomemlimit "(g) limits removed" ABSENT ABSENT \
   --set api.resources.limits=null
 
 # --- (h) api.config.GOMEMLIMIT: no derived entry, and the operator's value reaches the ConfigMap --
-expect_gomemlimit "(h) api.config.GOMEMLIMIT set" ABSENT 1Gi \
+expect_gomemlimit "(h) api.config.GOMEMLIMIT set" ABSENT 6Gi \
   --set-string api.config.GOMEMLIMIT=500MiB
 if ! render "$WORK/cfg.yaml" api-configmap.yaml --set-string api.config.GOMEMLIMIT=500MiB; then
   echo "BROKEN: the api.config.GOMEMLIMIT api-configmap render failed" >&2
@@ -403,11 +405,11 @@ expect_gomemlimit "(h) api.config.GOMEMLIMIT with an unsupported limit" ABSENT 1
   --set-string api.config.GOMEMLIMIT=500MiB --set-string api.resources.limits.memory=1GiB
 
 # --- (i) api.secretEnv.GOMEMLIMIT: only the secretKeyRef entry (optional: true) -----------------
-expect_gomemlimit "(i) api.secretEnv.GOMEMLIMIT set" "secret:gomemlimit-key:optional" 1Gi \
+expect_gomemlimit "(i) api.secretEnv.GOMEMLIMIT set" "secret:gomemlimit-key:optional" 6Gi \
   --set-string api.secretEnv.GOMEMLIMIT=gomemlimit-key
 expect_gomemlimit "(i) api.secretEnv.GOMEMLIMIT with a 2Gi limit" "secret:gomemlimit-key:optional" 2Gi \
   --set-string api.secretEnv.GOMEMLIMIT=gomemlimit-key --set-string api.resources.limits.memory=2Gi
-expect_gomemlimit "(i) api.config and api.secretEnv both set" "secret:gomemlimit-key:optional" 1Gi \
+expect_gomemlimit "(i) api.config and api.secretEnv both set" "secret:gomemlimit-key:optional" 6Gi \
   --set-string api.secretEnv.GOMEMLIMIT=gomemlimit-key --set-string api.config.GOMEMLIMIT=500MiB
 
 # --- (j) a different limit changes the derived value (the value is not a constant) --------------
