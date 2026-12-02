@@ -28,6 +28,7 @@ describe("PublishResponse wire contract (PRD #122 M8)", () => {
       "tip_missing",
       "pack_too_large",
       "pack_invalid",
+      "busy",
     ];
     for (const skipped of reasons) {
       const skip: PublishResponse = {

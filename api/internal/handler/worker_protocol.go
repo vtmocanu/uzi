@@ -2760,14 +2760,40 @@ func (h *Handler) WorkerListMemory(w http.ResponseWriter, r *http.Request) {
 // This is a best-effort durability path: a 500 is ignored by the worker, and the
 // benign "origin moved / unsupported" outcomes are 200 skips, not errors.
 //
+// Order (issue #4910): validation (the 400s), the deadline extension below, the live upload slot,
+// then one of two paths. With the slot the body is read and the UNCHANGED PublishAttested runs, so
+// the authority's answers (404, 409 stale_claim, 500, the 200 skips) are exactly the ones it always
+// gave. Without it the body is drained (capped at maxPackBytes, never buffered, under the same
+// deadlines), and the answer is a 200 {"published": false, "ref": "", "skipped": "busy"}; a drain
+// that fails is a 413, 408 or 400, exactly as the admitted path's body read would answer it. There
+// is no ownership gate in front of that answer: "busy" means only that there was no slot, and it
+// says nothing about the run named in the URL, which is why its log line (answerPublishBusy) names
+// that id as requested_run_id and never as run_id.
+//
+// The slot (workersvc.Service.AcquireLivePublishSlot) is a pool of one per api process that a
+// request waits up to the service's livePublishSlotWait (3 s by default) for, or until its request
+// context ends. Over HTTP/2 (what the worker negotiates on the TLS listener) a client that resets
+// its stream or drops the connection ends that context, and so the wait. Over HTTP/1.1 (the plain
+// listener) net/http does not watch the connection until the body has been read, so a departed
+// client stays in the wait like a live one: it can still be admitted, and its departure shows up
+// only at the body read, or as a cancelled context once a complete body has been read.
+// `defer release()` here keeps the slot through the body read and PublishAttested's return,
+// including the synchronous tail that outlives its context, and nothing else releases it: a client
+// that cancels while the service call is running does not free the slot. The held and terminal
+// routes have their own pool of four.
+//
 // The base listeners time a request out after 15 s, too short for an upload followed by a forge
 // push, so this route extends its own deadlines through http.NewResponseController (the
 // WorkerRunHeldPublication precedent). Every budget is measured from start, captured on handler
 // entry (before the header and query validation); the deadlines themselves are set once that
-// validation has passed:
+// validation has passed, before the slot is taken, so the slot wait, the body read and the busy
+// drain all run under them:
 //
-//	upload    60 s  read deadline start+upload: the body read (a stalled upload is a 408 and never
-//	                reaches the publisher)
+//	slot      workersvc livePublishSlotWait (3 s)  spent inside the upload window below, not added
+//	                to it: the read deadline is absolute, so a request that waited w for the slot
+//	                has upload-w left for its body, and the write deadline needs no extra term
+//	upload    60 s  read deadline start+upload: the body read, or the busy drain (a stalled upload
+//	                is a 408 and never reaches the publisher)
 //	context  workersvc.PublishContextBudget  the one context handed to PublishAttested: a
 //	                live-routed push is sent within its pre-push budget and the broker waits on
 //	                it for its own ceiling
@@ -2819,24 +2845,24 @@ func (h *Handler) WorkerRunPublish(w http.ResponseWriter, r *http.Request) {
 		}
 		claimGeneration = &generation
 	}
-	// Raw octet-stream body, NOT JSON: httpx.DecodeJSON is JSON+1 MiB only. Cap with
-	// MaxBytesReader so an over-cap pack is a truthful 413 (a split/too-large signal),
-	// not a silently truncated — and thus malformed — pack.
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(start.Add(publishUploadBudget))
 	_ = rc.SetWriteDeadline(start.Add(publishUploadBudget + publishServiceBound + publishResponseGrace))
+	// The live upload slot (issue #4910): one upload at a time per api process. Taken before the
+	// body is read, released only by this defer, so it covers the body read and PublishAttested's
+	// return (its synchronous tail included) and survives the client going away in between.
+	release, admitted := h.wsvc.AcquireLivePublishSlot(r.Context())
+	if !admitted {
+		answerPublishBusy(w, r, runID, wkr)
+		return
+	}
+	defer release()
+	// Raw octet-stream body, NOT JSON: httpx.DecodeJSON is JSON+1 MiB only. Cap with
+	// MaxBytesReader so an over-cap pack is a truthful 413 (a split/too-large signal),
+	// not a silently truncated — and thus malformed — pack.
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPackBytes))
 	if err != nil {
-		var tooLarge *http.MaxBytesError
-		switch {
-		case errors.As(err, &tooLarge):
-			httpx.Error(w, http.StatusRequestEntityTooLarge, "checkpoint pack too large")
-		case isUploadTimeout(err):
-			// An incomplete upload never reaches the publisher.
-			httpx.Error(w, http.StatusRequestTimeout, "checkpoint pack upload timed out")
-		default:
-			httpx.Error(w, http.StatusBadRequest, "could not read checkpoint pack")
-		}
+		writePublishBodyReadError(w, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), publishContextBudget)
@@ -2899,6 +2925,43 @@ func (h *Handler) WorkerRunPublish(w http.ResponseWriter, r *http.Request) {
 		out["skipped"] = res.Skipped
 	}
 	httpx.JSON(w, http.StatusOK, out)
+}
+
+// writePublishBodyReadError answers a failed read of the pack, whether the admitted path's read
+// or the busy path's drain: an over-cap body is a 413, a read deadline a 408 (an incomplete upload
+// never reaches the publisher) and anything else a 400.
+func writePublishBodyReadError(w http.ResponseWriter, err error) {
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		httpx.Error(w, http.StatusRequestEntityTooLarge, "checkpoint pack too large")
+	case isUploadTimeout(err):
+		httpx.Error(w, http.StatusRequestTimeout, "checkpoint pack upload timed out")
+	default:
+		httpx.Error(w, http.StatusBadRequest, "could not read checkpoint pack")
+	}
+}
+
+// answerPublishBusy answers a live publish that found no upload slot (WorkerRunPublish). It reads
+// the pack to its end without keeping it, rather than answering over a body the worker is still
+// sending, under the same cap and deadlines as an admitted read; a drain that fails is answered by
+// writePublishBodyReadError and is not logged as busy. Otherwise it logs one "worker run publish
+// busy" line and answers the benign 200 busy skip.
+//
+// The line is the handler's own and carries requested_run_id, never run_id: the id is the URL's,
+// read before the authority checked that this worker owns the run, so it must not be joined with
+// the run_id of the service's publish_id events or of the post-authority "worker run publish
+// skipped" line, which this path never reaches.
+func answerPublishBusy(w http.ResponseWriter, r *http.Request, requestedRunID uuid.UUID, wkr store.Worker) {
+	if _, err := io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, maxPackBytes)); err != nil {
+		writePublishBodyReadError(w, err)
+		return
+	}
+	slog.Info("worker run publish busy",
+		"requested_run_id", requestedRunID.String(),
+		"worker_id", wkr.ID.String(),
+	)
+	httpx.JSON(w, http.StatusOK, map[string]any{"published": false, "ref": "", "skipped": "busy"})
 }
 
 // workerRunDTO supplies ordinary worker-facing run bodies. The stopped-settlement
