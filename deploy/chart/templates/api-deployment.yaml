@@ -24,6 +24,113 @@
 {{- if hasKey (.Values.api.config | default dict) "UZI_EPHEMERAL_DEFAULT_SIZE" }}
 {{- fail "Set UZI_EPHEMERAL_DEFAULT_SIZE through workers.ephemeralDefaultSize, not api.config (one source: an env value locks the admin ephemeral_default_size setting)" }}
 {{- end }}
+{{- /*
+  Issue #4910: the push broker's disk-backed scratch. api.brokerScratch.sizeLimit is the
+  emptyDir sizeLimit, and the api gets three variables DERIVED from it, in plain decimal
+  bytes: UZI_BROKER_SCRATCH_DIR (the mount path), UZI_BROKER_SCRATCH_BYTES (the process
+  total, floor(sizeLimit / 2)) and UZI_BROKER_SCRATCH_REQUEST_BYTES (one request's budget,
+  min(1 GiB, total)). The three are RESERVED: setting any of them in api.config or
+  api.secretEnv fails the render. A container `env:` entry takes precedence over `envFrom`
+  (which carries api.config), and of two env entries with one name the later wins (this
+  template renders its own after the api.secretEnv range), so an operator value would be
+  silently overridden: the setting would look applied and not be.
+
+  Both rules need the byte count, so an unparseable value FAILS the render. That is the
+  opposite of the GOMEMLIMIT block further down, which omits its entry and renders anyway:
+  there, no entry is a safe state; here the api would run on its in-code defaults against a
+  volume of unknown size.
+    1. sizeLimit - total >= 256Mi. The broker's reservations can under-count what the
+       filesystem allocates between reconciliations, and only this margin covers it
+       (docs/configuration.md); exceeding the emptyDir sizeLimit evicts the single api pod.
+       At the 50% total that is sizeLimit >= 512Mi.
+    2. api.resources.limits.ephemeral-storage, when set, is >= sizeLimit + 256Mi: the
+       emptyDir's bytes count toward the pod's ephemeral-storage usage, and kubelet evicts
+       a pod past its limit. A limit in a spelling the parser does not know fails too, so
+       the rule cannot be bypassed by one. An unset limit is not checked.
+       This is the render's floor, not the whole constraint on a limit that is set: the
+       Kubernetes API server also rejects a container whose requests.ephemeral-storage is
+       above its limit, and this template does not check that. A set limit must be at least
+       the larger of sizeLimit + 256Mi and requests.ephemeral-storage (2560Mi by default).
+  Only a missing (null) value is "unset". scripts/assert-api-memory-render.sh asserts the
+  exact bytes and every refusal above, including the message each one carries.
+*/}}
+{{- range $reserved := list "UZI_BROKER_SCRATCH_DIR" "UZI_BROKER_SCRATCH_BYTES" "UZI_BROKER_SCRATCH_REQUEST_BYTES" }}
+{{- if hasKey ($.Values.api.config | default dict) $reserved }}
+{{- fail (printf "Set %s through api.brokerScratch.sizeLimit, not api.config (the chart derives all three UZI_BROKER_SCRATCH_* variables from it; its env entries override api.config, so a value set here would look applied and not be)" $reserved) }}
+{{- end }}
+{{- if hasKey ($.Values.api.secretEnv | default dict) $reserved }}
+{{- fail (printf "Set %s through api.brokerScratch.sizeLimit, not api.secretEnv (the chart derives all three UZI_BROKER_SCRATCH_* variables from it; its env entries render after api.secretEnv and win, so a value set here would look applied and not be)" $reserved) }}
+{{- end }}
+{{- end }}
+{{- $scratchDir := "/var/lib/uzi/broker-scratch" }}
+{{- $scratchMargin := 268435456 }}
+{{- $scratchSizeLimit := (.Values.api.brokerScratch | default dict).sizeLimit }}
+{{- if kindIs "invalid" $scratchSizeLimit }}
+{{- $scratchSizeLimit = "2Gi" }}
+{{- end }}
+{{- $scratchSizeBytes := include "uzi.quantityBytesOrEmpty" $scratchSizeLimit }}
+{{- if not $scratchSizeBytes }}
+{{- fail (printf "api.brokerScratch.sizeLimit %q is not a supported quantity spelling, so the broker scratch budget cannot be derived from it. Use a number with an optional binary suffix (Ki Mi Gi Ti Pi Ei), decimal suffix (k M G T P E) or exponent, for example 2Gi, 2048Mi or 2147483648" (toString $scratchSizeLimit)) }}
+{{- end }}
+{{- $scratchSize := atoi $scratchSizeBytes }}
+{{- /* A string is rendered as written ("2Gi"). A values-file number reaches the template as a
+  float64 that prints as "2.147483648e+09", so a number renders as its parsed byte count. */}}
+{{- $scratchVolumeSize := $scratchSizeLimit }}
+{{- if not (kindIs "string" $scratchSizeLimit) }}
+{{- $scratchVolumeSize = $scratchSizeBytes }}
+{{- end }}
+{{- $scratchTotal := div $scratchSize 2 }}
+{{- $scratchRequest := min 1073741824 $scratchTotal }}
+{{- if lt (sub $scratchSize $scratchTotal) $scratchMargin }}
+{{- fail (printf "api.brokerScratch.sizeLimit %s leaves less than the 256Mi margin between the broker scratch budget (%d bytes, 50%% of it) and the volume size (%d bytes). The margin covers allocation the budget under-counts, so raise sizeLimit (512Mi at the least)" (toString $scratchSizeLimit) $scratchTotal $scratchSize) }}
+{{- end }}
+{{- $apiEphLimit := index ((.Values.api.resources | default dict).limits | default dict) "ephemeral-storage" }}
+{{- if not (kindIs "invalid" $apiEphLimit) }}
+{{- $apiEphBytes := include "uzi.quantityBytesOrEmpty" $apiEphLimit }}
+{{- if not $apiEphBytes }}
+{{- fail (printf "api.resources.limits.ephemeral-storage %q is not a supported quantity spelling, so it cannot be checked against api.brokerScratch.sizeLimit plus the 256Mi margin. Use a number with an optional binary suffix (Ki Mi Gi Ti Pi Ei), decimal suffix (k M G T P E) or exponent, for example 3Gi" (toString $apiEphLimit)) }}
+{{- end }}
+{{- if lt (atoi $apiEphBytes) (add $scratchSize $scratchMargin) }}
+{{- fail (printf "api.resources.limits.ephemeral-storage %s is below api.brokerScratch.sizeLimit plus the 256Mi margin (%d bytes needed). The scratch emptyDir counts toward the pod's ephemeral-storage usage and kubelet evicts the api pod past its limit, so raise the limit or lower sizeLimit. A set limit must also be at least api.resources.requests.ephemeral-storage, which the Kubernetes API server enforces and this chart does not check: use the larger of the two (at least 2560Mi with the defaults; 3Gi works)" (toString $apiEphLimit) (add $scratchSize $scratchMargin)) }}
+{{- end }}
+{{- end }}
+{{- /*
+  Issue #4910: the api's Go soft heap limit, derived from its container memory limit as
+  floor(0.9 x api.resources.limits.memory) in plain bytes (a byte count is a valid
+  GOMEMLIMIT). A hard limit alone lets the default GOGC=100 grow a large live heap past it
+  between collections; a soft limit below it makes the GC work harder first.
+
+  Rendered ONLY when api.resources.limits.memory is set AND neither api.config nor
+  api.secretEnv carries a GOMEMLIMIT key. A container `env:` entry takes precedence over
+  `envFrom`, so a derived entry next to an operator's api.config.GOMEMLIMIT would silently
+  override it; an api.secretEnv GOMEMLIMIT is its own env entry (the range below), so a
+  second entry of the same name is not emitted either. api.secretEnv entries are
+  `optional: true`: a secretEnv GOMEMLIMIT whose Secret key is missing means NO GOMEMLIMIT
+  at all, not the derived default.
+
+  LIMITATION: the limit is parsed by uzi.quantityBytesOrEmpty, which never fails the
+  render. A limit in a spelling it does not support ("1GiB", an exponent outside [-9, 18],
+  anything else; the grammar is in its comment) gets NO derived GOMEMLIMIT, while the limit
+  itself is still rendered into resources: set api.config.GOMEMLIMIT yourself. A derived
+  value of 0 (a limit of 0 or 1 byte) is not rendered either, since GOMEMLIMIT=0 is a
+  zero-byte soft limit.
+
+  The 90% step is integer arithmetic on the helper's byte count, floor(9b/10) =
+  9*(b/10) + 9*(b%10)/10, with no float64. scripts/assert-api-memory-render.sh asserts
+  the exact value for each form, including the 2^62 cap.
+*/}}
+{{- $apiMemLimit := ((.Values.api.resources | default dict).limits | default dict).memory }}
+{{- $apiGoMemLimit := "" }}
+{{- if and $apiMemLimit (not (hasKey (.Values.api.config | default dict) "GOMEMLIMIT")) (not (hasKey (.Values.api.secretEnv | default dict) "GOMEMLIMIT")) }}
+{{- $apiMemBytes := include "uzi.quantityBytesOrEmpty" $apiMemLimit }}
+{{- if $apiMemBytes }}
+{{- $b := atoi $apiMemBytes }}
+{{- $g := add (mul 9 (div $b 10)) (div (mul 9 (mod $b 10)) 10) }}
+{{- if gt $g 0 }}
+{{- $apiGoMemLimit = toString $g }}
+{{- end }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -132,6 +239,21 @@ spec:
                   key: {{ $secretKey | quote }}
                   optional: true
             {{- end }}
+            {{- if $apiGoMemLimit }}
+            # Issue #4910: 90% of api.resources.limits.memory, in bytes (see the comment at
+            # the top of this template for when it is not rendered).
+            - name: GOMEMLIMIT
+              value: {{ $apiGoMemLimit | quote }}
+            {{- end }}
+            # Issue #4910: the push broker's disk scratch (the broker-scratch volume below),
+            # always rendered, derived from api.brokerScratch.sizeLimit (see the comment at
+            # the top of this template). Reserved against api.config and api.secretEnv.
+            - name: UZI_BROKER_SCRATCH_DIR
+              value: {{ $scratchDir | quote }}
+            - name: UZI_BROKER_SCRATCH_BYTES
+              value: {{ $scratchTotal | toString | quote }}
+            - name: UZI_BROKER_SCRATCH_REQUEST_BYTES
+              value: {{ $scratchRequest | toString | quote }}
             # Issue #4212: both ephemeral knobs are admin settings (Admin > Workers) and are
             # rendered ONLY when the chart value is set; an env value pins the setting and
             # locks the admin field. Unset (null or "") renders no entry.
@@ -234,6 +356,10 @@ spec:
             # Writable /tmp for the read-only-root-fs container (TLS/temp scratch).
             - name: tmp
               mountPath: /tmp
+            # Issue #4910: the push broker's request-scoped scratch, mounted in the api
+            # container ONLY (scripts/assert-api-memory-render.sh pins it across every container).
+            - name: broker-scratch
+              mountPath: {{ $scratchDir | quote }}
             {{- if .Values.api.tls.enabled }}
             - name: api-tls
               mountPath: {{ include "uzi.apiTLSDir" . }}
@@ -248,6 +374,14 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi
+        # Issue #4910: DISK-backed on purpose, so no `medium: Memory` (Kubernetes charges a
+        # tmpfs emptyDir's bytes to the writing container's memory, the budget this scratch
+        # takes the broker's repository content out of). Its bytes count toward the pod's
+        # ephemeral-storage usage, so api.resources.requests.ephemeral-storage (and any
+        # limit) must cover sizeLimit.
+        - name: broker-scratch
+          emptyDir:
+            sizeLimit: {{ $scratchVolumeSize | quote }}
         {{- if .Values.api.tls.enabled }}
         # NOT marked optional: an api told to serve TLS refuses to boot without the
         # pair, so waiting in ContainerCreating for cert-manager to issue is the

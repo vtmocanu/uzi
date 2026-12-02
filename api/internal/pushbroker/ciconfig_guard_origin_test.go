@@ -120,6 +120,7 @@ func TestHeldPrepareCIConfigGuard(t *testing.T) {
 	t.Run("clean guarded pack is prepared", func(t *testing.T) {
 		_, url, tip, pack := ciTip(t, "b.txt")
 		p, err := pushbroker.PrepareHeldPack(ctx, guarded(heldOpts(url, tip, pack), ciFloor))
+		t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 		if err != nil || p.Tip() != tip {
 			t.Fatalf("PrepareHeldPack = %v, %v; want prepared at %s", p, err, tip)
 		}
@@ -138,7 +139,9 @@ func TestHeldPrepareCIConfigGuard(t *testing.T) {
 		_, url, tip, pack := ciTip(t, ".github/workflows/ci.yml")
 		o := heldOpts(url, tip, pack)
 		o.CIConfigPaths = ciFloor // paths without the flag change nothing
-		if _, err := pushbroker.PrepareHeldPack(ctx, o); err != nil {
+		p, err := pushbroker.PrepareHeldPack(ctx, o)
+		t.Cleanup(p.Close) // nil-safe: a refusal returns no result
+		if err != nil {
 			t.Fatalf("PrepareHeldPack: %v", err)
 		}
 	})
