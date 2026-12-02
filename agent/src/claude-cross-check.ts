@@ -30,9 +30,11 @@ import type { ClaimResponse } from "./protocol.js";
 import { PROVIDER_LANE_UNSUPPORTED, resolveProviderModel, sdkCredentialFromBinding, stripProviderCost } from "./provider-binding.js";
 import { makeTextRedactor, providerKeyForms, redactStrings } from "./redact.js";
 import type { Logger } from "./log.js";
+import type { Readable } from "node:stream";
 import type { SdkQueryFn } from "./sdk-executor.js";
 import { CODE_VERDICT_SCHEMA, PLAN_VERDICT_SCHEMA, codeCrossCheckBrief, codeCrossCheckBriefWithGuidance, codeGuidanceOf, crossCheckBrief, crossCheckPrompt, CrossCheckMalformedError, guardedProviderVerdict, validateCodeFindings, validateVerdict } from "./codex/cross-check.js";
 import { boundedWalk, FRAME_WALK_LIMITS } from "./bounded-json.js";
+import { ClaudeStdoutGuard } from "./claude-stdout-guard.js";
 import { CrossCheckCheckerUnavailableError } from "./codex/model-rejection.js";
 import {
   buildIsolatedPreToolUse,
@@ -447,16 +449,24 @@ async function boundedCleanup<T>(work: Promise<T>, deadline: number): Promise<T>
   } finally { if (timer) clearTimeout(timer); }
 }
 
+/** What the checker needs of a spawned CLI: its pid, and (a provider-bound check) the stdout it wraps. */
+type CheckerSpawn = (opts: SpawnOptions) => { pid?: number; stdout?: Readable | null };
+
 export interface ClaudeCrossCheckOptions {
   /** Worker credential paths the path guard denies. Required and non-empty. */
   secretPaths: readonly string[];
   queryFn?: SdkQueryFn;
-  spawn?: (opts: SpawnOptions) => { pid?: number };
+  spawn?: CheckerSpawn;
   kill?: (pid: number | undefined) => boolean;
   /** Code cleanup uses group-only signals, never a reused bare PID. */
   killGroupOnly?: (pgid: number) => boolean;
   groupPresent?: (pgid: number) => boolean | undefined;
   maxTurns?: number;
+  /**
+   * TEST ONLY: main.ts never sets it. Called with the stdout guard of every provider-bound spawn, as soon as it
+   * is installed, so a test can read its `stats` and its stream state (the memory, work and backpressure pins).
+   */
+  stdoutGuardForTest?: (guard: ClaudeStdoutGuard) => void;
 }
 
 // Pinned SDKAssistantMessageError literals; arbitrary assistant errors remain unclassified.
@@ -471,7 +481,7 @@ const ERROR_RESULTS = new Set<string>([
 
 export class ClaudeCrossCheck {
   private readonly queryFn: SdkQueryFn;
-  private readonly spawn: (opts: SpawnOptions) => { pid?: number };
+  private readonly spawn: CheckerSpawn;
   private readonly kill: (pid: number | undefined) => boolean;
 
   constructor(private readonly log: Logger, private readonly opts: ClaudeCrossCheckOptions) {
@@ -547,6 +557,9 @@ export class ClaudeCrossCheck {
     else signal.addEventListener("abort", onCancel, { once: true });
     const pids = new Set<number>();
     let unknownSpawn = false;
+    // PRD #4322 D33: set (once) by the stdout guard of a provider-bound check when it refuses the CLI's
+    // output. A local flag, because the SDK may replace the text of the stream error the refusal raises.
+    let stdoutRefused = false;
     let iterator: AsyncIterator<unknown> | undefined;
     let readersStopped = false;
     let queryStarted = false;
@@ -561,6 +574,13 @@ export class ClaudeCrossCheck {
     // PRD #4322 D33: the frame bound and the guarded verdict apply to a provider-bound CHECK only; grading
     // and the vendor path are unchanged.
     const providerBound = provider !== undefined && !grading;
+    // Record the refusal and abort the LOCAL controller: the `finally` below then stops the SDK readers and
+    // kills or confirms the process group of every pid recorded in `pids`, exactly as for any other failure.
+    const refuseStdout = (reason: string): void => {
+      stdoutRefused = true;
+      this.log.warn("cross-check Claude stdout refused", { reason });
+      abort.abort(crossCheckExecutionError("provider_stdout_refused"));
+    };
     const mapper = activity ? new ActivityMapper(activity, checkout, budget) : undefined;
     let usageInit = false;
     let resultPosted = false;
@@ -577,8 +597,24 @@ export class ClaudeCrossCheck {
         ...(resolvedModel ? { model: resolvedModel } : {}), ...(effort ? { effort } : {}),
         spawn: (spawnOpts) => {
           const proc = this.spawn(spawnOpts);
+          // The pid is recorded first, so the stage's own cleanup in `finally` covers this process even when the guard fails to install.
           if (Number.isSafeInteger(proc.pid) && proc.pid! > 0) pids.add(proc.pid!);
           else unknownSpawn = true;
+          if (providerBound) {
+            // PRD #4322 D33: a structural bound on the raw stdout, ahead of the SDK's reader. The stream is
+            // replaced ON the spawned object, so its live `killed`, `exitCode`, `signalCode`, `kill`, `on`
+            // and `off` stay the SDK's to use. A child without a stdout cannot be bounded: fail closed.
+            try {
+              const stdout = proc.stdout;
+              if (!stdout) throw new Error("no stdout");
+              const guard = new ClaudeStdoutGuard(stdout, abort.signal, refuseStdout);
+              proc.stdout = guard;
+              this.opts.stdoutGuardForTest?.(guard);
+            } catch {
+              refuseStdout("not_guarded");
+              throw crossCheckExecutionError("provider_stdout_refused");
+            }
+          }
           return proc as unknown as SpawnedProcess;
         },
       });
@@ -677,7 +713,7 @@ export class ClaudeCrossCheck {
       }
       failed = false;
     } catch (err) {
-      failure = { error: err };
+      failure = { error: stdoutRefused ? crossCheckExecutionError("provider_stdout_refused") : err };
     } finally {
       signal.removeEventListener("abort", onCancel);
       abort.abort();
@@ -724,6 +760,9 @@ export class ClaudeCrossCheck {
     if ((code || confirmNativeCleanup) && !nativeClean) throw new CrossCheckConfinementError("cleanup_unconfirmed", failure ? priorCrossCheckFailure(failure.error) : undefined);
     if (nativeClean) confirmNativeCleanup?.();
     budget?.assertWithinBudget();
+    // Read again here, not only in `catch`: a refusal recorded before the guard was destroyed fails the check
+    // even when the result frame had already been read (a bad line in the result's own chunk).
+    if (stdoutRefused) throw crossCheckExecutionError("provider_stdout_refused");
     if (failure) throw failure.error;
     if (completedText === undefined) throw new Error("cross-check ended without a result");
     return completedText;

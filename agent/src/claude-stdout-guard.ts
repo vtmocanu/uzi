@@ -1,0 +1,237 @@
+// PRD #4322 D33 (M2b): the structural bound on the provider-bound Claude checker's RAW stdout, applied
+// before the Claude Agent SDK decodes a single byte of it.
+//
+// What the SDK does with the child's stdout (ProcessTransport.readMessages, sdk.mjs): it reads
+// `process.stdout` once, right after `spawnClaudeCodeProcess` returns, wraps it in
+// `readline.createInterface({ input })`, skips every line whose `trim()` is empty, and JSON.parses the
+// rest. Readline splits on LF, CRLF and a lone CR, delivers a final unterminated line at 'end', closes
+// when the child emits 'error', and drops its input listeners when it closes. A line that fails JSON.parse
+// is logged ("Non-JSON stdout") and skipped. Neither the length of a line nor the nesting of a value is
+// bounded anywhere on that path, so one hostile line is a memory and CPU cost paid before any frame check.
+//
+// ClaudeStdoutGuard sits between the child's stdout and that reader. It is a Transform that cuts the byte
+// stream into lines exactly where readline does, runs every line through the structural JsonLineScanner
+// (CLAUDE_STDOUT_LINE_LIMITS: depth, node count and a 4 MiB line cap, no decoding), and forwards a line
+// only when its scan is `ok`. Anything else (a syntax error, bytes after the top-level value, a violated
+// limit, a truncated final line) is REFUSED, never forwarded, and destroys the guard.
+//
+//   - Linear work. The scanner examines each byte of a line once, across chunks, and the line splitter
+//     finds terminators with native searches that never rescan: work does not depend on how the child's
+//     stdout is chunked.
+//   - Bounded memory. A line that has not ended yet is copied into ONE growable buffer that doubles up to
+//     the cap, so memory does not depend on the chunk count. A chunk is scanned before it is copied, so
+//     the scanner refuses inside the chunk that crosses the cap and at most the cap is ever held.
+//   - Backpressure. `_transform` finishes only after `push`, under the default high-water marks, so `pipe`
+//     pauses the child's stdout while the consumer is not reading.
+//   - Lifecycle. The guard keeps its OWN 'error' listener for its whole life (readline drops its own when
+//     it closes), so no error it raises can be unhandled. It is destroyed with an error ONLY for a refusal,
+//     a child stdout 'error' or the owner's abort, and on every exit path it unpipes the child, removes
+//     every listener it attached to the child's stdout and to the abort signal, and releases its buffer.
+//     It never kills anything and never aborts anything itself: the owner's `onRefusal` does that.
+//
+// Terminated lines are forwarded with a single LF whatever terminator they arrived with, so the reader
+// downstream splits exactly where this guard did. An unterminated final line is forwarded as it is, and
+// only at the end of the child's stdout, when its scan is `ok`: readline delivers it at 'end', and a
+// destroyed guard emits no 'end', so an unscanned or invalid partial line never reaches the SDK.
+
+import { Transform, type Readable, type TransformCallback } from "node:stream";
+import { CLAUDE_STDOUT_LINE_LIMITS, JsonLineScanner, type JsonOverBound, type JsonScanResult } from "./bounded-json.js";
+
+const LF = 0x0a;
+const CR = 0x0d;
+/** The smallest line buffer: a short line costs one small allocation, a long one doubles from here. */
+const MIN_LINE_CAPACITY = 1024;
+/** The scanner's line cap. The buffer holds at most this many bytes of a line, plus the LF of a forwarded one. */
+const LINE_CAP = CLAUDE_STDOUT_LINE_LIMITS.maxBytes!;
+
+/** Why a line was refused. A fixed vocabulary: never any of the line. */
+export type StdoutRefusal = "syntax" | `over_bound:${JsonOverBound}`;
+
+/** Counters of one guard, for the TEST-ONLY hook of ClaudeCrossCheck (`stdoutGuardForTest`). */
+export interface StdoutGuardStats {
+  /** Bytes received from the child's stdout. */
+  readonly bytesIn: number;
+  /** Bytes the scanner examined. Line terminators are not scanned, so this is `bytesIn` minus them. */
+  readonly bytesExamined: number;
+  /** Bytes of the unfinished line the guard holds right now, and the most it ever held. */
+  readonly heldBytes: number;
+  readonly heldBytesMax: number;
+  /** Capacity of the line buffer right now (0 when none is held), and the largest it ever was. */
+  readonly capacity: number;
+  readonly capacityMax: number;
+  /** Line buffers held right now (0 or 1), and the most it ever held at once. */
+  readonly lineBuffers: number;
+  readonly lineBuffersMax: number;
+  /** Line buffers allocated in all: a doubling buffer allocates about log2(cap) of them for one long line. */
+  readonly allocations: number;
+}
+
+const refusalOf = (result: JsonScanResult, over: JsonOverBound | undefined): StdoutRefusal =>
+  result === "over_bound" && over !== undefined ? `over_bound:${over}` : "syntax";
+
+export class ClaudeStdoutGuard extends Transform {
+  private readonly scanner = new JsonLineScanner(CLAUDE_STDOUT_LINE_LIMITS);
+  private line: Buffer | undefined;
+  private lineLen = 0;
+  /** The previous chunk ended with a CR: an LF at the start of this one belongs to that CRLF. */
+  private sawCR = false;
+  private bytesIn = 0;
+  private heldMax = 0;
+  private capacityMax = 0;
+  private buffersMax = 0;
+  private allocated = 0;
+
+  private readonly onSourceError = (error: unknown): void => { this.destroy(error instanceof Error ? error : new Error("cross-check stdout stream failed")); };
+  private readonly onAbort = (): void => { this.destroy(new Error("cross-check stdout stream aborted")); };
+
+  /**
+   * @param source The child's stdout. The guard pipes it and, on every exit path, unpipes it again.
+   * @param signal The checker's LOCAL abort signal: aborting it destroys the guard.
+   * @param onRefusal Called once, after the guard is destroyed, with the reason a line was refused. It is
+   *   the owner's to record the refusal and abort; the guard does neither itself.
+   */
+  constructor(private readonly source: Readable, private readonly signal: AbortSignal, private readonly onRefusal: (reason: StdoutRefusal) => void) {
+    super();
+    // For the guard's whole life: the reader's own listener goes away when it closes, and an 'error' with
+    // no listener at all would be an uncaught exception.
+    this.on("error", () => {});
+    source.on("error", this.onSourceError);
+    signal.addEventListener("abort", this.onAbort, { once: true });
+    source.pipe(this);
+    if (signal.aborted) this.onAbort();
+  }
+
+  get stats(): StdoutGuardStats {
+    return {
+      bytesIn: this.bytesIn, bytesExamined: this.scanner.bytesExamined, heldBytes: this.lineLen, heldBytesMax: this.heldMax,
+      capacity: this.line?.length ?? 0, capacityMax: this.capacityMax, lineBuffers: this.line ? 1 : 0,
+      lineBuffersMax: this.buffersMax, allocations: this.allocated,
+    };
+  }
+
+  override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback): void {
+    this.bytesIn += chunk.length;
+    const refusal = this.consume(chunk);
+    if (refusal !== undefined) this.refuse(refusal);
+    callback();
+  }
+
+  /** The end of the child's stdout: readline emits an unterminated final line, so does the guard, once it has scanned it. */
+  override _flush(callback: TransformCallback): void {
+    if (this.lineLen > 0) {
+      const verdict = this.scanner.blank ? "ok" : this.scanner.finish();
+      if (verdict !== "ok") this.refuse(refusalOf(verdict, this.scanner.overBound));
+      else this.push(this.takeLine(false));
+    }
+    callback();
+  }
+
+  /** Every exit path: the buffer is released, the child is unpiped and none of the guard's listeners stays on it or on the signal. */
+  override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+    this.line = undefined;
+    this.lineLen = 0;
+    this.source.unpipe(this);
+    this.source.off("error", this.onSourceError);
+    this.signal.removeEventListener("abort", this.onAbort);
+    callback(error);
+  }
+
+  private refuse(reason: StdoutRefusal): void {
+    this.destroy(new Error(`cross-check stdout refused: ${reason}`));
+    try { this.onRefusal(reason); } catch { /* the owner's bookkeeping must not undo the destroy */ }
+  }
+
+  /** Split `chunk` into lines the way readline does, scan each, and forward the ones that pass. Undefined, or why a line was refused. */
+  private consume(chunk: Buffer): StdoutRefusal | undefined {
+    const n = chunk.length;
+    // The next LF and CR at or after `pos`: -2 not looked for yet, -1 none left in this chunk. Each is
+    // searched again only once `pos` has passed it, so a chunk of many lines costs one pass per terminator.
+    let lf = -2;
+    let cr = -2;
+    let pos = 0;
+    while (pos < n) {
+      if (this.sawCR) {
+        this.sawCR = false;
+        if (chunk[pos] === LF) { pos++; continue; }
+      }
+      if (lf !== -1 && lf < pos) lf = chunk.indexOf(LF, pos);
+      if (cr !== -1 && cr < pos) cr = chunk.indexOf(CR, pos);
+      const end = lf === -1 ? cr : cr === -1 ? lf : Math.min(lf, cr);
+      if (end === -1) return this.hold(chunk.subarray(pos));
+      let next = end + 1;
+      if (chunk[end] === CR) {
+        if (next < n) { if (chunk[next] === LF) next++; } else this.sawCR = true;
+      }
+      const refusal = this.endLine(chunk, pos, end);
+      if (refusal !== undefined) return refusal;
+      pos = next;
+    }
+    return undefined;
+  }
+
+  /** Part of a line, with no terminator in it: scan it, then keep it. */
+  private hold(segment: Buffer): StdoutRefusal | undefined {
+    const scanned = this.scanner.push(segment);
+    if (scanned !== "ok") return refusalOf(scanned, this.scanner.overBound);
+    this.copyIn(segment);
+    return undefined;
+  }
+
+  /** `chunk[from, to)` is the last part of a line whose terminator is `chunk[to]`. */
+  private endLine(chunk: Buffer, from: number, to: number): StdoutRefusal | undefined {
+    const segment = chunk.subarray(from, to);
+    if (segment.length > 0) {
+      const scanned = this.scanner.push(segment);
+      if (scanned !== "ok") return refusalOf(scanned, this.scanner.overBound);
+    }
+    // A blank line is not a value, and the SDK skips it: it passes. Anything else must be exactly one.
+    const verdict = this.scanner.blank ? "ok" : this.scanner.finish();
+    if (verdict !== "ok") return refusalOf(verdict, this.scanner.overBound);
+    if (this.lineLen === 0 && chunk[to] === LF) {
+      // The whole line sits in this chunk: forward it with its own LF, uncopied.
+      this.push(chunk.subarray(from, to + 1));
+    } else if (this.lineLen === 0) {
+      if (segment.length > 0) this.push(segment);
+      this.push(Buffer.from([LF]));
+    } else {
+      this.copyIn(segment);
+      this.ensureCapacity(this.lineLen + 1);
+      this.push(this.takeLine(true));
+    }
+    this.scanner.reset();
+    return undefined;
+  }
+
+  private copyIn(segment: Buffer): void {
+    const need = this.lineLen + segment.length;
+    if (need === 0) return;
+    this.ensureCapacity(need);
+    segment.copy(this.line!, this.lineLen);
+    this.lineLen = need;
+    if (need > this.heldMax) this.heldMax = need;
+  }
+
+  /** Grow the one line buffer to hold `need` bytes: doubling, never past the cap (plus the LF of a forwarded line). */
+  private ensureCapacity(need: number): void {
+    const have = this.line?.length ?? 0;
+    if (need <= have) return;
+    let next = Math.max(MIN_LINE_CAPACITY, have * 2);
+    while (next < need) next *= 2;
+    const grown = Buffer.allocUnsafeSlow(Math.min(next, LINE_CAP + 1));
+    if (this.line) this.line.copy(grown, 0, 0, this.lineLen);
+    this.line = grown;
+    this.allocated++;
+    if (grown.length > this.capacityMax) this.capacityMax = grown.length;
+    this.buffersMax = Math.max(this.buffersMax, 1);
+  }
+
+  /** Hand the held line to the stream (its LF appended, or not), and keep no reference to it: the next line gets a buffer of its own. */
+  private takeLine(withLf: boolean): Buffer {
+    const line = this.line!;
+    if (withLf) line[this.lineLen] = LF;
+    const out = line.subarray(0, this.lineLen + (withLf ? 1 : 0));
+    this.line = undefined;
+    this.lineLen = 0;
+    return out;
+  }
+}

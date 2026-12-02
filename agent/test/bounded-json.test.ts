@@ -397,6 +397,31 @@ describe("JsonLineScanner", () => {
     assert.equal(scanner.finish(), "ok");
   });
 
+  it("blank: only an empty or space/tab line is blank, so a caller can tell it from an unfinished or failed one", () => {
+    const scanner = new JsonLineScanner(options({ ...CLAUDE_STDOUT_LINE_LIMITS }));
+    assert.equal(scanner.blank, true, "nothing pushed yet");
+    assert.equal(scanner.push(enc("")), "ok");
+    assert.equal(scanner.blank, true);
+    assert.equal(scanner.push(enc("  ")), "ok");
+    assert.equal(scanner.push(enc("\t ")), "ok");
+    assert.equal(scanner.blank, true, "blanks across chunks");
+    assert.equal(scanner.finish(), "syntax", "blank is the caller's to accept: finish() still reports empty input as no value");
+    assert.equal(scanner.blank, false, "a failure is never blank");
+    scanner.reset();
+    assert.equal(scanner.blank, true, "reset starts a blank line");
+    for (const text of ["{", "[", "1", "true", '"', "x", "{}", "12 "]) {
+      scanner.reset();
+      assert.equal(scanner.push(enc(" " + text)), text === "x" ? "syntax" : "ok");
+      assert.equal(scanner.blank, false, `after ${JSON.stringify(text)}`);
+    }
+    scanner.reset();
+    assert.equal(scanner.push(enc("  ")), "syntax", "a non-ASCII space is not a JSON blank");
+    assert.equal(scanner.blank, false);
+    const over = new JsonLineScanner(options({ ...CLAUDE_STDOUT_LINE_LIMITS }));
+    assert.equal(over.push(enc(" ".repeat(CLAUDE_STDOUT_LINE_LIMITS.maxBytes! + 1))), "over_bound");
+    assert.equal(over.blank, false, "a blank line over the byte cap is not blank");
+  });
+
   it("reset after a visitor threw leaves no stale string or object state", () => {
     const scanner = new JsonLineScanner(options({ dedupeMembers: true, visit: (s) => { if (s === "boom") throw new Error("stop"); } }));
     assert.throws(() => scanner.push(enc('{"a":1,"x":"boom"}')), /stop/);

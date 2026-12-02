@@ -230,6 +230,16 @@ export class JsonLineScanner {
     return this.reason;
   }
 
+  /**
+   * Nothing but JSON whitespace (space and tab; a caller that splits lines never feeds a terminator) has
+   * been pushed since the last `reset()`, and nothing has failed: an empty line or a blank one. Whether
+   * such a line is acceptable is the caller's call, because `finish()` reports it as `syntax` (empty input
+   * is no value). Any other byte moves the scanner off its start state or fails it, so this stays false.
+   */
+  get blank(): boolean {
+    return this.failed === undefined && this.state === TOP;
+  }
+
   /** Start a new line: clears the value state and the per-line counters, keeps `bytesExamined`. */
   reset(): void {
     this.state = TOP;
