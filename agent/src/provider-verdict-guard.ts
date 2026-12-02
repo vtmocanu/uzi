@@ -44,6 +44,22 @@ export function makeProviderKeyCheck(forms: readonly string[]): (decoded: string
   };
 }
 
+/**
+ * The per-serialization key check: the log sink's line and the batcher's wire envelope. `serialized` is JSON TEXT, so a key
+ * holding a quote, a backslash or a control character is spelled there by its escape, and a key that spans a member name
+ * and its value is spelled across the two tokens; no decoded string holds either. A serialization is a hit when redacting it
+ * changes it (a form of the key, or the JSON-escaped spelling of a form, is in it), or when the redactor withheld it (the
+ * work budget was exceeded: fail closed). `forms` is providerKeyForms(credential).
+ */
+export function makeProviderRawCheck(forms: readonly string[]): (serialized: string) => boolean {
+  const escaped = forms.map((form) => JSON.stringify(form).slice(1, -1));
+  const redact = makeTextRedactor([...new Set([...forms, ...escaped])]);
+  return (serialized) => {
+    const out = redact(serialized);
+    return out !== serialized || out === REDACTION_WITHHELD;
+  };
+}
+
 /** Thrown by the step-4 visitor to stop the scan at the first residual key. Never leaves this module. */
 class KeyResidual extends Error {}
 

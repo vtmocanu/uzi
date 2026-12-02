@@ -8,7 +8,7 @@ import type { PayloadRedactor, TextRedactor } from "./redact.js";
 import { clampUtf8Bytes } from "./decisions-memo.js";
 import { emptyCounts, countsTotal, sanitizePayload, sanitizeText, type SanitizeCounts } from "./sanitize.js";
 import { boundedWalk, PAYLOAD_WALK_LIMITS, someString } from "./bounded-json.js";
-import { makeProviderKeyCheck } from "./provider-verdict-guard.js";
+import { makeProviderKeyCheck, makeProviderRawCheck } from "./provider-verdict-guard.js";
 import { oldCumulativeFromModelUsage } from "./old-cumulative.js";
 import { UsageRecorder } from "./usage-recorder.js";
 import { errMessage, sleep } from "./util.js";
@@ -263,7 +263,8 @@ export interface MessageBatcherOptions {
    * PRD #4322 D33: the forms of the provider key a provider-bound check holds (providerKeyForms(credential)). Set, emit()
    * is a final sink for that key: it bounds the message, builds its final envelope (sanitized, redacted, clamped,
    * stamped) once, and refuses the message when any string of that envelope, a member name or the kind/agent/agent_instance/
-   * agent_label included, still carries a form of the key. The check runs AFTER the production redaction on purpose: that
+   * agent_label included, still carries a form of the key, or when the envelope's serialization (as sent, and as the api
+   * re-encodes it) spells one. The check runs AFTER the production redaction on purpose: that
    * redaction masks the forge PAT and other secrets without rescanning, so a value `<other secret><suffix>` becomes
    * `***REDACTED***<suffix>`, which can itself spell a key. A refused message consumes no seq and reaches no debug
    * record, hold, buffer, outbox or transport; one warning that carries no part of the message names the refusal.
@@ -378,6 +379,23 @@ export const OPTIONAL_MAX_BYTES = 4 * 1024;
 /** Widest signed-32-bit seq, used as the placeholder when measuring an optional frame before it is numbered. */
 const PLACEHOLDER_SEQ = 0x7fffffff;
 
+/** The key checks of a provider-bound batcher: `decoded` over one decoded string, `serialized` over JSON text. */
+interface ProviderChecks {
+  readonly decoded: (decoded: string) => boolean;
+  readonly serialized: (serialized: string) => boolean;
+}
+
+/**
+ * `serialized` as the api serves it back. It stores each string decoded and writes it with Go's encoding/json, which spells
+ * `<`, `>`, `&`, U+2028 and U+2029 as a backslash, a u and four lower-case hex digits where JSON.stringify writes the character
+ * itself, so a key holding that escape text is spelled in the api's output by a string that does not hold it. providerKeyForms
+ * covers a key that holds the CHARACTER (its htmlSafe forms), not one that holds the escape text.
+ */
+const GO_HTML_UNSAFE = new RegExp(`[<>&${String.fromCharCode(0x2028, 0x2029)}]`, "g");
+function goHtmlEscaped(serialized: string): string {
+  return serialized.replace(GO_HTML_UNSAFE, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 /**
  * PRD #4322 D33: whether a message fits ONE budget of PAYLOAD_WALK_LIMITS, answered before anything reads it more than the
  * walk does: its payload, then the kind/agent/agent_instance/agent_label strings against what the payload left of the node
@@ -473,8 +491,9 @@ export class MessageBatcher {
    * the defense-in-depth net behind the guardrails' credential-read denial.
    */
   private readonly redactText: TextRedactor;
-  /** PRD #4322 D33: the per-string key check of a provider-bound batcher (see {@link MessageBatcherOptions.providerKeyForms}). */
-  private readonly providerKeyCheck: ((decoded: string) => boolean) | undefined;
+  /** PRD #4322 D33: the checks of a provider-bound batcher (see {@link MessageBatcherOptions.providerKeyForms}): one per
+   *  decoded string of an envelope, one over its serialization. */
+  private readonly providerChecks: ProviderChecks | undefined;
   private readonly onProviderRefusal: (() => void) | undefined;
 
   constructor(
@@ -497,7 +516,8 @@ export class MessageBatcher {
     this.generation = opts.generation ?? 0;
     this.transientTripMs = opts.transientTripMs ?? TRANSIENT_TRIP_MS;
     this.spillBufferBytes = opts.spillBufferBytes ?? 2 * 1024 * 1024;
-    this.providerKeyCheck = opts.providerKeyForms === undefined ? undefined : makeProviderKeyCheck(opts.providerKeyForms);
+    this.providerChecks = opts.providerKeyForms === undefined ? undefined
+      : { decoded: makeProviderKeyCheck(opts.providerKeyForms), serialized: makeProviderRawCheck(opts.providerKeyForms) };
     this.onProviderRefusal = opts.onProviderRefusal;
     this.usage = new UsageRecorder({ client, runId, claimGeneration: this.generation, log, redactText: this.redactText });
   }
@@ -545,8 +565,8 @@ export class MessageBatcher {
     // consumes no seq (the stream stays gapless), logs nothing of the message, and reaches no hold, buffer, outbox or
     // transport. The optional branch below runs after it, for a guarded batcher too: its own pre-clamp size probe is kept.
     let guarded: { out: OutgoingMessage; counts: SanitizeCounts } | undefined;
-    if (this.providerKeyCheck !== undefined) {
-      guarded = this.providerEnvelope(msg, this.providerKeyCheck);
+    if (this.providerChecks !== undefined) {
+      guarded = this.providerEnvelope(msg, this.providerChecks);
       if (guarded === undefined) return;
     }
     // Issue #4842: an over-size optional frame is dropped BEFORE a seq is consumed, so the stream
@@ -737,11 +757,14 @@ export class MessageBatcher {
    * PRD #4322 D33: a provider-bound batcher's gate on one message. The message is bounded first, so nothing sanitizes or
    * redacts a payload past the walk limits; its final envelope is then built ONCE (under a placeholder seq) and every
    * string of it, every member name and the kind/agent/agent_instance/agent_label strings included, goes through the
-   * per-string key check. The check follows the production redaction, which masks the PAT and the other secrets without
-   * rescanning, so it sees a key that redaction assembled. A pass returns that envelope for emit() to number and carry on
-   * with, with no second sanitize or redact; a refusal returns undefined, tells the runner and logs nothing of the message.
+   * per-string key check, and the envelope's serialization (what client.ts sends and the outbox writes) and that serialization
+   * as the api re-encodes it (goHtmlEscaped) go through the raw one. The decoded check cannot see a key whose spelling exists
+   * only in the serialization (an escaped quote, backslash or control character, or a key that spans a member name and its
+   * value). The checks follow the production redaction, which masks the PAT and the other secrets without rescanning, so they
+   * see a key that redaction assembled. A pass returns that envelope for emit() to number and carry on with, with no second
+   * sanitize or redact; a refusal returns undefined, tells the runner and logs nothing of the message.
    */
-  private providerEnvelope(msg: EmittedMessage, isHit: (decoded: string) => boolean): { out: OutgoingMessage; counts: SanitizeCounts } | undefined {
+  private providerEnvelope(msg: EmittedMessage, checks: ProviderChecks): { out: OutgoingMessage; counts: SanitizeCounts } | undefined {
     const refuse = (reason: "over_bound" | "key_form"): undefined => {
       this.log.warn("provider-bound run message refused; not delivered", { run_id: this.runId, reason });
       this.onProviderRefusal?.();
@@ -750,7 +773,11 @@ export class MessageBatcher {
     if (!withinPayloadBound(msg)) return refuse("over_bound");
     const counts = emptyCounts();
     const out = this.buildEnvelope(msg, PLACEHOLDER_SEQ, counts);
-    return someString(out, isHit) ? refuse("key_form") : { out, counts };
+    if (someString(out, checks.decoded)) return refuse("key_form");
+    const wire = JSON.stringify(out);
+    if (checks.serialized(wire)) return refuse("key_form");
+    const served = goHtmlEscaped(wire);
+    return served !== wire && checks.serialized(served) ? refuse("key_form") : { out, counts };
   }
 
   /** Issue #4842: whether an optional item is still undelivered, buffered or in the POST in flight. */

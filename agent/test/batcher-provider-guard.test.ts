@@ -17,7 +17,7 @@ import { crossCheckDiagnostic, crossCheckExecutionError } from "../src/cross-che
 import type { EmittedMessage } from "../src/executor.js";
 import { Outbox } from "../src/outbox.js";
 import type { OutgoingMessage } from "../src/protocol.js";
-import { makeRedactor, makeTextRedactor, providerKeyForms } from "../src/redact.js";
+import { REDACTION_WITHHELD, makeRedactor, makeTextRedactor, providerKeyForms } from "../src/redact.js";
 import { mapSdkMessage } from "../src/sdk-messages.js";
 import { sleep } from "../src/util.js";
 import { nullLogger, recordingLogger } from "./helpers.js";
@@ -64,6 +64,11 @@ function sameJson(actual: readonly unknown[], expected: readonly unknown[], what
 }
 const records = (lines: unknown[], msg: string): Array<Record<string, unknown>> =>
   (lines as Array<Record<string, unknown>>).filter((l) => l["msg"] === msg);
+/** Whether any log record carries `needle`, spelled raw or as the serialization of a record spells it. */
+const logCarries = (lines: unknown[], needle: string): boolean => {
+  const all = JSON.stringify(lines);
+  return all.includes(needle) || all.includes(JSON.stringify(needle).slice(1, -1));
+};
 
 describe("the guarded batcher passes what carries no key, as an unguarded batcher would", () => {
   const corpus: EmittedMessage[] = [
@@ -183,6 +188,7 @@ describe("the guarded batcher refuses a message that carries a key form", () => 
     await r.batcher.close();
     assert.equal(r.sent.length, 0, "nothing was delivered");
     assert.equal(r.refusals.count, 1);
+    assert.equal(logCarries(r.lines, KEY), false, "the refusal warning carries nothing of the message");
   });
 
   it("the agent and the agent_instance alone", async () => {
@@ -196,6 +202,7 @@ describe("the guarded batcher refuses a message that carries a key form", () => 
       await r.batcher.close();
       assert.equal(r.sent.length, 0, "nothing was delivered");
       assert.equal(r.refusals.count, 1);
+      assert.equal(logCarries(r.lines, KEY), false, "the refusal warning carries nothing of the message");
     }
   });
 
@@ -227,11 +234,17 @@ describe("the guarded batcher refuses a message that carries a key form", () => 
     assert.deepEqual(records(r.lines, "run event").map((l) => l["seq"]), [5, 6], "the debug record is written only for what was numbered");
   });
 
-  it("a refused message reaches neither the strip warning nor the epoch read: nothing happened to it past the check", async () => {
+  it("a refused message logs no strip warning, though sanitation stripped a NUL from it", async () => {
+    const strip = "stripped codepoints Postgres cannot store from a run message";
+    const control = rig();
+    control.batcher.emit({ kind: "text", agent: "lead", payload: { text: "a\u0000b" } });
+    await control.batcher.close();
+    assert.equal(records(control.lines, strip).length, 1, "control: a delivered message that held a NUL logs the warning");
     const r = rig();
     r.batcher.emit({ kind: "text", agent: "lead", payload: { text: `a\u0000${KEY}` } });
     await r.batcher.close();
-    assert.equal(records(r.lines, "stripped codepoints Postgres cannot store from a run message").length, 0);
+    assert.equal(r.refusals.count, 1);
+    assert.equal(records(r.lines, strip).length, 0);
   });
 
   it("an over-bound payload is refused for each limit: nodes, depth and string units", async () => {
@@ -269,6 +282,149 @@ describe("the guarded batcher refuses a message that carries a key form", () => 
     b.emit(text(KEY));
     await b.close();
     assert.equal(sent.length, 0, "nothing was delivered");
+  });
+});
+
+describe("the serialization is checked too, not only the decoded strings", () => {
+  // JSON.stringify(S) can spell a key K that no decoded string of the message holds: K holds a backslash escape that S's
+  // serialization writes (an escaped quote, a newline, a control character, a backslash), or K spans a member name and its value.
+  // client.ts sends and the outbox writes that serialization, so it is what must not spell the key.
+  const BS = "\\";
+  const MASKED_TAIL = `"-suffix-0123`;
+
+  /** The serialization an UNGUARDED batcher sends for `msg`: the control that it is a message the batcher delivers. */
+  async function wireOf(msg: EmittedMessage, redacted: string[] = []): Promise<string> {
+    const plain = rig({ guard: false, redacted });
+    plain.batcher.emit(msg);
+    await plain.batcher.close();
+    assert.equal(plain.sent.length, 1, "control: an unguarded batcher delivers the message");
+    return JSON.stringify(plain.sent[0]);
+  }
+
+  /** A guarded batcher refuses `msg`: no seq, the runner told once, the next clean frame is seq 1, and no log record carries any of `leaks`. */
+  async function assertRefused(msg: EmittedMessage, key: string, redacted: string[], leaks: string[]): Promise<void> {
+    const r = rig({ forms: providerKeyForms(key), redacted });
+    r.batcher.emit(msg);
+    assert.equal(r.batcher.currentSeq(), 0, "no seq consumed");
+    r.batcher.emit(text("after"));
+    assert.equal(r.batcher.currentSeq(), 1, "the stream stays contiguous");
+    await r.batcher.close();
+    assert.equal(r.sent.length, 1, "only the clean frame was delivered");
+    assert.equal(r.sent[0]!.seq, 1);
+    assert.equal(r.refusals.count, 1, "the runner is told once");
+    assert.deepEqual(records(r.lines, "provider-bound run message refused; not delivered").map((l) => l["reason"]), ["key_form"]);
+    for (const leak of leaks) assert.equal(logCarries(r.lines, leak), false, "no log record carries any of the message");
+  }
+
+  const placements: Array<[string, (t: string) => EmittedMessage]> = [
+    ["a payload value", (t) => text(t)],
+    ["a payload member name", (t) => ({ kind: "status", agent: "worker", payload: { [t]: 1 } })],
+    ["the agent_label", (t) => ({ kind: "text", agent: "lead", agentLabel: t, payload: { text: "clean" } })],
+    ["the agent_instance", (t) => ({ kind: "text", agent: "lead", agentInstance: t, payload: { text: "clean" } })],
+    ["the agent", (t) => ({ kind: "text", agent: t, payload: { text: "clean" } })],
+  ];
+
+  // `key` is the provider key; `stored` is the string whose serialization spells it.
+  const shapes: Array<{ name: string; key: string; stored: string }> = [
+    { name: "an escaped quote", key: `abcdefghij${BS}"klmnopqrst`, stored: 'abcdefghij"klmnopqrst' },
+    { name: "a backslash-n escape", key: `abcdefghij${BS}nklmnopqrst`, stored: "abcdefghij\nklmnopqrst" },
+    { name: "a backslash-u001b escape", key: `abcdefghij${BS}u001bklmnopqrst`, stored: "abcdefghij\u001bklmnopqrst" },
+    { name: "a double backslash", key: `abcdefghij${BS}${BS}klmnopqrst`, stored: `abcdefghij${BS}klmnopqrst` },
+  ];
+  for (const shape of shapes) {
+    for (const [where, build] of placements) {
+      it(`${shape.name} in ${where}: unguarded the frame's serialization spells the key; guarded it is refused with no seq`, async () => {
+        assert.equal(shape.stored.includes(shape.key), false, "control: the decoded string is not the key");
+        const msg = build(shape.stored);
+        assert.ok((await wireOf(msg)).includes(shape.key), "control: the serialization of the delivered frame spells the key");
+        await assertRefused(msg, shape.key, [], [shape.key, shape.stored]);
+      });
+    }
+  }
+
+  it("a key that spans a member name and its value: neither decoded string holds it", async () => {
+    const key = 'abcdefghij":"klmnopqrst';
+    assert.equal(["abcdefghij", "klmnopqrst"].some((s) => s.includes(key)), false, "control: neither token holds the key");
+    const msg: EmittedMessage = { kind: "status", agent: "worker", payload: { abcdefghij: "klmnopqrst" } };
+    assert.ok((await wireOf(msg)).includes(key), "control: the serialization of the delivered frame spells the key");
+    await assertRefused(msg, key, [], [key, "abcdefghij", "klmnopqrst"]);
+  });
+
+  describe("a key the production redaction assembles with a JSON escape in it: <PAT>\", masked, is the mask and a backslash-quote", () => {
+    // `<PAT>"-suffix-0123` is masked to `***REDACTED***"-suffix-0123`, whose serialization is the key `***REDACTED***\"-suffix-0123`.
+    const reconKey = MASK + BS + MASKED_TAIL;
+    const secrets = [PAT, ...providerKeyForms(reconKey)];
+    for (const [where, build] of placements.slice(0, 4)) {
+      it(`${where}: unguarded the serialization spells the key; guarded it is refused with no seq`, async () => {
+        const msg = build(PAT + MASKED_TAIL);
+        assert.equal((MASK + MASKED_TAIL).includes(reconKey), false, "control: the decoded, masked string is not the key");
+        assert.ok((await wireOf(msg, secrets)).includes(reconKey), "control: production redaction and serialization spell the key");
+        await assertRefused(msg, reconKey, secrets, [PAT + MASKED_TAIL, reconKey, MASK + MASKED_TAIL]);
+      });
+    }
+  });
+
+  describe("the api re-encodes what it stores with Go's encoding/json", () => {
+    // Go writes `<`, `>`, `&`, U+2028 and U+2029 as a backslash, a u and four lower-case hex digits; JSON.stringify writes the characters.
+    // providerKeyForms registers those escapes only for a key that holds the CHARACTER, so a key that holds the escape TEXT
+    // (a backslash, a u and four hex digits) is spelled in the api's output by a string that holds the character.
+    const escapes: Array<[string, string, string]> = [
+      ["<", "u003c", "a less-than sign"], [">", "u003e", "a greater-than sign"], ["&", "u0026", "an ampersand"],
+      [String.fromCharCode(0x2028), "u2028", "a line separator"], [String.fromCharCode(0x2029), "u2029", "a paragraph separator"],
+    ];
+    for (const [char, escape, what] of escapes) {
+      for (const [where, build] of placements.slice(0, 3)) {
+        it(`${what} in ${where}: the serialization the worker sends does not spell the key, the api's does, and it is refused`, async () => {
+          const key = `abcdefgh${BS}${escape}ijklmnop`;
+          const stored = `abcdefgh${char}ijklmnop`;
+          const msg = build(stored);
+          const wire = await wireOf(msg);
+          assert.equal(providerKeyForms(key).some((form) => wire.includes(form)), false, "control: no registered form of the key is in what the worker sends");
+          await assertRefused(msg, key, [], [key, stored]);
+        });
+      }
+    }
+
+    it("a message that holds those characters and no key is delivered whole", async () => {
+      const key = `abcdefgh${BS}u003cijklmnop`;
+      const html = "a < b && c > d " + String.fromCharCode(0x2028) + " " + String.fromCharCode(0x2029);
+      const r = rig({ forms: providerKeyForms(key) });
+      r.batcher.emit(text(html));
+      await r.batcher.close();
+      assert.equal(r.refusals.count, 0);
+      assert.equal(r.sent.length, 1);
+      assert.equal((r.sent[0]!.payload as { text: string }).text, html);
+    });
+  });
+
+  describe("a serialization the redaction work budget cannot cover is refused (fail closed)", () => {
+    // The key spans a member name (2500 a's) and its value, so no decoded string holds it; twelve more members of 2000 a's
+    // give every form of the key a candidate at each position, which charges past REDACTION_WORK_BUDGET over the whole serialization
+    // while each decoded string, checked alone, stays far inside it.
+    const NAME = "a".repeat(2500);
+    const spanKey = `${NAME}":"b`;
+    const padding = Object.fromEntries(Array.from({ length: 12 }, (_, i) => ["pad" + i, "a".repeat(2000)]));
+    const forms = providerKeyForms(spanKey);
+    const escapedForms = forms.map((f) => JSON.stringify(f).slice(1, -1));
+
+    it("the over-budget serialization is refused as the within-budget one is; an unguarded batcher delivers both", async () => {
+      const bare = { [NAME]: "b" };
+      const padded = { [NAME]: "b", ...padding };
+      const redactRaw = makeTextRedactor([...forms, ...escapedForms]);
+      const line = JSON.stringify(bare);
+      assert.ok(redactRaw(line) !== line && redactRaw(line) !== REDACTION_WITHHELD, "control: within the budget the raw redactor sees the key");
+      assert.equal(redactRaw(JSON.stringify(padded)), REDACTION_WITHHELD, "control: the padded serialization passes the work budget");
+      for (const payload of [bare, padded]) {
+        const msg: EmittedMessage = { kind: "status", agent: "worker", payload };
+        await wireOf(msg);
+        const r = rig({ forms });
+        r.batcher.emit(msg);
+        await r.batcher.close();
+        assert.equal(r.sent.length, 0, "nothing was delivered");
+        assert.equal(r.refusals.count, 1);
+        assert.equal(r.batcher.currentSeq(), 0);
+      }
+    });
   });
 });
 
@@ -354,6 +510,21 @@ describe("the optional boundary", () => {
       assert.equal(r.batcher.currentSeq(), 1);
       await r.batcher.close();
     }
+  });
+
+  it("the guard runs before the size probe: an over-size optional frame whose agent is the key is refused and counted, and the probe's warning never names it", async () => {
+    const msg: EmittedMessage = { kind: "status", agent: KEY, optional: true, payload: { blob: "z".repeat(OPTIONAL_MAX_BYTES + 1) } };
+    const plain = rig({ guard: false });
+    plain.batcher.emit(msg);
+    assert.equal(records(plain.lines, "optional run message too large; dropped without a seq").length, 1, "control: an unguarded batcher's probe drops it");
+    await plain.batcher.close();
+    const r = rig();
+    r.batcher.emit(msg);
+    assert.equal(r.refusals.count, 1, "refused by the guard");
+    assert.equal(records(r.lines, "optional run message too large; dropped without a seq").length, 0, "the probe never saw it");
+    assert.equal(logCarries(r.lines, KEY), false, "no log record carries the key");
+    assert.equal(r.batcher.currentSeq(), 0);
+    await r.batcher.close();
   });
 
   it("a guarded batcher refuses a key in an optional frame before the probe; an unguarded one sends it", async () => {
@@ -479,7 +650,8 @@ describe("production-path reconstruction: a key the production redaction itself 
       await guarded.batcher.close();
       assert.equal(guarded.sent.length, 0, "nothing was delivered");
       assert.equal(guarded.refusals.count, 1);
-      assert.equal(JSON.stringify(guarded.lines).includes(RECON_KEY), false, "the log carries nothing of the message");
+      assert.equal(logCarries(guarded.lines, RECON_KEY), false, "the log carries nothing of the message");
+      assert.equal(logCarries(guarded.lines, PAT + SUFFIX), false, "nor the text that was masked into the key");
     });
   }
 

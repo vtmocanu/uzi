@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { scanJsonText } from "../src/bounded-json.js";
 import { createLogger, type Logger } from "../src/log.js";
 import { makeProviderKeyCheck } from "../src/provider-verdict-guard.js";
-import { makeTextRedactor, providerKeyForms } from "../src/redact.js";
+import { REDACTION_WITHHELD, makeTextRedactor, providerKeyForms } from "../src/redact.js";
 
 /** Capture everything the logger writes to stdout+stderr while `fn` runs, so a
  *  test can assert what the real SecretRegistry scrubs (its scrub() is internal —
@@ -326,10 +326,38 @@ describe("a guarded logger (PRD #4322 D33)", () => {
       assert.ok(capture(() => root.info("x", { v: split })).includes("\\u0000"));
     });
 
-    it("DECODED only: a key split by an escaped zero-width space, in a member name", () => {
-      const split = KEY.slice(0, 5) + "\u200b" + KEY.slice(5);
+    it("DECODED only: a key split by a bell, which the serialization escapes, in a member name", () => {
+      const split = KEY.slice(0, 5) + "\u0007" + KEY.slice(5);
+      const line = JSON.stringify({ [split]: 1 });
+      assert.ok(line.includes("\\u0007"), "control: the bell is written as a six-character escape");
+      const escaped = FORMS.map((f) => JSON.stringify(f).slice(1, -1));
+      assert.equal(makeTextRedactor([...FORMS, ...escaped])(line), line, "control: the raw characters hold no key, even with the escaped forms");
+      assert.ok(makeProviderKeyCheck(FORMS)(split), "control: the decoded name is a key (a Cc split)");
       const { log, refusals } = guardedLogger();
       withheldRecord(capture(() => log.info("x", { [split]: 1 })));
+      assert.equal(refusals.count, 1);
+    });
+
+    it("a raw check that passes the redaction work budget withholds the record, on a key the decoded check cannot see", () => {
+      // The key spans a member name (2500 a's) and its value, so no decoded string holds it. Twelve more members of 2000 a's give
+      // every form of the key a candidate at each position, which charges past REDACTION_WORK_BUDGET over the whole line while each
+      // decoded string, checked alone, stays far inside it.
+      const name = "a".repeat(2500);
+      const spanKey = `${name}":"b`;
+      const forms = providerKeyForms(spanKey);
+      const fields = { [name]: "b", ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => ["pad" + i, "a".repeat(2000)])) };
+      const line = JSON.stringify(fields);
+      const redactRaw = makeTextRedactor([...forms, ...forms.map((f) => JSON.stringify(f).slice(1, -1))]);
+      assert.equal(redactRaw(line), REDACTION_WITHHELD, "control: the raw redactor passes its work budget on this line");
+      const isHit = makeProviderKeyCheck(forms);
+      const tokens: string[] = [];
+      assert.equal(scanJsonText(line, { maxDepth: 8, maxNodes: 64, visit: (s) => { tokens.push(s); } }), "ok");
+      assert.equal(tokens.some((t) => t.includes(spanKey)), false, "control: no decoded string holds the key");
+      assert.equal(tokens.some(isHit), false, "control: and the decoded check, string by string, finds nothing and withholds none");
+      const { log, refusals } = guardedLogger(forms);
+      const out = capture(() => log.info("x", fields));
+      withheldRecord(out);
+      assert.equal(out.includes(spanKey), false);
       assert.equal(refusals.count, 1);
     });
   });

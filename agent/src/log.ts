@@ -7,8 +7,8 @@
 // that embedded a token cannot leak it.
 
 import { boundedWalk, PAYLOAD_WALK_LIMITS, scanJsonText } from "./bounded-json.js";
-import { makeProviderKeyCheck } from "./provider-verdict-guard.js";
-import { LiteralIndex, PER_SECRET_MAX, REDACTION_WITHHELD, makeTextRedactor, replaceSpans, runWithinBudget, spansOfEach } from "./redact.js";
+import { makeProviderKeyCheck, makeProviderRawCheck } from "./provider-verdict-guard.js";
+import { LiteralIndex, PER_SECRET_MAX, REDACTION_WITHHELD, replaceSpans, runWithinBudget, spansOfEach } from "./redact.js";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -81,16 +81,7 @@ interface GuardState {
 class KeyFound extends Error {}
 
 function guardState(guard: LogGuard): GuardState {
-  const escaped = guard.forms.map((form) => JSON.stringify(form).slice(1, -1));
-  const redactRaw = makeTextRedactor([...new Set([...guard.forms, ...escaped])]);
-  return {
-    guard,
-    rawHit: (line) => {
-      const out = redactRaw(line);
-      return out !== line || out === REDACTION_WITHHELD;
-    },
-    stringHit: makeProviderKeyCheck(guard.forms),
-  };
+  return { guard, rawHit: makeProviderRawCheck(guard.forms), stringHit: makeProviderKeyCheck(guard.forms) };
 }
 
 /** Whether a serialized, scrubbed log line carries a key form, on both of its representations; a line the scan cannot
