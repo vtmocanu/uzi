@@ -642,7 +642,7 @@ func TestRunRecoveryWaitEvidenceQueriesLiveDB(t *testing.T) {
 			}
 		})
 		// The statement drops an AWS access-key-id shaped name itself, so a caller that skipped the
-		// worker validator cannot store one even when the name is a secret receipt of this run. The
+		// api's worker-input validator cannot store one even when the name is a secret receipt of this run. The
 		// shapes are assembled at runtime so no token-shaped literal sits in source.
 		for _, prefix := range []string{"AK", "AS"} {
 			shaped := "MY_" + prefix + "IA" + "ABCDEFGHIJ" + "KLMNOP"

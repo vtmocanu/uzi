@@ -349,8 +349,8 @@ func (s *Service) queueRecoveryWaitEvidence(ctx context.Context, req StateReques
 
 // storeRecoveryWaitEvidence is the job: one guarded upsert on the pool, never the park's
 // transaction, under its own timeout that survives the request's cancellation. A failure, a timeout
-// and a no-op (0 rows: the run moved on or the pairing no longer holds, or a 40001 serialization
-// failure) only log a fixed message with the run id. It is never retried.
+// and a no-op (0 rows: the run moved on or the pairing no longer holds) only log a fixed message
+// with the run id; so does a 40001 serialization failure (see below). It is never retried.
 func (s *Service) storeRecoveryWaitEvidence(base context.Context, runID uuid.UUID, stamp int32, ev RecoveryWaitEvidence) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -376,8 +376,9 @@ func (s *Service) storeRecoveryWaitEvidence(base context.Context, runID uuid.UUI
 	case err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
 		slog.Warn("recovery wait evidence: write timed out", "run", runID)
 	case err != nil && errors.As(err, &pgErr) && pgErr.Code == sqlStateSerializationFailure:
-		// A serialization failure means the run moved under the write: the same outcome as 0 rows,
-		// logged as the no-op it is.
+		// Only under a REPEATABLE READ or SERIALIZABLE default: a concurrent writer locked the run row
+		// (whether or not it moved the park) or wrote this evidence row first. Nothing was written; the
+		// park stands and the owner sees the fallback, the outcome D11 accepts for a lost write.
 		slog.Info("recovery wait evidence: write was a no-op (serialization failure)", "run", runID)
 	case err != nil:
 		slog.Warn("recovery wait evidence: write failed", "run", runID)

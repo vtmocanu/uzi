@@ -99,11 +99,14 @@ type UpsertRunRecoveryWaitEvidenceParams struct {
 // (recovery_wait_count = @stamp), at retained_recovery_adoption_failed, with the detail the reason
 // pairs with, as that snapshot sees it. A write whose snapshot predates a newer park (or an
 // uncommitted Resume) can therefore still insert a row stamped with the older episode, and the
-// statement can fail (a timeout, 23503 when the run is deleted mid-write, 40001). ON CONFLICT never
+// statement can fail (a timeout, 23503 when the run is deleted mid-write, and 40001 only under a
+// REPEATABLE READ or SERIALIZABLE default, when a concurrent writer locked the run row or wrote this
+// evidence row first; the park then stands without its evidence). ON CONFLICT never
 // lets an older stamp replace a newer row. RecoveryWaitEvidenceForOwner shows a row only while its
 // stamp and pairing match the loaded run: that reader check is load-bearing and must not be removed.
 // The variable is kept only when it names a SECRET delivery receipt of THIS run (retired versions
-// included) and holds no AWS access-key-id shape (the worker validator's evidenceAWSKeyIDRE);
+// included) and holds no AWS access-key-id shape (the api's worker-input validator, workersvc
+// evidenceAWSKeyIDRE; the agent's own check matches the AKIA prefix only);
 // otherwise it is omitted and the rest of the record is still written.
 func (q *Queries) UpsertRunRecoveryWaitEvidence(ctx context.Context, arg UpsertRunRecoveryWaitEvidenceParams) (int64, error) {
 	result, err := q.db.Exec(ctx, upsertRunRecoveryWaitEvidence,
