@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { makeFixture, type Fixture } from "./fixture-repo.js";
 import { nullLogger, testGitCacheOptions } from "./helpers.js";
 import { GitCache } from "../src/git.js";
+import { holdFeedSuffix } from "../src/remediation-hold-evidence.js";
 import { parseGitleaksReport, type SecretFinding } from "../src/secret-scan-guard.js";
 
 // issue #4918: how a finding's commit was decided (`attribution`), through the real scanner and real git.
@@ -211,6 +213,48 @@ describe("scanObjectsForLiterals attribution", () => {
     const paths = await cache.scanObjectsForLiterals(bare, { tip: pathTip, excludes: [base] }, [NESTED]);
     assert.ok(paths.trusted && paths.findings.length === 1);
     if (paths.trusted) assert.equal(paths.findings[0]!.attribution, "path_change");
+  });
+});
+
+describe("scanObjectsForLiterals dedupe order", () => {
+  it("object findings come before path findings when both name the same commit", async () => {
+    const introducing = commitFiles(work, { [NESTED]: `value=${NEEDLE}\n` });
+    const tip = commitFiles(work, { "later.txt": "later\n" });
+    syncFeature();
+    const res = await cache.scanObjectsForLiterals(bare, { tip, excludes: [base] }, [NEEDLE, NESTED]);
+    assert.ok(res.trusted);
+    if (!res.trusted) return;
+    assert.deepEqual(res.findings.map((f) => f.attribution), ["object_history", "path_change"]);
+    assert.deepEqual(res.findings.map((f) => f.commit), [introducing, introducing]);
+  });
+});
+
+describe("secretScanCheckpointRange merge contribution attribution", () => {
+  it("detector_commit survives the merge-contribution scan: a finding the gitleaks stdin scan reports on a merge's own lines names the merge", async () => {
+    // `feature` is checked out by beforeEach: one ordinary commit, then a side branch merged back with an added file.
+    git(work, "checkout", "-q", "-b", "side", base);
+    commitFiles(work, { "side.txt": "side\n" }, "side");
+    git(work, "checkout", "-q", "feature");
+    commitFiles(work, { "line.txt": "line\n" }, "line");
+    git(work, "merge", "-q", "--no-ff", "--no-commit", "side");
+    fs.writeFileSync(path.join(work, "evil.env"), `TOKEN=${"gh" + "p_" + randomBytes(18).toString("hex")}\n`);
+    git(work, "add", "-A");
+    git(work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "evil merge");
+    const merge = git(work, "rev-parse", "HEAD");
+    assert.equal(git(work, "rev-list", "--parents", "-n", "1", merge).split(" ").length, 3, "a real two-parent merge");
+    syncFeature();
+    const res = await cache.secretScanCheckpointRange(bare, { tipSha: merge, excludeSha: base }, { literals: [] });
+    assert.ok(res.trusted, JSON.stringify(res));
+    const mine = res.findings.filter((f) => f.commit === merge);
+    assert.ok(mine.length > 0, "a finding names the merge: " + JSON.stringify(res.findings.map((f) => f.commit)));
+    for (const f of mine) assert.equal(f.attribution, "detector_commit");
+    // Without the attribution the evidence module drops the whole record (a bare `(finding_on_source)` line);
+    // with it, the merge reaches the feed suffix as a plain commit: no qualifier, since the detector named it.
+    const first = mine[0]!;
+    assert.equal(
+      holdFeedSuffix({ reason: "finding_on_source", findings: [first] }, { redact: (s) => s, declaredVariables: new Set() }),
+      `(finding_on_source: Gitleaks rule ${first.ruleId}, commit ${merge.slice(0, 12)})`,
+    );
   });
 });
 

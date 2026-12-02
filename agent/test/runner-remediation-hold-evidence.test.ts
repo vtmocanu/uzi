@@ -2,7 +2,7 @@
 // and in the run log. Every shape of hold gets its closed reason class; the feed line carries the class and at most one
 // validated finding record (detector, rule id or declared variable NAME, 12-hex commit, a fixed qualifier) and never a
 // path, a message or a value. Real git throughout; the scanners are the seam.
-import { describe, it, afterEach } from "node:test";
+import { describe, it, afterEach, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -291,6 +291,83 @@ describe("legacy flight-only hold: the reason class of every shape", () => {
       assert.deepEqual(holdLines(String(f.runId)), []);
     });
   });
+
+  describe("an unknown probe in the flagged loop", () => {
+    /** The flagged loop with a probe that answers `unknown` once `during` has run, under the given limits. */
+    const unknownFlagged = async (t: TestContext, during: () => Promise<void>,
+      limits: { signal?: AbortSignal; deadlineAt?: number }): Promise<{ held: boolean; hold?: RemediationHold }> => {
+      let result: { held: boolean; hold?: RemediationHold } | undefined;
+      await withFlight(async (ctx, f, r) => {
+        commit(ctx.worktreePath);
+        const sha = await settle(ctx, f);
+        f.secretRemediation = { attempts: 0, flaggedCommits: [sha], flaggedFindings: [finding(3, { commit: sha })] };
+        const probe = t.mock.method(git, "ancestry", async () => { await during(); return "unknown"; });
+        const out: Sink = {};
+        const held = await r.checkpointRemediationHold(f, String(f.barePath), sha, true, sha, limits.signal, limits.deadlineAt, out);
+        probe.mock.restore();
+        result = { held, hold: out.hold };
+      });
+      return result!;
+    };
+
+    it("is an unavailable proof when nothing interrupted it", async (t) => {
+      const plain = await unknownFlagged(t, async () => {}, {});
+      assert.equal(plain.held, true);
+      assert.deepEqual(plain.hold, { reason: "proof_unavailable" });
+    });
+
+    it("is an unavailable proof while a live signal and a future deadline have not fired", async (t) => {
+      const bounded = await unknownFlagged(t, async () => {}, { signal: new AbortController().signal, deadlineAt: Date.now() + 120_000 });
+      assert.equal(bounded.held, true);
+      assert.deepEqual(bounded.hold, { reason: "proof_unavailable" });
+    });
+
+    it("names no reason when the deadline passed during the probe, and the hold itself is unchanged", async (t) => {
+      const result = await unknownFlagged(t, () => new Promise((resolve) => setTimeout(resolve, 100)), { deadlineAt: Date.now() + 20 });
+      assert.equal(result.held, true, "still a hold");
+      assert.deepEqual(result.hold, {}, "an interrupted probe says nothing about the evidence");
+    });
+
+    it("names no reason when the signal aborted during the probe, and the hold itself is unchanged", async (t) => {
+      const abort = new AbortController();
+      const result = await unknownFlagged(t, async () => { abort.abort(new Error("permit expired")); }, { signal: abort.signal });
+      assert.equal(result.held, true, "still a hold");
+      assert.deepEqual(result.hold, {}, "an interrupted probe says nothing about the evidence");
+    });
+  });
+
+  it("known scanned at the SOURCE tip, or at the CANDIDATE tip, is a finding on the source; a third tip is not", async () => {
+    await withFlight(async (ctx, f, r) => {
+      commit(ctx.worktreePath);
+      const t1 = await settle(ctx, f);
+      commit(ctx.worktreePath, "later\n");
+      const t2 = await settle(ctx, f);
+      assert.notEqual(t1, t2);
+      const known = [finding(1, { commit: t1 })];
+      const bare = String(f.barePath);
+      f.secretRemediation = { attempts: 0, known, knownEvidence: { from: "scan", tip: t1 } };
+      assert.equal((await holdOf(r, f, bare, t2, true, t1)).hold?.reason, "finding_on_source", "evidence at the source tip");
+      f.secretRemediation = { attempts: 0, known, knownEvidence: { from: "scan", tip: t2 } };
+      assert.equal((await holdOf(r, f, bare, t2, true, t1)).hold?.reason, "finding_on_source", "evidence at the candidate tip");
+      f.secretRemediation = { attempts: 0, known, knownEvidence: { from: "scan", tip: hex(9) } };
+      assert.deepEqual((await holdOf(r, f, bare, t2, true, t1)).hold, { reason: "proof_unavailable" }, "evidence at a third tip");
+    });
+  });
+
+  it("active wins: a known finding outranks blocked/overflow (a finding class, not an unavailable proof)", async () => {
+    await withFlight(async (ctx, f, r) => {
+      commit(ctx.worktreePath);
+      const sha = await settle(ctx, f);
+      const known = [finding(1, { commit: sha })];
+      f.secretRemediation = { attempts: 0, known, blocked: known, overflow: true, knownEvidence: { from: "scan", tip: sha } };
+      const { held, hold } = await holdOf(r, f, String(f.barePath), sha);
+      assert.equal(held, true);
+      assert.equal(hold?.reason, "finding_on_source");
+      // control: the same state with no known finding is an unavailable proof
+      f.secretRemediation = { attempts: 0, blocked: known, overflow: true };
+      assert.deepEqual((await holdOf(r, f, String(f.barePath), sha)).hold, { reason: "proof_unavailable" });
+    });
+  });
 });
 
 describe("feed line: class, validated evidence, dedupe and the routine cap", () => {
@@ -443,6 +520,27 @@ describe("the sink: a hold the admission classified survives the error that repl
     });
   });
 
+  it("the replaced-hold line is capped at 16 distinct keys for a routine publish and never capped for a sink", async () => {
+    await withFlight(async (ctx, f, r) => {
+      commit(ctx.worktreePath);
+      await settle(ctx, f);
+      f.secretRemediation = undefined;
+      const bare = String(f.barePath);
+      const runId = String(f.runId);
+      let n = 0;
+      r.withRemediationCandidateAdmission = async (...args: unknown[]) => {
+        (args[6] as Sink).hold = { reason: "finding_on_source", findings: [finding(0, { commit: hex(++n) })] };
+        throw new Error("persist failed");
+      };
+      for (let i = 0; i < 20; i++) await r.publishCheckpointOutcome(f, bare, ctx.branch);
+      await flush(f);
+      assert.equal(holdLines(runId).length, 16, "a routine publish shows 16 distinct replaced-hold keys, then nothing");
+      for (let i = 0; i < 4; i++) await r.publishCheckpointOutcome(f, bare, ctx.branch, undefined, undefined, undefined, undefined, true, undefined, true);
+      await flush(f);
+      assert.equal(holdLines(runId).length, 20, "a sink publish is never capped");
+    });
+  });
+
   it("an injected checkpoint boundary failure from the admission propagates: no hold, no line", async () => {
     await withFlight(async (ctx, f, r) => {
       commit(ctx.worktreePath);
@@ -551,6 +649,65 @@ describe("enrolled admission: the reason class of every shape", () => {
     assert.ok([f.flagged, f.displaced].includes(result.hold!.root!), "a restricted root of the record");
   });
 
+  /** Like `hold`, but with a source that may differ from the candidate. */
+  const holdSC = async (f: Awaited<ReturnType<typeof enrolledFixture>>, flight: Flight, candidate: string | null, source: string | null) => {
+    const out: Sink = {};
+    const held = await f.runner.checkpointRemediationHold(flight, f.bare, candidate, true, source, undefined, undefined, out);
+    return { held, hold: out.hold };
+  };
+
+  it("a finding on the CANDIDATE alone (source differs) is a finding on the source", async (t) => {
+    const f = await enrolledFixture();
+    const flight = f.flight();
+    await f.runner.requireLaunchAuthority(flight);
+    const onClean = finding(3, { commit: f.clean });
+    scansReturning(t, { [f.clean]: [onClean] });
+    const r = await holdSC(f, flight, f.clean, f.base);
+    assert.deepEqual(r.hold, { reason: "finding_on_source", findings: [onClean] });
+  });
+
+  it("a finding on the SOURCE alone (candidate differs) is a finding on the source", async (t) => {
+    const f = await enrolledFixture();
+    const flight = f.flight();
+    await f.runner.requireLaunchAuthority(flight);
+    const onBase = finding(2, { commit: f.base });
+    scansReturning(t, { [f.base]: [onBase] });
+    const r = await holdSC(f, flight, f.clean, f.base);
+    assert.deepEqual(r.hold, { reason: "finding_on_source", findings: [onBase] });
+  });
+
+  it("a root reachable from the SOURCE alone (candidate clean) is restricted_root_reachable", async (t) => {
+    const f = await enrolledFixture();
+    const flight = f.flight();
+    await f.runner.requireLaunchAuthority(flight);
+    scansReturning(t, {});
+    const r = await holdSC(f, flight, f.clean, f.displaced);
+    assert.equal(r.hold?.reason, "restricted_root_reachable");
+  });
+
+  it("a root reachable from the CANDIDATE alone (source clean) is restricted_root_reachable", async (t) => {
+    const f = await enrolledFixture();
+    const flight = f.flight();
+    await f.runner.requireLaunchAuthority(flight);
+    scansReturning(t, {});
+    const r = await holdSC(f, flight, f.displaced, f.clean);
+    assert.equal(r.hold?.reason, "restricted_root_reachable");
+  });
+
+  it("an untrusted scan, a preliminary-unavailable bootstrap and a missing candidate are unavailable proofs", async (t) => {
+    const f = await enrolledFixture();
+    const flight = f.flight();
+    await f.runner.requireLaunchAuthority(flight);
+    t.mock.method(git, "secretScanCheckpointRange", async () => ({ trusted: false, findings: [], reason: "scan_untrusted" }));
+    assert.deepEqual((await holdSC(f, flight, f.clean, f.clean)).hold, { reason: "proof_unavailable" }, "untrusted scan");
+    t.mock.restoreAll();
+    assert.deepEqual((await holdSC(f, flight, null, f.clean)).hold, { reason: "proof_unavailable" }, "no candidate");
+    const bootstrap = (f.runner as any).bootstrapRemediationRestrictions;
+    (f.runner as any).bootstrapRemediationRestrictions = async () => ({ kind: "unavailable" });
+    assert.deepEqual((await holdSC(f, flight, f.clean, f.clean)).hold, { reason: "proof_unavailable" }, "preliminary unavailable");
+    (f.runner as any).bootstrapRemediationRestrictions = bootstrap;
+  });
+
   it("an unknown probe is an unavailable proof, but one the deadline interrupted names no reason", async (t) => {
     const f = await enrolledFixture();
     const flight = f.flight();
@@ -620,6 +777,40 @@ describe("enrolled admission: the reason class of every shape", () => {
   });
 });
 
+describe("provider key and typed error", () => {
+  it("a trusted provider-key finding on the checkpoint names the key detector and the commit on the feed", async (t) => {
+    spyUploads();
+    await withFlight(async (ctx, f, r) => {
+      commit(ctx.worktreePath);
+      const sha = await settle(ctx, f);
+      f.secretRemediation = undefined;
+      f.providerKeyForms = ["dummy-provider-key-form-never-matched"];
+      t.mock.method(git, "scanObjectsForLiterals", async () =>
+        ({ trusted: true, findings: [{ file: SECRET_PATH, startLine: 0, commit: sha, ruleId: "uzi-provider-key", attribution: "commit_hit" }] }));
+      assert.deepEqual(await r.publishCheckpointOutcome(f, String(f.barePath), ctx.branch), { published: false, reason: "secret_remediation_pending" });
+      await flush(f);
+      assert.deepEqual(holdLines(String(f.runId)), [`${PREFIX} (finding_on_source: exact-value match of the provider key, commit ${sha.slice(0, 12)})`]);
+    });
+  });
+
+  it("the hold of a typed remediation error is not enumerable: no JSON or key listing can carry a finding", async (t) => {
+    const f = await enrolledFixture();
+    const flight = f.flight();
+    await f.runner.requireLaunchAuthority(flight);
+    const hit = finding(1, { commit: f.clean });
+    t.mock.method(git, "secretScanCheckpointRange", async () => ({ trusted: true, findings: [hit] }));
+    let thrown: unknown;
+    await f.runner.withRemediationCandidateAdmission(flight, f.bare, BRANCH,
+      (admission: { admit: (...a: unknown[]) => Promise<void> }) => admission.admit(f.clean, f.clean, [])).catch((e: unknown) => { thrown = e; });
+    assert.ok(thrown instanceof Error, "the admission refused");
+    const descriptor = Object.getOwnPropertyDescriptor(thrown, "hold");
+    assert.ok(descriptor, "the typed error carries a hold");
+    assert.equal(descriptor.enumerable, false);
+    assert.equal(Object.keys(thrown).includes("hold"), false);
+    assert.equal(JSON.stringify(thrown).includes(hit.commit), false, "no finding in any JSON form of the error");
+  });
+});
+
 describe("run log: the persistence line", () => {
   it("names the call site, detector, rule or variable, commit and attribution; no path, no value; an empty persist logs nothing", async (t) => {
     const logs = recordingLogger();
@@ -627,7 +818,7 @@ describe("run log: the persistence line", () => {
     const flight = f.flight();
     flight.scanNeedles = [{ name: "DB_PASSWORD", forms: ["dummy-form-never-scanned"] }];
     await f.runner.requireLaunchAuthority(flight);
-    const mine = [finding(f.clean.length ? 0 : 0, { commit: f.clean }), { ...runEnvFinding(0, "object_history"), commit: f.clean }];
+    const mine = [finding(0, { commit: f.clean }),{ ...runEnvFinding(0, "object_history"), commit: f.clean }];
     await f.runner.persistRemediationScan(flight, f.bare, BRANCH, f.clean, mine, "pre-exit", undefined, { callSite: "checkpoint_pack" });
     const persisted = (logs.lines as Array<Record<string, any>>).filter((l) => l.msg === "remediation flagged commits persisted");
     assert.equal(persisted.length, 1);

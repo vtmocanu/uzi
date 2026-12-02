@@ -81,6 +81,7 @@ import {
   holdFeedSuffix,
   parkEvidenceWire,
   persistLogEntries,
+  strongerHold,
   type EvidenceContext,
   type ParkEvidenceWire,
   type RemediationHold,
@@ -1636,16 +1637,6 @@ function relationRefusal(relation: "ancestor" | "unknown"): RetainedAdoptionRefu
  *  park. An older api 400s the fields. */
 const RETAINED_ADOPTION_EVIDENCE_FEATURE = "recovery_detail_evidence_v1";
 
-/** Issue #4918: how strongly a hold explains an adoption refusal. The merge of the git side's and the callback's
- *  evidence keeps the stronger one, so an active refusal's evidence outranks an unknown proof's. */
-const HOLD_STRENGTH: Readonly<Record<string, number>> = {
-  finding_on_source: 4, restricted_root_reachable: 3, restricted_root_on_related_tip: 2, proof_unavailable: 1,
-};
-const holdStrength = (hold: RemediationHold | undefined): number =>
-  hold?.reason === undefined ? 0 : (HOLD_STRENGTH[hold.reason] ?? 0);
-/** The stronger of two holds; a tie keeps the first. */
-const strongerHold = (a: RemediationHold | undefined, b: RemediationHold | undefined): RemediationHold | undefined =>
-  holdStrength(b) > holdStrength(a) ? b : a;
 /** The hold a refusal classified by git alone explains: the active class names the restricted root git found, the
  *  unknown class an unavailable proof; an active refusal without a root, and no refusal, explain nothing. */
 function adoptionHoldOf(refusal: RetainedAdoptionRefusal | undefined, root: string | undefined): RemediationHold | undefined {
@@ -22445,9 +22436,14 @@ export class RunRunner {
    * with gitleaks, fires the test seam, and returns:
    *   - `pinned`  — trusted and clean: publish exactly `range` (checkpointPack's pinned path);
    *   - `blocked` — a finding (`secret_found`) or an untrusted scan (`secret_scan_untrusted`): the
-   *                 caller must NOT publish. The feed gets one deduped line naming the class; the
-   *                 rule id / commit / path of each finding go to the run log only (the report is
-   *                 --redact'd, so the secret itself is never read);
+   *                 caller must NOT publish. This feed line is deduped and names only the outcome class;
+   *                 the rule id, commit (with its attribution qualifier, issue #4918) and path of each
+   *                 finding go to the run log only (the report is --redact'd, so the secret itself is
+   *                 never read). A hold under secret remediation has its own feed line,
+   *                 `checkpoint publish skipped: secret_remediation_pending (<reason class>...)`
+   *                 ({@link RunRunner.reportRemediationHold}): it names the reason class and, for a
+   *                 validated finding, the detector and the commit with its attribution qualifier,
+   *                 never a path;
    *   - `none`    — no tracking tip at all: nothing to scan, and checkpointPack will report
    *                 no_local_tip (silent) exactly as before.
    * A tracking tip whose floor does not resolve is `secret_scan_untrusted` — an unscanned range is
@@ -24230,12 +24226,14 @@ export class RunRunner {
     if (reap && state.everKnown === true && (sourceSha === null || sourceSha !== state.cleanTip)) return unavailable;
     if ((state.flaggedCommits?.length ?? 0) === 0) return { held: false };
     if (candidate === null) return unavailable;
+    // A probe the operation signal or the deadline interrupted says nothing about the evidence (the admission's rule).
+    const interrupted = (): boolean => signal?.aborted === true || (deadlineAt !== undefined && Date.now() >= deadlineAt);
     try {
       const commits = state.flaggedCommits!;
       for (let i = 0; i < commits.length; i++) {
         const relation = await this.git.ancestry(barePath, commits[i]!, candidate);
         if (relation === "divergent") continue;
-        if (relation !== "ancestor") return unavailable;
+        if (relation !== "ancestor") return interrupted() ? held({}) : unavailable;
         // The retained finding explains why this root is restricted, but only when it is the finding of this very commit.
         const earlier = state.flaggedFindings?.[i];
         return held({

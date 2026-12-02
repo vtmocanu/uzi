@@ -17,7 +17,8 @@
  *  - `scanned_tip`: no history lookup answered (empty log, error, timeout, deadline spent), so the finding
  *    names the scanned tip and the introducing commit is unknown.
  *  - `path_change`: the path pass; a commit whose diff lists the path. The introducing commit is unknown.
- *  - `detector_commit`: gitleaks reported this commit itself.
+ *  - `detector_commit`: gitleaks reported this commit itself, or the finding is on the added lines of one merge
+ *    commit's own contribution (fed to `gitleaks stdin`, which reports no commit), so that merge is the commit.
  * Decided by provenance where the commit is chosen, never by comparing it to the tip.
  */
 export type FindingAttribution = "commit_hit" | "object_history" | "scanned_tip" | "path_change" | "detector_commit";

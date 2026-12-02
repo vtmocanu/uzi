@@ -27,7 +27,7 @@ function command(dir: string, ...args: string[]): string {
 }
 
 type Mode = "active" | "git-unknown" | "callback-finding" | "callback-finding-full" | "callback-gitleaks" | "callback-floor-ancestor" |
-  "callback-untrusted" | "callback-unknown" |
+  "callback-source-ancestor" | "callback-untrusted" | "callback-unknown" |
   "callback-interrupted" | "callback-guard" | "detail-400" |
   "no-token" | "deadline-rewrite" | "cold" | "cold-mismatch" | "cold-ownedtip" | "cold-no-record" | "cold-slow" |
   "cold-throws" | "cold-no-token" | "captured-journal-live" | "upload-failed";
@@ -219,6 +219,9 @@ async function drive(t: TestContext, mode: Mode, iid: number, options: DriveOpti
     if (mode === "callback-unknown" && underB) return "unknown";
     // The source is divergent from every root (real answer); only a probe against some OTHER tip finds the root.
     if (mode === "callback-floor-ancestor" && underB && args[2] !== s) return "ancestor";
+    // The converse: git's own classification found the source clean, but the callback's probe against the owned
+    // SOURCE (its first, content loop) answers ancestor, before any floor is probed.
+    if (mode === "callback-source-ancestor" && underB && args[2] === s) return "ancestor";
     if (mode === "callback-interrupted" && underB) { probed = true; return "unknown"; }
     return ancestry(...args);
   });
@@ -452,6 +455,9 @@ const EVIDENCE_CASES: ReadonlyArray<readonly [Mode, "secret_remediation_active" 
   ["callback-unknown", "remediation_proof_unknown", "proof_unavailable", undefined],
   // The source is clean; a root is reachable from a related tip the callback also probes.
   ["callback-floor-ancestor", "secret_remediation_active", "restricted_root_on_related_tip", r => ({ commit: short(r.q) })],
+  // The clean, trusted rescan reaches the root probes and the probe against the SOURCE itself answers ancestor: the root
+  // is reachable from the source, not merely from a related tip.
+  ["callback-source-ancestor", "secret_remediation_active", "restricted_root_reachable", r => ({ commit: short(r.q) })],
   // Crash fixture B: the journal is captured and not blocked, the flagged commit is persisted: this flight classifies it live.
   ["captured-journal-live", "secret_remediation_active", "restricted_root_reachable", r => ({ commit: short(r.q) })],
   // Crash fixture C: a blocked journal satisfying the whole rediscovery gate.

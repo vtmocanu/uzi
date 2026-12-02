@@ -113,6 +113,25 @@ describe("retained park evidence: strict-decode rollback", () => {
     assert.equal(wires.length, 3, "the ambiguous send, the refused send and exactly one stripped resend");
   });
 
+  it("ambiguity arising INSIDE the stripped resend still reads as an unresolved outcome", async () => {
+    const { c, wires } = await make(["strict", "transport", "strict"]);
+    await assert.rejects(c.reportState(RUN, park()), (error: unknown) => {
+      assert.ok(!(error instanceof RequestError), "a plain Error, never a definite refusal");
+      assert.equal((error as Error).message, "retained recovery park outcome uncertain");
+      return true;
+    });
+    assert.equal(wires.length, 3);
+  });
+
+  it("the register nonce rides the stripped resend unchanged", async () => {
+    const { c, wires } = await make(["strict", "ok"]);
+    await c.reportState(RUN, { ...park(), register_nonce: NONCE });
+    const [first, second] = parsed(wires);
+    assert.equal(first!.register_nonce, NONCE);
+    assert.equal(second!.register_nonce, NONCE);
+    for (const key of EVIDENCE_KEYS) assert.ok(!(key in second!));
+  });
+
   for (const [name, reply] of [
     ["an unrelated 400", { status: 400, body: '{"error":"invalid plan"}' }],
     ["similar prose", { status: 400, body: '{"error":"invalid request body for this plan"}' }],

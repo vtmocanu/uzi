@@ -134,13 +134,17 @@ const MAX_PERSIST_LOG_ENTRIES = 20;
  */
 const MAX_EXAMINED_FINDINGS = 1000;
 
-const HOLD_REASONS: ReadonlySet<string> = new Set<RemediationHoldReason>([
+/**
+ * The park reasons, strongest explanation first: an active finding outranks a reachable restricted root, which
+ * outranks one on a related tip, which outranks an unavailable proof. The one place that order is written.
+ */
+const PARK_REASON_ORDER: readonly ParkReason[] = [
   "finding_on_source",
   "restricted_root_reachable",
   "restricted_root_on_related_tip",
   "proof_unavailable",
-  "finding_on_related_tip",
-]);
+];
+const HOLD_REASONS: ReadonlySet<string> = new Set<RemediationHoldReason>([...PARK_REASON_ORDER, "finding_on_related_tip"]);
 const EXACT_VALUE_RULE_IDS: ReadonlySet<string> = new Set([RUN_ENV_RULE_ID, PROVIDER_KEY_RULE_ID]);
 const EXACT_VALUE_ATTRIBUTIONS: ReadonlySet<string> = new Set<FindingAttribution>([
   "commit_hit",
@@ -209,6 +213,20 @@ function validFindings(
 /** The hold's reason when it is one of the closed set, else `undefined` (unclassified). */
 function classOf(hold: RemediationHold): RemediationHoldReason | undefined {
   return typeof hold.reason === "string" && HOLD_REASONS.has(hold.reason) ? hold.reason : undefined;
+}
+
+/** How strongly a hold explains a refusal: 4 down to 1 along {@link PARK_REASON_ORDER}; 0 for no hold, an unclassified one or the feed-only class. */
+const holdStrength = (hold: RemediationHold | undefined): number => {
+  const at = hold?.reason === undefined ? -1 : (PARK_REASON_ORDER as readonly string[]).indexOf(hold.reason);
+  return at < 0 ? 0 : PARK_REASON_ORDER.length - at;
+};
+
+/**
+ * The stronger of two holds along {@link PARK_REASON_ORDER}. A tie keeps the first, and a classified hold beats
+ * `undefined` or an unclassified one. Used to merge two independent explanations of one refusal.
+ */
+export function strongerHold(a: RemediationHold | undefined, b: RemediationHold | undefined): RemediationHold | undefined {
+  return holdStrength(b) > holdStrength(a) ? b : a;
 }
 
 const isRestrictedRoot = (c: RemediationHoldReason): boolean =>

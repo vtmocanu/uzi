@@ -1,0 +1,104 @@
+import { afterEach, beforeEach, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { GITLEAKS_DEFAULT_RULE_IDS, GITLEAKS_MODULE_SUM, GITLEAKS_RULE_IDS_VERSION } from "../src/gitleaks-rule-ids.js";
+
+// issue #4918: scripts/gen-gitleaks-rule-ids.sh falls back to the baked gitleaks binary only when the module
+// download is UNAVAILABLE. A failure that Go reports as a verification failure (the module's hash is not the one
+// recorded) is terminal. Hermetic: the real script is copied into a scratch tree, `go` is a stand-in on PATH, and
+// the "baked binary" is a file holding the vendored ids in the config shape the script reads. Nothing touches the
+// network, the module cache or the real agent/src.
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const realScript = path.resolve(here, "../../scripts/gen-gitleaks-rule-ids.sh");
+const vendored = path.resolve(here, "../src/gitleaks-rule-ids.ts");
+const MODULE = "github.com/zricethezav/gitleaks/v8";
+
+/** The failure each stand-in `go mod download` reports, as Go prints it: JSON `Error` on stdout, the same text on stderr. */
+const FAILURES: Record<string, string> = {
+  unavailable: `${MODULE}@${GITLEAKS_RULE_IDS_VERSION}: Get "https://proxy.golang.org/x": dial tcp: lookup proxy.golang.org: no such host`,
+  "go.sum mismatch": `${MODULE}@${GITLEAKS_RULE_IDS_VERSION}: verifying module: checksum mismatch\\n\\tdownloaded: h1:AAAA\\n\\tgo.sum:     h1:BBBB\\n\\nSECURITY ERROR\\nThis download does NOT match an earlier download recorded in go.sum.`,
+  "checksum database mismatch": `${MODULE}@${GITLEAKS_RULE_IDS_VERSION}: verifying module: checksum mismatch\\n\\tdownloaded: h1:AAAA\\n\\tsum.golang.org: h1:BBBB\\n\\nSECURITY ERROR\\nThis download does NOT match the one reported by the checksum server.`,
+  "older verifying spelling": `verifying ${MODULE}@${GITLEAKS_RULE_IDS_VERSION}: checksum mismatch`,
+  "verifying module alone": `${MODULE}@${GITLEAKS_RULE_IDS_VERSION}: verifying module: reading https://sum.golang.org/lookup/x: 410 Gone`,
+};
+
+let tmp: string;
+let repo: string;
+
+function install(failure: string): void {
+  const bin = path.join(tmp, "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  // The stand-in `go`: `mod download -json` fails with the chosen text; `version -m <file>` reports the pinned module.
+  fs.writeFileSync(path.join(bin, "go"), [
+    "#!/usr/bin/env bash",
+    'case "$1 $2" in',
+    '  "mod download")',
+    `    printf '{\\n\\t"Path": "${MODULE}",\\n\\t"Error": "%s"\\n}\\n' '${failure.replaceAll("'", "")}'`,
+    `    printf 'go: %s\\n' '${failure.replaceAll("\\n", " ").replaceAll("\\t", " ").replaceAll("'", "")}' >&2`,
+    "    exit 1 ;;",
+    '  "version -m")',
+    "    printf '%s: go1.25.0\\n\\tpath\\tcmd\\n\\tmod\\t%s\\t%s\\t%s\\n' \"$3\" \"$FAKE_MODULE\" \"$FAKE_VERSION\" \"$FAKE_SUM\"",
+    "    exit 0 ;;",
+    "esac",
+    "exit 99",
+    "",
+  ].join("\n"), { mode: 0o755 });
+  // The "baked binary": the config lines the script reads, one [[rules]] table per vendored id.
+  fs.writeFileSync(path.join(tmp, "gitleaks"),
+    ['title = "gitleaks config"', ...[...GITLEAKS_DEFAULT_RULE_IDS].flatMap((id) => ["[[rules]]", `id = "${id}"`])].join("\n") + "\n");
+}
+
+function generate(): { status: number | null; stderr: string; generated: string | undefined } {
+  const run = spawnSync("bash", [path.join(repo, "scripts/gen-gitleaks-rule-ids.sh")], {
+    cwd: tmp,
+    encoding: "utf8",
+    timeout: 60_000,
+    env: {
+      ...process.env,
+      PATH: `${path.join(tmp, "bin")}${path.delimiter}${process.env.PATH ?? ""}`,
+      TMPDIR: path.join(tmp, "scratch"),
+      GITLEAKS_RULE_IDS_FALLBACK_BIN: path.join(tmp, "gitleaks"),
+      FAKE_MODULE: MODULE,
+      FAKE_VERSION: GITLEAKS_RULE_IDS_VERSION,
+      FAKE_SUM: GITLEAKS_MODULE_SUM,
+    },
+  });
+  const dest = path.join(repo, "agent/src/gitleaks-rule-ids.ts");
+  return { status: run.status, stderr: run.stderr, generated: fs.existsSync(dest) ? fs.readFileSync(dest, "utf8") : undefined };
+}
+
+beforeEach(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gen-rule-ids-"));
+  repo = path.join(tmp, "repo");
+  fs.mkdirSync(path.join(repo, "scripts"), { recursive: true });
+  fs.mkdirSync(path.join(repo, "agent/src"), { recursive: true });
+  fs.mkdirSync(path.join(tmp, "scratch"));
+  fs.copyFileSync(realScript, path.join(repo, "scripts/gen-gitleaks-rule-ids.sh"));
+});
+afterEach(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+describe("gen-gitleaks-rule-ids.sh: when the baked binary stands in for the module", () => {
+  it("an unavailable download falls back to the identity-checked binary, and reproduces the vendored file byte for byte", () => {
+    install(FAILURES.unavailable!);
+    const run = generate();
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stderr, /module download failed .*trying the baked binary/);
+    assert.equal(run.generated, fs.readFileSync(vendored, "utf8"));
+  });
+
+  for (const name of ["go.sum mismatch", "checksum database mismatch", "older verifying spelling", "verifying module alone"]) {
+    it(`a verification failure is terminal, never a fall back: ${name}`, () => {
+      install(FAILURES[name]!);
+      const run = generate();
+      assert.notEqual(run.status, 0, "exits non-zero");
+      assert.match(run.stderr, /blocked: go reported a module verification failure/);
+      assert.doesNotMatch(run.stderr, /trying the baked binary/);
+      assert.equal(run.generated, undefined, "nothing was written");
+    });
+  }
+});

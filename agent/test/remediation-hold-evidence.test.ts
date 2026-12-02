@@ -8,6 +8,7 @@ import {
   holdFeedSuffix,
   parkEvidenceWire,
   persistLogEntries,
+  strongerHold,
   validateFinding,
   type EvidenceContext,
   type RemediationHold,
@@ -243,8 +244,9 @@ describe("parkEvidenceWire", () => {
 
   it("`more` counts the other valid findings, is omitted at zero and capped at 999", () => {
     const wire = (n: number) => parkEvidenceWire(hold("finding_on_source", { findings: Array.from({ length: n }, () => gitleaks()) }), c).recovery_detail_finding;
-    assert.equal("more" in wire!, false);
+    assert.equal("more" in wire(1)!, false, "the key is absent, not undefined, at zero");
     assert.equal(wire(1)!.more, undefined);
+    assert.equal("more" in wire(2)!, true);
     assert.equal(wire(2)!.more, 1);
     assert.equal(wire(5)!.more, 4);
     assert.equal(wire(1000)!.more, 999);
@@ -272,6 +274,81 @@ describe("parkEvidenceWire", () => {
       });
       assert.deepEqual(parkEvidenceWire(hold(cls, { root: "nope", findings: [gitleaks({ commit: ROOT })] }), c), { recovery_detail_reason: cls });
       assert.deepEqual(parkEvidenceWire(hold(cls), c), { recovery_detail_reason: cls });
+    }
+  });
+});
+
+describe("examination bound", () => {
+  const c = ctx();
+  it("only the first 1000 findings are examined, however many follow", () => {
+    const invalid = Array.from({ length: 1000 }, () => gitleaks({ ruleId: "bad rule" }));
+    const h = hold("finding_on_source", { findings: [...invalid, gitleaks()] });
+    assert.deepEqual(parkEvidenceWire(h, c), { recovery_detail_reason: "finding_on_source" });
+    assert.equal(holdFeedSuffix(h, c), "(finding_on_source)");
+    // The valid finding one place earlier is examined and shown.
+    const reachable = hold("finding_on_source", { findings: [...invalid.slice(1), gitleaks()] });
+    assert.equal(holdFeedSuffix(reachable, c), "(finding_on_source: Gitleaks rule generic-api-key, commit 0123456789ab)");
+  });
+
+  it("the redactor is called a bounded number of times for an adversarial list", () => {
+    let calls = 0;
+    const counting = ctx({ redact: (s) => { calls++; return s + "!"; } });
+    parkEvidenceWire(hold("finding_on_source", { findings: Array.from({ length: 5000 }, () => gitleaks()) }), counting);
+    assert.ok(calls > 0, "the redactor was consulted");
+    assert.ok(calls <= 2000, "redactor calls " + calls);
+  });
+});
+
+describe("strongerHold", () => {
+  // Strongest explanation first. Each hold is a distinct object, so a result is checked by identity.
+  const ORDER = ["finding_on_source", "restricted_root_reachable", "restricted_root_on_related_tip", "proof_unavailable"] as const;
+
+  it("the stronger class wins whichever argument it is", () => {
+    for (let i = 0; i < ORDER.length; i++) {
+      for (let j = i + 1; j < ORDER.length; j++) {
+        const stronger = hold(ORDER[i]);
+        const weaker = hold(ORDER[j]);
+        assert.equal(strongerHold(stronger, weaker), stronger, `${ORDER[i]} over ${ORDER[j]}`);
+        assert.equal(strongerHold(weaker, stronger), stronger, `${ORDER[i]} over ${ORDER[j]}, swapped`);
+      }
+    }
+  });
+
+  it("a tie keeps the first argument", () => {
+    for (const reason of ORDER) {
+      const first = hold(reason);
+      const second = hold(reason);
+      assert.equal(strongerHold(first, second), first, reason);
+      assert.equal(strongerHold(second, first), second, reason);
+    }
+    const unclassified = hold(undefined);
+    assert.equal(strongerHold(unclassified, hold(undefined)), unclassified);
+  });
+
+  it("a classified hold beats no hold and an unclassified one, in either position", () => {
+    for (const reason of ORDER) {
+      const classified = hold(reason);
+      assert.equal(strongerHold(classified, undefined), classified, `${reason} then undefined`);
+      assert.equal(strongerHold(undefined, classified), classified, `undefined then ${reason}`);
+      const unclassified = hold(undefined);
+      assert.equal(strongerHold(classified, unclassified), classified, `${reason} then unclassified`);
+      assert.equal(strongerHold(unclassified, classified), classified, `unclassified then ${reason}`);
+    }
+  });
+
+  it("no hold against no hold is no hold, and an unclassified hold ties with no hold on the first argument", () => {
+    assert.equal(strongerHold(undefined, undefined), undefined);
+    const unclassified = hold(undefined);
+    assert.equal(strongerHold(unclassified, undefined), unclassified);
+    assert.equal(strongerHold(undefined, unclassified), undefined);
+  });
+
+  it("the feed-only class is never stronger than a park reason", () => {
+    const related = hold("finding_on_related_tip");
+    for (const reason of ORDER) {
+      const park = hold(reason);
+      assert.equal(strongerHold(related, park), park, `${reason} over the feed-only class`);
+      assert.equal(strongerHold(park, related), park, `${reason} over the feed-only class, swapped`);
     }
   });
 });
@@ -433,6 +510,41 @@ describe("provenance rows: each check fails alone", () => {
     assert.equal(d.feed, "(finding_on_source)");
     assert.deepEqual(d.wire, { recovery_detail_reason: "finding_on_source" });
     assert.deepEqual(d.log, []);
+  });
+
+  it("(e) rule grammar only: an injected allowlist that names a grammar-invalid id still drops the record", () => {
+    for (const bad of ["has space", "new\nline", "semi;colon", "x".repeat(65)]) {
+      const c = ctx({ ruleAllowlist: new Set([bad]) });
+      assert.equal(c.ruleAllowlist!.has(bad), true, "precondition: the allowlist admits it");
+      assert.equal(c.redact(bad), bad, "precondition: the redactor leaves it");
+      assert.equal(validateFinding(gitleaks({ ruleId: bad }), c), undefined, JSON.stringify(bad));
+      const d = detail(c, gitleaks({ ruleId: bad }));
+      assert.equal(d.feed, "(finding_on_source)", JSON.stringify(bad));
+      assert.deepEqual(d.wire, { recovery_detail_reason: "finding_on_source" });
+      assert.deepEqual(d.log, []);
+    }
+    // Positive control: the same injection with a grammar-valid id keeps the record.
+    const kept = detail(ctx({ ruleAllowlist: new Set(["generic-api-key"]) }), gitleaks({ ruleId: "generic-api-key" }));
+    assert.equal(kept.feed, "(finding_on_source: Gitleaks rule generic-api-key, commit 0123456789ab)");
+  });
+
+  it("(f) variable grammar only: a declared, unredacted, ordinary but grammar-invalid name is omitted", () => {
+    for (const bad of ["db_password", "has space", "NEW\nLINE", "1LEADING"]) {
+      const c = ctx({ declaredVariables: new Set([bad]) });
+      assert.equal(c.declaredVariables.has(bad), true, "precondition: declared");
+      assert.equal(c.redact(bad), bad, "precondition: unredacted");
+      assert.equal(pathLooksSecretShaped(bad), false, "precondition: not secret-shaped");
+      assert.equal(isValidVariableName(bad), false);
+      const v = validateFinding(runEnv({ variable: bad }), c);
+      assert.ok(v !== undefined, "the record itself stays");
+      assert.equal(v.variable, undefined, JSON.stringify(bad));
+      const d = detail(c, runEnv({ variable: bad }));
+      assert.equal(d.feed, OMITTED_FEED, JSON.stringify(bad));
+      assert.deepEqual(d.wire, wireOf());
+      assert.equal("variable" in d.log[0]!, false);
+    }
+    // Positive control: a grammar-valid declared name is kept.
+    assert.equal(validateFinding(runEnv({ variable: "DB_PASSWORD" }), ctx())!.variable, "DB_PASSWORD");
   });
 
   it("(d) secret-shaped only: a declared, grammar-valid, unredacted name shaped like a provider key id is omitted", () => {

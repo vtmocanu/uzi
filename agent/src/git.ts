@@ -22277,7 +22277,9 @@ export class GitCache {
       scanned !== null &&
       Number(scanned[1]) === Buffer.byteLength(added) &&
       !/\bskipp/i.test(run.stderr);
-    const findings = run.findings.map((f) => ({ ...f, commit: merge }));
+    // `gitleaks stdin` reports no `Commit`, so parseGitleaksReport sets no attribution here: the merge is named by
+    // this scan itself (issue #4918), and the added lines scanned are exactly that merge's own contribution.
+    const findings = run.findings.map((f) => ({ ...f, commit: merge, attribution: "detector_commit" as const }));
     if (!live && findings.length === 0) return { kind: "untrusted", reason: "scan_untrusted" };
     return { kind: "ok", findings };
   }
