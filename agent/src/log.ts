@@ -95,8 +95,9 @@ const NON_ASCII_UNIT = new RegExp(`[${String.fromCharCode(0x80)}-${String.fromCh
 /** `line` with every UTF-16 code unit past U+007F written as a backslash, a u and four lower-case hex digits (a surrogate pair as two
  *  escapes, as JSON.stringify writes a lone surrogate). A non-ASCII code unit occurs only inside a JSON string literal, so the result is
  *  valid JSON that decodes to the same values. The escape text it writes can complete a registered secret that starts with a lower-case
- *  hex digit (the last hex digits of an escape, then the text after it), which the scrub before it never saw: the guarded logger scrubs
- *  the result again (ConsoleLogger.scrubbedAsciiLines). */
+ *  hex digit or with the escape's `u` (the last characters of an escape, then the text after it), or hold a registered secret that holds
+ *  a whole escape (the backslash too), which the scrub before it never saw: the guarded logger scrubs the result again
+ *  (ConsoleLogger.scrubbedAsciiLines). */
 function asciiOnly(line: string): string {
   return line.replace(NON_ASCII_UNIT, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 }
@@ -219,7 +220,8 @@ class ConsoleLogger implements Logger {
     // which still counts as a record that carried it). A record past PAYLOAD_WALK_LIMITS, or a line that carries a key form or no
     // longer parses (a mask can land inside an escape), is replaced by a fixed, valid JSON line that holds only logger-generated
     // values, and the guard is told. A record either scrub withheld for the work budget is the fixed line above, which goes
-    // through the same checks.
+    // through the same checks. When only the second scrub runs over budget, the line the first scrub left is still checked, and a key
+    // there writes the key-withheld line, not the budget line.
     const line = this.guard === undefined
       ? this.registry.scrub(JSON.stringify(record)) ?? redactionWithheldLine(ts, level)
       : this.guardedLine(this.guard, record, ts, level);

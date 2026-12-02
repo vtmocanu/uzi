@@ -375,8 +375,9 @@ describe("the key-shape rule at the runner (PRD #4322 D38): a refused key is che
 
     // Defense in depth: decodeProviderBinding (provider-binding.ts, called from client.ts) already refuses a claim whose credential is
     // empty, missing or not a string, so none of these reaches the runner in production; the runner still refuses an empty or missing one
-    // on its own. (A number, a boolean or a plain object as the credential would throw in providerKeyForms, before the rule; an array
-    // or a String object would reach the rule and be refused as not_a_string. None of these is driven here.)
+    // on its own. (A truthy number or boolean, or a plain object, as the credential would throw in providerKeyForms, before the rule; a
+    // falsy one (0, NaN, false) takes the empty-forms branch; an array or a String object would reach the rule and be refused as
+    // not_a_string. None of these is driven here.)
     for (const [name, credential] of [["an empty credential", ""], ["a missing credential", undefined]] as const) {
       it(`${engine} ${stage}: a binding with ${name} is refused the same way (defense in depth: the trigger is the binding, not the key's forms)`, async () => {
         const binding = bindingOf(engine, KEY);

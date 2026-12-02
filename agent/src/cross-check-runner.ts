@@ -268,9 +268,10 @@ export class CrossCheckRunner {
     // A provider BINDING is present (the decoder's own test, an own `provider` member) whatever its credential holds: a binding whose
     // credential is empty (falsy) has no forms above, and is refused by the key-shape rule below as an unusable one, not run as a
     // vendor claim. decodeProviderBinding (provider-binding.ts, called from client.ts) refuses any credential that is not a string before
-    // a claim reaches the runner. One that got here anyway: a number, a boolean or a plain object makes providerKeyForms throw above,
-    // outside the try; an array or a String object does not throw, gets forms, reaches the rule and is refused as not_a_string. The
-    // binding is read once more, here, so that the rule and the refusal's diagnostic read the same object.
+    // a claim reaches the runner. One that got here anyway: a truthy number or boolean, or a plain object, makes providerKeyForms throw
+    // above, outside the try (a falsy one, 0, NaN or false, takes the empty-forms branch like an empty string); an array or a String
+    // object does not throw, gets forms, reaches the rule and is refused as not_a_string. The binding is read once more, here, so that
+    // the rule and the refusal's diagnostic read the same object.
     const providerBinding = claim.secrets.provider;
     const providerPresent = Object.hasOwn(claim.secrets, "provider");
     let providerRegistered = false;

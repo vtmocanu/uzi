@@ -638,6 +638,45 @@ describe("a guarded logger (PRD #4322 D33)", () => {
       assert.equal(refusals.count, 0);
     });
 
+    it("a key the second scrub assembled is withheld and counted: the mask it writes over the escape text, then a suffix, spells the key", () => {
+      const secret = "\\" + "u00e9" + "-run-env-value";
+      const value = String.fromCharCode(0xe9) + "-run-env-value" + SUFFIX;
+      const spelled = "\\" + "u00e9" + "-run-env-value" + SUFFIX;
+      assert.equal(JSON.parse(`"${spelled}"`), value, "control: the escape text the ASCII line holds decodes to the logged value");
+      assert.equal(registered(secret).redactDiagnostic!(spelled), RECON_KEY, "control: the second scrub of the ASCII line makes the key");
+      const unguarded = capture(() => registered(secret).info("x", { v: value }));
+      assert.equal(only(unguarded)["v"], value, "control: the unguarded line holds the character, so the first scrub masked nothing");
+      // Control: a guard that does not hold the key writes the line the second scrub made, which parses and spells the key.
+      const other = guardedLogger(FORMS, registered(secret));
+      assert.equal(only(capture(() => other.log.info("x", { v: value })))["v"], RECON_KEY, "control: the line written holds the key");
+      assert.equal(other.refusals.count, 0);
+      const { log, refusals } = guardedLogger(RECON_FORMS, registered(secret));
+      const out = capture(() => log.info("x", { v: value }));
+      withheldRecord(out);
+      assert.equal(out.includes(RECON_KEY), false, "no written line holds the key");
+      assert.equal(out.includes(MASK), false);
+      assert.equal(refusals.count, 1);
+    });
+
+    it("a record whose second scrub passes the redaction work budget is the fixed budget line, never the ASCII line holding the secret", () => {
+      // 140000 U+00E9 are 140000 units in the record and 840000 in the ASCII line. The secret is 100 escapes. The controls below pin
+      // the case: the first scrub (the raw characters) passes the budget and the second (the escape text) does not.
+      const secret = ("\\" + "u00e9").repeat(100);
+      const value = String.fromCharCode(0xe9).repeat(140_000);
+      assert.equal(registered(secret).redactDiagnostic!("x-" + secret + "-y"), "x-" + MASK + "-y", "control: a short ASCII line holding the secret is masked");
+      assert.equal(registered(secret).redactDiagnostic!(("\\" + "u00e9").repeat(140_000)), REDACTION_WITHHELD, "control: the second scrub of the whole ASCII line passes its budget");
+      const unguarded = capture(() => registered(secret).info("x", { v: value }));
+      assert.ok(unguarded.length > 140_000 && unguarded.length < 141_000, `control: the first scrub passed its budget and the unguarded line holds the character (length ${unguarded.length})`);
+      const { log, refusals } = guardedLogger(FORMS, registered(secret));
+      const out = capture(() => log.info("x", { v: value }));
+      assert.ok(out.length < 1000, `a short line is written, not the 840000-unit ASCII line (length ${out.length})`);
+      assert.equal(out.includes(secret), false, "no written line holds the secret");
+      const record = only(out);
+      assert.deepEqual(Object.keys(record), ["ts", "level", "msg"], "a fixed line with nothing of the record");
+      assert.equal(record["msg"], "log record withheld: redaction work budget exceeded");
+      assert.equal(refusals.count, 0, "the budget line is not a key refusal");
+    });
+
     it("a registered secret that holds non-ASCII characters is masked, never written as its escaped spelling (the first scrub is before asciiOnly)", () => {
       const secret = "p" + String.fromCharCode(0xe4) + "ssw" + String.fromCharCode(0xf6) + "rt-geheim-123";
       const escapedSpelling = "p\\u00e4ssw\\u00f6rt-geheim-123";
