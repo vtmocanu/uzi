@@ -47,7 +47,7 @@ import {
   type IsolationSurface,
 } from "./isolated-executor.js";
 import { buildSdkEnv, type SdkCredential } from "./sdk-env.js";
-import { crossCheckExecutionError } from "./cross-check-diagnostic.js";
+import { crossCheckDiagnostic, crossCheckExecutionError } from "./cross-check-diagnostic.js";
 import { defaultQueryFn, isErrorResult, isResult, mapSdkMessage, promptStream } from "./sdk-messages.js";
 import { killProcessGroup, killProcessGroupOnly, processGroupPresent, spawnDetached } from "./sdk-spawn.js";
 import { CrossCheckConfinementError, priorCrossCheckFailure } from "./cross-check-confinement.js";
@@ -439,6 +439,17 @@ function providerVerdictText(resultFrame: Record<string, unknown>, code: boolean
   return guarded;
 }
 
+/**
+ * A failure the worker itself classified: a typed class, or an error branded by `crossCheckExecutionError`, read from the
+ * class and the brand and never from text. `transport_ended` is not one: it is the absence of a result, which a refusal
+ * of the stream explains better.
+ */
+function workerClassified(error: unknown): boolean {
+  if (priorCrossCheckFailure(error) !== "unknown") return true;
+  const code = crossCheckDiagnostic(error, "plan", "claude").code;
+  return code !== "unknown_execution_error" && code !== "transport_ended";
+}
+
 /** A timeout never certifies a still-pending reader shutdown. */
 async function boundedCleanup<T>(work: Promise<T>, deadline: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
@@ -557,8 +568,9 @@ export class ClaudeCrossCheck {
     else signal.addEventListener("abort", onCancel, { once: true });
     const pids = new Set<number>();
     let unknownSpawn = false;
-    // PRD #4322 D33: set (once) by the stdout guard of a provider-bound check when it refuses the CLI's
-    // output. A local flag, because the SDK may replace the text of the stream error the refusal raises.
+    // PRD #4322 D33: set by `refuseStdout`, which the stdout guard of a provider-bound check calls when it
+    // refuses the CLI's output and the seam calls (reason "not_guarded") when it cannot install the guard.
+    // A local flag, because the SDK may replace the text of the stream error the refusal raises.
     let stdoutRefused = false;
     let iterator: AsyncIterator<unknown> | undefined;
     let readersStopped = false;
@@ -713,7 +725,7 @@ export class ClaudeCrossCheck {
       }
       failed = false;
     } catch (err) {
-      failure = { error: stdoutRefused ? crossCheckExecutionError("provider_stdout_refused") : err };
+      failure = { error: err };
     } finally {
       signal.removeEventListener("abort", onCancel);
       abort.abort();
@@ -760,9 +772,11 @@ export class ClaudeCrossCheck {
     if ((code || confirmNativeCleanup) && !nativeClean) throw new CrossCheckConfinementError("cleanup_unconfirmed", failure ? priorCrossCheckFailure(failure.error) : undefined);
     if (nativeClean) confirmNativeCleanup?.();
     budget?.assertWithinBudget();
-    // Read again here, not only in `catch`: a refusal recorded before the guard was destroyed fails the check
-    // even when the result frame had already been read (a bad line in the result's own chunk).
-    if (stdoutRefused) throw crossCheckExecutionError("provider_stdout_refused");
+    // The one place a refusal is weighed, after the cleanup (a bad line in the result's own chunk fails a check
+    // whose result was already read). The guard forwards nothing after a refusal, so a failure the worker classified
+    // from an earlier frame (a confinement, malformed or unavailable error, a branded execution error) keeps its class;
+    // the refusal replaces success and an untyped failure, such as the stream error the SDK raises for the refused line.
+    if (stdoutRefused && !(failure && workerClassified(failure.error))) throw crossCheckExecutionError("provider_stdout_refused");
     if (failure) throw failure.error;
     if (completedText === undefined) throw new Error("cross-check ended without a result");
     return completedText;

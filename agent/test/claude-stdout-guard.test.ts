@@ -18,7 +18,10 @@ import vm from "node:vm";
 import type { Options as SdkOptions } from "@anthropic-ai/claude-agent-sdk";
 import { ClaudeCrossCheck } from "../src/claude-cross-check.js";
 import { ClaudeStdoutGuard, type StdoutRefusal } from "../src/claude-stdout-guard.js";
+import { CrossCheckConfinementError } from "../src/cross-check-confinement.js";
 import { crossCheckDiagnostic } from "../src/cross-check-diagnostic.js";
+import { CrossCheckMalformedError } from "../src/codex/cross-check.js";
+import { CrossCheckCheckerUnavailableError } from "../src/codex/model-rejection.js";
 import type { ClaimClaudeProviderBinding, ClaimResponse } from "../src/protocol.js";
 import type { SdkQueryFn } from "../src/sdk-executor.js";
 import type { Logger } from "../src/log.js";
@@ -43,6 +46,9 @@ async function until(condition: () => boolean, what: string, ms = 20_000): Promi
     await sleep(2);
   }
 }
+
+/** The smallest line buffer the guard allocates (MIN_LINE_CAPACITY of the guard): what a short line may cost. */
+const MIN_BUFFER = 1024;
 
 /** Race a promise against a deadline so a hung check fails fast and named. */
 async function within<T>(promise: Promise<T>, what: string, ms = 30_000): Promise<T> {
@@ -132,7 +138,7 @@ function prng(seed: number): () => number {
   return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 2 ** 32; };
 }
 
-describe("ClaudeStdoutGuard: lines end where readline's do", () => {
+describe("ClaudeStdoutGuard: lines end where readline's do (LF, CRLF and a lone CR; U+2028 and U+2029 are refused below)", () => {
   const VALUES = ['{"a":1}', "[1,2,3]", '"x"', "12", "true", "null", '{"k":{"j":[1,{"z":2}]}}', "", "   ", "\t"];
   const TERMINATORS = ["\n", "\r\n", "\r"];
 
@@ -291,6 +297,94 @@ describe("ClaudeStdoutGuard: the last line without a terminator (readline emits 
     assert.deepEqual(rig.refusals, [], "an abort is not a refusal");
     assert.equal(rig.guard.stats.heldBytes, 0);
     assert.equal(rig.guard.stats.lineBuffers, 0);
+  });
+});
+
+describe("ClaudeStdoutGuard: U+2028 and U+2029, where readline also splits, are refused wherever they sit", () => {
+  const SENTINEL = '{"after":true}';
+  const SEPARATORS = ["\u2028", "\u2029"];
+  /** A name for a test or a message: the two separators spelled out, never raw. */
+  const show = (text: string): string => JSON.stringify(text).replace(/[\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16)}`);
+
+  /** `data` cut in two at every position, and in three at every pair of positions. */
+  function* cuts(data: Buffer): Generator<Buffer[]> {
+    for (let i = 1; i < data.length; i++) yield [data.subarray(0, i), data.subarray(i)];
+    for (let i = 1; i < data.length; i++) for (let j = i + 1; j < data.length; j++) yield [data.subarray(0, i), data.subarray(i, j), data.subarray(j)];
+  }
+
+  /** Feed `SENTINEL`, then `data` as `chunks` (an LF after it when `terminated`), then `SENTINEL` again. */
+  async function drive(chunks: readonly Uint8Array[], terminated: boolean): Promise<GuardRig & { error: unknown }> {
+    return pump([bytes(`${SENTINEL}\n`), ...chunks, ...(terminated ? [bytes("\n")] : []), bytes(`${SENTINEL}\n`)]);
+  }
+
+  it("readline on this Node splits a line at U+2028 and at U+2029 (the pin: if this fails, the refusal below needs a second look)", async () => {
+    for (const sep of SEPARATORS) assert.deepEqual(await readlineLines([bytes(`a${sep}b`)]), ["a", "b"], show(sep));
+  });
+
+  it("the exploit shape is refused: a string holding a separator, a million opens and closes, a separator, and the string's end", async () => {
+    for (const sep of SEPARATORS) {
+      const line = bytes(`["${sep}${"[".repeat(1_000_000)}${"]".repeat(1_000_000)}${sep}"]\n`);
+      const chunks: Buffer[] = [];
+      for (let at = 0; at < line.length; at += CHUNK) chunks.push(line.subarray(at, at + CHUNK));
+      const got = await drive(chunks, false);
+      assert.deepEqual(got.refusals, ["line_separator"], show(sep));
+      assert.deepEqual(got.lines, [SENTINEL], "neither the line nor anything after it reaches the reader");
+      assert.ok(got.error instanceof Error);
+      assert.equal(got.guard.destroyed, true);
+      assert.equal(got.guard.stats.heldBytes, 0);
+    }
+  });
+
+  const INSIDE_A_STRING = ['["a\u2028b"]', '"\u2028"', '"x\u2028"', '"\u2028y"', '"\u2028\u2028"', '{"k":"v\u2028","j":1}', '["a\u2029b"]', '"\u2029"', '"x\u2029"'];
+  for (const line of INSIDE_A_STRING) {
+    it(`refuses ${show(line)}, however it is chunked and whether or not it ends in an LF`, async () => {
+      const data = bytes(line);
+      let cases = 0;
+      for (const terminated of [true, false]) {
+        for (const chunks of [[data], ...cuts(data)]) {
+          const got = await drive(chunks, terminated);
+          cases++;
+          if (JSON.stringify(got.refusals) !== '["line_separator"]' || got.lines.length !== 1) {
+            assert.fail(`cut ${chunks.map((c) => c.length).join("+")}, terminated ${terminated}: refusals ${JSON.stringify(got.refusals)}, ${got.lines.length} lines`);
+          }
+          assert.equal(got.lines[0], SENTINEL);
+        }
+      }
+      assert.ok(cases > 20, `${cases} cases`);
+    });
+  }
+
+  it("refuses a separator outside any string, at top level, before and after a value, however it is chunked", async () => {
+    for (const line of ['{"a":1}\u2028{"b":2}', '\u2028{"a":1}', '{"a":1}\u2029', '\u2029']) {
+      for (const chunks of [[bytes(line)], ...cuts(bytes(line))]) {
+        const got = await drive(chunks, true);
+        assert.equal(got.refusals.length, 1, `${show(line)} cut ${chunks.map((c) => c.length).join("+")}: ${JSON.stringify(got.refusals)}`);
+        assert.deepEqual(got.lines, [SENTINEL]);
+      }
+    }
+  });
+
+  it("refuses the separator's bytes however the rest of the line is built: a lead byte repeated, a stray 80 before it", async () => {
+    for (const raw of [[0x22, 0xe2, 0xe2, 0x80, 0xa8, 0x22], [0x22, 0xe2, 0x80, 0xe2, 0x80, 0xa9, 0x22], [0x22, 0xe2, 0xe2, 0xe2, 0x80, 0xa8]]) {
+      for (const chunks of [[Buffer.from(raw)], ...cuts(Buffer.from(raw))]) {
+        const got = await drive(chunks, true);
+        assert.deepEqual(got.refusals, ["line_separator"], `${Buffer.from(raw).toString("hex")} cut ${chunks.map((c) => c.length).join("+")}`);
+      }
+    }
+  });
+
+  it("accepts the near misses of the separator's bytes: U+2027, U+202A, U+2128, U+2000, U+2080 and a CRLF-ended blank", async () => {
+    const got = await pump([bytes('"a\u2027"\n'), bytes('"\u202a"\n'), bytes('"\u2128"\n'), bytes('"\u2000"\n'), bytes('"\u2080"\n'), bytes("\r\n"), bytes('"é"\n')]);
+    assert.deepEqual(got.refusals, []);
+    assert.equal(got.lines.length, 7);
+  });
+
+  it("the escaped form is accepted: backslash, u, 2028 inside a JSON string is ASCII and splits nothing", async () => {
+    for (const escaped of ['"\\u2028"', '"\\u2029"', '["a\\u2028b","c\\u2029d"]']) {
+      const got = await pump([bytes(`${escaped}\n${SENTINEL}\n`)]);
+      assert.deepEqual(got.lines, [escaped, SENTINEL], escaped);
+      assert.deepEqual(got.refusals, []);
+    }
   });
 });
 
@@ -514,6 +608,15 @@ function assertNoFrameUsage(t: Built): void {
   assert.equal(t.usage[0]?.["event"], "init", "only the init frame was ever projected");
 }
 
+/** Destroy the fake child's stdout (it is the child exiting and draining) and wait for its 'close'. Not `events.once`: that adds an 'error' listener of its own. */
+async function closedChildStdout(t: Built): Promise<void> {
+  const source = t.child.source;
+  if (source.closed) return;
+  const closing = new Promise<void>((resolve) => { source.once("close", () => { resolve(); }); });
+  source.destroy();
+  await within(closing, "the child's stdout to close");
+}
+
 async function refusedWith(outcome: Promise<Outcome>, stage: Stage, code = "provider_stdout_refused"): Promise<void> {
   const got = await within(outcome, "the check");
   assert.equal(got.ok, false, "the check must fail");
@@ -642,6 +745,104 @@ describe("a refused line ends the check as the fixed model error, never forwarde
   });
 });
 
+describe("a refusal never relabels a failure the worker classified from an earlier frame", () => {
+  const assistantError = (error: string): Record<string, unknown> => ({ type: "assistant", parent_tool_use_id: null, error, message: { content: [] } });
+  const pinnedModel = (stage: Stage): ClaimResponse => {
+    const pinned = claim(stage);
+    (pinned.cross_check as unknown as Record<string, unknown>)["model_source"] = "pin";
+    return pinned;
+  };
+
+  /** The frames and the refused line go to the child's stdout in ONE write: the guard refuses with the earlier frames already forwarded. */
+  async function failedWith(stage: Stage, frames: Array<Record<string, unknown>>, over: { claim?: ClaimResponse } = {}): Promise<{ t: Built; error: unknown; code: string }> {
+    const t = build(stage, over);
+    const outcome = t.start(); await installed(t);
+    t.child.source.write(bytes(frames.map(lineOf).join("") + "garbage after the frames\n"));
+    const got = await within(outcome, "the check");
+    assert.equal(got.ok, false, "the check must fail");
+    if (got.ok) assert.fail("the check must fail");
+    assert.equal(t.guards[0]!.destroyed, true, "the guard did refuse the line");
+    assert.deepEqual(t.warns.map((w) => w?.["reason"]), ["syntax"], "and the refusal was recorded");
+    return { t, error: got.error, code: got.code };
+  }
+
+  for (const stage of STAGES) {
+    it(`${stage}: an init listing an extra tool, then a garbage line in one chunk, is the confinement refusal (init_tools), not a stdout refusal`, async () => {
+      const { error } = await failedWith(stage, [{ ...initFrame(), tools: ["Read", "Grep", "Glob", "Bash"] }]);
+      assert.ok(error instanceof CrossCheckConfinementError, String(error));
+      assert.equal(error.subreason, "init_tools");
+    });
+
+    it(`${stage}: a result with no init before it (no_init) before a garbage line keeps its class`, async () => {
+      const { error } = await failedWith(stage, [resultFrame(VERDICT[stage])]);
+      assert.ok(error instanceof CrossCheckConfinementError, String(error));
+      assert.equal(error.subreason, "no_init");
+    });
+
+    it(`${stage}: a malformed result (structured output retries exhausted) before a garbage line keeps its class`, async () => {
+      const { error } = await failedWith(stage, [initFrame(), { type: "result", subtype: "error_max_structured_output_retries", is_error: true, num_turns: 1 }]);
+      assert.ok(error instanceof CrossCheckMalformedError, String(error));
+    });
+
+    it(`${stage}: a pinned model the provider does not know (checker unavailable) before a garbage line keeps its class`, async () => {
+      const { error } = await failedWith(stage, [initFrame(), assistantError("model_not_found")], { claim: pinnedModel(stage) });
+      assert.ok(error instanceof CrossCheckCheckerUnavailableError, String(error));
+    });
+
+    it(`${stage}: a branded execution error (provider_error) before a garbage line keeps its code`, async () => {
+      const { code } = await failedWith(stage, [initFrame(), assistantError("rate_limit")]);
+      assert.equal(code, "provider_error");
+    });
+
+    it(`${stage}: an unbranded assistant error (an untyped failure) before a garbage line is replaced by the stdout refusal`, async () => {
+      const { code } = await failedWith(stage, [initFrame(), assistantError("not-a-pinned-error-literal")]);
+      assert.equal(code, "provider_stdout_refused");
+    });
+  }
+
+  it("the end of a stream with no result (transport_ended) is replaced by a refusal that came with it: the reader closed, then a refused line", async () => {
+    let release = (): void => {};
+    const t = build("plan", { plan: { afterClose: new Promise<void>((resolve) => { release = resolve; }) } });
+    const outcome = t.start(); await installed(t);
+    await feed(t, bytes(lineOf(initFrame())));
+    await until(() => t.seen.lines.length === 1, "the init line");
+    t.seen.rl!.close();
+    await until(() => t.seen.sdkEnded, "the reader to close");
+    t.child.source.write(bytes("{bad\n"));
+    await until(() => t.guards[0]!.destroyed, "the refusal");
+    release();
+    await refusedWith(outcome, "plan");
+  });
+
+  it("an error the worker only looks like it classified is not trusted: a lookalike (the same message and class, never branded) is replaced", async () => {
+    // A plain Error with the text of a branded one: the SDK may copy or replace text, so text is never the test.
+    const t = build("plan", { plan: { afterClose: Promise.resolve() } });
+    const outcome = t.start(); await installed(t);
+    t.child.emit("error", Object.assign(new Error("cross-check model error"), { name: "CrossCheckConfinementError", subreason: "init_tools" }));
+    t.child.source.write(bytes("garbage\n"));
+    await refusedWith(outcome, "plan");
+  });
+
+  it("an untyped transport error (the child's own 'error') with the refusal flag set is the stdout refusal", async () => {
+    let release = (): void => {};
+    const t = build("plan", { plan: { afterClose: new Promise<void>((resolve) => { release = resolve; }) } });
+    const outcome = t.start(); await installed(t);
+    await feed(t, bytes(lineOf(initFrame())));
+    await until(() => t.seen.lines.length === 1, "the init line");
+    t.child.emit("error", new Error("write EPIPE"));
+    await until(() => t.seen.sdkEnded, "the reader to close");
+    t.child.source.write(bytes("garbage after the transport error\n"));
+    await until(() => t.guards[0]!.destroyed, "the refusal");
+    release();
+    const got = await within(outcome, "the check");
+    assert.equal(got.ok, false);
+    if (!got.ok) {
+      assert.equal(got.code, "provider_stdout_refused");
+      assert.equal(String((got.error as Error).message).includes("EPIPE"), false, "the transport error's text is not what the check fails with");
+    }
+  });
+});
+
 describe("the end of the child's stdout is a normal end, not a cancellation", () => {
   for (const stage of STAGES) {
     it(`${stage}: every forwarded frame, the result included, is delivered; the guard kills and aborts nothing; the stage's own cleanup runs unchanged`, async () => {
@@ -750,9 +951,12 @@ describe("cleanup after an abort, a refusal or a stdout error", () => {
         await tick();
         assert.equal(guard.stats.bytesIn, before, "the child is unpiped: nothing reaches the guard any more");
         const base = t.seen.base!;
+        // The child's stdout outlives the guard until the child exits and drains: until it closes, a no-op 'error' listener stands in for the guard's own.
+        if (cause !== "stdout error") assert.equal(t.child.source.listenerCount("error"), base.error + 1, "one parked 'error' listener, no more");
+        await closedChildStdout(t);
         assert.deepEqual(
           { data: t.child.source.listenerCount("data"), end: t.child.source.listenerCount("end"), error: t.child.source.listenerCount("error"), close: t.child.source.listenerCount("close") },
-          { data: base.data, end: base.end, error: base.error, close: base.close }, "the child's stdout is back to its pre-wrap listeners");
+          { data: base.data, end: base.end, error: base.error, close: base.close }, "once it has closed, the child's stdout is back to its pre-wrap listeners");
         assert.equal(getEventListeners(t.seen.signal!, "abort").length, base.abort, "no listener of the guard stays on the abort signal");
         assert.equal(guard.stats.heldBytes, 0);
         assert.equal(guard.stats.lineBuffers, 0, "the buffer is released");
@@ -767,6 +971,40 @@ describe("cleanup after an abort, a refusal or a stdout error", () => {
 });
 
 describe("no error is ever unhandled", () => {
+  it("after teardown the child's stdout keeps a no-op 'error' listener until 'close': a late stdout error raises no uncaught exception, and the listener is gone at 'close'", async () => {
+    const probe = unhandledProbe();
+    const t = build("plan");
+    const outcome = t.start(); await installed(t);
+    await feed(t, bytes(lineOf(initFrame())));
+    await until(() => t.seen.lines.length === 1, "the init line");
+    t.child.source.write(bytes("garbage\n"));
+    await refusedWith(outcome, "plan");
+    assert.equal(t.guards[0]!.destroyed, true);
+    const source = t.child.source;
+    const base = t.seen.base!;
+    assert.equal(source.closed, false, "the child's stdout is still live");
+    assert.equal(source.listenerCount("error"), base.error + 1, "a no-op listener stands in for the guard's own");
+    assert.equal(source.listenerCount("close"), base.close + 1, "and one 'close' listener removes it");
+    const closing = new Promise<void>((resolve) => { source.once("close", () => { resolve(); }); });
+    source.destroy(new Error("EIO: read failed after the guard was gone"));
+    await within(closing, "the child's stdout to close");
+    assert.equal(source.listenerCount("error"), base.error, "the parked listener is gone at 'close'");
+    assert.equal(source.listenerCount("close"), base.close);
+    assert.deepEqual(await probe.stop(), [], "the late error was handled, not uncaught");
+  });
+
+  it("the same for a late error emitted straight on the child's stdout, after an abort", async () => {
+    const t = build("plan");
+    const outcome = t.start(); await installed(t);
+    await feed(t, bytes(lineOf(initFrame())));
+    t.controller.abort(new Error("cross-check timed out"));
+    await within(outcome, "the check");
+    assert.equal(t.guards[0]!.destroyed, true);
+    assert.doesNotThrow(() => t.child.source.emit("error", new Error("late error on the child's stdout")));
+    await closedChildStdout(t);
+    assert.equal(t.child.source.listenerCount("error"), t.seen.base!.error);
+  });
+
   it("async spawn failure: the child errors, then its stdout closes", async () => {
     const probe = unhandledProbe();
     const t = build("plan");
@@ -871,6 +1109,27 @@ describe("work, memory, buffering and backpressure", () => {
     });
   }
 
+  for (const [name, unit] of [["a lone CR", "1\r"], ["an LF", "1\n"], ["a CRLF", "1\r\n"], ["alternating CR and LF", "1\r1\n"]] as const) {
+    it(`linear search: 1 MiB of lines ended by ${name}, in 64 KiB chunks, is searched for terminators at most twice over, however many lines`, async () => {
+      const data = bytes(unit.repeat(Math.ceil((1024 * 1024) / unit.length)));
+      const source = new PassThrough();
+      const guard = new ClaudeStdoutGuard(source, new AbortController().signal, () => {});
+      const closed = new Promise<void>((resolve) => { guard.once("close", () => { resolve(); }); });
+      guard.resume();
+      for (let at = 0; at < data.length; at += CHUNK) {
+        if (!source.write(data.subarray(at, at + CHUNK))) await within(new Promise<void>((resolve) => { source.once("drain", () => { resolve(); }); }), "drain");
+      }
+      source.end();
+      await within(closed, "the guard to close");
+      const stats = guard.stats;
+      assert.equal(stats.bytesIn, data.length);
+      assert.equal(guard.destroyed, true);
+      assert.ok(stats.searchedBytes >= stats.bytesIn, `searched ${stats.searchedBytes} for ${stats.bytesIn} bytes: the counter is live`);
+      // One native pass per terminator kind: each search starts where the last one ended and a kind with no more hits in the chunk is not searched again.
+      assert.ok(stats.searchedBytes <= 2 * stats.bytesIn + 1024, `searched ${stats.searchedBytes} bytes for ${stats.bytesIn}: more than two passes means a terminator is searched for again and again`);
+    });
+  }
+
   it("memory: a line near the cap in 1-byte chunks uses one line buffer, at most twice the cap, and heap that does not grow with the chunk count", async () => {
     const t = build("plan");
     const outcome = t.start(); await installed(t);
@@ -925,6 +1184,89 @@ describe("work, memory, buffering and backpressure", () => {
     await refusedWith(outcome, "plan");
     assert.equal(guard.stats.bytesIn - before, atRefusal, "nothing was received after the refusal");
   });
+
+  it("one reusable line buffer: 2000 short lines, each cut across two chunks, are handed on as copies and cost one allocation", async () => {
+    const line = keepAlive;
+    const data = bytes(line.repeat(2000));
+    const chunks: Buffer[] = [];
+    for (let at = 0; at < data.length; at += line.length - 1) chunks.push(data.subarray(at, at + line.length - 1));
+    const got = await pump(chunks);
+    assert.deepEqual(got.refusals, []);
+    assert.equal(got.lines.length, 2000);
+    assert.equal(got.lines.filter((l) => l !== line.trimEnd()).length, 0, "every line arrived whole");
+    const stats = got.guard.stats;
+    assert.equal(stats.allocations, 1, `the one buffer was reused, got ${stats.allocations} allocations`);
+    assert.equal(stats.lineBuffersMax, 1);
+    assert.ok(stats.capacityMax <= 2 * MIN_BUFFER, `a short line never grew the buffer: ${stats.capacityMax}`);
+  });
+
+  it("an idle guard keeps no big buffer: a line that grew the buffer past 64 KiB lets it go once the line is out, and the next line starts again", async () => {
+    const t = build("plan");
+    const outcome = t.start(); await installed(t);
+    const guard = t.guards[0]!;
+    await feed(t, bytes(lineOf(initFrame()) + bigFrameLine(300 * 1024)), 50_000);
+    await until(() => guard.stats.allocations > 0 && guard.stats.heldBytes === 0, "the big line to be out");
+    assert.ok(guard.stats.capacityMax >= 300 * 1024, `the buffer grew to ${guard.stats.capacityMax}`);
+    assert.equal(guard.stats.lineBuffers, 0, "and was let go");
+    await feed(t, bytes(lineOf(resultFrame(VERDICT.plan)).slice(0, 10)));
+    assert.equal(guard.stats.lineBuffers, 1);
+    assert.ok(guard.stats.capacity <= 2 * MIN_BUFFER, `the next line's buffer is small again: ${guard.stats.capacity}`);
+    await feed(t, bytes(lineOf(resultFrame(VERDICT.plan)).slice(10)));
+    t.child.source.end();
+    assert.deepEqual(await within(outcome, "the check"), { ok: true, text: VERDICT.plan });
+  });
+
+  /** A reader that never reads, a child that keeps writing until write() says stop: how much ArrayBuffer memory the guard pins. */
+  async function pausedReaderGrowth(shape: "spanning" | "whole"): Promise<{ growth: number; buffered: number; lines: number }> {
+    let open = (): void => {};
+    const t = build("plan", { plan: { gate: new Promise<void>((resolve) => { open = resolve; }) } });
+    const outcome = t.start(); await installed(t);
+    const guard = t.guards[0]!;
+    const per = shape === "spanning" ? 20_000 : 2_900;
+    const block = bytes(keepAlive.repeat(per));
+    const size = shape === "spanning" ? keepAlive.length - 1 : block.length;
+    collect();
+    const before = process.memoryUsage().arrayBuffers;
+    let sent = 0;
+    let rounds = 0;
+    let stopped = false;
+    // Every chunk a view of `block` ("spanning"), or a fresh copy of it ("whole"): what the guard pins is then what it allocated or kept.
+    while (!stopped && rounds < 200) {
+      for (let at = 0; at < block.length && !stopped; at += size) {
+        const piece = shape === "spanning" ? block.subarray(at, at + size) : Buffer.from(block);
+        if (!t.child.source.write(piece)) stopped = true;
+        sent += piece.length;
+      }
+      rounds++;
+      await tick();
+    }
+    const cutAt = sent % keepAlive.length;
+    assert.ok(stopped, "write() returned false");
+    await sleep(20);
+    assert.equal(t.child.source.isPaused(), true, "pipe paused the child's stdout");
+    collect();
+    const growth = process.memoryUsage().arrayBuffers - before;
+    const buffered = guard.stats.heldBytes + guard.readableLength + guard.writableLength;
+    assert.equal(t.seen.lines.length, 0, "the reader has read nothing");
+    // Resume: the rest of what was queued drains with no line lost.
+    open();
+    t.child.source.write(bytes(keepAlive.slice(cutAt === 0 ? keepAlive.length : cutAt) + lineOf(initFrame()) + lineOf(resultFrame(VERDICT.plan))));
+    t.child.source.end();
+    assert.deepEqual(await within(outcome, "the check"), { ok: true, text: VERDICT.plan });
+    const lines = t.seen.lines.length - 2;
+    assert.equal(lines, Math.ceil(sent / keepAlive.length), "no line was lost");
+    return { growth, buffered, lines };
+  }
+
+  for (const [shape, name] of [["spanning", "many short lines, each spanning a chunk boundary"], ["whole", "whole lines in 64 KiB chunks (slices of the chunk: what is pinned is the chunk)"]] as const) {
+    it(`backpressure bounds ArrayBuffer memory, not only queue lengths: a paused reader behind ${name}`, async () => {
+      const { growth, buffered, lines } = await pausedReaderGrowth(shape);
+      assert.ok(buffered > 0 && buffered <= 8 * CHUNK, `held + readable + writable = ${buffered}`);
+      assert.ok(lines > 0);
+      // About what is buffered (the whole shape also pins the chunks the source itself still holds), never a buffer per line: that was 1 KiB for each of the ~3000 queued lines.
+      assert.ok(growth <= 10 * CHUNK, `ArrayBuffers grew by ${growth} bytes for ${buffered} bytes buffered`);
+    });
+  }
 
   it("backpressure: with the reader paused the child's write() returns false, the source pauses, and what is buffered stays bounded; on resume it drains with no loss", async () => {
     let open = (): void => {};
