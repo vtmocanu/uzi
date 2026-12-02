@@ -96,13 +96,14 @@ func evidenceCases() []memevidence.Case {
 			single(fmt.Sprintf("live-D%dx%d", depth, mib), "D", pathLive, fmt.Sprintf("D%dx%d", depth, mib), memevidence.PackSmall, false)
 		}
 	}
-	// Advertisement-heavy repository: 200,000 tags (R8: the broker decodes the advertisement
-	// without a bound on the live and held paths).
+	// Advertisement-heavy repository: 200,000 tags (R8: the base fetch and every send's
+	// receive-pack discovery decode the advertisement without a bound).
 	single("live-A200k", "Adv", pathLive, "A200000", memevidence.PackSmall, false)
 
 	// Singles on the worst fixtures, each with a near-cap worker pack (about 60 MiB, one 32 MiB
-	// object): live, held and terminal. The terminal path bounds the ref advertisement at 1 MiB,
-	// so its advertisement-heavy fixture is the largest that fits (12,000 tags).
+	// object): live, held and terminal. The terminal path's point-in-time preflight refuses an
+	// advertisement over 1 MiB, so its advertisement-heavy fixture is the largest that passes it
+	// (12,000 tags); that is a tested point, not a bound on its later fetch or send.
 	for _, f := range []struct{ id, fixture string }{{"D50x32", "D50x32"}, {"Ccap", "Ccap"}, {"A200k", "A200000"}} {
 		single("single-live-"+f.id, "single", pathLive, f.fixture, memevidence.PackNearCap, false)
 		single("single-held-"+f.id, "single", pathHeld, f.fixture, memevidence.PackNearCap, false)

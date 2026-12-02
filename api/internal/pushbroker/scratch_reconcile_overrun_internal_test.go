@@ -152,7 +152,9 @@ var overrunCalls = []overrunCall{
 			h := newHeldFixture(t)
 			co := h.f.countingOrigin(s.privPath)
 			p, err := PrepareHeldPack(context.Background(), h.heldOpts(co.url, s))
-			defer p.Close()
+			if p != nil {
+				defer p.Close()
+			}
 			return overrunOutcome{err: err, ok: err == nil && p != nil, resultBesideError: err != nil && p != nil, receives: co.receives()}
 		},
 	},
@@ -163,7 +165,9 @@ var overrunCalls = []overrunCall{
 			h := newHeldFixture(t)
 			co := h.f.countingOrigin(s.privPath)
 			p, err := PrepareTerminalPack(context.Background(), h.terminalOpts(co.url, s))
-			defer p.Close()
+			if p != nil {
+				defer p.Close()
+			}
 			return overrunOutcome{err: err, ok: err == nil && p != nil, resultBesideError: err != nil && p != nil, receives: co.receives()}
 		},
 	},
@@ -177,7 +181,9 @@ var overrunCalls = []overrunCall{
 			o := h.terminalOpts(co.url, s)
 			o.Tip, o.Pack = h.base, nil
 			p, err := PrepareTerminalPack(context.Background(), o)
-			defer p.Close()
+			if p != nil {
+				defer p.Close()
+			}
 			return overrunOutcome{err: err, ok: err == nil && p != nil, resultBesideError: err != nil && p != nil, receives: co.receives()}
 		},
 	},
