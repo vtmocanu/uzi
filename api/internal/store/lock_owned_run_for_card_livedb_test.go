@@ -101,13 +101,17 @@ func (fx *wpFixture) lcCheckerOf(lead, owner uuid.UUID) uuid.UUID {
 	return id
 }
 
-func (fx *wpFixture) beginTx() pgx.Tx {
-	fx.t.Helper()
+// beginTx opens a transaction rolled back when t (the calling subtest) ends. Scoping the rollback to
+// the parent test instead would keep every subtest's transaction, and its pooled connection, open
+// until the whole test ends: on a small pool (the default is the CPU count, floor 4) a later probe's
+// Begin then waits forever.
+func (fx *wpFixture) beginTx(t *testing.T) pgx.Tx {
+	t.Helper()
 	tx, err := fx.pool.Begin(fx.ctx)
 	if err != nil {
-		fx.t.Fatal(err)
+		t.Fatal(err)
 	}
-	fx.t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
 	return tx
 }
 
@@ -118,7 +122,7 @@ func TestLockOwnedRunForCardLiveDB(t *testing.T) {
 
 	t.Run("the owner's own run is returned and stays locked", func(t *testing.T) {
 		run := fx.lcRun(owner)
-		tx := fx.beginTx()
+		tx := fx.beginTx(t)
 		got, err := fx.q.WithTx(tx).LockOwnedRunForCard(fx.ctx, store.LockOwnedRunForCardParams{ID: run, UserID: owner})
 		if err != nil || got.ID != run || got.UserID != owner {
 			t.Fatalf("LockOwnedRunForCard = %+v, %v; want the owner's run", got.ID, err)
@@ -132,7 +136,7 @@ func TestLockOwnedRunForCardLiveDB(t *testing.T) {
 
 	t.Run("a foreign user's run is no row and is never locked", func(t *testing.T) {
 		foreign := fx.lcRun(stranger)
-		tx := fx.beginTx()
+		tx := fx.beginTx(t)
 		_, err := fx.q.WithTx(tx).LockOwnedRunForCard(fx.ctx, store.LockOwnedRunForCardParams{ID: foreign, UserID: owner})
 		if !errors.Is(err, pgx.ErrNoRows) {
 			t.Fatalf("foreign run = %v, want pgx.ErrNoRows", err)
@@ -141,7 +145,7 @@ func TestLockOwnedRunForCardLiveDB(t *testing.T) {
 	})
 
 	t.Run("an absent run is no row", func(t *testing.T) {
-		tx := fx.beginTx()
+		tx := fx.beginTx(t)
 		_, err := fx.q.WithTx(tx).LockOwnedRunForCard(fx.ctx, store.LockOwnedRunForCardParams{ID: uuid.New(), UserID: owner})
 		if !errors.Is(err, pgx.ErrNoRows) {
 			t.Fatalf("absent run = %v, want pgx.ErrNoRows", err)
@@ -154,7 +158,7 @@ func TestLockOwnedRunForCardLiveDB(t *testing.T) {
 
 		// Control: the existing GetRunByIDForUpdate locks the lead of a cross_check run, so the
 		// probes below can tell a lock from an absent one.
-		ctl := fx.beginTx()
+		ctl := fx.beginTx(t)
 		if _, err := fx.q.WithTx(ctl).GetRunByIDForUpdate(fx.ctx, checker); err != nil {
 			t.Fatalf("control GetRunByIDForUpdate: %v", err)
 		}
@@ -164,7 +168,7 @@ func TestLockOwnedRunForCardLiveDB(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		tx := fx.beginTx()
+		tx := fx.beginTx(t)
 		_, err := fx.q.WithTx(tx).LockOwnedRunForCard(fx.ctx, store.LockOwnedRunForCardParams{ID: checker, UserID: owner})
 		if !errors.Is(err, pgx.ErrNoRows) {
 			t.Fatalf("cross_check run = %v, want pgx.ErrNoRows", err)
@@ -178,7 +182,7 @@ func TestLockOwnedRunForCardLiveDB(t *testing.T) {
 	t.Run("another user's cross_check run is no row and leaves its lead alone", func(t *testing.T) {
 		lead := fx.lcRun(stranger)
 		checker := fx.lcCheckerOf(lead, stranger)
-		tx := fx.beginTx()
+		tx := fx.beginTx(t)
 		_, err := fx.q.WithTx(tx).LockOwnedRunForCard(fx.ctx, store.LockOwnedRunForCardParams{ID: checker, UserID: owner})
 		if !errors.Is(err, pgx.ErrNoRows) {
 			t.Fatalf("foreign cross_check run = %v, want pgx.ErrNoRows", err)
@@ -189,14 +193,14 @@ func TestLockOwnedRunForCardLiveDB(t *testing.T) {
 
 	t.Run("a foreign run held by another session does not make the call wait", func(t *testing.T) {
 		foreign := fx.lcRun(stranger)
-		holder := fx.beginTx()
+		holder := fx.beginTx(t)
 		var one int
 		if err := holder.QueryRow(fx.ctx, runRowNowait, foreign).Scan(&one); err != nil {
 			t.Fatalf("holder lock: %v", err)
 		}
 
 		// Control: the unfiltered lock query waits on that row, so the bound below is not vacuous.
-		waiter := fx.beginTx()
+		waiter := fx.beginTx(t)
 		if _, err := waiter.Exec(fx.ctx, "SET LOCAL lock_timeout = '300ms'"); err != nil {
 			t.Fatal(err)
 		}
@@ -206,7 +210,7 @@ func TestLockOwnedRunForCardLiveDB(t *testing.T) {
 			t.Fatalf("control GetRunByIDForUpdate on a held foreign run = %v, want a %s lock wait", err, lockProbeCode)
 		}
 
-		tx := fx.beginTx()
+		tx := fx.beginTx(t)
 		if _, err := tx.Exec(fx.ctx, "SET LOCAL lock_timeout = '2s'"); err != nil {
 			t.Fatal(err)
 		}
@@ -219,12 +223,12 @@ func TestLockOwnedRunForCardLiveDB(t *testing.T) {
 
 	t.Run("the owner's run held by another session waits and then returns the committed row", func(t *testing.T) {
 		run := fx.lcRun(owner)
-		holder := fx.beginTx()
+		holder := fx.beginTx(t)
 		var one int
 		if err := holder.QueryRow(fx.ctx, runRowNowait, run).Scan(&one); err != nil {
 			t.Fatalf("holder lock: %v", err)
 		}
-		tx := fx.beginTx()
+		tx := fx.beginTx(t)
 		type result struct {
 			run store.Run
 			err error
@@ -290,7 +294,7 @@ func TestGetRunWorkerRefLiveDB(t *testing.T) {
 	}
 
 	// The read takes no lock: it succeeds while another session holds the run FOR UPDATE.
-	holder := fx.beginTx()
+	holder := fx.beginTx(t)
 	var one int
 	if err := holder.QueryRow(fx.ctx, runRowNowait, withWorker).Scan(&one); err != nil {
 		t.Fatal(err)
@@ -358,19 +362,19 @@ func TestLockSlackActorForShareLiveDB(t *testing.T) {
 
 	t.Run("the row is held FOR SHARE until the transaction ends", func(t *testing.T) {
 		owner, slackID := linked(t, "")
-		tx := fx.beginTx()
+		tx := fx.beginTx(t)
 		if _, err := lock(fx.q.WithTx(tx), owner, slackID); err != nil {
 			t.Fatal(err)
 		}
 		// A second sharer is not blocked.
-		other := fx.beginTx()
+		other := fx.beginTx(t)
 		var id uuid.UUID
 		if err := other.QueryRow(fx.ctx, `SELECT id FROM users WHERE id = $1 FOR SHARE NOWAIT`, owner).Scan(&id); err != nil {
 			t.Fatalf("second FOR SHARE: %v", err)
 		}
 		_ = other.Rollback(fx.ctx)
 		// A revocation waits for the holder.
-		writer := fx.beginTx()
+		writer := fx.beginTx(t)
 		if _, err := writer.Exec(fx.ctx, "SET LOCAL lock_timeout = '300ms'"); err != nil {
 			t.Fatal(err)
 		}
