@@ -121,7 +121,11 @@ func evidenceCases() []memevidence.Case {
 
 	// Broker mixes: one live publish overlapping four pool requests, in one process, on a
 	// fixture small enough that the candidate's default scratch budget (2 GiB total, 1 GiB per
-	// request) admits every request. A busy refusal makes the case invalid.
+	// request) admits every request. A busy refusal makes the case invalid. That default is not
+	// the Helm chart's (total = request = 1 GiB at the default sizeLimit of 2Gi); every record
+	// carries the budget in effect and says so (scratch.budget in the record).
+	//
+	// Every mix must have all of its requests active at the peak, or the case is invalid.
 	mix := func(id, fixture, pack string, kinds []string, stagger time.Duration, requireAll, smoke bool) {
 		add(memevidence.CaseSpec{
 			ID: id, Group: "mix", Path: "mix", Requests: len(kinds), RequireAllActive: requireAll, Smoke: smoke,
@@ -136,7 +140,9 @@ func evidenceCases() []memevidence.Case {
 	mix("mix-a", "O64", memevidence.PackNearCap, mixA, 0, true, false)
 	mix("mix-b", "O64", memevidence.PackNearCap, mixB, 0, true, false)
 	mix("mix-c", "O64", memevidence.PackNearCap, mixC, 0, true, false)
-	mix("mix-d", "O64", memevidence.PackNearCap, mixD, 750*time.Millisecond, false, false)
+	// Staggered: a request starts every 100 ms (the last 400 ms in). The harness invalidates the
+	// case unless every request is active at the peak, so a stagger that is too long cannot pass.
+	mix("mix-d", "O64", memevidence.PackNearCap, mixD, 100*time.Millisecond, true, false)
 
 	// Scratch-write-only control: write scratch up to the request budget on the container's
 	// disk with no broker, to show the page cache's share of memory.peak.
@@ -167,7 +173,7 @@ func evidenceCases() []memevidence.Case {
 	// refuses it as busy, which the harness must report as an INVALID case (never a success); the
 	// base has no cap and runs it.
 	single("smoke-busy-overcap", "smoke", pathLive, "C499000", memevidence.PackSmall, true)
-	mix("smoke-mix-c", "O16", memevidence.PackSmall, mixC, 0, false, true)
+	mix("smoke-mix-c", "O16", memevidence.PackSmall, mixC, 0, true, true)
 	add(memevidence.CaseSpec{
 		ID: "smoke-control", Group: "smoke", Path: "control", Requests: 1, ControlBytes: 128 << 20, Smoke: true,
 		Note: "the scratch-write control at 128 MiB",
@@ -465,11 +471,16 @@ func runControl(env *memevidence.Env) error {
 }
 
 // runOOMSelftest allocates and touches memory until the kernel kills the process. A return means
-// it never was killed, which the harness reports as a failed self-test.
+// it never was killed, which the harness reports as a failed self-test. It allocates up to twice
+// the container's memory limit (at least 4 GiB), so it also dies at a raised limit.
 func runOOMSelftest(env *memevidence.Env) error {
+	ceiling := int64(4 << 30)
+	if v, err := strconv.ParseInt(os.Getenv(memevidence.EnvMemLimitBytes), 10, 64); err == nil && 2*v > ceiling {
+		ceiling = 2 * v
+	}
 	return env.Request("req/oom", func() error {
 		var hold [][]byte
-		for allocated := 0; allocated < 4<<30; allocated += 16 << 20 {
+		for allocated := int64(0); allocated < ceiling; allocated += 16 << 20 {
 			b := make([]byte, 16<<20)
 			for i := 0; i < len(b); i += 4096 {
 				b[i] = 1
@@ -477,6 +488,6 @@ func runOOMSelftest(env *memevidence.Env) error {
 			hold = append(hold, b)
 		}
 		runtime.KeepAlive(hold)
-		return errors.New("the self-test allocated 4 GiB and was not OOM-killed")
+		return fmt.Errorf("the self-test allocated %d bytes and was not OOM-killed", ceiling)
 	})
 }

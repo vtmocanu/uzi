@@ -88,8 +88,26 @@ func find(cases []Case, id string) (Case, bool) {
 	return Case{}, false
 }
 
-// heapNames are the two runtime/metrics the child samples every millisecond.
-var heapNames = []string{"/memory/classes/heap/objects:bytes", "/memory/classes/total:bytes"}
+// heapNames are the runtime/metrics the child samples every millisecond: the allocated heap
+// (live objects plus garbage not yet swept), the total memory the runtime holds, and the live heap
+// (what the last GC cycle marked, which only moves when a cycle ends).
+var heapNames = []string{"/memory/classes/heap/objects:bytes", "/memory/classes/total:bytes", "/gc/heap/live:bytes"}
+
+// heapReading is one reading of heapNames.
+type heapReading struct{ obj, tot, live uint64 }
+
+// readHeapInto reads the metrics into samples (one per heapNames entry). A metric this runtime does
+// not support reads as zero.
+func readHeapInto(samples []metrics.Sample) heapReading {
+	metrics.Read(samples)
+	u := func(i int) uint64 {
+		if samples[i].Value.Kind() == metrics.KindUint64 {
+			return samples[i].Value.Uint64()
+		}
+		return 0
+	}
+	return heapReading{obj: u(0), tot: u(1), live: u(2)}
+}
 
 // Env is what a case body works with in the child: the origin, the manifests and packs, the
 // phase markers and the notes it hands back in the report.
@@ -114,9 +132,10 @@ type Env struct {
 
 	peakObjAll, peakTotAll     uint64
 	peakObjCalls, peakTotCalls uint64
+	peakLiveAll, peakLiveCalls uint64
 	peakObjAt                  int64
 	heapSamples                int
-	baseObj, baseTot           uint64
+	baseObj, baseTot, baseLive uint64
 
 	uniq    string
 	uniqSeq int
@@ -342,29 +361,25 @@ func ClassifyError(err error) (class string, busy bool) {
 }
 
 // observeHeap folds one metrics reading into the running peaks.
-func (e *Env) observeHeap(obj, tot uint64, now int64) {
+func (e *Env) observeHeap(h heapReading, now int64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.heapSamples++
 	if !e.running {
 		return
 	}
-	if obj > e.peakObjAll {
-		e.peakObjAll, e.peakObjAt = obj, now
+	if h.obj > e.peakObjAll {
+		e.peakObjAll, e.peakObjAt = h.obj, now
 	}
-	if tot > e.peakTotAll {
-		e.peakTotAll = tot
-	}
+	e.peakTotAll = max(e.peakTotAll, h.tot)
+	e.peakLiveAll = max(e.peakLiveAll, h.live)
 	if len(e.active) > 0 {
-		if obj > e.peakObjCalls {
-			e.peakObjCalls = obj
-		}
-		if tot > e.peakTotCalls {
-			e.peakTotCalls = tot
-		}
+		e.peakObjCalls = max(e.peakObjCalls, h.obj)
+		e.peakTotCalls = max(e.peakTotCalls, h.tot)
+		e.peakLiveCalls = max(e.peakLiveCalls, h.live)
 		for _, a := range e.active {
-			if obj > a.peak {
-				a.peak = obj
+			if h.obj > a.peak {
+				a.peak = h.obj
 			}
 		}
 	}
@@ -385,23 +400,21 @@ func (e *Env) sampleHeap(stop <-chan struct{}) {
 			return
 		case <-beat.C:
 			e.mu.Lock()
-			peak := e.peakObjAll
+			peak, live := e.peakObjAll, e.peakLiveAll
 			e.mu.Unlock()
-			e.send(ctlMsg{K: "hb", Ts: time.Now().UnixNano(), HeapPeak: peak})
+			e.send(ctlMsg{K: "hb", Ts: time.Now().UnixNano(), HeapPeak: peak, HeapLivePeak: live})
 		case <-tick.C:
-			metrics.Read(samples)
-			e.observeHeap(samples[0].Value.Uint64(), samples[1].Value.Uint64(), time.Now().UnixNano())
+			e.observeHeap(readHeapInto(samples), time.Now().UnixNano())
 		}
 	}
 }
 
-func readHeap() (obj, tot uint64) {
+func readHeap() heapReading {
 	samples := make([]metrics.Sample, len(heapNames))
 	for i, n := range heapNames {
 		samples[i].Name = n
 	}
-	metrics.Read(samples)
-	return samples[0].Value.Uint64(), samples[1].Value.Uint64()
+	return readHeapInto(samples)
 }
 
 // idleWindow is how long the child sits idle so the observer can measure the baseline.
@@ -410,10 +423,6 @@ const idleWindow = 300 * time.Millisecond
 // runChild is the child role: raise its own oom_score_adj, record the idle baseline, run the
 // case and report. The control pipe is descriptor 3.
 func runChild(c Case) {
-	// The child is the OOM killer's first choice, so a case that runs the cgroup out of memory
-	// kills the child and never the observer that holds the numbers.
-	_ = os.WriteFile("/proc/self/oom_score_adj", []byte("1000"), 0)
-
 	var ctl *os.File
 	if fd, err := strconv.Atoi(os.Getenv(EnvControlFD)); err == nil && fd > 2 {
 		ctl = os.NewFile(uintptr(fd), "bme-control")
@@ -427,6 +436,13 @@ func runChild(c Case) {
 		notes: map[string]any{}, uniq: "bme" + hex.EncodeToString(raw[:]),
 	}
 
+	// The child is the OOM killer's first choice, so a case that runs the cgroup out of memory
+	// kills the child and never the observer that holds the numbers. The write is checked, read
+	// back and reported at once (before anything can kill the child): the observer invalidates the
+	// case when the value that came back is not childOOMScoreAdj.
+	adj, adjErr := setOOMScoreAdj()
+	e.send(ctlMsg{K: "oomadj", Ts: time.Now().UnixNano(), Adj: adj, Err: adjErr})
+
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -435,8 +451,8 @@ func runChild(c Case) {
 	runtime.GC()
 	e.Mark("idle_start")
 	time.Sleep(idleWindow)
-	obj, tot := readHeap()
-	e.baseObj, e.baseTot = obj, tot
+	base := readHeap()
+	e.baseObj, e.baseTot, e.baseLive = base.obj, base.tot, base.live
 	e.mu.Lock()
 	e.running = true
 	e.mu.Unlock()
@@ -444,7 +460,7 @@ func runChild(c Case) {
 	e.mu.Lock()
 	e.marks = append(e.marks, Mark{Name: "idle_end", UnixNano: idleEnd})
 	e.mu.Unlock()
-	e.send(ctlMsg{K: "mark", Name: "idle_end", Ts: idleEnd, HeapObjects: obj, HeapTotal: tot})
+	e.send(ctlMsg{K: "mark", Name: "idle_end", Ts: idleEnd, HeapObjects: base.obj, HeapTotal: base.tot, HeapLive: base.live})
 
 	var runErr error
 	func() {
@@ -462,6 +478,24 @@ func runChild(c Case) {
 	e.send(ctlMsg{K: "final", Ts: time.Now().UnixNano(), Final: e.report(runErr)})
 }
 
+// setOOMScoreAdj sets this process's oom_score_adj to childOOMScoreAdj and reads it back. It
+// returns the value read back and, when the write or the read failed, why.
+func setOOMScoreAdj() (adj int, errMsg string) {
+	const path = "/proc/self/oom_score_adj"
+	if err := os.WriteFile(path, []byte(strconv.Itoa(childOOMScoreAdj)), 0); err != nil {
+		errMsg = "write: " + err.Error()
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, strings.TrimSpace(errMsg + " read back: " + err.Error())
+	}
+	adj, err = strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		return 0, strings.TrimSpace(errMsg + " read back: " + err.Error())
+	}
+	return adj, errMsg
+}
+
 func (e *Env) report(runErr error) *ChildReport {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
@@ -473,8 +507,9 @@ func (e *Env) report(runErr error) *ChildReport {
 		NumCPU: runtime.NumCPU(), GOMAXPROCS: runtime.GOMAXPROCS(0),
 		GOMEMLIMIT: os.Getenv("GOMEMLIMIT"), GOGC: os.Getenv("GOGC"),
 		Heap: HeapReport{
-			BaselineObjects: e.baseObj, BaselineTotal: e.baseTot,
+			BaselineObjects: e.baseObj, BaselineTotal: e.baseTot, BaselineLive: e.baseLive,
 			PeakObjectsAll: e.peakObjAll, PeakObjectsCalls: e.peakObjCalls,
+			PeakLiveAll: e.peakLiveAll, PeakLiveCalls: e.peakLiveCalls,
 			PeakTotalAll: e.peakTotAll, PeakTotalCalls: e.peakTotCalls,
 			Samples: e.heapSamples, PeakObjectsAtUnixNano: e.peakObjAt,
 		},

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -24,15 +25,28 @@ var requiredStatKeys = []string{
 	"inactive_file", "active_file", "pgscan", "pgsteal",
 }
 
+// requiredEventKeys are the memory.events keys the OOM and reclaim verdicts rest on. A cgroup
+// whose memory.events lacks one cannot tell "no OOM kill" from "an OOM kill I could not see", so
+// the case is invalid.
+var requiredEventKeys = []string{"high", "max", "oom", "oom_kill"}
+
 // cgroupFiles are the open cgroup v2 files the observer samples. Each is read with a pread at
 // offset 0, which cgroup files support, so the descriptors stay open for the whole case.
+//
+// buf is shared by every read, and a read's result is a slice of it that is valid only until the
+// next read. mu therefore serialises whole readSample and readFinal calls, parsing included: the
+// sampler goroutine and the final reads must never be inside one at the same time, or one parses
+// the bytes the other just overwrote (an earlier version of the observer did exactly that and
+// produced a record with an invalid case id and could have turned memory.peak into memory.current).
 type cgroupFiles struct {
 	dir     string
 	stat    *os.File
 	current *os.File
 	events  *os.File
 	peak    *os.File
-	buf     []byte
+
+	mu  sync.Mutex
+	buf []byte
 }
 
 // cgroupDir finds this process's cgroup v2 directory. Inside a container with a private cgroup
@@ -93,7 +107,7 @@ func (c *cgroupFiles) close() {
 }
 
 // readAt0 reads a whole cgroup file into the shared buffer. The result is valid until the next
-// call, so callers parse it at once.
+// call, so callers parse it at once, and only with c.mu held.
 func (c *cgroupFiles) readAt0(f *os.File) ([]byte, error) {
 	for {
 		n, err := f.ReadAt(c.buf, 0)
@@ -135,6 +149,8 @@ type sample struct {
 // readSample reads memory.stat, memory.current and memory.events. A stat key that is absent is
 // an error naming it: the case is invalid rather than measured on a partial metric.
 func (c *cgroupFiles) readSample() (sample, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	var s sample
 	b, err := c.readAt0(c.stat)
 	if err != nil {
@@ -196,6 +212,7 @@ func (c *cgroupFiles) readSample() (sample, error) {
 	if err != nil {
 		return s, fmt.Errorf("read memory.events: %w", err)
 	}
+	var seenEv [4]bool // high, max, oom, oom_kill: requiredEventKeys
 	for rest := b; len(rest) > 0; {
 		line := rest
 		if i := bytes.IndexByte(rest, '\n'); i >= 0 {
@@ -211,15 +228,20 @@ func (c *cgroupFiles) readSample() (sample, error) {
 		case "low":
 			s.Ev.Low = v
 		case "high":
-			s.Ev.High = v
+			s.Ev.High, seenEv[0] = v, true
 		case "max":
-			s.Ev.Max = v
+			s.Ev.Max, seenEv[1] = v, true
 		case "oom":
-			s.Ev.OOM = v
+			s.Ev.OOM, seenEv[2] = v, true
 		case "oom_kill":
-			s.Ev.OOMKill = v
+			s.Ev.OOMKill, seenEv[3] = v, true
 		case "oom_group_kill":
 			s.Ev.OOMGroupKill = v
+		}
+	}
+	for i, ok := range seenEv {
+		if !ok {
+			return s, fmt.Errorf("memory.events has no %q key", requiredEventKeys[i])
 		}
 	}
 	s.Unix = time.Now().UnixNano()
@@ -242,8 +264,12 @@ func (m *MemSnapshot) finish() {
 }
 
 // readFinal reads memory.peak, the full memory.events and the full memory.stat. The observer
-// calls it after the child has exited and before it exits itself, while the cgroup is alive.
+// calls it after the child has exited and the sampler has stopped, and before it exits itself, so
+// the cgroup is alive (PID 1 is in it). A memory.events without one of requiredEventKeys is an
+// error.
 func (c *cgroupFiles) readFinal() (KernelFinal, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	var k KernelFinal
 	b, err := c.readAt0(c.peak)
 	if err != nil {
@@ -264,6 +290,11 @@ func (c *cgroupFiles) readFinal() (KernelFinal, error) {
 	for _, line := range bytes.Split(b, []byte{'\n'}) {
 		if key, v, ok := statLine(line); ok {
 			k.Events[string(key)] = v
+		}
+	}
+	for _, key := range requiredEventKeys {
+		if _, ok := k.Events[key]; !ok {
+			return k, fmt.Errorf("final memory.events has no %q key", key)
 		}
 	}
 	k.Stat = map[string]uint64{}

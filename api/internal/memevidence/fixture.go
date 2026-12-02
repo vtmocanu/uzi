@@ -190,9 +190,9 @@ func (b *Builder) Ensure(ctx context.Context, id string) (*Manifest, error) {
 	if err := os.WriteFile(filepath.Join(b.MetaDir(id), "ready"), []byte(strconv.Itoa(BuilderRev)), 0o644); err != nil {
 		return nil, err
 	}
-	b.Log("fixture %s: built in %s (%d objects, largest %d B, %d refs, max delta depth %d, replica pack %d B)",
+	b.Log("fixture %s: built in %s (%d objects, largest %d B, %d refs, host-replica max delta depth %d, replica pack %d B)",
 		id, time.Since(started).Round(time.Millisecond), m.ObjectCount, m.LargestObjectBytes, m.RefCount,
-		m.DeltaDepthMeasured, m.HostReplica.PackBytes)
+		m.HostReplica.MaxDeltaDepth, m.HostReplica.PackBytes)
 	return m, nil
 }
 
@@ -281,7 +281,6 @@ func (b *Builder) build(ctx context.Context, s FixtureSpec) (*Manifest, error) {
 	if m.HostReplica, err = b.replica(ctx, repo); err != nil {
 		return nil, err
 	}
-	m.DeltaDepthMeasured = m.HostReplica.MaxDeltaDepth
 	if err := b.writeManifest(m); err != nil {
 		return nil, err
 	}
@@ -299,6 +298,43 @@ func (b *Builder) loadManifest(id string) (*Manifest, error) {
 		return nil, err
 	}
 	return &m, nil
+}
+
+var reFixtureTag = regexp.MustCompile(`^refs/tags/t[0-9]{6,}$`)
+
+// fixtureOwnsRef reports whether a ref is one the fixture was built with: the default branch and,
+// in an A fixture, the tags the builder wrote. Every other ref was pushed by an earlier case.
+func fixtureOwnsRef(name string) bool {
+	return name == "refs/heads/main" || reFixtureTag.MatchString(name)
+}
+
+// ResetRefs deletes every ref an earlier case pushed into the fixture repository (checkpoint,
+// held, terminal and work-branch refs), so that the next case is advertised exactly the refs the
+// fixture was built with and not the leftovers of the cases that ran before it. It returns how many
+// refs it removed and how many remain.
+func (b *Builder) ResetRefs(ctx context.Context, id string) (removed, left int, err error) {
+	repo := b.RepoDir(id)
+	out, err := b.git(ctx, repo, nil, "for-each-ref", "--format=%(refname)")
+	if err != nil {
+		return 0, 0, err
+	}
+	var del bytes.Buffer
+	for _, name := range strings.Split(string(out), "\n") {
+		switch {
+		case name == "":
+		case fixtureOwnsRef(name):
+			left++
+		default:
+			fmt.Fprintf(&del, "delete %s\n", name)
+			removed++
+		}
+	}
+	if removed > 0 {
+		if _, err := b.git(ctx, repo, &del, "update-ref", "--stdin"); err != nil {
+			return 0, 0, err
+		}
+	}
+	return removed, left, nil
 }
 
 // ---------------------------------------------------------------------------------------------

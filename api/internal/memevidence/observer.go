@@ -11,9 +11,11 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -30,9 +32,13 @@ const (
 	scratchEvery = 10 * time.Millisecond
 	// tailBytes is how much of the child's output the record keeps.
 	tailBytes = 8 << 10
-	// defaultTmpBase is the directory the child gets as TMPDIR when the driver names none. It is on
-	// the container's own filesystem, never a tmpfs.
+	// defaultTmpBase is the directory the child gets as TMPDIR when the driver names none (a run of
+	// the observer by hand). It is on the container's own filesystem, never a tmpfs. The driver
+	// always names one: a bind mount of a fresh host directory.
 	defaultTmpBase = "/tmp/bme-tmp"
+	// childOOMScoreAdj is the oom_score_adj the child sets on itself so that a case that runs the
+	// cgroup out of memory loses the child and never the observer that holds the numbers.
+	childOOMScoreAdj = 1000
 )
 
 // observer aggregates what the cgroup sampler and the child's control pipe report. It keeps only
@@ -55,16 +61,23 @@ type observer struct {
 
 	peakAll, peakCalls Peaks
 
-	samples int
-	lastTs  int64
-	maxGap  int64
-	ev0     eventCounts
-	evLast  eventCounts
+	samples       int
+	sampErrs      int
+	sampFirstErr  string
+	maxCurrentAll uint64 // the highest memory.current read in any phase
+	lastTs        int64
+	maxGap        int64
+	ev0           eventCounts
+	evLast        eventCounts
 
-	heapBaseObjects, heapBaseTotal uint64
-	hbPeak                         uint64
-	final                          *ChildReport
-	marks                          []Mark
+	heapBaseObjects, heapBaseTotal, heapBaseLive uint64
+	hbPeak, hbLivePeak                           uint64
+	final                                        *ChildReport
+	marks                                        []Mark
+
+	oomAdjSeen bool
+	oomAdj     int
+	oomAdjErr  string
 
 	scratchPeak   int64
 	scratchPeakAt int64
@@ -81,10 +94,19 @@ func newObserver(spec CaseSpec) *observer {
 	return &observer{spec: spec, active: map[string]*callWindow{}, finished: map[string]uint64{}}
 }
 
-// observe folds one cgroup sample into the aggregates.
-func (o *observer) observe(s sample) {
+// observe folds one cgroup read into the aggregates. A read that failed (err != nil) is counted
+// and its first message kept, and carries no sample: the case is invalid unless the kernel
+// OOM-killed it (see judge).
+func (o *observer) observe(s sample, err error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if err != nil {
+		o.sampErrs++
+		if o.sampFirstErr == "" {
+			o.sampFirstErr = err.Error()
+		}
+		return
+	}
 	o.samples++
 	if o.lastTs != 0 {
 		if gap := s.Unix - o.lastTs; gap > o.maxGap {
@@ -93,6 +115,7 @@ func (o *observer) observe(s sample) {
 	}
 	o.lastTs = s.Unix
 	o.evLast = s.Ev
+	o.maxCurrentAll = max(o.maxCurrentAll, s.Mem.Current)
 	if !o.haveFirst {
 		o.first, o.haveFirst = s.Mem, true
 	}
@@ -150,6 +173,8 @@ func (o *observer) handle(m ctlMsg) {
 	defer o.mu.Unlock()
 	now := time.Now().UnixNano()
 	switch m.K {
+	case "oomadj":
+		o.oomAdjSeen, o.oomAdj, o.oomAdjErr = true, m.Adj, m.Err
 	case "mark":
 		o.marks = append(o.marks, Mark{Name: m.Name, UnixNano: m.Ts})
 		switch m.Name {
@@ -157,7 +182,7 @@ func (o *observer) handle(m ctlMsg) {
 			o.phase, o.idleStartAt = 1, now
 		case "idle_end":
 			o.settleBaseline()
-			o.heapBaseObjects, o.heapBaseTotal = m.HeapObjects, m.HeapTotal
+			o.heapBaseObjects, o.heapBaseTotal, o.heapBaseLive = m.HeapObjects, m.HeapTotal, m.HeapLive
 			o.phase = 2
 		}
 	case "callstart":
@@ -168,9 +193,8 @@ func (o *observer) handle(m ctlMsg) {
 			delete(o.active, m.Name)
 		}
 	case "hb":
-		if m.HeapPeak > o.hbPeak {
-			o.hbPeak = m.HeapPeak
-		}
+		o.hbPeak = max(o.hbPeak, m.HeapPeak)
+		o.hbLivePeak = max(o.hbLivePeak, m.HeapLivePeak)
 	case "final":
 		o.final = m.Final
 	}
@@ -187,9 +211,10 @@ func (o *observer) settleBaseline() {
 	o.baseline, o.haveBaseline = s[len(s)/2], true
 }
 
-// RunObserver is the PID 1 role: it starts the case child, samples the cgroup until the child is
-// gone, then reads the kernel's final counters and returns the merged record. spec names the case
-// the child will run (the child finds it by the same id).
+// RunObserver is the PID 1 role: it checks the container's limits against what the driver
+// configured, starts the case child, samples the cgroup until the child is gone, stops the sampler,
+// then reads the kernel's final counters (memory.peak, memory.events, memory.stat) and returns the
+// merged record. spec names the case the child will run (the child finds it by the same id).
 func RunObserver(spec CaseSpec) *Record {
 	started := time.Now()
 	rec := &Record{
@@ -211,6 +236,11 @@ func RunObserver(spec CaseSpec) *Record {
 	}
 	defer cg.close()
 	rec.Runtime = runtimeEnv(cg)
+	// What the cgroup shows must be what the driver configured, or every figure is for the wrong
+	// limit: the case is invalid before the child starts.
+	if msg := checkLimits(&rec.Runtime); msg != "" {
+		return finish("invalid", false, msg)
+	}
 	first, err := cg.readSample()
 	if err != nil {
 		return finish("invalid", false, "a memory counter is missing: "+err.Error())
@@ -226,7 +256,7 @@ func RunObserver(spec CaseSpec) *Record {
 	if err := os.MkdirAll(tmpBase, 0o700); err != nil {
 		return finish("invalid", false, "cannot create the scratch base "+tmpBase+": "+err.Error())
 	}
-	rec.Scratch.Dir = tmpBase
+	rec.Scratch = scratchPlacement(tmpBase)
 
 	obs := newObserver(spec)
 	obs.ev0, obs.evLast = first.Ev, first.Ev
@@ -236,57 +266,64 @@ func RunObserver(spec CaseSpec) *Record {
 		return finish("invalid", false, "control pipe: "+err.Error())
 	}
 	tail := &tailBuffer{max: tailBytes}
+	boot := &scratchBootScanner{}
 	cmd := exec.Command(os.Args[0], os.Args[1:]...) //nolint:gosec // re-executes this very test binary
 	cmd.Env = childEnv(tmpBase)
 	cmd.ExtraFiles = []*os.File{pw}
-	cmd.Stdout = io.MultiWriter(os.Stderr, tail)
-	cmd.Stderr = io.MultiWriter(os.Stderr, tail)
+	cmd.Stdout = io.MultiWriter(os.Stderr, tail, boot)
+	cmd.Stderr = io.MultiWriter(os.Stderr, tail, boot)
 
-	stop := make(chan struct{})
-	var bg sync.WaitGroup
-	bg.Add(2)
+	// The cgroup sampler and the optional scratch scanner stop separately: the sampler must be gone
+	// before the final counters are read (see the read below), the scanner need not be.
+	stopSampler, stopScan := make(chan struct{}), make(chan struct{})
+	var samplerWG, scanWG sync.WaitGroup
+	samplerWG.Add(1)
 	go func() { // cgroup sampler
-		defer bg.Done()
+		defer samplerWG.Done()
 		t := time.NewTicker(sampleInterval)
 		defer t.Stop()
 		for {
 			select {
-			case <-stop:
+			case <-stopSampler:
 				return
 			case <-t.C:
-				if s, err := cg.readSample(); err == nil {
-					obs.observe(s)
+				s, err := cg.readSample()
+				obs.observe(s, err)
+			}
+		}
+	}()
+	if os.Getenv(EnvScratchScan) == "1" {
+		scanWG.Add(1)
+		go func() { // in-cgroup scratch scanner: opt in, see ScratchReport.InCgroupScan
+			defer scanWG.Done()
+			for {
+				t0 := time.Now()
+				n, _ := allocatedBytes(tmpBase)
+				took := time.Since(t0)
+				obs.mu.Lock()
+				obs.scratchN++
+				if n > obs.scratchPeak {
+					obs.scratchPeak, obs.scratchPeakAt = n, time.Now().UnixNano()
+				}
+				if ms := took.Milliseconds(); ms > obs.scratchMaxMS {
+					obs.scratchMaxMS = ms
+				}
+				obs.mu.Unlock()
+				pause := max(scratchEvery, 4*took)
+				select {
+				case <-stopScan:
+					return
+				case <-time.After(pause):
 				}
 			}
-		}
-	}()
-	go func() { // scratch scanner
-		defer bg.Done()
-		for {
-			t0 := time.Now()
-			n, _ := allocatedBytes(tmpBase)
-			took := time.Since(t0)
-			obs.mu.Lock()
-			obs.scratchN++
-			if n > obs.scratchPeak {
-				obs.scratchPeak, obs.scratchPeakAt = n, time.Now().UnixNano()
-			}
-			if ms := took.Milliseconds(); ms > obs.scratchMaxMS {
-				obs.scratchMaxMS = ms
-			}
-			obs.mu.Unlock()
-			pause := max(scratchEvery, 4*took)
-			select {
-			case <-stop:
-				return
-			case <-time.After(pause):
-			}
-		}
-	}()
+		}()
+	}
 
 	if err := cmd.Start(); err != nil {
-		close(stop)
-		bg.Wait()
+		close(stopSampler)
+		close(stopScan)
+		samplerWG.Wait()
+		scanWG.Wait()
 		return finish("invalid", false, "cannot start the case child: "+err.Error())
 	}
 	_ = pw.Close()
@@ -316,14 +353,23 @@ func RunObserver(spec CaseSpec) *Record {
 	}
 	_ = pr.Close()
 
-	// The child is gone and the cgroup is still alive: read the kernel's final counters now, then
-	// stop the samplers. One last sample closes the window the ticker could have missed.
+	// The child is gone and this process (PID 1) is still in the cgroup, so the cgroup is alive.
+	// Stop the sampler FIRST and read the kernel's final counters only after it has returned:
+	//
+	//   - the sampler and the final reads share the cgroup files' read buffer, and a final read that
+	//     overlapped a sample parsed the sampler's bytes (cgroupFiles.mu now also forbids that);
+	//   - memory.peak is a high-water mark of memory.current, so read after the last sample it can
+	//     never be below any sampled value. judge relies on that: a lower memory.peak is a bad read.
+	//
+	// One last sample, taken after the sampler stopped and before memory.peak is read, closes the
+	// window the ticker could have missed.
+	close(stopSampler)
+	samplerWG.Wait()
+	s, serr := cg.readSample()
+	obs.observe(s, serr)
 	kfinal, kerr := cg.readFinal()
-	if s, err := cg.readSample(); err == nil {
-		obs.observe(s)
-	}
-	close(stop)
-	bg.Wait()
+	close(stopScan)
+	scanWG.Wait()
 	rec.EndedUnixNano = time.Now().UnixNano()
 
 	rec.Child = childExit(cmd, waitErr, tail.String())
@@ -335,9 +381,21 @@ func RunObserver(spec CaseSpec) *Record {
 	rec.CleanFileAtGatePeak = obs.peakAll.Gate.Snapshot.CleanFile
 	rec.DeltaAll = deltas(obs.peakAll, obs.baseline)
 	rec.DeltaCalls = deltas(obs.peakCalls, obs.baseline)
-	rec.Sampler = SamplerHealth{Samples: obs.samples, MaxGapMS: float64(obs.maxGap) / 1e6, IntervalMS: float64(sampleInterval) / 1e6}
-	rec.Scratch.PeakBytes, rec.Scratch.PeakAtUnixNs, rec.Scratch.Samples, rec.Scratch.MaxScanMS =
-		obs.scratchPeak, obs.scratchPeakAt, obs.scratchN, obs.scratchMaxMS
+	rec.Sampler = SamplerHealth{
+		Samples: obs.samples, MaxGapMS: float64(obs.maxGap) / 1e6, IntervalMS: float64(sampleInterval) / 1e6,
+		MaxGapBoundMS: float64(MaxSamplerGap) / 1e6, ReadErrors: obs.sampErrs, FirstError: obs.sampFirstErr,
+		MaxCurrentBytes: obs.maxCurrentAll,
+	}
+	if os.Getenv(EnvScratchScan) == "1" {
+		rec.Scratch.Method = "in-cgroup-walk"
+		rec.Scratch.PeakBytes, rec.Scratch.PeakAtUnixNs, rec.Scratch.Samples, rec.Scratch.MaxScanMS =
+			obs.scratchPeak, obs.scratchPeakAt, obs.scratchN, obs.scratchMaxMS
+		rec.Scratch.InCgroupScan = &ScanReport{
+			PeakBytes: obs.scratchPeak, PeakAtUnixNs: obs.scratchPeakAt, Samples: obs.scratchN, MaxScanMS: obs.scratchMaxMS,
+		}
+	}
+	rec.Scratch.Budget = boot.budget()
+	rec.ChildOOMScoreAdj = obs.oomAdj
 	rec.Marks = obs.marks
 	oomKills := obs.evLast.OOMKill
 	if kfinal.Events != nil {
@@ -360,14 +418,17 @@ func RunObserver(spec CaseSpec) *Record {
 		// A killed child sends no report: keep what its heartbeats carried.
 		// Its heap peak is therefore a lower bound: the highest value a heartbeat (every 50 ms)
 		// carried before the kill.
-		rec.Heap = HeapReport{PeakObjectsAll: obs.hbPeak, PeakObjectsCalls: obs.hbPeak}
+		rec.Heap = HeapReport{
+			PeakObjectsAll: obs.hbPeak, PeakObjectsCalls: obs.hbPeak,
+			PeakLiveAll: obs.hbLivePeak, PeakLiveCalls: obs.hbLivePeak,
+		}
 		rec.HeapPartial = true
 		rec.Go = GoInfo{
 			Version: runtime.Version(), GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, NumCPU: runtime.NumCPU(),
 			GOMAXPROCS: runtime.GOMAXPROCS(0), GOMEMLIMIT: os.Getenv("GOMEMLIMIT"), GOGC: os.Getenv("GOGC"),
 		}
 	}
-	rec.Heap.BaselineObjects, rec.Heap.BaselineTotal = obs.heapBaseObjects, obs.heapBaseTotal
+	rec.Heap.BaselineObjects, rec.Heap.BaselineTotal, rec.Heap.BaselineLive = obs.heapBaseObjects, obs.heapBaseTotal, obs.heapBaseLive
 	rec.HeapDeltaAll = int64(rec.Heap.PeakObjectsAll) - int64(obs.heapBaseObjects)
 	rec.HeapDeltaCalls = int64(rec.Heap.PeakObjectsCalls) - int64(obs.heapBaseObjects)
 	if spec.Requests > 0 {
@@ -375,18 +436,39 @@ func RunObserver(spec CaseSpec) *Record {
 	}
 
 	outcome, valid, reason := judge(spec, rec, obs.final, kerr, obs.haveBaseline)
+	if reason == "" && !obs.oomAdjSeen {
+		outcome, valid, reason = "invalid", false, "the child never reported its oom_score_adj"
+	} else if reason == "" && obs.oomAdj != childOOMScoreAdj {
+		outcome, valid, reason = "invalid", false,
+			fmt.Sprintf("the child's oom_score_adj reads back as %d, not %d: %s", obs.oomAdj, childOOMScoreAdj, obs.oomAdjErr)
+	}
 	rec.Outcome, rec.Valid, rec.InvalidReason = outcome, valid, reason
 	rec.WallMS = float64(rec.EndedUnixNano-rec.StartedUnixNano) / 1e6
 	return rec
 }
 
-// judge decides the outcome and whether the case can be used.
+// judge decides the outcome and whether the case can be used. The checks that a measurement
+// stands on come first and invalidate whatever the child did, a kernel OOM kill included:
+//
+//   - memory.peak below the highest sampled memory.current, or a memory.events without one of
+//     requiredEventKeys (the latter is kerr): the final read cannot be trusted;
+//   - a sampler read error, or a gap between two samples above MaxSamplerGap: a short peak could
+//     have fallen between two samples. A case the kernel OOM-killed is exempt from these two,
+//     because its outcome rests on memory.events and not on the sample timeline.
 func judge(spec CaseSpec, rec *Record, f *ChildReport, kerr error, haveBaseline bool) (outcome string, valid bool, reason string) {
 	switch {
 	case kerr != nil:
 		return "invalid", false, "a final memory counter is missing: " + kerr.Error()
 	case !haveBaseline:
 		return "invalid", false, "the child never reached the idle baseline"
+	case rec.Kernel.MemoryPeak < rec.Sampler.MaxCurrentBytes:
+		return "invalid", false, fmt.Sprintf("memory.peak (%d B) is below the highest sampled memory.current (%d B): the final read is wrong",
+			rec.Kernel.MemoryPeak, rec.Sampler.MaxCurrentBytes)
+	case rec.Sampler.ReadErrors > 0 && !rec.OOMKilled:
+		return "invalid", false, fmt.Sprintf("the cgroup sampler failed %d read(s), the first: %s", rec.Sampler.ReadErrors, rec.Sampler.FirstError)
+	case rec.Sampler.MaxGapMS > rec.Sampler.MaxGapBoundMS && !rec.OOMKilled:
+		return "invalid", false, fmt.Sprintf("the cgroup sampler paused %.1f ms between two samples, over the %.0f ms bound",
+			rec.Sampler.MaxGapMS, rec.Sampler.MaxGapBoundMS)
 	case spec.Selftest:
 		if rec.OOMKilled {
 			return "oom_killed", true, ""
@@ -429,7 +511,142 @@ func runtimeEnv(cg *cgroupFiles) RuntimeEnv {
 	if b, err := os.ReadFile(cg.dir + "/memory.swap.max"); err == nil {
 		e.SwapMax = strings.TrimSpace(string(b))
 	}
+	if b, err := os.ReadFile(cg.dir + "/cpu.max"); err == nil {
+		e.CPUMax = strings.TrimSpace(string(b))
+	}
 	return e
+}
+
+// checkLimits compares what the observer reads inside the container (memory.max, memory.swap.max,
+// GOMEMLIMIT and, when --cpus was given, cpu.max) with what the driver configured and passed in
+// the EnvExpect* variables. It returns a reason when one differs; a run of the observer by hand,
+// with none of them set, is not checked (LimitsChecked stays false).
+func checkLimits(e *RuntimeEnv) string {
+	for _, c := range []struct{ env, what, got string }{
+		{EnvExpectMemoryMax, "memory.max", e.MemoryMax},
+		{EnvExpectSwapMax, "memory.swap.max", e.SwapMax},
+		{EnvExpectGoMemLimit, "GOMEMLIMIT", e.GOMEMLIMIT},
+		{EnvExpectCPUMax, "cpu.max", e.CPUMax},
+	} {
+		want, ok := os.LookupEnv(c.env)
+		if !ok {
+			continue
+		}
+		e.LimitsChecked = true
+		if c.got != want {
+			return fmt.Sprintf("%s is %q inside the container, but the driver configured %q", c.what, c.got, want)
+		}
+	}
+	return ""
+}
+
+// scratchPlacement reports where the scratch base directory lives, from /proc/self/mountinfo.
+func scratchPlacement(dir string) ScratchReport {
+	r := ScratchReport{Dir: dir, Method: "none"}
+	point, fstype, source, err := mountOf(dir)
+	if err != nil {
+		r.Placement = "unknown: " + err.Error()
+		return r
+	}
+	r.MountPoint, r.MountFSType, r.MountSource = point, fstype, source
+	if point == dir {
+		r.Placement = fmt.Sprintf("bind mount of a host directory at %s (%s, source %s)", dir, fstype, source)
+	} else {
+		r.Placement = fmt.Sprintf("no mount of its own: a plain directory of the %s mount at %s (source %s)", fstype, point, source)
+	}
+	return r
+}
+
+var mountEscapes = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+
+// mountOf returns the mount that holds path: the longest mount point that is path or a parent of
+// it (the last one listed wins when two are stacked on the same point), with its filesystem type
+// and source.
+func mountOf(path string) (point, fstype, source string, err error) {
+	b, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return "", "", "", err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		sep := slices.Index(f, "-")
+		if sep < 6 || len(f) < sep+3 {
+			continue
+		}
+		mp := mountEscapes.Replace(f[4])
+		if path != mp && !strings.HasPrefix(path, strings.TrimSuffix(mp, "/")+"/") {
+			continue
+		}
+		if len(mp) >= len(point) {
+			point, fstype, source = mp, f[sep+1], f[sep+2]
+		}
+	}
+	if point == "" {
+		return "", "", "", fmt.Errorf("no mount holds %s", path)
+	}
+	return point, fstype, source, nil
+}
+
+// scratchBootScanner watches the child's output for the broker's scratch boot line, "pushbroker
+// scratch ready ... total_bytes=N request_bytes=M", and keeps the two budgets. A tree without a
+// scratch (the in-memory base store) never logs it.
+type scratchBootScanner struct {
+	mu             sync.Mutex
+	partial        []byte
+	total, req     int64
+	totalOK, reqOK bool
+}
+
+var (
+	reBootTotal = regexp.MustCompile(`\btotal_bytes=([0-9]+)`)
+	reBootReq   = regexp.MustCompile(`\brequest_bytes=([0-9]+)`)
+)
+
+func (s *scratchBootScanner) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.partial = append(s.partial, p...)
+	for {
+		i := bytes.IndexByte(s.partial, '\n')
+		if i < 0 {
+			break
+		}
+		s.line(string(s.partial[:i]))
+		s.partial = s.partial[i+1:]
+	}
+	if len(s.partial) > 64<<10 { // a runaway line without a newline is not the boot line
+		s.partial = nil
+	}
+	return len(p), nil
+}
+
+func (s *scratchBootScanner) line(l string) {
+	if !strings.Contains(l, "pushbroker scratch ready") {
+		return
+	}
+	if m := reBootTotal.FindStringSubmatch(l); m != nil {
+		s.total, _ = strconv.ParseInt(m[1], 10, 64)
+		s.totalOK = true
+	}
+	if m := reBootReq.FindStringSubmatch(l); m != nil {
+		s.req, _ = strconv.ParseInt(m[1], 10, 64)
+		s.reqOK = true
+	}
+}
+
+// budget is the scratch budget in effect, set against the chart's default.
+func (s *scratchBootScanner) budget() ScratchBudget {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := ScratchBudget{ChartTotalBytes: ChartScratchTotalBytes, ChartRequestBytes: ChartScratchRequestBytes}
+	if !s.totalOK || !s.reqOK {
+		b.Source = "no \"pushbroker scratch ready\" line in the child's output: the tree has no scratch, or the case died before the first publish"
+		return b
+	}
+	b.Configured, b.TotalBytes, b.RequestBytes = true, s.total, s.req
+	b.Source = "the broker's boot log line \"pushbroker scratch ready\" in the child's output (an unconfigured process gets defaultScratchTotalBytes and defaultScratchRequestBytes, api/internal/pushbroker/scratch.go)"
+	b.DiffersFromChart = b.TotalBytes != b.ChartTotalBytes || b.RequestBytes != b.ChartRequestBytes
+	return b
 }
 
 // childEnv is the observer's environment turned into the child's.

@@ -7,6 +7,7 @@
 //	bme-driver list  -bin BIN
 //	bme-driver build -dir DIR [-packs small,nearcap,obj50k] FIXTURE...
 //	bme-driver run   -dir DIR -tree base|candidate -sha SHA -bin BIN -cases REGEX [-image REF]
+//	                 [-memory-limit 1g] [-cpus N] [-src-dirty -src-note TEXT] [-scratch-scan]
 package main
 
 import (
@@ -102,8 +103,8 @@ func build(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("fixture %s: objects=%d largest=%d tip_bytes=%d refs=%d delta_depth=%d replica_pack=%d histogram=%v params=%v\n",
-			id, m.ObjectCount, m.LargestObjectBytes, m.TipBytes, m.RefCount, m.DeltaDepthMeasured,
+		fmt.Printf("fixture %s: objects=%d largest=%d tip_bytes=%d refs=%d host_replica_delta_depth=%d replica_pack=%d histogram=%v params=%v\n",
+			id, m.ObjectCount, m.LargestObjectBytes, m.TipBytes, m.RefCount, m.HostReplica.MaxDeltaDepth,
 			m.HostReplica.PackBytes, m.HostReplica.ChainHistogram, m.Params)
 	}
 	return nil
@@ -120,6 +121,12 @@ func run(ctx context.Context, args []string) error {
 	cases := fs.String("cases", "", "a regular expression over the case ids")
 	port := fs.Int("port", 0, "the fixture server's port (0 picks a free one)")
 	timeout := fs.Duration("case-timeout", 40*time.Minute, "the limit for one container")
+	memLimit := fs.String("memory-limit", memevidence.DefaultMemoryLimit,
+		"the container's --memory (digits and b, k, m or g): --memory-swap is set equal to it and GOMEMLIMIT to floor(0.9 x it)")
+	cpus := fs.String("cpus", "", "the container's --cpus (for a GOMAXPROCS sensitivity rerun); empty leaves it CPU-unlimited")
+	srcDirty := fs.Bool("src-dirty", false, "the binary was built from source that differs from -sha (a dirty tree, or the base plus the harness overlay)")
+	srcNote := fs.String("src-note", "", "what -src-dirty means, recorded with every case")
+	scan := fs.Bool("scratch-scan", false, "also walk the scratch from inside the cgroup (costs the measured cgroup; the host-side walk is always on)")
 	_ = fs.Parse(args)
 	if *tree != "base" && *tree != "candidate" {
 		return fmt.Errorf("-tree must be base or candidate")
@@ -133,7 +140,8 @@ func run(ctx context.Context, args []string) error {
 	}
 	d, err := memevidence.NewDriver(memevidence.Driver{
 		Dir: *dir, Tree: *tree, SHA: *sha, Bin: *bin, Image: *image, Results: *results,
-		Port: *port, CaseTimeout: *timeout,
+		Port: *port, CaseTimeout: *timeout, MemoryLimit: *memLimit, CPUs: *cpus,
+		SourceDirty: *srcDirty, SourceNote: *srcNote, ScratchScan: *scan,
 	})
 	if err != nil {
 		return err

@@ -6,6 +6,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,9 +29,13 @@ const DefaultImage = "gcr.io/distroless/static-debian12:nonroot@sha256:1b7b9f0f0
 const FallbackImage = "bme-static"
 
 const (
-	// memLimit and gomemlimit are the measured process's limits: 1 GiB, with GOMEMLIMIT at 90%.
-	memLimit   = "1g"
-	gomemlimit = "966367641"
+	// DefaultMemoryLimit is the container memory limit when none is given: 1 GiB.
+	DefaultMemoryLimit = "1g"
+	// scratchMountPath is where the per-case host directory is bind-mounted inside the container;
+	// it is the child's TMPDIR, so the broker's scratch lives on it.
+	scratchMountPath = "/bme-scratch"
+	// cpuPeriod is the CFS period docker uses for --cpus.
+	cpuPeriod = 100000
 )
 
 // Driver runs evidence cases, one container each, against fixtures served from the host.
@@ -38,10 +44,21 @@ type Driver struct {
 	Dir string
 	// Tree is base or candidate, SHA the git commit the binary was built from.
 	Tree, SHA string
+	// SourceDirty says the source of the binary differs from SHA (a dirty tree, or the base tree
+	// plus the harness overlay), and SourceNote says what. Both go into every record.
+	SourceDirty bool
+	SourceNote  string
 	// Bin is the static test binary copied into every container.
 	Bin string
 	// Image is the container image reference.
 	Image string
+	// MemoryLimit is the container's --memory value (for example 1g or 8g); --memory-swap is set
+	// equal to it and GOMEMLIMIT to floor(0.9 x limit). Empty means DefaultMemoryLimit.
+	MemoryLimit string
+	// CPUs is the container's --cpus value; empty leaves the container CPU-unlimited.
+	CPUs string
+	// ScratchScan also runs the observer's own in-cgroup walk of the scratch (see EnvScratchScan).
+	ScratchScan bool
 	// Results is the JSON-lines file records are appended to.
 	Results string
 	// CaseTimeout bounds one container.
@@ -54,12 +71,75 @@ type Driver struct {
 	builder *Builder
 	imageID string
 	digest  string
+
+	limitBytes, gomemlimit int64
+	cpuMax                 string // the cpu.max a --cpus value gives, "" when unset
+	binSHA                 string
+}
+
+var (
+	reMemLimit = regexp.MustCompile(`^([0-9]+)([bBkKmMgG]?)$`)
+	reCPUs     = regexp.MustCompile(`^([0-9]+)(?:\.([0-9]{1,9}))?$`)
+)
+
+// ParseMemoryLimit parses a docker --memory value: digits and an optional b, k, m or g (powers of
+// 1024). It returns the limit in bytes and GOMEMLIMIT, which is floor(0.9 x limit).
+func ParseMemoryLimit(s string) (limit, gomemlimit int64, err error) {
+	m := reMemLimit.FindStringSubmatch(s)
+	if m == nil {
+		return 0, 0, fmt.Errorf("memory limit %q: want digits and an optional b, k, m or g (for example 1g, 8g, 512m)", s)
+	}
+	n, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil {
+		return 0, 0, fmt.Errorf("memory limit %q: %w", s, err)
+	}
+	shift := map[string]uint{"": 0, "b": 0, "k": 10, "m": 20, "g": 30}[strings.ToLower(m[2])]
+	if n > (1<<50)>>shift {
+		return 0, 0, fmt.Errorf("memory limit %q is out of range", s)
+	}
+	limit = n << shift
+	if limit < 64<<20 {
+		return 0, 0, fmt.Errorf("memory limit %q is below 64m", s)
+	}
+	return limit, limit/10*9 + limit%10*9/10, nil
+}
+
+// cpuMaxFor is the cpu.max a docker --cpus value gives inside the container: quota and period of
+// 100000, the quota being cpus x period rounded down.
+func cpuMaxFor(cpus string) (string, error) {
+	m := reCPUs.FindStringSubmatch(cpus)
+	if m == nil {
+		return "", fmt.Errorf("cpus %q: want a positive number such as 2 or 1.5", cpus)
+	}
+	whole, _ := strconv.ParseInt(m[1], 10, 64)
+	nano, _ := strconv.ParseInt((m[2] + "000000000")[:9], 10, 64) // the fraction in billionths
+	quota := whole*cpuPeriod + nano*cpuPeriod/1_000_000_000
+	if quota <= 0 {
+		return "", fmt.Errorf("cpus %q: must be positive", cpus)
+	}
+	return fmt.Sprintf("%d %d", quota, cpuPeriod), nil
 }
 
 // NewDriver fills the defaults.
 func NewDriver(d Driver) (*Driver, error) {
 	if d.Dir == "" {
 		return nil, errors.New("memevidence: the working directory is required")
+	}
+	var err error
+	// The per-case scratch directory is bind-mounted into the container, which needs an absolute path.
+	if d.Dir, err = filepath.Abs(d.Dir); err != nil {
+		return nil, err
+	}
+	if d.MemoryLimit == "" {
+		d.MemoryLimit = DefaultMemoryLimit
+	}
+	if d.limitBytes, d.gomemlimit, err = ParseMemoryLimit(d.MemoryLimit); err != nil {
+		return nil, err
+	}
+	if d.CPUs != "" {
+		if d.cpuMax, err = cpuMaxFor(d.CPUs); err != nil {
+			return nil, err
+		}
 	}
 	if d.Log == nil {
 		d.Log = func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) }
@@ -73,7 +153,6 @@ func NewDriver(d Driver) (*Driver, error) {
 	if d.Results == "" {
 		d.Results = filepath.Join(d.Dir, "results-"+d.Tree+".jsonl")
 	}
-	var err error
 	d.builder, err = NewBuilder(filepath.Join(d.Dir, "fixtures"), d.Log)
 	if err != nil {
 		return nil, err
@@ -145,7 +224,8 @@ func (d *Driver) Run(ctx context.Context, specs []CaseSpec) ([]*Record, error) {
 	if err := d.ensureImage(ctx); err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(d.Bin); err != nil {
+	var err error
+	if d.binSHA, err = fileSHA256(d.Bin); err != nil {
 		return nil, fmt.Errorf("the test binary: %w", err)
 	}
 	origin, err := StartOrigin(filepath.Join(d.Dir, "fixtures"), d.Port)
@@ -154,13 +234,19 @@ func (d *Driver) Run(ctx context.Context, specs []CaseSpec) ([]*Record, error) {
 	}
 	defer origin.Close()
 	d.Log("origin serving the fixtures at %s", origin.URL())
+	d.Log("memory limit %s (%d B, swap equal), GOMEMLIMIT %d, cpus %q; binary sha256 %s; source dirty=%v",
+		d.MemoryLimit, d.limitBytes, d.gomemlimit, d.CPUs, d.binSHA, d.SourceDirty)
 
 	var recs []*Record
 	for i, spec := range specs {
 		d.Log("[%d/%d] case %s (%s, %s)", i+1, len(specs), spec.ID, spec.Group, spec.Path)
 		var rec *Record
-		if err := d.Prepare(ctx, spec); err != nil {
+		var refs []FixtureRefs
+		err := d.Prepare(ctx, spec)
+		if err != nil {
 			rec = d.failRecord(spec, "invalid", "fixture preparation failed: "+err.Error())
+		} else if refs, err = d.resetRefs(ctx, spec); err != nil {
+			rec = d.failRecord(spec, "invalid", "resetting the fixture refs failed: "+err.Error())
 		} else {
 			origin.ResetStats()
 			t0 := time.Now()
@@ -170,6 +256,7 @@ func (d *Driver) Run(ctx context.Context, specs []CaseSpec) ([]*Record, error) {
 			}
 			rec.DriverTotalMS = float64(time.Since(t0)) / 1e6
 			rec.Origin = origin.Stats()
+			rec.FixtureRefs = refs
 		}
 		d.attachFixtures(spec, rec)
 		if err := d.append(rec); err != nil {
@@ -184,12 +271,19 @@ func (d *Driver) Run(ctx context.Context, specs []CaseSpec) ([]*Record, error) {
 	return recs, nil
 }
 
-// Summary is the one-line form of a record for progress output.
+// Summary is the one-line form of a record for progress output: the raw memory.peak, the anon and
+// file-backed split at the sampled memory.current peak, the reclaim and OOM counters, and the Go
+// heap (allocated and live) beside the cgroup figures.
 func Summary(r *Record) string {
 	mib := func(v int64) string { return strconv.FormatFloat(float64(v)/(1<<20), 'f', 1, 64) }
-	return fmt.Sprintf("outcome=%s valid=%v wall=%.1fs total=%.1fs heapΔ=%sMiB gateΔ=%sMiB memory.peak=%sMiB oom_kill=%v scratch_peak=%sMiB %s",
-		r.Outcome, r.Valid, r.WallMS/1000, r.DriverTotalMS/1000, mib(r.HeapDeltaAll), mib(r.DeltaAll.Gate),
-		mib(int64(r.Kernel.MemoryPeak)), r.OOMKilled, mib(r.Scratch.PeakBytes), r.InvalidReason)
+	ev := r.Kernel.Events
+	at := r.PeakAll.Current.Snapshot
+	return fmt.Sprintf("outcome=%s valid=%v wall=%.1fs total=%.1fs limit=%s gomemlimit=%d | memory.peak=%sMiB anon@peak=%sMiB file@peak=%sMiB "+
+		"events[high=%d max=%d oom=%d oom_kill=%d] pgscan=%d pgsteal=%d gateΔ=%sMiB | heap allocΔ=%sMiB live-peak=%sMiB | scratch_peak=%sMiB (%s) %s",
+		r.Outcome, r.Valid, r.WallMS/1000, r.DriverTotalMS/1000, r.Config.MemoryLimit, r.Config.GOMEMLIMITBytes,
+		mib(int64(r.Kernel.MemoryPeak)), mib(int64(at.Anon)), mib(int64(at.File)),
+		ev["high"], ev["max"], ev["oom"], ev["oom_kill"], r.Kernel.Pgscan, r.Kernel.Pgsteal, mib(r.DeltaAll.Gate),
+		mib(r.HeapDeltaAll), mib(int64(r.Heap.PeakLiveAll)), mib(r.Scratch.PeakBytes), r.Scratch.Method, r.InvalidReason)
 }
 
 func (d *Driver) failRecord(spec CaseSpec, outcome, reason string) *Record {
@@ -201,8 +295,54 @@ func (d *Driver) failRecord(spec CaseSpec, outcome, reason string) *Record {
 	}
 }
 
+// resetRefs deletes, in every fixture repository the case uses, the refs the cases before it pushed,
+// and checks that what remains is what the fixture was built with. The per-fixture counts go into
+// the record: they are the ref advertisement the case's fetches really saw.
+func (d *Driver) resetRefs(ctx context.Context, spec CaseSpec) ([]FixtureRefs, error) {
+	var out []FixtureRefs
+	seen := map[string]bool{}
+	for _, u := range spec.Fixtures {
+		if seen[u.Fixture] {
+			continue
+		}
+		seen[u.Fixture] = true
+		m, err := d.builder.loadManifest(u.Fixture)
+		if err != nil {
+			return nil, err
+		}
+		removed, left, err := d.builder.ResetRefs(ctx, u.Fixture)
+		if err != nil {
+			return nil, fmt.Errorf("fixture %s: %w", u.Fixture, err)
+		}
+		if left != m.RefCount {
+			return nil, fmt.Errorf("fixture %s advertises %d refs after the reset but was built with %d", u.Fixture, left, m.RefCount)
+		}
+		out = append(out, FixtureRefs{Fixture: u.Fixture, Removed: removed, AtStart: left, Manifest: m.RefCount})
+	}
+	return out, nil
+}
+
+// fileSHA256 is the hex sha256 of a file.
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 func (d *Driver) append(rec *Record) error {
 	rec.Tree, rec.GitSHA, rec.Image, rec.Digest, rec.ImageID = d.Tree, d.SHA, d.Image, d.digest, d.imageID
+	rec.Config = RunConfig{
+		MemoryLimit: d.MemoryLimit, MemoryLimitBytes: d.limitBytes, MemorySwapBytes: d.limitBytes,
+		GOMEMLIMITBytes: d.gomemlimit, CPUs: d.CPUs, ContainerUser: d.containerUser(),
+	}
+	rec.Build = BuildInfo{BinarySHA256: d.binSHA, SourceDirty: d.SourceDirty, SourceNote: d.SourceNote}
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -243,7 +383,7 @@ func (d *Driver) attachFixtures(spec CaseSpec, rec *Record) {
 		}
 		s := &FixtureSummary{
 			ID: m.ID, Params: m.Params, ObjectCount: m.ObjectCount, LargestObjectBytes: m.LargestObjectBytes,
-			TipBytes: m.TipBytes, DeltaDepthMeasured: m.DeltaDepthMeasured, HostReplicaPackBytes: m.HostReplica.PackBytes,
+			TipBytes: m.TipBytes, HostReplicaDeltaDepth: m.HostReplica.MaxDeltaDepth, HostReplicaPackBytes: m.HostReplica.PackBytes,
 			RefCount: m.RefCount,
 		}
 		if p, ok := m.Packs[first.Pack]; ok {
@@ -256,12 +396,81 @@ func (d *Driver) attachFixtures(spec CaseSpec, rec *Record) {
 
 var reName = regexp.MustCompile(`[^A-Za-z0-9_.-]+`)
 
+// containerUser is the --user of every container: the host user, so the files the broker writes
+// into the bind-mounted scratch are the host user's own, readable by the host-side sampler and
+// removable by the driver without privileges. Nothing the cases do needs root or the image user.
+func (d *Driver) containerUser() string {
+	return strconv.Itoa(os.Getuid()) + ":" + strconv.Itoa(os.Getgid())
+}
+
+// caseScratchDir makes the fresh, empty host directory case n bind-mounts as its scratch (under
+// <Dir>/casetmp, one per case) and returns it with the function that removes it. Nothing outside
+// <Dir>/casetmp is ever removed.
+func (d *Driver) caseScratchDir(spec CaseSpec, seq int) (dir string, remove func(), err error) {
+	root := filepath.Join(d.Dir, "casetmp")
+	dir = filepath.Join(root, fmt.Sprintf("%s-%d", reName.ReplaceAllString(spec.ID, "_"), seq))
+	if !strings.HasPrefix(dir, root+string(os.PathSeparator)) || strings.ContainsAny(dir, ",:") {
+		return "", nil, fmt.Errorf("refusing the scratch directory %q", dir)
+	}
+	remove = func() { _ = os.RemoveAll(dir) }
+	remove() // fresh: a leftover of an earlier run of the same case and sequence number is gone
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", nil, err
+	}
+	return dir, remove, nil
+}
+
+// hostScratchSampler walks the host side of the scratch bind mount while the container runs and
+// keeps the peak allocated size (st_blocks x 512). The walk costs the measured cgroup nothing: it
+// runs in the driver, outside the container. A walk takes real time on a big tree, so a very short
+// peak between two walks can be missed: the peak is a lower bound, and MaxScanMS says how long the
+// longest walk took.
+type hostScratchSampler struct {
+	stop, done chan struct{}
+	rep        ScanReport
+}
+
+func startHostScratchSampler(dir string) *hostScratchSampler {
+	h := &hostScratchSampler{stop: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		defer close(h.done)
+		for {
+			t0 := time.Now()
+			n, _ := allocatedBytes(dir)
+			took := time.Since(t0)
+			h.rep.Samples++
+			if n > h.rep.PeakBytes {
+				h.rep.PeakBytes, h.rep.PeakAtUnixNs = n, time.Now().UnixNano()
+			}
+			h.rep.MaxScanMS = max(h.rep.MaxScanMS, took.Milliseconds())
+			select {
+			case <-h.stop:
+				return
+			case <-time.After(max(scratchEvery, 4*took)):
+			}
+		}
+	}()
+	return h
+}
+
+// Stop ends the sampler and returns what it saw.
+func (h *hostScratchSampler) Stop() ScanReport {
+	close(h.stop)
+	<-h.done
+	return h.rep
+}
+
 // runContainer runs one case in its own container and returns the observer's record.
 func (d *Driver) runContainer(ctx context.Context, spec CaseSpec, seq int, origin *Origin) (*Record, error) {
 	name := fmt.Sprintf("bme-%s-%d", reName.ReplaceAllString(spec.ID, "_"), seq)
 	if !strings.HasPrefix(name, "bme-") {
 		return nil, fmt.Errorf("refusing a container name outside the bme- namespace: %s", name)
 	}
+	scratchDir, removeScratch, err := d.caseScratchDir(spec, seq)
+	if err != nil {
+		return nil, fmt.Errorf("scratch directory: %w", err)
+	}
+	defer removeScratch()
 	// Only a container of this namespace and exact name is ever removed.
 	_ = d.docker(ctx, nil, nil, "rm", "-f", "-v", name)
 	defer func() {
@@ -272,10 +481,22 @@ func (d *Driver) runContainer(ctx context.Context, spec CaseSpec, seq int, origi
 
 	args := []string{
 		"create", "--name", name, "--network", "host",
-		"--memory", memLimit, "--memory-swap", memLimit,
-		"-e", "GOMEMLIMIT=" + gomemlimit,
+		"--memory", d.MemoryLimit, "--memory-swap", d.MemoryLimit,
+		"--user", d.containerUser(),
+		"--mount", "type=bind,source=" + scratchDir + ",target=" + scratchMountPath,
+		"-e", "GOMEMLIMIT=" + strconv.FormatInt(d.gomemlimit, 10),
 		"-e", EnvEnable + "=1", "-e", EnvRole + "=" + RoleObserver, "-e", EnvCase + "=" + spec.ID,
-		"-e", EnvOrigin + "=" + origin.URL(),
+		"-e", EnvOrigin + "=" + origin.URL(), "-e", EnvTmpBase + "=" + scratchMountPath,
+		"-e", EnvMemLimitBytes + "=" + strconv.FormatInt(d.limitBytes, 10),
+		"-e", EnvExpectMemoryMax + "=" + strconv.FormatInt(d.limitBytes, 10),
+		"-e", EnvExpectSwapMax + "=0", // --memory-swap equal to --memory leaves no swap
+		"-e", EnvExpectGoMemLimit + "=" + strconv.FormatInt(d.gomemlimit, 10),
+	}
+	if d.CPUs != "" {
+		args = append(args, "--cpus", d.CPUs, "-e", EnvExpectCPUMax+"="+d.cpuMax)
+	}
+	if d.ScratchScan {
+		args = append(args, "-e", EnvScratchScan+"=1")
 	}
 	if spec.ControlBytes > 0 {
 		args = append(args, "-e", EnvControlBytes+"="+strconv.FormatInt(spec.ControlBytes, 10))
@@ -299,9 +520,11 @@ func (d *Driver) runContainer(ctx context.Context, spec CaseSpec, seq int, origi
 
 	runCtx, cancel := context.WithTimeout(ctx, d.CaseTimeout)
 	defer cancel()
+	scratchWalk := startHostScratchSampler(scratchDir)
 	started := time.Now()
 	runErr := d.docker(runCtx, &stdout, errLog, "start", "-a", name)
 	wall := time.Since(started)
+	hostScratch := scratchWalk.Stop()
 	_ = os.WriteFile(logBase+".stdout.log", stdout.Bytes(), 0o644)
 
 	var oomKilled bool
@@ -317,15 +540,40 @@ func (d *Driver) runContainer(ctx context.Context, spec CaseSpec, seq int, origi
 	rec, perr := parseRecord(&stdout)
 	if perr != nil {
 		why := "no record from the observer: " + perr.Error()
-		if runCtx.Err() != nil {
+		timedOut := runCtx.Err() != nil
+		if timedOut {
 			why = "the case hit the " + d.CaseTimeout.String() + " container timeout; " + why
 		} else if runErr != nil {
 			why += " (docker start: " + runErr.Error() + ")"
 		}
-		rec = d.failRecord(spec, "invalid", why)
+		switch {
+		case oomKilled && !timedOut && !spec.Selftest:
+			// The kernel OOM-killed the container and took the observer with it, so no record came
+			// back. That is an OOM outcome, not an invalid case: the runtime's own verdict stands,
+			// with every cgroup figure absent. (The self-test must show oom_kill in the observer's
+			// record, so for it the loss of the observer is a failure of the self-test.)
+			rec = d.failRecord(spec, "oom_killed", "")
+			rec.Valid, rec.OOMKilled, rec.ObserverLost = true, true, true
+			rec.Note = strings.TrimSpace(rec.Note + " [the container was OOM-killed and the observer returned no record: " + why + "]")
+		case oomKilled && !timedOut:
+			rec = d.failRecord(spec, "invalid", "the self-test's OOM kill took the observer too, so no oom_kill counter was recorded: "+why)
+		default:
+			rec = d.failRecord(spec, "invalid", why)
+		}
 	}
 	rec.ContainerWallMS = float64(wall) / 1e6
 	rec.ContainerOOMKilled, rec.ContainerExit = &oomKilled, &exit
+
+	// The scratch is sampled from the host side of the bind mount: it is the peak the record
+	// reports. An observer scan (BME_SCRATCH_SCAN=1), when it ran, stays in InCgroupScan.
+	rec.Scratch.HostDir = scratchDir
+	rec.Scratch.Method = "host-bind-mount-walk"
+	rec.Scratch.PeakBytes, rec.Scratch.PeakAtUnixNs = hostScratch.PeakBytes, hostScratch.PeakAtUnixNs
+	rec.Scratch.Samples, rec.Scratch.MaxScanMS = hostScratch.Samples, hostScratch.MaxScanMS
+	if rec.Scratch.Dir == "" {
+		rec.Scratch.Dir = scratchMountPath
+		rec.Scratch.Placement = "bind mount of a fresh host directory at " + scratchMountPath + " (the observer returned no record to confirm it)"
+	}
 	return rec, nil
 }
 

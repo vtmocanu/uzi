@@ -35,10 +35,42 @@ const (
 	EnvOrigin = "BME_ORIGIN"
 	// EnvControlFD is the file descriptor number of the child's control pipe to the observer.
 	EnvControlFD = "BME_CONTROL_FD"
-	// EnvTmpBase is the directory the observer hands the child as TMPDIR and samples as the scratch.
+	// EnvTmpBase is the directory the observer hands the child as TMPDIR. The driver bind-mounts a
+	// fresh empty host directory there, so the broker scratch sits on a plain directory like the
+	// production emptyDir and not on the container's overlay.
 	EnvTmpBase = "BME_TMP_BASE"
 	// EnvControlBytes is the size of the scratch-write control, in bytes.
 	EnvControlBytes = "BME_CONTROL_BYTES"
+	// EnvScratchScan=1 makes the observer also walk the scratch directory from inside the cgroup.
+	// It is off by default: the driver samples the scratch bytes from the host side of the bind
+	// mount, which costs the measured cgroup nothing. See scratchScanner in observer.go.
+	EnvScratchScan = "BME_SCRATCH_SCAN"
+
+	// EnvMemLimitBytes is the container's memory limit in bytes; a case body may size itself by it
+	// (the OOM self-test allocates past it).
+	EnvMemLimitBytes = "BME_MEM_LIMIT_BYTES"
+	// The EnvExpect* variables are what the driver configured. The observer compares them with what
+	// the cgroup and the process environment actually show and invalidates the case on any mismatch.
+	EnvExpectMemoryMax  = "BME_EXPECT_MEMORY_MAX" // memory.max, in bytes
+	EnvExpectSwapMax    = "BME_EXPECT_SWAP_MAX"   // memory.swap.max (0: --memory-swap equals --memory)
+	EnvExpectGoMemLimit = "BME_EXPECT_GOMEMLIMIT" // GOMEMLIMIT as the process sees it
+	EnvExpectCPUMax     = "BME_EXPECT_CPU_MAX"    // cpu.max, set only when --cpus is given
+)
+
+// Bounds and constants of the judge.
+const (
+	// MaxSamplerGap is the longest pause between two cgroup samples a valid case may have: five
+	// sampling intervals. A longer gap means the sampler was starved and a short peak could have
+	// fallen between two samples, so the case is invalid. A case the kernel OOM-killed is exempt:
+	// its outcome rests on memory.events, not on the sample timeline.
+	MaxSamplerGap = 50 * time.Millisecond
+
+	// ChartScratchTotalBytes and ChartScratchRequestBytes are the scratch budgets the Helm chart
+	// derives at its default api.brokerScratch.sizeLimit of 2Gi (deploy/chart/values.yaml and
+	// deploy/chart/templates/api-deployment.yaml: UZI_BROKER_SCRATCH_BYTES = floor(sizeLimit / 2),
+	// UZI_BROKER_SCRATCH_REQUEST_BYTES = min(1 GiB, that)): total = request = 1 GiB.
+	ChartScratchTotalBytes   = 1 << 30
+	ChartScratchRequestBytes = 1 << 30
 )
 
 // Roles of the test binary.
@@ -103,8 +135,9 @@ type PackInfo struct {
 }
 
 // HostReplica is what the host-side replica of the broker's depth-1 fetch received, measured
-// with the git CLI. It is a replica, not the pack the broker received: upload-pack is the same,
-// but the receiving side differs.
+// with the git CLI (git fetch --depth=1 into a scratch repository, then git verify-pack -v). It is
+// a replica, not the pack the broker received: upload-pack is the same, but the receiving side
+// differs, so every depth figure derived from it is the replica's depth.
 type HostReplica struct {
 	PackBytes int64 `json:"pack_bytes"`
 	Objects   int   `json:"objects"`
@@ -132,12 +165,13 @@ type Manifest struct {
 	TipBytes int64 `json:"tip_bytes"`
 	// RefCount is the number of refs the origin advertises.
 	RefCount int `json:"ref_count"`
-	// DeltaDepthMeasured is HostReplica.MaxDeltaDepth, repeated at the top level for the record.
-	DeltaDepthMeasured int                 `json:"delta_depth_measured"`
-	HostReplica        HostReplica         `json:"host_replica"`
-	Packs              map[string]PackInfo `json:"packs"`
-	GitVersion         string              `json:"git_version"`
-	BuiltAt            time.Time           `json:"built_at"`
+	// HostReplica is the delta-chain depth and pack size of a replica of the broker's depth-1 fetch,
+	// measured on the host with the git CLI (HostReplica.MaxDeltaDepth is the fixture's measured
+	// depth). It is NOT measured from the pack the broker installed in the container.
+	HostReplica HostReplica         `json:"host_replica"`
+	Packs       map[string]PackInfo `json:"packs"`
+	GitVersion  string              `json:"git_version"`
+	BuiltAt     time.Time           `json:"built_at"`
 }
 
 // CallRecord is one broker call (or one whole request) as the harness saw it.
@@ -207,13 +241,21 @@ type PackUse struct {
 // HeapReport is the Go heap as the child's 1 ms sampler saw it.
 type HeapReport struct {
 	// BaselineObjects and BaselineTotal are /memory/classes/heap/objects:bytes and
-	// /memory/classes/total:bytes in the idle window.
+	// /memory/classes/total:bytes in the idle window; BaselineLive is /gc/heap/live:bytes.
 	BaselineObjects uint64 `json:"baseline_objects_bytes"`
 	BaselineTotal   uint64 `json:"baseline_total_bytes"`
+	BaselineLive    uint64 `json:"baseline_live_bytes"`
 	// Peak*All are over everything after the idle window (body loads included); Peak*Calls are
 	// over the time at least one call was active.
+	//
+	// PeakObjects* is the ALLOCATED heap (/memory/classes/heap/objects:bytes: live objects plus
+	// garbage not yet swept). PeakLive* is the LIVE heap (/gc/heap/live:bytes: what the last GC
+	// marked), which only moves at a GC cycle, so it is a lower bound of the true live peak when
+	// the cycles are far apart. Both are reported side by side.
 	PeakObjectsAll   uint64 `json:"peak_objects_all_bytes"`
 	PeakObjectsCalls uint64 `json:"peak_objects_calls_bytes"`
+	PeakLiveAll      uint64 `json:"peak_live_all_bytes"`
+	PeakLiveCalls    uint64 `json:"peak_live_calls_bytes"`
 	PeakTotalAll     uint64 `json:"peak_total_all_bytes"`
 	PeakTotalCalls   uint64 `json:"peak_total_calls_bytes"`
 	Samples          int    `json:"samples"`
@@ -277,13 +319,65 @@ type KernelFinal struct {
 	Stat    map[string]uint64 `json:"stat"`
 }
 
-// ScratchReport is the on-disk size of the scratch base directory as sampled.
+// ScratchReport is where the scratch base directory is and how large it got.
+//
+// The directory is a bind mount of a fresh, empty host directory (one per case, removed after it),
+// so the broker scratch sits on a plain filesystem like the production emptyDir and not on the
+// container's overlay. Page cache and slab for the scratch still charge the container's cgroup.
+// PeakBytes is the allocated size (st_blocks x 512) of the directory, sampled from the HOST side
+// of the bind mount, so the measured cgroup pays nothing for the sampling.
 type ScratchReport struct {
-	Dir          string `json:"dir"`
+	// Dir is the directory inside the container (the child's TMPDIR).
+	Dir string `json:"dir"`
+	// Placement says in words where Dir lives, from the observer's /proc/self/mountinfo.
+	Placement string `json:"placement"`
+	// MountPoint, MountFSType and MountSource are the mount that holds Dir inside the container; a
+	// bind mount of a host directory has MountPoint == Dir, the overlay has MountPoint "/".
+	MountPoint  string `json:"mount_point"`
+	MountFSType string `json:"mount_fstype"`
+	MountSource string `json:"mount_source"`
+	// HostDir is the host path of the bind mount ("" when the case ran without one).
+	HostDir string `json:"host_dir,omitempty"`
+	// Method says how PeakBytes was sampled: host-bind-mount-walk, in-cgroup-walk or none.
+	Method       string `json:"method"`
 	PeakBytes    int64  `json:"peak_bytes"`
 	PeakAtUnixNs int64  `json:"peak_at_unix_nano"`
 	Samples      int    `json:"samples"`
 	MaxScanMS    int64  `json:"max_scan_ms"`
+	// InCgroupScan is the observer's own walk of Dir from inside the cgroup, present only when
+	// BME_SCRATCH_SCAN=1. Its cost is the walk itself: every scan stats each entry from inside the
+	// measured cgroup, which touches dentries and inodes (kernel memory the gate metric counts) and
+	// spends the observer's CPU while the case runs. MaxScanMS is its longest single walk.
+	InCgroupScan *ScanReport `json:"in_cgroup_scan,omitempty"`
+	// Budget is the scratch budget the broker booted with.
+	Budget ScratchBudget `json:"budget"`
+}
+
+// ScanReport is one scratch walker's result.
+type ScanReport struct {
+	PeakBytes    int64 `json:"peak_bytes"`
+	PeakAtUnixNs int64 `json:"peak_at_unix_nano"`
+	Samples      int   `json:"samples"`
+	MaxScanMS    int64 `json:"max_scan_ms"`
+}
+
+// ScratchBudget is the broker scratch budget in effect for the case, and how it compares with
+// what the Helm chart derives by default.
+type ScratchBudget struct {
+	// Configured is false for a tree with no scratch (the in-memory base store).
+	Configured   bool  `json:"configured"`
+	TotalBytes   int64 `json:"total_bytes"`
+	RequestBytes int64 `json:"request_bytes"`
+	// Source says where TotalBytes and RequestBytes came from: the broker's own boot log line
+	// "pushbroker scratch ready" in the child's output.
+	Source string `json:"source"`
+	// ChartTotalBytes and ChartRequestBytes are the budgets the chart derives at its default
+	// api.brokerScratch.sizeLimit of 2Gi (total = request = 1 GiB), see ChartScratchTotalBytes.
+	ChartTotalBytes   int64 `json:"chart_default_total_bytes"`
+	ChartRequestBytes int64 `json:"chart_default_request_bytes"`
+	// DiffersFromChart is true when the unconfigured default the harness runs on is not the
+	// chart's: the candidate's unconfigured default is total 2 GiB and request 1 GiB.
+	DiffersFromChart bool `json:"differs_from_chart_default"`
 }
 
 // ChildExit is how the case child ended.
@@ -295,21 +389,71 @@ type ChildExit struct {
 	OutputTail string `json:"output_tail,omitempty"`
 }
 
-// SamplerHealth reports how well the 10 ms sampler kept its cadence.
+// SamplerHealth reports how well the 10 ms sampler kept its cadence. A case with any read error,
+// or a gap above MaxGapBoundMS (unless the kernel OOM-killed it), is invalid.
 type SamplerHealth struct {
 	Samples    int     `json:"samples"`
 	MaxGapMS   float64 `json:"max_gap_ms"`
 	IntervalMS float64 `json:"interval_ms"`
+	// MaxGapBoundMS is the longest gap a valid case may have (MaxSamplerGap).
+	MaxGapBoundMS float64 `json:"max_gap_bound_ms"`
+	ReadErrors    int     `json:"read_errors"`
+	FirstError    string  `json:"first_error,omitempty"`
+	// MaxCurrentBytes is the highest memory.current the sampler read in any phase. memory.peak is
+	// read after the sampler stops, so it can never be below this; a record where it is is invalid.
+	MaxCurrentBytes uint64 `json:"max_memory_current_bytes"`
 }
 
-// RuntimeEnv is the container environment the case ran in.
+// RuntimeEnv is the container environment the case ran in. MemoryMax, SwapMax, CPUMax and
+// GOMEMLIMIT are what the observer read inside the container; LimitsChecked says they were
+// compared with what the driver configured (and matched).
 type RuntimeEnv struct {
-	Kernel     string `json:"kernel"`
-	CgroupDir  string `json:"cgroup_dir"`
-	MemoryMax  string `json:"memory_max"`
-	SwapMax    string `json:"swap_max"`
-	GOMEMLIMIT string `json:"gomemlimit"`
-	PID        int    `json:"observer_pid"`
+	Kernel        string `json:"kernel"`
+	CgroupDir     string `json:"cgroup_dir"`
+	MemoryMax     string `json:"memory_max"`
+	SwapMax       string `json:"swap_max"`
+	CPUMax        string `json:"cpu_max"`
+	GOMEMLIMIT    string `json:"gomemlimit"`
+	PID           int    `json:"observer_pid"`
+	LimitsChecked bool   `json:"limits_checked"`
+}
+
+// RunConfig is what the driver set up for the case. Every record carries it, the invalid ones too.
+type RunConfig struct {
+	// MemoryLimit is the --memory value as given (for example 1g or 8g), and MemoryLimitBytes its
+	// value in bytes. --memory-swap is set equal to it, so the cgroup has no swap.
+	MemoryLimit      string `json:"memory_limit"`
+	MemoryLimitBytes int64  `json:"memory_limit_bytes"`
+	MemorySwapBytes  int64  `json:"memory_swap_bytes"`
+	// GOMEMLIMITBytes is floor(0.9 x MemoryLimitBytes), set as GOMEMLIMIT in the container.
+	GOMEMLIMITBytes int64 `json:"gomemlimit_bytes"`
+	// CPUs is the --cpus value, empty when the container is not CPU-limited.
+	CPUs string `json:"cpus,omitempty"`
+	// ContainerUser is the --user the container ran as: the host user, so the bind-mounted scratch
+	// is readable (for the host-side sampler) and removable by the driver.
+	ContainerUser string `json:"container_user"`
+}
+
+// BuildInfo says which binary and which source a record comes from.
+type BuildInfo struct {
+	// BinarySHA256 is the sha256 of the test binary copied into the container.
+	BinarySHA256 string `json:"binary_sha256"`
+	// SourceDirty is true when the source the binary was built from differs from GitSHA (a dirty
+	// working tree, or for the base tree the harness overlay). SourceNote says what.
+	SourceDirty bool   `json:"source_dirty"`
+	SourceNote  string `json:"source_note,omitempty"`
+}
+
+// FixtureRefs is the advertised ref count of one fixture repository when the case started, after
+// the driver deleted every ref an earlier case had pushed into it.
+type FixtureRefs struct {
+	Fixture string `json:"fixture"`
+	// Removed is how many non-fixture refs the reset deleted before this case.
+	Removed int `json:"removed"`
+	// AtStart is the ref count the origin advertises at the start of the case.
+	AtStart int `json:"at_start"`
+	// Manifest is the ref count the fixture was built with.
+	Manifest int `json:"manifest"`
 }
 
 // Record is the single JSON object a case emits. The observer fills everything it can; the
@@ -330,14 +474,30 @@ type Record struct {
 	Smoke            bool   `json:"smoke"`
 	Note             string `json:"note,omitempty"`
 
+	// Config is what the driver set up (memory limit, swap, GOMEMLIMIT, CPUs, container user) and
+	// Build says which binary and source the case ran; the driver sets both on every record.
+	Config RunConfig `json:"config"`
+	Build  BuildInfo `json:"build"`
+
 	// Outcome is ok, oom_killed, failed or invalid.
 	Outcome string `json:"outcome"`
-	// Valid is false when the case must be fixed and re-run (a missing counter, a busy refusal,
-	// a case error that is not an OOM, requests not all active at the peak).
+	// Valid is false when the case must be fixed and re-run (a missing or inconsistent counter, a
+	// sampler read error or gap over the bound, a configured limit that is not the one in effect,
+	// a busy refusal, a case error that is not an OOM, requests not all active at the peak).
 	Valid         bool   `json:"valid"`
 	InvalidReason string `json:"invalid_reason,omitempty"`
-	// OOMKilled is true when memory.events counted an oom_kill during the case.
+	// OOMKilled is true when memory.events counted an oom_kill during the case, or, when no
+	// record came back, when the container runtime reports the container was OOM-killed.
 	OOMKilled bool `json:"oom_killed"`
+	// ObserverLost is true when the container was OOM-killed and no record came back from the
+	// observer: the outcome is oom_killed, from the container runtime alone, and every cgroup
+	// figure is absent.
+	ObserverLost bool `json:"observer_lost,omitempty"`
+	// ChildOOMScoreAdj is /proc/self/oom_score_adj as the child read it back after setting 1000.
+	ChildOOMScoreAdj int `json:"child_oom_score_adj"`
+
+	// FixtureRefs is the advertised ref count of each fixture at the start of the case.
+	FixtureRefs []FixtureRefs `json:"fixture_refs,omitempty"`
 
 	Requests int `json:"requests"`
 	// AllActiveAtGatePeak is true when every request window held the gate peak (calls scope).
@@ -397,8 +557,10 @@ type FixtureSummary struct {
 	ObjectCount        int            `json:"object_count"`
 	LargestObjectBytes int64          `json:"largest_object_bytes"`
 	TipBytes           int64          `json:"tip_bytes"`
-	// DeltaDepthMeasured is from the host-side replica of the depth-1 fetch (git verify-pack -v).
-	DeltaDepthMeasured           int    `json:"delta_depth_measured"`
+	// HostReplicaDeltaDepth is the longest delta chain of the HOST-SIDE replica of the depth-1
+	// fetch (git verify-pack -v on a git CLI fetch). It is not measured from the pack the broker
+	// installed in the container.
+	HostReplicaDeltaDepth        int    `json:"host_replica_delta_depth"`
 	HostReplicaPackBytes         int64  `json:"host_replica_pack_bytes"`
 	RefCount                     int    `json:"ref_count"`
 	WorkerPack                   string `json:"worker_pack,omitempty"`
@@ -431,21 +593,27 @@ type OriginStats struct {
 
 // ctlMsg is one line the child writes on the control pipe.
 type ctlMsg struct {
-	// K is mark, callstart, callend, hb or final.
+	// K is oomadj, mark, callstart, callend, hb or final. oomadj is the child's first message: Adj
+	// is /proc/self/oom_score_adj as read back after the write of 1000, and Err says why the write
+	// or the read-back failed. It is its own message so that a child the kernel kills still told
+	// the observer whether it was the preferred victim.
 	K    string `json:"k"`
 	Name string `json:"name,omitempty"`
 	Ts   int64  `json:"ts"`
+	Adj  int    `json:"adj,omitempty"`
 	// Request is set on callstart for a whole-request window.
 	Request bool `json:"request,omitempty"`
 	// Result, Err and Busy are set on callend.
 	Result string `json:"result,omitempty"`
 	Err    string `json:"err,omitempty"`
 	Busy   bool   `json:"busy,omitempty"`
-	// HeapObjects and HeapTotal carry the idle reading on the idle_end mark and the running peaks
-	// on a heartbeat.
-	HeapObjects uint64 `json:"heap_objects,omitempty"`
-	HeapTotal   uint64 `json:"heap_total,omitempty"`
-	HeapPeak    uint64 `json:"heap_peak,omitempty"`
+	// HeapObjects, HeapTotal and HeapLive carry the idle reading on the idle_end mark; HeapPeak and
+	// HeapLivePeak carry the running peaks on a heartbeat.
+	HeapObjects  uint64 `json:"heap_objects,omitempty"`
+	HeapTotal    uint64 `json:"heap_total,omitempty"`
+	HeapLive     uint64 `json:"heap_live,omitempty"`
+	HeapPeak     uint64 `json:"heap_peak,omitempty"`
+	HeapLivePeak uint64 `json:"heap_live_peak,omitempty"`
 	// CallHeapPeak is the call's own Go heap/objects peak, set on callend.
 	CallHeapPeak uint64       `json:"call_heap_peak,omitempty"`
 	Final        *ChildReport `json:"final,omitempty"`
