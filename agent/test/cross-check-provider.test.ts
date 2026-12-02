@@ -4,18 +4,20 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { rootCertificates } from "node:tls";
 import { PassThrough, Writable } from "node:stream";
-import { CodexCrossCheck, type CrossCheckModelDeps } from "../src/codex/cross-check.js";
+import { CodexCrossCheck, CrossCheckMalformedError, validateCodeFindings, validateVerdict, type CrossCheckModelDeps } from "../src/codex/cross-check.js";
 import { codexCustomProviderName } from "../src/codex/config.js";
 import { captureExtraCa } from "../src/codex/extra-ca.js";
 import { CrossCheckCheckerUnavailableError } from "../src/codex/model-rejection.js";
 import { CrossCheckRunner } from "../src/cross-check-runner.js";
+import type { ClaudeCrossCheck } from "../src/claude-cross-check.js";
+import { crossCheckDiagnostic } from "../src/cross-check-diagnostic.js";
 import { createLogger, type Logger } from "../src/log.js";
 import { providerKeyForms } from "../src/redact.js";
 import { RequestError, type WorkerClient } from "../src/client.js";
 import type { GitCache } from "../src/git.js";
 import type { ClaimResponse } from "../src/protocol.js";
 import type { CodexEffectLaunchSpec, CodexLaunchSpec, CodexRootHandle } from "../src/codex/launcher.js";
-import { nullLogger } from "./helpers.js";
+import { nullLogger, recordingLogger } from "./helpers.js";
 
 // Issue #4574 M2: a provider-bound Codex cross-check (plan and code) on the frozen binding. The gateway
 // key is assembled at runtime (no provider-token-shaped literal in source); it is made of characters
@@ -276,9 +278,18 @@ async function harness(opts: {
   } as unknown as GitCache;
   return { root, posted, verdicts, client, git, cleanup: () => fs.rm(root, { recursive: true, force: true }) };
 }
-const runnerOf = (h: Harness extends Promise<infer T> ? T : never, log: Logger, model: Pick<CodexCrossCheck, "run">) =>
+type Rig = Harness extends Promise<infer T> ? T : never;
+const runnerOf = (h: Rig, log: Logger, model: Pick<CodexCrossCheck, "run">) =>
   new CrossCheckRunner(h.client, h.git, log, { homeRoot: h.root, pollMs: 1, batchMs: 5, modelTimeoutMs: 2000, model,
     claudeModel: { run: async () => { assert.fail("wrong family"); } } });
+/** The same runner with the Claude checker injected instead (a Claude-engine provider binding, PRD #4322). */
+const claudeRunnerOf = (h: Rig, log: Logger, claudeModel: Pick<ClaudeCrossCheck, "run">) =>
+  new CrossCheckRunner(h.client, h.git, log, { homeRoot: h.root, pollMs: 1, batchMs: 5, modelTimeoutMs: 2000, claudeModel,
+    model: { run: async () => { assert.fail("wrong family"); } } });
+const claudeBinding = (over: Record<string, unknown> = {}) => ({ provider_id: "c-1", revision: 1, engine: "claude", protocol: "anthropic_messages",
+  base_url: "https://gw.example.test/anthropic", auth_style: "bearer", credential: KEY,
+  model_map: { opus: { model: "corp-opus" }, sonnet: { model: "corp-sonnet" }, haiku: { model: "corp-haiku" } }, ...over });
+const claudeProviderClaim = (stage: "plan" | "code" = "plan"): ClaimResponse => claimOf(stage, { provider: claudeBinding() }, "sonnet");
 
 function strings(value: unknown, out: string[] = []): string[] {
   if (typeof value === "string") out.push(value);
@@ -303,7 +314,7 @@ describe("CrossCheckRunner on a provider-bound Codex claim", () => {
     ? JSON.stringify({ findings: [{ id: "F_1", severity: "major", path: "anchor.ts", line: 1, title: `raw ${KEY}`,
       detail: `json ${FORMS[1]} pct ${FORMS.at(-1)}` }] })
     : JSON.stringify({ verdict: "approve", summary: `raw ${KEY}`, items: [
-      { file: "a.ts", severity: "info", summary: `json ${FORMS[1]}`, rationale: `pct ${FORMS.at(-1)} slash ${FORMS[2]}` }] });
+      { file: "a.ts", severity: "info", summary: `json ${FORMS[1]}`, rationale: `pct ${FORMS.at(-1)}` }] });
 
   for (const stage of ["plan", "code"] as const) {
     it(`${stage}: a verdict whose parsed fields echo the key is delivered with every key form masked`, async () => {
@@ -353,21 +364,44 @@ describe("CrossCheckRunner on a provider-bound Codex claim", () => {
     } finally { await h.cleanup(); }
   });
 
-  it("a Claude-engine provider binding still refuses the lane: reported checker_unavailable, never run", async () => {
-    const h = await harness();
-    let ran = false;
-    const claude = { provider_id: "c-1", revision: 1, engine: "claude", protocol: "anthropic_messages",
-      base_url: "https://gw.example.test/anthropic", auth_style: "bearer", credential: KEY, model_map: { haiku: { model: "corp-haiku" } } };
-    try {
-      await runnerOf(h, nullLogger(), { run: async () => { ran = true; return planText; } })
-        .execute(claimOf("plan", { anthropic_oauth_token: "", provider: claude }, "sonnet"));
-      assert.equal(ran, false);
-      // The refusal precedes the telemetry batcher and the activity recorder: nothing was streamed.
-      assert.deepEqual(h.posted, [], "refused before any checker telemetry started");
-      assert.equal(h.verdicts.length, 1);
-      assert.deepEqual(h.verdicts[0], { verdict: "failed", reason_class: "checker_unavailable",
-        summary: "The cross-check did not complete.", items: [] });
-    } finally { await h.cleanup(); }
+  it("a Claude-engine provider binding runs on the Claude checker, and nothing else does: the check is delivered", async () => {
+    for (const stage of ["plan", "code"] as const) {
+      const h = await harness();
+      const seen: { token?: unknown; provider?: unknown; loggerPassed?: boolean } = {};
+      try {
+        await claudeRunnerOf(h, nullLogger(), { run: async (c, _co, _h, _s, _postUsage, confirm, _activity, log) => {
+          confirm?.();
+          seen.token = c.secrets.anthropic_oauth_token;
+          seen.provider = c.secrets.provider;
+          seen.loggerPassed = log !== undefined;
+          return stage === "code" ? codeText : planText;
+        } }).execute(claudeProviderClaim(stage));
+        assert.equal(seen.token, undefined, "no OAuth token beside the binding");
+        assert.ok(seen.provider, "the checker was handed the binding");
+        assert.equal(seen.loggerPassed, true, "a provider-bound claim hands the checker its own (guarded) logger");
+        assert.equal(h.verdicts.length, 1);
+        assert.deepEqual(h.verdicts[0], stage === "code" ? { outcome: "completed", findings: [] }
+          : { verdict: "approve", reason_class: "approve", summary: "Anchors checked", items: [] });
+      } finally { await h.cleanup(); }
+    }
+  });
+
+  it("a binding next to an OAuth token, or a Codex block next to a Claude binding, is an invalid claim: reported failed, never run", async () => {
+    const withToken = claimOf("plan", { anthropic_oauth_token: "oauth-fixture-0002", provider: claudeBinding() }, "sonnet");
+    const withCodex = claimOf("plan", { provider: claudeBinding(), codex: { auth_mode: "api_key", access_token: "vendor-claim-token-1234", capability: "vendor-capability-1234" } }, "sonnet");
+    const codexWithToken = claimOf("plan", { anthropic_oauth_token: "oauth-fixture-0002", provider: binding() }, ASTRA);
+    for (const [name, claim] of [["a token", withToken], ["a Codex block", withCodex], ["a Codex binding and a token", codexWithToken]] as const) {
+      const h = await harness();
+      let ran = 0;
+      try {
+        await new CrossCheckRunner(h.client, h.git, nullLogger(), { homeRoot: h.root, pollMs: 1, batchMs: 5, modelTimeoutMs: 2000,
+          model: { run: async () => { ran++; return planText; } }, claudeModel: { run: async () => { ran++; return planText; } } }).execute(claim);
+        assert.equal(ran, 0, name + ": no checker ran");
+        assert.equal(h.verdicts.length, 1);
+        assert.deepEqual(h.verdicts[0], { verdict: "failed", reason_class: "checker_unavailable",
+          summary: "The cross-check did not complete.", items: [] }, name);
+      } finally { await h.cleanup(); }
+    }
   });
 
   it("an unmapped explicit pin through the real checker is reported checker_unavailable, not model_error", async () => {
@@ -382,6 +416,35 @@ describe("CrossCheckRunner on a provider-bound Codex claim", () => {
       assert.deepEqual(h.verdicts[0], { verdict: "failed", reason_class: "checker_unavailable",
         summary: "The cross-check did not complete.", items: [] });
     } finally { await h.cleanup(); }
+  });
+
+  it("a key the key-shape rule refuses is checker_unavailable through the real Codex checker, and nothing is launched: no login RPC, no gateway request", async () => {
+    const claim = claimOf("plan", { provider: binding(MAP, { credential: 'gw-fixture-key"9f3a1c7e' }) }, ASTRA);
+    const h = await harness();
+    const r = rig(claim);
+    try {
+      await runnerOf(h, nullLogger(), r.checker).execute(claim);
+      assert.equal(r.specs.length, 0, "nothing launched");
+      assert.equal(r.requests.length, 0, "no RPC reached a provider root");
+      assert.deepEqual(h.verdicts, [{ verdict: "failed", reason_class: "checker_unavailable", summary: "The cross-check did not complete.", items: [] }]);
+    } finally { await h.cleanup(); }
+  });
+
+  it("a key the key-shape rule refuses is checker_unavailable through the real Claude checker, and no query is made", async () => {
+    for (const stage of ["plan", "code"] as const) {
+      const h = await harness();
+      let queries = 0;
+      const claim = claimOf(stage, { provider: claudeBinding({ credential: "1234567890123456" }) }, "sonnet");
+      try {
+        await new CrossCheckRunner(h.client, h.git, nullLogger(), { homeRoot: h.root, pollMs: 1, batchMs: 5, modelTimeoutMs: 2000,
+          claudeQueryFn: (() => { queries++; return (async function* () {})(); }) as never,
+          model: { run: async () => { assert.fail("wrong family"); } } }).execute(claim);
+        assert.equal(queries, 0, stage + ": no SDK query was made");
+        assert.deepEqual(h.verdicts, [stage === "plan"
+          ? { verdict: "failed", reason_class: "checker_unavailable", summary: "The cross-check did not complete.", items: [] }
+          : { outcome: "failed", reason_class: "checker_unavailable", findings: [] }]);
+      } finally { await h.cleanup(); }
+    }
   });
 
   // The two canaries use the REAL logger: a stub logger's addSecret is a no-op, so only the real
@@ -427,4 +490,328 @@ it("a RequestError 409 stale-claim on the initial report returns silently (the c
     await runnerOf(h, nullLogger(), { run: async () => planText }).execute(providerClaim("plan"));
     assert.equal(h.verdicts.length, 0);
   } finally { await h.cleanup(); }
+});
+
+// ── PRD #4322 M2b: the pre-parse verdict guard on the provider-bound Codex lane ─────────────────────
+// Each pin runs for BOTH stages. The order the guard fixes is observable: a duplicate member in the
+// ORIGINAL text is `malformed` (invalid_json), a key spelled with \u escapes in a unique name or value is
+// the guard's own model_error code, and neither verdict validator ran before either: a verdict shape that
+// is malformed for the validators still yields the guard's answer, and a duplicate the last-wins parse
+// would swallow is still refused.
+describe("provider-bound Codex checker: the pre-parse verdict guard", () => {
+  type Stage = "plan" | "code";
+  const esc = [...KEY].map(c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")).join("");
+  const PCT = FORMS.find(f => f.includes("%2F"))!;
+  const SLASH = FORMS.find(f => f.includes("\\/"))!;
+  /** A verdict with one nested object: `value` is a string member of it, `extraMembers` more members of it. */
+  const textOf = (stage: Stage, o: { value?: string; extraMembers?: string; malformed?: boolean }): string => {
+    const value = o.value ?? "ok";
+    const more = o.extraMembers ?? "";
+    return stage === "plan"
+      ? `{"verdict":"${o.malformed ? "maybe" : "approve"}","summary":"s","items":[{"file":"a.ts","severity":"info","summary":"${value}","rationale":"r"${more}}]}`
+      : `{"findings":[{"id":"F1","severity":"${o.malformed ? "bad" : "minor"}","path":"a.ts","line":1,"title":"${value}","detail":"d"${more}}]}`;
+  };
+  const nestedOf = (stage: Stage, text: string): Record<string, unknown> => {
+    const parsed = JSON.parse(text) as { items?: Array<Record<string, unknown>>; findings?: Array<Record<string, unknown>> };
+    return (stage === "plan" ? parsed.items : parsed.findings)![0]!;
+  };
+  const validate = (stage: Stage, text: string): void => { if (stage === "plan") validateVerdict(text); else validateCodeFindings(text); };
+  /** Raw-text redaction cannot see the key, a JSON decode can: the whole point of the escaped spelling. */
+  const hiddenFromRawRedaction = (text: string): void => {
+    assert.deepEqual(FORMS.filter(f => text.includes(f)), [], "control: the raw text carries no key form");
+    assert.ok(leaks(JSON.parse(text)).length > 0, "control: a JSON decode of the text yields the key");
+  };
+
+  async function drive(stage: Stage, text: string, claim: ClaimResponse = providerClaim(stage)): Promise<{ text?: string; error?: unknown; usage: Record<string, unknown>[] }> {
+    const r = rig(claim, { notes: (emit) => r.terminal(emit, text) });
+    try { return { text: await r.run(), usage: r.usage }; } catch (error) { return { error, usage: r.usage }; }
+  }
+  type Outcome = Awaited<ReturnType<typeof drive>>;
+  const malformed = (o: Outcome, subreason: string): CrossCheckMalformedError => {
+    assert.equal(o.text, undefined, "no verdict text is returned");
+    assert.ok(o.error instanceof CrossCheckMalformedError, "a CrossCheckMalformedError, got " + String(o.error));
+    assert.equal(o.error.subreason, subreason);
+    assert.deepEqual(leaks([o.error.message]), []);
+    return o.error;
+  };
+  const modelError = (o: Outcome, stage: Stage, code: string): void => {
+    assert.equal(o.text, undefined, "no verdict text is returned");
+    assert.ok(o.error instanceof Error && !(o.error instanceof CrossCheckMalformedError), "a worker execution error, not a malformed verdict: " + String(o.error));
+    const diagnostic = crossCheckDiagnostic(o.error, stage, "codex");
+    assert.equal(diagnostic.code, code);
+    assert.equal(diagnostic.reason_class, "model_error");
+    assert.deepEqual(leaks([o.error.message, diagnostic.text]), []);
+    assert.equal(o.usage.at(-1)?.is_error, true, "the check is reported as failed");
+  };
+
+  for (const stage of ["plan", "code"] as const) {
+    describe(stage, () => {
+      it("(a) a literal key in a value, in every form, is returned masked: the check succeeds on the masked text", async () => {
+        const text = textOf(stage, { value: `raw ${KEY} json ${SLASH} pct ${PCT}` });
+        assert.ok(leaks([text]).length > 0, "control: the verdict carries the key");
+        validate(stage, text);
+        const o = await drive(stage, text);
+        assert.equal(o.error, undefined, String(o.error));
+        assert.ok(typeof o.text === "string");
+        assert.deepEqual(leaks([o.text]), [], "the returned text carries no key form");
+        validate(stage, o.text);
+        assert.equal(nestedOf(stage, o.text)[stage === "plan" ? "summary" : "title"], `raw ${MASK} json ${MASK} pct ${MASK}`);
+      });
+
+      it("(b) an earlier duplicate VALUE carrying the key in \\u escapes is malformed invalid_json", async () => {
+        const text = stage === "plan"
+          ? `{"verdict":"approve","summary":"${esc}","summary":"clean","items":[]}`
+          : `{"findings":[{"id":"F1","severity":"minor","path":"a.ts","line":1,"title":"${esc}","title":"clean","detail":"d"}]}`;
+        assert.deepEqual(FORMS.filter(f => text.includes(f)), [], "control: the raw text carries no key form");
+        validate(stage, text); // the last value wins, so a validator-first order accepts this text
+        const error = malformed(await drive(stage, text), "invalid_json");
+        if (stage === "plan") {
+          assert.deepEqual(error.finalTextShape, { final_text_bytes: Buffer.byteLength(text), final_text_empty: false, final_text_starts_with_code_fence: false });
+        } else assert.equal(error.finalTextShape, undefined, "a code verdict carries no final-text shape");
+      });
+
+      for (const [label, members] of [
+        ["literal then \\u-escaped", `,"${KEY}":1,"${esc}":2`],
+        ["\\u-escaped then literal", `,"${esc}":1,"${KEY}":2`],
+        ["\\u-escaped twice", `,"${esc}":1,"${esc}":2`],
+      ] as const) {
+        it(`(c) a nested duplicate NAME, ${label}, is malformed invalid_json`, async () => {
+          const text = textOf(stage, { extraMembers: members });
+          assert.ok(leaks(JSON.parse(text)).length > 0, "control: the decoded name is the key");
+          malformed(await drive(stage, text), "invalid_json");
+        });
+      }
+
+      it("(d) names that collide only after masking are malformed invalid_json", async () => {
+        const text = textOf(stage, { extraMembers: `,"n${KEY}":1,"n${PCT}":2` });
+        assert.deepEqual(Object.keys(nestedOf(stage, text)).filter(k => k.startsWith("n")).length, 2, "control: the original has two distinct names");
+        malformed(await drive(stage, text), "invalid_json");
+      });
+
+      for (const shape of ["well-formed", "malformed"] as const) {
+        it(`(f) a UNIQUE \\u-escaped key in a string VALUE (${shape} shape) is the guard's fixed model_error, and no validator ran`, async () => {
+          const text = textOf(stage, { value: esc, malformed: shape === "malformed" });
+          hiddenFromRawRedaction(text);
+          if (shape === "malformed") assert.throws(() => validate(stage, text), CrossCheckMalformedError, "control: a validator-first order would call this malformed");
+          else validate(stage, text);
+          modelError(await drive(stage, text), stage, "provider_key_residual");
+        });
+
+        it(`(g) a UNIQUE \\u-escaped key in a MEMBER NAME (${shape} shape) is the guard's fixed model_error, and no validator ran`, async () => {
+          const text = textOf(stage, { extraMembers: `,"${esc}":1`, malformed: shape === "malformed" });
+          hiddenFromRawRedaction(text);
+          // The extra member alone makes the shape invalid for either validator: validator-first would say `malformed`.
+          assert.throws(() => validate(stage, text), CrossCheckMalformedError, "control: a validator-first order would call this malformed");
+          modelError(await drive(stage, text), stage, "provider_key_residual");
+        });
+      }
+
+      it("(h) the validators parse the GUARDED text: a field over its cap only before the mask is accepted, and it is returned masked", async () => {
+        // The mask is shorter than the key, so a field sized to its cap with the mask is over the cap with the key.
+        // A validator that parsed the original text would refuse it (verdict_schema / code_findings).
+        let raw: string;
+        let masked: string;
+        if (stage === "plan") {
+          const pad = "a".repeat(4096 - MASK.length);
+          raw = `{"verdict":"approve","summary":${JSON.stringify(pad + KEY)},"items":[]}`;
+          masked = `{"verdict":"approve","summary":${JSON.stringify(pad + MASK)},"items":[]}`;
+          assert.equal(Buffer.byteLength((JSON.parse(masked) as { summary: string }).summary), 4096, "control: the masked summary is exactly at the 4096-byte cap");
+          assert.ok(Buffer.byteLength((JSON.parse(raw) as { summary: string }).summary) > 4096, "control: the raw summary is over it");
+        } else {
+          const finding = (detail: string): Record<string, unknown> => ({ id: "F1", severity: "minor", path: "a.ts", line: 1, title: "t", detail });
+          const pad = "a".repeat(2048 - Buffer.byteLength(JSON.stringify(finding(MASK))));
+          raw = `{"findings":[${JSON.stringify(finding(pad + KEY))}]}`;
+          masked = `{"findings":[${JSON.stringify(finding(pad + MASK))}]}`;
+          assert.equal(Buffer.byteLength(JSON.stringify(finding(pad + MASK))), 2048, "control: the masked finding is exactly at the 2048-byte cap");
+          assert.ok(Buffer.byteLength(JSON.stringify(finding(pad + KEY))) > 2048, "control: the raw finding is over it");
+        }
+        validate(stage, masked);
+        assert.throws(() => validate(stage, raw), CrossCheckMalformedError, "control: a validator on the original text refuses it");
+        assert.ok(leaks([raw]).length > 0, "control: the original text carries the key");
+        const o = await drive(stage, raw);
+        assert.equal(o.error, undefined, String(o.error));
+        assert.equal(o.text, masked);
+      });
+
+      it("a verdict nested past the verdict bound is malformed result_cap, from the original text", async () => {
+        const deep = "[".repeat(17) + "]".repeat(17);
+        const text = stage === "plan"
+          ? `{"verdict":"approve","summary":"s","items":[],"z":${deep}}`
+          : `{"findings":[],"coverage":${deep}}`;
+        malformed(await drive(stage, text), "result_cap");
+      });
+    });
+  }
+
+  it("a redaction that exceeds its work budget is the guard's fixed withheld model_error, not a delivered text", async () => {
+    const long = "a".repeat(4096);
+    const text = `{"findings":[],"coverage":"${"a".repeat(250_000)}"}`;
+    validateCodeFindings(text); // the vendor path accepts this text
+    modelError(await drive("code", text, claimOf("code", { provider: binding(MAP, { credential: long }) })), "code", "provider_redaction_withheld");
+  });
+
+  // The runner screens a provider-bound verdict text with the same guard before ANY validator or JSON.parse, whatever the engine did:
+  // each pin below injects a model that returns the text raw, as a checker without its own guard (or one the guard missed) would.
+  describe("through the runner: its own pre-parse guard, on both engines", () => {
+    type Engine = "codex" | "claude";
+    const ENGINES: readonly Engine[] = ["codex", "claude"];
+    interface Driven { verdicts: any[]; lines: Array<Record<string, unknown>>; ran: number }
+    async function viaRunner(engine: Engine, stage: Stage, text: string): Promise<Driven> {
+      const h = await harness();
+      const { logger, lines } = recordingLogger();
+      let ran = 0;
+      const model = { run: async (_c: unknown, _co: unknown, _h: unknown, _s: unknown, _u: unknown, confirm?: () => void) => { ran++; confirm?.(); return text; } };
+      try {
+        await (engine === "codex" ? runnerOf(h, logger, model as never) : claudeRunnerOf(h, logger, model as never))
+          .execute(engine === "codex" ? providerClaim(stage) : claudeProviderClaim(stage));
+        return { verdicts: [...h.verdicts], lines: lines as Array<Record<string, unknown>>, ran };
+      } finally { await h.cleanup(); }
+    }
+    const failedBody = (stage: Stage, reason: string): unknown => stage === "plan"
+      ? { verdict: "failed", reason_class: reason, summary: "The cross-check did not complete.", items: [] }
+      : { outcome: "failed", reason_class: reason, findings: [] };
+    const logged = (d: Driven, msg: string): Array<Record<string, unknown>> => d.lines.filter((l) => l["msg"] === msg);
+    const nestedBody = (stage: Stage, verdict: any): Record<string, unknown> => (stage === "plan" ? verdict.items : verdict.findings)[0];
+    const malformedRunner = (d: Driven, stage: Stage): void => {
+      assert.equal(d.ran, 1, "the model ran");
+      assert.deepEqual(d.verdicts, [failedBody(stage, "malformed")], "exactly one verdict, the failed one");
+      const warned = logged(d, "cross-check verdict malformed");
+      assert.equal(warned.length, 1);
+      assert.equal(warned[0]!["subreason"], "invalid_json");
+    };
+    const residualRunner = (d: Driven, stage: Stage): void => {
+      assert.equal(d.ran, 1, "the model ran");
+      assert.deepEqual(d.verdicts, [failedBody(stage, "model_error")], "exactly one verdict, the failed one: no success was sent");
+      const incomplete = logged(d, "cross-check execution incomplete");
+      assert.equal(incomplete.length, 1);
+      assert.equal(incomplete[0]!["code"], "provider_key_residual");
+      assert.equal(incomplete[0]!["reason_class"], "model_error");
+      assert.deepEqual(leaks([d.verdicts, d.lines]), [], "no verdict or log record carries a key form");
+    };
+
+    for (const engine of ENGINES) for (const stage of ["plan", "code"] as const) {
+      describe(`${engine} ${stage}`, () => {
+        it("(a) a literal key in every form is delivered masked", async () => {
+          const text = textOf(stage, { value: `raw ${KEY} json ${SLASH} pct ${PCT}` });
+          assert.ok(leaks([text]).length > 0, "control: the verdict carries the key");
+          const d = await viaRunner(engine, stage, text);
+          assert.equal(d.verdicts.length, 1);
+          assert.equal(stage === "plan" ? d.verdicts[0].verdict : d.verdicts[0].outcome, stage === "plan" ? "approve" : "completed");
+          assert.deepEqual(leaks([d.verdicts, d.lines]), []);
+          assert.equal(nestedBody(stage, d.verdicts[0])[stage === "plan" ? "summary" : "title"], `raw ${MASK} json ${MASK} pct ${MASK}`);
+        });
+
+        it("(b) an earlier duplicate VALUE carrying the key in \\u escapes is malformed", async () => {
+          const text = stage === "plan"
+            ? `{"verdict":"approve","summary":"${esc}","summary":"clean","items":[]}`
+            : `{"findings":[{"id":"F1","severity":"minor","path":"a.ts","line":1,"title":"${esc}","title":"clean","detail":"d"}]}`;
+          validate(stage, text); // the last value wins: a validator-first order accepts this text
+          malformedRunner(await viaRunner(engine, stage, text), stage);
+        });
+
+        for (const [label, members] of [["literal then \\u-escaped", `,"${KEY}":1,"${esc}":2`], ["\\u-escaped twice", `,"${esc}":1,"${esc}":2`]] as const) {
+          it(`(c) a nested duplicate NAME, ${label}, is malformed`, async () => {
+            malformedRunner(await viaRunner(engine, stage, textOf(stage, { extraMembers: members })), stage);
+          });
+        }
+
+        it("(d) names that collide only after masking are malformed", async () => {
+          malformedRunner(await viaRunner(engine, stage, textOf(stage, { extraMembers: `,"n${KEY}":1,"n${PCT}":2` })), stage);
+        });
+
+        for (const shape of ["well-formed", "malformed"] as const) {
+          it(`(f) a UNIQUE \\u-escaped key in a string VALUE (${shape} shape) is the fixed model error provider_key_residual`, async () => {
+            const text = textOf(stage, { value: esc, malformed: shape === "malformed" });
+            hiddenFromRawRedaction(text);
+            residualRunner(await viaRunner(engine, stage, text), stage);
+          });
+          it(`(g) a UNIQUE \\u-escaped key in a MEMBER NAME (${shape} shape) is the fixed model error provider_key_residual`, async () => {
+            const text = textOf(stage, { extraMembers: `,"${esc}":1`, malformed: shape === "malformed" });
+            hiddenFromRawRedaction(text);
+            residualRunner(await viaRunner(engine, stage, text), stage);
+          });
+        }
+      });
+    }
+
+    it("a vendor claim is not screened by the runner: the same \\u-escaped value is delivered", async () => {
+      const h = await harness();
+      try {
+        await runnerOf(h, nullLogger(), { run: async (_c, _co, _h, _s, _u, confirm) => { confirm?.(); return textOf("plan", { value: esc }); } })
+          .execute(vendorClaim());
+        assert.equal(h.verdicts.length, 1);
+        const submitted = h.verdicts[0] as { verdict: string; items: { summary: string }[] };
+        assert.equal(submitted.verdict, "approve");
+        assert.equal(submitted.items[0]?.summary, KEY);
+      } finally { await h.cleanup(); }
+    });
+  });
+
+  describe("a provider-bound GRADE is not guarded: eval grading keeps its own validator", () => {
+    const CRITERIA = ["solves_issue", "acceptance_criteria", "correctness", "tests", "scope_discipline", "maintainability"];
+    /** A well-formed grade body; `evidence` is the first criterion's evidence, `extraVerdict` an extra top-level member text. */
+    const gradeText = (o: { evidence?: string; extraVerdict?: string } = {}): string => {
+      const criteria = CRITERIA.map((name, i) => `"${name}":{"score":null,"evidence":"${i === 0 ? o.evidence ?? "No evidence in the diff" : "No evidence in the diff"}"}`).join(",");
+      return `{"rubric_version":1,"criteria":{${criteria}},"verdict":"pass"${o.extraVerdict ?? ""},"findings":[]}`;
+    };
+    const gradeClaim = (): ClaimResponse => ({
+      ...providerClaim("plan", MAP, "default"), kind: "eval_grade", cross_check: undefined,
+      eval_grade: { mode: "single", harness: "codex", wall_deadline_at: new Date(Date.now() + 10_000).toISOString() },
+    }) as unknown as ClaimResponse;
+    async function grade(text: string): Promise<{ text?: string; error?: unknown }> {
+      const claim = gradeClaim();
+      const r = rig(claim, { notes: (emit) => r.terminal(emit, text) });
+      try {
+        return { text: await r.checker.runGrade(claim as never, "Frozen proposal", "/checkout", "/owned", new AbortController().signal, async () => {}, () => {}) };
+      } catch (error) { return { error }; }
+    }
+
+    it("a duplicate member the provider guard would refuse (invalid_json) is accepted by the grade validator and returned once", async () => {
+      const text = gradeText({ extraVerdict: `,"verdict":"fail"` });
+      assert.equal((text.match(/"verdict"/g) ?? []).length, 2, "control: the text repeats a member");
+      const o = await grade(text);
+      assert.equal(o.error, undefined, String(o.error));
+      const returned = JSON.parse(o.text!) as { verdict: string };
+      assert.equal(returned.verdict, "fail", "the validated grade is the parsed one, last member winning");
+      assert.equal((o.text!.match(/"verdict"/g) ?? []).length, 1, "the returned grade carries each member once");
+    });
+
+    it("a key in the grade text is refused by the grade's own rule, never masked and returned", async () => {
+      const o = await grade(gradeText({ evidence: `see ${KEY}` }));
+      assert.equal(o.text, undefined, "no grade text, masked or not, is returned");
+      assert.ok(o.error instanceof Error && o.error.message === "malformed eval grade result", String(o.error));
+    });
+  });
+
+  describe("a vendor (non-provider) checker is unchanged", () => {
+    const vendorDrive = async (stage: Stage, text: string): Promise<{ text?: string; error?: unknown }> => {
+      const claim = stage === "code"
+        ? claimOf("code", { codex: { auth_mode: "api_key", access_token: "vendor-claim-token-1234", capability: "vendor-capability-1234" } }, ASTRA)
+        : vendorClaim();
+      const r = rig(claim, { notes: (emit) => r.terminal(emit, text) });
+      try { return { text: await r.run() }; } catch (error) { return { error }; }
+    };
+    for (const stage of ["plan", "code"] as const) {
+      it(`${stage}: a \\u-escaped key-looking string is NOT refused when no provider is bound, and the text is returned verbatim`, async () => {
+        const text = textOf(stage, { value: esc });
+        const o = await vendorDrive(stage, text);
+        assert.equal(o.error, undefined, String(o.error));
+        assert.equal(o.text, text);
+      });
+      it(`${stage}: a duplicate member and a literal key-looking string are not refused or masked either`, async () => {
+        const text = stage === "plan"
+          ? `{"verdict":"approve","summary":"a","summary":"${KEY}","items":[]}`
+          : `{"findings":[{"id":"F1","severity":"minor","path":"a.ts","line":1,"title":"${KEY}","title":"t","detail":"d"}]}`;
+        const o = await vendorDrive(stage, text);
+        assert.equal(o.error, undefined, String(o.error));
+        assert.equal(o.text, text);
+      });
+    }
+    it("code: a coverage value nested past the provider's verdict bound is accepted, the validator's own rule", async () => {
+      const text = `{"findings":[],"coverage":${"[".repeat(17) + "]".repeat(17)}}`;
+      const o = await vendorDrive("code", text);
+      assert.equal(o.error, undefined, String(o.error));
+      assert.equal(o.text, text);
+    });
+  });
 });

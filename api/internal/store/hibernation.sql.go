@@ -763,6 +763,7 @@ WHERE r.status <> 'queued' OR w.hibernation_state IN ('hibernated', 'preparing')
    OR (r.model_provider_key_mode IS NOT NULL AND NOT CASE r.harness
        WHEN 'claude' THEN 'claude_provider_v1' = ANY(w.protocol_capabilities)
                         AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities))
+                        AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities))
                         AND (r.kind <> 'job' OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities))
        WHEN 'codex' THEN 'codex_provider_v1' = ANY(w.protocol_capabilities)
                         AND 'codex_harness_v1' = ANY(w.protocol_capabilities)

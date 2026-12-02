@@ -6,7 +6,9 @@ import type { Outbox } from "./outbox.js";
 import type { OutgoingMessage, StateAck, PlanCrossCheckReconciliation } from "./protocol.js";
 import type { PayloadRedactor, TextRedactor } from "./redact.js";
 import { clampUtf8Bytes } from "./decisions-memo.js";
-import { emptyCounts, countsTotal, sanitizePayload, sanitizeText } from "./sanitize.js";
+import { emptyCounts, countsTotal, sanitizePayload, sanitizeText, type SanitizeCounts } from "./sanitize.js";
+import { boundedWalk, PAYLOAD_WALK_LIMITS } from "./bounded-json.js";
+import { makeProviderSerializationCheck } from "./provider-verdict-guard.js";
 import { oldCumulativeFromModelUsage } from "./old-cumulative.js";
 import { UsageRecorder } from "./usage-recorder.js";
 import { errMessage, sleep } from "./util.js";
@@ -257,6 +259,23 @@ export interface MessageBatcherOptions {
    * buffer is unbounded as today).
    */
   spillBufferBytes?: number;
+  /**
+   * PRD #4322 D33: the forms of the provider key a provider-bound check holds (providerKeyForms(credential)). Set, emit()
+   * is a final sink for that key: it bounds the message, builds its final envelope (sanitized, redacted, clamped,
+   * stamped) once, and refuses the message when makeProviderSerializationCheck finds a form of the key in it: in one decoded
+   * string or member name (the kind/agent/agent_instance/agent_label strings included), in the envelope's JSON.stringify, or in
+   * that text with Go's HTML escapes written out. It reads one envelope, one string token at a time, under a placeholder seq; a key
+   * that could be spelled across tokens (two batched messages, the api's field order, a real seq) is refused before the
+   * check runs, by the caller (providerKeyShapeRefusal): this batcher does not apply that rule. The check runs AFTER the production
+   * redaction on purpose: that redaction masks the forge PAT and other secrets without rescanning, so a value
+   * `<other secret><suffix>` becomes `***REDACTED***<suffix>`, which can itself spell a key. A refused message consumes no seq and
+   * reaches no debug record, hold, buffer, outbox or transport; one warning that carries no part of the message names the refusal.
+   * Absent, emit() is unchanged.
+   */
+  providerKeyForms?: readonly string[];
+  /** Called once for every message the provider guard refused, whether it was over the walk bound or carried a key form
+   *  (the per-claim counter the runner fails the check on). Only meaningful with {@link providerKeyForms}. */
+  onProviderRefusal?: () => void;
 }
 
 /**
@@ -362,6 +381,22 @@ export const OPTIONAL_MAX_BYTES = 4 * 1024;
 /** Widest signed-32-bit seq, used as the placeholder when measuring an optional frame before it is numbered. */
 const PLACEHOLDER_SEQ = 0x7fffffff;
 
+/**
+ * PRD #4322 D33: whether a message fits ONE budget of PAYLOAD_WALK_LIMITS, answered before anything reads it more than the
+ * walk does: its payload, then the kind/agent/agent_instance/agent_label strings against what the payload left of the node
+ * and string budgets.
+ */
+function withinPayloadBound(msg: EmittedMessage): boolean {
+  const walked = boundedWalk(msg.payload, PAYLOAD_WALK_LIMITS);
+  if (!walked.ok) return false;
+  const siblings = [msg.kind, msg.agent, msg.agentInstance, msg.agentLabel].filter((s) => s !== undefined);
+  return boundedWalk(siblings, {
+    maxDepth: 1,
+    maxNodes: PAYLOAD_WALK_LIMITS.maxNodes - walked.nodes,
+    maxStringUnits: PAYLOAD_WALK_LIMITS.maxStringUnits - walked.stringUnits,
+  }).ok;
+}
+
 export class MessageBatcher {
   private reservation: TransportReservation | undefined;
   private switchHold: SwitchHoldState | undefined;
@@ -441,6 +476,9 @@ export class MessageBatcher {
    * the defense-in-depth net behind the guardrails' credential-read denial.
    */
   private readonly redactText: TextRedactor;
+  /** PRD #4322 D33: the key check of a provider-bound batcher over one envelope (see {@link MessageBatcherOptions.providerKeyForms}). */
+  private readonly providerCheck: ((envelope: unknown) => boolean) | undefined;
+  private readonly onProviderRefusal: (() => void) | undefined;
 
   constructor(
     private readonly client: WorkerClient,
@@ -462,6 +500,8 @@ export class MessageBatcher {
     this.generation = opts.generation ?? 0;
     this.transientTripMs = opts.transientTripMs ?? TRANSIENT_TRIP_MS;
     this.spillBufferBytes = opts.spillBufferBytes ?? 2 * 1024 * 1024;
+    this.providerCheck = opts.providerKeyForms === undefined ? undefined : makeProviderSerializationCheck(opts.providerKeyForms);
+    this.onProviderRefusal = opts.onProviderRefusal;
     this.usage = new UsageRecorder({ client, runId, claimGeneration: this.generation, log, redactText: this.redactText });
   }
 
@@ -504,6 +544,14 @@ export class MessageBatcher {
       });
       return;
     }
+    // PRD #4322 D33: a provider-bound batcher refuses a message BEFORE anything else happens to it, so a refusal
+    // consumes no seq (the stream stays gapless), logs nothing of the message, and reaches no hold, buffer, outbox or
+    // transport. The optional branch below runs after it, for a guarded batcher too: its own pre-clamp size probe is kept.
+    let guarded: { out: OutgoingMessage; counts: SanitizeCounts } | undefined;
+    if (this.providerCheck !== undefined) {
+      guarded = this.providerEnvelope(msg, this.providerCheck);
+      if (guarded === undefined) return;
+    }
     // Issue #4842: an over-size optional frame is dropped BEFORE a seq is consumed, so the stream
     // stays gapless. Measured in its sanitized, redacted wire form with the widest placeholder seq.
     if (msg.optional === true) {
@@ -535,48 +583,16 @@ export class MessageBatcher {
     }
     this.captureSessionCumulative(msg);
     if (!this.reservation && !this.switchHold) this.seq += 1;
-    // SANITIZE BEFORE REDACT, and the order is a security property, not a style
-    // choice. The redactors are exact-substring matchers (`redact.ts`), so a secret
-    // carrying an embedded NUL does not match and survives redaction — and
-    // stripping the NUL afterwards would then reconstitute it in the clear, in the
-    // payload, on the wire and in the browser. Stripping first means the redactor
-    // sees the same bytes the server will.
-    const counts = emptyCounts();
-    const sanitized = sanitizePayload(msg.payload, counts);
-    // `kind` and `agent` are worker-side vocabularies, not model output, but redaction
-    // lives ONLY in the worker (the api never redacts), so an unscrubbed value reaches
-    // Postgres, the /api/ws frame, the browser and `uzi run logs` in the clear. Scrub
-    // both the same way agent_instance/agent_label are below — sanitize then redact —
-    // so the treatment is symmetric and a future kind/agent source cannot re-open the
-    // hole (PRD #108 B6). The kind cast is safe: kind is a closed vocabulary, so
-    // scrubbing a legitimate value never changes it.
-    const out: OutgoingMessage = {
-      seq: this.seq,
-      kind: this.redactText(sanitizeText(msg.kind, counts)) as OutgoingMessage["kind"],
-      payload: this.redact(sanitized),
-    };
-    // Clamp only after whole-input sanitation and redaction, so a secret crossing
-    // the cutoff is matched in full. Classification uses the worker-authored event.
-    if (msg.kind === "status" && msg.payload["event"] === "draft_plan_capture" && typeof out.payload["plan_md"] === "string") {
-      const full = out.payload["plan_md"];
-      out.payload["plan_md"] = clampUtf8Bytes(full, 32_768);
-      out.payload["truncated"] = out.payload["plan_md"] !== full;
+    // The final envelope: a guarded batcher built it above, with a placeholder seq, and it is the very object checked.
+    let out: OutgoingMessage;
+    let counts: SanitizeCounts;
+    if (guarded !== undefined) {
+      ({ out, counts } = guarded);
+      out.seq = this.seq;
+    } else {
+      counts = emptyCounts();
+      out = this.buildEnvelope(msg, this.seq, counts);
     }
-    if (msg.credentialEpochOrdinal !== undefined && msg.credentialEpochOrdinal > 0 &&
-        this.credentialEpochsNegotiated()) out.credential_epoch_ordinal = msg.credentialEpochOrdinal;
-    if (msg.agent !== undefined) out.agent = this.redactText(sanitizeText(msg.agent, counts));
-    // PRD #99: copied the same way as `agent` — present only when the frame had
-    // them, so the API's pgText("") maps absence to SQL NULL rather than "".
-    // Both go through redactText: they are top-level siblings of the payload, so
-    // `redact` (which walks INSIDE a payload object) never touches them.
-    // agent_label is the one that matters — free model-authored prose. An
-    // SDK-minted `toolu_*` id cannot hold a secret, but it is scrubbed too so the
-    // treatment is symmetric and a future id format cannot re-open the hole.
-    // Same order for the siblings: `agent_label` is free model-authored prose and
-    // Postgres `text` cannot hold a NUL any more than `jsonb` can, so a NUL here
-    // wedges a run entirely outside a payload-only fix.
-    if (msg.agentInstance !== undefined) out.agent_instance = this.redactText(sanitizeText(msg.agentInstance, counts));
-    if (msg.agentLabel !== undefined) out.agent_label = this.redactText(sanitizeText(msg.agentLabel, counts));
     // Count and log every strip, so a NUL-emitting tool stays visible rather than
     // being silently laundered (PRD #108, Risk "sanitation hiding a real bug").
     if (countsTotal(counts) > 0) {
@@ -669,6 +685,80 @@ export class MessageBatcher {
       this.optionalFailures = 0;
     }
     this.scheduleFlush();
+  }
+
+  /**
+   * The wire envelope of `msg` under `seq`: sanitized, redacted, clamped and stamped with its attribution. Both emit() paths
+   * build it here; `counts` collects what sanitation stripped, for the caller to log once the message is accepted.
+   */
+  private buildEnvelope(msg: EmittedMessage, seq: number, counts: SanitizeCounts): OutgoingMessage {
+    // SANITIZE BEFORE REDACT, and the order is a security property, not a style
+    // choice. The redactors are exact-substring matchers (`redact.ts`), so a secret
+    // carrying an embedded NUL does not match and survives redaction — and
+    // stripping the NUL afterwards would then reconstitute it in the clear, in the
+    // payload, on the wire and in the browser. Stripping first means the redactor
+    // sees the same bytes the server will.
+    const sanitized = sanitizePayload(msg.payload, counts);
+    // `kind` and `agent` are worker-side vocabularies, not model output, but redaction
+    // lives ONLY in the worker (the api never redacts), so an unscrubbed value reaches
+    // Postgres, the /api/ws frame, the browser and `uzi run logs` in the clear. Scrub
+    // both the same way agent_instance/agent_label are below — sanitize then redact —
+    // so the treatment is symmetric and a future kind/agent source cannot re-open the
+    // hole (PRD #108 B6). The kind cast is safe: kind is a closed vocabulary, so
+    // scrubbing a legitimate value never changes it.
+    const out: OutgoingMessage = {
+      seq,
+      kind: this.redactText(sanitizeText(msg.kind, counts)) as OutgoingMessage["kind"],
+      payload: this.redact(sanitized),
+    };
+    // Clamp only after whole-input sanitation and redaction, so a secret crossing
+    // the cutoff is matched in full. Classification uses the worker-authored event.
+    if (msg.kind === "status" && msg.payload["event"] === "draft_plan_capture" && typeof out.payload["plan_md"] === "string") {
+      const full = out.payload["plan_md"];
+      out.payload["plan_md"] = clampUtf8Bytes(full, 32_768);
+      out.payload["truncated"] = out.payload["plan_md"] !== full;
+    }
+    if (msg.credentialEpochOrdinal !== undefined && msg.credentialEpochOrdinal > 0 &&
+        this.credentialEpochsNegotiated()) out.credential_epoch_ordinal = msg.credentialEpochOrdinal;
+    if (msg.agent !== undefined) out.agent = this.redactText(sanitizeText(msg.agent, counts));
+    // PRD #99: copied the same way as `agent` — present only when the frame had
+    // them, so the API's pgText("") maps absence to SQL NULL rather than "".
+    // Both go through redactText: they are top-level siblings of the payload, so
+    // `redact` (which walks INSIDE a payload object) never touches them.
+    // agent_label is the one that matters — free model-authored prose. An
+    // SDK-minted `toolu_*` id cannot hold a secret, but it is scrubbed too so the
+    // treatment is symmetric and a future id format cannot re-open the hole.
+    // Same order for the siblings: `agent_label` is free model-authored prose and
+    // Postgres `text` cannot hold a NUL any more than `jsonb` can, so a NUL here
+    // wedges a run entirely outside a payload-only fix.
+    if (msg.agentInstance !== undefined) out.agent_instance = this.redactText(sanitizeText(msg.agentInstance, counts));
+    if (msg.agentLabel !== undefined) out.agent_label = this.redactText(sanitizeText(msg.agentLabel, counts));
+    return out;
+  }
+
+  /**
+   * PRD #4322 D33: a provider-bound batcher's gate on one message. The message is bounded first, so nothing sanitizes or
+   * redacts a payload past the walk limits; its final envelope is then built ONCE (under a placeholder seq) and goes through
+   * makeProviderSerializationCheck: each decoded string and member name of it (the kind/agent/agent_instance/agent_label strings
+   * included), its JSON.stringify, and that text with Go's HTML escapes written out. The decoded check cannot see a key whose
+   * spelling starts in an escape the serializer wrote (a backslash-n, a Go backslash-u0026), which only the serialization holds.
+   * The raw halves read this one envelope's whole JSON.stringify, under a placeholder seq, so a key spanning a member name and its value
+   * in it is read too. Only a spelling in a serialization the worker never sees (the real seq in place of the placeholder, two messages
+   * in one POST, the api's field order, a jsonb reorder) is out of their reach, and the key-shape rule closes those: the runner refuses
+   * such a key up front (providerKeyShapeRefusal). The checks follow the production redaction, which masks the PAT and the other secrets without
+   * rescanning, so they see a key that redaction assembled. A pass returns that envelope for emit() to number and carry on with,
+   * with no second sanitize or redact; a refusal returns undefined, tells the runner and logs nothing of the message.
+   */
+  private providerEnvelope(msg: EmittedMessage, check: (envelope: unknown) => boolean): { out: OutgoingMessage; counts: SanitizeCounts } | undefined {
+    const refuse = (reason: "over_bound" | "key_form"): undefined => {
+      this.log.warn("provider-bound run message refused; not delivered", { run_id: this.runId, reason });
+      this.onProviderRefusal?.();
+      return undefined;
+    };
+    if (!withinPayloadBound(msg)) return refuse("over_bound");
+    const counts = emptyCounts();
+    const out = this.buildEnvelope(msg, PLACEHOLDER_SEQ, counts);
+    return check(out) ? refuse("key_form") : { out, counts };
   }
 
   /** Issue #4842: whether an optional item is still undelivered, buffered or in the POST in flight. */

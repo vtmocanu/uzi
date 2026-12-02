@@ -301,7 +301,7 @@ An older API image cannot see operator definitions, so it neither lists nor guar
 
 ## Amended for #4540 M2 (2026-11-29)
 
-Explicit recipients for an organization-funded (`operator_key`) Claude definition (PRD #4540 M2). The decisions above and the M1 amendment stand for `per_user_key` definitions and for the staged key; this section records what M2 changed. Hosted acceptance is owner acceptance (#4770 M2) and is not verified here. **Not shipped:** Codex operator keys, a shared-only source restriction, uzi-enforced spend budgets, instant revocation, and a key kept off workers. The Claude-checker refusals are unchanged (an operator-funded Claude checker child is #4322 M2's).
+Explicit recipients for an organization-funded (`operator_key`) Claude definition (PRD #4540 M2). The decisions above and the M1 amendment stand for `per_user_key` definitions and for the staged key; this section records what M2 changed. Hosted acceptance is owner acceptance (#4770 M2) and is not verified here. **Not shipped:** Codex operator keys, a shared-only source restriction, uzi-enforced spend budgets, instant revocation, and a key kept off workers. The Claude-checker refusals stood at M2 and were lifted by #4322 M2 (2026-12-02): a Codex lead's Claude checker for an owner whose Claude source is an organization-funded definition selects the lane like a personal source and freezes the operator binding, with no vendor Anthropic token. A grant revoked before the claim opens no sealed key, and one revoked between assembly and the final locked re-check delivers nothing; both decide the check `checker_unavailable` lead-first and never park the child. See [ADR-4320 D9](4320-custom-model-providers.md#codex-engine-prd-4323-2026-11-23).
 
 ### Behaviour
 

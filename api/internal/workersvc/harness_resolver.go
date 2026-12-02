@@ -471,8 +471,9 @@ func explicitHarnessRefusal(ctx context.Context, q harnessResolverStore, userID 
 	return errNoCredentialForHarness
 }
 
-// BothHarnessesUsable is the consent toggle's check (T, PRD #4574 M2, owner decision Q3). Each half
-// follows the lane decision, with the lead's provider-boundness unknown (false) at enable time:
+// BothHarnessesUsable is the consent toggle's check (T, PRD #4574 M2, owner decision Q3). The Codex
+// half follows the lane decision (the lane no longer reads the lead's provider-boundness, so there is
+// no unknown-lead assumption to make at enable time); the Claude half follows how Claude runs resolve:
 //   - Codex half: checkerLaneDecision for a Codex checker. Provider (a selected Codex source) is usable
 //     exactly when that source is usable, and a selected but unusable source is not usable even with a
 //     usable vendor Codex credential (a Provider decision never resolves to vendor). A selected Claude
@@ -481,7 +482,9 @@ func explicitHarnessRefusal(ctx context.Context, q harnessResolverStore, userID 
 //     no usage score is read.
 //   - Claude half: a selected Claude source is usable exactly when that source is usable (a selected but
 //     unusable source is not usable even with a vendor Anthropic token); with no Claude source, today's
-//     vendor Anthropic check. This follows how Claude runs resolve, not the Claude-checker decision.
+//     vendor Anthropic check. This is the same rule the Claude-checker lane decision now applies
+//     (PRD #4322 M2: a selected Claude source is Provider, otherwise Vendor), so the consent behaviour is
+//     unchanged by the Claude checker lane.
 func (s *Service) BothHarnessesUsable(ctx context.Context, userID uuid.UUID) (bool, error) {
 	q, ok := s.harnessStore()
 	if !ok {
@@ -492,9 +495,9 @@ func (s *Service) BothHarnessesUsable(ctx context.Context, userID uuid.UUID) (bo
 		return false, err
 	}
 	var codexVendor bool
-	switch checkerLaneDecision(false, HarnessCodex, sources) {
+	switch checkerLaneDecision(HarnessCodex, sources) {
 	case checkerLaneRefused:
-		// Defensive: unreachable since #4762 (a Codex checker is never Refused; this site always asks for Codex).
+		// Defensive: unreachable (a Codex checker is never Refused; this site always asks for Codex).
 		return false, nil
 	case checkerLaneProvider:
 		usable, err := s.providerSourceUsable(ctx, q, userID, HarnessCodex)
@@ -824,7 +827,7 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 			return store.Run{}, resolvedHarness{}, errHarnessStoreUnavailable
 		}
 		if origin.CheckerLane {
-			if err := s.checkerLaneNonAtomic(ctx, rq, userID, *explicit, origin.LeadProviderBound); err != nil {
+			if err := s.checkerLaneNonAtomic(ctx, rq, userID, *explicit); err != nil {
 				return store.Run{}, resolvedHarness{}, err
 			}
 		}
@@ -983,7 +986,7 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 		if s.checkerDecidedHook != nil {
 			s.checkerDecidedHook(ctx)
 		}
-		switch checkerLaneDecision(origin.LeadProviderBound, *explicit, sources) {
+		switch checkerLaneDecision(*explicit, sources) {
 		case checkerLaneRefused:
 			return store.Run{}, resolvedHarness{}, ErrProviderLaneUnsupported
 		case checkerLaneProvider:
@@ -1015,7 +1018,7 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 	// a Claude source IS selected (pinned with a credential), so the resolver must not consult the
 	// source. A provider judge (Claude or Codex) never reaches resolve(): it stamps all five binding
 	// columns from the source frozen under the shared lock (freezeProviderJudge). A provider JOB and a Provider
-	// checker (a Codex checker under a selected Codex source, PRD #4574 M2) are the guarded lanes that
+	// checker (a checker under a selected source for its own engine: Codex PRD #4574 M2, Claude PRD #4322 M2) are the guarded lanes that
 	// consult the source: each resolves it (usable, or typed ErrProviderSourceUnusable) and freezes it
 	// below, while a vendor job or a Vendor checker is vendorOnly.
 	vendorOnly := inherit != nil || origin.JudgeLane || (origin.JobLane && !jobProvider) || (origin.CheckerLane && !checkerProvider)
@@ -1043,8 +1046,9 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 			return store.Run{}, resolvedHarness{}, err
 		}
 		if (jobProvider || checkerProvider) && res.ProviderSource == nil {
-			// The lane read saw a Claude source but the resolution carries none: never fall through to a
-			// vendor job or checker under a selected source.
+			// The lane read saw a provider source (the Claude source for a job, the source of the checker's
+			// own engine for a checker: Claude or Codex) but the resolution carries none: never fall through
+			// to a vendor job or checker under a selected source.
 			return store.Run{}, resolvedHarness{}, &ProviderSourceUnusableError{Reason: SourceUnusableProviderMissing}
 		}
 	}
@@ -1318,16 +1322,19 @@ const (
 )
 
 // checkerLaneDecision is the one pure decision for a cross-check checker creation, its recheck and its
-// attestation (PRD #4574 M2), over the lead's provider-boundness, the checker's engine and one
-// GetUserProviderLaneSources read:
+// attestation (PRD #4574 M2, PRD #4322 M2), over the checker's engine and one GetUserProviderLaneSources
+// read. The lead's provider-boundness is not an input: a lead on either side of the vendor/provider
+// split gets the checker lane its owner's source for the checker's engine selects.
 //   - Codex checker: a selected Codex source is Provider; otherwise Vendor, whatever the lead's
 //     provider-boundness or a selected Claude source (CV/XV and CP/XV run the vendor Codex checker,
 //     #4762; the same-model guard still reads the lead's frozen binding at claim).
-//   - Claude checker: a selected Claude source or a provider-bound lead is Refused (PRD #4322 M2 widens
-//     it), else Vendor.
+//   - Claude checker: a selected Claude source is Provider; otherwise Vendor, whatever the lead's
+//     provider-boundness (XV/CP and XP/CP run on the owner's Claude source, XP/CV runs the vendor Claude
+//     checker). A selected but unusable source still fails closed through the resolver and never falls
+//     back to a vendor Claude token.
 //
 // Any other engine is Refused.
-func checkerLaneDecision(leadProviderBound bool, checkerEngine Harness, sources store.GetUserProviderLaneSourcesRow) checkerLaneKind {
+func checkerLaneDecision(checkerEngine Harness, sources store.GetUserProviderLaneSourcesRow) checkerLaneKind {
 	switch checkerEngine {
 	case HarnessCodex:
 		if sources.CodexProviderID.Valid {
@@ -1335,8 +1342,8 @@ func checkerLaneDecision(leadProviderBound bool, checkerEngine Harness, sources 
 		}
 		return checkerLaneVendor
 	case HarnessClaude:
-		if leadProviderBound || sources.ClaudeProviderID.Valid {
-			return checkerLaneRefused
+		if sources.ClaudeProviderID.Valid {
+			return checkerLaneProvider
 		}
 		return checkerLaneVendor
 	default:
@@ -1345,10 +1352,11 @@ func checkerLaneDecision(leadProviderBound bool, checkerEngine Harness, sources 
 }
 
 // checkerLaneNonAtomic is the checker lane check for the creation paths that have no transaction (no
-// beginner wired, or the in-memory fake store), so no secret-mutation lock: Refused keeps
-// ErrProviderLaneUnsupported, Vendor proceeds to today's outcome per checker engine, and only a
-// Provider decision fails closed with errProviderCreateRequiresTx (its freeze needs the atomic create).
-func (s *Service) checkerLaneNonAtomic(ctx context.Context, q providerLaneSourceReader, userID uuid.UUID, lane Harness, leadProviderBound bool) error {
+// beginner wired, or the in-memory fake store), so no secret-mutation lock: an engine the decision
+// does not know keeps ErrProviderLaneUnsupported, Vendor proceeds to today's outcome per checker
+// engine, and only a Provider decision fails closed with errProviderCreateRequiresTx (its freeze needs
+// the atomic create; this now includes a Claude checker under a selected Claude source).
+func (s *Service) checkerLaneNonAtomic(ctx context.Context, q providerLaneSourceReader, userID uuid.UUID, lane Harness) error {
 	if lane != HarnessClaude && lane != HarnessCodex {
 		return ErrProviderLaneUnsupported
 	}
@@ -1356,9 +1364,10 @@ func (s *Service) checkerLaneNonAtomic(ctx context.Context, q providerLaneSource
 	if err != nil {
 		return err
 	}
-	switch checkerLaneDecision(leadProviderBound, lane, sources) {
+	switch checkerLaneDecision(lane, sources) {
 	case checkerLaneRefused:
-		// For a Codex checker this is unreachable since #4762; it still guards the Claude checker.
+		// Unreachable for the two engines this function admits above; it keeps an engine the decision
+		// does not know fail-closed.
 		return ErrProviderLaneUnsupported
 	case checkerLaneProvider:
 		return errProviderCreateRequiresTx
