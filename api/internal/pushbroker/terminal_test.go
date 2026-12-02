@@ -55,6 +55,7 @@ func listOpts(url string) pushbroker.ListRefsOptions {
 func mustCreateTerminal(t *testing.T, o pushbroker.TerminalPackOptions) {
 	t.Helper()
 	p, err := pushbroker.PrepareTerminalPack(context.Background(), o)
+	t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 	if err != nil {
 		t.Fatalf("PrepareTerminalPack: %v", err)
 	}
@@ -105,6 +106,7 @@ func TestTerminalCreate(t *testing.T) {
 		{Commit: base, Tree: treeOf(f, base)},
 	}
 	p, err := pushbroker.PrepareTerminalPack(ctx, o)
+	t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 	if err != nil {
 		t.Fatalf("PrepareTerminalPack: %v", err)
 	}
@@ -132,6 +134,7 @@ func TestTerminalCreate(t *testing.T) {
 	}
 	// A second create is refused by the remote's own CAS and leaves the ref alone.
 	p2, err := pushbroker.PrepareTerminalPack(ctx, terminalOpts(url, tip, pack))
+	t.Cleanup(p2.Close) // nil-safe: a refusal returns no result
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,6 +161,7 @@ func TestTerminalFastForwardUpdate(t *testing.T) {
 	o.PriorTip = tip
 	o.Roots = []pushbroker.TerminalRoot{{Commit: tip, Tree: treeOf(f, tip)}}
 	p, err := pushbroker.PrepareTerminalPack(ctx, o)
+	t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 	if err != nil {
 		t.Fatalf("PrepareTerminalPack: %v", err)
 	}
@@ -211,6 +215,7 @@ func TestTerminalUpdateRefusals(t *testing.T) {
 		o := terminalOpts(url, tip2, f.pack(tip2, tip))
 		o.PriorTip = tip
 		p, err := pushbroker.PrepareTerminalPack(ctx, o)
+		t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 		if err != nil {
 			t.Fatalf("PrepareTerminalPack: %v", err)
 		}
@@ -227,6 +232,7 @@ func TestTerminalUpdateRefusals(t *testing.T) {
 	t.Run("an update with no prior is refused", func(t *testing.T) {
 		_, _, url, _, tip, pack := heldHTTPFixture(t)
 		p, err := pushbroker.PrepareTerminalPack(ctx, terminalOpts(url, tip, pack))
+		t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -245,6 +251,7 @@ func TestTerminalZeroObjectCreate(t *testing.T) {
 	o := terminalOpts(url, tip, nil)
 	o.BaseRefs = []string{"refs/heads/other"}
 	p, err := pushbroker.PrepareTerminalPack(ctx, o)
+	t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 	if err != nil {
 		t.Fatalf("PrepareTerminalPack: %v", err)
 	}
@@ -327,6 +334,7 @@ func TestTerminalMissingObjectRefused(t *testing.T) {
 		t.Fatalf("pack-objects: %v", err)
 	}
 	p, err := pushbroker.PrepareTerminalPack(context.Background(), terminalOpts(url, tip, out.Bytes()))
+	t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 	if !errors.Is(err, pushbroker.ErrPackInvalid) || p != nil {
 		t.Fatalf("PrepareTerminalPack = %v, %v; want ErrPackInvalid", p, err)
 	}
@@ -372,6 +380,7 @@ func TestTerminalShallowBoundary(t *testing.T) {
 		f, url, base := termDeepFixture(t)
 		tip := f.commit("held.txt", "held work\n", "wip")
 		p, err := pushbroker.PrepareTerminalPack(ctx, terminalOpts(url, tip, f.pack(tip, base)))
+		t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 		if err != nil || p == nil {
 			t.Fatalf("PrepareTerminalPack = %v, %v; want accepted", p, err)
 		}
@@ -386,6 +395,7 @@ func TestTerminalShallowBoundary(t *testing.T) {
 		// not the c4 commit itself, so c5 names an absent parent that is not a shallow base.
 		pack := objectsPack(t, f, tip, base, func(l string) bool { return strings.HasPrefix(l, c4) })
 		p, err := pushbroker.PrepareTerminalPack(ctx, terminalOpts(url, tip, pack))
+		t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 		if !errors.Is(err, pushbroker.ErrPackInvalid) || p != nil {
 			t.Fatalf("PrepareTerminalPack = %v, %v; want ErrPackInvalid", p, err)
 		}
@@ -402,6 +412,7 @@ func TestTerminalShallowBoundary(t *testing.T) {
 		tip := strings.TrimSpace(f.git("rev-parse", "HEAD"))
 		pack := objectsPack(t, f, tip, base, func(l string) bool { return strings.HasSuffix(l, " dir") })
 		p, err := pushbroker.PrepareTerminalPack(ctx, terminalOpts(url, tip, pack))
+		t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 		if !errors.Is(err, pushbroker.ErrPackInvalid) || p != nil {
 			t.Fatalf("PrepareTerminalPack = %v, %v; want ErrPackInvalid", p, err)
 		}
@@ -426,6 +437,7 @@ func TestTerminalUpdatePriorMoved(t *testing.T) {
 			o := terminalOpts(url, tip2, f.pack(tip2, tip))
 			o.PriorTip = tip
 			p, err := pushbroker.PrepareTerminalPack(ctx, o)
+			t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 			if !errors.Is(err, pushbroker.ErrTerminalPriorMoved) || p != nil {
 				t.Fatalf("PrepareTerminalPack = %v, %v; want ErrTerminalPriorMoved", p, err)
 			}
@@ -535,6 +547,7 @@ func TestSendTerminalCreateHungRemoteIsUnknown(t *testing.T) {
 	url := front.URL + "/" + filepath.Base(f.bare)
 
 	p, err := pushbroker.PrepareTerminalPack(context.Background(), terminalOpts(url, tip, pack))
+	t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 	if err != nil {
 		t.Fatalf("PrepareTerminalPack: %v", err)
 	}
@@ -559,6 +572,7 @@ func TestTerminalPrepareLocalOrigin(t *testing.T) {
 		o := terminalOpts(url, tip, nil)
 		o.BaseRefs = []string{"refs/heads/other"}
 		p, err := pushbroker.PrepareTerminalPack(ctx, o)
+		t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 		if err != nil || p.Tip() != tip || p.Ref() != terminalRefName() {
 			t.Fatalf("PrepareTerminalPack = %v, %v", p, err)
 		}
@@ -576,6 +590,7 @@ func TestTerminalPrepareLocalOrigin(t *testing.T) {
 		o.PriorTip = tip
 		o.Roots = []pushbroker.TerminalRoot{{Commit: tip, Tree: treeOf(f, tip)}, {Commit: tip2, Tree: treeOf(f, tip2)}}
 		p, err := pushbroker.PrepareTerminalPack(ctx, o)
+		t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 		if err != nil || p.PriorTip() != tip || p.Tip() != tip2 {
 			t.Fatalf("PrepareTerminalPack = %v, %v", p, err)
 		}
@@ -596,6 +611,7 @@ func TestTerminalSendAndDeleteLocalOrigin(t *testing.T) {
 			t.Fatalf("origin ref = %q, want %s", got, tip)
 		}
 		p2, err := pushbroker.PrepareTerminalPack(ctx, terminalOpts(url, tip, pack))
+		t.Cleanup(p2.Close) // nil-safe: a refusal returns no result
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -616,6 +632,7 @@ func TestTerminalSendAndDeleteLocalOrigin(t *testing.T) {
 		o := terminalOpts(url, tip2, f.pack(tip2, tip))
 		o.PriorTip = tip
 		p, err := pushbroker.PrepareTerminalPack(ctx, o)
+		t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -634,6 +651,7 @@ func TestTerminalSendAndDeleteLocalOrigin(t *testing.T) {
 		o := terminalOpts(url, tip2, f.pack(tip2, tip))
 		o.PriorTip = tip
 		p, err := pushbroker.PrepareTerminalPack(ctx, o)
+		t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -650,6 +668,7 @@ func TestTerminalSendAndDeleteLocalOrigin(t *testing.T) {
 	t.Run("update with no prior is ErrInvalidRef", func(t *testing.T) {
 		_, url, _, tip, pack := termFileFixture(t)
 		p, err := pushbroker.PrepareTerminalPack(ctx, terminalOpts(url, tip, pack))
+		t.Cleanup(p.Close) // nil-safe: a refusal returns no result
 		if err != nil {
 			t.Fatal(err)
 		}

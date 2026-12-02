@@ -43,7 +43,6 @@ import (
 	git "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/format/packfile"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp/capability"
@@ -85,6 +84,31 @@ type Options struct {
 	CIConfigGuard bool
 	// CIConfigPaths are the protected globs (runs.ci_config_paths), server-derived.
 	CIConfigPaths []string
+	// OnFetched, when set, is called once on the publishing goroutine after the base fetch has
+	// completed successfully (never after a failed one), before anything else is done with the
+	// fetched objects. It is an operator-log hook: it must return promptly and must not retain the
+	// report. Nil is inert.
+	OnFetched func(FetchReport)
+	// Scratch is the disk scratch the publish runs on. Nil means the process default (see
+	// ConfigureScratch).
+	Scratch *Scratch
+}
+
+// FetchReport describes one completed base fetch (the origin listing and the shallow fetch of the
+// refs a publication needs), for an OnFetched hook.
+type FetchReport struct {
+	// Duration is the wall time of the fetch.
+	Duration time.Duration
+	// ScratchBytes is the scratch the request holds once the fetch and its install are done and
+	// reconciled: its charge against the scratch budget, at least one allocation unit.
+	ScratchBytes int64
+}
+
+// reportFetched hands a completed fetch to hook, when there is one.
+func reportFetched(hook func(FetchReport), elapsed time.Duration, scratchBytes int64) {
+	if hook != nil {
+		hook(FetchReport{Duration: elapsed, ScratchBytes: scratchBytes})
+	}
 }
 
 // PublishDisposition describes evidence from this publish's receive-pack command.
@@ -123,11 +147,11 @@ var (
 	ErrTipMissing = errors.New("pushbroker: declared tip not present after applying pack")
 	// ErrPackTooLarge means the worker's pack exceeds the budget along ANY of the axes
 	// scanPackBudget bounds: too many objects, an over-cap per-object inflated/declared
-	// size, too many cumulative RECONSTRUCTED bytes (the heap the apply allocates into
-	// the storer), or too much cumulative INFLATION WORK (the bytes the scanner
+	// size, too many cumulative RECONSTRUCTED bytes (what the apply writes to the request
+	// store), or too much cumulative INFLATION WORK (the bytes the scanner
 	// zlib-inflates, summed over EVERY object — delta and non-delta alike). It is
-	// enforced by a header + delta-header pre-pass, before any object is resolved into
-	// the unbounded in-memory storer, so a decompression or delta bomb is refused
+	// enforced by a header + delta-header pre-pass, before any object is resolved onto
+	// the request store, so a decompression or delta bomb is refused
 	// rather than OOMing the shared api (the reconstructed-size axis) OR pinning a core
 	// inflating instruction streams whose declared targets are tiny (the inflation-work
 	// axis — the variant a reconstructed-size-only budget waved through). The caller
@@ -174,11 +198,11 @@ var (
 // wire body at 64 MiB, but a small compressed pack can declare a vastly larger
 // inflated size (a highly-compressible blob was measured inflating 5297x), and a
 // tiny delta can declare a reconstructed target of many GiB. scanPackBudget bounds
-// each object by the size it will RECONSTRUCT to in the storer (the delta target
-// size for deltas), so the ceiling on heap the subsequent apply allocates is
+// each object by the size it will RECONSTRUCT to in the store (the delta target
+// size for deltas), so the ceiling on what the subsequent apply writes is
 // maxPackTotalBytes, not the wire size.
 //
-// The reconstructed-size caps defend the STORER (heap/OOM) path. They do NOT bound
+// The reconstructed-size caps defend the STORE (heap and disk) path. They do NOT bound
 // the scanner's own CPU: to READ each object the pre-pass zlib-inflates its declared
 // Length (≤ maxPackObjectBytes per object — for a delta that is the INSTRUCTION
 // stream, not the reconstructed target). A REF_DELTA can declare targetSz=0 behind a
@@ -288,9 +312,19 @@ func validManagedRef(ref string) bool {
 // (issue #3284). Either way a tip that does not descend or equal the published branch is
 // ErrNotDescendant.
 //
+// Its definitive refusals are ErrNotDescendant (above), ErrTipMissing, ErrPackInvalid,
+// ErrPackTooLarge, ErrCIConfigGuard and ErrWorkflowScopeRejected. The request's disk scratch
+// adds pre-send failures. ErrScratchExhausted (ErrScratchDegraded is
+// the same refusal while boot accounting is degraded), ErrScratchRequestBudget and
+// ErrFetchedPackTooLarge are capacity or deterministic-size refusals the caller answers as busy.
+// ErrScratchRefusalUnreported is a budget or out-of-space refusal that go-git swallowed; it wraps
+// the refusal, so errors.Is still matches that class. ErrScratchIO is a disk error: it is joined
+// with the error the call would otherwise have returned, so a caller tests ErrScratchIO before
+// any definitive sentinel. A context error keeps its class throughout.
+//
 // NOTE: the go-git round-trip against a REAL forge is a manual/e2e validation step
 // (see the package tests, which prove the algorithm against a local bare fixture).
-func Publish(ctx context.Context, o Options) (Result, error) {
+func Publish(ctx context.Context, o Options) (res Result, err error) {
 	// Bound the WHOLE publish — the untrusted-pack budget scan, the origin fetch, and
 	// the push — by a hard wall-clock ceiling, so a single request can never run
 	// unbounded on a hostile pack or a slow forge. The derived ctx threads into
@@ -318,7 +352,7 @@ func Publish(ctx context.Context, o Options) (Result, error) {
 		return Result{}, fmt.Errorf("%w: empty pack", ErrPackInvalid)
 	}
 
-	// Step 1: BEFORE resolving anything into the unbounded in-memory storer, walk the
+	// Step 1: BEFORE resolving anything onto the request store, walk the
 	// pack and enforce the budget — per-object and cumulative RECONSTRUCTED size
 	// (deltas bounded by their declared target), AND cumulative INFLATION WORK (the
 	// bytes actually zlib-inflated, which the reconstructed-size counter misses for a
@@ -329,7 +363,30 @@ func Publish(ctx context.Context, o Options) (Result, error) {
 		return Result{}, err
 	}
 
-	repo, err := git.Init(memory.NewStorage(), nil)
+	// The request's own scratch directory holds every object and ref of this publish, so the
+	// store itself is not on the heap. The heap still carries what the parsers work with: the
+	// install of a fetched pack stages each object whole together with its delta base (and a
+	// cached copy of a base that has children, in a delta-base buffer cache), plus a per-object
+	// index entry, and the apply of the worker's pack does the same.
+	// Nothing writes the scratch once the pack has been forwarded. The deferred function settles
+	// the I/O latch on every pre-send return (error or success) and releases the directory on
+	// every return, a panic included.
+	req, err := scratchFor(o.Scratch).begin()
+	if err != nil {
+		return Result{}, err
+	}
+	sent := false
+	defer func() {
+		if !sent {
+			if out, replaced := req.settle(err); replaced {
+				res, err = Result{}, out
+			}
+		}
+		req.release()
+	}()
+	store := newRequestStore(req)
+
+	repo, err := git.Init(store, nil)
 	if err != nil {
 		return Result{}, fmt.Errorf("pushbroker: init: %w", err)
 	}
@@ -345,24 +402,36 @@ func Publish(ctx context.Context, o Options) (Result, error) {
 	checkpointRef := plumbing.ReferenceName(ref)
 	branchRef := plumbing.ReferenceName("refs/remotes/origin/" + workBranch)
 
-	// Step 2: fetch ONLY the base refs this publish needs into the storer — the
-	// branch itself, the repo default branch (the delta pack's exclude-boundary base
-	// for the never-pushed-branch case), and the branch's checkpoint ref. Only these
-	// three refs, and each SHALLOW (depth 1, set in fetchBaseRefs) — so this pulls only
-	// the tip SNAPSHOT of each, never its history. That bound is load-bearing, not
-	// cosmetic: a full (deep) fetch unpacks the ref's entire history into the in-memory
-	// storer and OOM-killed the api on the first real repo (see fetchBaseRefs).
+	// Step 2: fetch ONLY the base refs this publish needs into the store — the branch itself,
+	// the repo default branch (the delta pack's exclude-boundary base for the never-pushed-branch
+	// case), and the branch's checkpoint ref. Only these three refs, and each SHALLOW (depth 1,
+	// set in fetchWantedRefs) — so this pulls only the tip SNAPSHOT of each, never its history.
+	// That bound is load-bearing, not cosmetic: a full (deep) fetch pulls the ref's entire history
+	// and OOM-killed the api when the store lived on the heap (see fetchWantedRefs).
 	//
 	// A specific refspec for a ref origin does not advertise fails the WHOLE fetch
 	// ("couldn't find remote ref"), and the PRIMARY M8 case is a branch never pushed
 	// to heads — so we first LIST the advertised refs and fetch only the subset that
-	// exists. Missing refs, an empty remote, and up-to-date are all tolerated.
-	if err := fetchBaseRefs(ctx, remote, auth, workBranch, o.DefaultBranch, checkpointKey); err != nil {
+	// exists. A ref origin does not advertise, and an empty remote, request nothing and
+	// resolve as absent. An "already up to date" answer is not an error either, but it excuses
+	// no requested ref. The fetch returns the set of refs it requested, which is what decides
+	// below whether a ref must be there: a requested ref that cannot be read back, one left
+	// unwritten included, fails the publish (resolveExpected).
+	fetchStarted := time.Now()
+	fetched, err := fetchBaseRefs(ctx, remote, auth, store, workBranch, o.DefaultBranch, checkpointKey)
+	if err != nil {
 		return Result{}, err
 	}
+	reportFetched(o.OnFetched, time.Since(fetchStarted), req.charged())
 
-	branchTip := resolveHash(repo, branchRef)
-	checkpointTip := resolveHash(repo, checkpointRef)
+	branchTip, err := resolveExpected(repo, branchRef, fetched[string(branchRef)])
+	if err != nil {
+		return Result{}, err
+	}
+	checkpointTip, err := resolveExpected(repo, checkpointRef, fetched[string(checkpointRef)])
+	if err != nil {
+		return Result{}, err
+	}
 
 	// Already up to date: origin's checkpoint ref ALREADY points at exactly the declared
 	// tip. This is a genuine SUCCESS — "the checkpoint ref already reflects your tip" — so
@@ -387,7 +456,7 @@ func Publish(ctx context.Context, o Options) (Result, error) {
 	// budget pre-pass consumed its own reader). The base objects from step 2 provide
 	// the parent chain for the worker's (non-thin) delta pack.
 	if len(o.Pack) > 0 {
-		if err := packfile.UpdateObjectStorage(repo.Storer, bytes.NewReader(o.Pack)); err != nil {
+		if err := applyWorkerPack(req, store, o.Pack); err != nil {
 			return Result{}, fmt.Errorf("pushbroker: apply pack: %w", err)
 		}
 	}
@@ -468,6 +537,14 @@ func Publish(ctx context.Context, o Options) (Result, error) {
 	// absent at fetch time (Old = zero hash), a create at a tip that descends or equals the
 	// published branch tip (a seeded run's first checkpoint, issue #3284). A ref created
 	// by someone else after the fetch fails the receive-pack compare-and-swap against the zero Old.
+	//
+	// The last pre-send check of the scratch: an I/O error go-git swallowed on the way here
+	// (a read it answered as "absent", say) must stop the publish before the wire, and from
+	// here on nothing writes the scratch and nothing reclassifies the outcome.
+	if out, replaced := req.settle(nil); replaced {
+		return Result{}, out
+	}
+	sent = true
 	outcome, pushErr := forwardPack(ctx, remote, auth, checkpointRef, checkpointTip, tipHash, o.Pack)
 	disposition := PublishUnclassified
 	if outcome.invoked && !outcome.rejected && (!outcome.success || pushErr != nil) {
@@ -1164,11 +1241,11 @@ func receiveObservedPack(ctx context.Context, sess transport.ReceivePackSession,
 }
 
 // scanPackBudget rejects a worker pack that would inflate past the budget constants above,
-// before any object is resolved into the unbounded in-memory storer. The walk itself lives in
+// before any object is resolved onto the request store. The walk itself lives in
 // packbudget.Scan (shared with agentsource's untrusted clone); this wrapper supplies the
 // checkpoint-publish limits and maps the shared errors onto ErrPackTooLarge / ErrPackInvalid.
 // A context error is returned as is. Because it validates the SAME immutable pack []byte that
-// UpdateObjectStorage later parses, there is no TOCTOU.
+// applyWorkerPack later parses, there is no TOCTOU.
 func scanPackBudget(ctx context.Context, pack []byte) error {
 	err := packbudget.Scan(ctx, pack, packbudget.Limits{
 		ObjectBytes:        maxPackObjectBytes,
@@ -1188,9 +1265,11 @@ func scanPackBudget(ctx context.Context, pack []byte) error {
 // fetchBaseRefs fetches ONLY the branch, the default branch, and the branch's
 // checkpoint ref — never every head. Because a specific refspec for an
 // unadvertised ref fails the whole fetch, it first lists the remote's advertised
-// refs and fetches only the subset that exists. Missing refs, an empty remote and
-// up-to-date are all tolerated (the primary M8 case is a branch never pushed).
-func fetchBaseRefs(ctx context.Context, remote *git.Remote, auth transport.AuthMethod, branch, defaultBranch, checkpointKey string) error {
+// refs and fetches only the subset that exists. A ref origin does not advertise and an empty
+// remote are tolerated (the primary M8 case is a branch never pushed): nothing is requested
+// for them. It returns the set of destination refs it requested (see fetchWantedRefs), and a
+// requested ref the fetch left unwritten fails resolveExpected in the caller.
+func fetchBaseRefs(ctx context.Context, remote *git.Remote, auth transport.AuthMethod, store *requestStore, branch, defaultBranch, checkpointKey string) (map[string]bool, error) {
 	// Deduplicate: branch and defaultBranch can coincide, and defaultBranch may be
 	// empty (a repo-less/unknown default). Each head lands under refs/remotes/origin/*;
 	// the checkpoint namespace is mirrored 1:1.
@@ -1206,43 +1285,76 @@ func fetchBaseRefs(ctx context.Context, remote *git.Remote, auth transport.AuthM
 	if checkpointKey != "" {
 		want[checkpointRefPrefix+checkpointKey] = checkpointRefPrefix + checkpointKey
 	}
-	return fetchWantedRefs(ctx, remote, auth, want)
+	return fetchWantedRefs(ctx, remote, auth, store, want)
 }
 
 // fetchWantedRefs lists origin and shallow-fetches (depth 1) the subset of want (source ref ->
-// local destination ref) that origin advertises. Because a specific refspec for an
+// local destination ref) that origin advertises into store. Because a specific refspec for an
 // unadvertised ref fails the whole fetch, it fetches only the advertised subset. Missing refs,
-// an empty remote and up-to-date are all tolerated while the context is live; see fetchWanted
-// for what happens once it has ended.
-func fetchWantedRefs(ctx context.Context, remote *git.Remote, auth transport.AuthMethod, want map[string]string) error {
+// an empty remote and an "already up to date" answer are not errors of the fetch itself while
+// the context is live (see fetchWanted for what happens once it has ended). Publish (and
+// PrepareTerminalPack for its prior ref) then requires every requested ref it reads to resolve
+// (resolveExpected); the other preparation reads report their own refusal.
+//
+// It returns the set of destination refs it actually requested, which decides in the caller
+// whether a ref must be readable: the storage cannot tell "never fetched" from "fetched but
+// unreadable" (go-git answers a failed read of a loose ref with a lookup in packed-refs, which a
+// request store does not have, so every read failure looks like an absent ref).
+//
+// The pack the fetch received is only recorded while it arrives. It is installed (parsed,
+// indexed, renamed into objects/pack) after FetchContext returned nil and never otherwise: not
+// after a fetch error, a done context, "already up to date" or an empty remote. The phase ends
+// with a reconciliation of the request's charge on every exit.
+func fetchWantedRefs(ctx context.Context, remote *git.Remote, auth transport.AuthMethod, store *requestStore, want map[string]string) (fetched map[string]bool, err error) {
+	defer func() {
+		if rerr := store.req.endPhase("fetch"); rerr != nil {
+			fetched, err = nil, ioFailure(err, rerr)
+		}
+	}()
 	list := func(ctx context.Context) ([]*plumbing.Reference, error) {
 		return remote.ListContext(ctx, &git.ListOptions{Auth: auth})
 	}
+	fetchedOK := false
 	fetch := func(ctx context.Context, specs []config.RefSpec) error {
-		return remote.FetchContext(ctx, &git.FetchOptions{
+		ferr := remote.FetchContext(ctx, &git.FetchOptions{
 			RemoteName: "origin",
 			RefSpecs:   specs,
 			Auth:       auth,
 			Tags:       git.NoTags,
-			// SHALLOW (depth 1) — bounds memory to ONE snapshot, not the branch's whole
-			// history. A full fetch of a real repo unpacks its entire pack into the
-			// in-memory storer: measured 787 MiB heap / 742 MB RSS for uzi's 131 MiB pack,
-			// which OOM-killed the 512Mi api pod at every checkpoint (PRD #122 M8, found in
-			// the first real-forge deploy — the unit tests use a 1-commit local fixture,
-			// where depth is a no-op, so they never caught it). Depth 1 fetches only each
-			// wanted ref's TIP snapshot — the base objects the worker's non-thin delta
+			// SHALLOW (depth 1) — bounds the fetch to ONE snapshot, not the branch's whole
+			// history. A full fetch of a real repo unpacked its entire pack into the
+			// in-memory storer this code once used: measured 787 MiB heap / 742 MB RSS for
+			// uzi's 131 MiB pack, which OOM-killed the 512Mi api pod at every checkpoint (PRD
+			// #122 M8, found in the first real-forge deploy — the unit tests use a 1-commit
+			// local fixture, where depth is a no-op, so they never caught it). Depth 1 fetches
+			// only each wanted ref's TIP snapshot — the base objects the worker's non-thin delta
 			// pack references. Ancestry walks may encounter missing parents on side paths;
 			// they continue other paths and require positive reach of the fetched base.
-			// Measured with depth 1: 47 MiB heap / 194 MB RSS
-			// including the push. Validated against gitlab.example.com before shipping.
 			Depth: 1,
 		})
+		fetchedOK = ferr == nil
+		return ferr
 	}
-	return fetchWanted(ctx, list, fetch, want)
+	fetched, err = fetchWanted(ctx, list, fetch, want)
+	if err != nil {
+		return nil, err
+	}
+	if !fetchedOK {
+		return fetched, nil
+	}
+	if ierr := store.installPending(ctx); ierr != nil {
+		// A context that ended during the install wins, as at every other stage (#4223).
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("pushbroker: fetch: %w", ctxErr)
+		}
+		return nil, ierr
+	}
+	return fetched, nil
 }
 
 // fetchWanted is fetchWantedRefs with the list and fetch stages injected (tests drive the
-// stage results directly). Once a stage returns and ctx has ended, it returns the context
+// stage results directly). It returns the set of destination refs it requested: the advertised
+// subset of want. Once a stage returns and ctx has ended, it returns the context
 // error (wrapped with the stage label) whatever the stage returned (#4223). A response that
 // races cancellation can be one the cancellation manufactured: net/http may hand go-git an
 // empty 200, which decodes as "empty input" at list and, at the upload-pack POST, as an
@@ -1253,16 +1365,16 @@ func fetchWantedRefs(ctx context.Context, remote *git.Remote, auth transport.Aut
 // a genuinely decoded advertisement.
 func fetchWanted(ctx context.Context, list func(context.Context) ([]*plumbing.Reference, error),
 	fetch func(context.Context, []config.RefSpec) error, want map[string]string,
-) error {
+) (map[string]bool, error) {
 	advertised, err := list(ctx)
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return fmt.Errorf("pushbroker: list: %w", ctxErr)
+		return nil, fmt.Errorf("pushbroker: list: %w", ctxErr)
 	}
 	if err != nil {
 		if errors.Is(err, transport.ErrEmptyRemoteRepository) {
-			return nil // nothing to fetch; the storer stays empty and tips resolve zero
+			return nil, nil // nothing to fetch; the store stays empty and tips resolve zero
 		}
-		return fmt.Errorf("pushbroker: list: %w", err)
+		return nil, fmt.Errorf("pushbroker: list: %w", err)
 	}
 	exists := make(map[plumbing.ReferenceName]bool, len(advertised))
 	for _, r := range advertised {
@@ -1270,24 +1382,26 @@ func fetchWanted(ctx context.Context, list func(context.Context) ([]*plumbing.Re
 	}
 
 	var specs []config.RefSpec
+	requested := make(map[string]bool, len(want))
 	for src, dst := range want {
 		if exists[plumbing.ReferenceName(src)] {
 			specs = append(specs, config.RefSpec("+"+src+":"+dst))
+			requested[dst] = true
 		}
 	}
 	if len(specs) == 0 {
-		return nil // none of the wanted refs exist on origin yet
+		return nil, nil // none of the wanted refs exist on origin yet
 	}
 	fetchErr := fetch(ctx, specs)
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return fmt.Errorf("pushbroker: fetch: %w", ctxErr)
+		return nil, fmt.Errorf("pushbroker: fetch: %w", ctxErr)
 	}
 	if fetchErr != nil &&
 		!errors.Is(fetchErr, git.NoErrAlreadyUpToDate) &&
 		!errors.Is(fetchErr, transport.ErrEmptyRemoteRepository) {
-		return fmt.Errorf("pushbroker: fetch: %w", fetchErr)
+		return nil, fmt.Errorf("pushbroker: fetch: %w", fetchErr)
 	}
-	return nil
+	return requested, nil
 }
 
 // pushRefSpec builds the checkpoint refspec in its DELIBERATELY NON-FORCED form —
@@ -1354,13 +1468,26 @@ func authFor(o Options) transport.AuthMethod {
 	return &githttp.BasicAuth{Username: o.Username, Password: o.PAT}
 }
 
-// resolveHash returns the hash a ref points at, or the zero hash if it is absent.
-func resolveHash(repo *git.Repository, name plumbing.ReferenceName) plumbing.Hash {
+// resolveExpected returns the hash a fetched ref points at. expected says whether the fetch
+// requested the ref (it was advertised): a ref that was not is absent by definition and is
+// never read, so the zero hash comes back without touching the store (a D/F-shaped name such
+// as "agent" beside "agent/issue-1" cannot produce ENOTDIR). A ref that was requested must
+// resolve to a non-zero hash: any failure to read it, a not-found answer included, fails the
+// call, because go-git turns every failed read of a loose ref into a packed-refs lookup that
+// answers "not found", and treating that as an absent ref would let the ancestry checks run
+// against nothing (a fail-open).
+func resolveExpected(repo *git.Repository, name plumbing.ReferenceName, expected bool) (plumbing.Hash, error) {
+	if !expected {
+		return plumbing.ZeroHash, nil
+	}
 	r, err := repo.Reference(name, true)
 	if err != nil {
-		return plumbing.ZeroHash
+		return plumbing.ZeroHash, fmt.Errorf("pushbroker: read fetched ref %s: %w", name, err)
 	}
-	return r.Hash()
+	if r.Hash().IsZero() {
+		return plumbing.ZeroHash, fmt.Errorf("pushbroker: fetched ref %s resolved to no object", name)
+	}
+	return r.Hash(), nil
 }
 
 // strictDescends reports whether base is reachable from declared, excluding equality.
