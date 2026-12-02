@@ -144,17 +144,19 @@ const (
 )
 
 type githubAppAuth struct {
-	config    GitHubAppCredential
-	key       *rsa.PrivateKey
-	apiURL    string
-	client    *http.Client
-	baseKey   string     // cache key of the stored connection credential this provider was built from
-	repoID    int64      // > 0 for a repository-scoped provider: mint and verify by this repository ID
-	refreshMu sync.Mutex // serializes token minting; never held with mu across an upstream call
-	mu        sync.Mutex // guards the fields below
-	token     string
-	expires   time.Time
-	slug      string
+	config  GitHubAppCredential
+	key     *rsa.PrivateKey
+	apiURL  string
+	client  *http.Client
+	baseKey string // cache key of the stored connection credential this provider was built from
+	repoID  int64  // > 0 for a repository-scoped provider: mint and verify by this repository ID
+	// refreshGate (capacity one) serializes token minting; a waiter gives up when its context ends.
+	// Never held with mu across an upstream call.
+	refreshGate chan struct{}
+	mu          sync.Mutex // guards the fields below
+	token       string
+	expires     time.Time
+	slug        string
 	// fullName is the "owner/name" GitHub returned for repoID at the last mint.
 	fullName      string
 	permissions   map[string]string
@@ -236,7 +238,7 @@ func newGitHubAppAuth(value, apiURL string, timeout time.Duration) (*githubAppAu
 	}
 	client := timeoutClient(timeout)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &githubAppAuth{config: c, key: key, apiURL: strings.TrimRight(apiURL, "/"), client: client, now: time.Now, secrets: []string{value, c.PrivateKey}}, nil
+	return &githubAppAuth{config: c, key: key, apiURL: strings.TrimRight(apiURL, "/"), client: client, now: time.Now, secrets: []string{value, c.PrivateKey}, refreshGate: make(chan struct{}, 1)}, nil
 }
 
 // secretValues always includes the held installation token, even after failed mints have rolled it
@@ -315,15 +317,22 @@ func (a *githubAppAuth) rememberSecret(value string) {
 }
 
 // credential returns a live installation token, minting one when the held token is within five
-// minutes of expiry. Refreshes are single-flight under refreshMu and a.mu is NOT held across the
+// minutes of expiry. Refreshes are single-flight under refreshGate and a.mu is NOT held across the
 // three upstream calls, so a cached read (and every other API call on the connection) never waits
 // on a refresh in progress.
 func (a *githubAppAuth) credential(ctx context.Context) (string, time.Time, error) {
 	if token, expires, ok := a.cachedCredential(); ok {
 		return token, expires, nil
 	}
-	a.refreshMu.Lock()
-	defer a.refreshMu.Unlock()
+	select {
+	case a.refreshGate <- struct{}{}:
+	case <-ctx.Done():
+		return "", time.Time{}, errors.New("github app: authentication request canceled")
+	}
+	defer func() { <-a.refreshGate }()
+	if ctx.Err() != nil {
+		return "", time.Time{}, errors.New("github app: authentication request canceled")
+	}
 	if token, expires, ok := a.cachedCredential(); ok {
 		return token, expires, nil
 	}

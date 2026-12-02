@@ -499,6 +499,46 @@ func TestGitHubAppRefreshDoesNotBlockOtherReaders(t *testing.T) {
 	}
 }
 
+// A caller waiting behind another caller's mint must give up when its own context ends, not
+// outlive its deadline (and a recovery item lease) until the first mint finishes. It must not
+// mint a second token either.
+func TestGitHubAppMintWaiterHonoursItsContext(t *testing.T) {
+	f := newAppAuthFixture(t)
+	inMint, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	f.serve = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/app/installations/73/access_tokens" {
+			once.Do(func() { close(inMint) })
+			<-release
+		}
+		return false
+	}
+	first := make(chan error, 1)
+	go func() { _, _, err := f.auth.credential(context.Background()); first <- err }()
+	<-inMint
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	waiter := make(chan error, 1)
+	go func() { _, _, err := f.auth.credential(ctx); waiter <- err }()
+	select {
+	case err := <-waiter:
+		if err == nil {
+			t.Error("a waiter whose context ended returned a token")
+		}
+	case <-time.After(700 * time.Millisecond):
+		close(release)
+		<-first
+		t.Fatal("a waiter outlived its context behind an in-flight mint")
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if got := f.mints.Load(); got != 1 {
+		t.Fatalf("mints = %d, want 1: the waiter must not mint", got)
+	}
+}
+
 func TestGitHubAppMintRejectsMissingNonpositiveDuplicateRepositoryIDs(t *testing.T) {
 	for name, repositories := range map[string][]map[string]any{
 		"missing-id":   {{"name": "widgets"}},

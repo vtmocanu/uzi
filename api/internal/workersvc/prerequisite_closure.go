@@ -289,13 +289,15 @@ func (b prerequisiteBinding) frozen(r store.RecoveryPrerequisiteClosure) bool {
 		r.ProjectID.Int64 == b.repo.ForgeProjectID && r.DefaultBranch == b.repo.DefaultBranch
 }
 func (s *Service) prerequisiteBinding(ctx context.Context, q PrerequisiteStore, r store.RecoveryPrerequisiteClosure, decrypt bool) (prerequisiteBinding, error) {
-	ctx, cancel := context.WithTimeout(ctx, prerequisiteDBTimeout)
+	// The database reads get the short DB timeout; the credential resolution below does not,
+	// since a cold App token mint is several sequential GitHub requests.
+	dbCtx, cancel := context.WithTimeout(ctx, prerequisiteDBTimeout)
 	defer cancel()
-	repo, err := q.GetRepoForUser(ctx, store.GetRepoForUserParams{ID: r.RepoID, UserID: r.UserID})
+	repo, err := q.GetRepoForUser(dbCtx, store.GetRepoForUserParams{ID: r.RepoID, UserID: r.UserID})
 	if err != nil {
 		return prerequisiteBinding{}, err
 	}
-	conn, err := q.GetForgeConnectionForUser(ctx, store.GetForgeConnectionForUserParams{ID: repo.ConnectionID, UserID: r.UserID})
+	conn, err := q.GetForgeConnectionForUser(dbCtx, store.GetForgeConnectionForUserParams{ID: repo.ConnectionID, UserID: r.UserID})
 	if err != nil {
 		return prerequisiteBinding{}, err
 	}
@@ -321,7 +323,14 @@ func (s *Service) prerequisiteBinding(ctx context.Context, q PrerequisiteStore, 
 		if err != nil {
 			return prerequisiteBinding{}, errors.New("prerequisite: credential unavailable")
 		}
-		token, _, err := forge.ResolveRepoGitCredentialWithExpiry(ctx, forge.Type(conn.ForgeType), conn.BaseUrl, string(plaintext),
+		// Resolve within the caller's item budget, stopping early enough to keep the marker
+		// reserve; the resolver's own 20s timeout never extends the caller's deadline.
+		resolveCtx, resolveCancel := ctx, context.CancelFunc(func() {})
+		if deadline, ok := ctx.Deadline(); ok {
+			resolveCtx, resolveCancel = context.WithDeadline(ctx, deadline.Add(-prerequisiteMarkerReserve))
+		}
+		defer resolveCancel()
+		token, _, err := forge.ResolveRepoGitCredentialWithExpiry(resolveCtx, forge.Type(conn.ForgeType), conn.BaseUrl, string(plaintext),
 			forge.GitRepo{Path: repo.PathWithNamespace, ID: repo.ForgeProjectID, CloneURL: b.clone}, 20*time.Second)
 		if err != nil {
 			return prerequisiteBinding{}, fmt.Errorf("prerequisite: credential could not be resolved: %w", err)
