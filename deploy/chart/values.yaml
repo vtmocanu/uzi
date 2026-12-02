@@ -306,8 +306,9 @@ api:
       # pushbroker) hold at most ONE live checkpoint upload plus up to FOUR held or terminal
       # publications at once. The live publish route admits one upload at a time per api
       # process (a request that finds the slot taken after a 3 s wait has its body drained
-      # and, once the drain completes, is answered 200 skipped "busy", not queued; an upload
-      # over the cap gets 413 and a drain that stalls past the deadline 408), and the
+      # and, once the drain completes, is answered 200 skipped "busy", not queued; a body over
+      # the cap gets 413, one not fully received by the deadline 408, any other read
+      # failure 400), and the
       # held-publication and terminal-preservation routes share a pool of 4 slots, one per
       # worker. Both caps are fixed in code, not chart values; a release that raises one
       # must raise this limit with it. How the single live slot is shared between runs is a
@@ -339,8 +340,9 @@ api:
       #
       # requests.memory above stays 320Mi, so the pod is burstable: running above that
       # request raises the api's eviction risk under node memory pressure. The evidence
-      # covers 5Gi and above; going below 5Gi, or raising a slot cap or a pack, object or
-      # advertisement limit, needs a re-measurement: see docs/configuration.md "API memory
+      # covers 5Gi and above; going below 5Gi, raising a slot cap or a pack, object or
+      # advertisement limit, or changing the broker request store's object cache or
+      # large-object threshold needs a re-measurement: see docs/configuration.md "API memory
       # budget" and scripts/broker-mem-evidence.sh.
       #
       # The chart renders the api's GOMEMLIMIT as 90% of this limit (since #4910; 5798205849

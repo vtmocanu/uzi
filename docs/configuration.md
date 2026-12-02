@@ -1634,7 +1634,7 @@ plus up to four held or terminal publications**, overlapping.
 
 | Route | Admission | Beyond the cap |
 |---|---|---|
-| Live checkpoint publish, `POST /api/worker/runs/{id}/publish` | One upload at a time per api process | A request waits up to 3 s for the slot. If it is still taken, the body is drained (capped at the 64 MiB pack limit, discarded as it arrives). Only a completed drain answers `200` `{"published": false, "ref": "", "skipped": "busy"}`: an upload over the cap answers `413` and a drain that stalls past the upload deadline answers `408`. It is not queued beyond that wait. |
+| Live checkpoint publish, `POST /api/worker/runs/{id}/publish` | One upload at a time per api process | A request waits up to 3 s for the slot. If it is still taken, the body is drained (capped at the 64 MiB pack limit, discarded as it arrives). Only a completed drain answers `200` `{"published": false, "ref": "", "skipped": "busy"}`: a body over the cap answers `413`, one not fully received by the upload deadline `408`, and any other read failure `400`. It is not queued beyond that wait. |
 | Held publication and terminal preservation, `POST /api/worker/runs/{id}/held-publication` and `.../terminal-preservation` | One pool of 4 per api process, and one in flight per authenticated worker | `429` `busy` with `Retry-After: 5`, before the body is read (the broker's scratch can also refuse a request after it; see [When the scratch is full](#when-the-scratch-is-full-busy)). |
 
 The live slot is taken before the body is read and held until the publish returns (its
@@ -1660,11 +1660,12 @@ every 10 ms, so the Go heap and the cgroup's memory are recorded separately.
   gate (12.5 to 16.6 MiB in the scratch-write control's records, both trees); the idle
   `memory.current` in the same records is 12.7 to 18.1 MiB.
 - **Every figure is one sample.** The 25 cases of the confirmation selection (below) ran at
-  8 GiB, 6 GiB and 5 GiB with the same binary and fixtures, and the same case differs between
-  those sets by up to 131.4 MiB in gate Δ (`mix-a`) and 130.9 MiB in `memory.peak`
+  8 GiB, 6 GiB and 5 GiB with the same binary and fixtures. The 24 other than `selftest-oom`
+  (which is driven to each limit by design) differ between those sets by up to 131.4 MiB in
+  gate Δ (`mix-a`) and 130.9 MiB in `memory.peak`
   (`hmix-full-D50x32`). The six cases that drive `G` and Δ_max (the three depth-50 singles,
   `hmix-full-D50x32` and, for `P_svc`, `hmix-full-O64` and `mix-c`) vary by 3.3% to 10.4% of
-  their mean gate Δ between the sets, and the largest relative range of any case is 12.3%.
+  their mean gate Δ between the sets, and the largest relative range of those 24 cases is 12.3%.
   The comparison column is the in-memory object store this change replaced, built from the
   commit before it.
 - **What ran.** The candidate and the in-memory store each ran the full matrix at 8 GiB (60
@@ -1770,7 +1771,8 @@ G          = B + max(Δ_additive, Δ_max) = 320 + 3484.7      = 3804.7 MiB  (3.7
 The figures come from unrounded byte counts, so recomputing from the rounded terms above
 differs by a fraction of a MiB. `B = 320 MiB` is the api's scheduling request, **assumed** as
 its baseline and not measured here. `Δ_max` is the largest gate Δ of the 58 candidate 8 GiB
-records other than the harness self-test and the scratch-write control: the full-path mix of
+records other than the harness self-test (driven to the limit by design) and the scratch-write
+control (it writes scratch with no publication; its gate Δ is about 1054 MiB): the full-path mix of
 one live, two held and two terminal publications on the depth-50 fixture (`hmix-full-D50x32`).
 It is also the largest case in the 6 GiB and 5 GiB sets (2976.3 and 2962.9 MiB). **`G` binds on
 the additive model, not on a measured case**: on that fixture the additive sum is 391.7 MiB
@@ -1856,8 +1858,11 @@ written back as fast as they are produced.
 
 ### Tested range and what is not bounded
 
-The budget is sized from measurements in the ranges below, not from a bound on memory, and
-the axes were measured one at a time except where the overlap row names a mix. R1 and R8 are
+The budget is sized from measurements in the ranges below, not from a bound on memory. The
+fetched-repository axes (delta depth, object size, object count, tip bytes, advertised refs)
+were not crossed with one another except as the depth row says; every single carried the
+near-cap worker pack, the terminal-body cases ran on the 64 MiB-tip and depth-50 fixtures,
+and the overlap row names the mixes. R1 and R8 are
 residual risks, described under the table:
 
 | Axis | Tested up to | Beyond it |
@@ -1875,8 +1880,8 @@ The two live-only overlap cases, `hmix-live4` and `hmix-live4p`, each send four 
 a near-cap pack at once, on the 64 MiB-tip and the depth-50 fixtures:
 
 - **`hmix-live4`** is the original 4-upload case, narrower than production. The slot wait is
-  forced to 0 and the first upload goes 400 ms ahead. The other three uploads are sent and
-  refused at once, and their bodies stall after 1 MiB until the first is answered, so one is
+  forced to 0 and the first upload goes 400 ms ahead. The other three are routed to the busy
+  drain at once, and their bodies stall after 1 MiB until the first is answered, so one is
   admitted and three are drained busy, with all four active at the peak. On the candidate at
   8 GiB its gate Δ is 383.1 MiB (64 MiB-tip) and 678.2 MiB (depth-50).
 - **`hmix-live4p`** is an added variant at production timing: the service's own 3 s slot wait,
@@ -1916,7 +1921,8 @@ The full decision record, the risks R1 to R8 and the alternatives are in
 The evidence covers limits of 5Gi and above: `5Gi`, `6Gi` and `8Gi` were run and passed all
 three rules (`selftest-oom` is excluded from the second and third, as above). `4Gi` was not
 run, and its `G` share (103.2%) fails the first rule. Going below
-`5Gi`, or raising a slot cap or a pack, object or advertisement limit, needs a re-measurement:
+`5Gi`, raising a slot cap or a pack, object or advertisement limit, or changing the broker
+request store's object cache or large-object threshold needs a re-measurement:
 run the harness again first. It needs Docker, git (with `http-backend`) and the Go toolchain on a
 Linux host with at least as much free memory as the limit you test; it builds static test
 binaries, starts a throwaway Postgres container for the full-path cases and removes only what

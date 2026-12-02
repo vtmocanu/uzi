@@ -248,8 +248,8 @@ this is [docs/configuration.md](../docs/configuration.md#api-memory-budget-issue
    admits one upload per api process. A request that finds the slot taken after a 3 s wait
    has its body drained (capped at the pack limit, never buffered) and, once the drain
    completes, gets `200` `{"published": false, "ref": "", "skipped": "busy"}` rather than
-   queueing (an upload over the cap gets `413` and a drain that stalls past the upload
-   deadline `408`, as the admitted path's body read would answer): the live
+   queueing (a body over the cap gets `413`, one not fully received by the upload deadline
+   `408` and any other read failure `400`, as the admitted path's body read would answer): the live
    checkpoint is best effort, and the worker sends a busy skip once, records no tip and never
    treats it as confirmed, so a later checkpoint attempt publishes the work. The slot is taken
    before the body is read and held through the publish's return, its detached tail included,
@@ -267,7 +267,9 @@ this is [docs/configuration.md](../docs/configuration.md#api-memory-budget-issue
    passed: `5Gi` passed the same checks, and `4Gi` was not run. `6Gi` was kept over `5Gi`
    because, under the noise-sensitive `G` (4047.5 MiB, each `P` term at its largest over the
    8, 6 and 5 GiB sets), `5Gi` sits at 87.8% of 90% of its limit against 73.2% at `6Gi`, and
-   `B` = 320 MiB is an assumed, unmeasured baseline.
+   `B` = 320 MiB is an assumed, unmeasured baseline. Going below `5Gi`, raising a slot cap or
+   a pack, object or advertisement limit, or changing the request store's object cache or
+   large-object threshold needs a re-measurement with `scripts/broker-mem-evidence.sh`.
 
 ### Stated ceiling and tested range
 
@@ -295,8 +297,8 @@ at 32 MiB objects; depth 50 of 32 MiB objects is 448.4 MiB, against 2811.7 MiB b
 
 `hmix-live4p` is an added production-timing variant of `hmix-live4`, the original 4-upload
 case, which forces the slot wait to 0, sends the first upload 400 ms ahead and stalls the
-bodies of the other three after 1 MiB until the first is answered (they are sent and refused
-at once; a narrower case than production). `hmix-live4p` records
+bodies of the other three after 1 MiB until the first is answered (they are routed to the busy
+drain at once; a narrower case than production). `hmix-live4p` records
 the admitted and busy counts and requires that every busy body drain overlaps an admitted
 request, and it deliberately does not require all four uploads to be active at the peak: a
 busy request answers after the 3 s wait while the admitted publish runs longer. At 8 GiB the
@@ -308,7 +310,7 @@ for the two cases; the in-memory store admits all four uploads (1880.7 and 1806.
 
 The budget covers overlapping live, held and terminal publications. Measured for #4910 on one
 host (Linux 6.12, ext4, Go 1.27.4), one container per case, `GOMEMLIMIT` at 90%, single
-samples that vary by up to 131 MiB between the 8, 6 and 5 GiB sets (3.3% to 10.4% of the mean
+samples that vary, outside the self-test, by up to 131 MiB between the 8, 6 and 5 GiB sets (3.3% to 10.4% of the mean
 gate Δ on the six cases that drive `G`: the three depth-50 singles, `hmix-full-D50x32` and, for
 `P_svc`, `hmix-full-O64` and `mix-c`), with `scripts/broker-mem-evidence.sh`. The runs were
 the candidate and the in-memory store on the full 60-case matrix at 8 GiB (the in-memory
