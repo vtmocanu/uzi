@@ -8,8 +8,9 @@
 -- pairs with, as that snapshot sees it. A write whose snapshot predates a newer park (or an
 -- uncommitted Resume) can therefore still insert a row stamped with the older episode, and the
 -- statement can fail (a timeout, 23503 when the run is deleted mid-write, and 40001 only under a
--- REPEATABLE READ or SERIALIZABLE default, when a concurrent writer locked the run row or wrote this
--- evidence row first; the park then stands without its evidence). ON CONFLICT never
+-- REPEATABLE READ or SERIALIZABLE default, e.g. when a concurrent writer locked the run row or wrote
+-- this evidence row first; nothing is written, and a park that is still current shows the fallback).
+-- ON CONFLICT never
 -- lets an older stamp replace a newer row. RecoveryWaitEvidenceForOwner shows a row only while its
 -- stamp and pairing match the loaded run: that reader check is load-bearing and must not be removed.
 -- The variable is kept only when it names a SECRET delivery receipt of THIS run (retired versions

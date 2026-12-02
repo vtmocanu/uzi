@@ -376,9 +376,10 @@ func (s *Service) storeRecoveryWaitEvidence(base context.Context, runID uuid.UUI
 	case err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
 		slog.Warn("recovery wait evidence: write timed out", "run", runID)
 	case err != nil && errors.As(err, &pgErr) && pgErr.Code == sqlStateSerializationFailure:
-		// Only under a REPEATABLE READ or SERIALIZABLE default: a concurrent writer locked the run row
-		// (whether or not it moved the park) or wrote this evidence row first. Nothing was written; the
-		// park stands and the owner sees the fallback, the outcome D11 accepts for a lost write.
+		// Only under a REPEATABLE READ or SERIALIZABLE default, e.g. a concurrent writer locked the run
+		// row (whether or not it moved the park) or wrote this evidence row first. Nothing was written:
+		// the run keeps what the concurrent writer left, and a park that is still current shows the
+		// owner the fallback, the outcome D11 accepts for a lost write.
 		slog.Info("recovery wait evidence: write was a no-op (serialization failure)", "run", runID)
 	case err != nil:
 		slog.Warn("recovery wait evidence: write failed", "run", runID)
