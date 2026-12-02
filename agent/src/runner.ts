@@ -33224,7 +33224,10 @@ export class RunRunner {
       if (reread === undefined || reread.status !== "awaiting_approval" || reread.claim_generation !== generation ||
           reread.claim_released !== false || reread.gate_revision !== revision) stop(`${ended}_ownership_diverged`);
       recheck(`${ended}_read`);
-      if (ended === "timeout") throw new PlanRejectedError(PLAN_APPROVAL_TIMEOUT_REASON, revision);
+      // The owner deadline on the handoff route is a custody stop, never a failed report: the api admits a failed report
+      // carrying expected_gate_revision only under a stamped plan_rejected stop (workersvc SetRunState), which a timer never
+      // supplies. Custody, clone and hold stay; the next reclaim re-presents the gate.
+      if (ended === "timeout") stop("handoff_deadline_custody_stop");
       if (ended === "reject") {
         const verdict = steering.takeResumedGateEvent();
         if (verdict?.kind === "reject") throw new PlanRejectedError(verdict.reason, verdict.sourceGateRevision);

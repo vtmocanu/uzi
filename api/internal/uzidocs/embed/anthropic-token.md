@@ -436,8 +436,10 @@ regardless of the worker.
     then takes effect after you approve; that later-claim behaviour is not
     yet covered by a test.
 
-  Rejecting the plan, letting the approval time out, a definitive refusal of
-  the approval, or a trusted-execution refusal fails the run visibly.
+  Rejecting the plan, a definitive refusal of the approval, or a
+  trusted-execution refusal fails the run visibly. Letting the approval time
+  out does not fail it here: the worker stops with your work kept, and the
+  next reclaim presents the gate again.
 
   Not covered, and tracked in [#4158](https://github.com/vtmocanu/uzi/issues/4158)
   (which stays open): serving a token switch or a revision at that restart

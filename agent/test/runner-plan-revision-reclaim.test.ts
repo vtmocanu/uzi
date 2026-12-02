@@ -1590,10 +1590,44 @@ it("20: a handoff gate timeout after the row was readopted elsewhere is a custod
   assert.ok(rig.lines.some(l => (l as { reason?: string }).reason === "timeout_ownership_diverged"), "stopped at the ownership re-read");
 });
 
-it("20: a handoff gate timeout at the current gate still fails the run as today", async () => {
-  const { rig, done } = await presented({ runner: { planApprovalTimeoutMs: 1500, handoffOwnershipIntervalMs: 600_000 } });
+/** A presented handoff whose registration negotiated plan_revision_retry_v1, so a failed report carries expected_gate_revision. */
+async function presentedWithRevisionRetry(opts: Parameters<typeof handoffRig>[0] = {}) {
+  const rig = await handoffRig(opts);
+  await rig.park();
+  client.protocolFeatures = [...client.protocolFeatures, "plan_revision_retry_v1"];
+  const claim = rig.resume(2);
+  offerClaimed(rig, 2, claim);
+  const done = rig.runner.execute(claim);
+  assert.ok(await until(() => gates(rig.runId).length >= 1), "presented");
+  return { rig, claim, done };
+}
+
+it("20: a handoff gate deadline at the current gate is a custody stop: no failed report, the gate is left to the next reclaim", async () => {
+  const { rig, done } = await presentedWithRevisionRetry({ runner: { planApprovalTimeoutMs: 1500, handoffOwnershipIntervalMs: 600_000 } });
   assert.equal(await settled(done, 8000), true, "the flight ended");
-  assert.notEqual(failedWith(rig.runId), undefined, "the run was failed");
+  assertCustodyStop(rig, "handoff deadline");
+  assert.equal(wires(rig.runId).some(w => w.status === "failed"), false, "no failed report was sent at all");
+  assert.equal(api.handoffRequests.some(r => r.flag === "S2"), false, "no running");
+  assert.ok(rig.lines.some(l => (l as { reason?: string }).reason === "handoff_deadline_custody_stop"), "stopped on the deadline");
+});
+
+it("20: a reject whose fresh ownership read succeeds but names a newer claim generation is a custody stop, never a failed report", async () => {
+  const { rig, done } = await presented({ runner: { handoffOwnershipIntervalMs: 600_000 } });
+  api.setOwnershipStatus(rig.runId, "awaiting_approval", 3);
+  send(rig.runId, row("reject_plan", "not this one", { gate_binding: "bound", gate_revision: REVISION }));
+  assert.equal(await settled(done, 8000), true, "the flight ended");
+  assertCustodyStop(rig, "diverged generation");
+  assert.equal(wires(rig.runId).some(w => w.status === "failed"), false, "no failed report was sent");
+  assert.ok(rig.lines.some(l => (l as { reason?: string }).reason === "reject_ownership_diverged"), "stopped at the ownership re-read");
+});
+
+it("20: a current-gate reject with revision retry negotiated fails the run through the plan_rejected stop", async () => {
+  const { rig, done } = await presentedWithRevisionRetry({ runner: { handoffOwnershipIntervalMs: 600_000 } });
+  send(rig.runId, row("reject_plan", "not this one", { gate_binding: "bound", gate_revision: REVISION }));
+  assert.equal(await settled(done, 8000), true, "the flight ended");
+  assert.equal(failedWith(rig.runId), "not this one", "the failed report was applied with the owner's reason");
+  const failed = wires(rig.runId).filter(w => w.status === "failed");
+  assert.equal(failed.length >= 1 && failed.every(w => w.expected_gate_revision === REVISION), true, "fenced on the presented gate revision");
   assert.equal(rig.executor.starts.length, 0);
   assert.equal(api.handoffRequests.some(r => r.flag === "S2"), false);
 });

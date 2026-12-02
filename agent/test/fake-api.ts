@@ -2594,6 +2594,15 @@ export class FakeApi {
       gateRevision = verdict.revision;
       acceptedGate = verdict.gate;
     }
+    // The api's SetRunState (workersvc/service.go): an expected_gate_revision on a run whose stop_kind is not 'cancelled'
+    // is not applied on a non-admissible status (gateReportAdmissible), and a failed report carrying it is not applied
+    // unless stop_kind is 'plan_rejected'.
+    if (body.expected_gate_revision !== undefined && this.stopKindByRun.get(runId) !== "cancelled") {
+      const notApplied = () => send(res, 409, { applied: false, run: { id: runId, status: lastStatus ?? "running", hold_reason: null } });
+      if (lastStatus !== undefined && ["completed", "failed", "cancelled", "limit_wait", "pool_wait", "recovery_wait", "paused"].includes(lastStatus))
+        return notApplied();
+      if (body.status === "failed" && this.stopKindByRun.get(runId) !== "plan_rejected") return notApplied();
+    }
     if (this.planRevisionRetries && body.expected_gate_revision !== undefined &&
         body.expected_gate_revision !== this.gateByRun.get(runId)?.revision && !receiptReplay) {
       return send(res, 409, { reason: "stale_revision_source", run: { id: runId, status: lastStatus ?? "running" } });

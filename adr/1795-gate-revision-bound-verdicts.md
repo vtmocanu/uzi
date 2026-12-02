@@ -277,10 +277,11 @@ implementation turn, a recovery attempt or a provider call.
   `applied:false`.
 - **Custody stop.** Revise (revise keeps precedence over a buffered approve), a credential switch,
   an uncertain receipt, a legacy reply without receipts, an ownership change, pause, disk, wall
-  or shutdown before recovery, and any refusal or unknown answer to a flagged report end the
-  flight with the clone, journal, guarded inventory and recovery hold kept, and no failed report.
-  A reject, the approval timeout, a definitive refusal of the approval and a trusted-execution
-  refusal fail the run visibly, custody kept. A queued revise is not applied: the api still marks
+  or shutdown before recovery, the approval deadline, and any refusal or unknown answer to a flagged
+  report end the flight with the clone, journal, guarded inventory and recovery hold kept, and no
+  failed report (the api admits a failed report carrying `expected_gate_revision` only under a
+  stamped `plan_rejected` stop, which a deadline never has). A reject, a definitive refusal of the
+  approval and a trusted-execution refusal fail the run visibly, custody kept. A queued revise is not applied: the api still marks
   the gate retainable, so each reclaim stops again until the requeue cap (not proven by a test).
 - **Custody authority (worker side).** While the handoff is unrecovered, a worker-side authority
   refuses recovery-hold release, settle and FINAL for any generation below the protected
