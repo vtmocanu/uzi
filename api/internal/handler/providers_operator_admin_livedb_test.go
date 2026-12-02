@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -112,7 +113,29 @@ func TestOperatorKeyRoutesLiveDB(t *testing.T) {
 	s := newOpFx(t)
 	logs := captureProviderAudit(t)
 	id := s.op.ID
-	key := orgKeyFixture()
+	// Every synthetic key a set or replace writes is kept, so the audit log can be checked for all of them.
+	var written []string
+	newKey := func() string {
+		k := orgKeyFixture()
+		written = append(written, k)
+		return k
+	}
+	key := newKey()
+	// Each set or replace is followed by a read of the custody row, the oracle its audit line must match.
+	type keyWrite struct {
+		action string
+		keyID  uuid.UUID
+		keyRev int64
+	}
+	var writes []keyWrite
+	recordWrite := func(action string) {
+		t.Helper()
+		keyID, keyRev, _, ok := s.custody(t, id)
+		if !ok {
+			t.Fatalf("no custody row after %s", action)
+		}
+		writes = append(writes, keyWrite{action: action, keyID: keyID, keyRev: keyRev})
+	}
 
 	// A per-user-key definition, a personal provider and an unknown id: 409 for the first, 404 for the rest.
 	perUser := s.createShared(t, "peruser-"+uuid.NewString()[:8], "bearer")
@@ -165,6 +188,7 @@ func TestOperatorKeyRoutesLiveDB(t *testing.T) {
 		set.OperatorKey.SetAt == nil || set.OperatorKey.Probe != nil {
 		t.Fatalf("set = %d %s", rec.Code, rec.Body.String())
 	}
+	recordWrite("admin_key_set")
 	for _, leak := range []string{key, "ciphertext", "key_rev"} {
 		if strings.Contains(rec.Body.String(), leak) {
 			t.Errorf("the set response carries %q: %s", leak, rec.Body.String())
@@ -184,16 +208,18 @@ func TestOperatorKeyRoutesLiveDB(t *testing.T) {
 	}
 
 	// Replace keeps the enablement; disable and enable toggle it; a repeat is a 200 with no change.
-	if rep := s.mustPutOrgKey(t, id, orgKeyFixture()); !rep.OperatorKey.Enabled {
+	if rep := s.mustPutOrgKey(t, id, newKey()); !rep.OperatorKey.Enabled {
 		t.Errorf("replace = %+v", rep.OperatorKey)
 	}
+	recordWrite("admin_key_replace")
 	rec = s.adminDo(t, http.MethodPatch, opPath(id, "key", "enabled"), `{"enabled":false}`)
 	if d := decodeAdminProvider(t, rec); rec.Code != http.StatusOK || d.OperatorKey.Enabled || !d.OperatorKey.Present {
 		t.Fatalf("disable = %d %s", rec.Code, rec.Body.String())
 	}
-	if rep := s.mustPutOrgKey(t, id, orgKeyFixture()); rep.OperatorKey.Enabled {
+	if rep := s.mustPutOrgKey(t, id, newKey()); rep.OperatorKey.Enabled {
 		t.Errorf("a replace re-enabled a disabled key: %+v", rep.OperatorKey)
 	}
+	recordWrite("admin_key_replace")
 	rec = s.adminDo(t, http.MethodPatch, opPath(id, "key", "enabled"), `{"enabled":false}`)
 	if rec.Code != http.StatusOK {
 		t.Errorf("repeated disable = %d, want 200", rec.Code)
@@ -207,7 +233,8 @@ func TestOperatorKeyRoutesLiveDB(t *testing.T) {
 	if rec := s.adminDo(t, http.MethodPost, opPath(id, "retire"), ""); rec.Code != http.StatusOK {
 		t.Fatalf("retire = %d", rec.Code)
 	}
-	s.mustPutOrgKey(t, id, orgKeyFixture())
+	s.mustPutOrgKey(t, id, newKey())
+	recordWrite("admin_key_replace")
 	for _, call := range []struct{ method, suffix, body string }{
 		{http.MethodPatch, "/key/enabled", `{"enabled":false}`}, {http.MethodPatch, "/key/enabled", `{"enabled":true}`}, {http.MethodDelete, "/key", ""},
 	} {
@@ -218,7 +245,8 @@ func TestOperatorKeyRoutesLiveDB(t *testing.T) {
 	if got := s.adminGetID(t, id); got.OperatorKey == nil || got.OperatorKey.Present {
 		t.Errorf("after delete = %+v, want no key", got.OperatorKey)
 	}
-	s.mustPutOrgKey(t, id, orgKeyFixture())
+	s.mustPutOrgKey(t, id, newKey())
+	recordWrite("admin_key_set")
 
 	// Every write is audited with its own action and never with the key.
 	for action, n := range map[string]int{"admin_key_set": 2, "admin_key_replace": 3, "admin_key_disable": 3, "admin_key_enable": 2, "admin_key_delete": 1} {
@@ -226,8 +254,32 @@ func TestOperatorKeyRoutesLiveDB(t *testing.T) {
 			t.Errorf("%s audit lines = %d, want %d", action, got, n)
 		}
 	}
-	if strings.Contains(logs.String(), key) {
-		t.Error("the audit log carries the key")
+	// A set or replace audit line names the definition and the custody row it wrote (id and key_rev), read
+	// back from the table after each write, and never a key.
+	for _, action := range []string{"admin_key_set", "admin_key_replace"} {
+		var want []keyWrite
+		for _, w := range writes {
+			if w.action == action {
+				want = append(want, w)
+			}
+		}
+		lines := auditEvents(logs, action)
+		if len(lines) != len(want) {
+			t.Errorf("%s audit lines = %d, want %d", action, len(lines), len(want))
+			continue
+		}
+		for i, line := range lines {
+			got := fmt.Sprintf("provider_id=%s key_id=%s key_rev=%s", auditField(line, "provider_id"), auditField(line, "key_id"), auditField(line, "key_rev"))
+			exp := fmt.Sprintf("provider_id=%s key_id=%s key_rev=%d", id, want[i].keyID, want[i].keyRev)
+			if got != exp {
+				t.Errorf("%s audit line %d = %s, want %s", action, i+1, got, exp)
+			}
+		}
+	}
+	for i, k := range written {
+		if strings.Contains(logs.String(), k) {
+			t.Errorf("the audit log carries key %d of %d written", i+1, len(written))
+		}
 	}
 }
 
@@ -459,6 +511,21 @@ func TestOperatorProviderUnreachableLiveDB(t *testing.T) {
 	s.mustPutOrgKey(t, s.op.ID, orgKeyFixture())
 	id := s.op.ID
 	me := "/api/me/providers/" + id
+	// The custody row as the key write left it: no refusal below may replace, re-enable or disable it.
+	type custodyRow struct {
+		present, disabled bool
+		keyID             string
+		keyRev            int64
+	}
+	readCustody := func() custodyRow {
+		t.Helper()
+		keyID, keyRev, disabled, present := s.custody(t, id)
+		return custodyRow{present: present, disabled: disabled, keyID: keyID.String(), keyRev: keyRev}
+	}
+	custodyBefore := readCustody()
+	if !custodyBefore.present || custodyBefore.disabled {
+		t.Fatalf("custody after the key write = %+v, want a present, enabled row", custodyBefore)
+	}
 
 	for who, f := range map[string]providerFixture{"non-admin": s.b, "admin": s.admin} {
 		t.Run(who, func(t *testing.T) {
@@ -515,8 +582,8 @@ func TestOperatorProviderUnreachableLiveDB(t *testing.T) {
 	if n := len(s.gw.seenAuth()); n != 0 {
 		t.Errorf("the gateway saw %d request(s) from a user route", n)
 	}
-	if _, _, dis, ok := s.custody(t, id); !ok || dis {
-		t.Error("a user route changed the custody row")
+	if after := readCustody(); after != custodyBefore {
+		t.Errorf("a user route changed the custody row: %+v -> %+v", custodyBefore, after)
 	}
 	if n := countRows(t, s.sharedFx, `SELECT count(*) FROM user_secrets WHERE provider_id = $1`, id); n != 0 {
 		t.Errorf("a user route attached %d key(s) to the operator definition", n)

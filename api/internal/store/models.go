@@ -1100,18 +1100,19 @@ type MrReworkLedger struct {
 }
 
 type Notification struct {
-	ID               uuid.UUID          `json:"id"`
-	UserID           uuid.UUID          `json:"user_id"`
-	Kind             string             `json:"kind"`
-	Payload          []byte             `json:"payload"`
-	RunID            pgtype.UUID        `json:"run_id"`
-	ReviewID         pgtype.UUID        `json:"review_id"`
-	ReadAt           pgtype.Timestamptz `json:"read_at"`
-	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-	SlackRender      []byte             `json:"slack_render"`
-	SlackAttempts    int32              `json:"slack_attempts"`
-	SlackAttemptedAt pgtype.Timestamptz `json:"slack_attempted_at"`
-	SlackDeliveredAt pgtype.Timestamptz `json:"slack_delivered_at"`
+	ID                    uuid.UUID          `json:"id"`
+	UserID                uuid.UUID          `json:"user_id"`
+	Kind                  string             `json:"kind"`
+	Payload               []byte             `json:"payload"`
+	RunID                 pgtype.UUID        `json:"run_id"`
+	ReviewID              pgtype.UUID        `json:"review_id"`
+	ReadAt                pgtype.Timestamptz `json:"read_at"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	SlackRender           []byte             `json:"slack_render"`
+	SlackAttempts         int32              `json:"slack_attempts"`
+	SlackAttemptedAt      pgtype.Timestamptz `json:"slack_attempted_at"`
+	SlackDeliveredAt      pgtype.Timestamptz `json:"slack_delivered_at"`
+	SlackSuppressedReason pgtype.Text        `json:"slack_suppressed_reason"`
 }
 
 type OauthAuthorizeRequest struct {
@@ -2387,6 +2388,31 @@ type Skill struct {
 	ProductID   pgtype.UUID        `json:"product_id"`
 }
 
+type SlackHomeView struct {
+	InstallKey     string             `json:"install_key"`
+	SlackUserID    string             `json:"slack_user_id"`
+	UserID         uuid.UUID          `json:"user_id"`
+	LinkGeneration string             `json:"link_generation"`
+	HasRunData     bool               `json:"has_run_data"`
+	PendingPublish bool               `json:"pending_publish"`
+	AmbiguousUntil pgtype.Timestamptz `json:"ambiguous_until"`
+	PublishSeq     int64              `json:"publish_seq"`
+	PublishedAt    pgtype.Timestamptz `json:"published_at"`
+	LatestSendAt   pgtype.Timestamptz `json:"latest_send_at"`
+	LastClearAt    pgtype.Timestamptz `json:"last_clear_at"`
+	CheckedAt      pgtype.Timestamptz `json:"checked_at"`
+	ClearAttempts  int32              `json:"clear_attempts"`
+}
+
+type SlackNotifyPref struct {
+	UserID     uuid.UUID          `json:"user_id"`
+	Outcome    string             `json:"outcome"`
+	Progress   string             `json:"progress"`
+	Health     string             `json:"health"`
+	Automation string             `json:"automation"`
+	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+}
+
 type SlackRunMessage struct {
 	RunID                       uuid.UUID          `json:"run_id"`
 	ChannelID                   string             `json:"channel_id"`
@@ -2414,6 +2440,7 @@ type SlackRunMessage struct {
 	CardFinalAt                 pgtype.Timestamptz `json:"card_final_at"`
 	DeliveryInvalidatedAt       pgtype.Timestamptz `json:"delivery_invalidated_at"`
 	GateClosePending            bool               `json:"gate_close_pending"`
+	ParkSuppressedAt            pgtype.Timestamptz `json:"park_suppressed_at"`
 }
 
 type TaskReview struct {

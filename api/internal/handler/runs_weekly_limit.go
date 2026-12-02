@@ -2,7 +2,6 @@ package handler
 
 import (
 	"context"
-	"net/http"
 
 	"github.com/google/uuid"
 
@@ -45,8 +44,8 @@ func (h *Handler) weeklyLimitForViewer(ctx context.Context, viewer store.User, r
 
 // overlayWeeklyLimit sets weekly_limit on the viewer's own listed runs. rows are the run rows the items
 // were built from (the DTOs do not carry the bindings the block's structural exclusion reads).
-func (h *Handler) overlayWeeklyLimit(r *http.Request, viewer store.User, rows []store.Run, items []apitypes.RunListItemDTO) {
-	blocks := h.weeklyLimitForViewer(r.Context(), viewer, rows)
+func (h *Handler) overlayWeeklyLimit(ctx context.Context, viewer store.User, rows []store.Run, items []apitypes.RunListItemDTO) {
+	blocks := h.weeklyLimitForViewer(ctx, viewer, rows)
 	if len(blocks) == 0 {
 		return
 	}

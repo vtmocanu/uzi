@@ -41,6 +41,8 @@ vi.mock("../lib/api", async (importActual) => {
       getMyCodexRateLimits: vi.fn().mockResolvedValue({ accounts: [] }),
       // The Notifications section (a child of Settings) loads its own state.
       getMySlack: vi.fn(),
+      getMySlackPrefs: vi.fn(),
+      setMySlackPrefs: vi.fn(),
       // The user-level env card (PRD #4416 M4) loads its list on mount.
       listMyEnv: vi.fn().mockResolvedValue({
         variables: [],
@@ -123,6 +125,7 @@ beforeEach(() => {
   mockApi.getMySlack.mockResolvedValue({
     slack: { member_id: null, notify: true, resolved_id: null, confirmed: false, state: "unlinked", workspace: "connected" },
   });
+  mockApi.getMySlackPrefs.mockResolvedValue({ outcome: "ping", progress: "ping", health: "ping", automation: "ping" });
   mockAuth(baseUser);
 });
 

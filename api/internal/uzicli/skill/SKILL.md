@@ -187,6 +187,9 @@ uzi whoami
 uzi settings
 uzi settings get
 uzi settings reserve
+uzi settings slack
+uzi settings slack get
+uzi settings slack set [--outcome ping|card-only] [--progress ping|card-only] [--health ping|card-only] [--automation ping|off]
 uzi settings warning-margin <0..50|off>
 uzi settings codex-mode default|auto
 uzi settings harness-overflow on|off
@@ -396,7 +399,23 @@ uzi version
   The table also shows `Weekly usage reserve:` (`off`, or the threshold and whether
   running runs are paused), `Codex account mode:`, and `Harness overflow:`.
   `--json` carries `weekly_reserve_pct` (null = off), `weekly_reserve_pause_running`,
-  `codex_account_mode`, and `harness_overflow_enabled`.
+  `codex_account_mode`, and `harness_overflow_enabled`. The table also ends with a
+  `Slack pings:` summary line; it is left out when the server cannot answer the read
+  (an older server), and `--json` does not carry it.
+- `uzi settings slack get` — show which Slack events ping you: one line per class
+  (`Run finished (outcome)`, `Progress`, `Health`, `Automation`), each `ping me`,
+  `card only` or `off`, plus a line naming what always posts (decisions, holds that need
+  you, scope-capped completions, credential switches, account notices). `--json` returns
+  `{outcome, progress, health, automation}` with the wire values `ping`, `card_only`
+  and `off`. A new account pings for every class. `uzi settings slack` alone shows help.
+- `uzi settings slack set [--outcome ping|card-only] [--progress ping|card-only] [--health ping|card-only] [--automation ping|off]` —
+  choose, per class, a Slack ping or only the live run card (`card-only`, `card_only` is
+  accepted too); `--automation` takes `ping` or `off`. Only the flags you pass are sent
+  (a class you omit keeps its value) and at least one is required. Prints the resulting
+  preferences like `get` (`--json` the same object). Usage exit 2, with no request sent, on
+  no flag or a value the class does not accept (for example `--outcome off`,
+  `--automation card-only`, `digest-only`). A uzc_ token can run it; an `admin_ro` token
+  gets 403 (exit 3); a server without the route exits 4 (not found).
 - `uzi settings codex-mode default|auto` — choose how a NEW Codex run picks its login:
   `default` binds your default Codex login (today's behaviour), `auto` picks, at run
   creation, the pooled login picked by the operator's order (default: soonest weekly reset,

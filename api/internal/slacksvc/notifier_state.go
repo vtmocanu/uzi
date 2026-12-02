@@ -79,8 +79,11 @@ func (n *Notifier) handle(ctx context.Context, ev stateEvent) {
 	}
 
 	base, _ := n.baseURL(ctx)
+	// One preferences read per event, shared by every pass: a re-drive after an anchor swap
+	// decides on the same choice the first pass did.
+	prefs := n.prefsFor(ctx, rc.UserID)
 	for pass := 0; pass < maxAnchorPasses; pass++ {
-		if n.handlePass(ctx, rc, base) != stepMoved {
+		if n.handlePass(ctx, rc, base, prefs) != stepMoved {
 			return
 		}
 	}
@@ -90,8 +93,8 @@ func (n *Notifier) handle(ctx context.Context, ev stateEvent) {
 // handlePass drives one state event against the run's anchor as stored now. It reports stepMoved
 // when the anchor was replaced mid-event: the swap reset the gate and question, so the caller
 // drives the event again from the stored state and the gate and question re-post into the new
-// root's thread.
-func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRow, base string) step {
+// root's thread. prefs are the owner's notification preferences, read once for the whole event.
+func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRow, base string, prefs notifyPrefs) step {
 	// Issue #1324: a publication-phase forge park announces and stamps like a provider hold
 	// (post first, stamp only after a delivered post), under its own park kind.
 	pp := n.publicationParkOf(ctx, rc)
@@ -127,22 +130,26 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 			// A publication park also carries its own thread line (the hold's reason), posted
 			// to the fresh root; the marker is stamped only after it is delivered.
 			tblocks, tfallback, _ := publicationThreadBlocks(rc, *pp, base)
-			st, perr := n.sendAnchored(ctx, rc, &anchor, render, func(ch string) error {
+			// This first-root branch runs only without the live card (the card case returned above),
+			// and Card only needs the card, so held is false here today; the gate is kept so the site
+			// follows the same rule as every other thread post if that ever changes.
+			held := n.holdsBackRun(prefs, classOfParkReply(rc, pp, nil), rc)
+			st, perr := n.sendAnchored(ctx, rc, &anchor, render, heldOp(held, func(ch string) error {
 				_, e := n.poster.PostBlocks(ctx, ch, anchor.RootTs, tfallback, tblocks)
 				return e
-			})
+			}))
 			if st != stepOK {
 				return st
 			}
 			if perr != nil {
 				n.logf("post thread event", perr)
 			} else if recorded {
-				if st := n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, pp); st != stepOK {
+				if st := n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, pp, false); st != stepOK {
 					return st
 				}
 			}
 		case !announced || recorded:
-			if st := n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, nil); st != stepOK {
+			if st := n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, nil, false); st != stepOK {
 				return st
 			}
 		}
@@ -173,23 +180,47 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 			tblocks   []slack.Block
 			tfallback string
 			tok       bool
+			// tclass is the preference class of the line; a line that is not classified here is
+			// attention, which always posts.
+			tclass = classAttention
 		)
 		if !holdAnnounced {
 			if pp != nil {
 				tblocks, tfallback, tok = publicationThreadBlocks(rc, *pp, base)
+				tclass = classOfParkReply(rc, pp, nil)
 			} else {
-				tblocks, tfallback, tok = renderThreadBlocks(rc, base, n.weeklyLimitFor(ctx, rc))
-				if tok && rc.Status == "completed" {
+				wl := n.weeklyLimitFor(ctx, rc)
+				tblocks, tfallback, tok = renderThreadBlocks(rc, base, wl)
+				switch {
+				case !tok:
+				case rc.Status == "completed":
 					// Issue #3813: disclose a failed advisory Code cross-check on this same message.
-					tblocks, tfallback = withCodeCrossCheckAdvisory(tblocks, tfallback, n.codeCrossCheckAdvisory(ctx, rc))
+					advisory, aerr := n.codeCrossCheckAdvisoryErr(ctx, rc)
+					if aerr != nil {
+						n.logf("load code cross-check summary", aerr)
+					}
+					tblocks, tfallback = withCodeCrossCheckAdvisory(tblocks, tfallback, advisory)
+					tclass = classOfTerminal(rc, advisory, aerr != nil)
+				case isTerminalStatus(rc.Status):
+					tclass = classOfTerminal(rc, "", false)
+				default:
+					tclass = classOfParkReply(rc, nil, wl)
 				}
 			}
 		}
-		if tok && !holdAnnounced {
-			st, perr := n.sendAnchored(ctx, rc, &anchor, render, func(ch string) error {
+		// Card only holds a configurable line back by posting nothing for it; the markers below
+		// advance as they would after a delivery (PRD D4).
+		held := tok && !holdAnnounced && n.holdsBackRun(prefs, tclass, rc)
+		// An episode whose timed park reply Card only already held back is not announced late
+		// because the owner has since switched to Ping me (PRD D-i). The comparison is with
+		// this episode's start, never a flag: the marker of an older, resumed episode is stale.
+		replayed := tok && !holdAnnounced && pp == nil && rc.Status == "limit_wait" && tclass == classProgress &&
+			rc.StatusSince.Valid && anchor.ParkSuppressedAt.Valid && anchor.ParkSuppressedAt.Time.Equal(rc.StatusSince.Time)
+		if tok && !holdAnnounced && !replayed {
+			st, perr := n.sendAnchored(ctx, rc, &anchor, render, heldOp(held, func(ch string) error {
 				_, e := n.poster.PostBlocks(ctx, ch, anchor.RootTs, tfallback, tblocks)
 				return e
-			})
+			}))
 			if st != stepOK {
 				return st
 			}
@@ -198,7 +229,7 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 			} else if announced {
 				// For provider holds and publication parks, replace the prior marker only
 				// after delivery; a failed post stays retryable and a duplicate needs no write.
-				if st := n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, pp); st != stepOK {
+				if st := n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, pp, false); st != stepOK {
 					return st
 				}
 			}
@@ -206,15 +237,17 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 		// Resume-then-progress: consume a PRIOR park's marker before the milestone
 		// line (PRD #1116). Nonprovider parks retain the legacy recordLimitPause
 		// call after handleLimitResume, including when their thread post fails.
-		if st := n.handleLimitResume(ctx, rc, &anchor, render, base); st != stepOK {
+		if st := n.handleLimitResume(ctx, rc, &anchor, render, base, prefs); st != stepOK {
 			return st
 		}
 		if !announced {
-			if st := n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, nil); st != stepOK {
+			// A timed park whose reply Card only held back is stamped with the episode it held
+			// back (SetSlackRunLimitPauseSuppressed), so a later Ping me does not announce it.
+			if st := n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, nil, held && rc.Status == "limit_wait"); st != stepOK {
 				return st
 			}
 		}
-		if st := n.handleMilestone(ctx, rc, &anchor, render); st != stepOK {
+		if st := n.handleMilestone(ctx, rc, &anchor, render, prefs); st != stepOK {
 			return st
 		}
 	}
@@ -246,9 +279,15 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 // kind posts a resume line. The column has no CHECK, and forge parks without a publication phase
 // stay unrecorded.
 //
+// held (PRD #4849) marks a timed limit_wait park whose thread reply the owner's Card-only
+// preference held back: the marker and park_kind are then written together with
+// park_suppressed_at, the episode held back, in one statement. It has no effect for any other
+// park: a held-back timed publication park is stamped as usual and its late re-post is deduped
+// elsewhere (holdAnnounced on the owner episode), and paused holds are never held back.
+//
 // It reports stepStop when the fenced write matched no row (the anchor moved), so the caller ends
 // the event; every other outcome is stepOK.
-func (n *Notifier) recordLimitPause(ctx context.Context, rc store.GetSlackRunContextRow, channel, root string, pp *publicationPark) step {
+func (n *Notifier) recordLimitPause(ctx context.Context, rc store.GetSlackRunContextRow, channel, root string, pp *publicationPark, held bool) step {
 	kind := rc.Status
 	at := rc.StatusSince
 	switch {
@@ -260,7 +299,13 @@ func (n *Notifier) recordLimitPause(ctx context.Context, rc store.GetSlackRunCon
 	if !at.Valid {
 		at = pgtype.Timestamptz{Time: time.Now(), Valid: true}
 	}
-	if _, err := n.store.SetSlackRunLimitPause(ctx, store.SetSlackRunLimitPauseParams{RunID: rc.ID, ChannelID: channel, RootTs: root, At: at, ParkKind: pgconv.Text(kind)}); err != nil {
+	var err error
+	if held && pp == nil && kind == "limit_wait" && n.prefs != nil {
+		_, err = n.prefs.SetSlackRunLimitPauseSuppressed(ctx, store.SetSlackRunLimitPauseSuppressedParams{RunID: rc.ID, ChannelID: channel, RootTs: root, At: at, ParkKind: pgconv.Text(kind)})
+	} else {
+		_, err = n.store.SetSlackRunLimitPause(ctx, store.SetSlackRunLimitPauseParams{RunID: rc.ID, ChannelID: channel, RootTs: root, At: at, ParkKind: pgconv.Text(kind)})
+	}
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return stepStop
 		}
@@ -285,7 +330,7 @@ func (n *Notifier) recordLimitPause(ctx context.Context, rc store.GetSlackRunCon
 // re-park, pool_wait) it leaves the marker (D3).
 //
 // All best-effort: a failure is logged (redacted) and never affects the run.
-func (n *Notifier) handleLimitResume(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block), base string) step {
+func (n *Notifier) handleLimitResume(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block), base string, prefs notifyPrefs) step {
 	if !anchor.LimitPausedAt.Valid {
 		return stepOK
 	}
@@ -308,10 +353,13 @@ func (n *Notifier) handleLimitResume(ctx context.Context, rc store.GetSlackRunCo
 		// legacy row written before the column existed reads as a usage-limit park, keeping
 		// the exact #1116 wording.
 		blocks, fallback := resumeThreadBlocks(rc, waited, hasWait, base, anchor.ParkKind.String, switchedTo)
-		st, perr := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
+		// Card only holds a plain resume back (classOfResume); a resume that names a credential
+		// switch always posts. The marker is cleared either way.
+		held := n.holdsBackRun(prefs, classOfResume(switchedTo), rc)
+		st, perr := n.sendAnchored(ctx, rc, anchor, render, heldOp(held, func(ch string) error {
 			_, e := n.poster.PostBlocks(ctx, ch, anchor.RootTs, fallback, blocks)
 			return e
-		})
+		}))
 		if st != stepOK {
 			return st
 		}
@@ -1066,11 +1114,11 @@ func rootBlocksLabelled(rc store.GetSlackRunContextRow, base, emoji, label strin
 // weekly_reserve hold. It is a system park, not an owner or lead pause, so the notices name the
 // reserve and how it ends instead of the neutral owner-pause wording.
 func weeklyReserveHold(rc store.GetSlackRunContextRow) bool {
-	return rc.Status == "paused" && rc.HoldReason.Valid && rc.HoldReason.String == "weekly_reserve"
+	return glyphFactsOfRow(rc).weeklyReserveHold()
 }
 
 func providerHold(rc store.GetSlackRunContextRow) bool {
-	return rc.Status == "paused" && rc.HoldReason.Valid && rc.HoldReason.String == "provider_unavailable"
+	return glyphFactsOfRow(rc).providerHold()
 }
 
 // providerStateDetail uses only the stored provider projection. Generic recovery
@@ -1113,7 +1161,7 @@ func providerStateDetail(rc store.GetSlackRunContextRow) string {
 const spendLimitCause = "anthropic_spend_limit"
 
 func spendLimitHold(rc store.GetSlackRunContextRow) bool {
-	return rc.Status == "recovery_wait" && rc.RecoveryWaitCause.Valid && rc.RecoveryWaitCause.String == spendLimitCause
+	return glyphFactsOfRow(rc).spendLimitHold()
 }
 
 // spendLimitStateDetail names the owner's ways out of an Anthropic spend-limit hold. The switch
@@ -1220,7 +1268,7 @@ func milestoneCounts(rc store.GetSlackRunContextRow) (done, total int, ok bool) 
 // regressing/equal write, so a slow drain can never re-spam.
 //
 // All best-effort: a failure is logged (redacted) and never affects the run.
-func (n *Notifier) handleMilestone(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block)) step {
+func (n *Notifier) handleMilestone(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block), prefs notifyPrefs) step {
 	done, total, ok := milestoneCounts(rc)
 	if !ok {
 		return stepOK
@@ -1237,10 +1285,13 @@ func (n *Notifier) handleMilestone(ctx context.Context, rc store.GetSlackRunCont
 	if title := inProgressTitle(rc); title != "" {
 		line += " · working " + EscapeMrkdwn(title)
 	}
-	st, perr := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
+	// Card only holds the line back; the count still advances below, so switching back to Ping me
+	// does not replay it.
+	held := n.holdsBackRun(prefs, classOfMilestone, rc)
+	st, perr := n.sendAnchored(ctx, rc, anchor, render, heldOp(held, func(ch string) error {
 		_, e := n.poster.Post(ctx, ch, anchor.RootTs, ScrubSecrets(line))
 		return e
-	})
+	}))
 	if st != stepOK {
 		return st
 	}
@@ -1503,7 +1554,7 @@ func cancelledThreadBlocks(linkElem func() (slack.MixedElement, bool)) []slack.B
 // providerGatewayPark reports a provider-bound run's gateway-limit park (PRD #4320 module 5). The
 // type is server-allowlisted, so an exact comparison to one fixed literal is the whole check.
 func providerGatewayPark(rc store.GetSlackRunContextRow) bool {
-	return rc.RateLimitType.Valid && rc.RateLimitType.String == workersvc.RateLimitTypeProviderGatewayLimit
+	return glyphFactsOfRow(rc).providerGatewayPark()
 }
 
 // providerGatewayDetail is the context line of a provider gateway-limit park: when uzi retries (the
@@ -1511,15 +1562,21 @@ func providerGatewayPark(rc store.GetSlackRunContextRow) bool {
 // is recorded (the fourth gateway park onward). It names no subscription window or reset, and the
 // provider's name is not on the run context row yet, so the line says "your provider".
 func providerGatewayDetail(rc store.GetSlackRunContextRow) string {
+	return providerGatewayDetailOf(parkFactsOfRow(rc, nil, "", false))
+}
+
+// providerGatewayDetailOf is providerGatewayDetail over parkFacts, so the card, the thread and the
+// App Home word the park alike.
+func providerGatewayDetailOf(f parkFacts) string {
 	var b strings.Builder
-	if rc.RetryNotBefore.Valid {
+	if f.RetryNotBefore != nil {
 		fmt.Fprintf(&b, "your provider's gateway is rate limiting; retrying <!date^%d^{time}|%s>",
-			rc.RetryNotBefore.Time.Unix(), rc.RetryNotBefore.Time.UTC().Format("15:04 MST"))
+			f.RetryNotBefore.Unix(), f.RetryNotBefore.UTC().Format("15:04 MST"))
 	} else {
-		b.WriteString("your provider's gateway is rate limiting; waiting for you to resume from the run page or `uzi run resume " + rc.ID.String() + "`")
+		b.WriteString("your provider's gateway is rate limiting; waiting for you to resume from the run page or `uzi run resume " + f.ID.String() + "`")
 	}
-	if rc.LimitWaitCount > 1 {
-		fmt.Fprintf(&b, " (pause %d)", rc.LimitWaitCount)
+	if f.LimitWaitCount > 1 {
+		fmt.Fprintf(&b, " (pause %d)", f.LimitWaitCount)
 	}
 	return b.String()
 }
@@ -1647,13 +1704,72 @@ func slackHumanStopReason(rc store.GetSlackRunContextRow) string {
 // live there too, not glued onto the label. Human stops take precedence over
 // the needs-landing label and are classified by runpresentation.HumanStopReason.
 func statusGlyph(rc store.GetSlackRunContextRow) (emoji, label string) {
-	switch slackHumanStopReason(rc) {
+	return statusGlyphOf(glyphFactsOfRow(rc))
+}
+
+// glyphFacts is the part of a run's state the status glyph and the hold predicates read. The
+// notifier fills it from its run-context row (glyphFactsOfRow) and the App Home from the API's run
+// DTO (glyphFactsOfDTO), so every surface names a state through the one switch in statusGlyphOf.
+// A NULL or absent enum is "".
+type glyphFacts struct {
+	Status string
+	// StopKind is runs.stop_kind, the signal HumanStopReason classifies.
+	StopKind string
+	// HoldReason, RecoveryWaitCause and RateLimitType are the park enums.
+	HoldReason, RecoveryWaitCause, RateLimitType string
+	// LandingState is the derived landing bucket of a failed run (workersvc.DeriveLandingState).
+	LandingState string
+}
+
+func (f glyphFacts) iterationHold() bool {
+	return f.Status == "paused" && f.HoldReason == "iteration_budget_exhausted"
+}
+
+func (f glyphFacts) providerHold() bool {
+	return f.Status == "paused" && f.HoldReason == "provider_unavailable"
+}
+
+func (f glyphFacts) weeklyReserveHold() bool {
+	return f.Status == "paused" && f.HoldReason == "weekly_reserve"
+}
+
+func (f glyphFacts) spendLimitHold() bool {
+	return f.Status == "recovery_wait" && f.RecoveryWaitCause == spendLimitCause
+}
+
+func (f glyphFacts) providerGatewayPark() bool {
+	return f.RateLimitType == workersvc.RateLimitTypeProviderGatewayLimit
+}
+
+// glyphFactsOfRow reads the facts off the notifier's run-context row.
+func glyphFactsOfRow(rc store.GetSlackRunContextRow) glyphFacts {
+	return glyphFacts{
+		Status:            rc.Status,
+		StopKind:          pgStr(rc.StopKind),
+		HoldReason:        pgStr(rc.HoldReason),
+		RecoveryWaitCause: pgStr(rc.RecoveryWaitCause),
+		RateLimitType:     pgStr(rc.RateLimitType),
+		LandingState:      slackLandingState(rc),
+	}
+}
+
+// pgStr is a nullable text column's value, "" when NULL.
+func pgStr(t pgtype.Text) string {
+	if t.Valid {
+		return t.String
+	}
+	return ""
+}
+
+// statusGlyphOf is statusGlyph over glyphFacts.
+func statusGlyphOf(f glyphFacts) (emoji, label string) {
+	switch runpresentation.HumanStopReason(f.Status, f.StopKind) {
 	case "cancelled":
 		return "🚫", "Cancelled"
 	case "plan_rejected":
 		return "🚫", "Stopped (plan rejected)"
 	}
-	switch rc.Status {
+	switch f.Status {
 	case "queued":
 		return "⏳", "Queued"
 	case "claimed", "running":
@@ -1672,26 +1788,26 @@ func statusGlyph(rc store.GetSlackRunContextRow) (emoji, label string) {
 		// `awaiting_followup` on the root line (Slack has no _→space fallback).
 		return "💬", "Awaiting your follow-up"
 	case "limit_wait":
-		if providerGatewayPark(rc) {
+		if f.providerGatewayPark() {
 			return "⏸️", "Waiting · provider gateway rate limit"
 		}
 		return "⏸️", "Paused · usage limit"
 	case "paused":
-		if iterationHold(rc) {
+		if f.iterationHold() {
 			return "⚠️", "Iteration limit reached"
 		}
-		if providerHold(rc) {
+		if f.providerHold() {
 			return "⚠️", "Needs your attention · provider unavailable"
 		}
-		if weeklyReserveHold(rc) {
+		if f.weeklyReserveHold() {
 			return "⏸️", "Paused · weekly usage reserve"
 		}
-		return "", rc.Status
+		return "", f.Status
 	case "recovery_wait":
-		if spendLimitHold(rc) {
+		if f.spendLimitHold() {
 			return "⚠️", "Needs your attention · API spend limit"
 		}
-		if rc.RecoveryWaitCause.Valid && rc.RecoveryWaitCause.String == "provider_outage" {
+		if f.RecoveryWaitCause == "provider_outage" {
 			return "🔄", "Recovering · provider outage"
 		}
 		// issue #1197: recovery parks include timed retries and owner-held causes (#3509).
@@ -1707,14 +1823,14 @@ func statusGlyph(rc store.GetSlackRunContextRow) (emoji, label string) {
 		// issue #1418: name the "needs landing" bucket on the root/DM status line when the
 		// failed run's committed work is human-landable; keep the ❌ glyph. unrecoverable/none
 		// read as plain "Failed", exactly as before.
-		if slackLandingState(rc) == workersvc.LandingStateNeedsLanding {
+		if f.LandingState == workersvc.LandingStateNeedsLanding {
 			return "❌", "Failed — needs landing"
 		}
 		return "❌", "Failed"
 	default:
 		// An unknown enum keeps its raw string with no glyph, mirroring the old default
 		// arm — a byte-honest degrade rather than a fabricated emoji.
-		return "", rc.Status
+		return "", f.Status
 	}
 }
 
@@ -1785,7 +1901,7 @@ func iid(v pgtype.Int8) int64 {
 }
 
 func iterationHold(rc store.GetSlackRunContextRow) bool {
-	return rc.Status == "paused" && rc.HoldReason.Valid && rc.HoldReason.String == "iteration_budget_exhausted"
+	return glyphFactsOfRow(rc).iterationHold()
 }
 
 // iterationStateDetail uses the frozen wall budget only when every input is known.

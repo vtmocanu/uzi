@@ -873,6 +873,52 @@ func TestListLatestRunLeadConfigLiveDB(t *testing.T) {
 	}
 }
 
+// GetRunLeadConfigForGeneration returns the highest-seq row of the asked generation and phase, not
+// the latest-inserted one, and never a row of another phase or generation (#4789).
+func TestGetRunLeadConfigForGenerationHighestSeqLiveDB(t *testing.T) {
+	s := newLCScene(t)
+	run := s.run(lcRun{})
+	write := func(gen int64, phase string, seq int16, observed string) {
+		t.Helper()
+		p := s.reqOnly(run, gen, phase, seq)
+		p.ObservedModel, p.ObservedModelEvidence = txt(observed), txt("claude_init")
+		if res, err := s.q.RecordRunLeadConfig(s.ctx, p); err != nil || !res.Inserted {
+			t.Fatalf("write gen %d %s seq %d: %+v %v", gen, phase, seq, res, err)
+		}
+	}
+	get := func(gen int64, phase string) (RunLeadConfig, error) {
+		return s.q.GetRunLeadConfigForGeneration(s.ctx, GetRunLeadConfigForGenerationParams{RunID: run, ClaimGeneration: gen, Phase: phase})
+	}
+	// seq 2 is written BEFORE seq 1, so insertion order cannot stand in for seq order.
+	write(1, "plan", 2, "plan-seq-2")
+	write(1, "plan", 1, "plan-seq-1")
+	// Decoy: the other phase of the same generation at a higher seq.
+	write(1, "implement", 9, "decoy-other-phase")
+	// Decoy: a later generation, same phase, at a higher seq.
+	s.exec(`UPDATE runs SET claim_generation = 2 WHERE id = $1`, run)
+	write(2, "plan", 9, "decoy-other-generation")
+
+	got, err := get(1, "plan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Seq != 2 || got.ObservedModel.String != "plan-seq-2" || got.ClaimGeneration != 1 || got.Phase != "plan" {
+		t.Fatalf("generation 1 plan = seq %d gen %d phase %q observed %q, want seq 2 gen 1 plan observed plan-seq-2",
+			got.Seq, got.ClaimGeneration, got.Phase, got.ObservedModel.String)
+	}
+	// Each decoy is reachable only through its own key.
+	if got, err = get(1, "implement"); err != nil || got.ObservedModel.String != "decoy-other-phase" {
+		t.Fatalf("generation 1 implement: %+v %v", got, err)
+	}
+	if got, err = get(2, "plan"); err != nil || got.ObservedModel.String != "decoy-other-generation" {
+		t.Fatalf("generation 2 plan: %+v %v", got, err)
+	}
+	// A generation with no rows yields no row, never a fallback to another generation.
+	if got, err = get(3, "plan"); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("generation 3 plan: %+v %v, want pgx.ErrNoRows", got, err)
+	}
+}
+
 func leadcfgPhases() []string {
 	var out []string
 	for _, p := range leadcfg.Phases() {

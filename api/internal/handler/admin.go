@@ -70,10 +70,16 @@ func (h *Handler) PatchUser(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, pgx.ErrNoRows) {
 			httpx.Error(w, http.StatusNotFound, "user not found")
 		} else {
+			// The commit may have landed unconfirmed. No Slack id is known, so tell the Slack App
+			// Home only whose rows to re-check.
+			h.slackLinkChanged(id)
 			slog.Warn("activation failed", "phase", "set active", "owner", id)
 			httpx.Error(w, http.StatusServiceUnavailable, "account change could not be confirmed; retry")
 		}
 		return
 	}
+	// Deactivation ends this user's Home; reactivation may restore it. The Home's re-check decides
+	// which, so both directions report the user's Slack id.
+	h.slackLinkChanged(id, textValue(user.SlackResolvedID))
 	httpx.JSON(w, http.StatusOK, map[string]any{"user": toDTO(user)})
 }

@@ -418,6 +418,50 @@ func TestPersistTxThenPublishPersisted(t *testing.T) {
 	}
 }
 
+// TestNotifyPublishesKindFromRow: Notify hands the Slacker the notifications.kind of the row it
+// persisted (PRD #4849), whether or not the caller set one on the render.
+func TestNotifyPublishesKindFromRow(t *testing.T) {
+	fs := &fakeStore{}
+	slk := &fakeSlacker{order: &fs.order}
+	if _, err := New(fs, slk, 0, nil).Notify(context.Background(), Notification{
+		UserID: uuid.New(), Kind: "judge_review", Slack: &SlackRender{Title: "t"},
+	}); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	if slk.lastRender.Kind != "judge_review" {
+		t.Errorf("published Kind = %q, want judge_review", slk.lastRender.Kind)
+	}
+}
+
+// TestPublishPersistedPublishesKind: a caller that persists in its own transaction classifies
+// exactly like Notify. The row's kind wins; an empty row kind falls back to the notification's.
+func TestPublishPersistedPublishesKind(t *testing.T) {
+	cases := map[string]struct {
+		rowKind, nKind, want string
+	}{
+		"row kind":       {rowKind: "weekly_limit_warning", nKind: "weekly_limit_warning", want: "weekly_limit_warning"},
+		"row wins":       {rowKind: "from_row", nKind: "from_notification", want: "from_row"},
+		"empty row kind": {rowKind: "", nKind: "from_notification", want: "from_notification"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			fs := &fakeStore{}
+			slk := &fakeSlacker{order: &fs.order}
+			user := uuid.New()
+			row := store.Notification{ID: uuid.New(), UserID: user, Kind: tc.rowKind}
+			New(fs, slk, 0, nil).PublishPersisted(context.Background(), row, Notification{
+				UserID: user, Kind: tc.nKind, Slack: &SlackRender{Title: "t"},
+			})
+			if slk.calls != 1 {
+				t.Fatalf("Slacker calls = %d, want 1", slk.calls)
+			}
+			if slk.lastRender.Kind != tc.want {
+				t.Errorf("published Kind = %q, want %q", slk.lastRender.Kind, tc.want)
+			}
+		})
+	}
+}
+
 // TestPersistTxFailureEmitsNothing: an insert failure is returned and nothing else runs.
 func TestPersistTxFailureEmitsNothing(t *testing.T) {
 	fs := &fakeStore{insertErr: errors.New("insert failed")}
