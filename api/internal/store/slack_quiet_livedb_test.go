@@ -19,7 +19,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// PRD #4850 M1 store seam, against a REAL Postgres: migration 00594 (round trip and constraints),
+// PRD #4850 M1 store seam, against a REAL Postgres: migration 00595 (round trip and constraints),
 // the quiet-hours preference writes, the Slack zone fence, the deferred-item store with its bound,
 // the scheduled-send claims, finishes and recovery, the decision statements and the retention
 // deletes. Skipped unless UZI_TEST_DATABASE_URL points at a throwaway Postgres
@@ -228,7 +228,7 @@ func quietSlotText(w time.Time) string { return w.UTC().Format("2006-01-02T15:04
 
 // ---------------------------------------------------------------------------------------------
 
-// quietMigrationVersion returns the goose version of the 00594 migration by its file name, so a
+// quietMigrationVersion returns the goose version of the 00595 migration by its file name, so a
 // renumber at landing needs no edit here.
 func quietMigrationVersion(t *testing.T) int64 {
 	t.Helper()
