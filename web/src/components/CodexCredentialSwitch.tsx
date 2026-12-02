@@ -24,7 +24,7 @@ export function CodexCredentialSwitch(props: {
   const eligible = canSteer && run.harness === "codex" &&
     ["running", "awaiting_approval", "awaiting_input", "awaiting_followup"].includes(run.status) &&
     run.trigger_source !== "task_review" &&
-    !["chat", "judge", "job", "cross_check"].includes(run.kind);
+    !["chat", "judge", "job", "cross_check", "eval_holdout"].includes(run.kind);
   // Unmounting the editor drops its fetch result and selection when eligibility changes.
   return eligible ? <CodexSwitchEditor key={run.id} {...props} /> : null;
 }

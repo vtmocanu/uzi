@@ -536,6 +536,79 @@ type EvalGrading struct {
 	ComparisonOrder           int32              `json:"comparison_order"`
 }
 
+type EvalHoldout struct {
+	EvalID               uuid.UUID          `json:"eval_id"`
+	Version              int32              `json:"version"`
+	BundleDigest         string             `json:"bundle_digest"`
+	ImageDigest          string             `json:"image_digest"`
+	BaseSha              string             `json:"base_sha"`
+	Ciphertext           []byte             `json:"ciphertext"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	VerificationAttempts int32              `json:"verification_attempts"`
+}
+
+type EvalHoldoutAttempt struct {
+	ID                  uuid.UUID          `json:"id"`
+	EvalID              uuid.UUID          `json:"eval_id"`
+	Version             int32              `json:"version"`
+	RunID               pgtype.UUID        `json:"run_id"`
+	WorkerID            pgtype.UUID        `json:"worker_id"`
+	ClaimGeneration     pgtype.Int8        `json:"claim_generation"`
+	PodUid              pgtype.Text        `json:"pod_uid"`
+	State               string             `json:"state"`
+	InstanceGeneration  int64              `json:"instance_generation"`
+	ImageGeneration     int64              `json:"image_generation"`
+	DeadlineAt          pgtype.Timestamptz `json:"deadline_at"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	TeardownConfirmedAt pgtype.Timestamptz `json:"teardown_confirmed_at"`
+	DeleteRequested     bool               `json:"delete_requested"`
+	JoinTokenHash       []byte             `json:"join_token_hash"`
+	PreparedImageDigest pgtype.Text        `json:"prepared_image_digest"`
+	ProfileVerifiedAt   pgtype.Timestamptz `json:"profile_verified_at"`
+	BundleReleasedAt    pgtype.Timestamptz `json:"bundle_released_at"`
+	LaunchReservedAt    pgtype.Timestamptz `json:"launch_reserved_at"`
+	BundleValidatedAt   pgtype.Timestamptz `json:"bundle_validated_at"`
+}
+
+type EvalHoldoutImage struct {
+	Digest  string             `json:"digest"`
+	AddedBy pgtype.UUID        `json:"added_by"`
+	AddedAt pgtype.Timestamptz `json:"added_at"`
+}
+
+type EvalHoldoutPolicyGeneration struct {
+	PolicyKey  string `json:"policy_key"`
+	Generation int64  `json:"generation"`
+}
+
+type EvalHoldoutProvision struct {
+	AttemptID      uuid.UUID          `json:"attempt_id"`
+	Namespace      string             `json:"namespace"`
+	RunID          pgtype.UUID        `json:"run_id"`
+	WorkerID       pgtype.UUID        `json:"worker_id"`
+	ImageDigest    string             `json:"image_digest"`
+	Revision       int64              `json:"revision"`
+	SecretCreate   string             `json:"secret_create"`
+	SecretUid      string             `json:"secret_uid"`
+	PodCreate      string             `json:"pod_create"`
+	PodUid         string             `json:"pod_uid"`
+	NodeName       string             `json:"node_name"`
+	Bound          bool               `json:"bound"`
+	Stopping       bool               `json:"stopping"`
+	ProcessStopped bool               `json:"process_stopped"`
+	Stopped        bool               `json:"stopped"`
+	CleanedAt      pgtype.Timestamptz `json:"cleaned_at"`
+}
+
+type EvalHoldoutResult struct {
+	AttemptID uuid.UUID          `json:"attempt_id"`
+	Verdict   string             `json:"verdict"`
+	Reason    pgtype.Text        `json:"reason"`
+	TreeSha   pgtype.Text        `json:"tree_sha"`
+	ElapsedMs int32              `json:"elapsed_ms"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
 type EvalPreference struct {
 	EvalID          uuid.UUID   `json:"eval_id"`
 	Ordinal         int32       `json:"ordinal"`

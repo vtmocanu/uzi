@@ -103,6 +103,20 @@ spec:
           port: {{ include "uzi.workerAPIPort" . }}
     {{- end }}
 
+    {{- if .Values.workers.holdouts.workerImage }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.workers.holdouts.namespace | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: uzi-hosted-worker
+              app.kubernetes.io/component: holdout
+      ports:
+        - protocol: TCP
+          port: {{ include "uzi.workerAPIPort" . }}
+    {{- end }}
+
     {{- if include "uzi.isolatedLaneEnabled" . }}
     # 4. Isolated-lane worker pods (the THIRD worker namespace, PRD #1906 M6) -> api.
     #    Same AND-scoping as rules 2 and 3, and for the same reason rule 3 exists: a

@@ -9,7 +9,7 @@ import { planCrossCheckGateLabel } from "./crossCheckGate";
 import { openPrs, parkDisposition } from "./overview";
 import type { AdminRunsState } from "./useOverviewData";
 import { effectiveRunStatus, isAccountCooldownWaiting, isPlanningRun, isRevisingRun, parkLabel } from "./runBadge";
-import { runKindLabel } from "./runKind";
+import { isListedRunKind, runKindLabel } from "./runKind";
 import { stripUnsafeChars } from "./safeText";
 
 export type IssueStage =
@@ -31,8 +31,8 @@ export type LineStage = Exclude<IssueStage, "pr" | "none">;
 // so a finished job or task never reaches "other", and a run in a status this list does not
 // name falls through to "building" rather than dropping off the line.
 export function issueLineStage(run: RunSummaryItem, openPrIds: ReadonlySet<string>): IssueStage {
-  // The server lists exclude checker children; this keeps them off the line even if one leaked.
-  if (run.kind === "cross_check") return "none";
+  // Keep unlisted kinds off the line even if they arrive in a summary.
+  if (!isListedRunKind(run.kind)) return "none";
   if (isTerminalRun(run.status)) return openPrIds.has(run.id) ? "pr" : "none";
   if (run.kind !== "issue") return "other";
   // Before the status rules: a cooldown run can be claimed, running or awaiting approval,

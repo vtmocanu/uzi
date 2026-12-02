@@ -1,0 +1,159 @@
+{{- if .Values.workers.holdouts.workerImage }}
+{{- $holdout := .Values.workers.holdouts }}
+{{- if not (and .Values.workers.enabled .Values.workers.controller.enabled .Values.workers.docker.enabled .Values.workers.docker.rootless) }}
+{{- fail "holdout hosting requires hosted workers, a controller and the rootless Docker tier" }}
+{{- end }}
+{{- if not .Values.api.tls.enabled }}
+{{- fail "holdout custody requires the TLS worker API" }}
+{{- end }}
+{{- if not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}$" $holdout.workerImage) }}
+{{- fail "workers.holdouts.workerImage must be pinned by digest" }}
+{{- end }}
+{{- if not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}$" (include "uzi.workerDinDImage" . | trim)) }}
+{{- fail "holdout hosting requires a digest-pinned rootless Docker sidecar" }}
+{{- end }}
+{{- if or (eq $holdout.namespace $holdout.evidenceNamespace)
+          (has $holdout.namespace (list .Release.Namespace .Values.workers.namespace .Values.workers.docker.namespace .Values.workers.isolatedLane.namespace))
+          (has $holdout.evidenceNamespace (list .Release.Namespace .Values.workers.namespace .Values.workers.docker.namespace .Values.workers.isolatedLane.namespace)) }}
+{{- fail "holdout workloads and evidence require separate dedicated namespaces" }}
+{{- end }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $holdout.namespace | quote }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-20"
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $holdout.evidenceNamespace | quote }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-20"
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.workers.serviceAccountName }}
+  namespace: {{ $holdout.namespace | quote }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "uzi.fullname" . }}-holdout-resources
+  namespace: {{ $holdout.namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "secrets"]
+    verbs: ["get", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "uzi.fullname" . }}-holdout-resources
+  namespace: {{ $holdout.namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "uzi.fullname" . }}-holdout-resources
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.workers.controllerServiceAccountName }}
+    namespace: {{ .Release.Namespace | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "uzi.fullname" . }}-holdout-evidence
+  namespace: {{ $holdout.evidenceNamespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "uzi.fullname" . }}-holdout-evidence
+  namespace: {{ $holdout.evidenceNamespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "uzi.fullname" . }}-holdout-evidence
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.workers.controllerServiceAccountName }}
+    namespace: {{ .Release.Namespace | quote }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "uzi.fullname" . }}-holdout-egress
+  namespace: {{ $holdout.namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.workers.networkPolicy.dns.namespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.workers.networkPolicy.dns.podSelector | nindent 14 }}
+      ports:
+        {{- range .Values.workers.networkPolicy.dns.ports }}
+        - protocol: UDP
+          port: {{ . }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- include "uzi.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: api
+      ports:
+        - protocol: TCP
+          port: {{ include "uzi.workerAPIPort" . }}
+    {{- with $holdout.forgeCIDRs }}
+    - to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
+{{- end }}

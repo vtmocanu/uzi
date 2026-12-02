@@ -12,6 +12,8 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/storage/memory"
+
+	"github.com/vtmocanu/uzi/api/internal/gitpack"
 )
 
 var ErrPublicationCredential = errors.New("eval artifact contains repository credential")
@@ -31,19 +33,19 @@ func VerifyPublication(ctx context.Context, p Publication, base storer.EncodedOb
 	if err := validate(ctx, p.Patch, p.Pack, p.BaseSHA, p.TreeSHA, p.NeutralSHA, func(kind byte, body []byte) error {
 		o := &plumbing.MemoryObject{}
 		switch kind {
-		case commitObject:
+		case gitpack.CommitObject:
 			o.SetType(plumbing.CommitObject)
-		case treeObject:
+		case gitpack.TreeObject:
 			o.SetType(plumbing.TreeObject)
-		case blobObject:
+		case gitpack.BlobObject:
 			o.SetType(plumbing.BlobObject)
 		default:
-			return invalid("unsupported publication object type")
+			return gitpack.Invalid("unsupported publication object type")
 		}
 		_, _ = o.Write(body)
 		id := o.Hash()
 		if packed[id] {
-			return invalid("duplicate packed object")
+			return gitpack.Invalid("duplicate packed object")
 		}
 		packed[id] = true
 		_, err := incoming.SetEncodedObject(o)
@@ -54,7 +56,7 @@ func VerifyPublication(ctx context.Context, p Publication, base storer.EncodedOb
 	delete(packed, plumbing.NewHash(p.NeutralSHA))
 	parent, err := object.GetCommit(base, plumbing.NewHash(p.BaseSHA))
 	if err != nil {
-		return nil, invalid("pinned base commit unavailable")
+		return nil, gitpack.Invalid("pinned base commit unavailable")
 	}
 	old := treeWalk{ctx: ctx, source: base, objects: memory.NewStorage(), files: make(map[string]fileEntry), trees: make(map[plumbing.Hash][]object.TreeEntry)}
 	if err := old.walk(parent.TreeHash, "", 0); err != nil {
@@ -66,7 +68,7 @@ func VerifyPublication(ctx context.Context, p Publication, base storer.EncodedOb
 		return nil, err
 	}
 	if len(packed) != 0 {
-		return nil, invalid("unrelated packed objects")
+		return nil, gitpack.Invalid("unrelated packed objects")
 	}
 
 	changes := make(map[string]fileChange)
@@ -109,7 +111,7 @@ func (w *treeWalk) get(kind plumbing.ObjectType, id plumbing.Hash) (plumbing.Enc
 		o, err = w.fallback.EncodedObject(kind, id)
 	}
 	if err != nil || id.IsZero() || o.Hash() != id || o.Type() != kind {
-		return nil, invalid("tree closure object unavailable")
+		return nil, gitpack.Invalid("tree closure object unavailable")
 	}
 	delete(w.packed, id)
 	_, err = w.objects.SetEncodedObject(o)
@@ -128,7 +130,7 @@ func (w *treeWalk) walk(id plumbing.Hash, dir string, depth int) error {
 		return err
 	}
 	if depth != 0 && len(entries) == 0 {
-		return invalid("empty subtree")
+		return gitpack.Invalid("empty subtree")
 	}
 	if len(entries) > maxObjects-w.entries {
 		return ErrTooLarge
@@ -156,7 +158,7 @@ func (w *treeWalk) walk(id plumbing.Hash, dir string, depth int) error {
 			}
 			w.files[path] = fileEntry{id: entry.Hash, mode: entry.Mode}
 		default:
-			return invalid("unsupported tree entry mode")
+			return gitpack.Invalid("unsupported tree entry mode")
 		}
 	}
 	return nil
@@ -177,20 +179,20 @@ func (w *treeWalk) treeEntries(id plumbing.Hash) ([]object.TreeEntry, error) {
 	}
 	var tree object.Tree
 	if err := tree.Decode(o); err != nil {
-		return nil, invalid("tree encoding")
+		return nil, gitpack.Invalid("tree encoding")
 	}
 	if len(tree.Entries) > maxObjects-w.entries {
 		return nil, ErrTooLarge
 	}
 	var canonical plumbing.MemoryObject
 	if err := tree.Encode(&canonical); err != nil || canonical.Hash() != id {
-		return nil, invalid("noncanonical tree")
+		return nil, gitpack.Invalid("noncanonical tree")
 	}
 	names := make(map[string]bool, len(tree.Entries))
 	for _, entry := range tree.Entries {
 		name := entry.Name
 		if names[name] || name == "." || name == ".." || strings.EqualFold(name, ".git") || strings.Contains(name, "/") {
-			return nil, invalid("tree path")
+			return nil, gitpack.Invalid("tree path")
 		}
 		names[name] = true
 	}
