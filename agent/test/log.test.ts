@@ -257,7 +257,7 @@ describe("a guarded logger (PRD #4322 D33)", () => {
   it("a guarded logger shares the registry of the one it was derived from", () => {
     const { root, log } = guardedLogger();
     log.addSecret("shared-registry-secret-00");
-    assert.ok(!capture(() => root.info("x", { s: "shared-registry-secret-00" })).includes("shared-registry-secret-00"));
+    assert.equal(only(capture(() => root.info("x", { s: "shared-registry-secret-00" })))["s"], MASK);
   });
 
   it("guarding a guarded logger adds a guard: either key refuses, and both guards are told", () => {

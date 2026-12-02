@@ -22,7 +22,7 @@ import { PAYLOAD_WALK_LIMITS } from "../src/bounded-json.js";
 import { CODEX_USAGE_CHECKPOINT_EVENT, type CodexCrossCheck } from "../src/codex/cross-check.js";
 import { CrossCheckRunner } from "../src/cross-check-runner.js";
 import { createLogger, type Logger } from "../src/log.js";
-import { providerKeyShapeRefusal } from "../src/provider-verdict-guard.js";
+import { goHtmlEscaped, providerKeyShapeRefusal } from "../src/provider-verdict-guard.js";
 import { makeTextRedactor, providerKeyForms } from "../src/redact.js";
 import type { WorkerClient } from "../src/client.js";
 import type { GitCache } from "../src/git.js";
@@ -408,16 +408,18 @@ describe("the key-shape rule at the runner (PRD #4322 D38): a refused key is che
   it("the forms of a refused key are still registered with the logger before the first request, and evicted at the end", async () => {
     const key = 'gw-fixture-key"9f3a1c7e-xy';
     for (const engine of ENGINES) {
-      const events: string[] = [];
+      let heldOnFirstReport: Set<string> | undefined;
       const held = new Map<string, number>();
       const rec = recordingLogger();
       const log: Logger = { ...rec.logger,
-        addSecret: (s) => { events.push("add"); held.set(s, (held.get(s) ?? 0) + 1); },
+        addSecret: (s) => { held.set(s, (held.get(s) ?? 0) + 1); },
         removeSecret: (s) => { const n = held.get(s) ?? 0; if (n <= 1) held.delete(s); else held.set(s, n - 1); } };
-      const d = await drive({ engine, stage: "plan", key, log, hooks: { reportState: async () => { events.push("report"); } }, script: async () => planText });
+      const d = await drive({ engine, stage: "plan", key, log, hooks: {
+        reportState: async () => { heldOnFirstReport ??= new Set(held.keys()); },
+      }, script: async () => planText });
       assert.equal(d.ran, 0, engine);
-      assert.equal(events[0], "add", engine + ": the first thing the runner did was to register the key's forms");
-      assert.ok(events.indexOf("add") < events.indexOf("report"), engine);
+      assert.ok(heldOnFirstReport, engine + ": the worker reported state");
+      for (const form of providerKeyForms(key)) assert.ok(heldOnFirstReport.has(form), engine + ": a provider form was missing at the first state report");
       assert.deepEqual([...held.keys()], [], engine + ": and every registration was evicted");
     }
   });
@@ -850,7 +852,7 @@ describe("the sinks refuse on their own, with the production redaction taken out
 
   // Keys one the key forms spell differently (a slash) or Go's encoder escapes (&): the key-shape rule accepts both, so the frame is
   // the batcher's to refuse, in every spelling it could be sent.
-  for (const [engine, stage] of COMBOS) for (const [name, ch] of [["slash", "/"], ["ampersand", "&"]] as const) {
+  for (const [engine, stage] of COMBOS) for (const [name, ch] of [["slash", "/"], ["ampersands", "&segment&"]] as const) {
     it(`${engine} ${stage}: a key containing a ${name} in a usage frame is refused, in every spelling it could be sent`, async () => {
       const key = `gw-fixture-key${ch}9f3a1c7e-xy`;
       assert.equal(providerKeyShapeRefusal(key), undefined, "control: the key-shape rule accepts the key");
@@ -863,7 +865,7 @@ describe("the sinks refuse on their own, with the production redaction taken out
       } });
       assertRefused(d, stage);
       assert.equal(leaked(d, key), false);
-      assert.equal(JSON.stringify(d.posted).includes(key.replace("&", "\\u0026")), false, "nor as the api would write it");
+      assert.equal(goHtmlEscaped(JSON.stringify(d.posted)).includes(goHtmlEscaped(key)), false, "nor as the api would write it");
     });
   }
 

@@ -754,10 +754,12 @@ describe("a refused line ends the check as the fixed model error, never forwarde
     const t = build("plan");
     const outcome = t.start(); await installed(t);
     await feed(t, bytes(lineOf(initFrame())));
-    t.child.source.write(bytes(lineOf(resultFrame(VERDICT.plan)) + "{bad\n"));
+    const usage = { input_tokens: 17, output_tokens: 3 };
+    t.child.source.write(bytes(lineOf({ ...resultFrame(VERDICT.plan), usage }) + "{bad\n"));
     await refusedWith(outcome, "plan");
     assert.ok(t.seen.frames.some((f) => f["type"] === "result"), "the result frame was forwarded before the bad line");
-    assert.ok(t.usage.some((u) => u["event"] === "result"), "and processed: the refusal outranks a read result");
+    assert.deepEqual(t.usage.find((u) => u["event"] === "result")?.["usage"], usage,
+      "the SDK result was processed, not replaced by the cleanup usage frame");
   });
 });
 

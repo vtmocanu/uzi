@@ -78,8 +78,6 @@ const resultFrame = (result: unknown, over: Record<string, unknown> = {}): Recor
   ({ type: "result", subtype: "success", is_error: false, num_turns: 1, result, ...over });
 const assistantTool = (id: string, name: string, input: unknown = {}): Record<string, unknown> =>
   ({ type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "tool_use", id, name, input }] } });
-const userResult = (id: string, isError: boolean, content: string): Record<string, unknown> =>
-  ({ type: "user", parent_tool_use_id: null, message: { content: [{ type: "tool_result", tool_use_id: id, is_error: isError, content }] } });
 
 const APPROVE = JSON.stringify({ verdict: "approve", summary: "Anchors checked", items: [] });
 const FINDING = (detail: string): string => `{"id":"F1","severity":"minor","path":"a.ts","line":1,"title":"t","detail":${detail}}`;
@@ -695,18 +693,21 @@ describe("D34: the code checker's limits are kept on the provider path", () => {
       const events: Record<string, unknown>[] = [];
       const recorder = new CheckActivityRecorder((p) => { events.push(structuredClone(p)); }, { generation: 7 });
       recorder.attach(root, root);
+      let eventsAtAbort: Record<string, unknown>[] | undefined;
       const r = rig("code", (o) => (async function* () {
+        o.abortController!.signal.addEventListener("abort", () => { eventsAtAbort = [...events]; }, { once: true });
         yield initFrame();
         yield assistantTool("dup", "Read", { file_path: "anchor.ts" });
         assert.equal(await decide(o, "Read", "dup"), "allow");
         assert.notEqual(await decide(o, "Read", "dup"), "allow", "a repeated reservation is refused");
-        yield userResult("dup", true, "cross-check tool budget exceeded");
-        yield resultFrame(SHAPES.code.valid);
+        // The real stdout guard closes on abort, so no denied tool_result arrives.
       })(), { root, recorder });
       const err = await failure(r);
       assert.ok(err instanceof CrossCheckConfinementError);
       assert.equal(err.subreason, "tool_budget");
-      assert.deepEqual(events, [{ event: "check_activity", op: "read", outcome: "limit", path: "anchor.ts" }]);
+      const expected = [{ event: "check_activity", op: "read", outcome: "limit", path: "anchor.ts" }];
+      assert.deepEqual(eventsAtAbort, expected, "activity is settled before abort can disconnect stdout");
+      assert.deepEqual(events, expected);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 

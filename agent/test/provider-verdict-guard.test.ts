@@ -333,8 +333,11 @@ describe("the provider key guards' diagnostic codes", () => {
     assert.equal(texts.size, older.length + codes.length);
   });
   it("a thrown value that is not worker-created never carries one of them", () => {
-    for (const forged of [new Error("provider_key_residual"), Object.assign(new Error("x"), { code: "provider_key_sink" }), "provider_frame_bound"]) {
-      assert.equal(crossCheckDiagnostic(forged, "plan", "codex").code, "unknown_execution_error");
+    const text = "untrusted diagnostic fixture";
+    for (const forged of [new Error("provider_key_residual"), Object.assign(new Error(text), { code: "provider_key_sink" }), "provider_frame_bound"]) {
+      const diagnostic = crossCheckDiagnostic(forged, "plan", "codex");
+      assert.equal(diagnostic.code, "unknown_execution_error");
+      assert.equal(diagnostic.text, "Cross-check incomplete: execution error; specific cause not recorded.");
     }
   });
 });

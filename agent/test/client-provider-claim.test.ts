@@ -311,10 +311,14 @@ describe("the Claude checker capability leaves every other Claude provider kind 
       await client.register("provider-worker", undefined, undefined, undefined, [...caps]);
       for (const kind of ["job", "judge", "issue"]) {
         setBody(kind, { forge_pat: "", anthropic_oauth_token: "", provider: provider() });
-        assert.ok(await client.claimRun(), kind);
+        const claimed = await client.claimRun();
+        assert.equal(claimed?.secrets.provider?.engine, "claude", kind);
+        assert.equal(claimed?.secrets.provider?.credential, KEY, kind);
       }
       setBody("chat", { forge_pat: "", anthropic_oauth_token: "", provider: provider() });
-      assert.ok(await client.claimChat(), "chat");
+      const chat = await client.claimChat();
+      assert.equal(chat?.secrets.provider?.engine, "claude", "chat");
+      assert.equal(chat?.secrets.provider?.credential, KEY, "chat");
     });
   }
 
@@ -327,7 +331,9 @@ describe("the Claude checker capability leaves every other Claude provider kind 
     await client.register("provider-worker", undefined, undefined, undefined,
       [CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, ...EVAL_GRADE_CAPS]);
     evalBody();
-    assert.ok(await client.claimRun(), "the judge capability alone admits a Claude eval grade claim");
+    const grade = await client.claimRun();
+    assert.equal(grade?.secrets.provider?.engine, "claude");
+    assert.equal(grade?.secrets.provider?.credential, KEY);
     await client.register("provider-worker", undefined, undefined, undefined,
       [CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, ...EVAL_GRADE_CAPS]);
     evalBody();

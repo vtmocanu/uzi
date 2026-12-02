@@ -740,7 +740,9 @@ describe("provider-bound Codex checker: the pre-parse verdict guard", () => {
         await runnerOf(h, nullLogger(), { run: async (_c, _co, _h, _s, _u, confirm) => { confirm?.(); return textOf("plan", { value: esc }); } })
           .execute(vendorClaim());
         assert.equal(h.verdicts.length, 1);
-        assert.equal((h.verdicts[0] as { verdict: string }).verdict, "approve");
+        const submitted = h.verdicts[0] as { verdict: string; items: { summary: string }[] };
+        assert.equal(submitted.verdict, "approve");
+        assert.equal(submitted.items[0]?.summary, KEY);
       } finally { await h.cleanup(); }
     });
   });

@@ -233,14 +233,15 @@ export class CodeToolBudget {
   private readonly observed = new Set<string>();
   private readonly denied = new Set<string>();
   private exceeded = false;
-  constructor(private readonly abort: AbortController, private readonly carrier?: string) {}
+  constructor(private readonly abort: AbortController, private readonly carrier?: string,
+    private readonly onDenied?: (id: string) => void) {}
   /** Whether the budget hook refused this tool call (read-only; activity evidence maps it to `limit`). */
   wasDenied(id: string): boolean { return this.denied.has(id); }
-  private admit(id: unknown): boolean {
+  private admit(id: unknown, abortOnLimit = true): boolean {
     if (this.exceeded) return false;
     if (typeof id !== "string" || !id || (!this.ids.has(id) && this.ids.size >= 200)) {
       this.exceeded = true;
-      this.abort.abort(new CrossCheckConfinementError("tool_budget"));
+      if (abortOnLimit) this.abort.abort(new CrossCheckConfinementError("tool_budget"));
       return false;
     }
     this.ids.add(id);
@@ -252,9 +253,13 @@ export class CodeToolBudget {
     // The carrier ends the turn and is neither a read nor an effect: it is not counted, but an
     // already exceeded budget still refuses it (falls through to the deny path below).
     if (!this.exceeded && this.carrier !== undefined && input.tool_name === this.carrier) return {};
-    if (!this.executed.has(id) && this.admit(id)) { this.executed.add(id); return {}; }
+    if (!this.executed.has(id) && this.admit(id, false)) { this.executed.add(id); return {}; }
     this.exceeded = true;
-    if (typeof id === "string") this.denied.add(id);
+    if (typeof id === "string") {
+      this.denied.add(id);
+      // The abort closes provider stdout. Settle the pending call before its tool_result can be lost.
+      this.onDenied?.(id);
+    }
     this.abort.abort(new CrossCheckConfinementError("tool_budget"));
     return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny",
       permissionDecisionReason: "cross-check tool budget exceeded" } };
@@ -329,6 +334,11 @@ class ActivityMapper {
       if (frame?.["type"] === "assistant") this.onAssistant(frame);
       else if (frame?.["type"] === "user") this.onUser(frame);
     } catch { /* telemetry only */ }
+  }
+
+  settleDenied(id: string): void {
+    if (!this.begun.delete(id)) return;
+    try { this.recorder.settle(id, { outcome: "limit" }); } catch { /* telemetry only */ }
   }
 
   private onAssistant(frame: Record<string, unknown>): void {
@@ -585,7 +595,9 @@ export class ClaudeCrossCheck {
     // call sites (the options surface and the run loop's init check) and the read budget.
     const schema = grading || provider ? undefined : code ? CODE_VERDICT_SCHEMA : PLAN_VERDICT_SCHEMA;
     const surface = checkerSurface(schema !== undefined);
-    const budget = grading || code ? new CodeToolBudget(abort, schema !== undefined ? STRUCTURED_OUTPUT_CARRIER : undefined) : undefined;
+    let mapper: ActivityMapper | undefined;
+    const budget = grading || code ? new CodeToolBudget(abort, schema !== undefined ? STRUCTURED_OUTPUT_CARRIER : undefined,
+      provider && code && activity ? (id) => mapper?.settleDenied(id) : undefined) : undefined;
     // PRD #4322 D33: the frame bound and the guarded verdict apply to a provider-bound CHECK only; grading
     // and the vendor path are unchanged.
     const providerBound = provider !== undefined && !grading;
@@ -596,7 +608,7 @@ export class ClaudeCrossCheck {
       log.warn("cross-check Claude stdout refused", { reason });
       abort.abort(crossCheckExecutionError("provider_stdout_refused"));
     };
-    const mapper = activity ? new ActivityMapper(activity, checkout, budget) : undefined;
+    mapper = activity ? new ActivityMapper(activity, checkout, budget) : undefined;
     let usageInit = false;
     let resultPosted = false;
     let failed = true;
