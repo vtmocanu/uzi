@@ -2774,6 +2774,15 @@ export class WorkerClient {
         ? JSON.parse(await readCrossCheckText(res, 2 * 1024 * 1024, deadline,
           dedicated || marker === "cross_check" ? "claim" : undefined, steeringAllowance))
         : JSON.parse(await readBoundedText(res, CLAIM_RESPONSE_MAX_BYTES, true, deadline))) as ClaimResponse;
+      if (claim?.kind === "eval_holdout") {
+        // Completion admission can otherwise accept an identity with no recorded claim.
+        if (incarnation === this.completionIncarnation && terminalUUID(claim.run_id) &&
+            terminalGeneration(claim.claim_generation) && claim.claim_generation > 0) {
+          const key = `${claim.run_id}:${claim.claim_generation}`;
+          if (!ticket.exclusions.has(key)) this.rememberIneligibleCompletionClaim(key);
+        }
+        throw new Error("eval_holdout requires a dedicated claim lane");
+      }
       if (isRecord(claim) && (!Number.isSafeInteger(claim.worker_recovery_episode) ||
           (claim.worker_recovery_episode as number) < 0)) delete claim.worker_recovery_episode;
       if (isRecord(claim) && (!Number.isSafeInteger(claim.worker_recovery_owner_episode) ||
@@ -2874,12 +2883,7 @@ export class WorkerClient {
         if (ticket.exclusions.has(key)) {
           // This request preceded retirement of this exact identity.
         } else if (!eligible) {
-          if (this.completionReservations.has(key)) this.completionClaims.set(key, null);
-          else {
-            for (const bit of this.ineligibleCompletionClaimBits(key)) {
-              this.ineligibleCompletionClaims[bit >>> 3] = (this.ineligibleCompletionClaims[bit >>> 3] ?? 0) | (1 << (bit & 7));
-            }
-          }
+          this.rememberIneligibleCompletionClaim(key);
         } else if (this.allowCompletionBinding(key)) {
           const next = {
             repoId: repoId as string | undefined, forgeType: forgeType as string, branch: branch as string | undefined,
@@ -2902,7 +2906,9 @@ export class WorkerClient {
     const res = await this.fetchRaw("POST", path, {});
     if (res.status === 204) return null;
     if (res.status >= 400) throw await this.toError("POST", path, res);
-    const claim = JSON.parse(await readBoundedText(res, CLAIM_RESPONSE_MAX_BYTES, true)) as ChatClaimResponse;
+    const wire: unknown = JSON.parse(await readBoundedText(res, CLAIM_RESPONSE_MAX_BYTES, true));
+    if (isRecord(wire) && wire.kind === "eval_holdout") throw new Error("eval_holdout requires a dedicated claim lane");
+    const claim = wire as ChatClaimResponse;
     if (isRecord(claim) && (!Number.isSafeInteger(claim.worker_recovery_episode) ||
         (claim.worker_recovery_episode as number) < 0)) delete claim.worker_recovery_episode;
     if (isRecord(claim) && (!Number.isSafeInteger(claim.worker_recovery_owner_episode) ||
@@ -4166,7 +4172,6 @@ export class WorkerClient {
     return { ok: true, body: body as HeldPublicationResponse };
   }
 
-  /** Retry the same frozen upload once on a lost response or server failure. */
   async fetchEvalGradeInput(runId: string, generation: number, signal: AbortSignal) {
     const { response, deadline } = await this.evalGradeRequest("GET", runId, generation, signal);
     return decodeEvalGradeInput(JSON.parse(await readBoundedText(response, EVAL_GRADE_INPUT_LIMIT, true, deadline)));
@@ -4199,7 +4204,8 @@ export class WorkerClient {
     return { response, deadline };
   }
 
-  async uploadEvalArtifact(runId: string, generation: number, artifact: EvalArtifact, signal: AbortSignal): Promise<void> {
+  /** Retry the same frozen upload once on a lost response or server failure. */
+  async uploadEvalArtifact(runId: string, generation: number, artifact: EvalArtifact, signal: AbortSignal, scanProof?: string): Promise<void> {
     const oversized = "patchSize" in artifact;
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.token}`,
@@ -4216,6 +4222,7 @@ export class WorkerClient {
       headers["X-Eval-Head-Sha"] = artifact.head;
       headers["X-Eval-Tree-Sha"] = artifact.tree;
       headers["X-Eval-Neutral-Sha"] = artifact.neutral;
+      if (scanProof) headers["X-Eval-Publication-Scan"] = scanProof;
     }
     const body = oversized ? undefined : Buffer.concat([artifact.patch, artifact.pack]);
     const url = this.baseUrl + `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/eval-artifact`;
@@ -4545,6 +4552,16 @@ export class WorkerClient {
       reservation.tickets.add(ticket);
     }
     if (reservation.tickets.size === 0) this.completionReservations.delete(key);
+  }
+
+  private rememberIneligibleCompletionClaim(key: string): void {
+    if (this.completionReservations.has(key)) {
+      this.completionClaims.set(key, null);
+      return;
+    }
+    for (const bit of this.ineligibleCompletionClaimBits(key)) {
+      this.ineligibleCompletionClaims[bit >>> 3] = (this.ineligibleCompletionClaims[bit >>> 3] ?? 0) | (1 << (bit & 7));
+    }
   }
 
   private ineligibleCompletionClaimBits(key: string): number[] {

@@ -2,13 +2,27 @@ package slacksvc
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/slack-go/slack"
 )
+
+// ErrSlackNotSent marks a Poster failure raised before any request reached Slack, so the call
+// provably changed nothing there. Only the card writer's edit path relies on it (see
+// classifyCardEdit); the other Poster calls return their errors unwrapped.
+var ErrSlackNotSent = errors.New("slack: request not sent")
+
+// ErrSlackBotTokenNotConfigured is what a production poster call that needs the bot token returns
+// when none is set (the default state of a fresh install). It is not a fault: the App Home publisher
+// tells it apart (errors.Is) from a failing Slack or settings read, so an install with no token
+// stays quiet.
+var ErrSlackBotTokenNotConfigured = errors.New("slack: bot token not configured")
 
 // slackPoster is the production Poster: it builds a bot-token Web API client per
 // call from the CURRENT token (settings.SlackBotToken) so a hot token rotation is
@@ -17,24 +31,44 @@ type slackPoster struct {
 	botToken func(context.Context) (string, error)
 	client   *http.Client
 	apiURL   string       // "" = real Slack (set by tests)
-	budget   *SlackBudget // chat.update admission; nil = unlimited
+	budget   *SlackBudget // chat.update, views.publish and chat.getPermalink admission; nil = unlimited
+
+	// installKeys caches the resolved installation key per bot-token digest (InstallClient in
+	// home_poster.go). Guarded by installMu.
+	installMu   sync.Mutex
+	installKeys map[[sha256.Size]byte]string
 }
 
 // NewPoster builds the production Poster. botToken reads the current bot token;
 // client bounds the outbound calls (SlackHTTPTimeout). budget gates chat.update (Update and
-// UpdateBlocks) at the priority carried by WithSlackPriority; nil means unlimited.
+// UpdateBlocks), views.publish and chat.getPermalink (the App Home calls, kept off the Poster
+// interface: see home_poster.go) at the priority carried by WithSlackPriority; nil means unlimited.
 func NewPoster(botToken func(context.Context) (string, error), client *http.Client, budget *SlackBudget) Poster {
 	return &slackPoster{botToken: botToken, client: client, budget: budget}
 }
 
 func (p *slackPoster) api(ctx context.Context) (*slack.Client, error) {
-	tok, err := p.botToken(ctx)
+	tok, err := p.token(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if tok == "" {
-		return nil, errors.New("slack: bot token not configured")
+	return p.newClient(tok), nil
+}
+
+// token reads the CURRENT bot token (one read per call), refusing an unset one.
+func (p *slackPoster) token(ctx context.Context) (string, error) {
+	tok, err := p.botToken(ctx)
+	if err != nil {
+		return "", err
 	}
+	if tok == "" {
+		return "", ErrSlackBotTokenNotConfigured
+	}
+	return tok, nil
+}
+
+// newClient builds a Web API client for tok on the poster's HTTP client and API URL.
+func (p *slackPoster) newClient(tok string) *slack.Client {
 	opts := []slack.Option{}
 	if p.client != nil {
 		opts = append(opts, slack.OptionHTTPClient(p.client))
@@ -46,7 +80,7 @@ func (p *slackPoster) api(ctx context.Context) (*slack.Client, error) {
 		}
 		opts = append(opts, slack.OptionAPIURL(base))
 	}
-	return slack.New(tok, opts...), nil
+	return slack.New(tok, opts...)
 }
 
 // NextAdmission is when the chat.update budget next admits a write at prio (zero: unlimited).
@@ -107,10 +141,16 @@ func (p *slackPoster) PostBlocks(ctx context.Context, channelID, threadTS, fallb
 	return ts, err
 }
 
+// UpdateBlocks edits a message in place. A failure to get the bot client (the bot token cannot be
+// read or is unset) wraps ErrSlackNotSent with its cause kept, and the admission budget's refusal
+// is ErrSlackBudgetDenied, so a caller can tell those edits Slack never saw from one whose outcome
+// is unknown (a timeout, a 5xx, a dropped connection). A failure slack-go raises while building
+// its request is returned as it is, not wrapped: classifyCardEdit reads it as unknown, the safe
+// side (the root is tainted and a later forced redraw edits it again).
 func (p *slackPoster) UpdateBlocks(ctx context.Context, channelID, ts, fallbackText string, blocks []slack.Block) error {
 	c, err := p.api(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrSlackNotSent, err)
 	}
 	if !p.budget.Admit(MethodChatUpdate, slackPriority(ctx)) {
 		return ErrSlackBudgetDenied

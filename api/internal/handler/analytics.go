@@ -68,6 +68,18 @@ type analyticsDeps struct {
 	// it; a returned error is handled as that gauge read's error. Nil in production.
 	beforeGauge func(ctx context.Context, db store.DBTX, provider string) error
 
+	// beforeSlots, when non-nil, runs inside the snapshot after plan_cache_mode is forced to
+	// force_custom_plan and before the Capacity slots statement. db is the snapshot transaction, so
+	// a test can read the setting back or run raw SQL on it; a returned error fails the read. Nil in
+	// production.
+	beforeSlots func(ctx context.Context, db store.DBTX) error
+
+	// historyRetention is the configured UZI_HISTORY_RETENTION horizon (0 = retention off), which
+	// the Capacity slots series uses to mark a bucket wholly older than it outside_retention. It
+	// comes from config for the live routes (handler.New) and from the argument of AllTimeSections
+	// for the stored all-time build.
+	historyRetention time.Duration
+
 	// vaultBudget overrides capacityVaultObserveBudget when positive (tests only).
 	vaultBudget time.Duration
 

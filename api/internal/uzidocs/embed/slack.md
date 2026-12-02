@@ -9,10 +9,13 @@ audience: user
 uzi can DM you about runs you own: started, needs your approval, needs your
 answer, finished with a merge request, or failed — and you can **Approve**,
 **Reject**, or **Request changes** to a plan gate right from Slack, answer a
-question an agent stopped to ask, or reply in the thread to steer a live run.
+question an agent stopped to ask, reply in the thread to steer a live run, or
+press **Cancel run** on the run's card — or **Extend**, when the run is close
+to its time limit or parked at it.
 You can also **just message the bot** to open a [chat](./chat.md) — ask what's
 running, why a run failed, or draft an issue or a run — all from the DM.
-The bot is
+The app's **Home** tab gives you an overview of what is waiting on you, running
+and recently finished ([App Home](#app-home)). The bot is
 **outbound-only** (Socket Mode): it opens a connection out to Slack, so there's
 no public URL or inbound port to expose. See
 [ARCHITECTURE.md](../ARCHITECTURE.md#slack-integration-outbound-only) for the
@@ -29,6 +32,7 @@ display_information:
   description: Run notifications and plan-approval buttons from uzi
 features:
   app_home:
+    home_tab_enabled: true
     messages_tab_enabled: true
     messages_tab_read_only_enabled: false
   bot_user:
@@ -47,6 +51,7 @@ settings:
   event_subscriptions:
     bot_events:
       - message.im
+      - app_home_opened
   interactivity:
     is_enabled: true
   socket_mode_enabled: true
@@ -59,8 +64,14 @@ by email (see the privacy note below); `reactions:write` is only for the ✅
 uzi adds to an accepted thread reply. The `app_home.messages_tab_enabled`
 pair is what lets you TYPE in the bot's DM — without it Slack shows "Sending
 messages to this app has been turned off" and thread-reply steering can't
-work. Nothing here needs a Request URL — Socket Mode carries events and
-interactive actions over the same outbound connection.
+work. `app_home.home_tab_enabled` and the `app_home_opened` event turn on the
+[App Home](#app-home) tab; neither needs a new scope (`users:read` also covers
+the `bots.info` call uzi makes to tell which app and workspace it publishes
+to, and the Home's thread links use `chat.getPermalink`, which Slack documents
+as needing none). An app created before App Home must add both: see
+[Turn it on for an existing install](#turn-it-on-for-an-existing-install).
+Nothing here needs a Request URL — Socket Mode carries events and interactive
+actions over the same outbound connection.
 
 ## 2. Mint the two tokens
 
@@ -111,7 +122,8 @@ Open **Settings → Notifications**:
   target.
 - **Send test DM** checks the link end to end without waiting for a real run.
 - The notify toggle is a per-user kill switch, on by default; turn it off to
-  stop DMs without clearing the link.
+  stop DMs without clearing the link. To keep DMs on but quiet down specific
+  kinds of events, see [Choosing what pings you](#choosing-what-pings-you).
 
 If this instance has no Slack configured yet, the card shows an info alert
 saying so instead of a silently-disabled form — notifications can't be
@@ -139,8 +151,8 @@ with the bot, so the sender is already `uzi`. Glyph legend:
 | 💤 Stalled | 🔁 Looping | ⏰ Near timeout |
 | ⏳ Waiting for a worker | ⏸️ Awaiting approval | 🔒 Vault locked |
 
-- **Live run card**: the run's first DM (the root message) is a read-only
-  card that uzi edits in place as the run progresses; edits never send a new
+- **Live run card**: the run's first DM (the root message) is a card that uzi
+  edits in place as the run progresses; edits never send a new
   notification, so it stays quiet while the thread carries the alerts. It
   shows the same run state the web page does: status, a progress bar and
   percent, the current milestone and phase, the model-written
@@ -154,10 +166,144 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   `cost unavailable`, and a run with no usage yet shows nothing, never `$0`.
   The milestones appear as a native Slack plan block; a workspace that
   rejects that block gets a plain list instead. Times are Slack date tokens,
-  so each viewer sees them in their own timezone. The card has no buttons:
-  the plan, gate card, question, milestone lines, health nudges and final
-  reply stay in the thread and remain the only places you can act. When the
-  run ends the card shows the final state.
+  so each viewer sees them in their own timezone. Until the run ends, the
+  card (except an eval trial's or holdout's) carries an owner-only **Cancel run** button,
+  plus an **Extend** button
+  while the run is close to its time limit or parked at it, each only while
+  the card's run row agrees with the run (see **Card controls** below); the
+  plan, gate card, question, milestone lines, health nudges and final reply
+  stay in the thread, where you approve, answer and steer. When the run ends
+  the card shows the final state, without buttons.
+- **Card controls**: a card of a run that has not finished ends with an
+  action row, the last row before the `Updated … · Open in uzi` footer: a
+  danger-styled **Cancel run** button and, while the run can be extended and
+  is close to its time limit or parked at it, a primary **Extend** button in
+  front of it (`[Extend] [Cancel run]`). A final card has no buttons, and the
+  card of an eval trial or holdout never has either: cancel one through its
+  eval. A card draws its buttons only while its run row agrees with the run
+  state the card shows; if the run changed between the two reads that build
+  the card, it has none until its next refresh, about 20 seconds later.
+  - **Confirm first.** Pressing **Cancel run** opens Slack's own confirm
+    dialog, **Cancel this run?**: *An open PR stays open. Work not yet pushed
+    or captured may be lost.* Its buttons are **Cancel run** and **Keep
+    running**; nothing happens until you confirm.
+  - **What a confirmed cancel does.** The run is cancelled through the same
+    owner-cancel path in the server as the web page and the CLI, with the
+    stop reason `cancelled from Slack`; an open PR stays open. If the run's
+    worker is actively polling for it (a run with a live poller: one that has
+    a worker whose heartbeat is fresh and is not queued, paused, or in a
+    usage-limit, pool or recovery wait), you get a message only you can see,
+    **Cancel sent; the run stops when its worker sees it.** Any other run
+    (queued, paused, in a usage-limit, pool or recovery wait, without a
+    worker, or on a worker that has gone quiet) is cancelled on the server and
+    you get no message; the card then shows its final state. A run with a
+    result waiting on its worker is refused instead (see below).
+  - **When Extend appears.** **Extend** sits next to **Cancel run** on the
+    card of a run that can be extended: while the run is **running** and
+    within **15 minutes of its wall-clock deadline**, and while it is
+    **parked at its time limit** (paused, out of wall-clock budget), where the
+    button reads **Extend … and resume**. A run can be extended when it is a
+    timed kind (not a chat, judge, job, cross-check, eval trial or eval
+    grade), is not interactive, is not held for a missing base attestation,
+    extending is turned on instance-wide (the admin's [Maximum per
+    extension](./admin-settings.md#run-health) is above 0) and at least a
+    minute of room is left under the run's [total-time
+    limit](./run-health.md#how-much-time-a-run-can-have-in-total). A card
+    outside those cases has no **Extend**. The card refreshes itself when the
+    15-minute window opens, even if the run is quiet. If uzi restarts just
+    before that, any later event on the run redraws its card and re-arms that
+    refresh; only a quiet run's button can stay missing until the card's
+    periodic reconcile sweep next revisits the run.
+  - **What one Extend press adds.** Exactly one step: 1 hour, or the room
+    left under the run's total-time limit when that is less (the admin's
+    maximum per extension is at least 1 hour whenever extending is on, so it
+    never shortens the step). The button names the step: **Extend 1 h**,
+    **Extend 25 min**, **Extend 25 min 59 s**, or **Extend 1 h and resume** on
+    a run parked at its time limit. A press applies exactly that step, to the
+    second and not rounded, and resumes a parked run in the same step. There
+    is no confirm dialog: the press applies at once. The extension is audited
+    like any other, with a row such as `extend +25m 59s (1559s, from Slack;
+    max 16h per extension)`. Extending from the web page and the CLI is
+    unchanged: it takes any length up to the maximum.
+  - **A press is bound to the card it was drawn from.** If the run's time
+    budget changed since the card was drawn (another extension, a later park,
+    a different deadline), or the run is no longer running (for example
+    queued, waiting for your approval or answer, in a usage-limit, pool or
+    recovery wait, or paused for another reason) or no longer parked at its
+    time limit, the press is refused with **This run's
+    time budget changed since this card was drawn; the card is refreshed**
+    and the card is redrawn, unless one of the Extend refusals below applies
+    first (a run that has finished, is held for a missing base attestation,
+    or is moving to another worker). If a running run has since parked at its
+    time limit, the press is refused with **This run paused at its time
+    limit; the card now offers Extend and resume** and the redrawn card
+    offers **Extend … and resume** (unless the run can no longer be extended, for example because
+    extending was turned off). Nothing is extended by a refused press, and the
+    same card pressed twice extends once.
+    These redraws are paced: at most one forced redraw per run and per owner
+    every 20 seconds, so a burst of stale presses costs at most about three
+    redraws a minute per owner.
+  - **The maximum is read at the press.** The admin's maximum per extension
+    is read fresh at each press, not as it was when the card was drawn.
+    Setting it to 0 refuses the next press (see the refusals below).
+  - **Owner only, from your own DM, on the current card.** Only the run's
+    owner can cancel or extend it, by pressing the button on the run's current
+    card in their own DM with uzi. Any other press is refused with a message
+    only the presser sees, and nothing is cancelled or extended. A forwarded
+    copy of the card, or a press by anyone else, gets one of the first two
+    messages below; if uzi cannot verify the DM it gets the third, and a store
+    error gets the generic retry line under that button's other refusals:
+    - **That run isn't yours, or it no longer exists.** The Slack account that
+      pressed is not linked to a confirmed, active uzi account (it was
+      unlinked, relinked to another Slack member or deactivated), the run
+      belongs to someone else, or the run no longer exists. It is also shown
+      if your Slack link or notification setting changes while the press is
+      being checked.
+    - **This card is no longer live. Use the newest run card in your uzi DM.**
+      The message pressed is not the run's current card in your verified DM:
+      a copy pressed outside your own DM with uzi, an older card (for example
+      one left behind by relinking Slack away and back), or your DM can't be
+      delivered to (for example notifications are off). If uzi cannot verify
+      your DM at all, you get the next message instead.
+    - **Couldn't check this card right now — try again in a moment.** uzi
+      could not verify your DM; nothing was changed.
+    - **That button can't be used. Open the run in uzi.** The button's value
+      is not one uzi issued.
+  - **Other refusals for Cancel run** are also shown only to you:
+    - **That run has already finished.**
+    - **This run has a result waiting on its worker; resolve it in uzi**
+      The run finished on its worker but its result has not reached uzi yet.
+      Cancel run from the card never discards a result, so nothing is
+      cancelled or discarded; resolve it in uzi (the CLI's
+      `uzi run cancel --discard-pending-outcome` is the explicit discard, see
+      the [CLI reference](./cli.md)).
+    - **Couldn't cancel that run right now — try again, or cancel it in uzi.**
+      Any other failure, for example the run moved while it was being
+      checked, or the server could not confirm the write. Press again, or
+      cancel from the run's page, which shows the run's current state; when
+      the server could not confirm the write, the run may already be
+      cancelled.
+  - **Other refusals for Extend** are also shown only to you, and nothing is
+    extended:
+    - **Extending runs is turned off on this uzi instance.** An admin set the
+      maximum per extension to 0.
+    - **This run has reached its total time limit, so it can't be extended.**
+      No room is left under the run's total-time limit.
+    - **This run can't be extended. Open it in uzi for its options.** The run
+      is of a kind with no wall-clock time to extend, is an eval or a job, or
+      is held for a missing base attestation.
+    - **This run is moving to another worker; extend it in uzi once that
+      finishes.** The run has a fresh resume in progress.
+    - **That run has already finished.** The run ended before the press
+      reached it.
+    - **Couldn't extend that run right now — try again, or extend it in
+      uzi.** Any other failure. Press again, or extend from the run's page,
+      which shows the run's current time budget; when the server could not
+      confirm the write, the run may already be extended, and the card is
+      refreshed to show which.
+  - Card presses, **Extend** included, share the **Interactive rate limit**
+    below; presses over the limit are dropped without a reply. Gates,
+    questions and steering stay in the thread.
 - **Delivery rules for the card and thread**: Slack delivery requires an
   *active* uzi account, so a deactivated owner gets no Slack messages and any
   notices still pending for them are settled. Every send re-checks your
@@ -296,10 +442,11 @@ with the bot, so the sender is already `uzi`. Glyph legend:
     run you answered doesn't move, open it in uzi and answer there.
 - **Steering a live run**: reply in the thread outside a gate and it's
   submitted as a follow-up instruction, with a ✅ reaction as the ack.
-- **Interactive rate limit**: thread replies, question buttons and the
-  question, feedback and reject forms (opening and submitting them) share one
-  limit of 20 per minute per Slack user. Only presses that open a form,
-  question buttons and form submissions count; **Approve** and the legacy **Reject without reason**
+- **Interactive rate limit**: thread replies, question buttons, run-card
+  button presses and the question, feedback and reject forms (opening and
+  submitting them) share one limit of 20 per minute per Slack user. Only
+  presses that open a form, question buttons, run-card button presses and form
+  submissions count; **Approve** and the legacy **Reject without reason**
   button do not. Over the limit, a press or a thread reply is ignored without a
   reply, and a form submission shows **Too many requests, try again in a
   minute** on the form; nothing is sent.
@@ -335,7 +482,8 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   directive"** and its context line shows how many of the plan's milestones
   actually shipped (e.g. `3 of 7 milestones`). This is **surface-only** —
   Slack shows the outcome after the fact, but you can't set a scope ceiling
-  or stop a run from Slack itself; use the CLI or web run view.
+  or stop a run at its completed milestones from Slack itself; use the CLI or
+  web run view. (The card's **Cancel run** is different: it ends the run.)
 - For a [Plan cross-check](./cross-check.md) park, the plan-gate card
   includes `Plan cross-check: <reason>` (for example, changes requested,
   blocked or timed out), with bounded, sanitized reason text. Checker
@@ -431,6 +579,63 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   retry exhaustion. There is no historical settled-backlog sweep or unconditional
   cleanup guarantee.
 
+### Choosing what pings you
+
+Each informational notification belongs to one of four classes, and for each
+you choose whether uzi pings you or stays quiet. **Ping me** is the default for
+every class and behaves exactly as uzi did before this choice existed.
+
+| Class | What it covers | Choices | Default |
+|---|---|---|---|
+| Run finished (`outcome`) | A run's final reply in the thread: completed, failed, cancelled, plan rejected | Ping me / Card only | Ping me |
+| Progress (`progress`) | Milestone lines; the timed usage-limit pause line; `Publishing paused · forge unreachable`; and the plain `Resumed` line after any pause or hold that did not involve a credential switch (usage-limit clear, publishing again) | Ping me / Card only | Ping me |
+| Health (`health`) | Run health nudges: stalled, looping, near deadline, waiting for a worker, and the approval-idle reminder | Ping me / Card only | Ping me |
+| Automation (`automation`) | A scheduled run paused, a self-improvement cycle skipped, CI auto-fix halted, MR rework halted, a judge review ready | Ping me / Off | Ping me |
+
+Set it in **Settings → Notifications** (the Slack section, under **Choosing
+what pings you**), or from the CLI with `uzi settings slack get` and `uzi
+settings slack set` ([CLI reference](./cli.md#slack-notification-settings)).
+The controls are disabled while your Slack notify toggle is off, and that
+toggle still overrides these choices: with it off, no run or automation
+notification is sent whatever you chose here (the test DM you trigger yourself
+still is).
+
+**Always posted.** No choice turns these off:
+
+- decisions: the plan approval gate and questions;
+- holds that need you: publication held, iteration limit, provider hold,
+  weekly reserve pause, any pause that waits for **Resume**, and a provider
+  gateway limit with no retry time;
+- a completion narrowed by an operator scope directive;
+- a completion that carries a code cross-check advisory (or whose advisory
+  could not be read);
+- a usage-limit pause that carries the weekly-limit reason and fix;
+- a resume that names a credential switched during the pause;
+- account notices: vault locked, early limit reset, weekly limit warning,
+  guardrail and guard-role notices, custody and health episodes, link
+  confirmation and test DMs, and any notification kind uzi does not know.
+
+**What Card only does.** It skips only the ping. The live card still updates,
+so the run's current state stays visible, and uzi's bookkeeping advances as if
+the reply had been posted. Switching back to **Ping me** therefore does not
+replay old milestone or pause lines. A completion or health event that uzi
+redelivers on its own after you switch back follows your current choice.
+
+- Card only needs the live card. Runs that never get a card (chat,
+  cross-check, judge and self-improvement runs) ping as before.
+- The card is a best-effort refresh of the run's current state, not a log: a
+  short pause that ends before the card's next refresh may never appear on it.
+
+**What Automation = Off does.** The notice is not sent to Slack. uzi records it
+as handled by preference and does not retry it.
+
+The same settings are available over the API: `GET /api/me/slack/prefs`
+returns your four choices and `PUT /api/me/slack/prefs` replaces the ones you
+send (omitted classes keep their value). The `PUT` takes a session cookie with
+CSRF or a `uzc_` CLI token; a read-only `uza_` admin token is refused. Values
+are `ping`, `card_only` and `off` as each class allows above; `digest_only` is
+reserved for a later digest feature and is refused.
+
 ## Markdown rendering
 
 The bodies an agent or model writes — chat answers, judge/self-improvement
@@ -486,6 +691,272 @@ message.
   quiet, hit its turn limit, or you ended it) — Continue resumes it in a fresh
   thread.
 
+## App Home
+
+The uzi app's **Home** tab in Slack is your overview: what is waiting on you,
+what is running, what finished in the last day, and your usage for the last 7
+days. It shows your own runs only. uzi publishes it when you open the tab and
+keeps it current as your runs change ([Staying current](#staying-current)).
+Home is read-only: each row has a button that opens the run in uzi (**Open in
+uzi**) or in its Slack DM thread (**Open thread**, see
+[Thread links](#thread-links)), so to approve, reject or answer, use the run's
+DM thread or the web UI. **Open in uzi** and the other uzi links on Home use the
+**Public base URL** (step 3), so set it to an address your teammates can reach.
+
+Like every Slack surface, Home is best-effort: if a read or a publish fails,
+uzi logs it and retries or waits for your next open, and no run is affected.
+
+### Turn it on for an existing install
+
+An app created from the manifest in step 1 already has Home. An app created
+before App Home needs two additions to its manifest:
+
+1. Open [api.slack.com/apps](https://api.slack.com/apps), pick the uzi app, and
+   open **App Manifest** in the sidebar.
+2. Add `home_tab_enabled: true` under `features.app_home` and
+   `app_home_opened` under `settings.event_subscriptions.bot_events`, exactly as
+   in the manifest in step 1.
+3. Save the manifest.
+
+**No new OAuth scope is needed.** `app_home_opened` needs none, the
+`bots.info` call uzi makes to identify its app uses `users:read`, which the
+manifest already has, and the [thread links](#thread-links) use
+`chat.getPermalink`, which Slack documents as needing no scope. uzi needs no new
+setting and keeps its bot token. If Slack still shows a banner asking you to
+reinstall the app, follow it; a new token for the same app and workspace is the
+same installation to uzi (see [Replacing the Slack app](#replacing-the-slack-app)),
+so paste it in step 3 and nothing else changes.
+
+**Home stays empty until the manifest is updated**: until then Slack sends uzi
+no open event, so there is nothing for uzi to publish. After you save, open the
+app's **Home** tab in Slack; uzi publishes on that open.
+
+### What Home shows
+
+A **Last 7 days** line and when the view was last updated sit at the top, then
+three sections in this order:
+
+- **Waiting on you**: plan gates (**Plan ready**, with the revision number) and
+  questions the agent is waiting for you to answer, longest wait first, each
+  with when the wait began. A plan the agent is re-planning after your
+  feedback is listed under Running instead. When more are waiting than fit, the
+  section ends with **More decisions waiting in uzi** and a link to the Runs
+  page.
+- **Running**: every other run that has not finished (queued, working, paused,
+  or waiting on a limit or recovery), newest first. A working run shows a
+  progress bar, percent and milestone when it has an estimate; a queued run, or
+  one waiting on a limit, recovery or re-plan, shows a line saying why.
+- **Finished in the last 24 h**: completed, failed and cancelled runs that ended
+  in the last 24 hours, newest first, each with its MR link when there is one,
+  a failed run's failure reason, and when it finished.
+
+Each section shows at most 10 rows. Running and Finished end with **…and N
+more** and a link to the Runs page in uzi when they have more. Running and
+Finished are drawn from your newest 200 runs, as the footer says; Waiting on you
+is read separately, so an older plan gate still shows even when you have more
+than 200 newer runs. Home lists the same runs as the Runs page, so chat, judge
+and cross-check runs are not listed.
+
+The **Last 7 days** line is your token total for the last 7 days and, when
+there is one, an estimated cost (`$X est.`). If runs in that window used a
+subscription credential or reported no cost, the estimate is marked
+**(incomplete: K subscription, U unreported runs)**, naming only the counts that
+are not zero, because it may not cover them. When the dollar sum is zero there
+is no dollar figure, never a fake `$0` (see [run cost](./run-cost.md)). The
+**Updated** time is when uzi read the data for the view on screen. uzi normally
+skips republishing a view that has not changed, so it can be older than your
+last open.
+
+Each row is a line (status glyph and word, `repo#issue`, title) with a button to
+the run (**Open in uzi** to its page in uzi, or **Open thread**, see
+[Thread links](#thread-links)), and a detail line under it when there is one
+(progress, when a decision started waiting, MR link and finish time). Content is
+minimized and inert, like the live run card: titles, repository paths and
+failure reasons are plain text, scrubbed of known credential patterns and cut to
+length (titles, repository paths and failure reasons to 120 characters), so
+markup, mentions and links in them do not act. Home carries no plan or question
+text, no review comments, no Now note or activity, and no tokens or cost per
+row. An MR link appears only when its URL passes the same safety check as the
+card's PR link.
+
+### Staying current
+
+uzi is told when you open the tab, not when you leave it, so it keeps the Home
+it has published current whether or not the tab is still showing. After you have
+opened Home, uzi checks it again when one of your runs changes state or health,
+or its plan gate or question status, and republishes only if what Home shows
+has changed. A change to a run's activity, token usage or Now note does not
+trigger a check, so a progress bar can be behind until the next one (the next
+state change, or your next open; opening the tab refreshes it too). uzi reads
+your runs and publishes them to one Slack member's Home at most once every 10
+seconds, so changes within 10 seconds of the last refresh are combined into one
+refresh of the latest state (see
+[Good to know](#good-to-know) for the pacing and its one exception).
+
+- **Only members who opened Home since `api` last started are refreshed.** A
+  restart forgets them until they open Home again. uzi tracks at most 1,000
+  such members: past that, the one whose Home was published longest ago drops
+  out until it opens Home again. A member whose link ends or changes drops out
+  too.
+- **A refresh can be missed.** uzi drops a change when too many are pending at
+  once, and a publish can fail. The view then waits for the next change or your
+  next open.
+
+### Thread links
+
+A row's button opens the run's Slack DM thread (**Open thread**) only when uzi
+holds a verified link for it. Every other row opens the run's page in uzi
+(**Open in uzi**). A row gets **Open thread** only when all of these hold:
+
+- uzi has a verified DM for you: your Slack link is confirmed and active, your
+  notify toggle is on, and that DM belongs to the Slack member whose Home is
+  being published. With notifications off, every row keeps the web link.
+- The run's card is in that same DM and uzi has not marked it for replacement
+  (see the last paragraph). A run uzi never posted a card for has no thread to
+  link.
+- uzi holds that message's permalink, which it asks Slack for with
+  `chat.getPermalink`.
+
+uzi fetches permalinks in the background after each refresh: at most 10 per
+refresh, within their own rate limit, so a row shows **Open in uzi** first and
+**Open thread** on a later refresh (your next open, or the next time one of your
+runs changes). A permalink that Slack does not return, or that uzi will not put
+on a button because it is not a safe `https` link, is not asked for again for 10
+minutes, and its row keeps the web link.
+
+uzi keeps up to 1,000 fetched permalinks in memory, so a restart of `api` sends
+the rows back to the web link until they are fetched again. It does not re-check
+a kept permalink against Slack, so one can outlive a message you deleted in
+Slack. When a run's card moves to a new message (uzi does this when your
+verified DM changes, for example after you relink to a different Slack account),
+its row falls back to the web link on the next refresh and picks up the new
+thread's link once uzi has fetched it.
+
+### Who sees Home
+
+Only a Slack member whose account is linked (step 4) to a confirmed, active uzi
+user sees run data, and only that user's own runs, an admin's included. Anyone
+else who opens the tab, including an unconfirmed link or a deactivated account,
+sees a prompt to link ("Link your uzi account in uzi → Settings →
+Notifications to see your runs here.") with no run data. Home does not depend on
+the notify toggle: turning notifications off stops DMs, but Home keeps showing
+your runs for as long as the link stays confirmed (its rows then open the run's
+page in uzi, not its [thread](#thread-links)). After you confirm a new link,
+open the Home tab again to see your runs.
+
+When a link ends or changes, uzi replaces what that Slack member was shown, so
+the runs shown before are cleared. This holds whether or not the notify toggle
+is on. The changes it reacts to:
+
+- You press **Confirm** or **Not me** in the link DM, the email auto-match links
+  or relinks a Slack member, you change or clear your own override (Settings →
+  Notifications), or an admin deactivates or reactivates the account. These are
+  queued for clearing the moment they are saved, and the clear goes out as soon
+  as uzi can send it.
+- Any other change, such as an edit made directly in the database, is caught by
+  a re-check that runs when uzi starts and every 5 minutes. The re-check works
+  through at most 200 rows per pass, so a large backlog or Slack rate limits can
+  delay it.
+- A clear that Slack does not accept (rate limit, outage) is retried: a queued
+  clear at the next attempt, and otherwise by the re-check, until Slack accepts
+  it.
+- A change that commits at the moment a Home is being published can leave that
+  one view on screen until the clear that follows it.
+
+A Slack member who still has a confirmed, active link after the change (for
+example, one relinked to a different uzi user) sees a neutral "Your uzi Home is
+updating." placeholder until they open Home. A member with no such link sees the
+link prompt. Clearing needs a working bot token: with Slack unconfigured, uzi
+cannot clear anything.
+
+### Replacing the Slack app
+
+uzi works out which Slack installation it publishes to from its current bot
+token: the workspace (and enterprise, on Enterprise Grid) and the app, read with
+`auth.test` and `bots.info`. It keeps its record of which Homes show run data
+per installation, and it holds one bot token, so it can only reach the Homes of
+that token's installation. A new token for the same app and workspace (a
+rotation or a reinstall) is the same installation. A token for a different app
+or workspace is a different one, and from the moment you switch:
+
+- uzi cannot clear the Homes of the old installation, so they keep their last
+  view, and the new installation's re-check does not touch the rows written
+  under the old one. They stay in `slack_home_views`.
+- Home opens that Slack delivers for the old installation are ignored, and uzi
+  no longer refreshes those Homes.
+
+Before you switch to a different app or workspace, do one of these:
+
+1. Keep the old bot token configured until no row of the old installation is
+   mismatched, meaning every Home whose link ended or changed has been cleared
+   (the re-check runs every 5 minutes). Find the old installation's key in the
+   `api` log (the `slacksvc: home installation` line, logged once `api` has
+   identified the bot token's installation after each start, and whenever that
+   installation changes), or with
+   `SELECT DISTINCT install_key FROM slack_home_views;`, then check that this
+   returns 0:
+
+   ```sql
+   SELECT count(*) FROM slack_home_views s
+   WHERE s.install_key = '<old key>' AND s.has_run_data
+     AND NOT EXISTS (
+       SELECT 1 FROM users u
+       WHERE u.id = s.user_id
+         AND u.slack_resolved_id = s.slack_user_id
+         AND u.slack_link_confirmed_at IS NOT NULL
+         AND u.is_active
+         AND fn_slack_link_generation(u.slack_resolved_id, u.slack_link_confirmed_at)
+             = s.link_generation);
+   ```
+
+   A Home whose last publish had an unknown outcome can keep a row counted for
+   up to 24 hours (see [Rolling back uzi](#rolling-back-uzi)).
+
+2. Or remove the old app from the workspace in Slack. Check in Slack that the
+   old app is gone and its Home tab no longer opens: uzi cannot verify this.
+
+Then switch the token (step 3). Option 1 clears the Homes whose link already
+ended, but a Home of a user who is still linked is not mismatched: it stays on
+screen in the old app, and if that link ends later uzi can no longer clear it.
+Only option 2 can remove those, and only if Slack drops the old app's Home with
+the app.
+
+### Rolling back uzi
+
+The `slack_home_views` table is uzi's only record of which Slack Homes show run
+data, and a uzi release without App Home cannot clear them. Before you roll
+back past the migration that adds it (its `Down` drops the table), check:
+
+```sql
+SELECT count(*) FROM slack_home_views WHERE has_run_data;
+```
+
+Run this final check with every `api` replica stopped: while a Home-capable `api`
+runs, a member can open Home after the count reads 0, and that publish counts
+again. So first let the Homes whose links ended or changed clear, then stop
+`api`, then check the count; if it is not 0, start the Home-capable `api` again
+until it is, and repeat.
+
+The count must be 0. If it is not, those Homes keep the last published run data
+after the rollback, because the table was their only record: an older uzi never
+replaces a Home, so one whose link ends under it stays on screen. A newer uzi
+replaces such a Home only when it next publishes to that Slack member (when
+they open it, or with the link prompt after a link change that names them), or
+you remove the app and Slack drops its Home with it (see
+[Replacing the Slack app](#replacing-the-slack-app)). Two things to know about
+the count:
+
+- A Home whose link is still current legitimately shows its owner's runs, so its
+  row stays counted and the re-check does not lower it; it clears only a Home
+  whose link ended or changed. On an install where people use Home the count is
+  therefore not 0 until those links end (a link that ends empties its Home), and
+  you either end them first or accept that those Homes keep their last view.
+- A Home whose last publish had an unknown outcome stays counted for up to 24
+  hours after that publish, even once cleared, because Slack may still apply the
+  late request. The re-check keeps clearing it meanwhile. The count also includes
+  rows of an installation uzi no longer holds, which nothing clears (see
+  [Replacing the Slack app](#replacing-the-slack-app)).
+
 ## Good to know
 
 - **Privacy**: the `users:read.email` scope lets uzi resolve workspace
@@ -503,6 +974,15 @@ message.
   appear in the gate DM so you can choose that roster. Directory existence
   alone sends no roster; agent **descriptions** and full roster JSON are never
   sent. See [folder selection](./repo-agents.md#which-folder-is-read).
+- **App Home content leaves the box too, on the same terms as the live run
+  card.** Home publishes status, repository paths, issue numbers and titles,
+  progress, MR links, failure reasons and your 7-day token and cost totals to
+  your own Home tab, which Slack shows only to you and keeps in its cloud like
+  the DMs. Titles, repository paths and failure reasons get the same
+  credential-pattern scrub, so a secret without a known prefix is not caught.
+  A thread link is a permalink Slack returns for a message uzi already posted in
+  your DM. Slack keeps the last view uzi published until uzi replaces it. See
+  [App Home](#app-home).
 - **Question content also leaves the box, on the same terms as the plan.**
   When an agent asks you something, the question text (and any suggested
   answers) is posted into your run thread, with the same credential-pattern
@@ -541,12 +1021,25 @@ message.
   content stay off Slack.
 - **Rotating a token from Settings**: uzi hot-reloads a changed token within
   one settings poll (about 5 seconds) and tears down the old socket — there's
-  a brief window where the previous connection can still be live.
+  a brief window where the previous connection can still be live. A token for
+  a different Slack app or workspace is a different installation for
+  [App Home](#replacing-the-slack-app): read that before you switch.
 - **DM rate limits**: the account-link override and test-DM actions are
   throttled per user (`SLACK_DM_RATE_LIMIT_MAX`/`_WINDOW`,
   [configuration.md](./configuration.md)) plus a 30-second cooldown per Slack
   target, so repeatedly hammering either can't be used to spam an arbitrary
   workspace member.
+- **Home publishing is paced**: uzi reads your runs and publishes them to one
+  Slack member's Home at most once every 10 seconds. The one exception is a single immediate re-run
+  after Slack refuses a publish with `hash_conflict`, Slack's way of saying the
+  stored Home is not the one uzi expected. The link prompt sent to a member with
+  nothing to clear is spaced the same way, and clears (which replace a Home
+  after a link change) are not. Publishes share one budget of 80
+  `views.publish` calls a minute, and uzi honours a Slack 429's `Retry-After`.
+  When the budget runs low, refreshes triggered by a change wait first, then
+  opens, and clears can still go out. Fetching [thread
+  links](#thread-links) has its own budget of 40 `chat.getPermalink` calls a
+  minute. A busy workspace can therefore see Home a little late.
 - Slack outages or a dropped socket never affect a run — notifications are
   best-effort and the web UI stays the source of truth throughout.
 - Run health nudges follow the same delivery rules as every other

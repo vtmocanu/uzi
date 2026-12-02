@@ -87,7 +87,7 @@ func (s *sharedFx) createShared(t *testing.T, name, auth string) apitypes.AdminS
 
 // cleanupShared registers cleanup that removes every trace of a shared definition: both engines'
 // selections, its keys and the row itself.
-func (s *sharedFx) cleanupShared(t *testing.T, id string) {
+func (s *sharedFx) cleanupShared(t testing.TB, id string) {
 	t.Helper()
 	t.Cleanup(func() {
 		ctx := context.Background()

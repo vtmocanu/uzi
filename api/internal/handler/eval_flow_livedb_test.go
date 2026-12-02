@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
+	"github.com/vtmocanu/uzi/api/internal/evalsvc/evalsvctest"
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/forge/forgetest"
 	"github.com/vtmocanu/uzi/api/internal/forgesvc"
@@ -345,7 +346,11 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 		cliMustExec(t, pool, `UPDATE eval_trials SET failure_reason='cancelled'
 			WHERE eval_id=$1 AND status='not_started'`, draft.ID)
 		patch := uploadEvalFlowArtifact(t, router, runID, token, claim.ClaimGeneration)
-		if err := h.evalSvc.Maintain(ctx); err != nil {
+		if err := evalsvctest.MaintainUntil(ctx, h.evalSvc.Maintain, func(ctx context.Context) (bool, error) {
+			var status string
+			err := pool.QueryRow(ctx, "SELECT status FROM evals WHERE id=$1", draft.ID).Scan(&status)
+			return status == "grading", err
+		}); err != nil {
 			t.Fatal(err)
 		}
 		workerPost("/runs/claim", "", http.StatusNoContent)

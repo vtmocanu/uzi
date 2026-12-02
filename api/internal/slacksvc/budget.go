@@ -41,9 +41,21 @@ func (p Priority) reserve() float64 {
 const (
 	// MethodChatUpdate is the Slack Web API method the budget is registered for.
 	MethodChatUpdate = "chat.update"
+	// MethodViewsPublish is views.publish, the App Home publish (Slack Tier 4: "100+ per minute").
+	MethodViewsPublish = "views.publish"
+	// MethodChatGetPermalink is chat.getPermalink, the App Home's message-link lookup.
+	MethodChatGetPermalink = "chat.getPermalink"
 
+	// chat.update: capacity 40, refill 40 per minute.
 	budgetCapacity     = 40.0
 	budgetRefillPerSec = 40.0 / 60.0
+	// views.publish: capacity 80, refill 80 per minute.
+	viewsPublishCapacity     = 80.0
+	viewsPublishRefillPerSec = 80.0 / 60.0
+	// chat.getPermalink: capacity 40, refill 40 per minute.
+	permalinkCapacity     = 40.0
+	permalinkRefillPerSec = 40.0 / 60.0
+
 	budgetDefaultRetry = 30 * time.Second
 	statusCodeTooMany  = 429
 )
@@ -67,10 +79,26 @@ func slackPriority(ctx context.Context) Priority {
 	return PriorityDecision
 }
 
+// methodBudget is one method's token bucket. Capacity and refill rate are per method, so a method
+// with a higher Slack tier registers a bigger bucket; Admit, Admissible and NextAdmit all read them
+// from here.
 type methodBudget struct {
-	tokens    float64
-	last      time.Time
-	notBefore time.Time
+	capacity     float64
+	refillPerSec float64
+	tokens       float64
+	last         time.Time
+	notBefore    time.Time
+}
+
+// tokensAt is what the bucket holds at now: its stored tokens plus the refill since last, capped
+// at capacity. It writes nothing, so a reader that must not consume (Admissible, NextAdmit) and
+// the consuming Admit share one refill formula.
+func (m *methodBudget) tokensAt(now time.Time) float64 {
+	tokens := m.tokens
+	if elapsed := now.Sub(m.last); elapsed > 0 {
+		tokens = min(tokens+elapsed.Seconds()*m.refillPerSec, m.capacity)
+	}
+	return tokens
 }
 
 // SlackBudget is a process-wide, method-keyed admission budget with TryAdmit semantics: nobody
@@ -82,8 +110,10 @@ type SlackBudget struct {
 	methods map[string]*methodBudget
 }
 
-// NewSlackBudget builds the production budget: chat.update only, capacity 40, refill 40/minute,
-// starting full.
+// NewSlackBudget builds the production budget, every bucket starting full:
+//   - chat.update: capacity 40, refill 40 per minute;
+//   - views.publish: capacity 80, refill 80 per minute;
+//   - chat.getPermalink: capacity 40, refill 40 per minute.
 func NewSlackBudget() *SlackBudget { return newSlackBudget(nil) }
 
 // newSlackBudget is NewSlackBudget with an injectable clock (nil = wall clock).
@@ -92,7 +122,20 @@ func newSlackBudget(now func() time.Time) *SlackBudget {
 		now = time.Now
 	}
 	b := &SlackBudget{now: now, methods: map[string]*methodBudget{}}
-	b.methods[MethodChatUpdate] = &methodBudget{tokens: budgetCapacity, last: now()}
+	start := now()
+	for _, m := range []struct {
+		method       string
+		capacity     float64
+		refillPerSec float64
+	}{
+		{MethodChatUpdate, budgetCapacity, budgetRefillPerSec},
+		{MethodViewsPublish, viewsPublishCapacity, viewsPublishRefillPerSec},
+		{MethodChatGetPermalink, permalinkCapacity, permalinkRefillPerSec},
+	} {
+		b.methods[m.method] = &methodBudget{
+			capacity: m.capacity, refillPerSec: m.refillPerSec, tokens: m.capacity, last: start,
+		}
+	}
 	return b
 }
 
@@ -110,10 +153,7 @@ func (b *SlackBudget) Admit(method string, prio Priority) bool {
 	}
 	now := b.now()
 	if elapsed := now.Sub(m.last); elapsed > 0 {
-		m.tokens += elapsed.Seconds() * budgetRefillPerSec
-		if m.tokens > budgetCapacity {
-			m.tokens = budgetCapacity
-		}
+		m.tokens = m.tokensAt(now)
 		m.last = now
 	}
 	if now.Before(m.notBefore) {
@@ -124,6 +164,33 @@ func (b *SlackBudget) Admit(method string, prio Priority) bool {
 	}
 	m.tokens--
 	return true
+}
+
+// Admissible reports whether Admit(method, prio) would admit right now, consuming nothing and
+// writing nothing: it is the non-consuming twin of Admit. It evaluates, under ONE clock read, the
+// refill, then the 429 notBefore, then the priority's reserve, exactly as Admit does, so the two
+// agree on a shared clock. Callers use it as a pre-read gate (is there room for a call I am about
+// to prepare?), then call the consuming Admit immediately before the HTTP call. A nil budget and
+// an unregistered method admit.
+//
+// Do not build this out of NextAdmit by comparing its result with an earlier clock reading: on
+// the wall clock the later NextAdmit read is always after the earlier one, so a full bucket would
+// never pass.
+func (b *SlackBudget) Admissible(method string, prio Priority) bool {
+	if b == nil {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	m, ok := b.methods[method]
+	if !ok {
+		return true
+	}
+	now := b.now()
+	if now.Before(m.notBefore) {
+		return false
+	}
+	return m.tokensAt(now) >= prio.reserve()
 }
 
 // Observe feeds a Slack call result back: a 429 (slack.RateLimitedError, or a
@@ -174,13 +241,10 @@ func (b *SlackBudget) NextAdmit(method string, prio Priority) time.Time {
 		return time.Time{}
 	}
 	now := b.now()
-	tokens := m.tokens
-	if elapsed := now.Sub(m.last); elapsed > 0 {
-		tokens = min(tokens+elapsed.Seconds()*budgetRefillPerSec, budgetCapacity)
-	}
+	tokens := m.tokensAt(now)
 	at := now
 	if need := prio.reserve() - tokens; need > 0 {
-		at = now.Add(time.Duration(need / budgetRefillPerSec * float64(time.Second)))
+		at = now.Add(time.Duration(need / m.refillPerSec * float64(time.Second)))
 	}
 	if m.notBefore.After(at) {
 		at = m.notBefore

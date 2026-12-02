@@ -23,6 +23,8 @@ func TestCrossCheckLaneSQLExclusionParity(t *testing.T) {
 		{"runtime", "GetWorkerProjectionForOwner", 1, ""},
 		{"runtime", "CountInProgressRunsForUser", 1, ""},
 		{"runtime", "ListRunsForUser", 1, ""},
+		{"runtime", "ListOpenDecisionRunIDsForUser", 1, ""}, // Slack App Home: ListRunsForUser's kind filter
+		{"runtime", "ListRunsForUserByIDs", 1, ""},          // Slack App Home: ListRunsForUser's kind filter
 		{"runtime", "ListActiveRunsAll", 1, ""},
 		{"runtime", "ListRunsAdminDebug", 1, ""},
 		{"runtime", "ListAllWorkers", 1, ""},

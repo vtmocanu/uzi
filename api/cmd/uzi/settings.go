@@ -14,7 +14,7 @@ import (
 
 func newSettingsCmd(env Env, gf *globalFlags) *cobra.Command {
 	cmd := &cobra.Command{
-		Use: "settings", Short: "Read account settings; set usage reserve, Codex account mode and harness overflow", Args: cobra.NoArgs,
+		Use: "settings", Short: "Read account settings; set usage reserve, Slack pings, Codex account mode and harness overflow", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
 	var scheduleID string
@@ -83,12 +83,19 @@ func newSettingsCmd(env Env, gf *globalFlags) *cobra.Command {
 			p.Println(settingsDefaultHarnessLine(settings.DefaultHarness))
 			p.Println(harnessOverflowLine(settings.HarnessOverflowEnabled, settings.DefaultHarness))
 			p.Println(settingsJudgeRunsOnLine(settings, effective))
+			// PRD #4849: one summary line of the Slack ping preferences. Any read failure (a 404
+			// from an older server included) leaves the line out silently; the full view is
+			// `uzi settings slack get`.
+			if prefs, err := c.GetMySlackPrefs(cmd.Context()); err == nil {
+				p.Println(slackSummaryLine(prefs))
+			}
 			return nil
 		},
 	}
 	get.Flags().StringVar(&scheduleID, "schedule", "", "preview what firing this saved schedule now would use (schedule id)")
 	cmd.AddCommand(get)
 	cmd.AddCommand(newSettingsReserveCmd(env, gf))
+	cmd.AddCommand(newSettingsSlackCmd(env, gf))
 	cmd.AddCommand(newSettingsWarningMarginCmd(env, gf))
 	cmd.AddCommand(newSettingsCodexModeCmd(env, gf))
 	cmd.AddCommand(newSettingsHarnessOverflowCmd(env, gf))

@@ -692,10 +692,19 @@ function SidebarContent({
       setRepos([]);
       return;
     }
+    // A superseded request must not overwrite (or wipe) a newer one's result.
+    let active = true;
     api
       .listRepos()
-      .then(({ repos }) => setRepos(repos))
-      .catch(() => setRepos([]));
+      .then(({ repos }) => {
+        if (active) setRepos(repos);
+      })
+      .catch(() => {
+        if (active) setRepos([]);
+      });
+    return () => {
+      active = false;
+    };
   }, [user, location.pathname]);
 
   // Connections change rarely, so this join is fetched once per session, not per
@@ -706,12 +715,18 @@ function SidebarContent({
       setForgeTypeById({});
       return;
     }
+    let active = true;
     api
       .listConnections()
-      .then(({ connections }) =>
-        setForgeTypeById(Object.fromEntries(connections.map((c) => [c.id, c.forge_type]))),
-      )
-      .catch(() => setForgeTypeById({}));
+      .then(({ connections }) => {
+        if (active) setForgeTypeById(Object.fromEntries(connections.map((c) => [c.id, c.forge_type])));
+      })
+      .catch(() => {
+        if (active) setForgeTypeById({});
+      });
+    return () => {
+      active = false;
+    };
   }, [user]);
 
   // Resolves a nav definition's badge key to the count, tone and accessible noun the

@@ -242,6 +242,8 @@ uzi admin provider list | get <id|name>
 uzi admin maintenance status [--json]
 uzi settings get
 uzi settings reserve --threshold <1..100|off> [--pause-running[=true|false]]
+uzi settings slack get | set [--outcome ping|card-only] [--progress ping|card-only]
+                         [--health ping|card-only] [--automation ping|off]
 uzi settings codex-mode default|auto
 uzi settings harness-overflow on|off
 uzi settings set <setting> [--harness claude|codex] <value>
@@ -1484,6 +1486,37 @@ uzi job file get <file-id> [-o path]
 - **`file get`** downloads one file by its id (from `files`) to disk. It never prints the bytes and **never overwrites**: with no `-o` it writes to the file's content-derived storage name (`<sha256>.<ext>`) in the current directory, and it refuses if that path, or the `-o` path, already exists. The file appears at the target name only once the download is complete and verified, so a failed or interrupted download leaves no partial file there (at most a hidden `.uzi-download-*.tmp` file next to it). Placing the file uses a hard link, so the target directory must be on a filesystem that supports them (not FAT or exFAT). `-o` always names a path: `-o -` is refused rather than treated as standard output (use `-o ./-` for a file named `-`). An expired file is reported as expired (the server answers 410).
 
 `uzi job` needs a `uzc_` user token: a `uzp_` product token is refused by the CLI and a `uza_` admin token is refused by `/api/v1`. Refusals print the server's error message (not the machine `reason` token): for example a 422 about no model credential (add an Anthropic credential in uzi) or a 429 when you reach the active-job cap (10 per user by default). A `job_type_not_allowed` 403 applies only to product tokens, so `uzi job` does not hit it.
+
+## Verify eval publication cleanup
+
+```sh
+uzi eval publication verify-cleanup <publication-id>
+```
+
+A repository removal `409 Conflict` lists the complete set of blocking publication
+IDs and exact source refs. A forge connection removal `409 Conflict` lists up to
+50 owner-scoped publication ID and exact source ref pairs in the JSON `error`
+message, oldest first with publication ID breaking ties. The response includes
+`total_blocking_count` for the full owner-scoped count and `truncated` to indicate
+whether any holds were omitted.
+
+Run the command above as the publication owner for each listed ID. The command
+reads GitHub and works after eval deletion or repository disablement. Each API
+process admits one cleanup verification at a time across owners. If verification
+returns a temporary HTTP 429 (CLI exit 6), wait briefly and retry the same command.
+Follow the retry hint if one is shown. If verification reports that the publication
+changed during verification, retry the command.
+
+Verification can clear a hold after a lost draft acknowledgement when GitHub
+confirms one matching closed, unmerged draft and the source ref is absent from
+the same repository. Verification uses the repository’s current visibility.
+
+Once the listed holds are cleared, retry the same delete request to see any
+remaining holds. If removal returns a temporary HTTP 503, wait briefly and
+retry. If verification leaves a hold in place, retain the connection
+and give the publication ID and exact source ref to your forge administrator or
+support.
+See [Verify draft cleanup](./evals.md#verify-draft-cleanup).
 
 ## Recovering unpublished work: `uzi run export`
 
@@ -4101,6 +4134,51 @@ can make a preferred comparison zero with measured headroom still unknown.
 The whole object is `null` for a legacy/unrecorded decision or a foreign
 viewer, including an admin viewing another user's run. Generic mutation and
 worker responses also leave it `null`; reads do not trigger a usage lookup.
+
+### Slack notification settings
+
+```sh
+uzi settings slack get
+uzi settings slack set --outcome card-only --progress card-only
+uzi settings slack set --automation off
+uzi settings slack set --outcome ping --progress ping --health ping --automation ping
+uzi settings slack get --json
+```
+
+`uzi settings slack get|set` reads and sets which Slack events ping you, the
+same four choices as **Settings → Notifications → Choosing what pings you**
+(see [Choosing what pings you](./slack.md#choosing-what-pings-you) for what each
+class covers and what always posts). `set` takes one or more of `--outcome`,
+`--progress`, `--health` (each `ping` or `card-only`) and `--automation` (`ping`
+or `off`); a class you omit keeps its stored value. `card_only` is accepted as
+a spelling of `card-only`. An invalid value, or `set` with no flag, is a usage
+error (exit 2) printed before any request.
+
+Both verbs print one line per class, then the line `Always posted: decisions,
+holds that need you, scope-capped completions, credential switches, account
+notices`:
+
+```text
+Run finished (outcome): card only
+Progress: ping me
+Health: ping me
+Automation: off
+Always posted: decisions, holds that need you, scope-capped completions, credential switches, account notices
+```
+
+`--json` returns the four stored values as `outcome`, `progress`, `health` and
+`automation` (wire values `ping`, `card_only` and `off`); with nothing saved,
+every class is `ping`. The verbs call `GET` and `PUT /api/me/slack/prefs`,
+which accept a `uzc_` Bearer token; the `PUT` is a partial update and a
+read-only `uza_` admin token is refused with a 403. `digest_only`, reserved for
+a later digest feature, is refused by the server. A server that predates the
+route answers 404.
+
+`uzi settings get` ends with a one-line summary, for example `Slack pings: run
+finished ping · progress card only · health ping · automation off`. It is
+left out silently when the preferences cannot be read (a server that predates
+the route included), and `--json` does not carry it; use `uzi settings slack
+get --json`.
 
 ### Cross-check history
 

@@ -23,6 +23,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/vault"
 )
@@ -69,7 +70,7 @@ func scPublish(t *testing.T, f *anFixture, section string) {
 	err := sess.RunBuild(context.Background(), func(ctx context.Context, s *store.AnalyticsSnapshot, c int64) error {
 		counter = c
 		var berr error
-		docs, berr = buildAllTimeDocs(ctx, s, f.now, section)
+		docs, berr = buildAllTimeDocs(ctx, s, f.now, section, 0)
 		return berr
 	})
 	if err != nil {
@@ -148,6 +149,13 @@ func scVariantPath(section string, v allTimeVariant) string {
 func TestAllTimeStoredBytesMatchLiveRouteLiveDB(t *testing.T) {
 	f := newAnFixture(t, scYear)
 	scSeed(f)
+	// Issue #4898: supporting failures of two kinds, so the stored Reliability documents carry
+	// non-zero supporting counts. They are seeded here, not in scSeed, which other tests share.
+	supUser := f.user(false)
+	supRepo, _ := f.repoOwnedBy(supUser, "scsup")
+	supTarget := f.supTarget(supUser, supRepo)
+	f.sup(supSeed{user: supUser, repo: supRepo, target: supTarget, kind: runkind.CrossCheck, origin: "agent_failure", created: f.now.Add(-3 * 24 * time.Hour)})
+	f.sup(supSeed{user: supUser, target: supTarget, kind: runkind.Judge, origin: "worker_lost", created: f.now.Add(-40 * 24 * time.Hour)})
 	scReset(t, f)
 	f.h.cfg.AnalyticsSnapshotInterval = 4 * time.Hour
 	admin := f.user(true)
@@ -174,7 +182,7 @@ func TestAllTimeStoredBytesMatchLiveRouteLiveDB(t *testing.T) {
 				}
 				all = append(all, variant{section, v, scLive(t, f, ctx, s, req, T)})
 			}
-			d, err := buildAllTimeDocs(ctx, s, T, section)
+			d, err := buildAllTimeDocs(ctx, s, T, section, 0)
 			if err != nil {
 				return err
 			}
@@ -206,6 +214,19 @@ func TestAllTimeStoredBytesMatchLiveRouteLiveDB(t *testing.T) {
 		}
 		if err := json.Unmarshal(got, &meta); err != nil || !meta.Snapshot.GeneratedAt.Equal(T) || meta.Snapshot.Stale {
 			t.Fatalf("%s %s: snapshot %+v (%v), want generated_at %v and not stale", a.section, a.v.key, meta.Snapshot, err, T)
+		}
+		if a.section == analytics.SectionReliability {
+			// The stored document carries the supporting panel, with the seeded failures counted.
+			var doc apitypes.AnalyticsReliabilityDTO
+			if err := json.Unmarshal(got, &doc); err != nil {
+				t.Fatalf("%s %s: decode stored document: %v", a.section, a.v.key, err)
+			}
+			supWantKinds(t, "stored "+a.v.key, doc, supKinds)
+			for _, kind := range []string{"cross_check", "judge"} {
+				if k := supKind(t, "stored "+a.v.key, doc, kind); k.Failed < 1 || k.Latest == nil {
+					t.Fatalf("stored %s: %s = %+v, want a non-zero failed count and a latest failure", a.v.key, kind, k)
+				}
+			}
 		}
 		var served, live []byte
 		if a.section == analytics.SectionCapacity {
@@ -651,7 +672,7 @@ func TestAllTimeFlowWaitingNowIsFrozenLiveDB(t *testing.T) {
 // scBuildAll runs one scheduler pass that publishes every section.
 func scBuildAll(t *testing.T, f *anFixture) {
 	t.Helper()
-	sched := analyticsprecompute.NewWithClock(f.pool, 4*time.Hour, AllTimeSections(), func() time.Time { return f.now })
+	sched := analyticsprecompute.NewWithClock(f.pool, 4*time.Hour, AllTimeSections(0), func() time.Time { return f.now })
 	before := sched.Checks()
 	if n, err := sched.Pass(context.Background()); err != nil || n != 0 {
 		t.Fatalf("Pass = (%d, %v), want (0, nil)", n, err)
@@ -672,7 +693,7 @@ func TestAllTimeSchedulerPublishesEverySectionLiveDB(t *testing.T) {
 
 	scBuildAll(t, f)
 	total := 0
-	for _, sec := range AllTimeSections() {
+	for _, sec := range AllTimeSections(0) {
 		st, err := store.ReadAnalyticsPrecomputeStatus(context.Background(), f.pool, sec.Name, sec.Keys)
 		if err != nil || st.Present != int64(len(sec.Keys)) || !st.OldestGeneratedAt.Equal(f.now) || st.FailureCount != 0 {
 			t.Fatalf("%s: status %+v (%v), want %d keys generated at %v", sec.Name, st, err, len(sec.Keys), f.now)
@@ -742,7 +763,7 @@ func scBuild(t *testing.T, sess *store.AnalyticsPrecomputeSession, f *anFixture,
 	err := sess.RunBuild(context.Background(), func(ctx context.Context, s *store.AnalyticsSnapshot, c int64) error {
 		counter = c
 		var berr error
-		docs, berr = buildAllTimeDocs(ctx, s, f.now, section)
+		docs, berr = buildAllTimeDocs(ctx, s, f.now, section, 0)
 		return berr
 	})
 	if err != nil {

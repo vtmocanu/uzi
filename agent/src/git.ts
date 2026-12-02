@@ -1,4 +1,4 @@
-import { EVAL_ARTIFACT_LIMIT, type EvalArtifact } from "./eval-trial.js";
+import { EVAL_ARTIFACT_LIMIT, type EvalArtifact, type EvalPublicationScanInputs } from "./eval-trial.js";
 import type { PodEpochReclaimScope } from "../templates/pod-epoch-init.cjs";
 import { countPartialCause, mergePartialCauses, type PartialCause, type PartialCauses } from "./pod-epoch-partial-causes.js";
 import { TrustedExecutionRefusal } from "./trusted-execution-refusal.js";
@@ -213,6 +213,7 @@ export function assertCaptureLaunch(spec: Launch): void {
 }
 
 const execFileAsync = promisify(execFile);
+const EVAL_PUBLICATION_SCAN_MAX_BYTES = 8 * 1024 * 1024;
 
 // Use an absolute end assertion: JavaScript's $ also accepts a trailing newline.
 const codePattern = (pattern: RegExp): { test(value: unknown): boolean } => ({
@@ -10152,7 +10153,10 @@ export class GitCache {
     return true;
   }
 
-  async captureEvalArtifact(clonePath: string, base: string, credentials: readonly string[]): Promise<EvalArtifact> {
+  async captureEvalArtifact(
+    clonePath: string, base: string, credentials: readonly string[],
+    onScanInputs?: (inputs: EvalPublicationScanInputs) => void,
+  ): Promise<EvalArtifact> {
     if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
     const index = path.join(clonePath, ".git", `uzi-eval-index-${randomUUID()}`);
     const conversionRepo = index + ".conversion";
@@ -10187,11 +10191,11 @@ export class GitCache {
           "diff-tree", "-r", "--raw", "-z", "--no-abbrev", "--no-renames", from, to, "--",
         ], { env, maxBuffer: metadataLimit });
         if (raw.exceeded || raw.code !== 0) throw new Error("eval diff metadata unavailable");
-        return this.parseRawDiffZ(raw.stdout.toString("latin1")).map(entry => entry.oid);
+        return this.parseRawDiffZ(raw.stdout.toString("latin1"));
       };
-      const sizes = await this.wipBlobSizes(clonePath, [
-        ...await diffBlobs(base, tree), ...await diffBlobs(tree, base),
-      ]);
+      const sides = [await diffBlobs(base, tree), await diffBlobs(tree, base)];
+      const changed = sides.flat();
+      const sizes = await this.wipBlobSizes(clonePath, changed.map(entry => entry.oid));
       let changedBytes = 0;
       for (const size of sizes.values()) {
         changedBytes += size;
@@ -10201,7 +10205,7 @@ export class GitCache {
       const head = (await git(["commit-tree", tree, "-p", parent], message, identity)).trim();
       const neutral = parent === base ? head : (await git(["commit-tree", tree, "-p", base], message, identity)).trim();
 
-      const patch = await bytes(["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames",
+      const patch = await bytes(["-c", "diff.suppressBlankEmpty=false", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames",
         "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base, head, "--"]);
       if (!patch.exceeded && patch.code !== 0) throw new Error("eval diff failed");
       // The bounded producer stops at overflow. Its size header is the observed lower bound.
@@ -10213,6 +10217,17 @@ export class GitCache {
       }
 
       if (patchSize > EVAL_ARTIFACT_LIMIT) return { patchSize, packSize: 0 };
+      const names = [...new Set(changed.map(entry => entry.path))];
+      // Bound optional scan custody independently of the existing exact credential check.
+      const scanBytes = changedBytes + patchSize + sizes.size + 1 +
+        names.reduce((total, name) => total + name.length + 1, 0);
+      const snapshotBytes = changed.reduce((total, entry) => total + entry.path.length + 1 + sizes.get(entry.oid)!, 0);
+      const scanText = onScanInputs && scanBytes <= EVAL_PUBLICATION_SCAN_MAX_BYTES &&
+        snapshotBytes <= EVAL_PUBLICATION_SCAN_MAX_BYTES && changed.length <= pathLimit * 2 &&
+        !patch.stdout.includes("\nGIT binary patch\n")
+        ? [patch.stdout, ...names.map(name => Buffer.from(name, "latin1"))]
+        : undefined;
+      const scanBodies = new Map<string, Buffer>();
       const containsCredential = (bytes: Buffer) =>
         credentials.some(value => value.length > 0 && bytes.includes(value));
       if (sizes.size > 0) {
@@ -10233,6 +10248,10 @@ export class GitCache {
           if (!objects.stdout.subarray(offset, start).equals(header) || objects.stdout[end] !== 10 ||
               createHash("sha1").update(`blob ${size}\0`).update(body).digest("hex") !== oid ||
               containsCredential(body)) throw new Error("eval changed blob scan refused");
+          if (scanText) {
+            scanText.push(body);
+            scanBodies.set(oid, body);
+          }
           offset = end + 1;
         }
         if (offset !== objects.stdout.length) throw new Error("eval changed blob scan refused");
@@ -10253,10 +10272,100 @@ export class GitCache {
       if (containsCredential(pack.stdout)) {
         throw new Error("eval artifact credential scan refused");
       }
+      if (scanText) onScanInputs?.({
+        text: scanText,
+        sides: sides.map(side => side.map(({ path: name, oid }) => ({
+          name: Buffer.from(name, "latin1"), body: scanBodies.get(oid)!,
+        }))),
+      });
       return { patch: patch.stdout, pack: pack.stdout, base, head, tree, neutral };
     } finally {
       await Promise.all([fs.rm(index, { force: true }), fs.rm(index + ".lock", { force: true }),
         fs.rm(conversionRepo, { recursive: true, force: true })]);
+    }
+  }
+
+  // Consume only worker-owned bytes from captureEvalArtifact, outside the Codex permit.
+  async scanEvalPublication(inputs: EvalPublicationScanInputs, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted || this.boundaryProcesses.getStore()) return false;
+    try {
+      const size = inputs.text.reduce((total, bytes) => total + bytes.length + 1, 0);
+      if (size === 0 || size > EVAL_PUBLICATION_SCAN_MAX_BYTES || inputs.sides.length > 2) return false;
+      const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+      // eslint-disable-next-line no-control-regex -- control bytes indicate unsupported binary content.
+      const unsupported = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/u;
+      const newline = Buffer.from("\n");
+      const parts: Buffer[] = [];
+      for (const bytes of inputs.text) {
+        if (unsupported.test(decoder.decode(bytes))) return false;
+        parts.push(bytes, newline);
+      }
+      const input = Buffer.concat(parts, size);
+      signal.throwIfAborted();
+      const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "uzi-eval-scan-"));
+      try {
+        const config = path.join(scratch, "default.toml");
+        await fs.writeFile(config, "[extend]\nuseDefault = true\n", { flag: "wx", mode: 0o600 });
+        if (!await this.runEvalPublicationScanner(["stdin"], scratch, config, size, signal, input)) return false;
+
+        // Each side has its own root so a replacement can reuse a path, even
+        // across file/directory transitions. Only verified object bytes enter it.
+        let snapshotBytes = 0;
+        let pathComponents = 0;
+        for (const [index, side] of inputs.sides.entries()) {
+          if (side.length === 0) continue;
+          const root = path.join(scratch, String(index));
+          await fs.mkdir(root, { mode: 0o700 });
+          let bodyBytes = 0;
+          for (const { name, body } of side) {
+            signal.throwIfAborted();
+            snapshotBytes += name.length + 1 + body.length;
+            if (snapshotBytes > EVAL_PUBLICATION_SCAN_MAX_BYTES) return false;
+            const relative = decoder.decode(name);
+            const components = relative.split("/");
+            pathComponents += components.length;
+            // Gitleaks can discover a cwd ignore file even with an explicit ignore path.
+            if (pathComponents > EVAL_PATH_LIMIT * 2 || unsupported.test(relative) || /[\\\r\n\t]/.test(relative) ||
+                components.some(component => !component || component === "." || component === ".." ||
+                  [".git", ".gitleaksignore", ".gitleaks.toml"].includes(component.toLowerCase()))) return false;
+            const file = path.join(root, ...components);
+            await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+            await fs.writeFile(file, body, { flag: "wx", mode: 0o600 });
+            bodyBytes += body.length;
+          }
+          if (!await this.runEvalPublicationScanner(["dir", "."], root, config, bodyBytes, signal)) return false;
+        }
+      } finally {
+        await fs.rm(scratch, { recursive: true, force: true });
+      }
+      return !signal.aborted;
+    } catch {
+      return false;
+    }
+  }
+
+  private async runEvalPublicationScanner(
+    mode: string[], cwd: string, config: string, expectedBytes: number, signal: AbortSignal, input?: Buffer,
+  ): Promise<boolean> {
+    signal.throwIfAborted();
+    const pending = execFileAsync(resolveBoundaryExecutable(this.gitleaksBin), [
+      ...mode, "--config", config, "--ignore-gitleaks-allow", "--gitleaks-ignore-path", "/dev/null",
+      "--no-banner", "--no-color", "--redact", "--report-format", "json", "--report-path", "-",
+    ], { cwd, env: {}, signal, killSignal: "SIGKILL", maxBuffer: SECRET_SCAN_REPORT_MAX_BYTES });
+    const closed = new Promise<void>(resolve => pending.child.once("close", () => resolve()));
+    let inputFailed = input !== undefined && !pending.child.stdin;
+    pending.child.stdin?.on("error", () => { inputFailed = true; });
+    pending.child.stdin?.end(input);
+    try {
+      const { stdout, stderr } = await pending;
+      const report: unknown = JSON.parse(stdout);
+      // The parenthetical size is rounded and switches units at 1000 bytes.
+      const counts = [...stderr.matchAll(/\bscanned ~(\d+) bytes \([^\r\n)]+\)/g)];
+      return !inputFailed && !signal.aborted && counts.length === 1 && Number(counts[0]?.[1]) === expectedBytes &&
+        !/\b(err|error|fatal|wrn|warn|skipp\w*)\b/i.test(stderr) &&
+        (report === null || (Array.isArray(report) && report.length === 0));
+    } finally {
+      await closed;
     }
   }
 
@@ -30523,7 +30632,9 @@ try {
    * Capture raw planning bytes as the command identity. Refusals throw; these
    * bytes still require scanPatchForSecrets before any planning consumer.
    */
-  async capturePlanningDiff(clonePath: string, baseCommit: string, barePath: string | undefined): Promise<Buffer> {
+  async capturePlanningDiff(clonePath: string, baseCommit: string, barePath: string | undefined,
+    timing?: PlanningTimingSink): Promise<Buffer> {
+    if (timing) delete timing.timing;
     MaintenanceResources.consumeIfActive("sourceBytes", 0);
     const root = path.resolve(this.runnerRoot);
     if (!path.isAbsolute(clonePath) || path.resolve(clonePath) !== clonePath
@@ -30538,7 +30649,7 @@ try {
     }
     return this.readBoundedPlanningOutput(clonePath,
       [process.execPath, "-e", PLANNING_CAPTURE_HELPER, clonePath, baseCommit, GIT_BIN, barePath,
-        JSON.stringify(this.planningLimits)], 30_000);
+        JSON.stringify(this.planningLimits)], 30_000, timing);
   }
 
   /** @internal Test-only: inject small planning-capture budgets. */
@@ -30556,7 +30667,11 @@ try {
     cwd: string,
     argv: readonly string[],
     timeoutMs = GIT_TIMEOUT_MS,
+    planningTiming?: PlanningTimingSink,
   ): Promise<Buffer> {
+    if (planningTiming) delete planningTiming.timing;
+    // Timing is measurement only and applies solely to the trusted planning helper.
+    const planning = argv[0] === process.execPath && argv[1] === "-e" && argv[2] === PLANNING_CAPTURE_HELPER;
     const boundary = this.boundaryProcesses.getStore();
     if (!boundary) throw new Error("bounded runner stdout requires a trusted boundary spawner");
     if (boundary.capture) throw new Error("arbitrary bounded stdout helpers are unavailable during capture");
@@ -30585,8 +30700,28 @@ try {
     handle.stdin?.on("error", () => undefined);
     handle.stdin?.end();
     const all = Promise.all([stdout.result, stderr.result, handle.completed] as const);
+    let refusalError: Error | undefined;
+    let pendingTiming: PlanningCaptureTiming | undefined;
     try {
       const [bytes, diagnostic, terminal] = await Promise.race([all, aborted]);
+      if (planning) {
+        const text = diagnostic.toString();
+        if (terminal.code === 0 && !terminal.softTimedOut && !terminal.signal) {
+          const parsed = parsePlanningCaptureTiming(text, "success");
+          if (planningTiming && parsed) planningTiming.timing = parsed;
+          return bytes;
+        }
+        if (terminal.code !== 0 || terminal.softTimedOut) {
+          // Only the validated refusal line reaches the message; later stderr never does.
+          const line = text.slice(0, text.includes("\n") ? text.indexOf("\n") : text.length);
+          refusalError = new Error(PLANNING_PROCESS_FAILED + (planningRefusalOf(line) ? line : ""));
+          if (terminal.code === 1 && !terminal.softTimedOut && !terminal.signal) {
+            pendingTiming = parsePlanningCaptureTiming(text, "refusal");
+          }
+          throw refusalError;
+        }
+        return bytes;
+      }
       if (terminal.code !== 0 || terminal.softTimedOut) throw new Error("bounded runner process failed: " + diagnostic.toString());
       return bytes;
     } catch (error) {
@@ -30598,6 +30733,9 @@ try {
       if (cleanup.some((result) => result.status === "rejected")) {
         throw new Error("bounded runner stdout cleanup failed", { cause: error });
       }
+      // Defensive: pendingTiming is only set right before refusalError is thrown, so the identity
+      // check is redundant today; it keeps timing bound to that refusal if the try body grows.
+      if (planningTiming && pendingTiming && error === refusalError) planningTiming.timing = pendingTiming;
       throw error;
     } finally {
       clearTimeout(timer);
@@ -31241,7 +31379,7 @@ try {
         typeof branch !== "string" || typeof barePath !== "string" ||
         typeof c.branch !== "string" || typeof c.barePath !== "string" ||
         c.branch !== branch || c.barePath !== barePath ||
-        (!isHistorical && (!(RUN_KINDS as readonly unknown[]).includes(c.kind) ||
+        (!isHistorical && (c.kind === "eval_holdout" || !(RUN_KINDS as readonly unknown[]).includes(c.kind) ||
           !c.defaultIdentity || Object.keys(c.defaultIdentity).sort().join(",") !== "ref,sha" ||
           typeof c.defaultIdentity.ref !== "string" ||
           !c.defaultIdentity.ref.startsWith("refs/") || typeof c.defaultIdentity.sha !== "string" || !OWED_OID.test(c.defaultIdentity.sha)))) {
@@ -34373,16 +34511,66 @@ export function classifyPlanningCaptureError(message: string): {
   if (message.startsWith(PLANNING_PROCESS_FAILED)) {
     const rest = message.slice(PLANNING_PROCESS_FAILED.length);
     const line = rest.slice(0, rest.includes("\n") ? rest.indexOf("\n") : rest.length);
-    const match = /^UZI-PLANNING-REFUSAL ([a-zA-Z0-9_:]+)$/.exec(line);
-    const token = match?.[1];
-    if (token !== undefined) {
-      const known = Object.hasOwn(PLANNING_REFUSAL_TOKENS, token) ? PLANNING_REFUSAL_TOKENS[token] : undefined;
-      if (known) return { refusal: known, diagnostic: token };
-      if (/^errno:E[A-Z]+$/.test(token)) return { refusal: "diff_failed", diagnostic: token };
-    }
-    return { refusal: "diff_failed", diagnostic: "unclassified" };
+    return planningRefusalOf(line) ?? { refusal: "diff_failed", diagnostic: "unclassified" };
   }
   return { refusal: "diff_failed", diagnostic: "unclassified" };
+}
+
+/** Classification of one exact `UZI-PLANNING-REFUSAL <token>` line, or undefined when it is not a valid one. */
+function planningRefusalOf(line: string): { refusal: PlanCrossCheckDiffRefusal; diagnostic: string } | undefined {
+  const match = /^UZI-PLANNING-REFUSAL ([a-zA-Z0-9_:]+)$/.exec(line);
+  const token = match?.[1];
+  if (token === undefined) return undefined;
+  const known = Object.hasOwn(PLANNING_REFUSAL_TOKENS, token) ? PLANNING_REFUSAL_TOKENS[token] : undefined;
+  if (known) return { refusal: known, diagnostic: token };
+  if (/^errno:E[A-Z]+$/.test(token)) return { refusal: "diff_failed", diagnostic: token };
+  return undefined;
+}
+
+export type PlanningTimingKey = "base" | "index" | "walk" | "ignore" | "compare" | "patch"
+  | "total" | "entries" | "dirs" | "source_bytes";
+/** Measurement-only phase timings (ms) and counters reported by PLANNING_CAPTURE_HELPER. */
+export type PlanningCaptureTiming = Partial<Record<PlanningTimingKey, number>>;
+/** Caller-owned out-parameter: the capture clears it first and sets `timing` only for a trusted frame. */
+export type PlanningTimingSink = { timing?: PlanningCaptureTiming };
+
+const PLANNING_TIMING_KEYS: ReadonlySet<string> = new Set([
+  "base", "index", "walk", "ignore", "compare", "patch", "total", "entries", "dirs", "source_bytes"]);
+const PLANNING_TIMING_LINE_RE = /^UZI-PLANNING-TIMING( [a-z_]+=(0|[1-9][0-9]*))+$/;
+
+function parsePlanningTimingLine(line: string): PlanningCaptureTiming | undefined {
+  if (Buffer.byteLength(line) > 256 || !PLANNING_TIMING_LINE_RE.test(line)) return undefined;
+  const result: Record<string, number> = {};
+  for (const pair of line.split(" ").slice(1)) {
+    const eq = pair.indexOf("=");
+    const key = pair.slice(0, eq);
+    const value = Number(pair.slice(eq + 1));
+    if (!PLANNING_TIMING_KEYS.has(key) || Object.hasOwn(result, key) || !Number.isSafeInteger(value)) return undefined;
+    result[key] = value;
+  }
+  return result as PlanningCaptureTiming;
+}
+
+/**
+ * Pure, never-throwing reader of the helper's timing frame from its stderr.
+ * Success: the first line is the frame. Refusal: the first line must be a valid
+ * refusal line and the second line is the frame. Both must be newline-terminated;
+ * nothing after the frame is read.
+ */
+export function parsePlanningCaptureTiming(stderr: string, outcome: "success" | "refusal"): PlanningCaptureTiming | undefined {
+  try {
+    let rest = stderr;
+    if (outcome === "refusal") {
+      const nl = rest.indexOf("\n");
+      if (nl < 0 || !planningRefusalOf(rest.slice(0, nl))) return undefined;
+      rest = rest.slice(nl + 1);
+    }
+    const nl = rest.indexOf("\n");
+    if (nl < 0) return undefined;
+    return parsePlanningTimingLine(rest.slice(0, nl));
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -34407,10 +34595,44 @@ export function classifyPlanningCaptureError(message: string): {
  * Patch pipes likewise consume at most 512 KiB total plus one sentinel byte.
  * One error aborts the entire capture. Every refusal writes, as the very first
  * stderr bytes, one "UZI-PLANNING-REFUSAL <token>" line with a token from a
- * fixed vocabulary (see classifyPlanningCaptureError); free text may follow it.
+ * fixed vocabulary (see classifyPlanningCaptureError). Measurement-only timing:
+ * on success the only stderr is one "UZI-PLANNING-TIMING k=v ..." line; on a
+ * refusal that line is the second (possibly empty when cleanup failed), followed
+ * by free text. Phases base/index/walk/ignore/compare/patch are cumulative ms
+ * (never-entered ones omitted; ignore is a subset of walk), total is elapsed ms,
+ * entries/dirs/source_bytes are the counters; see parsePlanningCaptureTiming.
+ * No timing value affects any deadline, budget or refusal.
  * Child commands have a 5s deadline; capture has a 30s whole-root deadline.
  */
 const PLANNING_CAPTURE_HELPER = String.raw`
+const timingT0 = process.hrtime.bigint();
+const timingAcc = new Map(), timingOpen = new Map();
+function timingEnter(k) {
+  if (timingOpen.has(k)) return;
+  timingOpen.set(k, process.hrtime.bigint());
+  if (!timingAcc.has(k)) timingAcc.set(k, 0n);
+}
+function timingLeave(k) {
+  const started = timingOpen.get(k);
+  if (started === undefined) return;
+  timingOpen.delete(k);
+  timingAcc.set(k, timingAcc.get(k) + (process.hrtime.bigint() - started));
+}
+function timingClose() {
+  const now = process.hrtime.bigint();
+  for (const [k, started] of timingOpen) timingAcc.set(k, timingAcc.get(k) + (now - started));
+  timingOpen.clear();
+}
+function timingLine(totalNs) {
+  try {
+    const parts = [];
+    for (const k of ["base", "index", "walk", "ignore", "compare", "patch"])
+      if (timingAcc.has(k)) parts.push(k + "=" + Number(timingAcc.get(k) / 1000000n));
+    parts.push("total=" + Number(totalNs / 1000000n), "entries=" + entries, "dirs=" + dirs, "source_bytes=" + total);
+    const line = "UZI-PLANNING-TIMING " + parts.join(" ");
+    return Buffer.byteLength(line) > 256 ? "" : line;
+  } catch { return ""; }
+}
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
@@ -34745,6 +34967,7 @@ async function indexEntries(bytes) {
     if (discovering) Cbytes = add(Cbytes, bytes.length);
     return bytes;
   }
+  timingEnter("base");
   const commit = await object("commit", base, METADATA_LIMIT);
   const treeHeader = /^tree ([0-9a-f]{40})\n/.exec(commit.subarray(0, 46).toString("ascii"));
   if (!treeHeader || !commit.subarray(0, 46).equals(Buffer.from(treeHeader[0]))) refuse("invalid_base_commit_tree");
@@ -34834,13 +35057,16 @@ async function indexEntries(bytes) {
   ENTRY_LIMIT = add(add(E, 1), limits.entryAllowance); DIR_LIMIT = add(D, limits.directoryAllowance);
   IGNORE_LIMIT = add(G, limits.ignoreAllowance); IGNORE_PIPE_LIMIT = add(Q, limits.ignorePipeAllowance);
   discovering = false;
+  timingLeave("base");
 
+  timingEnter("index");
   const ixfd = (() => { try { return openFile(gd, "index"); } catch (e) { if (e.code === "ENOENT") return null; throw e; } })();
   let ix = null;
   if (ixfd !== null) {
     try { ix = await read(ixfd, INDEX_LIMIT, "index"); } finally { close(ixfd); }
   }
   const indexed = await indexEntries(ix);
+  timingLeave("index");
   const tracked = new Set();
   for (const source of [old, indexed]) for (const name of source.keys()) {
     await maybeYield();
@@ -34891,8 +35117,10 @@ async function indexEntries(bytes) {
     const queryBytes = Buffer.from(queries.join("\0") + (queries.length ? "\0" : ""));
     queryIn = add(queryIn, queryBytes.length);
     if (queryIn > IGNORE_PIPE_LIMIT) refuse("ignore_query_cap");
+    timingEnter("ignore");
     const ignoredBytes = await command(["check-ignore", "--no-index", "-z", "--stdin"],
       IGNORE_PIPE_LIMIT - queryOut, queryBytes, true);
+    timingLeave("ignore");
     queryOut = add(queryOut, ignoredBytes.length);
     const ignored = new Set(paths(ignoredBytes));
     for (const item of names) {
@@ -34908,14 +35136,18 @@ async function indexEntries(bytes) {
       }
     }
   }
+  timingEnter("walk");
   await walk(root, "", 0);
+  timingLeave("walk");
   for (const name of untracked) { await maybeYield(); candidates.add(name); }
   if (candidates.size > PATH_LIMIT) refuse("tracked_path_cap");
   let patchBytes = 0;
   for (const name of candidates) {
-    await maybeYield();
-    let fd, content = null, mode = 0o100644;
+    timingEnter("compare");
+    let fd, content = null, mode = 0o100644, before = null;
     const previous = old.get(name), staged = indexed.get(name);
+    try {
+    await maybeYield();
     try {
       let leaf;
       try { leaf = openLeafOrLink(root, name); } catch (e) { if (e.code !== "ENOENT") throw e; }
@@ -34945,7 +35177,6 @@ async function indexEntries(bytes) {
       if (content.length !== sizes.get(previous.oid)) refuse("base_object_integrity");
       continue;
     }
-    let before = null;
     if (previous) {
       before = await object("blob", previous.oid, FILE_LIMIT);
       // Fetched before-images must agree with the same initial batch credit.
@@ -34953,6 +35184,9 @@ async function indexEntries(bytes) {
     }
     // Git's binary sample convention, before creating any diff inputs.
     if ((before && before.subarray(0, 8000).includes(0)) || (content && content.subarray(0, 8000).includes(0))) continue;
+    } finally { timingLeave("compare"); }
+    timingEnter("patch");
+    try {
     for (const [side, bytes, fileMode] of [["a", before, previous?.mode], ["b", content, mode]]) {
       if (bytes === null) continue;
       const dst = path.join(temp, side, name);
@@ -34968,14 +35202,27 @@ async function indexEntries(bytes) {
     if (patchBytes > PATCH_LIMIT) refuse("patch_cap");
     if (!process.stdout.write(patch)) await new Promise(resolve => process.stdout.once("drain", resolve));
     for (const side of ["a", "b"]) fs.rmSync(path.join(temp, side), { recursive: true, force: true });
+    } finally { timingLeave("patch"); }
   }
-})().then(() => { cleanup(); }, (error) => {
+})().then(() => {
+  timingClose();
+  cleanup();
+  const timingSuccess = timingLine(process.hrtime.bigint() - timingT0);
+  if (timingSuccess) process.stderr.write(timingSuccess + "\n");
+}, (error) => {
   let token = "unclassified";
   if (typeof error?.refusal === "string") token = error.refusal;
   else if (typeof error?.code === "string" && /^E[A-Z]+$/.test(error.code)) token = "errno:" + error.code;
-  try { cleanup(); } finally {
-    // The token line must be the first stderr bytes; the stack may follow it.
-    process.stderr.write("UZI-PLANNING-REFUSAL " + token + "\n" + String(error?.stack));
+  timingClose();
+  let timingCleaned = false;
+  try { cleanup(); timingCleaned = true; } finally {
+    // The token line must be the first stderr bytes, then one timing line (empty
+    // when unavailable); the stack may follow.
+    const timingFrame = timingCleaned ? timingLine(process.hrtime.bigint() - timingT0) : "";
+    process.stderr.write("UZI-PLANNING-REFUSAL " + token + "\n" + timingFrame + "\n");
+    let timingStack = "";
+    try { timingStack = String(error?.stack); } catch {}
+    process.stderr.write(timingStack);
     process.exitCode = 1;
   }
 });

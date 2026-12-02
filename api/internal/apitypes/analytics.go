@@ -392,10 +392,37 @@ type AnalyticsReliabilityNeedsLandingDTO struct {
 	Caveat string `json:"caveat"`
 }
 
+// AnalyticsReliabilitySupportingLatestDTO is one supporting kind's most recent failure over its
+// lifetime (not bounded by the window), restricted by the repo and harness filters.
+type AnalyticsReliabilitySupportingLatestDTO struct {
+	FailedAt time.Time `json:"failed_at"`
+	RunID    string    `json:"run_id"`
+	Origin   string    `json:"origin"`
+	UserID   string    `json:"user_id"`
+}
+
+// AnalyticsReliabilitySupportingKindDTO is one supporting run kind's failures. Finished and
+// Failed count the window's terminal runs of that kind (the created_at cohort, the same failure
+// predicate as the delivery figures); Latest is its lifetime latest failure, null when the scope
+// has none. None of these numbers is part of any delivery figure.
+type AnalyticsReliabilitySupportingKindDTO struct {
+	Kind     string                                   `json:"kind"`
+	Finished int64                                    `json:"finished"`
+	Failed   int64                                    `json:"failed"`
+	Latest   *AnalyticsReliabilitySupportingLatestDTO `json:"latest"`
+}
+
+// AnalyticsReliabilitySupportingFailuresDTO lists the supporting kinds the request's kind
+// filter selects, in the fixed order cross_check, judge, chat, eval_trial, eval_grade, eval_holdout. Kinds
+// is empty, never null, when the filter selects none.
+type AnalyticsReliabilitySupportingFailuresDTO struct {
+	Kinds []AnalyticsReliabilitySupportingKindDTO `json:"kinds"`
+}
+
 // AnalyticsReliabilityDTO is the Reliability response: the calendar envelope plus every panel.
 // Applicable is false, with Reason "supporting_kinds_only", when the kind filter selects no
-// delivery kind: every count is then zero and every rate null with reason "not_applicable",
-// which is not a zero failure rate.
+// delivery kind: every delivery count is then zero and every rate null with reason
+// "not_applicable", which is not a zero failure rate. SupportingFailures is still populated then.
 type AnalyticsReliabilityDTO struct {
 	AnalyticsEnvelopeDTO
 	// SelectedUser matches the options response: "all" for an admin response spanning every
@@ -413,6 +440,10 @@ type AnalyticsReliabilityDTO struct {
 	// LatestFailure is null when the scope has no failure (never a zero timestamp).
 	LatestFailure *AnalyticsReliabilityLatestFailureDTO `json:"latest_failure"`
 	NeedsLanding  AnalyticsReliabilityNeedsLandingDTO   `json:"needs_landing"`
+	// SupportingFailures is the per-supporting-kind failure panel (issue #4898), never folded into
+	// a delivery figure. Always present on a live response; absent on a stored all-time document
+	// built before it existed.
+	SupportingFailures *AnalyticsReliabilitySupportingFailuresDTO `json:"supporting_failures,omitempty"`
 }
 
 // AnalyticsSpendDTO is the Spend response: the calendar envelope plus every panel. Chat runs
@@ -453,7 +484,10 @@ type AnalyticsSpendSnapshotDTO struct {
 // /api/admin/analytics/capacity). Every slice is non-null on the wire. A null value always
 // travels with a reason from the closed set zero_duration_bucket, zero_duration_range,
 // no_applicable_runs, not_tracked (and, on a gauge, gauge_unavailable,
-// vault_status_unavailable, not_selected).
+// vault_status_unavailable, not_selected). A null value of the sampled slot series (issue #4893)
+// has a reason from the same closed set, extended with no_samples, no_capacity_samples,
+// no_use_samples, zero_denominator, outside_retention and before_first_sample; its effective scope
+// carries worker_samples_not_attributable.
 
 // AnalyticsCapacityFiltersDTO echoes the selectors the historical measures were computed with.
 type AnalyticsCapacityFiltersDTO struct {
@@ -616,8 +650,120 @@ type AnalyticsCapacityGaugesDTO struct {
 	Codex     AnalyticsCapacityCodexGaugeDTO     `json:"codex"`
 }
 
+// AnalyticsCapacitySlotsEffectiveScopeDTO states whose workers the slot samples cover and which
+// request selectors they could not honor. User is the scope's user ("all" for an admin response
+// spanning every user, else a user id). UnattributedSelectors lists, in the order repo, harness,
+// kind, the selectors the request carried: a worker sample belongs to a worker, not to a repo,
+// a harness or a run kind, so none of them partitions it. Reason is
+// "worker_samples_not_attributable" when the list is not empty, else null. The list is never null.
+type AnalyticsCapacitySlotsEffectiveScopeDTO struct {
+	User                  string   `json:"user"`
+	UnattributedSelectors []string `json:"unattributed_selectors"`
+	Reason                *string  `json:"reason"`
+}
+
+// AnalyticsCapacitySlotsExcludedDTO counts what a bucket's means leave out, by cause. Unattributed
+// and UnknownCap count online samples: an online sample with a known cap whose attribution is
+// "unavailable" (its occupancy is unknown, so it is out of use but its cap is still capacity), and
+// an online sample with no recorded cap (out of both). CapacityUnknownSlots and
+// OccupancyUnknownSlots count five-minute grid points: those a sample with an unknown cap, or an
+// unattributed one, kept out of online_slots and out of the occupancy and use measures. Stale and
+// offline samples are counted in StaleOrOffline of the bucket, never here.
+type AnalyticsCapacitySlotsExcludedDTO struct {
+	Unattributed          int64 `json:"unattributed"`
+	UnknownCap            int64 `json:"unknown_cap"`
+	CapacityUnknownSlots  int64 `json:"capacity_unknown_slots"`
+	OccupancyUnknownSlots int64 `json:"occupancy_unknown_slots"`
+}
+
+// AnalyticsCapacitySlotsBucketDTO is the sampled-slot measure of the envelope bucket at Index.
+// The bucket's grid points are the five-minute points g with start <= g < min(end, now).
+//
+// BucketSlots is the number of grid points in the bucket and SampledSlots those with any sample in
+// scope, whatever its freshness, so coverage is SampledSlots over BucketSlots. Samples is the
+// number of samples (one per worker per point).
+//
+// A capacity sample is an online sample with a known cap; a use sample is a capacity sample that is
+// also owner-attributed, so its occupancy counts are known. An online sample with a known cap is
+// therefore either a use sample or an unattributed one (counted in Excluded.Unattributed), never
+// both, and an online sample with no cap is in neither class (Excluded.UnknownCap). Stale and
+// offline samples are in neither class and add 0 capacity. OnlineSlots is the mean, over the capacity grid points,
+// of the summed caps of that point's capacity samples; a point with any online unknown-cap sample
+// cannot establish its capacity and is left out. OrdinaryOccupancy, CrossCheckLaneActive and
+// ChatActive are the means, over the use grid points (every online sample at the point is a use
+// sample), of the summed ordinary, cross-check-lane and chat active counts; they are separate
+// measures and never mixed. SlotUsePct is the summed ordinary active count over the summed cap of
+// the same use samples, times 100, and is never clamped: above 100 the samples report more
+// ordinary runs than slots.
+//
+// A null value always has a reason from the closed set no_samples, no_capacity_samples,
+// no_use_samples, zero_denominator, outside_retention, before_first_sample, zero_duration_bucket.
+// The counters are always the observed values, whatever the reason.
+type AnalyticsCapacitySlotsBucketDTO struct {
+	// Index is the index of the envelope bucket this entry describes.
+	Index int `json:"index"`
+	// BucketSlots is the number of five-minute grid points in the bucket.
+	BucketSlots int64 `json:"bucket_slots"`
+	// SampledSlots is the number of grid points with a sample of any freshness in scope.
+	SampledSlots int64 `json:"sampled_slots"`
+	// Samples is the number of worker samples in the bucket.
+	Samples int64 `json:"samples"`
+	// OnlineSlots is the mean online capacity per capacity grid point, null with OnlineSlotsReason.
+	OnlineSlots *float64 `json:"online_slots"`
+	// OnlineSlotsReason is the reason OnlineSlots is null, else null.
+	OnlineSlotsReason *string `json:"online_slots_reason"`
+	// OrdinaryOccupancy is the mean ordinary active count per use grid point, null with OccupancyReason.
+	OrdinaryOccupancy *float64 `json:"ordinary_occupancy"`
+	// CrossCheckLaneActive is the mean cross-check lane active count per use grid point.
+	CrossCheckLaneActive *float64 `json:"cross_check_lane_active"`
+	// ChatActive is the mean chat active count per use grid point.
+	ChatActive *float64 `json:"chat_active"`
+	// OccupancyReason is the one reason the three occupancy means above are null, else null.
+	OccupancyReason *string `json:"occupancy_reason"`
+	// SlotUsePct is 100 times the summed ordinary active over the summed cap of the use samples,
+	// never clamped, null with SlotUsePctReason.
+	SlotUsePct *float64 `json:"slot_use_pct"`
+	// SlotUsePctReason is the reason SlotUsePct is null, else null.
+	SlotUsePctReason *string `json:"slot_use_pct_reason"`
+	// StaleOrOffline is the number of stale and offline samples, which add 0 capacity.
+	StaleOrOffline int64 `json:"stale_or_offline"`
+	// Excluded counts what the means leave out, by cause.
+	Excluded AnalyticsCapacitySlotsExcludedDTO `json:"excluded"`
+}
+
+// AnalyticsCapacitySlotsDTO is the sampled worker-slot series of the Capacity response (issue
+// #4893), read from the five-minute worker capacity samples. TimeBasis is "sampled_5m". It is
+// indexed against the route's calendar, so it has one entry per envelope bucket, in order. A
+// worker that never sampled at a point is a gap the series does not invent.
+//
+// HistoryStart is the earliest sample in scope that is still stored and visible (before the
+// request's clock), as an RFC 3339 UTC instant, null when there is none; it does not say why
+// nothing earlier exists (the worker may not have been tracked yet, or retention removed it).
+// For window=all, OutsideCalendarSamples counts samples before the calendar start, including
+// all visible samples when the scope has no runs and therefore no buckets. OutsideCalendar is
+// true when that count is positive. Fixed windows (7d, 30d, 90d) report zero and false.
+// EphemeralSamples and IsolatedLaneSamples count the samples of ephemeral and isolated-lane
+// workers over the buckets.
+//
+// Visibility is half-open: a sample at or after the request's clock is never read.
+//
+// The field is optional in a stored all-time document: one built before this field existed has
+// no slots until the next build, and an absent slots means "not yet computed".
+type AnalyticsCapacitySlotsDTO struct {
+	TimeBasis              string                                  `json:"time_basis"`
+	HistoryStart           *string                                 `json:"history_start"`
+	EffectiveScope         AnalyticsCapacitySlotsEffectiveScopeDTO `json:"effective_scope"`
+	OutsideCalendar        bool                                    `json:"outside_calendar"`
+	OutsideCalendarSamples int64                                   `json:"outside_calendar_samples"`
+	EphemeralSamples       int64                                   `json:"ephemeral_samples"`
+	IsolatedLaneSamples    int64                                   `json:"isolated_lane_samples"`
+	Buckets                []AnalyticsCapacitySlotsBucketDTO       `json:"buckets"`
+}
+
 // AnalyticsCapacityDTO is the Capacity response: the calendar envelope, the interval-overlap
-// occupancy, the creation-cohort usage-wait measure and the current provider gauges.
+// occupancy, the creation-cohort usage-wait measure, the sampled worker slots (issue #4893) and the
+// current provider gauges. Gauges is the last member: the stored all-time document is this value
+// without it.
 type AnalyticsCapacityDTO struct {
 	AnalyticsEnvelopeDTO
 	// SelectedUser is "all" for an admin response spanning every user, else the user id.
@@ -625,9 +771,12 @@ type AnalyticsCapacityDTO struct {
 	Filters      AnalyticsCapacityFiltersDTO `json:"filters"`
 	// ExcludedKindSelected is "chat" when kind=chat was requested (chat runs are outside the
 	// population, so the measures are empty), else null.
-	ExcludedKindSelected *string                          `json:"excluded_kind_selected"`
-	Occupancy            AnalyticsCapacityOccupancyDTO    `json:"occupancy"`
-	UsageWait            AnalyticsCapacityUsageWaitDTO    `json:"usage_wait"`
-	NotTracked           []AnalyticsCapacityNotTrackedDTO `json:"not_tracked"`
-	Gauges               AnalyticsCapacityGaugesDTO       `json:"gauges"`
+	ExcludedKindSelected *string                       `json:"excluded_kind_selected"`
+	Occupancy            AnalyticsCapacityOccupancyDTO `json:"occupancy"`
+	UsageWait            AnalyticsCapacityUsageWaitDTO `json:"usage_wait"`
+	// Slots is the sampled worker-slot series. Absent (never null) on a stored all-time document
+	// built before it existed: absent means not yet computed.
+	Slots      *AnalyticsCapacitySlotsDTO       `json:"slots,omitempty"`
+	NotTracked []AnalyticsCapacityNotTrackedDTO `json:"not_tracked"`
+	Gauges     AnalyticsCapacityGaugesDTO       `json:"gauges"`
 }

@@ -2,6 +2,7 @@ package forgetest
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -45,6 +46,19 @@ func TestRecorderLookupCommit(t *testing.T) {
 		t.Fatalf("LookupCommit = (%q, %v), want %q", got, err, sha)
 	}
 	want := []string{`LookupCommit(42, "1111111111111111111111111111111111111111")`}
+	if calls := rec.Calls(); !slices.Equal(calls, want) {
+		t.Fatalf("calls = %q, want %q", calls, want)
+	}
+}
+
+func TestRecorderListDraftCheckRuns(t *testing.T) {
+	const sha = "1111111111111111111111111111111111111111"
+	rec := NewRecorder(&BaseFake{})
+	got, err := rec.ListDraftCheckRuns(context.Background(), forge.DraftRepository{ID: 42}, sha)
+	if got != nil || !errors.Is(err, ErrNotStubbed) {
+		t.Fatalf("unstubbed listing = (%v, %v)", got, err)
+	}
+	want := []string{`ListDraftCheckRuns({ID:42 Visibility:"" Path:"" TargetRef:""}, "1111111111111111111111111111111111111111")`}
 	if calls := rec.Calls(); !slices.Equal(calls, want) {
 		t.Fatalf("calls = %q, want %q", calls, want)
 	}

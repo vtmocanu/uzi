@@ -4,6 +4,7 @@ package handler
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -86,6 +87,8 @@ type Handler struct {
 	// statement fails and prove a storage error answers 503 temporarily_unavailable at every step
 	// (PRD #1910 D7). nil in production: New leaves it unset.
 	oauthBeginTx func(ctx context.Context) (pgx.Tx, error)
+	// evalRemovalBeginTx lets removal tests intercept statements in the fenced transaction.
+	evalRemovalBeginTx func(context.Context, pgx.TxOptions) (pgx.Tx, error)
 	// modelSettingsBeginTx and modelSettingsReadback are test seams of PUT /api/me/model-settings.
 	// A non-nil modelSettingsBeginTx replaces h.pool.Begin, so a LiveDB test can hand the route a
 	// transaction whose Commit reports an error after (or instead of) applying; a non-nil
@@ -225,6 +228,12 @@ type Handler struct {
 	// slacksvc linker in main; nil (tests, or Slack off) makes those endpoints
 	// report Slack as unavailable rather than panic.
 	slackLinker SlackLinker
+	// onSlackLinkChanged is told, after a write to a user's Slack link or active flag has been
+	// attempted, which Slack ids it may have moved between and whose link it was (PRD #4848): the
+	// Slack App Home re-checks every view it holds for them. Wired in main via
+	// SetSlackLinkChangedHook; nil (tests, or Slack off) is a no-op. Call it only through
+	// slackLinkChanged.
+	onSlackLinkChanged func(slackIDs []string, owner uuid.UUID)
 	// notifier is the shared notifications write seam (PRD #46 M2): persist-first,
 	// then best-effort Slack. The M2 REST endpoints (list/unread/mark-read) read
 	// through h.q directly; this field is the seam future notification producers
@@ -504,6 +513,39 @@ type SlackLinker interface {
 // endpoints then report Slack as unavailable.
 func (h *Handler) SetSlackLinker(l SlackLinker) { h.slackLinker = l }
 
+// SetSlackLinkChangedHook wires the post-commit hook the Slack App Home listens on for changes to
+// a user's Slack link (PRD #4848): the manual override and account (de)activation. fn receives the
+// non-empty, de-duplicated Slack ids the write may have moved between and the owner's user id. It
+// runs on the request goroutine after the write, so it must be cheap and must not block: the
+// publisher only enqueues. Safe to leave unset; call it before serving requests.
+func (h *Handler) SetSlackLinkChangedHook(fn func(slackIDs []string, owner uuid.UUID)) {
+	h.onSlackLinkChanged = fn
+}
+
+// slackLinkChanged reports a link change to the hook: owner plus every non-empty id once, in the
+// order given. No hook does nothing. A hook that panics is contained and logged: a
+// committed link write must never fail because the Home could not be told about it.
+func (h *Handler) slackLinkChanged(owner uuid.UUID, ids ...string) {
+	if h.onSlackLinkChanged == nil {
+		return
+	}
+	var slackIDs []string
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		slackIDs = append(slackIDs, id)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("slack link changed hook panicked", "panic", slacksvc.Redact(fmt.Sprint(r)))
+		}
+	}()
+	h.onSlackLinkChanged(slackIDs, owner)
+}
+
 // SetSlackStatus wires the Slack manager's connection-state accessor in after
 // construction (the manager is built alongside the handler's other run-lifecycle
 // collaborators). Safe to leave unset — the DTO then reports "disabled".
@@ -718,6 +760,7 @@ func New(pool *pgxpool.Pool, q *store.Queries, cfg config.Config, box *secretbox
 	hd := &Handler{pool: pool, q: q, cfg: cfg, box: box, svc: svc, wsvc: wsvc, pcheck: pcheck, hub: h, settings: set, scheduler: scheduler, forgeMemo: forgememo.New(forgeMemoEntries, forgeMemoMaxBytes), forgeBudget: newForgeBudget(cfg.ForgeInteractiveRateMax, time.Now), version: "dev", now: time.Now, startedAt: time.Now()}
 	if pool != nil {
 		hd.analyticsDeps = newAnalyticsDeps(pool)
+		hd.analyticsDeps.historyRetention = cfg.HistoryRetention
 	}
 	if pool != nil && svc != nil && wsvc != nil {
 		hd.evalSvc = evalsvc.New(pool, svc, wsvc)
@@ -727,6 +770,14 @@ func New(pool *pgxpool.Pool, q *store.Queries, cfg config.Config, box *secretbox
 		hd.evalArtifact = &evalArtifactRoute{db: pool, ingest: hd.evalSvc.IngestArtifact}
 	}
 	return hd
+}
+
+// RunEvalPublications runs the server-owned forge publication loop until shutdown.
+func (h *Handler) RunEvalPublications(ctx context.Context) {
+	if h.evalSvc == nil || h.box == nil {
+		return
+	}
+	h.evalSvc.RunPublications(ctx, h.evalPublicationCredential, h.cfg.CIAutofixConfigPaths)
 }
 
 // SetVersion stamps the server build version served at GET /api/version. Called
@@ -1064,7 +1115,7 @@ func (h *Handler) Routes(authLimiter, forgeLimiter, slackDMLimiter, chatLimiter,
 		h.mountMeRoutes(r, authLimiter)
 		h.mountModuleRoutes(r)
 		h.mountSchedulesRoutes(r, forgeLimiter)
-		h.mountEvalRoutes(r)
+		h.mountEvalRoutes(r, forgeLimiter)
 		h.mountVaultRoutes(r, authLimiter)
 		h.mountSlackRoutes(r, slackDMLimiter)
 		h.mountAgentRoutes(r)
@@ -1284,6 +1335,7 @@ func (h *Handler) Routes(authLimiter, forgeLimiter, slackDMLimiter, chatLimiter,
 		h.mountAnalyticsRoutes(r)
 
 		h.mountWorkerRoutes(r, proposalLimiter)
+		h.mountHoldoutWorkerRoutes(r)
 		h.mountControllerRoutes(r)
 		h.mountFetcherRoutes(r)
 	})
@@ -1319,6 +1371,7 @@ func (h *Handler) WorkerRoutes(proposalLimiter *mw.Limiter) http.Handler {
 
 	r.Route("/api", func(r chi.Router) {
 		h.mountWorkerRoutes(r, proposalLimiter)
+		h.mountHoldoutWorkerRoutes(r)
 		h.mountControllerRoutes(r)
 		h.mountFetcherRoutes(r)
 	})
@@ -1687,6 +1740,11 @@ func (h *Handler) mountControllerRoutes(r chi.Router) {
 	r.Route("/controller", func(r chi.Router) {
 		r.Use(mw.RequireController(h.cfg.ControllerTokenSHA256))
 		r.Get("/poll", h.ControllerPoll)
+		r.Get("/holdouts", h.controllerHoldoutWork)
+		r.Post("/holdouts/{attemptID}/reserve", h.controllerHoldoutReserve)
+		r.Get("/holdouts/{attemptID}/provision", h.controllerHoldoutProvision)
+		r.Post("/holdouts/{attemptID}/provision", h.controllerHoldoutProvision)
+		r.Post("/holdouts/{attemptID}/transition", h.controllerHoldoutTransition)
 		// Roll-health report (PRD #113 M4). Display-only; see ControllerStatus.
 		r.Post("/status", h.ControllerStatus)
 		// Cordon control-write (PRD #422 M4). Marks a hosted worker draining so it

@@ -77,6 +77,7 @@ var intakeKindCases = []intakeKindCase{
 	{"task_then_fix", "task", `kind='task', issue_iid=NULL, branch='uzi/task/f', dispatched_at=now(), trigger_source='then_fix', then_fix_of_run_id=$2`},
 	{"mr_rework", "mr_rework", `kind='mr_rework', issue_iid=NULL, pipeline_ref='agent/x', mr_iid=3, target_run_id=$2`},
 	{"job", "job", `kind='job', repo_id=NULL, issue_iid=NULL, branch=NULL, job_type='research'`},
+	{"eval_holdout", "eval_holdout", `kind='eval_holdout', issue_iid=NULL`},
 }
 
 // TestIntakePauseAdmissionTableLiveDB enumerates every run kind (from the shared
@@ -128,7 +129,7 @@ func TestIntakePauseAdmissionTableLiveDB(t *testing.T) {
 							HeartbeatCutoff:    pgtype.Timestamptz{Time: time.Now().Add(-45 * time.Second), Valid: true},
 							WorkerProtocolCaps: []string{"job_runner_v1", "job_files_v1"}})
 					}
-					wantClaim := !paused || admitted
+					wantClaim := c.kind != "eval_holdout" && (!paused || admitted)
 					if wantClaim {
 						if err != nil || got.ID != run {
 							t.Fatalf("expected claim of %s, got %s err=%v", run, got.ID, err)
@@ -136,7 +137,7 @@ func TestIntakePauseAdmissionTableLiveDB(t *testing.T) {
 						return
 					}
 					if !errors.Is(err, pgx.ErrNoRows) {
-						t.Fatalf("new root claimed during pause: %s err=%v", got.ID, err)
+						t.Fatalf("expected no claim: got %s err=%v", got.ID, err)
 					}
 					var status string
 					if err := fx.pool.QueryRow(fx.ctx, `SELECT status FROM runs WHERE id=$1`, run).Scan(&status); err != nil || status != "queued" {

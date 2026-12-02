@@ -243,6 +243,17 @@ describe("ForgeSettings privilege surfacing", () => {
   });
 });
 
+it("shows the publication ID, source ref, and cleanup command when connection deletion is blocked", async () => {
+  const id = "09a6e314-7bf1-4dac-a9db-c42d6d5dbefa";
+  const ref = "refs/heads/uzi/eval/2cf114cb-a370-4724-b6d4-729e30eb56fd/0123456789abcdef0123456789abcdef";
+  const message = `eval publication cleanup is required for ${id} (${ref}). Keep the forge connection and run uzi eval publication verify-cleanup <publication-id> for each publication.`;
+  mockApi.deleteConnection.mockRejectedValueOnce(new ApiError(409, message));
+  renderPage();
+  fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+  expect(await screen.findByText(message)).toBeTruthy();
+  expect(mockApi.deleteConnection).toHaveBeenCalledWith("conn-1");
+});
+
 describe("ForgeSettings — duplicate-connection guard", () => {
   const tokenInput = () => document.querySelector('input[type="password"]') as HTMLInputElement;
   const replaceBox = () =>

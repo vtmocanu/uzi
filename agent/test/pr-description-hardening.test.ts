@@ -973,6 +973,7 @@ describe("round trip: the renderer's own output always parses ok", () => {
     ["cross_check", { issue_iid: null }],
     ["eval_trial", { issue_iid: null }],
     ["eval_grade", { issue_iid: null }],
+    ["eval_holdout", { issue_iid: null }],
   ];
   assert.deepEqual([...new Set(kinds.map(([k]) => k))].sort(), [...RUN_KINDS].sort());
   const scopes: Array<ClaimConfig["completion_scope"]> = [

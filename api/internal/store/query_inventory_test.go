@@ -545,9 +545,18 @@ var queryInventory = []queryPin{
 	{"ListRecommendationsForReview", "judge.sql", "TestJudgeQueriesLiveDB",
 		"direct call, judge_integration_test.go:147"},
 	{"RecordJudgeSkip", "judge.sql", "TestJudgeSkipRecordedOnCredentialRefusalLiveDB",
-		"issue #3257: reached through svc.maybeEnqueueJudge -> recordJudgeSkip in ../workersvc; the " +
+		"issue #3257: reached through svc.maybeEnqueueJudge -> recordJudgeSkipMode in ../workersvc; the " +
 			"test asserts the harness/reason row per refusal. Its NOT EXISTS (no row once any judge " +
 			"exists) is pinned by TestJudgeSkipLateWriterLiveDB in the same file"},
+	{"RecordJudgeSkipOnce", "judge.sql", "TestRejectFanOutCommitBoundariesLiveDB",
+		"issue #4868: written by recordJudgeSkipMode(once) in ../workersvc; the pinned subtest " +
+			"calls recordJudgeSkipMode(once) directly (concurrent first-time refusals keep one row " +
+			"with the first committer's reason); the replay path to it is covered by " +
+			"TestRejectFanOutDefinitiveOutcomesLiveDB"},
+	{"TargetHasJudgeRunOrSkip", "judge.sql", "TestRejectFanOutCommitBoundariesLiveDB",
+		"issue #4868: the outer pre-check and the in-lock check of judgeEnqueueOutcome(firstJudgeOnly) " +
+			"in ../workersvc; subtests pin that an existing judge stops the attempt before the create " +
+			"and that a judge completed after the pre-check still blocks a second judge"},
 	{"DeleteJudgeSkipForTarget", "judge.sql", "TestJudgeRerunClearsSkipInSameCommitLiveDB",
 		"issue #3257: reached through svc.RerunJudge -> lockJudgeTargetForCreate in ../workersvc; " +
 			"the test asserts zero judge_skips rows once the rerun's judge exists"},
@@ -771,10 +780,17 @@ var queryInventory = []queryPin{
 	{"ClaimPendingSlackNotifications", "notifications.sql", "TestNotificationSlackDeliveryLiveDB",
 		"direct call across the 'claim' subtests: a row attempted just now is NOT claimed with a " +
 			"long retry_after_secs and IS claimed (attempts 1 -> 2) with retry_after_secs 0; delivered, " +
-			"at-max-attempts and non-durable rows are never claimed; lim=1 returns exactly one row"},
+			"at-max-attempts and non-durable rows are never claimed; lim=1 returns exactly one row. " +
+			"PRD #4849: the claimed row's Kind is the row's own kind (the owner's Slack preference " +
+			"classifies by it at redelivery)"},
 	{"MarkNotificationSlackDelivered", "notifications.sql", "TestNotificationSlackDeliveryLiveDB",
 		"direct call in the 'delivered row' subtest: a second call does not move slack_delivered_at, " +
 			"and the delivered row is no longer claimable"},
+	{"MarkNotificationSlackSuppressed", "notifications.sql", "TestNotificationSlackDeliveryLiveDB",
+		"direct call in the 'suppressed row' subtest: stores reason 'preference' and sets " +
+			"slack_delivered_at, a second suppress and a later MarkNotificationSlackDelivered move " +
+			"neither the timestamp nor the reason, a delivered row is never relabelled suppressed, " +
+			"and the suppressed row is no longer claimable"},
 
 	// ── agent_memory.sql — pinned end to end, recorded because a table of gaps is not the ──
 	// point. One live test covers all six with discriminating assertions in both directions;

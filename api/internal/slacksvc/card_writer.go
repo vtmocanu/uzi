@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/slack-go/slack"
 
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -40,6 +42,23 @@ import (
 //     accepted O6 edge); after any write or skip it
 //     checks the thread work (a missing decision, a pending gate close) and enqueues a
 //     threadReconcile event for the drain when there is some.
+//   - Refusal refresh (PRD #4846): an owner whose button press was refused may be looking at a card
+//     that differs from the run. RequestRefusalRefresh asks for one forced redraw of that run's card,
+//     paced (a request is due no earlier than the telemetry floor after the run's last write as of the
+//     request, and a write made after it does not move that time; at most one request per owner is
+//     promoted per floor), and a forced pass ignores the stored fingerprint: it edits the root again
+//     unless the in-memory sync record proves Slack already shows this render (cardMark.force,
+//     rootRecord). Every state the mechanism keeps is in memory, so a restart forgets it: the forced
+//     pass then edits (the safe direction) and a request pending at the restart is lost.
+//   - Controls and the Extend wake (PRD #4846): the card's action row is drawn from the run row the
+//     pass's own read came from (RunCardRowSource), only while that row agrees with the run context
+//     row; otherwise the card has no action row and one wake re-marks the run after the telemetry
+//     floor (cardControlsOf), at status priority, which decision and terminal marks outrank (like
+//     any pass, its read restarts the telemetry floor and a failed re-read backs off). A running
+//     card whose Extend window has not opened yet arms one wake for the instant it opens
+//     (setExtendWake), on every pass, edit or not. A wake is lost with a restart. Any later mark of
+//     a running run renders it again and re-arms its Extend wake; only a quiet run, one nothing
+//     marks, depends on the reconcile sweep to find its card again.
 
 const (
 	cardTelemetryFloor = 20 * time.Second
@@ -120,12 +139,29 @@ func cardEventPrio(status string) Priority {
 
 // markCard marks a run dirty at prio. It carries no content, takes one short lock and never
 // blocks, so it is safe on every hot path (PublishState, PublishMessage). A no-op while the card
-// is off, and for a run kind that never gets a card.
+// is off, and for a run the writer has already excluded (a run of an excluded kind it has not
+// seen yet is marked, and its pass excludes it).
+//
+// A mark above telemetry is also the App Home's change signal (PRD #4848): the state, health and
+// gate/question transitions that mark a card immediately are the changes a Home row shows. It is made
+// before the card-active guard, because the Home does not depend on the card, and a telemetry mark
+// (activity, note, usage, elapsed) never reaches it.
 func (n *Notifier) markCard(runID uuid.UUID, prio Priority) {
+	if prio > PriorityTelemetry {
+		n.markHome(runID)
+	}
 	if !n.cardActive() {
 		return
 	}
 	n.cards.mark(runID, prio)
+}
+
+// markHome tells the App Home publisher that something about the run changed (SetHomeMarker). It
+// does nothing without a marker, and the marker only enqueues.
+func (n *Notifier) markHome(runID uuid.UUID) {
+	if fn := n.homeMarker.Load(); fn != nil {
+		(*fn)(runID)
+	}
 }
 
 // markCardAfter marks a run dirty at prio but not before at (zero: after the minimum backoff),
@@ -143,6 +179,23 @@ func (n *Notifier) markCardAfter(runID uuid.UUID, prio Priority, at time.Time) {
 // MarkDecision marks a run for an immediate decision-priority card refresh: the owner resolved a
 // gate or answered a question from Slack. It never blocks.
 func (n *Notifier) MarkDecision(runID uuid.UUID) { n.markCard(runID, PriorityDecision) }
+
+// RequestRefusalRefresh asks for one forced redraw of a run's card after the owner's press was
+// refused: the card they pressed may not show the run as it is. The redraw is paced, not
+// immediate: the due time is fixed when the request is made, no earlier than the telemetry floor
+// after the run's last card write as of that moment (a write made after the request does not move
+// it), and the owner gets at most one promoted request per floor (see promoteRefusals). A request
+// for a run that already has one pending is kept as it is, so repeated refusals cost one redraw. It
+// takes one short lock and never blocks; a no-op while the card is off and for a run the writer
+// has already excluded. A run of an excluded kind that the writer has not seen yet is stored and
+// promoted like any other, and its pass then excludes it. ownerID is the run's owner: the pacing is
+// per owner.
+func (n *Notifier) RequestRefusalRefresh(runID, ownerID uuid.UUID) {
+	if !n.cardActive() {
+		return
+	}
+	n.cards.requestRefusal(runID, ownerID)
+}
 
 // WakeAt arms a one-shot immediate mark for runID at t, keyed by an identity the caller supplies
 // (a deadline value, say). A key that is armed or already consumed is not armed again.
@@ -229,6 +282,35 @@ type cardMark struct {
 	// holdUntil is a not-before that survives a mark landing mid-write (a retry the caller paced).
 	holdUntil time.Time
 	fails     int
+	// force asks for a forced redraw (see writeCard's force): the stored fingerprint is ignored. It is
+	// set only by markForced and cleared by every non-retry exit of a pass picked at or after
+	// forceGen, whether or not the pass recorded (finish); it is also gone when the entry itself is
+	// dropped. Only a retry exit keeps it. forceGen is gen at the moment of the latest forced mark,
+	// so a forced mark landing mid-write (forceGen above the picked gen) survives that pass.
+	force    bool
+	forceGen uint64
+}
+
+// refusalReq is a pending request for a forced redraw after a refused press (RequestRefusalRefresh).
+// at is the earliest time it may be promoted; seq is the writer's pickSeq when it was made, so a
+// pass picked at or before that point (seq not above it) never satisfies it; owner paces
+// promotion (one request per owner per cardTelemetryFloor).
+type refusalReq struct {
+	at    time.Time
+	seq   uint64
+	owner uuid.UUID
+}
+
+// rootRecord is the writer's in-memory knowledge of what Slack shows on one run's root message,
+// built from the outcome of every chat.update attempt the edit loop makes. It is keyed by the run
+// and names the root it describes: a record whose (channel, root) differs from the live anchor
+// belongs to a replaced root and reads as no record. syncedFP is the fingerprint of the last edit
+// Slack acknowledged, and ambiguous means some edit's outcome on this root is unknown (it may have
+// been applied late, after a later one), which no later success can undo: the root keeps its taint.
+type rootRecord struct {
+	channel, root string
+	syncedFP      string
+	ambiguous     bool
 }
 
 // gateCloseWakePrefix keys the WakeAt that retries a gate close; its wake marks at decision priority.
@@ -274,6 +356,22 @@ type cardWriter struct {
 	// firstRoots is, per run, a first root Slack accepted whose anchor insert failed with an
 	// unknown outcome. A retry binds it instead of posting a second root (see rootMemo).
 	firstRoots map[uuid.UUID]rootMemo
+	// refusals is, per run, the pending request for a forced redraw (one per run, no size bound of its
+	// own, like the dirty set). ownerForcedAt is, per owner, when their next request may be promoted
+	// (expired entries are pruned when one is inserted). pickSeq counts the passes pick started.
+	refusals      map[uuid.UUID]refusalReq
+	ownerForcedAt map[uuid.UUID]time.Time
+	pickSeq       uint64
+	// roots is, per run, what the edit loop knows Slack shows on the root (see rootRecord), bounded by
+	// cardMemoMax: an untainted record is evicted to make room, a tainted one never is, and a run's
+	// record is not removed when the run ends, so a tainted one stays until that run's root is
+	// replaced: a record for another root already reads as none, and it keeps its slot until the
+	// first acknowledged or unknown edit on the new root overwrites it. When an ambiguity must be
+	// recorded and every slot is tainted, ambiguousOverflow is set: sticky, it turns the no-edit
+	// shortcut off for every run (a forced pass always edits), because a taint that cannot be
+	// remembered can no longer be ruled out.
+	roots             map[uuid.UUID]rootRecord
+	ambiguousOverflow bool
 	// fingerprint is cardFingerprint; a test replaces it.
 	fingerprint func(string, []slack.Block) string
 
@@ -298,6 +396,9 @@ func newCardWriter(n *Notifier) *cardWriter {
 		linkGen:       make(map[uuid.UUID]uint64),
 		gateClose:     make(map[uuid.UUID]gateCloseState),
 		firstRoots:    make(map[uuid.UUID]rootMemo),
+		refusals:      make(map[uuid.UUID]refusalReq),
+		ownerForcedAt: make(map[uuid.UUID]time.Time),
+		roots:         make(map[uuid.UUID]rootRecord),
 		fingerprint:   cardFingerprint,
 	}
 }
@@ -312,9 +413,19 @@ func (w *cardWriter) signal() {
 // mark records a mark; a mark of a higher priority than the entry's makes it due at once.
 func (w *cardWriter) mark(runID uuid.UUID, prio Priority) {
 	w.mu.Lock()
+	e := w.markLocked(runID, prio)
+	w.mu.Unlock()
+	if e == nil {
+		return // excluded: nothing was marked, nothing to wake
+	}
+	w.signal()
+}
+
+// markLocked is mark's critical section; the caller holds w.mu. It returns the run's entry, or nil
+// (marking nothing) for an excluded run.
+func (w *cardWriter) markLocked(runID uuid.UUID, prio Priority) *cardMark {
 	if _, ex := w.excluded[runID]; ex {
-		w.mu.Unlock()
-		return
+		return nil
 	}
 	e := w.dirty[runID]
 	if e == nil {
@@ -328,8 +439,31 @@ func (w *cardWriter) mark(runID uuid.UUID, prio Priority) {
 		e.prio = prio
 		e.notBefore, e.fails = time.Time{}, 0
 	}
+	return e
+}
+
+// markForced is mark that also asks for a forced redraw (cardMark.force) in the same critical
+// section: forceGen is the entry's gen after this mark's increment, so a pass already picked (at an
+// older gen) can never clear it. It reports false, and does nothing, for an excluded run. Only the
+// refusal promotion makes forced marks, at PriorityDecision (promoteRefusals, which holds w.mu and so
+// uses markForcedLocked).
+func (w *cardWriter) markForced(runID uuid.UUID, prio Priority) bool {
+	w.mu.Lock()
+	ok := w.markForcedLocked(runID, prio)
 	w.mu.Unlock()
-	w.signal()
+	if ok {
+		w.signal()
+	}
+	return ok
+}
+
+func (w *cardWriter) markForcedLocked(runID uuid.UUID, prio Priority) bool {
+	e := w.markLocked(runID, prio)
+	if e == nil {
+		return false
+	}
+	e.force, e.forceGen = true, e.gen
+	return true
 }
 
 // markNow is mark that also makes an existing entry due at once: a retry waiting out the
@@ -367,19 +501,84 @@ func (w *cardWriter) hold(runID uuid.UUID, prio Priority, at time.Time) {
 }
 
 func (w *cardWriter) wakeAt(runID uuid.UUID, t time.Time, key string) {
-	k := wakeKey{runID, key}
 	w.mu.Lock()
+	armed := w.wakeAtLocked(runID, t, key)
+	w.mu.Unlock()
+	if armed {
+		w.signal()
+	}
+}
+
+// wakeAtLocked arms the wake unless its key is armed or consumed; the caller holds w.mu and signals
+// the writer when it reports true.
+func (w *cardWriter) wakeAtLocked(runID uuid.UUID, t time.Time, key string) bool {
+	k := wakeKey{runID, key}
 	if _, seen := w.wakeKeys[k]; seen {
-		w.mu.Unlock()
-		return
+		return false
 	}
 	if len(w.wakeKeys) >= cardMemoMax {
 		clear(w.wakeKeys) // loses only the not-re-armed guarantee of old keys
 	}
 	w.wakeKeys[k] = struct{}{}
 	w.wakes = append(w.wakes, wakeEntry{k, t})
+	return true
+}
+
+// setExtendWake arms a running card's quiet-run wake (extendWakePrefix): the run has one pending
+// extend wake at most. Arming a new identity removes the pending unfired wake and forgets its key,
+// so an identity that comes back later arms again; an identity already armed or already fired is
+// left as it is and removes nothing (a fired key stays consumed and is never armed again).
+func (w *cardWriter) setExtendWake(runID uuid.UUID, t time.Time, key string) {
+	w.mu.Lock()
+	if _, seen := w.wakeKeys[wakeKey{runID, key}]; seen {
+		w.mu.Unlock()
+		return
+	}
+	w.dropExtendWakesLocked(runID)
+	w.wakeAtLocked(runID, t, key)
 	w.mu.Unlock()
 	w.signal()
+}
+
+// clearExtendWake removes the run's pending unfired extend wake and forgets its key: a render of a
+// run that is no longer running has nothing to wake for.
+func (w *cardWriter) clearExtendWake(runID uuid.UUID) {
+	w.mu.Lock()
+	w.dropExtendWakesLocked(runID)
+	w.mu.Unlock()
+}
+
+// armAgreeRetry arms the one re-read a pass whose run row disagreed with its run context asks for
+// (cardControlsOf), unless the run already has such a re-read pending: a disagreement that lasts
+// across passes keeps a single retry chain per run instead of one per pass that disagreed, so other
+// marks landing meanwhile cannot multiply the run's reads.
+func (w *cardWriter) armAgreeRetry(runID uuid.UUID, t time.Time, key string) {
+	w.mu.Lock()
+	for _, e := range w.wakes {
+		if e.run == runID && strings.HasPrefix(e.key, cardAgreeWakePrefix) {
+			w.mu.Unlock()
+			return
+		}
+	}
+	armed := w.wakeAtLocked(runID, t, key)
+	w.mu.Unlock()
+	if armed {
+		w.signal()
+	}
+}
+
+// dropExtendWakesLocked removes every pending extend wake of the run, together with its memo key.
+// Fired wakes are no longer pending, so their consumed keys stay.
+func (w *cardWriter) dropExtendWakesLocked(runID uuid.UUID) {
+	kept := w.wakes[:0]
+	for _, e := range w.wakes {
+		if e.run == runID && strings.HasPrefix(e.key, extendWakePrefix) {
+			delete(w.wakeKeys, e.wakeKey)
+			continue
+		}
+		kept = append(kept, e)
+	}
+	w.wakes = kept
 }
 
 // promoteWakes turns the wakes due at now into immediate marks and returns the earliest one left.
@@ -407,6 +606,93 @@ func (w *cardWriter) promoteWakes(now time.Time) (next time.Time) {
 		w.mark(k.run, prio)
 	}
 	return next
+}
+
+// requestRefusal records a pending refusal refresh for the run unless it has one (an existing request
+// is kept: repeated refusals collapse into one redraw). The request is due at the later of now and
+// the telemetry floor after the run's last write. It never touches the run's dirty entry: promotion
+// does, when the request is due. It wakes the writer so a sleeping loop learns when to wake next.
+func (w *cardWriter) requestRefusal(runID, ownerID uuid.UUID) {
+	w.mu.Lock()
+	if _, ex := w.excluded[runID]; ex {
+		w.mu.Unlock()
+		return
+	}
+	if _, pending := w.refusals[runID]; !pending {
+		at := w.now()
+		if lw, ok := w.lastWrite[runID]; ok {
+			if f := lw.Add(cardTelemetryFloor); f.After(at) {
+				at = f
+			}
+		}
+		w.refusals[runID] = refusalReq{at: at, seq: w.pickSeq, owner: ownerID}
+	}
+	w.mu.Unlock()
+	w.signal()
+}
+
+// promoteRefusals turns the refusal requests due at now into forced marks at decision priority and
+// returns the earliest time one still pending becomes promotable. A request is due when its own
+// time and its owner's floor have both passed. Per owner only the due request with the earliest
+// (at, seq) is promoted (the run id breaks an exact tie, so the order is deterministic), and doing
+// so holds that owner's other requests back for another cardTelemetryFloor: a flood from one owner
+// costs at most one forced pass (one read permit, one chat.update) per floor and cannot spend the
+// read window or the edit budget other runs need. A held request stays pending, never dropped, so
+// each is served in turn; a request whose run was excluded is deleted without a mark. The owner's
+// floor starts only when an entry was actually marked. The whole step runs under w.mu, so no
+// concurrent exclusion can slip between the deletion of a request and its mark.
+func (w *cardWriter) promoteRefusals(now time.Time) (next time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.refusals) == 0 {
+		return time.Time{}
+	}
+	chosen := make(map[uuid.UUID]uuid.UUID) // owner -> the run to promote
+	for run, req := range w.refusals {
+		if _, ex := w.excluded[run]; ex {
+			delete(w.refusals, run)
+			continue
+		}
+		if now.Before(req.at) || now.Before(w.ownerForcedAt[req.owner]) {
+			continue
+		}
+		if cur, ok := chosen[req.owner]; !ok || refusalBefore(run, req, cur, w.refusals[cur]) {
+			chosen[req.owner] = run
+		}
+	}
+	for owner, run := range chosen {
+		delete(w.refusals, run)
+		if !w.markForcedLocked(run, PriorityDecision) {
+			continue
+		}
+		for o, at := range w.ownerForcedAt { // prune the floors that have lapsed
+			if !at.After(now) {
+				delete(w.ownerForcedAt, o)
+			}
+		}
+		w.ownerForcedAt[owner] = now.Add(cardTelemetryFloor)
+	}
+	for _, req := range w.refusals {
+		due := req.at
+		if f := w.ownerForcedAt[req.owner]; f.After(due) {
+			due = f
+		}
+		if next.IsZero() || due.Before(next) {
+			next = due
+		}
+	}
+	return next
+}
+
+// refusalBefore orders two pending requests: earlier at, then earlier seq, then the lower run id.
+func refusalBefore(aRun uuid.UUID, a refusalReq, bRun uuid.UUID, b refusalReq) bool {
+	switch {
+	case !a.at.Equal(b.at):
+		return a.at.Before(b.at)
+	case a.seq != b.seq:
+		return a.seq < b.seq
+	}
+	return bytes.Compare(aRun[:], bRun[:]) < 0
 }
 
 // takeRead takes one RunCard read permit from the rolling window; when none is free, at is when
@@ -565,11 +851,16 @@ func (w *cardWriter) forgetLastWrite(runID uuid.UUID) {
 }
 
 // cardResult is how one run's pass ended: done, or retry at a time (zero with backoff: the
-// failure backoff).
+// failure backoff). recorded is true only when the pass left the store's render record equal to
+// what Slack was just told or provably already shows: a successful RecordSlackCardRender (after an
+// edit, or after a proven skip of it) or a first root or replacement root recorded with its anchor.
+// A pass that only checked an unchanged fingerprint (RecordSlackCardCheck) records nothing, because
+// the stored fingerprint it matched may differ from what Slack shows.
 type cardResult struct {
-	retry   bool
-	at      time.Time
-	backoff bool
+	retry    bool
+	at       time.Time
+	backoff  bool
+	recorded bool
 }
 
 func cardFail() cardResult { return cardResult{retry: true, backoff: true} }
@@ -582,12 +873,27 @@ func backoffFor(fails int) time.Duration {
 	return min(d, cardBackoffMax)
 }
 
+// cardPick is the entry pick selected: the run, the strongest priority of the marks it serves, the
+// entry's gen and force at that moment, and the pass's sequence number (pickSeq after the pick).
+type cardPick struct {
+	run   uuid.UUID
+	prio  Priority
+	gen   uint64
+	force bool
+	seq   uint64
+}
+
 // pick selects the next due entry: highest priority, then the oldest last write. next is the
-// earliest time an entry not yet due becomes due.
-func (w *cardWriter) pick(now time.Time) (runID uuid.UUID, prio Priority, gen uint64, found bool, next time.Time) {
+// earliest time an entry not yet due becomes due. A pick advances pickSeq, so a refusal request made
+// while the pass runs carries a seq the pass's own seq does not exceed.
+func (w *cardWriter) pick(now time.Time) (p cardPick, found bool, next time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	var bestLast time.Time
+	var runID uuid.UUID
+	var prio Priority
+	var gen uint64
+	var force bool
 	for id, e := range w.dirty {
 		due := e.notBefore
 		if e.holdUntil.After(due) {
@@ -611,23 +917,45 @@ func (w *cardWriter) pick(now time.Time) (runID uuid.UUID, prio Priority, gen ui
 			lw = now // never written (or forgotten) counts as just written: it must not win every tie
 		}
 		if !found || e.prio > prio || (e.prio == prio && lw.Before(bestLast)) {
-			runID, prio, gen, found, bestLast = id, e.prio, e.gen, true, lw
+			runID, prio, gen, force, found, bestLast = id, e.prio, e.gen, e.force, true, lw
 		}
 	}
-	if found {
-		w.dirty[runID].pend = 0 // from here on, pend holds only the marks this serve did not see
+	if !found {
+		return cardPick{}, false, next
 	}
-	return runID, prio, gen, found, next
+	w.dirty[runID].pend = 0 // from here on, pend holds only the marks this serve did not see
+	w.pickSeq++
+	return cardPick{run: runID, prio: prio, gen: gen, force: force, seq: w.pickSeq}, true, next
 }
 
-func (w *cardWriter) finish(runID uuid.UUID, gen uint64, res cardResult, now time.Time) {
+// finish settles the entry a pass served. A pass that recorded satisfies the run's pending refusal
+// request when it was picked after the request was made (its seq is above the request's): that pass
+// read the run after the refusal, so its render is at least as fresh as the redraw the request asked
+// for. A pass picked before the request (it may finish after) and a pass that only checked an
+// unchanged fingerprint never do. Every non-retry exit ends the forced redraw it served, recorded or
+// not (a card that is off, a run that is gone or excluded, a finished run whose owner cannot be
+// delivered to), unless a forced mark landed meanwhile (forceGen above the picked gen): a plain mark
+// that landed mid-write keeps the entry at its own strength, never at the served force's. Only a
+// retry exit keeps force as it was, so a permanently rejected edit keeps its force and retries at
+// the failure backoff, like any edit error. A non-retry exit drops the entry unless a mark landed
+// mid-write.
+func (w *cardWriter) finish(p cardPick, res cardResult, now time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	runID, gen := p.run, p.gen
+	if res.recorded {
+		if req, ok := w.refusals[runID]; ok && req.seq < p.seq {
+			delete(w.refusals, runID)
+		}
+	}
 	e := w.dirty[runID]
 	if e == nil {
 		return
 	}
 	if !res.retry {
+		if e.force && e.forceGen <= gen {
+			e.force = false
+		}
 		if e.gen == gen {
 			delete(w.dirty, runID)
 		} else { // a mark landed mid-write: the entry stays, ready now, at the strength of those marks only
@@ -652,15 +980,18 @@ func (w *cardWriter) finish(runID uuid.UUID, gen uint64, res cardResult, now tim
 func (w *cardWriter) pass(ctx context.Context) (processed bool, next time.Time) {
 	now := w.now()
 	wakeNext := w.promoteWakes(now)
-	runID, prio, gen, found, next := w.pick(now)
-	if !wakeNext.IsZero() && (next.IsZero() || wakeNext.Before(next)) {
-		next = wakeNext
+	refusalNext := w.promoteRefusals(now)
+	p, found, next := w.pick(now)
+	for _, t := range []time.Time{wakeNext, refusalNext} {
+		if !t.IsZero() && (next.IsZero() || t.Before(next)) {
+			next = t
+		}
 	}
 	if !found {
 		return false, next
 	}
-	res := w.n.writeCard(ctx, runID, prio)
-	w.finish(runID, gen, res, w.now())
+	res := w.n.writeCard(ctx, p.run, p.prio, p.force)
+	w.finish(p, res, w.now())
 	return true, next
 }
 
@@ -706,6 +1037,9 @@ func (n *Notifier) sweepCards(ctx context.Context) {
 			prio := cardEventPrio(r.Status)
 			if prio == PriorityStatus && !r.StatusChanged && !r.Invalidated {
 				prio = PriorityTelemetry
+			}
+			if prio > PriorityTelemetry {
+				n.markHome(r.RunID) // a state the Home may have missed; telemetry-only drift is no Home change
 			}
 			n.cards.mark(r.RunID, prio)
 		}
@@ -775,7 +1109,14 @@ func (w *cardWriter) renderCard(v cardView, base string) (blocks []slack.Block, 
 
 // writeCard serves one run's mark: it reads the run, renders its card and makes the one write the
 // anchor needs (see the file comment). prio is the strongest priority of the marks it serves.
-func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority) cardResult {
+//
+// force is a forced redraw (a refusal refresh): the stored fingerprint is not trusted, because it
+// records what the store was told and Slack may show something else (an edit whose reply was lost
+// and that landed late, an edit made before a restart). A forced pass therefore edits the root
+// even when the stored fingerprint equals the render, and skips the chat.update only on proof
+// from the in-memory sync record (rootSynced); it then records the render, which is what ends the
+// force. An unforced pass behaves exactly as it did before the forced redraw existed.
+func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority, force bool) cardResult {
 	w := n.cards
 	src := n.runCardSource()
 	if src == nil || n.cardStore == nil {
@@ -867,7 +1208,19 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 	if at, ok := w.takeRead(w.now()); !ok {
 		return cardResult{retry: true, at: at}
 	}
-	dto, readAt, err := src.RunCard(ctx, rc.UserID, runID)
+	// One read gives the DTO and, from a source that has it, the run row the DTO was built from.
+	var (
+		dto     apitypes.RunDTO
+		readAt  time.Time
+		row     store.Run
+		haveRow bool
+	)
+	if rs, ok := src.(RunCardRowSource); ok {
+		dto, readAt, row, err = rs.RunCardRow(ctx, rc.UserID, runID)
+		haveRow = err == nil
+	} else {
+		dto, readAt, err = src.RunCard(ctx, rc.UserID, runID)
+	}
 	if err != nil {
 		n.logf("card: read run", err)
 		return cardFail()
@@ -875,6 +1228,9 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 	pp := n.publicationParkOf(ctx, rc)
 	base, _ := n.baseURL(ctx)
 	view := projectCard(dto, rc, pp, readAt)
+	// The action row, drawn only while the row the read came from agrees with rc, and the quiet-run
+	// wake; both are decided before any write, so a skipped edit still arms the wake.
+	n.cardControlsOf(ctx, rc, row, haveRow, readAt).applyTo(&view)
 	blocks, fallback, fp := w.renderCard(view, base)
 	meta := &cardMeta{fingerprint: fp, seq: cardSeq, status: rc.Status + "|" + rc.Health, final: view.Terminal}
 	render := func() (string, []slack.Block) { return fallback, blocks }
@@ -911,7 +1267,7 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 			return cardFail() // posted, anchor insert failed: the memo binds it on the retry
 		}
 		n.afterRootMoved(rc)
-		return cardResult{}
+		return cardResult{recorded: true} // the new root is recorded with its anchor
 
 	case n.verifier.Check(channel, anchor) == VerdictMismatch:
 		_, ok := n.replaceAnchorCard(ctx, rc, anchor, render, meta, dmRef{channel, slackID})
@@ -919,13 +1275,14 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 			return cardFail()
 		}
 		n.afterRootMoved(rc)
-		return cardResult{}
+		return cardResult{recorded: true}
 	}
 
-	// A live anchor on the verified DM: an equal fingerprint makes no call.
+	// A live anchor on the verified DM: an equal fingerprint makes no call, unless the pass is forced.
 	var current store.SlackRunMessage
+	recorded := false
 	// An empty fingerprint (a render that could not be hashed) never matches: the card is written.
-	if fp != "" && anchor.CardFingerprint.Valid && anchor.CardFingerprint.String == fp {
+	if !force && fp != "" && anchor.CardFingerprint.Valid && anchor.CardFingerprint.String == fp {
 		row, err := n.cardStore.RecordSlackCardCheck(ctx, store.RecordSlackCardCheckParams{
 			CardSeq: pgtype.Int8{Int64: meta.seq, Valid: true}, CardRenderedStatus: pgconv.Text(meta.status), Final: meta.final,
 			RunID: runID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
@@ -935,32 +1292,40 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 		}
 		current = row
 	} else {
-		editPrio := prio
-		switch {
-		case view.Terminal && editPrio < PriorityTerminal:
-			editPrio = PriorityTerminal
-		case editPrio == 0:
-			editPrio = PriorityStatus
-		}
-		for attempt := 0; ; attempt++ {
-			st, err := n.sendAnchoredCard(ctx, rc, &anchor, render, meta, func(ch string) error {
-				return n.poster.UpdateBlocks(WithSlackPriority(ctx, editPrio), ch, anchor.RootTs, fallback, blocks)
-			})
-			if st == stepMoved {
-				n.afterRootMoved(rc)
-				return cardResult{}
+		if !force || !w.rootSynced(runID, anchor, fp) {
+			editPrio := prio
+			switch {
+			case view.Terminal && editPrio < PriorityTerminal:
+				editPrio = PriorityTerminal
+			case editPrio == 0:
+				editPrio = PriorityStatus
 			}
-			if st == stepStop {
-				return cardFail()
+			if force {
+				editPrio = max(editPrio, PriorityDecision)
 			}
-			if err == nil {
-				break
+			for attempt := 0; ; attempt++ {
+				st, err := n.sendAnchoredCard(ctx, rc, &anchor, render, meta, func(ch string) error {
+					return n.poster.UpdateBlocks(WithSlackPriority(ctx, editPrio), ch, anchor.RootTs, fallback, blocks)
+				})
+				if st == stepMoved {
+					n.afterRootMoved(rc)
+					return cardResult{recorded: true} // the replacement root carries this render
+				}
+				if st == stepStop {
+					return cardFail()
+				}
+				// stepOK: the edit really ran, so its outcome says what Slack may show now. The
+				// fingerprint is the one just sent (after a replan, the replanned one).
+				w.noteEdit(runID, anchor.ChannelID, anchor.RootTs, meta.fingerprint, err)
+				if err == nil {
+					break
+				}
+				if attempt == 0 && isInvalidBlocks(err) && hasPlanBlock(blocks) {
+					meta.replan() // retried once, through the same admission
+					continue
+				}
+				return n.cardEditFailed(err, editPrio)
 			}
-			if attempt == 0 && isInvalidBlocks(err) && hasPlanBlock(blocks) {
-				meta.replan() // retried once, through the same admission
-				continue
-			}
-			return n.cardEditFailed(err, editPrio)
 		}
 		row, err := n.cardStore.RecordSlackCardRender(ctx, store.RecordSlackCardRenderParams{
 			CardFingerprint: pgconv.TextOrNull(meta.fingerprint), CardSeq: pgtype.Int8{Int64: meta.seq, Valid: true},
@@ -970,14 +1335,14 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 		if err != nil {
 			return n.cardRecordFailed("record card render", err)
 		}
-		current = row
+		current, recorded = row, true
 	}
 	w.setLastWrite(runID, w.now())
 	if meta.final {
 		w.forgetLastWrite(runID)
 	}
 	n.cardThreadWork(ctx, rc, current)
-	return cardResult{}
+	return cardResult{recorded: recorded}
 }
 
 // bindMemoedRoot inserts the anchor for a first root Slack already accepted. An insert that finds
@@ -1036,6 +1401,115 @@ func (n *Notifier) cardEditFailed(err error, prio Priority) cardResult {
 	}
 	n.logf("card: edit root", err)
 	return cardFail()
+}
+
+// cardEditFate is what an UpdateBlocks attempt tells the writer about what Slack shows afterwards.
+type cardEditFate int
+
+const (
+	// fateApplied: Slack acknowledged the edit, the message shows what was sent.
+	fateApplied cardEditFate = iota
+	// fateRefused: Slack did not apply the edit and never will (the call was not sent, was denied by
+	// the budget, or Slack answered with a rejection), so the message shows what it showed before.
+	fateRefused
+	// fateUnknown: the edit may or may not have been applied, now or later.
+	fateUnknown
+)
+
+// refusedEditCodes are the Slack error codes (as a SlackErrorResponse VALUE) that mean the edit was
+// rejected and not applied: the closed list of definite refusals the card edit path knows of.
+var refusedEditCodes = []string{"invalid_blocks", "message_not_found", "channel_not_found", "cant_update_message", "edit_window_closed", "is_archived"}
+
+// classifyCardEdit reads the error of one UpdateBlocks attempt. The list of definite outcomes is
+// closed: a nil error is applied; the budget's denial, ErrSlackNotSent, a 429 carrying a parseable
+// Retry-After (*slack.RateLimitedError) and a SlackErrorResponse value whose code is in
+// refusedEditCodes are refused; everything else is unknown, including a 429 without a usable
+// Retry-After and any 5xx (slack.StatusCodeError), an unparseable Retry-After (*strconv.NumError), a
+// context deadline or cancellation, a url, net or dial error, an unlisted Slack code, and any error
+// not named here, because none of those proves Slack did not apply the edit. A residual: slack-go
+// returns a nil error for an {"ok":false} reply with an empty error field, which reads as applied.
+func classifyCardEdit(err error) cardEditFate {
+	if err == nil {
+		return fateApplied
+	}
+	var rl *slack.RateLimitedError
+	var se slack.SlackErrorResponse
+	switch {
+	case errors.Is(err, ErrSlackBudgetDenied), errors.Is(err, ErrSlackNotSent), errors.As(err, &rl):
+		return fateRefused
+	case errors.As(err, &se) && slices.Contains(refusedEditCodes, se.Err):
+		return fateRefused
+	}
+	return fateUnknown
+}
+
+// noteEdit folds one UpdateBlocks attempt on the live root (channel, root) into the run's sync
+// record. An applied edit sets syncedFP to the fingerprint sent; it keeps the root's taint if the
+// record already described this root, and starts an untainted record when it described another
+// root (or none). A refused edit changes nothing. An unknown outcome taints the root and forgets
+// syncedFP, since Slack may show the sent render, an earlier one, or the sent one later; a later
+// success never clears the taint, because the unknown edit may still land after it.
+//
+// The table is bounded by cardMemoMax. A new run's record evicts an untainted one when full; a
+// tainted one is never evicted. A success that finds every slot tainted is not stored (the run
+// simply has no proof, so a forced pass edits). A taint that finds every slot tainted cannot be
+// stored, so ambiguousOverflow is set instead: sticky for the life of the process and logged once,
+// it disables the no-edit shortcut for every run, because some root's taint may now be lost.
+func (w *cardWriter) noteEdit(runID uuid.UUID, channel, root, sentFP string, err error) {
+	fate := classifyCardEdit(err)
+	if fate == fateRefused {
+		return
+	}
+	w.mu.Lock()
+	rec, have := w.roots[runID]
+	same := have && rec.channel == channel && rec.root == root
+	if !same {
+		rec = rootRecord{channel: channel, root: root}
+	}
+	if fate == fateApplied {
+		rec.syncedFP = sentFP
+	} else {
+		rec.syncedFP, rec.ambiguous = "", true
+	}
+	newlyOverflowed := false
+	if !have && len(w.roots) >= cardMemoMax && !w.evictUntaintedRootLocked() {
+		if rec.ambiguous && !w.ambiguousOverflow {
+			w.ambiguousOverflow, newlyOverflowed = true, true
+		}
+	} else {
+		w.roots[runID] = rec
+	}
+	w.mu.Unlock()
+	if newlyOverflowed {
+		w.n.logger.Warn("slack card: every root sync record is tainted by an edit of unknown outcome; forced card redraws will always edit from now on")
+	}
+}
+
+// evictUntaintedRootLocked drops one arbitrary untainted record, reporting whether there was one.
+// The caller holds w.mu.
+func (w *cardWriter) evictUntaintedRootLocked() bool {
+	for id, rec := range w.roots {
+		if !rec.ambiguous {
+			delete(w.roots, id)
+			return true
+		}
+	}
+	return false
+}
+
+// rootSynced reports whether the sync record proves Slack already shows this render on the live
+// anchor, so a forced pass may skip the chat.update: a non-empty fingerprint, no overflow, a record
+// for exactly this (channel, root), untainted, whose last acknowledged edit carried fp. A record of
+// another root (the root was replaced) is no proof.
+func (w *cardWriter) rootSynced(runID uuid.UUID, anchor store.SlackRunMessage, fp string) bool {
+	if fp == "" {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	rec, ok := w.roots[runID]
+	return ok && !w.ambiguousOverflow && !rec.ambiguous &&
+		rec.channel == anchor.ChannelID && rec.root == anchor.RootTs && rec.syncedFP == fp
 }
 
 // afterRootMoved is what a root creation or replacement hands the drain: the gate and question

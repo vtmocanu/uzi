@@ -104,6 +104,14 @@ spec:
           # something an HTTP check on a port it does not open would notice. Its
           # liveness signal is the fleet reconciling, i.e. workers coming online.
           env:
+            {{- if .Values.workers.holdouts.workerImage }}
+            - name: UZI_HOLDOUT_NAMESPACE
+              value: {{ .Values.workers.holdouts.namespace | quote }}
+            - name: UZI_HOLDOUT_EVIDENCE_NAMESPACE
+              value: {{ .Values.workers.holdouts.evidenceNamespace | quote }}
+            - name: UZI_HOLDOUT_WORKER_IMAGE
+              value: {{ .Values.workers.holdouts.workerImage | quote }}
+            {{- end }}
             # --- this process's own hop to the api ---------------------------------
             - name: UZI_API_URL
               value: {{ include "uzi.apiInClusterURL" . | quote }}

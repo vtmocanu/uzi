@@ -98,12 +98,13 @@ export function selectionFromOverride(
 
 // isCredentialSwitchRefusedLane names the run lanes the server REFUSES a credential
 // switch on (PRD #1247 M7, D6/D12) — a task_review run (trigger_source), and the
-// chat / judge / self_improve kinds. These 409 server-side, so the UI must never
-// render a switch control that would fail: it hides the action entirely for them.
+// chat / judge / self_improve / job / eval_holdout kinds. The UI hides the
+// switch control for these lanes.
 export function isCredentialSwitchRefusedLane(
   run: Pick<Run, "kind" | "trigger_source">,
 ): boolean {
   if (run.trigger_source === "task_review") return true;
   // PRD #1908 D-E: a job resolves its credential as its owner and is never switchable.
-  return run.kind === "chat" || run.kind === "judge" || run.kind === "self_improve" || run.kind === "job";
+  return run.kind === "chat" || run.kind === "judge" || run.kind === "self_improve" || run.kind === "job" ||
+    run.kind === "eval_holdout";
 }

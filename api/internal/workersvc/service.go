@@ -599,6 +599,11 @@ type Store interface {
 	// instant so submitApproval can log what CreateApprovePlanInput saw (issue #260).
 	GetRunMilestoneFreezeSnapshot(ctx context.Context, id uuid.UUID) (store.GetRunMilestoneFreezeSnapshotRow, error)
 	ListRunsForUser(ctx context.Context, arg store.ListRunsForUserParams) ([]store.ListRunsForUserRow, error)
+	// ListOpenDecisionRunIDsForUser and ListRunsForUserByIDs feed the Slack App Home's decision list
+	// (PRD #4848): the owner's waiting runs as ids (at most OpenDecisionFetchLimit), then those runs
+	// decorated through the run list's row shape.
+	ListOpenDecisionRunIDsForUser(ctx context.Context, userID uuid.UUID) ([]uuid.UUID, error)
+	ListRunsForUserByIDs(ctx context.Context, arg store.ListRunsForUserByIDsParams) ([]store.ListRunsForUserByIDsRow, error)
 	// ListRunUsageTotalsForRuns reads the rollup totals for a page of runs (issue #1620):
 	// the Runs list no longer LEFT-joins run_usage_totals, whose generic plan re-folded the
 	// view once per run row.
@@ -765,6 +770,16 @@ type Store interface {
 	LockRunForJudge(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	DeleteJudgeSkipForTarget(ctx context.Context, targetRunID uuid.UUID) error
 	RecordJudgeSkip(ctx context.Context, arg store.RecordJudgeSkipParams) (int64, error)
+	// Server-side reject fan-out replay (#4868): the insert-once skip writer, the existing-decision
+	// read, and the marker queries. See reject_fanout.go.
+	RecordJudgeSkipOnce(ctx context.Context, arg store.RecordJudgeSkipOnceParams) (int64, error)
+	TargetHasJudgeRunOrSkip(ctx context.Context, targetRunID uuid.UUID) (bool, error)
+	StartRejectFanOutAttempt(ctx context.Context, arg store.StartRejectFanOutAttemptParams) (store.StartRejectFanOutAttemptRow, error)
+	LockRunForRejectClaim(ctx context.Context, runID uuid.UUID) (uuid.UUID, error)
+	ClaimRejectFanOutBroadcast(ctx context.Context, runID uuid.UUID) (int64, error)
+	FinishRejectFanOut(ctx context.Context, runID uuid.UUID) (int64, error)
+	ListDueServerSideRejectFanOuts(ctx context.Context, lim int32) ([]store.ListDueServerSideRejectFanOutsRow, error)
+	ServerSideRejectFanOutPending(ctx context.Context, runID uuid.UUID) (bool, error)
 	GetJudgeSkipForTarget(ctx context.Context, targetRunID uuid.UUID) (store.JudgeSkip, error)
 	// Per-user judge spend guards (PRD #69 M5 Decision 9, Gate 5). Read-only count
 	// queries feeding the cooldown and daily-budget backstops in maybeEnqueueJudge.
@@ -2216,6 +2231,9 @@ type Service struct {
 	// terminal holds the terminal-preservation route's broker seams and fault-injection points
 	// (terminal_preservation.go); its zero value uses the pushbroker functions.
 	terminal terminalHooks
+	// cardTx holds the Slack run card transaction's test seams (card_tx.go); its zero value is
+	// production behaviour.
+	cardTx cardTxHooks
 	// runEnvSweep is the retired-version sweeper's owner cursor (run_env_sweep.go).
 	runEnvSweep        runEnvSweepState
 	salvageLeadPending bool
@@ -2331,6 +2349,24 @@ type Service struct {
 	// production.
 	judgeBeforeLockHook  func(ctx context.Context)
 	judgeAfterInsertHook func(ctx context.Context)
+	// claimRejectFanOutFn, finishRejectFanOutFn and rejectReplayAfterCheckHook are the test seams
+	// of replayRejectFanOut (#4868); nil means the production implementation.
+	claimRejectFanOutFn        func(ctx context.Context, runID uuid.UUID) (int64, error)
+	finishRejectFanOutFn       func(ctx context.Context, runID uuid.UUID) (int64, error)
+	rejectReplayAfterCheckHook func(ctx context.Context, runID uuid.UUID)
+	// rejectReplayRunning is set while a ReplayRejectFanOutsPass body runs (a later tick skips);
+	// rejectReplayWG tracks the Slack-triggered replay goroutines (#4868).
+	rejectReplayRunning atomic.Bool
+	rejectReplayWG      sync.WaitGroup
+	// rejectReplayGoStartHook is a test seam: the first call in a startRejectReplay goroutine. Nil in
+	// production.
+	rejectReplayGoStartHook func()
+	// rejectReplayBeforeReportHook is a test seam: the last call in a ReplayRejectFanOutsPass body
+	// goroutine, right before it reports its result. Nil in production.
+	rejectReplayBeforeReportHook func()
+	// rejectReplayPassGoStartHook is a test seam: the first call in a ReplayRejectFanOutsPass body
+	// goroutine, before the body runs. Nil in production.
+	rejectReplayPassGoStartHook func()
 	// judgeDecidedHook is the test seam of the judge lane decision (PRD #4322 M1a): it runs in the
 	// create transaction right after the lane decision, holding the shared secret-mutation lock,
 	// before the provider branch freezes its source. Nil in production.
@@ -4967,6 +5003,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		return store.Run{}, false, err
 	}
 
+	if owned.Kind == runkind.EvalHoldout {
+		return store.Run{}, false, ErrInvalidState
+	}
 	if owned.Kind == runkind.EvalTrial {
 		return s.setEvalTrialState(ctx, wkr, owned, req)
 	}
@@ -5086,6 +5125,13 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			s.bcast.PublishState(runID, run.Status)
 		}
 		return run, true, nil
+	}
+	if owned.Kind == runkind.EvalHoldout {
+		switch req.State {
+		case "credential_switch", "credential_switch_failed", stateCredentialSwitchHeld,
+			stateCredentialSwitchHoldSettled, stateCredentialSwitchUncertain:
+			return owned, false, ErrInvalidState
+		}
 	}
 	// PRD #1247 M5 (D3/D4/D14): the held-state credential-switch RELEASE report. It is NOT a
 	// generic mutation — a redelivered same-generation release after the release already
@@ -9169,6 +9215,24 @@ func (s *Service) ListRunsForUser(ctx context.Context, userID uuid.UUID, repoID 
 		arg.IssueIid = pgtype.Int8{Int64: *issueIID, Valid: true}
 	}
 	return s.q.ListRunsForUser(ctx, arg)
+}
+
+// ListRunsForUserByIDs returns the user's own runs among ids, in the run list's row shape
+// (store.ListRunsForUserRow converts from it), for the Slack App Home's decision list (PRD #4848).
+// The cutoff is ListRunsForUser's, so the priority class reads the same. More than
+// OpenDecisionFetchLimit ids is refused with ErrTooManyRunIDs, and an empty list issues no query.
+func (s *Service) ListRunsForUserByIDs(ctx context.Context, userID uuid.UUID, ids []uuid.UUID) ([]store.ListRunsForUserByIDsRow, error) {
+	if len(ids) > OpenDecisionFetchLimit {
+		return nil, ErrTooManyRunIDs
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return s.q.ListRunsForUserByIDs(ctx, store.ListRunsForUserByIDsParams{
+		UserID:                userID,
+		Ids:                   ids,
+		BackgroundGraceCutoff: pgconv.Time(s.now().Add(-s.p.WorkerBackgroundGrace)),
+	})
 }
 
 // RunUsageTotalsForRuns returns the rollup usage totals for the given runs, keyed by run id

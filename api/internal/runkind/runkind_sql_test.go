@@ -55,7 +55,7 @@ func TestKindPropertyHelpersForJob(t *testing.T) {
 		t.Error("a job must not be JudgeEligible")
 	}
 	for _, k := range All() {
-		if k == Chat || k == Judge || k == Job || k == CrossCheck || k == EvalTrial || k == EvalGrade {
+		if k == Chat || k == Judge || k == Job || k == CrossCheck || k == EvalTrial || k == EvalGrade || k == EvalHoldout {
 			continue
 		}
 		if !Listed(k) || !PlanningCapable(k) || !WallTimed(k) {

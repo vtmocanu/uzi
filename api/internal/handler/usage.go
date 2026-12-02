@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -95,39 +96,48 @@ func (h *Handler) SelfUsage(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	row, err := h.wsvc.SelfUsage(r.Context(), user.ID)
+	dto, err := h.SelfUsageForViewer(r.Context(), user)
 	if err != nil {
-		slog.Error("self usage", "error", err)
+		// Every failing read already logged its own cause in SelfUsageForViewer.
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	outcomes, err := h.wsvc.SelfRunOutcomes(r.Context(), user.ID)
+	httpx.JSON(w, http.StatusOK, dto)
+}
+
+// SelfUsageForViewer reads viewer's own usage without an HTTP request: the body SelfUsage serves,
+// shared with the Slack App Home's 7-day line. Every query is scoped to viewer.ID, so a caller
+// cannot read another user's usage through it. A read that fails is logged here, with the message
+// SelfUsage has always logged, and returned for the caller to map.
+func (h *Handler) SelfUsageForViewer(ctx context.Context, viewer store.User) (apitypes.SelfUsageDTO, error) {
+	row, err := h.wsvc.SelfUsage(ctx, viewer.ID)
+	if err != nil {
+		slog.Error("self usage", "error", err)
+		return apitypes.SelfUsageDTO{}, err
+	}
+	outcomes, err := h.wsvc.SelfRunOutcomes(ctx, viewer.ID)
 	if err != nil {
 		slog.Error("self run outcomes", "error", err)
-		httpx.Error(w, http.StatusInternalServerError, "internal error")
-		return
+		return apitypes.SelfUsageDTO{}, err
 	}
 	// The per-origin breakdown rides the same row as the counts (issue #1451), so
 	// sum(fail_origins) == failed holds within this response by construction.
 	lifetimeOrigins, err := decodeFailOrigins(outcomes.LifetimeFailOrigins)
 	if err != nil {
 		slog.Error("self run outcomes", "error", err)
-		httpx.Error(w, http.StatusInternalServerError, "internal error")
-		return
+		return apitypes.SelfUsageDTO{}, err
 	}
 	last7Origins, err := decodeFailOrigins(outcomes.Last7FailOrigins)
 	if err != nil {
 		slog.Error("self run outcomes", "error", err)
-		httpx.Error(w, http.StatusInternalServerError, "internal error")
-		return
+		return apitypes.SelfUsageDTO{}, err
 	}
-	prCounts, err := h.wsvc.SelfPRCounts(r.Context(), user.ID)
+	prCounts, err := h.wsvc.SelfPRCounts(ctx, viewer.ID)
 	if err != nil {
 		slog.Error("self pr counts", "error", err)
-		httpx.Error(w, http.StatusInternalServerError, "internal error")
-		return
+		return apitypes.SelfUsageDTO{}, err
 	}
-	httpx.JSON(w, http.StatusOK, apitypes.SelfUsageDTO{
+	return apitypes.SelfUsageDTO{
 		Lifetime: apitypes.UsageDTO{
 			InputTokens:         row.LifetimeInputTokens,
 			CacheReadTokens:     row.LifetimeCacheReadTokens,
@@ -160,7 +170,7 @@ func (h *Handler) SelfUsage(w http.ResponseWriter, r *http.Request) {
 		Last7UnreportedRunCount:      row.Last7UnreportedRunCount,
 		LifetimePRCount:              prCounts.LifetimePrCount,
 		Last7PRCount:                 prCounts.Last7PrCount,
-	})
+	}, nil
 }
 
 // AdminUsage returns factory-wide totals plus the per-user breakdown (PRD #40).

@@ -112,13 +112,22 @@ jobs:
           version: v4.3.2
 
       # Public CNPG operator, the SAME version the fleet runs, pinned to a fixed
-      # release-asset URL (not a moving branch). Wait for the controller before the
-      # chart creates the Cluster CR.
+      # release-asset URL (not a moving branch) and its sha256 (GitHub's asset
+      # digest). Download with retries into a file, verify, then apply the file:
+      # piping the URL straight into kubectl failed the job on one transient
+      # GitHub download error. Wait for the controller before the chart creates
+      # the Cluster CR.
       - name: Install CNPG operator
+        env:
+          CNPG_MANIFEST_URL: https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v1.30.1/cnpg-1.30.1.yaml
+          CNPG_MANIFEST_SHA256: 37237f145d8138256ea25ae830f87759255665ff08f8d552fdd8224a5ec032fb
         run: |
           set -euo pipefail
-          kubectl apply --server-side -f \
-            "https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v1.30.1/cnpg-1.30.1.yaml"
+          manifest="$RUNNER_TEMP/cnpg-operator.yaml"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --max-time 120 \
+            -o "$manifest" "$CNPG_MANIFEST_URL"
+          echo "$CNPG_MANIFEST_SHA256  $manifest" | sha256sum -c -
+          kubectl apply --server-side -f "$manifest"
           kubectl -n cnpg-system rollout status deploy/cnpg-controller-manager --timeout=180s
           # rollout status only proves the operator POD is Ready per its probe; the
           # mutating webhook (mcluster.cnpg.io) can still refuse connections until

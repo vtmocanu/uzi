@@ -7,9 +7,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -29,16 +31,18 @@ import (
 //     intercept the GraphQL route. See graphqlEndpoint.
 
 // graphqlEndpoint maps go-github's REST base URL onto the matching GraphQL
-// endpoint. go-github's BaseURL() is "https://api.github.com/" for the default
-// host and "<X>/api/v3/" for an enterprise/httptest base set via
-// WithEnterpriseURLs. The default host's GraphQL lives at
-// https://api.github.com/graphql; an enterprise/httptest base "<X>/api/v3" maps
-// to "<X>/api/graphql" (GitHub's documented GHES convention), which is exactly
-// what lets the mock mux intercept it.
+// endpoint. GitHub Cloud serves /graphql on api.github.com and on the tenant
+// API host (api.<tenant>.ghe.com) for data residency. GitHub Enterprise Server
+// and its test mocks map <host>/api/v3/ to <host>/api/graphql.
 func graphqlEndpoint(restBase string) string {
 	base := strings.TrimRight(strings.TrimSpace(restBase), "/")
 	if base == "" || base == "https://api.github.com" {
 		return "https://api.github.com/graphql"
+	}
+	if restURL, err := url.Parse(base); err == nil {
+		if isGHECloudAPIHost(restURL) {
+			return restURL.Scheme + "://" + restURL.Host + "/graphql"
+		}
 	}
 	base = strings.TrimSuffix(base, "/api/v3")
 	return base + "/api/graphql"
@@ -131,4 +135,74 @@ func (g *github) graphqlDo(ctx context.Context, query string, vars map[string]an
 		}
 	}
 	return nil
+}
+
+func (g *github) addDraftLabelByID(ctx context.Context, prID, labelID string) error {
+	const mutation = `mutation($pr: ID!, $label: ID!) {
+		addLabelsToLabelable(input: {labelableId: $pr, labelIds: [$label]}) {
+			labelable { id }
+		}
+	}`
+	var result struct {
+		AddLabelsToLabelable struct {
+			Labelable struct{ ID string }
+		}
+	}
+	if err := g.draftGraphQL(ctx, mutation, map[string]string{"pr": prID, "label": labelID}, &result); err != nil {
+		return err
+	}
+	if result.AddLabelsToLabelable.Labelable.ID != prID {
+		return ErrDraftEvidence
+	}
+	return nil
+}
+
+func (g *github) closeDraftByID(ctx context.Context, prID string) error {
+	const mutation = `mutation($pr: ID!) {
+		closePullRequest(input: {pullRequestId: $pr}) {
+			pullRequest { id state }
+		}
+	}`
+	var result struct {
+		ClosePullRequest struct {
+			PullRequest struct{ ID, State string }
+		}
+	}
+	if err := g.draftGraphQL(ctx, mutation, map[string]string{"pr": prID}, &result); err != nil {
+		return err
+	}
+	if result.ClosePullRequest.PullRequest.ID != prID || result.ClosePullRequest.PullRequest.State != "CLOSED" {
+		return ErrDraftEvidence
+	}
+	return nil
+}
+
+func (g *github) draftGraphQL(ctx context.Context, query string, variables map[string]string, out any) error {
+	envelope, err := g.draftGraphQLEnvelope(ctx, query, variables, objectResponseBytes)
+	if err != nil {
+		return err
+	}
+	if len(envelope.Errors) != 0 || json.Unmarshal(envelope.Data, out) != nil {
+		return ErrDraftEvidence
+	}
+	return nil
+}
+
+func (g *github) draftGraphQLEnvelope(ctx context.Context, query string, variables any, limit int64) (graphqlResponse, error) {
+	var envelope graphqlResponse
+	payload, err := json.Marshal(map[string]any{"query": query, "variables": variables})
+	if err != nil {
+		return envelope, errors.Join(ErrDraftPreSend, g.wrapErr("encode evaluation GraphQL request", err))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.graphqlURL(), bytes.NewReader(payload))
+	if err != nil {
+		return envelope, errors.Join(ErrDraftPreSend, g.wrapErr("build evaluation GraphQL request", err))
+	}
+	if err := ctx.Err(); err != nil {
+		return envelope, errors.Join(ErrDraftPreSend, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	_, err = g.draftHTTP(req, limit, &envelope)
+	return envelope, err
 }

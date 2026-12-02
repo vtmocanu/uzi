@@ -11,7 +11,14 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/vtmocanu/uzi/api/internal/store"
 )
+
+// ErrRunExtensionCapUnavailable is what RunExtensionCapSecondsFromRows returns for a nil cache:
+// there is no ENV overlay to resolve the rows against. Callers refuse the extend and never
+// substitute a number.
+var ErrRunExtensionCapUnavailable = errors.New("run_extension_cap_seconds unavailable")
 
 // runExtensionCapSecondsMin / runExtensionCapSecondsMax bound the per-request extension maximum
 // (PRD #1189 D3, #2735): a value must be 0 (extending disabled) or within [min, max]. A cap under
@@ -26,6 +33,28 @@ const (
 // 0 means extending is disabled instance-wide.
 func (c *Cache) RunExtensionCapSeconds(ctx context.Context) (int, error) {
 	return c.intSetting(ctx, KeyRunExtensionCapSeconds)
+}
+
+// RunExtensionCapSecondsFromRows resolves authoritative transaction rows to the per-request
+// extension maximum with the same precedence and junk tolerance as RunExtensionCapSeconds: ENV
+// over the DB row over the compiled-in default, and an unparseable effective value becomes the
+// compiled-in default, exactly as intSetting does. The caller must read rows (ListAppSettings)
+// after taking shared settings admission (store.LockSettingsAdmission) in the same transaction;
+// this method never consults the cache, so a stale snapshot can never answer it. A nil receiver is
+// an error, so an unwired cache behind an interface fails closed instead of panicking.
+func (c *Cache) RunExtensionCapSecondsFromRows(rows []store.AppSetting) (int, error) {
+	if c == nil {
+		return 0, fmt.Errorf("%w: no settings cache", ErrRunExtensionCapUnavailable)
+	}
+	m := make(map[string]string, len(rows))
+	for _, row := range rows {
+		m[row.Key] = row.Value
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(c.effective(KeyRunExtensionCapSeconds, m)))
+	if err != nil {
+		n, _ = strconv.Atoi(Defaults[KeyRunExtensionCapSeconds])
+	}
+	return n, nil
 }
 
 // validateExtensionCapSeconds is the write-time gate for the per-request extension maximum (PRD #1189 D3):
