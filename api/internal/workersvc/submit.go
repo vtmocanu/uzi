@@ -532,7 +532,17 @@ func (s *Service) submitInputForRun(ctx context.Context, userID, runID uuid.UUID
 			if err != nil {
 				return SubmitInputResult{}, err
 			}
-			fanOut := func(outer *Service) { outer.serverSideTerminalFanOut(ctx, runID, status, run) }
+			// The fan-out runs on the service that owns the broadcaster, after the terminal write
+			// committed. A reject replays through the durable marker the write inserted (#4868), so a
+			// lost COMMIT reply that skips this closure is still completed later; a cancel has no
+			// marker and keeps the fire-once serverSideTerminalFanOut.
+			fanOut := func(outer *Service) {
+				if status == "failed" {
+					outer.replayRejectFanOut(ctx, runID, true)
+					return
+				}
+				outer.serverSideTerminalFanOut(ctx, runID, status, run)
+			}
 			if opts.fanOutSink != nil {
 				// The claimed transaction runs this on the outer service only after COMMIT.
 				*opts.fanOutSink = fanOut

@@ -1167,6 +1167,16 @@ func run() error {
 			Name: "terminal_preservation",
 			Run:  wsvc.SweepTerminalPreservations,
 		},
+		// Server-side plan reject fan-out replay (#4868): completes the terminal fan-out (broadcast,
+		// judge, scope settle, checkpoint retention) of a reject whose COMMIT reply was lost, from
+		// the durable server_side_reject_fanouts marker. Independent of the run-liveness sweep and
+		// bounded: the pass returns within its 10s budget whatever one marker does, and a marker
+		// still running at the budget makes later ticks skip instead of stacking. Effect-inert when
+		// no marker is due: one bounded, indexed SELECT.
+		sweeper.Pass{
+			Name: "server_side_reject_fanout_replay",
+			Run:  wsvc.ReplayRejectFanOutsPass,
+		},
 		// Run environment retired versions (PRD #4416 M2): deletes retired and pending-deletion
 		// secret versions no held run holds a receipt for, then the variable identities nothing
 		// references. ALWAYS registered and effect-inert when there is nothing to sweep: one

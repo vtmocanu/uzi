@@ -545,9 +545,18 @@ var queryInventory = []queryPin{
 	{"ListRecommendationsForReview", "judge.sql", "TestJudgeQueriesLiveDB",
 		"direct call, judge_integration_test.go:147"},
 	{"RecordJudgeSkip", "judge.sql", "TestJudgeSkipRecordedOnCredentialRefusalLiveDB",
-		"issue #3257: reached through svc.maybeEnqueueJudge -> recordJudgeSkip in ../workersvc; the " +
+		"issue #3257: reached through svc.maybeEnqueueJudge -> recordJudgeSkipMode in ../workersvc; the " +
 			"test asserts the harness/reason row per refusal. Its NOT EXISTS (no row once any judge " +
 			"exists) is pinned by TestJudgeSkipLateWriterLiveDB in the same file"},
+	{"RecordJudgeSkipOnce", "judge.sql", "TestRejectFanOutCommitBoundariesLiveDB",
+		"issue #4868: written by recordJudgeSkipMode(once) in ../workersvc; the pinned subtest " +
+			"calls recordJudgeSkipMode(once) directly (concurrent first-time refusals keep one row " +
+			"with the first committer's reason); the replay path to it is covered by " +
+			"TestRejectFanOutDefinitiveOutcomesLiveDB"},
+	{"TargetHasJudgeRunOrSkip", "judge.sql", "TestRejectFanOutCommitBoundariesLiveDB",
+		"issue #4868: the outer pre-check and the in-lock check of judgeEnqueueOutcome(firstJudgeOnly) " +
+			"in ../workersvc; subtests pin that an existing judge stops the attempt before the create " +
+			"and that a judge completed after the pre-check still blocks a second judge"},
 	{"DeleteJudgeSkipForTarget", "judge.sql", "TestJudgeRerunClearsSkipInSameCommitLiveDB",
 		"issue #3257: reached through svc.RerunJudge -> lockJudgeTargetForCreate in ../workersvc; " +
 			"the test asserts zero judge_skips rows once the rerun's judge exists"},

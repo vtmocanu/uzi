@@ -661,7 +661,7 @@ func TestJudgeCreateModelRejectRollbackLiveDB(t *testing.T) {
 	t.Run("manual", func(t *testing.T) {
 		j := newJdFixMap(t, pvNoOpusMap)
 		target := j.newTarget()
-		j.judge.recordJudgeSkip(j.env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential)
+		_ = j.judge.recordJudgeSkipMode(j.env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential, false)
 		hookRan := false
 		j.judge.judgeAfterInsertHook = func(context.Context) { hookRan = true }
 		_, err := j.manual(target)
@@ -678,7 +678,7 @@ func TestJudgeCreateModelRejectRollbackLiveDB(t *testing.T) {
 	t.Run("automatic", func(t *testing.T) {
 		j := newJdFixMap(t, pvNoOpusMap)
 		target := j.newTarget()
-		j.judge.recordJudgeSkip(j.env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential)
+		_ = j.judge.recordJudgeSkipMode(j.env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential, false)
 		hookRan := false
 		j.judge.judgeAfterInsertHook = func(context.Context) { hookRan = true }
 		j.auto(target)
@@ -709,7 +709,7 @@ func TestJudgeCreateGateRecheckRollbackLiveDB(t *testing.T) {
 			j := newJdFix(t)
 			target := j.newTarget()
 			other := seedOtherRepo(t, j.env, j.repoID)
-			j.judge.recordJudgeSkip(j.env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential)
+			_ = j.judge.recordJudgeSkipMode(j.env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential, false)
 			ran := false
 			j.judge.judgeBeforeLockHook = func(context.Context) {
 				ran = true

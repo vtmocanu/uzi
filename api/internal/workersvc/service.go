@@ -769,6 +769,16 @@ type Store interface {
 	LockRunForJudge(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	DeleteJudgeSkipForTarget(ctx context.Context, targetRunID uuid.UUID) error
 	RecordJudgeSkip(ctx context.Context, arg store.RecordJudgeSkipParams) (int64, error)
+	// Server-side reject fan-out replay (#4868): the insert-once skip writer, the existing-decision
+	// read, and the marker queries. See reject_fanout.go.
+	RecordJudgeSkipOnce(ctx context.Context, arg store.RecordJudgeSkipOnceParams) (int64, error)
+	TargetHasJudgeRunOrSkip(ctx context.Context, targetRunID uuid.UUID) (bool, error)
+	StartRejectFanOutAttempt(ctx context.Context, arg store.StartRejectFanOutAttemptParams) (store.StartRejectFanOutAttemptRow, error)
+	LockRunForRejectClaim(ctx context.Context, runID uuid.UUID) (uuid.UUID, error)
+	ClaimRejectFanOutBroadcast(ctx context.Context, runID uuid.UUID) (int64, error)
+	FinishRejectFanOut(ctx context.Context, runID uuid.UUID) (int64, error)
+	ListDueServerSideRejectFanOuts(ctx context.Context, lim int32) ([]store.ListDueServerSideRejectFanOutsRow, error)
+	ServerSideRejectFanOutPending(ctx context.Context, runID uuid.UUID) (bool, error)
 	GetJudgeSkipForTarget(ctx context.Context, targetRunID uuid.UUID) (store.JudgeSkip, error)
 	// Per-user judge spend guards (PRD #69 M5 Decision 9, Gate 5). Read-only count
 	// queries feeding the cooldown and daily-budget backstops in maybeEnqueueJudge.
@@ -2338,6 +2348,24 @@ type Service struct {
 	// production.
 	judgeBeforeLockHook  func(ctx context.Context)
 	judgeAfterInsertHook func(ctx context.Context)
+	// claimRejectFanOutFn, finishRejectFanOutFn and rejectReplayAfterCheckHook are the test seams
+	// of replayRejectFanOut (#4868); nil means the production implementation.
+	claimRejectFanOutFn        func(ctx context.Context, runID uuid.UUID) (int64, error)
+	finishRejectFanOutFn       func(ctx context.Context, runID uuid.UUID) (int64, error)
+	rejectReplayAfterCheckHook func(ctx context.Context, runID uuid.UUID)
+	// rejectReplayRunning is set while a ReplayRejectFanOutsPass body runs (a later tick skips);
+	// rejectReplayWG tracks the Slack-triggered replay goroutines (#4868).
+	rejectReplayRunning atomic.Bool
+	rejectReplayWG      sync.WaitGroup
+	// rejectReplayGoStartHook is a test seam: the first call in a startRejectReplay goroutine. Nil in
+	// production.
+	rejectReplayGoStartHook func()
+	// rejectReplayBeforeReportHook is a test seam: the last call in a ReplayRejectFanOutsPass body
+	// goroutine, right before it reports its result. Nil in production.
+	rejectReplayBeforeReportHook func()
+	// rejectReplayPassGoStartHook is a test seam: the first call in a ReplayRejectFanOutsPass body
+	// goroutine, before the body runs. Nil in production.
+	rejectReplayPassGoStartHook func()
 	// judgeDecidedHook is the test seam of the judge lane decision (PRD #4322 M1a): it runs in the
 	// create transaction right after the lane decision, holding the shared secret-mutation lock,
 	// before the provider branch freezes its source. Nil in production.
