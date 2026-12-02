@@ -19,8 +19,9 @@
 //     that need a database (each gets its own copy of a migrated template), and runs each case in
 //     its own container.
 //
-// The package depends on the standard library only, so the same source builds against the base
-// tree (6e8d7ab5d) without touching that tree's go.mod.
+// The package depends on the standard library and on go-git v5 (the pack header scan in
+// installeddepth.go), which the base tree (6e8d7ab5d) already requires at the same version, so the
+// same source builds against that tree without touching its go.mod.
 package memevidence
 
 import "time"
@@ -79,6 +80,15 @@ const (
 	// its outcome rests on memory.events, not on the sample timeline.
 	MaxSamplerGap = 50 * time.Millisecond
 
+	// PeakReadSlackAtLimit is how far a sampled memory.current may exceed memory.peak, in a cgroup
+	// that reached its limit (memory.events max > 0), and still be a good read: 4 MiB, two 2 MiB
+	// transparent-huge-page charges (/sys/kernel/mm/transparent_hugepage/enabled reads "always" on
+	// the host the records were taken on). It is a bound chosen for that host, not a derived one: the
+	// kernel mechanism of the difference was not established, the first record that needed any slack
+	// (hmix-full-O64 at --memory 1g) was 12,288 B over, and a wrong file read differs by far more.
+	// A cgroup that never reached its limit gets no slack.
+	PeakReadSlackAtLimit = 4 << 20
+
 	// ChartScratchTotalBytes and ChartScratchRequestBytes are the scratch budgets the Helm chart
 	// derives at its default api.brokerScratch.sizeLimit of 2Gi (deploy/chart/values.yaml and
 	// deploy/chart/templates/api-deployment.yaml: UZI_BROKER_SCRATCH_BYTES = floor(sizeLimit / 2),
@@ -136,7 +146,8 @@ type CaseSpec struct {
 	RequireAllActive bool `json:"require_all_active"`
 	// Selftest marks the harness self-test: it is excluded from the owner gate.
 	Selftest bool `json:"selftest"`
-	// Smoke marks a small proof-of-mechanism case that is not part of the full matrix.
+	// Smoke is true for a case that is NOT part of the full matrix (a small proof of mechanism, run to
+	// show the harness works). A matrix case is false whatever subset of it a quick run selects.
 	Smoke bool `json:"smoke"`
 	// ControlBytes is the size of the scratch-write control (control cases only).
 	ControlBytes int64 `json:"control_bytes,omitempty"`
@@ -181,6 +192,53 @@ type HostReplica struct {
 	NonDelta       int         `json:"non_delta"`
 }
 
+// Statuses of InstalledDepth.
+const (
+	// InstalledMeasured: the installed pack was found on disk and its object headers were scanned.
+	InstalledMeasured = "measured"
+	// InstalledNotApplicable: the tree stores the fetched objects in memory, so there is no installed
+	// pack to scan (the base tree).
+	InstalledNotApplicable = "n/a (in-memory store)"
+	// InstalledFailed: the tree installs packs on disk but none could be scanned; Err says why.
+	InstalledFailed = "not measured"
+)
+
+// PackDepth is the delta-chain depth of one installed pack, taken from its object headers: a
+// non-delta object is depth 0, an OFS_DELTA or REF_DELTA entry is 1 + the depth of its base.
+type PackDepth struct {
+	// File is the pack's file name under objects/pack of its request's scratch directory.
+	File    string `json:"file"`
+	Bytes   int64  `json:"bytes"`
+	Objects int    `json:"objects"`
+	// Max is the longest chain in the pack, Histogram maps a chain length to the objects at that
+	// length (0 is a whole object).
+	Max       int         `json:"max"`
+	Histogram map[int]int `json:"histogram"`
+	// RefDeltas counts the REF_DELTA entries (their bases are found through the pack's .idx).
+	RefDeltas int `json:"ref_deltas"`
+}
+
+// InstalledDepth is the delta-chain depth of the pack(s) the broker installed in a request's
+// scratch directory, measured from the on-disk pack inside the container once the install was done
+// (the candidate's OnFetched hook), as opposed to Manifest.HostReplica, which is a replica of the
+// fetch measured on the host with the git CLI.
+type InstalledDepth struct {
+	// Status is InstalledMeasured, InstalledNotApplicable or InstalledFailed.
+	Status string `json:"status"`
+	// Max and Histogram aggregate Packs: the longest chain over every pack scanned and the number of
+	// objects at each chain length. They are absent for InstalledNotApplicable, which has nothing to
+	// aggregate (and so is never mistaken for a depth of zero); a measured pack with no delta at all
+	// has Max 0, which is then omitted too, and Histogram says so.
+	Max       int         `json:"max,omitempty"`
+	Histogram map[int]int `json:"histogram,omitempty"`
+	Objects   int         `json:"objects,omitempty"`
+	Packs     []PackDepth `json:"packs,omitempty"`
+	// ScanMS is the time the scans took inside the request (they run in the hook, so the request's
+	// own durations include it).
+	ScanMS float64 `json:"scan_ms,omitempty"`
+	Err    string  `json:"err,omitempty"`
+}
+
 // Manifest describes a built fixture repository. The driver serves it at /meta/<id>/manifest.json.
 type Manifest struct {
 	ID            string `json:"id"`
@@ -200,7 +258,8 @@ type Manifest struct {
 	RefCount int `json:"ref_count"`
 	// HostReplica is the delta-chain depth and pack size of a replica of the broker's depth-1 fetch,
 	// measured on the host with the git CLI (HostReplica.MaxDeltaDepth is the fixture's measured
-	// depth). It is NOT measured from the pack the broker installed in the container.
+	// depth). It is NOT measured from the pack the broker installed in the container: that is the
+	// record's InstalledDepth.
 	HostReplica HostReplica         `json:"host_replica"`
 	Packs       map[string]PackInfo `json:"packs"`
 	GitVersion  string              `json:"git_version"`
@@ -255,6 +314,10 @@ type ChildReport struct {
 	Fixtures []Manifest     `json:"fixtures"`
 	Packs    []PackUse      `json:"packs"`
 	Notes    map[string]any `json:"notes,omitempty"`
+	// InstalledDepth is the delta depth of the installed pack, when the case measured it (Env.MeasureInstalledDepth).
+	InstalledDepth *InstalledDepth `json:"installed_delta_depth,omitempty"`
+	// Phases are the Go heap peaks up to each phase marker (Env.PhaseMark).
+	Phases []PhaseHeap `json:"phases,omitempty"`
 
 	// MemStats is a few runtime.MemStats totals read at the end of the case.
 	NumGC      uint32 `json:"num_gc"`
@@ -309,6 +372,36 @@ type HeapReport struct {
 	Samples          int    `json:"samples"`
 	// PeakObjectsAtUnixNano is when the all-scope objects peak happened.
 	PeakObjectsAtUnixNano int64 `json:"peak_objects_at_unix_nano"`
+}
+
+// PhaseHeap is the child's running Go heap peaks (since the idle window) at the instant of a phase
+// marker (Env.PhaseMark).
+type PhaseHeap struct {
+	Name        string `json:"name"`
+	UnixNano    int64  `json:"unix_nano"`
+	PeakObjects uint64 `json:"peak_objects_bytes"`
+	PeakLive    uint64 `json:"peak_live_bytes"`
+	PeakTotal   uint64 `json:"peak_total_bytes"`
+}
+
+// PhasePeak is what a case had peaked at up to a phase marker, reported apart from the whole-request
+// peaks: the terminal body cases mark the end of the body decode, so their "decode peak" is the
+// peak of the decode alone, which the whole request's peak (the broker's work after it) can hide.
+//
+// The cgroup side is the observer's all-scope running peak when the marker's message arrived: the
+// samples it had folded in by then, so a sample taken in the microseconds between the marker and the
+// observer reading it can be in. The Go heap side is the child's own running peak at the marker.
+type PhasePeak struct {
+	Name     string `json:"name"`
+	UnixNano int64  `json:"unix_nano"`
+	// Gate is the gate-metric peak up to the marker and GateDelta its excess over the idle baseline.
+	Gate      PeakPoint `json:"gate"`
+	GateDelta int64     `json:"gate_delta"`
+	// HeapPeakObjects is the allocated-heap peak up to the marker, HeapPeakLive the live-heap peak
+	// (see HeapReport) and HeapDeltaObjects the former over the idle baseline.
+	HeapPeakObjects  uint64 `json:"heap_peak_objects_bytes"`
+	HeapPeakLive     uint64 `json:"heap_peak_live_bytes"`
+	HeapDeltaObjects int64  `json:"heap_delta_objects"`
 }
 
 // MemSnapshot is one cgroup reading, in bytes.
@@ -448,7 +541,10 @@ type SamplerHealth struct {
 	ReadErrors    int     `json:"read_errors"`
 	FirstError    string  `json:"first_error,omitempty"`
 	// MaxCurrentBytes is the highest memory.current the sampler read in any phase. memory.peak is
-	// read after the sampler stops, so it can never be below this; a record where it is is invalid.
+	// read after the sampler stops and is expected to be at least this. In a cgroup that never
+	// reached its limit a memory.peak below it is a bad read and the case is invalid; in one that did
+	// (memory.events max > 0) the judge tolerates PeakReadSlackAtLimit, which is an observed bound and
+	// not a derived one (see peakReadSlack).
 	MaxCurrentBytes uint64 `json:"max_memory_current_bytes"`
 }
 
@@ -558,6 +654,13 @@ type Record struct {
 	Fixtures []Manifest      `json:"fixtures"`
 	Packs    []PackUse       `json:"packs"`
 	Notes    map[string]any  `json:"notes,omitempty"`
+	// InstalledDepth is the delta depth of the pack the broker installed, measured from the on-disk
+	// pack in the container; absent for a case that did not measure it. Fixture carries the same
+	// figure next to host_replica_delta_depth.
+	InstalledDepth *InstalledDepth `json:"installed_delta_depth,omitempty"`
+	// Phases are the peaks up to each phase marker the case set (the terminal body cases mark the end
+	// of the body decode), reported apart from the whole-request peaks above.
+	Phases []PhasePeak `json:"phases,omitempty"`
 	// Postgres is the database container a case with CaseSpec.Postgres ran against (the driver sets
 	// it). Its memory is not in any figure of the record: it runs outside the measured cgroup.
 	Postgres *PostgresInfo `json:"postgres,omitempty"`
@@ -611,13 +714,17 @@ type FixtureSummary struct {
 	// HostReplicaDeltaDepth is the longest delta chain of the HOST-SIDE replica of the depth-1
 	// fetch (git verify-pack -v on a git CLI fetch). It is not measured from the pack the broker
 	// installed in the container.
-	HostReplicaDeltaDepth        int    `json:"host_replica_delta_depth"`
-	HostReplicaPackBytes         int64  `json:"host_replica_pack_bytes"`
-	RefCount                     int    `json:"ref_count"`
-	WorkerPack                   string `json:"worker_pack,omitempty"`
-	WorkerPackBytes              int64  `json:"worker_pack_bytes"`
-	WorkerPackObjects            int    `json:"worker_pack_objects"`
-	WorkerPackLargestObjectBytes int64  `json:"worker_pack_largest_object_bytes"`
+	HostReplicaDeltaDepth int   `json:"host_replica_delta_depth"`
+	HostReplicaPackBytes  int64 `json:"host_replica_pack_bytes"`
+	// InstalledDeltaDepth is the longest delta chain (and the histogram) of the pack the broker
+	// installed, scanned from the on-disk pack in the container (see InstalledDepth); absent when
+	// the case did not measure it. On the in-memory base it says n/a.
+	InstalledDeltaDepth          *InstalledDepth `json:"installed_delta_depth,omitempty"`
+	RefCount                     int             `json:"ref_count"`
+	WorkerPack                   string          `json:"worker_pack,omitempty"`
+	WorkerPackBytes              int64           `json:"worker_pack_bytes"`
+	WorkerPackObjects            int             `json:"worker_pack_objects"`
+	WorkerPackLargestObjectBytes int64           `json:"worker_pack_largest_object_bytes"`
 }
 
 // GoInfo is the Go runtime the child ran on.
@@ -654,6 +761,9 @@ type ctlMsg struct {
 	Adj  int    `json:"adj,omitempty"`
 	// Request is set on callstart for a whole-request window.
 	Request bool `json:"request,omitempty"`
+	// Phase is set on a mark that ends a phase (Env.PhaseMark): the observer keeps its running peaks
+	// as of that message (PhasePeak).
+	Phase bool `json:"phase,omitempty"`
 	// Result, Err and Busy are set on callend.
 	Result string `json:"result,omitempty"`
 	Err    string `json:"err,omitempty"`

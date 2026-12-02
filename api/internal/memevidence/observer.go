@@ -79,6 +79,9 @@ type observer struct {
 	oomAdj     int
 	oomAdjErr  string
 
+	// phases are the all-scope peaks as of each phase marker (ctlMsg.Phase), in arrival order.
+	phases []PhasePeak
+
 	scratchPeak   int64
 	scratchPeakAt int64
 	scratchN      int
@@ -184,6 +187,11 @@ func (o *observer) handle(m ctlMsg) {
 			o.settleBaseline()
 			o.heapBaseObjects, o.heapBaseTotal, o.heapBaseLive = m.HeapObjects, m.HeapTotal, m.HeapLive
 			o.phase = 2
+		}
+		if m.Phase {
+			// The peak is copied by value; the slices inside a PeakPoint are never mutated after
+			// point() builds them, so the copy stays what it was at the marker.
+			o.phases = append(o.phases, PhasePeak{Name: m.Name, UnixNano: m.Ts, Gate: o.peakAll.Gate})
 		}
 	case "callstart":
 		o.active[m.Name] = &callWindow{request: m.Request}
@@ -358,8 +366,10 @@ func RunObserver(spec CaseSpec) *Record {
 	//
 	//   - the sampler and the final reads share the cgroup files' read buffer, and a final read that
 	//     overlapped a sample parsed the sampler's bytes (cgroupFiles.mu now also forbids that);
-	//   - memory.peak is a high-water mark of memory.current, so read after the last sample it can
-	//     never be below any sampled value. judge relies on that: a lower memory.peak is a bad read.
+	//   - memory.peak is the cgroup's own high-water mark of memory.current, so read after the last
+	//     sample it is expected to be at least every sampled value. judge checks that: a memory.peak
+	//     below a sample is a bad read, except by the bounded slack of peakReadSlack in a cgroup that
+	//     reached its limit, where the two have been seen to differ.
 	//
 	// One last sample, taken after the sampler stopped and before memory.peak is read, closes the
 	// window the ticker could have missed.
@@ -406,6 +416,7 @@ func RunObserver(spec CaseSpec) *Record {
 	if f := obs.final; f != nil {
 		rec.Fixtures, rec.Packs, rec.Notes = f.Fixtures, f.Packs, f.Notes
 		rec.Calls, rec.Marks = f.Calls, f.Marks
+		rec.InstalledDepth = f.InstalledDepth
 		for i := range rec.Calls {
 			rec.Calls[i].GatePeak = obs.finished[rec.Calls[i].Name]
 		}
@@ -431,6 +442,23 @@ func RunObserver(spec CaseSpec) *Record {
 	rec.Heap.BaselineObjects, rec.Heap.BaselineTotal, rec.Heap.BaselineLive = obs.heapBaseObjects, obs.heapBaseTotal, obs.heapBaseLive
 	rec.HeapDeltaAll = int64(rec.Heap.PeakObjectsAll) - int64(obs.heapBaseObjects)
 	rec.HeapDeltaCalls = int64(rec.Heap.PeakObjectsCalls) - int64(obs.heapBaseObjects)
+	// The phase peaks: the cgroup side is the observer's, the Go heap side the child's (absent for a
+	// child that sent no report).
+	rec.Phases = obs.phases
+	for i := range rec.Phases {
+		p := &rec.Phases[i]
+		p.GateDelta = int64(p.Gate.Bytes) - int64(obs.baseline.Gate)
+		if obs.final == nil {
+			continue
+		}
+		for _, h := range obs.final.Phases {
+			if h.Name == p.Name {
+				p.HeapPeakObjects, p.HeapPeakLive = h.PeakObjects, h.PeakLive
+				p.HeapDeltaObjects = int64(h.PeakObjects) - int64(obs.heapBaseObjects)
+				break
+			}
+		}
+	}
 	if spec.Requests > 0 {
 		rec.AllActiveAtGatePeak = len(obs.peakCalls.Gate.ActiveRequests) == spec.Requests
 	}
@@ -448,34 +476,39 @@ func RunObserver(spec CaseSpec) *Record {
 }
 
 // judge decides the outcome and whether the case can be used. The checks that a measurement
-// stands on come first and invalidate whatever the child did, a kernel OOM kill included:
+// stands on come first and invalidate whatever the child did:
 //
-//   - memory.peak below the highest sampled memory.current, or a memory.events without one of
-//     requiredEventKeys (the latter is kerr): the final read cannot be trusted;
+//   - a memory.events without one of requiredEventKeys, or no memory counter at all (kerr), or a
+//     child that never reached its idle baseline: there is nothing to judge a case by.
+//
+// A kernel OOM kill is judged next, before the checks on the sample timeline: a case the kernel
+// OOM-killed rests on memory.events (oom_kill rose), not on the sample timeline, and the one
+// disagreement between the sampled memory.current and memory.peak seen so far was in a cgroup at its
+// limit. An OOM-killed case is therefore never recorded invalid for either of these:
+//
+//   - memory.peak below the highest sampled memory.current (beyond peakReadSlack): the final read
+//     cannot be trusted;
 //   - a sampler read error, or a gap between two samples above MaxSamplerGap: a short peak could
-//     have fallen between two samples. A case the kernel OOM-killed is exempt from these two,
-//     because its outcome rests on memory.events and not on the sample timeline.
+//     have fallen between two samples.
 func judge(spec CaseSpec, rec *Record, f *ChildReport, kerr error, haveBaseline bool) (outcome string, valid bool, reason string) {
 	switch {
 	case kerr != nil:
 		return "invalid", false, "a final memory counter is missing: " + kerr.Error()
 	case !haveBaseline:
 		return "invalid", false, "the child never reached the idle baseline"
+	case rec.OOMKilled:
+		// The self-test passes here too: its OOM kill is the outcome it exists to show.
+		return "oom_killed", true, ""
 	case rec.Kernel.MemoryPeak+peakReadSlack(rec) < rec.Sampler.MaxCurrentBytes:
-		return "invalid", false, fmt.Sprintf("memory.peak (%d B) is below the highest sampled memory.current (%d B): the final read is wrong",
-			rec.Kernel.MemoryPeak, rec.Sampler.MaxCurrentBytes)
-	case rec.Sampler.ReadErrors > 0 && !rec.OOMKilled:
+		return "invalid", false, fmt.Sprintf("memory.peak (%d B) is below the highest sampled memory.current (%d B) by more than the %d B allowed: the final read is wrong",
+			rec.Kernel.MemoryPeak, rec.Sampler.MaxCurrentBytes, peakReadSlack(rec))
+	case rec.Sampler.ReadErrors > 0:
 		return "invalid", false, fmt.Sprintf("the cgroup sampler failed %d read(s), the first: %s", rec.Sampler.ReadErrors, rec.Sampler.FirstError)
-	case rec.Sampler.MaxGapMS > rec.Sampler.MaxGapBoundMS && !rec.OOMKilled:
+	case rec.Sampler.MaxGapMS > rec.Sampler.MaxGapBoundMS:
 		return "invalid", false, fmt.Sprintf("the cgroup sampler paused %.1f ms between two samples, over the %.0f ms bound",
 			rec.Sampler.MaxGapMS, rec.Sampler.MaxGapBoundMS)
 	case spec.Selftest:
-		if rec.OOMKilled {
-			return "oom_killed", true, ""
-		}
 		return "failed", false, "the self-test was not OOM-killed (memory.events oom_kill did not rise)"
-	case rec.OOMKilled:
-		return "oom_killed", true, ""
 	case f == nil:
 		return "failed", false, fmt.Sprintf("the child ended without a report (exit %d %s)", rec.Child.Code, rec.Child.Signal)
 	case f.Invalid != "":
@@ -491,19 +524,16 @@ func judge(spec CaseSpec, rec *Record, f *ChildReport, kerr error, haveBaseline 
 	return "ok", true, ""
 }
 
-// limitContactSlack is how far a sampled memory.current may exceed memory.peak in a cgroup that
-// reached its limit and still be a good read.
-const limitContactSlack = 1 << 20
-
 // peakReadSlack is the tolerance of the memory.peak >= sampled memory.current check. It is zero for a
 // cgroup that never reached its limit (memory.events max is 0): there a memory.peak below a sample
-// is a bad read. In one that did reach it the two can differ by a few pages: the first record of
+// is a bad read. In one that did reach it the two have been seen to differ: the first record of
 // this kind (hmix-full-O64 at --memory 1g, memory.events max 4933) had its highest sample 86,016 B
-// above memory.max and 12,288 B above memory.peak, and no other counter was inconsistent. The slack
-// is limitContactSlack (1 MiB); a wrong file read differs by far more.
+// above memory.max and 12,288 B above memory.peak, and no other counter was inconsistent. The
+// tolerance there is PeakReadSlackAtLimit (4 MiB, two transparent-huge-page charges), a bound chosen
+// for the host the records were taken on and not a derived one; a wrong file read differs by far more.
 func peakReadSlack(rec *Record) uint64 {
 	if rec.Kernel.Events["max"] > 0 {
-		return limitContactSlack
+		return PeakReadSlackAtLimit
 	}
 	return 0
 }

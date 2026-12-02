@@ -24,8 +24,9 @@
 # image 18.7, container cdr-4910-bme-pg, host network, the repository's throwaway-database marker
 # mounted as e2e/run-store-it.sh mounts it) that the driver starts once per run and removes by its
 # exact name at the end; the database lives outside every measured cgroup. The base tree is built
-# with the same files; a package of the base that does not compile with them is reported with its
-# compiler output (logs/base-build-<pkg>.log) and left out of the base run, never silently skipped.
+# with the same files; a package of the base that does not compile with them fails the build (exit
+# non-zero) after its compiler output is printed and kept in logs/base-build-<pkg>.log, and the failed
+# build leaves no base build info, so a --skip-build rerun cannot run the base on a partial set.
 #
 # Both are behind the brokermemevidence build tag, so they never touch a normal build, lint or
 # dead-code run. A case does nothing unless UZI_BROKER_MEM_EVIDENCE=1 (the driver sets it).
@@ -37,8 +38,11 @@
 #   --cases REGEX    the cases to run: a regular expression over the case ids. Required unless
 #                    --list or --build-only is given, so the full matrix is never run by accident.
 #   --matrix         shorthand for --cases of the whole matrix (every id except smoke-*).
-#   --smoke          shorthand for --cases of the smoke subset, plus live-O16, selftest-oom and the
-#                    O64 handler cases (hmix-live4, hmix-full, hterm-esc, hterm-plain) and svc-*.
+#   --smoke          shorthand for --cases of a quick subset: the smoke-* cases (the only ones whose
+#                    record has smoke=true: they are not part of the matrix), plus the matrix cases
+#                    live-O16, selftest-oom, the O64 handler cases (hmix-live4, hmix-live4p, hmix-full,
+#                    hterm-esc, hterm-plain) and svc-*. The record's smoke flag says "not in the
+#                    matrix" and does not depend on which cases a run selected.
 #   --list           print the case table (id, group, path, fixtures) and exit.
 #   --build-only     build the binaries and exit.
 #   --skip-build     reuse the binaries from an earlier run (they must exist).
@@ -104,7 +108,7 @@ set -euo pipefail
 
 BASE_REV=6e8d7ab5d
 MATRIX_RE='^(live|single|ceil|mix|control|selftest|hmix|hterm|svc)-'
-SMOKE_RE='^(smoke-|live-O16$|selftest-oom$|hmix-(live4|full)-O64$|hterm-(esc|plain)-O64$|svc-)'
+SMOKE_RE='^(smoke-|live-O16$|selftest-oom$|hmix-(live4|live4p|full)-O64$|hterm-(esc|plain)-O64$|svc-)'
 
 usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
@@ -210,34 +214,47 @@ build_candidate() {
 
 build_base() {
 	local src="$dir/base-src"
-	echo "== exporting the base ($BASE_REV) and building its test binary" >&2
-	rm -rf "$src"
+	echo "== exporting the base ($BASE_REV) and building its test binaries" >&2
+	# A failed build must not leave an earlier build's info behind: without it --skip-build refuses
+	# the base run, so the failure below cannot be bypassed by reusing a partial set of binaries.
+	rm -rf "$src" "$dir/bin/base.build"
 	mkdir -p "$src"
 	git -C "$root" archive "$BASE_REV" | tar -x -C "$src"
-	cp -r "$root/api/internal/memevidence" "$src/api/internal/"
-	cp "$root/api/internal/pushbroker/memory_evidence_test.go" "$src/api/internal/pushbroker/"
-	cp "$root/api/internal/handler/broker_memory_evidence_test.go" "$src/api/internal/handler/"
-	cp "$root/api/internal/workersvc/broker_memory_evidence_test.go" "$src/api/internal/workersvc/"
+	# The harness overlay: the files the base tree does not have, copied in unchanged.
+	local -a overlay=(
+		api/internal/memevidence
+		api/internal/pushbroker/memory_evidence_test.go
+		api/internal/handler/broker_memory_evidence_test.go
+		api/internal/workersvc/broker_memory_evidence_test.go
+	)
+	local p
+	for p in "${overlay[@]}"; do
+		cp -r "$root/$p" "$src/$(dirname "$p")/"
+	done
 	(cd "$src/api" && go test -c -tags "$tag" -p 1 -o "$dir/bin/base.test" ./internal/pushbroker)
-	# The handler and service files are compiled against the base unchanged. A base that does not
-	# compile one of them is not fatal: the compiler output is kept and the base run goes without that
-	# binary, and the stale binary of an earlier build is removed so it can never be mistaken for it.
+	# The handler and service files are compiled against the base unchanged, and the base run needs
+	# both binaries to be a comparison. A package that does not compile fails the build: its compiler
+	# output is kept in the logs and printed, and the stale binary of an earlier build is removed so it
+	# can never be mistaken for it.
 	local pkg
+	local -a blocked=()
 	mkdir -p "$dir/logs"
 	for pkg in handler workersvc; do
 		rm -f "$dir/bin/base.$pkg.test" "$dir/logs/base-build-$pkg.log"
 		if ! (cd "$src/api" && go test -c -tags "$tag" -p 1 -o "$dir/bin/base.$pkg.test" "./internal/$pkg") >"$dir/logs/base-build-$pkg.log" 2>&1; then
 			rm -f "$dir/bin/base.$pkg.test"
+			blocked+=("$pkg")
 			echo "== BASE PARITY BLOCKED: the base tree does not compile the $pkg evidence file; compiler output in $dir/logs/base-build-$pkg.log:" >&2
 			sed 's/^/   /' "$dir/logs/base-build-$pkg.log" | head -40 >&2
 		fi
 	done
+	[[ ${#blocked[@]} -eq 0 ]] || die "the base tree does not compile the evidence file of: ${blocked[*]} (compiler output in $dir/logs/base-build-<package>.log); the base run needs every binary, so the build fails"
 	# The base export is never a clean checkout of a commit: it is $BASE_REV plus the harness
 	# overlay copied above, and the overlay may itself come from a working tree with edits.
 	local head overlay_changed note
 	head=$(git -C "$root" rev-parse HEAD)
-	overlay_changed=$(git -C "$root" status --porcelain --untracked-files=normal -- api/internal/memevidence api/internal/pushbroker/memory_evidence_test.go | wc -l)
-	note="the base export of $BASE_REV plus the harness overlay (api/internal/memevidence and api/internal/pushbroker/memory_evidence_test.go) copied from candidate HEAD $head; the overlay files are not part of $BASE_REV"
+	overlay_changed=$(git -C "$root" status --porcelain --untracked-files=normal -- "${overlay[@]}" | wc -l)
+	note="the base export of $BASE_REV plus the harness overlay (${overlay[*]}) copied from candidate HEAD $head; the overlay files are not part of $BASE_REV"
 	if [[ "$overlay_changed" -gt 0 ]]; then
 		note="$note; $overlay_changed overlay path(s) had uncommitted changes against that HEAD"
 	fi
@@ -264,7 +281,7 @@ sha_of() {
 }
 
 # bins_of prints the test binaries of a tree, comma separated: the broker's always, the handler's
-# and the service package's when they exist (the base may lack either, see build_base).
+# and the service package's when they exist (build_base fails when the base lacks either).
 bins_of() {
 	local t="$1" pkg out
 	out="$dir/bin/$t.test"

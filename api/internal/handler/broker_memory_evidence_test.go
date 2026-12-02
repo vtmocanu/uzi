@@ -46,16 +46,21 @@ import (
 //
 // Cases (ids are stable; the driver selects them by regular expression):
 //
-//	hmix-live4-<fixture>   four live uploads at once through WorkerRunPublish: one is admitted and
-//	                       published, three are answered busy (candidate); all four publish (base,
-//	                       which has no live upload slot).
+//	hmix-live4-<fixture>   four live uploads through WorkerRunPublish with the slot wait forced to 0, the
+//	                       first sent 400 ms ahead and the other three stalled until it is answered: one
+//	                       is admitted and published, three are answered busy (candidate); all four
+//	                       publish (base, which has no live upload slot). A narrower case than production.
+//	hmix-live4p-<fixture>  the same four uploads as production sees them: the service's own slot wait (3 s),
+//	                       all four started together, none stalled. The admitted and busy counts are
+//	                       recorded, not required; every busy drain must overlap an admitted request.
 //	hmix-full-<fixture>    the full path: one live publish of a terminal-status run with a settling
 //	                       retention record (so the detached settle runs), two held publications and
 //	                       two terminal preservations, all at once, through the real router, the real
 //	                       handlers, a production-wired workersvc, the real broker and Postgres.
 //	hterm-esc-<fixture>    one terminal-preservation body of the largest valid size whose pack string
 //	                       carries JSON escapes, so the decoder takes its unquote path, through the
-//	                       real route into the real broker.
+//	                       real route into the real broker. The record's phases carry the peak up to the
+//	                       end of the body decode ("decode peak") apart from the whole request's.
 //	hterm-plain-<fixture>  the same route and pack with a plain (unescaped) body: the control.
 //
 // What is real and what is not. The router, the middleware chain, the handlers, workersvc (built the
@@ -80,6 +85,9 @@ const (
 	bmevHeld = "held"
 	bmevTerm = "terminal"
 
+	// bmevDecodedPhase names the phase marker at the end of the terminal body decode.
+	bmevDecodedPhase = "terminal.decoded"
+
 	// bmevTarget is the size of the escaped terminal body, short of terminalMaxBodyBytes by this much
 	// so the body is valid whatever the framing adds.
 	bmevTargetMargin = 4096
@@ -88,22 +96,37 @@ const (
 func bmevCases(t *testing.T) []memevidence.Case {
 	var cs []memevidence.Case
 	pack := memevidence.PackNearCap
-	for _, f := range []struct {
-		fixture string
-		smoke   bool
-	}{{"O64", true}, {"D50x32", false}} {
-		b := &bmevCase{t: t, fixture: f.fixture}
+	// Every case here is part of the full matrix (Smoke false), the O64 ones included: the smoke
+	// subset of a quick run is picked by id (scripts/broker-mem-evidence.sh --smoke), and the record's
+	// smoke flag says only that a case is NOT in the matrix.
+	for _, fixture := range []string{"O64", "D50x32"} {
+		b := &bmevCase{t: t, fixture: fixture}
 		spec := memevidence.CaseSpec{
-			ID: "hmix-live4-" + f.fixture, Group: "hmix", Path: "mix", Requests: 4, RequireAllActive: true, Postgres: true, TLSOrigin: true, Smoke: f.smoke,
-			Fixtures: []memevidence.FixtureUse{{Fixture: f.fixture, Pack: pack}},
-			Note:     "four live uploads of a near-cap pack through WorkerRunPublish; candidate expects 1 published + 3 busy, base 4 published",
+			ID: "hmix-live4-" + fixture, Group: "hmix", Path: "mix", Requests: 4, RequireAllActive: true, Postgres: true, TLSOrigin: true,
+			Fixtures: []memevidence.FixtureUse{{Fixture: fixture, Pack: pack}},
+			Note: "four live uploads of a near-cap pack through WorkerRunPublish with the slot wait forced to 0, the first sent 400 ms ahead and the other " +
+				"three stalled until it is answered; candidate expects 1 published + 3 busy, base 4 published",
 		}
 		cs = append(cs, memevidence.Case{Spec: spec, Setup: b.setupLive4, Run: b.runLive4, Teardown: b.teardown})
 
-		b = &bmevCase{t: t, fixture: f.fixture}
+		// The same four uploads as production sees them: the service's own slot wait, all four started
+		// together, none stalled. How many are admitted depends on how long the admitted publish takes
+		// against that wait, so the counts are recorded and not required; what is required is that every
+		// busy upload was drained while an admitted request was still being served. The requests are not
+		// all in flight at once when the admitted ones run one after the other, so RequireAllActive is off.
+		b = &bmevCase{t: t, fixture: fixture, prod: true}
 		spec = memevidence.CaseSpec{
-			ID: "hmix-full-" + f.fixture, Group: "hmix", Path: "mix", Requests: 5, RequireAllActive: true, Postgres: true, TLSOrigin: true, Smoke: f.smoke,
-			Fixtures: []memevidence.FixtureUse{{Fixture: f.fixture, Pack: pack}},
+			ID: "hmix-live4p-" + fixture, Group: "hmix", Path: "mix", Requests: 4, Postgres: true, TLSOrigin: true,
+			Fixtures: []memevidence.FixtureUse{{Fixture: fixture, Pack: pack}},
+			Note: "four live uploads of a near-cap pack through WorkerRunPublish with the production slot wait, all started together at full speed; " +
+				"admitted and busy counts are recorded, and every busy drain must overlap an admitted request",
+		}
+		cs = append(cs, memevidence.Case{Spec: spec, Setup: b.setupLive4, Run: b.runLive4, Teardown: b.teardown})
+
+		b = &bmevCase{t: t, fixture: fixture}
+		spec = memevidence.CaseSpec{
+			ID: "hmix-full-" + fixture, Group: "hmix", Path: "mix", Requests: 5, RequireAllActive: true, Postgres: true, TLSOrigin: true,
+			Fixtures: []memevidence.FixtureUse{{Fixture: fixture, Pack: pack}},
 			Note:     "1 live (terminal-status run, settling retention record) + 2 held + 2 terminal, real router, handlers, workersvc, broker, Postgres",
 		}
 		cs = append(cs, memevidence.Case{Spec: spec, Setup: b.setupFull, Run: b.runFull, Teardown: b.teardown})
@@ -120,7 +143,7 @@ func bmevCases(t *testing.T) []memevidence.Case {
 			}
 			cs = append(cs, memevidence.Case{
 				Spec: memevidence.CaseSpec{
-					ID: id, Group: "hterm", Path: bmevTerm, Requests: 1, RequireAllActive: true, Smoke: fixture == "O64" && escapes,
+					ID: id, Group: "hterm", Path: bmevTerm, Requests: 1, RequireAllActive: true,
 					Fixtures: []memevidence.FixtureUse{{Fixture: fixture, Pack: pack}}, Note: note,
 				},
 				Setup: b.setupTermBody, Run: b.runTermBody, Teardown: b.teardown,
@@ -138,6 +161,10 @@ type bmevCase struct {
 	t       *testing.T
 	fixture string
 	escapes bool
+	// prod leaves the live upload slot wait at the service's own value and stamps what the handler
+	// does with each live publish's body (hmix-live4p).
+	prod   bool
+	stamps *bmevPublishStamps
 
 	ctx      context.Context
 	pool     *pgxpool.Pool
@@ -221,16 +248,22 @@ func (b *bmevCase) open(env *memevidence.Env) error {
 	b.svc.SetForges(bmevForges{})
 	b.svc.SetForgeBaseURLAllowed(func(string) bool { return true })
 	b.slotted = bmevHasLiveSlot(b.svc)
-	if b.slotted {
+	if b.slotted && !b.prod {
 		// A request that finds the slot taken is answered busy at once, whatever the admitted publish
 		// takes: with the production wait (3 s) a request that arrived while a quick publish was
 		// finishing would be admitted behind it, and "one admitted, three busy" would depend on timing.
+		// (hmix-live4p keeps the production wait on purpose.)
 		bmevSetLiveSlotWait(b.svc, 0)
 	}
 	h := &Handler{pool: b.pool, q: q, box: b.box, wsvc: b.svc, settings: settings.New(q, time.Minute),
 		cfg: config.Config{JWTSecret: cliTestSecret, AuthTokenTTL: time.Hour, RunTimeout: time.Hour, WorkerHeartbeatStale: time.Minute}}
 	lim := mw.NewLimiter(100000, time.Minute, nil)
-	b.srv = httptest.NewServer(h.Routes(lim, lim, lim, lim, lim, lim, lim, lim, lim, lim, lim))
+	var root http.Handler = h.Routes(lim, lim, lim, lim, lim, lim, lim, lim, lim, lim, lim)
+	if b.prod {
+		b.stamps = &bmevPublishStamps{by: map[string]*bmevStamp{}}
+		root = b.stamps.wrap(root)
+	}
+	b.srv = httptest.NewServer(root)
 	b.client = &http.Client{Timeout: 10 * time.Minute, Transport: &http.Transport{DisableKeepAlives: true}}
 
 	// The production service derives an https clone URL (web_url + ".git") and refuses any other, so
@@ -502,12 +535,18 @@ func (b *bmevCase) send(env *memevidence.Env, a bmevActor, stall <-chan struct{}
 
 func (b *bmevCase) setupLive4(env *memevidence.Env) error { return b.open(env) }
 
-// runLive4 sends four live publishes at once, each from its own worker for its own run, so any of
-// them can be the admitted one. On the candidate the first is sent a moment ahead and the other
-// three are slow uploaders (stalled after their first MiB until the first has been answered), so
-// they are still in flight while the admitted publish runs: the busy answers are then drains of
-// uploads that are still arriving. On the base, which has no slot, the four go at once at full
-// speed.
+// runLive4 sends four live publishes, each from its own worker for its own run, so any of them can
+// be the admitted one. Three shapes:
+//
+//   - candidate, hmix-live4: the slot wait is 0, the first is sent 400 ms ahead and the other three are
+//     slow uploaders (stalled after their first MiB until the first has been answered), so they are
+//     still in flight while the admitted publish runs: the busy answers are drains of uploads that are
+//     still arriving. One is admitted and three are busy, and the case fails otherwise;
+//   - candidate, hmix-live4p (b.prod): the production slot wait, the four started together at full
+//     speed, none stalled. The counts depend on how long an admitted publish takes against the wait,
+//     so they are recorded, and what is required is that every busy upload was drained while an
+//     admitted request was in its handler (checkBusyOverlap);
+//   - base, which has no slot: the four go at once at full speed and all four publish.
 func (b *bmevCase) runLive4(env *memevidence.Env) error {
 	actors := make([]bmevActor, 4)
 	for i := range actors {
@@ -535,7 +574,7 @@ func (b *bmevCase) runLive4(env *memevidence.Env) error {
 			})
 		}()
 	}
-	if b.slotted {
+	if b.slotted && !b.prod {
 		start(0, nil)
 		time.Sleep(400 * time.Millisecond)
 		for i := 1; i < len(actors); i++ {
@@ -561,17 +600,154 @@ func (b *bmevCase) runLive4(env *memevidence.Env) error {
 			return fmt.Errorf("live request %d: HTTP %d %s", i, o.status, o.raw)
 		}
 	}
+	env.Note("live_slot_in_tree", b.slotted)
+	env.Note("live_admitted", admitted)
+	env.Note("live_busy", busy)
+	if b.prod && b.slotted {
+		if wait, ok := bmevLiveSlotWait(b.svc); ok {
+			env.Note("live_slot_wait_ms", float64(wait)/1e6)
+		}
+		if admitted < 1 {
+			return fmt.Errorf("live requests: none of the four was admitted (%d busy)", busy)
+		}
+		return b.checkBusyOverlap(env, actors, outs)
+	}
 	wantAdmitted, wantBusy := 1, 3
 	if !b.slotted {
 		wantAdmitted, wantBusy = 4, 0
 	}
-	env.Note("live_slot_in_tree", b.slotted)
-	env.Note("live_admitted", admitted)
-	env.Note("live_busy", busy)
 	if admitted != wantAdmitted || busy != wantBusy {
 		return fmt.Errorf("live requests: %d admitted and %d busy, want %d and %d", admitted, busy, wantAdmitted, wantBusy)
 	}
 	return nil
+}
+
+// checkBusyOverlap requires, for every busy answer, that its body drain began while an admitted
+// request was still in its handler, and records the times (from the server side, see
+// bmevPublishStamps): a regression that buffered the busy bodies instead of discarding them would
+// then be inside the cgroup's peak with the admitted request's own working set. With no busy
+// answer there is nothing to check and the notes say so (live_busy_drains_checked is 0).
+func (b *bmevCase) checkBusyOverlap(env *memevidence.Env, actors []bmevActor, outs []bmevOutcome) error {
+	var admitted, busy []*bmevStamp
+	for i, o := range outs {
+		st := b.stamps.get(actors[i].run.String())
+		if st == nil {
+			return fmt.Errorf("live request %d (run %s): the handler never saw it", i, actors[i].run)
+		}
+		if o.body["published"] == true {
+			admitted = append(admitted, st)
+		} else {
+			busy = append(busy, st)
+		}
+	}
+	ms := func(d time.Duration) float64 { return float64(d) / 1e6 }
+	var adm, drain, overlap []float64
+	for _, a := range admitted {
+		if a.ret.IsZero() { // the handler is still returning: it was in its handler up to now
+			a.ret = time.Now()
+		}
+		adm = append(adm, ms(a.ret.Sub(a.enter)))
+	}
+	for i, st := range busy {
+		if st.firstRead.IsZero() || st.eof.IsZero() {
+			return fmt.Errorf("busy request %d: its body was not drained (first read %v, EOF %v)", i, st.firstRead, st.eof)
+		}
+		best := time.Duration(0)
+		for _, a := range admitted {
+			end, begin := st.eof, st.firstRead // the intersection of the drain and the admitted handler
+			if a.ret.Before(end) {
+				end = a.ret
+			}
+			if a.enter.After(begin) {
+				begin = a.enter
+			}
+			best = max(best, end.Sub(begin))
+		}
+		drain, overlap = append(drain, ms(st.eof.Sub(st.firstRead))), append(overlap, ms(best))
+		if best <= 0 {
+			return fmt.Errorf("busy request %d: its body drain [%s, %s] does not overlap any admitted request's handler; "+
+				"a regression that buffered busy bodies would not show in this case's peak", i, st.firstRead.Format(time.StampMilli), st.eof.Format(time.StampMilli))
+		}
+	}
+	env.Note("live_busy_drains_checked", len(busy))
+	env.Note("live_admitted_handler_ms", adm)
+	env.Note("live_busy_drain_ms", drain)
+	env.Note("live_busy_drain_overlap_ms", overlap)
+	return nil
+}
+
+// bmevLiveSlotWait reads the live upload slot wait the service is configured with (an unexported
+// field, so by reflection) for the record; false when the tree has none.
+func bmevLiveSlotWait(svc *workersvc.Service) (time.Duration, bool) {
+	f := reflect.ValueOf(svc).Elem().FieldByName("livePublishSlotWait")
+	if !f.IsValid() || f.Kind() != reflect.Int64 {
+		return 0, false
+	}
+	return time.Duration(f.Int()), true
+}
+
+// bmevPublishStamps wraps the real router (hmix-live4p only) and stamps, per live publish request,
+// when the handler was entered, when it first read the body, when the body hit EOF and when the
+// handler returned. An admitted request reads its body at once; a busy one reads it only after its
+// slot wait expired, to drain it, so [firstRead, eof] of a busy request is its drain. The wrapper
+// reads and writes nothing else of the request.
+type bmevPublishStamps struct {
+	mu sync.Mutex
+	by map[string]*bmevStamp // run id -> stamps
+}
+
+type bmevStamp struct{ enter, firstRead, eof, ret time.Time }
+
+func (s *bmevPublishStamps) get(run string) *bmevStamp {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st := s.by[run]; st != nil {
+		c := *st
+		return &c
+	}
+	return nil
+}
+
+func (s *bmevPublishStamps) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		if len(parts) != 5 || parts[0] != "api" || parts[1] != "worker" || parts[2] != "runs" || parts[4] != "publish" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		st := &bmevStamp{enter: time.Now()}
+		s.mu.Lock()
+		s.by[parts[3]] = st
+		s.mu.Unlock()
+		r.Body = &bmevStampBody{ReadCloser: r.Body, s: s, st: st}
+		defer func() {
+			s.mu.Lock()
+			st.ret = time.Now()
+			s.mu.Unlock()
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+type bmevStampBody struct {
+	io.ReadCloser
+	s  *bmevPublishStamps
+	st *bmevStamp
+}
+
+func (b *bmevStampBody) Read(p []byte) (int, error) {
+	before := time.Now()
+	n, err := b.ReadCloser.Read(p)
+	now := time.Now()
+	b.s.mu.Lock()
+	if b.st.firstRead.IsZero() {
+		b.st.firstRead = before
+	}
+	if err != nil && b.st.eof.IsZero() {
+		b.st.eof = now
+	}
+	b.s.mu.Unlock()
+	return n, err
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -782,6 +958,10 @@ func (d *bmevTerminalDouble) TerminalPreservationGate(context.Context, store.Wor
 }
 
 func (d *bmevTerminalDouble) PublishTerminal(ctx context.Context, _ store.Worker, runID uuid.UUID, req workersvc.TerminalPublishRequest) (workersvc.TerminalPublishResult, error) {
+	// The handler has decoded the whole body by the time it calls the service: this is the end of the
+	// decode. The phase marker makes the record report the peak up to here (the "decode peak") apart
+	// from the whole request's, which the broker's work after this point can raise above it.
+	d.env.PhaseMark(bmevDecodedPhase)
 	sum := sha256.Sum256(req.Pack)
 	d.mu.Lock()
 	d.got = len(req.Pack)

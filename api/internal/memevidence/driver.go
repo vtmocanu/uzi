@@ -16,7 +16,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,10 +48,8 @@ type Driver struct {
 	// plus the harness overlay), and SourceNote says what. Both go into every record.
 	SourceDirty bool
 	SourceNote  string
-	// Bin is the static test binary copied into every container. Bins, when set, lists several
-	// (the broker, the handler and the service packages each build their own): every case runs in the
-	// binary that listed it. Bin is added to Bins.
-	Bin  string
+	// Bins lists the static test binaries copied into the containers (the broker, the handler and
+	// the service packages each build their own): every case runs in the binary that listed it.
 	Bins []string
 	// Image is the container image reference.
 	Image string
@@ -135,9 +132,6 @@ func NewDriver(d Driver) (*Driver, error) {
 	// The per-case scratch directory is bind-mounted into the container, which needs an absolute path.
 	if d.Dir, err = filepath.Abs(d.Dir); err != nil {
 		return nil, err
-	}
-	if d.Bin != "" && !slices.Contains(d.Bins, d.Bin) {
-		d.Bins = append([]string{d.Bin}, d.Bins...)
 	}
 	if d.MemoryLimit == "" {
 		d.MemoryLimit = DefaultMemoryLimit
@@ -336,12 +330,30 @@ func Summary(r *Record) string {
 	mib := func(v int64) string { return strconv.FormatFloat(float64(v)/(1<<20), 'f', 1, 64) }
 	ev := r.Kernel.Events
 	at := r.PeakAll.Current.Snapshot
+	// What a case measured besides the whole-case peaks: the installed pack's delta depth (the host
+	// replica's is in the fixture) and the peaks up to each phase marker.
+	var extra strings.Builder
+	if d := r.InstalledDepth; d != nil {
+		fmt.Fprintf(&extra, " | installed_depth=%q", d.Status)
+		if d.Status == InstalledMeasured {
+			fmt.Fprintf(&extra, " max=%d", d.Max)
+		}
+		if r.Fixture != nil {
+			fmt.Fprintf(&extra, " (host replica %d)", r.Fixture.HostReplicaDeltaDepth)
+		}
+		if d.Err != "" {
+			fmt.Fprintf(&extra, " err=%s", d.Err)
+		}
+	}
+	for _, p := range r.Phases {
+		fmt.Fprintf(&extra, " | phase %s: gateΔ=%sMiB heapΔ=%sMiB", p.Name, mib(p.GateDelta), mib(p.HeapDeltaObjects))
+	}
 	return fmt.Sprintf("outcome=%s valid=%v wall=%.1fs total=%.1fs limit=%s gomemlimit=%d | memory.peak=%sMiB anon@peak=%sMiB file@peak=%sMiB "+
-		"events[high=%d max=%d oom=%d oom_kill=%d] pgscan=%d pgsteal=%d gateΔ=%sMiB | heap allocΔ=%sMiB live-peak=%sMiB | scratch_peak=%sMiB (%s) %s",
+		"events[high=%d max=%d oom=%d oom_kill=%d] pgscan=%d pgsteal=%d gateΔ=%sMiB | heap allocΔ=%sMiB live-peak=%sMiB | scratch_peak=%sMiB (%s) %s%s",
 		r.Outcome, r.Valid, r.WallMS/1000, r.DriverTotalMS/1000, r.Config.MemoryLimit, r.Config.GOMEMLIMITBytes,
 		mib(int64(r.Kernel.MemoryPeak)), mib(int64(at.Anon)), mib(int64(at.File)),
 		ev["high"], ev["max"], ev["oom"], ev["oom_kill"], r.Kernel.Pgscan, r.Kernel.Pgsteal, mib(r.DeltaAll.Gate),
-		mib(r.HeapDeltaAll), mib(int64(r.Heap.PeakLiveAll)), mib(r.Scratch.PeakBytes), r.Scratch.Method, r.InvalidReason)
+		mib(r.HeapDeltaAll), mib(int64(r.Heap.PeakLiveAll)), mib(r.Scratch.PeakBytes), r.Scratch.Method, r.InvalidReason, extra.String())
 }
 
 func (d *Driver) failRecord(spec CaseSpec, outcome, reason string) *Record {
@@ -442,7 +454,7 @@ func (d *Driver) attachFixtures(spec CaseSpec, rec *Record) {
 		s := &FixtureSummary{
 			ID: m.ID, Params: m.Params, ObjectCount: m.ObjectCount, LargestObjectBytes: m.LargestObjectBytes,
 			TipBytes: m.TipBytes, HostReplicaDeltaDepth: m.HostReplica.MaxDeltaDepth, HostReplicaPackBytes: m.HostReplica.PackBytes,
-			RefCount: m.RefCount,
+			InstalledDeltaDepth: rec.InstalledDepth, RefCount: m.RefCount,
 		}
 		if p, ok := m.Packs[first.Pack]; ok {
 			s.WorkerPack, s.WorkerPackBytes, s.WorkerPackObjects, s.WorkerPackLargestObjectBytes = first.Pack, p.Bytes, p.Objects, p.LargestObjectBytes
@@ -741,8 +753,9 @@ func (d *Driver) ensureImage(ctx context.Context) error {
 	return nil
 }
 
-// buildFallback imports an empty filesystem as the bme-static image. The container then runs as
-// root, which can create /tmp for the observer.
+// buildFallback imports an empty filesystem as the bme-static image. Every container runs as the
+// host user (Driver.containerUser) with its scratch bind-mounted at scratchMountPath and handed to
+// the child as TMPDIR, so the image needs nothing of its own: no user, no /tmp, no shell.
 func (d *Driver) buildFallback(ctx context.Context) error {
 	cmd := exec.CommandContext(ctx, "docker", "import", "-", FallbackImage)
 	// An empty tar archive is two zero blocks.

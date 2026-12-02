@@ -87,7 +87,8 @@ func bmevSvcCases(t *testing.T) []memevidence.Case {
 		}
 		cs = append(cs, memevidence.Case{
 			Spec: memevidence.CaseSpec{
-				ID: c.id, Group: "svc", Path: path, Requests: len(c.kinds), RequireAllActive: true, Postgres: true, Smoke: true,
+				// The svc cases are the P_svc term of the owner gate: matrix cases, not smoke.
+				ID: c.id, Group: "svc", Path: path, Requests: len(c.kinds), RequireAllActive: true, Postgres: true,
 				Fixtures: []memevidence.FixtureUse{{Fixture: bmevSvcFixture, Pack: memevidence.PackNearCap}},
 				Note:     c.note + "; the loaded near-cap bodies are in the figures (see packs[].cap_bytes and notes.bodies_cap_bytes)",
 			},

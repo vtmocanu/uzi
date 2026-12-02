@@ -38,8 +38,10 @@ import (
 //   - closePrepared calls Close on a prepared pack when the type has one (the candidate's
 //     prepared packs own an open scratch request; the base's do not);
 //   - hookFetched sets Options.OnFetched by reflection when the field exists, to get one extra
-//     "fetched" marker. The phase markers the numbers rest on are the harness's own call
-//     boundaries, which both trees share.
+//     "fetched" marker and, for a delta-chain fixture (series D), the scan of the pack the broker
+//     installed (the candidate keeps it on disk under the request's scratch; the base keeps the
+//     fetched objects in memory and records n/a). The phase markers the numbers rest on are the
+//     harness's own call boundaries, which both trees share.
 //
 // Every case works on its own unique refs (checkpoint key, held run id, terminal run id), so
 // repeated runs and the two trees never collide on the shared fixture repositories.
@@ -84,8 +86,11 @@ func evidenceCases() []memevidence.Case {
 			single(fmt.Sprintf("live-L%d%s", mib, kind), "L", pathLive, fmt.Sprintf("L%d%s", mib, kind), memevidence.PackSmall, false)
 		}
 	}
-	// Series D: delta chains of depth 1, 10 and 50 at 8 and 32 MiB. The depth the fetch received
-	// is measured by a host-side replica of the fetch and recorded in the fixture.
+	// Series D: delta chains of depth 1, 10 and 50 at 8 and 32 MiB. The depth the fetch received is
+	// measured twice: by a host-side replica of the fetch (recorded in the fixture as
+	// host_replica_delta_depth) and, on the candidate, from the pack the broker installed (the
+	// record's installed_delta_depth, taken in the OnFetched hook). The case fails unless the
+	// installed pack's longest chain is the depth the fixture was designed for.
 	for _, mib := range []int{8, 32} {
 		for _, depth := range []int{1, 10, 50} {
 			single(fmt.Sprintf("live-D%dx%d", depth, mib), "D", pathLive, fmt.Sprintf("D%dx%d", depth, mib), memevidence.PackSmall, false)
@@ -194,7 +199,20 @@ func runSingle(env *memevidence.Env, path, fixture, pack string) error {
 	if err != nil {
 		return err
 	}
-	return doRequest(env, path, path, m, body, info.Tip)
+	if err := doRequest(env, path, path, m, body, info.Tip); err != nil {
+		return err
+	}
+	if want, ok := designedDepth(m); ok {
+		return env.CheckInstalledDepth(want)
+	}
+	return nil
+}
+
+// designedDepth is the delta-chain depth a series D fixture was built for (its manifest's depth
+// parameter), and false for every other fixture.
+func designedDepth(m *memevidence.Manifest) (int, bool) {
+	v, ok := m.Params["depth"].(float64) // a number read back from the manifest's JSON
+	return int(v), ok
 }
 
 // runMix loads one body per request, then starts every request together (or staggered), each in
@@ -267,7 +285,7 @@ func doLive(env *memevidence.Env, tag string, m *memevidence.Manifest, body []by
 		CloneURL: env.CloneURL(m), WorkBranch: "agent/" + u, CheckpointKey: u,
 		DefaultBranch: m.DefaultBranch, DeclaredTip: tip, Pack: body,
 	}
-	hookFetched(env, tag, &o)
+	hookFetched(env, tag, m, &o)
 	var res pushbroker.Result
 	err := env.Call(tag+".publish", func() error {
 		var e error
@@ -289,7 +307,7 @@ func doHeld(env *memevidence.Env, tag string, m *memevidence.Manifest, body []by
 		CloneURL: env.CloneURL(m), RunID: uuid.New(), Generation: 1,
 		WorkBranch: "agent/" + u, CheckpointKey: u, DefaultBranch: m.DefaultBranch, Tip: tip, Pack: body,
 	}
-	fetched := hookFetched(env, tag, &o)
+	fetched := hookFetched(env, tag, m, &o)
 	var p *pushbroker.PreparedHeldPack
 	prepStart := time.Now()
 	err := env.Call(tag+".prepare", func() error {
@@ -331,7 +349,7 @@ func doTerminal(env *memevidence.Env, tag string, m *memevidence.Manifest, body 
 		CloneURL: env.CloneURL(m), RunID: uuid.New(),
 		WorkBranch: "agent/" + u, CheckpointKey: u, DefaultBranch: m.DefaultBranch, Tip: tip, Pack: body,
 	}
-	fetched := hookFetched(env, tag, &o)
+	fetched := hookFetched(env, tag, m, &o)
 	var p *pushbroker.PreparedTerminalPack
 	prepStart := time.Now()
 	err := env.Call(tag+".prepare", func() error {
@@ -376,16 +394,27 @@ func closePrepared(p any) {
 }
 
 // hookFetched sets the OnFetched field of an options struct, by reflection, to mark the instant
-// the base fetch finished. The field exists on the candidate only; on the base it does nothing.
-// The returned counter holds the unix-nano instant of the marker (0 when the hook never ran).
-func hookFetched(env *memevidence.Env, tag string, opts any) *atomic.Int64 {
+// the base fetch finished. The field exists on the candidate only; the hook fires once the fetch's
+// pack is installed, so for a delta-chain fixture (series D, see designedDepth) it also scans that
+// pack's delta depth from the request's scratch directory (Env.MeasureInstalledDepth). On the base
+// there is no field and no installed pack (the fetched objects stay in memory), so a delta-chain
+// fixture is recorded as n/a there and nothing else happens. The returned counter holds the
+// unix-nano instant of the marker (0 when the hook never ran).
+func hookFetched(env *memevidence.Env, tag string, m *memevidence.Manifest, opts any) *atomic.Int64 {
 	at := new(atomic.Int64)
+	_, chain := designedDepth(m)
 	f := reflect.ValueOf(opts).Elem().FieldByName("OnFetched")
 	if !f.IsValid() || f.Kind() != reflect.Func || !f.CanSet() {
+		if chain {
+			env.InstalledDepthNotApplicable()
+		}
 		return at
 	}
 	f.Set(reflect.MakeFunc(f.Type(), func([]reflect.Value) []reflect.Value {
 		at.Store(env.Mark(tag + ".fetched").UnixNano())
+		if chain {
+			env.MeasureInstalledDepth()
+		}
 		return nil
 	}))
 	return at
@@ -393,6 +422,8 @@ func hookFetched(env *memevidence.Env, tag string, opts any) *atomic.Int64 {
 
 // noteAfterFetch records how long a preparation ran after its base fetch finished (the apply,
 // the guard and, for a terminal request, the connectivity walk), when the fetched marker exists.
+// For a delta-chain fixture on the candidate the figure includes the installed-pack scan, whose own
+// time is installed_delta_depth.scan_ms in the record.
 func noteAfterFetch(env *memevidence.Env, key string, fetched *atomic.Int64, prepStart time.Time) {
 	if ns := fetched.Load(); ns != 0 {
 		env.Note(key, float64(time.Since(prepStart)-time.Duration(ns-prepStart.UnixNano()))/1e6)

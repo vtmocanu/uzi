@@ -164,6 +164,9 @@ type Env struct {
 	packs     []PackUse
 	notes     map[string]any
 	invalid   string
+	installed *InstalledDepth // MeasureInstalledDepth
+	scanned   map[string]bool // installed packs already scanned
+	phases    []PhaseHeap     // PhaseMark
 
 	peakObjAll, peakTotAll     uint64
 	peakObjCalls, peakTotCalls uint64
@@ -228,6 +231,25 @@ func (e *Env) Mark(name string) time.Time {
 	e.marks = append(e.marks, Mark{Name: name, UnixNano: now.UnixNano()})
 	e.mu.Unlock()
 	e.send(ctlMsg{K: "mark", Name: name, Ts: now.UnixNano()})
+	return now
+}
+
+// PhaseMark is Mark for the end of a phase of a request (the end of a body decode, say). Besides the
+// marker, the observer keeps the cgroup peaks it had folded in when the marker arrived and the
+// child keeps its running Go heap peaks at this instant, and the record reports both as a PhasePeak
+// named name, apart from the whole-request peaks. Call it from the code that ends the phase, not
+// from a goroutine that learns of it later.
+func (e *Env) PhaseMark(name string) time.Time {
+	now := time.Now()
+	// Fold the heap as it is right now into the running peaks first, so the copy below includes it.
+	e.observeHeap(readHeap(), now.UnixNano())
+	e.mu.Lock()
+	e.marks = append(e.marks, Mark{Name: name, UnixNano: now.UnixNano()})
+	e.phases = append(e.phases, PhaseHeap{
+		Name: name, UnixNano: now.UnixNano(), PeakObjects: e.peakObjAll, PeakLive: e.peakLiveAll, PeakTotal: e.peakTotAll,
+	})
+	e.mu.Unlock()
+	e.send(ctlMsg{K: "mark", Name: name, Ts: now.UnixNano(), Phase: true})
 	return now
 }
 
@@ -538,7 +560,7 @@ func runChild(c Case) {
 		spec: c.Spec, origin: strings.TrimRight(os.Getenv(EnvOrigin), "/"), ctl: ctl,
 		http:   &http.Client{Timeout: 10 * time.Minute},
 		active: map[string]*activeCall{}, callSeq: map[string]int{}, manifests: map[string]*Manifest{},
-		notes: map[string]any{}, uniq: "bme" + hex.EncodeToString(raw[:]),
+		notes: map[string]any{}, scanned: map[string]bool{}, uniq: "bme" + hex.EncodeToString(raw[:]),
 	}
 
 	// The child is the OOM killer's first choice, so a case that runs the cgroup out of memory
@@ -645,6 +667,7 @@ func (e *Env) report(runErr error) *ChildReport {
 			Samples: e.heapSamples, PeakObjectsAtUnixNano: e.peakObjAt,
 		},
 		Calls: e.calls, Marks: e.marks, Packs: e.packs, Notes: e.notes,
+		InstalledDepth: e.installed, Phases: e.phases,
 		NumGC: ms.NumGC, TotalAlloc: ms.TotalAlloc, Sys: ms.Sys,
 	}
 	if runErr != nil {
