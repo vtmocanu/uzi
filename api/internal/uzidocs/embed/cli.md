@@ -4142,6 +4142,8 @@ uzi settings slack get
 uzi settings slack set --outcome card-only --progress card-only
 uzi settings slack set --automation off
 uzi settings slack set --outcome ping --progress ping --health ping --automation ping
+uzi settings slack set --quiet 22:00-08:00 --decisions-respect-quiet
+uzi settings slack set --quiet off
 uzi settings slack get --json
 ```
 
@@ -4154,29 +4156,54 @@ or `off`); a class you omit keeps its stored value. `card_only` is accepted as
 a spelling of `card-only`. An invalid value, or `set` with no flag, is a usage
 error (exit 2) printed before any request.
 
-Both verbs print one line per class, then the line `Always posted: decisions,
-holds that need you, scope-capped completions, credential switches, account
-notices`:
+Two more flags set [quiet hours](./slack.md#quiet-hours), the daily window in
+which pings wait for one "While you were away" summary:
+
+- `--quiet HH:MM-HH:MM` sets the window as two 24-hour times (`00:00` to
+  `23:59`, two digits each) in your Slack time zone, for example
+  `--quiet 22:00-08:00`. It may cross midnight and the two times must differ.
+  The en dash that `get` prints (`22:00–08:00`) is accepted as the separator,
+  so its output pastes back. `--quiet off` turns quiet hours off.
+- `--decisions-respect-quiet` also makes plan gates and questions wait for the
+  window to end; `--decisions-respect-quiet=false` turns that off. Without it,
+  decisions post immediately. Account notices never wait.
+
+A malformed `--quiet` value or equal times is a usage error (exit 2) printed
+before any request. Omitting both flags keeps the stored window.
+
+Both verbs print one line per class, the quiet-hours lines and the line
+`Not affected by the ping choices above: ...` (what the class choices leave
+alone and what quiet hours can still hold):
 
 ```text
 Run finished (outcome): card only
 Progress: ping me
 Health: ping me
 Automation: off
-Always posted: decisions, holds that need you, scope-capped completions, credential switches, account notices
+Quiet hours: 22:00–08:00
+Decisions wait during quiet hours: yes
+Time zone: Europe/Bucharest (from Slack)
+Not affected by the ping choices above: decisions, holds that need you, scope-capped completions, credential switches, account notices. Quiet hours can hold all but account notices until the window ends (decisions only with --decisions-respect-quiet).
 ```
 
-`--json` returns the four stored values as `outcome`, `progress`, `health` and
-`automation` (wire values `ping`, `card_only` and `off`); with nothing saved,
-every class is `ping`. The verbs call `GET` and `PUT /api/me/slack/prefs`,
+`Quiet hours` reads `off` when no window is saved. The `Time zone` line reads
+`Time zone: UTC (Slack did not report a time zone)` when Slack reported none; a
+server that predates quiet hours prints no zone line.
+
+`--json` returns the stored values as `outcome`, `progress`, `health` and
+`automation` (wire values `ping`, `card_only` and `off`), plus `quiet_start` and
+`quiet_end` (`"HH:MM"`, or `""` when off), `decisions_respect_quiet` and the
+read-only `tz` and `tz_source` (`slack` or `utc_fallback`); with nothing saved,
+every class is `ping` and quiet hours are off. The verbs call `GET` and `PUT /api/me/slack/prefs`,
 which accept a `uzc_` Bearer token; the `PUT` is a partial update and a
 read-only `uza_` admin token is refused with a 403. `digest_only`, reserved for
 a later digest feature, is refused by the server. A server that predates the
 route answers 404.
 
 `uzi settings get` ends with a one-line summary, for example `Slack pings: run
-finished ping · progress card only · health ping · automation off`. It is
-left out silently when the preferences cannot be read (a server that predates
+finished ping · progress card only · health ping · automation off · quiet
+hours 22:00–08:00` (the quiet-hours part appears only when a window is set). It
+is left out silently when the preferences cannot be read (a server that predates
 the route included), and `--json` does not carry it; use `uzi settings slack
 get --json`.
 
