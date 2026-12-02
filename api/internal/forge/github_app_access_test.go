@@ -13,7 +13,8 @@ func TestGitHubAppBranchProtection(t *testing.T) {
 	// current_user_can_bypass is what the guard reads. It is returned to an
 	// installation token even though bypass_actors is withheld, which is the whole
 	// reason the guard no longer depends on the list.
-	const safe = `{"id":11,"target":"branch","enforcement":"active","rules":[{"type":"update"}],"current_user_can_bypass":"never"}`
+	const safeUpdate = `{"type":"update","parameters":{"update_allows_fetch_and_merge":false}}`
+	const safe = `{"id":11,"target":"branch","enforcement":"active","rules":[` + safeUpdate + `],"current_user_can_bypass":"never"}`
 	unknown := BranchProtection{Protected: true, ProtectionUnverified: true}
 	tests := []struct {
 		name      string
@@ -35,8 +36,13 @@ func TestGitHubAppBranchProtection(t *testing.T) {
 		{"can-bypass-unknown-value", effectiveUpdate, strings.Replace(safe, `"never"`, `"sometimes"`, 1), 200, unknown},
 		// On a fork, update_allows_fetch_and_merge lets the branch take upstream changes through the
 		// merge-upstream endpoint, which an installation token with Contents write can call.
-		{"fork-fetch-and-merge-is-not-proof", effectiveUpdate, strings.Replace(safe, `{"type":"update"}`, `{"type":"update","parameters":{"update_allows_fetch_and_merge":true}}`, 1), 200, unknown},
-		{"fork-fetch-and-merge-false-is-proof", effectiveUpdate, strings.Replace(safe, `{"type":"update"}`, `{"type":"update","parameters":{"update_allows_fetch_and_merge":false}}`, 1), 200, BranchProtection{Protected: true}},
+		{"fork-fetch-and-merge-is-not-proof", effectiveUpdate, strings.Replace(safe, safeUpdate, `{"type":"update","parameters":{"update_allows_fetch_and_merge":true}}`, 1), 200, unknown},
+		// On a fork (the repository handler below says so) only an explicit false is evidence that the
+		// exception is off. TestGitHubAppForkFlagEvidence covers the non-fork side.
+		{"fork-fetch-and-merge-parameters-missing", effectiveUpdate, strings.Replace(safe, safeUpdate, `{"type":"update"}`, 1), 200, unknown},
+		{"fork-fetch-and-merge-parameters-null", effectiveUpdate, strings.Replace(safe, safeUpdate, `{"type":"update","parameters":null}`, 1), 200, unknown},
+		{"fork-fetch-and-merge-flag-missing", effectiveUpdate, strings.Replace(safe, safeUpdate, `{"type":"update","parameters":{}}`, 1), 200, unknown},
+		{"fork-fetch-and-merge-flag-null", effectiveUpdate, strings.Replace(safe, safeUpdate, `{"type":"update","parameters":{"update_allows_fetch_and_merge":null}}`, 1), 200, unknown},
 		{"unreadable-full-ruleset", effectiveUpdate, safe, 403, unknown},
 		{"classic-protection-only", `[]`, "", 200, unknown},
 		{"force-push-only-is-not-update-protection", `[{"type":"non_fast_forward","ruleset_id":11}]`, safe, 200, unknown},
@@ -53,6 +59,9 @@ func TestGitHubAppBranchProtection(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newMockGitHub(t, map[string]http.HandlerFunc{
+				"/repos/acme/widgets": func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = fmt.Fprint(w, `{"id":7,"fork":true}`)
+				},
 				"/repos/acme/widgets/branches/main": func(w http.ResponseWriter, _ *http.Request) {
 					_, _ = fmt.Fprint(w, `{"name":"main","protected":true}`)
 				},
@@ -84,7 +93,7 @@ func TestGitHubAppBranchProtection(t *testing.T) {
 func TestGitHubAppProtectionChecksEveryUpdateRuleset(t *testing.T) {
 	const effective = `[{"type":"update","ruleset_id":11},{"type":"update","ruleset_id":12}]`
 	ruleset := func(id int, bypass string) string {
-		return fmt.Sprintf(`{"id":%d,"target":"branch","enforcement":"active","rules":[{"type":"update"}],"current_user_can_bypass":%q}`, id, bypass)
+		return fmt.Sprintf(`{"id":%d,"target":"branch","enforcement":"active","rules":[{"type":"update","parameters":{"update_allows_fetch_and_merge":false}}],"current_user_can_bypass":%q}`, id, bypass)
 	}
 	unknown := BranchProtection{Protected: true, ProtectionUnverified: true}
 	tests := []struct {
@@ -114,6 +123,75 @@ func TestGitHubAppProtectionChecksEveryUpdateRuleset(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// GitHub leaves update_allows_fetch_and_merge out of a non-fork repository's update rule, as on a live
+// repository: `{"type":"update"}` with `"fork": false`. A missing flag is evidence only when GitHub
+// confirms, for this same repository ID, that it is not a fork.
+func TestGitHubAppForkFlagEvidence(t *testing.T) {
+	unknown := BranchProtection{Protected: true, ProtectionUnverified: true}
+	for _, tc := range []struct {
+		name   string
+		repo   string
+		status int
+		want   BranchProtection
+	}{
+		{"confirmed-non-fork", `{"id":7,"fork":false}`, 200, BranchProtection{Protected: true}},
+		{"fork", `{"id":7,"fork":true}`, 200, unknown},
+		{"fork-missing", `{"id":7}`, 200, unknown},
+		{"fork-null", `{"id":7,"fork":null}`, 200, unknown},
+		{"another-repository", `{"id":8,"fork":false}`, 200, unknown},
+		{"repository-unreadable", `{}`, 403, unknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMockGitHub(t, map[string]http.HandlerFunc{
+				"/repos/acme/widgets": func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(tc.status)
+					_, _ = fmt.Fprint(w, tc.repo)
+				},
+				"/repos/acme/widgets/branches/main": func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = fmt.Fprint(w, `{"name":"main","protected":true}`)
+				},
+				"/repos/acme/widgets/rules/branches/main": func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = fmt.Fprint(w, `[{"type":"update","ruleset_id":11}]`)
+				},
+				"/repos/acme/widgets/rulesets/11": func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = fmt.Fprint(w, `{"id":11,"target":"branch","enforcement":"active","rules":[{"type":"update"}],"current_user_can_bypass":"never"}`)
+				},
+			})
+			g := newGitHubRawDriver(t, m, "test-installation-credential")
+			got, err := g.githubAppBranchProtection(context.Background(), 7, "main", 42)
+			if err != nil || got != tc.want {
+				t.Fatalf("protection = %+v, %v; want %+v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// Rulesets are evaluated in ID order, so the first unverified one, and the diagnostic it logs, is the
+// same on every run: here ruleset 11 is unverified and ruleset 12 is never read.
+func TestGitHubAppProtectionEvaluatesRulesetsInIDOrder(t *testing.T) {
+	const effective = `[{"type":"update","ruleset_id":12},{"type":"update","ruleset_id":11}]`
+	for range 20 {
+		var read []string
+		m := newMockGitHub(t, map[string]http.HandlerFunc{
+			"/repos/acme/widgets/branches/main":       func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, `{"name":"main","protected":true}`) },
+			"/repos/acme/widgets/rules/branches/main": func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, effective) },
+			"/repos/acme/widgets/rulesets/11": func(w http.ResponseWriter, _ *http.Request) {
+				read = append(read, "11")
+				_, _ = fmt.Fprint(w, `{"id":11,"target":"branch","enforcement":"active","rules":[{"type":"update","parameters":{"update_allows_fetch_and_merge":false}}],"current_user_can_bypass":"always"}`)
+			},
+			"/repos/acme/widgets/rulesets/12": func(w http.ResponseWriter, _ *http.Request) {
+				read = append(read, "12")
+				_, _ = fmt.Fprint(w, `{"id":12,"target":"branch","enforcement":"active","rules":[{"type":"update","parameters":{"update_allows_fetch_and_merge":false}}],"current_user_can_bypass":"never"}`)
+			},
+		})
+		g := newGitHubRawDriver(t, m, "test-installation-credential")
+		got, err := g.githubAppBranchProtection(context.Background(), 7, "main", 42)
+		if err != nil || !got.ProtectionUnverified || strings.Join(read, ",") != "11" {
+			t.Fatalf("protection = %+v, %v after reading rulesets %v; want unverified after reading only 11", got, err, read)
+		}
 	}
 }
 

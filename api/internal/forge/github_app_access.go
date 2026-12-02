@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
+	"strings"
 )
 
 // appUnverified records WHY the App protection read came back unverified. Every
@@ -72,7 +75,26 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 		appUnverified("no usable update ruleset", "ids", len(ids), "effective_rules", len(effective))
 		return unknown, nil
 	}
-	for id := range ids {
+	// notFork is read at most once, and only when an update rule leaves out the fork exception flag.
+	// GitHub omits the parameter from a non-fork repository's update rule (verified on a live
+	// repository), so its absence is evidence only together with an explicit "fork": false for this
+	// same repository ID.
+	var forkRead, notFork bool
+	repoIsNotFork := func() bool {
+		if !forkRead {
+			forkRead = true
+			var repo struct {
+				ID   int64 `json:"id"`
+				Fork *bool `json:"fork"`
+			}
+			notFork = g.githubAppAccessJSON(ctx, strings.TrimSuffix(base, "/"), &repo) == nil &&
+				repo.ID == projectID && repo.Fork != nil && !*repo.Fork
+		}
+		return notFork
+	}
+	// Evaluate in a fixed order so the first unverified ruleset, and its diagnostic, is the same on every run.
+	sorted := slices.Sorted(maps.Keys(ids))
+	for _, id := range sorted {
 		var ruleset struct {
 			ID                   int64  `json:"id"`
 			Target               string `json:"target"`
@@ -80,8 +102,8 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 			CurrentUserCanBypass string `json:"current_user_can_bypass"`
 			Rules                []struct {
 				Type       string `json:"type"`
-				Parameters struct {
-					UpdateAllowsFetchAndMerge bool `json:"update_allows_fetch_and_merge"`
+				Parameters *struct {
+					UpdateAllowsFetchAndMerge *bool `json:"update_allows_fetch_and_merge"`
 				} `json:"parameters"`
 			} `json:"rules"`
 		}
@@ -103,9 +125,16 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 			hasUpdate = true
 			// On a fork this flag lets the branch take upstream changes, and an installation token
 			// with Contents write can do that through the merge-upstream endpoint, so "cannot
-			// bypass" no longer means "cannot move the branch".
-			if rule.Parameters.UpdateAllowsFetchAndMerge {
-				appUnverified("update rule allows fetch and merge", "ruleset", id)
+			// bypass" no longer means "cannot move the branch". The exception is off only on an explicit
+			// false, or when the flag is missing or null on a repository GitHub confirms is not a fork.
+			switch {
+			case rule.Parameters != nil && rule.Parameters.UpdateAllowsFetchAndMerge != nil:
+				if *rule.Parameters.UpdateAllowsFetchAndMerge {
+					appUnverified("update rule allows fetch and merge", "ruleset", id)
+					return unknown, nil
+				}
+			case !repoIsNotFork():
+				appUnverified("update rule does not state update_allows_fetch_and_merge and the repository is not confirmed as a non-fork", "ruleset", id)
 				return unknown, nil
 			}
 		}
