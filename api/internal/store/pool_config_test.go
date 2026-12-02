@@ -107,6 +107,19 @@ func TestBuildPoolConfigMinIdleConnsClampWarns(t *testing.T) {
 			t.Errorf("clamp warnings = %d, want 1; log: %s", n, logs.String())
 		}
 	})
+	t.Run("floor equal to max is not clamped", func(t *testing.T) {
+		logs := captureStoreLogs(t)
+		cfg, err := buildPoolConfig(poolTestDSN, WithMinIdleConns(3))
+		if err != nil {
+			t.Fatalf("buildPoolConfig: %v", err)
+		}
+		if cfg.MinIdleConns != 3 || cfg.MaxConns != 3 {
+			t.Errorf("(MinIdleConns, MaxConns) = (%d, %d), want (3, 3)", cfg.MinIdleConns, cfg.MaxConns)
+		}
+		if n := strings.Count(logs.String(), msg); n != 0 {
+			t.Errorf("clamp warnings = %d, want 0; log: %s", n, logs.String())
+		}
+	})
 }
 
 func TestBuildPoolConfigNegativeMinIdleConnsFails(t *testing.T) {
