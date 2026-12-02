@@ -278,29 +278,40 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if err != nil {
 		return View{}, mapNotFound(err)
 	}
+	issueChecked := false
 	var observed publicationObservation
 	if pre.Status == "draft" && pre.Revision == revision {
-		repo, err := getOwnedRepo(ctx, s.q, ownerID, pre.RepoID)
-		if err != nil {
+		var attached bool
+		if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM eval_holdouts WHERE eval_id=$1)`, id).
+			Scan(&attached); err != nil {
 			return View{}, err
 		}
-		if _, err := s.openIssue(ctx, ownerID, repo, pre.IssueIid); err != nil {
-			return View{}, err
-		}
-		var prior storedAdmission
-		if err := json.Unmarshal(pre.AdmissionSummary, &prior); err != nil {
-			return View{}, err
-		}
-		if prior.Publication != nil {
-			observed, err = s.observePublication(ctx, ownerID, repo.ID, prior.RequestedPublication)
+		// Attached drafts are ineligible in M1. The locked check below
+		// remains authoritative, including after concurrent attachment.
+		if !attached {
+			repo, err := getOwnedRepo(ctx, s.q, ownerID, pre.RepoID)
 			if err != nil {
 				return View{}, err
 			}
-			if prior.Publication.ImplicitBase && observed.reason == "" &&
-				(prior.Publication.TargetRef != observed.repository.TargetRef || prior.Publication.Repository != observed.repository.Path) {
-				observed.targetHead, err = s.observeDraftTargetHead(ctx, ownerID, repo.ID, observed)
+			if _, err := s.openIssue(ctx, ownerID, repo, pre.IssueIid); err != nil {
+				return View{}, err
+			}
+			issueChecked = true
+			var prior storedAdmission
+			if err := json.Unmarshal(pre.AdmissionSummary, &prior); err != nil {
+				return View{}, err
+			}
+			if prior.Publication != nil {
+				observed, err = s.observePublication(ctx, ownerID, repo.ID, prior.RequestedPublication)
 				if err != nil {
 					return View{}, err
+				}
+				if prior.Publication.ImplicitBase && observed.reason == "" &&
+					(prior.Publication.TargetRef != observed.repository.TargetRef || prior.Publication.Repository != observed.repository.Path) {
+					observed.targetHead, err = s.observeDraftTargetHead(ctx, ownerID, repo.ID, observed)
+					if err != nil {
+						return View{}, err
+					}
 				}
 			}
 		}
@@ -320,7 +331,7 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if err := q.LockEvalOwner(ctx, ownerID); err != nil {
 		return View{}, err
 	}
-	if pre.Status == "draft" && pre.Revision == revision {
+	if issueChecked {
 		if _, err := q.GetEvalPublicationScope(ctx, store.GetEvalPublicationScopeParams{OwnerUserID: ownerID, RepoID: pre.RepoID}); err != nil {
 			return View{}, mapNotFound(err)
 		}
@@ -331,6 +342,24 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	}
 	if row.Revision != revision {
 		return View{}, ErrRevisionConflict
+	}
+	if row.Status == "draft" {
+		var attached, deleting bool
+		if err := tx.QueryRow(ctx, `SELECT
+			EXISTS(SELECT 1 FROM eval_holdouts WHERE eval_id=$1),
+			EXISTS(SELECT 1 FROM eval_holdout_attempts WHERE eval_id=$1 AND delete_requested)`, id).
+			Scan(&attached, &deleting); err != nil {
+			return View{}, err
+		}
+		if deleting {
+			return View{}, ErrHoldoutTeardown
+		}
+		if attached {
+			return View{}, ErrHoldoutConfirm
+		}
+		if !issueChecked {
+			return View{}, ErrAdmissionChanged
+		}
 	}
 	if err := s.checkGradingConsent(ctx, q, row, confirmGrading, confirmCrossGrading, len(confirmPairwise) > 0 && confirmPairwise[0]); err != nil {
 		return View{}, err

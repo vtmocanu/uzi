@@ -5,7 +5,8 @@ import { state } from "./store";
 import { mockRuns } from "./data";
 
 const evalTrialId = "run-kind-eval-trial";
-const seeded = ["run-kind-judge", "run-kind-cross-check", "run-kind-issue", evalTrialId];
+const evalHoldoutId = "run-kind-eval-holdout";
+const seeded = ["run-kind-judge", "run-kind-cross-check", "run-kind-issue", evalTrialId, evalHoldoutId];
 
 afterEach(() => {
   for (const id of seeded) state.runs.delete(id);
@@ -20,6 +21,8 @@ describe("mock adminListRuns run kinds", () => {
     const { count } = await mockApi.runsInProgressCount();
     state.runs.set(evalTrialId, { ...mockRuns[0], id: evalTrialId, kind: "eval_trial", status: "running", issue_iid: null });
 
+    state.runs.set(evalHoldoutId, { ...mockRuns[0], id: evalHoldoutId, kind: "eval_holdout", status: "running", issue_iid: null });
+
     for (const rows of [
       (await mockApi.adminListRuns()).runs,
       (await mockApi.adminListRuns({ view: "summary" })).runs,
@@ -31,9 +34,11 @@ describe("mock adminListRuns run kinds", () => {
       expect(ids).not.toContain("run-kind-judge");
       expect(ids).not.toContain("run-kind-cross-check");
       expect(ids).not.toContain(evalTrialId);
+      expect(ids).not.toContain(evalHoldoutId);
       // The non-terminal judge fixture is excluded too.
       expect(ids).not.toContain("run-judge-meta");
     }
     expect((await mockApi.runsInProgressCount()).count).toBe(count);
+    await expect(mockApi.setRunCredential(evalHoldoutId, { mode: "auto" })).rejects.toMatchObject({ status: 409 });
   });
 });

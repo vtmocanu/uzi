@@ -152,7 +152,7 @@ func (a *autoFx) runOf(kind, status string, worker *uuid.UUID) uuid.UUID {
 		repo()
 		add("pipeline_id", nextOutageIID())
 		add("pipeline_ref", "main")
-	case runkind.Prompt:
+	case runkind.Prompt, runkind.EvalHoldout:
 		repo()
 	case runkind.EvalTrial, runkind.EvalGrade:
 		repo()

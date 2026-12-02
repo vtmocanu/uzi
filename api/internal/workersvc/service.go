@@ -4974,6 +4974,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		return store.Run{}, false, err
 	}
 
+	if owned.Kind == runkind.EvalHoldout {
+		return store.Run{}, false, ErrInvalidState
+	}
 	if owned.Kind == runkind.EvalTrial {
 		return s.setEvalTrialState(ctx, wkr, owned, req)
 	}
@@ -5093,6 +5096,13 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			s.bcast.PublishState(runID, run.Status)
 		}
 		return run, true, nil
+	}
+	if owned.Kind == runkind.EvalHoldout {
+		switch req.State {
+		case "credential_switch", "credential_switch_failed", stateCredentialSwitchHeld,
+			stateCredentialSwitchHoldSettled, stateCredentialSwitchUncertain:
+			return owned, false, ErrInvalidState
+		}
 	}
 	// PRD #1247 M5 (D3/D4/D14): the held-state credential-switch RELEASE report. It is NOT a
 	// generic mutation — a redelivered same-generation release after the release already

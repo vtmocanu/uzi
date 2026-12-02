@@ -87,7 +87,7 @@ func sfScanRuns(n *planNode) (offenders []string, scans int) {
 	return offenders, scans
 }
 
-// TestAnalyticsSupportingFailuresGenericPlanLiveDB seeds supporting runs of the five kinds for
+// TestAnalyticsSupportingFailuresGenericPlanLiveDB seeds runs of every supporting kind for
 // two owners, runs the owner and all-scope statements as forced generic plans with window_from
 // NULL and set, and checks the exact rows and that every scan of runs loops at most once.
 //
@@ -96,9 +96,8 @@ func sfScanRuns(n *planNode) (offenders []string, scans int) {
 // their cleanup, and owner A is a fresh user, which is what isolates the owner rows; other tests
 // also seed 2003, which the all-scope baseline below absorbs): owner A has one issue run T
 // (completed, created 03-10 12:00), the first delivery run, so window_from = T's created_at in the
-// "set" variant. Every kind has a failure created before T
-// (judge j1, cross_check c1, eval_trial e1, eval_grade g1): counted when window_from is NULL, absent
-// from the counts when it is set, and still the kind's latest failure. The all-scope statement reads
+// "set" variant. Failures created before T count only when window_from is NULL, but still
+// qualify as the lifetime latest failure for their kind. The all-scope statement reads
 // every user's runs, so its counts are asserted as the rows read before seeding plus the fixture's
 // counts; owner B adds judge and chat failures that are the all-scope latest of those kinds.
 func TestAnalyticsSupportingFailuresGenericPlanLiveDB(t *testing.T) {
@@ -162,7 +161,7 @@ func TestAnalyticsSupportingFailuresGenericPlanLiveDB(t *testing.T) {
 	// A delivery failure the supporting statements must ignore (kind filter).
 	f.run(spendRun{Owner: a.User, Repo: repoA, Kind: runkind.Issue, Status: "failed", FailOrigin: "agent_failure", At: day(11, 9), Finished: late(500)})
 
-	// terminal inserts a repo-backed report-only run (cross_check, eval_trial, eval_grade) through SQL.
+	// terminal inserts a repo-backed report-only run for cross_check or an eval kind.
 	terminal := func(kind, status, origin string, created, finished time.Time) uuid.UUID {
 		t.Helper()
 		id := uuid.New()
@@ -204,9 +203,11 @@ func TestAnalyticsSupportingFailuresGenericPlanLiveDB(t *testing.T) {
 	terminal(runkind.EvalTrial, "completed", "", day(17, 9), day(17, 9).Add(h))
 	g1 := terminal(runkind.EvalGrade, "failed", "agent_failure", day(4, 9), late(8))
 	terminal(runkind.EvalGrade, "cancelled", "", day(18, 9), day(18, 9).Add(h))
+	h1 := terminal(runkind.EvalHoldout, "failed", "agent_failure", day(5, 9), late(9))
+	terminal(runkind.EvalHoldout, "completed", "", day(19, 9), day(19, 9).Add(h))
 
-	// Expected rows, in the order of kinds (judge, cross_check, chat, eval_trial, eval_grade). The
-	// counts are per window variant: [window_from NULL, window_from = first delivery run].
+	// Expected rows follow runkind.Supporting order.
+	// Counts are per window variant: [window_from NULL, window_from = first delivery run].
 	fail := func(run, user uuid.UUID, finished time.Time) sfRow {
 		return sfRow{Found: true, FailedAt: spendTS(finished), RunID: run, Origin: "agent_failure", FailedUserID: user}
 	}
@@ -223,6 +224,7 @@ func TestAnalyticsSupportingFailuresGenericPlanLiveDB(t *testing.T) {
 			row(runkind.Chat, 1, 0, none),
 			row(runkind.EvalTrial, pick(2, 1), pick(1, 0), fail(e1, a.User, late(7))),
 			row(runkind.EvalGrade, pick(2, 1), pick(1, 0), fail(g1, a.User, late(8))),
+			row(runkind.EvalHoldout, pick(2, 1), pick(1, 0), fail(h1, a.User, late(9))),
 		}
 	}
 	// Owner B adds two judge runs (one failure counted, one excluded by origin) and one chat failure.
