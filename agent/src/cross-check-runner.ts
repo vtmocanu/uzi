@@ -258,6 +258,7 @@ export class CrossCheckRunner {
     let checkout: string | undefined;
     let home: string | undefined;
     let steering: ChatSteering | undefined;
+    let steeringDrain: Promise<void> | undefined;
     let batcher: MessageBatcher | undefined;
     let batcherClosed = false;
     let rearmFn: (() => void) | undefined;
@@ -311,6 +312,21 @@ export class CrossCheckRunner {
       await batcher.close().catch((err) => {
         claimLog.warn("cross-check message batcher close failed", { run_id: runId, error: errMessage(err) });
       });
+    };
+    const drainProviderSteering = async (active: ChatSteering): Promise<boolean> => {
+      const drained = steeringDrain ??= active.stop();
+      let onAbort!: () => void;
+      const interrupted = new Promise<void>((resolve) => { onAbort = resolve; });
+      cancel.signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        if (cancel.signal.aborted) onAbort();
+        // The resumed check timer bounds the join. Cleanup still joins the same poll.
+        await Promise.race([drained, interrupted]);
+        if (timedOut) cancel.signal.throwIfAborted();
+        return !cancel.signal.aborted && !active.claimLost();
+      } finally {
+        cancel.signal.removeEventListener("abort", onAbort);
+      }
     };
     const fence = (): number => batcher?.currentSeq() ?? claim.last_seq ?? 0;
     // A would-be success whose usage frames did not reach the run (or whose channel gave up) is a failed check.
@@ -542,6 +558,9 @@ export class CrossCheckRunner {
       if (remaining > 0) armTimer(remaining);
       else { timedOut = true; cancel.abort(new Error("cross-check timed out")); }
       cancel.signal.throwIfAborted();
+      // Only a provider check waits for its last guarded producer before the final verdict fence.
+      // An in-flight poll can still log a refusal or deliver cancellation while it drains.
+      if (providerBound && !await drainProviderSteering(steering)) return;
       // PRD #4322 D36: every record, frame and checkpoint the claim's final sinks refused fails the check, before the verdict is
       // read: a refused frame's row (CheckActivityRecorder.settle records its path as read) never reaches a verdict built from
       // recordedReads. Ahead of usageUndelivered, which does not see a frame that was refused and so never numbered.
@@ -681,7 +700,7 @@ export class CrossCheckRunner {
       if (rearmFn && this.opts.rearm?.get(runId) === rearmFn) this.opts.rearm.delete(runId);
       cancel.abort();
       signal?.removeEventListener("abort", abort);
-      await steering?.stop().catch((err) => {
+      await (steeringDrain ?? steering?.stop())?.catch((err) => {
         readersClean = false;
         claimLog.warn("cross-check steering cleanup failed", { error: errMessage(err) });
       });

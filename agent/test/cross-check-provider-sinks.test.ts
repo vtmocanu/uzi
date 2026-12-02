@@ -113,9 +113,11 @@ interface Wire {
 interface Hooks {
   getInputs?: () => Promise<unknown>;
   /** `nth` is the 1-based number of this report. */
-  reportState?: (nth: number) => Promise<void>;
+  reportState?: (nth: number, body: unknown) => Promise<void>;
   /** `nth` is the 1-based number of this call. */
-  postMessages?: (nth: number) => Promise<void>;
+  postMessages?: (nth: number, messages: OutgoingMessage[]) => Promise<void>;
+  ackInputs?: () => Promise<unknown>;
+  applyInputs?: () => Promise<unknown>;
 }
 async function wire(hooks: Hooks = {}): Promise<Wire> {
   const root = await fs.mkdtemp(path.join(scratch, "cross-check-sinks-"));
@@ -124,9 +126,11 @@ async function wire(hooks: Hooks = {}): Promise<Wire> {
   const states: any[] = [];
   let postCalls = 0;
   const client = {
-    reportState: async (_id: string, body: unknown) => { states.push(body); await hooks.reportState?.(states.length); return { applied: true }; },
+    reportState: async (_id: string, body: unknown) => { states.push(body); await hooks.reportState?.(states.length, body); return { applied: true }; },
     getInputs: hooks.getInputs ?? (async () => ({ inputs: [] })),
-    postMessages: async (_id: string, messages: OutgoingMessage[]) => { await hooks.postMessages?.(++postCalls); posted.push(...messages); },
+    ...(hooks.ackInputs ? { ackInputs: hooks.ackInputs } : {}),
+    ...(hooks.applyInputs ? { applyInputs: hooks.applyInputs } : {}),
+    postMessages: async (_id: string, messages: OutgoingMessage[]) => { await hooks.postMessages?.(++postCalls, messages); posted.push(...messages); },
     reportCrossCheckVerdict: async (_id: string, _gen: number, v: unknown) => { verdicts.push(v); },
     reportCodeCrossCheckVerdict: async (_id: string, _gen: number, v: unknown) => { verdicts.push(v); },
     getCodeSnapshotCleanup: async () => { throw new Error("unused"); },
@@ -676,22 +680,57 @@ describe("the claim's logger is a final sink: a record that carries the key is w
   });
 
   for (const [engine, stage] of COMBOS) {
-    // P1: the counter clause of finalize. The end-of-run check has passed and the verdict is clean; a steering poll error that carries
-    // <PAT><suffix> arrives during the state probe that precedes the verdict, so only the counter read inside finalize can fail it.
-    it(`${engine} ${stage}: a steering error <PAT><suffix> that arrives during the verdict's state probe fails a check whose verdict is clean`, async () => {
-      const log = realLogger();
-      let armed = false;
-      let d: Driven | undefined;
-      const out = await captured(async () => {
-        d = await drive({ engine, stage, log, script: async () => cleanText(stage),
-          getInputs: async () => { if (armed) throw new Error("poll failed: " + PAT + SUFFIX); return { inputs: [] }; },
-          hooks: { reportState: async (nth) => { if (nth === 2) { armed = true; await sleep(60); } } } });
+    for (const result of ["refusal", "cancel", "clean"] as const) {
+      it(`${engine} ${stage}: a held steering poll settles before a verdict (${result})`, async () => {
+        let startPoll!: () => void;
+        const polling = new Promise<void>((resolve) => { startPoll = resolve; });
+        let finishPoll!: () => void;
+        const release = new Promise<void>((resolve) => { finishPoll = resolve; });
+        let finishSummary!: () => void;
+        const summarized = new Promise<void>((resolve) => { finishSummary = resolve; });
+        const input = { id: 17, kind: "cancel" };
+        const receipt = async () => ({ active: true, inputs: [input] });
+        const log = realLogger();
+        let d: Driven | undefined;
+        const out = await captured(async () => {
+          const run = drive({
+            engine, stage, log, script: async () => { await polling; return cleanText(stage); },
+            getInputs: async () => {
+              startPoll();
+              await release;
+              if (result === "refusal") throw new Error("poll failed: " + PAT + SUFFIX);
+              return result === "cancel" ? { inputs: [input], receipts: true } : { inputs: [] };
+            },
+            hooks: {
+              ackInputs: receipt,
+              applyInputs: receipt,
+              postMessages: async (_nth, messages) => {
+                if (messages.some((message) => message.payload["event"] === "check_activity_summary")) finishSummary();
+              },
+            },
+          });
+          try {
+            await summarized;
+            // Let the runner continue after its summary flush, with the input request still held.
+            await new Promise<void>((resolve) => { setImmediate(resolve); });
+          } finally {
+            finishPoll();
+            d = await run;
+          }
+        });
+        if (result === "refusal") {
+          assert.equal(out.includes(RECON_KEY), false);
+          assert.ok(out.includes(LOG_WITHHELD));
+          assertFailedOnly(d!, stage);
+        } else if (result === "cancel") {
+          assert.deepEqual(d!.verdicts, [], "a cancellation delivered during the drain wins without a verdict");
+          assert.equal(d!.states.some((state) => state.status === "completed"), false);
+        } else {
+          assert.equal(d!.verdicts.length, 1);
+          assert.equal(d!.states.some((state) => state.status === "completed"), true);
+        }
       });
-      assert.equal(out.includes(RECON_KEY), false, "the written output carries no key");
-      assert.ok(out.includes(LOG_WITHHELD), "the steering record was withheld");
-      assert.equal(d!.states.filter((s) => s.status === "running").length, 2, "the probe was made: the record was withheld after the end-of-run check");
-      assertFailedOnly(d!, stage);
-    });
+    }
 
     // P3: the batcher writes through the claim's logger.
     it(`${engine} ${stage}: the batcher's own log line is the claim logger's: a failed post whose error text is <PAT><suffix> is withheld and counted`, async () => {
@@ -811,6 +850,44 @@ describe("the claim's logger is a final sink: a record that carries the key is w
       });
     }
   });
+
+  it("a held steering poll cannot outlive the verdict deadline", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let startPoll!: () => void;
+    const polling = new Promise<void>((resolve) => { startPoll = resolve; });
+    let releasePoll!: () => void;
+    const release = new Promise<void>((resolve) => { releasePoll = resolve; });
+    let flushed!: () => void;
+    const summary = new Promise<void>((resolve) => { flushed = resolve; });
+    let failedBeforeRelease = false;
+    const run = drive({
+      stage: "plan",
+      script: async () => { await polling; return planText; },
+      getInputs: async () => { startPoll(); await release; return { inputs: [] }; },
+      hooks: {
+        postMessages: async (_nth, messages) => {
+          if (messages.some((message) => message.payload["event"] === "check_activity_summary")) flushed();
+        },
+        reportState: async (_nth, body) => {
+          if ((body as { status?: string }).status === "failed") failedBeforeRelease = true;
+        },
+      },
+    });
+    let result: Driven;
+    try {
+      await summary;
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+      t.mock.timers.tick(5001);
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+      assert.equal(failedBeforeRelease, true, "the failed check is reported without waiting for the held poll");
+    } finally {
+      releasePoll();
+      result = await run;
+    }
+    assert.deepEqual(result.verdicts, [failedBody("plan", "model_timeout")]);
+    assert.equal(result.states.some((state) => state.status === "completed"), false);
+  });
+
 });
 
 describe("the sinks refuse on their own, with the production redaction taken out (the redactorsForTest seam)", () => {
