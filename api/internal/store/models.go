@@ -2448,6 +2448,14 @@ type SemanticSourceSnapshot struct {
 	Completeness string    `json:"completeness"`
 }
 
+type ServerSideRejectFanout struct {
+	RunID              uuid.UUID          `json:"run_id"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	BroadcastClaimedAt pgtype.Timestamptz `json:"broadcast_claimed_at"`
+	Attempts           int32              `json:"attempts"`
+	NextAttemptAt      pgtype.Timestamptz `json:"next_attempt_at"`
+}
+
 type Skill struct {
 	ID          uuid.UUID          `json:"id"`
 	Name        string             `json:"name"`
