@@ -960,3 +960,20 @@ func TestBudgetAdmissibleHoldsOnAClockThatAdvancesEveryRead(t *testing.T) {
 		t.Fatal("an empty bucket must not be admissible on an advancing clock")
 	}
 }
+
+// chat.postMessage is registered hold-only: Admit and the non-consuming Admissible both treat it as
+// unbudgeted, at every priority, and agree with each other (the App Home's pre-read gate and the
+// consuming call must never disagree on a method).
+func TestBudgetHoldOnlyPostMessageIsUnbudgetedInAdmitAndAdmissible(t *testing.T) {
+	b, _ := newTestBudget()
+	for _, prio := range []Priority{PriorityTelemetry, PriorityStatus} {
+		for i := 0; i < 3; i++ {
+			if !b.Admissible(MethodChatPostMessage, prio) {
+				t.Fatalf("Admissible(chat.postMessage, %v) refused a hold-only method", prio)
+			}
+			if !b.Admit(MethodChatPostMessage, prio) {
+				t.Fatalf("Admit(chat.postMessage, %v) refused a hold-only method", prio)
+			}
+		}
+	}
+}
