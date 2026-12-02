@@ -1512,7 +1512,9 @@ connections would then be about 1.2 GiB (JIT off) or 1.5 GiB (JIT on). Add:
   allowance;
 - other PostgreSQL and container overhead.
 
-The estimate assumes every pool connection has been opened and used. Expiry: any idle
+The estimate assumes every pool connection has been opened and used. With pgx's default pool
+settings (none of the `pool_*` timing or `pool_min_conns` parameters set in `DATABASE_URL`, which
+can change the ages, the check cadence, and the floor expiry respects): any idle
 connection, warm ones included, becomes eligible to close after about 30 minutes idle or about
 an hour of lifetime. An idle one is closed at a periodic health check (about once a minute)
 rather than at an exact deadline; a busy one past its lifetime is closed when it is next released. Replenishment, separately: the pool reopens connections toward

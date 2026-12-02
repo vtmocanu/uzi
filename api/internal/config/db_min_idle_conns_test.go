@@ -84,17 +84,29 @@ func TestLoadDBMinIdleConnsUnparseableDSNDoesNotLeak(t *testing.T) {
 	setLoadEnv(t, dsn)
 	t.Setenv("DB_MIN_IDLE_CONNS", "")
 	logs := captureLogs(t, slog.LevelDebug)
+	if _, err := Load(); err != nil {
+		t.Fatalf("Load(): %v", err)
+	}
+	// Preservation check: only the no-leak property, judged on its own.
+	for _, leak := range []string{"zzdsnmarker4418", "notaport", "postgres://"} {
+		if strings.Contains(logs.String(), leak) {
+			t.Errorf("log output leaks %q: %s", leak, logs.String())
+		}
+	}
+}
+
+// TestLoadDBMinIdleConnsUnparseableDSNFallsToDefault pins the new fallback separately: a DSN
+// pgconn cannot parse yields the default floor.
+func TestLoadDBMinIdleConnsUnparseableDSNFallsToDefault(t *testing.T) {
+	setLoadEnv(t, "postgres://uzi:zzdsnmarker4418@db:notaport/uzi")
+	t.Setenv("DB_MIN_IDLE_CONNS", "")
+	captureLogs(t, slog.LevelDebug)
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load(): %v", err)
 	}
 	if cfg.DBMinIdleConns != 2 || cfg.DBMinIdleConnsSource != "default" {
 		t.Errorf("DBMinIdleConns = (%d, %q), want (2, \"default\")", cfg.DBMinIdleConns, cfg.DBMinIdleConnsSource)
-	}
-	for _, leak := range []string{"zzdsnmarker4418", "notaport", "postgres://"} {
-		if strings.Contains(logs.String(), leak) {
-			t.Errorf("log output leaks %q: %s", leak, logs.String())
-		}
 	}
 }
 

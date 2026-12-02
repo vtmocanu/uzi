@@ -59,6 +59,8 @@ func TestBuildPoolConfigMinIdleConns(t *testing.T) {
 		{"max conns option keeps dsn floor", base + "?pool_max_conns=3&pool_min_idle_conns=5", []PoolOption{WithMaxConns(10)}, 5, ""},
 		// [preservation] a malformed DSN value still fails parsing as "create pool".
 		{"malformed dsn value", base + "?pool_min_idle_conns=abc", nil, 0, "create pool"},
+		// Preservation check: a malformed DSN value still fails even when a valid override is passed.
+		{"malformed dsn value with override", base + "?pool_min_idle_conns=abc", []PoolOption{WithMinIdleConns(2)}, 0, "create pool"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			captureStoreLogs(t)
@@ -133,10 +135,16 @@ func TestBuildPoolConfigNegativeMinIdleConnsFails(t *testing.T) {
 			t.Errorf("error = %q, want it to contain %q", err, want)
 		}
 	}
+	// OpenPool must fail on the parse-time check, not on a dial attempt.
 	pool, err := OpenPool(context.Background(), dsn, WithMinIdleConns(2))
 	if err == nil {
 		pool.Close()
 		t.Fatal("OpenPool accepted pool_min_idle_conns=-1")
+	}
+	for _, want := range []string{"create pool", "pool_min_idle_conns must be 0 or greater"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("OpenPool error = %q, want it to contain %q", err, want)
+		}
 	}
 }
 
