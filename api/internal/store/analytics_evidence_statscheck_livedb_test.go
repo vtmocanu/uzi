@@ -234,6 +234,11 @@ func (h *evHarness) pinTable(p *evPin, table string) error {
 
 // pinStats is evPinStats: analyze every covered table to a full sample and prove it.
 func (h *evHarness) pinStats(phase string) error {
+	// Nothing but this process may have written since the previous check: a writer between the
+	// landable step and this pin would change the rows the full-sample ANALYZE reads.
+	if err := h.assertQuiescent("at the start of the " + phase + " pin"); err != nil {
+		return err
+	}
 	p, err := h.pinConnection()
 	if err != nil {
 		return err
@@ -326,6 +331,7 @@ const evTableRecordSQL = `SELECT jsonb_build_object(
  'reltuples', c.reltuples::text,
  'relpages', c.relpages::text,
  'relallvisible', c.relallvisible::text,
+ 'reloptions', coalesce(c.reloptions::text, 'none'),
  'blocks', (pg_relation_size(c.oid) / current_setting('block_size')::bigint)::text,
  'rows', (SELECT count(*) FROM @TBL@)::text,
  'target_overrides', coalesce((SELECT string_agg(a.attname::text || '=' || a.attstattarget::text, ',' ORDER BY a.attnum) FROM pg_attribute a
@@ -336,10 +342,10 @@ const evTableRecordSQL = `SELECT jsonb_build_object(
  'pg_stats_full_md5', (SELECT coalesce(md5(string_agg(s::text, E'\n' ORDER BY s.attname, s.inherited)), 'none')
      FROM pg_stats s WHERE s.schemaname = current_schema() AND s.tablename = @LIT@),
  'pg_stats_ext_rows', (SELECT count(*) FROM pg_stats_ext e WHERE e.schemaname = current_schema() AND e.tablename = @LIT@)::text,
- 'pg_stats_ext_md5', (SELECT coalesce(md5(string_agg(e::text, E'\n' ORDER BY e.statistics_name, e.inherited)), 'none')
+ 'pg_stats_ext_md5', (SELECT coalesce(md5(string_agg(e::text, E'\n' ORDER BY e.statistics_schemaname, e.statistics_name, e.inherited)), 'none')
      FROM pg_stats_ext e WHERE e.schemaname = current_schema() AND e.tablename = @LIT@),
  'pg_stats_ext_exprs_rows', (SELECT count(*) FROM pg_stats_ext_exprs x WHERE x.schemaname = current_schema() AND x.tablename = @LIT@)::text,
- 'pg_stats_ext_exprs_md5', (SELECT coalesce(md5(string_agg(x::text, E'\n' ORDER BY x.statistics_name, x.expr, x.inherited)), 'none')
+ 'pg_stats_ext_exprs_md5', (SELECT coalesce(md5(string_agg(x::text, E'\n' ORDER BY x.statistics_schemaname, x.statistics_name, x.expr, x.inherited)), 'none')
      FROM pg_stats_ext_exprs x WHERE x.schemaname = current_schema() AND x.tablename = @LIT@),
  'layout_md5', (SELECT coalesce(md5(string_agg(x.ctid::text || ':' || @PK@, ',' ORDER BY x.ctid)), 'none') FROM @TBL@ x),
  'constraints_md5', (SELECT coalesce(md5(string_agg(conname::text || ':' || pg_get_constraintdef(oid), E'\n' ORDER BY conname)), 'none') FROM pg_constraint WHERE conrelid = c.oid)
@@ -351,6 +357,7 @@ const evIndexRecordSQL = `SELECT jsonb_build_object(
  'relpages', c.relpages::text,
  'blocks', (pg_relation_size(c.oid) / current_setting('block_size')::bigint)::text,
  'size_bytes', pg_relation_size(c.oid)::text,
+ 'reloptions', coalesce(c.reloptions::text, 'none'),
  'oid_rank', (SELECT count(*) FROM pg_index i2 WHERE i2.indrelid = i.indrelid AND i2.indexrelid <= i.indexrelid)::text,
  'def_md5', md5(pg_get_indexdef(c.oid) || ' valid=' || i.indisvalid::text || ' ready=' || i.indisready::text),
  'target_overrides', coalesce((SELECT string_agg(a.attname::text || '=' || a.attstattarget::text, ',' ORDER BY a.attnum) FROM pg_attribute a
@@ -391,7 +398,7 @@ const evDatabaseRecordSQL = `SELECT jsonb_build_object(
 const evSettingsSQL = `SELECT coalesce(jsonb_object_agg(name, setting)::text, '{}') FROM pg_settings
  WHERE category LIKE 'Query Tuning%' OR name LIKE 'jit%' OR name LIKE 'max\_parallel%'
     OR name IN ('work_mem', 'hash_mem_multiplier', 'max_worker_processes', 'default_statistics_target', 'server_version_num', 'block_size',
-                'extra_float_digits', 'TimeZone', 'DateStyle', 'IntervalStyle', 'lc_messages')`
+                'extra_float_digits', 'TimeZone', 'DateStyle', 'IntervalStyle', 'lc_messages', 'parallel_leader_participation')`
 
 func (h *evHarness) recordJSON(sql string) (map[string]string, error) {
 	var js string
@@ -913,18 +920,20 @@ func (h *evHarness) statsFail(phase, reason string) error {
 	return fmt.Errorf("STATS-CHECK FAIL phase=%s: %s", phase, reason)
 }
 
-// beginPhase announces a phase before anything of it runs. The call site makes it before the
-// phase's body (and before any write the phase's entry follows), and enterPhase passes the gate it
-// opened: an EXPLAIN, timing or request started between the two is a violation (evGate), so
-// moving enterPhase after the body fails the run.
+// beginPhase announces a phase before its body runs. The call site makes it before the phase's
+// body; of the writes, the rel-idx index build and the rel-final index drop come after it, while
+// the landable writes and the DROP INDEX IF EXISTS of rel-base run before the rel-base
+// announcement (no EXPLAIN, timing or request is among them). enterPhase passes the gate the
+// announcement opened: an EXPLAIN, timing or request started between the two is a violation
+// (evGate), so moving enterPhase after the body fails the run.
 func (h *evHarness) beginPhase(phase string) { h.gate.begin(phase) }
 
 // enterPhase is the gate every Reliability phase passes before any EXPLAIN, timing or request of
-// its body runs. Steps in order: 1 pin (sup-base re-records without a pin); 2 the afterPin hook;
-// 3 collect and log the records; 4 dependency and record completeness; 5 equality with the
-// reference (sup-base also with this run's own rel-base records), after which the gate is passed;
-// 6 the plan-only probe (measured runs only). Any failure returns an error after logging
-// STATS-CHECK FAIL, and the gate stays closed.
+// its body runs. Steps in order (the numbering of the header of analytics_evidence_livedb_test.go):
+// 1 pin (sup-base re-records without a pin); 2 the afterPin hook; 3 collect and log the records;
+// 4 dependency and record completeness; 5 equality with the reference (sup-base also with this
+// run's own rel-base records), after which the gate is passed; 6 the plan-only probe (measured runs
+// only). Any failure returns an error after logging STATS-CHECK FAIL, and the gate stays closed.
 func (h *evHarness) enterPhase(phase string) error {
 	if err := h.gate.announced(phase); err != nil {
 		return h.statsFail(phase, err.Error())
@@ -1097,7 +1106,16 @@ type evStatsScenario struct {
 // (UZI_ANALYTICS_PLAN_EVIDENCE=1, the throwaway database marker) and needs PostgreSQL 18, whose
 // pg_restore_attribute_stats and pg_restore_relation_stats inject the drift.
 func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
+	// The self-test must never damage a real evidence run: it reseeds (TRUNCATE users CASCADE),
+	// drops the terminal-end index and runs the Reliability phases on a database of its own. It
+	// never writes the operator's UZI_EVIDENCE_LOG (the harness reads the knob when it is built, so
+	// it is cleared first; the tap below still sees every line), and the guard below refuses the
+	// knobs of a reference or measured run and a retained seed.
+	t.Setenv("UZI_EVIDENCE_LOG", "")
 	h := newEvidenceHarness(t)
+	if err := evSelfTestEnvGuard(os.Getenv); err != nil {
+		t.Fatal(err)
+	}
 	// Autovacuum would analyze or vacuum a covered table between a pin and its records and move
 	// the statistics the check compares: the database must run with it off.
 	var autovacuum string
@@ -1113,13 +1131,12 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 	h.runs = 1
 	h.modes = []string{"custom"}
 	h.simple(`SET statement_timeout = 0`)
-	if os.Getenv("UZI_EVIDENCE_KEEP") != "1" {
-		t.Cleanup(func() {
-			_, _ = h.pool.Exec(context.Background(), "DROP INDEX IF EXISTS "+evTerminalIdxName)
-			_, _ = h.pool.Exec(context.Background(), `TRUNCATE users CASCADE`)
-			_, _ = h.pool.Exec(context.Background(), `TRUNCATE run_usage_fold_state CASCADE`)
-		})
-	}
+	// The guard refused UZI_EVIDENCE_KEEP=1, so the self-test's seed is always cleaned up.
+	t.Cleanup(func() {
+		_, _ = h.pool.Exec(context.Background(), "DROP INDEX IF EXISTS "+evTerminalIdxName)
+		_, _ = h.pool.Exec(context.Background(), `TRUNCATE users CASCADE`)
+		_, _ = h.pool.Exec(context.Background(), `TRUNCATE run_usage_fold_state CASCADE`)
+	})
 	h.seed(false, false)
 	ccSeedApply(t, os.Getenv("UZI_TEST_DATABASE_URL"))
 

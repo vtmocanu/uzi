@@ -79,7 +79,8 @@ import (
 // PLAN-SHAPE-INVENTORY (the required group/workload/stmt/mode keys, taken before UZI_EVIDENCE_ONLY
 // filters) and one PLAN-SHAPE line per EXPLAIN (sql and args md5, full pre-order plan-node tree
 // without timings); INDEX-FINGERPRINT (the effective index definitions) at rel-base and rel-idx; and
-// PLANNER-STATS after each pin (diagnostic only, in its earlier format). Since issue #4921 the
+// PLANNER-STATS after the rel-base and rel-idx pins (diagnostic only, in its earlier format; the
+// rel-final entry logs STATS-RECORD lines but no PLANNER-STATS). Since issue #4921 the
 // phases also prove the planner statistics equal (STATS-RECORD, STATS-COMPLETE, STATS-CHECK); the
 // next section is that proof.
 //
@@ -102,12 +103,15 @@ import (
 //   - Prerequisites, each proven rather than assumed: identical rows (one archive, restored with
 //     RESEED=0), identical physical order (the landable writes are ordered and deterministic: ids
 //     are md5-derived, timestamps are literals, the INSERT...SELECT statements ORDER BY the source
-//     run id, and the three UPDATEs of runs run with index, bitmap and index-only scans off after a
-//     plain EXPLAIN showed one Seq Scan of runs, on a connection with synchronize_seqscans = off and
-//     no parallel workers, with no other writer: no backend with an xid or xmin, no replication slot,
-//     no prepared transaction, before and after), identical effective targets, identical collation
-//     and planner settings, one pinned database image digest. Equality is PROVEN by per-phase
-//     records; any mismatch is an instrument failure, never a measurement.
+//     run id, and the ONE UPDATE of runs (its three changes folded into one statement, so no row
+//     is rewritten twice) runs with index, bitmap and index-only scans off after a plain EXPLAIN
+//     showed one Seq Scan of runs, on a connection with synchronize_seqscans = off and no parallel
+//     workers, with no other writer: no backend with an xid or xmin, no replication slot, no
+//     prepared transaction, asserted before and after the writes, at the start of every statistics
+//     pin and immediately before the rel-idx index build and the rel-final index drop), identical
+//     effective targets, identical collation and planner settings, one pinned database image
+//     digest. Equality is PROVEN by per-phase records; any mismatch is an instrument failure,
+//     never a measurement.
 //   - Instrument failures: a needed target above 10000; a table needing coverage without a
 //     designated column; any other column (index columns included) with a non-default target;
 //     autovacuum or autoanalyze having touched a covered table in a paired or stats-only run.
@@ -119,23 +123,26 @@ import (
 //     E estimated total rows, requiring N = M = current blocks, S = L = count(*) and E = count(*)
 //     (a missing or unparseable line fails); assert pg_class.reltuples = count(*).
 //   - Phase entry (enterPhase) runs these steps before any EXPLAIN, timing or request of the phase:
-//     1 pin (sup-base re-records without a new pin); 2 collect STATS-RECORD lines; 3 dependency and
-//     record completeness without an EXPLAIN (evSQLDeps over every statement the phase runs, views
-//     expanded from pg_depend and pg_rewrite with the functions they call, every base table on the
-//     covered list, every covered table and every index of a separate pg_index query recorded; logs
-//     STATS-COMPLETE); 4 equality against the reference records (sup-base is also compared with this
-//     run's own rel-base records); 5 a plain-EXPLAIN probe of every statement of the phase body in
-//     both plan-cache modes (measured runs only), requiring every relation and index it names to
+//     1 pin (sup-base re-records without a new pin); 2 the afterPin test hook (nil in production);
+//     3 collect STATS-RECORD lines; 4 dependency and record completeness without an EXPLAIN
+//     (evSQLDeps over every statement the phase runs, views expanded from pg_depend and pg_rewrite
+//     with the functions they call, every base table on the covered list, every covered table and
+//     every index of a separate pg_index query recorded; logs STATS-COMPLETE); 5 equality against
+//     the reference records (sup-base is also compared with this run's own rel-base records), after
+//     which the phase's gate is passed; 6 a plain-EXPLAIN probe of every statement of the phase body
+//     in both plan-cache modes (measured runs only), requiring every relation and index it names to
 //     have a record. A failure logs STATS-CHECK FAIL, returns an error and no phase body runs.
-//     Compared records: per table reltuples, relpages, relallvisible, block count, row count, target
-//     overrides, an md5 of the pg_stats rows in the earlier PLANNER-STATS formula, an md5 over
-//     every pg_stats column, pg_stats_ext and pg_stats_ext_exprs counts and md5s, a ctid:pk layout
-//     digest and a constraint-definition digest; per index reltuples, relpages, block count, size,
-//     OID rank within its table, definition and expression-stats md5; the views and functions of
+//     Compared records: per table reltuples, relpages, relallvisible, block count, row count,
+//     reloptions, target overrides, an md5 of the pg_stats rows in the earlier PLANNER-STATS
+//     formula, an md5 over every pg_stats column, pg_stats_ext and pg_stats_ext_exprs counts and
+//     md5s, a ctid:pk layout digest and a constraint-definition digest; per index reltuples,
+//     relpages, block count, size, reloptions, OID rank within its table, definition and
+//     expression-stats md5; the views and functions of
 //     the statements' dependency closure (the expanded views and the application functions they
 //     and the statements call: definition, volatility, cost), so an unrelated function cannot fail
 //     a phase; the database collation, locale provider and collation version; and the planner
-//     settings (with extra_float_digits, TimeZone, DateStyle, IntervalStyle and lc_messages) read on
+//     settings (with extra_float_digits, TimeZone, DateStyle, IntervalStyle, lc_messages and
+//     parallel_leader_participation) read on
 //     the harness connection and again inside store.RunAnalyticsSnapshot. Dates of the last ANALYZE
 //     are not compared. The expansion fails closed: an application function that is not LANGUAGE sql
 //     is followed through pg_depend and reported as unanalysable, an unresolved call, a relation of
@@ -149,7 +156,10 @@ import (
 //     union. The pin connection sets lc_messages = C (SET lc_messages needs a superuser, or
 //     GRANT SET ON PARAMETER lc_messages, which the throwaway postgres POSTGRES_USER of the harness
 //     database provides) and every connection that renders compared text sets extra_float_digits = 3.
-//   - Gate: each phase is announced (beginPhase) before its body and its writes; an EXPLAIN, timing or
+//   - Gate: each phase is announced (beginPhase) before its body runs; the rel-idx index build and
+//     the rel-final index drop follow their announcement, while the landable writes and the
+//     DROP INDEX IF EXISTS before rel-base run before the rel-base announcement (they are not an
+//     EXPLAIN, timing or request). An EXPLAIN, timing or
 //     request started before enterPhase passed the phase's gate is counted as a violation that
 //     fails the run, so moving a phase entry after its body fails. The history-start reads
 //     (evRelHistory, run while the workloads are built, before the rel-base gate) are plain
@@ -182,7 +192,7 @@ import (
 // to run otherwise; run the database with autovacuum off):
 //
 //	UZI_EVIDENCE_STATS_ONLY=1   the reference run: runs the landable writes and every phase entry
-//	                        (pins, index build and drop, steps 1-4) for rel-base, sup-base (with
+//	                        (pins, index build and drop, steps 1-5) for rel-base, sup-base (with
 //	                        SUPPORTING on), rel-idx and rel-final, with no-op phase bodies (no
 //	                        EXPLAIN, timing or request)
 //	UZI_EVIDENCE_STATS_REF=<log>  the reference log (the UZI_EVIDENCE_LOG file of a stats-only run).
@@ -196,20 +206,33 @@ import (
 //	EVIDENCE-RUN COMPLETE   logged by a cleanup only when the test did not fail, so a log without it
 //	                        is a failed or interrupted run
 //
-// Tree identity: a pair or stats-only run needs a .evidence-tree file at the export root (found by
-// walking up from the package directory) with the lines commit=<git get-tar-commit-id of the
-// export>, overlay_sha256=<hash of the overlay files> and image_digest=<database image digest>;
-// it is logged as EVIDENCE-TREE. TestAnalyticsPlanEvidenceCompare joins two measured logs
+// Tree identity: a pair or stats-only run needs a .evidence-tree file at the export root (the parent
+// of the api module directory, the one place read: no further ancestor is searched) with the lines
+// commit=<git get-tar-commit-id of the export>, overlay_sha256=<hash of the overlay files> and
+// image_digest=<database image digest>; it is logged as EVIDENCE-TREE. TestAnalyticsPlanEvidenceCompare joins two measured logs
 // (UZI_EVIDENCE_COMPARE_A and _B, UZI_EVIDENCE_COMPARE_MODE=repeat|historical,
 // UZI_EVIDENCE_COMPARE_EXPECT=<commit>[,<base commit>]); it checks the statistics proof first and
 // reports side-by-side TIMING and REQUEST lines only for a fully clean comparison.
 //
 // Recipe: restore the retained seed into a fresh database container of the pinned image with
-// autovacuum off; run the stats-only reference once (UZI_EVIDENCE_STATS_ONLY=1 SPEND=0 RESEED=0
-// UZI_EVIDENCE_LOG=ref.log); restore the seed again for each measured side and run it with
-// UZI_EVIDENCE_STATS_REF=ref.log; compare the two logs with TestAnalyticsPlanEvidenceCompare.
-// Every side gets its own restored database and the same export tree identity apart from the
-// commit under test.
+// autovacuum off; run the stats-only reference once; restore the seed again for each measured side
+// and run it with UZI_EVIDENCE_STATS_REF=ref.log; compare the two logs. Every side gets its own
+// restored database and the same export tree identity apart from the commit under test. Every
+// command names its test with -run, so the harness and the call-site self-test below never run in
+// one invocation:
+//
+//	reference: UZI_ANALYTICS_PLAN_EVIDENCE=1 UZI_EVIDENCE_STATS_ONLY=1 UZI_EVIDENCE_SPEND=0 \
+//	  UZI_EVIDENCE_RESEED=0 UZI_EVIDENCE_LOG=ref.log go test -tags analyticsevidence -count=1 \
+//	  -run TestAnalyticsPlanEvidenceLiveDB ./internal/store
+//	measured side: the same with UZI_EVIDENCE_STATS_ONLY unset, UZI_EVIDENCE_STATS_REF=ref.log and
+//	  its own UZI_EVIDENCE_LOG, -run TestAnalyticsPlanEvidenceLiveDB
+//	compare: UZI_EVIDENCE_COMPARE_A=<log> UZI_EVIDENCE_COMPARE_B=<log> UZI_EVIDENCE_COMPARE_MODE=...
+//	  UZI_EVIDENCE_COMPARE_EXPECT=... go test -tags analyticsevidence -count=1 \
+//	  -run TestAnalyticsPlanEvidenceCompare ./internal/store
+//	self-test of the phase gate (throwaway database with autovacuum off, never a retained seed: it
+//	  reseeds and truncates; it refuses UZI_EVIDENCE_STATS_REF, UZI_EVIDENCE_STATS_ONLY and
+//	  UZI_EVIDENCE_KEEP=1, and never writes UZI_EVIDENCE_LOG): go test -tags analyticsevidence \
+//	  -count=1 -run TestAnalyticsEvidenceStatsCheckLiveDB ./internal/store
 //
 // Quality workloads run with jit = off like production (store.RunAnalyticsSnapshot); the store
 // Quality table recorded in PRD #4730 was JIT-on and is
@@ -524,8 +547,8 @@ type evHarness struct {
 	tree           map[string]string // the export root's .evidence-tree file; nil when absent
 	pin            *evPin
 	covered        []string // nil: evCoveredTables
-	// gate tracks the Reliability phase announced last (beginPhase, before anything of the phase
-	// runs) and whether its statistics gate has passed (enterPhase). It counts, per phase, the
+	// gate tracks the Reliability phase announced last (beginPhase, before the phase's body runs)
+	// and whether its statistics gate has passed (enterPhase). It counts, per phase, the
 	// EXPLAINs, timings and requests started in it, so a failing phase can be shown to have
 	// started none, and records an attempt made before the phase's gate passed as a violation
 	// that fails reliabilityEvidence.
@@ -1615,8 +1638,8 @@ func evHash(col, salt string) string {
 	return "(hashtext(" + col + "::text || '" + salt + "')::bigint & 2147483647)"
 }
 
-// evLandableWrite is one statement of the landable-origin step. seqOnly marks the UPDATEs of runs,
-// which run with index, bitmap and index-only scans off after a plain EXPLAIN has shown one Seq
+// evLandableWrite is one statement of the landable-origin step. seqOnly marks the UPDATE of runs,
+// which runs with index, bitmap and index-only scans off after a plain EXPLAIN has shown one Seq
 // Scan of runs, so the new row versions land in physical order.
 type evLandableWrite struct {
 	sql     string
@@ -1629,6 +1652,14 @@ type evLandableWrite struct {
 // expired capture (a decoy the statement must not count), 25% a preserved patch (independent
 // hash), the rest neither. 5% of Delivery runs carry a requeue count.
 //
+// The three changes to runs are ONE UPDATE statement, each column a CASE over the pre-update row,
+// so every row is rewritten at most once. As three statements, a row updated by the first would be
+// updated again by the second and third; whether each rewrite stays on the page (HOT) or moves to
+// another depends on free space, which in-page pruning between the statements changes, and pruning
+// can be skipped when the checkpointer or the background writer pins the buffer. The physical row
+// placement, and with it the ctid layout digest and the planner statistics, would then differ
+// between two runs of the same step.
+//
 // Issue #4921: the step is deterministic in every byte the planner statistics read. Ids are
 // md5(<run id> || '<salt>')::uuid, never gen_random_uuid(); every timestamp, including the
 // created_at and updated_at that default to now(), is a literal derived from evNowRFC; both
@@ -1639,19 +1670,24 @@ func evLandableStmts() []evLandableWrite {
 	deliv := evSQLTextArray(runkind.Delivery())
 	n := strconv.Itoa(len(workersvc.AllHumanLandableFailOrigins()))
 	at := `TIMESTAMPTZ '` + evNowRFC + `'`
-	patch := `(SELECT string_agg(md5(runs.id::text || g::text), '') FROM generate_series(1, 100) g)`
+	// ~3.2 KB of incompressible text: stored out of line, so it widens nothing in the heap. The
+	// ORDER BY g makes the aggregate a function of the run id alone, not of the scan order.
+	patch := `(SELECT string_agg(md5(runs.id::text || g::text), '' ORDER BY g) FROM generate_series(1, 100) g)`
+	hashO, hashP, hashQ := evHash("id", "o"), evHash("id", "p"), evHash("id", "q")
+	// The three selections, each a function of the pre-update row. origin: a Delivery agent_failure
+	// run gets a landable fail_origin. patchRows: a failed run whose origin is landable AFTER that
+	// rewrite (origin itself, or already landable) gets the preserved patch; the IS DISTINCT FROM
+	// guard keeps a rerun from rewriting the rows with the same value, so a rerun updates no row and
+	// the step is physically idempotent. requeue: a Delivery run without a requeue count gets one.
+	origin := `status = 'failed' AND fail_origin = 'agent_failure' AND kind = ANY(` + deliv + `) AND ` + hashO + ` % 100 < ` + strconv.Itoa(evLandablePct)
+	patchRows := `status = 'failed' AND ((` + origin + `) OR fail_origin = ANY(` + origins + `)) AND ` + hashP + ` % 100 < 25 AND preserved_patch IS DISTINCT FROM ` + patch
+	requeue := `kind = ANY(` + deliv + `) AND requeue_count = 0 AND ` + hashQ + ` % 100 < 5`
 	return []evLandableWrite{
-		{sql: `UPDATE runs SET fail_origin = (` + origins + `)[1 + ((` + evHash("id", "o") + ` / 100) % ` + n + `)::int]
-			 WHERE status = 'failed' AND fail_origin = 'agent_failure' AND kind = ANY(` + deliv + `)
-			   AND ` + evHash("id", "o") + ` % 100 < ` + strconv.Itoa(evLandablePct), seqOnly: true},
-		// ~3.2 KB of incompressible text: stored out of line, so it widens nothing in the heap.
-		// The IS DISTINCT FROM guard keeps a rerun from rewriting the rows with the same value, so the
-		// step leaves no new row versions and is physically idempotent.
-		{sql: `UPDATE runs SET preserved_patch = ` + patch + `
-			 WHERE status = 'failed' AND fail_origin = ANY(` + origins + `) AND ` + evHash("id", "p") + ` % 100 < 25
-			   AND preserved_patch IS DISTINCT FROM ` + patch, seqOnly: true},
-		{sql: `UPDATE runs SET requeue_count = 1 + ((` + evHash("id", "q") + ` / 100) % 3)::int
-			 WHERE kind = ANY(` + deliv + `) AND requeue_count = 0 AND ` + evHash("id", "q") + ` % 100 < 5`, seqOnly: true},
+		{sql: `UPDATE runs SET
+			 fail_origin = CASE WHEN ` + origin + ` THEN (` + origins + `)[1 + ((` + hashO + ` / 100) % ` + n + `)::int] ELSE fail_origin END,
+			 preserved_patch = CASE WHEN ` + patchRows + ` THEN ` + patch + ` ELSE preserved_patch END,
+			 requeue_count = CASE WHEN ` + requeue + ` THEN 1 + ((` + hashQ + ` / 100) % 3)::int ELSE requeue_count END
+			 WHERE (` + origin + `) OR (` + patchRows + `) OR (` + requeue + `)`, seqOnly: true},
 		{sql: `INSERT INTO recovery_custody_holds (id, user_id, repo_id, run_id, generation, state, original_worker_id, original_worker_identity, created_at, updated_at, released_at)
 		 SELECT md5(r.id::text || 'hold')::uuid, r.user_id, r.repo_id, r.id, 1, 'released', md5(r.id::text || 'worker')::uuid, 'ev-worker', ` + at + `, ` + at + `, ` + at + `
 		 FROM runs r
@@ -1758,8 +1794,9 @@ func evRepoArg(id uuid.UUID) pgtype.UUID {
 	return pgtype.UUID{Bytes: id, Valid: true}
 }
 
-// The request-path parameter builders: relRequestOnce runs the statements with them and
-// evRequestStmts renders the same parameters as EXECUTE literals for the plan-only probe.
+// The request-path parameter builders: evRequestOps (the one list of a request's statements) runs
+// the statements with them, relRequestOnce on the production snapshot and evRequestStmts on a
+// capture that renders the same parameters as EXECUTE literals for the plan-only probe.
 
 func evHistoryOwnerParams(spec evRelSpec) store.AnalyticsOwnerHistoryStartParams {
 	return store.AnalyticsOwnerHistoryStartParams{UserID: spec.owner, RepoID: evRepoArg(spec.repo), Kinds: runkind.Delivery()}
@@ -1779,31 +1816,6 @@ func evLatestAllParams(spec evRelSpec) store.AnalyticsAllLatestFailureParams {
 
 func evRepoAccessParams(spec evRelSpec) store.AnalyticsOwnerRepoAccessibleParams {
 	return store.AnalyticsOwnerRepoAccessibleParams{RepoID: spec.repo, UserID: spec.owner}
-}
-
-// evAuthorizeReads runs the authorize-equivalent reads of the production request: the timezone
-// list, the user check of the admin route (spec.reveal) and the repo check of a repo filter.
-func evAuthorizeReads(ctx context.Context, q *store.Queries, spec evRelSpec) error {
-	if _, err := q.AnalyticsTimezoneNames(ctx); err != nil {
-		return err
-	}
-	if spec.reveal {
-		if _, err := q.AnalyticsUserExists(ctx, spec.owner); err != nil {
-			return err
-		}
-	}
-	if spec.repo != uuid.Nil {
-		var err error
-		if spec.owner == uuid.Nil {
-			_, err = q.AnalyticsRepoExists(ctx, spec.repo)
-		} else {
-			_, err = q.AnalyticsOwnerRepoAccessible(ctx, evRepoAccessParams(spec))
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func evRelHistory(ctx context.Context, q *store.Queries, spec evRelSpec) (*time.Time, error) {
@@ -2034,73 +2046,156 @@ func (h *evHarness) relSpecs() ([]evRelSpec, []evLatestSpec) {
 
 type evReqStep struct{ auth, hist, cohort, latest, supporting time.Duration }
 
-// relRequestOnce runs the production request sequence through store.RunAnalyticsSnapshot (8 s
-// deadline, statement_timeout '8s', jit off): the authorize-equivalent reads, the history start,
-// the cohort statement plus its document decode, the latest-failure statement and (issue #4898)
-// the supporting-failures statement.
-func (h *evHarness) relRequestOnce(spec evRelSpec, breakdown string) (time.Duration, evReqStep, error) {
-	h.attempt()
-	var st evReqStep
-	start := time.Now()
-	err := store.RunAnalyticsSnapshot(h.ctx, h.pool, func(ctx context.Context, s *store.AnalyticsSnapshot) error {
-		t0 := time.Now()
-		if err := evAuthorizeReads(ctx, s.Q, spec); err != nil {
+// evReqState carries what a request's later statements take from its earlier ones: the history
+// start and the bounds computed from it. given is set when earliest was read in advance (the
+// plan-only capture, whose QueryRow returns no rows), so the history statement leaves it alone.
+type evReqState struct {
+	earliest *time.Time
+	b        analytics.Bounds
+	given    bool
+}
+
+// evReqOp is one statement of a production request: the generated statement (name and SQL text),
+// the timing step its time belongs to, an optional prep that runs untimed before it (the bounds
+// the statement's parameters need) and run, which executes it on q with the request-path
+// parameters.
+type evReqOp struct {
+	name, sql string
+	step      func(*evReqStep) *time.Duration
+	prep      func(*evReqState) error
+	run       func(ctx context.Context, q *store.Queries, st *evReqState) error
+}
+
+// evRequestOps is the ONE list of the statements a production request of the shape runs, in the
+// order it runs them: the authorize-equivalent reads (the timezone list, the user check of the
+// admin route, the repo check of a repo filter), the history start, the cohort statement plus its
+// document decode, the latest-failure statement and (issue #4898) the supporting-failures
+// statement; the kind=supporting shape runs the authorize reads and the supporting statement only.
+// relRequestOnce times these operations on the production snapshot and evRequestStmts renders the
+// same operations' statements and arguments for the dependency check and the plan-only probe, so a
+// statement added here is both timed and checked, and the two cannot drift.
+func (h *evHarness) evRequestOps(spec evRelSpec, breakdown string) []evReqOp {
+	auth := func(s *evReqStep) *time.Duration { return &s.auth }
+	hist := func(s *evReqStep) *time.Duration { return &s.hist }
+	cohort := func(s *evReqStep) *time.Duration { return &s.cohort }
+	latest := func(s *evReqStep) *time.Duration { return &s.latest }
+	supporting := func(s *evReqStep) *time.Duration { return &s.supporting }
+	bounds := func(s *evReqState) error {
+		b, err := analytics.ComputeBounds(h.now, time.UTC, spec.window, s.earliest)
+		s.b = b
+		return err
+	}
+	ops := []evReqOp{{name: "AnalyticsTimezoneNames", sql: store.AnalyticsTimezoneNamesSQL, step: auth,
+		run: func(ctx context.Context, q *store.Queries, _ *evReqState) error {
+			_, err := q.AnalyticsTimezoneNames(ctx)
+			return err
+		}}}
+	if spec.reveal {
+		ops = append(ops, evReqOp{name: "AnalyticsUserExists", sql: store.AnalyticsUserExistsSQL, step: auth,
+			run: func(ctx context.Context, q *store.Queries, _ *evReqState) error {
+				_, err := q.AnalyticsUserExists(ctx, spec.owner)
+				return err
+			}})
+	}
+	if spec.repo != uuid.Nil {
+		if spec.owner == uuid.Nil {
+			ops = append(ops, evReqOp{name: "AnalyticsRepoExists", sql: store.AnalyticsRepoExistsSQL, step: auth,
+				run: func(ctx context.Context, q *store.Queries, _ *evReqState) error {
+					_, err := q.AnalyticsRepoExists(ctx, spec.repo)
+					return err
+				}})
+		} else {
+			ops = append(ops, evReqOp{name: "AnalyticsOwnerRepoAccessible", sql: store.AnalyticsOwnerRepoAccessibleSQL, step: auth,
+				run: func(ctx context.Context, q *store.Queries, _ *evReqState) error {
+					_, err := q.AnalyticsOwnerRepoAccessible(ctx, evRepoAccessParams(spec))
+					return err
+				}})
+		}
+	}
+	sup := evReqOp{name: "AnalyticsAllSupportingFailures", sql: store.AnalyticsAllSupportingFailuresSQL, step: supporting,
+		run: func(ctx context.Context, q *store.Queries, s *evReqState) error {
+			return evSupportingRead(ctx, q, spec, s.b)
+		}}
+	if spec.owner != uuid.Nil {
+		sup.name, sup.sql = "AnalyticsOwnerSupportingFailures", store.AnalyticsOwnerSupportingFailuresSQL
+	}
+	if spec.supportingOnly {
+		// The production supporting-only path: no history start, no cohort, no latest-failure read,
+		// and bounds computed with no earliest run.
+		sup.prep = bounds
+		return append(ops, sup)
+	}
+	decode := func(raw []byte, err error) error {
+		if err != nil {
 			return err
 		}
-		st.auth = time.Since(t0)
-		if spec.supportingOnly {
-			// The production supporting-only path: no history start, no cohort, no latest-failure read.
-			b, err := analytics.ComputeBounds(h.now, time.UTC, spec.window, nil)
+		_, err = store.DecodeAnalyticsReliabilityDoc(raw)
+		return err
+	}
+	histOp := evReqOp{name: "AnalyticsAllHistoryStart", sql: store.AnalyticsAllHistoryStartSQL, step: hist,
+		run: func(ctx context.Context, q *store.Queries, s *evReqState) error {
+			earliest, err := evRelHistory(ctx, q, spec)
 			if err != nil {
 				return err
 			}
-			t0 = time.Now()
-			err = evSupportingRead(ctx, s.Q, spec, b)
-			st.supporting = time.Since(t0)
-			return err
-		}
-		t0 = time.Now()
-		earliest, err := evRelHistory(ctx, s.Q, spec)
-		if err != nil {
-			return err
-		}
-		st.hist = time.Since(t0)
-		b, err := analytics.ComputeBounds(h.now, time.UTC, spec.window, earliest)
-		if err != nil {
-			return err
-		}
-		t0 = time.Now()
-		var raw []byte
-		if spec.owner != uuid.Nil {
-			raw, err = s.Q.AnalyticsOwnerReliability(ctx, evRelOwnerParams(spec, breakdown, b))
-		} else {
-			raw, err = s.Q.AnalyticsAllReliability(ctx, evRelAllParams(spec, breakdown, b))
-		}
-		if err != nil {
-			return err
-		}
-		if _, err := store.DecodeAnalyticsReliabilityDoc(raw); err != nil {
-			return err
-		}
-		st.cohort = time.Since(t0)
-		t0 = time.Now()
-		if spec.owner != uuid.Nil {
-			_, err = s.Q.AnalyticsOwnerLatestFailure(ctx, evLatestOwnerParams(spec))
-		} else {
-			_, err = s.Q.AnalyticsAllLatestFailure(ctx, evLatestAllParams(spec))
-		}
-		st.latest = time.Since(t0)
-		if err != nil {
-			return err
-		}
-		if !evSupportingOn() {
+			if !s.given {
+				s.earliest = earliest
+			}
 			return nil
+		}}
+	cohortOp := evReqOp{name: "AnalyticsAllReliability", sql: store.AnalyticsAllReliabilitySQL, step: cohort, prep: bounds,
+		run: func(ctx context.Context, q *store.Queries, s *evReqState) error {
+			return decode(q.AnalyticsAllReliability(ctx, evRelAllParams(spec, breakdown, s.b)))
+		}}
+	latestOp := evReqOp{name: "AnalyticsAllLatestFailure", sql: store.AnalyticsAllLatestFailureSQL, step: latest,
+		run: func(ctx context.Context, q *store.Queries, _ *evReqState) error {
+			_, err := q.AnalyticsAllLatestFailure(ctx, evLatestAllParams(spec))
+			return err
+		}}
+	if spec.owner != uuid.Nil {
+		histOp.name, histOp.sql = "AnalyticsOwnerHistoryStart", store.AnalyticsOwnerHistoryStartSQL
+		cohortOp.name, cohortOp.sql = "AnalyticsOwnerReliability", store.AnalyticsOwnerReliabilitySQL
+		cohortOp.run = func(ctx context.Context, q *store.Queries, s *evReqState) error {
+			return decode(q.AnalyticsOwnerReliability(ctx, evRelOwnerParams(spec, breakdown, s.b)))
 		}
+		latestOp.name, latestOp.sql = "AnalyticsOwnerLatestFailure", store.AnalyticsOwnerLatestFailureSQL
+		latestOp.run = func(ctx context.Context, q *store.Queries, _ *evReqState) error {
+			_, err := q.AnalyticsOwnerLatestFailure(ctx, evLatestOwnerParams(spec))
+			return err
+		}
+	}
+	ops = append(ops, histOp, cohortOp, latestOp)
+	if evSupportingOn() {
 		// Issue #4898: the supporting-failures statement, after the latest-failure read on the same snapshot.
-		t0 = time.Now()
-		err = evSupportingRead(ctx, s.Q, spec, b)
-		st.supporting = time.Since(t0)
-		return err
+		ops = append(ops, sup)
+	}
+	return ops
+}
+
+// relRequestOnce runs the production request sequence (evRequestOps) through
+// store.RunAnalyticsSnapshot (8 s deadline, statement_timeout '8s', jit off), adding each
+// statement's time to its step of the returned evReqStep.
+func (h *evHarness) relRequestOnce(spec evRelSpec, breakdown string) (time.Duration, evReqStep, error) {
+	h.attempt()
+	var st evReqStep
+	ops := h.evRequestOps(spec, breakdown)
+	start := time.Now()
+	err := store.RunAnalyticsSnapshot(h.ctx, h.pool, func(ctx context.Context, s *store.AnalyticsSnapshot) error {
+		var state evReqState
+		for _, op := range ops {
+			if op.prep != nil {
+				if err := op.prep(&state); err != nil {
+					return err
+				}
+			}
+			t0 := time.Now()
+			err := op.run(ctx, s.Q, &state)
+			*op.step(&st) += time.Since(t0)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	return time.Since(start), st, err
 }
@@ -2400,7 +2495,8 @@ func (h *evHarness) plannerStats(phase string) {
 }
 
 // reliabilityEvidence runs the Reliability phases: rel-base, sup-base, rel-idx and rel-final. Each
-// phase is announced (beginPhase) before anything of it runs and starts with enterPhase
+// phase is announced (beginPhase) before its body runs (the landable writes and the DROP INDEX IF
+// EXISTS of rel-base precede its announcement) and starts with enterPhase
 // (analytics_evidence_statscheck_livedb_test.go), which pins and proves the planner statistics
 // before any EXPLAIN, timing or request of the phase runs; an attempt made while an announced
 // phase has not passed its gate fails the run (evGate). It returns the first instrument failure;
@@ -2565,6 +2661,10 @@ func (h *evHarness) reliabilityEvidence() (err error) {
 
 	h.logf("\n######## CANDIDATE: %s ########", evTerminalIdxDDL)
 	h.beginPhase("rel-idx")
+	// The index build is a write the statistics depend on: nothing but this connection may be writing.
+	if err := h.assertQuiescent("before the rel-idx index build"); err != nil {
+		return err
+	}
 	start := time.Now()
 	h.simple(evTerminalIdxDDL)
 	// The time is taken before the phase entry: the entry's pin (ANALYZE of every covered table) and
@@ -2598,6 +2698,9 @@ func (h *evHarness) reliabilityEvidence() (err error) {
 		}
 	}
 	h.beginPhase("rel-final")
+	if err := h.assertQuiescent("before the rel-final index drop"); err != nil {
+		return err
+	}
 	h.simple("DROP INDEX " + evTerminalIdxName)
 	return h.enterPhase("rel-final")
 }
@@ -2674,87 +2777,42 @@ func (h *evHarness) evStrings(sql string) ([]string, error) {
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
-// evCaptureArgs renders the arguments call passes to its generated method as EXECUTE literals.
-func (h *evHarness) evCaptureArgs(call func(q *store.Queries)) string {
-	h.t.Helper()
-	c := &evQueryCapture{}
-	call(store.New(c))
-	lits := make([]string, len(c.args))
-	for i, a := range c.args {
-		lits[i] = sqlLiteral(h.t, a)
-	}
-	return strings.Join(lits, ", ")
-}
-
 // evRequestStmts lists, with their arguments, the statements one production request of the shape
-// runs (relRequestOnce's order): the authorize-equivalent reads, the history start, the cohort
-// statement, the latest-failure statement and the supporting-failures statement. The SQL texts are
-// the generated ones (the exports of analytics_evidence_export_test.go and
-// analytics_reliability_export_test.go) and the parameters come from the builders relRequestOnce
-// uses, so the plan-only probe plans what the request would run.
+// runs: the operations of evRequestOps, the list relRequestOnce times, each run on an evQueryCapture
+// whose Query and QueryRow record the arguments instead of running the statement, and rendered as
+// EXECUTE literals. The SQL texts are the generated ones (the exports of
+// analytics_evidence_export_test.go and analytics_reliability_export_test.go) and the parameters
+// come from the builders the request itself uses, so the plan-only probe plans what the request
+// would run. The history start is read once from the harness pool, so the later statements get the
+// bounds the request would compute.
 func (h *evHarness) evRequestStmts(spec evRelSpec, breakdown string) []evStmt {
 	h.t.Helper()
-	ctx := h.ctx
-	var out []evStmt
-	add := func(name, sql string, call func(q *store.Queries)) {
-		out = append(out, evStmt{name: name, sql: sql, args: h.evCaptureArgs(call)})
-	}
-	add("AnalyticsTimezoneNames", store.AnalyticsTimezoneNamesSQL, func(q *store.Queries) { _, _ = q.AnalyticsTimezoneNames(ctx) })
-	if spec.reveal {
-		add("AnalyticsUserExists", store.AnalyticsUserExistsSQL, func(q *store.Queries) { _, _ = q.AnalyticsUserExists(ctx, spec.owner) })
-	}
-	if spec.repo != uuid.Nil {
-		if spec.owner == uuid.Nil {
-			add("AnalyticsRepoExists", store.AnalyticsRepoExistsSQL, func(q *store.Queries) { _, _ = q.AnalyticsRepoExists(ctx, spec.repo) })
-		} else {
-			add("AnalyticsOwnerRepoAccessible", store.AnalyticsOwnerRepoAccessibleSQL, func(q *store.Queries) { _, _ = q.AnalyticsOwnerRepoAccessible(ctx, evRepoAccessParams(spec)) })
-		}
-	}
-	if spec.supportingOnly {
-		b, err := analytics.ComputeBounds(h.now, time.UTC, spec.window, nil)
+	st := &evReqState{given: true}
+	if !spec.supportingOnly {
+		earliest, err := evRelHistory(h.ctx, h.q, spec)
 		if err != nil {
-			h.t.Fatalf("ComputeBounds: %v", err)
+			h.t.Fatalf("history start: %v", err)
 		}
-		return append(out, h.evSupportingStmt(spec, b))
+		st.earliest = earliest
 	}
-	if spec.owner != uuid.Nil {
-		add("AnalyticsOwnerHistoryStart", store.AnalyticsOwnerHistoryStartSQL, func(q *store.Queries) { _, _ = q.AnalyticsOwnerHistoryStart(ctx, evHistoryOwnerParams(spec)) })
-	} else {
-		add("AnalyticsAllHistoryStart", store.AnalyticsAllHistoryStartSQL, func(q *store.Queries) { _, _ = q.AnalyticsAllHistoryStart(ctx, evHistoryAllParams(spec)) })
-	}
-	earliest, err := evRelHistory(ctx, h.q, spec)
-	if err != nil {
-		h.t.Fatalf("history start: %v", err)
-	}
-	b, err := analytics.ComputeBounds(h.now, time.UTC, spec.window, earliest)
-	if err != nil {
-		h.t.Fatalf("ComputeBounds: %v", err)
-	}
-	if spec.owner != uuid.Nil {
-		add("AnalyticsOwnerReliability", store.AnalyticsOwnerReliabilitySQL, func(q *store.Queries) { _, _ = q.AnalyticsOwnerReliability(ctx, evRelOwnerParams(spec, breakdown, b)) })
-		add("AnalyticsOwnerLatestFailure", store.AnalyticsOwnerLatestFailureSQL, func(q *store.Queries) { _, _ = q.AnalyticsOwnerLatestFailure(ctx, evLatestOwnerParams(spec)) })
-	} else {
-		add("AnalyticsAllReliability", store.AnalyticsAllReliabilitySQL, func(q *store.Queries) { _, _ = q.AnalyticsAllReliability(ctx, evRelAllParams(spec, breakdown, b)) })
-		add("AnalyticsAllLatestFailure", store.AnalyticsAllLatestFailureSQL, func(q *store.Queries) { _, _ = q.AnalyticsAllLatestFailure(ctx, evLatestAllParams(spec)) })
-	}
-	if evSupportingOn() {
-		out = append(out, h.evSupportingStmt(spec, b))
+	var out []evStmt
+	for _, op := range h.evRequestOps(spec, breakdown) {
+		if op.prep != nil {
+			if err := op.prep(st); err != nil {
+				h.t.Fatalf("ComputeBounds: %v", err)
+			}
+		}
+		c := &evQueryCapture{}
+		// The capture refuses to run a :many query and answers a :one query with an empty row, so
+		// the error run returns is the capture's, not a failure; only the arguments it recorded matter.
+		_ = op.run(h.ctx, store.New(c), st)
+		lits := make([]string, len(c.args))
+		for i, a := range c.args {
+			lits[i] = sqlLiteral(h.t, a)
+		}
+		out = append(out, evStmt{name: op.name, sql: op.sql, args: strings.Join(lits, ", ")})
 	}
 	return out
-}
-
-// evSupportingStmt is the supporting-failures statement of a request shape with its arguments.
-func (h *evHarness) evSupportingStmt(spec evRelSpec, b analytics.Bounds) evStmt {
-	h.t.Helper()
-	ctx := h.ctx
-	if spec.owner != uuid.Nil {
-		return evStmt{name: "AnalyticsOwnerSupportingFailures", sql: store.AnalyticsOwnerSupportingFailuresSQL, args: h.evCaptureArgs(func(q *store.Queries) {
-			_, _ = q.AnalyticsOwnerSupportingFailures(ctx, evSupportingOwnerParams(spec.owner, spec.repo, spec.window, b))
-		})}
-	}
-	return evStmt{name: "AnalyticsAllSupportingFailures", sql: store.AnalyticsAllSupportingFailuresSQL, args: h.evCaptureArgs(func(q *store.Queries) {
-		_, _ = q.AnalyticsAllSupportingFailures(ctx, evSupportingAllParams(spec.repo, spec.window, b))
-	})}
 }
 
 // evQueryCapture records the arguments of the last Query or QueryRow, so the argument order of a

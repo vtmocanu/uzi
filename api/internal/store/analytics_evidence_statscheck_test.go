@@ -518,8 +518,8 @@ func evCheckStatsRows(table string, statsColumns, columns, rows int64) error {
 	return nil
 }
 
-// evGate is the gate state of the Reliability phases: begin announces a phase before anything of it
-// runs, pass records that its statistics check passed, and attempt counts one EXPLAIN, timing run,
+// evGate is the gate state of the Reliability phases: begin announces a phase before its body runs,
+// pass records that its statistics check passed, and attempt counts one EXPLAIN, timing run,
 // request or probe. An attempt made while an announced phase has not passed its gate is a violation,
 // which makes a body that runs before its check (the check moved after the body) fail the run
 // instead of passing on attempt counts alone. No announced phase (the Spend phases) is not gated.
@@ -627,7 +627,7 @@ func evPlanNodes(raw []byte) ([]map[string]any, error) {
 func evNodeStr(n map[string]any, k string) string { s, _ := n[k].(string); return s }
 
 // evPlanRelations returns the relations and indexes a plan names, sorted and unique, leaving out
-// pg_catalog relations (the timezone names the request path reads).
+// the allowed catalog relations (evCatalogRelations: the timezone names the request path reads).
 func evPlanRelations(raw []byte) (rels, indexes []string, err error) {
 	nodes, err := evPlanNodes(raw)
 	if err != nil {
@@ -635,7 +635,7 @@ func evPlanRelations(raw []byte) (rels, indexes []string, err error) {
 	}
 	relSet, idxSet := map[string]bool{}, map[string]bool{}
 	for _, n := range nodes {
-		if rel := evNodeStr(n, "Relation Name"); rel != "" && evNodeStr(n, "Schema") != "pg_catalog" && !slices.Contains(evCatalogRelations, rel) {
+		if rel := evNodeStr(n, "Relation Name"); rel != "" && !slices.Contains(evCatalogRelations, rel) {
 			relSet[rel] = true
 		}
 		if ix := evNodeStr(n, "Index Name"); ix != "" {
@@ -868,10 +868,14 @@ func evStatsCheckLine(phase string, records int, fails []string, paired bool) st
 
 // evStatsEnvGuard refuses a statistics-reference knob unless the run is the Reliability phase on a
 // retained seed: STATS_REF and STATS_ONLY need UZI_EVIDENCE_SPEND=0 and UZI_EVIDENCE_RESEED=0 (the
-// Spend phase and a reseed both change planner inputs).
+// Spend phase and a reseed both change planner inputs) and cannot be combined with
+// UZI_EVIDENCE_RELIABILITY=0 (no phase would run, so no reference would be written or checked).
 func evStatsEnvGuard(get func(string) string) error {
 	if get("UZI_EVIDENCE_STATS_REF") == "" && get("UZI_EVIDENCE_STATS_ONLY") != "1" {
 		return nil
+	}
+	if get("UZI_EVIDENCE_RELIABILITY") == "0" {
+		return errors.New("UZI_EVIDENCE_STATS_REF and UZI_EVIDENCE_STATS_ONLY need the Reliability phase: UZI_EVIDENCE_RELIABILITY=0 skips it")
 	}
 	var bad []string
 	if get("UZI_EVIDENCE_SPEND") != "0" {
@@ -882,6 +886,26 @@ func evStatsEnvGuard(get func(string) string) error {
 	}
 	if len(bad) > 0 {
 		return fmt.Errorf("UZI_EVIDENCE_STATS_REF and UZI_EVIDENCE_STATS_ONLY need %s", strings.Join(bad, " and "))
+	}
+	return nil
+}
+
+// evSelfTestEnvGuard refuses to run the phase-gate self-test (TestAnalyticsEvidenceStatsCheckLiveDB)
+// with a knob of a real evidence run set: a reference or measured run (UZI_EVIDENCE_STATS_REF,
+// UZI_EVIDENCE_STATS_ONLY) or a retained seed (UZI_EVIDENCE_KEEP=1). The self-test reseeds, which
+// truncates the retained seed, and changes the index set of the database it runs on.
+func evSelfTestEnvGuard(get func(string) string) error {
+	var set []string
+	for _, k := range []string{"UZI_EVIDENCE_STATS_REF", "UZI_EVIDENCE_STATS_ONLY"} {
+		if get(k) != "" {
+			set = append(set, k)
+		}
+	}
+	if get("UZI_EVIDENCE_KEEP") == "1" {
+		set = append(set, "UZI_EVIDENCE_KEEP=1")
+	}
+	if len(set) > 0 {
+		return fmt.Errorf("the phase-gate self-test reseeds and would damage a real evidence run or retained seed; unset %s and run it on a throwaway database of its own", strings.Join(set, ", "))
 	}
 	return nil
 }
@@ -909,19 +933,25 @@ func evParseTree(content string) (map[string]string, error) {
 	return out, nil
 }
 
-// evFindTree walks up from dir to the first .evidence-tree file and parses it.
+// evFindTree reads the .evidence-tree file of the export root and parses it. The export root is the
+// parent of the api module directory, the first directory at or above dir that holds a go.mod; no
+// other directory is searched, so a stale file in some further ancestor is never adopted.
 func evFindTree(dir string) (map[string]string, error) {
 	d := dir
 	for {
-		p := filepath.Join(d, ".evidence-tree")
-		if b, err := os.ReadFile(p); err == nil { //nolint:gosec // G304: reads the fixed .evidence-tree file name under a directory the test binary runs from.
+		if _, err := os.Stat(filepath.Join(d, "go.mod")); err == nil {
+			p := filepath.Join(filepath.Dir(d), ".evidence-tree")
+			b, rerr := os.ReadFile(p) //nolint:gosec // G304: reads the fixed .evidence-tree file name beside the module directory the test binary runs from.
+			if rerr != nil {
+				return nil, fmt.Errorf("read %s (the parent of the module directory %s): %w", p, d, rerr)
+			}
 			return evParseTree(string(b))
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
 		parent := filepath.Dir(d)
 		if parent == d {
-			return nil, fmt.Errorf("no .evidence-tree file at or above %s", dir)
+			return nil, fmt.Errorf("no go.mod at or above %s, so no export root to read .evidence-tree from", dir)
 		}
 		d = parent
 	}
@@ -1660,10 +1690,10 @@ func TestEvidenceStatsCheckAnalyzeNotice(t *testing.T) {
 func evTestRecords(phase string, indexes []string) []evStatsRecord {
 	var recs []evStatsRecord
 	for _, tb := range evCoveredTables {
-		recs = append(recs, evStatsRecord{Phase: phase, Kind: evKindTable, Name: tb, Fields: map[string]string{"reltuples": "1000", "relpages": "10", "pg_stats_md5": "aa-" + tb}})
+		recs = append(recs, evStatsRecord{Phase: phase, Kind: evKindTable, Name: tb, Fields: map[string]string{"reltuples": "1000", "relpages": "10", "reloptions": "none", "pg_stats_md5": "aa-" + tb}})
 	}
 	for _, ix := range indexes {
-		recs = append(recs, evStatsRecord{Phase: phase, Kind: evKindIndex, Name: ix, Fields: map[string]string{"relpages": "3", "oid_rank": "1"}})
+		recs = append(recs, evStatsRecord{Phase: phase, Kind: evKindIndex, Name: ix, Fields: map[string]string{"relpages": "3", "reloptions": "none", "oid_rank": "1"}})
 	}
 	for _, k := range evSingletonKinds {
 		recs = append(recs, evStatsRecord{Phase: phase, Kind: k, Name: k, Fields: map[string]string{"digest": "d-" + k}})
@@ -1770,6 +1800,23 @@ func TestEvidenceStatsCheckCompareRecords(t *testing.T) {
 			}
 		}
 	}
+	// A storage parameter (fillfactor and the like) changes the page layout the sizes and the cost
+	// estimates come from: a reloptions difference of a table or an index record fails.
+	withReloptions := map[string]int{}
+	for i, base := range ref {
+		if _, ok := base.Fields["reloptions"]; !ok {
+			continue
+		}
+		withReloptions[base.Kind]++
+		local := clone()
+		local[i].Fields["reloptions"] = "{fillfactor=70}"
+		if got := evCompareStatsRecords(ref, local); len(got) == 0 || !strings.Contains(strings.Join(got, " "), "field reloptions differs") {
+			t.Errorf("record %s: a reloptions difference not reported (%v)", base.key(), got)
+		}
+	}
+	if withReloptions[evKindTable] == 0 || withReloptions[evKindIndex] == 0 {
+		t.Errorf("table and index records must both carry reloptions, got %v", withReloptions)
+	}
 	local := clone()
 	local[0].Fields["added"] = "1"
 	if len(evCompareStatsRecords(ref, local)) == 0 {
@@ -1847,6 +1894,9 @@ func TestEvidenceStatsCheckEnvGuardAndTree(t *testing.T) {
 		"ref without reseed 0":  {"UZI_EVIDENCE_STATS_REF": "/x", "UZI_EVIDENCE_SPEND": "0"},
 		"only without spend 0":  {"UZI_EVIDENCE_STATS_ONLY": "1", "UZI_EVIDENCE_RESEED": "0"},
 		"only without reseed 0": {"UZI_EVIDENCE_STATS_ONLY": "1", "UZI_EVIDENCE_SPEND": "0"},
+		// Otherwise complete environments with the Reliability phase skipped: no phase would run.
+		"ref with reliability 0":  {"UZI_EVIDENCE_STATS_REF": "/x", "UZI_EVIDENCE_SPEND": "0", "UZI_EVIDENCE_RESEED": "0", "UZI_EVIDENCE_RELIABILITY": "0"},
+		"only with reliability 0": {"UZI_EVIDENCE_STATS_ONLY": "1", "UZI_EVIDENCE_SPEND": "0", "UZI_EVIDENCE_RESEED": "0", "UZI_EVIDENCE_RELIABILITY": "0"},
 	} {
 		if err := evStatsEnvGuard(env(m)); err == nil {
 			t.Errorf("%s: want a refusal", name)
@@ -1854,6 +1904,23 @@ func TestEvidenceStatsCheckEnvGuardAndTree(t *testing.T) {
 	}
 	if err := evStatsEnvGuard(env(map[string]string{"UZI_EVIDENCE_STATS_ONLY": "1", "UZI_EVIDENCE_SPEND": "0", "UZI_EVIDENCE_RESEED": "0"})); err != nil {
 		t.Errorf("a complete stats-only environment must pass: %v", err)
+	}
+	if err := evStatsEnvGuard(env(map[string]string{"UZI_EVIDENCE_RELIABILITY": "0"})); err != nil {
+		t.Errorf("RELIABILITY=0 without a statistics-reference knob must pass: %v", err)
+	}
+
+	// The self-test guard refuses a reference or measured run's knobs and a retained seed.
+	if err := evSelfTestEnvGuard(env(map[string]string{"UZI_EVIDENCE_SPEND": "0", "UZI_EVIDENCE_KEEP": "0"})); err != nil {
+		t.Errorf("an environment without a real run's knobs must pass: %v", err)
+	}
+	for name, m := range map[string]map[string]string{
+		"stats ref":  {"UZI_EVIDENCE_STATS_REF": "/x"},
+		"stats only": {"UZI_EVIDENCE_STATS_ONLY": "1"},
+		"keep":       {"UZI_EVIDENCE_KEEP": "1"},
+	} {
+		if err := evSelfTestEnvGuard(env(m)); err == nil {
+			t.Errorf("self-test with %s: want a refusal", name)
+		}
 	}
 
 	tree := "commit=" + strings.Repeat("a", 40) + "\noverlay_sha256=" + strings.Repeat("b", 64) + "\nimage_digest=sha256:" + strings.Repeat("c", 64) + "\n"
@@ -1869,20 +1936,35 @@ func TestEvidenceStatsCheckEnvGuardAndTree(t *testing.T) {
 			t.Errorf("%s: want an error", name)
 		}
 	}
-	root := t.TempDir()
-	deep := filepath.Join(root, "api", "internal", "store")
-	if err := os.MkdirAll(deep, 0o750); err != nil {
+	// The tree file is read at the export root only: the parent of the module directory (the one
+	// holding go.mod). The layout is built inside the temp dir and the lookup stops at its go.mod,
+	// so the result does not depend on what the host has above it.
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// nested is an export whose own root has no tree file, below a directory that has a stale one.
+	outer := t.TempDir()
+	nested := filepath.Join(outer, "export")
+	nestedDeep := filepath.Join(nested, "api", "internal", "store")
+	if err := os.MkdirAll(nestedDeep, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := evFindTree(deep); err == nil {
-		t.Error("no tree file anywhere above must fail (the temp dir has none)")
+	write(filepath.Join(nested, "api", "go.mod"), "module example.invalid/api\n")
+	write(filepath.Join(outer, ".evidence-tree"), tree)
+	if _, err := evFindTree(nestedDeep); err == nil {
+		t.Error("a tree file in an ancestor above the export root must not be adopted")
 	}
-	if err := os.WriteFile(filepath.Join(root, ".evidence-tree"), []byte(tree), 0o600); err != nil {
-		t.Fatal(err)
+	write(filepath.Join(nested, "api", ".evidence-tree"), tree)
+	if _, err := evFindTree(nestedDeep); err == nil {
+		t.Error("a tree file inside the module directory is not the export root's and must not be adopted")
 	}
-	found, err := evFindTree(deep)
+	write(filepath.Join(nested, ".evidence-tree"), tree)
+	found, err := evFindTree(nestedDeep)
 	if err != nil || found["image_digest"] == "" {
-		t.Errorf("walk-up find: %v %v", found, err)
+		t.Errorf("export root find: %v %v", found, err)
 	}
 }
 
@@ -2194,7 +2276,7 @@ func TestEvidenceStatsCheckPlanDocuments(t *testing.T) {
 		return s + `}`
 	}
 	join := `{"Node Type": "Nested Loop", "Plans": [` + scan("Index Scan", "runs", "runs_pkey") + `, ` + scan("Seq Scan", "users", "") + `,
-	  {"Node Type": "Function Scan", "Schema": "pg_catalog", "Relation Name": "pg_timezone_names"}, {"Node Type": "CTE Scan", "CTE Name": "cohort"}]}`
+	  {"Node Type": "Function Scan", "Relation Name": "pg_timezone_names"}, {"Node Type": "CTE Scan", "CTE Name": "cohort"}]}`
 	rels, idx, err := evPlanRelations(doc(join))
 	if err != nil || !slices.Equal(rels, []string{"runs", "users"}) || !slices.Equal(idx, []string{"runs_pkey"}) {
 		t.Errorf("relations = %v, indexes = %v, err = %v", rels, idx, err)
