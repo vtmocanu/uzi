@@ -70,8 +70,10 @@ type AnalyticsPROutcomesRunEnd struct {
 	ObservationFallback int64    `json:"observation_fallback"`
 }
 
-// DecodeAnalyticsPROutcomesDoc decodes the document strictly: unknown keys and trailing data
-// are errors.
+// DecodeAnalyticsPROutcomesDoc decodes the document strictly: unknown keys, trailing data, a
+// null document and a missing or null required member are errors, so a statement that stops
+// emitting a count can never reach the API as a recorded zero. Only history_start, p50 and p90
+// may be null (they must still be present).
 func DecodeAnalyticsPROutcomesDoc(doc []byte) (AnalyticsPROutcomesDoc, error) {
 	var out AnalyticsPROutcomesDoc
 	dec := json.NewDecoder(bytes.NewReader(doc))
@@ -82,5 +84,59 @@ func DecodeAnalyticsPROutcomesDoc(doc []byte) (AnalyticsPROutcomesDoc, error) {
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return AnalyticsPROutcomesDoc{}, errors.New("decode analytics PR outcomes document: trailing data")
 	}
+	if err := requirePROutcomesMembers(doc); err != nil {
+		return AnalyticsPROutcomesDoc{}, fmt.Errorf("decode analytics PR outcomes document: %w", err)
+	}
 	return out, nil
+}
+
+// requirePROutcomesMembers checks that every member of the document, its buckets and its
+// run_end is present, and that every member other than the nullable ones is not null.
+func requirePROutcomesMembers(doc []byte) error {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(doc, &top); err != nil {
+		return err
+	}
+	if top == nil {
+		return errors.New("null document")
+	}
+	if err := requireMembers("document", top, []string{"buckets", "merge_days", "run_end"}, []string{"history_start"}); err != nil {
+		return err
+	}
+	var buckets []map[string]json.RawMessage
+	if err := json.Unmarshal(top["buckets"], &buckets); err != nil {
+		return err
+	}
+	for i, b := range buckets {
+		if err := requireMembers(fmt.Sprintf("bucket %d", i), b, []string{"index", "merged", "merged_provider", "merged_fallback",
+			"closed", "closed_provider", "closed_fallback", "bootstrap_merged", "bootstrap_closed"}, nil); err != nil {
+			return err
+		}
+	}
+	var runEnd map[string]json.RawMessage
+	if err := json.Unmarshal(top["run_end"], &runEnd); err != nil {
+		return err
+	}
+	return requireMembers("run_end", runEnd, []string{"measured", "no_run_end", "provider", "observation_fallback"}, []string{"p50", "p90"})
+}
+
+func requireMembers(where string, m map[string]json.RawMessage, nonNull, nullable []string) error {
+	if m == nil {
+		return fmt.Errorf("%s is null", where)
+	}
+	for _, k := range nonNull {
+		v, ok := m[k]
+		if !ok {
+			return fmt.Errorf("%s: missing %q", where, k)
+		}
+		if bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+			return fmt.Errorf("%s: %q is null", where, k)
+		}
+	}
+	for _, k := range nullable {
+		if _, ok := m[k]; !ok {
+			return fmt.Errorf("%s: missing %q", where, k)
+		}
+	}
+	return nil
 }

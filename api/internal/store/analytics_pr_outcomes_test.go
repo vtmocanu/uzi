@@ -135,7 +135,7 @@ func TestDecodeAnalyticsPROutcomesDoc(t *testing.T) {
 	if err != nil || emptyRunEnd.RunEnd.P50 != nil || emptyRunEnd.RunEnd.P90 != nil {
 		t.Errorf("null run_end percentiles must decode to nil: %+v %v", emptyRunEnd, err)
 	}
-	nullStart, err := store.DecodeAnalyticsPROutcomesDoc([]byte(`{"history_start": null, "buckets": [], "merge_days": 0}`))
+	nullStart, err := store.DecodeAnalyticsPROutcomesDoc([]byte(`{"history_start": null, "buckets": [], "merge_days": 0, "run_end": {"measured": 0, "no_run_end": 0, "p50": null, "p90": null, "provider": 0, "observation_fallback": 0}}`))
 	if err != nil || nullStart.HistoryStart != nil {
 		t.Errorf("a null history_start must decode to nil: %+v %v", nullStart, err)
 	}
@@ -151,6 +151,16 @@ func TestDecodeAnalyticsPROutcomesDocRejectsUnknownKeyAndTrailingData(t *testing
 		"unknown bucket key":    withUnknownBucket,
 		"trailing data":         analyticsPROutcomesDocLiteral + ` {}`,
 		"trailing garbage":      analyticsPROutcomesDocLiteral + `x`,
+		"null document":         `null`,
+		"missing closed count":  strings.Replace(analyticsPROutcomesDocLiteral, `"closed": 1, `, ``, 1),
+		"null closed count":     strings.Replace(analyticsPROutcomesDocLiteral, `"closed": 1,`, `"closed": null,`, 1),
+		"missing merge_days":    strings.Replace(analyticsPROutcomesDocLiteral, `"merge_days": 2,`, ``, 1),
+		"null buckets":          `{"history_start": null, "buckets": null, "merge_days": 0, "run_end": {"measured": 0, "no_run_end": 0, "p50": null, "p90": null, "provider": 0, "observation_fallback": 0}}`,
+		"missing history_start": strings.Replace(analyticsPROutcomesDocLiteral, `"history_start": "2026-11-02T09:30:00.123456Z",`, ``, 1),
+		"missing run_end":       `{"history_start": null, "buckets": [], "merge_days": 0}`,
+		"null run_end":          `{"history_start": null, "buckets": [], "merge_days": 0, "run_end": null}`,
+		"missing p50":           strings.Replace(analyticsPROutcomesDocLiteral, `"p50": 200.5, `, ``, 1),
+		"null measured":         strings.Replace(analyticsPROutcomesDocLiteral, `"measured": 2,`, `"measured": null,`, 1),
 	} {
 		if _, err := store.DecodeAnalyticsPROutcomesDoc([]byte(raw)); err == nil {
 			t.Errorf("%s: decoded without error", name)

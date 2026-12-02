@@ -307,7 +307,7 @@ it reads the same history for its [run end to merge](#run-end-to-merge).
 | Field | Meaning |
 |---|---|
 | `history_start` | The first observation: the earliest stored head creation time over the PRs in scope (the start of the transaction that first observed the PR). Null when no in-scope PR has a head. |
-| `closed_start` | The later of `history_start` and the retention horizon, the instant from which closes are known. Equal to `history_start` when retention is off; null when `history_start` is null. |
+| `closed_start` | The later of `history_start` and the retention horizon: the reported coverage boundary for closes, not a guarantee that every close since then is stored (see `retention_policy_history_unknown` below). Equal to `history_start` when retention is off; null when `history_start` is null. |
 | `buckets[]` | One entry per envelope bucket: `index`, `merged` and `closed`. |
 | `merged`, `closed` | `{value, reason, coverage}`. `value` is null exactly when `reason` is set. |
 | `merged_time_sources`, `closed_time_sources` | `{provider, observation_fallback}`: the counted total split by where the event time came from. |
@@ -640,8 +640,9 @@ previous-period figures and no cost figures (the shared envelope still carries
   effective `kinds` list.
 - one object per block below.
 
-Every block names its `time_basis` (`now`, `created_at` or `finished_at`) and a
-`population` label. **Blocks are independent populations: do not add them to
+Every block except `run_end_to_merge` names its `time_basis` (`now`,
+`created_at` or `finished_at`) and a `population` label; `run_end_to_merge`
+carries neither (see [Run end to merge](#run-end-to-merge)). **Blocks are independent populations: do not add them to
 each other or compare their counts as if they covered the same runs.** Bucket
 series (`index` is the zero-based position in the response's `buckets`) always
 contain every bucket, empty ones included. Durations are seconds. Lists are

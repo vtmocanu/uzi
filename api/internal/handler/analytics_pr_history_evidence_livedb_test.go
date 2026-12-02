@@ -515,7 +515,7 @@ func TestAnalyticsPRHistorySeedEvidenceLiveDB(t *testing.T) {
 
 	if os.Getenv("UZI_PRH_SEED_ROLLBACK") == "1" {
 		log("PRH-SEED ROLLBACK requested (UZI_PRH_SEED_ROLLBACK=1): statements and invariants passed, nothing was committed")
-		return
+		t.Skip("UZI_PRH_SEED_ROLLBACK=1 dry run: nothing was committed and no fingerprint was written; this is not a seed")
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("commit: %v", err)
@@ -1475,12 +1475,41 @@ func TestAnalyticsPRHistoryReadsEvidenceLiveDB(t *testing.T) {
 				label, c.name, wantRE.measured, wantRE.none, wantRE.prov, wantRE.fall, p50, p90, withoutRE.measured)
 		}
 	}
-	verdict := "PASS"
-	if failedCases > 0 {
-		verdict = "FAIL"
-	}
-	log("PRH-RESULT %s label=%s cases=%d failed=%d", verdict, label, len(cases), failedCases)
+	verdict := prhevVerdict(failedCases, n, warm, len(cases), len(prhevCases(owner, heavy.repo)))
+	log("PRH-RESULT %s label=%s cases=%d failed=%d n=%d warm=%d oracles=%s", verdict, label, len(cases), failedCases, n, warm, prhevOracleScope(expect, expectRunEnd))
 	if failedCases > 0 {
 		t.Fatalf("%d of %d cases failed", failedCases, len(cases))
+	}
+	if verdict != "PASS" {
+		t.Skipf("%s: a reduced workload (n=%d warm=%d, %d of %d cases) is not a gate measurement", verdict, n, warm, len(cases), len(prhevCases(owner, heavy.repo)))
+	}
+}
+
+// prhevVerdict is the timing run's verdict: FAIL on any failed case; DRY-RUN when the workload
+// is smaller than the approved gate (fewer than 25 measured or 2 warm-up requests per case, or a
+// UZI_PRH_ONLY filter that dropped cases), so a reduced run can never read as a PASS.
+func prhevVerdict(failed, n, warm, cases, total int) string {
+	switch {
+	case failed > 0:
+		return "FAIL"
+	case n < 25 || warm < 2 || cases < total || total == 0:
+		return "DRY-RUN"
+	default:
+		return "PASS"
+	}
+}
+
+// prhevOracleScope names which candidate oracles ran: none for a base run, outcomes for the M1
+// candidate gate, outcomes+run_end for the M2 candidate gate.
+func prhevOracleScope(outcomes, runEnd bool) string {
+	switch {
+	case outcomes && runEnd:
+		return "outcomes+run_end"
+	case outcomes:
+		return "outcomes"
+	case runEnd:
+		return "run_end"
+	default:
+		return "none(base)"
 	}
 }

@@ -563,6 +563,9 @@ func prMember(t *testing.T, body []byte) json.RawMessage {
 // at the horizon, removes the old ordinary events and the bucket stays trimmed. Year 2001 keeps the
 // delete's cutoff older than every other test's rows in the shared database.
 func TestAnalyticsPROutcomesRetentionTrimmedLiveDB(t *testing.T) {
+	// The real sweep below is database-wide, so this test runs in a database created for it and
+	// can never delete another test's history.
+	capPrivateDBEnv(t)
 	f := newAnFixture(t, 2001)
 	f.h.analyticsDeps.historyRetention = 48 * time.Hour
 	a := f.user(false)

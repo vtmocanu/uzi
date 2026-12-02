@@ -166,3 +166,28 @@ func TestPRHistoryEvidenceRankAndBucket(t *testing.T) {
 		}
 	}
 }
+
+// A reduced workload or a filtered case list never reads as a gate PASS.
+func TestPRHistoryEvidenceVerdict(t *testing.T) {
+	for _, c := range []struct {
+		failed, n, warm, cases, total int
+		want                          string
+	}{
+		{0, 25, 2, 30, 30, "PASS"},
+		{0, 50, 3, 30, 30, "PASS"},
+		{1, 25, 2, 30, 30, "FAIL"},
+		{0, 0, 2, 30, 30, "DRY-RUN"},
+		{0, 24, 2, 30, 30, "DRY-RUN"},
+		{0, 25, 1, 30, 30, "DRY-RUN"},
+		{0, 25, 2, 0, 30, "DRY-RUN"},
+		{0, 25, 2, 29, 30, "DRY-RUN"},
+		{0, 25, 2, 0, 0, "DRY-RUN"},
+	} {
+		if got := prhevVerdict(c.failed, c.n, c.warm, c.cases, c.total); got != c.want {
+			t.Errorf("prhevVerdict(%+v) = %s, want %s", c, got, c.want)
+		}
+	}
+	if prhevOracleScope(false, false) != "none(base)" || prhevOracleScope(true, false) != "outcomes" || prhevOracleScope(true, true) != "outcomes+run_end" {
+		t.Error("oracle scope names")
+	}
+}
