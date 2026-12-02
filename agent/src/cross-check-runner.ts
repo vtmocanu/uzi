@@ -263,9 +263,9 @@ export class CrossCheckRunner {
     const providerBound = providerForms.length > 0;
     let sinkRefusals = 0;
     const onSinkRefusal = (): void => { sinkRefusals++; };
-    // The log lines of this claim that the checker, the batcher and the runner write through the claim's logger go through this one
-    // logger: its fields stay plain (strings, numbers, booleans, frozen plain objects), since the guard's walk refuses a Date, an Error
-    // or a class instance, and a refused pre-verdict record fails the check. The terminal outbox, GitCache and the vendor-only
+    // Provider-bound checker, batcher and runner logs share this guard. Production callers pass scalars or plain data. The
+    // snapshot (snapshotLogRecord) preserves safe Error fields and marks a lazy stack as unavailable. An unsupported record is
+    // withheld, and a pre-verdict refusal fails the check. The terminal outbox, GitCache and the vendor-only
     // operation scope log through the runner's base logger and carry no model text.
     const claimLog: Logger = providerBound ? guardedClaimLog(this.log, { forms: providerForms, onRefusal: onSinkRefusal }) : this.log;
     const sinkHit = providerBound ? makeProviderSerializationCheck(providerForms) : undefined;
