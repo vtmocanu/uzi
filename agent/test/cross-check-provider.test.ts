@@ -544,6 +544,33 @@ describe("provider-bound Codex checker: the pre-parse verdict guard", () => {
         });
       }
 
+      it("(h) the validators parse the GUARDED text: a field over its cap only before the mask is accepted, and it is returned masked", async () => {
+        // The mask is shorter than the key, so a field sized to its cap with the mask is over the cap with the key.
+        // A validator that parsed the original text would refuse it (verdict_schema / code_findings).
+        let raw: string;
+        let masked: string;
+        if (stage === "plan") {
+          const pad = "a".repeat(4096 - MASK.length);
+          raw = `{"verdict":"approve","summary":${JSON.stringify(pad + KEY)},"items":[]}`;
+          masked = `{"verdict":"approve","summary":${JSON.stringify(pad + MASK)},"items":[]}`;
+          assert.equal(Buffer.byteLength((JSON.parse(masked) as { summary: string }).summary), 4096, "control: the masked summary is exactly at the 4096-byte cap");
+          assert.ok(Buffer.byteLength((JSON.parse(raw) as { summary: string }).summary) > 4096, "control: the raw summary is over it");
+        } else {
+          const finding = (detail: string): Record<string, unknown> => ({ id: "F1", severity: "minor", path: "a.ts", line: 1, title: "t", detail });
+          const pad = "a".repeat(2048 - Buffer.byteLength(JSON.stringify(finding(MASK))));
+          raw = `{"findings":[${JSON.stringify(finding(pad + KEY))}]}`;
+          masked = `{"findings":[${JSON.stringify(finding(pad + MASK))}]}`;
+          assert.equal(Buffer.byteLength(JSON.stringify(finding(pad + MASK))), 2048, "control: the masked finding is exactly at the 2048-byte cap");
+          assert.ok(Buffer.byteLength(JSON.stringify(finding(pad + KEY))) > 2048, "control: the raw finding is over it");
+        }
+        validate(stage, masked);
+        assert.throws(() => validate(stage, raw), CrossCheckMalformedError, "control: a validator on the original text refuses it");
+        assert.ok(leaks([raw]).length > 0, "control: the original text carries the key");
+        const o = await drive(stage, raw);
+        assert.equal(o.error, undefined, String(o.error));
+        assert.equal(o.text, masked);
+      });
+
       it("a verdict nested past the verdict bound is malformed result_cap, from the original text", async () => {
         const deep = "[".repeat(17) + "]".repeat(17);
         const text = stage === "plan"
@@ -559,6 +586,42 @@ describe("provider-bound Codex checker: the pre-parse verdict guard", () => {
     const text = `{"findings":[],"coverage":"${"a".repeat(250_000)}"}`;
     validateCodeFindings(text); // the vendor path accepts this text
     modelError(await drive("code", text, claimOf("code", { provider: binding(MAP, { credential: long }) })), "code", "provider_redaction_withheld");
+  });
+
+  describe("a provider-bound GRADE is not guarded: eval grading keeps its own validator", () => {
+    const CRITERIA = ["solves_issue", "acceptance_criteria", "correctness", "tests", "scope_discipline", "maintainability"];
+    /** A well-formed grade body; `evidence` is the first criterion's evidence, `extraVerdict` an extra top-level member text. */
+    const gradeText = (o: { evidence?: string; extraVerdict?: string } = {}): string => {
+      const criteria = CRITERIA.map((name, i) => `"${name}":{"score":null,"evidence":"${i === 0 ? o.evidence ?? "No evidence in the diff" : "No evidence in the diff"}"}`).join(",");
+      return `{"rubric_version":1,"criteria":{${criteria}},"verdict":"pass"${o.extraVerdict ?? ""},"findings":[]}`;
+    };
+    const gradeClaim = (): ClaimResponse => ({
+      ...providerClaim("plan", MAP, "default"), kind: "eval_grade", cross_check: undefined,
+      eval_grade: { mode: "single", harness: "codex", wall_deadline_at: new Date(Date.now() + 10_000).toISOString() },
+    }) as unknown as ClaimResponse;
+    async function grade(text: string): Promise<{ text?: string; error?: unknown }> {
+      const claim = gradeClaim();
+      const r = rig(claim, { notes: (emit) => r.terminal(emit, text) });
+      try {
+        return { text: await r.checker.runGrade(claim as never, "Frozen proposal", "/checkout", "/owned", new AbortController().signal, async () => {}, () => {}) };
+      } catch (error) { return { error }; }
+    }
+
+    it("a duplicate member the provider guard would refuse (invalid_json) is accepted by the grade validator and returned once", async () => {
+      const text = gradeText({ extraVerdict: `,"verdict":"fail"` });
+      assert.equal((text.match(/"verdict"/g) ?? []).length, 2, "control: the text repeats a member");
+      const o = await grade(text);
+      assert.equal(o.error, undefined, String(o.error));
+      const returned = JSON.parse(o.text!) as { verdict: string };
+      assert.equal(returned.verdict, "fail", "the validated grade is the parsed one, last member winning");
+      assert.equal((o.text!.match(/"verdict"/g) ?? []).length, 1, "the returned grade carries each member once");
+    });
+
+    it("a key in the grade text is refused by the grade's own rule, never masked and returned", async () => {
+      const o = await grade(gradeText({ evidence: `see ${KEY}` }));
+      assert.equal(o.text, undefined, "no grade text, masked or not, is returned");
+      assert.ok(o.error instanceof Error && o.error.message === "malformed eval grade result", String(o.error));
+    });
   });
 
   describe("a vendor (non-provider) checker is unchanged", () => {

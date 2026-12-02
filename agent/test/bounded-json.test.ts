@@ -46,6 +46,8 @@ describe("scanJsonText grammar, differential against JSON.parse", () => {
     "tru", "nul", "fals", "truee", "nulll", "True", "'a'", "{a:1}", "[1 2]", '{"a" 1}', '{"a":}', '{"a"}', '{"a":1 "b":2}', "{1:2}",
     '"\\x"', '"\\u12"', '"\\u12G4"', '"\\u"', '"a\tb"', '"a\nb"', '"a\u0000b"', '"abc', '"', "\ufeff{}", "{}x", "{} {}", "1 2", "[]]", "[1]]",
     "[[1]", '{"a":1}}', "NaN", "Infinity", "undefined", "/*c*/{}", "{}//c", '{"a":1,,"b":2}', '["a":1]', "[1:2]", "-01", "00", "1e1.5",
+    // Form feed and vertical tab are not JSON whitespace; 0x1f is the last raw control byte a string refuses.
+    "\f{}", "{}\f", "\v{}", "{}\v", '"a\u001fb"', '"\u001f"', '"\u0000"',
   ];
   const accepts = (text: string, options: JsonScanOptions): boolean => scanJsonText(text, options) === "ok";
   const parses = (text: string): boolean => { try { JSON.parse(text); return true; } catch { return false; } };
@@ -65,7 +67,7 @@ describe("scanJsonText grammar, differential against JSON.parse", () => {
     });
     it(`${name}: agrees with JSON.parse on 20000 seeded mutations of the corpus`, () => {
       const rand = prng(0x5eed);
-      const alphabet = '{}[]",:\\ -+.0123456789eEtrufalsn/ux\n\t\u00e9\ud83d\ude00\ud800\u2028';
+      const alphabet = '{}[]",:\\ -+.0123456789eEtrufalsn/ux\n\t\f\v\u001f\u00e9\ud83d\ude00\ud800\u2028';
       let ok = 0;
       for (let n = 0; n < 20000; n++) {
         let text = valid[Math.floor(rand() * valid.length)]!;
@@ -87,6 +89,39 @@ describe("scanJsonText grammar, differential against JSON.parse", () => {
   it("bytes after the top-level value are syntax, whitespace is not", () => {
     for (const text of ["{}x", "{} 1", "[]\u0000", "1 2", "true false", '"a""b"']) assert.equal(scanJsonText(text, WIDE), "syntax", text);
     for (const text of ["{} ", "{}\n", " \t\r\n{}\r\n\t ", "1 "]) assert.equal(scanJsonText(text, WIDE), "ok", JSON.stringify(text));
+  });
+
+  it("every control byte below 0x20 is refused inside a string, and outside one unless it is JSON whitespace, in the structural and the decoding scan", () => {
+    // Structural: a JsonLineScanner with the Claude stdout limits (no string is decoded). Decoding: scanJsonText,
+    // once through the visitor and once through the string budget. Each is the grammar JSON.parse has.
+    const scans: Array<[string, (text: string) => JsonScanResult]> = [
+      ["structural", (text) => {
+        const scanner = new JsonLineScanner({ ...CLAUDE_STDOUT_LINE_LIMITS });
+        const pushed = scanner.push(enc(text));
+        return pushed === "ok" ? scanner.finish() : pushed;
+      }],
+      ["decoding (visit)", (text) => scanJsonText(text, { ...WIDE, visit: NOOP })],
+      ["decoding (string budget)", (text) => scanJsonText(text, { ...WIDE, maxStringUnits: 1024 })],
+    ];
+    for (let byte = 0; byte < 0x20; byte++) {
+      const ch = String.fromCharCode(byte);
+      const whitespace = byte === 0x09 || byte === 0x0a || byte === 0x0d;
+      for (const [name, scan] of scans) {
+        const label = `${name}, byte 0x${byte.toString(16).padStart(2, "0")}`;
+        assert.equal(scan(`"a${ch}b"`), "syntax", `${label} inside a string`);
+        assert.equal(scan(`{"a${ch}b":1}`), "syntax", `${label} inside a member name`);
+        for (const text of [`${ch}{}`, `{}${ch}`, `[1,${ch}2]`, `{"a":${ch}1}`]) {
+          const expected = whitespace ? "ok" : "syntax";
+          assert.equal(scan(text), expected, `${label}: ${JSON.stringify(text)}`);
+          assert.equal(parses(text), whitespace, `control: JSON.parse agrees on ${JSON.stringify(text)}`);
+        }
+      }
+    }
+    // The other side of each boundary: a space is legal in a string and the byte after the last control byte too.
+    for (const [name, scan] of scans) {
+      assert.equal(scan('"a b"'), "ok", name + ": 0x20 inside a string");
+      assert.equal(scan('"a!b"'), "ok", name + ": 0x21 inside a string");
+    }
   });
 });
 

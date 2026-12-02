@@ -18,7 +18,7 @@ import { boundedWalk, FRAME_WALK_LIMITS } from "../src/bounded-json.js";
 import { CheckActivityRecorder } from "../src/cross-check-activity.js";
 import { CrossCheckConfinementError } from "../src/cross-check-confinement.js";
 import { crossCheckDiagnostic } from "../src/cross-check-diagnostic.js";
-import { CODE_VERDICT_SCHEMA, CrossCheckMalformedError, PLAN_VERDICT_SCHEMA } from "../src/codex/cross-check.js";
+import { CODE_VERDICT_SCHEMA, CrossCheckMalformedError, PLAN_VERDICT_SCHEMA, validateCodeFindings, validateVerdict } from "../src/codex/cross-check.js";
 import { CrossCheckCheckerUnavailableError } from "../src/codex/model-rejection.js";
 import { CODE_COVERAGE_LIMITS } from "../src/code-cross-check-coverage.js";
 import { InvalidEvalGradeResult } from "../src/eval-grade-contract.js";
@@ -362,6 +362,33 @@ describe("D33: the verdict text guard on the provider path (pins a to d, f, g)",
         await diagnosed(r, stage, "provider_key_residual");
       });
 
+      it("(h) the validators parse the GUARDED text: a field over its cap only before the mask is accepted, and it is returned masked", async () => {
+        // The mask is shorter than the key, so a field sized to its cap with the mask is over the cap with the key.
+        // A validator that parsed the raw result would refuse it (verdict_schema / code_findings).
+        let raw: string;
+        let masked: string;
+        if (stage === "plan") {
+          const pad = "a".repeat(4096 - MASK.length);
+          raw = `{"verdict":"approve","summary":${JSON.stringify(pad + KEY)},"items":[]}`;
+          masked = `{"verdict":"approve","summary":${JSON.stringify(pad + MASK)},"items":[]}`;
+          assert.equal(Buffer.byteLength((JSON.parse(masked) as { summary: string }).summary), 4096, "control: the masked summary is exactly at the 4096-byte cap");
+          assert.ok(Buffer.byteLength((JSON.parse(raw) as { summary: string }).summary) > 4096, "control: the raw summary is over it");
+          validateVerdict(masked);
+          assert.throws(() => validateVerdict(raw), CrossCheckMalformedError, "control: a validator on the raw text refuses it");
+        } else {
+          const finding = (detail: string): Record<string, unknown> => ({ id: "F1", severity: "minor", path: "a.ts", line: 1, title: "t", detail });
+          const pad = "a".repeat(2048 - Buffer.byteLength(JSON.stringify(finding(MASK))));
+          raw = `{"findings":[${JSON.stringify(finding(pad + KEY))}]}`;
+          masked = `{"findings":[${JSON.stringify(finding(pad + MASK))}]}`;
+          assert.equal(Buffer.byteLength(JSON.stringify(finding(pad + MASK))), 2048, "control: the masked finding is exactly at the 2048-byte cap");
+          assert.ok(Buffer.byteLength(JSON.stringify(finding(pad + KEY))) > 2048, "control: the raw finding is over it");
+          validateCodeFindings(masked);
+          assert.throws(() => validateCodeFindings(raw), CrossCheckMalformedError, "control: a validator on the raw text refuses it");
+        }
+        assert.ok(FORMS.some((f) => raw.includes(f)), "control: the raw text carries the key");
+        assert.equal(await rig(stage, [initFrame(), resultFrame(raw)]).run(), masked);
+      });
+
       it("a key split by an escaped zero-width space is still a residual key", async () => {
         const split = `${KEY.slice(0, 9)}\\u200b${KEY.slice(9)}`;
         await diagnosed(rig(stage, [initFrame(), resultFrame(shape.put(`"${split}"`))]), stage, "provider_key_residual");
@@ -430,6 +457,27 @@ describe("D33: the frame bound on a provider-bound check", () => {
       assert.equal(r.usage.at(-1)!["is_error"], false);
       const bare: Record<string, unknown> = { type: "result", subtype: "success", is_error: false, result: SHAPES[stage].valid };
       assert.equal(await rig(stage, [initFrame(), bare]).run(), SHAPES[stage].valid);
+    });
+  }
+
+  for (const stage of STAGES) {
+    it(`${stage}: a result frame with more top-level members than the node budget is refused without reading them all`, async () => {
+      // The refusal comes out the same either way (the walk of the view refuses it too); what the member cap
+      // bounds is how many top-level members are READ before the refusal. Count the reads of the filler members.
+      const filler = /^filler\d+$/;
+      const members = FRAME_WALK_LIMITS.maxNodes * 2;
+      const frame = resultFrame(SHAPES[stage].valid, Object.fromEntries(Array.from({ length: members }, (_, i) => ["filler" + i, i])));
+      let reads = 0;
+      const counted = new Proxy(frame, {
+        get(target, key, receiver) {
+          if (typeof key === "string" && filler.test(key)) reads++;
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      const r = rig(stage, [initFrame(), counted]);
+      await diagnosed(r, stage, "provider_frame_bound");
+      assert.ok(reads > 0, "control: the members before the cap are read");
+      assert.ok(reads <= FRAME_WALK_LIMITS.maxNodes, `the top-level members read (${reads}) stay within the node budget (${FRAME_WALK_LIMITS.maxNodes}) of a ${members}-member frame`);
     });
   }
 
