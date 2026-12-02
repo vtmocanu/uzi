@@ -316,7 +316,7 @@ wake and the old-image reap of an ephemeral worker. Consequences to plan for:
   to its deadline for a capable worker, then times out (`timed_out`) and the plan takes the human gate. Workers rolled first leave the
   capability unused. See [Cross-check on a Codex provider](./providers.md#cross-check-on-a-codex-provider).
   A worker released before #4322 M2 still advertises it and still runs a Codex provider check, and
-  already masks the exact key forms in the verdict, but it lacks that milestone's fail-closed
+  already masks the exact key forms in the verdict, run messages and log lines, but it lacks that milestone's fail-closed
   screening (duplicate and bound checks, residual or reconstructed keys, the message, checkpoint
   and log sinks) and key-shape rule until it is upgraded.
 - **Claude provider cross-check checkers (#4322 M2).** A plan or code cross-check whose Claude checker

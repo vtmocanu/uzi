@@ -218,10 +218,11 @@ unless the provider is yours (or an [admin-shared definition](#admin-shared-prov
 - **Where checked snapshots go.** A checker sends the plan (plan stage) or the code snapshot (code
   stage) it is asked to check, and the repository files it reads, to its own destination: its
   gateway when it runs on a provider, the vendor when it runs on a vendor credential. Both stages
-  also send the issue title and description. The plan-stage checker adds your answers to the
-  lead's questions and your plan revise feedback, and the repository's root `CLAUDE.md` when both
+  also send the issue title and description. The plan-stage checker adds the planning diff, the
+  lead's questions with your answers, and your plan revise feedback, and the repository's root `CLAUDE.md` when both
   [repository-instructions consents](./cross-check.md#plan-checks-and-repository-instructions) are
-  on; the code-stage checker adds the approved plan and milestones, the repository's owner
+  on; the code-stage checker adds the approved plan and milestones, the committed diff, the
+  changed-path list and code context, the repository's owner
   guidance when one is set, and `CLAUDE.md` when the toggle is on. For a Claude
   provider checker, because the Claude CLI follows gateway redirects (the warning above), those
   bodies can reach redirect destinations under either auth style, and the key can reach other paths
@@ -318,7 +319,7 @@ refused a Claude checker for a provider-bound lead before PRD #4322 M2.
   cross-check worker"; only the checker's own run reads "no worker that supports model providers is
   online", and only once it has aged. Codex provider checks, shipped earlier with #4574, still
   reach workers released before this change: those advertise `codex_provider_checker_v1` and
-  already mask the exact key forms in the verdict, but lack the fail-closed screening (duplicate
+  already mask the exact key forms in the verdict, run messages and log lines, but lack the fail-closed screening (duplicate
   and bound checks, residual or reconstructed keys, the message, checkpoint and log sinks) and the
   key-shape rule above until they are upgraded.
 - **A revoked key never parks the checker.** A key rotated, disabled or deleted while the checker
@@ -443,7 +444,7 @@ unavailable with no verdict (`provider_source_unusable` internally; no new publi
   at the plan stage the checker waits up to its deadline for a capable worker, which also happens
   while an API rollout is ahead of the worker fleet. A worker released before #4322 M2 still
   advertises it and still runs a Codex provider check, and already masks the exact key forms in the
-  verdict, but it lacks the fail-closed screening (duplicate and bound checks, residual or
+  verdict, run messages and log lines, but it lacks the fail-closed screening (duplicate and bound checks, residual or
   reconstructed keys, the message, checkpoint and log sinks) and the key-shape rule
   ([The key](#the-key)) until it is upgraded.
 - **A revoked key never parks the checker.** A key revoked, rotated or disabled while the checker is

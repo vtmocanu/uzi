@@ -804,8 +804,8 @@ eval grading are unchanged.
   has a duplicate JSON member or a structure past its size or nesting bound
   (malformed), or when a key is still readable after masking, including one
   written with escapes inside a member name or value, or when masking itself
-  produces a key. A key split by a control or ANSI character fails the check
-  too: written as a JSON escape it is still readable after masking, and
+  produces a key. A key split by a control character below U+0020 or an ANSI
+  sequence fails the check too: written as a JSON escape it is still readable after masking, and
   written as a raw character below U+0020 the verdict is invalid JSON
   (malformed). A final key check runs at the point each of the verdict, the
   run messages, the usage checkpoints and the log lines leaves the worker.
@@ -841,7 +841,7 @@ Not covered, by design:
   no form of the key can be shown as one.
 
 A worker released before #4322 M2 already masks the exact key forms in a
-Codex provider check's verdict, but runs it without the fail-closed checks above
+Codex provider check's verdict, run messages and log lines, but runs it without the fail-closed checks above
 (duplicate and bound checks, residual or reconstructed keys, the message,
 checkpoint and log sinks) and without the key-shape rule until it is upgraded.
 
