@@ -344,14 +344,16 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if row.Revision != revision {
 		return View{}, ErrRevisionConflict
 	}
-	var holdout store.GetEvalHoldoutAdmissionRow
 	if row.Status == "draft" {
 		if !issueChecked {
 			return View{}, ErrAdmissionChanged
 		}
-		holdout, err = checkHoldoutConfirmation(ctx, tx, q, row)
+		deleting, err := holdoutDeleteRequested(ctx, tx, id)
 		if err != nil {
 			return View{}, err
+		}
+		if deleting {
+			return View{}, ErrHoldoutTeardown
 		}
 	}
 	if err := s.checkGradingConsent(ctx, q, row, confirmGrading, confirmCrossGrading, len(confirmPairwise) > 0 && confirmPairwise[0]); err != nil {
@@ -382,6 +384,10 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 			}
 			return view, tx.Commit(ctx)
 		}
+	}
+	holdout, err := checkHoldoutConfirmation(ctx, tx, q, row)
+	if err != nil {
+		return View{}, err
 	}
 	hasEnv, err := hasRepoEnv(ctx, tx, ownerID, row.RepoID)
 	if err != nil {

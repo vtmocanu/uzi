@@ -543,10 +543,11 @@ func (s *Service) AcknowledgeHoldoutCleanup(ctx context.Context, attempt uuid.UU
 		if p.Stopped {
 			return p, nil
 		}
+		// Keep the trial launch history for settlement after live grants are cleared.
 		_, err = tx.Exec(ctx, `UPDATE eval_holdout_attempts SET teardown_confirmed_at=clock_timestamp(),
 			run_id=NULL,worker_id=NULL,pod_uid=NULL,claim_generation=NULL,join_token_hash=NULL,
 			prepared_image_digest=NULL,profile_verified_at=NULL,bundle_released_at=NULL,bundle_validated_at=NULL,launch_reserved_at=NULL,
-			trial_launch_reserved_at=NULL,artifact_verified_at=NULL,stage_verified_at=NULL,local_image_id=NULL
+			artifact_verified_at=NULL,stage_verified_at=NULL,local_image_id=NULL
 			WHERE id=$1 AND teardown_confirmed_at IS NULL`, attempt)
 		if err != nil {
 			return HoldoutProvision{}, err

@@ -12,6 +12,7 @@ func TestJoinedHoldoutVerdict(t *testing.T) {
 		{"holdout fail", "pass", "fail", "fail", &changed},
 		{"model fail", "fail", "pass", "fail", &changed},
 		{"incomplete model", "unknown", "fail", "ungraded", &changed},
+		{"historical draft missing model review", "unknown", "pass", "ungraded", &changed},
 		{"overlay conflict", "pass", "ungradable", "ungraded", &changed},
 		{"empty pending", "unknown", "pending", "ungraded", &empty},
 		{"empty ungradable", "unknown", "ungradable", "ungraded", &empty},
@@ -36,6 +37,13 @@ func TestJoinedHoldoutVerdict(t *testing.T) {
 				t.Fatalf("wrong fail counts: %+v", counts)
 			}
 		})
+	}
+	var mixed CandidateReport
+	for _, verdict := range []string{"pass", "ungraded"} {
+		countJoinedHoldoutTrial(&mixed, TrialView{Status: "completed", JoinedVerdict: &verdict})
+	}
+	if mixed.Passes != 1 || mixed.Denominator != 1 || mixed.Ungraded != 1 || allTrialsPassed(mixed) != "unavailable" {
+		t.Fatalf("wrong counts for a candidate with a pass and an ungraded trial: %+v", mixed)
 	}
 	var unattached CandidateReport
 	countGradedTrial(&unattached, TrialView{Status: "completed", PatchSize: &empty}, "unknown")

@@ -13,13 +13,6 @@ import (
 // checkHoldoutConfirmation runs under settings admission, the owner lock and
 // the eval row lock. The caller pins the returned receipt in its confirm write.
 func checkHoldoutConfirmation(ctx context.Context, tx pgx.Tx, q *store.Queries, eval store.Eval) (store.GetEvalHoldoutAdmissionRow, error) {
-	deleting, err := holdoutDeleteRequested(ctx, tx, eval.ID)
-	if err != nil {
-		return store.GetEvalHoldoutAdmissionRow{}, err
-	}
-	if deleting {
-		return store.GetEvalHoldoutAdmissionRow{}, ErrHoldoutTeardown
-	}
 	admission, err := q.GetEvalHoldoutAdmission(ctx, eval.ID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return store.GetEvalHoldoutAdmissionRow{}, nil
@@ -35,9 +28,9 @@ func checkHoldoutConfirmation(ctx context.Context, tx pgx.Tx, q *store.Queries, 
 		return admission, ErrHoldoutDisabled
 	case !admission.ImageAllowed:
 		return admission, ErrHoldoutImageDenied
-	case !admission.HasBundle:
+	case !admission.HasBundle || admission.BaseSha != eval.BaseSha:
 		return admission, ErrHoldoutReupload
-	case admission.BaseSha != eval.BaseSha || admission.VerificationAttemptID == uuid.Nil:
+	case admission.VerificationAttemptID == uuid.Nil:
 		return admission, ErrHoldoutConfirm
 	default:
 		return admission, nil

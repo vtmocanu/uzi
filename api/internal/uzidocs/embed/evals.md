@@ -23,7 +23,7 @@ Use `--effort a=high` or `--provider-id b=<provider-id>` for a candidate-specifi
 
 Use `uzi eval list` to find evals and `uzi eval get <eval-id>` to see the draft and current trials. `list --cursor <cursor>` continues a page. `get`, `list` and `report` support `--json`. `uzi eval cancel <eval-id>` stops admission, cancels active trial and grading work, and revokes holdout custody for teardown. `uzi eval delete <eval-id>` removes a draft or a finished eval and its artifacts.
 
-The report distinguishes trials that never started, worker loss, and other failures. For older evals created without a reviewer, a completed trial with a nonempty patch counts as a pass. Infrastructure failures are reported separately. Queue time ends at first start. Active time excludes budget pauses and includes usage-limit waits. A custom provider's response time contributes to trial duration. A base commit that contains a Git submodule cannot be captured, so its trials fail with `unsupported_base` before any model call.
+The report distinguishes trials that never started, worker loss, and other failures. For older evals with neither a reviewer nor a holdout, a completed trial with a nonempty patch counts as a pass. Infrastructure failures are reported separately. Queue time ends at first start. Active time excludes budget pauses and includes usage-limit waits. A custom provider's response time contributes to trial duration. A base commit that contains a Git submodule cannot be captured, so its trials fail with `unsupported_base` before any model call.
 
 Use `uzi eval patch --json` to receive the patch in the `patch_base64` field. For finished evals, patch bytes are retained for up to 30 days and subject to a 200 MiB patch-and-pack cap per owner. Size and outcome summaries remain after artifact removal. Ordinary trials have no hard sandbox disk quota on a cold fetch or checkout.
 
@@ -60,7 +60,7 @@ The build must succeed. A unique matching JUnit failure and a nonzero test exit 
 
 The owner can use `PUT /api/evals/{id}/holdout` to attach or replace a manifest, `POST /api/evals/{id}/holdout/verify` to request verification and `GET /api/evals/{id}/holdout?attempt=<attempt-id>` to follow the exact attempt returned by the POST. Reads expose metadata and bounded verification evidence. The red receipt binds the bundle version and digest, pinned base SHA, image digest and declared assertion without disclosing the private inputs. Replacing the bundle or its image advances the draft revision and invalidates the previous receipt. An attached version allows three explicitly requested verification attempts. Repeating a request while an attempt is pending follows that attempt without spending another retry.
 
-Review the latest draft before confirming, and include cross-reviewer consent if applicable. Confirmation rechecks issue eligibility, the draft revision, and the latest verification receipt. It pins the bundle version and receipt in the same transaction that starts the eval. If the draft is refreshed or replaced, review the new revision. If its base has changed or the holdout was replaced, verify again.
+Review the latest draft before confirming, and include cross-reviewer consent if applicable. Confirmation rechecks issue eligibility, the draft revision, and the latest verification receipt. It pins the bundle version and receipt in the same transaction that starts the eval. If the draft is refreshed or replaced, review the new revision. If its base changes, upload the bundle again and verify it against the new base. Verify every replacement bundle before confirming.
 
 | Confirmation reason | What to check |
 |---|---|
@@ -99,7 +99,7 @@ Both `uzi eval report <eval-id>` and `uzi eval report <eval-id> --json` include 
 
 - The trial passes when the lead reviewer passes it, the cross reviewer passes it if configured, and the holdout passes.
 - With conclusive model and holdout results, a failure in either yields a joined fail.
-- While required evidence is pending, the report shows the pending state. An ungradable holdout or an unknown model result leaves the completed trial ungraded and outside the pass denominator, even if the other result is a fail.
+- While required evidence is pending, the report shows the pending state. An ungradable holdout or an unknown model result leaves the completed trial ungraded and outside the pass denominator, even if the other result is a fail. A historical draft with a holdout and no reviewer has an unknown model result.
 
 Implementation failures keep their original trial outcomes, and infrastructure failures remain separate. Evals without a holdout use the existing pass rule. An eval with a pinned holdout waits for holdout and grading outcomes to settle before normal completion. Pairwise judgments and cross-eval comparisons use model evidence. Draft publication and live-target CI checks are independent of the holdout verdict.
 

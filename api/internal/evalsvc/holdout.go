@@ -201,15 +201,13 @@ func (s *Service) RequestHoldoutVerification(ctx context.Context, owner, id uuid
 	}
 	out := HoldoutMetadata{Revision: row.Revision}
 	var encryptedSize int
-	err = tx.QueryRow(ctx, `SELECT version,image_digest,bundle_digest,base_sha,octet_length(ciphertext) FROM (
-		SELECT version,image_digest,bundle_digest,base_sha,ciphertext FROM eval_holdouts
-		WHERE eval_id=$1 ORDER BY version DESC LIMIT 1
-	) latest WHERE ciphertext IS NOT NULL`, id).
+	err = tx.QueryRow(ctx, `SELECT version,image_digest,bundle_digest,base_sha,COALESCE(octet_length(ciphertext),0)
+		FROM eval_holdouts WHERE eval_id=$1 ORDER BY version DESC LIMIT 1`, id).
 		Scan(&out.Version, &out.ImageDigest, &out.BundleDigest, &out.BaseSHA, &encryptedSize)
 	if err != nil {
 		return HoldoutMetadata{}, mapNotFound(err)
 	}
-	if encryptedSize > holdoutMaxCiphertextBytes {
+	if out.BaseSHA != row.BaseSha || encryptedSize == 0 || encryptedSize > holdoutMaxCiphertextBytes {
 		return HoldoutMetadata{}, ErrHoldoutReupload
 	}
 	if err := checkHoldoutImage(ctx, tx, out.ImageDigest); err != nil {

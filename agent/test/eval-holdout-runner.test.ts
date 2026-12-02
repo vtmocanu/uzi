@@ -301,6 +301,41 @@ test("the 180-second deadline aborts an in-flight launcher and returns cleanup i
   reply.resolve(red);
 });
 
+test("trial execution times out only after launch authority returns", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const requesting = deferred<AbortSignal>();
+  const grant = deferred<boolean>();
+  const running = deferred<AbortSignal>();
+  const reply = deferred<Outcome>();
+  const { docker, requests } = fakeDocker({
+    startAndWait(_id, _launcherInput, signal) {
+      running.resolve(signal);
+      return reply.promise;
+    },
+  });
+  docker.reserveLaunch = (signal) => {
+    requesting.resolve(signal);
+    return grant.promise;
+  };
+
+  const pending = createHoldoutRunner(docker)({ ...input, trial: true });
+  const prelaunch = await requesting.promise;
+  t.mock.timers.tick(180_000);
+  assert.equal(prelaunch.aborted, false);
+  assert.equal(requests.length, 0);
+  grant.resolve(true);
+  const execution = await running.promise;
+  t.mock.timers.tick(179_000);
+  assert.equal(execution.aborted, false);
+  t.mock.timers.tick(1_000);
+  assert.equal(execution.aborted, true);
+  assert.deepEqual(await pending, {
+    verdict: "timeout",
+    cleanup: { kind: "reconcile_container", name: requests[0]?.name },
+  });
+  reply.resolve(red);
+});
+
 test("sends only bounded execution metadata to the launcher", async () => {
   const { docker, calls } = fakeDocker({
     async startAndWait(_id, payload) {

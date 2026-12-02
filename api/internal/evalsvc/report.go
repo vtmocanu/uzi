@@ -331,14 +331,7 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 			}
 		}
 		if grading || attached {
-			switch {
-			case count.Passes < count.Denominator:
-				count.AllTrialsPassed = "no"
-			case count.Ungraded != 0 || count.Pending != 0 || count.Denominator == 0:
-				count.AllTrialsPassed = "unavailable"
-			default:
-				count.AllTrialsPassed = "yes"
-			}
+			count.AllTrialsPassed = allTrialsPassed(count)
 		}
 		report.Counts = append(report.Counts, count)
 	}
@@ -346,6 +339,17 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 		return Report{}, err
 	}
 	return report, nil
+}
+
+func allTrialsPassed(count CandidateReport) string {
+	switch {
+	case count.Passes < count.Denominator:
+		return "no"
+	case count.Ungraded != 0 || count.Pending != 0 || count.Denominator == 0:
+		return "unavailable"
+	default:
+		return "yes"
+	}
 }
 
 func addPublicationReport(ctx context.Context, q *store.Queries, owner uuid.UUID, report *Report) error {

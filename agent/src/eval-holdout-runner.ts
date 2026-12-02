@@ -204,7 +204,7 @@ export function createHoldoutRunner(docker: HoldoutDockerClient) {
     }
 
     const deadline = new AbortController();
-    const timeout = setTimeout(() => deadline.abort(), deadlineMs);
+    let timeout = input.trial ? undefined : setTimeout(() => deadline.abort(), deadlineMs);
     const signal = input.signal ? AbortSignal.any([input.signal, deadline.signal]) : deadline.signal;
     let cleanup: HoldoutRunResult["cleanup"] = null;
 
@@ -229,8 +229,15 @@ export function createHoldoutRunner(docker: HoldoutDockerClient) {
           return setupFailed;
         }
 
+        const reservationStarted = performance.now();
         if (!(await docker.reserveLaunch(signal))) return setupFailed;
         signal.throwIfAborted();
+        if (input.trial) {
+          // Use the acknowledged grant as the execution boundary. Charge the
+          // bounded round trip conservatively to leave room for the result RPC.
+          const executionBudget = Math.max(1, deadlineMs - (performance.now() - reservationStarted));
+          timeout = setTimeout(() => deadline.abort(), executionBudget);
+        }
         const name = `uzi-holdout-${randomUUID()}`;
         cleanup = { kind: "reconcile_container", name };
         const container = await docker.create(createRequest(name, image.id, stagePath), signal);

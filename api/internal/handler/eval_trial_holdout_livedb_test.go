@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/forgesvc"
@@ -29,12 +30,21 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
-const holdoutTrialOverlay = "private_probe.txt"
-const holdoutTrialPrivateText = "synthetic holdout assertion contents"
+const (
+	holdoutTrialOverlay     = "private_probe/check.txt"
+	holdoutTrialContentMark = "synthetic holdout assertion contents"
+	holdoutTrialPrivateText = holdoutTrialContentMark + ": candidate fixes the issue"
+	holdoutTrialAssertion   = "Fixture.privateCheck"
+	holdoutTrialIssueBody   = "Public behavior: repair the sample implementation."
+)
 
 type holdoutTrialForge struct {
 	evalFlowForge
 	base string
+}
+
+func (*holdoutTrialForge) GetIssue(_ context.Context, _, iid int64) (forge.Issue, error) {
+	return forge.Issue{IID: iid, State: "opened", Title: "Eval issue", Description: holdoutTrialIssueBody}, nil
 }
 
 func (f *holdoutTrialForge) LookupCommit(context.Context, int64, string) (string, error) {
@@ -46,10 +56,10 @@ type holdoutTrialGitArtifact struct {
 	tree, neutral string
 }
 
-func holdoutTrialGitFixtures(t *testing.T) (string, string, [2]holdoutTrialGitArtifact) {
+func holdoutTrialGitFixtures(t *testing.T) (string, string, string, [2]holdoutTrialGitArtifact) {
 	t.Helper()
 	dir := t.TempDir()
-	env := isolatedGitEnv(t)
+	env := append(isolatedGitEnv(t), "TMPDIR="+os.Getenv("TMPDIR"))
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	git := func(input string, args ...string) []byte {
@@ -63,17 +73,21 @@ func holdoutTrialGitFixtures(t *testing.T) (string, string, [2]holdoutTrialGitAr
 		return out
 	}
 	git("", "init", "--bare", "--object-format=sha1", "--template=")
-	tree := func(sample, probe string) string {
+	tree := func(sample string, conflict bool) string {
 		t.Helper()
 		blob := func(content string) string {
 			t.Helper()
 			return strings.TrimSpace(string(git(content+"\n", "hash-object", "-w", "--stdin")))
 		}
 		input := "100644 blob " + blob(sample) + "\tsample.txt\n"
-		input += "100644 blob " + blob(probe) + "\t" + holdoutTrialOverlay + "\n"
+		input += "100644 blob " + blob(holdoutTrialDependency) + "\toffline-requirement.txt\n"
+		if conflict {
+			// A public file blocks the private overlay's parent directory.
+			input += "100644 blob " + blob("candidate blocks the overlay directory") + "\tprivate_probe\n"
+		}
 		return strings.TrimSpace(string(git(input, "mktree")))
 	}
-	baseTree := tree("base implementation", "public check")
+	baseTree := tree("base implementation", false)
 	baseCommit := fmt.Sprintf("tree %s\nauthor Fixture <fixture@example.test> 1 +0000\ncommitter Fixture <fixture@example.test> 1 +0000\n\nbase\n", baseTree)
 	base := strings.TrimSpace(string(git(baseCommit, "hash-object", "-w", "-t", "commit", "--stdin")))
 	basePack := git(base+"\n", "pack-objects", "--stdout", "--revs")
@@ -83,8 +97,8 @@ func holdoutTrialGitFixtures(t *testing.T) (string, string, [2]holdoutTrialGitAr
 	}
 	var artifacts [2]holdoutTrialGitArtifact
 	for i, candidateTree := range []string{
-		tree("candidate fixes the issue", "public check"),
-		tree("base implementation", "candidate edits the overlay target"),
+		tree("candidate fixes the issue", false),
+		tree("base implementation", true),
 	} {
 		commit := fmt.Sprintf("tree %s\nparent %s\nauthor Uzi Eval <eval@uzi.invalid> 0 +0000\ncommitter Uzi Eval <eval@uzi.invalid> 0 +0000\n\nEval artifact\n", candidateTree, base)
 		neutral := strings.TrimSpace(string(git(commit, "hash-object", "-w", "-t", "commit", "--stdin")))
@@ -95,12 +109,12 @@ func holdoutTrialGitFixtures(t *testing.T) (string, string, [2]holdoutTrialGitAr
 		}
 		artifacts[i] = holdoutTrialGitArtifact{patch: patch, pack: pack, tree: candidateTree, neutral: neutral}
 	}
-	return base, packFile, artifacts
+	return base, baseTree, packFile, artifacts
 }
 
 func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 	fixture, _, pool := cliLiveDB(t)
-	base, basePack, artifacts := holdoutTrialGitFixtures(t)
+	base, baseTree, basePack, artifacts := holdoutTrialGitFixtures(t)
 
 	fixture.cfg.WorkerHostingEnabled = true
 	fixture.cfg.ControllerTokenSHA256 = jointoken.Hash(testControllerToken)
@@ -141,7 +155,8 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 
 	settingstest.Set(t, pool, evalsvc.HoldoutsEnabledKey, "true")
 	image := fmt.Sprintf("sha256:%x", sha256.Sum256(owner[:]))
-	cliMustExec(t, pool, `INSERT INTO eval_holdout_images (digest) VALUES ($1)`, image)
+	missingImage := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(owner.String()+":missing")))
+	cliMustExec(t, pool, `INSERT INTO eval_holdout_images (digest) VALUES ($1), ($2)`, image, missingImage)
 	t.Cleanup(func() {
 		cliMustExec(t, pool, `DELETE FROM eval_holdout_provisions WHERE attempt_id IN
 			(SELECT a.id FROM eval_holdout_attempts a JOIN evals e ON e.id=a.eval_id WHERE e.owner_user_id=$1)`, owner)
@@ -149,9 +164,10 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 		cliMustExec(t, pool, `DELETE FROM evals WHERE owner_user_id=$1`, owner)
 		cliMustExec(t, pool, `DELETE FROM runs WHERE user_id=$1`, owner)
 		cliMustExec(t, pool, `DELETE FROM workers WHERE user_id=$1`, owner)
-		cliMustExec(t, pool, `DELETE FROM eval_holdout_images WHERE digest=$1`, image)
+		cliMustExec(t, pool, `DELETE FROM eval_holdout_images WHERE digest IN ($1, $2)`, image, missingImage)
 	})
 
+	executables := newHoldoutTrialExecutables(t, router, ownerToken, basePack, image, missingImage)
 	callOwner := func(method, path, body string, status int) *httptest.ResponseRecorder {
 		t.Helper()
 		rec := bearerReqBody(router, method, path, ownerToken, body)
@@ -169,14 +185,18 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 	}
 	evalPath := "/api/evals/" + draft.ID.String()
 	holdoutPath := evalPath + "/holdout"
-	manifest := fmt.Sprintf(`{"version":1,"files":[{"path":%q,"content":%q}],"build_argv":["build"],"test_argv":["test","{UZI_JUNIT_PATH}"],"image_digest":%q,"assertion":"Fixture.privateCheck"}`,
-		holdoutTrialOverlay, holdoutTrialPrivateText, image)
-	attachment := decodeHoldoutReply[evalsvc.HoldoutMetadata](t, callOwner(http.MethodPut, holdoutPath, manifest, http.StatusOK))
-	if attachment.Revision != draft.Revision+1 || attachment.BaseSHA != base || attachment.ImageDigest != image {
-		t.Fatal("attachment was not pinned to the draft revision, base and image")
+	attach := func(digest string, revision int32) (holdoutRouteFixture, evalsvc.HoldoutMetadata) {
+		t.Helper()
+		manifest := fmt.Sprintf(`{"version":1,"files":[{"path":%q,"content":%q}],"build_argv":["build","--offline"],"test_argv":["test","{UZI_JUNIT_PATH}"],"image_digest":%q,"assertion":%q}`,
+			holdoutTrialOverlay, holdoutTrialPrivateText, digest, holdoutTrialAssertion)
+		attachment := decodeHoldoutReply[evalsvc.HoldoutMetadata](t, callOwner(http.MethodPut, holdoutPath, manifest, http.StatusOK))
+		if attachment.Revision != revision || attachment.BaseSHA != base || attachment.ImageDigest != digest {
+			t.Fatal("attachment was not pinned to the draft revision, base and image")
+		}
+		return holdoutRouteFixture{router: router, image: digest, manifest: manifest}, attachment
 	}
-	custody := holdoutRouteFixture{router: router, image: image, manifest: manifest}
-	verify := func(result string, missingDependency bool) evalsvc.HoldoutMetadata {
+	custody, attachment := attach(missingImage, draft.Revision+1)
+	verify := func(result, expectation string) evalsvc.HoldoutMetadata {
 		t.Helper()
 		cli := startHoldoutCLIRouteHarness(t, router, holdoutPath, ownerToken, draft.ID)
 		var queued *httptest.ResponseRecorder
@@ -193,9 +213,8 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 			t.Fatal("verification did not return an attempt ID")
 		}
 		placed := custody.place(t, *meta.AttemptID, false)
-		if cli != nil {
-			cli.runWorker(t, *meta.AttemptID, *placed.provision.RunID, *placed.provision.WorkerID, image,
-				placed.token, placed.podUID, baseHoldoutDriverInput{sha: base, missingDependency: missingDependency})
+		if executables.acquisition != "" {
+			executables.runWorker(t, placed, expectation, baseTree)
 		} else {
 			claim := decodeHoldoutReply[evalsvc.HoldoutClaim](t, placed.worker(t, http.MethodPost, "/claim", 0, "", http.StatusOK))
 			if claim.Trial || claim.BaseSHA != base || claim.ClaimGeneration != 1 {
@@ -208,7 +227,7 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 		placed.cleanup(t)
 		receipt := decodeHoldoutReply[evalsvc.HoldoutMetadata](t, callOwner(http.MethodGet, holdoutPath+"?attempt="+meta.AttemptID.String(), "", http.StatusOK))
 		if cli != nil {
-			if missingDependency {
+			if expectation == "dependency_unavailable" {
 				cli.wantMissingDependency(t)
 			} else {
 				cli.wantReceipt(t, receipt)
@@ -217,12 +236,14 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 		return receipt
 	}
 
-	confirmation := fmt.Sprintf(`{"revision":%d,"confirm_grading":true,"confirm_pairwise_grading":true}`, attachment.Revision)
-	missing := verify(`{"verdict":"ungradable","reason":"base_setup_failed","elapsed_ms":13}`, true)
-	if missing.Verification != "ungradable" || missing.Reason != "base_setup_failed" {
+	confirmation := func(revision int32) string {
+		return fmt.Sprintf(`{"revision":%d,"confirm_grading":true,"confirm_pairwise_grading":true}`, revision)
+	}
+	missing := verify(`{"verdict":"ungradable","reason":"base_setup_failed","elapsed_ms":13}`, "dependency_unavailable")
+	if missing.AttemptID == nil || missing.Verification != "ungradable" || missing.Reason != "base_setup_failed" {
 		t.Fatalf("missing offline prerequisite was not recorded: %+v", missing)
 	}
-	refused := callOwner(http.MethodPost, evalPath+"/confirm", confirmation, http.StatusConflict)
+	refused := callOwner(http.MethodPost, evalPath+"/confirm", confirmation(attachment.Revision), http.StatusConflict)
 	if !strings.Contains(refused.Body.String(), "holdout_verification_required") {
 		t.Fatalf("unexpected confirmation refusal: %s", refused.Body.String())
 	}
@@ -235,11 +256,12 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 			t.Fatal("failed base setup admitted trial work")
 		}
 	}
-	red := verify(`{"verdict":"red","elapsed_ms":23,"evidence":{"build_succeeded":true,"exit_code":1,"declared_case":"failed"}}`, false)
+	custody, attachment = attach(image, attachment.Revision+1)
+	red := verify(`{"verdict":"red","elapsed_ms":23,"evidence":{"build_succeeded":true,"exit_code":7,"declared_case":"failed"}}`, "failed")
 	if red.Verification != "red" || red.AttemptID == nil || *red.AttemptID == *missing.AttemptID {
 		t.Fatalf("retry did not verify red on the base: %+v", red)
 	}
-	running := decodeHoldoutReply[evalsvc.View](t, callOwner(http.MethodPost, evalPath+"/confirm", confirmation, http.StatusOK))
+	running := decodeHoldoutReply[evalsvc.View](t, callOwner(http.MethodPost, evalPath+"/confirm", confirmation(attachment.Revision), http.StatusOK))
 	if running.Status != "running" || len(running.Trials) != len(artifacts) {
 		t.Fatalf("verified draft did not admit two trials: %+v", running)
 	}
@@ -262,8 +284,8 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 	for i, trial := range running.Trials {
 		claim := modelWorker.claim(t, "eval_trial")
 		runID := uuid.MustParse(claim.RunID)
-		if claim.EvalTrial == nil || claim.EvalTrial.BaseSHA != base {
-			t.Fatal("ordinary trial claim omitted the pinned base")
+		if claim.EvalTrial == nil || claim.EvalTrial.BaseSHA != base || claim.IssueDescription != holdoutTrialIssueBody {
+			t.Fatal("ordinary trial claim omitted the pinned base or public issue body")
 		}
 		row, err := fixture.q.GetEvalTrialByRun(ctx, pgconv.UUID(runID))
 		if err != nil || row.ID != trial.ID {
@@ -297,7 +319,6 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 		t.Fatalf("eval should wait for both holdouts after grading: status=%q grades=%d", pending.Status, len(pending.Grades))
 	}
 
-	executables := newHoldoutTrialExecutables(t, router, ownerToken, basePack)
 	for i, trial := range running.Trials {
 		var attempt uuid.UUID
 		if err := pool.QueryRow(ctx, `SELECT id FROM eval_holdout_attempts
@@ -307,7 +328,8 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 		placed := custody.place(t, attempt, true)
 		expectation := []string{"pass", "overlay_conflict"}[i]
 		if executables.acquisition != "" {
-			executables.runTrialWorker(t, placed, expectation)
+			outcome := []string{"passed", "overlay_conflict"}[i]
+			executables.runWorker(t, placed, outcome, "")
 		} else {
 			placed.runTrial(t, trial.ID, base, frozen[i], artifacts[i].patch, expectation)
 		}
@@ -320,7 +342,14 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 			t.Fatalf("wrong custody milestones for %s: artifact=%v bundle=%v stage=%v launch=%v err=%v",
 				expectation, artifactVerified, bundleValidated, stageVerified, launched, err)
 		}
+		holdoutRunID := *placed.provision.RunID
 		placed.cleanup(t)
+		archives := callOwner(http.MethodGet, "/api/runs/"+holdoutRunID.String()+"/archives", "", http.StatusOK)
+		summary := decodeHoldoutReply[apitypes.RecoveryArchiveSummaryDTO](t, archives)
+		if summary.Supported || summary.HasOpenHold || len(summary.Archives) != 0 {
+			t.Fatal("isolated holdout run received ordinary recovery custody")
+		}
+		assertNoHoldoutModelInput(t, "recovery archive summary", archives.Body.Bytes())
 		advance()
 	}
 
@@ -333,7 +362,7 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 	if denied := bearerReq(router, http.MethodGet, evalPath+"/report", foreign); denied.Code != http.StatusNotFound {
 		t.Fatalf("foreign owner report status %d, want 404", denied.Code)
 	}
-	for _, secret := range []string{holdoutTrialPrivateText, "Fixture.privateCheck"} {
+	for _, secret := range []string{holdoutTrialOverlay, holdoutTrialContentMark, holdoutTrialAssertion} {
 		var leaked bool
 		if err := pool.QueryRow(ctx, `SELECT EXISTS (
 			SELECT 1 FROM notifications WHERE user_id=$1 AND
@@ -386,7 +415,9 @@ func (w holdoutReportModelWorker) call(t *testing.T, method, suffix string, gene
 
 func (w holdoutReportModelWorker) claim(t *testing.T, kind string) workersvc.ClaimPayload {
 	t.Helper()
-	claim := decodeHoldoutReply[workersvc.ClaimPayload](t, w.call(t, http.MethodPost, "/runs/claim", 0, "", http.StatusOK))
+	rec := w.call(t, http.MethodPost, "/runs/claim", 0, "", http.StatusOK)
+	claim := decodeHoldoutReply[workersvc.ClaimPayload](t, rec)
+	assertNoHoldoutModelInput(t, kind+" claim", rec.Body.Bytes())
 	if claim.Kind != kind || claim.ClaimGeneration != 1 || claim.RunID == "" {
 		t.Fatalf("model worker claimed kind %q, want %q, generation %d", claim.Kind, kind, claim.ClaimGeneration)
 	}
@@ -423,7 +454,17 @@ func (w holdoutReportModelWorker) grade(t *testing.T, pairwise bool) {
 		t.Fatalf("model worker received wrong grading mode for pairwise=%v", pairwise)
 	}
 	prefix := "/runs/" + claim.RunID
-	w.call(t, http.MethodGet, prefix+"/eval-grade-input", claim.ClaimGeneration, "", http.StatusOK)
+	rec := w.call(t, http.MethodGet, prefix+"/eval-grade-input", claim.ClaimGeneration, "", http.StatusOK)
+	input := decodeHoldoutReply[evalsvc.GradeInput](t, rec)
+	if !strings.Contains(input.Prompt, holdoutTrialIssueBody) {
+		t.Fatalf("grader input omitted the public issue body (pairwise=%v)", pairwise)
+	}
+	assertNoHoldoutModelInput(t, "grader input", rec.Body.Bytes())
+	assertNoHoldoutModelInput(t, "grader prompt", []byte(input.Prompt))
+	assertNoHoldoutModelInput(t, "grader patch", input.Patch)
+	for _, artifact := range input.Artifacts {
+		assertNoHoldoutModelInput(t, "pairwise grader patch", artifact.Patch)
+	}
 	result := `{"rubric_version":1,"verdict":"pass","criteria":{
 		"solves_issue":{"score":5,"evidence":"fixture"},"acceptance_criteria":{"score":4,"evidence":"fixture"},
 		"correctness":{"score":4,"evidence":"fixture"},"tests":{"score":4,"evidence":"fixture"},
@@ -434,9 +475,18 @@ func (w holdoutReportModelWorker) grade(t *testing.T, pairwise bool) {
 	w.call(t, http.MethodPost, prefix+"/eval-grade-result", claim.ClaimGeneration, result, http.StatusNoContent)
 }
 
+func assertNoHoldoutModelInput(t *testing.T, input string, raw []byte) {
+	t.Helper()
+	for _, private := range []string{holdoutTrialOverlay, holdoutTrialContentMark, holdoutTrialAssertion} {
+		if bytes.Contains(raw, []byte(private)) {
+			t.Fatalf("%s exposed private holdout material", input)
+		}
+	}
+}
+
 func assertHoldoutTrialReport(t *testing.T, raw []byte, id uuid.UUID, frozen [2]evalsvc.TrialHoldoutProof) {
 	t.Helper()
-	for _, private := range []string{holdoutTrialOverlay, holdoutTrialPrivateText, "Fixture.privateCheck", "synthetic-holdout-forge"} {
+	for _, private := range []string{holdoutTrialOverlay, holdoutTrialContentMark, holdoutTrialAssertion, "synthetic-holdout-forge"} {
 		if bytes.Contains(raw, []byte(private)) {
 			t.Fatal("report exposed private holdout or source material")
 		}

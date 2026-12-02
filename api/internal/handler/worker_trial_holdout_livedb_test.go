@@ -55,6 +55,7 @@ func TestTrialHoldoutResultSettlementMatrixLiveDB(t *testing.T) {
 		{"overlay conflict", "ungradable", "overlay_conflict", "", false},
 		{"timeout", "ungradable", "timeout", "", true},
 		{"lost launch reply", "ungradable", "timeout", "", true},
+		{"cleanup before spend settlement", "ungradable", "timeout", "", true},
 		{"oom", "ungradable", "oom", "", true},
 		{"invalid report", "ungradable", "setup_failed", `,"evidence":{"build_succeeded":true,"exit_code":1,"declared_case":"invalid"}`, true},
 		{"other setup failure", "ungradable", "setup_failed", "", false},
@@ -121,14 +122,23 @@ func TestTrialHoldoutResultSettlementMatrixLiveDB(t *testing.T) {
 				p.worker(t, http.MethodPost, "/stage-verified", claim.ClaimGeneration, string(body), http.StatusNoContent)
 				p.worker(t, http.MethodPost, "/launch", claim.ClaimGeneration, "", http.StatusOK)
 			}
-			if tc.name == "lost launch reply" {
+			cleanupFirst := tc.name == "cleanup before spend settlement"
+			if tc.name == "lost launch reply" || cleanupFirst {
 				// The committed reservation survived while the worker never
 				// reached Docker create. A fresh service resumes from the DB.
 				p.worker(t, http.MethodPost, "/launch", claim.ClaimGeneration, "", http.StatusConflict)
 				cliMustExec(t, pool, `UPDATE eval_holdout_attempts SET deadline_at=clock_timestamp()-interval '1 second' WHERE id=$1`, attempt)
+				if cleanupFirst {
+					p.cleanup(t)
+					cliMustExec(t, pool, `UPDATE evals SET spend_threshold_usd=0 WHERE id=$1`, eval.ID)
+				}
 				restarted := evalsvc.New(pool, nil, nil)
 				must(restarted.Advance(ctx, owner, eval.ID))
-				p.worker(t, http.MethodPost, "/result", claim.ClaimGeneration, result, http.StatusConflict)
+				status := http.StatusConflict
+				if cleanupFirst {
+					status = http.StatusUnauthorized
+				}
+				p.worker(t, http.MethodPost, "/result", claim.ClaimGeneration, result, status)
 			} else {
 				p.worker(t, http.MethodPost, "/result", claim.ClaimGeneration, result, http.StatusNoContent)
 			}
@@ -141,7 +151,9 @@ func TestTrialHoldoutResultSettlementMatrixLiveDB(t *testing.T) {
 			if verdict != tc.verdict || reason != tc.reason || status != "completed" || !finished {
 				t.Fatalf("outcome %s/%s and eval %s (finished %t)", verdict, reason, status, finished)
 			}
-			p.cleanup(t)
+			if !cleanupFirst {
+				p.cleanup(t)
+			}
 		})
 	}
 }

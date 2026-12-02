@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,12 +19,15 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 )
 
+const holdoutTrialDependency = "fixture-package-v1"
+
 type holdoutTrialExecutables struct {
 	cli, acquisition                  string
 	url, caFile, ownerToken, basePack string
+	offlineImages                     string
 }
 
-func newHoldoutTrialExecutables(t *testing.T, router http.Handler, ownerToken, basePack string) holdoutTrialExecutables {
+func newHoldoutTrialExecutables(t *testing.T, router http.Handler, ownerToken, basePack, image, missingImage string) holdoutTrialExecutables {
 	t.Helper()
 	h := holdoutTrialExecutables{
 		cli:         os.Getenv("UZI_HOLDOUT_E2E_CLI"),
@@ -36,8 +40,17 @@ func newHoldoutTrialExecutables(t *testing.T, router http.Handler, ownerToken, b
 	if h.cli != "" && !filepath.IsAbs(h.cli) {
 		t.Fatal("UZI_HOLDOUT_E2E_CLI must name an absolute executable path")
 	}
-	if h.acquisition != "" && !filepath.IsAbs(h.acquisition) {
-		t.Fatal("UZI_HOLDOUT_E2E_ACQUISITION must name an absolute test executable path")
+	if !filepath.IsAbs(h.acquisition) {
+		t.Fatal("mounted M2 proof requires UZI_HOLDOUT_E2E_ACQUISITION to name an absolute test executable path")
+	}
+	h.offlineImages = t.TempDir()
+	for _, digest := range []string{image, missingImage} {
+		if err := os.Mkdir(filepath.Join(h.offlineImages, digest), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(h.offlineImages, image, holdoutTrialDependency), []byte("offline package v1\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	server := httptest.NewTLSServer(router)
 	t.Cleanup(server.Close)
@@ -49,7 +62,7 @@ func newHoldoutTrialExecutables(t *testing.T, router http.Handler, ownerToken, b
 	return h
 }
 
-func (h holdoutTrialExecutables) runTrialWorker(t *testing.T, placed *placedHoldoutRouteFixture, expectation string) {
+func (h holdoutTrialExecutables) runWorker(t *testing.T, placed *placedHoldoutRouteFixture, expectation, baseTree string) {
 	t.Helper()
 	agentDir, err := filepath.Abs("../../../agent")
 	if err != nil {
@@ -61,9 +74,18 @@ func (h holdoutTrialExecutables) runTrialWorker(t *testing.T, placed *placedHold
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "node", "--import", "tsx", "test/fixtures/holdout-trial-route-driver.ts", //nolint:gosec // Fixed fixture with synthetic placement arguments.
-		placed.provision.AttemptID.String(), placed.provision.RunID.String(), placed.provision.WorkerID.String(), placed.image, evalsvc.HoldoutTrialProfile)
+	driver := "test/fixtures/holdout-route-driver.ts"
+	if baseTree == "" {
+		driver = "test/fixtures/holdout-trial-route-driver.ts"
+	}
+	args := []string{"--import", "tsx", driver,
+		placed.provision.AttemptID.String(), placed.provision.RunID.String(), placed.provision.WorkerID.String(), placed.image}
+	if baseTree == "" {
+		args = append(args, evalsvc.HoldoutTrialProfile)
+	}
+	cmd := exec.CommandContext(ctx, "node", args...) //nolint:gosec // Fixed fixture with synthetic placement arguments.
 	cmd.Dir = agentDir
+	acquisitionDir, stageDir := holdoutTrialPrivateDir(t), holdoutTrialPrivateDir(t)
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
 		"TMPDIR=" + os.Getenv("TMPDIR"),
@@ -73,13 +95,28 @@ func (h holdoutTrialExecutables) runTrialWorker(t *testing.T, placed *placedHold
 		"UZI_WORKER_TOKEN_FILE=" + tokenFile,
 		"DOCKER_HOST=unix:///run/dind/docker.sock",
 		"UZI_HOLDOUT_FIXTURE_ACQUISITION_BINARY=" + h.acquisition,
-		"UZI_HOLDOUT_FIXTURE_ACQUISITION_ROOT=" + holdoutTrialPrivateDir(t),
+		"UZI_HOLDOUT_FIXTURE_ACQUISITION_ROOT=" + acquisitionDir,
 		"UZI_HOLDOUT_FIXTURE_PACK=" + h.basePack,
-		"UZI_HOLDOUT_FIXTURE_STAGE=" + holdoutTrialPrivateDir(t),
+		"UZI_HOLDOUT_FIXTURE_STAGE=" + stageDir,
+		"UZI_HOLDOUT_FIXTURE_OFFLINE_IMAGES=" + h.offlineImages,
 		"UZI_HOLDOUT_FIXTURE_EXPECTATION=" + expectation,
 	}
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("one-shot worker failed for %s: %v", expectation, err)
+	if baseTree != "" {
+		cmd.Env = append(cmd.Env, "UZI_HOLDOUT_FIXTURE_BASE_TREE="+baseTree)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("one-shot worker failed for %s: %v\n%s", expectation, err, out)
+	}
+	t.Logf("Node worker produced %s from the reconstructed fixture", expectation)
+	// Simulate removal of this attempt's local volumes before the fake
+	// controller acknowledges their deletion.
+	for _, dir := range []string{acquisitionDir, stageDir} {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("attempt volume remains after fixture teardown: %v", err)
+		}
 	}
 }
 
@@ -120,7 +157,8 @@ func (h holdoutTrialExecutables) assertReports(t *testing.T, id uuid.UUID, asser
 	}
 	assertReport(run("--json"))
 	rendered := string(run())
-	for _, private := range []string{holdoutTrialOverlay, holdoutTrialPrivateText, "Fixture.privateCheck", "synthetic-holdout-forge"} {
+	t.Log("compiled CLI retrieved the joined report in text and JSON")
+	for _, private := range []string{holdoutTrialOverlay, holdoutTrialContentMark, holdoutTrialAssertion, "synthetic-holdout-forge"} {
 		if strings.Contains(rendered, private) {
 			t.Fatal("CLI report exposed private holdout or source material")
 		}

@@ -2,8 +2,10 @@ package evalsvc
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,6 +23,8 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/pushbroker"
+	"github.com/vtmocanu/uzi/api/internal/secretbox"
+	"github.com/vtmocanu/uzi/api/internal/settings/settingstest"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
@@ -517,6 +521,104 @@ func TestPublicationAdmissionImplicitBasePolicyLiveDB(t *testing.T) {
 	}
 	if _, err := q.GetEvalPublicationSettings(ctx, store.GetEvalPublicationSettingsParams{EvalID: draft.ID, OwnerUserID: owner}); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("opt-out retained draft settings: %v", err)
+	}
+}
+
+func TestPublicationBaseRefreshRetiresHoldoutLiveDB(t *testing.T) {
+	for _, verified := range []bool{false, true} {
+		t.Run(fmt.Sprintf("verified=%t", verified), func(t *testing.T) {
+			f := newPublicationAdmissionFixture(t)
+			ctx := t.Context()
+			baseA, baseB := strings.Repeat("a", 40), strings.Repeat("b", 40)
+			target := baseA
+			src := &publicationSourceFixture{sourceFixture: sourceFixture{
+				base: baseA, issue: forge.Issue{IID: 9, State: "opened"},
+				draftRepo: forge.DraftRepository{ID: 42, Visibility: forge.RepositoryPrivate, Path: "g/eval", TargetRef: "refs/heads/main"},
+			}, draftHead: func() (string, error) { return target, nil }}
+			q := store.New(f.pool)
+			svc := New(f.pool, src, workersvc.New(q, nil, workersvc.Params{}))
+			settingstest.Set(t, f.pool, HoldoutsEnabledKey, "true")
+			key := sha256.Sum256(f.repo[:])
+			box, err := secretbox.New(key[:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			image := fmt.Sprintf("sha256:%x", key)
+			f.exec(`INSERT INTO eval_holdout_images (digest) VALUES ($1)`, image)
+			t.Cleanup(func() {
+				execHoldoutPlacement(t, context.Background(), f.pool,
+					`DELETE FROM eval_holdout_attempts WHERE eval_id IN (SELECT id FROM evals WHERE owner_user_id=$1)`, f.owner)
+				execHoldoutPlacement(t, context.Background(), f.pool, `DELETE FROM eval_holdout_images WHERE digest=$1`, image)
+			})
+			draft, err := svc.Create(ctx, f.owner, CreateRequest{
+				RepoID: f.repo, IssueIID: 9, IdempotencyKey: uuid.NewString(), Publish: "draft-pr",
+				LeadReviewer: &ReviewerRequest{Harness: "claude", Model: "sonnet"},
+				Candidates:   []Candidate{{Label: "a", Harness: "claude", Model: "sonnet", Trials: 1}, {Label: "b", Harness: "claude", Model: "sonnet", Trials: 1}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			manifest := fmt.Sprintf(`{"version":1,"files":[],"build_argv":["build"],"test_argv":["test","{UZI_JUNIT_PATH}"],"image_digest":%q,"assertion":"Suite.Case"}`, image)
+			upload := func() HoldoutMetadata {
+				t.Helper()
+				meta, err := svc.PutHoldout(ctx, f.owner, draft.ID, strings.NewReader(manifest), box)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return meta
+			}
+			verifyRed := func() {
+				t.Helper()
+				meta, err := svc.RequestHoldoutVerification(ctx, f.owner, draft.ID)
+				if err != nil || meta.AttemptID == nil {
+					t.Fatalf("verification admission: %+v, %v", meta, err)
+				}
+				f.exec(`UPDATE eval_holdout_attempts SET state='finished' WHERE id=$1`, *meta.AttemptID)
+				f.exec(`INSERT INTO eval_holdout_results (attempt_id,verdict,elapsed_ms) VALUES ($1,'red',1)`, *meta.AttemptID)
+			}
+			refresh := func(revision int32, wantBase string) View {
+				t.Helper()
+				view, err := svc.Confirm(ctx, f.owner, draft.ID, revision, true, false, true)
+				if err != nil || view.Status != "draft" || view.Revision != revision+1 ||
+					view.AdmissionSummary.Publication == nil || view.AdmissionSummary.Publication.BaseSHA != wantBase {
+					t.Fatalf("refresh = %+v, %v, want draft on %s", view, err, wantBase)
+				}
+				frozen, err := q.GetEvalPublicationSettings(ctx, store.GetEvalPublicationSettingsParams{EvalID: draft.ID, OwnerUserID: f.owner})
+				if err != nil || frozen.EvalRevision != view.Revision {
+					t.Fatalf("publication settings not frozen to refreshed revision: %+v, %v", frozen, err)
+				}
+				return view
+			}
+			meta := upload()
+			if verified {
+				verifyRed()
+			}
+			target, src.draftRepo.TargetRef = baseB, "refs/heads/next"
+			moved := refresh(meta.Revision, baseB)
+			if _, err := svc.RequestHoldoutVerification(ctx, f.owner, draft.ID); !errors.Is(err, ErrHoldoutReupload) {
+				t.Fatalf("verify against changed base: %v", err)
+			}
+			var charged, expectedCharges int32
+			if verified {
+				expectedCharges = 1
+			}
+			if err := f.pool.QueryRow(ctx, `SELECT verification_attempts FROM eval_holdouts WHERE eval_id=$1 AND version=$2`,
+				draft.ID, meta.Version).Scan(&charged); err != nil || charged != expectedCharges {
+				t.Fatalf("stale verification charged another attempt: count=%d, err=%v", charged, err)
+			}
+			target, src.draftRepo.TargetRef = baseA, "refs/heads/main"
+			returned := refresh(moved.Revision, baseA)
+			if _, err := svc.Confirm(ctx, f.owner, draft.ID, returned.Revision, true, false, true); !errors.Is(err, ErrHoldoutReupload) {
+				t.Fatalf("returning to base revived retired attachment: %v", err)
+			}
+			replacement := upload()
+			verifyRed()
+			reviewed := refresh(replacement.Revision, baseA)
+			confirmed, err := svc.Confirm(ctx, f.owner, draft.ID, reviewed.Revision, true, false, true)
+			if err != nil || confirmed.Status != "running" {
+				t.Fatalf("revision-only refresh invalidated current receipt: %+v, %v", confirmed, err)
+			}
+		})
 	}
 }
 
