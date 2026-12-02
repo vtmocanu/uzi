@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
@@ -52,6 +53,9 @@ const recoveryWaitEvidenceMaxMore = 999
 
 // recoveryWaitEvidenceTimeout bounds the after-response write of one evidence record.
 const recoveryWaitEvidenceTimeout = 2 * time.Second
+
+// sqlStateSerializationFailure is the SQLSTATE of a serialization failure (40001).
+const sqlStateSerializationFailure = "40001"
 
 // The fixed drop codes. A violation logs one of these with the run id and nothing the worker sent.
 const (
@@ -345,8 +349,8 @@ func (s *Service) queueRecoveryWaitEvidence(ctx context.Context, req StateReques
 
 // storeRecoveryWaitEvidence is the job: one guarded upsert on the pool, never the park's
 // transaction, under its own timeout that survives the request's cancellation. A failure, a timeout
-// and a no-op (0 rows: the run moved on or the pairing no longer holds) only log a fixed code. It
-// is never retried.
+// and a no-op (0 rows: the run moved on or the pairing no longer holds, or a 40001 serialization
+// failure) only log a fixed message with the run id. It is never retried.
 func (s *Service) storeRecoveryWaitEvidence(base context.Context, runID uuid.UUID, stamp int32, ev RecoveryWaitEvidence) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -367,9 +371,14 @@ func (s *Service) storeRecoveryWaitEvidence(base context.Context, runID uuid.UUI
 		}
 	}
 	rows, err := s.q.UpsertRunRecoveryWaitEvidence(ctx, params)
+	var pgErr *pgconn.PgError
 	switch {
 	case err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
 		slog.Warn("recovery wait evidence: write timed out", "run", runID)
+	case err != nil && errors.As(err, &pgErr) && pgErr.Code == sqlStateSerializationFailure:
+		// A serialization failure means the run moved under the write: the same outcome as 0 rows,
+		// logged as the no-op it is.
+		slog.Info("recovery wait evidence: write was a no-op (serialization failure)", "run", runID)
 	case err != nil:
 		slog.Warn("recovery wait evidence: write failed", "run", runID)
 	case rows == 0:
@@ -401,6 +410,8 @@ func (s *Service) RecoveryWaitEvidenceForOwner(ctx context.Context, viewerID uui
 	if err != nil {
 		return "", nil, fmt.Errorf("read recovery wait evidence: %w", err)
 	}
+	// Load-bearing, do not remove: the upsert guard sees only its own snapshot, so this stamp and
+	// pairing check is what hides another episode's row.
 	if row.RecoveryWaitCount != run.RecoveryWaitCount || !validEvidenceReason(row.Reason) ||
 		evidenceDetailForReason(row.Reason) != run.RecoveryWaitDetail.String {
 		return "", nil, nil

@@ -641,6 +641,28 @@ func TestRunRecoveryWaitEvidenceQueriesLiveDB(t *testing.T) {
 				t.Fatalf("variable = %q, want it omitted", got.FindingVariable.String)
 			}
 		})
+		// The statement drops an AWS access-key-id shaped name itself, so a caller that skipped the
+		// worker validator cannot store one even when the name is a secret receipt of this run. The
+		// shapes are assembled at runtime so no token-shaped literal sits in source.
+		for _, prefix := range []string{"AK", "AS"} {
+			shaped := "MY_" + prefix + "IA" + "ABCDEFGHIJ" + "KLMNOP"
+			t.Run("a secret receipt named with a "+prefix+"IA key shape is dropped and the rest is written", func(t *testing.T) {
+				run := e.parkedRun(t, rrweActive, 1)
+				receipt(run, e.user, shaped, 1, true)
+				got := write(run, runEnv(shaped))
+				if got.FindingVariable.Valid || rrweNullable(got.FindingRuleID) != "uzi-run-env" || rrweNullable(got.FindingCommit) != "0123456789ab" {
+					t.Fatalf("row = %+v, want the variable omitted and the finding kept", got)
+				}
+			})
+		}
+		t.Run("a secret receipt whose name is one character short of a key shape is kept", func(t *testing.T) {
+			near := "MY_AK" + "IA" + "ABCDEFGHIJ" + "KLMNO"
+			run := e.parkedRun(t, rrweActive, 1)
+			receipt(run, e.user, near, 1, true)
+			if got := write(run, runEnv(near)); rrweNullable(got.FindingVariable) != near {
+				t.Fatalf("variable = %q, want %q", rrweNullable(got.FindingVariable), near)
+			}
+		})
 		t.Run("a variable on a rule other than uzi-run-env is dropped, never an error", func(t *testing.T) {
 			run := e.parkedRun(t, rrweActive, 1)
 			receipt(run, e.user, "MY_SECRET", 1, true)

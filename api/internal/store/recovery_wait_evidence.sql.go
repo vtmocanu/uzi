@@ -17,7 +17,7 @@ SELECT e.run_id, e.recovery_wait_count, e.reason, e.finding_commit, e.finding_de
        e.finding_rule_id, e.finding_attribution, e.finding_variable, e.finding_more, e.recorded_at
 FROM run_recovery_wait_evidence e
 JOIN runs r ON r.id = e.run_id
-WHERE e.run_id = $1 AND r.user_id = $2
+WHERE e.run_id = $1::uuid AND r.user_id = $2::uuid
 `
 
 type GetRunRecoveryWaitEvidenceParams struct {
@@ -54,12 +54,13 @@ SELECT r.id, r.recovery_wait_count, $1::text,
        $2::text, $3::text,
        $4::text, $5::text,
        CASE WHEN $4::text = 'uzi-run-env'
+                 AND $6::text !~ '(AK|AS)IA[A-Z0-9]{16}'
                  AND EXISTS (SELECT 1 FROM run_env_receipts e
                               WHERE e.run_id = r.id AND e.name = $6::text AND e.secret)
             THEN $6::text END,
        $7::int, now()
 FROM runs r
-WHERE r.id = $8
+WHERE r.id = $8::uuid
   AND r.recovery_wait_count = $9::int
   AND r.status = 'recovery_wait'
   AND r.recovery_wait_cause = 'retained_recovery_adoption_failed'
@@ -94,12 +95,16 @@ type UpsertRunRecoveryWaitEvidenceParams struct {
 // Issue #4918: diagnostics-only evidence for an adoption-refusal park. Nothing here gates a
 // decision: recovery_wait_detail stays the only value Resume and every SQL fence read.
 // Written by the after-response job of an APPLIED park, never by the park transaction. The SELECT
-// is the whole fence: the run must still be parked at the stamped episode (recovery_wait_count =
-// @stamp), at retained_recovery_adoption_failed, with the detail the reason pairs with, so a
-// stale or unpaired write matches no row (0 rows affected, never an error). The variable is kept
-// only when it names a SECRET delivery receipt of THIS run (retired versions included); otherwise
-// it is omitted and the rest of the record is still written. ON CONFLICT keeps the row monotonic in
-// the stamp: an older stamp that lost a race to a newer park's row updates nothing.
+// filters on the statement's own snapshot: the run must be parked at the stamped episode
+// (recovery_wait_count = @stamp), at retained_recovery_adoption_failed, with the detail the reason
+// pairs with, as that snapshot sees it. A write whose snapshot predates a newer park (or an
+// uncommitted Resume) can therefore still insert a row stamped with the older episode, and the
+// statement can fail (a timeout, 23503 when the run is deleted mid-write, 40001). ON CONFLICT never
+// lets an older stamp replace a newer row. RecoveryWaitEvidenceForOwner shows a row only while its
+// stamp and pairing match the loaded run: that reader check is load-bearing and must not be removed.
+// The variable is kept only when it names a SECRET delivery receipt of THIS run (retired versions
+// included) and holds no AWS access-key-id shape (the worker validator's evidenceAWSKeyIDRE);
+// otherwise it is omitted and the rest of the record is still written.
 func (q *Queries) UpsertRunRecoveryWaitEvidence(ctx context.Context, arg UpsertRunRecoveryWaitEvidenceParams) (int64, error) {
 	result, err := q.db.Exec(ctx, upsertRunRecoveryWaitEvidence,
 		arg.Reason,

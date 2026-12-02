@@ -496,7 +496,9 @@ type Store interface {
 	GetCrossCheckChildProtocol(context.Context, uuid.UUID) (int32, error)
 	TerminalRejectionCustodySnapshot(context.Context, store.TerminalRejectionCustodySnapshotParams) (store.TerminalRejectionCustodySnapshotRow, error)
 	// Issue #4918: diagnostics-only evidence of an adoption-refusal park. The upsert returns rows
-	// affected (0 = stale or unpaired, a no-op); the read is bound to the viewer through the run.
+	// affected (0 = stale or unpaired as the statement's snapshot saw it, a no-op; a stale write can
+	// still insert, so the reader re-checks stamp and pairing); the read is bound to the viewer through
+	// the run.
 	UpsertRunRecoveryWaitEvidence(context.Context, store.UpsertRunRecoveryWaitEvidenceParams) (int64, error)
 	GetRunRecoveryWaitEvidence(context.Context, store.GetRunRecoveryWaitEvidenceParams) (store.RunRecoveryWaitEvidence, error)
 	// Workers.

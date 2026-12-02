@@ -1,10 +1,12 @@
 package workersvc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -619,4 +622,64 @@ func TestQueueRecoveryWaitEvidenceJobContract(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A serialization failure (SQLSTATE 40001) of the evidence write means the run moved under it: it is
+// logged as the no-op it is, never as a failed write. Every other error keeps the failed-write
+// message. Whatever the error, the log carries the run id and none of the error's text.
+func TestStoreRecoveryWaitEvidenceLogsASerializationFailureAsANoOp(t *testing.T) {
+	const noOpMessage = "write was a no-op (serialization failure)"
+	const failedMessage = "recovery wait evidence: write failed"
+	const errorText = "sentinel-error-text-that-must-not-be-logged"
+	parked := store.Run{ID: uuid.New(), RecoveryWaitCount: 2}
+	req := evidenceRequest(RecoveryDetailRemediationProofUnknown, `"proof_unavailable"`, "")
+	logsOf := func(err error) string {
+		t.Helper()
+		var logs bytes.Buffer
+		old := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+		defer slog.SetDefault(old)
+		rr := &recordingRunner{}
+		s := &Service{q: &evidenceStore{err: err}, background: rr.dispatch}
+		s.queueRecoveryWaitEvidence(context.Background(), req, parked)
+		rr.runAll()
+		return logs.String()
+	}
+
+	for name, err := range map[string]error{
+		"a bare 40001":    &pgconn.PgError{Code: "40001", Message: errorText},
+		"a wrapped 40001": fmt.Errorf("upsert: %w", &pgconn.PgError{Code: "40001", Message: errorText}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := logsOf(err)
+			if !strings.Contains(got, noOpMessage) {
+				t.Fatalf("a 40001 was not logged as a no-op: %s", got)
+			}
+			if strings.Contains(got, failedMessage) {
+				t.Errorf("a 40001 was logged as a failed write: %s", got)
+			}
+			if !strings.Contains(got, parked.ID.String()) || strings.Contains(got, errorText) {
+				t.Errorf("the log must carry the run id and not the error text: %s", got)
+			}
+		})
+	}
+
+	// The paired controls: another SQLSTATE and a plain error stay a failed write.
+	for name, err := range map[string]error{
+		"another SQLSTATE": &pgconn.PgError{Code: "23503", Message: errorText},
+		"a plain error":    errors.New(errorText),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := logsOf(err)
+			if !strings.Contains(got, failedMessage) {
+				t.Fatalf("the error was not logged as a failed write: %s", got)
+			}
+			if strings.Contains(got, noOpMessage) {
+				t.Errorf("a non-40001 error was logged as a no-op: %s", got)
+			}
+			if !strings.Contains(got, parked.ID.String()) || strings.Contains(got, errorText) {
+				t.Errorf("the log must carry the run id and not the error text: %s", got)
+			}
+		})
+	}
 }

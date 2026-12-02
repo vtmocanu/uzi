@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -22,8 +23,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
+	"github.com/vtmocanu/uzi/api/internal/capability"
+	"github.com/vtmocanu/uzi/api/internal/clitoken"
+	"github.com/vtmocanu/uzi/api/internal/jointoken"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
 	"github.com/vtmocanu/uzi/api/internal/store"
+	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
 // Issue #4918: the diagnostics-only evidence of an adoption-refusal park, end to end through the real
@@ -75,6 +80,7 @@ func (j *rweJobs) runAll() {
 type rweEnv struct {
 	t      *testing.T
 	h      *Handler
+	router http.Handler
 	pool   *pgxpool.Pool
 	q      *store.Queries
 	jobs   *rweJobs
@@ -87,11 +93,11 @@ type rweEnv struct {
 
 func newRweEnv(t *testing.T) *rweEnv {
 	t.Helper()
-	h, _, pool := cliLiveDB(t)
+	h, router, pool := cliLiveDB(t)
 	jobs := &rweJobs{}
 	h.wsvc.SetTxBeginner(pool)
 	h.wsvc.SetBackground(jobs.dispatch)
-	e := &rweEnv{t: t, h: h, pool: pool, q: store.New(pool), jobs: jobs, owner: cliSeedUser(t, pool, false), admin: cliSeedUser(t, pool, true), worker: uuid.New(), iid: 4918000}
+	e := &rweEnv{t: t, h: h, router: router, pool: pool, q: store.New(pool), jobs: jobs, owner: cliSeedUser(t, pool, false), admin: cliSeedUser(t, pool, true), worker: uuid.New(), iid: 4918000}
 	t.Cleanup(func() {
 		// Cascades the runs and their evidence rows.
 		_, _ = pool.Exec(context.Background(), `DELETE FROM runs WHERE user_id = $1`, e.owner)
@@ -585,12 +591,14 @@ $$`, name, run))
 	})
 }
 
-// A lost-ACK replay of the park, even with another finding and another detail, is refused as a stale
-// claim and rewrites nothing: not the park, not the detail, not the evidence, and queues no job.
+// A lost-ACK replay of the park that carries the same detail and reason but ANOTHER finding is refused
+// as a stale claim (409, disposition stale_claim) and rewrites nothing: not the park, not the stored
+// row, not what the owner is shown, and it queues no job.
 func TestRecoveryWaitEvidenceReplayKeepsTheFirstParkLiveDB(t *testing.T) {
 	e := newRweEnv(t)
 	run := e.runningRun(0)
 	first := rweFinding(`"detector":"exact_value"`, `"rule_id":"uzi-provider-key"`, `"attribution":"scanned_tip"`)
+	other := rweFinding(`"detector":"gitleaks_rule"`, `"rule_id":"generic-api-key"`, `"attribution":"detector_commit"`, `"more":4`)
 	if rec := e.post(run, rweBody(rweActive, `"finding_on_source"`, first)); rec.Code != http.StatusOK {
 		t.Fatalf("park = %d %s", rec.Code, rec.Body.String())
 	}
@@ -599,19 +607,43 @@ func TestRecoveryWaitEvidenceReplayKeepsTheFirstParkLiveDB(t *testing.T) {
 	if !ok {
 		t.Fatal("no evidence row after the first park")
 	}
+	shown := func() string {
+		t.Helper()
+		dto := e.detail(e.owned(), run, RunDetailOptions{})
+		b, err := json.Marshal(struct {
+			Reason  *string
+			Finding *apitypes.RecoveryWaitFindingDTO
+		}{dto.RecoveryWaitReason, dto.RecoveryWaitFinding})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	shownBefore := shown()
+	if !strings.Contains(shownBefore, `"uzi-provider-key"`) || !strings.Contains(shownBefore, `"scanned_tip"`) {
+		t.Fatalf("the owner does not see the first finding: %s", shownBefore)
+	}
 
-	replay := e.post(run, rweBody(rweUnknown, `"proof_unavailable"`, ""))
+	replay := e.post(run, rweBody(rweActive, `"finding_on_source"`, other))
 	if replay.Code != http.StatusConflict {
 		t.Fatalf("replayed park = %d, want 409; body=%.200s", replay.Code, replay.Body.String())
+	}
+	var refusal struct {
+		Disposition string `json:"disposition"`
+	}
+	if err := json.Unmarshal(replay.Body.Bytes(), &refusal); err != nil || refusal.Disposition != "stale_claim" {
+		t.Fatalf("replayed park disposition = %q (%v), want stale_claim; body=%.200s", refusal.Disposition, err, replay.Body.String())
 	}
 	if e.jobs.queued() != 0 {
 		t.Fatalf("a refused replay queued %d job(s)", e.jobs.queued())
 	}
 	e.jobs.runAll()
 	after, ok := e.evidence(run)
-	if !ok || after.RecoveryWaitCount != before.RecoveryWaitCount || after.Reason != before.Reason ||
-		after.FindingRuleID != before.FindingRuleID || after.FindingAttribution != before.FindingAttribution || !after.RecordedAt.Time.Equal(before.RecordedAt.Time) {
-		t.Fatalf("the replay changed the evidence: %+v -> %+v", before, after)
+	if !ok || !reflect.DeepEqual(after, before) {
+		t.Fatalf("the replay changed the stored evidence: %+v -> %+v", before, after)
+	}
+	if got := shown(); got != shownBefore {
+		t.Fatalf("the replay changed what the owner is shown:\n before %s\n after  %s", shownBefore, got)
 	}
 	if r := e.run(run); r.RecoveryWaitDetail.String != rweActive || r.RecoveryWaitCount != 1 {
 		t.Fatalf("the replay changed the park: detail=%+v count=%d", r.RecoveryWaitDetail, r.RecoveryWaitCount)
@@ -739,5 +771,160 @@ func TestRecoveryWaitEvidenceDoesNotChangeResumeLiveDB(t *testing.T) {
 	}
 	if shown() {
 		t.Fatal("the evidence is still shown after Resume cleared the park")
+	}
+}
+
+// A fresh-resume claim takes the run out of recovery_wait and a refusal of that claim puts the held park
+// back. The claim clears recovery_wait_cause and recovery_wait_detail and the restore sets them again,
+// neither touching recovery_wait_count, so the stored evidence (stamped with that count) is hidden while
+// the destination holds the run and shown again after the restore. Every step is the real path: the
+// worker park, the after-response job, the owner's fresh-resume start route, the destination's claim
+// route and its abandon route. Only a remediation_proof_unknown park is eligible for a fresh resume.
+func TestRecoveryWaitEvidenceReturnsAfterAFreshResumeRestoreLiveDB(t *testing.T) {
+	e := newRweEnv(t)
+	svc := workersvc.New(e.h.q, e.h.box, workersvc.Params{
+		CustodyHoldLimit: defaultCustodyLimit(), FreshResume: true, WorkerHeartbeatStale: 45 * time.Second, RunTimeout: 2 * time.Hour,
+	})
+	svc.SetVault(e.h.vault)
+	svc.SetTxBeginner(e.pool)
+	svc.SetBackground(e.jobs.dispatch)
+	e.h.wsvc = svc
+
+	// The destination claim opens the owner's bot token and a default Anthropic token.
+	sealedPAT, err := e.h.box.Seal([]byte("rwe-bot-credential-fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealedToken, err := e.h.box.Seal([]byte("rwe-anthropic-credential-fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliMustExec(t, e.pool, `UPDATE forge_connections SET token_ciphertext=$2 WHERE user_id=$1`, e.owner, sealedPAT)
+	cliMustExec(t, e.pool, `INSERT INTO user_secrets (user_id, kind, label, is_default, ciphertext, sealed_with) VALUES ($1, 'anthropic_token', 'rwe-default', true, $2, 'master')`, e.owner, sealedToken)
+
+	// The park, written the real way, and its evidence row.
+	run := e.runningRun(0)
+	if rec := e.post(run, rweBody(rweUnknown, `"proof_unavailable"`, "")); rec.Code != http.StatusOK {
+		t.Fatalf("park = %d %s", rec.Code, rec.Body.String())
+	}
+	e.jobs.runAll()
+	stored, ok := e.evidence(run)
+	if !ok || stored.RecoveryWaitCount != 1 || stored.Reason != "proof_unavailable" {
+		t.Fatalf("stored evidence = (%+v, %t), want stamp 1 and proof_unavailable", stored, ok)
+	}
+	reason := func() string {
+		t.Helper()
+		dto := e.detail(e.owned(), run, RunDetailOptions{})
+		if dto.RecoveryWaitReason == nil {
+			return ""
+		}
+		return *dto.RecoveryWaitReason
+	}
+	if got := reason(); got != "proof_unavailable" {
+		t.Fatalf("the owner sees reason %q before the fresh resume, want proof_unavailable", got)
+	}
+	// The park's tuple, which the claim clears and the restore must put back unchanged.
+	type held struct {
+		Status, Cause, Detail string
+		Count                 int32
+	}
+	heldOf := func() held {
+		t.Helper()
+		r := e.run(run)
+		return held{r.Status, r.RecoveryWaitCause.String, r.RecoveryWaitDetail.String, r.RecoveryWaitCount}
+	}
+	parked := held{"recovery_wait", "retained_recovery_adoption_failed", rweUnknown, 1}
+	if got := heldOf(); got != parked {
+		t.Fatalf("park = %+v, want %+v", got, parked)
+	}
+
+	// Custody evidence for the owner's fresh-resume start: a hold at the run's claim generation and one
+	// available capture under it, and an online hosted destination that is not the run's worker.
+	hold := custodySeedHoldOnRun(t, e.pool, e.owner, run, e.worker, 3)
+	capID := uuid.New()
+	cliMustExec(t, e.pool, `INSERT INTO recovery_captures
+	    (id, hold_id, run_id, user_id, original_worker_id, original_worker_identity, source_sha, idempotency_key, state, manifest_bound, byte_size, checksum, prerequisite_shas, expires_at)
+	    VALUES ($1,$2,$3,$4,$5,'cw-ident',$6,$7,'available',true,3,'deadbeef','{}',now()+interval '2 hours')`,
+		capID, hold, run, e.owner, e.worker, freshHandlerSha, "rwe-"+capID.String())
+	cliMustExec(t, e.pool, `INSERT INTO recovery_capture_chunks (capture_id, chunk_index, length, sealed) VALUES ($1, 0, 3, $2)`, capID, []byte("abc"))
+	dest := uuid.New()
+	destToken, destHash, err := jointoken.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliMustExec(t, e.pool, `INSERT INTO workers (id, user_id, name, token_hash, status) VALUES ($1, $2, $3, $4, 'online')`, dest, e.owner, "rwe-dest-"+dest.String(), destHash)
+	cliMustExec(t, e.pool, `UPDATE workers SET kind='hosted', hosted_size='m', template_declared='base', protocol_capabilities=$2, last_heartbeat_at=now() WHERE id=$1`,
+		dest, []string{capability.FreshResumeV1, capability.RecoveryInventoryV1})
+	// run_fresh_resumes.capture_id is ON DELETE RESTRICT: the transfer goes before the capture does. This
+	// cleanup runs before the env's, which deletes the run.
+	t.Cleanup(func() {
+		_, _ = e.pool.Exec(context.Background(), `DELETE FROM run_fresh_resumes WHERE run_id=$1`, run)
+	})
+
+	// The owner starts the transfer.
+	ownerToken := cliMintToken(t, e.pool, e.owner, clitoken.ScopeUser)
+	path := "/api/runs/" + run.String() + "/fresh-resume"
+	var preview apitypes.FreshResumePreviewDTO
+	if rec := bearerReq(e.router, http.MethodGet, path, ownerToken); rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &preview) != nil ||
+		preview.Status != apitypes.FreshResumeStatusAvailable {
+		t.Fatalf("fresh-resume preview = %d %s", rec.Code, rec.Body.String())
+	}
+	var started apitypes.FreshResumeStartDTO
+	if rec := bearerReqBody(e.router, http.MethodPost, path, ownerToken, freshStartBody(preview.SelectionToken, uuid.New())); rec.Code != http.StatusCreated ||
+		json.Unmarshal(rec.Body.Bytes(), &started) != nil || started.State != "pending" {
+		t.Fatalf("fresh-resume start = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// The destination's claim takes the run: the park is cleared, the count is not, and the evidence the
+	// park left behind is not shown for a run that is no longer parked.
+	claim := bearerReqBody(e.router, http.MethodPost, "/api/worker/runs/claim", destToken, "")
+	var payload struct {
+		RunID       string `json:"run_id"`
+		FreshResume *struct {
+			ID string `json:"id"`
+		} `json:"fresh_resume"`
+	}
+	if claim.Code != http.StatusOK || json.Unmarshal(claim.Body.Bytes(), &payload) != nil || payload.RunID != run.String() ||
+		payload.FreshResume == nil || payload.FreshResume.ID != started.ID {
+		t.Fatalf("destination claim = %d %.300s, want the fresh-resume transfer %s", claim.Code, claim.Body.String(), started.ID)
+	}
+	if got, want := heldOf(), (held{"claimed", "", "", 1}); got != want {
+		t.Fatalf("run after the claim = %+v, want %+v", got, want)
+	}
+	if got := reason(); got != "" {
+		t.Fatalf("the owner sees reason %q while the destination holds the run", got)
+	}
+	if during, ok := e.evidence(run); !ok || !reflect.DeepEqual(during, stored) {
+		t.Fatalf("the claim changed the stored evidence: %+v -> %+v (%t)", stored, during, ok)
+	}
+
+	// The destination abandons: the restore puts the park back.
+	var claimGeneration int64
+	if err := e.pool.QueryRow(context.Background(), `SELECT claim_generation FROM runs WHERE id=$1`, run).Scan(&claimGeneration); err != nil {
+		t.Fatal(err)
+	}
+	abandon := bearerReqBody(e.router, http.MethodPost, fmt.Sprintf("/api/worker/runs/%s/fresh-resume/%s/abandon", run, started.ID), destToken, freshGenBody(claimGeneration))
+	var closed apitypes.FreshResumeAbandonDTO
+	if abandon.Code != http.StatusOK || json.Unmarshal(abandon.Body.Bytes(), &closed) != nil || closed.State != "refused" {
+		t.Fatalf("abandon = %d %s", abandon.Code, abandon.Body.String())
+	}
+	if got := heldOf(); got != parked {
+		t.Fatalf("run after the restore = %+v, want the park back: %+v", got, parked)
+	}
+
+	// The evidence is shown again, and it is the row the park's job wrote.
+	if got := reason(); got != "proof_unavailable" {
+		t.Fatalf("the owner sees reason %q after the restore, want proof_unavailable", got)
+	}
+	raw := e.get(e.owned(), "/api/runs/"+run.String(), run)
+	if raw.Code != http.StatusOK || !strings.Contains(raw.Body.String(), `"recovery_wait_reason":"proof_unavailable"`) {
+		t.Fatalf("owner GET after the restore = %d %s", raw.Code, raw.Body.String())
+	}
+	if after, ok := e.evidence(run); !ok || !reflect.DeepEqual(after, stored) {
+		t.Fatalf("the restore changed the stored evidence: %+v -> %+v (%t)", stored, after, ok)
+	}
+	// A non-owner admin still sees none of it.
+	if dto := e.detail(store.User{ID: e.admin, IsAdmin: true}, run, RunDetailOptions{}); dto.RecoveryWaitReason != nil || dto.RecoveryWaitFinding != nil {
+		t.Fatal("an admin who is not the owner sees the evidence after the restore")
 	}
 }
