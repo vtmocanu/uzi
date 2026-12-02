@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/pem"
@@ -147,9 +146,7 @@ func (h holdoutTrialExecutables) runWorker(t *testing.T, placed *placedHoldoutRo
 	}
 	out, err := cmd.CombinedOutput()
 	assertNoHoldoutModelInput(t, "worker logs", out)
-	if bytes.Contains(out, []byte("synthetic-holdout-forge")) {
-		t.Fatal("worker logs exposed the synthetic forge credential")
-	}
+	assertNoHoldoutSourceCredential(t, "worker logs", out)
 	if err != nil {
 		t.Fatalf("one-shot worker failed for %s: %v\n%s", expectation, err, out)
 	}
@@ -204,11 +201,8 @@ func (h holdoutTrialExecutables) assertReports(t *testing.T, id uuid.UUID, asser
 	assertReport(run("--json"))
 	rendered := string(run())
 	t.Log("compiled CLI retrieved the joined report in text and JSON")
-	for _, private := range []string{holdoutTrialOverlay, holdoutTrialContentMark, holdoutTrialAssertion, "synthetic-holdout-forge"} {
-		if strings.Contains(rendered, private) {
-			t.Fatal("CLI report exposed private holdout or source material")
-		}
-	}
+	assertNoHoldoutModelInput(t, "CLI text report", []byte(rendered))
+	assertNoHoldoutSourceCredential(t, "CLI text report", []byte(rendered))
 	header, _, found := strings.Cut(rendered, "\nAdmission summary\n")
 	if !found || !strings.Contains(header, id.String()) || !strings.Contains(header, "completed") {
 		t.Fatal("CLI text report did not display the completed eval")

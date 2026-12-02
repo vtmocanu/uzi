@@ -362,7 +362,7 @@ func assertHoldoutArtifactFrame(t *testing.T, artifact *httptest.ResponseRecorde
 		artifact.Header().Get("Content-Type") != "application/octet-stream" ||
 		artifact.Header().Get("X-Uzi-Holdout-Repo") != "" || artifact.Header().Get("X-Uzi-Holdout-Authorization") != "" ||
 		json.Unmarshal(header, &source) != nil || source.RepoURL != "https://forge.e2e/g/r.git" ||
-		!strings.HasPrefix(source.Authorization, "Basic ") {
+		source.Authorization != holdoutTrialBasicCredential() {
 		t.Fatal("artifact route did not return the private source line and the exact raw patch")
 	}
 }

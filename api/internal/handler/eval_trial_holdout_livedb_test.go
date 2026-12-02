@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -39,6 +40,7 @@ const (
 	holdoutTrialPrivateText = holdoutTrialContentMark + ": candidate fixes the issue"
 	holdoutTrialAssertion   = "Fixture.privateCheck"
 	holdoutTrialIssueBody   = "Public behavior: repair the sample implementation."
+	holdoutTrialForgeToken  = "synthetic-holdout-forge"
 )
 
 type holdoutTrialForge struct {
@@ -153,9 +155,7 @@ func captureHoldoutLogs(t *testing.T) {
 			t.Fatal("API log capture missed its positive control")
 		}
 		assertNoHoldoutModelInput(t, "API logs", captured.buf.Bytes())
-		if bytes.Contains(captured.buf.Bytes(), []byte("synthetic-holdout-forge")) {
-			t.Fatal("API logs exposed the synthetic forge credential")
-		}
+		assertNoHoldoutSourceCredential(t, "API logs", captured.buf.Bytes())
 	})
 }
 
@@ -186,7 +186,7 @@ func testEvalHoldoutTrialReportLiveDB(t *testing.T, emptyFirstPatch bool) {
 	owner := cliSeedUser(t, pool, false)
 	ownerToken := cliMintToken(t, pool, owner, "user")
 	repo := cliSeedOwnedRepo(t, pool, owner)
-	pat, err := forges.EncryptToken("synthetic-holdout-forge")
+	pat, err := forges.EncryptToken(holdoutTrialForgeToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -581,6 +581,19 @@ func (w holdoutReportModelWorker) grade(t *testing.T, pairwise bool) {
 	w.call(t, http.MethodPost, prefix+"/eval-grade-result", claim.ClaimGeneration, result, http.StatusNoContent)
 }
 
+func holdoutTrialBasicCredential() string {
+	// cliSeedOwnedRepo registers the fixture's forge bot as "bot".
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte("bot:"+holdoutTrialForgeToken))
+}
+
+func assertNoHoldoutSourceCredential(t *testing.T, surface string, raw []byte) {
+	t.Helper()
+	wire := strings.TrimPrefix(holdoutTrialBasicCredential(), "Basic ")
+	if bytes.Contains(raw, []byte(holdoutTrialForgeToken)) || bytes.Contains(raw, []byte(wire)) {
+		t.Fatalf("%s exposed the synthetic forge credential", surface)
+	}
+}
+
 func assertNoHoldoutModelInput(t *testing.T, input string, raw []byte) {
 	t.Helper()
 	for _, private := range []string{holdoutTrialOverlay, holdoutTrialContentMark, holdoutTrialAssertion} {
@@ -592,11 +605,8 @@ func assertNoHoldoutModelInput(t *testing.T, input string, raw []byte) {
 
 func assertHoldoutTrialReport(t *testing.T, raw []byte, id uuid.UUID, frozen [2]evalsvc.TrialHoldoutProof) {
 	t.Helper()
-	for _, private := range []string{holdoutTrialOverlay, holdoutTrialContentMark, holdoutTrialAssertion, "synthetic-holdout-forge"} {
-		if bytes.Contains(raw, []byte(private)) {
-			t.Fatal("report exposed private holdout or source material")
-		}
-	}
+	assertNoHoldoutModelInput(t, "owner report", raw)
+	assertNoHoldoutSourceCredential(t, "owner report", raw)
 	var report evalsvc.Report
 	if err := json.Unmarshal(raw, &report); err != nil || report.ID != id || report.Status != "completed" ||
 		len(report.Trials) != 2 || len(report.Counts) != 2 {

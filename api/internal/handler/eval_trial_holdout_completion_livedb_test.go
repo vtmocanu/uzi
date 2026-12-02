@@ -543,6 +543,39 @@ func TestTrialHoldoutCompletionConcurrentAdvanceLiveDB(t *testing.T) {
 	p.cleanup(t)
 }
 
+func TestTrialHoldoutReviewerChargeBlocksLaunchLiveDB(t *testing.T) {
+	capUSD := 1.0
+	f := newHoldoutCompletionFixture(t, 1, &capUSD)
+	f.h.evalSvc.SetGradeAdmission(true)
+	row := f.confirm(t)
+	trial := row.Trials[0]
+	f.freeze(t, trial)
+	f.advance(t)
+	f.freeze(t, row.Trials[1])
+	p, claim := f.claimHoldout(t, f.pendingHoldout(t, trial.ID))
+	f.stage(t, p, claim)
+	f.model.grade(t, false)
+	cliMustExec(t, f.pool, `UPDATE eval_gradings SET cost_usd=1
+		WHERE eval_id=$1 AND trial_id=$2 AND reviewer='lead' AND finished_at IS NOT NULL`, row.ID, trial.ID)
+
+	// Refuse the reservation even before maintenance advances the eval.
+	p.worker(t, http.MethodPost, "/launch", claim.ClaimGeneration, "", http.StatusConflict)
+	var activeWithoutGrant bool
+	err := f.pool.QueryRow(t.Context(), `SELECT state='active' AND trial_launch_reserved_at IS NULL
+		FROM eval_holdout_attempts WHERE id=$1`, p.provision.AttemptID).Scan(&activeWithoutGrant)
+	if err != nil || !activeWithoutGrant {
+		t.Fatalf("late reviewer charge changed custody or granted launch: %v", err)
+	}
+	f.advance(t)
+	var verdict, reason string
+	err = f.pool.QueryRow(t.Context(), `SELECT verdict,reason FROM eval_trial_holdout_outcomes
+		WHERE trial_id=$1`, trial.ID).Scan(&verdict, &reason)
+	if err != nil || verdict != "ungradable" || reason != "spend_threshold" {
+		t.Fatalf("late reviewer charge settled as %s/%s: %v", verdict, reason, err)
+	}
+	p.cleanup(t)
+}
+
 func TestTrialHoldoutCompletionSpendLiveDB(t *testing.T) {
 	for _, phase := range []string{"pending", "staged without reservation", "reserved"} {
 		t.Run(phase, func(t *testing.T) {
