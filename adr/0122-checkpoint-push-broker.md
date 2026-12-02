@@ -268,8 +268,9 @@ this is [docs/configuration.md](../docs/configuration.md#api-memory-budget-issue
    because, under the noise-sensitive `G` (4047.5 MiB, each `P` term at its largest over the
    8, 6 and 5 GiB sets), `5Gi` sits at 87.8% of 90% of its limit against 73.2% at `6Gi`, and
    `B` = 320 MiB is an assumed, unmeasured baseline. Going below `5Gi`, raising a slot cap or
-   a pack, object or advertisement limit, or changing the request store's object cache or
-   large-object threshold needs a re-measurement with `scripts/broker-mem-evidence.sh`.
+   a pack, object or advertisement limit, or changing the request store's settings (open
+   descriptors, object cache, large-object threshold) needs a re-measurement with
+   `scripts/broker-mem-evidence.sh`.
 
 ### Stated ceiling and tested range
 

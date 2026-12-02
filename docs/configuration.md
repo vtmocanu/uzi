@@ -1859,9 +1859,10 @@ written back as fast as they are produced.
 ### Tested range and what is not bounded
 
 The budget is sized from measurements in the ranges below, not from a bound on memory. The
-fetched-repository axes (delta depth, object size, object count, tip bytes, advertised refs)
-were not crossed with one another except as the depth row says; every single carried the
-near-cap worker pack, the terminal-body cases ran on the 64 MiB-tip and depth-50 fixtures,
+fetched-repository axes (delta depth, object size, object count, advertised refs) were not
+crossed with one another except as the depth row says; the depth fixtures' tips hold every
+chained version, so their tip bytes reach 1632 MiB at depth 50 of 32 MiB objects, beyond the
+tip-bytes series; every `single-*` case carried the near-cap worker pack, the terminal-body cases ran on the 64 MiB-tip and depth-50 fixtures,
 and the overlap row names the mixes. R1 and R8 are
 residual risks, described under the table:
 
@@ -1922,8 +1923,8 @@ The evidence covers limits of 5Gi and above: `5Gi`, `6Gi` and `8Gi` were run and
 three rules (`selftest-oom` is excluded from the second and third, as above). `4Gi` was not
 run, and its `G` share (103.2%) fails the first rule. Going below
 `5Gi`, raising a slot cap or a pack, object or advertisement limit, or changing the broker
-request store's object cache or large-object threshold needs a re-measurement:
-run the harness again first. It needs Docker, git (with `http-backend`) and the Go toolchain on a
+request store's settings (open descriptors, object cache, large-object threshold) needs a
+re-measurement: run the harness again first. It needs Docker, git (with `http-backend`) and the Go toolchain on a
 Linux host with at least as much free memory as the limit you test; it builds static test
 binaries, starts a throwaway Postgres container for the full-path cases and removes only what
 it created, by exact name.
