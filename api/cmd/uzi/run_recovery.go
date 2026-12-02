@@ -156,6 +156,7 @@ func runRecoveryForUser(ctx context.Context, env Env, gf *globalFlags, c uzicli.
 	if err != nil {
 		return err
 	}
+	reasons = reasons.withoutRemediation()
 	if !gf.json {
 		_, _ = fmt.Fprintln(env.Stderr, adminRunDebugReadOnlyLine)
 	}
@@ -248,6 +249,7 @@ func runRecoveryWithoutOwnHold(ctx context.Context, env Env, gf *globalFlags, c 
 	if err != nil {
 		return err
 	}
+	reasons = reasons.withoutRemediation()
 	if !gf.json {
 		_, _ = fmt.Fprintln(env.Stderr, adminRunDebugReadOnlyLine)
 	}
@@ -296,6 +298,20 @@ func (n recoveryNotes) remediationOf(runID string) (remediationNote, bool) {
 		return *r, true
 	}
 	return remediationNote{}, false
+}
+
+// withoutRemediation drops the remediation evidence notes. The admin run debug views of another
+// user's holds (`--user`, and `run recovery <id>` for a run without an own hold) keep their
+// pre-#4918 output: the evidence is owner-only, so a non-owner read never has any to show.
+func (n recoveryNotes) withoutRemediation() recoveryNotes {
+	out := recoveryNotes{}
+	for id, note := range n {
+		note.remediation = nil
+		if note != (recoveryNote{}) {
+			out[id] = note
+		}
+	}
+	return out
 }
 
 // isForgeAuthRejectedHold reports a recovery_wait run in the publication phase held because the

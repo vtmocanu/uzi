@@ -659,6 +659,52 @@ func TestRemediationEvidenceRunRecovery(t *testing.T) {
 	}
 }
 
+// The admin run debug views of another user's holds (`run recovery <id>` without an own hold, and
+// `--user`) keep their pre-#4918 output: no remediation line, human or JSON, even when the run read
+// carries a parked detail. The same run read through the owner's view does print it, so the absence
+// is read off a render path that ran.
+func TestRemediationEvidenceAdminDebugViewsUnchanged(t *testing.T) {
+	parked := activeRemediationRun("finding_on_source", gitleaksFinding("commit_hit"))
+	parked.ID = recoveryHeldRunID
+	owner, _, code := runCLI(t, fakeEnv(recoveryEvidenceClient(parked)), "run", "recovery", recoveryHeldRunID)
+	if code != uzicli.ExitOK || !strings.Contains(owner, "remediation reason:") {
+		t.Fatalf("control: the owner view did not print the evidence (exit %d): %s", code, owner)
+	}
+	views := map[string]struct {
+		fc   *uzicli.FakeClient
+		args []string
+	}{
+		"foreign run without an own hold": {&uzicli.FakeClient{
+			RecoveryHoldsResult:       recoveryHoldsFixtureOtherRunOnly(),
+			RecoveryHoldsScopedResult: apitypes.RecoveryCustodyHoldsDTO{OwnerID: debugOwnerID, Holds: []apitypes.RecoveryCustodyHoldDTO{debugHold("hold-foreign", recoveryHeldRunID)}},
+			RecoverySummaries:         map[string]apitypes.RecoveryArchiveSummaryDTO{recoveryHeldRunID: {Supported: true, AdminDebugRead: true}},
+			RunByID:                   map[string]apitypes.RunDTO{recoveryHeldRunID: parked},
+		}, []string{"run", "recovery", recoveryHeldRunID}},
+		"--user": {&uzicli.FakeClient{
+			RecoveryHoldsScopedResult: apitypes.RecoveryCustodyHoldsDTO{OwnerID: debugOwnerID, Holds: []apitypes.RecoveryCustodyHoldDTO{debugHold("hold-theirs", recoveryHeldRunID)}},
+			RunByID:                   map[string]apitypes.RunDTO{recoveryHeldRunID: parked},
+		}, []string{"run", "recovery", "--user", debugOwnerID}},
+	}
+	for name, v := range views {
+		t.Run(name, func(t *testing.T) {
+			out, errb, code := runCLI(t, fakeEnv(v.fc), v.args...)
+			if code != uzicli.ExitOK || !strings.Contains(out, "hold-") {
+				t.Fatalf("exit %d, hold not listed: %s %s", code, out, errb)
+			}
+			if strings.Contains(out+errb, "remediation") || strings.Contains(out+errb, "path withheld") {
+				t.Errorf("an admin debug view printed remediation evidence: %s %s", out, errb)
+			}
+			js, _, code := runCLI(t, fakeEnv(v.fc), append(slices.Clone(v.args), "--json")...)
+			if code != uzicli.ExitOK || !strings.Contains(js, "hold-") {
+				t.Fatalf("json: exit %d: %s", code, js)
+			}
+			if strings.Contains(js, "recovery_wait_reason") || strings.Contains(js, "recovery_wait_finding") {
+				t.Errorf("an admin debug view carried evidence keys: %s", js)
+			}
+		})
+	}
+}
+
 // remediationHostile are values a hostile or buggy server could put in the free-text members of a
 // finding. Each is built from escapes at runtime; none may reach a surface as a control byte or as text.
 func remediationHostile() []struct {
