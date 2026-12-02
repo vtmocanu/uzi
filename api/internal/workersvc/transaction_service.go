@@ -28,6 +28,18 @@ package workersvc
 //     roster validation, milestone/contract/budget freeze, enqueue and override.
 //     Its caller owns the transaction and checks pending revisions after locking.
 //
+//   - CancelFromCard runs submitInputForRun's owner-cancel branch: hasLivePoller,
+//     RunHasPendingOutcomeLease and CancelRunServerSide or CreateStopVerdictInput use q
+//     (with p and now); the server-side terminal fan-out is handed to fanOutSink and run by
+//     the caller on the real service after COMMIT.
+//
+//   - ExtendFromCard writes through submitExtend and extendAndResumeWallPark, which use q, p
+//     and s.baseWallUpperSeconds; the caller passes the per-request cap explicitly (this
+//     facade has no healthSettings) and extendAndResumeWallPark hands its queued
+//     publication to a sink, run by the caller on the real service after COMMIT (this
+//     facade has no broadcaster or lifecycle). Neither reads the cap or re-reads the run
+//     after a refused statement on this path.
+//
 // Trackers retain their own guarded identity. Job generation, promoter queues,
 // sweeper cursors, atomics and locks are fresh zero values, never copied.
 // No transaction opener, connection acquirer, background runner, broadcaster or
