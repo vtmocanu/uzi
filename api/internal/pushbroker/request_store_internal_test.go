@@ -641,6 +641,19 @@ func TestPublishRefusesAFetchedPackThatIsCutCorruptOrTooBig(t *testing.T) {
 			check: wantInstallError,
 		},
 		{
+			// The parser reads the 20 bytes after the last object as the trailer and never looks
+			// further, so a valid pack followed by junk and by the same trailer again ends in the
+			// trailer it parsed. Only the hash of the whole file tells the two apart.
+			name: "a valid pack, then junk, then the same trailer again",
+			respond: rewriteWith(func(pack []byte) []byte {
+				trailer := pack[len(pack)-packTrailerLen:]
+				out := bytes.Clone(pack)
+				out = append(out, bytes.Repeat([]byte("junk after the pack, never parsed\n"), 64)...)
+				return append(out, trailer...)
+			}),
+			check: wantInstallError,
+		},
+		{
 			name: "a pack that declares one object more than it carries",
 			respond: rewriteWith(func(pack []byte) []byte {
 				out := bytes.Clone(pack)

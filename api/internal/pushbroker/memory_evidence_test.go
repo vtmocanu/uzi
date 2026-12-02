@@ -128,7 +128,9 @@ func evidenceCases() []memevidence.Case {
 	// fixture small enough that the candidate's default scratch budget (2 GiB total, 1 GiB per
 	// request) admits every request. A busy refusal makes the case invalid. That default is not
 	// the Helm chart's (total = request = 1 GiB at the default sizeLimit of 2Gi); every record
-	// carries the budget in effect and says so (scratch.budget in the record).
+	// carries the budget in effect and says so (scratch.budget in the record). A run that passes
+	// --scratch-total and --scratch-request to scripts/broker-mem-evidence.sh boots the scratch
+	// with those budgets instead (the candidate only; memory_evidence_scratch_test.go).
 	//
 	// Every mix must have all of its requests active at the peak, or the case is invalid.
 	mix := func(id, fixture, pack string, kinds []string, stagger time.Duration, requireAll, smoke bool) {

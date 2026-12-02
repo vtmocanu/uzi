@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha1" //nolint:gosec // G505: SHA-1 is the git packfile trailer format, not a security primitive.
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -42,6 +43,8 @@ const (
 
 	packHeaderLen  = 12
 	packTrailerLen = 20
+	// packVerifyChunk is the read size of the whole-file trailer check in verifyPackTrailer.
+	packVerifyChunk = 64 << 10
 
 	// The request store's settings, the ones the #4910 memory evidence measured the budget with
 	// (ADR-0122; changing them needs a re-measurement): descriptors are kept open
@@ -331,11 +334,14 @@ func parsePackIndex(rs io.ReadSeeker, w *idxfile.Writer) (sum plumbing.Hash, err
 	return p.Parse()
 }
 
-// verifyPackTrailer checks the checksum the parser returned against the file itself: Parse
+// verifyPackTrailer checks the whole file against the checksum the parser returned. Parse
 // tolerates a pack that ends exactly before its 20-byte trailer (it reads the checksum with
 // io.EOF accepted), so the returned checksum must be non-zero and must be the file's last 20
-// bytes. It does not prove the whole file was parsed: the parser never reads past the trailer
-// it found, so bytes after that trailer are not examined by it.
+// bytes. The parser never reads past the trailer it found, so that comparison alone says nothing
+// about bytes after it: a valid pack, junk and the same trailer again would pass it. Git's pack
+// trailer is the SHA-1 of every byte before it, so the file's bytes [0, size-20) are hashed too
+// (in fixed chunks, ctx checked before each) and must equal that trailer: a file with anything
+// the parser did not consume ahead of its last 20 bytes is refused as an install error.
 func verifyPackTrailer(ctx context.Context, fsys billy.Filesystem, f billy.File, checksum plumbing.Hash) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -360,6 +366,27 @@ func verifyPackTrailer(ctx context.Context, fsys billy.Filesystem, f billy.File,
 	}
 	if !bytes.Equal(tail[:], checksum[:]) {
 		return installErr(errors.New("pack trailer does not match the parsed checksum"))
+	}
+
+	h := sha1.New() //nolint:gosec // G401: SHA-1 is the git pack trailer format, not a security primitive.
+	buf := make([]byte, packVerifyChunk)
+	end := size - packTrailerLen
+	for off := int64(0); off < end; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := buf[:min(int64(len(buf)), end-off)]
+		if n, err := f.ReadAt(chunk, off); n < len(chunk) {
+			if err == nil || errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return installErr(err)
+		}
+		_, _ = h.Write(chunk) // a hash.Hash never fails to write
+		off += int64(len(chunk))
+	}
+	if !bytes.Equal(h.Sum(nil), tail[:]) {
+		return installErr(errors.New("pack trailer is not the SHA-1 of the pack's contents"))
 	}
 	return nil
 }

@@ -208,6 +208,18 @@ func (o *observer) handle(m ctlMsg) {
 	}
 }
 
+// allActive reports whether all of a case's requests were active at the gate peak of the calls
+// scope (peakCalls) and at the gate peak of the whole case (peakAll). The documented budget is taken
+// at the whole-case peak (delta_all), so a case that requires every request active at its peak has
+// to hold at both. The caller holds o.mu or owns the observer. A case with no requests holds at
+// neither.
+func (o *observer) allActive(requests int) (atCallsPeak, atWholePeak bool) {
+	if requests <= 0 {
+		return false, false
+	}
+	return len(o.peakCalls.Gate.ActiveRequests) == requests, len(o.peakAll.Gate.ActiveRequests) == requests
+}
+
 // settleBaseline picks the median idle reading (by the gate metric) as the baseline.
 func (o *observer) settleBaseline() {
 	if len(o.idleSamples) == 0 {
@@ -459,9 +471,7 @@ func RunObserver(spec CaseSpec) *Record {
 			}
 		}
 	}
-	if spec.Requests > 0 {
-		rec.AllActiveAtGatePeak = len(obs.peakCalls.Gate.ActiveRequests) == spec.Requests
-	}
+	rec.AllActiveAtGatePeak, rec.AllActiveAtWholePeak = obs.allActive(spec.Requests)
 
 	outcome, valid, reason := judge(spec, rec, obs.final, kerr, obs.haveBaseline)
 	if reason == "" && !obs.oomAdjSeen {
@@ -516,10 +526,19 @@ func judge(spec CaseSpec, rec *Record, f *ChildReport, kerr error, haveBaseline 
 		return "invalid", false, f.Invalid
 	case !f.CaseOK:
 		return "failed", false, "the case failed: " + f.Error
+	case !rec.Scratch.Budget.inForceAsRequested():
+		// What the record reports as the budget is the broker's own boot line, so a run that asked for a
+		// budget is only evidence for it when the broker says it booted with it.
+		b := rec.Scratch.Budget
+		return "invalid", false, fmt.Sprintf("the run asked for the scratch budget total %d / request %d, but the broker's boot line says total %d / request %d (configured=%v)",
+			b.RequestedTotalBytes, b.RequestedRequestBytes, b.TotalBytes, b.RequestBytes, b.Configured)
 	case rec.Child.Code != 0:
 		return "invalid", false, fmt.Sprintf("the child exited %d after a successful case (the suite's TestMain leak check, or a panic after the report)", rec.Child.Code)
 	case spec.RequireAllActive && !rec.AllActiveAtGatePeak:
 		return "invalid", false, fmt.Sprintf("not every request was active at the gate peak (%d of %d)", len(rec.PeakCalls.Gate.ActiveRequests), spec.Requests)
+	case spec.RequireAllActive && !rec.AllActiveAtWholePeak:
+		return "invalid", false, fmt.Sprintf("not every request was active at the whole-case gate peak, the one delta_all and the budget are taken at (%d of %d)",
+			len(rec.PeakAll.Gate.ActiveRequests), spec.Requests)
 	}
 	return "ok", true, ""
 }
@@ -681,17 +700,27 @@ func (s *scratchBootScanner) line(l string) {
 	}
 }
 
-// budget is the scratch budget in effect, set against the chart's default.
+// budget is the scratch budget in effect, set against the chart's default and against the budget
+// the run asked for, when it asked for one (requestedScratch). The figures are always the broker's
+// own: what it logged at boot.
 func (s *scratchBootScanner) budget() ScratchBudget {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b := ScratchBudget{ChartTotalBytes: ChartScratchTotalBytes, ChartRequestBytes: ChartScratchRequestBytes}
+	// A malformed request leaves the requested figures zero, which no boot line matches: the case is
+	// invalid (the child refuses it too).
+	if total, request, ok, _ := requestedScratch(); ok {
+		b.Requested, b.RequestedTotalBytes, b.RequestedRequestBytes = true, total, request
+	}
 	if !s.totalOK || !s.reqOK {
 		b.Source = "no \"pushbroker scratch ready\" line in the child's output: the tree has no scratch, or the case died before the first publish"
 		return b
 	}
 	b.Configured, b.TotalBytes, b.RequestBytes = true, s.total, s.req
 	b.Source = "the broker's boot log line \"pushbroker scratch ready\" in the child's output (an unconfigured process gets defaultScratchTotalBytes and defaultScratchRequestBytes, api/internal/pushbroker/scratch.go)"
+	if b.Requested {
+		b.Source = "the broker's boot log line \"pushbroker scratch ready\" in the child's output; the run asked for these budgets (--scratch-total, --scratch-request) and the child booted the scratch with them through pushbroker.ConfigureScratch before the case ran"
+	}
 	b.DiffersFromChart = b.TotalBytes != b.ChartTotalBytes || b.RequestBytes != b.ChartRequestBytes
 	return b
 }

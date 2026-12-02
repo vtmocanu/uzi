@@ -52,8 +52,11 @@ func (r *scratchRequest) settle(err error) (out error, replaced bool) {
 	return err, false
 }
 
-// ioFailure adds a scratch I/O failure (a reconciliation walk, say) to the error a phase ended
-// with, keeping the phase's own error when it already has a class that wins.
+// ioFailure adds what a phase's reconciliation reported (a failed walk, or an overrun it found:
+// ErrScratchRequestBudget, ErrScratchExhausted) to the error a phase ended with, keeping the
+// phase's own error when it already has a class that wins. A definitive error of the phase is
+// joined with the cause, so errors.Is matches both and a consumer's scratch-class test, which
+// precedes every definitive sentinel, still decides the answer.
 func ioFailure(err, cause error) error {
 	switch {
 	case cause == nil:
@@ -100,9 +103,11 @@ func updateHooks(s *Scratch, fn func(h *testHooks)) {
 	testHookTable.Store(s, &cur)
 }
 
-// endPhase ends a phase of the request: it reconciles the charge to the walked allocation. It
-// is called on success and error exits alike. A test hook, when set, sees the request just
-// before and just after the reconciliation.
+// endPhase ends a phase of the request: it reconciles the charge to the walked allocation and
+// returns what reconcile returned: ErrScratchIO for a failed walk, ErrScratchRequestBudget or
+// ErrScratchExhausted for a walk that found the request over a budget. It is called on success
+// and error exits alike. A test hook, when set, sees the request just before and just after the
+// reconciliation.
 func (r *scratchRequest) endPhase(phase string) error {
 	h := hooksOf(r.s)
 	if h != nil && h.phase != nil {

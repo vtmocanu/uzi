@@ -184,8 +184,13 @@ func (r *scratchRequest) reserve(n int64) error {
 func (r *scratchRequest) reserveCreate() error { return r.reserve(r.s.unit) }
 
 // reconcile ends a phase: the charge becomes max(charge, walked st_blocks*512 of the request
-// directory). It is never lowered. A failed walk raises the charge to the full request
-// budget and returns ErrScratchIO, so the request fails pre-send.
+// directory). It is never lowered, and a charge raised past a budget stays raised until release's
+// verified cleanup gives it back. A failed walk raises the charge to the full request budget and
+// returns ErrScratchIO, so the request fails pre-send. A walk that finds the request holding more
+// than the reservations allowed (allocation written around the counter, directory growth) is a
+// refusal like a refused reservation: ErrScratchRequestBudget when the request's charge is over its
+// own budget, otherwise ErrScratchExhausted when the walk's raise took the process total over,
+// recorded with noteRefusal. The caller must then send nothing.
 func (r *scratchRequest) reconcile() error {
 	s := r.s
 	s.mu.Lock()
@@ -196,8 +201,8 @@ func (r *scratchRequest) reconcile() error {
 	}
 	walked, err := r.walked(false)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if r.sealed {
+		s.mu.Unlock()
 		return nil
 	}
 	if err != nil {
@@ -205,13 +210,28 @@ func (r *scratchRequest) reconcile() error {
 			s.used += s.reqBudget - r.charge
 			r.charge = s.reqBudget
 		}
+		s.mu.Unlock()
 		return fmt.Errorf("%w: reconciliation walk failed: %w", ErrScratchIO, err)
 	}
-	if walked > r.charge {
+	raised := walked > r.charge
+	if raised {
 		s.used += walked - r.charge
 		r.charge = walked
 	}
-	return nil
+	// The process total is judged only when this walk raised the charge: a request that found
+	// nothing beyond its reservations is not the one that overran it.
+	var refusal error
+	switch {
+	case r.charge > s.reqBudget:
+		refusal = ErrScratchRequestBudget
+	case raised && s.used > s.totalBudget:
+		refusal = ErrScratchExhausted
+	}
+	s.mu.Unlock()
+	if refusal != nil {
+		r.noteRefusal(refusal)
+	}
+	return refusal
 }
 
 // walked returns the bytes allocated under the request directory (st_blocks*512), the

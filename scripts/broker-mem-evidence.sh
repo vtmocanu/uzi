@@ -17,6 +17,9 @@
 #   api/internal/workersvc/broker_memory_evidence_test.go  the service term P_svc, stub brokers
 #                                                        (same file in both trees)
 #   api/internal/memevidence/                           observer, child, fixtures, host driver
+#   the three packages' *_scratch_test.go next to those files, candidate only (not copied into the
+#                                                        base export): the call that boots the
+#                                                        scratch for --scratch-total/--scratch-request
 #
 # One test binary per package (candidate.test, candidate.handler.test, candidate.workersvc.test, and
 # the base's), and every case runs in the binary that registered it. A case that needs a database
@@ -63,6 +66,19 @@
 #                    nothing). The in-cgroup walk touches dentries and inodes, which the gate metric
 #                    counts as kernel memory, and spends the observer's CPU; its result is
 #                    scratch.in_cgroup_scan in the record, with the longest walk in max_scan_ms.
+#   --scratch-total BYTES, --scratch-request BYTES
+#                    boot the candidate's broker scratch with these budgets (plain integers, in bytes)
+#                    instead of its unconfigured default: the case child calls
+#                    pushbroker.ConfigureScratch with them, under its TMPDIR scratch, before the case
+#                    runs, in all three evidence binaries. Give both together; the request must not
+#                    exceed the total. The chart's budget at its default sizeLimit of 2Gi is
+#                    --scratch-total 1073741824 --scratch-request 1073741824. The record's
+#                    scratch.budget is still what the broker logged at boot (total, request,
+#                    differs_from_chart_default), carries what was asked for (requested,
+#                    requested_total_bytes, requested_request_bytes), and the case is invalid when the
+#                    two differ. Without them nothing changes. Candidate only: the base tree's broker
+#                    (the in-memory store) has no ConfigureScratch, so --tree base and --tree both
+#                    refuse them. Use --results-suffix to keep such a run apart.
 #   --case-timeout D the limit for one container (default 40m).
 #   --port N         the fixture server's port (default: a free one).
 #   --results-suffix S  write results-<tree>S.jsonl instead of results-<tree>.jsonl, to keep
@@ -77,10 +93,11 @@
 # the host user, so the driver can read and remove what the broker wrote. The record's
 # scratch.placement, mount_fstype and mount_source say where the scratch really was.
 #
-# Scratch budget: the candidate runs on the broker's unconfigured default (total 2 GiB, request
-# 1 GiB, api/internal/pushbroker/scratch.go), which is NOT the Helm chart's (total = request =
-# 1 GiB at the default sizeLimit of 2Gi). scratch.budget in every record carries the budget the
-# broker logged at boot, the chart's, and whether they differ.
+# Scratch budget: unless --scratch-total and --scratch-request are given, the candidate runs on
+# the broker's unconfigured default (total 2 GiB, request 1 GiB, api/internal/pushbroker/scratch.go),
+# which is NOT the Helm chart's (total = request = 1 GiB at the default sizeLimit of 2Gi).
+# scratch.budget in every record carries the budget the broker logged at boot, the chart's, and
+# whether they differ; with the two options it also carries the budget that was asked for.
 #
 # Results: one JSON line per case appended to <dir>/results-<tree>.jsonl (schema: the Record type
 # in api/internal/memevidence/types.go). Every record carries the raw memory.peak, the anon and
@@ -130,6 +147,8 @@ scratch_scan=0
 case_timeout=""
 port=""
 results_suffix=""
+scratch_total=""
+scratch_request=""
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -145,6 +164,8 @@ while [[ $# -gt 0 ]]; do
 	--memory-limit) memory_limit="${2:?--memory-limit needs a value}"; shift 2 ;;
 	--cpus) cpus="${2:?--cpus needs a value}"; shift 2 ;;
 	--scratch-scan) scratch_scan=1; shift ;;
+	--scratch-total) scratch_total="${2:?--scratch-total needs a value}"; shift 2 ;;
+	--scratch-request) scratch_request="${2:?--scratch-request needs a value}"; shift 2 ;;
 	--case-timeout) case_timeout="${2:?--case-timeout needs a value}"; shift 2 ;;
 	--port) port="${2:?--port needs a value}"; shift 2 ;;
 	--results-suffix) results_suffix="${2:?--results-suffix needs a value}"; shift 2 ;;
@@ -160,8 +181,21 @@ esac
 if [[ $list -eq 0 && $build_only -eq 0 && -z "$cases" ]]; then
 	die "--cases REGEX is required (or --matrix, --smoke, --list, --build-only)"
 fi
-
 root=$(git rev-parse --show-toplevel)
+if [[ -n "$scratch_total$scratch_request" ]]; then
+	[[ -n "$scratch_total" && -n "$scratch_request" ]] || die "--scratch-total and --scratch-request must be given together"
+	[[ "$scratch_total" =~ ^[0-9]+$ && "$scratch_request" =~ ^[0-9]+$ ]] || die "--scratch-total and --scratch-request take plain integers (bytes), got '$scratch_total' and '$scratch_request'"
+	# The budget is booted through pushbroker.ConfigureScratch, which the candidate has and the base tree
+	# (the in-memory store) does not: a base run cannot honour it, so it refuses instead of running on
+	# a budget it was not asked for.
+	if [[ "$tree" != candidate ]]; then
+		if git -C "$root" grep -q 'func ConfigureScratch' "$BASE_REV" -- api/internal/pushbroker; then
+			die "--scratch-total and --scratch-request are candidate-only: the base export carries no scratch configurer for its broker (use --tree candidate)"
+		fi
+		die "--scratch-total and --scratch-request are candidate-only: the base tree ($BASE_REV, the in-memory broker store) has no pushbroker.ConfigureScratch to boot a scratch with (use --tree candidate)"
+	fi
+fi
+
 [[ -n "$dir" ]] || dir="$root/.uzi/scratch/bme"
 mkdir -p "$dir/bin" "$root/.uzi/scratch/tmp" "$root/.uzi/scratch/gotmp"
 dir=$(cd "$dir" && pwd)
@@ -311,6 +345,7 @@ run_tree() {
 	[[ -z "$memory_limit" ]] || args+=(-memory-limit "$memory_limit")
 	[[ -z "$cpus" ]] || args+=(-cpus "$cpus")
 	[[ $scratch_scan -eq 0 ]] || args+=(-scratch-scan)
+	[[ -z "$scratch_total" ]] || args+=(-scratch-total "$scratch_total" -scratch-request "$scratch_request")
 	[[ -z "$case_timeout" ]] || args+=(-case-timeout "$case_timeout")
 	[[ -z "$port" ]] || args+=(-port "$port")
 	[[ -z "$results_suffix" ]] || args+=(-results "$dir/results-$t$results_suffix.jsonl")

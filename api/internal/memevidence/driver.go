@@ -60,6 +60,10 @@ type Driver struct {
 	CPUs string
 	// ScratchScan also runs the observer's own in-cgroup walk of the scratch (see EnvScratchScan).
 	ScratchScan bool
+	// ScratchTotalBytes and ScratchRequestBytes ask for the broker scratch budget (see
+	// EnvScratchTotalBytes): both zero leaves the broker on its unconfigured default; otherwise both
+	// are positive and the request is at most the total. The candidate tree only.
+	ScratchTotalBytes, ScratchRequestBytes int64
 	// Results is the JSON-lines file records are appended to.
 	Results string
 	// CaseTimeout bounds one container.
@@ -143,6 +147,12 @@ func NewDriver(d Driver) (*Driver, error) {
 		if d.cpuMax, err = cpuMaxFor(d.CPUs); err != nil {
 			return nil, err
 		}
+	}
+	if err := ValidateScratchBudget(d.ScratchTotalBytes, d.ScratchRequestBytes); err != nil {
+		return nil, err
+	}
+	if d.ScratchTotalBytes > 0 && d.Tree == "base" {
+		return nil, errors.New("--scratch-total and --scratch-request are candidate-only: the base tree's broker (6e8d7ab5d, the in-memory store) has no pushbroker.ConfigureScratch to boot a scratch with")
 	}
 	if d.Log == nil {
 		d.Log = func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) }
@@ -543,6 +553,18 @@ func (d *Driver) writeOriginCA(origin *Origin) (string, error) {
 	return path, os.WriteFile(path, origin.CAPEM(), 0o644)
 }
 
+// scratchBudgetArgs are the container's -e arguments for the scratch budget a run asked for; none
+// when it asked for none, which leaves the broker on its unconfigured default.
+func (d *Driver) scratchBudgetArgs() []string {
+	if d.ScratchTotalBytes <= 0 {
+		return nil
+	}
+	return []string{
+		"-e", EnvScratchTotalBytes + "=" + strconv.FormatInt(d.ScratchTotalBytes, 10),
+		"-e", EnvScratchRequestBytes + "=" + strconv.FormatInt(d.ScratchRequestBytes, 10),
+	}
+}
+
 // runContainer runs one case in its own container and returns the observer's record.
 func (d *Driver) runContainer(ctx context.Context, spec CaseSpec, seq int, origin *Origin, pg *pgServer) (*Record, error) {
 	name := fmt.Sprintf("bme-%s-%d", reName.ReplaceAllString(spec.ID, "_"), seq)
@@ -593,6 +615,7 @@ func (d *Driver) runContainer(ctx context.Context, spec CaseSpec, seq int, origi
 	if d.ScratchScan {
 		args = append(args, "-e", EnvScratchScan+"=1")
 	}
+	args = append(args, d.scratchBudgetArgs()...)
 	if spec.ControlBytes > 0 {
 		args = append(args, "-e", EnvControlBytes+"="+strconv.FormatInt(spec.ControlBytes, 10))
 	}

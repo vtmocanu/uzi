@@ -8,6 +8,7 @@
 //	bme-driver build -dir DIR [-packs small,nearcap,obj50k] FIXTURE...
 //	bme-driver run   -dir DIR -tree base|candidate -sha SHA -bin BIN[,BIN...] -cases REGEX [-image REF]
 //	                 [-memory-limit 1g] [-cpus N] [-src-dirty -src-note TEXT] [-scratch-scan]
+//	                 [-scratch-total BYTES -scratch-request BYTES]
 //	                 [-pg-marker e2e/test-database-marker.sql] [-pg-image postgres:18.7]
 //
 // -bin takes one or more test binaries (comma separated): the broker's, the handler's and the
@@ -146,6 +147,8 @@ func run(ctx context.Context, args []string) error {
 	srcDirty := fs.Bool("src-dirty", false, "the binary was built from source that differs from -sha (a dirty tree, or the base plus the harness overlay)")
 	srcNote := fs.String("src-note", "", "what -src-dirty means, recorded with every case")
 	scan := fs.Bool("scratch-scan", false, "also walk the scratch from inside the cgroup (costs the measured cgroup; the host-side walk is always on)")
+	scratchTotal := fs.Int64("scratch-total", 0, "boot the broker's scratch with this total budget in bytes (candidate only; give -scratch-request too); 0 keeps the broker's unconfigured default")
+	scratchRequest := fs.Int64("scratch-request", 0, "boot the broker's scratch with this per-request budget in bytes (candidate only; give -scratch-total too); 0 keeps the broker's unconfigured default")
 	_ = fs.Parse(args)
 	if *tree != "base" && *tree != "candidate" {
 		return fmt.Errorf("-tree must be base or candidate")
@@ -161,6 +164,7 @@ func run(ctx context.Context, args []string) error {
 		Dir: *dir, Tree: *tree, SHA: *sha, Bins: splitList(*bin), Image: *image, Results: *results,
 		Port: *port, CaseTimeout: *timeout, MemoryLimit: *memLimit, CPUs: *cpus,
 		SourceDirty: *srcDirty, SourceNote: *srcNote, ScratchScan: *scan,
+		ScratchTotalBytes: *scratchTotal, ScratchRequestBytes: *scratchRequest,
 		PG: memevidence.PGConfig{Image: *pgImage, Marker: *pgMarker},
 	})
 	if err != nil {

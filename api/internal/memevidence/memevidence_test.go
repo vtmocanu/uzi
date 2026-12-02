@@ -333,6 +333,321 @@ func TestJudgeOOMKilledIsNeverInvalidForTheSampleTimeline(t *testing.T) {
 	})
 }
 
+// The documented budget is taken at the whole-case gate peak (delta_all, peak_all), which can fall
+// where no request is active: the highest sample may come after the calls ended (their garbage still
+// held) or between two of them. The calls-scope peak (peak_calls) only sees samples taken while some
+// call was active, so it alone cannot tell.
+func TestObserverAllActiveIsJudgedAtBothPeaks(t *testing.T) {
+	later := time.Now().Add(time.Hour).UnixNano() // past the idle settle time
+	snap := func(gate uint64) sample { return sample{Unix: later, Mem: MemSnapshot{Gate: gate, Current: gate}} }
+	start := func() *observer {
+		o := newObserver(CaseSpec{ID: "x", Requests: 2})
+		o.handle(ctlMsg{K: "mark", Name: "idle_start", Ts: 1})
+		o.observe(snap(100), nil)
+		o.handle(ctlMsg{K: "mark", Name: "idle_end", Ts: 2})
+		o.handle(ctlMsg{K: "callstart", Name: "a", Ts: 3, Request: true})
+		o.handle(ctlMsg{K: "callstart", Name: "b", Ts: 4, Request: true})
+		return o
+	}
+
+	t.Run("the whole-case peak is held by both requests", func(t *testing.T) {
+		o := start()
+		o.observe(snap(500), nil)
+		o.handle(ctlMsg{K: "callend", Name: "a", Ts: 5})
+		o.handle(ctlMsg{K: "callend", Name: "b", Ts: 6})
+		o.observe(snap(300), nil) // lower, with no call active: moves neither peak
+		calls, whole := o.allActive(2)
+		if !calls || !whole {
+			t.Fatalf("allActive = %v, %v; want both peaks held by both requests", calls, whole)
+		}
+	})
+
+	t.Run("the whole-case peak fell after the requests ended", func(t *testing.T) {
+		o := start()
+		o.observe(snap(500), nil)
+		o.handle(ctlMsg{K: "callend", Name: "a", Ts: 5})
+		o.handle(ctlMsg{K: "callend", Name: "b", Ts: 6})
+		o.observe(snap(900), nil) // the highest sample of the case, taken while no call was active
+		calls, whole := o.allActive(2)
+		if !calls || whole {
+			t.Fatalf("allActive = %v, %v; want the calls-scope peak held by both requests and the whole-case peak by none", calls, whole)
+		}
+		if got := o.peakAll.Gate.Bytes; got != 900 {
+			t.Fatalf("the whole-case peak is %d, want 900", got)
+		}
+		if got := len(o.peakAll.Gate.ActiveRequests); got != 0 {
+			t.Fatalf("%d request(s) active at the whole-case peak, want none", got)
+		}
+	})
+
+	t.Run("the whole-case peak fell while only one request was active", func(t *testing.T) {
+		o := start()
+		o.observe(snap(500), nil)
+		o.handle(ctlMsg{K: "callend", Name: "a", Ts: 5})
+		o.observe(snap(900), nil)
+		calls, whole := o.allActive(2)
+		if calls || whole {
+			t.Fatalf("allActive = %v, %v; want neither: the calls-scope peak is the later one-request sample too", calls, whole)
+		}
+	})
+
+	t.Run("a case without requests holds at neither", func(t *testing.T) {
+		if calls, whole := start().allActive(0); calls || whole {
+			t.Fatalf("allActive(0) = %v, %v", calls, whole)
+		}
+	})
+}
+
+// A case that requires every request active at its peak is valid only when both gate peaks, the
+// calls-scope one and the whole-case one, were held by all of them; the record carries both.
+func TestJudgeRequireAllActiveNeedsBothPeaks(t *testing.T) {
+	ok := &ChildReport{CaseOK: true}
+	for _, tc := range []struct {
+		name         string
+		calls, whole bool
+		require      bool
+		wantValid    bool
+		wantReason   string
+	}{
+		{"both peaks", true, true, true, true, ""},
+		{"the calls-scope peak only", true, false, true, false, "whole-case gate peak"},
+		{"the whole-case peak only", false, true, true, false, "not every request was active at the gate peak"},
+		{"neither", false, false, true, false, "not every request was active at the gate peak"},
+		{"not required", false, false, false, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := judgeRecord()
+			rec.AllActiveAtGatePeak, rec.AllActiveAtWholePeak = tc.calls, tc.whole
+			outcome, valid, reason := judge(CaseSpec{Requests: 2, RequireAllActive: tc.require}, rec, ok, nil, true)
+			if valid != tc.wantValid || (valid && outcome != "ok") || !strings.Contains(reason, tc.wantReason) {
+				t.Fatalf("outcome %q valid %v reason %q, want valid %v and a reason containing %q", outcome, valid, reason, tc.wantValid, tc.wantReason)
+			}
+		})
+	}
+}
+
+// bootLine is what the broker logs when its scratch is ready (api/internal/pushbroker/scratch.go).
+func bootLine(total, request int64) string {
+	return fmt.Sprintf("2026/12/02 11:57:32 INFO pushbroker scratch ready reclaimed=0 leftover_entries=0 charged_bytes=0 unit_bytes=4096 total_bytes=%d request_bytes=%d\n", total, request)
+}
+
+func scanBoot(t *testing.T, lines ...string) ScratchBudget {
+	t.Helper()
+	var s scratchBootScanner
+	for _, l := range lines {
+		// A write that ends in the middle of a line is joined with the next one.
+		half := len(l) / 2
+		if _, err := s.Write([]byte(l[:half])); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Write([]byte(l[half:])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s.budget()
+}
+
+// The record's scratch.budget is always the broker's own boot line; the run's request is reported
+// next to it, and a budget the broker did not boot with makes the case invalid.
+func TestScratchBudgetReportsWhatWasInForce(t *testing.T) {
+	const gib = int64(1 << 30)
+
+	t.Run("no request: the broker's unconfigured default", func(t *testing.T) {
+		b := scanBoot(t, bootLine(2*gib, gib))
+		if !b.Configured || b.Requested || b.TotalBytes != 2*gib || b.RequestBytes != gib || !b.DiffersFromChart {
+			t.Fatalf("budget = %+v, want the 2 GiB / 1 GiB default, not requested, differing from the chart's", b)
+		}
+		if !b.inForceAsRequested() {
+			t.Fatal("a run that asked for nothing is always in force as requested")
+		}
+	})
+
+	t.Run("the chart's budget, asked for and booted", func(t *testing.T) {
+		t.Setenv(EnvScratchTotalBytes, fmt.Sprint(gib))
+		t.Setenv(EnvScratchRequestBytes, fmt.Sprint(gib))
+		b := scanBoot(t, bootLine(gib, gib))
+		if !b.Configured || !b.Requested || b.TotalBytes != gib || b.RequestBytes != gib ||
+			b.RequestedTotalBytes != gib || b.RequestedRequestBytes != gib || b.DiffersFromChart || !b.inForceAsRequested() {
+			t.Fatalf("budget = %+v, want total = request = 1 GiB, requested, matching and not differing from the chart's", b)
+		}
+		if !strings.Contains(b.Source, "--scratch-total") {
+			t.Fatalf("source %q does not say the budget was asked for", b.Source)
+		}
+	})
+
+	t.Run("a budget that was asked for and not booted", func(t *testing.T) {
+		t.Setenv(EnvScratchTotalBytes, fmt.Sprint(gib))
+		t.Setenv(EnvScratchRequestBytes, fmt.Sprint(gib))
+		for name, b := range map[string]ScratchBudget{
+			"the default came up":  scanBoot(t, bootLine(2*gib, gib)),
+			"no boot line at all":  scanBoot(t),
+			"another request size": scanBoot(t, bootLine(gib, gib/2)),
+		} {
+			if b.inForceAsRequested() {
+				t.Fatalf("%s: budget %+v counts as in force as requested", name, b)
+			}
+			rec := judgeRecord()
+			rec.Scratch.Budget = b
+			outcome, valid, reason := judge(CaseSpec{}, rec, &ChildReport{CaseOK: true}, nil, true)
+			if outcome != "invalid" || valid || !strings.Contains(reason, "asked for the scratch budget") {
+				t.Fatalf("%s: outcome %q valid %v reason %q, want invalid for the budget", name, outcome, valid, reason)
+			}
+		}
+	})
+
+	t.Run("the child's own error is reported before the budget", func(t *testing.T) {
+		t.Setenv(EnvScratchTotalBytes, fmt.Sprint(gib))
+		t.Setenv(EnvScratchRequestBytes, fmt.Sprint(gib))
+		rec := judgeRecord()
+		rec.Scratch.Budget = scanBoot(t) // the child died before it booted anything
+		outcome, valid, reason := judge(CaseSpec{}, rec, &ChildReport{CaseOK: false, Error: "configure the broker scratch: boom"}, nil, true)
+		if outcome != "failed" || valid || !strings.Contains(reason, "boom") {
+			t.Fatalf("outcome %q valid %v reason %q, want the case's own failure", outcome, valid, reason)
+		}
+	})
+}
+
+func TestRequestedScratch(t *testing.T) {
+	const gib = int64(1 << 30)
+	for _, tc := range []struct {
+		name           string
+		total, request *string
+		wantOK         bool
+		wantErr        bool
+	}{
+		{name: "neither is set"},
+		{name: "both", total: ptr("2147483648"), request: ptr("1073741824"), wantOK: true},
+		{name: "equal", total: ptr("1073741824"), request: ptr("1073741824"), wantOK: true},
+		{name: "only the total", total: ptr("1073741824"), wantOK: true, wantErr: true},
+		{name: "only the request", request: ptr("1073741824"), wantOK: true, wantErr: true},
+		{name: "the request above the total", total: ptr("1073741824"), request: ptr("2147483648"), wantOK: true, wantErr: true},
+		{name: "not an integer", total: ptr("1g"), request: ptr("1073741824"), wantOK: true, wantErr: true},
+		{name: "zero", total: ptr("0"), request: ptr("0"), wantOK: true, wantErr: true},
+		{name: "negative", total: ptr("-1"), request: ptr("-1"), wantOK: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, k := range []string{EnvScratchTotalBytes, EnvScratchRequestBytes} {
+				t.Setenv(k, "")
+				_ = os.Unsetenv(k)
+			}
+			if tc.total != nil {
+				t.Setenv(EnvScratchTotalBytes, *tc.total)
+			}
+			if tc.request != nil {
+				t.Setenv(EnvScratchRequestBytes, *tc.request)
+			}
+			total, request, ok, err := requestedScratch()
+			if ok != tc.wantOK || (err != nil) != tc.wantErr {
+				t.Fatalf("requestedScratch() = %d, %d, %v, %v; want ok %v, error %v", total, request, ok, err, tc.wantOK, tc.wantErr)
+			}
+			if tc.name == "both" && (total != 2*gib || request != gib) {
+				t.Fatalf("requestedScratch() = %d, %d", total, request)
+			}
+		})
+	}
+}
+
+func ptr(s string) *string { return &s }
+
+// The child boots the scratch with the requested budget, under its TMPDIR, before the case; a run that
+// asked for none touches nothing, and a binary that registered no configurer refuses a request.
+func TestConfigureScratch(t *testing.T) {
+	prev := scratchConfigurer
+	t.Cleanup(func() { scratchConfigurer = prev })
+	base := t.TempDir()
+	t.Setenv("TMPDIR", base)
+
+	type call struct {
+		dir            string
+		total, request int64
+	}
+	var calls []call
+	scratchConfigurer = func(dir string, total, request int64) error {
+		calls = append(calls, call{dir, total, request})
+		return nil
+	}
+
+	t.Run("nothing asked for", func(t *testing.T) {
+		_ = os.Unsetenv(EnvScratchTotalBytes)
+		_ = os.Unsetenv(EnvScratchRequestBytes)
+		if err := configureScratch(); err != nil || len(calls) != 0 {
+			t.Fatalf("configureScratch() = %v after %v; want no call and no error", err, calls)
+		}
+	})
+
+	t.Run("asked for", func(t *testing.T) {
+		t.Setenv(EnvScratchTotalBytes, "1073741824")
+		t.Setenv(EnvScratchRequestBytes, "536870912")
+		if err := configureScratch(); err != nil {
+			t.Fatal(err)
+		}
+		if want := (call{base, 1 << 30, 512 << 20}); len(calls) != 1 || calls[0] != want {
+			t.Fatalf("calls = %v, want exactly %v", calls, want)
+		}
+	})
+
+	t.Run("the configurer fails", func(t *testing.T) {
+		t.Setenv(EnvScratchTotalBytes, "1073741824")
+		t.Setenv(EnvScratchRequestBytes, "1073741824")
+		scratchConfigurer = func(string, int64, int64) error { return fmt.Errorf("scratch is already configured") }
+		if err := configureScratch(); err == nil || !strings.Contains(err.Error(), "already configured") {
+			t.Fatalf("configureScratch() = %v, want the configurer's error", err)
+		}
+	})
+
+	t.Run("no configurer in the binary", func(t *testing.T) {
+		t.Setenv(EnvScratchTotalBytes, "1073741824")
+		t.Setenv(EnvScratchRequestBytes, "1073741824")
+		scratchConfigurer = nil
+		if err := configureScratch(); err == nil || !strings.Contains(err.Error(), "candidate-only") {
+			t.Fatalf("configureScratch() = %v, want the candidate-only refusal", err)
+		}
+	})
+}
+
+// The driver puts the requested budget into the container's environment, and only when one was asked
+// for: the default run's container is exactly what it was. The base tree has no scratch to configure.
+func TestDriverScratchBudget(t *testing.T) {
+	newDriver := func(d Driver) (*Driver, error) {
+		d.Dir = t.TempDir()
+		return NewDriver(d)
+	}
+
+	d, err := newDriver(Driver{Tree: "candidate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := d.scratchBudgetArgs(); len(got) != 0 {
+		t.Fatalf("a run that asked for no budget passes %v into the container", got)
+	}
+
+	d, err = newDriver(Driver{Tree: "candidate", ScratchTotalBytes: 1 << 30, ScratchRequestBytes: 512 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"-e", EnvScratchTotalBytes + "=1073741824", "-e", EnvScratchRequestBytes + "=536870912"}
+	if got := d.scratchBudgetArgs(); strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("container arguments = %v, want %v", got, want)
+	}
+
+	for name, dr := range map[string]Driver{
+		"only the total":              {Tree: "candidate", ScratchTotalBytes: 1 << 30},
+		"only the request":            {Tree: "candidate", ScratchRequestBytes: 1 << 30},
+		"the request above the total": {Tree: "candidate", ScratchTotalBytes: 1 << 20, ScratchRequestBytes: 1 << 30},
+		"negative":                    {Tree: "candidate", ScratchTotalBytes: -1, ScratchRequestBytes: -1},
+	} {
+		if _, err := newDriver(dr); err == nil {
+			t.Errorf("%s: NewDriver accepted the budget", name)
+		}
+	}
+	if _, err := newDriver(Driver{Tree: "base", ScratchTotalBytes: 1 << 30, ScratchRequestBytes: 1 << 30}); err == nil || !strings.Contains(err.Error(), "candidate-only") {
+		t.Fatalf("NewDriver for the base tree with a scratch budget = %v, want the candidate-only refusal", err)
+	}
+	if _, err := newDriver(Driver{Tree: "base"}); err != nil {
+		t.Fatalf("the base tree without a scratch budget: %v", err)
+	}
+}
+
 // A phase marker keeps the observer's gate peak as of the marker and leaves the whole-case peak
 // alone: a later, higher sample raises the second and not the first.
 func TestObserverPhasePeakIsThePeakUpToTheMarker(t *testing.T) {

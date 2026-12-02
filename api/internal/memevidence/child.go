@@ -575,11 +575,15 @@ func runChild(c Case) {
 	wg.Add(1)
 	go func() { defer wg.Done(); e.sampleHeap(stop) }()
 
+	// A scratch budget the run asked for is booted first, before Setup and before the idle baseline,
+	// the way the api boots its scratch before it serves: the baseline then holds the booted scratch.
+	// A failure is the case's error and Setup does not run.
+	setupErr := configureScratch()
+
 	// Setup runs before the idle baseline (see Case.Setup), so what it builds is in the baseline. The
 	// garbage it leaves is collected and handed back to the OS first: pages the runtime keeps for
 	// reuse would otherwise sit in the baseline and hide the same amount of the case's own growth.
-	var setupErr error
-	if c.Setup != nil {
+	if c.Setup != nil && setupErr == nil {
 		e.Mark("setup_start")
 		setupErr = guard("setup", func() error { return c.Setup(e) })
 		e.Mark("setup_end")

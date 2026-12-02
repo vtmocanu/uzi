@@ -51,6 +51,14 @@ const (
 	// It is off by default: the driver samples the scratch bytes from the host side of the bind
 	// mount, which costs the measured cgroup nothing. See scratchScanner in observer.go.
 	EnvScratchScan = "BME_SCRATCH_SCAN"
+	// EnvScratchTotalBytes and EnvScratchRequestBytes are the broker scratch budgets the run asked for
+	// (--scratch-total and --scratch-request of scripts/broker-mem-evidence.sh), set together or not at
+	// all. When set, the child boots the broker's scratch with them, under its TMPDIR and before the
+	// case runs, through the configurer a candidate-only test file of each package registers
+	// (RegisterScratchConfigurer); unset, the broker keeps its unconfigured default. The record's
+	// scratch.budget reports the budget the broker logged at boot and whether it is the one asked for.
+	EnvScratchTotalBytes   = "BME_SCRATCH_TOTAL_BYTES"
+	EnvScratchRequestBytes = "BME_SCRATCH_REQUEST_BYTES"
 
 	// EnvMemLimitBytes is the container's memory limit in bytes; a case body may size itself by it
 	// (the OOM self-test allocates past it).
@@ -516,9 +524,23 @@ type ScratchBudget struct {
 	// api.brokerScratch.sizeLimit of 2Gi (total = request = 1 GiB), see ChartScratchTotalBytes.
 	ChartTotalBytes   int64 `json:"chart_default_total_bytes"`
 	ChartRequestBytes int64 `json:"chart_default_request_bytes"`
-	// DiffersFromChart is true when the unconfigured default the harness runs on is not the
-	// chart's: the candidate's unconfigured default is total 2 GiB and request 1 GiB.
+	// DiffersFromChart is true when the budget in force (TotalBytes, RequestBytes) is not the chart's.
+	// Without --scratch-total and --scratch-request the candidate runs on the broker's unconfigured
+	// default, total 2 GiB and request 1 GiB, which differs.
 	DiffersFromChart bool `json:"differs_from_chart_default"`
+	// Requested is true when the run asked for the budget (--scratch-total and --scratch-request) and
+	// the child booted the broker's scratch with it before the case; RequestedTotalBytes and
+	// RequestedRequestBytes are what it asked for. TotalBytes and RequestBytes stay what the broker
+	// logged, and a case is invalid when they are not the requested ones.
+	Requested             bool  `json:"requested"`
+	RequestedTotalBytes   int64 `json:"requested_total_bytes,omitempty"`
+	RequestedRequestBytes int64 `json:"requested_request_bytes,omitempty"`
+}
+
+// inForceAsRequested reports whether the budget the broker logged at boot is the one the run asked
+// for. It is true for a run that asked for none.
+func (b ScratchBudget) inForceAsRequested() bool {
+	return !b.Requested || (b.Configured && b.TotalBytes == b.RequestedTotalBytes && b.RequestBytes == b.RequestedRequestBytes)
 }
 
 // ChildExit is how the case child ended.
@@ -644,8 +666,14 @@ type Record struct {
 	FixtureRefs []FixtureRefs `json:"fixture_refs,omitempty"`
 
 	Requests int `json:"requests"`
-	// AllActiveAtGatePeak is true when every request window held the gate peak (calls scope).
+	// AllActiveAtGatePeak is true when every request window held the gate peak of the calls scope
+	// (peak_calls: the highest sample taken while some call was active).
 	AllActiveAtGatePeak bool `json:"all_active_at_gate_peak"`
+	// AllActiveAtWholePeak is true when every request window held the gate peak of the whole case
+	// (peak_all, the peak delta_all and the documented budget are taken at). It can differ from
+	// AllActiveAtGatePeak when the whole-case peak fell between requests. A case with
+	// RequireAllActive is valid only when both are true.
+	AllActiveAtWholePeak bool `json:"all_active_at_whole_peak"`
 
 	// Fixture is the driver's flat summary of the case's first fixture (the full manifests are in
 	// Fixtures): object count, largest object, tip bytes, measured delta depth, ref count and the
