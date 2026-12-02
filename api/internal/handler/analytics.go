@@ -65,6 +65,10 @@ type analyticsDeps struct {
 	// stored.
 	prOutcomesMemo map[string]prOutcomesResult
 
+	// onPROutcomes, when non-nil, is called with the withRunEnd flag each PR outcomes read passes.
+	// Tests use it to pin which sections ask for the run end (Spend must not).
+	onPROutcomes func(withRunEnd bool)
+
 	// afterFirstRead, when non-nil, runs inside the snapshot right after the history-start
 	// read. Tests use it to commit a competing write once the snapshot is fixed.
 	afterFirstRead func(ctx context.Context)

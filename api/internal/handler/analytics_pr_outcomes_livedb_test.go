@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/url"
 	"slices"
 	"testing"
@@ -1003,8 +1004,8 @@ func TestAnalyticsRunEndToMergeNothingMeasuredLiveDB(t *testing.T) {
 }
 
 // Spend passes withRunEnd false so the statements skip the run end window; the Spend response must
-// not change by a byte. On a fixture whose merges have run ends (two measured, one with a run that
-// ended after its merge, one with no run), the reader called for Spend (false) and for Quality or
+// not change by a byte. On a fixture whose merges have run ends (two measured and one whose only run
+// ended after its merge), the reader called for Spend (false) and for Quality or
 // Flow (true) returns the same pr_outcomes DTO, byte for byte, for the owner scope and the
 // all-users scope, and only the true result carries the run end. The Spend route's pr_outcomes
 // member is that same value, so the response is what the Spend PR outcomes tests already pin.
@@ -1080,6 +1081,27 @@ func TestAnalyticsPROutcomesSpendUnchangedWithoutRunEndLiveDB(t *testing.T) {
 		// The route serves exactly that member.
 		if got := prMember(t, f.cookie(c.caller, c.path).Body.Bytes()); string(got) != string(offJSON) {
 			t.Errorf("%s: the Spend route's pr_outcomes differs from the reader's:\n route:  %s\n reader: %s", c.name, got, offJSON)
+		}
+	}
+
+	// Each route asks for the run end only when it reads it: Spend never, Quality and Flow always.
+	var flags []bool
+	d.onPROutcomes = func(withRunEnd bool) { flags = append(flags, withRunEnd) }
+	t.Cleanup(func() { d.onPROutcomes = nil })
+	for _, c := range []struct {
+		path string
+		want bool
+	}{
+		{"/api/analytics/spend?window=7d", false},
+		{"/api/analytics/quality?window=7d", true},
+		{"/api/analytics/flow?window=7d", true},
+	} {
+		flags = nil
+		if rec := f.cookie(a, c.path); rec.Code != http.StatusOK {
+			t.Fatalf("%s: status %d", c.path, rec.Code)
+		}
+		if len(flags) != 1 || flags[0] != c.want {
+			t.Errorf("%s: PR outcomes reads asked for the run end %v, want exactly [%v]", c.path, flags, c.want)
 		}
 	}
 }

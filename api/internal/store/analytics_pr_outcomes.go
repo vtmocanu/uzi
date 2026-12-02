@@ -45,7 +45,8 @@ type AnalyticsPROutcomesBucket struct {
 // a history head. MergeDays is the number of distinct days (the day_starts the caller passed)
 // holding at least one counted first merge.
 //
-// RunEnd is the run end to merge of the counted first merges in the window.
+// RunEnd is the run end to merge of the counted first merges in the window when the statement ran
+// with with_run_end true (Quality and Flow); with it false (Spend) every RunEnd member is zero or nil.
 type AnalyticsPROutcomesDoc struct {
 	HistoryStart *string                     `json:"history_start"`
 	Buckets      []AnalyticsPROutcomesBucket `json:"buckets"`
@@ -55,8 +56,8 @@ type AnalyticsPROutcomesDoc struct {
 
 // AnalyticsPROutcomesRunEnd is the run end to merge measure over the counted first merges in the
 // window. A merge is measured when the scope has a delivery run on its PR that finished at or
-// before the merge's event time; the run end is the latest such finish. Measured + NoRunEnd is
-// the number of counted first merges. P50 and P90 are the seconds from run end to merge, each
+// before the merge's event time; the run end is the latest such finish. With with_run_end true,
+// Measured + NoRunEnd is the number of counted first merges (with it false both are 0). P50 and P90 are the seconds from run end to merge, each
 // its own percentile over the measured merges, nil exactly when Measured is 0. Provider and
 // ObservationFallback split the measured merges by the merge's time source
 // (Measured = Provider + ObservationFallback).

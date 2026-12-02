@@ -128,6 +128,9 @@ func retentionHorizon(now time.Time, retention time.Duration) *time.Time {
 // derived from it. withRunEnd asks for the run end to merge (Quality and Flow); without it
 // (Spend) the statement skips that computation and the result carries no run end values.
 func (d *analyticsDeps) prOutcomes(ctx context.Context, s *store.AnalyticsSnapshot, req analyticsRequest, b analytics.Bounds, loc *time.Location, now time.Time, withRunEnd bool) (prOutcomesResult, error) {
+	if d.onPROutcomes != nil {
+		d.onPROutcomes(withRunEnd)
+	}
 	dayStarts, err := analytics.LocalDayStarts(b, loc)
 	if err != nil {
 		return prOutcomesResult{}, fmt.Errorf("local day starts: %w", err)
