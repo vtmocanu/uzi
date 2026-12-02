@@ -156,22 +156,24 @@ func requireReadopt(ctx context.Context, t *testing.T, f *awaitingInputFixture, 
 	ids := readoptVariant(ctx, t, f, variant)
 	got := readoptRunStatus(ctx, t, f)
 	if wantStatus == "" {
+		// Status first: a regression that restores the row fails here, at the readoption status
+		// assertion; the returned-row check below stays as a second witness.
+		if got != "queued" {
+			t.Fatalf("%s readopt left status %q, want queued (declined)", variant, got)
+		}
 		if len(ids) != 0 {
 			t.Fatalf("%s readopt returned %v, want a declined row", variant, ids)
-		}
-		if got != "queued" {
-			t.Fatalf("%s readopt left status %q, want queued", variant, got)
 		}
 		if after := readoptRunSnapshot(ctx, t, f); after != before {
 			t.Fatalf("%s readopt wrote a declined row:\n before %s\n after  %s", variant, before, after)
 		}
 		return
 	}
-	if len(ids) != 1 || ids[0] != f.runID {
-		t.Fatalf("%s readopt returned %v, want [%s]", variant, ids, f.runID)
-	}
 	if got != wantStatus {
 		t.Fatalf("%s readopt status = %q, want %q", variant, got, wantStatus)
+	}
+	if len(ids) != 1 || ids[0] != f.runID {
+		t.Fatalf("%s readopt returned %v, want [%s]", variant, ids, f.runID)
 	}
 }
 

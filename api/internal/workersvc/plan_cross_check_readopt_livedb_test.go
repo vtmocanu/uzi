@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -238,43 +239,79 @@ func TestPlanCrossCheckReadoptDeclineLiveDB(t *testing.T) {
 	}
 }
 
-// TestPlanCrossCheckReadoptRefundLiveDB is the refund control: an admitted (ungated, non-cross-check)
-// queued row whose stale requeue charged THIS generation is readopted to running by a heartbeat and
-// refunded, floored at requeue_episode_baseline, with the provenance cleared. The charge is seeded
-// by direct SQL (stale_requeue_generation = claim_generation, requeue_count above the baseline),
-// not through FrozenRequeueRunsMissingFromSnapshot, whose frozen parameters are internal to the
-// service; the refund arithmetic is what the readoption statement owns.
+// TestPlanCrossCheckReadoptRefundLiveDB is the refund control for an admitted (ungated,
+// non-cross-check) row: the #4951 conjunct must not disturb readoption's requeue refund.
+//   - production_charge: the charge and its provenance come from the production stale-worker
+//     requeue (RequeueRunsOfStaleWorkers, as TestPublicationEnrollmentWaitingSnapshotAccountingLiveDB
+//     does); the next accepted heartbeat readopts the run to running and refunds exactly that charge.
+//   - floored_at_baseline: the floor arm (requeue_count already at requeue_episode_baseline) is seeded
+//     by direct SQL, because no production writer leaves a refundable charge at the baseline; it pins
+//     only the readoption statement's GREATEST(..., baseline) arithmetic.
 func TestPlanCrossCheckReadoptRefundLiveDB(t *testing.T) {
-	for _, tc := range []struct {
-		name            string
-		count, baseline int32
-		want            int32
-	}{
-		{"refunded", 3, 1, 2},
-		{"floored_at_baseline", 1, 1, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			env := setupCodexLiveDB(t)
-			f := newCNCFixture(t, env, 5)
-			run := f.seedRun("queued", 1)
-			const n = int64(2)
-			f.claimRun(t, run, n)
-			f.env.exec(`UPDATE runs SET status = 'queued', requeue_count = $2, requeue_episode_baseline = $3,
-				stale_requeue_generation = claim_generation WHERE id = $1`, run, tc.count, tc.baseline)
-			if got := f.run(t, run); got.Status != "queued" || got.ClaimGeneration != n || got.ClaimReleasedAt.Valid ||
-				got.PlanCrossCheckGated || got.PlanCrossCheckRequired {
-				t.Fatalf("premise: status=%s gen=%d released=%v gated=%v required=%v", got.Status, got.ClaimGeneration,
-					got.ClaimReleasedAt.Valid, got.PlanCrossCheckGated, got.PlanCrossCheckRequired)
-			}
-			e := f.next()
-			if got := f.heartbeat(t, e, f.nonce, f.listEntry(run, n)); got != e {
-				t.Fatalf("heartbeat at %d not accepted (worker epoch %d)", e, got)
-			}
-			got := f.run(t, run)
-			if got.Status != "running" || got.RequeueCount != tc.want || got.RequeueEpisodeBaseline != tc.baseline || got.StaleRequeueGeneration.Valid {
-				t.Fatalf("status=%s requeue_count=%d baseline=%d stale_gen=%v, want running/%d/%d/NULL",
-					got.Status, got.RequeueCount, got.RequeueEpisodeBaseline, got.StaleRequeueGeneration, tc.want, tc.baseline)
-			}
+	t.Run("production_charge", func(t *testing.T) {
+		env := setupCodexLiveDB(t)
+		f := newCNCFixture(t, env, 5)
+		run := f.seedRun("queued", 1)
+		const n = int64(2)
+		f.claimRun(t, run, n)
+		g := n
+		if _, err := f.svc.SetStateReportWithReconciliation(env.ctx, f.wkr, run, StateRequest{State: "running", ClaimGeneration: &g}); err != nil {
+			t.Fatalf("running report: %v", err)
+		}
+		before := f.run(t, run)
+		if before.Status != "running" || before.PlanCrossCheckGated || before.PlanCrossCheckRequired {
+			t.Fatalf("premise: status=%s gated=%v required=%v, want an ungated running run",
+				before.Status, before.PlanCrossCheckGated, before.PlanCrossCheckRequired)
+		}
+		// The worker is partitioned beyond the stale window; the production sweeper writes the
+		// queued state, the charge and the matching-generation refund provenance.
+		f.env.exec(`UPDATE workers SET last_heartbeat_at = now() - interval '3 hours' WHERE id = $1`, f.workerID)
+		rows, err := f.env.q.RequeueRunsOfStaleWorkers(f.env.ctx, store.RequeueRunsOfStaleWorkersParams{
+			MaxRequeues: 5, Cutoff: pgconv.Time(time.Now().Add(-time.Hour)),
 		})
-	}
+		if err != nil {
+			t.Fatalf("RequeueRunsOfStaleWorkers: %v", err)
+		}
+		found := false
+		for _, r := range rows {
+			found = found || r.ID == run
+		}
+		if !found {
+			t.Fatal("production stale-worker requeue did not requeue the run")
+		}
+		charged := f.run(t, run)
+		if charged.Status != "queued" || charged.ClaimGeneration != n || charged.RequeueCount != before.RequeueCount+1 ||
+			!charged.StaleRequeueGeneration.Valid || charged.StaleRequeueGeneration.Int64 != n {
+			t.Fatalf("after stale requeue: status=%s gen=%d requeue_count=%d stale_gen=%v, want queued/%d/%d/%d",
+				charged.Status, charged.ClaimGeneration, charged.RequeueCount, charged.StaleRequeueGeneration,
+				n, before.RequeueCount+1, n)
+		}
+		e := f.next()
+		if got := f.heartbeat(t, e, f.nonce, f.listEntry(run, n)); got != e {
+			t.Fatalf("heartbeat at %d not accepted (worker epoch %d)", e, got)
+		}
+		got := f.run(t, run)
+		if got.Status != "running" || got.RequeueCount != before.RequeueCount || got.StaleRequeueGeneration.Valid {
+			t.Fatalf("after readopt: status=%s requeue_count=%d stale_gen=%v, want running/%d/NULL",
+				got.Status, got.RequeueCount, got.StaleRequeueGeneration, before.RequeueCount)
+		}
+	})
+	t.Run("floored_at_baseline", func(t *testing.T) {
+		env := setupCodexLiveDB(t)
+		f := newCNCFixture(t, env, 5)
+		run := f.seedRun("queued", 1)
+		const n = int64(2)
+		f.claimRun(t, run, n)
+		f.env.exec(`UPDATE runs SET status = 'queued', requeue_count = 1, requeue_episode_baseline = 1,
+			stale_requeue_generation = claim_generation WHERE id = $1`, run)
+		e := f.next()
+		if got := f.heartbeat(t, e, f.nonce, f.listEntry(run, n)); got != e {
+			t.Fatalf("heartbeat at %d not accepted (worker epoch %d)", e, got)
+		}
+		got := f.run(t, run)
+		if got.Status != "running" || got.RequeueCount != 1 || got.RequeueEpisodeBaseline != 1 || got.StaleRequeueGeneration.Valid {
+			t.Fatalf("status=%s requeue_count=%d baseline=%d stale_gen=%v, want running/1/1/NULL",
+				got.Status, got.RequeueCount, got.RequeueEpisodeBaseline, got.StaleRequeueGeneration)
+		}
+	})
 }
