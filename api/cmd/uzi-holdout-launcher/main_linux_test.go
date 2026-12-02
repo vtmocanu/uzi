@@ -141,7 +141,8 @@ func assertLauncherFrame(t *testing.T, l launcher, manifest evalholdout.Manifest
 		t.Fatal(err)
 	}
 	cmd := exec.Command(filepath.Join(l.binPath, "fixture"), "-test.run=^TestFixture$", "--", "serve", l.stage, l.scratch, l.binPath, l.python.executable, l.python.inventory) // #nosec G204 -- The fixture executable is this test binary and its arguments are controlled by the test.
-	cmd.Env = []string{"GORACE=atexit_sleep_ms=0"}
+	// A coverage-instrumented test binary warns on stderr unless GOCOVERDIR is set.
+	cmd.Env = []string{"GORACE=atexit_sleep_ms=0", "GOCOVERDIR=" + t.TempDir()}
 	cmd.Stdin = bytes.NewReader(raw)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
