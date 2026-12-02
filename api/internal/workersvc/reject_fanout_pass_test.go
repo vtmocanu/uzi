@@ -146,14 +146,20 @@ func TestReplayRejectFanOutsPassDeadlines(t *testing.T) {
 					return rfPassRows(1), nil
 				}
 				var got time.Time
-				st.start = func(ctx context.Context, _ store.StartRejectFanOutAttemptParams) (store.StartRejectFanOutAttemptRow, error) {
+				var arg store.StartRejectFanOutAttemptParams
+				st.start = func(ctx context.Context, a store.StartRejectFanOutAttemptParams) (store.StartRejectFanOutAttemptRow, error) {
 					got, _ = ctx.Deadline()
+					arg = a
 					return store.StartRejectFanOutAttemptRow{}, pgx.ErrNoRows
 				}
 				svc := New(st, newBox(t), testParams())
 				before := time.Now()
 				if _, err := svc.ReplayRejectFanOutsPass(context.Background()); err != nil {
 					t.Fatal(err)
+				}
+				waitReplayIdle(t, svc)
+				if arg.Force {
+					t.Fatalf("the sweeper pass must attempt due-only (Force false): %+v", arg)
 				}
 				if got.IsZero() || got.After(before.Add(tc.wantWithin+100*time.Millisecond)) || got.Before(before.Add(tc.wantWithin-100*time.Millisecond)) {
 					t.Fatalf("item deadline in %v, want about %v", got.Sub(before), tc.wantWithin)
@@ -315,6 +321,38 @@ type rfBlockBcast struct {
 func (b *rfBlockBcast) PublishState(uuid.UUID, string) {
 	b.once.Do(func() { close(b.entered) })
 	<-b.release
+}
+
+// A claim that reports zero rows after the marker was listed unclaimed means another attempt won
+// it: this attempt must not publish, must not count itself the claimer, and finishes the marker once
+// the judge decision is final.
+func TestReplayRejectFanOutClaimLostRace(t *testing.T) {
+	st := newRfPassStore()
+	st.start = func(context.Context, store.StartRejectFanOutAttemptParams) (store.StartRejectFanOutAttemptRow, error) {
+		return store.StartRejectFanOutAttemptRow{Attempts: 1}, nil // broadcast unclaimed
+	}
+	st.decided = func() (bool, error) { return true, nil } // the judge decision is final
+	var finishes atomic.Int32
+	st.finish = func(context.Context, uuid.UUID) (int64, error) { finishes.Add(1); return 1, nil }
+	svc := New(st, newBox(t), testParams())
+	svc.claimRejectFanOutFn = func(context.Context, uuid.UUID) (int64, error) { return 0, nil }
+	bc := &gateBcast{}
+	svc.SetBroadcaster(bc)
+	svc.SetRetentionLockPool((*pgxpool.Pool)(nil))
+	svc.SetForgeBaseURLAllowed(func(string) bool { return true })
+	svc.SetBackground(func(fn func()) { fn() })
+	svc.SetDeleteCheckpointFn(func(context.Context, pushbroker.DeleteOptions) error { return nil })
+
+	res := svc.replayRejectFanOut(context.Background(), uuid.New(), false)
+	if !res.started || res.claimedNow || res.published || !res.finished {
+		t.Fatalf("replay = %+v, want started, not claimed by this attempt, not published, finished", res)
+	}
+	bc.mu.Lock()
+	published := len(bc.states)
+	bc.mu.Unlock()
+	if published != 0 || finishes.Load() != 1 {
+		t.Fatalf("published = %d finishes = %d, want 0 and 1", published, finishes.Load())
+	}
 }
 
 // The Slack reconciler's replay fixes its deadline before the goroutine starts and is detached from

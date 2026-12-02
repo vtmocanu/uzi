@@ -47,15 +47,21 @@ func (s *Service) ReplayRejectFanOutsPass(ctx context.Context) (int64, error) {
 	var finished atomic.Int64
 	done := make(chan error, 1)
 	go func() {
-		defer s.rejectReplayRunning.Store(false)
-		defer cancel()
-		defer func() {
-			if r := recover(); r != nil {
-				slog.Error("reject fan-out replay pass panicked", "panic", r)
-				done <- fmt.Errorf("reject fan-out replay pass panicked: %v", r)
-			}
+		var err error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("reject fan-out replay pass panicked", "panic", r)
+					err = fmt.Errorf("reject fan-out replay pass panicked: %v", r)
+				}
+			}()
+			err = s.replayDueRejectFanOuts(passCtx, deadline, &finished)
 		}()
-		done <- s.replayDueRejectFanOuts(passCtx, deadline, &finished)
+		// Clear the flag before the result is sent, so a caller that returns on the result and
+		// calls again never finds the previous pass still marked running.
+		cancel()
+		s.rejectReplayRunning.Store(false)
+		done <- err
 	}()
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
