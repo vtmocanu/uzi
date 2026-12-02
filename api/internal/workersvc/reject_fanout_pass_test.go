@@ -130,6 +130,29 @@ func TestReplayRejectFanOutsPassDeadlines(t *testing.T) {
 		}
 	})
 
+	t.Run("the deadline is fixed before dispatch, not when the body goroutine starts", func(t *testing.T) {
+		shrinkRejectReplay(t, 2*time.Second, time.Second)
+		st := newRfPassStore()
+		var got time.Time
+		st.list = func(ctx context.Context, _ int32) ([]store.ListDueServerSideRejectFanOutsRow, error) {
+			got, _ = ctx.Deadline()
+			return nil, nil
+		}
+		svc := New(st, newBox(t), testParams())
+		svc.rejectReplayPassGoStartHook = func() { time.Sleep(100 * time.Millisecond) }
+		callStart := time.Now()
+		if n, err := svc.ReplayRejectFanOutsPass(context.Background()); n != 0 || err != nil {
+			t.Fatalf("pass = %d, %v", n, err)
+		}
+		if got.IsZero() {
+			t.Fatal("the list never ran")
+		}
+		if limit := callStart.Add(rejectReplayPassBudget + 20*time.Millisecond); got.After(limit) {
+			t.Fatalf("list deadline is %v past the budget, want within 20ms (computed inside the goroutine?)",
+				got.Sub(callStart.Add(rejectReplayPassBudget)))
+		}
+	})
+
 	t.Run("an item is capped by the item timeout and by the pass deadline", func(t *testing.T) {
 		for _, tc := range []struct {
 			name         string
@@ -381,6 +404,67 @@ func TestReplayRejectFanOutClaimLostRace(t *testing.T) {
 	bc.mu.Unlock()
 	if published != 0 || finishes.Load() != 1 {
 		t.Fatalf("published = %d finishes = %d, want 0 and 1", published, finishes.Load())
+	}
+}
+
+// rfFailBeginner is a transaction beginner whose Begin always fails, so the judge skip record's own
+// transaction cannot open.
+type rfFailBeginner struct{ err error }
+
+func (b rfFailBeginner) Begin(context.Context) (pgx.Tx, error) { return nil, b.err }
+
+// The replay keeps the marker only while the judge decision is transient: a vanished run, a spend
+// guard refusal and a judge-skip transaction that cannot open map as below.
+func TestReplayRejectFanOutFinishRuleByJudgeOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		setup        func(st *rfPassStore, svc *Service)
+		wantJudge    judgeOutcome
+		wantFinished bool
+	}{
+		{"the reload finds no run: definitive, the marker finishes", func(st *rfPassStore, _ *Service) {
+			st.runByIDPlainErr = pgx.ErrNoRows
+		}, judgeDefinitiveNoop, true},
+		{"the reload fails otherwise: transient, the marker stays", func(st *rfPassStore, _ *Service) {
+			st.runByIDPlainErr = errors.New("db down")
+		}, judgeTransient, false},
+		{"a judge cooldown refusal is definitive, the marker finishes", func(st *rfPassStore, svc *Service) {
+			svc.SetSettings(fakeSettings{enabled: true, cooldownSeconds: 3600})
+			st.lastJudgeAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+		}, judgeDefinitiveNoop, true},
+		{"a daily budget refusal is definitive, the marker finishes", func(st *rfPassStore, svc *Service) {
+			svc.SetSettings(fakeSettings{enabled: true, dailyBudget: 1})
+			st.judgesSince = 1
+		}, judgeDefinitiveNoop, true},
+		{"a skip record that cannot begin is transient, the marker stays", func(st *rfPassStore, svc *Service) {
+			svc.SetSettings(fakeSettings{enabled: true})
+			st.createJudgeRunErr = ErrNoAnthropicToken
+			svc.SetTxBeginner(rfFailBeginner{err: errors.New("pool exhausted")})
+		}, judgeTransient, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newRfPassStore()
+			var finishes atomic.Int32
+			st.finish = func(context.Context, uuid.UUID) (int64, error) { finishes.Add(1); return 1, nil }
+			svc := New(st, newBox(t), testParams())
+			svc.SetSettings(fakeSettings{enabled: true})
+			svc.SetRetentionLockPool((*pgxpool.Pool)(nil))
+			svc.SetForgeBaseURLAllowed(func(string) bool { return true })
+			svc.SetBackground(func(fn func()) { fn() })
+			svc.SetDeleteCheckpointFn(func(context.Context, pushbroker.DeleteOptions) error { return nil })
+			tc.setup(st, svc)
+			res := svc.replayRejectFanOut(context.Background(), uuid.New(), false)
+			if !res.started || res.judge != tc.wantJudge || res.finished != tc.wantFinished {
+				t.Fatalf("replay = %+v, want judge %v finished %v", res, tc.wantJudge, tc.wantFinished)
+			}
+			wantFinishes := int32(0)
+			if tc.wantFinished {
+				wantFinishes = 1
+			}
+			if got := finishes.Load(); got != wantFinishes {
+				t.Fatalf("finish calls = %d, want %d", got, wantFinishes)
+			}
+		})
 	}
 }
 

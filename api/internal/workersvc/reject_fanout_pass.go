@@ -47,6 +47,9 @@ func (s *Service) ReplayRejectFanOutsPass(ctx context.Context) (int64, error) {
 	var finished atomic.Int64
 	done := make(chan error, 1)
 	go func() {
+		if s.rejectReplayPassGoStartHook != nil {
+			s.rejectReplayPassGoStartHook()
+		}
 		var err error
 		func() {
 			defer func() {

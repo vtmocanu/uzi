@@ -727,6 +727,11 @@ func TestRejectFanOutCommitBoundariesLiveDB(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() {
+			rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = tx.Rollback(rctx) // a no-op once the test rolled back; frees the row lock on a failure path
+		})
 		q := store.New(tx)
 		if n, err := q.ClaimRejectFanOutBroadcast(r.ctx, run); err != nil || n != 1 {
 			t.Fatalf("claim in tx: n=%d err=%v", n, err)
@@ -1072,7 +1077,15 @@ func (r *rfFix) status(run uuid.UUID) string {
 // pendingMove reports whether ListPendingColumnMoves lists the run, after backdating its stamp.
 func (r *rfFix) pendingMove(run uuid.UUID) bool {
 	r.t.Helper()
-	r.exec(`UPDATE runs SET move_pending_since = now() - interval '10 minutes' WHERE id = $1`, run)
+	// The reject itself must have stamped the hand-off; the test only ages that value.
+	var stamped bool
+	if err := r.pool.QueryRow(r.ctx, `SELECT move_pending_since IS NOT NULL FROM runs WHERE id = $1`, run).Scan(&stamped); err != nil {
+		r.t.Fatal(err)
+	}
+	if !stamped {
+		r.t.Fatal("the reject did not write move_pending_since")
+	}
+	r.exec(`UPDATE runs SET move_pending_since = move_pending_since - interval '10 minutes' WHERE id = $1`, run)
 	ids, err := r.q.ListPendingColumnMoves(r.ctx, store.ListPendingColumnMovesParams{
 		GraceCutoff:  pgtype.Timestamptz{Time: time.Now().Add(-time.Minute), Valid: true},
 		GiveupCutoff: pgtype.Timestamptz{Time: time.Now().Add(-24 * time.Hour), Valid: true},
@@ -1322,9 +1335,21 @@ func TestReplayRejectFanOutsPassNegativesLiveDB(t *testing.T) {
 	t.Run("a zero-row reject (revision mismatch) leaves no marker", func(t *testing.T) {
 		r := newRfFix(t)
 		run := r.scopeRun()
-		_, err := r.svc.SubmitInputWithOptions(r.ctx, r.userID, run, "reject_plan", "no", nil, SubmitInputOptions{ExpectedGateRevision: i64(99)})
-		if err == nil {
-			t.Fatal("a mismatched revision rejected the run")
+		// Call the generated query itself: the service refuses a mismatched revision before it ever
+		// reaches RejectRunServerSide, so only a direct call proves the statement fails and marks nothing.
+		var rev int64
+		if err := r.pool.QueryRow(r.ctx, `SELECT gate_revision FROM runs WHERE id = $1`, run).Scan(&rev); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := r.q.RejectRunServerSide(r.ctx, store.RejectRunServerSideParams{
+			ID: run, UserID: r.userID, FailureReason: pgconv.TextOrNull("no"),
+			ExpectedGateRevision: pgtype.Int8{Int64: rev + 1000, Valid: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rows != 0 {
+			t.Fatalf("a mismatched revision rejected %d rows, want 0", rows)
 		}
 		if m := r.marker(run); m.present {
 			t.Fatalf("marker = %+v, want none", m)
@@ -1465,6 +1490,78 @@ func TestReplayRejectFanOutsPassOrdersByNextAttemptLiveDB(t *testing.T) {
 	}
 	if n := r.judges(h); n != 1 {
 		t.Fatalf("healthy run judges = %d, want 1", n)
+	}
+}
+
+// Two full replays of one marker that both read it unclaimed race the claim and the finish: exactly
+// one broadcasts, one judge exists, the scope is declined, the marker is gone, and only the replay
+// whose delete removed the row reports it finished.
+func TestRejectFanOutConcurrentFullReplaysLiveDB(t *testing.T) {
+	r := newRfFix(t)
+	run := r.scopeRun()
+	if err := r.lostReplyReject(run, false); err == nil {
+		t.Fatal("the wrapped reject reported success")
+	}
+	if m := r.marker(run); !m.present || m.claimed {
+		t.Fatalf("marker = %+v, want present and unclaimed", m)
+	}
+	r.ev.reset()
+
+	var arrived atomic.Int32
+	bothIn := make(chan struct{})
+	r.svc.rejectReplayAfterCheckHook = func(context.Context, uuid.UUID) {
+		if arrived.Add(1) == 2 {
+			close(bothIn)
+		}
+		select {
+		case <-bothIn:
+		case <-time.After(10 * time.Second):
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	results := make(chan rejectReplayResult, 2)
+	for i := 0; i < 2; i++ {
+		go func() { results <- r.svc.replayRejectFanOutForce(ctx, run, false, true) }()
+	}
+	var got []rejectReplayResult
+	for i := 0; i < 2; i++ {
+		select {
+		case res := <-results:
+			got = append(got, res)
+		case <-ctx.Done():
+			t.Fatal("a replay never finished")
+		}
+	}
+	if arrived.Load() != 2 {
+		t.Fatalf("replays that observed the marker = %d, want 2", arrived.Load())
+	}
+	finished, claimed := 0, 0
+	for _, res := range got {
+		if !res.started {
+			t.Fatalf("a replay did not start: %+v", res)
+		}
+		if res.finished {
+			finished++
+		}
+		if res.claimedNow {
+			claimed++
+		}
+	}
+	if finished != 1 || claimed != 1 {
+		t.Fatalf("finished = %d claimedNow = %d across %+v, want exactly 1 and 1", finished, claimed, got)
+	}
+	if n := r.ev.count("publish:failed"); n != 1 {
+		t.Fatalf("failed broadcasts = %d (%v), want 1", n, r.ev.list())
+	}
+	if n := r.judges(run); n != 1 {
+		t.Fatalf("judges = %d, want 1", n)
+	}
+	if got := r.scopeDisposition(run); got != "declined" {
+		t.Fatalf("scope disposition = %q, want declined", got)
+	}
+	if m := r.marker(run); m.present {
+		t.Fatalf("marker = %+v, want finished", m)
 	}
 }
 
