@@ -1611,6 +1611,27 @@ it("20: a handoff gate deadline at the current gate is a custody stop: no failed
   assert.ok(rig.lines.some(l => (l as { reason?: string }).reason === "handoff_deadline_custody_stop"), "stopped on the deadline");
 });
 
+it("20: after a handoff deadline custody stop the next reclaim presents the gate with a fresh window and an approve proceeds", async () => {
+  // Pins the per-flight end cleanup in executeReservedPolicyClaim that drops the run's gate deadline: an expired deadline carried into
+  // the next claim would end its wait at once, so no approve could ever be accepted.
+  const { rig, done } = await presentedWithRevisionRetry({ runner: { planApprovalTimeoutMs: 3000, handoffOwnershipIntervalMs: 600_000 } });
+  assert.equal(await settled(done, 8000), true, "the first flight ended on its deadline");
+  assertCustodyStop(rig, "first deadline");
+  const next = rig.resume(3);
+  api.setGuardedHold(rig.runId, { holdId: HOLD_ID, repoId: next.repo.id, generation: 3 });
+  api.setOwnershipStatus(rig.runId, "claimed", 3);
+  api.registerClaim(next);
+  const again = rig.runner.execute(next);
+  const presentedAgain = () => api.handoffRequests.filter(r => r.flag === "S3" && r.outcome === "applied").length >= 2;
+  assert.ok(await until(presentedAgain), "the next reclaim presents the gate again");
+  assert.equal(await settled(again, 500), false, "the new wait does not end at once on the old deadline");
+  const [approve] = send(rig.runId, bound());
+  assert.equal(await settled(again, 8000), true, "the second flight ended");
+  assert.equal(api.isApplied(rig.runId, approve!.id), true, "the approve within the new window was applied");
+  assert.equal(rig.executor.starts.at(-1)?.implementation, true, "and the run progressed");
+  assert.deepEqual(api.handoffRequests.at(-1)?.body, { status: "running", claim_generation: 3, require_no_switch_pending: true });
+});
+
 it("20: a reject whose fresh ownership read succeeds but names a newer claim generation is a custody stop, never a failed report", async () => {
   const { rig, done } = await presented({ runner: { handoffOwnershipIntervalMs: 600_000 } });
   api.setOwnershipStatus(rig.runId, "awaiting_approval", 3);
