@@ -221,8 +221,8 @@ unless the provider is yours (or an [admin-shared definition](#admin-shared-prov
   also send the issue title and description. The plan-stage checker adds the planning diff, the
   lead's questions with your answers, and your plan revise feedback, and the repository's root `CLAUDE.md` when both
   [repository-instructions consents](./cross-check.md#plan-checks-and-repository-instructions) are
-  on; the code-stage checker adds the approved plan and milestones, the committed diff, the
-  changed-path list and code context, the repository's owner
+  on; the code-stage checker adds the approved plan and milestones, the committed diff and the
+  changed-path list, the repository's owner
   guidance when one is set, and `CLAUDE.md` when the toggle is on. For a Claude
   provider checker, because the Claude CLI follows gateway redirects (the warning above), those
   bodies can reach redirect destinations under either auth style, and the key can reach other paths
