@@ -182,9 +182,11 @@ func TestPrepareHeldPackNullCoordinatesRequestsOnlyDefaultBranch(t *testing.T) {
 	remote := newGatedHeldRemote(t, f, "", false)
 	opts.CloneURL = remote.cloneURL(f)
 
-	if _, err := pushbroker.PrepareHeldPack(context.Background(), opts); err != nil {
+	p, err := pushbroker.PrepareHeldPack(context.Background(), opts)
+	if err != nil {
 		t.Fatalf("PrepareHeldPack: %v", err)
 	}
+	t.Cleanup(p.Close)
 	wants := remote.wantedTips()
 	if len(wants) != 1 || wants[0] != mainTip {
 		t.Fatalf("upload-pack want lines = %v, want exactly the default branch tip %s", wants, mainTip)
@@ -245,7 +247,8 @@ func TestPrepareHeldPackReportsContextCause(t *testing.T) {
 				}
 				done := make(chan result, 1)
 				go func() {
-					_, err := pushbroker.PrepareHeldPack(ctx, opts)
+					p, err := pushbroker.PrepareHeldPack(ctx, opts)
+					p.Close() // nil on the expected failure; closed anyway so a wrong success cannot leak
 					done <- result{err, time.Now()}
 				}()
 				select {
@@ -291,7 +294,8 @@ func TestPrepareHeldPackReportsContextCause(t *testing.T) {
 				finished := make(chan struct{})
 				go func() {
 					defer close(finished)
-					_, err := pushbroker.PrepareHeldPack(ctx, opts)
+					p, err := pushbroker.PrepareHeldPack(ctx, opts)
+					p.Close() // nil on the expected failure; closed anyway so a wrong success cannot leak
 					done <- result{err, time.Now()}
 				}()
 				// Registered after the remote's cleanups, so it runs first (LIFO): it stops the

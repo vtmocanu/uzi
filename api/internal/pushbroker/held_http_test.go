@@ -66,6 +66,7 @@ func TestHeldCreateOverRealReceivePack(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PrepareHeldPack: %v", err)
 		}
+		t.Cleanup(p.Close)
 		if p.Ref() != heldRefName() || p.Tip() != tip {
 			t.Fatalf("prepared ref/tip = %s/%s, want %s/%s", p.Ref(), p.Tip(), heldRefName(), tip)
 		}
@@ -101,6 +102,7 @@ func TestHeldCreateOverRealReceivePack(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PrepareHeldPack: %v", err)
 		}
+		t.Cleanup(p.Close)
 		out, err := pushbroker.SendHeldCreate(ctx, p)
 		if out != pushbroker.HeldCreateRefused || !errors.Is(err, pushbroker.ErrHeldCreateRefused) {
 			t.Fatalf("SendHeldCreate = %v, %v; want refused wrapping ErrHeldCreateRefused", out, err)
@@ -119,6 +121,7 @@ func TestHeldCreateOverRealReceivePack(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PrepareHeldPack: %v", err)
 		}
+		t.Cleanup(p.Close)
 		f.git("push", "origin", tip+":"+heldRefName())
 		out, err := pushbroker.SendHeldCreate(ctx, p)
 		if out != pushbroker.HeldCreateCreated || err != nil {
@@ -249,6 +252,7 @@ func TestHeldCreateAppliedAfterClientDeadlineIsUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareHeldPack: %v", err)
 	}
+	t.Cleanup(prep.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 	out, err := pushbroker.SendHeldCreate(ctx, prep)
@@ -288,6 +292,7 @@ func TestHeldCreateGatewayErrorIsUnknownNotRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareHeldPack: %v", err)
 	}
+	t.Cleanup(prep.Close)
 	out, err := pushbroker.SendHeldCreate(context.Background(), prep)
 	if out != pushbroker.HeldCreateUnknown || err == nil || errors.Is(err, pushbroker.ErrHeldCreateRefused) {
 		t.Fatalf("SendHeldCreate = %v, %v; want unknown, not refused", out, err)
@@ -321,6 +326,7 @@ func TestHeldCreateUnpackFailureWithoutNgIsUnknownNotRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareHeldPack: %v", err)
 	}
+	t.Cleanup(prep.Close)
 	out, err := pushbroker.SendHeldCreate(context.Background(), prep)
 	if out != pushbroker.HeldCreateUnknown || err == nil || errors.Is(err, pushbroker.ErrHeldCreateRefused) {
 		t.Fatalf("SendHeldCreate = %v, %v; want unknown, not refused", out, err)

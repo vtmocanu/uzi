@@ -49,7 +49,11 @@ const (
 	// interval for up to budget: the agent's shutdown checkpoint sink is one-shot, so a skip
 	// under brief contention would lose a cancelled run's last checkpoint. The budget is a small
 	// share of the agent's whole shutdown publish budget (shutdownPublishTimeoutMs, 15s by
-	// default in agent/src/runner.ts), which also covers its scan and the push itself.
+	// default in agent/src/runner.ts), which also covers its scan and the push itself. The
+	// same shutdown checkpoint may first wait up to livePublishSlotWaitDefault (3s) for the
+	// live upload slot (AcquireLivePublishSlot), so up to 3s for the slot plus this 3s of lock
+	// retry share that 15s; a slot still taken after its wait is answered busy, and the one-shot
+	// sink does not retry it.
 	terminalPublishLockRetryBudget   = 3 * time.Second
 	terminalPublishLockRetryInterval = 200 * time.Millisecond
 )
@@ -316,6 +320,15 @@ func (s *Service) recordCheckpointRetention(ctx context.Context, runID uuid.UUID
 // at any time and any number of times: every step re-reads the record under the run's retention
 // lock, and a busy lock, an open hold or a missing seam leaves the ref in place.
 func (s *Service) SettleRetainedCheckpoint(runID uuid.UUID) {
+	s.dispatchSettle(runID, "")
+}
+
+// dispatchSettle is SettleRetainedCheckpoint for a caller that may name the publish that owes the
+// settle: publishID (empty when none) rides the settle's "broker settle start" and "broker settle
+// end" events (publish_trace.go), so a detached settle can be tied to the publication that
+// dispatched it. The events are logged from the detached goroutine; a settle that panics logs no
+// end.
+func (s *Service) dispatchSettle(runID uuid.UUID, publishID string) {
 	if !s.retentionWired() {
 		return
 	}
@@ -328,7 +341,10 @@ func (s *Service) SettleRetainedCheckpoint(runID uuid.UUID) {
 				slog.Error("checkpoint retention: settle panicked", "run", runID, "panic", secretscrub.Scrub(fmt.Sprint(r)))
 			}
 		}()
+		started := time.Now()
+		slog.Info("broker settle start", "publish_id", publishID, "run_id", runID.String())
 		s.settleRetainedCheckpoint(context.Background(), runID)
+		slog.Info("broker settle end", "publish_id", publishID, "run_id", runID.String(), "duration_ms", time.Since(started).Milliseconds())
 	})
 }
 

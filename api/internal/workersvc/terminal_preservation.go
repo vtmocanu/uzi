@@ -551,7 +551,18 @@ func terminalResult(p store.RunTerminalPreservation, c store.RunTerminalContribu
 // (the handler starts it after the body read). The sequence, with no forge I/O inside a transaction:
 // authority and identity pre-checks, the lifetime read, the forge connection, the read-only pack
 // preparation, tx1 (bind and, for the one winner, the invoke marker), the single send, tx2.
+//
+// Once the admission reads are done, every return logs one "broker publish end" for the "broker
+// publish start" they earned (publish_trace.go).
 func (s *Service) PublishTerminal(ctx context.Context, wkr store.Worker, runID uuid.UUID, req TerminalPublishRequest) (TerminalPublishResult, error) {
+	tr := newPublishTrace(publishPathTerminal, runID, wkr.ID, len(req.Pack))
+	res, err := s.publishTerminal(ctx, wkr, runID, req, tr)
+	tr.end(tr.terminalOutcome(res, err))
+	return res, err
+}
+
+// publishTerminal is PublishTerminal's body; it logs pt's start once the admission reads are done.
+func (s *Service) publishTerminal(ctx context.Context, wkr store.Worker, runID uuid.UUID, req TerminalPublishRequest, pt *publishTrace) (TerminalPublishResult, error) {
 	if err := s.TerminalPreservationAdmit(wkr); err != nil {
 		return TerminalPublishResult{}, err
 	}
@@ -610,6 +621,7 @@ func (s *Service) PublishTerminal(ctx context.Context, wkr store.Worker, runID u
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return TerminalPublishResult{}, fmt.Errorf("terminal preservation contribution: %w", err)
 	}
+	pt.start(run.RepoID)
 	if found {
 		if !terminalIdentityMatches(existing, wkr, runID, req, digest) {
 			return TerminalPublishResult{}, terminalRefuse(apitypes.TerminalReasonGenerationBound)
@@ -654,11 +666,17 @@ func (s *Service) PublishTerminal(ctx context.Context, wkr store.Worker, runID u
 		pat      string
 	)
 	if !lt.ClosedProven {
-		prepared, pat, err = s.terminalPrepare(ctx, run, runID, req, roots)
+		prepared, pat, err = s.terminalPrepare(ctx, run, runID, req, roots, pt)
 		if err != nil {
 			return TerminalPublishResult{}, err
 		}
 	}
+	// A successful preparation owns the open scratch request (its directory and its charge against
+	// the budget) until Close. The send never reads that store, so keeping it open only extends the
+	// scratch occupancy through the send; every return below (a lost bind, a suppressed send, a
+	// failed outcome write included) closes it. Close is nil-safe, which covers the closed-lifetime
+	// path that prepares nothing, and safe on a zero value, which is what a test seam returns.
+	defer prepared.Close()
 
 	if s.terminal.beforeBind != nil {
 		s.terminal.beforeBind()
@@ -694,17 +712,24 @@ func (s *Service) PublishTerminal(ctx context.Context, wkr store.Worker, runID u
 		suppressed = "send suppressed: no prepared pack"
 	}
 	var (
-		outcome pushbroker.TerminalOutcome
-		sendErr error
+		outcome  pushbroker.TerminalOutcome
+		sendErr  error
+		sendCall *brokerAttempt // nil when the send was suppressed: no broker call was made
 	)
 	switch {
 	case suppressed != "":
 		outcome, sendErr = pushbroker.TerminalUnknown, errors.New(suppressed)
 	case req.PriorTip == "":
+		sendCall = pt.brokerCall(publishPhaseSend)
 		outcome, sendErr = s.terminal.sendCreateFn()(ctx, prepared)
 	default:
+		sendCall = pt.brokerCall(publishPhaseSend)
 		outcome, sendErr = s.terminal.sendUpdateFn()(ctx, prepared)
 	}
+	// The send (or its suppression) is over: give the scratch back before the outcome write (which
+	// can wait on the database) rather than at return. The deferred Close above is then a no-op.
+	prepared.Close()
+	sendCall.end(outcome.String())
 	rec := terminalOutcomeRecord{outcome: outcome, notSent: suppressed != ""}
 	if sendErr != nil {
 		// The remote's ng text is untrusted: delete unsafe runes, redact the connection PAT and any
@@ -738,7 +763,7 @@ func terminalPreservationRefusal(p store.RunTerminalPreservation, existing bool)
 // guard and its paths come from the run row, never the payload) and runs the read-only
 // preparation. A refusal here happens before any row is written. pat is returned only so the caller
 // can redact it from the send error.
-func (s *Service) terminalPrepare(ctx context.Context, run store.Run, runID uuid.UUID, req TerminalPublishRequest, roots []pushbroker.TerminalRoot) (*pushbroker.PreparedTerminalPack, string, error) {
+func (s *Service) terminalPrepare(ctx context.Context, run store.Run, runID uuid.UUID, req TerminalPublishRequest, roots []pushbroker.TerminalRoot, tr *publishTrace) (*pushbroker.PreparedTerminalPack, string, error) {
 	coordinates, err := publicationCoordinates(run)
 	if err != nil {
 		return nil, "", terminalRefuse(apitypes.TerminalReasonIdentityChanged)
@@ -765,8 +790,18 @@ func (s *Service) terminalPrepare(ctx context.Context, run store.Run, runID uuid
 		Tip: req.Tip, PriorTip: req.PriorTip, Pack: req.Pack,
 		CIConfigGuard: run.CiConfigGuard, CIConfigPaths: run.CiConfigPaths, Roots: roots,
 	}
+	prepareCall := tr.brokerCall(publishPhasePrepare)
+	opts.OnFetched = prepareCall.onFetched()
 	prepared, err := s.terminal.prepareFn()(ctx, opts)
+	prepareCall.end(brokerErrClass(err))
 	if err != nil {
+		// A scratch busy refusal is returned before terminalBind, so it writes no binding; a disk error
+		// is a retryable forge_unavailable, never a stored refusal (terminalPrepareRefusal does not
+		// map it).
+		if brokerScratchClassOf(err) == brokerScratchBusy {
+			logBrokerScratchRefusal(publishPathTerminal, runID, run.RepoID, err)
+			return nil, "", ErrBrokerScratchBusy
+		}
 		if r := terminalPrepareRefusal(err); r != nil {
 			return nil, "", r
 		}
@@ -777,8 +812,14 @@ func (s *Service) terminalPrepare(ctx context.Context, run store.Run, runID uuid
 }
 
 // terminalPrepareRefusal maps a PrepareTerminalPack error to its wire reason, nil for an error that
-// is not a typed refusal (a forge or transport failure, retryable).
+// is not a typed refusal (a forge or transport failure, retryable). An error of a scratch class
+// (busy, or a disk error that is joined with the sentinel the preparation would otherwise have
+// returned) is never a typed refusal, whatever else it matches: the class is tested first
+// (broker_scratch.go).
 func terminalPrepareRefusal(err error) *TerminalRefusal {
+	if brokerScratchClassOf(err) != brokerScratchNone {
+		return nil
+	}
 	switch {
 	case errors.Is(err, pushbroker.ErrPackTooLarge):
 		return terminalRefuse(apitypes.TerminalReasonPackTooLarge)
