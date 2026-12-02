@@ -18,7 +18,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha1" //nolint:gosec // G505: SHA-1 is the git packfile trailer format, not a security primitive.
+	"crypto/sha1" //nolint:gosec // G505: SHA-1 is the git packfile trailer format; it is an integrity check here, not an authenticity claim.
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -368,7 +368,7 @@ func verifyPackTrailer(ctx context.Context, fsys billy.Filesystem, f billy.File,
 		return installErr(errors.New("pack trailer does not match the parsed checksum"))
 	}
 
-	h := sha1.New() //nolint:gosec // G401: SHA-1 is the git pack trailer format, not a security primitive.
+	h := sha1.New() //nolint:gosec // G401: git pack trailer format; refusing appended bytes relies on its preimage resistance, which holds.
 	buf := make([]byte, packVerifyChunk)
 	end := size - packTrailerLen
 	for off := int64(0); off < end; {

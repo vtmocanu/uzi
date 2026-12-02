@@ -707,8 +707,8 @@ func (s *scratchBootScanner) budget() ScratchBudget {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b := ScratchBudget{ChartTotalBytes: ChartScratchTotalBytes, ChartRequestBytes: ChartScratchRequestBytes}
-	// A malformed request leaves the requested figures zero, which no boot line matches: the case is
-	// invalid (the child refuses it too).
+	// A malformed request leaves the requested figures zero, which no boot line matches. The child
+	// fails to configure the scratch for it, so the case ends "failed" before the budget check.
 	if total, request, ok, _ := requestedScratch(); ok {
 		b.Requested, b.RequestedTotalBytes, b.RequestedRequestBytes = true, total, request
 	}

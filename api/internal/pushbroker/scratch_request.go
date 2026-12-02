@@ -186,11 +186,12 @@ func (r *scratchRequest) reserveCreate() error { return r.reserve(r.s.unit) }
 // reconcile ends a phase: the charge becomes max(charge, walked st_blocks*512 of the request
 // directory). It is never lowered, and a charge raised past a budget stays raised until release's
 // verified cleanup gives it back. A failed walk raises the charge to the full request budget and
-// returns ErrScratchIO, so the request fails pre-send. A walk that finds the request holding more
-// than the reservations allowed (allocation written around the counter, directory growth) is a
-// refusal like a refused reservation: ErrScratchRequestBudget when the request's charge is over its
-// own budget, otherwise ErrScratchExhausted when the walk's raise took the process total over,
-// recorded with noteRefusal. The caller must then send nothing.
+// returns ErrScratchIO, so the request fails pre-send. A walk that raises the charge within both
+// budgets returns nil. After the walk the result is a refusal, like a refused reservation, when the
+// request's charge is over its own budget (ErrScratchRequestBudget), or else when this walk raised
+// the charge and found the process total over (ErrScratchExhausted), whichever request's charge
+// pushed it there: a reservation made at that moment would be refused the same way. It is recorded
+// with noteRefusal, and the caller must then send nothing.
 func (r *scratchRequest) reconcile() error {
 	s := r.s
 	s.mu.Lock()
@@ -218,8 +219,9 @@ func (r *scratchRequest) reconcile() error {
 		s.used += walked - r.charge
 		r.charge = walked
 	}
-	// The process total is judged only when this walk raised the charge: a request that found
-	// nothing beyond its reservations is not the one that overran it.
+	// The process total is judged only when this walk raised the charge: a request whose walk found
+	// nothing beyond its reservations is not refused for the total. One that did is refused when the
+	// total is over, even if another request's charge put it there.
 	var refusal error
 	switch {
 	case r.charge > s.reqBudget:
