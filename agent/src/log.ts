@@ -84,11 +84,27 @@ function guardState(guard: LogGuard): GuardState {
   return { guard, rawHit: makeProviderRawCheck(guard.forms), stringHit: makeProviderKeyCheck(guard.forms) };
 }
 
-/** Whether a serialized, scrubbed log line carries a key form: in its raw characters, in those characters with Go's HTML
- *  escapes written out (docker's json-file driver, which re-encodes a container's lines with Go's encoder, writes `<`, `>`, `&`,
- *  U+2028 and U+2029 that way, so a key that holds the escape text, like `u003c...`, is spelled in the stored line by a string that
- *  does not hold it), or in one of its decoded string tokens; a line the scan cannot decode or bound counts as carrying one
- *  (fail closed). The checks are per line and per token: a key that could span tokens is refused up front by the runner. */
+const NON_ASCII_UNIT = new RegExp(`[${String.fromCharCode(0x80)}-${String.fromCharCode(0xffff)}]`, "g");
+
+/** `line` with every UTF-16 code unit past U+007F written as a backslash, a u and four lower-case hex digits (a surrogate pair as two
+ *  escapes, as JSON.stringify writes a lone surrogate). A non-ASCII code unit occurs only inside a JSON string literal, so the result is
+ *  valid JSON that decodes to the same values. */
+function asciiOnly(line: string): string {
+  return line.replace(NON_ASCII_UNIT, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
+/** Whether a serialized, scrubbed, ASCII-only (asciiOnly) log line carries a key form: in its raw characters, in those characters with
+ *  Go's HTML escapes written out, or in one of its decoded string tokens; a line the scan cannot decode or bound counts as carrying
+ *  one (fail closed). Docker's json-file driver re-encodes each line a container writes with Go's encoder, which writes `<`, `>`, `&`,
+ *  U+2028 and U+2029 as a backslash-u escape (so a key that holds the escape text, like `u003c...`, is spelled in the stored line by a
+ *  string that does not hold it), and which cuts a line longer than 16 KiB at a raw BYTE boundary (moby daemon/logger/copier.go,
+ *  defaultBufSize) and writes each broken UTF-8 byte as the text backslash-ufffd (so a key that begins with a suffix of `ufffd` is spelled
+ *  by the end of that escape and the text after a multibyte character the cut split). The line the guarded logger writes has no
+ *  multibyte character for a cut to break, and every json-file entry of it is a byte substring of the line this function checks, with
+ *  only `"`, a backslash, a control character, `<`, `>` and `&` written differently: a key holds none of the first three, and the
+ *  Go-HTML variant reads the last three, so the raw checks over the whole line read anything a split entry can spell (log.test.ts
+ *  models the driver and asserts on every entry). The checks are per line and per token: a key that could span tokens is refused up
+ *  front by the runner. */
 function lineCarriesKey(line: string, state: GuardState): boolean {
   if (state.rawHit(line)) return true;
   const served = goHtmlEscaped(line);
@@ -186,9 +202,10 @@ class ConsoleLogger implements Logger {
     // `record.ts` is not used because a base or call-field `ts` overrides it.
     const scrubbed = (): string => this.registry.scrub(JSON.stringify(record)) ??
       JSON.stringify({ ts, level, msg: LOG_WITHHELD_MSG });
-    // PRD #4322 D33: a guarded logger bounds the complete record BEFORE anything serializes it, then checks the line
-    // it is about to write, so the check sees what the registry's own scrub left, including a key the scrub itself
-    // assembled (replaceSpans does not rescan: another secret's mask followed by a suffix can spell a key). A record
+    // PRD #4322 D33: a guarded logger bounds the complete record BEFORE anything serializes it, scrubs the line, writes it
+    // ASCII-only (asciiOnly, after the scrub so a registered secret that holds a non-ASCII character still matches), then
+    // checks the line it is about to write, so the check sees what the registry's own scrub left, including a key the scrub
+    // itself assembled (replaceSpans does not rescan: another secret's mask followed by a suffix can spell a key). A record
     // past PAYLOAD_WALK_LIMITS, or a line that carries a key form, is replaced by a fixed, valid JSON line that holds
     // only logger-generated values, and the guard is told.
     const line = this.guard === undefined ? scrubbed() : this.guardedLine(this.guard, record, scrubbed, ts, level);
@@ -200,7 +217,7 @@ class ConsoleLogger implements Logger {
 
   /** The line to write for `record` under `state`; the withheld line carries the logger's own `ts` and `level`, never the record's. */
   private guardedLine(state: GuardState, record: object, scrubbed: () => string, ts: string, level: LogLevel): string {
-    const line = boundedWalk(record, PAYLOAD_WALK_LIMITS).ok ? scrubbed() : undefined;
+    const line = boundedWalk(record, PAYLOAD_WALK_LIMITS).ok ? asciiOnly(scrubbed()) : undefined;
     // The raw characters (as written, and with Go's HTML escapes written out) and the decoded string tokens are all checked: the
     // registry's scrub and the raw check read the serialization, in which a control character inside a key is an escape sequence (a
     // backslash-u-0000), so a split key reads as no key at all; the tokens are decoded first.

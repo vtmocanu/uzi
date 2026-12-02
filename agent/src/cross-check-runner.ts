@@ -72,15 +72,18 @@ function guardedClaimLog(base: Logger, guard: LogGuard): Logger {
 }
 
 /**
- * One data-only copy of `value`, or undefined when it does not fit PAYLOAD_WALK_LIMITS or cannot be serialized. The walk comes first,
- * so nothing serializes a value past the limits; the copy is a JSON round trip, which reads each member once more and leaves plain
- * data (no getter, proxy or class instance of the caller's), and the copy is walked again, because a getter may answer a second
- * read with more than it answered the first.
+ * One data-only copy of `value`, or undefined when it does not fit PAYLOAD_WALK_LIMITS, cannot be serialized, or does not round-trip
+ * to a plain, non-array object. The walk comes first, so nothing serializes a value past the limits; the copy is a JSON round trip,
+ * which reads each member once more and leaves plain data (no getter, proxy or class instance of the caller's), and the copy is walked
+ * again, because a getter may answer a second read with more than it answered the first. A `toJSON` (even a non-enumerable one, which
+ * the walk does not see) can make the round trip a string or an array: spread into a record it would be checked as one thing
+ * (a string spreads one character per member) and handed to the base logger as another, so it is no snapshot.
  */
 function dataSnapshot(value: Record<string, unknown>): Record<string, unknown> | undefined {
   if (!boundedWalk(value, PAYLOAD_WALK_LIMITS).ok) return undefined;
   let copy: unknown;
   try { copy = JSON.parse(JSON.stringify(value)); } catch { return undefined; }
+  if (typeof copy !== "object" || copy === null || Array.isArray(copy)) return undefined;
   return boundedWalk(copy, PAYLOAD_WALK_LIMITS).ok ? copy as Record<string, unknown> : undefined;
 }
 
@@ -263,8 +266,10 @@ export class CrossCheckRunner {
     let stageName = "unknown";
     const providerForms = claim.secrets.provider?.credential ? providerKeyForms(claim.secrets.provider.credential) : [];
     // A provider BINDING is present (the decoder's own test, an own `provider` member) whatever its credential holds: a binding whose
-    // credential is empty or not a string has no forms above, and is refused by the key-shape rule below as an unusable one, not run
-    // as a vendor claim. The binding is read once more, here, so that the rule and the refusal's diagnostic read the same object.
+    // credential is empty (falsy) has no forms above, and is refused by the key-shape rule below as an unusable one, not run as a
+    // vendor claim. A credential that is not a string is refused by decodeProviderBinding before a claim reaches the runner; a truthy one
+    // that got here would make providerKeyForms throw above, outside the try. The binding is read once more, here, so that the rule and
+    // the refusal's diagnostic read the same object.
     const providerBinding = claim.secrets.provider;
     const providerPresent = Object.hasOwn(claim.secrets, "provider");
     let providerRegistered = false;
@@ -386,8 +391,9 @@ export class CrossCheckRunner {
       this.opts.rearm?.set(runId, rearmFn);
       // PRD #4322 D38: a provider binding whose key has a shape the per-token checks cannot answer for is refused here, before the
       // recorder starts, a clone is made or the checker is chosen, so no model or gateway request happens. The failure is classified
-      // checker_unavailable (ProviderKeyShapeError), and the catch below writes the fixed code and diagnostic. The reason is
-      // never logged: it would say which character the key holds.
+      // checker_unavailable (ProviderKeyShapeError), and the catch below writes the fixed code and diagnostic. The refusal's reason (a
+      // category word from providerKeyShapeRefusal, never a part of the key) is not logged either: the one fixed line and diagnostic are the
+      // whole record of the refusal.
       if (providerPresent && providerKeyShapeRefusal(providerBinding?.credential) !== undefined) throw new ProviderKeyShapeError();
       const rec = new CheckActivityRecorder((payload) => b.emit({ kind: "status", agent: "cross-checker", payload }),
         { generation });

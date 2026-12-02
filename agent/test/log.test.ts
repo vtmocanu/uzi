@@ -447,6 +447,141 @@ describe("a guarded logger (PRD #4322 D33)", () => {
     });
   });
 
+  // PRD #4322 D33, the line is ASCII-only. Docker's json-file driver cuts a container line longer than 16 KiB at a raw BYTE boundary
+  // (moby daemon/logger/copier.go, defaultBufSize) and writes each broken UTF-8 byte as the text backslash-ufffd; the entry that
+  // follows a cut inside a multibyte character begins with that escape, so a key that begins with a suffix of `ufffd` is spelled
+  // across it (`d`, `fd`, `ffd`, `fffd`, `ufffd`, then the text after the character). The helpers port the driver's split-and-encode.
+  describe("the line is ASCII-only, so a docker json-file cut inside a character spells no key", () => {
+    const E = String.fromCharCode(0xe9);
+    const LS = String.fromCharCode(0x2028);
+    const PS = String.fromCharCode(0x2029);
+    const PAIR = String.fromCharCode(0xd83d, 0xde00);
+    const DEL = String.fromCharCode(0x7f);
+    const C80 = String.fromCharCode(0x80);
+    const REST = ["Q7xk2Lm9", "Pz4Rt8Vw3Yb6Hn"].join("");
+    const SUFFIXES = ["d", "fd", "ffd", "fffd", "ufffd"];
+    const DOCKER_CUT = 16 * 1024;
+    const HEX = "0123456789abcdef";
+
+    /** The `log` string docker's json-file driver stores for `bytes`: ASCII as Go's HTML-escaping encoder writes it, a whole multibyte
+     *  character as itself (U+2028 and U+2029 escaped), and every byte of a character the cut broke as the text backslash-ufffd. */
+    function dockerEscape(bytes: Buffer): string {
+      let out = "";
+      let i = 0;
+      while (i < bytes.length) {
+        const b = bytes[i]!;
+        if (b < 0x80) {
+          if (b >= 0x20 && b !== 0x5c && b !== 0x22 && b !== 0x3c && b !== 0x3e && b !== 0x26) out += String.fromCharCode(b);
+          else if (b === 0x5c || b === 0x22) out += "\\" + String.fromCharCode(b);
+          else if (b === 0x0a) out += "\\n";
+          else if (b === 0x0d) out += "\\r";
+          else if (b === 0x09) out += "\\t";
+          else out += "\\u00" + HEX[b >> 4] + HEX[b & 15];
+          i++;
+          continue;
+        }
+        let size = 0;
+        if (b >= 0xc2 && b <= 0xdf) size = 2; else if (b >= 0xe0 && b <= 0xef) size = 3; else if (b >= 0xf0 && b <= 0xf4) size = 4;
+        let whole = size > 0 && i + size <= bytes.length;
+        for (let k = 1; whole && k < size; k++) if ((bytes[i + k]! & 0xc0) !== 0x80) whole = false;
+        if (!whole) { out += "\\ufffd"; i++; continue; }
+        const character = bytes.subarray(i, i + size).toString("utf8");
+        out += character === LS || character === PS ? "\\u202" + HEX[character.charCodeAt(0) & 15] : character;
+        i += size;
+      }
+      return out;
+    }
+    /** The json-file entries docker stores for one line the container wrote: the line and its newline, cut every 16 KiB of raw bytes. */
+    function dockerEntries(line: string): string[] {
+      const bytes = Buffer.from(line + "\n", "utf8");
+      const entries: string[] = [];
+      for (let at = 0; at < bytes.length; at += DOCKER_CUT) {
+        entries.push('{"log":"' + dockerEscape(bytes.subarray(at, at + DOCKER_CUT)) + '","stream":"stderr","time":"2026-12-02T00:00:00Z"}');
+      }
+      return entries;
+    }
+    const isAscii = (s: string): boolean => { for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 0x7f) return false; return true; };
+    const lineOf = (output: string): string => { assert.ok(output.endsWith("\n")); return output.slice(0, -1); };
+    /** Whether an entry spells the key: literally, or in any form the guard registers. */
+    const spells = (entry: string, key: string): boolean => entry.includes(key) || makeProviderRawCheck(providerKeyForms(key))(entry);
+
+    /** A record whose first byte of E sits at index 16383 of an unguarded line: a cut every 16 KiB falls between the two bytes of E. */
+    const record = (pad: number): Record<string, unknown> => ({ pad: "A".repeat(pad), v: E + REST });
+    const padToBoundary = (): number => {
+      const first = lineOf(capture(() => createLogger("info").info("x", record(0))));
+      return 16383 - Buffer.from(first).indexOf(Buffer.from([0xc3, 0xa9]));
+    };
+
+    it("control: the unguarded line is cut inside E, and for each suffix of `ufffd` an entry spells the key the shape rule accepts", () => {
+      const pad = padToBoundary();
+      const line = lineOf(capture(() => createLogger("info").info("x", record(pad))));
+      assert.equal(Buffer.from(line).indexOf(Buffer.from([0xc3, 0xa9])), 16383, "the cut falls between the two bytes of E");
+      const entries = dockerEntries(line);
+      for (const suffix of SUFFIXES) {
+        const key = suffix + REST;
+        assert.equal(providerKeyShapeRefusal(key), undefined, "control: the key-shape rule accepts the key");
+        assert.equal(line.includes(key), false, "control: the line holds no key");
+        assert.equal(entries.some((entry) => entry.includes(key)), true, `an entry spells the key that begins with ${suffix}`);
+      }
+    });
+
+    it("a guarded line is written whole, ASCII-only, and no docker entry of it spells the key, for each suffix of `ufffd`", () => {
+      const pad = padToBoundary();
+      for (const suffix of SUFFIXES) {
+        const key = suffix + REST;
+        const { log, refusals } = guardedLogger(providerKeyForms(key));
+        const line = lineOf(capture(() => log.info("x", record(pad))));
+        assert.equal(isAscii(line), true, "the written line has no multibyte character to cut");
+        assert.ok(Buffer.byteLength(line) > 16 * 1024, "the line is long enough for docker to cut it");
+        const entries = dockerEntries(line);
+        assert.ok(entries.length >= 2, "docker stores it as more than one entry");
+        assert.equal(entries.some((entry) => spells(entry, key)), false, `no entry spells the key that begins with ${suffix}`);
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        assert.equal(parsed["v"], E + REST, "the record is written whole, with the same decoded value");
+        assert.equal(refusals.count, 0);
+      }
+    });
+
+    it("the checks read the ASCII line that is written: a key that begins in the escape written for E is withheld", () => {
+      const key = "u00e9" + REST;
+      assert.equal(providerKeyShapeRefusal(key), undefined, "control: the key-shape rule accepts the key");
+      assert.equal(capture(() => createLogger("info").info("x", { v: E + REST })).includes(key), false, "control: the unguarded line does not spell it");
+      const { log, refusals } = guardedLogger(providerKeyForms(key));
+      const out = capture(() => log.info("x", { v: E + REST }));
+      withheldRecord(out);
+      assert.equal(out.includes(REST), false, "nothing of the record is written");
+      assert.equal(refusals.count, 1);
+    });
+
+    // Both lines below are written out in full: one member name and the values are each non-ASCII, a surrogate pair and a lone
+    // surrogate, U+2028 and U+2029, and the two units at the edge (U+007F stays, U+0080 is escaped).
+    const fields = { ts: "T", name: E, [E]: 1, pair: PAIR, lone: String.fromCharCode(0xd800), sep: LS + PS, edge: DEL + C80 };
+    const asciiLine = '{"ts":"T","level":"info","msg":"x","name":"\\u00e9","\\u00e9":1,"pair":"\\ud83d\\ude00","lone":"\\ud800","sep":"\\u2028\\u2029","edge":"'
+      + DEL + '\\u0080"}';
+    const rawLine = '{"ts":"T","level":"info","msg":"x","name":"' + E + '","' + E + '":1,"pair":"' + PAIR + '","lone":"\\ud800","sep":"' + LS + PS
+      + '","edge":"' + DEL + C80 + '"}';
+
+    it("the guarded line has every code unit past U+007F as a lower-case backslash-u escape and nothing else changed", () => {
+      const out = capture(() => guardedLogger().log.info("x", fields));
+      assert.equal(lineOf(out), asciiLine);
+      assert.equal(isAscii(lineOf(out)), true);
+    });
+
+    it("an unguarded logger still writes the raw non-ASCII characters", () => {
+      const out = capture(() => createLogger("info").info("x", fields));
+      assert.equal(lineOf(out), rawLine);
+    });
+
+    it("the ASCII line decodes to the same values as the raw one", () => {
+      assert.deepEqual(JSON.parse(asciiLine), JSON.parse(rawLine));
+      const guarded = JSON.parse(lineOf(capture(() => guardedLogger().log.info("x", fields)))) as Record<string, unknown>;
+      const unguarded = JSON.parse(lineOf(capture(() => createLogger("info").info("x", fields)))) as Record<string, unknown>;
+      assert.deepEqual(guarded, unguarded);
+      assert.equal(guarded["pair"], PAIR);
+      assert.equal(guarded[E], 1);
+    });
+  });
+
   it("a level below the logger's minimum is dropped before the guard looks at it", () => {
     const refusals = { count: 0 };
     const log = createLogger("error").guarded!({ forms: FORMS, onRefusal: () => { refusals.count++; } });

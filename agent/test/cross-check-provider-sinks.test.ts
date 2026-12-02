@@ -8,7 +8,7 @@
 // `redactorsForTest` seam take the production redaction out of the picture to show that each sink refuses on its own.
 //
 // PRD #4322 D38 (the key-shape rule): the checks of those sinks read one string token at a time, so a provider binding whose key
-// could be spelled across tokens is refused up front (providerKeyShapeRefusal), as checker_unavailable, before any model request.
+// could be spelled across tokens is refused up front (providerKeyShapeRefusal), as checker_unavailable, before any model or gateway request.
 // The fixtures that follow it are keys the rule ACCEPTS, spelled by one token only through the escape a serializer wrote: they are
 // what the raw halves of the shared check are for, and each half is shown to be needed.
 //
@@ -346,7 +346,7 @@ describe("the verdict body is a final sink: finalize runs after the production r
   }
 });
 
-describe("the key-shape rule at the runner (PRD #4322 D38): a refused key is checker_unavailable before any request", () => {
+describe("the key-shape rule at the runner (PRD #4322 D38): a refused key is checker_unavailable before any model or gateway request", () => {
   const BS = String.fromCharCode(92);
   const SHAPES: ReadonlyArray<readonly [string, string]> = [
     ["a length of 15", "k".repeat(15)],
@@ -373,9 +373,11 @@ describe("the key-shape rule at the runner (PRD #4322 D38): a refused key is che
       });
     }
 
-    // (A credential that is not a string cannot reach the runner: the decoder in client.ts has already refused such a claim.)
+    // Defense in depth: decodeProviderBinding (client.ts) already refuses a claim whose credential is empty, missing or not a string, so
+    // none of these reaches the runner in production; the runner still refuses an empty or missing one on its own. (A truthy credential that is not
+    // a string would throw in providerKeyForms, before the rule, so it is not driven here.)
     for (const [name, credential] of [["an empty credential", ""], ["a missing credential", undefined]] as const) {
-      it(`${engine} ${stage}: a binding with ${name} is refused the same way (the trigger is the binding, not the key's forms)`, async () => {
+      it(`${engine} ${stage}: a binding with ${name} is refused the same way (defense in depth: the trigger is the binding, not the key's forms)`, async () => {
         const binding = bindingOf(engine, KEY);
         if (credential === undefined) delete binding["credential"]; else binding["credential"] = credential;
         const claim = claimOf(stage, { provider: binding }, engine === "codex" ? "gpt-6-astra" : "sonnet");
@@ -778,6 +780,32 @@ describe("the claim's logger is a final sink: a record that carries the key is w
       }
       assertFailedOnly(d, "plan");
     });
+
+    // A `toJSON` that is not enumerable is not seen by the walk, and the JSON round trip of the fields answers with what it returns: here a
+    // string, which is not a snapshot (spread into a record it is one character per member, so a check of that record finds nothing
+    // while the base logger would be handed the whole string). Only a plain, non-array object is a snapshot; anything else is withheld.
+    for (const where of ["top level", "child()"] as const) {
+      it(`fields whose non-enumerable toJSON answers with the key are withheld and counted, at ${where}`, async () => {
+        const rec = recordingLogger();
+        const log: Logger = { ...rec.logger };
+        const fields = (): Record<string, unknown> => Object.defineProperty({ run_id: "r" }, "toJSON", { value: () => KEY, enumerable: false });
+        assert.equal(JSON.stringify(fields()), JSON.stringify(KEY), "control: the round trip of the fields is the key, not an object");
+        const d = await drive({ stage: "plan", key: KEY, log, script: async ({ log: claimLog }) => {
+          if (where === "top level") claimLog!.warn("with toJSON", fields());
+          else {
+            const child = claimLog!.child(fields());
+            child.warn("with toJSON");
+            child.info("with toJSON, clean fields");
+          }
+          return planText;
+        } });
+        const written = rec.lines.map((l) => (l as Record<string, unknown>)["msg"]);
+        assert.equal(written.includes("with toJSON"), false, "the record was not written");
+        assert.equal(written.includes("with toJSON, clean fields"), false, "nor was any record of a child whose fields could not be bounded");
+        assert.equal(written.filter((m) => m === LOG_WITHHELD).length, where === "top level" ? 1 : 2, "each refused record was replaced by the fixed one");
+        assertFailedOnly(d, "plan");
+      });
+    }
   });
 });
 

@@ -314,6 +314,11 @@ describe("the provider key guards' diagnostic codes", () => {
     }
     assert.equal(crossCheckDiagnostic(new Error("provider_key_shape"), "plan", "codex").code, "unknown_execution_error", "a forged error never carries it");
   });
+  // `uzi run logs` cuts a diagnostic's text at 200 runes (api/cmd/uzi/run_render.go, capCell(..., 200)): a longer text loses its last clause.
+  it("provider_key_shape is short enough for the 200-rune cell `uzi run logs` renders", () => {
+    const { text } = crossCheckDiagnostic(crossCheckExecutionError("provider_key_shape"), "plan", "claude");
+    assert.ok([...text].length <= 200, `the text is ${[...text].length} runes`);
+  });
   const codes = ["provider_redaction_withheld", "provider_key_residual", "provider_key_sink", "provider_frame_bound", "provider_stdout_refused"] as const;
   it("each is a fixed worker-authored model_error with its own text, distinct from every older code", () => {
     const older = ["provider_error", "checker_error_result", "transport_ended", "no_complete_verdict", "tool_budget_exceeded", "unknown_execution_error"] as const;

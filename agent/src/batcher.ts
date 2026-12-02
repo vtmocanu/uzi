@@ -742,9 +742,10 @@ export class MessageBatcher {
    * makeProviderSerializationCheck: each decoded string and member name of it (the kind/agent/agent_instance/agent_label strings
    * included), its JSON.stringify, and that text with Go's HTML escapes written out. The decoded check cannot see a key whose
    * spelling starts in an escape the serializer wrote (a backslash-n, a Go backslash-u0026), which only the serialization holds.
-   * The checks are per string token of this one envelope, under a placeholder seq: a key spanning tokens (two messages in one POST,
-   * a member name and its value, the api's field order) is out of their reach, and the runner refuses such a key up front
-   * (providerKeyShapeRefusal). The checks follow the production redaction, which masks the PAT and the other secrets without
+   * The raw halves read this one envelope's whole JSON.stringify, under a placeholder seq, so a key spanning a member name and its value
+   * in it is read too. Only a spelling in a serialization the worker never sees (the real seq in place of the placeholder, two messages
+   * in one POST, the api's field order, a jsonb reorder) is out of their reach, and the key-shape rule closes those: the runner refuses
+   * such a key up front (providerKeyShapeRefusal). The checks follow the production redaction, which masks the PAT and the other secrets without
    * rescanning, so they see a key that redaction assembled. A pass returns that envelope for emit() to number and carry on with,
    * with no second sanitize or redact; a refusal returns undefined, tells the runner and logs nothing of the message.
    */

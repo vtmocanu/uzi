@@ -35,9 +35,22 @@
 // can only ever be spelled INSIDE one string token. Within that token it is either a substring of the decoded string (the per-string
 // check sees it) or it starts in an escape tail the serializer wrote (a backslash-n, Go's backslash-u0026): the raw checks over
 // JSON.stringify and over its Go-HTML rewrite see that. So both checks are needed for each token, whatever the member order, the seq,
-// the batching or the order of messages. The worker refuses a bound key of any other shape before it makes a request; the runner
-// calls it for a provider binding, the batcher does not. Terminal-outbox, GitCache and the vendor-only operation scope log through the
-// runner's base logger and carry no model text; they are outside this argument.
+// the batching or the order of messages.
+//
+// A LOG line has one more serializer, docker's json-file driver, and its escape tail is not one of those. The driver cuts a container
+// line longer than 16 KiB at a raw BYTE boundary (moby daemon/logger/copier.go, defaultBufSize) and writes each broken UTF-8 byte of a
+// multibyte character the cut splits as the text backslash-ufffd, so a key that begins with a suffix of `ufffd` (`d`, `fd`, `ffd`, `fffd`,
+// `ufffd`) is spelled across such a cut by the escape's tail and the text that follows. The guarded logger therefore writes its line
+// ASCII-only (log.ts asciiOnly: every UTF-16 code unit past U+007F as a backslash-u escape, after the registry's scrub and before the
+// checks), so no multibyte character exists to be split, and it checks that line. Every json-file entry is then a byte substring of the
+// checked line, written differently only for `"`, a backslash, a control character, `<`, `>` and `&`: a key holds none of the first
+// three, and the Go-HTML rewrite reads the last three, so the raw checks over the whole line read anything a split entry can spell
+// (test/log.test.ts models the driver and asserts on every entry).
+//
+// The cross-check runner refuses a bound key of any other shape before any model or gateway request, and is the only caller of the
+// rule (the batcher does not apply it); the judge, job, chat and main-run lanes do not apply the rule and do not use these checks.
+// Terminal-outbox, GitCache and the vendor-only operation scope log through the runner's base logger and carry no model text; they are
+// outside this argument.
 
 import { REDACTION_WITHHELD, makeTextRedactor } from "./redact.js";
 import { scanJsonText, someString, verdictScanLimits } from "./bounded-json.js";
@@ -142,7 +155,8 @@ const KEY_NUMBER_ONLY = /^[0-9.eE+-]+$/;
  *   (b) it holds any of the eight characters `"` `\` `,` `:` `[` `]` `{` `}`; or
  *   (c) it is only JSON number characters (`[0-9.eE+-]`).
  * (a) repeats what decodeProviderBinding enforces, so this predicate stands alone. See the KEY SHAPE note in this file's header for
- * why (b) and (c) let the per-token checks cover every place such a key could be spelled. The result carries no part of the key.
+ * why (b) and (c), with the guarded logger's ASCII-only line (so that a docker json-file entry of a line over 16 KiB is a byte substring
+ * of the line the raw checks read), let the checks cover every place such a key could be spelled. The result carries no part of the key.
  */
 export function providerKeyShapeRefusal(key: unknown): ProviderKeyShapeRefusal | undefined {
   if (typeof key !== "string") return "not_a_string";

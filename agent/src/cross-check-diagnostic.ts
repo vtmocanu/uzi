@@ -12,8 +12,9 @@ const DIAGNOSTICS = Object.freeze({
   provider_key_sink: "Cross-check incomplete: provider key found in checker output at delivery.",
   provider_frame_bound: "Cross-check incomplete: checker event frame exceeded its size or nesting bound.",
   provider_stdout_refused: "Cross-check incomplete: checker output stream was refused.",
-  // PRD #4322 D38: the provider key's shape, refused before any request (providerKeyShapeRefusal). The text names the rule, never the key or the clause the key broke.
-  provider_key_shape: "Cross-check incomplete: the provider key cannot be screened safely. Use a key of 16 to 4096 visible ASCII characters with no quote, backslash, comma, colon, bracket or brace, and not only digits and number punctuation.",
+  // PRD #4322 D38: the provider key's shape, refused before any model or gateway request (providerKeyShapeRefusal). The text names the rule, never the key or the clause the key broke.
+  // `uzi run logs` renders a diagnostic cell cut at 200 runes (api/cmd/uzi/run_render.go, capCell): keep the text under it so no clause is lost.
+  provider_key_shape: "Cross-check incomplete: the provider key cannot be screened safely. Use 16-4096 visible ASCII characters without quote, backslash, comma, colon, bracket or brace; not only number characters.",
 });
 type DiagnosticCode = keyof typeof DIAGNOSTICS;
 /** The codes whose check never reached a model: the checker is unavailable, not failed. Every other code is a model error. */

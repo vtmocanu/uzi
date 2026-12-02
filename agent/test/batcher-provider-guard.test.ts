@@ -291,8 +291,10 @@ describe("the serialization is checked too, not only the decoded strings", () =>
   // string of the message holds: K holds a backslash escape that S's serialization writes (an escaped quote, a newline, a control
   // character, a backslash), or K spans a member name and its value. The envelope is checked as it is built here, one string token at
   // a time, under a placeholder seq. A key like those of the first loops below (a quote, a backslash, a member-name-and-value span)
-  // never reaches a batcher in production: the runner refuses it before any request (providerKeyShapeRefusal), which each loop asserts
-  // about its own key. The keys the rule accepts and that only an escape tail can spell are in the describe after these.
+  // is refused by the runner before any model or gateway request (providerKeyShapeRefusal), which each loop asserts about its own key.
+  // The runner has already built the provider-bound batcher by then and sends the fixed diagnostic through it, so what never reaches the
+  // batcher for such a key is a model-authored frame. The keys the rule accepts and that only an escape tail can spell are in the
+  // describe after these.
   const BS = "\\";
   const MASKED_TAIL = `"-suffix-0123`;
 
@@ -386,7 +388,7 @@ describe("the serialization is checked too, not only the decoded strings", () =>
     const reconKey = MASK + BS + MASKED_TAIL;
     const secrets = [PAT, ...providerKeyForms(reconKey)];
     for (const [where, build] of placements.slice(0, 4)) {
-      it(`${where}: unguarded the serialization spells the key; guarded it is refused with no seq`, async () => {
+      it(`${where}: unguarded the serialization spells the key; guarded it is refused with no seq (unit coverage; the runner refuses the key first)`, async () => {
         assert.equal(providerKeyShapeRefusal(reconKey), "structural_character", "the key-shape rule refuses this key before any frame exists");
         const msg = build(PAT + MASKED_TAIL);
         assert.equal((MASK + MASKED_TAIL).includes(reconKey), false, "control: the decoded, masked string is not the key");
