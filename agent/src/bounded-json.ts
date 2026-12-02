@@ -134,6 +134,32 @@ export function boundedWalk(root: unknown, limits: WalkLimits): WalkResult {
   return { ok: true, nodes, stringUnits: units };
 }
 
+/**
+ * Whether `test` holds for any string VALUE or member NAME of `root`, visiting iteratively (an explicit stack, so
+ * a deep value cannot overflow the call stack) and stopping at the first hit. It applies no limit of its own: the
+ * caller passes a value `boundedWalk` has admitted, or a copy built from one (a sanitized and redacted batcher
+ * envelope). An array is visited by index and an object by its own enumerable string keys, which is what
+ * JSON.stringify serialises; anything else (numbers, booleans, null, undefined) holds no string and is skipped.
+ */
+export function someString(root: unknown, test: (s: string) => boolean): boolean {
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const value = stack.pop();
+    if (typeof value === "string") {
+      if (test(value)) return true;
+    } else if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) stack.push(value[i]);
+    } else if (value !== null && typeof value === "object") {
+      const record = value as Record<string, unknown>;
+      for (const key of Object.keys(record)) {
+        if (test(key)) return true;
+        stack.push(record[key]);
+      }
+    }
+  }
+  return false;
+}
+
 // ── the tokenizer ─────────────────────────────────────────────────────────────────────────────────
 
 /** `ok` means no violation so far, not a complete value (see JsonLineScanner.finish). */

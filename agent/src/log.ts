@@ -6,9 +6,23 @@
 // from the final serialized line, so an accidental `log.info("...", { url })`
 // that embedded a token cannot leak it.
 
-import { LiteralIndex, PER_SECRET_MAX, REDACTION_WITHHELD, replaceSpans, runWithinBudget, spansOfEach } from "./redact.js";
+import { boundedWalk, PAYLOAD_WALK_LIMITS, scanJsonText } from "./bounded-json.js";
+import { makeProviderKeyCheck } from "./provider-verdict-guard.js";
+import { LiteralIndex, PER_SECRET_MAX, REDACTION_WITHHELD, makeTextRedactor, replaceSpans, runWithinBudget, spansOfEach } from "./redact.js";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
+
+/**
+ * PRD #4322 D33, the log sink of a provider-bound check. A guarded logger writes no record that carries a form of
+ * the bound provider key, in any spelling a JSON parser or a terminal would join back into it, and writes no record
+ * it cannot bound. See ConsoleLogger.emit for the order of the checks.
+ */
+export interface LogGuard {
+  /** providerKeyForms(the bound credential): every form of the key a record must not carry. */
+  readonly forms: readonly string[];
+  /** Called once for each record withheld, whether it carried a key form or passed the record bound. */
+  readonly onRefusal: () => void;
+}
 
 const LEVEL_ORDER: Record<LogLevel, number> = {
   debug: 10,
@@ -36,10 +50,60 @@ export interface Logger {
    * without this method must not be given raw diagnostic text as a fallback. */
   redactDiagnostic?(text: string): string;
   child(fields: Record<string, unknown>): Logger;
+  /** PRD #4322 D33: a logger over the same secret registry and base fields that also refuses to write a record
+   *  carrying a form of the provider key in `guard` (and every child of it does too). Absent on a logger that
+   *  cannot enforce it: a caller must not treat such a logger as guarded. */
+  guarded?(guard: LogGuard): Logger;
 }
 
 /** The msg of the fixed line written in place of a record whose redaction passed the work budget. */
 const LOG_WITHHELD_MSG = "log record withheld: redaction work budget exceeded";
+
+/** The msg of the fixed line written in place of a record a LogGuard refused: it held a key form, or it could not be bounded. */
+const LOG_KEY_WITHHELD_MSG = "log record withheld: provider key form";
+
+/** The limits of the final scan of a written line. The record passed PAYLOAD_WALK_LIMITS before it was serialized, and
+ *  scrubbing swaps a secret of at least 8 units for the 14-unit mask, which grows a string by less than a factor of
+ *  two, so twice the string budget leaves a record that fit the walk room to spare. A line over any of them is
+ *  refused, never written. */
+const LINE_SCAN_LIMITS = Object.freeze({ ...PAYLOAD_WALK_LIMITS, maxStringUnits: 2 * PAYLOAD_WALK_LIMITS.maxStringUnits });
+
+/** A LogGuard and the checks built from it once, shared by every logger derived from it. */
+interface GuardState {
+  readonly guard: LogGuard;
+  /** A hit on the serialized line's raw characters: the key forms and their JSON-escaped spellings. */
+  readonly rawHit: (line: string) => boolean;
+  /** A hit on one decoded string token: escaped forms, and invisible (Cc, Cf) splits the serialization escaped. */
+  readonly stringHit: (decoded: string) => boolean;
+}
+
+/** Thrown by the line scan's visitor to stop at the first hit. Never leaves this module. */
+class KeyFound extends Error {}
+
+function guardState(guard: LogGuard): GuardState {
+  const escaped = guard.forms.map((form) => JSON.stringify(form).slice(1, -1));
+  const redactRaw = makeTextRedactor([...new Set([...guard.forms, ...escaped])]);
+  return {
+    guard,
+    rawHit: (line) => {
+      const out = redactRaw(line);
+      return out !== line || out === REDACTION_WITHHELD;
+    },
+    stringHit: makeProviderKeyCheck(guard.forms),
+  };
+}
+
+/** Whether a serialized, scrubbed log line carries a key form, on both of its representations; a line the scan cannot
+ *  decode or bound counts as carrying one (fail closed). */
+function lineCarriesKey(line: string, state: GuardState): boolean {
+  if (state.rawHit(line)) return true;
+  try {
+    return scanJsonText(line, { ...LINE_SCAN_LIMITS, visit: (decoded) => { if (state.stringHit(decoded)) throw new KeyFound(); } }) !== "ok";
+  } catch (error) {
+    if (error instanceof KeyFound) return true;
+    throw error;
+  }
+}
 
 /** Secrets are shared by reference across child loggers so a secret registered
  *  from a claim is scrubbed everywhere, not just on the logger that saw it.
@@ -108,6 +172,7 @@ class ConsoleLogger implements Logger {
     private readonly minLevel: number,
     private readonly registry: SecretRegistry,
     private readonly base: Record<string, unknown>,
+    private readonly guard?: GuardState,
   ) {}
 
   private emit(level: LogLevel, msg: string, fields?: Record<string, unknown>): void {
@@ -123,12 +188,29 @@ class ConsoleLogger implements Logger {
     // Over the redaction work budget the whole record is withheld: a fixed, valid JSON line with no base or fields.
     // The fallback is unscrubbed by design and writes only logger-generated values (ts, level, LOG_WITHHELD_MSG);
     // `record.ts` is not used because a base or call-field `ts` overrides it.
-    const line = this.registry.scrub(JSON.stringify(record)) ??
+    const scrubbed = (): string => this.registry.scrub(JSON.stringify(record)) ??
       JSON.stringify({ ts, level, msg: LOG_WITHHELD_MSG });
+    // PRD #4322 D33: a guarded logger bounds the complete record BEFORE anything serializes it, then checks the line
+    // it is about to write, so the check sees what the registry's own scrub left, including a key the scrub itself
+    // assembled (replaceSpans does not rescan: another secret's mask followed by a suffix can spell a key). A record
+    // past PAYLOAD_WALK_LIMITS, or a line that carries a key form, is replaced by a fixed, valid JSON line that holds
+    // only logger-generated values, and the guard is told.
+    const line = this.guard === undefined ? scrubbed() : this.guardedLine(this.guard, record, scrubbed, ts, level);
     // stderr for warn/error, stdout otherwise — keeps machine-readable logs
     // greppable and lets a supervisor split streams.
     if (level === "warn" || level === "error") process.stderr.write(line + "\n");
     else process.stdout.write(line + "\n");
+  }
+
+  /** The line to write for `record` under `state`; the withheld line carries the logger's own `ts` and `level`, never the record's. */
+  private guardedLine(state: GuardState, record: object, scrubbed: () => string, ts: string, level: LogLevel): string {
+    const line = boundedWalk(record, PAYLOAD_WALK_LIMITS).ok ? scrubbed() : undefined;
+    // The raw characters and the decoded string tokens are both checked: the registry's scrub and the raw check read the
+    // serialization, in which a control character inside a key is an escape sequence (a backslash-u-0000), so a split key
+    // reads as no key at all; the tokens are decoded first.
+    if (line !== undefined && !lineCarriesKey(line, state)) return line;
+    state.guard.onRefusal();
+    return JSON.stringify({ ts, level, msg: LOG_KEY_WITHHELD_MSG });
   }
 
   debug(msg: string, fields?: Record<string, unknown>): void { this.emit("debug", msg, fields); }
@@ -141,7 +223,18 @@ class ConsoleLogger implements Logger {
   redactDiagnostic(text: string): string { return this.registry.scrub(text) ?? REDACTION_WITHHELD; }
 
   child(fields: Record<string, unknown>): Logger {
-    return new ConsoleLogger(this.minLevel, this.registry, { ...this.base, ...fields });
+    return new ConsoleLogger(this.minLevel, this.registry, { ...this.base, ...fields }, this.guard);
+  }
+
+  /** A guard added to one this logger already has covers both: either key refuses the record and both are told, so a
+   *  second guard can never replace the first. */
+  guarded(guard: LogGuard): Logger {
+    const held = this.guard?.guard;
+    const merged: LogGuard = held === undefined ? guard : {
+      forms: [...held.forms, ...guard.forms],
+      onRefusal: () => { held.onRefusal(); guard.onRefusal(); },
+    };
+    return new ConsoleLogger(this.minLevel, this.registry, this.base, guardState(merged));
   }
 }
 

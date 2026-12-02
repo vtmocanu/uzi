@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { createLogger } from "../src/log.js";
+import { scanJsonText } from "../src/bounded-json.js";
+import { createLogger, type Logger } from "../src/log.js";
+import { makeProviderKeyCheck } from "../src/provider-verdict-guard.js";
+import { makeTextRedactor, providerKeyForms } from "../src/redact.js";
 
 /** Capture everything the logger writes to stdout+stderr while `fn` runs, so a
  *  test can assert what the real SecretRegistry scrubs (its scrub() is internal —
@@ -152,5 +155,244 @@ describe("SecretRegistry indexed path (past 64 registered strings)", () => {
     assert.equal(log.redactDiagnostic!(`p ${extra[9]} q`), "p ***REDACTED*** q");
     log.removeSecret(extra[9]!);
     assert.equal(log.redactDiagnostic!(`p ${extra[9]} ${extra[8]} q`), `p ${extra[9]} ***REDACTED*** q`);
+  });
+});
+
+// ── PRD #4322 D33: the guarded logger, the log sink of a provider-bound check ──────────────────────────────────────
+// Every key and token below is assembled from fragments at run time.
+
+describe("a guarded logger (PRD #4322 D33)", () => {
+  const WITHHELD = "log record withheld: provider key form";
+  const MASK = "***REDACTED***";
+  // A key with a "/" so its JSON-slash form differs from the raw one.
+  const KEY = ["gw", "fixture", "key-9f3a1c7e", "x/y"].join("-");
+  const FORMS = providerKeyForms(KEY);
+  const PAT = ["forge", "pat", "fixture", "0001"].join("-");
+  // A key that is the mask followed by a suffix: what the registry's own scrub makes of `<PAT><suffix>`.
+  const SUFFIX = ["-reconstructed", "0123456789"].join("-");
+  const RECON_KEY = MASK + SUFFIX;
+  const RECON_FORMS = providerKeyForms(RECON_KEY);
+  // A key whose raw spelling spans a member name and its value in a serialized record: `"<a>":"<b>"` holds `<a>":"<b>`.
+  const SPAN_KEY = ["aaaaaaaa", "bbbbbbbb"].join('":"');
+  const SPAN_FORMS = providerKeyForms(SPAN_KEY);
+
+  function guardedLogger(forms: readonly string[] = FORMS, root: Logger = createLogger("debug")): { root: Logger; log: Logger; refusals: { count: number } } {
+    const refusals = { count: 0 };
+    const log = root.guarded!({ forms, onRefusal: () => { refusals.count++; } });
+    return { root, log, refusals };
+  }
+  /** The one record a capture holds. */
+  function only(output: string): Record<string, unknown> {
+    const lines = output.split("\n").filter((l) => l !== "");
+    assert.equal(lines.length, 1, "exactly one line: " + output.slice(0, 300));
+    return JSON.parse(lines[0]!) as Record<string, unknown>;
+  }
+  const withheldRecord = (output: string): void => {
+    const record = only(output);
+    assert.deepEqual(Object.keys(record), ["ts", "level", "msg"], "a fixed line with nothing of the record");
+    assert.equal(record["msg"], WITHHELD);
+  };
+
+  it("an unguarded logger writes the same lines as before, and a guarded one writes them too when no key is in them", () => {
+    const run = (log: Logger): string => capture(() => {
+      log.info("plain", { n: 1, ok: true, list: [1, "two", null], nested: { a: { b: "c" } } });
+      log.child({ run_id: "r1" }).warn("child", { detail: "d\u0000e", ts: "override" });
+      log.error("scrubbed", { s: "tok-0123456789" });
+    }).replace(/"ts":"\d{4}-[^"]+"/g, '"ts":"T"');
+    const plain = createLogger("info");
+    plain.addSecret("tok-0123456789");
+    const root = createLogger("info");
+    root.addSecret("tok-0123456789");
+    const expected = [
+      '{"ts":"T","level":"info","msg":"plain","n":1,"ok":true,"list":[1,"two",null],"nested":{"a":{"b":"c"}}}',
+      '{"ts":"override","level":"warn","msg":"child","run_id":"r1","detail":"d\\u0000e"}',
+      '{"ts":"T","level":"error","msg":"scrubbed","s":"***REDACTED***"}',
+    ].join("\n") + "\n";
+    assert.equal(run(plain), expected);
+    assert.equal(run(guardedLogger(FORMS, root).log), expected);
+  });
+
+  it("a call field carrying the key is withheld: one fixed line, the guard told once", () => {
+    const { log, refusals } = guardedLogger();
+    const out = capture(() => log.info("leak", { detail: "gateway said " + KEY, other: "kept?" }));
+    withheldRecord(out);
+    assert.equal(out.includes(KEY), false);
+    assert.equal(out.includes("kept?"), false, "nothing of the record is written");
+    assert.equal(refusals.count, 1);
+    // Control: the same record on an unguarded logger carries the key.
+    assert.ok(capture(() => createLogger("info").info("leak", { detail: "gateway said " + KEY })).includes(KEY));
+  });
+
+  it("every form of the key is withheld", () => {
+    for (const form of FORMS) {
+      const { log, refusals } = guardedLogger();
+      withheldRecord(capture(() => log.info("leak", { v: form })));
+      assert.equal(refusals.count, 1, form);
+    }
+  });
+
+  it("an inherited field (the base of a child, and of a child of a child) carrying the key is withheld", () => {
+    const { log, refusals } = guardedLogger();
+    withheldRecord(capture(() => log.child({ run_id: "r1", ctx: KEY }).info("later")));
+    withheldRecord(capture(() => log.child({ ctx: KEY }).child({ more: 1 }).warn("deeper")));
+    assert.equal(refusals.count, 2);
+  });
+
+  it("the withheld line carries the logger's own ts and level, not a field's", () => {
+    const { log } = guardedLogger();
+    const record = only(capture(() => log.warn("x", { ts: "not-a-timestamp", level: "error", leak: KEY })));
+    assert.equal(record["level"], "warn");
+    assert.ok(!Number.isNaN(Date.parse(record["ts"] as string)));
+    assert.notEqual(record["ts"], "not-a-timestamp");
+  });
+
+  it("child() propagates the guard to every descendant, and guarding a child leaves its parent unguarded", () => {
+    const { root, log, refusals } = guardedLogger();
+    withheldRecord(capture(() => log.child({ a: 1 }).child({ b: 2 }).info("x", { leak: KEY })));
+    assert.equal(refusals.count, 1);
+    assert.ok(capture(() => root.info("x", { leak: KEY })).includes(KEY), "the parent logger it was derived from is unchanged");
+    assert.equal(refusals.count, 1);
+  });
+
+  it("a guarded logger shares the registry of the one it was derived from", () => {
+    const { root, log } = guardedLogger();
+    log.addSecret("shared-registry-secret-00");
+    assert.ok(!capture(() => root.info("x", { s: "shared-registry-secret-00" })).includes("shared-registry-secret-00"));
+  });
+
+  it("guarding a guarded logger adds a guard: either key refuses, and both guards are told", () => {
+    const { log: first, refusals: a } = guardedLogger();
+    const b = { count: 0 };
+    const both = first.guarded!({ forms: RECON_FORMS, onRefusal: () => { b.count++; } });
+    withheldRecord(capture(() => both.info("x", { leak: KEY })));
+    withheldRecord(capture(() => both.info("x", { leak: RECON_KEY })));
+    assert.deepEqual([a.count, b.count], [2, 2]);
+    assert.equal(only(capture(() => both.info("x", { fine: 1 })))["msg"], "x");
+  });
+
+  describe("the final line is checked after the registry's scrub", () => {
+    it("a registry that holds the key masks it first, and the line is written masked with no refusal", () => {
+      const root = createLogger("info");
+      for (const form of FORMS) root.addSecret(form);
+      const { log, refusals } = guardedLogger(FORMS, root);
+      const out = capture(() => log.info("x", { detail: KEY }));
+      assert.equal(only(out)["detail"], MASK);
+      assert.equal(refusals.count, 0);
+    });
+
+    it("a key the scrub assembled itself is withheld: <registered secret><suffix> becomes the mask and the suffix, which spells the key", () => {
+      const root = createLogger("info");
+      root.addSecret(PAT);
+      const unguarded = capture(() => root.info("x", { v: PAT + SUFFIX }));
+      assert.equal(only(unguarded)["v"], RECON_KEY, "control: the registry's own scrub makes the key");
+      const { log, refusals } = guardedLogger(RECON_FORMS, root);
+      const out = capture(() => log.info("x", { v: PAT + SUFFIX }));
+      withheldRecord(out);
+      assert.equal(out.includes(RECON_KEY), false);
+      assert.equal(refusals.count, 1);
+    });
+  });
+
+  describe("the raw characters and the decoded string tokens are each enough, and each is needed", () => {
+    it("RAW only: a key that spans a member name and its value reads as a key in the line and in neither token", () => {
+      const record = { aaaaaaaa: "bbbbbbbb" };
+      const line = JSON.stringify(record);
+      const redactRaw = makeTextRedactor([...SPAN_FORMS]);
+      assert.notEqual(redactRaw(line), line, "control: the serialized line carries the key");
+      const isHit = makeProviderKeyCheck(SPAN_FORMS);
+      const tokens: string[] = [];
+      assert.equal(scanJsonText(line, { maxDepth: 8, maxNodes: 64, visit: (s) => { tokens.push(s); } }), "ok");
+      assert.deepEqual(tokens, ["aaaaaaaa", "bbbbbbbb"]);
+      assert.equal(tokens.some(isHit), false, "control: neither decoded string carries the key");
+      const { log, refusals } = guardedLogger(SPAN_FORMS);
+      withheldRecord(capture(() => log.info("x", record)));
+      assert.equal(refusals.count, 1);
+    });
+
+    it("DECODED only: a key split by a NUL serializes as an escape sequence the raw characters never join", () => {
+      const split = KEY.slice(0, 7) + "\u0000" + KEY.slice(7);
+      const line = JSON.stringify({ v: split });
+      assert.ok(line.includes("\\u0000"), "control: the NUL is written as a six-character escape");
+      const escaped = FORMS.map((f) => JSON.stringify(f).slice(1, -1));
+      assert.equal(makeTextRedactor([...FORMS, ...escaped])(line), line, "control: the raw characters hold no key, even with the escaped forms");
+      assert.ok(makeProviderKeyCheck(FORMS)(split), "control: the decoded string is a key (a Cc split)");
+      const { log, refusals } = guardedLogger();
+      const out = capture(() => log.info("x", { v: split }));
+      withheldRecord(out);
+      assert.equal(refusals.count, 1);
+      // Control: the registry does not mask it either, and an unguarded logger writes the pieces.
+      const root = createLogger("info");
+      for (const form of FORMS) root.addSecret(form);
+      assert.ok(capture(() => root.info("x", { v: split })).includes("\\u0000"));
+    });
+
+    it("DECODED only: a key split by an escaped zero-width space, in a member name", () => {
+      const split = KEY.slice(0, 5) + "\u200b" + KEY.slice(5);
+      const { log, refusals } = guardedLogger();
+      withheldRecord(capture(() => log.info("x", { [split]: 1 })));
+      assert.equal(refusals.count, 1);
+    });
+  });
+
+  describe("a record the guard cannot bound is withheld", () => {
+    it("past each walk limit: nodes, depth and string units", () => {
+      let deep: unknown = 1;
+      for (let i = 0; i < 40; i++) deep = [deep];
+      for (const fields of [
+        { rows: Object.assign([], { length: 20_000 }) },
+        { deep },
+        { text: "x".repeat(1024 * 1024) },
+      ]) {
+        const { log, refusals } = guardedLogger();
+        withheldRecord(capture(() => log.info("big", fields)));
+        assert.equal(refusals.count, 1);
+      }
+    });
+
+    it("an over-bound array is read only for its length", () => {
+      // Ten times the node budget: a sparse array costs the walk one read of its length however long it is.
+      const sparse: unknown[] = [];
+      sparse.length = 16_384 * 10;
+      const reads: string[] = [];
+      const { log, refusals } = guardedLogger();
+      withheldRecord(capture(() => log.info("big", { rows: new Proxy(sparse, { get(t, k, r) { reads.push(String(k)); return Reflect.get(t, k, r); } }) })));
+      assert.equal(reads.length, 1, `only the length was read (first reads: ${reads.slice(0, 3).join(",")})`);
+      assert.equal(reads[0], "length");
+      assert.equal(refusals.count, 1);
+    });
+
+    it("a cyclic field is withheld rather than thrown, where an unguarded logger throws", () => {
+      const cyclic: Record<string, unknown> = {};
+      cyclic["self"] = cyclic;
+      assert.throws(() => capture(() => createLogger("info").info("x", { cyclic })), TypeError);
+      const { log, refusals } = guardedLogger();
+      withheldRecord(capture(() => log.info("x", { cyclic })));
+      assert.equal(refusals.count, 1);
+    });
+
+    it("a value the walk cannot vouch for (a Date, an Error, a class instance) is withheld too", () => {
+      for (const value of [new Date(0), new Error("boom"), new (class Holder { v = 1; })()]) {
+        const { log, refusals } = guardedLogger();
+        withheldRecord(capture(() => log.info("x", { value })));
+        assert.equal(refusals.count, 1);
+      }
+    });
+
+    it("a scrubbed line that no longer parses is withheld: it cannot be decoded, so it is not trusted", () => {
+      const root = createLogger("info");
+      root.addSecret('","level":"info"'); // a registered secret that matches the record's own structure
+      const unguarded = capture(() => root.info("x", { text: "v" }));
+      assert.throws(() => JSON.parse(unguarded.trim()), "control: the registry's scrub corrupted the line");
+      const { log, refusals } = guardedLogger(FORMS, root);
+      withheldRecord(capture(() => log.info("x", { text: "v" })));
+      assert.equal(refusals.count, 1);
+    });
+  });
+
+  it("a level below the logger's minimum is dropped before the guard looks at it", () => {
+    const refusals = { count: 0 };
+    const log = createLogger("error").guarded!({ forms: FORMS, onRefusal: () => { refusals.count++; } });
+    assert.equal(capture(() => log.info("x", { leak: KEY })), "");
+    assert.equal(refusals.count, 0);
   });
 });
