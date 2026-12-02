@@ -1438,7 +1438,7 @@ export class StaleClaimError extends Error {
  * preserve flags, closes the batcher, reports NOTHING terminal, and keeps clone + HOME.
  * Thrown and caught entirely within runner.ts.
  */
-class ServerWallParkedError extends Error {
+export class ServerWallParkedError extends Error {
   constructor() {
     super("run parked server-side at its wall-clock limit (budget_exhausted); retaining work and stopping this flight");
     this.name = "ServerWallParkedError";
@@ -1495,7 +1495,19 @@ class RestoreRouteStop extends RetainedRecoveryStop {}
 /** issue #4628: a nonterminal stop decided by the fresh-resume destination: the transfer was abandoned before its receipt, the
  *  receipt named no current authority, a `config.lock` was in the way, or the claim was malformed. The discovery catch rethrows it
  *  untouched, executeClaim keeps clone, HOME and custody, and it is never reported as a failure. */
-class FreshReconcileStop extends RetainedRecoveryStop {}
+export class FreshReconcileStop extends RetainedRecoveryStop {}
+
+/** Issue #4917: the typed stops and switches the flight's own report wrapper (the `reportState` closure) throws itself. The
+ *  plan revision claimed-reclaim acknowledgment rethrows them unchanged, with no ownership probe and no resend.
+ *  RetainedRecoveryStop covers the pending iteration-park stop and its subclass FreshReconcileStop, which is what
+ *  freshPreReceiptRefused throws for a refused pre-receipt fresh-resume report. FreshAbandoned is not listed: freshStop
+ *  always wraps it into a FreshReconcileStop before it can be thrown out of the report wrapper. */
+export function isReportControlOutcome(error: unknown): boolean {
+  return error instanceof CredentialSwitchSignal || error instanceof StaleClaimError ||
+    error instanceof DiskParkSignal || error instanceof ServerWallParkedError ||
+    error instanceof RetainedRecoveryStop || error instanceof EvalTrialError;
+}
+
 /** issue #4652: the reason of the cancel abort that handlePermanentFailure raises in the independent-restore window (the
  *  predecessor is still guarded). It is a RetainedRecoveryStop like any other, but distinct so an op-fenced credential switch
  *  that arrives afterwards can still reach the predecessor-specific hold (see transportStopSwitchEligible). */
@@ -17666,6 +17678,14 @@ export class RunRunner {
           batcher.emit({ kind: "status", agent: "worker", payload: { text } });
           await batcher.flush();
         },
+        // Issue #4917: a reclaimed flight whose run the api kept at `claimed` may acknowledge its
+        // retained source gate once, only while no state that write cannot carry exists: frozen
+        // milestones (a checkpoint witness is minted only with them) and an enrolled worker-memory
+        // flight (its guarded commands refuse a reclaimed revise). Read at call time.
+        acknowledgeClaimed: () => (claim.execution_milestones === undefined || claim.execution_milestones === null) &&
+          flight.workerMemory === undefined,
+        // The report path above throws these itself; the acknowledgment never probes or resends after one.
+        isControlOutcome: isReportControlOutcome,
         policy: this.planRevisionRetryPolicy,
       }) : undefined;
     const resumedSource = this.gateResumes.get(runId);
