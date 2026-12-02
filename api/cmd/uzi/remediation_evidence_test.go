@@ -661,11 +661,20 @@ func TestRemediationEvidenceRunRecovery(t *testing.T) {
 
 // The admin run debug views of another user's holds (`run recovery <id>` without an own hold, and
 // `--user`) keep their pre-#4918 output: no remediation line, human or JSON, even when the run read
-// carries a parked detail. The same run read through the owner's view does print it, so the absence
+// carries a parked detail, while the other per-run notes (a failed run's reason, a forge-auth hold)
+// still print. The same run read through the owner's view does print the evidence, so the absence
 // is read off a render path that ran.
 func TestRemediationEvidenceAdminDebugViewsUnchanged(t *testing.T) {
+	// The parked run also sits in a forge-auth publication hold, so dropping its evidence must keep
+	// that note; a second, failed run must keep its failure reason.
 	parked := activeRemediationRun("finding_on_source", gitleaksFinding("commit_hit"))
 	parked.ID = recoveryHeldRunID
+	parked.RecoveryWaitPhase = strPtrT(publicationPhase)
+	parked.PublicationHoldReason = strPtrT(pubHoldForgeAuthRejected)
+	const failedRunID = "f0f0f0f0-0000-4000-8000-0000000000aa"
+	failed := apitypes.RunDTO{ID: failedRunID, Status: "failed", FailureReason: strPtrT("boom: gate red")}
+	forgeAuthLine := "run " + recoveryHeldRunID + ": " + pubForgeAuthRejectedCopy
+	failedLine := "run " + failedRunID + ": boom: gate red"
 	owner, _, code := runCLI(t, fakeEnv(recoveryEvidenceClient(parked)), "run", "recovery", recoveryHeldRunID)
 	if code != uzicli.ExitOK || !strings.Contains(owner, "remediation reason:") {
 		t.Fatalf("control: the owner view did not print the evidence (exit %d): %s", code, owner)
@@ -681,8 +690,9 @@ func TestRemediationEvidenceAdminDebugViewsUnchanged(t *testing.T) {
 			RunByID:                   map[string]apitypes.RunDTO{recoveryHeldRunID: parked},
 		}, []string{"run", "recovery", recoveryHeldRunID}},
 		"--user": {&uzicli.FakeClient{
-			RecoveryHoldsScopedResult: apitypes.RecoveryCustodyHoldsDTO{OwnerID: debugOwnerID, Holds: []apitypes.RecoveryCustodyHoldDTO{debugHold("hold-theirs", recoveryHeldRunID)}},
-			RunByID:                   map[string]apitypes.RunDTO{recoveryHeldRunID: parked},
+			RecoveryHoldsScopedResult: apitypes.RecoveryCustodyHoldsDTO{OwnerID: debugOwnerID, Holds: []apitypes.RecoveryCustodyHoldDTO{
+				debugHold("hold-theirs", recoveryHeldRunID), debugHold("hold-failed", failedRunID)}},
+			RunByID: map[string]apitypes.RunDTO{recoveryHeldRunID: parked, failedRunID: failed},
 		}, []string{"run", "recovery", "--user", debugOwnerID}},
 	}
 	for name, v := range views {
@@ -694,12 +704,21 @@ func TestRemediationEvidenceAdminDebugViewsUnchanged(t *testing.T) {
 			if strings.Contains(out+errb, "remediation") || strings.Contains(out+errb, "path withheld") {
 				t.Errorf("an admin debug view printed remediation evidence: %s %s", out, errb)
 			}
+			if !strings.Contains(out, forgeAuthLine) {
+				t.Errorf("the forge-auth note was dropped with the evidence: %s", out)
+			}
+			if name == "--user" && !strings.Contains(out, failedLine) {
+				t.Errorf("the failed run's reason was dropped with the evidence: %s", out)
+			}
 			js, _, code := runCLI(t, fakeEnv(v.fc), append(slices.Clone(v.args), "--json")...)
 			if code != uzicli.ExitOK || !strings.Contains(js, "hold-") {
 				t.Fatalf("json: exit %d: %s", code, js)
 			}
 			if strings.Contains(js, "recovery_wait_reason") || strings.Contains(js, "recovery_wait_finding") {
 				t.Errorf("an admin debug view carried evidence keys: %s", js)
+			}
+			if name == "--user" && !strings.Contains(js, `"failure_reason": "boom: gate red"`) && !strings.Contains(js, `"failure_reason":"boom: gate red"`) {
+				t.Errorf("the failed run's failure_reason left the JSON: %s", js)
 			}
 		})
 	}
