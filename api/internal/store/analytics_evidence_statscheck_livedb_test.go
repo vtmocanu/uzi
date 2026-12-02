@@ -74,14 +74,27 @@ func (h *evHarness) validateStatsRef() error {
 // transaction exists. Of the backends of no database only walsenders are counted (a background
 // worker such as the logical replication launcher can briefly hold a backend_xmin and is not a
 // writer). PostgreSQL 18 shows backend_xid and backend_xmin of every session to every role, so no
-// role check is made. In a paired or stats-only run autovacuum must also be off.
+// role check is made. In a paired or stats-only run autovacuum must also be off, and this check
+// asserts it; the landable-write checks run in every mode and fail on any autovacuum worker that
+// holds a snapshot, so the database needs autovacuum off in every mode.
 //
 // A backend holding a transaction id, a replication slot or a prepared transaction fails it at once. A
 // backend that holds only a snapshot (backend_xmin without backend_xid, which a REPEATABLE READ
 // request whose client deadline expired keeps until the server sees pgx's asynchronous cancel) is
 // re-checked every evQuiescentPoll for up to evQuiescentSettle and fails, naming each offender, only
 // if it persists.
-func (h *evHarness) assertQuiescent(when string) error {
+func (h *evHarness) assertQuiescent(when string) error { return h.assertQuiescentSince(when, "") }
+
+// assertQuiescentSince is assertQuiescent with a start bound: any backend holding an xid or a
+// snapshot whose transaction started before since (a server clock_timestamp() text, "" for no
+// bound) overlapped the writes the bound follows, so it fails at once and the settle never excuses
+// it. A holder without a transaction start (a walsender) counts by its backend start. Only a holder
+// that started after since may still settle.
+func (h *evHarness) assertQuiescentSince(when, since string) error {
+	sinceLit := `'-infinity'::timestamptz`
+	if since != "" {
+		sinceLit = evQuoteLit(since) + `::timestamptz`
+	}
 	if h.requireQuiet {
 		var av string
 		if err := h.evQuery(`SHOW autovacuum`, &av); err != nil {
@@ -93,12 +106,18 @@ func (h *evHarness) assertQuiescent(when string) error {
 	}
 	deadline := time.Now().Add(evQuiescentSettle)
 	for {
-		var xidHolders, xminHolders, slots, prepared int64
+		var xidHolders, xminHolders, slots, prepared, overlapping int64
 		err := h.evQuery(`SELECT (SELECT count(*) FROM pg_stat_activity WHERE `+evQuiescentScope+` AND backend_xid IS NOT NULL),
 		                        (SELECT count(*) FROM pg_stat_activity WHERE `+evQuiescentScope+` AND backend_xid IS NULL AND backend_xmin IS NOT NULL),
-		                        (SELECT count(*) FROM pg_replication_slots), (SELECT count(*) FROM pg_prepared_xacts)`, &xidHolders, &xminHolders, &slots, &prepared)
+		                        (SELECT count(*) FROM pg_replication_slots), (SELECT count(*) FROM pg_prepared_xacts),
+		                        (SELECT count(*) FROM pg_stat_activity WHERE `+evQuiescentScope+` AND (backend_xid IS NOT NULL OR backend_xmin IS NOT NULL)
+		                           AND coalesce(xact_start, backend_start) < `+sinceLit+`)`, &xidHolders, &xminHolders, &slots, &prepared, &overlapping)
 		if err != nil {
 			return fmt.Errorf("quiescence %s: %w", when, err)
+		}
+		if overlapping != 0 {
+			return fmt.Errorf("the database is not quiescent %s: %d other backends hold an xid or a snapshot that started before %s, so they overlapped the writes%s",
+				when, overlapping, since, h.quiescentOffenders())
 		}
 		if xidHolders != 0 || slots != 0 || prepared != 0 {
 			return fmt.Errorf("the database is not quiescent %s: %d other backends hold an xid, %d hold only a snapshot, %d replication slots, %d prepared transactions%s",
@@ -119,8 +138,10 @@ func (h *evHarness) assertQuiescent(when string) error {
 }
 
 // assertQuietIfRequired is assertQuiescent for the checks that only a paired or stats-only run needs
-// (the pin start and the index build and drop): an ordinary unpaired run may have autovacuum on, whose
-// workers hold a snapshot, so it skips them.
+// (the pin start and the index build and drop): an ordinary unpaired run skips them. The two
+// landable-write checks are not among them: they run in every mode through assertQuiescent, and an
+// autovacuum worker holding a snapshot fails them, so the landable step needs a quiet database
+// (autovacuum off) whether or not the run is paired.
 func (h *evHarness) assertQuietIfRequired(when string) error {
 	if !h.requireQuiet {
 		return nil
@@ -133,9 +154,10 @@ func (h *evHarness) assertQuietIfRequired(when string) error {
 const evQuiescentScope = `(datname = current_database() OR backend_type = 'walsender') AND pid <> pg_backend_pid()`
 
 // evQuiescentSettle bounds how long assertQuiescent waits for a snapshot-only holder to go away and
-// evQuiescentPoll is the pause between its re-checks.
+// evQuiescentPoll is the pause between its re-checks. The bound is set above the 8 s
+// statement_timeout (and the 8 s client deadline) of store.RunAnalyticsSnapshot.
 const (
-	evQuiescentSettle = 5 * time.Second
+	evQuiescentSettle = 10 * time.Second
 	evQuiescentPoll   = 50 * time.Millisecond
 )
 
@@ -1171,6 +1193,11 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 	// it is cleared first; the tap below still sees every line), and the guard refuses the knobs of
 	// a reference or measured run and a retained seed before the harness connects or migrates.
 	t.Setenv("UZI_EVIDENCE_LOG", "")
+	// The skip comes first: the env guard below fails, never skips, so without it an unset gate with
+	// a reference knob in the environment would fail instead of skipping.
+	if os.Getenv("UZI_ANALYTICS_PLAN_EVIDENCE") != "1" {
+		t.Skip("UZI_ANALYTICS_PLAN_EVIDENCE=1 not set; this is a measurement harness, not a gate")
+	}
 	if err := evSelfTestEnvGuard(os.Getenv); err != nil {
 		t.Fatal(err)
 	}
@@ -1182,6 +1209,10 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 	if autovacuum != "off" {
 		t.Fatalf("autovacuum is %q: start the throwaway PostgreSQL with -c autovacuum=off, then rerun", autovacuum)
 	}
+	// The self-test database is quiet by contract, so the checks of a paired run (the pin start, the
+	// index build and the index drop, and the last_autovacuum/last_autoanalyze read of the pin) run
+	// here too; newEvidenceHarness leaves requireQuiet off for an unpaired harness.
+	h.requireQuiet = true
 	t.Setenv("UZI_EVIDENCE_SPEND", "0")
 	t.Setenv("UZI_EVIDENCE_RESEED", "1")
 	t.Setenv("UZI_EVIDENCE_ONLY", "rel-owner-30d-harness,rel-admin-all-30d-harness,latest-owner-full,sup-owner-30d")
@@ -1354,4 +1385,140 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 			}
 		})
 	}
+
+	// The settle logic of assertQuiescent, against a second session B of the same database. Every
+	// case rolls B back before it ends, so the next one starts on a quiet database.
+	openHolder := func(t *testing.T) (*pgx.Conn, int64) {
+		t.Helper()
+		c, err := pgx.Connect(h.ctx, os.Getenv("UZI_TEST_DATABASE_URL"))
+		if err != nil {
+			t.Fatalf("second session: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = c.Exec(context.Background(), `ROLLBACK`, pgx.QueryExecModeSimpleProtocol)
+			_ = c.Close(context.Background())
+		})
+		var pid int64
+		if err := c.QueryRow(h.ctx, `SELECT pg_backend_pid()`, pgx.QueryExecModeSimpleProtocol).Scan(&pid); err != nil {
+			t.Fatalf("second session pid: %v", err)
+		}
+		return c, pid
+	}
+	t.Run("a snapshot released within the settle passes after waiting for it", func(t *testing.T) {
+		h.t = t
+		const hold = 200 * time.Millisecond
+		b, _ := openHolder(t)
+		for _, sql := range []string{`BEGIN ISOLATION LEVEL REPEATABLE READ`, `SELECT 1`} {
+			if _, err := b.Exec(h.ctx, sql, pgx.QueryExecModeSimpleProtocol); err != nil {
+				t.Fatalf("second session %s: %v", sql, err)
+			}
+		}
+		committed := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			time.Sleep(hold)
+			_, err := b.Exec(h.ctx, `COMMIT`, pgx.QueryExecModeSimpleProtocol)
+			committed <- err
+		}()
+		err := h.assertQuiescent("while a snapshot is released")
+		took := time.Since(start)
+		if cerr := <-committed; cerr != nil {
+			t.Fatalf("second session COMMIT: %v", cerr)
+		}
+		if err != nil {
+			t.Fatalf("a snapshot released after %s must settle: %v", hold, err)
+		}
+		if took < hold {
+			t.Errorf("assertQuiescent returned after %s, before the snapshot was released at %s: it did not see the holder", took, hold)
+		}
+	})
+	t.Run("a snapshot that outlasts the settle fails naming the holder", func(t *testing.T) {
+		h.t = t
+		b, pid := openHolder(t)
+		for _, sql := range []string{`BEGIN ISOLATION LEVEL REPEATABLE READ`, `SELECT 1`} {
+			if _, err := b.Exec(h.ctx, sql, pgx.QueryExecModeSimpleProtocol); err != nil {
+				t.Fatalf("second session %s: %v", sql, err)
+			}
+		}
+		start := time.Now()
+		err := h.assertQuiescent("while a snapshot is held")
+		took := time.Since(start)
+		if err == nil {
+			t.Fatal("a snapshot held past the settle must fail the check")
+		}
+		for _, want := range []string{"still hold a snapshot", fmt.Sprintf("pid=%d ", pid)} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not contain %q", err, want)
+			}
+		}
+		if took < evQuiescentSettle {
+			t.Errorf("assertQuiescent failed after %s, before the %s settle", took, evQuiescentSettle)
+		}
+	})
+	t.Run("a transaction id fails at once naming the holder", func(t *testing.T) {
+		h.t = t
+		b, pid := openHolder(t)
+		for _, sql := range []string{`BEGIN`, `SELECT pg_current_xact_id()`} {
+			if _, err := b.Exec(h.ctx, sql, pgx.QueryExecModeSimpleProtocol); err != nil {
+				t.Fatalf("second session %s: %v", sql, err)
+			}
+		}
+		start := time.Now()
+		err := h.assertQuiescent("while an xid is held")
+		took := time.Since(start)
+		if err == nil {
+			t.Fatal("a transaction id held by another backend must fail the check")
+		}
+		for _, want := range []string{"hold an xid", fmt.Sprintf("pid=%d ", pid)} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not contain %q", err, want)
+			}
+		}
+		if took >= time.Second {
+			t.Errorf("an xid holder must fail without waiting for the settle, took %s", took)
+		}
+	})
+	t.Run("a snapshot that began before the bound fails at once even if it is released within the settle", func(t *testing.T) {
+		h.t = t
+		b, pid := openHolder(t)
+		for _, sql := range []string{`BEGIN ISOLATION LEVEL REPEATABLE READ`, `SELECT 1`} {
+			if _, err := b.Exec(h.ctx, sql, pgx.QueryExecModeSimpleProtocol); err != nil {
+				t.Fatalf("second session %s: %v", sql, err)
+			}
+		}
+		var since string
+		h.scalar(`SELECT clock_timestamp()::text`, &since)
+		committed := make(chan error, 1)
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			_, err := b.Exec(h.ctx, `COMMIT`, pgx.QueryExecModeSimpleProtocol)
+			committed <- err
+		}()
+		err := h.assertQuiescentSince("after the writes", since)
+		if cerr := <-committed; cerr != nil {
+			t.Fatalf("second session COMMIT: %v", cerr)
+		}
+		if err == nil || !strings.Contains(err.Error(), "overlapped the writes") || !strings.Contains(err.Error(), fmt.Sprintf("pid=%d ", pid)) {
+			t.Errorf("a holder older than the bound must fail naming itself, got %v", err)
+		}
+		// A holder that begins after the bound may still settle.
+		b2, _ := openHolder(t)
+		for _, sql := range []string{`BEGIN ISOLATION LEVEL REPEATABLE READ`, `SELECT 1`} {
+			if _, err := b2.Exec(h.ctx, sql, pgx.QueryExecModeSimpleProtocol); err != nil {
+				t.Fatalf("second session %s: %v", sql, err)
+			}
+		}
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			_, err := b2.Exec(h.ctx, `COMMIT`, pgx.QueryExecModeSimpleProtocol)
+			committed <- err
+		}()
+		err = h.assertQuiescentSince("after the writes", since)
+		if cerr := <-committed; cerr != nil {
+			t.Fatalf("second session COMMIT: %v", cerr)
+		}
+		if err != nil {
+			t.Errorf("a snapshot that began after the bound and was released within the settle must pass: %v", err)
+		}
+	})
 }

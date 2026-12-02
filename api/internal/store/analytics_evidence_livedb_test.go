@@ -107,12 +107,15 @@ import (
 //     is rewritten twice) runs with index, bitmap and index-only scans off after a plain EXPLAIN
 //     showed one Seq Scan of runs, on a connection with synchronize_seqscans = off and no parallel
 //     workers, with no other writer: no backend with an xid, no replication slot, no prepared
-//     transaction, and no backend with only a snapshot (an xmin) that outlasts a 5 s settle with a
+//     transaction, and no backend with only a snapshot (an xmin) that outlasts a 10 s settle with a
 //     re-check every 50 ms, because a request whose 8 s client deadline expired is cancelled by pgx
 //     asynchronously and its backend can hold a snapshot for a moment. The check runs before and
-//     after the writes; in a paired or stats-only run, which needs a quiet database, it also runs at
-//     the start of every statistics pin and immediately before the rel-idx index build and the
-//     rel-final index drop, and an ordinary unpaired run skips those three), identical
+//     after the landable writes in EVERY mode, so the landable step needs a quiet database
+//     (autovacuum off) even in an unpaired run; the check after the writes also fails at once on any
+//     holder whose transaction started before the landable UPDATE finished, which the settle never
+//     excuses. Only the pin and index checks are paired or stats-only: they run at the start of
+//     every statistics pin and immediately before the rel-idx index build and the rel-final index
+//     drop, and an ordinary unpaired run skips those three), identical
 //     effective targets, identical collation and planner settings, one pinned database image
 //     digest. Equality is PROVEN by per-phase records; any mismatch is an instrument failure,
 //     never a measurement.
@@ -232,8 +235,8 @@ import (
 //	measured side: the same with UZI_EVIDENCE_STATS_ONLY unset, UZI_EVIDENCE_STATS_REF=ref.log and
 //	  its own UZI_EVIDENCE_LOG (UZI_ANALYTICS_PLAN_EVIDENCE=1 and UZI_TEST_DATABASE_URL stay set),
 //	  -run TestAnalyticsPlanEvidenceLiveDB
-//	compare (reads two logs and needs no database; it skips when either log variable is unset, so
-//	  confirm --- PASS in the -v output): UZI_EVIDENCE_COMPARE_A=<log> UZI_EVIDENCE_COMPARE_B=<log>
+//	compare (reads two logs and needs no database; it skips when both log variables are unset and
+//	  fails when only one is set, so confirm --- PASS in the -v output): UZI_EVIDENCE_COMPARE_A=<log> UZI_EVIDENCE_COMPARE_B=<log>
 //	  UZI_EVIDENCE_COMPARE_MODE=... UZI_EVIDENCE_COMPARE_EXPECT=... \
 //	  go test -tags analyticsevidence -count=1 -v -run TestAnalyticsPlanEvidenceCompare ./internal/store
 //	self-test of the phase gate (throwaway database with autovacuum off, never a retained seed: it
@@ -2537,7 +2540,11 @@ func (h *evHarness) reliabilityEvidence() (err error) {
 	}
 	h.inputFingerprint("pre-landable")
 	h.landableStep()
-	if err := h.assertQuiescent("after the landable writes"); err != nil {
+	// A holder that began before this instant overlapped the landable UPDATE and fails the check at
+	// once; the settle only excuses one that began later.
+	var landedAt string
+	h.scalar(`SELECT clock_timestamp()::text`, &landedAt)
+	if err := h.assertQuiescentSince("after the landable writes", landedAt); err != nil {
 		return err
 	}
 	h.simple(`RESET synchronize_seqscans`)
