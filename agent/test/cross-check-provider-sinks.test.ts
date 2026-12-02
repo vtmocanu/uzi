@@ -680,7 +680,7 @@ describe("the claim's logger is a final sink: a record that carries the key is w
   });
 
   for (const [engine, stage] of COMBOS) {
-    for (const result of ["refusal", "cancel", "clean"] as const) {
+    for (const result of ["refusal", "cancel", "lost", "clean"] as const) {
       it(`${engine} ${stage}: a held steering poll settles before a verdict (${result})`, async () => {
         let startPoll!: () => void;
         const polling = new Promise<void>((resolve) => { startPoll = resolve; });
@@ -699,10 +699,10 @@ describe("the claim's logger is a final sink: a record that carries the key is w
               startPoll();
               await release;
               if (result === "refusal") throw new Error("poll failed: " + PAT + SUFFIX);
-              return result === "cancel" ? { inputs: [input], receipts: true } : { inputs: [] };
+              return result === "cancel" || result === "lost" ? { inputs: [input], receipts: true } : { inputs: [] };
             },
             hooks: {
-              ackInputs: receipt,
+              ackInputs: result === "lost" ? async () => ({ active: false, inputs: [input] }) : receipt,
               applyInputs: receipt,
               postMessages: async (_nth, messages) => {
                 if (messages.some((message) => message.payload["event"] === "check_activity_summary")) finishSummary();
@@ -723,8 +723,10 @@ describe("the claim's logger is a final sink: a record that carries the key is w
           assert.ok(out.includes(LOG_WITHHELD));
           assertFailedOnly(d!, stage);
         } else if (result === "cancel") {
-          assert.deepEqual(d!.verdicts, [], "a cancellation delivered during the drain wins without a verdict");
-          assert.equal(d!.states.some((state) => state.status === "completed"), false);
+          assertFailedOnly(d!, stage);
+        } else if (result === "lost") {
+          assert.deepEqual(d!.verdicts, [], "a released claim cannot report a verdict");
+          assert.deepEqual(d!.states.map((state) => state.status), ["running"], "no terminal report after claim loss");
         } else {
           assert.equal(d!.verdicts.length, 1);
           assert.equal(d!.states.some((state) => state.status === "completed"), true);
@@ -835,6 +837,24 @@ describe("the claim's logger is a final sink: a record that carries the key is w
       });
     }
   });
+
+  for (const stage of ["plan", "code"] as const) {
+    it(`${stage}: a final state probe cannot return a success after the local deadline`, async (t) => {
+      // Advance the clock without delivering timer callbacks, like a reply handled before the timer.
+      t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-01-01T00:00:00Z") });
+      const result = await drive({
+        stage,
+        script: async () => cleanText(stage),
+        hooks: {
+          reportState: async (nth) => {
+            if (nth === 2) t.mock.timers.setTime(Date.now() + 5001);
+          },
+        },
+      });
+      assert.deepEqual(result.verdicts, [failedBody(stage, "model_timeout")]);
+      assert.deepEqual(result.states.map((state) => state.status), ["running", "running", "failed"]);
+    });
+  }
 
   it("a held steering poll cannot outlive the verdict deadline", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });

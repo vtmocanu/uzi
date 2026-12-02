@@ -1427,9 +1427,11 @@ describe("stdout structure: a line over a bound is never forwarded, though under
       const t = build(stage);
       const outcome = t.start(); await installed(t);
       const wide = { type: "user", parent_tool_use_id: null, message: { content: Array.from({ length: 2000 }, (_, i) => ({ type: "text", text: `block ${i}` })) } };
-      await feed(t, bytes(lineOf(initFrame()) + lineOf(userFrame("b".repeat(1024 * 1024))) + lineOf(wide) + lineOf(resultFrame(VERDICT[stage]))));
+      const large = userFrame("b".repeat(1024 * 1024));
+      await feed(t, bytes(lineOf(initFrame()) + lineOf(large) + lineOf(wide) + lineOf(resultFrame(VERDICT[stage]))));
       t.child.source.end();
       assert.deepEqual(await within(outcome, "the check"), { ok: true, text: VERDICT[stage] });
+      assert.deepEqual(t.seen.frames.filter((frame) => frame["type"] === "user"), [large, wide]);
       assert.equal(t.warns.length, 0);
     }
   });

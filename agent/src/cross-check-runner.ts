@@ -231,9 +231,13 @@ export class CrossCheckRunner {
     let timer: NodeJS.Timeout | undefined;
     let timedOut = false;
     let timerDeadline = 0;
+    const expire = (): void => {
+      timedOut = true;
+      cancel.abort(new Error("cross-check timed out"));
+    };
     const armTimer = (ms: number): void => {
       timerDeadline = Date.now() + ms;
-      timer = setTimeout(() => { timedOut = true; cancel.abort(new Error("cross-check timed out")); }, ms);
+      timer = setTimeout(expire, ms);
     };
     let checkout: string | undefined;
     let home: string | undefined;
@@ -302,8 +306,10 @@ export class CrossCheckRunner {
         if (cancel.signal.aborted) onAbort();
         // The resumed check timer bounds the join. Cleanup still joins the same poll.
         await Promise.race([drained, interrupted]);
-        if (timedOut) cancel.signal.throwIfAborted();
-        return !cancel.signal.aborted && !active.claimLost();
+        if (active.claimLost()) return false;
+        // An owned cancellation still needs the worker's failed report to settle it.
+        cancel.signal.throwIfAborted();
+        return true;
       } finally {
         cancel.signal.removeEventListener("abort", onAbort);
       }
@@ -418,6 +424,12 @@ export class CrossCheckRunner {
       // timer starts, so this await cannot race the timeout ahead of the snapshot reader.
       const codeBare = code ? await this.git.existingBarePathFor(claim.repo.clone_url) : undefined;
       const deadline = Date.parse(candidate.deadline_at);
+      const checkProviderVerdictDeadline = (): void => {
+        if (!providerBound) return;
+        // The probe can complete before an already due timer callback runs.
+        if (Date.now() >= Math.min(timerDeadline, deadline)) expire();
+        cancel.signal.throwIfAborted();
+      };
       const timeout = Math.min(this.opts.modelTimeoutMs ?? 15 * 60_000, deadline - Date.now());
       if (!Number.isFinite(timeout) || timeout <= 0) {
         reason = "model_timeout";
@@ -536,7 +548,7 @@ export class CrossCheckRunner {
       await finishTelemetry();
       const remaining = Math.min(left, deadline - Date.now());
       if (remaining > 0) armTimer(remaining);
-      else { timedOut = true; cancel.abort(new Error("cross-check timed out")); }
+      else expire();
       cancel.signal.throwIfAborted();
       // Only a provider check waits for its last guarded producer before the final verdict fence.
       // An in-flight poll can still log a refusal or deliver cancellation while it drains.
@@ -571,7 +583,9 @@ export class CrossCheckRunner {
         const probe = await this.client.reportState(runId, { status: "running", claim_generation: claim.claim_generation }, cancel.signal);
         cancel.signal.throwIfAborted();
         if (probe?.staleClaim || steering.claimLost()) return;
-        await this.client.reportCodeCrossCheckVerdict(runId, generation, finalize(redactVerdict({ outcome: "completed" as const, findings, ...(code.coverage_supported === true ? { coverage } : {}) })), cancel.signal);
+        const body = finalize(redactVerdict({ outcome: "completed" as const, findings, ...(code.coverage_supported === true ? { coverage } : {}) }));
+        checkProviderVerdictDeadline();
+        await this.client.reportCodeCrossCheckVerdict(runId, generation, body, cancel.signal);
         verdictDelivered = true;
         await postTerminalState(this.terminalDeps, this.client, {
           runId, claimGeneration: generation, phase: "running", messagesThroughSeq: fence(),
@@ -592,7 +606,9 @@ export class CrossCheckRunner {
       const decision = parsed.verdict === "approve" ? { verdict: "approve", reason_class: "approve" } as const
         : parsed.verdict === "revise" ? { verdict: "revise", reason_class: "revise" } as const
         : { verdict: "block", reason_class: "block" } as const;
-      await this.client.reportCrossCheckVerdict(runId, generation, finalize(redactVerdict({ ...parsed, ...decision })), cancel.signal);
+      const body = finalize(redactVerdict({ ...parsed, ...decision }));
+      checkProviderVerdictDeadline();
+      await this.client.reportCrossCheckVerdict(runId, generation, body, cancel.signal);
       verdictDelivered = true;
       await postTerminalState(this.terminalDeps, this.client, {
         runId, claimGeneration: generation, phase: "running", messagesThroughSeq: fence(),
