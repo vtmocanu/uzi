@@ -2407,7 +2407,7 @@ the park or its acknowledgement.
   episode. `RecoveryWaitEvidenceForOwner` shows a row only while its stamp equals the loaded run's
   `recovery_wait_count` and its reason pairs with the run's current detail. A later change must keep that
   check: it can only omit evidence, never show another episode's.
-- Migration `00586_run_recovery_wait_evidence.sql` (a draft number, renumbered at landing) holds one row per
+- Migration `00593_run_recovery_wait_evidence.sql` holds one row per
   run, with `ON DELETE CASCADE` because the data is diagnostic and nothing gates on it, unlike the ADR-1296
   custody tables. Up and Down set `lock_timeout = '5s'`. Down is lossy by design.
 
