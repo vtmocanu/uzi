@@ -2443,7 +2443,8 @@ power loss.
   run-log line past it.
   A sink publish (park, pause, capture, credential switch, shutdown) is deduped by key and never capped.
 - The dedupe key leaves out the attribution, and for `scanned_tip` the commit (only the moving tip), so a
-  repeat of one finding stays one line.
+  repeat of one finding stays one line per path (typed and replaced hold lines dedupe in separate sets, so one
+  shape can appear once on each).
 - Each completed persistence of at least one flagged commit writes one run-log line,
   `remediation flagged commits persisted`, with a call-site label from a closed set and at most 20 validated
   entries (detector, rule id, the variable when kept, 12-hex commit, attribution). It carries no path and no value and is

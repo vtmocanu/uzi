@@ -297,11 +297,14 @@ only; it never stops, fails or requeues the run.
   - **A path is never shown**, nor a matched value or a scanner message. A hold the worker can
     explain only by findings restored from a saved publication intent has no recorded scan
     tip, so it reads `(proof_unavailable)`.
-  - A repeated hold of the same shape is posted once until the next confirmed publish. A
-    routine publish (tick, milestone or iteration) posts at most 16 distinct hold lines
-    between confirmed publishes, then one `(further routine holds not shown until the next
-    publish)` line; the rest reach only the worker's log. A hold whose error a later
-    failure replaced has its own budget of 16 lines and no notice; past it, nothing is posted.
+  - A repeated hold of the same shape is posted once until the next confirmed publish (a
+    hold whose error a later failure replaced is tracked separately, so the same shape can
+    appear once more that way). A routine publish (tick, milestone or iteration) posts at
+    most 16 distinct hold lines between confirmed publishes, then one `(further routine
+    holds not shown until the next publish)` line; the rest reach only the worker's log. On
+    a routine publish, a replaced hold has its own budget of 16 lines and no notice; past
+    it, nothing is posted. A park, pause, capture, credential switch or shutdown publish is
+    never capped.
   - When a run parks at `retained_recovery_adoption_failed` for the same reason, the owner
     sees the same kind of evidence on the run itself; see
     [What held the adoption](run-recovery-wait.md#retained-recovery-adoption-failed).
