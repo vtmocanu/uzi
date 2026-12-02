@@ -2387,8 +2387,9 @@ is pinned by the same module sum, count and digest, so it can only reproduce the
 checksum-database transport failures fail closed (reset, EOF, 429, 403); `GONOSUMDB` or `GOSUMDB=off` is a
 safe workaround, because the script checks the pinned sum itself.
 
-**Write path: after the response, monotonic, self-guarded.** The evidence write cannot delay, reshape or fail
-the park or its acknowledgement.
+**Write path: asynchronous, monotonic, self-guarded.** The evidence write cannot delay, reshape or fail
+the park or its acknowledgement. The handler dispatches the job after its response writes without waiting
+for evidence storage. Those writes do not establish when the worker receives the acknowledgement.
 
 - The worker-state handler opens a request-scoped queue (`workersvc.WithAfterResponse`) and defers its flush.
   After `tx.Commit`, an applied adoption park with validated evidence enqueues one job, stamped with the park's
@@ -2461,8 +2462,5 @@ power loss.
 
 **Known limits (not owner decisions).**
 
-- Known gap, deferred to a follow-up: the worker's key-id check matches only the long-term `AKIA` prefix, while the api also drops the temporary
-  `ASIA` prefix. A declared variable name of the `ASIA` shape can reach the feed line and run log; it is never
-  stored or shown in the DTO.
 - Like the #4177 class, the evidence is reported by the worker. It can be absent or under-report, and it
   grants nothing.

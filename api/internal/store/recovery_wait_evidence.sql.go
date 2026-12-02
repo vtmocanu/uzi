@@ -106,8 +106,8 @@ type UpsertRunRecoveryWaitEvidenceParams struct {
 // lets an older stamp replace a newer row. RecoveryWaitEvidenceForOwner shows a row only while its
 // stamp and pairing match the loaded run: that reader check is load-bearing and must not be removed.
 // The variable is kept only when it names a SECRET delivery receipt of THIS run (retired versions
-// included) and holds no AWS access-key-id shape (the api's worker-input validator, workersvc
-// evidenceAWSKeyIDRE; the agent's own check matches the AKIA prefix only);
+// included) and holds no AWS access-key-id shape (also checked by the worker and the api's
+// worker-input validator);
 // otherwise it is omitted and the rest of the record is still written.
 func (q *Queries) UpsertRunRecoveryWaitEvidence(ctx context.Context, arg UpsertRunRecoveryWaitEvidenceParams) (int64, error) {
 	result, err := q.db.Exec(ctx, upsertRunRecoveryWaitEvidence,

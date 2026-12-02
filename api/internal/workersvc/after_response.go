@@ -7,8 +7,8 @@ import (
 )
 
 // afterResponseQueue holds best-effort jobs a request enqueued for AFTER its response was written
-// (issue #4918). The handler opens one with WithAfterResponse and defers the returned flush, so a
-// job runs only once the handler returned and never delays or reshapes the response it follows.
+// (issue #4918). The handler opens one with WithAfterResponse and defers the returned flush.
+// It finishes its response writes before dispatching jobs and does not wait for them.
 // Each job carries the dispatch method of the service that enqueued it, which is why the flush
 // needs no service handle: the job reaches the same background seam an immediate dispatch uses.
 type afterResponseQueue struct {

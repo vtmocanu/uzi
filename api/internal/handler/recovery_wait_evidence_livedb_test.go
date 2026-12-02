@@ -674,9 +674,15 @@ func TestRecoveryWaitEvidenceShowsOnlyTheCurrentPairedParkLiveDB(t *testing.T) {
 		cliMustExec(t, e.pool, `INSERT INTO run_recovery_wait_evidence (run_id, recovery_wait_count, reason) VALUES ($1, $2, $3)`, run, count, reason)
 	}
 	// A row of an earlier park episode.
-	stale := e.runningRun(0)
-	e.post(stale, rweBody(rweActive, "", ""))
-	insert(stale, 5, "finding_on_source")
+	stale := e.runningRun(1)
+	if rec := e.post(stale, rweBody(rweActive, "", "")); rec.Code != http.StatusOK {
+		t.Fatalf("park = %d, want 200", rec.Code)
+	}
+	var stamp int32
+	if err := e.pool.QueryRow(t.Context(), `SELECT recovery_wait_count FROM runs WHERE id = $1 AND status = 'recovery_wait'`, stale).Scan(&stamp); err != nil || stamp != 2 {
+		t.Fatalf("park stamp = %d, err = %v, want 2", stamp, err)
+	}
+	insert(stale, 1, "finding_on_source")
 	if shows(stale) {
 		t.Fatal("a row of another park episode is shown")
 	}

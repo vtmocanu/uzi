@@ -191,6 +191,7 @@ describe("pathLooksSecretShaped heuristic", () => {
     "conf/s" + "k-proj-" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z" + ".env",
     "x/xo" + "xa-" + "2-1234567890-1234567890-abcdef1234567890" + ".txt",
     "d/" + "Ab1".repeat(10) + ".txt",
+    "dir/AS" + "IA" + "ABCDEFGHIJKLMNOP/x",
     "d/S" + "G." + "aB3dE5fG7hJ9kL1mN3pQ5r.txt",
     "d/np" + "m_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z.txt",
   ];

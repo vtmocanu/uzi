@@ -1578,8 +1578,8 @@ func (h *Handler) WorkerRunState(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	// Issue #4918: a park's diagnostics-only evidence is written by a job that runs only after this
-	// handler returned (the deferred flush), so it can never delay or reshape the ACK below.
+	// Issue #4918: the deferred flush dispatches the evidence job after the handler's response
+	// writes. The handler never waits for the evidence write, so it cannot delay or reshape the ACK.
 	ctx, flushAfterResponse := workersvc.WithAfterResponse(r.Context())
 	defer flushAfterResponse()
 	result, err := h.wsvc.SetStateReportWithReconciliation(ctx, wkr, runID, req)

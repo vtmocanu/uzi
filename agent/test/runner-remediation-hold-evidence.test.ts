@@ -68,7 +68,7 @@ const spyUploads = (): string[] => {
   return tips;
 };
 
-/** One real run whose executor body is the test; `lifecycle` lets a park end the run without failing the assertion. */
+/** One real run whose executor body is the test. Lifecycle mode lets an intentional park end the run. */
 async function withFlight(body: (ctx: RunContext, f: Flight, r: Subject) => Promise<void>,
   options: { lifecycle?: boolean; claim?: Record<string, unknown>; logger?: ReturnType<typeof recordingLogger>["logger"] } = {}): Promise<string> {
   let flight: Flight | undefined;
@@ -81,7 +81,10 @@ async function withFlight(body: (ctx: RunContext, f: Flight, r: Subject) => Prom
         await ctx.secretRemediationGate!();
         assert.ok(flight);
         await body(ctx, flight, subject);
-      } catch (e) { if (!options.lifecycle) failure = e; throw e; }
+      } catch (e) {
+        if (!options.lifecycle || e instanceof assert.AssertionError) failure = e;
+        throw e;
+      }
       return { branch: ctx.branch };
     } },
   }), gitlab, undefined, options.logger ?? nullLogger(), { checkpointIntervalMs: 60_000 });
@@ -294,43 +297,52 @@ describe("legacy flight-only hold: the reason class of every shape", () => {
 
   describe("an unknown probe in the flagged loop", () => {
     /** The flagged loop with a probe that answers `unknown` once `during` has run, under the given limits. */
-    const unknownFlagged = async (t: TestContext, during: () => Promise<void>,
-      limits: { signal?: AbortSignal; deadlineAt?: number }): Promise<{ held: boolean; hold?: RemediationHold }> => {
+    const unknownFlagged = async (t: TestContext, during: (deadlineAt?: number) => void,
+      limits: { signal?: AbortSignal; deadlineMs?: number }): Promise<{ held: boolean; hold?: RemediationHold }> => {
       let result: { held: boolean; hold?: RemediationHold } | undefined;
       await withFlight(async (ctx, f, r) => {
         commit(ctx.worktreePath);
         const sha = await settle(ctx, f);
         f.secretRemediation = { attempts: 0, flaggedCommits: [sha], flaggedFindings: [finding(3, { commit: sha })] };
-        const probe = t.mock.method(git, "ancestry", async () => { await during(); return "unknown"; });
+        const deadlineAt = limits.deadlineMs === undefined ? undefined : Date.now() + limits.deadlineMs;
+        const probe = t.mock.method(git, "ancestry", async () => { during(deadlineAt); return "unknown"; });
         const out: Sink = {};
-        const held = await r.checkpointRemediationHold(f, String(f.barePath), sha, true, sha, limits.signal, limits.deadlineAt, out);
-        probe.mock.restore();
-        result = { held, hold: out.hold };
+        try {
+          const held = await r.checkpointRemediationHold(f, String(f.barePath), sha, true, sha, limits.signal, deadlineAt, out);
+          assert.equal(probe.mock.callCount(), 1);
+          result = { held, hold: out.hold };
+        } finally {
+          probe.mock.restore();
+          t.mock.restoreAll();
+        }
       });
       return result!;
     };
 
     it("is an unavailable proof when nothing interrupted it", async (t) => {
-      const plain = await unknownFlagged(t, async () => {}, {});
+      const plain = await unknownFlagged(t, () => {}, {});
       assert.equal(plain.held, true);
       assert.deepEqual(plain.hold, { reason: "proof_unavailable" });
     });
 
     it("is an unavailable proof while a live signal and a future deadline have not fired", async (t) => {
-      const bounded = await unknownFlagged(t, async () => {}, { signal: new AbortController().signal, deadlineAt: Date.now() + 120_000 });
+      const bounded = await unknownFlagged(t, () => {}, { signal: new AbortController().signal, deadlineMs: 120_000 });
       assert.equal(bounded.held, true);
       assert.deepEqual(bounded.hold, { reason: "proof_unavailable" });
     });
 
     it("names no reason when the deadline passed during the probe, and the hold itself is unchanged", async (t) => {
-      const result = await unknownFlagged(t, () => new Promise((resolve) => setTimeout(resolve, 100)), { deadlineAt: Date.now() + 20 });
+      const result = await unknownFlagged(t, (deadlineAt) => {
+        assert.ok(deadlineAt !== undefined && Date.now() < deadlineAt, "the deadline is live on probe entry");
+        t.mock.method(Date, "now", () => deadlineAt + 1);
+      }, { deadlineMs: 120_000 });
       assert.equal(result.held, true, "still a hold");
       assert.deepEqual(result.hold, {}, "an interrupted probe says nothing about the evidence");
     });
 
     it("names no reason when the signal aborted during the probe, and the hold itself is unchanged", async (t) => {
       const abort = new AbortController();
-      const result = await unknownFlagged(t, async () => { abort.abort(new Error("permit expired")); }, { signal: abort.signal });
+      const result = await unknownFlagged(t, () => { abort.abort(new Error("permit expired")); }, { signal: abort.signal });
       assert.equal(result.held, true, "still a hold");
       assert.deepEqual(result.hold, {}, "an interrupted probe says nothing about the evidence");
     });

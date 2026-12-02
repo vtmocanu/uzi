@@ -151,19 +151,23 @@ func TestAfterResponseDispatchesThroughTheEnqueuingService(t *testing.T) {
 }
 
 func TestAfterResponseConcurrentAppendAndFlushDispatchEachJobOnce(t *testing.T) {
-	var ran atomic.Int32
 	s := &Service{background: func(fn func()) { fn() }}
 	ctx, flush := WithAfterResponse(context.Background())
 
 	const n = 64
+	var ran [n + 2]atomic.Int32
+	appendJob := func(id int) {
+		s.afterResponse(ctx, func() { ran[id].Add(1) })
+	}
+	appendJob(0)
 	var wg sync.WaitGroup
 	start := make(chan struct{})
-	for range n {
+	for i := 1; i <= n; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			<-start
-			s.afterResponse(ctx, func() { ran.Add(1) })
+			appendJob(i)
 		}()
 	}
 	wg.Add(1)
@@ -175,8 +179,11 @@ func TestAfterResponseConcurrentAppendAndFlushDispatchEachJobOnce(t *testing.T) 
 	}()
 	close(start)
 	wg.Wait()
+	appendJob(n + 1)
 	flush()
-	if ran.Load() != n {
-		t.Fatalf("%d job(s) ran, want exactly %d (each once, whether queued or appended after the close)", ran.Load(), n)
+	for id := range ran {
+		if count := ran[id].Load(); count != 1 {
+			t.Errorf("job %d ran %d time(s), want exactly once", id, count)
+		}
 	}
 }

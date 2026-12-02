@@ -97,7 +97,7 @@ const TOKEN_PREFIXES: string[] = [
   "uzs" + "_",
   "uzr" + "_",
 ];
-const AWS_KEY_ID_RE = new RegExp("AK" + "IA[A-Z0-9]{16}");
+const AWS_KEY_ID_RE = new RegExp("(?:AK|AS)" + "IA[A-Z0-9]{16}");
 
 /**
  * Prefixes short or common enough to occur in an ordinary name (`sk-`, `npm_`): only a match at a

@@ -547,20 +547,22 @@ describe("provenance rows: each check fails alone", () => {
     assert.equal(validateFinding(runEnv({ variable: "DB_PASSWORD" }), ctx())!.variable, "DB_PASSWORD");
   });
 
-  it("(d) secret-shaped only: a declared, grammar-valid, unredacted name shaped like a provider key id is omitted", () => {
-    const name = "AK" + "IA" + "ABCDEFGH12345678";
-    const c = ctx({ declaredVariables: new Set(["DB_PASSWORD", name]) });
-    assert.equal(isValidVariableName(name), true);
-    assert.equal(c.declaredVariables.has(name), true);
-    assert.equal(c.redact(name), name);
-    assert.equal(pathLooksSecretShaped(name), true);
-    const d = detail(c, runEnv({ variable: name }));
-    assert.equal(d.feed, OMITTED_FEED);
-    assert.deepEqual(d.wire, wireOf());
-    assert.equal(d.key, "secret:remediation:finding_on_source:exact_value:uzi-run-env:0123456789ab");
-    assert.equal("variable" in d.log[0]!, false);
-    assert.ok(!JSON.stringify(d).includes(name));
-  });
+  for (const prefix of ["AK", "AS"]) {
+    it(`(d) secret-shaped only: a declared, grammar-valid, unredacted ${prefix} key id is omitted`, () => {
+      const name = prefix + "IA" + "ABCDEFGH12345678";
+      const c = ctx({ declaredVariables: new Set(["DB_PASSWORD", name]) });
+      assert.equal(isValidVariableName(name), true);
+      assert.equal(c.declaredVariables.has(name), true);
+      assert.equal(c.redact(name), name);
+      assert.equal(pathLooksSecretShaped(name), true);
+      const d = detail(c, runEnv({ variable: name }));
+      assert.equal(d.feed, OMITTED_FEED);
+      assert.deepEqual(d.wire, wireOf());
+      assert.equal(d.key, "secret:remediation:finding_on_source:exact_value:uzi-run-env:0123456789ab");
+      assert.equal("variable" in d.log[0]!, false);
+      assert.ok(!JSON.stringify(d).includes(name));
+    });
+  }
 
   it("a variable on a finding that is not a run-env finding is never shown", () => {
     const d = detail(ctx(), providerKey({ variable: "DB_PASSWORD" }));

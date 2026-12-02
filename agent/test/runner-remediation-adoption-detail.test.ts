@@ -11,7 +11,7 @@ import { RunRunner } from "../src/runner.js";
 import { formatAttemptId } from "../src/attempt-path.js";
 import { noProofReseed, nullLogger, recordingLogger, testGitCacheOptions } from "./helpers.js";
 import { portableTeardownTestDeps } from "./teardown-fixtures.js";
-import { api, client, fakeGitlab, fx, git, gitlabClaim, homeDir, installHarness } from "./runner-harness.js";
+import { api, client, fakeGitlab, fx, git, gitlabClaim, homeDir, installHarness, setUpHarness, tearDownHarness } from "./runner-harness.js";
 
 // issue #4177 m2: a retained adoption refusal on an active (or unprovable) secret-remediation record parks with a
 // closed-set recovery_detail, only to an api that advertised it. Real Git and the real retained runner; the
@@ -485,29 +485,25 @@ for (const [mode, detail, reason, finding] of EVIDENCE_CASES) {
   });
 }
 
-/** The evidence runs' park bodies and report sequences, kept for the paired detail-only runs below (one drive per test). */
 const sequence = (d: Drive) => d.wire.map(b => [b.status, b.recovery_cause, b.recovery_detail, b.claim_generation]);
-const evidenceRuns = new Map<Mode, { parks: string[]; sequence: unknown[] }>();
 
 for (const mode of ["callback-finding-full", "active", "cold", "callback-unknown"] as const) {
-  test("control run with the evidence feature, kept for the detail-only comparison: " + mode, async t => {
+  test("without the evidence feature the park body is exactly the detail-only body, with the same report sequence: " + mode, async t => {
     const rich = await drive(t, mode, counter++, { evidence: true });
     assert.ok(rich.parks.length >= 1 && rich.parks.every(p => p.recovery_detail_reason !== undefined), JSON.stringify(rich.parks));
-    evidenceRuns.set(mode, { parks: rich.parks.map(p => JSON.stringify(stripEvidence(p))), sequence: sequence(rich) });
-  });
-
-  test("without the evidence feature the park body is exactly the detail-only body, with the same report sequence: " + mode, async t => {
+    // Give the detail-only drive its own recovery journal, as it would have in a separate test.
+    t.mock.restoreAll();
+    await tearDownHarness();
+    await setUpHarness(t);
     const plain = await drive(t, mode, counter++);
     assert.ok(plain.parks.length >= 1, JSON.stringify({ reported: plain.reported, logs: plain.logs }));
     for (const park of plain.parks) {
       for (const key of EVIDENCE_KEYS) assert.ok(!(key in park), key + " is never sent to an api that did not advertise it");
       assert.ok(park.recovery_detail !== undefined, "the detail itself is unchanged");
     }
-    const rich = evidenceRuns.get(mode);
-    assert.ok(rich, "the control run above ran first");
-    assert.deepEqual(plain.parks.map(p => JSON.stringify(p)), rich.parks,
+    assert.deepEqual(plain.parks.map(p => JSON.stringify(p)), rich.parks.map(p => JSON.stringify(stripEvidence(p))),
       "the evidence run's body is the plain body plus the two fields, byte for byte");
-    assert.deepEqual(sequence(plain), rich.sequence, "the same reports in the same order");
+    assert.deepEqual(sequence(plain), sequence(rich), "the same reports in the same order");
   });
 }
 
