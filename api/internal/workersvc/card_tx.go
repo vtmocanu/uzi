@@ -253,7 +253,8 @@ func cardTxError(err error) error {
 //     other worker;
 //  7. the authority checks, in lock order: SlackCardPrecondition (the anchor still names anchor's
 //     message), LockSlackActorForShare (anchor.PresserSlackID is the owner's confirmed, active,
-//     notify-on Slack link; no row is ErrRunNotFound), and an eval trial is ErrEvalInputNotAllowed;
+//     notify-on Slack link; no row is ErrRunNotFound), and an eval-controlled run (EvalControlsRun) is
+//     ErrEvalInputNotAllowed;
 //  8. fn;
 //  9. the beforeCommit test hook, then COMMIT through commitGateTx (every COMMIT error wraps
 //     ErrCommitUncertain). COMMIT is not sent on an operation context that is already done: that is
@@ -333,7 +334,7 @@ func (s *Service) runLockedCardTx(ctx context.Context, userID, runID uuid.UUID, 
 	if err != nil {
 		return cardTxError(err)
 	}
-	if run.Kind == runkind.EvalTrial {
+	if EvalControlsRun(run.Kind) {
 		return ErrEvalInputNotAllowed
 	}
 
@@ -349,4 +350,11 @@ func (s *Service) runLockedCardTx(ctx context.Context, userID, runID uuid.UUID, 
 		return gateTxNotStarted(err)
 	}
 	return commitGateTx(opCtx, tx, true)
+}
+
+// EvalControlsRun reports a run kind whose lifecycle its eval owns: an eval trial, and an eval
+// holdout, whose cancellation must go through the eval so its attempt is revoked. A Slack card
+// offers such a run no control, and the locked card transaction refuses a press on one.
+func EvalControlsRun(kind string) bool {
+	return kind == runkind.EvalTrial || kind == runkind.EvalHoldout
 }

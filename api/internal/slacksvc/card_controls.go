@@ -99,9 +99,10 @@ func cardControlsFor(row store.Run, capSecs int, runTimeout, wallCeiling time.Du
 	if apitypes.IsTerminalRunStatus(row.Status) {
 		return c
 	}
-	if row.Kind != runkind.EvalTrial {
-		c.CancelValue = encodeCardCancelValue(row.ID)
+	if workersvc.EvalControlsRun(row.Kind) {
+		return c
 	}
+	c.CancelValue = encodeCardCancelValue(row.ID)
 	if !runkind.WallTimed(row.Kind) || row.Interactive || workersvc.IsBaseAttestationHeld(row) || capSecs <= 0 {
 		return c
 	}

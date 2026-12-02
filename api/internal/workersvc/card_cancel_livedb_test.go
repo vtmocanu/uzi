@@ -708,7 +708,7 @@ func TestCardCancelRevocationWhileWaitingLiveDB(t *testing.T) {
 	}
 }
 
-// A press whose run reaches a terminal state, an eval trial or a journaled pending outcome is refused
+// A press whose run reaches a terminal state, an eval trial or holdout or a journaled pending outcome is refused
 // with a typed error and writes nothing; the pending outcome is never discarded.
 func TestCardCancelRunStateLiveDB(t *testing.T) {
 	t.Run("terminal run", func(t *testing.T) {
@@ -730,6 +730,19 @@ func TestCardCancelRunStateLiveDB(t *testing.T) {
 		f := newCardFix(t)
 		run := f.run(false)
 		f.exec(`UPDATE runs SET kind = 'eval_trial', issue_iid = NULL, report_only = true WHERE id = $1`, run)
+		before := f.snapshot(run)
+		_, err := f.press(run)
+		if !errors.Is(err, ErrEvalInputNotAllowed) || errors.Is(err, ErrGateTxNotStarted) {
+			t.Fatalf("err = %v, want ErrEvalInputNotAllowed", err)
+		}
+		f.requireUnchanged(run, before)
+	})
+	// An eval holdout's cancellation belongs to its eval (which revokes the attempt), so a queued
+	// holdout reached through a Slack card is refused like a trial, with nothing written.
+	t.Run("eval holdout", func(t *testing.T) {
+		f := newCardFix(t)
+		run := f.run(false)
+		f.exec(`UPDATE runs SET kind = 'eval_holdout', issue_iid = NULL, report_only = true WHERE id = $1`, run)
 		before := f.snapshot(run)
 		_, err := f.press(run)
 		if !errors.Is(err, ErrEvalInputNotAllowed) || errors.Is(err, ErrGateTxNotStarted) {

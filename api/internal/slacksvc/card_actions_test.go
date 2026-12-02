@@ -710,7 +710,8 @@ func TestCardCancelRefreshIsServedAtDecisionPriority(t *testing.T) {
 
 // ---- the render: the Cancel run button ----
 
-// The Cancel button is on every non-terminal card (every run status, every kind but eval_trial),
+// The Cancel button is on every non-terminal card (every run status, every kind but the two whose
+// eval owns their lifecycle, eval_trial and eval_holdout),
 // absent from every terminal one, and always the last block before the footer. These fixtures are
 // far from any deadline, so the row holds that one button.
 func TestCardCancelButtonVisibility(t *testing.T) {
@@ -741,7 +742,7 @@ func TestCardCancelButtonVisibility(t *testing.T) {
 		}
 	}
 	for _, kind := range runkind.All() {
-		want := kind != runkind.EvalTrial
+		want := kind != runkind.EvalTrial && kind != runkind.EvalHoldout
 		if got := len(actionButtons(render("running", kind))) == 1; got != want {
 			t.Errorf("kind %s: Cancel button shown = %v, want %v", kind, got, want)
 		}

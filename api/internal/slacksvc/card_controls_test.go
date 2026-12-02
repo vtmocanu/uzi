@@ -221,6 +221,7 @@ func TestCardControlsForRefusals(t *testing.T) {
 		{"a chat run", edit(func(rc *store.GetSlackRunContextRow) { rc.Kind = runkind.Chat }), true},
 		{"a job run", edit(func(rc *store.GetSlackRunContextRow) { rc.Kind = runkind.Job }), true},
 		{"an eval trial has no controls at all", edit(func(rc *store.GetSlackRunContextRow) { rc.Kind = runkind.EvalTrial }), false},
+		{"an eval holdout has no controls at all", edit(func(rc *store.GetSlackRunContextRow) { rc.Kind = runkind.EvalHoldout }), false},
 		{"a completed run", edit(func(rc *store.GetSlackRunContextRow) { rc.Status = "completed" }), false},
 		{"a failed run", edit(func(rc *store.GetSlackRunContextRow) { rc.Status = "failed" }), false},
 		{"a cancelled run", edit(func(rc *store.GetSlackRunContextRow) { rc.Status = "cancelled" }), false},

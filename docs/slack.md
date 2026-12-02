@@ -167,7 +167,7 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   The milestones appear as a native Slack plan block; a workspace that
   rejects that block gets a plain list instead. Times are Slack date tokens,
   so each viewer sees them in their own timezone. Until the run ends, the
-  card (except an eval trial's) carries an owner-only **Cancel run** button,
+  card (except an eval trial's or holdout's) carries an owner-only **Cancel run** button,
   plus an **Extend** button
   while the run is close to its time limit or parked at it, each only while
   the card's run row agrees with the run (see **Card controls** below); the
@@ -179,7 +179,7 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   danger-styled **Cancel run** button and, while the run can be extended and
   is close to its time limit or parked at it, a primary **Extend** button in
   front of it (`[Extend] [Cancel run]`). A final card has no buttons, and the
-  card of an eval trial never has either: cancel an eval trial through its
+  card of an eval trial or holdout never has either: cancel one through its
   eval. A card draws its buttons only while its run row agrees with the run
   state the card shows; if the run changed between the two reads that build
   the card, it has none until its next refresh, about 20 seconds later.
