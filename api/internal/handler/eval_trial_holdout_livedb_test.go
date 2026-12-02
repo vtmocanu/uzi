@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +26,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/forgesvc"
 	"github.com/vtmocanu/uzi/api/internal/jointoken"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
+	"github.com/vtmocanu/uzi/api/internal/notifysvc"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/settings/settingstest"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -56,7 +59,7 @@ type holdoutTrialGitArtifact struct {
 	tree, neutral string
 }
 
-func holdoutTrialGitFixtures(t *testing.T) (string, string, string, [2]holdoutTrialGitArtifact) {
+func holdoutTrialGitFixtures(t *testing.T, emptyFirstPatch bool) (string, string, string, [2]holdoutTrialGitArtifact) {
 	t.Helper()
 	dir := t.TempDir()
 	env := append(isolatedGitEnv(t), "TMPDIR="+os.Getenv("TMPDIR"))
@@ -96,15 +99,16 @@ func holdoutTrialGitFixtures(t *testing.T) (string, string, string, [2]holdoutTr
 		t.Fatal(err)
 	}
 	var artifacts [2]holdoutTrialGitArtifact
-	for i, candidateTree := range []string{
-		tree("candidate fixes the issue", false),
-		tree("base implementation", true),
-	} {
+	candidateTrees := [2]string{tree("candidate fixes the issue", false), tree("base implementation", true)}
+	if emptyFirstPatch {
+		candidateTrees[0] = baseTree
+	}
+	for i, candidateTree := range candidateTrees {
 		commit := fmt.Sprintf("tree %s\nparent %s\nauthor Uzi Eval <eval@uzi.invalid> 0 +0000\ncommitter Uzi Eval <eval@uzi.invalid> 0 +0000\n\nEval artifact\n", candidateTree, base)
 		neutral := strings.TrimSpace(string(git(commit, "hash-object", "-w", "-t", "commit", "--stdin")))
 		patch := git("", "diff", "--binary", "--full-index", "--no-renames", baseTree, candidateTree)
 		pack := git(neutral+"\n^"+base+"\n", "pack-objects", "--stdout", "--revs", "--window=0")
-		if len(patch) == 0 {
+		if (len(patch) == 0) != (emptyFirstPatch && i == 0) {
 			t.Fatal("candidate fixture has an empty patch")
 		}
 		artifacts[i] = holdoutTrialGitArtifact{patch: patch, pack: pack, tree: candidateTree, neutral: neutral}
@@ -113,8 +117,53 @@ func holdoutTrialGitFixtures(t *testing.T) (string, string, string, [2]holdoutTr
 }
 
 func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
+	testEvalHoldoutTrialReportLiveDB(t, false)
+}
+
+func TestEvalHoldoutEmptyArtifactLiveDB(t *testing.T) {
+	t.Setenv("UZI_HOLDOUT_E2E_CLI", "")
+	t.Setenv("UZI_HOLDOUT_E2E_ACQUISITION", "")
+	testEvalHoldoutTrialReportLiveDB(t, true)
+}
+
+type holdoutLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *holdoutLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func captureHoldoutLogs(t *testing.T) {
+	t.Helper()
+	var captured holdoutLogBuffer
+	prev := slog.Default()
+	logger := slog.New(slog.NewTextHandler(&captured, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	slog.SetDefault(logger)
+	const marker = "holdout fixture log capture"
+	logger.Info(marker)
+	t.Cleanup(func() {
+		slog.SetDefault(prev)
+		captured.mu.Lock()
+		defer captured.mu.Unlock()
+		if !bytes.Contains(captured.buf.Bytes(), []byte(marker)) {
+			t.Fatal("API log capture missed its positive control")
+		}
+		assertNoHoldoutModelInput(t, "API logs", captured.buf.Bytes())
+		if bytes.Contains(captured.buf.Bytes(), []byte("synthetic-holdout-forge")) {
+			t.Fatal("API logs exposed the synthetic forge credential")
+		}
+	})
+}
+
+func testEvalHoldoutTrialReportLiveDB(t *testing.T, emptyFirstPatch bool) {
+	t.Helper()
+	captureHoldoutLogs(t)
 	fixture, _, pool := cliLiveDB(t)
-	base, baseTree, basePack, artifacts := holdoutTrialGitFixtures(t)
+	base, baseTree, basePack, artifacts := holdoutTrialGitFixtures(t, emptyFirstPatch)
 
 	fixture.cfg.WorkerHostingEnabled = true
 	fixture.cfg.ControllerTokenSHA256 = jointoken.Hash(testControllerToken)
@@ -130,6 +179,7 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 	wsvc.SetVault(fixture.vault)
 	wsvc.SetTxBeginner(pool)
 	h := New(pool, fixture.q, fixture.cfg, fixture.box, forges, wsvc, nil, fixture.hub, fixture.settings)
+	h.SetNotifier(notifysvc.New(fixture.q, nil, 0, nil))
 	lim := mw.NewLimiter(100, time.Minute, nil)
 	router := h.Routes(lim, lim, lim, lim, lim, lim, lim, lim, lim, lim, lim)
 
@@ -297,12 +347,35 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 		row, err = fixture.q.GetEvalTrialByRun(ctx, pgconv.UUID(runID))
 		if err != nil || row.Status != "completed" || row.ArtifactReceiptID != pgconv.UUID(receipt.ID) ||
 			row.TreeSha.String != artifacts[i].tree || !bytes.Equal(row.Patch, artifacts[i].patch) {
-			t.Fatalf("artifact upload did not freeze the nonempty trial: %v", err)
+			t.Fatalf("artifact upload did not freeze the trial: %v", err)
 		}
 		frozen[i] = evalsvc.TrialHoldoutProof{ArtifactReceiptID: receipt.ID, ArtifactDigest: row.ArtifactDigest.String, TreeSHA: artifacts[i].tree}
 		advance()
+		if emptyFirstPatch {
+			var attempt uuid.UUID
+			if err := pool.QueryRow(ctx, `SELECT id FROM eval_holdout_attempts WHERE trial_id=$1 AND state='pending'`,
+				trial.ID).Scan(&attempt); err != nil {
+				t.Fatal(err)
+			}
+			placed := custody.place(t, attempt, true)
+			claim := decodeHoldoutReply[evalsvc.HoldoutClaim](t, placed.worker(t, http.MethodPost, "/claim", 0, "", http.StatusOK))
+			artifact := placed.worker(t, http.MethodGet, "/artifact", claim.ClaimGeneration, "", http.StatusOK)
+			assertHoldoutArtifactFrame(t, artifact, []byte{})
+			placed.cleanup(t)
+			return
+		}
 	}
 
+	beforeModel := decodeHoldoutReply[evalsvc.Report](t, callOwner(http.MethodGet, evalPath+"/report", "", http.StatusOK))
+	if beforeModel.Status != "grading" || len(beforeModel.Trials) != len(running.Trials) {
+		t.Fatal("expected all completed trials to be awaiting model review")
+	}
+	for _, trial := range beforeModel.Trials {
+		if trial.Status != "completed" || trial.ModelVerdict == nil || *trial.ModelVerdict != "pending" ||
+			trial.JoinedVerdict == nil || *trial.JoinedVerdict != "ungraded" {
+			t.Fatal("outstanding model review did not appear as pending with an ungraded join")
+		}
+	}
 	h.evalSvc.SetGradeAdmission(true)
 	// A fake reviewer sends the real protocols for both single grades and the
 	// two order-balanced comparisons included in the owner's confirmed draft.
@@ -373,6 +446,21 @@ func TestEvalHoldoutTrialReportLiveDB(t *testing.T) {
 		t.Fatalf("parent did not finish after both outcomes: status=%q finished_at=%v err=%v", eval.Status, eval.FinishedAt, err)
 	}
 	report := callOwner(http.MethodGet, evalPath+"/report", "", http.StatusOK)
+	for _, response := range []*httptest.ResponseRecorder{report, callOwner(http.MethodGet, evalPath, "", http.StatusOK)} {
+		view := decodeHoldoutReply[evalsvc.View](t, response)
+		if view.Status != "completed" || view.FinishedAt == nil || !view.FinishedAt.Equal(eval.FinishedAt.Time) {
+			t.Fatal("owner API omitted the recorded completion timestamp")
+		}
+	}
+	// These eval and holdout terminal paths emit no ordinary notifications.
+	// Keep the notifier wired so a future emit cannot evade the assertion.
+	var notifications int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM notifications WHERE user_id=$1", owner).Scan(&notifications); err != nil {
+		t.Fatal(err)
+	}
+	if notifications != 0 {
+		t.Fatalf("holdout eval unexpectedly emitted %d notifications", notifications)
+	}
 	foreign := cliMintToken(t, pool, cliSeedUser(t, pool, false), "user")
 	if denied := bearerReq(router, http.MethodGet, evalPath+"/report", foreign); denied.Code != http.StatusNotFound {
 		t.Fatalf("foreign owner report status %d, want 404", denied.Code)

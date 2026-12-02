@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -41,14 +42,17 @@ func TestTrialHoldoutPodUsesTrialProtocol(t *testing.T) {
 }
 
 type holdoutReconcileAPI struct {
-	t            *testing.T
-	p            apiclient.HoldoutProvision
-	item         apiclient.HoldoutWork
-	workErr      error
-	deny         apiclient.HoldoutProvisionResource
-	bindDenied   bool
-	reservations int
-	lastEvidence apiclient.HoldoutProfileEvidence
+	t                *testing.T
+	p                apiclient.HoldoutProvision
+	item             apiclient.HoldoutWork
+	workErr          error
+	deny             apiclient.HoldoutProvisionResource
+	bindDenied       bool
+	reservations     int
+	lastEvidence     apiclient.HoldoutProfileEvidence
+	cleanupAttempts  int
+	dropCleanupReply bool
+	cleanupCommits   bool
 }
 
 func (a *holdoutReconcileAPI) HoldoutWork(_ context.Context, after string) ([]apiclient.HoldoutWork, error) {
@@ -153,15 +157,24 @@ func (a *holdoutReconcileAPI) RecordHoldoutProcessStopped(_ context.Context, att
 }
 
 func (a *holdoutReconcileAPI) AcknowledgeHoldoutCleanup(_ context.Context, attempt string, revision int64, e apiclient.HoldoutCleanupEvidence) (apiclient.HoldoutProvision, error) {
-	a.update(attempt, revision)
+	a.cleanupAttempts++
 	want := apiclient.HoldoutCleanupEvidence{
 		PodUID: a.p.PodUID, NodeName: a.p.NodeName, SecretUID: a.p.SecretUID,
 		PodTerminated: a.p.PodUID != "", VolumesRemoved: a.p.PodUID != "", JoinRemoved: a.p.SecretUID != "",
 	}
-	if !a.p.Stopping || e != want || (e.PodTerminated && !a.p.ProcessStopped) {
-		a.t.Fatalf("unexpected cleanup acknowledgement %+v", e)
+	if a.p.AttemptID != attempt || a.p.Revision != revision || !a.p.Stopping || a.p.Stopped ||
+		a.p.Secret == apiclient.HoldoutCreateOutstanding || a.p.Pod == apiclient.HoldoutCreateOutstanding ||
+		e != want || (e.PodTerminated && !a.p.ProcessStopped) {
+		a.t.Fatalf("unexpected cleanup acknowledgement %s/%d: %+v", attempt, revision, e)
 	}
-	a.p.Stopped = true
+	drop := a.dropCleanupReply && a.cleanupAttempts == 1
+	if !drop || a.cleanupCommits {
+		a.update(attempt, revision)
+		a.p.Stopped = true
+	}
+	if drop {
+		return apiclient.HoldoutProvision{}, io.ErrUnexpectedEOF
+	}
 	return a.p, nil
 }
 
@@ -172,9 +185,17 @@ type holdoutReconcileFixture struct {
 	secretPosts   atomic.Int32
 	podPosts      atomic.Int32
 	pendingSecret atomic.Pointer[corev1.Secret]
+	pendingPod    atomic.Pointer[corev1.Pod]
 }
 
-func newHoldoutReconcileFixture(t *testing.T, secretStatus int) *holdoutReconcileFixture {
+type holdoutReconcileOptions struct {
+	trial        bool
+	secretStatus int
+	dropPost     apiclient.HoldoutProvisionResource
+	commitPost   bool
+}
+
+func newHoldoutReconcileFixture(t *testing.T, opts holdoutReconcileOptions) *holdoutReconcileFixture {
 	t.Helper()
 	spec, cfg := holdoutRenderInput()
 	cfg.APICAPEM = []byte("api-ca")
@@ -182,7 +203,7 @@ func newHoldoutReconcileFixture(t *testing.T, secretStatus int) *holdoutReconcil
 		t: t, item: apiclient.HoldoutWork{AttemptID: spec.AttemptID},
 		p: apiclient.HoldoutProvision{
 			RunID: "3f969c76-bc69-474a-8a44-994b416b8005", WorkerID: spec.WorkerID, ImageDigest: "sha256:" + strings.Repeat("d", 64),
-			Secret: apiclient.HoldoutCreateUnissued, Pod: apiclient.HoldoutCreateUnissued,
+			Secret: apiclient.HoldoutCreateUnissued, Pod: apiclient.HoldoutCreateUnissued, Trial: opts.trial,
 		},
 	}
 	f := &holdoutReconcileFixture{api: a, kube: fake.NewSimpleClientset()}
@@ -193,57 +214,76 @@ func newHoldoutReconcileFixture(t *testing.T, secretStatus int) *holdoutReconcil
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		var obj runtime.Object
+		var drop bool
 		switch r.URL.Path {
 		case "/api/v1/namespaces/" + cfg.DockerNamespace + "/secrets":
 			f.secretPosts.Add(1)
-			obj := &corev1.Secret{}
-			if err := json.NewDecoder(r.Body).Decode(obj); err != nil {
+			secret := &corev1.Secret{}
+			if err := json.NewDecoder(r.Body).Decode(secret); err != nil {
 				t.Error(err)
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			obj.UID = "join-uid"
-			if string(obj.Data[tokenKey]) != "join-fixture" || string(obj.Data[caCertKey]) != "api-ca" {
+			secret.UID = "join-uid"
+			if string(secret.Data[tokenKey]) != "join-fixture" || string(secret.Data[caCertKey]) != "api-ca" {
 				t.Error("join material and API CA must be in the Secret")
 			}
-			if secretStatus != http.StatusCreated {
-				f.pendingSecret.Store(obj)
+			if opts.secretStatus != 0 {
+				f.pendingSecret.Store(secret)
 				w.Header().Set("Location", r.URL.Path)
 				w.Header().Set("Retry-After", "1")
-				w.WriteHeader(secretStatus)
+				w.WriteHeader(opts.secretStatus)
 				return
 			}
-			_, err := f.kube.CoreV1().Secrets(obj.Namespace).Create(r.Context(), obj, metav1.CreateOptions{})
-			if err != nil {
-				t.Error(err)
+			obj, drop = secret, opts.dropPost == apiclient.HoldoutProvisionSecret
+			if drop && !opts.commitPost {
+				f.pendingSecret.Store(secret)
 			}
-			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(obj)
 		case "/api/v1/namespaces/" + cfg.DockerNamespace + "/pods":
 			f.podPosts.Add(1)
-			obj := &corev1.Pod{}
-			if err := json.NewDecoder(r.Body).Decode(obj); err != nil {
+			pod := &corev1.Pod{}
+			if err := json.NewDecoder(r.Body).Decode(pod); err != nil {
 				t.Error(err)
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
+			if len(pod.Spec.Containers) == 0 {
+				t.Error("holdout Pod omitted the worker")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if args := pod.Spec.Containers[0].Args; opts.trial && (len(args) != 5 || args[4] != "eval_holdout_v2") {
+				t.Errorf("trial worker arguments = %v, want the V2 profile", args)
+			}
 			// Match the API server's defaulting on downward-API field refs.
-			for _, entry := range obj.Spec.Containers[0].Env {
+			for _, entry := range pod.Spec.Containers[0].Env {
 				if entry.Name == "UZI_POD_UID" {
 					entry.ValueFrom.FieldRef.APIVersion = "v1"
 				}
 			}
-			obj.UID, obj.ResourceVersion = "pod-uid", "10"
-			_, err := f.kube.CoreV1().Pods(obj.Namespace).Create(r.Context(), obj, metav1.CreateOptions{})
-			if err != nil {
-				t.Error(err)
+			pod.UID, pod.ResourceVersion = "pod-uid", "10"
+			obj, drop = pod, opts.dropPost == apiclient.HoldoutProvisionPod
+			if drop && !opts.commitPost {
+				f.pendingPod.Store(pod)
 			}
-			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(obj)
 		default:
 			t.Errorf("unexpected Kubernetes POST %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
+			return
 		}
+		if !drop || opts.commitPost {
+			if err := f.kube.Tracker().Add(obj); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+		}
+		if drop {
+			panic(http.ErrAbortHandler) // Close the connection before sending any reply.
+		}
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(obj)
 	}))
 	t.Cleanup(server.Close)
 	creator, err := NewHoldoutPodCreator(&rest.Config{Host: server.URL})
@@ -255,6 +295,16 @@ func newHoldoutReconcileFixture(t *testing.T, secretStatus int) *holdoutReconcil
 		t.Fatal(err)
 	}
 	return f
+}
+
+func (f *holdoutReconcileFixture) restart(t *testing.T) {
+	t.Helper()
+	old := f.r
+	r, err := NewHoldoutReconciler(f.api, f.kube, old.lifecycle.Creator, old.lifecycle.Config, old.workerImage, old.evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.r = r
 }
 
 func (f *holdoutReconcileFixture) pass(t *testing.T) {
@@ -284,7 +334,7 @@ func (f *holdoutReconcileFixture) evidence(t *testing.T, runtime HoldoutRuntimeE
 }
 
 func TestHoldoutReconcilerPrepareBindTearDown(t *testing.T) {
-	f := newHoldoutReconcileFixture(t, http.StatusCreated)
+	f := newHoldoutReconcileFixture(t, holdoutReconcileOptions{})
 	f.pass(t)
 	f.pass(t)
 	p := f.api.p
@@ -355,7 +405,7 @@ func TestHoldoutReconcilerPrepareBindTearDown(t *testing.T) {
 	}
 }
 
-func TestHoldoutReconcilerDaemonLossRevokes(t *testing.T) {
+func TestTrialHoldoutReconcilerDaemonLossRevokes(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		read   int
@@ -373,31 +423,11 @@ func TestHoldoutReconcilerDaemonLossRevokes(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newHoldoutReconcileFixture(t, http.StatusCreated)
-			f.pass(t) // create Secret
-			f.pass(t) // create Pod
-			p := f.api.p
-			pods := f.kube.CoreV1().Pods(p.Namespace)
-			name := holdoutNamePrefix + p.AttemptID
-			pod, err := pods.Get(t.Context(), name, metav1.GetOptions{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			pod.Spec.NodeName, pod.Status.Phase = "node-a", corev1.PodRunning
-			pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{
-				Name:  pod.Spec.InitContainers[0].Name,
-				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}},
-			}}
-			if _, err := pods.Update(t.Context(), pod, metav1.UpdateOptions{}); err != nil {
-				t.Fatal(err)
-			}
-			f.pass(t) // persist assignment
-			e := HoldoutRuntimeEvidence{
-				Identity:   HoldoutPodIdentity{Namespace: p.Namespace, Name: name, UID: pod.UID, NodeName: "node-a"},
-				ObservedAt: time.Now(), ImageDigest: p.ImageDigest, LocalImageID: p.ImageDigest,
-				Rootless: true, Preloaded: true, OuterCgroupEnforced: true, CgroupControlsHidden: true,
-				CPUMillis: 1000, MemoryBytes: 1024, PIDs: 128, ScratchBytes: 1024, StageBytes: 1024,
-			}
+			f := newHoldoutReconcileFixture(t, holdoutReconcileOptions{trial: true})
+			pod, e := f.runningPod(t)
+			pods := f.kube.CoreV1().Pods(pod.Namespace)
+			secrets := f.kube.CoreV1().Secrets(pod.Namespace)
+			joinName := pod.Name + "-join"
 			f.evidence(t, e, false, false)
 			f.pass(t) // bind with the seed termination present
 			if !f.api.p.Bound {
@@ -405,7 +435,11 @@ func TestHoldoutReconcilerDaemonLossRevokes(t *testing.T) {
 			}
 
 			reads := 0
+			injectLoss := true
 			f.kube.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+				if !injectLoss {
+					return false, nil, nil
+				}
 				reads++
 				if tc.read == 0 || reads < tc.read {
 					return false, nil, nil
@@ -419,6 +453,7 @@ func TestHoldoutReconcilerDaemonLossRevokes(t *testing.T) {
 			if tc.read == 0 {
 				f.evidence(t, e, true, false)
 			}
+			f.kube.ClearActions()
 			f.api.lastEvidence = apiclient.HoldoutProfileEvidence{}
 			f.pass(t)
 			if !f.api.p.Stopping || f.api.p.ProcessStopped || f.api.p.Stopped || !f.api.lastEvidence.ObservedAt.IsZero() {
@@ -427,6 +462,94 @@ func TestHoldoutReconcilerDaemonLossRevokes(t *testing.T) {
 			if tc.read != 0 && reads != tc.read {
 				t.Fatalf("daemon loss took %d Pod reads, want %d", reads, tc.read)
 			}
+			for _, action := range f.kube.Actions() {
+				if action.Matches("delete", "pods") || action.Matches("delete", "secrets") {
+					t.Fatalf("daemon loss pass deleted %s before stop reconciliation", action.GetResource().Resource)
+				}
+			}
+
+			// A running replacement daemon can appear under the same Pod UID.
+			injectLoss = false
+			pod.ResourceVersion = "11"
+			pod.Status.InitContainerStatuses = append(pod.Status.InitContainerStatuses, corev1.ContainerStatus{
+				Name: dindContainerName, RestartCount: 1,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			})
+			if _, err := pods.Update(t.Context(), pod, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			deletes := 0
+			f.kube.PrependReactor("delete", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+				deletePod := action.(ktesting.DeleteAction)
+				pre := deletePod.GetDeleteOptions().Preconditions
+				deletes++
+				wantRV := "11"
+				if deletes == 2 {
+					wantRV = "12"
+				}
+				if !f.api.p.Stopping || f.api.p.ProcessStopped != (deletes == 2) ||
+					deletePod.GetNamespace() != pod.Namespace || deletePod.GetName() != pod.Name ||
+					pre == nil || pre.UID == nil || *pre.UID != pod.UID ||
+					pre.ResourceVersion == nil || *pre.ResourceVersion != wantRV {
+					t.Fatalf("Pod delete %d is out of order or has wrong scope: %s/%s %+v, provision %+v",
+						deletes, deletePod.GetNamespace(), deletePod.GetName(), pre, f.api.p)
+				}
+				if deletes == 1 {
+					terminating := pod.DeepCopy()
+					now := metav1.Now()
+					terminating.DeletionTimestamp, terminating.ResourceVersion = &now, "12"
+					return true, nil, f.kube.Tracker().Update(action.GetResource(), terminating, pod.Namespace)
+				}
+				return false, nil, nil
+			})
+			f.restart(t)
+			f.pass(t) // Request stop while the same-UID Pod is still running.
+			if deletes != 1 || f.api.p.ProcessStopped || f.api.cleanupAttempts != 0 || !f.api.lastEvidence.ObservedAt.IsZero() {
+				t.Fatal("restarted daemon must receive a stop request before process proof, without refreshing custody")
+			}
+			e.ObservedAt = time.Now()
+			f.evidence(t, e, false, true)
+			f.pass(t)
+			if deletes != 1 || f.api.p.ProcessStopped || f.api.cleanupAttempts != 0 {
+				t.Fatal("a terminating Pod and volume evidence alone cannot prove process stop")
+			}
+			f.evidence(t, e, true, false)
+			f.pass(t) // Persist process proof while the terminating Pod is still present.
+			if deletes != 1 || !f.api.p.ProcessStopped || f.api.cleanupAttempts != 0 {
+				t.Fatal("process proof must be persisted before removing the terminating Pod")
+			}
+			f.pass(t) // Remove the stopped Pod object.
+			f.pass(t) // Wait for volume evidence.
+			join, err := secrets.Get(t.Context(), joinName, metav1.GetOptions{})
+			if err != nil || string(join.UID) != "join-uid" || deletes != 2 || f.api.cleanupAttempts != 0 {
+				t.Fatalf("join custody must survive Pod removal until volume proof: %+v, %v", f.api.p, err)
+			}
+
+			f.evidence(t, e, true, true)
+			f.pass(t) // Remove the join Secret.
+			var joinDeletes int
+			for _, action := range f.kube.Actions() {
+				if action.Matches("delete", "secrets") {
+					deleted := action.(ktesting.DeleteAction)
+					pre := deleted.GetDeleteOptions().Preconditions
+					if deleted.GetNamespace() != pod.Namespace || deleted.GetName() != joinName ||
+						pre == nil || pre.UID == nil || *pre.UID != join.UID {
+						t.Fatalf("join delete has wrong scope: %s/%s %+v", deleted.GetNamespace(), deleted.GetName(), pre)
+					}
+					joinDeletes++
+				}
+			}
+			if joinDeletes != 1 {
+				t.Fatalf("expected one UID-scoped join delete, got %d", joinDeletes)
+			}
+			if _, err := secrets.Get(t.Context(), joinName, metav1.GetOptions{}); !apierrors.IsNotFound(err) || f.api.cleanupAttempts != 0 {
+				t.Fatalf("cleanup acknowledgement must wait for observed Secret absence: %v", err)
+			}
+			f.pass(t)
+			if !f.api.p.Stopped || f.api.cleanupAttempts != 1 || !f.api.lastEvidence.ObservedAt.IsZero() ||
+				f.secretPosts.Load() != 1 || f.podPosts.Load() != 1 {
+				t.Fatalf("expected complete cleanup of the original UID without rebinding or reprovisioning: %+v", f.api.p)
+			}
 		})
 	}
 }
@@ -434,7 +557,7 @@ func TestHoldoutReconcilerDaemonLossRevokes(t *testing.T) {
 func TestHoldoutReconcilerLostSecretAcknowledgement(t *testing.T) {
 	for _, status := range []int{http.StatusTooManyRequests, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
-			f := newHoldoutReconcileFixture(t, status)
+			f := newHoldoutReconcileFixture(t, holdoutReconcileOptions{secretStatus: status})
 			next, err := f.r.Reconcile(t.Context(), "")
 			if err == nil || next != f.api.item.AttemptID || f.api.p.Secret != apiclient.HoldoutCreateOutstanding {
 				t.Fatalf("ambiguous create should remain outstanding and advance cursor: %s, %v", next, err)
@@ -464,14 +587,14 @@ func TestHoldoutReconcilerLostSecretAcknowledgement(t *testing.T) {
 
 func TestHoldoutReconcilerRequestsNoCreateWhenDenied(t *testing.T) {
 	t.Run("legacy protocol", func(t *testing.T) {
-		f := newHoldoutReconcileFixture(t, http.StatusCreated)
+		f := newHoldoutReconcileFixture(t, holdoutReconcileOptions{})
 		f.api.workErr = apiclient.ErrHoldoutProtocolUnavailable
 		if _, err := f.r.Reconcile(t.Context(), ""); !errors.Is(err, apiclient.ErrHoldoutProtocolUnavailable) || f.api.reservations != 0 {
 			t.Fatalf("legacy API must leave holdouts unavailable: %v", err)
 		}
 	})
 	t.Run("stop before reservation", func(t *testing.T) {
-		f := newHoldoutReconcileFixture(t, http.StatusCreated)
+		f := newHoldoutReconcileFixture(t, holdoutReconcileOptions{})
 		f.api.item.Stop = true
 		f.pass(t)
 		if !f.api.p.Stopped || f.api.reservations != 0 || f.secretPosts.Load() != 0 || f.podPosts.Load() != 0 {
@@ -479,7 +602,7 @@ func TestHoldoutReconcilerRequestsNoCreateWhenDenied(t *testing.T) {
 		}
 	})
 	t.Run("admission denied", func(t *testing.T) {
-		f := newHoldoutReconcileFixture(t, http.StatusCreated)
+		f := newHoldoutReconcileFixture(t, holdoutReconcileOptions{})
 		f.api.deny = apiclient.HoldoutProvisionSecret
 		if _, err := f.r.Reconcile(t.Context(), ""); !errors.Is(err, apiclient.ErrHoldoutProvisionConflict) || f.secretPosts.Load() != 0 {
 			t.Fatalf("denied Secret grant must prevent dispatch: %v", err)

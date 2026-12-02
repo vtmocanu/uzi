@@ -99,7 +99,7 @@ Both `uzi eval report <eval-id>` and `uzi eval report <eval-id> --json` include 
 
 - The trial passes when the lead reviewer passes it, the cross reviewer passes it if configured, and the holdout passes.
 - With conclusive model and holdout results, a failure in either yields a joined fail.
-- While required evidence is pending, the report shows the pending state. A pending or ungradable holdout leaves the completed trial outside the pass denominator. Once the holdout has a pass or fail verdict, an empty patch counts as a failure. A nonempty patch with an unknown or missing model verdict remains ungraded. A historical draft with a holdout and no reviewer has an unknown model result.
+- Configured model reviews still outstanding on an active eval are shown as pending. The joined result remains ungraded when a nonempty patch is waiting for model evidence. A pending or ungradable holdout leaves the completed trial outside the pass denominator. Once the holdout has a pass or fail verdict, an empty patch counts as a failure. A nonempty patch with an unknown or missing model verdict remains ungraded. A historical draft with a holdout and no reviewer has an unknown model result.
 
 Implementation failures keep their original trial outcomes, and infrastructure failures remain separate. Evals without a holdout use the existing pass rule. An eval with a pinned holdout waits for holdout and grading outcomes to settle before normal completion. Pairwise judgments and cross-eval comparisons use model evidence. Draft publication and live-target CI checks are independent of the holdout verdict.
 

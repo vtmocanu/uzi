@@ -13,7 +13,7 @@ import (
 func TestLauncherPythonBuild(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	if err != nil {
-		t.Skip("python3 is required for the real adapter test")
+		t.Fatalf("python3 is required for the real adapter test: %v", err)
 	}
 	if !filepath.IsAbs(python) {
 		t.Fatalf("expected an absolute python3 path, got %q", python)

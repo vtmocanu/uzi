@@ -58,6 +58,7 @@ func newTrialHoldoutRaceFixture(t *testing.T) trialHoldoutRaceFixture {
 			(SELECT id FROM evals WHERE owner_user_id=$1)`, f.owner)
 		execHoldoutPlacement(t, ctx, f.pool, `DELETE FROM users WHERE id=$1`, f.owner)
 		execHoldoutPlacement(t, ctx, f.pool, `DELETE FROM eval_holdout_images WHERE digest=$1`, image)
+		execHoldoutPlacement(t, ctx, f.pool, `DELETE FROM eval_holdout_policy_generations WHERE policy_key=$1`, image)
 	})
 	requireHoldoutRaceError(t, "allow holdout image", SetHoldoutImage(ctx, f.pool, f.owner, image, true), nil)
 	draft, err := svc.Create(ctx, f.owner, CreateRequest{
@@ -85,20 +86,33 @@ func (f trialHoldoutRaceFixture) attach(t *testing.T) HoldoutMetadata {
 	return meta
 }
 
-func (f trialHoldoutRaceFixture) verify(t *testing.T, db DB, verdict string) uuid.UUID {
+func (f trialHoldoutRaceFixture) requestVerification(t *testing.T, db DB) uuid.UUID {
 	t.Helper()
-	ctx := t.Context()
-	meta, err := New(db, nil, nil).RequestHoldoutVerification(ctx, f.owner, f.evalID)
+	meta, err := New(db, nil, nil).RequestHoldoutVerification(t.Context(), f.owner, f.evalID)
 	requireHoldoutRaceError(t, "request verification", err, nil)
 	if meta.AttemptID == nil {
 		t.Fatal("verification request omitted attempt ID")
 	}
-	// Seed a finished, unplaced V1 receipt for the admission and polling tests.
-	_, err = db.Exec(ctx, `UPDATE eval_holdout_attempts SET state='finished' WHERE id=$1`, *meta.AttemptID)
-	requireHoldoutRaceError(t, "finish verification fixture", err, nil)
-	_, err = db.Exec(ctx, `INSERT INTO eval_holdout_results (attempt_id,verdict,elapsed_ms) VALUES ($1,$2,5)`, *meta.AttemptID, verdict)
-	requireHoldoutRaceError(t, "seed verification receipt", err, nil)
 	return *meta.AttemptID
+}
+
+func finishVerificationFixture(t *testing.T, db DB, attempt uuid.UUID, verdict, reason string) {
+	t.Helper()
+	// Seed the durable worker result. Admission tests exercise the reader of
+	// this receipt, while custody tests exercise its authenticated writer.
+	_, err := db.Exec(t.Context(), `WITH finished AS (
+		UPDATE eval_holdout_attempts SET state='finished' WHERE id=$1 RETURNING id
+	)
+	INSERT INTO eval_holdout_results (attempt_id,verdict,reason,elapsed_ms)
+	SELECT id,$2,NULLIF($3,''),5 FROM finished`, attempt, verdict, reason)
+	requireHoldoutRaceError(t, "finish verification fixture", err, nil)
+}
+
+func (f trialHoldoutRaceFixture) verify(t *testing.T, db DB, verdict string) uuid.UUID {
+	t.Helper()
+	attempt := f.requestVerification(t, db)
+	finishVerificationFixture(t, db, attempt, verdict, "")
+	return attempt
 }
 
 type holdoutRaceOperation struct {
@@ -325,13 +339,9 @@ func TestTrialHoldoutVerificationOrdinalLiveDB(t *testing.T) {
 	requireHoldoutRaceError(t, "confirm with earlier red but latest green", err, ErrHoldoutConfirm)
 }
 
-func (f trialHoldoutRaceFixture) reserveTrialLaunch(t *testing.T) (uuid.UUID, HoldoutCustodyIdentity) {
+func (f trialHoldoutRaceFixture) freezeTrial(t *testing.T, running View) (TrialView, uuid.UUID, string) {
 	t.Helper()
 	ctx := t.Context()
-	meta := f.attach(t)
-	f.verify(t, f.pool, "red")
-	running, err := f.svc.Confirm(ctx, f.owner, f.evalID, meta.Revision, true, false, true)
-	requireHoldoutRaceError(t, "confirm eval with verified holdout", err, nil)
 	i := slices.IndexFunc(running.Trials, func(trial TrialView) bool { return trial.RunID != nil })
 	if i < 0 {
 		t.Fatal("no trial admitted")
@@ -349,6 +359,17 @@ func (f trialHoldoutRaceFixture) reserveTrialLaunch(t *testing.T) (uuid.UUID, Ho
 		tree_sha=$5,patch_sha256=$6,patch=$7,patch_size=$8,head_sha=$9,neutral_pack=$10 WHERE id=$1`,
 		trial.ID, receipt, uuid.New(), digest, f.artifact.TreeSHA, patchSHA,
 		f.artifact.Patch, len(f.artifact.Patch), f.artifact.HeadSHA, f.artifact.Pack)
+	return trial, receipt, digest
+}
+
+func (f trialHoldoutRaceFixture) reserveTrialLaunch(t *testing.T) (uuid.UUID, HoldoutCustodyIdentity) {
+	t.Helper()
+	ctx := t.Context()
+	meta := f.attach(t)
+	f.verify(t, f.pool, "red")
+	running, err := f.svc.Confirm(ctx, f.owner, f.evalID, meta.Revision, true, false, true)
+	requireHoldoutRaceError(t, "confirm eval with verified holdout", err, nil)
+	trial, receipt, digest := f.freezeTrial(t, running)
 	requireHoldoutRaceError(t, "advance completed trial", f.svc.Advance(ctx, f.owner, f.evalID), nil)
 
 	var attempt uuid.UUID

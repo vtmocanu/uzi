@@ -530,6 +530,9 @@ func (s *Service) getView(ctx context.Context, db store.DBTX, q *store.Queries, 
 
 func loadView(ctx context.Context, db store.DBTX, row store.Eval) (View, error) {
 	view := View{ID: row.ID, Revision: row.Revision, Status: row.Status, FailureReason: row.FailureReason.String}
+	if row.FinishedAt.Valid {
+		view.FinishedAt = &row.FinishedAt.Time
+	}
 	if err := json.Unmarshal(row.AdmissionSummary, &view.AdmissionSummary); err != nil {
 		return View{}, fmt.Errorf("read eval admission summary: %w", err)
 	}

@@ -1,10 +1,12 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,7 +26,7 @@ const holdoutTrialDependency = "fixture-package-v1"
 type holdoutTrialExecutables struct {
 	cli, acquisition                  string
 	url, caFile, ownerToken, basePack string
-	offlineImages                     string
+	offlineImages, dataDir            string
 }
 
 func newHoldoutTrialExecutables(t *testing.T, router http.Handler, ownerToken, basePack, image, missingImage string) holdoutTrialExecutables {
@@ -44,6 +46,18 @@ func newHoldoutTrialExecutables(t *testing.T, router http.Handler, ownerToken, b
 		t.Fatal("UZI_HOLDOUT_E2E_ACQUISITION must name an absolute test executable path")
 	}
 	h.offlineImages = t.TempDir()
+	h.dataDir = t.TempDir()
+	data, err := os.OpenRoot(h.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = data.Close() })
+	if err := data.Mkdir("repos", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.WriteFile("repos/public-probe", []byte("public cache marker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, digest := range []string{image, missingImage} {
 		if err := os.Mkdir(filepath.Join(h.offlineImages, digest), 0o700); err != nil {
 			t.Fatal(err)
@@ -52,6 +66,32 @@ func newHoldoutTrialExecutables(t *testing.T, router http.Handler, ownerToken, b
 	if err := os.WriteFile(filepath.Join(h.offlineImages, image, holdoutTrialDependency), []byte("offline package v1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		// The production Git cache is rooted at UZI_DATA_DIR/repos. Check
+		// the fixture's normal data root and the retained offline tool seed.
+		dirs := []struct{ root, path, want string }{
+			{h.dataDir, ".", "repos"},
+			{h.dataDir, "repos", "public-probe"},
+			{h.offlineImages, image, holdoutTrialDependency},
+			{h.offlineImages, missingImage, ""},
+		}
+		for _, dir := range dirs {
+			root, err := os.OpenRoot(dir.root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries, err := fs.ReadDir(root.FS(), dir.path)
+			_ = root.Close()
+			if err != nil || dir.want == "" && len(entries) != 0 ||
+				dir.want != "" && (len(entries) != 1 || entries[0].Name() != dir.want) {
+				t.Fatal("holdout changed the normal data root or retained offline package seed")
+			}
+		}
+		probe, err := data.ReadFile("repos/public-probe")
+		if err != nil || string(probe) != "public cache marker" {
+			t.Fatal("holdout changed the normal Git cache marker")
+		}
+	})
 	server := httptest.NewTLSServer(router)
 	t.Cleanup(server.Close)
 	h.url = server.URL
@@ -88,6 +128,7 @@ func (h holdoutTrialExecutables) runWorker(t *testing.T, placed *placedHoldoutRo
 	acquisitionDir, stageDir := holdoutTrialPrivateDir(t), holdoutTrialPrivateDir(t)
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
+		"UZI_DATA_DIR=" + h.dataDir,
 		"TMPDIR=" + os.Getenv("TMPDIR"),
 		"UZI_API_URL=" + h.url,
 		"NODE_EXTRA_CA_CERTS=" + h.caFile,
@@ -104,7 +145,12 @@ func (h holdoutTrialExecutables) runWorker(t *testing.T, placed *placedHoldoutRo
 	if baseTree != "" {
 		cmd.Env = append(cmd.Env, "UZI_HOLDOUT_FIXTURE_BASE_TREE="+baseTree)
 	}
-	if out, err := cmd.CombinedOutput(); err != nil {
+	out, err := cmd.CombinedOutput()
+	assertNoHoldoutModelInput(t, "worker logs", out)
+	if bytes.Contains(out, []byte("synthetic-holdout-forge")) {
+		t.Fatal("worker logs exposed the synthetic forge credential")
+	}
+	if err != nil {
 		t.Fatalf("one-shot worker failed for %s: %v\n%s", expectation, err, out)
 	}
 	t.Logf("Node worker produced %s from the reconstructed fixture", expectation)

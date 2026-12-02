@@ -336,16 +336,16 @@ export async function runHoldoutWorker(
           discard(response);
           refused();
         }
-        // A frozen trial may have an empty patch.
-        const patch = response.body === null ? Buffer.alloc(0) : await readBody(response, bundleBytes);
+        const artifact = await readBody(response, receiptBytes + bundleBytes);
+        const sourceEnd = artifact.indexOf(0x0a);
+        const patch = artifact.subarray(sourceEnd + 1);
+        // Refuse malformed or over-limit frames before accepting release.
+        if (sourceEnd < 1 || sourceEnd >= receiptBytes || patch.length > bundleBytes) refused();
         transport.throwIfAborted();
         releaseUnconfirmed = false;
         if (response.headers.get("content-type") !== "application/octet-stream" ||
             createHash("sha256").update(patch).digest("hex") !== claim.patch_sha) refused();
-        const fetchSource = source.parse({
-          repo_url: response.headers.get("X-Uzi-Holdout-Repo"),
-          authorization: response.headers.get("X-Uzi-Holdout-Authorization"),
-        });
+        const fetchSource = source.parse(parseJson(artifact.subarray(0, sourceEnd)));
         endpoint(fetchSource.repo_url, true);
         preparation.throwIfAborted();
         await deps.acquire({

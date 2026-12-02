@@ -56,6 +56,7 @@ func TestTrialHoldoutResultSettlementMatrixLiveDB(t *testing.T) {
 		{"timeout", "ungradable", "timeout", "", true},
 		{"lost launch reply", "ungradable", "timeout", "", true},
 		{"cleanup before spend settlement", "ungradable", "timeout", "", true},
+		{"cancel after launch reservation", "ungradable", "cancelled", "", true},
 		{"oom", "ungradable", "oom", "", true},
 		{"invalid report", "ungradable", "setup_failed", `,"evidence":{"build_succeeded":true,"exit_code":1,"declared_case":"invalid"}`, true},
 		{"other setup failure", "ungradable", "setup_failed", "", false},
@@ -104,6 +105,9 @@ func TestTrialHoldoutResultSettlementMatrixLiveDB(t *testing.T) {
 			p := routes.place(t, attempt, true)
 			claim := decodeHoldoutReply[evalsvc.HoldoutClaim](t, p.worker(t, http.MethodPost, "/claim", 0, "", http.StatusOK))
 			result := fmt.Sprintf(`{"verdict":%q,"reason":%q,"elapsed_ms":4%s}`, tc.verdict, tc.reason, tc.evidence)
+			if tc.reason == "cancelled" {
+				result = `{"verdict":"pass","elapsed_ms":4,"evidence":{"build_succeeded":true,"exit_code":0,"declared_case":"passed"}}`
+			}
 			if tc.launch {
 				p.worker(t, http.MethodPost, "/result", claim.ClaimGeneration, result, http.StatusConflict)
 			}
@@ -130,7 +134,16 @@ func TestTrialHoldoutResultSettlementMatrixLiveDB(t *testing.T) {
 				}
 			}
 			cleanupFirst := tc.name == "cleanup before spend settlement"
-			if tc.name == "lost launch reply" || cleanupFirst {
+			wantStatus := "completed"
+			if tc.reason == "cancelled" {
+				// The worker already has a grant; model the controller
+				// stopping its pod before the delayed create can be used.
+				_, err := h.evalSvc.Cancel(ctx, owner, eval.ID)
+				must(err)
+				wantStatus = "cancelled"
+				p.worker(t, http.MethodPost, "/launch", claim.ClaimGeneration, "", http.StatusConflict)
+				p.worker(t, http.MethodPost, "/result", claim.ClaimGeneration, result, http.StatusConflict)
+			} else if tc.name == "lost launch reply" || cleanupFirst {
 				// The committed reservation survived while the worker never
 				// reached Docker create. A fresh service resumes from the DB.
 				p.worker(t, http.MethodPost, "/launch", claim.ClaimGeneration, "", http.StatusConflict)
@@ -155,7 +168,7 @@ func TestTrialHoldoutResultSettlementMatrixLiveDB(t *testing.T) {
 				FROM eval_trial_holdout_outcomes o JOIN evals e ON e.id=o.eval_id
 				WHERE o.eval_id=$1 AND o.trial_id=$2 AND o.attempt_id=$3`, eval.ID, trial.ID, attempt).
 				Scan(&verdict, &reason, &status, &finished))
-			if verdict != tc.verdict || reason != tc.reason || status != "completed" || !finished {
+			if verdict != tc.verdict || reason != tc.reason || status != wantStatus || !finished {
 				t.Fatalf("outcome %s/%s and eval %s (finished %t)", verdict, reason, status, finished)
 			}
 			if !cleanupFirst {
@@ -267,11 +280,16 @@ func (f holdoutRouteFixture) place(t *testing.T, attempt uuid.UUID, trial bool) 
 
 func (p *placedHoldoutRouteFixture) transition(t *testing.T, action string, fields map[string]any) *httptest.ResponseRecorder {
 	t.Helper()
+	return p.transitionStatus(t, action, fields, http.StatusOK)
+}
+
+func (p *placedHoldoutRouteFixture) transitionStatus(t *testing.T, action string, fields map[string]any, status int) *httptest.ResponseRecorder {
+	t.Helper()
 	body := map[string]any{"action": action, "revision": p.provision.Revision}
 	for key, value := range fields {
 		body[key] = value
 	}
-	return p.controller(t, http.MethodPost, "/"+p.provision.AttemptID.String()+"/transition", p.profile, body, http.StatusOK)
+	return p.controller(t, http.MethodPost, "/"+p.provision.AttemptID.String()+"/transition", p.profile, body, status)
 }
 
 func (p *placedHoldoutRouteFixture) observe(t *testing.T, resource evalsvc.HoldoutProvisionResource, uid, node string) {
@@ -287,6 +305,13 @@ func (p *placedHoldoutRouteFixture) cleanup(t *testing.T) {
 	p.provision = decodeHoldoutReply[evalsvc.HoldoutProvision](t, p.transition(t, "process_stopped", map[string]any{
 		"pod_uid": p.podUID, "node_name": p.node,
 	}))
+	if p.provision.Trial {
+		p.transitionStatus(t, "cleanup", map[string]any{
+			"cleanup": evalsvc.HoldoutCleanupEvidence{
+				PodUID: p.podUID, NodeName: p.node, PodTerminated: true, SecretUID: p.secretUID, JoinRemoved: true,
+			},
+		}, http.StatusConflict)
+	}
 	p.provision = decodeHoldoutReply[evalsvc.HoldoutProvision](t, p.transition(t, "cleanup", map[string]any{
 		"cleanup": evalsvc.HoldoutCleanupEvidence{
 			PodUID: p.podUID, NodeName: p.node, PodTerminated: true, VolumesRemoved: true, SecretUID: p.secretUID, JoinRemoved: true,
@@ -329,6 +354,19 @@ func (p *placedHoldoutRouteFixture) releaseBundle(t *testing.T, generation int64
 	}
 }
 
+func assertHoldoutArtifactFrame(t *testing.T, artifact *httptest.ResponseRecorder, patch []byte) {
+	t.Helper()
+	header, rawPatch, framed := bytes.Cut(artifact.Body.Bytes(), []byte{'\n'})
+	var source holdoutFetchSource
+	if !framed || len(header)+1 > holdoutArtifactSourceLineLimit || !bytes.Equal(rawPatch, patch) ||
+		artifact.Header().Get("Content-Type") != "application/octet-stream" ||
+		artifact.Header().Get("X-Uzi-Holdout-Repo") != "" || artifact.Header().Get("X-Uzi-Holdout-Authorization") != "" ||
+		json.Unmarshal(header, &source) != nil || source.RepoURL != "https://forge.e2e/g/r.git" ||
+		!strings.HasPrefix(source.Authorization, "Basic ") {
+		t.Fatal("artifact route did not return the private source line and the exact raw patch")
+	}
+}
+
 func (p *placedHoldoutRouteFixture) runTrial(t *testing.T, trial uuid.UUID, base string, proof evalsvc.TrialHoldoutProof, patch []byte, expectation string) {
 	t.Helper()
 	rec := p.worker(t, http.MethodPost, "/claim", 0, "", http.StatusOK)
@@ -345,16 +383,22 @@ func (p *placedHoldoutRouteFixture) runTrial(t *testing.T, trial uuid.UUID, base
 		claim.RunID != *p.provision.RunID || claim.WorkerID != *p.provision.WorkerID {
 		t.Fatal("trial claim did not authorize the exact frozen artifact and local image")
 	}
+	refresh := evalsvc.HoldoutProfileEvidence{
+		PodUID: p.podUID, NodeName: p.node, ObservedAt: time.Now().UTC(), ImageDigest: p.image,
+		LocalImageID: "sha256:" + strings.Repeat("c", 64),
+		Rootless:     true, Preloaded: true, OuterCgroupEnforced: true, CgroupControlsHidden: true,
+		CPUMillis: 1000, MemoryBytes: 2 << 30, PIDs: 128, ScratchBytes: 512 << 20, StageBytes: 256 << 20,
+	}
+	p.transitionStatus(t, "bind", map[string]any{"profile": refresh}, http.StatusConflict)
+	refresh.LocalImageID = p.localImage
+	p.transition(t, "bind", map[string]any{"profile": refresh})
+
 	proof.AttemptID = claim.AttemptID
 	gen := claim.ClaimGeneration
 	p.worker(t, http.MethodGet, "/artifact", gen+1, "", http.StatusConflict)
 	p.worker(t, http.MethodGet, "/bundle", gen, "", http.StatusConflict)
 	artifact := p.worker(t, http.MethodGet, "/artifact", gen, "", http.StatusOK)
-	if !bytes.Equal(artifact.Body.Bytes(), patch) || artifact.Header().Get("Content-Type") != "application/octet-stream" ||
-		artifact.Header().Get("X-Uzi-Holdout-Repo") != "https://forge.e2e/g/r.git" ||
-		!strings.HasPrefix(artifact.Header().Get("X-Uzi-Holdout-Authorization"), "Basic ") {
-		t.Fatal("artifact route did not release the exact raw patch and its dedicated acquisition headers")
-	}
+	assertHoldoutArtifactFrame(t, artifact, patch)
 	p.worker(t, http.MethodGet, "/artifact", gen, "", http.StatusConflict)
 
 	encode := func(proof evalsvc.TrialHoldoutProof) string {

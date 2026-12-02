@@ -169,18 +169,22 @@ func TestAcquireRequiresEmptyWorkspace(t *testing.T) {
 	if err := os.WriteFile(foreign, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	empty := t.TempDir()
 	link := filepath.Join(t.TempDir(), "link")
-	if err := os.Symlink(root, link); err != nil {
+	if err := os.Symlink(empty, link); err != nil {
 		t.Fatal(err)
 	}
 	fetch := func(context.Context, request) (*holdoutpack.Pack, error) {
 		t.Error("invalid workspace reached fetch")
 		return nil, errors.New("test fixture")
 	}
-	for _, dir := range []string{root, link, filepath.Join(root, "absent"), foreign} {
+	for _, dir := range []string{root, link, empty + "/.", filepath.Join(root, "absent"), foreign} {
 		if got := acquire(t.Context(), dir, request{sha: pin}, fetch); got != badWorkspace {
 			t.Errorf("acquire status %d, want workspace failure", got)
 		}
+	}
+	if entries, err := os.ReadDir(empty); err != nil || len(entries) != 0 {
+		t.Fatal("refused alias left output in its target")
 	}
 	if got, err := os.ReadFile(foreign); err != nil || string(got) != "keep" { //nolint:gosec // Fixed file under the test workspace.
 		t.Fatal("refused workspace was changed")

@@ -16,7 +16,7 @@ type TrialHoldoutReport struct {
 	TreeSHA        *string `json:"tree_sha,omitempty"`
 }
 
-func attachTrialHoldoutReport(ctx context.Context, db store.DBTX, owner, evalID uuid.UUID, cross bool, models map[uuid.UUID]trialGradeResults, trials []TrialView) error {
+func attachTrialHoldoutReport(ctx context.Context, db store.DBTX, owner, evalID uuid.UUID, cross, modelPending bool, models map[uuid.UUID]trialGradeResults, trials []TrialView) error {
 	rows, err := db.Query(ctx, `SELECT o.trial_id,o.verdict,o.reason,o.elapsed_ms,a.artifact_digest,a.tree_sha
 		FROM eval_trial_holdout_outcomes o JOIN evals e ON e.id=o.eval_id
 		LEFT JOIN eval_holdout_attempts a ON a.id=o.attempt_id AND a.eval_id=o.eval_id AND a.trial_id=o.trial_id
@@ -49,6 +49,9 @@ func attachTrialHoldoutReport(ctx context.Context, db store.DBTX, owner, evalID 
 		}
 		if model == "" {
 			model = "unknown"
+			if modelPending && t.PatchSize != nil && *t.PatchSize > 0 {
+				model = "pending"
+			}
 			t.ModelVerdict = &model
 		}
 		t.Holdout = outcomes[t.ID]

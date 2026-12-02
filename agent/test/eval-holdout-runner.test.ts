@@ -240,7 +240,8 @@ test("abort during create returns cleanup intent before a late reply", async () 
         return reply.promise;
       },
     });
-    const pending = createHoldoutRunner(docker)({ ...input, signal: controller.signal });
+    const run = createHoldoutRunner(docker);
+    const pending = run({ ...input, trial: true, signal: controller.signal });
     const signal = await entered.promise;
     controller.abort();
     assert.equal(signal.aborted, true);
@@ -248,6 +249,9 @@ test("abort during create returns cleanup intent before a late reply", async () 
       verdict: "base_setup_failed",
       cleanup: { kind: "reconcile_container", name: requests[0]?.name },
     });
+    // Even before the uncertain create is reconciled, this runner cannot
+    // reserve or create a replacement.
+    assert.deepEqual(await run({ ...input, trial: true }), { verdict: "base_setup_failed", cleanup: null });
     if (lateFailure) reply.reject(new Error("create response lost"));
     else reply.resolve(container);
     await new Promise<void>((resolve) => setImmediate(resolve));

@@ -202,14 +202,13 @@ function trialClaimReply(patch: Buffer = trialPatch, overrides: Record<string, u
   }));
 }
 
-function artifactReply(patch: Buffer = trialPatch) {
-  return new Response(new Uint8Array(patch), {
+
+function artifactReply(patch: Buffer = trialPatch, line = JSON.stringify({ repo_url: repoUrl, authorization }) + "\n") {
+  return new Response(new Uint8Array(Buffer.concat([Buffer.from(line), patch])), {
     status: 200,
     headers: {
       "cache-control": "no-store",
       "content-type": "application/octet-stream",
-      "X-Uzi-Holdout-Repo": repoUrl,
-      "X-Uzi-Holdout-Authorization": authorization,
     },
   });
 }
@@ -283,6 +282,16 @@ test("V2 accepts empty frozen patches and rejects tampering before acquisition",
   assert.equal(await runHoldoutWorker(trialArgs, env, tampered.deps), 0);
   assert.deepEqual(tampered.events, ["claim", "inspect", "artifact", "result"]);
   assert.deepEqual(tampered.results, [{ verdict: "ungradable", reason: "setup_failed", elapsed_ms: 0 }]);
+
+  const maxPatch = fixture({ trial: true, patch: Buffer.alloc(2 * 1024 ** 2) });
+  assert.equal(await runHoldoutWorker(trialArgs, env, maxPatch.deps), 0);
+  assert(maxPatch.events.includes("acquire"));
+
+  for (const line of ["", " ".repeat(16 * 1024) + "\n"]) {
+    const malformed = fixture({ trial: true, artifact: () => artifactReply(Buffer.from("undelimited patch"), line) });
+    assert.equal(await runHoldoutWorker(trialArgs, env, malformed.deps), 1);
+    assert.deepEqual(malformed.events, ["claim", "inspect", "artifact"]);
+  }
 
   const oversized = fixture({ trial: true, artifact: () => artifactReply(Buffer.alloc(2 * 1024 ** 2 + 1)) });
   assert.equal(await runHoldoutWorker(trialArgs, env, oversized.deps), 1);

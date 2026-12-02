@@ -289,7 +289,7 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 		}
 	}
 	if attached {
-		if err := attachTrialHoldoutReport(ctx, tx, owner, id, crossEnabled, results, report.Trials); err != nil {
+		if err := attachTrialHoldoutReport(ctx, tx, owner, id, crossEnabled, grading && (view.Status == "running" || view.Status == "grading"), results, report.Trials); err != nil {
 			return Report{}, err
 		}
 	}
