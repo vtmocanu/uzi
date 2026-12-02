@@ -316,27 +316,30 @@ api:
       #
       # 6Gi is sized from the memory evidence measured for issue #4910: G is 320 MiB (an
       # assumed, unmeasured baseline) plus the LARGER of the worst measured overlap of those
-      # five publications (3092.9 MiB) and the additive sum of the measured per-request
-      # terms (3484.7 MiB), and it binds on the additive sum: G = 3804.7 MiB (3.72 GiB). The
-      # GOMEMLIMIT below (5529.6 MiB) sits 1724.9 MiB (1.68 GiB, 45%) above G, so G is 68.8%
-      # of it, and the limit itself is 2339.3 MiB above G.
+      # five publications (3149.9 MiB) and the additive sum of the measured per-request
+      # terms (3648.0 MiB), and it binds on the additive sum: G = 3968.0 MiB (3.87 GiB), from
+      # the full 60-case matrix at 6Gi on the chart's scratch budget (the 5Gi matrix gave
+      # 3727.8 MiB and the earlier 8Gi one 3804.7 MiB; the largest is the budget). The
+      # GOMEMLIMIT below (5529.6 MiB) sits 1561.6 MiB (about 1.5 GiB, 39%) above G, so G is
+      # 71.8% of it, and the limit itself is 2176.0 MiB above G.
       #
       # 6Gi was first chosen from an earlier run of the same harness (G about 3.9 GiB) whose
-      # raw records were lost; a fresh run re-measured every term and re-validated it. It is
+      # raw records were lost; fresh runs re-measured every term and re-validated it. It is
       # the default chosen with headroom over G, not the smallest limit that passed: 5Gi
-      # passed the same checks (25 cases) and 4Gi was not run. It was kept over 5Gi because,
-      # under the noise-sensitive G (4047.5 MiB, each per-request term at its largest over
-      # the 8, 6 and 5 GiB runs), 5Gi sits at 87.8% of 90% of its limit against 73.2% at 6Gi,
-      # and the 320 MiB baseline is assumed.
+      # passed the same checks (the full 60-case matrix) and 4Gi was not run. It was kept
+      # over 5Gi because G is 71.8% of 90% of 6Gi against 86.1% of 90% of 5Gi (73.2% against
+      # 87.8% under the noise-sensitive G, 4047.5 MiB, each per-request term at its largest
+      # over the five candidate sets), and the 320 MiB baseline is assumed.
       #
       # G is sized from measurements in this range only: delta chains up to depth 50 of
       # objects up to 32 MiB, a single object up to 96 MiB, up to 500,000 fetched objects and
       # up to 200,001 advertised refs on the live and held paths (12,001 on the terminal
-      # path). Beyond that range memory is NOT bounded (deep delta chains, huge objects and a
-      # very large ref advertisement can still take the api past this limit and OOM-kill it),
-      # except the fetched-object count, which the 500,000 cap refuses as busy. Not run: a
-      # five-way mix at the object cap, a broker-only five-way mix on the depth-50 fixture
-      # and a ref-heavy mix.
+      # path, a tested point and not a bound: the 1 MiB advertisement cap covers only that
+      # path's preflight and read-back). Beyond that range memory is NOT bounded (deep delta
+      # chains, huge objects and a very large ref advertisement can still take the api past
+      # this limit and OOM-kill it), except the fetched-object count, which the 500,000 cap
+      # refuses as busy. Not run: a five-way mix at the object cap, a broker-only five-way
+      # mix on the depth-50 fixture and a ref-heavy mix.
       #
       # requests.memory above stays 320Mi, so the pod is burstable: running above that
       # request raises the api's eviction risk under node memory pressure. The evidence
