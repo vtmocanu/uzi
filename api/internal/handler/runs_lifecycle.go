@@ -607,6 +607,7 @@ func (h *Handler) RunDetail(ctx context.Context, viewer store.User, runID uuid.U
 		slog.Error("get run", "error", err)
 		return apitypes.RunDTO{}, meta, ErrRunDetailInternal{Msg: "internal error", Cause: err}
 	}
+	meta.Run = run
 	dto := h.runDTO(ctx, run)
 	dto.HarnessDecision = harnessDecisionForViewer(run, viewer)
 	dto.WeeklyLimit = h.weeklyLimitForViewer(ctx, viewer, []store.Run{run})[run.ID]

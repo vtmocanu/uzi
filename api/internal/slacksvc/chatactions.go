@@ -102,11 +102,14 @@ type ChatActionSubmitter interface {
 	// id on success; on refusal the error's message is USER-SAFE (the adapter builds it
 	// from the gate sentinels and logs the raw cause), so ChatActions can surface it.
 	StartRunFromCard(ctx context.Context, userID uuid.UUID, repoPath string, issueIID int64) (uuid.UUID, error)
-	// CancelRunFromCard cancels a live run from the chat cancel card (PRD #322) via the
-	// owner-only SubmitInput(cancel). run_id is untrusted → re-resolved server-side. On
-	// refusal it returns an error whose MESSAGE is user-safe (built from the run sentinels
-	// in main, mirroring StartRunFromCard), so ChatActions can surface it.
-	CancelRunFromCard(ctx context.Context, userID, runID uuid.UUID) error
+	// CancelRunFromCard cancels a live run from a Slack card: the chat cancel card (PRD #322,
+	// here) and the live run card's Cancel run button (PRD #4846, CardActions). run_id is
+	// untrusted → re-resolved server-side. The chat cancel card passes reason "" and a nil
+	// fence (today's owner-only SubmitInput(cancel), unchanged) and ignores stopping; the run
+	// card passes its stop reason and a fence. On refusal it returns an error whose MESSAGE is
+	// user-safe (built from the run sentinels in main, mirroring StartRunFromCard), so the
+	// handlers can surface it.
+	CancelRunFromCard(ctx context.Context, userID, runID uuid.UUID, reason string, fence *CardFence) (stopping bool, err error)
 	// EndChat ends a live chat (PRD #191 M6). Translated: ErrChatEnded (already
 	// terminal), ErrChatGone (not yours / gone).
 	EndChat(ctx context.Context, userID, runID uuid.UUID) error
@@ -360,12 +363,13 @@ func (c *ChatActions) startRun(ctx context.Context, a BlockAction, userID uuid.U
 	c.editCardLinked(ctx, a, started, runURL(base, runID), "View the run")
 }
 
-// cancelRun cancels the card's target run via the owner-only SubmitInput(cancel) and
-// edits the card to the outcome. A refusal (foreign/terminal run) is surfaced with a
-// user-safe reason from the adapter. The run_id is untrusted — SubmitInput re-resolves
-// ownership + terminality, so a forged value cancels nothing the presser can't cancel.
+// cancelRun cancels the card's target run via the owner-only SubmitInput(cancel) (no reason,
+// no fence: a nil fence is today's unfenced path) and edits the card to the outcome. A
+// refusal (foreign/terminal run) is surfaced with a user-safe reason from the adapter. The
+// run_id is untrusted — SubmitInput re-resolves ownership + terminality, so a forged value
+// cancels nothing the presser can't cancel.
 func (c *ChatActions) cancelRun(ctx context.Context, a BlockAction, userID, runID uuid.UUID) {
-	if err := c.svc.CancelRunFromCard(ctx, userID, runID); err != nil {
+	if _, err := c.svc.CancelRunFromCard(ctx, userID, runID, "", nil); err != nil {
 		c.ephemeral(ctx, a, err.Error())
 		return
 	}

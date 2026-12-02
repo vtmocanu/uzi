@@ -151,6 +151,33 @@ type cardSrc struct {
 	clk    *budgetClock
 	start  time.Time
 	seen   chan struct{}
+	// rc reads the notifier's run context row; RunCardRow derives the run row from it, so the two
+	// agree, and rowEdit (when set) then changes the row. With no rc the row is the zero row.
+	rc      func(uuid.UUID) store.GetSlackRunContextRow
+	rowEdit func(*store.Run)
+}
+
+// RunCardRow is RunCard plus the run row the card draws its controls from (RunCardRowSource).
+func (s *cardSrc) RunCardRow(ctx context.Context, owner, runID uuid.UUID) (apitypes.RunDTO, time.Time, store.Run, error) {
+	d, at, err := s.RunCard(ctx, owner, runID)
+	var row store.Run
+	s.mu.Lock()
+	rcOf, edit := s.rc, s.rowEdit
+	s.mu.Unlock()
+	if rcOf != nil {
+		row = cardRowOf(rcOf(runID))
+	}
+	if edit != nil {
+		edit(&row)
+	}
+	return d, at, row, err
+}
+
+// rowlessCardSource is a card source without RunCardRow: it draws no controls.
+type rowlessCardSource struct{ s *cardSrc }
+
+func (r rowlessCardSource) RunCard(ctx context.Context, owner, runID uuid.UUID) (apitypes.RunDTO, time.Time, error) {
+	return r.s.RunCard(ctx, owner, runID)
 }
 
 func (s *cardSrc) RunCard(_ context.Context, _, runID uuid.UUID) (apitypes.RunDTO, time.Time, error) {
@@ -199,6 +226,10 @@ func newWriterCardEnv(t *testing.T, status string) *writerCardEnv {
 	fp := &cardPoster{fakePoster: &fakePoster{dmFor: map[string]string{"U1": "D1", "U2": "D2", "U3": "D3"}}}
 	clk := &budgetClock{t: cardRead}
 	src := &cardSrc{dto: cardDTO(), clk: clk, start: cardRead}
+	src.rc = func(id uuid.UUID) store.GetSlackRunContextRow {
+		r, _ := cl.GetSlackRunContext(context.Background(), id)
+		return r
+	}
 	logs := &bytes.Buffer{}
 	n := NewNotifier(cl, fp, fixedBase, slog.New(slog.NewTextHandler(logs, nil)))
 	n.cards.now = clk.now
@@ -332,8 +363,9 @@ func TestCardFirstSlackEventIsAGateGetsCardAndGate(t *testing.T) {
 		t.Fatalf("want the card, the plan and the gate card, got %+v", e.fp.blocks)
 	}
 	card, plan, gate := e.fp.blocks[0], e.fp.blocks[1], e.fp.blocks[2]
-	if card.thread != "" || len(card.actionIDs) != 0 {
-		t.Fatalf("the first post must be the top-level card: %+v", card)
+	// The card's only button is Cancel run (PRD #4846); the gate's buttons are on the gate card.
+	if card.thread != "" || len(card.actionIDs) != 1 || card.actionIDs[0] != ActionCardCancel {
+		t.Fatalf("the first post must be the top-level card with only its Cancel run button: %+v", card)
 	}
 	root := "ts1"
 	if plan.thread != root || gate.thread != root || len(gate.actionIDs) == 0 {

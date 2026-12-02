@@ -182,7 +182,7 @@ func TestWallParkExtendOverRoomRefusedLiveDB(t *testing.T) {
 	// the statement refuses and the re-read names the limit.
 	stale := before
 	stale.BudgetExtensionSeconds = 0
-	res, err = f.svc.extendAndResumeWallPark(f.env.ctx, f.userID, stale, 3660, 604800)
+	res, err = f.svc.extendAndResumeWallPark(f.env.ctx, f.userID, stale, 3660, 604800, nil, nil)
 	if !errors.Is(err, ErrExtensionLimitReached) || res.Resumed {
 		t.Fatalf("stale-snapshot err = %v (res %+v), want ErrExtensionLimitReached", err, res)
 	}
@@ -217,7 +217,7 @@ func TestWallParkExtendStateChangedLiveDB(t *testing.T) {
 			f.env.exec(tc.setup, id)
 			before := mustRun(t, f.env, id)
 
-			res, err := f.svc.extendAndResumeWallPark(f.env.ctx, f.userID, stale, 3600, 57600)
+			res, err := f.svc.extendAndResumeWallPark(f.env.ctx, f.userID, stale, 3600, 57600, nil, nil)
 			if !errors.Is(err, ErrWallParkChanged) || errors.Is(err, ErrExtensionCapExceeded) || errors.Is(err, ErrExtensionLimitReached) {
 				t.Fatalf("extendAndResumeWallPark err = %v (res %+v), want ErrWallParkChanged", err, res)
 			}
