@@ -305,28 +305,43 @@ api:
       # 1Gi -> 6Gi (issue #4910). The api's checkpoint publication paths (the push broker,
       # pushbroker) hold at most ONE live checkpoint upload plus up to FOUR held or terminal
       # publications at once. The live publish route admits one upload at a time per api
-      # process (a request that finds the slot taken after a 3 s wait is drained and
-      # answered 200 skipped "busy", not queued), and the held-publication and
-      # terminal-preservation routes share a pool of 4 slots, one per worker. Both caps are
-      # fixed in code, not chart values; a release that raises one must raise this limit
-      # with it. How the single live slot is shared between runs is a fairness question
-      # tracked as #3892.
+      # process (a request that finds the slot taken after a 3 s wait has its body drained
+      # and, once the drain completes, is answered 200 skipped "busy", not queued; an upload
+      # over the cap gets 413 and a drain that stalls past the deadline 408), and the
+      # held-publication and terminal-preservation routes share a pool of 4 slots, one per
+      # worker. Both caps are fixed in code, not chart values; a release that raises one
+      # must raise this limit with it. How the single live slot is shared between runs is a
+      # fairness question tracked as #3892.
       #
-      # 6Gi is sized from the memory evidence measured for issue #4910: the worst measured
-      # overlap of those five publications plus the measured per-request terms gives
-      # G = 3804.7 MiB (3.72 GiB), 320 MiB of it an assumed baseline. The GOMEMLIMIT below
-      # (5529.6 MiB) sits 1724.9 MiB (1.68 GiB, 45%) above G, so G is 68.8% of it, and the
-      # limit itself is 2339.3 MiB above G. It is the default chosen with headroom over G, not
-      # the smallest limit that passed: 5Gi passed the same checks (25 cases) and 4Gi was not
-      # run. G holds within the tested range only: delta chains up to depth 50, a largest
-      # object up to 96 MiB, up to 500,000 fetched objects and up to 200,001 advertised refs.
-      # Beyond that range memory is NOT bounded (deep delta chains, huge objects and a very
-      # large ref advertisement can still take the api past this limit and OOM-kill it).
+      # 6Gi is sized from the memory evidence measured for issue #4910: G is 320 MiB (an
+      # assumed, unmeasured baseline) plus the LARGER of the worst measured overlap of those
+      # five publications (3092.9 MiB) and the additive sum of the measured per-request
+      # terms (3484.7 MiB), and it binds on the additive sum: G = 3804.7 MiB (3.72 GiB). The
+      # GOMEMLIMIT below (5529.6 MiB) sits 1724.9 MiB (1.68 GiB, 45%) above G, so G is 68.8%
+      # of it, and the limit itself is 2339.3 MiB above G.
+      #
+      # 6Gi was first chosen from an earlier run of the same harness (G about 3.9 GiB) whose
+      # raw records were lost; a fresh run re-measured every term and re-validated it. It is
+      # the default chosen with headroom over G, not the smallest limit that passed: 5Gi
+      # passed the same checks (25 cases) and 4Gi was not run. It was kept over 5Gi because,
+      # under the noise-sensitive G (4047.5 MiB, each per-request term at its largest over
+      # the 8, 6 and 5 GiB runs), 5Gi sits at 87.8% of 90% of its limit against 73.2% at 6Gi,
+      # and the 320 MiB baseline is assumed.
+      #
+      # G is sized from measurements in this range only: delta chains up to depth 50 of
+      # objects up to 32 MiB, a single object up to 96 MiB, up to 500,000 fetched objects and
+      # up to 200,001 advertised refs on the live and held paths (12,001 on the terminal
+      # path). Beyond that range memory is NOT bounded (deep delta chains, huge objects and a
+      # very large ref advertisement can still take the api past this limit and OOM-kill it),
+      # except the fetched-object count, which the 500,000 cap refuses as busy. Not run: a
+      # five-way mix at the object cap, a broker-only five-way mix on the depth-50 fixture
+      # and a ref-heavy mix.
       #
       # requests.memory above stays 320Mi, so the pod is burstable: running above that
-      # request raises the api's eviction risk under node memory pressure. Lowering this
-      # limit needs a re-measurement: see docs/configuration.md "API memory budget" and
-      # scripts/broker-mem-evidence.sh.
+      # request raises the api's eviction risk under node memory pressure. The evidence
+      # covers 5Gi and above; going below 5Gi, or raising a slot cap or a pack, object or
+      # advertisement limit, needs a re-measurement: see docs/configuration.md "API memory
+      # budget" and scripts/broker-mem-evidence.sh.
       #
       # The chart renders the api's GOMEMLIMIT as 90% of this limit (since #4910; 5798205849
       # bytes, ~5.4 GiB, at 6Gi), so the Go GC collects harder as the heap nears the limit

@@ -43,7 +43,8 @@ const (
 	packHeaderLen  = 12
 	packTrailerLen = 20
 
-	// The request store's settings (m5 confirms or tunes them): descriptors are kept open
+	// The request store's settings, the ones the #4910 memory evidence measured the budget with
+	// (ADR-0122; changing them needs a re-measurement): descriptors are kept open
 	// until release, objects above the threshold are streamed instead of read into memory, and
 	// the decoded-object cache is small because the disk is the store.
 	requestObjectCacheBytes = 8 * cache.MiByte

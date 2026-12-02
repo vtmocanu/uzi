@@ -4,7 +4,7 @@
 **Date**: 2026-10-12
 **Issue**: [vtmocanu/uzi#2545](https://github.com/vtmocanu/uzi/issues/2545)
 **Refs**: #2545, #3030, #2507, #1867, #1810, #1964 (and the #1296 custody model it extends)
-**Amended**: 2026-10-15 (#3030 terminal held publication V2)
+**Amended**: 2026-10-15 (#3030 terminal held publication V2); 2026-12-02 (#4910 disk-backed broker scratch)
 
 ## Context
 

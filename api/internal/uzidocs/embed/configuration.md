@@ -1615,8 +1615,13 @@ keys).
 
 The chart's default api memory limit is **6Gi** (`api.resources.limits.memory`, raised from
 `1Gi`), set from measurements and not from a rule of thumb: the measured budget `G` is 3.72 GiB
-and the default leaves headroom over it. `6Gi` is not the smallest limit that passed: `5Gi`
-passed the same checks, and `4Gi` was not run. `GOMEMLIMIT` is rendered at 90% of the limit
+and the default leaves headroom over it. `6Gi` was first chosen from an earlier run of the same
+harness (`G` about 3.9 GiB) whose raw records were lost; a fresh run then re-measured every term
+and re-validated it (`G` 3804.7 MiB). `6Gi` is not the smallest limit that passed: `5Gi` passed
+the same checks, and `4Gi` was not run. `6Gi` was kept over `5Gi` because, with each `P` term
+taken at its largest over the 8, 6 and 5 GiB sets (`G` 4047.5 MiB, see "Noise" below), `5Gi` sits
+at 87.8% of 90% of its limit against 73.2% at `6Gi`, and `B` = 320 MiB is an assumed,
+unmeasured baseline. `GOMEMLIMIT` is rendered at 90% of the limit
 (`5798205849` bytes, about 5.4 GiB; see [API memory limit and `GOMEMLIMIT`](#api-memory-limit-and-gomemlimit-issue-4910)).
 `api.resources.requests.memory` stays `320Mi`, so the pod is Burstable: the scheduler places it
 by the request, and running above the request raises its eviction risk under node memory
@@ -1629,7 +1634,7 @@ plus up to four held or terminal publications**, overlapping.
 
 | Route | Admission | Beyond the cap |
 |---|---|---|
-| Live checkpoint publish, `POST /api/worker/runs/{id}/publish` | One upload at a time per api process | A request waits up to 3 s for the slot. If it is still taken, the body is drained (capped at the 64 MiB pack limit, discarded as it arrives) and the answer is `200` `{"published": false, "ref": "", "skipped": "busy"}`. It is not queued beyond that wait. |
+| Live checkpoint publish, `POST /api/worker/runs/{id}/publish` | One upload at a time per api process | A request waits up to 3 s for the slot. If it is still taken, the body is drained (capped at the 64 MiB pack limit, discarded as it arrives). Only a completed drain answers `200` `{"published": false, "ref": "", "skipped": "busy"}`: an upload over the cap answers `413` and a drain that stalls past the upload deadline answers `408`. It is not queued beyond that wait. |
 | Held publication and terminal preservation, `POST /api/worker/runs/{id}/held-publication` and `.../terminal-preservation` | One pool of 4 per api process, and one in flight per authenticated worker | `429` `busy` with `Retry-After: 5`, before the body is read (the broker's scratch can also refuse a request after it; see [When the scratch is full](#when-the-scratch-is-full-busy)). |
 
 The live slot is taken before the body is read and held until the publish returns (its
@@ -1651,13 +1656,14 @@ every 10 ms, so the Go heap and the cgroup's memory are recorded separately.
 - **Gate** is `anon + shmem + kernel + sock + file_dirty + file_writeback`: the memory the
   kernel cannot simply drop. `memory.peak` is the kernel's own high-water mark and also counts
   clean page cache.
-- **Δ** is a peak minus the container's own idle baseline (12.7 to 18.1 MiB in the
-  scratch-write control's records, both trees).
+- **Δ** is a peak minus the container's own idle baseline. The gate Δ subtracts the idle
+  gate (12.5 to 16.6 MiB in the scratch-write control's records, both trees); the idle
+  `memory.current` in the same records is 12.7 to 18.1 MiB.
 - **Every figure is one sample.** The 25 cases of the confirmation selection (below) ran at
   8 GiB, 6 GiB and 5 GiB with the same binary and fixtures, and the same case differs between
   those sets by up to 131.4 MiB in gate Δ (`mix-a`) and 130.9 MiB in `memory.peak`
-  (`hmix-full-D50x32`). The seven cases that drive `G` and Δ_max (`hmix-full-D50x32`,
-  `hmix-full-O64`, `mix-a`, `mix-d` and the three depth-50 singles) vary by 4.3% to 10.4% of
+  (`hmix-full-D50x32`). The six cases that drive `G` and Δ_max (the three depth-50 singles,
+  `hmix-full-D50x32` and, for `P_svc`, `hmix-full-O64` and `mix-c`) vary by 3.3% to 10.4% of
   their mean gate Δ between the sets, and the largest relative range of any case is 12.3%.
   The comparison column is the in-memory object store this change replaced, built from the
   commit before it.
@@ -1667,6 +1673,11 @@ every 10 ms, so the Go heap and the cgroup's memory are recorded separately.
   cases each, all valid; see "Confirmation") and, with the in-memory store, a 1 GiB pass of the
   singles, the broker mixes, the scratch-write control and the self-test (15 cases per tree;
   one candidate record was invalid and its rerun is valid). `4Gi` was not run.
+- **The scratch budget was the broker's built-in default**, 2 GiB in total and 1 GiB per
+  request (the harness leaves it unconfigured), not the chart's 1 GiB total and per-request
+  budget at the default `sizeLimit`. The five-way mixes' scratch peaked at 616.0 MiB, which
+  fits under 1 GiB, and no case was refused for scratch (the `busy` answers in `hmix-live4`
+  and `hmix-live4p` are the live slot's); nothing was run on the chart's budget.
 - The environment was one Linux 6.12 host (ext4 scratch, Go 1.27.4, transparent huge pages
   `always`). The containers saw 24 CPUs (`GOMAXPROCS` 24, no CPU cap). Page-cache behavior
   depends on the kernel and filesystem, so treat the page-cache figures as that host's.
@@ -1702,18 +1713,18 @@ the fetch. The handler-level cases (`hmix-*`, `hterm-*`) fetch the same depth-50
 their records carry no installed-depth measurement of their own. The in-memory store installs
 no pack, so the comparison column has no installed depth.
 
-**Terminal body decode.** A terminal-preservation body of the largest valid size is decoded in
-memory before the broker sees its pack. The harness reports the peak up to the end of that
-decode apart from the whole request's peak. On the candidate at 8 GiB, with the escaped body
-(90,522,967 bytes, 1,601,802 escaped characters), the decode phase reaches a gate Δ of 287.1
-MiB on the 64 MiB-tip fixture and 291.6 MiB on the depth-50 fixture, against 190.3 and 192.6
-MiB for the same pack in a plain body (82,513,957 bytes): the escaped body costs 96.8 and 99.0
-MiB more during the decode. The whole requests peak higher, at 422.0 and 633.5 MiB (escaped)
-and 445.6 and 616.9 MiB (plain), so the decode phase is 68%, 46%, 43% and 31% of the whole
-request's gate Δ (escaped 64 MiB-tip, escaped depth-50, plain 64 MiB-tip, plain depth-50). The
-decode-phase heap Δ is 337.5 MiB (escaped) and 251.2 MiB (plain) against 392.9, 571.4, 384.0
-and 574.9 MiB for the whole requests. Both bodies reached the broker, and the decoded pack was
-identical to the one sent.
+**Terminal body decode.** A terminal-preservation body is decoded in memory before the broker
+sees its pack. The harness reports the peak up to the end of that decode apart from the whole
+request's peak. On the candidate at 8 GiB, with the escaped body (90,522,967 bytes, 1,601,802
+escaped characters; within 4,097 bytes of the 90,527,064-byte body cap), the decode phase
+reaches a gate Δ of 287.1 MiB on the 64 MiB-tip fixture and 291.6 MiB on the depth-50 fixture,
+against 190.3 and 192.6 MiB for the same pack in a plain body (82,513,957 bytes): the escaped
+body costs 96.8 and 99.0 MiB more during the decode. The whole requests peak higher, at 422.0
+and 633.5 MiB (escaped) and 445.6 and 616.9 MiB (plain), so the decode phase is 68%, 46%, 43%
+and 31% of the whole request's gate Δ (escaped 64 MiB-tip, escaped depth-50, plain 64 MiB-tip,
+plain depth-50). The decode-phase heap Δ is 337.5 MiB (escaped) and 251.2 MiB (plain) against
+392.9, 571.4, 384.0 and 574.9 MiB for the whole requests. Both bodies reached the broker, and
+the decoded pack was identical to the one sent.
 
 ### The measured terms and the budget
 
@@ -1736,9 +1747,10 @@ gives 314.5.
 call and 1.25 MiB per call in a five-way mix. The full path (real handlers, real broker,
 production-wired service, Postgres) is larger: on the 64 MiB-tip fixture at 8 GiB, one live
 plus two held plus two terminal publications (`hmix-full-O64`) cost 220.4 MiB more than the
-broker-only mix of the same composition (`mix-c`): 1835339776 - 1604284416 = 231055360 B. The
-same pair measured 61.1 MiB more at 6 GiB and 127.4 MiB more at 5 GiB. It is the only
-same-composition pairing there is: no broker-only mix ran on the depth-50 fixture. The gap
+broker-only mix of the same composition started together (`mix-c`): 1835339776 - 1604284416 =
+231055360 B. The same pair measured 61.1 MiB more at 6 GiB and 127.4 MiB more at 5 GiB. `mix-d`,
+the same composition staggered 100 ms, gives gaps of 88.0, -34.3 and 99.6 MiB at 8, 6 and 5 GiB,
+smaller than the 220.4 used. No broker-only mix ran on the depth-50 fixture. The gap
 contains everything the handlers add beyond the service (the HTTP body read, the JSON decode
 and the terminal-body decode), not the service alone, and the evidence does not isolate the
 cause. The budget uses the largest gap spread over the five calls, 231055360 / 5 = 46211072 B =
@@ -1750,7 +1762,8 @@ call) the same formula gives `G` = 3590.6 MiB (3.51 GiB), so this choice adds 21
 ```text
 Δ_additive = (P_live + P_svc) + 4 × (max(P_held, P_term) + P_svc)
            = (706.5 + 44.07) + 4 × (639.4 + 44.07)          = 3484.7 MiB
-Δ_max      = the largest Δ over every measured case         = 3092.9 MiB
+Δ_max      = the largest Δ over every candidate case except
+             selftest-oom and control-scratchwrite          = 3092.9 MiB
 G          = B + max(Δ_additive, Δ_max) = 320 + 3484.7      = 3804.7 MiB  (3.72 GiB)
 ```
 
@@ -1773,7 +1786,10 @@ and `G` = 4047.5 MiB (3.95 GiB). That is 73.2% of 90% of `6Gi`, 87.8% of 90% of 
 109.8% of 90% of `4Gi`, and its smallest passing limit is 4497.2 MiB (4.39 GiB).
 
 **Against the limit.** The budget is held to the rule that `G` must not exceed 90% of the
-limit, that no case's `memory.peak` exceeds 90% of it, and that no case is OOM-killed. The
+limit, that no case's `memory.peak` exceeds 90% of it, and that no case is OOM-killed or
+records a `memory.events` `oom` count. The harness self-test (`selftest-oom`) is excluded from
+the last two: it is killed on purpose and reaches the limit by design, with `memory.peak` at
+100% of it in every set. The
 smallest limit that satisfies the first rule is `G / 0.9` = 4227.4 MiB = 4.13 GiB (the next
 whole GiB is `5Gi`).
 
@@ -1791,7 +1807,7 @@ At `6Gi`, `GOMEMLIMIT` (5529.6 MiB) is 1724.9 MiB (1.68 GiB) above `G`, and the 
 **Confirmation.** The disk-store build was run at container limits of 5 GiB, 6 GiB and
 8 GiB (`GOMEMLIMIT` at 90% of each):
 
-| Container limit | Cases | OOM outside the harness self-test | `memory.events` `high` and `max` | `pgscan` | Highest `memory.peak` |
+| Container limit | Cases | OOM outside the harness self-test | `memory.events` `high` and `max` | `pgscan` | Highest `memory.peak`, excluding `selftest-oom` |
 |---|---|---|---|---|---|
 | `5Gi` | 25 | none | 0 | 0 | 3085.5 MiB, 60.3% of the limit (the full-path mix on the depth-50 fixture) |
 | `6Gi` | 25 | none | 0 | 0 | 3098.1 MiB, 50.4% of the limit (the same case) |
@@ -1802,7 +1818,8 @@ singles, the four broker mixes, the scratch-write control, the harness self-test
 handler-level mix cases (`hmix-live4`, `hmix-live4p` and `hmix-full`, each on the 64 MiB-tip and
 the depth-50 fixtures) and the four terminal-body cases. A deliberately OOM-killed case (the
 self-test) at each limit checks that the harness detects a kill: it recorded one OOM kill at
-every limit run. The `events` and `pgscan` columns exclude it.
+every limit run. The `events`, `pgscan` and `memory.peak` columns exclude it; it reaches the
+limit by design, so its `memory.peak` is 100% of the limit.
 
 **Why not `1Gi`.** At the previous 1Gi limit the first rule fails by a wide margin: `G` is
 412.8% of 90% of 1 GiB (921.6 MiB), 389.6% with the stub `P_svc`. The maintainer raised the
@@ -1829,35 +1846,39 @@ their peak (615.7 MiB of file pages). A scratch file's page cache cannot exceed 
 so the cache is bounded in practice by the bytes in the scratch, at most
 `UZI_BROKER_SCRATCH_BYTES` (1 GiB at the chart default); this is derived, not a measured
 ceiling. At a `1Gi` limit the control completed with reclaim: `memory.peak` pinned at
-1024.0 MiB, 4,133 `max` events and 263,616 reclaimed pages, no OOM. At that peak 918.9 MiB of
-its 982.9 MiB of file pages were clean (13.8 MiB dirty, 50.2 MiB in writeback), so its gate Δ
-was 240.5 MiB. The in-memory store's control did the same (4,101 `max` events). That is one
+1024.0 MiB, 4,133 `max` events and 263,616 reclaimed pages, no OOM. Its gate peak (gate Δ
+240.5 MiB) held 752.0 MiB of 963.6 MiB of file pages clean (79.9 MiB dirty, 131.7 MiB in
+writeback). At its `memory.current` peak, a different sample, 918.9 MiB of 982.9 MiB of file
+pages were clean (13.8 MiB dirty, 50.2 MiB in writeback) and the gate Δ was 88.3 MiB. The
+in-memory store's control did the same (4,101 `max` events). That is one
 run per tree on one kernel and filesystem, not a guarantee that dirty scratch pages are always
 written back as fast as they are produced.
 
 ### Tested range and what is not bounded
 
-The budget holds **within the tested range only**. R1 and R8 are residual risks, described
-under the table:
+The budget is sized from measurements in the ranges below, not from a bound on memory, and
+the axes were measured one at a time except where the overlap row names a mix. R1 and R8 are
+residual risks, described under the table:
 
 | Axis | Tested up to | Beyond it |
 |---|---|---|
-| Delta chain depth | 50 (depth 1, 10 and 50). The depth is measured on the pack the api installed, for every broker-level record with a chain; the handler-level cases fetch the same depth-50 fixture but carry no installed-depth figure of their own. | **Not bounded** (R1). |
-| Largest object | 96 MiB (a single blob, incompressible and compressible) | **Not bounded** (R1). |
+| Delta chain depth | 50 (depth 1, 10 and 50), measured only with objects of 8 and 32 MiB. The depth is measured on the pack the api installed, for every broker-level record with a chain; the handler-level cases fetch the same depth-50 fixture but carry no installed-depth figure of their own. | **Not bounded** (R1). |
+| Largest object | 96 MiB, measured as a single blob without a delta chain (incompressible and compressible); a chain was measured only with objects up to 32 MiB | **Not bounded** (R1). |
 | Fetched objects | 500,000, the broker's cap, measured directly (499,990 on the terminal path, the largest snapshot its walk completes) | Bounded by the cap: a base snapshot declaring more gets `busy`. About 257 MB of heap per request at the cap (245.0 MiB measured). |
 | Fetched tip bytes | 256 MiB of 64 KiB blobs | Flat on the heap in this series; the per-request scratch budget (1 GiB) bounds the disk. |
 | Advertised refs | 200,001 (about 348 B each) on the live and held paths; 12,001 on the terminal path, whose discovery is capped at 1 MiB of advertisement | **Not bounded** on the live and held paths (R8). |
 | Uploaded worker pack | About 59 MiB, near the 64 MiB cap, and a 49,104-object pack (the cap is 50,000 objects) | The 64 MiB and 50,000-object caps. |
-| Terminal request body | An escaped body of the largest valid size (about 90.5 MB), decoded in the handler before the broker | The body cap. |
+| Terminal request body | An escaped body within 4,097 bytes of the body cap (90,522,967 of 90,527,064 bytes), decoded in the handler before the broker | The body cap. |
 | Overlap | One live with two held and two terminal, through the real handlers, broker and service (`hmix-full`, on the 64 MiB-tip and depth-50 fixtures); one live with four held or terminal, broker only (`mix-a` to `mix-d`, 64 MiB-tip fixture); four simultaneous live uploads through the real handlers, in two variants (below) | The slot caps above. |
 
 The two live-only overlap cases, `hmix-live4` and `hmix-live4p`, each send four live uploads of
 a near-cap pack at once, on the 64 MiB-tip and the depth-50 fixtures:
 
 - **`hmix-live4`** is the original 4-upload case, narrower than production. The slot wait is
-  forced to 0, the first upload goes 400 ms ahead and the other three wait until it is
-  answered, so one is admitted and three are drained busy, with all four active at the peak.
-  On the candidate at 8 GiB its gate Δ is 383.1 MiB (64 MiB-tip) and 678.2 MiB (depth-50).
+  forced to 0 and the first upload goes 400 ms ahead. The other three uploads are sent and
+  refused at once, and their bodies stall after 1 MiB until the first is answered, so one is
+  admitted and three are drained busy, with all four active at the peak. On the candidate at
+  8 GiB its gate Δ is 383.1 MiB (64 MiB-tip) and 678.2 MiB (depth-50).
 - **`hmix-live4p`** is an added variant at production timing: the service's own 3 s slot wait,
   all four uploads started together and none held back. How many are admitted depends on how
   long the admitted publish takes against that wait, so the counts are recorded and not
@@ -1875,10 +1896,11 @@ fixture, against 383.1, 391.8, 678.2 and 673.2 MiB on the disk store.
   fetched object whole and recurses through delta chains, one buffer per level, up to a depth
   of 4095. The scratch budget counts disk, not heap, and the 500,000-object cap bounds only
   the count term. A repository with deep delta chains or very large objects can take the api
-  past its limit and OOM-kill it. A five-way mix at the object cap was not run, and neither
-  was a broker-only five-way mix on the depth-50 fixture (the five-way mixes ran on the
-  64 MiB-tip fixture); the additive budget covers the cap by sum (five times the largest single
-  at the cap, 433.9 MiB, is 2169.6 MiB, 2.1 GiB), which is a derived bound.
+  past its limit and OOM-kill it. A five-way mix at the object cap was not run, neither was a
+  broker-only five-way mix on the depth-50 fixture (the broker-only five-way mixes ran on the
+  64 MiB-tip fixture), and no five-way mix ran on a ref-heavy fixture; the additive budget
+  covers the cap by sum (five times the largest single at the cap, 433.9 MiB, is 2169.6 MiB,
+  2.1 GiB), which is a derived bound.
 - **R8: the ref advertisement is decoded without a bound** on the live and held paths. About
   348 B of heap per advertised ref (347.6) was measured at 200,001 refs. Above that count the
   term is unbounded and unmeasured.
@@ -1891,10 +1913,11 @@ The full decision record, the risks R1 to R8 and the alternatives are in
 
 ### Lowering the limit, or raising a slot cap
 
-The evidence supports limits of 5Gi and above: `5Gi`, `6Gi` and `8Gi` were run and passed all
-three rules. `4Gi` was not run, and its `G` share (103.2%) fails the first rule. Run the
-harness again before you go below `5Gi`, or before you raise a slot cap or a pack, object or
-advertisement limit. It needs Docker, git (with `http-backend`) and the Go toolchain on a
+The evidence covers limits of 5Gi and above: `5Gi`, `6Gi` and `8Gi` were run and passed all
+three rules (`selftest-oom` is excluded from the second and third, as above). `4Gi` was not
+run, and its `G` share (103.2%) fails the first rule. Going below
+`5Gi`, or raising a slot cap or a pack, object or advertisement limit, needs a re-measurement:
+run the harness again first. It needs Docker, git (with `http-backend`) and the Go toolchain on a
 Linux host with at least as much free memory as the limit you test; it builds static test
 binaries, starts a throwaway Postgres container for the full-path cases and removes only what
 it created, by exact name.
@@ -1917,9 +1940,11 @@ records. `Δ_max` is the largest over every record except `selftest-oom` and
 less the request bodies it loads, divided by five), and the full-path `P_svc` from the gap
 between the `hmix-full-O64` and `mix-c` records, divided by five (the matrix has no broker-only
 mix on the depth-50 fixture to pair with `hmix-full-D50x32`). Then apply the formula above and
-check that `G` is at most 90% of the limit, that every `kernel.memory_peak_bytes` is at most
-90% of it, and that no case other than `selftest-oom` has the `outcome` `oom_killed`. The
-script's own header
+check that `G` is at most 90% of the limit, and that in every case other than `selftest-oom`
+(which reaches the limit by design, so its `memory.peak` is 100% of it) `kernel.memory_peak_bytes`
+is at most 90% of the limit, the `outcome` is not `oom_killed`, and `kernel.events.oom` and
+`kernel.events.oom_kill` are both zero (the `outcome` records only a kill, so an `oom` count
+without one shows only in the events). The script's own header
 documents every option. It runs one case at a time; keep the host otherwise idle while it
 does, so other work does not skew the figures.
 
