@@ -13,13 +13,17 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/settings/settingstest"
 	"github.com/vtmocanu/uzi/api/internal/store"
-	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
 // evalHoldoutCancelBody is the one cancel input the ordinary-run control and the
 // holdout refusal both send, so the only difference between the two requests is the
 // run they target.
 const evalHoldoutCancelBody = `{"kind":"cancel"}`
+
+// evalRefusalGuidance is the approved wording of the eval-controlled-run refusal, pinned as a
+// literal rather than read from the production sentinel so a reworded or trial-only message
+// fails the tests that use it.
+const evalRefusalGuidance = "this run is controlled through its eval; to stop it, cancel the eval"
 
 // The three snapshots one refused input must leave untouched.
 const (
@@ -116,8 +120,8 @@ func TestCreateRunInputRefusesEvalHoldoutLiveDB(t *testing.T) {
 			if reason != "eval_input_not_allowed" {
 				t.Errorf("reason = %q, want eval_input_not_allowed (body %s)", reason, rec.Body)
 			}
-			if message != workersvc.ErrEvalInputNotAllowed.Error() || !strings.Contains(message, "eval") {
-				t.Errorf("error = %q, want %q naming the eval", message, workersvc.ErrEvalInputNotAllowed.Error())
+			if message != evalRefusalGuidance {
+				t.Errorf("error = %q, want %q", message, evalRefusalGuidance)
 			}
 
 			for _, row := range []struct {
