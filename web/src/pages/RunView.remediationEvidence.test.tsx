@@ -82,6 +82,7 @@ it.each([
   ["the provider key", { ...providerKey, attribution: "commit_hit" }, "exact-value match of the provider key · commit 0123456789ab · Path withheld."],
   ["a named run variable", { ...runEnv, variable: "DEPLOY_TOKEN", attribution: "scanned_tip" }, "exact-value match of run variable DEPLOY_TOKEN · commit 0123456789ab · scanned tip, introducing commit unknown · Path withheld."],
   ["an unnamed run variable", { ...runEnv, attribution: "commit_hit" }, "exact-value match of a run variable · commit 0123456789ab · Path withheld."],
+  ["a null run variable", { ...runEnv, variable: null, attribution: "commit_hit" }, "exact-value match of a run variable · commit 0123456789ab · Path withheld."],
   ["a variable on the provider key rule", { ...providerKey, variable: "IGNORED_NAME", attribution: "commit_hit" }, "exact-value match of the provider key · commit 0123456789ab · Path withheld."],
 ])("finding_on_source with %s renders its line", (_name, finding, line) => {
   render(view(parked("secret_remediation_active", {
