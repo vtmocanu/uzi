@@ -1708,6 +1708,17 @@ uzi run recovery <run-id> [--json]
   verified available capture. See [terminal record authentication failures](run-recovery.md#when-a-terminal-record-fails-authentication-after-restart)
   for negotiated reporting, retained source, and positive custody cleanup after settlement.
 
+- For your own run held at `retained_recovery_adoption_failed` with detail
+  `secret_remediation_active` or `remediation_proof_unknown`, both views also print, under the
+  hold table, `run <run-id> remediation reason: <reason> · <sentence>` and, for a finding,
+  `run <run-id> remediation finding: <line>` (never a path or a value; the text is the
+  `REMEDIATION_REASON` and `REMEDIATION_FINDING` text of
+  [Retained recovery adoption failed](#retained-recovery-adoption-failed)). With the evidence not
+  yet stored the reason line is the fixed fallback sentence. `--json` adds `recovery_wait_reason`
+  and `recovery_wait_finding` to that run's hold rows, exactly as the API sent them (omitted when
+  it sent none). The admin run debug views (`--user`, another user's run) never show this
+  owner-only evidence.
+
 When a capture-less hold is genuinely not worth keeping, discard that one exact held
 source:
 
@@ -1858,7 +1869,8 @@ cross-user read writes one audit log line.
 - **`uzi run recovery --user <uuid>`** lists that user's open custody holds, owner-wide; with `--json` it
   prints the whole holds DTO (aggregate plus every hold, settled ones included), as the no-argument
   `--json` does. `--user` takes the full user UUID, no run id. Without `--json` it also prints a
-  one-line read-only notice on stderr.
+  one-line read-only notice on stderr. Neither this form nor the run-id form below shows the
+  owner-only [remediation reason and finding](#retained-recovery-adoption-failed) of a held run.
 - **`uzi run recovery <run-id>`** on a foreign run lists that run's holds and capture metadata. The
   holds are shown only when the run's capture metadata read succeeds as an admin debug read
   (`admin_debug_read: true`); if that read fails the result is empty, as for a run you cannot read.
@@ -5067,6 +5079,51 @@ The run's `recovery_wait_detail` (shown by `uzi run get --json`) can qualify the
   the output says so and Resume stays available.
 - absent: unclassified; the generic guidance above applies. The #4058 and #3644 holds
   stay unclassified.
+
+**What was flagged (#4918).** On the first two details only, the run owner's single-run
+read also says which proof stopped adoption. `uzi run get --json` carries
+`recovery_wait_reason` (`finding_on_source`, `restricted_root_reachable`,
+`restricted_root_on_related_tip` or `proof_unavailable`) and, with the first three
+reasons, `recovery_wait_finding`: `commit` (12 hex characters), and, when the worker knew them,
+`detector` (`gitleaks_rule` or `exact_value`), `rule_id`, `attribution`
+(`commit_hit`, `object_history`, `scanned_tip`, `path_change` or `detector_commit`), the
+`variable` NAME of a run variable and `more` (further findings, 1 to 999). There is no
+path and no value field. The fields are owner-only: a non-owner admin, a list, a
+summary and the Slack card never carry them. The human views draw them from the same
+values:
+
+- `uzi run get` prints a `REMEDIATION_REASON` row, `<reason> · <sentence>`, and for an
+  active reason a `REMEDIATION_FINDING` row (omitted for `proof_unavailable`). The
+  sentences are: "A secret-scan finding on the retained source." (`finding_on_source`),
+  "A restricted commit is reachable from the retained source."
+  (`restricted_root_reachable`), "A restricted commit is reachable from a related tip
+  the guard must prove." (`restricted_root_on_related_tip`) and "The remediation proof
+  was unavailable (missing, untrusted, unknown or stale)." (`proof_unavailable`).
+- The finding line joins its fields with ` · `. For `finding_on_source` it is
+  `<detector> · commit <commit> [· <qualifier>] · path withheld [· and <N> more]`; for a
+  restricted commit, `restricted commit <commit> · earlier finding: <detector>
+  [· <qualifier>] · path withheld`, or `restricted commit <commit> · detector unavailable
+  · path withheld` when only the commit is known. The detector reads `Gitleaks rule
+  <rule_id>`, `exact-value match of the provider key`, `exact-value match of run variable
+  <NAME>` or `exact-value match of a run variable`. The qualifier follows the commit
+  only when the worker could not tell it introduced the value: `commit returned by
+  object-history lookup` (`object_history`), `scanned tip, introducing commit unknown`
+  (`scanned_tip`) or `commit changes this path, introducing commit unknown`
+  (`path_change`); `commit_hit` and `detector_commit` carry none. The path is always
+  withheld.
+- Evidence the API has not stored (it is written after the park is acknowledged, so it can
+  lag the park or be missing), an unknown reason or a hold the worker could not classify
+  shows `Reason not shown: not recorded for this hold, or visible to the run owner only.`
+  as the reason and no finding row. An active reason without a record shows `Finding not
+  recorded (detector and commit unavailable).`; a record this CLI does not recognise shows
+  `Finding record in an unrecognised format.` and prints none of its values.
+- The TUI recovery pane shows the same sentence and finding line, wrapped to the pane's
+  width. `uzi run logs --follow` prints them once in its hold notice, when it first sees the
+  park; if it reads the run before the evidence is stored it prints the fallback, and a later
+  `uzi run get` or the TUI shows the evidence.
+- A run with no detail, the #4058 and #3644 holds and `source_end_declined` show none of
+  this and keep their generic text. [`uzi run recovery`](#reviewing-and-resolving-held-work-uzi-run-recovery--uzi-run-discard)
+  prints the same lines.
 
 Default wait and log follow stop for this owner decision, and the TUI marks
 NEEDS YOU. Explicit `--until` keeps its selected status set. See

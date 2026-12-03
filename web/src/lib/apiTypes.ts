@@ -4316,6 +4316,23 @@ export interface WeeklyLimitSummary {
   credential_label: string;
 }
 
+/** Issue #4918: the closed set of adoption-refusal evidence reasons. */
+export type RecoveryWaitReason =
+  | "finding_on_source"
+  | "restricted_root_reachable"
+  | "restricted_root_on_related_tip"
+  | "proof_unavailable";
+
+/** Issue #4918: the one redacted finding record of an adoption-refusal park (Go RecoveryWaitFindingDTO). */
+export interface RecoveryWaitFinding {
+  commit: string;
+  detector?: "gitleaks_rule" | "exact_value";
+  rule_id?: string;
+  attribution?: "commit_hit" | "object_history" | "scanned_tip" | "path_change" | "detector_commit";
+  variable?: string;
+  more?: number;
+}
+
 export interface Run {
   /** PRD #4416 M2: the variables the current claim delivered (names only, owner-only). */
   injected_env?: RunInjectedEnvVar[];
@@ -4904,6 +4921,17 @@ export interface Run {
    *  proof could not be verified; a retry may help. Null, absent or any other value selects the
    *  generic adoption-failure copy and never permits adoption. Never render the raw string. */
   recovery_wait_detail?: "source_end_declined" | "secret_remediation_active" | "remediation_proof_unknown" | null;
+  /** Issue #4918: diagnostics-only evidence of an adoption-refusal park, run owner only on the
+   *  single-run read (never a list, a summary or a card). `recovery_wait_reason` says which proof
+   *  stopped adoption; it pairs with `recovery_wait_detail` ("proof_unavailable" with
+   *  "remediation_proof_unknown", the other three with "secret_remediation_active"). Render a known
+   *  value and ignore an unknown one; never print a raw string. Nothing is decided from it. */
+  recovery_wait_reason?: RecoveryWaitReason;
+  /** Issue #4918: one redacted finding record for the three active reasons. Never a path.
+   *  `commit` is a 12-character lowercase hex prefix. `detector`, `rule_id` and `attribution`
+   *  come together or not at all (a commit alone is a restricted root); `variable` names a secret
+   *  run environment variable and never a value; `more` counts further findings (1 to 999). */
+  recovery_wait_finding?: RecoveryWaitFinding;
   /** Issue #1324: which part of the run a `recovery_wait` park interrupted. "publication"
    *  is a forge outage met while publishing: the run keeps its publication intent and
    *  resumes publication only. Null for every other park. Render an unrecognised value
@@ -5506,6 +5534,7 @@ export interface RunListItem extends Run {
 export type RunSummaryItem = Omit<
   RunListItem,
   "plan_md" | "repo_agents" | "repo_agent_source_commit" | "issue_description" | "preserved_patch" | "injected_env"
+  | "recovery_wait_reason" | "recovery_wait_finding"
   | "reset_state_digest" | "milestone_reconciliations" | "milestone_reconciliations_next_before_gate_revision"
   | "semantic_gate" | "completion_pending" | "semantic_drift"
   | "capability_provenance" | "lead_config" | "created_issues"

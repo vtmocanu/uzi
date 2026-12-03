@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import type { BoundaryProcessSpawner } from "../src/git.js";
 import {
-  GitCache, retainedAdoptionRefusal, annotateRetainedSuccessorError, type FetchAgentBranchOptions,
+  GitCache, retainedAdoptionRefusal, retainedAdoptionRoot, annotateRetainedSuccessorError, type FetchAgentBranchOptions,
   type PositiveOwedCandidateContext,
 } from "../src/git.js";
 import { formatAttemptId } from "../src/attempt-path.js";
@@ -87,6 +87,13 @@ beforeEach(async () => {
 });
 afterEach(() => fx.cleanup());
 
+test("retainedAdoptionRoot reads only a root recorded on an Error, and nothing else", () => {
+  assert.equal(retainedAdoptionRoot(new Error("x")), undefined);
+  assert.equal(retainedAdoptionRoot(annotateRetainedSuccessorError(new Error("x"), "remediation_active")), undefined, "the class alone names no root");
+  assert.equal(retainedAdoptionRoot("a".repeat(40)), undefined);
+  assert.equal(retainedAdoptionRoot(undefined), undefined);
+});
+
 test("retainedAdoptionRefusal maps only the two remediation reasons", () => {
   assert.equal(retainedAdoptionRefusal(annotateRetainedSuccessorError(new Error("x"), "remediation_active")), "secret_remediation_active");
   assert.equal(retainedAdoptionRefusal(annotateRetainedSuccessorError(new Error("x"), "remediation_proof_unknown")), "remediation_proof_unknown");
@@ -95,11 +102,12 @@ test("retainedAdoptionRefusal maps only the two remediation reasons", () => {
   assert.equal(retainedAdoptionRefusal("remediation_active"), undefined);
 });
 
-test("a flagged ancestor of the owned source refuses with the same message, classified active", async () => {
-  const { reservation } = await activeScene();
+test("a flagged ancestor of the owned source refuses with the same message, classified active, naming that root", async () => {
+  const { q, reservation } = await activeScene();
   const error = await refusal(admit, reservation.attempts);
   assert.equal(error.message, "remediation adoption source still restricted");
   assert.equal(retainedAdoptionRefusal(error), "secret_remediation_active");
+  assert.equal(retainedAdoptionRoot(error), q, "the restricted root that is still reachable");
 });
 
 test("an unknown ancestry probe with no ancestor found is classified proof unknown", async t => {
@@ -110,6 +118,7 @@ test("an unknown ancestry probe with no ancestor found is classified proof unkno
   const error = await refusal(admit, reservation.attempts);
   assert.equal(error.message, "remediation adoption source still restricted");
   assert.equal(retainedAdoptionRefusal(error), "remediation_proof_unknown");
+  assert.equal(retainedAdoptionRoot(error), undefined, "an unknown proof names no root");
 });
 
 test("an ancestor found after an unknown probe still classifies active", async t => {
@@ -124,6 +133,7 @@ test("an ancestor found after an unknown probe still classifies active", async t
     floor === q1 && tip === d ? "unknown" : real(b, floor, tip));
   const error = await refusal(admit, reservation.attempts);
   assert.equal(retainedAdoptionRefusal(error), "secret_remediation_active");
+  assert.equal(retainedAdoptionRoot(error), q2, "the ancestor that was found, not the root that probed unknown");
 });
 
 // An operation interrupted during an `unknown` probe says nothing about the evidence. The classifier's own refusal
@@ -178,6 +188,7 @@ for (const how of ["deadline", "boundary-abort"] as const) {
     assert.ok(error, "the classifier's own refusal surfaced");
     assert.equal(error.message, "remediation adoption source still restricted");
     assert.equal(retainedAdoptionRefusal(error), undefined);
+    assert.equal(retainedAdoptionRoot(error), undefined);
   });
 
   test("a replacement-ancestry probe answering unknown after the " + how + " fired yields no class", async t => {
@@ -207,12 +218,13 @@ test("the git refusals that are not remediation classes stay unclassified", asyn
 });
 
 test("crash rediscovery classifies a blocked adoption_failed journal and writes nothing", async () => {
-  const { reservation } = await activeScene();
+  const { q, reservation } = await activeScene();
   await cache.blockRecoveryEpisode(bare, BRANCH, KEY, source(), "adoption_failed", reservation);
   const journalBefore = raw();
   const configBefore = git(bare, "config", "--local", "--list");
   const refsBefore = git(bare, "for-each-ref");
-  assert.equal(await cache.classifyBlockedRemediationAdoption(bare, BRANCH, KEY, source()), "secret_remediation_active");
+  assert.deepEqual(await cache.classifyBlockedRemediationAdoption(bare, BRANCH, KEY, source()),
+    { refusal: "secret_remediation_active", root: q });
   assert.equal(raw(), journalBefore, "journal bytes unchanged");
   assert.equal(git(bare, "config", "--local", "--list"), configBefore, "no ledger, pin or journal content written");
   assert.equal(git(bare, "for-each-ref"), refsBefore);
@@ -224,7 +236,8 @@ test("crash rediscovery classifies an unknown proof and never a clean source", a
   const real = cache.ancestry.bind(cache);
   const probe = t.mock.method(cache, "ancestry", async (b: string, floor: string, tip: string) =>
     floor === q && tip === d ? "unknown" : real(b, floor, tip));
-  assert.equal(await cache.classifyBlockedRemediationAdoption(bare, BRANCH, KEY, source()), "remediation_proof_unknown");
+  assert.deepEqual(await cache.classifyBlockedRemediationAdoption(bare, BRANCH, KEY, source()),
+    { refusal: "remediation_proof_unknown" }, "an unknown proof names no root");
   probe.mock.restore();
 });
 
@@ -241,13 +254,14 @@ test("crash rediscovery gives no class for a captured, unblocked journal even wh
 });
 
 test("crash rediscovery reads the journal without legacy repair, so it can never append a ledger entry", async t => {
-  const { reservation } = await activeScene();
+  const { q, reservation } = await activeScene();
   await cache.blockRecoveryEpisode(bare, BRANCH, KEY, source(), "adoption_failed", reservation);
   // A repair-eligible journal needs fixtures this scene cannot build, so the read's own flag is pinned instead.
   const reads: unknown[][] = [];
   const checked = (cache as any).checkedRecovery.bind(cache);
   t.mock.method(cache as any, "checkedRecovery", async (...args: unknown[]) => { reads.push(args); return checked(...args); });
-  assert.equal(await cache.classifyBlockedRemediationAdoption(bare, BRANCH, KEY, source()), "secret_remediation_active");
+  assert.deepEqual(await cache.classifyBlockedRemediationAdoption(bare, BRANCH, KEY, source()),
+    { refusal: "secret_remediation_active", root: q });
   assert.ok(reads.length >= 1);
   assert.ok(reads.every(args => args[6] === false), "allowLegacyRepair is false on every read");
 });

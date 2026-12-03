@@ -289,6 +289,10 @@ func newRunLogsCmd(env Env, gf *globalFlags) *cobra.Command {
 								for _, evidence := range workerExhaustionEvidence(run) {
 									_, _ = fmt.Fprintln(env.Stderr, evidence)
 								}
+								// Issue #4918: what held the adoption, drawn from DTO values only.
+								for _, evidence := range remediationEvidenceLines(run) {
+									_, _ = fmt.Fprintln(env.Stderr, evidence)
+								}
 								if isOwnerRequiredWorkerHold(run) {
 									return drain()
 								}

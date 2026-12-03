@@ -70,7 +70,12 @@ func newRunRecoveryCmd(env Env, gf *globalFlags) *cobra.Command {
 			"A terminal_record_rejection of mac_failure is shown separately: " + terminalMACFailureCopy +
 			". JSON also includes this fixed diagnostic as terminal_rejection; disposition and archive availability remain independent.\n\n" +
 			"An additional read-only lookup of each held run shows its existing failure_reason when failed; " +
-			"an unavailable run lookup leaves custody unchanged and warns on stderr.\n\n" +
+			"an unavailable run lookup leaves custody unchanged and warns on stderr. For your own run held at " +
+			"retained_recovery_adoption_failed with detail secret_remediation_active or remediation_proof_unknown, " +
+			"the same lookup also prints `run <id> remediation reason:` and, for a finding, `run <id> remediation finding:` " +
+			"(the detector, the commit with how it was obtained, and \"path withheld\"; never a value or a path), " +
+			"and JSON adds recovery_wait_reason and recovery_wait_finding to that run's hold rows. The admin run debug " +
+			"views never show this owner-only evidence.\n\n" +
 			"Without a run id, --json emits the entire owner-wide aggregate and holds DTO, " +
 			"including settled holds. With a run id, --json emits each of the run's hold DTOs " +
 			"plus a `captures` array listing that hold's " +
@@ -156,6 +161,7 @@ func runRecoveryForUser(ctx context.Context, env Env, gf *globalFlags, c uzicli.
 	if err != nil {
 		return err
 	}
+	reasons = reasons.withoutRemediation()
 	if !gf.json {
 		_, _ = fmt.Fprintln(env.Stderr, adminRunDebugReadOnlyLine)
 	}
@@ -248,6 +254,7 @@ func runRecoveryWithoutOwnHold(ctx context.Context, env Env, gf *globalFlags, c 
 	if err != nil {
 		return err
 	}
+	reasons = reasons.withoutRemediation()
 	if !gf.json {
 		_, _ = fmt.Fprintln(env.Stderr, adminRunDebugReadOnlyLine)
 	}
@@ -265,18 +272,52 @@ func holdsOfRun(holds []apitypes.RecoveryCustodyHoldDTO, runID string) []apitype
 	return out
 }
 
-// recoveryNotes is what the per-run reads add to the recovery views: the failed runs' reasons
-// (also in --json) and the runs parked in a forge-auth-rejected publication hold (human text only).
-//
-// It is keyed by run id for a failure reason; a forge-auth hold is marked under the run id with
-// forgeAuthKeyPrefix, so the plain map shape (nil allowed) stays what the renderers take.
-type recoveryNotes map[string]string
+// recoveryNotes is what the per-run reads add to the recovery views, keyed by run id: the failed
+// runs' reasons (also in --json), the runs parked in a forge-auth-rejected publication hold (human
+// text only) and the remediation evidence of a run parked at an adoption refusal (issue #4918; the
+// DTO values in --json, the rendered copy in human output). A nil map is a valid empty value.
+type recoveryNotes map[string]recoveryNote
 
-const forgeAuthKeyPrefix = "forge-auth-rejected:"
+// recoveryNote is one run's entry in recoveryNotes.
+type recoveryNote struct {
+	failure     string
+	forgeAuth   bool
+	remediation *remediationNote
+}
 
-func (n recoveryNotes) failure(runID string) string { return n[runID] }
+// remediationNote keeps the raw DTO values of a run's evidence so --json carries them untouched
+// and the human form renders them through remediationEvidenceOf.
+type remediationNote struct {
+	reason  *string
+	finding *apitypes.RecoveryWaitFindingDTO
+}
 
-func (n recoveryNotes) forgeAuthRejected(runID string) bool { return n[forgeAuthKeyPrefix+runID] != "" }
+func (n recoveryNotes) failure(runID string) string { return n[runID].failure }
+
+func (n recoveryNotes) forgeAuthRejected(runID string) bool { return n[runID].forgeAuth }
+
+// remediationOf returns the evidence note of a run parked with a detail that carries one. The note
+// exists even when the server sent no reason or finding, so the human view can say so.
+func (n recoveryNotes) remediationOf(runID string) (remediationNote, bool) {
+	if r := n[runID].remediation; r != nil {
+		return *r, true
+	}
+	return remediationNote{}, false
+}
+
+// withoutRemediation drops the remediation evidence notes. The admin run debug views of another
+// user's holds (`--user`, and `run recovery <id>` for a run without an own hold) keep their
+// pre-#4918 output: the evidence is owner-only, so a non-owner read never has any to show.
+func (n recoveryNotes) withoutRemediation() recoveryNotes {
+	out := recoveryNotes{}
+	for id, note := range n {
+		note.remediation = nil
+		if note != (recoveryNote{}) {
+			out[id] = note
+		}
+	}
+	return out
+}
 
 // isForgeAuthRejectedHold reports a recovery_wait run in the publication phase held because the
 // forge rejected its credentials.
@@ -313,11 +354,16 @@ func recoveryFailureReasons(ctx context.Context, env Env, c uzicli.Client,
 			unavailable++
 			continue
 		}
+		var note recoveryNote
 		if run.Status == "failed" && run.FailureReason != nil && strings.TrimSpace(*run.FailureReason) != "" {
-			notes[h.RunID] = *run.FailureReason
+			note.failure = *run.FailureReason
 		}
-		if isForgeAuthRejectedHold(run) {
-			notes[forgeAuthKeyPrefix+h.RunID] = pubHoldForgeAuthRejected
+		note.forgeAuth = isForgeAuthRejectedHold(run)
+		if remediationEvidenceApplies(run) {
+			note.remediation = &remediationNote{reason: run.RecoveryWaitReason, finding: run.RecoveryWaitFinding}
+		}
+		if note != (recoveryNote{}) {
+			notes[h.RunID] = note
 		}
 	}
 	if unavailable > 0 {
@@ -328,6 +374,10 @@ func recoveryFailureReasons(ctx context.Context, env Env, c uzicli.Client,
 
 // printRecoveryFailureReasons prints one diagnostic per run even when several holds
 // share it. Human output folds untrusted fields with cellText; JSON retains DTO values.
+//
+// A run parked at an adoption refusal also gets its remediation evidence (issue #4918), rendered
+// from the DTO values alone: the closed-set reason and, for an active reason, the one redacted
+// finding. The fixed copy says when the server sent nothing to show.
 func printRecoveryFailureReasons(p *uzicli.Printer, holds []apitypes.RecoveryCustodyHoldDTO, notes recoveryNotes) {
 	seen := make(map[string]bool)
 	for _, h := range holds {
@@ -338,6 +388,14 @@ func printRecoveryFailureReasons(p *uzicli.Printer, holds []apitypes.RecoveryCus
 		if notes.forgeAuthRejected(h.RunID) && !seen["auth:"+h.RunID] {
 			p.Printf("run %s: %s\n", cellText(h.RunID), pubForgeAuthRejectedCopy)
 			seen["auth:"+h.RunID] = true
+		}
+		if n, ok := notes.remediationOf(h.RunID); ok && !seen["remediation:"+h.RunID] {
+			seen["remediation:"+h.RunID] = true
+			e := remediationEvidenceOf(n.reason, n.finding)
+			p.Printf("run %s remediation reason: %s\n", cellText(h.RunID), e.reasonCell())
+			if e.finding != "" {
+				p.Printf("run %s remediation finding: %s\n", cellText(h.RunID), e.finding)
+			}
 		}
 	}
 }
@@ -355,7 +413,7 @@ func renderOwnerRecovery(env Env, gf *globalFlags, dto apitypes.RecoveryCustodyH
 		}
 		rows := make([]recoveryOwnerHoldJSON, 0, len(dto.Holds))
 		for _, h := range dto.Holds {
-			rows = append(rows, recoveryOwnerHoldJSON{RecoveryCustodyHoldDTO: h, TerminalRejection: terminalRejectionCopy(h), FailureReason: notes.failure(h.RunID)})
+			rows = append(rows, ownerHoldJSON(h, notes))
 		}
 		return p.JSON(struct {
 			// Embed the response to preserve aggregate keys while enriching hold rows.
@@ -472,6 +530,19 @@ type recoveryOwnerHoldJSON struct {
 	apitypes.RecoveryCustodyHoldDTO
 	TerminalRejection string `json:"terminal_rejection,omitempty"`
 	FailureReason     string `json:"failure_reason,omitempty"`
+	// RecoveryWaitReason and RecoveryWaitFinding carry the run's DTO values untouched (issue #4918),
+	// present only for a run parked with remediation evidence the server sent.
+	RecoveryWaitReason  *string                          `json:"recovery_wait_reason,omitempty"`
+	RecoveryWaitFinding *apitypes.RecoveryWaitFindingDTO `json:"recovery_wait_finding,omitempty"`
+}
+
+// ownerHoldJSON is one hold's JSON row: the hold DTO plus what the per-run read added.
+func ownerHoldJSON(h apitypes.RecoveryCustodyHoldDTO, notes recoveryNotes) recoveryOwnerHoldJSON {
+	row := recoveryOwnerHoldJSON{RecoveryCustodyHoldDTO: h, TerminalRejection: terminalRejectionCopy(h), FailureReason: notes.failure(h.RunID)}
+	if n, ok := notes.remediationOf(h.RunID); ok {
+		row.RecoveryWaitReason, row.RecoveryWaitFinding = n.reason, n.finding
+	}
+	return row
 }
 
 // sourceOnlyLine explains retained local inventory, including a guarded hold with a
@@ -594,7 +665,7 @@ func holdsWithCaptures(holds []apitypes.RecoveryCustodyHoldDTO, archives []apity
 			}
 			caps = append(caps, captureJSONOf(a))
 		}
-		out = append(out, recoveryHoldJSON{recoveryOwnerHoldJSON: recoveryOwnerHoldJSON{RecoveryCustodyHoldDTO: h, TerminalRejection: terminalRejectionCopy(h), FailureReason: notes.failure(h.RunID)}, Captures: caps})
+		out = append(out, recoveryHoldJSON{recoveryOwnerHoldJSON: ownerHoldJSON(h, notes), Captures: caps})
 	}
 	return out
 }
