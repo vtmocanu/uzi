@@ -68,7 +68,12 @@ func newSFEnv(t *testing.T) *sfEnv {
 	}
 	e := &sfEnv{ctx: ctx, pool: pool, q: store.New(pool), box: box, userID: uuid.New(), runID: uuid.New(), holdID: uuid.New()}
 	e.exec(`DELETE FROM job_files`)
-	e.exec(`DELETE FROM recovery_captures`)
+	// The shared budget counts every stored byte, so these tests need the recovery tables empty.
+	// Earlier packages on the same sweep database leave pinned prerequisite closures behind (store's
+	// hibernation inventory test keeps them as RESTRICT-protected audit rows, and a row trigger refuses
+	// their DELETE), so an unscoped DELETE FROM recovery_captures fails with SQLSTATE 23001.
+	// TRUNCATE ... CASCADE runs no row triggers and reaches only the recovery and custody tables.
+	e.exec(`TRUNCATE recovery_captures CASCADE`)
 
 	connID, repoID, workerID := uuid.New(), uuid.New(), uuid.New()
 	e.exec(`INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x')`, e.userID, fmt.Sprintf("sf-%s@e2e", e.userID))
