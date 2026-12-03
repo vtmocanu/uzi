@@ -43,6 +43,12 @@ vi.mock("../lib/timezone", () => ({ browserTimezone: vi.fn() }));
 
 const mockApi = vi.mocked(api);
 
+// Issue #4968: the self_improve token note names the judge's token (Settings → Run defaults
+// → Token the judge spends) and the Codex credential, never the worker's binding. The
+// apostrophe class accepts a straight or curly rendering.
+const SELF_IMPROVE_TOKEN_NOTE =
+  /^Self-improvement runs spend the judge['’]s token on Claude \(change it under Settings → Run defaults → Token the judge spends\) and your Codex credential on Codex\. No per-schedule override\.$/;
+
 function renderModal() {
   return render(
     <MemoryRouter>
@@ -1431,7 +1437,9 @@ describe("the per-schedule credential picker (PRD #1247 M6/M7)", () => {
 
     // The picker is replaced by an explanation, so no token control renders…
     expect(screen.queryByLabelText("Anthropic token for this schedule")).toBeNull();
-    expect(screen.getByText(/always use your worker.s token/i)).toBeTruthy();
+    const tokenGroup = screen.getByRole("group", { name: "Where it runs: harness, model & token" });
+    expect(within(tokenGroup).getByText(SELF_IMPROVE_TOKEN_NOTE)).toBeTruthy();
+    expect(tokenGroup.textContent).not.toMatch(/worker['’]s token/i);
 
     // …and a save never carries a credential override for this lane.
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
@@ -2209,7 +2217,8 @@ describe("the Where it runs fieldset (issue #3256)", () => {
       mockApi.updateSchedule.mockResolvedValue(schedFixture({ target: "self_improve" }));
       await open({ target: "self_improve" });
       const group = screen.getByRole("group", { name: GROUP });
-      expect(within(group).getByText(/Self-improvement runs always use your worker.s token/)).toBeTruthy();
+      expect(within(group).getByText(SELF_IMPROVE_TOKEN_NOTE)).toBeTruthy();
+      expect(group.textContent).not.toMatch(/worker['’]s token/i);
       expect(screen.queryByLabelText("Anthropic token for this schedule")).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
       await waitFor(() => expect(mockApi.updateSchedule).toHaveBeenCalled());
