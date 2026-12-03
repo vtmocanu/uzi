@@ -117,8 +117,9 @@ the response's `buckets` array.
 The response is the shared envelope (`scope`, `generated_at`, `window`,
 `timezone`, `from`, `to`, `history_start`, `bucket_width_days`, `buckets`,
 `rolling`), `selected_user` (`all`, or the user id; the caller on the owner
-route) and four measures: `rework`, `ci_fix`, `cross_check` (`plan`, `code`,
-`pending`) and `judge`. The Go fixtures pin the shape:
+route), four measures: `rework`, `ci_fix`, `cross_check` (`plan`, `code`,
+`pending`) and `judge`, and an optional [`pr_outcomes`](#pr-outcomes). The Go
+fixtures pin the shape:
 `fixtures/api-contract/analytics_quality.full.json` (every field present) and
 `analytics_quality.zero.json` (the marshalled zero-value DTO, which pins the
 nullability surface with null `rolling`, `limitations` and `kinds`; it is not a
@@ -193,9 +194,29 @@ Merged PRs grouped by how many retained `mr_rework` runs they have.
   a deleted witness run can move a PR into `unwitnessed_prs`. The association is
   only as complete as the retained links; legacy rework runs that lack them are
   not counted.
-- **`merge_day_activity` and `run_end_to_merge_seconds`** are always null with
-  reason `not_tracked`. The merge state is the last one uzi saw, and the merge
-  moment itself is not recorded.
+- **`merge_day_activity`** is the first merges counted in the window divided
+  by the number of local days (in `tz`) with at least one of them: PRs merged
+  per active merge day. It reads the recorded
+  [merge and close history](pr-history.md) (see [PR outcomes](#pr-outcomes)),
+  not the merge witness above, so it counts when a PR first merged, and its
+  PRs need not be in the cohort's groups. It is null with reason
+  `no_merge_history` when no first merge is counted in the window. Like the
+  history it reads, it can undercount before tracking began; see the coverage
+  and limitations in [PR outcomes](usage-analytics.md#pr-outcomes-spend-and-quality).
+- **`run_end_to_merge_seconds`** is the median (p50) of the gap between the
+  latest delivery run (same scope and filters) that ended at or before a PR's
+  first merge and that merge. It is the same figure as
+  [Flow's `run_end_to_merge`](usage-analytics.md#run-end-to-merge) p50, over the
+  same population: the first merges counted in the window, each paired with the
+  latest `finished_at` among the scope's delivery-kind runs on that PR (same
+  repo, harness and kind filters) that finished at or before the merge. Merges
+  with no such run are left out of the median. It is null with reason
+  `no_merge_history` when nothing is measured (no first merge is counted, or
+  none has a run that finished at or before it). The percentile method, the
+  scope rules and the coverage limits are in the Flow section and in
+  [PR outcomes](usage-analytics.md#pr-outcomes-spend-and-quality). A stored
+  admin all-users all-time document built before the upgrade can still carry
+  the pre-upgrade null reason for this field until its next build.
 
 ### CI-fix activity
 
@@ -287,6 +308,41 @@ kind filters), grouped by the target's creation time.
   `consent_not_historical` and `spend_guards_not_historical`. A run that
   could not be reviewed then, for one of those reasons, sits in `unreviewed`.
 
+## PR outcomes
+
+The response carries the same optional `pr_outcomes` object as Spend: per
+bucket, how many PRs first merged (`merged`) and how many were closed
+(`closed`), read from the recorded [merge and close history](pr-history.md),
+with `history_start`, `closed_start`, per-series `coverage`,
+`merged_time_sources`, `closed_time_sources`, `bootstrap_without_time` and
+`limitations`. The full contract is in
+[Usage analytics: PR outcomes](usage-analytics.md#pr-outcomes-spend-and-quality);
+this page repeats only what differs here.
+
+- It is read with the same population and filters as Spend's, not Quality's
+  rework cohort: PRs referenced by the scope's delivery-kind runs that pass the
+  `repo`, `harness` and `kind` filters, on a connection the scoped user owns
+  (admin all-users: any run). The window filters events, not runs.
+- Its buckets are the envelope's buckets, cut on the PR's merge or close time
+  (the forge's time when recorded, otherwise the time uzi observed it). That
+  differs from `rework.buckets`, which are cut on run creation.
+- `pr_outcomes.history_start` is the first time the history observed a PR in
+  scope. It is not the envelope's `history_start`, the Monday of the earliest
+  run's week.
+- A value is null with reason `not_recorded` when no PR in scope has a history
+  head, and a close bucket wholly before the retention horizon is null with
+  reason `retention_trimmed`; neither is shown as zero.
+- A stored admin all-users all-time document built before this field existed
+  has no `pr_outcomes` member until the next build: absent means not yet
+  computed, never zero. Until that build, the same document still reports
+  `merge_day_activity` and `run_end_to_merge_seconds` with their pre-upgrade
+  null reason.
+- `limitations` always names `retention_policy_history_unknown`: an earlier,
+  possibly shorter or since-disabled retention policy may already have deleted
+  close events inside today's horizon, and the database cannot tell.
+
+The reported horizon is computed from the API clock. A sweep can remove closes with event times at or after that horizon if its database cutoff is later and its deletions are visible to the reader's snapshot. complete describes coverage against the reported boundaries.
+
 ## Ownership boundary
 
 The owner route and an admin-selected `user=<uuid>` count only that user's
@@ -321,8 +377,13 @@ scope may see it. Which repos a scope may filter by is the same as for Spend.
 - Rework counts retained runs only. Deleted rework runs and missing links
   lower a PR's group (a PR can fall into `zero`); an unverified link is
   reported and not counted.
-- Merge-day activity and run-end-to-merge duration are not tracked (null with
-  `not_tracked`).
+- Merge-day activity, run-end-to-merge and `pr_outcomes` read the recorded
+  merge and close history, so they carry its coverage limits (see
+  [PR outcomes](#pr-outcomes)); `merge_day_activity` is null with
+  `no_merge_history` when no first merge is counted, and
+  `run_end_to_merge_seconds` is null with `no_merge_history` when no merge is
+  measured. A merge with no delivery run that finished at or before it is left
+  out of the run-end-to-merge median (Flow reports it as `no_run_end`).
 - Shared external PR detection covers the scoped user's own connections on the
   owner route and an admin-selected user, and every user's on admin all-users.
 - Pending is a live count of any age (as of `generated_at` on the all-time snapshot) and is not tied to the window.

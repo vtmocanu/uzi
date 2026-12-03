@@ -1695,7 +1695,7 @@ WITH checker_template_pins AS MATERIALIZED (
       -- requires its engine's provider protocol capability: an older worker would ignore the
       -- unknown claim key and start the run with no model credential. Same @worker_protocol_caps.
       AND (r.model_provider_key_mode IS NULL
-           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(@worker_protocol_caps::text[]) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(@worker_protocol_caps::text[])))
+           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(@worker_protocol_caps::text[]) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(@worker_protocol_caps::text[])) AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(@worker_protocol_caps::text[])))
            OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(@worker_protocol_caps::text[]) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(@worker_protocol_caps::text[])) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(@worker_protocol_caps::text[]))))
       AND (NOT (r.plan_cross_check_required OR (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(@worker_protocol_caps::text[]))
@@ -2021,7 +2021,7 @@ WITH checker_template_pins AS MATERIALIZED (
                 -- PRD #4320 module 5: MIRROR the provider claim clause for the peer, or fleet-spread could DEFER a
                 -- provider-bound run to a peer that lacks its engine's provider capability and could never claim it.
                 AND (r.model_provider_key_mode IS NULL
-           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(p.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(p.protocol_capabilities)))
+           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(p.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(p.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(p.protocol_capabilities)))
            OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(p.protocol_capabilities) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(p.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(p.protocol_capabilities))))
       AND (NOT (r.plan_cross_check_required OR (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(p.protocol_capabilities))
@@ -9376,6 +9376,8 @@ ORDER BY runs.id
 FOR UPDATE OF runs;
 
 -- name: ReadoptRunsFromSnapshot :many
+-- Issue #4951: a running restore of a human-gated cross-check lead needs SetRunRunning's current
+-- payload + bound applied approval (see the WHERE); a declined row stays queued and unwritten.
 -- PRD #1390 M2b (D5, D2): restore a `queued` run-lane run the worker still lists as a LIVE entry
 -- (terminal_pending = false) at the SAME generation to its listed phase. This is a DIRECT status
 -- write (not SetRunRunning), correct because the held-state content columns (open_question_id,
@@ -9495,6 +9497,20 @@ WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AN
   AND r.claim_generation = a.claim_generation
   AND r.claim_released_at IS NULL
   AND r.id IN (SELECT run_id FROM eligible_candidates)
+  -- Issue #4951: the cross-check clause SetRunRunning applies to every entry to running (#4158).
+  -- A human-gated lead with a stored plan is promoted to running only with the current presented
+  -- payload and an applied approval bound to the current gate revision; otherwise the row is
+  -- declined (not written, stays queued). Non-running restores are never fenced here.
+  AND ((CASE WHEN a.phase = 'awaiting_followup' AND r.followup_finalize_generation = r.claim_generation
+             THEN 'running' ELSE a.phase END) <> 'running'
+       OR NOT (r.plan_cross_check_required OR r.plan_cross_check_gated) OR r.auto_approve OR r.plan_md IS NULL
+       OR (r.gate_presented_payload->>'plan_md' = r.plan_md
+           AND r.gate_presented_payload->'milestones' = COALESCE(r.milestones_candidate, 'null'::jsonb)
+           AND r.gate_presented_payload->'required_tools' = to_jsonb(ARRAY(SELECT DISTINCT tool FROM unnest(r.required_tools) AS tool ORDER BY tool))
+           AND r.gate_presented_payload->'size_class' = COALESCE(to_jsonb(NULLIF(r.size_class, '')), 'null'::jsonb)
+           AND EXISTS (SELECT 1 FROM run_user_inputs i WHERE i.run_id = r.id AND i.kind = 'approve_plan'
+               AND i.applied_at IS NOT NULL AND i.disposition IS DISTINCT FROM 'superseded'
+               AND i.gate_binding = 'bound' AND i.gate_revision = r.gate_revision)))
   AND (r.kind <> 'cross_check' OR EXISTS (
       SELECT 1 FROM locked_checks cc
       JOIN locked_parents lead ON lead.id = cc.lead_run_id
@@ -12643,7 +12659,7 @@ WHERE run.id = @run_id
   AND fn_codex_claim_provenance_admits(run, w.id)
   -- PRD #4320 module 5: the provider claim clause, mirrored (see ClaimRun).
   AND (run.model_provider_key_mode IS NULL
-           OR (run.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (run.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)))
+           OR (run.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (run.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (run.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities)))
            OR (run.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities) AND (run.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (run.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
       AND (NOT (run.plan_cross_check_required OR (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(w.protocol_capabilities))
@@ -13011,7 +13027,7 @@ WHERE w.user_id = @user_id
   -- lane worker never claims an unbound run, so it is never a satisfier here.
   AND NOT w.isolated_lane
   AND (
-    (@engine::text = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (@kind::text <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (@kind::text <> 'job' OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities)))
+    (@engine::text = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (@kind::text <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (@kind::text <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities)) AND (@kind::text <> 'job' OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities)))
     OR (@engine::text = 'codex'
         AND 'codex_provider_v1' = ANY(w.protocol_capabilities)
         AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
@@ -13528,7 +13544,7 @@ WHERE r.status = 'queued'
                       OR 'codex_completion_interlock_v1' = ANY(w.protocol_capabilities))
   -- PRD #4320 module 5: the provider claim clause, mirrored (see ClaimRun).
   AND (r.model_provider_key_mode IS NULL
-           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)))
+           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities)))
            OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
                  AND (
                      NOT (
@@ -13652,7 +13668,7 @@ WHERE r.status = 'queued'
                       OR 'codex_completion_interlock_v1' = ANY(w.protocol_capabilities))
   -- PRD #4320 module 5: the provider claim clause, mirrored (see ClaimRun).
   AND (r.model_provider_key_mode IS NULL
-           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)))
+           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities)))
            OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
                  AND (
                      NOT (

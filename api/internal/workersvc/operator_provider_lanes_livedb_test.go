@@ -155,14 +155,15 @@ func operatorSelectedClaude(fx *clFix) *opDef {
 	return d
 }
 
-// TestOperatorSourceIsRefusedByTheClaudeCheckerLaneLiveDB pins the existing blanket refusal (R12: no new
-// mode column on GetUserProviderLaneSources, PRD D27): the lane read reports an organization-funded
-// selection exactly as it reports a personal one, so checkerLaneDecision refuses a Claude checker for it, while
-// a Codex checker under an organization-funded Claude lead (no Codex source) takes the vendor Codex lane and
-// gets a vendor child, as for a personal Claude provider since #4822. PRD #4322 M2 lifts the Claude-checker
-// refusal and flips the Claude rows here.
-func TestOperatorSourceIsRefusedByTheClaudeCheckerLaneLiveDB(t *testing.T) {
-	t.Run("the lane read decides a Claude checker refused", func(t *testing.T) {
+// TestOperatorSourceSelectsTheClaudeCheckerLaneLiveDB pins that the lane read reports an organization-funded
+// selection exactly as it reports a personal one (R12: no new mode column on GetUserProviderLaneSources,
+// PRD D27), so checkerLaneDecision decides a Claude checker Provider for it (PRD #4322 M2, D26: it was
+// Refused before) and a Codex checker under an organization-funded Claude lead (no Codex source) takes the
+// vendor Codex lane and gets a vendor child, as for a personal Claude provider since #4822. A Claude
+// checker created under the selection freezes the OPERATOR binding of the definition (key mode
+// operator_key, the custody row and its key_rev) with no vendor credential, at both stages.
+func TestOperatorSourceSelectsTheClaudeCheckerLaneLiveDB(t *testing.T) {
+	t.Run("the lane read decides a Claude checker Provider", func(t *testing.T) {
 		fx := newCLFix(t)
 		operatorSelectedClaude(fx)
 		sources, err := fx.env.q.GetUserProviderLaneSources(fx.env.ctx, fx.userID)
@@ -172,13 +173,11 @@ func TestOperatorSourceIsRefusedByTheClaudeCheckerLaneLiveDB(t *testing.T) {
 		if !sources.ClaudeProviderID.Valid || sources.CodexProviderID.Valid {
 			t.Fatalf("lane sources = claude %v codex %v, want only the organization Claude selection", sources.ClaudeProviderID.Valid, sources.CodexProviderID.Valid)
 		}
-		for _, leadBound := range []bool{false, true} {
-			if got := checkerLaneDecision(leadBound, HarnessClaude, sources); got != checkerLaneRefused {
-				t.Errorf("leadBound=%t: Claude checker decision = %d, want Refused", leadBound, got)
-			}
+		if got := checkerLaneDecision(HarnessClaude, sources); got != checkerLaneProvider {
+			t.Errorf("Claude checker decision = %d, want Provider", got)
 		}
-		if got := checkerLaneDecision(true, HarnessCodex, sources); got != checkerLaneVendor {
-			t.Errorf("Codex checker under the organization-funded lead = %d, want Vendor", got)
+		if got := checkerLaneDecision(HarnessCodex, sources); got != checkerLaneVendor {
+			t.Errorf("Codex checker under the organization-funded selection = %d, want Vendor", got)
 		}
 	})
 	for _, stage := range []string{"plan", "code"} {
@@ -193,40 +192,99 @@ func TestOperatorSourceIsRefusedByTheClaudeCheckerLaneLiveDB(t *testing.T) {
 			cc, err := fx.submit(w, lead.ID, stage)
 			fx.wantVendorChild(cc, err)
 		})
+		t.Run(stage+"/creation of a Claude checker freezes the operator binding", func(t *testing.T) {
+			s, d, _ := newOperatorClaudeChecker(t, stage, "named")
+			d.wantBound(s.child, d.custody, d.custRev)
+			child := mustRun(t, s.env, s.child)
+			if child.Harness != "claude" || child.Kind != "cross_check" || child.ModelProviderKeyMode.String != "operator_key" ||
+				child.AnthropicSecretID.Valid || child.CodexSecretID.Valid || child.CredentialOverrideSecretID.Valid {
+				t.Fatalf("child = harness %s kind %s mode %q anthropic=%v codex=%v, want an operator-bound Claude checker with no vendor credential",
+					child.Harness, child.Kind, child.ModelProviderKeyMode.String, child.AnthropicSecretID, child.CodexSecretID)
+			}
+		})
 	}
 }
 
-// TestOperatorBoundClaudeCheckerClaimIsRefusedLiveDB pins the claim half of the blanket refusal: assembly
-// refuses every provider-bound Claude cross-check (a data error shape for an organization-funded one, never
-// selected by the claim query) before anything is opened, and the production finalizer settles the check
-// failed/checker_unavailable lead-first, never delivered and never parked.
-func TestOperatorBoundClaudeCheckerClaimIsRefusedLiveDB(t *testing.T) {
+// newOperatorClaudeChecker builds the organization-funded Claude checker of a Codex lead at one stage: the
+// owner is admitted to the definition by name ("named") or through all-users alone ("all-users"), selects
+// it as the Claude source, and the checker is created through the real submit path, then the service's
+// statements are traced so the sealed-key reads of a claim can be counted.
+func newOperatorClaudeChecker(t *testing.T, stage, admission string) (*smLive, *opDef, *queryTrace) {
+	t.Helper()
+	s := newCPCBase(t, stage)
+	d := newOpDef(t, s.env, s.userID)
+	switch admission {
+	case "named":
+		d.grant()
+	case "all-users":
+		d.setAllUsers(true)
+	default:
+		t.Fatalf("unknown admission %q", admission)
+	}
+	s.env.exec(`UPDATE users SET claude_provider_id = $2, claude_provider_scope_id = $3 WHERE id = $1`, s.userID, d.op, sharedScopeID)
+	s.cpcLeadRow(cpcLeadModel)
+	s.cpcCaps(cpcProviderCaps)
+	cc, err := s.cpcSubmit()
+	s.cpcWantChild(cc, err)
+	return s, d, traceService(t, s.env, s.svc, false, nil)
+}
+
+// TestOperatorBoundClaudeCheckerClaimLiveDB is the claim half of the organization-funded Claude checker
+// (PRD #4322 M2, D26), at both stages and for both admissions (a named grant, and all-users alone). A
+// granted recipient's claim delivers the organization key as a provider object with no vendor token,
+// through exactly one sealed-key read and open. A revoke before the claim (assembly) delivers nothing with
+// ZERO sealed-key opens, and a revoke between assembly and the finisher's final locked re-check delivers
+// nothing after exactly the one open assembly made; both settle the check failed/checker_unavailable
+// lead-first and fail the child guardrail_blocked, never parked.
+func TestOperatorBoundClaudeCheckerClaimLiveDB(t *testing.T) {
 	for _, stage := range []string{"plan", "code"} {
-		t.Run(stage, func(t *testing.T) {
-			s := newSMLive(t, stage)
-			d := newOpDef(t, s.env, s.userID)
-			d.grant()
-			s.env.exec(`UPDATE runs SET harness = 'claude', anthropic_secret_id=NULL, codex_secret_id=NULL, codex_auth_mode=NULL,
-			    codex_material_revision=NULL, codex_select_reason=NULL, credential_override_secret_id=NULL WHERE id = $1`, s.child)
-			d.bindRun(s.child)
-			s.env.exec(`UPDATE runs SET status='claimed', claim_generation=1, worker_id=$2 WHERE id=$1`, s.child, s.workerID)
-			// The worker advertises claude_provider_v1, so the lane term (not the capability check) is what refuses.
-			s.env.exec(`UPDATE workers SET protocol_capabilities = array_append(protocol_capabilities, $2) WHERE id = $1`, s.workerID, capability.ClaudeProviderV1)
-			trace := traceService(t, s.env, s.svc, false, nil)
-			run := mustRun(t, s.env, s.child)
-			w := wkrRow(t, s.env, s.workerID)
-			_, err := s.svc.assembleClaim(s.env.ctx, w, run)
-			if !errors.Is(err, ErrProviderLaneUnsupported) || !errors.Is(err, errCredentialUnavailable) {
-				t.Fatalf("assembleClaim err = %v, want terminal provider_lane_unsupported", err)
-			}
+		for _, admission := range []string{"named", "all-users"} {
+			t.Run(stage+"/"+admission+"/delivered with the organization key", func(t *testing.T) {
+				s, d, trace := newOperatorClaudeChecker(t, stage, admission)
+				p := s.claim(t)
+				s.cpcWantDelivered(p, true)
+				wantOrgBinding(t, p.Secrets.Provider, p.Secrets.AnthropicOAuthToken, d)
+				if n := sinkReads(trace); n != 1 {
+					t.Fatalf("sealed-key reads = %d, want exactly one open", n)
+				}
+				wantNoFallback(t, trace)
+				got := mustRun(t, s.env, s.child)
+				if got.AnthropicSecretID.Valid || got.CodexSecretID.Valid {
+					t.Fatalf("the claim recorded a vendor credential on an organization-funded checker: anthropic=%v codex=%v", got.AnthropicSecretID, got.CodexSecretID)
+				}
+				d.wantBound(s.child, d.custody, d.custRev)
+			})
+		}
+		t.Run(stage+"/early revoke at assembly: zero opens, decided unavailable lead-first", func(t *testing.T) {
+			s, d, trace := newOperatorClaudeChecker(t, stage, "named")
+			d.revoke()
+			s.wantDecidedUnavailable(t, s.claim(t))
 			if n := sinkReads(trace); n != 0 {
-				t.Fatalf("sealed-key reads = %d, want the refusal before any open", n)
+				t.Fatalf("sealed-key reads = %d, want zero opens", n)
 			}
-			payload, err := s.svc.finishRunClaim(s.env.ctx, run, nil, err, claimRecoveryIdentity{workerID: s.workerID})
-			if err != nil {
-				t.Fatal(err)
+		})
+		t.Run(stage+"/late revoke between assembly and the final recheck: zero deliveries", func(t *testing.T) {
+			s, d, trace := newOperatorClaudeChecker(t, stage, "named")
+			ran := 0
+			s.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, run store.Run, p *ClaimPayload, err error) {
+				if run.ID != s.child {
+					return
+				}
+				if err != nil || p == nil || p.Secrets.Provider == nil {
+					t.Errorf("assembly must succeed with a provider payload: payload=%v err=%v", p != nil, err)
+				}
+				ran++
+				d.revoke()
+			}}
+			t.Cleanup(func() { s.svc.claimHooks = nil })
+			p := s.claim(t)
+			if ran != 1 {
+				t.Fatalf("the revoke hook ran %d times, want once (between assembly and the finisher)", ran)
 			}
-			s.wantDecidedUnavailable(t, payload)
+			s.wantDecidedUnavailable(t, p)
+			if n := sinkReads(trace); n != 1 {
+				t.Fatalf("sealed-key reads = %d, want the one open assembly made", n)
+			}
 		})
 	}
 }

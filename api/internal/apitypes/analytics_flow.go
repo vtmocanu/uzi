@@ -6,12 +6,13 @@ import "time"
 // (GET /api/analytics/flow and GET /api/admin/analytics/flow).
 //
 // Conventions shared by every type below, on top of those in analytics.go:
-//   - Every block names its time_basis (now, created_at or finished_at) and a population
-//     label. Blocks are independent populations and must not be summed against each other.
+//   - Every block except run_end_to_merge (issue #4892) names its time_basis (now, created_at
+//     or finished_at) and a population label. run_end_to_merge has neither. Blocks are
+//     independent populations and must not be summed against each other.
 //   - "index" in a bucket cell is the zero-based position in the response's buckets array;
 //     every bucket is present, including empty ones.
 //   - A percentile is a {value, reason} pair: null always travels with a reason
-//     (insufficient_observations, no_observations).
+//     (insufficient_observations, no_observations; no_merge_history for run_end_to_merge).
 //   - Durations are seconds as JSON numbers.
 //   - Every list is a JSON array, never null.
 //   - The response names no repo id or path. The only repo that appears is the caller's own
@@ -39,6 +40,26 @@ type AnalyticsFlowDTO struct {
 	DeliveryFunnel  AnalyticsFlowFunnelDTO       `json:"delivery_funnel"`
 	Approval        AnalyticsFlowApprovalDTO     `json:"approval"`
 	IssueElapsed    AnalyticsFlowElapsedDTO      `json:"issue_elapsed"`
+	// RunEndToMerge is the time from the end of a PR's delivery run to its first merge, from the
+	// recorded PR history (issue #4892). A live response always carries it; a stored all-time
+	// document built before the upgrade has no run_end_to_merge member, which means "not yet
+	// computed" and is never zero.
+	RunEndToMerge *AnalyticsFlowRunEndToMergeDTO `json:"run_end_to_merge,omitempty"`
+}
+
+// AnalyticsFlowRunEndToMergeDTO is the run end to merge of the PRs first merged in the window.
+// For each such PR the seconds run from the latest finish of its delivery runs that ended at or
+// before the merge (in the same scope and filters) to the merge's event time; a PR with no such
+// run counts in NoRunEnd. Measured + NoRunEnd is the number of counted first merges. The
+// percentiles are null with reason "no_merge_history" exactly when Measured is 0, so nothing
+// measured is never shown as zero. TimeSources splits the measured merges by where the merge
+// time came from: the forge or the observation.
+type AnalyticsFlowRunEndToMergeDTO struct {
+	P50Seconds  AnalyticsNullableNumberDTO `json:"p50_seconds"`
+	P90Seconds  AnalyticsNullableNumberDTO `json:"p90_seconds"`
+	Measured    int64                      `json:"measured"`
+	NoRunEnd    int64                      `json:"no_run_end"`
+	TimeSources AnalyticsPRTimeSourcesDTO  `json:"time_sources"`
 }
 
 // AnalyticsFlowWaitingDTO counts the selected-scope runs currently in a waiting status. States

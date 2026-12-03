@@ -318,7 +318,10 @@ export const forgeApi = {
   // dropped), because that is the form the server stores and looks up — a mock
   // comparing the raw string would let a trailing slash or a capital letter
   // through and hide the very duplicate the guard exists to catch.
-  createConnection: async (baseUrl: string, _token: string, forgeType = "gitlab", replace = false) => {
+  //
+  // The `authMode` argument is accepted and ignored here: the App connection route
+  // differs on the server, but this mock keeps one connection list for both.
+  createConnection: async (baseUrl: string, _token: string, forgeType = "gitlab", replace = false, _authMode?: "github_app") => {
     const target = normalizeForgeBaseUrl(baseUrl);
     const existing = connections.find(
       (c) => c.forge_type === forgeType && normalizeForgeBaseUrl(c.base_url) === target,

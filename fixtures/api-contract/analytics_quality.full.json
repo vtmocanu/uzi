@@ -259,5 +259,39 @@
     "limitations": [
       "x"
     ]
+  },
+  "pr_outcomes": {
+    "history_start": "2020-01-02T03:04:05Z",
+    "closed_start": "2020-01-02T03:04:05Z",
+    "buckets": [
+      {
+        "index": 1,
+        "merged": {
+          "value": 1,
+          "reason": "x",
+          "coverage": "x"
+        },
+        "closed": {
+          "value": 1,
+          "reason": "x",
+          "coverage": "x"
+        }
+      }
+    ],
+    "merged_time_sources": {
+      "provider": 1,
+      "observation_fallback": 1
+    },
+    "closed_time_sources": {
+      "provider": 1,
+      "observation_fallback": 1
+    },
+    "bootstrap_without_time": {
+      "merged": 1,
+      "closed": 1
+    },
+    "limitations": [
+      "x"
+    ]
   }
 }

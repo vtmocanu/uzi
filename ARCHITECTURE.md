@@ -538,8 +538,8 @@ vendor fallback. A provider run's claim carries one `provider` object and no
 a gateway 429 or overload as `limit_wait` (`provider_gateway_limit`) on a 1, 5, 15 minute
 schedule and then for the owner; chat ends the turn instead. Usage is recorded with
 `cost_status='unreported'`. The isolated lane refuses provider-sourced
-owners (`provider_lane_unsupported`), as does a site-list job; the cross-check lane refuses them except for the
-Codex checker rows described below. An ordinary job (no `egress_profile`) no
+owners (`provider_lane_unsupported`), as does a site-list job; the cross-check lane serves a provider through
+the checker rows described below. An ordinary job (no `egress_profile`) no
 longer does (PRD #4322 M1b): `CreateJobRun` freezes the owner's Claude source under the secret-mutation lock
 and validates one canonical job model, its claim carries only the provider binding (no Anthropic token or
 run credential epoch) and needs `claude_provider_job_v1` plus `claude_provider_v1` on a non-Docker worker,
@@ -600,27 +600,47 @@ retries, resume and cold resume use the frozen binding (provider, revision, key 
 `mr_rework` and follow-ups inherit it, CI-fix and handoff resolve the owner's current Codex source.
 Interim refusals (`provider_lane_unsupported`): the Codex judge half is resolved
 (#4574 M1: a Codex-source owner's judge runs on the provider; earlier skip rows are historical).
-Cross-check (#4574 M2; hosted acceptance #4761 pending): a plan or code checker
-whose engine is Codex runs on the owner's selected, usable Codex source (the Provider lane). One
-`checkerLaneDecision` (`harness_resolver.go`) returns Refused, Vendor or Provider from the lead's
-provider-boundness, the checker engine and the owner's lane sources, under the shared secret-mutation lock
-(the `CheckerLane` origin in `harness_overflow.go`); a Provider decision never resolves to vendor, and a
-selected but unusable source refuses (`provider_source_unusable`). Rows still refused (plan: human gate;
-code: `checker_unavailable`): a Claude checker under a provider-bound lead or a selected Claude source; and
-Codex-lead checks for owners with both sources until #4322 M2. A Codex checker with no Codex source is Vendor
-whatever the lead or a Claude source, so CV/XV and CP/XV run on the vendor Codex credential (#4762; the
-guard sees one provider side for CP/XV, host compared only when both sides are provider-bound; hosted
-acceptance pending). (AI-synced 2026-11-28, #4762)
-A Codex checker claim needs a custody of exactly one Codex credential source; a provider-bound one (not a
-vendor checker) also needs `codex_provider_checker_v1` (migration 00554), and every provider-bound checker claim takes the lead lock first, so a provider refusal on
-a checker child settles the check `checker_unavailable` and never parks the child. At code-stage creation the
+Cross-check (#4574 M2, #4322 M2; hosted acceptance #4761 and #4473 pending): a plan or code checker
+runs on the owner's selected, usable source for the checker's own engine (the Provider lane), Codex
+or Claude alike. One `checkerLaneDecision` (`harness_resolver.go`) returns Refused, Vendor or Provider
+from the checker engine and the owner's lane sources, under the shared secret-mutation lock (the
+`CheckerLane` origin in `harness_overflow.go`); the lead's own provider-boundness is not an input, and
+Refused is left only for an engine other than Claude or Codex. A Provider decision never resolves to
+vendor, and a selected but unusable source refuses (`provider_source_unusable`; plan: human gate, code:
+`checker_unavailable`). A checker with no source for its engine is Vendor whatever the lead or the other
+engine's source: a Codex checker (CV/XV and CP/XV, #4762; the guard sees one provider side for CP/XV, host
+compared only when both sides are provider-bound) and a Claude checker (XP/CV, a vendor Claude checker
+beside a provider-bound Codex lead). XV/CP and XP/CP run the Claude checker on the owner's Claude source,
+an organization-funded one included (it freezes the operator binding). (AI-synced 2026-12-02, #4322 M2)
+A checker claim needs a custody of exactly one credential source of its own family and none of the other
+(`singleFamilyCheckerCustody`): one Codex source (the vendor block or one Codex provider binding), or one
+Claude source (the vendor Anthropic token or one Claude-engine provider binding) and no Codex credential. A
+provider-bound checker (not a vendor one) also needs `codex_provider_checker_v1` (migration 00554) or
+`claude_provider_checker_v1` (the `placement_claude_provider_checker_capability` migration; a worker
+advertises it with its cross-check slots) with its engine's provider capability, at claim, placement, hibernation wake, both ephemeral reap predicates and the
+code-stage child's guarded write; the checker's own run reads the generic provider-capable health reason once it has aged, while a plan-stage lead waiting on it reads "no eligible cross-check worker". Every provider-bound
+checker claim takes the lead lock first, so a provider refusal on
+a checker child, a revoked or rotated key or revision included, settles the check `checker_unavailable` and
+never parks the child. At code-stage creation the
 lead's worker must advertise the capability (the checker runs there), else the check fails fast; at the plan
-stage the child waits up to its deadline. A same-model guard (`cross_check_same_model.go`, identity functions
+stage the child waits up to its deadline, then the check is `timed_out` and the plan takes the human gate. A same-model guard (`cross_check_same_model.go`, identity functions
 in `api/internal/providers`, pinned by a shared fixture) compares the lead's and checker's resolved model ids
 (and gateway host when both are provider-bound) in claim assembly, reading the lead's reported
 `run_lead_configs` row for the check's generation and phase; same model or unresolved evidence settles
-`checker_unavailable`, and vendor/vendor pairs read nothing new. See [ADR-4320 D9](adr/4320-custom-model-providers.md#codex-engine-prd-4323-2026-11-23)
-and [Cross-check](docs/cross-check.md#checks-on-a-codex-model-provider). Jobs and chat stay Claude-only. The pinned runtime follows redirects and does not bound
+`checker_unavailable`, and vendor/vendor pairs read nothing new. It covers both checker engines. A Codex
+provider lead's identity is the model it reported sending (`model_map[slot].model`), accepted only if it
+equals some entry's target in the frozen map (`ResolveReportedCodexTarget`; no key-or-default fallback), a Claude
+provider lead keeps its request resolved through the map, and a vendor side with no model is unresolved, so
+XP/CV with no Claude pin, lane or template model is always unavailable. A vendor alias is compared as
+written (an accepted limit). A provider-bound check on either engine, at both stages, screens the key at the
+worker's final sinks (`agent/src/provider-verdict-guard.ts`): a verdict, run messages, usage checkpoints
+and log lines; a Claude provider checker requests no structured output and the Claude CLI's stdout is
+scanned structurally before the SDK parses it; and a key whose shape the per-token checks cannot answer for
+is refused before any request (`provider_key_shape`, checker unavailable). The ADR-2149 amendment records
+the decisions. See [ADR-4320 D9](adr/4320-custom-model-providers.md#codex-engine-prd-4323-2026-11-23),
+[ADR-2149](adr/2149-cross-check.md#amendment-2026-12-02--4322-m2-provider-bound-claude-checkers-and-key-sinks),
+[Cross-check](docs/cross-check.md#checks-on-a-codex-model-provider) and
+[on a Claude provider](docs/cross-check.md#checks-on-a-claude-model-provider). Jobs and chat stay Claude-only. The pinned runtime follows redirects and does not bound
 model-response ingestion (accepted, owner decisions 2026-11-19 and 2026-11-22);
 [ADR-4320, Codex engine](adr/4320-custom-model-providers.md#codex-engine-prd-4323-2026-11-23)
 records the claim ordering and recovery model.
@@ -1033,9 +1053,11 @@ list is `Read`, `Grep` and `Glob` only, with every other tool disallowed and
 `settingSources` empty. When the check requests structured output, the SDK's
 end-turn `StructuredOutput` carrier (final verdict only, no file access) is
 additionally admitted by exact name in the tool gate, the init check and the
-Code tool budget (issue #4038). Its
-environment is isolated and holds only the
-Anthropic token; it runs as the runner uid through `spawnDetached`; one path
+Code tool budget (issue #4038); a provider-bound Claude checker requests no
+structured output, so the carrier is absent from all three and its verdict is the
+raw result text, screened before any validator (PRD #4322 D34). Its
+environment is isolated and holds only its one credential, the
+Anthropic token or the Claude provider key; it runs as the runner uid through `spawnDetached`; one path
 guard allows reads only inside the checkout plus its own SDK spill files under
 its home; and a Glob/Grep pattern guard denies absolute, home-relative and
 `..` patterns (defense in depth; the runner uid is the boundary). An init

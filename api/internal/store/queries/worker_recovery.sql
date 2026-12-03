@@ -114,6 +114,8 @@ ON CONFLICT (worker_id, run_id) DO UPDATE SET
 -- still requires the latest eligible pending plan round and active lead.
 
 -- name: FrozenReadoptRunsFromSnapshot :many
+-- Issue #4951: a running restore of a human-gated cross-check lead needs SetRunRunning's current
+-- payload + bound applied approval (see the WHERE); a declined row stays queued and unwritten.
 -- Issue #4479: like ordinary readopt, restore running when this generation already has finalize
 -- admission, even if the snapshot still says awaiting_followup because its admission ACK was lost.
 -- PRD #1390 M2b (D5, D2): restore a `queued` run-lane run the worker still lists as a LIVE entry
@@ -294,6 +296,20 @@ WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AN
   AND r.claim_generation = a.claim_generation
   AND r.claim_released_at IS NULL
   AND r.id IN (SELECT run_id FROM eligible_candidates)
+  -- Issue #4951: the cross-check clause SetRunRunning applies to every entry to running (#4158).
+  -- A human-gated lead with a stored plan is promoted to running only with the current presented
+  -- payload and an applied approval bound to the current gate revision; otherwise the row is
+  -- declined (not written, stays queued). Non-running restores are never fenced here.
+  AND ((CASE WHEN a.phase = 'awaiting_followup' AND r.followup_finalize_generation = r.claim_generation
+             THEN 'running' ELSE a.phase END) <> 'running'
+       OR NOT (r.plan_cross_check_required OR r.plan_cross_check_gated) OR r.auto_approve OR r.plan_md IS NULL
+       OR (r.gate_presented_payload->>'plan_md' = r.plan_md
+           AND r.gate_presented_payload->'milestones' = COALESCE(r.milestones_candidate, 'null'::jsonb)
+           AND r.gate_presented_payload->'required_tools' = to_jsonb(ARRAY(SELECT DISTINCT tool FROM unnest(r.required_tools) AS tool ORDER BY tool))
+           AND r.gate_presented_payload->'size_class' = COALESCE(to_jsonb(NULLIF(r.size_class, '')), 'null'::jsonb)
+           AND EXISTS (SELECT 1 FROM run_user_inputs i WHERE i.run_id = r.id AND i.kind = 'approve_plan'
+               AND i.applied_at IS NOT NULL AND i.disposition IS DISTINCT FROM 'superseded'
+               AND i.gate_binding = 'bound' AND i.gate_revision = r.gate_revision)))
   AND (r.kind <> 'cross_check' OR EXISTS (
       SELECT 1 FROM cross_checks cc
       JOIN locked_parents lead ON lead.id = cc.lead_run_id

@@ -25,6 +25,24 @@
 # ReviewRunner's existing review-runner.test.ts push/fetch-back counter regression
 # also covers the read-only review policy; the target field alone does not prove it.
 #
+# Focused proof (not the full sweep): UZI_STORE_IT_PKG=<bare name from ALL_PKGS, e.g.
+# weeklywarn> narrows the run to that one package; UZI_STORE_IT_RUN=<go -run regex>
+# narrows it further (top-level test names only, no `/`; requires PKG; default
+# `LiveDB$`). Refused with exit 2 before Docker: an unknown or path-form PKG, an
+# empty or `/`-containing RUN, RUN without PKG, PKG with UZI_STORE_IT_GROUP, or PKG
+# with any opt-in proof env var below. RUN's regex syntax is NOT pre-validated: Go
+# rejects a malformed pattern after the database has started.
+# The regex can match a non-LiveDB test, so the "every top-level test ends in LiveDB"
+# check runs AFTER the tests and fails the proof then. The focused log is retained
+# on success and failure; its path is printed when it is created (and again as `Log:`
+# on success). A focused pass is never the required sweep: CI's groups are.
+# Scratch setup keeping temp files in the worktree:
+#   mkdir -p "$root/.uzi/scratch/tmp"; TMPDIR="$root/.uzi/scratch/tmp" ...
+# TMPDIR moves $LOG and the test binaries' os.TempDir files and go-link-*; Go's
+# go-build work dir follows GOTMPDIR when set (uzi workers inject a run-owned one;
+# leave it inherited) and falls back to TMPDIR only when unset. GOCACHE/GOMODCACHE
+# are untouched.
+#
 # Run standalone, or alongside ./e2e/run-e2e.sh as the full store-SQL E2E gate.
 set -euo pipefail
 # The Go suites and agent fixtures below create host-side repos: they must not read
@@ -85,6 +103,11 @@ for ((i = 0; i < ${#ALL_PKGS[@]}; i++)); do
     fi
   done
 done
+# Opt-in combined proofs; refused with the workersvc group and with a focused package.
+OPT_PROOF_ENVS=(
+  UZI_TASK_CHECKPOINT_RECOVERY_E2E UZI_CODEX_REFRESH_LOSTREPLY_E2E
+  UZI_HEARTBEAT_PROTOCOL_REFRESH_E2E UZI_CI_ARTIFACTS_E2E UZI_STALE_WORKER_CANCEL_E2E
+)
 if [ -z "${UZI_STORE_IT_GROUP+set}" ]; then
   PKGS=("${ALL_PKGS[@]}")
 else
@@ -130,8 +153,7 @@ else
       fi
       if [ "$UZI_STORE_IT_GROUP" = workersvc ]; then
         PKGS=("${WS_PKGS[@]}")
-        for opt in UZI_TASK_CHECKPOINT_RECOVERY_E2E UZI_CODEX_REFRESH_LOSTREPLY_E2E \
-          UZI_HEARTBEAT_PROTOCOL_REFRESH_E2E UZI_CI_ARTIFACTS_E2E UZI_STALE_WORKER_CANCEL_E2E; do
+        for opt in "${OPT_PROOF_ENVS[@]}"; do
           if [ -n "${!opt:-}" ]; then
             echo "run-store-it: $opt is not allowed with UZI_STORE_IT_GROUP=workersvc (combined proofs follow the rest group or the full sweep)" >&2
             exit 2
@@ -146,6 +168,55 @@ else
       exit 2
       ;;
   esac
+fi
+
+# Focused selection (UZI_STORE_IT_PKG / UZI_STORE_IT_RUN): validated before any docker
+# call. ALL_PKGS stays the only package inventory.
+FOCUS=
+FOCUS_PKG=
+RUN_RE='LiveDB$'
+if [ -n "${UZI_STORE_IT_PKG+set}" ] || [ -n "${UZI_STORE_IT_RUN+set}" ]; then
+  if [ -z "${UZI_STORE_IT_PKG+set}" ]; then
+    echo "run-store-it: UZI_STORE_IT_RUN requires UZI_STORE_IT_PKG" >&2
+    exit 2
+  fi
+  focus_matches=()
+  for p in "${ALL_PKGS[@]}"; do
+    [ "$p" != "./internal/${UZI_STORE_IT_PKG}/..." ] || focus_matches+=("$p")
+  done
+  if [ "${#focus_matches[@]}" -ne 1 ]; then
+    focus_names=
+    for p in "${ALL_PKGS[@]}"; do
+      p="${p#./internal/}"
+      focus_names+=" ${p%/...}"
+    done
+    echo "run-store-it: invalid UZI_STORE_IT_PKG='$UZI_STORE_IT_PKG' (want a bare package name, not a path; valid:${focus_names})" >&2
+    exit 2
+  fi
+  if [ -n "${UZI_STORE_IT_GROUP+set}" ]; then
+    echo "run-store-it: UZI_STORE_IT_PKG cannot be combined with UZI_STORE_IT_GROUP" >&2
+    exit 2
+  fi
+  for opt in "${OPT_PROOF_ENVS[@]}"; do
+    if [ -n "${!opt:-}" ]; then
+      echo "run-store-it: $opt is not allowed with UZI_STORE_IT_PKG (focused runs execute no combined proofs)" >&2
+      exit 2
+    fi
+  done
+  if [ -n "${UZI_STORE_IT_RUN+set}" ]; then
+    case "$UZI_STORE_IT_RUN" in
+      "" | */*)
+        echo "run-store-it: invalid UZI_STORE_IT_RUN='$UZI_STORE_IT_RUN' (want a non-empty top-level go -run regex without '/')" >&2
+        exit 2
+        ;;
+    esac
+    RUN_RE="$UZI_STORE_IT_RUN"
+  fi
+  FOCUS=1
+  FOCUS_PKG="$UZI_STORE_IT_PKG"
+  PKGS=("${focus_matches[0]}")
+  FOCUS_BANNER="focused selection (package $FOCUS_PKG, -run $RUN_RE): NOT the full LiveDB sweep"
+  say "$FOCUS_BANNER"
 fi
 
 cleanup() {
@@ -260,6 +331,10 @@ LOG="$(mktemp "${TMPDIR:-/tmp}/uzi-store-it-log.XXXXXX")" || {
   echo "run-store-it: mktemp failed" >&2
   exit 1
 }
+# A focused log is retained on success and failure alike, so name it up front.
+if [ -n "$FOCUS" ]; then
+  printf 'Focused log (retained): %s\n' "$LOG"
+fi
 # Keep local LiveDB deadlines bounded per package. The integrated #3120 sweep
 # exhausted workersvc's cumulative 30m budget before completion (the last test
 # passes in isolation); allow 45m for the complete inventory. The #3343 baseline
@@ -288,8 +363,24 @@ for p in "${PKGS[@]}"; do
     timeout=45m
   fi
   UZI_TEST_DATABASE_URL="$DSN" go test -buildvcs=false -count=1 -v -race -p 1 \
-    -timeout "$timeout" -run 'LiveDB$' "$p" 2>&1 | tee -a "$LOG"
+    -timeout "$timeout" -run "$RUN_RE" "$p" 2>&1 | tee -a "$LOG"
 done
+
+FOCUS_NAMES=()
+if [ -n "$FOCUS" ]; then
+  # Top-level test names only (subtests carry a `/`). An empty grep must not abort
+  # under pipefail, so it is tolerated and the empty result is checked explicitly.
+  focus_raw="$(grep -E '^=== RUN   [^/[:space:]]+$' "$LOG" | sed 's/^=== RUN   //' || true)"
+  if [ -n "$focus_raw" ]; then
+    while IFS= read -r focus_line; do
+      FOCUS_NAMES+=("$focus_line")
+    done <<<"$focus_raw"
+  fi
+  if [ "${#FOCUS_NAMES[@]}" -eq 0 ]; then
+    echo "focused selection matched no top-level test: UZI_STORE_IT_PKG=$FOCUS_PKG UZI_STORE_IT_RUN=${UZI_STORE_IT_RUN:-<unset>}" >&2
+    exit 1
+  fi
+fi
 
 # Gate on the gate. (1) Aggregate: the suite must have RUN
 # something and SKIPPED nothing -- with the DSN unset or Postgres unreachable every test
@@ -301,6 +392,9 @@ if ! "$ROOT/scripts/livedb-skip-guard.sh" "$LOG"; then
   printf '\n\033[1;31m==> FAIL: the live-DB tests did not actually run against Postgres.\033[0m\n' >&2
   exit 1
 fi
+if [ -n "$FOCUS" ]; then
+  say "$FOCUS_BANNER"
+fi
 for p in "${PKGS[@]}"; do
   root="github.com/vtmocanu/uzi/api/${p#./}"
   root="${root%/...}"
@@ -309,7 +403,21 @@ for p in "${PKGS[@]}"; do
     exit 1
   fi
 done
-rm -f "$LOG"
+if [ -n "$FOCUS" ]; then
+  focus_bad=()
+  for focus_name in "${FOCUS_NAMES[@]}"; do
+    case "$focus_name" in
+      *LiveDB) ;;
+      *) focus_bad+=("$focus_name") ;;
+    esac
+  done
+  if [ "${#focus_bad[@]}" -gt 0 ]; then
+    echo "focused selection ran non-LiveDB top-level test(s): ${focus_bad[*]}" >&2
+    exit 1
+  fi
+else
+  rm -f "$LOG"
+fi
 
 if [ "${UZI_TASK_CHECKPOINT_RECOVERY_E2E:-}" = "1" ]; then
   mkdir -p "$ROOT/.uzi/scratch"
@@ -464,4 +572,10 @@ if [ "${UZI_STALE_WORKER_CANCEL_E2E:-}" = "1" ]; then
   printf 'Stale worker cancel combined proof log: %s\n' "$E2E_LOG"
 fi
 
+if [ -n "$FOCUS" ]; then
+  printf '\n\033[32mFocused LiveDB selection passed (package %s, -run %s); this is not the full sweep.\033[0m\n' "$FOCUS_PKG" "$RUN_RE"
+  printf 'Ran: %s\n' "${FOCUS_NAMES[*]}"
+  printf 'Log: %s\n' "$LOG"
+  exit 0
+fi
 printf '\n\033[32mStore integration tests passed.\033[0m\n'

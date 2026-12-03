@@ -26,6 +26,7 @@ import { selectCodexExecutionAuthority } from "./select.js";
 import { codexCustomProviderName } from "./config.js";
 import { ProviderModelUnmappedError, resolveCodexProviderModelSlot } from "../provider-binding.js";
 import { makeTextRedactor, providerKeyForms, redactStrings } from "../redact.js";
+import { guardProviderVerdictText } from "../provider-verdict-guard.js";
 import type { ClaimCodexProviderBinding } from "../protocol.js";
 import { CodexUsageAccountant } from "./token-accounting.js";
 import { launchCodexRoot, launchCodexEffectRoot, CODEX_BIN, SUPERVISOR_BIN, PROVIDER_CHILD_ARGV, type CodexRootHandle } from "./launcher.js";
@@ -42,6 +43,33 @@ export class CrossCheckMalformedError extends Error {
  };
  constructor(message: string, readonly subreason?: CrossCheckMalformedSubreason) {
   super(message);
+ }
+}
+
+/** The content-free shape of a final verdict text: its size, emptiness and whether it opens with a code fence. */
+function finalTextShapeOf(text: string): NonNullable<CrossCheckMalformedError["finalTextShape"]> {
+ return {
+  final_text_bytes: Buffer.byteLength(text, "utf8"),
+  final_text_empty: text.length === 0,
+  final_text_starts_with_code_fence: text.startsWith("```"),
+ };
+}
+
+/**
+ * The provider-bound pre-parse guard (provider-verdict-guard.ts) for both checker engines: returns the
+ * text the verdict validators must parse, the bound key masked, or throws the error each refusal earns.
+ * A byte-cap or bounds violation is `result_cap`; a duplicate member or syntax error, in the original
+ * text or one the mask created, is `invalid_json`; a redaction that exceeded its work budget and a key
+ * still readable in a decoded member name or string value are fixed model errors, each with its own code.
+ */
+export function guardedProviderVerdict(text: string, byteCap: number, forms: readonly string[]): string {
+ const guarded = guardProviderVerdictText(text, byteCap, forms);
+ if (guarded.ok) return guarded.text;
+ switch (guarded.refusal) {
+  case "result_cap": throw new CrossCheckMalformedError("cross-check requires one bounded complete verdict", "result_cap");
+  case "invalid_json": throw new CrossCheckMalformedError("cross-check invalid verdict JSON", "invalid_json");
+  case "redaction_withheld": throw crossCheckExecutionError("provider_redaction_withheld");
+  case "key_residual": throw crossCheckExecutionError("provider_key_residual");
  }
 }
 
@@ -380,8 +408,10 @@ export class CodexCrossCheck {
  async run(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
   postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
     /** Activity recorder (PRD #3166); fed paths, line ranges and counts only: never a query or file content. */
-    activity?: CheckActivityRecorder): Promise<string> {
-  return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, activity);
+    activity?: CheckActivityRecorder,
+    /** The logger of THIS claim, in place of the checker's own (PRD #4322 D33: a provider-bound claim hands its guarded one). */
+    log?: Logger): Promise<string> {
+  return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, activity, undefined, undefined, log);
  }
 
  async runGrade(claim: EvalGradeClaim, prompt: string, checkout: string, home: string, signal: AbortSignal,
@@ -411,7 +441,8 @@ export class CodexCrossCheck {
  private async runChecker(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
   postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
   activity?: CheckActivityRecorder, grade?: { prompt: string; capability?: undefined; authMode?: undefined } | { prompt: string; capability: string; authMode: "api_key" | "subscription" },
-  observeModel?: (model: string) => void): Promise<string> {
+  observeModel?: (model: string) => void, runLog?: Logger): Promise<string> {
+  const log = runLog ?? this.log;
   const grading = grade !== undefined;
   let selected: ReturnType<typeof selectCodexExecutionAuthority> | undefined;
   try {
@@ -455,7 +486,7 @@ export class CodexCrossCheck {
   const model = providerEntry ? providerEntry.model : logicalModel!;
   const secrets = new Set<string>();
   const registerToken = (token: string): void => {
-   if (!secrets.has(token)) { secrets.add(token); this.log.addSecret(token); }
+   if (!secrets.has(token)) { secrets.add(token); log.addSecret(token); }
   };
   if (grade?.capability !== undefined) registerToken(grade.capability);
   if (binding) {
@@ -463,7 +494,8 @@ export class CodexCrossCheck {
    registerToken(binding.capability);
   }
   // Reference-counted against the runner's own registration of the same forms.
-  if (providerAuthority) for (const form of providerKeyForms(providerAuthority.providerBinding.credential)) registerToken(form);
+  const providerForms = providerAuthority ? providerKeyForms(providerAuthority.providerBinding.credential) : [];
+  for (const form of providerForms) registerToken(form);
   const gradeUsage = (payload: Record<string, unknown>) =>
    postUsage(grading ? redactStrings(payload, makeTextRedactor(Array.from(secrets))) : payload);
   const registry = new ExecutionRegistry(newLocalExecutionEpoch(0));
@@ -496,9 +528,9 @@ export class CodexCrossCheck {
     cpOffered++;
     cpLastAt = cpNow();
     void Promise.resolve(gradeUsage({ event: CODEX_USAGE_CHECKPOINT_EVENT, subtype: "cross_check", modelUsage }))
-     .catch((error: unknown) => this.log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) }));
+     .catch((error: unknown) => log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) }));
    } catch (error) {
-    this.log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) });
+    log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) });
    }
   };
   const noteUsageAdopted = (): void => {
@@ -515,7 +547,7 @@ export class CodexCrossCheck {
   let completedText: string | undefined;
   let failure: { error: unknown } | undefined;
   const operation = !grading && binding?.authMode === "subscription"
-   ? acquireCodexOperationScope(this.client, claim.run_id, claim.claim_generation ?? 0, {}, undefined, undefined, this.log, codexOperationAuthorityIdentity(binding.capability)) : undefined;
+   ? acquireCodexOperationScope(this.client, claim.run_id, claim.claim_generation ?? 0, {}, undefined, undefined, log, codexOperationAuthorityIdentity(binding.capability)) : undefined;
   const failedRoot = new AbortController();
   signal = AbortSignal.any([signal, failedRoot.signal]);
   const stopAdmission = (): void => {
@@ -801,6 +833,16 @@ export class CodexCrossCheck {
       if (authenticatedNotes.has(note)) throw crossCheckExecutionError("no_complete_verdict");
       throw new Error("cross-check terminal turn has no complete verdict");
      }
+     if (!grading && providerAuthority) {
+      // PRD #4322: the provider pre-parse guard runs before either verdict validator, and the text it
+      // returns (the key masked) is what they parse and what this check returns. Grading and vendor checks skip it.
+      const original = verdictText;
+      try { verdictText = guardedProviderVerdict(original, verdictLimit, providerForms); }
+      catch (error) {
+       if (error instanceof CrossCheckMalformedError && claim.cross_check?.stage !== "code") error.finalTextShape = finalTextShapeOf(original);
+       throw error;
+      }
+     }
      if (grading) {
       if (Array.from(secrets).some(secret => verdictText!.includes(secret))) throw new InvalidEvalGradeResult();
       verdictText = validateEvalGradeResult(verdictText, makeTextRedactor(Array.from(secrets)));
@@ -809,11 +851,7 @@ export class CodexCrossCheck {
      } else {
       try { validateVerdict(verdictText); }
       catch (error) {
-       if (error instanceof CrossCheckMalformedError) error.finalTextShape = {
-        final_text_bytes: Buffer.byteLength(verdictText, "utf8"),
-        final_text_empty: verdictText.length === 0,
-        final_text_starts_with_code_fence: verdictText.startsWith("```"),
-       };
+       if (error instanceof CrossCheckMalformedError) error.finalTextShape = finalTextShapeOf(verdictText);
        throw error;
       }
      }
@@ -855,7 +893,7 @@ export class CodexCrossCheck {
    } catch (error) {
     failure ??= { error };
    } finally {
-    for (const secret of secrets) this.log.removeSecret(secret);
+    for (const secret of secrets) log.removeSecret(secret);
    }
   }
   if (!cleanupOK) throw new Error("cross-check cleanup unconfirmed");
