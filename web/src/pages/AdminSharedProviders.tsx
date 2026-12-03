@@ -278,6 +278,22 @@ function FixedFacts({ baseUrl, auth }: { baseUrl: string; auth: ProviderAuthStyl
   );
 }
 
+// useMounted is the card's and the recipients panel's guard against a late reply: Edit swaps the
+// card for the edit form while an action may still be in flight, and that action's success must
+// then only reload the list instead of running the page's completion, which would close the edit
+// form and drop its draft. See OperatorKeyPanel's `mounted` for why the flag is cleared by a
+// layout-effect cleanup.
+function useMounted() {
+  const mounted = useRef(true);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  return mounted;
+}
+
 function ProviderCard({
   provider: p,
   confirm,
@@ -305,6 +321,7 @@ function ProviderCard({
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
   const confirmRef = useRef<HTMLDivElement>(null);
+  const mounted = useMounted();
 
   useEffect(() => {
     setError("");
@@ -316,7 +333,13 @@ function ProviderCard({
     setError("");
     setWorking(true);
     try {
-      await onDone(await fn());
+      const message = await fn();
+      // A card Edit replaced meanwhile only reloads the list (a deleted definition then leaves it).
+      if (!mounted.current) {
+        await onStale();
+        return;
+      }
+      await onDone(message);
     } catch (err) {
       setError(sharedError(err, fallback, p.engine));
       // A 409 means the counts on screen were stale, a 404 that another admin already deleted the
@@ -746,6 +769,7 @@ function RecipientsPanel({
   const confirmRef = useRef<HTMLDivElement>(null);
   const pickerId = useId();
   const allUsersHelpId = useId();
+  const mounted = useMounted();
   const allUsers = p.operator_all_users;
   const named = p.named_grant_count;
   const key = p.operator_key;
@@ -794,6 +818,16 @@ function RecipientsPanel({
     }
   };
 
+  // Finishes a successful write: the page's completion, or only a list reload once Edit has
+  // replaced this card.
+  const finish = async (message: string) => {
+    if (!mounted.current) {
+      await onStale();
+      return;
+    }
+    await onDone(message);
+  };
+
   const granted = new Set(grants);
   const candidates = (users ?? []).filter((u) => !granted.has(u.id));
   const summary = allUsers
@@ -832,7 +866,7 @@ function RecipientsPanel({
           aria-describedby={allUsersHelpId}
           onChange={(enabled) => void run(async () => {
             await api.adminSetProviderAllUsers(p.id, enabled);
-            await onDone(enabled ? `Every user can now use ${name}.` : `All users turned off for ${name}; named grants still apply.`);
+            await finish(enabled ? `Every user can now use ${name}.` : `All users turned off for ${name}; named grants still apply.`);
           }, "Failed to change all-users access")}
         />
         <div className="min-w-0 space-y-0.5">
@@ -870,7 +904,7 @@ function RecipientsPanel({
                     aria-label={`Remove ${label.name} from ${name}`}
                     onClick={() => void run(async () => {
                       await api.adminDeleteProviderGrant(p.id, id);
-                      await onDone(
+                      await finish(
                         allUsers
                           ? `Removed ${label.name}'s named grant on ${name}. ${label.name} still has access because ${name} is shared with all users.`
                           : `Removed ${label.name}'s named grant on ${name}. Their runs stop receiving the key at the next claim.`,
@@ -912,7 +946,7 @@ function RecipientsPanel({
                   void run(async () => {
                     await api.adminPutProviderGrant(p.id, id);
                     setPick("");
-                    await onDone(`${label} can now use ${name}; their runs receive the organization key.`);
+                    await finish(`${label} can now use ${name}; their runs receive the organization key.`);
                   }, "Failed to grant access");
                 }}
               >
@@ -958,7 +992,7 @@ function RecipientsPanel({
               <Button variant="dangerSolid" size="sm" disabled={working} onClick={() => void run(async () => {
                 const r = await api.adminRevokeProviderRecipients(p.id);
                 setConfirmingRevoke(false);
-                await onDone(
+                await finish(
                   `Revoked every recipient of ${name}: all users turned off and ${plural(r.named_grants_removed, "named grant", "named grants")} removed. ` +
                   "Runs stop receiving the key at their next claim; rotate the key at the gateway to revoke copies already obtained.",
                 );
