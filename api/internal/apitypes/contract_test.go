@@ -23,6 +23,9 @@ import (
 //
 // The populator (apitypestest.Populate) sets every field non-zero so omitempty
 // fields are present, which is what makes the key-set check on the TS side total.
+// One stem, provider_test_result, adjusts the populated value after Populate
+// (newContractCaseWith) because its key_shape_warning is a closed vocabulary the "x"
+// sentinel would sit outside; every other full.json is the populated value as is.
 //
 // 🔴 THE FIXTURES ARE RECORDED, NOT AUTHORED, AND THERE IS NO -update FLAG. On a
 // mismatch this test prints the FULL marshaled JSON so a deliberate wire change
@@ -67,6 +70,16 @@ func newContractCase[T any](name string) contractCase {
 	}
 }
 
+// newContractCaseWith is newContractCase with the populated full value adjusted after Populate, for a
+// DTO whose populated "x" sentinel would sit outside a closed wire vocabulary.
+func newContractCaseWith[T any](name string, adjust func(*T)) contractCase {
+	c := newContractCase[T](name)
+	f := c.full.(T)
+	adjust(&f)
+	c.full = f
+	return c
+}
+
 func contractCases() []contractCase {
 	return []contractCase{
 		newContractCase[BuildInfoDTO]("build_info"),
@@ -109,6 +122,12 @@ func contractCases() []contractCase {
 		newContractCase[UserSettingsDTO]("user_settings"),
 		newContractCase[SlackNotifyPrefsDTO]("slack_notify_prefs"),
 		newContractCase[ProviderDTO]("provider"),
+		// Issue #4948: the 200 body of a provider Test. Its key_shape_warning is a closed vocabulary
+		// ("structural_character" or "number_only"), so the populated "x" is replaced by a real word;
+		// the zero.json carries only the present-as-null probe.
+		newContractCaseWith[ProviderTestResultDTO]("provider_test_result", func(v *ProviderTestResultDTO) {
+			v.KeyShapeWarning = "structural_character"
+		}),
 		newContractCase[AdminSharedProviderDTO]("admin_shared_provider"),
 		newContractCase[AdminSharedProviderListDTO]("admin_shared_provider_list"),
 		// PRD #3254 M2: the effective-settings view. The model and effort cells embed the shared

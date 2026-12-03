@@ -25,7 +25,8 @@ import (
 // single-tool request, exactly as the per-user Test) and records the verdict as evidence for that exact
 // key and revision. The key is opened for the call and the opened buffer is zeroed after it; the header
 // strings built by providers.Probe and request copies are Go strings and are not cleared. The response,
-// the audit line and every error carry the two verdicts and nothing from the gateway.
+// the audit line and every error carry the two verdicts and nothing from the gateway; the response
+// alone may also carry the fixed key-shape category of the tested key (issue #4948), never the key.
 //
 // Steps: (1) capture the definition and its key's identity in one read; (2) admission (allowlist, profile,
 // then the per-definition limiter; the audit boundary starts here); (3) read and open the sealed key;
@@ -191,6 +192,9 @@ func (h *Handler) AdminTestSharedProvider(w http.ResponseWriter, r *http.Request
 			key[i] = 0
 		}
 	}()
+	// A fixed key-shape category (issue #4948) of the opened key, computed before the buffer is zeroed.
+	// The response carries it; the audit line above does not.
+	keyShape := providers.KeyShapeWarning(key)
 
 	// 4. Re-read the capture after the open and before any network request: a change to the revision,
 	// destination, key or its enablement refuses the Test, so a new destination never gets the old key.
@@ -254,9 +258,10 @@ func (h *Handler) AdminTestSharedProvider(w http.ResponseWriter, r *http.Request
 	// evidence from a later admin read, but this Test did record it. probed_at is the handler's clock at
 	// the write (the stored value is the database's now()).
 	outcome = probeOutcomeRecorded
-	httpx.JSON(w, http.StatusOK, map[string]*apitypes.ProviderProbeDTO{"probe": {
-		AuthResult: res.Auth, ToolResult: res.Tool, ProbedAt: time.Now().UTC(),
-	}})
+	httpx.JSON(w, http.StatusOK, apitypes.ProviderTestResultDTO{
+		Probe:           &apitypes.ProviderProbeDTO{AuthResult: res.Auth, ToolResult: res.Tool, ProbedAt: time.Now().UTC()},
+		KeyShapeWarning: keyShape,
+	})
 }
 
 // recordOperatorProbeEvidence stores the Test result for the exact tuple the probe ran against, in one
