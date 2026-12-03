@@ -400,9 +400,17 @@ func evScanSQL(sql string) (rels, calls []string) {
 				case "lateral", "only":
 					continue
 				case "table":
-					// TABLE is reserved, so an unquoted "table" is the keyword: the TABLE name
-					// command reads the named relation (SELECT * FROM (TABLE runs) q, UNION TABLE x).
-					if name, j, ok := evReadName(toks, i+1); ok && !isPunct(j, "(") {
+					// TABLE is reserved, so an unquoted "table" is the keyword, except as an alias
+					// ("AS table"): the TABLE [ONLY] name command reads the named relation
+					// (SELECT * FROM (TABLE runs) q, UNION TABLE x).
+					if isKw(i-1, "as") {
+						continue
+					}
+					k := i + 1
+					if isKw(k, "only") {
+						k++
+					}
+					if name, j, ok := evReadName(toks, k); ok && !isPunct(j, "(") {
 						if !cte[name] {
 							relSet[evNormalizeRel(name)] = true
 						}
@@ -762,14 +770,46 @@ func evParseCompleteLine(line string) (evStatsComplete, error) {
 // these on both sides (a renamed column in the record SQL, an edited log) would otherwise compare
 // equal on less evidence than the proof claims.
 var evRequiredFields = map[string][]string{
-	evKindTable: {"reltuples", "relpages", "relallvisible", "blocks", "rows", "target_overrides", "pg_stats_rows",
+	evKindTable: {"reltuples", "relpages", "relallvisible", "reloptions", "blocks", "rows", "target_overrides", "pg_stats_rows",
 		"pg_stats_legacy_md5", "pg_stats_full_md5", "pg_stats_ext_rows", "pg_stats_ext_md5", "pg_stats_ext_exprs_rows",
 		"pg_stats_ext_exprs_md5", "layout_md5", "constraints_md5"},
-	evKindIndex:    {"reltuples", "relpages", "blocks", "size_bytes", "oid_rank", "expr_stats_md5", "def_md5"},
+	evKindIndex:    {"reltuples", "relpages", "reloptions", "target_overrides", "blocks", "size_bytes", "oid_rank", "expr_stats_md5", "def_md5"},
 	evKindSchema:   {"views_rows", "views_md5", "functions_rows", "functions_md5"},
-	evKindDatabase: {"datcollate", "datctype", "datlocprovider", "datcollversion"},
-	evKindSetConn:  {"default_statistics_target", "server_version_num", "block_size", "work_mem", "random_page_cost", "seq_page_cost", "effective_cache_size", "jit"},
-	evKindSetSnap:  {"default_statistics_target", "server_version_num", "block_size", "work_mem", "random_page_cost", "seq_page_cost", "effective_cache_size", "jit"},
+	evKindDatabase: {"datcollate", "datctype", "datlocprovider", "datlocale", "datcollversion", "encoding"},
+	evKindSetConn:  evPlannerSettingFields,
+	evKindSetSnap:  evPlannerSettingFields,
+}
+
+// evPlannerSettingFields are the planner inputs a settings record must carry (PostgreSQL 18 names).
+var evPlannerSettingFields = []string{"block_size", "constraint_exclusion", "cpu_index_tuple_cost", "cpu_operator_cost",
+	"cpu_tuple_cost", "cursor_tuple_fraction", "default_statistics_target", "effective_cache_size", "from_collapse_limit",
+	"geqo", "geqo_threshold", "hash_mem_multiplier", "jit", "join_collapse_limit", "max_parallel_workers",
+	"max_parallel_workers_per_gather", "max_worker_processes", "min_parallel_index_scan_size", "min_parallel_table_scan_size",
+	"parallel_leader_participation", "parallel_setup_cost", "parallel_tuple_cost", "plan_cache_mode", "random_page_cost",
+	"recursive_worktable_factor", "seq_page_cost", "server_version_num", "work_mem",
+	"enable_async_append", "enable_bitmapscan", "enable_distinct_reordering", "enable_gathermerge",
+	"enable_group_by_reordering", "enable_hashagg", "enable_hashjoin", "enable_incremental_sort", "enable_indexonlyscan",
+	"enable_indexscan", "enable_material", "enable_memoize", "enable_mergejoin", "enable_nestloop", "enable_parallel_append",
+	"enable_parallel_hash", "enable_partition_pruning", "enable_partitionwise_aggregate", "enable_partitionwise_join",
+	"enable_presorted_aggregate", "enable_self_join_elimination", "enable_seqscan", "enable_sort", "enable_tidscan"}
+
+// evCheckPin decides whether the statistics pin's connection may write: the throwaway marker must be
+// proven on it (exactly one marker row, read without error) and its database identity
+// (evDatabaseIdentitySQL) must equal the harness connection's.
+func evCheckPin(marker int64, markerErr error, pinID string, pinErr error, harnessID string, harnessErr error) error {
+	switch {
+	case markerErr != nil:
+		return fmt.Errorf("pin connection: the throwaway database marker is not proven: %w", markerErr)
+	case marker != 1:
+		return fmt.Errorf("pin connection: the throwaway database marker is not proven (%d marker rows, want 1)", marker)
+	case pinErr != nil:
+		return fmt.Errorf("pin connection identity: %w", pinErr)
+	case harnessErr != nil:
+		return fmt.Errorf("harness connection identity: %w", harnessErr)
+	case pinID == "" || pinID != harnessID:
+		return fmt.Errorf("the pin connection reached a different database (%q) than the harness connection (%q)", pinID, harnessID)
+	}
+	return nil
 }
 
 // evStaticCompleteness checks a phase's records against its STATS-COMPLETE line and the compiled-in
@@ -1192,10 +1232,11 @@ func evCompareEvidence(textA, textB, mode string, expect []string) evCompareResu
 	if len(res.Failures) > 0 {
 		return res
 	}
-	// Two separate runs never produce byte-identical logs (their timings differ), so identical
-	// input is one run named twice (the same path, or a copy) and proves no repeatability.
-	if textA == textB {
-		res.fail("the two logs are byte-identical: a %s comparison needs two separate runs, not one log given twice", mode)
+	// Two separate runs never record identical timings, so identical TIMING and REQUEST lines are
+	// one run given twice (the same path, a copy, or a copy with an edit elsewhere) and prove no
+	// repeatability.
+	if slices.Equal(a.timings, b.timings) && slices.Equal(a.requests, b.requests) {
+		res.fail("the two logs carry identical TIMING and REQUEST lines: a %s comparison needs two separate runs, not one run given twice", mode)
 		return res
 	}
 	res.Side = evSideBySide(a, b)
@@ -1394,6 +1435,8 @@ func TestEvSQLDepsSynthetic(t *testing.T) {
 			[]string{"repos", "runs", "users"}, nil},
 		{"TABLE command reads its relation", `SELECT * FROM (TABLE recovery_custody_holds) q UNION ALL TABLE public.users; WITH c AS (TABLE runs) TABLE c`,
 			[]string{"recovery_custody_holds", "runs", "users"}, nil},
+		{"TABLE ONLY and a column aliased table", `SELECT r.id AS table FROM runs r UNION ALL TABLE ONLY repos`,
+			[]string{"repos", "runs"}, nil},
 		{"lateral and parenthesised join", `SELECT 1 FROM runs r LEFT JOIN LATERAL (SELECT 1 FROM run_usage_model_totals mf WHERE mf.run_id = r.id OFFSET 0) pm ON true, (users u JOIN repos p ON p.id = u.id)`,
 			[]string{"repos", "run_usage_model_totals", "runs", "users"}, nil},
 	}
@@ -2175,7 +2218,8 @@ func TestEvidenceStatsCheckCompareClean(t *testing.T) {
 	t.Parallel()
 	a := evSynthLog(evSynthOpts{sup: true})
 	// One log named twice is not a repeat: it is refused, with no side-by-side lines.
-	evExpectFailure(t, "one log given twice", evCompareEvidence(a, a, evCompareRepeat, []string{evSynthSHA}), "byte-identical")
+	evExpectFailure(t, "one log given twice", evCompareEvidence(a, a, evCompareRepeat, []string{evSynthSHA}), "identical TIMING and REQUEST lines")
+	evExpectFailure(t, "one log given twice, one copy edited outside its timings", evCompareEvidence(a, a+"\n", evCompareRepeat, []string{evSynthSHA}), "identical TIMING and REQUEST lines")
 	// A second run differs in its timings only.
 	a2 := evSecondRun(a)
 	res := evCompareEvidence(a, a2, evCompareRepeat, []string{evSynthSHA})
@@ -2183,7 +2227,7 @@ func TestEvidenceStatsCheckCompareClean(t *testing.T) {
 		t.Fatalf("repeat of equal logs: failures=%v side=%d", res.Failures, len(res.Side))
 	}
 	// Diagnostics never gate: differing BTREE-DIAG lines pass.
-	b := strings.ReplaceAll(a, "level=1 fastlevel=1", "level=2 fastlevel=2")
+	b := strings.ReplaceAll(a2, "level=1 fastlevel=1", "level=2 fastlevel=2")
 	if res := evCompareEvidence(a, b, evCompareRepeat, []string{evSynthSHA}); len(res.Failures) != 0 {
 		t.Errorf("a diagnostics-only difference must pass: %v", res.Failures)
 	}
@@ -2409,6 +2453,32 @@ func TestEvidenceStatsCheckPlanDocuments(t *testing.T) {
 	} {
 		if err := evOnlySeqScanOn(update(child), "runs"); err == nil {
 			t.Errorf("%s: want a failure", name)
+		}
+	}
+}
+
+func TestEvidenceStatsCheckPin(t *testing.T) {
+	t.Parallel()
+	const id = "7400000000000000001/1733200000.123456/16384/uzi"
+	if err := evCheckPin(1, nil, id, nil, id, nil); err != nil {
+		t.Fatalf("the proven, same database must pass: %v", err)
+	}
+	cases := map[string]struct {
+		err  error
+		want string
+	}{
+		"no marker":               {evCheckPin(0, nil, id, nil, id, nil), "0 marker rows"},
+		"two markers":             {evCheckPin(2, nil, id, nil, id, nil), "2 marker rows"},
+		"marker unreadable":       {evCheckPin(0, errors.New("relation does not exist"), id, nil, id, nil), "marker is not proven: relation does not exist"},
+		"pin identity unreadable": {evCheckPin(1, nil, "", errors.New("boom"), id, nil), "pin connection identity: boom"},
+		"harness identity error":  {evCheckPin(1, nil, id, nil, "", errors.New("boom")), "harness connection identity: boom"},
+		"another server":          {evCheckPin(1, nil, "7400000000000000002/1733200000.5/16384/uzi", nil, id, nil), "reached a different database"},
+		"another database":        {evCheckPin(1, nil, "7400000000000000001/1733200000.123456/16999/other", nil, id, nil), "reached a different database"},
+		"empty identities":        {evCheckPin(1, nil, "", nil, "", nil), "reached a different database"},
+	}
+	for name, c := range cases {
+		if c.err == nil || !strings.Contains(c.err.Error(), c.want) {
+			t.Errorf("%s: want an error containing %q, got %v", name, c.want, c.err)
 		}
 	}
 }

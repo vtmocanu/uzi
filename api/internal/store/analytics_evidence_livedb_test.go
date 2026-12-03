@@ -579,6 +579,7 @@ type evHarness struct {
 	beforeSupBase func() error
 	refFor        func(phase string, local []evStatsRecord) []evStatsRecord
 	collectFault  func(kind, name string) error
+	resetFault    func(table string) error // test hook: makes the reset of one table's designated column fail
 	tap           *[]string
 }
 

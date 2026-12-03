@@ -215,7 +215,24 @@ func (h *evHarness) pinConnection() (*evPin, error) {
 	p.conn = c
 	h.t.Cleanup(func() { _ = c.Close(context.Background()) })
 	// Registered after the close, so it runs first: a failed run still gives the overrides back.
-	h.t.Cleanup(func() { _ = h.resetOverrides(context.Background(), false) })
+	h.t.Cleanup(func() {
+		if err := h.resetOverrides(context.Background(), false); err != nil {
+			h.t.Logf("STATS-OVERRIDES cleanup reset failed: %v", err)
+		}
+	})
+	// The pin writes (ALTER TABLE, ANALYZE), so before anything else runs on it, it must reach the
+	// throwaway database the harness measures: a multi-host DSN could otherwise land it on another
+	// server. The marker is re-proved on the pin connection itself, and the database identity must
+	// equal the harness connection's (evCheckPin). This holds for a direct connection; a pooler that
+	// routes each statement to a different server is not supported.
+	var marker int64
+	markerErr := c.QueryRow(h.ctx, `SELECT count(*) FROM uzi_test_harness.database_marker WHERE marker = 'recovery-reset-v1'`, pgx.QueryExecModeSimpleProtocol).Scan(&marker)
+	var pinID, harnessID string
+	pinErr := c.QueryRow(h.ctx, evDatabaseIdentitySQL, pgx.QueryExecModeSimpleProtocol).Scan(&pinID)
+	harnessErr := h.evQuery(evDatabaseIdentitySQL, &harnessID)
+	if err := evCheckPin(marker, markerErr, pinID, pinErr, harnessID, harnessErr); err != nil {
+		return nil, err
+	}
 	// lc_messages = 'C' keeps the ANALYZE VERBOSE line the pin parses in English whatever the
 	// server's locale; it needs a superuser or GRANT SET ON PARAMETER lc_messages, which the
 	// throwaway postgres POSTGRES_USER provides (the SET fails the pin otherwise).
@@ -225,31 +242,15 @@ func (h *evHarness) pinConnection() (*evPin, error) {
 			return nil, fmt.Errorf("pin connection %s: %w", set, err)
 		}
 	}
-	// The pin writes (ALTER TABLE, ANALYZE), so it must reach the throwaway database the harness
-	// proved and measures: a multi-host DSN could otherwise land it on another server. The marker
-	// is re-proved on the pin connection itself, and the database identity (server start time,
-	// database oid and name) must equal the harness connection's.
-	var marker int64
-	if err := c.QueryRow(h.ctx, `SELECT count(*) FROM uzi_test_harness.database_marker WHERE marker = 'recovery-reset-v1'`, pgx.QueryExecModeSimpleProtocol).Scan(&marker); err != nil || marker != 1 {
-		return nil, fmt.Errorf("pin connection: the throwaway database marker is not proven (count %d): %v", marker, err)
-	}
-	var pinID, harnessID string
-	if err := c.QueryRow(h.ctx, evDatabaseIdentitySQL, pgx.QueryExecModeSimpleProtocol).Scan(&pinID); err != nil {
-		return nil, fmt.Errorf("pin connection identity: %w", err)
-	}
-	if err := h.evQuery(evDatabaseIdentitySQL, &harnessID); err != nil {
-		return nil, fmt.Errorf("harness connection identity: %w", err)
-	}
-	if pinID != harnessID {
-		return nil, fmt.Errorf("the pin connection reached a different database (%s) than the harness connection (%s)", pinID, harnessID)
-	}
 	h.pin = p
 	return p, nil
 }
 
-// evDatabaseIdentitySQL names the server and database a connection reached: two servers differ in
-// their postmaster start time, two databases of one server in oid and name.
-const evDatabaseIdentitySQL = `SELECT pg_postmaster_start_time()::text || '/' || (SELECT oid FROM pg_database WHERE datname = current_database())::text || '/' || current_database()`
+// evDatabaseIdentitySQL names the server and database a connection reached, independent of the
+// session's TimeZone and DateStyle: the cluster's system identifier (unique per initdb, shared only
+// by a standby or a copied data directory) and its postmaster start time (almost surely distinct
+// between two servers) name the server, the oid and name the database.
+const evDatabaseIdentitySQL = `SELECT (SELECT system_identifier FROM pg_control_system())::text || '/' || extract(epoch FROM pg_postmaster_start_time())::text || '/' || (SELECT oid FROM pg_database WHERE datname = current_database())::text || '/' || current_database()`
 
 func (h *evHarness) coveredTables() []string {
 	if h.covered != nil {
@@ -427,7 +428,13 @@ func (h *evHarness) resetOverrides(ctx context.Context, log bool) error {
 		if col == "" {
 			continue
 		}
-		_, err := h.pin.conn.Exec(ctx, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET STATISTICS DEFAULT", pgx.Identifier{t}.Sanitize(), pgx.Identifier{col}.Sanitize()), pgx.QueryExecModeSimpleProtocol)
+		var err error
+		if h.resetFault != nil {
+			err = h.resetFault(t)
+		}
+		if err == nil {
+			_, err = h.pin.conn.Exec(ctx, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET STATISTICS DEFAULT", pgx.Identifier{t}.Sanitize(), pgx.Identifier{col}.Sanitize()), pgx.QueryExecModeSimpleProtocol)
+		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("reset of %s.%s: %w", t, col, err))
 			if log {
@@ -1107,6 +1114,13 @@ func (h *evHarness) enterPhase(phase string) error {
 	if phase == "rel-base" {
 		h.ownBase = recs
 	}
+	// rel-final gives the designated columns' targets back once its records are taken and match,
+	// before its verdict: a failed reset is part of the phase's FAIL, never after a PASS line.
+	if phase == "rel-final" && len(fails) == 0 {
+		if err := h.resetOverrides(h.ctx, true); err != nil {
+			fails = append(fails, "statistics target reset: "+err.Error())
+		}
+	}
 	h.logf("%s", evStatsCheckLine(phase, len(recs), fails, paired))
 	if len(fails) > 0 {
 		return fmt.Errorf("STATS-CHECK FAIL phase=%s: %s", phase, strings.Join(fails, " | "))
@@ -1118,11 +1132,6 @@ func (h *evHarness) enterPhase(phase string) error {
 	if !h.statsOnly {
 		if err := h.planProbe(phase, recs); err != nil {
 			return h.statsFail(phase, err.Error())
-		}
-	}
-	if phase == "rel-final" {
-		if err := h.resetOverrides(h.ctx, true); err != nil {
-			return h.statsFail(phase, "statistics target reset: "+err.Error())
 		}
 	}
 	return nil
@@ -1354,6 +1363,16 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 			// passes and only the comparison with this run's rel-base records sees the drift.
 			h.beforeSupBase = func() error { return evStatsFaultNullFrac(h) }
 		}},
+		{name: "rel-final statistics target reset failure", failPhase: "rel-final", errContains: "statistics target reset: reset of runs.issue_description: injected reset fault", setup: func(h *evHarness, _ map[string][]evStatsRecord) {
+			// The reset after the rel-final check fails: the phase fails, and no
+			// "STATS-OVERRIDES reset" line claims the targets were given back.
+			h.resetFault = func(table string) error {
+				if table == "runs" {
+					return errors.New("injected reset fault")
+				}
+				return nil
+			}
+		}},
 		{name: "rel-final stats change", failPhase: "rel-final", setup: inject("rel-final", evStatsFaultNullFrac), errContains: "table/runs field pg_stats_full_md5 differs"},
 	}
 	order := []string{"rel-base", "sup-base", "rel-idx", "rel-final"}
@@ -1368,7 +1387,7 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 			h.t = t
 			h.tap = &tap
 			h.gate, h.ownBase, h.phaseStmts, h.schemaClo = evGate{}, nil, nil, nil
-			h.afterPin, h.beforeSupBase, h.refFor, h.collectFault, h.covered = nil, nil, nil, nil, nil
+			h.afterPin, h.beforeSupBase, h.refFor, h.collectFault, h.covered, h.resetFault = nil, nil, nil, nil, nil, nil
 			if sc.setup != nil {
 				sc.setup(h, refs)
 			}
