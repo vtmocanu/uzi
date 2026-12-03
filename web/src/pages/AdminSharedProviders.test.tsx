@@ -1060,3 +1060,147 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
     expect(recipients().getByTestId("recipients-blocked-o1").textContent).toMatch(/cannot run on it until its key is set and enabled/);
   });
 });
+
+// Issue #4926: a card or recipients action still in flight when the admin clicks Edit. The edit
+// form replaces the card, so the component that started the action unmounts; its successful reply
+// must then only reload the list and never run the page's completion, which closes the edit form.
+describe("AdminSharedProviders — late action replies", () => {
+  interface LateSite {
+    name: string;
+    // The page notice a mounted success shows.
+    notice: RegExp;
+    // Starts the action against a deferred API reply and returns the function that delivers it.
+    start: () => () => void;
+  }
+  const recipients = () => within(screen.getByTestId("recipients-o1"));
+  const SITES: LateSite[] = [
+    {
+      name: "grant",
+      notice: /Cy Ion can now use org-gateway/,
+      start: () => {
+        const reply = deferred<null>();
+        mockApi.adminPutProviderGrant.mockReturnValue(reply.promise);
+        fireEvent.change(recipients().getByLabelText("Grant access to a user"), { target: { value: "u-cy" } });
+        fireEvent.click(recipients().getByRole("button", { name: "Grant org-gateway to the chosen user" }));
+        return () => reply.resolve(null);
+      },
+    },
+    {
+      name: "remove",
+      notice: /Removed Ana Pop's named grant on org-gateway/,
+      start: () => {
+        const reply = deferred<null>();
+        mockApi.adminDeleteProviderGrant.mockReturnValue(reply.promise);
+        fireEvent.click(recipients().getByRole("button", { name: "Remove Ana Pop from org-gateway" }));
+        return () => reply.resolve(null);
+      },
+    },
+    {
+      name: "all users",
+      notice: /Every user can now use org-gateway/,
+      start: () => {
+        const reply = deferred<null>();
+        mockApi.adminSetProviderAllUsers.mockReturnValue(reply.promise);
+        fireEvent.click(recipients().getByRole("switch", { name: "All users can use org-gateway" }));
+        return () => reply.resolve(null);
+      },
+    },
+    {
+      name: "revoke all",
+      notice: /Revoked every recipient of org-gateway/,
+      start: () => {
+        const reply = deferred<{ named_grants_removed: number }>();
+        mockApi.adminRevokeProviderRecipients.mockReturnValue(reply.promise);
+        fireEvent.click(recipients().getByRole("button", { name: "Revoke all recipients of org-gateway" }));
+        const group = within(screen.getByRole("group", { name: "Confirm revoking all recipients of org-gateway" }));
+        fireEvent.click(group.getByRole("button", { name: "Revoke all recipients" }));
+        return () => reply.resolve({ named_grants_removed: 1 });
+      },
+    },
+    {
+      name: "retire",
+      notice: /^org-gateway retired\.$/,
+      start: () => {
+        const reply = deferred<{ provider: AdminSharedProvider }>();
+        mockApi.adminRetireSharedProvider.mockReturnValue(reply.promise);
+        fireEvent.click(screen.getByRole("button", { name: "Retire org-gateway" }));
+        const group = within(screen.getByRole("group", { name: "Confirm retiring org-gateway" }));
+        fireEvent.click(group.getByRole("button", { name: "Retire definition" }));
+        return () => reply.resolve({ provider: operator({ retired: true, named_grant_count: 1 }) });
+      },
+    },
+    {
+      name: "delete",
+      notice: /org-gateway deleted/,
+      start: () => {
+        const reply = deferred<{ deleted: boolean; deleted_key_count: number }>();
+        mockApi.adminDeleteSharedProvider.mockReturnValue(reply.promise);
+        fireEvent.click(screen.getByRole("button", { name: "Delete org-gateway" }));
+        const group = within(screen.getByRole("group", { name: "Confirm deleting org-gateway" }));
+        fireEvent.click(group.getByRole("button", { name: "Delete definition and key" }));
+        return () => reply.resolve({ deleted: true, deleted_key_count: 0 });
+      },
+    },
+  ];
+  const listLoads = () => mockApi.adminListSharedProviders.mock.calls.length;
+
+  // One granted user, so remove has a row and grant has other users to pick.
+  async function renderOperatorCard(extra: AdminSharedProvider[] = []) {
+    mockApi.adminListProviderGrants.mockResolvedValue(grantsPage(["u-ana"]));
+    await renderPage([operator({ named_grant_count: 1 }), ...extra]);
+    await recipients().findByRole("list", { name: "Users granted org-gateway" });
+    // The picker lists users only once the user list has loaded.
+    await waitFor(() => expect(recipients().getByRole("option", { name: /Cy Ion/ })).toBeTruthy());
+  }
+
+  it.each(SITES)("completes normally when the $name reply lands on the card that sent it", async ({ notice, start }) => {
+    await renderOperatorCard();
+    const deliver = start();
+    const loadsBefore = listLoads();
+
+    deliver();
+    expect(await screen.findByText(notice)).toBeTruthy();
+    expect(listLoads()).toBeGreaterThan(loadsBefore);
+  });
+
+  it.each(SITES)("keeps an open edit form and its draft when the $name reply lands after Edit", async ({ notice, start }) => {
+    await renderOperatorCard();
+    const deliver = start();
+    fireEvent.click(screen.getByRole("button", { name: "Edit org-gateway" }));
+    const form = within(screen.getByRole("form", { name: "Edit org-gateway" }));
+    fireEvent.change(form.getByLabelText("Provider name"), { target: { value: "renamed-draft" } });
+    const loadsBefore = listLoads();
+
+    deliver();
+    // The list is still reloaded, so the page catches up with the server.
+    await waitFor(() => expect(listLoads()).toBeGreaterThan(loadsBefore));
+    // Flush what the reply scheduled before looking at what it left behind.
+    await act(async () => {});
+
+    expect(screen.getByRole("form", { name: "Edit org-gateway" })).toBeTruthy();
+    expect((screen.getByLabelText("Provider name") as HTMLInputElement).value).toBe("renamed-draft");
+    expect(screen.queryByText(notice)).toBeNull();
+  });
+
+  it("drops a deleted row and keeps another row's draft when the delete reply lands late", async () => {
+    await renderOperatorCard([shared()]);
+    const deliver = SITES.find((s) => s.name === "delete")!.start();
+    // Edit the deleting row, then a different one: the deleting row is back as a fresh card.
+    fireEvent.click(screen.getByRole("button", { name: "Edit org-gateway" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit platform-gateway" }));
+    expect(screen.getByRole("button", { name: "Edit org-gateway" })).toBeTruthy();
+    const form = within(screen.getByRole("form", { name: "Edit platform-gateway" }));
+    fireEvent.change(form.getByLabelText("Provider name"), { target: { value: "second-draft" } });
+    // The server deleted org-gateway, so the next list read no longer has it.
+    mockApi.adminListSharedProviders.mockResolvedValue({ providers: [shared()] });
+
+    deliver();
+    await waitFor(() => expect(screen.queryByTestId("recipients-o1")).toBeNull());
+    await act(async () => {});
+
+    expect(screen.queryByRole("button", { name: "Edit org-gateway" })).toBeNull();
+    expect(screen.getByRole("form", { name: "Edit platform-gateway" })).toBeTruthy();
+    expect((screen.getByLabelText("Provider name") as HTMLInputElement).value).toBe("second-draft");
+    expect(screen.queryByText(/org-gateway deleted/)).toBeNull();
+  });
+});
