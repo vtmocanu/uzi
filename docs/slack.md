@@ -740,10 +740,13 @@ limits.
 
 **Retention.** Waiting lines hold only references (run, kind, plan revision or
 question id), never message text, and are rendered when the summary is built. A
-line already summarized or dropped is deleted after 7 days. A line that has
-waited more than 7 days for an owner who can no longer be reached (deactivated,
-Slack notifications off, or unlinked), or whose delivery has been failing for
-7 days, is deleted too. Open decisions are never deleted while they are open.
+line already summarized or dropped is deleted after 7 days. An informational
+line that is still waiting and that no send has taken is deleted too when it is
+more than 7 days old and its owner cannot be reached at that moment
+(deactivated, Slack notifications off, or unlinked), or when its first delivery
+failure is more than 7 days old, whether or not the owner can be reached now. A
+brief unlink can therefore remove a line that was already more than 7 days old.
+Open decisions are never deleted while they are open.
 
 Daily digest and **Digest only** are not available yet. The server refuses
 `digest_only` for Automation.

@@ -2758,7 +2758,11 @@ func TestSlackQuietSummaryDecisionsLiveDB(t *testing.T) {
 	if len(rows) != 3 || !got[pending] || !got[later] || !got[anchored] {
 		t.Fatalf("with the later slot: listed %d rows %v, want exactly the pending, later and anchored-unsummarized decisions", len(rows), got)
 	}
-	if rows, _ = q.ListSlackSummaryDecisions(fx.ctx, store.ListSlackSummaryDecisionsParams{UserID: fx.user(t), SlotEnd: quietTS(w.Add(time.Hour))}); len(rows) != 0 {
+	rows, err = q.ListSlackSummaryDecisions(fx.ctx, store.ListSlackSummaryDecisionsParams{UserID: fx.user(t), SlotEnd: quietTS(w.Add(time.Hour))})
+	if err != nil {
+		t.Fatalf("list another owner's decisions: %v", err)
+	}
+	if len(rows) != 0 {
 		t.Fatalf("another owner's decisions were listed: %d", len(rows))
 	}
 }
