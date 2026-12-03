@@ -38,6 +38,7 @@ import {
   runListItem,
 } from "../data";
 import { ensureLive, handleInput, startNewRun } from "../engine";
+import { remediationEvidenceById } from "../data/remediationEvidence";
 import { overviewNextCrossCheckActive, overviewNextPendingQuestions } from "../data/overviewNext";
 import { foreignCooldownRun } from "../runProgress";
 import { getRun, nextRunId, patchRun, state } from "../store";
@@ -64,6 +65,19 @@ const demoLinkedFailure = {
   last_failed_at: getRun("c57b3989-105a-4e08-bf74-77ebc28e5a03")?.finished_at ?? new Date(recencyDemoNow - 13.2 * 3_600_000).toISOString(),
   last_failed_run_id: "c57b3989-105a-4e08-bf74-77ebc28e5a03",
 };
+
+// ?mock=remediation-evidence (issue #4976): the single-run read's #4918 evidence, keyed by run
+// id rather than a request-time scenario check (the run list's links drop ?mock=; the ids are
+// seeded only under the scenario). Like the server, it is served only while the run still holds
+// the park the evidence pairs with: this fixture's active reason pairs with
+// secret_remediation_active, so Cancel or any other detail drops it.
+function remediationEvidenceFor(run: Run): Partial<Pick<Run, "recovery_wait_reason" | "recovery_wait_finding">> {
+  const evidence = Object.prototype.hasOwnProperty.call(remediationEvidenceById, run.id) ? remediationEvidenceById[run.id] : undefined;
+  if (!evidence) return {};
+  if (run.status !== "recovery_wait" || run.recovery_wait_cause !== "retained_recovery_adoption_failed" ||
+    run.recovery_wait_detail !== "secret_remediation_active") return {};
+  return structuredClone(evidence);
+}
 
 function listRunsFor(): Run[] {
   return [...state.runs.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
@@ -931,6 +945,7 @@ export const runsApi = {
       milestone_reconciliations: page,
       milestone_reconciliations_next_before_gate_revision: history.length > page.length
         ? page[page.length - 1]?.gate_revision as number : undefined,
+      ...remediationEvidenceFor(run),
     } }, 60);
   },
   // PRD #35: flip this run's usage-limit opt-in. Mirrors the server's guard — the

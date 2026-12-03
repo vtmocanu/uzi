@@ -669,6 +669,19 @@ scenarios are mutually exclusive by construction. Known values:
   truthful throughout — so the screen's own inconsistency between a group's
   count and the tallies above it is visible in one view, not just asserted
   in a warning banner. (PRD #98.)
+- `remediation-evidence` — `/runs?mock=remediation-evidence` adds two of
+  your own runs held at `recovery_wait` /
+  `retained_recovery_adoption_failed` with detail
+  `secret_remediation_active`, so the run page's "What was flagged" panel
+  (issue #4918) is reachable in the demo.
+  `/runs/run-remediation-evidence?mock=remediation-evidence` shows the
+  panel with a reason and one Gitleaks finding (a 12-character commit, no
+  qualifier); `/runs/run-remediation-no-evidence?mock=remediation-evidence`
+  carries no evidence, so the panel's honest fallback renders. The
+  evidence rides only the single-run read, never a list row, and only
+  while the run still holds that park, so it disappears after Cancel.
+  Opening a run from the list keeps the evidence even though the link drops
+  `?mock=`. (Issue #4976.)
 - `judge-admin` — `/judge?mock=judge-admin` folds three synthetic OTHER
   owners' reviews into the admin ["All users"](./judge-menu.md) aggregate, so
   an admin who flips the Mine / All-users switch sees a real cross-user view:
