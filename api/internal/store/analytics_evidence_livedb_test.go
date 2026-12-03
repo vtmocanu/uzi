@@ -110,8 +110,8 @@ import (
 //     transaction, and no backend with only a snapshot (an xmin) that outlasts a 10 s settle with a
 //     re-check every 50 ms, because a request whose 8 s client deadline expired is cancelled by pgx
 //     asynchronously and its backend can hold a snapshot for a moment. The check runs before and
-//     after the landable writes in EVERY mode, so the landable step needs a quiet database
-//     (autovacuum off) even in an unpaired run; the check after the writes also fails at once on any
+//     after the landable writes in EVERY mode (an unpaired run still needs the database run with
+//     autovacuum off, which only a paired or stats-only run asserts); the check after the writes also fails at once on any
 //     holder whose transaction started before the landable UPDATE finished, which the settle never
 //     excuses. Only the pin and index checks are paired or stats-only: they run at the start of
 //     every statistics pin and immediately before the rel-idx index build and the rel-final index
@@ -2554,8 +2554,10 @@ func (h *evHarness) reliabilityEvidence() (err error) {
 	}
 	h.inputFingerprint("pre-landable")
 	h.landableStep()
-	// A holder that began before this instant overlapped the landable UPDATE and fails the check at
-	// once; the settle only excuses one that began later.
+	// This instant follows the landable writes and their logging queries: a holder that began before
+	// it may have overlapped the landable writes and fails the check at once (a holder that began
+	// during the logging fails too, which errs only toward failing); the settle only excuses one that
+	// began later.
 	var landedAt string
 	h.scalar(`SELECT clock_timestamp()::text`, &landedAt)
 	if err := h.assertQuiescentSince("after the landable writes", landedAt); err != nil {

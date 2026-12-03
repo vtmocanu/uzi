@@ -69,14 +69,18 @@ func (h *evHarness) validateStatsRef() error {
 	return nil
 }
 
-// assertQuiescent proves nothing but the harness connection can have written: no other backend of
-// this database holds a transaction id or snapshot, and no replication slot or prepared
-// transaction exists. Of the backends of no database only walsenders are counted (a background
-// worker such as the logical replication launcher can briefly hold a backend_xmin and is not a
-// writer). PostgreSQL 18 shows backend_xid and backend_xmin of every session to every role, so no
-// role check is made. In a paired or stats-only run autovacuum must also be off, and this check
-// asserts it; the landable-write checks run in every mode and fail on any autovacuum worker that
-// holds a snapshot, so the database needs autovacuum off in every mode.
+// assertQuiescent checks, at the instant it passes, that no other backend of this database holds a
+// transaction id or snapshot, and that no replication slot or prepared transaction exists. Of the
+// backends of no database only walsenders are counted (a background worker such as the logical
+// replication launcher can briefly hold a backend_xmin and is not a writer). It is not a proof that
+// nothing else wrote: a writer that committed before a poll is invisible to it, and a plain VACUUM
+// or ANALYZE shows only a snapshot (no xid) and can be excused by the settle below if it ends
+// within it. The statistics records are what catch such a change (a paired run fails closed on any
+// differing field). PostgreSQL 18 shows backend_xid and backend_xmin of every session to every
+// role, but nulls xact_start and backend_start for a role without pg_read_all_stats: the start bound
+// below then treats the holder as overlapping (fail closed). In a paired or stats-only run
+// autovacuum must be off, and this check asserts it; in an unpaired run autovacuum off is an
+// operator requirement this check does not enforce.
 //
 // A backend holding a transaction id, a replication slot or a prepared transaction fails it at once. A
 // backend that holds only a snapshot (backend_xmin without backend_xid, which a REPEATABLE READ
@@ -111,7 +115,7 @@ func (h *evHarness) assertQuiescentSince(when, since string) error {
 		                        (SELECT count(*) FROM pg_stat_activity WHERE `+evQuiescentScope+` AND backend_xid IS NULL AND backend_xmin IS NOT NULL),
 		                        (SELECT count(*) FROM pg_replication_slots), (SELECT count(*) FROM pg_prepared_xacts),
 		                        (SELECT count(*) FROM pg_stat_activity WHERE `+evQuiescentScope+` AND (backend_xid IS NOT NULL OR backend_xmin IS NOT NULL)
-		                           AND coalesce(xact_start, backend_start) < `+sinceLit+`)`, &xidHolders, &xminHolders, &slots, &prepared, &overlapping)
+		                           AND coalesce(xact_start, backend_start, '-infinity'::timestamptz) < `+sinceLit+`)`, &xidHolders, &xminHolders, &slots, &prepared, &overlapping)
 		if err != nil {
 			return fmt.Errorf("quiescence %s: %w", when, err)
 		}
@@ -139,9 +143,9 @@ func (h *evHarness) assertQuiescentSince(when, since string) error {
 
 // assertQuietIfRequired is assertQuiescent for the checks that only a paired or stats-only run needs
 // (the pin start and the index build and drop): an ordinary unpaired run skips them. The two
-// landable-write checks are not among them: they run in every mode through assertQuiescent, and an
-// autovacuum worker holding a snapshot fails them, so the landable step needs a quiet database
-// (autovacuum off) whether or not the run is paired.
+// landable-write checks are not among them: they run in every mode through assertQuiescent. An
+// autovacuum worker holding a snapshot fails them only if it outlasts the settle, so an unpaired
+// run still needs a database run with autovacuum off, which only a paired or stats-only run asserts.
 func (h *evHarness) assertQuietIfRequired(when string) error {
 	if !h.requireQuiet {
 		return nil
@@ -1293,12 +1297,24 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 			// caught by the view expansion, before any EXPLAIN.
 			h.covered = slices.DeleteFunc(slices.Clone(evCoveredTables), func(s string) bool { return s == "run_usage" })
 		}},
+		{name: "rel-base covered table outside the statements dropped", failPhase: "rel-base", errContains: "STATS-COMPLETE tables", setup: func(h *evHarness, _ map[string][]evStatsRecord) {
+			// recovery_custody_holds is written by the landable step but read by no phase's statements
+			// (nor by a view they reach): neither closure names it and the in-process reference lacks
+			// its record too, so only the static completeness check against the compiled-in covered
+			// list sees it is gone.
+			h.covered = slices.DeleteFunc(slices.Clone(evCoveredTables), func(s string) bool { return s == "recovery_custody_holds" })
+		}},
 		{name: "rel-idx stats change", failPhase: "rel-idx", setup: inject("rel-idx", evStatsFaultNullFrac), errContains: "table/runs field pg_stats_full_md5 differs"},
 		{name: "sup-base drift", failPhase: "sup-base", errContains: "table/runs field pg_stats_full_md5 differs", setup: func(h *evHarness, refs map[string][]evStatsRecord) {
 			h.beforeSupBase = func() error {
 				refs["sup-base"] = h.collectStats("sup-base")
 				return evStatsFaultNullFrac(h)
 			}
+		}},
+		{name: "sup-base drift the reference shares", failPhase: "sup-base", errContains: "against this run's rel-base records: table/runs field pg_stats_full_md5 differs", setup: func(h *evHarness, _ map[string][]evStatsRecord) {
+			// The reference is this run's own drifted sup-base records, so the reference comparison
+			// passes and only the comparison with this run's rel-base records sees the drift.
+			h.beforeSupBase = func() error { return evStatsFaultNullFrac(h) }
 		}},
 		{name: "rel-final stats change", failPhase: "rel-final", setup: inject("rel-final", evStatsFaultNullFrac), errContains: "table/runs field pg_stats_full_md5 differs"},
 	}
@@ -1356,6 +1372,11 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "STATS-CHECK FAIL phase="+sc.failPhase) || !strings.Contains(err.Error(), sc.errContains) {
 				t.Errorf("error %q does not name phase %s and %q", err, sc.failPhase, sc.errContains)
+			}
+			// The phase's own check must name the failure: the schema-closure copy of it (prefixed and
+			// added only when the phase's own list lacks it) alone does not count.
+			if strings.Count(err.Error(), sc.errContains) <= strings.Count(err.Error(), "schema closure: "+sc.errContains) {
+				t.Errorf("error %q names %q only through the schema closure, not through the phase's own check", err, sc.errContains)
 			}
 			// The fault must be caught by the comparison, not masquerade as a failing injection,
 			// pin or hook: those errors carry these prefixes.
