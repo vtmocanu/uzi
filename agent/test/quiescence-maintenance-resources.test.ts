@@ -275,32 +275,46 @@ test("real helper rescans share the same listing and metadata counters", async t
   const single = await realHelper(root, undefined, { view: { procRoot: root, deadlineMs: 0, intervalMs: 1 } });
   assert.equal(single.state, "unverified");
   assert.match(single.detail, /pid 4194305 "\?" could not be attributed \(status unparsable\)/);
-  const preload = path.join(f.dir, "slow-first-scan.mjs");
-  // The preload loads only in this test's helper child. It freezes that child's clock so the
-  // verdict cannot depend on wall-clock time (a slow first scan must not trip the deadline);
-  // the realHelper spawn timeout is the hang watchdog.
-  await fs.promises.writeFile(preload, `
-import fs from "node:fs";
-const t = Date.now();
-Date.now = () => t;
-const root = ${JSON.stringify(root)};
-const original = fs.opendirSync;
-let blocked = false;
-fs.opendirSync = (file, ...args) => {
-  if (!blocked && file === root) {
-    blocked = true;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
-  }
-  return original(file, ...args);
-};
-`);
+  // The preload loads only in this test's helper child and replaces its clock with a step clock
+  // keyed to root listings (fs.opendirSync(root)), so the verdict cannot depend on wall-clock time:
+  // Date.now is frozen at t until the 2nd root listing starts, then reads t + 10000. The deadline
+  // is computed before scan 1 and checked after each scan, so scan 2 always runs and the loop
+  // ends after it. If scan 2 does not exhaust the tested resource, the post-scan-2 check sees the
+  // deadline passed and the verdict is "status unparsable" instead. Each root listing appends a
+  // line to a per-case marker file so the test can prove the step and the 300 ms stall applied.
+  // The realHelper spawn timeout is the hang watchdog.
+  let caseNo = 0;
   for (const workLimits of [
     { adminEntries: 2, metadataBytes: childBytes },
     { adminEntries: 512, metadataBytes: 2 * 65537 },
   ]) {
+    const marker = path.join(f.dir, "root-listings-" + caseNo);
+    const preload = path.join(f.dir, "step-clock-" + caseNo++ + ".mjs");
+    await fs.promises.writeFile(preload, `
+import fs from "node:fs";
+const t = Date.now();
+let listings = 0;
+Date.now = () => (listings < 2 ? t : t + 10000);
+const root = ${JSON.stringify(root)};
+const marker = ${JSON.stringify(marker)};
+const append = fs.appendFileSync;
+const original = fs.opendirSync;
+fs.opendirSync = (file, ...args) => {
+  if (file === root) {
+    listings++;
+    const stalled = listings === 1;
+    append(marker, (stalled ? "stalled" : "listing") + "\\n");
+    if (stalled) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+  }
+  return original(file, ...args);
+};
+`);
     const result = await realHelper(root, workLimits, { preload });
     assert.equal(result.state, "unverified");
     assert.match(result.detail, /helper work exhausted/, "a later rescan must retain exhaustion");
+    const lines = (await fs.promises.readFile(marker, "utf8")).split("\n").filter(Boolean);
+    assert.ok(lines.length >= 2, "expected at least two root listings, saw " + lines.length);
+    assert.equal(lines[0], "stalled", "the first root listing must carry the stall");
   }
 });
 
