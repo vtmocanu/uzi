@@ -61,7 +61,14 @@ type AnalyticsQualityReworkDTO struct {
 	// Retention is always "retained_runs_only": only rework runs still stored are counted, so a
 	// deleted run is a lower count and not a zero-rework proof.
 	Retention string `json:"retention"`
-	// MergeDayActivity and RunEndToMergeSeconds are always null with reason "not_tracked".
+	// MergeDayActivity is the first merges counted in the window divided by the local days with at
+	// least one merge, from the recorded PR history (issue #4892); null with reason
+	// "no_merge_history" when no merge is counted. RunEndToMergeSeconds is the p50 of the seconds
+	// from the latest delivery run (same scope and filters) that ended at or before a PR's first
+	// merge to that merge (the same value as Flow's run_end_to_merge.p50_seconds), null with
+	// reason "no_merge_history" when no merge in the window has such a run end. For both, a stored
+	// all-time document built before the upgrade keeps its pre-upgrade null reason until the next
+	// build (issue #4892).
 	MergeDayActivity     AnalyticsNullableNumberDTO `json:"merge_day_activity"`
 	RunEndToMergeSeconds AnalyticsNullableNumberDTO `json:"run_end_to_merge_seconds"`
 }
@@ -266,4 +273,8 @@ type AnalyticsQualityDTO struct {
 	CIFix        AnalyticsQualityCIFixDTO      `json:"ci_fix"`
 	CrossCheck   AnalyticsQualityCrossCheckDTO `json:"cross_check"`
 	Judge        AnalyticsQualityJudgeDTO      `json:"judge"`
+	// PROutcomes is the PR merge and close history of the window (issue #4892). A live response
+	// always carries it; a stored all-time document built before the upgrade has none, which
+	// means "not yet computed".
+	PROutcomes *AnalyticsPROutcomesDTO `json:"pr_outcomes,omitempty"`
 }

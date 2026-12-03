@@ -19,7 +19,8 @@ import (
 // the statement and the mapping below differ.
 
 // flow runs the Flow statement inside the snapshot: authorize, history start, the
-// afterFirstRead hook, bounds, then the one owner or all-scope statement.
+// afterFirstRead hook, bounds, then the one owner or all-scope statement and the PR outcomes
+// reader for the run end to merge.
 func (d *analyticsDeps) flow(ctx context.Context, s *store.AnalyticsSnapshot, req analyticsRequest, now time.Time) (apitypes.AnalyticsFlowDTO, error) {
 	loc, err := d.authorize(ctx, s, req)
 	if err != nil {
@@ -63,7 +64,18 @@ func (d *analyticsDeps) flow(ctx context.Context, s *store.AnalyticsSnapshot, re
 	if err != nil {
 		return apitypes.AnalyticsFlowDTO{}, err
 	}
-	return mapAnalyticsFlow(req, bounds, doc)
+	out, err := mapAnalyticsFlow(req, bounds, doc)
+	if err != nil {
+		return apitypes.AnalyticsFlowDTO{}, err
+	}
+	// Issue #4892: the run end to merge comes from the recorded PR history, read inside the same
+	// snapshot after the Flow statement, as Spend and Quality do.
+	pr, err := d.prOutcomes(ctx, s, req, bounds, loc, now, true)
+	if err != nil {
+		return apitypes.AnalyticsFlowDTO{}, err
+	}
+	out.RunEndToMerge = flowRunEndToMerge(pr)
+	return out, nil
 }
 
 // analyticsFlowStatement is the one Flow statement a request runs: owner-shaped (always
