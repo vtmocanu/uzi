@@ -527,7 +527,9 @@ func TestGitHubAppMintWaiterHonoursItsContext(t *testing.T) {
 		}
 	case <-time.After(700 * time.Millisecond):
 		close(release)
-		<-first
+		if err := <-first; err != nil {
+			t.Logf("first mint after release: %v", err)
+		}
 		t.Fatal("a waiter outlived its context behind an in-flight mint")
 	}
 	close(release)
