@@ -226,7 +226,7 @@ async function realHelper(root: string, workLimits?: unknown, options: { preload
   const c = childProcess.spawn(process.execPath, [
     "--import", import.meta.resolve("tsx"), ...(options.preload ? ["--import", options.preload] : []),
     path.resolve("src/run-quiescence.ts"), "--uzi-quiesce-helper",
-  ], { env: { PATH: process.env.PATH, TSX_DISABLE_CACHE: "1" }, stdio: ["pipe", "pipe", "pipe"], timeout: 5000 });
+  ], { env: { PATH: process.env.PATH, TSX_DISABLE_CACHE: "1", ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}) }, stdio: ["pipe", "pipe", "pipe"], timeout: 5000 });
   let stdout = "", stderr = "";
   c.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
   c.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
@@ -266,14 +266,39 @@ test("real helper shares read reservations across PIDs and sticky exhaustion sur
 
 test("real helper rescans share the same listing and metadata counters", async t => {
   const f = await fixture(t), root = path.join(f.dir, "proc");
-  await fs.promises.mkdir(path.join(root, "17777"), { recursive: true });
-  await fs.promises.writeFile(path.join(root, "17777", "stat"), "");
-  await fs.promises.writeFile(path.join(root, "17777", "status"), "malformed");
+  // Above Linux PID_MAX_LIMIT (4194304), so it can never be the helper's own (excluded) pid.
+  const plantedPid = "4194305";
+  await fs.promises.mkdir(path.join(root, plantedPid), { recursive: true });
+  await fs.promises.writeFile(path.join(root, plantedPid, "stat"), "");
+  await fs.promises.writeFile(path.join(root, plantedPid, "status"), "malformed");
+  // With no work limit the single scan classifies the planted pid as unattributable.
+  const single = await realHelper(root, undefined, { view: { procRoot: root, deadlineMs: 0, intervalMs: 1 } });
+  assert.equal(single.state, "unverified");
+  assert.match(single.detail, /pid 4194305 "\?" could not be attributed \(status unparsable\)/);
+  const preload = path.join(f.dir, "slow-first-scan.mjs");
+  // The preload loads only in this test's helper child. It freezes that child's clock so the
+  // verdict cannot depend on wall-clock time (a slow first scan must not trip the deadline);
+  // the realHelper spawn timeout is the hang watchdog.
+  await fs.promises.writeFile(preload, `
+import fs from "node:fs";
+const t = Date.now();
+Date.now = () => t;
+const root = ${JSON.stringify(root)};
+const original = fs.opendirSync;
+let blocked = false;
+fs.opendirSync = (file, ...args) => {
+  if (!blocked && file === root) {
+    blocked = true;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+  }
+  return original(file, ...args);
+};
+`);
   for (const workLimits of [
     { adminEntries: 2, metadataBytes: childBytes },
     { adminEntries: 512, metadataBytes: 2 * 65537 },
   ]) {
-    const result = await realHelper(root, workLimits);
+    const result = await realHelper(root, workLimits, { preload });
     assert.equal(result.state, "unverified");
     assert.match(result.detail, /helper work exhausted/, "a later rescan must retain exhaustion");
   }
