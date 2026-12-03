@@ -2,6 +2,9 @@ package handler
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"regexp"
 	"sort"
@@ -366,5 +369,47 @@ func TestEvidenceGateUnpublishedAndOverBudgetReportsIncompleteOnce(t *testing.T)
 	pcFinishSectionsPass(rep, 20*time.Minute, []string{"spend(0/1 keys)"}, 5, 20, 10*time.Minute)
 	if len(rep.errs) != 1 || !rep.anyErr("INCOMPLETE pass") || !rep.anyLog("over_5min=true") {
 		t.Fatalf("errors = %q logs = %q, want one INCOMPLETE failure that notes the pass was also over 5 minutes", rep.errs, rep.logs)
+	}
+}
+
+// TestEvidenceGatesWiredIntoHarnesses pins the wiring the unit tests above rely on: the tagged
+// harnesses must evaluate their gates through rsSampleWorkload and pcFinishSectionsPass. Restoring
+// the old inline loop or pass evaluation in place of the call (the helpers kept) leaves every test
+// above green, so this reads the tagged sources (go/parser ignores build constraints) and requires
+// each call inside its named harness function.
+func TestEvidenceGatesWiredIntoHarnesses(t *testing.T) {
+	t.Parallel()
+	wiring := []struct{ file, fn, call string }{
+		{"analytics_reliability_route_sampler_evidence_livedb_test.go", "TestAnalyticsReliabilityRouteSamplerEvidenceLiveDB", "rsSampleWorkload"},
+		{"analytics_precomputed_evidence_livedb_test.go", "pcSectionsPhase", "pcFinishSectionsPass"},
+	}
+	for _, w := range wiring {
+		f, err := parser.ParseFile(token.NewFileSet(), w.file, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatalf("parse %s: %v", w.file, err)
+		}
+		calls, found := 0, false
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Name.Name != w.fn || fd.Body == nil {
+				continue
+			}
+			found = true
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				if c, ok := n.(*ast.CallExpr); ok {
+					if id, ok := c.Fun.(*ast.Ident); ok && id.Name == w.call {
+						calls++
+					}
+				}
+				return true
+			})
+		}
+		if !found {
+			t.Errorf("%s: harness function %s not found", w.file, w.fn)
+			continue
+		}
+		if calls == 0 {
+			t.Errorf("%s: %s no longer calls %s, so the unit-tested gate is not the gate the harness runs", w.file, w.fn, w.call)
+		}
 	}
 }

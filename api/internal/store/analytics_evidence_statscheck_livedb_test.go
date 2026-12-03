@@ -215,7 +215,7 @@ func (h *evHarness) pinConnection() (*evPin, error) {
 	p.conn = c
 	h.t.Cleanup(func() { _ = c.Close(context.Background()) })
 	// Registered after the close, so it runs first: a failed run still gives the overrides back.
-	h.t.Cleanup(func() { h.resetOverrides(context.Background(), false) })
+	h.t.Cleanup(func() { _ = h.resetOverrides(context.Background(), false) })
 	// lc_messages = 'C' keeps the ANALYZE VERBOSE line the pin parses in English whatever the
 	// server's locale; it needs a superuser or GRANT SET ON PARAMETER lc_messages, which the
 	// throwaway postgres POSTGRES_USER provides (the SET fails the pin otherwise).
@@ -225,9 +225,31 @@ func (h *evHarness) pinConnection() (*evPin, error) {
 			return nil, fmt.Errorf("pin connection %s: %w", set, err)
 		}
 	}
+	// The pin writes (ALTER TABLE, ANALYZE), so it must reach the throwaway database the harness
+	// proved and measures: a multi-host DSN could otherwise land it on another server. The marker
+	// is re-proved on the pin connection itself, and the database identity (server start time,
+	// database oid and name) must equal the harness connection's.
+	var marker int64
+	if err := c.QueryRow(h.ctx, `SELECT count(*) FROM uzi_test_harness.database_marker WHERE marker = 'recovery-reset-v1'`, pgx.QueryExecModeSimpleProtocol).Scan(&marker); err != nil || marker != 1 {
+		return nil, fmt.Errorf("pin connection: the throwaway database marker is not proven (count %d): %v", marker, err)
+	}
+	var pinID, harnessID string
+	if err := c.QueryRow(h.ctx, evDatabaseIdentitySQL, pgx.QueryExecModeSimpleProtocol).Scan(&pinID); err != nil {
+		return nil, fmt.Errorf("pin connection identity: %w", err)
+	}
+	if err := h.evQuery(evDatabaseIdentitySQL, &harnessID); err != nil {
+		return nil, fmt.Errorf("harness connection identity: %w", err)
+	}
+	if pinID != harnessID {
+		return nil, fmt.Errorf("the pin connection reached a different database (%s) than the harness connection (%s)", pinID, harnessID)
+	}
 	h.pin = p
 	return p, nil
 }
+
+// evDatabaseIdentitySQL names the server and database a connection reached: two servers differ in
+// their postmaster start time, two databases of one server in oid and name.
+const evDatabaseIdentitySQL = `SELECT pg_postmaster_start_time()::text || '/' || (SELECT oid FROM pg_database WHERE datname = current_database())::text || '/' || current_database()`
 
 func (h *evHarness) coveredTables() []string {
 	if h.covered != nil {
@@ -394,23 +416,32 @@ func (h *evHarness) checkNoStrayTargets(p *evPin, tables []string) error {
 }
 
 // resetOverrides gives the designated columns' statistics targets back (SET STATISTICS DEFAULT).
-func (h *evHarness) resetOverrides(ctx context.Context, log bool) {
+// It returns every failure; "STATS-OVERRIDES reset" is logged only when all of them succeeded.
+func (h *evHarness) resetOverrides(ctx context.Context, log bool) error {
 	if h.pin == nil {
-		return
+		return nil
 	}
+	var errs []error
 	for _, t := range evCoveredTables {
 		col := evDesignatedColumn[t]
 		if col == "" {
 			continue
 		}
 		_, err := h.pin.conn.Exec(ctx, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET STATISTICS DEFAULT", pgx.Identifier{t}.Sanitize(), pgx.Identifier{col}.Sanitize()), pgx.QueryExecModeSimpleProtocol)
-		if err != nil && log {
-			h.logf("STATS-OVERRIDES reset of %s.%s failed: %v", t, col, err)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("reset of %s.%s: %w", t, col, err))
+			if log {
+				h.logf("STATS-OVERRIDES reset of %s.%s failed: %v", t, col, err)
+			}
 		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
 	if log {
 		h.logf("STATS-OVERRIDES reset")
 	}
+	return nil
 }
 
 // ---- records ----
@@ -1090,7 +1121,9 @@ func (h *evHarness) enterPhase(phase string) error {
 		}
 	}
 	if phase == "rel-final" {
-		h.resetOverrides(h.ctx, true)
+		if err := h.resetOverrides(h.ctx, true); err != nil {
+			return h.statsFail(phase, "statistics target reset: "+err.Error())
+		}
 	}
 	return nil
 }

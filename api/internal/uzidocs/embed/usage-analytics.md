@@ -401,9 +401,12 @@ identical on every database compared. They describe that seed only and make no
 claim about production plans or latency.
 
 - **Plans.** Measured against the commit before supporting failures were added,
-  every Reliability statement the two versions share chose the same plan shape.
-  Two separate restores of this version also chose the same plan for every
-  statement.
+  every compared Reliability statement the two versions share (the cohort and
+  latest-failure statements) chose the same plan shape. Two separate restores of
+  this version also chose the same plan for every compared statement, the
+  supporting-failures statements included. The request's authorization and
+  history-start reads were planned only to check statistics coverage, and their
+  plan shapes were not compared.
 - **Cost per request.** On the shipped indexes, the supporting-failures step
   took a median of about 2 ms to 64 ms per Reliability request, depending on
   scope and window. Between two runs of the same version, request medians varied

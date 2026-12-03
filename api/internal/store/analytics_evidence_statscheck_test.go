@@ -399,6 +399,17 @@ func evScanSQL(sql string) (rels, calls []string) {
 					continue
 				case "lateral", "only":
 					continue
+				case "table":
+					// TABLE is reserved, so an unquoted "table" is the keyword: the TABLE name
+					// command reads the named relation (SELECT * FROM (TABLE runs) q, UNION TABLE x).
+					if name, j, ok := evReadName(toks, i+1); ok && !isPunct(j, "(") {
+						if !cte[name] {
+							relSet[evNormalizeRel(name)] = true
+						}
+						top.expect = false
+						i = j - 1
+					}
+					continue
 				case "rows":
 					if isKw(i+1, "from") {
 						continue
@@ -746,10 +757,25 @@ func evParseCompleteLine(line string) (evStatsComplete, error) {
 	return evStatsComplete{Phase: m[1], Tables: split(m[2]), Indexes: split(m[3])}, nil
 }
 
+// evRequiredFields are, per record kind, the compared planner inputs every non-errored record must
+// carry. Equality only compares the fields present on either side, so a record that lost one of
+// these on both sides (a renamed column in the record SQL, an edited log) would otherwise compare
+// equal on less evidence than the proof claims.
+var evRequiredFields = map[string][]string{
+	evKindTable: {"reltuples", "relpages", "relallvisible", "blocks", "rows", "target_overrides", "pg_stats_rows",
+		"pg_stats_legacy_md5", "pg_stats_full_md5", "pg_stats_ext_rows", "pg_stats_ext_md5", "pg_stats_ext_exprs_rows",
+		"pg_stats_ext_exprs_md5", "layout_md5", "constraints_md5"},
+	evKindIndex:    {"reltuples", "relpages", "blocks", "size_bytes", "oid_rank", "expr_stats_md5", "def_md5"},
+	evKindSchema:   {"views_rows", "views_md5", "functions_rows", "functions_md5"},
+	evKindDatabase: {"datcollate", "datctype", "datlocprovider", "datcollversion"},
+	evKindSetConn:  {"default_statistics_target", "server_version_num", "block_size", "work_mem", "random_page_cost", "seq_page_cost", "effective_cache_size", "jit"},
+	evKindSetSnap:  {"default_statistics_target", "server_version_num", "block_size", "work_mem", "random_page_cost", "seq_page_cost", "effective_cache_size", "jit"},
+}
+
 // evStaticCompleteness checks a phase's records against its STATS-COMPLETE line and the compiled-in
 // covered list: the tables are exactly the covered list, every covered table and every listed
-// index has exactly one record, every singleton kind appears once, and no record is errored or
-// outside the list.
+// index has exactly one record, every singleton kind appears once, no record is errored or
+// outside the list, and every record carries its kind's required fields (evRequiredFields).
 func evStaticCompleteness(recs []evStatsRecord, c evStatsComplete) []string {
 	var fails []string
 	if !slices.Equal(slices.Sorted(slices.Values(c.Tables)), slices.Sorted(slices.Values(evCoveredTables))) {
@@ -760,6 +786,12 @@ func evStaticCompleteness(recs []evStatsRecord, c evStatsComplete) []string {
 		seen[r.key()]++
 		if r.Err != "" {
 			fails = append(fails, fmt.Sprintf("record %s errored: %.160s", r.key(), r.Err))
+			continue
+		}
+		for _, f := range evRequiredFields[r.Kind] {
+			if _, ok := r.Fields[f]; !ok {
+				fails = append(fails, fmt.Sprintf("record %s lacks required field %s", r.key(), f))
+			}
 		}
 	}
 	want := map[string]bool{}
@@ -1160,6 +1192,12 @@ func evCompareEvidence(textA, textB, mode string, expect []string) evCompareResu
 	if len(res.Failures) > 0 {
 		return res
 	}
+	// Two separate runs never produce byte-identical logs (their timings differ), so identical
+	// input is one run named twice (the same path, or a copy) and proves no repeatability.
+	if textA == textB {
+		res.fail("the two logs are byte-identical: a %s comparison needs two separate runs, not one log given twice", mode)
+		return res
+	}
 	res.Side = evSideBySide(a, b)
 	return res
 }
@@ -1354,6 +1392,8 @@ func TestEvSQLDepsSynthetic(t *testing.T) {
 			[]string{"runs"}, nil},
 		{"subqueries and union", `SELECT 1 FROM (SELECT 1 FROM runs UNION ALL SELECT 1 FROM users) s WHERE EXISTS (SELECT 1 FROM repos WHERE id = $1::uuid)`,
 			[]string{"repos", "runs", "users"}, nil},
+		{"TABLE command reads its relation", `SELECT * FROM (TABLE recovery_custody_holds) q UNION ALL TABLE public.users; WITH c AS (TABLE runs) TABLE c`,
+			[]string{"recovery_custody_holds", "runs", "users"}, nil},
 		{"lateral and parenthesised join", `SELECT 1 FROM runs r LEFT JOIN LATERAL (SELECT 1 FROM run_usage_model_totals mf WHERE mf.run_id = r.id OFFSET 0) pm ON true, (users u JOIN repos p ON p.id = u.id)`,
 			[]string{"repos", "run_usage_model_totals", "runs", "users"}, nil},
 	}
@@ -1689,6 +1729,16 @@ func TestEvidenceStatsCheckAnalyzeNotice(t *testing.T) {
 // evTestRecords builds a complete, valid record set for a phase.
 func evTestRecords(phase string, indexes []string) []evStatsRecord {
 	var recs []evStatsRecord
+	defer func() {
+		// Every record carries its kind's required fields, as a real collection does.
+		for i := range recs {
+			for _, f := range evRequiredFields[recs[i].Kind] {
+				if _, ok := recs[i].Fields[f]; !ok {
+					recs[i].Fields[f] = "v-" + f
+				}
+			}
+		}
+	}()
 	for _, tb := range evCoveredTables {
 		recs = append(recs, evStatsRecord{Phase: phase, Kind: evKindTable, Name: tb, Fields: map[string]string{"reltuples": "1000", "relpages": "10", "reloptions": "none", "pg_stats_md5": "aa-" + tb}})
 	}
@@ -1766,6 +1816,17 @@ func TestEvidenceStatsCheckStaticCompleteness(t *testing.T) {
 			r := evTestRecords("rel-base", idx)
 			return slices.DeleteFunc(r, func(x evStatsRecord) bool { return x.Kind == evKindSetSnap }), c
 		},
+	}
+	// Each kind's required fields: a record missing one fails, naming it.
+	for kind, fields := range evRequiredFields {
+		for _, f := range fields {
+			r := evTestRecords("rel-base", idx)
+			i := slices.IndexFunc(r, func(x evStatsRecord) bool { return x.Kind == kind })
+			delete(r[i].Fields, f)
+			if got := strings.Join(evStaticCompleteness(r, c), " "); !strings.Contains(got, "lacks required field "+f) {
+				t.Errorf("%s record without %s: want a required-field failure, got %q", kind, f, got)
+			}
+		}
 	}
 	for name, f := range mutate {
 		recs, comp := f()
@@ -2058,6 +2119,24 @@ func evSynthLog(o evSynthOpts) string {
 	return b.String()
 }
 
+// evReplaceInLine replaces old with repl in the first line of text that starts with prefix.
+func evReplaceInLine(text, prefix, old, repl string) string {
+	lines := strings.Split(text, "\n")
+	for i, l := range lines {
+		if strings.HasPrefix(l, prefix) {
+			lines[i] = strings.Replace(l, old, repl, 1)
+			break
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// evSecondRun is a second measurement of the same configuration: identical statistics and plans,
+// different timings (every TIMING median moves from 1.0ms to 1.1ms).
+func evSecondRun(text string) string {
+	return strings.ReplaceAll(text, " mode=custom n=20 reduced=false median=1.0ms", " mode=custom n=20 reduced=false median=1.1ms")
+}
+
 func evDropLines(text, prefix string) string {
 	var out []string
 	for _, l := range strings.Split(text, "\n") {
@@ -2095,7 +2174,11 @@ func evExpectFailure(t *testing.T, name string, res evCompareResult, contains st
 func TestEvidenceStatsCheckCompareClean(t *testing.T) {
 	t.Parallel()
 	a := evSynthLog(evSynthOpts{sup: true})
-	res := evCompareEvidence(a, a, evCompareRepeat, []string{evSynthSHA})
+	// One log named twice is not a repeat: it is refused, with no side-by-side lines.
+	evExpectFailure(t, "one log given twice", evCompareEvidence(a, a, evCompareRepeat, []string{evSynthSHA}), "byte-identical")
+	// A second run differs in its timings only.
+	a2 := evSecondRun(a)
+	res := evCompareEvidence(a, a2, evCompareRepeat, []string{evSynthSHA})
 	if len(res.Failures) != 0 || len(res.Side) == 0 {
 		t.Fatalf("repeat of equal logs: failures=%v side=%d", res.Failures, len(res.Side))
 	}
@@ -2167,7 +2250,7 @@ func TestEvidenceStatsCheckCompareRecordsAcrossSides(t *testing.T) {
 	expect := []string{evSynthSHA}
 	// Each phase's records must match across the sides.
 	for _, ph := range []string{"rel-base", "sup-base", "rel-idx", "rel-final"} {
-		b := strings.Replace(a, `"phase":"`+ph+`","kind":"table","name":"runs","fields":{"pg_stats_md5":"aa-runs"`, `"phase":"`+ph+`","kind":"table","name":"runs","fields":{"pg_stats_md5":"aa-runs-CHANGED"`, 1)
+		b := evReplaceInLine(a, `STATS-RECORD {"phase":"`+ph+`","kind":"table","name":"runs",`, `"pg_stats_md5":"aa-runs"`, `"pg_stats_md5":"aa-runs-CHANGED"`)
 		if b == a {
 			t.Fatalf("phase %s: the mutation did not apply", ph)
 		}
@@ -2188,6 +2271,13 @@ func TestEvidenceStatsCheckCompareRecordsAcrossSides(t *testing.T) {
 	// A matching omission: the covered table is gone from both sides' records, the PASS markers stay.
 	gone := evDropLines(a, `STATS-RECORD {"phase":"rel-base","kind":"table","name":"run_usage"`)
 	evExpectFailure(t, "matching omission", evCompareEvidence(gone, gone, evCompareRepeat, expect), "missing record table/run_usage")
+	// A required field dropped from every table record on both sides: the records still compare
+	// equal field by field, so only the required-field check refuses them.
+	thin := strings.ReplaceAll(a, `"pg_stats_full_md5":"v-pg_stats_full_md5",`, "")
+	if thin == a {
+		t.Fatal("the required-field mutation did not apply")
+	}
+	evExpectFailure(t, "required field omitted on both sides", evCompareEvidence(thin, evSecondRun(thin), evCompareRepeat, expect), "lacks required field pg_stats_full_md5")
 }
 
 func TestEvidenceStatsCheckCompareShapesAndGroups(t *testing.T) {
