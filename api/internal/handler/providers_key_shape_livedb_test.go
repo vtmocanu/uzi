@@ -123,17 +123,21 @@ func ksDigits(t testing.TB, n int) string {
 
 // ksKeys builds the five keys of one matrix run. The two structural keys and the two number-only
 // keys differ in length, prefix and suffix; the structural ones also in their structural characters.
-// The number-only keys open and close with a non-digit so a 6-digit prefix or suffix needle cannot
-// match a uuid or a timestamp by chance. The plain key starts with letters that are no number
-// character, so it is never number-only whatever its random tail is.
+// The 6-character prefix and suffix fragments the needle backstop searches for are built to be
+// disjoint from hex, uuid and timestamp output. Every prefix and suffix fragment of a structural or
+// plain key holds a letter that is no hex digit (the random hex tails end in two such letters), and
+// the number-only keys open and close with a sign or an exponent marker ("+", "E", "e+") that hex and a
+// uuid never hold and that a timestamp never places beside five digits (a "+hh:mm" offset has a colon
+// after two). The plain key's letters are no number character,
+// so it is never number-only whatever its random tail is.
 func ksKeys(t testing.TB) []ksKey {
 	t.Helper()
 	return []ksKey{
-		{"structural colon", "gw" + ksHex(t, 12) + ":" + ksHex(t, 9), ksStructural},
-		{"structural brace quote backslash", "k" + ksHex(t, 5) + "{" + ksHex(t, 11) + `"` + ksHex(t, 3) + `\` + ksHex(t, 6), ksStructural},
-		{"number-only digits", "-" + ksDigits(t, 18) + "E", ksNumberOnly},
-		{"number-only exponent", "1.5e+" + ksDigits(t, 29) + "e-1", ksNumberOnly},
-		{"plain", "pk" + ksHex(t, 17), ""},
+		{"structural colon", "gw" + ksHex(t, 12) + ":" + ksHex(t, 9) + "zq", ksStructural},
+		{"structural brace quote backslash", "k" + ksHex(t, 5) + "{" + ksHex(t, 11) + `"` + ksHex(t, 3) + `\` + ksHex(t, 6) + "qz", ksStructural},
+		{"number-only digits", "+" + ksDigits(t, 18) + "E", ksNumberOnly},
+		{"number-only exponent", "1.5e+" + ksDigits(t, 29) + "e+1", ksNumberOnly},
+		{"plain", "pk" + ksHex(t, 17) + "zv", ""},
 	}
 }
 
@@ -243,9 +247,15 @@ func (c ksChecker) inWindow(field string, at, start, end time.Time) {
 	}
 }
 
+// ksIsNull reports whether raw is the JSON literal null.
+func ksIsNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
 // ksObject decodes raw as an object and checks its member set: every required member present, no
-// member outside required and optional.
-func ksObject(c ksChecker, where string, raw json.RawMessage, required, optional []string) map[string]json.RawMessage {
+// member outside required and optional, and no present member null unless it is listed in nullable
+// (a null decodes to the zero value, so the value checks alone would let it through).
+func ksObject(c ksChecker, where string, raw json.RawMessage, required, optional []string, nullable ...string) map[string]json.RawMessage {
 	c.t.Helper()
 	if raw == nil {
 		c.errorf("presence: %s missing", where)
@@ -261,9 +271,12 @@ func ksObject(c ksChecker, where string, raw json.RawMessage, required, optional
 			c.errorf("presence: %s.%s missing", where, name)
 		}
 	}
-	for name := range m {
-		if !slices.Contains(required, name) && !slices.Contains(optional, name) {
+	for name, val := range m {
+		switch {
+		case !slices.Contains(required, name) && !slices.Contains(optional, name):
 			c.errorf("presence: %s.%s is not a member of the DTO", where, name)
+		case ksIsNull(val) && !slices.Contains(nullable, name):
+			c.errorf("presence: %s.%s is null", where, name)
 		}
 	}
 	return m
@@ -271,7 +284,7 @@ func ksObject(c ksChecker, where string, raw json.RawMessage, required, optional
 
 func ksRequireNull(c ksChecker, where string, raw json.RawMessage) {
 	c.t.Helper()
-	if !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	if !ksIsNull(raw) {
 		c.errorf("presence: %s is missing or not null", where)
 	}
 }
@@ -343,7 +356,8 @@ func ksCheckBody(c ksChecker, route ksRoute, d ksDef, rec *httptest.ResponseReco
 	// Presence: every nested object, member by member, before any struct decode.
 	switch route {
 	case ksUserPut:
-		m := ksObject(c, "provider", mainRaw, ksProviderMembers, nil)
+		// credential_mode and probe are the only members of ProviderDTO that may be null.
+		m := ksObject(c, "provider", mainRaw, ksProviderMembers, nil, "credential_mode", "probe")
 		ksCheckModelMap(c, "provider.model_map", m["model_map"])
 		ksRequireNull(c, "provider.credential_mode", m["credential_mode"])
 		ksRequireNull(c, "provider.probe", m["probe"])
@@ -352,6 +366,7 @@ func ksCheckBody(c ksChecker, route ksRoute, d ksDef, rec *httptest.ResponseReco
 		ksCheckModelMap(c, "provider.model_map", m["model_map"])
 		ksObject(c, "provider.operator_key", m["operator_key"], []string{"present", "enabled"}, []string{"set_at", "probe"})
 	default:
+		// A 200 Test carries a stored probe result, never null: a null probe is not a JSON object.
 		ksObject(c, "probe", mainRaw, []string{"auth_result", "probed_at"}, []string{"tool_result"})
 	}
 
@@ -495,7 +510,24 @@ type ksRecord struct {
 	Attrs []ksAttr
 }
 
-type ksAttr struct{ Name, Value string }
+// ksGroupSep joins the group names and the attribute key of a flattened name. A dot would make the
+// attribute "a.b" and the attribute "b" inside the group "a" the same name.
+const ksGroupSep = "\x1f"
+
+// ksAttr is one flattened attribute: its name, the kind it was logged with (slog stores every integer
+// width as KindInt64) and its text. It stays comparable, so slices.Equal applies.
+type ksAttr struct {
+	Name, Value string
+	Kind        slog.Kind
+}
+
+// ksShowName renders a flattened name for a message: the group separator as "/".
+func ksShowName(name string) string { return strings.ReplaceAll(name, ksGroupSep, "/") }
+
+// String renders the attribute for a message.
+func (a ksAttr) String() string {
+	return fmt.Sprintf("%s(%s)=%q", ksShowName(a.Name), a.Kind, a.Value)
+}
 
 // ksLogSink collects the records of a ksLogHandler and its WithAttrs/WithGroup children.
 type ksLogSink struct {
@@ -526,8 +558,8 @@ func (s *ksLogSink) take() []ksRecord {
 }
 
 // ksLogHandler is a slog.Handler enabled at Debug that records level, message, time and the full
-// attribute list. Groups are flattened to "group.name" and WithAttrs attributes are qualified by the
-// groups open when they were added, as a real handler does.
+// attribute list. Groups are flattened to "group<ksGroupSep>name" and WithAttrs attributes are
+// qualified by the groups open when they were added, as a real handler does.
 type ksLogHandler struct {
 	sink   *ksLogSink
 	groups []string
@@ -547,7 +579,7 @@ func ksFlatten(out []ksAttr, prefix string, a slog.Attr) []ksAttr {
 		}
 		inner := prefix
 		if a.Key != "" {
-			inner = prefix + a.Key + "."
+			inner = prefix + a.Key + ksGroupSep
 		}
 		for _, ga := range group {
 			out = ksFlatten(out, inner, ga)
@@ -557,14 +589,14 @@ func ksFlatten(out []ksAttr, prefix string, a slog.Attr) []ksAttr {
 	if a.Equal(slog.Attr{}) {
 		return out
 	}
-	return append(out, ksAttr{Name: prefix + a.Key, Value: a.Value.String()})
+	return append(out, ksAttr{Name: prefix + a.Key, Value: a.Value.String(), Kind: a.Value.Kind()})
 }
 
 func ksGroupPrefix(groups []string) string {
 	if len(groups) == 0 {
 		return ""
 	}
-	return strings.Join(groups, ".") + "."
+	return strings.Join(groups, ksGroupSep) + ksGroupSep
 }
 
 func (h *ksLogHandler) Handle(_ context.Context, r slog.Record) error {
@@ -616,11 +648,21 @@ type ksNormRecord struct {
 	Attrs []ksAttr
 }
 
+// ksWantKinds is the kind each known attribute of the provider audit records is logged with: the
+// ids, the action and the result words as strings, the two counters as int64 (auditProvider callers
+// pass key_rev as an int64 and revision as an int32, which slog stores as KindInt64).
+var ksWantKinds = map[string]slog.Kind{
+	"action": slog.KindString, "provider_id": slog.KindString, "actor_id": slog.KindString,
+	"key_id": slog.KindString, "outcome": slog.KindString, "auth_result": slog.KindString,
+	"tool_result": slog.KindString, "key_rev": slog.KindInt64, "revision": slog.KindInt64,
+}
+
 // ksNormalizeLogs checks the records one request wrote against the route's expectation, then
-// replaces the volatile attributes by placeholders so the records of different keys can be compared.
-// Order of the checks per record: level, message, time (inside the request window, then dropped),
-// every attribute name (an unexpected name fails; so does a different order), the action, and every
-// volatile value against its known value. It reports false when the record set was not as expected.
+// replaces the volatile attributes by placeholders (keeping their kind) so the records of different
+// keys can be compared. Order of the checks per record: level, message, time (inside the request
+// window, then dropped), every attribute name (an unexpected name fails; so does a different order),
+// then per attribute its kind, the action, and every volatile value against its known value. It
+// reports false when the record set was not as expected.
 func ksNormalizeLogs(c ksChecker, recs []ksRecord, want []ksLogWant, known map[string]string, start, end time.Time) ([]ksNormRecord, bool) {
 	c.t.Helper()
 	if len(recs) != len(want) {
@@ -642,20 +684,24 @@ func ksNormalizeLogs(c ksChecker, recs []ksRecord, want []ksLogWant, known map[s
 			c.errorf("log parity: record %d time is outside the request window", i)
 			ok = false
 		}
-		names := make([]string, len(r.Attrs))
+		names, shown := make([]string, len(r.Attrs)), make([]string, len(r.Attrs))
 		for j, a := range r.Attrs {
-			names[j] = a.Name
+			names[j], shown[j] = a.Name, ksShowName(a.Name)
 			if !slices.Contains(w.attrs, a.Name) {
-				c.errorf("log parity: record %d has the unexpected attribute name %q", i, a.Name)
+				c.errorf("log parity: record %d has the unexpected attribute name %q", i, shown[j])
 				ok = false
 			}
 		}
 		if !slices.Equal(names, w.attrs) {
-			c.errorf("log parity: record %d attribute names are %v, want %v", i, names, w.attrs)
+			c.errorf("log parity: record %d attribute names are %v, want %v", i, shown, w.attrs)
 			ok = false
 		}
 		norm := ksNormRecord{Level: r.Level, Msg: r.Msg}
 		for _, a := range r.Attrs {
+			if wantKind, isKnown := ksWantKinds[a.Name]; isKnown && a.Kind != wantKind {
+				c.errorf("log parity: record %d %s is logged as kind %s, want %s", i, ksShowName(a.Name), a.Kind, wantKind)
+				ok = false
+			}
 			switch {
 			case a.Name == "action":
 				if a.Value != w.action {
@@ -664,10 +710,10 @@ func ksNormalizeLogs(c ksChecker, recs []ksRecord, want []ksLogWant, known map[s
 				}
 			case known[a.Name] != "":
 				if a.Value != known[a.Name] {
-					c.errorf("log parity: record %d %s is %q, want %q", i, a.Name, a.Value, known[a.Name])
+					c.errorf("log parity: record %d %s is %q, want %q", i, ksShowName(a.Name), a.Value, known[a.Name])
 					ok = false
 				}
-				a.Value = "<" + a.Name + ">"
+				a.Value = "<" + a.Name + ">" // the kind stays: the parity compare checks it too
 			}
 			norm.Attrs = append(norm.Attrs, a)
 		}
@@ -677,7 +723,7 @@ func ksNormalizeLogs(c ksChecker, recs []ksRecord, want []ksLogWant, known map[s
 }
 
 // ksCompareLogs requires the records of one request to equal the plain-key request's records in
-// count, level, message, attribute names and attribute values.
+// count, level, message, attribute names, kinds and values.
 func ksCompareLogs(c ksChecker, got, ref []ksNormRecord) {
 	c.t.Helper()
 	if len(got) != len(ref) {
