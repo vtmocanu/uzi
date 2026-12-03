@@ -281,7 +281,8 @@ test("real helper rescans share the same listing and metadata counters", async t
   // is computed before scan 1 and checked after each scan, so scan 2 always runs and the loop
   // ends after it. If scan 2 does not exhaust the tested resource, the post-scan-2 check sees the
   // deadline passed and the verdict is "status unparsable" instead. Each root listing appends a
-  // line to a per-case marker file so the test can prove the step and the 300 ms stall applied.
+  // line to a per-case marker file (the first only after its 300 ms stall completes) so the test
+  // can prove the step and the stall applied.
   // The realHelper spawn timeout is the hang watchdog.
   let caseNo = 0;
   for (const workLimits of [
@@ -302,9 +303,12 @@ const original = fs.opendirSync;
 fs.opendirSync = (file, ...args) => {
   if (file === root) {
     listings++;
-    const stalled = listings === 1;
-    append(marker, (stalled ? "stalled" : "listing") + "\\n");
-    if (stalled) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+    if (listings === 1) {
+      // Recorded only after the wait returns, with its outcome and the monotonic time it took.
+      const start = performance.now();
+      const outcome = Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+      append(marker, "stalled:" + outcome + ":" + Math.floor(performance.now() - start) + "\\n");
+    } else append(marker, "listing\\n");
   }
   return original(file, ...args);
 };
@@ -314,7 +318,9 @@ fs.opendirSync = (file, ...args) => {
     assert.match(result.detail, /helper work exhausted/, "a later rescan must retain exhaustion");
     const lines = (await fs.promises.readFile(marker, "utf8")).split("\n").filter(Boolean);
     assert.ok(lines.length >= 2, "expected at least two root listings, saw " + lines.length);
-    assert.equal(lines[0], "stalled", "the first root listing must carry the stall");
+    const stall = /^stalled:timed-out:(\d+)$/.exec(lines[0] ?? "");
+    assert.ok(stall, "the first root listing must complete the stall, saw " + lines[0]);
+    assert.ok(Number(stall[1]) >= 295, "the stall must last about 300 ms, saw " + stall[1] + " ms");
   }
 });
 
