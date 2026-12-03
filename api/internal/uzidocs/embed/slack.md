@@ -701,14 +701,16 @@ summary instead:
 **Sent at most once.** Slack gives `chat.postMessage` no way to detect a
 duplicate, so uzi never resends a summary whose result is unknown. Each
 summary is recorded before it is sent. If Slack definitely refused it (rate
-limit, bad auth, channel gone and similar), uzi retries it up to three times in
-all. If the outcome is unknown (a timeout or a lost connection after the
+limit, bad auth, channel gone and similar), uzi tries it at most three times in
+all (the first attempt and up to two retries). If the outcome is unknown (a timeout or a lost connection after the
 request, a Slack 5xx, or the API restarting mid-send), the summary is marked
 ambiguous and is **not** resent: the lines it covered are treated as handled,
 so a lost summary is not retried and can leave those lines unseen in Slack.
 Nothing is lost from uzi: the run's card, its thread and the web UI carry every
-fact, and decisions are posted to their own threads before the summary, so a
-lost summary never hides one.
+fact. uzi tries to post each waiting decision's card to its run's thread before
+the summary. If that post fails, the decision stays open in uzi and is retried
+separately, so for a while you may see neither the card nor the summary in
+Slack; the decision is always available in the web UI.
 
 **Time zone.** The window is read in the zone Slack reports for your linked
 account (the `tz` of `users.info`; the `users:read` scope is already in the app
@@ -731,7 +733,10 @@ channel and 30 per minute across all channels, at the lowest priority for the
 summary, and they back off on a Slack `Retry-After`. The scheduler takes at most
 100 owners per minute for summaries, oldest due first; the rest wait for the next
 minute. A post the pacer refuses is
-not sent and does not use up one of the three attempts.
+not sent and does not use up one of the three attempts. One exception: a waiting
+decision whose run has no Slack thread yet is handed to the live card, which
+creates the thread and posts the decision on its normal path, outside these
+limits.
 
 **Retention.** Waiting lines hold only references (run, kind, plan revision or
 question id), never message text, and are rendered when the summary is built. A
