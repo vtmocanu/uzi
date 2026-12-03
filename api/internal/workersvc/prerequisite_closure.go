@@ -3,6 +3,7 @@ package workersvc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/forgecred"
 	"github.com/vtmocanu/uzi/api/internal/pushbroker"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -287,13 +289,15 @@ func (b prerequisiteBinding) frozen(r store.RecoveryPrerequisiteClosure) bool {
 		r.ProjectID.Int64 == b.repo.ForgeProjectID && r.DefaultBranch == b.repo.DefaultBranch
 }
 func (s *Service) prerequisiteBinding(ctx context.Context, q PrerequisiteStore, r store.RecoveryPrerequisiteClosure, decrypt bool) (prerequisiteBinding, error) {
-	ctx, cancel := context.WithTimeout(ctx, prerequisiteDBTimeout)
+	// The database reads get the short DB timeout; the credential resolution below does not,
+	// since a cold App token mint is several sequential GitHub requests.
+	dbCtx, cancel := context.WithTimeout(ctx, prerequisiteDBTimeout)
 	defer cancel()
-	repo, err := q.GetRepoForUser(ctx, store.GetRepoForUserParams{ID: r.RepoID, UserID: r.UserID})
+	repo, err := q.GetRepoForUser(dbCtx, store.GetRepoForUserParams{ID: r.RepoID, UserID: r.UserID})
 	if err != nil {
 		return prerequisiteBinding{}, err
 	}
-	conn, err := q.GetForgeConnectionForUser(ctx, store.GetForgeConnectionForUserParams{ID: repo.ConnectionID, UserID: r.UserID})
+	conn, err := q.GetForgeConnectionForUser(dbCtx, store.GetForgeConnectionForUserParams{ID: repo.ConnectionID, UserID: r.UserID})
 	if err != nil {
 		return prerequisiteBinding{}, err
 	}
@@ -309,11 +313,29 @@ func (s *Service) prerequisiteBinding(ctx context.Context, q PrerequisiteStore, 
 		if s.box == nil {
 			return prerequisiteBinding{}, errors.New("prerequisite: secret box unavailable")
 		}
-		pat, err := s.box.Open(conn.TokenCiphertext)
+		// The stored value is key material for an App connection and a token for a
+		// PAT, and everything downstream of here (PreparePrereqCreate → Basic auth)
+		// needs a TOKEN. Handing the decrypted envelope straight through sent the
+		// App's PEM private key to the git transport as if it were a PAT password.
+		// Resolving here gives both kinds the same shape: the broker only ever sees
+		// a usable token, and a PAT short-circuits to itself.
+		plaintext, err := forgecred.Open(s.box, conn.TokenCiphertext)
 		if err != nil {
 			return prerequisiteBinding{}, errors.New("prerequisite: credential unavailable")
 		}
-		b.pat = string(pat)
+		// Resolve within the caller's item budget, stopping early enough to keep the marker
+		// reserve; the resolver's own 20s timeout never extends the caller's deadline.
+		resolveCtx, resolveCancel := ctx, context.CancelFunc(func() {})
+		if deadline, ok := ctx.Deadline(); ok {
+			resolveCtx, resolveCancel = context.WithDeadline(ctx, deadline.Add(-prerequisiteMarkerReserve))
+		}
+		defer resolveCancel()
+		token, _, err := forge.ResolveRepoGitCredentialWithExpiry(resolveCtx, forge.Type(conn.ForgeType), conn.BaseUrl, string(plaintext),
+			forge.GitRepo{Path: repo.PathWithNamespace, ID: repo.ForgeProjectID, CloneURL: b.clone}, 20*time.Second)
+		if err != nil {
+			return prerequisiteBinding{}, fmt.Errorf("prerequisite: credential could not be resolved: %w", err)
+		}
+		b.pat = token
 	}
 	return b, nil
 }
@@ -418,7 +440,7 @@ func (s *Service) prerequisitePrepare(ctx context.Context, q PrerequisiteStore, 
 		return retry(false)
 	}
 	prepared, err := pushbroker.PreparePrereqCreate(op, pushbroker.PrereqCreateOptions{
-		CloneURL: b.clone, Username: b.connection.BotUsername, PAT: b.pat, DefaultBranch: b.repo.DefaultBranch.String, CaptureID: row.CaptureID,
+		CloneURL: b.clone, Username: gitCredentialUsername(b.connection.ForgeType, b.connection.BotUsername, b.pat), PAT: b.pat, DefaultBranch: b.repo.DefaultBranch.String, CaptureID: row.CaptureID,
 	})
 	identityErr := b.validate(op, driver)
 	oc()
