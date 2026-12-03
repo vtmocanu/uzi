@@ -6,6 +6,7 @@ import { RunView } from "./RunView";
 import { useRunStream } from "../lib/useRunStream";
 import type { Run } from "../lib/api";
 import { mockRuns } from "../mocks/data/runs";
+import { stripDisplayCell } from "../lib/safeText";
 
 // Issue #4918 M4: the "What was flagged" block of WorkerDecisionPanel. Same harness as
 // RunView.adoptionDetail.test.tsx; every expected string below is the literal copy, never
@@ -238,27 +239,30 @@ it("neutralises control characters, ANSI, bidi overrides and newlines in every u
   render(view(parked("secret_remediation_active", {
     recovery_wait_reason: "finding_on_source",
     recovery_wait_finding: {
-      commit: "abc\u001b[31mdef‮gh\n12",
+      commit: "abc\u001b[31mdef\u202egh\n12",
       detector: "exact_value", rule_id: "uzi-run-env", attribution: "commit_hit",
-      variable: "TO\u001b]0;evil\u0007KEN⁦_A\r\nB",
+      variable: "TO\u001b]0;evil\u0007KEN\u202e_A\r\nB",
     },
   })));
-  expect(lines()[1]).toBe("exact-value match of run variable TOKEN_AB · commit abcdefgh12 · Path withheld.");
+  expect(lines()).toEqual([ACTIVE_SENTENCE, UNRECOGNISED]);
   // Scoped to the block: other parts of the page legitimately carry newlines in a title attribute.
   const html = screen.getByRole("region", { name: "What was flagged" }).innerHTML;
-  for (const hostile of ["\u001b", "\u0007", "‮", "⁦", "\n", "\r"]) {
+  for (const hostile of ["\u001b", "\u0007", "\u202e", "\n", "\r"]) {
     expect(html).not.toContain(hostile);
   }
   expect(html).not.toContain("evil");
 });
 
-it("neutralises a hostile rule id", () => {
+it("rejects a hostile rule id instead of cleaning it", () => {
   render(view(parked("secret_remediation_active", {
     recovery_wait_reason: "finding_on_source",
     recovery_wait_finding: { commit: COMMIT, detector: "gitleaks_rule", attribution: "commit_hit",
-      rule_id: "\u001b[2Jrule‮-x y\u009b1;31mz" },
+      rule_id: "\u001b[2Jrule\u202e-x\u200ey\u009b1;31mz" },
   })));
-  expect(lines()[1]).toBe("Gitleaks rule rule-xyz · commit 0123456789ab · Path withheld.");
+  expect(lines()).toEqual([ACTIVE_SENTENCE, UNRECOGNISED]);
+  const html = screen.getByRole("region", { name: "What was flagged" }).innerHTML;
+  expect(html).not.toContain("\u001b");
+  expect(html).not.toContain("rule");
 });
 
 it("renders markup in a value as inert text", () => {
@@ -267,12 +271,52 @@ it("renders markup in a value as inert text", () => {
     recovery_wait_finding: { commit: "<script>alert(1)</script>", detector: "gitleaks_rule", attribution: "commit_hit",
       rule_id: "<img src=x onerror=alert(2)>" },
   })));
-  expect(lines()[1]).toBe("restricted commit <script>alert(1)</script> · earlier finding: Gitleaks rule <img src=x onerror=alert(2)> · Path withheld.");
+  expect(lines()).toEqual([REACHABLE_SENTENCE, UNRECOGNISED]);
   const region = screen.getByRole("region", { name: "What was flagged" });
+  expect(region.textContent).not.toContain("alert");
   expect(region.querySelector("script")).toBeNull();
   expect(region.querySelector("img")).toBeNull();
   expect(container.querySelector("script")).toBeNull();
   expect(region.querySelectorAll("[onerror]")).toHaveLength(0);
+});
+
+// Issue #4977: the api grammars (mirrored from the CLI) are checked on the raw value, so a record the
+// CLI would call unrecognised is unrecognised here too, and the raw value is never printed.
+const AWS_KEY = "aws\u0000-key";
+it.each([
+  ["an uppercase-hex commit", { commit: "0123456789AB", ...gitleaks, attribution: "commit_hit" }, "0123456789AB"],
+  ["a gitleaks rule id with a space", { commit: COMMIT, ...gitleaks, rule_id: "aws access", attribution: "commit_hit" }, "aws access"],
+  ["a lowercase run variable", { commit: COMMIT, ...runEnv, variable: "token_ab", attribution: "commit_hit" }, "token_ab"],
+  ["an empty run variable", { commit: COMMIT, ...runEnv, variable: "", attribution: "commit_hit" }, ""],
+  ["a rule id that only passes once stripped", { commit: COMMIT, ...gitleaks, rule_id: AWS_KEY, attribution: "commit_hit" }, "aws-key"],
+])("finding_on_source with %s is unrecognised", (_name, finding, raw) => {
+  render(view(parked("secret_remediation_active", {
+    recovery_wait_reason: "finding_on_source", recovery_wait_finding: finding,
+  })));
+  expect(lines()).toEqual([ACTIVE_SENTENCE, UNRECOGNISED]);
+  const text = screen.getByRole("region", { name: "What was flagged" }).textContent ?? "";
+  if (raw !== "") expect(text).not.toContain(raw);
+});
+
+it("the NUL rule id fails the grammar raw and would pass it once stripped", () => {
+  expect(/^[A-Za-z0-9._-]{1,64}$/.test(AWS_KEY)).toBe(false);
+  expect(/^[A-Za-z0-9._-]{1,64}$/.test(stripDisplayCell(AWS_KEY))).toBe(true);
+});
+
+it("a variable that is not a string is unrecognised on a run-env finding", () => {
+  render(view(parked("secret_remediation_active", {
+    recovery_wait_reason: "finding_on_source",
+    recovery_wait_finding: { commit: COMMIT, ...runEnv, variable: 7, attribution: "commit_hit" },
+  })));
+  expect(lines()).toEqual([ACTIVE_SENTENCE, UNRECOGNISED]);
+});
+
+it("the provider key finding ignores a malformed variable", () => {
+  render(view(parked("secret_remediation_active", {
+    recovery_wait_reason: "finding_on_source",
+    recovery_wait_finding: { commit: COMMIT, ...providerKey, variable: "lower case", attribution: "commit_hit" },
+  })));
+  expect(lines()).toEqual([ACTIVE_SENTENCE, "exact-value match of the provider key · commit 0123456789ab · Path withheld."]);
 });
 
 it("carries only the DTO strings and fixed copy: an extra path or secret field never reaches the DOM", () => {
