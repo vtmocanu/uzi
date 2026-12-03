@@ -97,43 +97,18 @@ func TestMainWiresTheQuietHoursSchedulerAndZoneRefresher(t *testing.T) {
 	if len(refresher.Args) != 1 {
 		t.Fatalf("SetSlackTZRefresher takes one function, got %d arguments", len(refresher.Args))
 	}
-	fn, ok := refresher.Args[0].(*ast.FuncLit)
-	if !ok || len(fn.Body.List) != 1 {
-		t.Fatal("the zone refresher must be a function literal that only returns the notifier's fetch")
+	// The hook is cmd/server's slackTZRefresher (unit-tested there: it fetches only while Slack is
+	// enabled, unforced, with the handler's bounded context and the saving owner), given the settings
+	// cache's enabled check and the production notifier's fetch.
+	gate := wiringCall(refresher.Args[0])
+	if gate == nil || !wiringIsIdent(gate.Fun, "slackTZRefresher") || len(gate.Args) != 2 {
+		t.Fatal("the zone refresher must be slackTZRefresher(settingsCache.SlackEnabled, <notifier>.RefreshUserTZ)")
 	}
-	ret, ok := fn.Body.List[0].(*ast.ReturnStmt)
-	if !ok || len(ret.Results) != 1 {
-		t.Fatal("the zone refresher must return the notifier's fetch")
+	if sel, ok := gate.Args[0].(*ast.SelectorExpr); !ok || sel.Sel.Name != "SlackEnabled" || !wiringIsIdent(sel.X, "settingsCache") {
+		t.Fatal("the zone refresher must be gated on settingsCache.SlackEnabled: a disabled integration must not call Slack")
 	}
-	call := wiringCall(ret.Results[0])
-	if call == nil || len(call.Args) != 3 {
-		t.Fatal("the zone refresher must call RefreshUserTZ(ctx, userID, false)")
-	}
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "RefreshUserTZ" || !wiringIsIdent(sel.X, notifierVar) {
+	if sel, ok := gate.Args[1].(*ast.SelectorExpr); !ok || sel.Sel.Name != "RefreshUserTZ" || !wiringIsIdent(sel.X, notifierVar) {
 		t.Fatalf("the zone refresher must call RefreshUserTZ on the production notifier (%q)", notifierVar)
-	}
-
-	// The handler calls the hook synchronously with a context bounded by slackTZRefreshTimeout and
-	// the owner of the save: both must reach RefreshUserTZ as the literal's own parameters, in order.
-	// A fresh context.Background() would drop the bound (a slow Slack fetch would hold the PUT), and
-	// another user id would fetch the wrong owner's zone.
-	var params []string
-	for _, field := range fn.Type.Params.List {
-		for _, name := range field.Names {
-			params = append(params, name.Name)
-		}
-	}
-	if len(params) != 2 {
-		t.Fatalf("the zone refresher must take (ctx, userID), got parameters %v", params)
-	}
-	for i, what := range []string{"the handler's bounded context", "the owner's user id"} {
-		if !wiringIsIdent(call.Args[i], params[i]) {
-			t.Fatalf("RefreshUserTZ argument %d must be the literal's parameter %q (%s), got %T", i+1, params[i], what, call.Args[i])
-		}
-	}
-	if !wiringIsIdent(call.Args[2], "false") {
-		t.Fatal("the prefs-save zone fetch must not force a fetch: RefreshUserTZ(ctx, userID, false)")
 	}
 }
 

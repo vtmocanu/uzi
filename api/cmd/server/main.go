@@ -1321,11 +1321,10 @@ func run() error {
 	// PRD #4850: a preferences save that sets quiet hours fetches the owner's Slack time zone once
 	// (the handler bounds the wait and skips an owner that already has an attempt for the current
 	// Slack account), so the response carries the zone the hours will be read in. slackNotifier is
-	// always built, so the hook is wired whether or not Slack is configured; an owner with no
-	// confirmed Slack link never reaches it.
-	h.SetSlackTZRefresher(func(ctx context.Context, userID uuid.UUID) error {
-		return slackNotifier.RefreshUserTZ(ctx, userID, false)
-	})
+	// always built, so the hook is wired whether or not Slack is configured; it fetches only while
+	// the integration is enabled (slackTZRefresher), and an owner with no confirmed Slack link never
+	// reaches the fetch.
+	h.SetSlackTZRefresher(slackTZRefresher(settingsCache.SlackEnabled, slackNotifier.RefreshUserTZ))
 	// The Slack live run card reads the run detail through the handler, as the owner and trimmed
 	// to what the card projects (PRD #4845). Set before slackNotifier.Run starts the card writer.
 	slackNotifier.SetRunCardSource(slackCardSource{h: h, q: q})

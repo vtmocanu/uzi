@@ -229,7 +229,8 @@ type Handler struct {
 	// report Slack as unavailable rather than panic.
 	slackLinker SlackLinker
 	// slackTZRefresher fetches the owner's Slack time zone (PRD #4850). Optional: wired via
-	// SetSlackTZRefresher in main; nil (tests, or Slack off) means a prefs save never fetches.
+	// SetSlackTZRefresher in main, where it fetches only while Slack is enabled; nil (tests) means a
+	// prefs save never fetches.
 	slackTZRefresher func(ctx context.Context, userID uuid.UUID) error
 	// onSlackLinkChanged is told, after a write to a user's Slack link or active flag has been
 	// attempted, which Slack ids it may have moved between and whose link it was (PRD #4848): the

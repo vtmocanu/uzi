@@ -281,8 +281,9 @@ func (p *slackPoster) ScheduledNotBefore(channel string) time.Time {
 }
 
 // PostScheduled posts one Block Kit message for the scheduler: always under the pacer, over the
-// scheduled transport (HTTP/1.1 only, redirects not followed), with a 30 s deadline, and with a
-// WroteRequest hook that records whether any request byte may have left the process. Every failure
+// scheduled transport (HTTP/1.1 only, redirects not followed), with a 30 s deadline, and with
+// WroteRequest and GotFirstResponseByte hooks that record whether any request byte may have left
+// the process (either hook suffices; the second does not depend on when the first runs). Every failure
 // is returned as a *SendError carrying its classification (sendclass.go); nothing is retried here.
 func (p *slackPoster) PostScheduled(ctx context.Context, channel, fallback string, blocks []slack.Block) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, scheduledPostTimeout)
@@ -295,6 +296,11 @@ func (p *slackPoster) PostScheduled(ctx context.Context, channel, fallback strin
 	var wrote atomic.Bool
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(true) }, // any call, whatever its Err
+		// Any response byte proves the request reached Slack. net/http may run WroteRequest after
+		// the response is already being read, so a failure while reading the answer (a TLS error
+		// on the body included) must not depend on that hook: this one runs on the read path
+		// before the response is handed back, so it is ordered before the classification.
+		GotFirstResponseByte: func() { wrote.Store(true) },
 	})
 	opts := []slack.MsgOption{slack.MsgOptionText(fallback, false), slack.MsgOptionBlocks(blocks...)}
 	var ts string

@@ -70,7 +70,8 @@ var definiteSlackErrors = map[string]struct{}{
 }
 
 // classifySend decides the outcome of a failed scheduled post. wrote is whether the request-written
-// hook fired on ANY call (whatever its Err), i.e. whether request bytes may have left the process.
+// hook fired on ANY call (whatever its Err) or any response byte arrived, i.e. whether request bytes
+// may have left the process.
 //
 // DEFINITE only for: a pacer refusal; HTTP 429; an ok:false answer whose code is in
 // definiteSlackErrors; and, while wrote is false, a recognised pre-write failure (isPreWriteFailure).

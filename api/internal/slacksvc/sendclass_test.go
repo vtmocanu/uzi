@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strings"
@@ -567,5 +568,66 @@ func TestClassifySendDecisionTable(t *testing.T) {
 	}
 	if IsDefiniteSendFailure(errors.New("not from PostScheduled")) || IsDefiniteSendFailure(nil) {
 		t.Error("an error that is not a *SendError is ambiguous")
+	}
+}
+
+// lateWriteHookTransport runs the real scheduled transport but never delivers the WroteRequest
+// hook to the caller's trace: net/http may run that hook after the response is already being
+// read, so this models the hook arriving after the classification. Every other hook passes through.
+type lateWriteHookTransport struct{ next http.RoundTripper }
+
+func (l lateWriteHookTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	trace := *httptrace.ContextClientTrace(req.Context())
+	trace.WroteRequest = nil
+	// A fresh context: WithClientTrace composes with any trace already in its parent, which would
+	// bring the caller's WroteRequest back. The test server bounds the exchange instead of a deadline.
+	return l.next.RoundTrip(req.WithContext(httptrace.WithClientTrace(context.Background(), &trace)))
+}
+
+// A failure while reading Slack's answer (here a TLS record error in the body, after the status
+// line and headers arrived) is ambiguous even when the WroteRequest hook has not run yet: Slack
+// answered, so it received the request and may have posted it. Under the write hook alone this
+// read as a pre-write TLS failure, definite, and the summary could be sent twice.
+func TestSendFailureReadingTheAnswerIsAmbiguousWithoutTheWriteHook(t *testing.T) {
+	var bodies atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if len(body) > 0 {
+			bodies.Add(1)
+		}
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{\"ok\":")
+		_ = buf.Flush()
+		_, _ = conn.(*tls.Conn).NetConn().Write([]byte("this is not a TLS record"))
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, _ = io.Copy(io.Discard, conn) // until the client gives up on the connection
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	p, _ := schedPoster(t, srv.URL)
+	trustTestServer(t, p, srv)
+	sc := p.scheduledClient()
+	sc.Transport = lateWriteHookTransport{next: sc.Transport}
+
+	_, err := postScheduledOnce(p)
+	if err == nil {
+		t.Fatal("PostScheduled succeeded, want a failure reading the answer")
+	}
+	if !strings.Contains(err.Error(), "tls: ") {
+		t.Fatalf("err = %v, want a TLS error from the body read", err)
+	}
+	if classifySend(err, false) != SendDefinite {
+		t.Fatalf("control: with nothing recorded %v must read as a pre-write failure", err)
+	}
+	if IsDefiniteSendFailure(err) {
+		t.Fatalf("a failure reading Slack's answer was classified definite, would be re-sent: %v", err)
+	}
+	if bodies.Load() != 1 {
+		t.Fatalf("server received %d bodies, want exactly 1", bodies.Load())
 	}
 }
