@@ -418,7 +418,7 @@ func TestAnalyticsPrecomputeEvidenceLiveDB(t *testing.T) {
 		t.Fatalf("open production-sized pool: %v", err)
 	}
 	t.Cleanup(prod.Close)
-	h.analyticsDeps = newAnalyticsDeps(prod)
+	h.analyticsDeps = newAnalyticsDeps(prod, 0)
 	h.cfg.AnalyticsSnapshotInterval = 4 * time.Hour
 	now, err := time.Parse(time.RFC3339, pcNowRFC)
 	if err != nil {

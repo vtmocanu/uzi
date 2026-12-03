@@ -4,7 +4,7 @@ import { freshResumeCapabilities } from "./fresh-resume.js";
 import { TASK_CHECKPOINT_COORDINATES_CAPABILITY } from "./checkpoint-coordinates.js";
 import type { WorkerClient } from "./client.js";
 import { RequestError } from "./client.js";
-import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "./provider-binding.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "./provider-binding.js";
 import { RUN_ENV_CAPABILITY, RUN_ENV_V2_CAPABILITY } from "./run-env-claim.js";
 import { TerminalRejectionCoordinator } from "./terminal-rejections.js";
 import { replaySegment } from "./batcher.js";
@@ -1167,6 +1167,15 @@ export class Worker {
         if (this.config.memoryGuard?.enabled) protocolCapabilities.push("worker_memory_pressure_v1", "worker_memory_authority_claim_v1", "memory_park_settlement_v1");
         if (this.config.crossCheckSlots > 0) {
           protocolCapabilities.push("cross_check_lane_v1");
+          // PRD #4322 M2: this build runs a Claude provider-bound cross-check (cross-check-runner.ts
+          // provider branch with the final provider-key sinks), so it advertises
+          // claude_provider_checker_v1 with a cross-check slot and runner, whatever the default
+          // harness: deliberately NOT under the Codex harness gate below. The api places a Claude
+          // provider checker only on a worker advertising it, and client.ts requireProviderCapability
+          // refuses one on a registration that did not. The api stores protocol capabilities in its
+          // own fixed order (capability.FilterProtocol), so the position of this push carries no
+          // meaning.
+          if (this.crossCheckRunner) protocolCapabilities.push(CLAUDE_PROVIDER_CHECKER_CAPABILITY);
           if (this.crossCheckRunner && this.config.codexHarness?.advertise) {
             protocolCapabilities.push("cross_check_code_v1");
             // Issue #4574 M2: this build runs a Codex provider-bound cross-check (cross-check-runner.ts

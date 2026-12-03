@@ -1159,8 +1159,12 @@ const realApi = {
   // connected user + forge type + base URL with 409 forge_connection_exists, so a
   // user who re-submits the same host cannot silently destroy the token they
   // already had.
-  createConnection: (baseUrl: string, token: string, forgeType = "gitlab", replace = false) =>
-    request<{ connection: ForgeConnection }>("POST", "/forge/connections", {
+  //
+  // authMode "github_app" posts to a distinct route: an App credential envelope is
+  // a PEM-bearing JSON document, and an older API would treat that whole string as
+  // a PAT if it arrived on the plain connection route.
+  createConnection: (baseUrl: string, token: string, forgeType = "gitlab", replace = false, authMode?: "github_app") =>
+    request<{ connection: ForgeConnection }>("POST", authMode === "github_app" ? "/forge/connections/github-app" : "/forge/connections", {
       base_url: baseUrl,
       token,
       forge_type: forgeType,

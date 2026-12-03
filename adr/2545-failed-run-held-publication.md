@@ -4,7 +4,7 @@
 **Date**: 2026-10-12
 **Issue**: [vtmocanu/uzi#2545](https://github.com/vtmocanu/uzi/issues/2545)
 **Refs**: #2545, #3030, #2507, #1867, #1810, #1964 (and the #1296 custody model it extends)
-**Amended**: 2026-10-15 (#3030 terminal held publication V2)
+**Amended**: 2026-10-15 (#3030 terminal held publication V2); 2026-12-02 (#4910 disk-backed broker scratch)
 
 ## Context
 
@@ -136,7 +136,7 @@ protected; committed-only coverage cannot discharge unproven residue.
   checked before the body is read. If a create was already invoked for this
   identity, the answer is reconcile-only and no body is read.
 - **At most one create per publication identity.** The pack is pre-verified
-  read-only (budget, base fetch, in-memory apply, tip present). Then one
+  read-only (budget, base fetch, apply on the request's disk scratch, tip present). Then one
   transaction locks worker, run, hold and publication in that order,
   re-checks scope, upserts the `run_held_publications` row for
   `(run, generation)` and commits a monotonic `create_invoked_at` marker
@@ -666,6 +666,29 @@ residual that earlier text left open is closed by the owed-path marker above.
   `running` pending record) and affects only that bare. The remaining refusal refs, the ledger and the seal are
   kept, and no head loses coverage. See #4066 and the recovery-design follow-up
   #4550. This change does not force-clear the record or weaken bare registration.
+
+## Amendment (2026-12-02, #4910)
+
+The broker's object store for a held publication is request-scoped disk scratch instead of
+memory, and the prepared pack owns the open store until after the send (see
+[ADR-0122](0122-checkpoint-push-broker.md), "Extension (2026-12-02, #4910)"). The two answers
+below change; nothing else in this ADR does, and the pool of four and the per-worker limit
+are unchanged.
+
+- **A second source of `busy`.** Besides the pre-body slot refusal (429 `busy`,
+  `Retry-After: 5`, before the body is read), a held-publication request can now get the
+  **same** 429 `busy`, with the same `Retry-After: 5` and body, **after** its body is read,
+  when the broker's disk scratch refuses it: the process-wide scratch budget is exhausted or
+  degraded, the request passes its per-request budget, or a fetched base snapshot declares more
+  than 500,000 objects. It is answered during the read-only pre-verify, before the marker
+  transaction, so no new publication row and no invoke marker is written. The refusal is
+  deterministic for a snapshot over the per-request budget or the object cap, so retrying
+  such a repository does not help.
+- **A recorded disk error is not a definitive refusal.** An I/O error from the scratch disk
+  that the broker records (not a missing file, and not `ENOSPC`, which is the budget refusal)
+  answers `forge_unavailable` (503, `Retry-After: 30`), which is retryable, and is not mapped
+  to `pack_invalid`, `ci_config_guard` or another definitive reason, whatever else the failing
+  call matched.
 
 ## Consequences
 

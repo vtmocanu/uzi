@@ -338,11 +338,23 @@ func (s *Service) heldRecordOutcome(ctx context.Context, id uuid.UUID, state, re
 // (HeldServiceBudget, started by the handler after the body read): it covers the pack
 // pre-verify, tx1, the push and its read-back. The outcome write (tx2) runs on a detached
 // context so a create that outlived ctx is still recorded.
+//
+// Past admission (heldAdmit), every return logs one "broker publish end" for the "broker publish
+// start" that admission earned (publish_trace.go).
 func (s *Service) PublishHeld(ctx context.Context, wkr store.Worker, runID uuid.UUID, req HeldPublishRequest, pack []byte) (HeldPublishResult, error) {
+	tr := newPublishTrace(publishPathHeld, runID, wkr.ID, len(pack))
+	res, err := s.publishHeld(ctx, wkr, runID, req, pack, tr)
+	tr.end(tr.heldOutcome(res, err))
+	return res, err
+}
+
+// publishHeld is PublishHeld's body; it logs tr's start once admission is complete.
+func (s *Service) publishHeld(ctx context.Context, wkr store.Worker, runID uuid.UUID, req HeldPublishRequest, pack []byte, tr *publishTrace) (HeldPublishResult, error) {
 	adm, err := s.heldAdmit(ctx, wkr, runID, req)
 	if err != nil {
 		return HeldPublishResult{}, err
 	}
+	tr.start(adm.run.RepoID)
 	coordinates, err := publicationCoordinates(adm.run)
 	if err != nil {
 		return HeldPublishResult{}, &HeldRefusal{Reason: HeldReasonIdentityChanged}
@@ -379,17 +391,36 @@ func (s *Service) PublishHeld(ctx context.Context, wkr store.Worker, runID uuid.
 		CIConfigGuard: adm.run.CiConfigGuard, CIConfigPaths: adm.run.CiConfigPaths,
 	}
 	forgeConn.ApplyTo(&opts)
+	prepareCall := tr.brokerCall(publishPhasePrepare)
+	opts.OnFetched = prepareCall.onFetched()
 	prepared, err := s.heldPrepareFn(ctx, opts)
+	prepareCall.end(brokerErrClass(err))
+	// A successful preparation owns the open scratch request (its directory and its charge against
+	// the budget) until Close. The send never reads that store, so keeping it open only extends the
+	// scratch occupancy through the send; every return below, a refusal before the send included,
+	// closes it. Close is nil-safe and safe on a zero value, which is what a test seam returns.
+	defer prepared.Close()
 	if err != nil {
-		switch {
-		case errors.Is(err, pushbroker.ErrPackTooLarge):
-			return HeldPublishResult{}, &HeldRefusal{Reason: HeldReasonPackTooLarge}
-		case errors.Is(err, pushbroker.ErrPackInvalid), errors.Is(err, pushbroker.ErrInvalidRef):
-			return HeldPublishResult{}, &HeldRefusal{Reason: HeldReasonPackInvalid}
-		case errors.Is(err, pushbroker.ErrTipMissing):
-			return HeldPublishResult{}, &HeldRefusal{Reason: HeldReasonTipMissing}
-		case errors.Is(err, pushbroker.ErrCIConfigGuard):
-			return HeldPublishResult{}, &HeldRefusal{Reason: HeldReasonCIConfigGuard}
+		// The scratch classes come first (busy, then I/O): a disk error is joined with the error the
+		// preparation would otherwise have returned, so a definitive sentinel tested first would store a
+		// refusal for a transient fault (broker_scratch.go). Busy returns BEFORE heldInvoke, so the
+		// request leaves no publication row and no invoke marker; I/O is the retryable refusal below.
+		class := brokerScratchClassOf(err)
+		if class == brokerScratchBusy {
+			logBrokerScratchRefusal(publishPathHeld, runID, adm.run.RepoID, err)
+			return HeldPublishResult{}, ErrBrokerScratchBusy
+		}
+		if class == brokerScratchNone {
+			switch {
+			case errors.Is(err, pushbroker.ErrPackTooLarge):
+				return HeldPublishResult{}, &HeldRefusal{Reason: HeldReasonPackTooLarge}
+			case errors.Is(err, pushbroker.ErrPackInvalid), errors.Is(err, pushbroker.ErrInvalidRef):
+				return HeldPublishResult{}, &HeldRefusal{Reason: HeldReasonPackInvalid}
+			case errors.Is(err, pushbroker.ErrTipMissing):
+				return HeldPublishResult{}, &HeldRefusal{Reason: HeldReasonTipMissing}
+			case errors.Is(err, pushbroker.ErrCIConfigGuard):
+				return HeldPublishResult{}, &HeldRefusal{Reason: HeldReasonCIConfigGuard}
+			}
 		}
 		slog.Warn("held publication: pack pre-verify failed", "run", runID, "error", heldErrText(err, forgeConn.PAT))
 		return HeldPublishResult{}, &HeldRefusal{Reason: HeldReasonForgeUnavailable}
@@ -417,7 +448,12 @@ func (s *Service) PublishHeld(ctx context.Context, wkr store.Worker, runID uuid.
 		hold.LiveRunID != pgconv.UUID(runID) || hold.RepoID != pgconv.UUID(pub.RepoID) {
 		return heldResult(pub), nil
 	}
+	sendCall := tr.brokerCall(publishPhaseSend)
 	outcome, sendErr := s.heldSendFn(ctx, prepared)
+	// The send is over: give the scratch back before the outcome write (which can wait on the
+	// database) rather than at return. The deferred Close above is then a no-op.
+	prepared.Close()
+	sendCall.end(outcome.String())
 	var (
 		state, refusal, lastErr string
 		next                    time.Time

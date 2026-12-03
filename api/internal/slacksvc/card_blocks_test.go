@@ -15,6 +15,7 @@ import (
 	"github.com/slack-go/slack"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -24,12 +25,12 @@ const cardBase = "https://uzi.example.com"
 
 func fixedNonce() string { return "n0nce" }
 
-// cardGolden renders the case through projectCard and cardBlocks and compares the marshalled
-// JSON with testdata/card_<name>.json.
+// cardGolden renders the case through projectCard, the card's controls (drawn from a run row that
+// agrees with rc) and cardBlocks and compares the marshalled JSON with testdata/card_<name>.json.
 func cardGolden(t *testing.T, name string, rc store.GetSlackRunContextRow, dto apitypes.RunDTO, pp *publicationPark) {
 	t.Helper()
 	dto.Status = rc.Status // the DTO and the run row describe one run
-	renderGolden(t, name, projectCard(dto, rc, pp, cardRead))
+	renderGolden(t, name, withTestControls(projectCard(dto, rc, pp, cardRead), rc, cardTestCap))
 }
 
 func renderGolden(t *testing.T, name string, v cardView) {
@@ -88,6 +89,8 @@ func TestCardGoldens(t *testing.T) {
 			d.Milestones, d.MilestonesCompleted, d.MilestonesInProgress = nil, nil, nil
 		}, nil},
 		{"percent", nil, nil, nil},
+		// An eval trial's card has no Cancel run button: its eval owns the run (PRD #4846).
+		{"percent_eval_trial", func(rc *store.GetSlackRunContextRow) { rc.Kind = runkind.EvalTrial }, nil, nil},
 		{"percent_with_pr", mr, nil, nil},
 		{"usage_metered", nil, nil, nil},
 		{"usage_subscription", nil, func(d *apitypes.RunDTO) { d.Usage.CostStatus = "subscription" }, nil},
@@ -195,7 +198,8 @@ func TestCardGoldens(t *testing.T) {
 }
 
 func TestCardGoldenPlanFallback(t *testing.T) {
-	v := projectCard(cardDTO(), cardRCUsage(cardRC()), nil, cardRead)
+	rc := cardRCUsage(cardRC())
+	v := withTestControls(projectCard(cardDTO(), rc, nil, cardRead), rc, cardTestCap)
 	v.planFallback = true
 	renderGolden(t, "plan_fallback", v)
 }

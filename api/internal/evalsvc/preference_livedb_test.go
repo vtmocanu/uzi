@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/vtmocanu/uzi/api/internal/evalsvc/evalsvctest"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -110,7 +111,32 @@ func TestOrdinalPairwiseLifecycleLiveDB(t *testing.T) {
 				gradeLifecycleExec(t, f, `INSERT INTO run_usage (run_id,model,input_tokens,cost_usd) VALUES ($1,'sonnet',123,1)`, *id)
 			case "deadline recovery":
 				gradeLifecycleExec(t, f, `UPDATE eval_gradings SET deadline_at=now()-interval '1 second' WHERE run_id=$1`, *id)
-				if err := f.svc.Maintain(ctx); err != nil {
+				// Hold the owner lock through the first pass, then let the next pass retry.
+				lock, err := f.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = lock.Rollback(ctx) }()
+				if err := store.New(lock).LockEvalOwner(ctx, owner); err != nil {
+					t.Fatal(err)
+				}
+				firstPass := true
+				maintain := func(ctx context.Context) error {
+					err := f.svc.Maintain(ctx)
+					if firstPass {
+						firstPass = false
+						if rollbackErr := lock.Rollback(ctx); rollbackErr != nil {
+							t.Fatal(rollbackErr)
+						}
+						if !errors.Is(err, context.DeadlineExceeded) {
+							t.Fatalf("first pass did not hit the item deadline: %v", err)
+						}
+					}
+					return err
+				}
+				if err := evalsvctest.MaintainUntil(ctx, maintain, func(ctx context.Context) (bool, error) {
+					return gradeLifecycleSettled(ctx, f, *id)
+				}); err != nil {
 					t.Fatal(err)
 				}
 				if err := f.svc.IngestGradeResult(ctx, f.worker, *id, 1, raw); !errors.Is(err, ErrStaleClaim) {

@@ -181,6 +181,19 @@ From the CLI, the same action is `uzi run extend <run-id> --by 2h`
 (see [the CLI reference](./cli.md#commands) for the accepted duration
 formats and what a refusal looks like).
 
+With [Slack linked](./slack.md), the owner has a third channel: the run's
+[live card](./slack.md#using-it) shows **Extend** next to **Cancel run** while
+the run is running and within 15 minutes of its wall-clock deadline, and
+**Extend … and resume** while it is parked at its time limit. Slack has no
+duration chooser: one press adds exactly one step, the smallest of 1 hour,
+the maximum per extension (below) and the [room left under the run's total
+limit](#how-much-time-a-run-can-have-in-total), so the button reads, for
+example, **Extend 1 h** or **Extend 25 min 59 s**. A press resumes a parked
+run. If the run's time budget changed after the card was drawn, the press is
+refused and the card redrawn. The web chooser and the CLI are unchanged. See
+**Card controls** in [Slack notifications](./slack.md#using-it) for who can
+press it and every refusal.
+
 Only the run's owner can extend it; everyone else sees inert text in the
 same spot. Extending a run clears its near-timeout flag on the next health
 sweep, though a long-enough run can cross 85% of the new, larger budget
@@ -189,8 +202,9 @@ maximum per extension (default 16h) limits how much time one request can
 add; it is not a lifetime total, so the owner may extend the same run again
 and again. Each extension is an explicit, owner-authorized, audited action:
 repeated grants permit longer resource use, and nothing extends a run
-automatically. When an admin has turned extending off entirely, the button
-and the CLI command both stop working — see [Admin
+automatically. When an admin has turned extending off entirely, the web
+button, the Slack card's **Extend** and the CLI command all stop working —
+see [Admin
 settings](admin-settings.md#run-health) for that setting.
 
 ### How much time a run can have in total

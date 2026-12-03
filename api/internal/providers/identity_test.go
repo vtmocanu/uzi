@@ -76,6 +76,76 @@ func TestResolveModelIDEmptyTargetFailsClosed(t *testing.T) {
 	}
 }
 
+// ResolveReportedCodexTarget is the identity of a Codex provider lead's REPORTED model (PRD #4322 D24): the
+// executor reports the frozen map's target, so the report is an identity only when some entry's non-empty
+// target equals it, and a slot key that is not also a target is never resolved through a slot.
+func TestResolveReportedCodexTarget(t *testing.T) {
+	// A non-default slot whose target is no key and differs from the default slot's target.
+	d24 := ModelMap{"default": {Model: "m-small"}, "gpt-6-sol": {Model: "m-large"}}
+	// The slot key gpt-6-sol is also the default slot's target; the slot gpt-6-sol itself sends gw-sol.
+	collision := ModelMap{"default": {Model: "gpt-6-sol"}, "gpt-6-sol": {Model: "gw-sol"}}
+	for _, c := range []struct {
+		name     string
+		m        ModelMap
+		reported string
+		want     string // "" = unresolved
+	}{
+		{"a non-default slot's target is its own identity", d24, "m-large", "m-large"},
+		{"the default slot's target is its own identity", d24, "m-small", "m-small"},
+		{"surrounding whitespace is trimmed", d24, "  m-large\t", "m-large"},
+		{"collision: gpt-6-sol is the default slot's target, not gw-sol", collision, "gpt-6-sol", "gpt-6-sol"},
+		{"collision: gw-sol is its own identity", collision, "gw-sol", "gw-sol"},
+		{"a slot key that is no target is unresolved", d24, "gpt-6-sol", ""},
+		{"the default key is unresolved", d24, "default", ""},
+		{"a value matching no entry is unresolved", d24, "m-huge", ""},
+		{"matching is exact, not case folded", d24, "M-LARGE", ""},
+		{"an empty report is unresolved", d24, "", ""},
+		{"a whitespace report is unresolved", d24, " \t ", ""},
+		{"an empty target never matches an empty report", ModelMap{"default": {Model: ""}}, "", ""},
+		{"an empty map is unresolved", ModelMap{}, "m-large", ""},
+		{"a nil map is unresolved", nil, "m-large", ""},
+	} {
+		got, ok := ResolveReportedCodexTarget(c.m, c.reported)
+		if c.want == "" {
+			if ok || got != "" {
+				t.Errorf("%s: got (%q, %v), want unresolved", c.name, got, ok)
+			}
+			continue
+		}
+		if !ok || got != c.want {
+			t.Errorf("%s: got (%q, %v), want (%q, true)", c.name, got, ok, c.want)
+		}
+	}
+}
+
+// Property: every entry's target, reported as is, resolves to itself, whatever the map's keys are.
+func TestResolveReportedCodexTargetEveryEntryResolvesToItself(t *testing.T) {
+	for _, m := range []ModelMap{
+		{"default": {Model: "m-small"}, "gpt-6-sol": {Model: "m-large"}},
+		{"default": {Model: "gpt-6-sol"}, "gpt-6-sol": {Model: "gw-sol"}},
+		{"default": {Model: "a"}, "s1": {Model: "b"}, "s2": {Model: "c"}, "b": {Model: "d"}, "c": {Model: "a"}},
+		{"only": {Model: "solo"}},
+	} {
+		for slot, e := range m {
+			if got, ok := ResolveReportedCodexTarget(m, e.Model); !ok || got != e.Model {
+				t.Errorf("slot %q target %q: got (%q, %v), want itself", slot, e.Model, got, ok)
+			}
+		}
+	}
+}
+
+// The request resolver is unchanged and keeps its key-or-default rule: it resolves REQUESTS, which is why a
+// Codex lead's reported target must not go through it. This pins the contrast the D24 fix depends on.
+func TestResolveModelIDKeyOrDefaultIsNotTheReportedRule(t *testing.T) {
+	d24 := ModelMap{"default": {Model: "m-small"}, "gpt-6-sol": {Model: "m-large"}}
+	if got, ok := ResolveModelID(EngineCodex, d24, "m-large", false); !ok || got != "m-small" {
+		t.Fatalf("ResolveModelID(codex, m-large) = (%q, %v), want the default slot's m-small (the request rule)", got, ok)
+	}
+	if got, ok := ResolveReportedCodexTarget(d24, "m-large"); !ok || got != "m-large" {
+		t.Fatalf("ResolveReportedCodexTarget(m-large) = (%q, %v), want m-large", got, ok)
+	}
+}
+
 func TestNormalizedHost(t *testing.T) {
 	for _, c := range []struct {
 		in, want string

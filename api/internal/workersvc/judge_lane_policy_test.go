@@ -261,21 +261,22 @@ func TestJudgeLaneFakeCreationAdmission(t *testing.T) {
 	}
 }
 
-// A guarded origin that is NOT the judge or the job (the plan and code checkers) keeps refusing a
-// Claude CHECKER under a Claude source: neither the judge lane (PRD #4322 M1a) nor the job lane (M1b)
-// may have relaxed CheckerLane's Claude-checker rule. (A Codex checker is no longer refused by a Claude
-// source, #4762.) (Entry-point proofs for the plan and code Claude-checker creations are the Codex-lead
-// rows of TestProviderCheckerFrozenLeadBeforeVendorLiveDB and the refused row of
-// TestCheckerLaneLockOrderLiveDB; the job lane's own are in
+// A guarded origin that is NOT the judge or the job (the plan and code checkers) makes a Claude CHECKER
+// under a Claude source a Provider decision (PRD #4322 M2: it needs the atomic create, so the fake store
+// fails closed with errProviderCreateRequiresTx), exactly as the job lane does for a Claude job under a
+// Claude source: neither the judge lane (PRD #4322 M1a) nor the job lane (M1b) may have relaxed or
+// hardened it. (A Codex checker is not affected by a Claude source, #4762.) (Entry-point proofs for the
+// plan and code Claude-checker creations are the Codex-lead rows of TestClaudeProviderCheckerPairsLiveDB
+// and the Provider row of TestCheckerLaneLockOrderLiveDB; the job lane's own are in
 // TestProviderOwnerGetsNoJobLiveDB.) The JobLane row shows the contrast: the same fake store and
-// selected source fail closed on the transaction, not on the lane.
-func TestCheckerLaneOriginStillRefusesAClaudeSource(t *testing.T) {
+// selected source fail closed on the transaction for both origins.
+func TestCheckerLaneOriginIsAProviderDecisionForAClaudeSource(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		origin harnessCreationOrigin
 		want   error
 	}{
-		{"checker origin", harnessCreationOrigin{CheckerLane: true}, ErrProviderLaneUnsupported},
+		{"checker origin", harnessCreationOrigin{CheckerLane: true}, errProviderCreateRequiresTx},
 		{"job origin", harnessCreationOrigin{JobLane: true}, errProviderCreateRequiresTx},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
