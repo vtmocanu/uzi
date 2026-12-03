@@ -31,11 +31,13 @@ fixtures/provider-key-shape/README.md    this file
 
 Each reader runs its own production rule over the same inputs and compares with the stated
 refusal. A rule change must change both implementations and this fixture together. An unreadable
-or unparseable fixture, or one with zero cases, is a failure on both sides, never a skip. Case
-names must be unique. The TS reader is the strict schema check: it fails on a member name it does
-not know, a missing member or trailing text. The Go reader rejects unknown members too, but Go's
-JSON decoder matches member names without regard to case and reads only the first JSON value, so a
-malformed fixture always fails on at least the TS side.
+fixture, one whose first JSON value does not parse, or one with zero cases, is a failure on both
+sides, never a skip. Case names must be unique. The TS reader is the stricter schema check: it fails
+on a member name it does not know, a missing member or trailing text after the JSON value. The Go
+reader rejects unknown members too, but Go's JSON decoder matches member names without regard to
+case and reads only the first JSON value, so a fixture with an unknown, differently cased or missing
+member, or with trailing text, fails on at least the TS side. Neither reader rejects a duplicate
+member name (both keep the last value), so keep member names unique by hand.
 
 ## The schema
 
