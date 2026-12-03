@@ -177,11 +177,11 @@ Acceptance examples (owner route; the owner's connection observed every event):
     - Two fresh instances of the #4892 seed recipe: the store seed with `UZI_EVIDENCE_QUALITY_SEED=1`, plus the PR history seed. Each was on an owned throwaway postgres:18.7 container, followed by `VACUUM (ANALYZE); CHECKPOINT`.
     - Unfolded instance: 140,308 runs, 136,065 fold-eligible.
     - Folded instance: 140,270 runs, 136,027 eligible, 845,964 `run_usage` rows, 20,001 PR heads, 240,346 events, database 1,517,721,279 B.
-    - Worker host: 4 CPUs, 105 GB RAM. One-minute load average 1.2 to 2.8 across the timed phases of both instances. No other postgres container was running.
+    - Worker host: 4 CPUs, 105 GB RAM. One-minute load average 1.1 to 2.8 at the start and end of each timed phase of both instances. No other postgres container was running.
     - The seed estimate was an upper bound of about 2.6 GB of data plus 7.4 GB of WAL. The measured database was 1.52 GB.
   - **Settings, and deviations from the #4892/#4893 runs (which record no temp cap and no autovacuum setting).**
     - PG defaults: `shared_buffers` 128MB, `work_mem` 4MB, `max_parallel_workers_per_gather` 2, data checksums on.
-    - Deviations: `autovacuum=off` (the seed and the fold are each followed by an explicit `VACUUM (ANALYZE)`; no table had dead tuples when either stored pass started), and `temp_file_limit=2GB` (maintainer decision; confirmed by `SHOW` in a fresh session, never hit).
+    - Deviations: `autovacuum=off` (the seed and the fold are each followed by an explicit `VACUUM (ANALYZE)`; `runs`, `run_usage`, the fold, cross-check, review and PR history tables had no dead tuples when either stored pass started; the stored-docs table still held the previous diagnostic publish's deleted rows), and `temp_file_limit=2GB` (maintainer decision; confirmed by `SHOW` in a fresh session, never hit).
     - Statement logging at 250 ms, for attribution only.
   - **Unfolded pass (first instance).** `FOLD-COVERAGE` folded=0. `SECTIONS-PASS COMPLETE total_wall=5m21.509s`.
     - Per section: Spend 5m1.19s, Reliability 14.37s, Capacity 1.16s, Quality 2.22s, Flow 2.51s.
