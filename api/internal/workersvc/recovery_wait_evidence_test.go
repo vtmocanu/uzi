@@ -360,7 +360,7 @@ func TestRecoveryWaitEvidenceOfOmitsAnAWSKeyShapedVariable(t *testing.T) {
 // map key enforces.
 type evidenceViolation struct{ detail, reason, finding string }
 
-// rrweWireViolations maps every CHECK constraint of migration 00594_run_recovery_wait_evidence.sql to
+// rrweWireViolations maps every CHECK constraint of migration 00595_run_recovery_wait_evidence.sql to
 // the wire forms that violate it. The store LiveDB test recovery_wait_evidence_migration_livedb_test.go
 // inserts the column forms of the same violations and asserts the constraint name.
 func rrweWireViolations() map[string][]evidenceViolation {
