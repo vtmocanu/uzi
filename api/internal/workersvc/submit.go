@@ -139,7 +139,8 @@ func (s *Service) SubmitInputWithCapabilityOverride(ctx context.Context, userID,
 	return s.submitInput(ctx, userID, runID, kind, body, sel, SubmitInputOptions{OverrideCapabilities: true})
 }
 
-var ErrEvalInputNotAllowed = errors.New("eval trials are controlled through their eval")
+// ErrEvalInputNotAllowed directs callers to the eval that owns the run.
+var ErrEvalInputNotAllowed = errors.New("this run is controlled through its eval")
 
 func (s *Service) submitInput(ctx context.Context, userID, runID uuid.UUID, kind, body string, sel *AgentSelection, opts SubmitInputOptions) (SubmitInputResult, error) {
 	if opts.claimedGate() {
@@ -149,7 +150,7 @@ func (s *Service) submitInput(ctx context.Context, userID, runID uuid.UUID, kind
 	if err != nil {
 		return SubmitInputResult{}, err
 	}
-	if run.Kind == runkind.EvalTrial {
+	if EvalControlsRun(run.Kind) {
 		return SubmitInputResult{}, ErrEvalInputNotAllowed
 	}
 	if opts.Reconciliation != nil {

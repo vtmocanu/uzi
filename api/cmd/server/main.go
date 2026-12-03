@@ -2146,6 +2146,8 @@ func translateGateSubmitErr(err error) error {
 	case errors.Is(err, workersvc.ErrFollowUpFinalizing):
 		// Issue #4479: the interactive run is finishing; the replier tells the user.
 		return slacksvc.ErrFollowUpFinalizing
+	case errors.Is(err, workersvc.ErrEvalInputNotAllowed):
+		return slacksvc.ErrEvalInputNotAllowed
 	}
 	return err
 }
@@ -2292,6 +2294,7 @@ func translateClaimedGateErr(err error) error {
 	case errors.Is(err, workersvc.ErrInvalidSelection):
 		return notWritten(slacksvc.ErrSelectionRejected)
 	case errors.Is(err, workersvc.ErrRunTerminal), errors.Is(err, workersvc.ErrRunNotFound),
+		errors.Is(err, workersvc.ErrEvalInputNotAllowed),
 		// Transaction setup (BEGIN, SET LOCAL, the initial run lock) failed before any write.
 		errors.Is(err, workersvc.ErrGateTxNotStarted),
 		errors.Is(err, workersvc.ErrCapabilityUnmet), errors.Is(err, workersvc.ErrReconciliationRequired),
@@ -2395,8 +2398,9 @@ func translateExtendErr(err error) *slacksvc.CardPressError {
 		return press("Extending runs is turned off on this uzi instance.", slacksvc.CardRefreshNone)
 	case errors.Is(err, workersvc.ErrExtensionLimitReached):
 		return press("This run has reached its total time limit, so it can't be extended.", slacksvc.CardRefreshNone)
-	case errors.Is(err, workersvc.ErrExtendNotTimed), errors.Is(err, workersvc.ErrEvalInputNotAllowed),
-		errors.Is(err, workersvc.ErrBaseAttestationHeld):
+	case errors.Is(err, workersvc.ErrEvalInputNotAllowed):
+		return press(slacksvc.EvalInputNotAllowedText, slacksvc.CardRefreshNone)
+	case errors.Is(err, workersvc.ErrExtendNotTimed), errors.Is(err, workersvc.ErrBaseAttestationHeld):
 		return press("This run can't be extended. Open it in uzi for its options.", slacksvc.CardRefreshNone)
 	case errors.Is(err, workersvc.ErrExtendFreshResume):
 		return press("This run is moving to another worker; extend it in uzi once that finishes.", slacksvc.CardRefreshNone)
@@ -2598,7 +2602,7 @@ func cancelRunFromCard(ctx context.Context, userID, runID uuid.UUID, reason stri
 
 // isExpectedCancelRefusal reports whether err is one of the typed refusals a cancel can meet
 // in normal operation (a foreign, finished or moved run, a result waiting on its worker, a
-// card that is no longer the run's, an eval trial), which are not worth an error log.
+// card that is no longer the run's, an eval-controlled run), which are not worth an error log.
 func isExpectedCancelRefusal(err error) bool {
 	for _, target := range []error{
 		workersvc.ErrRunNotFound, workersvc.ErrRunTerminal, workersvc.ErrOutcomePendingConfirmationRequired,
@@ -2624,6 +2628,8 @@ func cancelRunCardMessage(err error) string {
 		return "That run has already finished."
 	case errors.Is(err, workersvc.ErrOutcomePendingConfirmationRequired):
 		return "This run has a result waiting on its worker; resolve it in uzi"
+	case errors.Is(err, workersvc.ErrEvalInputNotAllowed):
+		return slacksvc.EvalInputNotAllowedText
 	case errors.Is(err, workersvc.ErrCardAnchorMoved), errors.Is(err, workersvc.ErrCardDeliveryInvalidated):
 		return "This card is no longer live. Use the newest run card in your uzi DM."
 	default:
@@ -2698,6 +2704,7 @@ func (g gateSubmitter) SteerRunFromCard(ctx context.Context, userID, runID uuid.
 	case errors.Is(err, workersvc.ErrChatInputNotAllowed),
 		errors.Is(err, workersvc.ErrRunNotFound),
 		errors.Is(err, workersvc.ErrRunTerminal),
+		errors.Is(err, workersvc.ErrEvalInputNotAllowed),
 		errors.Is(err, workersvc.ErrFollowUpFinalizing):
 		return errors.New(steerRunCardMessage(err))
 	default:
@@ -2718,6 +2725,8 @@ func steerRunCardMessage(err error) string {
 		return "That run isn't yours, or it no longer exists."
 	case errors.Is(err, workersvc.ErrRunTerminal):
 		return "That run has already finished."
+	case errors.Is(err, workersvc.ErrEvalInputNotAllowed):
+		return slacksvc.EvalInputNotAllowedText
 	case errors.Is(err, workersvc.ErrFollowUpFinalizing):
 		// Issue #4479: the worker is finalizing the run; retrying cannot succeed.
 		return "That run is finishing; your follow-up was not delivered."

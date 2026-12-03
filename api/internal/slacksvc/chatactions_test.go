@@ -554,17 +554,27 @@ func TestChatActionCancelRun(t *testing.T) {
 // A refused Cancel (a foreign/terminal run) surfaces the user-safe message as an
 // ephemeral and leaves the card pressable.
 func TestChatActionCancelRunRefused(t *testing.T) {
-	sub := &fakeChatActionSubmitter{cancelErr: errors.New("That run has already finished.")}
-	fp := &fakePoster{}
-	c := NewChatActions(&fakeChatActionStore{user: store.User{ID: uuid.New()}}, sub, fp, fixedBase, nil)
+	for _, tc := range []struct {
+		name    string
+		message string
+	}{
+		{"finished", "That run has already finished."},
+		{"eval", EvalInputNotAllowedText},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := &fakeChatActionSubmitter{cancelErr: errors.New(tc.message)}
+			fp := &fakePoster{}
+			c := NewChatActions(&fakeChatActionStore{user: store.User{ID: uuid.New()}}, sub, fp, fixedBase, nil)
 
-	c.HandleBlockAction(context.Background(), cancelCardPress(ActionChatRunCancel, uuid.New()))
+			c.HandleBlockAction(context.Background(), cancelCardPress(ActionChatRunCancel, uuid.New()))
 
-	if len(fp.updateBlocks) != 0 {
-		t.Errorf("a refused cancel must not edit the card, got %+v", fp.updateBlocks)
-	}
-	if len(fp.ephemerals) != 1 || !strings.Contains(fp.ephemerals[0].text, "already finished") {
-		t.Fatalf("want the refusal reason as an ephemeral, got %+v", fp.ephemerals)
+			if len(fp.updateBlocks) != 0 {
+				t.Errorf("a refused cancel must not edit the card, got %+v", fp.updateBlocks)
+			}
+			if len(fp.ephemerals) != 1 || fp.ephemerals[0].text != tc.message {
+				t.Fatalf("want the refusal reason as an ephemeral, got %+v", fp.ephemerals)
+			}
+		})
 	}
 }
 

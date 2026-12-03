@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -287,6 +288,45 @@ func TestDismissProposalOwnerOnlyNeverForge(t *testing.T) {
 	}
 	if st.dismissed != nil {
 		t.Fatal("a denied dismiss must not touch the proposal")
+	}
+}
+
+func TestChatRunControlsRefuseEvalRuns(t *testing.T) {
+	for _, kind := range []string{runkind.EvalTrial, runkind.EvalHoldout} {
+		t.Run(kind, func(t *testing.T) {
+			owner := store.User{ID: uuid.New()}
+			runID := uuid.New()
+			st := &chatStore{
+				ownerID: owner.ID,
+				chatRun: store.Run{ID: runID, UserID: owner.ID, Kind: kind, Status: "queued"},
+			}
+			h := newChatHandler(st)
+			runBody := `{"run_id":"` + runID.String() + `"`
+			for _, tc := range []struct {
+				name   string
+				body   string
+				handle http.HandlerFunc
+			}{
+				{"cancel", runBody + `}`, h.CancelChatRun},
+				{"steer", runBody + `,"message":"continue"}`, h.SteerChatRun},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					w := httptest.NewRecorder()
+					tc.handle(w, chatReq(http.MethodPost, owner, uuid.Nil, uuid.Nil, tc.body))
+					var refusal map[string]string
+					if err := json.Unmarshal(w.Body.Bytes(), &refusal); err != nil {
+						t.Fatalf("decode refusal: %v", err)
+					}
+					if w.Code != http.StatusConflict || refusal["reason"] != "eval_input_not_allowed" ||
+						refusal["error"] != "this run is controlled through its eval" {
+						t.Errorf("status = %d, body = %s, want 409 eval_input_not_allowed with eval guidance", w.Code, w.Body)
+					}
+					if st.cancelled != nil || st.inputKind != "" {
+						t.Fatalf("refusal wrote cancel %v or input %q", st.cancelled, st.inputKind)
+					}
+				})
+			}
+		})
 	}
 }
 
