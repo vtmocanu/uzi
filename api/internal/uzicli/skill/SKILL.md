@@ -572,7 +572,8 @@ uzi version
   timed retries by default followed by an owner hold (NULL retry) — or
   an integrity refusal, `retained_recovery_adoption_failed`, owner Resume/Cancel
   with no automatic retry regardless of retry timing (on `recovery_wait_detail`
-  `secret_remediation_active` Resume is refused, 409) — or an unwitnessed
+  `secret_remediation_active` Resume is refused, 409; the owner's `uzi run get` then says
+  which proof held it once the worker's evidence is stored, see the integrity-refusal paragraph below) — or an unwitnessed
   retained-custody continuation, `retained_continuation_unwitnessed` (server-only; claim
   released, work and custody kept), owner Resume/Cancel only, no automatic retry, not an
   integrity refusal — or
@@ -1056,7 +1057,19 @@ uzi version
   `secret_remediation_active` (source descends from a secret-scan-flagged commit), Resume and
   `resume-now` return 409 and the CLI never offers them: export an available archive
   (`uzi run export <id> --output <path>`; it may omit later work) or have an operator recover
-  from worker storage, then Cancel. `remediation_proof_unknown` means a retry may help. An unwitnessed continuation
+  from worker storage, then Cancel. `remediation_proof_unknown` means a retry may help.
+  On those two details the run owner's `uzi run get` also prints `REMEDIATION_REASON` (a
+  closed reason class: `finding_on_source`, `restricted_root_reachable`,
+  `restricted_root_on_related_tip` or `proof_unavailable`, with a sentence) and, for a
+  finding, `REMEDIATION_FINDING` (the detector, a 12-hex commit and how it was obtained,
+  then "path withheld"; never a path or a value). `uzi run recovery` prints the same as
+  `run <id> remediation reason:` / `remediation finding:` lines, `uzi run logs --follow`
+  prints them once in its hold notice, and JSON carries `recovery_wait_reason` and
+  `recovery_wait_finding` (`uzi run get --json`; the run's hold rows of
+  `uzi run recovery --json`). The
+  evidence is owner-only (an admin run debug read shows none), is stored after the
+  park is acknowledged so it can lag or be missing (then the output says "Reason not
+  shown"), and decides nothing: never read it as a Resume condition. An unwitnessed continuation
   (`recovery_wait` / `retained_continuation_unwitnessed`, not an integrity refusal) is the
   same owner decision: claim released, work and custody kept, no automatic retry; export
   an available archive, then Resume or Cancel. Without a new owner

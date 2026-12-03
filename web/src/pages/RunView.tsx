@@ -125,6 +125,7 @@ import { ExternalLinkIcon } from "../components/icons";
 import { gateMismatchMessage, PlanPanel, SeededPlanPanel, type GateMismatch } from "./runView/PlanPanel";
 import { CapabilitySources } from "./runView/CapabilitySources";
 import { InjectedEnvSection } from "./runView/InjectedEnvSection";
+import { RemediationEvidence } from "./runView/RemediationEvidence";
 import { FullPlanPanel } from "./runView/FullPlanPanel";
 import { CompletionPending } from "./runView/CompletionPending";
 import { SemanticDrift } from "./runView/SemanticDrift";
@@ -1676,6 +1677,9 @@ function WorkerDecisionPanel({ run, ownerProof, busy, onResume, onCancel }: {
       {secretActive && <p id={resumeReasonId} className="mt-1.5 text-xs text-warn">
         {ADOPTION_DETAIL_COPY.secret_remediation_active}
       </p>}
+      {/* Issue #4918: diagnostics for the two remediation details only; a null detail,
+          source_end_declined and every other cause keep their DOM unchanged. */}
+      {(secretActive || proofUnknown) && <RemediationEvidence reason={run.recovery_wait_reason} finding={run.recovery_wait_finding} />}
       {idleStall && <p className="mt-1.5 text-xs text-muted">Resume starts a fresh wall and resets the idle-stall count. Cancel ends this run. Resume requests an attempt; success is not assured.</p>}
       {!retained && <p className="mt-1.5 text-xs text-muted">
         {memoryHeld

@@ -261,6 +261,20 @@ type InjectedEnvVarDTO struct {
 	Secret bool   `json:"secret"`
 }
 
+// RecoveryWaitFindingDTO is the one redacted finding record of an adoption-refusal park (issue
+// #4918). Commit is the 12-character lowercase hex prefix of the commit the refusal names; the other
+// members are present together (Detector, RuleID, Attribution) or absent together, a commit alone
+// being a restricted root. Variable names a secret run environment variable (never a value) and
+// More counts further findings beyond this one. No path is ever carried.
+type RecoveryWaitFindingDTO struct {
+	Commit      string  `json:"commit"`
+	Detector    *string `json:"detector,omitempty"`
+	RuleID      *string `json:"rule_id,omitempty"`
+	Attribution *string `json:"attribution,omitempty"`
+	Variable    *string `json:"variable,omitempty"`
+	More        *int    `json:"more,omitempty"`
+}
+
 // RunDTO is the web view of a run; worker-internal session_id and last_seq are omitted.
 type RunDTO struct {
 	PolicyHold    *PolicyHoldDTO    `json:"policy_hold,omitempty"`
@@ -1015,6 +1029,16 @@ type RunDTO struct {
 	// selects the generic text; it never permits anything new. Clients render only a known value
 	// and never print the raw string.
 	RecoveryWaitDetail *string `json:"recovery_wait_detail,omitempty"`
+	// RecoveryWaitReason and RecoveryWaitFinding are the diagnostics-only evidence of an
+	// adoption-refusal park (issue #4918): which proof stopped adoption and, for the three active
+	// classes, one redacted finding record. Single-run read, run owner only; never on a list, a
+	// summary, the Slack card or the worker DTO. Shown only while the run is parked at
+	// retained_recovery_adoption_failed with recovery_wait_detail "secret_remediation_active" or
+	// "remediation_proof_unknown", for the park episode the worker reported, and only when the reason
+	// pairs with that detail. Never a path. Nothing is decided from them: a client renders a known
+	// value, ignores an unknown one, and never prints a raw string.
+	RecoveryWaitReason  *string                 `json:"recovery_wait_reason,omitempty"`
+	RecoveryWaitFinding *RecoveryWaitFindingDTO `json:"recovery_wait_finding,omitempty"`
 	// RecoveryWaitPhase (issue #1324) says which part of the run the 'recovery_wait' park
 	// interrupted. "publication" is a forge outage met while publishing: the run keeps its
 	// publication intent and resumes publication only. Null for every other park (the pre-clone
