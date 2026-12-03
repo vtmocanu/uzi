@@ -1075,10 +1075,17 @@ func TestSlackQuietBoundLiveDB(t *testing.T) {
 		if got := fx.folded(t, u, "quiet"); got != 60 {
 			t.Fatalf("overflow count = %d, want 60", got)
 		}
-		if again, _ := q.RepairSlackDeferredBound(fx.ctx, u); again != 0 {
+		again, err := q.RepairSlackDeferredBound(fx.ctx, u)
+		if err != nil {
+			t.Fatalf("second repair: %v", err)
+		}
+		if again != 0 {
 			t.Fatalf("a second repair folded %d rows", again)
 		}
-		over, _ = q.ListSlackUsersOverDeferredBound(fx.ctx, 100)
+		over, err = q.ListSlackUsersOverDeferredBound(fx.ctx, 100)
+		if err != nil {
+			t.Fatalf("list owners over the bound after the repair: %v", err)
+		}
 		if quietIDSet(over)[u] {
 			t.Fatal("the owner is still listed as over the bound after the repair")
 		}
@@ -2740,9 +2747,16 @@ func TestSlackQuietSummaryDecisionsLiveDB(t *testing.T) {
 	if len(rows) != 2 || !got[pending] || !got[anchored] {
 		t.Fatalf("listed %d rows %v, want the pending and the anchored-unsummarized decision of this slot", len(rows), got)
 	}
-	rows, _ = q.ListSlackSummaryDecisions(fx.ctx, store.ListSlackSummaryDecisionsParams{UserID: u, SlotEnd: quietTS(w.Add(time.Hour))})
-	if len(rows) != 3 || rows[0].ID == later {
-		t.Fatalf("with the later slot: %d rows", len(rows))
+	rows, err = q.ListSlackSummaryDecisions(fx.ctx, store.ListSlackSummaryDecisionsParams{UserID: u, SlotEnd: quietTS(w.Add(time.Hour))})
+	if err != nil {
+		t.Fatalf("list with the later slot: %v", err)
+	}
+	got = map[uuid.UUID]bool{}
+	for _, r := range rows {
+		got[r.ID] = true
+	}
+	if len(rows) != 3 || !got[pending] || !got[later] || !got[anchored] {
+		t.Fatalf("with the later slot: listed %d rows %v, want exactly the pending, later and anchored-unsummarized decisions", len(rows), got)
 	}
 	if rows, _ = q.ListSlackSummaryDecisions(fx.ctx, store.ListSlackSummaryDecisionsParams{UserID: fx.user(t), SlotEnd: quietTS(w.Add(time.Hour))}); len(rows) != 0 {
 		t.Fatalf("another owner's decisions were listed: %d", len(rows))
