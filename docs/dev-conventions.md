@@ -681,7 +681,8 @@ scenarios are mutually exclusive by construction. Known values:
   evidence rides only the single-run read, never a list row, and only
   while the run still holds that park, so it disappears after Cancel.
   Opening a run from the list keeps the evidence even though the link drops
-  `?mock=`. (Issue #4976.)
+  `?mock=`. For a sticky choice, set the localStorage key
+  `uzi_mock_scenario` to `remediation-evidence`. (Issue #4976.)
 - `judge-admin` — `/judge?mock=judge-admin` folds three synthetic OTHER
   owners' reviews into the admin ["All users"](./judge-menu.md) aggregate, so
   an admin who flips the Mine / All-users switch sees a real cross-user view:
