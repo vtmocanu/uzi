@@ -94,6 +94,14 @@ describe("remediation-evidence mock scenario", () => {
     expectNoEvidence(run);
   });
 
+  it("drops run A's evidence when the hold's cause changes", async () => {
+    const { api, store } = await fresh("remediation-evidence");
+    store.patchRun(RUN_A, { recovery_wait_cause: "worker_requeue_exhausted" });
+    const run = (await api.getRun(RUN_A)).run as unknown as Record<string, unknown>;
+    expect(run).toMatchObject({ status: "recovery_wait", recovery_wait_detail: "secret_remediation_active" });
+    expectNoEvidence(run);
+  });
+
   it("serves neither run without the scenario", async () => {
     const { api } = await fresh(null);
     const summary = (await api.listRuns({ view: "summary" })).runs;

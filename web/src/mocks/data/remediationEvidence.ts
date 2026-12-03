@@ -41,14 +41,14 @@ function remediationHeldRun(over: Pick<Run, "id" | "issue_iid" | "issue_title" |
 export const remediationEvidenceRuns: Run[] = [
   remediationHeldRun({
     id: "run-remediation-evidence",
-    issue_iid: 4918,
+    issue_iid: 731,
     issue_title: "Rotate the staging deploy key",
     created_at: minsAgo(95),
     updated_at: minsAgo(30),
   }),
   remediationHeldRun({
     id: "run-remediation-no-evidence",
-    issue_iid: 4919,
+    issue_iid: 732,
     issue_title: "Move the release notes generator to the shared runner",
     created_at: minsAgo(80),
     updated_at: minsAgo(25),
