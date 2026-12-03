@@ -447,9 +447,11 @@ WHERE id = @id::uuid AND user_id = @user_id::uuid
 -- (slot_end, rounded UP to a whole second so every row of the slot compares <= it). An owner is
 -- returned only when its latest window end is over (latest <= now(); slot_end can be up to a second
 -- ahead of now() when the window end has a fraction) and the slot is claimable: no send exists for
--- (user, quiet_flush, slot), or it is failed_definite below 3 attempts. A final or in-flight slot is
--- skipped; rows still outstanding stay unsent until a new deferral of that owner in a later window
--- makes a later slot (nothing else does). Whether the owner is inside a
+-- (user, quiet_flush, slot), or it is failed_definite below 3 attempts. A final slot is never
+-- reclaimed and an in-flight one is skipped until it settles. The clock alone never changes the
+-- derived slot: summary rows still outstanding after a final slot wait until the candidate set
+-- changes (a later deferral can make a new slot; the newest candidate expiring or resolving can
+-- derive a different one). Whether the owner is inside a
 -- NEWER window is the caller's check (it needs the owner's zone). Stamps checked_at on every
 -- candidate row of the returned owners, through a MATERIALIZED id-ordered FOR UPDATE SKIP LOCKED
 -- selection so the stamp skips rows another statement holds rather than waiting on them: a row

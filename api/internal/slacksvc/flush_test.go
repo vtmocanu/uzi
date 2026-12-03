@@ -715,7 +715,7 @@ func TestFlushDefiniteFailuresAreRetriedThreeTimesThenTheSlotIsFinal(t *testing.
 		t.Fatalf("a definite failure releases the row and stamps the failure: %+v", it)
 	}
 
-	// Nothing makes a later slot by itself: a day on, with no new deferral, the row stays unsent.
+	// The clock alone makes no new slot: a day on, with no new deferral, the row stays unsent.
 	e.sp.summaryErr = nil
 	e.setNow(quietAfter.Add(24 * time.Hour))
 	e.tick()
