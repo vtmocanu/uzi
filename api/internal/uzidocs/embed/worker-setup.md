@@ -1075,7 +1075,10 @@ A lead can hold its run slot while its read-only opposite-family checker
 uses a cross-check slot on the same worker: a Codex checker for a Claude lead
 (the worker must support the required Codex harness/model), or a Claude
 checker for a Codex lead (the worker must advertise
-`cross_check_codex_lead_v1`). See [Cross-check](./cross-check.md#2-wait-for-the-checked-plan) for
+`cross_check_codex_lead_v1`; a Claude checker on a
+[model provider](./providers.md#cross-check-on-a-claude-provider) also needs
+`claude_provider_checker_v1`, which the worker advertises with a cross-check
+slot). See [Cross-check](./cross-check.md#2-wait-for-the-checked-plan) for
 own-worker preference, the 2-minute default fallback grace and mixed-image
 rollout behavior. Cordoning permits the worker's own pinned child to finish;
 quarantine and maintenance fencing still block claims. Shutdown and draining

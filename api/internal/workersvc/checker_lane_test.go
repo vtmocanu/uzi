@@ -28,9 +28,10 @@ func laneRow(claude, codex bool) store.GetUserProviderLaneSourcesRow {
 	return r
 }
 
-// TestCheckerLaneDecisionTable is the full decision table (PRD #4574 M2 lines on the Codex and Claude
-// checker): every combination of the lead's provider-boundness, the checker engine and the two selected
-// sources. The expected values are written out, never derived from the predicate.
+// TestCheckerLaneDecisionTable is the full decision table (PRD #4574 M2 and PRD #4322 M2 lines on the Codex
+// and Claude checker): every combination of the checker engine and the two selected sources. The lead's
+// provider-boundness is not an input, so it has no key. The expected values are written out, never derived
+// from the predicate.
 func TestCheckerLaneDecisionTable(t *testing.T) {
 	const (
 		R = checkerLaneRefused
@@ -38,41 +39,34 @@ func TestCheckerLaneDecisionTable(t *testing.T) {
 		P = checkerLaneProvider
 	)
 	type key struct {
-		leadBound, claudeSet, codexSet bool
-		engine                         Harness
+		claudeSet, codexSet bool
+		engine              Harness
 	}
 	want := map[key]checkerLaneKind{
-		// Codex checker: a selected Codex source is always Provider; otherwise Vendor, whatever the lead or a
-		// selected Claude source (CV/XV and CP/XV run vendor, #4762); a Codex checker is never Refused.
-		{false, false, false, HarnessCodex}: V,
-		{false, true, false, HarnessCodex}:  V,
-		{false, false, true, HarnessCodex}:  P,
-		{false, true, true, HarnessCodex}:   P,
-		{true, false, false, HarnessCodex}:  V,
-		{true, true, false, HarnessCodex}:   V,
-		{true, false, true, HarnessCodex}:   P,
-		{true, true, true, HarnessCodex}:    P,
-		// Claude checker: today's rule; a Codex source is irrelevant.
-		{false, false, false, HarnessClaude}: V,
-		{false, true, false, HarnessClaude}:  R,
-		{false, false, true, HarnessClaude}:  V,
-		{false, true, true, HarnessClaude}:   R,
-		{true, false, false, HarnessClaude}:  R,
-		{true, true, false, HarnessClaude}:   R,
-		{true, false, true, HarnessClaude}:   R,
-		{true, true, true, HarnessClaude}:    R,
+		// Codex checker: a selected Codex source is always Provider; otherwise Vendor, whatever a selected
+		// Claude source (CV/XV and CP/XV run vendor, #4762); a Codex checker is never Refused.
+		{false, false, HarnessCodex}: V,
+		{true, false, HarnessCodex}:  V,
+		{false, true, HarnessCodex}:  P,
+		{true, true, HarnessCodex}:   P,
+		// Claude checker: a selected Claude source is Provider (XV/CP and XP/CP, PRD #4322 M2); otherwise
+		// Vendor (CV and XP/CV), whatever a Codex source; a Claude checker is never Refused either.
+		{false, false, HarnessClaude}: V,
+		{true, false, HarnessClaude}:  P,
+		{false, true, HarnessClaude}:  V,
+		{true, true, HarnessClaude}:   P,
 	}
-	if len(want) != 16 {
-		t.Fatalf("table has %d rows, want 16", len(want))
+	if len(want) != 8 {
+		t.Fatalf("table has %d rows, want 8", len(want))
 	}
 	for k, w := range want {
-		name := fmt.Sprintf("lead=%t/claude=%t/codex=%t/%s", k.leadBound, k.claudeSet, k.codexSet, k.engine)
-		if got := checkerLaneDecision(k.leadBound, k.engine, laneRow(k.claudeSet, k.codexSet)); got != w {
+		name := fmt.Sprintf("claude=%t/codex=%t/%s", k.claudeSet, k.codexSet, k.engine)
+		if got := checkerLaneDecision(k.engine, laneRow(k.claudeSet, k.codexSet)); got != w {
 			t.Errorf("%s: decision = %d, want %d", name, got, w)
 		}
 	}
 	for _, bad := range []Harness{"", "unknown"} {
-		if got := checkerLaneDecision(false, bad, laneRow(false, true)); got != R {
+		if got := checkerLaneDecision(bad, laneRow(false, true)); got != R {
 			t.Errorf("engine %q: decision = %d, want Refused", bad, got)
 		}
 	}
@@ -137,18 +131,18 @@ func (f *checkerLaneFake) service() *Service {
 
 // TestCheckerLaneNoTransactionArms: both no-transaction arms (createRunResolved's in-memory arm and
 // createRunAtomic with no transaction beginner) compute checkerLaneDecision from one source read where
-// refuseProviderLane was called. ONLY a Provider decision is errProviderCreateRequiresTx; Refused keeps
-// ErrProviderLaneUnsupported; Vendor keeps today's outcome per checker engine. Every row asserts the
-// exact error and the insert count.
+// refuseProviderLane was called. ONLY a Provider decision is errProviderCreateRequiresTx (a Claude checker
+// under a selected Claude source included, PRD #4322 M2); an unrecognized engine or a missing explicit
+// harness keeps ErrProviderLaneUnsupported; Vendor keeps today's outcome per checker engine. Every row
+// asserts the exact error and the insert count.
 func TestCheckerLaneNoTransactionArms(t *testing.T) {
 	codexVendor := func() *checkerLaneFake {
 		return &checkerLaneFake{poolFakeStore: poolFakeStore{hasAnthropic: true, totalCodex: 1, enabledCodex: 1, apiDefault: subDefault()}}
 	}
 	for _, tc := range []struct {
-		name      string
-		build     func() *checkerLaneFake
-		explicit  *Harness
-		leadBound bool
+		name     string
+		build    func() *checkerLaneFake
+		explicit *Harness
 		// resolved is the createRunResolved (in-memory) arm; atomic is createRunAtomic with no beginner.
 		resolvedErr, atomicErr         error
 		resolvedInserts, atomicInserts int
@@ -157,20 +151,16 @@ func TestCheckerLaneNoTransactionArms(t *testing.T) {
 			resolvedErr: errProviderCreateRequiresTx, atomicErr: errProviderCreateRequiresTx},
 		{name: "provider decision, unusable source", build: func() *checkerLaneFake { return codexVendor().withCodex(false) }, explicit: laneHarness(HarnessCodex),
 			resolvedErr: errProviderCreateRequiresTx, atomicErr: errProviderCreateRequiresTx},
-		{name: "provider decision, bound lead", build: func() *checkerLaneFake { return codexVendor().withCodex(true) }, explicit: laneHarness(HarnessCodex), leadBound: true,
-			resolvedErr: errProviderCreateRequiresTx, atomicErr: errProviderCreateRequiresTx},
 		// CV/XV and CP/XV (#4762): a Codex checker with no Codex source is Vendor under a selected Claude
-		// source, a provider-bound lead or both, with the same outcomes as the plain vendor Codex checker.
+		// source, with the same outcomes as the plain vendor Codex checker.
 		{name: "vendor codex checker, claude source selected", build: func() *checkerLaneFake { return codexVendor().withClaude(true) }, explicit: laneHarness(HarnessCodex),
 			resolvedErr: errNoCredentialForHarness, atomicErr: errCodexCreateRequiresTx},
-		{name: "vendor codex checker, bound lead, no codex source", build: codexVendor, explicit: laneHarness(HarnessCodex), leadBound: true,
-			resolvedErr: errNoCredentialForHarness, atomicErr: errCodexCreateRequiresTx},
-		{name: "vendor codex checker, bound lead and claude source", build: func() *checkerLaneFake { return codexVendor().withClaude(true) }, explicit: laneHarness(HarnessCodex), leadBound: true,
-			resolvedErr: errNoCredentialForHarness, atomicErr: errCodexCreateRequiresTx},
-		{name: "refused: bound lead, claude checker", build: codexVendor, explicit: laneHarness(HarnessClaude), leadBound: true,
-			resolvedErr: ErrProviderLaneUnsupported, atomicErr: ErrProviderLaneUnsupported},
-		{name: "refused: claude source, claude checker", build: func() *checkerLaneFake { return codexVendor().withClaude(true) }, explicit: laneHarness(HarnessClaude),
-			resolvedErr: ErrProviderLaneUnsupported, atomicErr: ErrProviderLaneUnsupported},
+		// XV/CP and XP/CP (PRD #4322 M2): a Claude checker under a selected Claude source is a Provider
+		// decision, usable or not (the freeze needs the atomic create), never Refused and never vendor.
+		{name: "provider decision, claude source, claude checker", build: func() *checkerLaneFake { return codexVendor().withClaude(true) }, explicit: laneHarness(HarnessClaude),
+			resolvedErr: errProviderCreateRequiresTx, atomicErr: errProviderCreateRequiresTx},
+		{name: "provider decision, unusable claude source, claude checker", build: func() *checkerLaneFake { return codexVendor().withClaude(false) }, explicit: laneHarness(HarnessClaude),
+			resolvedErr: errProviderCreateRequiresTx, atomicErr: errProviderCreateRequiresTx},
 		{name: "refused: no explicit harness", build: codexVendor, explicit: nil,
 			resolvedErr: ErrProviderLaneUnsupported, atomicErr: ErrProviderLaneUnsupported},
 		// A Claude checker with only a Codex source selected is Vendor: the in-memory arm inserts; the
@@ -184,7 +174,7 @@ func TestCheckerLaneNoTransactionArms(t *testing.T) {
 			resolvedErr: errNoCredentialForHarness, atomicErr: errCodexCreateRequiresTx},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			origin := harnessCreationOrigin{CheckerLane: true, LeadProviderBound: tc.leadBound}
+			origin := harnessCreationOrigin{CheckerLane: true}
 			for _, arm := range []string{"createRunResolved", "createRunAtomic"} {
 				f := tc.build()
 				svc := f.service()
@@ -271,6 +261,71 @@ func TestBothHarnessesUsableFollowsTheLaneDecision(t *testing.T) {
 				t.Errorf("lane source reads = %d, want 1", f.laneReads)
 			}
 		})
+	}
+}
+
+// TestBothHarnessesUsableUnchangedByClaudeCheckerLane pins that the Claude checker lane (PRD #4322 M2: a
+// selected Claude source is Provider, otherwise Vendor) leaves the consent toggle's answer exactly as it
+// was before M2: both halves over every source state (none, usable, unusable) and every vendor credential
+// combination. Each half needs its own credential source (a selected source decides alone, usable or not;
+// with none selected the vendor credential decides) and the toggle needs both halves. The expected values
+// are the pre-M2 results written out per row, not derived from the function: the columns are the vendor
+// Codex credential and the vendor Anthropic token being (absent, absent), (absent, present),
+// (present, absent) and (present, present).
+func TestBothHarnessesUsableUnchangedByClaudeCheckerLane(t *testing.T) {
+	type state int
+	const (
+		none state = iota
+		usable
+		unusable
+	)
+	vendorCodexCred := poolFakeStore{totalCodex: 1, enabledCodex: 1, apiDefault: subDefault()}
+	build := func(codex, claude state, vendorCodex, vendorAnthropic bool) *checkerLaneFake {
+		f := &checkerLaneFake{}
+		if vendorCodex {
+			f.poolFakeStore = vendorCodexCred
+		}
+		f.hasAnthropic = vendorAnthropic
+		switch codex {
+		case usable:
+			f.withCodex(true)
+		case unusable:
+			f.withCodex(false)
+		}
+		switch claude {
+		case usable:
+			f.withClaude(true)
+		case unusable:
+			f.withClaude(false)
+		}
+		return f
+	}
+	for _, tc := range []struct {
+		name          string
+		codex, claude state
+		// want is indexed by the vendor credentials: [vendor Codex][vendor Anthropic] as 2*codex+anthropic.
+		want [4]bool
+	}{
+		{"codex usable, claude usable", usable, usable, [4]bool{true, true, true, true}},
+		{"codex usable, claude none", usable, none, [4]bool{false, true, false, true}},
+		{"codex usable, claude unusable", usable, unusable, [4]bool{false, false, false, false}},
+		{"codex none, claude usable", none, usable, [4]bool{false, false, true, true}},
+		{"codex none, claude none", none, none, [4]bool{false, false, false, true}},
+		{"codex none, claude unusable", none, unusable, [4]bool{false, false, false, false}},
+		{"codex unusable, claude usable", unusable, usable, [4]bool{false, false, false, false}},
+		{"codex unusable, claude none", unusable, none, [4]bool{false, false, false, false}},
+		{"codex unusable, claude unusable", unusable, unusable, [4]bool{false, false, false, false}},
+	} {
+		for i := range tc.want {
+			vendorCodex, vendorAnthropic := i/2 == 1, i%2 == 1
+			t.Run(fmt.Sprintf("%s/vendor codex=%t anthropic=%t", tc.name, vendorCodex, vendorAnthropic), func(t *testing.T) {
+				f := build(tc.codex, tc.claude, vendorCodex, vendorAnthropic)
+				got, err := f.service().BothHarnessesUsable(context.Background(), uuid.New())
+				if err != nil || got != tc.want[i] {
+					t.Fatalf("BothHarnessesUsable = %t, %v; want %t", got, err, tc.want[i])
+				}
+			})
+		}
 	}
 }
 
