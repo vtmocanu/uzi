@@ -1176,66 +1176,148 @@ func (db *ksThirdReadHook) QueryRow(ctx context.Context, sql string, args ...any
 	return db.DBTX.QueryRow(ctx, sql, args...)
 }
 
+// ksTuple is the part of a provider row the Test's post-commit reread compares: the revision, the
+// stored row and its enablement revision.
+type ksTuple struct {
+	revision int32
+	row      pgtype.UUID
+	enab     pgtype.Int8
+}
+
+func ksTupleOf(r providerRow) ksTuple {
+	return ksTuple{revision: r.CurrentRevision, row: r.KeySecretID, enab: r.KeyEnablementRev}
+}
+
 // TestProviderTestBindsWarningToProbedTupleLiveDB: the Test's advisory describes the key that was
-// probed. The key is rotated to a plain key, and Test evidence for the new tuple is written, between
-// the evidence write and the reread; the reread then shows current evidence, but for a different key
-// enablement revision than the one probed, so the answer is the stale 409 with neither the advisory
-// nor a probe, rather than the old key's advisory next to the new key's result.
+// probed. Between the evidence write and the reread the provider moves to a different tuple (the
+// revision, the key row and the key enablement revision it was probed under) and Test evidence for the
+// new tuple is written, so the reread shows current evidence for the wrong tuple. Three interleavings,
+// each moving exactly one member of the tuple so that dropping any one comparison from the handler's
+// gate is left standing by the other two cases: "rotation" replaces the key through the same key row
+// (a higher enablement revision), "revision" edits the model map (a new revision, the same key row and
+// enablement revision) and "key row" deletes the key and saves a plain one (a new key row, the same
+// revision and, for a fresh row, the same enablement revision). Each answers the stale 409 with
+// neither the advisory nor a probe, rather than the probed key's advisory next to another tuple's
+// result.
 func TestProviderTestBindsWarningToProbedTupleLiveDB(t *testing.T) {
-	side := ksNewSide(t, false)
-	f := side.f
-	keys := ksKeys(t)
-	probed, rotated := keys[0].key, keys[ksPlainIdx].key
-	c := newKsChecker(t, "user Test/rotation between the evidence write and the reread", probed)
-	d := side.create(t, ksHex(t, 4), 0)
-	if rec := side.put(t, d, ksPutBody(t, probed)); rec.Code != http.StatusOK {
-		c.fatalf("setup: the key PUT answered %d", rec.Code)
+	const editModelMap = `{"model_map":{"haiku":{"model":"h2"}}}`
+	moves := []struct {
+		name string
+		// apply makes the interleaved change through the API; a non-empty result names the request that failed.
+		apply func(t *testing.T, side *ksSide, d ksDef, plain string) string
+		// onlyThis reports whether now differs from was in just the member this case moves.
+		onlyThis func(was, now providerRow) bool
+	}{
+		{
+			name: "rotation",
+			apply: func(t *testing.T, side *ksSide, d ksDef, plain string) string {
+				if rec := side.put(t, d, ksPutBody(t, plain)); rec.Code != http.StatusOK {
+					return fmt.Sprintf("the rotation PUT answered %d", rec.Code)
+				}
+				return ""
+			},
+			onlyThis: func(was, now providerRow) bool {
+				a, b := ksTupleOf(was), ksTupleOf(now)
+				return b.revision == a.revision && b.row == a.row && a.enab.Valid && b.enab.Valid && b.enab.Int64 > a.enab.Int64
+			},
+		},
+		{
+			name: "revision",
+			apply: func(t *testing.T, side *ksSide, d ksDef, _ string) string {
+				if rec := bearerReqBody(side.f.router, http.MethodPatch, "/api/me/providers/"+d.id, side.f.uzc, editModelMap); rec.Code != http.StatusOK {
+					return fmt.Sprintf("the model map edit answered %d: %s", rec.Code, rec.Body.String())
+				}
+				return ""
+			},
+			onlyThis: func(was, now providerRow) bool {
+				a, b := ksTupleOf(was), ksTupleOf(now)
+				return b.revision > a.revision && b.row == a.row && b.enab == a.enab
+			},
+		},
+		{
+			name: "key row",
+			apply: func(t *testing.T, side *ksSide, d ksDef, plain string) string {
+				if rec := cookieReq(t, side.f.router, http.MethodDelete, "/api/me/providers/"+d.id+"/key", side.f.jwt, ""); rec.Code != http.StatusNoContent {
+					return fmt.Sprintf("the key delete answered %d: %s", rec.Code, rec.Body.String())
+				}
+				if rec := side.put(t, d, ksPutBody(t, plain)); rec.Code != http.StatusOK {
+					return fmt.Sprintf("the replacement key PUT answered %d", rec.Code)
+				}
+				return ""
+			},
+			onlyThis: func(was, now providerRow) bool {
+				a, b := ksTupleOf(was), ksTupleOf(now)
+				return b.revision == a.revision && b.row != a.row && b.enab == a.enab
+			},
+		},
 	}
 
-	fired := false
-	hook := &ksThirdReadHook{DBTX: f.pool}
-	hook.before = func() {
-		fired = true
-		if rec := side.put(t, d, ksPutBody(t, rotated)); rec.Code != http.StatusOK {
-			c.errorf("setup: the rotation PUT answered %d", rec.Code)
-			return
-		}
-		ctx := context.Background()
-		q := store.New(f.pool)
-		params := store.GetVisibleProviderForUseParams{ID: uuid.MustParse(d.id), UserID: f.user}
-		row, err := q.GetVisibleProviderForUse(ctx, params)
-		if err != nil || !row.KeySecretID.Valid || !row.KeyEnablementRev.Valid {
-			c.errorf("setup: reading the rotated key's tuple failed: %v", err)
-			return
-		}
-		if err := q.UpsertProviderKeyTestResult(ctx, store.UpsertProviderKeyTestResultParams{
-			ProviderID: row.ID, UserID: f.user, Revision: row.CurrentRevision,
-			KeySecretID: uuid.UUID(row.KeySecretID.Bytes), KeyEnablementRev: row.KeyEnablementRev.Int64,
-			AuthResult: "ok", ToolResult: pgtype.Text{String: "passed", Valid: true},
-		}); err != nil {
-			c.errorf("setup: writing evidence for the rotated tuple failed: %v", err)
-			return
-		}
-		// Without the tuple gate the reread would be accepted: current evidence is visible.
-		if again, err := q.GetVisibleProviderForUse(ctx, params); err != nil || !again.ProbeAuthResult.Valid {
-			c.errorf("setup: the evidence written for the rotated tuple is not visible to the reread: %v", err)
-		}
-	}
-	f.h.q = store.New(hook)
+	for _, m := range moves {
+		t.Run(m.name, func(t *testing.T) {
+			side := ksNewSide(t, false)
+			f := side.f
+			keys := ksKeys(t)
+			probed, plain := keys[0].key, keys[ksPlainIdx].key
+			c := newKsChecker(t, "user Test/"+m.name+" between the evidence write and the reread", probed)
+			d := side.create(t, ksHex(t, 4), 0)
+			if rec := side.put(t, d, ksPutBody(t, probed)); rec.Code != http.StatusOK {
+				c.fatalf("setup: the key PUT answered %d", rec.Code)
+			}
 
-	before := len(side.gw.seenAuth())
-	rec := side.test(t, d)
-	if !fired {
-		c.fatalf("setup: the Test never reached its third GetVisibleProviderForUse read")
+			fired := false
+			hook := &ksThirdReadHook{DBTX: f.pool}
+			hook.before = func() {
+				fired = true
+				ctx := context.Background()
+				q := store.New(f.pool)
+				params := store.GetVisibleProviderForUseParams{ID: uuid.MustParse(d.id), UserID: f.user}
+				was, err := q.GetVisibleProviderForUse(ctx, params)
+				if err != nil {
+					c.errorf("setup: reading the probed tuple failed: %v", err)
+					return
+				}
+				if msg := m.apply(t, side, d, plain); msg != "" {
+					c.errorf("setup: %s", msg)
+					return
+				}
+				now, err := q.GetVisibleProviderForUse(ctx, params)
+				if err != nil || !now.KeySecretID.Valid || !now.KeyEnablementRev.Valid {
+					c.errorf("setup: reading the new tuple failed: %v", err)
+					return
+				}
+				if !m.onlyThis(was, now) {
+					c.errorf("setup: the %s did not move exactly its own member of the tuple", m.name)
+				}
+				if err := q.UpsertProviderKeyTestResult(ctx, store.UpsertProviderKeyTestResultParams{
+					ProviderID: now.ID, UserID: f.user, Revision: now.CurrentRevision,
+					KeySecretID: uuid.UUID(now.KeySecretID.Bytes), KeyEnablementRev: now.KeyEnablementRev.Int64,
+					AuthResult: "ok", ToolResult: pgtype.Text{String: "passed", Valid: true},
+				}); err != nil {
+					c.errorf("setup: writing evidence for the new tuple failed: %v", err)
+					return
+				}
+				// Without the tuple gate the reread would be accepted: current evidence is visible.
+				if again, err := q.GetVisibleProviderForUse(ctx, params); err != nil || !again.ProbeAuthResult.Valid {
+					c.errorf("setup: the evidence written for the new tuple is not visible to the reread: %v", err)
+				}
+			}
+			f.h.q = store.New(hook)
+
+			before := len(side.gw.seenAuth())
+			rec := side.test(t, d)
+			if !fired {
+				c.fatalf("setup: the Test never reached its third GetVisibleProviderForUse read")
+			}
+			seen := side.gw.seenAuth()[before:]
+			if len(seen) != 2 {
+				c.errorf("gateway: the probed Test sent %d gateway request(s), want 2", len(seen))
+			}
+			for _, a := range seen {
+				if a != "Bearer "+probed {
+					c.errorf("gateway: a probe request did not carry the probed key")
+				}
+			}
+			ksCheckRefusal(c, rec, http.StatusConflict)
+		})
 	}
-	seen := side.gw.seenAuth()[before:]
-	if len(seen) != 2 {
-		c.errorf("gateway: the probed Test sent %d gateway request(s), want 2", len(seen))
-	}
-	for _, a := range seen {
-		if a != "Bearer "+probed {
-			c.errorf("gateway: a probe request did not carry the probed key")
-		}
-	}
-	ksCheckRefusal(c, rec, http.StatusConflict)
 }
