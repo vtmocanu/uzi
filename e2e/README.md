@@ -251,6 +251,30 @@ Unset, the script sweeps every package; any other value, empty included, refuses
 prints `ok`, so a new live-DB test in any other package must add that package to
 `ALL_PKGS` in the script (it joins the `rest` group).
 
+**Focused proof.** To prove one package or test without the full sweep:
+
+```sh
+root="$(git rev-parse --show-toplevel)"; mkdir -p "$root/.uzi/scratch/tmp"
+TMPDIR="$root/.uzi/scratch/tmp" UZI_STORE_IT_PKG=weeklywarn \
+  UZI_STORE_IT_RUN='^TestWeeklyWarnGatesLiveDB$' ./e2e/run-store-it.sh
+```
+
+`UZI_STORE_IT_PKG` is a bare package name from `ALL_PKGS` (`weeklywarn`, not a path).
+`UZI_STORE_IT_RUN` is a `go test -run` regex for top-level test names only (no `/`)
+and needs `PKG`; unset, it is `LiveDB$`. The script refuses with exit 2 before
+starting Docker on an unknown package, an empty or `/`-containing `RUN`, `RUN`
+without `PKG`, `PKG` with `UZI_STORE_IT_GROUP`, or `PKG` with any opt-in combined
+proof variable. Because `-run` is a regex, a loose pattern can match a non-LiveDB
+test: the "every top-level test ends in `LiveDB`" check runs after the tests, so such a
+match (or one matching nothing) fails the proof after running; use anchored patterns.
+The focused log is kept and its path printed. A focused pass is **not** the required
+sweep: CI's groups remain the gate.
+
+`TMPDIR` moves the script's log and the test binaries' `os.TempDir` files (and
+`go-link-*`). Go's `go-build` work dir follows `GOTMPDIR` when set (uzi workers inject a
+run-owned one; leave it inherited) and falls back to `TMPDIR` only when it is unset;
+`GOCACHE`/`GOMODCACHE` are untouched.
+
 The script runs each package in a separate Go invocation against the same DSN,
 appending to one log for the aggregate and per-package guards. Each invocation has
 a 10-minute timeout except `store` (30 minutes, raised for headroom in #4502), `handler`
