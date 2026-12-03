@@ -394,11 +394,24 @@ available for all users` when `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is `0`.
 
 ### Supporting failures performance
 
-The performance of the supporting-failures statements is not verified. A
-before-and-after comparison on two restores of the same seeded database chose
-different plans for some unchanged Reliability statements, so neither side's
-timings can be compared with the other's. No latency figure or budget claim is
-made here for this change.
+The figures below come from one seeded test database (160,738 runs, 20,466 of
+them `cross_check` runs, 200 users) on PostgreSQL 18.7 with autovacuum off. The
+planner statistics were built from every row of the measured tables and proven
+identical on every database compared. They describe that seed only and make no
+claim about production plans or latency.
+
+- **Plans.** Measured against the commit before supporting failures were added,
+  every Reliability statement the two versions share chose the same plan shape.
+  Two separate restores of this version also chose the same plan for every
+  statement.
+- **Cost per request.** The supporting-failures step took a median of about
+  2 ms to 64 ms per Reliability request, depending on scope and window. Between
+  two runs of the same version, per-workload medians varied by up to about 20%.
+- **Routes.** Every sampled workload stayed within the 8-second request deadline
+  (20 samples each). The slowest single request took 1.44 s, on an all-time
+  owner view. `kind=supporting` requests had medians of 19 ms to 45 ms.
+- **Precomputation.** A full pass over every precomputed section took 5 min
+  48 s, within its 10-minute bound.
 
 `latest` is not bounded by the window, so its cost grows with the scope's whole
 history of supporting failures.
