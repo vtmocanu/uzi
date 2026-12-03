@@ -73,12 +73,16 @@ func (h *evHarness) validateStatsRef() error {
 // transaction id or snapshot, and that no replication slot or prepared transaction exists. Of the
 // backends of no database only walsenders are counted (a background worker such as the logical
 // replication launcher can briefly hold a backend_xmin and is not a writer). It is not a proof that
-// nothing else wrote: a writer that committed before a poll is invisible to it, and a plain VACUUM
-// or ANALYZE shows only a snapshot (no xid) and can be excused by the settle below if it ends
-// within it. The statistics records are what catch such a change (a paired run fails closed on any
-// differing field). PostgreSQL 18 shows backend_xid and backend_xmin of every session to every
-// role, but nulls xact_start and backend_start for a role without pg_read_all_stats: the start bound
-// below then treats the holder as overlapping (fail closed). In a paired or stats-only run
+// nothing else wrote: a writer that committed before a poll is invisible to it; a plain VACUUM
+// shows only a snapshot (no xid), and an ANALYZE shows one until it takes an xid to write
+// pg_statistic, so either can be excused by the settle below if it began after the start bound (or
+// there is none) and ends within the settle. The statistics records are what catch such a change
+// (a paired run fails closed on any differing field). PostgreSQL 18 shows backend_xid and
+// backend_xmin of every session to every role, but nulls xact_start and backend_start for a role
+// without pg_read_all_stats: the start bound below then treats such a holder of this database as
+// overlapping (fail closed). It nulls backend_type too, so for such a role a walsender of no
+// database falls outside evQuiescentScope (not fail closed); the fixture role is a superuser, which
+// sees every column. In a paired or stats-only run
 // autovacuum must be off, and this check asserts it; in an unpaired run autovacuum off is an
 // operator requirement this check does not enforce.
 //
@@ -144,8 +148,9 @@ func (h *evHarness) assertQuiescentSince(when, since string) error {
 // assertQuietIfRequired is assertQuiescent for the checks that only a paired or stats-only run needs
 // (the pin start and the index build and drop): an ordinary unpaired run skips them. The two
 // landable-write checks are not among them: they run in every mode through assertQuiescent. An
-// autovacuum worker holding a snapshot fails them only if it outlasts the settle, so an unpaired
-// run still needs a database run with autovacuum off, which only a paired or stats-only run asserts.
+// autovacuum worker fails them at once if it holds an xid or, in the check after the writes, began
+// before the bound; otherwise it fails only if its snapshot outlasts the settle. So an unpaired run
+// still needs a database run with autovacuum off, which only a paired or stats-only run asserts.
 func (h *evHarness) assertQuietIfRequired(when string) error {
 	if !h.requireQuiet {
 		return nil

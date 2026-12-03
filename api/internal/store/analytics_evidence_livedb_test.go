@@ -110,10 +110,10 @@ import (
 //     transaction, and no backend with only a snapshot (an xmin) that outlasts a 10 s settle with a
 //     re-check every 50 ms, because a request whose 8 s client deadline expired is cancelled by pgx
 //     asynchronously and its backend can hold a snapshot for a moment. The check runs before and
-//     after the landable writes in EVERY mode (an unpaired run still needs the database run with
-//     autovacuum off, which only a paired or stats-only run asserts); the check after the writes also fails at once on any
-//     holder whose transaction started before the landable UPDATE finished, which the settle never
-//     excuses. Only the pin and index checks are paired or stats-only: they run at the start of
+//     after the landable writes in EVERY mode (an unpaired run still needs the database run
+//     with autovacuum off, which only a paired or stats-only run asserts); the check after the
+//     writes also fails at once on any holder whose transaction started before the bound taken
+//     after the landable writes (and their logging queries), which the settle never excuses. Only the pin and index checks are paired or stats-only: they run at the start of
 //     every statistics pin and immediately before the rel-idx index build and the rel-final index
 //     drop, and an ordinary unpaired run skips those three), identical
 //     effective targets, identical collation and planner settings, one pinned database image
