@@ -17,8 +17,7 @@ import (
 // constructed and nothing is registered. ctx is the process context: cancelling it cancels a
 // running build. The caller must call the scheduler's Stop at shutdown, after the sweeper has
 // stopped and before the pool closes. historyRetention is the configured UZI_HISTORY_RETENTION
-// horizon (0 = off), which the stored Capacity document needs to mark a slots bucket
-// outside_retention.
+// horizon (0 = off). It governs stored PR close coverage and the Capacity slots retention reason.
 func wireAnalyticsPrecompute(ctx context.Context, pool *pgxpool.Pool, interval time.Duration, passes []sweeper.Pass, historyRetention time.Duration) ([]sweeper.Pass, *analyticsprecompute.Scheduler) {
 	if interval <= 0 {
 		return passes, nil
