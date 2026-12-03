@@ -535,7 +535,9 @@ func TestProviderTestKeyShapeWarningHTTPLogSafety(t *testing.T) {
 	slogBuf := &syncBuffer{}
 	prevSlog, prevW, prevFlags := slog.Default(), log.Writer(), log.Flags()
 	// slog.SetDefault with a non-default handler also redirects the log package, so the log sink
-	// is installed after it, and the cleanup restores in the reverse order.
+	// is installed after it. The cleanup keeps the same order for the same reason: slog is restored
+	// first, because restoring a non-default previous slog logger would rewrite the log writer and
+	// flags, which are then restored after it.
 	slog.SetDefault(slog.New(&slogRecorder{sink: slogBuf}))
 	log.SetOutput(logBuf)
 	log.SetFlags(0)

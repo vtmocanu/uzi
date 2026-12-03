@@ -682,8 +682,9 @@ import type {
 }
 
 describe("provider Test result contract (PRD #4322 D38)", () => {
-  // Widen erases the union, so this pins the recorded value to one the client knows. A Go constant
-  // the TS union lacks reddens here instead of rendering nothing in silence.
+  // Widen erases the union, so this pins the recorded value to a member of the client's union. The
+  // value is the literal the Go contract case sets, not read from the server's vocabulary, so a new
+  // server value needs that literal and this union changed together; this test does not detect one.
   it("records a key_shape_warning the client's union names", () => {
     const KNOWN: Record<ProviderKeyShapeWarning, true> = { structural_character: true, number_only: true };
     expect(Object.prototype.hasOwnProperty.call(KNOWN, providerTestResultFull.key_shape_warning)).toBe(true);
