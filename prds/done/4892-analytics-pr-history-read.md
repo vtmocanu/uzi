@@ -177,11 +177,11 @@ Acceptance examples (owner route; the owner's connection observed every event):
     - Two fresh instances of the #4892 seed recipe: the store seed with `UZI_EVIDENCE_QUALITY_SEED=1`, plus the PR history seed. Each was on an owned throwaway postgres:18.7 container, followed by `VACUUM (ANALYZE); CHECKPOINT`.
     - Unfolded instance: 140,308 runs, 136,065 fold-eligible.
     - Folded instance: 140,270 runs, 136,027 eligible, 845,964 `run_usage` rows, 20,001 PR heads, 240,346 events, database 1,517,721,279 B.
-    - Worker host: 4 CPUs, 105 GB RAM. Load average 1.5 to 2.8 during the timed phases. No other postgres container was running.
+    - Worker host: 4 CPUs, 105 GB RAM. One-minute load average 1.2 to 2.8 across the timed phases of both instances. No other postgres container was running.
     - The seed estimate was an upper bound of about 2.6 GB of data plus 7.4 GB of WAL. The measured database was 1.52 GB.
-  - **Settings, and deviations from the uncapped #4892/#4893 runs.**
+  - **Settings, and deviations from the #4892/#4893 runs (which record no temp cap and no autovacuum setting).**
     - PG defaults: `shared_buffers` 128MB, `work_mem` 4MB, `max_parallel_workers_per_gather` 2, data checksums on.
-    - Deviations: `autovacuum=off` (each phase starts from an explicit `VACUUM (ANALYZE)`), and `temp_file_limit=2GB` (maintainer decision; confirmed by `SHOW` in a fresh session, never hit).
+    - Deviations: `autovacuum=off` (the seed and the fold are each followed by an explicit `VACUUM (ANALYZE)`; no table had dead tuples when either stored pass started), and `temp_file_limit=2GB` (maintainer decision; confirmed by `SHOW` in a fresh session, never hit).
     - Statement logging at 250 ms, for attribution only.
   - **Unfolded pass (first instance).** `FOLD-COVERAGE` folded=0. `SECTIONS-PASS COMPLETE total_wall=5m21.509s`.
     - Per section: Spend 5m1.19s, Reliability 14.37s, Capacity 1.16s, Quality 2.22s, Flow 2.51s.
@@ -193,7 +193,7 @@ Acceptance examples (owner route; the owner's connection observed every event):
     - Per section: Spend 2m54.21s, Reliability 14.48s, Capacity 1.17s, Quality 2.21s, Flow 2.51s.
     - Spend in-pass by variant (all 25 matched): 6.25 to 7.97 s each, 170.4 s of Spend's 174.2 s. The `usage_model` split is the slowest (7.55 to 7.97 s); the other splits take 6.25 to 6.94 s.
     - The rest of Spend (`history_start`, `pr_outcomes`, statements under 250 ms, encoding) is not attributed.
-  - **Standalone Spend builds (diagnostic, same fixtures).** 25 variants unfolded took 305.0 s (p50 12.08 s per variant), right after the fold 174.9 s (p50 6.71 s), and in the folded steady state 171.1 s (p50 6.70 s).
+  - **Standalone Spend builds (diagnostic, each on the same instance as its pass).** 25 variants unfolded (first instance) took 305.0 s (p50 12.08 s per variant), right after the fold (second instance) 174.9 s (p50 6.71 s), and in the folded steady state (second instance) 171.1 s (p50 6.70 s).
   - **Reading.**
     - The two passes ran on different seed instances, so they are separate observations, not a paired speedup.
     - Only Spend reads the fold tables. The other four sections agree within about 0.1 s across the two passes.
