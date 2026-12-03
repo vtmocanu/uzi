@@ -28,11 +28,14 @@
 # Focused proof (not the full sweep): UZI_STORE_IT_PKG=<bare name from ALL_PKGS, e.g.
 # weeklywarn> narrows the run to that one package; UZI_STORE_IT_RUN=<go -run regex>
 # narrows it further (top-level test names only, no `/`; requires PKG; default
-# `LiveDB$`). Both are refused (exit 2, before Docker) when invalid, when combined
-# with UZI_STORE_IT_GROUP, or when PKG is set with any opt-in proof env var below.
+# `LiveDB$`). Refused with exit 2 before Docker: an unknown or path-form PKG, an
+# empty or `/`-containing RUN, RUN without PKG, PKG with UZI_STORE_IT_GROUP, or PKG
+# with any opt-in proof env var below. RUN's regex syntax is NOT pre-validated: Go
+# rejects a malformed pattern after the database has started.
 # The regex can match a non-LiveDB test, so the "every top-level test ends in LiveDB"
 # check runs AFTER the tests and fails the proof then. The focused log is retained
-# (its path is printed). A focused pass is never the required sweep: CI's groups are.
+# on success and failure; its path is printed when it is created (and again as `Log:`
+# on success). A focused pass is never the required sweep: CI's groups are.
 # Scratch setup keeping temp files in the worktree:
 #   mkdir -p "$root/.uzi/scratch/tmp"; TMPDIR="$root/.uzi/scratch/tmp" ...
 # TMPDIR moves $LOG and the test binaries' os.TempDir files and go-link-*; Go's
@@ -283,6 +286,10 @@ LOG="$(mktemp "${TMPDIR:-/tmp}/uzi-store-it-log.XXXXXX")" || {
   echo "run-store-it: mktemp failed" >&2
   exit 1
 }
+# A focused log is retained on success and failure alike, so name it up front.
+if [ -n "$FOCUS" ]; then
+  printf 'Focused log (retained): %s\n' "$LOG"
+fi
 # Keep local LiveDB deadlines bounded per package. The integrated #3120 sweep
 # exhausted workersvc's cumulative 30m budget before completion (the last test
 # passes in isolation); allow 45m for the complete inventory. The #3343 baseline

@@ -604,6 +604,9 @@ for scenario in focus-nonlivedb focus-mixed focus-no-tests focus-skip; do
   assert_case "invalid focused outcome exits nonzero" test "$rc" -ne 0
   assert_case "invalid focused outcome suppresses success banners" \
     test "$(grep -cE 'Store integration tests passed|Focused LiveDB selection passed' "$case_dir/output" || true)" -eq 0
+  failed_log="$(sed -n 's/^Focused log (retained): //p' "$case_dir/output")"
+  assert_case "failed focused run names its retained log" test -n "$failed_log"
+  assert_case "failed focused run's named log exists" test -f "$failed_log"
   case "$scenario" in
     focus-nonlivedb|focus-mixed)
       assert_case "non-LiveDB top-level test is named" \

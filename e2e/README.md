@@ -264,10 +264,12 @@ TMPDIR="$root/.uzi/scratch/tmp" UZI_STORE_IT_PKG=weeklywarn \
 and needs `PKG`; unset, it is `LiveDB$`. The script refuses with exit 2 before
 starting Docker on an unknown package, an empty or `/`-containing `RUN`, `RUN`
 without `PKG`, `PKG` with `UZI_STORE_IT_GROUP`, or `PKG` with any opt-in combined
-proof variable. Because `-run` is a regex, a loose pattern can match a non-LiveDB
+proof variable. `RUN`'s regex syntax is not pre-validated: Go rejects a malformed
+pattern after the database has started. Because `-run` is a regex, a loose pattern can match a non-LiveDB
 test: the "every top-level test ends in `LiveDB`" check runs after the tests, so such a
 match (or one matching nothing) fails the proof after running; use anchored patterns.
-The focused log is kept and its path printed. A focused pass is **not** the required
+The focused log is kept on success and failure; its path is printed as soon as it is
+created (`Focused log (retained):`) and again as `Log:` on success. A focused pass is **not** the required
 sweep: CI's groups remain the gate.
 
 `TMPDIR` moves the script's log and the test binaries' `os.TempDir` files (and
