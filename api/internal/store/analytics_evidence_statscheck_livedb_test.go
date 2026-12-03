@@ -928,13 +928,13 @@ func (h *evHarness) probeExplain(mode string, st evStmt) ([]byte, error) {
 		return err
 	}
 	defer func() {
-		_ = exec("DEALLOCATE ALL")
+		_ = h.deallocateAll()
 		_ = exec("RESET plan_cache_mode")
 	}()
 	if err := exec(fmt.Sprintf("SET plan_cache_mode = force_%s_plan", mode)); err != nil {
 		return nil, err
 	}
-	if err := exec("DEALLOCATE ALL"); err != nil {
+	if err := h.deallocateAll(); err != nil {
 		return nil, err
 	}
 	if err := exec("PREPARE evprobe AS " + st.sql); err != nil {

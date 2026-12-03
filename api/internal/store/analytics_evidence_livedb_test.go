@@ -604,6 +604,16 @@ func (h *evHarness) simple(sql string) {
 	}
 }
 
+// deallocateAll drops every prepared statement of the harness connection, on the server and in
+// pgx's client-side statement and description caches. A raw `DEALLOCATE ALL` sent as SQL leaves
+// the client cache naming statements the server no longer has, so the next extended-protocol query
+// that reuses one fails with SQLSTATE 26000 (prepared statement "stmtcache_..." does not exist).
+// The phase-gate self-test reuses one harness across many reliabilityEvidence runs and hit exactly
+// that (issue #4921, M1.10).
+func (h *evHarness) deallocateAll() error {
+	return h.conn.Conn().DeallocateAll(h.ctx)
+}
+
 func (h *evHarness) scalar(sql string, dst ...any) {
 	h.t.Helper()
 	if err := h.conn.QueryRow(h.ctx, sql, pgx.QueryExecModeSimpleProtocol).Scan(dst...); err != nil {
@@ -1502,7 +1512,9 @@ func (h *evHarness) explain(mode string, st evStmt) *evPlan {
 	h.t.Helper()
 	h.attempt()
 	h.simple(fmt.Sprintf("SET plan_cache_mode = force_%s_plan", mode))
-	h.simple("DEALLOCATE ALL")
+	if err := h.deallocateAll(); err != nil {
+		h.t.Fatalf("%s: deallocate all: %v", st.name, err)
+	}
 	h.simple("PREPARE evstmt AS " + st.sql)
 	exec := "EXECUTE evstmt"
 	if st.args != "" {
@@ -1512,7 +1524,9 @@ func (h *evHarness) explain(mode string, st evStmt) *evPlan {
 	h.scalar("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+exec, &raw)
 	p := &evPlan{scans: map[string]*evScan{}, indexNames: map[string]bool{}}
 	h.scalar(`SELECT generic_plans, custom_plans FROM pg_prepared_statements WHERE name = 'evstmt'`, &p.generic, &p.custom)
-	h.simple("DEALLOCATE ALL")
+	if err := h.deallocateAll(); err != nil {
+		h.t.Fatalf("%s: deallocate all: %v", st.name, err)
+	}
 	h.simple("RESET plan_cache_mode")
 	if mode == "generic" && p.generic < 1 {
 		h.t.Fatalf("%s: generic_plans = %d; EXPLAIN did not run the generic plan", st.name, p.generic)
