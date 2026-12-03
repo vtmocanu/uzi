@@ -1,10 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -298,8 +307,372 @@ type testFailingProbe struct {
 	err error
 }
 
-func (f *testFailingProbe) TestProvider(_ context.Context, _ string) (*apitypes.ProviderProbeDTO, error) {
-	return nil, f.err
+func (f *testFailingProbe) TestProvider(_ context.Context, _ string) (apitypes.ProviderTestResultDTO, error) {
+	return apitypes.ProviderTestResultDTO{}, f.err
+}
+
+// The two fixed key-shape warning lines of `provider test` (PRD #4322 D38), spelled out in full
+// so the tests do not recompute what the command prints.
+const (
+	keyShapeStructuralLine = "warning: up-to-date workers refuse cross-checks with this key: it contains a quote, backslash, comma, colon, bracket or brace. Runs, the judge, jobs and chat still use it; to use cross-check on this provider, replace the key in the web Settings.\n"
+	keyShapeNumberOnlyLine = "warning: up-to-date workers refuse cross-checks with this key: it is made only of number characters (digits, ., e, E, + or -). Runs, the judge, jobs and chat still use it; to use cross-check on this provider, replace the key in the web Settings.\n"
+)
+
+func decodeJSONObject(t *testing.T, label, s string) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(s), &m); err != nil {
+		t.Fatalf("%s: stdout is not a JSON object: %v\n%s", label, err, s)
+	}
+	return m
+}
+
+// withKeyShapeMember is plain plus exactly the key_shape_warning member.
+func withKeyShapeMember(plain map[string]any, value string) map[string]any {
+	out := make(map[string]any, len(plain)+1)
+	for k, v := range plain {
+		out[k] = v
+	}
+	out["key_shape_warning"] = value
+	return out
+}
+
+// The warning is one fixed stderr line for the two known values in every output mode, and nothing
+// at all for an absent or unknown value. Text and quiet stdout never change, and --json stdout
+// gains exactly the one member, for known values only.
+func TestProviderTestKeyShapeWarning(t *testing.T) {
+	probe := &apitypes.ProviderProbeDTO{AuthResult: "ok", ToolResult: "passed", ProbedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	run := func(t *testing.T, flags []string, warning string) (string, string) {
+		t.Helper()
+		fc := &uzicli.FakeClient{ProviderList: enabledList(providerFixture("corp")), ProviderProbe: probe, ProviderKeyShapeWarning: warning}
+		out, errOut, code := runCLI(t, fakeEnv(fc), append(append([]string{}, flags...), "provider", "test", "corp")...)
+		if code != uzicli.ExitOK {
+			t.Fatalf("exit = %d with warning %q, stderr %q", code, warning, errOut)
+		}
+		return out, errOut
+	}
+	cases := []struct {
+		name, value, wantStderr string
+		known                   bool
+	}{
+		{"absent", "", "", false},
+		{"structural_character", "structural_character", keyShapeStructuralLine, true},
+		{"number_only", "number_only", keyShapeNumberOnlyLine, true},
+		{"unknown", "unlisted_shape_zq81", "", false},
+		{"case variant", "Number_Only", "", false},
+		{"padded", " number_only", "", false},
+	}
+	for _, mode := range []struct {
+		name  string
+		flags []string
+	}{{"text", nil}, {"json", []string{"--json"}}, {"quiet", []string{"--quiet"}}} {
+		t.Run(mode.name, func(t *testing.T) {
+			baseOut, baseErr := run(t, mode.flags, "")
+			if baseErr != "" {
+				t.Errorf("baseline stderr = %q, want empty", baseErr)
+			}
+			if (baseOut == "") != (mode.name == "quiet") {
+				t.Fatalf("baseline stdout = %q: quiet must print nothing and the other modes must print the result", baseOut)
+			}
+			var basePlain map[string]any
+			if mode.name == "json" {
+				basePlain = decodeJSONObject(t, "baseline", baseOut)
+				if _, ok := basePlain["key_shape_warning"]; ok {
+					t.Fatalf("baseline carries a key_shape_warning member: %s", baseOut)
+				}
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					out, errOut := run(t, mode.flags, tc.value)
+					if errOut != tc.wantStderr {
+						t.Errorf("stderr = %q, want exactly %q", errOut, tc.wantStderr)
+					}
+					if mode.name == "json" {
+						want := basePlain
+						if tc.known {
+							want = withKeyShapeMember(basePlain, tc.value)
+						}
+						if got := decodeJSONObject(t, tc.name, out); !reflect.DeepEqual(got, want) {
+							t.Errorf("json stdout = %v, want the plain object %v", got, want)
+						}
+					} else if out != baseOut {
+						t.Errorf("stdout = %q, want the baseline %q", out, baseOut)
+					}
+					if !tc.known && tc.value != "" && (strings.Contains(out, tc.value) || strings.Contains(errOut, tc.value)) {
+						t.Errorf("echoed the unknown value %q: stdout %q stderr %q", tc.value, out, errOut)
+					}
+				})
+			}
+		})
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe for the concurrent writes of the log package.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+// slogRecorder is a slog.Handler enabled from Debug up that keeps every record as one line:
+// level, message, then each attribute with its group path.
+type slogRecorder struct {
+	sink   *syncBuffer
+	prefix string
+	attrs  []slog.Attr
+}
+
+func (h *slogRecorder) Enabled(_ context.Context, l slog.Level) bool { return l >= slog.LevelDebug }
+
+func (h *slogRecorder) Handle(_ context.Context, r slog.Record) error {
+	var b strings.Builder
+	b.WriteString(r.Level.String() + " " + r.Message)
+	for _, a := range h.attrs {
+		b.WriteString(" " + a.Key + "=" + a.Value.String())
+	}
+	r.Attrs(func(a slog.Attr) bool {
+		b.WriteString(" " + h.prefix + a.Key + "=" + a.Value.String())
+		return true
+	})
+	b.WriteString("\n")
+	_, err := h.sink.Write([]byte(b.String()))
+	return err
+}
+
+func (h *slogRecorder) WithAttrs(as []slog.Attr) slog.Handler {
+	c := *h
+	c.attrs = append([]slog.Attr(nil), h.attrs...)
+	for _, a := range as {
+		a.Key = h.prefix + a.Key
+		c.attrs = append(c.attrs, a)
+	}
+	return &c
+}
+
+func (h *slogRecorder) WithGroup(name string) slog.Handler {
+	c := *h
+	c.prefix = h.prefix + name + "."
+	return &c
+}
+
+// providerTestServer serves the two routes `provider test` calls and counts every request by
+// method and path. A request to any other route is recorded in other and answered 404.
+type providerTestServer struct {
+	mu       sync.Mutex
+	counts   map[string]int
+	other    []string
+	listBody string
+	testPath string
+	testBody string
+}
+
+func (s *providerTestServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	key := r.Method + " " + r.URL.EscapedPath()
+	s.mu.Lock()
+	s.counts[key]++
+	listBody, testPath, testBody := s.listBody, s.testPath, s.testBody
+	known := key == "GET /api/me/providers" || key == "POST "+testPath
+	if !known {
+		s.other = append(s.other, key)
+	}
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	switch key {
+	case "GET /api/me/providers":
+		_, _ = w.Write([]byte(listBody))
+	case "POST " + testPath:
+		_, _ = w.Write([]byte(testBody))
+	default:
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"not found"}`))
+	}
+}
+
+func (s *providerTestServer) setTestBody(body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.testBody = body
+}
+
+func (s *providerTestServer) snapshot() (map[string]int, []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	counts := make(map[string]int, len(s.counts))
+	for k, v := range s.counts {
+		counts[k] = v
+	}
+	return counts, append([]string(nil), s.other...)
+}
+
+// providerCLIRun is everything one `provider test` invocation emitted on its four channels.
+type providerCLIRun struct{ stdout, stderr, logged, slogged string }
+
+// `provider test` drives a real HTTP client against the two routes it calls. The key-shape warning
+// is a server-supplied string, so an unknown value (and an unknown member) must leave stdout,
+// stderr, the log package's sink and the slog default handler byte-identical to a response with no
+// warning, and a known value must add only its one fixed stderr line (and, with --json, its one
+// member). Every comparison is against a baseline invocation, after a control step proves each
+// sink catches its own writes.
+func TestProviderTestKeyShapeWarningHTTPLogSafety(t *testing.T) {
+	logBuf := &syncBuffer{}
+	slogBuf := &syncBuffer{}
+	prevSlog, prevW, prevFlags := slog.Default(), log.Writer(), log.Flags()
+	// slog.SetDefault with a non-default handler also redirects the log package, so the log sink
+	// is installed after it, and the cleanup restores in the reverse order.
+	slog.SetDefault(slog.New(&slogRecorder{sink: slogBuf}))
+	log.SetOutput(logBuf)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		slog.SetDefault(prevSlog)
+		log.SetOutput(prevW)
+		log.SetFlags(prevFlags)
+	})
+
+	log.Print("ctl-log-marker")
+	slog.Debug("ctl-slog-marker")
+	if got := logBuf.String(); !strings.Contains(got, "ctl-log-marker") || strings.Contains(got, "ctl-slog-marker") {
+		t.Fatalf("control: log sink = %q, want only the log marker", got)
+	}
+	if got := slogBuf.String(); !strings.Contains(got, "ctl-slog-marker") || strings.Contains(got, "ctl-log-marker") {
+		t.Fatalf("control: slog sink = %q, want only the slog marker", got)
+	}
+	logBuf.Reset()
+	slogBuf.Reset()
+
+	target := providerFixture("corp")
+	target.HasKey, target.KeyEnabled = true, true
+	list, err := json.Marshal(enabledList(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &providerTestServer{
+		counts:   map[string]int{},
+		listBody: string(list),
+		testPath: "/api/me/providers/" + providerTestID + "/test",
+	}
+	hs := httptest.NewServer(srv)
+	defer hs.Close()
+
+	wantRequests := map[string]int{"GET /api/me/providers": 1, "POST " + srv.testPath: 1}
+	invoke := func(t *testing.T, body string, flags ...string) providerCLIRun {
+		t.Helper()
+		srv.setTestBody(body)
+		logBuf.Reset()
+		slogBuf.Reset()
+		before, _ := srv.snapshot()
+		env := fakeEnv(uzicli.NewHTTPClient(uzicli.Settings{URL: hs.URL, Token: "test"}))
+		out, errOut, code := runCLI(t, env, append(append([]string{}, flags...), "provider", "test", providerTestID)...)
+		after, other := srv.snapshot()
+		got := providerCLIRun{out, errOut, logBuf.String(), slogBuf.String()}
+		if code != uzicli.ExitOK {
+			t.Fatalf("exit = %d, stderr %q, stdout %q", code, errOut, out)
+		}
+		delta := map[string]int{}
+		for k, v := range after {
+			if d := v - before[k]; d != 0 {
+				delta[k] = d
+			}
+		}
+		if !reflect.DeepEqual(delta, wantRequests) {
+			t.Fatalf("requests = %v, want exactly %v", delta, wantRequests)
+		}
+		if len(other) != 0 {
+			t.Fatalf("requests to other routes: %v", other)
+		}
+		return got
+	}
+
+	probe := map[string]any{"auth_result": "ok", "tool_result": "passed", "probed_at": "2026-01-01T00:00:00Z"}
+	marshal := func(v map[string]any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	entropy := make([]byte, 8)
+	if _, err := rand.Read(entropy); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := "zq" + hex.EncodeToString(entropy)
+
+	for _, mode := range []struct {
+		name  string
+		flags []string
+	}{{"text", nil}, {"json", []string{"--json"}}} {
+		t.Run(mode.name, func(t *testing.T) {
+			base := invoke(t, marshal(map[string]any{"probe": probe}), mode.flags...)
+			if base.stdout == "" {
+				t.Fatalf("baseline printed nothing on stdout")
+			}
+			var basePlain map[string]any
+			if mode.name == "json" {
+				basePlain = decodeJSONObject(t, "baseline", base.stdout)
+			}
+			// sameChannels compares every channel in got that must not move against base.
+			sameChannels := func(t *testing.T, got providerCLIRun, includeStdout, includeStderr bool) {
+				t.Helper()
+				if includeStdout && got.stdout != base.stdout {
+					t.Errorf("stdout = %q, want the baseline %q", got.stdout, base.stdout)
+				}
+				if includeStderr && got.stderr != base.stderr {
+					t.Errorf("stderr = %q, want the baseline %q", got.stderr, base.stderr)
+				}
+				if got.logged != base.logged {
+					t.Errorf("log package sink = %q, want the baseline %q", got.logged, base.logged)
+				}
+				if got.slogged != base.slogged {
+					t.Errorf("slog handler records = %q, want the baseline %q", got.slogged, base.slogged)
+				}
+			}
+
+			t.Run("unknown value and member", func(t *testing.T) {
+				body := marshal(map[string]any{"probe": probe, "key_shape_warning": sentinel, "extra_member": sentinel})
+				got := invoke(t, body, mode.flags...)
+				sameChannels(t, got, true, true)
+				for label, ch := range map[string]string{"stdout": got.stdout, "stderr": got.stderr, "log package sink": got.logged, "slog handler records": got.slogged} {
+					if strings.Contains(ch, sentinel) {
+						t.Errorf("%s carries the server's sentinel: %q", label, ch)
+					}
+				}
+			})
+
+			for _, tc := range []struct{ value, line string }{
+				{"structural_character", keyShapeStructuralLine},
+				{"number_only", keyShapeNumberOnlyLine},
+			} {
+				t.Run(tc.value, func(t *testing.T) {
+					got := invoke(t, marshal(map[string]any{"probe": probe, "key_shape_warning": tc.value}), mode.flags...)
+					sameChannels(t, got, mode.name != "json", false)
+					if want := base.stderr + tc.line; got.stderr != want {
+						t.Errorf("stderr = %q, want the baseline plus the fixed line, %q", got.stderr, want)
+					}
+					if mode.name == "json" {
+						if gotObj, want := decodeJSONObject(t, tc.value, got.stdout), withKeyShapeMember(basePlain, tc.value); !reflect.DeepEqual(gotObj, want) {
+							t.Errorf("json stdout = %v, want the plain object plus the one member, %v", gotObj, want)
+						}
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestProviderRetire(t *testing.T) {
