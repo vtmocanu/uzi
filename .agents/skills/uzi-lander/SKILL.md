@@ -147,7 +147,7 @@ the `session-peers` skill (`buddy: @NAME`), or else a **local buddy**, a subagen
 | CodeRabbit skipped over its file limit | Greptile (step 3) |
 | Bot skipped or absent otherwise | the buddy |
 | Skill or script maintenance (`[skip-cr]`) | the buddy; the lander and the buddy land it, no user review |
-| Rebase, merge of `main`, or renumber only | the buddy's `APPROVE` of the range-diff (for a merge, the conflict resolution) on the new head, plus green CI (`watch-pr.sh --reviewer none`, which still checks current-head CI and live findings); a prior review of the old head carries over only when the range-diff changes no reviewed semantics. This is the one exception to the exact-SHA review rules below. A merge of `main` whose only overlap is `specs/human.md` may skip the CI rerun: see `references/batch.md` (CI slots) |
+| Rebase, merge of `main`, or renumber only | the buddy's `APPROVE` of the range-diff (for a merge, the conflict resolution) on the new head, plus green CI (`watch-pr.sh --reviewer none`, which still checks current-head CI and live findings); a prior review of the old head carries over only when the range-diff changes no reviewed semantics. This is the one exception to the exact-SHA review rules below |
 | Bot approved this head, no local fix since | none extra, except large or trust-boundary PRs: the buddy too, as a skim (a brief naming the diff range and the risky seams; a verdict pinned to the SHA). The bot does the full read |
 | Renovate, assessed CI-sufficient | none extra; a Renovate PR assessed as needing review follows the rows above |
 
