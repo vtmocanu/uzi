@@ -64,8 +64,8 @@ func TestTranslateConfirmProposalErr(t *testing.T) {
 	}
 }
 
-// Issue #4479: a steer card the finalizing run refuses tells the user so, instead of the generic
-// "try again" copy (retrying cannot succeed while the finalize admission is live).
+// Issue #4953: a steer card on an eval-controlled run points the user to the eval, which owns
+// the run's lifecycle, instead of the generic "try again" copy.
 func TestSteerRunCardMessageEvalControlledRun(t *testing.T) {
 	got := steerRunCardMessage(fmt.Errorf("submit: %w", workersvc.ErrEvalInputNotAllowed))
 	if got != "This run is controlled by its eval. To stop it, cancel the eval in uzi." {
@@ -73,6 +73,8 @@ func TestSteerRunCardMessageEvalControlledRun(t *testing.T) {
 	}
 }
 
+// Issue #4479: a steer card the finalizing run refuses tells the user so, instead of the generic
+// "try again" copy (retrying cannot succeed while the finalize admission is live).
 func TestSteerRunCardMessageFollowUpFinalizing(t *testing.T) {
 	got := steerRunCardMessage(fmt.Errorf("submit: %w", workersvc.ErrFollowUpFinalizing))
 	if got != "That run is finishing; your follow-up was not delivered." {
