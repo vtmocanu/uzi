@@ -30,6 +30,7 @@ import {
   type ProvidersList,
 } from "../lib/api";
 import { ApiError, errorMessage } from "../lib/apiError";
+import { keyShapeWarningText } from "../lib/providerKeyShape";
 import { sanitizeLabel } from "../lib/sanitizeLabel";
 import {
   AUTH_LABELS,
@@ -239,8 +240,20 @@ function ProviderRow({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmKeyDelete, setConfirmKeyDelete] = useState(false);
   const [testing, setTesting] = useState(false);
+  // The cross-check key-shape advisory (PRD #4322 D38) from this row's last key save or Test. Only
+  // those two responses carry it, so it lives here rather than on the provider read: the row is
+  // keyed by id, so it survives the list reload after a save, and any later row action clears it.
+  const [keyWarning, setKeyWarning] = useState<string | null>(null);
   const disclosureId = `${uid}-disclosure`;
   const disclosureRef = useRef<HTMLElement>(null);
+
+  // Every action on this row goes through rowRun, so a stale advisory never outlives the next one.
+  // saveKey and test set it again from their own response, after this clear.
+  const rowRun: RunFn = (...args) => {
+    setKeyWarning(null);
+    return run(...args);
+  };
+  const warnFrom = (value: unknown) => setKeyWarning(keyShapeWarningText(value, { name: sanitizeLabel(p.name), scope: "user" }));
 
   // Opening the select panel moves focus onto its disclosure, so the next Tab reaches Confirm
   // directly instead of walking past Rotate, Disable, Delete and Test first.
@@ -279,7 +292,7 @@ function ProviderRow({
       setPanel(null);
       return;
     }
-    if (await run(() => api.patchProvider(p.id, body), "Provider updated.", "Failed to update the provider")) {
+    if (await rowRun(() => api.patchProvider(p.id, body), "Provider updated.", "Failed to update the provider")) {
       setPanel(null);
     }
   };
@@ -288,7 +301,7 @@ function ProviderRow({
     e.preventDefault();
     if (baseUrl === "") return setFormError("Pick a base URL.");
     setFormError("");
-    if (await run(() => api.patchProviderEndpoint(p.id, { base_url: baseUrl, auth_style: auth }), "Endpoint updated.", "Failed to update the endpoint")) {
+    if (await rowRun(() => api.patchProviderEndpoint(p.id, { base_url: baseUrl, auth_style: auth }), "Endpoint updated.", "Failed to update the endpoint")) {
       setPanel(null);
     }
   };
@@ -301,7 +314,8 @@ function ProviderRow({
     }
     setFormError("");
     setKey("");
-    if (await run(() => api.putProviderKey(p.id, value), "Key saved. It will not be shown again.", "Failed to save the key")) {
+    const save = async () => warnFrom((await api.putProviderKey(p.id, value)).key_shape_warning);
+    if (await rowRun(save, "Key saved. It will not be shown again.", "Failed to save the key")) {
       setPanel(null);
     }
   };
@@ -309,8 +323,13 @@ function ProviderRow({
   const test = async () => {
     setTesting(true);
     try {
-      await run(
-        async () => onProbe(p.id, (await api.testProvider(p.id)).probe),
+      await rowRun(
+        async () => {
+          const res = await api.testProvider(p.id);
+          warnFrom(res.key_shape_warning);
+          // A null probe is no new result: the stored one stays on screen.
+          if (res.probe) onProbe(p.id, res.probe);
+        },
         "Test finished.",
         "Test failed",
         false,
@@ -336,7 +355,7 @@ function ProviderRow({
   const shared = isShared(p);
   const operator = isOperator(p);
   const selectAsSource = () =>
-    run(
+    rowRun(
       async () => onSource(await setSource(p.engine, p.id)),
       `This provider is now your ${engineLabel(p.engine)} source.`,
       "Failed to use the provider",
@@ -392,6 +411,13 @@ function ProviderRow({
         )}
       </dl>
 
+      {/* Outside the key form, which a save closes: the advisory belongs to the key now on file. */}
+      {keyWarning && (
+        <div data-testid={`key-shape-warning-${p.id}`}>
+          <Alert tone="warning" message={keyWarning} />
+        </div>
+      )}
+
       <div className="flex flex-wrap gap-2">
         {isSource ? (
           <Button
@@ -399,7 +425,7 @@ function ProviderRow({
             aria-label={`Stop using ${engineLabel(p.engine)} source`}
             disabled={rowBusy}
             onClick={() =>
-              void run(
+              void rowRun(
                 async () => onSource(await setSource(p.engine, null)),
                 `${engineLabel(p.engine)} runs use the native source again.`,
                 "Failed to stop using the provider",
@@ -446,7 +472,7 @@ function ProviderRow({
                   variant="secondary"
                   disabled={rowBusy}
                   onClick={() =>
-                    void run(
+                    void rowRun(
                       () => api.setProviderKeyEnabled(p.id, !p.key_enabled),
                       p.key_enabled ? "Key disabled." : "Key enabled.",
                       "Failed to change the key",
@@ -477,7 +503,7 @@ function ProviderRow({
             size="sm"
             variant="secondary"
             disabled={rowBusy}
-            onClick={() => void run(() => api.retireProvider(p.id), "Provider retired.", "Failed to retire the provider")}
+            onClick={() => void rowRun(() => api.retireProvider(p.id), "Provider retired.", "Failed to retire the provider")}
           >
             Retire
           </Button>
@@ -526,7 +552,7 @@ function ProviderRow({
               variant="dangerSolid"
               disabled={rowBusy}
               onClick={async () => {
-                await run(() => api.deleteProvider(p.id), "Provider deleted.", "Failed to delete the provider");
+                await rowRun(() => api.deleteProvider(p.id), "Provider deleted.", "Failed to delete the provider");
                 setConfirmDelete(false);
               }}
             >
@@ -548,7 +574,7 @@ function ProviderRow({
               variant="dangerSolid"
               disabled={rowBusy}
               onClick={async () => {
-                await run(() => api.deleteProviderKey(p.id), "Key deleted.", "Failed to delete the key");
+                await rowRun(() => api.deleteProviderKey(p.id), "Key deleted.", "Failed to delete the key");
                 setConfirmKeyDelete(false);
               }}
             >

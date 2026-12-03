@@ -897,6 +897,154 @@ describe("AdminSharedProviders — organization key card", () => {
   });
 });
 
+// PRD #4322 D38: an organization key save or Test can answer key_shape_warning when up-to-date
+// workers would refuse cross-checks with that key. The panel shows fixed copy for the two known
+// values, nothing for any other value, and drops the advisory on its next action.
+describe("AdminSharedProviders — cross-check key-shape advisory (PRD #4322 D38)", () => {
+  const TEXT = {
+    structural_character:
+      "Up-to-date workers refuse cross-checks on org-gateway with this organization key: it contains a quote, backslash, comma, colon, bracket or brace. Runs, the judge, jobs and chat still use it. To use it for cross-check, replace the organization key on this page.",
+    number_only:
+      "Up-to-date workers refuse cross-checks on org-gateway with this organization key: it is made only of number characters (digits, ., e, E, + or -). Runs, the judge, jobs and chat still use it. To use it for cross-check, replace the organization key on this page.",
+  } as const;
+  const VALUES = ["structural_character", "number_only"] as const;
+  const OK_PROBE = { auth_result: "ok" as const, tool_result: "passed" as const, probed_at: "2026-11-21T00:00:00Z" };
+  const warning = () => screen.queryByTestId("key-shape-warning-o1");
+  // The key controls are disabled while an action (and the page reload after it) runs.
+  const idle = () =>
+    waitFor(() =>
+      expect((screen.getByRole("button", { name: /^(Disable|Enable) organization key for org-gateway$/ }) as HTMLButtonElement).disabled).toBe(false),
+    );
+
+  async function saveKey() {
+    const calls = mockApi.adminPutOperatorKey.mock.calls.length;
+    fireEvent.change(screen.getByLabelText("Organization key"), { target: { value: "next-key" } });
+    fireEvent.click(screen.getByRole("button", { name: "Replace organization key for org-gateway" }));
+    await waitFor(() => expect(mockApi.adminPutOperatorKey).toHaveBeenCalledTimes(calls + 1));
+    await screen.findByText("Organization key for org-gateway saved.");
+    await idle();
+  }
+  async function runTest() {
+    const calls = mockApi.adminTestOperatorKey.mock.calls.length;
+    const loads = mockApi.adminListSharedProviders.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Test organization key for org-gateway" }));
+    await waitFor(() => expect(mockApi.adminTestOperatorKey).toHaveBeenCalledTimes(calls + 1));
+    await waitFor(() => expect(mockApi.adminListSharedProviders.mock.calls.length).toBeGreaterThan(loads));
+    await idle();
+  }
+
+  it.each(VALUES)("shows the fixed %s copy in the panel after a key save", async (value) => {
+    mockApi.adminPutOperatorKey.mockResolvedValue({ provider: operator(), key_shape_warning: value });
+    await renderPage([operator()]);
+    expect(warning()).toBeNull();
+    await saveKey();
+    const shown = within(screen.getByTestId("operator-key-o1")).getByTestId("key-shape-warning-o1");
+    expect(shown.textContent).toBe(TEXT[value]);
+    expect(within(shown).getByRole("status").textContent).toBe(TEXT[value]);
+  });
+
+  it.each(VALUES)("shows the fixed %s copy in the panel after a Test", async (value) => {
+    mockApi.adminTestOperatorKey.mockResolvedValue({ probe: OK_PROBE, key_shape_warning: value });
+    await renderPage([operator()]);
+    await runTest();
+    expect(within(screen.getByTestId("operator-key-o1")).getByTestId("key-shape-warning-o1").textContent).toBe(TEXT[value]);
+  });
+
+  it("shows nothing when the save and Test answers carry no advisory", async () => {
+    mockApi.adminPutOperatorKey.mockResolvedValue({ provider: operator() });
+    mockApi.adminTestOperatorKey.mockResolvedValue({ probe: OK_PROBE });
+    await renderPage([operator()]);
+    await saveKey();
+    expect(warning()).toBeNull();
+    await runTest();
+    expect(warning()).toBeNull();
+    expect(document.body.textContent).not.toMatch(/refuse cross-checks/);
+  });
+
+  it("renders nothing for an unknown value, and the raw value reaches neither the page, the URL nor storage", async () => {
+    const unknown = "x-unknown" as never;
+    mockApi.adminPutOperatorKey.mockResolvedValue({ provider: operator(), key_shape_warning: unknown });
+    mockApi.adminTestOperatorKey.mockResolvedValue({ probe: OK_PROBE, key_shape_warning: unknown });
+    await renderPage([operator()]);
+    await saveKey();
+    expect(warning()).toBeNull();
+    await runTest();
+    expect(warning()).toBeNull();
+    expect(document.body.textContent).not.toMatch(/refuse cross-checks/);
+    expect(document.body.innerHTML).not.toContain("x-unknown");
+    expect(window.location.href).not.toContain("x-unknown");
+    for (const store of [window.localStorage, window.sessionStorage]) {
+      for (let i = 0; i < store.length; i++) expect(store.getItem(store.key(i)!) ?? "").not.toContain("x-unknown");
+    }
+  });
+
+  it("keeps the advisory through the page reload that follows the save", async () => {
+    mockApi.adminPutOperatorKey.mockResolvedValue({ provider: operator(), key_shape_warning: "number_only" });
+    await renderPage([operator()]);
+    const panel = screen.getByTestId("operator-key-o1");
+    // The reload after the save reads a newer revision: its text proves the reload landed.
+    mockApi.adminListSharedProviders.mockResolvedValue({ providers: [operator({ current_revision: 3 })] });
+    await saveKey();
+    await screen.findByText(/revision 3/);
+    expect(mockApi.adminListSharedProviders).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId("operator-key-o1")).toBe(panel);
+    expect(warning()?.textContent).toBe(TEXT.number_only);
+  });
+
+  it("shows a null-probe Test's advisory but no new result, even when the refresh fails", async () => {
+    const stored = { auth_result: "rejected" as const, tool_result: "not_run" as const, probed_at: "2026-11-21T00:00:00Z" };
+    mockApi.adminTestOperatorKey.mockResolvedValue({ probe: null, key_shape_warning: "structural_character" });
+    await renderPage([operator({ operator_key: { present: true, enabled: true, probe: stored } })]);
+    // A failed refresh leaves only this Test's own answer to change what shows.
+    mockApi.adminListSharedProviders.mockRejectedValue(new Error("network down"));
+    fireEvent.click(screen.getByRole("button", { name: "Test organization key for org-gateway" }));
+    await screen.findByText("Failed to load the shared providers");
+    await idle();
+    expect(screen.getByTestId("probe-results-o1").textContent).toMatch(/Authentication rejected/);
+    expect(warning()?.textContent).toBe(TEXT.structural_character);
+  });
+
+  const LATER_ACTIONS: { name: string; act: () => Promise<void> }[] = [
+    {
+      name: "a key delete",
+      act: async () => {
+        mockApi.adminDeleteOperatorKey.mockResolvedValue({ provider: operator({ operator_key: { present: false, enabled: false } }) });
+        fireEvent.click(screen.getByRole("button", { name: "Delete organization key for org-gateway" }));
+        const group = screen.getByRole("group", { name: "Confirm deleting the organization key of org-gateway" });
+        fireEvent.click(within(group).getByRole("button", { name: "Delete key" }));
+        await waitFor(() => expect(mockApi.adminDeleteOperatorKey).toHaveBeenCalledWith("o1"));
+        await screen.findByText("Organization key for org-gateway deleted.");
+      },
+    },
+    {
+      name: "a key disable",
+      act: async () => {
+        mockApi.adminSetOperatorKeyEnabled.mockResolvedValue({ provider: operator({ operator_key: { present: true, enabled: false } }) });
+        fireEvent.click(screen.getByRole("button", { name: "Disable organization key for org-gateway" }));
+        await waitFor(() => expect(mockApi.adminSetOperatorKeyEnabled).toHaveBeenCalledWith("o1", false));
+        await screen.findByText("Organization key for org-gateway disabled.");
+      },
+    },
+    {
+      name: "a save without an advisory",
+      act: async () => {
+        mockApi.adminPutOperatorKey.mockResolvedValue({ provider: operator() });
+        await saveKey();
+      },
+    },
+  ];
+
+  it.each(LATER_ACTIONS)("clears the advisory after $name", async ({ act: later }) => {
+    mockApi.adminPutOperatorKey.mockResolvedValue({ provider: operator(), key_shape_warning: "structural_character" });
+    await renderPage([operator()]);
+    await saveKey();
+    expect(warning()?.textContent).toBe(TEXT.structural_character);
+    await later();
+    await act(async () => {});
+    expect(warning()).toBeNull();
+  });
+});
+
 describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
   const recipients = () => within(screen.getByTestId("recipients-o1"));
 
