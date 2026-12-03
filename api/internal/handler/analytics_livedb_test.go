@@ -45,7 +45,7 @@ type anFixture struct {
 func newAnFixture(t *testing.T, year int) *anFixture {
 	t.Helper()
 	h, router, pool := cliLiveDB(t)
-	h.analyticsDeps = newAnalyticsDeps(pool)
+	h.analyticsDeps = newAnalyticsDeps(pool, 0)
 	f := &anFixture{t: t, h: h, router: router, pool: pool, now: time.Date(year, 6, 15, 12, 0, 0, 0, time.UTC)}
 	h.now = func() time.Time { return f.now }
 	// Deletions are limited to rows of fixture-created users (cliSeedUser's cli-<id>@e2e

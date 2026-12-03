@@ -420,3 +420,36 @@ func lastCoveredDate(e time.Time, loc *time.Location, ds *dayStarter) (Date, err
 	}
 	return Date{}, errNoDayStart
 }
+
+// LocalDayStarts returns the start instant of every local day of the bounds' window, in
+// ascending order: the start of each local date from DateOf(b.From, loc) through b.Today. A
+// wholly skipped date (its start equals the next date's start) is omitted, by the same test
+// ComputeBounds uses to omit an empty day bucket; today is never omitted. For a day window it
+// equals b.BucketStarts; for a weekly all-window it is the finer day grid inside the same range,
+// so a SQL width_bucket over it counts the distinct local days an event set touches without any
+// calendar arithmetic in SQL. The result is never nil: an empty all-window scope (no buckets)
+// yields an empty slice.
+func LocalDayStarts(b Bounds, loc *time.Location) ([]time.Time, error) {
+	out := []time.Time{}
+	if len(b.Buckets) == 0 {
+		return out, nil
+	}
+	ds := &dayStarter{loc: loc, memo: map[Date]time.Time{}}
+	for d := DateOf(b.From, loc); !b.Today.Before(d); d = d.AddDays(1) {
+		start, err := ds.at(d)
+		if err != nil {
+			return nil, err
+		}
+		if d != b.Today {
+			next, err := ds.at(d.AddDays(1))
+			if err != nil {
+				return nil, err
+			}
+			if !start.Before(next) {
+				continue // wholly skipped date
+			}
+		}
+		out = append(out, start)
+	}
+	return out, nil
+}

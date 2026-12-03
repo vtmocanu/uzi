@@ -8,8 +8,9 @@ audience: user
 
 A read-only API for spend, reliability, capacity and flow over time: filter
 options, a Spend document with daily (or weekly) buckets, ranked splits, two
-cost ratios, a cache-read ratio, the ten most expensive runs and a per-group
-breakdown, a Reliability document with run outcomes, failure causes, a rolling
+cost ratios, a cache-read ratio, the ten most expensive runs, a per-group
+breakdown and [PR merge and close counts](#pr-outcomes-spend-and-quality) per
+bucket, a Reliability document with run outcomes, failure causes, a rolling
 failure rate and a ranked breakdown, a [Capacity](#capacity) document with
 approximate concurrent-run occupancy, a usage-wait share, sampled worker slots
 and current provider gauges, and a [Flow](#flow) document with live waits, activity, timing and
@@ -266,6 +267,126 @@ Other measures:
 - Breakdown `finished` is completed + cancelled + plan_rejected + base_diverged
   + failed, the same classes as the usage outcomes; `failed` excludes the
   other four.
+
+## PR outcomes (Spend and Quality)
+
+Spend and [Quality](quality-analytics.md#pr-outcomes) responses carry an
+optional `pr_outcomes` object: how many PRs merged and how many were closed in
+each bucket, read from the recorded
+[pull request merge and close history](pr-history.md). The merge-witness
+figures above (`merged_prs`, `cost_per_merged_pr`, `pr_units` and Flow's
+`delivery_funnel`) are unchanged: they answer "is it merged" from the last
+state uzi saw, while `pr_outcomes` answers "when". The two can disagree, for
+example on a PR that merged before tracking began. Flow has no `pr_outcomes`;
+it reads the same history for its [run end to merge](#run-end-to-merge).
+
+- **Population.** A PR is the pair (repo, MR number), the identity of the
+  history. It is in scope when a delivery-kind run of the response's scope that
+  passes the `repo`, `harness` and `kind` filters references it, keyed on the
+  run's own `mr_iid` (a `ci_fix` run with only its target PR recorded does not
+  count, as for the merge witness). On the owner route and admin
+  `user=<uuid>` the scoped user must also own the repo's forge connection, so a
+  PR on another owner's connection shows no timing even if the user's run
+  references it; admin all-users takes any run. Owners see only observations
+  recorded on connections they own; the reader scopes by the connection's
+  current owner. PRs are deduplicated before any event is read, and the window
+  filters events, not runs.
+- **Event time** is the forge's own time when the history has one, otherwise
+  the time uzi observed the event. Buckets follow the route's `tz` and width and
+  align with the envelope's `buckets` by `index`.
+- **`merged`** counts PRs whose **first** merge falls in the bucket. A PR is
+  counted once, ever: a reopened and re-merged PR is one delivery.
+- **`closed`** counts PRs with at least one close in the bucket, at most once
+  per PR per bucket, so with daily buckets a PR closed on Monday and again on
+  Wednesday counts once on each day, and a PR closed twice on one day counts once. A counted close
+  takes the time source of the earliest close in that bucket.
+- **Observation-only bootstraps** are not counted. A PR first seen already
+  merged or closed with no forge time has only the time watching started, so it
+  is counted in `bootstrap_without_time` (`merged`, `closed`) instead. A
+  bootstrap that carries a forge time is a real event and counts.
+
+| Field | Meaning |
+|---|---|
+| `history_start` | The first observation: the earliest stored head creation time over the PRs in scope (the start of the transaction that first observed the PR). Null when no in-scope PR has a head. |
+| `closed_start` | The later of `history_start` and the retention horizon: the reported coverage boundary for closes, not a guarantee that every close since then is stored (see `retention_policy_history_unknown` below). Equal to `history_start` when retention is off; null when `history_start` is null. |
+| `buckets[]` | One entry per envelope bucket: `index`, `merged` and `closed`. |
+| `merged`, `closed` | `{value, reason, coverage}`. `value` is null exactly when `reason` is set. |
+| `merged_time_sources`, `closed_time_sources` | `{provider, observation_fallback}`: the counted total split by where the event time came from. |
+| `bootstrap_without_time` | `{merged, closed}`: excluded observation-only bootstraps. |
+| `limitations[]` | A closed set of coverage-limit codes, see [Limitations](#pr-outcomes-limitations). |
+
+**Two fields called `history_start`.** The envelope's `history_start` is the
+Monday of the week of the earliest run in scope, and only positions the
+calendar. `pr_outcomes.history_start` is the moment the PR history first saw a
+PR in scope. They are unrelated and usually differ.
+
+### Coverage
+
+Each bucket carries a `coverage` for `merged` and one for `closed`. A count is
+never shown as zero when nothing was recorded.
+
+| `coverage` | When | `value` |
+|---|---|---|
+| `complete` | Every event of the bucket falls inside the known recording boundaries. | a number |
+| `partial` | The bucket contains `history_start` or, for closes, the retention horizon. It can undercount. | a number |
+| `pre_tracking` | The bucket is wholly before `history_start`. The value counts only backdated forge-timed events (PRs first seen already merged or closed, with a forge time inside the bucket), so it can undercount. | a number |
+| `retention_trimmed` | Closes only: the bucket is wholly before the retention horizon, whose closes may have been deleted. | null, reason `retention_trimmed` |
+| `not_recorded` | No PR in scope has a history head (`history_start` is null). | null, reason `not_recorded` |
+
+- A bucket that starts exactly at `history_start` or at the horizon counts as
+  containing it, so it is `partial`.
+- For closes, precedence when several apply is `retention_trimmed`, then
+  `pre_tracking`, then `partial`, then `complete`. A bucket wholly before both
+  `history_start` and the horizon is `retention_trimmed`.
+- Merges are never `retention_trimmed`: first merges are never deleted by
+  retention.
+- **Retention horizon.** When `UZI_HISTORY_RETENTION` is on, the horizon is now
+  minus that age, taken from the request time (for a stored all-time document,
+  its `generated_at`). With retention off there is no horizon.
+
+### PR outcomes limitations
+
+Every response with `pr_outcomes` carries these seven codes in this order. The
+first six map to items under "Coverage limits" in
+[pr-history.md](pr-history.md#coverage-limits), and
+`retention_policy_history_unknown` maps to its
+[Retention](pr-history.md#retention) section. A code says the figure can
+undercount for that reason; it does not say it did.
+
+| Code | Coverage limit (pr-history.md) |
+|---|---|
+| `reverted_transitions_unseen` | Same-state early return |
+| `pre_tracking_terminal_states` | Terminal states stored before tracking |
+| `connection_owner_observations_only` | Non-owner observations |
+| `unwatched_prs_not_recorded` | Issue-lane watch rules and Board-free self-eviction |
+| `close_edge_gap` | Close-edge gap |
+| `skewed_observations_dropped` | Older, tied and clock-skewed observations |
+| `retention_policy_history_unknown` | Retention (a separate section; see also below) |
+
+An eighth code, `observation_time_fallback`, is added when any counted merge or
+close took its time from the observation instead of the forge (the matching
+`*_time_sources.observation_fallback` is above zero). The other limits in
+pr-history.md (rolling deploy, down migration, cross-check child delete
+deadlock) are not surfaced.
+
+**`retention_policy_history_unknown`.** An earlier retention policy, possibly
+shorter or since switched off, may already have deleted close events inside
+today's horizon, and the database cannot tell. The code is on every response,
+whether or not retention is configured now, so `complete` means complete within
+the known boundaries.
+
+The reported horizon is computed from the API clock. A sweep can remove closes with event times at or after that horizon if its database cutoff is later and its deletions are visible to the reader's snapshot. complete describes coverage against the reported boundaries.
+
+### Stored documents
+
+The admin all-users all-time documents (see
+[All-time view for all users](#all-time-view-for-all-users-snapshot)) carry
+`pr_outcomes` like the live responses, with the horizon taken from the
+document's `generated_at`. A stored document built before the upgrade that added
+the field has no `pr_outcomes` member until the next build publishes: absent
+means "not yet computed", never zero. The same holds for Flow's
+[`run_end_to_merge`](#run-end-to-merge). The Spend variants of one build share one
+reader result, so the history is read once per build call.
 
 ## Reliability
 
@@ -736,8 +857,9 @@ previous-period figures and no cost figures (the shared envelope still carries
   effective `kinds` list.
 - one object per block below.
 
-Every block names its `time_basis` (`now`, `created_at` or `finished_at`) and a
-`population` label. **Blocks are independent populations: do not add them to
+Every block except `run_end_to_merge` names its `time_basis` (`now`,
+`created_at` or `finished_at`) and a `population` label; `run_end_to_merge`
+carries neither (see [Run end to merge](#run-end-to-merge)). **Blocks are independent populations: do not add them to
 each other or compare their counts as if they covered the same runs.** Bucket
 series (`index` is the zero-based position in the response's `buckets`) always
 contain every bucket, empty ones included. Durations are seconds. Lists are
@@ -934,13 +1056,58 @@ Plan response, the funnel and the approval classification share these rules:
   different populations and precedence, and must not be summed or compared as
   one total.
 
+### Run end to merge
+
+Flow carries an optional `run_end_to_merge` object: how long after the latest
+delivery run (same scope and filters) that ended at or before a PR's first merge
+that merge happened. It is not one of the creation-cohort
+blocks above, has no `time_basis`, and is not added to them. It reads the
+recorded [merge and close history](pr-history.md) with the same scope, filters
+and coverage limits as [PR outcomes](#pr-outcomes-spend-and-quality) (see
+[Coverage](#coverage) and [PR outcomes limitations](#pr-outcomes-limitations)),
+which this section does not repeat.
+
+- **Population.** The first merges that `pr_outcomes.merged` counts in the
+  window: first merges of the PRs in scope, dated by the forge's time when
+  known and otherwise by the time uzi observed it. Observation-only bootstraps
+  are excluded, as there.
+- **Run end.** For each merge, the latest `finished_at` among the scope's
+  delivery-kind runs on that PR (same repo, harness and kind filters) that
+  finished at or before the merge time. On the owner route and admin
+  `user=<uuid>` only the scoped user's own runs count, on PRs whose repo
+  connection that user owns; admin all-users counts any run. The gap is the
+  merge time minus that run end, in seconds.
+- **Fields.** `p50_seconds` and `p90_seconds` are continuous percentiles
+  (`percentile_cont`, linear interpolation) of the gaps, each `{value,
+  reason}`. `measured` counts merges that have a run end. `no_run_end` counts
+  merges with none: no eligible run finished at or before the merge. It is a
+  count of unmeasured merges, not a zero-second gap. `time_sources` is
+  `{provider, observation_fallback}`, splitting the measured merges by where
+  the merge's time came from.
+- **No data.** When `measured` is 0, both percentiles are null with reason
+  `no_merge_history`; `no_run_end` still counts the merges that were found.
+  With a `kind` selector that excludes the delivery kinds (for example
+  `kind=judge`) no run can be paired, so `run_end_to_merge` reports `measured`
+  0, `no_run_end` 0 and reason `no_merge_history`, unlike the other Flow blocks'
+  `not_applicable`.
+- **Example.** Merges with gaps of 100, 200 and 1000 seconds give `p50_seconds`
+  200, `p90_seconds` 840 and `measured` 3. A fourth merge with no eligible run
+  adds 1 to `no_run_end` and leaves the percentiles unchanged.
+- **Stored documents.** The field is absent, not zero, from an admin all-users
+  all-time document built before the upgrade, until the next build publishes
+  (see [Stored documents](#stored-documents)). Quality's
+  [`rework.run_end_to_merge_seconds`](quality-analytics.md#rework) is this
+  object's p50 over the same population and filters.
+
 ### Null reasons
 
 Flow's percentile and applicability reasons are a closed set:
 `no_observations` (the population has no valid observation),
 `insufficient_observations` (a creation bucket has fewer than 5, so its
-percentiles are suppressed and its `n` is kept) and `not_applicable` (the kind
-selector excludes the population). A null percentile always carries a reason.
+percentiles are suppressed and its `n` is kept), `not_applicable` (the kind
+selector excludes the population) and `no_merge_history` (used only by
+[`run_end_to_merge`](#run-end-to-merge): no merge is measured). A null
+percentile always carries a reason.
 
 ### Masking
 
@@ -1087,7 +1254,10 @@ covers Spend, Reliability, Capacity, Quality and Flow, and is controlled by
   claimed.
 - **After an upgrade.** If an upgrade changes a stored document, the previous
   generation keeps being served until a build publishes successfully. It can
-  stay visible longer than one interval when builds fail or back off.
+  stay visible longer than one interval when builds fail or back off. A Spend
+  or Quality document built before `pr_outcomes` existed has no such member
+  until then: absent means not yet computed, never zero (see
+  [Stored documents](#stored-documents)).
 - **During a rolling upgrade.** Old replicas never read the publish revision,
   and what they do depends on the version.
   - A released version (rc.31 or earlier) answers 400 for the four new

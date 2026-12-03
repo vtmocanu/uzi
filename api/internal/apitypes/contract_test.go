@@ -284,12 +284,15 @@ func contractCases() []contractCase {
 		// Issue #4730: the Quality response. Every array (envelope buckets/rolling, the
 		// per-measure buckets, kinds, limitations) is non-omitempty (the zero.json carries
 		// nulls the handler normalizes to []); history_start, the section reasons, the
-		// coverage and not_tracked numbers and the effective repo/harness are present-as-null.
+		// coverage and nullable numbers (merge_day_activity from the recorded PR history,
+		// run_end_to_merge_seconds from its run ends) and the effective repo/harness are
+		// present-as-null. pr_outcomes (issue #4892) is omitempty: the zero.json carries none.
 		newContractCase[AnalyticsQualityDTO]("analytics_quality"),
 		// Issue #4729: the scoped run Flow response. Every slice (envelope, waiting states,
 		// bucket cells, histogram, limitations, filters.kinds) is non-omitempty (the zero.json
 		// carries nulls the handler normalizes to []); the nullable percentiles, filters.repo,
 		// filters.harness and the not_applicable reasons are present-as-null by design.
+		// run_end_to_merge (issue #4892) is omitempty: the zero.json carries none.
 		newContractCase[AnalyticsFlowDTO]("analytics_flow"),
 	}
 }

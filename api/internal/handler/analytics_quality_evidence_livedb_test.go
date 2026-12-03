@@ -205,7 +205,7 @@ func TestQualityHTTPEvidenceLiveDB(t *testing.T) {
 		t.Fatalf("open production-sized pool: %v", err)
 	}
 	t.Cleanup(prod.Close)
-	h.analyticsDeps = newAnalyticsDeps(prod)
+	h.analyticsDeps = newAnalyticsDeps(prod, 0)
 	// Deterministic timeout injection: past the first k armed calls the Quality statement
 	// function blocks until the snapshot deadline, a genuine timeout. Nil seam when unset.
 	injectAfter, inject := evHTTPTimeoutAfter(t)

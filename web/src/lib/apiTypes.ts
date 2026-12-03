@@ -7261,6 +7261,58 @@ export interface AnalyticsBreakdownDTO {
   rows: AnalyticsBreakdownRowDTO[];
 }
 
+/**
+ * One series of one bucket (issue #4892): value is null exactly when reason is set ("not_recorded" or
+ * "retention_trimmed"). coverage is one of "complete" (complete within the known recording
+ * boundaries), "partial" (the bucket holds history_start or, for closes, the retention horizon),
+ * "pre_tracking" (the bucket ends at or before history_start, so it can be an undercount),
+ * "retention_trimmed" (a close bucket wholly before the retention horizon) or "not_recorded" (no PR in
+ * scope has a history head).
+ */
+export interface AnalyticsPROutcomeCountDTO {
+  value: number | null;
+  reason: string | null;
+  coverage: string;
+}
+
+/** One bucket of PR outcomes, aligned with the envelope buckets by index. */
+export interface AnalyticsPROutcomeBucketDTO {
+  index: number;
+  /** PRs whose first merge is dated in the bucket. */
+  merged: AnalyticsPROutcomeCountDTO;
+  /** PRs with at least one close in the bucket. */
+  closed: AnalyticsPROutcomeCountDTO;
+}
+
+/** A counted total split by where the event time came from. */
+export interface AnalyticsPRTimeSourcesDTO {
+  provider: number;
+  observation_fallback: number;
+}
+
+/** Observation-only bootstrap events excluded from the series (their time is when watching started). */
+export interface AnalyticsPRBootstrapWithoutTimeDTO {
+  merged: number;
+  closed: number;
+}
+
+/**
+ * PR merge and close history of a window (issue #4892). Absent on a stored all-time document built
+ * before the upgrade: that means "not yet computed", never zero. limitations is the closed set of
+ * coverage limit codes and always names retention_policy_history_unknown.
+ */
+export interface AnalyticsPROutcomesDTO {
+  /** First observation over the PRs in scope; null when none has a history head. */
+  history_start: string | null;
+  /** The later of history_start and the retention horizon; null when history_start is null. */
+  closed_start: string | null;
+  buckets: AnalyticsPROutcomeBucketDTO[];
+  merged_time_sources: AnalyticsPRTimeSourcesDTO;
+  closed_time_sources: AnalyticsPRTimeSourcesDTO;
+  bootstrap_without_time: AnalyticsPRBootstrapWithoutTimeDTO;
+  limitations: string[];
+}
+
 export interface AnalyticsSpendDTO extends AnalyticsEnvelopeDTO {
   /** "all" for an admin response spanning every user, else the user id. */
   selected_user: string;
@@ -7274,6 +7326,8 @@ export interface AnalyticsSpendDTO extends AnalyticsEnvelopeDTO {
   cache_read: AnalyticsCacheReadDTO;
   top_runs: AnalyticsTopRunDTO[];
   breakdown: AnalyticsBreakdownDTO;
+  /** PR merge and close history of the window; absent in a stored document built before the upgrade. */
+  pr_outcomes?: AnalyticsPROutcomesDTO;
 }
 
 /** Snapshot metadata of a stored admin all-users all-time document (Spend #4771; Reliability, Capacity, Quality and Flow #4837). */
@@ -7719,8 +7773,9 @@ export interface AnalyticsQualityReworkDTO extends AnalyticsQualitySectionDTO {
   shared_detection_unavailable: number;
   /** Always "retained_runs_only". */
   retention: string;
-  /** Always null with reason "not_tracked". */
+  /** First merges in the window per day with a merge, from the recorded PR history; null with reason "no_merge_history" when none is counted (a stored all-time document built before the upgrade keeps its pre-upgrade null reason until the next build). */
   merge_day_activity: AnalyticsNullableNumberDTO;
+  /** The p50 of the seconds from the latest delivery run (same scope and filters) that ended at or before a PR's first merge to that merge (Flow's run_end_to_merge.p50_seconds); null with reason "no_merge_history" when no merge in the window has such a run end (a stored all-time document built before the upgrade keeps its pre-upgrade null reason until the next build). */
   run_end_to_merge_seconds: AnalyticsNullableNumberDTO;
 }
 
@@ -7889,12 +7944,15 @@ export interface AnalyticsQualityDTO extends AnalyticsEnvelopeDTO {
   ci_fix: AnalyticsQualityCIFixDTO;
   cross_check: AnalyticsQualityCrossCheckDTO;
   judge: AnalyticsQualityJudgeDTO;
+  /** PR merge and close history of the window; absent in a stored document built before the upgrade. */
+  pr_outcomes?: AnalyticsPROutcomesDTO;
 }
 
 // Issue #4729: the scoped run Flow response (GET /api/analytics/flow and
-// /api/admin/analytics/flow). Every list is an array, never null; every block carries
-// time_basis and population; a null percentile always travels with a reason. The response
-// names no repo id or path beyond the caller's own repo selector echoed in filters.
+// /api/admin/analytics/flow). Every list is an array, never null; every block except
+// run_end_to_merge (issue #4892: no time_basis or population) carries time_basis and
+// population; a null percentile always travels with a reason (run_end_to_merge's is
+// no_merge_history). The response names no repo id or path beyond the caller's own repo selector echoed in filters.
 export interface AnalyticsFlowFiltersDTO {
   repo: string | null;
   harness: string | null;
@@ -8116,4 +8174,15 @@ export interface AnalyticsFlowDTO extends AnalyticsEnvelopeDTO {
   delivery_funnel: AnalyticsFlowFunnelDTO;
   approval: AnalyticsFlowApprovalDTO;
   issue_elapsed: AnalyticsFlowElapsedDTO;
+  /** Run end to merge of the PRs first merged in the window; absent in a stored all-time document built before the upgrade (never zero). */
+  run_end_to_merge?: AnalyticsFlowRunEndToMergeDTO;
+}
+
+/** Seconds from a PR's latest delivery run end (at or before the merge) to its first merge. Percentiles are null with reason "no_merge_history" exactly when measured is 0; measured + no_run_end is the number of counted first merges. */
+export interface AnalyticsFlowRunEndToMergeDTO {
+  p50_seconds: AnalyticsNullableNumberDTO;
+  p90_seconds: AnalyticsNullableNumberDTO;
+  measured: number;
+  no_run_end: number;
+  time_sources: AnalyticsPRTimeSourcesDTO;
 }
