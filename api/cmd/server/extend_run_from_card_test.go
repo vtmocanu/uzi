@@ -45,7 +45,7 @@ func TestTranslateExtendErr(t *testing.T) {
 		{"extending off", workersvc.ErrExtendDisabled, disabled, none},
 		{"total limit reached", workersvc.ErrExtensionLimitReached, limit, none},
 		{"a kind with no wall clock", workersvc.ErrExtendNotTimed, notExtension, none},
-		{"an eval-controlled run", workersvc.ErrEvalInputNotAllowed, "This run is controlled by its eval. To stop it, cancel the eval in uzi.", none},
+		{"an eval trial", workersvc.ErrEvalInputNotAllowed, notExtension, none},
 		{"a base-attestation hold", workersvc.ErrBaseAttestationHeld, notExtension, none},
 		{"a fresh resume", workersvc.ErrExtendFreshResume, freshResume, none},
 		{"run not found", workersvc.ErrRunNotFound, notYours, none},

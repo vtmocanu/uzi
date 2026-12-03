@@ -39,7 +39,7 @@ func TestTranslateClaimedGateErr(t *testing.T) {
 		"commit pg error":            {uncertain(&pgconn.PgError{Code: "40001"}), want{uncertain: true}},
 		"commit lock timeout pg":     {uncertain(&pgconn.PgError{Code: "55P03"}), want{uncertain: true}},
 		"uncertain eval refusal":     {uncertain(workersvc.ErrEvalInputNotAllowed), want{uncertain: true}},
-		"eval refusal":               {fmt.Errorf("submit: %w", workersvc.ErrEvalInputNotAllowed), want{notWritten: true, specific: workersvc.ErrEvalInputNotAllowed}},
+		"eval refusal":               {fmt.Errorf("submit: %w", workersvc.ErrEvalInputNotAllowed), want{notWritten: true}},
 		"commit wrapping a definite": {uncertain(workersvc.ErrRunTerminal), want{uncertain: true}},
 		"revision mismatch":          {mismatch, want{notWritten: true, specific: slacksvc.ErrGateRevisionMismatch}},
 		"milestones moved":           {workersvc.ErrApprovalMilestonesMoved, want{notWritten: true, notSpecific: slacksvc.ErrGateRevisionMismatch}},

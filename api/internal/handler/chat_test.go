@@ -318,7 +318,7 @@ func TestChatRunControlsRefuseEvalRuns(t *testing.T) {
 						t.Fatalf("decode refusal: %v", err)
 					}
 					if w.Code != http.StatusConflict || refusal["reason"] != "eval_input_not_allowed" ||
-						refusal["error"] != "this run is controlled through its eval" {
+						refusal["error"] != workersvc.ErrEvalInputNotAllowed.Error() {
 						t.Errorf("status = %d, body = %s, want 409 eval_input_not_allowed with eval guidance", w.Code, w.Body)
 					}
 					if st.cancelled != nil || st.inputKind != "" {

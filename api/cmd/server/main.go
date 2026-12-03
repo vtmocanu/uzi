@@ -2398,9 +2398,8 @@ func translateExtendErr(err error) *slacksvc.CardPressError {
 		return press("Extending runs is turned off on this uzi instance.", slacksvc.CardRefreshNone)
 	case errors.Is(err, workersvc.ErrExtensionLimitReached):
 		return press("This run has reached its total time limit, so it can't be extended.", slacksvc.CardRefreshNone)
-	case errors.Is(err, workersvc.ErrEvalInputNotAllowed):
-		return press(slacksvc.EvalInputNotAllowedText, slacksvc.CardRefreshNone)
-	case errors.Is(err, workersvc.ErrExtendNotTimed), errors.Is(err, workersvc.ErrBaseAttestationHeld):
+	case errors.Is(err, workersvc.ErrExtendNotTimed), errors.Is(err, workersvc.ErrEvalInputNotAllowed),
+		errors.Is(err, workersvc.ErrBaseAttestationHeld):
 		return press("This run can't be extended. Open it in uzi for its options.", slacksvc.CardRefreshNone)
 	case errors.Is(err, workersvc.ErrExtendFreshResume):
 		return press("This run is moving to another worker; extend it in uzi once that finishes.", slacksvc.CardRefreshNone)

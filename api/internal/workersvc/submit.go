@@ -140,7 +140,7 @@ func (s *Service) SubmitInputWithCapabilityOverride(ctx context.Context, userID,
 }
 
 // ErrEvalInputNotAllowed directs callers to the eval that owns the run.
-var ErrEvalInputNotAllowed = errors.New("this run is controlled through its eval")
+var ErrEvalInputNotAllowed = errors.New("this run is controlled through its eval; to stop it, cancel the eval")
 
 func (s *Service) submitInput(ctx context.Context, userID, runID uuid.UUID, kind, body string, sel *AgentSelection, opts SubmitInputOptions) (SubmitInputResult, error) {
 	if opts.claimedGate() {
