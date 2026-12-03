@@ -715,8 +715,15 @@ func TestFlushDefiniteFailuresAreRetriedThreeTimesThenTheSlotIsFinal(t *testing.
 		t.Fatalf("a definite failure releases the row and stamps the failure: %+v", it)
 	}
 
-	// Rows still outstanding wait for the next window's slot, and go out with it.
+	// Nothing makes a later slot by itself: a day on, with no new deferral, the row stays unsent.
 	e.sp.summaryErr = nil
+	e.setNow(quietAfter.Add(24 * time.Hour))
+	e.tick()
+	if len(e.fs.sends) != 1 || len(e.summaries()) != 3 {
+		t.Fatalf("no new deferral, no new slot: %d sends, %d requests", len(e.fs.sends), len(e.summaries()))
+	}
+
+	// A new deferral in a later window makes the next slot, which carries the outstanding row too.
 	e.fs.add(parityUser, uuid.Nil, "automation", "notif:"+uuid.NewString(), "judge_review", quietWindowEnd.Add(24*time.Hour))
 	e.setNow(quietAfter.Add(24 * time.Hour))
 	e.tick()

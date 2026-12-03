@@ -45,15 +45,26 @@ func TestMainWiresTheQuietHoursSchedulerAndZoneRefresher(t *testing.T) {
 		handlerPos              token.Pos
 		refresher               *ast.CallExpr
 	)
-	ast.Inspect(file, func(n ast.Node) bool {
-		switch x := n.(type) {
+	// Only direct statements of run() count: a call nested in a branch, loop or closure may never
+	// execute at startup, so it does not prove the wiring.
+	var runBody *ast.BlockStmt
+	for _, d := range file.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "run" && fd.Body != nil {
+			runBody = fd.Body
+		}
+	}
+	if runBody == nil {
+		t.Fatal("main.go has no run() function to hold the startup wiring")
+	}
+	for _, stmt := range runBody.List {
+		switch x := stmt.(type) {
 		case *ast.AssignStmt:
 			if len(x.Lhs) != 1 || len(x.Rhs) != 1 {
-				return true
+				continue
 			}
 			id, ok := x.Lhs[0].(*ast.Ident)
 			if !ok {
-				return true
+				continue
 			}
 			switch c := wiringCall(x.Rhs[0]); {
 			case wiringIsPkgCall(c, "slacksvc", "NewNotifier"):
@@ -61,16 +72,17 @@ func TestMainWiresTheQuietHoursSchedulerAndZoneRefresher(t *testing.T) {
 			case wiringIsPkgCall(c, "handler", "New"):
 				handlerVar, handlerPos = id.Name, x.Pos()
 			}
-		case *ast.CallExpr:
-			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "SetSlackTZRefresher" {
-				refresher = x
+		case *ast.ExprStmt:
+			if c := wiringCall(x.X); c != nil {
+				if sel, ok := c.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "SetSlackTZRefresher" {
+					refresher = c
+				}
 			}
 		}
-		return true
-	})
+	}
 
 	if notifierCall == nil {
-		t.Fatal("main.go does not build the Slack notifier with slacksvc.NewNotifier")
+		t.Fatal("run() does not build the Slack notifier with slacksvc.NewNotifier as a top-level statement")
 	}
 	var boot *ast.CallExpr
 	for _, a := range notifierCall.Args {
@@ -86,7 +98,7 @@ func TestMainWiresTheQuietHoursSchedulerAndZoneRefresher(t *testing.T) {
 	}
 
 	if refresher == nil {
-		t.Fatal("main.go never calls SetSlackTZRefresher: a prefs save would not fetch the owner's Slack zone")
+		t.Fatal("run() never calls SetSlackTZRefresher as a top-level statement: a prefs save would not fetch the owner's Slack zone")
 	}
 	if sel := refresher.Fun.(*ast.SelectorExpr); handlerVar == "" || !wiringIsIdent(sel.X, handlerVar) {
 		t.Fatalf("SetSlackTZRefresher must be called on the handler built by handler.New (%q)", handlerVar)

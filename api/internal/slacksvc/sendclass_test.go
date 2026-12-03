@@ -31,6 +31,8 @@ import (
 type countingSlack struct {
 	srv    *httptest.Server
 	bodies atomic.Int64
+	// requests counts every request, bodyless ones included (a followed redirect is a bodyless GET).
+	requests atomic.Int64
 }
 
 func newCountingSlack(t *testing.T, answer http.HandlerFunc) *countingSlack {
@@ -43,6 +45,7 @@ func newCountingSlack(t *testing.T, answer http.HandlerFunc) *countingSlack {
 
 func (c *countingSlack) handler(answer http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c.requests.Add(1)
 		body, _ := io.ReadAll(r.Body)
 		if len(body) > 0 {
 			c.bodies.Add(1)
@@ -158,6 +161,10 @@ func TestSendAmbiguousFailuresReachSlackExactlyOnce(t *testing.T) {
 			}
 			if got := c.bodies.Load(); got != 1 {
 				t.Fatalf("server received %d bodies, want exactly 1", got)
+			}
+			// A followed redirect is a bodyless GET, which the body count cannot see.
+			if got := c.requests.Load(); got != 1 {
+				t.Fatalf("server received %d requests, want exactly 1 (a redirect was followed)", got)
 			}
 		})
 	}

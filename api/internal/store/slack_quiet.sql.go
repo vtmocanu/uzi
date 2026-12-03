@@ -284,7 +284,8 @@ type ClaimSlackFlushCandidatesRow struct {
 // returned only when its latest window end is over (latest <= now(); slot_end can be up to a second
 // ahead of now() when the window end has a fraction) and the slot is claimable: no send exists for
 // (user, quiet_flush, slot), or it is failed_definite below 3 attempts. A final or in-flight slot is
-// skipped, and rows still outstanding wait for a later window's slot. Whether the owner is inside a
+// skipped; rows still outstanding stay unsent until a new deferral of that owner in a later window
+// makes a later slot (nothing else does). Whether the owner is inside a
 // NEWER window is the caller's check (it needs the owner's zone). Stamps checked_at on every
 // candidate row of the returned owners, through a MATERIALIZED id-ordered FOR UPDATE SKIP LOCKED
 // selection so the stamp skips rows another statement holds rather than waiting on them: a row
