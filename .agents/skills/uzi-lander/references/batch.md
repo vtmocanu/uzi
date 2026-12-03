@@ -115,6 +115,13 @@ current `main` with one `main` CI per batch, fixing forward. Releases still gate
   enough. This avoids a rerun for overlap already on `main`; later merges can still
   require reintegration and fresh CI. Within the slot order below, prefer concurrent
   slots for PRs with disjoint files.
+  Overlap confined to `specs/human.md` (on the user's word) waives only the rerun that
+  overlap would cause. Pin three SHAs: the PR head whose exact-head CI is green, the
+  `main` parent of a pure integration onto it (clean, zero remerge diff), and the
+  resulting merge head the owner's buddy approved. Any later head change, or new overlap
+  outside `specs/human.md`, voids it. `merge.sh` checks and any other exact-head CI
+  obligation still apply; if a helper refuses, the exception is no bypass. All other
+  paths, including `docs/`, use the normal rule.
   `plan` prints `SLOT IDLE` for a grant whose PR is still at the granted head, that no
   owner relies on (`relied_on`), where both CI and KinD Smoke ran on that head with no
   attempt active, the latest of each finished with one red, and the last finished over
