@@ -684,18 +684,22 @@ or `Run card details: hidden (compact card)`), or over the API with
 **When the change shows.** Each card redraw reads your stored setting, and
 saving it does not redraw a card. The card changes at its next update: a run
 event, a decision, or routine reconciliation (which re-checks a card on a new
-event, a changed status or health, or a check older than 10 minutes). After you
-upgrade to a uzi that has this setting, active cards, idle ones included, are
-redrawn compact at startup or at routine reconciliation.
+event, a changed status or health, or a check older than 10 minutes). After the
+upgrade, an active card is redrawn compact on its next update, which can come
+from a run event, a decision, or routine reconciliation (the sweep re-checks a
+linked, notifications-on owner's active cards on a new event, a status or
+health change, or when the last check is over 10 minutes old), so an idle card
+may be redrawn at startup or shortly after.
 
 **When uzi cannot read the setting.** With no saved row, no store wired, or a
 failed read, the card renders compact and the write goes ahead: a lookup
-failure does not abort rendering. The lookup is synchronous with its own 2
-second deadline, so a slow store can delay that card update, and the updates
-queued behind it, by up to that deadline.
+failure does not abort rendering. The lookup runs synchronously with its own
+2-second deadline, which cancels the read; the card update waits for the read to
+return, so a slow lookup can delay that update and the updates queued behind it.
+uzi makes no elapsed-time guarantee.
 
 **Rolling back.** The setting is a column added by a migration. Rolling back
-past that migration drops the column and loses everyone's choice; upgrading
+past that migration drops the column (the migration's `Down` drops it) and loses everyone's choice; upgrading
 again starts everyone at off. See also [Rolling back uzi](#rolling-back-uzi).
 
 ### Quiet hours
@@ -1146,8 +1150,8 @@ the count:
   the PR link; the footer's Updated time (which can follow activity, Now note
   and usage times); body lines with their timestamps, and the harness where a
   line names it (for example limit waits); the card's hold lines and queue
-  reason; the Extend button's value (start time, budget and extension data)
-  when Extend is offered; the finished card's usage line (tokens and cost);
+  reason; the Extend button's value (start time, budget and extension data, or the
+  park's timestamp and extension data in wall-park mode) when Extend is offered; the finished card's usage line (tokens and cost);
   and App Home (per-run times, held lines, failure reasons, PR links, its
   Updated time, and the seven-day tokens and cost line). The setting does not
   make times opt-in. When a repo roster

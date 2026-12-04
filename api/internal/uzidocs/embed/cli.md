@@ -4237,8 +4237,10 @@ route answers 404.
 
 `uzi settings get` ends with a one-line summary, for example `Slack pings: run
 finished ping · progress card only · health ping · automation off · quiet
-hours 22:00–08:00` (the quiet-hours part appears only when a window is set, and
-` · run card details shown` is added when Show run details is on). It
+hours 22:00–08:00 · run card details hidden (compact card)` (the quiet-hours
+part appears only when a window is set). The summary always ends with
+` · run card details shown` when Show run details is on or
+` · run card details hidden (compact card)` when it is off. The whole line
 is left out silently when the preferences cannot be read (a server that predates
 the route included), and `--json` does not carry it; use `uzi settings slack
 get --json`.

@@ -403,7 +403,8 @@ uzi version
   running runs are paused), `Codex account mode:`, and `Harness overflow:`.
   `--json` carries `weekly_reserve_pct` (null = off), `weekly_reserve_pause_running`,
   `codex_account_mode`, and `harness_overflow_enabled`. The table also ends with a
-  `Slack pings:` summary line; it is left out when the server cannot answer the read
+  `Slack pings:` summary line (it always ends ` · run card details shown` or
+  ` · run card details hidden (compact card)`); it is left out when the server cannot answer the read
   (an older server), and `--json` does not carry it.
 - `uzi settings slack get` — show which Slack events ping you: one line per class
   (`Run finished (outcome)`, `Progress`, `Health`, `Automation`), each `ping me`,
