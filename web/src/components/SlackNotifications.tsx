@@ -541,7 +541,7 @@ export function SlackNotifications() {
                     Show run details
                   </label>
                   <p id="slack-run-details-hint" className="max-w-prose text-xs text-muted">
-                    Off: the card shows status, progress, the plan, health warnings, the merge/pull
+                    Off: the card shows status, progress, the plan, health warnings and the deadline, the merge/pull
                     request link and controls. On: it also shows the Now note, the last activity and a details
                     line with start time, budget, harness and model, tokens and cost. Finished-run cards
                     don't change.

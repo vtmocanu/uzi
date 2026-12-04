@@ -271,7 +271,7 @@ func liveBlocks(v cardView, nonce func() string) []slack.Block {
 
 // compactBlocks replaces card_details on a compact live card (issue #4952): a card_health
 // context line with the health flag and the shown deadline, then a card_pr context line with the
-// merge request link. Health and deadline are kept because they are state, not detail (the
+// merge/pull request link. Health and deadline are kept because they are state, not detail (the
 // Health = Card only contract relies on the card showing the flag); this is a deliberate
 // narrowing of the issue's drop list. Start, budget, engine, usage and cost are dropped.
 func compactBlocks(v cardView) []slack.Block {

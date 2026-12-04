@@ -259,8 +259,8 @@ func slackZoneLine(p apitypes.SlackNotifyPrefsDTO) string {
 }
 
 // printSlackPrefs renders the preferences for `settings slack get` and `settings slack set`: the
-// DTO under --json, else one line per class, the quiet hours and their zone, and the line naming
-// what the class choices leave alone.
+// DTO under --json, else one line per class, the Run card details line, the quiet hours and their
+// zone, and the line naming what the class choices leave alone.
 func printSlackPrefs(p *uzicli.Printer, prefs apitypes.SlackNotifyPrefsDTO) error {
 	if p.Format == uzicli.FormatJSON {
 		return p.JSON(prefs)
