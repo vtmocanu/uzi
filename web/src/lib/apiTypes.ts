@@ -1770,6 +1770,8 @@ export interface IssueTrackerConnection {
   base_url: string;
   account_id: string;
   account_login: string;
+  // The workspace the connection is bound to (Asana, PRD #4765); absent for a kind with none.
+  workspace_id?: string;
   // RFC 3339.
   created_at: string;
   last_verified_at: string;
