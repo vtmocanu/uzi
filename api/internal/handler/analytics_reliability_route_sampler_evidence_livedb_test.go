@@ -8,9 +8,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
-	"sort"
-	"strings"
 	"testing"
 	"time"
 
@@ -44,8 +41,9 @@ import (
 // the unfiltered all-users window=all request is stored), the owner with a repo filter, and the
 // kind=supporting request (the supporting-only path) as owner 30d and all, as admin all-users 30d and as
 // the admin route scoped to the owner with window=all. The test fails when a request is not 200,
-// when a measured request takes longer than the analytics deadline (store.AnalyticsSnapshotDeadline,
-// 8 s) or when a workload has no sample. The handler clock is pinned to rsNowRFC and asserted, and
+// when a warm-up or measured request takes longer than the analytics deadline
+// (store.AnalyticsSnapshotDeadline, 8 s) or when a workload has no sample; that loop is
+// rsSampleWorkload (analytics_evidence_gates_test.go, unit-tested without the tag). The handler clock is pinned to rsNowRFC and asserted, and
 // so is the pinned instant in the first measured response of every workload (the envelope's
 // generated_at and to). Each RESULT line also logs body_has_cross_check_kind, the count of measured
 // bodies with a "kind":"cross_check" row: a log, not a check, because the base has no such row.
@@ -59,32 +57,6 @@ const (
 )
 
 type rsWorkload struct{ name, path, jwt string }
-
-// The response patterns, tolerant of JSON whitespace: the envelope's generated_at and to (both the
-// request's pinned instant, present on the base too) and a supporting row of the cross_check kind
-// (candidate only).
-var (
-	rsGeneratedAt    = regexp.MustCompile(`"generated_at"\s*:\s*"` + regexp.QuoteMeta(rsNowRFC) + `"`)
-	rsTo             = regexp.MustCompile(`"to"\s*:\s*"` + regexp.QuoteMeta(rsNowRFC) + `"`)
-	rsCrossCheckKind = regexp.MustCompile(`"kind"\s*:\s*"cross_check"`)
-)
-
-// rsStats returns the median (mean of the middle two for an even count), nearest-rank p95 and max.
-func rsStats(in []time.Duration) (median, p95, maxD time.Duration) {
-	if len(in) == 0 {
-		return 0, 0, 0
-	}
-	s := append([]time.Duration(nil), in...)
-	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
-	n := len(s)
-	if n%2 == 1 {
-		median = s[n/2]
-	} else {
-		median = (s[n/2-1] + s[n/2]) / 2
-	}
-	rank := (95*n + 99) / 100 // ceil(0.95 n)
-	return median, s[max(rank-1, 0)], s[n-1]
-}
 
 func rsEnv(name string, def int) int {
 	var v int
@@ -183,70 +155,23 @@ func TestAnalyticsReliabilityRouteSamplerEvidenceLiveDB(t *testing.T) {
 		rec := cookieReq(t, router, http.MethodGet, w.path, w.jwt, "")
 		return rec.Code, rec.Body.String(), time.Since(start)
 	}
+	// The per-workload loop and its checks live in rsSampleWorkload (analytics_evidence_gates_test.go,
+	// untagged, unit-tested): the deadline covers warm-ups as well as measured requests.
+	rep := rsReporter{t: t, logf: logf}
 	for _, w := range workloads {
-		for i := 0; i < warm; i++ {
-			if status, body, _ := do(w); status != http.StatusOK {
-				t.Errorf("%s warm-up %d: status %d, want 200: %.200s", w.name, i+1, status, body)
-			}
-		}
-		var durs []time.Duration
-		statuses := map[int]int{}
-		var bytes, withSupporting, withSnapshot, withCrossCheck int
-		var over []string
-		firstChecked := false
-		for i := 0; i < n; i++ {
-			status, body, d := do(w)
-			statuses[status]++
-			if status != http.StatusOK {
-				t.Errorf("%s request %d: status %d, want 200: %.200s", w.name, i+1, status, body)
-				continue
-			}
-			// The envelope's generated_at and to are the request's pinned instant on every live
-			// response, base and candidate alike: the first measured response of each workload proves the
-			// handler clock reached the response, not only h.now().
-			if !firstChecked {
-				firstChecked = true
-				if !rsGeneratedAt.MatchString(body) || !rsTo.MatchString(body) {
-					t.Errorf("%s: the first measured response does not carry the pinned instant %s as generated_at and to: %.300s", w.name, rsNowRFC, body)
-				}
-			}
-			if d > store.AnalyticsSnapshotDeadline {
-				over = append(over, fmt.Sprintf("%.1fms", pcMs(d)))
-				t.Errorf("%s request %d took %s, over the %s analytics deadline", w.name, i+1, d, store.AnalyticsSnapshotDeadline)
-			}
-			durs = append(durs, d)
-			bytes = len(body)
-			if strings.Contains(body, `"supporting_failures"`) {
-				withSupporting++
-			}
-			if strings.Contains(body, `"snapshot"`) {
-				withSnapshot++
-			}
-			// A log, not a check: the base has no cross_check supporting kind. The candidate's count is
-			// compared with the sample count by the reader.
-			if rsCrossCheckKind.MatchString(body) {
-				withCrossCheck++
-			}
-		}
-		keys := make([]int, 0, len(statuses))
-		for k := range statuses {
-			keys = append(keys, k)
-		}
-		sort.Ints(keys)
-		parts := make([]string, 0, len(keys))
-		for _, k := range keys {
-			parts = append(parts, fmt.Sprintf("%d=%d", k, statuses[k]))
-		}
-		med, p95, mx := rsStats(durs)
-		logf("RESULT workload=%s path=%s samples=%d/%d statuses[%s] median=%.1fms p95=%.1fms max=%.1fms bytes=%d body_has_supporting_failures=%d body_has_snapshot=%d body_has_cross_check_kind=%d over_deadline=%d",
-			w.name, w.path, len(durs), n, strings.Join(parts, " "), pcMs(med), pcMs(p95), pcMs(mx), bytes, withSupporting, withSnapshot, withCrossCheck, len(over))
-		ms := make([]string, len(durs))
-		for i, d := range durs {
-			ms[i] = fmt.Sprintf("%.1f", pcMs(d))
-		}
-		logf("SAMPLES workload=%s ms=%s", w.name, strings.Join(ms, ","))
-		if len(durs) == 0 {
-			t.Errorf("%s: no 200 sample", w.name)
-		}
+		rsSampleWorkload(rep, w.name, w.path, func() (int, string, time.Duration) { return do(w) }, warm, n, store.AnalyticsSnapshotDeadline, rsNowRFC)
 	}
 }
+
+// rsReporter adapts the test and its prefixed, file-appending logf to the gate's reporter.
+type rsReporter struct {
+	t    *testing.T
+	logf func(string, ...any)
+}
+
+func (r rsReporter) Errorf(format string, args ...any) {
+	r.t.Helper()
+	r.t.Errorf(format, args...)
+}
+
+func (r rsReporter) Logf(format string, args ...any) { r.logf(format, args...) }
