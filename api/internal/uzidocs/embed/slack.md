@@ -744,8 +744,9 @@ reopen a closed window or send a second summary.
 of the request so a burst of owners cannot flood Slack: at most one per second
 per channel and 30 per minute across all channels, at the lowest priority for
 the summary and the digest, and they back off on a Slack `Retry-After`. The
-scheduler takes at most 100 owners per minute for summaries and 100 for
-digests, oldest due first; the rest wait for the next minute. A post the pacer refuses is
+scheduler takes at most 100 owners per minute for summaries, least recently
+checked first and then oldest slot, and 100 for digests, oldest due first; the
+rest wait for the next minute. A post the pacer refuses is
 not sent and does not use up one of the three attempts. One exception: a waiting
 decision whose run has no Slack thread yet is handed to the live card, which
 creates the thread and posts the decision on its normal path, outside these
@@ -780,18 +781,22 @@ never sends for a time that has already passed today: save `08:30` at 10:00 and
 the first digest is tomorrow's, and changing the time starts over the same way.
 
 **What it contains.** A header with your local date (`Your uzi digest ·
-Tuesday 2 Dec`) and up to three sections, each listing at most 10 lines and
-ending with `N more in uzi` for the rest:
+Tuesday 1 Dec`) and up to three sections, each listing at most 10 lines and
+ending with a link to uzi for the rest:
 
 - **Waiting on you**: the plan approvals and questions that are open now,
   oldest wait first, each with how long it has waited and an **Open in uzi**
-  link. The header count reads `10+` when more than 10 wait.
+  link. The header count reads `10+` when more than 10 wait, and the link
+  reads `more in uzi` with no number.
 - **Finished since the last digest**: runs that completed, failed or were
   cancelled in the window below, with the merge request link when there is one
-  and an **Open in uzi** link. The count is capped at `1000+`.
+  and an **Open in uzi** link. The count is capped at `1000+`, and the link
+  reads `N more in uzi` (`N+ more in uzi` past 1000).
 - **Scheduled (latest fire each)**: for each of your enabled schedules that
   fired in the window, its latest fire: `started N`, `held (capacity)`,
-  `skipped (<reason>)` or `nothing matched`. Below those come the automation
+  `skipped (<reason>)` (with `, +N more` inside the parentheses when more than
+  one candidate was skipped), `nothing matched`, `nothing started` (matched
+  but nothing started) or `fired` when the fire record cannot be read. Below those come the automation
   notices that waited under [Digest only](#digest-only), and an `N more in uzi`
   line for fires and notices past the 10-line limit or folded into the notice
   overflow count (see [Digest only](#digest-only)).
@@ -831,7 +836,7 @@ lost connection after the request, a Slack 5xx, or the API restarting mid-send),
 the digest is marked ambiguous and is **not** resent: the Digest-only notices it
 covered are treated as handled, so a lost digest can leave them unseen in
 Slack. Nothing is lost from uzi: the run's card, its thread and the web UI carry
-every fact, and the in-app notification keeps its own retention.
+every fact, and uzi's notification record keeps its own retention.
 
 ### Digest only
 
@@ -851,7 +856,7 @@ recorded as handled by preference, so uzi does not retry it as a DM.
   settings slack set --automation ping --digest off`).
 - **Notices wait at most 7 days.** A notice older than 7 days when a digest is
   built is dropped, including one a skipped digest released after it crossed 7
-  days. Only the Slack line is dropped: the in-app notification follows its own
+  days. Only the Slack line is dropped: uzi's notification record follows its own
   retention. A repeated notice for the same event refreshes its age.
 - **Switching away.** Notices already waiting stay with the digest and are not
   turned back into DMs when you switch to Ping me. If you then turn the digest

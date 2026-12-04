@@ -81,7 +81,8 @@ const (
 	schedTickEvery = time.Minute
 	// schedHourly is the period of the decision sweep, the bound repair and the retention deletes.
 	schedHourly = time.Hour
-	// schedFlushBatch is how many owners one tick may take for a flush, oldest due first.
+	// schedFlushBatch is how many owners one tick may take for a flush, in ClaimSlackFlushCandidates'
+	// rotation order (least recently checked first, then oldest slot).
 	schedFlushBatch = 100
 	// schedRetryBatch is how many pending decisions one tick may take for a retry.
 	schedRetryBatch = 50
@@ -372,8 +373,9 @@ func (s *scheduler) retain(ctx context.Context, what string, fn func(context.Con
 	return true
 }
 
-// selectFlush offers the owners whose quiet window is over and whose slot is claimable, oldest due
-// first, at most schedFlushBatch of them; the rest roll to the next tick.
+// selectFlush offers the owners whose quiet window is over and whose slot is claimable, in the
+// query's rotation order (least recently checked first, then oldest slot), at most schedFlushBatch of
+// them; the rest roll to the next tick.
 func (s *scheduler) selectFlush(ctx context.Context) {
 	sctx, cancel := context.WithTimeout(ctx, schedStoreTimeout)
 	defer cancel()
