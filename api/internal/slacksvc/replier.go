@@ -130,7 +130,15 @@ type Replier struct {
 
 	// noticeOffer hands an async notice to the process-lifetime notice worker (SetNoticeOffer).
 	noticeOffer NoticeOffer
+
+	// baseURL resolves the public base URL for the run link in the already-answered refusal
+	// (SetBaseURL). Nil, an error, or an empty base leaves the plain text.
+	baseURL func(context.Context) (string, error)
 }
+
+// SetBaseURL wires the public base URL source used to link the run in the already-answered
+// refusal. Call once at startup.
+func (r *Replier) SetBaseURL(fn func(context.Context) (string, error)) { r.baseURL = fn }
 
 // QuestionCardRequest asks the notifier to refresh a run's question card after an answer was
 // accepted from a surface that is not the card itself. QuestionID and QuestionTS name the card
@@ -470,7 +478,15 @@ func (r *Replier) answer(ctx context.Context, m MessageReply, userID uuid.UUID, 
 		return
 	}
 	if digest == runquestion.NoPayloadDigest {
-		r.coalescedEphemeral(ctx, m, "already-answered", answerAlreadyAnsweredText)
+		notice := answerAlreadyAnsweredText
+		if r.baseURL != nil {
+			if base, berr := r.baseURL(ctx); berr == nil {
+				if u := runURL(base, anchor.RunID); u != "" {
+					notice = "That question was already answered here. To answer again, open the run in uzi: " + u
+				}
+			}
+		}
+		r.coalescedEphemeral(ctx, m, "already-answered", notice)
 		return
 	}
 	// RecordOnly: a threaded reply stays acceptable after a modal answer, and twice; the

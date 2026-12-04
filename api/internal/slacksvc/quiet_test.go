@@ -1665,3 +1665,40 @@ func TestQuietChangedQuestionPayloadWaitsForTheWindow(t *testing.T) {
 		t.Fatalf("the pending row must be consumed: %v", liveKeys(q.fq))
 	}
 }
+
+// The same regression through the scheduled flush: a changed same-id payload inside the window
+// retires the old card and defers the new one, and the flush at the window's end (not a reconcile)
+// posts exactly one replacement, records the new digest and consumes the pending row.
+func TestQuietChangedQuestionPayloadIsPostedByTheScheduledFlush(t *testing.T) {
+	e := newSchedEnv(t, schedOpts{row: quietContext(true), now: quietMidday})
+	e.question("q-1")
+	e.fire("awaiting_input")
+	if got := len(e.sp.requests("blocks")); got != 1 || !e.row().QuestionDigest.Valid {
+		t.Fatalf("setup: the first card posts outside the window with a digest: %d posts, %+v", got, e.row())
+	}
+
+	changedItem := runquestion.Item{Header: "Storage backend", Question: "Which store should the cache use, redis or memory?"}
+	e.ls.question = questionJSON(t, "q-1", changedItem)
+	e.setNow(quietInside)
+	e.fire("awaiting_input")
+	if got := len(e.sp.requests("blocks")); got != 1 {
+		t.Fatalf("nothing is posted inside the window: %d posts", got)
+	}
+	if it := e.fs.item(e.key("question") + ":q-1"); it == nil || it.decisionState != "pending" {
+		t.Fatalf("the replacement must wait as a pending decision: %+v", it)
+	}
+
+	e.afterWindow()
+	e.tick()
+
+	if got := len(e.sp.requests("blocks")); got != 2 {
+		t.Fatalf("exactly one replacement card must post: %d posts", got)
+	}
+	want := runquestion.Digest(runquestion.Payload{QuestionID: "q-1", Questions: []runquestion.Item{changedItem}})
+	if n := len(e.ls.questionSet); n == 0 || e.ls.questionSet[n-1].QuestionDigest.String != want {
+		t.Fatalf("SetSlackRunQuestion must record the new digest %q: %+v", want, e.ls.questionSet)
+	}
+	if it := e.fs.item(e.key("question") + ":q-1"); it == nil || it.decisionState != "anchored" || !it.consumed {
+		t.Fatalf("the pending row must be anchored and consumed: %+v", it)
+	}
+}

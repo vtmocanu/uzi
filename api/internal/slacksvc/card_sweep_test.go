@@ -773,12 +773,30 @@ func TestCardSweepRecardsALegacyQuestionAnchorWhenTheRootEditIsRefused(t *testin
 	posts := len(e.fp.blocks)
 
 	e.restart()
-	e.fp.updErr = func(int, string, []slack.Block) error { return fmt.Errorf("edit: %w", ErrSlackBudgetDenied) }
+	rootTS := e.row().RootTs
+	var rootRefusals []error
+	e.fp.updErr = func(_ int, ts string, _ []slack.Block) error {
+		err := fmt.Errorf("edit: %w", ErrSlackBudgetDenied)
+		if ts == rootTS {
+			rootRefusals = append(rootRefusals, err)
+		}
+		return err
+	}
+	// A changed root render (a new progress note and sequence), so the card writer really attempts
+	// the root edit instead of skipping an unchanged card.
+	e.bumpNote("progress while the card was legacy")
+	e.rc().LastSeq += 3
 	e.clk.advance(time.Minute)
 	sw.queue(e.claimRow("awaiting_input", true, true, false))
 	e.sweep()
 	e.settle()
 
+	if len(rootRefusals) == 0 || e.rootEdits() == 0 {
+		t.Fatalf("the root edit must have reached the fake and been refused: refusals=%d rootEdits=%d", len(rootRefusals), e.rootEdits())
+	}
+	if !errors.Is(rootRefusals[0], ErrSlackBudgetDenied) {
+		t.Fatalf("the root edit must return the injected error: %v", rootRefusals[0])
+	}
 	if len(e.fp.blocks) != posts+1 {
 		t.Fatalf("one fresh question card must post: %d -> %d", posts, len(e.fp.blocks))
 	}

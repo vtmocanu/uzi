@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/slack-go/slack"
 
 	"github.com/vtmocanu/uzi/api/internal/runquestion"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -313,6 +314,30 @@ func TestQuestionCardPostedCardHasNoCredential(t *testing.T) {
 
 func pgNullText() pgtype.Text { return pgtype.Text{} }
 
+// buttonDigests returns the payload digest carried by every question button in blks.
+func buttonDigests(t *testing.T, blks []slack.Block) []string {
+	t.Helper()
+	var out []string
+	for _, b := range blks {
+		ab, ok := b.(*slack.ActionBlock)
+		if !ok {
+			continue
+		}
+		for _, el := range ab.Elements.ElementSet {
+			btn, ok := el.(*slack.ButtonBlockElement)
+			if !ok || !strings.HasPrefix(btn.ActionID, "slack_q_") {
+				continue
+			}
+			var v questionButtonValue
+			if err := json.Unmarshal([]byte(btn.Value), &v); err != nil {
+				t.Fatalf("button %s value: %v", btn.ActionID, err)
+			}
+			out = append(out, v.Digest)
+		}
+	}
+	return out
+}
+
 // reorderedSingle is qShapes()["single"] with its options swapped: the same question id with a
 // payload (and so a digest) that differs.
 func reorderedSingle() runquestion.Payload {
@@ -363,6 +388,15 @@ func TestQuestionCardRetiresAndRecardsOnSameIDReparkWithChangedPayload(t *testin
 	if len(e.fs.questionSet) != 1 || e.fs.questionSet[0].QuestionTs.String == "qts" ||
 		e.fs.questionSet[0].QuestionDigest.String != runquestion.Digest(changed) {
 		t.Fatalf("the new card's ts and the new payload's digest must be recorded: %+v", e.fs.questionSet)
+	}
+	digests := buttonDigests(t, e.fp.blocksRaw[0])
+	if len(digests) == 0 {
+		t.Fatalf("the replacement card carries no question buttons")
+	}
+	for _, d := range digests {
+		if d != e.fs.questionSet[0].QuestionDigest.String || d != runquestion.Digest(changed) {
+			t.Fatalf("button digest %q must equal the recorded digest %q and Digest(new payload)", d, e.fs.questionSet[0].QuestionDigest.String)
+		}
 	}
 
 	e.pass()
@@ -521,6 +555,45 @@ func TestQuestionCardRetireEditFailureStillPostsNewCard(t *testing.T) {
 	if len(e.cardEdits()) != 1 || len(e.fp.blocks) != 1 || len(e.fs.questionSet) != 1 {
 		t.Fatalf("the new card posts anyway: edits=%+v posts=%+v set=%+v", e.fp.updateBlocks, e.fp.blocks, e.fs.questionSet)
 	}
+}
+
+// staleAnchorStore reports the old card as still the live question card, so the retire edit's
+// predicate refuses it (a skipped outcome with no error).
+type staleAnchorStore struct{ *fakeNotifStore }
+
+func (s *staleAnchorStore) GetSlackRunMessage(ctx context.Context, id uuid.UUID) (store.SlackRunMessage, error) {
+	m, err := s.fakeNotifStore.GetSlackRunMessage(ctx, id)
+	m.QuestionTs = txt("qts")
+	return m, err
+}
+
+// A retire edit skipped by the live-anchor check (no error) is logged as skipped and does not stop
+// the new card; a failed one is logged as failed.
+func TestQuestionCardRetireEditOutcomesAreLogged(t *testing.T) {
+	t.Run("skipped", func(t *testing.T) {
+		e := newCardEnv(t, qShapes()["single"])
+		var buf bytes.Buffer
+		e.n = NewNotifier(&staleAnchorStore{e.fs}, e.fp, fixedBase, slog.New(slog.NewTextHandler(&buf, nil)))
+		e.setPayload(t, reorderedSingle())
+		e.pass()
+		if len(e.cardEdits()) != 0 || len(e.fp.blocks) != 1 {
+			t.Fatalf("the old card is left as is and the new card posts: edits=%+v posts=%+v", e.fp.updateBlocks, e.fp.blocks)
+		}
+		if !strings.Contains(buf.String(), "retire edit skipped (outcome 0): old card left as is") || strings.Contains(buf.String(), "retire edit failed") {
+			t.Fatalf("a skipped retire edit must be logged as skipped: %q", buf.String())
+		}
+	})
+	t.Run("failed", func(t *testing.T) {
+		e := newCardEnv(t, qShapes()["single"])
+		var buf bytes.Buffer
+		e.n = NewNotifier(e.fs, e.fp, fixedBase, slog.New(slog.NewTextHandler(&buf, nil)))
+		e.fp.updateErr = pgx.ErrTxClosed
+		e.setPayload(t, reorderedSingle())
+		e.pass()
+		if !strings.Contains(buf.String(), "retire edit failed") {
+			t.Fatalf("a failed retire edit must be logged: %q", buf.String())
+		}
+	})
 }
 
 // clearErrStore fails every compare-and-swap that retires a question card with a DB error.

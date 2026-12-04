@@ -1203,6 +1203,42 @@ func TestReplierAnswerRefusesUnprovableCardsBeforeSubmit(t *testing.T) {
 	}
 }
 
+// The sentinel refusal links the run when a base URL resolves, and stays plain text otherwise.
+func TestReplierSentinelRefusalLinksRunWhenBaseURLResolves(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		base func(context.Context) (string, error)
+		want func(runID uuid.UUID) string
+	}{
+		{"base url", func(context.Context) (string, error) { return "https://uzi.example.test/", nil },
+			func(id uuid.UUID) string {
+				return "That question was already answered here. To answer again, open the run in uzi: https://uzi.example.test/runs/" + id.String()
+			}},
+		{"empty base", func(context.Context) (string, error) { return "", nil },
+			func(uuid.UUID) string { return answerAlreadyAnsweredText }},
+		{"base error", func(context.Context) (string, error) { return "", errors.New("settings down") },
+			func(uuid.UUID) string { return answerAlreadyAnsweredText }},
+		{"unwired", nil, func(uuid.UUID) string { return answerAlreadyAnsweredText }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runID, user := uuid.New(), store.User{ID: uuid.New()}
+			anchor := questionAnchor(runID, "q-9", questionCardTS)
+			anchor.QuestionDigest = pgtype.Text{String: runquestion.NoPayloadDigest, Valid: true}
+			fp := &fakePoster{}
+			r := NewReplier(&fakeReplierStore{user: user, anchor: anchor}, &fakeSubmitter{run: parkedRun(runID, user.ID)}, fp, nil)
+			if tc.base != nil {
+				r.SetBaseURL(tc.base)
+			}
+
+			r.HandleMessage(context.Background(), replyAt("use redis", afterCardTS))
+
+			if want := tc.want(runID); len(fp.ephemerals) != 1 || fp.ephemerals[0].text != want {
+				t.Fatalf("ephemerals = %+v, want %q", fp.ephemerals, want)
+			}
+		})
+	}
+}
+
 // The no-card refusal names the new card, and the digest checks run after the ordering and
 // empty-text checks, so an out-of-order reply still gets the ordering text.
 func TestReplierAnswerRefusalOrder(t *testing.T) {

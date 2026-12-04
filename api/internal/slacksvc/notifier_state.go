@@ -597,8 +597,12 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 				Kind: editQuestionRetired, RunID: rc.ID, OwnerID: rc.UserID, ChannelID: anchor.ChannelID, RootTS: anchor.RootTs,
 				TS: oldTS, Fallback: fallback, Blocks: blocks,
 			})
-			if res.Outcome != editDelivered && res.Err != nil {
-				n.logf("retire question card", fmt.Errorf("run %s: retire edit not delivered (outcome %d): %v", rc.ID, res.Outcome, res.Err))
+			switch {
+			case res.Err != nil:
+				n.logf("retire edit failed", fmt.Errorf("run %s: retire edit not delivered (outcome %d): %v", rc.ID, res.Outcome, res.Err))
+			case res.Outcome != editDelivered:
+				// Skipped by the live-anchor or verified-DM check: best effort, nothing waits on it.
+				n.logger.Warn(fmt.Sprintf("slack notifier: retire edit skipped (outcome %d): old card left as is", res.Outcome), "run", rc.ID)
 			}
 		}
 		delete(n.qcards, rc.ID)
