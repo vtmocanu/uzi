@@ -615,6 +615,9 @@ still is).
   guardrail and guard-role notices, custody and health episodes, link
   confirmation and test DMs, and any notification kind uzi does not know.
 
+These ignore your class choices. [Quiet hours](#quiet-hours) can still hold
+all of them except account notices, and decisions only if you opt in.
+
 **What Card only does.** It skips only the ping. The live card still updates,
 so the run's current state stays visible, and uzi's bookkeeping advances as if
 the reply had been posted. Switching back to **Ping me** therefore does not
@@ -634,7 +637,119 @@ returns your four choices and `PUT /api/me/slack/prefs` replaces the ones you
 send (omitted classes keep their value). The `PUT` takes a session cookie with
 CSRF or a `uzc_` CLI token; a read-only `uza_` admin token is refused. Values
 are `ping`, `card_only` and `off` as each class allows above; `digest_only` is
-reserved for a later digest feature and is refused.
+reserved for a later digest feature and is refused. The same route carries
+[quiet hours](#quiet-hours): `quiet_start` and `quiet_end` (both `HH:MM`, sent
+together, or both `""` to turn quiet hours off), `decisions_respect_quiet`
+(boolean), and the read-only `tz` and `tz_source`. A single time, a malformed
+time (`24:00`, `7:00`, seconds) or equal times is refused with a 400.
+
+### Quiet hours
+
+Quiet hours stop uzi from pinging you in Slack during a daily window, for
+example overnight. Whatever would have pinged you waits, and when the window
+ends uzi posts one **While you were away** DM instead of replaying each event.
+Set a window in **Settings → Notifications → Quiet hours** (two times and
+**Save quiet hours**), or with `uzi settings slack set --quiet 22:00-08:00`
+([CLI reference](./cli.md#slack-notification-settings)). It is off by default.
+The window is two times of day in your time zone; it may cross midnight
+(`22:00` to `08:00`), and the two times must differ.
+
+**What waits.** Inside the window, these do not post. Each waits for the
+summary instead:
+
+- the thread replies of Run finished, Progress and Health that are set to
+  **Ping me** (a class set to **Card only** stays card only, and an automation
+  class set to **Off** stays off);
+- automation notices set to **Ping me**;
+- the holds and replies that no class choice can turn off: holds that need you,
+  scope-capped completions, completions with a cross-check advisory, the
+  weekly-limit pause reply, and a resume that names a credential switch.
+
+**What still posts.**
+
+- **Account notices never wait**: vault locked, early limit reset, weekly limit
+  warning, guardrail and guard-role notices, custody and health episodes, link
+  confirmation and test DMs, and any notification kind uzi does not know.
+- **A run's live card and its first message.** The card keeps updating, and the
+  first message of a run that starts inside the window still notifies, as it
+  does for every [class choice](#choosing-what-pings-you).
+- **Decisions, unless you opt in.** The plan approval gate and questions post
+  immediately. Turn on **Let decisions wait too** (CLI:
+  `--decisions-respect-quiet`) to hold them as well. The switch is available
+  once a window is saved (in Settings; the API and CLI accept it at any time).
+
+**When the window ends.** uzi checks again before it posts anything:
+
+- A plan gate or question that waited is posted to the run's thread as a normal
+  actionable card, but only if the run still waits on that exact plan revision
+  or question. One you approved or answered elsewhere in the meantime, or a
+  plan revision that a newer one replaced, is dropped.
+- One **While you were away** DM lists what survived. Decision lines read
+  `Plan ready` or `Question`, the repository, issue number and title, and an **Open in uzi**
+  link (no link when uzi has no base URL configured); a decision whose card is
+  not yet posted ends with `waiting`, or `waiting, posting failed` after a
+  failed post, which uzi keeps retrying. The other lines are re-checked: a
+  progress line is dropped once the run has finished, a health line only while
+  the run is still flagged, and a hold only while the run is still held. A line
+  never claims a card exists. If nothing survives, no DM is sent.
+- If several windows passed (for example the API was down), one summary covers
+  all of them, however old; there is no lateness cut-off for quiet hours.
+- The DM lists at most 20 lines and ends with `N more in uzi` for the rest.
+  Each owner keeps at most 200 waiting informational lines (the oldest are
+  folded into the `N more` count); decisions are never dropped to make room.
+
+**Sent at most once.** Slack gives `chat.postMessage` no way to detect a
+duplicate, so uzi never resends a summary whose result is unknown. Each
+summary is recorded before it is sent. If Slack definitely refused it (rate
+limit, bad auth, channel gone and similar), uzi tries it at most three times in
+all (the first attempt and up to two retries). If the outcome is unknown (a timeout or a lost connection after the
+request, a Slack 5xx, or the API restarting mid-send), the summary is marked
+ambiguous and is **not** resent: the lines it covered are treated as handled,
+so a lost summary is not retried and can leave those lines unseen in Slack.
+Nothing is lost from uzi: the run's card, its thread and the web UI carry every
+fact. uzi tries to post each waiting decision's card to its run's thread before
+the summary. If that post fails, the decision stays open in uzi and is retried
+separately, so for a while you may see neither the card nor the summary in
+Slack; the decision is always available in the web UI.
+
+**Time zone.** The window is read in the zone Slack reports for your linked
+account (the `tz` of `users.info`; the `users:read` scope is already in the app
+manifest above). uzi fetches it when you link your account, when you save quiet
+hours with no zone fetched for the current Slack account, and in the background
+when the last attempt is more than 24 hours old, so a given account is fetched
+at most once a day apart from the link confirmation. A failed fetch keeps the
+previous zone. If Slack reports no zone, or an unusable one, uzi uses **UTC**
+and Settings says "Times are using UTC: Slack did not report a time zone";
+`uzi settings slack get` and the `tz` and `tz_source` API fields (`slack` or
+`utc_fallback`) show the zone in use. Relinking, **Not me** and a re-match
+clear the stored zone, so a previous member's zone never schedules your DMs.
+Daylight-saving changes are handled by instant: a window end that falls in a
+skipped hour is the moment the clock jumps past it, and a repeated hour does not
+reopen a closed window or send a second summary.
+
+**Pacing.** Summary DMs and decision re-posts are paced at the moment of the
+request so a burst of owners cannot flood Slack: at most one per second per
+channel and 30 per minute across all channels, at the lowest priority for the
+summary, and they back off on a Slack `Retry-After`. The scheduler takes at most
+100 owners per minute for summaries, oldest due first; the rest wait for the next
+minute. A post the pacer refuses is
+not sent and does not use up one of the three attempts. One exception: a waiting
+decision whose run has no Slack thread yet is handed to the live card, which
+creates the thread and posts the decision on its normal path, outside these
+limits.
+
+**Retention.** Waiting lines hold only references (run, kind, plan revision or
+question id), never message text, and are rendered when the summary is built. A
+line already summarized or dropped is deleted after 7 days. An informational
+line that is still waiting and that no send has taken is deleted too when it is
+more than 7 days old and its owner cannot be reached at that moment
+(deactivated, Slack notifications off, or unlinked), or when its first delivery
+failure is more than 7 days old, whether or not the owner can be reached now. A
+brief unlink can therefore remove a line that was already more than 7 days old.
+Open decisions are never deleted while they are open.
+
+Daily digest and **Digest only** are not available yet. The server refuses
+`digest_only` for Automation.
 
 ## Markdown rendering
 

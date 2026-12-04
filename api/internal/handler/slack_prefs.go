@@ -1,57 +1,124 @@
 package handler
 
-// slack_prefs.go serves the owner's Slack notification preferences (PRD #4849): GET and PUT
+// slack_prefs.go serves the owner's Slack notification preferences (PRD #4849, #4850): GET and PUT
 // /api/me/slack/prefs. The routes are mounted RequireUser in mountSlackRoutes so the CLI works over
 // a uzc_ Bearer; the PUT additionally refuses the read-only admin_ro token class.
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/clitoken"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
+	"github.com/vtmocanu/uzi/api/internal/slacksvc"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// slackPrefsDTO maps a stored row to the wire shape, so the GET and the PUT never drift.
+// slackTZRefreshTimeout bounds the one best-effort Slack time zone fetch a PUT that sets quiet
+// hours may wait for. The save has already committed by then; a slow or failing Slack only means
+// the response shows the UTC fallback until the next fetch.
+const slackTZRefreshTimeout = 5 * time.Second
+
+// slackQuietClock renders a stored quiet time as "HH:MM"; a NULL time is "" (quiet hours off).
+func slackQuietClock(t pgtype.Time) string {
+	if !t.Valid {
+		return ""
+	}
+	minutes := t.Microseconds / int64(time.Minute/time.Microsecond)
+	return fmt.Sprintf("%02d:%02d", minutes/60, minutes%60)
+}
+
+// parseSlackQuietClock reads a quiet time sent as exactly "HH:MM": two digits, a colon, two
+// digits, 00:00 to 23:59. "7:00", "24:00", "22:00:00" and a time zone suffix are all refused, so
+// the stored value (minute precision, below 24:00) is the value that was sent.
+func parseSlackQuietClock(s string) (pgtype.Time, bool) {
+	if len(s) != 5 || s[2] != ':' {
+		return pgtype.Time{}, false
+	}
+	digit := func(c byte) (int, bool) { return int(c - '0'), c >= '0' && c <= '9' }
+	h1, ok1 := digit(s[0])
+	h2, ok2 := digit(s[1])
+	m1, ok3 := digit(s[3])
+	m2, ok4 := digit(s[4])
+	if !ok1 || !ok2 || !ok3 || !ok4 {
+		return pgtype.Time{}, false
+	}
+	hh, mm := h1*10+h2, m1*10+m2
+	if hh > 23 || mm > 59 {
+		return pgtype.Time{}, false
+	}
+	return pgtype.Time{Microseconds: int64(hh*60+mm) * int64(time.Minute/time.Microsecond), Valid: true}, true
+}
+
+// slackPrefsDTO maps a stored row to the wire shape with the UTC fallback zone: the PUT's own
+// upsert result carries no zone. A response that should carry the owner's zone is built from the
+// context row (slackPrefsFromContext).
 func slackPrefsDTO(row store.SlackNotifyPref) apitypes.SlackNotifyPrefsDTO {
+	dto := apitypes.DefaultSlackNotifyPrefs()
+	dto.Outcome = row.Outcome
+	dto.Progress = row.Progress
+	dto.Health = row.Health
+	dto.Automation = row.Automation
+	dto.QuietStart = slackQuietClock(row.QuietStart)
+	dto.QuietEnd = slackQuietClock(row.QuietEnd)
+	dto.DecisionsRespectQuiet = row.DecisionsRespectQuiet
+	return dto
+}
+
+// slackPrefsFromContext maps the one-read notification context (preferences, or the defaults when
+// none are saved, plus the owner's fenced Slack zone) to the wire shape, so the GET and the PUT
+// never drift. The echoed zone is what quiet hours are read in: the Slack zone when one is stored
+// for the current link and loads, else UTC.
+func slackPrefsFromContext(row store.GetSlackNotifyContextRow) apitypes.SlackNotifyPrefsDTO {
+	_, name, source := slacksvc.EffectiveTZ(row.FencedTz)
 	return apitypes.SlackNotifyPrefsDTO{
-		Outcome:    row.Outcome,
-		Progress:   row.Progress,
-		Health:     row.Health,
-		Automation: row.Automation,
+		Outcome:               row.Outcome,
+		Progress:              row.Progress,
+		Health:                row.Health,
+		Automation:            row.Automation,
+		QuietStart:            slackQuietClock(row.QuietStart),
+		QuietEnd:              slackQuietClock(row.QuietEnd),
+		DecisionsRespectQuiet: row.DecisionsRespectQuiet,
+		TZ:                    name,
+		TZSource:              source,
 	}
 }
 
-// GetMySlackPrefs returns the caller's own preferences, or the defaults (every class pings)
-// when none are saved. Identity is the session or token user, never the request.
+// GetMySlackPrefs returns the caller's own preferences, or the defaults (every class pings, no
+// quiet hours) when none are saved, with the zone their quiet hours are read in. Identity is the
+// session or token user, never the request.
 func (h *Handler) GetMySlackPrefs(w http.ResponseWriter, r *http.Request) {
 	user, ok := mw.UserFromContext(r.Context())
 	if !ok {
 		httpx.Error(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	row, err := h.q.GetSlackNotifyPrefs(r.Context(), user.ID)
+	row, err := h.q.GetSlackNotifyContext(r.Context(), user.ID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		httpx.JSON(w, http.StatusOK, apitypes.DefaultSlackNotifyPrefs())
 		return
 	}
 	if err != nil {
-		slog.Error("get slack notify prefs", "error", err)
+		slog.Error("get slack notify context", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	httpx.JSON(w, http.StatusOK, slackPrefsDTO(row))
+	httpx.JSON(w, http.StatusOK, slackPrefsFromContext(row))
 }
 
 // slackPrefAllowed lists the values each configurable class accepts over the API. digest_only is
-// admitted by the store CHECK but refused here until the digest work (#4850) lands.
+// admitted by the store CHECK but refused here until the daily digest lands (#4850 M2).
 var slackPrefAllowed = map[string][]string{
 	"outcome":    {apitypes.SlackNotifyPing, apitypes.SlackNotifyCardOnly},
 	"progress":   {apitypes.SlackNotifyPing, apitypes.SlackNotifyCardOnly},
@@ -74,9 +141,68 @@ func slackPrefParam(field string, v *string) (pgtype.Text, string) {
 	return pgtype.Text{}, field + " must be one of: " + allowed[0] + ", " + allowed[1]
 }
 
+// slackQuietParams validates the quiet-hours fields of a PUT and returns the upsert arguments.
+// Omitted (both nil) keeps the stored window. The two times are one setting: sending only one is
+// refused; both "" clears the window; otherwise each must be "HH:MM" and they must differ. The
+// message is empty when valid.
+func slackQuietParams(start, end *string) (setQuiet bool, qs, qe pgtype.Time, msg string) {
+	if start == nil && end == nil {
+		return false, pgtype.Time{}, pgtype.Time{}, ""
+	}
+	if start == nil || end == nil {
+		return false, pgtype.Time{}, pgtype.Time{}, "quiet_start and quiet_end must be sent together"
+	}
+	if *start == "" && *end == "" {
+		return true, pgtype.Time{}, pgtype.Time{}, ""
+	}
+	if (*start == "") != (*end == "") {
+		return false, pgtype.Time{}, pgtype.Time{}, "quiet_start and quiet_end must both be times, or both empty to turn quiet hours off"
+	}
+	qs, ok := parseSlackQuietClock(*start)
+	if !ok {
+		return false, pgtype.Time{}, pgtype.Time{}, "quiet_start must be a time as HH:MM, from 00:00 to 23:59"
+	}
+	qe, ok = parseSlackQuietClock(*end)
+	if !ok {
+		return false, pgtype.Time{}, pgtype.Time{}, "quiet_end must be a time as HH:MM, from 00:00 to 23:59"
+	}
+	if qs == qe {
+		return false, pgtype.Time{}, pgtype.Time{}, "quiet_start and quiet_end must be different times"
+	}
+	return true, qs, qe, ""
+}
+
+// slackTZNeedsFetch reports whether the owner's Slack zone has never been fetched for the Slack
+// account they are linked to now: the link is confirmed and no attempt (a stored zone, or a failed
+// fetch) is recorded for the current resolved id. Once an attempt exists the daily refresh is the
+// notifier's, not a settings save's.
+func slackTZNeedsFetch(row store.GetSlackNotifyContextRow) bool {
+	if !row.SlackLinkConfirmedAt.Valid || !row.SlackResolvedID.Valid || row.SlackResolvedID.String == "" {
+		return false
+	}
+	return !row.SlackTzFetchedAt.Valid || !row.SlackTzForID.Valid || row.SlackTzForID.String != row.SlackResolvedID.String
+}
+
+// refreshSlackTZAfterSave fetches the owner's Slack zone once, best effort, so the response to a
+// PUT that set quiet hours carries the zone they will be read in. It runs only when a refresher is
+// wired and the owner has no fetch attempt for the current Slack id (so repeated saves add no
+// fetches), bounded by slackTZRefreshTimeout; an error is logged and the response then shows the
+// fallback. It reports whether a fetch was attempted.
+func (h *Handler) refreshSlackTZAfterSave(ctx context.Context, userID uuid.UUID, row store.GetSlackNotifyContextRow) bool {
+	if h.slackTZRefresher == nil || !slackTZNeedsFetch(row) {
+		return false
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, slackTZRefreshTimeout)
+	defer cancel()
+	if err := h.slackTZRefresher(fetchCtx, userID); err != nil {
+		slog.Warn("refresh slack time zone after prefs save", "error", err)
+	}
+	return true
+}
+
 // PutMySlackPrefs saves a partial update of the caller's preferences: a field that is present
-// replaces that class, an omitted field keeps its stored value. Own-user only. An admin_ro (uza_)
-// token is refused because that token class is read-only.
+// replaces that setting, an omitted field keeps its stored value. Own-user only. An admin_ro
+// (uza_) token is refused because that token class is read-only.
 func (h *Handler) PutMySlackPrefs(w http.ResponseWriter, r *http.Request) {
 	user, ok := mw.UserFromContext(r.Context())
 	if !ok {
@@ -88,17 +214,22 @@ func (h *Handler) PutMySlackPrefs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Outcome    *string `json:"outcome"`
-		Progress   *string `json:"progress"`
-		Health     *string `json:"health"`
-		Automation *string `json:"automation"`
+		Outcome               *string `json:"outcome"`
+		Progress              *string `json:"progress"`
+		Health                *string `json:"health"`
+		Automation            *string `json:"automation"`
+		QuietStart            *string `json:"quiet_start"`
+		QuietEnd              *string `json:"quiet_end"`
+		DecisionsRespectQuiet *bool   `json:"decisions_respect_quiet"`
 	}
 	if err := httpx.DecodeJSONStrict(r, &req); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if req.Outcome == nil && req.Progress == nil && req.Health == nil && req.Automation == nil {
-		httpx.Error(w, http.StatusBadRequest, "at least one of outcome, progress, health or automation is required")
+	if req.Outcome == nil && req.Progress == nil && req.Health == nil && req.Automation == nil &&
+		req.QuietStart == nil && req.QuietEnd == nil && req.DecisionsRespectQuiet == nil {
+		httpx.Error(w, http.StatusBadRequest,
+			"at least one of outcome, progress, health, automation, quiet_start with quiet_end, or decisions_respect_quiet is required")
 		return
 	}
 	var arg store.UpsertSlackNotifyPrefsParams
@@ -120,11 +251,40 @@ func (h *Handler) PutMySlackPrefs(w http.ResponseWriter, r *http.Request) {
 		}
 		*f.out = param
 	}
+	setQuiet, quietStart, quietEnd, msg := slackQuietParams(req.QuietStart, req.QuietEnd)
+	if msg != "" {
+		httpx.Error(w, http.StatusBadRequest, msg)
+		return
+	}
+	arg.SetQuiet, arg.QuietStart, arg.QuietEnd = setQuiet, quietStart, quietEnd
+	if req.DecisionsRespectQuiet != nil {
+		arg.DecisionsRespectQuiet = pgtype.Bool{Bool: *req.DecisionsRespectQuiet, Valid: true}
+	}
 	row, err := h.q.UpsertSlackNotifyPrefs(r.Context(), arg)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23514" {
+			// A CHECK refused the final row: a concurrent save left a combination the table does not
+			// allow. Nothing was written; the owner reloads and saves again.
+			httpx.Error(w, http.StatusConflict, "your Slack notification settings changed while saving; reload and try again")
+			return
+		}
 		slog.Error("upsert slack notify prefs", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	httpx.JSON(w, http.StatusOK, slackPrefsDTO(row))
+	// The save committed. Read the owner's zone (one read), fetching it from Slack first when this
+	// save set quiet hours and no fetch was ever tried for their current Slack account. A read that
+	// fails after a committed save is not an error to the owner: the response then carries the
+	// saved preferences with the UTC fallback zone.
+	ctxRow, err := h.q.GetSlackNotifyContext(r.Context(), user.ID)
+	if err == nil && setQuiet && quietStart.Valid && h.refreshSlackTZAfterSave(r.Context(), user.ID, ctxRow) {
+		ctxRow, err = h.q.GetSlackNotifyContext(r.Context(), user.ID)
+	}
+	if err != nil {
+		slog.Error("read slack notify context after prefs save", "error", err)
+		httpx.JSON(w, http.StatusOK, slackPrefsDTO(row))
+		return
+	}
+	httpx.JSON(w, http.StatusOK, slackPrefsFromContext(ctxRow))
 }
