@@ -78,9 +78,10 @@ type laneCreationStore struct {
 }
 
 // TestProviderLaneFakeCreationAdmission is the CheckerLane (plan/code checker) admission over the
-// in-memory store, where no transaction exists (PRD #4574 M2): Refused keeps its refusal, a Vendor
-// decision inserts (Claude checker) or fails closed on the fake credential (Codex checker), and ONLY a
-// Provider decision (a selected Codex source on a Codex checker) is errProviderCreateRequiresTx. Each row
+// in-memory store, where no transaction exists (PRD #4574 M2, PRD #4322 M2): a missing or unknown engine
+// keeps its refusal, a Vendor decision inserts (Claude checker) or fails closed on the fake credential
+// (Codex checker), and ONLY a Provider decision (a selected source for the checker's own engine: a Codex
+// source on a Codex checker, a Claude source on a Claude checker) is errProviderCreateRequiresTx. Each row
 // asserts the exact error AND the insert count.
 func TestProviderLaneFakeCreationAdmission(t *testing.T) {
 	for _, tc := range []struct {
@@ -92,7 +93,7 @@ func TestProviderLaneFakeCreationAdmission(t *testing.T) {
 	}{
 		{name: "missing explicit", want: ErrProviderLaneUnsupported},
 		{name: "unknown explicit", explicit: laneHarness("unknown"), want: ErrProviderLaneUnsupported},
-		{name: "claude selected", explicit: laneHarness(HarnessClaude), row: store.GetUserProviderLaneSourcesRow{ClaudeProviderID: pgtype.UUID{Bytes: uuid.New(), Valid: true}}, want: ErrProviderLaneUnsupported, queries: 1},
+		{name: "claude selected claude is a provider decision that needs a transaction", explicit: laneHarness(HarnessClaude), row: store.GetUserProviderLaneSourcesRow{ClaudeProviderID: pgtype.UUID{Bytes: uuid.New(), Valid: true}}, want: errProviderCreateRequiresTx, queries: 1},
 		{name: "codex selected claude allowed", explicit: laneHarness(HarnessClaude), row: store.GetUserProviderLaneSourcesRow{CodexProviderID: pgtype.UUID{Bytes: uuid.New(), Valid: true}}, queries: 1, inserts: 1},
 		{name: "codex selected codex is a provider decision that needs a transaction", explicit: laneHarness(HarnessCodex), row: store.GetUserProviderLaneSourcesRow{CodexProviderID: pgtype.UUID{Bytes: uuid.New(), Valid: true}}, want: errProviderCreateRequiresTx, queries: 1},
 		{name: "neither claude allowed", explicit: laneHarness(HarnessClaude), queries: 1, inserts: 1},

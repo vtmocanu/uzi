@@ -246,7 +246,10 @@ RUN SQLC_PIN="$(awk -F '"' '/^SQLC_LINUX_AMD64_VERSION=/{print $2}' /tmp/worker-
 # installed there too and used). GOFLAGS=-buildvcs=false avoids VCS stamping. The trailing
 # `gitleaks version` is a fail-closed BUILD-time check (mirrors the toolchain guard idiom) so a
 # broken install fails the BUILD, not every run. Pinned to the same version as the repo's gate:repo
-# scan (Taskfile.yml GITLEAKS_VERSION / scripts/scan-secrets.sh; Renovate moves all three). CI-verified: this image build cannot run in
+# scan (Taskfile.yml GITLEAKS_VERSION; scripts/scan-secrets.sh takes the version as an argument). Renovate moves the three
+# gitleaks pins (this one, the other worker template's and Taskfile.yml's); the vendored rule-id list in
+# agent/src/gitleaks-rule-ids.ts must then be regenerated with scripts/gen-gitleaks-rule-ids.sh (enforced by
+# agent/test/gitleaks-rule-ids.test.ts). CI-verified: this image build cannot run in
 # the worker itself. MIRRORED in templates/jvm (jvm is NOT `FROM base`) — keep in lockstep.
 # renovate: datasource=github-releases depName=gitleaks/gitleaks
 RUN GOFLAGS=-buildvcs=false GOBIN=/usr/local/bin go install github.com/zricethezav/gitleaks/v8@v8.30.1 && gitleaks version
@@ -527,6 +530,9 @@ COPY agent/src ./src
 # and build date; the chat system prompt points the model at it.
 ARG UZI_SRC_SHA=
 COPY . /opt/uzi-src
+# Used only by the dedicated holdout worker entrypoint. Build offline from
+# the exact release source so workers never acquire an executable at runtime.
+RUN cd /opt/uzi-src/api && GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 /opt/uzi-toolchain/bin/go build -mod=readonly -trimpath -buildvcs=false -o /usr/local/bin/uzi-holdout-acquire ./cmd/uzi-holdout-acquire && chmod 0555 /usr/local/bin/uzi-holdout-acquire
 RUN python3 /opt/uzi-src/scripts/check-worker-toolchain.py \
       --installed-go "$(/opt/uzi-toolchain/bin/go version)" --arch "$TARGETARCH"
 RUN printf 'uzi source baked into the worker image (PRD #39 chat)\ncommit: %s\nbuilt:  %s\n' \

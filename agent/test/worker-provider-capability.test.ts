@@ -5,7 +5,7 @@ import type { RunRunner } from "../src/runner.js";
 import type { ChatRunner } from "../src/chat-runner.js";
 import type { JudgeRunner } from "../src/judge-runner.js";
 import type { ReviewRunner } from "../src/review-runner.js";
-import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "../src/provider-binding.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "../src/provider-binding.js";
 
 // PRD #4320 / #4505: the pinned Claude CLI follows gateway redirects (see the PRD Decision Log), and
 // that risk was accepted on 2026-11-19 (ADR-4320), so the worker advertises claude_provider_v1 on
@@ -93,6 +93,32 @@ it("codex_provider_checker_v1 is advertised only with the Codex harness, a cross
     ["no cross-check slot", await registeredCaps(true, { slots: 0, runner: true })],
     ["no cross-check runner", await registeredCaps(true, { slots: 1, runner: false })],
   ] as const) assert.equal(caps.includes("codex_provider_checker_v1"), false, label);
+});
+
+// PRD #4322 M2: the Claude provider checker path ships in this image; claude_provider_checker_v1 needs a
+// cross-check slot AND a runner, and (unlike the Codex checker capability) has no Codex harness gate.
+it("claude_provider_checker_v1 is advertised with a cross-check slot and a runner, whatever the default harness", async () => {
+  for (const advertise of [false, true]) {
+    const caps = await registeredCaps(advertise, { slots: 1, runner: true });
+    assert.equal(caps.includes(CLAUDE_PROVIDER_CHECKER_CAPABILITY), true, `harness advertise=${advertise}`);
+    assert.equal(caps.includes("claude_provider_checker_v1"), true, `harness advertise=${advertise}`);
+    assert.equal(caps.includes(CLAUDE_PROVIDER_CAPABILITY), true, "the checker capability rides with claude_provider_v1");
+    // The Codex checker capability keeps its own harness gate, unchanged by the Claude one.
+    assert.equal(caps.includes("codex_provider_checker_v1"), advertise, `codex checker, harness advertise=${advertise}`);
+  }
+});
+
+it("claude_provider_checker_v1 is not advertised without a cross-check slot or without a runner", async () => {
+  for (const advertise of [false, true]) {
+    for (const [label, crossCheck] of [
+      ["no cross-check slot", { slots: 0, runner: true }],
+      ["no cross-check runner", { slots: 1, runner: false }],
+      ["neither", { slots: 0, runner: false }],
+    ] as const) {
+      const caps = await registeredCaps(advertise, crossCheck);
+      assert.equal(caps.includes("claude_provider_checker_v1"), false, `${label}, harness advertise=${advertise}`);
+    }
+  }
 });
 
 it("a worker without the Codex harness does not advertise codex_provider_v1", async () => {

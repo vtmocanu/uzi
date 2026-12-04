@@ -148,9 +148,11 @@ func TestCodexProviderPlacementMatrixLiveDB(t *testing.T) {
 func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	ctx, dsn := standIsolatedDB(t, "codex_placement_")
 	// The fixtures need the head schema (model_providers columns added after 00523), so the database
-	// is migrated to the head; the test then steps the placement function back: the checker Down
-	// lands on 00545's definition, the 00545 Down on 00544's, the 00544 Down on 00534's, then the 00523 Down lands on 00521's
-	// definition (00534's own Down is not exercised here).
+	// is migrated to the head; the test then steps the placement function back: the Claude checker
+	// Down lands on the user-scope migration's definition, the user-scope Down on the Codex checker
+	// migration's, the Codex checker Down on 00545's definition, the 00545 Down on 00544's, the 00544
+	// Down on 00534's, then the 00523 Down lands on 00521's definition (00534's own Down is not
+	// exercised here). The replay then walks the chain forward to the live head.
 	if err := store.Migrate(ctx, dsn); err != nil {
 		t.Fatal(err)
 	}
@@ -170,12 +172,39 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	const definition = `SELECT pg_get_functiondef('fn_placement_admitting_workers(runs,text,timestamptz,timestamptz,interval,boolean,text[])'::regprocedure)`
-	// liveHead is the live definition, read before any Down is applied. It is the 00561 definition
-	// (the run_env_v2 clause over fn_run_env_capability_ok); the user-scope Down lands on the
-	// checker migration's definition, which is the head the rest of the chain steps back from.
+	// liveHead is the live definition, read before any Down is applied. It is the Claude checker
+	// migration's definition (the Claude checker clause on the user-scope definition). The Claude
+	// checker Down lands on userScopeHead, the user-scope definition with the run_env_v2 clause over
+	// fn_run_env_capability_ok; the user-scope Down then lands on the Codex checker migration's
+	// definition, which is the head the rest of the chain steps back from. Both migrations are looked
+	// up by name, so a renumber on landing does not break the test.
 	var liveHead string
 	if err := tx.QueryRow(ctx, definition).Scan(&liveHead); err != nil {
 		t.Fatal(err)
+	}
+	const claudeCheckerClause = " AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities))"
+	userScopeHead := strings.Replace(liveHead, claudeCheckerClause, "", 1)
+	if userScopeHead == liveHead {
+		t.Fatal("live head definition carries no claude_provider_checker_v1 clause")
+	}
+	claudeCheckerMigration := migrationFileBySuffix(t, "_placement_claude_provider_checker_capability.sql")
+	for _, stmt := range migrationDownStatements(t, claudeCheckerMigration) {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var afterClaudeCheckerDown string
+	if err := tx.QueryRow(ctx, definition).Scan(&afterClaudeCheckerDown); err != nil {
+		t.Fatal(err)
+	}
+	if afterClaudeCheckerDown != userScopeHead {
+		t.Fatal("Claude checker Down did not restore exactly the user-scope definition")
+	}
+	// The Claude checker Down leaves the user-scope helpers alone: the placement function it restores
+	// still calls them, and only the user-scope Down drops them.
+	var userScopeHelpers int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM pg_proc WHERE proname IN ('fn_run_env_capability_ok', 'fn_run_env_effective_versions')`).Scan(&userScopeHelpers); err != nil || userScopeHelpers != 2 {
+		t.Fatalf("helper functions after the Claude checker Down: %d (%v), want both left in place", userScopeHelpers, err)
 	}
 	userScopeMigration := migrationFileBySuffix(t, "_run_env_user_scope.sql")
 	for _, stmt := range migrationDownStatements(t, userScopeMigration) {
@@ -187,7 +216,7 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	if err := tx.QueryRow(ctx, definition).Scan(&head); err != nil {
 		t.Fatal(err)
 	}
-	if head == liveHead || !strings.Contains(head, "'run_env_v1' = ANY(w.protocol_capabilities)") || strings.Contains(head, "fn_run_env_capability_ok") {
+	if head == userScopeHead || !strings.Contains(head, "'run_env_v1' = ANY(w.protocol_capabilities)") || strings.Contains(head, "fn_run_env_capability_ok") {
 		t.Fatal("user-scope Down did not restore the run_env_v1 claim clause")
 	}
 	// The helpers the 00561 Up created are gone after its Down, and a retried Up recreates them.
@@ -377,8 +406,19 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	if err := tx.QueryRow(ctx, definition).Scan(&restored); err != nil {
 		t.Fatal(err)
 	}
+	if restored != userScopeHead {
+		t.Fatal("user-scope Up did not restore the exact user-scope definition")
+	}
+	for _, stmt := range migrationUpStatements(t, claudeCheckerMigration) {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.QueryRow(ctx, definition).Scan(&restored); err != nil {
+		t.Fatal(err)
+	}
 	if restored != liveHead {
-		t.Fatal("user-scope Up did not restore the exact live head definition")
+		t.Fatal("Claude checker Up did not restore the exact live head definition")
 	}
 }
 

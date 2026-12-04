@@ -37722,6 +37722,8 @@ describe("CodexExecutor prompts: run variables", () => {
       assert.match(prompt, /<run_env_[0-9a-f]+>/);
       assert.ok(prompt.includes("DB_PASSWORD") && prompt.includes("login"));
       assert.ok(!prompt.includes(SECRET));
+      // Issue #4919: a listed secret carries the fixed no-write rule on the Codex lead prompt too.
+      assert.ok(prompt.includes("Never write a secret variable's value, or output containing it, into a file, fixture, snapshot or commit message"));
       assert.ok(prompt.includes('"eu west"'));
       const block = prompt.slice(prompt.indexOf("<run_env_"), prompt.indexOf("</run_env_"));
       for (const bad of [ESC, "\r", "‮", "⁦", "​", "[31m"]) assert.ok(!block.includes(bad), JSON.stringify(bad));
@@ -39084,6 +39086,98 @@ describe("M2 provider executor composition", () => {
     assert.equal(rec(rig.transport.requests.find(r => r.method === "turn/start")!.params).model, "corp-code");
     assert.equal(posts[0]!.requested_model, "corp-code");
     assert.equal(posts[1]!.observed_model, "corp-code");
+  });
+
+  // PRD #4322 D24: a Codex provider lead reports, as its requested model, the TARGET of the map slot it
+  // resolves to, which is the model the thread and turn requests carry on the wire. The server's lead
+  // identity reads that reported value, so it must never be the slot key or the default slot's target
+  // when the lead is on another slot. The default responder echoes the model thread/start received, so
+  // the observed row is the wire model as the fake provider saw it.
+  type TargetMap = Record<string, { model: string; context_window: number }>;
+  const target = (model: string) => ({ model, context_window: 32768 });
+  async function providerLeadRun(modelMap: TargetMap, config: ClaimConfig) {
+    const binding = createCodexProviderExecutionAuthority({ ...providerClaim(), model_map: modelMap as never });
+    const posts: LeadConfigReportBody[] = [];
+    const { logger } = recordingLogger();
+    const reporter = new LeadConfigReporter({
+      client: { async recordLeadConfig(_id, body) { posts.push(structuredClone(body)); return { kind: "ok" }; } },
+      runId: "run-1", claimGeneration: 5, active: leadConfigActive(config), logger,
+    });
+    const rig = makeRig();
+    rig.transport.push(threadStarted()).push(signalDone()).push(turnCompleted()).end();
+    const { ctx } = makeCtx({ config, leadConfig: reporter });
+    await withTimeout(makeExecutor(rig, binding, logger).run(ctx), 3000, "provider lead D24 run");
+    const wire = (method: string) => rig.transport.requests.filter(r => r.method === method).map(r => rec(r.params).model);
+    return { posts, threadModels: wire("thread/start"), turnModels: wire("turn/start") };
+  }
+  function assertReportedIsWire(run: Awaited<ReturnType<typeof providerLeadRun>>, expected: string, never: readonly string[], label: string): void {
+    assert.deepEqual(run.threadModels, [expected], `${label}: thread/start carries the slot's target`);
+    assert.deepEqual(run.turnModels, [expected], `${label}: turn/start carries the slot's target`);
+    assert.equal(run.posts.length, 2, `${label}: requested and observed rows reached the report client`);
+    for (const [i, p] of run.posts.entries()) {
+      assert.equal(p.requested_model, run.turnModels[0], `${label}: row ${i} reports the model sent on the wire`);
+      assert.equal(p.requested_model, expected, `${label}: row ${i} reports the slot's target`);
+      for (const other of never) assert.notEqual(p.requested_model, other, `${label}: row ${i} is not ${other}`);
+    }
+  }
+
+  for (const source of ["run_override", "schedule_pin", "user_default"] as const) {
+    it(`D24 a provider lead on a non-default slot (${source}) reports that slot's target, not the default's target or the slot key`, async () => {
+      const map = { default: target("corp-small"), "gpt-6-sol": target("corp-large") };
+      const run = await providerLeadRun(map, { default_model: "gpt-6-sol", default_model_source: source, default_effort_source: "builtin" });
+      assertReportedIsWire(run, "corp-large", ["corp-small", "gpt-6-sol", "default"], `slot gpt-6-sol ${source}`);
+      assert.equal(run.posts[0]!.requested_model_source, source);
+    });
+  }
+
+  it("D24 control: a provider lead on the default slot reports the default's target", async () => {
+    const map = { default: target("corp-small"), "gpt-6-sol": target("corp-large") };
+    const run = await providerLeadRun(map, { default_model: "gpt-6-astra", default_model_source: "user_default", default_effort_source: "builtin" });
+    assertReportedIsWire(run, "corp-small", ["corp-large", "gpt-6-astra", "default"], "default slot");
+  });
+
+  it("D24 collision: a slot key equal to another entry's target still reports the wire model, never a re-resolved one", async () => {
+    // default's target is the string "gpt-6-sol", which is also a slot key whose target is "corp-large".
+    const map = { default: target("gpt-6-sol"), "gpt-6-sol": target("corp-large") };
+    // The lead on the default slot sends "gpt-6-sol" on the wire; resolving that reported value as a key would say "corp-large".
+    const onDefault = await providerLeadRun(map, { default_model: "gpt-6-astra", default_model_source: "user_default", default_effort_source: "builtin" });
+    assertReportedIsWire(onDefault, "gpt-6-sol", ["corp-large", "gpt-6-astra", "default"], "collision, lead on default");
+    // The lead on the gpt-6-sol slot sends "corp-large".
+    const onSlot = await providerLeadRun(map, { default_model: "gpt-6-sol", default_model_source: "run_override", default_effort_source: "builtin" });
+    assertReportedIsWire(onSlot, "corp-large", ["gpt-6-sol", "default"], "collision, lead on the gpt-6-sol slot");
+  });
+
+  it("D24 a plan phase on a non-default slot and an implement phase on the default slot each report their own wire model", async () => {
+    const map = { default: target("corp-small"), "gpt-6-sol": target("corp-large") };
+    const config: ClaimConfig = {
+      default_model: "gpt-6-astra", default_model_source: "user_default", default_effort_source: "builtin",
+      plan_phase: { model: "gpt-6-sol", model_source: "run_override" },
+    };
+    const binding = createCodexProviderExecutionAuthority({ ...providerClaim(), model_map: map as never });
+    const posts: LeadConfigReportBody[] = [];
+    const { logger } = recordingLogger();
+    const reporter = new LeadConfigReporter({
+      client: { async recordLeadConfig(_id, body) { posts.push(structuredClone(body)); return { kind: "ok" }; } },
+      runId: "run-1", claimGeneration: 5, active: leadConfigActive(config), logger,
+    });
+    const rig = makeMultiEpochRig([
+      epochResponder("th-plan", "tn-plan", (t, th, tn) => {
+        t.push(toolCall(1, "submit_plan", { plan_md: "PLAN" }, th, tn, "c-plan")).push(turnCompleted("completed", th, tn));
+      }),
+      epochResponder("th-plan", "tn-impl", (t, th, tn) => { t.push(signalDone(th, tn)).push(turnCompleted("completed", th, tn)); }),
+    ]);
+    const approve = { kind: "approve", selection: { status: "absent" } } as never;
+    const { ctx } = makeCtx({ config, leadConfig: reporter, planApproved: false, approvedPlan: undefined, gatePlan: async () => approve });
+    await withTimeout(makeExecutor(rig, binding, logger).run(ctx), 5000, "provider plan then implement D24 run");
+    const wire = (epoch: number, ...methods: string[]) => rig.epochs[epoch]!.transport.requests
+      .filter(r => methods.includes(r.method)).map(r => rec(r.params).model);
+    assert.deepEqual(wire(0, "thread/start", "turn/start"), ["corp-large", "corp-large"], "the plan epoch sends the non-default slot's target");
+    assert.deepEqual(wire(1, "thread/resume", "turn/start"), ["corp-small", "corp-small"], "the implement epoch sends the default slot's target");
+    for (const [phase, expected] of [["plan", "corp-large"], ["implement", "corp-small"]] as const) {
+      const rows = posts.filter(p => p.phase === phase);
+      assert.ok(rows.length >= 1, `${phase}: a requested row was reported`);
+      for (const p of rows) assert.equal(p.requested_model, expected, `${phase}: reports the model sent on the wire`);
+    }
   });
 
   it("refuses unmapped explicit models before login or vendor release", async () => {

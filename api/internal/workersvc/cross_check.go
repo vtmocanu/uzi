@@ -240,12 +240,19 @@ func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker,
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	retryQ := store.New(tx)
-	locked, err := retryQ.GetRunOwnedByWorkerForUpdate(ctx, store.GetRunOwnedByWorkerForUpdateParams{ID: leadID, WorkerID: pgconv.UUID(worker.ID)})
-	if err != nil || locked.UserID != worker.UserID || locked.ClaimGeneration != generation || locked.ClaimReleasedAt.Valid ||
-		locked.Harness != lead.Harness || !planCrossCheckLoopEnrolled(locked) ||
-		(locked.Status != "claimed" && locked.Status != "running") ||
-		validateCrossCheckContext(locked.IssueTitle, locked.IssueDescription) != nil {
-		return store.CrossCheck{}, ErrCrossCheckRefused
+	lockLead := func(q *store.Queries) (store.Run, error) {
+		locked, err := q.GetRunOwnedByWorkerForUpdate(ctx, store.GetRunOwnedByWorkerForUpdateParams{ID: leadID, WorkerID: pgconv.UUID(worker.ID)})
+		if err != nil || locked.UserID != worker.UserID || locked.ClaimGeneration != generation || locked.ClaimReleasedAt.Valid ||
+			locked.Harness != lead.Harness || !planCrossCheckLoopEnrolled(locked) ||
+			(locked.Status != "claimed" && locked.Status != "running") ||
+			validateCrossCheckContext(locked.IssueTitle, locked.IssueDescription) != nil {
+			return store.Run{}, ErrCrossCheckRefused
+		}
+		return locked, nil
+	}
+	locked, err := lockLead(retryQ)
+	if err != nil {
+		return store.CrossCheck{}, err
 	}
 	candidate.RequiredCapabilities = applyInferredCapabilityPolicy(locked, candidate.RequiredCapabilities)
 	candidate, digest, err = bindSemanticCheckerCandidate(ctx, retryQ, leadID, candidate)
@@ -268,9 +275,11 @@ func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker,
 		return store.CrossCheck{}, err
 	}
 	// Only the immutable retry/recover handling above and the lead's frozen binding are read before
-	// the create transaction. Whether a provider-bound lead (or a selected source) has a checker lane
-	// is decided once, in the create transaction under the shared secret-mutation lock
-	// (checkerLaneDecision); the closure re-asserts this binding against the locked lead.
+	// the create transaction. The checker lane is decided once, in the create transaction under the
+	// shared secret-mutation lock (checkerLaneDecision), from the owner's sources and the checker's
+	// engine: the lane no longer reads the lead's binding. The closure only re-asserts the binding
+	// read here against the locked lead, as a fail-closed fence (a lead whose binding changed between
+	// the read and the lock is refused).
 	leadProviderBound := providerBoundRun(locked)
 	_, _, err = s.preparePlanCrossCheckRound(ctx, retryQ, locked, worker, round)
 	if err != nil {
@@ -308,18 +317,13 @@ func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker,
 		if !ok {
 			return store.Run{}, ErrCrossCheckRefused
 		}
-		locked, e := txq.GetRunOwnedByWorkerForUpdate(ctx, store.GetRunOwnedByWorkerForUpdateParams{ID: leadID, WorkerID: pgconv.UUID(worker.ID)})
+		locked, e := lockLead(txq)
 		if e != nil {
-			return store.Run{}, ErrCrossCheckRefused
-		}
-		if locked.UserID != worker.UserID || locked.ClaimGeneration != generation || locked.Harness != lead.Harness ||
-			!planCrossCheckLoopEnrolled(locked) || locked.ClaimReleasedAt.Valid ||
-			(locked.Status != "claimed" && locked.Status != "running") ||
-			validateCrossCheckContext(locked.IssueTitle, locked.IssueDescription) != nil {
-			return store.Run{}, ErrCrossCheckRefused
+			return store.Run{}, e
 		}
 		if providerBoundRun(locked) != leadProviderBound {
-			// The lane decision was taken over a different lead binding: Refused.
+			// The lead's binding changed after it was read: fail closed (the lane decision itself does not
+			// read the binding).
 			return store.Run{}, ErrProviderLaneUnsupported
 		}
 		candidate.RequiredCapabilities = applyInferredCapabilityPolicy(locked, candidate.RequiredCapabilities)
@@ -387,15 +391,44 @@ func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker,
 			return store.Run{}, fmt.Errorf("freeze owner steering: %w", e)
 		}
 		return child, nil
-	}, harnessCreationOrigin{CheckerLane: true, LeadProviderBound: leadProviderBound}) // checkerLaneDecision, under the shared secret lock.
+	}, harnessCreationOrigin{CheckerLane: true}) // checkerLaneDecision, under the shared secret lock.
 	if errors.Is(err, errRetry) {
 		return existing, nil
 	}
-	if errors.Is(err, ErrNoCredentialForHarness) || errors.Is(err, ErrHarnessCredentialDisabled) ||
-		errors.Is(err, ErrProviderLaneUnsupported) || errors.Is(err, errProviderCreateRequiresTx) || errors.Is(err, ErrProviderSourceUnusable) {
-		// A refused provider selection or frozen provider lead has the same non-pass as a missing
-		// checker credential gives, so the plan fails closed to the human gate, never auto-approves.
+	if errors.Is(err, ErrProviderLaneUnsupported) || errors.Is(err, errProviderCreateRequiresTx) {
 		return store.CrossCheck{}, ErrCrossCheckUnavailable
+	}
+	if errors.Is(err, ErrNoCredentialForHarness) || errors.Is(err, ErrHarnessCredentialDisabled) ||
+		errors.Is(err, ErrProviderSourceUnusable) {
+		// Source resolution can fail before the creation callback checks again for a prior attempt.
+		// Recover an exact concurrent submission under the same lead ownership fence as preflight.
+		replayTx, e := s.txBeginner.Begin(ctx)
+		if e != nil {
+			return store.CrossCheck{}, e
+		}
+		defer func() { _ = replayTx.Rollback(ctx) }()
+		replayQ := store.New(replayTx)
+		replayLead, e := lockLead(replayQ)
+		if e != nil {
+			return store.CrossCheck{}, e
+		}
+		if providerBoundRun(replayLead) != leadProviderBound {
+			return store.CrossCheck{}, ErrCrossCheckUnavailable
+		}
+		prior, e := replayQ.GetExactPlanCrossCheck(ctx, store.GetExactPlanCrossCheckParams{LeadRunID: leadID, Round: round})
+		if errors.Is(e, pgx.ErrNoRows) {
+			return store.CrossCheck{}, ErrCrossCheckUnavailable
+		}
+		if e != nil {
+			return store.CrossCheck{}, e
+		}
+		if !priorMatches(prior, generation, digest, legacyDigest) {
+			return store.CrossCheck{}, priorMismatchError(nonIssue, legacyOK)
+		}
+		if e = replayTx.Commit(ctx); e != nil {
+			return store.CrossCheck{}, e
+		}
+		return prior, nil
 	}
 	if err != nil {
 		return store.CrossCheck{}, fmt.Errorf("create plan cross-check: %w", err)

@@ -476,6 +476,14 @@ describe("RecoveryCoordinator — all six code-publishing profiles reach the cap
     assert.equal(CODE_PUBLISHING_KINDS.size, 6);
   });
 
+  it("does not admit holdouts to archive recovery", async () => {
+    const client = new FakeClient();
+    const coord = makeCoordinator({ client });
+    assert.equal(await coord.pin({ runId: "run-holdout", sourceSha: H, kind: "eval_holdout", branch: "b" }), undefined);
+    assert.deepEqual(await coord.inspect("run-holdout"), []);
+    assert.equal(client.reserveCalls.length, 0);
+  });
+
   it("pins and captures for each of the six kinds", async () => {
     const client = new FakeClient();
     const git = new FakeGit();

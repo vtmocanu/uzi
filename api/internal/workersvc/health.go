@@ -516,7 +516,7 @@ func (s *Service) healthCustodyOwners(ctx context.Context, runs []store.ListActi
 	seen := make(map[uuid.UUID]struct{})
 	var owners []uuid.UUID
 	for _, r := range runs {
-		if r.Status != "queued" || r.Kind == "cross_check" {
+		if r.Status != "queued" || r.Kind == "cross_check" || r.Kind == runkind.EvalHoldout {
 			continue
 		}
 		if _, exists := seen[r.UserID]; !exists {
@@ -783,6 +783,9 @@ func isReserveHoldReason(reason string) bool {
 // self-clear. Exactly one flag per run; the running-run priority is inside
 // runningTarget.
 func (s *Service) healthTargetFor(ctx context.Context, now time.Time, r store.ListActiveRunsForHealthRow, th healthThresholds) (string, string) {
+	if r.Kind == runkind.EvalHoldout {
+		return healthOK, ""
+	}
 	// Issue #1994: a journaled-but-undelivered outcome means the agent already stopped, so this rung
 	// outranks the approval guard and runningTarget's looping/stalled arms (those signals are stale).
 	// A NULL since (no current-owner, current-generation, unexpired pending row) never fires it.
@@ -1798,9 +1801,10 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 			if r.Kind == runkind.Job && r.Harness == harnessClaude {
 				return reasonNoProviderJobCapableWorker
 			}
-			// A provider-bound Codex plan or code checker (PRD #4574 M2) reads this generic reason: no
-			// dedicated string exists for codex_provider_checker_v1, which the same count requires for kind
-			// cross_check. The cross-check rungs below are never reached for such a run while this count is 0.
+			// A provider-bound plan or code checker, Codex (PRD #4574 M2) or Claude (PRD #4322 M2, D27),
+			// reads this generic reason: no dedicated string exists for codex_provider_checker_v1 or
+			// claude_provider_checker_v1, which the same count requires for kind cross_check. The
+			// cross-check rungs below are never reached for such a run while this count is 0.
 			return reasonNoProviderCapableWorker
 		}
 	}

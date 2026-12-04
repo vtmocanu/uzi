@@ -14,6 +14,8 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/forgecred"
 	"github.com/vtmocanu/uzi/api/internal/pushbroker"
 	"github.com/vtmocanu/uzi/api/internal/secretscrub"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -49,7 +51,11 @@ const (
 	// interval for up to budget: the agent's shutdown checkpoint sink is one-shot, so a skip
 	// under brief contention would lose a cancelled run's last checkpoint. The budget is a small
 	// share of the agent's whole shutdown publish budget (shutdownPublishTimeoutMs, 15s by
-	// default in agent/src/runner.ts), which also covers its scan and the push itself.
+	// default in agent/src/runner.ts), which also covers its scan and the push itself. The
+	// same shutdown checkpoint may first wait up to livePublishSlotWaitDefault (3s) for the
+	// live upload slot (AcquireLivePublishSlot), so up to 3s for the slot plus this 3s of lock
+	// retry share that 15s; a slot still taken after its wait is answered busy, and the one-shot
+	// sink does not retry it.
 	terminalPublishLockRetryBudget   = 3 * time.Second
 	terminalPublishLockRetryInterval = 200 * time.Millisecond
 )
@@ -316,6 +322,15 @@ func (s *Service) recordCheckpointRetention(ctx context.Context, runID uuid.UUID
 // at any time and any number of times: every step re-reads the record under the run's retention
 // lock, and a busy lock, an open hold or a missing seam leaves the ref in place.
 func (s *Service) SettleRetainedCheckpoint(runID uuid.UUID) {
+	s.dispatchSettle(runID, "")
+}
+
+// dispatchSettle is SettleRetainedCheckpoint for a caller that may name the publish that owes the
+// settle: publishID (empty when none) rides the settle's "broker settle start" and "broker settle
+// end" events (publish_trace.go), so a detached settle can be tied to the publication that
+// dispatched it. The events are logged from the detached goroutine; a settle that panics logs no
+// end.
+func (s *Service) dispatchSettle(runID uuid.UUID, publishID string) {
 	if !s.retentionWired() {
 		return
 	}
@@ -328,7 +343,10 @@ func (s *Service) SettleRetainedCheckpoint(runID uuid.UUID) {
 				slog.Error("checkpoint retention: settle panicked", "run", runID, "panic", secretscrub.Scrub(fmt.Sprint(r)))
 			}
 		}()
+		started := time.Now()
+		slog.Info("broker settle start", "publish_id", publishID, "run_id", runID.String())
 		s.settleRetainedCheckpoint(context.Background(), runID)
+		slog.Info("broker settle end", "publish_id", publishID, "run_id", runID.String(), "duration_ms", time.Since(started).Milliseconds())
 	})
 }
 
@@ -414,11 +432,16 @@ func (s *Service) forgeForRetention(ctx context.Context, runID uuid.UUID) (f ret
 	if err != nil || !s.forgeBaseURLAllowed(cloneHost) {
 		return retentionForge{}, "clone host is not allowlisted", false
 	}
-	botPAT, err := s.box.Open(rc.TokenCiphertext)
+	botPAT, err := forgecred.Open(s.box, rc.TokenCiphertext)
 	if err != nil {
 		return retentionForge{}, "bot PAT could not be decrypted", false
 	}
-	return retentionForge{cloneURL: cloneURL, username: rc.BotUsername, pat: string(botPAT)}, "", false
+	pat, _, err := forge.ResolveRepoGitCredentialWithExpiry(ctx, forge.Type(rc.ForgeType), rc.BaseUrl, string(botPAT),
+		forge.GitRepo{Path: rc.RepoPath, ID: rc.ForgeProjectID, CloneURL: cloneURL}, 20*time.Second)
+	if err != nil {
+		return retentionForge{}, "forge credential unavailable", false
+	}
+	return retentionForge{cloneURL: cloneURL, username: gitCredentialUsername(rc.ForgeType, rc.BotUsername, pat), pat: pat}, "", false
 }
 
 // retentionBookkeepingCtx is the context a retention record write runs on when it must land even
@@ -450,6 +473,13 @@ func retentionBookkeepingCtx(ctx context.Context) (context.Context, context.Canc
 	}
 	bctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 	return context.WithValue(bctx, retentionBookkeepingKey{}, true), cancel
+}
+
+// withRetentionDeadline marks ctx so the retention bookkeeping contexts derived from it share
+// ctx's own deadline instead of starting a fresh retentionRecordTimeout window. The replayed
+// server-side reject fan-out (#4868) uses it so its retention step stays inside its caller's budget.
+func withRetentionDeadline(ctx context.Context) context.Context {
+	return context.WithValue(ctx, retentionBookkeepingKey{}, true)
 }
 
 // retentionBookkeepingKey marks a retentionBookkeepingCtx context; retentionOpDeadlineKey carries

@@ -47,7 +47,7 @@ PATH="$FAKEBIN:$PATH"
 export PATH
 # Every scenario before the group section below runs with the group UNSET (the full
 # sweep), whatever the calling environment carries.
-unset UZI_STORE_IT_GROUP
+unset UZI_STORE_IT_GROUP UZI_STORE_IT_PKG UZI_STORE_IT_RUN
 
 fails=0
 
@@ -260,7 +260,27 @@ if [ "$pkg" = ./internal/store/... ]; then
     sub-skip) echo "    --- SKIP: $name/child (0.01s)" ;;
   esac
 fi
+case " $* " in *" ^TestFooLiveDB$ "*) name=TestFooLiveDB ;; esac
+case "$SCENARIO" in
+  focus-nonlivedb)
+    echo "=== RUN   TestUnitThing"; echo "--- PASS: TestUnitThing (0.01s)"
+    printf 'ok\t%s\t0.01s\n' "$root"; exit 0 ;;
+  focus-no-tests) printf 'ok\t%s\t0.01s [no tests to run]\n' "$root"; exit 0 ;;
+  focus-skip)
+    echo "=== RUN   TestFooLiveDB"; echo "--- SKIP: TestFooLiveDB (0.01s)"
+    printf 'ok\t%s\t0.01s\n' "$root"; exit 0 ;;
+  focus-mixed)
+    echo "=== RUN   $name"; echo "--- PASS: $name (0.01s)"
+    echo "=== RUN   TestUnitThing"; echo "--- PASS: TestUnitThing (0.01s)"
+    printf 'ok\t%s\t0.01s\n' "$root"; exit 0 ;;
+esac
 echo "=== RUN   $name"
+if [ "$SCENARIO" = focus-subtests ]; then
+  echo "=== RUN   $name/child_case"
+  echo "=== PAUSE $name/child_case"
+  echo "=== CONT  $name/child_case"
+  echo "    --- PASS: $name/child_case (0.01s)"
+fi
 echo "--- PASS: $name (0.01s)"
 printf 'ok\t%s\t0.01s\n' "$root"
 STUB
@@ -468,7 +488,7 @@ group_line() { # $1 dsn, $2 package, $3 timeout
 for scenario in group-unset group-workersvc group-rest group-rest-proof group-empty group-invalid group-workersvc-proof group-workersvc-checkpoint; do
   case_dir="$TMP/$scenario"
   mkdir -p "$case_dir"
-  group_env=(env -u UZI_STORE_IT_GROUP)
+  group_env=(env -u UZI_STORE_IT_GROUP -u UZI_STORE_IT_PKG -u UZI_STORE_IT_RUN)
   proof="" checkpoint=""
   case "$scenario" in
     group-workersvc) group_env=(env UZI_STORE_IT_GROUP=workersvc) ;;
@@ -527,6 +547,108 @@ for scenario in group-workersvc-missing group-workersvc-duplicate; do
   assert_case "workersvc group names the ALL_PKGS mismatch" grep -qF 'ALL_PKGS entries (want exactly 1)' "$case_dir/output"
   assert_case "workersvc ALL_PKGS mismatch starts no database" \
     bash -c '! grep -qs "^run " "$1"' _ "$case_dir/docker.log"
+done
+
+# Focused selection: UZI_STORE_IT_PKG / UZI_STORE_IT_RUN narrow the sweep to one
+# package and (optionally) a top-level regex; invalid combinations refuse with exit 2
+# before any docker call, and the LiveDB-only check runs after the tests.
+focus_env() { # $1 scenario, rest: extra env assignments
+  local sc="$1"; shift
+  # Defaults first, caller assignments after them: a later assignment wins in env.
+  env -u UZI_STORE_IT_GROUP -u UZI_STORE_IT_PKG -u UZI_STORE_IT_RUN \
+    UZI_TASK_CHECKPOINT_RECOVERY_E2E="" UZI_CODEX_REFRESH_LOSTREPLY_E2E="" \
+    UZI_HEARTBEAT_PROTOCOL_REFRESH_E2E="" UZI_CI_ARTIFACTS_E2E="" UZI_STALE_WORKER_CANCEL_E2E="" \
+    "$@" \
+    PATH="$READYBIN:$PATH" CASE_DIR="$case_dir" SCENARIO="$sc" TMPDIR="$case_dir" \
+    UZI_STORE_IT_PG_WAIT_SECS=1 bash "$SCRIPT"
+}
+for scenario in focus-store focus-store-run focus-subtests; do
+  case_dir="$TMP/$scenario"
+  mkdir -p "$case_dir"
+  run_re='LiveDB$' name=TestSweepLiveDB
+  focus_vars=(UZI_STORE_IT_PKG=store)
+  if [ "$scenario" != focus-store ]; then
+    run_re='^TestFooLiveDB$' name=TestFooLiveDB
+    focus_vars+=("UZI_STORE_IT_RUN=$run_re")
+  fi
+  rc=0
+  focus_env "$scenario" "${focus_vars[@]}" > "$case_dir/output" 2>&1 || rc=$?
+  dsn="$(cut -f1 "$case_dir/go.log" | head -n 1)"
+  printf '%s\ttest\t-buildvcs=false\t-count=1\t-v\t-race\t-p\t1\t-timeout\t45m\t-run\t%s\t./internal/store/...\n' \
+    "$dsn" "$run_re" > "$case_dir/expected"
+  assert_case "focused run issues exactly one go call with the selected -run" \
+    cmp -s "$case_dir/expected" "$case_dir/go.log"
+  assert_case "focused run exits zero" test "$rc" -eq 0
+  assert_case "focused banner present" grep -qF 'NOT the full LiveDB sweep' "$case_dir/output"
+  assert_case "focused run does not print the full-sweep success banner" \
+    test "$(grep -cF 'Store integration tests passed.' "$case_dir/output" || true)" -eq 0
+  assert_case "focused run reports the passing test" grep -qF -- "--- PASS: $name" "$case_dir/output"
+  assert_case "focused run lists the top-level test it ran" grep -qxF "Ran: $name" "$case_dir/output"
+  focus_log="$(awk '/^Log: / {print $2}' "$case_dir/output")"
+  assert_case "focused log retained" test -n "$focus_log" -a -f "$focus_log"
+  rm_count="$(grep -c '^rm ' "$case_dir/docker.log" || true)"
+  assert_case "focused cleanup runs once" test "$rm_count" -eq 1
+  assert_case "focused cleanup targets the started container" \
+    awk '/^run / { for (i=1; i<NF; i++) if ($i=="--name") name=$(i+1) }
+         /^rm / { if ($0 == "rm -f -v " name && name != "") found=1 }
+         END { exit !found }' "$case_dir/docker.log"
+done
+
+for scenario in focus-nonlivedb focus-mixed focus-no-tests focus-skip; do
+  case_dir="$TMP/$scenario"
+  mkdir -p "$case_dir"
+  focus_vars=(UZI_STORE_IT_PKG=store)
+  if [ "$scenario" = focus-skip ]; then focus_vars+=('UZI_STORE_IT_RUN=^TestFooLiveDB$'); fi
+  rc=0
+  focus_env "$scenario" "${focus_vars[@]}" > "$case_dir/output" 2>&1 || rc=$?
+  assert_case "invalid focused outcome exits nonzero" test "$rc" -ne 0
+  assert_case "invalid focused outcome suppresses success banners" \
+    test "$(grep -cE 'Store integration tests passed|Focused LiveDB selection passed' "$case_dir/output" || true)" -eq 0
+  failed_log="$(sed -n 's/^Focused log (retained): //p' "$case_dir/output")"
+  assert_case "failed focused run names its retained log" test -n "$failed_log"
+  assert_case "failed focused run's named log exists" test -f "$failed_log"
+  case "$scenario" in
+    focus-nonlivedb|focus-mixed)
+      assert_case "non-LiveDB top-level test is named" \
+        grep -qF 'focused selection ran non-LiveDB top-level test(s): TestUnitThing' "$case_dir/output" ;;
+    focus-no-tests)
+      assert_case "zero-match selection is named" \
+        grep -qF 'focused selection matched no top-level test' "$case_dir/output" ;;
+    focus-skip)
+      assert_case "skipped focused test fails the skip guard" \
+        grep -qF 'LiveDB: 0 passed, 1 skipped' "$case_dir/output"
+      assert_case "skipped focused test is not reported as zero-match" \
+        test "$(grep -cF 'focused selection matched no top-level test' "$case_dir/output" || true)" -eq 0 ;;
+  esac
+done
+
+focus_refusals=(
+  "focus-invalid:UZI_STORE_IT_PKG=foo"
+  "focus-empty:UZI_STORE_IT_PKG="
+  "focus-pattern:UZI_STORE_IT_PKG=../x"
+  "focus-fullpath:UZI_STORE_IT_PKG=./internal/store/..."
+  "focus-with-group:UZI_STORE_IT_PKG=store UZI_STORE_IT_GROUP=rest"
+  "run-without-pkg:UZI_STORE_IT_RUN=^TestFooLiveDB$"
+  "run-empty:UZI_STORE_IT_PKG=store UZI_STORE_IT_RUN="
+  "run-slash:UZI_STORE_IT_PKG=store UZI_STORE_IT_RUN=TestFooLiveDB/child"
+  "run-leading-slash:UZI_STORE_IT_PKG=store UZI_STORE_IT_RUN=/foo"
+)
+for opt in UZI_TASK_CHECKPOINT_RECOVERY_E2E UZI_CODEX_REFRESH_LOSTREPLY_E2E \
+  UZI_HEARTBEAT_PROTOCOL_REFRESH_E2E UZI_CI_ARTIFACTS_E2E UZI_STALE_WORKER_CANCEL_E2E; do
+  focus_refusals+=("focus-with-proof-$opt:UZI_STORE_IT_PKG=store $opt=1")
+done
+for entry in "${focus_refusals[@]}"; do
+  scenario="${entry%%:*}"
+  read -r -a focus_vars <<<"${entry#*:}"
+  case_dir="$TMP/$scenario"
+  mkdir -p "$case_dir"
+  rc=0
+  focus_env "$scenario" "${focus_vars[@]}" > "$case_dir/output" 2>&1 || rc=$?
+  assert_case "focused refusal exits 2" test "$rc" -eq 2
+  assert_case "focused refusal makes no docker call" \
+    bash -c '[ ! -s "$1" ]' _ "$case_dir/docker.log"
+  assert_case "focused refusal runs no Go" test ! -e "$case_dir/go.log"
+  assert_case "focused refusal is prefixed" grep -qF 'run-store-it:' "$case_dir/output"
 done
 
 if [ "$fails" -eq 0 ]; then

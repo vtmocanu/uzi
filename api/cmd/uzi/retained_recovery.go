@@ -108,6 +108,15 @@ func secretRemediationActiveDetail(r apitypes.RunDTO) bool {
 	return strOr(r.RecoveryWaitCause, "") == retainedRecoveryAdoptionFailedCause && adoptionFailedDetail(r) == recoveryDetailSecretRemediationActive
 }
 
+// appendAdoptionEvidenceTUI ends an adoption-failed pane with the historical recovery evidence and
+// then, for the two details that carry it (issue #4918), the remediation evidence wrapped to the pane's
+// row width. The finding is a value a narrow terminal may clip, so it comes last; every other detail
+// adds nothing.
+func appendAdoptionEvidenceTUI(lines []string, r apitypes.RunDTO) []string {
+	lines = append(lines, workerExhaustionEvidence(r)...)
+	return append(lines, remediationEvidenceTUILines(r)...)
+}
+
 func recoveryDecisionTUILines(r apitypes.RunDTO) []string {
 	if strOr(r.RecoveryWaitCause, "") == retainedRecoveryAdoptionFailedCause {
 		var guidance []string
@@ -157,7 +166,7 @@ func recoveryDecisionTUILines(r apitypes.RunDTO) []string {
 		lines = append(lines, guidance...)
 		if secretRemediationActiveDetail(r) {
 			lines = append(lines, "Cancel: uzi run cancel "+cellText(r.ID)+" (terminal)")
-			return append(lines, workerExhaustionEvidence(r)...)
+			return appendAdoptionEvidenceTUI(lines, r)
 		}
 		if adoptionFailedDetail(r) == recoveryDetailSourceEndDeclined {
 			lines = append(lines,
@@ -165,7 +174,7 @@ func recoveryDecisionTUILines(r apitypes.RunDTO) []string {
 				"Owner guarded attempt: uzi run resume "+cellText(r.ID),
 				"Cancel remains available: uzi run cancel "+cellText(r.ID)+" (terminal)",
 			)
-			return append(lines, workerExhaustionEvidence(r)...)
+			return appendAdoptionEvidenceTUI(lines, r)
 		}
 		lines = append(lines,
 			"Owner Resume or Cancel:",
@@ -174,7 +183,7 @@ func recoveryDecisionTUILines(r apitypes.RunDTO) []string {
 			"Resume requests an attempt; success is not assured.",
 			"Source/archive availability and latest edits unverified.",
 		)
-		return append(lines, workerExhaustionEvidence(r)...)
+		return appendAdoptionEvidenceTUI(lines, r)
 	}
 	if strOr(r.RecoveryWaitCause, "") == retainedContinuationUnwitnessedCause {
 		return append([]string{

@@ -113,9 +113,10 @@ func crossCheckCandidateInput(cc store.CrossCheck, semantic ...*apitypes.Semanti
 // singleFamilyCheckerCustody is the checker's credential custody rule (PRD #2149 D3,
 // PRD #2460): a child holds only its OWN family's credential. A codex child carries no
 // Anthropic token and EXACTLY ONE Codex credential source: the vendor Codex block, or (PRD
-// #4574 M2) a provider binding whose engine is codex. A claude child carries the Anthropic
-// token and no Codex credentials. Any other harness, or a child holding both or neither,
-// is refused, so a checker can never act as the lead's family.
+// #4574 M2) a provider binding whose engine is codex. A claude child carries no Codex
+// credentials and EXACTLY ONE Claude credential source: the Anthropic token, or (PRD #4322 M2)
+// a provider binding whose engine is claude. Any other harness, or a child holding both or
+// neither, is refused, so a checker can never act as the lead's family.
 func singleFamilyCheckerCustody(harness string, payload *ClaimPayload) bool {
 	switch harness {
 	case string(HarnessCodex):
@@ -124,9 +125,10 @@ func singleFamilyCheckerCustody(harness string, payload *ClaimPayload) bool {
 		}
 		return (payload.Secrets.Codex != nil) != (payload.Secrets.Provider != nil)
 	case string(HarnessClaude):
-		// PRD #4320 module 5: a checker child never holds a provider binding (cross-check has no
-		// provider support until PRD #4322); assembleClaim refuses a provider-bound child first.
-		return payload.Secrets.AnthropicOAuthToken != "" && payload.Secrets.Codex == nil && payload.Secrets.Provider == nil
+		if payload.Secrets.Codex != nil || (payload.Secrets.Provider != nil && payload.Secrets.Provider.Engine != harnessClaude) {
+			return false
+		}
+		return (payload.Secrets.AnthropicOAuthToken != "") != (payload.Secrets.Provider != nil)
 	}
 	return false
 }

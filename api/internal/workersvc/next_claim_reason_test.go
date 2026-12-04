@@ -336,7 +336,9 @@ func TestNextClaimReasonNeverSpeaksForStructurallyExcludedRuns(t *testing.T) {
 	apiKey := ncRun()
 	apiKey.Harness = harnessCodex
 	apiKey.CodexAuthMode = pgtype.Text{String: codexAuthModeAPIKey, Valid: true}
-	for name, run := range map[string]store.Run{"provider-bound": provider, "codex api key": apiKey} {
+	holdout := ncRun()
+	holdout.Kind = runkind.EvalHoldout
+	for name, run := range map[string]store.Run{"provider-bound": provider, "codex api key": apiKey, "holdout": holdout} {
 		if got := e.svc.NextClaimReason(run, snap); got != nil {
 			t.Errorf("%s: NextClaimReason = %+v, want nil", name, got)
 		}

@@ -91,6 +91,7 @@ var freshResumeExclude = []string{
 
 // freshResumeGoWriters are non-generated Go files that build a runs UPDATE by string.
 var freshResumeGoWriters = map[string]string{
+	"../evalsvc/holdout_provision.go":          "kind-excluded: cleanup locks one queued eval_holdout by ID (excluded by fn_fresh_resume_run_base)",
 	"../workersvc/milestone_reconciliation.go": "refuse: backed by the rule-1 raise",
 }
 

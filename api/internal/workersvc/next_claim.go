@@ -273,7 +273,7 @@ func (n *NextClaimSnapshot) loadCodex(ctx context.Context, q nextClaimCodexQueri
 // nothing.
 func (s *Service) LoadNextClaimSettling(ctx context.Context, snap *NextClaimSnapshot, runs []store.Run) error {
 	for _, r := range runs {
-		if r.Status != "paused" || (r.HoldReason.Valid && (r.HoldReason.String == holdCredentialsReset || r.HoldReason.String == "credential_disabled")) {
+		if r.Kind == runkind.EvalHoldout || r.Status != "paused" || (r.HoldReason.Valid && (r.HoldReason.String == holdCredentialsReset || r.HoldReason.String == "credential_disabled")) {
 			continue
 		}
 		settling, err := s.runHoldSettling(ctx, r.ID)
@@ -285,10 +285,10 @@ func (s *Service) LoadNextClaimSettling(ctx context.Context, snap *NextClaimSnap
 	return nil
 }
 
-// nextClaimExcluded reports a run the preview never speaks for: a provider-bound run (its credential
-// is a frozen provider key) and a Codex API-key run (structurally no subscription meter).
+// nextClaimExcluded keeps holdouts, provider-bound runs and Codex API-key runs
+// out of the credential preview.
 func nextClaimExcluded(run store.Run) bool {
-	return providerBoundRun(run) || (run.Harness == harnessCodex && run.CodexAuthMode.Valid && run.CodexAuthMode.String == codexAuthModeAPIKey)
+	return run.Kind == runkind.EvalHoldout || providerBoundRun(run) || (run.Harness == harnessCodex && run.CodexAuthMode.Valid && run.CodexAuthMode.String == codexAuthModeAPIKey)
 }
 
 // effectiveLimit is the percent at which the owner's reserve holds, or 100 with no threshold.

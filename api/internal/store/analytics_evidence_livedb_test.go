@@ -2759,7 +2759,7 @@ func (h *evHarness) reliabilityEvidence() (err error) {
 //	UZI_EVIDENCE_SUPPORTING=0   leave the supporting step, request shape and workloads out (default on)
 
 // evSupportingKinds is the kind list the handler passes, in the handler's fixed order.
-var evSupportingKinds = []string{runkind.CrossCheck, runkind.Judge, runkind.Chat, runkind.EvalTrial, runkind.EvalGrade}
+var evSupportingKinds = []string{runkind.CrossCheck, runkind.Judge, runkind.Chat, runkind.EvalTrial, runkind.EvalGrade, runkind.EvalHoldout}
 
 func evSupportingOn() bool { return os.Getenv("UZI_EVIDENCE_SUPPORTING") != "0" }
 

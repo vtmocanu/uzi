@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/capability"
+	"github.com/vtmocanu/uzi/api/internal/forgecred"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/secretopen"
@@ -155,9 +156,14 @@ func (s *Service) readGradePayload(ctx context.Context, worker store.Worker, run
 	if err != nil {
 		return nil, err
 	}
-	botPAT, err := s.box.Open(rc.TokenCiphertext)
+	botPAT, err := forgecred.Open(s.box, rc.TokenCiphertext)
 	if err != nil {
 		return nil, errCredentialUnavailable
+	}
+	// A grade claim ships the stored credential as the fetch credential, so an App
+	// connection is refused here, before its key material could become one.
+	if err := refuseAppForWorker(botPAT); err != nil {
+		return nil, err
 	}
 	payload := &ClaimPayload{
 		RunID: run.ID.String(), Kind: runkind.EvalGrade, Status: run.Status, ClaimGeneration: run.ClaimGeneration,
