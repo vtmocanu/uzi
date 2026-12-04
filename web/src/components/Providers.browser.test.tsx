@@ -185,3 +185,37 @@ it("lays out an organization-funded row and a missing selection at 390px, and cl
   expect(codex).toBeNull();
   expect(mock.setClaudeProviderSource).not.toHaveBeenCalled();
 });
+
+// PRD #4322 D38: a key save whose answer carries the cross-check key-shape advisory, at phone
+// width. The save closes the key form, the advisory stays on the row as a status, and its long
+// copy wraps inside the row without pushing the page sideways.
+it("shows the cross-check key-shape advisory on the row after a key save at 390px", async () => {
+  await page.viewport(390, 844);
+  const mock = vi.mocked(api);
+  const row: ProviderDTO = {
+    id: "ks", name: "keyshape-gateway", engine: "claude", retired: false, current_revision: 1,
+    protocol: "anthropic_messages", base_url: "https://gateway.example.com/v1", auth_style: "bearer",
+    model_map: { haiku: { model: "gw-small", context_window: 65536 } },
+    credential_mode: null, has_key: true, key_enabled: true, probe: null,
+  };
+  mock.listProviders.mockImplementation(async () => ({ enabled: true, allowed_base_urls: [row.base_url], providers: [row] }));
+  mock.getMySettings.mockImplementation(async () => ({ settings: { claude_provider_id: null, codex_provider_id: null } }) as never);
+  mock.putProviderKey.mockResolvedValue({ provider: row, key_shape_warning: "structural_character" });
+  render(<div className="px-4"><Providers /></div>);
+  const rowEl = await screen.findByTestId("provider-ks");
+  const r = within(rowEl);
+  await userEvent.click(r.getByRole("button", { name: "Rotate key" }));
+  await userEvent.fill(r.getByLabelText("Provider key"), "k".repeat(24));
+  await userEvent.click(r.getByRole("button", { name: "Save key" }));
+  const status = within(await r.findByTestId("key-shape-warning-ks")).getByRole("status");
+  expect(r.queryByLabelText("Provider key")).toBeNull();
+  expect(status.textContent).toBe(
+    "Up-to-date workers refuse cross-checks on keyshape-gateway with this key: it contains a quote, backslash, comma, colon, bracket or brace. Runs, the judge, jobs and chat still use it. To use cross-check on this provider, replace the key with one without those characters.",
+  );
+  const box = status.getBoundingClientRect();
+  expect(box.height).toBeGreaterThan(0);
+  expect(getComputedStyle(status).visibility).toBe("visible");
+  expect(box.right).toBeLessThanOrEqual(rowEl.getBoundingClientRect().right + 1);
+  expect(status.scrollWidth).toBeLessThanOrEqual(status.clientWidth + 1);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+});

@@ -24,7 +24,10 @@ func TestHTTPClientProviders(t *testing.T) {
 		case r.URL.EscapedPath() == "/api/me/providers" && r.Method == http.MethodGet:
 			_, _ = w.Write([]byte(`{"enabled":true,"providers":[],"allowed_base_urls":["https://gw.example.com/a"]}`))
 		case r.URL.EscapedPath() == "/api/me/providers/p%2F1/test":
-			_, _ = w.Write([]byte(`{"probe":{"auth_result":"ok","tool_result":"not_supported","probed_at":"2026-01-01T00:00:00Z"}}`))
+			_, _ = w.Write([]byte(`{"probe":{"auth_result":"ok","tool_result":"not_supported","probed_at":"2026-01-01T00:00:00Z"},"key_shape_warning":"number_only"}`))
+		case r.URL.EscapedPath() == "/api/me/providers/p2/test":
+			// A server with no key-shape finding (or one older than the member) omits it.
+			_, _ = w.Write([]byte(`{"probe":{"auth_result":"rejected","probed_at":"2026-01-01T00:00:00Z"}}`))
 		case r.Method == http.MethodPost && r.URL.EscapedPath() == "/api/me/providers":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(providerEnvelope))
@@ -60,9 +63,21 @@ func TestHTTPClientProviders(t *testing.T) {
 		t.Fatalf("retire: %+v err=%v seen=%+v", retired, err, got)
 	}
 
-	probe, err := c.TestProvider(ctx, "p/1")
-	if err != nil || probe == nil || probe.AuthResult != "ok" || probe.ToolResult != "not_supported" || got.method != http.MethodPost {
-		t.Fatalf("test: %+v err=%v seen=%+v", probe, err, got)
+	res, err := c.TestProvider(ctx, "p/1")
+	if err != nil || res.Probe == nil || res.Probe.AuthResult != "ok" || res.Probe.ToolResult != "not_supported" || got.method != http.MethodPost || got.path != "/api/me/providers/p%2F1/test" {
+		t.Fatalf("test: %+v err=%v seen=%+v", res, err, got)
+	}
+	if res.KeyShapeWarning != "number_only" {
+		t.Errorf("test key_shape_warning = %q, want %q", res.KeyShapeWarning, "number_only")
+	}
+
+	// A response without the member decodes to the empty warning, probe intact.
+	res, err = c.TestProvider(ctx, "p2")
+	if err != nil || res.Probe == nil || res.Probe.AuthResult != "rejected" || got.path != "/api/me/providers/p2/test" {
+		t.Fatalf("test without warning: %+v err=%v seen=%+v", res, err, got)
+	}
+	if res.KeyShapeWarning != "" {
+		t.Errorf("test without key_shape_warning = %q, want empty", res.KeyShapeWarning)
 	}
 }
 
