@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"slices"
@@ -83,6 +84,8 @@ const (
 	cardSweepEvery = time.Minute
 	// cardSweepTimeout bounds the one store call of a sweep.
 	cardSweepTimeout = 30 * time.Second
+	// cardDetailsReadTimeout bounds the show_run_details lookup of one card write (issue #4952).
+	cardDetailsReadTimeout = 2 * time.Second
 )
 
 var (
@@ -417,6 +420,9 @@ type cardWriter struct {
 	ambiguousOverflow bool
 	// fingerprint is cardFingerprint; a test replaces it.
 	fingerprint func(string, []slack.Block) string
+	// detailsReadTimeout is the child deadline of the show_run_details lookup (default
+	// cardDetailsReadTimeout); a test shortens it.
+	detailsReadTimeout time.Duration
 
 	// sweepAt is when the next reconcile sweep is due (zero: at once). Touched only by run.
 	sweepAt time.Time
@@ -443,6 +449,8 @@ func newCardWriter(n *Notifier) *cardWriter {
 		ownerForcedAt: make(map[uuid.UUID]time.Time),
 		roots:         make(map[uuid.UUID]rootRecord),
 		fingerprint:   cardFingerprint,
+
+		detailsReadTimeout: cardDetailsReadTimeout,
 	}
 }
 
@@ -1147,7 +1155,21 @@ func isInvalidBlocks(err error) bool { return strings.Contains(err.Error(), "inv
 func (w *cardWriter) renderCard(v cardView, base string) (blocks []slack.Block, fallback, fp string) {
 	v.planFallback = v.planFallback || w.noPlan.Load()
 	blocks, fallback = cardBlocks(v, base, cardNonce)
-	return blocks, fallback, w.fingerprint(fallback, blocks)
+	fp = w.fingerprint(fallback, blocks)
+	if v.Compact && !v.Terminal && fp != "" {
+		fp = compactFingerprint(fp)
+	}
+	return blocks, fallback, fp
+}
+
+// compactFingerprint marks a compact card's fingerprint as its own. cardFingerprint strips block
+// ids, so a card whose only difference between the two modes is a card_pr or card_health block
+// instead of card_details (a PR-only or health-only card) would hash the same in both modes, and a
+// preference flip would be skipped as an unchanged render. Hashing the mode in keeps the two
+// fingerprints apart, so the flip edits the card.
+func compactFingerprint(fp string) string {
+	sum := sha256.Sum256([]byte(fp + "\x00compact"))
+	return hex.EncodeToString(sum[:])
 }
 
 // writeCard serves one run's mark: it reads the run, renders its card and makes the one write the
@@ -1274,6 +1296,9 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 	// The action row, drawn only while the row the read came from agrees with rc, and the quiet-run
 	// wake; both are decided before any write, so a skipped edit still arms the wake.
 	n.cardControlsOf(ctx, rc, row, haveRow, readAt).applyTo(&view)
+	if !view.Terminal {
+		view.Compact = !n.cardShowsDetails(ctx, rc.UserID)
+	}
 	blocks, fallback, fp := w.renderCard(view, base)
 	meta := &cardMeta{fingerprint: fp, seq: cardSeq, status: rc.Status + "|" + rc.Health, final: view.Terminal}
 	render := func() (string, []slack.Block) { return fallback, blocks }

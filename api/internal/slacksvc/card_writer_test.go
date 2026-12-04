@@ -111,11 +111,15 @@ type cardPoster struct {
 	updErr func(call int, ts string, blks []slack.Block) error
 	// postErr decides, per PostBlocks call, whether it fails (the attempt is still recorded).
 	postErr func(thread string, blks []slack.Block) error
+	// postCtxErr and updCtxErr are the ctx.Err() each PostBlocks / UpdateBlocks call saw on entry:
+	// the card's lookup deadline must never reach a post or an edit (issue #4952).
+	postCtxErr, updCtxErr []error
 }
 
 func (p *cardPoster) PostBlocks(ctx context.Context, ch, thread, fb string, blks []slack.Block) (string, error) {
 	p.mu.Lock()
 	p.posted = append(p.posted, blks)
+	p.postCtxErr = append(p.postCtxErr, ctx.Err())
 	p.mu.Unlock()
 	if p.postErr != nil {
 		if err := p.postErr(thread, blks); err != nil {
@@ -129,6 +133,7 @@ func (p *cardPoster) UpdateBlocks(ctx context.Context, ch, ts, fb string, blks [
 	p.mu.Lock()
 	p.edited = append(p.edited, blks)
 	p.prios = append(p.prios, slackPriority(ctx))
+	p.updCtxErr = append(p.updCtxErr, ctx.Err())
 	call := len(p.edited)
 	p.mu.Unlock()
 	if p.updErr != nil {
@@ -616,6 +621,7 @@ func TestCardUnchangedRenderMakesNoAPICall(t *testing.T) {
 
 func TestCardIdleRunSameBucketRendersIdentically(t *testing.T) {
 	e := newWriterCardEnv(t, "running")
+	e.showDetails() // the budget figure ages only on the details-on card (compact: TestCardCompactIdleRunDoesNotAgeByBudgetBucket)
 	e.steady("running")
 	base := e.edits()
 	e.clk.advance(3 * time.Minute) // 14:35, same 10-minute bucket
@@ -634,6 +640,7 @@ func TestCardIdleRunSameBucketRendersIdentically(t *testing.T) {
 
 func TestCardInvalidBlocksFallsBackToPlanListAndRemembers(t *testing.T) {
 	e := newWriterCardEnv(t, "running")
+	e.showDetails() // each edit here is driven by a now-note change, which a compact card does not show
 	e.fp.updErr = func(_ int, _ string, blks []slack.Block) error {
 		if hasPlanBlock(blks) {
 			return slack.SlackErrorResponse{Err: "invalid_blocks"}

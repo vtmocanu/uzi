@@ -773,10 +773,16 @@ func TestPutMySlackPrefsShowRunDetailsRejectsNonBool(t *testing.T) {
 
 // Saving show_run_details only stores the preference: it schedules no card redraw. The zone
 // refresher and the Slack-link-changed hook are the seams a redraw could hang off; both are wired
-// to counters and must stay at zero. The notifier and slackLinker are left nil on purpose: they are
-// nil-guarded no-ops on this path, so a call through either would only show up as a panic.
+// to counters and must stay at zero. The owner's zone is seeded as a confirmed link that was never
+// fetched, so the refresher path is armed and only the quiet-hours guard keeps it closed. The
+// notifier and slackLinker are left nil: every call through them is nil-guarded, so this test
+// cannot observe them, and that negative rests on reading PutMySlackPrefs. This is a regression
+// pin, not proof of the negative.
 func TestPutMySlackPrefsShowRunDetailsSchedulesNoRedraw(t *testing.T) {
-	db := &fakePrefsDB{}
+	db := &fakePrefsDB{zone: fakeSlackZone{
+		resolvedID:  pgtype.Text{String: "U0RESOLVED", Valid: true},
+		confirmedAt: pgtype.Timestamptz{Time: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC), Valid: true},
+	}}
 	h := &Handler{q: store.New(db)}
 	var tzCalls, linkCalls int
 	h.SetSlackTZRefresher(func(context.Context, uuid.UUID) error { tzCalls++; return nil })

@@ -228,14 +228,14 @@ func liveBlocks(v cardView, nonce func() string) []slack.Block {
 			blocks = append(blocks, richSection("card_progress", seg))
 		}
 	}
-	if running && state == "percent" && v.Progress != nil {
+	if running && state == "percent" && v.Progress != nil && !v.Compact {
 		if note := cardText(v.Progress.NowNote, cardNoteMax); note != "" {
 			blocks = append(blocks, slack.NewRichTextBlock("card_note",
 				&slack.RichTextQuote{Type: slack.RTEQuote, Elements: []slack.RichTextSectionElement{textElem(note)}}))
 		}
 	}
 
-	if v.Status != "queued" && v.Activity != nil && !v.Activity.At.IsZero() {
+	if !v.Compact && v.Status != "queued" && v.Activity != nil && !v.Activity.At.IsZero() {
 		elems := []slack.MixedElement{mrkdwnText("Last activity " + dateToken(v.Activity.At))}
 		agent := v.Activity.Agent
 		if agent == "" {
@@ -253,7 +253,9 @@ func liveBlocks(v cardView, nonce func() string) []slack.Block {
 		blocks = append(blocks, slack.NewContextBlock("card_activity", elems...))
 	}
 
-	if elems := detailElements(v); len(elems) > 0 {
+	if v.Compact {
+		blocks = append(blocks, compactBlocks(v)...)
+	} else if elems := detailElements(v); len(elems) > 0 {
 		blocks = append(blocks, slack.NewContextBlock("card_details", elems...))
 	}
 
@@ -263,6 +265,29 @@ func liveBlocks(v cardView, nonce func() string) []slack.Block {
 	// The action row is the last block before the footer (PRD #4846).
 	if v.CancelValue != "" || v.ExtendValue != "" {
 		blocks = append(blocks, cardActionsBlock(v.CancelValue, v.ExtendValue, v.ExtendLabel))
+	}
+	return blocks
+}
+
+// compactBlocks replaces card_details on a compact live card (issue #4952): a card_health
+// context line with the health flag and the shown deadline, then a card_pr context line with the
+// merge request link. Health and deadline are kept because they are state, not detail (the
+// Health = Card only contract relies on the card showing the flag); this is a deliberate
+// narrowing of the issue's drop list. Start, budget, engine, usage and cost are dropped.
+func compactBlocks(v cardView) []slack.Block {
+	var blocks []slack.Block
+	var elems []slack.MixedElement
+	if v.HealthLabel != "" {
+		elems = append(elems, mrkdwnText("⚠️ "+ScrubSecrets(v.HealthLabel)))
+	}
+	if v.ShowDeadline && v.Timing.DeadlineAt != nil {
+		elems = append(elems, mrkdwnText("deadline "+dateToken(*v.Timing.DeadlineAt)))
+	}
+	if len(elems) > 0 {
+		blocks = append(blocks, slack.NewContextBlock("card_health", elems...))
+	}
+	if v.MRURL != "" {
+		blocks = append(blocks, slack.NewContextBlock("card_pr", mrkdwnText(mrElem(v))))
 	}
 	return blocks
 }

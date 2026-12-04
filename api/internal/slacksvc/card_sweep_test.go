@@ -92,6 +92,13 @@ func (e *writerCardEnv) lastRootEditFallback() string {
 }
 
 func TestCardTerminalGoldensM4(t *testing.T) {
+	for _, c := range terminalSweepGoldenTable() {
+		t.Run(c.name, func(t *testing.T) { renderGolden(t, c.name, c.view()) })
+	}
+}
+
+// terminalSweepGoldenTable is the terminal cases of the sweep milestone.
+func terminalSweepGoldenTable() []cardGoldenCase {
 	finished := time.Date(2026, 11, 29, 14, 26, 0, 0, time.UTC)
 	mr := func(rc *store.GetSlackRunContextRow) {
 		rc.MrWebUrl = pgtype.Text{String: "https://github.com/acme/api/pull/4744", Valid: true}
@@ -128,14 +135,14 @@ func TestCardTerminalGoldensM4(t *testing.T) {
 			rc.FailureReason = pgtype.Text{String: "Push rejected: the branch touches .github/workflows.", Valid: true}
 		}, done(4, "M1", "M2", "M3", "M4")},
 	}
+	var out []cardGoldenCase
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			rc, dto := cardRCUsage(cardRC()), cardDTO()
-			c.rc(&rc)
-			c.dto(&dto)
-			cardGolden(t, c.name, rc, dto, nil)
-		})
+		rc, dto := cardRCUsage(cardRC()), cardDTO()
+		c.rc(&rc)
+		c.dto(&dto)
+		out = append(out, cardGoldenCase{name: c.name, rc: rc, dto: dto, cap: cardTestCap})
 	}
+	return out
 }
 
 // A terminal status renders the final card and records card_final_at on every write path.
