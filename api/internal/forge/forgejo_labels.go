@@ -268,7 +268,7 @@ func (f *forgejo) ListIssueLabelEvents(ctx context.Context, projectID, issueIID 
 		// Forgejo releases before its upstream timeline pagination fix (forgejo #15352)
 		// drop cross-references invisible to this repo AFTER paging, so a page whose
 		// every entry was such a reference comes back empty mid-stream and ends the
-		// read early. Label events after it are then missed.
+		// read early. Label events after it are then missed. Tracked in #5000.
 		if len(entries) == 0 {
 			break
 		}
