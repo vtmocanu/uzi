@@ -833,7 +833,8 @@ func TestAnswerModalForgedOptionValuesAreFieldErrors(t *testing.T) {
 			}
 		})
 	}
-	// A single-select question never accepts two values; a repeated index is refused.
+	// A single-select question (radio buttons) never accepts a SelectedOptions array, even a
+	// one-value one; a repeated index on a multi-select question is refused.
 	const gone = "That choice is no longer available. Open the form again."
 	for name, c := range map[string]slack.BlockAction{
 		"two values":      checks("0", "1"),
@@ -897,14 +898,15 @@ func TestQuestionCaptionNumbersMatchOneClickButtons(t *testing.T) {
 	if !strings.Contains(s, "• 1. A") || !strings.Contains(s, "• 2. B: second") {
 		t.Fatalf("caption not numbered: %s", s)
 	}
-	n := 0
+	// Caption N names button N: button i (0-based) carries the label captioned i+1.
+	var texts []string
 	for _, b := range actionButtons(blocks) {
 		if strings.HasPrefix(b.ActionID, "slack_q_option_") {
-			n++
+			texts = append(texts, b.Text.Text)
 		}
 	}
-	if n != 2 {
-		t.Fatalf("option buttons = %d, want 2", n)
+	if len(texts) != 2 || texts[0] != "A" || texts[1] != "B" {
+		t.Fatalf("option buttons = %q, want [A B] paired with captions 1 and 2", texts)
 	}
 }
 
