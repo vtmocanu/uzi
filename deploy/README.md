@@ -413,11 +413,15 @@ column. Before the newer api serves again:
 
 1. Stop the older api: pause ArgoCD auto-sync for the Application (the pinned
    `targetRevision` alone is not enough: `selfHeal` would scale the api back up), then scale
-   the api deployment to 0 replicas.
+   the api deployment to 0 replicas. The uzi Application is managed app-of-apps from the
+   argo-apps repo, so pause it in a way that survives the parent: remove
+   `syncPolicy.automated` from the Application manifest in argo-apps, or also pause the
+   parent Application. A manual pause on the child alone can be reverted by the parent.
 2. Verify its pods are gone and cannot restart: auto-sync paused, replicas 0, and no api pods
-   listed.
+   listed. Re-check that auto-sync is still paused immediately before the UPDATE.
 3. Run `UPDATE slack_run_messages SET question_digest = NULL WHERE question_digest IS NOT NULL;`.
-4. Start the newer api: roll `targetRevision` forward to the fix release and re-enable
+4. Start the newer api: roll `targetRevision` forward (an exact pin of the fix release, or
+   `0.*` once the fix release is published, as in the Rollback text above) and re-enable
    auto-sync, then let it serve traffic. Every open question card is then re-carded once.
 
 The order matters: clearing the column while an older writer can still edit cards leaves the

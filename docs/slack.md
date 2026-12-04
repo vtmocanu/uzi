@@ -401,7 +401,8 @@ with the bot, so the sender is already `uzi`. Glyph legend:
 
   A button or the form answers **once**: a second press, or the same press
   racing from two devices, gets **Already submitted** and sends nothing. A
-  thread reply is different: repeat replies are still accepted, as before,
+  thread reply is different: repeat replies are still accepted, as before
+  (except on a card refreshed after you already answered, below),
   but a reply also counts as the answer, so the buttons stop working
   afterwards. When the run moves on from the question for any reason (it
   was cancelled, requeued, timed out or answered from the web or CLI) the
@@ -420,6 +421,31 @@ with the bot, so the sender is already `uzi`. Glyph legend:
     screen and you reply meaning the older one, your words go to the newer
     question, because both replies land in the same thread and look identical.
     Answer the question at the bottom of the thread.
+  - **A changed question gets a fresh card.** A thread reply is bound to the
+    question payload the card displayed. When the run asks the same question
+    again with different content (same question id, changed questions or
+    options), uzi edits the old card to read "This card was refreshed. Answer
+    the latest question card when it appears." (best effort: only when Slack
+    accepts the edit) and posts a fresh card. If you opted decisions into
+    quiet hours, the fresh card waits for them. A thread reply sent before the
+    fresh card is refused with a note and records no answer. An identical
+    re-ask (for example after a requeue) keeps the same card and replies are
+    accepted as before.
+  - **A reply identifies the thread, not the card you read.** Slack gives uzi
+    no way to see which card you were looking at, so uzi orders replies by time
+    against the newest card. A reply sent after the fresh card is taken as an
+    answer to it, even if you typed it from the old card's text. That is the
+    binding issue #4869 chose (its option 2: post a new card on a changed
+    same-id re-park, so the existing ts ordering applies); the "refreshed" edit
+    on the old card is the mitigation.
+  - **Already answered, then changed.** If the question was already answered
+    from Slack and then comes back with changed content, the fresh card reads
+    **Answer submitted** and does not take thread replies. Answer it from uzi
+    (web or CLI) instead.
+  - **Upgrade re-cards open questions once.** Question cards open when uzi is
+    upgraded to this behaviour are re-carded once: a second card appears,
+    buttons on the old card stop working, and replies in flight at the upgrade
+    are refused. Answer the new card.
   - **One reply answers the whole card.** When the agent batches several
     questions into one message, cover them in a single reply; the agent reads
     it in full. It may re-ask anything you left unaddressed.
