@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -117,7 +118,9 @@ func (r *recordingSlacker) PublishNotification(u uuid.UUID, s SlackRender) {
 }
 
 func TestRedelivererPublishesClaimedRowsAndSkipsCorrupt(t *testing.T) {
+	goodRun := uuid.New()
 	good := store.ClaimPendingSlackNotificationsRow{ID: uuid.New(), UserID: uuid.New(), Kind: "ci_autofix_halted", SlackAttempts: 2,
+		RunID:       pgtype.UUID{Bytes: goodRun, Valid: true},
 		SlackRender: []byte(`{"title":"t","body":"b","link":"l","link_label":"ll","emoji":"e","facts":["f"]}`)}
 	bad := store.ClaimPendingSlackNotificationsRow{ID: uuid.New(), UserID: uuid.New(), SlackAttempts: 2,
 		SlackRender: []byte(`{not json`)}
@@ -133,12 +136,13 @@ func TestRedelivererPublishesClaimedRowsAndSkipsCorrupt(t *testing.T) {
 	if n != 2 || len(slk.renders) != 2 {
 		t.Fatalf("published %d (recorded %d), want 2", n, len(slk.renders))
 	}
-	want := SlackRender{Title: "t", Body: "b", Link: "l", LinkLabel: "ll", Emoji: "e", Facts: []string{"f"}, DeliveryID: good.ID, Kind: "ci_autofix_halted"}
+	want := SlackRender{Title: "t", Body: "b", Link: "l", LinkLabel: "ll", Emoji: "e", Facts: []string{"f"}, DeliveryID: good.ID, Kind: "ci_autofix_halted",
+		NotificationID: good.ID, RunID: goodRun}
 	if !reflect.DeepEqual(slk.renders[0], want) || slk.users[0] != good.UserID {
 		t.Errorf("first publish = %+v for %s, want %+v for %s", slk.renders[0], slk.users[0], want, good.UserID)
 	}
-	if slk.renders[1].DeliveryID != last.ID {
-		t.Errorf("last-attempt row not still published with its id")
+	if slk.renders[1].DeliveryID != last.ID || slk.renders[1].NotificationID != last.ID || slk.renders[1].RunID != uuid.Nil {
+		t.Errorf("last-attempt row not still published with its id and no run: %+v", slk.renders[1])
 	}
 	p := fc.params[0]
 	if p.MaxAttempts != MaxSlackAttempts || p.RetryAfterSecs != int32(SlackRetryAfter.Seconds()) || p.Lim <= 0 {

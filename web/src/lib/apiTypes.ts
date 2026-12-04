@@ -892,15 +892,35 @@ export interface SlackLink {
 
 // SlackNotifyPrefs is the current user's choice, per informational Slack event class
 // (PRD #4849): "ping" posts a thread reply as before, "card_only" updates the live run
-// card silently. Automation can also be "off". Decisions, owner-action holds and account
-// notices always post and have no field. A server with no saved row reports every class
-// as "ping". "digest_only" is refused by the server until the digest work (#4850) lands.
+// card silently. Automation can also be "off". Owner-action holds and account notices
+// have no field: account notices always post, owner-action holds always post but an
+// eligible hold waits out quiet hours. A server with no saved row reports every class as
+// "ping". "digest_only" is refused by the server until the daily digest lands (#4850 M2).
+//
+// Quiet hours (PRD #4850): quiet_start and quiet_end are "HH:MM" wall-clock times (00:00
+// to 23:59) read in the member's zone, both set or both "" (off); the window may cross
+// midnight. decisions_respect_quiet lets plan and question cards wait for the window to
+// end too. tz and tz_source are read-only: the IANA zone the times are read in ("UTC"
+// when tz_source is "utc_fallback", meaning Slack reported none) and where it came from.
+// "utc_fallback" is also what a PUT answers when its save committed but the follow-up read
+// of the zone failed (the server still answers 200), so the zone line in Settings is a
+// best-effort description, not proof that Slack reported no zone.
 export interface SlackNotifyPrefs {
   outcome: "ping" | "card_only";
   progress: "ping" | "card_only";
   health: "ping" | "card_only";
   automation: "ping" | "off";
+  quiet_start: string;
+  quiet_end: string;
+  decisions_respect_quiet: boolean;
+  tz: string;
+  tz_source: "slack" | "utc_fallback";
 }
+
+// SlackNotifyPrefsPatch is the PUT body: any subset of the writable fields. An omitted
+// field keeps its stored value; quiet_start and quiet_end go together (both "" clears the
+// window). tz and tz_source are read-only, and the server refuses a body that names them.
+export type SlackNotifyPrefsPatch = Partial<Omit<SlackNotifyPrefs, "tz" | "tz_source">>;
 
 // AgentTemplate is a stored agent definition. tools is null when the template
 // inherits all tools; model/codex_model are the nullable Claude/Codex pins. scope/user_id

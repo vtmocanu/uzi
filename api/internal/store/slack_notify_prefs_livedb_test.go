@@ -43,8 +43,12 @@ func TestSlackNotifyPrefsLiveDB(t *testing.T) {
 		return id
 	}
 	txt := func(s string) pgtype.Text { return pgtype.Text{String: s, Valid: true} }
+	// asDTO reads only the four class choices of a stored row: the row carries no zone, so the
+	// default zone fields stand in (the quiet-hours columns have their own tests).
 	asDTO := func(r store.SlackNotifyPref) apitypes.SlackNotifyPrefsDTO {
-		return apitypes.SlackNotifyPrefsDTO{Outcome: r.Outcome, Progress: r.Progress, Health: r.Health, Automation: r.Automation}
+		d := apitypes.DefaultSlackNotifyPrefs()
+		d.Outcome, d.Progress, d.Health, d.Automation = r.Outcome, r.Progress, r.Health, r.Automation
+		return d
 	}
 	wantDTO := func(t *testing.T, got store.SlackNotifyPref, want apitypes.SlackNotifyPrefsDTO) {
 		t.Helper()
@@ -139,10 +143,9 @@ func TestSlackNotifyPrefsLiveDB(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed upsert: %v", err)
 		}
-		want := apitypes.SlackNotifyPrefsDTO{
-			Outcome: apitypes.SlackNotifyCardOnly, Progress: apitypes.SlackNotifyCardOnly,
-			Health: apitypes.SlackNotifyCardOnly, Automation: apitypes.SlackNotifyOff,
-		}
+		want := apitypes.DefaultSlackNotifyPrefs()
+		want.Outcome, want.Progress, want.Health = apitypes.SlackNotifyCardOnly, apitypes.SlackNotifyCardOnly, apitypes.SlackNotifyCardOnly
+		want.Automation = apitypes.SlackNotifyOff
 		wantDTO(t, row, want)
 
 		steps := []struct {
