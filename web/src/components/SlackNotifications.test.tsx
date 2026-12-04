@@ -44,6 +44,7 @@ function prefs(overrides: Partial<SlackNotifyPrefs> = {}): SlackNotifyPrefs {
     quiet_start: "",
     quiet_end: "",
     decisions_respect_quiet: false,
+    show_run_details: false,
     tz: "UTC",
     tz_source: "utc_fallback",
     ...overrides,

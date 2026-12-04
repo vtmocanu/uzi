@@ -61,6 +61,7 @@ function readPrefs(raw: SlackNotifyPrefs): { prefs: SlackNotifyPrefs; quietSuppo
       quiet_start: wire.quiet_start ?? "",
       quiet_end: wire.quiet_end ?? "",
       decisions_respect_quiet: wire.decisions_respect_quiet ?? false,
+      show_run_details: wire.show_run_details ?? false,
     },
     quietSupported: wire.tz_source !== undefined,
   };

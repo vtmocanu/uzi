@@ -71,6 +71,9 @@ func (f *fakePrefsDB) QueryRow(_ context.Context, sql string, args ...any) pgx.R
 		if v := args[8].(pgtype.Bool); v.Valid {
 			next.DecisionsRespectQuiet = v.Bool
 		}
+		if v := args[9].(pgtype.Bool); v.Valid {
+			next.ShowRunDetails = v.Bool
+		}
 		f.row = &next
 		return fakePrefsRow{prefs: next}
 	case strings.Contains(sql, "GetSlackNotifyContext"):
@@ -97,7 +100,7 @@ func (f *fakePrefsDB) stored(user uuid.UUID) store.SlackNotifyPref {
 	}
 }
 
-// fakePrefsRow scans either the upserted row (9 columns) or the context read (12 columns).
+// fakePrefsRow scans either the upserted row (10 columns) or the context read (13 columns).
 type fakePrefsRow struct {
 	prefs   store.SlackNotifyPref
 	zone    fakeSlackZone
@@ -122,6 +125,7 @@ func (r fakePrefsRow) Scan(dest ...any) error {
 		*dest[9].(*pgtype.Text) = r.zone.forID
 		*dest[10].(*pgtype.Text) = r.zone.resolvedID
 		*dest[11].(*pgtype.Timestamptz) = r.zone.confirmedAt
+		*dest[12].(*bool) = r.prefs.ShowRunDetails
 		return nil
 	}
 	*dest[0].(*uuid.UUID) = r.prefs.UserID
@@ -133,6 +137,7 @@ func (r fakePrefsRow) Scan(dest ...any) error {
 	*dest[6].(*pgtype.Time) = r.prefs.QuietStart
 	*dest[7].(*pgtype.Time) = r.prefs.QuietEnd
 	*dest[8].(*bool) = r.prefs.DecisionsRespectQuiet
+	*dest[9].(*bool) = r.prefs.ShowRunDetails
 	return nil
 }
 
@@ -695,5 +700,100 @@ func TestPutMySlackPrefsFetchFailureAndNoRefresher(t *testing.T) {
 	rec = servePrefs(t, h.PutMySlackPrefs, http.MethodPut, body, uuid.New(), "")
 	if got := decodeSlackPrefsBody(t, rec); rec.Code != http.StatusOK || got.TZSource != apitypes.SlackTZSourceUTCFallback || db.ctxReads != 1 {
 		t.Fatalf("no refresher: status %d response %+v context reads %d, want 200, the fallback zone and one read", rec.Code, got, db.ctxReads)
+	}
+}
+
+// showRunDetailsArg is the show_run_details argument of an upsert (the last one).
+func showRunDetailsArg(t *testing.T, db *fakePrefsDB, i int) pgtype.Bool {
+	t.Helper()
+	if len(db.upserts) <= i {
+		t.Fatalf("upserts = %d, want more than %d", len(db.upserts), i)
+	}
+	return db.upserts[i][9].(pgtype.Bool)
+}
+
+func TestPutMySlackPrefsShowRunDetailsTrueAlone(t *testing.T) {
+	db := &fakePrefsDB{}
+	h := &Handler{q: store.New(db)}
+	rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, `{"show_run_details":true}`, uuid.New(), "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if got := showRunDetailsArg(t, db, 0); got != (pgtype.Bool{Bool: true, Valid: true}) {
+		t.Errorf("show_run_details arg = %+v, want true/valid", got)
+	}
+	if !strings.Contains(rec.Body.String(), `"show_run_details":true`) {
+		t.Errorf("body %s does not echo show_run_details true", rec.Body.String())
+	}
+}
+
+func TestPutMySlackPrefsShowRunDetailsExplicitFalse(t *testing.T) {
+	db := &fakePrefsDB{}
+	h := &Handler{q: store.New(db)}
+	rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, `{"show_run_details":false}`, uuid.New(), "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if got := showRunDetailsArg(t, db, 0); got != (pgtype.Bool{Bool: false, Valid: true}) {
+		t.Errorf("show_run_details arg = %+v, want false/valid", got)
+	}
+}
+
+func TestPutMySlackPrefsShowRunDetailsOmittedKeepsStored(t *testing.T) {
+	db := &fakePrefsDB{}
+	h := &Handler{q: store.New(db)}
+	rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, `{"progress":"card_only"}`, uuid.New(), "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if got := showRunDetailsArg(t, db, 0); got.Valid {
+		t.Errorf("show_run_details arg = %+v, want NULL (keep the stored value)", got)
+	}
+}
+
+func TestGetMySlackPrefsShowRunDetailsDefaultsFalse(t *testing.T) {
+	h := &Handler{q: store.New(&fakePrefsDB{})}
+	rec := servePrefs(t, h.GetMySlackPrefs, http.MethodGet, "", uuid.New(), "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"show_run_details":false`) {
+		t.Fatalf("status %d body %s, want 200 with show_run_details false", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPutMySlackPrefsShowRunDetailsRejectsNonBool(t *testing.T) {
+	db := &fakePrefsDB{}
+	h := &Handler{q: store.New(db)}
+	rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, `{"show_run_details":"yes"}`, uuid.New(), "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+	}
+	if len(db.upserts) != 0 {
+		t.Fatalf("a refused PUT reached the store: %v", db.upserts)
+	}
+}
+
+// Saving show_run_details only stores the preference: it schedules no card redraw. The zone
+// refresher and the Slack-link-changed hook are the seams a redraw could hang off; both are wired
+// to counters and must stay at zero. The notifier and slackLinker are left nil on purpose: they are
+// nil-guarded no-ops on this path, so a call through either would only show up as a panic.
+func TestPutMySlackPrefsShowRunDetailsSchedulesNoRedraw(t *testing.T) {
+	db := &fakePrefsDB{}
+	h := &Handler{q: store.New(db)}
+	var tzCalls, linkCalls int
+	h.SetSlackTZRefresher(func(context.Context, uuid.UUID) error { tzCalls++; return nil })
+	h.SetSlackLinkChangedHook(func([]string, uuid.UUID) { linkCalls++ })
+	for i, tc := range []struct {
+		body string
+		want bool
+	}{{`{"show_run_details":true}`, true}, {`{"show_run_details":false}`, false}} {
+		rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, tc.body, uuid.New(), "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s = %d, want 200; body=%s", tc.body, rec.Code, rec.Body.String())
+		}
+		if got := showRunDetailsArg(t, db, i); got != (pgtype.Bool{Bool: tc.want, Valid: true}) {
+			t.Errorf("%s: arg = %+v, want %v/valid", tc.body, got, tc.want)
+		}
+	}
+	if tzCalls != 0 || linkCalls != 0 {
+		t.Fatalf("saving show_run_details triggered %d tz refreshes and %d link-change hooks, want 0 and 0", tzCalls, linkCalls)
 	}
 }
