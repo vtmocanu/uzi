@@ -627,10 +627,11 @@ unavailable instead. The checker run page and `uzi run logs` show the class
 after the text, for example `(provider class: rate_limit)`, and
 `uzi run logs --json` keeps it in the payload. The field goes through the same
 secret redaction as every other diagnostic field: in the unlikely case a
-registered secret matches a class name, the value is masked or the message
-withheld, and the run page and `uzi run logs` then show the text alone. Only
-these pinned values are ever displayed, never provider text. Codex checkers and every other code carry no `provider_class`, and older
-diagnostics without it display as before.
+registered secret matches all or part of a class name, the value is masked,
+and the run page and `uzi run logs` then show the text alone (the worker's
+warning line may instead be withheld). Only these pinned values are ever
+displayed, never provider text. Codex checkers and every other code carry no
+`provider_class`, and older diagnostics without it display as before.
 
 ### Rolling out activity
 
