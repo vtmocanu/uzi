@@ -1011,15 +1011,26 @@ func TestViewsOpenIsCancelledAtTheDeadline(t *testing.T) {
 	i.Mux = InboundMux{funcInbound(func(ctx context.Context, a BlockAction) { done <- i.OpenModal(ctx, a, slack.ModalViewRequest{}) })}
 	d := newDeps(t, i)
 	handleInteractive(context.Background(), &fakeAcker{}, d, req("e1"), pressCB("U1", ActionQuestionAnswer))
-	<-opening
-	ctx := <-openCtx
+	select {
+	case <-opening:
+	case err := <-done:
+		t.Fatalf("OpenModal returned before views.open started: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("views.open was never called")
+	}
+	ctx := <-openCtx // the opener sends openCtx before opening, so it is ready
 	clk.Advance(2499 * time.Millisecond)
 	if ctx.Err() != nil {
 		t.Fatal("views.open must not be cancelled before the deadline")
 	}
 	clk.Advance(time.Millisecond)
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("OpenModal err = %v, want the cancelled open", err)
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("OpenModal err = %v, want the cancelled open", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("OpenModal did not return after the deadline")
 	}
 	if got := eph.snapshot(); len(got) != 1 || got[0].text != openFailedText {
 		t.Fatalf("open-failure ephemeral = %+v", got)

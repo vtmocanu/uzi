@@ -102,6 +102,9 @@ func TestGatekeeperPressStaleClaimStillAwaitingRestores(t *testing.T) {
 	if len(e.cl.submits) != 2 {
 		t.Fatalf("the restored gate must take the new press's verdict: %+v", e.cl.submits)
 	}
+	if e.cl.submits[1].Kind != GateClaimApprove || e.cl.landed[e.cl.submits[1].ClaimID] != "approve_plan" {
+		t.Fatalf("the landed verdict must be the approval: submit kind %q landed %q", e.cl.submits[1].Kind, e.cl.landed[e.cl.submits[1].ClaimID])
+	}
 	if a := e.cl.Anchor(); a.GateClaimID.Valid || a.GateState.String == gateStateSubmitting || !a.GateDecidedRevision.Valid {
 		t.Fatalf("the landed verdict must settle the restored gate: %+v", a)
 	}
