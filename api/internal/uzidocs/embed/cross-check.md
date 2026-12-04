@@ -611,6 +611,28 @@ the run's current attempt has arrived. Before then, or when it never arrives:
 | `earlier attempt (generation N): ...` | A reclaimed checker's earlier attempt left a summary. It is labelled as that attempt's, and shown after the current state. A newer generation than the run reports is ignored. |
 | `historical; current capture unknown: ...` | The API predates the run's `claim_generation` field, so the newest summary cannot be bound to the current attempt. |
 
+### Provider error class
+
+When a Claude checker fails on a provider error the SDK classified as one of
+its typed values (`authentication_failed`, `oauth_org_not_allowed`,
+`account_on_hold`, `verification_required`, `billing_error`, `rate_limit`,
+`overloaded`, `invalid_request`, `model_not_found`, `server_error`, `unknown`,
+`max_output_tokens`, `cloud_credential_error`), it records the fixed
+diagnostic "Cross-check incomplete: provider reported an error." with the
+`provider_error` code, and the diagnostic and the worker's warning also carry
+that value as `provider_class`. An assistant error outside this set stays an
+unclassified `unknown_execution_error`, and a pinned model rejected with
+`model_not_found` before the model has produced any content makes the checker
+unavailable instead. The checker run page and `uzi run logs` show the class
+after the text, for example `(provider class: rate_limit)`, and
+`uzi run logs --json` keeps it in the payload. The field goes through the same
+secret redaction as every other diagnostic field: in the unlikely case a
+registered secret matches all or part of a class name, the value is masked,
+and the run page and `uzi run logs` then show the text alone (the worker's
+warning line may instead be withheld). Only these pinned values are ever
+displayed, never provider text. Codex checkers and every other code carry no
+`provider_class`, and older diagnostics without it display as before.
+
 ### Rolling out activity
 
 - Web and CLI releases that predate this feature show an unknown activity
