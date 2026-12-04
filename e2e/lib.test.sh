@@ -3982,6 +3982,11 @@ case "${UP_PRIOR:-unset}" in
 esac
 say() { :; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
+# Virtual sleep: advances $SECONDS (readiness) and the hold clock (once installed); never waits.
+sleep() {
+  SECONDS=$((SECONDS + 1))
+  [ ! -e "$ST/vnow" ] || echo $(( $(cat "$ST/vnow") + 1 )) > "$ST/vnow"
+}
 pass() {
   echo "pass: $*"
   case "$1" in
@@ -3995,7 +4000,16 @@ pass() {
           if [ "$(wc -l < "$ST/clock" | tr -d ' ')" -gt 1 ]; then tail -n +2 "$ST/clock" > "$ST/clock.n"; mv "$ST/clock.n" "$ST/clock"; fi
           printf '%s' "$v"
         }
-        sleep() { :; }
+      else
+        # Virtual clock: deterministic polls, no real waiting. The fake hold read asserts its bound
+        # EXACTLY equals the budget remaining on this clock.
+        echo 0 > "$ST/vnow"; rm -f "$ST/vstart"
+        _usage_park_now() {
+          local v
+          v="$(cat "$ST/vnow")"
+          [ -e "$ST/vstart" ] || echo "$v" > "$ST/vstart"
+          printf '%s' "$v"
+        }
       fi ;;
   esac
 }
@@ -4062,13 +4076,24 @@ db_psql_rows() {
       case "${UP_BIND:-one}" in zero) : ;; two) echo worker-1; echo worker-2 ;; *) echo worker-1 ;; esac ;;
     "SELECT h.id, h.generation, h.state"*)
       up_fixed pin "$secs" || return 1
-      case "${UP_PIN:-ok}" in zero) : ;; several) echo "H1|1|open"; echo "H9|1|open" ;; unreadable) return 1 ;; *) echo "H1|1|open" ;; esac ;;
+      # h.generation = r.claim_generation: parked -> H1 at generation 1; after the resume -> H2 at generation 2.
+      case "${UP_PIN:-ok}" in
+        zero) : ;;
+        several) echo "H1|1|open"; echo "H9|1|open" ;;
+        unreadable) return 1 ;;
+        *) if [ "$(cat "$ST/stage" 2>/dev/null || echo none)" = resumed ]; then echo "H2|2|released"; else echo "H1|1|open"; fi ;;
+      esac ;;
     "SELECT clock_timestamp()"*)
       up_fixed stamp "$secs" || return 1
       sn=$(( $(grep -c '^stamp:' "$EV" 2>/dev/null || true) + 1 ))
+      rm -f "$ST/rprev"
       echo "stamp:$sn" >> "$EV"; echo "S$sn" ;;
     *last_heartbeat_at*)
       up_bounded ready "$secs" "${E2E_USAGE_PARK_READY_TIMEOUT:-40}" || return 1
+      # Reads of one readiness episode (reset by each stamp) must carry a strictly smaller bound each
+      # time: the virtual sleep guarantees at least one second elapsed between them.
+      if [ -e "$ST/rprev" ] && [ "$secs" -ge "$(cat "$ST/rprev")" ]; then echo "BADBOUND ready secs=$secs not below previous $(cat "$ST/rprev")" >> "$EV"; return 1; fi
+      echo "$secs" > "$ST/rprev"
       id="$(printf '%s' "$sql" | sed -n "s/.* WHERE id = '\([^']*\)'.*/\1/p")"
       ts="$(printf '%s' "$sql" | sed -n "s/.*last_heartbeat_at > '\([^']*\)'::timestamptz.*/\1/p")"
       lr="$(grep -n '^recreate#' "$EV" | tail -1 | cut -d: -f1)"
@@ -4089,6 +4114,11 @@ db_psql_rows() {
       echo "$res" ;;
     "SELECT h.id, h.run_id"*)
       up_bounded hold "$secs" "$(( ${E2E_USAGE_PARK_HOLD_TIMEOUT:-120} - 1 ))" || return 1
+      if [ -z "${UP_CLOCK:-}" ] && [ -e "$ST/vstart" ]; then
+        # exact remaining on the virtual clock: T - 1 - (now - start)
+        t=$(( ${E2E_USAGE_PARK_HOLD_TIMEOUT:-120} - 1 - $(cat "$ST/vnow") + $(cat "$ST/vstart") ))
+        if [ "$secs" != "$t" ]; then echo "BADBOUND hold secs=$secs want remaining $t" >> "$EV"; return 1; fi
+      fi
       poll=$(( $(cat "$ST/polls" 2>/dev/null || echo 0) + 1 )); echo "$poll" > "$ST/polls"
       id=no; [ -z "${UP_BASELINE:-}" ] || case "$sql" in *"$UP_BASELINE"*) id=yes ;; esac
       echo "hold poll=$poll secs=$secs baseline=$id" >> "$EV"
@@ -4128,7 +4158,7 @@ up_has() { [[ "$UP_EV" == *"$1"* ]]; }
 up_line() { printf '%s\n' "$UP_EV" | grep -n -m1 -F -- "$1" | cut -d: -f1; }
 up_report() { # NAME OK(1|0)
   cases=$((cases + 1))
-  if [ "$2" = 1 ] && [[ "$UP_EV" != *BADBOUND* ]] && [[ "$UP_EV" != *BADSQL* ]]; then
+  if [ "$2" = 1 ] && { [ "${3:-}" = caught ] || [[ "$UP_EV" != *BADBOUND* ]]; } && [[ "$UP_EV" != *BADSQL* ]]; then
     passed=$((passed + 1)); echo "PASS: usage-limit-park phase: $1"
   else
     echo "FAIL: usage-limit-park phase: $1: rc=$UP_RC events=[$UP_EV] output=[$UP_OUT]"
@@ -4177,7 +4207,7 @@ up_has 'read:pin' && ok=0
 up_has 'hold poll' && ok=0
 up_report "activation recreate fails: phase fails, body not run, worker still restored" "$ok"
 
-up_run "$UP_SRC" UP_READY=stale E2E_USAGE_PARK_READY_TIMEOUT=2 UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=10
+up_run "$UP_SRC" UP_READY=stale E2E_USAGE_PARK_READY_TIMEOUT=3 UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=10
 ok=1; [ "$UP_RC" -eq 1 ] || ok=0
 up_has 'read:pin' && ok=0
 [ "$(printf '%s\n' "$UP_EV" | grep -c '^recreate#')" = 2 ] || ok=0
@@ -4315,6 +4345,31 @@ awk '/^\[ "\$EXECUTOR" != stub \] \|\| usage_park_wait_holds_clear/ {next}
 if up_mutant moved "$UP_MUT/moved.sh"; then
   up_run "$UP_MUT/moved.sh" UP_HOLD=sole-restore "${UP_T2[@]}"
   up_report "mutant (tail call moved into the trap after the restore) wrongly PASSES the same case" "$([ "$UP_RC" -eq 0 ] && echo 1 || echo 0)"
+fi
+
+# Mutants of the read bounds: a read must carry what is LEFT of its budget, not the whole budget.
+# Caught means the fake recorded BADBOUND (a red case for the shipped expectations).
+sed 's/AND status = '"'"'online'"'"'" "\$rem")"/AND status = '"'"'online'"'"'" "$budget")"/' "$UP_SRC" > "$UP_MUT/rbudget.sh"
+if up_mutant rbudget "$UP_MUT/rbudget.sh"; then
+  up_run "$UP_MUT/rbudget.sh" UP_READY=stale E2E_USAGE_PARK_READY_TIMEOUT=3 UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=10
+  up_report "mutant (readiness read bounded by the whole budget, not the remainder) is caught by the bound assertion" "$([[ "$UP_EV" == *'BADBOUND ready'* ]] && echo 1 || echo 0)" caught
+fi
+sed 's/db_psql_rows "\$sql" "\$rem")"/db_psql_rows "$sql" "$((budget - 1))")"/' "$UP_SRC" > "$UP_MUT/hbudget.sh"
+if up_mutant hbudget "$UP_MUT/hbudget.sh"; then
+  up_run "$UP_MUT/hbudget.sh" UP_HOLD=h1-late UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=10 E2E_USAGE_PARK_READY_TIMEOUT=5
+  up_report "mutant (hold read bounded by T-1, not the remainder) is caught by the bound assertion" "$([[ "$UP_EV" == *'BADBOUND hold'* ]] && echo 1 || echo 0)" caught
+fi
+# Late pin: moved after the completed wait, the pin answers H2 (generation 2).
+awk '/^\[ "\$EXECUTOR" != stub \] \|\| usage_park_pin_hold/ {held=$0; next}
+     {print}
+     /^wait_status "\$RUN_LW" completed/ {print held}' "$UP_SRC" > "$UP_MUT/latepin.sh"
+if up_mutant latepin "$UP_MUT/latepin.sh" && grep -A1 '^wait_status "\$RUN_LW" completed' "$UP_MUT/latepin.sh" | grep -q usage_park_pin_hold; then
+  up_run "$UP_MUT/latepin.sh" UP_HOLD=h1-discarded "${UP_T2[@]}"
+  up_report "mutant (pin taken after the resume, recording H2) wrongly PASSES fixture (iv)" "$([ "$UP_RC" -eq 0 ] && echo 1 || echo 0)"
+  up_run "$UP_MUT/latepin.sh" UP_HOLD=h1-open "${UP_T2[@]}"
+  up_report "mutant (late pin) on fixture (i): guard 2 still fails it, so only (iv) detects the late pin" "$([ "$UP_RC" -eq 1 ] && echo 1 || echo 0)"
+else
+  cases=$((cases + 1)); echo "FAIL: usage-limit-park phase: late-pin mutant did not apply"
 fi
 
 # Stall tests with the REAL db_psql_rows limiter. COMPOSE is an executable (timeout can only exec a
