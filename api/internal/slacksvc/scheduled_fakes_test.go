@@ -102,6 +102,10 @@ type fakeSched struct {
 	calls       []string
 	flushLim    []int32
 	recoverArgs []store.RecoverSlackSendsParams
+	// expiredArgs records every DeleteExpiredSlackDeferredItems call (the IncludeOverflow gate), and
+	// expiredRows, when set, is the row count the nth (1-based) call reports.
+	expiredArgs []store.DeleteExpiredSlackDeferredItemsParams
+	expiredRows func(call int) int64
 	tzSets      int
 	tzRecords   int
 	// hooks run at the start of the named call, before the store is touched; errs fail it.
@@ -914,8 +918,26 @@ func (f *fakeSched) DeleteConsumedSlackDeferredItems(context.Context, int32) (in
 	return 0, f.enter("DeleteConsumedSlackDeferredItems")
 }
 
-func (f *fakeSched) DeleteExpiredSlackDeferredItems(context.Context, store.DeleteExpiredSlackDeferredItemsParams) (int64, error) {
-	return 0, f.enter("DeleteExpiredSlackDeferredItems")
+func (f *fakeSched) DeleteExpiredSlackDeferredItems(_ context.Context, a store.DeleteExpiredSlackDeferredItemsParams) (int64, error) {
+	err := f.enter("DeleteExpiredSlackDeferredItems")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.expiredArgs = append(f.expiredArgs, a)
+	if err != nil || f.expiredRows == nil {
+		return 0, err
+	}
+	return f.expiredRows(len(f.expiredArgs)), nil
+}
+
+// expiredIncludeOverflow is the IncludeOverflow flag of each DeleteExpiredSlackDeferredItems call, in order.
+func (f *fakeSched) expiredIncludeOverflow() []bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]bool, len(f.expiredArgs))
+	for i, a := range f.expiredArgs {
+		out[i] = a.IncludeOverflow
+	}
+	return out
 }
 
 // --- SlackTZStore

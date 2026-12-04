@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -155,6 +156,15 @@ type scheduler struct {
 
 	// lastHourly is when the hourly pass last ran; only tick touches it.
 	lastHourly time.Time
+
+	// recovered is true once RecoverSlackSends has returned nil at least once in this process (at
+	// start or on any tick). Until then a claim left by an earlier boot may still hold a counter
+	// report that only recovery subtracts, so nothing deletes an overflow counter and no digest is
+	// selected. pendingCounterSweep says an hourly pass ran before that, so its counter deletes were
+	// skipped; the first tick whose recovery succeeds makes them up. Only recoverAtStart (before the
+	// goroutine starts) and tick touch both.
+	recovered           bool
+	pendingCounterSweep bool
 }
 
 // newScheduler returns the notifier's scheduler, or nil while it is off (no boot id, a preferences
@@ -233,6 +243,7 @@ func (s *scheduler) recoverClaims(ctx context.Context) error {
 		s.n.logf("recover scheduled sends", err)
 		return err
 	}
+	s.recovered = true
 	if row.FailedDefinite > 0 || row.Ambiguous > 0 {
 		s.n.logger.Info("slack notifier: recovered scheduled sends",
 			"failed_definite", row.FailedDefinite, "ambiguous", row.Ambiguous, "released", row.Released, "consumed", row.Consumed)
@@ -247,17 +258,22 @@ func (s *scheduler) tick(ctx context.Context) {
 		return
 	}
 	now := s.n.now()
-	_ = s.recoverClaims(ctx)
+	_ = s.recoverClaims(ctx) // a failure is logged there; s.recovered gates what needs recovery done
 	if s.lastHourly.IsZero() || now.Sub(s.lastHourly) >= schedHourly {
 		s.lastHourly = now
 		s.hourly(ctx)
 	}
+	s.sweepPendingCounters(ctx)
 	s.selectFlush(ctx)
 	s.selectRetry(ctx)
 }
 
 // hourly is the decision sweep, the bound repair work list and the retention deletes. A failure is
-// logged and the next hour tries again.
+// logged and the next hour tries again. The retention delete that may remove an overflow counter
+// runs with IncludeOverflow only after a recovery succeeded in this process (s.recovered): a counter
+// is decremented by the recovery of the claim that reported it, so deleting it first would turn a
+// later recovery's subtraction onto a replacement. Before that it deletes everything else and marks
+// the counter sweep pending.
 func (s *scheduler) hourly(ctx context.Context) {
 	sctx, cancel := context.WithTimeout(ctx, schedStoreTimeout)
 	defer cancel()
@@ -271,26 +287,57 @@ func (s *scheduler) hourly(ctx context.Context) {
 	for _, u := range users {
 		s.offer(schedEvent{kind: schedRepair, owner: u})
 	}
-	for _, del := range []struct {
-		what string
-		fn   func(context.Context, int32) (int64, error)
-	}{
-		{"delete consumed deferred items", s.st.DeleteConsumedSlackDeferredItems},
-		{"delete expired deferred items", func(ctx context.Context, lim int32) (int64, error) {
-			return s.st.DeleteExpiredSlackDeferredItems(ctx, store.DeleteExpiredSlackDeferredItemsParams{IncludeOverflow: true, Lim: lim})
-		}},
-	} {
-		for round := 0; round < schedRetentionRounds; round++ {
-			n, err := del.fn(sctx, schedRetentionBatch)
-			if err != nil {
-				s.n.logf(del.what, err)
-				break
-			}
-			if n < schedRetentionBatch {
-				break
-			}
+	s.retain(sctx, "delete consumed deferred items", s.st.DeleteConsumedSlackDeferredItems)
+	includeOverflow := s.recovered
+	ok := s.deleteExpired(sctx, includeOverflow)
+	switch {
+	case !includeOverflow:
+		s.pendingCounterSweep = true
+	case ok:
+		s.pendingCounterSweep = false
+	}
+}
+
+// sweepPendingCounters makes up the counter deletes an hourly pass skipped before any recovery
+// succeeded: the first tick whose recovery has succeeded and finds the sweep pending makes one
+// delete with IncludeOverflow (the same bounded rounds as the hourly pass) and clears the flag. A
+// failed delete keeps it pending, so the next tick tries again; each attempt is bounded by one
+// store timeout and schedRetentionRounds rounds. With recovery already successful and nothing
+// pending it makes no call.
+func (s *scheduler) sweepPendingCounters(ctx context.Context) {
+	if !s.recovered || !s.pendingCounterSweep {
+		return
+	}
+	sctx, cancel := context.WithTimeout(ctx, schedStoreTimeout)
+	defer cancel()
+	if s.deleteExpired(sctx, true) {
+		s.pendingCounterSweep = false
+	}
+}
+
+// deleteExpired is the expired-rows retention delete, in rounds. includeOverflow lets it delete
+// overflow counters too. It reports whether every round succeeded.
+func (s *scheduler) deleteExpired(ctx context.Context, includeOverflow bool) bool {
+	return s.retain(ctx, "delete expired deferred items", func(ctx context.Context, lim int32) (int64, error) {
+		return s.st.DeleteExpiredSlackDeferredItems(ctx, store.DeleteExpiredSlackDeferredItemsParams{IncludeOverflow: includeOverflow, Lim: lim})
+	})
+}
+
+// retain runs one retention delete in rounds of schedRetentionBatch, at most schedRetentionRounds,
+// stopping at a short round. A failure is logged and ends this delete only (a sibling delete still
+// runs); it reports whether no round failed.
+func (s *scheduler) retain(ctx context.Context, what string, fn func(context.Context, int32) (int64, error)) bool {
+	for round := 0; round < schedRetentionRounds; round++ {
+		n, err := fn(ctx, schedRetentionBatch)
+		if err != nil {
+			s.n.logf(what, err)
+			return false
+		}
+		if n < schedRetentionBatch {
+			break
 		}
 	}
+	return true
 }
 
 // selectFlush offers the owners whose quiet window is over and whose slot is claimable, oldest due
@@ -456,17 +503,55 @@ func (s *scheduler) finish(ctx context.Context, what string, fn func(ctx context
 	s.n.logf("finish scheduled send ("+what+")", err)
 }
 
+// tzRefreshInput is what lazyTZRefresh decides on: whether the owner has a time that is read in their
+// zone (quiet hours or a digest time), and the zone bookkeeping of the row read.
+type tzRefreshInput struct {
+	quietSet, digestSet bool
+	resolvedID          pgtype.Text
+	confirmedAt         pgtype.Timestamptz
+	fetchedAt           pgtype.Timestamptz
+	forID               pgtype.Text
+}
+
+// tzInputOfContext is the refresh input of a drained read of the owner's context.
+func tzInputOfContext(row store.GetSlackNotifyContextRow) tzRefreshInput {
+	return tzRefreshInput{
+		quietSet:    row.QuietStart.Valid && row.QuietEnd.Valid,
+		digestSet:   row.DigestAt.Valid,
+		resolvedID:  row.SlackResolvedID,
+		confirmedAt: row.SlackLinkConfirmedAt,
+		fetchedAt:   row.SlackTzFetchedAt,
+		forID:       row.SlackTzForID,
+	}
+}
+
+// tzInputOfDigestOwner is the refresh input of one owner of the digest scan. Every row of that scan
+// has a digest time.
+func tzInputOfDigestOwner(row store.ListSlackDigestOwnersRow) tzRefreshInput {
+	return tzRefreshInput{
+		quietSet:    row.QuietStart.Valid && row.QuietEnd.Valid,
+		digestSet:   row.DigestAt.Valid,
+		resolvedID:  row.SlackResolvedID,
+		confirmedAt: row.SlackLinkConfirmedAt,
+		fetchedAt:   row.SlackTzFetchedAt,
+		forID:       row.SlackTzForID,
+	}
+}
+
 // lazyTZRefresh starts a bounded background zone fetch when a drained read finds an owner with quiet
-// hours whose last attempt for the current Slack id is older than a day (or was never made). The fetch
-// is RefreshUserTZ(.., false), which re-checks the cadence itself and is single-flight per user, so
-// repeated reads add no fetches; the owner's zone is then right for the window the next read
-// computes. It never delays the drained event.
-func (n *Notifier) lazyTZRefresh(userID uuid.UUID, row store.GetSlackNotifyContextRow) {
-	if !row.QuietStart.Valid || !row.QuietEnd.Valid || !row.SlackResolvedID.Valid || row.SlackResolvedID.String == "" || !row.SlackLinkConfirmedAt.Valid {
+// hours or a digest time whose last attempt for the current Slack id is older than a day (or was
+// never made). The fetch is RefreshUserTZ(.., false), which re-checks the cadence itself and is
+// single-flight per user, so repeated reads add no fetches; the owner's zone is then right for the
+// window or digest time the next read computes. It never delays the drained event.
+func (n *Notifier) lazyTZRefresh(userID uuid.UUID, in tzRefreshInput) {
+	if !in.quietSet && !in.digestSet {
 		return
 	}
-	if row.SlackTzFetchedAt.Valid && row.SlackTzForID.Valid && row.SlackTzForID.String == row.SlackResolvedID.String &&
-		n.now().Sub(row.SlackTzFetchedAt.Time) < tzRefreshEvery {
+	if !in.resolvedID.Valid || in.resolvedID.String == "" || !in.confirmedAt.Valid {
+		return
+	}
+	if in.fetchedAt.Valid && in.forID.Valid && in.forID.String == in.resolvedID.String &&
+		n.now().Sub(in.fetchedAt.Time) < tzRefreshEvery {
 		return
 	}
 	if _, running := n.lazyTZ.LoadOrStore(userID, struct{}{}); running {

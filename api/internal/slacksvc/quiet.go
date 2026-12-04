@@ -51,8 +51,13 @@ func (n *Notifier) quietStore() (QuietStore, bool) {
 // now is the notifier's clock, the one the card writer uses; tests drive both through it.
 func (n *Notifier) now() time.Time { return n.cards.now() }
 
-// routeQuiet is the deferred-item route of a quiet-hours row (the digest route is the digest's).
-const routeQuiet = "quiet"
+// The deferred-item routes (slack_deferred_items.route). A quiet-hours row waits for the end of the
+// owner's window and is surfaced by the quiet-hours summary; a digest row (Digest only, PRD #4850
+// M2) has no window and is surfaced by the daily digest.
+const (
+	routeQuiet  = "quiet"
+	routeDigest = "digest"
+)
 
 // quietHours is an owner's quiet window as read from the store: minutes of the day in the owner's
 // zone. The zero value is no window.
@@ -72,11 +77,23 @@ func (q quietHours) inWindow(now time.Time) (bool, time.Time) {
 	return inQuiet(now, q.startMin, q.endMin, q.loc)
 }
 
+// digestSetting is an owner's daily digest time as read from the store: minute of the day in the
+// owner's zone. The zero value is no digest.
+type digestSetting struct {
+	on    bool
+	atMin int
+	loc   *time.Location
+	// setAt is when the time was last changed (digest_set_at); the zero time when the store holds
+	// none. A date whose due instant is not after it is never sent (the scheduler's rule).
+	setAt time.Time
+}
+
 // notifyView is everything the notifier decides a post with, read once per drained event: the
-// owner's choice for each class (#4849) and their quiet window.
+// owner's choice for each class (#4849), their quiet window and their digest time.
 type notifyView struct {
-	prefs notifyPrefs
-	quiet quietHours
+	prefs  notifyPrefs
+	quiet  quietHours
+	digest digestSetting
 }
 
 // defers reports whether an informational post of class c waits now, and until when. Decisions and
@@ -111,8 +128,9 @@ func (n *Notifier) viewFor(ctx context.Context, userID uuid.UUID) viewFn {
 // GetSlackNotifyContext; without one it is #4849's GetSlackNotifyPrefs and no quiet window. No
 // store, no saved row and a failed read all give the defaults and no window: a read that fails must
 // never turn a post into a held-back or deferred one (PRD #4849 D-c), so the worst a database error
-// does is let the owner be pinged as before. A stored value this version does not act on
-// (digest_only, reserved for a later release) is neither card_only nor off, so it posts like ping.
+// does is let the owner be pinged as before; the defaults never say digest_only, so a failed read
+// never routes a notice into the digest either. A stored automation value this version does not act
+// on is neither card_only, off nor digest_only, so it posts like ping.
 func (n *Notifier) readView(ctx context.Context, userID uuid.UUID) notifyView {
 	def := notifyView{prefs: defaultNotifyPrefs()}
 	if n.prefs == nil {
@@ -122,7 +140,7 @@ func (n *Notifier) readView(ctx context.Context, userID uuid.UUID) notifyView {
 		row, err := qs.GetSlackNotifyContext(ctx, userID)
 		switch {
 		case err == nil:
-			n.lazyTZRefresh(userID, row)
+			n.lazyTZRefresh(userID, tzInputOfContext(row))
 			return viewOfContext(row)
 		case errors.Is(err, pgx.ErrNoRows):
 			return def
@@ -145,14 +163,20 @@ func (n *Notifier) readView(ctx context.Context, userID uuid.UUID) notifyView {
 
 // viewOfContext turns the stored context into the view. A window needs both times and different
 // ones (the table refuses anything else, so a row that says otherwise is read as no window); the
-// zone is the fenced one, falling back to UTC (EffectiveTZ).
+// zone is the fenced one, falling back to UTC (EffectiveTZ). A digest is on when digest_at is set.
 func viewOfContext(row store.GetSlackNotifyContextRow) notifyView {
 	v := notifyView{prefs: notifyPrefs{outcome: row.Outcome, progress: row.Progress, health: row.Health, automation: row.Automation}}
+	loc, _, _ := EffectiveTZ(row.FencedTz)
 	if row.QuietStart.Valid && row.QuietEnd.Valid {
 		start, end := minutesOf(row.QuietStart), minutesOf(row.QuietEnd)
 		if start != end {
-			loc, _, _ := EffectiveTZ(row.FencedTz)
 			v.quiet = quietHours{on: true, startMin: start, endMin: end, loc: loc, decisions: row.DecisionsRespectQuiet}
+		}
+	}
+	if row.DigestAt.Valid {
+		v.digest = digestSetting{on: true, atMin: minutesOf(row.DigestAt), loc: loc}
+		if row.DigestSetAt.Valid {
+			v.digest.setAt = row.DigestSetAt.Time
 		}
 	}
 	return v
@@ -288,19 +312,25 @@ func deferProvedUnchanged(err error) bool {
 	return false
 }
 
+// windowEndOf is a row's window_end: the end of the quiet window, or NULL for the zero time (a
+// digest row waits for no window).
 func windowEndOf(t time.Time) pgtype.Timestamptz {
+	if t.IsZero() {
+		return pgtype.Timestamptz{}
+	}
 	return pgtype.Timestamptz{Time: t.UTC(), Valid: true}
 }
 
-// deferRunItem writes one informational or decision row bound to a run and reports what to do with
-// the post. The statement carries no deadline of its own: it runs on the single drain goroutine.
-func (n *Notifier) deferRunItem(ctx context.Context, qs QuietStore, userID, runID uuid.UUID, it deferItem, windowEnd time.Time) deferVerdict {
+// deferRunItem writes one informational or decision row bound to a run, on the given route, and
+// reports what to do with the post. windowEnd is the zero time for a digest row. The statement
+// carries no deadline of its own: it runs on the single drain goroutine.
+func (n *Notifier) deferRunItem(ctx context.Context, qs QuietStore, userID, runID uuid.UUID, it deferItem, route string, windowEnd time.Time) deferVerdict {
 	_, err := qs.DeferSlackItem(ctx, store.DeferSlackItemParams{
 		UserID:    userID,
 		RunID:     pgtype.UUID{Bytes: runID, Valid: runID != uuid.Nil},
 		Class:     it.class.String(),
 		ItemKey:   it.key,
-		Route:     routeQuiet,
+		Route:     route,
 		Kind:      it.kind,
 		WindowEnd: windowEndOf(windowEnd),
 	})
@@ -370,7 +400,7 @@ func (p *infoPost) deferNow(ctx context.Context) bool {
 	if !in {
 		return false
 	}
-	return p.n.deferRunItem(ctx, qs, p.rc.UserID, p.rc.ID, p.item, end).holds()
+	return p.n.deferRunItem(ctx, qs, p.rc.UserID, p.rc.ID, p.item, routeQuiet, end).holds()
 }
 
 // decisionDeferred is the quiet policy's verdict on posting a decision card now (the PRD's
@@ -393,7 +423,7 @@ func (n *Notifier) decisionDeferred(ctx context.Context, view viewFn, rc store.G
 	if !in {
 		return false
 	}
-	return n.deferRunItem(ctx, qs, rc.UserID, rc.ID, it, end).holds()
+	return n.deferRunItem(ctx, qs, rc.UserID, rc.ID, it, routeQuiet, end).holds()
 }
 
 // markGateAnchored consumes the pending row of the gate card just recorded on the anchor. The call

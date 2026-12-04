@@ -65,6 +65,15 @@ func (p notifyPrefs) holdsBack(c notifyClass, cardOK bool) bool {
 	return false
 }
 
+// routesToDigest reports whether the owner's choice for class c sends a notice into the daily digest
+// instead of posting it (PRD #4850 M2): an automation notification under Digest only. It is decided
+// by the preference alone, whatever the quiet window, and Off wins over it because the choice is one
+// value (holdsBack is asked first). A failed preferences read never says digest_only (the defaults
+// are Ping me), so it posts.
+func (p notifyPrefs) routesToDigest(c notifyClass) bool {
+	return c == classAutomation && p.automation == apitypes.SlackNotifyDigestOnly
+}
+
 // holdsBackRun is holdsBack for a post in a run's thread.
 func (n *Notifier) holdsBackRun(p notifyPrefs, c notifyClass, rc store.GetSlackRunContextRow) bool {
 	return p.holdsBack(c, n.cardOnlyEligible(rc))
