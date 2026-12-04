@@ -14,10 +14,10 @@ const (
 
 // Limiter is the per-Slack-user fixed-window flood limiter shared by every inbound
 // Slack surface that draws on one budget: the Replier's thread replies and the
-// interactive path's question actions, modal opens and view submissions. A window
-// opens at a user's first event and resets one window later. State is pruned on
-// every call, so the map stays bounded by the live event rate. Safe for concurrent
-// use.
+// interactive path's question actions, modal opens, view submissions and live run
+// card presses. A window opens at a user's first event and resets one window later.
+// State is pruned on every call, so the map stays bounded by the live event rate.
+// Safe for concurrent use.
 type Limiter struct {
 	mu      sync.Mutex
 	windows map[string]*floodWindow

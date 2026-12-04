@@ -161,6 +161,19 @@ export interface ProviderProbe {
   probed_at: string;
 }
 
+/** Why up-to-date workers refuse cross-checks with a provider key (PRD #4322 D38). The server
+ *  omits the member for any other key; a client renders only these two values and never the raw
+ *  value it received. */
+export type ProviderKeyShapeWarning = "structural_character" | "number_only";
+
+/** The 200 body of a provider key Test (POST /me/providers/{id}/test and
+ *  /admin/providers/{id}/test). probe mirrors the Go DTO's pointer, so it can be null;
+ *  key_shape_warning is omitted for a key cross-check can use. */
+export interface ProviderTestResult {
+  probe: ProviderProbe | null;
+  key_shape_warning?: ProviderKeyShapeWarning;
+}
+
 export interface ProviderDTO {
   id: string;
   name: string;
@@ -879,15 +892,35 @@ export interface SlackLink {
 
 // SlackNotifyPrefs is the current user's choice, per informational Slack event class
 // (PRD #4849): "ping" posts a thread reply as before, "card_only" updates the live run
-// card silently. Automation can also be "off". Decisions, owner-action holds and account
-// notices always post and have no field. A server with no saved row reports every class
-// as "ping". "digest_only" is refused by the server until the digest work (#4850) lands.
+// card silently. Automation can also be "off". Owner-action holds and account notices
+// have no field: account notices always post, owner-action holds always post but an
+// eligible hold waits out quiet hours. A server with no saved row reports every class as
+// "ping". "digest_only" is refused by the server until the daily digest lands (#4850 M2).
+//
+// Quiet hours (PRD #4850): quiet_start and quiet_end are "HH:MM" wall-clock times (00:00
+// to 23:59) read in the member's zone, both set or both "" (off); the window may cross
+// midnight. decisions_respect_quiet lets plan and question cards wait for the window to
+// end too. tz and tz_source are read-only: the IANA zone the times are read in ("UTC"
+// when tz_source is "utc_fallback", meaning Slack reported none) and where it came from.
+// "utc_fallback" is also what a PUT answers when its save committed but the follow-up read
+// of the zone failed (the server still answers 200), so the zone line in Settings is a
+// best-effort description, not proof that Slack reported no zone.
 export interface SlackNotifyPrefs {
   outcome: "ping" | "card_only";
   progress: "ping" | "card_only";
   health: "ping" | "card_only";
   automation: "ping" | "off";
+  quiet_start: string;
+  quiet_end: string;
+  decisions_respect_quiet: boolean;
+  tz: string;
+  tz_source: "slack" | "utc_fallback";
 }
+
+// SlackNotifyPrefsPatch is the PUT body: any subset of the writable fields. An omitted
+// field keeps its stored value; quiet_start and quiet_end go together (both "" clears the
+// window). tz and tz_source are read-only, and the server refuses a body that names them.
+export type SlackNotifyPrefsPatch = Partial<Omit<SlackNotifyPrefs, "tz" | "tz_source">>;
 
 // AgentTemplate is a stored agent definition. tools is null when the template
 // inherits all tools; model/codex_model are the nullable Claude/Codex pins. scope/user_id
@@ -1737,6 +1770,8 @@ export interface IssueTrackerConnection {
   base_url: string;
   account_id: string;
   account_login: string;
+  // The workspace the connection is bound to (Asana, PRD #4765); absent for a kind with none.
+  workspace_id?: string;
   // RFC 3339.
   created_at: string;
   last_verified_at: string;
@@ -4296,6 +4331,23 @@ export interface WeeklyLimitSummary {
   credential_label: string;
 }
 
+/** Issue #4918: the closed set of adoption-refusal evidence reasons. */
+export type RecoveryWaitReason =
+  | "finding_on_source"
+  | "restricted_root_reachable"
+  | "restricted_root_on_related_tip"
+  | "proof_unavailable";
+
+/** Issue #4918: the one redacted finding record of an adoption-refusal park (Go RecoveryWaitFindingDTO). */
+export interface RecoveryWaitFinding {
+  commit: string;
+  detector?: "gitleaks_rule" | "exact_value";
+  rule_id?: string;
+  attribution?: "commit_hit" | "object_history" | "scanned_tip" | "path_change" | "detector_commit";
+  variable?: string;
+  more?: number;
+}
+
 export interface Run {
   /** PRD #4416 M2: the variables the current claim delivered (names only, owner-only). */
   injected_env?: RunInjectedEnvVar[];
@@ -4884,6 +4936,17 @@ export interface Run {
    *  proof could not be verified; a retry may help. Null, absent or any other value selects the
    *  generic adoption-failure copy and never permits adoption. Never render the raw string. */
   recovery_wait_detail?: "source_end_declined" | "secret_remediation_active" | "remediation_proof_unknown" | null;
+  /** Issue #4918: diagnostics-only evidence of an adoption-refusal park, run owner only on the
+   *  single-run read (never a list, a summary or a card). `recovery_wait_reason` says which proof
+   *  stopped adoption; it pairs with `recovery_wait_detail` ("proof_unavailable" with
+   *  "remediation_proof_unknown", the other three with "secret_remediation_active"). Render a known
+   *  value and ignore an unknown one; never print a raw string. Nothing is decided from it. */
+  recovery_wait_reason?: RecoveryWaitReason;
+  /** Issue #4918: one redacted finding record for the three active reasons. Never a path.
+   *  `commit` is a 12-character lowercase hex prefix. `detector`, `rule_id` and `attribution`
+   *  come together or not at all (a commit alone is a restricted root); `variable` names a secret
+   *  run environment variable and never a value; `more` counts further findings (1 to 999). */
+  recovery_wait_finding?: RecoveryWaitFinding;
   /** Issue #1324: which part of the run a `recovery_wait` park interrupted. "publication"
    *  is a forge outage met while publishing: the run keeps its publication intent and
    *  resumes publication only. Null for every other park. Render an unrecognised value
@@ -5486,6 +5549,7 @@ export interface RunListItem extends Run {
 export type RunSummaryItem = Omit<
   RunListItem,
   "plan_md" | "repo_agents" | "repo_agent_source_commit" | "issue_description" | "preserved_patch" | "injected_env"
+  | "recovery_wait_reason" | "recovery_wait_finding"
   | "reset_state_digest" | "milestone_reconciliations" | "milestone_reconciliations_next_before_gate_revision"
   | "semantic_gate" | "completion_pending" | "semantic_drift"
   | "capability_provenance" | "lead_config" | "created_issues"
@@ -7241,6 +7305,58 @@ export interface AnalyticsBreakdownDTO {
   rows: AnalyticsBreakdownRowDTO[];
 }
 
+/**
+ * One series of one bucket (issue #4892): value is null exactly when reason is set ("not_recorded" or
+ * "retention_trimmed"). coverage is one of "complete" (complete within the known recording
+ * boundaries), "partial" (the bucket holds history_start or, for closes, the retention horizon),
+ * "pre_tracking" (the bucket ends at or before history_start, so it can be an undercount),
+ * "retention_trimmed" (a close bucket wholly before the retention horizon) or "not_recorded" (no PR in
+ * scope has a history head).
+ */
+export interface AnalyticsPROutcomeCountDTO {
+  value: number | null;
+  reason: string | null;
+  coverage: string;
+}
+
+/** One bucket of PR outcomes, aligned with the envelope buckets by index. */
+export interface AnalyticsPROutcomeBucketDTO {
+  index: number;
+  /** PRs whose first merge is dated in the bucket. */
+  merged: AnalyticsPROutcomeCountDTO;
+  /** PRs with at least one close in the bucket. */
+  closed: AnalyticsPROutcomeCountDTO;
+}
+
+/** A counted total split by where the event time came from. */
+export interface AnalyticsPRTimeSourcesDTO {
+  provider: number;
+  observation_fallback: number;
+}
+
+/** Observation-only bootstrap events excluded from the series (their time is when watching started). */
+export interface AnalyticsPRBootstrapWithoutTimeDTO {
+  merged: number;
+  closed: number;
+}
+
+/**
+ * PR merge and close history of a window (issue #4892). Absent on a stored all-time document built
+ * before the upgrade: that means "not yet computed", never zero. limitations is the closed set of
+ * coverage limit codes and always names retention_policy_history_unknown.
+ */
+export interface AnalyticsPROutcomesDTO {
+  /** First observation over the PRs in scope; null when none has a history head. */
+  history_start: string | null;
+  /** The later of history_start and the retention horizon; null when history_start is null. */
+  closed_start: string | null;
+  buckets: AnalyticsPROutcomeBucketDTO[];
+  merged_time_sources: AnalyticsPRTimeSourcesDTO;
+  closed_time_sources: AnalyticsPRTimeSourcesDTO;
+  bootstrap_without_time: AnalyticsPRBootstrapWithoutTimeDTO;
+  limitations: string[];
+}
+
 export interface AnalyticsSpendDTO extends AnalyticsEnvelopeDTO {
   /** "all" for an admin response spanning every user, else the user id. */
   selected_user: string;
@@ -7254,6 +7370,8 @@ export interface AnalyticsSpendDTO extends AnalyticsEnvelopeDTO {
   cache_read: AnalyticsCacheReadDTO;
   top_runs: AnalyticsTopRunDTO[];
   breakdown: AnalyticsBreakdownDTO;
+  /** PR merge and close history of the window; absent in a stored document built before the upgrade. */
+  pr_outcomes?: AnalyticsPROutcomesDTO;
 }
 
 /** Snapshot metadata of a stored admin all-users all-time document (Spend #4771; Reliability, Capacity, Quality and Flow #4837). */
@@ -7699,8 +7817,9 @@ export interface AnalyticsQualityReworkDTO extends AnalyticsQualitySectionDTO {
   shared_detection_unavailable: number;
   /** Always "retained_runs_only". */
   retention: string;
-  /** Always null with reason "not_tracked". */
+  /** First merges in the window per day with a merge, from the recorded PR history; null with reason "no_merge_history" when none is counted (a stored all-time document built before the upgrade keeps its pre-upgrade null reason until the next build). */
   merge_day_activity: AnalyticsNullableNumberDTO;
+  /** The p50 of the seconds from the latest delivery run (same scope and filters) that ended at or before a PR's first merge to that merge (Flow's run_end_to_merge.p50_seconds); null with reason "no_merge_history" when no merge in the window has such a run end (a stored all-time document built before the upgrade keeps its pre-upgrade null reason until the next build). */
   run_end_to_merge_seconds: AnalyticsNullableNumberDTO;
 }
 
@@ -7869,12 +7988,15 @@ export interface AnalyticsQualityDTO extends AnalyticsEnvelopeDTO {
   ci_fix: AnalyticsQualityCIFixDTO;
   cross_check: AnalyticsQualityCrossCheckDTO;
   judge: AnalyticsQualityJudgeDTO;
+  /** PR merge and close history of the window; absent in a stored document built before the upgrade. */
+  pr_outcomes?: AnalyticsPROutcomesDTO;
 }
 
 // Issue #4729: the scoped run Flow response (GET /api/analytics/flow and
-// /api/admin/analytics/flow). Every list is an array, never null; every block carries
-// time_basis and population; a null percentile always travels with a reason. The response
-// names no repo id or path beyond the caller's own repo selector echoed in filters.
+// /api/admin/analytics/flow). Every list is an array, never null; every block except
+// run_end_to_merge (issue #4892: no time_basis or population) carries time_basis and
+// population; a null percentile always travels with a reason (run_end_to_merge's is
+// no_merge_history). The response names no repo id or path beyond the caller's own repo selector echoed in filters.
 export interface AnalyticsFlowFiltersDTO {
   repo: string | null;
   harness: string | null;
@@ -8096,4 +8218,15 @@ export interface AnalyticsFlowDTO extends AnalyticsEnvelopeDTO {
   delivery_funnel: AnalyticsFlowFunnelDTO;
   approval: AnalyticsFlowApprovalDTO;
   issue_elapsed: AnalyticsFlowElapsedDTO;
+  /** Run end to merge of the PRs first merged in the window; absent in a stored all-time document built before the upgrade (never zero). */
+  run_end_to_merge?: AnalyticsFlowRunEndToMergeDTO;
+}
+
+/** Seconds from a PR's latest delivery run end (at or before the merge) to its first merge. Percentiles are null with reason "no_merge_history" exactly when measured is 0; measured + no_run_end is the number of counted first merges. */
+export interface AnalyticsFlowRunEndToMergeDTO {
+  p50_seconds: AnalyticsNullableNumberDTO;
+  p90_seconds: AnalyticsNullableNumberDTO;
+  measured: number;
+  no_run_end: number;
+  time_sources: AnalyticsPRTimeSourcesDTO;
 }

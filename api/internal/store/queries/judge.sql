@@ -282,6 +282,23 @@ WHERE NOT EXISTS (
 ON CONFLICT (target_run_id) DO UPDATE
 SET harness = EXCLUDED.harness, reason = EXCLUDED.reason, created_at = now();
 
+-- name: RecordJudgeSkipOnce :execrows
+-- #4868: first-writer-wins variant of RecordJudgeSkip for the server-side reject replay: the
+-- first recorded refusal for a target stands, so a replayed attempt never overwrites it.
+-- Zero rows means a judge run or a skip record already exists.
+INSERT INTO judge_skips (target_run_id, harness, reason)
+SELECT @target_run_id::uuid, @harness::text, @reason::text
+WHERE NOT EXISTS (
+    SELECT 1 FROM runs WHERE kind = 'judge' AND target_run_id = @target_run_id::uuid
+)
+ON CONFLICT (target_run_id) DO NOTHING;
+
+-- name: TargetHasJudgeRunOrSkip :one
+-- #4868: whether the target already has a judge decision (a judge run of any status, or a
+-- recorded skip). The literal kind lets the partial index runs_judge_target_idx apply.
+SELECT (EXISTS (SELECT 1 FROM runs WHERE kind = 'judge' AND target_run_id = @target_run_id::uuid)
+    OR EXISTS (SELECT 1 FROM judge_skips WHERE target_run_id = @target_run_id::uuid))::boolean;
+
 -- name: DeleteJudgeSkipForTarget :exec
 -- Issue #3257: creating a judge for a target clears its skip record, in the creating
 -- transaction (so a rolled-back create keeps the record).

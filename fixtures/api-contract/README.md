@@ -30,6 +30,11 @@ RFC3339Nano string is stable), `json.RawMessage` `{}` — so every `omitempty` f
 is present. An unhandled `reflect.Kind` **panics** rather than leaving a field zero;
 a silent zero would drop a key and pass the key-set check for the wrong reason.
 
+The one exception to "`full.json` is the populated value as is" is `provider_test_result`
+(issue #4948): its `key_shape_warning` is a closed vocabulary the `"x"` sentinel would sit
+outside, so the Go test sets it to `"structural_character"` after `populate`
+(`newContractCaseWith`).
+
 It must NOT import `apitypes`: the apitypes contract test is an in-package test
 (`package apitypes`), so a back-import would be a compile cycle. That is why the
 populator is a separate leaf package.
@@ -420,4 +425,6 @@ does not know the tiers, `ceilingsDTO` at `handler/admin_worker_sizes.go:159-177
 ## No token-shaped strings
 
 Every populated string is the `"x"` sentinel, so no fixture value is token-shaped
-(the P12/#954 push-protection lesson). `task scan:secrets` confirms it.
+(the P12/#954 push-protection lesson), with one exception: `provider_test_result`'s
+`key_shape_warning` is `"structural_character"`, a fixed vocabulary word and not
+token-shaped. `task scan:secrets` confirms it.

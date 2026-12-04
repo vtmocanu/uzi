@@ -22,6 +22,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, type AdminSharedProvider, type ProviderAuthStyle, type ProviderDTO, type ProviderModelMap, type ProviderProbe, type User } from "../lib/api";
 import { ApiError, errorMessage } from "../lib/apiError";
+import { keyShapeWarningText } from "../lib/providerKeyShape";
 import { sanitizeLabel } from "../lib/sanitizeLabel";
 import { useAsyncData } from "../lib/useAsyncData";
 import { Alert, Badge, Button, Card, EmptyState, Field, Input, ListSkeleton, Select, Toggle } from "../components/ui";
@@ -278,6 +279,22 @@ function FixedFacts({ baseUrl, auth }: { baseUrl: string; auth: ProviderAuthStyl
   );
 }
 
+// useMounted is the card's and the recipients panel's guard against a late reply: Edit swaps the
+// card for the edit form while an action may still be in flight, and that action's success must
+// then only reload the list instead of running the page's completion, which would close the edit
+// form and drop its draft. See OperatorKeyPanel's `mounted` for why the flag is cleared by a
+// layout-effect cleanup.
+function useMounted() {
+  const mounted = useRef(true);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  return mounted;
+}
+
 function ProviderCard({
   provider: p,
   confirm,
@@ -305,6 +322,7 @@ function ProviderCard({
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
   const confirmRef = useRef<HTMLDivElement>(null);
+  const mounted = useMounted();
 
   useEffect(() => {
     setError("");
@@ -316,7 +334,13 @@ function ProviderCard({
     setError("");
     setWorking(true);
     try {
-      await onDone(await fn());
+      const message = await fn();
+      // A card Edit replaced meanwhile only reloads the list (a deleted definition then leaves it).
+      if (!mounted.current) {
+        await onStale();
+        return;
+      }
+      await onDone(message);
     } catch (err) {
       setError(sharedError(err, fallback, p.engine));
       // A 409 means the counts on screen were stale, a 404 that another admin already deleted the
@@ -487,6 +511,10 @@ function OperatorKeyPanel({
   const [working, setWorking] = useState(false);
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState("");
+  // The cross-check key-shape advisory (PRD #4322 D38) from this panel's last key save or Test.
+  // Only those two responses carry it, so it is panel state: the card is keyed by id and the page
+  // reload after a save keeps it mounted, and run clears it at the start of every later action.
+  const [keyWarning, setKeyWarning] = useState<string | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const confirmRef = useRef<HTMLDivElement>(null);
   const inputId = useId();
@@ -514,6 +542,7 @@ function OperatorKeyPanel({
 
   const run = async (fn: () => Promise<void>, fallback: string) => {
     setError("");
+    setKeyWarning(null);
     setWorking(true);
     try {
       await fn();
@@ -537,12 +566,19 @@ function OperatorKeyPanel({
     await onDone(message);
   };
 
+  // Shows a save or Test response's advisory, only on a panel still on screen (see mounted).
+  const warnFrom = (value: unknown) => {
+    if (mounted.current) setKeyWarning(keyShapeWarningText(value, { name, scope: "organization" }));
+  };
+
   const save = () => {
     const value = draft;
     // Clear first: the key must not outlive the attempt, whatever its outcome.
     setDraft("");
     return run(async () => {
-      await settle((await api.adminPutOperatorKey(p.id, value)).provider, `Organization key for ${name} saved.`);
+      const res = await api.adminPutOperatorKey(p.id, value);
+      warnFrom(res.key_shape_warning);
+      await settle(res.provider, `Organization key for ${name} saved.`);
     }, "Failed to save the organization key");
   };
 
@@ -570,6 +606,13 @@ function OperatorKeyPanel({
           <p className="text-faint">Not tested yet.</p>
         )}
       </div>
+
+      {/* Beside the key's state and Test result, above the control that fixes it (Replace key). */}
+      {keyWarning && (
+        <div data-testid={`key-shape-warning-${p.id}`}>
+          <Alert tone="warning" message={keyWarning} />
+        </div>
+      )}
 
       <div className="space-y-3">
         <div className="space-y-1">
@@ -634,8 +677,11 @@ function OperatorKeyPanel({
                 try {
                   await run(async () => {
                     // The 200 body is the stored result for the current tuple: show it now, then reload.
-                    const { probe } = await api.adminTestOperatorKey(p.id);
-                    if (mounted.current) onApply({ ...p, operator_key: { ...key, probe } });
+                    // A null probe is no new result, so only the reload changes what shows.
+                    const res = await api.adminTestOperatorKey(p.id);
+                    warnFrom(res.key_shape_warning);
+                    const probe = res.probe;
+                    if (mounted.current && probe) onApply({ ...p, operator_key: { ...key, probe } });
                     await onStale();
                   }, "Failed to test the organization key");
                 } finally {
@@ -746,6 +792,7 @@ function RecipientsPanel({
   const confirmRef = useRef<HTMLDivElement>(null);
   const pickerId = useId();
   const allUsersHelpId = useId();
+  const mounted = useMounted();
   const allUsers = p.operator_all_users;
   const named = p.named_grant_count;
   const key = p.operator_key;
@@ -794,6 +841,16 @@ function RecipientsPanel({
     }
   };
 
+  // Finishes a successful write: the page's completion, or only a list reload once Edit has
+  // replaced this card.
+  const finish = async (message: string) => {
+    if (!mounted.current) {
+      await onStale();
+      return;
+    }
+    await onDone(message);
+  };
+
   const granted = new Set(grants);
   const candidates = (users ?? []).filter((u) => !granted.has(u.id));
   const summary = allUsers
@@ -832,7 +889,7 @@ function RecipientsPanel({
           aria-describedby={allUsersHelpId}
           onChange={(enabled) => void run(async () => {
             await api.adminSetProviderAllUsers(p.id, enabled);
-            await onDone(enabled ? `Every user can now use ${name}.` : `All users turned off for ${name}; named grants still apply.`);
+            await finish(enabled ? `Every user can now use ${name}.` : `All users turned off for ${name}; named grants still apply.`);
           }, "Failed to change all-users access")}
         />
         <div className="min-w-0 space-y-0.5">
@@ -870,7 +927,7 @@ function RecipientsPanel({
                     aria-label={`Remove ${label.name} from ${name}`}
                     onClick={() => void run(async () => {
                       await api.adminDeleteProviderGrant(p.id, id);
-                      await onDone(
+                      await finish(
                         allUsers
                           ? `Removed ${label.name}'s named grant on ${name}. ${label.name} still has access because ${name} is shared with all users.`
                           : `Removed ${label.name}'s named grant on ${name}. Their runs stop receiving the key at the next claim.`,
@@ -912,7 +969,7 @@ function RecipientsPanel({
                   void run(async () => {
                     await api.adminPutProviderGrant(p.id, id);
                     setPick("");
-                    await onDone(`${label} can now use ${name}; their runs receive the organization key.`);
+                    await finish(`${label} can now use ${name}; their runs receive the organization key.`);
                   }, "Failed to grant access");
                 }}
               >
@@ -958,7 +1015,7 @@ function RecipientsPanel({
               <Button variant="dangerSolid" size="sm" disabled={working} onClick={() => void run(async () => {
                 const r = await api.adminRevokeProviderRecipients(p.id);
                 setConfirmingRevoke(false);
-                await onDone(
+                await finish(
                   `Revoked every recipient of ${name}: all users turned off and ${plural(r.named_grants_removed, "named grant", "named grants")} removed. ` +
                   "Runs stop receiving the key at their next claim; rotate the key at the gateway to revoke copies already obtained.",
                 );

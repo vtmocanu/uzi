@@ -11,10 +11,15 @@ changes it persists, with the forge's own merge/close time kept apart from the
 time uzi noticed. Not every fetched change is persisted: a failed prerequisite
 (such as a board move or rework cancel), a run whose owner does not own the
 forge connection, and an older or tied observation all leave history unchanged
-(see Coverage limits). Nothing reads this history yet: no API route, page or command
-exposes it (PRD #4691). It accumulates so that later read features have real
-data, because the forge's timestamps are not refetched once a watcher stops
-watching a PR. History that was not captured when the watcher saw it cannot be
+(see Coverage limits). The analytics API reads it (issue #4892): the Spend and
+Quality responses carry per-bucket PR merge and close counts as `pr_outcomes`
+(see [Usage analytics: PR outcomes](usage-analytics.md#pr-outcomes-spend-and-quality)
+and [Quality analytics](quality-analytics.md#pr-outcomes)), and Quality's
+`rework.merge_day_activity` and `rework.run_end_to_merge_seconds` are computed
+from it, as is Flow's `run_end_to_merge`
+(see [Run end to merge](usage-analytics.md#run-end-to-merge)). No page or `uzi`
+command reads it. The forge's timestamps are not refetched once a watcher stops watching a PR,
+so history that was not captured when the watcher saw it cannot be
 reconstructed.
 
 ## What is recorded
@@ -45,7 +50,9 @@ statement) with `runs.mr_state` and has exactly its durability.
 | `first_merge` | True on the one event where uzi first recorded the PR as merged. A unique partial index allows at most one per PR. |
 
 `(repo_id, mr_iid)` means forge connection, repository and PR number: the same
-external PR connected by two owners is two identities. Unchanged repeated
+external PR connected by two owners is two identities. Because only the
+connection owner's observations are recorded, the analytics reader counts a PR
+for a user only when that user owns the repository's connection. Unchanged repeated
 observations write no event. Observation time is never stored as if it were
 the provider's time: when the provider sent none, the event is
 `observation_fallback` with `provider_at` NULL.
@@ -116,19 +123,24 @@ updated).
 
 ## Coverage limits
 
-History is what the watcher saw, not a complete record of every PR.
+History is what the watcher saw, not a complete record of every PR. The
+analytics API surfaces these limits as codes on `pr_outcomes.limitations`; each
+item below names its code, and the table in
+[Usage analytics](usage-analytics.md#pr-outcomes-limitations) maps them back.
+Retention (above) is surfaced as `retention_policy_history_unknown`. The last
+three items are not surfaced.
 
-- **Same-state early return.** The watcher skips an observation whose state
+- **Same-state early return** (`reverted_transitions_unseen`). The watcher skips an observation whose state
   equals the stored `mr_state`. A transition that is reverted before the next
   observation is not seen, and a provider time missing from the first recorded
   event is never back-filled by a later identical observation.
-- **Terminal states stored before tracking.** A PR whose terminal state was
+- **Terminal states stored before tracking** (`pre_tracking_terminal_states`). A PR whose terminal state was
   already stored in `mr_state` before history existed may go uncaptured; later
   eligible transitions are recorded.
-- **Non-owner observations.** History is recorded only when the run's user owns
+- **Non-owner observations** (`connection_owner_observations_only`). History is recorded only when the run's user owns
   the repository's forge connection. Any other observation still updates
   `mr_state` but writes no history.
-- **Issue-lane watch rules.** On a repository without an external issue
+- **Issue-lane watch rules** (`unwatched_prs_not_recorded`). On a repository without an external issue
   tracker, the watcher observes only an issue's latest run, and only while that
   run is `completed`. For an open issue it also needs the card in Human Review
   or a stored `mr_state` of `closed`; for a closed issue it stops once the run's
@@ -137,15 +149,15 @@ History is what the watcher saw, not a complete record of every PR.
   recorded (the close-edge gap below is one case of this). Repositories linked
   to an external issue tracker are watched by the board-free lane instead
   (next item).
-- **Board-free self-eviction.** Board-free runs leave the watch candidate set
+- **Board-free self-eviction** (`unwatched_prs_not_recorded`). Board-free runs leave the watch candidate set
   once their `mr_state` is terminal, so they are no longer observed. One
   exception: on a repository linked to an external issue tracker, an issue's
   latest run with `mr_state` `closed` stays watched while the issue is open, so
   a PR reopen is recorded; a merged run still leaves the set.
-- **Close-edge gap.** On the opened-to-closed edge the board card move runs
+- **Close-edge gap** (`close_edge_gap`). On the opened-to-closed edge the board card move runs
   first and the record second. If the move succeeds and the record fails, that
   close can go unrecorded, as it can for `mr_state` already.
-- **Older, tied and clock-skewed observations.** An observation older than or
+- **Older, tied and clock-skewed observations** (`skewed_observations_dropped`). An observation older than or
   tied with the head's watermark is dropped. Observation times come from each
   API replica's clock, so clock differences between replicas can drop or
   misorder a transition.

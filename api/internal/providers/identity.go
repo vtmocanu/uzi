@@ -13,6 +13,10 @@ import (
 //
 // explicit only matters for Codex: an explicit pin that is not a map key is Unresolved instead of
 // falling back to the default slot.
+//
+// It resolves a REQUEST (a slot key or alias). A Codex provider lead's reported value is already the
+// slot's target, so it goes through ResolveReportedCodexTarget instead, never through the Codex branch
+// here.
 func ResolveModelID(engine string, m ModelMap, requested string, explicit bool) (string, bool) {
 	switch engine {
 	case EngineClaude:
@@ -28,6 +32,27 @@ func ResolveModelID(engine string, m ModelMap, requested string, explicit bool) 
 	default:
 		return "", false
 	}
+}
+
+// ResolveReportedCodexTarget resolves the model a Codex provider lead REPORTED to the identity the
+// same-model guard compares. The Codex executor reports the frozen map's target
+// (model_map[slot].model, reportedLeadRequestFor in agent/src/codex/codex-executor.ts), not the slot
+// key, so ResolveModelID's key-or-default rule must never be applied to it: with the map
+// {default: m-small, gpt-6-sol: m-large} a lead on gpt-6-sol reports m-large, which is no key and would
+// fall to the default slot's m-small. The report is the identity only when it equals the non-empty target
+// of some entry of the frozen map (after trimming); anything else (a key name, a stale or foreign value,
+// blank) is unresolved. ok is false for Unresolved.
+func ResolveReportedCodexTarget(m ModelMap, reported string) (string, bool) {
+	reported = strings.TrimSpace(reported)
+	if reported == "" {
+		return "", false // a blank report never matches an entry, empty targets included
+	}
+	for _, e := range m {
+		if e.Model == reported {
+			return reported, true
+		}
+	}
+	return "", false
 }
 
 func resolveClaudeModelID(m ModelMap, requested string) (string, bool) {

@@ -1175,8 +1175,10 @@ func (s *Service) checkQueueUndispatched(ctx context.Context, now time.Time) api
 // control group
 // -------------------------------------------------------------------------
 
-// checkDB warns on a slow ping or on requests that waited for a pooled connection (windowed
-// empty-acquire wait time, see poolWaitVerdict; occupancy alone never warns) and is danger on
+// checkDB warns on a slow ping or on connection acquisition delay (windowed empty-acquire wait
+// time, see poolWaitVerdict; occupancy alone never warns). The wait counts both queueing for a
+// full pool and opening new connections, so the warning does not by itself show saturation
+// and its action never recommends a larger pool outright (#4946). It is danger on
 // a failed ping or a migration-version mismatch. It reads the injected probe (the live pool
 // in production, a fake in unit tests). A nil probe (no pool wired) is `unknown`.
 func (s *Service) checkDB(ctx context.Context, now time.Time) apitypes.HealthCheckDTO {
@@ -1231,6 +1233,7 @@ func (s *Service) checkDB(ctx context.Context, now time.Time) apitypes.HealthChe
 			apitypes.HealthEvidenceDTO{Label: "Waits", Value: fmt.Sprintf("%d", pw.waits)},
 			apitypes.HealthEvidenceDTO{Label: "Wait time", Value: fmt.Sprintf("%dms", pw.waitTime.Milliseconds())},
 			apitypes.HealthEvidenceDTO{Label: "Cancelled acquires", Value: fmt.Sprintf("%d", pw.cancels)},
+			apitypes.HealthEvidenceDTO{Label: "New connection attempts", Value: fmt.Sprintf("%d", pw.newConns)},
 			apitypes.HealthEvidenceDTO{Label: "Interval", Value: fmt.Sprintf("%ds", int64(pw.elapsed.Seconds()))},
 		)
 	} else {
@@ -1238,9 +1241,9 @@ func (s *Service) checkDB(ctx context.Context, now time.Time) apitypes.HealthChe
 	}
 	if pw.warn {
 		c.Severity = sevWarn
-		c.Summary = fmt.Sprintf("Requests waited for a database connection (%d waits, %dms total over the last %ds).",
+		c.Summary = fmt.Sprintf("Database connection acquisition was delayed (%d waits, %dms total over the last %ds).",
 			pw.waits, pw.waitTime.Milliseconds(), int64(pw.elapsed.Seconds()))
-		c.Action = strPtr("Requests queued for a pooled database connection (waits include opening new connections). Raise DB_MAX_CONNS, budgeting replicas × DB_MAX_CONNS against Postgres max_connections, or reduce load.")
+		c.Action = strPtr(dbAcquisitionDelayAction)
 		return c
 	}
 	c.Severity = sevOK
@@ -1248,11 +1251,18 @@ func (s *Service) checkDB(ctx context.Context, now time.Time) apitypes.HealthChe
 	return c
 }
 
-// poolWait is the db check's connection-acquire wait verdict for one completed window.
+// dbAcquisitionDelayAction is the db warn action. It is the same whether or not the pool was at
+// its cap when sampled: one end-of-window sample cannot show saturation.
+const dbAcquisitionDelayAction = "Connection acquisition was delayed. The wait counts both queueing for a full pool and opening new connections, so on its own it does not show the pool is too small. Many new connection attempts (attempts include failures and background maintenance) warrant investigating connection setup latency or churn. Consider a larger DB_MAX_CONNS only when saturation is shown independently, such as repeated observations of a full pool coinciding with acquisition queueing, budgeting replicas × DB_MAX_CONNS against Postgres max_connections."
+
+// poolWait is the db check's connection-acquisition delay verdict for one completed window.
+// newConns is the window's new connection attempts (pgxpool NewConnsCount delta), which
+// include failed attempts and background pool maintenance; it is evidence only.
 type poolWait struct {
 	hasWindow bool
 	waits     int64
 	cancels   int64
+	newConns  int64
 	waitTime  time.Duration
 	elapsed   time.Duration
 	warn      bool
@@ -1263,7 +1273,8 @@ type poolWait struct {
 // dbPoolWaitWindow of the baseline return the cached verdict without consuming any delta.
 // Once the window has elapsed it computes the deltas against the baseline over the actual
 // elapsed interval, caches the verdict and resets the baseline. It is lazy (no timer) and
-// uses the caller's now. Cancelled acquires are reported but never warn on their own.
+// uses the caller's now. Cancelled acquires and new connection attempts are reported but never
+// warn on their own.
 func (s *Service) poolWaitVerdict(now time.Time, st dbStat) poolWait {
 	s.poolWaitMu.Lock()
 	defer s.poolWaitMu.Unlock()
@@ -1272,6 +1283,7 @@ func (s *Service) poolWaitVerdict(now time.Time, st dbStat) poolWait {
 		s.poolWaitBaseCount = st.emptyAcquireCount
 		s.poolWaitBaseWait = st.emptyAcquireWait
 		s.poolWaitBaseCancels = st.canceledAcquireCount
+		s.poolWaitBaseNewConns = st.newConnsCount
 	}
 	if !s.poolWaitInitialized {
 		s.poolWaitInitialized = true
@@ -1287,6 +1299,7 @@ func (s *Service) poolWaitVerdict(now time.Time, st dbStat) poolWait {
 		hasWindow: true,
 		waits:     max(st.emptyAcquireCount-s.poolWaitBaseCount, 0),
 		cancels:   max(st.canceledAcquireCount-s.poolWaitBaseCancels, 0),
+		newConns:  max(st.newConnsCount-s.poolWaitBaseNewConns, 0),
 		waitTime:  max(st.emptyAcquireWait-s.poolWaitBaseWait, 0),
 		elapsed:   elapsed,
 	}
@@ -1312,6 +1325,9 @@ func (s *Service) livePoolProbe(ctx context.Context) dbStat {
 	st.emptyAcquireCount = stat.EmptyAcquireCount()
 	st.emptyAcquireWait = stat.EmptyAcquireWaitTime()
 	st.canceledAcquireCount = stat.CanceledAcquireCount()
+	// NewConnsCount is incremented before dialing, so it counts attempts, including failed
+	// ones and background pool maintenance, not only connections that opened.
+	st.newConnsCount = stat.NewConnsCount()
 	st.schemaApplied, st.schemaHead, st.schemaAtHead, st.schemaErr = store.SchemaVersionStatus(ctx, s.cfg.Pool)
 	return st
 }

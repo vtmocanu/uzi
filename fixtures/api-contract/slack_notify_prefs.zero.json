@@ -2,5 +2,10 @@
   "outcome": "",
   "progress": "",
   "health": "",
-  "automation": ""
+  "automation": "",
+  "quiet_start": "",
+  "quiet_end": "",
+  "decisions_respect_quiet": false,
+  "tz": "",
+  "tz_source": ""
 }

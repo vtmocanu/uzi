@@ -302,11 +302,28 @@ func TestRecipientProviderDTOShapeLiveDB(t *testing.T) {
 
 // TestRecipientKeyAndTestRoutesLiveDB: for each of key PUT, key DELETE, key enable/disable and user Test, a
 // granted caller gets the managed-key 409 (no gateway request, no personal key attached) and an ungranted or
-// revoked caller gets the byte-identical 404 an unknown id gets.
+// revoked caller gets the byte-identical 404 an unknown id gets. After every route the organization key's
+// custody row (id, key_rev, enablement) is still the one the seed wrote.
 func TestRecipientKeyAndTestRoutesLiveDB(t *testing.T) {
 	s := newOpFx(t)
 	id := s.op.ID
 	s.mustPutOrgKey(t, id, orgKeyFixture())
+	// The custody row as the seed left it: no user route below may replace, re-enable or disable it. A
+	// replace keeps the row id and the enablement and draws a new key_rev, so key_rev is what sees it.
+	type custodyRow struct {
+		present, disabled bool
+		keyID             string
+		keyRev            int64
+	}
+	readCustody := func() custodyRow {
+		t.Helper()
+		keyID, keyRev, disabled, present := s.custody(t, id)
+		return custodyRow{present: present, disabled: disabled, keyID: keyID.String(), keyRev: keyRev}
+	}
+	custodySeeded := readCustody()
+	if !custodySeeded.present || custodySeeded.disabled {
+		t.Fatalf("custody after the seed = %+v, want a present, enabled row", custodySeeded)
+	}
 	s.mustGrant(t, id, s.b.user)
 	routes := []struct{ method, suffix, body string }{
 		{http.MethodPut, "/key", `{"key":"` + orgKeyFixture() + `"}`},
@@ -314,6 +331,7 @@ func TestRecipientKeyAndTestRoutesLiveDB(t *testing.T) {
 		{http.MethodPatch, "/key/enabled", `{"enabled":false}`},
 		{http.MethodPost, "/test", ""},
 	}
+	prev := custodySeeded
 	for _, r := range routes {
 		t.Run(r.method+" "+r.suffix, func(t *testing.T) {
 			rec := cookieReq(t, s.b.router, r.method, "/api/me/providers/"+id+r.suffix, s.b.jwt, r.body)
@@ -336,15 +354,20 @@ func TestRecipientKeyAndTestRoutesLiveDB(t *testing.T) {
 				t.Fatalf("revoked = %d %s, want the unknown-id 404 %s", revokedRec.Code, revokedRec.Body.String(), unknown.Body.String())
 			}
 		})
+		// On the parent goroutine, after the subtest returned (even through t.Fatalf), so custody's t.Fatalf
+		// runs on the goroutine of its t. Every route is held to the seeded row; prev only says whether this
+		// route or an earlier one moved it.
+		after := readCustody()
+		if after != custodySeeded {
+			t.Errorf("after %s %s the custody row = %+v, want the seeded %+v (before this route: %+v)", r.method, r.suffix, after, custodySeeded, prev)
+		}
+		prev = after
 	}
 	if n := len(s.gw.seenAuth()); n != 0 {
 		t.Errorf("the gateway saw %d request(s) from a user route", n)
 	}
 	if n := countRows(t, s.sharedFx, `SELECT count(*) FROM user_secrets WHERE provider_id = $1`, id); n != 0 {
 		t.Errorf("a user route attached %d key(s) to the organization-funded definition", n)
-	}
-	if _, _, dis, ok := s.custody(t, id); !ok || dis {
-		t.Error("a user route changed the custody row")
 	}
 }
 

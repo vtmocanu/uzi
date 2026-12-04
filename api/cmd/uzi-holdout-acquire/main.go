@@ -2,14 +2,17 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -42,6 +45,8 @@ type request struct {
 	repoURL       string
 	authorization string
 	sha           string
+	treeSHA       string
+	patch         []byte
 }
 
 var (
@@ -56,7 +61,8 @@ func main() {
 func run() status {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if len(os.Args) != 1 {
+	trial := len(os.Args) == 2 && os.Args[1] == "--trial"
+	if len(os.Args) != 1 && !trial {
 		return badRequest
 	}
 
@@ -70,7 +76,7 @@ func run() status {
 	defer cancel()
 	input := make(chan readResult, 1)
 	go func() {
-		req, ok := readRequest(os.Stdin)
+		req, ok := readAcquisitionRequest(os.Stdin, trial)
 		input <- readResult{req, ok}
 	}()
 	select {
@@ -84,7 +90,28 @@ func run() status {
 	}
 }
 
+func readAcquisitionRequest(src io.Reader, trial bool) (request, bool) {
+	if !trial {
+		return readRequest(src)
+	}
+	reader := bufio.NewReaderSize(src, maxInput+1)
+	header, err := reader.ReadSlice('\n')
+	if err != nil || len(header) > maxInput {
+		return request{}, false
+	}
+	req, ok := decodeRequest(bytes.NewReader(header), true)
+	if !ok {
+		return request{}, false
+	}
+	req.patch, err = io.ReadAll(io.LimitReader(reader, maxTrialPatchBytes+1))
+	return req, err == nil && len(req.patch) <= maxTrialPatchBytes
+}
+
 func readRequest(src io.Reader) (request, bool) {
+	return decodeRequest(src, false)
+}
+
+func decodeRequest(src io.Reader, trial bool) (request, bool) {
 	var req request
 	raw, err := io.ReadAll(io.LimitReader(src, maxInput+1))
 	if err != nil || len(raw) > maxInput {
@@ -95,6 +122,9 @@ func readRequest(src io.Reader) (request, bool) {
 		return req, false
 	}
 	fields := map[string]*string{"repoUrl": &req.repoURL, "authorization": &req.authorization, "sha": &req.sha}
+	if trial {
+		fields["treeSha"] = &req.treeSHA
+	}
 	for dec.More() {
 		key, err := dec.Token()
 		name, _ := key.(string)
@@ -120,7 +150,7 @@ func readRequest(src io.Reader) (request, bool) {
 	repo, err := url.Parse(req.repoURL)
 	return req, err == nil && repo.Scheme == "https" && repo.Hostname() != "" &&
 		repo.User == nil && repo.Opaque == "" && !repo.ForceQuery && repo.RawQuery == "" &&
-		!strings.Contains(req.repoURL, "#") && validPin(req.sha)
+		!strings.Contains(req.repoURL, "#") && validPin(req.sha) && (!trial || validPin(req.treeSHA))
 }
 
 func validPin(sha string) bool {
@@ -142,22 +172,30 @@ func acquire(ctx context.Context, root string, req request, fetch func(context.C
 		return badRequest
 	}
 	canonical, err := filepath.EvalSymlinks(root)
-	if err != nil || !filepath.IsAbs(root) || canonical != root || !directoryContainsOnly(root, "") {
+	if err != nil || !filepath.IsAbs(root) || canonical != root {
+		return badWorkspace
+	}
+	rootFS, err := os.OpenRoot(root)
+	if err != nil {
+		return badWorkspace
+	}
+	defer func() { _ = rootFS.Close() }()
+	if !directoryContainsOnly(rootFS, ".", "") {
 		return badWorkspace
 	}
 	// A fixed reservation excludes simultaneous writers. The second check
 	// catches publication between the first check and Mkdir.
 	const pendingName = ".pending"
 	pending := filepath.Join(root, pendingName)
-	if err := os.Mkdir(pending, 0o700); err != nil {
+	if err := rootFS.Mkdir(pendingName, 0o700); err != nil {
 		return badWorkspace
 	}
 	defer func() {
-		if result != success && os.RemoveAll(pending) != nil {
+		if result != success && rootFS.RemoveAll(pendingName) != nil {
 			result = cleanupFailed
 		}
 	}()
-	if !directoryContainsOnly(root, pendingName) {
+	if !directoryContainsOnly(rootFS, ".", pendingName) {
 		return badWorkspace
 	}
 
@@ -171,19 +209,22 @@ func acquire(ctx context.Context, root string, req request, fetch func(context.C
 	if git(ingestCtx, pending, nil, "init", "--bare", "--object-format=sha1", "--template=").Run() != nil {
 		return ingestFailed
 	}
-	shallowFile := filepath.Join(pending, "shallow")
+	shallowFile := filepath.Join(pendingName, "shallow")
 	if len(pack.Shallow) > 0 {
-		if err := os.WriteFile(shallowFile, []byte(strings.Join(pack.Shallow, "\n")+"\n"), 0o600); err != nil {
+		if err := rootFS.WriteFile(shallowFile, []byte(strings.Join(pack.Shallow, "\n")+"\n"), 0o600); err != nil {
 			return ingestFailed
 		}
 	}
 	if git(ingestCtx, pending, bytes.NewReader(pack.Pack), "unpack-objects", "--strict").Run() != nil {
 		return ingestFailed
 	}
-	if len(pack.Shallow) > 0 && (!checkShallowCommits(ingestCtx, pending, pack.Shallow) || os.Remove(shallowFile) != nil) {
+	if len(pack.Shallow) > 0 && (!checkShallowCommits(ingestCtx, pending, pack.Shallow) || rootFS.Remove(shallowFile) != nil) {
 		return ingestFailed
 	}
-	if !checkLooseObjects(ingestCtx, pending, req.sha) {
+	if req.treeSHA != "" && !reconstructTrial(ingestCtx, pending, req) {
+		return ingestFailed
+	}
+	if !checkLooseObjects(ingestCtx, rootFS, pendingName, req.sha) {
 		return ingestFailed
 	}
 	// A type lookup on the exact OID does not peel tags pointing at commits.
@@ -191,7 +232,7 @@ func acquire(ctx context.Context, root string, req request, fetch func(context.C
 	if err != nil || string(kind) != "commit\n" || ingestCtx.Err() != nil {
 		return ingestFailed
 	}
-	if err := os.Rename(pending, filepath.Join(root, gitName)); err != nil {
+	if err := rootFS.Rename(pendingName, gitName); err != nil {
 		return ingestFailed
 	}
 	return success
@@ -203,12 +244,12 @@ func checkShallowCommits(ctx context.Context, dir string, ids []string) bool {
 	return err == nil && string(out) == strings.Join(ids, " commit\n")+" commit\n"
 }
 
-func directoryContainsOnly(dir, name string) bool {
-	info, err := os.Lstat(dir)
+func directoryContainsOnly(root *os.Root, dir, name string) bool {
+	info, err := root.Lstat(dir)
 	if err != nil || !info.IsDir() {
 		return false
 	}
-	d, err := os.Open(dir) //nolint:gosec // The helper controls the private workspace and its subdirectories.
+	d, err := root.Open(dir)
 	if err != nil {
 		return false
 	}
@@ -236,6 +277,7 @@ func git(ctx context.Context, dir string, stdin io.Reader, args ...string) *exec
 		"LC_ALL=C",
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_ATTR_NOSYSTEM=1",
 		"GIT_NO_LAZY_FETCH=1",
 		"GIT_ALLOW_PROTOCOL=",
 		"GIT_TERMINAL_PROMPT=0",
@@ -244,34 +286,39 @@ func git(ctx context.Context, dir string, stdin io.Reader, args ...string) *exec
 	return cmd
 }
 
-func checkLooseObjects(ctx context.Context, dir, pin string) bool {
-	objects := filepath.Join(dir, "objects")
+func checkLooseObjects(ctx context.Context, root *os.Root, dir, pin string) bool {
+	objects := path.Join(dir, "objects")
+	info, err := root.Lstat(objects)
+	if err != nil || !info.IsDir() {
+		return false
+	}
 	// Bare init creates these empty directories. Require that they stayed empty
 	// and remove them, leaving only loose objects for the stager.
 	for _, name := range []string{"info", "pack"} {
-		if !directoryContainsOnly(filepath.Join(objects, name), "") || os.Remove(filepath.Join(objects, name)) != nil {
+		subdir := path.Join(objects, name)
+		if !directoryContainsOnly(root, subdir, "") || root.Remove(subdir) != nil {
 			return false
 		}
 	}
 	count := 0
 	found := false
-	err := filepath.WalkDir(objects, func(path string, entry os.DirEntry, err error) error {
+	err = fs.WalkDir(root.FS(), objects, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if path == objects && entry.IsDir() {
+		if name == objects && entry.IsDir() {
 			return nil
 		}
-		if filepath.Dir(path) == objects && entry.IsDir() && bucketPattern.MatchString(entry.Name()) {
+		bucket := path.Dir(name)
+		if bucket == objects && entry.IsDir() && bucketPattern.MatchString(entry.Name()) {
 			return nil
 		}
-		bucket := filepath.Dir(path)
-		oid := filepath.Base(bucket) + entry.Name()
+		oid := path.Base(bucket) + entry.Name()
 		count++
-		if count > maxEntries || !entry.Type().IsRegular() || filepath.Dir(bucket) != objects ||
+		if count > maxEntries || !entry.Type().IsRegular() || path.Dir(bucket) != objects ||
 			!sha1Pattern.MatchString(oid) {
 			return os.ErrInvalid
 		}

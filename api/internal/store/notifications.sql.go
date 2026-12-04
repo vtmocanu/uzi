@@ -27,7 +27,7 @@ WHERE id IN (
     LIMIT $3
     FOR UPDATE SKIP LOCKED
 )
-RETURNING id, user_id, kind, slack_render, slack_attempts
+RETURNING id, user_id, kind, run_id, slack_render, slack_attempts
 `
 
 type ClaimPendingSlackNotificationsParams struct {
@@ -37,11 +37,12 @@ type ClaimPendingSlackNotificationsParams struct {
 }
 
 type ClaimPendingSlackNotificationsRow struct {
-	ID            uuid.UUID `json:"id"`
-	UserID        uuid.UUID `json:"user_id"`
-	Kind          string    `json:"kind"`
-	SlackRender   []byte    `json:"slack_render"`
-	SlackAttempts int32     `json:"slack_attempts"`
+	ID            uuid.UUID   `json:"id"`
+	UserID        uuid.UUID   `json:"user_id"`
+	Kind          string      `json:"kind"`
+	RunID         pgtype.UUID `json:"run_id"`
+	SlackRender   []byte      `json:"slack_render"`
+	SlackAttempts int32       `json:"slack_attempts"`
 }
 
 // ── Issue #1675: durable Slack delivery for halt DMs ──
@@ -54,6 +55,8 @@ type ClaimPendingSlackNotificationsRow struct {
 // always stamps it for a render, so this is only defensive). Oldest first. The row's kind is
 // returned so the redeliverer can classify the notification for the owner's Slack preferences
 // (PRD #4849) without a second read; the column exists on every row, pre-upgrade rows included.
+// Its run_id is returned too (PRD #4850), so a quiet-hours deferral of the redelivered DM can name
+// the run without reading the notifications row again.
 func (q *Queries) ClaimPendingSlackNotifications(ctx context.Context, arg ClaimPendingSlackNotificationsParams) ([]ClaimPendingSlackNotificationsRow, error) {
 	rows, err := q.db.Query(ctx, claimPendingSlackNotifications, arg.RetryAfterSecs, arg.MaxAttempts, arg.Lim)
 	if err != nil {
@@ -67,6 +70,7 @@ func (q *Queries) ClaimPendingSlackNotifications(ctx context.Context, arg ClaimP
 			&i.ID,
 			&i.UserID,
 			&i.Kind,
+			&i.RunID,
 			&i.SlackRender,
 			&i.SlackAttempts,
 		); err != nil {

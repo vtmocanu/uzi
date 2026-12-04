@@ -38,7 +38,7 @@ func (y *youTrack) accountOf(u ytUser) (Account, error) {
 	if !entityIDRE.MatchString(u.ID) {
 		return Account{}, y.fail("youtrack: user with a malformed id in the response")
 	}
-	return Account(u), nil
+	return Account{ID: u.ID, Login: u.Login}, nil
 }
 
 // sharingOf maps wire sharing settings; absent settings are empty.

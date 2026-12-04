@@ -32,6 +32,13 @@ type fakeQuerier struct {
 	repos map[uuid.UUID]*fakeRepo // link-side state; see link_fake_test.go
 	// deleteErr, when set, is what DeleteIssueTrackerConnectionForUser answers.
 	deleteErr error
+	// beforeShareLock, when set, runs just before LockIssueTrackerConnectionForShareForUser
+	// reads the row: where a test lands a reconnect between a link's check and its lock.
+	beforeShareLock func()
+	// afterRowRead, when set, runs after each GetIssueTrackerConnectionForUser read with the
+	// 1-based count of reads so far: where a test lands a reconnect between two reads.
+	afterRowRead func(n int)
+	rowReads     int
 }
 
 func (f *fakeQuerier) UpsertIssueTrackerConnection(_ context.Context, a store.UpsertIssueTrackerConnectionParams) (store.IssueTrackerConnection, error) {
@@ -68,13 +75,20 @@ func (f *fakeQuerier) ListIssueTrackerConnectionsByUser(_ context.Context, u uui
 
 func (f *fakeQuerier) GetIssueTrackerConnectionForUser(_ context.Context, a store.GetIssueTrackerConnectionForUserParams) (store.IssueTrackerConnection, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.rowReads++
+	n, hook := f.rowReads, f.afterRowRead
+	row, err := store.IssueTrackerConnection{}, pgx.ErrNoRows
 	for _, r := range f.rows {
 		if r.ID == a.ID && r.UserID == a.UserID {
-			return r, nil
+			row, err = r, nil
+			break
 		}
 	}
-	return store.IssueTrackerConnection{}, pgx.ErrNoRows
+	f.mu.Unlock()
+	if hook != nil {
+		hook(n)
+	}
+	return row, err
 }
 
 func (f *fakeQuerier) DeleteIssueTrackerConnectionForUser(_ context.Context, a store.DeleteIssueTrackerConnectionForUserParams) (int64, error) {

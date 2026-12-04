@@ -66,6 +66,7 @@ import {
   formatRetainedRecoveryDiagnostic,
   annotateRetainedSuccessorError,
   retainedAdoptionRefusal,
+  retainedAdoptionRoot,
   gitBasicCredential,
   isNonFastForwardRejection,
   isPushProtectionRejection,
@@ -75,6 +76,16 @@ import {
   capReviewDiff,
 } from "./git.js";
 import type { SecretFinding } from "./secret-scan-guard.js";
+import {
+  holdDedupeKey,
+  holdFeedSuffix,
+  parkEvidenceWire,
+  persistLogEntries,
+  strongerHold,
+  type EvidenceContext,
+  type ParkEvidenceWire,
+  type RemediationHold,
+} from "./remediation-hold-evidence.js";
 import {
   buildSecretRemediationFollowUp,
   renderRuleIds,
@@ -984,9 +995,13 @@ function isCodexBoundaryTimeout(err: unknown): boolean {
 /** issue #1597 M1: the closed set of server best-effort skip labels a checkpoint publish can
  *  carry onto the run feed — the `Skipped:` values api/internal/workersvc/service.go returns
  *  (`Publish` / `publishOutcome`): `unsupported` (run kind), `superseded`, and the broker refusals
- *  `tip_missing` / `pack_too_large` / `pack_invalid`, besides the ref/scope skips. Anything
- *  else the body carries is untrusted free text and is folded to `other`, so no server-/forge-
- *  shaped string reaches the feed verbatim. */
+ *  `tip_missing` / `pack_too_large` / `pack_invalid`, besides the ref/scope skips, and issue
+ *  #4910's `busy` (the api's refusal to take the publish now, answered as a 2xx skip so it is
+ *  neither retried nor treated as ambiguous: its one-slot checkpoint publish cap is taken, or the
+ *  broker's disk scratch refused the request, either because its budget is exhausted or degraded,
+ *  or because the request went over the per-request budget or the fetched-object cap). Anything
+ *  else the body carries is untrusted free text and is folded to `other`, so no server-/forge-shaped
+ *  string reaches the feed verbatim. */
 const PUBLISH_SKIP_LABELS = [
   "unsupported",
   "no_ref",
@@ -997,6 +1012,7 @@ const PUBLISH_SKIP_LABELS = [
   "tip_missing",
   "pack_too_large",
   "pack_invalid",
+  "busy",
 ] as const;
 type PublishSkipLabel = (typeof PUBLISH_SKIP_LABELS)[number] | "other";
 
@@ -1010,21 +1026,53 @@ function publishSkipLabel(raw: unknown): PublishSkipLabel {
  *  `rejected` = a non-2xx, `aborted` = the caller's signal (permit/deadline/tick) aborted OR the throw
  *  was an AbortError even with no aborted signal (e.g. the client's own request timeout) — silent on
  *  the feed either way; the shutdown sink names the latter `publish_error`, since its permit did not
- *  expire — `secret_remediation_pending` is a local hold before packing or upload, and
+ *  expire — `secret_remediation_pending` is a local hold before packing or upload (its feed line names the
+ *  hold's closed reason class and at most one validated finding record: detector, rule id or declared variable
+ *  NAME, 12-hex commit and a fixed qualifier; never a path, a message or a value, issue #4918), and
  *  `error` = any other throw. */
 type PublishFailClass = "secret_remediation_pending" | "preservation_refused" | "no_local_tip" | "skipped" | "rejected" | "aborted" | "scratch_publication_refused" | "error";
+
+/** Issue #4918: the most distinct `secret_remediation_pending` hold lines a routine publish shows on the feed between
+ *  confirmed publishes; the next one shows {@link REMEDIATION_FEED_CAP_NOTICE} once, the rest only the run log. */
+const REMEDIATION_FEED_ROUTINE_KEY_CAP = 16;
+const REMEDIATION_FEED_CAP_NOTICE =
+  "checkpoint publish skipped: secret_remediation_pending (further routine holds not shown until the next publish)";
 
 /** Local refusal before any checkpoint pack producer or broker attempt. */
 class OrdinaryOwnerPaused extends Error {}
 
-class SecretRemediationPendingError extends Error {}
+/**
+ * A checkpoint or push candidate is held under secret-scan remediation. Control flow is decided by the throw alone.
+ * Issue #4918: `hold` is the DIAGNOSTIC description of why (a closed reason class plus the scanner's findings,
+ * see remediation-hold-evidence.ts), stored NON-ENUMERABLE so no JSON serialisation or log field can carry a
+ * finding. Nothing reads it to decide a hold; an unclassifiable hold is `{}`.
+ */
+class SecretRemediationPendingError extends Error {
+  declare readonly hold: RemediationHold;
+  constructor(hold: RemediationHold, message?: string) {
+    super(message);
+    Object.defineProperty(this, "hold", { value: hold, enumerable: false, writable: false, configurable: false });
+  }
+}
+
+/** Issue #4918: a caller-owned slot a remediation admission writes its hold into BEFORE it throws, so a later error
+ *  that replaces the throw (a failing persistence in its `finally`) cannot hide why the candidate was held. */
+interface RemediationHoldSink { hold?: RemediationHold }
+
+/** Issue #4918: which persistence caller wrote flagged commits, named on the run log's persistence line. Closed set. */
+type RemediationPersistCallSite =
+  | "launch_scan" | "checkpoint_scan" | "midrun_gate" | "preexit_gate" | "bridge_preflight" | "bridge_tracking"
+  | "finalize_push" | "checkpoint_hold" | "checkpoint_pack" | "adoption_callback";
+
+/** The trailing options of the persistence helpers and the candidate admission (issue #4918). */
+interface RemediationPersistOptions { callSite: RemediationPersistCallSite }
 
 /** The exact-key push scan found the run's provider key in (or could not clear) the objects about to be
  *  uploaded. A subclass, so every existing catch of SecretRemediationPendingError classifies it
  *  (finalize: push_secret_blocked; checkpoint: secret_remediation_pending). The message is fixed text:
  *  it never carries a matched byte, a path or a key form. */
 class ProviderKeyBlockedError extends SecretRemediationPendingError {
-  constructor() { super("provider key scan blocked the upload"); this.name = "ProviderKeyBlockedError"; }
+  constructor(hold: RemediationHold) { super(hold, "provider key scan blocked the upload"); this.name = "ProviderKeyBlockedError"; }
 }
 
 /** The run's provider key forms, `[]` for a vendor run. `RunFlight.providerKeyForms` is required and buildFlight
@@ -1036,11 +1084,18 @@ const keyFormsOf = (flight: Pick<RunFlight, "providerKeyForms">): readonly strin
  *  (finalize: push_secret_blocked; checkpoint: secret_remediation_pending). `findings` name the variables
  *  and carry no value; the message is fixed text. */
 class RunEnvBlockedError extends SecretRemediationPendingError {
-  constructor(readonly findings: SecretFinding[], readonly tip: string) {
-    super("run variable scan blocked the upload");
+  constructor(readonly findings: SecretFinding[], readonly tip: string, hold: RemediationHold) {
+    super(hold, "run variable scan blocked the upload");
     this.name = "RunEnvBlockedError";
   }
 }
+
+/** Issue #4918: the evidence context for one run: its text redactor (fail closed when a hand-built flight has none, so
+ *  every validated field is dropped rather than shown unredacted) and the variable names its claim declares. */
+const evidenceContextOf = (flight: Pick<RunFlight, "redactText" | "scanNeedles">): EvidenceContext => ({
+  redact: typeof flight.redactText === "function" ? flight.redactText : () => "",
+  declaredVariables: new Set(needlesOf(flight).map((n) => n.name)),
+});
 
 /** The run's scan needles, `[]` when the claim carried no secret variable, when its forms were over budget (no
  *  needle set exists then: consumers must check `flight.scanOverBudget` first) or on a hand-built test flight. */
@@ -1583,6 +1638,32 @@ function relationRefusal(relation: "ancestor" | "unknown"): RetainedAdoptionRefu
   return relation === "ancestor" ? "secret_remediation_active" : "remediation_proof_unknown";
 }
 
+/** Issue #4918: the api accepts `recovery_detail_reason` and `recovery_detail_finding` on a retained adoption-failure
+ *  park. An older api 400s the fields. */
+const RETAINED_ADOPTION_EVIDENCE_FEATURE = "recovery_detail_evidence_v1";
+
+/** The hold a refusal classified by git alone explains: the active class names the restricted root git found, the
+ *  unknown class an unavailable proof; an active refusal without a root, and no refusal, explain nothing. */
+function adoptionHoldOf(refusal: RetainedAdoptionRefusal | undefined, root: string | undefined): RemediationHold | undefined {
+  if (refusal === "remediation_proof_unknown") return { reason: "proof_unavailable" };
+  return refusal === "secret_remediation_active" && root !== undefined ? { reason: "restricted_root_reachable", root } : undefined;
+}
+/** Issue #4918: the park's evidence fields for an adoption refusal, or `undefined` when the hold has no wire form or its
+ *  reason does not pair with the refusal detail it would ride (three active reasons with `secret_remediation_active`,
+ *  `proof_unavailable` with `remediation_proof_unknown`). Synchronous and bounded; never throws. */
+function adoptionEvidenceWire(detail: RetainedAdoptionRefusal, hold: RemediationHold | undefined,
+  ctx: EvidenceContext): ParkEvidenceWire | undefined {
+  if (hold === undefined) return undefined;
+  try {
+    const wire = parkEvidenceWire(hold, ctx);
+    const reason = wire.recovery_detail_reason;
+    if (reason === undefined) return undefined;
+    return (reason === "proof_unavailable") === (detail === "remediation_proof_unknown") ? wire : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const RETAINED_ADOPTION_FAILED_FEATURE = "recovery_cause_retained_recovery_adoption_failed";
 
 class RetainedRecoveryMissingJournalError extends Error {
@@ -2019,8 +2100,8 @@ export function composeCIConfigGuardReason(paths: string[] | null, patchPreserve
 
 /**
  * PRD #974 M2 / issue #1932 — compose the actionable, capped `failure_reason` for a run whose
- * branch the worker's OWN pre-push secret scan (gitleaks default ruleset) flagged, so it was not
- * pushed. It is local-scan wording: it never claims GitHub Push Protection / GH013 (the real remote
+ * branch the worker's OWN pre-push secret scan (Gitleaks rules and exact-value matches) flagged,
+ * so it was not pushed. It is local-scan wording: it never claims GitHub Push Protection / GH013 (the real remote
  * rejection has its own fixed reason in `failPushSecretBlocked`). It NAMES the offending
  * commit + path(s) + rule id(s) (an "and N more" tail like composeWorkflowScopeReason) so a human
  * knows what to scrub, and — because the diff may carry the detected secret — states that the diff
@@ -2038,7 +2119,7 @@ export function composeLocalScanBlockedReason(
   opts: { redact?: (s: string) => string; withholdPaths?: boolean } = {},
 ): string {
   const prefix =
-    "This run's branch was not pushed: the worker's pre-push secret scan (gitleaks default ruleset) flagged ";
+    "This run's branch was not pushed: the worker's pre-push secret scan (Gitleaks rules and exact-value matches) flagged ";
   const suffix =
     ". The change is otherwise valid; a human can scrub the secret from the commit(s) and " +
     "land it. The diff is withheld because it may carry the detected secret; if a " +
@@ -3281,6 +3362,13 @@ interface RunFlight {
    *  the feed line so the ~20-min time-gated retry of a persistently-failing publish does
    *  not spam the feed. */
   reportedPublishOutcomes: Set<string>;
+  /** Issue #4918: the distinct `secret_remediation_pending` feed keys a ROUTINE publish (tick, milestone, iteration)
+   *  has shown since the last confirmed publish, capped at REMEDIATION_FEED_ROUTINE_KEY_CAP. A sink publish is never
+   *  counted here. Cleared with `reportedPublishOutcomes` by a confirmed publish. */
+  routineRemediationKeys?: Set<string>;
+  /** Issue #4918: the keys of the extra hold line shown when a failure REPLACED the typed hold error (see
+   *  reportReplacedRemediationHold); its own dedupe, so it never reads as a publish outcome. Cleared by a confirmed publish. */
+  replacedRemediationKeys?: Set<string>;
   /** Normalized preservation diagnostic attempts for this flight; never reset by publication. */
   reportedPreservationRefusals?: Set<string>;
   /** issue #1597 M2: the per-flight SINK GATE. Every path that moves the run's durable state while
@@ -3469,10 +3557,15 @@ interface RunFlight {
    *  mid-turn checkpoint scan saw a trusted finding whose every commit is above the floors. Only
    *  `runMidRunSecretRemediation` consumes it, at an admitted work-turn boundary, and it revalidates
    *  everything from scratch (the stored tip never scans or authorizes anything). `midRunSeq` numbers
-   *  observations; a newer arming replaces an older pending one. The done gate clears it. */
+   *  observations; a newer arming replaces an older pending one. The done gate clears it.
+   *  `knownEvidence` (issue #4918) = DIAGNOSTIC provenance of `known`, set beside every assignment of it: whether the
+   *  findings came from a fresh scan or from retained flagged commits still reachable ("record"), the tip that scan or
+   *  probe covered, and for "record" each retained commit's ancestry (`relations`, aligned with `known`). Only the
+   *  hold's reason class reads it; no guard does. An intent-restored state carries `{ from: "record" }` and no tip. */
   secretRemediation?: {
     attempts: number;
     known?: SecretFinding[];
+    knownEvidence?: { from: "scan" | "record"; tip?: string; relations?: Array<"ancestor" | "unknown"> };
     flaggedCommits?: string[];
     flaggedFindings?: SecretFinding[];
     blocked?: SecretFinding[];
@@ -4803,7 +4896,8 @@ export class RunRunner {
       const scan = await this.scanRemediationRange(flight, flight.barePath!, flight.branch!, record.ownedTip, { explicitTip: true });
       if (scan.trusted && scan.findings.length) {
         this.noteTrustedFinding(flight, flight.barePath, flight.branch, "scan");
-        await this.persistRemediationRestrictions(flight, flight.barePath!, flight.branch!, scan.range.tipSha, scan.findings);
+        await this.persistRemediationRestrictions(flight, flight.barePath!, flight.branch!, scan.range.tipSha, scan.findings,
+          undefined, { callSite: "launch_scan" });
       }
       if (!scan.trusted || scan.findings.length) throw new Error("remediation continuation history unavailable");
       for (const floor of this.remediationRangeFloors(scan.range, scan.floorCandidates))
@@ -6981,6 +7075,7 @@ export class RunRunner {
                     undefined,
                     true,
                     cause.deadlineAt,
+                    true,
                   );
                 },
                 // issue #1783 (auditor M2): the flight rides along, so the shutdown sink first proves
@@ -10832,6 +10927,8 @@ export class RunRunner {
     flight.secretRemediation = {
       attempts: sr.attempts,
       known: sr.known.map(finding),
+      // Issue #4918: a restored finding has no scan tip or relation, so it explains its hold only as unavailable proof.
+      knownEvidence: { from: "record" },
       flaggedCommits: [...sr.flagged_commits],
       flaggedFindings: sr.flagged_findings.map(finding),
       blocked: sr.blocked.map(finding),
@@ -12993,7 +13090,7 @@ export class RunRunner {
         // A deadline/cancel abort stays permanent: an aborted fetch classifies transient but is not an outage.
         if (boundarySignal?.aborted) throw error;
         if (error instanceof RunEnvBlockedError) {
-          await this.persistRunEnvHit(flight, finalizeBarePath, result.branch, error);
+          await this.persistRunEnvHit(flight, finalizeBarePath, result.branch, error, { callSite: "finalize_push" });
           await reportRemediationBlocked(undefined, false, true, false, error.findings);
           throw new PushSecretBlockedSignal();
         }
@@ -17258,9 +17355,11 @@ export class RunRunner {
           this.checkpointIntervalMs > 0 &&
           this.now() - flight.lastPublish >= this.checkpointIntervalMs;
         // Keep a closed time gate's own outcome; judge the post-bridge candidate before any overlay.
+        const remediationHoldSink: RemediationHoldSink = {};
         const remediationHold =
           hasNewWork && (opts.reap || timeGateOpen || flight.pendingPublish) &&
-          await withCheckpointPostImportGit(() => this.checkpointRemediationHold(flight, barePath, postBridgeTip, opts.reap));
+          await withCheckpointPostImportGit(() => this.checkpointRemediationHold(flight, barePath, postBridgeTip, opts.reap,
+            undefined, undefined, undefined, remediationHoldSink));
         checkpointSteps?.enter("checkpoint_overlay");
         // Resolve the GitHub overlay context after the candidate is in the
         // worker bare. Even a slow local default-branch lookup now runs under
@@ -17285,11 +17384,7 @@ export class RunRunner {
         if (remediationHold) {
           this.noteCheckpointWithheld(flight, true);
           bodyOutcome = "secret_remediation_pending";
-          this.reportPublishOutcome(
-            flight,
-            "secret:remediation",
-            "checkpoint publish skipped: secret_remediation_pending",
-          );
+          this.reportRemediationHold(flight, remediationHoldSink.hold ?? {}, false);
         } else if (hasNewWork && (opts.reap || timeGateOpen || flight.pendingPublish)) {
           // issue #1597 M2: an overlay-less publish (the mid-turn tick, the iteration boundary, and a
           // milestone whose overlay is undefined) is SCANNED first, over a range PINNED to SHAs, and
@@ -21489,7 +21584,7 @@ export class RunRunner {
     if (flight.remediationRestrictions) {
       try {
         await this.withRemediationCandidateAdmission(flight, barePath, branch,
-          admission => admission.admit(H, H, floors), signal, deadlineAt);
+          admission => admission.admit(H, H, floors), signal, deadlineAt, undefined, { callSite: "bridge_preflight" });
       } catch (error) {
         if (isCheckpointBoundaryFailure(error)) throw error;
         return { kind: "unknown" };
@@ -21578,14 +21673,14 @@ export class RunRunner {
         const update = flight.remediationRestrictions
           ? await this.withRemediationCandidateAdmission(flight, barePath, branch, async admission => {
             const source = admission.identity.workerSelectedSource;
-            if (!source) throw new SecretRemediationPendingError();
+            if (!source) throw new SecretRemediationPendingError({});
             const { producingSource: _producingSource, ...transformContext } = context;
             return this.git.updateRemediationTrackingRef(barePath, branch, bridge,
               { ...transformContext, checkpointStep: step }, source, H, { trusted: true, admit: async input => {
                 await admission.admit(input.sourceTip, input.candidateSha, floors);
                 return true;
               } });
-          }, signal, deadlineAt)
+          }, signal, deadlineAt, undefined, { callSite: "bridge_tracking" })
           : await this.git.updateTrackingRef(barePath, branch, bridge, { ...context, checkpointStep: step });
         if (update.kind === "not_updated") {
           this.preservationRefused(flight, update.reason);
@@ -22300,24 +22395,44 @@ export class RunRunner {
   }
 
   private async persistRemediationRestrictions(flight: RunFlight, barePath: string, branch: string,
-    tip: string, findings: readonly SecretFinding[], wait?: AuthorityWait): Promise<void> {
+    tip: string, findings: readonly SecretFinding[], wait?: AuthorityWait,
+    options?: RemediationPersistOptions): Promise<void> {
     const flaggedOIDs = this.latchRemediationFindings(flight, barePath, branch, findings);
     if (flaggedOIDs === undefined) return;
     const source = this.remediationSource(flight);
     await this.inFlightAuthority(flight, () => this.git.recordRemediationRestrictions(barePath, branch,
       { runId: source.runId, clonePath: source.clonePath!, attemptId: source.attemptId! },
       { trusted: true, tip, flaggedOIDs }), wait ?? this.authorityWait(flight));
+    this.logFlaggedCommitsPersisted(flight, flaggedOIDs, findings, options);
   }
 
   private async persistRemediationScan(flight: RunFlight, barePath: string, branch: string,
     tip: string, findings: readonly SecretFinding[], origin?: "checkpoint-pending" | "pre-exit",
-    wait?: AuthorityWait): Promise<void> {
+    wait?: AuthorityWait, options?: RemediationPersistOptions): Promise<void> {
     const flaggedOIDs = this.latchRemediationFindings(flight, barePath, branch, findings);
     if (flaggedOIDs === undefined) return;
     const source = this.remediationSource(flight);
     await this.inFlightAuthority(flight, () => this.git.recordRemediationScan(barePath, branch,
       { runId: source.runId, clonePath: source.clonePath!, attemptId: source.attemptId! },
       { trusted: true, tip, flaggedOIDs, ...(origin ? { origin } : {}) }), wait ?? this.authorityWait(flight));
+    this.logFlaggedCommitsPersisted(flight, flaggedOIDs, findings, options);
+  }
+
+  /**
+   * Issue #4918: the run log's one line per completed persistence of flagged commits, so an operator can see which
+   * detector, rule or variable, commit and attribution the worker wrote and from which caller. Written only after the
+   * git write returned without throwing and only when at least one flagged commit was persisted (an empty persist
+   * logs nothing). Run log only, never the feed; carries redacted validated fields, no path and no value. A logging
+   * failure never reaches the caller: the persisted record is already durable.
+   */
+  private logFlaggedCommitsPersisted(flight: RunFlight, flaggedOIDs: readonly string[],
+    findings: readonly SecretFinding[], options: RemediationPersistOptions | undefined): void {
+    if (options === undefined || flaggedOIDs.length === 0) return;
+    try {
+      flight.runLog.info("remediation flagged commits persisted", {
+        run_id: flight.runId, call_site: options.callSite, findings: persistLogEntries(findings, evidenceContextOf(flight)),
+      });
+    } catch { /* diagnostics only */ }
   }
 
   /**
@@ -22326,9 +22441,14 @@ export class RunRunner {
    * with gitleaks, fires the test seam, and returns:
    *   - `pinned`  — trusted and clean: publish exactly `range` (checkpointPack's pinned path);
    *   - `blocked` — a finding (`secret_found`) or an untrusted scan (`secret_scan_untrusted`): the
-   *                 caller must NOT publish. The feed gets one deduped line naming the class; the
-   *                 rule id / commit / path of each finding go to the run log only (the report is
-   *                 --redact'd, so the secret itself is never read);
+   *                 caller must NOT publish. This feed line is deduped and names only the outcome class;
+   *                 the rule id, commit (with its attribution qualifier, issue #4918) and path of each
+   *                 finding go to the run log only (the report is --redact'd, so the secret itself is
+   *                 never read). A hold under secret remediation has its own feed line,
+   *                 `checkpoint publish skipped: secret_remediation_pending (<reason class>...)`
+   *                 ({@link RunRunner.reportRemediationHold}): it names the reason class and, for a
+   *                 validated finding, the detector and the commit with its attribution qualifier,
+   *                 never a path;
    *   - `none`    — no tracking tip at all: nothing to scan, and checkpointPack will report
    *                 no_local_tip (silent) exactly as before.
    * A tracking tip whose floor does not resolve is `secret_scan_untrusted` — an unscanned range is
@@ -22400,7 +22520,8 @@ export class RunRunner {
           this.noteTrustedFinding(flight, barePath, branch, "scan");
           this.noteCheckpointWithheld(flight, false);
           await this.noteMidRunTrigger(flight, barePath, range.tipSha, scan.findings, scanScope);
-          await this.persistRemediationScan(flight, barePath, branch, range.tipSha, scan.findings, "checkpoint-pending");
+          await this.persistRemediationScan(flight, barePath, branch, range.tipSha, scan.findings, "checkpoint-pending",
+            undefined, { callSite: "checkpoint_scan" });
         }
         // D6(c) on this log surface too: a committed filename can itself be a secret. The path
         // scan runs in the same scope as the range scan, and fails closed (withholds) on abort.
@@ -22419,7 +22540,8 @@ export class RunRunner {
         return { kind: "blocked", outcome: "secret_found" };
       }
       if (!scan.trusted) return untrusted(scan.reason ?? "scan_untrusted");
-      await this.persistRemediationScan(flight, barePath, branch, range.tipSha, []);
+      await this.persistRemediationScan(flight, barePath, branch, range.tipSha, [], undefined, undefined,
+        { callSite: "checkpoint_scan" });
       await this.checkpointTestHooks?.afterCheckpointScan?.({ barePath, branch, range });
       return { kind: "pinned", range };
     } catch (e) {
@@ -22614,12 +22736,18 @@ export class RunRunner {
     state: NonNullable<RunFlight["secretRemediation"]>,
     barePath: string,
     tip: string,
+    /** Issue #4918: optional out-array, one relation per returned finding in the same order (diagnostics only). */
+    relations?: Array<"ancestor" | "unknown">,
   ): Promise<SecretFinding[]> {
     const out: SecretFinding[] = [];
     const commits = state.flaggedCommits ?? [];
     const kept = state.flaggedFindings ?? [];
     for (let i = 0; i < commits.length; i++) {
-      if ((await this.git.ancestry(barePath, commits[i]!, tip)) !== "divergent" && kept[i]) out.push(kept[i]!);
+      const relation = await this.git.ancestry(barePath, commits[i]!, tip);
+      if (relation !== "divergent" && kept[i]) {
+        out.push(kept[i]!);
+        relations?.push(relation);
+      }
     }
     return out;
   }
@@ -22727,9 +22855,11 @@ export class RunRunner {
       if (verdict === "unknown") return defer("floor_ancestry_unknown");
       if (verdict === "at_floor") return clear();
       if (state.attempts >= SECRET_REMEDIATION_MAX_ATTEMPTS) return clear();
-      await this.persistRemediationRestrictions(flight, barePath, branch, range.tipSha, findings, scopes.wait);
+      await this.persistRemediationRestrictions(flight, barePath, branch, range.tipSha, findings, scopes.wait,
+        { callSite: "midrun_gate" });
       if (stop.aborted) return defer("aborted");
-      await this.persistRemediationScan(flight, barePath, branch, range.tipSha, findings, "pre-exit", scopes.wait);
+      await this.persistRemediationScan(flight, barePath, branch, range.tipSha, findings, "pre-exit", scopes.wait,
+        { callSite: "midrun_gate" });
       if (stop.aborted) return defer("aborted");
       const withholdPaths = await this.withholdPathsFor(findings, scopes.pathScope);
       // No await separates this check from the attempt spend, the trigger clear and the emit below.
@@ -23270,34 +23400,46 @@ export class RunRunner {
       const { range, floorCandidates } = scanned;
       let findings = scanned.findings;
       let source: "scan" | "record" = "scan";
+      let relations: Array<"ancestor" | "unknown"> | undefined;
       if (findings.length === 0) {
         // A flagged commit still in the tip's ancestry is NOT cleared, even when a floor exclusion
         // (possibly a local-only bridge) hid it from this range: keep it known.
-        const still = await this.reachableFlaggedFindings(state, barePath, cloneTip);
+        const stillRelations: Array<"ancestor" | "unknown"> = [];
+        const still = await this.reachableFlaggedFindings(state, barePath, cloneTip, stillRelations);
         throwIfStopped();
         if (still.length === 0) {
-          await this.persistRemediationScan(flight, barePath, branch, range.tipSha, [], undefined, wait);
+          await this.persistRemediationScan(flight, barePath, branch, range.tipSha, [], undefined, wait,
+            { callSite: "preexit_gate" });
           throwIfStopped();
           state.known = undefined;
+          state.knownEvidence = undefined;
           state.cleanTip = range.tipSha;
           return { action: "proceed" };
         }
         findings = still;
         source = "record";
+        relations = stillRelations;
       }
+      // Issue #4918: where `known` came from, for the hold's reason class only (no guard reads it).
+      const knownEvidence: NonNullable<typeof state.knownEvidence> = source === "scan"
+        ? { from: "scan", tip: range.tipSha }
+        : { from: "record", tip: cloneTip, ...(relations ? { relations } : {}) };
       const required = this.latchRemediationFindings(flight, barePath, branch, findings);
       if (required !== undefined) {
         // Until the path scanner succeeds, every early return must withhold filenames.
         state.withholdPaths = true;
         state.known = findings;
+        state.knownEvidence = knownEvidence;
         state.everKnown = true;
       }
-      await this.persistRemediationRestrictions(flight, barePath, branch, range.tipSha, findings, wait);
+      await this.persistRemediationRestrictions(flight, barePath, branch, range.tipSha, findings, wait,
+        { callSite: "preexit_gate" });
       if (stopped()) stopHolding(findings, source);
       this.recordFlaggedCommits(state, findings, runLog);
       if (findings.length > 0) this.noteTrustedFinding(flight, barePath, branch, source);
       if (state.overflow) {
         state.known = findings;
+        state.knownEvidence = knownEvidence;
         state.blocked = findings;
         state.everKnown = true;
         return { action: "fail" };
@@ -23316,6 +23458,7 @@ export class RunRunner {
       if (stopped()) stopHolding(findings, source);
       const atFloor = floorVerdict !== "above";
       state.known = findings;
+      state.knownEvidence = knownEvidence;
       if (atFloor) {
         // Not remediable (already reachable from a durable floor): no rewrite turn. `known` stays
         // set, so every checkpoint publish is suppressed AND finalize (D5, every forge) fails
@@ -23331,7 +23474,8 @@ export class RunRunner {
         runLog.warn("pre-exit secret scan: remediation attempts exhausted; failing", { run_id: runId });
         return { action: "fail" };
       }
-      await this.persistRemediationScan(flight, barePath, branch, range.tipSha, findings, "pre-exit", wait);
+      await this.persistRemediationScan(flight, barePath, branch, range.tipSha, findings, "pre-exit", wait,
+        { callSite: "preexit_gate" });
       if (stopped()) stopHolding(findings, source);
       state.attempts++;
       // An ancestor-verified floor: the checkpoint floor when it is one of the range's scan floors,
@@ -23750,6 +23894,9 @@ export class RunRunner {
    * B callbacks consume the supplied facts, never a public journal reader. Each distinct
    * tip is scanned once per callback; a failure stops the attempt and all sibling scans.
    * Findings latch synchronously and are persisted only after the action releases B.
+   * Issue #4918: every throw writes the caller's `sink` with the hold it classified BEFORE it throws (a typed
+   * error carries the same hold), so a failing persistence in the `finally` below, which replaces the
+   * error, cannot hide why the candidate was held. `options.callSite` labels the persistence log line.
    */
   private async withRemediationCandidateAdmission<T>(
     flight: RunFlight, barePath: string, branch: string,
@@ -23759,9 +23906,16 @@ export class RunRunner {
         facts?: CheckpointPublicationContext["restrictionFacts"]): Promise<void>;
     }) => Promise<T>,
     signal?: AbortSignal, deadlineAt?: number,
+    sink?: RemediationHoldSink, options?: RemediationPersistOptions,
   ): Promise<T> {
     const revision = flight.remediationDenialRevision ?? 0;
     const selected = this.remediationSource(flight);
+    const refuse = (hold: RemediationHold): SecretRemediationPendingError => {
+      if (sink) sink.hold = hold;
+      return new SecretRemediationPendingError(hold);
+    };
+    // A probe the operation signal or the deadline interrupted says nothing about the evidence.
+    const interrupted = (): boolean => signal?.aborted === true || (deadlineAt !== undefined && Date.now() >= deadlineAt);
     const checkIdentity = () => {
       // Preserve the caller's exact lifecycle refusal before a failed evidence
       // read can turn it into the generic remediation-pending hold.
@@ -23772,7 +23926,7 @@ export class RunRunner {
           (flight.remediationDenialRevision ?? 0) !== revision ||
           current.runId !== selected.runId || current.clonePath !== selected.clonePath ||
           current.attemptId !== selected.attemptId || flight.barePath !== barePath || flight.branch !== branch)
-        throw new SecretRemediationPendingError();
+        throw refuse({});
     };
     checkIdentity();
     // Bound the evidence reads below individually. The consumer retains its own
@@ -23781,7 +23935,7 @@ export class RunRunner {
       // This bounded query selects no source and conveys only negative knowledge.
       const preliminary = await this.bootstrapRemediationRestrictions(flight, barePath, branch, signal, deadlineAt);
       checkIdentity();
-      if (preliminary.kind === "unavailable") throw new SecretRemediationPendingError();
+      if (preliminary.kind === "unavailable") throw refuse({ reason: "proof_unavailable" });
       const needsAuthority = preliminary.enrolled || Boolean(flight.remediationRestrictions);
       const execute = async () => {
         let record: RemediationRecovery | undefined;
@@ -23791,7 +23945,7 @@ export class RunRunner {
           checkIdentity();
           // Enrolled predecessor capture has private custody only. Publication and
           // tracking transforms wait until verified successor handoff clears this phase.
-          if (record && flight.predecessorCapture) throw new SecretRemediationPendingError();
+          if (record && flight.predecessorCapture) throw refuse({});
           if (!state) return;
           const pending = state.pending;
           if (flight.secretRemediation?.overflow === true || !record || !facts || facts.blocked || !facts.enrolled ||
@@ -23804,7 +23958,7 @@ export class RunRunner {
                 pending.runId !== selected.runId || pending.clonePath !== selected.clonePath ||
                 pending.attemptId !== selected.attemptId || pending.barePath !== barePath ||
                 pending.branch !== branch || !pending.requiredOIDs.every(root => record!.flaggedOIDs.includes(root)))))
-            throw new SecretRemediationPendingError();
+            throw refuse({ reason: "proof_unavailable" });
         };
         await this.withRemediationLifecycle(signal, async () => {
           checkIdentity();
@@ -23812,11 +23966,11 @@ export class RunRunner {
             // Reconfirm under A before authenticating the selected source.
             const negative = await this.bootstrapRemediationRestrictions(flight, barePath, branch, signal, deadlineAt);
             checkIdentity();
-            if (negative.kind === "unavailable") throw new SecretRemediationPendingError();
+            if (negative.kind === "unavailable") throw refuse({ reason: "proof_unavailable" });
             if (negative.enrolled || flight.remediationRestrictions) {
               record = await this.restoreRemediationRestrictions(flight);
               checkIdentity();
-              if (!selected.clonePath || !selected.attemptId) throw new SecretRemediationPendingError();
+              if (!selected.clonePath || !selected.attemptId) throw refuse({});
               facts = await this.git.readRemediationRestrictionFacts(barePath, branch, flight.runId,
                 { runId: selected.runId, clonePath: selected.clonePath, attemptId: selected.attemptId });
             }
@@ -23835,9 +23989,9 @@ export class RunRunner {
             // A context is fresh under B. Its fingerprint includes the authenticated body,
             // independently confirmed for this selected run/path/attempt before the action.
             if (supplied && (supplied.blocked || supplied.enrolled !== Boolean(record) ||
-                (facts && supplied.fingerprint !== facts.fingerprint))) throw new SecretRemediationPendingError();
+                (facts && supplied.fingerprint !== facts.fingerprint))) throw refuse({ reason: "proof_unavailable" });
             if (!record) {
-              if (supplied?.enrolled || flight.remediationRestrictions) throw new SecretRemediationPendingError();
+              if (supplied?.enrolled || flight.remediationRestrictions) throw refuse({ reason: "proof_unavailable" });
               return;
             }
             const roots = [...new Set([...facts!.roots, ...(flight.secretRemediation?.flaggedCommits ?? [])])];
@@ -23855,16 +24009,30 @@ export class RunRunner {
                 // Issue #4257: the hold this throw becomes is gated on evidence, and
                 // recordFlaggedCommits is skipped here; a failing persist in the finally must not hide it.
                 this.noteTrustedFinding(flight, barePath, branch, "scan");
-                throw new SecretRemediationPendingError();
+                // Issue #4918: a finding on this call's source or candidate explains the hold; on any other
+                // tip it is a related tip's finding, shown on the feed only.
+                throw refuse({
+                  reason: scan.range.tipSha === source || scan.range.tipSha === candidate
+                    ? "finding_on_source" : "finding_on_related_tip",
+                  findings: scan.findings,
+                });
               }
               check();
-              if (!scan.trusted) throw new SecretRemediationPendingError();
+              if (!scan.trusted) throw refuse({ reason: "proof_unavailable" });
               for (const floor of new Set([tip, ...this.remediationRangeFloors(scan.range, scan.floorCandidates)])) {
                 for (const root of roots) {
                   check();
                   const relation = await this.git.ancestry(barePath, root, floor);
                   check();
-                  if (relation !== "divergent") throw new SecretRemediationPendingError();
+                  if (relation === "divergent") continue;
+                  if (relation === "ancestor") {
+                    const onThisCandidate = floor === source || floor === candidate;
+                    throw refuse(onThisCandidate
+                      ? { reason: "restricted_root_reachable", root }
+                      : { reason: "restricted_root_on_related_tip", root, probedTip: floor });
+                  }
+                  // An unknown probe the signal or the deadline interrupted says nothing about the evidence.
+                  throw refuse(interrupted() ? {} : { reason: "proof_unavailable" });
                 }
               }
             }
@@ -23873,7 +24041,8 @@ export class RunRunner {
         } finally {
           for (const finding of findings)
             await this.withRemediationLifecycle(signal, () =>
-              this.persistRemediationRestrictions(flight, barePath, branch, finding.tip, finding.findings), deadlineAt);
+              this.persistRemediationRestrictions(flight, barePath, branch, finding.tip, finding.findings,
+                undefined, options), deadlineAt);
         }
       };
       return needsAuthority
@@ -23911,7 +24080,9 @@ export class RunRunner {
         ? { findings: scan.findings.slice(0, 5).map((f) => renderSecretFinding(f, { redact: flight.redactText, withholdPaths: true })) }
         : { reason: scan.reason }),
     });
-    throw new ProviderKeyBlockedError();
+    // Issue #4918: a trusted scan that found the key explains the hold (exact-value findings carry no path or value);
+    // an untrusted or failed scan is an unavailable proof.
+    throw new ProviderKeyBlockedError(scan.trusted ? { reason: "finding_on_source", findings: scan.findings } : { reason: "proof_unavailable" });
   }
 
   /**
@@ -23930,7 +24101,7 @@ export class RunRunner {
   ): Promise<RunEnvScanVerdict> {
     if (flight.scanOverBudget) {
       flight.runLog.warn("run variable scan withheld an upload", { run_id: flight.runId, what, reason: RUN_ENV_FORMS_OVER_BUDGET });
-      throw new SecretRemediationPendingError();
+      throw new SecretRemediationPendingError({ reason: "proof_unavailable" });
     }
     const needles = needlesOf(flight);
     const range = { tip, excludes, ...(excludeRemoteTracking ? { excludeRemoteTracking: true } : {}) };
@@ -23945,21 +24116,23 @@ export class RunRunner {
     if (verdict.kind === "clean") return verdict;
     if (verdict.kind === "withhold") {
       flight.runLog.warn("run variable scan withheld an upload", { run_id: flight.runId, what, reason: verdict.reason });
-      throw new SecretRemediationPendingError();
+      throw new SecretRemediationPendingError({ reason: "proof_unavailable" });
     }
     this.recordFlaggedCommits((flight.secretRemediation ??= { attempts: 0 }), verdict.findings, flight.runLog);
     if (barePath === flight.barePath && flight.branch) this.noteTrustedFinding(flight, barePath, flight.branch, "scan");
     flight.runLog.warn("run variable scan blocked an upload", {
       run_id: flight.runId, what, variables: hitVariableNames(verdict.findings).slice(0, 10),
     });
-    throw new RunEnvBlockedError(verdict.findings, tip);
+    throw new RunEnvBlockedError(verdict.findings, tip, { reason: "finding_on_source", findings: verdict.findings });
   }
 
   /** Persists a run-variable hit into the remediation record, outside any bare lock. Best effort: the in-memory
    *  latch of {@link requireNoRunEnv} already holds every later publish, and a failure here only logs. */
-  private async persistRunEnvHit(flight: RunFlight, barePath: string, branch: string, hit: RunEnvBlockedError): Promise<void> {
+  private async persistRunEnvHit(flight: RunFlight, barePath: string, branch: string, hit: RunEnvBlockedError,
+    options?: RemediationPersistOptions): Promise<void> {
     try {
-      await this.persistRemediationScan(flight, barePath, branch, hit.tip, hit.findings, "checkpoint-pending");
+      await this.persistRemediationScan(flight, barePath, branch, hit.tip, hit.findings, "checkpoint-pending",
+        undefined, options);
     } catch (e) {
       if (isCheckpointBoundaryFailure(e)) throw e;
       flight.runLog.warn("could not persist a run variable finding", { run_id: flight.runId, error: errMessage(e) });
@@ -23984,7 +24157,8 @@ export class RunRunner {
       this.git.withRecoveryOperation(signal ?? this.shutdownSignal.signal, deadlineAt ?? Infinity, () =>
       this.git.pushBranch(barePath, branch, pat, repoUrl, username, publication,
         async (candidate, context: PushPublicationContext) => {
-          if (!context.restrictionFacts || context.originalFloor.kind === "unverified") throw new SecretRemediationPendingError();
+          if (!context.restrictionFacts || context.originalFloor.kind === "unverified")
+            throw new SecretRemediationPendingError({ reason: "proof_unavailable" });
           await admission.admit(context.originalHead, candidate,
             [context.originalFloor, context.remoteFloor].flatMap(floor => floor.kind === "pinned" ? [floor.oid] : []),
             context.restrictionFacts);
@@ -23995,7 +24169,8 @@ export class RunRunner {
           await this.requireNoRunEnv(flight, barePath, candidate,
             [context.originalFloor, context.remoteFloor].flatMap(floor => floor.kind === "pinned" ? [floor.oid] : []),
             "branch push", true);
-        }, admission.identity, this.publicationAuthHoldEligible(flight))), signal, deadlineAt);
+        }, admission.identity, this.publicationAuthHoldEligible(flight))), signal, deadlineAt,
+      undefined, { callSite: "finalize_push" });
   }
 
   /** Issue #4838: whether a forge authentication rejection may become the publication forge-auth owner hold: the
@@ -24004,6 +24179,12 @@ export class RunRunner {
     return flight.publicationRecord !== undefined && this.client.canHoldPublicationForgeAuth(flight.claimGeneration);
   }
 
+  /**
+   * Whether a checkpoint candidate is held under secret remediation. Issue #4918: `out`, when given, receives the
+   * hold's diagnostic description (a closed reason class plus the evidence behind it) whenever this returns true;
+   * a caller that passes none, and a hold that cannot be explained, read as unclassified. The decision itself is
+   * made by {@link checkpointRemediationVerdict} alone.
+   */
   private async checkpointRemediationHold(
     flight: RunFlight,
     barePath: string,
@@ -24012,33 +24193,87 @@ export class RunRunner {
     sourceSha: string | null = candidate,
     signal?: AbortSignal,
     deadlineAt?: number,
+    out?: RemediationHoldSink,
   ): Promise<boolean> {
+    const verdict = await this.checkpointRemediationVerdict(flight, barePath, candidate, reap, sourceSha, signal, deadlineAt);
+    if (!verdict.held) return false;
+    if (out) out.hold = verdict.hold;
+    return true;
+  }
+
+  private async checkpointRemediationVerdict(
+    flight: RunFlight,
+    barePath: string,
+    candidate: string | null,
+    reap: boolean,
+    sourceSha: string | null,
+    signal: AbortSignal | undefined,
+    deadlineAt: number | undefined,
+  ): Promise<{ held: false } | { held: true; hold: RemediationHold }> {
+    const held = (hold: RemediationHold): { held: true; hold: RemediationHold } => ({ held: true, hold });
+    const unavailable = held({ reason: "proof_unavailable" });
     if (flight.remediationRestrictions) {
-      if (!candidate || !sourceSha || !flight.branch) return true;
+      if (!candidate || !sourceSha || !flight.branch) return unavailable;
+      const sink: RemediationHoldSink = {};
       try {
         await this.withRemediationCandidateAdmission(flight, barePath, flight.branch,
-          admission => admission.admit(sourceSha, candidate, []), signal, deadlineAt);
-        return false;
+          admission => admission.admit(sourceSha, candidate, []), signal, deadlineAt, sink, { callSite: "checkpoint_hold" });
+        return { held: false };
       } catch (error) {
         if (isCheckpointBoundaryFailure(error)) throw error;
-        return true;
+        return held(error instanceof SecretRemediationPendingError ? error.hold : (sink.hold ?? {}));
       }
     }
     const state = flight.secretRemediation;
-    if (!state) return false;
-    if ((state.known?.length ?? 0) > 0 || (state.blocked?.length ?? 0) > 0 || state.overflow === true) return true;
-    if (reap && state.everKnown === true && (sourceSha === null || sourceSha !== state.cleanTip)) return true;
-    if ((state.flaggedCommits?.length ?? 0) === 0) return false;
-    if (candidate === null) return true;
+    if (!state) return { held: false };
+    if ((state.known?.length ?? 0) > 0) return held(this.knownHoldReason(state, sourceSha, candidate));
+    if ((state.blocked?.length ?? 0) > 0 || state.overflow === true) return unavailable;
+    if (reap && state.everKnown === true && (sourceSha === null || sourceSha !== state.cleanTip)) return unavailable;
+    if ((state.flaggedCommits?.length ?? 0) === 0) return { held: false };
+    if (candidate === null) return unavailable;
+    // A probe the operation signal or the deadline interrupted says nothing about the evidence (the admission's rule).
+    const interrupted = (): boolean => signal?.aborted === true || (deadlineAt !== undefined && Date.now() >= deadlineAt);
     try {
-      for (const sha of state.flaggedCommits!) {
-        if (await this.git.ancestry(barePath, sha, candidate) !== "divergent") return true;
+      const commits = state.flaggedCommits!;
+      for (let i = 0; i < commits.length; i++) {
+        const relation = await this.git.ancestry(barePath, commits[i]!, candidate);
+        if (relation === "divergent") continue;
+        if (relation !== "ancestor") return interrupted() ? held({}) : unavailable;
+        // The retained finding explains why this root is restricted, but only when it is the finding of this very commit.
+        const earlier = state.flaggedFindings?.[i];
+        return held({
+          reason: "restricted_root_reachable", root: commits[i]!,
+          ...(earlier !== undefined && earlier.commit === commits[i] ? { findings: [earlier], earlier: true } : {}),
+        });
       }
     } catch (error) {
       if (isCheckpointBoundaryFailure(error)) throw error;
-      return true;
+      return unavailable;
     }
-    return false;
+    return { held: false };
+  }
+
+  /**
+   * Issue #4918: why the legacy flight-only policy holds a candidate because of its remembered `known` findings.
+   * The recorded provenance explains the hold only when it covers THIS hold's source or candidate: findings of a scan
+   * of that tip are findings on the source; retained flagged commits still reachable from that tip name a restricted
+   * root (one ancestor is enough, even beside unknown probes), and all-unknown probes are an unavailable proof. Any other tip,
+   * a missing provenance or a misaligned relation list is an unavailable proof. Diagnostics only: the hold itself
+   * is decided before this is called.
+   */
+  private knownHoldReason(state: NonNullable<RunFlight["secretRemediation"]>, sourceSha: string | null,
+    candidate: string | null): RemediationHold {
+    const known = state.known ?? [];
+    const evidence = state.knownEvidence;
+    if (evidence?.tip === undefined || (evidence.tip !== sourceSha && evidence.tip !== candidate))
+      return { reason: "proof_unavailable" };
+    if (evidence.from === "scan") return { reason: "finding_on_source", findings: known };
+    const relations = evidence.relations ?? [];
+    const at = relations.findIndex((relation, i) => relation === "ancestor" && known[i] !== undefined);
+    const finding = at < 0 ? undefined : known[at];
+    return finding === undefined
+      ? { reason: "proof_unavailable" }
+      : { reason: "restricted_root_reachable", root: finding.commit, findings: [finding], earlier: true };
   }
 
   /**
@@ -24171,8 +24406,10 @@ export class RunRunner {
     overlay?: CheckpointOverlayContext,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    // issue #1597 M1: a thin wrapper — every existing caller only needs "did it land".
-    return (await this.publishCheckpointOutcome(flight, barePath, branch, overlay, signal)).published;
+    // issue #1597 M1: a thin wrapper — every existing caller only needs "did it land". Issue #4918: every caller is a
+    // park, pause, capture or credential-switch sink, whose remediation hold line is never held back by the routine cap.
+    return (await this.publishCheckpointOutcome(flight, barePath, branch, overlay, signal,
+      undefined, undefined, undefined, undefined, true)).published;
   }
 
   /**
@@ -24183,6 +24420,12 @@ export class RunRunner {
    * status; `error` never carries the thrown message onto the feed (runLog keeps it). A confirmed
    * publish after a previously-surfaced failure emits ONE recovery line and clears the dedupe set,
    * so a recurring failure is shown again.
+   * Issue #4918: `secret_remediation_pending` also names the hold's closed reason class and at most one validated
+   * finding record on the feed (`(finding_on_source: Gitleaks rule <id>, commit <12 hex>[, qualifier])`, a detector,
+   * rule id or declared variable NAME, a commit and a fixed qualifier; never a path, a message or a value). A routine
+   * publish (tick, milestone, iteration) shows at most 16 distinct hold keys between confirmed publishes, then one
+   * notice; a sink (`diagnosticSink`: park, pause, capture, credential switch, shutdown) is deduped by its exact key
+   * only. A hold whose typed error was replaced by a later failure still gets its own line, once per key.
    */
   private async publishCheckpointOutcome(
     flight: RunFlight,
@@ -24195,6 +24438,7 @@ export class RunRunner {
     onStep?: (step: BoundaryStep) => void,
     reap = true,
     deadlineAt?: number,
+    diagnosticSink = false,
   ): Promise<PublishOutcome> {
     if (flight.runKind === "task" && !flight.checkpointCoordinates)
       return { published: false, reason: "skipped", skipLabel: "unsupported" };
@@ -24214,6 +24458,8 @@ export class RunRunner {
     let producerExit: number | undefined;
     /** The owned timer of this logical publish's shared allowance (set before the first attempt). */
     let allowanceTimer: AbortSignal | undefined;
+    /** Issue #4918: the hold the admissions of THIS call classified, shared by the first pack and every retry. */
+    const holdSink: RemediationHoldSink = {};
     const observeProducer = () => {
       producerExit = undefined;
       void producer!.exited.then(code => { producerExit = code; });
@@ -24242,8 +24488,8 @@ export class RunRunner {
         return { published: false, reason: "skipped", skipLabel: "ci_config_guard" };
       }
       signal?.throwIfAborted();
-      if (await this.checkpointRemediationHold(flight, barePath, sourceSha, reap, sourceSha, signal, deadlineAt)) {
-        throw new SecretRemediationPendingError();
+      if (await this.checkpointRemediationHold(flight, barePath, sourceSha, reap, sourceSha, signal, deadlineAt, holdSink)) {
+        throw new SecretRemediationPendingError(holdSink.hold ?? {});
       }
       // Issue #4257: the episode that was active when THIS call's hold admitted the candidate; only
       // an accepted publication of this call may clear that same episode.
@@ -24259,14 +24505,14 @@ export class RunRunner {
         this.withRemediationCandidateAdmission(flight, barePath, branch, async admission => {
           guard = async (wantedSha, context) => {
             signal?.throwIfAborted();
-            if (!context?.restrictionFacts) throw new SecretRemediationPendingError();
+            if (!context?.restrictionFacts) throw new SecretRemediationPendingError({ reason: "proof_unavailable" });
             await admission.admit(context.sourceSha, wantedSha,
               [context.excludeSha, ...context.packExcludeShas,
                 ...(context.defaultBlobSha ? [context.defaultBlobSha] : [])], context.restrictionFacts);
             // The legacy flight-only policy remains for ordinary unenrolled publications.
             if (!flight.remediationRestrictions &&
-                await this.checkpointRemediationHold(flight, barePath, wantedSha, reap, sourceSha, signal, deadlineAt))
-              throw new SecretRemediationPendingError();
+                await this.checkpointRemediationHold(flight, barePath, wantedSha, reap, sourceSha, signal, deadlineAt, holdSink))
+              throw new SecretRemediationPendingError(holdSink.hold ?? {});
             // Exact-key scan of exactly what the producer will send (packExcludeShas is the exclude
             // list the pack uses, including the zero-range parent form), before any producer starts.
             await this.requireNoProviderKey(flight, barePath, wantedSha, context.packExcludeShas, "checkpoint publish");
@@ -24279,7 +24525,7 @@ export class RunRunner {
             admittedEvidenceSeq = flight.trustedFindingSeq ?? 0;
           };
           return start(admission.identity);
-        }, signal, deadlineAt);
+        }, signal, deadlineAt, holdSink, { callSite: "checkpoint_pack" });
       const packed = await produce(identity => this.git.checkpointPack(barePath, branch, overlay, pinned, onStep, sourceSha,
         (candidate, context) => guard(candidate, context),
         // issue #2733: chain a raw publish over a prior overlay tip so a lost-ack or confirmed
@@ -24305,7 +24551,7 @@ export class RunRunner {
       // published is not what was scanned, and nothing is sent.
       if ((needlesOf(flight).length > 0 || flight.scanOverBudget) && !scanCoversCandidate(scannedForVariables, { tip: packed.tipOid })) {
         flight.runLog.warn("run variable scan does not cover the candidate; withholding the upload", { run_id: flight.runId });
-        throw new SecretRemediationPendingError();
+        throw new SecretRemediationPendingError({ reason: "proof_unavailable" });
       }
       let res;
       // Only an explicit 5xx is retriable. Three requests share the caller's deadline AND one
@@ -24359,6 +24605,9 @@ export class RunRunner {
         this.triggerLiveSettle(flight, packed.tipOid, "checkpoint");
         // issue #1597 M1: a failure/skip line is on the feed, so say it recovered — once — and
         // clear the dedupe set so a recurring failure is surfaced again rather than swallowed.
+        // Issue #4918: the remediation hold lines' own bookkeeping restarts with every confirmed publish too.
+        flight.routineRemediationKeys?.clear();
+        flight.replacedRemediationKeys?.clear();
         if (retried || flight.reportedPublishOutcomes.size > 0) {
           flight.reportedPublishOutcomes.clear();
           flight.runLog.info("checkpoint publishing recovered", { run_id: flight.runId });
@@ -24386,10 +24635,19 @@ export class RunRunner {
       return { published: false, reason: "rejected", httpStatus: res.httpStatus };
     } catch (e) {
       if (isCheckpointBoundaryFailure(e)) throw e;
+      // Issue #4918: the allowance this method owns expired while the caller's own signal did not (see below).
+      const allowanceExpired = allowanceTimer?.aborted === true && !signal?.aborted;
+      // Issue #4918: a hold whose typed error a later failure REPLACED (a failing persistence in the admission's
+      // `finally`) still names its class: one extra line, never for the abort branch (runLog only, #1597 M1), through
+      // its own dedupe so it can neither read as a recovery nor change the outcome, the generic line or the attempted tip.
+      if (!(e instanceof SecretRemediationPendingError) && holdSink.hold !== undefined &&
+          (allowanceExpired || !(signal?.aborted || isAbortLikeError(e)))) {
+        this.reportReplacedRemediationHold(flight, holdSink.hold, diagnosticSink);
+      }
       if (e instanceof SecretRemediationPendingError) {
-        if (e instanceof RunEnvBlockedError) await this.persistRunEnvHit(flight, barePath, branch, e);
+        if (e instanceof RunEnvBlockedError) await this.persistRunEnvHit(flight, barePath, branch, e, { callSite: "checkpoint_pack" });
         this.noteCheckpointWithheld(flight, true);
-        this.reportPublishOutcome(flight, "secret:remediation", "checkpoint publish skipped: secret_remediation_pending");
+        this.reportRemediationHold(flight, e.hold?.reason !== undefined ? e.hold : (holdSink.hold ?? e.hold ?? {}), diagnosticSink);
         return { published: false, reason: "secret_remediation_pending" };
       }
       if (e instanceof PreservationRefusedError) return { published: false, reason: "preservation_refused" };
@@ -24408,7 +24666,6 @@ export class RunRunner {
       // The allowance this method owns expired while the caller's own signal did not: whatever shape
       // the rejection takes (fetch rejects with the timer's TimeoutError DOMException, which carries
       // no recognized code), it is a publish timeout, not an unknown fault or a caller abort.
-      const allowanceExpired = allowanceTimer?.aborted === true && !signal?.aborted;
       if (!allowanceExpired && (signal?.aborted || isAbortLikeError(e))) {
         flight.runLog.info("checkpoint publish aborted", {
           run_id: flight.runId,
@@ -24459,6 +24716,61 @@ export class RunRunner {
     if (flight.reportedPublishOutcomes.has(key)) return;
     flight.reportedPublishOutcomes.add(key);
     this.emitWorkerDiagnostic(flight, "status", text);
+  }
+
+  /**
+   * Issue #4918: the feed line and dedupe key of one remediation hold: `checkpoint publish skipped:
+   * secret_remediation_pending (<class>[: <detector>, commit <12 hex>[, <qualifier>]])`, built only from the closed
+   * set and validated fields of remediation-hold-evidence.ts (never a path, a message or a value). Any failure
+   * to compose it reads as an unclassified hold.
+   */
+  private remediationHoldFeed(flight: RunFlight, hold: RemediationHold): { text: string; key: string } {
+    try {
+      const ctx = evidenceContextOf(flight);
+      return { text: `checkpoint publish skipped: secret_remediation_pending ${holdFeedSuffix(hold, ctx)}`, key: holdDedupeKey(hold, ctx) };
+    } catch {
+      return { text: "checkpoint publish skipped: secret_remediation_pending (reason unavailable)", key: "secret:remediation:unclassified" };
+    }
+  }
+
+  /**
+   * Issue #4918: show a remediation hold on the feed. A SINK publish (park, pause, capture, credential switch,
+   * shutdown) is deduped by its exact key only. A ROUTINE publish shows at most REMEDIATION_FEED_ROUTINE_KEY_CAP
+   * distinct keys between confirmed publishes; the next distinct key shows ONE notice and every later one only the
+   * run log, so a hold that keeps changing shape cannot fill the feed. Never throws into the publish path.
+   */
+  private reportRemediationHold(flight: RunFlight, hold: RemediationHold, diagnosticSink: boolean): void {
+    const { text, key } = this.remediationHoldFeed(flight, hold);
+    if (diagnosticSink || flight.reportedPublishOutcomes.has(key)) {
+      this.reportPublishOutcome(flight, key, text);
+      return;
+    }
+    const keys = (flight.routineRemediationKeys ??= new Set<string>());
+    if (keys.size >= REMEDIATION_FEED_ROUTINE_KEY_CAP) {
+      // Over the cap: the run log keeps the line, the feed gets the one notice (the notice's own key dedupes it).
+      if (!flight.reportedPublishOutcomes.has("secret:remediation:cap"))
+        this.reportPublishOutcome(flight, "secret:remediation:cap", REMEDIATION_FEED_CAP_NOTICE);
+      flight.runLog.warn(text, { run_id: flight.runId, feed: "capped" });
+      return;
+    }
+    keys.add(key);
+    this.reportPublishOutcome(flight, key, text);
+  }
+
+  /**
+   * Issue #4918: the same hold line for a hold whose typed error was REPLACED by a later failure. Emitted straight to the
+   * feed (never through {@link reportPublishOutcome}: it is not a publish outcome, so it cannot arm the "publishing
+   * recovered" line), once per key until the next confirmed publish, and a routine publish stops at the same cap as
+   * {@link reportRemediationHold}. A failure to emit is swallowed: the caller's own handling of the error is unchanged.
+   */
+  private reportReplacedRemediationHold(flight: RunFlight, hold: RemediationHold, diagnosticSink: boolean): void {
+    try {
+      const { text, key } = this.remediationHoldFeed(flight, hold);
+      const keys = (flight.replacedRemediationKeys ??= new Set<string>());
+      if (keys.has(key) || (!diagnosticSink && keys.size >= REMEDIATION_FEED_ROUTINE_KEY_CAP)) return;
+      keys.add(key);
+      this.emitWorkerDiagnostic(flight, "status", text);
+    } catch { /* diagnostics only */ }
   }
 
   /** Diagnostic refusal cannot prevent the caller's existing lifecycle settlement. */
@@ -31725,7 +32037,9 @@ export class RunRunner {
 
   private async parkRetainedRecoveryExhausted(flight: RunFlight,
     cause: "retained_recovery_exhausted" | "retained_recovery_adoption_failed" = "retained_recovery_exhausted",
-    opts?: { capacityOnly?: boolean; detail?: RetainedAdoptionRefusal | "source_end_declined"; registerNonce?: string },
+    opts?: { capacityOnly?: boolean; detail?: RetainedAdoptionRefusal | "source_end_declined"; registerNonce?: string;
+      /** Issue #4918: display-only evidence beside an adoption-refusal `detail` (see adoptionEvidenceWire). */
+      evidence?: ParkEvidenceWire },
   ): Promise<boolean> {
     const deadline = Date.now() + this.codexBoundaryDeadlineMs;
     const timeout = new AbortController();
@@ -31745,6 +32059,10 @@ export class RunRunner {
     const detailed = opts?.detail !== undefined && cause === "retained_recovery_adoption_failed" &&
       Number.isSafeInteger(flight.claimGeneration) && flight.claimGeneration > 0 &&
       this.client.hasFeature(sourceDeclined ? "retained_source_end_hold_v1" : RETAINED_ADOPTION_DETAIL_FEATURE);
+    // Issue #4918: the evidence rides ONLY the detailed body below, never `body` itself, so every fallback body stays
+    // exactly what it was. It needs the same detail gate (a refusal detail, not the source-end one); the caller
+    // (`fail()` in the retained adoption loop) sends it only to an api that advertised its own feature.
+    const evidence = detailed && !sourceDeclined ? opts?.evidence : undefined;
     // One pass of the two-report loop. A 400 under `rejectToFallback` leaves the pass (the api may not
     // understand the marker) and reports whether any earlier report in the pass was left unresolved.
     const pass = async (reqBody: StateRequest, rejectToFallback: boolean, priorUncertain: boolean):
@@ -31808,7 +32126,7 @@ export class RunRunner {
       let uncertain = false;
       if (sourceDeclined && !detailed) throw new RetainedRecoveryStop();
       if (detailed) {
-        const outcome = await pass({ ...body, recovery_detail: opts!.detail }, !sourceDeclined, false);
+        const outcome = await pass({ ...body, recovery_detail: opts!.detail, ...evidence }, !sourceDeclined, false);
         if (outcome === "confirmed") return true;
         if (sourceDeclined) throw new RetainedRecoveryStop();
         if (typeof outcome === "object") uncertain = outcome.uncertain;
@@ -33086,13 +33404,23 @@ export class RunRunner {
     // iteration. Active wins over unknown. Absent never permits adoption; it only selects the generic park text.
     let adoptionRefusal: RetainedAdoptionRefusal | undefined;
     let callbackRefusal: RetainedAdoptionRefusal | undefined;
-    const noteCallbackRefusal = (refusal: RetainedAdoptionRefusal): false => {
-      if (callbackRefusal !== "secret_remediation_active") callbackRefusal = refusal;
+    // Issue #4918: the display-only evidence behind the same refusals, set and reset at exactly the same points: the
+    // callback's own (`callbackEvidence`, with the same "an active one is not overwritten" rule) and the merged one
+    // the park reports (`adoptionEvidence`). Nothing decides adoption from either.
+    let adoptionEvidence: RemediationHold | undefined;
+    let callbackEvidence: RemediationHold | undefined;
+    const noteCallbackRefusal = (refusal: RetainedAdoptionRefusal, evidence?: RemediationHold): false => {
+      if (callbackRefusal !== "secret_remediation_active") {
+        callbackRefusal = refusal;
+        callbackEvidence = evidence;
+      }
       return false;
     };
     // An `unknown` probe after the operation signal or the iteration deadline fired says nothing about the evidence.
-    const refuseRelation = (relation: "ancestor" | "unknown", interrupted: boolean): false =>
-      relation === "unknown" && interrupted ? false : noteCallbackRefusal(relationRefusal(relation));
+    // `reached` is the hold an ancestor relation explains; an unknown one is an unavailable proof.
+    const refuseRelation = (relation: "ancestor" | "unknown", interrupted: boolean, reached: RemediationHold): false =>
+      relation === "unknown" && interrupted ? false
+        : noteCallbackRefusal(relationRefusal(relation), relation === "ancestor" ? reached : { reason: "proof_unavailable" });
     const fail = async (): Promise<never> => {
       this.retainedLifecycleGuard(flight);
       // Deadline expiry can reclassify a failed iteration, but only persisted readback
@@ -33152,11 +33480,14 @@ export class RunRunner {
         try {
           await this.git.withRecoveryOperation(this.retainedLifecycleSignal(flight), Date.now() + this.codexBoundaryDeadlineMs,
             async () => {
-              adoptionRefusal = await this.git.classifyBlockedRemediationAdoption(bare, branch, key, expectedSource);
+              const classified = await this.git.classifyBlockedRemediationAdoption(bare, branch, key, expectedSource);
+              adoptionRefusal = classified?.refusal;
+              adoptionEvidence = adoptionHoldOf(classified?.refusal, classified?.root);
             });
         } catch (error) {
           if (error instanceof CredentialSwitchSignal) throw error;
           adoptionRefusal = undefined;
+          adoptionEvidence = undefined;
         }
         this.retainedLifecycleGuard(flight);
       }
@@ -33216,8 +33547,12 @@ export class RunRunner {
         // The detail rides only a park whose final blocker is still adoption_failed (a deadline can rewrite it) and
         // whose persisted readback agrees (the enclosing condition); the api feature gate is applied by the park.
         const detail = blocker === "adoption_failed" ? adoptionRefusal : undefined;
+        // Issue #4918: the wire evidence is built here, synchronously and without a new await, only for a defined
+        // detail on an api that advertised it, and only when its reason pairs with that detail.
+        const evidence = detail !== undefined && this.client.hasFeature(RETAINED_ADOPTION_EVIDENCE_FEATURE)
+          ? adoptionEvidenceWire(detail, adoptionEvidence, evidenceContextOf(flight)) : undefined;
         if (quiescent && await this.parkRetainedRecoveryExhausted(flight, "retained_recovery_adoption_failed",
-          detail === undefined ? undefined : { detail }))
+          detail === undefined ? undefined : { detail, ...(evidence ? { evidence } : {}) }))
           throw new RetainedRecoveryStop();
       }
       if (persistence === "" && persisted?.recovery?.stage === "blocked" && persisted.recovery.blocker === "budget_exhausted" &&
@@ -33547,6 +33882,7 @@ export class RunRunner {
                   selfContained: this.retainedSuccessorSelfContained(claim, flight),
                   admitRemediationSource: async input => {
                     callbackRefusal = undefined;
+                    callbackEvidence = undefined;
                     this.retainedLifecycleGuard(flight);
                     assertOldFacts(input.flaggedOIDs);
                     if (!record || input.runId !== source.runId || input.clonePath !== source.clonePath ||
@@ -33558,11 +33894,12 @@ export class RunRunner {
                       deferredRestrictions = { tip: input.sourceTip, findings: scan.findings };
                       this.latchRemediationFindings(flight, bare, branch, scan.findings);
                       this.noteTrustedFinding(flight, bare, branch, "scan");
-                      return noteCallbackRefusal("secret_remediation_active");
+                      return noteCallbackRefusal("secret_remediation_active",
+                        { reason: "finding_on_source", findings: scan.findings });
                     }
                     this.retainedLifecycleGuard(flight);
                     assertOldFacts(input.flaggedOIDs);
-                    if (!scan.trusted) return noteCallbackRefusal("remediation_proof_unknown");
+                    if (!scan.trusted) return noteCallbackRefusal("remediation_proof_unknown", { reason: "proof_unavailable" });
                     const roots = [...new Set([...input.restrictedRoots, ...(flight.remediationRestrictions?.roots ?? [])])];
                     const executionTip = input.executionTip ?? input.sourceTip;
                     const floors = [...new Set([executionTip,
@@ -33578,7 +33915,9 @@ export class RunRunner {
                       const relation = await this.git.ancestry(bare, root, input.sourceTip);
                       this.retainedLifecycleGuard(flight);
                       assertOldFacts(input.flaggedOIDs);
-                      if (relation !== "divergent") return refuseRelation(relation, signal.aborted || Date.now() >= iteration.deadline);
+                      if (relation !== "divergent")
+                        return refuseRelation(relation, signal.aborted || Date.now() >= iteration.deadline,
+                          { reason: "restricted_root_reachable", root });
                     }
                     // Parser-bounded roots and range/published floors; a failed proof stops adoption.
                     // Every probe retains the existing recovery signal and deadline.
@@ -33587,7 +33926,9 @@ export class RunRunner {
                         const relation = await this.git.ancestry(bare, root, floor);
                         this.retainedLifecycleGuard(flight);
                         assertOldFacts(input.flaggedOIDs);
-                        if (relation !== "divergent") return refuseRelation(relation, signal.aborted || Date.now() >= iteration.deadline);
+                        if (relation !== "divergent")
+                          return refuseRelation(relation, signal.aborted || Date.now() >= iteration.deadline,
+                            { reason: "restricted_root_on_related_tip", root, probedTip: floor });
                       }
                     this.retainedLifecycleGuard(flight);
                     assertOldFacts(input.flaggedOIDs);
@@ -33622,7 +33963,7 @@ export class RunRunner {
           } catch (error) {
             if (deferredRestrictions)
               await this.persistRemediationRestrictions(flight, bare, branch,
-                deferredRestrictions.tip, deferredRestrictions.findings);
+                deferredRestrictions.tip, deferredRestrictions.findings, undefined, { callSite: "adoption_callback" });
             throw error;
           }
           const attempt = newRunAttempt(claim.run_id, claim.claim_generation, successor.path,
@@ -33669,7 +34010,8 @@ export class RunRunner {
           // Close old active permission under the independently restored new binding. The exact
           // immutable S was scanned clean; this writer creates no origin grant.
           if (admittedSourceTip && admittedExecutionTip === admittedSourceTip)
-            await this.persistRemediationScan(flight, bare, branch, admittedSourceTip, []);
+            await this.persistRemediationScan(flight, bare, branch, admittedSourceTip, [], undefined, undefined,
+              { callSite: "adoption_callback" });
           flight.batcher.emit({ kind: "status", agent: "worker", payload: {
             text: "retained work verified on a fresh local attempt; predecessor sources and custody retained",
           } });
@@ -33685,7 +34027,15 @@ export class RunRunner {
         adoptionRefusal = blocker !== "adoption_failed" ? undefined
           : gitRefusal === "secret_remediation_active" || callbackRefusal === "secret_remediation_active"
             ? "secret_remediation_active" : gitRefusal ?? callbackRefusal;
+        // Issue #4918: the same merge for the evidence, the stronger of the callback's and git's (the callback's on a tie).
+        // Within one iteration at most one side is set today: every callback note returns false, so git throws its
+        // unannotated "admission required" error (pinned by git-remediation-adoption-refusal.test.ts), and git annotates
+        // a remediation refusal only before the callback runs or after it returned true (it clears its evidence first).
+        // The merge is therefore defensive, mirroring the refusal merge above; strongerHold's order is unit-tested.
+        adoptionEvidence = blocker !== "adoption_failed" ? undefined
+          : strongerHold(callbackEvidence, adoptionHoldOf(gitRefusal, retainedAdoptionRoot(error)));
         callbackRefusal = undefined;
+        callbackEvidence = undefined;
         flight.runLog.warn("retained recovery iteration failed; reserved budget retained", {
           iteration: iteration.attempts, ...formatRetainedRecoveryDiagnostic(error, flight.redactText),
         });

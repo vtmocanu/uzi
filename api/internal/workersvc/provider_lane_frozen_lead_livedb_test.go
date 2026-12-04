@@ -140,10 +140,13 @@ func frozenLeadNativeControl(t *testing.T, fx *provFix, w store.Worker, reads *f
 	return native, cc
 }
 
-// A cleared current source must not reclassify a frozen provider lead. A frozen Codex lead (XV/CP: the
-// checker would be Claude) is refused before any checker credential usability runs. A frozen Claude
-// lead (CP/XV) is no longer refused (#4762): its Codex checker is Vendor, so it gets an unbound vendor
-// Codex child and the lead's checker_unavailable report is refused while the vendor credential is usable.
+// A cleared current source must not reclassify a frozen provider lead, and the lane decision never reads
+// the lead's frozen binding (#4762 for a frozen Claude lead, PRD #4322 M2 for a frozen Codex lead): with
+// both sources cleared, the checker is Vendor whichever engine the lead froze on. A frozen Claude lead
+// (CP/XV) gets an unbound vendor Codex child and a frozen Codex lead (XP/CV) an unbound vendor Claude
+// child, each created from the owner's usable vendor credential; the lead's checker_unavailable report is
+// refused while that vendor credential is usable, and the frozen lead is never touched. The Codex-lead
+// rows were refused before any vendor credential read until M2.
 func TestProviderCheckerFrozenLeadBeforeVendorLiveDB(t *testing.T) {
 	for _, stage := range []string{"plan", "code"} {
 		for _, engine := range []Harness{HarnessClaude, HarnessCodex} {
@@ -161,60 +164,37 @@ func TestProviderCheckerFrozenLeadBeforeVendorLiveDB(t *testing.T) {
 					})
 					return applied, mustRun(t, fx.env, lead.ID), e
 				}
-				if engine == HarnessClaude && stage == "plan" {
-					// Attested before the child exists: the vendor Codex checker is creatable, so the report is refused.
+				opposite, availability := "codex", "CountEnabledCodexSecrets"
+				if engine == HarnessCodex {
+					opposite, availability = "claude", "UserHasEnabledAnthropicToken"
+				}
+				if stage == "plan" {
+					// Attested before the child exists: the vendor checker is creatable, so the report is refused.
 					if applied, got, e := report(); applied || !errors.Is(e, ErrInvalidState) || got.Status != "running" {
 						t.Fatalf("plan report: applied=%v status=%s err=%v, want ErrInvalidState and no change", applied, got.Status, e)
 					}
 					reads.reset()
 				}
 				cc, err := frozenLeadSubmit(fx, w, lead.ID, stage)
-				if engine == HarnessClaude {
-					if err != nil || !cc.CheckerRunID.Valid {
-						t.Fatalf("submit: checker=%v err=%v, want a vendor Codex child", cc.CheckerRunID.Valid, err)
-					}
-					child := mustRun(t, fx.env, uuid.UUID(cc.CheckerRunID.Bytes))
-					if child.Harness != "codex" || bindingOfRun(child) != (bindingParams{}) || !child.CodexSecretID.Valid {
-						t.Errorf("child harness %s binding %+v codex secret %v, want an unbound vendor Codex child", child.Harness, bindingOfRun(child), child.CodexSecretID.Valid)
-					}
-					if fx.runCount() != before+1 {
-						t.Errorf("runs = %d, want %d (one vendor child)", fx.runCount(), before+1)
-					}
-					if reads.vendor()["CountEnabledCodexSecrets"] == 0 {
-						t.Errorf("vendor Codex checker did not read the Codex credential availability: %v", reads.vendor())
-					}
-					got := mustRun(t, fx.env, lead.ID)
-					if bindingOfRun(got) != bindingOfRun(lead) || got.Harness != string(engine) || got.AnthropicSecretID.Valid || got.CodexSecretID.Valid {
-						t.Fatal("source clearing reclassified the frozen provider lead")
-					}
-					return
+				if err != nil || !cc.CheckerRunID.Valid {
+					t.Fatalf("submit: checker=%v err=%v, want a vendor %s child", cc.CheckerRunID.Valid, err, opposite)
 				}
-				if stage == "plan" {
-					if !errors.Is(err, ErrCrossCheckUnavailable) {
-						t.Errorf("plan submit err=%v, want ErrCrossCheckUnavailable", err)
-					}
-					// The schema uses verdict=failed as its no-checker sentinel; no checker decided it.
-				} else if err != nil || cc.Outcome.String != "failed" || cc.ReasonClass.String != "checker_unavailable" ||
-					cc.CheckerRunID.Valid || cc.Verdict != "failed" {
-					t.Errorf("code refusal: outcome=%q reason=%q checker=%v verdict=%q err=%v", cc.Outcome.String, cc.ReasonClass.String, cc.CheckerRunID.Valid, cc.Verdict, err)
+				child := mustRun(t, fx.env, uuid.UUID(cc.CheckerRunID.Bytes))
+				if child.Harness != opposite || bindingOfRun(child) != (bindingParams{}) {
+					t.Errorf("child harness %s binding %+v, want an unbound vendor %s child", child.Harness, bindingOfRun(child), opposite)
 				}
-				if counts := reads.vendor(); len(counts) != 0 {
-					t.Errorf("frozen provider lead read vendor usability/credential inputs before refusal: %v", counts)
+				if engine == HarnessClaude && !child.CodexSecretID.Valid {
+					t.Errorf("vendor Codex child lacks its frozen Codex secret")
 				}
-				if fx.runCount() != before {
-					t.Error("provider refusal created a checker run")
+				if fx.runCount() != before+1 {
+					t.Errorf("runs = %d, want %d (one vendor child)", fx.runCount(), before+1)
+				}
+				if reads.vendor()[availability] == 0 {
+					t.Errorf("vendor %s checker did not read the credential availability %s: %v", opposite, availability, reads.vendor())
 				}
 				got := mustRun(t, fx.env, lead.ID)
-				if bindingOfRun(got) != bindingOfRun(lead) || got.Harness != string(engine) ||
-					got.AnthropicSecretID.Valid || got.CodexSecretID.Valid {
-					t.Fatal("source clearing or refusal reclassified frozen provider lead")
-				}
-				if stage == "plan" {
-					applied, got, e := report()
-					if e != nil || !applied || got.Status != "awaiting_approval" || got.AutoApprove ||
-						got.PlanCrossCheckGateReason.String != "checker_unavailable" {
-						t.Fatalf("human gate: applied=%v status=%s auto=%v reason=%q err=%v", applied, got.Status, got.AutoApprove, got.PlanCrossCheckGateReason.String, e)
-					}
+				if bindingOfRun(got) != bindingOfRun(lead) || got.Harness != string(engine) || got.AnthropicSecretID.Valid || got.CodexSecretID.Valid {
+					t.Fatal("source clearing reclassified the frozen provider lead")
 				}
 			})
 		}

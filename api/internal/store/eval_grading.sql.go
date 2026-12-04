@@ -99,6 +99,11 @@ WHERE e.id = $1 AND e.status = 'grading'
         AND (t.status = 'running' OR (t.status = 'not_started' AND t.failure_reason IS NULL)
              OR (t.run_id IS NOT NULL AND t.usage_finalized_at IS NULL))
   )
+  AND (e.holdout_version IS NULL OR NOT EXISTS (
+      SELECT 1 FROM eval_trials t
+      WHERE t.eval_id = e.id AND t.status = 'completed'
+        AND NOT EXISTS (SELECT 1 FROM eval_trial_holdout_outcomes o WHERE o.eval_id = e.id AND o.trial_id = t.id)
+  ))
   AND NOT EXISTS (
       SELECT 1 FROM eval_gradings g WHERE g.eval_id = e.id AND g.finished_at IS NULL
   )
@@ -111,7 +116,7 @@ WHERE e.id = $1 AND e.status = 'grading'
   AND NOT EXISTS (
       SELECT 1 FROM eval_trials t
       CROSS JOIN (VALUES ('lead'::text), ('cross'::text)) AS expected(reviewer)
-      WHERE t.eval_id = e.id AND t.status = 'completed' AND t.patch_size > 0
+      WHERE t.eval_id = e.id AND e.grade_config IS NOT NULL AND t.status = 'completed' AND t.patch_size > 0
         AND (expected.reviewer = 'lead' OR e.grade_config ? 'cross_reviewer')
         AND NOT EXISTS (
             SELECT 1 FROM eval_gradings g

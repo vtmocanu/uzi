@@ -101,6 +101,10 @@ func (r *Redeliverer) Pass(ctx context.Context) (int64, error) {
 		}
 		render := d.render(row.ID)
 		render.Kind = row.Kind
+		render.NotificationID = row.ID
+		if row.RunID.Valid {
+			render.RunID = row.RunID.Bytes
+		}
 		r.slack.PublishNotification(row.UserID, render)
 		published++
 	}

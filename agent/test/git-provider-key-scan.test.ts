@@ -96,7 +96,7 @@ describe("scanObjectsForLiterals", () => {
     const res = await scan(after, [base], { literals: [pathKey] });
     assert.ok(res.trusted && res.findings.length === 1, JSON.stringify(res));
     if (!res.trusted) return;
-    assert.deepEqual(res.findings[0], { file: "[path withheld]", startLine: 0, commit: introducing, ruleId: "uzi-provider-key" });
+    assert.deepEqual(res.findings[0], { file: "[path withheld]", startLine: 0, commit: introducing, ruleId: "uzi-provider-key", attribution: "path_change" });
     assert.ok(!JSON.stringify(res).includes(pathKey));
     assert.deepEqual(await scan(after, [base], { literals: [pathKey], caps: { maxPaths: 1 } }), { trusted: false, reason: "path_scan_incomplete" });
   });

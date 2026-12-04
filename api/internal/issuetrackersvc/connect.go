@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/issuetracker"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -24,10 +25,21 @@ import (
 // (PRD #4173 D11, D14): the new token must belong to the stored account, else the
 // result is a Conflict. The check takes the row lock FOR UPDATE and then counts the
 // linked repos in a separate statement; the upsert's own WHERE is only a last defence.
-func (s *Service) Connect(ctx context.Context, userID uuid.UUID, kind, baseURL, token string) (Connection, error) {
+func (s *Service) Connect(ctx context.Context, userID uuid.UUID, kind, baseURL, token string, opts ...ConnectOption) (Connection, error) {
+	var cfg connectConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
 	parsedKind, ok := issuetracker.ParseKind(strings.TrimSpace(kind))
 	if !ok {
 		return Connection{}, &Error{Kind: KindBadRequest, Message: "unsupported issue tracker kind; supported values: " + issuetracker.SupportedKindsList()}
+	}
+	workspace := strings.TrimSpace(cfg.workspace)
+	if workspace != "" && !parsedKind.UsesWorkspace() {
+		return Connection{}, &Error{Kind: KindBadRequest, Message: "this issue tracker has no workspaces; leave the workspace out"}
+	}
+	if workspace != "" && !issuetracker.ValidIDFor(parsedKind, workspace) {
+		return Connection{}, &Error{Kind: KindBadRequest, Message: "invalid workspace id"}
 	}
 	token = strings.TrimSpace(token)
 	if token == "" {
@@ -46,19 +58,33 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, kind, baseURL, 
 		return Connection{}, &Error{Kind: KindBadRequest, Message: "base URL is not in the allowed issue tracker list"}
 	}
 
-	d, err := s.newDriver(parsedKind, issuetracker.Options{BaseURL: norm, Token: token})
+	d, err := s.newDriver(parsedKind, issuetracker.Options{BaseURL: norm, Token: token, Workspace: workspace})
 	if err != nil {
 		s.log.Error("build issue tracker driver", "kind", string(parsedKind), "error", err)
 		// The driver's build errors never carry the token.
 		return Connection{}, &Error{Kind: KindBadRequest, Message: "invalid token or connection settings: " + err.Error()}
 	}
 	account, err := d.VerifyToken(ctx)
-	if err != nil {
+	switch {
+	case errors.Is(err, issuetracker.ErrWorkspaceRequired), errors.Is(err, issuetracker.ErrWorkspaceUnknown):
+		// The caller's choice is missing or wrong, not the issue tracker's fault; the
+		// message lists the workspaces to pick from (already token-redacted).
+		return Connection{}, &Error{Kind: KindBadRequest, Message: err.Error()}
+	case err != nil:
 		// err is already token-redacted by the driver.
 		return Connection{}, &Error{Kind: KindBadGateway, Message: "token verification failed: " + err.Error()}
 	}
 	if err := validateAccount(account, token); err != nil {
 		return Connection{}, &Error{Kind: KindBadGateway, Message: err.Error()}
+	}
+	// A kind with workspaces binds the connection to the one the driver settled on; any
+	// other kind stores none (PRD #4765 A4).
+	boundWorkspace := pgtype.Text{}
+	if parsedKind.UsesWorkspace() {
+		if !issuetracker.ValidIDFor(parsedKind, account.Workspace) {
+			return Connection{}, &Error{Kind: KindBadGateway, Message: "issue tracker returned an invalid workspace id"}
+		}
+		boundWorkspace = pgtype.Text{String: account.Workspace, Valid: true}
 	}
 
 	sealed, err := sealToken(s.box, userID, parsedKind, norm, token)
@@ -73,6 +99,7 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, kind, baseURL, 
 		AccountID:       account.ID,
 		AccountLogin:    account.Login,
 		TokenCiphertext: sealed,
+		WorkspaceID:     boundWorkspace,
 	}
 	var row store.IssueTrackerConnection
 	err = s.inTx(ctx, func(q Querier) error {
@@ -109,21 +136,22 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, kind, baseURL, 
 				// waits, only the upsert's weaker WHERE stands in the way (see the query).
 			case err != nil:
 				return err
-			case existing.AccountID != account.ID:
+			case existing.AccountID != account.ID || existing.WorkspaceID != boundWorkspace:
 				// A separate statement after the lock, so READ COMMITTED sees every link
-				// committed before the lock was granted.
+				// committed before the lock was granted. The workspace is part of the
+				// identity a link relies on (PRD #4765 SA2), like the account.
 				n, err := q.CountReposLinkedToIssueTrackerConnection(ctx, existing.ID)
 				if err != nil {
 					return err
 				}
 				if n > 0 {
-					return errReconnectChangesAccount()
+					return errReconnectChangesAccount(existing.AccountID == account.ID)
 				}
 			}
 			row, err = q.UpsertIssueTrackerConnection(ctx, params)
 			if errors.Is(err, pgx.ErrNoRows) {
 				// The upsert's WHERE refused (defence in depth; see the query).
-				return errReconnectChangesAccount()
+				return errReconnectChangesAccount(false)
 			}
 			return err
 		}
@@ -134,7 +162,24 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, kind, baseURL, 
 	return toConnection(row), nil
 }
 
-func errReconnectChangesAccount() *Error {
+// errReconnectChangesAccount refuses a reconnect that would change what a link stands on:
+// the account, or, when sameAccount, the workspace (PRD #4765 SA2).
+func errReconnectChangesAccount(sameAccount bool) *Error {
+	if sameAccount {
+		return conflict("this connection is linked to a repo and the request names a different workspace than the one it is bound to; " +
+			"name the workspace the connection already stands for, or connect to a different base URL")
+	}
 	return conflict("this connection is linked to a repo and the new token belongs to a different account; " +
 		"use a token of the account the connection already stands for, or connect to a different base URL")
+}
+
+// ConnectOption sets an optional part of a connect request.
+type ConnectOption func(*connectConfig)
+
+type connectConfig struct{ workspace string }
+
+// WithWorkspace names the workspace the connection is bound to, for a kind whose account
+// belongs to several (PRD #4765 A4). It is refused for a kind with no workspaces.
+func WithWorkspace(gid string) ConnectOption {
+	return func(c *connectConfig) { c.workspace = gid }
 }

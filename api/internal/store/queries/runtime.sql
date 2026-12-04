@@ -698,6 +698,32 @@ RETURNING *;
 -- name: GetRunByIDForUser :one
 SELECT * FROM runs WHERE id = @id AND user_id = @user_id;
 
+-- name: GetRunWorkerRef :one
+-- PRD #4846: the owner-scoped, UNLOCKED read of a run's worker_id (NULL when the run holds no
+-- worker). It exists only to ORDER the locks of the Slack card's Cancel transaction: worker row
+-- first, then the run row (the canonical worker -> run order documented at GetWorkerForUpdate).
+-- It is never the decision read: the caller locks the run through LockOwnedRunForCard afterwards
+-- and compares the locked row's worker_id with this one. No row (an absent run, another owner's,
+-- or the owner's own cross_check checker child) is pgx.ErrNoRows. The kind filter is the same one
+-- LockOwnedRunForCard applies: without it a press naming the owner's own checker run would lock
+-- that run's worker FOR UPDATE before the run lock refused it.
+SELECT worker_id FROM runs WHERE id = @id AND user_id = @user_id AND kind <> 'cross_check';
+
+-- name: LockOwnedRunForCard :one
+-- PRD #4846: the Slack card transaction's one decision read. It row-locks the run FOR UPDATE only
+-- when the run is the caller's own and is not a cross_check checker child. The filter (id, user_id,
+-- kind) is evaluated on the snapshot version of the row BEFORE the row-lock step, so a row that
+-- fails it is never locked and no lead run is touched. This differs from GetRunByIDForUpdate,
+-- whose locked_parents CTE locks a cross_check's lead run before any owner check can refuse it,
+-- so a press naming somebody else's checker run would lock that stranger's lead.
+-- A row that passes is locked at its newest version and the filter is rechecked on it. The recheck
+-- cannot change the outcome: no non-test writer updates runs.user_id or runs.kind, so a row that
+-- passed on the snapshot still passes on the newest version. No row (an absent run, another
+-- owner's run, a cross_check run) is pgx.ErrNoRows.
+SELECT * FROM runs
+WHERE id = @id AND user_id = @user_id AND kind <> 'cross_check'
+FOR UPDATE;
+
 -- name: RunPriorityClass :one
 -- Pure scalar eval of fn_run_priority_class (PRD #320 D8) for a single run whose
 -- row is already in hand: the display class from the SAME SQL function ClaimRun's
@@ -1669,7 +1695,7 @@ WITH checker_template_pins AS MATERIALIZED (
       -- requires its engine's provider protocol capability: an older worker would ignore the
       -- unknown claim key and start the run with no model credential. Same @worker_protocol_caps.
       AND (r.model_provider_key_mode IS NULL
-           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(@worker_protocol_caps::text[]) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(@worker_protocol_caps::text[])))
+           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(@worker_protocol_caps::text[]) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(@worker_protocol_caps::text[])) AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(@worker_protocol_caps::text[])))
            OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(@worker_protocol_caps::text[]) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(@worker_protocol_caps::text[])) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(@worker_protocol_caps::text[]))))
       AND (NOT (r.plan_cross_check_required OR (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(@worker_protocol_caps::text[]))
@@ -1995,7 +2021,7 @@ WITH checker_template_pins AS MATERIALIZED (
                 -- PRD #4320 module 5: MIRROR the provider claim clause for the peer, or fleet-spread could DEFER a
                 -- provider-bound run to a peer that lacks its engine's provider capability and could never claim it.
                 AND (r.model_provider_key_mode IS NULL
-           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(p.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(p.protocol_capabilities)))
+           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(p.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(p.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(p.protocol_capabilities)))
            OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(p.protocol_capabilities) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(p.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(p.protocol_capabilities))))
       AND (NOT (r.plan_cross_check_required OR (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(p.protocol_capabilities))
@@ -6968,6 +6994,9 @@ WHERE runs.id = @id
 -- stamped 'plan_rejected' in the same statement as the status/failure_reason write
 -- (PRD #33 Decision 3), so this failed run is recognised as a deliberate stop
 -- regardless of the failure_reason text.
+-- #4868: the same statement inserts a server_side_reject_fanouts marker for every run it
+-- failed, so a reject whose COMMIT reply was lost still has its terminal fan-out replayed.
+-- The :execrows count is the marker insert's row count (one per rejected run).
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
     WHERE runs.id = @id AND runs.user_id = @user_id
@@ -6995,7 +7024,7 @@ WITH candidates AS MATERIALIZED (
     SELECT DISTINCT mapping.run_id
     FROM parent_mapping mapping CROSS JOIN parent_lock_set locks
     WHERE (mapping.parent_id IS NULL OR mapping.parent_id = ANY(locks.ids))
-)
+), rejected AS (
 UPDATE runs SET plan_cross_check_gate_reason = NULL,
     status = 'failed', status_since = now(), stop_kind = 'plan_rejected',
     -- PRD #69 M7a: trusted failure class, overlapping stop_kind deliberately (see 00126).
@@ -7016,7 +7045,61 @@ WHERE runs.id = @id AND runs.user_id = @user_id
   -- the run (0 rows; the caller re-reads and answers gate_revision_mismatch).
   AND (sqlc.narg('expected_gate_revision')::bigint IS NULL
        OR (runs.status = 'awaiting_approval' AND runs.gate_revision = sqlc.narg('expected_gate_revision')::bigint))
-  AND runs.id IN (SELECT run_id FROM eligible_candidates);
+  AND runs.id IN (SELECT run_id FROM eligible_candidates)
+  RETURNING runs.id
+)
+INSERT INTO server_side_reject_fanouts (run_id) SELECT id FROM rejected;
+
+-- name: StartRejectFanOutAttempt :one
+-- #4868: begin one fan-out replay attempt for a committed server-side reject. Bumps the
+-- attempt counter and pushes next_attempt_at out (exponential, capped) in the same statement,
+-- so a crashed attempt is retried later and concurrent sweeps skip it. force bypasses the due
+-- check (inline path, Slack path). No row = already finished or not due.
+UPDATE server_side_reject_fanouts
+SET attempts = attempts + 1,
+    next_attempt_at = clock_timestamp() + LEAST(interval '30 seconds' * power(2, LEAST(attempts, 5)), interval '10 minutes')
+WHERE run_id = @run_id AND (@force::bool OR next_attempt_at <= now())
+RETURNING broadcast_claimed_at, attempts;
+
+-- name: LockRunForRejectClaim :one
+-- #4868: first statement of the broadcast-claim transaction. A key-share lock on the run row
+-- waits only behind a FOR UPDATE row lock (or a delete of the run), for example
+-- RejectRunServerSide's `FOR UPDATE OF lead` (its locked_parents CTE) or the Slack claim's
+-- GetRunByIDForUpdate. A plain UPDATE's FOR NO KEY
+-- UPDATE does not block it. The replay never races an uncommitted reject anyway, because
+-- StartRejectFanOutAttempt cannot see an uncommitted marker.
+SELECT id FROM runs WHERE id = @run_id FOR KEY SHARE;
+
+-- name: ClaimRejectFanOutBroadcast :one
+-- #4868: claim the one-time broadcast of a server-side reject and settle the pending scope
+-- audit row in the same statement, so both land or neither does. Returns 1 for the winner
+-- and 0 when the marker is absent or already claimed.
+WITH claimed AS (
+    UPDATE server_side_reject_fanouts f
+    SET broadcast_claimed_at = clock_timestamp()
+    WHERE f.run_id = @run_id AND f.broadcast_claimed_at IS NULL
+    RETURNING f.run_id AS claimed_run_id
+), settled AS (
+    UPDATE run_user_inputs SET disposition = 'declined'
+    WHERE run_id IN (SELECT claimed_run_id FROM claimed)
+      AND kind = 'scope' AND disposition IS NULL
+)
+SELECT count(*) FROM claimed;
+
+-- name: FinishRejectFanOut :execrows
+-- #4868: delete the marker once its broadcast was claimed (the judge decision is checked by the caller).
+DELETE FROM server_side_reject_fanouts WHERE run_id = @run_id AND broadcast_claimed_at IS NOT NULL;
+
+-- name: ListDueServerSideRejectFanOuts :many
+-- #4868: markers whose next attempt is due, oldest first.
+SELECT run_id, created_at, attempts FROM server_side_reject_fanouts
+WHERE next_attempt_at <= now()
+ORDER BY next_attempt_at, created_at
+LIMIT @lim;
+
+-- name: ServerSideRejectFanOutPending :one
+-- #4868: whether a fan-out marker exists for the run (replay assist and tests).
+SELECT EXISTS (SELECT 1 FROM server_side_reject_fanouts WHERE run_id = @run_id);
 
 -- name: UpdateRunLastSeq :execrows
 -- Advance the message high-water mark (never regresses) AND bump last_activity_at
@@ -9293,6 +9376,8 @@ ORDER BY runs.id
 FOR UPDATE OF runs;
 
 -- name: ReadoptRunsFromSnapshot :many
+-- Issue #4951: a running restore of a human-gated cross-check lead needs SetRunRunning's current
+-- payload + bound applied approval (see the WHERE); a declined row stays queued and unwritten.
 -- PRD #1390 M2b (D5, D2): restore a `queued` run-lane run the worker still lists as a LIVE entry
 -- (terminal_pending = false) at the SAME generation to its listed phase. This is a DIRECT status
 -- write (not SetRunRunning), correct because the held-state content columns (open_question_id,
@@ -9412,6 +9497,20 @@ WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AN
   AND r.claim_generation = a.claim_generation
   AND r.claim_released_at IS NULL
   AND r.id IN (SELECT run_id FROM eligible_candidates)
+  -- Issue #4951: the cross-check clause SetRunRunning applies to every entry to running (#4158).
+  -- A human-gated lead with a stored plan is promoted to running only with the current presented
+  -- payload and an applied approval bound to the current gate revision; otherwise the row is
+  -- declined (not written, stays queued). Non-running restores are never fenced here.
+  AND ((CASE WHEN a.phase = 'awaiting_followup' AND r.followup_finalize_generation = r.claim_generation
+             THEN 'running' ELSE a.phase END) <> 'running'
+       OR NOT (r.plan_cross_check_required OR r.plan_cross_check_gated) OR r.auto_approve OR r.plan_md IS NULL
+       OR (r.gate_presented_payload->>'plan_md' = r.plan_md
+           AND r.gate_presented_payload->'milestones' = COALESCE(r.milestones_candidate, 'null'::jsonb)
+           AND r.gate_presented_payload->'required_tools' = to_jsonb(ARRAY(SELECT DISTINCT tool FROM unnest(r.required_tools) AS tool ORDER BY tool))
+           AND r.gate_presented_payload->'size_class' = COALESCE(to_jsonb(NULLIF(r.size_class, '')), 'null'::jsonb)
+           AND EXISTS (SELECT 1 FROM run_user_inputs i WHERE i.run_id = r.id AND i.kind = 'approve_plan'
+               AND i.applied_at IS NOT NULL AND i.disposition IS DISTINCT FROM 'superseded'
+               AND i.gate_binding = 'bound' AND i.gate_revision = r.gate_revision)))
   AND (r.kind <> 'cross_check' OR EXISTS (
       SELECT 1 FROM locked_checks cc
       JOIN locked_parents lead ON lead.id = cc.lead_run_id
@@ -11379,6 +11478,16 @@ RETURNING *;
 -- "pending" in `uzi run inputs` forever. The final RETURNING is a scalar over the CTE, COALESCEd
 -- and cast so sqlc types it as a plain int32 (the new total); on a refusal the INSERT returns 0
 -- rows and yields pgx.ErrNoRows, and the COALESCE default is never actually observed.
+--
+-- PRD #4846: the Slack card's Extend writes an EXPECTATION the press was drawn against, so a press
+-- replayed after the run moved on matches 0 rows instead of adding time twice. Each expected_*
+-- narg is the value the card's token carried; NULL means "no constraint" (the web and CLI callers
+-- pass none, so their behaviour is unchanged). expected_extension_seconds is the extension total
+-- the card saw, so the same card press applies once; require_running (true) refuses any row that
+-- is not 'running'; expected_started_at, expected_wall_seconds, expected_paused_seconds and
+-- expected_finalize_seconds pin the inputs of the deadline the card quoted.
+-- expected_wall_seconds compares COALESCE(budget_wall_seconds, -1): the column has CHECK > 0, so
+-- -1 means "the run has no frozen wall" and an expectation of -1 matches only such a row.
 WITH extended AS (
     UPDATE runs SET budget_extension_seconds = budget_extension_seconds + sqlc.arg('secs')::int,
                     -- PRD #1497 M1 (D18): an extension on a running row with a pending SYSTEM 'wall'
@@ -11398,6 +11507,12 @@ WITH extended AS (
       AND GREATEST(COALESCE(budget_wall_seconds, 0), sqlc.arg('base_wall_upper_seconds')::int)::bigint
           + budget_extension_seconds + sqlc.arg('secs')::int
           + GREATEST(budget_finalize_seconds, sqlc.arg('finalize_allowance_seconds')::int) <= sqlc.arg('max_wall_seconds')::bigint
+      AND (sqlc.narg('expected_extension_seconds')::int IS NULL OR budget_extension_seconds = sqlc.narg('expected_extension_seconds')::int)
+      AND (sqlc.narg('require_running')::boolean IS NOT TRUE OR status = 'running')
+      AND (sqlc.narg('expected_started_at')::timestamptz IS NULL OR started_at = sqlc.narg('expected_started_at')::timestamptz)
+      AND (sqlc.narg('expected_wall_seconds')::int IS NULL OR COALESCE(budget_wall_seconds, -1) = sqlc.narg('expected_wall_seconds')::int)
+      AND (sqlc.narg('expected_paused_seconds')::int IS NULL OR budget_paused_seconds = sqlc.narg('expected_paused_seconds')::int)
+      AND (sqlc.narg('expected_finalize_seconds')::int IS NULL OR budget_finalize_seconds = sqlc.narg('expected_finalize_seconds')::int)
     RETURNING id, budget_extension_seconds
 ),
 -- PRD #1497 M1 (D18): settle the voided wall request's input too, so ConsumeRunInputs never hands
@@ -11434,6 +11549,9 @@ RETURNING COALESCE((SELECT budget_extension_seconds FROM extended), 0)::int AS b
 -- the per-request cap or the technical wall bound, or a cross_check whose lead plan check is no longer pending and eligible. Returns the
 -- POST-update budget row (started_at, budget_wall/extension/finalize/paused seconds) so the caller
 -- computes the resumed deadline from the banked values; a refusal returns NO row (pgx.ErrNoRows), never a zero scalar.
+-- PRD #4846: the optional expected_extension_seconds / expected_status_since nargs constrain ONLY
+-- the `extended` UPDATE (the candidates and lock CTEs are unchanged), so a Slack card press
+-- replayed after the run moved matches 0 rows; NULL (web/CLI) is no constraint.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
     WHERE runs.id = sqlc.arg('id') AND runs.user_id = sqlc.arg('user_id')
@@ -11504,6 +11622,12 @@ WITH candidates AS MATERIALIZED (
       AND GREATEST(COALESCE(runs.budget_wall_seconds, 0), sqlc.arg('base_wall_upper_seconds')::int)::bigint
           + runs.budget_extension_seconds + sqlc.arg('secs')::int
           + GREATEST(runs.budget_finalize_seconds, sqlc.arg('finalize_allowance_seconds')::int) <= sqlc.arg('max_wall_seconds')::bigint
+      -- PRD #4846: the Slack card's expectation of the park it was drawn against (NULL = no
+      -- constraint, the web/CLI shape). expected_status_since is the park's own timestamp: a run that
+      -- was resumed and parked again carries a later one, so a press replayed against the earlier
+      -- park matches 0 rows.
+      AND (sqlc.narg('expected_extension_seconds')::int IS NULL OR runs.budget_extension_seconds = sqlc.narg('expected_extension_seconds')::int)
+      AND (sqlc.narg('expected_status_since')::timestamptz IS NULL OR runs.status_since = sqlc.narg('expected_status_since')::timestamptz)
       AND runs.id IN (SELECT run_id FROM eligible_candidates)
       AND (runs.kind <> 'cross_check' OR EXISTS (
           SELECT 1 FROM locked_checks cc
@@ -12535,7 +12659,7 @@ WHERE run.id = @run_id
   AND fn_codex_claim_provenance_admits(run, w.id)
   -- PRD #4320 module 5: the provider claim clause, mirrored (see ClaimRun).
   AND (run.model_provider_key_mode IS NULL
-           OR (run.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (run.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)))
+           OR (run.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (run.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (run.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities)))
            OR (run.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities) AND (run.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (run.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
       AND (NOT (run.plan_cross_check_required OR (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(w.protocol_capabilities))
@@ -12903,7 +13027,7 @@ WHERE w.user_id = @user_id
   -- lane worker never claims an unbound run, so it is never a satisfier here.
   AND NOT w.isolated_lane
   AND (
-    (@engine::text = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (@kind::text <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (@kind::text <> 'job' OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities)))
+    (@engine::text = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (@kind::text <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (@kind::text <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities)) AND (@kind::text <> 'job' OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities)))
     OR (@engine::text = 'codex'
         AND 'codex_provider_v1' = ANY(w.protocol_capabilities)
         AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
@@ -13420,7 +13544,7 @@ WHERE r.status = 'queued'
                       OR 'codex_completion_interlock_v1' = ANY(w.protocol_capabilities))
   -- PRD #4320 module 5: the provider claim clause, mirrored (see ClaimRun).
   AND (r.model_provider_key_mode IS NULL
-           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)))
+           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities)))
            OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
                  AND (
                      NOT (
@@ -13544,7 +13668,7 @@ WHERE r.status = 'queued'
                       OR 'codex_completion_interlock_v1' = ANY(w.protocol_capabilities))
   -- PRD #4320 module 5: the provider claim clause, mirrored (see ClaimRun).
   AND (r.model_provider_key_mode IS NULL
-           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)))
+           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities)))
            OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
                  AND (
                      NOT (

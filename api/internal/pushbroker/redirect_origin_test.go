@@ -291,6 +291,7 @@ func brokerOps() []brokerOp {
 			if err != nil {
 				return err
 			}
+			defer p.Close()
 			_, err = pushbroker.SendHeldCreate(context.Background(), p)
 			return err
 		}
