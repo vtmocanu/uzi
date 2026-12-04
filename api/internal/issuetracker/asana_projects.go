@@ -34,9 +34,10 @@ func (a *asana) ListProjects(ctx context.Context) ([]Project, error) {
 		if !ValidIDFor(KindAsana, p.GID) {
 			return nil, a.fail("asana: project with a malformed id in the response")
 		}
-		// Asked for the workspace's projects only; one the response places elsewhere is
-		// left out rather than offered (SA2).
-		if p.Archived || (p.Workspace != nil && p.Workspace.GID != a.workspace) {
+		// Asked for the workspace's projects only; one the response places elsewhere, or
+		// does not place at all (workspace absent or null), is left out rather than offered
+		// (SA2, review of #4993): only a positive workspace match is evidence.
+		if p.Archived || p.Workspace == nil || p.Workspace.GID != a.workspace {
 			continue
 		}
 		out = append(out, Project{ID: p.GID, ShortName: asanaShortName(p.Name), Name: p.Name})
@@ -65,7 +66,10 @@ func (a *asana) workspaceTags(ctx context.Context) ([]asRef, error) {
 		if !ValidIDFor(KindAsana, t.GID) {
 			return nil, a.fail("asana: tag with a malformed id in the response")
 		}
-		if t.Workspace != nil && t.Workspace.GID != a.workspace {
+		// A tag the link binds becomes the repo's permanent eligibility tag, and the link
+		// does not check it again, so only a positive workspace match admits it: a tag whose
+		// workspace is absent or null is left out (review of #4993).
+		if t.Workspace == nil || t.Workspace.GID != a.workspace {
 			continue
 		}
 		out = append(out, t.asRef)

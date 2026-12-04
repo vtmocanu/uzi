@@ -31,20 +31,25 @@ CREATE TABLE issue_tracker_task_refs (
 );
 
 -- +goose Down
+-- Refuses while any Asana data exists (review of #4993). Dropping the task numbers and
+-- unlinking the repos would keep their cached issues and run history, and a repo would then
+-- fall back to its forge driver, where the same issue number can name a different issue. A
+-- data-preserving rollback is a separate change; until then this Down only runs on an
+-- install that never connected Asana.
+-- +goose StatementBegin
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM issue_tracker_connections WHERE kind = 'asana')
+       OR EXISTS (SELECT 1 FROM issue_tracker_task_refs)
+       OR EXISTS (SELECT 1 FROM repos r
+                  JOIN issue_tracker_connections c ON c.id = r.issue_tracker_connection_id
+                  WHERE c.kind = 'asana') THEN
+        RAISE EXCEPTION 'issue_tracker_asana Down refused: Asana issue tracker data exists (connections, repo links or task numbers); a rollback would let a linked repo resolve its issue numbers through the forge, where they can name different issues';
+    END IF;
+END
+$$;
+-- +goose StatementEnd
 DROP TABLE issue_tracker_task_refs;
--- A repo linked to an Asana connection names it through repos.issue_tracker_connection_id
--- (NO ACTION), and a link cannot be removed through the product, so the rollback unlinks
--- those repos itself: all six link columns together, as repos_issue_tracker_link_shape
--- requires. Their cached Asana issues stay, with their keys, as plain rows.
-UPDATE repos
-SET issue_tracker_connection_id = NULL,
-    issue_tracker_project_id    = NULL,
-    issue_tracker_project_short = NULL,
-    eligibility_tag_id          = NULL,
-    eligibility_tag_name        = NULL,
-    issue_tracker_linked_at     = NULL
-WHERE issue_tracker_connection_id IN (SELECT id FROM issue_tracker_connections WHERE kind = 'asana');
-DELETE FROM issue_tracker_connections WHERE kind = 'asana';
 ALTER TABLE issue_tracker_connections DROP CONSTRAINT issue_tracker_connections_asana_workspace;
 ALTER TABLE issue_tracker_connections DROP COLUMN workspace_id;
 ALTER TABLE issue_tracker_connections DROP CONSTRAINT issue_tracker_connections_kind_check;

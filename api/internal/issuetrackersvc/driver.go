@@ -7,6 +7,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/vtmocanu/uzi/api/internal/issuetracker"
+	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
 // DriverFor builds a driver for a stored connection. It re-checks the strict
@@ -25,6 +26,17 @@ func (s *Service) DriverFor(ctx context.Context, userID, connID uuid.UUID, bindi
 	row, err := s.getRow(ctx, userID, connID)
 	if err != nil {
 		return nil, err
+	}
+	return s.driverForRow(userID, connID, row, binding, states)
+}
+
+// driverForRow builds the driver from a connection row the caller has already read, so the
+// caller knows exactly which base URL, token and workspace the driver uses. LinkRepo relies on
+// it: it validates the project and tag with this driver and then compares the same row's
+// workspace with the one it locks (review of #4993).
+func (s *Service) driverForRow(userID, connID uuid.UUID, row store.IssueTrackerConnection, binding issuetracker.Binding, states issuetracker.StateMapping) (issuetracker.Driver, error) {
+	if issuetracker.ValidBinding(binding) != nil {
+		return nil, &Error{Kind: KindBadRequest, Message: "invalid project binding"}
 	}
 	kind, ok := issuetracker.ParseKind(row.Kind)
 	if !ok {

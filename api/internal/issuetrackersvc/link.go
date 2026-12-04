@@ -98,8 +98,7 @@ func (s *Service) LinkRepo(ctx context.Context, userID, repoID, connID uuid.UUID
 		if crow.AccountID != account.ID {
 			return errAccountChanged()
 		}
-		// The project and tag were validated in the workspace the connection had when this
-		// call read it. A reconnect to another workspace of the same account (allowed while
+		// The project and tag were validated by a driver built from row, in row's workspace. A reconnect to another workspace of the same account (allowed while
 		// nothing is linked) can land before the lock, and a link to the old workspace's
 		// project could then never be changed or removed.
 		if crow.WorkspaceID != row.WorkspaceID {
@@ -163,7 +162,10 @@ func (s *Service) checkLinkTarget(ctx context.Context, userID, connID uuid.UUID,
 		noProject issuetracker.Project
 		noTag     issuetracker.Tag
 	)
-	d, err := s.DriverFor(ctx, userID, connID, issuetracker.Binding{}, issuetracker.StateMapping{})
+	// Built from row, the connection as LinkRepo read it, not read again: LinkRepo compares
+	// this row's workspace with the locked one, so the comparison must be against the
+	// workspace the project and tag are validated in (review of #4993).
+	d, err := s.driverForRow(userID, connID, row, issuetracker.Binding{}, issuetracker.StateMapping{})
 	if err != nil {
 		return noAccount, noProject, noTag, err
 	}
@@ -172,7 +174,7 @@ func (s *Service) checkLinkTarget(ctx context.Context, userID, connID uuid.UUID,
 		return noAccount, noProject, noTag, &Error{Kind: KindBadGateway, Message: "token verification failed: " + err.Error()}
 	}
 	// The token is opened again only to refuse an account id or login that holds it
-	// (validateAccount); DriverFor opened its own copy to build the driver.
+	// (validateAccount); driverForRow opened its own copy to build the driver.
 	kind, ok := issuetracker.ParseKind(row.Kind)
 	if !ok {
 		s.log.Error("stored issue tracker connection has an unknown kind", "connection", connID.String(), "kind", row.Kind)

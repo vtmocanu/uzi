@@ -277,6 +277,38 @@ func TestAsanaCheckStateFieldRefusesASectionNamedCompleted(t *testing.T) {
 	}
 }
 
+// A tag or project whose listing entry carries no workspace evidence (the member absent or
+// null) is not offered, so it can never become a link's project or permanent eligibility tag;
+// an entry that names the connection's workspace is (review of #4993).
+func TestAsanaListingsRequireAPositiveWorkspaceMatch(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct{ name, entry string }{
+		{"workspace absent", `{"gid":"1300000000000001","name":"x"}`},
+		{"workspace null", `{"gid":"1300000000000001","name":"x","workspace":null}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newAsanaFix(t)
+			ok := fmt.Sprintf(`{"gid":"1300000000000002","name":"kept","workspace":{"gid":%q}}`, f.srv.WorkspaceGID)
+			f.srv.Override("/tags", `{"data":[`+c.entry+`,`+ok+`],"next_page":null}`)
+			tags, err := f.drv.ListTags(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(tags) != 1 || tags[0].ID != "1300000000000002" {
+				t.Errorf("tags = %+v, want only the one placed in the workspace", tags)
+			}
+			f.srv.Override("/projects", `{"data":[`+strings.Replace(c.entry, `"name":"x"`, `"name":"x","archived":false`, 1)+`,`+strings.Replace(ok, `"name":"kept"`, `"name":"kept","archived":false`, 1)+`],"next_page":null}`)
+			projects, err := f.drv.ListProjects(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(projects) != 1 || projects[0].ID != "1300000000000002" {
+				t.Errorf("projects = %+v, want only the one placed in the workspace", projects)
+			}
+		})
+	}
+}
+
 func TestAsanaIntakeNumbersTasksAndFiltersTheBoundProject(t *testing.T) {
 	f := newAsanaFix(t)
 	srv := f.srv
