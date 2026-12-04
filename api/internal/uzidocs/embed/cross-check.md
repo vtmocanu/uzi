@@ -613,14 +613,16 @@ the run's current attempt has arrived. Before then, or when it never arrives:
 
 ### Provider error class
 
-A Claude checker that fails because the provider reported an error records the
-fixed diagnostic "Cross-check incomplete: provider reported an error." with
-the `provider_error` code. When the Claude SDK classified the error as one of
+When a Claude checker fails on a provider error the SDK classified as one of
 its typed values (`authentication_failed`, `oauth_org_not_allowed`,
 `account_on_hold`, `verification_required`, `billing_error`, `rate_limit`,
 `overloaded`, `invalid_request`, `model_not_found`, `server_error`, `unknown`,
-`max_output_tokens`, `cloud_credential_error`), the diagnostic and the
-worker's warning also carry that value as `provider_class`. The checker run
+`max_output_tokens`, `cloud_credential_error`), it records the fixed
+diagnostic "Cross-check incomplete: provider reported an error." with the
+`provider_error` code, and the diagnostic and the worker's warning also carry
+that value as `provider_class`. An assistant error outside this set stays an
+unclassified `unknown_execution_error`, and a pinned model rejected with
+`model_not_found` before any output makes the checker unavailable instead. The checker run
 page and `uzi run logs` show it after the text, for example
 `(provider class: rate_limit)`, and `uzi run logs --json` keeps it in the
 payload. Only these pinned values are ever recorded or shown, never provider
