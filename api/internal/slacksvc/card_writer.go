@@ -1637,8 +1637,8 @@ func (n *Notifier) cardThreadWork(ctx context.Context, rc store.GetSlackRunConte
 }
 
 // questionDigestStale is cardThreadWork's same-id arm (issue #4869), for an anchor that already
-// names the latest question id: true when its recorded digest is NULL or empty (the Go twin of the
-// needs_thread SQL arm: a legacy row), or a hex digest that differs from the latest payload's. The
+// names the latest question id: true when it has a card ts and its recorded digest is NULL or empty
+// (the Go twin of the needs_thread SQL arm: a legacy row), or a hex digest that differs from the latest payload's. The
 // hex-mismatch arm is Go-only because SQL cannot compute the digest. The no-payload sentinel sets
 // neither: a payload-less card has no payload to be stale against. A failed read or parse is not
 // work.
@@ -1647,7 +1647,8 @@ func (n *Notifier) questionDigestStale(ctx context.Context, runID uuid.UUID, anc
 		return false
 	}
 	if !anchor.QuestionDigest.Valid || anchor.QuestionDigest.String == "" {
-		return true
+		// The SQL arm: a posted card (question_ts set) with no recorded digest.
+		return anchor.QuestionTs.Valid && anchor.QuestionTs.String != ""
 	}
 	if anchor.QuestionDigest.String == runquestion.NoPayloadDigest {
 		return false

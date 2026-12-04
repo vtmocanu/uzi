@@ -1,8 +1,10 @@
 package slacksvc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -478,6 +480,38 @@ func TestQuestionCardClearNoRowsPostsNothing(t *testing.T) {
 	}
 }
 
+// A compare-and-swap that fails with a DB error (not ErrNoRows) posts and edits nothing, and the
+// error is logged.
+func TestQuestionCardClearDBErrorPostsNothingAndLogs(t *testing.T) {
+	e := newCardEnv(t, qShapes()["single"])
+	e.fs.msg.QuestionDigest = pgNullText()
+	var buf bytes.Buffer
+	failing := &clearErrStore{fakeNotifStore: e.fs}
+	e.n = NewNotifier(failing, e.fp, fixedBase, slog.New(slog.NewTextHandler(&buf, nil)))
+	e.pass()
+	if failing.clears != 1 || len(e.fp.blocks) != 0 || len(e.cardEdits()) != 0 {
+		t.Fatalf("no post and no edit after a DB error: %+v %+v", e.fp.blocks, e.fp.updateBlocks)
+	}
+	if !strings.Contains(buf.String(), "clear question card") {
+		t.Fatalf("the error must be logged: %q", buf.String())
+	}
+}
+
+// A card recorded with the old payload's digest, a changed same-id payload and no receipt: the
+// card-update path must not re-render the new payload in place, and must not touch the anchor.
+func TestQuestionCardUpdateNeverRerendersChangedPayloadInPlace(t *testing.T) {
+	p1 := qShapes()["single"]
+	e := newCardEnv(t, p1)
+	e.setPayload(t, reorderedSingle())
+	e.publish(e.rc.ID)
+	if edits := e.cardEdits(); len(edits) != 0 {
+		t.Fatalf("a changed payload must not be rendered in place: %+v", edits)
+	}
+	if len(e.fs.questionSet) != 0 || len(e.fs.questionCleared) != 0 || e.fs.msg.QuestionDigest.String != runquestion.Digest(p1) {
+		t.Fatalf("anchor digest must be unchanged: set=%+v cleared=%+v msg=%+v", e.fs.questionSet, e.fs.questionCleared, e.fs.msg)
+	}
+}
+
 // A retire edit that fails does not stop the new card.
 func TestQuestionCardRetireEditFailureStillPostsNewCard(t *testing.T) {
 	e := newCardEnv(t, qShapes()["single"])
@@ -487,6 +521,17 @@ func TestQuestionCardRetireEditFailureStillPostsNewCard(t *testing.T) {
 	if len(e.cardEdits()) != 1 || len(e.fp.blocks) != 1 || len(e.fs.questionSet) != 1 {
 		t.Fatalf("the new card posts anyway: edits=%+v posts=%+v set=%+v", e.fp.updateBlocks, e.fp.blocks, e.fs.questionSet)
 	}
+}
+
+// clearErrStore fails every compare-and-swap that retires a question card with a DB error.
+type clearErrStore struct {
+	*fakeNotifStore
+	clears int
+}
+
+func (c *clearErrStore) ClearSlackRunQuestionIf(context.Context, store.ClearSlackRunQuestionIfParams) (store.SlackRunMessage, error) {
+	c.clears++
+	return store.SlackRunMessage{}, pgx.ErrTxClosed
 }
 
 // clearLostStore loses every compare-and-swap that retires a question card.

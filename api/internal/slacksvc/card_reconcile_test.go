@@ -267,6 +267,8 @@ func TestCardMissingDecisionSelection(t *testing.T) {
 		{"question not posted", "awaiting_input", 1, 0, store.SlackRunMessage{}, "q-1", true},
 		{"question posted", "awaiting_input", 1, 0, store.SlackRunMessage{QuestionID: txt("q-1"), QuestionTs: txt("1.2"), QuestionDigest: txt(q1Digest)}, "q-1", false},
 		{"question posted, legacy NULL digest", "awaiting_input", 1, 0, store.SlackRunMessage{QuestionID: txt("q-1"), QuestionTs: txt("1.2")}, "q-1", true},
+		{"question id set, no ts, no digest", "awaiting_input", 1, 0, store.SlackRunMessage{QuestionID: txt("q-1")}, "q-1", false},
+		{"question id set, no ts, empty digest", "awaiting_input", 1, 0, store.SlackRunMessage{QuestionID: txt("q-1"), QuestionDigest: txt("")}, "q-1", false},
 		{"question posted, empty digest", "awaiting_input", 1, 0, store.SlackRunMessage{QuestionID: txt("q-1"), QuestionTs: txt("1.2"), QuestionDigest: txt("")}, "q-1", true},
 		{"question posted, digest differs from the payload", "awaiting_input", 1, 0, store.SlackRunMessage{QuestionID: txt("q-1"), QuestionTs: txt("1.2"), QuestionDigest: txt("0123456789abcdef")}, "q-1", true},
 		{"question posted, payload-less sentinel", "awaiting_input", 1, 0, store.SlackRunMessage{QuestionID: txt("q-1"), QuestionTs: txt("1.2"), QuestionDigest: txt(runquestion.NoPayloadDigest)}, "q-1", false},

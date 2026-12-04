@@ -587,7 +587,9 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 			if !errors.Is(err, pgx.ErrNoRows) {
 				n.logf("clear question card", err)
 			}
-			return stepOK // the anchor moved; a later pass re-reads it
+			// ErrNoRows: the anchor moved or was already cleared. Any other error is a DB error,
+			// logged above. Either way nothing is posted and a later pass retries.
+			return stepOK
 		}
 		if oldTS := strings.TrimSpace(anchor.QuestionTs.String); oldTS != "" {
 			blocks, fallback := questionRetiredBlocks()
@@ -595,7 +597,7 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 				Kind: editQuestionRetired, RunID: rc.ID, OwnerID: rc.UserID, ChannelID: anchor.ChannelID, RootTS: anchor.RootTs,
 				TS: oldTS, Fallback: fallback, Blocks: blocks,
 			})
-			if res.Outcome != editDelivered {
+			if res.Outcome != editDelivered && res.Err != nil {
 				n.logf("retire question card", fmt.Errorf("run %s: retire edit not delivered (outcome %d): %v", rc.ID, res.Outcome, res.Err))
 			}
 		}
