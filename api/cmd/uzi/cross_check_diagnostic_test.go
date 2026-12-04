@@ -356,6 +356,53 @@ func TestRunLogsCrossCheckDiagnosticIgnoresExceptionMetadata(t *testing.T) {
 	}
 }
 
+// Extra provider-shaped members beside a valid provider_class never reach the row (#4988).
+func TestRunLogsCrossCheckDiagnosticProviderClassIgnoresExtraMembers(t *testing.T) {
+	text := "Cross-check incomplete: provider reported an error."
+	private := "glpat-" + strings.Repeat("Y", 20) + " https://example.invalid/private excerpt\x1b[31m\n"
+	raw, err := json.Marshal(map[string]any{
+		"event": "cross_check_diagnostic", "stage": "plan", "harness": "claude",
+		"reason_class": "model_error", "code": "provider_error", "provider_class": "rate_limit", "text": text,
+		"error": private, "stack": private, "url": private, private: "rate_limit",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := logsOutput(t, string(raw))
+	if want := diagnosticHumanRow(statusMsg(1, string(raw)), text+" (provider class: rate_limit)"); out != want {
+		t.Fatalf("extra members changed the display: got %q, want %q", out, want)
+	}
+	if strings.Contains(out, "glpat-") || strings.Contains(out, "example.invalid") {
+		t.Fatalf("provider text leaked: %q", out)
+	}
+}
+
+// Every pinned class renders, so a misspelt or dropped allowlist entry fails here (#4988).
+// The list mirrors PROVIDER_CLASSES in agent/src/cross-check-diagnostic.ts.
+func TestRunLogsCrossCheckDiagnosticEveryPinnedProviderClass(t *testing.T) {
+	text := "Cross-check incomplete: provider reported an error."
+	pinned := []string{
+		"authentication_failed", "oauth_org_not_allowed", "account_on_hold", "verification_required",
+		"billing_error", "rate_limit", "overloaded", "invalid_request", "model_not_found",
+		"server_error", "unknown", "max_output_tokens", "cloud_credential_error",
+	}
+	if len(pinned) != len(diagnosticProviderClasses) {
+		t.Fatalf("allowlist has %d entries, want %d", len(diagnosticProviderClasses), len(pinned))
+	}
+	for _, cls := range pinned {
+		raw, err := json.Marshal(map[string]any{
+			"event": "cross_check_diagnostic", "stage": "plan", "harness": "claude",
+			"reason_class": "model_error", "code": "provider_error", "provider_class": cls, "text": text,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, want := logsOutput(t, string(raw)), diagnosticHumanRow(statusMsg(1, string(raw)), text+" (provider class: "+cls+")"); out != want {
+			t.Fatalf("%s: got %q, want %q", cls, out, want)
+		}
+	}
+}
+
 func TestRunLogsCrossCheckDiagnosticTextDisplay(t *testing.T) {
 	for _, tc := range []struct{ name, text, want string }{
 		{"sanitized", "before\x1b[2Jafter\u202e\u200b\x00\x7f\nnext\tend", "before[2Jafter next end"},

@@ -172,6 +172,16 @@ describe("persisted cross-check diagnostic status", () => {
       }
     }
 
+    // Every pinned class (PROVIDER_CLASSES in agent/src/cross-check-diagnostic.ts) renders,
+    // so a misspelt or dropped allowlist entry fails here.
+    it.each([
+      "authentication_failed", "oauth_org_not_allowed", "account_on_hold", "verification_required",
+      "billing_error", "rate_limit", "overloaded", "invalid_request", "model_not_found",
+      "server_error", "unknown", "max_output_tokens", "cloud_credential_error",
+    ])("shows every pinned class: %s", (cls) => {
+      expect(describeStatus(withClass(cls).payload)).toBe(`${text} (provider class: ${cls})`);
+    });
+
     it("shows the exact documented line for rate_limit", () => {
       expect(describeStatus(withClass("rate_limit").payload)).toBe(
         "Cross-check incomplete: provider reported an error. (provider class: rate_limit)");

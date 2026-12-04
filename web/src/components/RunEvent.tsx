@@ -449,7 +449,8 @@ function elapsedMs(startIso: string, now: number): number {
 
 const ACTIVITY_EVENTS: ReadonlySet<string> = new Set(["check_activity_start", "check_activity", "check_activity_summary"]);
 
-// The pinned provider classes a cross_check_diagnostic payload may carry.
+// The pinned provider classes a cross_check_diagnostic payload may carry: a copy of
+// PROVIDER_CLASSES in agent/src/cross-check-diagnostic.ts (drift drops the class, never the text).
 const CROSS_CHECK_PROVIDER_CLASSES: ReadonlySet<string> = new Set([
   "authentication_failed", "oauth_org_not_allowed", "account_on_hold", "verification_required",
   "billing_error", "rate_limit", "overloaded", "invalid_request", "model_not_found",

@@ -2161,7 +2161,8 @@ func renderMessage(p *uzicli.Printer, m apitypes.MessageDTO) error {
 	return nil
 }
 
-// diagnosticProviderClasses is the worker's pinned provider-class vocabulary.
+// diagnosticProviderClasses is the worker's pinned provider-class vocabulary, a copy of
+// PROVIDER_CLASSES in agent/src/cross-check-diagnostic.ts (drift drops the class, never the text).
 var diagnosticProviderClasses = map[string]struct{}{
 	"authentication_failed": {}, "oauth_org_not_allowed": {}, "account_on_hold": {},
 	"verification_required": {}, "billing_error": {}, "rate_limit": {}, "overloaded": {},
