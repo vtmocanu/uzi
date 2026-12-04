@@ -159,7 +159,25 @@ FROM evals e WHERE e.id = $1;
 WITH stopped AS (
     UPDATE evals SET status = @status, failure_reason = sqlc.narg(eval_reason), finished_at = clock_timestamp()
     WHERE evals.id = @eval_id AND evals.status = 'running'
-    RETURNING id
+    RETURNING id, holdout_version
+), revoked_holdouts AS (
+    UPDATE eval_holdout_attempts a SET state = 'revoked'
+    FROM stopped s
+    WHERE a.eval_id = s.id AND s.holdout_version IS NOT NULL AND @status = 'failed'
+      AND a.state IN ('pending', 'active')
+), stopped_holdouts AS (
+    INSERT INTO eval_trial_holdout_outcomes (eval_id, trial_id, attempt_id, verdict, reason, elapsed_ms)
+    SELECT t.eval_id, t.id, a.id, 'ungradable', 'setup_failed', 0
+    FROM eval_trials t JOIN stopped s ON s.id = t.eval_id
+    LEFT JOIN LATERAL (
+        SELECT id FROM eval_holdout_attempts
+        WHERE eval_id = t.eval_id AND trial_id = t.id
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+    ) a ON true
+    WHERE s.holdout_version IS NOT NULL AND @status = 'failed'
+      AND t.status = 'completed' AND t.usage_finalized_at IS NOT NULL
+    ON CONFLICT (eval_id, trial_id) DO NOTHING
 )
 UPDATE eval_trials SET failure_reason = @trial_reason
 WHERE eval_id IN (SELECT id FROM stopped) AND status = 'not_started' AND failure_reason IS NULL;

@@ -20,7 +20,7 @@ type HoldoutControllerWork struct {
 // Discovery confers no authority to create resources. Placement admission
 // rechecks policy and parent custody under the lifecycle locks.
 func (s *Service) ListHoldoutControllerWork(ctx context.Context, profile string, after uuid.UUID) ([]HoldoutControllerWork, error) {
-	if profile != HoldoutPlacementProfile {
+	if !validHoldoutControllerProfile(profile) {
 		return nil, ErrHoldoutUnavailable
 	}
 	tx, err := s.db.Begin(ctx)
@@ -35,20 +35,28 @@ func (s *Service) ListHoldoutControllerWork(ctx context.Context, profile string,
 	if err != nil {
 		return nil, err
 	}
+	// Expiry must win the attempt lock before discovery can advertise a stop.
+	// A launch may already have extended the deadline in its uncommitted row.
+	if err := revokeExpiredHoldoutAttempts(ctx, tx); err != nil {
+		return nil, err
+	}
 	rows, err := tx.Query(ctx, `SELECT a.id, (a.run_id IS NOT NULL AND (
 			a.state IN ('finished','revoked') OR a.delete_requested OR e.id IS NULL
-			OR a.deadline_at <= statement_timestamp() OR NOT $1::boolean)) AS stop
+			OR NOT $1::boolean)) AS stop
 		FROM eval_holdout_attempts a LEFT JOIN evals e ON e.id=a.eval_id
 		LEFT JOIN eval_holdouts h ON h.eval_id=a.eval_id AND h.version=a.version
 		LEFT JOIN eval_holdout_images i ON i.digest=h.image_digest
 		WHERE a.id > $2 AND a.teardown_confirmed_at IS NULL
+		  AND (a.trial_id IS NULL OR $4::boolean)
 		  AND (a.run_id IS NOT NULL OR a.state='pending')
 		  AND ((a.run_id IS NOT NULL AND (a.state IN ('finished','revoked') OR a.delete_requested
-		          OR e.id IS NULL OR a.deadline_at <= statement_timestamp() OR NOT $1::boolean))
-		       OR ($1::boolean AND e.status='draft' AND h.ciphertext IS NOT NULL AND i.digest IS NOT NULL
+		          OR e.id IS NULL OR NOT $1::boolean))
+		       OR ($1::boolean AND h.ciphertext IS NOT NULL AND i.digest IS NOT NULL
+		          AND ((a.trial_id IS NULL AND e.status='draft')
+		               OR (a.trial_id IS NOT NULL AND e.holdout_version=a.version AND e.status IN ('running','grading')))
 		          AND a.state IN ('pending','active') AND NOT a.delete_requested AND a.deadline_at > statement_timestamp()
 		          AND (a.run_id IS NOT NULL OR NOT fn_instance_intake_paused())))
-		ORDER BY a.id LIMIT $3`, enabled, after, maintenanceBatchSize)
+		ORDER BY a.id LIMIT $3`, enabled, after, maintenanceBatchSize, profile == HoldoutTrialProfile)
 	if err != nil {
 		return nil, err
 	}
@@ -72,15 +80,20 @@ func (s *Service) ListHoldoutControllerWork(ctx context.Context, profile string,
 func (s *Service) maintainHoldoutCustody(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	_, expiredErr := s.db.Exec(ctx, `WITH expired AS (
-		SELECT id FROM eval_holdout_attempts WHERE state IN ('pending','active')
-		  AND deadline_at <= clock_timestamp() ORDER BY deadline_at,id LIMIT $1 FOR UPDATE SKIP LOCKED
-	)
-	UPDATE eval_holdout_attempts a SET state='revoked' FROM expired e WHERE a.id=e.id`, maintenanceBatchSize)
+	expiredErr := revokeExpiredHoldoutAttempts(ctx, s.db)
 	_, pruneErr := s.db.Exec(ctx, `WITH retired AS (
 		SELECT attempt_id FROM eval_holdout_provisions WHERE stopped AND cleaned_at <= clock_timestamp()-interval '24 hours'
 		ORDER BY cleaned_at,attempt_id LIMIT $1 FOR UPDATE SKIP LOCKED
 	)
 	DELETE FROM eval_holdout_provisions p USING retired r WHERE p.attempt_id=r.attempt_id`, maintenanceBatchSize)
 	return errors.Join(expiredErr, pruneErr)
+}
+
+func revokeExpiredHoldoutAttempts(ctx context.Context, db store.DBTX) error {
+	_, err := db.Exec(ctx, `WITH expired AS (
+		SELECT id FROM eval_holdout_attempts WHERE state IN ('pending','active')
+		  AND deadline_at <= clock_timestamp() ORDER BY deadline_at,id LIMIT $1 FOR UPDATE SKIP LOCKED
+	)
+	UPDATE eval_holdout_attempts a SET state='revoked' FROM expired e WHERE a.id=e.id`, maintenanceBatchSize)
+	return err
 }

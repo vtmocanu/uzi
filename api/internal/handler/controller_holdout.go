@@ -14,7 +14,7 @@ const holdoutControllerCapabilityHeader = "X-Uzi-Holdout-Profile"
 
 func (h *Handler) holdoutControllerProfile(w http.ResponseWriter, r *http.Request) (string, bool) {
 	values := r.Header.Values(holdoutControllerCapabilityHeader)
-	if len(values) != 1 || values[0] != evalsvc.HoldoutPlacementProfile || h.evalSvc == nil {
+	if len(values) != 1 || (values[0] != evalsvc.HoldoutPlacementProfile && values[0] != evalsvc.HoldoutTrialProfile) || h.evalSvc == nil {
 		httpx.Error(w, http.StatusNotFound, "holdout controller profile unavailable")
 		return "", false
 	}
@@ -74,7 +74,7 @@ func (h *Handler) controllerHoldoutProvision(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if r.Method == http.MethodGet {
-		provision, err := h.evalSvc.LoadHoldoutProvision(r.Context(), attempt)
+		provision, err := h.evalSvc.LoadHoldoutProvision(evalsvc.WithHoldoutControllerProfile(r.Context(), profile), attempt)
 		writeHoldoutControl(w, provision, err)
 		return
 	}
@@ -91,7 +91,8 @@ func (h *Handler) controllerHoldoutProvision(w http.ResponseWriter, r *http.Requ
 }
 
 func (h *Handler) controllerHoldoutTransition(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.holdoutControllerProfile(w, r); !ok {
+	profile, ok := h.holdoutControllerProfile(w, r)
+	if !ok {
 		return
 	}
 	attempt, ok := httpx.PathUUID(w, r, "attemptID", "attempt")
@@ -113,7 +114,7 @@ func (h *Handler) controllerHoldoutTransition(w http.ResponseWriter, r *http.Req
 		httpx.Error(w, http.StatusBadRequest, "invalid holdout transition request")
 		return
 	}
-	ctx := r.Context()
+	ctx := evalsvc.WithHoldoutControllerProfile(r.Context(), profile)
 	var out evalsvc.HoldoutProvision
 	var err error
 	switch req.Action {
