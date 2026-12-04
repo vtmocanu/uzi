@@ -19,7 +19,27 @@ const DIAGNOSTICS = Object.freeze({
 type DiagnosticCode = keyof typeof DIAGNOSTICS;
 /** The codes whose check never reached a model: the checker is unavailable, not failed. Every other code is a model error. */
 const CHECKER_UNAVAILABLE: ReadonlySet<DiagnosticCode> = new Set<DiagnosticCode>(["provider_key_shape"]);
-const trusted = new WeakMap<object, DiagnosticCode>();
+// Pinned SDKAssistantMessageError literals: worker-pinned, never provider text.
+const PROVIDER_CLASSES = Object.freeze([
+  "authentication_failed", "oauth_org_not_allowed", "account_on_hold", "verification_required",
+  "billing_error", "rate_limit", "overloaded", "invalid_request", "model_not_found",
+  "server_error", "unknown", "max_output_tokens", "cloud_credential_error",
+] as const);
+type ProviderClass = typeof PROVIDER_CLASSES[number];
+const trusted = new WeakMap<object, { code: DiagnosticCode; providerClass?: ProviderClass }>();
+
+/** The pinned literal equal to `value`, else undefined. Returns the pinned copy, never the input. */
+export function providerClassOf(value: unknown): ProviderClass | undefined {
+  return typeof value === "string" ? PROVIDER_CLASSES.find((c) => c === value) : undefined;
+}
+
+/** A provider_error branded with the pinned class of `value` (when it is one). Reads no property of `value`. */
+export function crossCheckProviderError(value: unknown): Error {
+  const error = new Error("cross-check model error");
+  const providerClass = providerClassOf(value);
+  trusted.set(error, providerClass === undefined ? { code: "provider_error" } : { code: "provider_error", providerClass });
+  return error;
+}
 
 /** Only worker-created errors carry a diagnostic; copying properties or prototypes cannot brand one. */
 export function crossCheckExecutionError(code: DiagnosticCode): Error {
@@ -39,17 +59,19 @@ export function crossCheckExecutionError(code: DiagnosticCode): Error {
     provider_key_shape: "cross-check provider key shape refused",
   };
   const error = new Error(messages[code]);
-  trusted.set(error, code);
+  trusted.set(error, { code });
   return error;
 }
 
 /** Read no properties of an untrusted throw. Passing undefined forces the unknown pair. */
 export function crossCheckDiagnostic(error: unknown, stage: "plan" | "code", harness: "claude" | "codex") {
-  const code = ((typeof error === "object" && error !== null) || typeof error === "function")
-    ? trusted.get(error) ?? "unknown_execution_error" : "unknown_execution_error";
+  const brand = ((typeof error === "object" && error !== null) || typeof error === "function") ? trusted.get(error) : undefined;
+  const code = brand?.code ?? "unknown_execution_error";
   const reasonClass: "model_error" | "checker_unavailable" = CHECKER_UNAVAILABLE.has(code) ? "checker_unavailable" : "model_error";
+  const providerClass = code === "provider_error" && harness === "claude" ? brand?.providerClass : undefined;
   return Object.freeze({
     event: "cross_check_diagnostic" as const, stage, harness, reason_class: reasonClass,
-    code, text: DIAGNOSTICS[code],
+    code, ...(providerClass === undefined ? {} : { provider_class: providerClass }),
+    text: DIAGNOSTICS[code],
   });
 }
