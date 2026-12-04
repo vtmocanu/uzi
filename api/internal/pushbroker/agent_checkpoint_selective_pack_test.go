@@ -475,6 +475,7 @@ func TestAgentCheckpointSelectivePackBridge(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				t.Cleanup(prepared.Close)
 				outcome, err := pushbroker.SendHeldCreate(caseCtx, prepared)
 				if err != nil || outcome != pushbroker.HeldCreateCreated {
 					t.Fatalf("held outcome=%v err=%v", outcome, err)

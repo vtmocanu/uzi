@@ -19,10 +19,13 @@ RETURNING slack_member_id, slack_notify, slack_resolved_id, slack_link_confirmed
 -- the effective resolved id in one write, resetting confirmation so the new
 -- target must Confirm before content flows. Own-user only; the unique partial
 -- index on slack_resolved_id rejects a collision with another user's id.
+-- The cached Slack time zone (PRD #4850) belongs to the old id, so it is cleared in the same
+-- UPDATE: no reader can see a zone next to an id it was not fetched for.
 UPDATE users
 SET slack_member_id = @slack_member_id,
     slack_resolved_id = @slack_resolved_id,
-    slack_link_confirmed_at = NULL
+    slack_link_confirmed_at = NULL,
+    slack_tz = NULL, slack_tz_fetched_at = NULL, slack_tz_for_id = NULL
 WHERE id = @id
 RETURNING slack_member_id, slack_notify, slack_resolved_id, slack_link_confirmed_at;
 
@@ -30,10 +33,11 @@ RETURNING slack_member_id, slack_notify, slack_resolved_id, slack_link_confirmed
 -- Cache an email auto-match result as the effective resolved id, resetting
 -- confirmation so a link DM is (re)sent. Skips users who set a manual override
 -- (slack_member_id NOT NULL) — the override is authoritative. The unique index
--- rejects a collision.
+-- rejects a collision. Clears the cached Slack time zone like SetUserSlackOverride (PRD #4850).
 UPDATE users
 SET slack_resolved_id = @slack_resolved_id,
-    slack_link_confirmed_at = NULL
+    slack_link_confirmed_at = NULL,
+    slack_tz = NULL, slack_tz_fetched_at = NULL, slack_tz_for_id = NULL
 WHERE id = @id AND slack_member_id IS NULL
 RETURNING slack_member_id, slack_notify, slack_resolved_id, slack_link_confirmed_at;
 
@@ -44,9 +48,11 @@ UPDATE users SET slack_link_confirmed_at = now()
 WHERE slack_resolved_id = @slack_resolved_id AND slack_link_confirmed_at IS NULL;
 
 -- name: ClearUserSlackLink :execrows
--- Drop the resolved id + confirmation (a "Not me" DM press, or an email change).
+-- Drop the resolved id + confirmation (a "Not me" DM press, or an email change). Clears the
+-- cached Slack time zone like SetUserSlackOverride (PRD #4850).
 UPDATE users
-SET slack_resolved_id = NULL, slack_link_confirmed_at = NULL
+SET slack_resolved_id = NULL, slack_link_confirmed_at = NULL,
+    slack_tz = NULL, slack_tz_fetched_at = NULL, slack_tz_for_id = NULL
 WHERE slack_resolved_id = @slack_resolved_id;
 
 -- name: GetConfirmedUserBySlackID :one
@@ -84,6 +90,30 @@ WHERE slack_notify = true AND slack_link_confirmed_at IS NOT NULL AND slack_reso
 SELECT slack_resolved_id
 FROM users
 WHERE id = $1 AND is_active = true AND slack_notify = true AND slack_link_confirmed_at IS NOT NULL AND slack_resolved_id IS NOT NULL;
+
+-- name: LockSlackActorForShare :one
+-- PRD #4846: the Slack card's write-time owner authorization. It requires both predicates on one
+-- row: GetConfirmedUserBySlackID (the presser's Slack id is this owner's confirmed, active link) and
+-- GetSlackDeliveryForUser (the owner still receives Slack: notify on), evaluated on the NEWEST users
+-- row, and it holds that row FOR SHARE until the caller's COMMIT. It is taken as the LAST row lock
+-- of the card transaction (worker -> run -> anchor -> users), so a revocation is either committed
+-- before this statement (no row: the press is refused) or waits for the caller's COMMIT.
+-- Lock order: the revocations (ClearUserSlackLink, SetUserSlackResolvedID, SetUserSlackOverride,
+-- SetUserSlackNotify, SetUserActive) all write the users row, and SetUserActive does so inside a
+-- larger transaction (the vault's SetUserActive locks the row FOR UPDATE, updates it and supersedes
+-- the user's reset links; the handler's setUserActiveSuperseding updates it and supersedes the
+-- links). None of these revocation transactions locks a worker, run or slack_run_messages row, so
+-- none can invert the card's worker -> run -> anchor -> users order. A future change that makes one
+-- of them lock runs must take those locks before the users row. No row means "not this owner's live
+-- Slack link".
+SELECT id
+FROM users
+WHERE id = @owner_id
+  AND slack_resolved_id = @presser_slack_id
+  AND slack_link_confirmed_at IS NOT NULL
+  AND is_active = true
+  AND slack_notify = true
+FOR SHARE;
 
 -- name: InsertSlackRunAnchor :one
 -- Record a run's DM anchor: the DM channel + root message ts, plus the first card's render

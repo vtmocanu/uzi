@@ -324,6 +324,9 @@ type Config struct {
 	// renders no docker workers; a docker worker in the poll is then skipped with a
 	// loud error rather than rendered into the wrong (restricted) namespace.
 	WorkerDockerNamespace string
+
+	// Holdout is opt-in and uses its own privileged worker namespace.
+	Holdout               HoldoutProfile
 	WorkerPodEpochRuntime string
 	// WorkerEpochReclaimDeletionCanaryID names the one persistent Docker worker whose pod
 	// template carries UZI_EPOCH_RECLAIM_DELETION=1. Empty means no worker does. It is
@@ -763,7 +766,10 @@ func loadWorkerSettings(cfg *Config) error {
 	// The isolated research lane (PRD #1906 M5): namespace, fetcher URL and fetcher CA,
 	// all or none. Read after the docker tier so the namespace-separation check can
 	// compare against both other tiers.
-	return loadIsolatedLane(cfg)
+	if err := loadIsolatedLane(cfg); err != nil {
+		return err
+	}
+	return loadHoldoutProfile(cfg)
 }
 
 // loadIsolatedLane reads and validates the isolated lane knobs (PRD #1906 M5): all three

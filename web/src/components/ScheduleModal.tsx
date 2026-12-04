@@ -1476,10 +1476,14 @@ export function ScheduleModal({
                 Codex-only owner whose picker is hidden but who WILL resolve to Codex implicitly
                 (a Codex run spends a Codex credential, never an Anthropic one — PRD #1429
                 M4a) — each with a note in its place, so the modal never sends an override in
-                either case. Inherit follows the worker binding. */}
+                either case. Inherit follows the worker binding. A self_improve run spends the
+                judge's token on Claude (Settings → Run defaults → Token the judge spends) and the
+                user's Codex credential on Codex, never the worker binding (issue #4968). */}
             {target === "self_improve" ? (
               <p className="text-[11px] text-faint">
-                Self-improvement runs always use your worker&rsquo;s token — no per-schedule override.
+                Self-improvement runs spend the judge's token on Claude (change it under Settings →
+                Run defaults → Token the judge spends) and your Codex credential on Codex. No
+                per-schedule override.
               </p>
             ) : scheduleStartsOnCodex ? (
               <p className="text-[11px] text-faint">

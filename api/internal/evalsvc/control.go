@@ -65,6 +65,9 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
 		return err
 	}
+	if err := store.LockSettingsAdmission(ctx, tx); err != nil {
+		return err
+	}
 	q := s.q.WithTx(tx)
 	observed, err := cancelAssignments(ctx, tx, owner, id)
 	if err != nil {
@@ -155,6 +158,18 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 			grades[run.ID] = grade
 		default:
 			return ErrStateConflict
+		}
+	}
+
+	if err := revokeHoldoutAttempts(ctx, tx, &id, nil); err != nil {
+		return err
+	}
+
+	if row.HoldoutVersion.Valid {
+		if err := q.RecordStoppedTrialHoldouts(ctx, store.RecordStoppedTrialHoldoutsParams{
+			EvalID: row.ID, Reason: pgconv.Text("cancelled"),
+		}); err != nil {
+			return err
 		}
 	}
 
@@ -249,12 +264,38 @@ func (s *Service) Delete(ctx context.Context, owner, id uuid.UUID) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := store.LockSettingsAdmission(ctx, tx); err != nil {
+		return err
+	}
 	q := s.q.WithTx(tx)
 	if err := q.LockEvalOwner(ctx, owner); err != nil {
 		return err
 	}
-	if _, err := q.LockEvalForOwner(ctx, store.LockEvalForOwnerParams{ID: id, OwnerUserID: owner}); err != nil {
+	row, err := q.LockEvalForOwner(ctx, store.LockEvalForOwnerParams{ID: id, OwnerUserID: owner})
+	if err != nil {
 		return mapNotFound(err)
+	}
+	switch row.Status {
+	case "draft", "completed", "cancelled", "failed":
+	default:
+		return ErrStateConflict
+	}
+	if err := revokeHoldoutAttempts(ctx, tx, &id, nil); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE eval_holdout_attempts SET delete_requested=true
+		WHERE eval_id=$1 AND run_id IS NOT NULL AND teardown_confirmed_at IS NULL`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 0 {
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		return ErrHoldoutTeardown
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM eval_holdout_attempts WHERE eval_id=$1`, id); err != nil {
+		return err
 	}
 	count, err := q.DeleteEvalForOwner(ctx, store.DeleteEvalForOwnerParams{ID: id, OwnerUserID: owner})
 	if err != nil {

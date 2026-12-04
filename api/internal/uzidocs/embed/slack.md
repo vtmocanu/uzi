@@ -9,7 +9,9 @@ audience: user
 uzi can DM you about runs you own: started, needs your approval, needs your
 answer, finished with a merge request, or failed — and you can **Approve**,
 **Reject**, or **Request changes** to a plan gate right from Slack, answer a
-question an agent stopped to ask, or reply in the thread to steer a live run.
+question an agent stopped to ask, reply in the thread to steer a live run, or
+press **Cancel run** on the run's card — or **Extend**, when the run is close
+to its time limit or parked at it.
 You can also **just message the bot** to open a [chat](./chat.md) — ask what's
 running, why a run failed, or draft an issue or a run — all from the DM.
 The app's **Home** tab gives you an overview of what is waiting on you, running
@@ -149,8 +151,8 @@ with the bot, so the sender is already `uzi`. Glyph legend:
 | 💤 Stalled | 🔁 Looping | ⏰ Near timeout |
 | ⏳ Waiting for a worker | ⏸️ Awaiting approval | 🔒 Vault locked |
 
-- **Live run card**: the run's first DM (the root message) is a read-only
-  card that uzi edits in place as the run progresses; edits never send a new
+- **Live run card**: the run's first DM (the root message) is a card that uzi
+  edits in place as the run progresses; edits never send a new
   notification, so it stays quiet while the thread carries the alerts. It
   shows the same run state the web page does: status, a progress bar and
   percent, the current milestone and phase, the model-written
@@ -164,10 +166,144 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   `cost unavailable`, and a run with no usage yet shows nothing, never `$0`.
   The milestones appear as a native Slack plan block; a workspace that
   rejects that block gets a plain list instead. Times are Slack date tokens,
-  so each viewer sees them in their own timezone. The card has no buttons:
-  the plan, gate card, question, milestone lines, health nudges and final
-  reply stay in the thread and remain the only places you can act. When the
-  run ends the card shows the final state.
+  so each viewer sees them in their own timezone. Until the run ends, the
+  card (except an eval trial's or holdout's) carries an owner-only **Cancel run** button,
+  plus an **Extend** button
+  while the run is close to its time limit or parked at it, each only while
+  the card's run row agrees with the run (see **Card controls** below); the
+  plan, gate card, question, milestone lines, health nudges and final reply
+  stay in the thread, where you approve, answer and steer. When the run ends
+  the card shows the final state, without buttons.
+- **Card controls**: a card of a run that has not finished ends with an
+  action row, the last row before the `Updated … · Open in uzi` footer: a
+  danger-styled **Cancel run** button and, while the run can be extended and
+  is close to its time limit or parked at it, a primary **Extend** button in
+  front of it (`[Extend] [Cancel run]`). A final card has no buttons, and the
+  card of an eval trial or holdout never has either: cancel one through its
+  eval. A card draws its buttons only while its run row agrees with the run
+  state the card shows; if the run changed between the two reads that build
+  the card, it has none until its next refresh, about 20 seconds later.
+  - **Confirm first.** Pressing **Cancel run** opens Slack's own confirm
+    dialog, **Cancel this run?**: *An open PR stays open. Work not yet pushed
+    or captured may be lost.* Its buttons are **Cancel run** and **Keep
+    running**; nothing happens until you confirm.
+  - **What a confirmed cancel does.** The run is cancelled through the same
+    owner-cancel path in the server as the web page and the CLI, with the
+    stop reason `cancelled from Slack`; an open PR stays open. If the run's
+    worker is actively polling for it (a run with a live poller: one that has
+    a worker whose heartbeat is fresh and is not queued, paused, or in a
+    usage-limit, pool or recovery wait), you get a message only you can see,
+    **Cancel sent; the run stops when its worker sees it.** Any other run
+    (queued, paused, in a usage-limit, pool or recovery wait, without a
+    worker, or on a worker that has gone quiet) is cancelled on the server and
+    you get no message; the card then shows its final state. A run with a
+    result waiting on its worker is refused instead (see below).
+  - **When Extend appears.** **Extend** sits next to **Cancel run** on the
+    card of a run that can be extended: while the run is **running** and
+    within **15 minutes of its wall-clock deadline**, and while it is
+    **parked at its time limit** (paused, out of wall-clock budget), where the
+    button reads **Extend … and resume**. A run can be extended when it is a
+    timed kind (not a chat, judge, job, cross-check, eval trial or eval
+    grade), is not interactive, is not held for a missing base attestation,
+    extending is turned on instance-wide (the admin's [Maximum per
+    extension](./admin-settings.md#run-health) is above 0) and at least a
+    minute of room is left under the run's [total-time
+    limit](./run-health.md#how-much-time-a-run-can-have-in-total). A card
+    outside those cases has no **Extend**. The card refreshes itself when the
+    15-minute window opens, even if the run is quiet. If uzi restarts just
+    before that, any later event on the run redraws its card and re-arms that
+    refresh; only a quiet run's button can stay missing until the card's
+    periodic reconcile sweep next revisits the run.
+  - **What one Extend press adds.** Exactly one step: 1 hour, or the room
+    left under the run's total-time limit when that is less (the admin's
+    maximum per extension is at least 1 hour whenever extending is on, so it
+    never shortens the step). The button names the step: **Extend 1 h**,
+    **Extend 25 min**, **Extend 25 min 59 s**, or **Extend 1 h and resume** on
+    a run parked at its time limit. A press applies exactly that step, to the
+    second and not rounded, and resumes a parked run in the same step. There
+    is no confirm dialog: the press applies at once. The extension is audited
+    like any other, with a row such as `extend +25m 59s (1559s, from Slack;
+    max 16h per extension)`. Extending from the web page and the CLI is
+    unchanged: it takes any length up to the maximum.
+  - **A press is bound to the card it was drawn from.** If the run's time
+    budget changed since the card was drawn (another extension, a later park,
+    a different deadline), or the run is no longer running (for example
+    queued, waiting for your approval or answer, in a usage-limit, pool or
+    recovery wait, or paused for another reason) or no longer parked at its
+    time limit, the press is refused with **This run's
+    time budget changed since this card was drawn; the card is refreshed**
+    and the card is redrawn, unless one of the Extend refusals below applies
+    first (a run that has finished, is held for a missing base attestation,
+    or is moving to another worker). If a running run has since parked at its
+    time limit, the press is refused with **This run paused at its time
+    limit; the card now offers Extend and resume** and the redrawn card
+    offers **Extend … and resume** (unless the run can no longer be extended, for example because
+    extending was turned off). Nothing is extended by a refused press, and the
+    same card pressed twice extends once.
+    These redraws are paced: at most one forced redraw per run and per owner
+    every 20 seconds, so a burst of stale presses costs at most about three
+    redraws a minute per owner.
+  - **The maximum is read at the press.** The admin's maximum per extension
+    is read fresh at each press, not as it was when the card was drawn.
+    Setting it to 0 refuses the next press (see the refusals below).
+  - **Owner only, from your own DM, on the current card.** Only the run's
+    owner can cancel or extend it, by pressing the button on the run's current
+    card in their own DM with uzi. Any other press is refused with a message
+    only the presser sees, and nothing is cancelled or extended. A forwarded
+    copy of the card, or a press by anyone else, gets one of the first two
+    messages below; if uzi cannot verify the DM it gets the third, and a store
+    error gets the generic retry line under that button's other refusals:
+    - **That run isn't yours, or it no longer exists.** The Slack account that
+      pressed is not linked to a confirmed, active uzi account (it was
+      unlinked, relinked to another Slack member or deactivated), the run
+      belongs to someone else, or the run no longer exists. It is also shown
+      if your Slack link or notification setting changes while the press is
+      being checked.
+    - **This card is no longer live. Use the newest run card in your uzi DM.**
+      The message pressed is not the run's current card in your verified DM:
+      a copy pressed outside your own DM with uzi, an older card (for example
+      one left behind by relinking Slack away and back), or your DM can't be
+      delivered to (for example notifications are off). If uzi cannot verify
+      your DM at all, you get the next message instead.
+    - **Couldn't check this card right now — try again in a moment.** uzi
+      could not verify your DM; nothing was changed.
+    - **That button can't be used. Open the run in uzi.** The button's value
+      is not one uzi issued.
+  - **Other refusals for Cancel run** are also shown only to you:
+    - **That run has already finished.**
+    - **This run has a result waiting on its worker; resolve it in uzi**
+      The run finished on its worker but its result has not reached uzi yet.
+      Cancel run from the card never discards a result, so nothing is
+      cancelled or discarded; resolve it in uzi (the CLI's
+      `uzi run cancel --discard-pending-outcome` is the explicit discard, see
+      the [CLI reference](./cli.md)).
+    - **Couldn't cancel that run right now — try again, or cancel it in uzi.**
+      Any other failure, for example the run moved while it was being
+      checked, or the server could not confirm the write. Press again, or
+      cancel from the run's page, which shows the run's current state; when
+      the server could not confirm the write, the run may already be
+      cancelled.
+  - **Other refusals for Extend** are also shown only to you, and nothing is
+    extended:
+    - **Extending runs is turned off on this uzi instance.** An admin set the
+      maximum per extension to 0.
+    - **This run has reached its total time limit, so it can't be extended.**
+      No room is left under the run's total-time limit.
+    - **This run can't be extended. Open it in uzi for its options.** The run
+      is of a kind with no wall-clock time to extend, is an eval or a job, or
+      is held for a missing base attestation.
+    - **This run is moving to another worker; extend it in uzi once that
+      finishes.** The run has a fresh resume in progress.
+    - **That run has already finished.** The run ended before the press
+      reached it.
+    - **Couldn't extend that run right now — try again, or extend it in
+      uzi.** Any other failure. Press again, or extend from the run's page,
+      which shows the run's current time budget; when the server could not
+      confirm the write, the run may already be extended, and the card is
+      refreshed to show which.
+  - Card presses, **Extend** included, share the **Interactive rate limit**
+    below; presses over the limit are dropped without a reply. Gates,
+    questions and steering stay in the thread.
 - **Delivery rules for the card and thread**: Slack delivery requires an
   *active* uzi account, so a deactivated owner gets no Slack messages and any
   notices still pending for them are settled. Every send re-checks your
@@ -306,10 +442,11 @@ with the bot, so the sender is already `uzi`. Glyph legend:
     run you answered doesn't move, open it in uzi and answer there.
 - **Steering a live run**: reply in the thread outside a gate and it's
   submitted as a follow-up instruction, with a ✅ reaction as the ack.
-- **Interactive rate limit**: thread replies, question buttons and the
-  question, feedback and reject forms (opening and submitting them) share one
-  limit of 20 per minute per Slack user. Only presses that open a form,
-  question buttons and form submissions count; **Approve** and the legacy **Reject without reason**
+- **Interactive rate limit**: thread replies, question buttons, run-card
+  button presses and the question, feedback and reject forms (opening and
+  submitting them) share one limit of 20 per minute per Slack user. Only
+  presses that open a form, question buttons, run-card button presses and form
+  submissions count; **Approve** and the legacy **Reject without reason**
   button do not. Over the limit, a press or a thread reply is ignored without a
   reply, and a form submission shows **Too many requests, try again in a
   minute** on the form; nothing is sent.
@@ -345,7 +482,8 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   directive"** and its context line shows how many of the plan's milestones
   actually shipped (e.g. `3 of 7 milestones`). This is **surface-only** —
   Slack shows the outcome after the fact, but you can't set a scope ceiling
-  or stop a run from Slack itself; use the CLI or web run view.
+  or stop a run at its completed milestones from Slack itself; use the CLI or
+  web run view. (The card's **Cancel run** is different: it ends the run.)
 - For a [Plan cross-check](./cross-check.md) park, the plan-gate card
   includes `Plan cross-check: <reason>` (for example, changes requested,
   blocked or timed out), with bounded, sanitized reason text. Checker
@@ -477,6 +615,9 @@ still is).
   guardrail and guard-role notices, custody and health episodes, link
   confirmation and test DMs, and any notification kind uzi does not know.
 
+These ignore your class choices. [Quiet hours](#quiet-hours) can still hold
+all of them except account notices, and decisions only if you opt in.
+
 **What Card only does.** It skips only the ping. The live card still updates,
 so the run's current state stays visible, and uzi's bookkeeping advances as if
 the reply had been posted. Switching back to **Ping me** therefore does not
@@ -496,7 +637,119 @@ returns your four choices and `PUT /api/me/slack/prefs` replaces the ones you
 send (omitted classes keep their value). The `PUT` takes a session cookie with
 CSRF or a `uzc_` CLI token; a read-only `uza_` admin token is refused. Values
 are `ping`, `card_only` and `off` as each class allows above; `digest_only` is
-reserved for a later digest feature and is refused.
+reserved for a later digest feature and is refused. The same route carries
+[quiet hours](#quiet-hours): `quiet_start` and `quiet_end` (both `HH:MM`, sent
+together, or both `""` to turn quiet hours off), `decisions_respect_quiet`
+(boolean), and the read-only `tz` and `tz_source`. A single time, a malformed
+time (`24:00`, `7:00`, seconds) or equal times is refused with a 400.
+
+### Quiet hours
+
+Quiet hours stop uzi from pinging you in Slack during a daily window, for
+example overnight. Whatever would have pinged you waits, and when the window
+ends uzi posts one **While you were away** DM instead of replaying each event.
+Set a window in **Settings → Notifications → Quiet hours** (two times and
+**Save quiet hours**), or with `uzi settings slack set --quiet 22:00-08:00`
+([CLI reference](./cli.md#slack-notification-settings)). It is off by default.
+The window is two times of day in your time zone; it may cross midnight
+(`22:00` to `08:00`), and the two times must differ.
+
+**What waits.** Inside the window, these do not post. Each waits for the
+summary instead:
+
+- the thread replies of Run finished, Progress and Health that are set to
+  **Ping me** (a class set to **Card only** stays card only, and an automation
+  class set to **Off** stays off);
+- automation notices set to **Ping me**;
+- the holds and replies that no class choice can turn off: holds that need you,
+  scope-capped completions, completions with a cross-check advisory, the
+  weekly-limit pause reply, and a resume that names a credential switch.
+
+**What still posts.**
+
+- **Account notices never wait**: vault locked, early limit reset, weekly limit
+  warning, guardrail and guard-role notices, custody and health episodes, link
+  confirmation and test DMs, and any notification kind uzi does not know.
+- **A run's live card and its first message.** The card keeps updating, and the
+  first message of a run that starts inside the window still notifies, as it
+  does for every [class choice](#choosing-what-pings-you).
+- **Decisions, unless you opt in.** The plan approval gate and questions post
+  immediately. Turn on **Let decisions wait too** (CLI:
+  `--decisions-respect-quiet`) to hold them as well. The switch is available
+  once a window is saved (in Settings; the API and CLI accept it at any time).
+
+**When the window ends.** uzi checks again before it posts anything:
+
+- A plan gate or question that waited is posted to the run's thread as a normal
+  actionable card, but only if the run still waits on that exact plan revision
+  or question. One you approved or answered elsewhere in the meantime, or a
+  plan revision that a newer one replaced, is dropped.
+- One **While you were away** DM lists what survived. Decision lines read
+  `Plan ready` or `Question`, the repository, issue number and title, and an **Open in uzi**
+  link (no link when uzi has no base URL configured); a decision whose card is
+  not yet posted ends with `waiting`, or `waiting, posting failed` after a
+  failed post, which uzi keeps retrying. The other lines are re-checked: a
+  progress line is dropped once the run has finished, a health line only while
+  the run is still flagged, and a hold only while the run is still held. A line
+  never claims a card exists. If nothing survives, no DM is sent.
+- If several windows passed (for example the API was down), one summary covers
+  all of them, however old; there is no lateness cut-off for quiet hours.
+- The DM lists at most 20 lines and ends with `N more in uzi` for the rest.
+  Each owner keeps at most 200 waiting informational lines (the oldest are
+  folded into the `N more` count); decisions are never dropped to make room.
+
+**Sent at most once.** Slack gives `chat.postMessage` no way to detect a
+duplicate, so uzi never resends a summary whose result is unknown. Each
+summary is recorded before it is sent. If Slack definitely refused it (rate
+limit, bad auth, channel gone and similar), uzi tries it at most three times in
+all (the first attempt and up to two retries). If the outcome is unknown (a timeout or a lost connection after the
+request, a Slack 5xx, or the API restarting mid-send), the summary is marked
+ambiguous and is **not** resent: the lines it covered are treated as handled,
+so a lost summary is not retried and can leave those lines unseen in Slack.
+Nothing is lost from uzi: the run's card, its thread and the web UI carry every
+fact. uzi tries to post each waiting decision's card to its run's thread before
+the summary. If that post fails, the decision stays open in uzi and is retried
+separately, so for a while you may see neither the card nor the summary in
+Slack; the decision is always available in the web UI.
+
+**Time zone.** The window is read in the zone Slack reports for your linked
+account (the `tz` of `users.info`; the `users:read` scope is already in the app
+manifest above). uzi fetches it when you link your account, when you save quiet
+hours with no zone fetched for the current Slack account, and in the background
+when the last attempt is more than 24 hours old, so a given account is fetched
+at most once a day apart from the link confirmation. A failed fetch keeps the
+previous zone. If Slack reports no zone, or an unusable one, uzi uses **UTC**
+and Settings says "Times are using UTC: Slack did not report a time zone";
+`uzi settings slack get` and the `tz` and `tz_source` API fields (`slack` or
+`utc_fallback`) show the zone in use. Relinking, **Not me** and a re-match
+clear the stored zone, so a previous member's zone never schedules your DMs.
+Daylight-saving changes are handled by instant: a window end that falls in a
+skipped hour is the moment the clock jumps past it, and a repeated hour does not
+reopen a closed window or send a second summary.
+
+**Pacing.** Summary DMs and decision re-posts are paced at the moment of the
+request so a burst of owners cannot flood Slack: at most one per second per
+channel and 30 per minute across all channels, at the lowest priority for the
+summary, and they back off on a Slack `Retry-After`. The scheduler takes at most
+100 owners per minute for summaries, oldest due first; the rest wait for the next
+minute. A post the pacer refuses is
+not sent and does not use up one of the three attempts. One exception: a waiting
+decision whose run has no Slack thread yet is handed to the live card, which
+creates the thread and posts the decision on its normal path, outside these
+limits.
+
+**Retention.** Waiting lines hold only references (run, kind, plan revision or
+question id), never message text, and are rendered when the summary is built. A
+line already summarized or dropped is deleted after 7 days. An informational
+line that is still waiting and that no send has taken is deleted too when it is
+more than 7 days old and its owner cannot be reached at that moment
+(deactivated, Slack notifications off, or unlinked), or when its first delivery
+failure is more than 7 days old, whether or not the owner can be reached now. A
+brief unlink can therefore remove a line that was already more than 7 days old.
+Open decisions are never deleted while they are open.
+
+Daily digest and **Digest only** are not available yet. The server refuses
+`digest_only` for Automation.
 
 ## Markdown rendering
 

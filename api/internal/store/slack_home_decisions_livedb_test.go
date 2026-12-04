@@ -60,6 +60,10 @@ func slackHomeSeedRunWithID(ctx context.Context, t *testing.T, pool *pgxpool.Poo
 		sql = `INSERT INTO runs (id, user_id, status, status_since, kind, repo_id, harness, report_only, issue_title, issue_description)
 		       VALUES ($1, $2, $3, $4, 'eval_grade', $5, 'claude', true, 't', 'd')`
 		args = append(args, repo)
+	case "eval_holdout":
+		sql = `INSERT INTO runs (id, user_id, status, status_since, kind, repo_id, report_only, issue_title, issue_description)
+		       VALUES ($1, $2, $3, $4, 'eval_holdout', $5, true, 't', 'd')`
+		args = append(args, repo)
 	default:
 		t.Fatalf("slackHomeSeedRun: unknown kind %q", kind)
 	}
@@ -77,7 +81,7 @@ func sortedIDs(ids []uuid.UUID) []string {
 }
 
 // the kinds the Runs page never lists, and so no Slack surface may list.
-var slackHomeHiddenKinds = []string{"chat", "judge", "cross_check", "eval_trial", "eval_grade"}
+var slackHomeHiddenKinds = []string{"chat", "judge", "cross_check", "eval_trial", "eval_grade", "eval_holdout"}
 
 // Every value runs.status allows (runs_status_check), split by whether the Home lists the run as an
 // open decision: only a run waiting on its owner is one.

@@ -34,18 +34,15 @@ type harnessCreationOrigin struct {
 	// verbatim and the owner's current source never read; a vendor source gives a vendor successor
 	// resolved WITHOUT the owner's provider source. Nil for a fresh creation.
 	InheritFrom *store.Run
-	// CheckerLane marks a plan or code cross-check child creation (PRD #4574 M2). Under the shared
-	// secret-mutation lock, taken before the source read as JobLane's is, checkerLaneDecision decides
-	// the lane from LeadProviderBound, the checker engine and one GetUserProviderLaneSources read:
-	// Refused returns ErrProviderLaneUnsupported before any resolution, Vendor resolves vendor
-	// credentials only (vendorOnly), and Provider resolves the owner's source and freezes it (a
-	// resolution that carries no source is ProviderSourceUnusableError, never a vendor child). It
-	// requires an explicit recognized harness and is mutually exclusive with JudgeLane and JobLane.
+	// CheckerLane marks a plan or code cross-check child creation (PRD #4574 M2, PRD #4322 M2). Under
+	// the shared secret-mutation lock, taken before the source read as JobLane's is, checkerLaneDecision
+	// decides the lane from the checker engine and one GetUserProviderLaneSources read (the lead's
+	// provider-boundness is not an input): Refused (an engine other than Claude or Codex) returns
+	// ErrProviderLaneUnsupported before any resolution, Vendor resolves vendor credentials only
+	// (vendorOnly), and Provider resolves the owner's source and freezes it (a resolution that carries
+	// no source is ProviderSourceUnusableError, never a vendor child). It requires an explicit
+	// recognized harness and is mutually exclusive with JudgeLane and JobLane.
 	CheckerLane bool
-	// LeadProviderBound is the lead's frozen provider boundness as the caller read it under the lead
-	// row lock. createRunAtomic has no lead row, so the create closure re-asserts it against the
-	// locked lead and a mismatch is Refused. Only meaningful with CheckerLane.
-	LeadProviderBound bool
 	// JudgeLane marks a judge creation (PRD #4322 M1a). The judge's own pin policy and provider
 	// sources decide its lane in the create transaction under the shared secret-mutation lock: a
 	// Claude judge is vendor (pinned with a credential, or no Claude source) or provider-bound to

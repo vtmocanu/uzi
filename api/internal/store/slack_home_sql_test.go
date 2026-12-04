@@ -16,7 +16,7 @@ var _ = ListRunsForUserRow(ListRunsForUserByIDsRow{})
 
 // The kind filter the Runs page applies (runkind.Listed mirrors it): meta-runs and checker or eval
 // children are never shown, so no Slack surface may show them either.
-const slackHomeListedKindsFilter = "r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')"
+const slackHomeListedKindsFilter = "r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade', 'eval_holdout')"
 
 // selectThroughJoins is the text of a ListRunsForUser-shaped query from its SELECT list through the
 // last JOIN, i.e. everything before the main WHERE. sqlc renders the parameters positionally, and the

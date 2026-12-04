@@ -99,9 +99,10 @@ func isQuestionAction(actionID string) bool {
 }
 
 // isLanedAction reports whether a block action runs on its user's lane rather than
-// inline: a gate button (except the URL button) or a question button.
+// inline: a gate button (except the URL button), a question button or a live run card
+// button (PRD #4846).
 func isLanedAction(actionID string) bool {
-	return isGateAction(actionID) || isQuestionAction(actionID)
+	return isGateAction(actionID) || isQuestionAction(actionID) || isCardAction(actionID)
 }
 
 // ViewSubmission is one modal submission, resolved from a Socket Mode envelope.
@@ -220,7 +221,8 @@ type Interactive struct {
 	Notices EphemeralPoster
 	// Limiter is the per-Slack-user flood window shared with the Replier. Laned
 	// handlers of module 2/3 draw on it for question actions, modal opens and
-	// submissions; the transport applies it to every view_submission.
+	// submissions; the transport applies it to every view_submission and to every
+	// live run card press (PRD #4846), before the press is admitted to a lane.
 	Limiter *Limiter
 
 	clk *interactiveClock // nil = real clock; tests inject
@@ -715,6 +717,13 @@ func handleBlockActions(ctx context.Context, d *interactiveDeps, cb slack.Intera
 		}
 		a := blockActionFrom(cb, ba)
 		a.ReceivedAt = receivedAt
+		// A card press draws on the shared per-user flood window HERE, before it can take a lane
+		// slot: over the window it is dropped with no busy notice and no handler call. CardActions
+		// itself never calls the limiter, so one press is counted exactly once. (The question
+		// buttons count inside their handler; gate verdict buttons are not limited.)
+		if isCardAction(ba.ActionID) && d.limiter != nil && !d.limiter.Allow(a.SlackUserID) {
+			continue
+		}
 		item := func() {
 			hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), laneHandlerTimeout)
 			defer cancel()

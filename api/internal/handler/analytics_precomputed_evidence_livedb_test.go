@@ -62,6 +62,8 @@ import (
 // the scheduler's own "published" lines (section, variants, duration), the wall time of Pass+Wait, and
 // every section's stored status; a pass that left a section unpublished is logged as INCOMPLETE
 // (never as a sum of successes), with elapsed time, the unpublished sections and whether 5 minutes had passed.
+// A pass that published every section but took longer than pcBuildBound (10 minutes) fails too and is
+// logged as OVER-BUDGET, not COMPLETE.
 //
 // The handler clock is pinned at the seed's now. Every result line starts with
 // "PRECOMPUTE-EVIDENCE".
@@ -82,8 +84,6 @@ func pcRank(sorted []time.Duration, p float64) time.Duration {
 	i := int(math.Ceil(p*float64(len(sorted)))) - 1
 	return sorted[max(i, 0)]
 }
-
-func pcMs(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
 
 func pcSorted(in []time.Duration) []time.Duration {
 	out := append([]time.Duration(nil), in...)
@@ -418,7 +418,7 @@ func TestAnalyticsPrecomputeEvidenceLiveDB(t *testing.T) {
 		t.Fatalf("open production-sized pool: %v", err)
 	}
 	t.Cleanup(prod.Close)
-	h.analyticsDeps = newAnalyticsDeps(prod)
+	h.analyticsDeps = newAnalyticsDeps(prod, 0)
 	h.cfg.AnalyticsSnapshotInterval = 4 * time.Hour
 	now, err := time.Parse(time.RFC3339, pcNowRFC)
 	if err != nil {
@@ -766,11 +766,19 @@ func pcSectionsPhase(t *testing.T, ctx context.Context, prod *pgxpool.Pool, seed
 			unpublished = append(unpublished, fmt.Sprintf("%s(%d/%d keys)", sec.Name, st.Present, len(sec.Keys)))
 		}
 	}
-	over := elapsed > 5*time.Minute
-	if len(unpublished) > 0 {
-		logf("SECTIONS-PASS INCOMPLETE elapsed=%s unpublished=%s variants_total=%d over_5min=%v", elapsed.Round(time.Millisecond), strings.Join(unpublished, ","), total, over)
-		t.Errorf("INCOMPLETE pass: unpublished sections %v after %s", unpublished, elapsed)
-		return
-	}
-	logf("SECTIONS-PASS COMPLETE total_wall=%s sections=%d variants_total=%d over_5min=%v", elapsed.Round(time.Millisecond), len(sections), total, over)
+	// The evaluation (INCOMPLETE, OVER-BUDGET, COMPLETE) is pcFinishSectionsPass, unit-tested untagged.
+	pcFinishSectionsPass(pcReporter{t: t, logf: logf}, elapsed, unpublished, len(sections), total, pcBuildBound)
 }
+
+// pcReporter adapts the test and its prefixed, file-appending logf to the gate's reporter.
+type pcReporter struct {
+	t    *testing.T
+	logf func(string, ...any)
+}
+
+func (r pcReporter) Errorf(format string, args ...any) {
+	r.t.Helper()
+	r.t.Errorf(format, args...)
+}
+
+func (r pcReporter) Logf(format string, args ...any) { r.logf(format, args...) }

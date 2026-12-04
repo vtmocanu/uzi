@@ -439,6 +439,7 @@ var wantRouteMounts = []routeMount{
 	// call → noLimiter, like the agent-source GET beside it.
 	{"GET", "/api/admin/release-check", noLimiter},
 	{"GET", "/api/admin/settings", noLimiter},
+	{"GET", "/api/admin/holdout-images", noLimiter},
 	{"GET", "/api/admin/maintenance", noLimiter},
 	// PRD #4213 M2: the sizes editor. Local reads and writes (no token spend, no forge call).
 	{"GET", "/api/admin/worker-sizes", noLimiter},
@@ -614,6 +615,9 @@ var wantRouteMounts = []routeMount{
 	{"POST", "/api/evals/publication/verify-cleanup/{publication-id}", limForge},
 	{"GET", "/api/evals/{id}", noLimiter},
 	{"POST", "/api/evals/{id}/confirm", noLimiter},
+	{"GET", "/api/evals/{id}/holdout", noLimiter},
+	{"PUT", "/api/evals/{id}/holdout", noLimiter},
+	{"POST", "/api/evals/{id}/holdout/verify", noLimiter},
 	{"GET", "/api/evals/{id}/trials/{trial}/patch", noLimiter},
 	// Issue #4809 M2: owner-scoped local reads and state changes, no forge call or token spend.
 	{"GET", "/api/evals", noLimiter},
@@ -838,6 +842,20 @@ var wantRouteMounts = []routeMount{
 	{"POST", "/api/findings/done", noLimiter},
 	{"DELETE", "/api/findings/{id}/disposition", noLimiter},
 	{"POST", "/api/controller/status", noLimiter},
+	// The holdout controller uses fleet authority and workers use an exact
+	// attempt-bound identity. Neither surface carries a per-user limiter.
+	{"GET", "/api/controller/holdouts", noLimiter},
+	{"POST", "/api/controller/holdouts/{attemptID}/reserve", noLimiter},
+	{"GET", "/api/controller/holdouts/{attemptID}/provision", noLimiter},
+	{"POST", "/api/controller/holdouts/{attemptID}/provision", noLimiter},
+	{"POST", "/api/controller/holdouts/{attemptID}/transition", noLimiter},
+	{"GET", "/api/holdout-worker/{attemptID}/artifact", noLimiter},
+	{"POST", "/api/holdout-worker/{attemptID}/artifact-verified", noLimiter},
+	{"GET", "/api/holdout-worker/{attemptID}/bundle", noLimiter},
+	{"POST", "/api/holdout-worker/{attemptID}/claim", noLimiter},
+	{"POST", "/api/holdout-worker/{attemptID}/launch", noLimiter},
+	{"POST", "/api/holdout-worker/{attemptID}/result", noLimiter},
+	{"POST", "/api/holdout-worker/{attemptID}/stage-verified", noLimiter},
 	// Controller cordon control-write (PRD #422 M4): a fleet-scoped controller-only
 	// route behind RequireController, not a per-user credential, so no per-user
 	// limiter — like the poll and status routes above.
@@ -852,6 +870,9 @@ var wantRouteMounts = []routeMount{
 	{"POST", "/api/chats/{id}/proposals/{pid}/confirm", limForge},
 	{"POST", "/api/chats/{id}/proposals/{pid}/dismiss", noLimiter},
 	{"POST", "/api/forge/connections/", noLimiter},
+	// The App route mints an installation token upstream, so it rides the same
+	// per-user forge budget as the other proxying routes.
+	{"POST", "/api/forge/connections/github-app", limForge},
 	{"POST", "/api/forge/connections/{id}/privilege-check", limForge},
 	{"POST", "/api/forge/connections/{id}/verify", limForge},
 	{"POST", "/api/issue-trackers/connections/", limForge},
@@ -1140,6 +1161,8 @@ var wantRouteMounts = []routeMount{
 	// (set_via='admin', ON CONFLICT DO NOTHING), no forge call and no token spend → noLimiter.
 	{"PUT", "/api/admin/judge/recommendations/disposition", noLimiter},
 	{"PUT", "/api/admin/settings", noLimiter},
+	{"PUT", "/api/admin/holdout-images/{digest}", noLimiter},
+	{"DELETE", "/api/admin/holdout-images/{digest}", noLimiter},
 	{"PUT", "/api/admin/maintenance", noLimiter},
 	// PRD #4205: admin hibernate/wake — cookie-only admin DB state transitions
 	// (wsvc.HibernateWorker/WakeWorker), no forge/kube call and no token spend; the controller

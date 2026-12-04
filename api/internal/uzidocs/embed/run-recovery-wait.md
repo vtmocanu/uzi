@@ -367,7 +367,14 @@ roll until you cancel or discard it. See
 2. Choose `uzi run resume <id>` to request another bounded attempt, or
    `uzi run cancel <id>` to end the run. Resume does not guarantee success. On
    `secret_remediation_active` Resume is refused (409): export an available
-   archive or have an operator recover from worker storage, then Cancel.
+   archive or have an operator recover from worker storage. Before Cancel, check
+   that the exported archive or the operator recovery contains the work you need.
+   Cancel ends the run. After Cancel, remove every flagged value from the recovered
+   work locally, including from every unpublished commit that would be pushed (not
+   just the working tree), and verify the resulting history no longer contains any of them
+   before publishing. Then continue from the clean result: push the cleaned branch,
+   or start a new run. A new run for the same issue is refused while the held run
+   is open.
 3. If adoption fails again, the run holds again. Without a fresh owner Resume,
    redispatch reholds without another capture or model turn.
 
@@ -388,15 +395,31 @@ generation, no audit row and no custody released. The message is "The retained
 source is held under an active secret-scan remediation; Resume cannot succeed
 unchanged. An available recovery archive (`uzi run export <id>`) may omit later
 work kept on the worker; an operator can recover the retained work from worker
-storage. Cancel ends the run." The resume SQL is fenced on the same predicate.
+storage. Before Cancel, check that the exported archive or the operator recovery
+contains the work you need. Cancel ends the run. After Cancel, remove every flagged
+value from the recovered work locally, including from every unpublished commit that
+would be pushed (not just the working tree), and verify the resulting history no
+longer contains any of them before publishing. Then continue from the clean result: push the
+cleaned branch, or start a new run. A new run for the same issue is refused while
+the held run is open." The resume SQL is fenced on the same predicate.
 The two routes are an available archive (`uzi run export <id> --output <path>`,
 which may omit later work; an archive is not proven to hold the latest work) or
 operator recovery from retained worker storage (see
 [Run recovery](run-recovery.md#retained-source-failure-and-local-proof), the
-failed source-only paragraph), then Cancel. `uzi run get`, `list`, `wait`, `inputs`,
-and the TUI print no Resume command in this state and the web run page shows Resume
-disabled with the reason; for
-`remediation_proof_unknown` they say a retry may help.
+failed source-only paragraph). Before Cancel, check that the exported archive or the
+operator recovery contains the work you need. Cancel ends the run. After Cancel,
+remove every flagged value from the recovered work locally, including from every
+unpublished commit that would be pushed (not just the working tree), and verify the
+resulting history no longer contains any of them before publishing. Then continue from the
+clean result: push the cleaned branch, or start a new run. A new run for the same
+issue is refused while the held run is open. `uzi run get`, `list`, `wait`, `inputs`
+print no Resume command in this state and show those steps in their guidance line;
+the TUI detail pane prints no Resume command and shows one pointer row above Cancel
+(`Before Cancel, see the steps: uzi run recovery`). For an owner's
+`secret_remediation_active` run, `uzi run recovery` prints a
+`run <id> guidance: ...` line with the full guidance (not in `--json`, and not for
+`remediation_proof_unknown`). The web run page shows Resume disabled with the reason
+and the same steps; for `remediation_proof_unknown` they say a retry may help.
 
 The worker reports the detail as optional `recovery_detail` on the park, only
 after the API advertises the register feature
@@ -414,6 +437,96 @@ nothing for storage or power loss. A worker could under-report the class: the
 detail is advisory text for the owner, not an authority. The #4058 predecessor
 remediation hold and the unsupported-predecessor hold stay unclassified. See the
 [ADR-1197 #4177 amendment](../adr/1197-transient-recovery-park.md#amendment-2026-11-12-4177-a-closed-set-detail-on-the-adoption-failed-park-resume-refused-on-an-active-secret-remediation).
+
+**What held the adoption (#4918).** On those two details only, the run
+owner's single-run read also says which proof stopped adoption, so the hold
+names the kind of finding instead of only the fact. Both fields are
+diagnostics: Resume, its refusal, the fresh-resume check and the park's
+acknowledgement read only `recovery_wait_detail`, never these.
+
+- `recovery_wait_reason` is one of `finding_on_source` (a trusted scan of the
+  retained source found a secret), `restricted_root_reachable` (a restricted
+  commit, one an earlier scan flagged, is still reachable from the retained
+  source), `restricted_root_on_related_tip` (a restricted commit is reachable
+  from another tip the worker had to prove) or `proof_unavailable` (the proof
+  was missing, untrusted, unknown or stale). The first three pair with
+  `secret_remediation_active`, `proof_unavailable` with
+  `remediation_proof_unknown`. When more than one applies, the first in that
+  order is shown.
+- `recovery_wait_finding` accompanies only the first three reasons: one
+  redacted record with the commit (12 hex characters), the detector (a
+  Gitleaks rule id, an exact-value match of the provider key, or an exact-value
+  match of a run variable, by variable **name**), how the commit was obtained,
+  and, for `finding_on_source`, how many further findings there were (`more`,
+  1 to 999). For a restricted commit it names that commit and, when the worker
+  knew it, the earlier finding that made it restricted; with the commit alone it
+  reads "detector unavailable".
+
+**A path is never shown, and neither is a matched value or a scanner message.**
+The commit is not always the one that introduced the value, so a qualifier
+follows it when the worker could not tell:
+
+| Attribution | Shown after the commit |
+|---|---|
+| `commit_hit`, `detector_commit` | nothing: the commit was hit by the exact-value scan or reported by Gitleaks |
+| `object_history` | commit returned by object-history lookup |
+| `scanned_tip` | scanned tip, introducing commit unknown |
+| `path_change` | commit changes this path, introducing commit unknown |
+
+A qualified commit may be a later one (one that deletes or merges the value,
+or the scanned tip), not the one that added it.
+
+Where the owner sees it, from the same two fields:
+
+- the web run page's worker decision panel, as a **What was flagged** block;
+- `uzi run get` (`REMEDIATION_REASON`, `REMEDIATION_FINDING`) and the TUI
+  recovery pane;
+- `uzi run recovery` (a `remediation reason` line and, for a finding, a
+  `remediation finding` line per run; `--json` adds both fields to that run's
+  hold rows);
+- the `uzi run logs --follow` hold notice, which prints the same lines once.
+
+See [Retained recovery adoption failed](cli.md#retained-recovery-adoption-failed)
+for the exact lines.
+
+What this is not:
+
+- **Owner only.** Only the run owner's single-run read carries the fields. They
+  are never on a run list, a summary, the Slack run card or the worker's view,
+  and an admin who is not the run owner (including every admin run debug read)
+  sees none; the web page and `uzi run get` then show the "not shown" copy
+  below.
+- **It can lag the park, or be missing.** The worker sends the evidence with
+  the park, but the API stores it after it has acknowledged the park, so a read
+  made in that moment, or after a failed or timed-out write or an API restart
+  before it ran, shows no evidence. Every surface then shows the fallback
+  ("Reason not shown: not recorded for this hold, or visible to the run owner
+  only.", and "Finding not recorded (detector and commit unavailable)." for an
+  active reason without a record); a later read shows the evidence if it was
+  stored. A park never shows an earlier park's evidence. The same fallback
+  appears when the worker or API predates this feature, because the worker sends
+  the fields only after the API advertises the register feature
+  `recovery_detail_evidence_v1` (until the API is upgraded, parks carry none),
+  or when the worker could not classify the refusal.
+- **Only the two details.** A run with no detail, the #4058 predecessor
+  remediation hold, the unsupported-predecessor hold and `source_end_declined`
+  show no evidence block and keep their generic text.
+- **A variable name can appear; a value never does.** A name is kept only when
+  it passed the worker's checks and matches a secret delivery receipt of this
+  run (see [Run variables](run-env-vars.md)); otherwise it is omitted and the
+  rest of the record is kept. A malformed or out-of-range record is dropped
+  without refusing the park.
+- **Paths stay withheld everywhere.** The owner is told the kind, detector and
+  commit of a finding but not which file; that is a deliberate, owner-accepted
+  limit, not a missing field.
+- **Checkpoint holds stay on the feed.** A held checkpoint publication names
+  its reason and finding only in the worker's activity-feed line (see
+  [Publication withheld](run-health.md#publication-withheld)). The
+  `publication_withheld` health flag, its reason and its hint stay fixed text;
+  that is an owner-accepted limit.
+
+Design record: the
+[ADR-1197 #4918 amendment](../adr/1197-transient-recovery-park.md#amendment-2026-12-02-4918-a-reason-class-and-one-redacted-finding-on-secret-remediation-holds-diagnostics-only).
 
 A valid legacy budget-exhaustion renewal on an upgraded worker records its raw
 owner baseline before recovery work. If adoption then fails, the next owner

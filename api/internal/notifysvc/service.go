@@ -132,6 +132,11 @@ func New(q Store, slack Slacker, cap int, logger *slog.Logger) *Service {
 // and PublishPersisted) and by the Redeliverer; callers need not set it. The notifier
 // classifies a Slack delivery by it (PRD #4849). It is never part of durableRender: the row
 // already stores its own kind, so the stored render JSON stays unchanged.
+//
+// NotificationID and RunID are the notifications row's id and run_id (uuid.Nil = none), set by
+// publish and by the Redeliverer like Kind, and never part of durableRender either. The notifier's
+// quiet-hours deferral (PRD #4850) writes its row from them, so the row never needs the
+// notifications row to still exist when the summary is drained (publish prunes it first).
 type SlackRender struct {
 	Title      string
 	Body       string
@@ -145,6 +150,9 @@ type SlackRender struct {
 	CodexAccount *CodexAccountFence
 	DeliveryID   uuid.UUID
 	Kind         string
+
+	NotificationID uuid.UUID
+	RunID          uuid.UUID
 }
 
 // durableRender is the persisted form of a SlackRender (notifications.slack_render). It is
@@ -318,6 +326,11 @@ func (s *Service) publish(ctx context.Context, row store.Notification, n Notific
 		if durable {
 			r.DeliveryID = row.ID
 		}
+		r.NotificationID = row.ID
+		r.RunID = uuid.Nil
+		if row.RunID.Valid {
+			r.RunID = row.RunID.Bytes
+		}
 		s.slack.PublishNotification(n.UserID, r)
 	}
 }
@@ -414,3 +427,8 @@ func (s *Service) NotifyEarlyReset(ctx context.Context, userID, secretID uuid.UU
 // DM went out. It lives here with the other notifications-row vocabulary; the slacksvc notifier
 // passes it to MarkNotificationSlackDelivered.
 const SlackSuppressedReasonPreference = "preference"
+
+// SlackSuppressedReasonQuiet is the reason a durable row is settled with when quiet hours deferred
+// its DM into the owner's "While you were away" summary instead of posting it (PRD #4850). The same
+// statement that settles the row writes the deferred item, so a redelivery never posts it.
+const SlackSuppressedReasonQuiet = "preference_quiet"

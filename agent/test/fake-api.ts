@@ -2531,6 +2531,14 @@ export class FakeApi {
         RUNNING_REPORT_SOURCES.has(owned.status))
         this.ownershipByRun.set(runId, { ...owned, status: "running" });
     }
+    // Issue #4917 (opt-in, modelCrossCheckRunningRule): an ACCEPTED awaiting_approval report moves the
+    // row the ownership probe reads to awaiting_approval, as the running flip above does for running.
+    // Only the statuses listed here are modelled; no claim is made about any status the api refuses.
+    if (body.status === "awaiting_approval" && this.modelCrossCheckRunningRule) {
+      const owned = this.ownershipByRun.get(runId);
+      if (owned?.httpStatus === 200 && owned.status !== undefined && AWAITING_APPROVAL_REPORT_SOURCES.has(owned.status))
+        this.ownershipByRun.set(runId, { ...owned, status: "awaiting_approval" });
+    }
     this.timeline.push({ type: "state", runId, status: body.status, ...(body.plan_md !== undefined ? { plan_md: body.plan_md } : {}) });
     // Issue #1604: the server's release (or give-up clear) ends a pending switch.
     // A release also fences the released claim: its later receipts are refused as `released`.
@@ -2658,6 +2666,10 @@ export type ApplyScript =
 
 /** Row statuses the api's SetRunRunning moves to `running` (runtime.sql). */
 const RUNNING_REPORT_SOURCES = new Set(["claimed", "awaiting_approval", "awaiting_input", "awaiting_followup"]);
+
+/** Row statuses the fake moves to `awaiting_approval` when it accepts an awaiting_approval report
+ *  (issue #4917, under modelCrossCheckRunningRule). */
+const AWAITING_APPROVAL_REPORT_SOURCES = new Set(["claimed", "running", "queued", "awaiting_input", "awaiting_followup", "awaiting_approval"]);
 
 /** The cross-check lanes of the running rule. `gated` and `required` are the human-gated lanes
  *  (required without auto_approve); `required_auto` and `ordinary` exist so the rule can be stated

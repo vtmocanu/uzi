@@ -55,7 +55,7 @@ type evalConfirmRequest struct {
 func newEvalCmd(env Env, gf *globalFlags) *cobra.Command {
 	eval := &cobra.Command{Use: "eval", Short: "Evaluate a run configuration on an open issue"}
 	eval.AddCommand(newEvalCreateCmd(env, gf), newEvalConfirmCmd(env, gf), newEvalGetCmd(env, gf), newEvalPatchCmd(env, gf),
-		newEvalListCmd(env, gf), newEvalPublicationCmd(env, gf), newEvalCompareCmd(env, gf), newEvalWeightsCmd(env, gf),
+		newEvalListCmd(env, gf), newEvalHoldoutCmd(env, gf), newEvalPublicationCmd(env, gf), newEvalCompareCmd(env, gf), newEvalWeightsCmd(env, gf),
 		newEvalActionCmd(env, gf, "report", "Report trials and candidate outcomes", http.MethodGet, "/report"),
 		newEvalActionCmd(env, gf, "cancel", "Stop this eval or revoke its draft publication", http.MethodPost, "/cancel"),
 		newEvalActionCmd(env, gf, "delete", "Delete a draft or finished eval", http.MethodDelete, ""))

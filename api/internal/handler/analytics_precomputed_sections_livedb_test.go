@@ -221,7 +221,7 @@ func TestAllTimeStoredBytesMatchLiveRouteLiveDB(t *testing.T) {
 			if err := json.Unmarshal(got, &doc); err != nil {
 				t.Fatalf("%s %s: decode stored document: %v", a.section, a.v.key, err)
 			}
-			supWantKinds(t, "stored "+a.v.key, doc, supFiveKinds)
+			supWantKinds(t, "stored "+a.v.key, doc, supKinds)
 			for _, kind := range []string{"cross_check", "judge"} {
 				if k := supKind(t, "stored "+a.v.key, doc, kind); k.Failed < 1 || k.Latest == nil {
 					t.Fatalf("stored %s: %s = %+v, want a non-zero failed count and a latest failure", a.v.key, kind, k)

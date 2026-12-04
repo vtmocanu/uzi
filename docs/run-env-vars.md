@@ -174,6 +174,25 @@ terminal preservation packs, recovery archives and the preserved patch.
   final push the run fails as `push_secret_blocked`; a checkpoint hit is held by
   the existing secret-remediation hold. A secret that is a common word can
   trigger this; pick a longer value.
+- When a held checkpoint's first finding is a run-variable match, the run's activity feed
+  says which variable, for example
+  `checkpoint publish skipped: secret_remediation_pending (finding_on_source: exact-value match of run variable API_TOKEN, commit 1a2b3c4d5e6f, scanned tip, introducing commit unknown)`.
+  It names the reason class, the variable **name** (only one of this run's secret
+  variables; the line reads `exact-value match of a run variable` when a name cannot be
+  shown) and a 12-character commit, never the value or a path. The commit
+  is not always the one that added the value, so a qualifier follows it when the
+  worker could not tell:
+  - no qualifier: the matched object is itself a commit;
+  - `commit returned by object-history lookup`: the first commit the bounded
+    history lookup returned for the matched object;
+  - `scanned tip, introducing commit unknown`: that lookup returned nothing or
+    did not finish, so the commit is the scanned tip;
+  - `commit changes this path, introducing commit unknown`: the match was in a
+    path name, and the commit changes that path.
+
+  The same detector and qualifiers appear in the evidence of an adoption-refusal
+  park; see [What held the adoption](run-recovery-wait.md#retained-recovery-adoption-failed)
+  and [Publication withheld](run-health.md#publication-withheld).
 - The scan **fails closed**. If it cannot prove a range clean (a timeout, an
   unreadable range, a scanner error, or the run's secret history cannot be
   looked up), a checkpoint, pack or recovery upload is withheld and retried
@@ -221,8 +240,14 @@ terminal preservation packs, recovery archives and the preserved patch.
   inference evidence, and a proposal's repo path and id pass the run's redactor
   (a quoted path is decoded first). Park and recovery reports carry only fixed
   values (cause and reason codes, counts, SHAs, booleans, rate-limit type and
-  reset time), never run variables. Judge and task-review runs never receive
-  variables.
+  reset time), never run variables, with one exception: the evidence of a
+  `retained_recovery_adoption_failed` park held for secret remediation can
+  name one of the run's secret variables by its **name**, never its value or a
+  path. The API keeps the name only when it matches a secret delivery receipt of
+  that run (otherwise the name is omitted and the rest of the record kept), and
+  shows it only to the run owner on the single-run read; see
+  [What held the adoption](run-recovery-wait.md#retained-recovery-adoption-failed).
+  Judge and task-review runs never receive variables.
 - A worker that must look up a finished run's secrets is served them only while
   the run is active or a publication of its work is still in flight. A cross-check
   child is served only while its check is open and before its deadline, or while

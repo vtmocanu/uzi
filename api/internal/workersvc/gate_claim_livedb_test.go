@@ -1,7 +1,6 @@
 package workersvc
 
 import (
-	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -11,7 +10,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -338,51 +336,24 @@ func TestGateClaimEveryCommitErrorIsUncertainLiveDB(t *testing.T) {
 	}
 }
 
-// failScopeStore fails the scope-settle step of the server-side reject fan-out, recording each
-// call and the run status a separate connection saw at that moment.
-type failScopeStore struct {
-	*store.Queries
-	pool  *pgxpool.Pool
-	mu    sync.Mutex
-	calls []scopeSettleCall
-}
-
-type scopeSettleCall struct {
-	run         uuid.UUID
-	disposition string
-	statusSeen  string
-}
-
-func (s *failScopeStore) SettleScopeInputDisposition(ctx context.Context, arg store.SettleScopeInputDispositionParams) (int64, error) {
-	var status string
-	if err := s.pool.QueryRow(ctx, `SELECT status FROM runs WHERE id = $1`, arg.RunID).Scan(&status); err != nil {
-		status = "read error: " + err.Error()
-	}
-	s.mu.Lock()
-	s.calls = append(s.calls, scopeSettleCall{run: arg.RunID, disposition: arg.Disposition.String, statusSeen: status})
-	s.mu.Unlock()
-	return 0, errors.New("scope settle unavailable")
-}
-
 func TestGateClaimServerSideRejectFanOutRunsAfterCommitLiveDB(t *testing.T) {
 	f := newGateFix(t, 3)
 	f.staleWorker()
 	run := f.gatedRun()
 	f.exec(`UPDATE runs SET scope_ceiling = 1 WHERE id = $1`, run)
+	f.exec(`INSERT INTO run_user_inputs (run_id, kind, body) VALUES ($1, 'scope', 'narrow it')`, run)
 	f.gcAnchor(run, "g1", "open", 1, 1)
 	claim := f.gcClaim(run, "g1", 1, "reject", "open")
 
-	fs := &failScopeStore{Queries: f.q, pool: f.pool}
-	svc := New(fs, newBox(t), testParams())
-	svc.SetTxBeginner(f.pool)
 	bc := &gateBcast{}
-	svc.SetBroadcaster(bc)
+	f.svc.SetBroadcaster(bc)
+	defer f.svc.SetBroadcaster(nil)
 	ra := f.gcAnchorRow(run)
-	res, err := svc.SubmitInputWithOptions(f.ctx, f.userID, run, "reject_plan", "no", nil, SubmitInputOptions{
+	res, err := f.svc.SubmitInputWithOptions(f.ctx, f.userID, run, "reject_plan", "no", nil, SubmitInputOptions{
 		Precondition: SlackGatePrecondition(ra.ChannelID, ra.RootTs, "g1", 1, claim), ClientRef: claim,
 	})
 	if err != nil || !res.ServerSide {
-		t.Fatalf("a failing fan-out step must not fail the committed reject: %+v, %v", res, err)
+		t.Fatalf("a committed reject must succeed: %+v, %v", res, err)
 	}
 	if got := bc.seen(); len(got) != 1 || got[0] != "failed" {
 		t.Fatalf("fan-out broadcasts = %v, want one failed on the outer service", got)
@@ -390,10 +361,15 @@ func TestGateClaimServerSideRejectFanOutRunsAfterCommitLiveDB(t *testing.T) {
 	if r := f.row(run); r.status != "failed" {
 		t.Fatalf("run = %+v", r)
 	}
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if len(fs.calls) != 1 || fs.calls[0].run != run || fs.calls[0].disposition != "declined" || fs.calls[0].statusSeen != "failed" {
-		t.Fatalf("scope settle must run once after commit with declined: %+v", fs.calls)
+	// The scope audit row is settled inside the broadcast claim statement (#4868), after the
+	// reject committed, and the marker is gone once the fan-out finished.
+	var disposition string
+	if err := f.pool.QueryRow(f.ctx, `SELECT coalesce(disposition, 'pending') FROM run_user_inputs WHERE run_id = $1 AND kind = 'scope'`, run).Scan(&disposition); err != nil || disposition != "declined" {
+		t.Fatalf("scope disposition = %q (%v), want declined", disposition, err)
+	}
+	var pending bool
+	if err := f.pool.QueryRow(f.ctx, `SELECT EXISTS (SELECT 1 FROM server_side_reject_fanouts WHERE run_id = $1)`, run).Scan(&pending); err != nil || pending {
+		t.Fatalf("fan-out marker pending = %v (%v), want finished", pending, err)
 	}
 }
 

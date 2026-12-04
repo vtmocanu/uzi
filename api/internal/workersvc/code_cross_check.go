@@ -90,9 +90,11 @@ func (s *Service) SubmitCodeCrossCheck(ctx context.Context, worker store.Worker,
 		return result, e
 	}
 	// Only the immutable retry/recover handling above and the lead's frozen binding are read before
-	// the create transaction. Whether a provider-bound lead (or a selected source) has a checker lane
-	// is decided once, in the create transaction under the shared secret-mutation lock
-	// (checkerLaneDecision); the closure re-asserts this binding against the locked lead.
+	// the create transaction. The checker lane is decided once, in the create transaction under the
+	// shared secret-mutation lock (checkerLaneDecision), from the owner's sources and the checker's
+	// engine: the lane no longer reads the lead's binding. The closure only re-asserts the binding
+	// read here against the locked lead, as a fail-closed fence (a lead whose binding changed between
+	// the read and the lock is refused).
 	leadProviderBound := providerBoundRun(owned)
 	_, err = s.createRunResolved(ctx, lead.UserID, &harness, func(q Store, resolved resolvedHarness) (store.Run, error) {
 		txq, ok := q.(*store.Queries)
@@ -106,7 +108,8 @@ func (s *Service) SubmitCodeCrossCheck(ctx context.Context, worker store.Worker,
 			return store.Run{}, ErrCrossCheckRefused
 		}
 		if providerBoundRun(locked) != leadProviderBound {
-			// The lane decision was taken over a different lead binding: Refused.
+			// The lead's binding changed after it was read: fail closed (the lane decision itself does not
+			// read the binding).
 			return store.Run{}, ErrProviderLaneUnsupported
 		}
 		prior, e := txq.GetCodeCrossCheck(ctx, leadID)
@@ -159,7 +162,7 @@ func (s *Service) SubmitCodeCrossCheck(ctx context.Context, worker store.Worker,
 		}
 		result, e = txq.InsertCodeCrossCheck(ctx, store.InsertCodeCrossCheckParams{LeadRunID: leadID, CheckerRunID: child.ID, BaseCommit: base, HeadCommit: head, CandidateDigest: digest, CodeContext: contextBytes, GuidanceText: frozen.GuidanceText.String, RepoInstructionsCommit: frozen.RepoInstructionsCommit, RepoInstructionsEnabled: frozen.RepoInstructionsEnabled, RepoInstructionsText: frozen.RepoInstructionsText.String, DeadlineAt: pgtype.Timestamptz{Time: s.now().Add(timeout), Valid: true}})
 		return child, e
-	}, harnessCreationOrigin{CheckerLane: true, LeadProviderBound: leadProviderBound}) // checkerLaneDecision, under the shared secret lock.
+	}, harnessCreationOrigin{CheckerLane: true}) // checkerLaneDecision, under the shared secret lock.
 	if errors.Is(err, retry) {
 		return result, nil
 	}

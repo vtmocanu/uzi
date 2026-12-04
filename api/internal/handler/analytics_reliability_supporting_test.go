@@ -25,7 +25,7 @@ func TestSupportingReliabilityOrderCoversSupportingKinds(t *testing.T) {
 	if !slices.Equal(slices.Sorted(slices.Values(order)), slices.Sorted(slices.Values(want))) {
 		t.Fatalf("fixed order %v is not a permutation of runkind.Supporting() %v", order, want)
 	}
-	pinned := []string{"cross_check", "judge", "chat", "eval_trial", "eval_grade"}
+	pinned := []string{"cross_check", "judge", "chat", "eval_trial", "eval_grade", "eval_holdout"}
 	if !slices.Equal(order, pinned) {
 		t.Fatalf("fixed order = %v, want %v", order, pinned)
 	}
@@ -37,10 +37,11 @@ func TestSupportingReliabilityKindsSelection(t *testing.T) {
 		in   []string
 		want []string
 	}{
-		{"default (every kind)", runkind.All(), []string{"cross_check", "judge", "chat", "eval_trial", "eval_grade"}},
-		{"supporting", runkind.Supporting(), []string{"cross_check", "judge", "chat", "eval_trial", "eval_grade"}},
+		{"default (every kind)", runkind.All(), []string{"cross_check", "judge", "chat", "eval_trial", "eval_grade", "eval_holdout"}},
+		{"supporting", runkind.Supporting(), []string{"cross_check", "judge", "chat", "eval_trial", "eval_grade", "eval_holdout"}},
 		{"cross_check only", []string{runkind.CrossCheck}, []string{"cross_check"}},
 		{"eval_grade only", []string{runkind.EvalGrade}, []string{"eval_grade"}},
+		{"eval_holdout only", []string{runkind.EvalHoldout}, []string{"eval_holdout"}},
 		{"delivery", runkind.Delivery(), []string{}},
 		{"mixed", []string{runkind.Issue, runkind.Chat, runkind.Job, runkind.EvalTrial}, []string{"chat", "eval_trial"}},
 		{"none", nil, []string{}},

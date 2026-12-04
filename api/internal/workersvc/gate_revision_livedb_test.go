@@ -65,6 +65,8 @@ func newGateFix(t *testing.T, maxRefusals int) *gateFix {
 	svc := New(q, box, params)
 	svc.SetVault(vault.NewPostgres(box, pool))
 	svc.SetTxBeginner(pool)
+	// A Slack reconcile may start a detached reject replay (#4868); finish it before the pool closes.
+	t.Cleanup(svc.rejectReplayWG.Wait)
 	f := &gateFix{t: t, ctx: ctx, pool: pool, q: q, svc: svc, userID: uuid.New(), repoID: uuid.New()}
 
 	connID := uuid.New()

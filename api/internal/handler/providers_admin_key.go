@@ -75,6 +75,9 @@ func (h *Handler) AdminPutOperatorKey(w http.ResponseWriter, r *http.Request) {
 	// Only the plain byte copy is zeroed; req.Key, the trimmed string and the raw body buffer are Go
 	// strings or buffers that are not cleared.
 	plain := []byte(key)
+	// A fixed key-shape category (issue #4948), computed before the zeroing below; the response carries
+	// the category and never the key, and the audit line below does not carry it.
+	keyShape := providers.KeyShapeWarning(plain)
 	sealed, err := operatorkey.Seal(h.box, id, plain)
 	for i := range plain {
 		plain[i] = 0
@@ -126,7 +129,11 @@ func (h *Handler) AdminPutOperatorKey(w http.ResponseWriter, r *http.Request) {
 		action = "admin_key_replace"
 	}
 	auditProvider(action, actor.ID, id, "key_id", keyID, "key_rev", keyRev)
-	httpx.JSON(w, http.StatusOK, map[string]any{"provider": adminSharedProviderDTO(row)})
+	body := map[string]any{"provider": adminSharedProviderDTO(row)}
+	if keyShape != "" {
+		body["key_shape_warning"] = keyShape
+	}
+	httpx.JSON(w, http.StatusOK, body)
 }
 
 // AdminPatchOperatorKeyEnabled is PATCH /api/admin/providers/{id}/key/enabled {enabled}: disables or

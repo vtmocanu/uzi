@@ -278,8 +278,16 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if err != nil {
 		return View{}, mapNotFound(err)
 	}
+	issueChecked := false
 	var observed publicationObservation
 	if pre.Status == "draft" && pre.Revision == revision {
+		deleting, err := holdoutDeleteRequested(ctx, s.db, id)
+		if err != nil {
+			return View{}, err
+		}
+		if deleting {
+			return View{}, ErrHoldoutTeardown
+		}
 		repo, err := getOwnedRepo(ctx, s.q, ownerID, pre.RepoID)
 		if err != nil {
 			return View{}, err
@@ -287,6 +295,7 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 		if _, err := s.openIssue(ctx, ownerID, repo, pre.IssueIid); err != nil {
 			return View{}, err
 		}
+		issueChecked = true
 		var prior storedAdmission
 		if err := json.Unmarshal(pre.AdmissionSummary, &prior); err != nil {
 			return View{}, err
@@ -313,6 +322,9 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
 		return View{}, err
 	}
+	if err := store.LockSettingsAdmission(ctx, tx); err != nil {
+		return View{}, err
+	}
 	q := s.q.WithTx(tx)
 	if err := store.LockSecretMutationShared(ctx, tx, ownerID); err != nil {
 		return View{}, err
@@ -320,7 +332,7 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if err := q.LockEvalOwner(ctx, ownerID); err != nil {
 		return View{}, err
 	}
-	if pre.Status == "draft" && pre.Revision == revision {
+	if issueChecked {
 		if _, err := q.GetEvalPublicationScope(ctx, store.GetEvalPublicationScopeParams{OwnerUserID: ownerID, RepoID: pre.RepoID}); err != nil {
 			return View{}, mapNotFound(err)
 		}
@@ -331,6 +343,18 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	}
 	if row.Revision != revision {
 		return View{}, ErrRevisionConflict
+	}
+	if row.Status == "draft" {
+		if !issueChecked {
+			return View{}, ErrAdmissionChanged
+		}
+		deleting, err := holdoutDeleteRequested(ctx, tx, id)
+		if err != nil {
+			return View{}, err
+		}
+		if deleting {
+			return View{}, ErrHoldoutTeardown
+		}
 	}
 	if err := s.checkGradingConsent(ctx, q, row, confirmGrading, confirmCrossGrading, len(confirmPairwise) > 0 && confirmPairwise[0]); err != nil {
 		return View{}, err
@@ -360,6 +384,10 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 			}
 			return view, tx.Commit(ctx)
 		}
+	}
+	holdout, err := checkHoldoutConfirmation(ctx, tx, q, row)
+	if err != nil {
+		return View{}, err
 	}
 	hasEnv, err := hasRepoEnv(ctx, tx, ownerID, row.RepoID)
 	if err != nil {
@@ -398,7 +426,15 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 			return View{}, err
 		}
 	}
-	row, err = q.ConfirmEval(ctx, store.ConfirmEvalParams{ID: id, OwnerUserID: ownerID, Revision: revision})
+	if holdout.VerificationAttemptID != uuid.Nil {
+		row, err = q.ConfirmEvalWithHoldout(ctx, store.ConfirmEvalWithHoldoutParams{
+			ID: id, OwnerUserID: ownerID, Revision: revision,
+			HoldoutVersion:               pgtype.Int4{Int32: holdout.Version, Valid: true},
+			HoldoutVerificationAttemptID: pgconv.UUID(holdout.VerificationAttemptID),
+		})
+	} else {
+		row, err = q.ConfirmEval(ctx, store.ConfirmEvalParams{ID: id, OwnerUserID: ownerID, Revision: revision})
+	}
 	if err != nil {
 		return View{}, err
 	}
@@ -408,7 +444,7 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 		}
 	}
 	var stopped bool
-	if admission.Grading != nil && admission.Grading.MaxPairwiseRuns > 0 && row.SpendThresholdUsd.Valid {
+	if (admission.Grading != nil && admission.Grading.MaxPairwiseRuns > 0 || row.HoldoutVersion.Valid) && row.SpendThresholdUsd.Valid {
 		stopped, err = s.stopGradedEvalAtSpendThreshold(ctx, tx, q, row)
 		if err != nil {
 			return View{}, err
@@ -494,6 +530,9 @@ func (s *Service) getView(ctx context.Context, db store.DBTX, q *store.Queries, 
 
 func loadView(ctx context.Context, db store.DBTX, row store.Eval) (View, error) {
 	view := View{ID: row.ID, Revision: row.Revision, Status: row.Status, FailureReason: row.FailureReason.String}
+	if row.FinishedAt.Valid {
+		view.FinishedAt = &row.FinishedAt.Time
+	}
 	if err := json.Unmarshal(row.AdmissionSummary, &view.AdmissionSummary); err != nil {
 		return View{}, fmt.Errorf("read eval admission summary: %w", err)
 	}

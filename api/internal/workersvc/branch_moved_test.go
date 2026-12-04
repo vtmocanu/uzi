@@ -25,12 +25,20 @@ func TestSetStateFailedBranchMovedKindRegistry(t *testing.T) {
 			fs, svc, wkr := limitParkFixture(t, run)
 			moved := true
 			reason := branchMovedCanonical
-			_, _, err := svc.SetState(context.Background(), wkr, run.ID, StateRequest{
+			_, applied, err := svc.SetState(context.Background(), wkr, run.ID, StateRequest{
 				State: "failed", FailureReason: &reason, BranchMoved: &moved,
 			})
 			if kind == runkind.Job {
 				if !errors.Is(err, ErrMissingClaimGeneration) || fs.supersededByWorker != nil {
 					t.Fatalf("job protocol guard: %v", err)
+				}
+				return
+			}
+			if kind == runkind.EvalHoldout {
+				// Holdout verification settles through its dedicated custody protocol.
+				if !errors.Is(err, ErrInvalidState) || applied || fs.supersededByWorker != nil || fs.setFailed != nil {
+					t.Fatalf("eval holdout protocol guard: err=%v applied=%v superseded=%t failed=%t",
+						err, applied, fs.supersededByWorker != nil, fs.setFailed != nil)
 				}
 				return
 			}

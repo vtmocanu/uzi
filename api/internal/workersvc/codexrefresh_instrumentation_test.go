@@ -29,6 +29,7 @@ import (
 type captureRecord struct {
 	msg   string
 	attrs map[string]slog.Value
+	level slog.Level
 }
 
 // captureHandler is a minimal slog.Handler that records every record for later assertion.
@@ -48,7 +49,7 @@ func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
 		return true
 	})
 	h.mu.Lock()
-	h.records = append(h.records, captureRecord{msg: r.Message, attrs: attrs})
+	h.records = append(h.records, captureRecord{msg: r.Message, attrs: attrs, level: r.Level})
 	h.mu.Unlock()
 	return nil
 }

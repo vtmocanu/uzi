@@ -14,6 +14,8 @@ const publicationContext: CheckpointPublicationContext = {
 };
 const ACK = { ok: true, body: { published: true } };
 const FAIL = { ok: false, httpStatus: 500 };
+/** The methods only a confirmed publication reaches (the `res.ok && published === true` branch). */
+const CONFIRM_STEPS = ["noteCheckpointPublished", "reconcileConfirmedOwed", "triggerLiveSettle"] as const;
 
 /** Hand-driven response body for the real-client path: pulls on demand and records the source cancel hook. */
 interface RealAck { stream: ReadableStream<Uint8Array>; cancelled: () => boolean }
@@ -41,6 +43,10 @@ function start(opts: {
   hangUntilAbort?: boolean;
   /** Opt in: the fake publish throws this after draining the pack. */
   throwError?: unknown;
+  /** Opt in: the attempted-tip ledger already holds this tip when the publish starts. */
+  attemptedTip?: string;
+  /** Opt in: these feed-dedupe keys were already reported before the publish starts. */
+  reportedOutcomes?: readonly string[];
 } = {}) {
   const abort = new AbortController();
   const git = new GitCache("/unused", nullLogger());
@@ -60,6 +66,13 @@ function start(opts: {
     checkpointRemediationHold: () => Promise<boolean>;
     publishCheckpointOutcome: (flight: unknown, bare: string, branch: string, overlay: undefined, signal: AbortSignal) => Promise<unknown>;
   };
+  // The steps only a CONFIRMED publication runs, counted by calling through to the real ones.
+  const confirmCalls: string[] = [];
+  const confirmSeam = runner as unknown as Record<(typeof CONFIRM_STEPS)[number], (...args: unknown[]) => unknown>;
+  for (const step of CONFIRM_STEPS) {
+    const original = confirmSeam[step];
+    confirmSeam[step] = (...args: unknown[]) => { confirmCalls.push(step); return original.apply(runner, args); };
+  }
   let ownership = 0, guards = 0, requests = 0, producers = 0, cancels = 0;
   const streams: Readable[] = [];
   const attemptSignals: Array<AbortSignal | undefined> = [];
@@ -135,8 +148,8 @@ function start(opts: {
     if (msg === "checkpoint publish retry") retryLogs.push({ attempt: fields?.attempt, backoff_ms: fields?.backoff_ms });
   } };
   const flight = { cancel: abort, steering: { lifecycleSignal: () => abort.signal }, runId: "retry", runKind: "issue", barePath: "bare", branch: "branch", lastCheckpointRefTip: "OLD",
-    lastAttemptedCheckpointRefTip: undefined as string | undefined,
-    providerKeyForms: [], reportedPublishOutcomes: new Set<string>(), runLog,
+    lastAttemptedCheckpointRefTip: opts.attemptedTip as string | undefined,
+    providerKeyForms: [], reportedPublishOutcomes: new Set<string>(opts.reportedOutcomes ?? []), runLog,
     batcher: { emit: (value: unknown) => feed.push(value) } };
   let settled = false;
   const done = seam.publishCheckpointOutcome(flight, "bare", "branch", undefined, abort.signal)
@@ -146,7 +159,8 @@ function start(opts: {
     });
   return { done, flight, feed, streams, bytes, attemptSignals, events, retryLogs, resolveExit,
     get settled() { return settled; }, get ackCancelled() { return ack?.cancelled() ?? false; },
-    get requests() { return requests; }, get producers() { return producers; }, get cancels() { return cancels; } };
+    get requests() { return requests; }, get producers() { return producers; }, get cancels() { return cancels; },
+    get confirmCalls() { return [...confirmCalls]; } };
 }
 
 async function exercise(opts: Parameters<typeof start>[0] = {}) {
@@ -290,6 +304,62 @@ it("transport throw is ambiguous and never retried", async () => {
   const r = await exercise({ throws: true });
   assert.equal(r.requests, 1);
   assert.equal(r.flight.lastAttemptedCheckpointRefTip, TIP);
+});
+
+// issue #4910: when its one checkpoint-publish slot (later also its scratch budget) is taken, the api
+// drains the upload and answers HTTP 200 {"published":false,"ref":"","skipped":"busy"}: a 2xx
+// best-effort skip, never a 429/503. The worker must treat it as a definitive "not published".
+const BUSY = { ok: true, body: { published: false, ref: "", skipped: "busy" } };
+const outcomeOf = (outcome: unknown) => outcome as { published?: boolean; reason?: string };
+
+it("busy skip names `busy` on the feed as exactly `checkpoint publish skipped: busy`", async () => {
+  const r = await exercise({ responses: [BUSY] });
+  assert.deepEqual(r.feed, [{ kind: "status", agent: "worker", payload: { text: "checkpoint publish skipped: busy" } }]);
+  assert.deepEqual(r.outcome, { published: false, reason: "skipped", skipLabel: "busy" });
+});
+
+it("busy skip with no prior attempt is one request, is not published and records no tip", async () => {
+  const r = await exercise({ responses: [BUSY] });
+  assert.equal(r.requests, 1, "a 2xx skip is never retried");
+  assert.equal(outcomeOf(r.outcome).published, false);
+  assert.equal(outcomeOf(r.outcome).reason, "skipped");
+  assert.equal(r.flight.lastCheckpointRefTip, "OLD");
+  assert.equal(r.flight.lastAttemptedCheckpointRefTip, undefined);
+});
+
+it("a 503 then busy keeps the attempted tip the 503 recorded and never confirms", async () => {
+  const r = await exercise({ responses: [{ ok: false, httpStatus: 503 }, BUSY] });
+  assert.equal(r.requests, 2, "the 5xx is retried once, the 2xx busy ends the loop");
+  assert.deepEqual(r.bytes, ["exact-pack", "exact-pack"]);
+  assert.equal(outcomeOf(r.outcome).published, false);
+  assert.equal(outcomeOf(r.outcome).reason, "skipped");
+  assert.equal(r.flight.lastCheckpointRefTip, "OLD");
+  // The 503 is ambiguous (the broker may have taken the push before the answer was lost); busy
+  // says nothing about that earlier request, so it does not clear the attempted tip.
+  assert.equal(r.flight.lastAttemptedCheckpointRefTip, TIP);
+  assert.deepEqual(r.confirmCalls, []);
+  const feed = JSON.stringify(r.feed);
+  assert.doesNotMatch(feed, /publish failed/);
+  assert.doesNotMatch(feed, /recovered/);
+});
+
+it("busy leaves a pre-set attempted tip unchanged", async () => {
+  const prior = "b".repeat(40);
+  const r = await exercise({ responses: [BUSY], attemptedTip: prior });
+  assert.equal(r.requests, 1);
+  assert.equal(outcomeOf(r.outcome).reason, "skipped");
+  assert.equal(r.flight.lastAttemptedCheckpointRefTip, prior, "neither cleared nor replaced by this publish's tip");
+  assert.equal(r.flight.lastCheckpointRefTip, "OLD");
+});
+
+it("no confirm call follows busy, even when a failure line is already on the feed", async () => {
+  // A confirmed publish after a surfaced failure would reconcile, settle and announce the recovery
+  // while clearing the dedupe set; a busy skip must do none of that.
+  const r = await exercise({ responses: [BUSY], reportedOutcomes: ["http:500"] });
+  assert.deepEqual(r.confirmCalls, []);
+  assert.equal(r.flight.lastCheckpointRefTip, "OLD");
+  assert.ok(r.flight.reportedPublishOutcomes.has("http:500"), "the earlier failure stays deduped");
+  assert.doesNotMatch(JSON.stringify(r.feed), /recovered/);
 });
 
 const ACK_CAP = 64 * 1024;

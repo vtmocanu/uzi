@@ -947,3 +947,31 @@ A create settles to `not_published` and clears its live pointer. An update stays
 `live` at the prior tip and keeps its first-publication time. A crash before
 recording this evidence, an ambiguous database write or any actual interrupted
 send retains the existing reconcile-only behavior.
+
+## Amendment (2026-12-02, #4910)
+
+The broker's object store for a terminal preservation is request-scoped disk scratch instead
+of memory, and the prepared terminal pack owns the open store until after the send (see
+[ADR-0122](0122-checkpoint-push-broker.md), "Extension (2026-12-02, #4910)"). The route is
+still production-dark (no shipped worker advertises the capability), so these answers are
+exercised by tests, not by production traffic. The answers below change; the slot pool and
+everything else in this ADR do not.
+
+- **A second source of `busy`.** Besides the pre-body slot refusal (429 `busy`,
+  `Retry-After: 5`, before the body is read), a terminal-preservation request can now get the
+  **same** 429 `busy`, with the same `Retry-After: 5` and body, **after** its body is read,
+  when the broker's disk scratch refuses it: the process-wide scratch budget is exhausted or
+  degraded, the request passes its per-request budget, or a fetched base pack declares more
+  than 500,000 objects. It is answered during preparation, before the invoke marker and the
+  terminal binding are written, so no row, marker or binding exists for a refused request.
+- **A recorded disk error is not a definitive refusal.** An I/O error from the scratch disk
+  that the broker records (not a missing file, and not `ENOSPC`, which is the budget refusal),
+  including one raised by a read after the fetch (the prior-ref read, the connectivity walk,
+  the CI config tree guard), answers `forge_unavailable` (503, `Retry-After: 30`), which is
+  retryable. It does not become a definitive `tree_mismatch`, `root_unreachable`,
+  `pack_invalid` or other refusal reason, whatever else the failing call matched.
+- **Contract change for the walk limit.** The fetched-object cap counts the union of the
+  depth-1 base snapshots. A tip whose fetched bases alone exceed 500,000 objects was refused
+  with the definitive 422 `walk_too_large` and now gets the retryable 429 `busy`. A tip that
+  exceeds 500,000 objects only because of the worker's pack is still refused with 422
+  `walk_too_large`.

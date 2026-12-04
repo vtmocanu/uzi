@@ -1,11 +1,13 @@
 package evalsvc
 
 import (
+	"context"
 	"errors"
 	"testing"
 
 	"github.com/google/uuid"
 
+	"github.com/vtmocanu/uzi/api/internal/evalsvc/evalsvctest"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -49,6 +51,12 @@ func claimLifecycleGrade(t *testing.T, f artifactFixture, id uuid.UUID) {
 	gradeLifecycleExec(t, f, `UPDATE eval_gradings SET claiming_registration_nonce=$2 WHERE run_id=$1`, id, f.worker.SnapshotRegisterNonce)
 }
 
+func gradeLifecycleSettled(ctx context.Context, f artifactFixture, id uuid.UUID) (bool, error) {
+	var finished bool
+	err := f.pool.QueryRow(ctx, "SELECT finished_at IS NOT NULL FROM eval_gradings WHERE run_id=$1", id).Scan(&finished)
+	return finished, err
+}
+
 func TestGradeLifecycleReconciliationLiveDB(t *testing.T) {
 	for _, tc := range []struct {
 		name, status, reason string
@@ -73,7 +81,9 @@ func TestGradeLifecycleReconciliationLiveDB(t *testing.T) {
 			} else {
 				gradeLifecycleExec(t, f, `UPDATE runs SET status='failed',finished_at=now() WHERE id=$1`, id)
 			}
-			if err := f.svc.Maintain(t.Context()); err != nil {
+			if err := evalsvctest.MaintainUntil(t.Context(), f.svc.Maintain, func(ctx context.Context) (bool, error) {
+				return gradeLifecycleSettled(ctx, f, id)
+			}); err != nil {
 				t.Fatal(err)
 			}
 			var status, reason, evalStatus string

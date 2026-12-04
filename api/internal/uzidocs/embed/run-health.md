@@ -181,6 +181,19 @@ From the CLI, the same action is `uzi run extend <run-id> --by 2h`
 (see [the CLI reference](./cli.md#commands) for the accepted duration
 formats and what a refusal looks like).
 
+With [Slack linked](./slack.md), the owner has a third channel: the run's
+[live card](./slack.md#using-it) shows **Extend** next to **Cancel run** while
+the run is running and within 15 minutes of its wall-clock deadline, and
+**Extend … and resume** while it is parked at its time limit. Slack has no
+duration chooser: one press adds exactly one step, the smallest of 1 hour,
+the maximum per extension (below) and the [room left under the run's total
+limit](#how-much-time-a-run-can-have-in-total), so the button reads, for
+example, **Extend 1 h** or **Extend 25 min 59 s**. A press resumes a parked
+run. If the run's time budget changed after the card was drawn, the press is
+refused and the card redrawn. The web chooser and the CLI are unchanged. See
+**Card controls** in [Slack notifications](./slack.md#using-it) for who can
+press it and every refusal.
+
 Only the run's owner can extend it; everyone else sees inert text in the
 same spot. Extending a run clears its near-timeout flag on the next health
 sweep, though a long-enough run can cross 85% of the new, larger budget
@@ -189,8 +202,9 @@ maximum per extension (default 16h) limits how much time one request can
 add; it is not a lifetime total, so the owner may extend the same run again
 and again. Each extension is an explicit, owner-authorized, audited action:
 repeated grants permit longer resource use, and nothing extends a run
-automatically. When an admin has turned extending off entirely, the button
-and the CLI command both stop working — see [Admin
+automatically. When an admin has turned extending off entirely, the web
+button, the Slack card's **Extend** and the CLI command all stop working —
+see [Admin
 settings](admin-settings.md#run-health) for that setting.
 
 ### How much time a run can have in total
@@ -273,6 +287,41 @@ only; it never stops, fails or requeues the run.
   as `HEALTH_HINT` in `uzi run get`, the TUI crew rail shows the reason and the opening of the hint
   (cut to fit the rail; the full hint is in `uzi run get` and the web run view), and
   the run view shows the hint beside the reason.
+- **The activity feed names the cause.** The flag and its text stay content-free (an
+  owner-accepted limit), but when the worker holds a checkpoint publish under secret-scan
+  remediation it also posts a status line to the run's activity feed, such as
+  `checkpoint publish skipped: secret_remediation_pending (finding_on_source: exact-value match of run variable API_TOKEN, commit 1a2b3c4d5e6f, scanned tip, introducing commit unknown)`.
+  The parenthesis holds one reason class and, for a finding, one redacted record:
+  `finding_on_source` (the scan of the source being published found a secret),
+  `finding_on_related_tip` (the same, for another tip the worker had to prove; feed
+  only, never a park reason), `restricted_root_reachable` and
+  `restricted_root_on_related_tip` (a restricted commit, one an earlier scan flagged, is
+  reachable from the source or from a related tip), or `proof_unavailable` (the proof was
+  missing, untrusted, unknown or stale). A hold the worker could not classify reads
+  `(reason unavailable)`; one with no usable finding reads just `(<class>)`.
+  - A finding reads `<class>: <detector>, commit <commit>[, <qualifier>][; and N more]`:
+    the detector is `Gitleaks rule <rule id>`, `exact-value match of the provider key` or
+    `exact-value match of run variable <NAME>` (a name, only when it is one of this run's
+    secret variables), the commit is 12 hex characters, and the qualifier says when the
+    commit may not be the one that introduced the value (`commit returned by
+    object-history lookup`, `scanned tip, introducing commit unknown` or `commit changes
+    this path, introducing commit unknown`). `N` counts the other findings (at most 999).
+  - A restricted commit reads `<class>: restricted commit <commit>[, earlier finding:
+    <detector>[, <qualifier>]]`.
+  - **A path is never shown**, nor a matched value or a scanner message. A hold the worker can
+    explain only by findings restored from a saved publication intent has no recorded scan
+    tip, so it reads `(proof_unavailable)`.
+  - A repeated hold of the same shape is posted once until the next confirmed publish (a
+    hold whose error a later failure replaced is tracked separately, so the same shape can
+    appear once more that way). A routine publish (tick, milestone or iteration) posts at
+    most 16 distinct hold lines between confirmed publishes, then one `(further routine
+    holds not shown until the next publish)` line; the rest reach only the worker's log. On
+    a routine publish, a replaced hold has its own budget of 16 lines and no notice; past
+    it, nothing is posted. A park, pause, capture, credential switch or shutdown publish is
+    never capped.
+  - When a run parks at `retained_recovery_adoption_failed` for the same reason, the owner
+    sees the same kind of evidence on the run itself; see
+    [What held the adoption](run-recovery-wait.md#retained-recovery-adoption-failed).
 - **Precedence.** It ranks below looping (both causes), the plan and code
   cross-check waits, an account cooldown wait, stalled, a long tool call and a
   silent delegation, and above only the final near-timeout check.

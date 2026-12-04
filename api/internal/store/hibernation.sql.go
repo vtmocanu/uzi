@@ -270,6 +270,7 @@ func (q *Queries) GetHibernationWake(ctx context.Context, runID uuid.UUID) (Hibe
 
 const hibernationWakeProvenanceAdmits = `-- name: HibernationWakeProvenanceAdmits :one
 SELECT (COALESCE(fn_codex_claim_provenance_admits(r, $1::uuid), false)
+        AND r.kind <> 'eval_holdout'
         AND (r.kind <> 'eval_trial' OR EXISTS (
             SELECT 1 FROM workers w WHERE w.id = $1 AND 'eval_trial_v1' = ANY(w.protocol_capabilities)
         ))
@@ -321,6 +322,7 @@ SELECT EXISTS (
             $1::timestamptz, $2::timestamptz,
             $3::interval, false, $4::text[]) adm ON adm.worker_id = w.id
     WHERE hw.run_id = $5
+      AND r.kind <> 'eval_holdout'
       AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
       AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
       AND hw.first_woken_at > now() - $6::interval
@@ -641,6 +643,7 @@ CROSS JOIN LATERAL (
       )
 ) cw
 WHERE r.status = 'queued'
+  AND r.kind <> 'eval_holdout'
   -- Cheap pre-filter: only owners with a sleeper can produce a row, so a fleet with none skips the
   -- per-run lateral entirely. Behaviour-preserving: cw.wake_worker_id is NULL without such a worker.
   AND EXISTS (SELECT 1 FROM workers hz
@@ -753,12 +756,14 @@ FROM hibernation_wakes hw
 JOIN runs r ON r.id = hw.run_id
 JOIN workers w ON w.id = hw.worker_id
 WHERE r.status <> 'queued' OR w.hibernation_state IN ('hibernated', 'preparing')
+   OR r.kind = 'eval_holdout'
    OR NOT fn_codex_claim_provenance_admits(r, hw.worker_id)
    OR (r.kind = 'eval_trial' AND ('eval_trial_v1' = ANY(w.protocol_capabilities)) IS NOT TRUE)
    OR (r.kind = 'eval_grade' AND (fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)) IS NOT TRUE)
    OR (r.model_provider_key_mode IS NOT NULL AND NOT CASE r.harness
        WHEN 'claude' THEN 'claude_provider_v1' = ANY(w.protocol_capabilities)
                         AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities))
+                        AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities))
                         AND (r.kind <> 'job' OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities))
        WHEN 'codex' THEN 'codex_provider_v1' = ANY(w.protocol_capabilities)
                         AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
@@ -1184,6 +1189,7 @@ SELECT EXISTS (
     JOIN workers w ON w.id = hw.worker_id
     JOIN runs r ON r.id = hw.run_id
     WHERE hw.run_id = $1
+      AND r.kind <> 'eval_holdout'
       AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
       AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
       AND w.hibernation_state = 'waking'
@@ -1393,6 +1399,7 @@ SELECT EXISTS (
     JOIN runs r ON r.id = hw.run_id
     JOIN workers w ON w.id = hw.worker_id
     WHERE hw.worker_id = $1 AND r.status = 'queued'
+      AND r.kind <> 'eval_holdout'
       AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
       AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
       -- #4628: a wake naming a worker that ClaimRun now refuses (post-seed predecessor exclusion) is no demand.

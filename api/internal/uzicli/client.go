@@ -110,7 +110,7 @@ type Client interface {
 	CreateProvider(ctx context.Context, req apitypes.ProviderCreateRequest) (apitypes.ProviderDTO, error)
 	EditProvider(ctx context.Context, id string, req apitypes.ProviderPatchRequest) (apitypes.ProviderDTO, error)
 	RetireProvider(ctx context.Context, id string) (apitypes.ProviderDTO, error)
-	TestProvider(ctx context.Context, id string) (*apitypes.ProviderProbeDTO, error)
+	TestProvider(ctx context.Context, id string) (apitypes.ProviderTestResultDTO, error)
 	// SetClaudeProviderSource selects (id non-nil) or clears (nil) the caller's Claude model-provider
 	// source via PUT /api/me/providers/claude-source and returns the id the server now reports (nil
 	// once cleared). An unusable provider (retired, keyless, not allowlisted) is a 409 with reason

@@ -886,7 +886,7 @@ func (q *Queries) LockEvalPublicationRepository(ctx context.Context, arg LockEva
 const refreshEvalPublicationAdmission = `-- name: RefreshEvalPublicationAdmission :one
 UPDATE evals SET revision = revision + 1, admission_summary = $1
 WHERE id = $2 AND owner_user_id = $3 AND revision = $4 AND status = 'draft'
-RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config
+RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id
 `
 
 type RefreshEvalPublicationAdmissionParams struct {
@@ -927,6 +927,8 @@ func (q *Queries) RefreshEvalPublicationAdmission(ctx context.Context, arg Refre
 		&i.ConfirmedAt,
 		&i.FinishedAt,
 		&i.GradeConfig,
+		&i.HoldoutVersion,
+		&i.HoldoutVerificationAttemptID,
 	)
 	return i, err
 }

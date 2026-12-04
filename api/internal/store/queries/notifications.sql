@@ -70,6 +70,8 @@ WHERE n.user_id = @user_id
 -- always stamps it for a render, so this is only defensive). Oldest first. The row's kind is
 -- returned so the redeliverer can classify the notification for the owner's Slack preferences
 -- (PRD #4849) without a second read; the column exists on every row, pre-upgrade rows included.
+-- Its run_id is returned too (PRD #4850), so a quiet-hours deferral of the redelivered DM can name
+-- the run without reading the notifications row again.
 UPDATE notifications
 SET slack_attempts = slack_attempts + 1,
     slack_attempted_at = now()
@@ -83,7 +85,7 @@ WHERE id IN (
     LIMIT @lim
     FOR UPDATE SKIP LOCKED
 )
-RETURNING id, user_id, kind, slack_render, slack_attempts;
+RETURNING id, user_id, kind, run_id, slack_render, slack_attempts;
 
 -- name: MarkNotificationSlackDelivered :exec
 -- Settle delivery: the DM was posted, or the owner has no Slack link (terminal). Idempotent:
