@@ -83,6 +83,9 @@ type NotifierStore interface {
 	// SetSlackRunQuestion records which question the run's thread already carries, so a
 	// re-park on the SAME question after a worker death does not post it twice.
 	SetSlackRunQuestion(ctx context.Context, arg store.SetSlackRunQuestionParams) (store.SlackRunMessage, error)
+	// ClearSlackRunQuestionIf retires the recorded question card (issue #4869): a compare-and-swap
+	// on the shown card (question_id + question_ts), fenced to the anchor. No row = it moved on.
+	ClearSlackRunQuestionIf(ctx context.Context, arg store.ClearSlackRunQuestionIfParams) (store.SlackRunMessage, error)
 	// SetSlackRunMilestoneNotified records the last completed-milestone COUNT the notifier
 	// posted a `🧩 N/M` thread line for (PRD #122 M4), generation-guarded so a redelivered
 	// `running` report cannot re-post a line the thread already carries. Distinct from

@@ -612,6 +612,7 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 	}
 	if _, err := n.store.SetSlackRunQuestion(ctx, store.SetSlackRunQuestionParams{
 		RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs, QuestionID: pgconv.Text(q.QuestionID), QuestionTs: pgconv.Text(ts),
+		QuestionDigest: pgconv.Text(runquestion.Digest(q)),
 	}); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return stepStop

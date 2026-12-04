@@ -210,8 +210,9 @@ type AnswerOptions struct {
 	QuestionTS string
 	QuestionID string
 	// QuestionDigest is the digest of the payload the surface was rendered from; the answer
-	// transaction refuses when the newest stored payload differs. Empty skips that check (a
-	// threaded free-text reply resolves no option index).
+	// transaction refuses when the anchor's recorded digest or the newest stored payload differs.
+	// A threaded reply passes the anchor's recorded digest; empty skips the check and is only for
+	// callers that bind no payload.
 	QuestionDigest string
 	Mode           AnswerMode
 	Label          string

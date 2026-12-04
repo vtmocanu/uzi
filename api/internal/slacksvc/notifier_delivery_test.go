@@ -225,8 +225,20 @@ func (l *liveStore) SetSlackRunQuestion(_ context.Context, a store.SetSlackRunQu
 	if !l.fenced("SetSlackRunQuestion", a.ChannelID, a.RootTs) {
 		return store.SlackRunMessage{}, pgx.ErrNoRows
 	}
-	l.row.QuestionID, l.row.QuestionTs = a.QuestionID, a.QuestionTs
+	l.row.QuestionID, l.row.QuestionTs, l.row.QuestionDigest = a.QuestionID, a.QuestionTs, a.QuestionDigest
 	return *l.row, nil
+}
+
+func (l *liveStore) ClearSlackRunQuestionIf(_ context.Context, a store.ClearSlackRunQuestionIfParams) (store.SlackRunMessage, error) {
+	if !l.fenced("ClearSlackRunQuestionIf", a.ChannelID, a.RootTs) {
+		return store.SlackRunMessage{}, pgx.ErrNoRows
+	}
+	r := l.row
+	if !r.QuestionID.Valid || r.QuestionID.String != a.QuestionID || !r.QuestionTs.Valid || r.QuestionTs.String != a.QuestionTs {
+		return store.SlackRunMessage{}, pgx.ErrNoRows
+	}
+	r.QuestionID, r.QuestionTs, r.QuestionDigest = pgtype.Text{}, pgtype.Text{}, pgtype.Text{}
+	return *r, nil
 }
 
 func (l *liveStore) SetSlackRunMilestoneNotified(_ context.Context, a store.SetSlackRunMilestoneNotifiedParams) (store.SlackRunMessage, error) {

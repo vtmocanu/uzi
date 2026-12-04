@@ -406,6 +406,23 @@ drain procedure first: with the upgraded api stopped, run
 `scripts/gated-cross-check-drain-check.sql` and abort if it reports a non-terminal gated run.
 See [Rolling back Plan cross-check before the human gate](../docs/cross-check.md#rolling-back-plan-cross-check-before-the-human-gate).
 
+A rollback below the release that added `slack_run_messages.question_digest` (issue #4869)
+can leave that column in place. An older api can then re-render a question card in place,
+or write a new question onto a row still marked with the old digest, without touching the
+column. Before the newer api serves again:
+
+1. Stop the older api: keep `targetRevision` pinned (or pause ArgoCD auto-sync), then scale
+   the api deployment to 0 replicas.
+2. Verify its pods are gone and cannot restart: auto-sync paused or `targetRevision` pinned,
+   replicas 0, and no api pods listed.
+3. Run `UPDATE slack_run_messages SET question_digest = NULL;`.
+4. Start the newer api (roll `targetRevision` forward) and let it serve traffic. Every open
+   question card is then re-carded once.
+
+The order matters: clearing the column while an older writer can still edit cards leaves the
+race open, because that writer can keep changing what a card shows without updating the
+recorded digest.
+
 **Hotfix** remains a manual procedure. Start a worktree at the previous stable patch
 (for example `v0.85.2` for `v0.85.3`), cherry-pick the already-merged fixes, add a cited
 CHANGELOG section and bump both chart version fields. This manual off-main preparation

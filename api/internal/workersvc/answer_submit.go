@@ -55,8 +55,10 @@ type AnswerOptions struct {
 // SlackAnswerAnchorPrecondition builds the AnswerOptions.Precondition for a Slack answer. It
 // locks the run's slack_run_messages row and refuses with ErrAnswerCardReplaced unless
 // channel, root ts, question ts and question id all still match the coordinates the answer
-// was written against (a missing anchor, a re-card or an invalidated delivery counts as replaced). A non-empty
-// questionDigest must also equal runquestion.Digest of the newest stored question payload: the
+// was written against (a missing anchor, a re-card or an invalidated delivery counts as replaced). A
+// non-empty questionDigest must also (issue #4869) equal the digest the anchor recorded for the card
+// (a NULL legacy digest and the runquestion.NoPayloadDigest sentinel never match, so an answer is
+// never bound to a card that showed no payload), and equal runquestion.Digest of the newest stored question payload: the
 // run row is already locked and the worker's message append takes the same lock, so this closes
 // the window between the handler's preflight and the enqueue for a same-id re-park whose
 // questions or options changed (an option index would otherwise name a different option).
@@ -77,6 +79,12 @@ func SlackAnswerAnchorPrecondition(channelID, rootTS, questionTS, questionID, qu
 		}
 		if questionDigest == "" {
 			return nil
+		}
+		// The recorded card must itself show a payload (not the NoPayloadDigest sentinel, not NULL for
+		// a legacy row) and exactly the one the caller was rendered from.
+		if !m.QuestionDigest.Valid || m.QuestionDigest.String == runquestion.NoPayloadDigest ||
+			m.QuestionDigest.String != questionDigest {
+			return ErrAnswerCardReplaced
 		}
 		raw, err := q.GetLatestRunQuestion(ctx, run.ID)
 		if errors.Is(err, pgx.ErrNoRows) {
