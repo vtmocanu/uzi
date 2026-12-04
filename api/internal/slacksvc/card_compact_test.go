@@ -23,23 +23,19 @@ import (
 // ---- fakes and helpers ----
 
 // fakeCardDetails is a CardDetailsStore with its own read counter. It answers def (or err when set)
-// for every owner; hook, when set, decides instead.
+// for every owner.
 type fakeCardDetails struct {
 	mu    sync.Mutex
 	def   bool
 	err   error
-	hook  func(ctx context.Context, user uuid.UUID) (bool, error)
 	reads int
 }
 
-func (f *fakeCardDetails) GetSlackShowRunDetails(ctx context.Context, user uuid.UUID) (bool, error) {
+func (f *fakeCardDetails) GetSlackShowRunDetails(context.Context, uuid.UUID) (bool, error) {
 	f.mu.Lock()
 	f.reads++
-	def, err, hook := f.def, f.err, f.hook
+	def, err := f.def, f.err
 	f.mu.Unlock()
-	if hook != nil {
-		return hook(ctx, user)
-	}
 	return def, err
 }
 

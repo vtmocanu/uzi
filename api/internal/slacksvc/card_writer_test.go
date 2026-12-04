@@ -987,7 +987,8 @@ func TestCardMarksPerImmediateSource(t *testing.T) {
 				t.Fatal("the sweep must be off: this test counts what the source alone writes")
 			}
 			base := e.rootEdits()
-			// Every source changes what the card shows (a new note), so a lost or doubled write is
+			// Every source changes what the card shows (a new note, and on a compact card the
+			// footer's Updated time it moves), so a lost or doubled write is
 			// visible: exactly one edit, never none and never two.
 			e.bumpNote("after " + tc.name)
 			tc.do(e)

@@ -224,7 +224,7 @@ type Notifier struct {
 	// nil until wired via WithNotifyPrefs; unwired, every owner is on the defaults.
 	prefs NotifyPrefsStore
 	// cardDetails reads the owner's show_run_details preference (issue #4952). nil until wired via
-	// WithCardDetails; unwired, every card renders compact.
+	// WithCardDetails; unwired, every active card renders compact.
 	cardDetails CardDetailsStore
 	// anchorMoved are the OnAnchorMoved listeners, called from the writer or drain goroutine after a swap.
 	anchorMoved []func(runID uuid.UUID, old, replacement store.SlackRunMessage)

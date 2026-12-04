@@ -1151,7 +1151,10 @@ func hasPlanBlock(blocks []slack.Block) bool {
 
 func isInvalidBlocks(err error) bool { return strings.Contains(err.Error(), "invalid_blocks") }
 
-// renderCard builds the card for a view: its blocks, the fallback text and the fingerprint.
+// renderCard builds the card for a view: its blocks, the fallback text and the fingerprint. A
+// compact live card's fingerprint carries the mode (compactFingerprint): block ids are stripped
+// before hashing, so a card whose only details content is the PR link or the health flag would
+// otherwise hash the same in both modes and a preference flip would be skipped.
 func (w *cardWriter) renderCard(v cardView, base string) (blocks []slack.Block, fallback, fp string) {
 	v.planFallback = v.planFallback || w.noPlan.Load()
 	blocks, fallback = cardBlocks(v, base, cardNonce)
