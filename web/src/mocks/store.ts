@@ -8,6 +8,7 @@ import type { Board, BoardPrefs, IssueProposal, LatestRun, Run, RunMessage, RunS
 import { seedUnifiedProgress } from "./data/unifiedProgress";
 import { mockGatedCheckedMessages } from "./data/planCrossCheckGated";
 import { overviewNextOtherRunOwners, overviewNextOwnAskingMessages, overviewNextRuns } from "./data/overviewNext";
+import { remediationEvidenceRuns } from "./data/remediationEvidence";
 import { deriveMockProgress, foreignCooldownRun } from "./runProgress";
 import { issueKey } from "../lib/issueTrackerText";
 import { mockScenario } from "./mockScenario";
@@ -118,7 +119,13 @@ function seed(): MockState {
     const seeded = runs.get("run-seeded");
     if (seeded) runs.set(seeded.id, { ...seeded, code_cross_check_required: true });
   }
+  // ?mock=remediation-evidence (issue #4976): two own runs on the secret-remediation adoption
+  // hold. Their evidence is overlaid by mockApi.getRun only, never stored on the run.
+  const remediationEvidence = mockScenario() === "remediation-evidence";
+  if (remediationEvidence) for (const r of remediationEvidenceRuns) runs.set(r.id, seedRun(r));
   const messages = new Map<string, RunMessage[]>();
+  // An empty log, like run-pool-wait's, so the run page's message read does not 404.
+  if (remediationEvidence) for (const r of remediationEvidenceRuns) messages.set(r.id, []);
   messages.set("run-crew", mockCrewMessages.map((m) => ({ ...m })));
   messages.set("run-lanes", mockLaneMessages.map((m) => ({ ...m })));
   messages.set("run-busy", mockBusyMessages.map((m) => ({ ...m })));

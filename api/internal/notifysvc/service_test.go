@@ -59,7 +59,7 @@ func (f *fakeStore) InsertNotification(_ context.Context, arg store.InsertNotifi
 		return store.Notification{}, f.insertErr
 	}
 	f.returnedID = uuid.New()
-	return store.Notification{ID: f.returnedID, UserID: arg.UserID, Kind: arg.Kind, Payload: arg.Payload}, nil
+	return store.Notification{ID: f.returnedID, UserID: arg.UserID, Kind: arg.Kind, Payload: arg.Payload, RunID: arg.RunID}, nil
 }
 
 func (f *fakeStore) PruneNotificationsForUser(_ context.Context, arg store.PruneNotificationsForUserParams) (int64, error) {
@@ -131,6 +131,46 @@ func TestNotifyPersistsThenPrunesThenSlack(t *testing.T) {
 	}
 	if slk.lastRender.Emoji != "🔎" || len(slk.lastRender.Facts) != 2 || slk.lastRender.Facts[0] != "Verdict ✅ *ok*" {
 		t.Fatalf("slack render = %+v, want the emoji + facts passed through as the struct", slk.lastRender)
+	}
+}
+
+// The render handed to the Slacker names the notifications row and its run (PRD #4850): the
+// quiet-hours deferral writes its row from them, so it never needs the notifications row to still
+// exist when the summary is drained (publish prunes before the drain). A notification with no run
+// publishes a Nil run, and the stored render JSON carries neither field.
+func TestNotifyPublishesTheRowAndRunOnTheRender(t *testing.T) {
+	run := uuid.New()
+	for _, tc := range []struct {
+		name    string
+		n       Notification
+		wantRun uuid.UUID
+	}{
+		{"non-durable with a run", Notification{Kind: "schedule_error", RunID: &run, Slack: &SlackRender{Title: "t"}}, run},
+		{"non-durable without a run", Notification{Kind: "schedule_error", Slack: &SlackRender{Title: "t"}}, uuid.Nil},
+		{"durable with a run", Notification{Kind: "ci_autofix_halted", RunID: &run, DurableSlack: true, Slack: &SlackRender{Title: "t"}}, run},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := &fakeStore{}
+			slk := &fakeSlacker{order: &fs.order}
+			tc.n.UserID = uuid.New()
+			tc.n.Slack.NotificationID, tc.n.Slack.RunID = uuid.New(), uuid.New() // a caller cannot set them
+			if _, err := New(fs, slk, 0, nil).Notify(context.Background(), tc.n); err != nil {
+				t.Fatalf("Notify: %v", err)
+			}
+			if got := slk.lastRender.NotificationID; got != fs.returnedID || got == uuid.Nil {
+				t.Errorf("NotificationID = %s, want the row's id %s", got, fs.returnedID)
+			}
+			if got := slk.lastRender.RunID; got != tc.wantRun {
+				t.Errorf("RunID = %s, want %s", got, tc.wantRun)
+			}
+			if tc.n.DurableSlack {
+				for _, key := range []string{"notification_id", "run_id"} {
+					if strings.Contains(string(fs.inserted.SlackRender), key) {
+						t.Errorf("stored render carries %s: %s", key, fs.inserted.SlackRender)
+					}
+				}
+			}
+		})
 	}
 }
 
