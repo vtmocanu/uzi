@@ -244,6 +244,8 @@ uzi settings get
 uzi settings reserve --threshold <1..100|off> [--pause-running[=true|false]]
 uzi settings slack get | set [--outcome ping|card-only] [--progress ping|card-only]
                          [--health ping|card-only] [--automation ping|off]
+                         [--quiet HH:MM-HH:MM|off] [--decisions-respect-quiet[=false]]
+                         [--show-run-details[=false]]
 uzi settings codex-mode default|auto
 uzi settings harness-overflow on|off
 uzi settings set <setting> [--harness claude|codex] <value>
@@ -4159,6 +4161,8 @@ uzi settings slack set --automation off
 uzi settings slack set --outcome ping --progress ping --health ping --automation ping
 uzi settings slack set --quiet 22:00-08:00 --decisions-respect-quiet
 uzi settings slack set --quiet off
+uzi settings slack set --show-run-details
+uzi settings slack set --show-run-details=false
 uzi settings slack get --json
 ```
 
@@ -4169,7 +4173,16 @@ class covers and what always posts). `set` takes one or more of `--outcome`,
 `--progress`, `--health` (each `ping` or `card-only`) and `--automation` (`ping`
 or `off`); a class you omit keeps its stored value. `card_only` is accepted as
 a spelling of `card-only`. An invalid value, or `set` with no flag, is a usage
-error (exit 2) printed before any request.
+error (exit 2) printed before any request. `set` with no flag prints `nothing to
+set: pass at least one of --outcome, --progress, --health, --automation,
+--quiet, --decisions-respect-quiet or --show-run-details`.
+
+`--show-run-details` turns on [Run card
+details](./slack.md#run-card-details): the Now note, last activity and details
+line on the live run card of an active run. The card is compact by default, and
+`--show-run-details=false` returns to it. Saving it does not redraw a card; the
+change shows on the card's next update. Omitting the flag keeps the stored
+value.
 
 Two more flags set [quiet hours](./slack.md#quiet-hours), the daily window in
 which pings wait for one "While you were away" summary:
@@ -4186,7 +4199,8 @@ which pings wait for one "While you were away" summary:
 A malformed `--quiet` value or equal times is a usage error (exit 2) printed
 before any request. Omitting both flags keeps the stored window.
 
-Both verbs print one line per class, the quiet-hours lines and the line
+Both verbs print one line per class, the `Run card details` line, the
+quiet-hours lines and the line
 `Not affected by the ping choices above: ...` (what the class choices leave
 alone and what quiet hours can still hold):
 
@@ -4195,29 +4209,36 @@ Run finished (outcome): card only
 Progress: ping me
 Health: ping me
 Automation: off
+Run card details: hidden (compact card)
 Quiet hours: 22:00–08:00
 Decisions wait during quiet hours: yes
 Time zone: Europe/Bucharest (from Slack)
 Not affected by the ping choices above: decisions, holds that need you, scope-capped completions, credential switches, account notices. Quiet hours can hold all but account notices until the window ends (decisions only with --decisions-respect-quiet).
 ```
 
-`Quiet hours` reads `off` when no window is saved. The `Time zone` line reads
+`Run card details` reads `shown` when the setting is on and `hidden (compact
+card)` when it is off. `Quiet hours` reads `off` when no window is saved. The `Time zone` line reads
 `Time zone: UTC (Slack did not report a time zone)` when Slack reported none; a
 server that predates quiet hours prints no zone line.
 
 `--json` returns the stored values as `outcome`, `progress`, `health` and
 `automation` (wire values `ping`, `card_only` and `off`), plus `quiet_start` and
-`quiet_end` (`"HH:MM"`, or `""` when off), `decisions_respect_quiet` and the
+`quiet_end` (`"HH:MM"`, or `""` when off), `decisions_respect_quiet`,
+`show_run_details` (boolean) and the
 read-only `tz` and `tz_source` (`slack` or `utc_fallback`); with nothing saved,
-every class is `ping` and quiet hours are off. The verbs call `GET` and `PUT /api/me/slack/prefs`,
-which accept a `uzc_` Bearer token; the `PUT` is a partial update and a
+every class is `ping`, quiet hours are off and `show_run_details` is `false`. The verbs call `GET` and `PUT /api/me/slack/prefs`,
+which accept a `uzc_` Bearer token; the `PUT` is a partial update (a body with
+none of the settings is a 400 reading `at least one of outcome, progress,
+health, automation, quiet_start with quiet_end, decisions_respect_quiet, or
+show_run_details is required`) and a
 read-only `uza_` admin token is refused with a 403. `digest_only`, reserved for
 a later digest feature, is refused by the server. A server that predates the
 route answers 404.
 
 `uzi settings get` ends with a one-line summary, for example `Slack pings: run
 finished ping · progress card only · health ping · automation off · quiet
-hours 22:00–08:00` (the quiet-hours part appears only when a window is set). It
+hours 22:00–08:00` (the quiet-hours part appears only when a window is set, and
+` · run card details shown` is added when Show run details is on). It
 is left out silently when the preferences cannot be read (a server that predates
 the route included), and `--json` does not carry it; use `uzi settings slack
 get --json`.

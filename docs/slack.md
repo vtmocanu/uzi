@@ -154,16 +154,19 @@ with the bot, so the sender is already `uzi`. Glyph legend:
 - **Live run card**: the run's first DM (the root message) is a card that uzi
   edits in place as the run progresses; edits never send a new
   notification, so it stays quiet while the thread carries the alerts. It
-  shows the same run state the web page does: status, a progress bar and
-  percent, the current milestone and phase, the model-written
-  [Now](./run-activity.md#now-summary) note (when your Now setting is on),
-  the last activity (agent, tool, detail and when), when the run started, the
-  time budget used of the total (refreshed at most every 10 minutes while the
-  run is idle), the harness and model (the observed ones, or the configured
-  ones before the run reports), tokens in and out, and a link to the PR once
-  there is one. Cost appears only for metered usage: a subscription credential
+  shows the run's state: status, a progress bar and percent, the current
+  milestone and phase, any health warning and the deadline when shown, and a
+  link to the PR once there is one. While the run is active the card is
+  **compact** by default; turning on [Run card details](#run-card-details)
+  adds the model-written [Now](./run-activity.md#now-summary) note (when your
+  Now setting is on), the last activity (agent, tool, detail and when), when
+  the run started, the time budget used of the total (refreshed at most every
+  10 minutes while the run is idle), the harness and model (the observed ones,
+  or the configured ones before the run reports), and tokens in and out. Cost
+  appears only for metered usage: a subscription credential
   shows `subscription`, a run whose provider reported no cost shows
   `cost unavailable`, and a run with no usage yet shows nothing, never `$0`.
+  The finished card shows its tokens and cost line in both modes.
   The milestones appear as a native Slack plan block; a workspace that
   rejects that block gets a plain list instead. Times are Slack date tokens,
   so each viewer sees them in their own timezone. Until the run ends, the
@@ -641,7 +644,59 @@ reserved for a later digest feature and is refused. The same route carries
 [quiet hours](#quiet-hours): `quiet_start` and `quiet_end` (both `HH:MM`, sent
 together, or both `""` to turn quiet hours off), `decisions_respect_quiet`
 (boolean), and the read-only `tz` and `tz_source`. A single time, a malformed
-time (`24:00`, `7:00`, seconds) or equal times is refused with a 400.
+time (`24:00`, `7:00`, seconds) or equal times is refused with a 400. It also
+carries [Run card details](#run-card-details) as `show_run_details` (boolean).
+A `PUT` that sends none of the settings is refused with a 400.
+
+### Run card details
+
+The live run card is compact by default. **Show run details** adds the detail
+lines back to the card of a run that is still active. It is off for everyone,
+including users who had Slack notifications before the setting existed, and it
+is separate from [what pings you](#choosing-what-pings-you): it changes what the
+card shows, never what pings or when.
+
+| | Compact (default) | Show run details on |
+|---|---|---|
+| Status line, body, holds and queue reason | shown | shown |
+| Progress, milestone and phase; the milestone plan | shown | shown |
+| Health warning, and the deadline when shown | shown | shown |
+| Merge/pull request link | shown | shown |
+| Cancel and Extend buttons, `Updated` footer | shown | shown |
+| Now note | hidden | shown |
+| Last activity (time, agent, tool, detail) | hidden | shown |
+| Start time, budget, harness and model, tokens and cost | hidden | shown |
+
+Health and the deadline stay on the compact card because they are state, not
+telemetry: with **Health** set to **Card only**, the card is where the warning
+shows. With details on, the card is the detailed card as before.
+
+It applies to active (non-terminal) cards only. The finished-run card, with its
+tokens and cost line, and [App Home](#app-home) are the same in both modes.
+
+Set it in **Settings → Notifications** (the **Show run details** checkbox),
+with `uzi settings slack set --show-run-details` (`--show-run-details=false` to
+go back to compact; `uzi settings slack get` prints `Run card details: shown`
+or `Run card details: hidden (compact card)`), or over the API with
+`show_run_details` on `PUT /api/me/slack/prefs`
+([CLI reference](./cli.md#slack-notification-settings)).
+
+**When the change shows.** Each card redraw reads your stored setting, and
+saving it does not redraw a card. The card changes at its next update: a run
+event, a decision, or routine reconciliation (which re-checks a card on a new
+event, a changed status or health, or a check older than 10 minutes). After you
+upgrade to a uzi that has this setting, active cards, idle ones included, are
+redrawn compact at startup or at routine reconciliation.
+
+**When uzi cannot read the setting.** With no saved row, no store wired, or a
+failed read, the card renders compact and the write goes ahead: a lookup
+failure does not abort rendering. The lookup is synchronous with its own 2
+second deadline, so a slow store can delay that card update, and the updates
+queued behind it, by up to that deadline.
+
+**Rolling back.** The setting is a column added by a migration. Rolling back
+past that migration drops the column and loses everyone's choice; upgrading
+again starts everyone at off. See also [Rolling back uzi](#rolling-back-uzi).
 
 ### Quiet hours
 
@@ -1079,11 +1134,23 @@ the count:
   run status metadata (status, repository paths, issue numbers and titles, MR
   links, failure reasons) leaves the box for Slack's cloud — nothing
   sensitive, but it's no longer loopback-only once enabled. The [live run
-  card](#using-it) adds the progress, current milestone and phase, Now note,
-  last activity (agent, tool and detail), times, harness and model, token
-  counts and cost; these come from the run's own page, go only to your own
-  1:1 DM, and get the same credential-pattern scrub as every other message
-  (a secret quoted verbatim into a Now note or tool detail is not caught). When a repo roster
+  card](#using-it) adds run state from the run's own page; these go only to
+  your own 1:1 DM and get the same credential-pattern scrub as every other
+  message (a secret quoted verbatim into a Now note or tool detail is not
+  caught). On an active card the compact default (see [Run card
+  details](#run-card-details)) leaves out the Now note; the last activity (its
+  time, agent, tool and detail); and, from the details line, the start time,
+  budget, harness and model, tokens and cost. Turning on **Show run details**
+  sends them. Both modes send, among other things: status, progress,
+  milestone and phase; the plan; the health flag, and the deadline when shown;
+  the PR link; the footer's Updated time (which can follow activity, Now note
+  and usage times); body lines with their timestamps, and the harness where a
+  line names it (for example limit waits); the card's hold lines and queue
+  reason; the Extend button's value (start time, budget and extension data)
+  when Extend is offered; the finished card's usage line (tokens and cost);
+  and App Home (per-run times, held lines, failure reasons, PR links, its
+  Updated time, and the seven-day tokens and cost line). The setting does not
+  make times opt-in. When a repo roster
   is detected in `.claude/agents/` or `.codex/agents/`, its folder and agent
   **names** (short kebab-case identifiers, at most 16, ≤64 chars each) also
   appear in the gate DM so you can choose that roster. Directory existence

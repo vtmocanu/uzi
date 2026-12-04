@@ -407,7 +407,8 @@ uzi version
   (an older server), and `--json` does not carry it.
 - `uzi settings slack get` — show which Slack events ping you: one line per class
   (`Run finished (outcome)`, `Progress`, `Health`, `Automation`), each `ping me`,
-  `card only` or `off`, then the quiet hours (`Quiet hours: 22:00–08:00`, or `off`),
+  `card only` or `off`, then `Run card details: shown|hidden (compact card)`, then the
+  quiet hours (`Quiet hours: 22:00–08:00`, or `off`),
   `Decisions wait during quiet hours: yes|no`, the zone the window is read in
   (`Time zone: Europe/Bucharest (from Slack)`, or `Time zone: UTC (Slack did not report a
   time zone)`), and a line naming what the class choices do not affect (decisions, holds
@@ -415,8 +416,8 @@ uzi version
   hours can hold all but account notices until the window ends, decisions only with
   `--decisions-respect-quiet`). `--json` returns
   `{outcome, progress, health, automation, quiet_start, quiet_end, decisions_respect_quiet,
-  show_run_details, tz, tz_source}` (`show_run_details` is a bool, default false; it is
-  printed as `Run card details: shown|hidden (compact card)`): the class values are `ping`, `card_only` and `off`; `quiet_start` and
+  show_run_details, tz, tz_source}` (`show_run_details` is a bool, default false): the
+  class values are `ping`, `card_only` and `off`; `quiet_start` and
   `quiet_end` are `HH:MM` or both `""` (quiet hours off); `tz` is read-only and
   `tz_source` is `slack` or `utc_fallback`. A new account pings for every class with no
   quiet hours. `uzi settings slack` alone shows help.
