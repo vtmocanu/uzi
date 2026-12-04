@@ -23,7 +23,8 @@ WITH c AS (
         claimed_at = now(),
         send_started_at = NULL,
         listed_decisions = '{}',
-        overflow_reported = 0
+        overflow_reported = 0,
+        overflow_item_id = NULL
     WHERE s.state = 'failed_definite' AND s.attempts < 3
     RETURNING s.id, s.attempts, s.claimed_at
 ), o AS (

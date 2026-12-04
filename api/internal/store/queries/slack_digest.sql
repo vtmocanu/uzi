@@ -48,7 +48,7 @@ SELECT
                                 AND to_char((now() AT TIME ZONE 'UTC')::date + 1, 'YYYY-MM-DD')),
              '{}')::int[] AS attempts
 FROM slack_notify_prefs p
-JOIN users u ON u.id = p.user_id
+JOIN users u ON u.id = p.user_id AND u.id > @after::uuid
             AND u.is_active = true AND u.slack_notify = true
             AND u.slack_link_confirmed_at IS NOT NULL AND u.slack_resolved_id IS NOT NULL
 WHERE p.digest_at IS NOT NULL AND p.user_id > @after::uuid

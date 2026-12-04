@@ -327,6 +327,30 @@ func TestSlackDigestCounterAgeLiveDB(t *testing.T) {
 		}
 	})
 
+	t.Run("one fold evicting victims of mixed age counts only the live one, with its age", func(t *testing.T) {
+		fx := newQuietFx(t)
+		u := fx.user(t)
+		ids := fx.seed(t, u, "digest", 202, "seed")
+		fx.setCreatedAt(t, ids[0], "8 days") // evicted but not counted
+		fx.setCreatedAt(t, ids[1], "6 days") // evicted and counted
+		n, err := fx.q.RepairSlackDeferredBound(fx.ctx, u)
+		if err != nil || n != 2 {
+			t.Fatalf("RepairSlackDeferredBound = %d (%v), want 2 rows folded", n, err)
+		}
+		for _, id := range ids[:2] {
+			if fx.exists(t, id) {
+				t.Fatalf("victim %v must be evicted", id)
+			}
+		}
+		c := fx.mustCounter(t, u, "digest")
+		if c.Folded != 1 {
+			t.Fatalf("counter = %+v, want folded 1 (the 8-day victim is not counted)", c)
+		}
+		if age := time.Since(c.CreatedAt); age < 6*24*time.Hour-time.Hour || age > 6*24*time.Hour+time.Hour {
+			t.Fatalf("counter age = %v, want about 6 days (the counted victim's), not the 8-day one's", age)
+		}
+	})
+
 	t.Run("an eviction whose only victims are older than 7 days counts nothing", func(t *testing.T) {
 		fx := newQuietFx(t)
 		u := fx.user(t)
@@ -990,7 +1014,7 @@ func TestSlackDigestOwnersLiveDB(t *testing.T) {
 				t.Fatalf("ListSlackDigestOwners(after %v, page %d): %v", after, size, err)
 			}
 			all = append(all, rows...)
-			if int32(len(rows)) < size {
+			if len(rows) < int(size) {
 				return all
 			}
 			after = rows[len(rows)-1].UserID
@@ -1033,6 +1057,7 @@ func TestSlackDigestOwnersLiveDB(t *testing.T) {
 	// Send rows: slot range, latest slot, in-flight flag, other kinds ignored.
 	inflight, finished := mine[2], mine[3]
 	fx.sendRow(t, inflight, "digest", slotOffset(0), "claimed", fx.boot, 0, nil)
+	fx.sendRow(t, fenced, "digest", slotOffset(0), "sending", fx.boot, 0, nil)   // in flight too
 	fx.sendRow(t, finished, "digest", slotOffset(-4), "posted", fx.boot, 0, nil) // before the window
 	fx.sendRow(t, finished, "digest", slotOffset(-3), "posted", fx.boot, 0, nil) // first slot in the window
 	fx.sendRow(t, finished, "digest", slotOffset(-1), "skipped_late", fx.boot, 0, nil)
@@ -1048,6 +1073,9 @@ func TestSlackDigestOwnersLiveDB(t *testing.T) {
 	if r := rows[fenced]; r.FencedTz != "Europe/Bucharest" || r.DigestAt != quietTime(6, 30) || !r.DigestSetAt.Valid || r.QuietStart != quietTime(22, 0) || r.QuietEnd != quietTime(7, 0) ||
 		!r.SlackResolvedID.Valid || !r.SlackLinkConfirmedAt.Valid || !r.SlackTzFetchedAt.Valid || !r.SlackTzForID.Valid {
 		t.Fatalf("fenced owner row = %+v", r)
+	}
+	if r := rows[fenced]; !r.Inflight || fmt.Sprint(r.States) != "[sending]" {
+		t.Fatalf("an owner with a sending digest row = %+v, want in flight", r)
 	}
 	if r := rows[stale]; r.FencedTz != "" || r.SlackTzForID.String != "UOTHER" {
 		t.Fatalf("an owner whose zone was fetched for another id: fenced_tz=%q for_id=%q, want '' and UOTHER", r.FencedTz, r.SlackTzForID.String)
@@ -1087,9 +1115,15 @@ func TestSlackDigestCrossRouteConflictLiveDB(t *testing.T) {
 	if err != nil || !first.Inserted {
 		t.Fatalf("quiet deferral = %+v (%v)", first, err)
 	}
+	// A send owns the row when it is re-deferred: the re-deferral releases that ownership.
+	owner := fx.sendRow(t, u, "quiet_flush", "2026-12-01T08:00:00Z", "claimed", fx.boot, 0, nil)
+	fx.exec(t, `UPDATE slack_deferred_items SET summary_claim_id = $1 WHERE id = $2`, owner, first.ID)
 	second, err := fx.q.DeferSlackItem(fx.ctx, store.DeferSlackItemParams{UserID: u, Class: "automation", ItemKey: key, Route: "digest", Kind: "k"})
 	if err != nil || second.Inserted || second.ID != first.ID {
 		t.Fatalf("digest re-deferral = %+v (%v), want the same row updated", second, err)
+	}
+	if claim := quietScalar[pgtype.UUID](t, fx, `SELECT summary_claim_id FROM slack_deferred_items WHERE id = $1`, first.ID); claim.Valid {
+		t.Fatalf("summary_claim_id after the digest re-deferral = %v, want released (NULL)", claim)
 	}
 	row, err := fx.q.GetSlackDeferredItemByKey(fx.ctx, store.GetSlackDeferredItemByKeyParams{UserID: u, ItemKey: key})
 	if err != nil || row.Route != "digest" || row.ID != first.ID {

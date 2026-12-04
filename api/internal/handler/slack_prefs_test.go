@@ -97,7 +97,7 @@ func (f *fakePrefsDB) stored(user uuid.UUID) store.SlackNotifyPref {
 	}
 }
 
-// fakePrefsRow scans either the upserted row (9 columns) or the context read (12 columns).
+// fakePrefsRow scans either the upserted row (11 columns) or the context read (14 columns).
 type fakePrefsRow struct {
 	prefs   store.SlackNotifyPref
 	zone    fakeSlackZone
@@ -117,11 +117,13 @@ func (r fakePrefsRow) Scan(dest ...any) error {
 		*dest[4].(*pgtype.Time) = r.prefs.QuietStart
 		*dest[5].(*pgtype.Time) = r.prefs.QuietEnd
 		*dest[6].(*bool) = r.prefs.DecisionsRespectQuiet
-		*dest[7].(*string) = r.zone.fenced
-		*dest[8].(*pgtype.Timestamptz) = r.zone.fetchedAt
-		*dest[9].(*pgtype.Text) = r.zone.forID
-		*dest[10].(*pgtype.Text) = r.zone.resolvedID
-		*dest[11].(*pgtype.Timestamptz) = r.zone.confirmedAt
+		*dest[7].(*pgtype.Time) = r.prefs.DigestAt
+		*dest[8].(*pgtype.Timestamptz) = r.prefs.DigestSetAt
+		*dest[9].(*string) = r.zone.fenced
+		*dest[10].(*pgtype.Timestamptz) = r.zone.fetchedAt
+		*dest[11].(*pgtype.Text) = r.zone.forID
+		*dest[12].(*pgtype.Text) = r.zone.resolvedID
+		*dest[13].(*pgtype.Timestamptz) = r.zone.confirmedAt
 		return nil
 	}
 	*dest[0].(*uuid.UUID) = r.prefs.UserID
@@ -133,6 +135,8 @@ func (r fakePrefsRow) Scan(dest ...any) error {
 	*dest[6].(*pgtype.Time) = r.prefs.QuietStart
 	*dest[7].(*pgtype.Time) = r.prefs.QuietEnd
 	*dest[8].(*bool) = r.prefs.DecisionsRespectQuiet
+	*dest[9].(*pgtype.Time) = r.prefs.DigestAt
+	*dest[10].(*pgtype.Timestamptz) = r.prefs.DigestSetAt
 	return nil
 }
 

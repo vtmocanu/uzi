@@ -4,6 +4,11 @@ SET LOCAL lock_timeout = '5s';
 -- PRD #4850 M2: the Slack daily digest and Digest only. The migration number is a draft: it is
 -- renumbered above the live head at landing.
 --
+-- Rollback: rolling back to the previous binary requires running this migration's Down first (or,
+-- at the least, UPDATE slack_notify_prefs SET automation = 'ping' WHERE automation = 'digest_only').
+-- The older upsert proposes digest_at NULL, and the digest_only CHECK below refuses every save for
+-- an owner whose automation is still digest_only.
+--
 -- Lock order is the same on every path: slack_notify_prefs first, then slack_scheduled_sends.
 --
 --   slack_notify_prefs.digest_at

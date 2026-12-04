@@ -50,6 +50,7 @@ type fsSend struct {
 	claimedAt, started time.Time
 	listed             []uuid.UUID
 	overflowReported   int32
+	overflowID         uuid.UUID // the counter row the started message read (uuid.Nil = none recorded: a legacy claim)
 	consumedN          int
 }
 
@@ -299,8 +300,11 @@ func (f *fakeSched) release(claim uuid.UUID, stamp bool) int {
 }
 
 // finishRows applies the posted / ambiguous row effects: consume what the claim owns, summarize the
-// decisions it listed, subtract the reported overflow count (floor 0).
-func (f *fakeSched) finishRows(s *fsSend) int {
+// decisions it listed, subtract the reported overflow count (floor 0) from the counter row the
+// message read (overflowID) and only while that row is still the owner's unconsumed overflow row of
+// the send's route. A finish with no recorded id subtracts nothing; recovery (legacy true) resolves
+// such a legacy claim to the owner's current overflow row of the route, as RecoverSlackSends does.
+func (f *fakeSched) finishRows(s *fsSend, legacy bool) int {
 	n := 0
 	for _, it := range f.items {
 		if it.claim == s.id && !it.consumed {
@@ -320,7 +324,10 @@ func (f *fakeSched) finishRows(s *fsSend) int {
 		route = "digest"
 	}
 	for _, it := range f.items {
-		if it.user == s.user && it.class == "overflow" && !it.consumed && it.route == route && s.overflowReported > 0 {
+		if it.user != s.user || it.class != "overflow" || it.consumed || it.route != route || s.overflowReported <= 0 {
+			continue
+		}
+		if it.id == s.overflowID || (legacy && s.overflowID == uuid.Nil) {
 			it.folded = max(it.folded-s.overflowReported, 0)
 		}
 	}
@@ -354,7 +361,7 @@ func (f *fakeSched) RecoverSlackSends(_ context.Context, a store.RecoverSlackSen
 		} else {
 			s.state = "ambiguous"
 			out.Ambiguous++
-			out.Consumed += int32(f.finishRows(s)) //nolint:gosec // G115: tiny test counts
+			out.Consumed += int32(f.finishRows(s, true)) //nolint:gosec // G115: tiny test counts
 		}
 	}
 	return out, nil
@@ -490,7 +497,7 @@ func (f *fakeSched) ClaimAndOwnSlackSend(_ context.Context, a store.ClaimAndOwnS
 		s = &fsSend{id: uuid.New(), user: a.UserID, kind: a.Kind, slot: a.Slot, state: "claimed", attempts: 1, owner: a.Boot, claimedAt: f.now()}
 		f.sends = append(f.sends, s)
 	case s.state == "failed_definite" && s.attempts < 3:
-		s.state, s.attempts, s.owner, s.claimedAt, s.started, s.listed, s.overflowReported = "claimed", s.attempts+1, a.Boot, f.now(), time.Time{}, nil, 0
+		s.state, s.attempts, s.owner, s.claimedAt, s.started, s.listed, s.overflowReported, s.overflowID = "claimed", s.attempts+1, a.Boot, f.now(), time.Time{}, nil, 0, uuid.Nil
 	default:
 		return store.ClaimAndOwnSlackSendRow{}, pgx.ErrNoRows
 	}
@@ -605,6 +612,10 @@ func (f *fakeSched) MarkSlackSendStarted(_ context.Context, a store.MarkSlackSen
 		return 0, nil
 	}
 	s.state, s.started, s.listed, s.overflowReported = "sending", f.now(), a.ListedDecisions, a.OverflowReported
+	s.overflowID = uuid.Nil
+	if a.OverflowItemID.Valid {
+		s.overflowID = a.OverflowItemID.Bytes
+	}
 	return 1, nil
 }
 
@@ -657,7 +668,7 @@ func (f *fakeSched) FinishSlackSendPosted(ctx context.Context, a store.FinishSla
 		return store.FinishSlackSendPostedRow{}, nil
 	}
 	s.state = "posted"
-	return store.FinishSlackSendPostedRow{Fenced: 1, Consumed: int32(f.finishRows(s))}, nil //nolint:gosec // G115: tiny test counts
+	return store.FinishSlackSendPostedRow{Fenced: 1, Consumed: int32(f.finishRows(s, false))}, nil //nolint:gosec // G115: tiny test counts
 }
 
 func (f *fakeSched) FinishSlackSendAmbiguous(ctx context.Context, a store.FinishSlackSendAmbiguousParams) (store.FinishSlackSendAmbiguousRow, error) {
@@ -671,7 +682,7 @@ func (f *fakeSched) FinishSlackSendAmbiguous(ctx context.Context, a store.Finish
 		return store.FinishSlackSendAmbiguousRow{}, nil
 	}
 	s.state = "ambiguous"
-	return store.FinishSlackSendAmbiguousRow{Fenced: 1, Consumed: int32(f.finishRows(s))}, nil //nolint:gosec // G115: tiny test counts
+	return store.FinishSlackSendAmbiguousRow{Fenced: 1, Consumed: int32(f.finishRows(s, false))}, nil //nolint:gosec // G115: tiny test counts
 }
 
 func (f *fakeSched) FinishSlackSendFailedDefinite(ctx context.Context, a store.FinishSlackSendFailedDefiniteParams) (store.FinishSlackSendFailedDefiniteRow, error) {

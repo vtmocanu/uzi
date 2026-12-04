@@ -447,12 +447,17 @@ func TestFlushSummaryRendersAtMostTwentyLinesAndCountsTheRest(t *testing.T) {
 	for i := 0; i < 22; i++ {
 		e.notif("schedule_error", fmt.Sprintf("Schedule %02d failed", i))
 	}
+	overflowID := uuid.New()
 	e.fs.mu.Lock()
-	e.fs.items = append(e.fs.items, &fsItem{id: uuid.New(), user: parityUser, class: "overflow", key: "overflow:quiet", route: routeQuiet, kind: "overflow", folded: 7, created: quietInside})
+	e.fs.items = append(e.fs.items, &fsItem{id: overflowID, user: parityUser, class: "overflow", key: "overflow:quiet", route: routeQuiet, kind: "overflow", folded: 7, created: quietInside})
 	e.fs.mu.Unlock()
 	e.afterWindow()
 	e.tick()
 
+	// The started send recorded the counter row its message read, so the finish subtracts from that row only.
+	if got := e.fs.onlySend().overflowID; got != overflowID {
+		t.Fatalf("started send recorded overflow id %v, want the counter row %v", got, overflowID)
+	}
 	lines := e.lines()
 	if len(lines) != 20 {
 		t.Fatalf("lines = %d, want 20: %q", len(lines), lines)
@@ -475,6 +480,36 @@ func TestFlushSummaryRendersAtMostTwentyLinesAndCountsTheRest(t *testing.T) {
 		}
 		if !it.consumed {
 			t.Fatalf("row %s left unconsumed: %+v", it.key, it)
+		}
+	}
+}
+
+// An overflow count with no counter row id to subtract it from would be reported again by every
+// send, so the flush fails the attempt before the Slack call: nothing is started or posted and the
+// owned rows are released.
+func TestFlushOverflowCountWithoutACounterRowIDFailsBeforeTheCall(t *testing.T) {
+	e := newQuietSched(t, false)
+	e.notif("schedule_error", "")
+	e.fs.mu.Lock()
+	e.fs.items = append(e.fs.items, &fsItem{id: uuid.Nil, user: parityUser, class: "overflow", key: "overflow:quiet", route: routeQuiet, kind: "overflow", folded: 7, created: quietInside})
+	e.fs.mu.Unlock()
+	e.afterWindow()
+	e.tick()
+	if len(e.sp.requests("")) != 0 || e.fs.callCount("MarkSlackSendStarted") != 0 {
+		t.Fatalf("nothing may be started or posted: %+v", e.sp.requests(""))
+	}
+	if s := e.fs.onlySend(); s.state != "failed_definite" || s.attempts != 1 {
+		t.Fatalf("send = %+v, want failed_definite after one attempt", s)
+	}
+	for _, it := range e.fs.items {
+		if it.class == "overflow" {
+			if it.folded != 7 {
+				t.Fatalf("the counter must be untouched: %+v", it)
+			}
+			continue
+		}
+		if it.consumed || it.claim != uuid.Nil {
+			t.Fatalf("the owned rows must be released unchanged: %+v", it)
 		}
 	}
 }
