@@ -793,4 +793,22 @@ describe("SlackNotifications run details (issue #4952)", () => {
     await waitFor(() => expect(progress.value).toBe("card_only"));
     expect(screen.queryByLabelText("Show run details")).toBeNull();
   });
+
+  it("hides the choice when a save's response carries no show_run_details (server rolled back)", async () => {
+    // The load came from a server that knows the choice; the save is answered by an older one.
+    mockApi.setMySlackPrefs.mockImplementation(async (patch) => {
+      const reply: Partial<SlackNotifyPrefs> = prefs(patch);
+      delete reply.show_run_details;
+      return reply as SlackNotifyPrefs;
+    });
+    renderCard();
+    await details();
+    const progress = screen.getByLabelText("Progress") as HTMLSelectElement;
+    fireEvent.change(progress, { target: { value: "card_only" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ progress: "card_only" }));
+    await waitFor(() => expect(screen.queryByLabelText("Show run details")).toBeNull());
+    expect(progress.value).toBe("card_only");
+    // That server still knows quiet hours (its reply carries the zone), so they stay.
+    expect(screen.getByRole("switch", { name: "Quiet hours" })).toBeTruthy();
+  });
 });

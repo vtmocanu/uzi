@@ -55,7 +55,8 @@ type SavingKey = ClassPrefKey | "quiet" | "quietOff" | "decisions" | "details";
 // quiet hours always sends tz_source), which hides the quiet-hours controls. Likewise a
 // server from before the run-details choice (issue #4952) omits show_run_details: it reads
 // as off, and `detailsSupported` is false, which hides that checkbox. Both flags are read
-// from the raw response, before the defaults fill the missing fields in.
+// from the raw response, before the defaults fill the missing fields in, on the load and
+// again on every successful save.
 function readPrefs(raw: SlackNotifyPrefs): {
   prefs: SlackNotifyPrefs;
   quietSupported: boolean;
@@ -244,9 +245,14 @@ export function SlackNotifications() {
     setSaving(key);
     setPrefs(shown);
     try {
-      const saved = readPrefs(await api.setMySlackPrefs(patch)).prefs;
-      setPrefs(saved);
-      return saved;
+      // A save re-reads what the server supports, as the load does: a server rolled back while
+      // this page is open answers without the newer fields, which hides their controls rather
+      // than leaving one that sends a key the older server refuses.
+      const saved = readPrefs(await api.setMySlackPrefs(patch));
+      setPrefs(saved.prefs);
+      setQuietSupported(saved.quietSupported);
+      setDetailsSupported(saved.detailsSupported);
+      return saved.prefs;
     } catch (err) {
       setPrefs(previous);
       report(err);
