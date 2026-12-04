@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vtmocanu/uzi/controller/internal/protocol"
@@ -30,7 +31,9 @@ type Client struct {
 	// noStatusEndpoint bounds the "api has no /status route" notice to one line per
 	// process. The condition is permanent for the life of a controller talking to an
 	// api that lacks the endpoint, so repeating it every 10s is pure noise.
-	noStatusEndpoint sync.Once
+	noStatusEndpoint     sync.Once
+	holdoutTrialProfile  atomic.Bool
+	holdoutTrialsEnabled atomic.Bool
 }
 
 // New constructs a Client. timeout bounds every call end to end (dial through

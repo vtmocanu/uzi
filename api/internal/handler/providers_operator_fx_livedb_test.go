@@ -45,8 +45,11 @@ func newOpFx(t *testing.T) *opFx {
 }
 
 // orgKeyFixture is a runtime-built gateway key with no vendor prefix: nothing token-shaped is in source.
+// The "gw" prefix guarantees a key shape the D38 rule accepts: 64 hex digits alone could, rarely, be
+// only [0-9e], which is number_only, and strict-decoding tests such as TestOperatorTestLiveDB would
+// then meet key_shape_warning.
 func orgKeyFixture() string {
-	return strings.ReplaceAll(uuid.NewString()+uuid.NewString(), "-", "")
+	return "gw" + strings.ReplaceAll(uuid.NewString()+uuid.NewString(), "-", "")
 }
 
 const operatorFields = `"credential_mode":"operator_key","acknowledge_recipient_trust":true,`

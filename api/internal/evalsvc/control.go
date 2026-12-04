@@ -65,6 +65,9 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
 		return err
 	}
+	if err := store.LockSettingsAdmission(ctx, tx); err != nil {
+		return err
+	}
 	q := s.q.WithTx(tx)
 	observed, err := cancelAssignments(ctx, tx, owner, id)
 	if err != nil {
@@ -162,6 +165,14 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 		return err
 	}
 
+	if row.HoldoutVersion.Valid {
+		if err := q.RecordStoppedTrialHoldouts(ctx, store.RecordStoppedTrialHoldoutsParams{
+			EvalID: row.ID, Reason: pgconv.Text("cancelled"),
+		}); err != nil {
+			return err
+		}
+	}
+
 	var finished pgtype.Timestamptz
 	if err := tx.QueryRow(ctx, `UPDATE evals SET status='cancelled',finished_at=clock_timestamp()
 		WHERE id=$1 RETURNING finished_at`, id).Scan(&finished); err != nil {
@@ -253,6 +264,9 @@ func (s *Service) Delete(ctx context.Context, owner, id uuid.UUID) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := store.LockSettingsAdmission(ctx, tx); err != nil {
+		return err
+	}
 	q := s.q.WithTx(tx)
 	if err := q.LockEvalOwner(ctx, owner); err != nil {
 		return err

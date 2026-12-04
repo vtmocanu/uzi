@@ -231,7 +231,8 @@ func newProviderCmd(env Env, gf *globalFlags) *cobra.Command {
 		Long: "Send a small probe to the provider's gateway from the api and print two separate results:\n" +
 			"auth (ok, rejected, inconclusive) and tool calls (passed, not_supported, inconclusive, not_run).\n" +
 			"Neither result certifies that the gateway is fully compatible with its engine. The provider needs its\n" +
-			"key (added in the web Settings) to be tested. Tests are rate limited per user.",
+			"key (added in the web Settings) to be tested. Tests are rate limited per user.\n" +
+			"Test may also print a warning when up-to-date workers would refuse cross-checks with the key.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := env.client(gf)
@@ -242,17 +243,30 @@ func newProviderCmd(env Env, gf *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			probe, err := c.TestProvider(cmd.Context(), target.ID)
+			res, err := c.TestProvider(cmd.Context(), target.ID)
 			if err != nil {
 				return providerErr(err)
 			}
+			probe := res.Probe
+			// The key-shape warning goes to stderr in every output mode (text, --json, --quiet),
+			// printed before any stdout. Text stdout never mentions it; --json stdout carries only
+			// the known constant, as a key_shape_warning member.
+			warning, known := providerKeyShapeWarningLine(res.KeyShapeWarning)
+			if known {
+				_, _ = fmt.Fprintln(env.Stderr, warning)
+			}
 			p := env.printer(gf)
 			if p.Format == uzicli.FormatJSON {
-				return p.JSON(struct {
-					ID    string                     `json:"id"`
-					Name  string                     `json:"name"`
-					Probe *apitypes.ProviderProbeDTO `json:"probe"`
-				}{target.ID, target.Name, probe})
+				out := struct {
+					ID              string                     `json:"id"`
+					Name            string                     `json:"name"`
+					Probe           *apitypes.ProviderProbeDTO `json:"probe"`
+					KeyShapeWarning string                     `json:"key_shape_warning,omitempty"`
+				}{ID: target.ID, Name: target.Name, Probe: probe}
+				if known {
+					out.KeyShapeWarning = res.KeyShapeWarning
+				}
+				return p.JSON(out)
 			}
 			if !gf.quiet {
 				p.Printf("provider %q\n", cellText(target.Name))
@@ -602,6 +616,23 @@ func warnClaudeWindow(env Env, mm apitypes.ModelMapDTO) {
 		}
 		_, _ = fmt.Fprintf(env.Stderr, "warning: --model %s: the Claude CLI may ignore the context window (configured or uzi's 200000 default) for model names it recognizes as Anthropic models, such as claude-sonnet-4-5 (measured at Claude Code 2.1.325)\n", e.alias)
 	}
+}
+
+// providerKeyShapeWarningLine is the closed vocabulary of the key_shape_warning member of a
+// provider Test result (PRD #4322 D38): the two reasons an up-to-date worker refuses cross-checks
+// with the key. It returns the fixed stderr line for exactly those two values and known=false for
+// anything else, including "", so a value the server sends outside the vocabulary is never echoed,
+// printed or passed on to a script.
+func providerKeyShapeWarningLine(v string) (line string, known bool) {
+	const tail = " Runs, the judge, jobs and chat still use it; to use cross-check on this provider, replace the key in the web Settings."
+	const head = "warning: up-to-date workers refuse cross-checks with this key: it "
+	switch v {
+	case "structural_character":
+		return head + "contains a quote, backslash, comma, colon, bracket or brace." + tail, true
+	case "number_only":
+		return head + "is made only of number characters (digits, ., e, E, + or -)." + tail, true
+	}
+	return "", false
 }
 
 func isAllDigits(s string) bool {

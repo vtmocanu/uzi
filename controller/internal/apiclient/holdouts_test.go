@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -41,6 +42,42 @@ func TestHoldoutControllerClient(t *testing.T) {
 	placed, err := c.ReserveHoldout(t.Context(), id)
 	if err != nil || placed != wantPlacement {
 		t.Fatalf("unexpected placement %+v, err %v", placed, err)
+	}
+}
+
+func TestTrialHoldoutProfileFallsBackOnOlderDiscovery(t *testing.T) {
+	profiles := make(chan string, 8)
+	var upgraded atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		profile := r.Header.Get("X-Uzi-Holdout-Profile")
+		profiles <- profile
+		if profile == HoldoutTrialProfile && !upgraded.Load() {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte("[]"))
+	}))
+	t.Cleanup(server.Close)
+
+	c := New(server.URL, "synthetic-controller-identity", time.Second, nil, nil)
+	c.EnableHoldoutTrials()
+	if _, err := c.HoldoutWork(t.Context(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.HoldoutWork(t.Context(), "11111111-2222-3333-4444-555555555555"); err != nil {
+		t.Fatal(err)
+	}
+	upgraded.Store(true)
+	if _, err := c.HoldoutWork(t.Context(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(profiles) != 4 {
+		t.Fatalf("made %d requests, want V2, V1 fallback, V1 continuation and V2 after upgrade", len(profiles))
+	}
+	for _, want := range []string{HoldoutTrialProfile, holdoutProfile, holdoutProfile, HoldoutTrialProfile} {
+		if got := <-profiles; got != want {
+			t.Fatalf("profile %q, want %q", got, want)
+		}
 	}
 }
 

@@ -20,6 +20,7 @@ type HoldoutProvision struct {
 	RunID          *uuid.UUID         `json:"run_id,omitempty"`
 	WorkerID       *uuid.UUID         `json:"worker_id,omitempty"`
 	ImageDigest    string             `json:"image_digest,omitempty"`
+	Trial          bool               `json:"trial,omitempty"`
 	Namespace      string             `json:"namespace,omitempty"`
 	Revision       int64              `json:"revision"`
 	Secret         HoldoutCreateState `json:"secret_create"`
@@ -100,12 +101,12 @@ var (
 	holdoutIdentityPattern         = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,252}$`)
 )
 
-const holdoutProvisionColumns = `attempt_id,run_id,worker_id,image_digest,namespace,revision,
+const holdoutProvisionColumns = `attempt_id,run_id,worker_id,image_digest,namespace,revision,trial,
 	secret_create,secret_uid,pod_create,pod_uid,node_name,bound,stopping,process_stopped,stopped`
 
 func scanHoldoutProvision(row pgx.Row) (HoldoutProvision, error) {
 	var p HoldoutProvision
-	err := row.Scan(&p.AttemptID, &p.RunID, &p.WorkerID, &p.ImageDigest, &p.Namespace, &p.Revision,
+	err := row.Scan(&p.AttemptID, &p.RunID, &p.WorkerID, &p.ImageDigest, &p.Namespace, &p.Revision, &p.Trial,
 		&p.Secret, &p.SecretUID, &p.Pod, &p.PodUID, &p.NodeName, &p.Bound, &p.Stopping, &p.ProcessStopped, &p.Stopped)
 	return p, mapNotFound(err)
 }
@@ -170,20 +171,20 @@ func holdoutProvisionTx[T any](ctx context.Context, s *Service, fn func(context.
 // ReserveHoldoutProvision records the controller namespace with the placement.
 // Controllers use attempt-unique, deterministic names within that namespace.
 func (s *Service) ReserveHoldoutProvision(ctx context.Context, attempt uuid.UUID, profile, namespace string) (HoldoutProvision, error) {
-	if profile != HoldoutPlacementProfile {
+	if !validHoldoutControllerProfile(profile) {
 		return HoldoutProvision{}, ErrHoldoutUnavailable
 	}
 	if attempt == uuid.Nil || !holdoutNamespacePattern.MatchString(namespace) {
 		return HoldoutProvision{}, ErrInvalidRequest
 	}
-	return holdoutProvisionTx(ctx, s, func(ctx context.Context, tx pgx.Tx) (HoldoutProvision, error) {
+	return holdoutProvisionTx(WithHoldoutControllerProfile(ctx, profile), s, func(ctx context.Context, tx pgx.Tx) (HoldoutProvision, error) {
 		placement, err := s.reserveHoldoutPlacement(ctx, tx, attempt)
 		if err != nil {
 			return HoldoutProvision{}, err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO eval_holdout_provisions (attempt_id,namespace,run_id,worker_id,image_digest)
-			VALUES ($1,$2,$3,$4,$5) ON CONFLICT (attempt_id) DO NOTHING`,
-			attempt, namespace, placement.RunID, placement.WorkerID, placement.ImageDigest)
+		_, err = tx.Exec(ctx, `INSERT INTO eval_holdout_provisions (attempt_id,namespace,run_id,worker_id,image_digest,trial)
+			VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (attempt_id) DO NOTHING`,
+			attempt, namespace, placement.RunID, placement.WorkerID, placement.ImageDigest, placement.Trial)
 		if err != nil {
 			return HoldoutProvision{}, err
 		}
@@ -202,20 +203,29 @@ func (s *Service) LoadHoldoutProvision(ctx context.Context, attempt uuid.UUID) (
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	p, err := readHoldoutProvision(ctx, s.db, attempt, false)
+	if err == nil && p.Trial && !holdoutControllerAdmitsTrial(ctx) {
+		return HoldoutProvision{}, ErrHoldoutUnavailable
+	}
 	return p, holdoutProvisionError(err)
 }
 
 func (p HoldoutProvision) matchesPlacement(placement HoldoutPlacement) bool {
 	return p.RunID != nil && *p.RunID == placement.RunID && p.WorkerID != nil &&
-		*p.WorkerID == placement.WorkerID && p.ImageDigest == placement.ImageDigest
+		*p.WorkerID == placement.WorkerID && p.ImageDigest == placement.ImageDigest && p.Trial == placement.Trial
 }
 
 func lockHoldoutProvision(ctx context.Context, tx pgx.Tx, attempt uuid.UUID, revision int64) (HoldoutProvision, error) {
 	p, err := readHoldoutProvision(ctx, tx, attempt, true)
-	if err == nil && p.Revision != revision {
+	if err != nil {
+		return HoldoutProvision{}, err
+	}
+	if p.Trial && !holdoutControllerAdmitsTrial(ctx) {
+		return HoldoutProvision{}, ErrHoldoutUnavailable
+	}
+	if p.Revision != revision {
 		return HoldoutProvision{}, ErrRevisionConflict
 	}
-	return p, err
+	return p, nil
 }
 
 // Keep the same parent/run lock order as placement and worker custody. Stop
@@ -335,13 +345,19 @@ func (s *Service) BindHoldoutPod(ctx context.Context, attempt uuid.UUID, revisio
 	}
 	return holdoutProvisionTx(ctx, s, func(ctx context.Context, tx pgx.Tx) (HoldoutProvision, error) {
 		placement := HoldoutPlacement{AttemptID: attempt, ImageDigest: e.ImageDigest}
-		err := tx.QueryRow(ctx, `SELECT a.eval_id,e.owner_user_id
+		err := tx.QueryRow(ctx, `SELECT a.eval_id,e.owner_user_id,a.trial_id IS NOT NULL
 			FROM eval_holdout_attempts a JOIN evals e ON e.id=a.eval_id WHERE a.id=$1`, attempt).
-			Scan(&placement.EvalID, &placement.OwnerID)
+			Scan(&placement.EvalID, &placement.OwnerID, &placement.Trial)
 		if err != nil {
 			return HoldoutProvision{}, mapNotFound(err)
 		}
-		eval, err := s.holdoutDraft(ctx, tx, placement.OwnerID, placement.EvalID)
+		if placement.Trial && !holdoutControllerAdmitsTrial(ctx) {
+			return HoldoutProvision{}, ErrHoldoutUnavailable
+		}
+		if placement.Trial && !holdoutImagePattern.MatchString(e.LocalImageID) {
+			return HoldoutProvision{}, ErrInvalidRequest
+		}
+		eval, err := s.lockHoldoutParent(ctx, tx, placement.OwnerID, placement.EvalID, placement.Trial)
 		if err != nil {
 			return HoldoutProvision{}, err
 		}
@@ -352,15 +368,21 @@ func (s *Service) BindHoldoutPod(ctx context.Context, attempt uuid.UUID, revisio
 		err = tx.QueryRow(ctx, `SELECT version,run_id,worker_id,instance_generation,image_generation,pod_uid IS NOT NULL
 			FROM eval_holdout_attempts
 			WHERE id=$1 AND eval_id=$2 AND run_id IS NOT NULL AND worker_id IS NOT NULL
+			  AND (trial_id IS NOT NULL)=$5
 			  AND ((pod_uid IS NULL AND state='pending' AND profile_verified_at IS NULL)
-			       OR (pod_uid=$3 AND prepared_image_digest=$4 AND profile_verified_at IS NOT NULL))
+			       OR (pod_uid=$3 AND prepared_image_digest=$4 AND profile_verified_at IS NOT NULL
+			           AND (NOT $5::boolean OR local_image_id=$6)))
 			  AND join_token_hash IS NOT NULL
 			  AND ((state='pending' AND claim_generation IS NULL) OR (state='active' AND claim_generation > 0))
 			  AND NOT delete_requested AND teardown_confirmed_at IS NULL
-			FOR UPDATE`, attempt, placement.EvalID, e.PodUID, e.ImageDigest).
+			FOR UPDATE`, attempt, placement.EvalID, e.PodUID, e.ImageDigest, placement.Trial, e.LocalImageID).
 			Scan(&placement.Version, &placement.RunID, &placement.WorkerID, &instanceGeneration, &imageGeneration, &bound)
 		if err != nil {
 			return HoldoutProvision{}, holdoutCustodyMutationError(err)
+		}
+
+		if placement.Trial && eval.HoldoutVersion.Int32 != placement.Version {
+			return HoldoutProvision{}, ErrAdmissionChanged
 		}
 
 		// Account deletion can take the owner row before cascading to the eval.
@@ -399,8 +421,9 @@ func (s *Service) BindHoldoutPod(ctx context.Context, attempt uuid.UUID, revisio
 				WHERE a.id=$1 AND $2::timestamptz > a.profile_verified_at`+observationFence, attempt, e.ObservedAt)
 		} else {
 			tag, err = tx.Exec(ctx, `WITH observed AS (SELECT clock_timestamp() AS db_now)
-				UPDATE eval_holdout_attempts a SET profile_verified_at=$2,pod_uid=$3,prepared_image_digest=$4
-				FROM observed WHERE a.id=$1`+observationFence, attempt, e.ObservedAt, e.PodUID, e.ImageDigest)
+				UPDATE eval_holdout_attempts a SET profile_verified_at=$2,pod_uid=$3,prepared_image_digest=$4,
+				    local_image_id=CASE WHEN a.trial_id IS NOT NULL THEN $5::text END
+				FROM observed WHERE a.id=$1`+observationFence, attempt, e.ObservedAt, e.PodUID, e.ImageDigest, e.LocalImageID)
 		}
 		if err != nil {
 			return HoldoutProvision{}, err
@@ -434,13 +457,16 @@ func (s *Service) StopHoldoutProvision(ctx context.Context, attempt uuid.UUID, r
 		return HoldoutProvision{}, ErrInvalidRequest
 	}
 	return holdoutProvisionTx(ctx, s, func(ctx context.Context, tx pgx.Tx) (HoldoutProvision, error) {
-		var hasCustody, cleaned bool
+		var hasCustody, cleaned, trial bool
 		err := tx.QueryRow(ctx, `SELECT pod_uid IS NOT NULL OR join_token_hash IS NOT NULL OR profile_verified_at IS NOT NULL,
-			teardown_confirmed_at IS NOT NULL
-			FROM eval_holdout_attempts WHERE id=$1 FOR UPDATE NOWAIT`, attempt).Scan(&hasCustody, &cleaned)
+			teardown_confirmed_at IS NOT NULL, trial_id IS NOT NULL
+			FROM eval_holdout_attempts WHERE id=$1 FOR UPDATE NOWAIT`, attempt).Scan(&hasCustody, &cleaned, &trial)
 		attemptExists := err == nil
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return HoldoutProvision{}, err
+		}
+		if trial && !holdoutControllerAdmitsTrial(ctx) {
+			return HoldoutProvision{}, ErrHoldoutUnavailable
 		}
 		p, err := lockHoldoutProvision(ctx, tx, attempt, revision)
 		if errors.Is(err, ErrNotFound) && attemptExists {
@@ -450,8 +476,8 @@ func (s *Service) StopHoldoutProvision(ctx context.Context, attempt uuid.UUID, r
 			if hasCustody || cleaned {
 				return HoldoutProvision{}, ErrStateConflict
 			}
-			p, err = scanHoldoutProvision(tx.QueryRow(ctx, `INSERT INTO eval_holdout_provisions (attempt_id,namespace,stopping)
-				VALUES ($1,'',true) RETURNING `+holdoutProvisionColumns, attempt))
+			p, err = scanHoldoutProvision(tx.QueryRow(ctx, `INSERT INTO eval_holdout_provisions (attempt_id,namespace,stopping,trial)
+				VALUES ($1,'',true,$2) RETURNING `+holdoutProvisionColumns, attempt, trial))
 		}
 		if err != nil {
 			return HoldoutProvision{}, err
@@ -517,9 +543,11 @@ func (s *Service) AcknowledgeHoldoutCleanup(ctx context.Context, attempt uuid.UU
 		if p.Stopped {
 			return p, nil
 		}
+		// Keep the trial launch history for settlement after live grants are cleared.
 		_, err = tx.Exec(ctx, `UPDATE eval_holdout_attempts SET teardown_confirmed_at=clock_timestamp(),
 			run_id=NULL,worker_id=NULL,pod_uid=NULL,claim_generation=NULL,join_token_hash=NULL,
-			prepared_image_digest=NULL,profile_verified_at=NULL,bundle_released_at=NULL,bundle_validated_at=NULL,launch_reserved_at=NULL
+			prepared_image_digest=NULL,profile_verified_at=NULL,bundle_released_at=NULL,bundle_validated_at=NULL,launch_reserved_at=NULL,
+			artifact_verified_at=NULL,stage_verified_at=NULL,local_image_id=NULL
 			WHERE id=$1 AND teardown_confirmed_at IS NULL`, attempt)
 		if err != nil {
 			return HoldoutProvision{}, err
@@ -534,6 +562,9 @@ func (s *Service) AcknowledgeHoldoutCleanup(ctx context.Context, attempt uuid.UU
 			if err == nil {
 				_, err = tx.Exec(ctx, `UPDATE runs SET
 					status=CASE WHEN EXISTS (SELECT 1 FROM eval_holdout_results WHERE attempt_id=$2)
+					        OR EXISTS (SELECT 1 FROM eval_holdout_attempts
+					                   WHERE id=$2 AND trial_id IS NOT NULL AND state='finished')
+					                 OR EXISTS (SELECT 1 FROM eval_trial_holdout_outcomes WHERE attempt_id=$2)
 					            THEN 'completed' ELSE 'cancelled' END,
 					finished_at=clock_timestamp() WHERE id=$1 AND status='queued'`, locked, attempt)
 				if err != nil {

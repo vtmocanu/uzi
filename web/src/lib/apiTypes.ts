@@ -161,6 +161,19 @@ export interface ProviderProbe {
   probed_at: string;
 }
 
+/** Why up-to-date workers refuse cross-checks with a provider key (PRD #4322 D38). The server
+ *  omits the member for any other key; a client renders only these two values and never the raw
+ *  value it received. */
+export type ProviderKeyShapeWarning = "structural_character" | "number_only";
+
+/** The 200 body of a provider key Test (POST /me/providers/{id}/test and
+ *  /admin/providers/{id}/test). probe mirrors the Go DTO's pointer, so it can be null;
+ *  key_shape_warning is omitted for a key cross-check can use. */
+export interface ProviderTestResult {
+  probe: ProviderProbe | null;
+  key_shape_warning?: ProviderKeyShapeWarning;
+}
+
 export interface ProviderDTO {
   id: string;
   name: string;

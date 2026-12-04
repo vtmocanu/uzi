@@ -240,7 +240,8 @@ test("abort during create returns cleanup intent before a late reply", async () 
         return reply.promise;
       },
     });
-    const pending = createHoldoutRunner(docker)({ ...input, signal: controller.signal });
+    const run = createHoldoutRunner(docker);
+    const pending = run({ ...input, trial: true, signal: controller.signal });
     const signal = await entered.promise;
     controller.abort();
     assert.equal(signal.aborted, true);
@@ -248,6 +249,9 @@ test("abort during create returns cleanup intent before a late reply", async () 
       verdict: "base_setup_failed",
       cleanup: { kind: "reconcile_container", name: requests[0]?.name },
     });
+    // Even before the uncertain create is reconciled, this runner cannot
+    // reserve or create a replacement.
+    assert.deepEqual(await run({ ...input, trial: true }), { verdict: "base_setup_failed", cleanup: null });
     if (lateFailure) reply.reject(new Error("create response lost"));
     else reply.resolve(container);
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -299,6 +303,62 @@ test("the 180-second deadline aborts an in-flight launcher and returns cleanup i
     cleanup: { kind: "reconcile_container", name: requests[0]?.name },
   });
   reply.resolve(red);
+});
+
+test("trial execution times out only after launch authority returns", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const requesting = deferred<AbortSignal>();
+  const grant = deferred<boolean>();
+  const running = deferred<AbortSignal>();
+  const reply = deferred<Outcome>();
+  const { docker, requests } = fakeDocker({
+    startAndWait(_id, _launcherInput, signal) {
+      running.resolve(signal);
+      return reply.promise;
+    },
+  });
+  docker.reserveLaunch = (signal) => {
+    requesting.resolve(signal);
+    return grant.promise;
+  };
+
+  const pending = createHoldoutRunner(docker)({ ...input, trial: true });
+  const prelaunch = await requesting.promise;
+  t.mock.timers.tick(180_000);
+  assert.equal(prelaunch.aborted, false);
+  assert.equal(requests.length, 0);
+  now = 3_500;
+  grant.resolve(true);
+  const execution = await running.promise;
+  t.mock.timers.tick(176_499);
+  assert.equal(execution.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(execution.aborted, true);
+  assert.deepEqual(await pending, {
+    verdict: "timeout",
+    cleanup: { kind: "reconcile_container", name: requests[0]?.name },
+  });
+  reply.resolve(red);
+});
+
+test("trial completion uses the monotonic deadline even before the abort callback", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  for (const [completedAt, verdict] of [[179_999, "base_green"], [180_001, "timeout"]] as const) {
+    now = 0;
+    const { docker } = fakeDocker({
+      async startAndWait(_id, _input, signal) {
+        now = completedAt;
+        assert.equal(signal.aborted, false);
+        return { kind: "test_completed", exitCode: 0, declaredCase: "passed" };
+      },
+    });
+    const result = await createHoldoutRunner(docker)({ ...input, trial: true });
+    assert.equal(result.verdict, verdict);
+  }
 });
 
 test("sends only bounded execution metadata to the launcher", async () => {
