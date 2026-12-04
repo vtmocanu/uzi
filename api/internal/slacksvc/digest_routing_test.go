@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"testing"
 	"time"
 
@@ -248,6 +249,9 @@ func TestDigestOnlyWithoutAQuietStorePosts(t *testing.T) {
 	e.n.handleNotify(context.Background(), notifyEvent{userID: uuid.New(), title: "halted", kind: "ci_autofix_halted", deliveryID: id})
 	if len(e.fp.blocks) != 1 || len(e.pf.suppressed) != 0 {
 		t.Fatalf("posts=%d suppressed=%v, want a delivered post", len(e.fp.blocks), e.pf.suppressed)
+	}
+	if !slices.Equal(e.fs.marked, []uuid.UUID{id}) {
+		t.Fatalf("marked = %v, want the durable notification stamped delivered once", e.fs.marked)
 	}
 }
 

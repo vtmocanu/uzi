@@ -163,11 +163,17 @@ func (n *Notifier) readView(ctx context.Context, userID uuid.UUID) notifyView {
 
 // viewOfContext turns the stored context into the view. A window needs both times and different
 // ones (the table refuses anything else, so a row that says otherwise is read as no window); the
-// zone is the fenced one, falling back to UTC (EffectiveTZ). A digest is on when digest_at is set.
+// zone is the fenced one, falling back to UTC (EffectiveTZ), and is only resolved when a quiet window
+// or a digest time is set (it loads a time zone, which an owner with neither never needs). A digest
+// is on when digest_at is set.
 func viewOfContext(row store.GetSlackNotifyContextRow) notifyView {
 	v := notifyView{prefs: notifyPrefs{outcome: row.Outcome, progress: row.Progress, health: row.Health, automation: row.Automation}}
+	quietSet := row.QuietStart.Valid && row.QuietEnd.Valid
+	if !quietSet && !row.DigestAt.Valid {
+		return v
+	}
 	loc, _, _ := EffectiveTZ(row.FencedTz)
-	if row.QuietStart.Valid && row.QuietEnd.Valid {
+	if quietSet {
 		start, end := minutesOf(row.QuietStart), minutesOf(row.QuietEnd)
 		if start != end {
 			v.quiet = quietHours{on: true, startMin: start, endMin: end, loc: loc, decisions: row.DecisionsRespectQuiet}

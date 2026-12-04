@@ -141,7 +141,8 @@ type schedEvent struct {
 	// rows are the pending decisions a retry event still has to attempt, oldest first.
 	rows []store.ClaimPendingSlackDecisionsRow
 	// due is the instant a digest event's slot (the local date in slot) fell due when it was selected.
-	// The drain recomputes it from the owner's current settings; this one is only for the trace.
+	// The drain recomputes it from the owner's current settings and decides on that one; this one is
+	// only logged beside it when a digest is skipped late (digest.go finishDigestLate).
 	due time.Time
 }
 
@@ -183,8 +184,9 @@ type scheduler struct {
 	// start or on any tick). Until then a claim left by an earlier boot may still hold a counter
 	// report that only recovery subtracts, so nothing deletes an overflow counter and no digest is
 	// selected. pendingCounterSweep says an hourly pass ran before that, so its counter deletes were
-	// skipped; the first tick whose recovery succeeds makes them up. Only recoverAtStart (before the
-	// goroutine starts) and tick touch both.
+	// skipped; the first tick whose recovery succeeds makes them up. recovered is set by recoverClaims
+	// (recoverAtStart before the goroutine starts, or a tick); pendingCounterSweep is only touched by
+	// tick (hourly and sweepPendingCounters), never by recoverAtStart.
 	recovered           bool
 	pendingCounterSweep bool
 }
@@ -298,9 +300,12 @@ func (s *scheduler) tick(ctx context.Context) {
 // hourly is the decision sweep, the bound repair work list and the retention deletes. A failure is
 // logged and the next hour tries again. The retention delete that may remove an overflow counter
 // runs with IncludeOverflow only after a recovery succeeded in this process (s.recovered): a counter
-// is decremented by the recovery of the claim that reported it, so deleting it first would turn a
-// later recovery's subtraction onto a replacement. Before that it deletes everything else and marks
-// the counter sweep pending.
+// is decremented by the recovery of the claim that reported it, so deleting it first could turn a
+// later recovery's subtraction onto a replacement. That risk is only for a LEGACY claim (written
+// before overflow_item_id existed, so with no counter row of its own): its recovery subtracts from
+// whatever counter the owner has at that time. A claim that recorded overflow_item_id subtracts
+// from exactly the row it read, which a deletion cannot redirect. Before recovery the hourly pass
+// deletes everything else and marks the counter sweep pending.
 func (s *scheduler) hourly(ctx context.Context) {
 	sctx, cancel := context.WithTimeout(ctx, schedStoreTimeout)
 	defer cancel()
@@ -408,10 +413,32 @@ func (s *scheduler) selectRetry(ctx context.Context) {
 // offer enqueues ev unless an event with its key is already queued or waiting on a timer, and
 // reports whether it was queued. A full channel drops it and frees its key.
 func (s *scheduler) offer(ev schedEvent) bool {
+	return s.tryOffer(ev) == offerQueued
+}
+
+// offerResult is what happened to an offered event.
+type offerResult int
+
+const (
+	// offerQueued: the event is on the channel.
+	offerQueued offerResult = iota
+	// offerDuplicate: an event with its key is already queued or waiting on a timer (or the scheduler
+	// is closed); nothing was enqueued and nothing was logged.
+	offerDuplicate
+	// offerFull: the channel was full, so the event was dropped (and logged) and its key freed.
+	offerFull
+)
+
+// tryOffer is offer that tells a duplicate from a full channel, for a selector that must stop at the
+// first full-channel drop (selectDigest): every later offer of the same tick would fail the same way.
+func (s *scheduler) tryOffer(ev schedEvent) offerResult {
 	if !s.reserve(ev.key()) {
-		return false
+		return offerDuplicate
 	}
-	return s.enqueue(ev)
+	if !s.enqueue(ev) {
+		return offerFull
+	}
+	return offerQueued
 }
 
 // offerAt is offer at instant at: the key is reserved now and the event is enqueued by a timer, so a

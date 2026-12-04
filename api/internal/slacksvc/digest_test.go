@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -373,6 +374,41 @@ func TestDigestSelectionIsNotCutByTheFlushCap(t *testing.T) {
 	}
 }
 
+// A full drain channel ends the offering of the tick: the remaining owners would each be dropped and
+// each log a warning, and a full channel (unlike a duplicate key) is no reason to skip to the next owner.
+// Nothing is lost by stopping, because selection is state-derived and the next tick offers them again.
+func TestDigestSelectionStopsAtAFullQueue(t *testing.T) {
+	e := newDigestEnv(t, digestDue)
+	for i := 0; i < 5; i++ {
+		e.fs.addDigestOwner(uuid.New(), 5, i, "", time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC))
+	}
+	for i := 0; i < schedQueue; i++ {
+		e.s.ch <- schedEvent{kind: schedRepair, owner: uuid.New()}
+	}
+	var logs strings.Builder
+	e.n.logger = slog.New(slog.NewTextHandler(&logs, nil))
+
+	e.s.recovered = true
+	e.s.selectDigest(context.Background())
+	if got := strings.Count(logs.String(), "queue full"); got != 1 {
+		t.Fatalf("queue-full warnings = %d, want exactly one (the loop stops at the first drop):\n%s", got, logs.String())
+	}
+	if len(e.s.ch) != schedQueue {
+		t.Fatalf("queue holds %d events, want only the %d fillers", len(e.s.ch), schedQueue)
+	}
+	if len(e.s.queued) != 0 {
+		t.Fatalf("a dropped digest event must free its dedupe key: %v", e.s.queued)
+	}
+
+	// Once the drain has made room, the next tick offers every owner again.
+	for len(e.s.ch) > 0 {
+		<-e.s.ch
+	}
+	if got := len(e.offered()); got != 6 {
+		t.Fatalf("offered %d digests after the queue drained, want all 6 owners", got)
+	}
+}
+
 func TestDigestSelectionRunsOnlyAfterARecoveryAndWithASource(t *testing.T) {
 	t.Run("recovery failing", func(t *testing.T) {
 		e := newDigestEnv(t, digestDue)
@@ -472,11 +508,13 @@ func fireRow(slug string, fired time.Time, lf apitypes.LastFire) fsFire {
 	}
 }
 
-// The data window is (after, upto]: upto is the claim's own claimed_at, after is claimed_at of the latest
-// POSTED digest, else 24 hours before upto.
+// The data window is (after, upto]: upto is the claim's own claimed_at minus five minutes, after is
+// claimed_at of the latest POSTED digest minus five minutes (the previous window's upto), else 24 hours
+// before upto.
 func TestDigestDataWindows(t *testing.T) {
 	e := newDigestEnv(t, digestDue)
 	claim1 := digestDue
+	lag := 5 * time.Minute
 	e.fs.finished = []fsFinished{
 		{parityUser, finishedRow(1, "completed", claim1.Add(-25*time.Hour))},
 		{parityUser, finishedRow(2, "completed", claim1.Add(-23*time.Hour))},
@@ -491,8 +529,8 @@ func TestDigestDataWindows(t *testing.T) {
 		t.Fatalf("windows read = %+v", e.fs.windows)
 	}
 	for _, w := range e.fs.windows {
-		if !w.after.Equal(claim1.Add(-24*time.Hour)) || !w.upto.Equal(claim1) {
-			t.Fatalf("first digest %s window = (%s, %s], want (claim-24h, claim]", w.call, w.after, w.upto)
+		if !w.after.Equal(claim1.Add(-lag-24*time.Hour)) || !w.upto.Equal(claim1.Add(-lag)) {
+			t.Fatalf("first digest %s window = (%s, %s], want (claim-5m-24h, claim-5m]", w.call, w.after, w.upto)
 		}
 	}
 	text := e.summaries()[0].text
@@ -509,8 +547,8 @@ func TestDigestDataWindows(t *testing.T) {
 	e.setNow(claim2)
 	e.tick()
 	last := e.fs.windows[len(e.fs.windows)-1]
-	if !last.after.Equal(claim1) || !last.upto.Equal(claim2) {
-		t.Fatalf("second digest window = (%s, %s], want (%s, %s]", last.after, last.upto, claim1, claim2)
+	if !last.after.Equal(claim1.Add(-lag)) || !last.upto.Equal(claim2.Add(-lag)) {
+		t.Fatalf("second digest window = (%s, %s], want (%s, %s]", last.after, last.upto, claim1.Add(-lag), claim2.Add(-lag))
 	}
 	// Run 3 ended an hour after the first claim: outside the first window, inside the second. Run 2 was
 	// in the first and is not repeated.
@@ -529,8 +567,60 @@ func TestDigestWindowIgnoresDigestsThatWereNotPosted(t *testing.T) {
 	skipped.claimedAt = digestDue.Add(-24 * time.Hour)
 	e.tick()
 	for _, w := range e.fs.windows {
-		if !w.after.Equal(posted.claimedAt) {
-			t.Fatalf("window starts at %s, want the posted digest's claim %s", w.after, posted.claimedAt)
+		if want := posted.claimedAt.Add(-5 * time.Minute); !w.after.Equal(want) {
+			t.Fatalf("window starts at %s, want the posted digest's claim minus the 5 minute lag %s", w.after, want)
+		}
+	}
+}
+
+// A run or schedule fire is stamped when its transaction STARTS (finished_at is now() of that
+// transaction, fired_at the Go clock before the insert), so one stamped just before a digest's claim can
+// commit after the digest's reads ran. Both edges of every window therefore sit five minutes behind the
+// claim, so such a row falls in the NEXT digest instead of in none: the windows are contiguous and the
+// edge belongs to the earlier one ((after, upto]).
+func TestDigestWindowLagKeepsALateCommittingRowForTheNextDigest(t *testing.T) {
+	e := newDigestEnv(t, digestDue)
+	claim1, claim2 := digestDue, digestDue.Add(24*time.Hour)
+	e.fs.finished = []fsFinished{
+		{parityUser, finishedRow(1, "completed", claim1.Add(-5*time.Minute))},             // on the first upto: first digest
+		{parityUser, finishedRow(2, "completed", claim1.Add(-5*time.Minute+time.Second))}, // just past it: the second
+		{parityUser, finishedRow(3, "completed", claim1.Add(-time.Minute))},               // one minute before the first claim: the second
+		{parityUser, finishedRow(4, "failed", claim2.Add(-6*time.Minute))},                // before the second upto: the second
+		{parityUser, finishedRow(5, "completed", claim2.Add(-time.Minute))},               // one minute before the second claim: the third
+	}
+	e.fs.fires = []fsFire{
+		fireRow("fire-before-edge", claim1.Add(-5*time.Minute), apitypes.LastFire{}),
+		fireRow("fire-near-claim", claim1.Add(-time.Minute), apitypes.LastFire{}),
+	}
+
+	e.tick()
+	first := e.summaries()[0].text
+	if !strings.Contains(first, "Finished since the last digest (1)") || !strings.Contains(first, "Finished 1") {
+		t.Fatalf("the first digest must hold exactly the run on its upto edge:\n%s", first)
+	}
+	for _, n := range []string{"Finished 2", "Finished 3", "Finished 4", "Finished 5", "fire-near-claim"} {
+		if strings.Contains(first, n) {
+			t.Fatalf("the first digest holds %q, which was stamped inside the lag before its claim:\n%s", n, first)
+		}
+	}
+	if !strings.Contains(first, "fire-before-edge") {
+		t.Fatalf("the first digest lacks the fire on its upto edge:\n%s", first)
+	}
+
+	e.setNow(claim2)
+	e.tick()
+	second := e.summaries()[1].text
+	if !strings.Contains(second, "Finished since the last digest (3)") {
+		t.Fatalf("the second digest must hold the three runs between the two upto edges:\n%s", second)
+	}
+	for _, n := range []string{"Finished 2", "Finished 3", "Finished 4", "fire-near-claim"} {
+		if !strings.Contains(second, n) {
+			t.Fatalf("the second digest lost %q (contiguity):\n%s", n, second)
+		}
+	}
+	for _, n := range []string{"Finished 1", "Finished 5", "fire-before-edge"} {
+		if strings.Contains(second, n) {
+			t.Fatalf("the second digest repeats or pre-empts %q:\n%s", n, second)
 		}
 	}
 }

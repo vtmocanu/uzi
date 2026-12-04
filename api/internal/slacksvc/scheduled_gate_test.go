@@ -70,9 +70,38 @@ func TestSchedulerCounterSweepWaitsForARecoveryThenRunsOnce(t *testing.T) {
 func TestSchedulerHourlyIncludesCountersWhenRecoveryAlreadySucceeded(t *testing.T) {
 	e := newQuietSched(t, false)
 	e.s.recoverAtStart(context.Background())
+	// The start recovery is the only one that succeeds: the tick's own recovery fails, so a pass that
+	// counts only ticks' recoveries would spare the counters.
+	e.fs.errs["RecoverSlackSends"] = errRecoverDown
 	e.tick()
 	if got := e.fs.expiredIncludeOverflow(); !slices.Equal(got, []bool{true}) {
-		t.Fatalf("expired deletes = %v, want one that includes the counters and no extra sweep", got)
+		t.Fatalf("expired deletes = %v, want one that includes the counters (the start recovery counts) and no extra sweep", got)
+	}
+}
+
+// The hourly pass that runs with recovery failing marks the counter sweep pending, and a recovery that
+// first succeeds exactly on a later hourly tick (so the hourly pass itself includes the counters) clears
+// it: one delete that tick, not the hourly pass followed by an extra sweep.
+func TestSchedulerHourlyPassThatFollowsTheFirstRecoveryClearsThePendingSweep(t *testing.T) {
+	e := newQuietSched(t, false)
+	e.fs.errs["RecoverSlackSends"] = errRecoverDown
+	e.tick() // hourly, recovery failing: the sweep is pending
+	e.clock.advance(time.Minute)
+	e.tick() // not hourly, still failing
+	if got := e.fs.expiredIncludeOverflow(); !slices.Equal(got, []bool{false}) {
+		t.Fatalf("expired deletes = %v before any recovery succeeded, want the one that spared the counters", got)
+	}
+
+	delete(e.fs.errs, "RecoverSlackSends")
+	e.clock.advance(time.Hour)
+	e.tick() // hourly again, and the recovery succeeds on this very tick
+	if got := e.fs.expiredIncludeOverflow(); !slices.Equal(got, []bool{false, true}) {
+		t.Fatalf("expired deletes = %v, want the hourly pass with the counters and no extra call that tick", got)
+	}
+	e.clock.advance(time.Minute)
+	e.tick()
+	if got := e.fs.expiredIncludeOverflow(); len(got) != 2 {
+		t.Fatalf("expired deletes = %v, want the pending sweep cleared by the hourly pass", got)
 	}
 }
 
