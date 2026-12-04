@@ -1035,7 +1035,11 @@ func evTreeLine(tree map[string]string) string {
 
 // ---- evidence log parsing ----
 
-type evStatsCheck struct{ verdict, phase string }
+// evStatsCheck is one STATS-CHECK line; records is its records= count, -1 when the line has none.
+type evStatsCheck struct {
+	verdict, phase string
+	records        int
+}
 
 type evShapeLine struct{ key, sql, args, tree string }
 
@@ -1055,7 +1059,7 @@ type evLogRun struct {
 var (
 	evEnvKVRE     = regexp.MustCompile(`(\w+)=(\S*)`)
 	evTreeKVRE    = regexp.MustCompile(`(\w+)=(\S*)`)
-	evCheckRE     = regexp.MustCompile(`^STATS-CHECK (PASS|FAIL|UNPAIRED) phase=(\S+)`)
+	evCheckRE     = regexp.MustCompile(`^STATS-CHECK (PASS|FAIL|UNPAIRED) phase=(\S+)(?: records=(\d+))?`)
 	evInventoryRE = regexp.MustCompile(`^PLAN-SHAPE-INVENTORY group=(\S+) key=(\S+)\s*$`)
 	evShapeRE     = regexp.MustCompile(`^PLAN-SHAPE group=(\S+) key=(\S+) workload=\S+ stmt=\S+ mode=\S+ sql=(\S+) args=(\S*) tree=(.*)$`)
 )
@@ -1098,7 +1102,11 @@ func evParseEvidenceLog(text string) *evLogRun {
 			run.complete[c.Phase] = append(run.complete[c.Phase], c)
 		case strings.HasPrefix(line, "STATS-CHECK "):
 			if m := evCheckRE.FindStringSubmatch(line); m != nil {
-				run.checks = append(run.checks, evStatsCheck{verdict: m[1], phase: m[2]})
+				n := -1
+				if m[3] != "" {
+					n, _ = strconv.Atoi(m[3])
+				}
+				run.checks = append(run.checks, evStatsCheck{verdict: m[1], phase: m[2], records: n})
 			} else {
 				run.unparsedRecords = append(run.unparsedRecords, fmt.Sprintf("unparseable STATS-CHECK line %.100q", line))
 			}
@@ -1238,8 +1246,8 @@ func evCompareEvidence(textA, textB, mode string, expect []string) evCompareResu
 	}
 	// Two separate runs never record identical timings, so identical TIMING and REQUEST lines are
 	// one run given twice (the same path, a copy, or a copy with an edit elsewhere) and prove no
-	// repeatability.
-	if slices.Equal(a.timings, b.timings) && slices.Equal(a.requests, b.requests) {
+	// repeatability. The label is compared stripped (evObsNorm), so a relabelled copy is still one run.
+	if slices.Equal(evObsNormAll(a.timings), evObsNormAll(b.timings)) && slices.Equal(evObsNormAll(a.requests), evObsNormAll(b.requests)) {
 		res.fail("the two logs carry identical TIMING and REQUEST lines: a %s comparison needs two separate runs, not one run given twice", mode)
 		return res
 	}
@@ -1295,9 +1303,11 @@ func evCheckSidesEqual(res *evCompareResult, a, b *evLogRun, mode string, expect
 // all. noSup asserts the side carries nothing of the sup-base phase.
 func evCheckSideStats(res *evCompareResult, name string, run *evLogRun, phases []string, noSup bool) {
 	pass := map[string]int{}
+	passRecords := map[string]int{}
 	for _, c := range run.checks {
 		if c.verdict == "PASS" {
 			pass[c.phase]++
+			passRecords[c.phase] = c.records
 			continue
 		}
 		res.fail("side %s: STATS-CHECK %s phase=%s", name, c.verdict, c.phase)
@@ -1305,6 +1315,10 @@ func evCheckSideStats(res *evCompareResult, name string, run *evLogRun, phases [
 	for _, p := range phases {
 		if pass[p] != 1 {
 			res.fail("side %s: %d STATS-CHECK PASS lines for phase %s, want 1", name, pass[p], p)
+		} else if got := len(run.records[p]); passRecords[p] != got {
+			// The PASS line counts the records the phase logged; a shorter record list is not the
+			// set that passed.
+			res.fail("side %s: STATS-CHECK PASS phase=%s reports records=%d, the log carries %d", name, p, passRecords[p], got)
 		}
 		comp := run.complete[p]
 		if len(comp) != 1 {
@@ -1386,21 +1400,30 @@ func evCheckShapes(res *evCompareResult, a, b *evLogRun, mode string) {
 }
 
 // evCheckObservations refuses a side whose TIMING or REQUEST lines are incomplete, so a log that
-// lost its measurements never yields a clean comparison. TIMING: measure logs one line per
+// lost its measurements never yields a clean comparison. Every line must carry the measurement
+// fields its writer emits, and MODES must not repeat a mode. TIMING: measure logs one line per
 // workload and timing mode (EVIDENCE-ENV MODES) under its phase, and the supporting workloads
 // (inventory group sup-base) are timed under phase rel-base; the expected lines follow from the
 // side's own inventory, so both sides omitting the same line still fails. REQUEST: the request
 // specs are not in the log, so each side needs at least one reliability request at rel-base and,
 // where the side carries supporting evidence, at least one supporting-only request (workload
 // rel-<spec>-only); the reliability request sets must match across sides, and in repeat mode the
-// supporting ones too. In historical mode the base side carries no supporting evidence (the same
-// exception evCheckShapes makes).
+// supporting ones too. In historical mode the base side carries no supporting evidence, so no
+// supporting-only request either (the same exception evCheckShapes makes).
 func evCheckObservations(res *evCompareResult, a, b *evLogRun, mode string) {
 	type reqSets struct{ rel, sup map[string]bool }
 	check := func(name string, run *evLogRun, sup bool) reqSets {
 		modes := strings.Split(run.env["MODES"], ",")
 		if slices.Contains(modes, "") {
 			res.fail("side %s: EVIDENCE-ENV MODES=%q names no timing mode", name, run.env["MODES"])
+		}
+		// A repeated mode would raise every expected count, so duplicated TIMING lines would match.
+		seenMode := map[string]bool{}
+		for _, m := range modes {
+			if seenMode[m] {
+				res.fail("side %s: EVIDENCE-ENV MODES=%q repeats timing mode %q", name, run.env["MODES"], m)
+			}
+			seenMode[m] = true
 		}
 		groups := map[string]string{"rel-base": "rel-base", "rel-idx": "rel-idx"}
 		if sup {
@@ -1427,6 +1450,9 @@ func evCheckObservations(res *evCompareResult, a, b *evLogRun, mode string) {
 				res.fail("side %s: unparseable TIMING line %.100q", name, l)
 				continue
 			}
+			if !evTimingMeasureRE.MatchString(l) {
+				res.fail("side %s: TIMING line without its measurements: %.100q", name, l)
+			}
 			got[k]++
 		}
 		for _, k := range evSortedKeys(want) {
@@ -1445,6 +1471,9 @@ func evCheckObservations(res *evCompareResult, a, b *evLogRun, mode string) {
 			if !ok {
 				res.fail("side %s: unparseable REQUEST line %.100q", name, l)
 				continue
+			}
+			if !evRequestMeasureRE.MatchString(l) {
+				res.fail("side %s: REQUEST line without its measurements: %.100q", name, l)
 			}
 			k = strings.TrimPrefix(k, "REQUEST ")
 			set := rs.rel
@@ -1465,6 +1494,9 @@ func evCheckObservations(res *evCompareResult, a, b *evLogRun, mode string) {
 		}
 		if sup && len(rs.sup) == 0 {
 			res.fail("side %s: no supporting-only REQUEST line", name)
+		}
+		if !sup && len(rs.sup) > 0 {
+			res.fail("side %s: unexpected supporting-only REQUEST line (the mode expects no supporting evidence on this side)", name)
 		}
 		return rs
 	}
@@ -1504,6 +1536,37 @@ func evObsKey(line string) (string, bool) {
 		k += " " + f[3]
 	}
 	return k, true
+}
+
+// The measurement fields each TIMING line (measure) and REQUEST line (timeRequests) is written
+// with. Zero values, zero-ms durations and non-zero timeout counts all match.
+var (
+	evTimingMeasureRE  = regexp.MustCompile(` n=\d+ reduced=(true|false) median=\d+(\.\d+)?ms p95=\d+(\.\d+)?ms max=\d+(\.\d+)?ms( |$)`)
+	evRequestMeasureRE = regexp.MustCompile(` n=\d+ timeouts=\d+ warm_timeouts=\d+ total median=\d+(\.\d+)?ms p95=\d+(\.\d+)?ms max=\d+(\.\d+)?ms( |$)`)
+)
+
+// evObsNorm is a TIMING or REQUEST line with the UZI_EVIDENCE_LABEL prefix removed from its
+// phase field and every measurement kept; a line evObsKey cannot parse is returned unchanged.
+func evObsNorm(line string) string {
+	f := strings.Fields(line)
+	if len(f) < 2 {
+		return line
+	}
+	for _, p := range []string{"rel-base", "rel-idx"} {
+		if strings.HasSuffix(f[1], p) {
+			f[1] = p
+			return strings.Join(f, " ")
+		}
+	}
+	return line
+}
+
+func evObsNormAll(lines []string) []string {
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		out[i] = evObsNorm(l)
+	}
+	return out
 }
 
 // evSideBySide pairs the two sides' TIMING and REQUEST lines by evObsKey, so two differently
@@ -2291,10 +2354,10 @@ func evSynthLog(o evSynthOpts) string {
 			}
 		}
 	}
-	b.WriteString("REQUEST rel-base rel-owner-30d-harness n=20 timeouts=0 warm_timeouts=0 total median=1.0ms\n")
-	b.WriteString("REQUEST rel-idx rel-admin-all-30d-harness n=20 timeouts=0 warm_timeouts=0 total median=1.0ms\n")
+	b.WriteString("REQUEST rel-base rel-owner-30d-harness n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms | step medians: auth=0.1ms\n")
+	b.WriteString("REQUEST rel-idx rel-admin-all-30d-harness n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms | step medians: auth=0.1ms\n")
 	if o.sup {
-		b.WriteString("REQUEST rel-base rel-owner-30d-only n=20 timeouts=0 warm_timeouts=0 total median=1.0ms\n")
+		b.WriteString("REQUEST rel-base rel-owner-30d-only n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms | step medians: auth=0.1ms\n")
 	}
 	b.WriteString("EVIDENCE-RUN COMPLETE\n")
 	return b.String()
@@ -2441,7 +2504,29 @@ func TestEvidenceStatsCheckCompareRecordsAcrossSides(t *testing.T) {
 	// A missing STATS-CHECK PASS for each required phase fails.
 	for _, ph := range []string{"rel-base", "sup-base", "rel-idx", "rel-final"} {
 		evExpectFailure(t, "missing PASS "+ph, evCompareEvidence(evDropFirstLine(a, "STATS-CHECK PASS phase="+ph), a, evCompareRepeat, expect), "STATS-CHECK PASS lines for phase "+ph)
-		evExpectFailure(t, "missing phase records "+ph, evCompareEvidence(evDropLines(strings.ReplaceAll(a, `"phase":"`+ph+`"`, `"phase":"gone"`), "STATS-CHECK PASS phase="+ph), a, evCompareRepeat, expect), ph)
+		// One record gone with PASS, STATS-COMPLETE and a records= count that agrees with the
+		// shorter list: only the static completeness check can catch it.
+		n := len(evParseEvidenceLog(a).records[ph])
+		short := evDropLines(a, `STATS-RECORD {"phase":"`+ph+`","kind":"table","name":"runs",`)
+		short = strings.Replace(short, fmt.Sprintf("STATS-CHECK PASS phase=%s records=%d", ph, n), fmt.Sprintf("STATS-CHECK PASS phase=%s records=%d", ph, n-1), 1)
+		if strings.Count(short, "\n") != strings.Count(a, "\n")-1 || !strings.Contains(short, fmt.Sprintf("phase=%s records=%d\n", ph, n-1)) {
+			t.Fatalf("phase %s: the missing-record mutation did not apply", ph)
+		}
+		evExpectFailure(t, "missing phase record "+ph, evCompareEvidence(short, a, evCompareRepeat, expect), "side a phase "+ph+": missing record table/runs")
+		// The same record gone with the PASS count left as written: the count check catches it.
+		evExpectFailure(t, "PASS count above the records "+ph, evCompareEvidence(evDropLines(a, `STATS-RECORD {"phase":"`+ph+`","kind":"table","name":"runs",`), a, evCompareRepeat, expect),
+			fmt.Sprintf("side a: STATS-CHECK PASS phase=%s reports records=%d, the log carries %d", ph, n, n-1))
+	}
+	// Both logs omit the same index record and its STATS-COMPLETE entry and keep their PASS
+	// lines: the records= count no longer agrees with the records.
+	dropIdx := func(text string) string {
+		text = evDropLines(text, `STATS-RECORD {"phase":"rel-idx","kind":"index","name":"runs_terminal_end_idx"`)
+		return strings.Replace(text, "indexes=[runs_pkey,idx_runs_status,runs_terminal_end_idx]", "indexes=[runs_pkey,idx_runs_status]", 1)
+	}
+	if da := dropIdx(a); da == a || strings.Contains(da, "runs_terminal_end_idx") {
+		t.Fatal("the index-omission mutation did not apply")
+	} else {
+		evExpectFailure(t, "matching index omission", evCompareEvidence(da, dropIdx(evSecondRun(a)), evCompareRepeat, expect), "STATS-CHECK PASS phase=rel-idx reports records=")
 	}
 	// STATS-COMPLETE index list that does not match the index records.
 	b := strings.Replace(a, "STATS-COMPLETE phase=rel-idx tables=["+strings.Join(evCoveredTables, ",")+"] indexes=[runs_pkey,idx_runs_status,runs_terminal_end_idx]",
@@ -2637,16 +2722,16 @@ func TestEvidenceStatsCheckCompareObservations(t *testing.T) {
 	evExpectFailure(t, "both sides missing the same timing line",
 		repeat(evDropFirstLine(a, "TIMING rel-idx "), evDropFirstLine(b, "TIMING rel-idx ")), `side a: 0 lines "TIMING rel-idx rel-admin-all-30d-harness mode=custom"`)
 	evExpectFailure(t, "side b with a duplicated timing line",
-		repeat(a, strings.Replace(b, "REQUEST rel-base rel-owner-30d-harness", "TIMING rel-base sup-owner-30d mode=generic n=20 reduced=false median=1.0ms\nREQUEST rel-base rel-owner-30d-harness", 1)),
+		repeat(a, strings.Replace(b, "REQUEST rel-base rel-owner-30d-harness", "TIMING rel-base sup-owner-30d mode=generic n=20 reduced=false median=1.0ms p95=2.0ms max=3.0ms jit=off pid=1\nREQUEST rel-base rel-owner-30d-harness", 1)),
 		`side b: 2 lines "TIMING rel-base sup-owner-30d mode=generic", want 1`)
 	evExpectFailure(t, "side b with a timing line for no inventory workload",
-		repeat(a, strings.Replace(b, "REQUEST rel-base rel-owner-30d-harness", "TIMING rel-base rel-ghost mode=custom n=20\nREQUEST rel-base rel-owner-30d-harness", 1)),
+		repeat(a, strings.Replace(b, "REQUEST rel-base rel-owner-30d-harness", "TIMING rel-base rel-ghost mode=custom n=20 reduced=false median=1.0ms p95=2.0ms max=3.0ms jit=off pid=1\nREQUEST rel-base rel-owner-30d-harness", 1)),
 		`unexpected timing line "TIMING rel-base rel-ghost mode=custom"`)
 	evExpectFailure(t, "side b without its supporting timing lines", repeat(a, evDropLines(b, "TIMING rel-base sup-")), `side b: 0 lines "TIMING rel-base sup-owner-30d mode=custom"`)
 	evExpectFailure(t, "side b without its supporting-only request", repeat(a, evDropLines(b, "REQUEST rel-base rel-owner-30d-only")), "side b: no supporting-only REQUEST line")
 	evExpectFailure(t, "side b missing a reliability request", repeat(a, evDropLines(b, "REQUEST rel-idx ")), "reliability REQUEST lines differ")
 	evExpectFailure(t, "side b with a duplicated request",
-		repeat(a, strings.Replace(b, "EVIDENCE-RUN COMPLETE", "REQUEST rel-base rel-owner-30d-harness n=20\nEVIDENCE-RUN COMPLETE", 1)), "side b: duplicate REQUEST line for rel-base rel-owner-30d-harness")
+		repeat(a, strings.Replace(b, "EVIDENCE-RUN COMPLETE", "REQUEST rel-base rel-owner-30d-harness n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms\nEVIDENCE-RUN COMPLETE", 1)), "side b: duplicate REQUEST line for rel-base rel-owner-30d-harness")
 	// UZI_EVIDENCE_LABEL prefixes the phase of both TIMING and REQUEST lines. Two logs labelled
 	// differently still validate, and every observation pairs with its counterpart.
 	label := func(text, l string) string {
@@ -2668,6 +2753,29 @@ func TestEvidenceStatsCheckCompareObservations(t *testing.T) {
 			break
 		}
 	}
+	// A relabelled copy of one run is still one run given twice.
+	evExpectFailure(t, "relabelled copy", repeat(label(a, "one-"), label(a, "two-")), "identical TIMING and REQUEST lines")
+
+	// A repeated MODES entry would double every expected count and let duplicated lines match.
+	dm := evSynthLog(evSynthOpts{sup: true, env: map[string]string{"MODES": "custom,custom"}})
+	evExpectFailure(t, "repeated timing mode", repeat(dm, evSecondRun(dm)), `side a: EVIDENCE-ENV MODES="custom,custom" repeats timing mode "custom"`)
+
+	// Key-only observations lack their measurements.
+	evExpectFailure(t, "timing line without measurements",
+		repeat(a, strings.Replace(b, " mode=generic n=20 reduced=false median=1.0ms p95=2.0ms max=3.0ms jit=off pid=1", " mode=generic", 1)),
+		"side b: TIMING line without its measurements")
+	evExpectFailure(t, "request line without measurements",
+		repeat(a, strings.Replace(b, "REQUEST rel-idx rel-admin-all-30d-harness n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms", "REQUEST rel-idx rel-admin-all-30d-harness", 1)),
+		"side b: REQUEST line without its measurements")
+	// Zero durations and timeout samples are valid measurements.
+	zero := strings.ReplaceAll(b, "median=1.0ms p95=2.0ms max=3.0ms", "median=0.0ms p95=0.0ms max=0.0ms")
+	zero = strings.ReplaceAll(zero, "n=20 timeouts=0 warm_timeouts=0", "n=20 timeouts=3 warm_timeouts=1")
+	if zero == b {
+		t.Fatal("the zero-measurement mutation did not apply")
+	}
+	if res := repeat(a, zero); len(res.Failures) != 0 {
+		t.Fatalf("zero durations and timeout counts must pass: %v", res.Failures)
+	}
 
 	// Historical: the base carries no supporting evidence, the candidate must carry both classes.
 	const baseSHA = "2222222222222222222222222222222222222222"
@@ -2683,4 +2791,7 @@ func TestEvidenceStatsCheckCompareObservations(t *testing.T) {
 	evExpectFailure(t, "historical candidate without its supporting-only request", hist(evDropLines(cand, "REQUEST rel-base rel-owner-30d-only"), base), "side a: no supporting-only REQUEST line")
 	evExpectFailure(t, "historical base without TIMING lines", hist(cand, evDropLines(base, "TIMING ")), `side b: 0 lines "TIMING rel-base rel-owner-30d-harness mode=custom"`)
 	evExpectFailure(t, "historical base without REQUEST lines", hist(cand, evDropLines(base, "REQUEST ")), "side b: no reliability REQUEST line at rel-base")
+	evExpectFailure(t, "historical base with a supporting-only request",
+		hist(cand, strings.Replace(base, "EVIDENCE-RUN COMPLETE", "REQUEST rel-base rel-owner-30d-only n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms\nEVIDENCE-RUN COMPLETE", 1)),
+		"side b: unexpected supporting-only REQUEST line")
 }

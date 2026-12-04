@@ -218,8 +218,9 @@ import (
 // commit=<git get-tar-commit-id of the export>, overlay_sha256=<hash of the overlay files> and
 // image_digest=<database image digest>; it is logged as EVIDENCE-TREE. TestAnalyticsPlanEvidenceCompare joins two measured logs
 // (UZI_EVIDENCE_COMPARE_A and _B, UZI_EVIDENCE_COMPARE_MODE=repeat|historical,
-// UZI_EVIDENCE_COMPARE_EXPECT=<commit>[,<base commit>]); it checks the statistics proof first, then
-// that each side carries every TIMING line its plan inventory requires and its REQUEST lines, and
+// UZI_EVIDENCE_COMPARE_EXPECT=<commit>[,<base commit>]); it checks the statistics proof first (each
+// PASS line's records= count included), then that each side carries every TIMING line its plan
+// inventory requires and its REQUEST lines, each with its measurements, and
 // reports side-by-side TIMING and REQUEST lines only for a fully clean comparison.
 //
 // Recipe: restore the retained seed into a fresh database container of the pinned image with
