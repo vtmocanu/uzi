@@ -38,7 +38,12 @@ what differs.
 > the run stays queued with "no worker that supports model providers is online" until the worker
 > is updated. And uzi blocks any push to the forge, including checkpoints, whose commits contain
 > your provider key, so work that carries it stays on the worker and the run does not push it
-> (`push_secret_blocked` / `secret_remediation_pending`). Details:
+> (`push_secret_blocked` / `secret_remediation_pending`). A held checkpoint says so on the run's
+> activity feed, for example `checkpoint publish skipped: secret_remediation_pending
+> (finding_on_source: exact-value match of the provider key, commit 1a2b3c4d5e6f)`: the reason
+> class, that your key matched, and the commit (with a qualifier when it may not be the commit
+> that added the key), never the key or a path. A scan that could not finish reads
+> `(proof_unavailable)`; see [Publication withheld](./run-health.md#publication-withheld). Details:
 > [ADR-4320](../adr/4320-custom-model-providers.md#known-accepted-limit-the-cli-follows-redirects-activated-without-the-relay).
 
 ## Which URLs you can use
@@ -114,6 +119,19 @@ jobs and chat accept it; only cross-check refuses. If you use cross-check on a p
 a key without those characters and replace the old one. See
 [Cross-check on a Claude provider](#cross-check-on-a-claude-provider).
 
+**Settings and `uzi provider test` warn about that shape.** Saving a key (Settings) or testing it
+(Settings, `uzi provider test`) shows a warning with a fixed reason when up-to-date workers would
+refuse cross-check with it: the key holds one of those characters (`structural_character`) or is
+made only of number characters (`number_only`). The key is still saved and keeps working for runs,
+the judge, jobs and chat. Nothing is stored, so a later list or GET does not show the warning, and
+no part of the key is ever shown. The warning describes the rule up-to-date workers apply: Codex
+checker workers released before this rule do not enforce it until they are upgraded, and a
+provider-bound Claude checker already needs an upgraded worker (both under **Worker capability and
+rollout** in [Cross-check on a Claude provider](#cross-check-on-a-claude-provider)). No warning is
+not a promise that cross-check will accept the key: only these two shapes are advised, and the
+other refusals are in [Provider-bound checks and your
+key](./cross-check.md#provider-bound-checks-and-your-key).
+
 `uzi provider edit <name|id>` renames a provider and/or replaces its model map. Any `--model`
 replaces the whole map, so repeat every alias you want to keep.
 
@@ -130,7 +148,8 @@ and reports them as two separate lines:
 `inconclusive` means the gateway could not be judged (a network error, a timeout, a redirect or
 an unexpected reply), which is not a failure of the key. **Neither result certifies full
 compatibility with the engine.** A gateway can pass both and still differ on streaming, long
-contexts or other features.
+contexts or other features. The Test response, including through a CLI token, may also carry the
+fixed category of your own key's shape (`key_shape_warning`), never the key; see [The key](#the-key).
 
 The probe is dialed from the api directly, not from a worker, and it ignores proxy
 environment variables. It admits private gateway addresses (RFC 1918, carrier-grade NAT,
@@ -604,11 +623,12 @@ definitions work. This is Claude only; a Codex definition is always per-user-key
 - **The key.** It is sealed with the instance key (`UZI_SECRET_KEY`) with the definition's id bound
   into the encryption, so a copied ciphertext does not open under another definition. There is no
   reveal route and no API or CLI returns the key; only its presence, enablement, set time and last
-  Test outcome are shown. Key controls, all cookie and CSRF admin writes:
+  Test outcome are shown, plus the fixed key-shape warning on the admin's own save or Test, which is
+  not stored. Key controls, all cookie and CSRF admin writes:
 
   | Control | Route | Effect |
   |---|---|---|
-  | Set or replace | `PUT /api/admin/providers/{id}/key` | Stores the key (16 to 4096 printable ASCII characters, excluding space: 0x21 to 0x7E; a provider-bound cross-check refuses some shapes, see [The key](#the-key)). A replace makes a new key version, keeps enabled or disabled as it was, and makes the previous Test result read as not tested. Allowed on a retired definition. Retirement alone keeps a run's frozen binding valid; a replace makes a new key version, so a run bound to the old key then refuses with `provider_binding_stale`. |
+  | Set or replace | `PUT /api/admin/providers/{id}/key` | Stores the key (16 to 4096 printable ASCII characters, excluding space: 0x21 to 0x7E; a provider-bound cross-check refuses some shapes, see [The key](#the-key)); the key is still saved, and the 200 response carries `key_shape_warning` (`structural_character` or `number_only`) when up-to-date workers would refuse cross-checks with it, which the page shows as a warning. A replace makes a new key version, keeps enabled or disabled as it was, and makes the previous Test result read as not tested. Allowed on a retired definition. Retirement alone keeps a run's frozen binding valid; a replace makes a new key version, so a run bound to the old key then refuses with `provider_binding_stale`. |
   | Enable or disable | `PATCH /api/admin/providers/{id}/key/enabled` | Sets `{"enabled": true\|false}`. Changing it makes a new key version, so the previous Test result is hidden. Test is refused while the key is disabled. |
   | Delete | `DELETE /api/admin/providers/{id}/key` | Removes the key and its Test result. |
 

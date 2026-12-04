@@ -17,9 +17,11 @@ import (
 // such call by syntax and compares the result with the two declared tables below; it fails on a
 // call in neither table and on a table entry that no longer exists.
 //
-// A call site is a call of Post or PostBlocks on a receiver expression that ends in `poster`
-// (n.poster, r.poster, l.poster, c.poster, or a bare poster). PostEphemeral is a different
-// method and is not a site. Sites are keyed "file:enclosingFunc" with their call count.
+// A call site is a call of Post, PostBlocks or PostScheduled (PRD #4850: the scheduled summary
+// poster) on a receiver expression that ends in `poster` (n.poster, r.poster, l.poster, c.poster,
+// or a bare poster), looking through a type assertion on it (`n.poster.(ScheduledPoster)`).
+// PostEphemeral is a different method and is not a site. Sites are keyed "file:enclosingFunc"
+// with their call count.
 
 // classifiedSites are the run-thread and health posts the class gate covers.
 var classifiedSites = map[string]int{
@@ -28,14 +30,16 @@ var classifiedSites = map[string]int{
 	"notifier_state.go:handlePass": 2,
 	// The resume line (classOfResume).
 	"notifier_state.go:handleLimitResume": 1,
-	// The question card (classOfQuestion, always posted).
+	// The question card (classOfQuestion, never held back by a preference; quiet hours defer it only
+	// with the owner's decision opt-in).
 	"notifier_state.go:handleQuestion": 1,
-	// The plan body in the thread and the gate card (classOfGate, always posted).
+	// The plan body in the thread and the gate card (classOfGate, same).
 	"notifier_state.go:handleGate": 2,
 	// The milestone line (classOfMilestone).
 	"notifier_state.go:handleMilestone": 1,
-	// The health nudge (classOfHealthNudge).
-	"notifier_health.go:handleHealth": 1,
+	// The health nudge (classOfHealthNudge); handleHealthWith is the body of handleHealth, which also
+	// runs the nudge a reconcile replays on the view it already read.
+	"notifier_health.go:handleHealthWith": 1,
 }
 
 // exemptSites are posts that no preference class applies to, with the reason.
@@ -45,6 +49,7 @@ var exemptSites = map[string]struct {
 }{
 	"notifier_anchor.go:sendRoot":       {1, "the run's root message, which the card owns; never gated"},
 	"notifier_notify.go:handleNotify":   {1, "a notification DM, classified by kind (classOfKind) rather than by thread event"},
+	"flush.go:postSummary":              {1, "the scheduled summary/digest DM"},
 	"chatpost.go:postProposalCard":      {1, "chat: a reply the owner is waiting on"},
 	"chatpost.go:postRunRequestCard":    {1, "chat: a reply the owner is waiting on"},
 	"chatpost.go:postCancelRequestCard": {1, "chat: a reply the owner is waiting on"},
@@ -58,19 +63,53 @@ var exemptSites = map[string]struct {
 	"linker.go:SendTestDM":              {1, "the owner's own test message"},
 }
 
-// endsInPoster reports whether a call receiver is `poster` or `<expr>.poster`.
+// endsInPoster reports whether a call receiver is `poster` or `<expr>.poster`, also when it is
+// wrapped in parentheses or a type assertion (`n.poster.(ScheduledPoster)`), which is how the
+// scheduled poster is reached.
 func endsInPoster(x ast.Expr) bool {
 	switch v := x.(type) {
 	case *ast.Ident:
 		return v.Name == "poster"
 	case *ast.SelectorExpr:
 		return v.Sel.Name == "poster"
+	case *ast.TypeAssertExpr:
+		return endsInPoster(v.X)
+	case *ast.ParenExpr:
+		return endsInPoster(v.X)
 	}
 	return false
 }
 
-// postSites parses every non-test Go file of this package and counts its Post and PostBlocks
-// calls on a poster receiver by "file:enclosingFunc".
+// isPostMethod reports whether a method name posts a message the preference classes govern.
+func isPostMethod(name string) bool {
+	return name == "Post" || name == "PostBlocks" || name == "PostScheduled"
+}
+
+// postSitesIn counts the Post, PostBlocks and PostScheduled calls on a poster receiver of the
+// parsed file f (named name in its key) by "file:enclosingFunc".
+func postSitesIn(name string, f *ast.File, sites map[string]int) {
+	for _, d := range f.Decls {
+		fd, ok := d.(*ast.FuncDecl)
+		if !ok || fd.Body == nil {
+			continue
+		}
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || !isPostMethod(sel.Sel.Name) || !endsInPoster(sel.X) {
+				return true
+			}
+			sites[fmt.Sprintf("%s:%s", name, fd.Name.Name)]++
+			return true
+		})
+	}
+}
+
+// postSites parses every non-test Go file of this package and counts its post calls on a poster
+// receiver by "file:enclosingFunc".
 func postSites(t *testing.T) map[string]int {
 	t.Helper()
 	paths, err := filepath.Glob("*.go")
@@ -87,26 +126,49 @@ func postSites(t *testing.T) map[string]int {
 		if err != nil {
 			t.Fatalf("parse %s: %v", p, err)
 		}
-		for _, d := range f.Decls {
-			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
-				continue
-			}
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				sel, ok := call.Fun.(*ast.SelectorExpr)
-				if !ok || (sel.Sel.Name != "Post" && sel.Sel.Name != "PostBlocks") || !endsInPoster(sel.X) {
-					return true
-				}
-				sites[fmt.Sprintf("%s:%s", p, fd.Name.Name)]++
-				return true
-			})
-		}
+		postSitesIn(p, f, sites)
 	}
 	return sites
+}
+
+// The scanner must see the two ways a scheduled post is written: PostScheduled, and a call through
+// a type assertion on the poster, which is how an optional capability is reached. A scanner that
+// missed either would let the scheduled summary DM bypass this guard.
+func TestPostSiteScannerSeesPostScheduledAndTypeAssertedReceivers(t *testing.T) {
+	const src = `package p
+
+func direct(n *N)      { n.poster.PostBlocks(ctx, "c", "", "f", nil) }
+func scheduled(n *N)   { n.poster.PostScheduled(ctx, "c", "f", nil) }
+func asserted(n *N)    { n.poster.(ScheduledPoster).PostScheduled(ctx, "c", "f", nil) }
+func viaLocal(n *N)    { sp, _ := n.poster.(ScheduledPoster); sp.PostScheduled(ctx, "c", "f", nil) }
+func parens(n *N)      { (n.poster).Post(ctx, "c", "", "t") }
+func assertedPost(n *N) { n.poster.(Other).Post(ctx, "c", "", "t") }
+func ephemeral(n *N)   { n.poster.PostEphemeral(ctx, "c", "u", "t") }
+func notAPoster(n *N)  { n.client.(Other).Post(ctx, "c", "", "t"); n.other.PostScheduled(ctx, "c", "f", nil) }
+`
+	f, err := parser.ParseFile(token.NewFileSet(), "synthetic.go", src, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int{}
+	postSitesIn("synthetic.go", f, got)
+	want := map[string]int{
+		"synthetic.go:direct":       1,
+		"synthetic.go:scheduled":    1,
+		"synthetic.go:asserted":     1,
+		"synthetic.go:parens":       1,
+		"synthetic.go:assertedPost": 1,
+	}
+	// viaLocal calls PostScheduled on a local variable, not on a receiver that ends in poster: a
+	// known limit of a syntactic scan, which is why the assertion is written inline at the site.
+	if len(got) != len(want) {
+		t.Errorf("sites = %v, want %v", got, want)
+	}
+	for k, n := range want {
+		if got[k] != n {
+			t.Errorf("%s = %d, want %d (all: %v)", k, got[k], n, got)
+		}
+	}
 }
 
 func TestEveryPostSiteIsClassifiedOrExempt(t *testing.T) {

@@ -67,6 +67,8 @@ async function endpoint(t: TestContext, options: {
   readonly inspectStatus?: number;
   readonly onStdinEOF?: () => void;
   readonly oom?: boolean;
+  readonly inspectedExit?: number;
+  readonly inspectedContainer?: string;
   readonly attachStatus?: number;
   readonly duplicateImage?: boolean;
   readonly missingImage?: boolean;
@@ -134,7 +136,9 @@ async function endpoint(t: TestContext, options: {
       json(options.inspectStatus ?? 200, options.effective ? options.effective(merged) : merged);
     } else if (req.method === "GET" && path === `${container}/json`) {
       events.push("inspect exit");
-      json(200, { State: { Status: "exited", ExitCode: 0, OOMKilled: options.oom ?? false, Error: "" } });
+      json(200, { Id: options.inspectedContainer ?? containerId, State: {
+        Status: "exited", ExitCode: options.inspectedExit ?? 0, OOMKilled: options.oom ?? false, Error: "",
+      } });
     } else {
       events.push(`unexpected ${req.method} ${req.url}`);
       json(500, {});
@@ -322,6 +326,35 @@ for (const [name, options] of refused) {
     });
   });
 }
+
+test("accepts only closed launcher frames for trial build failures", timeout, async t => {
+  for (const [line, kind] of [
+    ['{"kind":"compile_failed"}\n', "compile_failed"],
+    ['{"kind":"dependency_unavailable"}\n', "dependency_unavailable"],
+    ['{"kind":"compile_failed","exitCode":1}\n', "setup_failed"],
+    ['{"kind":"oom"}\n', "setup_failed"],
+  ] as const) {
+    const { docker } = await endpoint(t, { output: packet(line) });
+    assert.deepEqual(await docker.startAndWait(containerId, payload, AbortSignal.timeout(3_000), true), { kind });
+  }
+});
+
+test("classifies trial OOM from consistent Docker exit evidence even with a truncated frame", timeout, async t => {
+  for (const [oom, inspectedExit, kind] of [
+    [true, 137, "oom"],
+    [false, 137, "setup_failed"],
+    [true, 0, "setup_failed"],
+  ] as const) {
+    const { docker, events } = await endpoint(t, { output: packet(good).subarray(0, -1), waitExit: 137, inspectedExit, oom });
+    assert.deepEqual(await docker.startAndWait(containerId, payload, AbortSignal.timeout(3_000), true), { kind });
+    assert.ok(events.includes("wait reply"));
+    assert.ok(events.includes("inspect exit"));
+  }
+  const { docker } = await endpoint(t, {
+    output: Buffer.alloc(0), waitExit: 137, inspectedExit: 137, oom: true, inspectedContainer: "d".repeat(64),
+  });
+  assert.deepEqual(await docker.startAndWait(containerId, payload, AbortSignal.timeout(3_000), true), { kind: "setup_failed" });
+});
 
 test("rejects a failed wait even when exit inspection would succeed", timeout, async (t) => {
   const { docker, events } = await endpoint(t, { waitExit: 137 });

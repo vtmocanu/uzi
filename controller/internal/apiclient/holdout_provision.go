@@ -13,6 +13,7 @@ type HoldoutProvision struct {
 	RunID          string             `json:"run_id,omitempty"`
 	WorkerID       string             `json:"worker_id,omitempty"`
 	ImageDigest    string             `json:"image_digest,omitempty"`
+	Trial          bool               `json:"trial,omitempty"`
 	Namespace      string             `json:"namespace,omitempty"`
 	Revision       int64              `json:"revision"`
 	Secret         HoldoutCreateState `json:"secret_create"`

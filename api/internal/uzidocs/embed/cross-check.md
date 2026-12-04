@@ -828,8 +828,9 @@ eval grading are unchanged.
 - **Key shape is refused up front.** A key made only of number characters or
   holding a quote, a backslash, a comma, a colon, a bracket or a brace makes the
   check unavailable (`provider_key_shape`) before any model or gateway request.
-  See [The key](./providers.md#the-key) for the exact rule and how to replace the
-  key.
+  Settings, the admin page and `uzi provider test` warn when such a key is saved
+  or tested. See [The key](./providers.md#the-key) for the exact rule and how to
+  replace the key.
 
 Not covered, by design:
 

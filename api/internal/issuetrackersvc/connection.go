@@ -12,12 +12,14 @@ import (
 // has no token or ciphertext field: nothing the service returns can reveal the
 // secret.
 type Connection struct {
-	ID             uuid.UUID
-	UserID         uuid.UUID
-	Kind           string
-	BaseURL        string
-	AccountID      string
-	AccountLogin   string
+	ID           uuid.UUID
+	UserID       uuid.UUID
+	Kind         string
+	BaseURL      string
+	AccountID    string
+	AccountLogin string
+	// WorkspaceID is the workspace the connection is bound to; empty for a kind with none.
+	WorkspaceID    string
 	CreatedAt      time.Time
 	LastVerifiedAt time.Time
 }
@@ -30,6 +32,7 @@ func toConnection(r store.IssueTrackerConnection) Connection {
 		BaseURL:        r.BaseUrl,
 		AccountID:      r.AccountID,
 		AccountLogin:   r.AccountLogin,
+		WorkspaceID:    r.WorkspaceID.String,
 		CreatedAt:      r.CreatedAt.Time,
 		LastVerifiedAt: r.LastVerifiedAt.Time,
 	}

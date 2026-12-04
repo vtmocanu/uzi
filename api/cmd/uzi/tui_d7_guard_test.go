@@ -272,6 +272,14 @@ var d7UntrustedFields = []string{
 	"CodexSelectReason", "AnthropicSelectReason",
 	// Stored harness-decision strings remain untrusted, including future reason values.
 	"Preferred", "Chosen", "Reason",
+	// RecoveryWaitFindingDTO (issue #4918): the redacted finding of an adoption-refusal park. RuleID and
+	// Variable are free-text members the api validates and a client still never trusts; they are drawn
+	// only inside remediationDetectorPhrase (worker_exhaustion.go: grammar check, then cellText), whose
+	// prose reaches the detail pane through renderer.Plain (recoveryDecisionTUILines). That file is not a
+	// tui_*.go source, so this guard cannot see those mentions; the entries are the tripwire for any
+	// DIRECT draw of the fields in a tui_*.go file, and the hostile-value render test
+	// (TestRemediationEvidenceHostileValuesNeutralised) is the proof for the real path.
+	"RuleID", "Variable",
 }
 
 // d7Writers are the calls that put a string on the screen. lipgloss's Render is one:

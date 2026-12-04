@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -131,6 +132,7 @@ type storedAdmission struct {
 }
 
 type View struct {
+	FinishedAt       *time.Time       `json:"finished_at,omitempty"`
 	Trials           []TrialView      `json:"trials,omitempty"`
 	ID               uuid.UUID        `json:"id"`
 	Revision         int32            `json:"revision"`

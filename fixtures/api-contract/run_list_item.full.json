@@ -804,6 +804,15 @@
   "rate_limit_type": "x",
   "recovery_wait_cause": "x",
   "recovery_wait_detail": "x",
+  "recovery_wait_reason": "x",
+  "recovery_wait_finding": {
+    "commit": "x",
+    "detector": "x",
+    "rule_id": "x",
+    "attribution": "x",
+    "variable": "x",
+    "more": 1
+  },
   "recovery_wait_phase": "x",
   "publication_wait_started_at": "2020-01-02T03:04:05Z",
   "publication_wait_limit_seconds": 1,

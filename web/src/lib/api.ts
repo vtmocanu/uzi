@@ -171,6 +171,7 @@ import type {
   SkillUpdateInput,
   SlackLink,
   SlackNotifyPrefs,
+  SlackNotifyPrefsPatch,
   SteerInput,
   TemplateAllocation,
   TemplateAllocationsInput,
@@ -199,7 +200,7 @@ import type {
   ProviderDTO,
   ProviderModelMap,
   ProvidersList,
-  ProviderProbe,
+  ProviderTestResult,
 } from "./apiTypes";
 export type * from "./apiTypes";
 export { DEFAULT_AUTOPILOT_LABEL, RATE_LIMIT_SOURCES } from "./apiTypes";
@@ -822,8 +823,10 @@ const realApi = {
     request<{ provider: ProviderDTO }>("PATCH", `/me/providers/${id}`, body),
   patchProviderEndpoint: (id: string, body: { base_url?: string; auth_style?: ProviderAuthStyle }) =>
     request<{ provider: ProviderDTO }>("PATCH", `/me/providers/${id}/endpoint`, body),
+  // Save and Test also carry key_shape_warning when up-to-date workers would refuse cross-checks
+  // with this key (PRD #4322 D38); the member is omitted otherwise.
   putProviderKey: (id: string, key: string) =>
-    request<{ provider: ProviderDTO }>("PUT", `/me/providers/${id}/key`, { key }),
+    request<{ provider: ProviderDTO } & Pick<ProviderTestResult, "key_shape_warning">>("PUT", `/me/providers/${id}/key`, { key }),
   deleteProviderKey: (id: string) => request<null>("DELETE", `/me/providers/${id}/key`),
   setProviderKeyEnabled: (id: string, enabled: boolean) =>
     request<{ provider: ProviderDTO }>("PATCH", `/me/providers/${id}/key/enabled`, { enabled }),
@@ -836,7 +839,7 @@ const realApi = {
   setCodexProviderSource: (providerId: string | null) =>
     request<{ codex_provider_id: string | null }>("PUT", "/me/providers/codex-source", { provider_id: providerId }),
   testProvider: (id: string) =>
-    request<{ probe: ProviderProbe }>("POST", `/me/providers/${id}/test`),
+    request<ProviderTestResult>("POST", `/me/providers/${id}/test`),
   testSecret: (kind: "anthropic_token" | "codex_auth" | "openai_api_key", id: string) =>
     request<TestSecretResult>("POST", `/me/secrets/${kind}/${id}/test`),
   // PRD #104 M2 token CRUD. create/rename/set-default/rotate/delete are all
@@ -1006,7 +1009,7 @@ const realApi = {
   // Per-event-class Slack ping preferences (PRD #4849). The PUT body is a partial: send
   // only the keys that changed; the response is the full effective object.
   getMySlackPrefs: () => request<SlackNotifyPrefs>("GET", "/me/slack/prefs"),
-  setMySlackPrefs: (patch: Partial<SlackNotifyPrefs>) =>
+  setMySlackPrefs: (patch: SlackNotifyPrefsPatch) =>
     request<SlackNotifyPrefs>("PUT", "/me/slack/prefs", patch),
   testMySlackDM: () => request<{ status: string }>("POST", "/me/slack/test-dm"),
   // Just the live Slack socket state, for the admin chip's poll (PRD #25 M3).
@@ -2327,15 +2330,16 @@ const realApi = {
   // Organization key of an operator_key definition (PRD #4540): cookie-only admin writes. Each
   // answers {provider} (the key itself is never returned); a per_user_key definition is a 409
   // provider_not_operator_key on those, but a 404 on Test (it only looks up operator definitions).
-  // Test answers {probe} and is rate limited (429, Retry-After).
+  // Test answers {probe} and is rate limited (429, Retry-After). Save and Test also carry
+  // key_shape_warning when up-to-date workers would refuse cross-checks with the key (PRD #4322 D38).
   adminPutOperatorKey: (id: string, key: string) =>
-    request<{ provider: AdminSharedProvider }>("PUT", `/admin/providers/${encodeURIComponent(id)}/key`, { key }),
+    request<{ provider: AdminSharedProvider } & Pick<ProviderTestResult, "key_shape_warning">>("PUT", `/admin/providers/${encodeURIComponent(id)}/key`, { key }),
   adminSetOperatorKeyEnabled: (id: string, enabled: boolean) =>
     request<{ provider: AdminSharedProvider }>("PATCH", `/admin/providers/${encodeURIComponent(id)}/key/enabled`, { enabled }),
   adminDeleteOperatorKey: (id: string) =>
     request<{ provider: AdminSharedProvider }>("DELETE", `/admin/providers/${encodeURIComponent(id)}/key`),
   adminTestOperatorKey: (id: string) =>
-    request<{ probe: ProviderProbe }>("POST", `/admin/providers/${encodeURIComponent(id)}/test`),
+    request<ProviderTestResult>("POST", `/admin/providers/${encodeURIComponent(id)}/test`),
   // Recipient grants of an operator_key definition (PRD #4540 M2). The page read sits in the admin
   // read group; the writes are cookie-only admin routes. PUT/DELETE of a grant and the all-users PUT
   // are idempotent 204s; PUT of an unknown user is a 404 user_not_found, a new grant at the cap a

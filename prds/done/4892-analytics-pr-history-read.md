@@ -172,3 +172,61 @@ Acceptance examples (owner route; the owner's connection observed every event):
 - **Owner runs read bounded by the owner, not pinned to `idx_runs_user` (2026-12-01, maintainer decision).** At default settings the planner reads runs through `idx_runs_repo` over the owner's repos (about 22,750 rows examined across loops, below the owner's 28,111 runs). The plan evidence asserts the bound (`idx_runs_user`, or `idx_runs_repo` probed at most once per repo on the owner's connections; rows examined at most the owner's runs) instead of the index; the gate plan-shape test still proves the `idx_runs_user` path exists.
 - **Run end as a per-PR running maximum, not a join (2026-12-01, maintainer decision).** The first M2 reader joined each counted merge to the scoped runs (`LEFT JOIN ... finished_at <= merge`, `max`). Under the cached generic plan that became a nested loop rescanning every scoped run per merge, and Spend owner `window=all` p95 rose to 5.12 s (limit 4 s). The run end is now a running maximum partitioned by PR over a UNION ALL of the scoped run ends and the counted merges, run ends before the merge on a tie, filtered to merge rows after the maximum, so no plan can rescan; results are identical (verified with EXCEPT ALL at seed scale). The generic-plan guard asserts the `CTE re` shape (a WindowAgg, no join) and its fixture reproduces the old rescan, so it fails on the old form. No index, rollup or cap.
 - **Spend skips the run end it never reads (2026-12-02, maintainer decision).** The running maximum sorts every scoped delivery run with an MR, which pushed Spend admin 90d to 4.01 s. Both UNION branches carry `@with_run_end::boolean`; Spend passes false (the run-end inputs are never read under a generic plan, and its response is byte-identical), Quality and Flow pass true. A test pins which sections ask for it.
+- **Stored pass fold check (#4966, 2026-12-03, measurement; maintainer decisions).** Follow-up to the base-miss entry above. At the tested revision `4fe907b11`, with usage folded, the stored all-time pass is under 5 minutes on this fixture: no code change. The scope is the tested revision `4fe907b11` on this fixture only. It does not explain the historical `2e8165c24` miss, whose folding state and hardware stay unknown.
+  - **Fixture and host.**
+    - Two fresh instances of the #4892 seed recipe: the store seed with `UZI_EVIDENCE_QUALITY_SEED=1`, plus the PR history seed. Each was on an owned throwaway postgres:18.7 container, followed by `VACUUM (ANALYZE); CHECKPOINT`.
+    - Unfolded instance: 140,308 runs, 136,065 fold-eligible.
+    - Folded instance: 140,270 runs, 136,027 eligible, 845,964 `run_usage` rows, 20,001 PR heads, 240,346 events, database 1,517,721,279 B.
+    - Worker host: 4 CPUs, 105 GB RAM. One-minute load average 1.1 to 2.8 at the start and end of each timed phase of both instances. No other PostgreSQL container was visible on the worker's Docker daemon at the sampled phase boundaries. At the stored-pass boundaries the one-minute load was 2.04 at the start and 1.23 at the end of the unfolded pass, and 2.36 and 1.82 for the folded pass. These are boundary samples only; they do not establish whether contention occurred during either pass.
+    - The pre-seed disk estimate was an upper bound: heap plus TOAST about 1.34 GB raw ×1.5 = 2.0 GB (wide text columns at raw width), indexes about 4.9M entries × 40 B ×1.5 = 0.3 GB, TEMP staging 0.075 GB, `runs` rewrites 0.22 GB. Data = 2.0 + 0.3 + 0.075 + 0.22 ≈ 2.6 GB; WAL = 3 × 2.0 + 0.075 + 3 × 0.3 + 2 × 0.22 ≈ 7.4 GB. The measured database was 1.52 GB.
+  - **Settings, and deviations from the #4892/#4893 runs (which record no temp cap and no autovacuum setting).**
+    - PG defaults: `shared_buffers` 128MB, `work_mem` 4MB, `max_parallel_workers_per_gather` 2, data checksums on.
+    - Deviations: `autovacuum=off` (the seed and the fold are each followed by an explicit `VACUUM (ANALYZE)`; `runs`, `run_usage`, the fold, cross-check, review and PR history tables had no dead tuples when either stored pass started; the stored-docs table still held the previous diagnostic publish's deleted rows), and `temp_file_limit=2GB` (maintainer decision; confirmed by `SHOW` in a fresh session, never hit).
+    - Statement logging at 250 ms, for attribution only.
+    - The harness builds with history retention 0, and the five sections share the scheduler's single 10-minute pass budget (`defaultBuildBound`).
+    - Every counted phase exited 0 with its log writer also exiting 0. No diagnostic needed the "harness timing assertion failed" label.
+  - **Unfolded pass (first instance).** `FOLD-COVERAGE` folded=0. `SECTIONS-PASS COMPLETE total_wall=5m21.509s`.
+    - Per section: Spend 5m1.19s, Reliability 14.37s, Capacity 1.16s, Quality 2.22s, Flow 2.51s.
+    - Spend in-pass by variant (all 25 `AnalyticsAllSpend` executions matched to their keys by order and by the split/breakdown parameters): 11.01 to 13.29 s each, 297.5 s of Spend's 301.2 s.
+  - **Fold.**
+    - A 15-minute fold deadline missed on the first instance: 129,600 of 136,065 folded (95.2%), so that attempt was not measured.
+    - The maintainer raised the deadline to 30 minutes for a fold-only rerun on a fresh instance. All 136,027 eligible runs folded in 15m41s (`no_state=0 stale=0`).
+  - **Folded pass (second instance, the gate sample).** `FOLD-COVERAGE` 100% folded. `SECTIONS-PASS COMPLETE total_wall=3m14.642s over_5min=false`.
+    - Per section: Spend 2m54.21s, Reliability 14.48s, Capacity 1.17s, Quality 2.21s, Flow 2.51s.
+    - Spend in-pass by variant (all 25 matched): 6.25 to 7.97 s each, 170.4 s of Spend's 174.2 s. The `usage_model` split is the slowest (7.55 to 7.97 s); the other splits take 6.25 to 6.94 s.
+    - The rest of Spend (`history_start`, `pr_outcomes`, statements under 250 ms, encoding) is not attributed.
+    - Spend in-pass seconds per variant (unfolded P1 | folded P4):
+
+      | split | breakdown | unfolded | folded |
+      |---|---|---|---|
+      | `usage_model` | `primary_model` | 12.59 | 7.77 |
+      | `usage_model` | `harness` | 12.54 | 7.55 |
+      | `usage_model` | `repo` | 13.29 | 7.97 |
+      | `usage_model` | `kind` | 12.90 | 7.64 |
+      | `usage_model` | `user` | 12.82 | 7.59 |
+      | `harness` | `primary_model` | 11.53 | 6.35 |
+      | `harness` | `harness` | 11.49 | 6.31 |
+      | `harness` | `repo` | 12.01 | 6.58 |
+      | `harness` | `kind` | 11.62 | 6.25 |
+      | `harness` | `user` | 11.69 | 6.64 |
+      | `repo` | `primary_model` | 11.82 | 6.62 |
+      | `repo` | `harness` | 11.64 | 6.65 |
+      | `repo` | `repo` | 12.06 | 6.78 |
+      | `repo` | `kind` | 11.62 | 6.64 |
+      | `repo` | `user` | 11.69 | 6.88 |
+      | `kind` | `primary_model` | 11.38 | 6.59 |
+      | `kind` | `harness` | 11.42 | 6.68 |
+      | `kind` | `repo` | 11.39 | 6.63 |
+      | `kind` | `kind` | 11.01 | 6.36 |
+      | `kind` | `user` | 12.68 | 6.51 |
+      | `user` | `primary_model` | 11.74 | 6.63 |
+      | `user` | `harness` | 11.47 | 6.65 |
+      | `user` | `repo` | 11.75 | 6.94 |
+      | `user` | `kind` | 11.66 | 6.51 |
+      | `user` | `user` | 11.73 | 6.70 |
+  - **Standalone Spend builds (diagnostic, each on the same instance as its pass).** 25 variants unfolded (first instance) took 305.0 s (p50 12.08 s per variant), right after the fold (second instance) 174.9 s (p50 6.71 s), and in the folded steady state (second instance) 171.1 s (p50 6.70 s).
+  - **Reading.**
+    - The two passes ran on different seed instances, so they are separate observations, not a paired speedup.
+    - Only Spend reads the fold tables. The other four sections agree within about 0.1 s across the two passes.
+    - Every figure is a single run on a shared worker.
+  - **Outcome (maintainer decision, 2026-12-03).** The issue's option "the folded steady state is already under 5 minutes" holds. No optimization and no gate restatement follow. No second folded sample was taken.

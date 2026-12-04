@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/providers"
@@ -65,7 +66,9 @@ func (h *Handler) providerProbe() (*providers.Prober, *providers.ProbeLimiter) {
 // TestMyProvider probes a provider visible to the caller, with the caller's own key (POST /api/me/providers/{id}/test): a bounded
 // request in the profile's protocol and, if it succeeds, a forced single-tool request at its base URL
 // with its key. The key is opened for the call and dropped after it; the response carries the two
-// outcomes and nothing from the gateway's bodies. The result is stored for the current revision.
+// outcomes, the fixed key-shape category when the key has one up-to-date workers refuse for
+// cross-checks (issue #4948), and nothing from the gateway's bodies. The result is stored for the
+// current revision.
 func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 	user, ok := userForProviderRoute(w, r)
 	if !ok {
@@ -147,6 +150,9 @@ func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 			key[i] = 0
 		}
 	}()
+	// A fixed key-shape category (issue #4948) of the opened key, computed before the buffer is zeroed;
+	// the response carries the category and never the key.
+	keyShape := providers.KeyShapeWarning(key)
 	// The ID alone does not bind the opened material: rotation keeps the secret
 	// ID and bumps enablement_rev without changing the provider revision. Re-read
 	// both revisions in one snapshot after opening and before any network request,
@@ -192,12 +198,16 @@ func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// No current evidence after the commit means the key rotated, or the provider changed, after the
-	// write: the same benign race as a lost write, not a server fault.
-	if err != nil || !fresh.ProbeAuthResult.Valid || fresh.RetiredAt.Valid {
+	// write: the same benign race as a lost write, not a server fault. The reread row must also match the
+	// tuple captured before the dial (revision, key row, key enablement revision), so the key-shape
+	// warning and the probe returned both describe the key that was probed.
+	if err != nil || !fresh.ProbeAuthResult.Valid || fresh.RetiredAt.Valid ||
+		fresh.CurrentRevision != row.CurrentRevision || fresh.KeySecretID != row.KeySecretID ||
+		fresh.KeyEnablementRev != row.KeyEnablementRev {
 		httpx.Error(w, http.StatusConflict, "the provider was edited or removed while it was being tested; test it again")
 		return
 	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"probe": providerDTO(fresh).Probe})
+	httpx.JSON(w, http.StatusOK, apitypes.ProviderTestResultDTO{Probe: providerDTO(fresh).Probe, KeyShapeWarning: keyShape})
 }
 
 // recordProviderProbeResult stores a Test result for the exact tuple the probe ran against: the
