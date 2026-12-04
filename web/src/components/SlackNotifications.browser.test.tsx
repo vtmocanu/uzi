@@ -122,7 +122,7 @@ it("shows the refusal when the digest is turned off while Automation is Digest o
   const toggle = await digestSwitch();
   // Said before the click, beside the switch, and part of its description.
   const note = document.getElementById("slack-digest-locked")!;
-  expect(note.textContent).toBe("Automation is set to Digest only, so the digest stays on until you change it.");
+  expect(note.textContent).toBe("Automation is set to Digest only, so the digest stays on until you change Automation.");
   expect(note.getBoundingClientRect().height).toBeGreaterThan(0);
   expect(note.getBoundingClientRect().right).toBeLessThanOrEqual(390);
   expect(toggle.getAttribute("aria-describedby")).toBe("slack-digest-hint slack-digest-locked");

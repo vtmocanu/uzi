@@ -496,7 +496,7 @@ export function SlackNotifications() {
   const digestSaveBlocked = prefsDisabled || !digestDirty || digestInvalid !== "";
   // Digest only follows the SAVED digest time, like the decision opt-in follows the saved window.
   const hasSavedDigest = savedDigest !== null;
-  // While the saved Automation is Digest only, turning the digest off is refused (toggleDigest),
+  // While the stored (shown) Automation is Digest only, turning the digest off is refused (toggleDigest),
   // so the digest row says so before the click rather than only after it.
   const digestLockedByAutomation = prefs?.automation === "digest_only";
   const zoneIsSlack = prefs?.tz_source === "slack";
@@ -774,7 +774,7 @@ export function SlackNotifications() {
                   </p>
                   {digestLockedByAutomation && (
                     <p id="slack-digest-locked" className="mt-1 max-w-prose text-xs text-muted">
-                      Automation is set to Digest only, so the digest stays on until you change it.
+                      Automation is set to Digest only, so the digest stays on until you change Automation.
                     </p>
                   )}
                 </div>

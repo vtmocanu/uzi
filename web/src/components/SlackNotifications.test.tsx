@@ -817,8 +817,8 @@ describe("SlackNotifications daily digest (#4850 M2)", () => {
     await waitFor(async () => expect((await digestSwitch()).getAttribute("aria-checked")).toBe("false"));
   });
 
-  it("says before the click that Digest only keeps the digest on, only while the saved Automation is Digest only", async () => {
-    const locked = "Automation is set to Digest only, so the digest stays on until you change it.";
+  it("says before the click that Digest only keeps the digest on, only while the stored Automation is Digest only", async () => {
+    const locked = "Automation is set to Digest only, so the digest stays on until you change Automation.";
     serve({ digest_at: "08:30", automation: "digest_only" });
     renderCard();
     const toggle = await digestSwitch();

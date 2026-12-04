@@ -499,6 +499,10 @@ func TestSettingsSlackSetSurfacesDigestRefusals(t *testing.T) {
 			if code == 0 || !strings.Contains(stderr, c.want) || out != "" {
 				t.Fatalf("exit %d, stdout %q, stderr %q (want %q)", code, out, stderr, c.want)
 			}
+			// A current server's refusal is not an older server: no "may predate" hint.
+			if strings.Contains(stderr, "predate") {
+				t.Fatalf("stderr %q carries the older-server hint for a current server's refusal", stderr)
+			}
 			if !reflect.DeepEqual(*fc.SlackPrefs, before) {
 				t.Errorf("a refused update changed the stored prefs: %+v", *fc.SlackPrefs)
 			}
