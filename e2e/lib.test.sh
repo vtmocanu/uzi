@@ -3958,6 +3958,508 @@ for fwl_src in 'log("issue", issue.iid, "labels ->"' 'log("issue", issue.iid, "s
   else echo "FAIL: forge-fake no longer emits $fwl_src (fake_write_lines and phase 78 leg (d) depend on it)"; fi
 done
 
+# Phase 16 (usage-limit park): drive the WHOLE shipped phase (or a scratch mutant of it, via
+# the sed copies below, passed explicitly) in a `bash -euo pipefail` child with fakes.
+# The child's own trap is the phase's EXIT trap. Every deadline-driven db_psql_rows read must carry a
+# bound 1 <= SECS <= what is left of its budget; fixed-bound reads (owner, baseline, binding, pin,
+# stamp) must carry exactly 10. A violation is recorded as BADBOUND and fails the case.
+# An inherited USAGE_PARK_PHASE_TEST_SOURCE never redirects these cases: the default cases always use
+# the shipped phase, and only the mutant cases below pass a scratch copy explicitly.
+unset USAGE_PARK_PHASE_TEST_SOURCE
+UP_STATE="$SEQ_DIR/usage-park"
+cat > "$SEQ_DIR/up-child.sh" <<'UPCHILD'
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$1" PHASE="$2" ST="$3"
+EV="$ST/events"; : > "$EV"
+RUNROOT="$ST/run"; mkdir -p "$RUNROOT"
+[ -z "${UP_ARTIFACTS_FILE:-}" ] || : > "$RUNROOT/artifacts"
+ADMIN_EMAIL=owner@example.com REPO_ID=repo1
+EXECUTOR="${UP_EXECUTOR:-stub}"
+COMPOSE=(up_compose -p usage-park-fixture)
+OWNER=11111111-1111-4111-8111-111111111111
+case "${UP_PRIOR:-unset}" in
+  unset) unset UZI_E2E_RECOVERY_FAST_REDRIVE ;;
+  empty) export UZI_E2E_RECOVERY_FAST_REDRIVE= ;;
+  *) export UZI_E2E_RECOVERY_FAST_REDRIVE="$UP_PRIOR" ;;
+esac
+say() { :; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+# Virtual sleep: advances $SECONDS (readiness) and the hold clock (once installed); never waits.
+sleep() {
+  SECONDS=$((SECONDS + 1))
+  [ ! -e "$ST/vnow" ] || echo $(( $(cat "$ST/vnow") + 1 )) > "$ST/vnow"
+}
+pass() {
+  echo "pass: $*"
+  case "$1" in
+    "opted-out run failed"*)
+      if [ -n "${UP_CLOCK:-}" ]; then
+        # shellcheck disable=SC2086
+        printf '%s\n' $UP_CLOCK > "$ST/clock"
+        _usage_park_now() {
+          local v
+          v="$(head -n1 "$ST/clock")"
+          if [ "$(wc -l < "$ST/clock" | tr -d ' ')" -gt 1 ]; then tail -n +2 "$ST/clock" > "$ST/clock.n"; mv "$ST/clock.n" "$ST/clock"; fi
+          printf '%s' "$v"
+        }
+      else
+        # Virtual clock: deterministic polls, no real waiting. The fake hold read asserts its bound
+        # EXACTLY equals the budget remaining on this clock.
+        echo 0 > "$ST/vnow"; rm -f "$ST/vstart"
+        _usage_park_now() {
+          local v
+          v="$(cat "$ST/vnow")"
+          [ -e "$ST/vstart" ] || echo "$v" > "$ST/vstart"
+          printf '%s' "$v"
+        }
+      fi ;;
+  esac
+}
+apiput() { echo '{}'; }
+apipost() { case "$2" in *'"kind":"cancel"'*) echo '{"server_side":true}' ;; *) echo '{"card":{"iid":1}}' ;; esac; }
+create_run() {
+  local n
+  n="$(cat "$ST/runs" 2>/dev/null || echo 0)"; n=$((n + 1)); echo "$n" > "$ST/runs"
+  case "$n" in 1) echo RUN1 ;; 2) echo RUN2 ;; *) echo RUN3 ;; esac
+}
+wait_status() {
+  case "$1:$2" in
+    RUN1:limit_wait) echo parked > "$ST/stage" ;;
+    RUN1:completed) echo resumed > "$ST/stage" ;;
+  esac
+}
+apiget() {
+  case "$1" in
+    /api/runs/RUN1) jq -nc '{run:{wait_on_limit:true,rate_limit_type:"five_hour",limit_wait_count:1,status:"completed",retry_not_before:(now + 70 | floor | todate)}}' ;;
+    /api/runs/RUN2) jq -nc '{run:{limit_resets_at:null,status:"cancelled",retry_not_before:(now + 900 | floor | todate)}}' ;;
+    /api/runs/RUN3) jq -nc '{run:{wait_on_limit:false,status:"failed",limit_wait_count:0,failure_reason:"hit the usage limit (five_hour)"}}' ;;
+    /api/runs/RUN1/messages) echo '{"messages":[{"kind":"limit_wait","payload":{}},{"kind":"status","payload":{"text":"skipping the planning turn"}}]}' ;;
+    /api/runs/*/messages) echo '{"messages":[{"kind":"limit_wait","payload":{}}]}' ;;
+    *) echo "unhandled apiget $1" >&2; return 1 ;;
+  esac
+}
+db_psql() { echo 1; }
+capture_agent_logs() {
+  printf 'capture:%s evidence=%s\n' "$2" "$([ -d "$RUNROOT/artifacts/usage-limit-park-hold-wait" ] && echo yes || echo no)" >> "$EV"
+}
+up_compose() {
+  local n
+  case "$*" in
+    *"ps -a -q agent") echo cid; return 0 ;;
+    *"logs --no-color agent") echo log; return 0 ;;
+    *" up "*"--force-recreate agent"*) ;;
+    *) return 0 ;;
+  esac
+  n=$(( $(grep -c '^recreate#' "$EV" 2>/dev/null || true) + 1 ))
+  printf 'recreate#%s argv=%s knob=%s:%s evidence=%s\n' "$n" "$(printf '[%s]' "$@")" "${UZI_E2E_RECOVERY_FAST_REDRIVE+x}" "$(printenv UZI_E2E_RECOVERY_FAST_REDRIVE || :)" \
+    "$([ -d "$RUNROOT/artifacts/usage-limit-park-hold-wait" ] && echo yes || echo no)" >> "$EV"
+  [ "${UP_COMPOSE_FAIL:-}" != activation ] || [ "$n" -ne 1 ] || return 1
+  if [ "$n" -eq 2 ]; then
+    case "${UP_HOLD:-ok}" in h1-restore | sole-restore) : > "$ST/closed" ;; esac
+    [ "${UP_COMPOSE_FAIL:-}" != restore ] || return 1
+  fi
+  return 0
+}
+up_fixed() { # KIND SECS
+  if [ "$2" != 10 ]; then echo "BADBOUND $1 secs=[$2]" >> "$EV"; return 1; fi
+  echo "read:$1" >> "$EV"
+}
+up_bounded() { # KIND SECS MAX
+  case "$2" in '' | *[!0-9]*) echo "BADBOUND $1 secs=[$2]" >> "$EV"; return 1 ;; esac
+  if [ "$2" -lt 1 ] || [ "$2" -gt "$3" ]; then echo "BADBOUND $1 secs=[$2] max=$3" >> "$EV"; return 1; fi
+}
+db_psql_rows() {
+  local sql="$1" secs="${2:-}" id ts lr ls sn res poll t
+  case "$sql" in
+    "SELECT id FROM users"*) up_fixed owner "$secs" || return 1; echo "$OWNER" ;;
+    "SELECT id FROM recovery_custody_holds"*) up_fixed baseline "$secs" || return 1; [ -z "${UP_BASELINE:-}" ] || echo "$UP_BASELINE" ;;
+    "SELECT id FROM workers"*)
+      up_fixed binding "$secs" || return 1
+      case "${UP_BIND:-one}" in zero) : ;; two) echo worker-1; echo worker-2 ;; *) echo worker-1 ;; esac ;;
+    "SELECT h.id, h.generation, h.state"*)
+      up_fixed pin "$secs" || return 1
+      # h.generation = r.claim_generation: parked -> H1 at generation 1; after the resume -> H2 at generation 2.
+      case "${UP_PIN:-ok}" in
+        zero) : ;;
+        several) echo "H1|1|open"; echo "H9|1|open" ;;
+        unreadable) return 1 ;;
+        *) if [ "$(cat "$ST/stage" 2>/dev/null || echo none)" = resumed ]; then echo "H2|2|released"; else echo "H1|1|open"; fi ;;
+      esac ;;
+    "SELECT clock_timestamp()"*)
+      up_fixed stamp "$secs" || return 1
+      if ! grep -q '^recreate#' "$EV" 2>/dev/null; then echo "startstamp" >> "$EV"; echo START; return 0; fi
+      sn=$(( $(grep -c '^stamp:' "$EV" 2>/dev/null || true) + 1 ))
+      rm -f "$ST/rprev"
+      echo "stamp:$sn" >> "$EV"; echo "S$sn" ;;
+    *last_heartbeat_at*)
+      up_bounded ready "$secs" "${E2E_USAGE_PARK_READY_TIMEOUT:-40}" || return 1
+      # Reads of one readiness episode (reset by each stamp) must carry a strictly smaller bound each
+      # time: the virtual sleep guarantees at least one second elapsed between them.
+      if [ -e "$ST/rprev" ] && [ "$secs" -ge "$(cat "$ST/rprev")" ]; then echo "BADBOUND ready secs=$secs not below previous $(cat "$ST/rprev")" >> "$EV"; return 1; fi
+      echo "$secs" > "$ST/rprev"
+      id="$(printf '%s' "$sql" | sed -n "s/.* WHERE id = '\([^']*\)'.*/\1/p")"
+      ts="$(printf '%s' "$sql" | sed -n "s/.*last_heartbeat_at > '\([^']*\)'::timestamptz.*/\1/p")"
+      lr="$(grep -n '^recreate#' "$EV" | tail -1 | cut -d: -f1)"
+      ls="$(grep -n '^stamp:' "$EV" | tail -1 | cut -d: -f1)"
+      sn="$(grep -c '^stamp:' "$EV" || true)"
+      t="$(grep -c '^recreate#' "$EV" || true)"
+      echo "ready id=$id ts=$ts secs=$secs" >> "$EV"
+      res=t
+      # late: the read itself outlasts the readiness budget and still says t
+      [ "${UP_READY:-ok}" != late ] || command sleep 2
+      if [ "$id" = worker-1 ]; then
+        case "${UP_READY:-ok}" in
+          stale) res=f ;;
+          other-activation) [ "$t" -ge 2 ] || res=f ;;
+          other-restore) [ "$t" -lt 2 ] || res=f ;;
+        esac
+      fi
+      # fresh only if the stamp was taken after the latest recreate and is the stamp used
+      [ -n "$ls" ] && [ -n "$lr" ] && [ "$ls" -gt "$lr" ] && [ "$ts" = "S$sn" ] || res=f
+      echo "$res" ;;
+    "SELECT h.id, h.run_id"*)
+      up_bounded hold "$secs" "$(( ${E2E_USAGE_PARK_HOLD_TIMEOUT:-120} - 1 ))" || return 1
+      if [ -z "${UP_CLOCK:-}" ] && [ -e "$ST/vstart" ]; then
+        # exact remaining on the virtual clock: T - 1 - (now - start)
+        t=$(( ${E2E_USAGE_PARK_HOLD_TIMEOUT:-120} - 1 - $(cat "$ST/vnow") + $(cat "$ST/vstart") ))
+        if [ "$secs" != "$t" ]; then echo "BADBOUND hold secs=$secs want remaining $t" >> "$EV"; return 1; fi
+      fi
+      poll=$(( $(cat "$ST/polls" 2>/dev/null || echo 0) + 1 )); echo "$poll" > "$ST/polls"
+      id=no; [ -z "${UP_BASELINE:-}" ] || case "$sql" in *"$UP_BASELINE"*) id=yes ;; esac
+      ts=no; case "$sql" in *"'START'::timestamptz"*) ts=yes ;; esac
+      echo "hold poll=$poll secs=$secs baseline=$id startts=$ts" >> "$EV"
+      case "$sql" in *"'RUN1'"*) ;; *) return 0 ;; esac
+      case "${UP_HOLD:-ok}" in
+        readfail) return 1 ;;
+        empty) : ;;
+        ok) echo "H1|RUN1|1|released|1010|1000"; echo "H2|RUN1|2|released|1100|1090" ;;
+        other-released) echo "H1|RUN1|1|released|1010|1000"; echo "H2|RUN1|2|released|1100|1090"; echo "H4|RUN2|1|released|1300|1200" ;;
+        h1-open) echo "H1|RUN1|1|open||1000"; echo "H2|RUN1|2|released|1100|1090" ;;
+        h1-late)
+          if [ "$poll" -ge 2 ]; then echo "H1|RUN1|1|released|1010|1000"; else echo "H1|RUN1|1|open||1000"; fi
+          echo "H2|RUN1|2|released|1100|1090" ;;
+        h1-restore)
+          if [ -e "$ST/closed" ]; then echo "H1|RUN1|1|released|1010|1000"; else echo "H1|RUN1|1|open||1000"; fi
+          echo "H2|RUN1|2|released|1100|1090" ;;
+        sole-restore)
+          if [ -e "$ST/closed" ]; then echo "H1|RUN1|1|released|1010|1000"; else echo "H1|RUN1|1|open||1000"; fi ;;
+        h1-discarded) echo "H1|RUN1|1|discarded||1000"; echo "H2|RUN1|2|released|1100|1090" ;;
+        extra-open) echo "H1|RUN1|1|released|1010|1000"; echo "H2|RUN1|2|released|1100|1090"; echo "H3|RUN9|1|open||2000" ;;
+      esac ;;
+    *) echo "BADSQL $sql" >> "$EV"; return 1 ;;
+  esac
+}
+# shellcheck disable=SC1090
+source "$PHASE"
+UPCHILD
+up_run() { # SOURCE VAR=VAL...
+  local src="$1"; shift
+  rm -rf "$UP_STATE"; mkdir -p "$UP_STATE"
+  UP_RC=0
+  UP_OUT="$(env -u UZI_E2E_RECOVERY_FAST_REDRIVE -u E2E_USAGE_PARK_READY_TIMEOUT -u E2E_USAGE_PARK_HOLD_TIMEOUT \
+    "$@" bash -euo pipefail "$SEQ_DIR/up-child.sh" "$ROOT" "$src" "$UP_STATE" 2>&1)" || UP_RC=$?
+  UP_EV="$(cat "$UP_STATE/events" 2>/dev/null || true)"
+}
+up_seq() { printf '%s\n' "$UP_EV" | grep -E '^(capture|recreate|stamp)' || true; }
+up_has() { [[ "$UP_EV" == *"$1"* ]]; }
+up_line() { printf '%s\n' "$UP_EV" | grep -n -m1 -F -- "$1" | cut -d: -f1; }
+up_report() { # NAME OK(1|0)
+  cases=$((cases + 1))
+  if [ "$2" = 1 ] && { [ "${3:-}" = caught ] || [[ "$UP_EV" != *BADBOUND* ]]; } && [[ "$UP_EV" != *BADSQL* ]]; then
+    passed=$((passed + 1)); echo "PASS: usage-limit-park phase: $1"
+  else
+    echo "FAIL: usage-limit-park phase: $1: rc=$UP_RC events=[$UP_EV] output=[$UP_OUT]"
+  fi
+}
+UP_SRC="$ROOT/e2e/phases/16-usage-limit-park.sh"
+UP_UUID=22222222-2222-4222-8222-222222222222
+UP_ARGV='[-p][usage-park-fixture][up][-d][--wait][--no-deps][--force-recreate][agent]'
+UP_OK=(UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=10 E2E_USAGE_PARK_READY_TIMEOUT=5)
+UP_T2=(UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=2 E2E_USAGE_PARK_READY_TIMEOUT=5)
+
+# success: exact activation and restore argv, once each in order; knob x:1 at activation, prior at restore.
+for UP_PRIOR in unset 0 empty; do
+  case "$UP_PRIOR" in unset) UP_REST=':' ;; 0) UP_REST='x:0' ;; empty) UP_REST='x:' ;; esac
+  up_run "$UP_SRC" UP_PRIOR="$UP_PRIOR" UP_HOLD=ok "${UP_OK[@]}"
+  UP_WANT="capture:before-fast-redrive-recreate evidence=no
+recreate#1 argv=$UP_ARGV knob=x:1 evidence=no
+stamp:1
+capture:before-restore-recreate evidence=no
+recreate#2 argv=$UP_ARGV knob=$UP_REST evidence=no
+stamp:2"
+  ok=1
+  [ "$UP_RC" -eq 0 ] || ok=0
+  [ "$(up_seq)" = "$UP_WANT" ] || ok=0
+  [ "$(printf '%s\n' "$UP_EV" | grep -c '^recreate#')" = 2 ] || ok=0
+  up_has 'read:owner' && up_has 'read:baseline' && up_has 'read:binding' && up_has 'read:pin' || ok=0
+  up_has 'baseline=yes' && up_has 'startts=yes' && up_has 'startstamp' || ok=0
+  [[ "$UP_OUT" == *"completion-to-closure 10s after its run finished"* ]] || ok=0
+  up_report "success with prior knob $UP_PRIOR: exact activation+restore recreate argv, knob x:1 then restored" "$ok"
+  if [ "$UP_PRIOR" = unset ]; then
+    ok=1
+    up_has 'ready id=worker-1 ts=S1 secs=' && up_has 'ready id=worker-1 ts=S2 secs=' || ok=0
+    [ "$(up_line 'recreate#1')" -lt "$(up_line 'stamp:1')" ] && [ "$(up_line 'stamp:1')" -lt "$(up_line 'ready id=worker-1 ts=S1')" ] \
+      && [ "$(up_line 'recreate#2')" -lt "$(up_line 'stamp:2')" ] && [ "$(up_line 'stamp:2')" -lt "$(up_line 'ready id=worker-1 ts=S2')" ] || ok=0
+    up_report "the readiness stamp is taken after each recreate (activation and restore) and carried into the read" "$ok"
+  fi
+done
+
+up_run "$UP_SRC" UP_EXECUTOR=sdk "${UP_OK[@]}"
+up_report "sdk executor: no compose call, no database read, no pin" "$([ "$UP_RC" -eq 0 ] && [ -z "$UP_EV" ] && echo 1 || echo 0)"
+
+up_run "$UP_SRC" UP_COMPOSE_FAIL=activation "${UP_OK[@]}"
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+up_has 'recreate#2' || ok=0
+up_has 'read:pin' && ok=0
+up_has 'hold poll' && ok=0
+up_report "activation recreate fails: phase fails, body not run, worker still restored" "$ok"
+
+up_run "$UP_SRC" UP_READY=stale E2E_USAGE_PARK_READY_TIMEOUT=3 UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=10
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+up_has 'read:pin' && ok=0
+[ "$(printf '%s\n' "$UP_EV" | grep -c '^recreate#')" = 2 ] || ok=0
+up_report "stale heartbeat on the bound row fails the phase (and the restore still runs)" "$ok"
+
+up_run "$UP_SRC" UP_READY=other-activation E2E_USAGE_PARK_READY_TIMEOUT=2 UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=10
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+up_has 'read:pin' && ok=0
+up_report "a fresh heartbeat on another row does not satisfy readiness at activation" "$ok"
+
+up_run "$UP_SRC" UP_READY=other-restore UP_HOLD=ok E2E_USAGE_PARK_READY_TIMEOUT=2 UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=10
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+up_has 'read:pin' || ok=0
+[[ "$UP_OUT" == *'timing restore failed: worker not ready after recreation'* ]] || ok=0
+up_report "a fresh heartbeat on another row does not satisfy readiness at restore (status forced to 1)" "$ok"
+
+for UP_BINDMODE in zero two; do
+  up_run "$UP_SRC" UP_BIND="$UP_BINDMODE" "${UP_OK[@]}"
+  ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+  up_has 'recreate#' && ok=0
+  up_has 'capture:' && ok=0
+  up_report "worker binding with $UP_BINDMODE row(s) fails before anything is mutated" "$ok"
+done
+
+up_run "$UP_SRC" UP_COMPOSE_FAIL=restore UP_HOLD=ok "${UP_OK[@]}"
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+[[ "$UP_OUT" == *'timing restore failed: worker recreation failed'* ]] || ok=0
+up_report "restore recreate fails: status 1 although the phase body passed" "$ok"
+
+# Hold wait. The evidence dir is artifacts/usage-limit-park-hold-wait, never artifacts/16-usage-limit-park.
+up_evidence_before_restore() { # events must show the evidence dir present at the timeout capture and at restore
+  up_has 'capture:hold-wait-timeout evidence=yes' && up_has 'capture:before-restore-recreate evidence=yes' \
+    && [ "$(up_line 'capture:hold-wait-timeout')" -lt "$(up_line 'capture:before-restore-recreate')" ] \
+    && [ -s "$UP_STATE/run/artifacts/usage-limit-park-hold-wait/summary.txt" ] && [ ! -e "$UP_STATE/run/artifacts/16-usage-limit-park" ]
+}
+up_run "$UP_SRC" UP_HOLD=sole-restore "${UP_T2[@]}"
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+up_evidence_before_restore || ok=0
+up_has 'recreate#2 argv='"$UP_ARGV"' knob=: evidence=yes' || ok=0
+up_report "hold wait times out, then the hold closes during the restore recreate: still FAIL, evidence existed before restore" "$ok"
+
+up_run "$UP_SRC" UP_HOLD=readfail "${UP_T2[@]}"
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+up_evidence_before_restore || ok=0
+grep -q 'read failed rc=1' "$UP_STATE/run/artifacts/usage-limit-park-hold-wait/summary.txt" || ok=0
+up_report "no valid sample (every hold read fails) fails with the read errors recorded" "$ok"
+
+up_run "$UP_SRC" UP_HOLD=empty "${UP_T2[@]}"
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+up_evidence_before_restore || ok=0
+up_report "an empty sample (no RUN_LW hold) never counts as clear" "$ok"
+
+# Clock edge at T=120 through a scripted clock: entry, loop top, post-read.
+up_run "$UP_SRC" UP_HOLD=ok UP_CLOCK="0 0 119" UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=120 E2E_USAGE_PARK_READY_TIMEOUT=5
+ok=1; [ "$UP_RC" -eq 0 ] || ok=0
+up_has 'hold poll=1 secs=119 ' || ok=0
+up_report "clock edge: a released sample returning at elapsed 119 of 120 is accepted" "$ok"
+up_run "$UP_SRC" UP_HOLD=ok UP_CLOCK="0 0 120 120" UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=120 E2E_USAGE_PARK_READY_TIMEOUT=5
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+up_evidence_before_restore || ok=0
+grep -q 'past the cutoff' "$UP_STATE/run/artifacts/usage-limit-park-hold-wait/summary.txt" || ok=0
+up_report "clock edge: the same sample returning at elapsed 120 is rejected" "$ok"
+
+up_run "$UP_SRC" UP_HOLD=other-released "${UP_OK[@]}"
+ok=1; [ "$UP_RC" -eq 0 ] || ok=0
+[[ "$UP_OUT" == *"hold H4 (run RUN2, generation 1, released): completion-to-closure 100s after its run finished"* ]] || ok=0
+up_report "another run's terminal hold (created since setup) is listed and its closure time printed" "$ok"
+
+up_run "$UP_SRC" UP_READY=late E2E_USAGE_PARK_READY_TIMEOUT=1 UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=10
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+up_has 'read:pin' && ok=0
+up_report "a t answer that returns after the readiness deadline does not count" "$ok"
+
+up_run "$UP_SRC" UP_ARTIFACTS_FILE=1 UP_HOLD=h1-open "${UP_T2[@]}"
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+[[ "$UP_OUT" == *'ARTIFACT WRITE FAILED'* ]] || ok=0
+[[ "$UP_OUT" == *'reason: the pinned hold was not released'* && "$UP_OUT" == *'pinned hold: H1 (generation 1'* && "$UP_OUT" == *'last valid sample:'* && "$UP_OUT" == *'H1|RUN1|1|open||1000'* ]] || ok=0
+[[ "$UP_OUT" != *'evidence in artifacts'* ]] || ok=0
+up_report "an unwritable evidence dir prints the summary to the log, says so, never claims evidence, and still FAILs" "$ok"
+
+up_run "$UP_SRC" USAGE_PARK_PHASE_TEST_SOURCE=/nonexistent UP_HOLD=ok "${UP_OK[@]}"
+ok=1; [ "$UP_RC" -eq 0 ] || ok=0
+[ "$UP_SRC" = "$ROOT/e2e/phases/16-usage-limit-park.sh" ] || ok=0
+up_report "an exported USAGE_PARK_PHASE_TEST_SOURCE does not change the file the default cases run" "$ok"
+
+# Park pin errors: zero rows, several rows, unreadable read. Each fails before any hold poll; restore still runs.
+for UP_PINMODE in zero several unreadable; do
+  up_run "$UP_SRC" UP_PIN="$UP_PINMODE" "${UP_OK[@]}"
+  ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+  up_has 'hold poll' && ok=0
+  up_has 'recreate#2' || ok=0
+  up_report "park pin ($UP_PINMODE) fails the phase" "$ok"
+done
+
+# Pinned-hold fixture: generation 2 complete (H2 released), generation 1 (H1, pinned) is the one that matters.
+up_run "$UP_SRC" UP_HOLD=h1-open "${UP_T2[@]}"
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+up_evidence_before_restore || ok=0
+up_report "pinned fixture (i): H1 stays open through the cutoff: timeout FAIL, evidence written before restore" "$ok"
+up_run "$UP_SRC" UP_HOLD=h1-late UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=10 E2E_USAGE_PARK_READY_TIMEOUT=5
+ok=1; [ "$UP_RC" -eq 0 ] || ok=0
+up_has 'hold poll=2 ' || ok=0
+up_report "pinned fixture (ii): H1 released on a poll before the cutoff: PASS" "$ok"
+up_run "$UP_SRC" UP_HOLD=h1-restore "${UP_T2[@]}"
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+up_evidence_before_restore || ok=0
+up_report "pinned fixture (iii): H1 released only during the restore recreate: FAIL" "$ok"
+up_run "$UP_SRC" UP_HOLD=h1-discarded "${UP_T2[@]}"
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+up_evidence_before_restore || ok=0
+up_report "pinned fixture (iv): H1 discarded (released_at NULL), H2 released, nothing open: FAIL" "$ok"
+up_run "$UP_SRC" UP_HOLD=extra-open "${UP_T2[@]}"
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+up_evidence_before_restore || ok=0
+up_report "guard 2: pinned H1 released while another new hold stays open: FAIL" "$ok"
+
+# In-suite mutants (scratch sed/awk copies). Each must really differ from the shipped phase, and must
+# produce the WRONG result for the case it targets, which proves that case discriminates.
+up_mutant() { # NAME OUTFILE; the mutation is the command run on stdin->stdout via the caller
+  if cmp -s "$UP_SRC" "$2"; then
+    cases=$((cases + 1)); echo "FAIL: usage-limit-park phase: mutant $1 did not change the phase (sed no longer matches)"
+    return 1
+  fi
+}
+UP_MUT="$SEQ_DIR/up-mut"
+mkdir -p "$UP_MUT"
+sed -e 's/\$1 == pin && \$4 == "released"/$3 == 2 \&\& $4 == "released"/' \
+    -e 's/\$1 != pin && \$4 == "open"/$3 != 2 \&\& $4 == "open"/' "$UP_SRC" > "$UP_MUT/a.sh"
+if up_mutant A "$UP_MUT/a.sh" && grep -qF '$3 == 2 && $4 == "released"' "$UP_MUT/a.sh" && grep -qF '$3 != 2 && $4 == "open"' "$UP_MUT/a.sh"; then
+  up_run "$UP_MUT/a.sh" UP_HOLD=h1-discarded "${UP_T2[@]}"
+  up_report "mutant A (select by current generation, not the pin) wrongly PASSES fixture (iv)" "$([ "$UP_RC" -eq 0 ] && echo 1 || echo 0)"
+  up_run "$UP_MUT/a.sh" UP_HOLD=h1-open "${UP_T2[@]}"
+  up_report "mutant A still FAILS fixture (i): guard 2 alone catches an open H1" "$([ "$UP_RC" -eq 1 ] && echo 1 || echo 0)"
+else
+  cases=$((cases + 1)); echo "FAIL: usage-limit-park phase: mutant A patterns did not apply"
+fi
+sed 's/ && \[ "\$others" = 0 \]//' "$UP_SRC" > "$UP_MUT/b.sh"
+if up_mutant B "$UP_MUT/b.sh"; then
+  up_run "$UP_MUT/b.sh" UP_HOLD=extra-open "${UP_T2[@]}"
+  up_report "mutant B (guard 2 removed) wrongly PASSES the pinned-released-but-another-hold-open fixture" "$([ "$UP_RC" -eq 0 ] && echo 1 || echo 0)"
+  up_run "$UP_MUT/b.sh" UP_HOLD=h1-open "${UP_T2[@]}"
+  up_report "mutant B still FAILS fixture (i): guard 1 alone catches an open H1" "$([ "$UP_RC" -eq 1 ] && echo 1 || echo 0)"
+fi
+sed 's/^  exit "\$status"$/  exit 0/' "$UP_SRC" > "$UP_MUT/exit0.sh"
+if up_mutant exit0 "$UP_MUT/exit0.sh"; then
+  up_run "$UP_MUT/exit0.sh" UP_HOLD=sole-restore "${UP_T2[@]}"
+  up_report "mutant (trap exits 0) wrongly PASSES the timeout-then-close-during-restore case" "$([ "$UP_RC" -eq 0 ] && echo 1 || echo 0)"
+fi
+sed '/^\[ "\$EXECUTOR" != stub ] || usage_park_wait_holds_clear/d' "$UP_SRC" > "$UP_MUT/notail.sh"
+if up_mutant notail "$UP_MUT/notail.sh"; then
+  up_run "$UP_MUT/notail.sh" UP_HOLD=sole-restore "${UP_T2[@]}"
+  up_report "mutant (tail call deleted) wrongly PASSES the timeout-then-close-during-restore case" "$([ "$UP_RC" -eq 0 ] && echo 1 || echo 0)"
+fi
+awk '/^\[ "\$EXECUTOR" != stub \] \|\| usage_park_wait_holds_clear/ {next}
+     /^  exit "\$status"$/ {print "  [ \"$EXECUTOR\" != stub ] || usage_park_wait_holds_clear \"$RUN_LW\""}
+     {print}' "$UP_SRC" > "$UP_MUT/moved.sh"
+if up_mutant moved "$UP_MUT/moved.sh"; then
+  up_run "$UP_MUT/moved.sh" UP_HOLD=sole-restore "${UP_T2[@]}"
+  up_report "mutant (tail call moved into the trap after the restore) wrongly PASSES the same case" "$([ "$UP_RC" -eq 0 ] && echo 1 || echo 0)"
+fi
+
+# Mutants of the read bounds: a read must carry what is LEFT of its budget, not the whole budget.
+# Caught means the fake recorded BADBOUND (a red case for the shipped expectations).
+sed 's/AND status = '"'"'online'"'"'" "\$rem")"/AND status = '"'"'online'"'"'" "$budget")"/' "$UP_SRC" > "$UP_MUT/rbudget.sh"
+if up_mutant rbudget "$UP_MUT/rbudget.sh"; then
+  up_run "$UP_MUT/rbudget.sh" UP_READY=stale E2E_USAGE_PARK_READY_TIMEOUT=3 UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=10
+  up_report "mutant (readiness read bounded by the whole budget, not the remainder) is caught by the bound assertion" "$([[ "$UP_EV" == *'BADBOUND ready'* ]] && echo 1 || echo 0)" caught
+fi
+sed 's/db_psql_rows "\$sql" "\$rem")"/db_psql_rows "$sql" "$((budget - 1))")"/' "$UP_SRC" > "$UP_MUT/hbudget.sh"
+if up_mutant hbudget "$UP_MUT/hbudget.sh"; then
+  up_run "$UP_MUT/hbudget.sh" UP_HOLD=h1-late UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=10 E2E_USAGE_PARK_READY_TIMEOUT=5
+  up_report "mutant (hold read bounded by T-1, not the remainder) is caught by the bound assertion" "$([[ "$UP_EV" == *'BADBOUND hold'* ]] && echo 1 || echo 0)" caught
+fi
+# Late pin: moved after the completed wait, the pin answers H2 (generation 2).
+awk '/^\[ "\$EXECUTOR" != stub \] \|\| usage_park_pin_hold/ {held=$0; next}
+     {print}
+     /^wait_status "\$RUN_LW" completed/ {print held}' "$UP_SRC" > "$UP_MUT/latepin.sh"
+if up_mutant latepin "$UP_MUT/latepin.sh" && grep -A1 '^wait_status "\$RUN_LW" completed' "$UP_MUT/latepin.sh" | grep -q usage_park_pin_hold; then
+  up_run "$UP_MUT/latepin.sh" UP_HOLD=h1-discarded "${UP_T2[@]}"
+  up_report "mutant (pin taken after the resume, recording H2) wrongly PASSES fixture (iv)" "$([ "$UP_RC" -eq 0 ] && echo 1 || echo 0)"
+  up_run "$UP_MUT/latepin.sh" UP_HOLD=h1-open "${UP_T2[@]}"
+  up_report "mutant (late pin) on fixture (i): guard 2 still fails it, so only (iv) detects the late pin" "$([ "$UP_RC" -eq 1 ] && echo 1 || echo 0)"
+else
+  cases=$((cases + 1)); echo "FAIL: usage-limit-park phase: late-pin mutant did not apply"
+fi
+
+# Stall tests with the REAL db_psql_rows limiter. COMPOSE is an executable (timeout can only exec a
+# file); it answers normally except the one targeted query, which it execs `sleep 30` for. The two
+# functions are extracted from the phase and called directly (a whole-phase source gives no hook
+# between the definitions and the call), timed with date +%s around the call.
+cat > "$SEQ_DIR/compose-stall" <<'STALL'
+#!/bin/sh
+for a; do sql="$a"; done
+case "${UP_STALL:-}:$sql" in
+  ready:*last_heartbeat_at*) : > "$UP_STALL_MARK"; exec sleep 30 ;;
+  hold:*"h.run_id = "*) : > "$UP_STALL_MARK"; exec sleep 30 ;;
+esac
+echo t
+STALL
+chmod +x "$SEQ_DIR/compose-stall"
+cat > "$SEQ_DIR/up-stall-child.sh" <<'UPSTALL'
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$1" PHASE="$2" DIR="$3" WHICH="$4"
+eval "$(awk '/^_PSQL_TAG_RE=/ || /^_psql_strip_tags\(\)/' "$ROOT/e2e/lib.sh")"
+eval "$(awk '/^db_psql_rows\(\) \(/,/^\)/' "$ROOT/e2e/lib.sh")"
+for f in _usage_park_now usage_park_worker_ready usage_park_wait_holds_clear; do
+  eval "$(awk -v f="$f" 'index($0, f "() {") == 1 { p = 1 } p { print } p && /^}/ { exit }' "$PHASE")"
+done
+PGPW=pw
+COMPOSE=("$DIR/compose-stall")
+RUNROOT="$DIR/run"; mkdir -p "$RUNROOT"
+USAGE_PARK_WORKER=worker-1 USAGE_PARK_OWNER=owner USAGE_PARK_BASELINE_IDS="'x'"
+USAGE_PARK_PIN_HOLD=H1 USAGE_PARK_PIN_GEN=1 USAGE_PARK_PIN_STATE=open USAGE_PARK_START_TS=S0
+fail() { echo "FAILLINE: $*"; exit 1; }
+capture_agent_logs() { :; }
+pass() { :; }
+rc=0
+echo "MARKER-ENTRY"
+t0="$(date +%s)"
+case "$WHICH" in
+  ready) ( usage_park_worker_ready S1 ) || rc=$? ;;
+  hold) ( usage_park_wait_holds_clear RUN1 ) || rc=$? ;;
+esac
+t1="$(date +%s)"
+echo "STALL-RESULT rc=$rc elapsed=$((t1 - t0))"
+UPSTALL
+if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then
+  for UP_WHICH in ready hold; do
+    rm -f "$SEQ_DIR/stall-mark-$UP_WHICH"
+    UP_STALL_OUT="$(env UP_STALL="$UP_WHICH" UP_STALL_MARK="$SEQ_DIR/stall-mark-$UP_WHICH" E2E_USAGE_PARK_READY_TIMEOUT=3 E2E_USAGE_PARK_HOLD_TIMEOUT=3 \
+      bash -euo pipefail "$SEQ_DIR/up-stall-child.sh" "$ROOT" "$UP_SRC" "$SEQ_DIR" "$UP_WHICH" 2>&1)" || true
+    UP_EL="$(printf '%s\n' "$UP_STALL_OUT" | sed -n 's/^STALL-RESULT rc=1 elapsed=\([0-9][0-9]*\)$/\1/p')"
+    cases=$((cases + 1))
+    if [[ "$UP_STALL_OUT" == *MARKER-ENTRY* ]] && [[ "$UP_STALL_OUT" == *FAILLINE:* ]] && [ -n "$UP_EL" ] && [ "$UP_EL" -le 15 ] && [ -e "$SEQ_DIR/stall-mark-$UP_WHICH" ]; then
+      passed=$((passed + 1)); echo "PASS: usage-limit-park phase: a hung $UP_WHICH read is cut by the real limiter, failure ${UP_EL}s after entry (<= 15s)"
+    else
+      echo "FAIL: usage-limit-park phase: stalled $UP_WHICH read (elapsed=[$UP_EL]) output=[$UP_STALL_OUT]"
+    fi
+  done
+else
+  echo 'SKIP: usage-limit-park stall tests (require host timeout or gtimeout)'
+fi
+
 bash "$ROOT/e2e/restore-fixtures.test.sh"
 node --test "$ROOT/e2e/settlement-diagnostic.test.mjs"
 node --test "$ROOT/e2e/recovery-record-projection.test.mjs"
