@@ -34,7 +34,7 @@ func (d anchorDB) Query(context.Context, string, ...interface{}) (pgx.Rows, erro
 }
 
 func (d anchorDB) QueryRow(context.Context, string, ...interface{}) pgx.Row {
-	return anchorRow{t: d.t, row: d.row, missing: d.missing}
+	return anchorRow(d)
 }
 
 type anchorRow struct {
@@ -132,7 +132,11 @@ func TestSubmitClaimedGateWiresPreconditionAndClientRef(t *testing.T) {
 				{name: "channel differs", anchor: func(m *store.SlackRunMessage) { m.ChannelID = "C2" }, want: workersvc.ErrGateClaimLost},
 				{name: "root ts differs", anchor: func(m *store.SlackRunMessage) { m.RootTs = "9.9" }, want: workersvc.ErrGateClaimLost},
 				{name: "gate ts differs", anchor: func(m *store.SlackRunMessage) { m.GateTs.String = "8.8" }, want: workersvc.ErrGateClaimLost},
-				{name: "gate ts null", anchor: func(m *store.SlackRunMessage) { m.GateTs = pgtype.Text{} }, want: workersvc.ErrGateClaimLost},
+				// Each Valid=false case keeps the matching value, so only that column's validity clause refuses.
+				{name: "gate ts null", anchor: func(m *store.SlackRunMessage) { m.GateTs.Valid = false }, want: workersvc.ErrGateClaimLost},
+				{name: "gate state null", anchor: func(m *store.SlackRunMessage) { m.GateState.Valid = false }, want: workersvc.ErrGateClaimLost},
+				{name: "claim id null", anchor: func(m *store.SlackRunMessage) { m.GateClaimID.Valid = false }, want: workersvc.ErrGateClaimLost},
+				{name: "anchor revision null", anchor: func(m *store.SlackRunMessage) { m.GateRevision.Valid = false }, want: workersvc.ErrGateClaimLost},
 				{name: "claim id differs", anchor: func(m *store.SlackRunMessage) { m.GateClaimID.Bytes = uuid.New() }, want: workersvc.ErrGateClaimLost},
 				{name: "anchor revision differs", anchor: func(m *store.SlackRunMessage) { m.GateRevision.Int64 = 2 }, want: workersvc.ErrGateClaimLost},
 				{name: "gate state open", anchor: func(m *store.SlackRunMessage) { m.GateState.String = "open" }, want: workersvc.ErrGateClaimLost},

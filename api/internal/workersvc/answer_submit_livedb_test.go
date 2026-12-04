@@ -97,7 +97,11 @@ func TestAnswerRacingRequiredSubmitsOneWinnerLiveDB(t *testing.T) {
 		t.Fatalf("read the winning answer input: %v", err)
 	}
 	if inputQ == nil || *inputQ != "q-race" {
-		t.Fatalf("input question_id column = %v, want q-race", inputQ)
+		got := "<NULL>"
+		if inputQ != nil {
+			got = *inputQ
+		}
+		t.Fatalf("input question_id column = %q, want q-race", got)
 	}
 	if inputBody == nil {
 		t.Fatal("input body is NULL")
