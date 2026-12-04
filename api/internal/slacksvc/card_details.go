@@ -19,9 +19,10 @@ type CardDetailsStore interface {
 // WithCardDetails wires the details preference store. Details render only on an explicit stored
 // true; without it, or with no row or a failed read, an active card renders compact. A lookup
 // failure does not abort rendering: the card renders compact and the write proceeds. The lookup
-// runs synchronously under its own child deadline (cardDetailsReadTimeout), so a slow store can
-// delay this write and the writes queued behind it by up to that deadline; posts and edits keep
-// the parent context.
+// runs synchronously under its own child deadline (cardDetailsReadTimeout), which cancels the read;
+// the writer waits for the store call to return, so a slow lookup can delay this write and the
+// writes queued behind it (no elapsed-time guarantee is made). Posts and edits keep the parent
+// context.
 func WithCardDetails(s CardDetailsStore) NotifierOption {
 	return func(n *Notifier) { n.cardDetails = s }
 }
@@ -30,8 +31,9 @@ func WithCardDetails(s CardDetailsStore) NotifierOption {
 // stored true. A nil store makes no read and answers false; no row answers false; a read error is
 // logged and answers false. A lookup failure never aborts rendering: the card renders compact and
 // the write proceeds. The lookup runs synchronously under its own child deadline
-// (cardDetailsReadTimeout) derived from ctx, so it can delay this write and the writes queued
-// behind it by up to that deadline. Only the lookup gets the child context; the caller's posts and
+// (cardDetailsReadTimeout) derived from ctx, which cancels the read; the writer waits for the
+// store call to return, so a slow lookup can delay this write and the writes queued behind it (no
+// elapsed-time guarantee is made). Only the lookup gets the child context; the caller's posts and
 // edits keep the parent ctx.
 func (n *Notifier) cardShowsDetails(ctx context.Context, userID uuid.UUID) bool {
 	if n.cardDetails == nil {

@@ -638,6 +638,25 @@ func TestPrefsHealthCardOnlyCompactCardStillShowsTheFlag(t *testing.T) {
 			r.writer()
 			r.wantThreadPosts(0, "stalled nudge")
 			r.wantCard("stalled", "⚠️ stalled")
+			fp := r.fp.fakePoster
+			var health string
+			for i, c := range fp.updateBlocks { // the newest edit of the root, its card_health block
+				if c.ts != r.row().RootTs {
+					continue
+				}
+				for _, b := range fp.updateRaw[i] {
+					if b.ID() == "card_health" {
+						raw, err := json.Marshal(b)
+						if err != nil {
+							t.Fatal(err)
+						}
+						health = string(raw)
+					}
+				}
+			}
+			if !strings.Contains(health, "⚠️ stalled") {
+				t.Fatalf("the flag must sit inside the card_health block: %q", health)
+			}
 			r.wantNotCard("compact", "Last activity", "Wiring the attempt counter", "min budget used")
 			if r.n.holdsNudge(r.id) {
 				t.Fatal("a held-back nudge must not be kept for a relink")
@@ -654,13 +673,19 @@ type stallDetails struct {
 	owner   uuid.UUID
 	entered chan struct{}
 	proceed chan struct{}
-	mu      sync.Mutex
-	stalls  int
+	// holdUntilProceed makes the lookup wait on proceed only (not the context) before it waits for
+	// its context's end, so a test can queue work while the lookup is provably still running.
+	holdUntilProceed bool
+	mu               sync.Mutex
+	stalls           int
+	lastErr          error
 }
 
 func newStallDetails(owner uuid.UUID) *stallDetails {
 	return &stallDetails{owner: owner, entered: make(chan struct{}, 16), proceed: make(chan struct{})}
 }
+
+func (s *stallDetails) returned() error { s.mu.Lock(); defer s.mu.Unlock(); return s.lastErr }
 
 func (s *stallDetails) GetSlackShowRunDetails(ctx context.Context, user uuid.UUID) (bool, error) {
 	if user != s.owner {
@@ -673,11 +698,18 @@ func (s *stallDetails) GetSlackShowRunDetails(ctx context.Context, user uuid.UUI
 	case s.entered <- struct{}{}:
 	default:
 	}
-	select {
-	case <-s.proceed:
-	case <-ctx.Done():
+	if s.holdUntilProceed {
+		<-s.proceed
+	} else {
+		select {
+		case <-s.proceed:
+		case <-ctx.Done():
+		}
 	}
 	<-ctx.Done()
+	s.mu.Lock()
+	s.lastErr = ctx.Err()
+	s.mu.Unlock()
 	return false, ctx.Err()
 }
 
@@ -809,10 +841,10 @@ func TestCardLookupTimeoutStillQueuesThreadWorkOnTheParentContext(t *testing.T) 
 	wantAllNil(t, "CountRunPlanMessages", spy.errs)
 }
 
-// (4) A stalled lookup delays the writes queued behind it by at most its deadline and then lets them
-// through: run A's telemetry pass stalls in its lookup while a decision for run B (another owner) is
-// queued; once the deadline cancels A's lookup, A's pass completes, then B's pass writes its card and
-// the reconcile posts B's gate in B's thread.
+// (4) A stalled lookup holds the writes queued behind it only until its lookup returns, then lets them
+// through: run A's telemetry pass is held inside its lookup while a decision for run B (another owner)
+// is queued; once the child deadline cancels A's lookup, A's pass completes, then B's pass writes its
+// card and the reconcile posts B's gate in B's thread. No elapsed-time bound is asserted.
 func TestCardStalledLookupDelaysQueuedWritesOnlyUntilItsDeadline(t *testing.T) {
 	e := newWriterCardEnv(t, "awaiting_approval")
 	e.withPlan()
@@ -828,6 +860,7 @@ func TestCardStalledLookupDelaysQueuedWritesOnlyUntilItsDeadline(t *testing.T) {
 	e.n.store, e.n.cardStore = st, st
 	e.n.verifier = NewDeliveryVerifier(st, e.fp, nil)
 	s := newStallDetails(ownerA)
+	s.holdUntilProceed = true
 	e.n.cardDetails = s
 	e.n.cards.detailsReadTimeout = 5 * time.Millisecond
 
@@ -843,11 +876,15 @@ func TestCardStalledLookupDelaysQueuedWritesOnlyUntilItsDeadline(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("run A's lookup never started")
 	}
-	e.n.MarkDecision(runB) // queued behind the stalled pass
+	e.n.MarkDecision(runB) // queued while A is provably still inside its lookup (held on proceed)
+	close(s.proceed)       // now the lookup waits out its 5 ms child deadline and returns
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the deadline never cancelled run A's lookup")
+	}
+	if err := s.returned(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("run A's lookup must have returned the child deadline error: %v", err)
 	}
 	if e.rootPosts() != 1 {
 		t.Fatalf("run B must not have been written by A's pass: %d root posts", e.rootPosts())

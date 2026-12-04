@@ -495,7 +495,7 @@ func TestSettingsGetSlackSummaryLine(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
-	want := "Slack pings: run finished ping · progress card only · health ping · automation off\n"
+	want := "Slack pings: run finished ping · progress card only · health ping · automation off · run card details hidden (compact card)\n"
 	if !strings.HasSuffix(out, "\n"+want) {
 		t.Fatalf("settings get lacks the Slack summary as its last line: %s", out)
 	}
@@ -505,7 +505,7 @@ func TestSettingsGetSlackSummaryLine(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
-	want = "Slack pings: run finished ping · progress card only · health ping · automation off · quiet hours 22:00–08:00\n"
+	want = "Slack pings: run finished ping · progress card only · health ping · automation off · quiet hours 22:00–08:00 · run card details hidden (compact card)\n"
 	if !strings.HasSuffix(out, "\n"+want) {
 		t.Fatalf("settings get lacks the quiet hours in the Slack summary: %s", out)
 	}

@@ -286,19 +286,17 @@ func printSlackPrefs(p *uzicli.Printer, prefs apitypes.SlackNotifyPrefsDTO) erro
 	return nil
 }
 
-// slackSummaryLine is the one-line form `settings get` appends. Quiet hours and run card details
-// appear only when set.
+// slackSummaryLine is the one-line form `settings get` appends. Quiet hours appear only when set;
+// the run card details setting is always named, in the words `get` uses.
 func slackSummaryLine(prefs apitypes.SlackNotifyPrefsDTO) string {
 	names := []string{"run finished", "progress", "health", "automation"}
-	parts := make([]string, 0, len(names)+1)
+	parts := make([]string, 0, len(names)+2)
 	for i, v := range slackPrefValues(prefs) {
 		parts = append(parts, names[i]+" "+slackValueWords(v))
 	}
 	if quiet := slackQuietWords(prefs); quiet != "off" {
 		parts = append(parts, "quiet hours "+quiet)
 	}
-	if prefs.ShowRunDetails {
-		parts = append(parts, "run card details shown")
-	}
+	parts = append(parts, "run card details "+slackRunCardWords(prefs))
 	return "Slack pings: " + strings.Join(parts, " · ")
 }
