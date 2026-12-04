@@ -45,15 +45,22 @@ const PING_OR_CARD: PrefOption[] = [
 // The class choices a row edits; the quiet-hours fields and the read-only zone have their own controls.
 type ClassPrefKey = "outcome" | "progress" | "health" | "automation";
 // What an in-flight save is writing: one class, the quiet window (Save), clearing it (the
-// switch turned off), or the decision opt-in. One save at a time: every preference control
-// is disabled while any of them is pending.
-type SavingKey = ClassPrefKey | "quiet" | "quietOff" | "decisions";
+// switch turned off), the decision opt-in, or the run card's details choice. One save at a
+// time: every preference control is disabled while any of them is pending.
+type SavingKey = ClassPrefKey | "quiet" | "quietOff" | "decisions" | "details";
 
 // readPrefs adapts a preferences response. A server from before quiet hours (PRD #4850)
 // sends neither the quiet fields nor the zone: the quiet fields read as off, so a missing
 // time is never taken for a set one, and `quietSupported` is false (a server that knows
-// quiet hours always sends tz_source), which hides the quiet-hours controls.
-function readPrefs(raw: SlackNotifyPrefs): { prefs: SlackNotifyPrefs; quietSupported: boolean } {
+// quiet hours always sends tz_source), which hides the quiet-hours controls. Likewise a
+// server from before the run-details choice (issue #4952) omits show_run_details: it reads
+// as off, and `detailsSupported` is false, which hides that checkbox. Both flags are read
+// from the raw response, before the defaults fill the missing fields in.
+function readPrefs(raw: SlackNotifyPrefs): {
+  prefs: SlackNotifyPrefs;
+  quietSupported: boolean;
+  detailsSupported: boolean;
+} {
   const wire: Partial<SlackNotifyPrefs> = raw;
   return {
     prefs: {
@@ -64,6 +71,7 @@ function readPrefs(raw: SlackNotifyPrefs): { prefs: SlackNotifyPrefs; quietSuppo
       show_run_details: wire.show_run_details ?? false,
     },
     quietSupported: wire.tz_source !== undefined,
+    detailsSupported: wire.show_run_details !== undefined,
   };
 }
 
@@ -179,6 +187,8 @@ export function SlackNotifications() {
 
   const [prefs, setPrefs] = useState<SlackNotifyPrefs | null>(null);
   const [quietSupported, setQuietSupported] = useState(false);
+  const [detailsSupported, setDetailsSupported] = useState(false);
+  const [detailsError, setDetailsError] = useState("");
   const [saving, setSaving] = useState<SavingKey | null>(null);
 
   // Quiet hours are edited as a draft: the switch and the two times change locally, and only
@@ -209,6 +219,7 @@ export function SlackNotifications() {
       if (!isCurrent()) return;
       setPrefs(loaded.prefs);
       setQuietSupported(loaded.quietSupported);
+      setDetailsSupported(loaded.detailsSupported);
       adoptQuiet(loaded.prefs);
     },
     [],
@@ -229,6 +240,7 @@ export function SlackNotifications() {
     setError("");
     setNotice("");
     setQuietError("");
+    setDetailsError("");
     setSaving(key);
     setPrefs(shown);
     try {
@@ -306,6 +318,17 @@ export function SlackNotifications() {
       { decisions_respect_quiet: on },
       { ...prefs, decisions_respect_quiet: on },
       (err) => setQuietError(saveFailure("Couldn't save the decision setting", err)),
+    );
+  };
+
+  // Saves the run card's details choice at once, like the decision opt-in.
+  const saveDetails = async (on: boolean) => {
+    if (prefs === null) return;
+    await putPrefs(
+      "details",
+      { show_run_details: on },
+      { ...prefs, show_run_details: on },
+      (err) => setDetailsError(saveFailure("Couldn't save the run card setting", err)),
     );
   };
 
@@ -495,6 +518,40 @@ export function SlackNotifications() {
               )
             )}
           </div>
+
+          {!prefsLoading && prefs !== null && detailsSupported && (
+            <div className="space-y-3 border-t border-edge pt-4">
+              <h3 className="text-sm font-medium text-fg">Live run card</h3>
+              <div className="flex items-start gap-3">
+                <input
+                  id="slack-run-details"
+                  type="checkbox"
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-brand aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+                  checked={prefs.show_run_details}
+                  disabled={prefsLocked}
+                  aria-disabled={saving !== null || undefined}
+                  aria-describedby="slack-run-details-hint"
+                  onChange={(e) => {
+                    // A pending save keeps this focusable but inert (see aria-disabled).
+                    if (!prefsDisabled) void saveDetails(e.target.checked);
+                  }}
+                />
+                <div className="min-w-0 flex-1">
+                  <label htmlFor="slack-run-details" className={prefsLocked ? "text-sm text-faint" : "text-sm text-fg"}>
+                    Show run details
+                  </label>
+                  <p id="slack-run-details-hint" className="max-w-prose text-xs text-muted">
+                    Off: the card shows status, progress, the plan, health warnings, the merge request
+                    link and controls. On: it also shows the Now note, the last activity and a details
+                    line with start time, budget, harness and model, tokens and cost. Finished-run cards
+                    don't change.
+                  </p>
+                </div>
+                {saving === "details" && <span className="text-xs text-muted">Saving…</span>}
+              </div>
+              {detailsError && <Alert message={detailsError} />}
+            </div>
+          )}
 
           {!prefsLoading && prefs !== null && quietSupported && (
             <div className="space-y-3 border-t border-edge pt-4">
