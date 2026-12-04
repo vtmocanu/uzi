@@ -451,7 +451,7 @@ const ACTIVITY_EVENTS: ReadonlySet<string> = new Set(["check_activity_start", "c
 
 // The pinned provider classes a cross_check_diagnostic payload may carry: a copy of
 // PROVIDER_CLASSES in agent/src/cross-check-diagnostic.ts (drift drops the class, never the text).
-const CROSS_CHECK_PROVIDER_CLASSES: ReadonlySet<string> = new Set([
+const CROSS_CHECK_PROVIDER_CLASSES: readonly string[] = Object.freeze([
   "authentication_failed", "oauth_org_not_allowed", "account_on_hold", "verification_required",
   "billing_error", "rate_limit", "overloaded", "invalid_request", "model_not_found",
   "server_error", "unknown", "max_output_tokens", "cloud_credential_error",
@@ -475,7 +475,7 @@ export function describeStatus(payload: unknown): string {
   if (event === "cross_check_diagnostic" && text !== undefined) {
     // Only a pinned provider class is ever appended; any other value is dropped.
     const providerClass = asString(rec["provider_class"]);
-    if (providerClass !== undefined && CROSS_CHECK_PROVIDER_CLASSES.has(providerClass)) {
+    if (providerClass !== undefined && CROSS_CHECK_PROVIDER_CLASSES.includes(providerClass)) {
       return `${text} (provider class: ${providerClass})`;
     }
     return text;

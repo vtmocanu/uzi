@@ -622,11 +622,14 @@ diagnostic "Cross-check incomplete: provider reported an error." with the
 `provider_error` code, and the diagnostic and the worker's warning also carry
 that value as `provider_class`. An assistant error outside this set stays an
 unclassified `unknown_execution_error`, and a pinned model rejected with
-`model_not_found` before any output makes the checker unavailable instead. The checker run
-page and `uzi run logs` show it after the text, for example
-`(provider class: rate_limit)`, and `uzi run logs --json` keeps it in the
-payload. Only these pinned values are ever recorded or shown, never provider
-text. Codex checkers and every other code carry no `provider_class`, and older
+`model_not_found` before the model has produced any content makes the checker
+unavailable instead. The checker run page and `uzi run logs` show the class
+after the text, for example `(provider class: rate_limit)`, and
+`uzi run logs --json` keeps it in the payload. The field goes through the same
+secret redaction as every other diagnostic field: in the unlikely case a
+registered secret matches a class name, the value is masked or the message
+withheld, and the run page and `uzi run logs` then show the text alone. Only
+these pinned values are ever displayed, never provider text. Codex checkers and every other code carry no `provider_class`, and older
 diagnostics without it display as before.
 
 ### Rolling out activity

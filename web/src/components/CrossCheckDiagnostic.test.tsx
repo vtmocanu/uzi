@@ -182,6 +182,14 @@ describe("persisted cross-check diagnostic status", () => {
       expect(describeStatus(withClass(cls).payload)).toBe(`${text} (provider class: ${cls})`);
     });
 
+    it("reads only the exact provider_class member, never a differently cased alias", () => {
+      const message = status(1, {
+        event: "cross_check_diagnostic", stage: "plan", harness: "claude",
+        reason_class: "model_error", code, text, Provider_Class: "overloaded", PROVIDER_CLASS: "rate_limit",
+      });
+      expect(describeStatus(message.payload)).toBe(text);
+    });
+
     it("shows the exact documented line for rate_limit", () => {
       expect(describeStatus(withClass("rate_limit").payload)).toBe(
         "Cross-check incomplete: provider reported an error. (provider class: rate_limit)");

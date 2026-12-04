@@ -2174,14 +2174,18 @@ var diagnosticProviderClasses = map[string]struct{}{
 // decode, so a malformed value can never break the text row. The value is a
 // worker-pinned literal and is matched against the allowlist before display.
 func diagnosticProviderClass(raw json.RawMessage) (string, bool) {
-	var p struct {
-		ProviderClass json.RawMessage `json:"provider_class"`
+	// A map, not a tagged struct: encoding/json matches struct tags case-insensitively, so only
+	// the exact `provider_class` member may supply the class, as on the web.
+	var members map[string]json.RawMessage
+	if json.Unmarshal(raw, &members) != nil {
+		return "", false
 	}
-	if json.Unmarshal(raw, &p) != nil || len(p.ProviderClass) == 0 {
+	value, ok := members["provider_class"]
+	if !ok {
 		return "", false
 	}
 	var cls string
-	if json.Unmarshal(p.ProviderClass, &cls) != nil {
+	if json.Unmarshal(value, &cls) != nil {
 		return "", false
 	}
 	if _, ok := diagnosticProviderClasses[cls]; !ok {

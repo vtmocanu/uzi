@@ -288,6 +288,23 @@ func TestRunLogsCrossCheckDiagnosticMalformedProviderClass(t *testing.T) {
 	}
 }
 
+// Only the exact provider_class member supplies the class: encoding/json's case-insensitive
+// struct-tag match must not let a differently cased alias add or replace it (#4988).
+func TestRunLogsCrossCheckDiagnosticProviderClassExactMember(t *testing.T) {
+	const text = "Cross-check incomplete: provider reported an error."
+	for _, tc := range []struct{ name, raw, want string }{
+		{"alias-only", `{"event":"cross_check_diagnostic","text":"` + text + `","Provider_Class":"overloaded"}`, text},
+		{"upper-alias-only", `{"event":"cross_check_diagnostic","text":"` + text + `","PROVIDER_CLASS":"rate_limit"}`, text},
+		{"alias-after-exact", `{"event":"cross_check_diagnostic","text":"` + text + `","provider_class":"rate_limit","Provider_Class":"overloaded"}`, text + " (provider class: rate_limit)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if out, want := logsOutput(t, tc.raw), diagnosticHumanRow(statusMsg(1, tc.raw), tc.want); out != want {
+				t.Fatalf("got %q, want %q", out, want)
+			}
+		})
+	}
+}
+
 func TestRunLogsCrossCheckDiagnosticProviderClassWithoutText(t *testing.T) {
 	for i, raw := range []string{
 		`{"event":"cross_check_diagnostic","provider_class":"rate_limit","text":null}`,
