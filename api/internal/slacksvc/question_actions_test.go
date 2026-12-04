@@ -718,13 +718,17 @@ func (e *qEnv) meta(t *testing.T, mutate func(*ViewMetadata)) string {
 	return s
 }
 
-func choice(v ...string) slack.BlockAction {
+// radio is what Slack sends for a radio-buttons (single-select) element: only SelectedOption.
+// An empty value is no selection.
+func radio(v string) slack.BlockAction {
+	return slack.BlockAction{SelectedOption: slack.OptionBlockObject{Value: v}}
+}
+
+// checks is what Slack sends for a checkbox-group (multi-select) element: only SelectedOptions.
+func checks(v ...string) slack.BlockAction {
 	ba := slack.BlockAction{}
 	for _, s := range v {
 		ba.SelectedOptions = append(ba.SelectedOptions, slack.OptionBlockObject{Value: s})
-	}
-	if len(v) == 1 {
-		ba.SelectedOption = slack.OptionBlockObject{Value: v[0]}
 	}
 	return ba
 }
@@ -756,8 +760,8 @@ func vals(kv ...any) map[string]map[string]slack.BlockAction {
 func TestAnswerModalValidSubmissionSendsIndexAlignedAnswers(t *testing.T) {
 	e := newQEnv(t, qShapes()["two_questions"])
 	resp := e.submit(t, e.meta(t, nil), vals(
-		"q0_choice", choice("1"), "q0_text", textVal("  with TTL  "),
-		"q1_choice", choice("2", "0"), "q1_text", textVal(""),
+		"q0_choice", radio("1"), "q0_text", textVal("  with TTL  "),
+		"q1_choice", checks("2", "0"), "q1_text", textVal(""),
 	))
 	if !resp.isEmpty() {
 		t.Fatalf("a valid submission closes the modal: %+v", resp)
@@ -781,8 +785,8 @@ func TestAnswerModalValidSubmissionSendsIndexAlignedAnswers(t *testing.T) {
 func TestAnswerModalNeitherChoiceNorTextIsAFieldErrorOnThatQuestion(t *testing.T) {
 	e := newQEnv(t, qShapes()["two_questions"])
 	resp := e.submit(t, e.meta(t, nil), vals(
-		"q0_choice", choice("0"), "q0_text", textVal(""),
-		"q1_choice", choice(), "q1_text", textVal("   "),
+		"q0_choice", radio("0"), "q0_text", textVal(""),
+		"q1_choice", checks(), "q1_text", textVal("   "),
 	))
 	if resp.ResponseAction != "errors" || len(resp.Errors) != 1 || resp.Errors["q1_choice"] == "" {
 		t.Fatalf("response = %+v, want one error on q1_choice", resp)
@@ -803,12 +807,12 @@ func TestAnswerModalNeitherChoiceNorTextIsAFieldErrorOnThatQuestion(t *testing.T
 func TestAnswerModalTextBoundIsCountedInRunes(t *testing.T) {
 	e := newQEnv(t, qShapes()["single"])
 	over := strings.Repeat("é", 2001)
-	resp := e.submit(t, e.meta(t, nil), vals("q0_choice", choice("0"), "q0_text", textVal(over)))
+	resp := e.submit(t, e.meta(t, nil), vals("q0_choice", radio("0"), "q0_text", textVal(over)))
 	if resp.Errors["q0_text"] == "" || len(e.sub.answers) != 0 {
 		t.Fatalf("2001 runes must be a field error on q0_text with nothing submitted: %+v %+v", resp, e.sub.answers)
 	}
 	exact := strings.Repeat("é", 2000)
-	resp = e.submit(t, e.meta(t, nil), vals("q0_choice", choice("0"), "q0_text", textVal(exact)))
+	resp = e.submit(t, e.meta(t, nil), vals("q0_choice", radio("0"), "q0_text", textVal(exact)))
 	if !resp.isEmpty() || len(e.sub.answers) != 1 || !strings.HasSuffix(e.sub.answers[0].answers[0], exact) {
 		t.Fatalf("exactly 2000 runes is accepted untruncated: %+v %+v", resp, e.sub.answers)
 	}
@@ -817,9 +821,9 @@ func TestAnswerModalTextBoundIsCountedInRunes(t *testing.T) {
 // A forged option value is range-checked against the stored payload, never trusted.
 func TestAnswerModalForgedOptionValuesAreFieldErrors(t *testing.T) {
 	for name, c := range map[string]slack.BlockAction{
-		"index past the options": choice("7"),
-		"negative":               choice("-1"),
-		"not a number":           choice("Both; DROP"),
+		"index past the options": radio("7"),
+		"negative":               radio("-1"),
+		"not a number":           radio("Both; DROP"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newQEnv(t, qShapes()["single"])
@@ -830,14 +834,77 @@ func TestAnswerModalForgedOptionValuesAreFieldErrors(t *testing.T) {
 		})
 	}
 	// A single-select question never accepts two values; a repeated index is refused.
-	e := newQEnv(t, qShapes()["single"])
-	two := slack.BlockAction{SelectedOptions: []slack.OptionBlockObject{{Value: "0"}, {Value: "1"}}}
-	if resp := e.submit(t, e.meta(t, nil), vals("q0_choice", two, "q0_text", textVal(""))); resp.Errors["q0_choice"] == "" {
-		t.Fatalf("single-select with two values: %+v", resp)
+	const gone = "That choice is no longer available. Open the form again."
+	for name, c := range map[string]slack.BlockAction{
+		"two values":      checks("0", "1"),
+		"one array value": checks("0"),
+	} {
+		t.Run("single-select array "+name, func(t *testing.T) {
+			e := newQEnv(t, qShapes()["single"])
+			resp := e.submit(t, e.meta(t, nil), vals("q0_choice", c, "q0_text", textVal("my answer")))
+			if resp.Errors["q0_choice"] != gone || len(e.sub.answers) != 0 {
+				t.Fatalf("response = %+v, submits = %+v", resp, e.sub.answers)
+			}
+		})
 	}
 	em := newQEnv(t, qShapes()["multi_select"])
-	if resp := em.submit(t, em.meta(t, nil), vals("q0_choice", choice("1", "1"), "q0_text", textVal(""))); resp.Errors["q0_choice"] == "" {
+	if resp := em.submit(t, em.meta(t, nil), vals("q0_choice", checks("1", "1"), "q0_text", textVal(""))); resp.Errors["q0_choice"] == "" {
 		t.Fatalf("a repeated index: %+v", resp)
+	}
+}
+
+func TestAnswerModalSingleSelectValidShapesSubmit(t *testing.T) {
+	for name, vs := range map[string]map[string]map[string]slack.BlockAction{
+		"radio and text": vals("q0_choice", radio("0"), "q0_text", textVal("because")),
+		"text alone":     vals("q0_choice", radio(""), "q0_text", textVal("because")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newQEnv(t, qShapes()["single"])
+			resp := e.submit(t, e.meta(t, nil), vs)
+			if !resp.isEmpty() || len(e.sub.answers) != 1 {
+				t.Fatalf("resp = %+v, submits = %+v", resp, e.sub.answers)
+			}
+		})
+	}
+}
+
+func TestAnswerModalTotalTooLongNamesTheLimit(t *testing.T) {
+	e := newQEnv(t, qShapes()["single"])
+	e.sub.answerErr = &AnswerTotalTooLongError{Total: 40250, Limit: 40000}
+	resp := e.submit(t, e.meta(t, nil), vals("q0_choice", radio("0"), "q0_text", textVal("because")))
+	want := "Your answers come to about 40250 characters together, over the 40000-character limit for one submission. Remove about 250 characters and try again."
+	if resp.ResponseAction != "errors" || len(resp.Errors) != 1 || resp.Errors["q0_choice"] != want {
+		t.Fatalf("response = %+v, want q0_choice = %q", resp, want)
+	}
+	if len(e.poster.ephemerals) != 0 {
+		t.Fatalf("no notice expected: %+v", e.poster.ephemerals)
+	}
+	if len(e.sub.answers) != 1 {
+		t.Fatalf("service called %d times, want 1", len(e.sub.answers))
+	}
+}
+
+func TestQuestionCaptionNumbersMatchOneClickButtons(t *testing.T) {
+	p := runquestion.Payload{QuestionID: "q-1", Questions: []runquestion.Item{{
+		Question: "Pick", Options: []runquestion.Option{{Label: "A"}, {Label: ""}, {Label: "B", Description: "second"}},
+	}}}
+	blocks := questionThreadBlocks(qGoldenRun(), p, "https://uzi.example")
+	raw, err := json.Marshal(blocks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	if !strings.Contains(s, "• 1. A") || !strings.Contains(s, "• 2. B: second") {
+		t.Fatalf("caption not numbered: %s", s)
+	}
+	n := 0
+	for _, b := range actionButtons(blocks) {
+		if strings.HasPrefix(b.ActionID, "slack_q_option_") {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("option buttons = %d, want 2", n)
 	}
 }
 
@@ -869,7 +936,7 @@ func TestAnswerModalServiceErrorsAreFieldErrors(t *testing.T) {
 		t.Run(tc.err.Error(), func(t *testing.T) {
 			e := newQEnv(t, qShapes()["two_questions"])
 			e.sub.answerErr = tc.err
-			resp := e.submit(t, e.meta(t, nil), vals("q0_choice", choice("0"), "q0_text", textVal(""), "q1_choice", choice("0"), "q1_text", textVal("")))
+			resp := e.submit(t, e.meta(t, nil), vals("q0_choice", radio("0"), "q0_text", textVal(""), "q1_choice", checks("0"), "q1_text", textVal("")))
 			if resp.ResponseAction != "errors" || resp.Errors["q0_choice"] != tc.want || len(resp.Errors) != 1 {
 				t.Fatalf("response = %+v, want q0_choice = %q", resp, tc.want)
 			}
@@ -886,7 +953,7 @@ func TestAnswerModalServiceErrorsAreFieldErrors(t *testing.T) {
 func TestAnswerModalUncertainClosesAndNotifies(t *testing.T) {
 	e := newQEnv(t, qShapes()["single"])
 	e.sub.answerErr = ErrAnswerUncertain
-	resp := e.submit(t, e.meta(t, nil), vals("q0_choice", choice("0"), "q0_text", textVal("")))
+	resp := e.submit(t, e.meta(t, nil), vals("q0_choice", radio("0"), "q0_text", textVal("")))
 	if !resp.isEmpty() {
 		t.Fatalf("an uncertain submission closes the modal: %+v", resp)
 	}
@@ -927,7 +994,7 @@ func TestAnswerModalMetadataAndBindingChecks(t *testing.T) {
 			if tc.meta != nil {
 				meta = tc.meta(e)
 			}
-			resp := e.submit(t, meta, vals("q0_choice", choice("0"), "q0_text", textVal("")))
+			resp := e.submit(t, meta, vals("q0_choice", radio("0"), "q0_text", textVal("")))
 			if resp.ResponseAction != "errors" || resp.Errors["q0_choice"] != tc.want {
 				t.Fatalf("response = %+v, want q0_choice = %q", resp, tc.want)
 			}
@@ -943,7 +1010,7 @@ func TestAnswerModalIsRoutedByCallbackID(t *testing.T) {
 	router := ViewRouter{CallbackAnswer: e.qa}
 	resp := router.HandleViewSubmission(context.Background(), ViewSubmission{
 		SlackUserID: "Uauth", CallbackID: "uzi_answer", PrivateMetadata: e.meta(t, nil),
-		Values: vals("q0_choice", choice("1"), "q0_text", textVal("")),
+		Values: vals("q0_choice", radio("1"), "q0_text", textVal("")),
 	})
 	if !resp.isEmpty() || len(e.sub.answers) != 1 || e.sub.answers[0].answers[0] != "Both" {
 		t.Fatalf("resp=%+v answers=%+v", resp, e.sub.answers)
@@ -954,7 +1021,7 @@ func TestAnswerModalIsRoutedByCallbackID(t *testing.T) {
 // client sends), and the modal's submit carries no receipt label.
 func TestAnswerModalAnswersUseStoredLabelsAndNoReceiptLabel(t *testing.T) {
 	e := newQEnv(t, qShapes()["multi_select"])
-	forged := choice("0", "2")
+	forged := checks("0", "2")
 	for i := range forged.SelectedOptions {
 		forged.SelectedOptions[i].Text = &slack.TextBlockObject{Text: "FORGED"}
 	}
@@ -1005,7 +1072,7 @@ func TestQuestionNoticesAfterSubmitUseAFreshContext(t *testing.T) {
 					e.sub.answerErr = ErrAnswerUncertain
 				}
 				if viaModal {
-					e.submit(t, e.meta(t, nil), vals("q0_choice", choice("0"), "q0_text", textVal("")))
+					e.submit(t, e.meta(t, nil), vals("q0_choice", radio("0"), "q0_text", textVal("")))
 				} else {
 					e.press(t, "slack_q_option_0")
 				}
@@ -1030,7 +1097,7 @@ func TestAnswerModalRefusalPostsNoNoticeItself(t *testing.T) {
 	resp := e.qa.HandleViewSubmission(context.Background(), ViewSubmission{
 		SlackUserID: "Uauth", CallbackID: "uzi_answer", PrivateMetadata: e.meta(t, nil),
 		ReceivedAt: time.Unix(1_000, 0), // long past its deadline on the wall clock
-		Values:     vals("q0_choice", choice("0"), "q0_text", textVal("")),
+		Values:     vals("q0_choice", radio("0"), "q0_text", textVal("")),
 	})
 	if resp.ResponseAction != "errors" || len(e.poster.ephemerals) != 0 {
 		t.Fatalf("resp=%+v eph=%+v", resp, e.poster.ephemerals)
@@ -1078,7 +1145,7 @@ func TestSubmittedLabelIsTheRawLabel(t *testing.T) {
 	}
 	t.Run("modal", func(t *testing.T) {
 		e := newQEnv(t, build(true))
-		e.submit(t, e.meta(t, nil), vals("q0_choice", choice("0", "1"), "q0_text", textVal("")))
+		e.submit(t, e.meta(t, nil), vals("q0_choice", checks("0", "1"), "q0_text", textVal("")))
 		if len(e.sub.answers) != 1 || len(e.sub.answers[0].answers) != 1 || e.sub.answers[0].answers[0] != zwj+"; "+shy {
 			t.Fatalf("answers = %+v", e.sub.answers)
 		}
@@ -1198,7 +1265,7 @@ func TestAnswerModalOnAReparkedReorderedPayloadIsRefused(t *testing.T) {
 	e := newQEnv(t, qShapes()["single"])
 	meta := e.meta(t, nil) // the modal was rendered from the payload the owner saw
 	e.repark(t, reordered(e.payload))
-	resp := e.submit(t, meta, vals("q0_choice", choice("0"), "q0_text", textVal("")))
+	resp := e.submit(t, meta, vals("q0_choice", radio("0"), "q0_text", textVal("")))
 	if len(e.sub.answers) != 0 {
 		t.Fatalf("a modal rendered from an older payload must not submit: %+v", e.sub.answers)
 	}
@@ -1211,7 +1278,7 @@ func TestAnswerModalUnchangedPayloadStillSubmitsTheShownLabel(t *testing.T) {
 	e := newQEnv(t, qShapes()["single"])
 	meta := e.meta(t, nil)
 	e.repark(t, e.payload) // re-stored, unchanged: same digest
-	e.submit(t, meta, vals("q0_choice", choice("0"), "q0_text", textVal("")))
+	e.submit(t, meta, vals("q0_choice", radio("0"), "q0_text", textVal("")))
 	want := optionLabels(e.payload.Questions[0])[0]
 	if len(e.sub.answers) != 1 || len(e.sub.answers[0].answers) != 1 || e.sub.answers[0].answers[0] != want {
 		t.Fatalf("answers = %+v, want [%q]", e.sub.answers, want)

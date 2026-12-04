@@ -103,6 +103,13 @@ func TestAnswerOversizeLeavesNoReceiptLiveDB(t *testing.T) {
 	if !errors.Is(err, ErrInvalidAnswer) {
 		t.Fatalf("oversize answer error = %v, want ErrInvalidAnswer", err)
 	}
+	var tl *AnswerTotalTooLongError
+	if !errors.As(err, &tl) || tl.Total != maxAnswerTotalRunes+1 || tl.Limit != maxAnswerTotalRunes {
+		t.Fatalf("oversize answer error = %#v, want *AnswerTotalTooLongError total %d limit %d", err, maxAnswerTotalRunes+1, maxAnswerTotalRunes)
+	}
+	if want := "invalid answer: answers total 40001 runes, over the 40000-rune limit (largest is answer 1 of 1); shorten and resend"; err.Error() != want {
+		t.Fatalf("oversize answer text = %q, want %q", err.Error(), want)
+	}
 	a.wantCounts(t, "q-big", 0, 0)
 	if _, err := a.svc.SubmitAnswers(a.ctx, a.userID, a.run, "q-big", []string{"short"}, AnswerOptions{Mode: AnswerRequired}); err != nil {
 		t.Fatalf("a corrected retry must succeed: %v", err)

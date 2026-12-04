@@ -1154,8 +1154,7 @@ func submitAnswerOn(ctx context.Context, q answerInputWriter, run store.Run, bod
 		answers = append(answers, scrubbed)
 	}
 	if total > maxAnswerTotalRunes {
-		return SubmitInputResult{}, fmt.Errorf("%w: answers total %d runes, over the %d-rune limit (largest is answer %d of %d); shorten and resend",
-			ErrInvalidAnswer, total, maxAnswerTotalRunes, largest+1, len(answers))
+		return SubmitInputResult{}, &AnswerTotalTooLongError{Total: total, Limit: maxAnswerTotalRunes, Largest: largest + 1, Count: len(answers)}
 	}
 	// Re-encode from the server's own validated values rather than storing the
 	// caller's raw text, the same rule submitApproval follows: what the worker reads
@@ -1727,3 +1726,19 @@ func stopKindFor(kind string) string {
 		return ""
 	}
 }
+
+// AnswerTotalTooLongError is the ErrInvalidAnswer refusal for answers whose combined length
+// is over maxAnswerTotalRunes. It is typed so a caller (the Slack modal) can name the limit and
+// the overage; Error() is the text the HTTP 400 carries. Total and Limit are in runes, Largest is
+// the 1-based index of the longest answer.
+type AnswerTotalTooLongError struct {
+	Total, Limit, Largest, Count int
+}
+
+func (e *AnswerTotalTooLongError) Error() string {
+	return fmt.Sprintf("%s: answers total %d runes, over the %d-rune limit (largest is answer %d of %d); shorten and resend",
+		ErrInvalidAnswer.Error(), e.Total, e.Limit, e.Largest, e.Count)
+}
+
+// Unwrap keeps errors.Is(err, ErrInvalidAnswer) true.
+func (e *AnswerTotalTooLongError) Unwrap() error { return ErrInvalidAnswer }

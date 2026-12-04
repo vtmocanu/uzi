@@ -155,7 +155,7 @@ func TestGateModalRawLengthBound(t *testing.T) {
 func TestAnswerModalRawLengthBound(t *testing.T) {
 	e := newQEnv(t, qShapes()["single"])
 	padded := "  " + strings.Repeat("a", maxModalTextRunes-1) + "  "
-	resp := e.submit(t, e.meta(t, nil), vals("q0_choice", choice("0"), "q0_text", textVal(padded)))
+	resp := e.submit(t, e.meta(t, nil), vals("q0_choice", radio("0"), "q0_text", textVal(padded)))
 	if resp.Errors["q0_text"] != "Keep this to 2000 characters or fewer." || len(e.sub.answers) != 0 {
 		t.Fatalf("a padded over-limit value must be refused: %+v %+v", resp, e.sub.answers)
 	}

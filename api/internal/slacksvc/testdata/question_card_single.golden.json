@@ -10,7 +10,7 @@
     "type": "section",
     "text": {
       "type": "mrkdwn",
-      "text": "Scope\nShould retries also apply to system hooks, or only project webhooks?\nSuggested answers (or your own words):\n• Project webhooks only: keep it small\n• Both"
+      "text": "Scope\nShould retries also apply to system hooks, or only project webhooks?\nSuggested answers (or your own words):\n• 1. Project webhooks only: keep it small\n• 2. Both"
     }
   },
   {
