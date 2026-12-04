@@ -284,7 +284,8 @@ func (c *HTTPClient) SetWeeklyWarningMargin(ctx context.Context, marginPts int) 
 //
 // QuietStart and QuietEnd travel together: "HH:MM" each, or "" for both to turn quiet hours off.
 // omitempty on a pointer drops only a nil pointer, so a pointer to "" is still sent, which is what
-// turning quiet hours off needs.
+// turning quiet hours off needs. DigestAt works the same way: "HH:MM" sets the daily digest time and
+// a pointer to "" turns the digest off (the server reads "" like null).
 type SlackPrefsUpdate struct {
 	Outcome               *string `json:"outcome,omitempty"`
 	Progress              *string `json:"progress,omitempty"`
@@ -293,20 +294,46 @@ type SlackPrefsUpdate struct {
 	QuietStart            *string `json:"quiet_start,omitempty"`
 	QuietEnd              *string `json:"quiet_end,omitempty"`
 	DecisionsRespectQuiet *bool   `json:"decisions_respect_quiet,omitempty"`
+	DigestAt              *string `json:"digest_at,omitempty"`
 }
 
-func (c *HTTPClient) GetMySlackPrefs(ctx context.Context) (apitypes.SlackNotifyPrefsDTO, error) {
-	var out apitypes.SlackNotifyPrefsDTO
+// SlackPrefsReply is the GET and PUT /api/me/slack/prefs answer: the DTO plus whether the server
+// sent the digest_at key at all. The DTO alone cannot say: a JSON null (the digest is off) and an
+// absent key (a server that predates the daily digest) both leave DigestAt nil. Output that claims
+// "off" must check DigestReported first.
+type SlackPrefsReply struct {
+	apitypes.SlackNotifyPrefsDTO
+	DigestReported bool `json:"-"`
+}
+
+// UnmarshalJSON decodes the DTO and then probes the same body for the digest_at key, which is the
+// side decode that keeps null (off) apart from absent (an older server).
+func (r *SlackPrefsReply) UnmarshalJSON(b []byte) error {
+	var dto apitypes.SlackNotifyPrefsDTO
+	if err := json.Unmarshal(b, &dto); err != nil {
+		return err
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(b, &keys); err != nil {
+		return err
+	}
+	_, reported := keys["digest_at"]
+	*r = SlackPrefsReply{SlackNotifyPrefsDTO: dto, DigestReported: reported}
+	return nil
+}
+
+func (c *HTTPClient) GetMySlackPrefs(ctx context.Context) (SlackPrefsReply, error) {
+	var out SlackPrefsReply
 	if err := c.get(ctx, "/api/me/slack/prefs", &out); err != nil {
-		return apitypes.SlackNotifyPrefsDTO{}, err
+		return SlackPrefsReply{}, err
 	}
 	return out, nil
 }
 
-func (c *HTTPClient) SetMySlackPrefs(ctx context.Context, req SlackPrefsUpdate) (apitypes.SlackNotifyPrefsDTO, error) {
-	var out apitypes.SlackNotifyPrefsDTO
+func (c *HTTPClient) SetMySlackPrefs(ctx context.Context, req SlackPrefsUpdate) (SlackPrefsReply, error) {
+	var out SlackPrefsReply
 	if err := c.put(ctx, "/api/me/slack/prefs", req, &out); err != nil {
-		return apitypes.SlackNotifyPrefsDTO{}, err
+		return SlackPrefsReply{}, err
 	}
 	return out, nil
 }

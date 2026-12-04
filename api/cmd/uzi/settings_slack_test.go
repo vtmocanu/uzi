@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -32,6 +33,14 @@ func slackPrefsQuietFixture() *apitypes.SlackNotifyPrefsDTO {
 const slackUnaffectedText = "Not affected by the ping choices above: decisions, holds that need you, scope-capped completions, credential switches, account notices. " +
 	"Quiet hours can hold all but account notices until the window ends (decisions only with --decisions-respect-quiet).\n"
 
+// slackPrefsDigestFixture is slackPrefsQuietFixture with a daily digest at 08:30.
+func slackPrefsDigestFixture() *apitypes.SlackNotifyPrefsDTO {
+	p := slackPrefsQuietFixture()
+	at := "08:30"
+	p.DigestAt = &at
+	return p
+}
+
 const slackClassLines = "Run finished (outcome): ping me\n" +
 	"Progress: card only\n" +
 	"Health: ping me\n" +
@@ -46,6 +55,7 @@ func TestSettingsSlackGetText(t *testing.T) {
 	want := slackClassLines +
 		"Quiet hours: off\n" +
 		"Decisions wait during quiet hours: no\n" +
+		"Daily digest: off\n" +
 		"Time zone: UTC (Slack did not report a time zone)\n" +
 		slackUnaffectedText
 	if out != want {
@@ -69,23 +79,31 @@ func TestSettingsSlackGetQuietHours(t *testing.T) {
 		want  string
 	}{
 		{"window, decisions wait, zone from Slack", slackPrefsQuietFixture(),
-			"Quiet hours: 22:00–08:00\nDecisions wait during quiet hours: yes\nTime zone: Europe/Bucharest (from Slack)\n"},
+			"Quiet hours: 22:00–08:00\nDecisions wait during quiet hours: yes\nDaily digest: off\nTime zone: Europe/Bucharest (from Slack)\n"},
 		{"window, UTC fallback", func() *apitypes.SlackNotifyPrefsDTO {
 			p := slackPrefsQuietFixture()
 			p.DecisionsRespectQuiet, p.TZ, p.TZSource = false, "UTC", apitypes.SlackTZSourceUTCFallback
 			return p
-		}(), "Quiet hours: 22:00–08:00\nDecisions wait during quiet hours: no\nTime zone: UTC (Slack did not report a time zone)\n"},
+		}(), "Quiet hours: 22:00–08:00\nDecisions wait during quiet hours: no\nDaily digest: off\nTime zone: UTC (Slack did not report a time zone)\n"},
 		{"opted in while quiet hours are off", func() *apitypes.SlackNotifyPrefsDTO {
 			p := slackPrefsFixture()
 			p.DecisionsRespectQuiet = true
 			return p
-		}(), "Quiet hours: off\nDecisions wait during quiet hours: yes\nTime zone: UTC (Slack did not report a time zone)\n"},
+		}(), "Quiet hours: off\nDecisions wait during quiet hours: yes\nDaily digest: off\nTime zone: UTC (Slack did not report a time zone)\n"},
 		{"half-set window reads as off", halfSet,
-			"Quiet hours: off\nDecisions wait during quiet hours: yes\nTime zone: Europe/Bucharest (from Slack)\n"},
+			"Quiet hours: off\nDecisions wait during quiet hours: yes\nDaily digest: off\nTime zone: Europe/Bucharest (from Slack)\n"},
 		{"server that predates quiet hours prints no zone", legacy,
-			"Quiet hours: off\nDecisions wait during quiet hours: no\n"},
+			"Quiet hours: off\nDecisions wait during quiet hours: no\nDaily digest: off\n"},
 		{"unknown zone source still names the zone", unknownSource,
-			"Quiet hours: 22:00–08:00\nDecisions wait during quiet hours: yes\nTime zone: Europe/Bucharest\n"},
+			"Quiet hours: 22:00–08:00\nDecisions wait during quiet hours: yes\nDaily digest: off\nTime zone: Europe/Bucharest\n"},
+		{"digest time with the zone from Slack", slackPrefsDigestFixture(),
+			"Quiet hours: 22:00–08:00\nDecisions wait during quiet hours: yes\nDaily digest: 08:30\nTime zone: Europe/Bucharest (from Slack)\n"},
+		{"digest time while quiet hours are off, UTC fallback", func() *apitypes.SlackNotifyPrefsDTO {
+			p := slackPrefsFixture()
+			at := "07:05"
+			p.DigestAt = &at
+			return p
+		}(), "Quiet hours: off\nDecisions wait during quiet hours: no\nDaily digest: 07:05\nTime zone: UTC (Slack did not report a time zone)\n"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -106,23 +124,55 @@ func TestSettingsSlackGetJSON(t *testing.T) {
 	for name, fixture := range map[string]*apitypes.SlackNotifyPrefsDTO{
 		"quiet hours off": slackPrefsFixture(),
 		"quiet hours set": slackPrefsQuietFixture(),
+		"digest set":      slackPrefsDigestFixture(),
 	} {
 		fc := &uzicli.FakeClient{SlackPrefs: fixture}
 		out, stderr, code := runCLI(t, fakeEnv(fc), "settings", "slack", "get", "--json")
 		if code != 0 {
 			t.Fatalf("%s: exit %d: %s", name, code, stderr)
 		}
+		// DeepEqual, not !=: DigestAt is a pointer, and the values must match, not the addresses.
 		var got apitypes.SlackNotifyPrefsDTO
-		if err := json.Unmarshal([]byte(out), &got); err != nil || got != *fixture {
+		if err := json.Unmarshal([]byte(out), &got); err != nil || !reflect.DeepEqual(got, *fixture) {
 			t.Fatalf("%s: json = %q (%v)", name, out, err)
 		}
 	}
 	// The wire names are the server's, so a script can read them.
-	out, _, _ := runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: slackPrefsQuietFixture()}), "settings", "slack", "get", "--json")
-	for _, key := range []string{`"quiet_start": "22:00"`, `"quiet_end": "08:00"`, `"decisions_respect_quiet": true`, `"tz": "Europe/Bucharest"`, `"tz_source": "slack"`} {
+	out, _, _ := runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: slackPrefsDigestFixture()}), "settings", "slack", "get", "--json")
+	for _, key := range []string{`"quiet_start": "22:00"`, `"quiet_end": "08:00"`, `"decisions_respect_quiet": true`, `"digest_at": "08:30"`, `"tz": "Europe/Bucharest"`, `"tz_source": "slack"`} {
 		if !strings.Contains(out, key) {
 			t.Errorf("json lacks %s: %s", key, out)
 		}
+	}
+	// Digest off is a null, not a missing key.
+	out, _, _ = runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: slackPrefsFixture()}), "settings", "slack", "get", "--json")
+	if !strings.Contains(out, `"digest_at": null`) {
+		t.Errorf("digest off should print digest_at null: %s", out)
+	}
+	// A server that predates the digest sent no key, so the JSON has none either.
+	out, _, _ = runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: slackPrefsFixture(), SlackPrefsOmitDigest: true}), "settings", "slack", "get", "--json")
+	if strings.Contains(out, "digest_at") || !strings.Contains(out, `"tz_source": "utc_fallback"`) {
+		t.Errorf("older server json must omit digest_at and keep the rest: %s", out)
+	}
+}
+
+// get against a server that sends digest_at: null prints "off", and one that omits the key prints
+// no digest line at all (it never claims "off" for a server that does not know the digest).
+func TestSettingsSlackGetDigestLine(t *testing.T) {
+	out, _, code := runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: slackPrefsFixture()}), "settings", "slack", "get")
+	if code != 0 || !strings.Contains(out, "Daily digest: off\n") {
+		t.Fatalf("null digest_at: exit %d, output %q", code, out)
+	}
+	out, _, code = runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: slackPrefsDigestFixture()}), "settings", "slack", "get")
+	if code != 0 || !strings.Contains(out, "Daily digest: 08:30\nTime zone: Europe/Bucharest (from Slack)\n") {
+		t.Fatalf("digest time with its zone: exit %d, output %q", code, out)
+	}
+	out, _, code = runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: slackPrefsFixture(), SlackPrefsOmitDigest: true}), "settings", "slack", "get")
+	if code != 0 || strings.Contains(strings.ToLower(out), "digest") {
+		t.Fatalf("older server (no digest_at): exit %d, output must name no digest: %q", code, out)
+	}
+	if !strings.Contains(out, "Time zone: UTC (Slack did not report a time zone)\n") {
+		t.Errorf("the zone line must remain: %q", out)
 	}
 }
 
@@ -138,11 +188,24 @@ func TestSettingsSlackSetFlagMapping(t *testing.T) {
 	cardOnly, ping, off := "card_only", "ping", "off"
 	nightStart, nightEnd, dayStart, dayEnd, midnight, lastMinute, none := "22:00", "08:00", "08:00", "17:30", "00:00", "23:59", ""
 	yes, no := true, false
+	digestOnly, digestAt, digestMidnight, digestLast := "digest_only", "08:30", "00:00", "23:59"
 	cases := []struct {
 		name string
 		args []string
 		want uzicli.SlackPrefsUpdate
 	}{
+		{"automation digest-only", []string{"--automation", "digest-only"}, uzicli.SlackPrefsUpdate{Automation: &digestOnly}},
+		{"automation digest_only", []string{"--automation", "digest_only"}, uzicli.SlackPrefsUpdate{Automation: &digestOnly}},
+		{"automation digest-only mixed case", []string{"--automation", " Digest-Only "}, uzicli.SlackPrefsUpdate{Automation: &digestOnly}},
+		{"digest time", []string{"--digest", "08:30"}, uzicli.SlackPrefsUpdate{DigestAt: &digestAt}},
+		{"digest time with equals", []string{"--digest=08:30"}, uzicli.SlackPrefsUpdate{DigestAt: &digestAt}},
+		{"digest padded", []string{"--digest", " 08:30 "}, uzicli.SlackPrefsUpdate{DigestAt: &digestAt}},
+		{"digest midnight", []string{"--digest", "00:00"}, uzicli.SlackPrefsUpdate{DigestAt: &digestMidnight}},
+		{"digest last minute", []string{"--digest", "23:59"}, uzicli.SlackPrefsUpdate{DigestAt: &digestLast}},
+		{"digest off", []string{"--digest", "off"}, uzicli.SlackPrefsUpdate{DigestAt: &none}},
+		{"digest off mixed case", []string{"--digest", " OFF "}, uzicli.SlackPrefsUpdate{DigestAt: &none}},
+		{"digest-only automation with its time", []string{"--digest", "08:30", "--automation", "digest-only"},
+			uzicli.SlackPrefsUpdate{Automation: &digestOnly, DigestAt: &digestAt}},
 		{"outcome card-only", []string{"--outcome", "card-only"}, uzicli.SlackPrefsUpdate{Outcome: &cardOnly}},
 		{"outcome card_only", []string{"--outcome", "card_only"}, uzicli.SlackPrefsUpdate{Outcome: &cardOnly}},
 		{"progress ping", []string{"--progress", "ping"}, uzicli.SlackPrefsUpdate{Progress: &ping}},
@@ -168,7 +231,8 @@ func TestSettingsSlackSetFlagMapping(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			fc := &uzicli.FakeClient{}
+			// A digest time is on file, so the fake (like the server) accepts digest-only automation.
+			fc := &uzicli.FakeClient{SlackPrefs: slackPrefsDigestFixture()}
 			_, stderr, code := runCLI(t, fakeEnv(fc), append([]string{"settings", "slack", "set"}, c.args...)...)
 			if code != 0 {
 				t.Fatalf("exit %d: %s", code, stderr)
@@ -199,6 +263,11 @@ func TestSettingsSlackSetQuietWireBody(t *testing.T) {
 		{"opt-in on", []string{"--decisions-respect-quiet"}, `{"decisions_respect_quiet":true}`},
 		{"opt-in off", []string{"--decisions-respect-quiet=false"}, `{"decisions_respect_quiet":false}`},
 		{"class only sends no quiet field", []string{"--automation", "off"}, `{"automation":"off"}`},
+		{"digest time", []string{"--digest", "08:30"}, `{"digest_at":"08:30"}`},
+		// Off is sent as "": digest_at is omitted when nil, so a pointer to "" is what reaches the wire.
+		{"digest off", []string{"--digest", "off"}, `{"digest_at":""}`},
+		{"digest-only automation", []string{"--automation", "digest-only", "--digest", "08:30"}, `{"automation":"digest_only","digest_at":"08:30"}`},
+		{"no digest key when not passed", []string{"--quiet", "22:00-08:00"}, `{"quiet_start":"22:00","quiet_end":"08:00"}`},
 		{"all together", []string{"--quiet", "22:00-08:00", "--decisions-respect-quiet", "--outcome", "ping"},
 			`{"outcome":"ping","quiet_start":"22:00","quiet_end":"08:00","decisions_respect_quiet":true}`},
 	}
@@ -251,7 +320,6 @@ func TestSettingsSlackSetRejectsBeforeRequest(t *testing.T) {
 		{"--automation", "card_only"},
 		{"--outcome", "digest-only"},
 		{"--outcome", "digest_only"},
-		{"--automation", "digest-only"},
 		{"--health", ""},
 		{"--progress", "loud"},
 		// One bad value refuses the whole command, even beside a valid flag.
@@ -284,10 +352,20 @@ func TestSettingsSlackSetRejectsBeforeRequest(t *testing.T) {
 		{"--quiet", "22:00-22:00", "--outcome", "ping"},
 		{"--quiet", "22:00-08:00", "--outcome", "off"},
 		{"--decisions-respect-quiet", "--quiet", "22-08"},
-		// The daily digest arrives with #4850 M2, so its flag is refused until then.
-		{"--digest", "08:30"},
-		{"--digest", "off"},
-		{"--quiet", "22:00-08:00", "--digest", "08:30"},
+		// The daily digest: HH:MM, two digits each, 00:00 to 23:59, or off.
+		{"--digest", "8:30"},
+		{"--digest", "24:00"},
+		{"--digest", "12:60"},
+		{"--digest", "0830"},
+		{"--digest", "08:30-09:00"},
+		{"--digest", "08:30:00"},
+		{"--digest", "ab:cd"},
+		{"--digest", "on"},
+		{"--digest", ""},
+		{"--digest"},
+		// One bad value refuses the whole command, even beside a valid flag.
+		{"--digest", "25:00", "--outcome", "ping"},
+		{"--quiet", "22:00-08:00", "--digest", "8:30"},
 		{},
 	}
 	for _, args := range cases {
@@ -300,7 +378,7 @@ func TestSettingsSlackSetRejectsBeforeRequest(t *testing.T) {
 			t.Errorf("%v: request sent for invalid input (sets=%d gets=%d)", args, fc.SlackPrefsSets, fc.SlackPrefsGets)
 		}
 		if len(args) == 0 {
-			for _, flag := range []string{"--outcome", "--quiet", "--decisions-respect-quiet"} {
+			for _, flag := range []string{"--outcome", "--quiet", "--decisions-respect-quiet", "--digest"} {
 				if !strings.Contains(stderr, flag) {
 					t.Errorf("no-flag error should name %s: %q", flag, stderr)
 				}
@@ -328,6 +406,93 @@ func TestSettingsSlackSetQuietErrorMessages(t *testing.T) {
 	}
 }
 
+// A malformed --digest names the format the CLI accepts; a bad --automation lists all three values.
+func TestSettingsSlackSetDigestErrorMessages(t *testing.T) {
+	for _, c := range []struct{ flag, value, want string }{
+		{"--digest", "8:30", "HH:MM"},
+		{"--digest", "24:00", "or off"},
+		{"--automation", "card-only", "ping, off or digest-only"},
+	} {
+		_, stderr, code := runCLI(t, fakeEnv(&uzicli.FakeClient{}), "settings", "slack", "set", c.flag, c.value)
+		if code != uzicli.ExitUsage || !strings.Contains(stderr, c.flag) || !strings.Contains(stderr, c.want) {
+			t.Errorf("%s %q: exit %d, stderr %q (want %q)", c.flag, c.value, code, stderr, c.want)
+		}
+	}
+	// The help names the flag, and the empty-set message lists it.
+	out, _, code := runCLI(t, fakeEnv(&uzicli.FakeClient{}), "settings", "slack", "set", "--help")
+	if code != 0 || !strings.Contains(out, "--digest") || !strings.Contains(out, "ping, off or digest-only") {
+		t.Errorf("help lacks --digest or the automation choices: exit %d: %s", code, out)
+	}
+	_, stderr, _ := runCLI(t, fakeEnv(&uzicli.FakeClient{}), "settings", "slack", "set")
+	if !strings.Contains(stderr, "--decisions-respect-quiet or --digest") {
+		t.Errorf("nothing-to-set message must list --digest: %q", stderr)
+	}
+}
+
+// Setting the digest prints the stored result (its time and the zone), an omitted setting keeps its
+// stored value, and a digest time can be set together with digest-only automation.
+func TestSettingsSlackSetDigestRendersResult(t *testing.T) {
+	fc := &uzicli.FakeClient{SlackPrefs: slackPrefsFixture()}
+	out, stderr, code := runCLI(t, fakeEnv(fc), "settings", "slack", "set", "--digest", "08:30", "--automation", "digest-only")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	for _, line := range []string{"Automation: digest only\n", "Daily digest: 08:30\n", "Time zone: UTC (Slack did not report a time zone)\n"} {
+		if !strings.Contains(out, line) {
+			t.Errorf("output lacks %q: %s", line, out)
+		}
+	}
+	// Clearing the digest needs automation moved off digest-only first (or in the same command).
+	out, _, code = runCLI(t, fakeEnv(fc), "settings", "slack", "set", "--digest", "off", "--automation", "ping")
+	if code != 0 || !strings.Contains(out, "Daily digest: off\n") || !strings.Contains(out, "Automation: ping me\n") {
+		t.Fatalf("digest off: exit %d, output %q", code, out)
+	}
+	// --json carries the stored digest_at as the server's value.
+	jout, _, code := runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: slackPrefsFixture()}), "settings", "slack", "set", "--digest", "07:15", "--json")
+	var got apitypes.SlackNotifyPrefsDTO
+	if code != 0 || json.Unmarshal([]byte(jout), &got) != nil || got.DigestAt == nil || *got.DigestAt != "07:15" {
+		t.Fatalf("json exit %d: %s", code, jout)
+	}
+	// A server that predates the digest ignores digest_at and answers without it: no digest line.
+	out, _, code = runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: slackPrefsFixture(), SlackPrefsOmitDigest: true}), "settings", "slack", "set", "--digest", "08:30")
+	if code != 0 || strings.Contains(strings.ToLower(out), "digest") {
+		t.Fatalf("older server: exit %d, output must name no digest: %q", code, out)
+	}
+}
+
+// The server's two digest refusals reach the user verbatim on stderr, and the stored preferences
+// are left alone.
+func TestSettingsSlackSetSurfacesDigestRefusals(t *testing.T) {
+	cases := []struct {
+		name   string
+		stored func() *apitypes.SlackNotifyPrefsDTO
+		args   []string
+		want   string
+	}{
+		{"digest-only with no digest time", slackPrefsFixture, []string{"--automation", "digest-only"},
+			"Set a daily digest time before choosing Digest only for automation"},
+		{"turning the digest off under digest-only", func() *apitypes.SlackNotifyPrefsDTO {
+			p := slackPrefsDigestFixture()
+			p.Automation = apitypes.SlackNotifyDigestOnly
+			return p
+		}, []string{"--digest", "off"}, "Choose Ping me or Off for automation first"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			stored := c.stored()
+			before := *stored
+			fc := &uzicli.FakeClient{SlackPrefs: stored}
+			out, stderr, code := runCLI(t, fakeEnv(fc), append([]string{"settings", "slack", "set"}, c.args...)...)
+			if code == 0 || !strings.Contains(stderr, c.want) || out != "" {
+				t.Fatalf("exit %d, stdout %q, stderr %q (want %q)", code, out, stderr, c.want)
+			}
+			if !reflect.DeepEqual(*fc.SlackPrefs, before) {
+				t.Errorf("a refused update changed the stored prefs: %+v", *fc.SlackPrefs)
+			}
+		})
+	}
+}
+
 func TestSettingsSlackSetRendersResult(t *testing.T) {
 	// Stored prefs differ from the update so the output proves the reply is rendered, and an
 	// omitted class keeps its stored value.
@@ -343,6 +508,7 @@ func TestSettingsSlackSetRendersResult(t *testing.T) {
 		"Automation: off\n",
 		"Quiet hours: off\n",
 		"Decisions wait during quiet hours: no\n",
+		"Daily digest: off\n",
 		"Time zone: UTC (Slack did not report a time zone)\n",
 		"Not affected by the ping choices above: decisions,",
 	} {
@@ -360,7 +526,7 @@ func TestSettingsSlackSetRendersResult(t *testing.T) {
 	}
 	want := *slackPrefsFixture()
 	want.Outcome = "card_only"
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("json = %+v, want %+v", got, want)
 	}
 }
@@ -413,10 +579,11 @@ func TestSettingsSlackHostileValueIsSanitized(t *testing.T) {
 
 func TestSettingsSlackHostileQuietAndZoneAreSanitized(t *testing.T) {
 	hostile := "\x1b]8;;https://evil.example\x07link"
+	hostileDigest := "08:30" + hostile
 	for _, source := range []string{apitypes.SlackTZSourceSlack, "other"} {
 		fc := &uzicli.FakeClient{SlackPrefs: &apitypes.SlackNotifyPrefsDTO{
 			Outcome: "ping", Progress: "ping", Health: "ping", Automation: "ping",
-			QuietStart: "22:00" + hostile, QuietEnd: "08:00" + hostile, TZ: "Europe/" + hostile, TZSource: source,
+			QuietStart: "22:00" + hostile, QuietEnd: "08:00" + hostile, DigestAt: &hostileDigest, TZ: "Europe/" + hostile, TZSource: source,
 		}}
 		out, _, code := runCLI(t, fakeEnv(fc), "settings", "slack", "get")
 		if code != 0 || strings.ContainsAny(out, "\x1b\x07") {
@@ -435,7 +602,7 @@ func TestSettingsGetSlackSummaryLine(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
-	want := "Slack pings: run finished ping · progress card only · health ping · automation off\n"
+	want := "Slack pings: run finished ping · progress card only · health ping · automation off · daily digest off · time zone UTC (Slack reported none)\n"
 	if !strings.HasSuffix(out, "\n"+want) {
 		t.Fatalf("settings get lacks the Slack summary as its last line: %s", out)
 	}
@@ -445,9 +612,33 @@ func TestSettingsGetSlackSummaryLine(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
-	want = "Slack pings: run finished ping · progress card only · health ping · automation off · quiet hours 22:00–08:00\n"
+	want = "Slack pings: run finished ping · progress card only · health ping · automation off · quiet hours 22:00–08:00 · daily digest off · time zone Europe/Bucharest\n"
 	if !strings.HasSuffix(out, "\n"+want) {
 		t.Fatalf("settings get lacks the quiet hours in the Slack summary: %s", out)
+	}
+	// The digest time and its zone are named, even with quiet hours off.
+	digestOnly := slackPrefsDigestFixture()
+	digestOnly.QuietStart, digestOnly.QuietEnd = "", ""
+	fc = &uzicli.FakeClient{SlackPrefs: digestOnly, Effective: &apitypes.EffectiveSettingsDTO{}}
+	out, stderr, code = runCLI(t, fakeEnv(fc), "settings", "get")
+	if code != 0 || stderr != "" {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	want = "Slack pings: run finished ping · progress card only · health ping · automation off · daily digest 08:30 · time zone Europe/Bucharest\n"
+	if !strings.HasSuffix(out, "\n"+want) {
+		t.Fatalf("settings get lacks the digest time and zone in the Slack summary: %s", out)
+	}
+	// A server that omits digest_at gets no digest and no zone claim with quiet hours off, and the
+	// quiet window plus its zone when it is set.
+	fc = &uzicli.FakeClient{SlackPrefs: slackPrefsFixture(), SlackPrefsOmitDigest: true, Effective: &apitypes.EffectiveSettingsDTO{}}
+	out, _, code = runCLI(t, fakeEnv(fc), "settings", "get")
+	if code != 0 || !strings.HasSuffix(out, "\nSlack pings: run finished ping · progress card only · health ping · automation off\n") || strings.Contains(out, "digest") {
+		t.Fatalf("older server summary: exit %d: %s", code, out)
+	}
+	fc = &uzicli.FakeClient{SlackPrefs: slackPrefsQuietFixture(), SlackPrefsOmitDigest: true, Effective: &apitypes.EffectiveSettingsDTO{}}
+	out, _, code = runCLI(t, fakeEnv(fc), "settings", "get")
+	if code != 0 || !strings.HasSuffix(out, "automation off · quiet hours 22:00–08:00 · time zone Europe/Bucharest\n") || strings.Contains(out, "digest") {
+		t.Fatalf("older server summary with quiet hours: exit %d: %s", code, out)
 	}
 	optIn := slackPrefsFixture()
 	optIn.DecisionsRespectQuiet = true

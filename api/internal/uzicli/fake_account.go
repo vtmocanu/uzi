@@ -298,23 +298,34 @@ func (f *FakeClient) SetWeeklyWarningMargin(_ context.Context, marginPts int) (i
 }
 
 // GetMySlackPrefs serves SlackPrefs; unset it answers 404 like a server that predates the route.
-func (f *FakeClient) GetMySlackPrefs(context.Context) (apitypes.SlackNotifyPrefsDTO, error) {
+func (f *FakeClient) GetMySlackPrefs(context.Context) (SlackPrefsReply, error) {
 	f.SlackPrefsGets++
 	if f.SlackPrefsErr != nil {
-		return apitypes.SlackNotifyPrefsDTO{}, f.SlackPrefsErr
+		return SlackPrefsReply{}, f.SlackPrefsErr
 	}
 	if f.Err != nil {
-		return apitypes.SlackNotifyPrefsDTO{}, f.Err
+		return SlackPrefsReply{}, f.Err
 	}
 	if f.SlackPrefs == nil {
-		return apitypes.SlackNotifyPrefsDTO{}, Exitf(ExitNotFound, "not found")
+		return SlackPrefsReply{}, Exitf(ExitNotFound, "not found")
 	}
-	return *f.SlackPrefs, nil
+	return f.slackPrefsReply(*f.SlackPrefs), nil
+}
+
+// slackPrefsReply wraps stored prefs the way the wire does: digest_at is present unless the fake
+// models a server that predates the daily digest, which never sends it.
+func (f *FakeClient) slackPrefsReply(p apitypes.SlackNotifyPrefsDTO) SlackPrefsReply {
+	if f.SlackPrefsOmitDigest {
+		p.DigestAt = nil
+		return SlackPrefsReply{SlackNotifyPrefsDTO: p}
+	}
+	return SlackPrefsReply{SlackNotifyPrefsDTO: p, DigestReported: true}
 }
 
 // SetMySlackPrefs records the update, applies its non-nil fields to SlackPrefs (the defaults when
-// unset) and answers the result, like the server's partial update.
-func (f *FakeClient) SetMySlackPrefs(_ context.Context, req SlackPrefsUpdate) (apitypes.SlackNotifyPrefsDTO, error) {
+// unset) and answers the result, like the server's partial update. It refuses a final row that
+// pairs automation digest_only with no digest time, with the server's two messages.
+func (f *FakeClient) SetMySlackPrefs(_ context.Context, req SlackPrefsUpdate) (SlackPrefsReply, error) {
 	f.SlackPrefsSets++
 	f.LastSlackPrefsUpdate = SlackPrefsUpdate{
 		Outcome:               copyStrPtr(req.Outcome),
@@ -324,12 +335,13 @@ func (f *FakeClient) SetMySlackPrefs(_ context.Context, req SlackPrefsUpdate) (a
 		QuietStart:            copyStrPtr(req.QuietStart),
 		QuietEnd:              copyStrPtr(req.QuietEnd),
 		DecisionsRespectQuiet: copyBoolPtr(req.DecisionsRespectQuiet),
+		DigestAt:              copyStrPtr(req.DigestAt),
 	}
 	if f.SlackPrefsErr != nil {
-		return apitypes.SlackNotifyPrefsDTO{}, f.SlackPrefsErr
+		return SlackPrefsReply{}, f.SlackPrefsErr
 	}
 	if f.Err != nil {
-		return apitypes.SlackNotifyPrefsDTO{}, f.Err
+		return SlackPrefsReply{}, f.Err
 	}
 	cur := apitypes.DefaultSlackNotifyPrefs()
 	if f.SlackPrefs != nil {
@@ -356,8 +368,21 @@ func (f *FakeClient) SetMySlackPrefs(_ context.Context, req SlackPrefsUpdate) (a
 	if req.DecisionsRespectQuiet != nil {
 		cur.DecisionsRespectQuiet = *req.DecisionsRespectQuiet
 	}
+	if req.DigestAt != nil && !f.SlackPrefsOmitDigest {
+		cur.DigestAt = nil
+		if *req.DigestAt != "" {
+			at := *req.DigestAt
+			cur.DigestAt = &at
+		}
+	}
+	if cur.Automation == apitypes.SlackNotifyDigestOnly && cur.DigestAt == nil && !f.SlackPrefsOmitDigest {
+		if req.Automation != nil && *req.Automation == apitypes.SlackNotifyDigestOnly {
+			return SlackPrefsReply{}, Exitf(ExitUsage, "Set a daily digest time before choosing Digest only for automation")
+		}
+		return SlackPrefsReply{}, Exitf(ExitUsage, "Choose Ping me or Off for automation first")
+	}
 	f.SlackPrefs = &cur
-	return cur, nil
+	return f.slackPrefsReply(cur), nil
 }
 
 func copyStrPtr(p *string) *string {

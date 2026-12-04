@@ -28,7 +28,7 @@ var slackPrefClasses = []slackPrefClass{
 	{"outcome", "Run finished (outcome)", []string{apitypes.SlackNotifyPing, apitypes.SlackNotifyCardOnly}},
 	{"progress", "Progress", []string{apitypes.SlackNotifyPing, apitypes.SlackNotifyCardOnly}},
 	{"health", "Health", []string{apitypes.SlackNotifyPing, apitypes.SlackNotifyCardOnly}},
-	{"automation", "Automation", []string{apitypes.SlackNotifyPing, apitypes.SlackNotifyOff}},
+	{"automation", "Automation", []string{apitypes.SlackNotifyPing, apitypes.SlackNotifyOff, apitypes.SlackNotifyDigestOnly}},
 }
 
 // newSettingsSlackCmd is `uzi settings slack` (PRD #4849): read and set which Slack events ping you.
@@ -38,12 +38,15 @@ func newSettingsSlackCmd(env Env, gf *globalFlags) *cobra.Command {
 		Short: "Show or set which Slack events ping you",
 		Long: "Show or set which Slack events ping you. Each class is either ping (a Slack message\n" +
 			"that notifies you) or card only (the live run card updates quietly); automation can\n" +
-			"also be off. Decisions, holds that need you, scope-capped completions and credential\n" +
-			"switches are not affected by these choices, and account notices always post.\n\n" +
+			"also be off or digest only (held for the daily digest). Decisions, holds that need you,\n" +
+			"scope-capped completions and credential switches are not affected by these choices,\n" +
+			"and account notices always post.\n\n" +
 			"Quiet hours hold pings back until the window ends, then post one summary. They hold\n" +
 			"back holds that need you, scope-capped completions and credential switches too, and\n" +
 			"decisions only with --decisions-respect-quiet; account notices are never held. The\n" +
-			"window is read in your Slack time zone, or UTC when Slack did not report one.",
+			"window is read in your Slack time zone, or UTC when Slack did not report one.\n\n" +
+			"The daily digest posts one Slack summary at the time you set (--digest), read in the\n" +
+			"same time zone.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
@@ -72,19 +75,24 @@ func newSettingsSlackGetCmd(env Env, gf *globalFlags) *cobra.Command {
 
 func newSettingsSlackSetCmd(env Env, gf *globalFlags) *cobra.Command {
 	values := make(map[string]*string, len(slackPrefClasses))
-	var quiet string
+	var quiet, digest string
 	var decisionsRespectQuiet bool
 	cmd := &cobra.Command{
 		Use:   "set",
 		Short: "Set which Slack events ping you",
 		Long: "Set which Slack events ping you. Pass one or more flags; a setting you omit keeps its\n" +
 			"current value.\n\n" +
-			"--outcome, --progress and --health take ping or card-only. --automation takes ping or off.\n\n" +
+			"--outcome, --progress and --health take ping or card-only. --automation takes ping, off\n" +
+			"or digest-only (automation updates wait for the daily digest, so a digest time must be\n" +
+			"set first or in the same command).\n\n" +
 			"--quiet takes a window as HH:MM-HH:MM (24-hour, in your Slack time zone, for example\n" +
 			"22:00-08:00; it may cross midnight and the two times must differ; the en dash that get\n" +
 			"prints works too), or off to turn quiet hours off. --decisions-respect-quiet makes\n" +
 			"plans and questions that need you wait for the window to end too;\n" +
-			"--decisions-respect-quiet=false turns that off.",
+			"--decisions-respect-quiet=false turns that off.\n\n" +
+			"--digest takes the time of the daily digest as HH:MM (24-hour, in your Slack time zone,\n" +
+			"for example 08:30), or off to turn the digest off; while automation is digest-only, also\n" +
+			"pass --automation ping or off to turn the digest off.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var req uzicli.SlackPrefsUpdate
@@ -116,8 +124,16 @@ func newSettingsSlackSetCmd(env Env, gf *globalFlags) *cobra.Command {
 				req.DecisionsRespectQuiet = &v
 				changed++
 			}
+			if cmd.Flags().Changed("digest") {
+				at, err := parseSlackDigest(digest)
+				if err != nil {
+					return uzicli.Exitf(uzicli.ExitUsage, "%v", err)
+				}
+				req.DigestAt = &at
+				changed++
+			}
 			if changed == 0 {
-				return uzicli.Exitf(uzicli.ExitUsage, "nothing to set: pass at least one of --outcome, --progress, --health, --automation, --quiet or --decisions-respect-quiet")
+				return uzicli.Exitf(uzicli.ExitUsage, "nothing to set: pass at least one of --outcome, --progress, --health, --automation, --quiet, --decisions-respect-quiet or --digest")
 			}
 			c, err := env.client(gf)
 			if err != nil {
@@ -132,11 +148,26 @@ func newSettingsSlackSetCmd(env Env, gf *globalFlags) *cobra.Command {
 	}
 	for _, class := range slackPrefClasses {
 		values[class.flag] = new(string)
-		cmd.Flags().StringVar(values[class.flag], class.flag, "", "ping or "+slackPrefChoices(class)[1])
+		cmd.Flags().StringVar(values[class.flag], class.flag, "", slackChoicesText(slackPrefChoices(class)))
 	}
 	cmd.Flags().StringVar(&quiet, "quiet", "", "quiet hours as HH:MM-HH:MM in your Slack time zone (for example 22:00-08:00), or off")
 	cmd.Flags().BoolVar(&decisionsRespectQuiet, "decisions-respect-quiet", false, "let plans and questions that need you wait for quiet hours to end too (=false to turn off)")
+	cmd.Flags().StringVar(&digest, "digest", "", "daily digest time as HH:MM in your Slack time zone (for example 08:30), or off")
 	return cmd
+}
+
+// parseSlackDigest reads the --digest value: off (the empty string, which the server reads as
+// turning the daily digest off) or a time as exactly HH:MM, 00:00 to 23:59. The server
+// revalidates; this only gives the early, readable message before any request.
+func parseSlackDigest(s string) (string, error) {
+	v := strings.TrimSpace(s)
+	if strings.EqualFold(v, "off") {
+		return "", nil
+	}
+	if !validSlackClock(v) {
+		return "", fmt.Errorf("invalid --digest %q: use HH:MM in 24-hour time (for example 08:30), or off", s)
+	}
+	return v, nil
 }
 
 // parseSlackQuiet reads the --quiet value: off (both times empty, which turns quiet hours off) or
@@ -171,13 +202,22 @@ func validSlackClock(s string) bool {
 	return (s[0]-'0')*10+(s[1]-'0') < 24 && (s[3]-'0')*10+(s[4]-'0') < 60
 }
 
-// slackPrefChoices is the CLI spelling of a class's two values: card_only is shown as card-only.
+// slackPrefChoices is the CLI spelling of a class's values: card_only is shown as card-only and
+// digest_only as digest-only.
 func slackPrefChoices(class slackPrefClass) []string {
 	out := make([]string, len(class.allowed))
 	for i, v := range class.allowed {
 		out[i] = strings.ReplaceAll(v, "_", "-")
 	}
 	return out
+}
+
+// slackChoicesText joins choices for a message: "ping or card-only", "ping, off or digest-only".
+func slackChoicesText(choices []string) string {
+	if len(choices) < 2 {
+		return strings.Join(choices, "")
+	}
+	return strings.Join(choices[:len(choices)-1], ", ") + " or " + choices[len(choices)-1]
 }
 
 // parseSlackPrefValue maps the CLI spelling (card-only, also card_only) to the wire value and
@@ -190,8 +230,7 @@ func parseSlackPrefValue(class slackPrefClass, s string) (string, error) {
 			return a, nil
 		}
 	}
-	choices := slackPrefChoices(class)
-	return "", fmt.Errorf("invalid --%s %q: use %s or %s", class.flag, s, choices[0], choices[1])
+	return "", fmt.Errorf("invalid --%s %q: use %s", class.flag, s, slackChoicesText(slackPrefChoices(class)))
 }
 
 // slackPrefValues returns the DTO's value for each class, in slackPrefClasses order.
@@ -220,8 +259,17 @@ func slackQuietWords(p apitypes.SlackNotifyPrefsDTO) string {
 	return crossCheckPlain(p.QuietStart) + "–" + crossCheckPlain(p.QuietEnd)
 }
 
-// slackZoneLine says which time zone the quiet window is read in and where it came from. A server
-// that predates quiet hours reports neither a zone nor a source, so it prints no line.
+// slackDigestWords renders the daily digest time as "08:30", or "off" when it is not set.
+func slackDigestWords(p apitypes.SlackNotifyPrefsDTO) string {
+	if p.DigestAt == nil || *p.DigestAt == "" {
+		return "off"
+	}
+	return crossCheckPlain(*p.DigestAt)
+}
+
+// slackZoneLine says which time zone the quiet window and the daily digest are read in and where
+// it came from. A server that predates quiet hours reports neither a zone nor a source, so it
+// prints no line.
 func slackZoneLine(p apitypes.SlackNotifyPrefsDTO) string {
 	tz := crossCheckPlain(p.TZ)
 	if tz == "" {
@@ -239,12 +287,30 @@ func slackZoneLine(p apitypes.SlackNotifyPrefsDTO) string {
 	return "Time zone: " + tz
 }
 
+// slackZoneShort is the zone for the one-line summary: the zone name, with a note when it is the
+// UTC fallback. It is empty when the server reported no zone.
+func slackZoneShort(p apitypes.SlackNotifyPrefsDTO) string {
+	if p.TZSource == apitypes.SlackTZSourceUTCFallback {
+		return "UTC (Slack reported none)"
+	}
+	return crossCheckPlain(p.TZ)
+}
+
 // printSlackPrefs renders the preferences for `settings slack get` and `settings slack set`: the
-// DTO under --json, else one line per class, the quiet hours and their zone, and the line naming
-// what the class choices leave alone.
-func printSlackPrefs(p *uzicli.Printer, prefs apitypes.SlackNotifyPrefsDTO) error {
+// DTO under --json, else one line per class, the quiet hours, the daily digest and their zone, and
+// the line naming what the class choices leave alone. A server that did not send digest_at (one
+// that predates the daily digest) gets no digest line, in text and in JSON, rather than "off".
+func printSlackPrefs(p *uzicli.Printer, reply uzicli.SlackPrefsReply) error {
+	prefs := reply.SlackNotifyPrefsDTO
 	if p.Format == uzicli.FormatJSON {
-		return p.JSON(prefs)
+		if reply.DigestReported {
+			return p.JSON(prefs)
+		}
+		// The outer DigestAt shadows the embedded field and, nil under omitempty, drops the key.
+		return p.JSON(struct {
+			apitypes.SlackNotifyPrefsDTO
+			DigestAt *string `json:"digest_at,omitempty"`
+		}{SlackNotifyPrefsDTO: prefs})
 	}
 	for i, v := range slackPrefValues(prefs) {
 		word := slackValueWords(v)
@@ -259,6 +325,9 @@ func printSlackPrefs(p *uzicli.Printer, prefs apitypes.SlackNotifyPrefsDTO) erro
 		decisions = "yes"
 	}
 	p.Println("Decisions wait during quiet hours: " + decisions)
+	if reply.DigestReported {
+		p.Println("Daily digest: " + slackDigestWords(prefs))
+	}
 	if line := slackZoneLine(prefs); line != "" {
 		p.Println(line)
 	}
@@ -267,14 +336,25 @@ func printSlackPrefs(p *uzicli.Printer, prefs apitypes.SlackNotifyPrefsDTO) erro
 }
 
 // slackSummaryLine is the one-line form `settings get` appends. Quiet hours appear only when set.
-func slackSummaryLine(prefs apitypes.SlackNotifyPrefsDTO) string {
+// The daily digest (its time, or off) and the zone it is read in appear when the server sent
+// digest_at; a server that did not gets neither, so the line never claims a digest state it did
+// not report.
+func slackSummaryLine(reply uzicli.SlackPrefsReply) string {
+	prefs := reply.SlackNotifyPrefsDTO
 	names := []string{"run finished", "progress", "health", "automation"}
-	parts := make([]string, 0, len(names)+1)
+	parts := make([]string, 0, len(names)+3)
 	for i, v := range slackPrefValues(prefs) {
 		parts = append(parts, names[i]+" "+slackValueWords(v))
 	}
-	if quiet := slackQuietWords(prefs); quiet != "off" {
+	quiet := slackQuietWords(prefs)
+	if quiet != "off" {
 		parts = append(parts, "quiet hours "+quiet)
+	}
+	if reply.DigestReported {
+		parts = append(parts, "daily digest "+slackDigestWords(prefs))
+	}
+	if zone := slackZoneShort(prefs); zone != "" && (quiet != "off" || reply.DigestReported) {
+		parts = append(parts, "time zone "+zone)
 	}
 	return "Slack pings: " + strings.Join(parts, " · ")
 }
