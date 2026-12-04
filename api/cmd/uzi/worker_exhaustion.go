@@ -191,6 +191,11 @@ var (
 	remediationVariableRE = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,127}$`)
 )
 
+// remediationMoreMax mirrors the api's recoveryWaitEvidenceMaxMore in
+// api/internal/workersvc/recovery_wait_evidence.go: a larger further-findings count is out of range
+// and is not shown.
+const remediationMoreMax = 999
+
 // remediationEvidenceApplies reports the only park that carries remediation evidence: a run held
 // at retained_recovery_adoption_failed with the secret_remediation_active or
 // remediation_proof_unknown detail. Every other park keeps its generic copy.
@@ -287,7 +292,7 @@ func remediationFindingLine(reason string, f *apitypes.RecoveryWaitFindingDTO) s
 			parts = append(parts, qualifier)
 		}
 		parts = append(parts, remediationPathWithheldCopy)
-		if f.More != nil && *f.More >= 1 {
+		if f.More != nil && *f.More >= 1 && *f.More <= remediationMoreMax {
 			parts = append(parts, "and "+itoa(*f.More)+" more")
 		}
 		return strings.Join(parts, remediationJoin)

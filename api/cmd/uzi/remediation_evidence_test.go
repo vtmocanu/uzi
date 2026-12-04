@@ -143,6 +143,10 @@ func TestRemediationFindingLines(t *testing.T) {
 			gl + " · " + at + " · commit returned by object-history lookup · path withheld · and 3 more"},
 		{"more zero is not shown", "finding_on_source", recoveryDetailSecretRemediationActive, withMore(gitleaksFinding("commit_hit"), 0),
 			gl + " · " + at + " · path withheld"},
+		{"more 999 is shown", "finding_on_source", recoveryDetailSecretRemediationActive, withMore(gitleaksFinding("commit_hit"), 999),
+			gl + " · " + at + " · path withheld · and 999 more"},
+		{"more over the bound is not shown", "finding_on_source", recoveryDetailSecretRemediationActive, withMore(gitleaksFinding("commit_hit"), 1000),
+			gl + " · " + at + " · path withheld"},
 		{"restricted reachable with detector", "restricted_root_reachable", recoveryDetailSecretRemediationActive, gitleaksFinding("object_history"),
 			"restricted commit 0123456789ab · earlier finding: " + gl + " · commit returned by object-history lookup · path withheld"},
 		{"restricted related tip with detector and no qualifier", "restricted_root_on_related_tip", recoveryDetailSecretRemediationActive,
@@ -168,6 +172,30 @@ func TestRemediationFindingLines(t *testing.T) {
 				t.Errorf("TUI pane %q lacks %q", recoveryDecisionTUILines(r), tc.want)
 			}
 		})
+	}
+}
+
+// The further-findings count is bounded the same way on every surface the CLI prints.
+func TestRemediationFindingMoreBoundAllSurfaces(t *testing.T) {
+	for _, tc := range []struct {
+		n       int
+		present bool
+	}{{1000, false}, {999, true}} {
+		tail := "and " + itoa(tc.n) + " more"
+		r := remediationRun(recoveryDetailSecretRemediationActive, "finding_on_source", withMore(gitleaksFinding("commit_hit"), tc.n))
+		row, ok := remediationRowValue(r, "REMEDIATION_FINDING")
+		if !ok {
+			t.Fatalf("more %d: REMEDIATION_FINDING row missing", tc.n)
+		}
+		for name, text := range map[string]string{
+			"row":   row,
+			"lines": strings.Join(remediationEvidenceLines(r), "\n"),
+			"tui":   flatTUI(r),
+		} {
+			if got := strings.Contains(text, tail); got != tc.present {
+				t.Errorf("more %d: %s contains %q = %v, want %v (%q)", tc.n, name, tail, got, tc.present, text)
+			}
+		}
 	}
 }
 

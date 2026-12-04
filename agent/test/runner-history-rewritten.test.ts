@@ -348,7 +348,7 @@ describe("RunRunner — post-bridge secret scan (PRD #1416 MR-rework)", () => {
     const reason = failed.failure_reason ?? "";
     assert.doesNotMatch(reason, /GH013/, "the gitlab reason is forge-neutral: no GH013");
     assert.doesNotMatch(reason, /GitHub Push Protection/i, "the gitlab reason is forge-neutral: no GitHub Push Protection");
-    assert.match(reason, /pre-push secret scan \(gitleaks default ruleset\) flagged/i, "the reason cites the pre-push scan");
+    assert.match(reason, /pre-push secret scan \(Gitleaks rules and exact-value matches\) flagged/i, "the reason cites the pre-push scan");
   });
 
   it("(GitLab) the post-bridge block withholds a secret-shaped filename the path scan flags (issue #1932 B2)", async () => {
@@ -407,7 +407,7 @@ describe("RunRunner — post-bridge secret scan (PRD #1416 MR-rework)", () => {
       /GitHub Push Protection/i,
       "an omitted forge_type reason is forge-neutral: no GitHub Push Protection",
     );
-    assert.match(reason, /pre-push secret scan \(gitleaks default ruleset\) flagged/i, "the reason cites the pre-push scan");
+    assert.match(reason, /pre-push secret scan \(Gitleaks rules and exact-value matches\) flagged/i, "the reason cites the pre-push scan");
   });
 
   it("(GitHub, plain path) the post-bridge re-scan blocks a secret the top scan failed open on", async () => {
