@@ -1654,7 +1654,7 @@ for (const stage of ["plan", "code"] as const) {
      else r.terminal(emit, stage === "code" ? '{"findings":[]}' : verdict);
     },
    });
-   const result = await diagnosticScenario(stage, "codex", { modelTimeoutMs: mode === "budgetRunnerDeadline" ? 250 : undefined,
+   const result = await diagnosticScenario(stage, "codex", { modelTimeoutMs: mode === "budgetRunnerDeadline" ? 2000 : undefined,
     model: (client, log) => {
      const inner = new CodexCrossCheck(client, log, r.deps);
      return { run: (c, co, h, signal, ...rest) => {
