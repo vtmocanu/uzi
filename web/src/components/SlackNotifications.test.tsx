@@ -817,6 +817,33 @@ describe("SlackNotifications daily digest (#4850 M2)", () => {
     await waitFor(async () => expect((await digestSwitch()).getAttribute("aria-checked")).toBe("false"));
   });
 
+  it("says before the click that Digest only keeps the digest on, only while the saved Automation is Digest only", async () => {
+    const locked = "Automation is set to Digest only, so the digest stays on until you change it.";
+    serve({ digest_at: "08:30", automation: "digest_only" });
+    renderCard();
+    const toggle = await digestSwitch();
+    const note = document.getElementById("slack-digest-locked") as HTMLElement;
+    expect(note.textContent).toBe(locked);
+    // The switch's description carries it, so a screen reader hears it before toggling.
+    expect(toggle.getAttribute("aria-describedby")).toBe("slack-digest-hint slack-digest-locked");
+    // Once Automation is saved as Ping me, the note goes and the switch describes only the hint.
+    fireEvent.change(await automation(), { target: { value: "ping" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ automation: "ping" }));
+    await waitFor(() => expect(document.getElementById("slack-digest-locked")).toBeNull());
+    expect((await digestSwitch()).getAttribute("aria-describedby")).toBe("slack-digest-hint");
+    expect(screen.queryByText(locked)).toBeNull();
+  });
+
+  it("does not show the Digest only note while Automation is Ping me or Off", async () => {
+    for (const value of ["ping", "off"] as const) {
+      serve({ digest_at: "08:30", automation: value });
+      const { unmount } = renderCard();
+      expect((await digestSwitch()).getAttribute("aria-describedby")).toBe("slack-digest-hint");
+      expect(document.getElementById("slack-digest-locked")).toBeNull();
+      unmount();
+    }
+  });
+
   it("surfaces the server's refusal when turning the digest off, and keeps it on", async () => {
     // The page still shows Ping me, but another tab chose Digest only meanwhile.
     serve({ digest_at: "08:30" });
@@ -892,7 +919,7 @@ describe("SlackNotifications daily digest (#4850 M2)", () => {
     expect(document.getElementById("slack-digest-zone")?.textContent).toBe(
       "The digest time uses your Slack time zone: Europe/Bucharest.",
     );
-    expect(container.textContent).not.toContain("The digest time is using UTC");
+    expect(container.textContent).not.toContain("The digest time uses UTC");
   });
 
   it("says the digest time is UTC when Slack reported no zone, with quiet hours off", async () => {
@@ -901,7 +928,7 @@ describe("SlackNotifications daily digest (#4850 M2)", () => {
     expect((await screen.findByRole("switch", { name: "Quiet hours" })).getAttribute("aria-checked")).toBe("false");
     fireEvent.click(await digestSwitch());
     const zone = document.getElementById("slack-digest-zone") as HTMLElement;
-    expect(zone.textContent).toBe("The digest time is using UTC: Slack did not report a time zone.");
+    expect(zone.textContent).toBe("The digest time uses UTC: Slack did not report a time zone.");
     expect(digestInput().getAttribute("aria-describedby")).toBe("slack-digest-zone");
   });
 

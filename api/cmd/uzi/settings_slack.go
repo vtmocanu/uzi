@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -141,6 +142,11 @@ func newSettingsSlackSetCmd(env Env, gf *globalFlags) *cobra.Command {
 			}
 			prefs, err := c.SetMySlackPrefs(cmd.Context(), req)
 			if err != nil {
+				var xe *uzicli.ExitError
+				if req.DigestAt != nil && errors.As(err, &xe) && xe.Code == uzicli.ExitUsage && xe.Error() == "invalid request body" {
+					// A server that predates the daily digest rejects the unknown digest_at key.
+					return uzicli.Exitf(uzicli.ExitUsage, "%s (the server may predate the daily digest: update it to use --digest)", xe.Error())
+				}
 				return err
 			}
 			return printSlackPrefs(env.printer(gf), prefs)
@@ -336,9 +342,9 @@ func printSlackPrefs(p *uzicli.Printer, reply uzicli.SlackPrefsReply) error {
 }
 
 // slackSummaryLine is the one-line form `settings get` appends. Quiet hours appear only when set.
-// The daily digest (its time, or off) and the zone it is read in appear when the server sent
-// digest_at; a server that did not gets neither, so the line never claims a digest state it did
-// not report.
+// The daily digest (its time, or off) appears when the server sent digest_at; a server that did not
+// gets no digest part, so the line never claims a digest state it did not report. The zone appears
+// only when it changes what the line means: quiet hours are set or a digest time is set.
 func slackSummaryLine(reply uzicli.SlackPrefsReply) string {
 	prefs := reply.SlackNotifyPrefsDTO
 	names := []string{"run finished", "progress", "health", "automation"}
@@ -353,7 +359,8 @@ func slackSummaryLine(reply uzicli.SlackPrefsReply) string {
 	if reply.DigestReported {
 		parts = append(parts, "daily digest "+slackDigestWords(prefs))
 	}
-	if zone := slackZoneShort(prefs); zone != "" && (quiet != "off" || reply.DigestReported) {
+	digestSet := reply.DigestReported && slackDigestWords(prefs) != "off"
+	if zone := slackZoneShort(prefs); zone != "" && (quiet != "off" || digestSet) {
 		parts = append(parts, "time zone "+zone)
 	}
 	return "Slack pings: " + strings.Join(parts, " · ")

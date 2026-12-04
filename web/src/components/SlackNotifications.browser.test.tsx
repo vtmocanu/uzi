@@ -83,7 +83,8 @@ it.each([
   await userEvent.keyboard("{Enter}");
   await waitFor(() => expect(api.setMySlackPrefs).toHaveBeenCalledExactlyOnceWith({ digest_at: "09:15" }));
   await waitFor(() => expect(save.parentElement?.textContent).toContain("Saved"));
-  // Save stays focused through its own save (aria-disabled, never natively disabled).
+  // Save still has focus once its save has finished: the saved, unchanged draft marks it
+  // aria-disabled, never natively disabled, so the browser does not blur it.
   expect(document.activeElement).toBe(save);
   const zone = document.getElementById("slack-digest-zone")!;
   expect(zone.textContent).toBe("The digest time uses your Slack time zone: Europe/Bucharest.");
@@ -119,6 +120,12 @@ it("shows the refusal when the digest is turned off while Automation is Digest o
   serve({ digest_at: "08:30", automation: "digest_only" });
   renderCard();
   const toggle = await digestSwitch();
+  // Said before the click, beside the switch, and part of its description.
+  const note = document.getElementById("slack-digest-locked")!;
+  expect(note.textContent).toBe("Automation is set to Digest only, so the digest stays on until you change it.");
+  expect(note.getBoundingClientRect().height).toBeGreaterThan(0);
+  expect(note.getBoundingClientRect().right).toBeLessThanOrEqual(390);
+  expect(toggle.getAttribute("aria-describedby")).toBe("slack-digest-hint slack-digest-locked");
   toggle.focus();
   await userEvent.keyboard("{Enter}");
   const alert = await screen.findByRole("alert");
@@ -137,7 +144,7 @@ it("says the digest time is UTC beside the digest row while quiet hours are off"
   expect((await screen.findByRole("switch", { name: "Quiet hours" })).getAttribute("aria-checked")).toBe("false");
   await digestSwitch();
   const zone = document.getElementById("slack-digest-zone")!;
-  expect(zone.textContent).toBe("The digest time is using UTC: Slack did not report a time zone.");
+  expect(zone.textContent).toBe("The digest time uses UTC: Slack did not report a time zone.");
   const rect = zone.getBoundingClientRect();
   expect(rect.height).toBeGreaterThan(0);
   expect(rect.right).toBeLessThanOrEqual(390);

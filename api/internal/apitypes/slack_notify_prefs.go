@@ -39,7 +39,8 @@ const (
 //
 // DigestAt is the daily digest time, an "HH:MM" wall-clock time in the owner's zone, or nil (JSON
 // null) when the digest is off. The key is always present in a response from this server; a client
-// reading an older server sees it absent and treats that as off. It is set in a PUT with the same
+// reading an older server sees it absent, which is not the same as off: the CLI prints no digest
+// line and the web hides the digest row. It is set in a PUT with the same
 // "HH:MM" form, cleared with null or "", and kept by omitting the key.
 type SlackNotifyPrefsDTO struct {
 	Outcome               string  `json:"outcome"`

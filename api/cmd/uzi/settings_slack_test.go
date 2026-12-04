@@ -453,10 +453,23 @@ func TestSettingsSlackSetDigestRendersResult(t *testing.T) {
 	if code != 0 || json.Unmarshal([]byte(jout), &got) != nil || got.DigestAt == nil || *got.DigestAt != "07:15" {
 		t.Fatalf("json exit %d: %s", code, jout)
 	}
-	// A server that predates the digest ignores digest_at and answers without it: no digest line.
-	out, _, code = runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: slackPrefsFixture(), SlackPrefsOmitDigest: true}), "settings", "slack", "set", "--digest", "08:30")
+	// A server that predates the digest decodes the body strictly: digest_at is a 400, so the CLI
+	// exits 2 with the server's text plus a hint that the server may be old, and stores nothing.
+	old := &uzicli.FakeClient{SlackPrefs: slackPrefsFixture(), SlackPrefsOmitDigest: true}
+	out, stderr, code = runCLI(t, fakeEnv(old), "settings", "slack", "set", "--digest", "08:30")
+	if code != uzicli.ExitUsage || out != "" || !strings.Contains(stderr, "invalid request body") || !strings.Contains(stderr, "predate the daily digest") {
+		t.Fatalf("older server --digest: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	// It does not know digest_only either: the server's automation refusal reaches the user as is,
+	// without the digest hint (the CLI sent no digest_at).
+	out, stderr, code = runCLI(t, fakeEnv(old), "settings", "slack", "set", "--automation", "digest-only")
+	if code != uzicli.ExitUsage || out != "" || !strings.Contains(stderr, "automation must be one of: ping, off") || strings.Contains(stderr, "predate") {
+		t.Fatalf("older server digest-only: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	// A setting it does know still works, and its answer carries no digest line.
+	out, _, code = runCLI(t, fakeEnv(old), "settings", "slack", "set", "--automation", "ping")
 	if code != 0 || strings.Contains(strings.ToLower(out), "digest") {
-		t.Fatalf("older server: exit %d, output must name no digest: %q", code, out)
+		t.Fatalf("older server --automation ping: exit %d, output must name no digest: %q", code, out)
 	}
 }
 
@@ -602,8 +615,9 @@ func TestSettingsGetSlackSummaryLine(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
-	want := "Slack pings: run finished ping · progress card only · health ping · automation off · daily digest off · time zone UTC (Slack reported none)\n"
-	if !strings.HasSuffix(out, "\n"+want) {
+	// With quiet hours and the digest both off, the zone is left out: it reads nothing.
+	want := "Slack pings: run finished ping · progress card only · health ping · automation off · daily digest off\n"
+	if !strings.HasSuffix(out, "\n"+want) || strings.Contains(out, "time zone") {
 		t.Fatalf("settings get lacks the Slack summary as its last line: %s", out)
 	}
 	// Quiet hours, when set, are named at the end of the line; the decisions opt-in alone is not.

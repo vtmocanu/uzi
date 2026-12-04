@@ -177,7 +177,8 @@ const PREF_ROWS: { key: ClassPrefKey; label: string; hint: string; options: Pref
   },
 ];
 
-// Automation's options on a server that knows the daily digest, in the mock's order.
+// Automation's options on a server that knows the daily digest, in the order the design mock
+// shows them (prds/mockups/4845-slack-live-run-card.html).
 const AUTOMATION_WITH_DIGEST: PrefOption[] = [
   { value: "ping", label: "Ping me" },
   { value: "digest_only", label: "Digest only" },
@@ -495,6 +496,9 @@ export function SlackNotifications() {
   const digestSaveBlocked = prefsDisabled || !digestDirty || digestInvalid !== "";
   // Digest only follows the SAVED digest time, like the decision opt-in follows the saved window.
   const hasSavedDigest = savedDigest !== null;
+  // While the saved Automation is Digest only, turning the digest off is refused (toggleDigest),
+  // so the digest row says so before the click rather than only after it.
+  const digestLockedByAutomation = prefs?.automation === "digest_only";
   const zoneIsSlack = prefs?.tz_source === "slack";
 
   return (
@@ -768,12 +772,19 @@ export function SlackNotifications() {
                     your usage over the last 7 days. A day with nothing to report sends none.
                     Automation set to Digest only waits for it instead of pinging.
                   </p>
+                  {digestLockedByAutomation && (
+                    <p id="slack-digest-locked" className="mt-1 max-w-prose text-xs text-muted">
+                      Automation is set to Digest only, so the digest stays on until you change it.
+                    </p>
+                  )}
                 </div>
                 <div className="flex items-center gap-2 pt-0.5">
                   {saving === "digestOff" && <span className="text-xs text-muted">Saving…</span>}
                   <Toggle
                     label="Daily digest"
-                    aria-describedby="slack-digest-hint"
+                    aria-describedby={
+                      digestLockedByAutomation ? "slack-digest-hint slack-digest-locked" : "slack-digest-hint"
+                    }
                     checked={digestOn}
                     disabled={prefsDisabled}
                     focusableWhenDisabled={!prefsLocked}
@@ -834,7 +845,7 @@ export function SlackNotifications() {
               <p id="slack-digest-zone" className="text-xs text-muted">
                 {zoneIsSlack
                   ? `The digest time uses your Slack time zone: ${prefs.tz}.`
-                  : "The digest time is using UTC: Slack did not report a time zone."}
+                  : "The digest time uses UTC: Slack did not report a time zone."}
               </p>
 
               {digestError && <Alert message={digestError} />}

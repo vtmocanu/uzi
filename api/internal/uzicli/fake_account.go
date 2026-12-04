@@ -343,6 +343,16 @@ func (f *FakeClient) SetMySlackPrefs(_ context.Context, req SlackPrefsUpdate) (S
 	if f.Err != nil {
 		return SlackPrefsReply{}, f.Err
 	}
+	if f.SlackPrefsOmitDigest {
+		// A server that predates the daily digest decodes the body strictly, so the unknown
+		// digest_at key is a 400, and its automation check does not know digest_only.
+		if req.DigestAt != nil {
+			return SlackPrefsReply{}, Exitf(ExitUsage, "invalid request body")
+		}
+		if req.Automation != nil && *req.Automation == apitypes.SlackNotifyDigestOnly {
+			return SlackPrefsReply{}, Exitf(ExitUsage, "automation must be one of: ping, off")
+		}
+	}
 	cur := apitypes.DefaultSlackNotifyPrefs()
 	if f.SlackPrefs != nil {
 		cur = *f.SlackPrefs
@@ -368,14 +378,14 @@ func (f *FakeClient) SetMySlackPrefs(_ context.Context, req SlackPrefsUpdate) (S
 	if req.DecisionsRespectQuiet != nil {
 		cur.DecisionsRespectQuiet = *req.DecisionsRespectQuiet
 	}
-	if req.DigestAt != nil && !f.SlackPrefsOmitDigest {
+	if req.DigestAt != nil {
 		cur.DigestAt = nil
 		if *req.DigestAt != "" {
 			at := *req.DigestAt
 			cur.DigestAt = &at
 		}
 	}
-	if cur.Automation == apitypes.SlackNotifyDigestOnly && cur.DigestAt == nil && !f.SlackPrefsOmitDigest {
+	if cur.Automation == apitypes.SlackNotifyDigestOnly && cur.DigestAt == nil {
 		if req.Automation != nil && *req.Automation == apitypes.SlackNotifyDigestOnly {
 			return SlackPrefsReply{}, Exitf(ExitUsage, "Set a daily digest time before choosing Digest only for automation")
 		}
