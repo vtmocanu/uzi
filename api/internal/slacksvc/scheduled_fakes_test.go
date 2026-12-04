@@ -86,8 +86,18 @@ type fakeSched struct {
 	mu       sync.Mutex
 	ctxRow   store.GetSlackNotifyContextRow
 	ctxReads int
-	items    []*fsItem
-	sends    []*fsSend
+	// ctxByUser overrides ctxRow for an owner (the digest scan tests several owners).
+	ctxByUser map[uuid.UUID]store.GetSlackNotifyContextRow
+	// The daily digest's reads (digest_fakes below).
+	digestOwners []fsDigestOwner
+	finished     []fsFinished
+	fires        []fsFire
+	// startAppliedErr makes MarkSlackSendStarted apply and then fail, as a lost answer would.
+	startAppliedErr error
+	digestPages     []uuid.UUID // the keyset cursor of every ListSlackDigestOwners call
+	windows         []fsWindow  // the (after, upto] of every finished-runs and schedule-fires read
+	items           []*fsItem
+	sends           []*fsSend
 
 	repairDeadline    time.Time // the deadline RepairSlackDeferredBound last saw
 	repairHasDeadline bool
@@ -201,13 +211,16 @@ func (f *fakeSched) live(user uuid.UUID, key string) *fsItem {
 
 // --- QuietStore
 
-func (f *fakeSched) GetSlackNotifyContext(context.Context, uuid.UUID) (store.GetSlackNotifyContextRow, error) {
+func (f *fakeSched) GetSlackNotifyContext(_ context.Context, user uuid.UUID) (store.GetSlackNotifyContextRow, error) {
 	if err := f.enter("GetSlackNotifyContext"); err != nil {
 		return store.GetSlackNotifyContextRow{}, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.ctxReads++
+	if row, ok := f.ctxByUser[user]; ok {
+		return row, nil
+	}
 	return f.ctxRow, nil
 }
 
@@ -619,6 +632,9 @@ func (f *fakeSched) MarkSlackSendStarted(_ context.Context, a store.MarkSlackSen
 	s.overflowID = uuid.Nil
 	if a.OverflowItemID.Valid {
 		s.overflowID = a.OverflowItemID.Bytes
+	}
+	if f.startAppliedErr != nil {
+		return 0, f.startAppliedErr // the statement committed, its answer was lost
 	}
 	return 1, nil
 }
@@ -1265,3 +1281,223 @@ func (e *schedEnv) pendingTimers() int {
 }
 
 func (e *schedEnv) summaries() []schedReq { return e.sp.requests("summary") }
+
+// --- the daily digest's reads
+
+// fsDigestOwner is one deliverable owner with a digest time; the scan row is derived from it and the
+// fake's send rows when the scan runs (the SQL derives the latest slot, the in-flight flag and the
+// slot arrays from slack_scheduled_sends the same way).
+type fsDigestOwner struct {
+	user     uuid.UUID
+	digestAt pgtype.Time
+	setAt    time.Time
+	tz       string // the fenced zone
+	quiet    bool   // quiet hours 22:00-08:00 (they never hold a digest)
+	// staleTZ leaves the zone's last fetch attempt old, so the scan starts a background refresh.
+	staleTZ bool
+}
+
+type fsFinished struct {
+	user uuid.UUID
+	row  store.ListSlackDigestFinishedRunsRow
+}
+
+type fsFire struct {
+	user    uuid.UUID
+	row     store.ListSlackDigestScheduleFiresRow
+	firedAt time.Time
+}
+
+type fsWindow struct {
+	call        string
+	after, upto time.Time
+}
+
+// addDigestOwner registers an owner with a digest at hh:mm in zone tz, set at setAt (zero = never
+// changed). The owner's context (what the drain reads) is set to match.
+func (f *fakeSched) addDigestOwner(user uuid.UUID, hh, mm int, tz string, setAt time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.digestOwners = append(f.digestOwners, fsDigestOwner{user: user, digestAt: clockTime(hh, mm), setAt: setAt, tz: tz})
+	row := store.GetSlackNotifyContextRow{
+		Outcome: "ping", Progress: "ping", Health: "ping", Automation: "ping",
+		DigestAt: clockTime(hh, mm), DigestSetAt: tstzOrNull(setAt), FencedTz: tz,
+		SlackResolvedID: pgtype.Text{String: "U1", Valid: true}, SlackLinkConfirmedAt: tstzOrNull(f.now().Add(-72 * time.Hour)),
+		SlackTzFetchedAt: tstzOrNull(f.now()), SlackTzForID: pgtype.Text{String: "U1", Valid: true},
+	}
+	if f.ctxByUser == nil {
+		f.ctxByUser = map[uuid.UUID]store.GetSlackNotifyContextRow{}
+	}
+	f.ctxByUser[user] = row
+}
+
+// staleZone makes the owner's last zone fetch attempt old, in the scan and in the drained read.
+func (f *fakeSched) staleZone(user uuid.UUID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.digestOwners {
+		if f.digestOwners[i].user == user {
+			f.digestOwners[i].staleTZ = true
+		}
+	}
+	row := f.ctxByUser[user]
+	row.SlackTzFetchedAt, row.SlackTzForID = pgtype.Timestamptz{}, pgtype.Text{}
+	f.ctxByUser[user] = row
+}
+
+// addSend records a digest send row as an earlier attempt left it.
+func (f *fakeSched) addSend(user uuid.UUID, kind, slot, state string, attempts int32) *fsSend {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := &fsSend{id: uuid.New(), user: user, kind: kind, slot: slot, state: state, attempts: attempts, claimedAt: f.now()}
+	f.sends = append(f.sends, s)
+	return s
+}
+
+func (f *fakeSched) sendsOf(user uuid.UUID, kind string) []*fsSend {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []*fsSend
+	for _, s := range f.sends {
+		if s.user == user && s.kind == kind {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (f *fakeSched) ListSlackDigestOwners(_ context.Context, a store.ListSlackDigestOwnersParams) ([]store.ListSlackDigestOwnersRow, error) {
+	if err := f.enter("ListSlackDigestOwners"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.digestPages = append(f.digestPages, a.After)
+	owners := append([]fsDigestOwner(nil), f.digestOwners...)
+	sort.Slice(owners, func(i, j int) bool { return owners[i].user.String() < owners[j].user.String() })
+	utc := f.now().UTC()
+	lo, hi := utc.AddDate(0, 0, -3).Format("2006-01-02"), utc.AddDate(0, 0, 1).Format("2006-01-02")
+	var out []store.ListSlackDigestOwnersRow
+	for _, o := range owners {
+		if o.user.String() <= a.After.String() {
+			continue
+		}
+		row := store.ListSlackDigestOwnersRow{
+			UserID: o.user, DigestAt: o.digestAt, DigestSetAt: tstzOrNull(o.setAt), FencedTz: o.tz,
+			SlackResolvedID: pgtype.Text{String: "U1", Valid: true}, SlackLinkConfirmedAt: tstzOrNull(f.now().Add(-72 * time.Hour)),
+			Slots: []string{}, States: []string{}, Attempts: []int32{},
+		}
+		if o.quiet {
+			row.QuietStart, row.QuietEnd = clockTime(22, 0), clockTime(8, 0)
+		}
+		if !o.staleTZ {
+			row.SlackTzFetchedAt, row.SlackTzForID = tstzOrNull(f.now()), pgtype.Text{String: "U1", Valid: true}
+		}
+		var mine []*fsSend
+		for _, s := range f.sends {
+			if s.user == o.user && s.kind == "digest" {
+				mine = append(mine, s)
+			}
+		}
+		sort.Slice(mine, func(i, j int) bool { return mine[i].slot < mine[j].slot })
+		for _, s := range mine {
+			if s.slot > row.LatestSlot {
+				row.LatestSlot = s.slot
+			}
+			if s.state == "claimed" || s.state == "sending" {
+				row.Inflight = true
+			}
+			if s.slot >= lo && s.slot <= hi {
+				row.Slots, row.States, row.Attempts = append(row.Slots, s.slot), append(row.States, s.state), append(row.Attempts, s.attempts)
+			}
+		}
+		out = append(out, row)
+		if int32(len(out)) >= a.Page { //nolint:gosec // G115: tiny test counts
+			break
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeSched) GetSlackScheduledSend(_ context.Context, a store.GetSlackScheduledSendParams) (store.SlackScheduledSend, error) {
+	if err := f.enter("GetSlackScheduledSend"); err != nil {
+		return store.SlackScheduledSend{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range f.sends {
+		if s.user == a.UserID && s.kind == a.Kind && s.slot == a.Slot {
+			return store.SlackScheduledSend{
+				ID: s.id, UserID: s.user, Kind: s.kind, Slot: s.slot, State: s.state, Attempts: s.attempts,
+				OwnerInstance: s.owner, ClaimedAt: tstzOrNull(s.claimedAt),
+			}, nil
+		}
+	}
+	return store.SlackScheduledSend{}, pgx.ErrNoRows
+}
+
+func (f *fakeSched) GetSlackDigestCutoff(_ context.Context, user uuid.UUID) (pgtype.Timestamptz, error) {
+	if err := f.enter("GetSlackDigestCutoff"); err != nil {
+		return pgtype.Timestamptz{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var best *fsSend
+	for _, s := range f.sends {
+		if s.user == user && s.kind == "digest" && s.state == "posted" && (best == nil || s.claimedAt.After(best.claimedAt)) {
+			best = s
+		}
+	}
+	if best == nil {
+		return pgtype.Timestamptz{}, pgx.ErrNoRows
+	}
+	return tstzOrNull(best.claimedAt), nil
+}
+
+// finishedIn is the owner's finished runs in (after, upto], newest first.
+func (f *fakeSched) finishedIn(user uuid.UUID, after, upto time.Time) []store.ListSlackDigestFinishedRunsRow {
+	var out []store.ListSlackDigestFinishedRunsRow
+	for _, r := range f.finished {
+		if e := r.row.EndedAt.Time; r.user == user && e.After(after) && !e.After(upto) {
+			out = append(out, r.row)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].EndedAt.Time.After(out[j].EndedAt.Time) })
+	return out
+}
+
+func (f *fakeSched) ListSlackDigestFinishedRuns(_ context.Context, a store.ListSlackDigestFinishedRunsParams) ([]store.ListSlackDigestFinishedRunsRow, error) {
+	if err := f.enter("ListSlackDigestFinishedRuns"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.windows = append(f.windows, fsWindow{"finished", a.After.Time, a.Upto.Time})
+	rows := f.finishedIn(a.UserID, a.After.Time, a.Upto.Time)
+	return rows[:min(len(rows), 11)], nil
+}
+
+func (f *fakeSched) CountSlackDigestFinishedRuns(_ context.Context, a store.CountSlackDigestFinishedRunsParams) (int32, error) {
+	if err := f.enter("CountSlackDigestFinishedRuns"); err != nil {
+		return 0, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return int32(min(len(f.finishedIn(a.UserID, a.After.Time, a.Upto.Time)), 1000)), nil
+}
+
+func (f *fakeSched) ListSlackDigestScheduleFires(_ context.Context, a store.ListSlackDigestScheduleFiresParams) ([]store.ListSlackDigestScheduleFiresRow, error) {
+	if err := f.enter("ListSlackDigestScheduleFires"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.windows = append(f.windows, fsWindow{"fires", a.After.Time, a.Upto.Time})
+	var out []store.ListSlackDigestScheduleFiresRow
+	for _, r := range f.fires {
+		if r.user == a.UserID && r.firedAt.After(a.After.Time) && !r.firedAt.After(a.Upto.Time) {
+			out = append(out, r.row)
+		}
+	}
+	return out, nil
+}

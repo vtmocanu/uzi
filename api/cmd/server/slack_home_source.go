@@ -46,6 +46,8 @@ var (
 	_ slackHomeUsers      = (*store.Queries)(nil)
 	_ slackHomeReader     = (*handler.Handler)(nil)
 	_ slacksvc.HomeSource = (*slackHomeSource)(nil)
+	// The daily digest reads the owner's open decisions and usage through the same source (PRD #4850).
+	_ slacksvc.DigestSource = (*slackHomeSource)(nil)
 )
 
 // slackHomeSource is the slacksvc.HomeSource. It loads the owner and reads the Home data as that
@@ -67,7 +69,7 @@ func newSlackHomeSource(users slackHomeUsers) *slackHomeSource {
 }
 
 // SetHandler binds the run reader. Call it once, after the handler is built and before the
-// publisher's Run starts.
+// publisher's Run and the notifier's Run (whose digest scheduler reads through the same source) start.
 func (s *slackHomeSource) SetHandler(r slackHomeReader) {
 	s.mu.Lock()
 	s.reader = r
@@ -89,20 +91,10 @@ func (s *slackHomeSource) runReader() slackHomeReader {
 // instant it is stamped with: the "Updated" stamp can understate how fresh the view is, never
 // overstate it, and the 24-hour finished window opens a moment earlier rather than later.
 func (s *slackHomeSource) Home(ctx context.Context, ownerID uuid.UUID) (slacksvc.HomeData, error) {
-	reader := s.runReader()
-	if reader == nil {
-		return slacksvc.HomeData{}, errSlackHomeNoHandler
-	}
-	owner, err := s.users.GetUserByID(ctx, ownerID)
+	reader, owner, err := s.viewer(ctx, ownerID)
 	if err != nil {
-		return slacksvc.HomeData{}, fmt.Errorf("load home owner: %w", err)
+		return slacksvc.HomeData{}, err
 	}
-	if !owner.IsActive {
-		return slacksvc.HomeData{}, errSlackHomeOwnerInactive
-	}
-	// Never an admin's view: an admin sees every user's runs, and the Home is the owner's own.
-	owner.IsAdmin = false
-
 	readAt := s.now()
 	decisions, more, err := reader.OpenDecisionsForViewer(ctx, owner)
 	if err != nil {
@@ -123,4 +115,44 @@ func (s *slackHomeSource) Home(ctx context.Context, ownerID uuid.UUID) (slacksvc
 		Usage:         usage,
 		ReadAt:        readAt,
 	}, nil
+}
+
+// Digest reads what one owner's daily digest renders besides its own tables: the open decisions and
+// the 7-day usage (PRD #4850), as the owner, never widened to an admin's view. Like Home it returns an
+// error and no data when the run reader is not bound, the owner cannot be loaded or is not active, or
+// either read fails: a digest with a section silently empty would claim nothing waits. ReadAt is taken
+// before the reads, so the waiting ages rendered from it never overstate how long something has waited.
+func (s *slackHomeSource) Digest(ctx context.Context, ownerID uuid.UUID) (slacksvc.DigestData, error) {
+	reader, owner, err := s.viewer(ctx, ownerID)
+	if err != nil {
+		return slacksvc.DigestData{}, err
+	}
+	readAt := s.now()
+	decisions, more, err := reader.OpenDecisionsForViewer(ctx, owner)
+	if err != nil {
+		return slacksvc.DigestData{}, fmt.Errorf("read open decisions: %w", err)
+	}
+	usage, err := reader.SelfUsageForViewer(ctx, owner)
+	if err != nil {
+		return slacksvc.DigestData{}, fmt.Errorf("read self usage: %w", err)
+	}
+	return slacksvc.DigestData{Decisions: decisions, MoreDecisions: more, Usage: usage, ReadAt: readAt}, nil
+}
+
+// viewer is the bound run reader and the loaded, active owner as a viewer: never an admin's view (an
+// admin sees every user's runs, and the Home and the digest are the owner's own).
+func (s *slackHomeSource) viewer(ctx context.Context, ownerID uuid.UUID) (slackHomeReader, store.User, error) {
+	reader := s.runReader()
+	if reader == nil {
+		return nil, store.User{}, errSlackHomeNoHandler
+	}
+	owner, err := s.users.GetUserByID(ctx, ownerID)
+	if err != nil {
+		return nil, store.User{}, fmt.Errorf("load home owner: %w", err)
+	}
+	if !owner.IsActive {
+		return nil, store.User{}, errSlackHomeOwnerInactive
+	}
+	owner.IsAdmin = false
+	return reader, owner, nil
 }

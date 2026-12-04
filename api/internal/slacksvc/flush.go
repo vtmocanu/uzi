@@ -446,10 +446,41 @@ func (n *Notifier) flushSummary(ctx context.Context, ev schedEvent, channel, sla
 		return
 	}
 	blocks, fallback := summaryBlocks(sum)
-	pctx := WithSlackPriority(ctx, PriorityTelemetry)
-	res := n.postSummary(pctx, ev.owner, channel, slackID, fallback, blocks)
+	n.sendAndFinish(ctx, startedSend{
+		owner: ev.owner, channel: channel, slackID: slackID, claim: id, fallback: fallback, blocks: blocks,
+		what:    "the quiet-hours summary",
+		reoffer: func(at time.Time) { s.offerAt(ev, at) },
+	})
+}
 
-	// (f) finish, detached from ctx and retried in process.
+// startedSend is a scheduled message whose claim has been marked started: where it goes and what
+// the claim finish needs to hear. The quiet-hours flush and the daily digest share the post and the
+// finish that follows it (sendAndFinish).
+type startedSend struct {
+	owner            uuid.UUID
+	channel, slackID string
+	claim            uuid.UUID
+	fallback         string
+	blocks           []slack.Block
+	// what names the message in the log ("the quiet-hours summary", "the daily digest").
+	what string
+	// reoffer re-enqueues the owner's event at the instant the pacer is next ready, after a refusal
+	// that made no request.
+	reoffer func(at time.Time)
+}
+
+// sendAndFinish posts a started claim's message once and finishes the claim by the outcome (step (f)
+// of a flush), detached from ctx and retried in process: a destination that changed makes no request
+// and is a definite failure; a post is posted; a pacer refusal gives the attempt back and re-offers
+// the owner; a definite failure releases the owned rows; anything else may have been accepted and is
+// never sent again.
+func (n *Notifier) sendAndFinish(ctx context.Context, m startedSend) {
+	s := n.sched
+	qs := s.st
+	id := m.claim
+	pctx := WithSlackPriority(ctx, PriorityTelemetry)
+	res := n.postSummary(pctx, m.owner, m.channel, m.slackID, m.fallback, m.blocks)
+
 	switch {
 	case res.Verdict != VerdictMatch:
 		// The destination changed (or could not be proven): no request was made.
@@ -468,19 +499,19 @@ func (n *Notifier) flushSummary(ctx context.Context, ev schedEvent, channel, sla
 			r, e := qs.ReleaseSlackSendUnsent(c, store.ReleaseSlackSendUnsentParams{ID: id, Boot: s.boot})
 			return r.Fenced, e
 		})
-		n.logf("post the quiet-hours summary (refused by the pacer)", res.Err)
-		if ready, at := s.sp.ScheduledReady(channel, PriorityTelemetry, 1); !ready {
-			s.offerAt(ev, at)
+		n.logf("post "+m.what+" (refused by the pacer)", res.Err)
+		if ready, at := s.sp.ScheduledReady(m.channel, PriorityTelemetry, 1); !ready {
+			m.reoffer(at)
 		}
 	case IsDefiniteSendFailure(res.Err):
-		n.logf("post the quiet-hours summary (definite failure)", res.Err)
+		n.logf("post "+m.what+" (definite failure)", res.Err)
 		s.finish(ctx, "failed definite", func(c context.Context) (int32, error) {
 			r, e := qs.FinishSlackSendFailedDefinite(c, store.FinishSlackSendFailedDefiniteParams{ID: id, Boot: s.boot})
 			return r.Fenced, e
 		})
 	default:
 		// Slack may have accepted it: never sent again, the owned rows are consumed.
-		n.logf("post the quiet-hours summary (outcome unknown)", res.Err)
+		n.logf("post "+m.what+" (outcome unknown)", res.Err)
 		s.finish(ctx, "ambiguous", func(c context.Context) (int32, error) {
 			r, e := qs.FinishSlackSendAmbiguous(c, store.FinishSlackSendAmbiguousParams{ID: id, Boot: s.boot})
 			return r.Fenced, e

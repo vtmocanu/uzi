@@ -26,10 +26,11 @@ func wiringIsPkgCall(c *ast.CallExpr, pkg, name string) bool {
 	return ok && id.Name == pkg
 }
 
-// TestMainWiresTheQuietHoursSchedulerAndZoneRefresher pins two lines of cmd/server/main.go that no
+// TestMainWiresTheQuietHoursSchedulerAndZoneRefresher pins the lines of cmd/server/main.go that no
 // other test can see (main is not unit-testable end to end): the production notifier is given a
 // boot id (without one its scheduler stays off, so no quiet-hours summary, decision re-post or
-// retry ever runs, and nothing else would notice), and the handler's prefs save is given the
+// retry ever runs, and nothing else would notice), the App Home source as its digest source
+// (without one no daily digest is ever selected), and the handler's prefs save is given the
 // notifier's zone fetch, bound to that same notifier and built after the handler.
 func TestMainWiresTheQuietHoursSchedulerAndZoneRefresher(t *testing.T) {
 	const mainGo = "../../cmd/server/main.go"
@@ -44,6 +45,8 @@ func TestMainWiresTheQuietHoursSchedulerAndZoneRefresher(t *testing.T) {
 		notifierCall            *ast.CallExpr
 		handlerPos              token.Pos
 		refresher               *ast.CallExpr
+		homeSrcVar              string
+		homeSrcPos              token.Pos
 	)
 	// Only direct statements of run() count: a call nested in a branch, loop or closure may never
 	// execute at startup, so it does not prove the wiring.
@@ -71,6 +74,8 @@ func TestMainWiresTheQuietHoursSchedulerAndZoneRefresher(t *testing.T) {
 				notifierVar, notifierCall = id.Name, c
 			case wiringIsPkgCall(c, "handler", "New"):
 				handlerVar, handlerPos = id.Name, x.Pos()
+			case c != nil && wiringIsIdent(c.Fun, "newSlackHomeSource"):
+				homeSrcVar, homeSrcPos = id.Name, x.Pos()
 			}
 		case *ast.ExprStmt:
 			if c := wiringCall(x.X); c != nil {
@@ -95,6 +100,25 @@ func TestMainWiresTheQuietHoursSchedulerAndZoneRefresher(t *testing.T) {
 	}
 	if len(boot.Args) != 1 || !wiringIsPkgCall(wiringCall(boot.Args[0]), "uuid", "New") {
 		t.Fatal("slacksvc.WithBootID must be given a fresh uuid.New() per process start")
+	}
+
+	// The daily digest (PRD #4850 M2): the scheduler selects no digest without a source, and nothing
+	// else would notice. The source is the App Home's (one reader over the open decisions and usage),
+	// built before the notifier.
+	var digest *ast.CallExpr
+	for _, a := range notifierCall.Args {
+		if c := wiringCall(a); wiringIsPkgCall(c, "slacksvc", "WithDigestSource") {
+			digest = c
+		}
+	}
+	if digest == nil {
+		t.Fatal("the production notifier is built without slacksvc.WithDigestSource: no daily digest would ever be selected")
+	}
+	if homeSrcVar == "" || len(digest.Args) != 1 || !wiringIsIdent(digest.Args[0], homeSrcVar) {
+		t.Fatalf("slacksvc.WithDigestSource must be given the App Home source built by newSlackHomeSource (%q)", homeSrcVar)
+	}
+	if homeSrcPos > notifierCall.Pos() {
+		t.Fatal("the Home source is built after the notifier that reads through it")
 	}
 
 	if refresher == nil {

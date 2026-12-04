@@ -1,0 +1,465 @@
+package slacksvc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
+	"github.com/vtmocanu/uzi/api/internal/store"
+)
+
+// The daily digest at the notifier (PRD #4850 modules 5 to 7, M2). The scheduler SELECTS owners whose
+// digest slot (one local date) is due and enqueues one schedDigest event each; the drain handles it
+// through the same claim machinery as the quiet-hours summary (flush.go): readiness, claim, reads,
+// started, one post, finish. A digest slot is final once posted, ambiguous, skipped (empty or late)
+// or failed definite three times, and an ambiguous or posted digest is never sent again.
+//
+// A digest is sent up to digestLateAfter after its due instant. Later, the slot is claimed only to
+// be recorded as skipped_late with its rows released, and the next digest carries them (PRD D9:
+// the cutoff is checked immediately before the claim is marked started, so a digest that passed it
+// may finish sending after it).
+
+const (
+	// digestLateAfter is how long after its due instant a digest may still begin sending.
+	digestLateAfter = 3 * time.Hour
+	// digestLookback bounds the dates selected: an older date cannot pass the lateness rule anyway.
+	digestLookback = 48 * time.Hour
+	// digestFirstWindow is the data window of the first digest an owner ever gets (no posted digest
+	// to start from).
+	digestFirstWindow = 24 * time.Hour
+	// digestReadTimeout bounds every read one digest drain makes after its claim (the owned rows, the
+	// data source, the finished runs and the schedule fires). A timeout is a read error: the claim
+	// finishes failed before the call and the slot is retried.
+	digestReadTimeout = time.Minute
+)
+
+// DigestData is what the daily digest reads besides its own tables: the owner's open decisions and
+// their 7-day usage, as the web shows them. ReadAt is the clock reading taken before the reads, so
+// the ages rendered from it never overstate how long something has waited.
+type DigestData struct {
+	// Decisions are the owner's open decisions (a plan gate or a question), oldest wait first, as many
+	// as the source returns; MoreDecisions says the source holds more than it returned.
+	Decisions     []apitypes.RunListItemDTO
+	MoreDecisions bool
+	Usage         apitypes.SelfUsageDTO
+	ReadAt        time.Time
+}
+
+// DigestSource reads DigestData for one uzi user. The application layer implements it (cmd/server's
+// slackHomeSource, over the handler's request-free viewer reads) so slacksvc stays out of the
+// handler's import graph. An error means no data: the digest of that attempt is not sent.
+type DigestSource interface {
+	Digest(ctx context.Context, owner uuid.UUID) (DigestData, error)
+}
+
+// WithDigestSource wires the digest data source. Without it the scheduler selects no digest (an
+// automation notice routed to the digest still waits, then expires after seven days).
+func WithDigestSource(src DigestSource) NotifierOption {
+	return func(n *Notifier) { n.digestSource = src }
+}
+
+// --- selection
+
+// digestCandidate is one owner's oldest eligible digest slot.
+type digestCandidate struct {
+	owner uuid.UUID
+	slot  string
+	due   time.Time
+}
+
+// civilSlot is the claim slot of a local date: YYYY-MM-DD.
+func civilSlot(d civilDate) string { return fmt.Sprintf("%04d-%02d-%02d", d.year, int(d.month), d.day) }
+
+// parseCivilSlot is the date of a claim slot.
+func parseCivilSlot(slot string) (civilDate, bool) {
+	t, err := time.Parse("2006-01-02", slot)
+	if err != nil {
+		return civilDate{}, false
+	}
+	y, m, d := t.Date()
+	return civilDate{year: y, month: m, day: d}, true
+}
+
+// digestSlotRetryable reports whether a recorded slot may be claimed again: failed definite below
+// three attempts (the ClaimAndOwnSlackSend rule).
+func digestSlotRetryable(state string, attempts int32) bool {
+	return state == "failed_definite" && attempts < 3
+}
+
+// oldestDueDigest is the owner's oldest eligible local date, if any.
+//
+// A date D is eligible when its due instant (digest time read in the owner's zone on D) lies in
+// (max(now - 48 h, digest_set_at), now]; D is after the latest recorded digest slot, or is that slot
+// and its row is failed definite below three attempts (so a slot with any other row is final, and a
+// date before the latest slot is never offered); and the owner has no digest in flight. Of several
+// eligible dates the oldest is returned.
+func oldestDueDigest(row store.ListSlackDigestOwnersRow, now time.Time) (digestCandidate, bool) {
+	if !row.DigestAt.Valid || row.Inflight {
+		return digestCandidate{}, false
+	}
+	loc, _, _ := EffectiveTZ(row.FencedTz)
+	at := minutesOf(row.DigestAt)
+	lower := now.Add(-digestLookback)
+	if row.DigestSetAt.Valid && row.DigestSetAt.Time.After(lower) {
+		lower = row.DigestSetAt.Time
+	}
+	today := civilDateOf(now, loc)
+	// Local dates around now: two days back cover the 48 h bound across a daylight-saving change, one
+	// day ahead is never due but keeps the range symmetric for zones far ahead of UTC.
+	for shift := -3; shift <= 1; shift++ {
+		d := today.addDays(shift)
+		due := localInstant(d, at/60, at%60, loc)
+		if !due.After(lower) || due.After(now) {
+			continue
+		}
+		slot := civilSlot(d)
+		switch {
+		case slot > row.LatestSlot:
+		case slot == row.LatestSlot && recordedRetryable(row, slot):
+		default:
+			continue
+		}
+		return digestCandidate{owner: row.UserID, slot: slot, due: due}, true
+	}
+	return digestCandidate{}, false
+}
+
+// recordedRetryable reports whether the owner's recorded row of slot is retryable. The row arrays
+// are parallel and ordered by slot; a slot outside them is not eligible.
+func recordedRetryable(row store.ListSlackDigestOwnersRow, slot string) bool {
+	for i, s := range row.Slots {
+		if s == slot && i < len(row.States) && i < len(row.Attempts) {
+			return digestSlotRetryable(row.States[i], row.Attempts[i])
+		}
+	}
+	return false
+}
+
+// selectDigest pages through every deliverable owner with a digest time, refreshes the zone of each
+// as it goes, and offers the owners with an eligible slot, oldest due first, at most
+// schedDigestBatch of them that were actually queued (an owner whose event is already queued or
+// waiting on a timer does not use up the cap, so a slow pacer cannot starve the owners behind it).
+// The page size only bounds one read: the due test runs over every page, so no owner is dropped by a
+// limit that came before it. A failed page ends the scan and offers what was found; the next tick
+// scans again. Without a digest source nothing is selected.
+func (s *scheduler) selectDigest(ctx context.Context) {
+	if s.n.digestSource == nil {
+		return
+	}
+	now := s.n.now()
+	var cands []digestCandidate
+	after := uuid.Nil
+	for ctx.Err() == nil {
+		rows, err := s.digestPage(ctx, after)
+		if err != nil {
+			s.n.logf("select digest owners", err)
+			break
+		}
+		for _, r := range rows {
+			s.n.lazyTZRefresh(r.UserID, tzInputOfDigestOwner(r))
+			if c, ok := oldestDueDigest(r, now); ok {
+				cands = append(cands, c)
+			}
+		}
+		if len(rows) < schedDigestPage {
+			break
+		}
+		after = rows[len(rows)-1].UserID
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if !cands[i].due.Equal(cands[j].due) {
+			return cands[i].due.Before(cands[j].due)
+		}
+		return cands[i].owner.String() < cands[j].owner.String()
+	})
+	offered := 0
+	for _, c := range cands {
+		if offered >= schedDigestBatch {
+			break
+		}
+		if s.offer(schedEvent{kind: schedDigest, owner: c.owner, slot: c.slot, due: c.due}) {
+			offered++
+		}
+	}
+}
+
+func (s *scheduler) digestPage(ctx context.Context, after uuid.UUID) ([]store.ListSlackDigestOwnersRow, error) {
+	sctx, cancel := context.WithTimeout(ctx, schedStoreTimeout)
+	defer cancel()
+	return s.st.ListSlackDigestOwners(sctx, store.ListSlackDigestOwnersParams{After: after, Page: schedDigestPage})
+}
+
+// --- the drain
+
+// handleDigest is a digest event on the drain.
+//
+//  1. Eligibility is re-applied from fresh state: the digest is still on, the slot's due instant is
+//     recomputed from the CURRENT time and zone and is not after now and not at or before the moment
+//     the time was last changed, and the slot is not final.
+//  2. Later than digestLateAfter after due: claim the slot only to record skipped_late and release
+//     its rows. No DM is resolved and no Slack call is made.
+//  3. Otherwise: verified DM, readiness, claim, then every read. A read error finishes the claim as
+//     failed before the call.
+//  4. Nothing to say (no owned digest notice, no counter, no waiting, finished or scheduled line;
+//     usage alone never counts): skipped_empty.
+//  5. Wait out the channel's not-before, check the cutoff again immediately before the claim is
+//     marked started (PRD D9), mark it started, post once, finish by the outcome.
+func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
+	s := n.sched
+	qs := s.st
+	if n.digestSource == nil {
+		return
+	}
+	view := n.viewFor(ctx, ev.owner)()
+	dg := view.digest
+	if !dg.on {
+		return // the digest was turned off since the slot was selected
+	}
+	date, ok := parseCivilSlot(ev.slot)
+	if !ok {
+		n.logger.Warn("slack notifier: a digest event carries a slot that is not a date", "owner", ev.owner.String())
+		return
+	}
+	due := localInstant(date, dg.atMin/60, dg.atMin%60, dg.loc)
+	if due.After(n.now()) {
+		return // the time moved later since the slot was selected
+	}
+	if !due.After(dg.setAt) {
+		return // the time was changed after this slot's due instant: that date is not owed
+	}
+	switch row, err := qs.GetSlackScheduledSend(ctx, store.GetSlackScheduledSendParams{UserID: ev.owner, Kind: kindDigest, Slot: ev.slot}); {
+	case errors.Is(err, pgx.ErrNoRows):
+	case err != nil:
+		n.logf("read digest slot", err)
+		return
+	case !digestSlotRetryable(row.State, row.Attempts):
+		return // final, or in flight
+	}
+
+	if n.now().After(due.Add(digestLateAfter)) {
+		n.digestSkipLate(ctx, ev)
+		return
+	}
+
+	channel, slackID, verdict := n.verifier.VerifiedDM(ctx, ev.owner)
+	if verdict != VerdictMatch {
+		return // undeliverable or unproven: the next tick selects the owner again
+	}
+	if ready, at := s.sp.ScheduledReady(channel, PriorityTelemetry, 1); !ready {
+		s.offerAt(ev, at)
+		return
+	}
+	claim, err := n.claimDigest(ctx, ev)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return
+	}
+	if err != nil {
+		n.logf("claim digest", err)
+		return
+	}
+	id := claim.ClaimID
+	failBeforeCall := func(what string, err error) {
+		n.logf(what, err)
+		s.finish(ctx, "failed before call", func(c context.Context) (int32, error) {
+			r, e := qs.FinishSlackSendFailedBeforeCall(c, store.FinishSlackSendFailedBeforeCallParams{ID: id, Boot: s.boot})
+			return r.Fenced, e
+		})
+	}
+	skipLate := func() {
+		s.finish(ctx, "skipped late", func(c context.Context) (int32, error) {
+			r, e := qs.FinishSlackSendSkipped(c, store.FinishSlackSendSkippedParams{State: "skipped_late", ID: id, Boot: s.boot, Release: true})
+			return r.Fenced, e
+		})
+	}
+
+	rctx, cancel := context.WithTimeout(ctx, digestReadTimeout)
+	content, err := n.readDigest(rctx, ev, date, claim)
+	cancel()
+	if err != nil {
+		failBeforeCall("read the daily digest", err)
+		return
+	}
+	if content.empty {
+		s.finish(ctx, "skipped empty", func(c context.Context) (int32, error) {
+			r, e := qs.FinishSlackSendSkipped(c, store.FinishSlackSendSkippedParams{State: "skipped_empty", ID: id, Boot: s.boot})
+			return r.Fenced, e
+		})
+		return
+	}
+
+	if nb := s.sp.ScheduledNotBefore(channel); !nb.IsZero() {
+		if d := nb.Sub(n.now()); d > 0 {
+			if err := s.sleep(ctx, min(d, scheduledMaxWait)); err != nil {
+				failBeforeCall("wait for the channel", err)
+				return
+			}
+		}
+	}
+	// PRD D9: the cutoff is checked here, immediately before the claim is marked started; the check
+	// that follows reads no clock and makes no call.
+	if n.now().After(due.Add(digestLateAfter)) {
+		skipLate()
+		return
+	}
+	if content.overflow > 0 && content.overflowID == uuid.Nil {
+		// A count with no counter row to subtract it from would be reported again by every send.
+		failBeforeCall("mark the daily digest started", errors.New("overflow count without its counter row"))
+		return
+	}
+	started, err := qs.MarkSlackSendStarted(ctx, store.MarkSlackSendStartedParams{
+		ID: id, Boot: s.boot, OverflowReported: content.overflow,
+		OverflowItemID: pgtype.UUID{Bytes: content.overflowID, Valid: content.overflowID != uuid.Nil},
+	})
+	if err != nil {
+		failBeforeCall("mark the daily digest started", err)
+		return
+	}
+	if started == 0 {
+		n.logger.Warn("slack notifier: the digest claim moved before its send; nothing was posted", "claim", id.String())
+		return
+	}
+	blocks, fallback := digestBlocks(content.in)
+	n.sendAndFinish(ctx, startedSend{
+		owner: ev.owner, channel: channel, slackID: slackID, claim: id, fallback: fallback, blocks: blocks,
+		what:    "the daily digest",
+		reoffer: func(at time.Time) { s.offerAt(ev, at) },
+	})
+}
+
+// claimDigest claims the event's slot, owning the owner's digest-route rows created within the last
+// seven days (the statement's retention boundary is claim time). pgx.ErrNoRows = the slot is not
+// claimable.
+func (n *Notifier) claimDigest(ctx context.Context, ev schedEvent) (store.ClaimAndOwnSlackSendRow, error) {
+	return n.sched.st.ClaimAndOwnSlackSend(ctx, store.ClaimAndOwnSlackSendParams{
+		UserID: ev.owner, Kind: kindDigest, Slot: ev.slot, Boot: n.sched.boot,
+		SlotEnd: pgtype.Timestamptz{Time: n.now(), Valid: true},
+	})
+}
+
+// digestSkipLate records a slot that is past its catch-up bound: the claim is taken only to be
+// finished as skipped_late with its rows released for the next digest. Nothing is resolved or sent.
+func (n *Notifier) digestSkipLate(ctx context.Context, ev schedEvent) {
+	s := n.sched
+	claim, err := n.claimDigest(ctx, ev)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return
+	}
+	if err != nil {
+		n.logf("claim digest (late)", err)
+		return
+	}
+	s.finish(ctx, "skipped late", func(c context.Context) (int32, error) {
+		r, e := s.st.FinishSlackSendSkipped(c, store.FinishSlackSendSkippedParams{State: "skipped_late", ID: claim.ClaimID, Boot: s.boot, Release: true})
+		return r.Fenced, e
+	})
+}
+
+// digestContent is what a digest drain read: the rendered input, what the claim must be told about
+// the counter, and whether there is nothing to send.
+type digestContent struct {
+	in         digestInput
+	overflow   int32
+	overflowID uuid.UUID
+	empty      bool
+}
+
+// readDigest reads everything the digest renders: the rows the claim owns and the owner's counter,
+// the open decisions and usage, and the finished runs and schedule fires of the data window
+// (after, upto], where upto is the claim's own claimed_at and after is claimed_at of the owner's
+// latest POSTED digest, else 24 hours before upto. Any read error is returned.
+func (n *Notifier) readDigest(ctx context.Context, ev schedEvent, date civilDate, claim store.ClaimAndOwnSlackSendRow) (digestContent, error) {
+	qs := n.sched.st
+	items, err := qs.ListSlackOwnedItems(ctx, claim.ClaimID)
+	if err != nil {
+		return digestContent{}, fmt.Errorf("read owned deferred items: %w", err)
+	}
+	data, err := n.digestSource.Digest(ctx, ev.owner)
+	if err != nil {
+		return digestContent{}, fmt.Errorf("read the digest data: %w", err)
+	}
+	upto := claim.ClaimedAt.Time
+	after := upto.Add(-digestFirstWindow)
+	switch cut, err := qs.GetSlackDigestCutoff(ctx, ev.owner); {
+	case err == nil:
+		after = cut.Time
+	case !errors.Is(err, pgx.ErrNoRows):
+		return digestContent{}, fmt.Errorf("read the digest cutoff: %w", err)
+	}
+	window := func() (pgtype.Timestamptz, pgtype.Timestamptz) {
+		return pgtype.Timestamptz{Time: after, Valid: true}, pgtype.Timestamptz{Time: upto, Valid: true}
+	}
+	a, u := window()
+	finished, err := qs.ListSlackDigestFinishedRuns(ctx, store.ListSlackDigestFinishedRunsParams{UserID: ev.owner, After: a, Upto: u})
+	if err != nil {
+		return digestContent{}, fmt.Errorf("read finished runs: %w", err)
+	}
+	finishedTotal, err := qs.CountSlackDigestFinishedRuns(ctx, store.CountSlackDigestFinishedRunsParams{UserID: ev.owner, After: a, Upto: u})
+	if err != nil {
+		return digestContent{}, fmt.Errorf("count finished runs: %w", err)
+	}
+	fires, err := qs.ListSlackDigestScheduleFires(ctx, store.ListSlackDigestScheduleFiresParams{UserID: ev.owner, After: a, Upto: u})
+	if err != nil {
+		return digestContent{}, fmt.Errorf("read schedule fires: %w", err)
+	}
+
+	base, _ := n.baseURL(ctx)
+	cache := &runCache{n: n, ctx: ctx, m: map[uuid.UUID]*store.GetSlackRunContextRow{}}
+	in := digestInput{
+		date: date, base: strings.TrimRight(strings.TrimSpace(base), "/"),
+		now:           data.ReadAt,
+		decisions:     data.Decisions,
+		moreDecisions: data.MoreDecisions,
+		usage:         data.Usage,
+		fires:         fires,
+		finishedTotal: int(finishedTotal),
+	}
+	if in.now.IsZero() {
+		in.now = n.now()
+	}
+	for i, r := range finished {
+		if i >= digestSectionCap {
+			break
+		}
+		rc, err := cache.get(r.ID)
+		if err != nil {
+			return digestContent{}, fmt.Errorf("load run context (finished run): %w", err)
+		}
+		in.finished = append(in.finished, digestFinished{row: r, rc: rc})
+	}
+
+	var out digestContent
+	owned := 0
+	for _, it := range items {
+		if it.Class == "overflow" {
+			in.counter += it.Folded
+			out.overflow += it.Folded
+			out.overflowID = it.ID
+			continue
+		}
+		owned++
+		// The line carries no link here: the renderer adds the run's page as a droppable link.
+		text, ok, err := n.itemSummaryLine(ctx, ev.owner, it, cache, "")
+		if err != nil {
+			return digestContent{}, err
+		}
+		if ok {
+			notice := digestNotice{text: text}
+			if it.RunID.Valid {
+				notice.run = uuid.UUID(it.RunID.Bytes)
+			}
+			in.notices = append(in.notices, notice)
+		}
+	}
+	out.in = in
+	out.empty = owned == 0 && in.counter == 0 && len(in.shownDecisions()) == 0 &&
+		len(finished) == 0 && finishedTotal == 0 && len(fires) == 0
+	return out, nil
+}

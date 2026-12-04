@@ -1,0 +1,10 @@
+{
+  "fallback": "Your uzi digest · Tuesday 1 Dec: 2 waiting on you, 3 finished",
+  "blocks": [
+    {"type":"header","text":{"type":"plain_text","text":"Your uzi digest · Tuesday 1 Dec","emoji":false}},
+    {"type":"section","text":{"type":"mrkdwn","text":"*Waiting on you (2)*\n❓ Question · acme/api#4812 Retry forge webhooks on 502 · 11 h\n⏸️ Plan ready · acme/api#4830 Rate-limit the public jobs API · 9 h"}},
+    {"type":"section","text":{"type":"mrkdwn","text":"*Finished since the last digest (3)*\n✅ Completed · acme/api#4705 Flaky: retry test timing · 🔀 PR #4731\n❌ Failed · acme/api#4706 Bump chart defaults\n⏹️ Cancelled · acme/api#4707 Drop the legacy exporter · 🔀 PR #4736"}},
+    {"type":"section","text":{"type":"mrkdwn","text":"*Scheduled (latest fire each)*\nbug-triage · started 2\nplanned-sweep · held (capacity)\nsweep acme/api#4801 · skipped (not_eligible, +2 more)\nself-improve · nothing matched\nCI autofix halted · acme/api#4812 Retry forge webhooks on 502"}},
+    {"type":"context","block_id":"digest_footer","elements":[{"type":"mrkdwn","text":"Last 7 days: 22.4M tokens · $212.90 est. (4 subscription, 1 unreported runs)"}]}
+  ]
+}

@@ -56,6 +56,15 @@ type ScheduledStore interface {
 	RepairSlackDeferredBound(ctx context.Context, userID uuid.UUID) (int32, error)
 	DeleteConsumedSlackDeferredItems(ctx context.Context, lim int32) (int64, error)
 	DeleteExpiredSlackDeferredItems(ctx context.Context, arg store.DeleteExpiredSlackDeferredItemsParams) (int64, error)
+
+	// The daily digest's reads (digest.go): the owner scan the scheduler pages through, the slot's
+	// claim row, and the data sections' windows.
+	ListSlackDigestOwners(ctx context.Context, arg store.ListSlackDigestOwnersParams) ([]store.ListSlackDigestOwnersRow, error)
+	GetSlackScheduledSend(ctx context.Context, arg store.GetSlackScheduledSendParams) (store.SlackScheduledSend, error)
+	GetSlackDigestCutoff(ctx context.Context, userID uuid.UUID) (pgtype.Timestamptz, error)
+	ListSlackDigestFinishedRuns(ctx context.Context, arg store.ListSlackDigestFinishedRunsParams) ([]store.ListSlackDigestFinishedRunsRow, error)
+	CountSlackDigestFinishedRuns(ctx context.Context, arg store.CountSlackDigestFinishedRunsParams) (int32, error)
+	ListSlackDigestScheduleFires(ctx context.Context, arg store.ListSlackDigestScheduleFiresParams) ([]store.ListSlackDigestScheduleFiresRow, error)
 }
 
 var _ ScheduledStore = (*store.Queries)(nil)
@@ -76,6 +85,12 @@ const (
 	schedFlushBatch = 100
 	// schedRetryBatch is how many pending decisions one tick may take for a retry.
 	schedRetryBatch = 50
+	// schedDigestBatch is how many owners one tick may offer a digest, oldest due first. The quiet
+	// flush keeps its own schedFlushBatch: the two selectors never share a cap.
+	schedDigestBatch = 100
+	// schedDigestPage is the keyset page of the digest owner scan (ListSlackDigestOwners): the due
+	// test runs in Go over every page, so the page size bounds one read, never the owners considered.
+	schedDigestPage = 200
 	// schedStaleSecs is how old an in-flight claim of this boot must be (database clock) before
 	// recovery resolves it as one no live sender holds.
 	schedStaleSecs = 600
@@ -99,6 +114,8 @@ const (
 	tzLazyTimeout = 15 * time.Second
 	// kindQuietFlush is the slack_scheduled_sends.kind of a quiet-hours summary.
 	kindQuietFlush = "quiet_flush"
+	// kindDigest is the slack_scheduled_sends.kind of a daily digest; its slot is a local date.
+	kindDigest = "digest"
 )
 
 type schedKind int
@@ -110,6 +127,8 @@ const (
 	schedRetry
 	// schedRepair: one owner is over the 200-row bound.
 	schedRepair
+	// schedDigest: one owner's daily digest for one local date is due (digest.go).
+	schedDigest
 )
 
 // schedEvent is one owner's unit of scheduled work for the drain.
@@ -121,6 +140,9 @@ type schedEvent struct {
 	slotEnd time.Time
 	// rows are the pending decisions a retry event still has to attempt, oldest first.
 	rows []store.ClaimPendingSlackDecisionsRow
+	// due is the instant a digest event's slot (the local date in slot) fell due when it was selected.
+	// The drain recomputes it from the owner's current settings; this one is only for the trace.
+	due time.Time
 }
 
 // schedKey is the dedupe identity of an event: at most one is queued or waiting on a timer per
@@ -266,6 +288,11 @@ func (s *scheduler) tick(ctx context.Context) {
 	s.sweepPendingCounters(ctx)
 	s.selectFlush(ctx)
 	s.selectRetry(ctx)
+	if s.recovered {
+		// A digest slot is claimed against counters and rows a claim of an earlier boot may still
+		// own, so none is selected until a recovery has succeeded in this process.
+		s.selectDigest(ctx)
+	}
 }
 
 // hourly is the decision sweep, the bound repair work list and the retention deletes. A failure is
@@ -463,6 +490,8 @@ func (n *Notifier) handleScheduled(ctx context.Context, ev schedEvent) {
 		n.handleDecisionRetry(ctx, ev)
 	case schedRepair:
 		n.handleBoundRepair(ctx, ev.owner)
+	case schedDigest:
+		n.handleDigest(ctx, ev)
 	}
 }
 

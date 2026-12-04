@@ -255,6 +255,9 @@ type Notifier struct {
 	sched *scheduler
 	// lazyTZ holds the owners with a background zone fetch running (lazyTZRefresh).
 	lazyTZ sync.Map
+	// digestSource reads the data the daily digest renders besides its own tables (WithDigestSource,
+	// digest.go). nil keeps the scheduler from selecting digests.
+	digestSource DigestSource
 }
 
 // SetGateClaimer wires the claim seam the notifier reconciles a 'submitting' gate through. Call

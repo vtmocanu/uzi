@@ -1,0 +1,10 @@
+{
+  "fallback": "Your uzi digest · Tuesday 1 Dec: 2 waiting on you, 3 finished",
+  "blocks": [
+    {"type":"header","text":{"type":"plain_text","text":"Your uzi digest · Tuesday 1 Dec","emoji":false}},
+    {"type":"section","text":{"type":"mrkdwn","text":"*Waiting on you (2)*\n❓ Question · acme/api#4812 Retry forge webhooks on 502 · 11 h · <https://uzi.example.com/runs/00000000-0000-4000-8000-000000000002|Open in uzi>\n⏸️ Plan ready · acme/api#4830 Rate-limit the public jobs API · 9 h · <https://uzi.example.com/runs/00000000-0000-4000-8000-000000000001|Open in uzi>"}},
+    {"type":"section","text":{"type":"mrkdwn","text":"*Finished since the last digest (3)*\n✅ Completed · acme/api#4705 Flaky: retry test timing · 🔀 <https://github.com/acme/api/pull/4731|PR #4731> · <https://uzi.example.com/runs/00000000-0000-4000-8000-000000000005|Open in uzi>\n❌ Failed · acme/api#4706 Bump chart defaults · <https://uzi.example.com/runs/00000000-0000-4000-8000-000000000006|Open in uzi>\n⏹️ Cancelled · acme/api#4707 Drop the legacy exporter · 🔀 <https://github.com/acme/api/pull/4736|PR #4736> · <https://uzi.example.com/runs/00000000-0000-4000-8000-000000000007|Open in uzi>"}},
+    {"type":"section","text":{"type":"mrkdwn","text":"*Scheduled (latest fire each)*\nbug-triage · started 2\nplanned-sweep · held (capacity)\nsweep acme/api#4801 · skipped (not_eligible, +2 more)\nself-improve · nothing matched\nCI autofix halted · acme/api#4812 Retry forge webhooks on 502 · <https://uzi.example.com/runs/00000000-0000-4000-8000-000000000002|Open in uzi>"}},
+    {"type":"context","block_id":"digest_footer","elements":[{"type":"mrkdwn","text":"Last 7 days: 22.4M tokens · $212.90 est. (4 subscription, 1 unreported runs)"},{"type":"mrkdwn","text":"\u003chttps://uzi.example.com/settings|Notification settings\u003e"}]}
+  ]
+}
