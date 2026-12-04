@@ -7,9 +7,9 @@ package apitypes
 // preferences existed.
 
 // The values a Slack notification class can take. Outcome, Progress and Health accept
-// SlackNotifyPing and SlackNotifyCardOnly. Automation accepts SlackNotifyPing and SlackNotifyOff;
-// SlackNotifyDigestOnly is admitted by the store CHECK for the daily digest work (#4850 M2) but the
-// API refuses it until the digest lands.
+// SlackNotifyPing and SlackNotifyCardOnly. Automation accepts SlackNotifyPing, SlackNotifyOff and
+// SlackNotifyDigestOnly (automation updates are held for the daily digest; the store CHECK requires a
+// digest time to be set while it is chosen, #4850 M2).
 const (
 	SlackNotifyPing       = "ping"
 	SlackNotifyCardOnly   = "card_only"
@@ -36,16 +36,22 @@ const (
 // (quiet hours off); the window may cross midnight. DecisionsRespectQuiet lets plan and question
 // cards wait for the window to end too. TZ and TZSource are read-only: the IANA zone the times are
 // read in ("UTC" when TZSource is SlackTZSourceUTCFallback) and where it came from.
+//
+// DigestAt is the daily digest time, an "HH:MM" wall-clock time in the owner's zone, or nil (JSON
+// null) when the digest is off. The key is always present in a response from this server; a client
+// reading an older server sees it absent and treats that as off. It is set in a PUT with the same
+// "HH:MM" form, cleared with null or "", and kept by omitting the key.
 type SlackNotifyPrefsDTO struct {
-	Outcome               string `json:"outcome"`
-	Progress              string `json:"progress"`
-	Health                string `json:"health"`
-	Automation            string `json:"automation"`
-	QuietStart            string `json:"quiet_start"`
-	QuietEnd              string `json:"quiet_end"`
-	DecisionsRespectQuiet bool   `json:"decisions_respect_quiet"`
-	TZ                    string `json:"tz"`
-	TZSource              string `json:"tz_source"`
+	Outcome               string  `json:"outcome"`
+	Progress              string  `json:"progress"`
+	Health                string  `json:"health"`
+	Automation            string  `json:"automation"`
+	QuietStart            string  `json:"quiet_start"`
+	QuietEnd              string  `json:"quiet_end"`
+	DecisionsRespectQuiet bool    `json:"decisions_respect_quiet"`
+	DigestAt              *string `json:"digest_at"`
+	TZ                    string  `json:"tz"`
+	TZSource              string  `json:"tz_source"`
 }
 
 // DefaultSlackNotifyPrefs is what an owner with no saved preferences gets: every class pings, no

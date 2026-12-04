@@ -300,3 +300,159 @@ func TestSlackPrefsQuietHoursRoundTripLiveDB(t *testing.T) {
 		t.Fatalf("fetches after repeated saves = %d, want still 1", calls)
 	}
 }
+
+// TestSlackPrefsDigestRoundTripLiveDB drives digest_at and the digest_only automation value through
+// the real router and the real upsert (PRD #4850 M2): a set, a keep, a clear, and the two pairing
+// refusals that come from the table CHECK, each of which writes nothing.
+func TestSlackPrefsDigestRoundTripLiveDB(t *testing.T) {
+	_, router, pool := cliLiveDB(t)
+	q := store.New(pool)
+	ctx := context.Background()
+
+	owner := cliSeedUser(t, pool, false)
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, `DELETE FROM slack_notify_prefs WHERE user_id = $1`, owner) })
+	token := cliMintToken(t, pool, owner, clitoken.ScopeUser)
+	const path = "/api/me/slack/prefs"
+
+	type result struct {
+		code int
+		dto  apitypes.SlackNotifyPrefsDTO
+		raw  map[string]json.RawMessage
+		body string
+	}
+	decode := func(t *testing.T, rec *httptest.ResponseRecorder) result {
+		t.Helper()
+		res := result{code: rec.Code, body: rec.Body.String()}
+		if rec.Code == http.StatusOK {
+			if err := json.Unmarshal(rec.Body.Bytes(), &res.dto); err != nil {
+				t.Fatalf("decode %q: %v", rec.Body.String(), err)
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &res.raw); err != nil {
+				t.Fatalf("decode raw %q: %v", rec.Body.String(), err)
+			}
+		}
+		return res
+	}
+	get := func(t *testing.T) result {
+		t.Helper()
+		return decode(t, bearerReq(router, http.MethodGet, path, token))
+	}
+	put := func(t *testing.T, body string) result {
+		t.Helper()
+		return decode(t, bearerReqBody(router, http.MethodPut, path, token, body))
+	}
+	// storedDigest reads the row as stored: the automation value and the digest time ("" when NULL).
+	storedDigest := func(t *testing.T) (automation, at string, ok bool) {
+		t.Helper()
+		row, err := q.GetSlackNotifyPrefs(ctx, owner)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", "", false
+		}
+		if err != nil {
+			t.Fatalf("read prefs: %v", err)
+		}
+		return row.Automation, slackQuietClock(row.DigestAt), true
+	}
+	wantDigest := func(t *testing.T, res result, want string) {
+		t.Helper()
+		raw, present := res.raw["digest_at"]
+		if !present {
+			t.Fatalf("response %s has no digest_at key", res.body)
+		}
+		if want == "" {
+			if string(raw) != "null" || res.dto.DigestAt != nil {
+				t.Fatalf("digest_at = %s, want null; body=%s", raw, res.body)
+			}
+			return
+		}
+		if res.dto.DigestAt == nil || *res.dto.DigestAt != want {
+			t.Fatalf("digest_at = %s, want %q; body=%s", raw, want, res.body)
+		}
+	}
+
+	// No saved row: digest off, key present as null.
+	wantDigest(t, get(t), "")
+
+	// Choosing digest_only with no digest time on file is refused and writes nothing, not even a row.
+	res := put(t, `{"automation":"digest_only"}`)
+	if res.code != http.StatusBadRequest || !strings.Contains(res.body, "Set a daily digest time before choosing Digest only for automation") {
+		t.Fatalf("digest_only without a time = %d %s, want 400 asking for a digest time", res.code, res.body)
+	}
+	if _, _, ok := storedDigest(t); ok {
+		t.Fatalf("a refused digest_only save created a row")
+	}
+
+	// Set a digest time, then read it back through GET and the table.
+	res = put(t, `{"digest_at":"08:30"}`)
+	if res.code != http.StatusOK {
+		t.Fatalf("PUT digest_at = %d %s, want 200", res.code, res.body)
+	}
+	wantDigest(t, res, "08:30")
+	if automation, at, ok := storedDigest(t); !ok || at != "08:30" || automation != apitypes.SlackNotifyPing {
+		t.Fatalf("stored = %q %q (row %v), want ping at 08:30", automation, at, ok)
+	}
+	wantDigest(t, get(t), "08:30")
+
+	// A save that omits the key keeps the time.
+	res = put(t, `{"progress":"card_only"}`)
+	if res.code != http.StatusOK {
+		t.Fatalf("PUT progress = %d %s, want 200", res.code, res.body)
+	}
+	wantDigest(t, res, "08:30")
+
+	// With a time on file, digest_only is accepted.
+	res = put(t, `{"automation":"digest_only"}`)
+	if res.code != http.StatusOK || res.dto.Automation != apitypes.SlackNotifyDigestOnly {
+		t.Fatalf("digest_only with a time on file = %d %s, want 200 with digest_only", res.code, res.body)
+	}
+	wantDigest(t, res, "08:30")
+
+	// Clearing the time while digest_only is stored is refused; nothing changes.
+	for _, body := range []string{`{"digest_at":null}`, `{"digest_at":""}`} {
+		res = put(t, body)
+		if res.code != http.StatusBadRequest || !strings.Contains(res.body, "Choose Ping me or Off for automation first") {
+			t.Fatalf("PUT %s under digest_only = %d %s, want 400 asking to choose Ping me or Off first", body, res.code, res.body)
+		}
+		if automation, at, _ := storedDigest(t); automation != apitypes.SlackNotifyDigestOnly || at != "08:30" {
+			t.Fatalf("after the refused %s stored = %q %q, want digest_only at 08:30", body, automation, at)
+		}
+	}
+
+	// Changing the time under digest_only is fine.
+	res = put(t, `{"digest_at":"21:15"}`)
+	if res.code != http.StatusOK {
+		t.Fatalf("PUT a new digest time = %d %s, want 200", res.code, res.body)
+	}
+	wantDigest(t, res, "21:15")
+
+	// Leaving digest_only and clearing the time in one save is allowed.
+	res = put(t, `{"automation":"ping","digest_at":null}`)
+	if res.code != http.StatusOK || res.dto.Automation != apitypes.SlackNotifyPing {
+		t.Fatalf("PUT ping with a null digest = %d %s, want 200", res.code, res.body)
+	}
+	wantDigest(t, res, "")
+	if automation, at, _ := storedDigest(t); automation != apitypes.SlackNotifyPing || at != "" {
+		t.Fatalf("stored = %q %q, want ping with no digest time", automation, at)
+	}
+
+	// A bare null clears a plain digest time and is a real request on its own; "" does the same.
+	put(t, `{"digest_at":"07:00"}`)
+	res = put(t, `{"digest_at":null}`)
+	if res.code != http.StatusOK {
+		t.Fatalf("PUT a lone null = %d %s, want 200", res.code, res.body)
+	}
+	wantDigest(t, res, "")
+	put(t, `{"digest_at":"07:00"}`)
+	wantDigest(t, put(t, `{"digest_at":""}`), "")
+
+	// Refused values write nothing.
+	put(t, `{"digest_at":"06:45"}`)
+	for _, body := range []string{`{"digest_at":"6:45"}`, `{"digest_at":"24:00"}`, `{"digest_at":"06:45:00"}`, `{"digest_at":5}`} {
+		if res := put(t, body); res.code != http.StatusBadRequest {
+			t.Errorf("PUT %s = %d, want 400", body, res.code)
+		}
+	}
+	if _, at, _ := storedDigest(t); at != "06:45" {
+		t.Fatalf("a refused PUT changed the stored digest time to %q, want 06:45", at)
+	}
+}

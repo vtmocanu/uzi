@@ -6,6 +6,7 @@
   "quiet_start": "x",
   "quiet_end": "x",
   "decisions_respect_quiet": true,
+  "digest_at": "08:30",
   "tz": "x",
   "tz_source": "x"
 }

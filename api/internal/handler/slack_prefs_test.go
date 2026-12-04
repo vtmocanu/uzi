@@ -71,6 +71,9 @@ func (f *fakePrefsDB) QueryRow(_ context.Context, sql string, args ...any) pgx.R
 		if v := args[8].(pgtype.Bool); v.Valid {
 			next.DecisionsRespectQuiet = v.Bool
 		}
+		if args[9].(bool) {
+			next.DigestAt = args[10].(pgtype.Time)
+		}
 		f.row = &next
 		return fakePrefsRow{prefs: next}
 	case strings.Contains(sql, "GetSlackNotifyContext"):
@@ -338,9 +341,10 @@ func TestPutMySlackPrefsRejectsBadRequests(t *testing.T) {
 		{"outcome off", `{"outcome":"off"}`, "outcome must be one of: ping, card_only"},
 		{"progress off", `{"progress":"off"}`, "progress must be one of: ping, card_only"},
 		{"health off", `{"health":"off"}`, "health must be one of: ping, card_only"},
-		{"automation card_only", `{"automation":"card_only"}`, "automation must be one of: ping, off"},
+		{"automation card_only", `{"automation":"card_only"}`, "automation must be one of: ping, off, digest_only"},
+		{"digest_only is not a class value for progress", `{"progress":"digest_only"}`, "progress must be one of: ping, card_only"},
+		{"digest_only is not a class value for health", `{"health":"digest_only"}`, "health must be one of: ping, card_only"},
 		{"digest_only outcome", `{"outcome":"digest_only"}`, "outcome must be one of"},
-		{"digest_only automation", `{"automation":"digest_only"}`, "automation must be one of"},
 		{"unknown value", `{"health":"loud"}`, "health must be one of"},
 		{"empty value", `{"progress":""}`, "progress must be one of"},
 		{"a valid field does not excuse an invalid one", `{"progress":"card_only","automation":"card_only"}`, "automation must be one of"},
@@ -358,6 +362,17 @@ func TestPutMySlackPrefsRejectsBadRequests(t *testing.T) {
 		{"all null", `{"outcome":null,"progress":null}`, "at least one of"},
 		{"all quiet fields null", `{"quiet_start":null,"quiet_end":null,"decisions_respect_quiet":null}`, "at least one of"},
 		{"the required-field message names the quiet fields", `{}`, "quiet_start with quiet_end"},
+		{"the required-field message names digest_at", `{}`, "digest_at"},
+		{"a one-digit digest hour", `{"digest_at":"8:30"}`, "digest_at must be a time as HH:MM, from 00:00 to 23:59, or null to turn the daily digest off"},
+		{"a 24:00 digest", `{"digest_at":"24:00"}`, "digest_at must be a time as HH:MM"},
+		{"a digest with seconds", `{"digest_at":"08:30:00"}`, "digest_at must be a time as HH:MM"},
+		{"a digest minute 60", `{"digest_at":"08:60"}`, "digest_at must be a time as HH:MM"},
+		{"a padded digest", `{"digest_at":" 08:30"}`, "digest_at must be a time as HH:MM"},
+		{"a numeric digest", `{"digest_at":5}`, "digest_at must be a time as HH:MM"},
+		{"a boolean digest", `{"digest_at":true}`, "digest_at must be a time as HH:MM"},
+		{"an array digest", `{"digest_at":["08:30"]}`, "digest_at must be a time as HH:MM"},
+		{"an object digest", `{"digest_at":{"at":"08:30"}}`, "digest_at must be a time as HH:MM"},
+		{"a valid class does not excuse a bad digest", `{"progress":"card_only","digest_at":"8:30"}`, "digest_at must be a time as HH:MM"},
 		{"quiet_start alone", `{"quiet_start":"22:00"}`, "must be sent together"},
 		{"quiet_end alone", `{"quiet_end":"08:00"}`, "must be sent together"},
 		{"quiet_start with a null quiet_end", `{"quiet_start":"22:00","quiet_end":null}`, "must be sent together"},
@@ -699,5 +714,214 @@ func TestPutMySlackPrefsFetchFailureAndNoRefresher(t *testing.T) {
 	rec = servePrefs(t, h.PutMySlackPrefs, http.MethodPut, body, uuid.New(), "")
 	if got := decodeSlackPrefsBody(t, rec); rec.Code != http.StatusOK || got.TZSource != apitypes.SlackTZSourceUTCFallback || db.ctxReads != 1 {
 		t.Fatalf("no refresher: status %d response %+v context reads %d, want 200, the fallback zone and one read", rec.Code, got, db.ctxReads)
+	}
+}
+
+// rawPrefsKeys decodes a response body to its raw keys, to see which keys a client actually receives.
+func rawPrefsKeys(t *testing.T, rec *httptest.ResponseRecorder) map[string]json.RawMessage {
+	t.Helper()
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+		t.Fatalf("decode %s: %v", rec.Body.String(), err)
+	}
+	return m
+}
+
+func digestMicros(hh, mm int) pgtype.Time {
+	return pgtype.Time{Microseconds: int64(hh*60+mm) * 60 * 1_000_000, Valid: true}
+}
+
+// The digest time is always a key of the response: JSON null while the digest is off, "HH:MM" once
+// set, on the GET (saved row, no saved row, and no user row).
+func TestSlackPrefsResponsesAlwaysCarryDigestAt(t *testing.T) {
+	uid := uuid.New()
+	cases := []struct {
+		name string
+		db   *fakePrefsDB
+		want string
+	}{
+		{"no saved row", &fakePrefsDB{}, "null"},
+		{"no user row", &fakePrefsDB{getErr: pgx.ErrNoRows}, "null"},
+		{"a saved row with the digest off", &fakePrefsDB{row: &store.SlackNotifyPref{UserID: uid, Outcome: "ping", Progress: "ping", Health: "ping", Automation: "ping"}}, "null"},
+		{"a saved row with a digest time", &fakePrefsDB{row: &store.SlackNotifyPref{
+			UserID: uid, Outcome: "ping", Progress: "ping", Health: "ping", Automation: "digest_only", DigestAt: digestMicros(8, 30),
+		}}, `"08:30"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &Handler{q: store.New(tc.db)}
+			rec := servePrefs(t, h.GetMySlackPrefs, http.MethodGet, "", uid, "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+			}
+			got, present := rawPrefsKeys(t, rec)["digest_at"]
+			if !present || string(got) != tc.want {
+				t.Fatalf("digest_at = %s (present %v) in %s, want %s", got, present, rec.Body.String(), tc.want)
+			}
+		})
+	}
+
+	// The default DTO the handler returns for no row, and the PUT fallback mapper, agree.
+	if d := apitypes.DefaultSlackNotifyPrefs(); d.DigestAt != nil {
+		t.Errorf("DefaultSlackNotifyPrefs().DigestAt = %q, want nil", *d.DigestAt)
+	}
+	dto := slackPrefsDTO(store.SlackNotifyPref{Outcome: "ping", Progress: "ping", Health: "ping", Automation: "digest_only", DigestAt: digestMicros(7, 5)})
+	if dto.DigestAt == nil || *dto.DigestAt != "07:05" {
+		t.Errorf("slackPrefsDTO digest_at = %v, want 07:05", dto.DigestAt)
+	}
+}
+
+// digest_at keeps presence on the way in: an absent key keeps the stored time, null and "" clear it,
+// "HH:MM" sets it, and a null on its own is a real request (not "nothing to update").
+func TestPutMySlackPrefsDigestArguments(t *testing.T) {
+	cases := []struct {
+		name, body string
+		setDigest  bool
+		at         pgtype.Time
+		automation pgtype.Text
+	}{
+		{"a digest time", `{"digest_at":"08:30"}`, true, digestMicros(8, 30), pgtype.Text{}},
+		{"midnight", `{"digest_at":"00:00"}`, true, digestMicros(0, 0), pgtype.Text{}},
+		{"the last minute", `{"digest_at":"23:59"}`, true, digestMicros(23, 59), pgtype.Text{}},
+		{"null alone clears", `{"digest_at":null}`, true, pgtype.Time{}, pgtype.Text{}},
+		{"empty string clears", `{"digest_at":""}`, true, pgtype.Time{}, pgtype.Text{}},
+		{"an omitted key keeps", `{"progress":"card_only"}`, false, pgtype.Time{}, pgtype.Text{}},
+		{"digest_only with a digest time", `{"automation":"digest_only","digest_at":"08:30"}`, true, digestMicros(8, 30), pgtype.Text{String: "digest_only", Valid: true}},
+		{"leaving digest_only while clearing the time", `{"automation":"ping","digest_at":null}`, true, pgtype.Time{}, pgtype.Text{String: "ping", Valid: true}},
+		{"digest_only alone is left to the store", `{"automation":"digest_only"}`, false, pgtype.Time{}, pgtype.Text{String: "digest_only", Valid: true}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &fakePrefsDB{}
+			h := &Handler{q: store.New(db)}
+			rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, tc.body, uuid.New(), "")
+			if rec.Code != http.StatusOK || len(db.upserts) != 1 {
+				t.Fatalf("status %d upserts %d, want 200 and one upsert; body=%s", rec.Code, len(db.upserts), rec.Body.String())
+			}
+			args := db.upserts[0]
+			if got := args[9].(bool); got != tc.setDigest {
+				t.Errorf("set_digest = %v, want %v", got, tc.setDigest)
+			}
+			if got := args[10].(pgtype.Time); got != tc.at {
+				t.Errorf("digest_at arg = %+v, want %+v", got, tc.at)
+			}
+			if got := args[4].(pgtype.Text); got != tc.automation {
+				t.Errorf("automation arg = %+v, want %+v", got, tc.automation)
+			}
+		})
+	}
+}
+
+// The PUT answers with the saved digest time as "HH:MM", keeps it across an unrelated save, and
+// answers with the key present as null once it is cleared.
+func TestPutMySlackPrefsResponseCarriesTheDigestTime(t *testing.T) {
+	db := &fakePrefsDB{}
+	h := &Handler{q: store.New(db)}
+	uid := uuid.New()
+	rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, `{"automation":"digest_only","digest_at":"08:30"}`, uid, "")
+	got := decodeSlackPrefsBody(t, rec)
+	if rec.Code != http.StatusOK || got.DigestAt == nil || *got.DigestAt != "08:30" || got.Automation != apitypes.SlackNotifyDigestOnly {
+		t.Fatalf("status %d response %s, want 200 with digest_only and 08:30", rec.Code, rec.Body.String())
+	}
+	rec = servePrefs(t, h.PutMySlackPrefs, http.MethodPut, `{"progress":"card_only"}`, uid, "")
+	if got := decodeSlackPrefsBody(t, rec); rec.Code != http.StatusOK || got.DigestAt == nil || *got.DigestAt != "08:30" {
+		t.Fatalf("after an unrelated save: status %d response %s, want the time kept", rec.Code, rec.Body.String())
+	}
+	rec = servePrefs(t, h.PutMySlackPrefs, http.MethodPut, `{"automation":"ping","digest_at":null}`, uid, "")
+	if raw, present := rawPrefsKeys(t, rec)["digest_at"]; rec.Code != http.StatusOK || !present || string(raw) != "null" {
+		t.Fatalf("after the clear: status %d digest_at %s (present %v) in %s, want 200 and an explicit null", rec.Code, raw, present, rec.Body.String())
+	}
+}
+
+// The database's digest-pairing CHECK is a 400 the owner can act on, worded by what the request
+// asked for; any other CHECK keeps the generic retry conflict.
+func TestPutMySlackPrefsDigestPairingViolations(t *testing.T) {
+	const pairing = "slack_notify_prefs_digest_only_check"
+	cases := []struct {
+		name, body, constraint string
+		wantCode               int
+		wantMsg                string
+	}{
+		{"digest_only without a digest time", `{"automation":"digest_only"}`, pairing, http.StatusBadRequest,
+			"Set a daily digest time before choosing Digest only for automation"},
+		{"clearing the time under a stored digest_only", `{"digest_at":null}`, pairing, http.StatusBadRequest,
+			"Choose Ping me or Off for automation first"},
+		{"clearing the time with an automation value that is not digest_only", `{"automation":"off","digest_at":""}`, pairing, http.StatusBadRequest,
+			"Choose Ping me or Off for automation first"},
+		{"another constraint on a digest request", `{"automation":"digest_only","digest_at":"08:30"}`, "slack_notify_prefs_digest_at_range_check", http.StatusConflict,
+			"try again"},
+		{"the quiet pair constraint", `{"quiet_start":"22:00","quiet_end":"08:00"}`, "slack_notify_prefs_quiet_pair_check", http.StatusConflict,
+			"try again"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &fakePrefsDB{upsertErr: &pgconn.PgError{Code: "23514", ConstraintName: tc.constraint, Message: "secret detail"}}
+			h := &Handler{q: store.New(db)}
+			rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, tc.body, uuid.New(), "")
+			if rec.Code != tc.wantCode || !strings.Contains(rec.Body.String(), tc.wantMsg) {
+				t.Fatalf("status %d body %s, want %d mentioning %q", rec.Code, rec.Body.String(), tc.wantCode, tc.wantMsg)
+			}
+			if strings.Contains(rec.Body.String(), "secret detail") || strings.Contains(rec.Body.String(), tc.constraint) {
+				t.Fatalf("the response leaks the database error: %s", rec.Body.String())
+			}
+		})
+	}
+	// The two pairing messages are exact, not substrings of something longer.
+	for body, want := range map[string]string{
+		`{"automation":"digest_only"}`: "Set a daily digest time before choosing Digest only for automation",
+		`{"digest_at":null}`:           "Choose Ping me or Off for automation first",
+	} {
+		db := &fakePrefsDB{upsertErr: &pgconn.PgError{Code: "23514", ConstraintName: pairing}}
+		h := &Handler{q: store.New(db)}
+		rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, body, uuid.New(), "")
+		var got map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || got["error"] != want {
+			t.Errorf("%s: body = %s, want error %q", body, rec.Body.String(), want)
+		}
+	}
+}
+
+// Setting a digest time fetches the owner's Slack zone once for a link that never had a fetch, like
+// setting quiet hours; clearing it, or any save that leaves the digest alone, does not.
+func TestPutMySlackPrefsDigestTimeFetchesTheZoneOnlyWhenNeeded(t *testing.T) {
+	cases := []struct {
+		name      string
+		zone      fakeSlackZone
+		body      string
+		wantCalls int
+	}{
+		{"a digest time, linked, never fetched", confirmedLink(), `{"digest_at":"08:30"}`, 1},
+		{"digest_only with a digest time", confirmedLink(), `{"automation":"digest_only","digest_at":"08:30"}`, 1},
+		{"a digest time with an attempt on file", attemptedFor(confirmedLink(), "U1"), `{"digest_at":"08:30"}`, 0},
+		{"a digest time, no confirmed link", fakeSlackZone{resolvedID: pgtype.Text{String: "U1", Valid: true}}, `{"digest_at":"08:30"}`, 0},
+		{"the digest cleared", confirmedLink(), `{"digest_at":null}`, 0},
+		{"the digest cleared with an empty string", confirmedLink(), `{"digest_at":""}`, 0},
+		{"a save that leaves the digest alone", confirmedLink(), `{"progress":"card_only"}`, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &fakePrefsDB{zone: tc.zone}
+			h := &Handler{q: store.New(db)}
+			calls := 0
+			h.SetSlackTZRefresher(func(context.Context, uuid.UUID) error {
+				calls++
+				db.zone.fenced = "Europe/Bucharest"
+				db.zone.fetchedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+				db.zone.forID = db.zone.resolvedID
+				return nil
+			})
+			rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, tc.body, uuid.New(), "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+			}
+			if calls != tc.wantCalls {
+				t.Fatalf("refresher calls = %d, want %d", calls, tc.wantCalls)
+			}
+			if tc.wantCalls == 1 {
+				if got := decodeSlackPrefsBody(t, rec); got.TZ != "Europe/Bucharest" || got.TZSource != apitypes.SlackTZSourceSlack {
+					t.Errorf("response zone = %q (%s), want the fetched Europe/Bucharest", got.TZ, got.TZSource)
+				}
+			}
+		})
 	}
 }

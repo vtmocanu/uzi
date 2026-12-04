@@ -6,6 +6,7 @@
   "quiet_start": "",
   "quiet_end": "",
   "decisions_respect_quiet": false,
+  "digest_at": null,
   "tz": "",
   "tz_source": ""
 }

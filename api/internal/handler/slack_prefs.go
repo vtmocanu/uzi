@@ -5,11 +5,14 @@ package handler
 // a uzc_ Bearer; the PUT additionally refuses the read-only admin_ro token class.
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -37,6 +40,16 @@ func slackQuietClock(t pgtype.Time) string {
 	}
 	minutes := t.Microseconds / int64(time.Minute/time.Microsecond)
 	return fmt.Sprintf("%02d:%02d", minutes/60, minutes%60)
+}
+
+// slackDigestClock renders the stored daily digest time as the wire value: "HH:MM", or nil (JSON
+// null) when the digest is off.
+func slackDigestClock(t pgtype.Time) *string {
+	if !t.Valid {
+		return nil
+	}
+	s := slackQuietClock(t)
+	return &s
 }
 
 // parseSlackQuietClock reads a quiet time sent as exactly "HH:MM": two digits, a colon, two
@@ -73,6 +86,7 @@ func slackPrefsDTO(row store.SlackNotifyPref) apitypes.SlackNotifyPrefsDTO {
 	dto.QuietStart = slackQuietClock(row.QuietStart)
 	dto.QuietEnd = slackQuietClock(row.QuietEnd)
 	dto.DecisionsRespectQuiet = row.DecisionsRespectQuiet
+	dto.DigestAt = slackDigestClock(row.DigestAt)
 	return dto
 }
 
@@ -90,6 +104,7 @@ func slackPrefsFromContext(row store.GetSlackNotifyContextRow) apitypes.SlackNot
 		QuietStart:            slackQuietClock(row.QuietStart),
 		QuietEnd:              slackQuietClock(row.QuietEnd),
 		DecisionsRespectQuiet: row.DecisionsRespectQuiet,
+		DigestAt:              slackDigestClock(row.DigestAt),
 		TZ:                    name,
 		TZSource:              source,
 	}
@@ -118,12 +133,13 @@ func (h *Handler) GetMySlackPrefs(w http.ResponseWriter, r *http.Request) {
 }
 
 // slackPrefAllowed lists the values each configurable class accepts over the API. digest_only is
-// admitted by the store CHECK but refused here until the daily digest lands (#4850 M2).
+// accepted for automation only; the store CHECK additionally requires a digest time to be set
+// (PutMySlackPrefs maps that refusal to a 400).
 var slackPrefAllowed = map[string][]string{
 	"outcome":    {apitypes.SlackNotifyPing, apitypes.SlackNotifyCardOnly},
 	"progress":   {apitypes.SlackNotifyPing, apitypes.SlackNotifyCardOnly},
 	"health":     {apitypes.SlackNotifyPing, apitypes.SlackNotifyCardOnly},
-	"automation": {apitypes.SlackNotifyPing, apitypes.SlackNotifyOff},
+	"automation": {apitypes.SlackNotifyPing, apitypes.SlackNotifyOff, apitypes.SlackNotifyDigestOnly},
 }
 
 // slackPrefParam validates one optional field and returns its upsert argument: a valid Text for a
@@ -138,7 +154,7 @@ func slackPrefParam(field string, v *string) (pgtype.Text, string) {
 			return pgtype.Text{String: *v, Valid: true}, ""
 		}
 	}
-	return pgtype.Text{}, field + " must be one of: " + allowed[0] + ", " + allowed[1]
+	return pgtype.Text{}, field + " must be one of: " + strings.Join(allowed, ", ")
 }
 
 // slackQuietParams validates the quiet-hours fields of a PUT and returns the upsert arguments.
@@ -172,6 +188,33 @@ func slackQuietParams(start, end *string) (setQuiet bool, qs, qe pgtype.Time, ms
 	return true, qs, qe, ""
 }
 
+// slackDigestParams reads the digest_at field of a PUT, which keeps presence: an absent key keeps the
+// stored time (setDigest false), JSON null or "" turns the digest off, "HH:MM" sets it (the same
+// exact-form rule as quiet hours), and any other JSON value is refused. The message is empty when
+// valid.
+func slackDigestParams(raw json.RawMessage) (setDigest bool, at pgtype.Time, msg string) {
+	const bad = "digest_at must be a time as HH:MM, from 00:00 to 23:59, or null to turn the daily digest off"
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return false, pgtype.Time{}, ""
+	}
+	if bytes.Equal(raw, []byte("null")) {
+		return true, pgtype.Time{}, ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return false, pgtype.Time{}, bad
+	}
+	if s == "" {
+		return true, pgtype.Time{}, ""
+	}
+	at, ok := parseSlackQuietClock(s)
+	if !ok {
+		return false, pgtype.Time{}, bad
+	}
+	return true, at, ""
+}
+
 // slackTZNeedsFetch reports whether the owner's Slack zone has never been fetched for the Slack
 // account they are linked to now: the link is confirmed and no attempt (a stored zone, or a failed
 // fetch) is recorded for the current resolved id. Once an attempt exists the daily refresh is the
@@ -184,7 +227,7 @@ func slackTZNeedsFetch(row store.GetSlackNotifyContextRow) bool {
 }
 
 // refreshSlackTZAfterSave fetches the owner's Slack zone once, best effort, so the response to a
-// PUT that set quiet hours carries the zone they will be read in. It runs only when a refresher is
+// PUT that set quiet hours or a digest time carries the zone they will be read in. It runs only when a refresher is
 // wired and the owner has no fetch attempt for the current Slack id (so repeated saves add no
 // fetches), bounded by slackTZRefreshTimeout; an error is logged and the response then shows the
 // fallback. It reports whether a fetch was attempted.
@@ -221,15 +264,18 @@ func (h *Handler) PutMySlackPrefs(w http.ResponseWriter, r *http.Request) {
 		QuietStart            *string `json:"quiet_start"`
 		QuietEnd              *string `json:"quiet_end"`
 		DecisionsRespectQuiet *bool   `json:"decisions_respect_quiet"`
+		// DigestAt keeps presence: a plain *string cannot tell an absent key (keep) from a null
+		// (turn the digest off).
+		DigestAt json.RawMessage `json:"digest_at"`
 	}
 	if err := httpx.DecodeJSONStrict(r, &req); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	if req.Outcome == nil && req.Progress == nil && req.Health == nil && req.Automation == nil &&
-		req.QuietStart == nil && req.QuietEnd == nil && req.DecisionsRespectQuiet == nil {
+		req.QuietStart == nil && req.QuietEnd == nil && req.DecisionsRespectQuiet == nil && len(req.DigestAt) == 0 {
 		httpx.Error(w, http.StatusBadRequest,
-			"at least one of outcome, progress, health, automation, quiet_start with quiet_end, or decisions_respect_quiet is required")
+			"at least one of outcome, progress, health, automation, quiet_start with quiet_end, decisions_respect_quiet, or digest_at is required")
 		return
 	}
 	var arg store.UpsertSlackNotifyPrefsParams
@@ -260,9 +306,26 @@ func (h *Handler) PutMySlackPrefs(w http.ResponseWriter, r *http.Request) {
 	if req.DecisionsRespectQuiet != nil {
 		arg.DecisionsRespectQuiet = pgtype.Bool{Bool: *req.DecisionsRespectQuiet, Valid: true}
 	}
+	setDigest, digestAt, msg := slackDigestParams(req.DigestAt)
+	if msg != "" {
+		httpx.Error(w, http.StatusBadRequest, msg)
+		return
+	}
+	arg.SetDigest, arg.DigestAt = setDigest, digestAt
 	row, err := h.q.UpsertSlackNotifyPrefs(r.Context(), arg)
 	if err != nil {
 		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23514" && pgErr.ConstraintName == "slack_notify_prefs_digest_only_check" {
+			// The final row would pair automation = digest_only with no digest time: either this
+			// request chose digest_only without one on file, or it cleared the time while the stored
+			// automation is digest_only. Nothing was written.
+			if req.Automation != nil && *req.Automation == apitypes.SlackNotifyDigestOnly {
+				httpx.Error(w, http.StatusBadRequest, "Set a daily digest time before choosing Digest only for automation")
+			} else {
+				httpx.Error(w, http.StatusBadRequest, "Choose Ping me or Off for automation first")
+			}
+			return
+		}
 		if errors.As(err, &pgErr) && pgErr.Code == "23514" {
 			// A CHECK refused the final row: a concurrent save left a combination the table does not
 			// allow. Nothing was written; the owner reloads and saves again.
@@ -274,11 +337,11 @@ func (h *Handler) PutMySlackPrefs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The save committed. Read the owner's zone (one read), fetching it from Slack first when this
-	// save set quiet hours and no fetch was ever tried for their current Slack account. A read that
+	// save set quiet hours or a digest time and no fetch was ever tried for their current Slack account. A read that
 	// fails after a committed save is not an error to the owner: the response then carries the
 	// saved preferences with the UTC fallback zone.
 	ctxRow, err := h.q.GetSlackNotifyContext(r.Context(), user.ID)
-	if err == nil && setQuiet && quietStart.Valid && h.refreshSlackTZAfterSave(r.Context(), user.ID, ctxRow) {
+	if err == nil && (setQuiet && quietStart.Valid || setDigest && digestAt.Valid) && h.refreshSlackTZAfterSave(r.Context(), user.ID, ctxRow) {
 		ctxRow, err = h.q.GetSlackNotifyContext(r.Context(), user.ID)
 	}
 	if err != nil {

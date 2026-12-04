@@ -120,7 +120,12 @@ func contractCases() []contractCase {
 		newContractCase[AdminUsageDTO]("admin_usage"),
 		newContractCase[RunOutcomesDTO]("run_outcomes"),
 		newContractCase[UserSettingsDTO]("user_settings"),
-		newContractCase[SlackNotifyPrefsDTO]("slack_notify_prefs"),
+		// PRD #4850 M2: digest_at is the daily digest time as "HH:MM" (nil/null = digest off), so the
+		// populated "x" is replaced by a real time; the zero.json carries the null.
+		newContractCaseWith[SlackNotifyPrefsDTO]("slack_notify_prefs", func(v *SlackNotifyPrefsDTO) {
+			at := "08:30"
+			v.DigestAt = &at
+		}),
 		newContractCase[ProviderDTO]("provider"),
 		// Issue #4948: the 200 body of a provider Test. Its key_shape_warning is a closed vocabulary
 		// ("structural_character" or "number_only"), so the populated "x" is replaced by a real word;

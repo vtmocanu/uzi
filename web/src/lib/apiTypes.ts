@@ -913,6 +913,9 @@ export interface SlackNotifyPrefs {
   quiet_start: string;
   quiet_end: string;
   decisions_respect_quiet: boolean;
+  // digest_at is the daily digest time ("HH:MM"), null when the digest is off; absent from a
+  // server that predates the digest (#4850 M2).
+  digest_at?: string | null;
   tz: string;
   tz_source: "slack" | "utc_fallback";
 }

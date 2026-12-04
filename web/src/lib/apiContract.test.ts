@@ -1118,8 +1118,9 @@ describe("provider Test result contract (PRD #4322 D38)", () => {
 }
 
 // ── SlackNotifyPrefs (PRD #4849) ────────────────────────────────────────────
-// All-scalar DTO: the literal unions widen to string in the recorded fixtures, whose
-// zero value is the empty string (Go's zero SlackNotifyPrefsDTO, not the API default).
+// The literal unions widen to string in the recorded fixtures, whose zero value is the empty
+// string (Go's zero SlackNotifyPrefsDTO, not the API default). digest_at is the one nullable
+// field (null = daily digest off), so zero.json carries a null for it.
 {
   const _slackPrefsMissing: never = null as unknown as Exclude<keyof SlackNotifyPrefs, keyof typeof slackNotifyPrefsFull>;
   const _slackPrefsExtra: never = null as unknown as Exclude<keyof typeof slackNotifyPrefsFull, keyof SlackNotifyPrefs>;
@@ -2146,8 +2147,8 @@ const dtos: { stem: string; nullable: boolean }[] = [
   { stem: "admin_user_usage", nullable: true },
   { stem: "admin_usage", nullable: true },
   { stem: "user_settings", nullable: true },
-  // PRD #4849: four scalar strings, no nullable field, so zero.json carries no null.
-  { stem: "slack_notify_prefs", nullable: false },
+  // PRD #4850 M2: digest_at is a nullable string (null = daily digest off), so zero.json carries a null.
+  { stem: "slack_notify_prefs", nullable: true },
   // PRD #3254 M2: all three carry nulls in zero.json (nil slices, nil pointers).
   { stem: "effective_settings", nullable: true },
   { stem: "effective_settings_start_preview", nullable: true },
