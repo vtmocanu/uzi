@@ -113,9 +113,15 @@ func TestAnswerRacingRequiredSubmitsOneWinnerLiveDB(t *testing.T) {
 	if body.QuestionID != "q-race" || len(body.Answers) != 1 || body.Answers[0] != "yes" {
 		t.Fatalf("input body = %+v, want question q-race answers [yes]", body)
 	}
+	// The one receipt (the run-wide count above) must belong to the submitted question.
+	var receiptQ string
 	var label *string
-	if err := a.reader.QueryRow(a.ctx, `SELECT answer_label FROM answer_submission_receipts WHERE run_id = $1`, a.run).Scan(&label); err != nil || label == nil || *label != "Yes" {
-		t.Fatalf("receipt label = %v (err %v), want Yes", label, err)
+	if err := a.reader.QueryRow(a.ctx, `SELECT question_id, answer_label FROM answer_submission_receipts WHERE run_id = $1`, a.run).Scan(&receiptQ, &label); err != nil || receiptQ != "q-race" || label == nil || *label != "Yes" {
+		got := "<NULL>"
+		if label != nil {
+			got = *label
+		}
+		t.Fatalf("receipt question_id = %q label = %q (err %v), want q-race / Yes", receiptQ, got, err)
 	}
 }
 
