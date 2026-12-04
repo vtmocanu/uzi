@@ -125,7 +125,7 @@ func (a *asana) resolveTagGIDs(ctx context.Context, names []string) (map[string]
 // ListLabels implements forge.IssueTracker: the stored eligibility name first, then the
 // workspace tags uzi can address by name (a name borne by one tag only), each once.
 func (a *asana) ListLabels(ctx context.Context, projectID int64) ([]forge.Label, error) {
-	if _, err := a.requireProject(projectID); err != nil {
+	if err := a.requireProject(projectID); err != nil {
 		return nil, err
 	}
 	tags, err := a.workspaceTags(ctx)

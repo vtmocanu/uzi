@@ -125,16 +125,16 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 }
 
 // requireProject is the guard every forge.IssueTracker method starts with, before any
-// request: the bound project, ErrProjectNotBound for an unbound driver, or
+// request: nil for the bound project, ErrProjectNotBound for an unbound driver, or
 // ErrProjectMismatch when projectID is not the bound one.
-func (a *asana) requireProject(projectID int64) (ProjectRef, error) {
+func (a *asana) requireProject(projectID int64) error {
 	if a.project == (ProjectRef{}) {
-		return ProjectRef{}, a.red.sentinel(ErrProjectNotBound, 0, "")
+		return a.red.sentinel(ErrProjectNotBound, 0, "")
 	}
 	if projectID != a.projectID {
-		return ProjectRef{}, a.red.sentinel(ErrProjectMismatch, 0, "")
+		return a.red.sentinel(ErrProjectMismatch, 0, "")
 	}
-	return a.project, nil
+	return nil
 }
 
 // requireWorkspace refuses a call of a driver built without a workspace: only

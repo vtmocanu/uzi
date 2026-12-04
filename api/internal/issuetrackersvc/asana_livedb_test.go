@@ -155,8 +155,8 @@ func TestAsanaConnectBindsTheWorkspaceLiveDB(t *testing.T) {
 		if !strings.Contains(e.Message, h.srv.WorkspaceGID) || !strings.Contains(e.Message, other) {
 			t.Errorf("the refusal must list the workspaces: %q", e.Message)
 		}
-		wantKind(t, errOf(h.svc.Connect(ctx, user, "asana", h.srv.URL, h.srv.Token, WithWorkspace(stranger))), KindBadRequest)
-		wantKind(t, errOf(h.svc.Connect(ctx, user, "asana", h.srv.URL, h.srv.Token, WithWorkspace("../x"))), KindBadRequest)
+		_ = wantKind(t, errOf(h.svc.Connect(ctx, user, "asana", h.srv.URL, h.srv.Token, WithWorkspace(stranger))), KindBadRequest)
+		_ = wantKind(t, errOf(h.svc.Connect(ctx, user, "asana", h.srv.URL, h.srv.Token, WithWorkspace("../x"))), KindBadRequest)
 		c, err := h.svc.Connect(ctx, user, "asana", h.srv.URL, h.srv.Token, WithWorkspace(other))
 		if err != nil || c.WorkspaceID != other {
 			t.Fatalf("named workspace: %+v, %v", c, err)
@@ -164,7 +164,7 @@ func TestAsanaConnectBindsTheWorkspaceLiveDB(t *testing.T) {
 	})
 	t.Run("a kind with no workspaces refuses one", func(t *testing.T) {
 		h := newAsanaLive(t)
-		wantKind(t, errOf(h.svc.Connect(ctx, h.user, "youtrack", testHost, tokenA, WithWorkspace("123"))), KindBadRequest)
+		_ = wantKind(t, errOf(h.svc.Connect(ctx, h.user, "youtrack", testHost, tokenA, WithWorkspace("123"))), KindBadRequest)
 	})
 }
 
@@ -240,20 +240,20 @@ func TestAsanaLinkRepoLiveDB(t *testing.T) {
 	t.Run("a section named Completed is refused", func(t *testing.T) {
 		h := newAsanaLive(t)
 		h.srv.AddSection(h.project, "Completed")
-		wantKind(t, errOf(h.svc.LinkRepo(ctx, h.user, h.freshRepo(), h.conn, h.project, h.tag)), KindConflict)
+		_ = wantKind(t, errOf(h.svc.LinkRepo(ctx, h.user, h.freshRepo(), h.conn, h.project, h.tag)), KindConflict)
 	})
 	t.Run("a project or tag of another workspace is not found", func(t *testing.T) {
 		h := newAsanaLive(t)
 		ws := h.srv.AddWorkspace("Elsewhere")
 		foreignProject := h.srv.AddProject(ws, "Foreign")
 		foreignTag := h.srv.AddTag(ws, "foreign")
-		wantKind(t, errOf(h.svc.LinkRepo(ctx, h.user, h.freshRepo(), h.conn, foreignProject, h.tag)), KindBadRequest)
-		wantKind(t, errOf(h.svc.LinkRepo(ctx, h.user, h.freshRepo(), h.conn, h.project, foreignTag)), KindBadRequest)
+		_ = wantKind(t, errOf(h.svc.LinkRepo(ctx, h.user, h.freshRepo(), h.conn, foreignProject, h.tag)), KindBadRequest)
+		_ = wantKind(t, errOf(h.svc.LinkRepo(ctx, h.user, h.freshRepo(), h.conn, h.project, foreignTag)), KindBadRequest)
 	})
 	t.Run("a malformed id is a 400 before any request", func(t *testing.T) {
 		h := newAsanaLive(t)
 		h.srv.ResetRequests()
-		wantKind(t, errOf(h.svc.LinkRepo(ctx, h.user, h.freshRepo(), h.conn, "12/34", h.tag)), KindBadRequest)
+		_ = wantKind(t, errOf(h.svc.LinkRepo(ctx, h.user, h.freshRepo(), h.conn, "12/34", h.tag)), KindBadRequest)
 		if n := len(h.srv.Requests()); n != 0 {
 			t.Errorf("%d requests for a malformed project id", n)
 		}

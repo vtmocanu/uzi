@@ -135,7 +135,7 @@ func (a *asana) ListIssuesWithState(ctx context.Context, projectID int64, opts f
 // numbers them (allocating only when allocate is set), and sorts them by update instant
 // and number before honouring opts.Limit.
 func (a *asana) list(ctx context.Context, projectID int64, opts forge.ListIssuesOptions, allocate bool) ([]issuesource.StatedIssue, error) {
-	if _, err := a.requireProject(projectID); err != nil {
+	if err := a.requireProject(projectID); err != nil {
 		return nil, err
 	}
 	if err := a.requireWorkspace(); err != nil {
@@ -250,7 +250,7 @@ func (a *asana) matches(t asTask, opts forge.ListIssuesOptions, tagIDs map[strin
 // in the connection's workspace and a member of the bound project (PRD #4765 A4): a task
 // removed from the project, or one outside the workspace, reads as gone.
 func (a *asana) resolveTask(ctx context.Context, projectID, issueIID int64, fields string) (asTask, error) {
-	if _, err := a.requireProject(projectID); err != nil {
+	if err := a.requireProject(projectID); err != nil {
 		return asTask{}, err
 	}
 	if err := a.requireWorkspace(); err != nil {

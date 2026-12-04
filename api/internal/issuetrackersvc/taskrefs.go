@@ -90,7 +90,7 @@ func (r *storeTaskRefs) allocate(ctx context.Context, id string) (int64, error) 
 			return n, nil
 		}
 		var pe *pgconn.PgError
-		if !errors.Is(err, pgx.ErrNoRows) && !(errors.As(err, &pe) && pe.Code == sqlStateUniqueViolation) {
+		if !errors.Is(err, pgx.ErrNoRows) && (!errors.As(err, &pe) || pe.Code != sqlStateUniqueViolation) {
 			return 0, fmt.Errorf("allocate a task number: %w", err)
 		}
 		// No row: the id has a number already. A unique violation: another allocation took

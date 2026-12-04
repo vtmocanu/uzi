@@ -18,16 +18,14 @@ import (
 // asanaFix is a fake workspace with one project of two sections, an eligibility tag, and a
 // driver bound to them.
 type asanaFix struct {
-	srv      *asanatest.Server
-	refs     TaskRefs
-	project  string
-	todo     string
-	doing    string
-	tag      string
-	drv      *asana
-	sleeps   []time.Duration
-	forgeID  int64
-	shortKey string
+	srv     *asanatest.Server
+	refs    TaskRefs
+	project string
+	todo    string
+	doing   string
+	tag     string
+	drv     *asana
+	sleeps  []time.Duration
 }
 
 const asanaForgeID = 7
@@ -664,7 +662,7 @@ func TestAsanaPermalinkIsValidatedBeforeItIsShown(t *testing.T) {
 		"control":     f.srv.URL + "/0/1/\n2",
 		"fragment":    f.srv.URL + "/0/1/2#x",
 		"no path":     f.srv.URL,
-		"bidi":        f.srv.URL + "/0/‮1",
+		"bidi":        f.srv.URL + "/0/\u202e1",
 		"javascript":  "javascript:alert(1)",
 		"relative":    "/0/1/2",
 		"empty":       "",

@@ -46,7 +46,7 @@ func TestIssueTrackerAsanaMigrationDownWithALinkedRepoLiveDB(t *testing.T) {
 	asanaRepo, youtrackRepo := uuid.New(), uuid.New()
 	mustExec(ctx, t, pool, "INSERT INTO users(id,email,password_hash) VALUES($1,$2,'x')", user, user.String()+"@example.com")
 	mustExec(ctx, t, pool, `INSERT INTO forge_connections(id,user_id,forge_type,base_url,bot_username,bot_forge_user_id,token_ciphertext) VALUES($1,$2,'github','https://example.com','bot',1,'x')`, forgeConn, user)
-	mustExec(ctx, t, pool, `INSERT INTO issue_tracker_connections(id,user_id,kind,base_url,account_id,account_login,token_ciphertext,workspace_id) VALUES($1,$2,'asana','https://app.asana.com','1200000000000001','bot','x','1200000000000002')`, asana, user)
+	mustExec(ctx, t, pool, `INSERT INTO issue_tracker_connections(id,user_id,kind,base_url,account_id,account_login,token_ciphertext,workspace_id) VALUES($1,$2,'asana','https://app.asana.com','11','bot','x','12')`, asana, user)
 	mustExec(ctx, t, pool, `INSERT INTO issue_tracker_connections(id,user_id,kind,base_url,account_id,account_login,token_ciphertext) VALUES($1,$2,'youtrack','https://youtrack.example.com','1-1','bot','x')`, youtrack, user)
 	for i, r := range []struct {
 		id   uuid.UUID
@@ -55,9 +55,9 @@ func TestIssueTrackerAsanaMigrationDownWithALinkedRepoLiveDB(t *testing.T) {
 		mustExec(ctx, t, pool, `INSERT INTO repos(id,connection_id,forge_project_id,path_with_namespace,web_url,default_branch) VALUES($1,$2,$3,$4,'https://example.com/'||$4,'main')`, r.id, forgeConn, i+1, r.path)
 	}
 	link := func(repo, conn uuid.UUID, project, short string) {
-		mustExec(ctx, t, pool, `UPDATE repos SET issue_tracker_connection_id=$2, issue_tracker_project_id=$3, issue_tracker_project_short=$4, eligibility_tag_id='1200000000000003', eligibility_tag_name='uzi', issue_tracker_linked_at=now() WHERE id=$1`, repo, conn, project, short)
+		mustExec(ctx, t, pool, `UPDATE repos SET issue_tracker_connection_id=$2, issue_tracker_project_id=$3, issue_tracker_project_short=$4, eligibility_tag_id='14', eligibility_tag_name='uzi', issue_tracker_linked_at=now() WHERE id=$1`, repo, conn, project, short)
 	}
-	link(asanaRepo, asana, "1200000000000004", "ATLAS")
+	link(asanaRepo, asana, "13", "ATLAS")
 	link(youtrackRepo, youtrack, "0-1", "UZI")
 
 	if err := store.MigrateDownTo(ctx, dsn, ver-1); err != nil {
