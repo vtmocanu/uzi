@@ -83,7 +83,7 @@ Later source/policy edits affect new provider-judge rows only; claims of a provi
 
 ### Jobs and `/api/v1`
 
-Freeze the owner's Claude source inside CreateJobRun's transaction. The provider model is lane-aware; source/model/host failures become documented typed v1 reasons, not a logged 500. The error mapping landed in #4541 (PR #4543): `writeProviderCreateRefusal` maps every provider reason to 409 and `writeV1JobError` calls it; reuse it unchanged. `Error.reason` is a free string, so document the reachable reasons in the existing POST /jobs 409 description in api/openapi/v1.yaml (no new status code); the public job status enum is unchanged (TestV1OpenAPIEnumsMatchGo). Run check:api-v1-compat. Existing product scopes, origin visibility, input ownership, rate/cap and terminal-job rules remain unchanged.
+Freeze the owner's Claude source inside CreateJobRun's transaction. The provider model is lane-aware; source/model/host failures become documented typed v1 reasons, not a logged 500. The error mapping landed in #4541 (PR #4543): `writeProviderCreateRefusal` maps every provider reason to 409 and `writeV1JobError` calls it; reuse it unchanged (M3 adds one arm for its new host refusal). `Error.reason` is a free string, so document the reachable reasons in the existing POST /jobs 409 description in api/openapi/v1.yaml (no new status code); the public job status enum is unchanged (TestV1OpenAPIEnumsMatchGo). Run check:api-v1-compat. Existing product scopes, origin visibility, input ownership, rate/cap and terminal-job rules remain unchanged.
 
 ### Plan and code checkers
 
@@ -194,23 +194,34 @@ Seams were located at `643bc0e17`; confirm each by symbol before editing.
 1. **Runner scope: JobRunner lane mode only.** `CreateJobRun` is the only writer of `egress_profile_id` (`api/internal/store/queries/jobs.sql`), and a profile-bound claim routes to `JobRunner` (`agent/src/worker.ts`). Wire only that path:
    - `preflightReason` gains a job/provider mode that accepts a provider binding instead of requiring the Anthropic OAuth token;
    - lift the job runner's refusal of a claim carrying both `secrets.provider` and `isolated_fetch` for isolated Claude claims;
-   - build the SDK credential with the M1b helpers (`sdkCredentialFromBinding`, `resolveProviderModel`, `stripProviderCost`, the gateway-limit classifier).
+   - reuse the M1b helpers job-runner already wires (`sdkCredentialFromBinding`, `resolveProviderModel`, `stripProviderCost`, the gateway-limit classifier) on the lane branch; do not rebuild them.
 
    `IsolatedRunner` and `IsolatedExecutor` are unreachable for providers and keep refusing provider claims; this supersedes the shared contract's line naming them. The lane's tool set (`ISOLATED_TOOLS` in `agent/src/isolated-executor.ts`: Read, Write, Edit, Grep, Glob and the fetch tool) is unchanged: no shell or HTTP tool, so ADR-1906's "reach without a client" argument still holds. Exercise the real site-list path through `JobRunner` lane mode in tests.
 2. **Create-time admission (both seams).** Replace the two current refusals: `harness_resolver.go` (the `origin.JobSiteList` arm) and the closure backstop in `CreateJobRun` (`api/internal/workersvc/jobs.go`).
-   - The resolver freezes the provider binding as for M1b.
-   - Admission runs once, in the `CreateJobRun` transaction after the profile lookup (404/403 still win). Check the frozen revision's base URL against `UZI_PROVIDER_ALLOWED_BASE_URLS`, its host against the isolated provider-host list, and an effective port of 443.
-   - Refusal order: `provider_source_unusable`, then `provider_model_unmapped`, then `provider_host_not_admitted_isolated`, each a typed 409 with the create rolled back: no committed job, no attached inputs.
+   - The resolver freezes the provider binding as for M1b. The freeze already proves the base URL is an allowlist entry, so create time adds only the host and port check.
+   - That check runs once, in the `CreateJobRun` insert closure after the profile lookup, at the spot of today's closure backstop: the frozen revision's host must be in the isolated provider-host list, with an effective port of 443.
+   - The resulting order follows the existing seams. Pin it in tests:
+     1. `provider_source_unusable` (the freeze, before the closure);
+     2. profile 404/403 (closure);
+     3. `provider_host_not_admitted_isolated` (closure);
+     4. `provider_model_unmapped` (`verifyRunBinding`, after the closure).
+
+     Each provider refusal is a typed 409 with the create rolled back: no committed job, no attached inputs. A source refusal ahead of the profile lookup reveals nothing about the profile.
+   - Plumbing: a new workersvc sentinel and reason constant, plus one new arm in `writeProviderCreateRefusal` (`api/internal/handler/providers_source.go`) mapping it to 409 (the Jobs section's "reuse it unchanged" gains this one arm for M3). Also a claim hold constant for the claim-time `failure_reason`. The CLI needs no change; the reason is free text.
    - `jobLaneNonAtomic` (no transaction) keeps refusing a site-list provider job.
-   - Update D16, the `CreateJobRun` comment, the `ErrProviderLaneUnsupported` doc comment (`provider_source.go`) and the POST /jobs 409 description in `api/openapi/v1.yaml` (no new status code or enum; `check:api-v1-compat`). Flip the v1 tests that pin today's refusal.
+   - Append a "superseded for M3 by D41" note to D16 rather than rewriting it. Update the `CreateJobRun` comment, the `ErrProviderLaneUnsupported` doc comment (`provider_source.go`) and the POST /jobs 409 description in `api/openapi/v1.yaml` (no new status code or enum; `check:api-v1-compat`). Flip the v1 tests that pin today's refusal.
 3. **Claim-time recheck, both key modes.** One helper checks the frozen revision's destination (allowlisted base URL, host in the isolated list, port 443).
-   - Call it at assembly (`providerBindingRefusal` and the operator arm in `provider_claim.go`) and in `lockedProviderRefusal` before its user/operator mode dispatch, so personal, shared `per_user_key` and `operator_key` bindings get the same rule before any credential opens and at final locked delivery.
+   - Call it only once the existing mode-specific check has passed, that is when that arm returns no refusal. That covers the identity checks and, for `operator_key`, the grant recheck. Call it reading the locked revision:
+     - at assembly, after `providerBindingRefusal` and after the operator arm in `provider_claim.go`;
+     - at final locked delivery, inside `lockedProviderRefusal` after its user/operator mode dispatch returns intact.
+
+     Personal, shared `per_user_key` and `operator_key` bindings thus get the same rule before any credential opens and at final delivery.
    - A failure records `failure_reason` `provider_host_not_admitted_isolated` and settles terminally as `credential_unavailable` through the existing Job arm (`claim_recovery.go`); it never parks (D3).
-   - Precedence: binding stale, then destination not allowed, then host not admitted.
+   - Precedence (falls out of the call position): binding stale, or grant or identity refused, then host not admitted.
    - Preserve the existing lock order.
    - Tests:
      - host removed while queued, at assembly and between assembly and the final recheck;
-     - provider source changed;
+     - provider source changed after create: the frozen job is unaffected and runs on its binding;
      - grant revoked and key revoked or replaced;
      - an `operator_key` isolated job with its grant revoked between assembly and the final recheck (`lockedOperatorRefusal`).
 
@@ -221,8 +232,13 @@ Seams were located at `643bc0e17`; confirm each by symbol before editing.
    - `workerSupportsProvider` gains the isolated input, and `requireProviderCapability` in `agent/src/client.ts` mirrors it. So does the no-capable-worker text in `job_sweeps.go`.
    - The worker advertises the capability under its `isolated_job_v1` condition (`agent/src/worker.ts`) only once the wiring in item 1 is complete.
    - Not changing (state it in the PR):
-     - no migration, because job placement is the per-query clause (D14). Confirm that `fn_placement_admitting_workers` (head definition `00594`) admits no `kind='job'` run before relying on this. If it does, compose the clause on the live head definition in a new migration numbered above the live head.
-     - no hibernation or wake site (lane workers are excluded);
+     - no migration. The function itself has no job exclusion, but none of its reachable callers evaluates a profile-bound job against a lane worker:
+       - `ListUnplaceableQueuedRunsForEphemeral` (runtime.sql) filters `r.egress_profile_id IS NULL` and `r.kind <> 'job'`, with the job arm using its own predicates;
+       - the hibernation wake-demand query requires `NOT w.isolated_lane` and non-ephemeral hosts;
+       - the waking-worker check sees only hibernating, non-ephemeral workers.
+
+       Job placement is the per-query clause above (D14). Re-check these caller filters, wake suppression included, at landing. Only if one no longer holds, compose the clause on the live head definition of `fn_placement_admitting_workers` (`00594` at `643bc0e17`) in a new migration numbered above the live head.
+     - no hibernation or wake site (lane workers are excluded, as above);
      - no reap arm;
      - no new health string: `isolatedLaneReason` plus the unservable-job sweep cover it (like D27).
    - Tests: an old isolated-only worker, an ordinary-provider-only worker, a fully capable worker, and an ordinary (non-site-list) provider job as the control.
@@ -235,7 +251,12 @@ Seams were located at `643bc0e17`; confirm each by symbol before editing.
    - The non-public/cluster Drop belts stay, with no CIDR or in-cluster peer added. Host-list edits change the api env and policies, never worker pod specs.
 6. **Render assertions (no workflow edit).**
    - `scripts/assert-chart-render.sh`: the lane policy checks are in section (c) and the lane env in (f), not (h). Generalize (c) to `modelHost` plus `providerHosts`, asserting every model-host Allow follows every Drop (today it tracks only the last FQDN rule) and that exactly the configured destinations are admitted on TCP 443. Add one `providerHosts` entry to `deploy/values/ci-render.yaml`.
-   - `scripts/assert-openshift-render.sh` (h): render Antrea and OVN with and without `providerHosts`. Without it the render must equal today's, including the lane env count. With it, flip the "only the model host on TCP/443" assertion and keep the final Deny.
+   - `scripts/assert-openshift-render.sh` (h): render Antrea and OVN with and without `providerHosts`. Without it the render must equal today's, including the lane env count. With it, replace the "only the model host on TCP/443" assertion with the exact OVN Allow set (`modelHost` plus the listed hosts, TCP 443) and keep the final Deny.
+   - Negative render mutations, both scripts. Each must make the assertion fail:
+     - an Allow moved before a Drop;
+     - an unlisted destination;
+     - a wrong port;
+     - a malformed host (the chart refuses it).
 7. **Docs and ADRs.**
    - ADR-1906: status (correct the stale inert-until-#1908 note), plus a new model-destination invariant and residual added without rewriting invariant 1. The residual says the policy is namespace-wide: every lane pod, vendor runs included, reaches every listed host at the network layer, with no per-run reach (D4). It also notes that the `providerHosts` Allows would be removed with direct model egress once #50 lands.
    - ARCHITECTURE's isolated-lane text ("one model host", "lane is idle"), and ADR-4320 status and D9.
@@ -292,7 +313,7 @@ Landing obligations outside milestones: **full agent suite: exact-head PR CI**, 
 - **D36. D33 covers both engines (M2+M2b implementation, 2026-12-02).** D33 applies to every provider-bound check on both engines, Claude and Codex, at both stages, plan and code. Grading and vendor checks are unchanged. Reason: the screening follows the provider key in the claim, not the engine, and Codex provider checks shipped with #4574 M2 without it.
 - **D37. Structural bounds on the sources the screening scans (M2+M2b implementation, 2026-12-02).** Limits as depth / nodes / size: Claude CLI stdout line 64 / 65,536 / 4 MiB; frame walk 16 / 4096 / 256 Ki string units; verdict scan 16 / 8192 / the verdict cap; batcher envelope and log walk 32 / 16,384 / 900 Ki string units. The Codex line cap stays the existing 4 MiB. The verdict is scanned before the mask and again after it (D33). The stdout wrapper (`agent/src/claude-stdout-guard.ts`) between the child and the SDK's reader has these properties. Linear work, with a search-work pin (a test holds the terminator search to about twice the bytes received at most, however many lines the chunks hold). Bounded buffering: one reusable line buffer and right-sized line copies. Backpressure through the stream's high-water marks. Cleanup: no wrapper listener left on the abort signal and no stream left, while the child's stdout keeps only a parked no-op error listener and its close recorder until it has closed. Readline parity: lines are cut at LF, CRLF and a lone CR, and a raw U+2028 or U+2029 line is refused, because Node's readline also splits there. A final unterminated frame, read before any result, is scanned at end of input and forwarded only when its scan is ok; otherwise it is refused with the fixed model error `provider_stdout_refused`. The refusal flag is read once, after `finally`, and a typed failure classified from an earlier frame keeps its class. The wrapper initiates no kill on a normal end. Accepted deviations: a line wholly inside one chunk is forwarded as an uncopied slice; "whitespace-only" means JSON whitespace, so a line of only other Unicode whitespace is refused; terminated lines are forwarded with a single LF whatever their terminator, and an unterminated final line goes out as it is. Reason: the SDK's reader bounds neither line length nor nesting, so one hostile line would cost memory and CPU before any check ran.
 - **D38. A key shape the screening cannot cover is refused before any request (M2+M2b implementation, 2026-12-02; a material change to the approved plan, approved by the run's lead after an independent design-critique pass).** A provider-bound check refuses to run, before any model or gateway request, as `checker_unavailable` with the diagnostic `provider_key_shape`, when the provider key is outside 16 to 4096 printable ASCII, contains any of `"` `\` `,` `:` `[` `]` `{` `}`, or is made only of number characters (digits, `.`, `e`, `E`, `+`, `-`). Reason: such a key could be spelled across JSON tokens, or by serializations the worker never sees: the real seq in place of the placeholder, batched POST bodies, the API's field order, held frames, Postgres jsonb member reordering and number expansion, `payload_max` re-sorting, and the API's secret scrub writing `[redacted]`. Under the rule a key can be spelled only inside one string token (compact JSON separates tokens with only a quote and `,:[]{}`), where the per-token checks hold. Rejected: canonical re-serializations (more parts, and still incomplete) and a narrower rule that accepts `id:secret` keys (it leaves the API scrub's bracket route open). Consequences: such keys still work for the judge, jobs, chat and runs, and Settings still saves them; Codex provider checks still reach workers released before this change, without D33 and D38, until those workers are upgraded (a rollout note, not a gate).
-- **D39. M3 pre-dispatch dual architecture review (2026-12-04).** Two independent reviewers read the M3 design against `643bc0e17`: an Opus/xhigh architect and a GPT/high reviewer in the buddy's own session. Both answered REVISE with no blocker, and both recommend one non-closing PR. They agree the design fails closed in every rollout order: a host added before the CNI is programmed fails the model calls; a removed host loses reach; an old api with new values opens reach no client uses. They found no TLS bypass and no private reach. The folded changes are:
+- **D39. M3 pre-dispatch dual architecture review (2026-12-04).** Two independent reviewers read the M3 design against `643bc0e17`: an Opus/xhigh architect and a GPT/high reviewer in the buddy's own session. Both answered REVISE with no blocker, and both recommend one non-closing PR. They agree the design fails closed in every rollout order, with API and CNI converging asynchronously: a host added before the CNI is programmed fails the model calls; a removed host loses reach, including for a held claim; an old api with new values does not activate the new binding. Namespace-wide network reach can still widen before the api rolls, which the residual documents. They found no TLS bypass and no private reach. The folded changes are:
   - the runner scope is narrowed to JobRunner lane mode;
   - the create-time and claim-time destination checks are specified for both key modes, with refusal order and precedence;
   - the capability census is profile-aware, with the not-changing list;
@@ -303,7 +324,7 @@ Landing obligations outside milestones: **full agent suite: exact-head PR CI**, 
   - the residual states the namespace-wide reach;
   - #4473 carries an M3 section before dispatch.
 
-  Adjacent high-priority work (#4496 parked, #4540, #4323, #4574, #4047, #1651 and #50) has no conflict; #50 is noted in the ADR-1906 residual. No priority::urgent issue is open.
+  Adjacent work has no conflict: high-priority #4496 (parked), #4540, #4323, #4574 and #4047, and normal-priority #1651 and #50. #50 is noted in the ADR-1906 residual. No priority::urgent issue is open.
 - **D40. M3 go delegated (owner, 2026-12-04).** The owner released M3 from the custom-providers dispatch hold and delegated the dispatch decision to the lead and buddy: they decide and dispatch once the D39 reviews are folded and a final reviewer pass agrees. A safety or data-integrity block, or a disagreement they cannot settle, goes back to the owner. The run is gated, with a co-signed plan.
 - **D41. Isolated providers are destination-checked, not owner-scoped, at the network layer (M3).** The api admits a site-list provider job only when its frozen base URL is allowlisted, its host is in the isolated provider-host list, and its port is 443. It checks again at assembly and at the final locked recheck, for personal, shared and operator keys alike, and a failure is terminal. The CNI policies are namespace-wide, so every lane pod reaches every listed host. Per-run authority is the api's credential binding, not network reach; this is documented as a residual, not claimed as confinement.
 - **E2E sweep disposition (M1b, 2026-11-26).** `e2e/phases`, `e2e/lib.sh`, `e2e/lib.test.sh` and `e2e/forge-fake` contain no job or provider-job literal, so no e2e change is needed. `task test:e2e-lib` and `task test:forge-fake` passed. No e2e phase exercises jobs, so none were run; the live compose phases are unrun.
