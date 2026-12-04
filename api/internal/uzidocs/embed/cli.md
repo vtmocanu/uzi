@@ -243,7 +243,9 @@ uzi admin maintenance status [--json]
 uzi settings get
 uzi settings reserve --threshold <1..100|off> [--pause-running[=true|false]]
 uzi settings slack get | set [--outcome ping|card-only] [--progress ping|card-only]
-                         [--health ping|card-only] [--automation ping|off]
+                         [--health ping|card-only] [--automation ping|off|digest-only]
+                         [--quiet HH:MM-HH:MM|off] [--decisions-respect-quiet[=false]]
+                         [--digest HH:MM|off]
 uzi settings codex-mode default|auto
 uzi settings harness-overflow on|off
 uzi settings set <setting> [--harness claude|codex] <value>
@@ -4159,6 +4161,9 @@ uzi settings slack set --automation off
 uzi settings slack set --outcome ping --progress ping --health ping --automation ping
 uzi settings slack set --quiet 22:00-08:00 --decisions-respect-quiet
 uzi settings slack set --quiet off
+uzi settings slack set --digest 08:30
+uzi settings slack set --digest 08:30 --automation digest-only
+uzi settings slack set --automation ping --digest off
 uzi settings slack get --json
 ```
 
@@ -4166,10 +4171,10 @@ uzi settings slack get --json
 same four choices as **Settings → Notifications → Choosing what pings you**
 (see [Choosing what pings you](./slack.md#choosing-what-pings-you) for what each
 class covers and what always posts). `set` takes one or more of `--outcome`,
-`--progress`, `--health` (each `ping` or `card-only`) and `--automation` (`ping`
-or `off`); a class you omit keeps its stored value. `card_only` is accepted as
-a spelling of `card-only`. An invalid value, or `set` with no flag, is a usage
-error (exit 2) printed before any request.
+`--progress`, `--health` (each `ping` or `card-only`) and `--automation` (`ping`,
+`off` or `digest-only`); a class you omit keeps its stored value. `card_only`
+is accepted as a spelling of `card-only`. An invalid value, or `set` with no
+flag, is a usage error (exit 2) printed before any request.
 
 Two more flags set [quiet hours](./slack.md#quiet-hours), the daily window in
 which pings wait for one "While you were away" summary:
@@ -4186,9 +4191,30 @@ which pings wait for one "While you were away" summary:
 A malformed `--quiet` value or equal times is a usage error (exit 2) printed
 before any request. Omitting both flags keeps the stored window.
 
-Both verbs print one line per class, the quiet-hours lines and the line
-`Not affected by the ping choices above: ...` (what the class choices leave
-alone and what quiet hours can still hold):
+Two more settings control the [daily digest](./slack.md#daily-digest), one Slack
+DM a day, and [Digest only](./slack.md#digest-only), which holds automation
+notices for it:
+
+- `--digest HH:MM` sets the digest time as a 24-hour time (`00:00` to `23:59`,
+  two digits each) in your Slack time zone, for example `--digest 08:30`.
+  `--digest off` turns the digest off. A malformed value is a usage error
+  (exit 2) printed before any request. Omitting the flag keeps the stored time.
+- `--automation digest-only` makes automation notices wait for the digest
+  instead of posting a DM. It needs a digest time: choose it with
+  `--digest HH:MM` in the same command, or after one is saved. Without a time
+  the server refuses it with `Set a daily digest time before choosing Digest
+  only for automation`. While automation is `digest-only`, `--digest off` alone
+  is refused with `Choose Ping me or Off for automation first`; pass
+  `--automation ping` or `--automation off` in the same command to turn the
+  digest off. Both refusals are exit 2 and nothing is saved.
+
+A server that predates the daily digest rejects `--digest` with `invalid request
+body` and the CLI adds a hint that the server may predate the digest. `get`
+prints no digest line for such a server, rather than `off`.
+
+Both verbs print one line per class, the quiet-hours lines, the daily digest
+line and the line `Not affected by the ping choices above: ...` (what the class
+choices leave alone and what quiet hours can still hold):
 
 ```text
 Run finished (outcome): card only
@@ -4197,27 +4223,37 @@ Health: ping me
 Automation: off
 Quiet hours: 22:00–08:00
 Decisions wait during quiet hours: yes
+Daily digest: 08:30
 Time zone: Europe/Bucharest (from Slack)
 Not affected by the ping choices above: decisions, holds that need you, scope-capped completions, credential switches, account notices. Quiet hours can hold all but account notices until the window ends (decisions only with --decisions-respect-quiet).
 ```
 
-`Quiet hours` reads `off` when no window is saved. The `Time zone` line reads
-`Time zone: UTC (Slack did not report a time zone)` when Slack reported none; a
-server that predates quiet hours prints no zone line.
+`Quiet hours` reads `off` when no window is saved, and `Daily digest` reads
+`off` when no digest time is saved; `Automation` reads `digest only` under
+`digest-only`. The `Time zone` line, the zone both the quiet window and the
+digest time are read in, reads `Time zone: UTC (Slack did not report a time
+zone)` when Slack reported none; a server that predates quiet hours prints no
+zone line, and a server that predates the digest prints no `Daily digest` line.
 
 `--json` returns the stored values as `outcome`, `progress`, `health` and
 `automation` (wire values `ping`, `card_only` and `off`), plus `quiet_start` and
 `quiet_end` (`"HH:MM"`, or `""` when off), `decisions_respect_quiet` and the
 read-only `tz` and `tz_source` (`slack` or `utc_fallback`); with nothing saved,
-every class is `ping` and quiet hours are off. The verbs call `GET` and `PUT /api/me/slack/prefs`,
+every class is `ping` and quiet hours are off. Automation can also read
+`digest_only`. `digest_at` is the digest time (`"HH:MM"`) or `null` when the
+digest is off; the key is absent from a server that predates the digest, which
+is not the same as off, so `--json` from such a server has no `digest_at` key.
+The verbs call `GET` and `PUT /api/me/slack/prefs`,
 which accept a `uzc_` Bearer token; the `PUT` is a partial update and a
-read-only `uza_` admin token is refused with a 403. `digest_only`, reserved for
-a later digest feature, is refused by the server. A server that predates the
+read-only `uza_` admin token is refused with a 403. A server that predates the
 route answers 404.
 
 `uzi settings get` ends with a one-line summary, for example `Slack pings: run
 finished ping · progress card only · health ping · automation off · quiet
-hours 22:00–08:00` (the quiet-hours part appears only when a window is set). It
+hours 22:00–08:00 · daily digest 08:30 · time zone Europe/Bucharest` (the
+quiet-hours part appears only when a window is set; the daily digest part shows
+its time or `off`, and is omitted for a server that predates the digest; the
+time zone part appears only when quiet hours or a digest time is set). It
 is left out silently when the preferences cannot be read (a server that predates
 the route included), and `--json` does not carry it; use `uzi settings slack
 get --json`.

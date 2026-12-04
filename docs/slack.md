@@ -590,7 +590,7 @@ every class and behaves exactly as uzi did before this choice existed.
 | Run finished (`outcome`) | A run's final reply in the thread: completed, failed, cancelled, plan rejected | Ping me / Card only | Ping me |
 | Progress (`progress`) | Milestone lines; the timed usage-limit pause line; `Publishing paused · forge unreachable`; and the plain `Resumed` line after any pause or hold that did not involve a credential switch (usage-limit clear, publishing again) | Ping me / Card only | Ping me |
 | Health (`health`) | Run health nudges: stalled, looping, near deadline, waiting for a worker, and the approval-idle reminder | Ping me / Card only | Ping me |
-| Automation (`automation`) | A scheduled run paused, a self-improvement cycle skipped, CI auto-fix halted, MR rework halted, a judge review ready | Ping me / Off | Ping me |
+| Automation (`automation`) | A scheduled run paused, a self-improvement cycle skipped, CI auto-fix halted, MR rework halted, a judge review ready | Ping me / Digest only / Off | Ping me |
 
 Set it in **Settings → Notifications** (the Slack section, under **Choosing
 what pings you**), or from the CLI with `uzi settings slack get` and `uzi
@@ -632,16 +632,26 @@ redelivers on its own after you switch back follows your current choice.
 **What Automation = Off does.** The notice is not sent to Slack. uzi records it
 as handled by preference and does not retry it.
 
+**What Automation = Digest only does.** The notice is not sent as its own DM.
+It waits and appears in your next [daily digest](#daily-digest) instead. Digest
+only needs a daily digest time: see [Digest only](#digest-only).
+
 The same settings are available over the API: `GET /api/me/slack/prefs`
 returns your four choices and `PUT /api/me/slack/prefs` replaces the ones you
 send (omitted classes keep their value). The `PUT` takes a session cookie with
 CSRF or a `uzc_` CLI token; a read-only `uza_` admin token is refused. Values
-are `ping`, `card_only` and `off` as each class allows above; `digest_only` is
-reserved for a later digest feature and is refused. The same route carries
+are `ping`, `card_only` and `off` as each class allows above; Automation also
+accepts `digest_only`, which needs a digest time (see [Digest only](#digest-only)).
+The same route carries
 [quiet hours](#quiet-hours): `quiet_start` and `quiet_end` (both `HH:MM`, sent
 together, or both `""` to turn quiet hours off), `decisions_respect_quiet`
 (boolean), and the read-only `tz` and `tz_source`. A single time, a malformed
-time (`24:00`, `7:00`, seconds) or equal times is refused with a 400.
+time (`24:00`, `7:00`, seconds) or equal times is refused with a 400. It also
+carries the [daily digest](#daily-digest) time as `digest_at`: `"HH:MM"` sets it,
+`null` (or `""`) turns the digest off, and leaving the key out keeps it. `GET`
+always returns the key, `null` when the digest is off; a server that predates
+the digest leaves it out, which is not the same as off. A malformed `digest_at`
+is refused with a 400.
 
 ### Quiet hours
 
@@ -695,8 +705,9 @@ summary instead:
 - If several windows passed (for example the API was down), one summary covers
   all of them, however old; there is no lateness cut-off for quiet hours.
 - The DM lists at most 20 lines and ends with `N more in uzi` for the rest.
-  Each owner keeps at most 200 waiting informational lines (the oldest are
-  folded into the `N more` count); decisions are never dropped to make room.
+  Each owner keeps at most 200 waiting informational lines, quiet-hours and
+  [Digest only](#digest-only) lines together (the oldest are folded into the
+  `N more` count); decisions are never dropped to make room.
 
 **Sent at most once.** Slack gives `chat.postMessage` no way to detect a
 duplicate, so uzi never resends a summary whose result is unknown. Each
@@ -714,10 +725,12 @@ Slack; the decision is always available in the web UI.
 
 **Time zone.** The window is read in the zone Slack reports for your linked
 account (the `tz` of `users.info`; the `users:read` scope is already in the app
-manifest above). uzi fetches it when you link your account, when you save quiet
-hours with no zone fetched for the current Slack account, and in the background
-when the last attempt is more than 24 hours old, so a given account is fetched
-at most once a day apart from the link confirmation. A failed fetch keeps the
+manifest above). The [daily digest](#daily-digest) time is read in the same
+zone. uzi fetches it when you link your account, when you save quiet hours or a
+digest time with no zone fetched for the current Slack account, and in the
+background (for owners with quiet hours or a digest time) when the last attempt
+is more than 24 hours old, so a given account is fetched at most once a day
+apart from the link confirmation. A failed fetch keeps the
 previous zone. If Slack reports no zone, or an unusable one, uzi uses **UTC**
 and Settings says "Times are using UTC: Slack did not report a time zone";
 `uzi settings slack get` and the `tz` and `tz_source` API fields (`slack` or
@@ -727,12 +740,12 @@ Daylight-saving changes are handled by instant: a window end that falls in a
 skipped hour is the moment the clock jumps past it, and a repeated hour does not
 reopen a closed window or send a second summary.
 
-**Pacing.** Summary DMs and decision re-posts are paced at the moment of the
-request so a burst of owners cannot flood Slack: at most one per second per
-channel and 30 per minute across all channels, at the lowest priority for the
-summary, and they back off on a Slack `Retry-After`. The scheduler takes at most
-100 owners per minute for summaries, oldest due first; the rest wait for the next
-minute. A post the pacer refuses is
+**Pacing.** Summary DMs, digests and decision re-posts are paced at the moment
+of the request so a burst of owners cannot flood Slack: at most one per second
+per channel and 30 per minute across all channels, at the lowest priority for
+the summary and the digest, and they back off on a Slack `Retry-After`. The
+scheduler takes at most 100 owners per minute for summaries and 100 for
+digests, oldest due first; the rest wait for the next minute. A post the pacer refuses is
 not sent and does not use up one of the three attempts. One exception: a waiting
 decision whose run has no Slack thread yet is handed to the live card, which
 creates the thread and posts the decision on its normal path, outside these
@@ -748,8 +761,110 @@ failure is more than 7 days old, whether or not the owner can be reached now. A
 brief unlink can therefore remove a line that was already more than 7 days old.
 Open decisions are never deleted while they are open.
 
-Daily digest and **Digest only** are not available yet. The server refuses
-`digest_only` for Automation.
+### Daily digest
+
+The daily digest is one Slack DM a day that gathers what waits on you and what
+happened since the last one. It is off by default. Set it in **Settings →
+Notifications → Daily digest** (the switch, a time and **Save digest time**), or
+with `uzi settings slack set --digest 08:30` (`--digest off` turns it off;
+[CLI reference](./cli.md#slack-notification-settings)). Over the API it is
+`digest_at` on `PUT /api/me/slack/prefs` (`"HH:MM"` or `null`). Like every DM here
+it needs Slack notifications on and your account linked.
+
+The time is a time of day in your time zone: the zone Slack reports for your
+linked account, or **UTC** when Slack reports none or an unusable one (see
+**Time zone** under [Quiet hours](#quiet-hours); Settings shows which one the
+digest time uses). A time that does not exist on a daylight-saving day is due at the next valid
+instant, and a repeated hour sends one digest, not two. A digest time you save
+never sends for a time that has already passed today: save `08:30` at 10:00 and
+the first digest is tomorrow's, and changing the time starts over the same way.
+
+**What it contains.** A header with your local date (`Your uzi digest ·
+Tuesday 2 Dec`) and up to three sections, each listing at most 10 lines and
+ending with `N more in uzi` for the rest:
+
+- **Waiting on you**: the plan approvals and questions that are open now,
+  oldest wait first, each with how long it has waited and an **Open in uzi**
+  link. The header count reads `10+` when more than 10 wait.
+- **Finished since the last digest**: runs that completed, failed or were
+  cancelled in the window below, with the merge request link when there is one
+  and an **Open in uzi** link. The count is capped at `1000+`.
+- **Scheduled (latest fire each)**: for each of your enabled schedules that
+  fired in the window, its latest fire: `started N`, `held (capacity)`,
+  `skipped (<reason>)` or `nothing matched`. Below those come the automation
+  notices that waited under [Digest only](#digest-only), and an `N more in uzi`
+  line for fires and notices past the 10-line limit or folded into the notice
+  overflow count (see [Digest only](#digest-only)).
+
+Under the sections, one line gives your usage for the last 7 days, for example
+`Last 7 days: 1.2M tokens · $4.10 est. (2 subscription, 1 unreported runs)`:
+tokens always, a dollar estimate only when the metered cost is above zero, and
+the subscription and unreported run counts whenever either is nonzero, with or
+without dollars. A **Notification settings** link follows. Links open uzi, use
+the **Public base URL** (step 3) and are left out when none is set. Titles,
+repository paths and schedule names are cleaned and escaped like every other
+Slack message, so a title cannot add a link or a mention.
+
+**When no digest is sent.** If all three sections are empty, no digest is sent
+that day. Usage alone does not trigger one.
+
+**What the window covers.** Finished and Scheduled cover the time since your
+previous *posted* digest (the first digest covers about the previous 24 hours). Both
+edges sit 5 minutes behind the moment the digest is built, so windows are
+contiguous and a run that finished in the last few minutes before a digest
+appears in the next one. The window has no lower bound: after days without a
+posted digest it reaches back to the last one, and a digest whose result was
+unknown (below) does not move that start, so its lines can repeat in the next
+digest.
+
+**When it is sent.** At your time. If uzi was down, the digest is still sent up
+to 3 hours late; after that the day's digest is skipped and recorded as late,
+and notices it would have carried wait for the next digest. Quiet hours do not
+hold a digest: it posts at its time even inside your quiet window.
+
+**Sent at most once.** Slack gives `chat.postMessage` no way to detect a
+duplicate, so uzi accepts at most one digest per day for your account and never
+resends one whose result is unknown. Each digest is recorded before it is sent.
+If Slack definitely refused it (rate limit, bad auth, channel gone and similar),
+uzi tries it at most three times in all. If the outcome is unknown (a timeout or
+lost connection after the request, a Slack 5xx, or the API restarting mid-send),
+the digest is marked ambiguous and is **not** resent: the Digest-only notices it
+covered are treated as handled, so a lost digest can leave them unseen in
+Slack. Nothing is lost from uzi: the run's card, its thread and the web UI carry
+every fact, and the in-app notification keeps its own retention.
+
+### Digest only
+
+**Automation = Digest only** posts no DM for an automation notice (a scheduled
+run paused, a self-improvement cycle skipped, CI auto-fix or MR rework halted,
+a judge review ready). Each waits and appears under **Scheduled** in your next
+[daily digest](#daily-digest), whatever your quiet hours say. A halt notice is
+recorded as handled by preference, so uzi does not retry it as a DM.
+
+- **It needs a digest time.** Choosing Digest only with no daily digest time
+  saved is refused with "Set a daily digest time before choosing Digest only for
+  automation". In Settings, the option stays disabled until a time is saved. In
+  the CLI, pass `--digest HH:MM` in the same command.
+- **The digest stays on while it is chosen.** Turning the digest off while
+  Automation is Digest only is refused with "Choose Ping me or Off for
+  automation first". Change Automation first, or in the same save (`uzi
+  settings slack set --automation ping --digest off`).
+- **Notices wait at most 7 days.** A notice older than 7 days when a digest is
+  built is dropped, including one a skipped digest released after it crossed 7
+  days. Only the Slack line is dropped: the in-app notification follows its own
+  retention. A repeated notice for the same event refreshes its age.
+- **Switching away.** Notices already waiting stay with the digest and are not
+  turned back into DMs when you switch to Ping me. If you then turn the digest
+  off, nothing carries them and they are dropped after 7 days. A notice already
+  queued for delivery when you switch back to Ping me can still post one DM.
+- **At most 200 wait, and the extra count is a lower bound.** Past the limit
+  (200 informational lines per owner, shared with quiet hours), the oldest fold
+  into the digest's `N more in uzi` count. That count stops growing once its
+  oldest folded notice is 7 days old, so it can under-report.
+- **Failures favour not losing the notice.** If uzi cannot read your
+  preferences at that moment, or can prove the notice was not recorded as
+  waiting, it posts the DM as under Ping me. If it cannot tell whether the
+  notice was recorded, it posts nothing.
 
 ## Markdown rendering
 
