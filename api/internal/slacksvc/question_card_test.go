@@ -301,7 +301,10 @@ func TestQuestionCardPostedCardHasNoCredential(t *testing.T) {
 	if !strings.Contains(label, marker) {
 		t.Fatalf("option button label %q (ids %v) lacks the scrub marker", label, ids)
 	}
-	raw, _ := json.Marshal(card)
+	raw, err := json.Marshal(card)
+	if err != nil {
+		t.Fatalf("marshal the posted card: %v", err)
+	}
 	if strings.Contains(string(raw), "ghp_") || strings.Contains(string(raw), "AAAAAAAAAA") {
 		t.Fatalf("credential leaked: %s", raw)
 	}

@@ -40,7 +40,8 @@ func TestFakeClaimerSubmitIsBoundToTheClaimCoordinates(t *testing.T) {
 		{"channel", valid, func(r *GateSubmitRequest) { r.ChannelID = "D9" }, false},
 		{"root", valid, func(r *GateSubmitRequest) { r.RootTS = "root9" }, false},
 		{"gate ts", valid, func(r *GateSubmitRequest) { r.GateTS = "other" }, false},
-		{"gate ts invalid on the anchor", pgtype.Text{}, func(*GateSubmitRequest) {}, false},
+		// The request names an empty gate ts, so only the anchor's validity clause can refuse it.
+		{"gate ts invalid on the anchor", pgtype.Text{}, func(r *GateSubmitRequest) { r.GateTS = "" }, false},
 		{"revision", valid, func(r *GateSubmitRequest) { r.GateRevision = gateRev7 + 1 }, false},
 	}
 	for _, tc := range cases {
