@@ -1161,6 +1161,16 @@ function budgetRig(t: { mock: { method: (...args: any[]) => any } }, options: {
  return { r, replies, timers, refused, brokerEntries: () => spy.mock.callCount(), emitted: () => emitted };
 }
 
+/** Waits for reply 201, failing at once if the check settles first (a checker that ends at request 201 without refusing). */
+async function untilRefusal(b: { refused: Promise<void> }, work: Promise<unknown>): Promise<void> {
+ const early = work.then(
+  () => assert.fail("checker settled before reply 201 (no refusal)"),
+  () => assert.fail("checker settled before reply 201 (no refusal)"),
+ );
+ await Promise.race([b.refused, early]);
+ early.catch(() => {});
+}
+
 const textOf = (frame: Frame): string => frame.result.contentItems[0].text;
 function assertRefusalReply(replies: Frame[]): void {
  assert.equal(replies.length, 201, "reply 201 was received");
@@ -1214,7 +1224,7 @@ it("plan budget: request 202 queued before the terminal frame wins, a terminal f
 it("plan budget: grace expiry gives tool_budget_exceeded, not transport_ended, and still posts the result usage", async (t) => {
  const b = budgetRig(t);
  const settled = assert.rejects(b.r.run(), /tool budget/);
- await b.refused;
+ await untilRefusal(b, settled);
  assertRefusalReply(b.replies);
  const timer = graceTimer(b.timers);
  assert.ok(timer, "the grace timer was armed by the refusal");
@@ -1241,7 +1251,7 @@ it("plan budget: held auth drain across grace expiry ends as tool_budget_exceede
  } });
  let pending = true;
  const settled = assert.rejects(b.r.run(), /tool budget/).finally(() => { pending = false; });
- await b.refused;
+ await untilRefusal(b, settled);
  assertRefusalReply(b.replies);
  await b.r.refreshStarted;
  await flush();
@@ -1262,7 +1272,7 @@ it("plan budget control: a drain that finishes before expiry accepts the verdict
   r.terminal(emit);
  } });
  const work = b.r.run();
- await b.refused;
+ await untilRefusal(b, work);
  await b.r.refreshStarted;
  await flush();
  assert.ok(graceTimer(timers), "armed while the drain is held");

@@ -1654,6 +1654,16 @@ for (const stage of ["plan", "code"] as const) {
      else r.terminal(emit, stage === "code" ? '{"findings":[]}' : verdict);
     },
    });
+   // The refused request 201 registered no activity: only the 200 successful Reads are counted, nothing pending or untracked.
+   const assertBudgetSummary = (): void => {
+    const summaries = result.messages.filter(m => m.payload.event === "check_activity_summary");
+    assert.equal(summaries.length, 1);
+    const s = summaries[0]!.payload as { reads: Record<string, number>; searches: Record<string, number>; unsettled: number; untracked: number };
+    assert.deepEqual(s.reads, { ok: 200, denied: 0, oversize: 0, limit: 0, error: 0 });
+    assert.deepEqual(s.searches, { ok: 0, denied: 0, oversize: 0, limit: 0, error: 0 });
+    assert.equal(s.unsettled, 0);
+    assert.equal(s.untracked, 0);
+   };
    const result = await diagnosticScenario(stage, "codex", { modelTimeoutMs: mode === "budgetRunnerDeadline" ? 2000 : undefined,
     model: (client, log) => {
      const inner = new CodexCrossCheck(client, log, r.deps);
@@ -1665,6 +1675,7 @@ for (const stage of ["plan", "code"] as const) {
    if (mode === "budget200" || (planBudget && mode === "budget201")) {
     assert.deepEqual(result.diagnostics, []); assert.deepEqual(result.warnings, []);
     assert.equal(result.decisions[0][stage === "code" ? "outcome" : "verdict"], stage === "code" ? "completed" : "approve");
+    if (planBudget) assertBudgetSummary();
    } else if (mode === "budgetRunnerDeadline") {
     assert.equal(result.decisions[0].reason_class, "model_timeout");
     assert.deepEqual(result.diagnostics, []);
@@ -1678,7 +1689,7 @@ for (const stage of ["plan", "code"] as const) {
     assertDiagnostic(result, stage, "codex", code);
     if (planBudget) {
      assert.ok(result.messages.some(m => m.payload.event === "result"), "result accounting survives the budget failure");
-     assert.ok(result.messages.some(m => m.payload.event === "check_activity_summary"));
+     assertBudgetSummary();
     }
     if (mode === "budgetGrace") assert.deepEqual(events.slice(0, 3), ["reply201", "grace-fired", "dispose:provider"]);
    }

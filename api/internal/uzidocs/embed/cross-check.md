@@ -511,10 +511,11 @@ tells it to stop exploring and give its verdict. Its first request past the
 200th is refused without running, and the checker then has up to five
 minutes to return its verdict from what it has already read; that verdict
 goes through the same validation as any other, so an incomplete one still
-fails as `no_complete_verdict`. Another tool request after the refusal, the
-connection closing before a verdict, or the end of those five minutes fails
-the check as `tool_budget_exceeded`. Codex Code checks keep the plain cap:
-their 201st call fails the check at once.
+fails as `no_complete_verdict`. Another valid tool request after the
+refusal, the connection closing before a verdict, or the end of those five
+minutes fails the check as `tool_budget_exceeded`; a malformed or foreign
+tool request and a protocol error keep their own failures. Codex Code checks
+and eval grading keep the plain cap: their 201st call fails at once.
 
 ## Claude checker isolation
 
