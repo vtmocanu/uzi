@@ -411,13 +411,14 @@ can leave that column in place. An older api can then re-render a question card 
 or write a new question onto a row still marked with the old digest, without touching the
 column. Before the newer api serves again:
 
-1. Stop the older api: keep `targetRevision` pinned (or pause ArgoCD auto-sync), then scale
+1. Stop the older api: pause ArgoCD auto-sync for the Application (the pinned
+   `targetRevision` alone is not enough: `selfHeal` would scale the api back up), then scale
    the api deployment to 0 replicas.
-2. Verify its pods are gone and cannot restart: auto-sync paused or `targetRevision` pinned,
-   replicas 0, and no api pods listed.
-3. Run `UPDATE slack_run_messages SET question_digest = NULL;`.
-4. Start the newer api (roll `targetRevision` forward) and let it serve traffic. Every open
-   question card is then re-carded once.
+2. Verify its pods are gone and cannot restart: auto-sync paused, replicas 0, and no api pods
+   listed.
+3. Run `UPDATE slack_run_messages SET question_digest = NULL WHERE question_digest IS NOT NULL;`.
+4. Start the newer api: roll `targetRevision` forward to the fix release and re-enable
+   auto-sync, then let it serve traffic. Every open question card is then re-carded once.
 
 The order matters: clearing the column while an older writer can still edit cards leaves the
 race open, because that writer can keep changing what a card shows without updating the

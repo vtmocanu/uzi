@@ -15,11 +15,11 @@ SET LOCAL lock_timeout = '5s';
 -- Rollback order. If the column survives a rollback below this release, an older API can re-render
 -- a question card in place, or write a new question onto a row still marked with the old digest,
 -- without touching the column. Before the newer API serves again: first stop the older API and
--- verify its pods are gone and cannot restart (auto-sync paused or targetRevision pinned, replicas
--- 0, no pods listed); then run
---     UPDATE slack_run_messages SET question_digest = NULL;
--- then start the newer API. Clearing while an older writer can still edit cards leaves the race
--- open.
+-- verify its pods are gone and cannot restart (ArgoCD auto-sync paused, since selfHeal would scale a
+-- pinned api back up; replicas 0; no pods listed); then run
+--     UPDATE slack_run_messages SET question_digest = NULL WHERE question_digest IS NOT NULL;
+-- then start the newer API and re-enable auto-sync. Clearing while an older writer can still edit
+-- cards leaves the race open.
 ALTER TABLE slack_run_messages ADD COLUMN question_digest text;
 
 -- +goose Down
