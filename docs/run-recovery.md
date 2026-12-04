@@ -635,7 +635,13 @@ commit (and the API advertised `recovery_detail_adoption_refusal_v1`), the run c
 Resume is refused (409, no claim, no generation, no audit row, no custody released):
 export an available archive (`uzi run export <id> --output <path>`, which may omit later
 work kept on the worker) or have an operator recover from retained worker storage (see
-the failed source-only paragraph below), then Cancel. `remediation_proof_unknown` means
+the failed source-only paragraph below). Before Cancel, check that the exported archive
+or the operator recovery contains the work you need. Cancel ends the run. After Cancel,
+remove every flagged value from the recovered work locally, including from every
+unpublished commit that would be pushed (not just the working tree), and verify the
+resulting history no longer contains any of them before publishing. Then continue from the clean
+result: push the cleaned branch, or start a new run. A new run for the same issue is
+refused while the held run is open. `remediation_proof_unknown` means
 the proof could not be verified and a retry may help.
 On those two details the run owner's single-run read also carries the reason class
 (`recovery_wait_reason`) and, for a finding, one redacted record of the detector and the
