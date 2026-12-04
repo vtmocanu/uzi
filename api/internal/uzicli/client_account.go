@@ -293,6 +293,7 @@ type SlackPrefsUpdate struct {
 	QuietStart            *string `json:"quiet_start,omitempty"`
 	QuietEnd              *string `json:"quiet_end,omitempty"`
 	DecisionsRespectQuiet *bool   `json:"decisions_respect_quiet,omitempty"`
+	ShowRunDetails        *bool   `json:"show_run_details,omitempty"`
 }
 
 func (c *HTTPClient) GetMySlackPrefs(ctx context.Context) (apitypes.SlackNotifyPrefsDTO, error) {

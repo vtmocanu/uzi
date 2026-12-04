@@ -851,6 +851,9 @@ func run() error {
 		// PRD #4849: per-owner notification preferences (Card only, Off) and the markers a held-back
 		// post leaves.
 		slacksvc.WithNotifyPrefs(q),
+		// Issue #4952: the live card reads the owner's Show run details preference. Without it every
+		// active card renders compact, so an owner who opted in would silently lose the details.
+		slacksvc.WithCardDetails(q),
 		// PRD #4850: a fresh boot id per process start. It is the owner_instance of every quiet-hours
 		// summary this process claims, so a claim a previous process left in flight is resolved by
 		// its state at the next start (claimed: failed_definite, sending: ambiguous) and never sent

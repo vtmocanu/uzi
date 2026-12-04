@@ -97,6 +97,7 @@ func (e *writerCardEnv) wantNoActionRow(t *testing.T) {
 // commits and the decision mark lands, the card shows the new budget and no Extend.
 func TestCardExtendExampleOne(t *testing.T) {
 	e := newWriterCardEnv(t, "running")
+	e.showDetails() // asserts the budget text, which only the details-on card carries (issue #4952)
 	e.enableExtend(cardTestCap)
 	e.startRun(10*time.Minute, 0)
 	e.steady("running")

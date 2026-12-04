@@ -831,6 +831,7 @@ let slackPrefs: Omit<SlackNotifyPrefs, "tz" | "tz_source"> = {
   quiet_start: slackLinkedDemo ? "22:00" : "",
   quiet_end: slackLinkedDemo ? "08:00" : "",
   decisions_respect_quiet: false,
+  show_run_details: false,
 };
 const slackPrefsResponse = (): SlackNotifyPrefs => ({ ...slackPrefs, ...slackPrefsZone() });
 const slackPrefsAllowed: Record<"outcome" | "progress" | "health" | "automation", readonly string[]> = {
@@ -2314,7 +2315,7 @@ export const settingsApi = {
     for (const [key, value] of body) {
       const isClass = Object.prototype.hasOwnProperty.call(slackPrefsAllowed, key);
       const wantsString = isClass || key === "quiet_start" || key === "quiet_end";
-      if (!wantsString && key !== "decisions_respect_quiet") throw new ApiError(400, "invalid request body");
+      if (!wantsString && key !== "decisions_respect_quiet" && key !== "show_run_details") throw new ApiError(400, "invalid request body");
       if (value === null || value === undefined) continue;
       if (wantsString ? typeof value !== "string" : typeof value !== "boolean") {
         throw new ApiError(400, "invalid request body");
@@ -2324,7 +2325,7 @@ export const settingsApi = {
     if (Object.keys(given).length === 0) {
       throw new ApiError(
         400,
-        "at least one of outcome, progress, health, automation, quiet_start with quiet_end, or decisions_respect_quiet is required",
+        "at least one of outcome, progress, health, automation, quiet_start with quiet_end, decisions_respect_quiet, or show_run_details is required",
       );
     }
     const next = { ...slackPrefs };
@@ -2343,6 +2344,7 @@ export const settingsApi = {
       next.quiet_end = end ?? "";
     }
     if (typeof given.decisions_respect_quiet === "boolean") next.decisions_respect_quiet = given.decisions_respect_quiet;
+    if (typeof given.show_run_details === "boolean") next.show_run_details = given.show_run_details;
     slackPrefs = next;
     return delay(slackPrefsResponse());
   },

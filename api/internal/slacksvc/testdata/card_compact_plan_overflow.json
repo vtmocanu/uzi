@@ -1,0 +1,351 @@
+{
+  "fallback": "Running · acme/api#4812 · 46% · milestone 55 of 60",
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "▶️ Running · acme/api#4812 · Retry forge webhooks on 502 with backoff",
+        "emoji": true
+      },
+      "block_id": "card_status"
+    },
+    {
+      "type": "rich_text",
+      "block_id": "card_progress",
+      "elements": [
+        {
+          "type": "rich_text_preformatted",
+          "elements": [
+            {
+              "type": "text",
+              "text": "██████░░░░░░"
+            }
+          ],
+          "border": 0
+        },
+        {
+          "type": "rich_text_section",
+          "elements": [
+            {
+              "type": "text",
+              "text": "46% · Milestone 55 of 60 · Milestone M55 · implement"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "plan",
+      "block_id": "plan-n0nce",
+      "title": "Milestones 54/60",
+      "tasks": [
+        {
+          "task_id": "M12",
+          "title": "Milestone M12",
+          "status": "complete"
+        },
+        {
+          "task_id": "M13",
+          "title": "Milestone M13",
+          "status": "complete"
+        },
+        {
+          "task_id": "M14",
+          "title": "Milestone M14",
+          "status": "complete"
+        },
+        {
+          "task_id": "M15",
+          "title": "Milestone M15",
+          "status": "complete"
+        },
+        {
+          "task_id": "M16",
+          "title": "Milestone M16",
+          "status": "complete"
+        },
+        {
+          "task_id": "M17",
+          "title": "Milestone M17",
+          "status": "complete"
+        },
+        {
+          "task_id": "M18",
+          "title": "Milestone M18",
+          "status": "complete"
+        },
+        {
+          "task_id": "M19",
+          "title": "Milestone M19",
+          "status": "complete"
+        },
+        {
+          "task_id": "M20",
+          "title": "Milestone M20",
+          "status": "complete"
+        },
+        {
+          "task_id": "M21",
+          "title": "Milestone M21",
+          "status": "complete"
+        },
+        {
+          "task_id": "M22",
+          "title": "Milestone M22",
+          "status": "complete"
+        },
+        {
+          "task_id": "M23",
+          "title": "Milestone M23",
+          "status": "complete"
+        },
+        {
+          "task_id": "M24",
+          "title": "Milestone M24",
+          "status": "complete"
+        },
+        {
+          "task_id": "M25",
+          "title": "Milestone M25",
+          "status": "complete"
+        },
+        {
+          "task_id": "M26",
+          "title": "Milestone M26",
+          "status": "complete"
+        },
+        {
+          "task_id": "M27",
+          "title": "Milestone M27",
+          "status": "complete"
+        },
+        {
+          "task_id": "M28",
+          "title": "Milestone M28",
+          "status": "complete"
+        },
+        {
+          "task_id": "M29",
+          "title": "Milestone M29",
+          "status": "complete"
+        },
+        {
+          "task_id": "M30",
+          "title": "Milestone M30",
+          "status": "complete"
+        },
+        {
+          "task_id": "M31",
+          "title": "Milestone M31",
+          "status": "complete"
+        },
+        {
+          "task_id": "M32",
+          "title": "Milestone M32",
+          "status": "complete"
+        },
+        {
+          "task_id": "M33",
+          "title": "Milestone M33",
+          "status": "complete"
+        },
+        {
+          "task_id": "M34",
+          "title": "Milestone M34",
+          "status": "complete"
+        },
+        {
+          "task_id": "M35",
+          "title": "Milestone M35",
+          "status": "complete"
+        },
+        {
+          "task_id": "M36",
+          "title": "Milestone M36",
+          "status": "complete"
+        },
+        {
+          "task_id": "M37",
+          "title": "Milestone M37",
+          "status": "complete"
+        },
+        {
+          "task_id": "M38",
+          "title": "Milestone M38",
+          "status": "complete"
+        },
+        {
+          "task_id": "M39",
+          "title": "Milestone M39",
+          "status": "complete"
+        },
+        {
+          "task_id": "M40",
+          "title": "Milestone M40",
+          "status": "complete"
+        },
+        {
+          "task_id": "M41",
+          "title": "Milestone M41",
+          "status": "complete"
+        },
+        {
+          "task_id": "M42",
+          "title": "Milestone M42",
+          "status": "complete"
+        },
+        {
+          "task_id": "M43",
+          "title": "Milestone M43",
+          "status": "complete"
+        },
+        {
+          "task_id": "M44",
+          "title": "Milestone M44",
+          "status": "complete"
+        },
+        {
+          "task_id": "M45",
+          "title": "Milestone M45",
+          "status": "complete"
+        },
+        {
+          "task_id": "M46",
+          "title": "Milestone M46",
+          "status": "complete"
+        },
+        {
+          "task_id": "M47",
+          "title": "Milestone M47",
+          "status": "complete"
+        },
+        {
+          "task_id": "M48",
+          "title": "Milestone M48",
+          "status": "complete"
+        },
+        {
+          "task_id": "M49",
+          "title": "Milestone M49",
+          "status": "complete"
+        },
+        {
+          "task_id": "M50",
+          "title": "Milestone M50",
+          "status": "complete"
+        },
+        {
+          "task_id": "M51",
+          "title": "Milestone M51",
+          "status": "complete"
+        },
+        {
+          "task_id": "M52",
+          "title": "Milestone M52",
+          "status": "complete"
+        },
+        {
+          "task_id": "M53",
+          "title": "Milestone M53",
+          "status": "complete"
+        },
+        {
+          "task_id": "M54",
+          "title": "Milestone M54",
+          "status": "complete"
+        },
+        {
+          "task_id": "M55",
+          "title": "Milestone M55",
+          "status": "in_progress"
+        },
+        {
+          "task_id": "M56",
+          "title": "Milestone M56",
+          "status": "pending"
+        },
+        {
+          "task_id": "M57",
+          "title": "Milestone M57",
+          "status": "pending"
+        },
+        {
+          "task_id": "M58",
+          "title": "Milestone M58",
+          "status": "pending"
+        },
+        {
+          "task_id": "M59",
+          "title": "Milestone M59",
+          "status": "pending"
+        },
+        {
+          "task_id": "M60",
+          "title": "Milestone M60",
+          "status": "pending"
+        }
+      ]
+    },
+    {
+      "type": "context",
+      "block_id": "card_plan_more",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "…and 11 more"
+        }
+      ]
+    },
+    {
+      "type": "actions",
+      "block_id": "card_actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Cancel run",
+            "emoji": false
+          },
+          "action_id": "slack_card_cancel",
+          "value": "{\"run_id\":\"0b0c0d0e-1111-4222-8333-444455556666\"}",
+          "confirm": {
+            "title": {
+              "type": "plain_text",
+              "text": "Cancel this run?",
+              "emoji": false
+            },
+            "text": {
+              "type": "plain_text",
+              "text": "An open PR stays open. Work not yet pushed or captured may be lost.",
+              "emoji": false
+            },
+            "confirm": {
+              "type": "plain_text",
+              "text": "Cancel run",
+              "emoji": false
+            },
+            "deny": {
+              "type": "plain_text",
+              "text": "Keep running",
+              "emoji": false
+            },
+            "style": "danger"
+          },
+          "style": "danger"
+        }
+      ]
+    },
+    {
+      "type": "context",
+      "block_id": "card_footer",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "Updated \u003c!date^1795962660^{date_short_pretty} {time}|2026-11-29 14:31 UTC\u003e · \u003chttps://uzi.example.com/runs/0b0c0d0e-1111-4222-8333-444455556666|Open in uzi\u003e"
+        }
+      ]
+    }
+  ]
+}

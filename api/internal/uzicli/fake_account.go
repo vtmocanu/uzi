@@ -324,6 +324,7 @@ func (f *FakeClient) SetMySlackPrefs(_ context.Context, req SlackPrefsUpdate) (a
 		QuietStart:            copyStrPtr(req.QuietStart),
 		QuietEnd:              copyStrPtr(req.QuietEnd),
 		DecisionsRespectQuiet: copyBoolPtr(req.DecisionsRespectQuiet),
+		ShowRunDetails:        copyBoolPtr(req.ShowRunDetails),
 	}
 	if f.SlackPrefsErr != nil {
 		return apitypes.SlackNotifyPrefsDTO{}, f.SlackPrefsErr
@@ -355,6 +356,9 @@ func (f *FakeClient) SetMySlackPrefs(_ context.Context, req SlackPrefsUpdate) (a
 	}
 	if req.DecisionsRespectQuiet != nil {
 		cur.DecisionsRespectQuiet = *req.DecisionsRespectQuiet
+	}
+	if req.ShowRunDetails != nil {
+		cur.ShowRunDetails = *req.ShowRunDetails
 	}
 	f.SlackPrefs = &cur
 	return cur, nil
