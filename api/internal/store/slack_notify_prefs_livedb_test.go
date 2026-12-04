@@ -43,8 +43,12 @@ func TestSlackNotifyPrefsLiveDB(t *testing.T) {
 		return id
 	}
 	txt := func(s string) pgtype.Text { return pgtype.Text{String: s, Valid: true} }
+	// asDTO reads only the four class choices of a stored row: the row carries no zone, so the
+	// default zone fields stand in (the quiet-hours columns have their own tests).
 	asDTO := func(r store.SlackNotifyPref) apitypes.SlackNotifyPrefsDTO {
-		return apitypes.SlackNotifyPrefsDTO{Outcome: r.Outcome, Progress: r.Progress, Health: r.Health, Automation: r.Automation}
+		d := apitypes.DefaultSlackNotifyPrefs()
+		d.Outcome, d.Progress, d.Health, d.Automation = r.Outcome, r.Progress, r.Health, r.Automation
+		return d
 	}
 	wantDTO := func(t *testing.T, got store.SlackNotifyPref, want apitypes.SlackNotifyPrefsDTO) {
 		t.Helper()
@@ -139,10 +143,9 @@ func TestSlackNotifyPrefsLiveDB(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed upsert: %v", err)
 		}
-		want := apitypes.SlackNotifyPrefsDTO{
-			Outcome: apitypes.SlackNotifyCardOnly, Progress: apitypes.SlackNotifyCardOnly,
-			Health: apitypes.SlackNotifyCardOnly, Automation: apitypes.SlackNotifyOff,
-		}
+		want := apitypes.DefaultSlackNotifyPrefs()
+		want.Outcome, want.Progress, want.Health = apitypes.SlackNotifyCardOnly, apitypes.SlackNotifyCardOnly, apitypes.SlackNotifyCardOnly
+		want.Automation = apitypes.SlackNotifyOff
 		wantDTO(t, row, want)
 
 		steps := []struct {
@@ -195,6 +198,44 @@ func TestSlackNotifyPrefsLiveDB(t *testing.T) {
 		}
 		if row.Automation != apitypes.SlackNotifyDigestOnly {
 			t.Fatalf("automation = %q, want digest_only", row.Automation)
+		}
+	})
+
+	t.Run("show_run_details", func(t *testing.T) {
+		u := newUser()
+		if _, err := q.GetSlackShowRunDetails(ctx, u); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("GetSlackShowRunDetails with no row: want pgx.ErrNoRows, got %v", err)
+		}
+		ctxRow, err := q.GetSlackNotifyContext(ctx, u)
+		if err != nil || ctxRow.ShowRunDetails {
+			t.Fatalf("context with no prefs row = %+v, %v; want show_run_details false", ctxRow, err)
+		}
+		on := pgtype.Bool{Bool: true, Valid: true}
+		row, err := q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, ShowRunDetails: on})
+		if err != nil || !row.ShowRunDetails {
+			t.Fatalf("upsert true = %+v, %v; want persisted true", row, err)
+		}
+		row, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Progress: txt(apitypes.SlackNotifyCardOnly)})
+		if err != nil || !row.ShowRunDetails {
+			t.Fatalf("upsert of another field = %+v, %v; want show_run_details kept true", row, err)
+		}
+		if got, err := q.GetSlackShowRunDetails(ctx, u); err != nil || !got {
+			t.Fatalf("GetSlackShowRunDetails = %v, %v; want true", got, err)
+		}
+		if ctxRow, err = q.GetSlackNotifyContext(ctx, u); err != nil || !ctxRow.ShowRunDetails {
+			t.Fatalf("context = %+v, %v; want show_run_details true", ctxRow, err)
+		}
+		row, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, ShowRunDetails: pgtype.Bool{Bool: false, Valid: true}})
+		if err != nil || row.ShowRunDetails {
+			t.Fatalf("upsert false = %+v, %v; want persisted false", row, err)
+		}
+		if got, err := q.GetSlackShowRunDetails(ctx, u); err != nil || got {
+			t.Fatalf("GetSlackShowRunDetails after false = %v, %v; want false", got, err)
+		}
+		// A first save that names only another field leaves the default.
+		u2 := newUser()
+		if row, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u2, Health: txt(apitypes.SlackNotifyCardOnly)}); err != nil || row.ShowRunDetails {
+			t.Fatalf("first upsert without the field = %+v, %v; want false", row, err)
 		}
 	})
 

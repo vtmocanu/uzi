@@ -1,0 +1,64 @@
+{
+  "cases": [
+    { "name": "plain letters and digits", "input": "plain-value-abcdef01", "refusal": null },
+    { "name": "punctuation outside the eight structural characters", "input": "abc-_.~!@#$%^&*()=+/?<>|;'xyz", "refusal": null },
+    { "name": "digits with a letter outside the number set", "input": "1234567890123456x", "refusal": null },
+    { "name": "exponent form with a trailing letter", "input": "1.5e+300000000000a", "refusal": null },
+    { "name": "exactly sixteen characters", "input": "abcdefghijklmnop", "refusal": null },
+    { "name": "lowest printable character 0x21", "input": "!!!!!!!!!!!!!!!!", "refusal": null },
+    { "name": "highest printable character 0x7e", "input": "~~~~~~~~~~~~~~~~", "refusal": null },
+    { "name": "hyphenated words", "input": "alpha-beta-gamma-delta", "refusal": null },
+
+    { "name": "colon id-value pair", "input": "gateway-id:gateway-value-01", "refusal": "structural_character" },
+    { "name": "double quote embedded", "input": "plain-value-\"-abcdef", "refusal": "structural_character" },
+    { "name": "backslash embedded", "input": "plain-value-\\-abcdef", "refusal": "structural_character" },
+    { "name": "comma embedded", "input": "plain-value-,-abcdef", "refusal": "structural_character" },
+    { "name": "colon embedded", "input": "plain-value-:-abcdef", "refusal": "structural_character" },
+    { "name": "open square bracket embedded", "input": "plain-value-[-abcdef", "refusal": "structural_character" },
+    { "name": "close square bracket embedded", "input": "plain-value-]-abcdef", "refusal": "structural_character" },
+    { "name": "open curly brace embedded", "input": "plain-value-{-abcdef", "refusal": "structural_character" },
+    { "name": "close curly brace embedded", "input": "plain-value-}-abcdef", "refusal": "structural_character" },
+    { "name": "structural character first", "input": "{plain-value-abcdef", "refusal": "structural_character" },
+    { "name": "structural character last", "input": "plain-value-abcdef]", "refusal": "structural_character" },
+    { "name": "digits then comma", "input": "1234567890123456,", "refusal": "structural_character" },
+
+    { "name": "digits only", "input": "1234567890123456", "refusal": "number_only" },
+    { "name": "exponent form padded with digits", "input": "1.5e+300000000000", "refusal": "number_only" },
+    { "name": "uppercase exponent", "input": "1E10000000000000", "refusal": "number_only" },
+    { "name": "hyphens only", "input": "----------------", "refusal": "number_only" },
+    { "name": "dots only", "input": "................", "refusal": "number_only" },
+    { "name": "letter e only", "input": "eeeeeeeeeeeeeeee", "refusal": "number_only" },
+
+    { "name": "empty input", "input": "", "refusal": "length" },
+    { "name": "fifteen characters", "input": "abcdefghijklmno", "refusal": "length" },
+    { "name": "short input with a structural character", "input": "a:b", "refusal": "length" },
+    { "name": "short input with a space", "input": "a b", "refusal": "length" },
+    { "name": "short number-only input", "input": "123", "refusal": "length" },
+
+    { "name": "space inside", "input": "plain value abcdef", "refusal": "character" },
+    { "name": "leading space", "input": " plain-value-abcdef", "refusal": "character" },
+    { "name": "tab inside", "input": "plain-value\tabcdef-01", "refusal": "character" },
+    { "name": "newline last", "input": "plain-value-abcdef\n", "refusal": "character" },
+    { "name": "delete control last", "input": "plain-value-abcdef\u007f", "refusal": "character" },
+    { "name": "nul control last", "input": "plain-value-abcdef\u0000", "refusal": "character" },
+    { "name": "non-ASCII letter last", "input": "plain-value-abcdefé", "refusal": "character" },
+    { "name": "space and colon together", "input": "gateway-id:gateway value 01", "refusal": "character" },
+    { "name": "non-ASCII letter and brace together", "input": "plain-value-é-{abc", "refusal": "character" }
+  ],
+  "repeat_cases": [
+    { "name": "exactly 4096 characters", "unit": "a", "count": 4096, "refusal": null },
+    { "name": "repeated multi-character unit", "unit": "ab", "count": 8, "refusal": null },
+    { "name": "4097 characters", "unit": "a", "count": 4097, "refusal": "length" },
+    { "name": "4096 digits", "unit": "7", "count": 4096, "refusal": "number_only" },
+    { "name": "4097 digits", "unit": "7", "count": 4097, "refusal": "length" },
+    { "name": "non-ASCII run in UTF-16 bounds but over 4096 UTF-8 bytes", "unit": "é", "count": 2100, "refusal": "character" },
+    { "name": "non-ASCII run over 4096 UTF-16 units", "unit": "é", "count": 4097, "refusal": "length" },
+    { "name": "seven supplementary characters are 14 UTF-16 units", "unit": "😀", "count": 7, "refusal": "length" },
+    { "name": "eight supplementary characters are 16 UTF-16 units", "unit": "😀", "count": 8, "refusal": "character" }
+  ],
+  "sweep": {
+    "prefix": "plain-sweep-input->",
+    "structural": "\"\\,:[]{}",
+    "number": "0123456789.eE+-"
+  }
+}

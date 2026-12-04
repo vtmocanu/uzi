@@ -20,10 +20,12 @@ import (
 type notifyClass int
 
 const (
-	// classDecision is a plan or question card: an owner decision is needed. Always posted.
+	// classDecision is a plan or question card: an owner decision is needed. No preference holds
+	// it back; quiet hours defer it only when the owner opted decisions in (PRD #4850).
 	classDecision notifyClass = iota
 	// classAttention is anything an owner must act on (a hold, a pause that does not clear
-	// itself) or must read (a terminal reply carrying a cross-check advisory). Always posted.
+	// itself) or must read (a terminal reply carrying a cross-check advisory). No preference holds
+	// it back; quiet hours can defer it (PRD #4850).
 	classAttention
 	// classOutcome is a terminal thread reply without an advisory. Configurable.
 	classOutcome
@@ -34,7 +36,7 @@ const (
 	// classAutomation is an automation notification (see automationKinds). Configurable.
 	classAutomation
 	// classAccount is everything else addressed to the owner as an account notice, including
-	// every kind the map does not know. Always posted.
+	// every kind the map does not know. No preference holds it back and quiet hours never defer it.
 	classAccount
 )
 
@@ -76,8 +78,8 @@ var automationKinds = map[string]struct{}{
 }
 
 // classOfKind classifies a notifications.kind. The automation kinds are automation; every other
-// kind, the empty kind and a kind this version has never heard of is account, which always posts
-// (loud, today's behaviour), never Off.
+// kind, the empty kind and a kind this version has never heard of is account, which posts
+// (loud, today's behaviour), never Off and never deferred by quiet hours.
 func classOfKind(kind string) notifyClass {
 	if _, ok := automationKinds[kind]; ok {
 		return classAutomation
@@ -170,7 +172,7 @@ const (
 )
 
 // notifyPrefs is an owner's choice for each configurable class, as the apitypes.SlackNotify*
-// values. The classes that always post have no field.
+// values. The classes no preference holds back have no field.
 type notifyPrefs struct {
 	outcome    string
 	progress   string

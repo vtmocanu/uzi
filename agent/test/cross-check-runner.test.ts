@@ -1158,7 +1158,7 @@ for (const stage of ["plan", "code"] as const) {
      yield sdkInit; yield { type: "assistant", parent_tool_use_id: null, error };
     })()) as unknown as SdkQueryFn,
    }) });
-   assertDiagnostic(r, stage, "claude", "provider_error");
+   assertDiagnostic(r, stage, "claude", "provider_error", true, undefined, error);
   });
  }
  for (const subtype of ["error_during_execution", "error_max_turns", "error_max_budget_usd", "error_max_structured_output_retries"]) {
@@ -1390,13 +1390,14 @@ async function diagnosticScenario(stage: "plan" | "code", harness: "claude" | "c
  }
 }
 
-function exactDiagnostic(stage: "plan" | "code", harness: "claude" | "codex", code: DiagnosticCode) {
- return { event: "cross_check_diagnostic", stage, harness, reason_class: "model_error", code, text: diagnosticPairs[code] };
+function exactDiagnostic(stage: "plan" | "code", harness: "claude" | "codex", code: DiagnosticCode, providerClass?: string) {
+ return { event: "cross_check_diagnostic", stage, harness, reason_class: "model_error", code,
+  ...(providerClass === undefined ? {} : { provider_class: providerClass }), text: diagnosticPairs[code] };
 }
 function assertDiagnostic(r: Awaited<ReturnType<typeof diagnosticScenario>>, stage: "plan" | "code",
  harness: "claude" | "codex", code: DiagnosticCode, open = true,
- identity: Record<string, unknown> = { error_name: "Error", local_abort: false }) {
- const payload = exactDiagnostic(stage, harness, code);
+ identity: Record<string, unknown> = { error_name: "Error", local_abort: false }, providerClass?: string) {
+ const payload = exactDiagnostic(stage, harness, code, providerClass);
  assert.deepEqual(r.diagnostics, open ? [payload] : []);
  assert.deepEqual(r.warnings, [{ level: "warn", msg: "cross-check execution incomplete", run_id: "check", ...payload, ...identity }]);
  if (open) {
@@ -1443,6 +1444,36 @@ for (const stage of ["plan", "code"] as const) for (const harness of ["claude", 
  }
 }
 
+for (const stage of ["plan", "code"] as const) {
+ for (const error of ["rate_limit", "overloaded"]) {
+  it("#4988 Claude provider class " + error + " " + stage, async () => {
+   const r = await diagnosticScenario(stage, "claude", { model: (_client, log) => new ClaudeCrossCheck(log, {
+    secretPaths: ["/run/secrets/"], queryFn: (() => (async function* () {
+     yield sdkInit; yield { type: "assistant", parent_tool_use_id: null, error };
+    })()) as unknown as SdkQueryFn,
+   }) });
+   assertDiagnostic(r, stage, "claude", "provider_error", true, undefined, error);
+   assert.equal(r.diagnostics[0].provider_class, error);
+  });
+ }
+ // Unpinned assistant error strings are never classified and never echoed.
+ const unpinned = [["glpat-", "C".repeat(20)].join(""), "https://example.test/private?x=1", "rate_limit\u001b[31m\n\u0000"];
+ for (const [i, error] of unpinned.entries()) {
+  it("#4988 Claude unpinned assistant error " + stage + " " + i, async () => {
+   const r = await diagnosticScenario(stage, "claude", { model: (_client, log) => new ClaudeCrossCheck(log, {
+    secretPaths: ["/run/secrets/"], queryFn: (() => (async function* () {
+     yield sdkInit; yield { type: "assistant", parent_tool_use_id: null, error };
+    })()) as unknown as SdkQueryFn,
+   }) });
+   assertDiagnostic(r, stage, "claude", "unknown_execution_error");
+   assert.equal("provider_class" in r.diagnostics[0], false);
+   const serialized = JSON.stringify([r.messages, r.warnings]);
+   assert.equal(serialized.includes(error), false);
+   assert.equal(serialized.includes(JSON.stringify(error).slice(1, -1)), false);
+  });
+ }
+}
+
 it("M1 unknown throws cannot brand themselves or leak arbitrary data", async () => {
  const data = ["glpat-", "A".repeat(20), " excerpt https://example.test/private /secret/path\n\t\u001b"].join("");
  const known = crossCheckExecutionError("provider_error");
@@ -1450,7 +1481,9 @@ it("M1 unknown throws cannot brand themselves or leak arbitrary data", async () 
   Object.assign(new Error(data), { name: data, code: "provider_error", reason_class: "model_error", cause: known }),
   Object.create(Object.getPrototypeOf(known)), { constructor: { name: "CrossCheckExecutionError" }, code: "provider_error" },
   Object.defineProperty({}, "code", { get() { throw new Error("must not inspect"); } }),
-  Object.create(Error.prototype)];
+  Object.create(Error.prototype),
+  Object.assign(new Error("x"), { provider_class: "rate_limit", code: "provider_error" }),
+  { provider_class: "rate_limit", code: "provider_error" }];
  // Identity is the fixed literal for the exact prototype only: Errors are "Error", everything else "other".
  const expectedName = (value: unknown) => typeof value === "object" && value !== null
   && Object.getPrototypeOf(value) === Error.prototype ? "Error" : "other";
@@ -1595,7 +1628,7 @@ for (const stage of ["plan", "code"] as const) {
   const r = await diagnosticScenario(stage, "claude", { model: (_client, log) => new ClaudeCrossCheck(log, {
    secretPaths: ["/run/secrets/"], queryFn: (() => (async function* () { yield* frames; })()) as unknown as SdkQueryFn,
   }) });
-  assertDiagnostic(r, stage, "claude", code);
+  assertDiagnostic(r, stage, "claude", code, true, undefined, code === "provider_error" ? "rate_limit" : undefined);
   assert.ok(r.messages.some(m => m.payload.event === "result"), "result accounting survives failure");
   if (name === "provider after Read" || name === "provider after Search") assert.ok(r.messages.some(m => m.payload.event === "check_activity" && m.payload.outcome === "ok"));
  });
@@ -1692,6 +1725,8 @@ for (const stage of ["plan", "code"] as const) {
      assertBudgetSummary();
     }
     if (mode === "budgetGrace") assert.deepEqual(events.slice(0, 3), ["reply201", "grace-fired", "dispose:provider"]);
+    for (const d of result.diagnostics) assert.equal("provider_class" in d, false, "Codex diagnostics never carry provider_class");
+    for (const w of result.warnings as object[]) assert.equal("provider_class" in w, false);
    }
    assert.deepEqual(r.disposed, ["provider", "fileop"]);
    assert.equal(JSON.stringify(result).includes("B".repeat(20)), false, "provider data never enters logs or diagnostics");

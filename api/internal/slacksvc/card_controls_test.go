@@ -306,15 +306,9 @@ func TestCardRowAgrees(t *testing.T) {
 
 // ---- the renders ----
 
-// cardControlsGolden renders the case with the controls of a row that agrees with rc, as of cardRead.
-func cardControlsGolden(t *testing.T, name string, rc store.GetSlackRunContextRow, capSecs int) {
-	t.Helper()
-	dto := cardDTO()
-	dto.Status = rc.Status
-	renderGolden(t, name, withTestControls(projectCard(dto, rc, nil, cardRead), rc, capSecs))
-}
-
-func TestCardExtendGoldens(t *testing.T) {
+// extendGoldenTable is the extend cases, each rendered with the controls of a row that agrees with
+// rc, as of cardRead.
+func extendGoldenTable() []cardGoldenCase {
 	cases := []struct {
 		name string
 		rc   store.GetSlackRunContextRow
@@ -349,8 +343,16 @@ func TestCardExtendGoldens(t *testing.T) {
 			return rc
 		}(), cardTestCap},
 	}
+	var out []cardGoldenCase
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) { cardControlsGolden(t, c.name, c.rc, c.cap) })
+		out = append(out, cardGoldenCase{name: c.name, rc: c.rc, dto: cardDTO(), cap: c.cap})
+	}
+	return out
+}
+
+func TestCardExtendGoldens(t *testing.T) {
+	for _, c := range extendGoldenTable() {
+		t.Run(c.name, func(t *testing.T) { renderGolden(t, c.name, c.view()) })
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 )
 
 const holdoutProfile = "eval_holdout_v1"
+const HoldoutTrialProfile = "eval_holdout_v2"
 
 var (
 	ErrHoldoutProtocolUnavailable = errors.New("holdout controller protocol unavailable")
@@ -35,10 +36,21 @@ type HoldoutPlacement struct {
 	WorkerID    string    `json:"worker_id"`
 	ImageDigest string    `json:"image_digest"`
 	DeadlineAt  time.Time `json:"deadline_at"`
+	Trial       bool      `json:"trial,omitempty"`
+}
+
+// EnableHoldoutTrials starts discovery with the V2 profile. Older APIs may
+// fall back to V1 for the remainder of a sweep.
+func (c *Client) EnableHoldoutTrials() {
+	c.holdoutTrialsEnabled.Store(true)
+	c.holdoutTrialProfile.Store(true)
 }
 
 func (c *Client) HoldoutWork(ctx context.Context, after string) ([]HoldoutWork, error) {
 	path := "/holdouts"
+	if after == "" && c.holdoutTrialsEnabled.Load() {
+		c.holdoutTrialProfile.Store(true)
+	}
 	if after != "" {
 		if !holdoutUUID.MatchString(after) {
 			return nil, errors.New("invalid holdout work cursor")
@@ -46,7 +58,11 @@ func (c *Client) HoldoutWork(ctx context.Context, after string) ([]HoldoutWork, 
 		path += "?after=" + after
 	}
 	var work []HoldoutWork
-	if err := c.holdoutRequest(ctx, http.MethodGet, path, nil, &work, false); err != nil {
+	err := c.holdoutRequest(ctx, http.MethodGet, path, nil, &work, false)
+	if errors.Is(err, ErrHoldoutProtocolUnavailable) && c.holdoutTrialProfile.Swap(false) {
+		err = c.holdoutRequest(ctx, http.MethodGet, path, nil, &work, false)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if work == nil || len(work) > 32 {
@@ -96,7 +112,11 @@ func (c *Client) holdoutRequest(ctx context.Context, method, path string, payloa
 		return errors.New("build holdout controller request")
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("X-Uzi-Holdout-Profile", holdoutProfile)
+	profile := holdoutProfile
+	if c.holdoutTrialProfile.Load() {
+		profile = HoldoutTrialProfile
+	}
+	req.Header.Set("X-Uzi-Holdout-Profile", profile)
 	req.Header.Set("Accept-Encoding", "identity")
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")

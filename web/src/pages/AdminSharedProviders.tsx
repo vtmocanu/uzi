@@ -22,6 +22,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, type AdminSharedProvider, type ProviderAuthStyle, type ProviderDTO, type ProviderModelMap, type ProviderProbe, type User } from "../lib/api";
 import { ApiError, errorMessage } from "../lib/apiError";
+import { keyShapeWarningText } from "../lib/providerKeyShape";
 import { sanitizeLabel } from "../lib/sanitizeLabel";
 import { useAsyncData } from "../lib/useAsyncData";
 import { Alert, Badge, Button, Card, EmptyState, Field, Input, ListSkeleton, Select, Toggle } from "../components/ui";
@@ -510,6 +511,10 @@ function OperatorKeyPanel({
   const [working, setWorking] = useState(false);
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState("");
+  // The cross-check key-shape advisory (PRD #4322 D38) from this panel's last key save or Test.
+  // Only those two responses carry it, so it is panel state: the card is keyed by id and the page
+  // reload after a save keeps it mounted, and run clears it at the start of every later action.
+  const [keyWarning, setKeyWarning] = useState<string | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const confirmRef = useRef<HTMLDivElement>(null);
   const inputId = useId();
@@ -537,6 +542,7 @@ function OperatorKeyPanel({
 
   const run = async (fn: () => Promise<void>, fallback: string) => {
     setError("");
+    setKeyWarning(null);
     setWorking(true);
     try {
       await fn();
@@ -560,12 +566,19 @@ function OperatorKeyPanel({
     await onDone(message);
   };
 
+  // Shows a save or Test response's advisory, only on a panel still on screen (see mounted).
+  const warnFrom = (value: unknown) => {
+    if (mounted.current) setKeyWarning(keyShapeWarningText(value, { name, scope: "organization" }));
+  };
+
   const save = () => {
     const value = draft;
     // Clear first: the key must not outlive the attempt, whatever its outcome.
     setDraft("");
     return run(async () => {
-      await settle((await api.adminPutOperatorKey(p.id, value)).provider, `Organization key for ${name} saved.`);
+      const res = await api.adminPutOperatorKey(p.id, value);
+      warnFrom(res.key_shape_warning);
+      await settle(res.provider, `Organization key for ${name} saved.`);
     }, "Failed to save the organization key");
   };
 
@@ -593,6 +606,13 @@ function OperatorKeyPanel({
           <p className="text-faint">Not tested yet.</p>
         )}
       </div>
+
+      {/* Beside the key's state and Test result, above the control that fixes it (Replace key). */}
+      {keyWarning && (
+        <div data-testid={`key-shape-warning-${p.id}`}>
+          <Alert tone="warning" message={keyWarning} />
+        </div>
+      )}
 
       <div className="space-y-3">
         <div className="space-y-1">
@@ -657,8 +677,11 @@ function OperatorKeyPanel({
                 try {
                   await run(async () => {
                     // The 200 body is the stored result for the current tuple: show it now, then reload.
-                    const { probe } = await api.adminTestOperatorKey(p.id);
-                    if (mounted.current) onApply({ ...p, operator_key: { ...key, probe } });
+                    // A null probe is no new result, so only the reload changes what shows.
+                    const res = await api.adminTestOperatorKey(p.id);
+                    warnFrom(res.key_shape_warning);
+                    const probe = res.probe;
+                    if (mounted.current && probe) onApply({ ...p, operator_key: { ...key, probe } });
                     await onStale();
                   }, "Failed to test the organization key");
                 } finally {

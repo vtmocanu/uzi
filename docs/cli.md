@@ -244,6 +244,8 @@ uzi settings get
 uzi settings reserve --threshold <1..100|off> [--pause-running[=true|false]]
 uzi settings slack get | set [--outcome ping|card-only] [--progress ping|card-only]
                          [--health ping|card-only] [--automation ping|off]
+                         [--quiet HH:MM-HH:MM|off] [--decisions-respect-quiet[=false]]
+                         [--show-run-details[=false]]
 uzi settings codex-mode default|auto
 uzi settings harness-overflow on|off
 uzi settings set <setting> [--harness claude|codex] <value>
@@ -3137,8 +3139,11 @@ source](./providers.md#use-a-provider-as-your-codex-source).
 
 `test` prints an `auth:` line (`ok`, `rejected`, `inconclusive`) and a `tools:` line (`passed`,
 `not_supported`, `inconclusive`, `not_run`), then "Neither result certifies full compatibility
-with its engine." `--json` carries the same fields. Tests are limited to one at a time and 30 per hour
-per user.
+with its engine." `--json` carries the same fields. When up-to-date workers would refuse
+cross-checks with the key, `test` also prints one `warning:` line on stderr in every mode, `--quiet`
+included, and `--json` adds `key_shape_warning` (`structural_character` or `number_only`); the exit
+code is unchanged. See [The key](./providers.md#the-key). Tests are limited to one at a time and 30
+per hour per user.
 
 Web-only, deliberately: the **API key** (add, replace, remove, enable), a **base URL or auth
 style change**, and **deleting** a provider. There is no key verb or flag, so a stolen CLI token
@@ -4154,6 +4159,10 @@ uzi settings slack get
 uzi settings slack set --outcome card-only --progress card-only
 uzi settings slack set --automation off
 uzi settings slack set --outcome ping --progress ping --health ping --automation ping
+uzi settings slack set --quiet 22:00-08:00 --decisions-respect-quiet
+uzi settings slack set --quiet off
+uzi settings slack set --show-run-details
+uzi settings slack set --show-run-details=false
 uzi settings slack get --json
 ```
 
@@ -4164,31 +4173,75 @@ class covers and what always posts). `set` takes one or more of `--outcome`,
 `--progress`, `--health` (each `ping` or `card-only`) and `--automation` (`ping`
 or `off`); a class you omit keeps its stored value. `card_only` is accepted as
 a spelling of `card-only`. An invalid value, or `set` with no flag, is a usage
-error (exit 2) printed before any request.
+error (exit 2) printed before any request. `set` with no flag prints `nothing to
+set: pass at least one of --outcome, --progress, --health, --automation,
+--quiet, --decisions-respect-quiet or --show-run-details`.
 
-Both verbs print one line per class, then the line `Always posted: decisions,
-holds that need you, scope-capped completions, credential switches, account
-notices`:
+`--show-run-details` turns on [Run card
+details](./slack.md#run-card-details): the Now note, last activity and details
+line on the live run card of an active run. The card is compact by default, and
+`--show-run-details=false` returns to it. Saving it does not redraw a card; the
+change shows on the card's next update. Omitting the flag keeps the stored
+value.
+
+Two more flags set [quiet hours](./slack.md#quiet-hours), the daily window in
+which pings wait for one "While you were away" summary:
+
+- `--quiet HH:MM-HH:MM` sets the window as two 24-hour times (`00:00` to
+  `23:59`, two digits each) in your Slack time zone, for example
+  `--quiet 22:00-08:00`. It may cross midnight and the two times must differ.
+  The en dash that `get` prints (`22:00–08:00`) is accepted as the separator,
+  so its output pastes back. `--quiet off` turns quiet hours off.
+- `--decisions-respect-quiet` also makes plan gates and questions wait for the
+  window to end; `--decisions-respect-quiet=false` turns that off. Without it,
+  decisions post immediately. Account notices never wait.
+
+A malformed `--quiet` value or equal times is a usage error (exit 2) printed
+before any request. Omitting both flags keeps the stored window.
+
+Both verbs print one line per class, the `Run card details` line, the
+quiet-hours lines and the line
+`Not affected by the ping choices above: ...` (what the class choices leave
+alone and what quiet hours can still hold):
 
 ```text
 Run finished (outcome): card only
 Progress: ping me
 Health: ping me
 Automation: off
-Always posted: decisions, holds that need you, scope-capped completions, credential switches, account notices
+Run card details: hidden (compact card)
+Quiet hours: 22:00–08:00
+Decisions wait during quiet hours: yes
+Time zone: Europe/Bucharest (from Slack)
+Not affected by the ping choices above: decisions, holds that need you, scope-capped completions, credential switches, account notices. Quiet hours can hold all but account notices until the window ends (decisions only with --decisions-respect-quiet).
 ```
 
-`--json` returns the four stored values as `outcome`, `progress`, `health` and
-`automation` (wire values `ping`, `card_only` and `off`); with nothing saved,
-every class is `ping`. The verbs call `GET` and `PUT /api/me/slack/prefs`,
-which accept a `uzc_` Bearer token; the `PUT` is a partial update and a
+`Run card details` reads `shown` when the setting is on and `hidden (compact
+card)` when it is off. `Quiet hours` reads `off` when no window is saved. The `Time zone` line reads
+`Time zone: UTC (Slack did not report a time zone)` when Slack reported none; a
+server that predates quiet hours prints no zone line.
+
+`--json` returns the stored values as `outcome`, `progress`, `health` and
+`automation` (wire values `ping`, `card_only` and `off`), plus `quiet_start` and
+`quiet_end` (`"HH:MM"`, or `""` when off), `decisions_respect_quiet`,
+`show_run_details` (boolean) and the
+read-only `tz` and `tz_source` (`slack` or `utc_fallback`); with nothing saved,
+every class is `ping`, quiet hours are off and `show_run_details` is `false`. The verbs call `GET` and `PUT /api/me/slack/prefs`,
+which accept a `uzc_` Bearer token; the `PUT` is a partial update (a body with
+none of the settings is a 400 reading `at least one of outcome, progress,
+health, automation, quiet_start with quiet_end, decisions_respect_quiet, or
+show_run_details is required`) and a
 read-only `uza_` admin token is refused with a 403. `digest_only`, reserved for
 a later digest feature, is refused by the server. A server that predates the
 route answers 404.
 
 `uzi settings get` ends with a one-line summary, for example `Slack pings: run
-finished ping · progress card only · health ping · automation off`. It is
-left out silently when the preferences cannot be read (a server that predates
+finished ping · progress card only · health ping · automation off · quiet
+hours 22:00–08:00 · run card details hidden (compact card)` (the quiet-hours
+part appears only when a window is set). The summary always ends with
+` · run card details shown` when Show run details is on or
+` · run card details hidden (compact card)` when it is off. The whole line
+is left out silently when the preferences cannot be read (a server that predates
 the route included), and `--json` does not carry it; use `uzi settings slack
 get --json`.
 
@@ -4729,7 +4782,7 @@ hold presentation and remedies are unchanged. See
 account hold waits for its account. `anthropic_spend_limit` has no timer and needs owner Resume, Switch token or Cancel. `codex_idle_stall`, `data_volume_full` and
 `retained_recovery_exhausted` retry when their timestamp is finite (even if due);
 explicit NULL instead needs owner Resume/Cancel, and omitted timing is unknown. `retained_recovery_adoption_failed` requires
-owner Resume/Cancel regardless of retry timing, including when it holds an unsupported restore predecessor. On the `secret_remediation_active` detail Resume is refused (409); export or operator recovery, then Cancel. `pool_wait` instead clears only when a token is
+owner Resume/Cancel regardless of retry timing, including when it holds an unsupported restore predecessor. On the `secret_remediation_active` detail Resume is refused (409); export or operator recovery (an available archive may omit later work kept on the worker). Before Cancel, check that the exported archive or the operator recovery contains the work you need. Cancel ends the run. After Cancel, remove every flagged value from the recovered work locally, including from every unpublished commit that would be pushed (not just the working tree), and verify the resulting history no longer contains any of them before publishing. Then continue from the clean result: push the cleaned branch, or start a new run. A new run for the same issue is refused while the held run is open. `pool_wait` instead clears only when a token is
 opted into the pool (or on demand with `uzi run resume-now`), so waiting alone
 does not resume it.
 
@@ -5038,16 +5091,31 @@ The run's `recovery_wait_detail` (shown by `uzi run get --json`) can qualify the
 
 - `secret_remediation_active`: the retained source still descends from a
   secret-scan-flagged commit, so retrying unchanged cannot help. `uzi run get`, `list`,
-  `wait`, `inputs` and the TUI board and detail never offer Resume. They show both
-  routes, then Cancel: export an available archive (`uzi run export <id> --output <path>`,
+  `wait`, `inputs` and the TUI board and detail never offer Resume. The commands show both
+  routes in their guidance line, then Cancel: export an available archive (`uzi run export <id> --output <path>`,
   which may omit later work kept on the worker; an archive is not proven to hold the
   latest work), or an operator recovers the retained work from worker storage
-  ([Run recovery](run-recovery.md#retained-source-failure-and-local-proof)). `uzi run resume` and
+  ([Run recovery](run-recovery.md#retained-source-failure-and-local-proof)). Before Cancel,
+  check that the exported archive or the operator recovery contains the work you need.
+  Cancel ends the run. After Cancel, remove every flagged value from the recovered work
+  locally, including from every unpublished commit that would be pushed (not just the
+  working tree), and verify the resulting history no longer contains any of them before
+  publishing. Then continue from the clean result: push the cleaned branch, or start a
+  new run. A new run for the same issue is refused while the held run is open. The TUI
+  detail pane shows one pointer row above Cancel (`Before Cancel, see the steps: uzi run recovery`),
+  not the full steps. For an owner's `secret_remediation_active` run, `uzi run recovery`
+  prints a `run <id> guidance: ...` line with the full guidance (not in `--json`, and not
+  for `remediation_proof_unknown`). `uzi run resume` and
   `resume-now` return 409 before any write (no claim, generation, audit row or custody
   release): "The retained source is held under an active secret-scan remediation; Resume
   cannot succeed unchanged. An available recovery archive (`uzi run export <id>`) may
   omit later work kept on the worker; an operator can recover the retained work from
-  worker storage. Cancel ends the run."
+  worker storage. Before Cancel, check that the exported archive or the operator recovery
+  contains the work you need. Cancel ends the run. After Cancel, remove every flagged value
+  from the recovered work locally, including from every unpublished commit that would be
+  pushed (not just the working tree), and verify the resulting history no longer contains
+  any of them before publishing. Then continue from the clean result: push the cleaned branch, or
+  start a new run. A new run for the same issue is refused while the held run is open."
 - `remediation_proof_unknown`: the proof could not be verified, so a retry may help;
   the output says so and Resume stays available.
 - absent: unclassified; the generic guidance above applies. The #4058 and #3644 holds

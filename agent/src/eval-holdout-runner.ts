@@ -64,7 +64,7 @@ interface HoldoutCreateRequest {
 }
 
 type LauncherOutcome =
-  | { readonly kind: "setup_failed" }
+  | { readonly kind: "setup_failed" | "compile_failed" | "dependency_unavailable" | "oom" }
   | {
       readonly kind: "test_completed";
       readonly exitCode: number;
@@ -88,12 +88,13 @@ export interface HoldoutDockerClient {
   create(request: HoldoutCreateRequest, signal: AbortSignal): Promise<{ readonly id: string }>;
   /**
    * Start this container and return only the trusted launcher's typed evidence.
-   * Container death, OOM and launcher protocol failures are setup failures.
+   * Unexpected container death and launcher protocol failures are setup failures.
+   * OOM requires evidence from the private Docker daemon.
    */
-  startAndWait(id: string, launcherInput: Buffer, signal: AbortSignal): Promise<LauncherOutcome>;
+  startAndWait(id: string, launcherInput: Buffer, signal: AbortSignal, trial?: true): Promise<LauncherOutcome>;
 }
 
-interface HoldoutBaseInput {
+interface HoldoutRunInput {
   // Validated manifest metadata. The stager consumes the overlays separately.
   readonly manifest: {
     readonly version: 1;
@@ -108,12 +109,13 @@ interface HoldoutBaseInput {
   readonly stagePath: string;
   readonly outerLimits: OuterLimitsEvidence;
   readonly signal?: AbortSignal;
+  readonly trial?: true;
 }
 
 type BaseVerdict = "base_red" | "base_green" | "base_setup_failed" | "inconsistent_result";
 
-interface HoldoutBaseResult {
-  readonly verdict: BaseVerdict;
+interface HoldoutRunResult {
+  readonly verdict: BaseVerdict | "compile_failed" | "dependency_unavailable" | "oom" | "timeout";
   readonly cleanup: {
     // The owner must stop and remove the named container, or fence and tear
     // down the private daemon. A missing container before in-flight requests
@@ -189,7 +191,7 @@ function createRequest(name: string, imageId: string, stagePath: string): Holdou
 export function createHoldoutRunner(docker: HoldoutDockerClient) {
   let reserved = false;
 
-  return async function runBase(input: HoldoutBaseInput): Promise<HoldoutBaseResult> {
+  return async function runHoldout(input: HoldoutRunInput): Promise<HoldoutRunResult> {
     const setupFailed = "base_setup_failed";
     if (reserved) return { verdict: setupFailed, cleanup: null };
     reserved = true;
@@ -202,11 +204,12 @@ export function createHoldoutRunner(docker: HoldoutDockerClient) {
     }
 
     const deadline = new AbortController();
-    const timeout = setTimeout(() => deadline.abort(), deadlineMs);
+    let trialDeadline: number | undefined;
+    let timeout = input.trial ? undefined : setTimeout(() => deadline.abort(), deadlineMs);
     const signal = input.signal ? AbortSignal.any([input.signal, deadline.signal]) : deadline.signal;
-    let cleanup: HoldoutBaseResult["cleanup"] = null;
+    let cleanup: HoldoutRunResult["cleanup"] = null;
 
-    async function launch(): Promise<BaseVerdict> {
+    async function launch(): Promise<HoldoutRunResult["verdict"]> {
       try {
         signal.throwIfAborted();
         const launcherInput = Buffer.from(JSON.stringify({
@@ -227,15 +230,30 @@ export function createHoldoutRunner(docker: HoldoutDockerClient) {
           return setupFailed;
         }
 
+        const reservationStarted = performance.now();
         if (!(await docker.reserveLaunch(signal))) return setupFailed;
         signal.throwIfAborted();
+        if (input.trial) {
+          // Use the acknowledged grant as the execution boundary. Charge the
+          // bounded round trip conservatively to leave room for the result RPC.
+          trialDeadline = reservationStarted + deadlineMs;
+          const executionBudget = trialDeadline - performance.now();
+          if (executionBudget <= 0) {
+            deadline.abort();
+            return "timeout";
+          }
+          timeout = setTimeout(() => deadline.abort(), executionBudget);
+        }
         const name = `uzi-holdout-${randomUUID()}`;
         cleanup = { kind: "reconcile_container", name };
         const container = await docker.create(createRequest(name, image.id, stagePath), signal);
         signal.throwIfAborted();
         if (!/^[0-9a-f]{64}$/.test(container.id)) return setupFailed;
-        const outcome = await docker.startAndWait(container.id, launcherInput, signal);
+        const outcome = await docker.startAndWait(container.id, launcherInput, signal, input.trial);
         signal.throwIfAborted();
+        if (input.trial && (outcome.kind === "compile_failed" || outcome.kind === "dependency_unavailable" || outcome.kind === "oom")) {
+          return outcome.kind;
+        }
         return classify(outcome);
       } catch {
         return setupFailed;
@@ -250,7 +268,13 @@ export function createHoldoutRunner(docker: HoldoutDockerClient) {
     });
     try {
       const verdict = await Promise.race([aborted, launch()]);
-      return { verdict: signal.aborted ? setupFailed : verdict, cleanup };
+      if (signal.aborted) {
+        return { verdict: input.trial && deadline.signal.aborted ? "timeout" : setupFailed, cleanup };
+      }
+      if (trialDeadline !== undefined && performance.now() >= trialDeadline) {
+        return { verdict: "timeout", cleanup };
+      }
+      return { verdict, cleanup };
     } finally {
       clearTimeout(timeout);
       if (onAbort) signal.removeEventListener("abort", onAbort);

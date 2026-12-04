@@ -22,6 +22,7 @@ import (
 // floor applies to what is left, however many passes follow.
 func TestCardTelemetryMarksDuringADecisionPassKeepTheFloor(t *testing.T) {
 	e := newWriterCardEnv(t, "running")
+	e.showDetails() // the edits are driven by now-note changes, which a compact card does not show
 	e.steady("running")
 	base := e.edits()
 	e.src.onRead = func() { // a telemetry mark lands during every read

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	"github.com/vtmocanu/uzi/api/internal/jointoken"
+	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
 func (h *Handler) mountHoldoutWorkerRoutes(r chi.Router) {
@@ -24,6 +26,9 @@ func (h *Handler) mountHoldoutWorkerRoutes(r chi.Router) {
 	}
 	r.Route("/holdout-worker/{attemptID}", func(r chi.Router) {
 		r.Post("/claim", h.holdoutWorkerClaim)
+		r.Get("/artifact", h.holdoutWorkerArtifact)
+		r.Post("/artifact-verified", h.holdoutWorkerArtifactVerified)
+		r.Post("/stage-verified", h.holdoutWorkerStageVerified)
 		r.Get("/bundle", h.holdoutWorkerBundle)
 		r.Post("/launch", h.holdoutWorkerLaunch)
 		r.Post("/result", h.holdoutWorkerResult)
@@ -42,6 +47,12 @@ func (h *Handler) holdoutWorkerIdentity(w http.ResponseWriter, r *http.Request, 
 	workerID, workerErr := uuid.Parse(r.Header.Get("X-Uzi-Holdout-Worker"))
 	podUID := r.Header.Get("X-Uzi-Holdout-Pod")
 	image := r.Header.Get("X-Uzi-Holdout-Image")
+	protocol := r.Header.Values("X-Uzi-Holdout-Protocol")
+	trial := len(protocol) == 1 && protocol[0] == evalsvc.HoldoutTrialProfile
+	if len(protocol) != 0 && !trial {
+		httpx.Error(w, http.StatusUnauthorized, "holdout worker authentication required")
+		return evalsvc.HoldoutCustodyIdentity{}, false
+	}
 	var generation int64
 	var generationErr error
 	if raw := r.Header.Get("X-Uzi-Holdout-Generation"); raw != "" {
@@ -60,7 +71,7 @@ func (h *Handler) holdoutWorkerIdentity(w http.ResponseWriter, r *http.Request, 
 	var authenticated bool
 	err = h.pool.QueryRow(r.Context(), `SELECT EXISTS (
 		SELECT 1 FROM eval_holdout_attempts WHERE id=$1 AND run_id=$2 AND worker_id=$3
-		  AND pod_uid=$4 AND join_token_hash=$5)`, id, runID, workerID, podUID, hash[:]).Scan(&authenticated)
+		  AND pod_uid=$4 AND join_token_hash=$5 AND (trial_id IS NOT NULL)=$6)`, id, runID, workerID, podUID, hash[:], trial).Scan(&authenticated)
 	if err != nil {
 		httpx.Error(w, http.StatusServiceUnavailable, "holdout worker authentication unavailable")
 		return evalsvc.HoldoutCustodyIdentity{}, false
@@ -71,7 +82,7 @@ func (h *Handler) holdoutWorkerIdentity(w http.ResponseWriter, r *http.Request, 
 	}
 	return evalsvc.HoldoutCustodyIdentity{
 		AttemptID: id, RunID: runID, WorkerID: workerID, PodUID: podUID,
-		JoinTokenHash: hash, ImageDigest: image, ClaimGeneration: generation,
+		JoinTokenHash: hash, ImageDigest: image, ClaimGeneration: generation, Trial: trial,
 	}, true
 }
 
@@ -85,7 +96,11 @@ func (h *Handler) holdoutWorkerClaim(w http.ResponseWriter, r *http.Request) {
 		writeHoldoutWorkerError(w, err)
 		return
 	}
-	source, err := h.holdoutSource(r, claim.RunID)
+	if id.Trial {
+		httpx.JSON(w, http.StatusOK, claim)
+		return
+	}
+	source, err := h.holdoutSource(r.Context(), h.q, claim.RunID)
 	if err != nil {
 		writeHoldoutWorkerError(w, err)
 		return
@@ -103,8 +118,8 @@ type holdoutFetchSource struct {
 
 // Resolve only the registered repository behind this committed claim. The
 // acquisition helper accepts HTTPS and rejects redirects.
-func (h *Handler) holdoutSource(r *http.Request, runID uuid.UUID) (holdoutFetchSource, error) {
-	rc, err := h.q.GetRunClaimContext(r.Context(), runID)
+func (h *Handler) holdoutSource(ctx context.Context, q *store.Queries, runID uuid.UUID) (holdoutFetchSource, error) {
+	rc, err := q.GetRunClaimContext(ctx, runID)
 	if err != nil || h.box == nil || !h.cfg.ForgeBaseURLAllowed(rc.BaseUrl) {
 		return holdoutFetchSource{}, evalsvc.ErrHoldoutUnavailable
 	}
@@ -148,6 +163,17 @@ func (h *Handler) holdoutWorkerLaunch(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if id.Trial {
+		image, err := h.evalSvc.ReserveTrialHoldoutLaunch(r.Context(), id)
+		if err != nil {
+			writeHoldoutWorkerError(w, err)
+			return
+		}
+		httpx.JSON(w, http.StatusOK, struct {
+			LocalImageID string `json:"local_image_id"`
+		}{LocalImageID: image})
+		return
+	}
 	if err := h.evalSvc.ReserveHoldoutLaunch(r.Context(), id); err != nil {
 		writeHoldoutWorkerError(w, err)
 		return
@@ -179,7 +205,11 @@ func (h *Handler) holdoutWorkerResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result.HoldoutVerificationResult.ElapsedMS = *result.ElapsedMS
-	if err := h.evalSvc.FinishHoldoutVerification(r.Context(), id, result.HoldoutVerificationResult); err != nil {
+	finish := h.evalSvc.FinishHoldoutVerification
+	if id.Trial {
+		finish = h.evalSvc.FinishTrialHoldout
+	}
+	if err := finish(r.Context(), id, result.HoldoutVerificationResult); err != nil {
 		writeHoldoutWorkerError(w, err)
 		return
 	}

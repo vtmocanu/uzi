@@ -279,13 +279,21 @@ func (c *HTTPClient) SetWeeklyWarningMargin(ctx context.Context, marginPts int) 
 	return *out.Pts, nil
 }
 
-// SlackPrefsUpdate is the PUT /api/me/slack/prefs body (PRD #4849). A nil field is omitted from the
-// JSON, which tells the server to keep that class's stored value.
+// SlackPrefsUpdate is the PUT /api/me/slack/prefs body (PRD #4849, #4850). A nil field is omitted
+// from the JSON, which tells the server to keep that stored value.
+//
+// QuietStart and QuietEnd travel together: "HH:MM" each, or "" for both to turn quiet hours off.
+// omitempty on a pointer drops only a nil pointer, so a pointer to "" is still sent, which is what
+// turning quiet hours off needs.
 type SlackPrefsUpdate struct {
-	Outcome    *string `json:"outcome,omitempty"`
-	Progress   *string `json:"progress,omitempty"`
-	Health     *string `json:"health,omitempty"`
-	Automation *string `json:"automation,omitempty"`
+	Outcome               *string `json:"outcome,omitempty"`
+	Progress              *string `json:"progress,omitempty"`
+	Health                *string `json:"health,omitempty"`
+	Automation            *string `json:"automation,omitempty"`
+	QuietStart            *string `json:"quiet_start,omitempty"`
+	QuietEnd              *string `json:"quiet_end,omitempty"`
+	DecisionsRespectQuiet *bool   `json:"decisions_respect_quiet,omitempty"`
+	ShowRunDetails        *bool   `json:"show_run_details,omitempty"`
 }
 
 func (c *HTTPClient) GetMySlackPrefs(ctx context.Context) (apitypes.SlackNotifyPrefsDTO, error) {

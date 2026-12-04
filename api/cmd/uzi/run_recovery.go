@@ -288,8 +288,9 @@ type recoveryNote struct {
 // remediationNote keeps the raw DTO values of a run's evidence so --json carries them untouched
 // and the human form renders them through remediationEvidenceOf.
 type remediationNote struct {
-	reason  *string
-	finding *apitypes.RecoveryWaitFindingDTO
+	reason       *string
+	finding      *apitypes.RecoveryWaitFindingDTO
+	secretActive bool
 }
 
 func (n recoveryNotes) failure(runID string) string { return n[runID].failure }
@@ -360,7 +361,7 @@ func recoveryFailureReasons(ctx context.Context, env Env, c uzicli.Client,
 		}
 		note.forgeAuth = isForgeAuthRejectedHold(run)
 		if remediationEvidenceApplies(run) {
-			note.remediation = &remediationNote{reason: run.RecoveryWaitReason, finding: run.RecoveryWaitFinding}
+			note.remediation = &remediationNote{reason: run.RecoveryWaitReason, finding: run.RecoveryWaitFinding, secretActive: secretRemediationActiveDetail(run)}
 		}
 		if note != (recoveryNote{}) {
 			notes[h.RunID] = note
@@ -395,6 +396,9 @@ func printRecoveryFailureReasons(p *uzicli.Printer, holds []apitypes.RecoveryCus
 			p.Printf("run %s remediation reason: %s\n", cellText(h.RunID), e.reasonCell())
 			if e.finding != "" {
 				p.Printf("run %s remediation finding: %s\n", cellText(h.RunID), e.finding)
+			}
+			if n.secretActive {
+				p.Printf("run %s guidance: %s\n", cellText(h.RunID), secretRemediationGuidance(h.RunID))
 			}
 		}
 	}

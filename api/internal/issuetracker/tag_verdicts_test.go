@@ -40,3 +40,22 @@ func TestValidIDForByKind(t *testing.T) {
 		t.Error("an unknown kind accepted an id")
 	}
 }
+
+// Asana's tags belong to the workspace: both verdicts hold for any tag, whoever the account
+// is, because the live check confirmed another member can apply a workspace tag (PRD #4765 A6).
+func TestTagVerdictsAsana(t *testing.T) {
+	acc, oth := TagVerdicts(KindAsana, Tag{ID: "1200000000000042", Name: "uzi"}, Account{ID: "1200000000000001"})
+	if !acc || !oth {
+		t.Errorf("Asana verdicts = %v, %v; want true, true", acc, oth)
+	}
+}
+
+// Asana is held to the stored shape and nothing else: a numeric gid, and a future
+// non-numeric one, pass; a path or query separator and an empty id do not (PRD #4765 A1).
+func TestValidIDForAsana(t *testing.T) {
+	for id, want := range map[string]bool{"1208765432109876": true, "12": true, "a1_b-2": true, "": false, "1/2": false, "1?x": false, "..": false, "-1": false} {
+		if got := ValidIDFor(KindAsana, id); got != want {
+			t.Errorf("ValidIDFor(asana, %q) = %v, want %v", id, got, want)
+		}
+	}
+}

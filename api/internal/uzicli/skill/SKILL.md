@@ -403,22 +403,43 @@ uzi version
   running runs are paused), `Codex account mode:`, and `Harness overflow:`.
   `--json` carries `weekly_reserve_pct` (null = off), `weekly_reserve_pause_running`,
   `codex_account_mode`, and `harness_overflow_enabled`. The table also ends with a
-  `Slack pings:` summary line; it is left out when the server cannot answer the read
+  `Slack pings:` summary line (it always ends ` · run card details shown` or
+  ` · run card details hidden (compact card)`); it is left out when the server cannot answer the read
   (an older server), and `--json` does not carry it.
 - `uzi settings slack get` — show which Slack events ping you: one line per class
   (`Run finished (outcome)`, `Progress`, `Health`, `Automation`), each `ping me`,
-  `card only` or `off`, plus a line naming what always posts (decisions, holds that need
-  you, scope-capped completions, credential switches, account notices). `--json` returns
-  `{outcome, progress, health, automation}` with the wire values `ping`, `card_only`
-  and `off`. A new account pings for every class. `uzi settings slack` alone shows help.
-- `uzi settings slack set [--outcome ping|card-only] [--progress ping|card-only] [--health ping|card-only] [--automation ping|off]` —
+  `card only` or `off`, then `Run card details: shown|hidden (compact card)`, then the
+  quiet hours (`Quiet hours: 22:00–08:00`, or `off`),
+  `Decisions wait during quiet hours: yes|no`, the zone the window is read in
+  (`Time zone: Europe/Bucharest (from Slack)`, or `Time zone: UTC (Slack did not report a
+  time zone)`), and a line naming what the class choices do not affect (decisions, holds
+  that need you, scope-capped completions, credential switches, account notices; quiet
+  hours can hold all but account notices until the window ends, decisions only with
+  `--decisions-respect-quiet`). `--json` returns
+  `{outcome, progress, health, automation, quiet_start, quiet_end, decisions_respect_quiet,
+  show_run_details, tz, tz_source}` (`show_run_details` is a bool, default false): the
+  class values are `ping`, `card_only` and `off`; `quiet_start` and
+  `quiet_end` are `HH:MM` or both `""` (quiet hours off); `tz` is read-only and
+  `tz_source` is `slack` or `utc_fallback`. A new account pings for every class with no
+  quiet hours. `uzi settings slack` alone shows help.
+- `uzi settings slack set [--outcome ping|card-only] [--progress ping|card-only] [--health ping|card-only] [--automation ping|off] [--quiet HH:MM-HH:MM|off] [--decisions-respect-quiet[=false]] [--show-run-details[=false]]` —
   choose, per class, a Slack ping or only the live run card (`card-only`, `card_only` is
-  accepted too); `--automation` takes `ping` or `off`. Only the flags you pass are sent
-  (a class you omit keeps its value) and at least one is required. Prints the resulting
-  preferences like `get` (`--json` the same object). Usage exit 2, with no request sent, on
-  no flag or a value the class does not accept (for example `--outcome off`,
-  `--automation card-only`, `digest-only`). A uzc_ token can run it; an `admin_ro` token
-  gets 403 (exit 3); a server without the route exits 4 (not found).
+  accepted too); `--automation` takes `ping` or `off`. `--quiet 22:00-08:00` holds pings
+  back during that window, read in your Slack time zone (UTC when Slack reported none),
+  and posts one summary when it ends; holds that need you, scope-capped completions and
+  credential switches wait too, account notices never do. The window may cross midnight,
+  times are 24-hour `HH:MM` with two digits each, the start and end must differ, and the
+  en dash `get` prints (`22:00–08:00`) is accepted in place of the hyphen. `--quiet off`
+  turns quiet hours off. `--decisions-respect-quiet` also makes plans and questions that need you
+  wait for the window to end (`=false` turns that off; it takes effect only while quiet
+  hours are set). `--show-run-details` adds the Now note, last activity and details line to
+  the active live run card in Slack (`=false` returns to the compact card, the default);
+  finished-run cards are unchanged. Only the flags you pass are sent (a setting you omit keeps its value) and
+  at least one is required. Prints the resulting preferences like `get` (`--json` the same
+  object). Usage exit 2, with no request sent, on no flag or a value that is not accepted
+  (for example `--outcome off`, `--automation card-only`, `digest-only`,
+  `--quiet 22-08`, `--quiet 24:00-08:00`, `--quiet 22:00-22:00`). A uzc_ token can run
+  it; an `admin_ro` token gets 403 (exit 3); a server without the route exits 4 (not found).
 - `uzi settings codex-mode default|auto` — choose how a NEW Codex run picks its login:
   `default` binds your default Codex login (today's behaviour), `auto` picks, at run
   creation, the pooled login picked by the operator's order (default: soonest weekly reset,
@@ -1057,7 +1078,13 @@ uzi version
   `secret_remediation_active` (source descends from a secret-scan-flagged commit), Resume and
   `resume-now` return 409 and the CLI never offers them: export an available archive
   (`uzi run export <id> --output <path>`; it may omit later work) or have an operator recover
-  from worker storage, then Cancel. `remediation_proof_unknown` means a retry may help.
+  from worker storage. Before Cancel, check that the exported archive or the operator recovery
+  contains the work you need. Cancel ends the run. After Cancel, remove every flagged value from
+  the recovered work locally, including from every unpublished commit that would be pushed (not
+  just the working tree), and verify the resulting history no longer contains any of them before
+  publishing. Then continue from the clean result: push the cleaned branch, or start a new run.
+  A new run for the same issue is refused while the held run is open. `remediation_proof_unknown`
+  means a retry may help.
   On those two details the run owner's `uzi run get` also prints `REMEDIATION_REASON` (a
   closed reason class: `finding_on_source`, `restricted_root_reachable`,
   `restricted_root_on_related_tip` or `proof_unavailable`, with a sentence) and, for a

@@ -851,6 +851,14 @@ func run() error {
 		// PRD #4849: per-owner notification preferences (Card only, Off) and the markers a held-back
 		// post leaves.
 		slacksvc.WithNotifyPrefs(q),
+		// Issue #4952: the live card reads the owner's Show run details preference. Without it every
+		// active card renders compact, so an owner who opted in would silently lose the details.
+		slacksvc.WithCardDetails(q),
+		// PRD #4850: a fresh boot id per process start. It is the owner_instance of every quiet-hours
+		// summary this process claims, so a claim a previous process left in flight is resolved by
+		// its state at the next start (claimed: failed_definite, sending: ambiguous) and never sent
+		// twice. The scheduler (quiet-hours flush, decision retry) stays off without it.
+		slacksvc.WithBootID(uuid.New()),
 	)
 	// Live run card (PRD #4845): an inbound gate or answer, and a Slack link confirmation, mark the
 	// run for the card writer. All three are non-blocking.
@@ -1313,6 +1321,13 @@ func run() error {
 
 	h := handler.New(pool, q, cfg, box, svc, wsvc, pcheck, liveHub, settingsCache)
 	h.SetWeeklyLimit(weeklyLimits)
+	// PRD #4850: a preferences save that sets quiet hours fetches the owner's Slack time zone once
+	// (the handler bounds the wait and skips an owner that already has an attempt for the current
+	// Slack account), so the response carries the zone the hours will be read in. slackNotifier is
+	// always built, so the hook is wired whether or not Slack is configured; it fetches only while
+	// the integration is enabled (slackTZRefresher), and an owner with no confirmed Slack link never
+	// reaches the fetch.
+	h.SetSlackTZRefresher(slackTZRefresher(settingsCache.SlackEnabled, slackNotifier.RefreshUserTZ))
 	// The Slack live run card reads the run detail through the handler, as the owner and trimmed
 	// to what the card projects (PRD #4845). Set before slackNotifier.Run starts the card writer.
 	slackNotifier.SetRunCardSource(slackCardSource{h: h, q: q})

@@ -469,28 +469,30 @@ type EgressProfile struct {
 }
 
 type Eval struct {
-	ID                uuid.UUID          `json:"id"`
-	OwnerUserID       uuid.UUID          `json:"owner_user_id"`
-	RepoID            uuid.UUID          `json:"repo_id"`
-	IdempotencyKey    string             `json:"idempotency_key"`
-	Revision          int32              `json:"revision"`
-	IssueIid          int64              `json:"issue_iid"`
-	IssueTitle        string             `json:"issue_title"`
-	IssueBody         string             `json:"issue_body"`
-	IssueDigest       string             `json:"issue_digest"`
-	BaseSha           string             `json:"base_sha"`
-	Status            string             `json:"status"`
-	MaxTrials         int32              `json:"max_trials"`
-	TrialSettings     []byte             `json:"trial_settings"`
-	FailureReason     pgtype.Text        `json:"failure_reason"`
-	TrialWallSeconds  int32              `json:"trial_wall_seconds"`
-	SpendThresholdUsd pgtype.Numeric     `json:"spend_threshold_usd"`
-	PublishMode       string             `json:"publish_mode"`
-	AdmissionSummary  []byte             `json:"admission_summary"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
-	ConfirmedAt       pgtype.Timestamptz `json:"confirmed_at"`
-	FinishedAt        pgtype.Timestamptz `json:"finished_at"`
-	GradeConfig       []byte             `json:"grade_config"`
+	ID                           uuid.UUID          `json:"id"`
+	OwnerUserID                  uuid.UUID          `json:"owner_user_id"`
+	RepoID                       uuid.UUID          `json:"repo_id"`
+	IdempotencyKey               string             `json:"idempotency_key"`
+	Revision                     int32              `json:"revision"`
+	IssueIid                     int64              `json:"issue_iid"`
+	IssueTitle                   string             `json:"issue_title"`
+	IssueBody                    string             `json:"issue_body"`
+	IssueDigest                  string             `json:"issue_digest"`
+	BaseSha                      string             `json:"base_sha"`
+	Status                       string             `json:"status"`
+	MaxTrials                    int32              `json:"max_trials"`
+	TrialSettings                []byte             `json:"trial_settings"`
+	FailureReason                pgtype.Text        `json:"failure_reason"`
+	TrialWallSeconds             int32              `json:"trial_wall_seconds"`
+	SpendThresholdUsd            pgtype.Numeric     `json:"spend_threshold_usd"`
+	PublishMode                  string             `json:"publish_mode"`
+	AdmissionSummary             []byte             `json:"admission_summary"`
+	CreatedAt                    pgtype.Timestamptz `json:"created_at"`
+	ConfirmedAt                  pgtype.Timestamptz `json:"confirmed_at"`
+	FinishedAt                   pgtype.Timestamptz `json:"finished_at"`
+	GradeConfig                  []byte             `json:"grade_config"`
+	HoldoutVersion               pgtype.Int4        `json:"holdout_version"`
+	HoldoutVerificationAttemptID pgtype.UUID        `json:"holdout_verification_attempt_id"`
 }
 
 type EvalCandidate struct {
@@ -547,27 +549,47 @@ type EvalHoldout struct {
 	VerificationAttempts int32              `json:"verification_attempts"`
 }
 
+type EvalHoldoutAdmission struct {
+	EvalID                uuid.UUID   `json:"eval_id"`
+	Version               int32       `json:"version"`
+	BaseSha               string      `json:"base_sha"`
+	HasBundle             pgtype.Bool `json:"has_bundle"`
+	ImageAllowed          interface{} `json:"image_allowed"`
+	VerificationAttemptID interface{} `json:"verification_attempt_id"`
+}
+
 type EvalHoldoutAttempt struct {
-	ID                  uuid.UUID          `json:"id"`
-	EvalID              uuid.UUID          `json:"eval_id"`
-	Version             int32              `json:"version"`
-	RunID               pgtype.UUID        `json:"run_id"`
-	WorkerID            pgtype.UUID        `json:"worker_id"`
-	ClaimGeneration     pgtype.Int8        `json:"claim_generation"`
-	PodUid              pgtype.Text        `json:"pod_uid"`
-	State               string             `json:"state"`
-	InstanceGeneration  int64              `json:"instance_generation"`
-	ImageGeneration     int64              `json:"image_generation"`
-	DeadlineAt          pgtype.Timestamptz `json:"deadline_at"`
-	CreatedAt           pgtype.Timestamptz `json:"created_at"`
-	TeardownConfirmedAt pgtype.Timestamptz `json:"teardown_confirmed_at"`
-	DeleteRequested     bool               `json:"delete_requested"`
-	JoinTokenHash       []byte             `json:"join_token_hash"`
-	PreparedImageDigest pgtype.Text        `json:"prepared_image_digest"`
-	ProfileVerifiedAt   pgtype.Timestamptz `json:"profile_verified_at"`
-	BundleReleasedAt    pgtype.Timestamptz `json:"bundle_released_at"`
-	LaunchReservedAt    pgtype.Timestamptz `json:"launch_reserved_at"`
-	BundleValidatedAt   pgtype.Timestamptz `json:"bundle_validated_at"`
+	ID                    uuid.UUID          `json:"id"`
+	EvalID                uuid.UUID          `json:"eval_id"`
+	Version               int32              `json:"version"`
+	RunID                 pgtype.UUID        `json:"run_id"`
+	WorkerID              pgtype.UUID        `json:"worker_id"`
+	ClaimGeneration       pgtype.Int8        `json:"claim_generation"`
+	PodUid                pgtype.Text        `json:"pod_uid"`
+	State                 string             `json:"state"`
+	InstanceGeneration    int64              `json:"instance_generation"`
+	ImageGeneration       int64              `json:"image_generation"`
+	DeadlineAt            pgtype.Timestamptz `json:"deadline_at"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	TeardownConfirmedAt   pgtype.Timestamptz `json:"teardown_confirmed_at"`
+	DeleteRequested       bool               `json:"delete_requested"`
+	JoinTokenHash         []byte             `json:"join_token_hash"`
+	PreparedImageDigest   pgtype.Text        `json:"prepared_image_digest"`
+	ProfileVerifiedAt     pgtype.Timestamptz `json:"profile_verified_at"`
+	BundleReleasedAt      pgtype.Timestamptz `json:"bundle_released_at"`
+	LaunchReservedAt      pgtype.Timestamptz `json:"launch_reserved_at"`
+	BundleValidatedAt     pgtype.Timestamptz `json:"bundle_validated_at"`
+	TrialID               pgtype.UUID        `json:"trial_id"`
+	VerificationOrdinal   pgtype.Int4        `json:"verification_ordinal"`
+	ArtifactReceiptID     pgtype.UUID        `json:"artifact_receipt_id"`
+	ArtifactDigest        pgtype.Text        `json:"artifact_digest"`
+	TreeSha               pgtype.Text        `json:"tree_sha"`
+	PatchSha              pgtype.Text        `json:"patch_sha"`
+	TrialLaunchReservedAt pgtype.Timestamptz `json:"trial_launch_reserved_at"`
+	ArtifactReleasedAt    pgtype.Timestamptz `json:"artifact_released_at"`
+	ArtifactVerifiedAt    pgtype.Timestamptz `json:"artifact_verified_at"`
+	StageVerifiedAt       pgtype.Timestamptz `json:"stage_verified_at"`
+	LocalImageID          pgtype.Text        `json:"local_image_id"`
 }
 
 type EvalHoldoutImage struct {
@@ -598,6 +620,7 @@ type EvalHoldoutProvision struct {
 	ProcessStopped bool               `json:"process_stopped"`
 	Stopped        bool               `json:"stopped"`
 	CleanedAt      pgtype.Timestamptz `json:"cleaned_at"`
+	Trial          bool               `json:"trial"`
 }
 
 type EvalHoldoutResult struct {
@@ -736,6 +759,15 @@ type EvalTrialCheck struct {
 	ObservedSourceRepositoryID pgtype.Int8        `json:"observed_source_repository_id"`
 	ObservedTargetRepositoryID pgtype.Int8        `json:"observed_target_repository_id"`
 	ObservedSourceRef          pgtype.Text        `json:"observed_source_ref"`
+}
+
+type EvalTrialHoldoutOutcome struct {
+	EvalID    uuid.UUID   `json:"eval_id"`
+	TrialID   uuid.UUID   `json:"trial_id"`
+	AttemptID pgtype.UUID `json:"attempt_id"`
+	Verdict   string      `json:"verdict"`
+	Reason    pgtype.Text `json:"reason"`
+	ElapsedMs int32       `json:"elapsed_ms"`
 }
 
 type EvalWeight struct {
@@ -958,6 +990,15 @@ type IssueTrackerConnection struct {
 	TokenCiphertext []byte             `json:"token_ciphertext"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	LastVerifiedAt  pgtype.Timestamptz `json:"last_verified_at"`
+	WorkspaceID     pgtype.Text        `json:"workspace_id"`
+}
+
+type IssueTrackerTaskRef struct {
+	ConnectionID uuid.UUID          `json:"connection_id"`
+	ProjectID    string             `json:"project_id"`
+	Iid          int64              `json:"iid"`
+	ExternalID   string             `json:"external_id"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 }
 
 type JobFile struct {
@@ -2482,6 +2523,29 @@ type Skill struct {
 	ProductID   pgtype.UUID        `json:"product_id"`
 }
 
+type SlackDeferredItem struct {
+	ID             uuid.UUID          `json:"id"`
+	UserID         uuid.UUID          `json:"user_id"`
+	RunID          pgtype.UUID        `json:"run_id"`
+	Class          string             `json:"class"`
+	ItemKey        string             `json:"item_key"`
+	Route          string             `json:"route"`
+	Kind           string             `json:"kind"`
+	WindowEnd      pgtype.Timestamptz `json:"window_end"`
+	Folded         int32              `json:"folded"`
+	DecisionState  pgtype.Text        `json:"decision_state"`
+	SummarizedAt   pgtype.Timestamptz `json:"summarized_at"`
+	SummaryClaimID pgtype.UUID        `json:"summary_claim_id"`
+	CheckedAt      pgtype.Timestamptz `json:"checked_at"`
+	AttemptedAt    pgtype.Timestamptz `json:"attempted_at"`
+	Attempts       int32              `json:"attempts"`
+	FirstFailedAt  pgtype.Timestamptz `json:"first_failed_at"`
+	LastFailedAt   pgtype.Timestamptz `json:"last_failed_at"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	ConsumedAt     pgtype.Timestamptz `json:"consumed_at"`
+	ConsumedBy     pgtype.UUID        `json:"consumed_by"`
+}
+
 type SlackHomeView struct {
 	InstallKey     string             `json:"install_key"`
 	SlackUserID    string             `json:"slack_user_id"`
@@ -2499,12 +2563,16 @@ type SlackHomeView struct {
 }
 
 type SlackNotifyPref struct {
-	UserID     uuid.UUID          `json:"user_id"`
-	Outcome    string             `json:"outcome"`
-	Progress   string             `json:"progress"`
-	Health     string             `json:"health"`
-	Automation string             `json:"automation"`
-	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+	UserID                uuid.UUID          `json:"user_id"`
+	Outcome               string             `json:"outcome"`
+	Progress              string             `json:"progress"`
+	Health                string             `json:"health"`
+	Automation            string             `json:"automation"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+	QuietStart            pgtype.Time        `json:"quiet_start"`
+	QuietEnd              pgtype.Time        `json:"quiet_end"`
+	DecisionsRespectQuiet bool               `json:"decisions_respect_quiet"`
+	ShowRunDetails        bool               `json:"show_run_details"`
 }
 
 type SlackRunMessage struct {
@@ -2535,6 +2603,21 @@ type SlackRunMessage struct {
 	DeliveryInvalidatedAt       pgtype.Timestamptz `json:"delivery_invalidated_at"`
 	GateClosePending            bool               `json:"gate_close_pending"`
 	ParkSuppressedAt            pgtype.Timestamptz `json:"park_suppressed_at"`
+}
+
+type SlackScheduledSend struct {
+	ID               uuid.UUID          `json:"id"`
+	UserID           uuid.UUID          `json:"user_id"`
+	Kind             string             `json:"kind"`
+	Slot             string             `json:"slot"`
+	State            string             `json:"state"`
+	Attempts         int32              `json:"attempts"`
+	OwnerInstance    uuid.UUID          `json:"owner_instance"`
+	ClaimedAt        pgtype.Timestamptz `json:"claimed_at"`
+	SendStartedAt    pgtype.Timestamptz `json:"send_started_at"`
+	ListedDecisions  []uuid.UUID        `json:"listed_decisions"`
+	OverflowReported int32              `json:"overflow_reported"`
+	SentAt           pgtype.Timestamptz `json:"sent_at"`
 }
 
 type TaskReview struct {
@@ -2643,6 +2726,9 @@ type User struct {
 	CodexProviderID           pgtype.UUID        `json:"codex_provider_id"`
 	ClaudeProviderScopeID     pgtype.UUID        `json:"claude_provider_scope_id"`
 	CodexProviderScopeID      pgtype.UUID        `json:"codex_provider_scope_id"`
+	SlackTz                   pgtype.Text        `json:"slack_tz"`
+	SlackTzFetchedAt          pgtype.Timestamptz `json:"slack_tz_fetched_at"`
+	SlackTzForID              pgtype.Text        `json:"slack_tz_for_id"`
 }
 
 type UserCrossCheckPin struct {

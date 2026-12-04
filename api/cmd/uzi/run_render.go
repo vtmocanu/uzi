@@ -2150,11 +2150,48 @@ func renderMessage(p *uzicli.Printer, m apitypes.MessageDTO) error {
 		// Display worker-authored text without interpreting its code or cause.
 		// Missing, null or nonstring text keeps the generic payload row.
 		if json.Unmarshal(m.Payload, &diagnostic) == nil && diagnostic.Event == "cross_check_diagnostic" && diagnostic.Text != nil {
-			payload = capCell(cellText(*diagnostic.Text), 200)
+			text := *diagnostic.Text
+			if cls, ok := diagnosticProviderClass(m.Payload); ok {
+				text += " (provider class: " + cls + ")"
+			}
+			payload = capCell(cellText(text), 200)
 		}
 	}
 	p.Printf("#%-4d %-16s %-*s %s\n", m.Seq, m.Kind, actorCellWidth, actorCell(m), payload)
 	return nil
+}
+
+// diagnosticProviderClasses is the worker's pinned provider-class vocabulary, a copy of
+// PROVIDER_CLASSES in agent/src/cross-check-diagnostic.ts (drift drops the class, never the text).
+var diagnosticProviderClasses = map[string]struct{}{
+	"authentication_failed": {}, "oauth_org_not_allowed": {}, "account_on_hold": {},
+	"verification_required": {}, "billing_error": {}, "rate_limit": {}, "overloaded": {},
+	"invalid_request": {}, "model_not_found": {}, "server_error": {}, "unknown": {},
+	"max_output_tokens": {}, "cloud_credential_error": {},
+}
+
+// diagnosticProviderClass decodes provider_class separately from the main diagnostic
+// decode, so a malformed value can never break the text row. The value is a
+// worker-pinned literal and is matched against the allowlist before display.
+func diagnosticProviderClass(raw json.RawMessage) (string, bool) {
+	// A map, not a tagged struct: encoding/json matches struct tags case-insensitively, so only
+	// the exact `provider_class` member may supply the class, as on the web.
+	var members map[string]json.RawMessage
+	if json.Unmarshal(raw, &members) != nil {
+		return "", false
+	}
+	value, ok := members["provider_class"]
+	if !ok {
+		return "", false
+	}
+	var cls string
+	if json.Unmarshal(value, &cls) != nil {
+		return "", false
+	}
+	if _, ok := diagnosticProviderClasses[cls]; !ok {
+		return "", false
+	}
+	return cls, true
 }
 
 // credentialSwitchMessageLine renders the two in-place credential-switch feed messages (issue #4201).

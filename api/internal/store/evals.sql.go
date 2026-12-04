@@ -120,7 +120,7 @@ func (q *Queries) AdmitEvalTrial(ctx context.Context, arg AdmitEvalTrialParams) 
 const confirmEval = `-- name: ConfirmEval :one
 UPDATE evals SET status = 'running', confirmed_at = now()
 WHERE id = $1 AND owner_user_id = $2 AND revision = $3 AND status = 'draft'
-RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config
+RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id
 `
 
 type ConfirmEvalParams struct {
@@ -155,6 +155,8 @@ func (q *Queries) ConfirmEval(ctx context.Context, arg ConfirmEvalParams) (Eval,
 		&i.ConfirmedAt,
 		&i.FinishedAt,
 		&i.GradeConfig,
+		&i.HoldoutVersion,
+		&i.HoldoutVerificationAttemptID,
 	)
 	return i, err
 }
@@ -183,7 +185,7 @@ SELECT $1, rp.id, $2, $3, $4, $5,
 FROM repos rp JOIN forge_connections fc ON fc.id = rp.connection_id
 WHERE rp.id = $13 AND fc.user_id = $1
 ON CONFLICT (owner_user_id, idempotency_key) DO NOTHING
-RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config
+RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id
 `
 
 type CreateEvalParams struct {
@@ -242,6 +244,8 @@ func (q *Queries) CreateEval(ctx context.Context, arg CreateEvalParams) (Eval, e
 		&i.ConfirmedAt,
 		&i.FinishedAt,
 		&i.GradeConfig,
+		&i.HoldoutVersion,
+		&i.HoldoutVerificationAttemptID,
 	)
 	return i, err
 }
@@ -439,7 +443,7 @@ func (q *Queries) EvalSpendThresholdReached(ctx context.Context, id uuid.UUID) (
 }
 
 const getEvalByIdempotencyKey = `-- name: GetEvalByIdempotencyKey :one
-SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config FROM evals WHERE owner_user_id = $1 AND idempotency_key = $2
+SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id FROM evals WHERE owner_user_id = $1 AND idempotency_key = $2
 `
 
 type GetEvalByIdempotencyKeyParams struct {
@@ -473,6 +477,8 @@ func (q *Queries) GetEvalByIdempotencyKey(ctx context.Context, arg GetEvalByIdem
 		&i.ConfirmedAt,
 		&i.FinishedAt,
 		&i.GradeConfig,
+		&i.HoldoutVersion,
+		&i.HoldoutVerificationAttemptID,
 	)
 	return i, err
 }
@@ -513,7 +519,7 @@ func (q *Queries) GetEvalCandidateByRunForOwner(ctx context.Context, arg GetEval
 }
 
 const getEvalForOwner = `-- name: GetEvalForOwner :one
-SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config FROM evals WHERE id = $1 AND owner_user_id = $2
+SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id FROM evals WHERE id = $1 AND owner_user_id = $2
 `
 
 type GetEvalForOwnerParams struct {
@@ -547,6 +553,8 @@ func (q *Queries) GetEvalForOwner(ctx context.Context, arg GetEvalForOwnerParams
 		&i.ConfirmedAt,
 		&i.FinishedAt,
 		&i.GradeConfig,
+		&i.HoldoutVersion,
+		&i.HoldoutVerificationAttemptID,
 	)
 	return i, err
 }
@@ -988,7 +996,7 @@ func (q *Queries) ListEvalSkillAllocations(ctx context.Context, userID pgtype.UU
 }
 
 const lockEvalForOwner = `-- name: LockEvalForOwner :one
-SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config FROM evals WHERE id = $1 AND owner_user_id = $2 FOR UPDATE
+SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id FROM evals WHERE id = $1 AND owner_user_id = $2 FOR UPDATE
 `
 
 type LockEvalForOwnerParams struct {
@@ -1022,6 +1030,8 @@ func (q *Queries) LockEvalForOwner(ctx context.Context, arg LockEvalForOwnerPara
 		&i.ConfirmedAt,
 		&i.FinishedAt,
 		&i.GradeConfig,
+		&i.HoldoutVersion,
+		&i.HoldoutVerificationAttemptID,
 	)
 	return i, err
 }
@@ -1156,7 +1166,25 @@ const stopEvalAdmission = `-- name: StopEvalAdmission :exec
 WITH stopped AS (
     UPDATE evals SET status = $2, failure_reason = $3, finished_at = clock_timestamp()
     WHERE evals.id = $4 AND evals.status = 'running'
-    RETURNING id
+    RETURNING id, holdout_version
+), revoked_holdouts AS (
+    UPDATE eval_holdout_attempts a SET state = 'revoked'
+    FROM stopped s
+    WHERE a.eval_id = s.id AND s.holdout_version IS NOT NULL AND $2 = 'failed'
+      AND a.state IN ('pending', 'active')
+), stopped_holdouts AS (
+    INSERT INTO eval_trial_holdout_outcomes (eval_id, trial_id, attempt_id, verdict, reason, elapsed_ms)
+    SELECT t.eval_id, t.id, a.id, 'ungradable', 'setup_failed', 0
+    FROM eval_trials t JOIN stopped s ON s.id = t.eval_id
+    LEFT JOIN LATERAL (
+        SELECT id FROM eval_holdout_attempts
+        WHERE eval_id = t.eval_id AND trial_id = t.id
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+    ) a ON true
+    WHERE s.holdout_version IS NOT NULL AND $2 = 'failed'
+      AND t.status = 'completed' AND t.usage_finalized_at IS NOT NULL
+    ON CONFLICT (eval_id, trial_id) DO NOTHING
 )
 UPDATE eval_trials SET failure_reason = $1
 WHERE eval_id IN (SELECT id FROM stopped) AND status = 'not_started' AND failure_reason IS NULL
