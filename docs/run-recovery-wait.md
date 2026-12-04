@@ -367,7 +367,14 @@ roll until you cancel or discard it. See
 2. Choose `uzi run resume <id>` to request another bounded attempt, or
    `uzi run cancel <id>` to end the run. Resume does not guarantee success. On
    `secret_remediation_active` Resume is refused (409): export an available
-   archive or have an operator recover from worker storage, then Cancel.
+   archive or have an operator recover from worker storage. Before Cancel, check
+   that the exported archive or the operator recovery contains the work you need.
+   Cancel ends the run. After Cancel, remove the flagged value from the recovered
+   work locally, including from every unpublished commit that would be pushed (not
+   just the working tree), and verify the resulting history no longer contains it
+   before publishing. Then continue from the clean result: push the cleaned branch,
+   or start a new run. A new run for the same issue is refused while the held run
+   is open.
 3. If adoption fails again, the run holds again. Without a fresh owner Resume,
    redispatch reholds without another capture or model turn.
 
@@ -388,15 +395,31 @@ generation, no audit row and no custody released. The message is "The retained
 source is held under an active secret-scan remediation; Resume cannot succeed
 unchanged. An available recovery archive (`uzi run export <id>`) may omit later
 work kept on the worker; an operator can recover the retained work from worker
-storage. Cancel ends the run." The resume SQL is fenced on the same predicate.
+storage. Before Cancel, check that the exported archive or the operator recovery
+contains the work you need. Cancel ends the run. After Cancel, remove the flagged
+value from the recovered work locally, including from every unpublished commit that
+would be pushed (not just the working tree), and verify the resulting history no
+longer contains it before publishing. Then continue from the clean result: push the
+cleaned branch, or start a new run. A new run for the same issue is refused while
+the held run is open." The resume SQL is fenced on the same predicate.
 The two routes are an available archive (`uzi run export <id> --output <path>`,
 which may omit later work; an archive is not proven to hold the latest work) or
 operator recovery from retained worker storage (see
 [Run recovery](run-recovery.md#retained-source-failure-and-local-proof), the
-failed source-only paragraph), then Cancel. `uzi run get`, `list`, `wait`, `inputs`,
-and the TUI print no Resume command in this state and the web run page shows Resume
-disabled with the reason; for
-`remediation_proof_unknown` they say a retry may help.
+failed source-only paragraph). Before Cancel, check that the exported archive or the
+operator recovery contains the work you need. Cancel ends the run. After Cancel,
+remove the flagged value from the recovered work locally, including from every
+unpublished commit that would be pushed (not just the working tree), and verify the
+resulting history no longer contains it before publishing. Then continue from the
+clean result: push the cleaned branch, or start a new run. A new run for the same
+issue is refused while the held run is open. `uzi run get`, `list`, `wait`, `inputs`
+print no Resume command in this state and show those steps in their guidance line;
+the TUI detail pane prints no Resume command and shows one pointer row above Cancel
+(`Before Cancel, see the steps: uzi run recovery`). For an owner's
+`secret_remediation_active` run, `uzi run recovery` prints a
+`run <id> guidance: ...` line with the full guidance (not in `--json`, and not for
+`remediation_proof_unknown`). The web run page shows Resume disabled with the reason
+and the same steps; for `remediation_proof_unknown` they say a retry may help.
 
 The worker reports the detail as optional `recovery_detail` on the park, only
 after the API advertises the register feature

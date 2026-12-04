@@ -125,7 +125,9 @@ func TestResumeRecoveryWaitDetailFenceLiveDB(t *testing.T) {
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("Resume status = %d, want 409; body=%s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "uzi run export "+e.run.String()) || !strings.Contains(rec.Body.String(), "active secret-scan remediation") {
+	flatBody := strings.Join(strings.Fields(rec.Body.String()), " ")
+	if !strings.Contains(rec.Body.String(), "uzi run export "+e.run.String()) || !strings.Contains(rec.Body.String(), "active secret-scan remediation") ||
+		!strings.Contains(flatBody, "Before Cancel, check that the exported archive or the operator recovery contains the work you need.") || !strings.Contains(flatBody, "After Cancel, remove the flagged value from the recovered work locally, including from every unpublished commit that would be pushed (not just the working tree), and verify the resulting history no longer contains it before publishing. Then continue from the clean result: push the cleaned branch, or start a new run. A new run for the same issue is refused while the held run is open.") {
 		t.Fatalf("409 body lacks the guidance: %s", rec.Body.String())
 	}
 	if got := e.resumeSnapshot(); got != before {

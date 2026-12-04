@@ -4732,7 +4732,7 @@ hold presentation and remedies are unchanged. See
 account hold waits for its account. `anthropic_spend_limit` has no timer and needs owner Resume, Switch token or Cancel. `codex_idle_stall`, `data_volume_full` and
 `retained_recovery_exhausted` retry when their timestamp is finite (even if due);
 explicit NULL instead needs owner Resume/Cancel, and omitted timing is unknown. `retained_recovery_adoption_failed` requires
-owner Resume/Cancel regardless of retry timing, including when it holds an unsupported restore predecessor. On the `secret_remediation_active` detail Resume is refused (409); export or operator recovery, then Cancel. `pool_wait` instead clears only when a token is
+owner Resume/Cancel regardless of retry timing, including when it holds an unsupported restore predecessor. On the `secret_remediation_active` detail Resume is refused (409); export or operator recovery (an available archive may omit later work kept on the worker). Before Cancel, check that the exported archive or the operator recovery contains the work you need. Cancel ends the run. After Cancel, remove the flagged value from the recovered work locally, including from every unpublished commit that would be pushed (not just the working tree), and verify the resulting history no longer contains it before publishing. Then continue from the clean result: push the cleaned branch, or start a new run. A new run for the same issue is refused while the held run is open. `pool_wait` instead clears only when a token is
 opted into the pool (or on demand with `uzi run resume-now`), so waiting alone
 does not resume it.
 
@@ -5041,16 +5041,31 @@ The run's `recovery_wait_detail` (shown by `uzi run get --json`) can qualify the
 
 - `secret_remediation_active`: the retained source still descends from a
   secret-scan-flagged commit, so retrying unchanged cannot help. `uzi run get`, `list`,
-  `wait`, `inputs` and the TUI board and detail never offer Resume. They show both
-  routes, then Cancel: export an available archive (`uzi run export <id> --output <path>`,
+  `wait`, `inputs` and the TUI board and detail never offer Resume. The commands show both
+  routes in their guidance line, then Cancel: export an available archive (`uzi run export <id> --output <path>`,
   which may omit later work kept on the worker; an archive is not proven to hold the
   latest work), or an operator recovers the retained work from worker storage
-  ([Run recovery](run-recovery.md#retained-source-failure-and-local-proof)). `uzi run resume` and
+  ([Run recovery](run-recovery.md#retained-source-failure-and-local-proof)). Before Cancel,
+  check that the exported archive or the operator recovery contains the work you need.
+  Cancel ends the run. After Cancel, remove the flagged value from the recovered work
+  locally, including from every unpublished commit that would be pushed (not just the
+  working tree), and verify the resulting history no longer contains it before
+  publishing. Then continue from the clean result: push the cleaned branch, or start a
+  new run. A new run for the same issue is refused while the held run is open. The TUI
+  detail pane shows one pointer row above Cancel (`Before Cancel, see the steps: uzi run recovery`),
+  not the full steps. For an owner's `secret_remediation_active` run, `uzi run recovery`
+  prints a `run <id> guidance: ...` line with the full guidance (not in `--json`, and not
+  for `remediation_proof_unknown`). `uzi run resume` and
   `resume-now` return 409 before any write (no claim, generation, audit row or custody
   release): "The retained source is held under an active secret-scan remediation; Resume
   cannot succeed unchanged. An available recovery archive (`uzi run export <id>`) may
   omit later work kept on the worker; an operator can recover the retained work from
-  worker storage. Cancel ends the run."
+  worker storage. Before Cancel, check that the exported archive or the operator recovery
+  contains the work you need. Cancel ends the run. After Cancel, remove the flagged value
+  from the recovered work locally, including from every unpublished commit that would be
+  pushed (not just the working tree), and verify the resulting history no longer contains
+  it before publishing. Then continue from the clean result: push the cleaned branch, or
+  start a new run. A new run for the same issue is refused while the held run is open."
 - `remediation_proof_unknown`: the proof could not be verified, so a retry may help;
   the output says so and Resume stays available.
 - absent: unclassified; the generic guidance above applies. The #4058 and #3644 holds

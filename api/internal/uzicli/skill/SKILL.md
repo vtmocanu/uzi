@@ -1057,7 +1057,13 @@ uzi version
   `secret_remediation_active` (source descends from a secret-scan-flagged commit), Resume and
   `resume-now` return 409 and the CLI never offers them: export an available archive
   (`uzi run export <id> --output <path>`; it may omit later work) or have an operator recover
-  from worker storage, then Cancel. `remediation_proof_unknown` means a retry may help.
+  from worker storage. Before Cancel, check that the exported archive or the operator recovery
+  contains the work you need. Cancel ends the run. After Cancel, remove the flagged value from
+  the recovered work locally, including from every unpublished commit that would be pushed (not
+  just the working tree), and verify the resulting history no longer contains it before
+  publishing. Then continue from the clean result: push the cleaned branch, or start a new run.
+  A new run for the same issue is refused while the held run is open. `remediation_proof_unknown`
+  means a retry may help.
   On those two details the run owner's `uzi run get` also prints `REMEDIATION_REASON` (a
   closed reason class: `finding_on_source`, `restricted_root_reachable`,
   `restricted_root_on_related_tip` or `proof_unavailable`, with a sentence) and, for a

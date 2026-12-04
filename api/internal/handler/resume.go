@@ -453,7 +453,7 @@ func secretRemediationActive(run store.Run) bool {
 }
 
 func secretRemediationResumeRefusal(runID uuid.UUID) string {
-	return fmt.Sprintf("The retained source is held under an active secret-scan remediation; Resume cannot succeed unchanged. An available recovery archive (uzi run export %s) may omit later work kept on the worker; an operator can recover the retained work from worker storage. Cancel ends the run.", runID)
+	return fmt.Sprintf("The retained source is held under an active secret-scan remediation; Resume cannot succeed unchanged. An available recovery archive (uzi run export %s) may omit later work kept on the worker; an operator can recover the retained work from worker storage. Before Cancel, check that the exported archive or the operator recovery contains the work you need. Cancel ends the run. After Cancel, remove the flagged value from the recovered work locally, including from every unpublished commit that would be pushed (not just the working tree), and verify the resulting history no longer contains it before publishing. Then continue from the clean result: push the cleaned branch, or start a new run. A new run for the same issue is refused while the held run is open.", runID)
 }
 
 func sourceEndDeclined(run store.Run) bool {

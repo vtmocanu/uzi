@@ -493,13 +493,13 @@ func TestRemediationEvidenceFollowNotice(t *testing.T) {
 	}
 }
 
-func remediationPane(t *testing.T, r apitypes.RunDTO, width int) string {
+func remediationPane(t *testing.T, r apitypes.RunDTO, width, height int) string {
 	t.Helper()
 	m := tuiTestModel(t, &uzicli.FakeClient{}, r.ID)
-	m.width, m.height = width, 40
+	m.width, m.height = width, height
 	m = step(m, tea.ColorProfileMsg{Profile: colorprofile.Ascii})
 	m = applyDetail(m, r, nil)
-	m = step(m, tea.WindowSizeMsg{Width: width, Height: 40})
+	m = step(m, tea.WindowSizeMsg{Width: width, Height: height})
 	return m.View().Content
 }
 
@@ -525,7 +525,7 @@ func TestRemediationEvidenceTUIPane(t *testing.T) {
 	} {
 		for _, width := range []int{120, 60} {
 			t.Run(tc.name+"/"+itoa(width), func(t *testing.T) {
-				out := stripANSI(remediationPane(t, tc.run, width))
+				out := stripANSI(remediationPane(t, tc.run, width, 40))
 				flat := strings.Join(strings.Fields(out), " ")
 				for _, w := range tc.want {
 					if !strings.Contains(flat, w) {
@@ -540,8 +540,46 @@ func TestRemediationEvidenceTUIPane(t *testing.T) {
 			})
 		}
 	}
+	const (
+		pane60UUID  = "0b9f6c2e-3d4a-4f6b-9c1d-2e3f4a5b6c7d"
+		pointer     = "Before Cancel, see the steps: uzi run recovery"
+		cancelFirst = "Cancel: uzi run cancel"
+	)
+	withUUID := func(r apitypes.RunDTO) apitypes.RunDTO {
+		r.ID = pane60UUID
+		return r
+	}
+	t.Run("pointer survives a 60x30 pane", func(t *testing.T) {
+		r := withUUID(activeRemediationRun("restricted_root_on_related_tip", long))
+		lines := strings.Split(stripANSI(remediationPane(t, r, 60, 30)), "\n")
+		if len(lines) > 30 {
+			lines = lines[:30]
+		}
+		out := strings.Join(lines, "\n")
+		for _, w := range []string{cancelFirst, "esc back", pointer} {
+			if !strings.Contains(out, w) {
+				t.Errorf("60x30 pane missing %q:\n%s", w, out)
+			}
+		}
+		if strings.Index(out, pointer) > strings.Index(out, cancelFirst) {
+			t.Errorf("pointer is not above the Cancel row:\n%s", out)
+		}
+	})
+	t.Run("pointer in a 60x40 pane", func(t *testing.T) {
+		for name, r := range map[string]apitypes.RunDTO{
+			"finding_on_source":              withUUID(activeRemediationRun("finding_on_source", long)),
+			"restricted_root_on_related_tip": withUUID(activeRemediationRun("restricted_root_on_related_tip", long)),
+		} {
+			out := stripANSI(remediationPane(t, r, 60, 40))
+			for _, w := range []string{pointer, cancelFirst, "esc back"} {
+				if !strings.Contains(out, w) {
+					t.Errorf("%s: 60x40 pane missing %q:\n%s", name, w, out)
+				}
+			}
+		}
+	})
 	t.Run("null detail draws no evidence", func(t *testing.T) {
-		out := stripANSI(remediationPane(t, remediationRun("", "finding_on_source", long), 120))
+		out := stripANSI(remediationPane(t, remediationRun("", "finding_on_source", long), 120, 40))
 		requireWorkerCopy(t, out, "Integrity hold", "another recovery episode")
 		if strings.Contains(out, "path withheld") || strings.Contains(out, remSentenceFinding) {
 			t.Errorf("evidence drawn for a NULL detail:\n%s", out)
@@ -627,6 +665,44 @@ func TestRemediationEvidenceRunRecovery(t *testing.T) {
 				"run "+recoveryHeldRunID+" remediation finding: restricted commit 0123456789ab · earlier finding: Gitleaks rule generic-api-key · commit returned by object-history lookup · path withheld\n")
 			if n := strings.Count(out, "remediation reason:"); n != 1 {
 				t.Errorf("two holds of one run printed the reason %d times: %s", n, out)
+			}
+		})
+		t.Run(view+"/guidance line", func(t *testing.T) {
+			const (
+				s1 = "Before Cancel, check that the exported archive or the operator recovery contains the work you need."
+				s2 = "After Cancel, remove the flagged value from the recovered work locally, including from every unpublished commit that would be pushed (not just the working tree), and verify the resulting history no longer contains it before publishing. Then continue from the clean result: push the cleaned branch, or start a new run. A new run for the same issue is refused while the held run is open."
+			)
+			out, _ := run(t, activeRemediationRun("finding_on_source", gitleaksFinding("commit_hit")))
+			var line string
+			for _, l := range strings.Split(out, "\n") {
+				if strings.Contains(l, "guidance:") {
+					line = strings.Join(strings.Fields(l), " ")
+				}
+			}
+			if line == "" {
+				t.Fatalf("no guidance line: %s", out)
+			}
+			if !strings.Contains(line, "may omit later work kept on the worker") {
+				t.Errorf("guidance lacks the archive caveat: %s", line)
+			}
+			i1 := strings.Index(line, s1)
+			if i1 < 0 {
+				t.Fatalf("guidance lacks S1: %s", line)
+			}
+			ic := strings.Index(line[i1+len(s1):], "Cancel ends the run.")
+			if ic < 0 {
+				t.Fatalf("no Cancel ends the run. after S1: %s", line)
+			}
+			if i2 := strings.Index(line, s2); i2 <= i1+len(s1)+ic {
+				t.Errorf("S2 missing or out of order: %s", line)
+			}
+			out, _ = run(t, remediationRun(recoveryDetailRemediationProofUnknown, "proof_unavailable", nil))
+			if strings.Contains(out, "guidance:") {
+				t.Errorf("guidance line for an unknown proof: %s", out)
+			}
+			js, _ := run(t, activeRemediationRun("finding_on_source", gitleaksFinding("commit_hit")), "--json")
+			if strings.Contains(js, "guidance") {
+				t.Errorf("JSON carries guidance: %s", js)
 			}
 		})
 		t.Run(view+"/human fallbacks", func(t *testing.T) {
@@ -805,7 +881,7 @@ func TestRemediationEvidenceHostileValuesNeutralised(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("run recovery exit %d: %s", code, recErr)
 		}
-		view := remediationPane(t, r, 120)
+		view := remediationPane(t, r, 120, 40)
 		assertNoRawControls(t, "detail pane", view)
 		return map[string]string{
 			"run get":       get,
