@@ -449,6 +449,13 @@ function elapsedMs(startIso: string, now: number): number {
 
 const ACTIVITY_EVENTS: ReadonlySet<string> = new Set(["check_activity_start", "check_activity", "check_activity_summary"]);
 
+// The pinned provider classes a cross_check_diagnostic payload may carry.
+const CROSS_CHECK_PROVIDER_CLASSES: ReadonlySet<string> = new Set([
+  "authentication_failed", "oauth_org_not_allowed", "account_on_hold", "verification_required",
+  "billing_error", "rate_limit", "overloaded", "invalid_request", "model_not_found",
+  "server_error", "unknown", "max_output_tokens", "cloud_credential_error",
+]);
+
 // describeStatus maps a `status` payload to a human line. Two shapes reach here:
 // worker progress `{text}` (already human-readable) and SDK frames `{event}`
 // (init heartbeat, or the terminal result discriminated by `subtype`).
@@ -464,6 +471,14 @@ export function describeStatus(payload: unknown): string {
   if (activity !== undefined) return activity;
   if (event !== undefined && ACTIVITY_EVENTS.has(event)) return `status: ${event}`;
   const text = asString(rec["text"]);
+  if (event === "cross_check_diagnostic" && text !== undefined) {
+    // Only a pinned provider class is ever appended; any other value is dropped.
+    const providerClass = asString(rec["provider_class"]);
+    if (providerClass !== undefined && CROSS_CHECK_PROVIDER_CLASSES.has(providerClass)) {
+      return `${text} (provider class: ${providerClass})`;
+    }
+    return text;
+  }
   if (text !== undefined) return text;
   if (event === "init") {
     const model = asString(rec["model"]);
