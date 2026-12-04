@@ -2572,6 +2572,7 @@ type SlackNotifyPref struct {
 	QuietStart            pgtype.Time        `json:"quiet_start"`
 	QuietEnd              pgtype.Time        `json:"quiet_end"`
 	DecisionsRespectQuiet bool               `json:"decisions_respect_quiet"`
+	ShowRunDetails        bool               `json:"show_run_details"`
 }
 
 type SlackRunMessage struct {

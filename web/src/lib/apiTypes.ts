@@ -900,7 +900,9 @@ export interface SlackLink {
 // Quiet hours (PRD #4850): quiet_start and quiet_end are "HH:MM" wall-clock times (00:00
 // to 23:59) read in the member's zone, both set or both "" (off); the window may cross
 // midnight. decisions_respect_quiet lets plan and question cards wait for the window to
-// end too. tz and tz_source are read-only: the IANA zone the times are read in ("UTC"
+// end too. show_run_details (issue #4952, default false) makes active live run cards show
+// the detailed view; unless it is true they stay compact, and terminal cards are unchanged.
+// tz and tz_source are read-only: the IANA zone the times are read in ("UTC"
 // when tz_source is "utc_fallback", meaning Slack reported none) and where it came from.
 // "utc_fallback" is also what a PUT answers when its save committed but the follow-up read
 // of the zone failed (the server still answers 200), so the zone line in Settings is a
@@ -913,6 +915,7 @@ export interface SlackNotifyPrefs {
   quiet_start: string;
   quiet_end: string;
   decisions_respect_quiet: boolean;
+  show_run_details: boolean;
   tz: string;
   tz_source: "slack" | "utc_fallback";
 }

@@ -201,6 +201,44 @@ func TestSlackNotifyPrefsLiveDB(t *testing.T) {
 		}
 	})
 
+	t.Run("show_run_details", func(t *testing.T) {
+		u := newUser()
+		if _, err := q.GetSlackShowRunDetails(ctx, u); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("GetSlackShowRunDetails with no row: want pgx.ErrNoRows, got %v", err)
+		}
+		ctxRow, err := q.GetSlackNotifyContext(ctx, u)
+		if err != nil || ctxRow.ShowRunDetails {
+			t.Fatalf("context with no prefs row = %+v, %v; want show_run_details false", ctxRow, err)
+		}
+		on := pgtype.Bool{Bool: true, Valid: true}
+		row, err := q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, ShowRunDetails: on})
+		if err != nil || !row.ShowRunDetails {
+			t.Fatalf("upsert true = %+v, %v; want persisted true", row, err)
+		}
+		row, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Progress: txt(apitypes.SlackNotifyCardOnly)})
+		if err != nil || !row.ShowRunDetails {
+			t.Fatalf("upsert of another field = %+v, %v; want show_run_details kept true", row, err)
+		}
+		if got, err := q.GetSlackShowRunDetails(ctx, u); err != nil || !got {
+			t.Fatalf("GetSlackShowRunDetails = %v, %v; want true", got, err)
+		}
+		if ctxRow, err = q.GetSlackNotifyContext(ctx, u); err != nil || !ctxRow.ShowRunDetails {
+			t.Fatalf("context = %+v, %v; want show_run_details true", ctxRow, err)
+		}
+		row, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, ShowRunDetails: pgtype.Bool{Bool: false, Valid: true}})
+		if err != nil || row.ShowRunDetails {
+			t.Fatalf("upsert false = %+v, %v; want persisted false", row, err)
+		}
+		if got, err := q.GetSlackShowRunDetails(ctx, u); err != nil || got {
+			t.Fatalf("GetSlackShowRunDetails after false = %v, %v; want false", got, err)
+		}
+		// A first save that names only another field leaves the default.
+		u2 := newUser()
+		if row, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u2, Health: txt(apitypes.SlackNotifyCardOnly)}); err != nil || row.ShowRunDetails {
+			t.Fatalf("first upsert without the field = %+v, %v; want false", row, err)
+		}
+	})
+
 	t.Run("deleting the user cascades the row", func(t *testing.T) {
 		u := newUser()
 		if _, err := q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Health: txt(apitypes.SlackNotifyCardOnly)}); err != nil {
