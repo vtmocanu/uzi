@@ -4,7 +4,8 @@
 // auto-match misses, and a self-test DM. All writes are self-scoped — a user can
 // only ever touch their own mapping. Below the toggle, a per-event-class choice
 // (PRD #4849) of whether uzi pings you or only updates the live run card, then
-// quiet hours (PRD #4850): a daily window during which pings wait for one summary.
+// quiet hours (PRD #4850): a daily window during which pings wait for one summary, and the
+// daily digest (#4850 M2): one DM a day at a chosen time, which Automation can wait for.
 
 import { useRef, useState } from "react";
 import { api, type SlackLink, type SlackNotifyPrefs, type SlackNotifyPrefsPatch } from "../lib/api";
@@ -40,20 +41,25 @@ const PING_OR_CARD: PrefOption[] = [
 
 // One row per configurable event class. Decisions, owner-action holds and account notices
 // have no row: the class choices never affect them (the paragraph under the rows says so,
-// and what quiet hours do to them). Automation offers Off rather than Card only, and no
-// digest option until the daily digest (#4850 M2) ships.
-// The class choices a row edits; the quiet-hours fields and the read-only zone have their own controls.
+// and what quiet hours do to them). Automation offers Off rather than Card only, plus Digest
+// only when the server knows the daily digest (#4850 M2); that option needs a saved digest time.
+// The class choices a row edits; the quiet-hours fields, the digest time and the read-only zone
+// have their own controls.
 type ClassPrefKey = "outcome" | "progress" | "health" | "automation";
 // What an in-flight save is writing: one class, the quiet window (Save), clearing it (the
-// switch turned off), or the decision opt-in. One save at a time: every preference control
-// is disabled while any of them is pending.
-type SavingKey = ClassPrefKey | "quiet" | "quietOff" | "decisions";
+// switch turned off), the decision opt-in, the digest time (Save), or clearing it (its switch
+// turned off). One save at a time: every preference control is disabled while any of them is
+// pending.
+type SavingKey = ClassPrefKey | "quiet" | "quietOff" | "decisions" | "digest" | "digestOff";
 
 // readPrefs adapts a preferences response. A server from before quiet hours (PRD #4850)
 // sends neither the quiet fields nor the zone: the quiet fields read as off, so a missing
 // time is never taken for a set one, and `quietSupported` is false (a server that knows
-// quiet hours always sends tz_source), which hides the quiet-hours controls.
-function readPrefs(raw: SlackNotifyPrefs): { prefs: SlackNotifyPrefs; quietSupported: boolean } {
+// quiet hours always sends tz_source), which hides the quiet-hours controls. A server from
+// before the daily digest (#4850 M2) omits digest_at: it reads as off and `digestSupported`
+// is false, which hides the digest row and the Digest only option. A server that knows the
+// digest always sends the key, null when the digest is off.
+function readPrefs(raw: SlackNotifyPrefs): { prefs: SlackNotifyPrefs; quietSupported: boolean; digestSupported: boolean } {
   const wire: Partial<SlackNotifyPrefs> = raw;
   return {
     prefs: {
@@ -61,8 +67,10 @@ function readPrefs(raw: SlackNotifyPrefs): { prefs: SlackNotifyPrefs; quietSuppo
       quiet_start: wire.quiet_start ?? "",
       quiet_end: wire.quiet_end ?? "",
       decisions_respect_quiet: wire.decisions_respect_quiet ?? false,
+      digest_at: wire.digest_at || null,
     },
     quietSupported: wire.tz_source !== undefined,
+    digestSupported: wire.digest_at !== undefined,
   };
 }
 
@@ -77,6 +85,12 @@ const DEFAULT_QUIET_START = "22:00";
 const DEFAULT_QUIET_END = "08:00";
 const DAY_MINUTES = 24 * 60;
 
+// The time the digest switch offers when none was saved before: the PRD's example morning.
+const DEFAULT_DIGEST_AT = "08:30";
+// The server's refusal when the digest is turned off while Automation waits for it. The client
+// checks the same pairing first and words it the same way, so no doomed request is sent.
+const DIGEST_ONLY_NEEDS_DIGEST = "Choose Ping me or Off for automation first";
+
 const clockMinutes = (hhmm: string) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
 
 // quietWindowError mirrors the server's check on a window being saved (both times set, and
@@ -84,6 +98,14 @@ const clockMinutes = (hhmm: string) => Number(hhmm.slice(0, 2)) * 60 + Number(hh
 function quietWindowError(start: string, end: string): string {
   if (start === "" || end === "") return "Set both a start and an end time.";
   if (start === end) return "Start and end must be different times.";
+  return "";
+}
+
+// digestTimeError mirrors the server's "HH:MM" rule for the digest time. "" = savable. A time
+// input reports "" for an empty or unfinished entry, so that is the case a member meets.
+function digestTimeError(at: string): string {
+  if (at === "") return "Set a time for the digest.";
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(at)) return "Enter the time as HH:MM, from 00:00 to 23:59.";
   return "";
 }
 
@@ -155,6 +177,13 @@ const PREF_ROWS: { key: ClassPrefKey; label: string; hint: string; options: Pref
   },
 ];
 
+// Automation's options on a server that knows the daily digest, in the mock's order.
+const AUTOMATION_WITH_DIGEST: PrefOption[] = [
+  { value: "ping", label: "Ping me" },
+  { value: "digest_only", label: "Digest only" },
+  { value: "off", label: "Off" },
+];
+
 export function SlackNotifications() {
   const [link, setLink] = useState<SlackLink | null>(null);
   const [busy, setBusy] = useState(false);
@@ -178,6 +207,7 @@ export function SlackNotifications() {
 
   const [prefs, setPrefs] = useState<SlackNotifyPrefs | null>(null);
   const [quietSupported, setQuietSupported] = useState(false);
+  const [digestSupported, setDigestSupported] = useState(false);
   const [saving, setSaving] = useState<SavingKey | null>(null);
 
   // Quiet hours are edited as a draft: the switch and the two times change locally, and only
@@ -202,13 +232,34 @@ export function SlackNotifications() {
     }
   };
 
+  // The daily digest follows the same draft rules as quiet hours: the switch and the time
+  // change locally, Save (or turning the switch off) writes, a failed save keeps the draft,
+  // and turning the switch on again offers the last saved time.
+  const [digestOn, setDigestOn] = useState(false);
+  const [draftDigest, setDraftDigest] = useState("");
+  const [digestError, setDigestError] = useState("");
+  const [digestJustSaved, setDigestJustSaved] = useState(false);
+  const lastSavedDigest = useRef<string | null>(null);
+
+  // adoptDigest makes the digest draft follow a saved time, and remembers it.
+  const adoptDigest = (p: SlackNotifyPrefs) => {
+    const at = p.digest_at ?? null;
+    setDigestOn(at !== null);
+    if (at !== null) {
+      setDraftDigest(at);
+      lastSavedDigest.current = at;
+    }
+  };
+
   const { loading: prefsLoading, error: prefsLoadError } = useAsyncData(
     async ({ isCurrent }) => {
       const loaded = readPrefs(await api.getMySlackPrefs());
       if (!isCurrent()) return;
       setPrefs(loaded.prefs);
       setQuietSupported(loaded.quietSupported);
+      setDigestSupported(loaded.digestSupported);
       adoptQuiet(loaded.prefs);
+      adoptDigest(loaded.prefs);
     },
     [],
     { fallback: "Failed to load Slack ping preferences" },
@@ -228,6 +279,7 @@ export function SlackNotifications() {
     setError("");
     setNotice("");
     setQuietError("");
+    setDigestError("");
     setSaving(key);
     setPrefs(shown);
     try {
@@ -308,6 +360,59 @@ export function SlackNotifications() {
     );
   };
 
+  // Saves the drafted digest time. A refusal says what failed and why and keeps the draft.
+  const saveDigest = async () => {
+    if (prefs === null || digestTimeError(draftDigest) !== "") return;
+    const saved = await putPrefs(
+      "digest",
+      { digest_at: draftDigest },
+      { ...prefs, digest_at: draftDigest },
+      (err) => setDigestError(saveFailure("Couldn't save the daily digest", err)),
+    );
+    if (saved !== null) {
+      adoptDigest(saved);
+      setDigestJustSaved(true);
+    }
+  };
+
+  // The digest switch: on opens a draft of the last saved time (or the example morning); off
+  // clears a saved time at once with digest_at null, and just closes a never-saved draft.
+  // Automation set to Digest only needs the digest, so turning it off then is refused here
+  // with the server's own wording, and the switch stays on.
+  const toggleDigest = async (on: boolean) => {
+    if (prefs === null) return;
+    setDigestError("");
+    setDigestJustSaved(false);
+    if (on) {
+      setDigestOn(true);
+      setDraftDigest(lastSavedDigest.current ?? DEFAULT_DIGEST_AT);
+      return;
+    }
+    if (prefs.digest_at === null) {
+      setDigestOn(false);
+      return;
+    }
+    if (prefs.automation === "digest_only") {
+      setDigestError(`Couldn't turn the daily digest off: ${DIGEST_ONLY_NEEDS_DIGEST}`);
+      return;
+    }
+    setDigestOn(false);
+    const previous = prefs;
+    const saved = await putPrefs(
+      "digestOff",
+      { digest_at: null },
+      { ...prefs, digest_at: null },
+      (err) => setDigestError(saveFailure("Couldn't turn the daily digest off", err)),
+    );
+    adoptDigest(saved ?? previous);
+  };
+
+  const editDigest = (value: string) => {
+    setDraftDigest(value.slice(0, 5));
+    setDigestError("");
+    setDigestJustSaved(false);
+  };
+
   const editDraft = (which: "start" | "end", value: string) => {
     // A time input reports "HH:MM" at minute steps; a browser that adds seconds is cut back.
     const hhmm = value.slice(0, 5);
@@ -383,6 +488,14 @@ export function SlackNotifications() {
   // The decision opt-in follows the SAVED window, not the switch: a drafted window that was
   // never saved holds nothing back yet.
   const hasSavedWindow = prefs !== null && prefs.quiet_start !== "";
+  // The digest Save follows the quiet-hours Save rules above.
+  const savedDigest = prefs?.digest_at ?? null;
+  const digestDirty = digestOn && draftDigest !== (savedDigest ?? "");
+  const digestInvalid = digestOn ? digestTimeError(draftDigest) : "";
+  const digestSaveBlocked = prefsDisabled || !digestDirty || digestInvalid !== "";
+  // Digest only follows the SAVED digest time, like the decision opt-in follows the saved window.
+  const hasSavedDigest = savedDigest !== null;
+  const zoneIsSlack = prefs?.tz_source === "slack";
 
   return (
     <Card className="space-y-5">
@@ -450,7 +563,10 @@ export function SlackNotifications() {
               prefs !== null && (
                 <>
                   <div className="divide-y divide-edge">
-                    {PREF_ROWS.map((row) => (
+                    {PREF_ROWS.map((row) => {
+                      const withDigest = row.key === "automation" && digestSupported;
+                      const options = withDigest ? AUTOMATION_WITH_DIGEST : row.options;
+                      return (
                       <div key={row.key} className="flex flex-wrap items-center justify-between gap-3 py-2">
                         <div className="min-w-0 flex-1">
                           <label htmlFor={`slack-pref-${row.key}`} className="block text-sm font-medium text-fg">
@@ -458,6 +574,9 @@ export function SlackNotifications() {
                           </label>
                           <p id={`slack-pref-${row.key}-hint`} className="text-xs text-muted">
                             {row.hint}
+                            {withDigest && !hasSavedDigest && (
+                              <span className="block">Save a daily digest time below to choose Digest only.</span>
+                            )}
                           </p>
                         </div>
                         <div className="flex items-center gap-2">
@@ -470,8 +589,12 @@ export function SlackNotifications() {
                               disabled={prefsDisabled}
                               onChange={(e) => savePref(row.key, e.target.value)}
                             >
-                              {row.options.map((o) => (
-                                <option key={o.value} value={o.value}>
+                              {options.map((o) => (
+                                <option
+                                  key={o.value}
+                                  value={o.value}
+                                  disabled={o.value === "digest_only" && !hasSavedDigest}
+                                >
                                   {o.label}
                                 </option>
                               ))}
@@ -479,10 +602,13 @@ export function SlackNotifications() {
                           </div>
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                   <p className="text-sm text-muted">
                     Card only means the live run card keeps updating silently, with no thread reply.
+                    {digestSupported &&
+                      " Digest only means automation notices post no DM and appear in your next daily digest."}
                   </p>
                   <p className="text-sm text-muted">
                     Not affected by the choices above: decisions (plan approval, questions), holds that
@@ -629,6 +755,89 @@ export function SlackNotifications() {
                 </div>
                 {saving === "decisions" && <span className="text-xs text-muted">Saving…</span>}
               </div>
+            </div>
+          )}
+
+          {!prefsLoading && prefs !== null && digestSupported && (
+            <div className="space-y-3 border-t border-edge pt-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <h3 className="text-sm font-medium text-fg">Daily digest</h3>
+                  <p id="slack-digest-hint" className="mt-1 max-w-prose text-xs text-muted">
+                    One DM a day: what waits on you, what finished, the latest schedule fires and
+                    your usage over the last 7 days. A day with nothing to report sends none.
+                    Automation set to Digest only waits for it instead of pinging.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 pt-0.5">
+                  {saving === "digestOff" && <span className="text-xs text-muted">Saving…</span>}
+                  <Toggle
+                    label="Daily digest"
+                    aria-describedby="slack-digest-hint"
+                    checked={digestOn}
+                    disabled={prefsDisabled}
+                    focusableWhenDisabled={!prefsLocked}
+                    onChange={(on) => void toggleDigest(on)}
+                  />
+                </div>
+              </div>
+
+              {digestOn && (
+                <fieldset className="space-y-1">
+                  <legend className="sr-only">Daily digest time</legend>
+                  <div className="flex flex-wrap items-end gap-3">
+                    <div className="space-y-1">
+                      <label htmlFor="slack-digest-at" className="block text-xs font-medium text-muted">
+                        Send at
+                      </label>
+                      <Input
+                        id="slack-digest-at"
+                        type="time"
+                        step={60}
+                        className="w-32 tabular-nums aria-invalid:border-danger/70 disabled:cursor-not-allowed disabled:opacity-50"
+                        value={draftDigest}
+                        disabled={prefsDisabled}
+                        aria-invalid={digestInvalid !== "" || undefined}
+                        aria-describedby={digestInvalid ? "slack-digest-invalid slack-digest-zone" : "slack-digest-zone"}
+                        onChange={(e) => editDigest(e.target.value)}
+                      />
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <Button
+                        type="button"
+                        className="aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:hover:bg-brand"
+                        disabled={prefsLocked}
+                        aria-disabled={(!prefsLocked && digestSaveBlocked) || undefined}
+                        onClick={() => {
+                          if (!digestSaveBlocked) void saveDigest();
+                        }}
+                      >
+                        Save digest time
+                      </Button>
+                      <span aria-live="polite" className="text-xs text-muted">
+                        {saving === "digest"
+                          ? "Saving…"
+                          : saving === null &&
+                            digestInvalid === "" &&
+                            (digestDirty ? "Not saved yet" : digestJustSaved ? "Saved" : "")}
+                      </span>
+                    </div>
+                  </div>
+                  {/* Always rendered (empty while the draft is valid), so a screen reader
+                      announces the message when it appears. */}
+                  <p id="slack-digest-invalid" aria-live="polite" className="text-xs text-danger">
+                    {digestInvalid}
+                  </p>
+                </fieldset>
+              )}
+
+              <p id="slack-digest-zone" className="text-xs text-muted">
+                {zoneIsSlack
+                  ? `The digest time uses your Slack time zone: ${prefs.tz}.`
+                  : "The digest time is using UTC: Slack did not report a time zone."}
+              </p>
+
+              {digestError && <Alert message={digestError} />}
             </div>
           )}
 

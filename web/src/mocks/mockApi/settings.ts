@@ -818,11 +818,12 @@ function slackPrefsZone(): Pick<SlackNotifyPrefs, "tz" | "tz_source"> {
     : { tz: "UTC", tz_source: "utc_fallback" };
 }
 
-// The current user's Slack ping preferences (PRD #4849): every class pings and no quiet
-// hours until changed. The slack-linked scenario starts with the PRD's example window.
-// slackPrefsAllowed mirrors the server's validation per class; "digest_only" is refused
-// for every class until the daily digest (#4850 M2) lands, like the real PUT. The zone is
-// not stored here: every response derives it from the link (slackPrefsZone).
+// The current user's Slack ping preferences (PRD #4849): every class pings, no quiet hours
+// and no daily digest (digest_at null, #4850 M2) until changed. The slack-linked scenario
+// starts with the PRD's example window. slackPrefsAllowed mirrors the server's validation per
+// class: only Automation accepts "digest_only", and only while a digest time is set (the
+// pairing check in setMySlackPrefs). The zone is not stored here: every response derives it
+// from the link (slackPrefsZone).
 let slackPrefs: Omit<SlackNotifyPrefs, "tz" | "tz_source"> = {
   outcome: "ping",
   progress: "ping",
@@ -831,18 +832,22 @@ let slackPrefs: Omit<SlackNotifyPrefs, "tz" | "tz_source"> = {
   quiet_start: slackLinkedDemo ? "22:00" : "",
   quiet_end: slackLinkedDemo ? "08:00" : "",
   decisions_respect_quiet: false,
+  digest_at: null,
 };
 const slackPrefsResponse = (): SlackNotifyPrefs => ({ ...slackPrefs, ...slackPrefsZone() });
 const slackPrefsAllowed: Record<"outcome" | "progress" | "health" | "automation", readonly string[]> = {
   outcome: ["ping", "card_only"],
   progress: ["ping", "card_only"],
   health: ["ping", "card_only"],
-  automation: ["ping", "off"],
+  automation: ["ping", "off", "digest_only"],
 };
 
 // The server's "HH:MM" rule for a quiet time: exactly two digits, a colon, two digits,
 // 00:00 to 23:59 ("7:00", "24:00" and "22:00:00" are refused).
 const isQuietClock = (v: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+
+// The handler's slackDigestParams message for a digest_at that is neither null, "" nor a time.
+const SLACK_DIGEST_AT_BAD = "digest_at must be a time as HH:MM, from 00:00 to 23:59, or null to turn the daily digest off";
 
 // slackQuietError mirrors the handler's slackQuietParams messages, in its order, for a body
 // that names at least one of the two times. "" = valid.
@@ -2307,11 +2312,19 @@ export const settingsApi = {
   getMySlackPrefs: async () => delay(slackPrefsResponse()),
   // A partial update with the handler's rules and messages, in its order: the strict decode
   // (an unknown field, tz and tz_source included, or a wrong type refuses the whole body; a
-  // JSON null counts as omitted), then each class, then the quiet window, which is one setting.
+  // JSON null counts as omitted, except for digest_at, where null turns the digest off), then
+  // each class, then the quiet window, which is one setting, then the digest time, then the
+  // final-row pairing rule (Digest only needs a digest time) the table CHECK enforces.
   setMySlackPrefs: async (patch: SlackNotifyPrefsPatch) => {
     const body = Object.entries((patch ?? {}) as Record<string, unknown>);
     const given: Record<string, string | boolean> = {};
+    // digest_at keeps presence: undefined = absent (keep; JSON.stringify drops it), null = off.
+    let digestRaw: unknown = undefined;
     for (const [key, value] of body) {
+      if (key === "digest_at") {
+        digestRaw = value;
+        continue;
+      }
       const isClass = Object.prototype.hasOwnProperty.call(slackPrefsAllowed, key);
       const wantsString = isClass || key === "quiet_start" || key === "quiet_end";
       if (!wantsString && key !== "decisions_respect_quiet") throw new ApiError(400, "invalid request body");
@@ -2321,10 +2334,10 @@ export const settingsApi = {
       }
       given[key] = value as string | boolean;
     }
-    if (Object.keys(given).length === 0) {
+    if (Object.keys(given).length === 0 && digestRaw === undefined) {
       throw new ApiError(
         400,
-        "at least one of outcome, progress, health, automation, quiet_start with quiet_end, or decisions_respect_quiet is required",
+        "at least one of outcome, progress, health, automation, quiet_start with quiet_end, decisions_respect_quiet, or digest_at is required",
       );
     }
     const next = { ...slackPrefs };
@@ -2343,6 +2356,21 @@ export const settingsApi = {
       next.quiet_end = end ?? "";
     }
     if (typeof given.decisions_respect_quiet === "boolean") next.decisions_respect_quiet = given.decisions_respect_quiet;
+    if (digestRaw !== undefined) {
+      if (digestRaw === null || digestRaw === "") next.digest_at = null;
+      else if (typeof digestRaw === "string" && isQuietClock(digestRaw)) next.digest_at = digestRaw;
+      else throw new ApiError(400, SLACK_DIGEST_AT_BAD);
+    }
+    // The pairing rule is checked on the row the save would leave, so Digest only and a digest
+    // time can be chosen together in one PUT. Nothing is written on a refusal.
+    if (next.automation === "digest_only" && !next.digest_at) {
+      throw new ApiError(
+        400,
+        given.automation === "digest_only"
+          ? "Set a daily digest time before choosing Digest only for automation"
+          : "Choose Ping me or Off for automation first",
+      );
+    }
     slackPrefs = next;
     return delay(slackPrefsResponse());
   },
