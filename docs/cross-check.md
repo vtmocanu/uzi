@@ -505,6 +505,16 @@ Code checks and the Claude policy below are unchanged. See
 [ADR-2149's #4103 amendment](../adr/2149-cross-check.md#amendment-2026-11-09--4103-codex-plan-output-schema)
 for the evidence and pending hosted owner acceptance.
 
+**Tool budget.** The Codex Plan checker may make 200 Read and Search calls,
+and its instructions say so. With 20 calls left, the next tool result tells
+it to stop exploring and give its verdict. Its first request past the 200th
+is refused without running, and the checker then has up to five minutes to
+return its verdict from what it has already read; that verdict goes through
+the same validation as any other. Another tool request after the refusal, an
+end of the session without a verdict, or the end of those five minutes fails
+the check as `tool_budget_exceeded`. Codex Code checks keep the plain cap:
+their 201st call fails the check at once.
+
 ## Claude checker isolation
 
 The Claude checker's repository access tools are `Read`, `Grep` and `Glob`: no
