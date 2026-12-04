@@ -506,12 +506,13 @@ Code checks and the Claude policy below are unchanged. See
 for the evidence and pending hosted owner acceptance.
 
 **Tool budget.** The Codex Plan checker may make 200 Read and Search calls,
-and its instructions say so. With 20 calls left, the next tool result tells
-it to stop exploring and give its verdict. Its first request past the 200th
-is refused without running, and the checker then has up to five minutes to
-return its verdict from what it has already read; that verdict goes through
-the same validation as any other. Another tool request after the refusal, an
-end of the session without a verdict, or the end of those five minutes fails
+and its instructions say so. The result of the call that leaves 20 calls
+tells it to stop exploring and give its verdict. Its first request past the
+200th is refused without running, and the checker then has up to five
+minutes to return its verdict from what it has already read; that verdict
+goes through the same validation as any other, so an incomplete one still
+fails as `no_complete_verdict`. Another tool request after the refusal, the
+connection closing before a verdict, or the end of those five minutes fails
 the check as `tool_budget_exceeded`. Codex Code checks keep the plain cap:
 their 201st call fails the check at once.
 
