@@ -1,6 +1,6 @@
 # PRD #4812: Owner-curated eval holdouts
 
-**Status**: Active\
+**Status**: Active (M1 and M2 implemented; enablement gated on #4815)\
 **Priority**: Normal  
 **Umbrella**: #4808  
 **Prerequisites merged**: #4809, #4810
@@ -257,6 +257,29 @@ shipping changelog for those behaviors.
 Acceptance: examples 1 and 2 end to end using the fake seam. Cover every
 mapping row, atomic start racing replacement, and stale result/cancel races.
 Document the owner-held live isolation issue as the gate to enablement.
+
+#### M2 verification evidence
+
+- The mounted PostgreSQL 18.7 proof used the compiled CLI, the real one-shot
+  worker, scratch-only Git reconstruction and staging, and fake Docker. It
+  verified the offline-prerequisite refusal and CLI guidance, followed a red
+  receipt to confirmation, and uploaded and froze two nonempty candidate
+  artifacts through authenticated worker routes.
+- The owner API and both CLI report formats showed one pass and one ungraded
+  overlay conflict. The conflict never reached container creation. Owner
+  isolation and synthetic disclosure checks covered the report, stored
+  notifications, and run traces.
+- The result matrix persisted every supported trial verdict and verified
+  completion, including an expired committed launch reservation without a
+  worker reply. PostgreSQL lock observations proved both confirmation and
+  replacement orders and both result and cancellation orders. The ordinal test
+  inverted transaction starts and insertion order.
+- Focused worker and launcher cases used real staged files and the pinned
+  adapter contract, including CPython compilation and dependency diagnostics,
+  exact-container OOM evidence, malformed reports, and launch-time timeout.
+- #4815 remains pending. Keep the instance setting off until the owner verifies
+  the deployed evidence producer, hosted isolation, and teardown. Exact-head
+  PR CI remains a landing obligation.
 
 ## Landing obligations
 

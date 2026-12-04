@@ -226,7 +226,7 @@ async function realHelper(root: string, workLimits?: unknown, options: { preload
   const c = childProcess.spawn(process.execPath, [
     "--import", import.meta.resolve("tsx"), ...(options.preload ? ["--import", options.preload] : []),
     path.resolve("src/run-quiescence.ts"), "--uzi-quiesce-helper",
-  ], { env: { PATH: process.env.PATH, TSX_DISABLE_CACHE: "1" }, stdio: ["pipe", "pipe", "pipe"], timeout: 5000 });
+  ], { env: { PATH: process.env.PATH, TSX_DISABLE_CACHE: "1", ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}) }, stdio: ["pipe", "pipe", "pipe"], timeout: 5000 });
   let stdout = "", stderr = "";
   c.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
   c.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
@@ -266,16 +266,61 @@ test("real helper shares read reservations across PIDs and sticky exhaustion sur
 
 test("real helper rescans share the same listing and metadata counters", async t => {
   const f = await fixture(t), root = path.join(f.dir, "proc");
-  await fs.promises.mkdir(path.join(root, "17777"), { recursive: true });
-  await fs.promises.writeFile(path.join(root, "17777", "stat"), "");
-  await fs.promises.writeFile(path.join(root, "17777", "status"), "malformed");
+  // Above Linux PID_MAX_LIMIT (4194304), so it can never be the helper's own (excluded) pid.
+  const plantedPid = "4194305";
+  await fs.promises.mkdir(path.join(root, plantedPid), { recursive: true });
+  await fs.promises.writeFile(path.join(root, plantedPid, "stat"), "");
+  await fs.promises.writeFile(path.join(root, plantedPid, "status"), "malformed");
+  // With no work limit the single scan classifies the planted pid as unattributable.
+  const single = await realHelper(root, undefined, { view: { procRoot: root, deadlineMs: 0, intervalMs: 1 } });
+  assert.equal(single.state, "unverified");
+  assert.match(single.detail, /pid 4194305 "\?" could not be attributed \(status unparsable\)/);
+  // The preload loads only in this test's helper child and replaces its clock with a step clock
+  // keyed to root listings (fs.opendirSync(root)), so the verdict cannot depend on wall-clock time:
+  // Date.now is frozen at t until the 2nd root listing starts, then reads t + 10000. The deadline
+  // is computed before scan 1 and checked after each scan, so scan 2 always runs and the loop
+  // ends after it. If scan 2 does not exhaust the tested resource, the post-scan-2 check sees the
+  // deadline passed and the verdict is "status unparsable" instead. Each root listing appends a
+  // line to a per-case marker file (the first only after its 300 ms stall completes) so the test
+  // can prove the step and the stall applied.
+  // The realHelper spawn timeout is the hang watchdog.
+  let caseNo = 0;
   for (const workLimits of [
     { adminEntries: 2, metadataBytes: childBytes },
     { adminEntries: 512, metadataBytes: 2 * 65537 },
   ]) {
-    const result = await realHelper(root, workLimits);
+    const marker = path.join(f.dir, "root-listings-" + caseNo);
+    const preload = path.join(f.dir, "step-clock-" + caseNo++ + ".mjs");
+    await fs.promises.writeFile(preload, `
+import fs from "node:fs";
+const t = Date.now();
+let listings = 0;
+Date.now = () => (listings < 2 ? t : t + 10000);
+const root = ${JSON.stringify(root)};
+const marker = ${JSON.stringify(marker)};
+const append = fs.appendFileSync;
+const original = fs.opendirSync;
+fs.opendirSync = (file, ...args) => {
+  if (file === root) {
+    listings++;
+    if (listings === 1) {
+      // Recorded only after the wait returns, with its outcome and the monotonic time it took.
+      const start = performance.now();
+      const outcome = Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+      append(marker, "stalled:" + outcome + ":" + Math.floor(performance.now() - start) + "\\n");
+    } else append(marker, "listing\\n");
+  }
+  return original(file, ...args);
+};
+`);
+    const result = await realHelper(root, workLimits, { preload });
     assert.equal(result.state, "unverified");
     assert.match(result.detail, /helper work exhausted/, "a later rescan must retain exhaustion");
+    const lines = (await fs.promises.readFile(marker, "utf8")).split("\n").filter(Boolean);
+    assert.ok(lines.length >= 2, "expected at least two root listings, saw " + lines.length);
+    const stall = /^stalled:timed-out:(\d+)$/.exec(lines[0] ?? "");
+    assert.ok(stall, "the first root listing must complete the stall, saw " + lines[0]);
+    assert.ok(Number(stall[1]) >= 295, "the stall must last about 300 ms, saw " + stall[1] + " ms");
   }
 });
 

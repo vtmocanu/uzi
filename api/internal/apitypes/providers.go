@@ -33,6 +33,17 @@ type ProviderProbeDTO struct {
 	ProbedAt   time.Time `json:"probed_at"`
 }
 
+// ProviderTestResultDTO is the 200 body of a provider Test (POST /api/me/providers/{id}/test and
+// POST /api/admin/providers/{id}/test): the stored probe result plus KeyShapeWarning, set only when
+// up-to-date workers refuse cross-checks with the tested key (issue #4948, PRD #4322 D38):
+// "structural_character" or "number_only". It never carries the key or any part or preview of it
+// (prefix, suffix, length, hash); KeyShapeWarning, one of two fixed words, is the only value
+// computed from the key's characters.
+type ProviderTestResultDTO struct {
+	Probe           *ProviderProbeDTO `json:"probe"`
+	KeyShapeWarning string            `json:"key_shape_warning,omitempty"`
+}
+
 // ProviderDTO is one user-defined model provider with its current revision. It never carries the
 // key: HasKey and KeyEnabled are the only key state a client sees.
 type ProviderDTO struct {

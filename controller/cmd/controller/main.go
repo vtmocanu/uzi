@@ -278,6 +278,7 @@ func main() {
 			os.Exit(1)
 		}
 		evidence := kube.HoldoutNodeEvidence{Client: kubeClient, Namespace: cfg.Holdout.EvidenceNamespace}
+		client.EnableHoldoutTrials()
 		holdouts, err := kube.NewHoldoutReconciler(client, kubeClient, creator, holdoutCfg, cfg.Holdout.WorkerImage, evidence)
 		if err != nil {
 			log.Error("holdout controller configuration", "error", err)

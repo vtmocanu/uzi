@@ -12,7 +12,25 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 )
 
-const HoldoutPlacementProfile = "eval_holdout_v1"
+const (
+	HoldoutPlacementProfile = "eval_holdout_v1"
+	HoldoutTrialProfile     = "eval_holdout_v2"
+)
+
+type holdoutControllerProfileKey struct{}
+
+// WithHoldoutControllerProfile carries the profile from the authenticated controller route.
+func WithHoldoutControllerProfile(ctx context.Context, profile string) context.Context {
+	return context.WithValue(ctx, holdoutControllerProfileKey{}, profile)
+}
+
+func holdoutControllerAdmitsTrial(ctx context.Context) bool {
+	return ctx.Value(holdoutControllerProfileKey{}) == HoldoutTrialProfile
+}
+
+func validHoldoutControllerProfile(profile string) bool {
+	return profile == HoldoutPlacementProfile || profile == HoldoutTrialProfile
+}
 
 var (
 	ErrHoldoutIntakePaused  = errors.New("instance_intake_paused")
@@ -26,6 +44,7 @@ type HoldoutPlacement struct {
 	EvalID      uuid.UUID `json:"eval_id"`
 	RepoID      uuid.UUID `json:"repo_id"`
 	Version     int32     `json:"version"`
+	Trial       bool      `json:"trial,omitempty"`
 	RunID       uuid.UUID `json:"run_id"`
 	WorkerID    uuid.UUID `json:"worker_id"`
 	ImageDigest string    `json:"image_digest"`
@@ -38,7 +57,7 @@ type HoldoutPlacement struct {
 // Intake pause gates new reservations. A still-authorized pending reservation
 // can be read back during a pause so a controller can recover its coordinates.
 func (s *Service) ReserveHoldoutPlacement(ctx context.Context, attemptID uuid.UUID, profile string) (HoldoutPlacement, error) {
-	if profile != HoldoutPlacementProfile {
+	if !validHoldoutControllerProfile(profile) {
 		return HoldoutPlacement{}, ErrHoldoutUnavailable
 	}
 	if attemptID == uuid.Nil {
@@ -50,7 +69,7 @@ func (s *Service) ReserveHoldoutPlacement(ctx context.Context, attemptID uuid.UU
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	out, err := s.reserveHoldoutPlacement(ctx, tx, attemptID)
+	out, err := s.reserveHoldoutPlacement(WithHoldoutControllerProfile(ctx, profile), tx, attemptID)
 	if err != nil {
 		return HoldoutPlacement{}, err
 	}
@@ -62,15 +81,17 @@ func (s *Service) ReserveHoldoutPlacement(ctx context.Context, attemptID uuid.UU
 
 func (s *Service) reserveHoldoutPlacement(ctx context.Context, tx pgx.Tx, attemptID uuid.UUID) (HoldoutPlacement, error) {
 	out := HoldoutPlacement{AttemptID: attemptID}
-	// Discover lock keys without locking the attempt. holdoutDraft acquires
-	// settings admission, the owner lock and the eval row lock in that order.
-	err := tx.QueryRow(ctx, `SELECT e.id,e.owner_user_id
+	// Discover keys before taking settings, owner, eval and attempt locks.
+	err := tx.QueryRow(ctx, `SELECT e.id,e.owner_user_id,a.trial_id IS NOT NULL
 		FROM eval_holdout_attempts a JOIN evals e ON e.id=a.eval_id WHERE a.id=$1`, attemptID).
-		Scan(&out.EvalID, &out.OwnerID)
+		Scan(&out.EvalID, &out.OwnerID, &out.Trial)
 	if err != nil {
 		return out, mapNotFound(err)
 	}
-	eval, err := s.holdoutDraft(ctx, tx, out.OwnerID, out.EvalID)
+	if out.Trial && !holdoutControllerAdmitsTrial(ctx) {
+		return out, ErrHoldoutUnavailable
+	}
+	eval, err := s.lockHoldoutParent(ctx, tx, out.OwnerID, out.EvalID, out.Trial)
 	if err != nil {
 		return out, err
 	}
@@ -80,9 +101,9 @@ func (s *Service) reserveHoldoutPlacement(ctx context.Context, tx pgx.Tx, attemp
 	var instanceGeneration, imageGeneration int64
 	err = tx.QueryRow(ctx, `SELECT version,run_id,worker_id,deadline_at,instance_generation,image_generation
 		FROM eval_holdout_attempts
-		WHERE id=$1 AND eval_id=$2 AND state='pending' AND NOT delete_requested
+		WHERE id=$1 AND eval_id=$2 AND (trial_id IS NOT NULL)=$3 AND state='pending' AND NOT delete_requested
 		  AND claim_generation IS NULL AND pod_uid IS NULL AND teardown_confirmed_at IS NULL
-		FOR UPDATE`, attemptID, out.EvalID).
+		FOR UPDATE`, attemptID, out.EvalID, out.Trial).
 		Scan(&out.Version, &runID, &workerID, &out.DeadlineAt, &instanceGeneration, &imageGeneration)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return out, ErrStateConflict
@@ -106,7 +127,8 @@ func (s *Service) reserveHoldoutPlacement(ctx context.Context, tx pgx.Tx, attemp
 	if err != nil {
 		return out, err
 	}
-	if !attached || version != out.Version || instanceGeneration != currentInstance || imageGeneration != currentImage {
+	if !attached || version != out.Version || instanceGeneration != currentInstance || imageGeneration != currentImage ||
+		(out.Trial && eval.HoldoutVersion.Int32 != out.Version) {
 		return out, ErrAdmissionChanged
 	}
 	if err := checkHoldoutImage(ctx, tx, out.ImageDigest); err != nil {

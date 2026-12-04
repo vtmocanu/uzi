@@ -1,0 +1,8 @@
+{
+  "probe": {
+    "auth_result": "x",
+    "tool_result": "x",
+    "probed_at": "2020-01-02T03:04:05Z"
+  },
+  "key_shape_warning": "structural_character"
+}

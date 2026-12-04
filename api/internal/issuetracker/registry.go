@@ -9,7 +9,7 @@ type Constructor func(Options) (Driver, error)
 
 // constructors maps each Kind to its driver constructor. A driver adds one
 // entry here; there is no init-time registration.
-var constructors = map[Kind]Constructor{KindYouTrack: newYouTrack}
+var constructors = map[Kind]Constructor{KindYouTrack: newYouTrack, KindAsana: newAsana}
 
 // tagVerdicts maps each Kind to how it judges a tag for a link: whether the
 // connection's account can apply it, and whether someone else can. Who may apply
@@ -18,6 +18,7 @@ var constructors = map[Kind]Constructor{KindYouTrack: newYouTrack}
 // every tag unusable.
 var tagVerdicts = map[Kind]func(Tag, Account) (accountCanApply, othersCanApply bool){
 	KindYouTrack: youTrackTagVerdicts,
+	KindAsana:    asanaTagVerdicts,
 }
 
 // TagVerdicts judges tag t for account a under kind's sharing rules. An unknown
@@ -34,6 +35,10 @@ func TagVerdicts(kind Kind, t Tag, a Account) (accountCanApply, othersCanApply b
 // the kind-neutral stored shape (ValidProjectID). A kind with no entry accepts no id.
 var idGrammars = map[Kind]func(string) bool{
 	KindYouTrack: entityIDRE.MatchString,
+	// Asana guarantees no grammar for a gid (digits today), so the stored shape is all
+	// it is held to: a letter or digit, then letters, digits, "-" and "_", which is a
+	// safe path segment (PRD #4765 A1).
+	KindAsana: ValidProjectID,
 }
 
 // ValidIDFor reports whether id is a project or tag id that kind accepts: the

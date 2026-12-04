@@ -35,12 +35,14 @@ type HoldoutCustodyIdentity struct {
 	JoinTokenHash   [sha256.Size]byte
 	ImageDigest     string
 	ClaimGeneration int64
+	Trial           bool
 }
 
 // HoldoutClaim contains the immutable coordinates for staging and subsequent
 // custody operations.
 type HoldoutClaim struct {
 	HoldoutPlacement
+	*TrialHoldoutArtifact
 	ClaimGeneration int64  `json:"claim_generation"`
 	BaseSHA         string `json:"base_sha"`
 	BundleDigest    string `json:"bundle_digest"`
@@ -59,6 +61,7 @@ type HoldoutVerificationEvidence struct {
 	BuildSucceeded bool   `json:"build_succeeded"`
 	ExitCode       *int32 `json:"exit_code"`
 	DeclaredCase   string `json:"declared_case"`
+	BuildFailure   string `json:"build_failure,omitempty"`
 }
 
 func (s *Service) ClaimHoldout(ctx context.Context, id HoldoutCustodyIdentity) (HoldoutClaim, error) {
@@ -108,7 +111,7 @@ func (s *Service) ReleaseHoldoutBundle(ctx context.Context, id HoldoutCustodyIde
 	var ciphertext []byte
 	err = tx.QueryRow(ctx, `UPDATE eval_holdout_attempts a SET bundle_released_at=clock_timestamp()
 		FROM eval_holdouts h
-		WHERE id=$1 AND bundle_released_at IS NULL
+		WHERE id=$1 AND bundle_released_at IS NULL AND (trial_id IS NULL OR artifact_verified_at IS NOT NULL)
 		  AND h.eval_id=$2 AND h.version=$3 AND octet_length(h.ciphertext) <= $4`+
 		holdoutPrelaunchTimeFence+` RETURNING h.ciphertext`,
 		id.AttemptID, claim.EvalID, claim.Version, holdoutMaxCiphertextBytes).Scan(&ciphertext)
@@ -140,6 +143,9 @@ func (s *Service) ReleaseHoldoutBundle(ctx context.Context, id HoldoutCustodyIde
 // ReserveHoldoutLaunch permits one sandbox launch after bundle release. A
 // process that does not receive a successful response cannot retry the launch.
 func (s *Service) ReserveHoldoutLaunch(ctx context.Context, id HoldoutCustodyIdentity) error {
+	if id.Trial {
+		return ErrInvalidRequest
+	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -163,7 +169,7 @@ func (s *Service) ReserveHoldoutLaunch(ctx context.Context, id HoldoutCustodyIde
 // FinishHoldoutVerification commits the bounded result and makes the attempt
 // discoverable as teardown work in the same transaction.
 func (s *Service) FinishHoldoutVerification(ctx context.Context, id HoldoutCustodyIdentity, result HoldoutVerificationResult) error {
-	if !result.valid() {
+	if id.Trial || !result.valid() {
 		return ErrInvalidRequest
 	}
 	tx, err := s.db.Begin(ctx)
@@ -208,7 +214,7 @@ func (r HoldoutVerificationResult) valid() bool {
 	}
 
 	e := r.Evidence
-	if !e.BuildSucceeded || e.ExitCode == nil || *e.ExitCode < 0 || *e.ExitCode > 255 {
+	if e.BuildFailure != "" || !e.BuildSucceeded || e.ExitCode == nil || *e.ExitCode < 0 || *e.ExitCode > 255 {
 		return false
 	}
 	switch e.DeclaredCase {
@@ -272,7 +278,7 @@ func (s *Service) lockHoldoutCustody(ctx context.Context, tx pgx.Tx, id HoldoutC
 		return HoldoutClaim{}, err
 	}
 	claim := HoldoutClaim{HoldoutPlacement: HoldoutPlacement{
-		AttemptID: id.AttemptID, RunID: id.RunID, WorkerID: id.WorkerID, ImageDigest: id.ImageDigest,
+		AttemptID: id.AttemptID, RunID: id.RunID, WorkerID: id.WorkerID, ImageDigest: id.ImageDigest, Trial: id.Trial,
 	}}
 	// Discover the owner and parent keys. holdoutDraft locks both and
 	// rechecks the live parent before the attempt can be locked.
@@ -283,7 +289,7 @@ func (s *Service) lockHoldoutCustody(ctx context.Context, tx pgx.Tx, id HoldoutC
 	if err != nil {
 		return HoldoutClaim{}, holdoutCustodyMutationError(err)
 	}
-	eval, err := s.holdoutDraft(ctx, tx, claim.OwnerID, claim.EvalID)
+	eval, err := s.lockHoldoutParent(ctx, tx, claim.OwnerID, claim.EvalID, id.Trial)
 	if err != nil {
 		return HoldoutClaim{}, err
 	}
@@ -296,8 +302,9 @@ func (s *Service) lockHoldoutCustody(ctx context.Context, tx pgx.Tx, id HoldoutC
 		WHERE id=$1 AND eval_id=$2 AND run_id=$3 AND worker_id=$4 AND pod_uid=$5
 		  AND state=$6 AND claim_generation IS NOT DISTINCT FROM $7::bigint
 		  AND prepared_image_digest=$8 AND NOT delete_requested AND teardown_confirmed_at IS NULL
+		  AND (trial_id IS NOT NULL)=$9
 		FOR UPDATE`, id.AttemptID, claim.EvalID, id.RunID, id.WorkerID, id.PodUID,
-		state, generation, id.ImageDigest).
+		state, generation, id.ImageDigest, id.Trial).
 		Scan(&claim.Version, &claim.DeadlineAt, &tokenHash, &instanceGeneration, &imageGeneration)
 	if err != nil {
 		return HoldoutClaim{}, holdoutCustodyMutationError(err)
@@ -309,6 +316,21 @@ func (s *Service) lockHoldoutCustody(ctx context.Context, tx pgx.Tx, id HoldoutC
 	if err := lockHoldoutPlacementPolicy(ctx, tx, claim.HoldoutPlacement, claim.BaseSHA,
 		instanceGeneration, imageGeneration, &claim.BundleDigest); err != nil {
 		return HoldoutClaim{}, err
+	}
+	if id.Trial {
+		if eval.HoldoutVersion.Int32 != claim.Version {
+			return HoldoutClaim{}, ErrStateConflict
+		}
+		artifact := new(TrialHoldoutArtifact)
+		artifact.AttemptID = id.AttemptID
+		err := tx.QueryRow(ctx, `SELECT trial_id,artifact_receipt_id,artifact_digest,tree_sha,patch_sha,local_image_id
+			FROM eval_holdout_attempts WHERE id=$1`, id.AttemptID).Scan(
+			&artifact.TrialID, &artifact.ArtifactReceiptID, &artifact.ArtifactDigest, &artifact.TreeSHA,
+			&artifact.PatchSHA, &artifact.LocalImageID)
+		if err != nil {
+			return HoldoutClaim{}, holdoutCustodyMutationError(err)
+		}
+		claim.TrialHoldoutArtifact = artifact
 	}
 	return claim, nil
 }

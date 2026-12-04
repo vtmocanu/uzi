@@ -42,9 +42,10 @@ func (h *Handler) mountSlackRoutes(r chi.Router, slackDMLimiter *mw.Limiter) {
 		// writes keep CSRF (the cookie path is the unmodified RequireAuth chain). An admin_ro (uza_)
 		// token is refused on PUT inside PutMySlackPrefs, because that token class is read-only. The
 		// reach of a stolen uzc_ is bounded: it can only quiet the four optional classes (outcome,
-		// progress, health, automation); decisions, holds that need the owner and account notices
-		// always post, and the slack_notify master switch stays cookie-only on PUT /notify. Identity is
-		// the session or token user, never the body.
+		// progress, health, automation); no preference holds back decisions, holds that need the owner
+		// or account notices (quiet hours can defer all but the account notices, and decisions only
+		// with the owner's opt-in), and the slack_notify master switch stays cookie-only on PUT
+		// /notify. Identity is the session or token user, never the body.
 		r.Group(func(r chi.Router) {
 			r.Use(h.requireUser())
 			r.Get("/prefs", h.GetMySlackPrefs)

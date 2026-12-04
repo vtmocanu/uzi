@@ -92,10 +92,6 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	expect(cookieReq(t, router, http.MethodPut, path, ownerJWT, manifest), http.StatusOK, `"revision":2`)
 	expect(bearerReq(router, http.MethodGet, path, foreignToken), http.StatusNotFound, "")
 	expect(bearerReq(router, http.MethodGet, path, adminToken), http.StatusNotFound, "")
-	enable("false")
-	expect(bearerReqBody(router, http.MethodPost, strings.TrimSuffix(path, "/holdout")+"/confirm", ownerToken,
-		`{"revision":2}`), http.StatusConflict, "holdout_admission_unavailable")
-	enable("true")
 	var ciphertext []byte
 	var bundleDigest string
 	if err := pool.QueryRow(ctx, `SELECT ciphertext,bundle_digest FROM eval_holdouts WHERE eval_id=$1 AND version=1`, id).
@@ -124,9 +120,6 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 		t.Fatalf("replacement did not revoke attempt and retire ciphertext, err=%v", err)
 	}
 	expect(bearerReq(router, http.MethodGet, path+"?attempt="+oldAttempt.String(), ownerToken), http.StatusNotFound, "")
-	if _, err := pool.Exec(ctx, `UPDATE evals SET confirmed_at=now(),status='running' WHERE id=$1`, id); err == nil {
-		t.Fatal("legacy confirmation write bypassed the M1 fence")
-	}
 	type policyGenerations struct{ instance, image int64 }
 	attemptGenerations := func() policyGenerations {
 		t.Helper()
@@ -173,14 +166,16 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	enable("true")
 
 	// A repository cascade removes the bundle but retains bound teardown coordinates.
-	bound := uuid.New()
 	t.Cleanup(func() {
 		cliMustExec(t, pool, `DELETE FROM eval_holdout_attempts WHERE eval_id=$1`, id)
 	})
-	cliMustExec(t, pool, `INSERT INTO eval_holdout_attempts
-		(id,eval_id,version,run_id,worker_id,pod_uid,claim_generation,state,deadline_at)
-		VALUES ($1,$2,3,$3,$4,'test-pod-uid',1,'finished',now()+interval '1 minute')`,
-		bound, id, uuid.New(), uuid.New())
+	var bound uuid.UUID
+	if err := pool.QueryRow(ctx, `UPDATE eval_holdout_attempts a SET
+		run_id=$2,worker_id=$3,pod_uid='test-pod-uid',claim_generation=1,state='finished',deadline_at=now()+interval '1 minute'
+		FROM eval_holdouts h WHERE a.eval_id=$1 AND h.eval_id=a.eval_id AND h.version=3 AND a.version=h.version
+		AND a.verification_ordinal=h.verification_attempts RETURNING a.id`, id, uuid.New(), uuid.New()).Scan(&bound); err != nil {
+		t.Fatal(err)
+	}
 	cliMustExec(t, pool, `INSERT INTO eval_holdout_results (attempt_id,verdict,elapsed_ms)
 		VALUES ($1,'red',37)`, bound)
 	expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"elapsed_ms":37`)

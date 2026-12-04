@@ -49,16 +49,16 @@ func (c *HTTPClient) RetireProvider(ctx context.Context, id string) (apitypes.Pr
 	return env.Provider, nil
 }
 
-// TestProvider runs the connectivity probe and returns the stored result (never nil on success
-// from a current server; a nil probe from a server that sent none is returned as nil).
-func (c *HTTPClient) TestProvider(ctx context.Context, id string) (*apitypes.ProviderProbeDTO, error) {
-	var env struct {
-		Probe *apitypes.ProviderProbeDTO `json:"probe"`
+// TestProvider runs the connectivity probe and returns the 200 body: the stored probe result
+// (never nil from a current server; nil when the server sent none) and KeyShapeWarning, which is
+// empty when an older server omits it. The value is returned as the server sent it; the command
+// decides what it may print.
+func (c *HTTPClient) TestProvider(ctx context.Context, id string) (apitypes.ProviderTestResultDTO, error) {
+	var out apitypes.ProviderTestResultDTO
+	if err := c.postJSON(ctx, "/api/me/providers/"+url.PathEscape(id)+"/test", nil, &out); err != nil {
+		return apitypes.ProviderTestResultDTO{}, err
 	}
-	if err := c.postJSON(ctx, "/api/me/providers/"+url.PathEscape(id)+"/test", nil, &env); err != nil {
-		return nil, err
-	}
-	return env.Probe, nil
+	return out, nil
 }
 
 // SetClaudeProviderSource sends {"provider_id": <id>|null} and returns the selection the server

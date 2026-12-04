@@ -327,6 +327,164 @@ describe("Providers — key trimming and actions", () => {
   });
 });
 
+// PRD #4322 D38: a key save or Test can answer key_shape_warning when up-to-date workers would
+// refuse cross-checks with that key. The row shows fixed copy for the two known values, nothing
+// for any other value, and drops the advisory on its next action.
+describe("Providers — cross-check key-shape advisory (PRD #4322 D38)", () => {
+  const TEXT = {
+    structural_character:
+      "Up-to-date workers refuse cross-checks on team-gateway with this key: it contains a quote, backslash, comma, colon, bracket or brace. Runs, the judge, jobs and chat still use it. To use cross-check on this provider, replace the key with one without those characters.",
+    number_only:
+      "Up-to-date workers refuse cross-checks on team-gateway with this key: it is made only of number characters (digits, ., e, E, + or -). Runs, the judge, jobs and chat still use it. To use cross-check on this provider, replace the key with one that also has other characters.",
+  } as const;
+  const VALUES = ["structural_character", "number_only"] as const;
+  const OK_PROBE = { auth_result: "ok", tool_result: "passed", probed_at: "2026-01-01T00:00:00Z" } as const;
+  const warning = (row: HTMLElement) => within(row).queryByTestId("key-shape-warning-p1");
+  // Every row control is disabled while an action (and its list reload) runs.
+  const idle = (row: HTMLElement) =>
+    waitFor(() => expect((within(row).getByRole("button", { name: /^(Rotate|Set) key$/ }) as HTMLButtonElement).disabled).toBe(false));
+
+  async function saveKey(row: HTMLElement) {
+    const calls = mockApi.putProviderKey.mock.calls.length;
+    fireEvent.click(within(row).getByRole("button", { name: /^(Rotate|Set) key$/ }));
+    fireEvent.change(within(row).getByLabelText("Provider key"), { target: { value: "k".repeat(24) } });
+    fireEvent.click(within(row).getByRole("button", { name: "Save key" }));
+    await waitFor(() => expect(mockApi.putProviderKey).toHaveBeenCalledTimes(calls + 1));
+    await idle(row);
+  }
+  async function runTest(row: HTMLElement) {
+    const calls = mockApi.testProvider.mock.calls.length;
+    fireEvent.click(within(row).getByRole("button", { name: "Test" }));
+    await waitFor(() => expect(mockApi.testProvider).toHaveBeenCalledTimes(calls + 1));
+    await screen.findByText("Test finished.");
+    await idle(row);
+  }
+
+  it.each(VALUES)("shows the fixed %s copy after a key save, outside the closed key form", async (value) => {
+    mockApi.putProviderKey.mockResolvedValue({ provider: provider(), key_shape_warning: value });
+    await renderCard();
+    const row = await screen.findByTestId("provider-p1");
+    expect(warning(row)).toBeNull();
+    await saveKey(row);
+    expect(within(row).queryByLabelText("Provider key")).toBeNull();
+    expect(warning(row)?.textContent).toBe(TEXT[value]);
+    expect(within(warning(row)!).getByRole("status").textContent).toBe(TEXT[value]);
+  });
+
+  it.each(VALUES)("shows the fixed %s copy after a Test, beside the new result", async (value) => {
+    mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE, key_shape_warning: value });
+    await renderCard();
+    const row = await screen.findByTestId("provider-p1");
+    await runTest(row);
+    expect(within(row).getByTestId("probe-results").textContent).toMatch(/Authentication worked/);
+    expect(warning(row)?.textContent).toBe(TEXT[value]);
+  });
+
+  it("shows nothing when the save and Test answers carry no advisory", async () => {
+    mockApi.putProviderKey.mockResolvedValue({ provider: provider() });
+    mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE });
+    await renderCard();
+    const row = await screen.findByTestId("provider-p1");
+    await saveKey(row);
+    expect(warning(row)).toBeNull();
+    await runTest(row);
+    expect(warning(row)).toBeNull();
+    expect(row.textContent).not.toMatch(/refuse cross-checks/);
+  });
+
+  it("renders nothing for an unknown value, and the raw value reaches neither the page, the URL nor storage", async () => {
+    const unknown = "x-unknown" as never;
+    mockApi.putProviderKey.mockResolvedValue({ provider: provider(), key_shape_warning: unknown });
+    mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE, key_shape_warning: unknown });
+    await renderCard();
+    const row = await screen.findByTestId("provider-p1");
+    await saveKey(row);
+    expect(await screen.findByText("Key saved. It will not be shown again.")).toBeTruthy();
+    expect(warning(row)).toBeNull();
+    await runTest(row);
+    expect(warning(row)).toBeNull();
+    expect(row.textContent).not.toMatch(/refuse cross-checks/);
+    expect(document.body.innerHTML).not.toContain("x-unknown");
+    expect(window.location.href).not.toContain("x-unknown");
+    for (const store of [window.localStorage, window.sessionStorage]) {
+      for (let i = 0; i < store.length; i++) expect(store.getItem(store.key(i)!) ?? "").not.toContain("x-unknown");
+    }
+  });
+
+  it("names the provider without format characters", async () => {
+    mockApi.putProviderKey.mockResolvedValue({ provider: provider(), key_shape_warning: "structural_character" });
+    await renderCard(list({ providers: [provider({ name: "team‮-gateway" })] }));
+    const row = await screen.findByTestId("provider-p1");
+    await saveKey(row);
+    expect(warning(row)?.textContent).toBe(TEXT.structural_character);
+  });
+
+  it("keeps the advisory through the list reload that follows the save", async () => {
+    mockApi.putProviderKey.mockResolvedValue({ provider: provider(), key_shape_warning: "number_only" });
+    await renderCard(list({ providers: [provider({ has_key: false, key_enabled: false })] }));
+    const row = await screen.findByTestId("provider-p1");
+    expect(within(row).getByText("No key")).toBeTruthy();
+    // The reload after the save reads the key as set: its badge proves the reload landed.
+    mockApi.listProviders.mockResolvedValue(list());
+    await saveKey(row);
+    await within(row).findByText("Key enabled");
+    expect(mockApi.listProviders).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId("provider-p1")).toBe(row);
+    expect(warning(row)?.textContent).toBe(TEXT.number_only);
+  });
+
+  it("keeps the stored result when a Test answers a null probe, and still shows its advisory", async () => {
+    const stored = { auth_result: "rejected", tool_result: "not_run", probed_at: "2026-01-01T00:00:00Z" } as const;
+    mockApi.testProvider.mockResolvedValue({ probe: null, key_shape_warning: "structural_character" });
+    await renderCard(list({ providers: [provider({ probe: stored })] }));
+    const row = await screen.findByTestId("provider-p1");
+    await runTest(row);
+    expect(within(row).getByTestId("probe-results").textContent).toMatch(/Authentication rejected by the gateway/);
+    expect(warning(row)?.textContent).toBe(TEXT.structural_character);
+  });
+
+  const LATER_ACTIONS: { name: string; act: (row: HTMLElement) => Promise<void> }[] = [
+    {
+      name: "a key delete",
+      act: async (row) => {
+        mockApi.deleteProviderKey.mockResolvedValue(null);
+        fireEvent.click(within(row).getByRole("button", { name: "Delete key" }));
+        fireEvent.click(within(row).getByRole("button", { name: "Confirm delete key" }));
+        await waitFor(() => expect(mockApi.deleteProviderKey).toHaveBeenCalledWith("p1"));
+        await screen.findByText("Key deleted.");
+      },
+    },
+    {
+      name: "a key disable",
+      act: async (row) => {
+        mockApi.setProviderKeyEnabled.mockResolvedValue({ provider: provider({ key_enabled: false }) });
+        fireEvent.click(within(row).getByRole("button", { name: "Disable key" }));
+        await waitFor(() => expect(mockApi.setProviderKeyEnabled).toHaveBeenCalledWith("p1", false));
+        await screen.findByText("Key disabled.");
+      },
+    },
+    {
+      name: "a save without an advisory",
+      act: async (row) => {
+        mockApi.putProviderKey.mockResolvedValue({ provider: provider() });
+        await saveKey(row);
+        await screen.findByText("Key saved. It will not be shown again.");
+      },
+    },
+  ];
+
+  it.each(LATER_ACTIONS)("clears the advisory after $name", async ({ act }) => {
+    mockApi.putProviderKey.mockResolvedValue({ provider: provider(), key_shape_warning: "structural_character" });
+    await renderCard();
+    const row = await screen.findByTestId("provider-p1");
+    await saveKey(row);
+    expect(warning(row)?.textContent).toBe(TEXT.structural_character);
+    await act(row);
+    await idle(row);
+    expect(warning(row)).toBeNull();
+  });
+});
+
 describe("Providers — edit", () => {
   const openEdit = async () => {
     const row = await screen.findByTestId("provider-p1");

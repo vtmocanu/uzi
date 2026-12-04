@@ -646,7 +646,15 @@ import sharedProviderZero from "../../../fixtures/api-contract/admin_shared_prov
 import sharedProviderFull from "../../../fixtures/api-contract/admin_shared_provider.full.json";
 import sharedProviderListZero from "../../../fixtures/api-contract/admin_shared_provider_list.zero.json";
 import sharedProviderListFull from "../../../fixtures/api-contract/admin_shared_provider_list.full.json";
-import type { AdminSharedProvider, AdminSharedProviderList, ProviderDTO } from "./apiTypes";
+import providerTestResultZero from "../../../fixtures/api-contract/provider_test_result.zero.json";
+import providerTestResultFull from "../../../fixtures/api-contract/provider_test_result.full.json";
+import type {
+  AdminSharedProvider,
+  AdminSharedProviderList,
+  ProviderDTO,
+  ProviderKeyShapeWarning,
+  ProviderTestResult,
+} from "./apiTypes";
 
 {
   type KeyDifference<A, B> = Exclude<keyof A, keyof B> | Exclude<keyof B, keyof A>;
@@ -654,6 +662,9 @@ import type { AdminSharedProvider, AdminSharedProviderList, ProviderDTO } from "
   const sharedKeys: never = null as unknown as KeyDifference<AdminSharedProvider, typeof sharedProviderFull>;
   const listKeys: never = null as unknown as KeyDifference<AdminSharedProviderList, typeof sharedProviderListFull>;
   const listRowKeys: never = null as unknown as KeyDifference<AdminSharedProvider, (typeof sharedProviderListFull.providers)[number]>;
+  // The Test body (PRD #4322 D38): the populated fixture carries key_shape_warning, the zero one
+  // omits it (omitempty) and records the nil probe pointer as null.
+  const testResultKeys: never = null as unknown as KeyDifference<ProviderTestResult, typeof providerTestResultFull>;
 
   const providerEmpty: ZeroOf<ProviderDTO> = providerZero;
   const providerRecorded: Widen<ProviderDTO> = providerFull;
@@ -662,8 +673,23 @@ import type { AdminSharedProvider, AdminSharedProviderList, ProviderDTO } from "
   // The admin handler initializes the list, including when it has zero rows.
   const listEmpty: ZeroOf<AdminSharedProviderList, "providers"> = sharedProviderListZero;
   const listRecorded: Widen<AdminSharedProviderList> = sharedProviderListFull;
-  void [providerKeys, sharedKeys, listKeys, listRowKeys, providerEmpty, providerRecorded, sharedEmpty, sharedRecorded, listEmpty, listRecorded];
+  const testResultEmpty: ZeroOf<ProviderTestResult> = providerTestResultZero;
+  const testResultRecorded: Widen<ProviderTestResult> = providerTestResultFull;
+  void [
+    providerKeys, sharedKeys, listKeys, listRowKeys, testResultKeys,
+    providerEmpty, providerRecorded, sharedEmpty, sharedRecorded, listEmpty, listRecorded, testResultEmpty, testResultRecorded,
+  ];
 }
+
+describe("provider Test result contract (PRD #4322 D38)", () => {
+  // Widen erases the union, so this pins the recorded value to a member of the client's union. The
+  // value is the literal the Go contract case sets, not read from the server's vocabulary, so a new
+  // server value needs that literal and this union changed together; this test does not detect one.
+  it("records a key_shape_warning the client's union names", () => {
+    const KNOWN: Record<ProviderKeyShapeWarning, true> = { structural_character: true, number_only: true };
+    expect(Object.prototype.hasOwnProperty.call(KNOWN, providerTestResultFull.key_shape_warning)).toBe(true);
+  });
+});
 
 // ── Admin Docker allowlist picker ───────────────────────────────────────────
 {
