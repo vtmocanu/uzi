@@ -4,7 +4,7 @@
 # critical: no
 # lane:     gitlab
 # executor: any
-# requires: -
+# requires: UZI_WORKER_TOKEN
 # provides: -
 # handoff:  -
 # mutates:  stub compose:agent recreated with fast recovery retry spacing before the limit-park runs
@@ -92,7 +92,8 @@ usage_park_worker_ready() {
     [ "$rem" -ge 1 ] || break
     rc=0
     out="$(db_psql_rows "SELECT COALESCE(last_heartbeat_at > '$ts'::timestamptz AND last_heartbeat_at > clock_timestamp() - interval '15 seconds', false) FROM workers WHERE id = '$USAGE_PARK_WORKER' AND status = 'online'" "$rem")" || rc=$?
-    if [ "$rc" -eq 0 ] && [ "$out" = t ]; then return 0; fi
+    # A t counts only if the read returned inside the deadline.
+    if [ "$rc" -eq 0 ] && [ "$out" = t ] && [ $((SECONDS - start)) -lt "$budget" ]; then return 0; fi
     sleep 1
   done
   fail "usage-limit-park: worker $USAGE_PARK_WORKER was not online with a heartbeat newer than $ts within ${budget}s"
@@ -119,11 +120,11 @@ usage_park_pin_hold() {
 # generation. On timeout: evidence, agent logs, then fail, all before the EXIT restore.
 usage_park_wait_holds_clear() {
   local run="$1" budget="${E2E_USAGE_PARK_HOLD_TIMEOUT:-120}" sql start elapsed rem rc
-  local sample="" last="" last_at="n/a" errs="" pinned others ev id hrun gen state rel fin d
+  local sample="" last="" last_at="n/a" errs="" pinned others ev id hrun gen state rel fin d summary wrote
   case "$budget" in '' | *[!0-9]*) budget=120 ;; esac
   budget=$((10#$budget))
   [ "$budget" -gt 0 ] || budget=120
-  sql="SELECT h.id, h.run_id, h.generation, h.state, COALESCE(floor(extract(epoch FROM h.released_at))::bigint::text, ''), COALESCE(floor(extract(epoch FROM r.finished_at))::bigint::text, '') FROM recovery_custody_holds h JOIN runs r ON r.id = h.run_id WHERE h.run_id = '$run' OR (h.user_id = '$USAGE_PARK_OWNER' AND h.state = 'open' AND h.id NOT IN ($USAGE_PARK_BASELINE_IDS)) ORDER BY h.created_at, h.id"
+  sql="SELECT h.id, h.run_id, h.generation, h.state, COALESCE(floor(extract(epoch FROM h.released_at))::bigint::text, ''), COALESCE(floor(extract(epoch FROM r.finished_at))::bigint::text, '') FROM recovery_custody_holds h JOIN runs r ON r.id = h.run_id WHERE h.run_id = '$run' OR (h.user_id = '$USAGE_PARK_OWNER' AND h.created_at >= '$USAGE_PARK_START_TS'::timestamptz) OR (h.user_id = '$USAGE_PARK_OWNER' AND h.state = 'open' AND h.id NOT IN ($USAGE_PARK_BASELINE_IDS)) ORDER BY h.created_at, h.id"
   start="$(_usage_park_now)"
   while :; do
     elapsed=$(($(_usage_park_now) - start))
@@ -157,15 +158,23 @@ usage_park_wait_holds_clear() {
   elapsed=$(($(_usage_park_now) - start))
   # NOT artifacts/16-usage-limit-park/: that name would make the driver skip its FAIL dump.
   ev="$RUNROOT/artifacts/usage-limit-park-hold-wait"
-  mkdir -p "$ev" 2>/dev/null || true
-  {
+  summary="$(
     printf 'reason: the pinned hold was not released with no other new open hold in a valid in-cutoff sample\n'
     printf 'run: %s\npinned hold: %s (generation %s, state at park %s)\n' "$run" "$USAGE_PARK_PIN_HOLD" "$USAGE_PARK_PIN_GEN" "${USAGE_PARK_PIN_STATE:-}"
     printf 'deadline: %ss (samples count through elapsed %ss)\nelapsed: %ss\nlast valid sample at elapsed: %s\n' "$budget" "$((budget - 1))" "$elapsed" "$last_at"
-    printf 'last valid sample:\n%s\nread errors:\n%s\n' "$last" "$errs"
-  } > "$ev/summary.txt" 2>/dev/null || true
+    printf 'last valid sample:\n%s\nread errors:\n%s' "$last" "$errs"
+  )"
+  wrote=1
+  if ! mkdir -p "$ev" 2>/dev/null || ! printf '%s\n' "$summary" > "$ev/summary.txt" 2>/dev/null || [ ! -s "$ev/summary.txt" ]; then
+    wrote=0
+    echo "usage-limit-park: ARTIFACT WRITE FAILED for $ev/summary.txt; the summary follows"
+    printf '%s\n' "$summary"
+  fi
   capture_agent_logs 16-usage-limit-park hold-wait-timeout
-  fail "usage-limit-park: the pinned custody hold ${USAGE_PARK_PIN_HOLD} was not released, or another new hold stayed open, within ${budget}s (elapsed ${elapsed}s; evidence in artifacts/usage-limit-park-hold-wait/)"
+  if [ "$wrote" = 1 ]; then
+    fail "usage-limit-park: the pinned custody hold ${USAGE_PARK_PIN_HOLD} was not released, or another new hold stayed open, within ${budget}s (elapsed ${elapsed}s; evidence in artifacts/usage-limit-park-hold-wait/)"
+  fi
+  fail "usage-limit-park: the pinned custody hold ${USAGE_PARK_PIN_HOLD} was not released, or another new hold stayed open, within ${budget}s (elapsed ${elapsed}s; the artifact write failed, summary printed above)"
 }
 
 # usage_park_restore — EXIT trap. Restores the knob, recreates the worker and requires it to be
@@ -212,6 +221,9 @@ if [ "$EXECUTOR" = stub ]; then
     || fail "usage-limit-park: want exactly one non-offline worker row, read: [$USAGE_PARK_WORKERS]"
   USAGE_PARK_WORKER="$(printf '%s\n' "$USAGE_PARK_WORKERS" | awk 'NF')"
   case "$USAGE_PARK_WORKER" in *"'"*) fail "usage-limit-park: worker id carries a quote: $USAGE_PARK_WORKER" ;; esac
+
+  # Holds the owner gets from here on, in any state, are this phase's to report.
+  USAGE_PARK_START_TS="$(usage_park_stamp)" || fail "usage-limit-park: could not stamp the database clock at setup"
 
   USAGE_PARK_KNOB_WAS_SET="${UZI_E2E_RECOVERY_FAST_REDRIVE+x}"
   USAGE_PARK_KNOB_WAS="${UZI_E2E_RECOVERY_FAST_REDRIVE:-}"

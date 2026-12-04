@@ -3959,11 +3959,13 @@ for fwl_src in 'log("issue", issue.iid, "labels ->"' 'log("issue", issue.iid, "s
 done
 
 # Phase 16 (usage-limit park): drive the WHOLE shipped phase (or a scratch mutant of it, via
-# USAGE_PARK_PHASE_TEST_SOURCE / the sed copies below) in a `bash -euo pipefail` child with fakes.
+# the sed copies below, passed explicitly) in a `bash -euo pipefail` child with fakes.
 # The child's own trap is the phase's EXIT trap. Every deadline-driven db_psql_rows read must carry a
 # bound 1 <= SECS <= what is left of its budget; fixed-bound reads (owner, baseline, binding, pin,
 # stamp) must carry exactly 10. A violation is recorded as BADBOUND and fails the case.
-USAGE_PARK_PHASE_TEST_SOURCE="${USAGE_PARK_PHASE_TEST_SOURCE:-$ROOT/e2e/phases/16-usage-limit-park.sh}"
+# An inherited USAGE_PARK_PHASE_TEST_SOURCE never redirects these cases: the default cases always use
+# the shipped phase, and only the mutant cases below pass a scratch copy explicitly.
+unset USAGE_PARK_PHASE_TEST_SOURCE
 UP_STATE="$SEQ_DIR/usage-park"
 cat > "$SEQ_DIR/up-child.sh" <<'UPCHILD'
 #!/usr/bin/env bash
@@ -3971,6 +3973,7 @@ set -euo pipefail
 ROOT="$1" PHASE="$2" ST="$3"
 EV="$ST/events"; : > "$EV"
 RUNROOT="$ST/run"; mkdir -p "$RUNROOT"
+[ -z "${UP_ARTIFACTS_FILE:-}" ] || : > "$RUNROOT/artifacts"
 ADMIN_EMAIL=owner@example.com REPO_ID=repo1
 EXECUTOR="${UP_EXECUTOR:-stub}"
 COMPOSE=(up_compose -p usage-park-fixture)
@@ -4085,6 +4088,7 @@ db_psql_rows() {
       esac ;;
     "SELECT clock_timestamp()"*)
       up_fixed stamp "$secs" || return 1
+      if ! grep -q '^recreate#' "$EV" 2>/dev/null; then echo "startstamp" >> "$EV"; echo START; return 0; fi
       sn=$(( $(grep -c '^stamp:' "$EV" 2>/dev/null || true) + 1 ))
       rm -f "$ST/rprev"
       echo "stamp:$sn" >> "$EV"; echo "S$sn" ;;
@@ -4102,6 +4106,8 @@ db_psql_rows() {
       t="$(grep -c '^recreate#' "$EV" || true)"
       echo "ready id=$id ts=$ts secs=$secs" >> "$EV"
       res=t
+      # late: the read itself outlasts the readiness budget and still says t
+      [ "${UP_READY:-ok}" != late ] || command sleep 2
       if [ "$id" = worker-1 ]; then
         case "${UP_READY:-ok}" in
           stale) res=f ;;
@@ -4121,12 +4127,14 @@ db_psql_rows() {
       fi
       poll=$(( $(cat "$ST/polls" 2>/dev/null || echo 0) + 1 )); echo "$poll" > "$ST/polls"
       id=no; [ -z "${UP_BASELINE:-}" ] || case "$sql" in *"$UP_BASELINE"*) id=yes ;; esac
-      echo "hold poll=$poll secs=$secs baseline=$id" >> "$EV"
+      ts=no; case "$sql" in *"'START'::timestamptz"*) ts=yes ;; esac
+      echo "hold poll=$poll secs=$secs baseline=$id startts=$ts" >> "$EV"
       case "$sql" in *"'RUN1'"*) ;; *) return 0 ;; esac
       case "${UP_HOLD:-ok}" in
         readfail) return 1 ;;
         empty) : ;;
         ok) echo "H1|RUN1|1|released|1010|1000"; echo "H2|RUN1|2|released|1100|1090" ;;
+        other-released) echo "H1|RUN1|1|released|1010|1000"; echo "H2|RUN1|2|released|1100|1090"; echo "H4|RUN2|1|released|1300|1200" ;;
         h1-open) echo "H1|RUN1|1|open||1000"; echo "H2|RUN1|2|released|1100|1090" ;;
         h1-late)
           if [ "$poll" -ge 2 ]; then echo "H1|RUN1|1|released|1010|1000"; else echo "H1|RUN1|1|open||1000"; fi
@@ -4164,7 +4172,7 @@ up_report() { # NAME OK(1|0)
     echo "FAIL: usage-limit-park phase: $1: rc=$UP_RC events=[$UP_EV] output=[$UP_OUT]"
   fi
 }
-UP_SRC="$USAGE_PARK_PHASE_TEST_SOURCE"
+UP_SRC="$ROOT/e2e/phases/16-usage-limit-park.sh"
 UP_UUID=22222222-2222-4222-8222-222222222222
 UP_ARGV='[-p][usage-park-fixture][up][-d][--wait][--no-deps][--force-recreate][agent]'
 UP_OK=(UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=10 E2E_USAGE_PARK_READY_TIMEOUT=5)
@@ -4185,7 +4193,7 @@ stamp:2"
   [ "$(up_seq)" = "$UP_WANT" ] || ok=0
   [ "$(printf '%s\n' "$UP_EV" | grep -c '^recreate#')" = 2 ] || ok=0
   up_has 'read:owner' && up_has 'read:baseline' && up_has 'read:binding' && up_has 'read:pin' || ok=0
-  up_has 'baseline=yes' || ok=0
+  up_has 'baseline=yes' && up_has 'startts=yes' && up_has 'startstamp' || ok=0
   [[ "$UP_OUT" == *"completion-to-closure 10s after its run finished"* ]] || ok=0
   up_report "success with prior knob $UP_PRIOR: exact activation+restore recreate argv, knob x:1 then restored" "$ok"
   if [ "$UP_PRIOR" = unset ]; then
@@ -4270,6 +4278,28 @@ ok=1; [ "$UP_RC" -eq 1 ] || ok=0
 up_evidence_before_restore || ok=0
 grep -q 'past the cutoff' "$UP_STATE/run/artifacts/usage-limit-park-hold-wait/summary.txt" || ok=0
 up_report "clock edge: the same sample returning at elapsed 120 is rejected" "$ok"
+
+up_run "$UP_SRC" UP_HOLD=other-released "${UP_OK[@]}"
+ok=1; [ "$UP_RC" -eq 0 ] || ok=0
+[[ "$UP_OUT" == *"hold H4 (run RUN2, generation 1, released): completion-to-closure 100s after its run finished"* ]] || ok=0
+up_report "another run's terminal hold (created since setup) is listed and its closure time printed" "$ok"
+
+up_run "$UP_SRC" UP_READY=late E2E_USAGE_PARK_READY_TIMEOUT=1 UP_BASELINE="$UP_UUID" E2E_USAGE_PARK_HOLD_TIMEOUT=10
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+up_has 'read:pin' && ok=0
+up_report "a t answer that returns after the readiness deadline does not count" "$ok"
+
+up_run "$UP_SRC" UP_ARTIFACTS_FILE=1 UP_HOLD=h1-open "${UP_T2[@]}"
+ok=1; [ "$UP_RC" -eq 1 ] || ok=0
+[[ "$UP_OUT" == *'ARTIFACT WRITE FAILED'* ]] || ok=0
+[[ "$UP_OUT" == *'reason: the pinned hold was not released'* && "$UP_OUT" == *'pinned hold: H1 (generation 1'* && "$UP_OUT" == *'last valid sample:'* && "$UP_OUT" == *'H1|RUN1|1|open||1000'* ]] || ok=0
+[[ "$UP_OUT" != *'evidence in artifacts'* ]] || ok=0
+up_report "an unwritable evidence dir prints the summary to the log, says so, never claims evidence, and still FAILs" "$ok"
+
+up_run "$UP_SRC" USAGE_PARK_PHASE_TEST_SOURCE=/nonexistent UP_HOLD=ok "${UP_OK[@]}"
+ok=1; [ "$UP_RC" -eq 0 ] || ok=0
+[ "$UP_SRC" = "$ROOT/e2e/phases/16-usage-limit-park.sh" ] || ok=0
+up_report "an exported USAGE_PARK_PHASE_TEST_SOURCE does not change the file the default cases run" "$ok"
 
 # Park pin errors: zero rows, several rows, unreadable read. Each fails before any hold poll; restore still runs.
 for UP_PINMODE in zero several unreadable; do
@@ -4380,8 +4410,8 @@ cat > "$SEQ_DIR/compose-stall" <<'STALL'
 #!/bin/sh
 for a; do sql="$a"; done
 case "${UP_STALL:-}:$sql" in
-  ready:*last_heartbeat_at*) exec sleep 30 ;;
-  hold:*"h.run_id = "*) exec sleep 30 ;;
+  ready:*last_heartbeat_at*) : > "$UP_STALL_MARK"; exec sleep 30 ;;
+  hold:*"h.run_id = "*) : > "$UP_STALL_MARK"; exec sleep 30 ;;
 esac
 echo t
 STALL
@@ -4399,7 +4429,7 @@ PGPW=pw
 COMPOSE=("$DIR/compose-stall")
 RUNROOT="$DIR/run"; mkdir -p "$RUNROOT"
 USAGE_PARK_WORKER=worker-1 USAGE_PARK_OWNER=owner USAGE_PARK_BASELINE_IDS="'x'"
-USAGE_PARK_PIN_HOLD=H1 USAGE_PARK_PIN_GEN=1 USAGE_PARK_PIN_STATE=open
+USAGE_PARK_PIN_HOLD=H1 USAGE_PARK_PIN_GEN=1 USAGE_PARK_PIN_STATE=open USAGE_PARK_START_TS=S0
 fail() { echo "FAILLINE: $*"; exit 1; }
 capture_agent_logs() { :; }
 pass() { :; }
@@ -4415,11 +4445,12 @@ echo "STALL-RESULT rc=$rc elapsed=$((t1 - t0))"
 UPSTALL
 if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then
   for UP_WHICH in ready hold; do
-    UP_STALL_OUT="$(env UP_STALL="$UP_WHICH" E2E_USAGE_PARK_READY_TIMEOUT=3 E2E_USAGE_PARK_HOLD_TIMEOUT=3 \
+    rm -f "$SEQ_DIR/stall-mark-$UP_WHICH"
+    UP_STALL_OUT="$(env UP_STALL="$UP_WHICH" UP_STALL_MARK="$SEQ_DIR/stall-mark-$UP_WHICH" E2E_USAGE_PARK_READY_TIMEOUT=3 E2E_USAGE_PARK_HOLD_TIMEOUT=3 \
       bash -euo pipefail "$SEQ_DIR/up-stall-child.sh" "$ROOT" "$UP_SRC" "$SEQ_DIR" "$UP_WHICH" 2>&1)" || true
     UP_EL="$(printf '%s\n' "$UP_STALL_OUT" | sed -n 's/^STALL-RESULT rc=1 elapsed=\([0-9][0-9]*\)$/\1/p')"
     cases=$((cases + 1))
-    if [[ "$UP_STALL_OUT" == *MARKER-ENTRY* ]] && [[ "$UP_STALL_OUT" == *FAILLINE:* ]] && [ -n "$UP_EL" ] && [ "$UP_EL" -le 15 ]; then
+    if [[ "$UP_STALL_OUT" == *MARKER-ENTRY* ]] && [[ "$UP_STALL_OUT" == *FAILLINE:* ]] && [ -n "$UP_EL" ] && [ "$UP_EL" -le 15 ] && [ -e "$SEQ_DIR/stall-mark-$UP_WHICH" ]; then
       passed=$((passed + 1)); echo "PASS: usage-limit-park phase: a hung $UP_WHICH read is cut by the real limiter, failure ${UP_EL}s after entry (<= 15s)"
     else
       echo "FAIL: usage-limit-park phase: stalled $UP_WHICH read (elapsed=[$UP_EL]) output=[$UP_STALL_OUT]"
