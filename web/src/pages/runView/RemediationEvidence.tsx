@@ -10,13 +10,25 @@ import { stripDisplayCell } from "../../lib/safeText";
 // reason and one redacted finding record (never a path, never a secret value). The copy is a
 // closed set shared with the CLI and TUI, so an unknown enum value is treated as absent and is
 // never printed raw. The three free-text DTO members (commit, rule_id, variable) are untrusted:
-// they are rendered as React text through stripDisplayCell and compared, not trusted, so a hostile
-// value can only ever show up as inert text.
+// each is checked against the api's grammar first (a value outside it makes the record
+// unrecognised), then rendered as React text through stripDisplayCell as defence in depth, so a
+// hostile value can only ever show up as inert text.
 
 const REASON_UNAVAILABLE = "Reason not shown: not recorded for this hold, or visible to the run owner only.";
 const FINDING_ABSENT = "Finding not recorded (detector and commit unavailable).";
 const FINDING_UNRECOGNISED = "Finding record in an unrecognised format.";
 const PATH_WITHHELD = "Path withheld.";
+
+// The grammars the api enforces on a finding record, mirrored from remediationCommitRE,
+// remediationRuleIDRE and remediationVariableRE in api/cmd/uzi/worker_exhaustion.go so the web and
+// the CLI reject the same records.
+const COMMIT_RE = /^[0-9a-f]{12}$/;
+const RULE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const VARIABLE_RE = /^[A-Z_][A-Z0-9_]{0,127}$/;
+
+function matches(re: RegExp, value: unknown): value is string {
+  return typeof value === "string" && re.test(value);
+}
 
 type ActiveReason = Exclude<RecoveryWaitReason, "proof_unavailable">;
 
@@ -52,14 +64,19 @@ function detectorOf(f: Record<string, unknown>): Detector {
 
   let phrase: string;
   if (detector === "gitleaks_rule") {
+    if (!matches(RULE_ID_RE, ruleId)) return { kind: "unrecognised" };
     const rule = stripDisplayCell(ruleId);
-    if (rule === "") return { kind: "unrecognised" };
     phrase = `Gitleaks rule ${rule}`;
   } else if (detector === "exact_value" && ruleId === "uzi-provider-key") {
     phrase = "exact-value match of the provider key";
   } else if (detector === "exact_value" && ruleId === "uzi-run-env") {
-    const variable = stripDisplayCell(f.variable);
-    phrase = variable === "" ? "exact-value match of a run variable" : `exact-value match of run variable ${variable}`;
+    if (f.variable === undefined || f.variable === null) {
+      phrase = "exact-value match of a run variable";
+    } else if (matches(VARIABLE_RE, f.variable)) {
+      phrase = `exact-value match of run variable ${stripDisplayCell(f.variable)}`;
+    } else {
+      return { kind: "unrecognised" };
+    }
   } else {
     return { kind: "unrecognised" };
   }
@@ -88,8 +105,8 @@ function findingParts(active: ActiveReason, finding: unknown): { key: string; no
   if (finding === undefined || finding === null) return FINDING_ABSENT;
   if (typeof finding !== "object" || Array.isArray(finding)) return FINDING_UNRECOGNISED;
   const f = finding as Record<string, unknown>;
+  if (!matches(COMMIT_RE, f.commit)) return FINDING_UNRECOGNISED;
   const commit = stripDisplayCell(f.commit);
-  if (commit === "") return FINDING_UNRECOGNISED;
   const detector = detectorOf(f);
   if (detector.kind === "unrecognised") return FINDING_UNRECOGNISED;
   const code = <code className="font-mono break-all">{commit}</code>;
