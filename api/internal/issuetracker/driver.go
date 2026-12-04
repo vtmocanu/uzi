@@ -10,6 +10,9 @@ import (
 type Account struct {
 	ID    string
 	Login string
+	// Workspace is the workspace the connection is bound to: set by a kind whose
+	// accounts act in a workspace (Asana, PRD #4765 A4), empty for the others.
+	Workspace string
 }
 
 // Project is an issue container on the issue tracker. ID is the opaque

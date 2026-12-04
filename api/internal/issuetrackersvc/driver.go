@@ -43,9 +43,23 @@ func (s *Service) DriverFor(ctx context.Context, userID, connID uuid.UUID, bindi
 		s.log.Error("open issue tracker token", "connection", connID.String(), "error", err)
 		return nil, internal()
 	}
+	// The workspace the connection is bound to confines every call (PRD #4765 SA2, A4).
+	// A bound driver of a kind that numbers its own tasks gets the store-backed numbers of
+	// this connection and project.
+	var refs issuetracker.TaskRefs
+	if kind == issuetracker.KindAsana && binding.Project != (issuetracker.ProjectRef{}) {
+		tq, ok := s.q.(taskRefQueries)
+		if !ok {
+			s.log.Error("issue tracker task numbers are not available on this service", "kind", row.Kind)
+			return nil, internal()
+		}
+		refs = &storeTaskRefs{q: tq, connID: connID, project: binding.Project.ID}
+	}
 	d, err := s.newDriver(kind, issuetracker.Options{
 		BaseURL:        norm,
 		Token:          token,
+		Workspace:      row.WorkspaceID.String,
+		TaskRefs:       refs,
 		Project:        binding.Project,
 		ProjectID:      binding.ProjectID,
 		EligibilityTag: binding.EligibilityTag,
@@ -110,6 +124,17 @@ func StateFieldUnreadableRefusal(short string, cause error) string {
 		stateFieldUnreadableRemedy(cause)
 }
 
+// StateNamesAmbiguousRefusal is the reason a project whose board columns uzi cannot tell
+// apart by name is refused (PRD #4765 A5): at link and on the states GET and PUT. cause is
+// the driver's error, which names the clashing name and carries the fix.
+func StateNamesAmbiguousRefusal(short string, cause error) string {
+	remedy := issuetracker.RemedyOf(cause)
+	if remedy == "" {
+		remedy = "Rename the clashing column in the issue tracker."
+	}
+	return "project " + short + " has board columns uzi cannot tell apart (" + cause.Error() + "); uzi matches them by name. " + remedy
+}
+
 // stateFieldUnreadableRemedy is the remedy cause carries, or a kind-neutral one.
 func stateFieldUnreadableRemedy(cause error) string {
 	if remedy := issuetracker.RemedyOf(cause); remedy != "" {
@@ -131,6 +156,10 @@ func checkStateField(ctx context.Context, d issuetracker.Driver, project issuetr
 		return &Error{Kind: KindConflict, Message: StateMachineRefusal(project.ShortName, err)}
 	case errors.Is(err, issuetracker.ErrStateFieldUnreadable):
 		return &Error{Kind: KindConflict, Message: StateFieldUnreadableRefusal(project.ShortName, err)}
+	case errors.Is(err, issuetracker.ErrStateNamesAmbiguous):
+		return &Error{Kind: KindConflict, Message: StateNamesAmbiguousRefusal(project.ShortName, err)}
+	case errors.Is(err, issuetracker.ErrWorkspaceMismatch):
+		return &Error{Kind: KindBadRequest, Message: "project " + project.ShortName + " is outside the workspace this connection is bound to"}
 	default:
 		return &Error{Kind: KindBadGateway, Message: "could not check project " + project.ShortName + "'s State field: " + err.Error()}
 	}
