@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/issuetracker"
 )
@@ -109,6 +110,29 @@ func TestLinkRepoMessagesDoNotClaimEditAccess(t *testing.T) {
 		if strings.Contains(msg, claim) {
 			t.Errorf("message %q claims %q", msg, claim)
 		}
+	}
+}
+
+// A reconnect to another workspace of the same account is allowed while nothing is linked.
+// When it lands after the link validated the project and tag but before the link locks the
+// connection, the link must refuse: it would store a project of the old workspace
+// (review of #4993).
+func TestLinkRepoRefusesWhenTheConnectionMovedWorkspaceBetweenCheckAndLock(t *testing.T) {
+	h := newLinkHarness(t)
+	repo := h.q.addRepo(h.user, true)
+	h.q.beforeShareLock = func() {
+		h.q.mu.Lock()
+		defer h.q.mu.Unlock()
+		for i := range h.q.rows {
+			h.q.rows[i].WorkspaceID = pgtype.Text{String: "1200000000000099", Valid: true}
+		}
+	}
+	e := wantKind(t, errOf(h.link(repo, "0-1", "5-1")), KindConflict)
+	if !strings.Contains(e.Message, "workspace") || !strings.Contains(e.Message, "reconnect") {
+		t.Errorf("message %q does not name the workspace move and the remedy", e.Message)
+	}
+	if h.q.repo(repo).linkedConn != uuid.Nil {
+		t.Error("the repo was linked to a project of the old workspace")
 	}
 }
 

@@ -213,6 +213,12 @@ func asanaPages[T any](ctx context.Context, a *asana, path []string, query url.V
 				if err := json.Unmarshal(b, &p); err != nil {
 					return err
 				}
+				// A 200 without a data array is not an empty listing: the caller would
+				// read it as "nothing here" and could evict what it holds. Only an
+				// explicit [] is empty.
+				if p.Data == nil {
+					return errors.New("the response has no data array")
+				}
 				if len(p.Data) > pageSize {
 					return errItemCeiling
 				}
@@ -230,8 +236,13 @@ func asanaPages[T any](ctx context.Context, a *asana, path []string, query url.V
 		if seen > maxItems {
 			return a.red.sentinel(errItemCeiling, 0, "")
 		}
-		if visit(p.Data) || p.NextPage == nil || p.NextPage.Offset == "" {
+		if visit(p.Data) || p.NextPage == nil {
 			return nil
+		}
+		// next_page null ends the listing; a next_page without an offset is an unusable
+		// cursor, not the end, so the pass fails instead of passing off a partial listing.
+		if p.NextPage.Offset == "" {
+			return a.fail("asana: unusable paging offset in the response")
 		}
 		off := p.NextPage.Offset
 		if len(off) > maxAsanaOffset || !utf8.ValidString(off) || off == prev || strings.ContainsFunc(off, InvisibleRune) {

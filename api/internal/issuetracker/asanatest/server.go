@@ -55,6 +55,9 @@ type Server struct {
 	// expired makes every request that carries an offset fail as Asana does for a cursor
 	// it no longer honours.
 	expired bool
+	// overrides answers a request whose path ends with the key with the value as a 200
+	// JSON body, ahead of the model: how a test serves a malformed answer.
+	overrides map[string]override
 }
 
 // NewServer starts the fake over TLS and registers its cleanup. The cleanup fails the test
@@ -112,6 +115,27 @@ func (s *Server) ExpireOffsets() {
 	s.expired = true
 }
 
+type override struct {
+	status int
+	body   string
+}
+
+// Override answers every request whose path ends with pathSuffix with body as a 200 JSON
+// answer instead of the modelled one, until the test ends. A pathSuffix that starts with
+// "offset:" matches only requests that carry a paging offset (a later page).
+func (s *Server) Override(pathSuffix, body string) { s.OverrideStatus(pathSuffix, http.StatusOK, body) }
+
+// OverrideStatus is Override with the HTTP status the raw body is sent under, how a test
+// serves an error body of its own making (one that echoes the token, say).
+func (s *Server) OverrideStatus(pathSuffix string, status int, body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.overrides == nil {
+		s.overrides = map[string]override{}
+	}
+	s.overrides[pathSuffix] = override{status: status, body: body}
+}
+
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -131,6 +155,18 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	if s.expired && r.URL.Query().Get("offset") != "" {
 		writeError(w, http.StatusBadRequest, "offset: Invalid offset")
 		return
+	}
+	for suffix, o := range s.overrides {
+		later := strings.HasPrefix(suffix, "offset:")
+		if later && r.URL.Query().Get("offset") == "" {
+			continue
+		}
+		if strings.HasSuffix(r.URL.Path, strings.TrimPrefix(suffix, "offset:")) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(o.status)
+			_, _ = w.Write([]byte(o.body))
+			return
+		}
 	}
 	s.mux.ServeHTTP(w, r)
 }

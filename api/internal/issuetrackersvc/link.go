@@ -98,6 +98,13 @@ func (s *Service) LinkRepo(ctx context.Context, userID, repoID, connID uuid.UUID
 		if crow.AccountID != account.ID {
 			return errAccountChanged()
 		}
+		// The project and tag were validated in the workspace the connection had when this
+		// call read it. A reconnect to another workspace of the same account (allowed while
+		// nothing is linked) can land before the lock, and a link to the old workspace's
+		// project could then never be changed or removed.
+		if crow.WorkspaceID != row.WorkspaceID {
+			return conflict("the connection moved to another workspace while this repo was being linked; reconnect and link again")
+		}
 		stores, err := q.RepoStoresIssueNumber(ctx, repoID)
 		if err != nil {
 			return err

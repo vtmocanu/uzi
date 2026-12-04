@@ -32,6 +32,9 @@ type fakeQuerier struct {
 	repos map[uuid.UUID]*fakeRepo // link-side state; see link_fake_test.go
 	// deleteErr, when set, is what DeleteIssueTrackerConnectionForUser answers.
 	deleteErr error
+	// beforeShareLock, when set, runs just before LockIssueTrackerConnectionForShareForUser
+	// reads the row: where a test lands a reconnect between a link's check and its lock.
+	beforeShareLock func()
 }
 
 func (f *fakeQuerier) UpsertIssueTrackerConnection(_ context.Context, a store.UpsertIssueTrackerConnectionParams) (store.IssueTrackerConnection, error) {

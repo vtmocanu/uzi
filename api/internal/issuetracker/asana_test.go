@@ -156,8 +156,22 @@ func TestAsanaVerifyTokenRejectsAndRedacts(t *testing.T) {
 	if err == nil || forge.Class(err) != forge.ErrorClassAuth {
 		t.Fatalf("a bad token: %v (class %v)", err, forge.Class(err))
 	}
-	if strings.Contains(err.Error(), bad) {
-		t.Errorf("the token is in the error: %v", err)
+
+	// The scrub itself: Asana's 401 body echoes the submitted token next to a marker.
+	// The marker must survive (the message is not dropped), the token must not.
+	good := asanatest.NewServer(t)
+	good.OverrideStatus("/users/me", http.StatusUnauthorized,
+		`{"errors":[{"message":"Not Authorized: marker-kept token `+good.Token+` was rejected"}]}`)
+	d, err = buildAsana(Options{BaseURL: good.URL, Token: good.Token}, good.Client().Transport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = d.VerifyToken(context.Background())
+	if err == nil || forge.Class(err) != forge.ErrorClassAuth {
+		t.Fatalf("an echoed token: %v (class %v)", err, forge.Class(err))
+	}
+	if !strings.Contains(err.Error(), "marker-kept") || strings.Contains(err.Error(), good.Token) {
+		t.Errorf("the error must keep the marker and drop the token: %v", err)
 	}
 }
 
@@ -455,6 +469,49 @@ func TestAsanaPagingFollowsCursorsAndFailsOnAnExpiredOffset(t *testing.T) {
 	}
 }
 
+// A 200 that does not carry a data array is not an empty listing, and a next_page without an
+// offset is not the last page: either would let linked sync evict tasks Asana never
+// confirmed gone. Only data [] with next_page null is an empty tag (review of #4993).
+func TestAsanaListingRejectsAnUnusableAnswer(t *testing.T) {
+	list := func(f *asanaFix) ([]issuesource.StatedIssue, error) {
+		return f.drv.ListIssuesWithState(context.Background(), asanaForgeID, forge.ListIssuesOptions{Labels: []string{"uzi"}})
+	}
+	for _, c := range []struct{ name, body string }{
+		{"no data member", `{"next_page":null}`},
+		{"null data", `{"data":null,"next_page":null}`},
+		{"next_page without an offset", `{"data":[],"next_page":{}}`},
+		{"next_page with an empty offset", `{"data":[],"next_page":{"offset":""}}`},
+		{"next_page with a null offset", `{"data":[],"next_page":{"offset":null}}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newAsanaFix(t)
+			f.task("kept")
+			f.srv.Override("/tags/"+f.tag+"/tasks", c.body)
+			if got, err := list(f); err == nil {
+				t.Errorf("listed %d issues from %s without an error", len(got), c.body)
+			}
+		})
+	}
+	// A later page whose next_page has no offset fails as an unusable cursor, not as a
+	// walk that spins on an empty offset until the page ceiling.
+	t.Run("a later page's next_page without an offset", func(t *testing.T) {
+		f := newAsanaFix(t)
+		for i := 0; i < 150; i++ {
+			f.task(fmt.Sprintf("t%03d", i))
+		}
+		f.srv.Override("offset:/tags/"+f.tag+"/tasks", `{"data":[],"next_page":{}}`)
+		_, err := list(f)
+		if err == nil || !strings.Contains(err.Error(), "unusable paging offset") || errors.Is(err, errPageCeiling) {
+			t.Errorf("later page: %v", err)
+		}
+	})
+	f := newAsanaFix(t)
+	f.srv.Override("/tags/"+f.tag+"/tasks", `{"data":[],"next_page":null}`)
+	if got, err := list(f); err != nil || len(got) != 0 {
+		t.Errorf("an explicit empty listing: %v, %d issues", err, len(got))
+	}
+}
+
 // The ceilings count every task the tag lists, before the project filter (PRD #4765 A7), and
 // fail the pass instead of returning part of it.
 func TestAsanaCeilingsCountBeforeTheProjectFilter(t *testing.T) {
@@ -727,10 +784,18 @@ func TestAsanaListLabels(t *testing.T) {
 // A server error never carries the token, whatever form it echoes it in.
 func TestAsanaErrorsNeverCarryTheToken(t *testing.T) {
 	f := newAsanaFix(t)
-	var _ = http.StatusOK
-	d := f.build(t, Options{BaseURL: f.srv.URL, Token: f.srv.Token + "z", Workspace: f.srv.WorkspaceGID})
-	_, err := d.ListProjects(context.Background())
-	if err == nil || strings.Contains(err.Error(), f.srv.Token) {
-		t.Fatalf("err = %v", err)
+	for name, echo := range map[string]string{
+		"bare":   f.srv.Token,
+		"bearer": "Bearer " + f.srv.Token,
+		"quoted": `\"` + f.srv.Token + `\"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f.srv.OverrideStatus("/projects", http.StatusBadRequest,
+				`{"errors":[{"message":"marker-kept bad request `+echo+` end"}]}`)
+			_, err := f.drv.ListProjects(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "marker-kept") || strings.Contains(err.Error(), f.srv.Token) {
+				t.Fatalf("err = %v", err)
+			}
+		})
 	}
 }

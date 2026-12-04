@@ -32,6 +32,18 @@ CREATE TABLE issue_tracker_task_refs (
 
 -- +goose Down
 DROP TABLE issue_tracker_task_refs;
+-- A repo linked to an Asana connection names it through repos.issue_tracker_connection_id
+-- (NO ACTION), and a link cannot be removed through the product, so the rollback unlinks
+-- those repos itself: all six link columns together, as repos_issue_tracker_link_shape
+-- requires. Their cached Asana issues stay, with their keys, as plain rows.
+UPDATE repos
+SET issue_tracker_connection_id = NULL,
+    issue_tracker_project_id    = NULL,
+    issue_tracker_project_short = NULL,
+    eligibility_tag_id          = NULL,
+    eligibility_tag_name        = NULL,
+    issue_tracker_linked_at     = NULL
+WHERE issue_tracker_connection_id IN (SELECT id FROM issue_tracker_connections WHERE kind = 'asana');
 DELETE FROM issue_tracker_connections WHERE kind = 'asana';
 ALTER TABLE issue_tracker_connections DROP CONSTRAINT issue_tracker_connections_asana_workspace;
 ALTER TABLE issue_tracker_connections DROP COLUMN workspace_id;
