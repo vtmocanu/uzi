@@ -1422,7 +1422,12 @@ func evCheckObservations(res *evCompareResult, a, b *evLogRun, mode string) {
 		}
 		got := map[string]int{}
 		for _, l := range run.timings {
-			got[evLineKey(l, " n=")]++
+			k, ok := evObsKey(l)
+			if !ok {
+				res.fail("side %s: unparseable TIMING line %.100q", name, l)
+				continue
+			}
+			got[k]++
 		}
 		for _, k := range evSortedKeys(want) {
 			if got[k] != want[k] {
@@ -1436,27 +1441,16 @@ func evCheckObservations(res *evCompareResult, a, b *evLogRun, mode string) {
 		}
 		rs := reqSets{rel: map[string]bool{}, sup: map[string]bool{}}
 		for _, l := range run.requests {
-			f := strings.Fields(l)
-			if len(f) < 3 {
+			k, ok := evObsKey(l)
+			if !ok {
 				res.fail("side %s: unparseable REQUEST line %.100q", name, l)
 				continue
 			}
-			// The phase field carries the optional UZI_EVIDENCE_LABEL prefix.
-			phase := ""
-			for _, p := range []string{"rel-base", "rel-idx"} {
-				if strings.HasSuffix(f[1], p) {
-					phase = p
-				}
-			}
-			if phase == "" {
-				res.fail("side %s: REQUEST line with unknown phase %q", name, f[1])
-				continue
-			}
+			k = strings.TrimPrefix(k, "REQUEST ")
 			set := rs.rel
-			if strings.HasSuffix(f[2], "-only") {
+			if strings.HasSuffix(k, "-only") {
 				set = rs.sup
 			}
-			k := phase + " " + f[2]
 			if set[k] {
 				res.fail("side %s: duplicate REQUEST line for %s", name, k)
 			}
@@ -1484,33 +1478,57 @@ func evCheckObservations(res *evCompareResult, a, b *evLogRun, mode string) {
 	}
 }
 
-// evSideBySide pairs the two sides' TIMING and REQUEST lines by their leading identity.
+// evObsKey is the identity of a TIMING or REQUEST line with the optional UZI_EVIDENCE_LABEL
+// prefix removed from its phase field (measure and timeRequests both prepend it):
+// "TIMING <phase> <workload> mode=<mode>" or "REQUEST <phase> <workload>". ok is false for a line
+// of another shape or phase.
+func evObsKey(line string) (string, bool) {
+	f := strings.Fields(line)
+	if len(f) < 3 || (f[0] != "TIMING" && f[0] != "REQUEST") {
+		return "", false
+	}
+	phase := ""
+	for _, p := range []string{"rel-base", "rel-idx"} {
+		if strings.HasSuffix(f[1], p) {
+			phase = p
+		}
+	}
+	if phase == "" {
+		return "", false
+	}
+	k := f[0] + " " + phase + " " + f[2]
+	if f[0] == "TIMING" {
+		if len(f) < 4 || !strings.HasPrefix(f[3], "mode=") {
+			return "", false
+		}
+		k += " " + f[3]
+	}
+	return k, true
+}
+
+// evSideBySide pairs the two sides' TIMING and REQUEST lines by evObsKey, so two differently
+// labelled logs still pair. It runs only after evCheckObservations passed, so every key parses.
 func evSideBySide(a, b *evLogRun) []string {
 	var out []string
-	pair := func(la, lb []string, cut string) {
+	pair := func(la, lb []string) {
 		idx := map[string]string{}
 		for _, l := range lb {
-			idx[evLineKey(l, cut)] = l
+			k, _ := evObsKey(l)
+			idx[k] = l
 		}
 		for _, l := range la {
 			out = append(out, "A "+l)
-			if m, ok := idx[evLineKey(l, cut)]; ok {
+			k, _ := evObsKey(l)
+			if m, ok := idx[k]; ok {
 				out = append(out, "B "+m)
 			} else {
 				out = append(out, "B (no matching line)")
 			}
 		}
 	}
-	pair(a.timings, b.timings, " n=")
-	pair(a.requests, b.requests, " n=")
+	pair(a.timings, b.timings)
+	pair(a.requests, b.requests)
 	return out
-}
-
-func evLineKey(line, cut string) string {
-	if i := strings.Index(line, cut); i >= 0 {
-		return line[:i]
-	}
-	return line
 }
 
 // ---- unit tests ----
@@ -2629,10 +2647,26 @@ func TestEvidenceStatsCheckCompareObservations(t *testing.T) {
 	evExpectFailure(t, "side b missing a reliability request", repeat(a, evDropLines(b, "REQUEST rel-idx ")), "reliability REQUEST lines differ")
 	evExpectFailure(t, "side b with a duplicated request",
 		repeat(a, strings.Replace(b, "EVIDENCE-RUN COMPLETE", "REQUEST rel-base rel-owner-30d-harness n=20\nEVIDENCE-RUN COMPLETE", 1)), "side b: duplicate REQUEST line for rel-base rel-owner-30d-harness")
-	// A labelled run (UZI_EVIDENCE_LABEL prefixes the REQUEST phase) still classifies its lines.
-	labelled := strings.ReplaceAll(b, "REQUEST rel-", "REQUEST cand-rel-")
-	if res := repeat(a, labelled); len(res.Failures) != 0 {
-		t.Errorf("a labelled REQUEST phase must pass: %v", res.Failures)
+	// UZI_EVIDENCE_LABEL prefixes the phase of both TIMING and REQUEST lines. Two logs labelled
+	// differently still validate, and every observation pairs with its counterpart.
+	label := func(text, l string) string {
+		text = strings.ReplaceAll(text, "TIMING rel-", "TIMING "+l+"rel-")
+		return strings.ReplaceAll(text, "REQUEST rel-", "REQUEST "+l+"rel-")
+	}
+	la, lb := label(a, "one-"), label(b, "two-")
+	res := repeat(la, lb)
+	if len(res.Failures) != 0 {
+		t.Fatalf("differently labelled logs must pass: %v", res.Failures)
+	}
+	parsed := evParseEvidenceLog(la)
+	if want := 2 * (len(parsed.timings) + len(parsed.requests)); len(res.Side) != want {
+		t.Errorf("side-by-side has %d lines, want %d", len(res.Side), want)
+	}
+	for _, l := range res.Side {
+		if strings.Contains(l, "no matching line") {
+			t.Errorf("an observation did not pair across differently labelled logs: %v", res.Side)
+			break
+		}
 	}
 
 	// Historical: the base carries no supporting evidence, the candidate must carry both classes.
