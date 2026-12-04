@@ -56,9 +56,10 @@ ORDER BY p.user_id
 LIMIT @page::int;
 
 -- name: GetSlackDigestCutoff :one
--- The data cutoff of the next digest: claimed_at of the owner's latest POSTED digest (the previous
--- digest's data window ended there). No row (pgx.ErrNoRows) = no digest was ever posted (the caller
--- falls back to 24 hours).
+-- The data cutoff of the next digest: claimed_at of the owner's latest POSTED digest. The previous
+-- digest's data window ended digestWindowLag before it, so the caller subtracts the same lag to start
+-- the next window there. No row (pgx.ErrNoRows) = no digest was ever posted (the caller falls back to
+-- 24 hours).
 SELECT s.claimed_at
 FROM slack_scheduled_sends s
 WHERE s.user_id = @user_id::uuid AND s.kind = 'digest' AND s.state = 'posted'

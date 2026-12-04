@@ -84,8 +84,8 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 // One policy decides the route. An automation notification under Digest only goes to route digest
 // whatever the quiet window (window_end NULL, reason preference_digest); the read that failed gives
 // the defaults, which never say Digest only and carry no quiet window, so such a notice posts at once
-// (a failed read never holds a post). Any other notification waits only inside a quiet window, on route quiet (reason
-// preference_quiet), and posts outside one.
+// (a failed read never holds a post). Any other notification waits only inside a quiet window, on
+// route quiet (reason preference_quiet), and posts outside one.
 //
 // The row (key notif:<id>, class automation, the kind and run the render carried, never the
 // notifications row, which may be pruned before the drain) is written by DeferSlackItem for a

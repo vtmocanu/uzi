@@ -41,8 +41,10 @@ const (
 	digestReadTimeout = time.Minute
 	// digestWindowLag is how far both edges of a digest's data window sit behind the claim's own
 	// claimed_at. A run's finished_at is the start time of the transaction that finished it (now()),
-	// and a schedule fire's fired_at is read from the Go clock before its insert commits: either can be
-	// stamped before this claim yet commit after the window's reads ran, so a window that ended at
+	// and a schedule fire's fired_at is read from the API's Go clock just before the UPDATE of
+	// run_schedules.last_fire commits (so clock skew between the API host and the database also eats
+	// into the margin): either can be stamped before this claim yet commit after the window's reads
+	// ran, so a window that ended at
 	// claimed_at would miss it, and the next window (which starts at that claimed_at) would miss it
 	// too. Ending every window G behind its claim and starting the next one G behind the previous
 	// claim keeps the windows contiguous and leaves a transaction up to G long time to commit before

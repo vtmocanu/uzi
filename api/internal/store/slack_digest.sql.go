@@ -49,9 +49,10 @@ ORDER BY s.claimed_at DESC, s.id DESC
 LIMIT 1
 `
 
-// The data cutoff of the next digest: claimed_at of the owner's latest POSTED digest (the previous
-// digest's data window ended there). No row (pgx.ErrNoRows) = no digest was ever posted (the caller
-// falls back to 24 hours).
+// The data cutoff of the next digest: claimed_at of the owner's latest POSTED digest. The previous
+// digest's data window ended digestWindowLag before it, so the caller subtracts the same lag to start
+// the next window there. No row (pgx.ErrNoRows) = no digest was ever posted (the caller falls back to
+// 24 hours).
 func (q *Queries) GetSlackDigestCutoff(ctx context.Context, userID uuid.UUID) (pgtype.Timestamptz, error) {
 	row := q.db.QueryRow(ctx, getSlackDigestCutoff, userID)
 	var claimed_at pgtype.Timestamptz
