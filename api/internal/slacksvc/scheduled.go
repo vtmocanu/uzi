@@ -373,9 +373,9 @@ func (s *scheduler) retain(ctx context.Context, what string, fn func(context.Con
 	return true
 }
 
-// selectFlush offers the owners whose quiet window is over and whose slot is claimable, in the
-// query's rotation order (least recently checked first, then oldest slot), at most schedFlushBatch of
-// them; the rest roll to the next tick.
+// selectFlush takes up to schedFlushBatch owners whose quiet window is over and whose slot is
+// claimable, chosen in the query's rotation order (least recently checked first, then oldest slot),
+// and offers them oldest slot first (the order the query returns); the rest roll to the next tick.
 func (s *scheduler) selectFlush(ctx context.Context) {
 	sctx, cancel := context.WithTimeout(ctx, schedStoreTimeout)
 	defer cancel()
