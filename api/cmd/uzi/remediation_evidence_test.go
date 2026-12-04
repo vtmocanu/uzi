@@ -569,12 +569,20 @@ func TestRemediationEvidenceTUIPane(t *testing.T) {
 		for name, r := range map[string]apitypes.RunDTO{
 			"finding_on_source":              withUUID(activeRemediationRun("finding_on_source", long)),
 			"restricted_root_on_related_tip": withUUID(activeRemediationRun("restricted_root_on_related_tip", long)),
+			"no_reason":                      withUUID(activeRemediationRun("", nil)),
 		} {
-			out := stripANSI(remediationPane(t, r, 60, 40))
+			lines := strings.Split(stripANSI(remediationPane(t, r, 60, 40)), "\n")
+			if len(lines) > 40 {
+				lines = lines[:40]
+			}
+			out := strings.Join(lines, "\n")
 			for _, w := range []string{pointer, cancelFirst, "esc back"} {
 				if !strings.Contains(out, w) {
 					t.Errorf("%s: 60x40 pane missing %q:\n%s", name, w, out)
 				}
+			}
+			if strings.Index(out, pointer) > strings.Index(out, cancelFirst) {
+				t.Errorf("%s: pointer is not above the Cancel row:\n%s", name, out)
 			}
 		}
 	})
