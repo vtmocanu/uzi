@@ -191,13 +191,19 @@ func TestSlackNotifyPrefsLiveDB(t *testing.T) {
 		_, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Outcome: txt(apitypes.SlackNotifyOff)})
 		checkViolation(t, "update outcome=off", err)
 
-		// automation admits digest_only at the store: the API refuses it until #4850.
-		row, err := q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Automation: txt(apitypes.SlackNotifyDigestOnly)})
+		// automation = digest_only needs a digest time (the M2 table CHECK): alone it is refused,
+		// beside a digest time in the same call it is admitted.
+		_, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Automation: txt(apitypes.SlackNotifyDigestOnly)})
+		checkViolation(t, "automation=digest_only without a digest time", err)
+		row, err := q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{
+			UserID: u, Automation: txt(apitypes.SlackNotifyDigestOnly), SetDigest: true,
+			DigestAt: pgtype.Time{Microseconds: (8*3600 + 30*60) * 1_000_000, Valid: true},
+		})
 		if err != nil {
-			t.Fatalf("automation=digest_only must be admitted: %v", err)
+			t.Fatalf("automation=digest_only beside a digest time must be admitted: %v", err)
 		}
-		if row.Automation != apitypes.SlackNotifyDigestOnly {
-			t.Fatalf("automation = %q, want digest_only", row.Automation)
+		if row.Automation != apitypes.SlackNotifyDigestOnly || !row.DigestAt.Valid {
+			t.Fatalf("automation/digest_at = %q/%v, want digest_only with a digest time", row.Automation, row.DigestAt)
 		}
 	})
 

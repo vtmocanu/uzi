@@ -2563,6 +2563,8 @@ type SlackNotifyPref struct {
 	QuietStart            pgtype.Time        `json:"quiet_start"`
 	QuietEnd              pgtype.Time        `json:"quiet_end"`
 	DecisionsRespectQuiet bool               `json:"decisions_respect_quiet"`
+	DigestAt              pgtype.Time        `json:"digest_at"`
+	DigestSetAt           pgtype.Timestamptz `json:"digest_set_at"`
 }
 
 type SlackRunMessage struct {
@@ -2608,6 +2610,7 @@ type SlackScheduledSend struct {
 	ListedDecisions  []uuid.UUID        `json:"listed_decisions"`
 	OverflowReported int32              `json:"overflow_reported"`
 	SentAt           pgtype.Timestamptz `json:"sent_at"`
+	OverflowItemID   pgtype.UUID        `json:"overflow_item_id"`
 }
 
 type TaskReview struct {

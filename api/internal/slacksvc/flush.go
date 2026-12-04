@@ -428,8 +428,14 @@ func (n *Notifier) flushSummary(ctx context.Context, ev schedEvent, channel, sla
 		})
 		return
 	}
+	if sum.overflow > 0 && sum.overflowID == uuid.Nil {
+		// A count with no counter row to subtract it from would be reported again by every send.
+		failBeforeCall("mark the quiet-hours summary started", errors.New("overflow count without its counter row"))
+		return
+	}
 	started, err := qs.MarkSlackSendStarted(ctx, store.MarkSlackSendStartedParams{
 		ID: id, Boot: s.boot, ListedDecisions: sum.listed, OverflowReported: sum.overflow,
+		OverflowItemID: pgtype.UUID{Bytes: sum.overflowID, Valid: sum.overflowID != uuid.Nil},
 	})
 	if err != nil {
 		failBeforeCall("mark the quiet-hours summary started", err)
@@ -513,6 +519,9 @@ type summary struct {
 	// listed are the decision rows the lines carry; overflow is the folded count the message reports.
 	listed   []uuid.UUID
 	overflow int32
+	// overflowID is the counter row the overflow count was read from (uuid.Nil when none): the
+	// claim records it, and the finish and recovery subtract the reported count from that row only.
+	overflowID uuid.UUID
 	// empty is true when nothing survived revalidation (no decision line and no other line).
 	empty bool
 }
@@ -573,9 +582,11 @@ func (n *Notifier) buildSummary(ctx context.Context, ev schedEvent, items []stor
 
 	var survivors []string
 	var overflow int32
+	var overflowID uuid.UUID
 	for _, it := range items {
 		if it.Class == "overflow" {
 			overflow += it.Folded
+			overflowID = it.ID
 			continue
 		}
 		text, ok, err := n.itemSummaryLine(ctx, ev.owner, it, cache, base)
@@ -587,7 +598,7 @@ func (n *Notifier) buildSummary(ctx context.Context, ev schedEvent, items []stor
 		}
 	}
 
-	sum := summary{overflow: overflow, empty: len(dlines) == 0 && len(survivors) == 0}
+	sum := summary{overflow: overflow, overflowID: overflowID, empty: len(dlines) == 0 && len(survivors) == 0}
 	for _, d := range dlines {
 		if len(sum.lines) >= summaryMaxLines {
 			sum.more++

@@ -35,6 +35,7 @@ WITH c AS (
           AND x.consumed_at IS NULL AND x.summary_claim_id IS NULL
           AND x.class NOT IN ('decision', 'overflow')
           AND (x.window_end IS NULL OR x.window_end <= $5::timestamptz)
+          AND ($2::text <> 'digest' OR x.created_at >= now() - interval '7 days')
         ORDER BY x.created_at
         FOR UPDATE
     )
@@ -66,7 +67,9 @@ type ClaimAndOwnSlackSendRow struct {
 // conflict-update, so no row comes back (pgx.ErrNoRows = not eligible: the statement owns nothing).
 // Ownership: the claim stamps summary_claim_id on this user's unconsumed, unowned, non-decision,
 // non-overflow rows of the kind's route (digest -> 'digest', else 'quiet', as the finishes derive it)
-// whose window_end is NULL or <= @slot_end, taking each row with a plain
+// whose window_end is NULL or <= @slot_end (a digest claim also skips rows created 7 or more days
+// before the claim: claim time is the retention boundary, a row the claim owns is never expired
+// afterwards), taking each row with a plain
 // FOR UPDATE (never SKIP LOCKED: a claim must not leave an eligible row behind). Returns the claim
 // id, its attempt number, claimed_at and the owned row ids (an empty array when nothing was owned).
 // The ownership UPDATE joins the claim through FROM c, so with no claim row it touches nothing.
@@ -322,7 +325,8 @@ WITH up AS (
         CASE WHEN $3::text = 'decision' THEN 'pending' END
     )
     ON CONFLICT (user_id, item_key) WHERE consumed_at IS NULL DO UPDATE
-        SET created_at = now(), window_end = EXCLUDED.window_end, kind = EXCLUDED.kind, summary_claim_id = NULL
+        SET created_at = now(), window_end = EXCLUDED.window_end, kind = EXCLUDED.kind,
+            route = EXCLUDED.route, summary_claim_id = NULL
         WHERE d.class NOT IN ('decision', 'overflow')
     RETURNING d.id, (d.xmax = 0) AS inserted
 ), owned AS (
@@ -342,13 +346,25 @@ WITH up AS (
           ORDER BY y.created_at DESC, y.id DESC
           OFFSET GREATEST(199 - (SELECT owned.n FROM owned), 0)
       )
-    RETURNING x.id, x.route
+    RETURNING x.id, x.route, x.created_at
 ), folded AS (
-    SELECT del.route, count(*)::int AS n FROM del GROUP BY del.route
+    SELECT del.route,
+           (count(*) FILTER (WHERE NOT (del.route = 'digest' AND del.created_at < now() - interval '7 days')))::int AS n,
+           min(del.created_at) FILTER (WHERE NOT (del.route = 'digest' AND del.created_at < now() - interval '7 days')) AS oldest
+    FROM del GROUP BY del.route
 ), ovf AS (
-    INSERT INTO slack_deferred_items AS o (user_id, class, item_key, route, kind, folded)
-    SELECT $1::uuid, 'overflow', 'overflow:' || f.route, f.route, 'overflow', f.n FROM folded f
-    ON CONFLICT (user_id, item_key) WHERE consumed_at IS NULL DO UPDATE SET folded = o.folded + EXCLUDED.folded
+    INSERT INTO slack_deferred_items AS o (user_id, class, item_key, route, kind, folded, created_at)
+    SELECT $1::uuid, 'overflow', 'overflow:' || f.route, f.route, 'overflow', f.n,
+           CASE WHEN f.route = 'digest' THEN f.oldest ELSE now() END
+    FROM folded f
+    WHERE f.n > 0
+    ON CONFLICT (user_id, item_key) WHERE consumed_at IS NULL DO UPDATE SET
+        folded = o.folded + EXCLUDED.folded,
+        created_at = CASE WHEN o.route = 'digest'
+                          THEN (CASE WHEN o.folded = 0 THEN EXCLUDED.created_at
+                                     ELSE LEAST(o.created_at, EXCLUDED.created_at) END)
+                          ELSE o.created_at END
+    WHERE NOT (o.route = 'digest' AND o.folded > 0 AND o.created_at < now() - interval '7 days')
     RETURNING o.id
 )
 SELECT up.id, up.inserted FROM up
@@ -371,7 +387,9 @@ type DeferSlackItemRow struct {
 
 // Defer one item into the owner's quiet-hours summary AND hold the per-user bound, in ONE
 // statement. (1) Upsert the row: a repeated key refreshes created_at, window_end and kind and
-// releases any send's ownership (latest wins; a crashed owner is released), but a repeated DECISION (or
+// releases any send's ownership and moves the row to the latest route (latest wins; a crashed owner
+// is released; a notice deferred to quiet hours and again to the digest ends on the digest), but a
+// repeated DECISION (or
 // overflow) key writes nothing and returns no row (pgx.ErrNoRows = already deferred: hold). The
 // conflict target is the live-key partial unique index. (2) When a COUNTED row was INSERTED (a new
 // key whose class is neither decision nor overflow; a refreshed key or a decision or overflow row
@@ -383,6 +401,13 @@ type DeferSlackItemRow struct {
 // victim; the DELETE repeats user, unowned and unconsumed so a row that moved is never removed.
 // Decision and overflow rows are never counted or evicted. (3) The deleted rows are added, per
 // route, to the never-owned overflow:<route> row. Returns the row's id and whether it was inserted.
+// DIGEST route: a digest row older than 7 days is past its retention, so a victim that old is
+// evicted but NOT counted, and a digest counter's created_at is the age of the OLDEST notice it
+// counts (a counter at folded = 0 takes the new fold's age; an insert uses the oldest counted
+// victim). A digest counter whose oldest counted notice is 7 or more days old takes no further
+// folds (its conflict arm writes nothing; ListSlackOwnedItems stops rendering it and the gated sweep
+// deletes it, after which the next fold inserts a new counter, a new id). Quiet counters keep their
+// created_at. The 7-day literal is the same one the claim, the render and the sweep use.
 // The statement assumes the caller issues deferrals for one owner one at a time (the notifier drain
 // is a single goroutine); two overlapping deferrals could each leave an extra row until the next
 // deferral or RepairSlackDeferredBound.
@@ -415,7 +440,8 @@ WITH settled AS (
     WHERE EXISTS (SELECT 1 FROM settled)
        OR NOT EXISTS (SELECT 1 FROM notifications n0 WHERE n0.id = $2::uuid)
     ON CONFLICT (user_id, item_key) WHERE consumed_at IS NULL DO UPDATE
-        SET created_at = now(), window_end = EXCLUDED.window_end, kind = EXCLUDED.kind, summary_claim_id = NULL
+        SET created_at = now(), window_end = EXCLUDED.window_end, kind = EXCLUDED.kind,
+            route = EXCLUDED.route, summary_claim_id = NULL
         WHERE d.class NOT IN ('decision', 'overflow')
     RETURNING d.id, (d.xmax = 0) AS inserted
 ), owned AS (
@@ -435,13 +461,25 @@ WITH settled AS (
           ORDER BY y.created_at DESC, y.id DESC
           OFFSET GREATEST(199 - (SELECT owned.n FROM owned), 0)
       )
-    RETURNING x.id, x.route
+    RETURNING x.id, x.route, x.created_at
 ), folded AS (
-    SELECT del.route, count(*)::int AS n FROM del GROUP BY del.route
+    SELECT del.route,
+           (count(*) FILTER (WHERE NOT (del.route = 'digest' AND del.created_at < now() - interval '7 days')))::int AS n,
+           min(del.created_at) FILTER (WHERE NOT (del.route = 'digest' AND del.created_at < now() - interval '7 days')) AS oldest
+    FROM del GROUP BY del.route
 ), ovf AS (
-    INSERT INTO slack_deferred_items AS o (user_id, class, item_key, route, kind, folded)
-    SELECT $3::uuid, 'overflow', 'overflow:' || f.route, f.route, 'overflow', f.n FROM folded f
-    ON CONFLICT (user_id, item_key) WHERE consumed_at IS NULL DO UPDATE SET folded = o.folded + EXCLUDED.folded
+    INSERT INTO slack_deferred_items AS o (user_id, class, item_key, route, kind, folded, created_at)
+    SELECT $3::uuid, 'overflow', 'overflow:' || f.route, f.route, 'overflow', f.n,
+           CASE WHEN f.route = 'digest' THEN f.oldest ELSE now() END
+    FROM folded f
+    WHERE f.n > 0
+    ON CONFLICT (user_id, item_key) WHERE consumed_at IS NULL DO UPDATE SET
+        folded = o.folded + EXCLUDED.folded,
+        created_at = CASE WHEN o.route = 'digest'
+                          THEN (CASE WHEN o.folded = 0 THEN EXCLUDED.created_at
+                                     ELSE LEAST(o.created_at, EXCLUDED.created_at) END)
+                          ELSE o.created_at END
+    WHERE NOT (o.route = 'digest' AND o.folded > 0 AND o.created_at < now() - interval '7 days')
     RETURNING o.id
 )
 SELECT up.id, up.inserted FROM up
@@ -547,12 +585,14 @@ WITH v AS MATERIALIZED (
     SELECT x.id FROM slack_deferred_items x
     JOIN users u ON u.id = x.user_id
     WHERE x.consumed_at IS NULL AND x.summary_claim_id IS NULL AND x.class <> 'decision'
+      AND ($1::boolean OR x.class <> 'overflow')
       AND ((x.created_at < now() - interval '7 days'
             AND NOT (u.is_active = true AND u.slack_notify = true
                      AND u.slack_link_confirmed_at IS NOT NULL AND u.slack_resolved_id IS NOT NULL))
-           OR x.first_failed_at < now() - interval '7 days')
+           OR x.first_failed_at < now() - interval '7 days'
+           OR (x.route = 'digest' AND x.created_at < now() - interval '7 days'))
     ORDER BY x.created_at
-    LIMIT $1::int
+    LIMIT $2::int
     FOR UPDATE OF x SKIP LOCKED
 )
 DELETE FROM slack_deferred_items d
@@ -560,14 +600,27 @@ USING v
 WHERE d.id = v.id AND d.consumed_at IS NULL AND d.summary_claim_id IS NULL
 `
 
+type DeleteExpiredSlackDeferredItemsParams struct {
+	IncludeOverflow bool  `json:"include_overflow"`
+	Lim             int32 `json:"lim"`
+}
+
 // Retention, part two: delete up to @lim UNCONSUMED, UNOWNED, non-decision rows that expired: older
 // than 7 days for an owner who is currently undeliverable, or whose first_failed_at is more than 7
 // days old. A row a send owns (summary_claim_id set) and every decision row are never deleted
-// here: a pending decision is deleted only after it is consumed. The victims are selected FOR UPDATE
+// here: a pending decision is deleted only after it is consumed. Two more arms (PRD #4850 M2): an
+// unowned, unconsumed DIGEST notice created 7 or more days ago is deleted whatever the owner's
+// state (digest retention; the in-app notification remains), and, only with @include_overflow, so is
+// a digest overflow counter whose oldest counted notice is that old. Overflow rows (every route) are
+// candidates ONLY when @include_overflow is true: the caller passes true only after a recovery pass
+// has succeeded in this process, because deleting a counter while a legacy claim (no
+// overflow_item_id) is unrecovered would let that claim's recovery subtract from a replacement. The
+// overflow filter sits inside the victim selection, so counters never use up the LIMIT when it is
+// false. The victims are selected FOR UPDATE
 // SKIP LOCKED (a MATERIALIZED CTE, so the LIMIT and the locks are evaluated once). Returns the rows
 // deleted.
-func (q *Queries) DeleteExpiredSlackDeferredItems(ctx context.Context, lim int32) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteExpiredSlackDeferredItems, lim)
+func (q *Queries) DeleteExpiredSlackDeferredItems(ctx context.Context, arg DeleteExpiredSlackDeferredItemsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteExpiredSlackDeferredItems, arg.IncludeOverflow, arg.Lim)
 	if err != nil {
 		return 0, err
 	}
@@ -578,7 +631,7 @@ const finishSlackSendAmbiguous = `-- name: FinishSlackSendAmbiguous :one
 WITH f AS (
     UPDATE slack_scheduled_sends s SET state = 'ambiguous'
     WHERE s.id = $1::uuid AND s.owner_instance = $2::uuid AND s.state = 'sending'
-    RETURNING s.id, s.user_id, s.kind, s.listed_decisions, s.overflow_reported
+    RETURNING s.id, s.user_id, s.kind, s.listed_decisions, s.overflow_reported, s.overflow_item_id
 ), con AS (
     UPDATE slack_deferred_items d SET consumed_at = now(), consumed_by = f.id
     FROM f
@@ -593,7 +646,7 @@ WITH f AS (
 ), ov AS (
     UPDATE slack_deferred_items d SET folded = GREATEST(d.folded - f.overflow_reported, 0)
     FROM f
-    WHERE d.user_id = f.user_id AND d.class = 'overflow' AND d.consumed_at IS NULL
+    WHERE d.id = f.overflow_item_id AND d.user_id = f.user_id AND d.class = 'overflow' AND d.consumed_at IS NULL
       AND d.route = CASE f.kind WHEN 'digest' THEN 'digest' ELSE 'quiet' END AND f.overflow_reported > 0
     RETURNING d.id
 )
@@ -615,7 +668,7 @@ type FinishSlackSendAmbiguousRow struct {
 
 // sending -> ambiguous (the outcome is unknown and is never retried): the same row effects as
 // FinishSlackSendPosted (consume the owned rows, summarize the listed decisions, subtract the
-// reported overflow count) without sent_at, because a lost summary is recoverable and a duplicate
+// reported overflow count from the row it read, same validating predicate) without sent_at, because a lost summary is recoverable and a duplicate
 // is not. Fenced on the claim id, boot id and the sending state. Returns fenced, consumed and
 // summarized counts.
 func (q *Queries) FinishSlackSendAmbiguous(ctx context.Context, arg FinishSlackSendAmbiguousParams) (FinishSlackSendAmbiguousRow, error) {
@@ -700,7 +753,7 @@ const finishSlackSendPosted = `-- name: FinishSlackSendPosted :one
 WITH f AS (
     UPDATE slack_scheduled_sends s SET state = 'posted', sent_at = now()
     WHERE s.id = $1::uuid AND s.owner_instance = $2::uuid AND s.state = 'sending'
-    RETURNING s.id, s.user_id, s.kind, s.listed_decisions, s.overflow_reported
+    RETURNING s.id, s.user_id, s.kind, s.listed_decisions, s.overflow_reported, s.overflow_item_id
 ), con AS (
     UPDATE slack_deferred_items d SET consumed_at = now(), consumed_by = f.id
     FROM f
@@ -715,7 +768,7 @@ WITH f AS (
 ), ov AS (
     UPDATE slack_deferred_items d SET folded = GREATEST(d.folded - f.overflow_reported, 0)
     FROM f
-    WHERE d.user_id = f.user_id AND d.class = 'overflow' AND d.consumed_at IS NULL
+    WHERE d.id = f.overflow_item_id AND d.user_id = f.user_id AND d.class = 'overflow' AND d.consumed_at IS NULL
       AND d.route = CASE f.kind WHEN 'digest' THEN 'digest' ELSE 'quiet' END AND f.overflow_reported > 0
     RETURNING d.id
 )
@@ -738,7 +791,9 @@ type FinishSlackSendPostedRow struct {
 // sending -> posted (sent_at = now()), fenced on the claim id, boot id and the sending state. In the
 // same statement: the owned rows are consumed (consumed_by = the claim), the decision rows the
 // message listed (listed_decisions) get summarized_at, and the reported overflow count is
-// subtracted from the owner's unconsumed overflow row of the claim's route (floor 0). Returns
+// subtracted (floor 0) from the overflow row the message READ (overflow_item_id), and only while
+// that row is still the owner's unconsumed overflow row of the claim's route: a counter deleted and
+// replaced while the send was in flight is never decremented by the earlier report. Returns
 // fenced (0 or 1), consumed and summarized counts.
 func (q *Queries) FinishSlackSendPosted(ctx context.Context, arg FinishSlackSendPostedParams) (FinishSlackSendPostedRow, error) {
 	row := q.db.QueryRow(ctx, finishSlackSendPosted, arg.ID, arg.Boot)
@@ -851,6 +906,8 @@ SELECT
     p.quiet_start AS quiet_start,
     p.quiet_end AS quiet_end,
     COALESCE(p.decisions_respect_quiet, false)::boolean AS decisions_respect_quiet,
+    p.digest_at AS digest_at,
+    p.digest_set_at AS digest_set_at,
     COALESCE(CASE WHEN u.slack_tz_for_id = u.slack_resolved_id AND u.slack_link_confirmed_at IS NOT NULL
                   THEN u.slack_tz END, '')::text AS fenced_tz,
     u.slack_tz_fetched_at AS slack_tz_fetched_at,
@@ -870,6 +927,8 @@ type GetSlackNotifyContextRow struct {
 	QuietStart            pgtype.Time        `json:"quiet_start"`
 	QuietEnd              pgtype.Time        `json:"quiet_end"`
 	DecisionsRespectQuiet bool               `json:"decisions_respect_quiet"`
+	DigestAt              pgtype.Time        `json:"digest_at"`
+	DigestSetAt           pgtype.Timestamptz `json:"digest_set_at"`
 	FencedTz              string             `json:"fenced_tz"`
 	SlackTzFetchedAt      pgtype.Timestamptz `json:"slack_tz_fetched_at"`
 	SlackTzForID          pgtype.Text        `json:"slack_tz_for_id"`
@@ -896,8 +955,9 @@ type GetSlackNotifyContextRow struct {
 //	counted rows        a user's unconsumed rows whose class is neither 'decision' nor 'overflow'.
 //
 // Everything the notifier reads once per drained event: the owner's preferences (the defaults when
-// no row exists: every class pings, no quiet hours), the fenced Slack time zone and the tz fetch
-// bookkeeping. fenced_tz is the cached zone ONLY while it was fetched for the current resolved id
+// no row exists: every class pings, no quiet hours, no digest), the fenced Slack time zone and the tz
+// fetch bookkeeping. digest_at / digest_set_at are the daily digest time and when it last changed
+// (NULL when there is no digest). fenced_tz is the cached zone ONLY while it was fetched for the current resolved id
 // AND the link is confirmed, else ” (the caller then falls back to UTC). No row (pgx.ErrNoRows)
 // = no such user.
 func (q *Queries) GetSlackNotifyContext(ctx context.Context, userID uuid.UUID) (GetSlackNotifyContextRow, error) {
@@ -911,6 +971,8 @@ func (q *Queries) GetSlackNotifyContext(ctx context.Context, userID uuid.UUID) (
 		&i.QuietStart,
 		&i.QuietEnd,
 		&i.DecisionsRespectQuiet,
+		&i.DigestAt,
+		&i.DigestSetAt,
 		&i.FencedTz,
 		&i.SlackTzFetchedAt,
 		&i.SlackTzForID,
@@ -921,7 +983,7 @@ func (q *Queries) GetSlackNotifyContext(ctx context.Context, userID uuid.UUID) (
 }
 
 const getSlackScheduledSend = `-- name: GetSlackScheduledSend :one
-SELECT id, user_id, kind, slot, state, attempts, owner_instance, claimed_at, send_started_at, listed_decisions, overflow_reported, sent_at FROM slack_scheduled_sends
+SELECT id, user_id, kind, slot, state, attempts, owner_instance, claimed_at, send_started_at, listed_decisions, overflow_reported, sent_at, overflow_item_id FROM slack_scheduled_sends
 WHERE user_id = $1::uuid AND kind = $2::text AND slot = $3::text
 `
 
@@ -949,6 +1011,7 @@ func (q *Queries) GetSlackScheduledSend(ctx context.Context, arg GetSlackSchedul
 		&i.ListedDecisions,
 		&i.OverflowReported,
 		&i.SentAt,
+		&i.OverflowItemID,
 	)
 	return i, err
 }
@@ -987,6 +1050,7 @@ FROM (
     JOIN slack_deferred_items v ON v.user_id = s.user_id AND v.class = 'overflow'
                                AND v.consumed_at IS NULL AND v.folded > 0
                                AND v.route = CASE s.kind WHEN 'digest' THEN 'digest' ELSE 'quiet' END
+                               AND NOT (v.route = 'digest' AND v.created_at < now() - interval '7 days')
     WHERE s.id = $1::uuid
 ) o
 ORDER BY (o.class = 'overflow'), o.created_at, o.id
@@ -1007,7 +1071,9 @@ type ListSlackOwnedItemsRow struct {
 // What a claimed send renders: the rows the claim owns (unconsumed, in creation order) followed by
 // the owner's unconsumed overflow row(s) of the claim's route that count a positive number of
 // dropped rows (folded is the count). The overflow row is read, never owned: the caller reports
-// the count it saw through MarkSlackSendStarted and only that much is subtracted at the finish.
+// the count it saw AND the row's id through MarkSlackSendStarted, and only that much is subtracted
+// from that exact row at the finish. A digest counter whose oldest counted notice is 7 or more days
+// old is not rendered (the gated sweep deletes it).
 func (q *Queries) ListSlackOwnedItems(ctx context.Context, claimID uuid.UUID) ([]ListSlackOwnedItemsRow, error) {
 	rows, err := q.db.Query(ctx, listSlackOwnedItems, claimID)
 	if err != nil {
@@ -1209,25 +1275,29 @@ func (q *Queries) MarkSlackDecisionStale(ctx context.Context, arg MarkSlackDecis
 const markSlackSendStarted = `-- name: MarkSlackSendStarted :execrows
 UPDATE slack_scheduled_sends
 SET state = 'sending', send_started_at = now(),
-    listed_decisions = COALESCE($1::uuid[], '{}'::uuid[]), overflow_reported = $2::int
-WHERE id = $3::uuid AND state = 'claimed' AND owner_instance = $4::uuid
+    listed_decisions = COALESCE($1::uuid[], '{}'::uuid[]), overflow_reported = $2::int,
+    overflow_item_id = $3::uuid
+WHERE id = $4::uuid AND state = 'claimed' AND owner_instance = $5::uuid
 `
 
 type MarkSlackSendStartedParams struct {
 	ListedDecisions  []uuid.UUID `json:"listed_decisions"`
 	OverflowReported int32       `json:"overflow_reported"`
+	OverflowItemID   pgtype.UUID `json:"overflow_item_id"`
 	ID               uuid.UUID   `json:"id"`
 	Boot             uuid.UUID   `json:"boot"`
 }
 
 // claimed -> sending, committed BEFORE the Slack call, fenced on this boot id; records what the
-// rendered message carries (the decision rows it lists and the overflow count). Returns the rows
+// rendered message carries (the decision rows it lists, the overflow count and the id of the
+// overflow row that count was read from; NULL id only with a zero count). Returns the rows
 // changed: 0 = the claim moved (recovery resolved it, another owner holds it): the caller aborts
 // without posting.
 func (q *Queries) MarkSlackSendStarted(ctx context.Context, arg MarkSlackSendStartedParams) (int64, error) {
 	result, err := q.db.Exec(ctx, markSlackSendStarted,
 		arg.ListedDecisions,
 		arg.OverflowReported,
+		arg.OverflowItemID,
 		arg.ID,
 		arg.Boot,
 	)
@@ -1351,7 +1421,7 @@ func (q *Queries) RecordSlackTZAttempt(ctx context.Context, arg RecordSlackTZAtt
 
 const recoverSlackSends = `-- name: RecoverSlackSends :one
 WITH stale AS MATERIALIZED (
-    SELECT s.id, s.state, s.user_id, s.kind, s.listed_decisions, s.overflow_reported
+    SELECT s.id, s.state, s.user_id, s.kind, s.listed_decisions, s.overflow_reported, s.overflow_item_id
     FROM slack_scheduled_sends s
     WHERE s.state IN ('claimed', 'sending')
       AND (s.owner_instance IS DISTINCT FROM $1::uuid
@@ -1383,16 +1453,23 @@ WITH stale AS MATERIALIZED (
     WHERE d.user_id = st.user_id AND d.class = 'decision' AND d.id = ANY (st.listed_decisions)
       AND d.summarized_at IS NULL
     RETURNING d.id
+), tgt AS (
+    SELECT COALESCE(st.overflow_item_id, cur.id) AS target_id, st.user_id,
+           CASE st.kind WHEN 'digest' THEN 'digest' ELSE 'quiet' END AS route, st.overflow_reported
+    FROM stale st JOIN am ON am.id = st.id
+    LEFT JOIN slack_deferred_items cur ON st.overflow_item_id IS NULL AND cur.user_id = st.user_id
+                                      AND cur.consumed_at IS NULL
+                                      AND cur.item_key = 'overflow:' || CASE st.kind WHEN 'digest' THEN 'digest' ELSE 'quiet' END
+    WHERE st.overflow_reported > 0
 ), ov AS (
     UPDATE slack_deferred_items d SET folded = GREATEST(d.folded - sub.n, 0)
     FROM (
-        SELECT st.user_id, CASE st.kind WHEN 'digest' THEN 'digest' ELSE 'quiet' END AS route,
-               sum(st.overflow_reported)::int AS n
-        FROM stale st JOIN am ON am.id = st.id
-        GROUP BY st.user_id, CASE st.kind WHEN 'digest' THEN 'digest' ELSE 'quiet' END
+        SELECT t.target_id, t.user_id, t.route, sum(t.overflow_reported)::int AS n
+        FROM tgt t WHERE t.target_id IS NOT NULL
+        GROUP BY t.target_id, t.user_id, t.route
     ) sub
-    WHERE d.user_id = sub.user_id AND d.class = 'overflow' AND d.consumed_at IS NULL
-      AND d.route = sub.route AND sub.n > 0
+    WHERE d.id = sub.target_id AND d.user_id = sub.user_id AND d.class = 'overflow'
+      AND d.route = sub.route AND d.consumed_at IS NULL
     RETURNING d.id
 )
 SELECT (SELECT count(*) FROM cl)::int AS failed_definite,
@@ -1418,9 +1495,13 @@ type RecoverSlackSendsRow struct {
 // than @stale_secs. A claimed row becomes failed_definite (no call can have started) and its rows are
 // released; a sending row becomes ambiguous (a call may have been made) with the posted/ambiguous
 // row effects: the owned rows are consumed, the listed decisions get summarized_at, and the
-// reported overflow count is subtracted (floor 0) from the owner's overflow row of the send's route
-// (summed per owner and route when several sends are recovered together). Returns how many claims
-// moved to each state and how many rows were released and consumed.
+// reported overflow count is subtracted (floor 0) from the overflow row the send read
+// (overflow_item_id; a claim written before that column existed, which has none, targets the
+// owner's current unconsumed overflow row of the send's route), summed per target row when several
+// sends are recovered together (the GROUP BY is required: an UPDATE ... FROM applies only one of
+// two source rows for the same target), and only while that row is still the owner's unconsumed
+// overflow row of the send's route. Returns how many claims moved to each state and how many rows
+// were released and consumed.
 func (q *Queries) RecoverSlackSends(ctx context.Context, arg RecoverSlackSendsParams) (RecoverSlackSendsRow, error) {
 	row := q.db.QueryRow(ctx, recoverSlackSends, arg.Boot, arg.StaleSecs)
 	var i RecoverSlackSendsRow
@@ -1485,13 +1566,25 @@ WITH owned AS (
           ORDER BY y.created_at DESC, y.id DESC
           OFFSET GREATEST(200 - (SELECT owned.n FROM owned), 0)
       )
-    RETURNING x.id, x.route
+    RETURNING x.id, x.route, x.created_at
 ), folded AS (
-    SELECT del.route, count(*)::int AS n FROM del GROUP BY del.route
+    SELECT del.route,
+           (count(*) FILTER (WHERE NOT (del.route = 'digest' AND del.created_at < now() - interval '7 days')))::int AS n,
+           min(del.created_at) FILTER (WHERE NOT (del.route = 'digest' AND del.created_at < now() - interval '7 days')) AS oldest
+    FROM del GROUP BY del.route
 ), ovf AS (
-    INSERT INTO slack_deferred_items AS o (user_id, class, item_key, route, kind, folded)
-    SELECT $1::uuid, 'overflow', 'overflow:' || f.route, f.route, 'overflow', f.n FROM folded f
-    ON CONFLICT (user_id, item_key) WHERE consumed_at IS NULL DO UPDATE SET folded = o.folded + EXCLUDED.folded
+    INSERT INTO slack_deferred_items AS o (user_id, class, item_key, route, kind, folded, created_at)
+    SELECT $1::uuid, 'overflow', 'overflow:' || f.route, f.route, 'overflow', f.n,
+           CASE WHEN f.route = 'digest' THEN f.oldest ELSE now() END
+    FROM folded f
+    WHERE f.n > 0
+    ON CONFLICT (user_id, item_key) WHERE consumed_at IS NULL DO UPDATE SET
+        folded = o.folded + EXCLUDED.folded,
+        created_at = CASE WHEN o.route = 'digest'
+                          THEN (CASE WHEN o.folded = 0 THEN EXCLUDED.created_at
+                                     ELSE LEAST(o.created_at, EXCLUDED.created_at) END)
+                          ELSE o.created_at END
+    WHERE NOT (o.route = 'digest' AND o.folded > 0 AND o.created_at < now() - interval '7 days')
     RETURNING o.id
 )
 SELECT (SELECT count(*) FROM del)::int AS folded
@@ -1500,7 +1593,8 @@ SELECT (SELECT count(*) FROM del)::int AS folded
 // Restore the 200-row bound for one user after rows were inserted without folding (an interrupted
 // or overlapping deferral, or rows a send owned at the time): delete the user's oldest UNOWNED
 // counted rows beyond 200 - owned and add them, per route, to the never-owned overflow:<route>
-// row. Owned rows are never deleted. Returns how many rows were folded.
+// row, with DeferSlackItem's digest-age rules (a digest victim older than 7 days is evicted but not
+// counted). Owned rows are never deleted. Returns how many rows were folded (deleted).
 func (q *Queries) RepairSlackDeferredBound(ctx context.Context, userID uuid.UUID) (int32, error) {
 	row := q.db.QueryRow(ctx, repairSlackDeferredBound, userID)
 	var folded int32

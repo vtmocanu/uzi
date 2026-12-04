@@ -54,7 +54,7 @@ type ScheduledStore interface {
 	ListSlackUsersOverDeferredBound(ctx context.Context, lim int32) ([]uuid.UUID, error)
 	RepairSlackDeferredBound(ctx context.Context, userID uuid.UUID) (int32, error)
 	DeleteConsumedSlackDeferredItems(ctx context.Context, lim int32) (int64, error)
-	DeleteExpiredSlackDeferredItems(ctx context.Context, lim int32) (int64, error)
+	DeleteExpiredSlackDeferredItems(ctx context.Context, arg store.DeleteExpiredSlackDeferredItemsParams) (int64, error)
 }
 
 var _ ScheduledStore = (*store.Queries)(nil)
@@ -276,7 +276,9 @@ func (s *scheduler) hourly(ctx context.Context) {
 		fn   func(context.Context, int32) (int64, error)
 	}{
 		{"delete consumed deferred items", s.st.DeleteConsumedSlackDeferredItems},
-		{"delete expired deferred items", s.st.DeleteExpiredSlackDeferredItems},
+		{"delete expired deferred items", func(ctx context.Context, lim int32) (int64, error) {
+			return s.st.DeleteExpiredSlackDeferredItems(ctx, store.DeleteExpiredSlackDeferredItemsParams{IncludeOverflow: true, Lim: lim})
+		}},
 	} {
 		for round := 0; round < schedRetentionRounds; round++ {
 			n, err := del.fn(sctx, schedRetentionBatch)

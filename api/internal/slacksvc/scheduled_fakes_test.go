@@ -903,7 +903,7 @@ func (f *fakeSched) DeleteConsumedSlackDeferredItems(context.Context, int32) (in
 	return 0, f.enter("DeleteConsumedSlackDeferredItems")
 }
 
-func (f *fakeSched) DeleteExpiredSlackDeferredItems(context.Context, int32) (int64, error) {
+func (f *fakeSched) DeleteExpiredSlackDeferredItems(context.Context, store.DeleteExpiredSlackDeferredItemsParams) (int64, error) {
 	return 0, f.enter("DeleteExpiredSlackDeferredItems")
 }
 
