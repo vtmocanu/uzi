@@ -937,6 +937,83 @@ true
 {{- end -}}
 
 {{- /*
+  uzi.isolatedProviderHostRefusal: the host-name grammar of workers.isolatedLane.providerHosts
+  (PRD #4322 M3 D41), called with ONE entry. It prints a fixed reason when the entry is not
+  acceptable and nothing when it is, so the caller can name the entry by position without ever
+  echoing its text. The api parses UZI_ISOLATED_PROVIDER_HOSTS with the same rule
+  (checkIsolatedProviderHost in api/internal/config/config.go), and
+  fixtures/isolated-provider-hosts/cases.json pins both: an entry is accepted only when it is
+    * lowercase ASCII letters, digits, hyphens and dots, at most 253 bytes in all;
+    * at least two labels of 1 to 63 bytes, with no empty label and no leading or trailing
+      hyphen (xn-- punycode labels included);
+    * ended by a label that starts with a letter, which refuses dotted-decimal IPs, numeric
+      TLDs and numeric shorthand such as 0x7f.0x1;
+    * not ending in .localhost, .local, .internal, .arpa, .svc or .cluster.local: names the
+      cluster's own DNS can be steered to answer. In-cluster and private gateways are
+      unsupported, and the lane's Drop belt keeps those addresses unreachable regardless.
+  The characters are checked first, so a wildcard, scheme, port, path, uppercase letter or IPv6
+  literal never reaches the label rules.
+*/ -}}
+{{- define "uzi.isolatedProviderHostRefusal" -}}
+{{- $h := . -}}
+{{- if not (kindIs "string" $h) -}}
+is not a string
+{{- else if eq $h "" -}}
+is empty
+{{- else if gt (len $h) 253 -}}
+is longer than 253 bytes
+{{- else if not (regexMatch "^[a-z0-9.-]+$" $h) -}}
+is not an exact lowercase host name (ASCII letters, digits, hyphens and dots only: no uppercase, wildcard, scheme, port, path, IPv6 literal or non-ASCII)
+{{- else if not (contains "." $h) -}}
+needs at least two labels
+{{- else if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$" $h) -}}
+has an empty label, a label longer than 63 bytes, or a label that starts or ends with a hyphen
+{{- else if not (regexMatch "\\.[a-z][a-z0-9-]*$" $h) -}}
+its last label must start with a letter (an IP address or numeric name is not a host name)
+{{- else if or (hasSuffix ".localhost" $h) (hasSuffix ".local" $h) (hasSuffix ".internal" $h) (hasSuffix ".arpa" $h) (hasSuffix ".svc" $h) (hasSuffix ".cluster.local" $h) -}}
+ends in a special-use or in-cluster suffix (.localhost, .local, .internal, .arpa, .svc, .cluster.local): in-cluster and private gateways are unsupported
+{{- end -}}
+{{- end -}}
+
+{{- /*
+  uzi.isolatedProviderHosts: workers.isolatedLane.providerHosts as a JSON array, deduplicated
+  keeping the first-seen order. Every template reads the list through this one helper, so the
+  api env and both network-policy branches always see the same hosts. A value that is not a
+  list yields [] here; uzi.validateIsolatedLane is what refuses it, so the refusal names the
+  key instead of a template type error. Entries are already validated when the lane is on, and
+  the helper is only called with the lane on.
+*/ -}}
+{{- define "uzi.isolatedProviderHosts" -}}
+{{- $ph := .Values.workers.isolatedLane.providerHosts -}}
+{{- if and (kindIs "slice" $ph) $ph -}}
+{{- toJson (uniq $ph) -}}
+{{- else -}}
+[]
+{{- end -}}
+{{- end -}}
+
+{{- /*
+  uzi.isolatedProviderExtraHosts: uzi.isolatedProviderHosts without modelHost, as a JSON array.
+  The lane's network policies already carry an Allow for modelHost, so a gateway listed on
+  that same name renders no second rule; the api's env keeps it, because the api's list is
+  what admits a provider on that host.
+*/ -}}
+{{- define "uzi.isolatedProviderExtraHosts" -}}
+{{- $model := .Values.workers.isolatedLane.modelHost -}}
+{{- $out := list -}}
+{{- range fromJsonArray (include "uzi.isolatedProviderHosts" .) -}}
+{{- if ne . $model -}}
+{{- $out = append $out . -}}
+{{- end -}}
+{{- end -}}
+{{- if $out -}}
+{{- toJson $out -}}
+{{- else -}}
+[]
+{{- end -}}
+{{- end -}}
+
+{{- /*
   uzi.validateIsolatedLane: every precondition of the lane, checked once, at render time.
   Each one, left unchecked, renders a lane that is either unreachable or wider than
   promised, and nothing else reports it.
@@ -964,6 +1041,21 @@ true
 {{- end -}}
 {{- if or (not $l.modelHost) (contains "*" $l.modelHost) -}}
 {{- fail (printf "workers.isolatedLane.modelHost must be one exact hostname (e.g. api.anthropic.com), got %q: the lane admits its model host by exact name only, never a wildcard." ($l.modelHost | toString)) -}}
+{{- end -}}
+{{- /*
+  providerHosts (PRD #4322 M3 D41): a list of exact host names, each checked by the one grammar
+  in uzi.isolatedProviderHostRefusal. The failure names the key and the entry's 1-based
+  position and never the entry's text. A null value is "unset" (an empty list); anything else
+  that is not a list is refused rather than read as one host.
+*/ -}}
+{{- if not (or (kindIs "invalid" $l.providerHosts) (kindIs "slice" $l.providerHosts)) -}}
+{{- fail "workers.isolatedLane.providerHosts must be a list of exact host names (for example [gateway.example.com]); an empty list admits no provider gateway." -}}
+{{- end -}}
+{{- range $i, $h := ($l.providerHosts | default list) -}}
+{{- $why := include "uzi.isolatedProviderHostRefusal" $h -}}
+{{- if $why -}}
+{{- fail (printf "workers.isolatedLane.providerHosts entry %d %s. Each entry must be one exact lowercase gateway host name; the lane admits it by that name on TCP 443 only." (add1 $i) $why) -}}
+{{- end -}}
 {{- end -}}
 {{- if or (eq $l.namespace .Values.workers.namespace) (eq $l.namespace .Values.workers.docker.namespace) (eq $l.namespace .Release.Namespace) -}}
 {{- fail (printf "workers.isolatedLane.namespace %q must be its own namespace, distinct from workers.namespace, workers.docker.namespace and the release namespace: the lane's default-deny policy selects every pod in it." $l.namespace) -}}

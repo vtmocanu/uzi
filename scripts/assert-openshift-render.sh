@@ -5,7 +5,10 @@
 # usage: scripts/assert-openshift-render.sh [chart-dir]
 #
 # Section (h) covers the isolated lane (PRD #1906 M6): its render guards, lane off,
-# the two widening knobs, and its OVN pair.
+# the two widening knobs, and its OVN pair. It also covers the operator-listed provider
+# gateway hosts (PRD #4322 M3 D41, workers.isolatedLane.providerHosts): the api env, the
+# Antrea and OVN allow sets, the OVN rule order, the host grammar (shared with the api's
+# parser through fixtures/isolated-provider-hosts/cases.json) and the reserved env key.
 #
 # WHY THIS EXISTS. Every knob here is off by default and targets a cluster no CI job
 # runs (OpenShift admission, OVN-Kubernetes, a Gateway API implementation). A template
@@ -426,7 +429,7 @@ refuse "needs api.tls.enabled" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" --se
 
 # Lane off (the default) renders no lane object and no lane env, with every other tier on.
 lane_objs() { q "$1" '[select(.metadata.namespace == "uzi-workers-isolated" or .metadata.name == "uzi-workers-isolated" or (.metadata.name // "" | test("fetcher|isolated")))] | length'; }
-lane_env() { q "$1" '[select(.kind == "Deployment") | .spec.template.spec.containers[].env[]? | select(.name | test("^UZI_WORKER_ISOLATED_|^UZI_FETCHER_TOKEN_SHA256$")) | .name] | length'; }
+lane_env() { q "$1" '[select(.kind == "Deployment") | .spec.template.spec.containers[].env[]? | select(.name | test("^UZI_WORKER_ISOLATED_|^UZI_FETCHER_TOKEN_SHA256$|^UZI_ISOLATED_PROVIDER_HOSTS$")) | .name] | length'; }
 lane_rules() { q "$1" '[select(.kind == "NetworkPolicy" and .metadata.name == "uzi-api") | .spec.ingress[]?.from[]? | select(.namespaceSelector.matchLabels."kubernetes.io/metadata.name" == "uzi-workers-isolated" or .podSelector.matchLabels."app.kubernetes.io/component" == "fetcher")] | length'; }
 [ "$(lane_objs "$WORK/default.yaml")" = 0 ] && ok "lane off: no lane namespace, policy, fetcher or RBAC object" || bad "lane off still renders $(lane_objs "$WORK/default.yaml") lane objects"
 [ "$(lane_env "$WORK/default.yaml")" = 0 ] && ok "lane off: no UZI_WORKER_ISOLATED_* env and no UZI_FETCHER_TOKEN_SHA256" || bad "lane off still renders lane env"
@@ -517,6 +520,209 @@ done
 [ -z "$missing" ] && ok "lane external-egress excepts exceptCIDRs, the lane's IPv4 cluster CIDRs and the fixed private ranges" || bad "lane external-egress does not except:$missing (it excepts: $exc)"
 case "$exc" in *:*) bad "lane external-egress lists an IPv6 except in its 0.0.0.0/0 block: $exc" ;; *) ok "lane external-egress lists no IPv6 except" ;; esac
 [ "$(q "$WORK/lane-ovn.yaml" '[select(.apiVersion == "crd.antrea.io/v1beta1")] | length')" = 0 ] && ok "provider ovn renders no Antrea lane policy" || bad "provider ovn still renders an Antrea policy"
+
+# --- (h) the lane's provider gateway hosts (PRD #4322 M3 D41) ---------------------------------
+# workers.isolatedLane.providerHosts renders the api's UZI_ISOLATED_PROVIDER_HOSTS (all of the
+# list, de-duplicated) and one more Allow per distinct host that is not modelHost: an Antrea fqdn
+# rule after every Drop, an OVN EgressFirewall Allow before the final Deny. Absent or empty it
+# renders none of it. The host grammar is the shared fixture's, read here and by the api's
+# config test. Every property is asserted on the parsed render, and the OVN checks are
+# themselves proven on three planted defects (an Allow ahead of a Deny, an unlisted dnsName,
+# a wrong port), exit 2 when one does not trip.
+HOSTS_FIXTURE="$SCRIPT_DIR/../fixtures/isolated-provider-hosts/cases.json"
+[ -f "$HOSTS_FIXTURE" ] || { echo "BROKEN: the shared host grammar fixture is missing at $HOSTS_FIXTURE" >&2; exit 2; }
+HOSTS_ACCEPT_N=$(yq '.accept | length' "$HOSTS_FIXTURE")
+HOSTS_REFUSE_N=$(yq '.refuse | length' "$HOSTS_FIXTURE")
+if [ "$HOSTS_ACCEPT_N" -lt 1 ] || [ "$HOSTS_REFUSE_N" -lt 1 ]; then
+  echo "BROKEN: $HOSTS_FIXTURE has $HOSTS_ACCEPT_N accept and $HOSTS_REFUSE_N refuse entries; both lists must be non-empty" >&2
+  exit 2
+fi
+LANE_FW='select(.kind == "EgressFirewall" and .metadata.namespace == "uzi-workers-isolated")'
+LANE_AP='select(.apiVersion == "crd.antrea.io/v1beta1" and .metadata.name == "uzi-worker-isolated-model-egress")'
+# sorted_csv: stdin names, one per line, as one sorted comma-joined line.
+sorted_csv() { LC_ALL=C sort | tr '\n' ',' | sed 's/,$//'; }
+lane_api_hosts() { q "$1" '[select(.kind == "Deployment" and .metadata.name == "uzi-api") | .spec.template.spec.containers[].env[]? | select(.name == "UZI_ISOLATED_PROVIDER_HOSTS") | .value] | join(";")'; }
+lane_antrea_fqdns() { q "$1" "$LANE_AP | .spec.egress[] | select(.action == \"Allow\" and (.to[0] | has(\"fqdn\"))) | .to[0].fqdn"; }
+lane_antrea_bad_ports() { q "$1" "[$LANE_AP | .spec.egress[] | select(.action == \"Allow\" and (.to[0] | has(\"fqdn\"))) | select((.to | length) != 1 or (.ports | length) != 1 or .ports[0].protocol != \"TCP\" or .ports[0].port != 443)] | length"; }
+lane_ovn_names() { q "$1" "$LANE_FW | .spec.egress[] | select(.type == \"Allow\") | .to.dnsName"; }
+lane_ovn_bad_ports() { q "$1" "[$LANE_FW | .spec.egress[] | select(.type == \"Allow\") | select((.ports | length) != 1 or .ports[0].protocol != \"TCP\" or .ports[0].port != 443)] | length"; }
+# lane_ovn_idx <file> <Allow|Deny>: the indexes of that rule type in the lane EgressFirewall.
+lane_ovn_idx() { q "$1" "$LANE_FW | [.spec.egress | to_entries | .[] | select(.value.type == \"$2\") | .key] | join(\" \")"; }
+# lane_ovn_order <file>: succeed iff every non-final Deny index is lower than every Allow index
+# (the final rule is the closing Deny 0.0.0.0/0, which must follow the Allows). Exit 2: nothing to order.
+lane_ovn_order() {
+  _len=$(q "$1" "$LANE_FW | .spec.egress | length")
+  printf '%s\n%s\n%s\n' "$(lane_ovn_idx "$1" Deny)" "$(lane_ovn_idx "$1" Allow)" "$_len" | awk '
+    NR == 1 { nd = split($0, D, " ") }
+    NR == 2 { na = split($0, A, " ") }
+    NR == 3 { n = $0 + 0 }
+    END {
+      if (nd == 0 || na == 0) exit 2
+      for (i = 1; i <= nd; i++) {
+        if (D[i] + 0 == n - 1) continue
+        for (j = 1; j <= na; j++) if (D[i] + 0 > A[j] + 0) exit 1
+      }
+      exit 0
+    }'
+}
+# ovn_lane_findings <file> <want-csv>: one line per violated property of the lane's EgressFirewall
+# (Allow destinations exactly <want-csv> with no repeat, each exactly TCP/443, no Allow ahead of a
+# non-final Deny, the last rule Deny 0.0.0.0/0), nothing when all hold.
+ovn_lane_findings() {
+  _got=$(lane_ovn_names "$1" | sorted_csv)
+  [ "$_got" = "$2" ] || echo "the Allow destinations are '$_got', want exactly '$2'"
+  _dup=$(lane_ovn_names "$1" | LC_ALL=C sort | uniq -d | tr '\n' ' ')
+  [ -z "$_dup" ] || echo "Allow rules repeat a destination: $_dup"
+  _bp=$(lane_ovn_bad_ports "$1")
+  [ "$_bp" = 0 ] || echo "$_bp Allow rules are not exactly one TCP/443 port"
+  _ord=0; lane_ovn_order "$1" || _ord=$?
+  case "$_ord" in
+    0) ;;
+    1) echo "an Allow rule precedes a non-final Deny rule (Deny at $(lane_ovn_idx "$1" Deny), Allow at $(lane_ovn_idx "$1" Allow))" ;;
+    *) echo "the lane EgressFirewall has no Deny or no Allow rule to order" ;;
+  esac
+  _last=$(q "$1" "$LANE_FW | .spec.egress[-1] | .type + \" \" + .to.cidrSelector")
+  [ "$_last" = "Deny 0.0.0.0/0" ] || echo "the last rule is '$_last', want Deny 0.0.0.0/0"
+}
+# antrea_lane_findings <file> <want-csv>: the same for the lane's Antrea policy FQDN Allows.
+antrea_lane_findings() {
+  _got=$(lane_antrea_fqdns "$1" | sorted_csv)
+  [ "$_got" = "$2" ] || echo "the FQDN Allow destinations are '$_got', want exactly '$2'"
+  _dup=$(lane_antrea_fqdns "$1" | LC_ALL=C sort | uniq -d | tr '\n' ' ')
+  [ -z "$_dup" ] || echo "FQDN Allow rules repeat a destination: $_dup"
+  _bp=$(lane_antrea_bad_ports "$1")
+  [ "$_bp" = 0 ] || echo "$_bp FQDN Allow rules are not exactly one fqdn on one TCP/443 port"
+}
+# expect_findings <what> <findings>: ok when <findings> is empty, else bad with them.
+expect_findings() {
+  if [ -z "$2" ]; then ok "$1"; else bad "$1 does not hold: $2"; fi
+}
+
+PH_AB='workers.isolatedLane.providerHosts=["gw-a.example.com","gw-b.example.com"]'
+PH_MODEL='workers.isolatedLane.providerHosts=["api.anthropic.com"]'
+WANT_AB=$(printf '%s\n' api.anthropic.com gw-a.example.com gw-b.example.com | sorted_csv)
+
+# Absent (the lane-on render above): no env, the model host alone, and no Allow ahead of a Deny.
+[ -z "$(lane_api_hosts "$WORK/lane-on.yaml")" ] && ok "no providerHosts: the api carries no UZI_ISOLATED_PROVIDER_HOSTS" || bad "no providerHosts, yet the api carries UZI_ISOLATED_PROVIDER_HOSTS=$(lane_api_hosts "$WORK/lane-on.yaml")"
+expect_findings "no providerHosts: the lane's Antrea FQDN Allows are exactly api.anthropic.com on TCP/443" "$(antrea_lane_findings "$WORK/lane-on.yaml" api.anthropic.com)"
+expect_findings "no providerHosts: the lane EgressFirewall allows exactly api.anthropic.com on TCP/443, every non-final Deny precedes every Allow, and Deny 0.0.0.0/0 is last" "$(ovn_lane_findings "$WORK/lane-ovn.yaml" api.anthropic.com)"
+
+# Two listed hosts, both providers.
+render "$WORK/lane-hosts.yaml" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" --set-json "$PH_AB"
+# shellcheck disable=SC2086
+render "$WORK/lane-ovn-hosts.yaml" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" $LANEOVN --api-versions k8s.ovn.org/v1/EgressFirewall --set-json "$PH_AB"
+[ "$(lane_env "$WORK/lane-hosts.yaml")" = 7 ] && ok "two providerHosts: the lane env is the 6 plus UZI_ISOLATED_PROVIDER_HOSTS" || bad "two providerHosts: the lane env count is $(lane_env "$WORK/lane-hosts.yaml"), want 7"
+[ "$(lane_api_hosts "$WORK/lane-hosts.yaml")" = "gw-a.example.com,gw-b.example.com" ] && ok "two providerHosts: the api's UZI_ISOLATED_PROVIDER_HOSTS is exactly the comma-joined list" || bad "two providerHosts: the api carries UZI_ISOLATED_PROVIDER_HOSTS='$(lane_api_hosts "$WORK/lane-hosts.yaml")'"
+expect_findings "two providerHosts: the lane's Antrea FQDN Allows are exactly {api.anthropic.com, gw-a, gw-b}, one rule each, TCP/443" "$(antrea_lane_findings "$WORK/lane-hosts.yaml" "$WANT_AB")"
+expect_findings "two providerHosts: the lane EgressFirewall allows exactly {api.anthropic.com, gw-a, gw-b} on TCP/443, no Allow ahead of a non-final Deny, Deny 0.0.0.0/0 last" "$(ovn_lane_findings "$WORK/lane-ovn-hosts.yaml" "$WANT_AB")"
+# Antrea: the provider rules are named, and every one of them follows the whole Drop belt.
+got=$(q "$WORK/lane-hosts.yaml" "$LANE_AP | [.spec.egress | to_entries | .[] | select(.value.action == \"Drop\") | .key] | sort | .[-1]")
+first=$(q "$WORK/lane-hosts.yaml" "$LANE_AP | [.spec.egress | to_entries | .[] | select(.value.action == \"Allow\" and (.value.to[0] | has(\"fqdn\"))) | .key] | sort | .[0]")
+if [ -n "$got" ] && [ "$got" != null ] && [ -n "$first" ] && [ "$first" != null ] && [ "$first" -gt "$got" ]; then
+  ok "two providerHosts: every Antrea FQDN Allow (first at rule $first) follows every Drop (last at rule $got)"
+else
+  bad "two providerHosts: the first Antrea FQDN Allow is at rule '$first' but the last Drop is at rule '$got'"
+fi
+got=$(q "$WORK/lane-hosts.yaml" "$LANE_AP | [.spec.egress[] | select(.action == \"Allow\") | .name] | join(\",\")")
+case "$got" in
+  *allow-model-host,allow-provider-host-0,allow-provider-host-1) ok "two providerHosts: the Antrea rules are named allow-model-host, allow-provider-host-0 and -1, in that order" ;;
+  *) bad "two providerHosts: the Antrea Allow rules are named '$got'" ;;
+esac
+
+# The listed host IS the model host: the api's list keeps it, the policies render ONE rule for it.
+render "$WORK/lane-hosts-model.yaml" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" --set-json "$PH_MODEL"
+# shellcheck disable=SC2086
+render "$WORK/lane-ovn-hosts-model.yaml" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" $LANEOVN --api-versions k8s.ovn.org/v1/EgressFirewall --set-json "$PH_MODEL"
+[ "$(lane_api_hosts "$WORK/lane-hosts-model.yaml")" = "api.anthropic.com" ] && ok "providerHosts [api.anthropic.com]: the api's UZI_ISOLATED_PROVIDER_HOSTS is exactly api.anthropic.com" || bad "providerHosts [api.anthropic.com]: the api carries UZI_ISOLATED_PROVIDER_HOSTS='$(lane_api_hosts "$WORK/lane-hosts-model.yaml")'"
+n=$(lane_antrea_fqdns "$WORK/lane-hosts-model.yaml" | grep -c -x -F api.anthropic.com || true)
+expect_findings "providerHosts [api.anthropic.com]: Antrea carries exactly ONE TCP/443 rule for api.anthropic.com (found $n)" "$( [ "$n" = 1 ] || echo "$n rules"; antrea_lane_findings "$WORK/lane-hosts-model.yaml" api.anthropic.com)"
+n=$(lane_ovn_names "$WORK/lane-ovn-hosts-model.yaml" | grep -c -x -F api.anthropic.com || true)
+expect_findings "providerHosts [api.anthropic.com]: OVN carries exactly ONE TCP/443 rule for api.anthropic.com (found $n)" "$( [ "$n" = 1 ] || echo "$n rules"; ovn_lane_findings "$WORK/lane-ovn-hosts-model.yaml" api.anthropic.com)"
+
+# Absent and an explicit empty list render the lane byte-for-byte alike (pins: the generated fetcher token and
+# the generated database password are random per render).
+PINS="--set workers.isolatedLane.fetcher.token.source=existing --set database.simple.password=pinned-render-password"
+# shellcheck disable=SC2086
+render "$WORK/pin-absent.yaml" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" $PINS
+# shellcheck disable=SC2086
+render "$WORK/pin-empty.yaml" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" $PINS --set-json 'workers.isolatedLane.providerHosts=[]'
+# shellcheck disable=SC2086
+render "$WORK/pin-ovn-absent.yaml" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" $LANEOVN --api-versions k8s.ovn.org/v1/EgressFirewall $PINS
+# shellcheck disable=SC2086
+render "$WORK/pin-ovn-empty.yaml" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" $LANEOVN --api-versions k8s.ovn.org/v1/EgressFirewall $PINS --set-json 'workers.isolatedLane.providerHosts=[]'
+cmp -s "$WORK/pin-absent.yaml" "$WORK/pin-empty.yaml" && ok "an empty providerHosts renders the Antrea lane byte-identical to an absent one" || bad "an empty providerHosts changes the Antrea lane render"
+cmp -s "$WORK/pin-ovn-absent.yaml" "$WORK/pin-ovn-empty.yaml" && ok "an empty providerHosts renders the OVN lane byte-identical to an absent one" || bad "an empty providerHosts changes the OVN lane render"
+
+# The three planted defects, against the OVN render with hosts. Each must trip its own finding.
+HOSTS_MUT_SEL="$LANE_FW | .spec.egress"
+ovn_mutant_trips() { # <what> <finding needle> <yq expression>
+  yq ea "$3" "$WORK/lane-ovn-hosts.yaml" > "$WORK/ovn-mutant.yaml"
+  if cmp -s "$WORK/ovn-mutant.yaml" "$WORK/lane-ovn-hosts.yaml"; then
+    echo "BROKEN: the OVN mutant '$1' left the render unchanged, so there is nothing to detect" >&2
+    exit 2
+  fi
+  _out=$(ovn_lane_findings "$WORK/ovn-mutant.yaml" "$WANT_AB")
+  case "$_out" in
+    *"$2"*) ok "OVN mutant self-test: $1 trips the lane EgressFirewall check ($2)" ;;
+    *) echo "BROKEN: the OVN mutant '$1' did not trip '$2': the check is not working, so that defect in a real render would read as green. Findings were: ${_out:-none}" >&2
+       exit 2 ;;
+  esac
+}
+[ -z "$(ovn_lane_findings "$WORK/lane-ovn-hosts.yaml" "$WANT_AB")" ] || { echo "BROKEN: the unmutated OVN render already has findings, so the mutants prove nothing" >&2; exit 2; }
+ovn_mutant_trips "an Allow moved ahead of a Deny" "precedes a non-final Deny" \
+  "($HOSTS_MUT_SEL) |= ([.[] | select(.to.dnsName == \"gw-b.example.com\")] + [.[] | select(.to.dnsName != \"gw-b.example.com\")])"
+ovn_mutant_trips "an unlisted dnsName" "the Allow destinations are" \
+  "($LANE_FW | .spec.egress[] | select(.to.dnsName == \"gw-b.example.com\") | .to.dnsName) = \"unlisted.example.net\""
+ovn_mutant_trips "a wrong port" "not exactly one TCP/443 port" \
+  "($LANE_FW | .spec.egress[] | select(.to.dnsName == \"gw-b.example.com\") | .ports[0].port) = 8443"
+
+# Lane off renders none of it, and does not read the list: not the env, not a rule, and not even an invalid entry.
+render "$WORK/lane-off-hosts.yaml" -f "$WORK/workers.yaml" --set workers.fqdnEgress.enabled=true --set-json "$PH_AB"
+render "$WORK/lane-off-badhosts.yaml" -f "$WORK/workers.yaml" --set workers.fqdnEgress.enabled=true --set-json 'workers.isolatedLane.providerHosts=["Not A Host"]'
+for f in lane-off-hosts lane-off-badhosts; do
+  [ "$(lane_objs "$WORK/$f.yaml")" = 0 ] && [ "$(lane_env "$WORK/$f.yaml")" = 0 ] && [ -z "$(lane_api_hosts "$WORK/$f.yaml")" ] \
+    && ok "lane off with providerHosts set ($f): no lane object, no lane env, no UZI_ISOLATED_PROVIDER_HOSTS" \
+    || bad "lane off with providerHosts set ($f) still renders lane objects, env or UZI_ISOLATED_PROVIDER_HOSTS"
+done
+
+# The reserved key, whether or not the lane is on.
+refuse "Set UZI_ISOLATED_PROVIDER_HOSTS through workers.isolatedLane.providerHosts, not api.config" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" --set api.config.UZI_ISOLATED_PROVIDER_HOSTS=gw-a.example.com
+refuse "Set UZI_ISOLATED_PROVIDER_HOSTS through workers.isolatedLane.providerHosts, not api.secretEnv" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" --set api.secretEnv.UZI_ISOLATED_PROVIDER_HOSTS=gw-a.example.com
+refuse "Set UZI_ISOLATED_PROVIDER_HOSTS through workers.isolatedLane.providerHosts, not api.config" -f "$WORK/workers.yaml" --set api.config.UZI_ISOLATED_PROVIDER_HOSTS=gw-a.example.com
+refuse "Set UZI_ISOLATED_PROVIDER_HOSTS through workers.isolatedLane.providerHosts, not api.secretEnv" -f "$WORK/workers.yaml" --set api.secretEnv.UZI_ISOLATED_PROVIDER_HOSTS=gw-a.example.com
+# A value that is not a list is refused, not read as one host.
+refuse "workers.isolatedLane.providerHosts must be a list of exact host names" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" --set-json 'workers.isolatedLane.providerHosts="gw-a.example.com"'
+refuse "workers.isolatedLane.providerHosts entry 1 is not a string" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" --set-json 'workers.isolatedLane.providerHosts=[443]'
+
+# The shared grammar (fixtures/isolated-provider-hosts/cases.json). Every accept entry in ONE list (the
+# first one repeated, to exercise the de-duplication): it renders, the api env carries each once in order,
+# and the Antrea FQDN Allows are the accept set plus the model host, one rule each.
+accept_json=$(yq -o=json -I=0 '.accept + [.accept[0]]' "$HOSTS_FIXTURE")
+render "$WORK/lane-hosts-accept.yaml" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" --set-json "workers.isolatedLane.providerHosts=$accept_json"
+want_env=$(yq -o=yaml '.accept | join(",")' "$HOSTS_FIXTURE")
+[ "$(lane_api_hosts "$WORK/lane-hosts-accept.yaml")" = "$want_env" ] && ok "all $HOSTS_ACCEPT_N accept entries render as one providerHosts list; the api env carries each once, in order" || bad "the accept entries render UZI_ISOLATED_PROVIDER_HOSTS='$(lane_api_hosts "$WORK/lane-hosts-accept.yaml")', want '$want_env'"
+want_set=$( { yq -o=yaml '.accept[]' "$HOSTS_FIXTURE"; echo api.anthropic.com; } | LC_ALL=C sort -u | tr '\n' ',' | sed 's/,$//')
+expect_findings "the accept entries' Antrea FQDN Allows are exactly the accept set plus the model host, one TCP/443 rule each" "$(antrea_lane_findings "$WORK/lane-hosts-accept.yaml" "$want_set")"
+# Each refuse entry ALONE, in its own render: it must fail naming the key and entry 1, and the
+# message must never carry the entry's text. --set-json carries the entry exactly (an empty
+# string and a string with a space stay what they are).
+refused=0
+i=0
+while [ "$i" -lt "$HOSTS_REFUSE_N" ]; do
+  one_json=$(yq -o=json -I=0 ".refuse[$i] | [.]" "$HOSTS_FIXTURE")
+  entry=$(yq -o=yaml ".refuse[$i]" "$HOSTS_FIXTURE")
+  refuse "workers.isolatedLane.providerHosts entry 1 " -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" --set-json "workers.isolatedLane.providerHosts=$one_json" > "$WORK/refuse-one.out"
+  if grep -q '^OK' "$WORK/refuse-one.out"; then
+    refused=$((refused + 1))
+    if [ -n "$entry" ] && grep -F -q -- "$entry" "$WORK/refuse.err"; then
+      bad "the refusal of refuse entry $((i + 1)) of the fixture echoes the entry's text"
+    fi
+  fi
+  i=$((i + 1))
+done
+[ "$refused" = "$HOSTS_REFUSE_N" ] && ok "all $HOSTS_REFUSE_N refuse entries each make the render fail naming workers.isolatedLane.providerHosts entry 1, without echoing the entry" || bad "only $refused of $HOSTS_REFUSE_N refuse entries made the render fail naming workers.isolatedLane.providerHosts entry 1"
+# A bad entry among good ones is named by its 1-based position, not its text.
+refuse "workers.isolatedLane.providerHosts entry 3 " -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" --set-json 'workers.isolatedLane.providerHosts=["gw-a.example.com","gw-b.example.com","gw.internal"]'
 
 # OpenShift: the lane namespace opts out of label sync and its worker SA may use the SCC.
 render "$WORK/lane-os.yaml" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" --set openshift.enabled=true --set workers.secretMountPath=/run/uzi-secrets --set workers.image.tag=0.85.0-rc.2

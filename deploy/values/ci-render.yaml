@@ -110,8 +110,11 @@ workers:
   # The isolated lane (PRD #1906 M6), ON so the chart-render assertions see its namespace,
   # its default-deny policy, its model-host rule, uzi-fetcher and the api's ingress rule for
   # both. Dummy dual-stack CIDRs: the v6 entries exercise the per-family except split.
+  # providerHosts (PRD #4322 M3) lists one gateway beside the model host, so the lane's
+  # Antrea policy carries two FQDN Allow rules and the api carries UZI_ISOLATED_PROVIDER_HOSTS.
   isolatedLane:
     enabled: true
+    providerHosts: [gateway.example.com]
     clusterCIDRs:
       pod: [10.244.0.0/16, "fd00:10:244::/56"]
       service: [10.96.0.0/12, "fd00:10:96::/112"]

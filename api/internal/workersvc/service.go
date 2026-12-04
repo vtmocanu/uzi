@@ -1576,6 +1576,11 @@ type Params struct {
 	// so every set source is unusable (base_url_not_allowed).
 	ProviderAllowedBaseURLs []string
 	ProviderAllowLoopback   bool
+	// IsolatedProviderHosts (PRD #4322 M3 D41) mirrors config's operator-listed set of exact
+	// provider gateway host names the isolated lane may reach (UZI_ISOLATED_PROVIDER_HOSTS, the
+	// list the chart renders into the lane's network policies). Already validated and
+	// deduplicated by config. Empty = no provider gateway is admitted on the lane.
+	IsolatedProviderHosts []string
 	// CustodyHoldLimit supplies the per-owner custody admission limit (the custody_hold_limit
 	// admin setting; see CustodyHoldLimitReader). Nil means no usable value: claims refuse
 	// and the health pill reports the setting unreadable, never a fallback number.

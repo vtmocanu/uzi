@@ -18,6 +18,20 @@
 {{- if hasKey (.Values.api.config | default dict) "UZI_EPHEMERAL_LEASE" }}
 {{- fail "Set UZI_EPHEMERAL_LEASE through workers.ephemeralLease, not api.config (an env value locks the admin setting; keep one source)" }}
 {{- end }}
+{{- /*
+  PRD #4322 M3 D41: UZI_ISOLATED_PROVIDER_HOSTS is RESERVED, whether or not the isolated lane is on.
+  The chart renders it from workers.isolatedLane.providerHosts, as an entry of the api container's
+  own env (after api.secretEnv, and ahead of envFrom, which carries api.config), and the lane's
+  network policies read the same list. An operator value set through api.config or api.secretEnv
+  would either be silently overridden (a non-empty list) or let the api admit hosts that no
+  network policy admits (an empty list, or the lane off), so it fails the render.
+*/}}
+{{- if hasKey (.Values.api.secretEnv | default dict) "UZI_ISOLATED_PROVIDER_HOSTS" }}
+{{- fail "Set UZI_ISOLATED_PROVIDER_HOSTS through workers.isolatedLane.providerHosts, not api.secretEnv (the chart renders it from that list, so the api and the lane's network policies always admit the same hosts)" }}
+{{- end }}
+{{- if hasKey (.Values.api.config | default dict) "UZI_ISOLATED_PROVIDER_HOSTS" }}
+{{- fail "Set UZI_ISOLATED_PROVIDER_HOSTS through workers.isolatedLane.providerHosts, not api.config (the chart renders it from that list into the api container's env, which overrides this ConfigMap key, so a value set here would look applied and not be)" }}
+{{- end }}
 {{- if hasKey (.Values.api.secretEnv | default dict) "UZI_ADMIN_RUN_DEBUG" }}
 {{- fail "Set UZI_ADMIN_RUN_DEBUG through api.adminRunDebug.enabled, not api.secretEnv" }}
 {{- end }}
@@ -308,6 +322,16 @@ spec:
                   name: {{ $fetcherToken.name }}
                   key: {{ $fetcherToken.hashKey | quote }}
                   optional: true
+            {{- with fromJsonArray (include "uzi.isolatedProviderHosts" .) }}
+            # PRD #4322 M3 D41: the operator-listed provider gateway host names an
+            # isolated-lane run may reach (workers.isolatedLane.providerHosts), comma-joined,
+            # the same list the lane's network policies admit. Rendered only when the list is
+            # non-empty; a name listed here that equals the model host stays in this list.
+            # Reserved: api.config and api.secretEnv may not carry this key (checked at the
+            # top of this template).
+            - name: UZI_ISOLATED_PROVIDER_HOSTS
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- end }}
             {{- if .Values.workers.enabled }}
             # The api compares hosted workers' reported version against this pinned tag
