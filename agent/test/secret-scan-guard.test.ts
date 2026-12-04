@@ -6,6 +6,8 @@ import {
   scanIsTrustworthy,
   gitleaksArgs,
   literalMatcher,
+  PROVIDER_KEY_RULE_ID,
+  RUN_ENV_RULE_ID,
   type SecretFinding,
 } from "../src/secret-scan-guard.js";
 import { isPushProtectionRejection } from "../src/git.js";
@@ -392,6 +394,23 @@ describe("composeLocalScanBlockedReason", () => {
     // A single short finding fits well under the cap — proves the ≤512 assertion is not
     // trivially satisfied because everything is short (non-vacuity for the cap cases below).
     assert.ok(reason.length < MAX, "a single short finding should not need truncation");
+  });
+
+  // issue #4975: exact-value findings must not be attributed to the gitleaks default ruleset.
+  it("names Gitleaks rules and exact-value matches for exact-value findings (issue #4975)", () => {
+    const commit = "0123456789abcdef0123456789abcdef01234567";
+    const reason = composeLocalScanBlockedReason([
+      { file: "config/app.env", startLine: 3, commit, ruleId: RUN_ENV_RULE_ID, variable: "DB_PASSWORD" },
+      { file: "config/key.env", startLine: 4, commit, ruleId: PROVIDER_KEY_RULE_ID },
+    ]);
+    assert.doesNotMatch(reason, /default ruleset/);
+    assert.ok(
+      reason.startsWith(
+        "This run's branch was not pushed: the worker's pre-push secret scan (Gitleaks rules and exact-value matches) flagged ",
+      ),
+    );
+    assert.ok(reason.length <= MAX, `must be ≤${MAX} (got ${reason.length})`);
+    assert.ok(reason.endsWith(SUFFIX_TAIL), "the export pointer must survive");
   });
 
   it("caps at ≤512 with an 'and N more' tail and an intact suffix for many findings", () => {

@@ -2100,8 +2100,8 @@ export function composeCIConfigGuardReason(paths: string[] | null, patchPreserve
 
 /**
  * PRD #974 M2 / issue #1932 — compose the actionable, capped `failure_reason` for a run whose
- * branch the worker's OWN pre-push secret scan (gitleaks default ruleset) flagged, so it was not
- * pushed. It is local-scan wording: it never claims GitHub Push Protection / GH013 (the real remote
+ * branch the worker's OWN pre-push secret scan (Gitleaks rules and exact-value matches) flagged,
+ * so it was not pushed. It is local-scan wording: it never claims GitHub Push Protection / GH013 (the real remote
  * rejection has its own fixed reason in `failPushSecretBlocked`). It NAMES the offending
  * commit + path(s) + rule id(s) (an "and N more" tail like composeWorkflowScopeReason) so a human
  * knows what to scrub, and — because the diff may carry the detected secret — states that the diff
@@ -2119,7 +2119,7 @@ export function composeLocalScanBlockedReason(
   opts: { redact?: (s: string) => string; withholdPaths?: boolean } = {},
 ): string {
   const prefix =
-    "This run's branch was not pushed: the worker's pre-push secret scan (gitleaks default ruleset) flagged ";
+    "This run's branch was not pushed: the worker's pre-push secret scan (Gitleaks rules and exact-value matches) flagged ";
   const suffix =
     ". The change is otherwise valid; a human can scrub the secret from the commit(s) and " +
     "land it. The diff is withheld because it may carry the detected secret; if a " +
