@@ -1248,7 +1248,8 @@ func evCompareEvidence(textA, textB, mode string, expect []string) evCompareResu
 	}
 	// Two separate runs never record identical timings, so identical TIMING and REQUEST lines are
 	// one run given twice (the same path, a copy, or a copy with an edit elsewhere) and prove no
-	// repeatability. The label is compared stripped (evObsNorm), so a relabelled copy is still one run.
+	// repeatability. The label is compared stripped (evObsNorm) and the lines sorted (evObsNormAll), so a
+	// relabelled or reordered copy is still one run.
 	if slices.Equal(evObsNormAll(a.timings), evObsNormAll(b.timings)) && slices.Equal(evObsNormAll(a.requests), evObsNormAll(b.requests)) {
 		res.fail("the two logs carry identical TIMING and REQUEST lines: a %s comparison needs two separate runs, not one run given twice", mode)
 		return res
@@ -1565,11 +1566,13 @@ func evObsNorm(line string) string {
 	return line
 }
 
+// evObsNormAll returns the normalized lines sorted, keeping duplicates, so the comparison ignores line order.
 func evObsNormAll(lines []string) []string {
 	out := make([]string, len(lines))
 	for i, l := range lines {
 		out[i] = evObsNorm(l)
 	}
+	slices.Sort(out)
 	return out
 }
 
@@ -2766,6 +2769,21 @@ func TestEvidenceStatsCheckCompareObservations(t *testing.T) {
 	}
 	// A relabelled copy of one run is still one run given twice.
 	evExpectFailure(t, "relabelled copy", repeat(label(a, "one-"), label(a, "two-")), "identical TIMING and REQUEST lines")
+	// So is a reordered one: move the first TIMING and the first REQUEST line to the end of the run.
+	reorder := func(text string) string {
+		for _, prefix := range []string{"TIMING ", "REQUEST "} {
+			lines := strings.Split(text, "\n")
+			i := slices.IndexFunc(lines, func(l string) bool { return strings.HasPrefix(l, prefix) })
+			moved := lines[i]
+			lines = slices.Delete(lines, i, i+1)
+			text = strings.Replace(strings.Join(lines, "\n"), "EVIDENCE-RUN COMPLETE", moved+"\nEVIDENCE-RUN COMPLETE", 1)
+		}
+		return text
+	}
+	if ra := reorder(a); ra == a {
+		t.Fatal("reorder left the log unchanged")
+	}
+	evExpectFailure(t, "reordered relabelled copy", repeat(label(a, "one-"), label(reorder(a), "two-")), "identical TIMING and REQUEST lines")
 
 	// A repeated MODES entry would double every expected count and let duplicated lines match.
 	dm := evSynthLog(evSynthOpts{sup: true, env: map[string]string{"MODES": "custom,custom"}})
