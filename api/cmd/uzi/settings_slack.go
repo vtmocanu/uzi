@@ -43,7 +43,9 @@ func newSettingsSlackCmd(env Env, gf *globalFlags) *cobra.Command {
 			"Quiet hours hold pings back until the window ends, then post one summary. They hold\n" +
 			"back holds that need you, scope-capped completions and credential switches too, and\n" +
 			"decisions only with --decisions-respect-quiet; account notices are never held. The\n" +
-			"window is read in your Slack time zone, or UTC when Slack did not report one.",
+			"window is read in your Slack time zone, or UTC when Slack did not report one.\n\n" +
+			"The live run card is compact unless run card details are on (--show-run-details);\n" +
+			"finished-run cards are unchanged.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
@@ -73,7 +75,7 @@ func newSettingsSlackGetCmd(env Env, gf *globalFlags) *cobra.Command {
 func newSettingsSlackSetCmd(env Env, gf *globalFlags) *cobra.Command {
 	values := make(map[string]*string, len(slackPrefClasses))
 	var quiet string
-	var decisionsRespectQuiet bool
+	var decisionsRespectQuiet, showRunDetails bool
 	cmd := &cobra.Command{
 		Use:   "set",
 		Short: "Set which Slack events ping you",
@@ -84,7 +86,10 @@ func newSettingsSlackSetCmd(env Env, gf *globalFlags) *cobra.Command {
 			"22:00-08:00; it may cross midnight and the two times must differ; the en dash that get\n" +
 			"prints works too), or off to turn quiet hours off. --decisions-respect-quiet makes\n" +
 			"plans and questions that need you wait for the window to end too;\n" +
-			"--decisions-respect-quiet=false turns that off.",
+			"--decisions-respect-quiet=false turns that off.\n\n" +
+			"The live run card in Slack is compact unless --show-run-details is on, which adds the\n" +
+			"Now note, last activity and details line; --show-run-details=false returns to the\n" +
+			"compact card. Finished-run cards are unchanged.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var req uzicli.SlackPrefsUpdate
@@ -116,8 +121,13 @@ func newSettingsSlackSetCmd(env Env, gf *globalFlags) *cobra.Command {
 				req.DecisionsRespectQuiet = &v
 				changed++
 			}
+			if cmd.Flags().Changed("show-run-details") {
+				v := showRunDetails
+				req.ShowRunDetails = &v
+				changed++
+			}
 			if changed == 0 {
-				return uzicli.Exitf(uzicli.ExitUsage, "nothing to set: pass at least one of --outcome, --progress, --health, --automation, --quiet or --decisions-respect-quiet")
+				return uzicli.Exitf(uzicli.ExitUsage, "nothing to set: pass at least one of --outcome, --progress, --health, --automation, --quiet, --decisions-respect-quiet or --show-run-details")
 			}
 			c, err := env.client(gf)
 			if err != nil {
@@ -136,6 +146,7 @@ func newSettingsSlackSetCmd(env Env, gf *globalFlags) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&quiet, "quiet", "", "quiet hours as HH:MM-HH:MM in your Slack time zone (for example 22:00-08:00), or off")
 	cmd.Flags().BoolVar(&decisionsRespectQuiet, "decisions-respect-quiet", false, "let plans and questions that need you wait for quiet hours to end too (=false to turn off)")
+	cmd.Flags().BoolVar(&showRunDetails, "show-run-details", false, "show the Now note, last activity and details line on the live run card (=false for the compact card)")
 	return cmd
 }
 
@@ -220,6 +231,14 @@ func slackQuietWords(p apitypes.SlackNotifyPrefsDTO) string {
 	return crossCheckPlain(p.QuietStart) + "–" + crossCheckPlain(p.QuietEnd)
 }
 
+// slackRunCardWords renders the show-run-details preference for people.
+func slackRunCardWords(p apitypes.SlackNotifyPrefsDTO) string {
+	if p.ShowRunDetails {
+		return "shown"
+	}
+	return "hidden (compact card)"
+}
+
 // slackZoneLine says which time zone the quiet window is read in and where it came from. A server
 // that predates quiet hours reports neither a zone nor a source, so it prints no line.
 func slackZoneLine(p apitypes.SlackNotifyPrefsDTO) string {
@@ -253,6 +272,7 @@ func printSlackPrefs(p *uzicli.Printer, prefs apitypes.SlackNotifyPrefsDTO) erro
 		}
 		p.Println(slackPrefClasses[i].label + ": " + word)
 	}
+	p.Println("Run card details: " + slackRunCardWords(prefs))
 	p.Println("Quiet hours: " + slackQuietWords(prefs))
 	decisions := "no"
 	if prefs.DecisionsRespectQuiet {
@@ -266,7 +286,8 @@ func printSlackPrefs(p *uzicli.Printer, prefs apitypes.SlackNotifyPrefsDTO) erro
 	return nil
 }
 
-// slackSummaryLine is the one-line form `settings get` appends. Quiet hours appear only when set.
+// slackSummaryLine is the one-line form `settings get` appends. Quiet hours and run card details
+// appear only when set.
 func slackSummaryLine(prefs apitypes.SlackNotifyPrefsDTO) string {
 	names := []string{"run finished", "progress", "health", "automation"}
 	parts := make([]string, 0, len(names)+1)
@@ -275,6 +296,9 @@ func slackSummaryLine(prefs apitypes.SlackNotifyPrefsDTO) string {
 	}
 	if quiet := slackQuietWords(prefs); quiet != "off" {
 		parts = append(parts, "quiet hours "+quiet)
+	}
+	if prefs.ShowRunDetails {
+		parts = append(parts, "run card details shown")
 	}
 	return "Slack pings: " + strings.Join(parts, " · ")
 }

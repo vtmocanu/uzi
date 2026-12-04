@@ -35,7 +35,67 @@ const slackUnaffectedText = "Not affected by the ping choices above: decisions, 
 const slackClassLines = "Run finished (outcome): ping me\n" +
 	"Progress: card only\n" +
 	"Health: ping me\n" +
-	"Automation: off\n"
+	"Automation: off\n" +
+	"Run card details: hidden (compact card)\n"
+
+func TestSettingsSlackGetRunCardDetails(t *testing.T) {
+	for _, c := range []struct {
+		shown bool
+		want  string
+	}{{true, "Run card details: shown\n"}, {false, "Run card details: hidden (compact card)\n"}} {
+		p := slackPrefsFixture()
+		p.ShowRunDetails = c.shown
+		out, stderr, code := runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: p}), "settings", "slack", "get")
+		if code != 0 || stderr != "" || !strings.Contains(out, "Automation: off\n"+c.want+"Quiet hours: off\n") {
+			t.Errorf("shown=%v: exit %d stderr %q output %q", c.shown, code, stderr, out)
+		}
+		jout, _, code := runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: p}), "settings", "slack", "get", "--json")
+		if want := `"show_run_details": ` + map[bool]string{true: "true", false: "false"}[c.shown]; code != 0 || !strings.Contains(jout, want) {
+			t.Errorf("shown=%v: json lacks %s: %s", c.shown, want, jout)
+		}
+	}
+}
+
+func TestSettingsSlackSetShowRunDetails(t *testing.T) {
+	for _, c := range []struct{ args, body, line string }{
+		{"--show-run-details", `{"show_run_details":true}`, "Run card details: shown\n"},
+		{"--show-run-details=true", `{"show_run_details":true}`, "Run card details: shown\n"},
+		{"--show-run-details=false", `{"show_run_details":false}`, "Run card details: hidden (compact card)\n"},
+	} {
+		fc := &uzicli.FakeClient{}
+		out, stderr, code := runCLI(t, fakeEnv(fc), "settings", "slack", "set", c.args)
+		if code != 0 {
+			t.Fatalf("%s: exit %d: %s", c.args, code, stderr)
+		}
+		got, _ := json.Marshal(fc.LastSlackPrefsUpdate)
+		if string(got) != c.body || !strings.Contains(out, c.line) {
+			t.Errorf("%s: sent %s, output %q", c.args, got, out)
+		}
+	}
+	// Other flags leave it out of the body.
+	fc := &uzicli.FakeClient{}
+	if _, _, code := runCLI(t, fakeEnv(fc), "settings", "slack", "set", "--outcome", "ping"); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if got, _ := json.Marshal(fc.LastSlackPrefsUpdate); strings.Contains(string(got), "show_run_details") {
+		t.Errorf("unset flag sent: %s", got)
+	}
+	// Nothing to set names the new flag.
+	_, stderr, code := runCLI(t, fakeEnv(&uzicli.FakeClient{}), "settings", "slack", "set")
+	if code != uzicli.ExitUsage || !strings.Contains(stderr, "--decisions-respect-quiet or --show-run-details") {
+		t.Errorf("exit %d stderr %q", code, stderr)
+	}
+}
+
+func TestSettingsGetSlackSummaryRunCardDetails(t *testing.T) {
+	p := slackPrefsFixture()
+	p.ShowRunDetails = true
+	out, _, code := runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: p, Effective: &apitypes.EffectiveSettingsDTO{}}), "settings", "get")
+	want := "Slack pings: run finished ping · progress card only · health ping · automation off · run card details shown\n"
+	if code != 0 || !strings.HasSuffix(out, "\n"+want) {
+		t.Fatalf("exit %d: summary lacks %q: %s", code, want, out)
+	}
+}
 
 func TestSettingsSlackGetText(t *testing.T) {
 	fc := &uzicli.FakeClient{SlackPrefs: slackPrefsFixture()}

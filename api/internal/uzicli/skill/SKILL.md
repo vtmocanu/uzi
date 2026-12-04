@@ -415,11 +415,12 @@ uzi version
   hours can hold all but account notices until the window ends, decisions only with
   `--decisions-respect-quiet`). `--json` returns
   `{outcome, progress, health, automation, quiet_start, quiet_end, decisions_respect_quiet,
-  tz, tz_source}`: the class values are `ping`, `card_only` and `off`; `quiet_start` and
+  show_run_details, tz, tz_source}` (`show_run_details` is a bool, default false; it is
+  printed as `Run card details: shown|hidden (compact card)`): the class values are `ping`, `card_only` and `off`; `quiet_start` and
   `quiet_end` are `HH:MM` or both `""` (quiet hours off); `tz` is read-only and
   `tz_source` is `slack` or `utc_fallback`. A new account pings for every class with no
   quiet hours. `uzi settings slack` alone shows help.
-- `uzi settings slack set [--outcome ping|card-only] [--progress ping|card-only] [--health ping|card-only] [--automation ping|off] [--quiet HH:MM-HH:MM|off] [--decisions-respect-quiet[=false]]` —
+- `uzi settings slack set [--outcome ping|card-only] [--progress ping|card-only] [--health ping|card-only] [--automation ping|off] [--quiet HH:MM-HH:MM|off] [--decisions-respect-quiet[=false]] [--show-run-details[=false]]` —
   choose, per class, a Slack ping or only the live run card (`card-only`, `card_only` is
   accepted too); `--automation` takes `ping` or `off`. `--quiet 22:00-08:00` holds pings
   back during that window, read in your Slack time zone (UTC when Slack reported none),
@@ -429,7 +430,9 @@ uzi version
   en dash `get` prints (`22:00–08:00`) is accepted in place of the hyphen. `--quiet off`
   turns quiet hours off. `--decisions-respect-quiet` also makes plans and questions that need you
   wait for the window to end (`=false` turns that off; it takes effect only while quiet
-  hours are set). Only the flags you pass are sent (a setting you omit keeps its value) and
+  hours are set). `--show-run-details` adds the Now note, last activity and details line to
+  the active live run card in Slack (`=false` returns to the compact card, the default);
+  finished-run cards are unchanged. Only the flags you pass are sent (a setting you omit keeps its value) and
   at least one is required. Prints the resulting preferences like `get` (`--json` the same
   object). Usage exit 2, with no request sent, on no flag or a value that is not accepted
   (for example `--outcome off`, `--automation card-only`, `digest-only`,
