@@ -6,8 +6,10 @@
   A third hosted-worker namespace, for runs bound to a site list. It mirrors
   worker-docker-namespace.yaml's shape (namespace, quota, limits, the worker
   ServiceAccount) with the opposite purpose: where the docker tier gets broad egress,
-  this one gets none. Its NetworkPolicy (worker-isolated-networkpolicy.yaml) admits DNS,
-  the api, uzi-fetcher and one model host, and nothing else.
+  this one gets none. Its NetworkPolicy floor (worker-isolated-networkpolicy.yaml) plus
+  the FQDN egress policy (worker-isolated-model-egress.yaml) admit DNS, the api,
+  uzi-fetcher, the model host and any operator-listed provider hosts, each admitted by
+  exact name at DNS time and enforced per resolved address (ADR-0285).
 
   WHY A SEPARATE NAMESPACE: the lane's default-deny policy selects EVERY pod in it, and
   the controller's Role here is the same create-pods grant as elsewhere, so the blast

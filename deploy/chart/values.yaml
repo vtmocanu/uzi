@@ -1548,8 +1548,10 @@ workers:
   #
   # A THIRD worker namespace for runs bound to a site list: no internet. Its pods may
   # reach exactly DNS, the api's worker port, uzi-fetcher (below), the model host and
-  # the operator-listed provider gateway hosts (providerHosts, below), each by exact
-  # name, and nothing else (worker-isolated-networkpolicy.yaml). Web content
+  # the operator-listed provider gateway hosts (providerHosts, below), and nothing
+  # else. The model host and the provider hosts are each admitted by exact name at DNS
+  # time and enforced per resolved address, so other hosts sharing those addresses are
+  # reachable too (ADR-0285; worker-isolated-networkpolicy.yaml). Web content
   # reaches a lane run only through uzi-fetcher, which checks every URL against the
   # run's site list and logs every attempt.
   #
@@ -1588,8 +1590,9 @@ workers:
     # M3, D41). Default empty: no provider gateway is reachable from the lane.
     #   * Each entry is an EXACT lowercase host name (letters, digits, hyphens, at least
     #     two dot-separated labels, the last starting with a letter), never a wildcard,
-    #     scheme, port, path, IP address or IPv6 literal. A bad entry, or a value that
-    #     is not a list, fails the render naming this key and the entry's position.
+    #     scheme, port, path, IP address or IPv6 literal. With the lane on, a bad entry,
+    #     or a value that is not a list, fails the render naming this key and the
+    #     entry's position.
     #     fixtures/isolated-provider-hosts/cases.json pins this grammar for the chart
     #     and for the api's UZI_ISOLATED_PROVIDER_HOSTS parser alike.
     #   * Admitted on TCP 443 only, by exact name, enforced per resolved address like

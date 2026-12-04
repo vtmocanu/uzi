@@ -527,8 +527,11 @@ case "$exc" in *:*) bad "lane external-egress lists an IPv6 except in its 0.0.0.
 # rule after every Drop, an OVN EgressFirewall Allow before the final Deny. Absent or empty it
 # renders none of it. The host grammar is the shared fixture's, read here and by the api's
 # config test. Every property is asserted on the parsed render, and the OVN checks are
-# themselves proven on three planted defects (an Allow ahead of a Deny, an unlisted dnsName,
-# a wrong port), exit 2 when one does not trip.
+# themselves proven on five planted defects (an Allow ahead of a Deny, an unlisted dnsName,
+# a wrong port, a cidrSelector beside a dnsName, the external-egress NetworkPolicy's except
+# list dropped), exit 2 when one does not trip. The lane's NetworkPolicy objects must also be
+# identical with and without hosts, under both providers, and every lane EgressFirewall rule's
+# .to must hold exactly one key (dnsName for an Allow, cidrSelector for a Deny).
 HOSTS_FIXTURE="$SCRIPT_DIR/../fixtures/isolated-provider-hosts/cases.json"
 [ -f "$HOSTS_FIXTURE" ] || { echo "BROKEN: the shared host grammar fixture is missing at $HOSTS_FIXTURE" >&2; exit 2; }
 HOSTS_ACCEPT_N=$(yq '.accept | length' "$HOSTS_FIXTURE")
@@ -546,6 +549,24 @@ lane_antrea_fqdns() { q "$1" "$LANE_AP | .spec.egress[] | select(.action == \"Al
 lane_antrea_bad_ports() { q "$1" "[$LANE_AP | .spec.egress[] | select(.action == \"Allow\" and (.to[0] | has(\"fqdn\"))) | select((.to | length) != 1 or (.ports | length) != 1 or .ports[0].protocol != \"TCP\" or .ports[0].port != 443)] | length"; }
 lane_ovn_names() { q "$1" "$LANE_FW | .spec.egress[] | select(.type == \"Allow\") | .to.dnsName"; }
 lane_ovn_bad_ports() { q "$1" "[$LANE_FW | .spec.egress[] | select(.type == \"Allow\") | select((.ports | length) != 1 or .ports[0].protocol != \"TCP\" or .ports[0].port != 443)] | length"; }
+# lane_ovn_bad_shapes <file>: how many lane EgressFirewall rules have a .to that is not exactly
+# {dnsName} (an Allow) or {cidrSelector} (a Deny). OVN-K's EgressFirewallDestination admits ONE
+# destination key per rule (MaxProperties=1), so a second key makes the cluster reject the whole
+# firewall while the NetworkPolicy half stays opened.
+lane_ovn_bad_shapes() { q "$1" "[$LANE_FW | .spec.egress[] | select((.type == \"Allow\" and ((.to // {} | keys | join(\",\")) != \"dnsName\")) or (.type == \"Deny\" and ((.to // {} | keys | join(\",\")) != \"cidrSelector\")))] | length"; }
+# lane_np_json <file>: the lane namespace's networking.k8s.io/v1 NetworkPolicy objects as one
+# canonical JSON line (sorted by name, keys sorted). The Antrea crd.antrea.io policy is also a
+# NetworkPolicy kind, and it legitimately changes with providerHosts: assert-chart-render.sh (c)
+# checks that one exactly, so it is excluded here by apiVersion.
+lane_np_json() { qj "$1" '[select(.kind == "NetworkPolicy" and .apiVersion == "networking.k8s.io/v1" and .metadata.namespace == "uzi-workers-isolated")] | sort_by(.metadata.name) | sort_keys(..)'; }
+# lane_np_findings <render-without-hosts> <render-with-hosts>: a line when the two renders' lane
+# NetworkPolicy objects differ at all. providerHosts opens hosts through the FQDN provider only;
+# any change to the floor or the external-egress policy (a dropped except list, a widened port)
+# would reach in-cluster addresses, which the EgressFirewall does not filter (it filters only
+# traffic leaving the cluster).
+lane_np_findings() {
+  [ "$(lane_np_json "$1")" = "$(lane_np_json "$2")" ] || echo "the lane namespace's NetworkPolicy objects differ between the render without providerHosts and this one"
+}
 # lane_ovn_idx <file> <Allow|Deny>: the indexes of that rule type in the lane EgressFirewall.
 lane_ovn_idx() { q "$1" "$LANE_FW | [.spec.egress | to_entries | .[] | select(.value.type == \"$2\") | .key] | join(\" \")"; }
 # lane_ovn_order <file>: succeed iff every non-final Deny index is lower than every Allow index
@@ -566,8 +587,9 @@ lane_ovn_order() {
     }'
 }
 # ovn_lane_findings <file> <want-csv>: one line per violated property of the lane's EgressFirewall
-# (Allow destinations exactly <want-csv> with no repeat, each exactly TCP/443, no Allow ahead of a
-# non-final Deny, the last rule Deny 0.0.0.0/0), nothing when all hold.
+# (Allow destinations exactly <want-csv> with no repeat, each exactly TCP/443 and a .to of
+# exactly {dnsName}, every Deny a .to of exactly {cidrSelector}, no Allow ahead of a non-final
+# Deny, the last rule Deny 0.0.0.0/0), nothing when all hold.
 ovn_lane_findings() {
   _got=$(lane_ovn_names "$1" | sorted_csv)
   [ "$_got" = "$2" ] || echo "the Allow destinations are '$_got', want exactly '$2'"
@@ -575,6 +597,8 @@ ovn_lane_findings() {
   [ -z "$_dup" ] || echo "Allow rules repeat a destination: $_dup"
   _bp=$(lane_ovn_bad_ports "$1")
   [ "$_bp" = 0 ] || echo "$_bp Allow rules are not exactly one TCP/443 port"
+  _bs=$(lane_ovn_bad_shapes "$1")
+  [ "$_bs" = 0 ] || echo "$_bs rules have a .to that is not exactly {dnsName} (Allow) or {cidrSelector} (Deny)"
   _ord=0; lane_ovn_order "$1" || _ord=$?
   case "$_ord" in
     0) ;;
@@ -615,6 +639,14 @@ render "$WORK/lane-ovn-hosts.yaml" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" 
 [ "$(lane_api_hosts "$WORK/lane-hosts.yaml")" = "gw-a.example.com,gw-b.example.com" ] && ok "two providerHosts: the api's UZI_ISOLATED_PROVIDER_HOSTS is exactly the comma-joined list" || bad "two providerHosts: the api carries UZI_ISOLATED_PROVIDER_HOSTS='$(lane_api_hosts "$WORK/lane-hosts.yaml")'"
 expect_findings "two providerHosts: the lane's Antrea FQDN Allows are exactly {api.anthropic.com, gw-a, gw-b}, one rule each, TCP/443" "$(antrea_lane_findings "$WORK/lane-hosts.yaml" "$WANT_AB")"
 expect_findings "two providerHosts: the lane EgressFirewall allows exactly {api.anthropic.com, gw-a, gw-b} on TCP/443, no Allow ahead of a non-final Deny, Deny 0.0.0.0/0 last" "$(ovn_lane_findings "$WORK/lane-ovn-hosts.yaml" "$WANT_AB")"
+# The lane's NetworkPolicy objects do not change with the list, under either provider: the hosts are
+# opened through the FQDN provider alone. The comparison needs objects to compare (an empty set on
+# both sides would be equal).
+for f in lane-on lane-ovn; do
+  [ "$(lane_np_json "$WORK/$f.yaml")" != "[]" ] || { echo "BROKEN: $f.yaml has no networking.k8s.io/v1 NetworkPolicy in the lane namespace, so there is nothing to compare" >&2; exit 2; }
+done
+expect_findings "two providerHosts: the lane namespace's NetworkPolicy objects are identical to the Antrea render without providerHosts" "$(lane_np_findings "$WORK/lane-on.yaml" "$WORK/lane-hosts.yaml")"
+expect_findings "two providerHosts: the lane namespace's NetworkPolicy objects are identical to the OVN render without providerHosts" "$(lane_np_findings "$WORK/lane-ovn.yaml" "$WORK/lane-ovn-hosts.yaml")"
 # Antrea: the provider rules are named, and every one of them follows the whole Drop belt.
 got=$(q "$WORK/lane-hosts.yaml" "$LANE_AP | [.spec.egress | to_entries | .[] | select(.value.action == \"Drop\") | .key] | sort | .[-1]")
 first=$(q "$WORK/lane-hosts.yaml" "$LANE_AP | [.spec.egress | to_entries | .[] | select(.value.action == \"Allow\" and (.value.to[0] | has(\"fqdn\"))) | .key] | sort | .[0]")
@@ -653,28 +685,38 @@ render "$WORK/pin-ovn-empty.yaml" -f "$WORK/workers.yaml" -f "$WORK/lane.yaml" $
 cmp -s "$WORK/pin-absent.yaml" "$WORK/pin-empty.yaml" && ok "an empty providerHosts renders the Antrea lane byte-identical to an absent one" || bad "an empty providerHosts changes the Antrea lane render"
 cmp -s "$WORK/pin-ovn-absent.yaml" "$WORK/pin-ovn-empty.yaml" && ok "an empty providerHosts renders the OVN lane byte-identical to an absent one" || bad "an empty providerHosts changes the OVN lane render"
 
-# The three planted defects, against the OVN render with hosts. Each must trip its own finding.
+# The five planted defects, against the OVN render with hosts. Each must trip its own finding.
 HOSTS_MUT_SEL="$LANE_FW | .spec.egress"
+# ovn_hosts_findings <file>: every OVN property of a with-hosts render: the EgressFirewall's own and
+# the lane NetworkPolicy objects' identity with the OVN render without hosts.
+ovn_hosts_findings() {
+  ovn_lane_findings "$1" "$WANT_AB"
+  lane_np_findings "$WORK/lane-ovn.yaml" "$1"
+}
 ovn_mutant_trips() { # <what> <finding needle> <yq expression>
   yq ea "$3" "$WORK/lane-ovn-hosts.yaml" > "$WORK/ovn-mutant.yaml"
   if cmp -s "$WORK/ovn-mutant.yaml" "$WORK/lane-ovn-hosts.yaml"; then
     echo "BROKEN: the OVN mutant '$1' left the render unchanged, so there is nothing to detect" >&2
     exit 2
   fi
-  _out=$(ovn_lane_findings "$WORK/ovn-mutant.yaml" "$WANT_AB")
+  _out=$(ovn_hosts_findings "$WORK/ovn-mutant.yaml")
   case "$_out" in
-    *"$2"*) ok "OVN mutant self-test: $1 trips the lane EgressFirewall check ($2)" ;;
+    *"$2"*) ok "OVN mutant self-test: $1 trips the lane OVN check ($2)" ;;
     *) echo "BROKEN: the OVN mutant '$1' did not trip '$2': the check is not working, so that defect in a real render would read as green. Findings were: ${_out:-none}" >&2
        exit 2 ;;
   esac
 }
-[ -z "$(ovn_lane_findings "$WORK/lane-ovn-hosts.yaml" "$WANT_AB")" ] || { echo "BROKEN: the unmutated OVN render already has findings, so the mutants prove nothing" >&2; exit 2; }
+[ -z "$(ovn_hosts_findings "$WORK/lane-ovn-hosts.yaml")" ] || { echo "BROKEN: the unmutated OVN render already has findings, so the mutants prove nothing" >&2; exit 2; }
 ovn_mutant_trips "an Allow moved ahead of a Deny" "precedes a non-final Deny" \
   "($HOSTS_MUT_SEL) |= ([.[] | select(.to.dnsName == \"gw-b.example.com\")] + [.[] | select(.to.dnsName != \"gw-b.example.com\")])"
 ovn_mutant_trips "an unlisted dnsName" "the Allow destinations are" \
   "($LANE_FW | .spec.egress[] | select(.to.dnsName == \"gw-b.example.com\") | .to.dnsName) = \"unlisted.example.net\""
 ovn_mutant_trips "a wrong port" "not exactly one TCP/443 port" \
   "($LANE_FW | .spec.egress[] | select(.to.dnsName == \"gw-b.example.com\") | .ports[0].port) = 8443"
+ovn_mutant_trips "a cidrSelector beside a provider Allow's dnsName" "have a .to that is not exactly" \
+  "($LANE_FW | .spec.egress[] | select(.to.dnsName == \"gw-b.example.com\") | .to.cidrSelector) = \"0.0.0.0/0\""
+ovn_mutant_trips "the external-egress NetworkPolicy without its except list" "NetworkPolicy objects differ" \
+  "del(select(.kind == \"NetworkPolicy\" and .metadata.name == \"uzi-worker-isolated-external-egress\") | .spec.egress[0].to[0].ipBlock.except)"
 
 # Lane off renders none of it, and does not read the list: not the env, not a rule, and not even an invalid entry.
 render "$WORK/lane-off-hosts.yaml" -f "$WORK/workers.yaml" --set workers.fqdnEgress.enabled=true --set-json "$PH_AB"
