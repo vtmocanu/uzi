@@ -1059,7 +1059,7 @@ type evLogRun struct {
 var (
 	evEnvKVRE     = regexp.MustCompile(`(\w+)=(\S*)`)
 	evTreeKVRE    = regexp.MustCompile(`(\w+)=(\S*)`)
-	evCheckRE     = regexp.MustCompile(`^STATS-CHECK (PASS|FAIL|UNPAIRED) phase=(\S+)(?: records=(\d+))?`)
+	evCheckRE     = regexp.MustCompile(`^STATS-CHECK (PASS|FAIL|UNPAIRED) phase=(\S+)(?: records=(\d+))?(?:\s|$)`)
 	evInventoryRE = regexp.MustCompile(`^PLAN-SHAPE-INVENTORY group=(\S+) key=(\S+)\s*$`)
 	evShapeRE     = regexp.MustCompile(`^PLAN-SHAPE group=(\S+) key=(\S+) workload=\S+ stmt=\S+ mode=\S+ sql=(\S+) args=(\S*) tree=(.*)$`)
 )
@@ -1104,7 +1104,9 @@ func evParseEvidenceLog(text string) *evLogRun {
 			if m := evCheckRE.FindStringSubmatch(line); m != nil {
 				n := -1
 				if m[3] != "" {
-					n, _ = strconv.Atoi(m[3])
+					if v, err := strconv.Atoi(m[3]); err == nil {
+						n = v
+					}
 				}
 				run.checks = append(run.checks, evStatsCheck{verdict: m[1], phase: m[2], records: n})
 			} else {
@@ -1315,6 +1317,8 @@ func evCheckSideStats(res *evCompareResult, name string, run *evLogRun, phases [
 	for _, p := range phases {
 		if pass[p] != 1 {
 			res.fail("side %s: %d STATS-CHECK PASS lines for phase %s, want 1", name, pass[p], p)
+		} else if passRecords[p] < 0 {
+			res.fail("side %s: STATS-CHECK PASS phase=%s carries no whole records= count", name, p)
 		} else if got := len(run.records[p]); passRecords[p] != got {
 			// The PASS line counts the records the phase logged; a shorter record list is not the
 			// set that passed.
@@ -1541,8 +1545,8 @@ func evObsKey(line string) (string, bool) {
 // The measurement fields each TIMING line (measure) and REQUEST line (timeRequests) is written
 // with. Zero values, zero-ms durations and non-zero timeout counts all match.
 var (
-	evTimingMeasureRE  = regexp.MustCompile(` n=\d+ reduced=(true|false) median=\d+(\.\d+)?ms p95=\d+(\.\d+)?ms max=\d+(\.\d+)?ms( |$)`)
-	evRequestMeasureRE = regexp.MustCompile(` n=\d+ timeouts=\d+ warm_timeouts=\d+ total median=\d+(\.\d+)?ms p95=\d+(\.\d+)?ms max=\d+(\.\d+)?ms( |$)`)
+	evTimingMeasureRE  = regexp.MustCompile(` mode=\S+ n=\d+ reduced=(true|false) median=\d+(\.\d+)?ms p95=\d+(\.\d+)?ms max=\d+(\.\d+)?ms jit=\S+ pid=\d+$`)
+	evRequestMeasureRE = regexp.MustCompile(` n=\d+ timeouts=\d+ warm_timeouts=\d+ total median=\d+(\.\d+)?ms p95=\d+(\.\d+)?ms max=\d+(\.\d+)?ms \| step medians: auth=\d+(\.\d+)?ms history=\d+(\.\d+)?ms cohort\+decode=\d+(\.\d+)?ms latest=\d+(\.\d+)?ms supporting=\d+(\.\d+)?ms$`)
 )
 
 // evObsNorm is a TIMING or REQUEST line with the UZI_EVIDENCE_LABEL prefix removed from its
@@ -2354,10 +2358,10 @@ func evSynthLog(o evSynthOpts) string {
 			}
 		}
 	}
-	b.WriteString("REQUEST rel-base rel-owner-30d-harness n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms | step medians: auth=0.1ms\n")
-	b.WriteString("REQUEST rel-idx rel-admin-all-30d-harness n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms | step medians: auth=0.1ms\n")
+	b.WriteString("REQUEST rel-base rel-owner-30d-harness n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms | step medians: auth=0.1ms history=0.2ms cohort+decode=0.3ms latest=0.4ms supporting=0.5ms\n")
+	b.WriteString("REQUEST rel-idx rel-admin-all-30d-harness n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms | step medians: auth=0.1ms history=0.2ms cohort+decode=0.3ms latest=0.4ms supporting=0.5ms\n")
 	if o.sup {
-		b.WriteString("REQUEST rel-base rel-owner-30d-only n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms | step medians: auth=0.1ms\n")
+		b.WriteString("REQUEST rel-base rel-owner-30d-only n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms | step medians: auth=0.1ms history=0.2ms cohort+decode=0.3ms latest=0.4ms supporting=0.5ms\n")
 	}
 	b.WriteString("EVIDENCE-RUN COMPLETE\n")
 	return b.String()
@@ -2528,6 +2532,13 @@ func TestEvidenceStatsCheckCompareRecordsAcrossSides(t *testing.T) {
 	} else {
 		evExpectFailure(t, "matching index omission", evCompareEvidence(da, dropIdx(evSecondRun(a)), evCompareRepeat, expect), "STATS-CHECK PASS phase=rel-idx reports records=")
 	}
+	// A count token with trailing text is no count: the PASS line's count is refused.
+	nBase := len(evParseEvidenceLog(a).records["rel-base"])
+	bad := strings.Replace(a, fmt.Sprintf("STATS-CHECK PASS phase=rel-base records=%d\n", nBase), fmt.Sprintf("STATS-CHECK PASS phase=rel-base records=%dgarbage\n", nBase), 1)
+	if bad == a {
+		t.Fatal("the malformed-count mutation did not apply")
+	}
+	evExpectFailure(t, "malformed records count", evCompareEvidence(bad, a, evCompareRepeat, expect), "side a: STATS-CHECK PASS phase=rel-base carries no whole records= count")
 	// STATS-COMPLETE index list that does not match the index records.
 	b := strings.Replace(a, "STATS-COMPLETE phase=rel-idx tables=["+strings.Join(evCoveredTables, ",")+"] indexes=[runs_pkey,idx_runs_status,runs_terminal_end_idx]",
 		"STATS-COMPLETE phase=rel-idx tables=["+strings.Join(evCoveredTables, ",")+"] indexes=[runs_pkey,idx_runs_status]", 1)
@@ -2731,7 +2742,7 @@ func TestEvidenceStatsCheckCompareObservations(t *testing.T) {
 	evExpectFailure(t, "side b without its supporting-only request", repeat(a, evDropLines(b, "REQUEST rel-base rel-owner-30d-only")), "side b: no supporting-only REQUEST line")
 	evExpectFailure(t, "side b missing a reliability request", repeat(a, evDropLines(b, "REQUEST rel-idx ")), "reliability REQUEST lines differ")
 	evExpectFailure(t, "side b with a duplicated request",
-		repeat(a, strings.Replace(b, "EVIDENCE-RUN COMPLETE", "REQUEST rel-base rel-owner-30d-harness n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms\nEVIDENCE-RUN COMPLETE", 1)), "side b: duplicate REQUEST line for rel-base rel-owner-30d-harness")
+		repeat(a, strings.Replace(b, "EVIDENCE-RUN COMPLETE", "REQUEST rel-base rel-owner-30d-harness n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms | step medians: auth=0.1ms history=0.2ms cohort+decode=0.3ms latest=0.4ms supporting=0.5ms\nEVIDENCE-RUN COMPLETE", 1)), "side b: duplicate REQUEST line for rel-base rel-owner-30d-harness")
 	// UZI_EVIDENCE_LABEL prefixes the phase of both TIMING and REQUEST lines. Two logs labelled
 	// differently still validate, and every observation pairs with its counterpart.
 	label := func(text, l string) string {
@@ -2767,6 +2778,13 @@ func TestEvidenceStatsCheckCompareObservations(t *testing.T) {
 	evExpectFailure(t, "request line without measurements",
 		repeat(a, strings.Replace(b, "REQUEST rel-idx rel-admin-all-30d-harness n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms", "REQUEST rel-idx rel-admin-all-30d-harness", 1)),
 		"side b: REQUEST line without its measurements")
+	// A line cut after its totals has lost the rest of its measurements.
+	evExpectFailure(t, "request line cut after max",
+		repeat(a, strings.Replace(b, "max=3.0ms | step medians: auth=0.1ms history=0.2ms cohort+decode=0.3ms latest=0.4ms supporting=0.5ms\nREQUEST rel-idx", "max=3.0ms\nREQUEST rel-idx", 1)),
+		"side b: REQUEST line without its measurements")
+	evExpectFailure(t, "timing line cut after max",
+		repeat(a, strings.Replace(b, " mode=generic n=20 reduced=false median=1.0ms p95=2.0ms max=3.0ms jit=off pid=1", " mode=generic n=20 reduced=false median=1.0ms p95=2.0ms max=3.0ms", 1)),
+		"side b: TIMING line without its measurements")
 	// Zero durations and timeout samples are valid measurements.
 	zero := strings.ReplaceAll(b, "median=1.0ms p95=2.0ms max=3.0ms", "median=0.0ms p95=0.0ms max=0.0ms")
 	zero = strings.ReplaceAll(zero, "n=20 timeouts=0 warm_timeouts=0", "n=20 timeouts=3 warm_timeouts=1")
@@ -2792,6 +2810,6 @@ func TestEvidenceStatsCheckCompareObservations(t *testing.T) {
 	evExpectFailure(t, "historical base without TIMING lines", hist(cand, evDropLines(base, "TIMING ")), `side b: 0 lines "TIMING rel-base rel-owner-30d-harness mode=custom"`)
 	evExpectFailure(t, "historical base without REQUEST lines", hist(cand, evDropLines(base, "REQUEST ")), "side b: no reliability REQUEST line at rel-base")
 	evExpectFailure(t, "historical base with a supporting-only request",
-		hist(cand, strings.Replace(base, "EVIDENCE-RUN COMPLETE", "REQUEST rel-base rel-owner-30d-only n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms\nEVIDENCE-RUN COMPLETE", 1)),
+		hist(cand, strings.Replace(base, "EVIDENCE-RUN COMPLETE", "REQUEST rel-base rel-owner-30d-only n=20 timeouts=0 warm_timeouts=0 total median=1.0ms p95=2.0ms max=3.0ms | step medians: auth=0.1ms history=0.2ms cohort+decode=0.3ms latest=0.4ms supporting=0.5ms\nEVIDENCE-RUN COMPLETE", 1)),
 		"side b: unexpected supporting-only REQUEST line")
 }
