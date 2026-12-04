@@ -890,6 +890,11 @@ func TestForgejoListIssueLabelEventsMapping(t *testing.T) {
 			if r.Header.Get("Authorization") != "token forgejo-abcdefabcdef" {
 				t.Errorf("hand-rolled GET must carry the token: %q", r.Header.Get("Authorization"))
 			}
+			if p := r.URL.Query().Get("page"); p != "1" {
+				// Past the last page the real endpoint returns an empty array.
+				_, _ = w.Write([]byte("[]"))
+				return
+			}
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				// A plain comment: must be filtered out (not a label event).
 				{"id": 500, "type": "comment", "body": "just a note",
@@ -1368,9 +1373,9 @@ func TestForgejoRawGetLimitedStopsAtLimit(t *testing.T) {
 //
 // A valid oversized array (not an "A"-run) is required: an "A"-run is invalid JSON at
 // ANY length, so it errors capped OR uncapped and cannot distinguish the two — the
-// vacuity this rework fixes. The over-cap body uses few, heavily-padded entries so
-// that when read whole it stays under forgejoPerPage (loop ends after one page) and
-// under maxForgeItems, i.e. the uncapped path returns success, not a pagination cap.
+// vacuity this rework fixes. The over-cap body uses few, heavily-padded entries and
+// both mocks serve their body on page 1 only (an empty page after it ends the loop),
+// so the uncapped path returns success, not a pagination cap.
 // Mirrors forgejo_pipelines_test.go's over-cap technique of serving a maxTraceBytes-
 // class body rather than actually streaming gigabytes.
 func TestForgejoListIssueLabelEventsCapsOversizedTimeline(t *testing.T) {
@@ -1378,7 +1383,7 @@ func TestForgejoListIssueLabelEventsCapsOversizedTimeline(t *testing.T) {
 
 	// Build an oversized but VALID JSON timeline array. Few entries, each heavily
 	// padded, so the serialized length exceeds the cap while the entry count stays
-	// well under forgejoPerPage (loop ends after page 1) and maxForgeItems.
+	// well under maxForgeItems.
 	const padBytes = 2 << 20 // 2 MiB per entry; 9 entries comfortably exceed the 16 MiB cap
 	oversized := make([]forgejoTimelineEntry, 0, 9)
 	for i := 0; i < 9; i++ {
@@ -1400,18 +1405,12 @@ func TestForgejoListIssueLabelEventsCapsOversizedTimeline(t *testing.T) {
 	if int64(len(oversizedBody)) <= maxTraceBytes+1 {
 		t.Fatalf("test bug: oversized body (%d bytes) must exceed the cap (%d)", len(oversizedBody), maxTraceBytes+1)
 	}
-	// And it must be < forgejoPerPage entries so the whole-read path stops after one
-	// page instead of looping into a pagination-cap error (which would also be a
-	// non-nil error and mask a reverted cap).
-	if len(oversized) >= forgejoPerPage {
-		t.Fatalf("test bug: oversized entry count (%d) must be < forgejoPerPage (%d)", len(oversized), forgejoPerPage)
-	}
-
+	// The mock serves the body on page 1 only and an empty page after it, so a
+	// whole-read path (cap removed) ends after page 2 with success instead of looping
+	// into a pagination-cap error (which would also be a non-nil error and mask a
+	// reverted cap).
 	overMock := newMockForgejo(t, map[string]http.HandlerFunc{
-		"/repos/acme/widgets/issues/11/timeline": func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(oversizedBody)
-		},
+		"/repos/acme/widgets/issues/11/timeline": forgejoFirstPageOnly(oversizedBody),
 	})
 	overDriver := newForgejoDriver(t, overMock, "forgejo-abcdefabcdef")
 
@@ -1447,10 +1446,7 @@ func TestForgejoListIssueLabelEventsCapsOversizedTimeline(t *testing.T) {
 		t.Fatalf("test bug: control body (%d bytes) must stay under the cap (%d)", len(underBody), maxTraceBytes+1)
 	}
 	underMock := newMockForgejo(t, map[string]http.HandlerFunc{
-		"/repos/acme/widgets/issues/11/timeline": func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(underBody)
-		},
+		"/repos/acme/widgets/issues/11/timeline": forgejoFirstPageOnly(underBody),
 	})
 	underDriver := newForgejoDriver(t, underMock, "forgejo-abcdefabcdef")
 

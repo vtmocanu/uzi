@@ -261,7 +261,15 @@ func (f *forgejo) ListIssueLabelEvents(ctx context.Context, projectID, issueIID 
 			return nil, f.wrapErr("list issue label events", forgePaginationCapErr("item", maxForgeItems))
 		}
 		// The timeline is chronological (oldest first), matching the GitLab driver.
-		if len(entries) < forgejoPerPage {
+		// Only an EMPTY page ends it: Forgejo clamps `limit` to its MAX_RESPONSE_ITEMS
+		// setting and sends no Link header on this endpoint, so a page shorter than
+		// forgejoPerPage is not proof of the end (a lowered setting makes every page
+		// short). The terminal empty probe counts toward maxForgePages. Residual gap:
+		// Forgejo releases before its upstream timeline pagination fix (forgejo #15352)
+		// drop cross-references invisible to this repo AFTER paging, so a page whose
+		// every entry was such a reference comes back empty mid-stream and ends the
+		// read early. Label events after it are then missed. Tracked in #5000.
+		if len(entries) == 0 {
 			break
 		}
 		if page >= maxForgePages {
