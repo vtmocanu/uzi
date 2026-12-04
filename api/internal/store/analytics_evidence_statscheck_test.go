@@ -1232,6 +1232,10 @@ func evCompareEvidence(textA, textB, mode string, expect []string) evCompareResu
 	if len(res.Failures) > 0 {
 		return res
 	}
+	evCheckObservations(&res, a, b, mode)
+	if len(res.Failures) > 0 {
+		return res
+	}
 	// Two separate runs never record identical timings, so identical TIMING and REQUEST lines are
 	// one run given twice (the same path, a copy, or a copy with an edit elsewhere) and prove no
 	// repeatability.
@@ -1378,6 +1382,105 @@ func evCheckShapes(res *evCompareResult, a, b *evLogRun, mode string) {
 	if mode == evCompareHistorical {
 		// The candidate's supporting evidence is checked on its own: the base tree carries none.
 		check("a", a, "sup-base")
+	}
+}
+
+// evCheckObservations refuses a side whose TIMING or REQUEST lines are incomplete, so a log that
+// lost its measurements never yields a clean comparison. TIMING: measure logs one line per
+// workload and timing mode (EVIDENCE-ENV MODES) under its phase, and the supporting workloads
+// (inventory group sup-base) are timed under phase rel-base; the expected lines follow from the
+// side's own inventory, so both sides omitting the same line still fails. REQUEST: the request
+// specs are not in the log, so each side needs at least one reliability request at rel-base and,
+// where the side carries supporting evidence, at least one supporting-only request (workload
+// rel-<spec>-only); the reliability request sets must match across sides, and in repeat mode the
+// supporting ones too. In historical mode the base side carries no supporting evidence (the same
+// exception evCheckShapes makes).
+func evCheckObservations(res *evCompareResult, a, b *evLogRun, mode string) {
+	type reqSets struct{ rel, sup map[string]bool }
+	check := func(name string, run *evLogRun, sup bool) reqSets {
+		modes := strings.Split(run.env["MODES"], ",")
+		if slices.Contains(modes, "") {
+			res.fail("side %s: EVIDENCE-ENV MODES=%q names no timing mode", name, run.env["MODES"])
+		}
+		groups := map[string]string{"rel-base": "rel-base", "rel-idx": "rel-idx"}
+		if sup {
+			groups["sup-base"] = "rel-base"
+		}
+		want := map[string]int{}
+		for _, g := range evSortedKeys(groups) {
+			seen := map[string]bool{}
+			for _, k := range run.inventory[g] {
+				w, _, _ := strings.Cut(k, "/")
+				if seen[w] {
+					continue
+				}
+				seen[w] = true
+				for _, m := range modes {
+					want["TIMING "+groups[g]+" "+w+" mode="+m]++
+				}
+			}
+		}
+		got := map[string]int{}
+		for _, l := range run.timings {
+			got[evLineKey(l, " n=")]++
+		}
+		for _, k := range evSortedKeys(want) {
+			if got[k] != want[k] {
+				res.fail("side %s: %d lines %q, want %d", name, got[k], k, want[k])
+			}
+		}
+		for _, k := range evSortedKeys(got) {
+			if want[k] == 0 {
+				res.fail("side %s: unexpected timing line %q (no such workload in the inventory)", name, k)
+			}
+		}
+		rs := reqSets{rel: map[string]bool{}, sup: map[string]bool{}}
+		for _, l := range run.requests {
+			f := strings.Fields(l)
+			if len(f) < 3 {
+				res.fail("side %s: unparseable REQUEST line %.100q", name, l)
+				continue
+			}
+			// The phase field carries the optional UZI_EVIDENCE_LABEL prefix.
+			phase := ""
+			for _, p := range []string{"rel-base", "rel-idx"} {
+				if strings.HasSuffix(f[1], p) {
+					phase = p
+				}
+			}
+			if phase == "" {
+				res.fail("side %s: REQUEST line with unknown phase %q", name, f[1])
+				continue
+			}
+			set := rs.rel
+			if strings.HasSuffix(f[2], "-only") {
+				set = rs.sup
+			}
+			k := phase + " " + f[2]
+			if set[k] {
+				res.fail("side %s: duplicate REQUEST line for %s", name, k)
+			}
+			set[k] = true
+		}
+		hasBase := false
+		for k := range rs.rel {
+			hasBase = hasBase || strings.HasPrefix(k, "rel-base ")
+		}
+		if !hasBase {
+			res.fail("side %s: no reliability REQUEST line at rel-base", name)
+		}
+		if sup && len(rs.sup) == 0 {
+			res.fail("side %s: no supporting-only REQUEST line", name)
+		}
+		return rs
+	}
+	ra := check("a", a, true)
+	rb := check("b", b, mode == evCompareRepeat)
+	if !maps.Equal(ra.rel, rb.rel) {
+		res.fail("the two sides' reliability REQUEST lines differ: a=%v b=%v", evSortedKeys(ra.rel), evSortedKeys(rb.rel))
+	}
+	if mode == evCompareRepeat && !maps.Equal(ra.sup, rb.sup) {
+		res.fail("the two sides' supporting-only REQUEST lines differ: a=%v b=%v", evSortedKeys(ra.sup), evSortedKeys(rb.sup))
 	}
 }
 
@@ -2151,13 +2254,30 @@ func evSynthLog(o evSynthOpts) string {
 		}
 	}
 	for _, g := range groups {
+		timed := map[string]bool{}
 		for _, k := range evSynthInventory(g) {
 			parts := strings.Split(k, "/")
 			fmt.Fprintf(&b, "PLAN-SHAPE group=%s key=%s workload=%s stmt=%s mode=%s sql=%s args=%s tree=0:Aggregate;1:Seq Scan,rel=runs\n", g, k, parts[0], parts[1], parts[2], "sqlmd5", "argsmd5")
-			fmt.Fprintf(&b, "TIMING %s %s %s mode=%s n=20 reduced=false median=1.0ms p95=2.0ms max=3.0ms jit=off pid=1\n", g, parts[0], parts[1], parts[2])
+			if timed[parts[0]] {
+				continue
+			}
+			timed[parts[0]] = true
+			// The harness's format: one line per workload and timing mode; the supporting
+			// workloads are timed under phase rel-base.
+			phase := g
+			if g == "sup-base" {
+				phase = "rel-base"
+			}
+			for _, m := range strings.Split(env["MODES"], ",") {
+				fmt.Fprintf(&b, "TIMING %s %s mode=%s n=20 reduced=false median=1.0ms p95=2.0ms max=3.0ms jit=off pid=1\n", phase, parts[0], m)
+			}
 		}
 	}
 	b.WriteString("REQUEST rel-base rel-owner-30d-harness n=20 timeouts=0 warm_timeouts=0 total median=1.0ms\n")
+	b.WriteString("REQUEST rel-idx rel-admin-all-30d-harness n=20 timeouts=0 warm_timeouts=0 total median=1.0ms\n")
+	if o.sup {
+		b.WriteString("REQUEST rel-base rel-owner-30d-only n=20 timeouts=0 warm_timeouts=0 total median=1.0ms\n")
+	}
 	b.WriteString("EVIDENCE-RUN COMPLETE\n")
 	return b.String()
 }
@@ -2481,4 +2601,52 @@ func TestEvidenceStatsCheckPin(t *testing.T) {
 			t.Errorf("%s: want an error containing %q, got %v", name, c.want, c.err)
 		}
 	}
+}
+
+// TestEvidenceStatsCheckCompareObservations: a side whose TIMING or REQUEST lines are missing,
+// duplicated or unexpected never yields a clean comparison (CodeRabbit review on PR #4984).
+func TestEvidenceStatsCheckCompareObservations(t *testing.T) {
+	t.Parallel()
+	a := evSynthLog(evSynthOpts{sup: true})
+	b := evSecondRun(a)
+	repeat := func(x, y string) evCompareResult {
+		return evCompareEvidence(x, y, evCompareRepeat, []string{evSynthSHA})
+	}
+	evExpectFailure(t, "side b without TIMING lines", repeat(a, evDropLines(b, "TIMING ")), `side b: 0 lines "TIMING rel-base rel-owner-30d-harness mode=custom"`)
+	evExpectFailure(t, "side b without REQUEST lines", repeat(a, evDropLines(b, "REQUEST ")), "side b: no reliability REQUEST line at rel-base")
+	evExpectFailure(t, "side b missing one timing line", repeat(a, evDropFirstLine(b, "TIMING rel-idx ")), `side b: 0 lines "TIMING rel-idx rel-admin-all-30d-harness mode=custom"`)
+	// Both sides omitting the same line still fails: the expected lines come from the inventory.
+	evExpectFailure(t, "both sides missing the same timing line",
+		repeat(evDropFirstLine(a, "TIMING rel-idx "), evDropFirstLine(b, "TIMING rel-idx ")), `side a: 0 lines "TIMING rel-idx rel-admin-all-30d-harness mode=custom"`)
+	evExpectFailure(t, "side b with a duplicated timing line",
+		repeat(a, strings.Replace(b, "REQUEST rel-base rel-owner-30d-harness", "TIMING rel-base sup-owner-30d mode=generic n=20 reduced=false median=1.0ms\nREQUEST rel-base rel-owner-30d-harness", 1)),
+		`side b: 2 lines "TIMING rel-base sup-owner-30d mode=generic", want 1`)
+	evExpectFailure(t, "side b with a timing line for no inventory workload",
+		repeat(a, strings.Replace(b, "REQUEST rel-base rel-owner-30d-harness", "TIMING rel-base rel-ghost mode=custom n=20\nREQUEST rel-base rel-owner-30d-harness", 1)),
+		`unexpected timing line "TIMING rel-base rel-ghost mode=custom"`)
+	evExpectFailure(t, "side b without its supporting timing lines", repeat(a, evDropLines(b, "TIMING rel-base sup-")), `side b: 0 lines "TIMING rel-base sup-owner-30d mode=custom"`)
+	evExpectFailure(t, "side b without its supporting-only request", repeat(a, evDropLines(b, "REQUEST rel-base rel-owner-30d-only")), "side b: no supporting-only REQUEST line")
+	evExpectFailure(t, "side b missing a reliability request", repeat(a, evDropLines(b, "REQUEST rel-idx ")), "reliability REQUEST lines differ")
+	evExpectFailure(t, "side b with a duplicated request",
+		repeat(a, strings.Replace(b, "EVIDENCE-RUN COMPLETE", "REQUEST rel-base rel-owner-30d-harness n=20\nEVIDENCE-RUN COMPLETE", 1)), "side b: duplicate REQUEST line for rel-base rel-owner-30d-harness")
+	// A labelled run (UZI_EVIDENCE_LABEL prefixes the REQUEST phase) still classifies its lines.
+	labelled := strings.ReplaceAll(b, "REQUEST rel-", "REQUEST cand-rel-")
+	if res := repeat(a, labelled); len(res.Failures) != 0 {
+		t.Errorf("a labelled REQUEST phase must pass: %v", res.Failures)
+	}
+
+	// Historical: the base carries no supporting evidence, the candidate must carry both classes.
+	const baseSHA = "2222222222222222222222222222222222222222"
+	hist := func(x, y string) evCompareResult {
+		return evCompareEvidence(x, y, evCompareHistorical, []string{evSynthSHA, baseSHA})
+	}
+	cand := evSynthLog(evSynthOpts{sup: true})
+	base := evSynthLog(evSynthOpts{commit: baseSHA})
+	if res := hist(cand, base); len(res.Failures) != 0 {
+		t.Fatalf("historical clean comparison: %v", res.Failures)
+	}
+	evExpectFailure(t, "historical candidate without supporting timing lines", hist(evDropLines(cand, "TIMING rel-base sup-"), base), `side a: 0 lines "TIMING rel-base sup-owner-30d mode=custom"`)
+	evExpectFailure(t, "historical candidate without its supporting-only request", hist(evDropLines(cand, "REQUEST rel-base rel-owner-30d-only"), base), "side a: no supporting-only REQUEST line")
+	evExpectFailure(t, "historical base without TIMING lines", hist(cand, evDropLines(base, "TIMING ")), `side b: 0 lines "TIMING rel-base rel-owner-30d-harness mode=custom"`)
+	evExpectFailure(t, "historical base without REQUEST lines", hist(cand, evDropLines(base, "REQUEST ")), "side b: no reliability REQUEST line at rel-base")
 }
