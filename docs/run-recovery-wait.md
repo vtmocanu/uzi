@@ -369,9 +369,9 @@ roll until you cancel or discard it. See
    `secret_remediation_active` Resume is refused (409): export an available
    archive or have an operator recover from worker storage. Before Cancel, check
    that the exported archive or the operator recovery contains the work you need.
-   Cancel ends the run. After Cancel, remove the flagged value from the recovered
+   Cancel ends the run. After Cancel, remove every flagged value from the recovered
    work locally, including from every unpublished commit that would be pushed (not
-   just the working tree), and verify the resulting history no longer contains it
+   just the working tree), and verify the resulting history no longer contains any of them
    before publishing. Then continue from the clean result: push the cleaned branch,
    or start a new run. A new run for the same issue is refused while the held run
    is open.
@@ -396,10 +396,10 @@ source is held under an active secret-scan remediation; Resume cannot succeed
 unchanged. An available recovery archive (`uzi run export <id>`) may omit later
 work kept on the worker; an operator can recover the retained work from worker
 storage. Before Cancel, check that the exported archive or the operator recovery
-contains the work you need. Cancel ends the run. After Cancel, remove the flagged
+contains the work you need. Cancel ends the run. After Cancel, remove every flagged
 value from the recovered work locally, including from every unpublished commit that
 would be pushed (not just the working tree), and verify the resulting history no
-longer contains it before publishing. Then continue from the clean result: push the
+longer contains any of them before publishing. Then continue from the clean result: push the
 cleaned branch, or start a new run. A new run for the same issue is refused while
 the held run is open." The resume SQL is fenced on the same predicate.
 The two routes are an available archive (`uzi run export <id> --output <path>`,
@@ -408,9 +408,9 @@ operator recovery from retained worker storage (see
 [Run recovery](run-recovery.md#retained-source-failure-and-local-proof), the
 failed source-only paragraph). Before Cancel, check that the exported archive or the
 operator recovery contains the work you need. Cancel ends the run. After Cancel,
-remove the flagged value from the recovered work locally, including from every
+remove every flagged value from the recovered work locally, including from every
 unpublished commit that would be pushed (not just the working tree), and verify the
-resulting history no longer contains it before publishing. Then continue from the
+resulting history no longer contains any of them before publishing. Then continue from the
 clean result: push the cleaned branch, or start a new run. A new run for the same
 issue is refused while the held run is open. `uzi run get`, `list`, `wait`, `inputs`
 print no Resume command in this state and show those steps in their guidance line;

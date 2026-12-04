@@ -637,9 +637,9 @@ export an available archive (`uzi run export <id> --output <path>`, which may om
 work kept on the worker) or have an operator recover from retained worker storage (see
 the failed source-only paragraph below). Before Cancel, check that the exported archive
 or the operator recovery contains the work you need. Cancel ends the run. After Cancel,
-remove the flagged value from the recovered work locally, including from every
+remove every flagged value from the recovered work locally, including from every
 unpublished commit that would be pushed (not just the working tree), and verify the
-resulting history no longer contains it before publishing. Then continue from the clean
+resulting history no longer contains any of them before publishing. Then continue from the clean
 result: push the cleaned branch, or start a new run. A new run for the same issue is
 refused while the held run is open. `remediation_proof_unknown` means
 the proof could not be verified and a retry may help.
