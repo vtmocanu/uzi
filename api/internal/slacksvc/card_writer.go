@@ -21,6 +21,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
+	"github.com/vtmocanu/uzi/api/internal/runquestion"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -1626,10 +1627,40 @@ func (n *Notifier) cardThreadWork(ctx context.Context, rc store.GetSlackRunConte
 		need = (count > stored || gateRevisionAdvanced(rc, anchor)) && !gateDecidedFor(anchor, rc.GateRevision)
 	case rc.Status == "awaiting_input":
 		need = rc.LatestQuestionID != "" && (!anchor.QuestionID.Valid || anchor.QuestionID.String != rc.LatestQuestionID)
+		if !need && rc.LatestQuestionID != "" {
+			need = n.questionDigestStale(ctx, rc.ID, anchor)
+		}
 	}
 	if need {
 		n.enqueueReconcile(rc.ID)
 	}
+}
+
+// questionDigestStale is cardThreadWork's same-id arm (issue #4869), for an anchor that already
+// names the latest question id: true when its recorded digest is NULL or empty (the Go twin of the
+// needs_thread SQL arm: a legacy row), or a hex digest that differs from the latest payload's. The
+// hex-mismatch arm is Go-only because SQL cannot compute the digest. The no-payload sentinel sets
+// neither: a payload-less card has no payload to be stale against. A failed read or parse is not
+// work.
+func (n *Notifier) questionDigestStale(ctx context.Context, runID uuid.UUID, anchor store.SlackRunMessage) bool {
+	if !anchor.QuestionID.Valid || anchor.QuestionID.String == "" {
+		return false
+	}
+	if !anchor.QuestionDigest.Valid || anchor.QuestionDigest.String == "" {
+		return true
+	}
+	if anchor.QuestionDigest.String == runquestion.NoPayloadDigest {
+		return false
+	}
+	raw, err := n.store.GetLatestRunQuestion(ctx, runID)
+	if err != nil {
+		return false
+	}
+	q, ok := runquestion.Parse(raw)
+	if !ok || q.QuestionID != anchor.QuestionID.String {
+		return false
+	}
+	return runquestion.Digest(q) != anchor.QuestionDigest.String
 }
 
 // enqueueReconcile queues a threadReconcile event for the drain without blocking, one per run

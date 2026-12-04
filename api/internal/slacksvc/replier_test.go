@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/runkind"
+	"github.com/vtmocanu/uzi/api/internal/runquestion"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -727,6 +728,8 @@ const (
 	questionCardTS = "1700000100.000200"
 	beforeCardTS   = "1700000099.999999"
 	afterCardTS    = "1700000100.000201"
+	// questionCardDigest is the payload digest the fixture anchor records for its card.
+	questionCardDigest = "0123456789abcdef"
 )
 
 // questionAnchor is a run's DM anchor carrying a posted question card: the question's
@@ -740,6 +743,7 @@ func questionAnchor(runID uuid.UUID, questionID, questionTS string) store.SlackR
 	if questionTS != "" {
 		m.QuestionTs = pgtype.Text{String: questionTS, Valid: true}
 	}
+	m.QuestionDigest = pgtype.Text{String: questionCardDigest, Valid: true}
 	return m
 }
 
@@ -1126,7 +1130,7 @@ func TestReplierAnswerSubmitsRecordOnlyWithAnchorCoordinates(t *testing.T) {
 		t.Fatalf("want one SubmitAnswers call: %+v", sub.answers)
 	}
 	got := sub.answers[0]
-	want := AnswerOptions{ChannelID: anchor.ChannelID, RootTS: anchor.RootTs, QuestionTS: questionCardTS, QuestionID: "q-9", Mode: AnswerRecordOnly}
+	want := AnswerOptions{ChannelID: anchor.ChannelID, RootTS: anchor.RootTs, QuestionTS: questionCardTS, QuestionID: "q-9", QuestionDigest: questionCardDigest, Mode: AnswerRecordOnly}
 	if len(got.answers) != 1 || got.answers[0] != "use redis" || got.opts != want {
 		t.Fatalf("answers=%q opts=%+v, want one answer and %+v", got.answers, got.opts, want)
 	}
@@ -1141,7 +1145,7 @@ func TestReplierAnswerFailureTextsAndNoCardRefresh(t *testing.T) {
 		err  error
 		want string
 	}{
-		{"card replaced", ErrAnswerCardReplaced, "This card was replaced, answer in the newer thread."},
+		{"card replaced", ErrAnswerCardReplaced, "That question changed or its card was replaced. Answer the latest question card when it appears, or open the run in uzi."},
 		{"commit uncertain", ErrAnswerUncertain, "This may not have been recorded. Check the thread before trying again."},
 		{"invalid or oversize", ErrAnswerInvalid, "That answer is too long or invalid — shorten it and reply again."},
 	} {
@@ -1163,5 +1167,60 @@ func TestReplierAnswerFailureTextsAndNoCardRefresh(t *testing.T) {
 				t.Fatalf("a failed answer must not ack or refresh the card: acks=%+v cards=%+v", fp.reactions, cards.runs)
 			}
 		})
+	}
+}
+
+// A card whose payload cannot be proven is refused before any submit: no digest (legacy or
+// empty) and the payload-less sentinel each get their own text, and neither reaches SubmitAnswers.
+func TestReplierAnswerRefusesUnprovableCardsBeforeSubmit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		digest pgtype.Text
+		want   string
+	}{
+		{"null digest", pgtype.Text{}, "That question changed or its card was replaced. Answer the latest question card when it appears, or open the run in uzi."},
+		{"empty digest", pgtype.Text{String: "", Valid: true}, "That question changed or its card was replaced. Answer the latest question card when it appears, or open the run in uzi."},
+		{"sentinel", pgtype.Text{String: runquestion.NoPayloadDigest, Valid: true}, "That question was already answered here. To answer again, open the run in uzi."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runID, user := uuid.New(), store.User{ID: uuid.New()}
+			anchor := questionAnchor(runID, "q-9", questionCardTS)
+			anchor.QuestionDigest = tc.digest
+			fs := &fakeReplierStore{user: user, anchor: anchor}
+			sub := &fakeSubmitter{run: parkedRun(runID, user.ID)}
+			fp := &fakePoster{}
+			r := NewReplier(fs, sub, fp, nil)
+
+			r.HandleMessage(context.Background(), replyAt("use redis", afterCardTS))
+
+			if len(sub.answers) != 0 || len(sub.submitted) != 0 || len(fp.reactions) != 0 {
+				t.Fatalf("must refuse before submit: answers=%+v inputs=%+v acks=%+v", sub.answers, sub.submitted, fp.reactions)
+			}
+			if len(fp.ephemerals) != 1 || fp.ephemerals[0].text != tc.want {
+				t.Fatalf("ephemerals = %+v, want %q", fp.ephemerals, tc.want)
+			}
+		})
+	}
+}
+
+// The no-card refusal names the new card, and the digest checks run after the ordering and
+// empty-text checks, so an out-of-order reply still gets the ordering text.
+func TestReplierAnswerRefusalOrder(t *testing.T) {
+	runID, user := uuid.New(), store.User{ID: uuid.New()}
+
+	fs := &fakeReplierStore{user: user, anchor: questionAnchor(runID, "", "")}
+	fp := &fakePoster{}
+	NewReplier(fs, &fakeSubmitter{run: parkedRun(runID, user.ID)}, fp, nil).HandleMessage(context.Background(), replyAt("x", afterCardTS))
+	if len(fp.ephemerals) != 1 || fp.ephemerals[0].text != "That question's card isn't posted here yet. Answer the new question card when it appears, or open the run in uzi." {
+		t.Fatalf("no-card text = %+v", fp.ephemerals)
+	}
+
+	anchor := questionAnchor(runID, "q-9", questionCardTS)
+	anchor.QuestionDigest = pgtype.Text{}
+	fs = &fakeReplierStore{user: user, anchor: anchor}
+	fp = &fakePoster{}
+	NewReplier(fs, &fakeSubmitter{run: parkedRun(runID, user.ID)}, fp, nil).HandleMessage(context.Background(), replyAt("x", beforeCardTS))
+	if len(fp.ephemerals) != 1 || !strings.Contains(fp.ephemerals[0].text, "came before the question") {
+		t.Fatalf("ordering must be checked before the digest: %+v", fp.ephemerals)
 	}
 }

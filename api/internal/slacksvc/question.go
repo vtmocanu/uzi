@@ -255,6 +255,14 @@ const (
 	questionSubmittedText = "Answer submitted"
 )
 
+// questionRetiredText is what a card shows after a changed same-id payload replaced it.
+const questionRetiredText = "This card was refreshed. Answer the latest question card when it appears."
+
+// questionRetiredBlocks renders the retired-card state like questionStateBlocks.
+func questionRetiredBlocks() ([]slack.Block, string) {
+	return []slack.Block{slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, questionRetiredText, false, false), nil, nil)}, questionRetiredText
+}
+
 // questionStateBlocks renders the card without buttons: closed (label ignored), or submitted
 // with an optional option label. The label comes from a stored receipt, which is itself an
 // echo of model-authored text, so it takes the same normalize, scrub and bound as a button.

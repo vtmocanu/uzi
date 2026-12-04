@@ -2,6 +2,7 @@ package slacksvc
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/slack-go/slack"
 
+	"github.com/vtmocanu/uzi/api/internal/runquestion"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -248,6 +250,12 @@ func TestCardMissingDecisionSelection(t *testing.T) {
 	}
 	revising := gate(1, 1)
 	revising.GateState = txt(gateStateRevisePending)
+	q1 := runquestion.Payload{QuestionID: "q-1", Questions: []runquestion.Item{questionItem()}}
+	q1Digest := runquestion.Digest(q1)
+	q1Raw, err := json.Marshal(q1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := []tc{
 		{"gate current", "awaiting_approval", 1, 1, gate(1, 1), "", false},
 		{"revise in flight", "awaiting_approval", 1, 1, revising, "", false},
@@ -257,8 +265,12 @@ func TestCardMissingDecisionSelection(t *testing.T) {
 		{"plan not flushed yet", "awaiting_approval", 0, 1, store.SlackRunMessage{}, "", false},
 		{"swap reset", "awaiting_approval", 3, 3, store.SlackRunMessage{ChannelID: "D2", RootTs: "new"}, "", true},
 		{"question not posted", "awaiting_input", 1, 0, store.SlackRunMessage{}, "q-1", true},
-		{"question posted", "awaiting_input", 1, 0, store.SlackRunMessage{QuestionID: txt("q-1"), QuestionTs: txt("1.2")}, "q-1", false},
-		{"new question while the old one's ts is set", "awaiting_input", 1, 0, store.SlackRunMessage{QuestionID: txt("q-1"), QuestionTs: txt("1.2")}, "q-2", true},
+		{"question posted", "awaiting_input", 1, 0, store.SlackRunMessage{QuestionID: txt("q-1"), QuestionTs: txt("1.2"), QuestionDigest: txt(q1Digest)}, "q-1", false},
+		{"question posted, legacy NULL digest", "awaiting_input", 1, 0, store.SlackRunMessage{QuestionID: txt("q-1"), QuestionTs: txt("1.2")}, "q-1", true},
+		{"question posted, empty digest", "awaiting_input", 1, 0, store.SlackRunMessage{QuestionID: txt("q-1"), QuestionTs: txt("1.2"), QuestionDigest: txt("")}, "q-1", true},
+		{"question posted, digest differs from the payload", "awaiting_input", 1, 0, store.SlackRunMessage{QuestionID: txt("q-1"), QuestionTs: txt("1.2"), QuestionDigest: txt("0123456789abcdef")}, "q-1", true},
+		{"question posted, payload-less sentinel", "awaiting_input", 1, 0, store.SlackRunMessage{QuestionID: txt("q-1"), QuestionTs: txt("1.2"), QuestionDigest: txt(runquestion.NoPayloadDigest)}, "q-1", false},
+		{"new question while the old one's ts is set", "awaiting_input", 1, 0, store.SlackRunMessage{QuestionID: txt("q-1"), QuestionTs: txt("1.2"), QuestionDigest: txt(q1Digest)}, "q-2", true},
 		{"question not durable yet", "awaiting_input", 1, 0, store.SlackRunMessage{}, "", false},
 		{"gate left open past awaiting_approval", "running", 1, 1, gate(1, 1), "", true},
 		{"running, nothing open", "running", 1, 1, store.SlackRunMessage{}, "", false},
@@ -268,6 +280,7 @@ func TestCardMissingDecisionSelection(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			e := newWriterCardEnv(t, c.status)
 			e.cl.planCount = c.count
+			e.cl.question = q1Raw
 			rc := *e.rc()
 			rc.Status, rc.GateRevision, rc.LatestQuestionID = c.status, c.rev, c.qid
 			e.n.cardThreadWork(context.Background(), rc, c.anchor)

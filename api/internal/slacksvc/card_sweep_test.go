@@ -754,3 +754,35 @@ func TestCardSweepMarksAtThePriorityTheDriftWarrants(t *testing.T) {
 		})
 	}
 }
+
+// A legacy anchor (a question card recorded with no digest) is selected by the sweep's needs_thread
+// arm. The sweep's reconcile reaches handleQuestion even though the root edit is refused, retires
+// the old card and posts a fresh one that records a digest.
+func TestCardSweepRecardsALegacyQuestionAnchorWhenTheRootEditIsRefused(t *testing.T) {
+	e := newWriterCardEnv(t, "awaiting_input")
+	sw := e.withSweep()
+	e.rc().LatestQuestionID = "q-1"
+	e.cl.question = questionJSON(t, "q-1", questionItem())
+	e.publish("awaiting_input")
+	e.settle()
+	if e.row() == nil || !e.row().QuestionTs.Valid || !e.row().QuestionDigest.Valid {
+		t.Fatalf("setup: the question card must be recorded with a digest: %+v", e.row())
+	}
+	oldTS := e.row().QuestionTs.String
+	e.row().QuestionDigest = pgtype.Text{} // the row a previous release wrote
+	posts := len(e.fp.blocks)
+
+	e.restart()
+	e.fp.updErr = func(int, string, []slack.Block) error { return fmt.Errorf("edit: %w", ErrSlackBudgetDenied) }
+	e.clk.advance(time.Minute)
+	sw.queue(e.claimRow("awaiting_input", true, true, false))
+	e.sweep()
+	e.settle()
+
+	if len(e.fp.blocks) != posts+1 {
+		t.Fatalf("one fresh question card must post: %d -> %d", posts, len(e.fp.blocks))
+	}
+	if got := e.row(); !got.QuestionDigest.Valid || got.QuestionDigest.String == "" || got.QuestionTs.String == oldTS {
+		t.Fatalf("the anchor must record the new card and its digest: %+v", got)
+	}
+}

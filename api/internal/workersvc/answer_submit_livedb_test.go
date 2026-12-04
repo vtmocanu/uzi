@@ -314,7 +314,20 @@ func TestSlackAnswerDigestPreconditionLiveDB(t *testing.T) {
 		a.wantCounts(t, qid, 0, 0)
 	})
 
-	t.Run("a no-payload card refuses a forged digest in record-only mode", func(t *testing.T) {
+	t.Run("a no-payload card refuses the sentinel itself in record-only mode", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		a.anchorDigest(t, ch, root, qts, qid, runquestion.NoPayloadDigest)
+		a.question(t, 1, seen)
+		_, err := a.svc.SubmitAnswers(a.ctx, a.userID, a.run, qid, []string{"redis"}, AnswerOptions{
+			Mode: AnswerRecordOnly, Precondition: SlackAnswerAnchorPrecondition(ch, root, qts, qid, runquestion.NoPayloadDigest),
+		})
+		if !errors.Is(err, ErrAnswerCardReplaced) {
+			t.Fatalf("sentinel passed against a sentinel row = %v, want ErrAnswerCardReplaced", err)
+		}
+		a.wantCounts(t, qid, 0, 0)
+	})
+
+	t.Run("a no-payload card refuses a real digest in record-only mode", func(t *testing.T) {
 		a := newAnswerFix(t, qid)
 		a.anchorDigest(t, ch, root, qts, qid, runquestion.NoPayloadDigest)
 		a.question(t, 1, seen)

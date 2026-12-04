@@ -1633,3 +1633,35 @@ func TestQuietReconcileSharesOneReadWithItsNudgeReplay(t *testing.T) {
 		t.Fatalf("the reconcile event read the owner's context %d times, want 1 shared by the gate and the replayed nudge", got)
 	}
 }
+
+// A changed same-id payload inside a quiet window: the old card is retired (the anchor is cleared)
+// and the new card waits as a pending deferral. The first reconcile after the window posts it and
+// anchors it with the new payload's digest (issue #4869).
+func TestQuietChangedQuestionPayloadWaitsForTheWindow(t *testing.T) {
+	q := newQuietRun(t, parityCard, quietContext(true), quietMidday)
+	questionStage("q-1")(q)
+	q.fire("awaiting_input")
+	q.wantThreadPosts(1, "the first card outside the window")
+	if !q.row().QuestionDigest.Valid {
+		t.Fatalf("setup: the card must record its digest: %+v", q.row())
+	}
+
+	q.ls.question = questionJSON(t, "q-1", runquestion.Item{Header: "Storage backend", Question: "Which store should the cache use, redis or memory?"})
+	q.now = quietInside
+	q.fire("awaiting_input")
+	q.wantThreadPosts(1, "the changed card inside the window")
+	if q.row().QuestionID.Valid || q.row().QuestionTs.Valid || q.row().QuestionDigest.Valid {
+		t.Fatalf("the retired card must leave the anchor cleared: %+v", q.row())
+	}
+	q.wantRow(q.key("question")+":q-1", "decision", "question")
+
+	q.now = quietAfter
+	q.reconcile()
+	q.wantThreadPosts(2, "the new card after the window")
+	if !q.row().QuestionID.Valid || !q.row().QuestionDigest.Valid || len(q.fq.anchored) != 2 {
+		t.Fatalf("the new card must be anchored with a digest: %+v anchored=%+v", q.row(), q.fq.anchored)
+	}
+	if len(q.fq.live) != 0 {
+		t.Fatalf("the pending row must be consumed: %v", liveKeys(q.fq))
+	}
+}
