@@ -40,12 +40,14 @@ func newAnswerFix(t *testing.T, question string) *answerFix {
 	return &answerFix{gateFix: f, reader: reader, run: id}
 }
 
+// counts returns the run's answer inputs and receipts. Receipts are counted run-wide, so a stray
+// receipt under any question id is caught; question is only named in the wantCounts failure message.
 func (a *answerFix) counts(t *testing.T, question string) (inputs, receipts int) {
 	t.Helper()
 	if err := a.reader.QueryRow(a.ctx, `SELECT count(*) FROM run_user_inputs WHERE run_id = $1 AND kind = 'answer'`, a.run).Scan(&inputs); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.reader.QueryRow(a.ctx, `SELECT count(*) FROM answer_submission_receipts WHERE run_id = $1 AND question_id = $2`, a.run, question).Scan(&receipts); err != nil {
+	if err := a.reader.QueryRow(a.ctx, `SELECT count(*) FROM answer_submission_receipts WHERE run_id = $1`, a.run).Scan(&receipts); err != nil {
 		t.Fatal(err)
 	}
 	return inputs, receipts
@@ -55,7 +57,7 @@ func (a *answerFix) wantCounts(t *testing.T, question string, inputs, receipts i
 	t.Helper()
 	gi, gr := a.counts(t, question)
 	if gi != inputs || gr != receipts {
-		t.Fatalf("answer inputs=%d receipts=%d, want inputs=%d receipts=%d", gi, gr, inputs, receipts)
+		t.Fatalf("question %q: answer inputs=%d receipts=%d, want inputs=%d receipts=%d", question, gi, gr, inputs, receipts)
 	}
 }
 
@@ -90,6 +92,23 @@ func TestAnswerRacingRequiredSubmitsOneWinnerLiveDB(t *testing.T) {
 		t.Fatalf("winners=%d duplicates=%d, want exactly 1 and %d", wins, dups, n-1)
 	}
 	a.wantCounts(t, "q-race", 1, 1)
+	var inputQ, inputBody *string
+	if err := a.reader.QueryRow(a.ctx, `SELECT question_id, body FROM run_user_inputs WHERE run_id = $1 AND kind = 'answer'`, a.run).Scan(&inputQ, &inputBody); err != nil {
+		t.Fatalf("read the winning answer input: %v", err)
+	}
+	if inputQ == nil || *inputQ != "q-race" {
+		t.Fatalf("input question_id column = %v, want q-race", inputQ)
+	}
+	if inputBody == nil {
+		t.Fatal("input body is NULL")
+	}
+	var body AnswerBody
+	if err := json.Unmarshal([]byte(*inputBody), &body); err != nil {
+		t.Fatalf("input body %q: %v", *inputBody, err)
+	}
+	if body.QuestionID != "q-race" || len(body.Answers) != 1 || body.Answers[0] != "yes" {
+		t.Fatalf("input body = %+v, want question q-race answers [yes]", body)
+	}
 	var label *string
 	if err := a.reader.QueryRow(a.ctx, `SELECT answer_label FROM answer_submission_receipts WHERE run_id = $1`, a.run).Scan(&label); err != nil || label == nil || *label != "Yes" {
 		t.Fatalf("receipt label = %v (err %v), want Yes", label, err)
@@ -164,11 +183,13 @@ func TestAnswerReceiptPrecedesStaleChecksLiveDB(t *testing.T) {
 	if _, err := other.svc.SubmitAnswers(other.ctx, other.userID, other.run, "q-ctl", []string{"yes"}, AnswerOptions{Mode: AnswerRequired}); !errors.Is(err, ErrRunNotAwaitingInput) {
 		t.Fatalf("control without a receipt = %v, want ErrRunNotAwaitingInput", err)
 	}
+	other.wantCounts(t, "q-ctl", 0, 0)
 	// With a receipt, the same departed run answers already-submitted.
 	a.exec(`UPDATE runs SET status = 'running', open_question_id = NULL WHERE id = $1`, a.run)
 	if _, err := a.svc.SubmitAnswers(a.ctx, a.userID, a.run, "q-prec", []string{"again"}, AnswerOptions{Mode: AnswerRequired}); !errors.Is(err, ErrAnswerAlreadySubmitted) {
 		t.Fatalf("a receipt must win over not-awaiting: %v", err)
 	}
+	a.wantCounts(t, "q-prec", 1, 1)
 	// A stale question id on a parked run, receipt absent, stays stale.
 	third := newAnswerFix(t, "q-now")
 	if _, err := third.svc.SubmitAnswers(third.ctx, third.userID, third.run, "q-old", []string{"x"}, AnswerOptions{Mode: AnswerRequired}); !errors.Is(err, ErrStaleAnswer) {
