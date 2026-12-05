@@ -135,6 +135,7 @@ beforeEach(() => {
     decisions_respect_quiet: false,
     // A server that knows the daily digest (#4850 M2) always sends the key, null when off.
     digest_at: null,
+    show_run_details: false,
     tz: "UTC",
     tz_source: "utc_fallback",
   });

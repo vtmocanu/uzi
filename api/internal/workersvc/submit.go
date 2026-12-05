@@ -139,7 +139,8 @@ func (s *Service) SubmitInputWithCapabilityOverride(ctx context.Context, userID,
 	return s.submitInput(ctx, userID, runID, kind, body, sel, SubmitInputOptions{OverrideCapabilities: true})
 }
 
-var ErrEvalInputNotAllowed = errors.New("eval trials are controlled through their eval")
+// ErrEvalInputNotAllowed directs callers to the eval that owns the run.
+var ErrEvalInputNotAllowed = errors.New("this run is controlled through its eval; to stop it, cancel the eval")
 
 func (s *Service) submitInput(ctx context.Context, userID, runID uuid.UUID, kind, body string, sel *AgentSelection, opts SubmitInputOptions) (SubmitInputResult, error) {
 	if opts.claimedGate() {
@@ -149,7 +150,7 @@ func (s *Service) submitInput(ctx context.Context, userID, runID uuid.UUID, kind
 	if err != nil {
 		return SubmitInputResult{}, err
 	}
-	if run.Kind == runkind.EvalTrial {
+	if EvalControlsRun(run.Kind) {
 		return SubmitInputResult{}, ErrEvalInputNotAllowed
 	}
 	if opts.Reconciliation != nil {
@@ -1154,8 +1155,7 @@ func submitAnswerOn(ctx context.Context, q answerInputWriter, run store.Run, bod
 		answers = append(answers, scrubbed)
 	}
 	if total > maxAnswerTotalRunes {
-		return SubmitInputResult{}, fmt.Errorf("%w: answers total %d runes, over the %d-rune limit (largest is answer %d of %d); shorten and resend",
-			ErrInvalidAnswer, total, maxAnswerTotalRunes, largest+1, len(answers))
+		return SubmitInputResult{}, &AnswerTotalTooLongError{Total: total, Limit: maxAnswerTotalRunes, Largest: largest + 1, Count: len(answers)}
 	}
 	// Re-encode from the server's own validated values rather than storing the
 	// caller's raw text, the same rule submitApproval follows: what the worker reads
@@ -1727,3 +1727,19 @@ func stopKindFor(kind string) string {
 		return ""
 	}
 }
+
+// AnswerTotalTooLongError is the ErrInvalidAnswer refusal for answers whose combined length
+// is over maxAnswerTotalRunes. It is typed so a caller (the Slack modal) can name the limit and
+// the overage; Error() is the text the HTTP 400 carries. Total and Limit are in runes, Largest is
+// the 1-based index of the longest answer.
+type AnswerTotalTooLongError struct {
+	Total, Limit, Largest, Count int
+}
+
+func (e *AnswerTotalTooLongError) Error() string {
+	return fmt.Sprintf("%s: answers total %d runes, over the %d-rune limit (largest is answer %d of %d); shorten and resend",
+		ErrInvalidAnswer.Error(), e.Total, e.Limit, e.Largest, e.Count)
+}
+
+// Unwrap keeps errors.Is(err, ErrInvalidAnswer) true.
+func (e *AnswerTotalTooLongError) Unwrap() error { return ErrInvalidAnswer }

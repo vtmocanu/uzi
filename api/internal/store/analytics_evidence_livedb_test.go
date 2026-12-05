@@ -4,11 +4,12 @@ package store_test
 
 import (
 	"context"
-	"crypto/md5"
+	"crypto/md5" //nolint:gosec // G501/G401: md5 is a content fingerprint for evidence comparison, not a security primitive
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -71,15 +72,182 @@ import (
 //	                        UZI_EVIDENCE_RELIABILITY=0 UZI_EVIDENCE_KEEP=1 (the Reliability
 //	                        phase rewrites fail_origin, which the Quality statements read).
 //
-// The Reliability phase also logs comparison-only evidence lines (no behaviour change, no extra
-// ANALYZE): EVIDENCE-ENV and PLANNER-SETTINGS once; INPUT-FINGERPRINT (row counts, index
+// The Reliability phase also logs comparison-only evidence lines (no behaviour change):
+// EVIDENCE-ENV, EVIDENCE-TREE and PLANNER-SETTINGS once; INPUT-FINGERPRINT (row counts, index
 // definitions, runs by kind/status/fail_origin, recovery tables by state, value distributions of
 // the non-uuid, non-timestamp, non-json, non-bytea columns) before and after the landable step;
 // PLAN-SHAPE-INVENTORY (the required group/workload/stmt/mode keys, taken before UZI_EVIDENCE_ONLY
 // filters) and one PLAN-SHAPE line per EXPLAIN (sql and args md5, full pre-order plan-node tree
 // without timings); INDEX-FINGERPRINT (the effective index definitions) at rel-base and rel-idx; and
-// PLANNER-STATS after the ANALYZE before rel-base and before rel-idx (diagnostic only, never an
-// equality input).
+// PLANNER-STATS after the rel-base and rel-idx pins (diagnostic only, in its earlier format; the
+// rel-final entry logs STATS-RECORD lines but no PLANNER-STATS). Since issue #4921 the
+// phases also prove the planner statistics equal (STATS-RECORD, STATS-COMPLETE, STATS-CHECK); the
+// next section is that proof.
+//
+// Planner-statistics proof (issue #4921). Two databases built from one archive and measured by the
+// same code must hand the planner the same inputs, or a plan-shape or timing difference between
+// them can be ANALYZE sampling noise instead of a code difference. Earlier evidence ran an ANALYZE
+// per side and logged PLANNER-STATS as a diagnostic, because two samples differ. The mechanism
+// that makes them equal:
+//
+//   - A full-sample ANALYZE, driven by a raised per-column statistics target on ONE designated
+//     column per large table that no measured statement reads (runs.issue_description,
+//     run_usage.credential_epoch_ordinal, cross_checks.plan_md, run_reviews.summary_md; evDesignatedColumn).
+//     ANALYZE samples max over columns of 300 * attstattarget rows; when that is at least both the
+//     block count and the live-row count at ANALYZE time, every block is read and every live row is
+//     kept in physical order, so there is no random sampling. The MCV and histogram sizes stay
+//     bounded by each column's own target (100). For each covered table where
+//     max(exact live rows, current blocks) > 300 * 100 the pin runs
+//     ALTER TABLE t ALTER COLUMN <designated> SET STATISTICS ceil(max / 300); the other tables keep
+//     the default. After the rel-final entry the overrides are reset with SET STATISTICS DEFAULT.
+//   - Prerequisites, each proven rather than assumed: identical rows (one archive, restored with
+//     RESEED=0), identical physical order (the landable writes are ordered and deterministic: ids
+//     are md5-derived, timestamps are literals, the INSERT...SELECT statements ORDER BY the source
+//     run id, and the ONE UPDATE of runs (its three changes folded into one statement, so no row
+//     is rewritten twice) runs with index, bitmap and index-only scans off after a plain EXPLAIN
+//     showed one Seq Scan of runs, on a connection with synchronize_seqscans = off and no parallel
+//     workers, with no other writer: no backend with an xid, no replication slot, no prepared
+//     transaction, and no backend with only a snapshot (an xmin) that outlasts a 10 s settle with a
+//     re-check every 50 ms, because a request whose 8 s client deadline expired is cancelled by pgx
+//     asynchronously and its backend can hold a snapshot for a moment. The check runs before and
+//     after the landable writes in EVERY mode (an unpaired run still needs the database run
+//     with autovacuum off, which only a paired or stats-only run asserts); the check after the
+//     writes also fails at once on any holder whose transaction started before the bound taken
+//     after the landable writes (and their logging queries), which the settle never excuses. Only the pin and index checks are paired or stats-only: they run at the start of
+//     every statistics pin and immediately before the rel-idx index build and the rel-final index
+//     drop, and an ordinary unpaired run skips those three), identical
+//     effective targets, identical collation and planner settings, one pinned database image
+//     digest. Equality is PROVEN by per-phase records; any mismatch is an instrument failure,
+//     never a measurement.
+//   - Instrument failures: a needed target above 10000; a table needing coverage without a
+//     designated column; any other column (index columns included) with a non-default target;
+//     autovacuum or autoanalyze having touched a covered table in a paired or stats-only run.
+//   - The pin (evPinStats, on a dedicated connection that captures notices): for every covered table
+//     (evCoveredTables: the eight evFingerprintTables plus forge_connections and run_usage) assert
+//     default_statistics_target = 100; the effective target is max(designated attstattarget, 100);
+//     assert 300 * target >= max(count(*), current blocks); run ANALYZE VERBOSE and parse its INFO
+//     line "<table>": scanned N of M pages, containing L live rows and D dead rows; S rows in sample,
+//     E estimated total rows, requiring N = M = current blocks, S = L = count(*) and E = count(*)
+//     (a missing or unparseable line fails); assert pg_class.reltuples = count(*).
+//   - Phase entry (enterPhase) runs these steps before any EXPLAIN, timing or request of the phase:
+//     1 pin (sup-base re-records without a new pin); 2 the afterPin test hook (nil in production);
+//     3 collect STATS-RECORD lines; 4 dependency and record completeness without an EXPLAIN
+//     (evSQLDeps over every statement the phase runs, views expanded from pg_depend and pg_rewrite
+//     with the functions they call, every base table on the covered list, every covered table and
+//     every index of a separate pg_index query recorded; logs STATS-COMPLETE); 5 equality against
+//     the reference records (sup-base is also compared with this run's own rel-base records), after
+//     which the phase's gate is passed; 6 a plain-EXPLAIN probe of every statement of the phase body
+//     in both plan-cache modes (measured runs only), requiring every relation and index it names to
+//     have a record. A failure logs STATS-CHECK FAIL, returns an error and no phase body runs.
+//     Compared records: per table reltuples, relpages, relallvisible, block count, row count,
+//     reloptions, target overrides, an md5 of the pg_stats rows in the earlier PLANNER-STATS
+//     formula, an md5 over every pg_stats column, pg_stats_ext and pg_stats_ext_exprs counts and
+//     md5s, a ctid:pk layout digest and a constraint-definition digest; per index reltuples,
+//     relpages, block count, size, reloptions, OID rank within its table, definition and
+//     expression-stats md5; the views and functions of
+//     the statements' dependency closure (the expanded views and the application functions they
+//     and the statements call: definition, volatility, cost), so an unrelated function cannot fail
+//     a phase; the database collation, locale provider and collation version; and the planner
+//     settings (with extra_float_digits, TimeZone, DateStyle, IntervalStyle, lc_messages and
+//     parallel_leader_participation) read on
+//     the harness connection and again inside store.RunAnalyticsSnapshot. Dates of the last ANALYZE
+//     are not compared. The expansion fails closed: an application function that is not LANGUAGE sql
+//     is followed through pg_depend and reported as unanalysable, an unresolved call, a relation of
+//     another schema than the current one and pg_catalog, and an uncovered materialized view are
+//     errors. The schema record digests ONE fixed set in every phase: the union of the dependency
+//     closures of every phase's statements (the statements of the rel-base and rel-idx bodies plus
+//     the static supporting and request-only statements of the sup-base body), computed once before
+//     the first phase entry, so the records of different phases (sup-base against this run's own
+//     rel-base, rel-final against the reference) compare equal; each phase keeps its own closure
+//     for the completeness failures, which also fail when it reaches a view or function outside the
+//     union. The pin connection sets lc_messages = C (SET lc_messages needs a superuser, or
+//     GRANT SET ON PARAMETER lc_messages, which the throwaway postgres POSTGRES_USER of the harness
+//     database provides) and every connection that renders compared text sets extra_float_digits = 3.
+//   - Gate: each phase is announced (beginPhase) before its body runs; the rel-idx index build and
+//     the rel-final index drop follow their announcement, while the landable writes and the
+//     DROP INDEX IF EXISTS before rel-base run before the rel-base announcement (they are not an
+//     EXPLAIN, timing or request). An EXPLAIN, timing or
+//     request started before enterPhase passed the phase's gate is counted as a violation that
+//     fails the run, so moving a phase entry after its body fails. The history-start reads
+//     (evRelHistory, run while the workloads are built, before the rel-base gate) are plain
+//     uncounted reads that cannot change statistics. A paired or stats-only run also asserts
+//     autovacuum = off (and no autovacuum or autoanalyze of a covered table), and every pinned
+//     table's pg_stats must list one row per analyzable column (an empty table: none, or the rows an
+//     earlier ANALYZE left, which ANALYZE of an empty table does not delete).
+//   - Diagnostics only (never compared or gating, not part of STATS-RECORD): STATS-DIAG with an md5
+//     of all pg_settings, and BTREE-DIAG lines (pageinspect bt_metap level and fastlevel per btree
+//     index, from an extension created WITH SCHEMA uzi_test_harness after the phase's records are
+//     collected; level=unavailable when it cannot be created, and nothing fails).
+//   - Ruled out: raising the session default_statistics_target (it enlarges every column's MCV and
+//     histogram, changing the very inputs under test); analyze once and carry the statistics to the
+//     other side (pg_dump --with-statistics is off by default and a pg_statistic copy is not
+//     portable; the harness writes after a restore, so the ANALYZE it needs after the writes
+//     overwrites carried statistics; PG18 pg_dump never carries CREATE STATISTICS data, none exists
+//     today and the records still compare pg_stats_ext; and every phase changes planner inputs, so
+//     the exchange would be per phase and cross-process anyway).
+//   - Fidelity cost: the statistics are built from every row on both sides, so they are not those
+//     an autovacuum sampled ANALYZE would produce; no production-plan claim follows from them.
+//   - Residual: the btree height (the planner reads btm_fastlevel from the cached metapage, about
+//     0.125 cost per level per descent) is a diagnostic only. A height-only cost difference would
+//     not fail the equality check; a plan-shape difference it causes is still caught by the
+//     PLAN-SHAPE comparison, and the BTREE-DIAG lines make it visible.
+//   - Limits: the proof covers the covered tables, their indexes, the application views and
+//     functions and the listed settings; it does not cover the buffer cache, the OS page cache or
+//     host load, so a timing difference between two runs stays subject to the usual noise.
+//
+// Statistics-reference knobs (they need UZI_EVIDENCE_SPEND=0 and UZI_EVIDENCE_RESEED=0 and refuse
+// to run otherwise; run the database with autovacuum off):
+//
+//	UZI_EVIDENCE_STATS_ONLY=1   the reference run: runs the landable writes and every phase entry
+//	                        (pins, index build and drop, steps 1-5) for rel-base, sup-base (with
+//	                        SUPPORTING on), rel-idx and rel-final, with no-op phase bodies (no
+//	                        EXPLAIN, timing or request)
+//	UZI_EVIDENCE_STATS_REF=<log>  the reference log (the UZI_EVIDENCE_LOG file of a stats-only run).
+//	                        The reference must hold exactly one run (one EVIDENCE-ENV, one
+//	                        EVIDENCE-TREE, one EVIDENCE-RUN COMPLETE) with SPEND=0 RESEED=0 and the
+//	                        same ONLY, REL_INDEX, overlay hash and image digest as this run. Per
+//	                        phase every STATS-RECORD must equal the reference's (a missing or extra
+//	                        record, an errored record, a duplicate key or a field difference is
+//	                        STATS-CHECK FAIL) before any EXPLAIN; without the knob the harness logs
+//	                        STATS-CHECK UNPAIRED
+//	EVIDENCE-RUN COMPLETE   logged by a cleanup only when the test did not fail, so a log without it
+//	                        is a failed or interrupted run
+//
+// Tree identity: a pair or stats-only run needs a .evidence-tree file at the export root (the parent
+// of the api module directory, the one place read: no further ancestor is searched) with the lines
+// commit=<git get-tar-commit-id of the export>, overlay_sha256=<hash of the overlay files> and
+// image_digest=<database image digest>; it is logged as EVIDENCE-TREE. TestAnalyticsPlanEvidenceCompare joins two measured logs
+// (UZI_EVIDENCE_COMPARE_A and _B, UZI_EVIDENCE_COMPARE_MODE=repeat|historical,
+// UZI_EVIDENCE_COMPARE_EXPECT=<commit>[,<base commit>]); it checks the statistics proof first (each
+// PASS line's records= count included), then that each side carries every TIMING line its plan
+// inventory requires and its REQUEST lines, each with its measurements, and
+// reports side-by-side TIMING and REQUEST lines only for a fully clean comparison.
+//
+// Recipe: restore the retained seed into a fresh database container of the pinned image with
+// autovacuum off; run the stats-only reference once; restore the seed again for each measured side
+// and run it with UZI_EVIDENCE_STATS_REF=ref.log; compare the two logs. Every side gets its own
+// restored database and the same export tree identity apart from the commit under test. Every
+// command names its test with -run, so the harness and the call-site self-test below never run in
+// one invocation:
+//
+//	reference: UZI_ANALYTICS_PLAN_EVIDENCE=1 UZI_TEST_DATABASE_URL=... UZI_EVIDENCE_STATS_ONLY=1 \
+//	  UZI_EVIDENCE_SPEND=0 UZI_EVIDENCE_RESEED=0 UZI_EVIDENCE_LOG=ref.log \
+//	  go test -tags analyticsevidence -count=1 -v -timeout 50m \
+//	  -run TestAnalyticsPlanEvidenceLiveDB ./internal/store
+//	measured side: the same with UZI_EVIDENCE_STATS_ONLY unset, UZI_EVIDENCE_STATS_REF=ref.log and
+//	  its own UZI_EVIDENCE_LOG (UZI_ANALYTICS_PLAN_EVIDENCE=1 and UZI_TEST_DATABASE_URL stay set),
+//	  -run TestAnalyticsPlanEvidenceLiveDB
+//	compare (reads two logs and needs no database; it skips when both log variables are unset and
+//	  fails when only one is set, so confirm --- PASS in the -v output): UZI_EVIDENCE_COMPARE_A=<log> UZI_EVIDENCE_COMPARE_B=<log>
+//	  UZI_EVIDENCE_COMPARE_MODE=... UZI_EVIDENCE_COMPARE_EXPECT=... \
+//	  go test -tags analyticsevidence -count=1 -v -run TestAnalyticsPlanEvidenceCompare ./internal/store
+//	self-test of the phase gate (throwaway database with autovacuum off, never a retained seed: it
+//	  reseeds and truncates; it refuses UZI_EVIDENCE_STATS_REF, UZI_EVIDENCE_STATS_ONLY and
+//	  UZI_EVIDENCE_KEEP=1, and never writes UZI_EVIDENCE_LOG):
+//	  UZI_ANALYTICS_PLAN_EVIDENCE=1 UZI_TEST_DATABASE_URL=... go test -tags analyticsevidence \
+//	  -count=1 -v -timeout 50m -run TestAnalyticsEvidenceStatsCheckLiveDB ./internal/store
+//	  Without UZI_ANALYTICS_PLAN_EVIDENCE=1 the test skips and go test still prints ok, so read the
+//	  -v output for "--- PASS: TestAnalyticsEvidenceStatsCheckLiveDB" and treat "--- SKIP" as no run.
 //
 // Quality workloads run with jit = off like production (store.RunAnalyticsSnapshot); the store
 // Quality table recorded in PRD #4730 was JIT-on and is
@@ -379,6 +547,42 @@ type evHarness struct {
 	// onTiming every timing it records.
 	onPlan   func(w evWorkload, mode string, st evStmt, p *evPlan)
 	onTiming func(phase string, w evWorkload, mode string, tm evTiming)
+
+	// Issue #4921: the planner-statistics proof (see the header). The fields below belong to
+	// analytics_evidence_statscheck_livedb_test.go, which owns the phase entry.
+	//
+	// statsRef is the parsed UZI_EVIDENCE_STATS_REF log (nil: unpaired) and statsRefSHA256 its
+	// content hash; statsOnly is UZI_EVIDENCE_STATS_ONLY=1 (phase bodies are no-ops); requireQuiet
+	// asks the pins to assert no autovacuum or autoanalyze touched a covered table (pair and
+	// stats-only runs).
+	statsRef       *evLogRun
+	statsRefSHA256 string
+	statsOnly      bool
+	requireQuiet   bool
+	tree           map[string]string // the export root's .evidence-tree file; nil when absent
+	pin            *evPin
+	covered        []string // nil: evCoveredTables
+	// gate tracks the Reliability phase announced last (beginPhase, before the phase's body runs)
+	// and whether its statistics gate has passed (enterPhase). It counts, per phase, the
+	// EXPLAINs, timings and requests started in it, so a failing phase can be shown to have
+	// started none, and records an attempt made before the phase's gate passed as a violation
+	// that fails reliabilityEvidence.
+	gate       evGate
+	phaseStmts map[string][]evStmt
+	ownBase    []evStatsRecord
+	// schemaClo is the closure the schema record digests in every phase (the union of all the
+	// phases' closures), computed once by the first phase entry; nil until then.
+	schemaClo *evClosure
+	// Test hooks (nil in production): afterPin runs after a pin and before the records are
+	// collected, beforeSupBase before the sup-base records are collected, refFor stands in for the
+	// reference log, collectFault makes one record's collection fail, and tap receives every line
+	// logf writes.
+	afterPin      func(phase string) error
+	beforeSupBase func() error
+	refFor        func(phase string, local []evStatsRecord) []evStatsRecord
+	collectFault  func(kind, name string) error
+	resetFault    func(table string) error // test hook: makes the reset of one table's designated column fail
+	tap           *[]string
 }
 
 func (h *evHarness) logf(format string, a ...any) {
@@ -386,14 +590,31 @@ func (h *evHarness) logf(format string, a ...any) {
 	if h.log != nil {
 		_, _ = h.log.WriteString(line + "\n")
 	}
+	if h.tap != nil {
+		*h.tap = append(*h.tap, line)
+	}
 	h.t.Log(line)
 }
+
+// attempt counts one EXPLAIN, timing run, request or probe against the phase announced last, and
+// records a violation when that phase's statistics gate has not passed.
+func (h *evHarness) attempt() { h.gate.attempt() }
 
 func (h *evHarness) simple(sql string) {
 	h.t.Helper()
 	if _, err := h.conn.Exec(h.ctx, sql, pgx.QueryExecModeSimpleProtocol); err != nil {
 		h.t.Fatalf("exec %.200q: %v", sql, err)
 	}
+}
+
+// deallocateAll drops every prepared statement of the harness connection, on the server and in
+// pgx's client-side statement and description caches. A raw `DEALLOCATE ALL` sent as SQL leaves
+// the client cache naming statements the server no longer has, so the next extended-protocol query
+// that reuses one fails with SQLSTATE 26000 (prepared statement "stmtcache_..." does not exist).
+// The phase-gate self-test reuses one harness across many reliabilityEvidence runs and hit exactly
+// that (issue #4921, M1.10).
+func (h *evHarness) deallocateAll() error {
+	return h.conn.Conn().DeallocateAll(h.ctx)
 }
 
 func (h *evHarness) scalar(sql string, dst ...any) {
@@ -418,6 +639,10 @@ func newEvidenceHarness(t *testing.T) *evHarness {
 	if os.Getenv("UZI_ANALYTICS_PLAN_EVIDENCE") != "1" {
 		t.Skip("UZI_ANALYTICS_PLAN_EVIDENCE=1 not set; this is a measurement harness, not a gate")
 	}
+	// The statistics-reference knobs need the Reliability phase on a retained seed (issue #4921).
+	if err := evStatsEnvGuard(os.Getenv); err != nil {
+		t.Fatal(err)
+	}
 	// Verify the throwaway marker BEFORE anything migrates, runs DDL or TRUNCATEs. A missing
 	// marker fails (never skips): the operator asked for a destructive harness.
 	dsn := os.Getenv("UZI_TEST_DATABASE_URL")
@@ -435,7 +660,9 @@ func newEvidenceHarness(t *testing.T) *evHarness {
 	if err != nil {
 		t.Fatalf("now: %v", err)
 	}
-	h := &evHarness{t: t, ctx: ctx, pool: pool, q: store.New(pool), conn: conn, now: now, runs: evEnvInt("UZI_EVIDENCE_RUNS", 20), modes: []string{"custom", "generic"}}
+	h := &evHarness{t: t, ctx: ctx, pool: pool, q: store.New(pool), conn: conn, now: now, runs: evEnvInt("UZI_EVIDENCE_RUNS", 20), modes: []string{"custom", "generic"},
+		statsOnly: os.Getenv("UZI_EVIDENCE_STATS_ONLY") == "1"}
+	h.requireQuiet = h.statsOnly || os.Getenv("UZI_EVIDENCE_STATS_REF") != ""
 	if m := os.Getenv("UZI_EVIDENCE_MODES"); m != "" {
 		h.modes = strings.Split(m, ",")
 	}
@@ -453,6 +680,10 @@ func newEvidenceHarness(t *testing.T) *evHarness {
 func TestAnalyticsPlanEvidenceLiveDB(t *testing.T) {
 	h := newEvidenceHarness(t)
 	pool := h.pool
+	// The marker closes a log that holds a whole run; a failed test never logs it, so a log of a
+	// failed run is not a valid reference or comparison input. Registered before the other
+	// cleanups so it runs after them and before the log file closes.
+	t.Cleanup(func() { h.logRunComplete(t.Failed()) })
 	h.simple(`SET statement_timeout = 0`)
 	for _, ix := range evIndexes {
 		h.simple("DROP INDEX IF EXISTS " + ix.name)
@@ -529,7 +760,16 @@ func TestAnalyticsPlanEvidenceLiveDB(t *testing.T) {
 	// Issue #4685 (m3): the Reliability evidence runs AFTER every Spend workload, because the
 	// landable-origin step rewrites rows the Spend measurements must see untouched.
 	if os.Getenv("UZI_EVIDENCE_RELIABILITY") != "0" {
-		h.reliabilityEvidence()
+		if err := h.reliabilityEvidence(); err != nil {
+			t.Fatalf("reliability evidence: %v", err)
+		}
+	}
+}
+
+// logRunComplete logs the marker that closes a complete run; a failed run logs none.
+func (h *evHarness) logRunComplete(failed bool) {
+	if !failed {
+		h.logf("EVIDENCE-RUN COMPLETE")
 	}
 }
 
@@ -1130,6 +1370,7 @@ func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond)
 
 func (h *evHarness) timeWorkload(w evWorkload, mode string) evTiming {
 	h.t.Helper()
+	h.attempt()
 	c, err := h.pool.Acquire(h.ctx)
 	if err != nil {
 		h.t.Fatalf("acquire: %v", err)
@@ -1272,8 +1513,11 @@ func (p *evPlan) scanLines() []string {
 // A generic-mode plan is only accepted when pg_prepared_statements shows generic_plans >= 1.
 func (h *evHarness) explain(mode string, st evStmt) *evPlan {
 	h.t.Helper()
+	h.attempt()
 	h.simple(fmt.Sprintf("SET plan_cache_mode = force_%s_plan", mode))
-	h.simple("DEALLOCATE ALL")
+	if err := h.deallocateAll(); err != nil {
+		h.t.Fatalf("%s: deallocate all: %v", st.name, err)
+	}
 	h.simple("PREPARE evstmt AS " + st.sql)
 	exec := "EXECUTE evstmt"
 	if st.args != "" {
@@ -1283,7 +1527,9 @@ func (h *evHarness) explain(mode string, st evStmt) *evPlan {
 	h.scalar("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+exec, &raw)
 	p := &evPlan{scans: map[string]*evScan{}, indexNames: map[string]bool{}}
 	h.scalar(`SELECT generic_plans, custom_plans FROM pg_prepared_statements WHERE name = 'evstmt'`, &p.generic, &p.custom)
-	h.simple("DEALLOCATE ALL")
+	if err := h.deallocateAll(); err != nil {
+		h.t.Fatalf("%s: deallocate all: %v", st.name, err)
+	}
 	h.simple("RESET plan_cache_mode")
 	if mode == "generic" && p.generic < 1 {
 		h.t.Fatalf("%s: generic_plans = %d; EXPLAIN did not run the generic plan", st.name, p.generic)
@@ -1422,45 +1668,121 @@ func evHash(col, salt string) string {
 	return "(hashtext(" + col + "::text || '" + salt + "')::bigint & 2147483647)"
 }
 
+// evLandableWrite is one statement of the landable-origin step. seqOnly marks the UPDATE of runs,
+// which runs with index, bitmap and index-only scans off after a plain EXPLAIN has shown one Seq
+// Scan of runs, so the new row versions land in physical order.
+type evLandableWrite struct {
+	sql     string
+	seqOnly bool
+}
+
 // evLandableStmts is the landable-origin step. Every selection is a function of the run id, so
 // the step is idempotent under UZI_EVIDENCE_RESEED=0. Shares: evLandablePct of Delivery
 // agent_failure runs get a landable origin; of those, 30% an available recovery capture, 10% an
 // expired capture (a decoy the statement must not count), 25% a preserved patch (independent
 // hash), the rest neither. 5% of Delivery runs carry a requeue count.
-func evLandableStmts() []string {
+//
+// The three changes to runs are ONE UPDATE statement, each column a CASE over the pre-update row,
+// so every row is rewritten at most once. As three statements, a row updated by the first would be
+// updated again by the second and third; whether each rewrite stays on the page (HOT) or moves to
+// another depends on free space, which in-page pruning between the statements changes, and pruning
+// can be skipped when the checkpointer or the background writer pins the buffer. The physical row
+// placement, and with it the ctid layout digest and the planner statistics, would then differ
+// between two runs of the same step.
+//
+// Issue #4921: the step is deterministic in every byte the planner statistics read. Ids are
+// md5(<run id> || '<salt>')::uuid, never gen_random_uuid(); every timestamp, including the
+// created_at and updated_at that default to now(), is a literal derived from evNowRFC; both
+// INSERT...SELECT statements order by their source run id, so the rows land in a fixed physical
+// order. It ends without an ANALYZE: the pin of the rel-base phase (evPinStats) owns that.
+func evLandableStmts() []evLandableWrite {
 	origins := evSQLTextArray(workersvc.AllHumanLandableFailOrigins())
 	deliv := evSQLTextArray(runkind.Delivery())
 	n := strconv.Itoa(len(workersvc.AllHumanLandableFailOrigins()))
-	return []string{
-		`UPDATE runs SET fail_origin = (` + origins + `)[1 + ((` + evHash("id", "o") + ` / 100) % ` + n + `)::int]
-		 WHERE status = 'failed' AND fail_origin = 'agent_failure' AND kind = ANY(` + deliv + `)
-		   AND ` + evHash("id", "o") + ` % 100 < ` + strconv.Itoa(evLandablePct),
-		// ~3.2 KB of incompressible text: stored out of line, so it widens nothing in the heap.
-		`UPDATE runs SET preserved_patch = (SELECT string_agg(md5(runs.id::text || g::text), '') FROM generate_series(1, 100) g)
-		 WHERE status = 'failed' AND fail_origin = ANY(` + origins + `) AND ` + evHash("id", "p") + ` % 100 < 25`,
-		`UPDATE runs SET requeue_count = 1 + ((` + evHash("id", "q") + ` / 100) % 3)::int
-		 WHERE kind = ANY(` + deliv + `) AND requeue_count = 0 AND ` + evHash("id", "q") + ` % 100 < 5`,
-		`INSERT INTO recovery_custody_holds (id, user_id, repo_id, run_id, generation, state, original_worker_id, original_worker_identity, released_at)
-		 SELECT gen_random_uuid(), r.user_id, r.repo_id, r.id, 1, 'released', gen_random_uuid(), 'ev-worker', now()
+	at := `TIMESTAMPTZ '` + evNowRFC + `'`
+	// ~3.2 KB of incompressible text: stored out of line, so it widens nothing in the heap. The
+	// ORDER BY g makes the aggregate a function of the run id alone, not of the scan order.
+	patch := `(SELECT string_agg(md5(runs.id::text || g::text), '' ORDER BY g) FROM generate_series(1, 100) g)`
+	hashO, hashP, hashQ := evHash("id", "o"), evHash("id", "p"), evHash("id", "q")
+	// The three selections, each a function of the pre-update row. origin: a Delivery agent_failure
+	// run gets a landable fail_origin. patchRows: a failed run whose origin is landable AFTER that
+	// rewrite (origin itself, or already landable) gets the preserved patch; the IS DISTINCT FROM
+	// guard keeps a rerun from rewriting the rows with the same value, so a rerun updates no row and
+	// the step is physically idempotent. requeue: a Delivery run without a requeue count gets one.
+	origin := `status = 'failed' AND fail_origin = 'agent_failure' AND kind = ANY(` + deliv + `) AND ` + hashO + ` % 100 < ` + strconv.Itoa(evLandablePct)
+	patchRows := `status = 'failed' AND ((` + origin + `) OR fail_origin = ANY(` + origins + `)) AND ` + hashP + ` % 100 < 25 AND preserved_patch IS DISTINCT FROM ` + patch
+	requeue := `kind = ANY(` + deliv + `) AND requeue_count = 0 AND ` + hashQ + ` % 100 < 5`
+	return []evLandableWrite{
+		{sql: `UPDATE runs SET
+			 fail_origin = CASE WHEN ` + origin + ` THEN (` + origins + `)[1 + ((` + hashO + ` / 100) % ` + n + `)::int] ELSE fail_origin END,
+			 preserved_patch = CASE WHEN ` + patchRows + ` THEN ` + patch + ` ELSE preserved_patch END,
+			 requeue_count = CASE WHEN ` + requeue + ` THEN 1 + ((` + hashQ + ` / 100) % 3)::int ELSE requeue_count END
+			 WHERE (` + origin + `) OR (` + patchRows + `) OR (` + requeue + `)`, seqOnly: true},
+		{sql: `INSERT INTO recovery_custody_holds (id, user_id, repo_id, run_id, generation, state, original_worker_id, original_worker_identity, created_at, updated_at, released_at)
+		 SELECT md5(r.id::text || 'hold')::uuid, r.user_id, r.repo_id, r.id, 1, 'released', md5(r.id::text || 'worker')::uuid, 'ev-worker', ` + at + `, ` + at + `, ` + at + `
 		 FROM runs r
 		 WHERE r.status = 'failed' AND r.fail_origin = ANY(` + origins + `) AND ` + evHash("r.id", "c") + ` % 100 < 40
-		   AND NOT EXISTS (SELECT 1 FROM recovery_custody_holds h WHERE h.run_id = r.id)`,
-		`INSERT INTO recovery_captures (id, hold_id, run_id, user_id, original_worker_identity, source_sha, idempotency_key, state, manifest_bound, expires_at)
-		 SELECT gen_random_uuid(), h.id, h.run_id, h.user_id, 'ev-worker', md5(h.run_id::text), 'ev-' || h.run_id::text,
-		        CASE WHEN ` + evHash("h.run_id", "c") + ` % 100 < 30 THEN 'available' ELSE 'expired' END, true, now() + interval '7 days'
+		   AND NOT EXISTS (SELECT 1 FROM recovery_custody_holds h WHERE h.run_id = r.id)
+		 ORDER BY r.id`},
+		{sql: `INSERT INTO recovery_captures (id, hold_id, run_id, user_id, original_worker_identity, source_sha, idempotency_key, state, manifest_bound, created_at, updated_at, expires_at)
+		 SELECT md5(h.run_id::text || 'capture')::uuid, h.id, h.run_id, h.user_id, 'ev-worker', md5(h.run_id::text), 'ev-' || h.run_id::text,
+		        CASE WHEN ` + evHash("h.run_id", "c") + ` % 100 < 30 THEN 'available' ELSE 'expired' END, true, ` + at + `, ` + at + `, ` + at + ` + interval '7 days'
 		 FROM recovery_custody_holds h
 		 WHERE h.original_worker_identity = 'ev-worker'
-		   AND NOT EXISTS (SELECT 1 FROM recovery_captures c WHERE c.hold_id = h.id)`,
-		`ANALYZE runs`, `ANALYZE recovery_custody_holds`, `ANALYZE recovery_captures`,
+		   AND NOT EXISTS (SELECT 1 FROM recovery_captures c WHERE c.hold_id = h.id)
+		 ORDER BY h.run_id`},
 	}
+}
+
+// evLandableInsertColumns are the columns the two INSERT statements of the landable step set; any
+// other column of those tables whose default is volatile would make the step non-deterministic.
+var evLandableInsertColumns = map[string][]string{
+	"recovery_custody_holds": {"id", "user_id", "repo_id", "run_id", "generation", "state", "original_worker_id", "original_worker_identity", "created_at", "updated_at", "released_at"},
+	"recovery_captures":      {"id", "hold_id", "run_id", "user_id", "original_worker_identity", "source_sha", "idempotency_key", "state", "manifest_bound", "created_at", "updated_at", "expires_at"},
+}
+
+// checkWriteDeterminism fails when a column the landable INSERTs leave to its default has a
+// volatile default (now(), random(), gen_random_uuid() and the like).
+func (h *evHarness) checkWriteDeterminism() error {
+	for _, table := range slices.Sorted(maps.Keys(evLandableInsertColumns)) {
+		cols, err := h.evStrings(`SELECT column_name::text FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ` + evQuoteLit(table) +
+			` AND column_default ~* '(now\(|random|clock_timestamp|statement_timestamp|transaction_timestamp|current_timestamp|current_date|gen_random_uuid|uuid_generate)' ORDER BY ordinal_position`)
+		if err != nil {
+			return fmt.Errorf("write determinism: %w", err)
+		}
+		for _, c := range cols {
+			if !slices.Contains(evLandableInsertColumns[table], c) {
+				return fmt.Errorf("write determinism: %s.%s has a volatile default the landable step does not set", table, c)
+			}
+		}
+	}
+	return nil
 }
 
 func (h *evHarness) landableStep() {
 	h.t.Helper()
 	h.logf("\n######## RELIABILITY: landable-origin step (%d%% of Delivery agent_failure runs) ########", evLandablePct)
 	start := time.Now()
-	for _, s := range evLandableStmts() {
-		h.simple(s)
+	if err := h.checkWriteDeterminism(); err != nil {
+		h.t.Fatal(err)
+	}
+	for _, w := range evLandableStmts() {
+		if !w.seqOnly {
+			h.simple(w.sql)
+			continue
+		}
+		for _, set := range []string{"enable_indexscan", "enable_bitmapscan", "enable_indexonlyscan"} {
+			h.simple("SET " + set + " = off")
+		}
+		var raw []byte
+		h.scalar("EXPLAIN (FORMAT JSON) "+w.sql, &raw)
+		if err := evOnlySeqScanOn(raw, "runs"); err != nil {
+			h.t.Fatalf("landable write is not a plain sequential scan of runs: %v: %.120s", err, w.sql)
+		}
+		h.simple(w.sql)
+		for _, set := range []string{"enable_indexscan", "enable_bitmapscan", "enable_indexonlyscan"} {
+			h.simple("RESET " + set)
+		}
 	}
 	h.logf("landable step took %s", time.Since(start).Round(time.Millisecond))
 	land := "status = 'failed' AND fail_origin = ANY(" + evSQLTextArray(workersvc.AllHumanLandableFailOrigins()) + ")"
@@ -1502,13 +1824,37 @@ func evRepoArg(id uuid.UUID) pgtype.UUID {
 	return pgtype.UUID{Bytes: id, Valid: true}
 }
 
+// The request-path parameter builders: evRequestOps (the one list of a request's statements) runs
+// the statements with them, relRequestOnce on the production snapshot and evRequestStmts on a
+// capture that renders the same parameters as EXECUTE literals for the plan-only probe.
+
+func evHistoryOwnerParams(spec evRelSpec) store.AnalyticsOwnerHistoryStartParams {
+	return store.AnalyticsOwnerHistoryStartParams{UserID: spec.owner, RepoID: evRepoArg(spec.repo), Kinds: runkind.Delivery()}
+}
+
+func evHistoryAllParams(spec evRelSpec) store.AnalyticsAllHistoryStartParams {
+	return store.AnalyticsAllHistoryStartParams{RepoID: evRepoArg(spec.repo), Kinds: runkind.Delivery()}
+}
+
+func evLatestOwnerParams(spec evRelSpec) store.AnalyticsOwnerLatestFailureParams {
+	return store.AnalyticsOwnerLatestFailureParams{UserID: spec.owner, RepoID: evRepoArg(spec.repo), Kinds: runkind.Delivery()}
+}
+
+func evLatestAllParams(spec evRelSpec) store.AnalyticsAllLatestFailureParams {
+	return store.AnalyticsAllLatestFailureParams{RepoID: evRepoArg(spec.repo), Kinds: runkind.Delivery()}
+}
+
+func evRepoAccessParams(spec evRelSpec) store.AnalyticsOwnerRepoAccessibleParams {
+	return store.AnalyticsOwnerRepoAccessibleParams{RepoID: spec.repo, UserID: spec.owner}
+}
+
 func evRelHistory(ctx context.Context, q *store.Queries, spec evRelSpec) (*time.Time, error) {
 	var hist pgtype.Timestamptz
 	var err error
 	if spec.owner != uuid.Nil {
-		hist, err = q.AnalyticsOwnerHistoryStart(ctx, store.AnalyticsOwnerHistoryStartParams{UserID: spec.owner, RepoID: evRepoArg(spec.repo), Kinds: runkind.Delivery()})
+		hist, err = q.AnalyticsOwnerHistoryStart(ctx, evHistoryOwnerParams(spec))
 	} else {
-		hist, err = q.AnalyticsAllHistoryStart(ctx, store.AnalyticsAllHistoryStartParams{RepoID: evRepoArg(spec.repo), Kinds: runkind.Delivery()})
+		hist, err = q.AnalyticsAllHistoryStart(ctx, evHistoryAllParams(spec))
 	}
 	if err != nil || !hist.Valid {
 		return nil, err
@@ -1730,89 +2076,159 @@ func (h *evHarness) relSpecs() ([]evRelSpec, []evLatestSpec) {
 
 type evReqStep struct{ auth, hist, cohort, latest, supporting time.Duration }
 
-// relRequestOnce runs the production request sequence through store.RunAnalyticsSnapshot (8 s
-// deadline, statement_timeout '8s', jit off): the authorize-equivalent reads, the history start,
-// the cohort statement plus its document decode, the latest-failure statement and (issue #4898)
-// the supporting-failures statement.
+// evReqState carries what a request's later statements take from its earlier ones: the history
+// start and the bounds computed from it. given is set when earliest was read in advance (the
+// plan-only capture, whose QueryRow returns a zero row whose Scan returns nil, not "no rows"), so
+// the history statement leaves it alone.
+type evReqState struct {
+	earliest *time.Time
+	b        analytics.Bounds
+	given    bool
+}
+
+// evReqOp is one statement of a production request: the generated statement (name and SQL text),
+// the timing step its time belongs to, an optional prep that runs untimed before it (the bounds
+// the statement's parameters need) and run, which executes it on q with the request-path
+// parameters.
+type evReqOp struct {
+	name, sql string
+	step      func(*evReqStep) *time.Duration
+	prep      func(*evReqState) error
+	run       func(ctx context.Context, q *store.Queries, st *evReqState) error
+}
+
+// evRequestOps is the ONE list of the statements a production request of the shape runs, in the
+// order it runs them: the authorize-equivalent reads (the timezone list, the user check of the
+// admin route, the repo check of a repo filter), the history start, the cohort statement plus its
+// document decode, the latest-failure statement and (issue #4898) the supporting-failures
+// statement; the kind=supporting shape runs the authorize reads and the supporting statement only.
+// relRequestOnce times these operations on the production snapshot and evRequestStmts renders the
+// same operations' statements and arguments for the dependency check and the plan-only probe, so a
+// statement added here is both timed and checked, and the two cannot drift.
+func (h *evHarness) evRequestOps(spec evRelSpec, breakdown string) []evReqOp {
+	auth := func(s *evReqStep) *time.Duration { return &s.auth }
+	hist := func(s *evReqStep) *time.Duration { return &s.hist }
+	cohort := func(s *evReqStep) *time.Duration { return &s.cohort }
+	latest := func(s *evReqStep) *time.Duration { return &s.latest }
+	supporting := func(s *evReqStep) *time.Duration { return &s.supporting }
+	bounds := func(s *evReqState) error {
+		b, err := analytics.ComputeBounds(h.now, time.UTC, spec.window, s.earliest)
+		s.b = b
+		return err
+	}
+	ops := []evReqOp{{name: "AnalyticsTimezoneNames", sql: store.AnalyticsTimezoneNamesSQL, step: auth,
+		run: func(ctx context.Context, q *store.Queries, _ *evReqState) error {
+			_, err := q.AnalyticsTimezoneNames(ctx)
+			return err
+		}}}
+	if spec.reveal {
+		ops = append(ops, evReqOp{name: "AnalyticsUserExists", sql: store.AnalyticsUserExistsSQL, step: auth,
+			run: func(ctx context.Context, q *store.Queries, _ *evReqState) error {
+				_, err := q.AnalyticsUserExists(ctx, spec.owner)
+				return err
+			}})
+	}
+	if spec.repo != uuid.Nil {
+		if spec.owner == uuid.Nil {
+			ops = append(ops, evReqOp{name: "AnalyticsRepoExists", sql: store.AnalyticsRepoExistsSQL, step: auth,
+				run: func(ctx context.Context, q *store.Queries, _ *evReqState) error {
+					_, err := q.AnalyticsRepoExists(ctx, spec.repo)
+					return err
+				}})
+		} else {
+			ops = append(ops, evReqOp{name: "AnalyticsOwnerRepoAccessible", sql: store.AnalyticsOwnerRepoAccessibleSQL, step: auth,
+				run: func(ctx context.Context, q *store.Queries, _ *evReqState) error {
+					_, err := q.AnalyticsOwnerRepoAccessible(ctx, evRepoAccessParams(spec))
+					return err
+				}})
+		}
+	}
+	sup := evReqOp{name: "AnalyticsAllSupportingFailures", sql: store.AnalyticsAllSupportingFailuresSQL, step: supporting,
+		run: func(ctx context.Context, q *store.Queries, s *evReqState) error {
+			return evSupportingRead(ctx, q, spec, s.b)
+		}}
+	if spec.owner != uuid.Nil {
+		sup.name, sup.sql = "AnalyticsOwnerSupportingFailures", store.AnalyticsOwnerSupportingFailuresSQL
+	}
+	if spec.supportingOnly {
+		// The production supporting-only path: no history start, no cohort, no latest-failure read,
+		// and bounds computed with no earliest run.
+		sup.prep = bounds
+		return append(ops, sup)
+	}
+	decode := func(raw []byte, err error) error {
+		if err != nil {
+			return err
+		}
+		_, err = store.DecodeAnalyticsReliabilityDoc(raw)
+		return err
+	}
+	histOp := evReqOp{name: "AnalyticsAllHistoryStart", sql: store.AnalyticsAllHistoryStartSQL, step: hist,
+		run: func(ctx context.Context, q *store.Queries, s *evReqState) error {
+			earliest, err := evRelHistory(ctx, q, spec)
+			if err != nil {
+				return err
+			}
+			if !s.given {
+				s.earliest = earliest
+			}
+			return nil
+		}}
+	cohortOp := evReqOp{name: "AnalyticsAllReliability", sql: store.AnalyticsAllReliabilitySQL, step: cohort, prep: bounds,
+		run: func(ctx context.Context, q *store.Queries, s *evReqState) error {
+			return decode(q.AnalyticsAllReliability(ctx, evRelAllParams(spec, breakdown, s.b)))
+		}}
+	latestOp := evReqOp{name: "AnalyticsAllLatestFailure", sql: store.AnalyticsAllLatestFailureSQL, step: latest,
+		run: func(ctx context.Context, q *store.Queries, _ *evReqState) error {
+			_, err := q.AnalyticsAllLatestFailure(ctx, evLatestAllParams(spec))
+			return err
+		}}
+	if spec.owner != uuid.Nil {
+		histOp.name, histOp.sql = "AnalyticsOwnerHistoryStart", store.AnalyticsOwnerHistoryStartSQL
+		cohortOp.name, cohortOp.sql = "AnalyticsOwnerReliability", store.AnalyticsOwnerReliabilitySQL
+		cohortOp.run = func(ctx context.Context, q *store.Queries, s *evReqState) error {
+			return decode(q.AnalyticsOwnerReliability(ctx, evRelOwnerParams(spec, breakdown, s.b)))
+		}
+		latestOp.name, latestOp.sql = "AnalyticsOwnerLatestFailure", store.AnalyticsOwnerLatestFailureSQL
+		latestOp.run = func(ctx context.Context, q *store.Queries, _ *evReqState) error {
+			_, err := q.AnalyticsOwnerLatestFailure(ctx, evLatestOwnerParams(spec))
+			return err
+		}
+	}
+	ops = append(ops, histOp, cohortOp, latestOp)
+	if evSupportingOn() {
+		// Issue #4898: the supporting-failures statement, after the latest-failure read on the same snapshot.
+		ops = append(ops, sup)
+	}
+	return ops
+}
+
+// relRequestOnce runs the production request sequence (evRequestOps) through
+// store.RunAnalyticsSnapshot (8 s deadline, statement_timeout '8s', jit off), adding each
+// statement's time to its step of the returned evReqStep. A statement that times out has its elapsed
+// time (up to the 8 s deadline) added to its step as well, so the step medians that timeRequests
+// reports include timeouts.
 func (h *evHarness) relRequestOnce(spec evRelSpec, breakdown string) (time.Duration, evReqStep, error) {
+	h.attempt()
 	var st evReqStep
-	kinds := runkind.Delivery()
+	ops := h.evRequestOps(spec, breakdown)
 	start := time.Now()
 	err := store.RunAnalyticsSnapshot(h.ctx, h.pool, func(ctx context.Context, s *store.AnalyticsSnapshot) error {
-		t0 := time.Now()
-		if _, err := s.Q.AnalyticsTimezoneNames(ctx); err != nil {
-			return err
-		}
-		if spec.reveal {
-			if _, err := s.Q.AnalyticsUserExists(ctx, spec.owner); err != nil {
-				return err
+		var state evReqState
+		for _, op := range ops {
+			if op.prep != nil {
+				if err := op.prep(&state); err != nil {
+					return err
+				}
 			}
-		}
-		if spec.repo != uuid.Nil {
-			var err error
-			if spec.owner == uuid.Nil {
-				_, err = s.Q.AnalyticsRepoExists(ctx, spec.repo)
-			} else {
-				_, err = s.Q.AnalyticsOwnerRepoAccessible(ctx, store.AnalyticsOwnerRepoAccessibleParams{RepoID: spec.repo, UserID: spec.owner})
-			}
+			t0 := time.Now()
+			err := op.run(ctx, s.Q, &state)
+			*op.step(&st) += time.Since(t0)
 			if err != nil {
 				return err
 			}
 		}
-		st.auth = time.Since(t0)
-		if spec.supportingOnly {
-			// The production supporting-only path: no history start, no cohort, no latest-failure read.
-			b, err := analytics.ComputeBounds(h.now, time.UTC, spec.window, nil)
-			if err != nil {
-				return err
-			}
-			t0 = time.Now()
-			err = evSupportingRead(ctx, s.Q, spec, b)
-			st.supporting = time.Since(t0)
-			return err
-		}
-		t0 = time.Now()
-		earliest, err := evRelHistory(ctx, s.Q, spec)
-		if err != nil {
-			return err
-		}
-		st.hist = time.Since(t0)
-		b, err := analytics.ComputeBounds(h.now, time.UTC, spec.window, earliest)
-		if err != nil {
-			return err
-		}
-		t0 = time.Now()
-		var raw []byte
-		if spec.owner != uuid.Nil {
-			raw, err = s.Q.AnalyticsOwnerReliability(ctx, evRelOwnerParams(spec, breakdown, b))
-		} else {
-			raw, err = s.Q.AnalyticsAllReliability(ctx, evRelAllParams(spec, breakdown, b))
-		}
-		if err != nil {
-			return err
-		}
-		if _, err := store.DecodeAnalyticsReliabilityDoc(raw); err != nil {
-			return err
-		}
-		st.cohort = time.Since(t0)
-		t0 = time.Now()
-		if spec.owner != uuid.Nil {
-			_, err = s.Q.AnalyticsOwnerLatestFailure(ctx, store.AnalyticsOwnerLatestFailureParams{UserID: spec.owner, RepoID: evRepoArg(spec.repo), Kinds: kinds})
-		} else {
-			_, err = s.Q.AnalyticsAllLatestFailure(ctx, store.AnalyticsAllLatestFailureParams{RepoID: evRepoArg(spec.repo), Kinds: kinds})
-		}
-		st.latest = time.Since(t0)
-		if err != nil {
-			return err
-		}
-		if !evSupportingOn() {
-			return nil
-		}
-		// Issue #4898: the supporting-failures statement, after the latest-failure read on the same snapshot.
-		t0 = time.Now()
-		err = evSupportingRead(ctx, s.Q, spec, b)
-		st.supporting = time.Since(t0)
-		return err
+		return nil
 	})
 	return time.Since(start), st, err
 }
@@ -1834,7 +2250,8 @@ func evStats(d []time.Duration) (median, p95, maxD time.Duration) {
 
 // timeRequests measures the request sequence on the production pool (default plan_cache_mode).
 // A request that hits the 8 s deadline or statement_timeout is counted as a timeout and its
-// elapsed time kept; any other error fails the harness.
+// elapsed time kept; any other error fails the harness. The elapsed time of a timed-out statement
+// (up to the 8 s deadline) is added to its step, so the per-step medians include timeouts.
 func (h *evHarness) timeRequests(phase string, spec evRelSpec, breakdown string) {
 	h.t.Helper()
 	name := "rel-" + spec.name + "-" + breakdown
@@ -1881,7 +2298,7 @@ func (h *evHarness) timeRequests(phase string, spec evRelSpec, breakdown string)
 // ---- comparison-only evidence lines (see the header) ----
 
 func evMD5(s string) string {
-	sum := md5.Sum([]byte(s))
+	sum := md5.Sum([]byte(s)) //nolint:gosec // G501/G401: md5 is a content fingerprint for evidence comparison, not a security primitive
 	return hex.EncodeToString(sum[:])
 }
 
@@ -1915,11 +2332,26 @@ func (h *evHarness) logShapeInventory(group string, ws []evWorkload) {
 	}
 }
 
+// logEvidenceEnv logs the run's identity: the knobs the comparator reads (it joins two logs only
+// when these agree), the statistics-reference identity and the export tree the run came from.
+// Appended fields follow the earlier ones, so a parser of the older line still works.
 func (h *evHarness) logEvidenceEnv() {
 	e := os.Getenv
-	h.logf("EVIDENCE-ENV ONLY=%s REL_INDEX=%s RUNS=%d RESEED=%s KEEP=%s SPEND=%s SUPPORTING=%s MODES=%s",
+	var sv string
+	h.scalar(`SELECT current_setting('server_version')`, &sv)
+	refPath, refSHA := "", "none"
+	if h.statsRef != nil {
+		refPath, refSHA = strings.ReplaceAll(e("UZI_EVIDENCE_STATS_REF"), " ", "_"), h.statsRefSHA256
+	}
+	h.logf("EVIDENCE-ENV ONLY=%s REL_INDEX=%s RUNS=%d RESEED=%s KEEP=%s SPEND=%s SUPPORTING=%s MODES=%s STATS_REF=%s STATS_REF_SHA256=%s STATS_ONLY=%s server_version=%s",
 		e("UZI_EVIDENCE_ONLY"), e("UZI_EVIDENCE_REL_INDEX"), h.runs, e("UZI_EVIDENCE_RESEED"),
-		e("UZI_EVIDENCE_KEEP"), e("UZI_EVIDENCE_SPEND"), e("UZI_EVIDENCE_SUPPORTING"), strings.Join(h.modes, ","))
+		e("UZI_EVIDENCE_KEEP"), e("UZI_EVIDENCE_SPEND"), e("UZI_EVIDENCE_SUPPORTING"), strings.Join(h.modes, ","),
+		refPath, refSHA, e("UZI_EVIDENCE_STATS_ONLY"), strings.ReplaceAll(sv, " ", "_"))
+	if h.tree != nil {
+		h.logf("%s", evTreeLine(h.tree))
+	} else {
+		h.logf("EVIDENCE-TREE unavailable")
+	}
 }
 
 func (h *evHarness) logPlannerSettings() {
@@ -1929,7 +2361,9 @@ func (h *evHarness) logPlannerSettings() {
 	h.logf("PLANNER-SETTINGS %s", s)
 }
 
-// evFingerprintTables are the tables the input fingerprints and planner stats cover.
+// evFingerprintTables are the tables the input fingerprints and the PLANNER-STATS diagnostics
+// cover. The statistics pin and its records cover evCoveredTables: these eight plus
+// forge_connections and run_usage.
 var evFingerprintTables = []string{"runs", "users", "repos", "cross_checks", "run_reviews", "judge_skips",
 	"recovery_custody_holds", "recovery_captures"}
 
@@ -2045,10 +2479,11 @@ func (h *evHarness) distColumns(table string) []string {
 	return cols
 }
 
-// plannerStats logs, per covered table, the planner inputs after an ANALYZE: reltuples, relpages,
-// the analyze timestamps, the pg_stats row count and an md5 of the ordered pg_stats rows; for runs
-// also one line per column of interest. Diagnostic only: two ANALYZEs sample differently, so these
-// never gate a comparison.
+// plannerStats logs, per table of evFingerprintTables, the planner inputs after a pin: reltuples,
+// relpages, the analyze timestamps, the pg_stats row count and an md5 of the ordered pg_stats rows;
+// for runs also one line per column of interest. Diagnostic only and kept in its earlier format:
+// the STATS-RECORD lines carry the compared planner inputs (with a stricter digest of every
+// pg_stats column), and a log without them (an earlier run) was never an equality proof.
 func (h *evHarness) plannerStats(phase string) {
 	h.t.Helper()
 	for _, t := range evFingerprintTables {
@@ -2093,24 +2528,52 @@ func (h *evHarness) plannerStats(phase string) {
 	}
 }
 
-func (h *evHarness) reliabilityEvidence() {
+// reliabilityEvidence runs the Reliability phases: rel-base, sup-base, rel-idx and rel-final. Each
+// phase is announced (beginPhase) before its body runs (the landable writes and the DROP INDEX IF
+// EXISTS of rel-base precede its announcement) and starts with enterPhase
+// (analytics_evidence_statscheck_livedb_test.go), which pins and proves the planner statistics
+// before any EXPLAIN, timing or request of the phase runs; an attempt made while an announced
+// phase has not passed its gate fails the run (evGate). It returns the first instrument failure;
+// the caller fails the test with it.
+func (h *evHarness) reliabilityEvidence() (err error) {
 	h.t.Helper()
+	defer func() {
+		err = errors.Join(err, h.gate.err())
+		h.gate.end()
+	}()
+	if err := h.prepareStatsInputs(); err != nil {
+		return err
+	}
 	h.logEvidenceEnv()
+	if err := h.validateStatsRef(); err != nil {
+		return err
+	}
+	// Issue #4921: the writes below run on this connection alone, with sequential scans
+	// unsynchronized and no parallel workers, so the new row versions land in one physical order.
+	h.simple(`SET synchronize_seqscans = off`)
+	h.simple(`SET max_parallel_workers_per_gather = 0`)
+	if err := h.assertQuiescent("before the landable writes"); err != nil {
+		return err
+	}
 	h.inputFingerprint("pre-landable")
 	h.landableStep()
+	// This instant follows the landable writes and their logging queries: a holder that began before
+	// it may have overlapped the landable writes and fails the check at once (a holder that began
+	// during the logging fails too, which errs only toward failing); the settle only excuses one that
+	// began later.
+	var landedAt string
+	h.scalar(`SELECT clock_timestamp()::text`, &landedAt)
+	if err := h.assertQuiescentSince("after the landable writes", landedAt); err != nil {
+		return err
+	}
+	h.simple(`RESET synchronize_seqscans`)
+	h.simple(`RESET max_parallel_workers_per_gather`)
 	h.inputFingerprint("post-landable")
 	h.jitOff = true
 	h.simple(`SET jit = off`)
 	h.logPlannerSettings()
 	h.logf("Reliability phase runs with jit = off, as store.RunAnalyticsSnapshot does")
 	h.simple("DROP INDEX IF EXISTS " + evTerminalIdxName)
-	h.simple(`ANALYZE runs`)
-	h.indexDefs("INDEX-FINGERPRINT rel-base")
-	h.plannerStats("rel-base")
-	var idxList string
-	h.scalar(`SELECT string_agg(indexname || '=' || pg_relation_size(indexname::regclass), ' ' ORDER BY indexname) FROM pg_indexes WHERE tablename = 'runs'`, &idxList)
-	h.logf("runs indexes (bytes): %s", idxList)
-	h.logDisk("reliability baseline")
 
 	specs, latest := h.relSpecs()
 	var ws []evWorkload
@@ -2132,16 +2595,50 @@ func (h *evHarness) reliabilityEvidence() {
 	h.logShapeInventory("rel-idx", idxWs)
 	ws = evOnly(ws)
 
-	h.logf("\n######## RELIABILITY BASELINE (no %s) ########", evTerminalIdxName)
-	h.shapeGroup = "rel-base"
+	// The statements each phase body will run, for the dependency check and the plan-only probe.
+	h.phaseStmts = map[string][]evStmt{}
 	for _, w := range ws {
-		h.measure("rel-base", w, h.modes, true)
+		h.phaseStmts["rel-base"] = append(h.phaseStmts["rel-base"], w.stmts...)
+		if w.idx {
+			h.phaseStmts["rel-idx"] = append(h.phaseStmts["rel-idx"], w.stmts...)
+		}
 	}
-	h.shapeGroup = ""
-	h.logf("\n######## RELIABILITY REQUEST-LEVEL (baseline) ########")
 	for _, sp := range specs {
 		for _, bd := range sp.breakdowns {
-			h.timeRequests("rel-base", sp, bd)
+			if !evNameSelected("rel-" + sp.name + "-" + bd) {
+				continue
+			}
+			st := h.evRequestStmts(sp, bd)
+			h.phaseStmts["rel-base"] = append(h.phaseStmts["rel-base"], st...)
+			if sp.idx {
+				h.phaseStmts["rel-idx"] = append(h.phaseStmts["rel-idx"], st...)
+			}
+		}
+	}
+
+	h.beginPhase("rel-base")
+	if err := h.enterPhase("rel-base"); err != nil {
+		return err
+	}
+	h.indexDefs("INDEX-FINGERPRINT rel-base")
+	h.plannerStats("rel-base")
+	var idxList string
+	h.scalar(`SELECT string_agg(indexname || '=' || pg_relation_size(indexname::regclass), ' ' ORDER BY indexname) FROM pg_indexes WHERE tablename = 'runs'`, &idxList)
+	h.logf("runs indexes (bytes): %s", idxList)
+	h.logDisk("reliability baseline")
+
+	if !h.statsOnly {
+		h.logf("\n######## RELIABILITY BASELINE (no %s) ########", evTerminalIdxName)
+		h.shapeGroup = "rel-base"
+		for _, w := range ws {
+			h.measure("rel-base", w, h.modes, true)
+		}
+		h.shapeGroup = ""
+		h.logf("\n######## RELIABILITY REQUEST-LEVEL (baseline) ########")
+		for _, sp := range specs {
+			for _, bd := range sp.breakdowns {
+				h.timeRequests("rel-base", sp, bd)
+			}
 		}
 	}
 	if evSupportingOn() {
@@ -2150,73 +2647,102 @@ func (h *evHarness) reliabilityEvidence() {
 		// statement-level baseline above (review NB-1). The request-level rows above already
 		// include the supporting step by design (relRequestOnce times it after the latest
 		// read), so their per-step medians are not base-equivalent: later iterations follow a
-		// supporting read. Planner statistics still differ between two databases, since each
-		// side's ANALYZE samples on its own.
+		// supporting read. The planner statistics are the same as the baseline's: the phase
+		// entry re-records them without a new pin and fails on any difference.
+		h.beginPhase("sup-base")
 		supAll := h.supportingWorkloads()
 		h.logShapeInventory("sup-base", supAll)
 		sws := evOnly(supAll)
-		h.logSupportingSettings("rel-base")
-		prevOnPlan := h.onPlan
-		h.onPlan = func(w evWorkload, mode string, st evStmt, p *evPlan) {
-			if prevOnPlan != nil {
-				prevOnPlan(w, mode, st, p)
-			}
-			h.logSupportingPlan(w, mode, st, p)
-		}
-		prevOnTiming := h.onTiming
-		h.onTiming = func(phase string, w evWorkload, mode string, tm evTiming) {
-			if prevOnTiming != nil {
-				prevOnTiming(phase, w, mode, tm)
-			}
-			if note := evSupportingInformational(w.name, mode); note != "" {
-				h.logf("SUPPORTING-RESULT-NOTE %s %s mode=%s INFORMATIONAL: %s", phase, w.name, mode, note)
-			}
-		}
-		h.logf("\n######## SUPPORTING BASELINE (statement level) ########")
-		h.shapeGroup = "sup-base"
 		for _, w := range sws {
-			h.measure("rel-base", w, h.modes, true)
+			h.phaseStmts["sup-base"] = append(h.phaseStmts["sup-base"], w.stmts...)
 		}
-		h.shapeGroup = ""
-		h.onPlan, h.onTiming = prevOnPlan, prevOnTiming
-		h.logf("\n######## SUPPORTING-ONLY REQUEST-LEVEL (kind=supporting: authorize, ComputeBounds, supporting statement) ########")
 		for _, sp := range h.supportingSpecs() {
-			h.timeRequests("rel-base", sp, "only")
+			if evNameSelected("rel-" + sp.name + "-only") {
+				h.phaseStmts["sup-base"] = append(h.phaseStmts["sup-base"], h.evRequestStmts(sp, "only")...)
+			}
+		}
+		if err := h.enterPhase("sup-base"); err != nil {
+			return err
+		}
+		if !h.statsOnly {
+			h.logSupportingSettings("rel-base")
+			prevOnPlan := h.onPlan
+			h.onPlan = func(w evWorkload, mode string, st evStmt, p *evPlan) {
+				if prevOnPlan != nil {
+					prevOnPlan(w, mode, st, p)
+				}
+				h.logSupportingPlan(w, mode, st, p)
+			}
+			prevOnTiming := h.onTiming
+			h.onTiming = func(phase string, w evWorkload, mode string, tm evTiming) {
+				if prevOnTiming != nil {
+					prevOnTiming(phase, w, mode, tm)
+				}
+				if note := evSupportingInformational(w.name, mode); note != "" {
+					h.logf("SUPPORTING-RESULT-NOTE %s %s mode=%s INFORMATIONAL: %s", phase, w.name, mode, note)
+				}
+			}
+			h.logf("\n######## SUPPORTING BASELINE (statement level) ########")
+			h.shapeGroup = "sup-base"
+			for _, w := range sws {
+				h.measure("rel-base", w, h.modes, true)
+			}
+			h.shapeGroup = ""
+			h.onPlan, h.onTiming = prevOnPlan, prevOnTiming
+			h.logf("\n######## SUPPORTING-ONLY REQUEST-LEVEL (kind=supporting: authorize, ComputeBounds, supporting statement) ########")
+			for _, sp := range h.supportingSpecs() {
+				h.timeRequests("rel-base", sp, "only")
+			}
 		}
 	}
 	if os.Getenv("UZI_EVIDENCE_REL_INDEX") == "0" {
-		return
+		return nil
 	}
 
 	h.logf("\n######## CANDIDATE: %s ########", evTerminalIdxDDL)
+	h.beginPhase("rel-idx")
+	// The index build is a write the statistics depend on: nothing but this connection may be writing.
+	if err := h.assertQuietIfRequired("before the rel-idx index build"); err != nil {
+		return err
+	}
 	start := time.Now()
 	h.simple(evTerminalIdxDDL)
-	h.simple(`ANALYZE runs`)
+	// The time is taken before the phase entry: the entry's pin (ANALYZE of every covered table) and
+	// its checks are not the index build.
 	took := time.Since(start)
+	if err := h.enterPhase("rel-idx"); err != nil {
+		return err
+	}
 	var size int64
 	h.scalar(fmt.Sprintf("SELECT pg_relation_size('%s')", evTerminalIdxName), &size)
-	h.logf("CREATE INDEX + ANALYZE took %s; index size %d bytes", took.Round(time.Millisecond), size)
+	h.logf("CREATE INDEX took %s (the phase entry's pin is not included); index size %d bytes", took.Round(time.Millisecond), size)
 	h.indexDefs("INDEX-FINGERPRINT rel-idx")
 	h.plannerStats("rel-idx")
 	h.logDisk("with " + evTerminalIdxName)
-	h.shapeGroup = "rel-idx"
-	for _, w := range ws {
-		if w.idx {
-			h.measure("rel-idx", w, h.modes, true, evTerminalIdxName)
+	if !h.statsOnly {
+		h.shapeGroup = "rel-idx"
+		for _, w := range ws {
+			if w.idx {
+				h.measure("rel-idx", w, h.modes, true, evTerminalIdxName)
+			}
+		}
+		h.shapeGroup = ""
+		h.logf("\n######## RELIABILITY REQUEST-LEVEL (with %s) ########", evTerminalIdxName)
+		for _, sp := range specs {
+			if !sp.idx {
+				continue
+			}
+			for _, bd := range sp.breakdowns {
+				h.timeRequests("rel-idx", sp, bd)
+			}
 		}
 	}
-	h.shapeGroup = ""
-	h.logf("\n######## RELIABILITY REQUEST-LEVEL (with %s) ########", evTerminalIdxName)
-	for _, sp := range specs {
-		if !sp.idx {
-			continue
-		}
-		for _, bd := range sp.breakdowns {
-			h.timeRequests("rel-idx", sp, bd)
-		}
+	h.beginPhase("rel-final")
+	if err := h.assertQuietIfRequired("before the rel-final index drop"); err != nil {
+		return err
 	}
 	h.simple("DROP INDEX " + evTerminalIdxName)
-	h.simple(`ANALYZE runs`)
+	return h.enterPhase("rel-final")
 }
 
 // ---- Issue #4898: Reliability supporting_failures evidence ----
@@ -2280,6 +2806,54 @@ func evSupportingRead(ctx context.Context, q *store.Queries, spec evRelSpec, b a
 		return fmt.Errorf("supporting failures returned %d rows for %d kinds", n, len(evSupportingKinds))
 	}
 	return nil
+}
+
+// evStrings runs a one-column query on the pinned connection and returns the column.
+func (h *evHarness) evStrings(sql string) ([]string, error) {
+	rows, err := h.conn.Query(h.ctx, sql, pgx.QueryExecModeSimpleProtocol)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// evRequestStmts lists, with their arguments, the statements one production request of the shape
+// runs: the operations of evRequestOps, the list relRequestOnce times, each run on an evQueryCapture
+// whose Query and QueryRow record the arguments instead of running the statement, and rendered as
+// EXECUTE literals. The SQL texts are the generated ones (the exports of
+// analytics_evidence_export_test.go and analytics_reliability_export_test.go) and the parameters
+// come from the builders the request itself uses, so the plan-only probe plans what the request
+// would run. The history start is read once from the harness pool, so the later statements get the
+// bounds the request would compute.
+func (h *evHarness) evRequestStmts(spec evRelSpec, breakdown string) []evStmt {
+	h.t.Helper()
+	st := &evReqState{given: true}
+	if !spec.supportingOnly {
+		earliest, err := evRelHistory(h.ctx, h.q, spec)
+		if err != nil {
+			h.t.Fatalf("history start: %v", err)
+		}
+		st.earliest = earliest
+	}
+	var out []evStmt
+	for _, op := range h.evRequestOps(spec, breakdown) {
+		if op.prep != nil {
+			if err := op.prep(st); err != nil {
+				h.t.Fatalf("ComputeBounds: %v", err)
+			}
+		}
+		c := &evQueryCapture{}
+		// The capture refuses to run a :many query and answers a :one query with a zero row whose
+		// Scan returns nil, so the error run returns is the capture's, not a failure; only the
+		// arguments it recorded matter.
+		_ = op.run(h.ctx, store.New(c), st)
+		lits := make([]string, len(c.args))
+		for i, a := range c.args {
+			lits[i] = sqlLiteral(h.t, a)
+		}
+		out = append(out, evStmt{name: op.name, sql: op.sql, args: strings.Join(lits, ", ")})
+	}
+	return out
 }
 
 // evQueryCapture records the arguments of the last Query or QueryRow, so the argument order of a

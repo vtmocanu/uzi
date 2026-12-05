@@ -99,6 +99,13 @@ type cardView struct {
 	ExtendValue string
 	ExtendLabel string
 
+	// Compact renders a non-terminal card without the now-note and last-activity lines, and
+	// replaces the details line with only the health/deadline flag and the merge/pull request link
+	// (issue #4952); the status, body, holds, progress, plan, action row and footer stay. The zero value is the full details-on card, so every existing view renders as it
+	// did. The writer sets it from the owner's stored show_run_details preference; a terminal card
+	// never reads it.
+	Compact bool
+
 	// planFallback renders the plan as a rich_text bullet list instead of a plan block (the
 	// writer sets it after Slack answered invalid_blocks for a plan).
 	planFallback bool

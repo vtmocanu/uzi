@@ -12,7 +12,7 @@ SELECT * FROM slack_notify_prefs WHERE user_id = @user_id;
 -- digest_set_at records when the digest time last CHANGED: it is set to now() when a non-NULL
 -- @digest_at is written over a DIFFERENT stored value (or none), cleared when the digest is turned
 -- off, and left alone when the same value is written again or @set_digest is false. A NULL
--- @decisions_respect_quiet keeps it.
+-- @decisions_respect_quiet keeps it, and so does a NULL @show_run_details (issue #4952).
 --
 -- The proposed INSERT row is MERGED from a snapshot of the stored row (the LEFT JOIN), not built
 -- from the arguments alone. Postgres validates CHECK constraints on the proposed row before it
@@ -26,7 +26,8 @@ SELECT * FROM slack_notify_prefs WHERE user_id = @user_id;
 -- would carry the proposal's merged snapshot, not the locked row.
 -- The ::text casts make sqlc type each narg as pgtype.Text rather than interface{}.
 INSERT INTO slack_notify_prefs (user_id, outcome, progress, health, automation,
-                                quiet_start, quiet_end, decisions_respect_quiet, digest_at, digest_set_at)
+                                quiet_start, quiet_end, decisions_respect_quiet, digest_at, digest_set_at,
+                                show_run_details)
 SELECT @user_id::uuid,
        COALESCE(sqlc.narg('outcome')::text, p.outcome, 'ping'),
        COALESCE(sqlc.narg('progress')::text, p.progress, 'ping'),
@@ -39,7 +40,8 @@ SELECT @user_id::uuid,
        CASE WHEN NOT @set_digest::boolean THEN p.digest_set_at
             WHEN sqlc.narg('digest_at')::time IS NULL THEN NULL
             WHEN sqlc.narg('digest_at')::time IS DISTINCT FROM p.digest_at THEN now()
-            ELSE p.digest_set_at END
+            ELSE p.digest_set_at END,
+       COALESCE(sqlc.narg('show_run_details')::boolean, p.show_run_details, false)
 FROM (SELECT 1) one
 LEFT JOIN slack_notify_prefs p ON p.user_id = @user_id::uuid
 ON CONFLICT (user_id) DO UPDATE SET
@@ -55,5 +57,11 @@ ON CONFLICT (user_id) DO UPDATE SET
                          WHEN sqlc.narg('digest_at')::time IS NULL THEN NULL
                          WHEN sqlc.narg('digest_at')::time IS DISTINCT FROM slack_notify_prefs.digest_at THEN now()
                          ELSE slack_notify_prefs.digest_set_at END,
+    show_run_details = COALESCE(sqlc.narg('show_run_details')::boolean, slack_notify_prefs.show_run_details),
     updated_at = now()
 RETURNING *;
+
+-- name: GetSlackShowRunDetails :one
+-- The live card writer's own read of the owner's Show run details preference (issue #4952). No row
+-- (pgx.ErrNoRows) means the default: compact.
+SELECT show_run_details FROM slack_notify_prefs WHERE user_id = @user_id;

@@ -88,7 +88,7 @@ describe("mockApi — Slack daily digest preferences (#4850 M2)", () => {
   it("names digest_at in the empty-body refusal", async () => {
     const api = await reload();
     expect(await refusal(api.setMySlackPrefs({}))).toBe(
-      "at least one of outcome, progress, health, automation, quiet_start with quiet_end, decisions_respect_quiet, or digest_at is required",
+      "at least one of outcome, progress, health, automation, quiet_start with quiet_end, decisions_respect_quiet, digest_at, or show_run_details is required",
     );
   });
 });

@@ -38,7 +38,7 @@ function serve(initial: Partial<SlackNotifyPrefs>) {
   let stored: SlackNotifyPrefs = {
     outcome: "ping", progress: "ping", health: "ping", automation: "ping",
     quiet_start: "", quiet_end: "", decisions_respect_quiet: false,
-    digest_at: null, tz: "Europe/Bucharest", tz_source: "slack", ...initial,
+    digest_at: null, show_run_details: false, tz: "Europe/Bucharest", tz_source: "slack", ...initial,
   };
   vi.mocked(api.getMySlack).mockResolvedValue({ slack: link });
   vi.mocked(api.getMySlackPrefs).mockImplementation(async () => stored);

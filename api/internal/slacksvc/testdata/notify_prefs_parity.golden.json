@@ -1432,7 +1432,7 @@
           "type": "section",
           "text": {
             "type": "mrkdwn",
-            "text": "Storage backend\nWhich store should the cache use?\nSuggested answers (or your own words):\n• Postgres: one more table\n• Redis: a new dependency"
+            "text": "Storage backend\nWhich store should the cache use?\nSuggested answers (or your own words):\n• 1. Postgres: one more table\n• 2. Redis: a new dependency"
           }
         },
         {
@@ -3753,7 +3753,7 @@
           "type": "section",
           "text": {
             "type": "mrkdwn",
-            "text": "Storage backend\nWhich store should the cache use?\nSuggested answers (or your own words):\n• Postgres: one more table\n• Redis: a new dependency"
+            "text": "Storage backend\nWhich store should the cache use?\nSuggested answers (or your own words):\n• 1. Postgres: one more table\n• 2. Redis: a new dependency"
           }
         },
         {

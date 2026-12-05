@@ -7,6 +7,7 @@
   "quiet_end": "x",
   "decisions_respect_quiet": true,
   "digest_at": "08:30",
+  "show_run_details": true,
   "tz": "x",
   "tz_source": "x"
 }

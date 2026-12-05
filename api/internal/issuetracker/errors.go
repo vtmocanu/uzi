@@ -43,8 +43,25 @@ var (
 	// for a project and a State write returns it for an issue; nothing is
 	// written.
 	ErrStateFieldUnreadable = errors.New("issuetracker: the State field could not be read as a plain State field")
+	// ErrStateNamesAmbiguous is returned by CheckStateField when a project's board
+	// columns cannot be told apart by name: two sections share one, or one is named
+	// like the synthetic closed State (Asana, PRD #4765 A5). uzi matches States by
+	// name, so nothing is written for such a project.
+	ErrStateNamesAmbiguous = errors.New("issuetracker: the project's state names are ambiguous")
+	// ErrWorkspaceRequired is returned by VerifyToken for a kind whose account belongs
+	// to several workspaces when none was named (PRD #4765 A4). Its message lists them.
+	ErrWorkspaceRequired = errors.New("issuetracker: the account belongs to several workspaces; name one")
+	// ErrWorkspaceUnknown is returned by VerifyToken when the named workspace is not
+	// one the account belongs to.
+	ErrWorkspaceUnknown = errors.New("issuetracker: the account does not belong to that workspace")
+	// ErrTaskRefNotFound is returned by TaskRefs.External for a number that was never
+	// allocated.
+	ErrTaskRefNotFound = errors.New("issuetracker: no task has that number")
+	// ErrWorkspaceMismatch is returned when a project, tag or task the driver was asked
+	// about lies outside the connection's workspace (PRD #4765 SA2). Nothing is written.
+	ErrWorkspaceMismatch = errors.New("issuetracker: the object is outside this connection's workspace")
 )
 
 // packageSentinels lists every sentinel above. redactor.sentinel keeps only
 // these in an error chain, so a new sentinel must be added here too.
-var packageSentinels = []error{ErrUnsupportedKind, ErrProjectNotBound, ErrProjectMismatch, ErrStateMappingUnset, ErrColumnNotMapped, ErrStateNotAllowed, ErrInvalidLabelName, ErrRedirectRefused, ErrIssueResolved, ErrStateMachineField, ErrStateFieldUnreadable}
+var packageSentinels = []error{ErrUnsupportedKind, ErrProjectNotBound, ErrProjectMismatch, ErrStateMappingUnset, ErrColumnNotMapped, ErrStateNotAllowed, ErrInvalidLabelName, ErrRedirectRefused, ErrIssueResolved, ErrStateMachineField, ErrStateFieldUnreadable, ErrStateNamesAmbiguous, ErrWorkspaceRequired, ErrWorkspaceUnknown, ErrTaskRefNotFound, ErrWorkspaceMismatch}

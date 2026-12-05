@@ -47,7 +47,9 @@ func newSettingsSlackCmd(env Env, gf *globalFlags) *cobra.Command {
 			"decisions only with --decisions-respect-quiet; account notices are never held. The\n" +
 			"window is read in your Slack time zone, or UTC when Slack did not report one.\n\n" +
 			"The daily digest posts one Slack summary at the time you set (--digest), read in the\n" +
-			"same time zone.",
+			"same time zone.\n\n" +
+			"The live run card is compact unless run card details are on (--show-run-details);\n" +
+			"finished-run cards are unchanged.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
@@ -77,7 +79,7 @@ func newSettingsSlackGetCmd(env Env, gf *globalFlags) *cobra.Command {
 func newSettingsSlackSetCmd(env Env, gf *globalFlags) *cobra.Command {
 	values := make(map[string]*string, len(slackPrefClasses))
 	var quiet, digest string
-	var decisionsRespectQuiet bool
+	var decisionsRespectQuiet, showRunDetails bool
 	cmd := &cobra.Command{
 		Use:   "set",
 		Short: "Set which Slack events ping you",
@@ -93,7 +95,10 @@ func newSettingsSlackSetCmd(env Env, gf *globalFlags) *cobra.Command {
 			"--decisions-respect-quiet=false turns that off.\n\n" +
 			"--digest takes the time of the daily digest as HH:MM (24-hour, in your Slack time zone,\n" +
 			"for example 08:30), or off to turn the digest off; while automation is digest-only, also\n" +
-			"pass --automation ping or off to turn the digest off.",
+			"pass --automation ping or off to turn the digest off.\n\n" +
+			"The live run card in Slack is compact unless --show-run-details is on, which adds the\n" +
+			"Now note, last activity and details line; --show-run-details=false returns to the\n" +
+			"compact card. Finished-run cards are unchanged.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var req uzicli.SlackPrefsUpdate
@@ -133,8 +138,13 @@ func newSettingsSlackSetCmd(env Env, gf *globalFlags) *cobra.Command {
 				req.DigestAt = &at
 				changed++
 			}
+			if cmd.Flags().Changed("show-run-details") {
+				v := showRunDetails
+				req.ShowRunDetails = &v
+				changed++
+			}
 			if changed == 0 {
-				return uzicli.Exitf(uzicli.ExitUsage, "nothing to set: pass at least one of --outcome, --progress, --health, --automation, --quiet, --decisions-respect-quiet or --digest")
+				return uzicli.Exitf(uzicli.ExitUsage, "nothing to set: pass at least one of --outcome, --progress, --health, --automation, --quiet, --decisions-respect-quiet, --digest or --show-run-details")
 			}
 			c, err := env.client(gf)
 			if err != nil {
@@ -159,6 +169,7 @@ func newSettingsSlackSetCmd(env Env, gf *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&quiet, "quiet", "", "quiet hours as HH:MM-HH:MM in your Slack time zone (for example 22:00-08:00), or off")
 	cmd.Flags().BoolVar(&decisionsRespectQuiet, "decisions-respect-quiet", false, "let plans and questions that need you wait for quiet hours to end too (=false to turn off)")
 	cmd.Flags().StringVar(&digest, "digest", "", "daily digest time as HH:MM in your Slack time zone (for example 08:30), or off")
+	cmd.Flags().BoolVar(&showRunDetails, "show-run-details", false, "show the Now note, last activity and details line on the live run card (=false for the compact card)")
 	return cmd
 }
 
@@ -273,6 +284,14 @@ func slackDigestWords(p apitypes.SlackNotifyPrefsDTO) string {
 	return crossCheckPlain(*p.DigestAt)
 }
 
+// slackRunCardWords renders the show-run-details preference for people.
+func slackRunCardWords(p apitypes.SlackNotifyPrefsDTO) string {
+	if p.ShowRunDetails {
+		return "shown"
+	}
+	return "hidden (compact card)"
+}
+
 // slackZoneLine says which time zone the quiet window and the daily digest are read in and where
 // it came from. A server that predates quiet hours reports neither a zone nor a source, so it
 // prints no line.
@@ -303,9 +322,10 @@ func slackZoneShort(p apitypes.SlackNotifyPrefsDTO) string {
 }
 
 // printSlackPrefs renders the preferences for `settings slack get` and `settings slack set`: the
-// DTO under --json, else one line per class, the quiet hours, the daily digest and their zone, and
-// the line naming what the class choices leave alone. A server that did not send digest_at (one
-// that predates the daily digest) gets no digest line, in text and in JSON, rather than "off".
+// DTO under --json, else one line per class, the Run card details line, the quiet hours, the daily
+// digest and their zone, and the line naming what the class choices leave alone. A server that did
+// not send digest_at (one that predates the daily digest) gets no digest line, in text and in JSON,
+// rather than "off".
 func printSlackPrefs(p *uzicli.Printer, reply uzicli.SlackPrefsReply) error {
 	prefs := reply.SlackNotifyPrefsDTO
 	if p.Format == uzicli.FormatJSON {
@@ -325,6 +345,7 @@ func printSlackPrefs(p *uzicli.Printer, reply uzicli.SlackPrefsReply) error {
 		}
 		p.Println(slackPrefClasses[i].label + ": " + word)
 	}
+	p.Println("Run card details: " + slackRunCardWords(prefs))
 	p.Println("Quiet hours: " + slackQuietWords(prefs))
 	decisions := "no"
 	if prefs.DecisionsRespectQuiet {
@@ -341,14 +362,15 @@ func printSlackPrefs(p *uzicli.Printer, reply uzicli.SlackPrefsReply) error {
 	return nil
 }
 
-// slackSummaryLine is the one-line form `settings get` appends. Quiet hours appear only when set.
-// The daily digest (its time, or off) appears when the server sent digest_at; a server that did not
-// gets no digest part, so the line never claims a digest state it did not report. The zone appears
-// only when it changes what the line means: quiet hours are set or a digest time is set.
+// slackSummaryLine is the one-line form `settings get` appends. Quiet hours appear only when set;
+// the run card details setting is always named, in the words `get` uses. The daily digest (its
+// time, or off) appears when the server sent digest_at; a server that did not gets no digest part,
+// so the line never claims a digest state it did not report. The zone appears only when it changes
+// what the line means: quiet hours are set or a digest time is set.
 func slackSummaryLine(reply uzicli.SlackPrefsReply) string {
 	prefs := reply.SlackNotifyPrefsDTO
 	names := []string{"run finished", "progress", "health", "automation"}
-	parts := make([]string, 0, len(names)+3)
+	parts := make([]string, 0, len(names)+4)
 	for i, v := range slackPrefValues(prefs) {
 		parts = append(parts, names[i]+" "+slackValueWords(v))
 	}
@@ -356,6 +378,7 @@ func slackSummaryLine(reply uzicli.SlackPrefsReply) string {
 	if quiet != "off" {
 		parts = append(parts, "quiet hours "+quiet)
 	}
+	parts = append(parts, "run card details "+slackRunCardWords(prefs))
 	if reply.DigestReported {
 		parts = append(parts, "daily digest "+slackDigestWords(prefs))
 	}

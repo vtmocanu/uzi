@@ -336,6 +336,7 @@ func (f *FakeClient) SetMySlackPrefs(_ context.Context, req SlackPrefsUpdate) (S
 		QuietEnd:              copyStrPtr(req.QuietEnd),
 		DecisionsRespectQuiet: copyBoolPtr(req.DecisionsRespectQuiet),
 		DigestAt:              copyStrPtr(req.DigestAt),
+		ShowRunDetails:        copyBoolPtr(req.ShowRunDetails),
 	}
 	if f.SlackPrefsErr != nil {
 		return SlackPrefsReply{}, f.SlackPrefsErr
@@ -377,6 +378,9 @@ func (f *FakeClient) SetMySlackPrefs(_ context.Context, req SlackPrefsUpdate) (S
 	}
 	if req.DecisionsRespectQuiet != nil {
 		cur.DecisionsRespectQuiet = *req.DecisionsRespectQuiet
+	}
+	if req.ShowRunDetails != nil {
+		cur.ShowRunDetails = *req.ShowRunDetails
 	}
 	if req.DigestAt != nil {
 		cur.DigestAt = nil

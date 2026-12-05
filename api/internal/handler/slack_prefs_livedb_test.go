@@ -456,3 +456,60 @@ func TestSlackPrefsDigestRoundTripLiveDB(t *testing.T) {
 		t.Fatalf("a refused PUT changed the stored digest time to %q, want 06:45", at)
 	}
 }
+
+// TestSlackPrefsShowRunDetailsRoundTripLiveDB drives show_run_details through the real router and
+// statements (issue #4952): a set, a save of another field that keeps it, a clear, and the card
+// writer's own read (GetSlackShowRunDetails) agreeing with what the API stored.
+func TestSlackPrefsShowRunDetailsRoundTripLiveDB(t *testing.T) {
+	_, router, pool := cliLiveDB(t)
+	q := store.New(pool)
+	ctx := context.Background()
+
+	owner := cliSeedUser(t, pool, false)
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, `DELETE FROM slack_notify_prefs WHERE user_id = $1`, owner) })
+	token := cliMintToken(t, pool, owner, clitoken.ScopeUser)
+	const path = "/api/me/slack/prefs"
+
+	get := func(t *testing.T) apitypes.SlackNotifyPrefsDTO {
+		t.Helper()
+		rec := bearerReq(router, http.MethodGet, path, token)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET = %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+		var dto apitypes.SlackNotifyPrefsDTO
+		if err := json.Unmarshal(rec.Body.Bytes(), &dto); err != nil {
+			t.Fatalf("decode %q: %v", rec.Body.String(), err)
+		}
+		return dto
+	}
+	put := func(t *testing.T, body string) {
+		t.Helper()
+		if rec := bearerReqBody(router, http.MethodPut, path, token, body); rec.Code != http.StatusOK {
+			t.Fatalf("PUT %s = %d, want 200: %s", body, rec.Code, rec.Body.String())
+		}
+	}
+	cardWriterRead := func(t *testing.T) bool {
+		t.Helper()
+		got, err := q.GetSlackShowRunDetails(ctx, owner)
+		if err != nil {
+			t.Fatalf("GetSlackShowRunDetails: %v", err)
+		}
+		return got
+	}
+
+	if get(t).ShowRunDetails {
+		t.Fatal("GET before any save has show_run_details true, want false")
+	}
+	put(t, `{"show_run_details":true}`)
+	if !get(t).ShowRunDetails || !cardWriterRead(t) {
+		t.Fatal("after PUT true, GET or the card writer read is false")
+	}
+	put(t, `{"outcome":"card_only"}`)
+	if got := get(t); !got.ShowRunDetails || got.Outcome != apitypes.SlackNotifyCardOnly || !cardWriterRead(t) {
+		t.Fatalf("a class-only PUT lost show_run_details: %+v", got)
+	}
+	put(t, `{"show_run_details":false}`)
+	if get(t).ShowRunDetails || cardWriterRead(t) {
+		t.Fatal("after PUT false, GET or the card writer read is still true")
+	}
+}

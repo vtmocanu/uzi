@@ -507,6 +507,24 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **The schedule modal's self-improvement token note names the judge's token ([#4968](https://github.com/vtmocanu/uzi/pull/4968), [#4969](https://github.com/vtmocanu/uzi/pull/4969)).**
   A self_improve schedule now says its runs spend the judge's token on Claude (Settings → Run defaults → Token the judge spends) and the Codex credential on Codex, instead of claiming the worker's token.
 
+- **The push-blocked reason and remediation prompt no longer name the "gitleaks default ruleset" for exact-value matches ([#4975](https://github.com/vtmocanu/uzi/pull/4975), [#4978](https://github.com/vtmocanu/uzi/pull/4978)).**
+  When the finding was an exact-value match of the provider key or a run variable, the owner's push-blocked reason and the lead's remediation prompt now name the worker's pre-push secret scan (Gitleaks rules and exact-value matches).
+
+- **A Codex plan cross-check that reaches its 200 tool-call budget can still return a verdict ([#4987](https://github.com/vtmocanu/uzi/pull/4987), [#4990](https://github.com/vtmocanu/uzi/pull/4990)).**
+  The checker is told its budget and warned near the end; its first over-budget request is refused and it gets a bounded chance to give its verdict instead of the check failing with no verdict.
+
+- **Forgejo autopilot keeps reading label history past short pages when MAX_RESPONSE_ITEMS is lowered ([#4937](https://github.com/vtmocanu/uzi/pull/4937)).**
+  The issue-timeline read now pages until an empty page instead of stopping at the first page shorter than 50 entries. Forgejo releases without the upstream timeline pagination fix can still return an empty page mid-history, which ends the read early (tracked in #5000).
+
+- **Web and CLI reject the same malformed secret-remediation evidence ([#4977](https://github.com/vtmocanu/uzi/pull/4977), [#4979](https://github.com/vtmocanu/uzi/pull/4979)).**
+  The web now checks commit, rule id and variable name against the CLI's grammars before display, and the CLI omits an out-of-range further-findings count.
+
+- **Slack answer forms refuse forged array payloads for single-choice questions, number one-click card options, and name the answer-size limit ([#4881](https://github.com/vtmocanu/uzi/pull/4881), [#5002](https://github.com/vtmocanu/uzi/pull/5002)).**
+  A single-choice question in the Slack answer form now rejects any array-valued choice, the one-click question card lists its options as "1.", "2." to match its buttons, and when answers together exceed the 40000-character limit the answer form now says so and roughly how many characters to remove.
+
+- **A per-user provider Test now waits at most 2 seconds for each lock while it stores its result ([#4927](https://github.com/vtmocanu/uzi/pull/4927), [#5003](https://github.com/vtmocanu/uzi/pull/5003)).**
+  The bound applies to each lock separately; a change that finishes sooner is still waited for and re-checked, and when a wait runs out the Test stores no result, answers 409 so you can test again and frees your Test slot.
+
 ### Added
 
 - **A preview of the new Overview at /overview/next, decisions first ([#3878](https://github.com/vtmocanu/uzi/pull/3878), [#3952](https://github.com/vtmocanu/uzi/pull/3952)).**
@@ -869,6 +887,24 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Spend and Quality analytics report PR merges and closes per bucket, and Flow and Quality report run end to merge ([#4892](https://github.com/vtmocanu/uzi/pull/4892), [#4940](https://github.com/vtmocanu/uzi/pull/4940)).**
   The new optional `pr_outcomes` reads the recorded PR history with per-bucket coverage (never zero when unrecorded) and limitation codes, and Quality merge-day activity now comes from it; Flow reports run end to merge (p50/p90 from the latest delivery run finished at or before each first merge, with `no_run_end` for merges that have none) and Quality's run-end-to-merge is its p50, while stored all-time documents lack these fields until the next build.
 
+- **Demo build: a remediation-evidence scenario for the run page's "What was flagged" panel ([#4976](https://github.com/vtmocanu/uzi/pull/4976), [#4981](https://github.com/vtmocanu/uzi/pull/4981)).**
+  `?mock=remediation-evidence` serves one secret-remediation hold with a Gitleaks finding and one without evidence, so both the panel and its fallback can be seen offline.
+
+- **Eval reports can include private holdout verdicts for frozen trials ([#4812](https://github.com/vtmocanu/uzi/pull/4812), [#4963](https://github.com/vtmocanu/uzi/pull/4963)).**
+  On the default-off hosted profile, a matching red base receipt lets owners confirm the draft and see model, holdout and joined verdicts together after hosted acceptance in #4815.
+
+- **A Claude cross-check that fails on a provider error now records which kind of error it was ([#4988](https://github.com/vtmocanu/uzi/pull/4988), [#4991](https://github.com/vtmocanu/uzi/pull/4991)).**
+  The diagnostic, the worker warning, the checker run page and `uzi run logs` carry the SDK's pinned class, such as `rate_limit` or `overloaded`, as `provider_class` and show it as "(provider class: rate_limit)"; provider text is never copied.
+
+- **Provider key save and Test warn when cross-checks would refuse the key ([#4948](https://github.com/vtmocanu/uzi/pull/4948), [#4982](https://github.com/vtmocanu/uzi/pull/4982)).**
+  Saving a provider key in Settings or the admin organization-key panel, or testing it (Settings, `uzi provider test`, admin Test), now shows a fixed warning when the key holds a quote, backslash, comma, colon, bracket or brace, or is made only of number characters, the two shapes up-to-date workers refuse for a provider-bound cross-check. The key is still saved and keeps working for runs, the judge, jobs and chat. The API adds `key_shape_warning` (`structural_character` or `number_only`) to the four 200 responses, `uzi provider test` prints one `warning:` line on stderr in every output mode and adds the field to `--json`, and nothing is stored, so a later list or GET never shows it and no part of the key is shown. No warning does not promise cross-check will accept the key, and Codex checker workers released before the rule do not enforce it until upgraded.
+
+- **Hold Slack pings during quiet hours and catch up with one summary ([#4850](https://github.com/vtmocanu/uzi/pull/4850), [#4941](https://github.com/vtmocanu/uzi/pull/4941)).**
+  Set a daily window in Settings → Notifications or with `uzi settings slack set --quiet 22:00-08:00`, read in your Slack time zone (UTC when Slack reports none); pings for run outcomes, progress, health, holds and automation notices wait, and when the window ends you get one "While you were away" DM, with plan gates and questions posted to their threads first if you opted in with "Let decisions wait too" (`--decisions-respect-quiet`). The summary is sent at most once, so a send with an unknown result is never repeated and its lines are not retried; account notices and a run's first message are never held. The daily digest and Digest only are not part of this release.
+
+- **An Asana project can be an issue source: connect, link and intake ([#4765](https://github.com/vtmocanu/uzi/pull/4765), [#4993](https://github.com/vtmocanu/uzi/pull/4993)).**
+  A repo can link to an Asana project and eligibility tag and take the tagged tasks as issues (key from the project name, linked to the task's permalink); connecting is API-only for now; writes to Asana and the web connect form follow.
+
 ### Changed
 
 - **Routine dependency updates ([#4908](https://github.com/vtmocanu/uzi/pull/4908), [#4899](https://github.com/vtmocanu/uzi/pull/4899)).**
@@ -1152,6 +1188,15 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **The api memory limit now defaults to 6Gi and checkpoint publishing keeps fetched repository content on disk ([#4910](https://github.com/vtmocanu/uzi/pull/4910), [#4956](https://github.com/vtmocanu/uzi/pull/4956)).**
   `api.resources.limits.memory` goes from 1Gi to 6Gi (the memory request stays 320Mi) and the chart renders `GOMEMLIMIT` as 90% of the limit (5798205849 bytes at 6Gi); the limit is sized from measurements for delta chains up to depth 50 of objects up to 32 MiB, a single object up to 96 MiB, up to 500,000 fetched objects and up to 200,001 advertised refs (12,001 on the terminal path), and beyond that range memory is not bounded and the api can be OOM-killed (the fetched-object count excepted: the 500,000 cap refuses more as `busy`). The checkpoint push broker builds its object store in a disk-backed `emptyDir` (`api.brokerScratch.sizeLimit`, default 2Gi, mounted in the api container only) and the chart derives `UZI_BROKER_SCRATCH_DIR`, `UZI_BROKER_SCRATCH_BYTES` and `UZI_BROKER_SCRATCH_REQUEST_BYTES` from it, so setting any of the three in `api.config` or `api.secretEnv` now fails the render, as does a `sizeLimit` below 512Mi or an `api.resources.limits.ephemeral-storage` below `sizeLimit` plus 256Mi; the api now requests `ephemeral-storage: 2560Mi`, so a deployment whose ephemeral-storage or memory limit, LimitRange or ResourceQuota is below the new requests and limits fails admission and needs them raised before the upgrade. The live checkpoint publish now admits one upload at a time per api process and, for a request that finds the slot taken after a 3 s wait, drains its body and answers `200` with `skipped: busy` instead of queueing it (a body over the 64 MiB cap gets `413`, one not fully received by the upload deadline `408`, any other read failure `400`), held-publication and terminal-preservation uploads can answer `429` `busy` after the body is read when the scratch refuses them (budget exhausted or degraded, per-request budget, or a fetched pack declaring over 500,000 objects), and a scratch disk error answers a retryable `forge_unavailable` instead of a definitive refusal. The api logs `broker publish start` and `broker publish end` events, with attempt and settle events, for each live, held and terminal publication the service admits; see the API memory budget section of docs/configuration.md.
+
+- **The Slack live run card is compact by default, with a Show run details setting to bring back the full card ([#4952](https://github.com/vtmocanu/uzi/pull/4952), [#4999](https://github.com/vtmocanu/uzi/pull/4999)).**
+  An active card keeps status, progress, plan, health, deadline, PR link and controls but drops the Now note, the last activity and the details line (start time, budget, harness and model, tokens and cost) unless the owner opts in under Settings, `uzi settings slack set --show-run-details` or `show_run_details`; it defaults off for everyone, redraws on the card's next update, and renders compact when the preference cannot be read.
+
+- **Secret-remediation hold guidance now says to check the recovered work before Cancel and how to continue after it ([#4920](https://github.com/vtmocanu/uzi/pull/4920), [#4992](https://github.com/vtmocanu/uzi/pull/4992)).**
+  The web run page, `uzi run get/list/wait/inputs`, `uzi run recovery`, the Resume 409 message and the docs tell the owner to check that the export or operator recovery holds the needed work before Cancel, and after Cancel to remove every flagged value from every unpublished commit, verify the history, then push the cleaned branch or start a new run; the TUI shows one pointer row to `uzi run recovery` for the steps.
+
+- **The api keeps 2 idle database connections warm by default ([#4945](https://github.com/vtmocanu/uzi/pull/4945), [#4954](https://github.com/vtmocanu/uzi/pull/4954)).**
+  New `DB_MIN_IDLE_CONNS` (default 2, `0` disables) sets the pgx pool's idle floor, falling back to `pool_min_idle_conns` in `DATABASE_URL`.
 
 ### Security
 

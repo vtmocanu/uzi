@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/issuetracker"
 )
@@ -108,6 +109,62 @@ func TestLinkRepoMessagesDoNotClaimEditAccess(t *testing.T) {
 	for _, claim := range []string{"can edit issues in the project.", "proves"} {
 		if strings.Contains(msg, claim) {
 			t.Errorf("message %q claims %q", msg, claim)
+		}
+	}
+}
+
+// A reconnect to another workspace of the same account is allowed while nothing is linked.
+// When it lands after the link validated the project and tag but before the link locks the
+// connection, the link must refuse: it would store a project of the old workspace
+// (review of #4993).
+func TestLinkRepoRefusesWhenTheConnectionMovedWorkspaceBetweenCheckAndLock(t *testing.T) {
+	h := newLinkHarness(t)
+	repo := h.q.addRepo(h.user, true)
+	h.q.beforeShareLock = func() {
+		h.q.mu.Lock()
+		defer h.q.mu.Unlock()
+		for i := range h.q.rows {
+			h.q.rows[i].WorkspaceID = pgtype.Text{String: "1200000000000099", Valid: true}
+		}
+	}
+	e := wantKind(t, errOf(h.link(repo, "0-1", "5-1")), KindConflict)
+	if !strings.Contains(e.Message, "workspace") || !strings.Contains(e.Message, "reconnect") {
+		t.Errorf("message %q does not name the workspace move and the remedy", e.Message)
+	}
+	if h.q.repo(repo).linkedConn != uuid.Nil {
+		t.Error("the repo was linked to a project of the old workspace")
+	}
+}
+
+// A reconnect to workspace B right after LinkRepo read the connection (in A), and back to A
+// before the lock: the project and tag must still be validated in A, the workspace the locked
+// recheck compares, never in B (review of #4993).
+func TestLinkRepoValidatesInTheWorkspaceItLocks(t *testing.T) {
+	h := newLinkHarness(t)
+	repo := h.q.addRepo(h.user, true)
+	setWorkspace := func(ws string) {
+		h.q.mu.Lock()
+		defer h.q.mu.Unlock()
+		for i := range h.q.rows {
+			h.q.rows[i].WorkspaceID = pgtype.Text{String: ws, Valid: true}
+		}
+	}
+	setWorkspace("1200000000000001") // A
+	h.built = nil
+	h.q.rowReads = 0
+	h.q.afterRowRead = func(n int) {
+		if n == 1 {
+			setWorkspace("1200000000000002") // B, right after LinkRepo's read
+		}
+	}
+	h.q.beforeShareLock = func() { setWorkspace("1200000000000001") } // back to A
+	_, _ = h.link(repo, "0-1", "5-1")
+	if len(h.built) == 0 {
+		t.Fatal("no driver was built for the link")
+	}
+	for _, o := range h.built {
+		if o.Workspace != "1200000000000001" {
+			t.Errorf("the link validated with a driver in workspace %q, want A (the workspace it locks)", o.Workspace)
 		}
 	}
 }

@@ -121,6 +121,25 @@ func TestMainWiresTheQuietHoursSchedulerAndZoneRefresher(t *testing.T) {
 		t.Fatal("the Home source is built after the notifier that reads through it")
 	}
 
+	// Issue #4952: the live card's Show run details preference is read through WithCardDetails,
+	// given the same store as WithNotifyPrefs. Without it every owner's active card is compact.
+	var prefsArg, detailsArg ast.Expr
+	for _, a := range notifierCall.Args {
+		c := wiringCall(a)
+		switch {
+		case wiringIsPkgCall(c, "slacksvc", "WithNotifyPrefs") && len(c.Args) == 1:
+			prefsArg = c.Args[0]
+		case wiringIsPkgCall(c, "slacksvc", "WithCardDetails") && len(c.Args) == 1:
+			detailsArg = c.Args[0]
+		}
+	}
+	if detailsArg == nil {
+		t.Fatal("the production notifier is built without slacksvc.WithCardDetails: opted-in owners would get compact cards")
+	}
+	if id, ok := prefsArg.(*ast.Ident); !ok || !wiringIsIdent(detailsArg, id.Name) {
+		t.Fatal("slacksvc.WithCardDetails must be given the same store as slacksvc.WithNotifyPrefs")
+	}
+
 	if refresher == nil {
 		t.Fatal("run() never calls SetSlackTZRefresher as a top-level statement: a prefs save would not fetch the owner's Slack zone")
 	}

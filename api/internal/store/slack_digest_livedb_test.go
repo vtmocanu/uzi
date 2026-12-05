@@ -17,7 +17,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// PRD #4850 M2 store seam, against a REAL Postgres: migration 00599 (round trip, CHECKs), the
+// PRD #4850 M2 store seam, against a REAL Postgres: migration 00602 (round trip, CHECKs), the
 // digest-time preference write, the overflow counter bound to the row a message read, the counter
 // sweep gated on recovery, the seven-day Digest-only retention (claim time is the boundary), and
 // the digest's read queries. Skipped unless UZI_TEST_DATABASE_URL points at a throwaway Postgres

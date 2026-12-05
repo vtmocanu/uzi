@@ -44,7 +44,67 @@ func slackPrefsDigestFixture() *apitypes.SlackNotifyPrefsDTO {
 const slackClassLines = "Run finished (outcome): ping me\n" +
 	"Progress: card only\n" +
 	"Health: ping me\n" +
-	"Automation: off\n"
+	"Automation: off\n" +
+	"Run card details: hidden (compact card)\n"
+
+func TestSettingsSlackGetRunCardDetails(t *testing.T) {
+	for _, c := range []struct {
+		shown bool
+		want  string
+	}{{true, "Run card details: shown\n"}, {false, "Run card details: hidden (compact card)\n"}} {
+		p := slackPrefsFixture()
+		p.ShowRunDetails = c.shown
+		out, stderr, code := runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: p}), "settings", "slack", "get")
+		if code != 0 || stderr != "" || !strings.Contains(out, "Automation: off\n"+c.want+"Quiet hours: off\n") {
+			t.Errorf("shown=%v: exit %d stderr %q output %q", c.shown, code, stderr, out)
+		}
+		jout, _, code := runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: p}), "settings", "slack", "get", "--json")
+		if want := `"show_run_details": ` + map[bool]string{true: "true", false: "false"}[c.shown]; code != 0 || !strings.Contains(jout, want) {
+			t.Errorf("shown=%v: json lacks %s: %s", c.shown, want, jout)
+		}
+	}
+}
+
+func TestSettingsSlackSetShowRunDetails(t *testing.T) {
+	for _, c := range []struct{ args, body, line string }{
+		{"--show-run-details", `{"show_run_details":true}`, "Run card details: shown\n"},
+		{"--show-run-details=true", `{"show_run_details":true}`, "Run card details: shown\n"},
+		{"--show-run-details=false", `{"show_run_details":false}`, "Run card details: hidden (compact card)\n"},
+	} {
+		fc := &uzicli.FakeClient{}
+		out, stderr, code := runCLI(t, fakeEnv(fc), "settings", "slack", "set", c.args)
+		if code != 0 {
+			t.Fatalf("%s: exit %d: %s", c.args, code, stderr)
+		}
+		got, _ := json.Marshal(fc.LastSlackPrefsUpdate)
+		if string(got) != c.body || !strings.Contains(out, c.line) {
+			t.Errorf("%s: sent %s, output %q", c.args, got, out)
+		}
+	}
+	// Other flags leave it out of the body.
+	fc := &uzicli.FakeClient{}
+	if _, _, code := runCLI(t, fakeEnv(fc), "settings", "slack", "set", "--outcome", "ping"); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if got, _ := json.Marshal(fc.LastSlackPrefsUpdate); strings.Contains(string(got), "show_run_details") {
+		t.Errorf("unset flag sent: %s", got)
+	}
+	// Nothing to set names the new flag.
+	_, stderr, code := runCLI(t, fakeEnv(&uzicli.FakeClient{}), "settings", "slack", "set")
+	if code != uzicli.ExitUsage || !strings.Contains(stderr, "--decisions-respect-quiet, --digest or --show-run-details") {
+		t.Errorf("exit %d stderr %q", code, stderr)
+	}
+}
+
+func TestSettingsGetSlackSummaryRunCardDetails(t *testing.T) {
+	p := slackPrefsFixture()
+	p.ShowRunDetails = true
+	out, _, code := runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: p, Effective: &apitypes.EffectiveSettingsDTO{}}), "settings", "get")
+	want := "Slack pings: run finished ping · progress card only · health ping · automation off · run card details shown · daily digest off\n"
+	if code != 0 || !strings.HasSuffix(out, "\n"+want) {
+		t.Fatalf("exit %d: summary lacks %q: %s", code, want, out)
+	}
+}
 
 func TestSettingsSlackGetText(t *testing.T) {
 	fc := &uzicli.FakeClient{SlackPrefs: slackPrefsFixture()}
@@ -424,7 +484,7 @@ func TestSettingsSlackSetDigestErrorMessages(t *testing.T) {
 		t.Errorf("help lacks --digest or the automation choices: exit %d: %s", code, out)
 	}
 	_, stderr, _ := runCLI(t, fakeEnv(&uzicli.FakeClient{}), "settings", "slack", "set")
-	if !strings.Contains(stderr, "--decisions-respect-quiet or --digest") {
+	if !strings.Contains(stderr, "--decisions-respect-quiet, --digest or --show-run-details") {
 		t.Errorf("nothing-to-set message must list --digest: %q", stderr)
 	}
 }
@@ -620,7 +680,7 @@ func TestSettingsGetSlackSummaryLine(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
 	// With quiet hours and the digest both off, the zone is left out: it reads nothing.
-	want := "Slack pings: run finished ping · progress card only · health ping · automation off · daily digest off\n"
+	want := "Slack pings: run finished ping · progress card only · health ping · automation off · run card details hidden (compact card) · daily digest off\n"
 	if !strings.HasSuffix(out, "\n"+want) || strings.Contains(out, "time zone") {
 		t.Fatalf("settings get lacks the Slack summary as its last line: %s", out)
 	}
@@ -630,7 +690,7 @@ func TestSettingsGetSlackSummaryLine(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
-	want = "Slack pings: run finished ping · progress card only · health ping · automation off · quiet hours 22:00–08:00 · daily digest off · time zone Europe/Bucharest\n"
+	want = "Slack pings: run finished ping · progress card only · health ping · automation off · quiet hours 22:00–08:00 · run card details hidden (compact card) · daily digest off · time zone Europe/Bucharest\n"
 	if !strings.HasSuffix(out, "\n"+want) {
 		t.Fatalf("settings get lacks the quiet hours in the Slack summary: %s", out)
 	}
@@ -642,7 +702,7 @@ func TestSettingsGetSlackSummaryLine(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
-	want = "Slack pings: run finished ping · progress card only · health ping · automation off · daily digest 08:30 · time zone Europe/Bucharest\n"
+	want = "Slack pings: run finished ping · progress card only · health ping · automation off · run card details hidden (compact card) · daily digest 08:30 · time zone Europe/Bucharest\n"
 	if !strings.HasSuffix(out, "\n"+want) {
 		t.Fatalf("settings get lacks the digest time and zone in the Slack summary: %s", out)
 	}
@@ -650,12 +710,12 @@ func TestSettingsGetSlackSummaryLine(t *testing.T) {
 	// quiet window plus its zone when it is set.
 	fc = &uzicli.FakeClient{SlackPrefs: slackPrefsFixture(), SlackPrefsOmitDigest: true, Effective: &apitypes.EffectiveSettingsDTO{}}
 	out, _, code = runCLI(t, fakeEnv(fc), "settings", "get")
-	if code != 0 || !strings.HasSuffix(out, "\nSlack pings: run finished ping · progress card only · health ping · automation off\n") || strings.Contains(out, "digest") {
+	if code != 0 || !strings.HasSuffix(out, "\nSlack pings: run finished ping · progress card only · health ping · automation off · run card details hidden (compact card)\n") || strings.Contains(out, "digest") {
 		t.Fatalf("older server summary: exit %d: %s", code, out)
 	}
 	fc = &uzicli.FakeClient{SlackPrefs: slackPrefsQuietFixture(), SlackPrefsOmitDigest: true, Effective: &apitypes.EffectiveSettingsDTO{}}
 	out, _, code = runCLI(t, fakeEnv(fc), "settings", "get")
-	if code != 0 || !strings.HasSuffix(out, "automation off · quiet hours 22:00–08:00 · time zone Europe/Bucharest\n") || strings.Contains(out, "digest") {
+	if code != 0 || !strings.HasSuffix(out, "automation off · quiet hours 22:00–08:00 · run card details hidden (compact card) · time zone Europe/Bucharest\n") || strings.Contains(out, "digest") {
 		t.Fatalf("older server summary with quiet hours: exit %d: %s", code, out)
 	}
 	optIn := slackPrefsFixture()

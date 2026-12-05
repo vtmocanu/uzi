@@ -833,6 +833,7 @@ let slackPrefs: Omit<SlackNotifyPrefs, "tz" | "tz_source"> = {
   quiet_end: slackLinkedDemo ? "08:00" : "",
   decisions_respect_quiet: false,
   digest_at: null,
+  show_run_details: false,
 };
 const slackPrefsResponse = (): SlackNotifyPrefs => ({ ...slackPrefs, ...slackPrefsZone() });
 const slackPrefsAllowed: Record<"outcome" | "progress" | "health" | "automation", readonly string[]> = {
@@ -2327,7 +2328,7 @@ export const settingsApi = {
       }
       const isClass = Object.prototype.hasOwnProperty.call(slackPrefsAllowed, key);
       const wantsString = isClass || key === "quiet_start" || key === "quiet_end";
-      if (!wantsString && key !== "decisions_respect_quiet") throw new ApiError(400, "invalid request body");
+      if (!wantsString && key !== "decisions_respect_quiet" && key !== "show_run_details") throw new ApiError(400, "invalid request body");
       if (value === null || value === undefined) continue;
       if (wantsString ? typeof value !== "string" : typeof value !== "boolean") {
         throw new ApiError(400, "invalid request body");
@@ -2337,7 +2338,7 @@ export const settingsApi = {
     if (Object.keys(given).length === 0 && digestRaw === undefined) {
       throw new ApiError(
         400,
-        "at least one of outcome, progress, health, automation, quiet_start with quiet_end, decisions_respect_quiet, or digest_at is required",
+        "at least one of outcome, progress, health, automation, quiet_start with quiet_end, decisions_respect_quiet, digest_at, or show_run_details is required",
       );
     }
     const next = { ...slackPrefs };
@@ -2356,6 +2357,7 @@ export const settingsApi = {
       next.quiet_end = end ?? "";
     }
     if (typeof given.decisions_respect_quiet === "boolean") next.decisions_respect_quiet = given.decisions_respect_quiet;
+    if (typeof given.show_run_details === "boolean") next.show_run_details = given.show_run_details;
     if (digestRaw !== undefined) {
       if (digestRaw === null || digestRaw === "") next.digest_at = null;
       else if (typeof digestRaw === "string" && isQuietClock(digestRaw)) next.digest_at = digestRaw;

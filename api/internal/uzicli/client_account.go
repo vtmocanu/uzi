@@ -295,6 +295,7 @@ type SlackPrefsUpdate struct {
 	QuietEnd              *string `json:"quiet_end,omitempty"`
 	DecisionsRespectQuiet *bool   `json:"decisions_respect_quiet,omitempty"`
 	DigestAt              *string `json:"digest_at,omitempty"`
+	ShowRunDetails        *bool   `json:"show_run_details,omitempty"`
 }
 
 // SlackPrefsReply is the GET and PUT /api/me/slack/prefs answer: the DTO plus whether the server

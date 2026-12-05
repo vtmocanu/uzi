@@ -45,7 +45,7 @@ func (y *youTrack) fetchAccount(ctx context.Context) (Account, error) {
 	if err != nil {
 		return Account{}, err
 	}
-	return Account(u), nil
+	return Account{ID: u.ID, Login: u.Login}, nil
 }
 
 // MapsAuthor reports whether an issue tracker driver can say that an author

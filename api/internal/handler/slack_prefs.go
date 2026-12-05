@@ -87,6 +87,7 @@ func slackPrefsDTO(row store.SlackNotifyPref) apitypes.SlackNotifyPrefsDTO {
 	dto.QuietEnd = slackQuietClock(row.QuietEnd)
 	dto.DecisionsRespectQuiet = row.DecisionsRespectQuiet
 	dto.DigestAt = slackDigestClock(row.DigestAt)
+	dto.ShowRunDetails = row.ShowRunDetails
 	return dto
 }
 
@@ -105,6 +106,7 @@ func slackPrefsFromContext(row store.GetSlackNotifyContextRow) apitypes.SlackNot
 		QuietEnd:              slackQuietClock(row.QuietEnd),
 		DecisionsRespectQuiet: row.DecisionsRespectQuiet,
 		DigestAt:              slackDigestClock(row.DigestAt),
+		ShowRunDetails:        row.ShowRunDetails,
 		TZ:                    name,
 		TZSource:              source,
 	}
@@ -266,16 +268,18 @@ func (h *Handler) PutMySlackPrefs(w http.ResponseWriter, r *http.Request) {
 		DecisionsRespectQuiet *bool   `json:"decisions_respect_quiet"`
 		// DigestAt keeps presence: a plain *string cannot tell an absent key (keep) from a null
 		// (turn the digest off).
-		DigestAt json.RawMessage `json:"digest_at"`
+		DigestAt       json.RawMessage `json:"digest_at"`
+		ShowRunDetails *bool           `json:"show_run_details"`
 	}
 	if err := httpx.DecodeJSONStrict(r, &req); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	if req.Outcome == nil && req.Progress == nil && req.Health == nil && req.Automation == nil &&
-		req.QuietStart == nil && req.QuietEnd == nil && req.DecisionsRespectQuiet == nil && len(req.DigestAt) == 0 {
+		req.QuietStart == nil && req.QuietEnd == nil && req.DecisionsRespectQuiet == nil && len(req.DigestAt) == 0 &&
+		req.ShowRunDetails == nil {
 		httpx.Error(w, http.StatusBadRequest,
-			"at least one of outcome, progress, health, automation, quiet_start with quiet_end, decisions_respect_quiet, or digest_at is required")
+			"at least one of outcome, progress, health, automation, quiet_start with quiet_end, decisions_respect_quiet, digest_at, or show_run_details is required")
 		return
 	}
 	var arg store.UpsertSlackNotifyPrefsParams
@@ -312,6 +316,9 @@ func (h *Handler) PutMySlackPrefs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	arg.SetDigest, arg.DigestAt = setDigest, digestAt
+	if req.ShowRunDetails != nil {
+		arg.ShowRunDetails = pgtype.Bool{Bool: *req.ShowRunDetails, Valid: true}
+	}
 	row, err := h.q.UpsertSlackNotifyPrefs(r.Context(), arg)
 	if err != nil {
 		var pgErr *pgconn.PgError

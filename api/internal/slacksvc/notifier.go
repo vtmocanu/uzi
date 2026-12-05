@@ -223,6 +223,9 @@ type Notifier struct {
 	// When it is also a QuietStore it carries the quiet window and the deferral writes (PRD #4850).
 	// nil until wired via WithNotifyPrefs; unwired, every owner is on the defaults.
 	prefs NotifyPrefsStore
+	// cardDetails reads the owner's show_run_details preference (issue #4952). nil until wired via
+	// WithCardDetails; unwired, every active card renders compact.
+	cardDetails CardDetailsStore
 	// anchorMoved are the OnAnchorMoved listeners, called from the writer or drain goroutine after a swap.
 	anchorMoved []func(runID uuid.UUID, old, replacement store.SlackRunMessage)
 	// homeMarker is the App Home change signal (SetHomeMarker); nil = off. Read by every goroutine

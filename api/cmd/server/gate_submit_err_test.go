@@ -30,6 +30,7 @@ func TestTranslateGateSubmitErr(t *testing.T) {
 		{"approval milestones moved", workersvc.ErrApprovalMilestonesMoved, slacksvc.ErrGateRevisionMismatch},
 		{"invalid selection", workersvc.ErrInvalidSelection, slacksvc.ErrSelectionRejected},
 		{"follow-up finalizing", workersvc.ErrFollowUpFinalizing, slacksvc.ErrFollowUpFinalizing},
+		{"eval-controlled run", fmt.Errorf("submit: %w", workersvc.ErrEvalInputNotAllowed), slacksvc.ErrEvalInputNotAllowed},
 		{"other passes through", other, other},
 	}
 	for _, tc := range cases {
@@ -60,6 +61,15 @@ func TestTranslateConfirmProposalErr(t *testing.T) {
 				t.Fatalf("translateConfirmProposalErr(%v) = %v, want %v", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+// Issue #4953: a steer card on an eval-controlled run points the user to the eval, which owns
+// the run's lifecycle, instead of the generic "try again" copy.
+func TestSteerRunCardMessageEvalControlledRun(t *testing.T) {
+	got := steerRunCardMessage(fmt.Errorf("submit: %w", workersvc.ErrEvalInputNotAllowed))
+	if got != "This run is controlled by its eval. To stop it, cancel the eval in uzi." {
+		t.Fatalf("steer card copy = %q", got)
 	}
 }
 

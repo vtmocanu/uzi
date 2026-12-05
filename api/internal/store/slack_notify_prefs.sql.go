@@ -13,7 +13,7 @@ import (
 )
 
 const getSlackNotifyPrefs = `-- name: GetSlackNotifyPrefs :one
-SELECT user_id, outcome, progress, health, automation, updated_at, quiet_start, quiet_end, decisions_respect_quiet, digest_at, digest_set_at FROM slack_notify_prefs WHERE user_id = $1
+SELECT user_id, outcome, progress, health, automation, updated_at, quiet_start, quiet_end, decisions_respect_quiet, show_run_details, digest_at, digest_set_at FROM slack_notify_prefs WHERE user_id = $1
 `
 
 // The owner's saved Slack notification preferences (PRD #4849). No row (pgx.ErrNoRows) means the
@@ -31,15 +31,30 @@ func (q *Queries) GetSlackNotifyPrefs(ctx context.Context, userID uuid.UUID) (Sl
 		&i.QuietStart,
 		&i.QuietEnd,
 		&i.DecisionsRespectQuiet,
+		&i.ShowRunDetails,
 		&i.DigestAt,
 		&i.DigestSetAt,
 	)
 	return i, err
 }
 
+const getSlackShowRunDetails = `-- name: GetSlackShowRunDetails :one
+SELECT show_run_details FROM slack_notify_prefs WHERE user_id = $1
+`
+
+// The live card writer's own read of the owner's Show run details preference (issue #4952). No row
+// (pgx.ErrNoRows) means the default: compact.
+func (q *Queries) GetSlackShowRunDetails(ctx context.Context, userID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, getSlackShowRunDetails, userID)
+	var show_run_details bool
+	err := row.Scan(&show_run_details)
+	return show_run_details, err
+}
+
 const upsertSlackNotifyPrefs = `-- name: UpsertSlackNotifyPrefs :one
 INSERT INTO slack_notify_prefs (user_id, outcome, progress, health, automation,
-                                quiet_start, quiet_end, decisions_respect_quiet, digest_at, digest_set_at)
+                                quiet_start, quiet_end, decisions_respect_quiet, digest_at, digest_set_at,
+                                show_run_details)
 SELECT $1::uuid,
        COALESCE($2::text, p.outcome, 'ping'),
        COALESCE($3::text, p.progress, 'ping'),
@@ -52,7 +67,8 @@ SELECT $1::uuid,
        CASE WHEN NOT $10::boolean THEN p.digest_set_at
             WHEN $11::time IS NULL THEN NULL
             WHEN $11::time IS DISTINCT FROM p.digest_at THEN now()
-            ELSE p.digest_set_at END
+            ELSE p.digest_set_at END,
+       COALESCE($12::boolean, p.show_run_details, false)
 FROM (SELECT 1) one
 LEFT JOIN slack_notify_prefs p ON p.user_id = $1::uuid
 ON CONFLICT (user_id) DO UPDATE SET
@@ -68,8 +84,9 @@ ON CONFLICT (user_id) DO UPDATE SET
                          WHEN $11::time IS NULL THEN NULL
                          WHEN $11::time IS DISTINCT FROM slack_notify_prefs.digest_at THEN now()
                          ELSE slack_notify_prefs.digest_set_at END,
+    show_run_details = COALESCE($12::boolean, slack_notify_prefs.show_run_details),
     updated_at = now()
-RETURNING user_id, outcome, progress, health, automation, updated_at, quiet_start, quiet_end, decisions_respect_quiet, digest_at, digest_set_at
+RETURNING user_id, outcome, progress, health, automation, updated_at, quiet_start, quiet_end, decisions_respect_quiet, show_run_details, digest_at, digest_set_at
 `
 
 type UpsertSlackNotifyPrefsParams struct {
@@ -84,6 +101,7 @@ type UpsertSlackNotifyPrefsParams struct {
 	DecisionsRespectQuiet pgtype.Bool `json:"decisions_respect_quiet"`
 	SetDigest             bool        `json:"set_digest"`
 	DigestAt              pgtype.Time `json:"digest_at"`
+	ShowRunDetails        pgtype.Bool `json:"show_run_details"`
 }
 
 // Create or partially update the owner's preferences (PRD #4849, #4850). A NULL class argument
@@ -94,7 +112,7 @@ type UpsertSlackNotifyPrefsParams struct {
 // digest_set_at records when the digest time last CHANGED: it is set to now() when a non-NULL
 // @digest_at is written over a DIFFERENT stored value (or none), cleared when the digest is turned
 // off, and left alone when the same value is written again or @set_digest is false. A NULL
-// @decisions_respect_quiet keeps it.
+// @decisions_respect_quiet keeps it, and so does a NULL @show_run_details (issue #4952).
 //
 // The proposed INSERT row is MERGED from a snapshot of the stored row (the LEFT JOIN), not built
 // from the arguments alone. Postgres validates CHECK constraints on the proposed row before it
@@ -120,6 +138,7 @@ func (q *Queries) UpsertSlackNotifyPrefs(ctx context.Context, arg UpsertSlackNot
 		arg.DecisionsRespectQuiet,
 		arg.SetDigest,
 		arg.DigestAt,
+		arg.ShowRunDetails,
 	)
 	var i SlackNotifyPref
 	err := row.Scan(
@@ -132,6 +151,7 @@ func (q *Queries) UpsertSlackNotifyPrefs(ctx context.Context, arg UpsertSlackNot
 		&i.QuietStart,
 		&i.QuietEnd,
 		&i.DecisionsRespectQuiet,
+		&i.ShowRunDetails,
 		&i.DigestAt,
 		&i.DigestSetAt,
 	)
