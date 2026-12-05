@@ -123,6 +123,12 @@ var ErrGateRevisionMismatch = errors.New("slack: plan gate revision changed")
 // translates it, keeping slacksvc free of a workersvc import.
 var ErrFollowUpFinalizing = errors.New("slack: run is finishing; follow-up not delivered")
 
+// ErrEvalInputNotAllowed translates the refusal to control a run owned by an eval.
+var ErrEvalInputNotAllowed = errors.New("slack: run is controlled by its eval")
+
+// EvalInputNotAllowedText directs users to the eval that owns the run.
+const EvalInputNotAllowedText = "This run is controlled by its eval. To stop it, cancel the eval in uzi."
+
 // followUpFinalizingText answers a threaded reply the finalizing run refused.
 const followUpFinalizingText = "That run is finishing; your follow-up was not delivered."
 

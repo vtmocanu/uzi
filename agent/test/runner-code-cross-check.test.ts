@@ -244,6 +244,50 @@ for (const interlocked of [false, true]) {
   }
 }
 
+function codeFeedTexts(runId: string): string[] {
+  return api.messages(runId)
+    .filter((m) => m.kind === "status" && m.agent === "worker")
+    .map((m) => (m.payload as { text?: unknown }).text)
+    .filter((x): x is string => typeof x === "string" && x.startsWith("Code cross-check"));
+}
+
+async function runCodeFeedCase(t: import("node:test").TestContext, id: number, status: () => Promise<unknown>, submit: () => Promise<unknown>): Promise<string> {
+  t.mock.method(client, "codeCrossCheckStatus", status as never);
+  t.mock.method(client, "submitCodeCrossCheck", submit as never);
+  const exec: Executor = { run: async (ctx) => { commit(ctx); await ctx.codeCrossCheckGate!({ interlocked: false }); return { branch: ctx.branch }; } };
+  const claim = gitlabClaim(id, { code_cross_check_required: true, claim_generation: 1 });
+  await runner(exec, fakeGitlab().gitlab, undefined, { checkpointIntervalMs: 0 }).execute(claim);
+  const texts = codeFeedTexts(claim.run_id);
+  assert.equal(texts.length, 1, JSON.stringify(texts));
+  return texts[0]!;
+}
+
+const failedRow = (reason: string) => ({ ...record(), outcome: "failed" as const, reason_class: reason });
+
+it("run feed names the reason for a failed code cross-check instead of advisory result", async (t) => {
+  const text = await runCodeFeedCase(t, 2801,
+    async () => ({ stage: "code", result: "no_row", repo_instructions_enabled: false }),
+    async () => failedRow("model_timeout"));
+  assert.equal(text, "Code cross-check incomplete: checker model timed out");
+});
+
+it("run feed reads status unavailable when the code cross-check status read rejects", async (t) => {
+  const text = await runCodeFeedCase(t, 2802,
+    async () => { throw new Error("status endpoint down"); },
+    async () => { throw new Error("unexpected submit"); });
+  assert.equal(text, "Code cross-check incomplete: status unavailable");
+});
+
+it("run feed never echoes an unknown server reason_class", async (t) => {
+  const marker = "MARK" + "ER-" + "4242";
+  const claimId = 2803;
+  const text = await runCodeFeedCase(t, claimId,
+    async () => ({ stage: "code", result: "no_row", repo_instructions_enabled: false }),
+    async () => failedRow(`${marker}\u001b[31m \u0007 **bold** <b>x</b> [l](http://x)`));
+  assert.equal(text, "Code cross-check incomplete: unrecognized reason");
+  assert.ok(!JSON.stringify(api.messages(gitlabClaim(claimId).run_id)).includes(marker));
+});
+
 function codeSafety() {
   const registry = new ExecutionRegistry(newLocalExecutionEpoch(1));
   let reaps = 0;

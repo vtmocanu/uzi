@@ -81,6 +81,9 @@ func (s *Service) admitApproval(ctx context.Context, owner, runID uuid.UUID, bod
 	if claimed && run.Kind == runkind.CrossCheck {
 		return SubmitInputResult{}, ErrRunNotFound
 	}
+	if EvalControlsRun(run.Kind) {
+		return SubmitInputResult{}, ErrEvalInputNotAllowed
+	}
 	// Preserve expected-revision and terminal refusal precedence.
 	if opts.ExpectedGateRevision != nil {
 		if err := checkExpectedGateRevision(run, *opts.ExpectedGateRevision); err != nil {

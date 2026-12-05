@@ -1103,6 +1103,32 @@ func TestReplierFollowUpFinalizingRefusalIsEphemeral(t *testing.T) {
 	}
 }
 
+func TestReplierFollowUpEvalRefusalIsEphemeral(t *testing.T) {
+	for _, status := range []string{"awaiting_followup", "running"} {
+		t.Run(status, func(t *testing.T) {
+			runID, user := uuid.New(), store.User{ID: uuid.New()}
+			fs := &fakeReplierStore{user: user, anchor: anchorRow(runID, "")}
+			run := liveRun(runID, user.ID, status)
+			run.Kind = runkind.EvalHoldout
+			sub := &fakeSubmitter{run: run, submitErr: errors.Join(errors.New("submit"), ErrEvalInputNotAllowed)}
+			fp := &fakePoster{}
+			r := NewReplier(fs, sub, fp, nil)
+
+			r.HandleMessage(context.Background(), reply("one more thing"))
+
+			if len(sub.submitted) != 1 || sub.submitted[0].kind != "follow_up" {
+				t.Fatalf("expected one follow-up submission, got %+v", sub.submitted)
+			}
+			if len(fp.ephemerals) != 1 || fp.ephemerals[0].text != EvalInputNotAllowedText {
+				t.Fatalf("a refused follow-up must be answered with the eval-directed ephemeral: %+v", fp.ephemerals)
+			}
+			if len(fp.reactions) != 0 {
+				t.Fatalf("a refused follow-up must not be acked: %+v", fp.reactions)
+			}
+		})
+	}
+}
+
 // The answer goes through SubmitAnswers as a one-element slice in RecordOnly mode with the
 // anchor's own coordinates, and an accepted answer tells the card publisher.
 type fakeCardPublisher struct {
