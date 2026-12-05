@@ -505,17 +505,19 @@ Code checks and the Claude policy below are unchanged. See
 [ADR-2149's #4103 amendment](../adr/2149-cross-check.md#amendment-2026-11-09--4103-codex-plan-output-schema)
 for the evidence and pending hosted owner acceptance.
 
-**Tool budget.** The Codex Plan checker may make 200 Read and Search calls,
-and its instructions say so. The result of the call that leaves 20 calls
-tells it to stop exploring and give its verdict. Its first request past the
+**Tool budget.** The Codex Plan and Code checkers may each make 200 Read and
+Search calls, and their instructions say so. The result of the call that leaves 20 calls
+tells the checker to stop exploring and give its verdict. Its first request past the
 200th is refused without running, and the checker then has up to five
 minutes to return its verdict from what it has already read; that verdict
 goes through the same validation as any other, so an incomplete one still
 fails as `no_complete_verdict`. Another valid tool request after the
 refusal, the connection closing before a verdict, or the end of those five
 minutes fails the check as `tool_budget_exceeded`; a malformed or foreign
-tool request and a protocol error keep their own failures. Codex Code checks
-and eval grading keep the plain cap: their 201st call fails at once.
+tool request and a protocol error keep their own failures, so a foreign tool
+request arriving as the 201st call fails as that error, not as
+`tool_budget_exceeded`. Eval grading keeps the plain cap: its 201st call fails
+at once.
 
 ## Claude checker isolation
 
