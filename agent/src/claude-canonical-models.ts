@@ -1,6 +1,6 @@
 // PRD #3252 D8 (m4): the bundled Claude CLI reports these values as `applied.model` and
 // `applied.effort` from `getSettings` for a requested alias. The offline phase-switch test
-// confirmed the same ids and omitted-effort defaults on SDK 0.3.330 / CLI 2.1.330.
+// confirmed the same ids and omitted-effort defaults on SDK 0.3.332 / CLI 2.1.332.
 // Fable moved from claude-fable-5-1/high at 0.3.319 to claude-fable-5-2/medium at 0.3.325.
 // CI checks these tables against CLAUDE_PHASE_SDK and CLAUDE_PHASE_CLI on each bump.
 // For an alias absent from the table, the settings barrier holds.
