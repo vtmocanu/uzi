@@ -1639,6 +1639,8 @@ func TestHomeLiveGlyphIsTheCards(t *testing.T) {
 		dto  func(*apitypes.RunDTO)
 		pp   *publicationPark
 		want string
+		// deadline is the near-timeout flag both paths must set: true only near the timeout (#4930).
+		deadline bool
 	}
 	prog := func(state string) func(*apitypes.RunDTO) {
 		return func(d *apitypes.RunDTO) {
@@ -1646,21 +1648,21 @@ func TestHomeLiveGlyphIsTheCards(t *testing.T) {
 		}
 	}
 	cases := []c{
-		{"percent", nil, prog("percent"), nil, "▶️ Running"},
-		{"planning", nil, prog("planning"), nil, "🧭 Planning"},
-		{"stalled", nil, prog("stalled"), nil, "💤 Running · stalled"},
-		{"near timeout", func(rc *store.GetSlackRunContextRow) { rc.Health = healthSlow }, func(d *apitypes.RunDTO) { d.Health = healthSlow; prog("percent")(d) }, nil, "⏰ Running"},
-		{"owner pause", func(rc *store.GetSlackRunContextRow) { rc.Status = "paused" }, func(d *apitypes.RunDTO) { d.Status = "paused" }, nil, "⏸️ Paused"},
+		{"percent", nil, prog("percent"), nil, "▶️ Running", false},
+		{"planning", nil, prog("planning"), nil, "🧭 Planning", false},
+		{"stalled", nil, prog("stalled"), nil, "💤 Running · stalled", false},
+		{"near timeout", func(rc *store.GetSlackRunContextRow) { rc.Health = healthSlow }, func(d *apitypes.RunDTO) { d.Health = healthSlow; prog("percent")(d) }, nil, "⏰ Running", true},
+		{"owner pause", func(rc *store.GetSlackRunContextRow) { rc.Status = "paused" }, func(d *apitypes.RunDTO) { d.Status = "paused" }, nil, "⏸️ Paused", false},
 		{"revising", func(rc *store.GetSlackRunContextRow) { rc.Status = "awaiting_approval" },
-			func(d *apitypes.RunDTO) { d.Status, d.IsRevising = "awaiting_approval", true; prog("planning")(d) }, nil, "🧭 Revising the plan"},
+			func(d *apitypes.RunDTO) { d.Status, d.IsRevising = "awaiting_approval", true; prog("planning")(d) }, nil, "🧭 Revising the plan", false},
 		{"publication hold", func(rc *store.GetSlackRunContextRow) {
 			rc.Status, rc.RecoveryWaitCause = "recovery_wait", pgtype.Text{String: "forge_unreachable", Valid: true}
 		}, func(d *apitypes.RunDTO) {
 			d.Status, d.RecoveryWaitCause, d.RecoveryWaitPhase = "recovery_wait", sp("forge_unreachable"), sp("publication")
 			d.PublicationHoldReason = sp("publication_source_unavailable")
-		}, &publicationPark{hold: true, reason: "publication_source_unavailable"}, "⚠️ Needs your attention · publishing held"},
+		}, &publicationPark{hold: true, reason: "publication_source_unavailable"}, "⚠️ Needs your attention · publishing held", false},
 		{"plain gate", func(rc *store.GetSlackRunContextRow) { rc.Status = "awaiting_approval" },
-			func(d *apitypes.RunDTO) { d.Status = "awaiting_approval"; prog("waiting")(d) }, nil, "⏸️ Needs your approval"},
+			func(d *apitypes.RunDTO) { d.Status = "awaiting_approval"; prog("waiting")(d) }, nil, "⏸️ Needs your approval", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1677,9 +1679,12 @@ func TestHomeLiveGlyphIsTheCards(t *testing.T) {
 			if got := strings.TrimSpace(v.Emoji + " " + v.Label); got != c.want {
 				t.Fatalf("card status line = %q, want %q", got, c.want)
 			}
+			if v.ShowDeadline != c.deadline {
+				t.Fatalf("card deadline flag = %v, want %v", v.ShowDeadline, c.deadline)
+			}
 			emoji, label, deadline := liveGlyphOf(liveFactsOfDTO(d))
-			if got := strings.TrimSpace(emoji + " " + label); got != c.want || deadline != v.ShowDeadline {
-				t.Fatalf("home status line = %q (deadline %v), want the card's %q (deadline %v)", got, deadline, c.want, v.ShowDeadline)
+			if got := strings.TrimSpace(emoji + " " + label); got != c.want || deadline != c.deadline {
+				t.Fatalf("home status line = %q (deadline %v), want %q (deadline %v)", got, deadline, c.want, c.deadline)
 			}
 		})
 	}
