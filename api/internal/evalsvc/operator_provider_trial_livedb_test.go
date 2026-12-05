@@ -209,7 +209,7 @@ func TestEvalOperatorProviderTrialLiveDB(t *testing.T) {
 		})
 	})
 
-	// The grant-aware read decides an explicit id before any lock, so a caller who is not granted never waits
+	// The grant-aware read decides an explicit id before the definition lock, so a caller who is not granted never waits
 	// behind an administrator's held definition, while a granted one does.
 	t.Run("pre-read never waits", func(t *testing.T) {
 		for _, where := range []string{"candidate", "lead reviewer"} {

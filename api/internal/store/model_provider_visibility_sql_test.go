@@ -220,7 +220,7 @@ var visibilityTable = map[string]visEntry{
 		grantAware: true, callers: []string{"handler/providers.go"}},
 	// evalsvc/credential.go (eval candidate freeze) reads a per-user-key or owned definition through this
 	// grant-aware read after LockModelProviderForShare, which admits no operator_key definition. For an explicit
-	// organization-funded id (freezeOperatorCandidate) it is the gate that runs BEFORE any lock: a caller who is not
+	// organization-funded id (freezeOperatorCandidate) it is the gate that runs BEFORE the definition lock: a caller who is not
 	// granted (or no longer) gets no row and is refused as an unknown definition without waiting behind an
 	// administrator's in-flight edit. The freeze takes nothing else from that row; every fact it keeps is read
 	// after the definition lock.
