@@ -14,8 +14,8 @@
 -- What it creates, all deterministic:
 --   * users evid-0001@e2e .. evid-0051@e2e (the harness takes them from the store seed; here they are
 --     inserted directly, ids are a name-based uuid, so owner ids and the identity order differ from a
---     harness run). The supplementary user evid-0060@e2e gets the lowest possible id (…0060), so its
---     identities sort first and are always among the 200 the statements keep;
+--     harness run). The supplementary users evid-0060@e2e and evid-0061@e2e get the lowest possible ids
+--     (...0060, ...0061), so their identities sort first and are always among the 200 the statements keep;
 --   * 200 fleet Claude and 200 Codex identities, four each for evid-0002 .. evid-0051, for round(90 * scale)
 --     days, and the P4 owner evid-0001 with 2 Claude + 2 Codex identities for round(365 * scale) days,
 --     samples time-major (ORDER BY bucket_start, user_id, identity), one day of grid points per
@@ -24,15 +24,27 @@
 --     codex_credential_state (linked) plus user_secrets codex_auth aliases, with the documented missing
 --     and disabled subsets (Claude n%10=9 deleted and n%10=5 disabled; Codex n%10=9 no account, n%13=4
 --     account without alias, n%10=5 disabled alias);
---   * a small SUPPLEMENTARY fixture on evid-0060@e2e (in all-users scope, in no owner case): one Codex
---     identity with 14 distinct window keys (15 in a window with an edge sample), nine of them with the
---     same sample total (rank ties) and more than the 8 the reader keeps, samples whose buckets are [], samples with null or missing
---     s1/s2, a non-string bucket id, one Codex identity that is all [] and one with only null windows,
---     one Claude identity, and samples exactly at every day-window `from` (UTC and Asia/Kolkata, 7d, 30d,
---     90d), exactly at the UTC Monday that window=all starts from, and exactly at `now` (the reader must
---     exclude the last). The supplementary rows are NOT part of the 5,394,240 per table; they are counted
---     separately and are about 0.01 percent of the full seed.
--- It truncates both sample tables first, so a second run replaces the first.
+--   * a SUPPLEMENTARY fixture on two users, evid-0060@e2e and evid-0061@e2e (in all-users scope AND in owner
+--     cases of compare.sql). The rows are NOT part of the 5,394,240 per table; their count is fixed, independent
+--     of the scale: 51 + 41 = 92 Claude and 64 + 81 = 145 Codex rows (asserted exactly below), under 0.003
+--     percent of the full seed. evid-0060: one Codex identity with 14 distinct window keys (16 in a window that
+--     holds the two kinds of edge sample), nine of which tie at one sample total at the pinned clock (one more
+--     than the 8 the reader keeps), samples whose
+--     buckets are [], samples with null or missing s1/s2, a non-string bucket id, one Codex identity that is all
+--     [] and one with only null windows, one Claude identity, and samples exactly at every day-window `from`
+--     (UTC, Asia/Kolkata and Asia/Kathmandu; 7d, 30d, 90d), exactly at the UTC Monday that window=all starts from,
+--     and exactly at `now` (the reader must exclude the last). evid-0061: (a) a Claude and a Codex pair with
+--     samples only before the day windows' `from` (not in a day window, still feeding history_start and the
+--     outside count); (b) a Claude and a Codex pair whose only sample is after every clock compare.sql uses
+--     (first_sample NULL); (c) one identity uuid shared with evid-0060, for both providers (the same uuid under
+--     two owners, with different samples, and no metadata row for evid-0061); (d) a Codex identity with
+--     fractional used percents (12.345, 99.999, two-decimal values); (e) mixed-case and punctuated window ids
+--     'Codex', 'codex', 'codex-a', 'codex_B' that tie on total, so ranking depends on COLLATE "C"; (f) two keys
+--     that differ only in the window length (NULL against 604800) at the same total, so ranking depends on
+--     w NULLS LAST (nine tied keys, one more than the 8 kept); (g) a Codex account with four aliases: one default,
+--     mixed-case labels, one disabled, one whose state is not linked.
+-- It truncates both sample tables first, so a second run replaces the first. now must be on the five-minute grid
+-- (checked below).
 \set ON_ERROR_STOP on
 \if :{?scale}
 \else
@@ -46,6 +58,16 @@ SELECT set_config('m0.scale', :'scale', false) AS _a, set_config('m0.now', :'now
 SET work_mem = '256MB';
 SET jit = off;
 SET statement_timeout = 0;
+SET TimeZone = 'UTC';
+
+-- The sample clock must be on the five-minute grid (every generated sample is a grid point minus whole grid steps).
+DO $grid$
+BEGIN
+    IF extract(epoch FROM current_setting('m0.now')::timestamptz) <> floor(extract(epoch FROM current_setting('m0.now')::timestamptz) / 300) * 300 THEN
+        RAISE EXCEPTION 'seed now % is not on the five-minute grid', current_setting('m0.now');
+    END IF;
+END
+$grid$;
 
 CREATE SCHEMA IF NOT EXISTS m0;
 
@@ -75,16 +97,24 @@ SELECT jsonb_build_object(
     'w', w, 'r', 1800000000 + k * 60 + j, 'rd', (k + j) % 3 = 0)
 $$;
 
+-- Supplementary window object with fractional used percents (every fifth 99.999, then 12.345, otherwise a two-decimal value).
+CREATE OR REPLACE FUNCTION m0.supf(k int, j int, w bigint) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
+SELECT jsonb_build_object(
+    'p', CASE WHEN k % 5 = 0 THEN 99.999 WHEN k % 5 = 1 THEN 12.345 ELSE ((k * 37 + j * 11) % 10000) / 100.0 END,
+    'w', w, 'r', 1800000000 + k * 60 + j, 'rd', (k + j) % 4 = 0)
+$$;
+
 -- ---- reset ---------------------------------------------------------------------------------------
 TRUNCATE anthropic_usage_samples, codex_usage_samples;
 DELETE FROM users WHERE email ~ '^evid-[0-9]{4}@e2e$';
 
 -- ---- users ---------------------------------------------------------------------------------------
 INSERT INTO users (id, email, password_hash)
-SELECT CASE WHEN e = 'evid-0060@e2e' THEN '00000000-0000-4000-8000-000000000060'::uuid
-            ELSE m0.uuid_v5('5b0c6a54-2d6e-4b1e-9a43-489400000002', e) END, e, 'x'
+SELECT CASE e WHEN 'evid-0060@e2e' THEN '00000000-0000-4000-8000-000000000060'::uuid
+              WHEN 'evid-0061@e2e' THEN '00000000-0000-4000-8000-000000000061'::uuid
+              ELSE m0.uuid_v5('5b0c6a54-2d6e-4b1e-9a43-489400000002', e) END, e, 'x'
 FROM (SELECT format('evid-%s@e2e', lpad(i::text, 4, '0')) AS e FROM generate_series(1, 51) i
-      UNION ALL SELECT 'evid-0060@e2e') s;
+      UNION ALL SELECT 'evid-0060@e2e' UNION ALL SELECT 'evid-0061@e2e') s;
 
 -- ---- identity plan (hevPlanIdents + hevMeta) ------------------------------------------------------
 DROP TABLE IF EXISTS m0.ident;
@@ -121,17 +151,29 @@ CROSS JOIN generate_series(0, 201) g(n)
 JOIN users u ON u.email = CASE WHEN g.n < 200 THEN format('evid-%s@e2e', lpad((2 + g.n / 4)::text, 4, '0'))
                                ELSE 'evid-0001@e2e' END;
 
--- Supplementary identities (user evid-0060@e2e), n >= 1000 so they never meet the harness's n: Claude 1000;
--- Codex 1000 many windows, 1001 all [], 1002 null windows.
+-- Supplementary identities, n >= 1000 so they never meet the harness's n. idn names the identity uuid
+-- ('sup-<provider>:<idn>'): evid-0061's n=1010 rows reuse idn 1000, the SAME identity uuid as evid-0060's n=1000, for
+-- both providers, and carry no metadata (label NULL, deleted), so the shared uuid has metadata under one owner only.
+--   evid-0060: Claude 1000; Codex 1000 many windows, 1001 all [], 1002 null windows.
+--   evid-0061: Claude 1010 (shared), 1100 (samples only before the day windows), 1101 (only sample after every clock);
+--              Codex 1010 (shared), 1100, 1101 likewise, 1102 (fractional percents, mixed-case window ids, four aliases).
 INSERT INTO m0.ident
-SELECT s.provider, s.n, m0.uuid_v5('5b0c6a54-2d6e-4b1e-9a43-489400000001', 'sup-' || s.provider || ':' || s.n),
+SELECT s.provider, s.n, m0.uuid_v5('5b0c6a54-2d6e-4b1e-9a43-489400000001', 'sup-' || s.provider || ':' || s.idn),
        u.id, u.email, 0, true, s.deleted, false, s.label,
        CASE WHEN s.alias THEN m0.uuid_v5('5b0c6a54-2d6e-4b1e-9a43-489400000001', 'sup-codex-secret:' || s.n) END
-FROM (VALUES ('claude', 1000, false, 'hevsup-claude-000', false),
-             ('codex', 1000, false, 'hevsup-codex-000', true),
-             ('codex', 1001, false, NULL, false),
-             ('codex', 1002, true, NULL, false)) s(provider, n, deleted, label, alias)
-JOIN users u ON u.email = 'evid-0060@e2e';
+FROM (VALUES ('claude', 1000, 1000, 'evid-0060@e2e', false, 'hevsup-claude-000', false),
+             ('codex', 1000, 1000, 'evid-0060@e2e', false, 'hevsup-codex-000', true),
+             ('codex', 1001, 1001, 'evid-0060@e2e', false, NULL, false),
+             ('codex', 1002, 1002, 'evid-0060@e2e', true, NULL, false),
+             ('claude', 1010, 1000, 'evid-0061@e2e', true, NULL, false),
+             ('codex', 1010, 1000, 'evid-0061@e2e', true, NULL, false),
+             ('claude', 1100, 1100, 'evid-0061@e2e', false, 'hevsup-claude-100', false),
+             ('claude', 1101, 1101, 'evid-0061@e2e', false, 'hevsup-claude-101', false),
+             ('codex', 1100, 1100, 'evid-0061@e2e', false, NULL, false),
+             ('codex', 1101, 1101, 'evid-0061@e2e', false, NULL, false),
+             ('codex', 1102, 1102, 'evid-0061@e2e', false, NULL, false))
+     s(provider, n, idn, email, deleted, label, alias)
+JOIN users u ON u.email = s.email;
 
 -- ---- harness metadata (hevEnsureMetadata) ---------------------------------------------------------
 INSERT INTO user_secrets (id, user_id, kind, label, is_default, ciphertext, sealed_with, disabled_at)
@@ -228,24 +270,27 @@ BEGIN
 END
 $seed$;
 
--- ---- supplementary fixture (evid-0060@e2e) ---------------------------------------------------------
--- Edge instants: every day-window `from` for UTC and Asia/Kolkata and 7d/30d/90d, and `now` itself.
+-- ---- supplementary fixture: evid-0060@e2e ----------------------------------------------------------
+-- Plain INSERTs, no ON CONFLICT: a primary-key collision between fixture rows is an error here, and the exact
+-- row counts are asserted after the last supplementary insert.
+-- Edge instants: every day-window `from` for UTC, Asia/Kolkata and Asia/Kathmandu and 7d/30d/90d, and `now` itself.
 CREATE TEMP TABLE supp_edge (kind text PRIMARY KEY, ts timestamptz NOT NULL);
 INSERT INTO supp_edge
 SELECT format('from-%s-%sd', z.tz, w.n),
        ((:'now'::timestamptz AT TIME ZONE z.tz)::date - (w.n - 1))::timestamp AT TIME ZONE z.tz
-FROM (VALUES ('UTC'), ('Asia/Kolkata')) z(tz) CROSS JOIN (VALUES (7), (30), (90)) w(n);
+FROM (VALUES ('UTC'), ('Asia/Kolkata'), ('Asia/Kathmandu')) z(tz) CROSS JOIN (VALUES (7), (30), (90)) w(n);
 INSERT INTO supp_edge VALUES ('now', :'now'::timestamptz);
 -- The UTC Monday that window=all starts from for the earliest sample overall (itself a sample). It is the
 -- earliest instant in the tables, so the all-users window=all `from` equals this sample's bucket_start in
--- UTC. (Asia/Kolkata cannot be satisfied at the same time: its Monday instant precedes this one.)
+-- UTC. (Asia/Kolkata and Asia/Kathmandu cannot be satisfied at the same time: their Monday instants precede it.)
 INSERT INTO supp_edge
 SELECT 'monday-utc',
        date_trunc('week', (least((SELECT min(bucket_start) FROM anthropic_usage_samples),
                                  (SELECT min(bucket_start) FROM codex_usage_samples),
                                  (SELECT min(ts) FROM supp_edge)) AT TIME ZONE 'UTC')) AT TIME ZONE 'UTC';
 
--- Claude: 40 dense grid points (five_hour_pct null on every sixth), plus one sample at every edge instant.
+-- Claude 1000: 40 dense grid points (five_hour_pct null on every sixth), plus one sample at every edge instant
+-- (40 + 11 = 51 rows).
 INSERT INTO anthropic_usage_samples (user_id, user_secret_id, observed_at, enablement_rev, source,
     five_hour_pct, five_hour_resets_at, seven_day_pct, seven_day_resets_at)
 SELECT i.user_id, i.id, d.ts, 1, 'usage_endpoint',
@@ -255,14 +300,14 @@ SELECT i.user_id, i.id, d.ts, 1, 'usage_endpoint',
 FROM m0.ident i
 CROSS JOIN (SELECT k, :'now'::timestamptz - k * interval '5 minutes' AS ts FROM generate_series(1, 40) k
             UNION ALL SELECT 50, ts FROM supp_edge) d
-WHERE i.provider = 'claude' AND i.supp
-ON CONFLICT DO NOTHING;
+WHERE i.provider = 'claude' AND i.supp AND i.n = 1000;
 
 -- Codex n=1000: 14 distinct window keys (sup-b1..sup-b7 with s1/s2, sup-b6 s2 also with a null length; the edge
--- samples add a sup-edge key to any window that contains one). Every
--- seventh grid point is []. The keys sup-b3, sup-b4, sup-b5 (both slots), sup-b2 primary and sup-b6 primary
--- all total 35 (a rank tie wider than the 8 kept); sup-b1 primary (s1 null on every fourth), sup-b2
--- secondary (JSON null on every fifth), sup-b6 secondary (null length on every fifth) and sup-b7 differ.
+-- samples add the keys sup-edge-from and sup-edge-monday to a window that contains one). Every
+-- seventh grid point is []. At the pinned clock nine keys total 35, a rank tie one wider than the 8 kept: sup-b1
+-- secondary, sup-b2 primary, sup-b3, sup-b4 and sup-b5 (both slots) and sup-b6 primary. The others differ:
+-- sup-b1 primary (s1 null on every fourth, 26), sup-b2 secondary (JSON null on every fifth, 28), sup-b6
+-- secondary (28 with a length, 7 with a null length) and sup-b7 (18). Other clocks give other totals.
 -- k=8 also carries a bucket whose id is a number (skipped by the reader). Edge samples carry one
 -- sup-edge bucket: a sample at `now` must never show up in any result.
 INSERT INTO codex_usage_samples (user_id, provider_account_id, observed_at, observed_generation,
@@ -295,8 +340,7 @@ CROSS JOIN (SELECT k, :'now'::timestamptz - k * interval '5 minutes' AS ts, NULL
 CROSS JOIN LATERAL (SELECT CASE WHEN d.kind = 'now' THEN 'sup-edge-now'
                                 WHEN d.kind = 'monday-utc' THEN 'sup-edge-monday'
                                 ELSE 'sup-edge-from' END AS edge_id) e
-WHERE i.provider = 'codex' AND i.supp AND i.n = 1000
-ON CONFLICT DO NOTHING;
+WHERE i.provider = 'codex' AND i.supp AND i.n = 1000;
 
 -- Codex n=1001: every sample is [] (an identity with no window at all).
 INSERT INTO codex_usage_samples (user_id, provider_account_id, observed_at, observed_generation,
@@ -312,12 +356,120 @@ SELECT i.user_id, i.id, :'now'::timestamptz - k * interval '5 minutes', 1, 1,
             ELSE jsonb_build_array(jsonb_build_object('id', 'sup-n', 'a', true, 'l', false)) END
 FROM m0.ident i CROSS JOIN generate_series(1, 8) k WHERE i.provider = 'codex' AND i.supp AND i.n = 1002;
 
--- The supplementary identities' metadata (Claude token, the 1000 account with an alias, the 1001 account
--- without one; 1002 has no account row, so it reads as deleted) came from the generic metadata inserts above,
--- because the supplementary identities are rows of m0.ident.
+-- ---- supplementary fixture: evid-0061@e2e ----------------------------------------------------------
+-- (c) Claude 1010 and Codex 1010 share the identity uuid of evid-0060's n=1000 pair (see m0.ident above) with
+-- different samples: 30 dense grid points each, five_hour_pct null on every seventh, different percents, and
+-- the same window ids as evid-0060's Codex 1000 so an identity-only key would merge the two owners.
+INSERT INTO anthropic_usage_samples (user_id, user_secret_id, observed_at, enablement_rev, source,
+    five_hour_pct, five_hour_resets_at, seven_day_pct, seven_day_resets_at)
+SELECT i.user_id, i.id, :'now'::timestamptz - k * interval '5 minutes' + interval '7 seconds', 1, 'header_probe',
+       CASE WHEN k % 7 = 0 THEN NULL ELSE ((k * 9 + 4) % 101)::smallint END, NULL, ((k * 5 + 1) % 101)::smallint, NULL
+FROM m0.ident i CROSS JOIN generate_series(1, 30) k
+WHERE i.provider = 'claude' AND i.supp AND i.n = 1010;
+
+INSERT INTO codex_usage_samples (user_id, provider_account_id, observed_at, observed_generation,
+    observed_credential_revision, buckets)
+SELECT i.user_id, i.id, :'now'::timestamptz - k * interval '5 minutes' + interval '11 seconds', 1, 1,
+       jsonb_build_array(
+           jsonb_build_object('id', 'sup-b1', 'a', true, 'l', false,
+                              's1', m0.supw(k + 100, 1, 18000), 's2', m0.supw(k + 100, 1, 604800)),
+           jsonb_build_object('id', 'sup-b3', 'a', true, 'l', false, 's1', m0.supw(k + 100, 3, 18000), 's2', NULL))
+FROM m0.ident i CROSS JOIN generate_series(1, 30) k
+WHERE i.provider = 'codex' AND i.supp AND i.n = 1010;
+
+-- (a) Claude 1100 and Codex 1100: ten samples 71 days before now (on the grid), earlier than the 30d `from` of
+-- every zone and later than the 90d one: not in a 7d or 30d window, in the 90d and all windows, and outside
+-- the calendar of a window=all whose history start is later.
+INSERT INTO anthropic_usage_samples (user_id, user_secret_id, observed_at, enablement_rev, source,
+    five_hour_pct, five_hour_resets_at, seven_day_pct, seven_day_resets_at)
+SELECT i.user_id, i.id, :'now'::timestamptz - interval '71 days' + g * interval '5 minutes', 1, 'usage_endpoint',
+       (g * 7 % 101)::smallint, NULL, (g * 3 % 101)::smallint, NULL
+FROM m0.ident i CROSS JOIN generate_series(0, 9) g
+WHERE i.provider = 'claude' AND i.supp AND i.n = 1100;
+
+INSERT INTO codex_usage_samples (user_id, provider_account_id, observed_at, observed_generation,
+    observed_credential_revision, buckets)
+SELECT i.user_id, i.id, :'now'::timestamptz - interval '71 days' + g * interval '5 minutes', 1, 1,
+       jsonb_build_array(jsonb_build_object('id', 'codex', 'a', true, 'l', false, 's1', m0.supw(g, 1, 18000), 's2', NULL))
+FROM m0.ident i CROSS JOIN generate_series(0, 9) g
+WHERE i.provider = 'codex' AND i.supp AND i.n = 1100;
+
+-- (b) Claude 1101 and Codex 1101: one sample at now + 6 h 35 min, after every clock compare.sql uses (the latest is
+-- now + 6 h 29 min 59 s), so at every clock the pair has no sample before now (first_sample NULL, not in any window).
+INSERT INTO anthropic_usage_samples (user_id, user_secret_id, observed_at, enablement_rev, source,
+    five_hour_pct, five_hour_resets_at, seven_day_pct, seven_day_resets_at)
+SELECT i.user_id, i.id, :'now'::timestamptz + interval '6 hours 35 minutes', 1, 'usage_endpoint', 11, NULL, 22, NULL
+FROM m0.ident i WHERE i.provider = 'claude' AND i.supp AND i.n = 1101;
+
+INSERT INTO codex_usage_samples (user_id, provider_account_id, observed_at, observed_generation,
+    observed_credential_revision, buckets)
+SELECT i.user_id, i.id, :'now'::timestamptz + interval '6 hours 35 minutes', 1, 1,
+       jsonb_build_array(jsonb_build_object('id', 'codex', 'a', true, 'l', false, 's1', m0.supw(3, 1, 18000), 's2', NULL))
+FROM m0.ident i WHERE i.provider = 'codex' AND i.supp AND i.n = 1101;
+
+-- (d, e, f) Codex 1102: 40 dense grid points, every ninth [] (all keys lose the same samples, so the totals still
+-- tie). Nine keys, each present in every non-[] sample, so all nine total the same:
+--   Codex primary + secondary, codex primary + secondary, codex-a primary + secondary,   (mixed case, punctuation)
+--   codex_B primary, codex_B secondary with w NULL, codex_B secondary with w 604800.     (w NULL against a number)
+-- Under COLLATE "C" and NULLS LAST the ninth and last is codex_B secondary NULL (dropped by the rnk <= 8 cap);
+-- window_total is 9. The percents are fractional (12.345, 99.999, two-decimal values). The second codex_B bucket
+-- has no s1 and the duplicate id is deliberate: two keys of one window id in one sample.
+INSERT INTO codex_usage_samples (user_id, provider_account_id, observed_at, observed_generation,
+    observed_credential_revision, buckets)
+SELECT i.user_id, i.id, :'now'::timestamptz - k * interval '5 minutes' + interval '13 seconds', 1, 1,
+       CASE WHEN k % 9 = 0 THEN '[]'::jsonb ELSE jsonb_build_array(
+           jsonb_build_object('id', 'Codex', 'a', true, 'l', false, 's1', m0.supf(k, 1, 18000), 's2', m0.supf(k, 2, 604800)),
+           jsonb_build_object('id', 'codex', 'a', true, 'l', false, 's1', m0.supf(k, 3, 18000), 's2', m0.supf(k, 4, 604800)),
+           jsonb_build_object('id', 'codex-a', 'a', true, 'l', false, 's1', m0.supf(k, 5, 18000), 's2', m0.supf(k, 6, 604800)),
+           jsonb_build_object('id', 'codex_B', 'a', true, 'l', false, 's1', m0.supf(k, 7, 18000), 's2', m0.supf(k, 8, NULL)),
+           jsonb_build_object('id', 'codex_B', 'a', true, 'l', false, 's2', m0.supf(k, 9, 604800))) END
+FROM m0.ident i CROSS JOIN generate_series(1, 40) k
+WHERE i.provider = 'codex' AND i.supp AND i.n = 1102;
+
+-- (g) the aliases of account 1102: Zeta (the default), alpha, Beta (disabled) linked, gamma in state 'failed' for the same
+-- account (so only its status keeps it out). The oracle lists the linked ones by is_default DESC, lower(label), id:
+-- {Zeta, alpha, Beta}. The user_secrets unique index is on lower(label), so the lower-cased labels differ.
+INSERT INTO user_secrets (id, user_id, kind, label, is_default, ciphertext, sealed_with, disabled_at)
+SELECT m0.uuid_v5('5b0c6a54-2d6e-4b1e-9a43-489400000001', 'sup-alias:' || a.label), i.user_id, 'codex_auth', a.label, a.dflt,
+       '\x01'::bytea, 'master', CASE WHEN a.dis THEN now() END
+FROM m0.ident i CROSS JOIN (VALUES ('Zeta', true, false), ('alpha', false, false), ('Beta', false, true), ('gamma', false, false)) a(label, dflt, dis)
+WHERE i.provider = 'codex' AND i.supp AND i.n = 1102;
+
+INSERT INTO codex_credential_state (user_secret_id, user_id, status, provider_account_id)
+SELECT m0.uuid_v5('5b0c6a54-2d6e-4b1e-9a43-489400000001', 'sup-alias:' || a.label), i.user_id, a.status, i.id
+FROM m0.ident i CROSS JOIN (VALUES ('Zeta', 'linked'), ('alpha', 'linked'), ('Beta', 'linked'), ('gamma', 'failed')) a(label, status)
+WHERE i.provider = 'codex' AND i.supp AND i.n = 1102;
+
+-- The supplementary identities' metadata (the Claude tokens, evid-0060's Codex 1000 account with an alias, the 1001
+-- account without one; 1002 has no account row, so it reads as deleted; the shared n=1010 pairs have none, so they
+-- read as deleted under evid-0061; 1102 has its account and the four aliases above) came from the generic metadata
+-- inserts, because the supplementary identities are rows of m0.ident.
+
+-- Exact fixture counts (the inserts above are plain INSERTs, nothing was skipped).
+DO $fix$
+DECLARE
+    u60 constant uuid := '00000000-0000-4000-8000-000000000060';
+    u61 constant uuid := '00000000-0000-4000-8000-000000000061';
+    v_a60 bigint; v_a61 bigint; v_x60 bigint; v_x61 bigint; v_shared int; v_al int;
+BEGIN
+    SELECT count(*) FILTER (WHERE user_id = u60), count(*) FILTER (WHERE user_id = u61) INTO v_a60, v_a61 FROM anthropic_usage_samples;
+    SELECT count(*) FILTER (WHERE user_id = u60), count(*) FILTER (WHERE user_id = u61) INTO v_x60, v_x61 FROM codex_usage_samples;
+    IF (v_a60, v_a61, v_x60, v_x61) IS DISTINCT FROM (51::bigint, 41::bigint, 64::bigint, 81::bigint) THEN
+        RAISE EXCEPTION 'supplementary row counts are claude % / %, codex % / % (want 51 / 41 and 64 / 81)', v_a60, v_a61, v_x60, v_x61;
+    END IF;
+    SELECT count(*) INTO v_shared FROM (
+        SELECT user_secret_id FROM anthropic_usage_samples WHERE user_id IN (u60, u61) GROUP BY user_secret_id HAVING count(DISTINCT user_id) = 2
+        UNION ALL
+        SELECT provider_account_id FROM codex_usage_samples WHERE user_id IN (u60, u61) GROUP BY provider_account_id HAVING count(DISTINCT user_id) = 2) q;
+    IF v_shared <> 2 THEN RAISE EXCEPTION 'want exactly 2 identity uuids shared by two owners (one per provider), got %', v_shared; END IF;
+    SELECT count(*) INTO v_al FROM codex_credential_state WHERE user_id = u61 AND status = 'linked';
+    IF v_al <> 3 THEN RAISE EXCEPTION 'want 3 linked aliases for evid-0061, got %', v_al; END IF;
+    RAISE NOTICE 'supplementary fixture: claude % + %, codex % + % rows; 2 shared identity uuids; 3 linked aliases', v_a60, v_a61, v_x60, v_x61;
+END
+$fix$;
 
 -- ---- verify and report -----------------------------------------------------------------------------
--- The harness rows (everything but the supplementary user) must equal the plan, and at scale 1 exactly
+-- The harness rows (everything but the supplementary users) must equal the plan, and at scale 1 exactly
 -- hevFullRowsPerProvider = 5,394,240 per table.
 DO $chk$
 DECLARE
@@ -325,12 +477,12 @@ DECLARE
     v_fd int := greatest(1, round(90 * v_scale)::int);
     v_td int := greatest(1, round(365 * v_scale)::int);
     v_want bigint := (200 * v_fd + 2 * v_td) * 288;
-    v_sup uuid := (SELECT id FROM users WHERE email = 'evid-0060@e2e');
+    v_sup uuid[] := ARRAY(SELECT id FROM users WHERE email IN ('evid-0060@e2e', 'evid-0061@e2e'));
     v_c bigint;
     v_x bigint;
 BEGIN
-    SELECT count(*) INTO v_c FROM anthropic_usage_samples WHERE user_id <> v_sup;
-    SELECT count(*) INTO v_x FROM codex_usage_samples WHERE user_id <> v_sup;
+    SELECT count(*) INTO v_c FROM anthropic_usage_samples WHERE user_id <> ALL (v_sup);
+    SELECT count(*) INTO v_x FROM codex_usage_samples WHERE user_id <> ALL (v_sup);
     RAISE NOTICE 'scale=% fleet_days=% top_days=% planned_rows_per_table=% claude_harness_rows=% codex_harness_rows=%',
         v_scale, v_fd, v_td, v_want, v_c, v_x;
     IF v_c <> v_want OR v_x <> v_want THEN
@@ -350,16 +502,16 @@ ANALYZE codex_provider_account;
 ANALYZE codex_credential_state;
 
 SELECT 'anthropic_usage_samples' AS tbl,
-       count(*) FILTER (WHERE user_id <> (SELECT id FROM users WHERE email = 'evid-0060@e2e')) AS harness_rows,
-       count(*) FILTER (WHERE user_id = (SELECT id FROM users WHERE email = 'evid-0060@e2e')) AS supplementary_rows,
+       count(*) FILTER (WHERE user_id <> ALL (SELECT id FROM users WHERE email IN ('evid-0060@e2e', 'evid-0061@e2e'))) AS harness_rows,
+       count(*) FILTER (WHERE user_id = ANY (SELECT id FROM users WHERE email IN ('evid-0060@e2e', 'evid-0061@e2e'))) AS supplementary_rows,
        count(*) AS total_rows,
        (SELECT count(*) FROM (SELECT DISTINCT user_id, user_secret_id FROM anthropic_usage_samples) d) AS identities,
        min(bucket_start) AS first_bucket, max(bucket_start) AS last_bucket
 FROM anthropic_usage_samples
 UNION ALL
 SELECT 'codex_usage_samples',
-       count(*) FILTER (WHERE user_id <> (SELECT id FROM users WHERE email = 'evid-0060@e2e')),
-       count(*) FILTER (WHERE user_id = (SELECT id FROM users WHERE email = 'evid-0060@e2e')),
+       count(*) FILTER (WHERE user_id <> ALL (SELECT id FROM users WHERE email IN ('evid-0060@e2e', 'evid-0061@e2e'))),
+       count(*) FILTER (WHERE user_id = ANY (SELECT id FROM users WHERE email IN ('evid-0060@e2e', 'evid-0061@e2e'))),
        count(*),
        (SELECT count(*) FROM (SELECT DISTINCT user_id, provider_account_id FROM codex_usage_samples) d),
        min(bucket_start), max(bucket_start)

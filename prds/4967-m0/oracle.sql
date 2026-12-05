@@ -5,7 +5,9 @@
 -- text of the constants analyticsOwnerAnthropicHeadroom, analyticsAllAnthropicHeadroom,
 -- analyticsOwnerCodexHeadroom and analyticsAllCodexHeadroom, copied VERBATIM (including the leading
 -- "-- name:" line and every comment). Only the PREPARE line and the trailing semicolon are added. The
--- statements are listed in the order of the file, not in route order.
+-- statements are listed here in this order: owner Claude, all-users Claude, owner Codex, all-users Codex. (The
+-- generated Go file lists the constants alphabetically: all Claude, all Codex, owner Claude, owner Codex; each
+-- statement here is copied from its own constant.)
 --
 -- Parameter order (see the generated *Params structs):
 --   owner: $1 user_id uuid, $2 now, $3 from, $4 outside_before, $5 bucket_starts[], $6 bucket_ends[]

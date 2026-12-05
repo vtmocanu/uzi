@@ -9,7 +9,7 @@
 --     weeks while span/(7*width)+1 exceeds maxBuckets (104), the last bucket ends at now; from is the
 --     history start; outside_before is `from` (hevOutsideBefore).
 --
--- LIMITATION: non-DST zones only. UTC and Asia/Kolkata are the only zones M1 uses; with a DST zone a local
+-- LIMITATION: non-DST zones only. UTC, Asia/Kolkata (+05:30) and Asia/Kathmandu (+05:45) are the only zones M1 uses; with a DST zone a local
 -- midnight can be skipped or repeated, which ComputeBounds handles (dayStart fallbacks) and this does not.
 --
 -- history_start for window=all: the prototype database has no runs, and the real route anchors the calendar on
