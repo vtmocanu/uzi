@@ -11,7 +11,7 @@ The isolated research lane is a worker namespace with no internet, plus
 content. It exists so an official-sources research run ([PRD
 #1906](../prds/done/1906-official-sources-web-research.md)) can read a vendor's
 documentation and datasheets from hosts on an admin-approved [site
-list](egress-profiles.md) and nowhere else, with every attempt the fetcher admits logged. The
+list](egress-profiles.md) and nowhere else, and gets content only from fetches in the source log. The
 design rationale is in [ADR-1906](../adr/1906-isolated-fetch-lane.md).
 
 **What uses the lane.** A run is placed in the lane only when it is bound to a
@@ -54,7 +54,7 @@ here.
   `workers.networkPolicy.extraEgress`.
 - **`uzi-fetcher`**, a Deployment in the release namespace that runs `/fetcher`
   from the api image (no new image). It checks each URL against the run's site
-  list, fetches it, and reports every attempt to the api, which logs it. It is a
+  list, fetches it, and reports every attempt it admits to the api, which logs it. It is a
   separate Deployment because it parses untrusted internet content and the api
   holds every secret.
 - **A per-run fetch credential** (prefix `uzf_`). The api mints it when a bound
@@ -327,12 +327,12 @@ A listed gateway is therefore an operator-trusted content channel: it holds the
 run's key and writes the model's responses. A gateway that itself searches or
 proxies the web can put content into a run that is not on the site list, which
 the fetcher and its source log never see. Agent-initiated URL retrieval is still
-only through the fetcher, and every such attempt the fetcher admits is still in
-the source log.
+only through the fetcher, which returns content only for a fetch that is in the
+source log.
 
 ### The fetch tool and the key
 
-A lane run on a provider screens its own fetch requests for the provider key.
+A provider-bound lane job screens its own fetch requests for the provider key.
 The fetch tool refuses, before opening any connection, a request whose URL or
 exact JSON request body contains a form of the key (the same raw, escaped and
 percent-encoded forms the job scrubber matches, see [Jobs on a model
@@ -379,7 +379,7 @@ only runs that have not been claimed yet.
 
 Official files often live on a different host than the main site (a CDN or a
 downloads host), so a list usually needs tuning. The source log shows every
-refusal.
+off-list refusal.
 
 ## What the fetcher guarantees
 

@@ -283,7 +283,7 @@ also advertises `claude_provider_isolated_v1`, which a lane worker advertises wi
 and `isolated_job_v1` (and never under the uid split). Upgrade the lane's worker image before or with the
 api: a lane worker without it never claims such a job, and once bound to one the sweeper fails it with
 the reason above. There is no migration and no new health text: while it waits, a provider site-list job's
-health reads the isolated-lane wait reason, like any site-list job. The api is a single replica with
+health reads an isolated-lane wait reason, like any site-list job. The api is a single replica with
 `strategy: Recreate`, so changing `providerHosts` restarts it, and claims after the restart use the new
 list; the lane's network policy converges on its own schedule (see [Rolling out and removing a
 host](./isolated-research-lane.md#rolling-out-and-removing-a-host)). An image-only rollback of the api to

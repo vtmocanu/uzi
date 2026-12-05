@@ -11,7 +11,7 @@
 A research run that must read **official sources only** runs in a third worker
 lane with no internet, and reads web content only through `uzi-fetcher`, a
 separate service that checks every URL against the run's admin-managed site list
-and logs every attempt.
+and logs every attempt it admits.
 
 - **A separate no-internet lane.** A third hosted-worker namespace
   (`workers.isolatedLane.namespace`, default `uzi-workers-isolated`) at Pod
@@ -37,7 +37,7 @@ and logs every attempt.
   claim. The fetcher forwards the credential, and the api takes the run from it,
   never from a run id the fetcher supplies. The api reserves bytes, a file slot
   and a concurrency slot atomically before each fetch and writes one
-  `run_fetches` row per attempt; the fetcher returns content only after the log
+  `run_fetches` row per admitted attempt; the fetcher returns content only after the log
   write is acknowledged.
 - **A fixed tool set.** A lane run gets `Read`, `Write`, `Edit`, `Grep`, `Glob`
   and one in-process fetch tool, and nothing else (no `Bash`, `WebFetch`,
