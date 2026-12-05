@@ -436,8 +436,12 @@ type FakeClient struct {
 	// what SetMySlackPrefs updates; unset, a get answers 404 like a server that predates the route,
 	// and a set starts from the defaults. SlackPrefsErr fails both calls (it wins over the blanket
 	// Err). SlackPrefsGets and SlackPrefsSets count calls (zero proves a refusal before any request)
-	// and LastSlackPrefsUpdate is a copy of the last update sent.
+	// and LastSlackPrefsUpdate is a copy of the last update sent. SlackPrefsOmitDigest models a
+	// server that predates the daily digest: replies leave digest_at out (DigestReported false), an
+	// update carrying digest_at fails with the 400 "invalid request body" the strict decode gives,
+	// and one setting automation digest_only fails with "automation must be one of: ping, off".
 	SlackPrefs           *apitypes.SlackNotifyPrefsDTO
+	SlackPrefsOmitDigest bool
 	SlackPrefsErr        error
 	SlackPrefsGets       int
 	SlackPrefsSets       int

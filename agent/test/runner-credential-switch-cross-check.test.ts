@@ -1654,7 +1654,7 @@ describe("issue #3953 m3: the invariant guards (hold bypassed, reservation insta
       });
       // Bypass the hold: the switch trips into the installed reservation.
       const hold = SteeringChannel.prototype.holdCredentialSwitch;
-      SteeringChannel.prototype.holdCredentialSwitch = () => ({ latched: () => false, close: () => {} });
+      SteeringChannel.prototype.holdCredentialSwitch = () => ({ latched: () => false, whenLatched: () => new Promise<void>(() => {}), close: () => {} });
       let captured: unknown;
       const runnerProto = RunRunner.prototype as unknown as { reportGenericFailure: (...args: unknown[]) => Promise<unknown> };
       const generic = runnerProto.reportGenericFailure;

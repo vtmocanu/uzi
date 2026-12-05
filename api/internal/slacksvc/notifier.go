@@ -259,8 +259,14 @@ type Notifier struct {
 	bootID uuid.UUID
 	// sched is the scheduler Run builds when it is on; the drain reads it for scheduled events.
 	sched *scheduler
+	// schedProgress counts what the scheduler and its drain have done (ScheduledQuiesced). It lives on
+	// the notifier, not the scheduler, because Run assigns sched on its own goroutine.
+	schedProgress schedProgress
 	// lazyTZ holds the owners with a background zone fetch running (lazyTZRefresh).
 	lazyTZ sync.Map
+	// digestSource reads the data the daily digest renders besides its own tables (WithDigestSource,
+	// digest.go). nil keeps the scheduler from selecting digests.
+	digestSource DigestSource
 }
 
 // SetGateClaimer wires the claim seam the notifier reconciles a 'submitting' gate through. Call

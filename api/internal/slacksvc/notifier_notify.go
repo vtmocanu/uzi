@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/google/uuid"
@@ -62,9 +63,9 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 	if !n.notifyCodexCurrent(ctx, ev) || !n.notifyCredentialCurrent(ctx, ev) {
 		return
 	}
-	// Ping me inside a quiet window: the notification waits for the summary instead of posting, and
-	// nothing is posted or settled here (PRD #4850). It sits after the fences because a deferral row
-	// exists only where the post would have gone out.
+	// Digest only, or Ping me inside a quiet window: the notification waits for the digest or the
+	// summary instead of posting (PRD #4850). It sits after the fences because a deferral row exists
+	// only where the post would have gone out.
 	if n.deferNotification(ctx, view, ev, class) {
 		return
 	}
@@ -75,15 +76,21 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 	n.markDelivered(ctx, ev)
 }
 
-// deferNotification is the quiet-hours gate of one notification DM (PRD #4850 module 4): it reports
-// whether the DM must not be posted because it waits for the owner's summary. Precedence is the
-// caller's: Off settled it already, and only Ping me reaches here. The account class is never
-// deferred, and neither is a notification outside a window.
+// deferNotification is the deferral gate of one notification DM (PRD #4850): it reports whether the
+// DM must not be posted because it waits for the owner's digest or quiet-hours summary. Precedence
+// is the caller's: Off settled it already, so only Ping me, Digest only and an unknown value reach
+// here. The account class is never deferred.
+//
+// One policy decides the route. An automation notification under Digest only goes to route digest
+// whatever the quiet window (window_end NULL, reason preference_digest); the read that failed gives
+// the defaults, which never say Digest only and carry no quiet window, so such a notice posts at once
+// (a failed read never holds a post). Any other notification waits only inside a quiet window, on
+// route quiet (reason preference_quiet), and posts outside one.
 //
 // The row (key notif:<id>, class automation, the kind and run the render carried, never the
 // notifications row, which may be pruned before the drain) is written by DeferSlackItem for a
 // non-durable notification. A durable one goes through DeferSlackNotificationDurable, whose one
-// statement first settles the notification (reason preference_quiet, first writer wins) and
+// statement first settles the notification (the route's reason, first writer wins) and
 // inserts the row when that settle matched or the notifications row is gone (the redeliverer
 // prunes before it publishes a last attempt, so a missing row is deferred, not held). Zero rows
 // means the row exists and someone else settled it (or it is another owner's), which holds.
@@ -97,9 +104,15 @@ func (n *Notifier) deferNotification(ctx context.Context, view viewFn, ev notify
 	if !ok {
 		return false
 	}
-	in, end := view().defers(class, n.now())
-	if !in {
-		return false
+	vw := view()
+	route, reason := routeDigest, notifysvc.SlackSuppressedReasonDigest
+	var end time.Time // zero = window_end NULL, the digest route's
+	if !vw.prefs.routesToDigest(class) {
+		in, e := vw.defers(class, n.now())
+		if !in {
+			return false
+		}
+		route, reason, end = routeQuiet, notifysvc.SlackSuppressedReasonQuiet, e
 	}
 	id := ev.notificationID
 	if id == uuid.Nil {
@@ -110,16 +123,16 @@ func (n *Notifier) deferNotification(ctx context.Context, view viewFn, ev notify
 	}
 	it := deferItem{class, keyNotification(id), ev.kind}
 	if ev.deliveryID == uuid.Nil {
-		return n.deferRunItem(ctx, qs, ev.userID, ev.runID, it, end).holds()
+		return n.deferRunItem(ctx, qs, ev.userID, ev.runID, it, route, end).holds()
 	}
 	rows, err := qs.DeferSlackNotificationDurable(ctx, store.DeferSlackNotificationDurableParams{
-		Reason:         notifysvc.SlackSuppressedReasonQuiet,
+		Reason:         reason,
 		NotificationID: ev.deliveryID,
 		UserID:         ev.userID,
 		RunID:          pgtype.UUID{Bytes: ev.runID, Valid: ev.runID != uuid.Nil},
 		Class:          it.class.String(),
 		ItemKey:        it.key,
-		Route:          routeQuiet,
+		Route:          route,
 		Kind:           it.kind,
 		WindowEnd:      windowEndOf(end),
 	})

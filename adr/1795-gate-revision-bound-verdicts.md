@@ -210,6 +210,149 @@ persisted identity; a fresh Codex re-plan still mints a new presentation, even
 when its text is identical. Payload equality alone remains insufficient, and
 all explicit adoption, binding and claim fences are unchanged.
 
+## Amendment 2026-12-01: retained same-gate handoff (#4158, partial)
+
+Status: **partial**. This amendment covers the shapes listed under "Built" only; #4158 stays
+open for the items under "Not built". Related: [ADR-1604](1604-plan-gate-verdict-durability.md)
+(its amendment of the same date states the durable-approval boundary),
+[ADR-4201](4201-in-place-credential-switch.md) and [ADR-4365](4365-retained-source-end-hold.md).
+
+**Problem.** A run held at an unapproved cross-check human gate (a gated check, or a required
+check forced to a human gate) that is reclaimed on the legacy retained route reached the
+claimed row with a gate it could not re-present: the api refuses `running` without an applied
+approval bound to the gate's current revision, so the run looped at `claimed`.
+
+**Ordering (the contract).** A claim for a retainable gate is handed the gate back without
+provider work, in this order: (1) the api proves the gate retainable and tells a capable
+worker (S1); (2) the worker re-presents the *same* gate at the *same* revision N while the
+source row is still `claimed` (S3); (3) it waits for a bound approve; (4) only after that
+approve is durably applied and active does it send `running` with the switch fence (S2); (5)
+the unchanged retained recovery then runs. Nothing before the applied `running` ACK starts an
+implementation turn, a recovery attempt or a provider call.
+
+### Built
+
+- **Capability and S1, `resume_gate_retainable`.** The capability is `retained_gate_handoff_v1`;
+  the claim field is sent only to a worker that advertises it, and an absent field means the
+  worker does not admit. The api computes it in the claim transaction under a savepoint (any
+  error yields `false`, never a failed claim), the run row is read locked; the other reads are plain SELECTs inside the rolled-back savepoint. It is true only for a
+  Claude run on the gated or required lane, status `claimed`, not approved, with the exact
+  session, revision, presentation, snapshot digest and plan/milestone content the persisted gate
+  carries, and with no semantic-planning, checkpoint-witness or revise shape. The check builds
+  the very report body the worker will send (`handoffWireReport`) and runs it through the live
+  classifier, which must answer retain with no refusal. The worker's TypeScript builder is pinned
+  to the same body by `fixtures/retained-gate-handoff/wire-report.json`.
+- **S3, `require_claimed_source` on the re-presentation.** Admitted only when the source row is
+  `claimed` at the claim's generation, unreleased, held by this worker, with the reported session
+  equal to the locked row's session (the gate digest excludes the session), and the classifier
+  says retain with no refusal; or when it is the exact lost-ACK retry at `awaiting_approval` for
+  the same generation, presentation and session (the retry re-runs the awaiting_approval
+  transition: the gate and revision are unchanged and the refusal-count reset is re-applied, but
+  `status_since`, `updated_at` and health are rewritten, so the approval-idle timing restarts).
+  Anything else is 409 `retained_handoff_refused` with no write and no refusal count. This is what stops a row
+  that heartbeat readoption already moved to `running` from being re-presented.
+- **S2, `require_no_switch_pending` on `running`.** Inside the existing locked fence, a flagged
+  report is refused with 409 `switch_pending` (no write) while a credential-switch signal is
+  pending. Unflagged callers are unchanged.
+- **Shape.** Both flags demand the exact key set (S3: the handoff body's field set; S2: status,
+  positive generation, the flag, optional session); anything else, and any flagged eval-trial
+  report, is 400 `retained_handoff_shape`. The checks run at the decoder and again on the structs.
+  No migration, no new status, no change to the shared SetRunRunning or SetRunAwaitingApproval
+  SQL.
+- **Worker handoff.** On a legacy retained reclaim of an unapproved cross-checked human gate,
+  with the server proof, the in-place switch hold open and the exact-hold bootstrap below
+  satisfied, the Claude worker runs the ordering above. Admission requires the first `running`
+  ACK to have been `claimed` and unapplied, so a row already readopted to `running` stays on
+  today's route (next paragraph). The report is one logical send, by a dedicated single-send client
+  branch with no field-stripping or degraded resend (the client may re-POST the identical bytes on a transient transport error): no registration evidence, no checkpoint publication, no stripping resend, and the body
+  must survive redaction unchanged; a 400, 409, strict-decode error or unknown ACK is a custody
+  stop. The registry phases advance only on applied ACKs.
+- **Identity re-check.** Before each effect (S3, approve take and commit, S2) and after each await,
+  the worker re-checks the claim generation, its current registry token, the register nonce and
+  that its custody entry is still installed. A buffered reject before presentation requires a
+  fresh read of the claimed source. An approve, reject or deadline after presentation requires a
+  fresh read of the awaiting_approval source. Both reads require G, an unreleased claim and
+  revision N. An unreadable or divergent source stops with custody kept. The reject read cannot
+  fence a same-generation phase change that lands before the later terminal write. The applied S2
+  ACK must lift the handoff's exact custody entry before recovery. A terminal sweep or a
+  replacement in the ACK window stops the flight.
+  The single send accepts only an ACK naming the exact run and refuses a 200 body saying
+  `applied:false`.
+- **Custody stop.** A revise observed before approval receipt dispatch, a credential switch that interrupts handoff before the applied S2 ACK,
+  an uncertain receipt, a legacy reply without receipts, an ownership change, pause, disk, wall
+  or shutdown before recovery, the approval deadline, and any refusal or unknown answer to a flagged
+  report end the flight with the clone, journal, guarded inventory and recovery hold kept, and no
+  failed report (the api admits a failed report carrying `expected_gate_revision` only under a
+  stamped `plan_rejected` stop, which a deadline never has). A reject, a definitive refusal of the
+  approval and a trusted-execution refusal fail the run visibly, custody kept. A queued revise is not applied: the api still marks
+  the gate retainable, so each reclaim stops again until the requeue cap (not proven by a test).
+  A same-revision revise can still commit after the worker's precheck and before the server applies
+  the approval receipt. The generic APPLIED transaction does not order those two verdicts.
+- **Custody authority (worker side).** While the handoff is unrecovered, a worker-side authority
+  refuses recovery-hold release, settle and FINAL for any generation below the protected
+  generation G (omitted or unknown generations included) before any request: no POST, no
+  attempt charge, the saved request kept. *Bootstrap:* a unique guarded hold at G from the
+  recovery-hold listing plus the claim's repo id, then verified as the exact hold (open, this
+  worker original and live, this run, current claim generation G, non-terminal run) and
+  re-checked after every await. Zero or several guarded holds, a failed read, or a changed
+  token/generation/nonce means no authority and no handoff. *Lifting:* only on an applied
+  `running` ACK for the exact claim, an applied `running` ACK for a newer claim on this worker, or a
+  verified terminal run (read from the exact hold; closed proof on a non-terminal run never
+  lifts). *Boundaries:* it protects against this worker's own lower-generation legs; it does not
+  survive a process restart (accepted, as bounded by #3859 and #3960), and a request already
+  `sent` before admission may still commit, after which S3 refuses and the flight stops.
+
+### Readoption residuals
+
+Readoption (heartbeat: frozen readopt, fail and requeue of runs missing from the snapshot, one
+transaction) interacts with the handoff as follows; the LiveDB cases a to d2 pin it.
+
+- A heartbeat departure after the presentation is requeued and charged within budget; the G+1
+  reclaim re-runs the handoff at the same revision N (case b). No LiveDB case pins a charged
+  requeue before the presentation.
+- At the requeue cap the recovery hold stays open and the run parks in `recovery_wait`; it is not
+  failed `worker_lost`.
+- A readoption to `running` after the claim makes S3 refuse the presentation and the flight stops
+  with custody; after a durable presentation S2 is not reached without an applied approval.
+- Over-budget wall readoption leaves the run at `awaiting_approval`, not parked: residual
+  [#4891](https://github.com/vtmocanu/uzi/issues/4891), known and not fixed here.
+- During a mixed-version roll, a legacy consume-on-read approve that arrives during the handoff
+  wait causes a custody stop and the owner must approve again.
+- Repeated custody stops are expected to be bounded by the requeue cap; no test proves that bound.
+
+### The readopt-before-first-report route (C1) is existing behaviour
+
+The current heartbeat readoption fence (#4961) leaves an unapproved human-gated cross-check
+lead with a stored plan queued. A current bound approval for the presented payload permits
+readoption to `running`, and that source stays ineligible for the handoff. The original C1
+observation below concerns a legacy row already readopted to `running` without approval. The
+first `running` report is refused (`applied` false, echoing `running`), yet the legacy runner
+proceeds into retained recovery and re-presents the gate. The narrowed enforcement
+statement: *no implementation turn before an exact bound approval is durably applied* rests on
+`reportState`'s throws, namely `CredentialSwitchSignal`, a sticky `InputReceiptError` and
+`StaleClaimError`, and not on a `running`-ACK check; publication is fenced separately. The loop-top
+`reportIteration` ignores `ack.applied`, so (C1-b) if the api refuses `running` after a bound
+approve was durably applied (for example because the stored plan no longer matches the presented
+payload), an implementation turn still starts. `SetRunRunning` requires the stored plan to match the
+presented payload as well as the applied bound receipt, so in that case the receipt does not prove
+exact approval of the plan the worker implements. This is identical on the base and is not fixed
+here; it is raised for owner review under the plan's C1 stop-and-escalate rule rather than folded
+into this slice.
+
+### Not built (why #4158 stays open)
+
+- Revise preparation at the handoff: revise keeps precedence and ends in a custody stop.
+- Credential-switch serving at the handoff: a switch is a custody stop.
+- The fenced owner hold.
+- The shapes that keep today's behaviour: semantic planning, no-session and checkpoint-witness
+  gates.
+- Restore-route claims, claims without the in-place switch hold, and claims against an api without
+  `recovery_held_publication_v2`.
+- The `PendingRecoveryCaptureError` site.
+- Worker-memory receipt continuations, fresh resumes, eval trials, flights without an in-place
+  credential route, and a reclaim on a different worker (no retained journal there) keep today's
+  behaviour.
+
 ## Alternatives considered
 
 - **Bump the epoch earlier, before the report is sent.** Rejected: still admits an

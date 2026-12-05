@@ -44,6 +44,11 @@ func decodeWorkerState(r *http.Request, req *workersvc.StateRequest) error {
 			}
 		}
 	}
+	// Issue #4158: the retained-handoff flags admit exactly the handoff's key sets, checked on the raw
+	// body before the strict decode so no other field can ride a flagged request.
+	if err := workersvc.ValidateRetainedHandoffKeys(fields); err != nil {
+		return err
+	}
 	copy := r.Clone(r.Context())
 	copy.Body = io.NopCloser(bytes.NewReader(raw))
 	if err := httpx.DecodeJSONStrictBounded(copy, req, 1<<20); err != nil {

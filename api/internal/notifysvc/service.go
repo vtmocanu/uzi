@@ -432,3 +432,9 @@ const SlackSuppressedReasonPreference = "preference"
 // its DM into the owner's "While you were away" summary instead of posting it (PRD #4850). The same
 // statement that settles the row writes the deferred item, so a redelivery never posts it.
 const SlackSuppressedReasonQuiet = "preference_quiet"
+
+// SlackSuppressedReasonDigest is the reason a durable row is settled with when the owner's Digest
+// only choice routed its DM into the daily digest instead of posting it (PRD #4850 M2). As with
+// SlackSuppressedReasonQuiet, the statement that settles the row also writes the deferred item
+// (route digest), so a redelivery never posts it.
+const SlackSuppressedReasonDigest = "preference_digest"

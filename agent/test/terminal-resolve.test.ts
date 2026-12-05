@@ -361,6 +361,8 @@ describe("resolvePendingTerminal / journalAndResolveTerminal (PRD #1391 Run B M3
     const url = await api.listen();
     api.planRevisionRetries = true;
     api.seedGate("r1", { revision: 2, presentationId: "current", payload: { plan_md: "# current" } });
+    // The owner verdict sets stop_kind before the API checks the report's source revision.
+    api.setInputs("r1", [{ id: 1, kind: "reject_plan", gate_binding: "bound", gate_revision: 1 }]);
     const client = new WorkerClient(url, "terminal-source-fixture", "test", nullLogger());
     client.protocolFeatures = ["claim_generation_fence", "plan_revision_retry_v1"];
     const deps = makeTerminalOutboxDeps(outbox, client, {
@@ -399,6 +401,7 @@ describe("resolvePendingTerminal / journalAndResolveTerminal (PRD #1391 Run B M3
     const url = await api.listen();
     api.planRevisionRetries = true;
     api.seedGate("r1", { revision: 2, presentationId: "current", payload: { plan_md: "# current" } });
+    api.setInputs("r1", [{ id: 1, kind: "reject_plan", gate_binding: "bound", gate_revision: 1 }]);
     const client = new WorkerClient(url, "source-rollback-fixture", "test", nullLogger());
     const deps = makeTerminalOutboxDeps(outbox, client, {
       gapFillMax: 10_000, terminalMaxBytes: 1 << 20, log: nullLogger(),
@@ -407,7 +410,7 @@ describe("resolvePendingTerminal / journalAndResolveTerminal (PRD #1391 Run B M3
     try {
       await journalAndResolveTerminal(deps, {
         runId: "r1", claimGeneration: GEN, phase: "awaiting_approval", messagesThroughSeq: 0,
-        body: { status: "failed", expected_gate_revision: 1, claim_generation: GEN },
+        body: { status: "failed", fail_origin: "plan_rejected", expected_gate_revision: 1, claim_generation: GEN },
         send: body => client.reportState("r1", body),
       });
       assert.equal(api.stateAttempts, 0, "no unfenced terminal POST");

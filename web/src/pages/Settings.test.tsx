@@ -133,6 +133,8 @@ beforeEach(() => {
     quiet_start: "",
     quiet_end: "",
     decisions_respect_quiet: false,
+    // A server that knows the daily digest (#4850 M2) always sends the key, null when off.
+    digest_at: null,
     show_run_details: false,
     tz: "UTC",
     tz_source: "utc_fallback",
@@ -171,6 +173,33 @@ describe("Settings — vault (PRD #32)", () => {
     // The success notice is unique to the lock confirmation (the card description
     // also mentions "waiting for vault unlock", so match the notice's own text).
     await waitFor(() => expect(screen.getByText(/Runs already in flight finish/i)).toBeTruthy());
+  });
+});
+
+describe("Settings — Slack daily digest row (#4850 M2)", () => {
+  const renderSettings = () =>
+    render(
+      <MemoryRouter>
+        <Settings />
+      </MemoryRouter>,
+    );
+
+  it("renders the Daily digest row, switched off, when digest_at is present but null", async () => {
+    renderSettings();
+    const toggle = await screen.findByRole("switch", { name: "Daily digest" });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByLabelText("Send at")).toBeNull();
+  });
+
+  it("renders the saved digest time, switched on", async () => {
+    mockApi.getMySlackPrefs.mockResolvedValue({
+      ...(await mockApi.getMySlackPrefs()),
+      digest_at: "07:45",
+    });
+    renderSettings();
+    const toggle = await screen.findByRole("switch", { name: "Daily digest" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect((screen.getByLabelText("Send at") as HTMLInputElement).value).toBe("07:45");
   });
 });
 

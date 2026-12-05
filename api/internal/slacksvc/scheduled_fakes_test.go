@@ -50,6 +50,7 @@ type fsSend struct {
 	claimedAt, started time.Time
 	listed             []uuid.UUID
 	overflowReported   int32
+	overflowID         uuid.UUID // the counter row the started message read (uuid.Nil = none recorded: a legacy claim)
 	consumedN          int
 }
 
@@ -85,8 +86,24 @@ type fakeSched struct {
 	mu       sync.Mutex
 	ctxRow   store.GetSlackNotifyContextRow
 	ctxReads int
-	items    []*fsItem
-	sends    []*fsSend
+	// ctxByUser overrides ctxRow for an owner (the digest scan tests several owners).
+	ctxByUser map[uuid.UUID]store.GetSlackNotifyContextRow
+	// The daily digest's reads (digest_fakes below).
+	digestOwners []fsDigestOwner
+	finished     []fsFinished
+	fires        []fsFire
+	// startAppliedErr makes MarkSlackSendStarted apply and then fail, as a lost answer would.
+	startAppliedErr error
+	// claimBlocks makes ClaimAndOwnSlackSend wait for its context to end, as a claim waiting on a row
+	// lock another transaction holds would.
+	claimBlocks bool
+	// startBlocks makes MarkSlackSendStarted wait for its context to end, as a start waiting on the
+	// settings row lock of an open save would.
+	startBlocks bool
+	digestPages []uuid.UUID // the keyset cursor of every ListSlackDigestOwners call
+	windows     []fsWindow  // the (after, upto] of every finished-runs and schedule-fires read
+	items       []*fsItem
+	sends       []*fsSend
 
 	repairDeadline    time.Time // the deadline RepairSlackDeferredBound last saw
 	repairHasDeadline bool
@@ -98,9 +115,15 @@ type fakeSched struct {
 	anchorShows func(a store.MarkSlackDecisionAnchoredParams) bool
 	overBound   []uuid.UUID
 
-	calls       []string
-	flushLim    []int32
-	recoverArgs []store.RecoverSlackSendsParams
+	calls    []string
+	flushLim []int32
+	// flushReturned is what the last ClaimSlackFlushCandidates call returned.
+	flushReturned []store.ClaimSlackFlushCandidatesRow
+	recoverArgs   []store.RecoverSlackSendsParams
+	// expiredArgs records every DeleteExpiredSlackDeferredItems call (the IncludeOverflow gate), and
+	// expiredRows, when set, is the row count the nth (1-based) call reports.
+	expiredArgs []store.DeleteExpiredSlackDeferredItemsParams
+	expiredRows func(call int) int64
 	tzSets      int
 	tzRecords   int
 	// hooks run at the start of the named call, before the store is touched; errs fail it.
@@ -196,13 +219,16 @@ func (f *fakeSched) live(user uuid.UUID, key string) *fsItem {
 
 // --- QuietStore
 
-func (f *fakeSched) GetSlackNotifyContext(context.Context, uuid.UUID) (store.GetSlackNotifyContextRow, error) {
+func (f *fakeSched) GetSlackNotifyContext(_ context.Context, user uuid.UUID) (store.GetSlackNotifyContextRow, error) {
 	if err := f.enter("GetSlackNotifyContext"); err != nil {
 		return store.GetSlackNotifyContextRow{}, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.ctxReads++
+	if row, ok := f.ctxByUser[user]; ok {
+		return row, nil
+	}
 	return f.ctxRow, nil
 }
 
@@ -299,8 +325,11 @@ func (f *fakeSched) release(claim uuid.UUID, stamp bool) int {
 }
 
 // finishRows applies the posted / ambiguous row effects: consume what the claim owns, summarize the
-// decisions it listed, subtract the reported overflow count (floor 0).
-func (f *fakeSched) finishRows(s *fsSend) int {
+// decisions it listed, subtract the reported overflow count (floor 0) from the counter row the
+// message read (overflowID) and only while that row is still the owner's unconsumed overflow row of
+// the send's route. A finish with no recorded id subtracts nothing; recovery (legacy true) resolves
+// such a legacy claim to the owner's current overflow row of the route, as RecoverSlackSends does.
+func (f *fakeSched) finishRows(s *fsSend, legacy bool) int {
 	n := 0
 	for _, it := range f.items {
 		if it.claim == s.id && !it.consumed {
@@ -320,7 +349,10 @@ func (f *fakeSched) finishRows(s *fsSend) int {
 		route = "digest"
 	}
 	for _, it := range f.items {
-		if it.user == s.user && it.class == "overflow" && !it.consumed && it.route == route && s.overflowReported > 0 {
+		if it.user != s.user || it.class != "overflow" || it.consumed || it.route != route || s.overflowReported <= 0 {
+			continue
+		}
+		if it.id == s.overflowID || (legacy && s.overflowID == uuid.Nil) {
 			it.folded = max(it.folded-s.overflowReported, 0)
 		}
 	}
@@ -354,7 +386,7 @@ func (f *fakeSched) RecoverSlackSends(_ context.Context, a store.RecoverSlackSen
 		} else {
 			s.state = "ambiguous"
 			out.Ambiguous++
-			out.Consumed += int32(f.finishRows(s)) //nolint:gosec // G115: tiny test counts
+			out.Consumed += int32(f.finishRows(s, true)) //nolint:gosec // G115: tiny test counts
 		}
 	}
 	return out, nil
@@ -470,12 +502,20 @@ func (f *fakeSched) ClaimSlackFlushCandidates(_ context.Context, lim int32) ([]s
 		}
 		return out[i].UserID.String() < out[j].UserID.String()
 	})
+	f.flushReturned = out
 	return out, nil
 }
 
-func (f *fakeSched) ClaimAndOwnSlackSend(_ context.Context, a store.ClaimAndOwnSlackSendParams) (store.ClaimAndOwnSlackSendRow, error) {
+func (f *fakeSched) ClaimAndOwnSlackSend(ctx context.Context, a store.ClaimAndOwnSlackSendParams) (store.ClaimAndOwnSlackSendRow, error) {
 	if err := f.enter("ClaimAndOwnSlackSend"); err != nil {
 		return store.ClaimAndOwnSlackSendRow{}, err
+	}
+	f.mu.Lock()
+	blocks := f.claimBlocks
+	f.mu.Unlock()
+	if blocks {
+		<-ctx.Done()
+		return store.ClaimAndOwnSlackSendRow{}, ctx.Err()
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -490,7 +530,7 @@ func (f *fakeSched) ClaimAndOwnSlackSend(_ context.Context, a store.ClaimAndOwnS
 		s = &fsSend{id: uuid.New(), user: a.UserID, kind: a.Kind, slot: a.Slot, state: "claimed", attempts: 1, owner: a.Boot, claimedAt: f.now()}
 		f.sends = append(f.sends, s)
 	case s.state == "failed_definite" && s.attempts < 3:
-		s.state, s.attempts, s.owner, s.claimedAt, s.started, s.listed, s.overflowReported = "claimed", s.attempts+1, a.Boot, f.now(), time.Time{}, nil, 0
+		s.state, s.attempts, s.owner, s.claimedAt, s.started, s.listed, s.overflowReported, s.overflowID = "claimed", s.attempts+1, a.Boot, f.now(), time.Time{}, nil, 0, uuid.Nil
 	default:
 		return store.ClaimAndOwnSlackSendRow{}, pgx.ErrNoRows
 	}
@@ -585,6 +625,26 @@ func (f *fakeSched) GetSlackSummaryNotificationTitle(_ context.Context, a store.
 
 // --- the finishes
 
+// digestFenceHolds is the settings fence of MarkSlackSendStarted / FinishSlackSendSkipped: with
+// fence false it always holds; otherwise the send owner's stored digest settings (the context row
+// GetSlackNotifyContext serves) must still equal the fenced values. Called with f.mu held.
+func (f *fakeSched) digestFenceHolds(id uuid.UUID, fence bool, at pgtype.Time, setAt pgtype.Timestamptz, tz string) bool {
+	if !fence {
+		return true
+	}
+	var user uuid.UUID
+	for _, s := range f.sends {
+		if s.id == id {
+			user = s.user
+		}
+	}
+	row, ok := f.ctxByUser[user]
+	if !ok {
+		row = f.ctxRow
+	}
+	return row.DigestAt == at && row.DigestSetAt.Valid == setAt.Valid && row.DigestSetAt.Time.Equal(setAt.Time) && row.FencedTz == tz
+}
+
 func (f *fakeSched) fenced(id, boot uuid.UUID, state string) *fsSend {
 	for _, s := range f.sends {
 		if s.id == id && s.owner == boot && s.state == state {
@@ -594,17 +654,31 @@ func (f *fakeSched) fenced(id, boot uuid.UUID, state string) *fsSend {
 	return nil
 }
 
-func (f *fakeSched) MarkSlackSendStarted(_ context.Context, a store.MarkSlackSendStartedParams) (int64, error) {
+func (f *fakeSched) MarkSlackSendStarted(ctx context.Context, a store.MarkSlackSendStartedParams) (int64, error) {
 	if err := f.enter("MarkSlackSendStarted"); err != nil {
 		return 0, err
 	}
 	f.mu.Lock()
+	blocks := f.startBlocks
+	f.mu.Unlock()
+	if blocks {
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
+	f.mu.Lock()
 	defer f.mu.Unlock()
 	s := f.fenced(a.ID, a.Boot, "claimed")
-	if s == nil {
+	if s == nil || !f.digestFenceHolds(a.ID, a.FenceDigest, a.FenceDigestAt, a.FenceDigestSetAt, a.FenceTz) {
 		return 0, nil
 	}
 	s.state, s.started, s.listed, s.overflowReported = "sending", f.now(), a.ListedDecisions, a.OverflowReported
+	s.overflowID = uuid.Nil
+	if a.OverflowItemID.Valid {
+		s.overflowID = a.OverflowItemID.Bytes
+	}
+	if f.startAppliedErr != nil {
+		return 0, f.startAppliedErr // the statement committed, its answer was lost
+	}
 	return 1, nil
 }
 
@@ -615,7 +689,7 @@ func (f *fakeSched) FinishSlackSendSkipped(ctx context.Context, a store.FinishSl
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	s := f.fenced(a.ID, a.Boot, "claimed")
-	if s == nil {
+	if s == nil || !f.digestFenceHolds(a.ID, a.FenceDigest, a.FenceDigestAt, a.FenceDigestSetAt, a.FenceTz) {
 		return store.FinishSlackSendSkippedRow{}, nil
 	}
 	s.state = a.State
@@ -657,7 +731,7 @@ func (f *fakeSched) FinishSlackSendPosted(ctx context.Context, a store.FinishSla
 		return store.FinishSlackSendPostedRow{}, nil
 	}
 	s.state = "posted"
-	return store.FinishSlackSendPostedRow{Fenced: 1, Consumed: int32(f.finishRows(s))}, nil //nolint:gosec // G115: tiny test counts
+	return store.FinishSlackSendPostedRow{Fenced: 1, Consumed: int32(f.finishRows(s, false))}, nil //nolint:gosec // G115: tiny test counts
 }
 
 func (f *fakeSched) FinishSlackSendAmbiguous(ctx context.Context, a store.FinishSlackSendAmbiguousParams) (store.FinishSlackSendAmbiguousRow, error) {
@@ -671,7 +745,7 @@ func (f *fakeSched) FinishSlackSendAmbiguous(ctx context.Context, a store.Finish
 		return store.FinishSlackSendAmbiguousRow{}, nil
 	}
 	s.state = "ambiguous"
-	return store.FinishSlackSendAmbiguousRow{Fenced: 1, Consumed: int32(f.finishRows(s))}, nil //nolint:gosec // G115: tiny test counts
+	return store.FinishSlackSendAmbiguousRow{Fenced: 1, Consumed: int32(f.finishRows(s, false))}, nil //nolint:gosec // G115: tiny test counts
 }
 
 func (f *fakeSched) FinishSlackSendFailedDefinite(ctx context.Context, a store.FinishSlackSendFailedDefiniteParams) (store.FinishSlackSendFailedDefiniteRow, error) {
@@ -903,8 +977,26 @@ func (f *fakeSched) DeleteConsumedSlackDeferredItems(context.Context, int32) (in
 	return 0, f.enter("DeleteConsumedSlackDeferredItems")
 }
 
-func (f *fakeSched) DeleteExpiredSlackDeferredItems(context.Context, int32) (int64, error) {
-	return 0, f.enter("DeleteExpiredSlackDeferredItems")
+func (f *fakeSched) DeleteExpiredSlackDeferredItems(_ context.Context, a store.DeleteExpiredSlackDeferredItemsParams) (int64, error) {
+	err := f.enter("DeleteExpiredSlackDeferredItems")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.expiredArgs = append(f.expiredArgs, a)
+	if err != nil || f.expiredRows == nil {
+		return 0, err
+	}
+	return f.expiredRows(len(f.expiredArgs)), nil
+}
+
+// expiredIncludeOverflow is the IncludeOverflow flag of each DeleteExpiredSlackDeferredItems call, in order.
+func (f *fakeSched) expiredIncludeOverflow() []bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]bool, len(f.expiredArgs))
+	for i, a := range f.expiredArgs {
+		out[i] = a.IncludeOverflow
+	}
+	return out
 }
 
 // --- SlackTZStore
@@ -1232,3 +1324,226 @@ func (e *schedEnv) pendingTimers() int {
 }
 
 func (e *schedEnv) summaries() []schedReq { return e.sp.requests("summary") }
+
+// --- the daily digest's reads
+
+// fsDigestOwner is one deliverable owner with a digest time; the scan row is derived from it and the
+// fake's send rows when the scan runs (the SQL derives the latest slot, the in-flight flag and the
+// slot arrays from slack_scheduled_sends the same way).
+type fsDigestOwner struct {
+	user     uuid.UUID
+	digestAt pgtype.Time
+	setAt    time.Time
+	tz       string // the fenced zone
+	quiet    bool   // quiet hours 22:00-08:00 (they never hold a digest)
+	// staleTZ leaves the zone's last fetch attempt old, so the scan starts a background refresh.
+	staleTZ bool
+}
+
+type fsFinished struct {
+	user uuid.UUID
+	row  store.ListSlackDigestFinishedRunsRow
+}
+
+type fsFire struct {
+	user    uuid.UUID
+	row     store.ListSlackDigestScheduleFiresRow
+	firedAt time.Time
+}
+
+type fsWindow struct {
+	call        string
+	after, upto time.Time
+}
+
+// addDigestOwner registers an owner with a digest at hh:mm in zone tz, set at setAt (zero = never
+// changed). The owner's context (what the drain reads) is set to match.
+func (f *fakeSched) addDigestOwner(user uuid.UUID, hh, mm int, tz string, setAt time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.digestOwners = append(f.digestOwners, fsDigestOwner{user: user, digestAt: clockTime(hh, mm), setAt: setAt, tz: tz})
+	row := store.GetSlackNotifyContextRow{
+		Outcome: "ping", Progress: "ping", Health: "ping", Automation: "ping",
+		DigestAt: clockTime(hh, mm), DigestSetAt: tstzOrNull(setAt), FencedTz: tz,
+		SlackResolvedID: pgtype.Text{String: "U1", Valid: true}, SlackLinkConfirmedAt: tstzOrNull(f.now().Add(-72 * time.Hour)),
+		SlackTzFetchedAt: tstzOrNull(f.now()), SlackTzForID: pgtype.Text{String: "U1", Valid: true},
+	}
+	if f.ctxByUser == nil {
+		f.ctxByUser = map[uuid.UUID]store.GetSlackNotifyContextRow{}
+	}
+	f.ctxByUser[user] = row
+}
+
+// staleZone makes the owner's last zone fetch attempt old, in the scan and in the drained read.
+func (f *fakeSched) staleZone(user uuid.UUID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.digestOwners {
+		if f.digestOwners[i].user == user {
+			f.digestOwners[i].staleTZ = true
+		}
+	}
+	row := f.ctxByUser[user]
+	row.SlackTzFetchedAt = tstzOrNull(f.now().Add(-tzRefreshEvery - time.Hour))
+	f.ctxByUser[user] = row
+}
+
+// addSend records a digest send row as an earlier attempt left it.
+func (f *fakeSched) addSend(user uuid.UUID, kind, slot, state string, attempts int32) *fsSend {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := &fsSend{id: uuid.New(), user: user, kind: kind, slot: slot, state: state, attempts: attempts, claimedAt: f.now()}
+	f.sends = append(f.sends, s)
+	return s
+}
+
+func (f *fakeSched) sendsOf(user uuid.UUID, kind string) []*fsSend {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []*fsSend
+	for _, s := range f.sends {
+		if s.user == user && s.kind == kind {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (f *fakeSched) ListSlackDigestOwners(_ context.Context, a store.ListSlackDigestOwnersParams) ([]store.ListSlackDigestOwnersRow, error) {
+	if err := f.enter("ListSlackDigestOwners"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.digestPages = append(f.digestPages, a.After)
+	owners := append([]fsDigestOwner(nil), f.digestOwners...)
+	sort.Slice(owners, func(i, j int) bool { return owners[i].user.String() < owners[j].user.String() })
+	utc := f.now().UTC()
+	lo, hi := utc.AddDate(0, 0, -3).Format("2006-01-02"), utc.AddDate(0, 0, 1).Format("2006-01-02")
+	var out []store.ListSlackDigestOwnersRow
+	for _, o := range owners {
+		if o.user.String() <= a.After.String() {
+			continue
+		}
+		row := store.ListSlackDigestOwnersRow{
+			UserID: o.user, DigestAt: o.digestAt, DigestSetAt: tstzOrNull(o.setAt), FencedTz: o.tz,
+			SlackResolvedID: pgtype.Text{String: "U1", Valid: true}, SlackLinkConfirmedAt: tstzOrNull(f.now().Add(-72 * time.Hour)),
+			Slots: []string{}, States: []string{}, Attempts: []int32{},
+		}
+		if o.quiet {
+			row.QuietStart, row.QuietEnd = clockTime(22, 0), clockTime(8, 0)
+		}
+		// A stale zone is still fenced (fetched for the linked member) but its last fetch is old: the
+		// production query returns a zone only while slack_tz_for_id matches the resolved id.
+		row.SlackTzFetchedAt, row.SlackTzForID = tstzOrNull(f.now()), pgtype.Text{String: "U1", Valid: true}
+		if o.staleTZ {
+			row.SlackTzFetchedAt = tstzOrNull(f.now().Add(-tzRefreshEvery - time.Hour))
+		}
+		var mine []*fsSend
+		for _, s := range f.sends {
+			if s.user == o.user && s.kind == "digest" {
+				mine = append(mine, s)
+			}
+		}
+		sort.Slice(mine, func(i, j int) bool { return mine[i].slot < mine[j].slot })
+		for _, s := range mine {
+			if s.slot > row.LatestSlot {
+				row.LatestSlot = s.slot
+			}
+			if s.state == "claimed" || s.state == "sending" {
+				row.Inflight = true
+			}
+			if s.slot >= lo && s.slot <= hi {
+				row.Slots, row.States, row.Attempts = append(row.Slots, s.slot), append(row.States, s.state), append(row.Attempts, s.attempts)
+			}
+		}
+		out = append(out, row)
+		if int32(len(out)) >= a.Page { //nolint:gosec // G115: tiny test counts
+			break
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeSched) GetSlackScheduledSend(_ context.Context, a store.GetSlackScheduledSendParams) (store.SlackScheduledSend, error) {
+	if err := f.enter("GetSlackScheduledSend"); err != nil {
+		return store.SlackScheduledSend{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range f.sends {
+		if s.user == a.UserID && s.kind == a.Kind && s.slot == a.Slot {
+			return store.SlackScheduledSend{
+				ID: s.id, UserID: s.user, Kind: s.kind, Slot: s.slot, State: s.state, Attempts: s.attempts,
+				OwnerInstance: s.owner, ClaimedAt: tstzOrNull(s.claimedAt),
+			}, nil
+		}
+	}
+	return store.SlackScheduledSend{}, pgx.ErrNoRows
+}
+
+func (f *fakeSched) GetSlackDigestCutoff(_ context.Context, user uuid.UUID) (pgtype.Timestamptz, error) {
+	if err := f.enter("GetSlackDigestCutoff"); err != nil {
+		return pgtype.Timestamptz{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var best *fsSend
+	for _, s := range f.sends {
+		if s.user == user && s.kind == "digest" && s.state == "posted" && (best == nil || s.claimedAt.After(best.claimedAt)) {
+			best = s
+		}
+	}
+	if best == nil {
+		return pgtype.Timestamptz{}, pgx.ErrNoRows
+	}
+	return tstzOrNull(best.claimedAt), nil
+}
+
+// finishedIn is the owner's finished runs in (after, upto], newest first.
+func (f *fakeSched) finishedIn(user uuid.UUID, after, upto time.Time) []store.ListSlackDigestFinishedRunsRow {
+	var out []store.ListSlackDigestFinishedRunsRow
+	for _, r := range f.finished {
+		if e := r.row.EndedAt.Time; r.user == user && e.After(after) && !e.After(upto) {
+			out = append(out, r.row)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].EndedAt.Time.After(out[j].EndedAt.Time) })
+	return out
+}
+
+func (f *fakeSched) ListSlackDigestFinishedRuns(_ context.Context, a store.ListSlackDigestFinishedRunsParams) ([]store.ListSlackDigestFinishedRunsRow, error) {
+	if err := f.enter("ListSlackDigestFinishedRuns"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.windows = append(f.windows, fsWindow{"finished", a.After.Time, a.Upto.Time})
+	rows := f.finishedIn(a.UserID, a.After.Time, a.Upto.Time)
+	return rows[:min(len(rows), 11)], nil
+}
+
+func (f *fakeSched) CountSlackDigestFinishedRuns(_ context.Context, a store.CountSlackDigestFinishedRunsParams) (int32, error) {
+	if err := f.enter("CountSlackDigestFinishedRuns"); err != nil {
+		return 0, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return int32(min(len(f.finishedIn(a.UserID, a.After.Time, a.Upto.Time)), 1000)), nil
+}
+
+func (f *fakeSched) ListSlackDigestScheduleFires(_ context.Context, a store.ListSlackDigestScheduleFiresParams) ([]store.ListSlackDigestScheduleFiresRow, error) {
+	if err := f.enter("ListSlackDigestScheduleFires"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.windows = append(f.windows, fsWindow{"fires", a.After.Time, a.Upto.Time})
+	var out []store.ListSlackDigestScheduleFiresRow
+	for _, r := range f.fires {
+		if r.user == a.UserID && r.firedAt.After(a.After.Time) && !r.firedAt.After(a.Upto.Time) {
+			out = append(out, r.row)
+		}
+	}
+	return out, nil
+}

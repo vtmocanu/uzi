@@ -50,6 +50,8 @@ type stateRequestMinusGateRevision struct {
 	RevisionInputID             *int64                                 `json:"revision_input_id,omitempty"`
 	SupersededRevisionInputIDs  []int64                                `json:"superseded_revision_input_ids,omitempty"`
 	RequireRunning              bool                                   `json:"require_running,omitempty"`
+	RequireNoSwitchPending      bool                                   `json:"require_no_switch_pending,omitempty"`
+	RequireClaimedSource        bool                                   `json:"require_claimed_source,omitempty"`
 	CompletionFinalHead         *string                                `json:"completion_final_head,omitempty"`
 	State                       string                                 `json:"status"`
 	OpID                        *string                                `json:"op_id,omitempty"`

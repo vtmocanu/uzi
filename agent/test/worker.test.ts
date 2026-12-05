@@ -1047,6 +1047,7 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
     "input_receipts_v1",
     "input_inclusion_v1",
     "gate_revision_v1",
+    "retained_gate_handoff_v1",
     "advice_claim_fence_v1",
     "job_runner_v1",
     "job_files_v1",

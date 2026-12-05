@@ -7,6 +7,8 @@ import type { PlanningCaptureTiming, PlanningTimingSink, RemediationRestrictionP
 import { FreshConfigLockedError, FreshSeedError } from "./git.js";
 import { FreshAbandoned, FreshNoAuthority, FreshUnresolved, abandonFresh, classifyFreshState, commitFreshReceipt, decodeFreshResumeClaim, isFreshPreSeedAck, preemptFresh, produceFreshAttemptId, seedFresh, type FreshAbandonOutcome, type FreshDeps, type FreshResumeClaim } from "./fresh-resume.js";
 import type { FreshResumeState } from "./client.js";
+import { CustodyAuthority, CustodyFenceRefusal } from "./custody-authority.js";
+import { retainedHandoffReport } from "./retained-handoff.js";
 import { freshJournalJson, type FreshJournal } from "./fresh-journal.js";
 import { policyOwnershipGeneration, type CurrentPolicyAuthority } from "./policy-resolve.js";
 import { RESUME_LINEAGE_BREAK_EVENT } from "./harness-messages.js";
@@ -29,6 +31,7 @@ import { isParkAnswer } from "./park-run.js";
 import { PolicyContextRefusal, TrustedExecutionRefusal, legacyTrustedExecutionRefusal } from "./trusted-execution-refusal.js";
 import { AsyncResource } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import fs from "node:fs/promises";
 import os from "node:os";
 import { basename as pathBasename, dirname as pathDirname, join, resolve as resolvePath } from "node:path";
@@ -40,7 +43,7 @@ import { PhaseSwitchUnverifiedError, type PhaseSettings, type PhaseSwitchCause }
 import type { BaseAttestationHoldOutcome, PhaseSwitchHoldOutcome, MemoryIncarnation, MemoryParkReference, WorkerMemoryPressureResult } from "./protocol.js";
 import { BASE_ATTESTATION_HOLD_REASON, PHASE_SWITCH_HOLD_REASON, CAPABILITY_INFERENCE_EVIDENCE_FEATURE, CHECKPOINT_PUBLICATION_WITHHELD_FEATURE, PLAN_AGENT_SOURCE_FEATURE, REPO_AGENT_SOURCE_FEATURE, REPO_AGENT_SOURCE_HOLD_REASON } from "./protocol.js";
 import { PublicationContextLatch, publicationContextReason } from "./publication-context.js";
-import { RequestError, ReportPreconditionError, SpendLimitParkUnsupportedError, StateReportUnappliedError, isRunOwnershipLost, isTransient, isTransientStatus, HELD_PUBLICATION_FEATURE, CHECKPOINT_PUBLISH_TIMEOUT_MS, CREDENTIAL_SWITCH_HOLD_FEATURE, CLARIFICATION_REVISION_SETTLEMENT_FEATURE, FOLLOWUP_FINALIZE_ADMISSION_FEATURE, isFollowupFinalizeUnsupported } from "./client.js";
+import { RetainedHandoffSendError, RequestError, ReportPreconditionError, SpendLimitParkUnsupportedError, StateReportUnappliedError, isRunOwnershipLost, isTransient, isTransientStatus, HELD_PUBLICATION_FEATURE, CHECKPOINT_PUBLISH_TIMEOUT_MS, CREDENTIAL_SWITCH_HOLD_FEATURE, CLARIFICATION_REVISION_SETTLEMENT_FEATURE, FOLLOWUP_FINALIZE_ADMISSION_FEATURE, isFollowupFinalizeUnsupported } from "./client.js";
 import type { ClarificationSettlement } from "./protocol.js";
 import { RecoveryClosureLimitError, recoveryClosureLimitDetail, formatRecoveryDecodedLimit } from "./recovery-closure.js";
 import { MaintenanceBudget, RetainedSwitchSettlement } from "./maintenance-budget.js";
@@ -2932,6 +2935,18 @@ type ClaimCheckpointEvidence = Readonly<{ tip?: string; attestedSource?: string;
 
 interface RunFlight {
   evalLeadConfig?: LeadConfigReporter;
+  /** Issue #4158: whether the flight's first `running` report was APPLIED (the retained same-gate handoff is
+   *  admitted only on an unapplied `claimed` answer). Recorded once, at the phaseClone report. */
+  runningAckApplied?: boolean;
+  /** Issue #4158: the register nonce current when this flight registered; the custody authority's identity proof. */
+  registerNonce?: string;
+  /** Issue #4158: set while an admitted retained same-gate handoff has handed the gate back and not yet re-entered
+   *  recovery. The pre-recovery control arms (a later unit) read it. */
+  handoffUnrecovered?: boolean;
+  /** Issue #4158: the gateResumes entry the admitted handoff re-presents (copied; the map entry is consumed). */
+  handoffGateResume?: GateResume;
+  /** Issue #4158: the approve the handoff applied; handed to the executor as RunContext.resumedGateVerdict. */
+  handoffVerdict?: Extract<PlanVerdict, { kind: "approve" }>;
   /** Per-writer attribution behind preserveRecoveryClone, preserveSession and keepGuardedInventoryOpen. */
   readonly retention: FlightRetention;
   registrationToken?: symbol;
@@ -3839,6 +3854,11 @@ export interface RunnerOptions {
   shutdownPublishTimeoutMs?: number;
   /** Delay between local recovery capture / state-report attempts (capped at 30s). */
   recoveryRetryMs?: number;
+  /** Issue #4158: the ownership re-read interval of an admitted retained same-gate handoff's approval wait.
+   *  Default 15 s (inside the worker's heartbeat window). */
+  handoffOwnershipIntervalMs?: number;
+  /** Test seam: the steering channel's applied-receipt give-up deadline in ms. */
+  steeringReceiptDeadlineMs?: number;
   /** TEST-ONLY budget for the single ambiguous completion-hold ownership read. */
   completionHoldReconcileTimeoutMs?: number;
   /** TEST-ONLY (issue #3252): an independent wall-clock bound for enterPhaseSwitchHold's unknown-outcome
@@ -4041,6 +4061,13 @@ export class RunRunner {
    *  and the settler that drives the api settle for them. Disabled without a worker token. */
   private readonly settlement: SettlementJournal;
   private readonly settler: PredecessorSettler;
+  /** Issue #4158: the runner-owned custody authority, attached to the single WorkerClient at construction so the
+   *  client's maintenance dispatch, the recovery coordinator and the settler all consult the same instance. */
+  private readonly custody = new CustodyAuthority();
+  /** Issue #4158: how often an admitted retained same-gate handoff re-reads the run's ownership while it waits. */
+  private readonly handoffOwnershipIntervalMs: number;
+  /** Test seam: the steering channel's applied-receipt give-up deadline (default is the channel's own). */
+  private readonly steeringReceiptDeadlineMs: number | undefined;
   /** issue #1751 M2 review — runs `fn` in the async context captured when this runner was
    *  constructed (permit-free), not the caller's. A live settle is triggered from inside Codex
    *  permits and the mid-turn tick, where GitCache's AsyncLocalStorage boundary scope is active;
@@ -4259,6 +4286,12 @@ export class RunRunner {
     opts: RunnerOptions = {},
   ) {
     this.authority = opts.authority;
+    // Issue #4158: the production WorkerClient always defines this. The optional call only lets the
+    // many hand-built test stub clients (which never reach the retained handoff) keep constructing a
+    // runner; a stub without it simply carries no custody authority.
+    (this.client as { attachCustodyAuthority?: WorkerClient["attachCustodyAuthority"] }).attachCustodyAuthority?.(this.custody);
+    this.handoffOwnershipIntervalMs = Math.max(1, opts.handoffOwnershipIntervalMs ?? 15_000);
+    this.steeringReceiptDeadlineMs = opts.steeringReceiptDeadlineMs;
     this.terminalPreservationTestOverride = opts.terminalPreservationTestOverride;
     this.restoreIdentity = opts.restoreIdentity;
     this.independentRestore = opts.independentRestore !== false;
@@ -6802,6 +6835,7 @@ export class RunRunner {
     // pre-clone — is a requeue, so it stops being listed there too). Idempotent per run id.
     const registration = this.snapshotRegistry?.add(runId, claim.claim_generation ?? 0);
     flight.registrationToken = registration;
+    flight.registerNonce = this.client.registrationNonce();
     // Issue #3859: capture the registration epoch ONCE, synchronously after add(), and never re-read
     // it at send time (a later read could name a snapshot that already listed this run).
     if (this.snapshotRegistry) flight.registrationEpoch = this.snapshotRegistry.latestBuiltEpoch();
@@ -6954,6 +6988,22 @@ export class RunRunner {
       // report happens for this flight.
       if (err instanceof CredentialSwitchSignal && flight.steering?.cancelCommittedUnderWithheldSwitch()) {
         err = new Error("run cancelled");
+      }
+      // Issue #4158: while the retained same-gate handoff has not reached its applied running ACK, the gate belongs to the owner
+      // and the flight holds the guarded hold with no recovery, no clone and no provider. An owner pause (now, wall, disk), a
+      // disk or wall stop, a recovery-exhausted capture, a shutdown or a credential switch is then a CUSTODY STOP: no capture,
+      // no park or pause write, no finalize retirement, no switch write. A cancel and a claim fence keep their own arms (and
+      // precedence), and a definitive receipt failure or trusted-execution refusal keeps today's visible failed arm. A raw
+      // AbortError (the lifecycle's abort rethrown by a stop) is the same stop.
+      if (flight.handoffUnrecovered === true && !flight.steering.isCancelled() && flight.steering.claimFence() === undefined &&
+          !(err instanceof RetainedRecoveryStop) &&
+          (err instanceof PauseNowSignal || err instanceof DiskParkSignal || err instanceof DataVolumeFullError ||
+            err instanceof DataVolumeWaitShutdown || err instanceof TransientRecoveryError || err instanceof ServerWallParkedError ||
+            err instanceof CredentialSwitchSignal || flight.active?.shuttingDown === true || this.shuttingDownGlobal ||
+            (err instanceof Error && err.name === "AbortError"))) {
+        runLog.info("retained same-gate handoff: custody stop before recovery", {
+          run_id: runId, cause: err instanceof Error ? err.name : "error" });
+        err = new RetainedRecoveryStop({ cause: err });
       }
       // Issue #3767: the worker-shutdown interruption (checkpoint, diagnostic, batcher close, no
       // terminal report) is a closure so the spend-limit park handler can run the very same sequence
@@ -9849,7 +9899,9 @@ export class RunRunner {
       // Older-api fallback (D7): an older api's park touches NO custody (fact 13), so the worker
       // must first release its own exact-generation hold and require POSITIVE proof of an
       // exact-generation release before it dares park.
-      if (!(await this.releasePreCloneHoldWithProof(flight, gen, runLog, FORGE_PARK_COPY))) return "fail";
+      const released = await this.releasePreCloneHoldWithProof(flight, gen, runLog, FORGE_PARK_COPY);
+      if (released === "custody_stop") return "stop";
+      if (released === "fail") return "fail";
       // With proof, send the UNTYPED recovery_wait report; the flight reportState closure it routes
       // through (reportForgeParkAndDispatch) stamps claim_generation unconditionally (PRD #1247 M5b).
       const body: StateRequest = { status: "recovery_wait" };
@@ -9871,7 +9923,7 @@ export class RunRunner {
    * so nothing else would ever release it: a park that leaves it open keeps the worker
    * custody-held forever (recycle skipped, DeleteWorker refused). NO release_evidence: the
    * worker's release endpoint allowlists only publication/forge_no_output, and an older api need
-   * not accept the field; the proof is the echo. A throw or a missing proof returns false, and the
+   * not accept the field; the proof is the echo. A throw or a missing proof returns "fail", and the
    * caller takes today's failed path (never a park that could leak the hold).
    */
   private async releasePreCloneHoldWithProof(
@@ -9879,18 +9931,30 @@ export class RunRunner {
     gen: number | undefined,
     runLog: Logger,
     copy: PreCloneParkCopy,
-  ): Promise<boolean> {
+  ): Promise<"released" | "fail" | "custody_stop"> {
     let rel;
     try {
       // issue #2213: deliberately NOT gated on the residue quarantine: a pre-clone park has no source
       // to lose, and holding this custody open would strand the worker custody-held forever.
       rel = await this.client.releaseRecoveryCustody(flight.runId, gen);
     } catch (relErr) {
+      // Issue #4158: the custody authority refused this release (the run's guarded hold is protected at a newer
+      // generation, or the generation is lower or unknown): nothing was sent, so the hold is kept and the flight takes a
+      // custody stop, never the failed path.
+      if (relErr instanceof CustodyFenceRefusal) {
+        runLog.info(`${copy.log}: custody fence refused the release; custody kept, no failed report`, { run_id: flight.runId });
+        flight.preserveRecoveryClone = true;
+        flight.preserveSession = true;
+        flight.retainedLocalCustody = true;
+        flight.keepGuardedInventoryOpen = true;
+        await flight.batcher.close().catch(() => undefined);
+        return "custody_stop";
+      }
       runLog.warn(`${copy.log}: exact release call failed; taking the failed path (no park)`, {
         run_id: flight.runId,
         error: errMessage(relErr),
       });
-      return false;
+      return "fail";
     }
     const proven =
       gen !== undefined &&
@@ -9906,9 +9970,9 @@ export class RunRunner {
         holds_released: rel.holds_released,
         retained: rel.retained,
       });
-      return false;
+      return "fail";
     }
-    return true;
+    return "released";
   }
 
   /** Recheck higher-priority interruptions throughout the terminal-failure policy. */
@@ -10402,8 +10466,10 @@ export class RunRunner {
       guarded,
       detail: err.message,
     });
-    if (!guarded && !(await this.releasePreCloneHoldWithProof(flight, claim.claim_generation, runLog, DATA_VOLUME_PARK_COPY))) {
-      return "fail";
+    if (!guarded) {
+      const released = await this.releasePreCloneHoldWithProof(flight, claim.claim_generation, runLog, DATA_VOLUME_PARK_COPY);
+      if (released === "custody_stop") return "stop";
+      if (released === "fail") return "fail";
     }
     const body: StateRequest = typed
       ? { status: "recovery_wait", recovery_cause: "data_volume_full", claim_generation: claim.claim_generation }
@@ -14693,6 +14759,7 @@ export class RunRunner {
         onCancel: () => { this.observeCancellation(flight); },
         claimGeneration,
         now: this.steeringNow,
+        ...(this.steeringReceiptDeadlineMs === undefined ? {} : { receiptDeadlineMs: this.steeringReceiptDeadlineMs }),
       },
     );
     // Issue #4201: an applied in-place switch makes steering replace its (spent) cancel controller;
@@ -14899,7 +14966,13 @@ export class RunRunner {
           throw new RetainedRecoveryStop();
         if (steering.claimFence() !== undefined) throw new StaleClaimError();
         body = redactFailureReason(redactText, body);
-        const memory = flight.workerMemory;
+        // Issue #4158: the retained same-gate handoff's two flagged reports (S2 running, S3 awaiting_approval) are
+        // single sends the client checks against a frozen allowlist. They consume no registration epoch, build no
+        // checkpoint publication, never touch the pre-send snapshot phase or the memory hold, and take their phase
+        // changes only from an applied ACK below. Every other check of this choke point still applies to them.
+        const handoffReport = !checked && (body.require_no_switch_pending !== undefined || body.require_claimed_source !== undefined);
+        const handoffSessionId = handoffReport && body.require_claimed_source !== undefined ? body.session_id : undefined;
+        const memory = handoffReport ? undefined : flight.workerMemory;
         const memorySequence = memory && body.status !== undefined ? ++memory.stateSequence : undefined;
         const reportOrdinal = body.status !== undefined ? (flight.stateReportOrdinal = (flight.stateReportOrdinal ?? 0) + 1) : undefined;
         // Issue #3985: a clarification settlement keeps the awaiting_input hold until its ACK is
@@ -14979,7 +15052,7 @@ export class RunRunner {
         // status leaves the entry unchanged (removed by the terminal finally / requeue).
         if (flight.policyHold) return { applied: false };
         const phase = snapshotPhaseOf(body.status);
-        if (phase) this.snapshotRegistry?.setPhase(runId, phase);
+        if (phase && !handoffReport) this.snapshotRegistry?.setPhase(runId, phase);
         // PRD #1247 M5b: stamp the claim-lane generation on EVERY mutating report. This is the
         // single choke point every one of the ~71 report sites goes through (incl. the terminal
         // `failed` report), so the server's per-query fence engages uniformly. Additive/optional:
@@ -14996,20 +15069,22 @@ export class RunRunner {
         // phaseClone one, before any retained refusal). It is consumed here, before the send, so a
         // later iteration/progress `running` report never repeats it and a failed send is not replayed.
         let witnessEpoch: number | undefined;
-        if (!checked && body.status === "running" && flight.registrationEpoch !== undefined) {
+        if (!checked && !handoffReport && body.status === "running" && flight.registrationEpoch !== undefined) {
           witnessEpoch = flight.registrationEpoch;
           flight.registrationEpoch = undefined;
         }
         // Issue #4257: EVERY running report carries the diagnostic built from the CURRENT flight
         // state here, at send time (after the barriers above, inside the serialized chain slot for
         // chained reports), so a retried or reordered report never replays a stale fact.
-        const publication = !checked && body.status === "running" && body !== flight.iterationCancellationReport
+        const publication = !checked && !handoffReport && body.status === "running" && body !== flight.iterationCancellationReport
           ? this.buildCheckpointPublication(flight) : undefined;
         const transport = () => checked === "semantic"
           ? this.client.reportSemanticPlanGateState(runId, stamped, signal)
           : checked ? this.client.reportPlanCrossCheckGateState(runId, stamped, signal)
           : body === flight.iterationCancellationReport
             ? this.client.reportState(runId, stamped, signal, { iterationCancellation: true })
+            : handoffReport
+              ? this.client.reportState(runId, stamped, signal, handoffSessionId === undefined ? undefined : { retainedHandoffSessionId: handoffSessionId })
             : this.client.reportState(runId, stamped, signal, witnessEpoch === undefined && publication === undefined ? undefined : {
               ...(witnessEpoch === undefined ? {} : { registrationEpoch: witnessEpoch }),
               ...(publication === undefined ? {} : { checkpointPublication: publication.input }),
@@ -15066,6 +15141,38 @@ export class RunRunner {
           throw await this.freshPreReceiptRefused(flight, isFreshPreSeedAck(ack) ? "fresh_resume_pre_seed" : "report_not_applied");
         }
         if (ack.status === "cancelled") this.observeCancellation(flight);
+        // Issue #4158: the handoff's phase changes ride the applied ACK alone. awaiting_approval only at the gate
+        // revision the claim re-presented, with the flight's newest ordinal; running only for an applied running ACK.
+        if (handoffReport && ack.applied === true) {
+          const hm = flight.workerMemory;
+          // The registry entry is written only while this flight's registration still owns the run: a replacement entry (a newer
+          // token, or a re-registered worker's nonce) is never moved by this flight's late ACK.
+          const ownsEntry = (): boolean => flight.registrationToken !== undefined &&
+            this.snapshotRegistry?.currentRegistrationToken(runId) === flight.registrationToken &&
+            (flight.registerNonce === undefined || this.client.registrationNonce() === flight.registerNonce);
+          if (body.status === "awaiting_approval" && ack.status === "awaiting_approval" &&
+              ack.gateRevision !== undefined && ack.gateRevision === flight.handoffGateResume?.revision &&
+              flight.stateReportOrdinal === reportOrdinal) {
+            if (ownsEntry()) this.snapshotRegistry?.setPhase(runId, "awaiting_approval");
+            if (hm) {
+              hm.running = false;
+              hm.resumeReady = false;
+              hm.epochReady = false;
+              hm.revisionContext = undefined;
+              if (hm.context) hm.phaseToken = this.memoryRuntime!.commands.holdPhase(hm.context);
+            }
+          } else if (body.status === "running" && ack.status === "running") {
+            if (flight.stateReportOrdinal === reportOrdinal && ownsEntry()) this.snapshotRegistry?.setPhase(runId, "running");
+            if (hm) {
+              hm.running = true;
+              if (hm.phaseToken && this.memoryRuntime!.commands.releasePhase(hm.phaseToken)) hm.phaseToken = undefined;
+            }
+          }
+        }
+        // Issue #4158: ordinary running ACKs can lift custody. The handoff checks and lifts
+        // its exact admission entry itself before it enters recovery.
+        if (!checked && body.status === "running" && body.require_no_switch_pending !== true &&
+            ack.applied === true && ack.status === "running") this.liftCustodyOnRunningAck(flight);
         // Issue #4201: the ledger is cleaned up only at a terminal state (and keeps any entry still
         // sending or ambiguous for this generation); never while a switch could still be applying.
         if (this.credentialSwitchLedger && (body.status === "completed" || body.status === "failed") &&
@@ -15812,6 +15919,7 @@ export class RunRunner {
     // stop signal rather than clone-and-run on it.
     const runningAck = await reportState({ status: "running" });
     flight.runningAckStatus = runningAck.status;
+    flight.runningAckApplied = runningAck.applied === true;
     if (!runningAck.applied && runningAck.status !== undefined && TERMINAL_RUN_STATUSES.has(runningAck.status)) {
       runLog.info("first running report refused with a terminal status; stopping the phase clone", {
         run_id: runId,
@@ -16028,6 +16136,8 @@ export class RunRunner {
       await this.memoryReceiptHandoff(claim, flight, retainedJournal, receiptBare);
     }
     if (retainedJournal) {
+      // Issue #4158: an unchanged retained plan gate is handed back before any recovery or provider work.
+      await this.retainedSameGateHandoff(claim, flight);
       await this.recoverRetainedClaim(claim, flight, coordinates.key, retainedJournal);
       return;
     }
@@ -17963,7 +18073,7 @@ export class RunRunner {
           }
         };
         check();
-        const unsubscribe = steering.observeRevisionDispatchControl(() => {
+        const unsubscribe = steering.observeGateInputs(() => {
           try { check(); } catch (error) { control.abort(error); }
         });
         let permit!: () => boolean;
@@ -18874,7 +18984,10 @@ export class RunRunner {
       // resumed claim acts on before offering any plan. Only for an UNAPPROVED persisted plan (the
       // same condition that guards the channel's first read): a server-approved plan re-gated here
       // (its tree or session was lost) has no pending gate verdict to act on first.
-      ...(claim.plan_approved !== true
+      // Issue #4158: an admitted retained same-gate handoff already read the replayed backlog and took the
+      // approve itself; it wires no resumed-event taker and hands the approve to the executor as a verdict.
+      ...(flight.handoffVerdict !== undefined ? { resumedGateVerdict: flight.handoffVerdict } : {}),
+      ...(claim.plan_approved !== true && flight.handoffVerdict === undefined
         ? { takeResumedGateEvent: async (signal?: AbortSignal) => {
           const verdict = await this.takeResumedGateEvent(runId, steering, batcher, runLog, signal);
           if (verdict?.kind === "revise") flight.initialPlanningEligible = false;
@@ -19227,7 +19340,7 @@ export class RunRunner {
         // replayed approve read after it would approve a plan no human saw. Resolves at once once
         // delivered (an SDK claim already awaited it in takeResumedGateEvent).
         if (claim.eval_trial && !effectiveAutoApprove) throw new EvalTrialError("needs_human: approval_blocked");
-        if (claim.plan_approved !== true && !!claim.plan_md?.trim() && !effectiveAutoApprove)
+        if (claim.plan_approved !== true && !!claim.plan_md?.trim() && !effectiveAutoApprove && flight.handoffVerdict === undefined)
           await this.awaitResumedDelivery(runId, steering, batcher, runLog, checkedHuman ? steering.lifecycleSignal() : cancel.signal);
         const semanticReports = new WeakMap<StateRequest, PlanCrossCheckStateRequest>();
         const reportSemanticState = (body: StateRequest): Promise<StateAck> => {
@@ -20093,8 +20206,9 @@ export class RunRunner {
         // shares the gate path's recovery handling (transient read failure parks, definitive fails).
         // An owner policy continuation (preserve-only, owner Fresh, or fresh_from_saved_work) records its
         // guidance as a follow_up input, so the first provider turn must also wait for that first read.
-        if ((m4ResumeReviewedPlan && priorOwnerHistory.status === "complete" && priorOwnerHistory.entries.length > 0) ||
-            policyOwnerContinuation) {
+        if (flight.handoffVerdict === undefined &&
+            ((m4ResumeReviewedPlan && priorOwnerHistory.status === "complete" && priorOwnerHistory.entries.length > 0) ||
+            policyOwnerContinuation)) {
           await this.awaitResumedDelivery(runId, steering, batcher, runLog, cancel.signal);
         }
         // A prior quiescence/command receipt cannot settle newly admitted model work.
@@ -33321,6 +33435,359 @@ export class RunRunner {
     if (error instanceof FreshReconcileStop || error instanceof RetainedRecoveryStop || error instanceof StaleClaimError ||
         error instanceof ServerWallParkedError || flight.steering.isCancelled() || flight.active?.shuttingDown || this.shuttingDownGlobal) return error;
     return stop;
+  }
+
+  // --- Issue #4158: the retained same-gate handoff ------------------------------------------------------------------
+
+  private liftCustodyOnRunningAck(flight: RunFlight): boolean {
+    return this.custody.liftOnRunningAck({
+      runId: flight.runId, generation: flight.claimGeneration, registrationToken: flight.registrationToken,
+      registerNonce: flight.registerNonce,
+      currentRegistryToken: this.snapshotRegistry?.currentRegistrationToken(flight.runId),
+      currentNonce: this.client.registrationNonce(),
+    });
+  }
+
+  /**
+   * Issue #4158. A claim resuming an UNCHANGED retained plan gate (the server proved it retainable: the claim carries
+   * `resume_gate_retainable === true`) is handed the gate back without provider work: the worker re-presents the
+   * persisted gate once (S3), waits for a durable approval on this very worker, reports `running` only after it (S2)
+   * and then runs the ordinary retained recovery. Everything is local to this flight until that applied running ACK.
+   *
+   * Admission is exact (see {@link admitRetainedHandoff}); any doubt returns here with nothing changed and the claim
+   * takes today's path. After admission every refusal, divergence or unknown answer is a CUSTODY STOP: the flight
+   * throws {@link RetainedRecoveryStop}, which executeClaim ends with the clone, HOME, guarded inventory and the
+   * (still installed) custody entry kept and no failed report, exactly like any other retained-recovery stop. No
+   * custom stop path exists. The cancel, claim-fence and shutdown arms keep precedence through
+   * retainedLifecycleGuard; a definitive receipt failure or trusted-execution refusal keeps today's visible failed
+   * arm (reportGenericFailure keeps custody on a flight with retainedLocalCustody).
+   */
+  private async retainedSameGateHandoff(claim: ClaimResponse, flight: RunFlight): Promise<void> {
+    const admitted = await this.admitRetainedHandoff(claim, flight);
+    if (admitted === undefined) return;
+    const { runId, steering, batcher, runLog } = flight;
+    const { revision, generation } = admitted;
+    const hold = flight.prologueSwitchHold!;
+    const stop = (why: string): never => {
+      // Cancel, a claim fence and shutdown keep their own stops.
+      this.retainedLifecycleGuard(flight);
+      runLog.info("retained same-gate handoff: custody stop", { run_id: runId, reason: why });
+      throw new RetainedRecoveryStop();
+    };
+    const lifecycle = (): AbortSignal => this.retainedLifecycleSignal(flight);
+    // The identity admission verified is re-proven before every effect and after every await: the claim generation, the run's current
+    // registry token, the client's register nonce and the custody entry this admission installed must all still be the admitted ones.
+    const admittedToken = flight.registrationToken;
+    const admittedNonce = flight.registerNonce;
+    const custodyEntry = this.custody.entry(runId);
+    const intact = (): boolean => custodyEntry !== undefined && this.custody.isCurrent(custodyEntry) && flight.claimGeneration === generation &&
+      admittedToken !== undefined && this.snapshotRegistry?.currentRegistrationToken(runId) === admittedToken &&
+      admittedNonce !== undefined && this.client.registrationNonce() === admittedNonce;
+    const recheck = (why: string): void => { if (!intact()) stop(`${why}_identity_changed`); };
+    const readOwnership = async (): Promise<RunOwnershipResponse | undefined> => {
+      try {
+        return await this.getObservedRunOwnership(flight, lifecycle());
+      } catch (err) {
+        if (isRunOwnershipLost(err, runId)) throw err;
+        return undefined;
+      }
+    };
+    const requireOwnership = (own: RunOwnershipResponse | undefined, status: string, action: string): void => {
+      this.retainedLifecycleGuard(flight);
+      if (own === undefined || own.status !== status || own.claim_generation !== generation ||
+          own.claim_released !== false || own.gate_revision !== revision) stop(`${action}_ownership_diverged`);
+      recheck(`${action}_read`);
+    };
+    try {
+      // 1. Barrier: the replayed backlog must be read before anything is offered.
+      // A switch latched by the prologue hold never marks the first read delivered (the pending stamp drains no rows), so the
+      // barrier itself must end on the latch, not wait for a delivery that cannot come.
+      // awaitInitialDelivery deliberately ignores a PauseNowSignal abort and an AbortSignal.any fires only once, so a disk or owner
+      // pause would leave this wait deaf to a later latch or shutdown. The barrier therefore owns its end signal: it ends on the
+      // latch, on any abort of the lifecycle, the shared cancel, the terminal lifecycle or the worker shutdown, and substitutes
+      // a plain stop for a pause reason (pre-recovery pause, disk and shutdown are custody stops).
+      const ender = new AbortController();
+      const end = (reason: unknown): void => {
+        if (!ender.signal.aborted) ender.abort(reason instanceof Error && !(reason instanceof PauseNowSignal) ? reason : new RetainedRecoveryStop());
+      };
+      void hold.whenLatched().then(() => end(new CredentialSwitchSignal()));
+      const watched = [steering.lifecycleSignal(), flight.cancel.signal, steering.terminalLifecycleSignal(), this.shutdownSignal.signal];
+      const listeners = watched.map(signal => {
+        const fire = (): void => end(signal.reason);
+        if (signal.aborted) fire(); else signal.addEventListener("abort", fire, { once: true });
+        return () => signal.removeEventListener("abort", fire);
+      });
+      try {
+        await this.awaitResumedDelivery(runId, steering, batcher, runLog, ender.signal);
+      } catch (err) {
+        if (err instanceof TransientRecoveryError) stop("delivery_unreadable");
+        this.retainedLifecycleGuard(flight);
+        throw err;
+      } finally {
+        for (const remove of listeners) remove();
+      }
+      this.retainedLifecycleGuard(flight);
+      if (hold.latched()) stop("switch_latched");
+      if (steering.sawLegacyInputs()) stop("legacy_inputs");
+      const pending = steering.peekHandoffEvent(revision);
+      if (pending?.kind === "revise" || steering.hasCurrentRevise()) {
+        batcher.emit({ kind: "status", agent: "worker", payload: {
+          text: "a plan revision is queued for this gate; leaving the retained plan gate to the next claim" } });
+        // Known limit: while the row stays claimed the next claim's legacy retained recovery also stops before the executor can
+        // take the revise (it needs running), so later reclaims can repeat this stop until the owner acts. Revision-only handling
+        // at a claimed gate is a follow-up.
+        stop("revise_pending");
+      }
+      if (pending?.kind === "reject") {
+        requireOwnership(await readOwnership(), "claimed", "reject");
+        if (hold.latched()) stop("switch_latched");
+        if (steering.peekHandoffEvent(revision)?.kind !== "reject") stop("reject_unreadable");
+        const verdict = steering.takeResumedGateEvent();
+        if (verdict?.kind === "reject") throw new PlanRejectedError(verdict.reason, verdict.sourceGateRevision);
+        stop("reject_unreadable");
+      }
+      // 2. Present the unchanged gate once. The body is the builder's alone and must survive redaction unchanged.
+      const body = retainedHandoffReport(claim);
+      if (body === undefined) stop("report_unbuildable");
+      if (!isDeepStrictEqual(redactStrings(body, flight.redactText), body)) stop("report_redaction");
+      recheck("presentation");
+      const presented = await flight.reportState(body!, lifecycle());
+      if (!(presented.applied === true && presented.status === "awaiting_approval" && presented.gateRevision === revision))
+        stop("presentation_unconfirmed");
+      recheck("presented");
+      this.closeParkCharge(runId);
+      this.openQuestionIds.delete(runId);
+      steering.setGateRevision(revision);
+      this.gatedRuns.add(runId);
+      let deadlineAt: number | undefined;
+      if (this.planApprovalTimeoutMs > 0) {
+        deadlineAt = this.gateDeadlines.get(runId);
+        if (deadlineAt === undefined) {
+          deadlineAt = Date.now() + this.planApprovalTimeoutMs;
+          this.gateDeadlines.set(runId, deadlineAt);
+        }
+      }
+      // 3. Wait for a bound approve (or an end of the gate).
+      const ended = await this.awaitHandoffGate(flight, hold, generation, revision, deadlineAt);
+      this.retainedLifecycleGuard(flight);
+      if (ended !== "approve" && ended !== "reject" && ended !== "timeout") stop("gate_wait_ended");
+      recheck("gate_wait");
+      // The wait polls ownership on an interval, so a heartbeat can have readopted the row to running since the last read and an
+      // approve, a reject or the deadline can win the wait before the next poll. One fresh read runs BEFORE any verdict acts (and
+      // before the approve's take, so take, check and commit stay synchronous): a run no longer at this presented gate at this
+      // claim is a custody stop, never a failed report.
+      requireOwnership(await readOwnership(), "awaiting_approval", ended);
+      // The owner deadline on the handoff route is a custody stop, never a failed report: the api admits a failed report
+      // carrying expected_gate_revision only under a stamped plan_rejected stop (workersvc SetRunState), which a timer never
+      // supplies. Custody, clone and hold stay; the next reclaim re-presents the gate.
+      if (ended === "timeout") stop("handoff_deadline_custody_stop");
+      if (ended === "reject") {
+        const verdict = steering.takeResumedGateEvent();
+        if (verdict?.kind === "reject") throw new PlanRejectedError(verdict.reason, verdict.sourceGateRevision);
+        stop("reject_unreadable");
+      }
+      // 4. Approve: take, check and commit in one tick; the verdict acts only on a durable APPLIED.
+      const taken = steering.takeHandoffApprove();
+      if (taken === undefined || taken.verdict.kind !== "approve") {
+        if (taken !== undefined) steering.releaseHandoffApprove(taken.id);
+        stop("approve_untakable");
+      }
+      const approve = taken!;
+      if (steering.isCancelled() || steering.claimFence() !== undefined || hold.latched() || steering.hasCurrentRevise() || !intact()) {
+        steering.releaseHandoffApprove(approve.id);
+        stop("approve_precheck");
+      }
+      steering.commitHandoffApprove(approve.id);
+      try {
+        await steering.awaitReceiptSettlement(lifecycle());
+      } catch (err) {
+        // A DEFINITIVE give-up (the api refused the APPLIED) keeps today's visible failed arm. A non-definitive give-up (a
+        // deadline or attempt bound, InputReceiptError.definitive false) is uncertain: the APPLIED may still commit, so it is a custody stop. Cancel,
+        // a claim fence and shutdown keep precedence over both.
+        // steering aborts its lifecycle BEFORE it rejects the waiters, so the give-up usually arrives wrapped in ReceiptWaitInterrupted.
+        const given = isInputReceiptError(err) ? err
+          : err instanceof Error && err.name === "ReceiptWaitInterrupted" && isInputReceiptError((err as { interruption?: unknown }).interruption)
+            ? (err as { interruption?: unknown }).interruption : undefined;
+        const live = !steering.isCancelled() && steering.claimFence() === undefined && !flight.active?.shuttingDown && !this.shuttingDownGlobal;
+        if (live && given !== undefined) {
+          if ((given as { definitive?: boolean }).definitive !== true) stop("receipt_unconfirmed");
+          throw given;
+        }
+        this.retainedLifecycleGuard(flight);
+        if (err instanceof Error && err.name === "ReceiptWaitInterrupted") stop("receipt_wait_interrupted");
+        throw err;
+      }
+      recheck("receipt");
+      const outcome = steering.handoffApproveOutcome(approve.id);
+      this.retainedLifecycleGuard(flight);
+      if (outcome !== "active") stop(`approve_${outcome}`);
+      steering.closeGate("approve");
+      this.gateDeadlines.delete(runId);
+      this.gatedRuns.delete(runId);
+      this.gateResumes.delete(runId);
+      this.settleGateVerdict(flight, approve.verdict, undefined, false);
+      if (hold.latched()) stop("switch_latched");
+      recheck("running");
+      // S2: running, only after the durable approval.
+      const running = await flight.reportState({ status: "running", require_no_switch_pending: true }, lifecycle());
+      if (!(running.applied === true && running.status === "running")) stop("running_unconfirmed");
+      // Only a lift of this flight's exact admission entry on this ACK authorizes recovery.
+      // A replacement entry or a terminal sweep while the ACK was in flight stops this flight.
+      if (!intact() || !this.liftCustodyOnRunningAck(flight) || this.custody.isProtected(runId)) stop("custody_lift_refused");
+      flight.runningAckStatus = "running";
+      flight.handoffVerdict = approve.verdict as Extract<PlanVerdict, { kind: "approve" }>;
+      flight.handoffUnrecovered = false;
+    } catch (err) {
+      // Anything the api or the transport refused of a flagged report, a latched or tripped switch and a disk stop
+      // are custody stops, never a failure or a park.
+      if (err instanceof RetainedHandoffSendError || err instanceof CredentialSwitchSignal || err instanceof DiskParkSignal ||
+          isRunOwnershipLost(err, runId)) stop(err instanceof Error ? err.name : "error");
+      throw err;
+    }
+  }
+
+  /**
+   * The exact admission of the retained same-gate handoff. Returns the gate it re-presents, or undefined with nothing
+   * changed (the claim then takes today's path, C1 readoption included). Admitted means the custody authority protects
+   * the verified guarded hold, the custody flags are set and handoffUnrecovered is on; no await sits between the last
+   * identity re-check and that install.
+   */
+  private async admitRetainedHandoff(claim: ClaimResponse, flight: RunFlight): Promise<{ revision: number; generation: number } | undefined> {
+    const { runId, steering } = flight;
+    const generation = flight.claimGeneration;
+    const resume = this.gateResumes.get(runId);
+    const token = flight.registrationToken;
+    const nonce = this.client.registrationNonce();
+    if (flight.restoreRoute !== undefined || flight.restorePredecessor !== undefined || flight.memoryReceipt !== undefined ||
+        claim.eval_trial !== undefined && claim.eval_trial !== null || flight.freshResume !== undefined) return undefined;
+    if (flight.prologueSwitchHold === undefined) return undefined;
+    // C1: only a first running ACK of an UNAPPLIED `claimed` row is eligible; a readopted-to-running row never is.
+    if (flight.runningAckApplied !== false || flight.runningAckStatus !== "claimed") return undefined;
+    if (claim.resume_phase !== "awaiting_approval" || claim.plan_approved === true || claim.semantic_planning !== undefined ||
+        claim.resume_gate_retainable !== true || claim.auto_approve === true ||
+        !(claim.plan_cross_check_gated === true || claim.plan_cross_check_required === true)) return undefined;
+    if (isCodexBoundClaim(claim) || flight.executor.resumesAtGate !== true || flight.executor.consumesResumedGateVerdict !== true) return undefined;
+    if (resume === undefined || resume.presentationId === undefined || this.gatedRuns.has(runId) ||
+        resume.presentationId !== claim.resume_gate_presentation_id || resume.revision !== claim.resume_gate_revision) return undefined;
+    if (!Number.isSafeInteger(generation) || generation <= 0 || !this.client.protocolFeatures.includes(GATE_REVISION_FEATURE) ||
+        !this.client.hasHeldPublicationV2()) return undefined;
+    if (!nonce || token === undefined || flight.registerNonce !== nonce || retainedHandoffReport(claim) === undefined) return undefined;
+    const revision = resume.revision;
+    const same = (): boolean => flight.claimGeneration === generation && token !== undefined &&
+      this.snapshotRegistry?.currentRegistrationToken(runId) === token && this.client.registrationNonce() === nonce &&
+      !steering.isCancelled() && steering.claimFence() === undefined && flight.active?.shuttingDown !== true && !this.shuttingDownGlobal &&
+      this.gateResumes.get(runId) === resume && !this.gatedRuns.has(runId);
+    const signal = this.retainedLifecycleSignal(flight);
+    let exact: { holdId: string; repoId: string };
+    try {
+      const own = await this.getObservedRunOwnership(flight, signal);
+      if (!same() || own.status !== "claimed" || own.claim_generation !== generation || own.claim_released !== false ||
+          own.inventory_guarded !== true || own.gate_revision !== revision || own.cancellation_requested === true ||
+          (own.hold_reason !== null && own.hold_reason !== undefined)) return undefined;
+      // C2: the hold the claim inserted at G is the only bootstrap, found in the listing and then verified exactly.
+      const listing = await this.client.listRecoveryHolds(runId, signal);
+      if (!same() || listing?.run_id !== runId || !Array.isArray(listing.holds)) return undefined;
+      const guarded = listing.holds.filter(hold => hold?.generation === generation && hold.inventory_guarded === true);
+      if (guarded.length !== 1 || typeof guarded[0]!.hold_id !== "string") return undefined;
+      const expected = { holdId: guarded[0]!.hold_id, repoId: claim.repo.id };
+      const hold = await this.client.getExactRecoveryHold(runId, generation, expected, signal);
+      if (!same() || hold === undefined || hold.state !== "open" || hold.hold_id !== expected.holdId || hold.repo_id !== expected.repoId ||
+          hold.run_id !== runId || hold.generation !== generation || hold.live_run_id !== runId ||
+          hold.live_worker_id !== hold.original_worker_id || hold.current_claim_generation !== generation ||
+          hold.claim_released !== false || hold.run_status !== "claimed") return undefined;
+      exact = expected;
+    } catch (err) {
+      flight.runLog.debug?.("retained same-gate handoff: admission read failed; not admitted", { run_id: runId, error: errMessage(err) });
+      return undefined;
+    }
+    // Re-checked synchronously with the install: no await between.
+    if (!same()) return undefined;
+    try {
+      this.custody.protect({ runId, generation, registrationToken: token!, registerNonce: nonce, holdId: exact.holdId, repoId: exact.repoId });
+    } catch (err) {
+      // A lower-generation bootstrap never downgrades the installed protection, which stays; this flight takes today's path.
+      flight.runLog.warn("retained same-gate handoff: custody entry refused; handoff not admitted", { run_id: runId, error: errMessage(err) });
+      return undefined;
+    }
+    flight.preserveRecoveryClone = true;
+    flight.preserveSession = true;
+    flight.keepGuardedInventoryOpen = true;
+    flight.retainedLocalCustody = true;
+    flight.handoffUnrecovered = true;
+    flight.handoffGateResume = resume;
+    flight.runLog.info("retained same-gate handoff admitted", { run_id: runId, generation, gate_revision: revision });
+    return { revision, generation };
+  }
+
+  /**
+   * The handoff's approval wait: ends on the first of an approve, a reject, a cancel, a queued revise, a latched
+   * credential switch, an ownership divergence (re-read every handoffOwnershipIntervalMs: status other than
+   * awaiting_approval at this generation and gate revision, or a released claim), the lifecycle ending, or the
+   * owner deadline. whenLatched() is raced here and never awaited alone (it stays pending when the hold closes
+   * without a latch). Never rejects; it consumes nothing.
+   */
+  private awaitHandoffGate(
+    flight: RunFlight, hold: NonNullable<RunFlight["prologueSwitchHold"]>, generation: number, revision: number,
+    deadlineAt: number | undefined,
+  ): Promise<"approve" | "reject" | "timeout" | "stop"> {
+    const { steering, runId } = flight;
+    const lifecycle = this.retainedLifecycleSignal(flight);
+    return new Promise(resolve => {
+      const stopRead = new AbortController();
+      // One combined signal for every ownership read (a per-iteration AbortSignal.any would accumulate dependents).
+      const readSignal = AbortSignal.any([lifecycle, stopRead.signal]);
+      let over = false;
+      let timer: NodeJS.Timeout | undefined;
+      let unobserve = (): void => undefined;
+      const end = (result: "approve" | "reject" | "timeout" | "stop"): void => {
+        if (over) return;
+        over = true;
+        unobserve();
+        if (timer) clearTimeout(timer);
+        lifecycle.removeEventListener("abort", onAbort);
+        stopRead.abort();
+        resolve(result);
+      };
+      const onAbort = (): void => end("stop");
+      const check = (): void => {
+        if (over) return;
+        // An already-aborted lifecycle never fires its listener: a shutdown between the S3 response and the attach lands here.
+        if (lifecycle.aborted || steering.sawLegacyInputs() || steering.isCancelled() || steering.claimFence() !== undefined || hold.latched()) return end("stop");
+        const event = steering.peekHandoffEvent(revision);
+        if (event === undefined) return;
+        end(event.kind === "approve" ? "approve" : event.kind === "reject" ? "reject" : "stop");
+      };
+      unobserve = steering.observeGateInputs(check);
+      lifecycle.addEventListener("abort", onAbort, { once: true });
+      void hold.whenLatched().then(() => end("stop"));
+      if (deadlineAt !== undefined) {
+        timer = setTimeout(() => end("timeout"), Math.max(0, deadlineAt - Date.now()));
+        timer.unref?.();
+      }
+      const sleep = (ms: number): Promise<void> => new Promise(done => {
+        const onStop = (): void => { clearTimeout(t); done(); };
+        // The listener leaves with the timer, so a long wait holds one listener, not one per interval.
+        const t = setTimeout(() => { stopRead.signal.removeEventListener("abort", onStop); done(); }, ms);
+        t.unref?.();
+        stopRead.signal.addEventListener("abort", onStop, { once: true });
+      });
+      void (async () => {
+        while (!over) {
+          await sleep(this.handoffOwnershipIntervalMs);
+          if (over) return;
+          try {
+            const own = await this.getObservedRunOwnership(flight, readSignal);
+            if (over) return;
+            if (own.status !== "awaiting_approval" || own.claim_generation !== generation || own.claim_released === true ||
+                (own.gate_revision !== undefined && own.gate_revision !== revision)) return end("stop");
+          } catch (err) {
+            if (isRunOwnershipLost(err, runId)) return end("stop");
+            // An unreadable ownership is unknown, not a divergence: keep waiting (the S2 fence is the backstop).
+          }
+        }
+      })();
+      check();
+    });
   }
 
   /** At most three durably precharged iterations per server recovery episode.

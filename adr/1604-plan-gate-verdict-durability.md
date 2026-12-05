@@ -230,6 +230,22 @@ still follow the existing presentation/disposal rules. This amendment neither
 authorizes cross-worker takeover nor changes claimant/custody admission
 ([ADR-4476](4476-codex-claim-provenance.md)).
 
+## Amendment 2026-12-01: retained same-gate handoff (#4158, partial)
+
+A claim that resumes an unchanged, unapproved cross-check human gate on the legacy retained
+route can re-present the same gate at the same revision and wait for a bound approve (full
+ordering, S1 to S3, custody authority and residuals in
+[ADR-1795](1795-gate-revision-bound-verdicts.md#amendment-2026-12-01-retained-same-gate-handoff-4158-partial)).
+This ADR's rule is unchanged and is the boundary the handoff keeps: an approve acts only when
+its effect is durable. The worker takes the bound approve, commits it, waits for receipt
+settlement and acts only on an *active* APPLIED outcome; an inactive or uncertain outcome closes
+nothing, leaves revises pending, reports no `running` and enters no provider turn (a custody
+stop). A bound reject at the handoff is taken and fails the run. A revise keeps precedence over
+a buffered approve and is left queued for the next claim; preparing that revise at the handoff
+is not built. During a mixed-version roll, a legacy consume-on-read approve that arrives during
+the handoff wait cannot be withdrawn: the flight stops with custody kept and the owner approves
+again. #4158 stays open for the deferred shapes listed in ADR-1795.
+
 ## Consequences and residuals
 
 - **Older consume-on-read api.** That api applies every row as soon as it returns it. A stale

@@ -864,6 +864,11 @@ func run() error {
 		// its state at the next start (claimed: failed_definite, sending: ambiguous) and never sent
 		// twice. The scheduler (quiet-hours flush, decision retry) stays off without it.
 		slacksvc.WithBootID(uuid.New()),
+		// PRD #4850 M2: the daily digest reads the owner's open decisions and 7-day usage through the
+		// same request-free viewer reads as the App Home. Without it the scheduler selects no digest.
+		// The source's run reader is bound by SetHandler below, before slackNotifier.Run starts the
+		// scheduler (which exists only inside Run), so no digest read precedes the binding.
+		slacksvc.WithDigestSource(slackHomeSrc),
 	)
 	// Live run card (PRD #4845): an inbound gate or answer, and a Slack link confirmation, mark the
 	// run for the card writer. All three are non-blocking.
@@ -1337,9 +1342,11 @@ func run() error {
 	// to what the card projects (PRD #4845). Set before slackNotifier.Run starts the card writer.
 	slackNotifier.SetRunCardSource(slackCardSource{h: h, q: q})
 	// The Slack App Home reads its owner's runs, open decisions and usage through the handler's
-	// request-free viewer methods (PRD #4848). Bound before slackHome.Run starts, so the first Home
-	// read already has its reader; the handler's link-change hook (the manual override and account
-	// (de)activation) is set before the server accepts a request.
+	// request-free viewer methods (PRD #4848), and the daily digest (WithDigestSource above) reads
+	// the same decisions and usage through this one source. Bound before slackHome.Run and
+	// slackNotifier.Run start (the digest scheduler exists only inside Run), so the first Home or
+	// digest read already has its reader; the handler's link-change hook (the manual override and
+	// account (de)activation) is set before the server accepts a request.
 	slackHomeSrc.SetHandler(h)
 	h.SetSlackLinkChangedHook(slackHome.LinkChanged)
 	// External issue tracker connections and the repo link (PRD #4173 M4). The link and

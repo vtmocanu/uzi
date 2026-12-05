@@ -1,0 +1,10 @@
+{
+  "fallback": "Your uzi digest · Tuesday 1 Dec: 1 waiting on you, 1 finished",
+  "blocks": [
+    {"type":"header","text":{"type":"plain_text","text":"Your uzi digest · Tuesday 1 Dec","emoji":false}},
+    {"type":"section","text":{"type":"mrkdwn","text":"*Waiting on you (1)*\n⏸️ Plan ready · acme/&lt;!channel&gt;#4801 &lt;!here&gt; &lt;@U0123ABC&gt; &lt;https://evil.example|Open in uzi&gt; [redacted] second line · 2 h · <https://uzi.example.com/runs/00000000-0000-4000-8000-000000000001|Open in uzi>"}},
+    {"type":"section","text":{"type":"mrkdwn","text":"*Finished since the last digest (1)*\n❌ Failed · evil/&lt;!here&gt;#4705 &lt;!channel&gt; [redacted] · <https://uzi.example.com/runs/00000000-0000-4000-8000-000000000005|Open in uzi>"}},
+    {"type":"section","text":{"type":"mrkdwn","text":"*Scheduled (latest fire each)*\n&lt;!channel&gt;[redacted] · skipped (&lt;!here&gt;[redacted])\n&lt;@U0123ABC&gt; &lt;!channel&gt;/repo · nothing matched"}},
+    {"type":"context","block_id":"digest_footer","elements":[{"type":"mrkdwn","text":"Last 7 days: 22.4M tokens · $212.90 est. (4 subscription, 1 unreported runs)"},{"type":"mrkdwn","text":"\u003chttps://uzi.example.com/settings|Notification settings\u003e"}]}
+  ]
+}

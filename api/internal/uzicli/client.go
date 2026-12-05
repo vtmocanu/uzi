@@ -277,11 +277,13 @@ type Client interface {
 	// GetMySlackPrefs reads the caller's Slack notification preferences (PRD #4849):
 	// GET /api/me/slack/prefs. RequireUser, so a uzc_ token reaches it. A server that predates the
 	// route answers 404 (ExitNotFound).
-	GetMySlackPrefs(ctx context.Context) (apitypes.SlackNotifyPrefsDTO, error)
+	// The reply says whether the server sent digest_at (SlackPrefsReply.DigestReported), which a
+	// server that predates the daily digest (#4850 M2) does not.
+	GetMySlackPrefs(ctx context.Context) (SlackPrefsReply, error)
 	// SetMySlackPrefs saves a partial update of the caller's Slack notification preferences:
 	// PUT /api/me/slack/prefs. Only the non-nil fields of req are sent; the server keeps the stored
 	// value for an omitted class and answers the effective preferences. An admin_ro token gets 403.
-	SetMySlackPrefs(ctx context.Context, req SlackPrefsUpdate) (apitypes.SlackNotifyPrefsDTO, error)
+	SetMySlackPrefs(ctx context.Context, req SlackPrefsUpdate) (SlackPrefsReply, error)
 	ListRepos(ctx context.Context) ([]apitypes.RepoDTO, error)
 	// DeleteRepo removes a single repo: DELETE /api/repos/{id}, 204 on success
 	// (PRD #357 M3). The server only removes a DISABLED repo and refuses one that
