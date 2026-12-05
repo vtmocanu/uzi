@@ -30,6 +30,9 @@ describe("closing directive flagged before the first routine checkpoint publish 
       assert.ok(hasFull(turn.followUp!, sha));
       assert.match(turn.followUp!, /attempt 1 of 2/);
       assert.ok(!/Fix the thing/.test(turn.followUp!), "no commit text in the follow-up");
+      // The recipe acts only on the run branch at the tip the worker proved.
+      assert.ok(turn.followUp!.includes(`test "$(git symbolic-ref --quiet --short HEAD)" = '${s.ctx.branch}'`), turn.followUp);
+      assert.ok(turn.followUp!.includes(`test "$(git rev-parse HEAD)" = "${sha}"`), turn.followUp);
       const fixed = amend(s.ctx.worktreePath, REFS(s.iid));
       s.elapse();
       assert.equal(await s.tick(), "published");
@@ -79,11 +82,35 @@ describe("closing directive flagged before the first routine checkpoint publish 
       assert.equal(await s.tick(), "closing_directive_pending");
       assert.equal((await s.midRun()).action, "remediate");
       assert.equal(s.f.closingDirective.attempts, 2);
+      // The second turn is still in the lead's hands: a tick holds instead of releasing the unmodified branch.
+      s.elapse();
+      assert.equal(await s.tick(), "closing_directive_pending", "the last offered turn is outstanding");
+      assert.deepEqual(s.uploads, []);
+      assert.deepEqual(lines(await s.feed(), /exhausted/), []);
+      // The next boundary judges after the last opportunity: exhausted, nothing more to offer.
+      assert.equal((await s.midRun()).action, "proceed");
+      assert.equal(s.f.closingDirective.attempts, 2);
       s.elapse();
       assert.equal(await s.tick(), "published", "attempts exhausted: the withholding is lifted");
       assert.deepEqual(s.uploads, [sha]);
       const feed = await s.feed();
       assert.equal(lines(feed, /reword attempts exhausted \(2 of 2\)/).length, 1, JSON.stringify(feed));
+    });
+  });
+
+  it("T5b: a reword turn handed over at the done gate with no prior hold reports through the publish-outcome path, and a confirmed checkpoint then reports recovery", async () => {
+    await scenario({}, async (s) => {
+      const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+      assert.equal((await s.done()).action, "remediate");
+      assert.equal(lines(await s.feed(), /closing-directive reword requested for 1 commit\(s\).*attempt 1 of 2/).length, 1);
+      const fixed = amend(s.ctx.worktreePath, REFS(s.iid));
+      assert.equal((await s.done()).action, "proceed");
+      s.elapse();
+      await s.ctx.checkpoint!({ reap: true, sink: "done_checkpoint" });
+      assert.deepEqual(s.uploads, [fixed]);
+      assert.notEqual(fixed, sha);
+      const feed = await s.feed();
+      assert.equal(lines(feed, /checkpoint publishing recovered — published to origin/).length, 1, JSON.stringify(feed));
     });
   });
 
@@ -246,6 +273,52 @@ describe("hold budget (#5042)", () => {
       assert.equal(await s.tick(), "published", "the next routine publish releases the pending hit");
       assert.deepEqual(s.uploads, [sha]);
       assert.match((await s.feed()).join("\n"), /\(hold_budget\)/);
+    });
+  });
+
+  it("T14g: a budget that runs out during the abbreviation lookup lifts (hold_budget): no attempt, no follow-up, no attempt line", async () => {
+    const g = git as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    const real = g.shortShas!.bind(git);
+    try {
+      await scenario({ tickRig: true }, async (s) => {
+        const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+        commitMsg(s.ctx.worktreePath, "b.txt", REFS(s.iid));
+        s.elapse();
+        assert.equal(await s.tick(), "closing_directive_pending");
+        g.shortShas = async (...a) => { s.clock.t += CLOSING_HOLD_MAX_MS; return real(...a); };
+        assert.equal((await s.midRun()).action, "proceed", "the linear shape needs the abbreviation lookup");
+        assert.equal(s.f.closingDirective.attempts, 0);
+        assert.equal(s.f.closingDirective.trigger, undefined);
+        assert.ok(s.f.closingDirective.released.has(sha));
+        const feed = await s.feed();
+        assert.match(feed.join("\n"), /\(hold_budget\)/);
+        assert.deepEqual(lines(feed, /reword requested/), []);
+      });
+    } finally {
+      g.shortShas = real;
+    }
+  });
+
+  it("T14h: a sink publish confirmation leaves the shared hold budget alone; the next confirmed routine publish resets it", async () => {
+    await scenario({ tickRig: true }, async (s) => {
+      const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+      s.elapse();
+      assert.equal(await s.tick(), "closing_directive_pending");
+      const since = s.f.closingDirective.heldSince;
+      assert.equal(s.f.closingDirective.heldPublishes, 1);
+      const sink = await (s.r as unknown as {
+        captureRecoveryRestorePoint: (c: unknown, f: unknown, l: unknown, site: string) => Promise<{ published: boolean }>;
+      }).captureRecoveryRestorePoint(s.claim, s.f, (s.f as unknown as { runLog: unknown }).runLog, "recovery_capture");
+      assert.equal(sink.published, true);
+      assert.deepEqual(s.uploads, [sha]);
+      assert.equal(s.f.closingDirective.heldPublishes, 1, "a sink confirmation does not reset the budget");
+      assert.equal(s.f.closingDirective.heldSince, since);
+      const next = commitMsg(s.ctx.worktreePath, "b.txt", REFS(s.iid));
+      s.elapse();
+      assert.equal(await s.tick(), "published");
+      assert.equal(s.uploads.at(-1), next);
+      assert.equal(s.f.closingDirective.heldPublishes, 0, "a confirmed routine publish resets it");
+      assert.equal(s.f.closingDirective.heldSince, undefined);
     });
   });
 

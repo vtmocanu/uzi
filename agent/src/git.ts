@@ -24550,21 +24550,39 @@ export class GitCache {
 
   /**
    * issue #5042 — every commit object the run clone can see (its own and its alternates), as a
-   * sorted index of 20-byte object ids, read as the runner uid. Null on any failure: git without
-   * `cat-file --filter`, a timeout, output over the buffer limit or a line that is not a SHA-1.
+   * sorted index of 20-byte object ids, read as the runner uid. `cat-file --filter` (git 2.50 and
+   * later) lists only commits; when that form fails (an older git) the type-annotated listing is read
+   * and the commit lines are kept here, under the same runner uid, environment, timeout and buffer.
+   * Null on any failure: a timeout, output over the buffer limit or a line that is not a SHA-1.
+   * `skipFilterForm` makes the fallback the only attempt (tests, to cover an older git).
    */
-  async commitObjectSnapshot(clonePath: string, opts: { timeoutMs?: number } = {}): Promise<CommitObjectIndex | null> {
-    try {
-      const out = await this.runGitAsRunner(clonePath, [
-        "cat-file", "--batch-all-objects", "--batch-check=%(objectname)", "--filter=object:type=commit", "--unordered",
-      ], { timeoutMs: opts.timeoutMs ?? 60_000, env: { ...NO_REPLACE_ENV, GIT_ALLOW_PROTOCOL: RUNNER_GIT_NO_PROTOCOL } });
+  async commitObjectSnapshot(clonePath: string, opts: { timeoutMs?: number; skipFilterForm?: boolean } = {}): Promise<CommitObjectIndex | null> {
+    const run = (args: string[]): Promise<string> => this.runGitAsRunner(clonePath, ["cat-file", "--batch-all-objects", ...args, "--unordered"],
+      { timeoutMs: opts.timeoutMs ?? 60_000, env: { ...NO_REPLACE_ENV, GIT_ALLOW_PROTOCOL: RUNNER_GIT_NO_PROTOCOL } });
+    // The complete output lines, or null for output that does not end in a newline.
+    const linesOf = (out: string): string[] | null => {
       const lines = out.split("\n");
-      if (lines.pop() !== "" && out !== "") return null;
+      return lines.pop() !== "" && out !== "" ? null : lines;
+    };
+    try {
+      let names: string[] | null | undefined;
+      if (!opts.skipFilterForm) {
+        try {
+          names = linesOf(await run(["--batch-check=%(objectname)", "--filter=object:type=commit"]));
+        } catch (err) {
+          if (isCheckpointBoundaryFailure(err)) throw err;
+        }
+      }
+      if (names === undefined) {
+        const typed = linesOf(await run(["--batch-check=%(objecttype) %(objectname)"]));
+        names = typed === null ? null : typed.filter((l) => l.startsWith("commit ")).map((l) => l.slice("commit ".length));
+      }
+      if (names === null) return null;
       // Lowercase hex sorts like the raw bytes, so sort the lines and write each into one buffer.
-      lines.sort();
-      const oids = Buffer.alloc(lines.length * 20);
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i]!;
+      names.sort();
+      const oids = Buffer.alloc(names.length * 20);
+      for (let i = 0; i < names.length; i++) {
+        const line = names[i]!;
         if (!SHA40_RE.test(line)) return null;
         oids.write(line, i * 20, 20, "hex");
       }

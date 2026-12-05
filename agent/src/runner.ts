@@ -3628,6 +3628,12 @@ interface ClosingDirectiveState {
   uploadOverflow: boolean;
   /** The hits a held publish is waiting on (pending reword). */
   trigger?: { shas: string[] };
+  /**
+   * A reword turn was handed to the lead and the consumer has not judged since: the lead may still be
+   * rewording, so the withholding stays even after the last attempt was spent. Cleared by the next consumer
+   * judgement (exhaustion is decided after the last opportunity) or by a confirmed publish.
+   */
+  offerOutstanding?: boolean;
 }
 
 /** PRD #1390 M2a: the four run states a worker's ActiveSnapshot may report as a `phase`
@@ -17521,6 +17527,8 @@ export class RunRunner {
         // issue #5042: judge the same post-bridge candidate for a closing directive in its new commit messages,
         // before the overlay's PAT fetch. The secret hold above runs first and wins.
         let closingVerdict: { kind: "proceed" | "hold" | "defer" } = { kind: "proceed" };
+        // The publish's own secret discovery scan, when a closing hold needed its result first (see below).
+        let preScanned: Awaited<ReturnType<RunRunner["scanCheckpointForPublish"]>> | undefined;
         if (!remediationHold && flight.closingDirectiveScan && hasNewWork && (opts.reap || timeGateOpen || flight.pendingPublish)) {
           try {
             closingVerdict = await withCheckpointPostImportGit(() => this.closingCheckpointVerdict(
@@ -17532,6 +17540,16 @@ export class RunRunner {
                   : opts.signal,
                 // Never past the checkpoint's own soft deadline (a Codex permit's 10 s budget).
                 deadlineAt: Math.min(Date.now() + this.scanDeadlineMs(), checkpointSoft?.deadlineAt ?? Infinity),
+                // A hold skips the publish and with it its secret discovery scan. When the publish would have
+                // run that scan (no resolved overlay), run it first: a block wins over the closing hold.
+                ...(typeof overlay === "function" || overlay === undefined
+                  ? {
+                      secretFirst: async () => {
+                        preScanned = await this.scanCheckpointForPublish(flight, barePath, runnerClone.branch, opts.scanScope);
+                        return preScanned.kind === "blocked";
+                      },
+                    }
+                  : {}),
               }));
           } catch (error) {
             if (isCheckpointBoundaryFailure(error) || error instanceof GitBoundaryAbortError ||
@@ -17571,6 +17589,10 @@ export class RunRunner {
           bodyOutcome = "secret_remediation_pending";
           this.reportRemediationHold(flight, remediationHoldSink.hold ?? {}, false);
         } else if (closingVerdict.kind === "hold") {
+          if (opts.signal?.aborted && preScanned) {
+            bodyOutcome = "aborted";
+            return;
+          }
           // issue #5042: withheld pending a reword. lastPublish and pendingPublish stay as they are, so the
           // next tick or boundary judges this candidate again (the hold budget bounds it).
           bodyOutcome = "closing_directive_pending";
@@ -17610,7 +17632,7 @@ export class RunRunner {
           } else {
             const scanned = resolvedOverlay
               ? { kind: "unscanned" as const }
-              : await this.scanCheckpointForPublish(flight, barePath, runnerClone.branch, opts.scanScope);
+              : preScanned ?? await this.scanCheckpointForPublish(flight, barePath, runnerClone.branch, opts.scanScope);
             if (opts.signal?.aborted) {
               // Cancelled mid-scan (only the QUIET tick carries a signal, so there is no report to
               // keep): no attempt was made, so the time gate is NOT advanced.
@@ -17652,6 +17674,10 @@ export class RunRunner {
               } else {
                 if (!outcome.published && checkpointSoft?.signal.aborted) throw new CheckpointSoftDeadlineError();
                 published = outcome.published;
+                if (published && flight.closingDirective) {
+                  flight.closingDirective.heldPublishes = 0;
+                  flight.closingDirective.heldSince = undefined;
+                }
                 bodyOutcome = outcome.published
                   ? "published"
                   : outcome.reason === "aborted" || opts.signal?.aborted
@@ -22962,7 +22988,11 @@ export class RunRunner {
     barePath: string,
     branch: string,
     tip: string,
-    o: { done: boolean; inPermit: boolean; signal?: AbortSignal; deadlineAt: number },
+    o: {
+      done: boolean; inPermit: boolean; signal?: AbortSignal; deadlineAt: number;
+      /** Runs the secret discovery scan a publish would run; true = it blocked, so the secret outcome wins. */
+      secretFirst?: () => Promise<boolean>;
+    },
   ): Promise<{ kind: "proceed" | "hold" | "defer" }> {
     const state = flight.closingDirective;
     if (!flight.closingDirectiveScan || !state) return { kind: "proceed" };
@@ -22992,7 +23022,8 @@ export class RunRunner {
       this.releaseClosingHits(flight, hits, "hold_budget");
       return { kind: "proceed" };
     }
-    if (state.attempts >= CLOSING_MAX_ATTEMPTS) {
+    // The last reword turn is still in the lead's hands: hold until the next consumer judgement decides.
+    if (state.attempts >= CLOSING_MAX_ATTEMPTS && !state.offerOutstanding) {
       this.releaseClosingHits(flight, hits, "exhausted");
       return { kind: "proceed" };
     }
@@ -23001,6 +23032,8 @@ export class RunRunner {
       this.releaseClosingHits(flight, hits, verdict.reason);
       return { kind: "proceed" };
     }
+    // A fresh secret finding is discovered (and the mid-run secret trigger armed) before any closing hold.
+    if (o.secretFirst && await o.secretFirst()) return { kind: "proceed" };
     state.trigger = { shas: hits };
     state.heldPublishes++;
     state.heldSince ??= now;
@@ -23025,6 +23058,8 @@ export class RunRunner {
     const state = flight.closingDirective;
     const proceed = { action: "proceed" as const };
     if (!flight.closingDirectiveScan || !state || !barePath) return proceed;
+    // The lead's last offered turn is over once the consumer runs again: exhaustion is judged below.
+    state.offerOutstanding = false;
     if (closingHoldBudgetSpent(state, this.now())) {
       if (state.trigger) this.releaseClosingHits(flight, state.trigger.shas, "hold_budget");
       state.trigger = undefined;
@@ -23091,9 +23126,21 @@ export class RunRunner {
       if (trackTip !== cloneTip) return defer("tracking_tip_stale");
     }
     const budget = { signal: stop, deadlineAt: Date.now() + this.scanDeadlineMs() };
-    const hits = await scopes.scanScope(() => this.closingDetect(flight, barePath, branch, cloneTip, budget));
+    // scanScope's own timer aborts only its children and is not a stop: its GitBoundaryAbortError, with the
+    // seam's `stop` untouched and no lifecycle stop in effect, is a local read deadline (unread), not a
+    // failure. A genuine hard stop aborts `stop` first and still propagates.
+    const LOCAL_DEADLINE = Symbol("closing-local-deadline");
+    const bounded = async <U>(fn: () => Promise<U>): Promise<U | typeof LOCAL_DEADLINE> => {
+      try {
+        return await scopes.scanScope(fn);
+      } catch (e) {
+        if (e instanceof GitBoundaryAbortError && !stop.aborted && !scopes.stopped()) return LOCAL_DEADLINE;
+        throw e;
+      }
+    };
+    const hits = await bounded(() => this.closingDetect(flight, barePath, branch, cloneTip, budget));
     check();
-    if (hits === null) {
+    if (hits === LOCAL_DEADLINE || hits === null) {
       this.reportPublishOutcome(flight, "closing:unread", closingUnreadLine());
       return defer("unread");
     }
@@ -23105,14 +23152,14 @@ export class RunRunner {
       this.releaseClosingHits(flight, hits, "exhausted");
       return proceed;
     }
-    const verdict = await scopes.scanScope(() => this.closingEvaluate(flight, barePath, branch, cloneTip, hits, budget));
+    const verdict = await bounded(() => this.closingEvaluate(flight, barePath, branch, cloneTip, hits, budget));
     check();
+    if (verdict === LOCAL_DEADLINE) {
+      this.reportPublishOutcome(flight, "closing:unread", closingUnreadLine());
+      return defer("unread");
+    }
     if (!verdict.turn) {
       this.releaseClosingHits(flight, hits, verdict.reason);
-      return proceed;
-    }
-    if (closingHoldBudgetSpent(state, this.now())) {
-      this.releaseClosingHits(flight, hits, "hold_budget");
       return proceed;
     }
     // The hits in rewrite order (oldest first), as the recipe names them.
@@ -23129,9 +23176,19 @@ export class RunRunner {
       abbrevs = short;
     }
     check();
+    // The last check before the attempt is spent, after every await: a budget that ran out while the proof
+    // or the abbreviation lookup ran lifts instead of returning a turn.
+    if (closingHoldBudgetSpent(state, this.now())) {
+      this.releaseClosingHits(flight, hits, "hold_budget");
+      return proceed;
+    }
     state.attempts++;
     state.trigger = undefined;
-    this.emitWorkerDiagnostic(flight, "status", closingAttemptLine(ordered, state.attempts, CLOSING_MAX_ATTEMPTS));
+    state.offerOutstanding = true;
+    this.reportPublishOutcome(
+      flight, `closing:attempt:${state.attempts}:${this.closingShaKey(ordered)}`,
+      closingAttemptLine(ordered, state.attempts, CLOSING_MAX_ATTEMPTS),
+    );
     runLog.info("closing-directive commits found above the checkpoint floor; returning to the lead", {
       run_id: runId, attempt: state.attempts, commits: ordered.length, shape: verdict.shape,
     });
@@ -23141,6 +23198,7 @@ export class RunRunner {
         shas: ordered, issueIid: scan.iid, shape: verdict.shape,
         ...(verdict.shape === "linear" ? { base: verdict.base, abbrevs } : {}),
         attempt: state.attempts, maxAttempts: CLOSING_MAX_ATTEMPTS, phase: kind === "done" ? "done" : "mid-run",
+        branch, tip: cloneTip,
       }),
     };
   }
@@ -25132,11 +25190,9 @@ export class RunRunner {
         // overlay carries it as parent[0] (base-first) and stays a fast-forward the broker takes.
         flight.lastCheckpointRefTip = packed.tipOid;
         this.recordClosingUpload(flight, packed.tipOid, sourceSha);
-        if (flight.closingDirective) {
-          // issue #5042: only a confirmed publish restarts the closing-directive hold budget.
-          flight.closingDirective.heldPublishes = 0;
-          flight.closingDirective.heldSince = undefined;
-        }
+        // issue #5042: a confirmed publish ends the reword offer; only a confirmed ROUTINE publish
+        // (the checkpoint body) restarts the shared hold budget.
+        if (flight.closingDirective) flight.closingDirective.offerOutstanding = false;
         this.noteCheckpointPublished(flight, admittedEpisode, admittedEvidenceSeq);
         await this.reconcileConfirmedOwed(flight, barePath, packed.tipOid, onStep);
         // issue #1086 (F2): a confirmed publish reconciles the broker's ref, so clear any pending

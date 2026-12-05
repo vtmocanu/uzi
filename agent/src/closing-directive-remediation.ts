@@ -19,6 +19,8 @@ const FEED_SHOWN = 5;
 
 const SHA40 = /^[0-9a-f]{40}$/;
 const ABBREV = /^[0-9a-f]{7,40}$/;
+/** A branch name safe to render inside single quotes in a shell recipe. */
+const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 
 export interface ClosingHoldBudgetState {
   heldPublishes: number;
@@ -84,6 +86,19 @@ export interface ClosingFollowUpInput {
   attempt: number;
   maxAttempts: number;
   phase: "mid-run" | "done";
+  /** The run branch the recipe must be applied on. */
+  branch: string;
+  /** The 40-hex tip the worker proved the rewrite range against; the recipe refuses any other HEAD. */
+  tip: string;
+}
+
+/** Precondition shared by both recipes: act only on the run branch at the proven tip, else do nothing. */
+function preconditionLines(branch: string, tip: string): string[] {
+  return [
+    "First check that the run branch is checked out at the tip the worker examined. Each command must succeed; if either fails, stop and change nothing (the worker re-checks at the next boundary):",
+    `  test "$(git symbolic-ref --quiet --short HEAD)" = '${branch}'`,
+    `  test "$(git rev-parse HEAD)" = "${tip}"`,
+  ];
 }
 
 function tipRecipe(): string[] {
@@ -101,7 +116,7 @@ function linearRecipe(base: string, shas: readonly string[], abbrevs: readonly s
   const sed = abbrevs.map((a) => `-e '/^pick ${a} /a break'`).join(" ");
   return [
     "The commits to reword are older than HEAD, so reword them with an interactive rebase that stops after each one.",
-    "The rebase needs a clean worktree: commit or stash any pending changes first (do not use `--autostash`), and restore them when the rebase is done. Run:",
+    "The rebase needs a clean worktree. If `git status --porcelain` shows pending changes, run `git stash push` first and `git stash pop` after the checks below pass. Do not commit them (that would add commits to the range being rewritten) and do not use `--autostash`. Run:",
     "  old=$(git rev-parse HEAD)",
     `  n=$(git rev-list --count ${base}..$old)`,
     `  GIT_SEQUENCE_EDITOR="sed -i ${sed}" git rebase -i ${base}`,
@@ -127,6 +142,10 @@ export function buildClosingDirectiveFollowUp(input: ClosingFollowUpInput): stri
       !Number.isSafeInteger(input.maxAttempts) || input.attempt > input.maxAttempts) {
     throw new Error("invalid attempt counters");
   }
+  if (!BRANCH.test(input.branch) || input.branch.includes("..") || input.branch.endsWith("/") || input.branch.endsWith(".lock")) {
+    throw new Error("invalid run branch");
+  }
+  if (!SHA40.test(input.tip)) throw new Error("closing directive text needs a 40-hex tip");
   const n = input.issueIid;
   const listed = input.shas.slice(0, CLOSING_FOLLOW_UP_MAX_SHAS);
   const more = input.shas.length - listed.length;
@@ -136,6 +155,8 @@ export function buildClosingDirectiveFollowUp(input: ClosingFollowUpInput): stri
   lines.push("Commits (oldest first):");
   for (const sha of listed) lines.push(`  ${sha}`);
   if (more > 0) lines.push(`  and ${more} more`);
+  lines.push("");
+  lines.push(...preconditionLines(input.branch, input.tip));
   lines.push("");
   if (input.shape === "tip") {
     lines.push(...tipRecipe());

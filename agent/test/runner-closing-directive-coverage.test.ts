@@ -60,30 +60,28 @@ describe("rewritten published tip, completed finalize, precedence and owed pins 
   const secretFile = (): string => `TOKEN=${"gh" + "p_" + "aB3dE7fG9hJ2kL5mN8pQ1rS4tU6vW0xY2zA7"}\n`;
 
   for (const boundary of ["done", "midRun"] as const) {
-    it(`T12: a real secret remediation wins at the ${boundary} seam while a closing hit is pending, then the closing turn follows`, async () => {
+    it(`T12: a fresh secret is discovered by the tick itself and its remediation wins at the ${boundary} seam over a closing hit, then the closing turn follows`, async () => {
       await scenario({ tickRig: true }, async (s) => {
         const tree = s.ctx.worktreePath;
         const closing = commitMsg(tree, "a.txt", CLOSING(s.iid));
-        s.elapse();
-        assert.equal(await s.tick(), "closing_directive_pending");
-        // A secret lands above it. The closing hold keeps judging each tick first, so the real secret scan
-        // (the seam that arms the mid-run trigger) is run directly, exactly as a tick's publish scan would.
+        // A secret lands above the closing commit before the first tick judges either.
         fs.writeFileSync(path.join(tree, "env.txt"), secretFile());
         gitIn(tree, ["add", "env.txt"]);
         gitIn(tree, [...IDENT, "commit", "-q", "-m", "add env"]);
         s.elapse();
-        assert.equal(await s.tick(), "closing_directive_pending");
-        const scanned = await (s.r as unknown as {
-          scanCheckpointForPublish: (f: unknown, bare: string, branch: string) => Promise<{ kind: string; outcome?: string }>;
-        }).scanCheckpointForPublish(s.f, s.f.barePath, s.ctx.branch);
-        assert.deepEqual([scanned.kind, scanned.outcome], ["blocked", "secret_found"]);
-        assert.ok(s.f.closingDirective.trigger, "the closing trigger is pending behind the secret one");
+        assert.equal(await s.tick(), "secret_found", "the secret outcome wins; the closing hold does not apply");
+        assert.deepEqual(s.uploads, []);
+        assert.equal(s.f.closingDirective.trigger, undefined, "no closing trigger was armed");
+        assert.equal(s.f.closingDirective.heldPublishes, 0, "no closing hold was counted");
+        assert.deepEqual(lines(await s.feed(), /closing_directive|withheld/), []);
         const first = await s[boundary]();
         assert.equal(first.action, "remediate");
         assert.ok(!first.followUp!.includes("closing keyword"), "the secret turn, not the closing one, is returned");
         assert.equal(s.f.closingDirective.attempts, 0, "no closing attempt was spent while the secret remediation won");
-        // The lead drops the secret commit: the closing turn is next.
+        // The lead drops the secret commit: the closing hit is judged and held next.
         gitIn(tree, ["reset", "-q", "--hard", "HEAD~1"]);
+        s.elapse();
+        if (boundary === "midRun") assert.equal(await s.tick(), "closing_directive_pending");
         const second = await s[boundary]();
         assert.equal(second.action, "remediate");
         assert.ok(second.followUp!.includes(closing) && second.followUp!.includes("closing keyword"));
@@ -91,6 +89,55 @@ describe("rewritten published tip, completed finalize, precedence and owed pins 
       });
     });
   }
+
+  describe("a local scan deadline is not a hard stop", () => {
+    const g = (): Record<string, (...a: unknown[]) => Promise<unknown>> => git as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    for (const seam of ["midRun", "done"] as const) {
+      it(`${seam}: the scope's own timer expiring mid-read is closing:unread and a deferral, never a failure`, async () => {
+        const real = g().packFloorFor!.bind(git);
+        try {
+          await scenario({ tickRig: true }, async (s) => {
+            const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+            s.elapse();
+            assert.equal(await s.tick(), "closing_directive_pending");
+            // The read budget (computed first) is generous; the scope's own timer (read next) is 30 ms, so the
+            // read outlives that timer while its own deadline is far off, then reaches git inside the aborted scope.
+            let reads = 0;
+            Object.defineProperty((s.r as unknown as { checkpointTestHooks: object }).checkpointTestHooks, "scanDeadlineMs", {
+              configurable: true, get: () => (reads++ === 0 ? 60_000 : 30),
+            });
+            g().packFloorFor = async (...a) => { await sleep(150); return real(...a); };
+            const d = await s[seam]();
+            g().packFloorFor = real;
+            assert.equal(d.action, "proceed");
+            assert.equal(s.f.closingDirective.attempts, 0);
+            assert.ok(s.f.closingDirective.trigger, "a deferral keeps the trigger");
+            assert.ok(!s.f.closingDirective.released.has(sha));
+            assert.equal(lines(await s.feed(), /could not read the new commit messages/).length, 1);
+          });
+        } finally {
+          g().packFloorFor = real;
+        }
+      });
+    }
+
+    it("a genuine hard stop during the same read still propagates as the boundary failure", async () => {
+      const real = g().packFloorFor!.bind(git);
+      try {
+        await scenario({ tickRig: true }, async (s) => {
+          commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+          s.elapse();
+          assert.equal(await s.tick(), "closing_directive_pending");
+          g().packFloorFor = async () => { s.f.steering.markCancelled(); await sleep(20); throw new GitBoundaryAbortError("hard stop"); };
+          await assert.rejects(s.midRun(), (e: unknown) => e instanceof GitBoundaryAbortError);
+          assert.equal(s.f.closingDirective.attempts, 0);
+        });
+      } finally {
+        g().packFloorFor = real;
+      }
+    });
+  });
 
   it("T13: a boundary failure while the stop is aborted is rethrown as itself at both seams (never SecretRemediationStopped, never proceed); a plain failure is not", async () => {
     const real = git.closingScanMessages.bind(git);
@@ -160,10 +207,14 @@ describe("rewritten published tip, completed finalize, precedence and owed pins 
         // The lead rewrites the head but leaves a closing keyword in it: each rewrite diverges from the tracking tip.
         amend(tree, `attempt ${attempt}\n\nCloses #${s.iid}\n`);
         s.elapse();
-        // After the second attempt the withholding is lifted and the checkpoint goes out.
-        assert.equal(await s.tick(), attempt < 2 ? "closing_directive_pending" : "published");
+        // After the second attempt the last turn is still outstanding, so the tick holds again.
+        assert.equal(await s.tick(), "closing_directive_pending");
       }
       assert.equal(s.f.closingDirective.attempts, 2);
+      // The next boundary judges after the last opportunity: the withholding is lifted and the checkpoint goes out.
+      assert.equal((await s.midRun()).action, "proceed");
+      s.elapse();
+      assert.equal(await s.tick(), "published");
       const owed = (await countOwed()) - before;
       assert.ok(owed >= 0 && owed <= 2, `at most two extra owed heads, saw ${owed}`);
       assert.equal(s.f.owedLimitStop, undefined);

@@ -463,6 +463,24 @@ describe("commitObjectSnapshot", () => {
     assert.ok(!idx.has(git(child, "rev-parse", "HEAD^{tree}")));
   });
 
+  it("the type-annotated fallback (git without cat-file --filter) yields the same commit index and no tree or blob", async () => {
+    const [a, , c] = threeCommits() as [string, string, string];
+    const parent = path.join(fx.dataDir, "snap-fb-parent");
+    execFileSync("git", ["clone", "-q", "-b", "work", fx.originPath, parent], { env: ENV });
+    const child = path.join(fx.dataDir, "snap-fb-child");
+    execFileSync("git", ["clone", "-q", "--shared", "--no-checkout", parent, child], { env: ENV });
+    git(child, "checkout", "-q", "-b", "mine");
+    const mine = commit(child, "m.txt", "child only");
+    const filtered = await gc.commitObjectSnapshot(child);
+    const fallback = await gc.commitObjectSnapshot(child, { skipFilterForm: true });
+    assert.ok(filtered && fallback);
+    assert.strictEqual(fallback.size, filtered.size);
+    assert.ok(fallback.has(a) && fallback.has(c) && fallback.has(mine));
+    assert.ok(!fallback.has(git(child, "rev-parse", "HEAD^{tree}")));
+    assert.ok(!fallback.has(git(child, "rev-parse", "HEAD:m.txt")), "a blob is not a commit");
+    assert.strictEqual(await gc.commitObjectSnapshot(path.join(fx.dataDir, "no-such-clone"), { skipFilterForm: true }), null);
+  });
+
   it("returns null when git fails", async () => {
     assert.strictEqual(await gc.commitObjectSnapshot(path.join(fx.dataDir, "no-such-clone")), null);
   });

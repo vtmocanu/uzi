@@ -47,7 +47,7 @@ function recipeLines(text: string): string[] {
 const SHA = (c: string) => c.repeat(40);
 
 describe("follow-up text", () => {
-  const base = { issueIid: 42, shape: "tip" as const, attempt: 1, maxAttempts: 2, phase: "mid-run" as const };
+  const base = { issueIid: 42, shape: "tip" as const, attempt: 1, maxAttempts: 2, phase: "mid-run" as const, branch: "agent/issue-42", tip: SHA("c") };
 
   it("lists full SHAs, never any message text, and says attempt k of 2", () => {
     const text = buildClosingDirectiveFollowUp({ ...base, shas: [SHA("a"), SHA("b")] });
@@ -83,11 +83,33 @@ describe("follow-up text", () => {
     assert.ok(done.includes("last chance") && !mid.includes("last chance"));
   });
 
-  it("the linear recipe tells the lead to commit or stash first and never to use --autostash", () => {
+  it("the linear recipe tells the lead to stash (never commit) pending changes and never to use --autostash", () => {
     const text = buildClosingDirectiveFollowUp({ ...base, shas: [SHA("a")], shape: "linear", base: SHA("b"), abbrevs: ["aaaaaaa"] });
-    assert.ok(/clean worktree: commit or stash/.test(text));
+    assert.ok(/`git stash push`/.test(text) && /`git stash pop`/.test(text));
+    assert.ok(/Do not commit them/.test(text));
+    assert.ok(!/commit or stash/.test(text));
     assert.ok(/do not use `--autostash`/.test(text));
     assert.ok(!recipeLines(text).some((l) => l.includes("autostash")));
+  });
+
+  it("both recipes open with the branch and proven-tip precondition, before any rewrite command", () => {
+    for (const shape of ["tip", "linear"] as const) {
+      const text = buildClosingDirectiveFollowUp({
+        ...base, shas: [SHA("a")], shape, ...(shape === "linear" ? { base: SHA("b"), abbrevs: ["aaaaaaa"] } : {}),
+      });
+      const cmds = recipeLines(text).map((l) => l.trim()).filter((l) => !l.startsWith("(if it fails"));
+      assert.strictEqual(cmds[0], `test "$(git symbolic-ref --quiet --short HEAD)" = 'agent/issue-42'`, shape);
+      assert.strictEqual(cmds[1], `test "$(git rev-parse HEAD)" = "${SHA("c")}"`, shape);
+      assert.ok(text.indexOf("symbolic-ref") < text.indexOf(shape === "tip" ? "git commit --amend" : "git rebase -i"), shape);
+    }
+  });
+
+  it("rejects a branch or tip that is not safe to render into a shell", () => {
+    for (const branch of ["", "-x", "a b", "a'b", "a;rm", "a\nb", "a..b", "a/", "a.lock", "$(x)"]) {
+      assert.throws(() => buildClosingDirectiveFollowUp({ ...base, shas: [SHA("a")], branch }), /run branch/, branch);
+    }
+    assert.throws(() => buildClosingDirectiveFollowUp({ ...base, shas: [SHA("a")], tip: "abc" }), /tip/);
+    assert.throws(() => buildClosingDirectiveFollowUp({ ...base, shas: [SHA("a")], tip: `${SHA("c")}\n` }), /tip/);
   });
 
   it("no builder output contains the word published, and feed lines carry only hex", () => {
@@ -144,7 +166,7 @@ describe("rendered recipes in throwaway repos", () => {
     const tipSha = commit("b.txt", "tip\n\nCloses #5");
     fs.writeFileSync(path.join(dir, "staged.txt"), "staged\n");
     git("add", "staged.txt");
-    const text = buildClosingDirectiveFollowUp({ shas: [tipSha], issueIid: 5, shape: "tip", attempt: 1, maxAttempts: 2, phase: "mid-run" });
+    const text = buildClosingDirectiveFollowUp({ shas: [tipSha], issueIid: 5, shape: "tip", attempt: 1, maxAttempts: 2, phase: "mid-run", branch: "main", tip: tipSha });
     const r = runRecipe(text, "tip\n\nRefs #5");
     assert.strictEqual(r.status, 0, r.out);
     assert.notStrictEqual(git("rev-parse", "HEAD"), tipSha);
@@ -166,6 +188,7 @@ describe("rendered recipes in throwaway repos", () => {
   const linearText = (base: string, hits: string[]) => buildClosingDirectiveFollowUp({
     shas: hits, issueIid: 5, shape: "linear", base,
     abbrevs: hits.map((h) => git("rev-parse", "--short", h)), attempt: 1, maxAttempts: 2, phase: "mid-run",
+    branch: "main", tip: git("rev-parse", "HEAD"),
   });
 
   it("linear: rewords two non-tip commits and all four verify checks pass", () => {
@@ -197,6 +220,29 @@ describe("rendered recipes in throwaway repos", () => {
     assert.ok(!git("log", "--format=%B", `${base}..HEAD`).includes("Closes"));
     git("stash", "pop", "-q");
     assert.strictEqual(git("diff", "--cached", "--name-only"), "staged.txt");
+  });
+
+  it("precondition: a wrong branch or a moved HEAD stops both recipes before anything is rewritten", () => {
+    for (const shape of ["tip", "linear"] as const) {
+      for (const how of ["branch", "moved"] as const) {
+        fs.rmSync(dir, { recursive: true, force: true });
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), "closing-recipe-"));
+        const { base, hits } = threeCommitRepo();
+        const text = shape === "linear" ? linearText(base, hits) : buildClosingDirectiveFollowUp({
+          shas: [git("rev-parse", "HEAD")], issueIid: 5, shape: "tip", attempt: 1, maxAttempts: 2, phase: "mid-run",
+          branch: "main", tip: git("rev-parse", "HEAD"),
+        });
+        if (how === "branch") git("switch", "-q", "-c", "other");
+        else commit("extra.txt", "moved on");
+        const head = git("rev-parse", "HEAD");
+        const messages = git("log", "--format=%B", `${base}..HEAD`);
+        const r = runRecipe(text, "reworded\n\nRefs #5", 2);
+        assert.notStrictEqual(r.status, 0, `${shape}/${how}: ${r.out}`);
+        assert.strictEqual(git("rev-parse", "HEAD"), head, `${shape}/${how}: HEAD unchanged`);
+        assert.strictEqual(git("log", "--format=%B", `${base}..HEAD`), messages, `${shape}/${how}: messages unchanged`);
+        assert.ok(!fs.existsSync(path.join(dir, ".git", "rebase-merge")), `${shape}/${how}: no rebase started`);
+      }
+    }
   });
 
   /** Apply `mutate` between the rebase and the verify lines of the recipe. */
