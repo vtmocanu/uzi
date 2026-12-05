@@ -16,11 +16,16 @@
 # document, and no extra document, moves with the list; (2) the lane namespace holds exactly
 # the lane's policy objects and the render has no cluster-scoped network policy, checked on
 # the Antrea and OVN renders with and without hosts and on both OVN renders without the
-# EgressFirewall API (default-deny alone there: the lane fails closed). The lane's networking.k8s.io/v1 NetworkPolicy
-# objects are also compared directly, with and without hosts. Each of these checks is
+# EgressFirewall API (default-deny alone there). The lane's networking.k8s.io/v1
+# NetworkPolicy objects are also compared directly, with and without hosts, and the
+# default-deny floor itself must be identical under Antrea and OVN, with and without the
+# EgressFirewall API and with and without hosts (its three egress rules pinned on the
+# Antrea reference), so an OVN-only widening of the floor cannot hide behind a render
+# that is widened on both sides of a comparison. Each of these checks is
 # proven on planted defects (a widening rule, a Pass rule, a new cluster-scoped policy,
 # a renamed EgressFirewall, an extra NetworkPolicy, a lane pair without its API, an extra
-# NetworkPolicy without the API), exit 2 when one does not trip.
+# NetworkPolicy without the API, an allow-all rule in the floor without the API), exit 2
+# when one does not trip.
 #
 # WHY THIS EXISTS. Every knob here is off by default and targets a cluster no CI job
 # runs (OpenShift admission, OVN-Kubernetes, a Gateway API implementation). A template
@@ -793,6 +798,18 @@ ovn_inventory_findings() { lane_inventory_findings "$1" "$WANT_INV_OVN"; }
 # only the default-deny floor: anything else there would be egress the missing firewall cannot narrow.
 WANT_INV_NOCAP='networking.k8s.io/v1 NetworkPolicy uzi-worker-isolated-default-deny'
 nocap_inventory_findings() { lane_inventory_findings "$1" "$WANT_INV_NOCAP"; }
+# floor_json <file>: the lane's default-deny NetworkPolicy, canonical JSON.
+floor_json() { qj "$1" '[select(.kind == "NetworkPolicy" and .apiVersion == "networking.k8s.io/v1" and .metadata.namespace == "uzi-workers-isolated" and .metadata.name == "uzi-worker-isolated-default-deny")] | sort_keys(..)'; }
+# floor_findings <reference render> <render>: a line when the render's default-deny floor is absent or
+# differs from the reference's. The floor is provider-independent (the same helper, the same three
+# in-cluster egress rules), so any difference is a widening or a defect.
+floor_findings() {
+  _fa=$(floor_json "$1") || { echo "yq could not read the reference default-deny floor"; return; }
+  _fb=$(floor_json "$2") || { echo "yq could not read this render's default-deny floor"; return; }
+  case "$_fa" in '[{'*) ;; *) echo "the reference render has no default-deny floor ('$_fa')"; return ;; esac
+  case "$_fb" in '[{'*) ;; *) echo "this render has no default-deny floor ('$_fb')"; return ;; esac
+  [ "$_fa" = "$_fb" ] || echo "the lane default-deny floor differs from the Antrea reference floor"
+}
 # antrea_hosts_findings <file>: every Antrea property of a with-hosts render, for the self-tests.
 antrea_hosts_findings() {
   antrea_lane_findings "$1" "$WANT_AB"
@@ -853,6 +870,13 @@ for f in lane-ovn lane-ovn-hosts; do
 done
 for f in lane-ovn-nocap lane-ovn-nocap-hosts; do
   expect_findings "$f: without the EgressFirewall API the lane namespace holds only the default-deny NetworkPolicy, and the render has no cluster-scoped network policy" "$(nocap_inventory_findings "$WORK/$f.yaml")"
+done
+# The default-deny floor: three egress rules on the Antrea reference (lane-on), and identical there,
+# under OVN, under OVN without the EgressFirewall API, and with hosts.
+n=$(q "$WORK/lane-on.yaml" 'select(.kind == "NetworkPolicy" and .metadata.name == "uzi-worker-isolated-default-deny") | .spec.egress | length')
+[ "$n" = 3 ] && ok "lane-on: the default-deny floor has exactly 3 egress rules" || bad "lane-on: the default-deny floor has '$n' egress rules, want 3"
+for f in lane-hosts lane-ovn lane-ovn-hosts lane-ovn-nocap lane-ovn-nocap-hosts; do
+  expect_findings "$f: the lane default-deny floor is identical to the Antrea reference floor (lane-on)" "$(floor_findings "$WORK/lane-on.yaml" "$WORK/$f.yaml")"
 done
 # No lane EgressFirewall rule has a type other than Allow or Deny, with and without hosts (the full
 # findings are asserted above; this names the property on its own).
@@ -918,7 +942,7 @@ ovn_mutant_trips() { # <what> <finding needle> <yq expression>
   esac
 }
 
-# The whole-render checks, proven on seven more planted defects of the real renders. Each is a defect
+# The whole-render checks, proven on eight more planted defects of the real renders. Each is a defect
 # that no rule filter above selects: an Allow by ipBlock where they look at fqdn, a rule of a type
 # they do not read, a policy object beside the lane's own, a renamed EgressFirewall, a lane pair
 # rendered without its API. Each is built with yq from the real render (a rule inserted, a name
@@ -930,7 +954,8 @@ ovn_mutant_trips() { # <what> <finding needle> <yq expression>
 #   D2  OVN, two hosts: the lane EgressFirewall renamed away from `default`;
 #   K   OVN, no hosts: an extra lane NetworkPolicy with `egress: [{}]`;
 #   H   OVN, two hosts, no EgressFirewall API: the external-egress NetworkPolicy rendering alone;
-#   N1  OVN, no EgressFirewall API (with and without hosts): an extra lane NetworkPolicy with `egress: [{}]`.
+#   N1  OVN, no EgressFirewall API (with and without hosts): an extra lane NetworkPolicy with `egress: [{}]`;
+#   N3  OVN, no EgressFirewall API: an allow-all `{}` egress rule appended to the default-deny floor.
 # planted_trips <what> <finding needle> <findings function> <source render> <mutant render>
 planted_trips() {
   if cmp -s "$4" "$5"; then
@@ -1023,6 +1048,13 @@ if selftest_ready "the OVN render without providerHosts and without the EgressFi
     yq ea 'select(.kind == "NetworkPolicy" and .apiVersion == "networking.k8s.io/v1" and .metadata.name == "uzi-worker-isolated-default-deny") | .metadata.name = "uzi-worker-isolated-fallback" | .spec.egress = [{}]' "$WORK/lane-ovn-nocap.yaml"
   } > "$WORK/mut-n1.yaml"
   planted_trips "N1, an extra lane NetworkPolicy with egress [{}] (OVN, no hosts, no EgressFirewall API)" "the policy objects in uzi-workers-isolated" nocap_inventory_findings "$WORK/lane-ovn-nocap.yaml" "$WORK/mut-n1.yaml"
+fi
+
+# floor_vs_reference <render>: floor_findings against the Antrea reference, for planted_trips.
+floor_vs_reference() { floor_findings "$WORK/lane-on.yaml" "$1"; }
+if selftest_ready "the OVN render without the EgressFirewall API (floor)" "$(floor_vs_reference "$WORK/lane-ovn-nocap.yaml")"; then
+  yq ea '(select(.kind == "NetworkPolicy" and .apiVersion == "networking.k8s.io/v1" and .metadata.name == "uzi-worker-isolated-default-deny") | .spec.egress) += [{}]' "$WORK/lane-ovn-nocap.yaml" > "$WORK/mut-floor.yaml"
+  planted_trips "N3, an allow-all egress rule appended to the default-deny floor (OVN, no EgressFirewall API)" "differs from the Antrea reference floor" floor_vs_reference "$WORK/lane-ovn-nocap.yaml" "$WORK/mut-floor.yaml"
 fi
 
 # Lane off renders none of it, and does not read the list: not the env, not a rule, and not even an invalid entry.
