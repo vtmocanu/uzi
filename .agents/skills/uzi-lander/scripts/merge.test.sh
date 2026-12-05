@@ -1455,6 +1455,17 @@ pol_want 'main CI gate refuses agent source renamed into agent/test' 2 0
 PR_FILES_JSON='[{"filename":"agent/test/runner.test.ts","status":"modified"}]' CHECKS_JSON='[]' \
   policy_run vtmocanu/uzi --main-ci-gate
 pol_want 'main CI gate accepts an agent/test-only diff' 0 1
+PR_FILES_JSON='[{"filename":"agent/test/runner.test.ts","status":"modified"},{"filename":"web/src/App.tsx","status":"modified"}]' \
+  policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate refuses agent/test mixed with other paths' 2 0
+grep -qF 'MAIN_CI_GATE_REFUSED: an agent/test/** change must be the whole diff' "$WORK/policy.out" ||
+  fail 'mixed agent/test diff was refused for another reason'
+PR_FILES_JSON='[{"filename":"agent/test/moved.test.ts","status":"renamed","previous_filename":"docs/moved.md"}]' \
+  policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate refuses a non-agent path renamed into agent/test' 2 0
+PR_FILES_JSON='[{"filename":"agent/test/runner.test.ts","status":"modified"},{"filename":"changelog.d/0b1c2d3e-4f50-4a61-8b72-93a4b5c6d7e8.md","status":"added"}]' CHECKS_JSON='[]' \
+  policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate accepts agent/test with a changelog fragment' 0 1
 POLICY_LABELS='[{"name":"area::security"}]' policy_run vtmocanu/uzi --main-ci-gate
 pol_want 'main CI gate refuses a trust-boundary marker' 2 0
 POLICY_ROLLUP='[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"FAILURE"}]' \

@@ -694,6 +694,16 @@ if [ "$MAIN_CI_GATE" -eq 1 ]; then
     echo 'MAIN_CI_GATE_REFUSED: agent/** outside agent/test/, or a CI, merge, harness or build guard path; not merging'
     exit 2
   fi
+  # The agent/test/** waiver covers test-only diffs: with any agent path, every path
+  # (previous names included) must be agent/test/** or a changelog fragment.
+  if ! jq -e '
+    [.[] | .filename, (.previous_filename // "") | select(length>0)] as $paths
+    | ($paths | any(startswith("agent/")) | not)
+      or ($paths | all(startswith("agent/test/") or test("^changelog\\.d/[^/]+\\.md$")))
+    ' <<< "$migration_files" >/dev/null; then
+    echo 'MAIN_CI_GATE_REFUSED: an agent/test/** change must be the whole diff; not merging'
+    exit 2
+  fi
 fi
 migration_info=$(migration_report "$migration_files" '[]') \
   || { echo 'cannot read introduced migration versions; not merging'; exit 2; }

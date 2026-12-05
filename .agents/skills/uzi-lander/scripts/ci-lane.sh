@@ -212,7 +212,7 @@ main_tip_has_replacement() {
 decision() { judgement=$1; reason=$2; }
 
 classify() {
-  local run=$1 tip=$2 id head branch workflow workflow_path event first job_rows='' related run_state age replacement
+  local run=$1 tip=$2 id head branch workflow workflow_path event first job_rows='' related run_state age replacement started
   judgement=UNKNOWN; reason='unclassified workflow or missing evidence'; pr=null; owner=null
   id=$(jq -er '.id | select(type=="number" and .>0 and .==floor)' <<< "$run") || return
   head=$(jq -r '.head_sha // empty' <<< "$run")
@@ -239,12 +239,17 @@ classify() {
         job_rows=$(read_jobs "$id") || { decision UNKNOWN 'jobs unreadable or incomplete'; return; }
         # Positive start evidence: running, finished with a real result, or picked up by a
         # runner or with a started step (a cancelled job may have run before cancellation).
-        if jq -e 'any(.[]; .status=="in_progress"
+        started=$(jq -r 'if any(.[]; .status=="in_progress"
           or (.status=="completed" and ((.conclusion // "")|IN("skipped","cancelled")|not))
           or ((.runner_name // "") != "")
-          or any((.steps // [])[]; .status|IN("in_progress","completed")))' <<< "$job_rows" >/dev/null; then
-          decision KEEP 'main-push CI or KinD with a started job'; return
-        fi ;;
+          or any((.steps // [])[]; .status|IN("in_progress","completed")))
+          then "yes" else "no" end' <<< "$job_rows" 2>/dev/null) ||
+          { decision UNKNOWN 'job start evidence unreadable'; return; }
+        case "$started" in
+          yes) decision KEEP 'main-push CI or KinD with a started job'; return ;;
+          no) ;;
+          *) decision UNKNOWN 'job start evidence unreadable'; return ;;
+        esac ;;
     esac
   fi
   if [ "$run_state" = queued ]; then
