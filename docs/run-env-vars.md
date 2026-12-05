@@ -331,7 +331,7 @@ denied:
 - Prefixes: `UZI_`, `CLAUDE_`, `ANTHROPIC_`, `CODEX_`, `OPENAI_`, `MCP_`,
   `DISABLE_`, `GH_`, `GITHUB_`, `GITLAB_`, `GLAB_`, `GIT_`, `SSH_`, `LD_`,
   `DYLD_`, `BASH_`, `XDG_`, `SSL_CERT_`, `PYTHON`, `PERL5`, `NIX_`, `DEVBOX_`,
-  `BUN_`, `CCR_`, `SELF_HOSTED_RUNNER_`, `BUGHUNTER_`, `_CLAUDE_`, `ANT_OTEL_`,
+  `BUN_`, `CCR_`, `SELF_HOSTED_RUNNER_`, `SELF_HOSTED_AGENT_PROXY_`, `BUGHUNTER_`, `_CLAUDE_`, `ANT_OTEL_`,
   `ANT_CLAUDE_`, `OTEL_LOG_`, `LC_`, `GCM_`, `OTEL_EXPORTER_OTLP_`,
   `GCE_METADATA_`, `AWS_ENDPOINT_URL_BEDROCK` (which also covers
   `AWS_ENDPOINT_URL_BEDROCK_AGENT*`), `AWS_ENDPOINT_URL_` (every per-service
@@ -344,6 +344,9 @@ denied:
   `PATH`, `HOME`, `TMPDIR`, `SHELL`, `DOCKER_HOST`, `DOCKER_CONFIG`, `GOFLAGS`,
   `NODE`, `NODE_OPTIONS`, `UV_USE_IO_URING`, `JAVA_TOOL_OPTIONS`, `NETRC`,
   `CURL_CA_BUNDLE`, `RUBYOPT`.
+- Forge credentials: the `GH_`, `GITHUB_`, `GITLAB_` and `GLAB_` prefixes above,
+  plus `AZURE_DEVOPS_EXT_PAT`, `BITBUCKET_TOKEN` and `GITEA_TOKEN`. Only the worker
+  holds a forge credential.
 - Network and cloud endpoint settings the harness reads, such as
   `AWS_EC2_METADATA_SERVICE_ENDPOINT`, `AWS_ENDPOINT_URL` (the global AWS
   endpoint override also routes Bedrock traffic), `AWS_ENDPOINT_URL_STS`,
