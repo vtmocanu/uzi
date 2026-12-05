@@ -444,7 +444,8 @@ func homeDecisions(items []apitypes.RunListItemDTO) []apitypes.RunListItemDTO {
 // reconcileDecisions is decisions with every row whose run is also in runs replaced by that run's
 // Runs row. The Runs read comes after the decision read (cmd/server/slack_home_source.go), so it is
 // the newer view of the run: a run approved between the two reads is then dropped from Waiting by
-// homeDecisions (its Runs row is no open decision) and shown under Running only, while a run still
+// homeDecisions (its Runs row is no open decision) and shown where its Runs row belongs (Running,
+// or Finished when it ended), while a run still
 // at the gate stays under Waiting. A decision absent from runs is kept as read: the run list is
 // capped at the newest homeListWindow runs and an older open decision must still show.
 func reconcileDecisions(decisions, runs []apitypes.RunListItemDTO) []apitypes.RunListItemDTO {

@@ -561,13 +561,17 @@ func TestHomeReconcileRendersTheNewerRunsRow(t *testing.T) {
 	if n := len(s["waiting"].Rows); n != 1 {
 		t.Fatalf("waiting rows = %d, want 1", n)
 	}
-	for _, r := range s["waiting"].Rows {
-		if strings.Contains(r.Line, "Task 2 ") {
-			want := []homeEl{{"mrkdwn", "waiting since " + dateToken(homeRead.Add(-30*time.Minute))}}
-			if len(r.Ctx) != 1 || r.Ctx[0] != want[0] {
-				t.Fatalf("run 2 context = %+v, want the Runs row's %+v", r.Ctx, want)
-			}
-		}
+	r := s["waiting"].Rows[0]
+	want := []homeEl{{"mrkdwn", "waiting since " + dateToken(homeRead.Add(-30*time.Minute))}}
+	if len(r.Ctx) != 1 || r.Ctx[0] != want[0] {
+		t.Fatalf("run 2 context = %+v, want the Runs row's %+v", r.Ctx, want)
+	}
+	// A run listed twice in Runs: the first row (the list's own order) is the one used.
+	stale := homeGate(2, 1)
+	d.Runs = append(d.Runs, stale)
+	s = parseHome(t, homeBlocks(d, homeBase, nil))
+	if r := s["waiting"].Rows[0]; len(r.Ctx) != 1 || r.Ctx[0] != want[0] {
+		t.Fatalf("duplicate Runs row: context = %+v, want the first row's %+v", r.Ctx, want)
 	}
 }
 
@@ -1338,6 +1342,14 @@ func TestHomeFingerprintIgnoresReadTimeAndTheNonceStamp(t *testing.T) {
 	}
 }
 
+// decisionEdit applies edit to homeExample1's decision in both reads (Decisions[0] and Runs[0]).
+func decisionEdit(edit func(*apitypes.RunListItemDTO)) func(*HomeData) {
+	return func(d *HomeData) {
+		edit(&d.Decisions[0])
+		edit(&d.Runs[0])
+	}
+}
+
 func TestHomeFingerprintChangesWithAnyVisibleDatum(t *testing.T) {
 	base := homeExample1()
 	want := homeFingerprint(homeBlocks(base, homeBase, nil))
@@ -1349,10 +1361,12 @@ func TestHomeFingerprintChangesWithAnyVisibleDatum(t *testing.T) {
 		return d
 	}
 	mutations := map[string]func(*HomeData){
-		"decision title": func(d *HomeData) { d.Decisions[0].IssueTitle = "Other title" },
-		"gate revision":  func(d *HomeData) { d.Decisions[0].GateRevision = 2 },
-		"waiting since":  func(d *HomeData) { d.Decisions[0].StatusSince = tp(homeRead.Add(-13 * time.Minute)) },
-		"decision kind":  func(d *HomeData) { d.Decisions[0].Status = "awaiting_input" },
+		// The decision is run 1, also Runs[0]: the Runs row is what Waiting renders (#4930), so
+		// the edit is made in both reads.
+		"decision title": decisionEdit(func(r *apitypes.RunListItemDTO) { r.IssueTitle = "Other title" }),
+		"gate revision":  decisionEdit(func(r *apitypes.RunListItemDTO) { r.GateRevision = 2 }),
+		"waiting since":  decisionEdit(func(r *apitypes.RunListItemDTO) { r.StatusSince = tp(homeRead.Add(-13 * time.Minute)) }),
+		"decision kind":  decisionEdit(func(r *apitypes.RunListItemDTO) { r.Status = "awaiting_input" }),
 		"more decisions": func(d *HomeData) { d.MoreDecisions = true },
 		"percent": func(d *HomeData) {
 			d.Runs[1].Progress = &apitypes.RunProgress{State: "percent", Pct: ip(47), MilestoneDone: 2, MilestoneTotal: 5}
