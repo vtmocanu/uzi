@@ -32,19 +32,32 @@ WITH next_trial AS (
                 )
             )))
       )
-      AND (c.provider_id IS NULL OR EXISTS (
-          SELECT 1
-          FROM model_providers p
-          JOIN model_provider_revisions r
-            ON r.provider_id = p.id AND r.revision = c.provider_revision
-          JOIN user_secrets k ON k.id = c.provider_key_secret_id
-          WHERE p.id = c.provider_id AND p.engine = c.harness AND p.retired_at IS NULL
-            AND (p.owner_user_id = e.owner_user_id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
-            AND c.provider_key_mode = 'user_key'
-            AND k.user_id = e.owner_user_id AND k.provider_id = p.id
-            AND k.kind = CASE c.harness WHEN 'claude' THEN 'anthropic_compatible_key' WHEN 'codex' THEN 'openai_compatible_key' END
-            AND k.disabled_at IS NULL AND k.enablement_rev = c.provider_key_rev
-      ))
+      -- Dispatch on the frozen mode with CASE, which evaluates only the selected branch, so the
+      -- user_secrets lookup never runs for an operator_key candidate (an AND/OR may be reordered).
+      AND (c.provider_id IS NULL OR CASE c.provider_key_mode
+          WHEN 'user_key' THEN EXISTS (
+              SELECT 1
+              FROM model_providers p
+              JOIN model_provider_revisions r
+                ON r.provider_id = p.id AND r.revision = c.provider_revision
+              JOIN user_secrets k ON k.id = c.provider_key_secret_id
+              WHERE p.id = c.provider_id AND p.engine = c.harness AND p.retired_at IS NULL
+                AND (p.owner_user_id = e.owner_user_id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+                AND c.provider_key_mode = 'user_key'
+                AND k.user_id = e.owner_user_id AND k.provider_id = p.id
+                AND k.kind = CASE c.harness WHEN 'claude' THEN 'anthropic_compatible_key' WHEN 'codex' THEN 'openai_compatible_key' END
+                AND k.disabled_at IS NULL AND k.enablement_rev = c.provider_key_rev
+          )
+          WHEN 'operator_key' THEN (c.harness = 'claude' AND EXISTS (
+              SELECT 1
+              FROM model_providers p
+              JOIN model_provider_revisions r
+                ON r.provider_id = p.id AND r.revision = c.provider_revision
+              WHERE p.id = c.provider_id AND p.engine = c.harness AND p.retired_at IS NULL
+                AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
+          ))
+          ELSE false
+      END)
     FOR UPDATE OF t
 ), new_run AS (
     INSERT INTO runs (
@@ -73,6 +86,10 @@ type AdmitEvalTrialParams struct {
 // Hold the eval row lock, owner's shared secret-mutation lock and frozen provider
 // share lock in the caller's admission transaction. For a vendor candidate,
 // bind its frozen alias to the new run before committing. Check spend there too.
+// For an operator_key candidate this statement checks only the definition and
+// the frozen revision: the caller must hold the definition FOR SHARE and must
+// have checked the custody identity, key generation and grant in this same
+// transaction (validateFrozenCredential).
 func (q *Queries) AdmitEvalTrial(ctx context.Context, arg AdmitEvalTrialParams) (EvalTrial, error) {
 	row := q.db.QueryRow(ctx, admitEvalTrial,
 		arg.TrialID,

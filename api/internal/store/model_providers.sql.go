@@ -431,7 +431,8 @@ type GetOperatorBindingGrantParams struct {
 // exact named grant for this user (PRD #4540 R5 (e), R8, R9). Both facts are read together so no split read
 // can pair a stale all-users flag with a fresh grant list. Never a lock: a missing grant is protected by the
 // definition-row fence, not by locking an absent row. A missing definition is pgx.ErrNoRows. Authorized
-// caller: the claim's preliminary and final decisions, inherited run creation and the promoter's operator arm.
+// caller: the claim's preliminary and final decisions, inherited run creation, the promoter's operator arm,
+// and eval freeze, admission, the eval trial claim check and the eval grader-input fence (issue #4900).
 func (q *Queries) GetOperatorBindingGrant(ctx context.Context, arg GetOperatorBindingGrantParams) (bool, error) {
 	row := q.db.QueryRow(ctx, getOperatorBindingGrant, arg.UserID, arg.ProviderID)
 	var granted bool
@@ -467,7 +468,8 @@ type GetOperatorBindingRevisionRow struct {
 // PRELIMINARY decision: the frozen revision of an organization-funded definition, read by identity with
 // credential_mode = 'operator_key', a NULL owner and NO grant term (the grant is a separate read). The
 // per-user-key original keeps its own predicate and misses an operator revision. Same lock strength as the
-// original: FOR KEY SHARE OF r. A missing row is pgx.ErrNoRows (stale). Authorized caller: claim assembly, inherited run creation and the promoter's operator arm.
+// original: FOR KEY SHARE OF r. A missing row is pgx.ErrNoRows (stale). Authorized caller: claim assembly, inherited run creation, the promoter's operator arm,
+// and eval candidate and reviewer freeze and admission (evalsvc, issue #4900), which hold it to commit.
 func (q *Queries) GetOperatorBindingRevision(ctx context.Context, arg GetOperatorBindingRevisionParams) (GetOperatorBindingRevisionRow, error) {
 	row := q.db.QueryRow(ctx, getOperatorBindingRevision, arg.ProviderID, arg.Revision)
 	var i GetOperatorBindingRevisionRow
@@ -596,7 +598,8 @@ type GetOperatorProviderKeyIdentityRow struct {
 // The organization key's identity, revision and enablement by definition, a plain read with no lock and no
 // ciphertext (PRD #4540 R8, R9): the claim's preliminary decision compares it to the run's frozen
 // binding, and the final decision re-reads it under the definition-row fence. No row (pgx.ErrNoRows) means
-// no key is set. Authorized caller: claim assembly, the claim finisher, inherited run creation and the promoter's operator arm.
+// no key is set. Authorized caller: claim assembly, the claim finisher, inherited run creation, the promoter's operator arm,
+// and eval freeze, admission and the eval grader-input fence (issue #4900).
 func (q *Queries) GetOperatorProviderKeyIdentity(ctx context.Context, providerID uuid.UUID) (GetOperatorProviderKeyIdentityRow, error) {
 	row := q.db.QueryRow(ctx, getOperatorProviderKeyIdentity, providerID)
 	var i GetOperatorProviderKeyIdentityRow
@@ -1677,7 +1680,8 @@ type LockOperatorBindingDefinitionForInheritRow struct {
 // (LockOperatorBindingDefinitionForShareNowait) but WITHOUT NOWAIT: creation holds no run lock, so waiting
 // for an in-flight revoke, edit or rotation to commit is safe, and the plain reads that follow then see its
 // committed result under READ COMMITTED. A missing row is pgx.ErrNoRows (stale). Authorized caller:
-// inherited run creation (workersvc/provider_source.go).
+// inherited run creation (workersvc/provider_source.go), and eval candidate and reviewer freeze and trial
+// and grade admission (evalsvc/credential.go, issue #4900), which likewise hold no run lock.
 func (q *Queries) LockOperatorBindingDefinitionForInherit(ctx context.Context, id uuid.UUID) (LockOperatorBindingDefinitionForInheritRow, error) {
 	row := q.db.QueryRow(ctx, lockOperatorBindingDefinitionForInherit, id)
 	var i LockOperatorBindingDefinitionForInheritRow
@@ -1704,7 +1708,8 @@ type LockOperatorBindingDefinitionForShareNowaitRow struct {
 // delete's FOR UPDATE, so a revoke or rotation either committed first (seen by the plain reads that follow,
 // under READ COMMITTED) or waits for this decision to commit. NOWAIT turns a held row into 55P03, which the
 // finishers retry; no wait ever spans the run lock. A missing row is pgx.ErrNoRows (stale). Authorized
-// caller: the claim finisher.
+// caller: the claim finisher, the eval trial claim check (workersvc/eval_trial_claim.go) and the eval
+// grader-input fence (evalsvc/grade_result.go), issue #4900.
 func (q *Queries) LockOperatorBindingDefinitionForShareNowait(ctx context.Context, id uuid.UUID) (LockOperatorBindingDefinitionForShareNowaitRow, error) {
 	row := q.db.QueryRow(ctx, lockOperatorBindingDefinitionForShareNowait, id)
 	var i LockOperatorBindingDefinitionForShareNowaitRow
@@ -1740,7 +1745,7 @@ type LockOperatorBindingRevisionForKeyShareNowaitRow struct {
 // the claim finisher's FINAL decision: the same identity read as GetOperatorBindingRevision with the same
 // lock strength as the original, FOR KEY SHARE OF r NOWAIT, so a held row is 55P03 and the finishers'
 // bounded whole-transaction retry applies. A missing row is pgx.ErrNoRows (stale). Authorized caller: the
-// claim finisher.
+// claim finisher and the eval grader-input fence (evalsvc/grade_result.go, issue #4900).
 func (q *Queries) LockOperatorBindingRevisionForKeyShareNowait(ctx context.Context, arg LockOperatorBindingRevisionForKeyShareNowaitParams) (LockOperatorBindingRevisionForKeyShareNowaitRow, error) {
 	row := q.db.QueryRow(ctx, lockOperatorBindingRevisionForKeyShareNowait, arg.ProviderID, arg.Revision)
 	var i LockOperatorBindingRevisionForKeyShareNowaitRow
@@ -2034,7 +2039,8 @@ type LockSelectedProviderForFreezeRow struct {
 // key facts are NOT decided here: the caller re-reads them in a SEPARATE statement once the lock is held
 // (GetUserProviderSource, which reads not_granted for a denied operator selection). Locking by identity
 // is what lets a revoke that committed before this statement still take the lock and then be refused
-// as not_granted, instead of reading as a missing definition.
+// as not_granted, instead of reading as a missing definition. The eval candidate's organization-funded
+// selected-source freeze (evalsvc/credential.go, issue #4900) takes it the same way.
 func (q *Queries) LockSelectedProviderForFreeze(ctx context.Context, arg LockSelectedProviderForFreezeParams) (LockSelectedProviderForFreezeRow, error) {
 	row := q.db.QueryRow(ctx, lockSelectedProviderForFreeze, arg.Engine, arg.UserID)
 	var i LockSelectedProviderForFreezeRow

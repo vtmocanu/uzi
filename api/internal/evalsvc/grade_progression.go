@@ -111,6 +111,7 @@ func (s *Service) admitGradeLocked(ctx context.Context, tx pgx.Tx, q *store.Quer
 		}
 		params.ProviderID = pgconv.UUID(*reviewer.ProviderID)
 		params.ProviderRevision = pgtype.Int4{Int32: *revision, Valid: true}
+		params.ProviderKeyMode = pgconv.Text(pin.keyMode())
 		params.ProviderKeySecretID = pgconv.UUID(*pin.ProviderKeySecretID)
 		params.ProviderKeyRev = pgtype.Int8{Int64: *pin.ProviderKeyRev, Valid: true}
 	}
