@@ -52,7 +52,9 @@ and logs every attempt.
   capability. A lane worker reaches only an allowlist of `/api/worker` routes.
 - **Model destinations by exact name only.** The lane admits `modelHost`
   (`api.anthropic.com` by default) and the operator-listed `providerHosts` by
-  exact name, never a wildcard, and no OpenAI host. The lane runs Claude only.
+  exact name, never a wildcard. uzi renders no OpenAI host by default and the
+  lane runs Claude only (the api admits only Claude provider site-list jobs);
+  the operator decides what `providerHosts` lists.
 
 ## Context
 
@@ -182,8 +184,8 @@ to drop direct model egress, and the `providerHosts` Allows with it.
     delivered keeps its credential and its reach until the removal converges;
     only the next claim is refused. An image-only rollback of the api to a
     release from before M3 fails closed: a queued provider site-list job fails
-    terminally with `provider_lane_unsupported`, and a create gets 409 with the
-    same reason.
+    terminally at its next claim (`credential unavailable:
+    provider_lane_unsupported`), and a create gets 409 with the same reason.
   - **Internal and in-cluster gateways are unsupported.** Names ending in
     `.localhost`, `.local`, `.internal`, `.arpa`, `.svc` or `.cluster.local` are
     refused, and the Drop belts keep the cluster's own ranges and the non-public

@@ -11,7 +11,7 @@ The isolated research lane is a worker namespace with no internet, plus
 content. It exists so an official-sources research run ([PRD
 #1906](../prds/done/1906-official-sources-web-research.md)) can read a vendor's
 documentation and datasheets from hosts on an admin-approved [site
-list](egress-profiles.md) and nowhere else, with every attempt logged. The
+list](egress-profiles.md) and nowhere else, with every attempt that reaches the fetcher logged. The
 design rationale is in [ADR-1906](../adr/1906-isolated-fetch-lane.md).
 
 **What uses the lane.** A run is placed in the lane only when it is bound to a
@@ -145,10 +145,12 @@ source (a bad value fails the render); the rest it does not check:
   provisioner. The lane trigger skips a user's opt-in, but not this switch, the
   per-user ephemeral cap, or the requirement that the lane is enabled.
 - **`workers.isolatedLane.modelHost`** is one exact host name, `api.anthropic.com`
-  by default; a `*` fails the render. No OpenAI host is admitted in the lane.
-  Change it only from a real failure. It is not a provider host: a custom
-  gateway on that name must be listed in `providerHosts` too (see [Provider
-  gateways on the lane](#provider-gateways-on-the-lane)).
+  by default; a `*` fails the render. Change it only from a real failure. It is
+  not a provider host: a custom gateway on that name must be listed in
+  `providerHosts` too (see [Provider gateways on the
+  lane](#provider-gateways-on-the-lane)). uzi renders no OpenAI host by default
+  and the lane runs Claude only (the api admits only Claude provider site-list
+  jobs); the operator decides what `providerHosts` lists.
 - **`workers.isolatedLane.providerHosts`** is empty by default, so the lane
   reaches no provider gateway. Set it only if site-list jobs should run on a
   [custom model provider](providers.md); see [Listing gateway
@@ -222,8 +224,10 @@ workers:
   and the entry's position, never its text. The api parses the same grammar from
   `UZI_ISOLATED_PROVIDER_HOSTS` and refuses to boot on a bad entry, naming
   `UZI_ISOLATED_PROVIDER_HOSTS entry <n>`.
-- **What it renders.** One list drives both sides, so the api and the network
-  always admit the same hosts. The api gets `UZI_ISOLATED_PROVIDER_HOSTS`
+- **What it renders.** Both sides are configured from the same list, and the
+  network also always admits `modelHost`; during a change they converge
+  separately ([Rolling out and removing a host](#rolling-out-and-removing-a-host)).
+  The api gets `UZI_ISOLATED_PROVIDER_HOSTS`
   (comma-joined, rendered only when the lane is on and the list is non-empty;
   setting it through `api.config` or `api.secretEnv` fails the render). The
   lane's policy gets one exact-name Allow per host, TCP 443 only: under Antrea
@@ -323,7 +327,8 @@ A listed gateway is therefore an operator-trusted content channel: it holds the
 run's key and writes the model's responses. A gateway that itself searches or
 proxies the web can put content into a run that is not on the site list, which
 the fetcher and its source log never see. Agent-initiated URL retrieval is still
-only through the fetcher, and every such attempt is still in the source log.
+only through the fetcher, and every such attempt that reaches the fetcher is still
+in the source log.
 
 ### The fetch tool and the key
 
@@ -333,7 +338,8 @@ exact JSON request body contains a form of the key (the same raw, escaped and
 percent-encoded forms the job scrubber matches, see [Jobs on a model
 provider](jobs.md#jobs-on-a-model-provider)). The model gets the code
 `provider_key_in_url` and the fixed text "the URL carries run credential
-material and was not sent". The screen is byte-exact: a key the agent only
+material and was not sent". The request never reaches the fetcher, so it is not
+in the source log either (logging it would publish the key). The screen is byte-exact: a key the agent only
 partly percent-encodes into a URL is not caught, and would reach the upstream
 site and the fetcher's source log. It protects against accidental publication,
 not against a key the agent has deliberately transformed. A lane session the
@@ -357,8 +363,9 @@ vendor fallback.
   refused, so removal is not instant revocation. Cancelling the job is the
   immediate stop.
 - **Rolling the api back to a release from before this change fails closed.** A
-  queued provider site-list job fails terminally with `provider_lane_unsupported`,
-  and a create gets 409 `provider_lane_unsupported`. Cancel or drain queued
+  queued provider site-list job fails terminally at its next claim
+  (`credential unavailable: provider_lane_unsupported`), and a create gets 409
+  `provider_lane_unsupported`. Cancel or drain queued
   provider site-list jobs before an image-only rollback.
 
 ## Site lists
@@ -440,6 +447,8 @@ The reason codes a refused row carries include `off_list`, `redirect_off_list`,
 `bad_request`, `url_too_long` (the requested URL itself is too long),
 `admission_refused`, `credential_invalid`, `control_unavailable` or `busy`;
 those refusals happen before a row is written, so they never appear in the log.
+On a provider run the worker's key screen answers `provider_key_in_url` before
+the request leaves the worker, so that refusal is not in the log either.
 `log_failed` means the fetcher could not confirm the log write: the row may or
 may not exist.
 

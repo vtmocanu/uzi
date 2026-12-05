@@ -284,10 +284,10 @@ and `isolated_job_v1` (and never under the uid split). Upgrade the lane's worker
 api: a lane worker without it never claims such a job, and once bound to one the sweeper fails it with
 the reason above. There is no migration and no new health text. The api is a single replica with
 `strategy: Recreate`, so changing `providerHosts` restarts it, and claims after the restart use the new
-list; the lane's network policy converges on its own schedule (see [Provider gateways on the
-lane](./isolated-research-lane.md#rolling-out-and-removing-a-host)). An image-only rollback of the api to
-a release from before M3 fails closed: a queued provider site-list job fails terminally with
-`provider_lane_unsupported`, and a create gets 409 with the same reason.
+list; the lane's network policy converges on its own schedule (see [Rolling out and removing a
+host](./isolated-research-lane.md#rolling-out-and-removing-a-host)). An image-only rollback of the api to
+a release from before M3 fails closed: a queued provider site-list job fails terminally at its next claim
+(`credential unavailable: provider_lane_unsupported`), and a create gets 409 with the same reason.
 
 **Activated, with an accepted redirect risk.** Workers advertise the capability `claude_provider_v1`
 by default (no switch), so a run bound to a provider starts on a current worker. The pinned Claude

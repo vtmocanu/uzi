@@ -208,7 +208,7 @@ unless the provider is yours (or an [admin-shared definition](#admin-shared-prov
   `/api/v1/jobs` for an owner whose Claude source is a provider runs on that provider, frozen when
   the job is created, with your provider key and no Anthropic token. A job that names a site list
   (`egress_profile`) runs on the isolated research lane and is admitted only when your operator listed
-  the provider's host for that lane (see the next bullet). A job never parks: revocation (a removed allowlist entry or a replaced, disabled or deleted key) or a gateway rate limit fails it. The
+  the provider's host for that lane (see [Site-list jobs on a provider](./jobs.md#site-list-jobs-on-a-provider)). A job never parks: revocation (a removed allowlist entry or a replaced, disabled or deleted key) or a gateway rate limit fails it. The
   same redirect risk applies, and the job's agent can see your provider key in its environment. The
   worker scrubs the key from what the job publishes and withholds output files that carry it, but
   matching covers only the key's raw, JSON-escaped, `\/`, `\u`-escaped and percent-encoded forms (other
