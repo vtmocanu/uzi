@@ -1549,7 +1549,7 @@ class RetainedRecoveryCancelled extends RetainedRecoveryStop {}
  *  claim, the presented gate and no pending switch) never came back confirmed. Nothing implementation-shaped has started: the
  *  flight takes the ordinary retained-recovery stop (clone, HOME and custody kept, no failed report). `why` names the cause for
  *  the log only; the message stays the parent's. */
-export class ApprovedRunningUnconfirmedStop extends RetainedRecoveryStop {
+class ApprovedRunningUnconfirmedStop extends RetainedRecoveryStop {
   constructor(readonly why: string, options?: ErrorOptions) { super(options); this.name = "ApprovedRunningUnconfirmedStop"; }
 }
 
