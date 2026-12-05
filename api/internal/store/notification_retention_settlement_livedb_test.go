@@ -37,6 +37,9 @@ func (p *retentionPoster) PostBlocks(context.Context, string, string, string, []
 	p.posts <- struct{}{}
 	return "1.0", nil
 }
+func (p *retentionPoster) PostThreadBroadcast(ctx context.Context, channel, thread, fallback string, blocks []slack.Block) (string, error) {
+	return p.PostBlocks(ctx, channel, thread, fallback, blocks)
+}
 
 // Every stamp executes the real query; the channel observes all settlements,
 // including rows which the subsequent retention call deletes.

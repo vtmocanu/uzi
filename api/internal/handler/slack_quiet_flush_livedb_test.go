@@ -54,6 +54,8 @@ type qfCall struct {
 	text     string // the blocks as unescaped JSON, for substring checks
 	ts       string // what the call answered with on success
 	err      error  // what the call answered with on failure
+	// broadcast is true for a PostThreadBroadcast (method is still "blocks").
+	broadcast bool
 }
 
 type qfWorld struct {
@@ -136,7 +138,15 @@ func (p *qfPoster) Post(_ context.Context, channelID, threadTS, text string) (st
 }
 
 func (p *qfPoster) PostBlocks(ctx context.Context, channelID, threadTS, fallback string, blocks []slack.Block) (string, error) {
-	c := qfCall{method: "blocks", channel: channelID, thread: threadTS, fallback: fallback, text: qfBlocksText(blocks)}
+	return p.postBlocks(ctx, channelID, threadTS, fallback, blocks, false)
+}
+
+func (p *qfPoster) PostThreadBroadcast(ctx context.Context, channelID, threadTS, fallback string, blocks []slack.Block) (string, error) {
+	return p.postBlocks(ctx, channelID, threadTS, fallback, blocks, true)
+}
+
+func (p *qfPoster) postBlocks(ctx context.Context, channelID, threadTS, fallback string, blocks []slack.Block, broadcast bool) (string, error) {
+	c := qfCall{method: "blocks", channel: channelID, thread: threadTS, fallback: fallback, text: qfBlocksText(blocks), broadcast: broadcast}
 	if p.onBlocks != nil {
 		c.err = p.onBlocks(c)
 	}

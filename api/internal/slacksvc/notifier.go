@@ -126,6 +126,11 @@ type Poster interface {
 	// is the notification/plain-text fallback. Used for the link-confirmation DM
 	// (Confirm / Not me) and the approval gate (Approve / Reject).
 	PostBlocks(ctx context.Context, channelID, threadTS, fallbackText string, blocks []slack.Block) (string, error)
+	// PostThreadBroadcast posts a Block Kit thread reply that Slack also shows in the
+	// conversation (reply_broadcast), through the same single send as PostBlocks. threadTS is
+	// required: an empty one is refused before any request. Used only for a run's terminal reply
+	// (#5022).
+	PostThreadBroadcast(ctx context.Context, channelID, threadTS, fallbackText string, blocks []slack.Block) (string, error)
 	// UpdateBlocks edits a message in place to a new Block Kit body (fallbackText is
 	// the plain-text fallback). The gate flow swaps its buttons for a reject-pending
 	// or resolved state, which a text-only Update could not do.
