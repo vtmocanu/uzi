@@ -109,9 +109,11 @@ type fakeSched struct {
 	anchorShows func(a store.MarkSlackDecisionAnchoredParams) bool
 	overBound   []uuid.UUID
 
-	calls       []string
-	flushLim    []int32
-	recoverArgs []store.RecoverSlackSendsParams
+	calls    []string
+	flushLim []int32
+	// flushReturned is what the last ClaimSlackFlushCandidates call returned.
+	flushReturned []store.ClaimSlackFlushCandidatesRow
+	recoverArgs   []store.RecoverSlackSendsParams
 	// expiredArgs records every DeleteExpiredSlackDeferredItems call (the IncludeOverflow gate), and
 	// expiredRows, when set, is the row count the nth (1-based) call reports.
 	expiredArgs []store.DeleteExpiredSlackDeferredItemsParams
@@ -494,6 +496,7 @@ func (f *fakeSched) ClaimSlackFlushCandidates(_ context.Context, lim int32) ([]s
 		}
 		return out[i].UserID.String() < out[j].UserID.String()
 	})
+	f.flushReturned = out
 	return out, nil
 }
 

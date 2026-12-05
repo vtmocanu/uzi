@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -192,6 +193,28 @@ type scheduler struct {
 	pendingCounterSweep bool
 }
 
+// schedProgress counts what the scheduler and its drain have done, for ScheduledQuiesced.
+type schedProgress struct {
+	ticks   atomic.Int64 // ticks that ran to the end (selection included)
+	offered atomic.Int64 // events put on the drain channel
+	handled atomic.Int64 // scheduled events the drain handled to the end
+	timers  atomic.Int64 // offers still waiting on a timer
+}
+
+// ScheduledQuiesced reports whether the scheduler has run at least one whole tick and every scheduled
+// event it has offered since has been handled to the end, with no offer waiting on a timer. A test
+// that expects nothing to be sent after a start waits for it, so that a send the first tick selected
+// and the drain has not reached yet cannot pass for "nothing happened". It is a statement about the
+// work already offered: a later tick can offer more.
+func (n *Notifier) ScheduledQuiesced() bool {
+	p := &n.schedProgress
+	if p.ticks.Load() == 0 || p.timers.Load() != 0 {
+		return false
+	}
+	handled := p.handled.Load() // before offered: an offer made in between reads as not yet handled
+	return handled >= p.offered.Load()
+}
+
 // newScheduler returns the notifier's scheduler, or nil while it is off (no boot id, a preferences
 // store or a poster without the scheduled capabilities).
 func (n *Notifier) newScheduler() *scheduler {
@@ -282,6 +305,7 @@ func (s *scheduler) tick(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	defer s.n.schedProgress.ticks.Add(1)
 	now := s.n.now()
 	_ = s.recoverClaims(ctx) // a failure is logged there; s.recovered gates what needs recovery done
 	if s.lastHourly.IsZero() || now.Sub(s.lastHourly) >= schedHourly {
@@ -462,6 +486,7 @@ func (s *scheduler) offerAt(ev schedEvent, at time.Time) {
 	}
 	s.stopSeq++
 	id := s.stopSeq
+	s.n.schedProgress.timers.Add(1)
 	s.stops[id] = s.afterFunc(d, func() {
 		s.mu.Lock()
 		delete(s.stops, id)
@@ -470,6 +495,7 @@ func (s *scheduler) offerAt(ev schedEvent, at time.Time) {
 		if !closed {
 			s.enqueue(ev)
 		}
+		s.n.schedProgress.timers.Add(-1) // after the enqueue counted the event as offered
 	})
 }
 
@@ -488,10 +514,12 @@ func (s *scheduler) reserve(k schedKey) bool {
 
 // enqueue sends an event whose key is reserved; a full channel drops it and frees the key.
 func (s *scheduler) enqueue(ev schedEvent) bool {
+	s.n.schedProgress.offered.Add(1) // before the send: the drain can handle the event at once
 	select {
 	case s.ch <- ev:
 		return true
 	default:
+		s.n.schedProgress.offered.Add(-1)
 		s.release(ev.key())
 		s.n.logger.Warn("slack notifier: scheduled event queue full, dropping; the next tick selects it again", "owner", ev.owner.String())
 		return false
@@ -511,6 +539,7 @@ func (n *Notifier) handleScheduled(ctx context.Context, ev schedEvent) {
 	if s == nil {
 		return
 	}
+	defer n.schedProgress.handled.Add(1)
 	s.release(ev.key())
 	switch ev.kind {
 	case schedFlush:

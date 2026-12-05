@@ -66,6 +66,9 @@ type digestInput struct {
 
 	fires   []store.ListSlackDigestScheduleFiresRow
 	notices []digestNotice
+	// moreNotices counts owned notices that were not read because the Scheduled section had no line
+	// left for them: they are part of its "N more in uzi" count, as the lines past the cap are.
+	moreNotices int
 	// counter is the notifications folded into the digest overflow counter (what is not listed).
 	counter int32
 
@@ -436,7 +439,7 @@ func (in digestInput) sections() []digestSection {
 	}
 	if len(lines) > 0 || in.counter > 0 {
 		sec := digestSection{id: "scheduled", title: "Scheduled (latest fire each)", lines: lines[:min(len(lines), digestSectionCap)]}
-		if more := max(len(lines)-digestSectionCap, 0) + int(in.counter); more > 0 {
+		if more := max(len(lines)-digestSectionCap, 0) + in.moreNotices + int(in.counter); more > 0 {
 			sec.more, sec.moreLink = moreInUzi(more, false), "/schedules"
 		}
 		out = append(out, sec)

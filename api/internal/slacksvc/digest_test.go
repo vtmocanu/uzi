@@ -338,7 +338,10 @@ func TestDigestSelectionTakesAHundredOldestDueFirst(t *testing.T) {
 }
 
 // The digest selector has its own cap: more than a hundred quiet-hours candidates keep the flush's
-// order and cap, and the digests are still offered.
+// rotation and cap, and the digests are still offered in the same tick. The flush candidates are
+// ranked by the store's rotation (least recently checked first), which here differs from due order:
+// the first fifty owners were checked a moment ago, so the hundred the store returns are the LAST
+// hundred by due time, and those, not the hundred oldest due, are offered.
 func TestDigestSelectionIsNotCutByTheFlushCap(t *testing.T) {
 	e := newDigestEnv(t, quietAfter)
 	e.fs.digestOwners, e.fs.ctxByUser = nil, nil
@@ -346,7 +349,10 @@ func TestDigestSelectionIsNotCutByTheFlushCap(t *testing.T) {
 	flushOwners := make([]uuid.UUID, 150)
 	for i := range flushOwners {
 		flushOwners[i] = uuid.New()
-		e.fs.add(flushOwners[i], uuid.Nil, "automation", "notif:"+uuid.NewString(), "judge_review", base.Add(time.Duration(i)*time.Minute))
+		it := e.fs.add(flushOwners[i], uuid.Nil, "automation", "notif:"+uuid.NewString(), "judge_review", base.Add(time.Duration(i)*time.Minute))
+		if i < 50 {
+			it.checkedAt = quietAfter // recently checked: the rotation puts these owners last
+		}
 	}
 	digestOwners := make([]uuid.UUID, 5)
 	for i := range digestOwners {
@@ -366,8 +372,15 @@ func TestDigestSelectionIsNotCutByTheFlushCap(t *testing.T) {
 			digest = append(digest, ev.owner)
 		}
 	}
-	if len(flush) != 100 || !slices.Equal(flush, flushOwners[:100]) {
-		t.Fatalf("flush owners offered = %d, want the oldest 100 in order", len(flush))
+	var returned []uuid.UUID
+	for _, r := range e.fs.flushReturned {
+		returned = append(returned, r.UserID)
+	}
+	if len(returned) != 100 || slices.Equal(returned, flushOwners[:100]) {
+		t.Fatalf("fixture: the store returned %d owners, want a hundred that are not the oldest hundred by due time", len(returned))
+	}
+	if !slices.Equal(flush, returned) || !slices.Equal(flush, flushOwners[50:]) {
+		t.Fatalf("flush owners offered differ from what the store returned (%d offered, %d returned): the flush keeps its rotation and cap", len(flush), len(returned))
 	}
 	if !slices.Equal(digest, digestOwners) {
 		t.Fatalf("digest owners offered = %d, want all 5 beside the 100 flushes", len(digest))
@@ -508,9 +521,10 @@ func fireRow(slug string, fired time.Time, lf apitypes.LastFire) fsFire {
 	}
 }
 
-// The data window is (after, upto]: upto is the claim's own claimed_at minus five minutes, after is
-// claimed_at of the latest POSTED digest minus five minutes (the previous window's upto), else 24 hours
-// before upto.
+// The data windows are (after, upto]. Finished runs: upto is the claim's own claimed_at minus five
+// minutes, after is claimed_at of the latest POSTED digest minus five minutes (the previous window's
+// upto), else 24 hours before upto. Schedule fires: no lag, upto is claimed_at, after is claimed_at of
+// the latest POSTED digest, else 24 hours before claimed_at.
 func TestDigestDataWindows(t *testing.T) {
 	e := newDigestEnv(t, digestDue)
 	claim1 := digestDue
@@ -529,8 +543,12 @@ func TestDigestDataWindows(t *testing.T) {
 		t.Fatalf("windows read = %+v", e.fs.windows)
 	}
 	for _, w := range e.fs.windows {
-		if !w.after.Equal(claim1.Add(-lag-24*time.Hour)) || !w.upto.Equal(claim1.Add(-lag)) {
-			t.Fatalf("first digest %s window = (%s, %s], want (claim-5m-24h, claim-5m]", w.call, w.after, w.upto)
+		wantAfter, wantUpto := claim1.Add(-lag-24*time.Hour), claim1.Add(-lag) // finished runs: lagged
+		if w.call == "fires" {
+			wantAfter, wantUpto = claim1.Add(-24*time.Hour), claim1 // schedule fires: no lag
+		}
+		if !w.after.Equal(wantAfter) || !w.upto.Equal(wantUpto) {
+			t.Fatalf("first digest %s window = (%s, %s], want (%s, %s]", w.call, w.after, w.upto, wantAfter, wantUpto)
 		}
 	}
 	text := e.summaries()[0].text
@@ -546,9 +564,14 @@ func TestDigestDataWindows(t *testing.T) {
 	e.fs.finished = append(e.fs.finished, fsFinished{parityUser, finishedRow(4, "cancelled", claim2.Add(-time.Hour))})
 	e.setNow(claim2)
 	e.tick()
-	last := e.fs.windows[len(e.fs.windows)-1]
-	if !last.after.Equal(claim1.Add(-lag)) || !last.upto.Equal(claim2.Add(-lag)) {
-		t.Fatalf("second digest window = (%s, %s], want (%s, %s]", last.after, last.upto, claim1.Add(-lag), claim2.Add(-lag))
+	for _, w := range e.fs.windows[len(e.fs.windows)-2:] {
+		wantAfter, wantUpto := claim1.Add(-lag), claim2.Add(-lag)
+		if w.call == "fires" {
+			wantAfter, wantUpto = claim1, claim2
+		}
+		if !w.after.Equal(wantAfter) || !w.upto.Equal(wantUpto) {
+			t.Fatalf("second digest %s window = (%s, %s], want (%s, %s]", w.call, w.after, w.upto, wantAfter, wantUpto)
+		}
 	}
 	// Run 3 ended an hour after the first claim: outside the first window, inside the second. Run 2 was
 	// in the first and is not repeated.
@@ -567,18 +590,22 @@ func TestDigestWindowIgnoresDigestsThatWereNotPosted(t *testing.T) {
 	skipped.claimedAt = digestDue.Add(-24 * time.Hour)
 	e.tick()
 	for _, w := range e.fs.windows {
-		if want := posted.claimedAt.Add(-5 * time.Minute); !w.after.Equal(want) {
-			t.Fatalf("window starts at %s, want the posted digest's claim minus the 5 minute lag %s", w.after, want)
+		want := posted.claimedAt.Add(-5 * time.Minute) // finished runs: the posted digest's claim minus the lag
+		if w.call == "fires" {
+			want = posted.claimedAt // schedule fires: the posted digest's claim itself
+		}
+		if !w.after.Equal(want) {
+			t.Fatalf("%s window starts at %s, want %s", w.call, w.after, want)
 		}
 	}
 }
 
-// A run or schedule fire is stamped when its transaction STARTS (finished_at is now() of that
-// transaction, fired_at the Go clock before the insert), so one stamped just before a digest's claim can
-// commit after the digest's reads ran. Both edges of every window therefore sit five minutes behind the
-// claim, so such a row falls in the NEXT digest instead of in none: the windows are contiguous and the
-// edge belongs to the earlier one ((after, upto]).
-func TestDigestWindowLagKeepsALateCommittingRowForTheNextDigest(t *testing.T) {
+// A run is stamped when its transaction STARTS (finished_at is now() of that transaction), so one
+// stamped just before a digest's claim can commit after the digest's reads ran. Both edges of every
+// finished-runs window therefore sit five minutes behind the claim, so such a run falls in the NEXT
+// digest instead of in none: the windows are contiguous and the edge belongs to the earlier one
+// ((after, upto]).
+func TestDigestFinishedRunsWindowLagKeepsALateCommittingRunForTheNextDigest(t *testing.T) {
 	e := newDigestEnv(t, digestDue)
 	claim1, claim2 := digestDue, digestDue.Add(24*time.Hour)
 	e.fs.finished = []fsFinished{
@@ -588,23 +615,16 @@ func TestDigestWindowLagKeepsALateCommittingRowForTheNextDigest(t *testing.T) {
 		{parityUser, finishedRow(4, "failed", claim2.Add(-6*time.Minute))},                // before the second upto: the second
 		{parityUser, finishedRow(5, "completed", claim2.Add(-time.Minute))},               // one minute before the second claim: the third
 	}
-	e.fs.fires = []fsFire{
-		fireRow("fire-before-edge", claim1.Add(-5*time.Minute), apitypes.LastFire{}),
-		fireRow("fire-near-claim", claim1.Add(-time.Minute), apitypes.LastFire{}),
-	}
 
 	e.tick()
 	first := e.summaries()[0].text
 	if !strings.Contains(first, "Finished since the last digest (1)") || !strings.Contains(first, "Finished 1") {
 		t.Fatalf("the first digest must hold exactly the run on its upto edge:\n%s", first)
 	}
-	for _, n := range []string{"Finished 2", "Finished 3", "Finished 4", "Finished 5", "fire-near-claim"} {
+	for _, n := range []string{"Finished 2", "Finished 3", "Finished 4", "Finished 5"} {
 		if strings.Contains(first, n) {
 			t.Fatalf("the first digest holds %q, which was stamped inside the lag before its claim:\n%s", n, first)
 		}
-	}
-	if !strings.Contains(first, "fire-before-edge") {
-		t.Fatalf("the first digest lacks the fire on its upto edge:\n%s", first)
 	}
 
 	e.setNow(claim2)
@@ -613,12 +633,76 @@ func TestDigestWindowLagKeepsALateCommittingRowForTheNextDigest(t *testing.T) {
 	if !strings.Contains(second, "Finished since the last digest (3)") {
 		t.Fatalf("the second digest must hold the three runs between the two upto edges:\n%s", second)
 	}
-	for _, n := range []string{"Finished 2", "Finished 3", "Finished 4", "fire-near-claim"} {
+	for _, n := range []string{"Finished 2", "Finished 3", "Finished 4"} {
 		if !strings.Contains(second, n) {
 			t.Fatalf("the second digest lost %q (contiguity):\n%s", n, second)
 		}
 	}
-	for _, n := range []string{"Finished 1", "Finished 5", "fire-before-edge"} {
+	for _, n := range []string{"Finished 1", "Finished 5"} {
+		if strings.Contains(second, n) {
+			t.Fatalf("the second digest repeats or pre-empts %q:\n%s", n, second)
+		}
+	}
+}
+
+// The schedule fires window takes no lag. A schedule's fire is read from its single, overwritten
+// last_fire, so one that fires more often than the five minute lag always has a last_fire newer than
+// claim - 5 min: a lagged window would leave it out of every digest.
+func TestDigestScheduleFiredTwoMinutesBeforeTheClaimIsInThatDigest(t *testing.T) {
+	e := newDigestEnv(t, digestDue)
+	claim1, claim2 := digestDue, digestDue.Add(24*time.Hour)
+	e.fs.fires = []fsFire{fireRow("every-two-minutes", claim1.Add(-2*time.Minute), apitypes.LastFire{Matched: 0})}
+	e.tick()
+	if first := e.summaries()[0].text; !strings.Contains(first, "every-two-minutes") {
+		t.Fatalf("a schedule that fired 2 minutes before the claim is missing from that digest:\n%s", first)
+	}
+
+	// The same schedule a day later: its last_fire was overwritten by a fire 2 minutes before the second claim.
+	e.fs.fires = []fsFire{fireRow("every-two-minutes", claim2.Add(-2*time.Minute), apitypes.LastFire{Matched: 0})}
+	e.setNow(claim2)
+	e.tick()
+	if second := e.summaries()[1].text; !strings.Contains(second, "every-two-minutes") {
+		t.Fatalf("the schedule is missing from the second digest too:\n%s", second)
+	}
+}
+
+// The fires windows of two digests are contiguous with no lag: the first holds a fire up to and
+// including its own claim, the second one from just after it up to and including its own claim, and
+// no fire is in both or in neither.
+func TestDigestScheduleFiresWindowsAreContiguousAcrossTwoDigests(t *testing.T) {
+	e := newDigestEnv(t, digestDue)
+	claim1, claim2 := digestDue, digestDue.Add(24*time.Hour)
+	e.fs.fires = []fsFire{
+		fireRow("fire-day-before", claim1.Add(-24*time.Hour), apitypes.LastFire{}),               // on the first window's open edge: outside
+		fireRow("fire-first-window", claim1.Add(-24*time.Hour+time.Second), apitypes.LastFire{}), // just inside it
+		fireRow("fire-on-claim-1", claim1, apitypes.LastFire{}),                                  // on its closing edge: first
+	}
+	e.tick()
+	first := e.summaries()[0].text
+	for _, n := range []string{"fire-first-window", "fire-on-claim-1"} {
+		if !strings.Contains(first, n) {
+			t.Fatalf("the first digest lacks %q:\n%s", n, first)
+		}
+	}
+	if strings.Contains(first, "fire-day-before") {
+		t.Fatalf("the first digest reaches past its 24 hours:\n%s", first)
+	}
+
+	e.fs.fires = []fsFire{
+		fireRow("fire-on-claim-1", claim1, apitypes.LastFire{}),                     // already reported
+		fireRow("fire-after-claim-1", claim1.Add(time.Second), apitypes.LastFire{}), // just after: the second
+		fireRow("fire-on-claim-2", claim2, apitypes.LastFire{}),                     // on its closing edge: the second
+		fireRow("fire-after-claim-2", claim2.Add(time.Second), apitypes.LastFire{}), // the third
+	}
+	e.setNow(claim2)
+	e.tick()
+	second := e.summaries()[1].text
+	for _, n := range []string{"fire-after-claim-1", "fire-on-claim-2"} {
+		if !strings.Contains(second, n) {
+			t.Fatalf("the second digest lost %q (contiguity):\n%s", n, second)
+		}
+	}
+	for _, n := range []string{"fire-on-claim-1", "fire-after-claim-2"} {
 		if strings.Contains(second, n) {
 			t.Fatalf("the second digest repeats or pre-empts %q:\n%s", n, second)
 		}
@@ -683,6 +767,35 @@ func TestDigestDrainRechecksTheOwnersSettings(t *testing.T) {
 			if e.fs.callCount("ClaimAndOwnSlackSend") != 0 || len(e.summaries()) != 0 {
 				t.Fatalf("a %s slot was claimed again: %v", state, e.fs.calls)
 			}
+		}
+	})
+}
+
+// An event that sat in the queue until its slot fell out of the 48 hour lookback is dropped: it is not
+// even recorded as late. One still inside the lookback and past the three hour bound is.
+func TestDigestDrainDropsAnEventThatAgedOutOfTheLookback(t *testing.T) {
+	t.Run("aged out: dropped without a claim", func(t *testing.T) {
+		for _, age := range []time.Duration{48 * time.Hour, 49 * time.Hour} {
+			e := newDigestEnv(t, digestDue.Add(time.Minute))
+			evs := e.offered()
+			if len(evs) != 1 || evs[0].slot != "2026-12-01" {
+				t.Fatalf("offered %v", evs)
+			}
+			e.notice("schedule_error", "")
+			e.setNow(digestDue.Add(age))
+			e.n.handleScheduled(context.Background(), evs[0])
+			if len(e.digestSends()) != 0 || e.fs.callCount("ClaimAndOwnSlackSend") != 0 || len(e.summaries()) != 0 {
+				t.Fatalf("an event whose slot is %s old claimed a slot: %+v, %v", age, e.digestSends(), e.fs.calls)
+			}
+		}
+	})
+	t.Run("inside the lookback and past three hours: recorded late", func(t *testing.T) {
+		e := newDigestEnv(t, digestDue.Add(time.Minute))
+		evs := e.offered()
+		e.setNow(digestDue.Add(48*time.Hour - time.Minute))
+		e.n.handleScheduled(context.Background(), evs[0])
+		if s := e.onlyDigest(); s.state != "skipped_late" {
+			t.Fatalf("send = %+v, want skipped_late", s)
 		}
 	})
 }
@@ -785,6 +898,28 @@ func TestDigestCutoffIsCheckedImmediatelyBeforeTheStartMark(t *testing.T) {
 		}
 		if s := e.onlyDigest(); s.state != "skipped_late" || e.fs.callCount("MarkSlackSendStarted") != 0 {
 			t.Fatalf("send = %+v, calls %v", s, e.fs.calls)
+		}
+	})
+	t.Run("empty content, the clock moves past the cutoff while the data is read", func(t *testing.T) {
+		// The slot passed the first lateness check; by the time the (empty) data is read it has not.
+		e := newDigestEnv(t, digestDue.Add(3*time.Hour-10*time.Second))
+		e.src.data = DigestData{}
+		e.src.hook = func() { e.clock.advance(20 * time.Second) }
+		e.tick()
+		if len(e.summaries()) != 0 || e.fs.callCount("MarkSlackSendStarted") != 0 {
+			t.Fatalf("a late digest started: %v", e.fs.calls)
+		}
+		if s := e.onlyDigest(); s.state != "skipped_late" {
+			t.Fatalf("send = %+v, want skipped_late (the slot is past its cutoff), not skipped_empty", s)
+		}
+	})
+	t.Run("empty content inside the cutoff is skipped_empty", func(t *testing.T) {
+		e := newDigestEnv(t, digestDue.Add(3*time.Hour-time.Minute))
+		e.src.data = DigestData{}
+		e.src.hook = func() { e.clock.advance(5 * time.Second) }
+		e.tick()
+		if s := e.onlyDigest(); s.state != "skipped_empty" {
+			t.Fatalf("send = %+v, want skipped_empty", s)
 		}
 	})
 	t.Run("just inside the cutoff the digest is sent", func(t *testing.T) {
@@ -1256,5 +1391,85 @@ func TestDigestNeedsADMThatIsStillTheOwners(t *testing.T) {
 	e.tick()
 	if len(e.summaries()) != 0 || e.fs.callCount("ClaimAndOwnSlackSend") != 0 {
 		t.Fatalf("an owner with no verified DM was claimed or sent: %v", e.fs.calls)
+	}
+}
+
+// --- bounded reads
+
+// The reads a digest makes per line are bounded by what it displays: a notification title is read only
+// for a notice that gets a line (the Scheduled section lists ten lines, schedule fires first). The
+// notices past them are counted in "N more in uzi" and consumed by the send, never read.
+func TestDigestReadsOnlyTheNoticeTitlesItDisplays(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		fires     int
+		wantReads int
+	}{
+		{"no fires: ten lines", 0, 10},
+		{"four fires leave six lines", 4, 6},
+		{"ten fires leave none", 10, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newDigestEnv(t, digestDue)
+			var notices []*fsItem
+			for i := 1; i <= 14; i++ {
+				notices = append(notices, e.notice("schedule_error", fmt.Sprintf("Title-%02d", i)))
+			}
+			e.counter(3)
+			for i := 0; i < tc.fires; i++ {
+				e.fs.fires = append(e.fs.fires, fireRow(fmt.Sprintf("job-%02d", i), digestDue.Add(-time.Hour), apitypes.LastFire{Matched: 0}))
+			}
+			e.tick()
+			if got := e.fs.callCount("GetSlackSummaryNotificationTitle"); got != tc.wantReads {
+				t.Fatalf("title reads = %d, want %d", got, tc.wantReads)
+			}
+			sums := e.summaries()
+			if len(sums) != 1 {
+				t.Fatalf("digests = %d", len(sums))
+			}
+			for i := 1; i <= 14; i++ {
+				title := fmt.Sprintf("Title-%02d", i)
+				if shown := strings.Contains(sums[0].text, title); shown != (i <= tc.wantReads) {
+					t.Fatalf("%s shown = %v, want %v (the oldest notices take the free lines):\n%s", title, shown, i <= tc.wantReads, sums[0].text)
+				}
+			}
+			// 14 notices and a counter of 3: the lines not shown plus the counter, in one "N more" line.
+			if more := 14 - tc.wantReads + 3; !strings.Contains(sums[0].contextTx, fmt.Sprintf("%d more in uzi", more)) {
+				t.Fatalf("the Scheduled more line must count %d, have %q", more, sums[0].contextTx)
+			}
+			for i, it := range notices {
+				if !it.consumed {
+					t.Fatalf("notice %d was not consumed by the digest", i+1)
+				}
+			}
+		})
+	}
+}
+
+// ScheduledQuiesced is the barrier a test waits on to know that what a tick offered has been handled:
+// not before a whole tick ran, not while an event is queued, not while an offer waits on a timer.
+func TestScheduledQuiescedMeansOfferedWorkWasHandled(t *testing.T) {
+	e := newDigestEnv(t, digestDue)
+	if e.n.ScheduledQuiesced() {
+		t.Fatal("quiesced before any tick")
+	}
+	e.s.tick(context.Background()) // selects the owner's digest and enqueues it
+	if len(e.s.ch) != 1 {
+		t.Fatalf("queued events = %d, want the one digest", len(e.s.ch))
+	}
+	if e.n.ScheduledQuiesced() {
+		t.Fatal("quiesced while a selected digest is still queued")
+	}
+	e.drain()
+	if !e.n.ScheduledQuiesced() || len(e.summaries()) != 1 {
+		t.Fatalf("not quiesced after the drain handled the digest (%d sent)", len(e.summaries()))
+	}
+	e.s.offerAt(schedEvent{kind: schedDigest, owner: parityUser, slot: "2026-12-01"}, e.clock.now().Add(time.Minute))
+	if e.n.ScheduledQuiesced() {
+		t.Fatal("quiesced while an offer waits on a timer")
+	}
+	e.runTimers()
+	if !e.n.ScheduledQuiesced() {
+		t.Fatal("not quiesced after the timer fired and its event was handled")
 	}
 }

@@ -92,6 +92,16 @@ func (p *qfProc) waitScan(n int32) {
 	p.fx.waitFor("the digest owner scan", func() bool { return dgScanCount(p.st) >= n })
 }
 
+// waitSettled waits until the process's first digest selection has finished AND everything it offered has
+// been handled by the drain (slacksvc.Notifier.ScheduledQuiesced). The scan counter alone is not enough:
+// it moves when the owner scan returns, before any digest is offered or drained, so a test that expects
+// "nothing was sent again" would otherwise assert before a duplicate could be enqueued, claimed or posted.
+func (p *qfProc) waitSettled() {
+	p.fx.t.Helper()
+	p.waitScan(1)
+	p.fx.waitFor("the scheduler to finish its first tick and the drain to handle what it offered", p.n.ScheduledQuiesced)
+}
+
 func dgTime(t time.Time) pgtype.Time {
 	t = t.UTC()
 	return pgtype.Time{Microseconds: int64(t.Hour()*60+t.Minute()) * int64(time.Minute/time.Microsecond), Valid: true}
@@ -356,7 +366,7 @@ func TestDigestExample3LateWithinThreeHoursIsSentOnceAndLaterIsSkippedLateLiveDB
 		}
 		p1.stop()
 		p2 := fx.startDigest(src)
-		p2.waitScan(1)
+		p2.waitSettled()
 		if got := len(fx.world.to(fx.channel)); got != 1 || len(fx.dgSends()) != 1 || fx.dgOnly().State != "posted" {
 			t.Fatalf("a restart sent the posted digest again: %d calls, claims %+v", got, fx.dgSends())
 		}
@@ -371,8 +381,12 @@ func TestDigestExample3LateWithinThreeHoursIsSentOnceAndLaterIsSkippedLateLiveDB
 		fx.dgSetDigest("", due, now.Add(-5*time.Hour))
 		notice := fx.dgNotice("schedule_error")
 		src := &dgSource{}
-		fx.startDigest(src)
+		p := fx.startDigest(src)
 		skipped := fx.dgWait("skipped_late")
+		p.waitSettled() // nothing more is claimed or sent after the late slot was recorded
+		if got := fx.dgSends(); len(got) != 1 || got[0].State != "skipped_late" {
+			t.Fatalf("claims after the scheduler settled = %+v, want only the skipped_late slot", got)
+		}
 		if skipped.Slot != dgSlotOf(due) || skipped.Attempts != 1 {
 			t.Fatalf("claim %+v, want %s skipped_late on its first attempt", skipped, dgSlotOf(due))
 		}
@@ -479,7 +493,7 @@ func TestDigestRecoveryOfAnOldBootsClaimLiveDB(t *testing.T) {
 		}
 
 		p2 := fx.startDigest(src)
-		p2.waitScan(1)
+		p2.waitSettled()
 		claim = fx.dgOnly()
 		if claim.State != "ambiguous" || claim.Attempts != 1 {
 			t.Fatalf("final claim %+v, want ambiguous at attempt 1", claim)

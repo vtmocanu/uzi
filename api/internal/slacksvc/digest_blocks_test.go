@@ -413,14 +413,27 @@ func TestDigestBoundsAnExpandingURLAndLongLines(t *testing.T) {
 		for i := 0; i < 10; i++ {
 			in.finished = append(in.finished, withPR(ffRow(200+i, "completed", strings.Repeat("&é<", 100)), 4000+i))
 		}
+		// The first run's merge request URL expands past 2000 bytes once serialized: its link is dropped.
+		in.finished[0].rc.MrWebUrl = txt(expandingURL(t))
 		in.finishedTotal = 25
 		for i := 0; i < 12; i++ {
 			in.notices = append(in.notices, digestNotice{text: strings.Repeat("&lt;x", 700), run: homeUUID(300 + i)})
 		}
 		in.counter = 99
 		blocks, fallback := digestBlocks(in)
+		digestGolden(t, "maxlen", blocks, fallback)
 		if len(blocks) > digestMaxBlocks {
 			t.Fatalf("blocks = %d, want at most %d", len(blocks), digestMaxBlocks)
+		}
+		var first string
+		for _, l := range strings.Split(strings.Join(sectionTexts(blocks), "\n"), "\n") {
+			if strings.HasPrefix(l, "✅ Completed") {
+				first = l
+				break
+			}
+		}
+		if first == "" || strings.Contains(first, "github.com") || !strings.Contains(first, "|Open in uzi>") {
+			t.Fatalf("the expanding merge request link must be dropped and the run link kept: %.200q", first)
 		}
 		for _, s := range sectionTexts(blocks) {
 			if n := utf8.RuneCountInString(s); n > 3000 {
