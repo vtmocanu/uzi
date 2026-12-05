@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -160,7 +159,6 @@ type PublicationReport struct {
 	TrialID        uuid.UUID                 `json:"trial_id"`
 	Stage          string                    `json:"stage"`
 	Reason         string                    `json:"reason,omitempty"`
-	DraftURL       string                    `json:"draft_url,omitempty"`
 	RenameCleanup  *PublicationRenameCleanup `json:"rename_cleanup,omitempty"`
 	CIOnLiveTarget *PublicationCIReport      `json:"ci_on_live_target,omitempty"`
 }
@@ -399,7 +397,7 @@ func addPublicationReport(ctx context.Context, q *store.Queries, owner uuid.UUID
 	}
 	for _, row := range rows {
 		entry := PublicationReport{
-			TrialID: row.TrialID, Stage: row.Stage, Reason: strings.TrimPrefix(row.Reason.String, deletePending), DraftURL: publicationReportURL(row),
+			TrialID: row.TrialID, Stage: row.Stage, Reason: strings.TrimPrefix(row.Reason.String, deletePending),
 		}
 		if heldForDraftRename(row) {
 			entry.RenameCleanup = &PublicationRenameCleanup{
@@ -485,36 +483,6 @@ func validPublicationRepoPath(path string) bool {
 func validPublicationTargetRef(ref string) bool {
 	return len(ref) <= 1024 && strings.HasPrefix(ref, "refs/heads/") &&
 		safePublicationText(ref) && plumbing.ReferenceName(ref).Validate() == nil
-}
-
-var publicationPullPath = regexp.MustCompile(`^/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+/pull/[1-9][0-9]*$`)
-
-func publicationReportURL(row store.EvalPublication) string {
-	if !hasPublicationDraft(row) {
-		return ""
-	}
-	web, err := url.Parse(row.PrUrl.String)
-	if err != nil || web.Scheme != "https" || web.User != nil || web.RawPath != "" ||
-		web.ForceQuery || web.RawQuery != "" || web.Fragment != "" || !publicationPullPath.MatchString(web.Path) ||
-		!strings.HasSuffix(web.Path, "/pull/"+strconv.FormatInt(row.PrNumber.Int64, 10)) {
-		return ""
-	}
-	for _, segment := range strings.Split(web.Path, "/") {
-		if segment == "." || segment == ".." {
-			return ""
-		}
-	}
-	host := strings.TrimPrefix(row.ForgeOrigin, "https://")
-	switch {
-	case host == "api.github.com":
-		host = "github.com"
-	case strings.HasPrefix(host, "api.") && strings.HasSuffix(web.Hostname(), ".ghe.com"):
-		host = strings.TrimPrefix(host, "api.")
-	}
-	if !strings.EqualFold(host, web.Host) {
-		return ""
-	}
-	return web.String()
 }
 
 func countGradedTrial(count *CandidateReport, t TrialView, verdict string) {

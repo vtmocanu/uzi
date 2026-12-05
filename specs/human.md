@@ -2151,6 +2151,7 @@ PRD at `prds/done/4691-pr-merge-close-history.md`.
 ## Feature #4903: Eval draft publication custody
 
 - A repository rename detected before draft creation retains the acknowledged eval ref and slot in manual cleanup. The owner confirms the original forge and repository identity, removes the exact leftover eval ref, and requests read-only verification. The slot is released after repository-bound reads confirm the draft listing is empty and the ref is absent. (AI-synced 2026-12-05)
+- **R1.9** The API and CLI eval reports omit draft URLs because the bounded report cannot confirm that the stored repository slug still resolves to the recorded repository ID. Publication status, cleanup information, and available live-target CI evidence remain in the reports. (AI-synced 2026-12-05)
 
 ## Deferred (user, "later stuff")
 

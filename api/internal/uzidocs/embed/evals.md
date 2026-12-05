@@ -158,7 +158,7 @@ uzi eval publication get --repo <repo-id>
 uzi eval publication configure --repo <repo-id> --revision <policy-revision> --draft-pr-enabled=false
 ```
 
-The API reserves slots for the eligible batch after all trials settle or are explicitly skipped. Each forge repository has six slots shared by pending publications and open drafts. If the batch does not fit, the report shows the deferral. Pending grading does not delay publication. The report shows verified draft links and local or cleanup dispositions separately from trial outcomes.
+The API reserves slots for the eligible batch after all trials settle or are explicitly skipped. Each forge repository has six slots shared by pending publications and open drafts. If the batch does not fit, the report shows the deferral. Pending grading does not delay publication. The API report and `uzi eval report` omit draft URLs because the bounded report cannot confirm that a stored repository slug still belongs to the original repository. The report shows publication status, local or cleanup dispositions, and available live-target CI evidence separately from trial outcomes.
 
 Publication requires a clean scan from the worker for the exact frozen artifact and a successful API verification. Older workers can still produce local artifacts. Incomplete scan coverage, unsupported patch content, or changes to protected CI configuration keep affected artifacts local. The API publishes the neutral commit and leaves the trial artifact available through its normal retention period.
 
