@@ -1050,7 +1050,9 @@ func TestAdmitEvalTrialOperatorArmLiveDB(t *testing.T) {
 		d := newEvalOpDB(t, "evop_admit_plan_", 0)
 		a := d.operatorAdmission()
 		// A decoy: a user_secrets row whose id is the candidate's custody id, owned by the same user, for the
-		// same definition, enabled, at the frozen enablement revision. If the user arm ran, it would match.
+		// same definition, enabled, at the frozen enablement revision. The user arm would still return false
+		// here (it also requires user_key mode and an owned or per_user_key definition), so this test counts
+		// SubPlan loops rather than looking for a match: the lookup must not execute at all.
 		d.providerKey(a.def, nilScope, a.custody, a.keyRev)
 		plan := d.explainAdmission(a)
 		t.Logf("AdmitEvalTrial plan for an operator_key candidate with a decoy user_secrets row:\n%s", plan.summary)

@@ -1,7 +1,9 @@
 package evalsvc
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
@@ -19,7 +21,7 @@ func TestFrozenGradeConfigPinJSONShape(t *testing.T) {
 
 func pinJSONShapeOperator(t *testing.T) {
 	provider, crossProvider := uuid.New(), uuid.New()
-	secret, crossSecret := uuid.New(), uuid.New()
+	custody, crossCustody := uuid.New(), uuid.New()
 	rev, crossRev := int64(4), int64(7)
 	cfg := frozenGradeConfig{
 		GradingConsent: GradingConsent{
@@ -28,10 +30,10 @@ func pinJSONShapeOperator(t *testing.T) {
 			RubricVersion: 1,
 		},
 		frozenReviewerBinding: frozenReviewerBinding{
-			ProviderKeySecretID: &secret, ProviderKeyRev: &rev, ProviderKeyMode: "operator_key",
+			ProviderKeySecretID: &custody, ProviderKeyRev: &rev, ProviderKeyMode: "operator_key",
 		},
 		CrossBinding: &frozenReviewerBinding{
-			ProviderKeySecretID: &crossSecret, ProviderKeyRev: &crossRev, ProviderKeyMode: "operator_key",
+			ProviderKeySecretID: &crossCustody, ProviderKeyRev: &crossRev, ProviderKeyMode: "operator_key",
 		},
 	}
 	raw, err := json.Marshal(cfg)
@@ -109,6 +111,23 @@ func pinJSONShapeLegacy(t *testing.T) {
 	for _, explicit := range []string{"user_key", "operator_key"} {
 		if got := (frozenReviewerBinding{ProviderKeyMode: explicit}).keyMode(); got != explicit {
 			t.Errorf("an explicit %q reads as %q", explicit, got)
+		}
+	}
+}
+
+// TestValidateFrozenReviewerRefusesUnadmittedModes: a provider pin whose frozen mode the reviewer path
+// does not admit is refused as a binding error before any query runs, so its key id never reaches a
+// user_secrets lookup. The nil queries handle proves no statement is issued on the way to the refusal.
+func TestValidateFrozenReviewerRefusesUnadmittedModes(t *testing.T) {
+	provider, custody := uuid.New(), uuid.New()
+	revision, keyRev := int32(1), int64(3)
+	reviewer := ReviewerRequest{Harness: "claude", Model: "sonnet", ProviderID: &provider}
+	// operator_key is refused until the organization-funded reviewer path validates it.
+	for _, mode := range []string{"operator_key", "service_key"} {
+		pin := frozenReviewerBinding{ProviderKeySecretID: &custody, ProviderKeyRev: &keyRev, ProviderKeyMode: mode}
+		err := (&Service{}).validateFrozenReviewer(context.Background(), nil, uuid.New(), reviewer, &revision, pin)
+		if !errors.Is(err, ErrCredentialBinding) {
+			t.Errorf("a %s reviewer pin: err = %v, want ErrCredentialBinding", mode, err)
 		}
 	}
 }
