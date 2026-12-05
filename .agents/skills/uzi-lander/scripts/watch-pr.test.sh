@@ -1164,6 +1164,13 @@ reset_activity
 jq -n --arg sha "$since" '{workflow_runs:[{id:456,run_attempt:1,head_sha:$sha,status:"completed",conclusion:"action_required"}]}' > "$ACTIVITY/runs"
 author_watch approval-baseline 2 --after 2100-01-01T00:00:00Z
 grep -qxF RESULT=timeout "$WORK/author-approval-baseline.out" || fail 'pending approval at startup was not quiet'
+# A missing or malformed attempt is unknown and cannot initialize the baseline.
+for bad in 'del(.run_attempt)' '.run_attempt="2"' '.run_attempt=0' '.run_attempt=1.5'; do
+  reset_activity
+  jq -n --arg sha "$since" --arg bad "$bad" '{workflow_runs:[{id:456,run_attempt:1,head_sha:$sha,status:"completed",conclusion:"action_required"}]} | .workflow_runs[0] |= ('"$bad"')' > "$ACTIVITY/runs"
+  author_watch "approval-bad-attempt" 9 --after 2100-01-01T00:00:00Z
+  grep -q 'author_ci' "$WORK/author-approval-bad-attempt.out" || fail "malformed attempt ($bad) was not unknown"
+done
 for next in new-run new-attempt; do
   reset_activity
   printf '{"workflow_runs":[]}\n' > "$ACTIVITY/runs"

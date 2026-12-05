@@ -51,7 +51,8 @@ jq -cn --arg tip "$TIP" --arg old "$OLD" --arg slot "$SLOT" --arg recent "$(date
     run(125;"CI";"main";"push";$old;null;"queued with a started job"),
     run(126;"KinD Smoke";"main";"push";$old;null;"queued with only skipped jobs"),
     run(127;"CodeQL";"main";"dynamic";$old;null;"older main CodeQL"),
-    run(128;"CI";"main";"push";$old;null;"jobs unreadable")
+    run(128;"CI";"main";"push";$old;null;"jobs unreadable"),
+    run(129;"KinD Smoke";"main";"push";$old;null;"queued with a started then cancelled job")
   ] | map(if .id==107 or .id==110 or .id==118 or .id==121 or .id==122 or .id==123 then .status="in_progress"
           elif .id==114 or .id==119 or .id==120 then .created_at="2020-01-01T00:00:00Z" else . end)' > "$WORK/runs"
 jq -nc --arg head "$TIP" '
@@ -147,6 +148,7 @@ case "$*" in
       104) jq -cn '[{total_count:7,jobs:[range(7)|{id:(. + 1),name:"job",status:(if .<6 then "completed" else "in_progress" end)}]}]' ;;
       107|110|121|122) echo '[{"total_count":1,"jobs":[{"id":1,"name":"test-codex-refresh-lostreply-e2e","status":"queued"}]}]' ;;
       114|128) exit 1 ;;
+      129) echo '[{"total_count":2,"jobs":[{"id":1,"name":"smoke","status":"completed","conclusion":"cancelled","runner_name":"GitHub Actions 7","steps":[{"name":"Set up job","status":"completed"}]},{"id":2,"name":"report","status":"queued"}]}]' ;;
       102) if [ "${JOBS_102:-none}" = started-on-apply ] && [ -e "$WORK/jobs-102-read" ]; then
              echo '[{"total_count":1,"jobs":[{"id":1,"name":"test-api","status":"in_progress"}]}]'
            else touch "$WORK/jobs-102-read"; echo '[{"total_count":0,"jobs":[]}]'; fi ;;
@@ -195,7 +197,7 @@ jq -e '[.runs[]|select(.id==122 or .id==123)|.decision] == ["KEEP","KEEP"]' "$WO
 jq -e '
   .available_slots==1
   and ([.runs[]|select(.decision=="CANCEL")|.id] == [102,105,106,110,116,118,126])
-  and ([.runs[]|select(.decision=="KEEP")|.id] == [101,103,104,107,108,109,115,121,122,123,124,125,127])
+  and ([.runs[]|select(.decision=="KEEP")|.id] == [101,103,104,107,108,109,115,121,122,123,124,125,127,129])
   and ([.runs[]|select(.id==125)|.reason] == ["main-push CI or KinD with a started job"])
   and ([.runs[]|select(.decision=="UNKNOWN")|.id] == [111,112,113,114,117,128])
   and ([.stale_runs[].id]==[119,120])
@@ -249,6 +251,7 @@ MOVED_ATTEMPT=1 "$lane" apply --evidence "$WORK/evidence" --log "$WORK/verified"
 ! grep -q -- '/102/force-cancel' "$CALLS"
 [ "$(grep -c -- 'force-cancel' "$CALLS")" = 6 ]
 ! grep -q -- '/125/force-cancel' "$CALLS"
+! grep -q -- '/129/force-cancel' "$CALLS"
 jq -es 'map(.id)==[105,106,110,116,118,126] and all(.[]; .result=="cancelled" and (.at|endswith("Z")))' "$WORK/verified" >/dev/null
 grep -qF 'NOTIFY pr=16 branch=fix/wrong-head run=106 owner=session-one' "$WORK/notify"
 

@@ -235,7 +235,9 @@ watch_author_activity() {
        if length > 0 and all(.[]; (.workflow_runs | type) == "array") then
          [.[].workflow_runs[] | select(.head_sha == $head)
            | select(.status == "action_required" or .conclusion == "action_required")
-           | if (.id | type) == "number" then "\(.id):\(.run_attempt // 1)" else error("invalid run id") end]
+           | if (.id | type) == "number" and (.run_attempt | type) == "number" and .run_attempt > 0
+               and .run_attempt == (.run_attempt | floor)
+             then "\(.id):\(.run_attempt)" else error("invalid run id or attempt") end]
        else error("unreadable runs") end' 2>/dev/null); then
     if [ -z "$approval_baseline" ]; then approval_baseline=$pending; return; fi
     run_id=$(jq -nr --argjson now "$pending" --argjson seen "$approval_baseline" '

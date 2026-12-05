@@ -156,15 +156,19 @@ current `main` with one `main` CI per batch, fixing forward. Releases still gate
   docs-only pilot above. Confirm an
   approved, mergeable PR has no migration, trust-boundary change or exact-head CI
   obligation. It needs no PR CI slot. Use `merge.sh ... --expect-head FULL_SHA
-  --main-ci-gate`. The flag refuses detected migration and trust markers, `agent/**`,
-  CI, merge and build guard paths (old and new names), or known red checks. All other guards run. Gate the batch on main CI and retain exact-tip release
+  --main-ci-gate`. The flag refuses detected migration and trust markers, `agent/**` outside
+  `agent/test/**`, the CI, merge, harness and build guard paths it names (old and new
+  names), or known red checks. All other guards run. Gate the batch on main CI and retain exact-tip release
   coverage. The flag reads the PR head's checks: if a cancelled PR CI run left a failed
   `always()` aggregator on that head, rerun that run (`gh run rerun <id>`) and confirm
   the new attempt clears the failure before retrying the merge.
 - **No-PR-CI trial** (user OK 2026-12-05; bounded, the tower owns the record): reviewed final
-  heads merge with `--main-ci-gate` and no PR CI. Eligible: `MERGEABLE`; no migration, `agent/**`,
-  `.github/**`, `e2e/**`, merge guard or lander script, script or build guard enforcing a
-  required check, trust-boundary path or label, exact-head CI obligation, or release fix.
+  heads merge with `--main-ci-gate` and no PR CI. Eligible: `MERGEABLE`; no migration,
+  `agent/**` outside `agent/test/**` (test-only agent diffs allowed, one per batch),
+  `.github/**`, `e2e/**`, `scripts/*.test.sh`, merge guard or lander script, script or build
+  guard enforcing a required check, trust-boundary path or label, other exact-head CI
+  obligation, or release fix. `merge.sh` refuses only the paths it names; the tower screens
+  the remaining required-check guards by hand.
   Before each merge recheck the full PR SHA, live `main` and the cumulative merge tree; when
   `main` changed a file the PR touches, review the integration first. Start from a recorded
   green `main` SHA (CI + KinD Smoke); merges 2 and 3 need the preceding merge's CI + KinD in

@@ -237,8 +237,12 @@ classify() {
       CI|'KinD Smoke')
         if [ "$run_state" = in_progress ]; then decision KEEP 'running main-push CI or KinD'; return; fi
         job_rows=$(read_jobs "$id") || { decision UNKNOWN 'jobs unreadable or incomplete'; return; }
+        # Positive start evidence: running, finished with a real result, or picked up by a
+        # runner or with a started step (a cancelled job may have run before cancellation).
         if jq -e 'any(.[]; .status=="in_progress"
-          or (.status=="completed" and ((.conclusion // "")|IN("skipped","cancelled")|not)))' <<< "$job_rows" >/dev/null; then
+          or (.status=="completed" and ((.conclusion // "")|IN("skipped","cancelled")|not))
+          or ((.runner_name // "") != "")
+          or any((.steps // [])[]; .status|IN("in_progress","completed")))' <<< "$job_rows" >/dev/null; then
           decision KEEP 'main-push CI or KinD with a started job'; return
         fi ;;
     esac

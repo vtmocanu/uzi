@@ -1436,19 +1436,25 @@ PR_FILES_JSON='[{"filename":"tmp/archive.sql","status":"renamed","previous_filen
 pol_want 'main CI gate refuses a renamed-away migration' 2 0
 PR_FILES_JSON='[{"filename":"agent/src/guardrails.ts","status":"modified"}]' policy_run vtmocanu/uzi --main-ci-gate
 pol_want 'main CI gate refuses a trust-boundary path' 2 0
-for guard in agent/test/runner.test.ts .github/workflows/ci.yml .github/actions/setup-task/action.yml \
+for guard in agent/src/runner.ts agent/package.json e2e/lib.sh scripts/lint-shell.test.sh .github/workflows/ci.yml .github/actions/setup-task/action.yml \
     .agents/skills/uzi-lander/scripts/merge.sh Taskfile.yml web/scripts/vite-mf-no-new-function.mjs; do
   PR_FILES_JSON="[{\"filename\":\"$guard\",\"status\":\"modified\"}]" policy_run vtmocanu/uzi --main-ci-gate
   pol_want "main CI gate refuses guard path $guard" 2 0
-  grep -qF 'MAIN_CI_GATE_REFUSED: agent/** or a CI, merge or build guard path' "$WORK/policy.out" ||
+  grep -qF 'MAIN_CI_GATE_REFUSED: agent/** outside agent/test/' "$WORK/policy.out" ||
     fail "guard path $guard was refused for another reason"
 done
 PR_FILES_JSON='[{"filename":"docs/old-guard.md","status":"renamed","previous_filename":"web/scripts/vite-mf-no-new-function.mjs"}]' \
   policy_run vtmocanu/uzi --main-ci-gate
 pol_want 'main CI gate refuses a renamed-away guard path' 2 0
-PR_FILES_JSON='[{"filename":"agent/test/copy.test.ts","status":"copied","previous_filename":"docs/cli.md"}]' \
+PR_FILES_JSON='[{"filename":"agent/src/copy.ts","status":"copied","previous_filename":"docs/cli.md"}]' \
   policy_run vtmocanu/uzi --main-ci-gate
 pol_want 'main CI gate refuses a guard path copied into place' 2 0
+PR_FILES_JSON='[{"filename":"agent/test/moved.test.ts","status":"renamed","previous_filename":"agent/src/moved.ts"}]' \
+  policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate refuses agent source renamed into agent/test' 2 0
+PR_FILES_JSON='[{"filename":"agent/test/runner.test.ts","status":"modified"}]' CHECKS_JSON='[]' \
+  policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate accepts an agent/test-only diff' 0 1
 POLICY_LABELS='[{"name":"area::security"}]' policy_run vtmocanu/uzi --main-ci-gate
 pol_want 'main CI gate refuses a trust-boundary marker' 2 0
 POLICY_ROLLUP='[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"FAILURE"}]' \
