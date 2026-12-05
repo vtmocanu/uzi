@@ -339,8 +339,8 @@ exact approval of the plan the worker implements. This is identical on the base 
 here; it is raised for owner review under the plan's C1 stop-and-escalate rule rather than folded
 into this slice.
 
-C1-b is closed by the 2026-12-05 amendment below (#4939); the text above is kept as history of
-the gap.
+C1-b is closed for Claude-bound leads by the 2026-12-05 amendment below (#4939); Codex-bound leads
+keep it (see that amendment's residuals). The text above is kept as history of the gap.
 
 ### Not built (why #4158 stays open)
 
@@ -361,7 +361,8 @@ the gap.
 After a human approve on a Claude cross-checked plan gate (`plan_cross_check_gated` or
 `plan_cross_check_required`, not auto-approved, not Codex-bound), no implementation provider turn
 starts until the worker holds a confirmed `running`. This covers the first-flight gate and the
-legacy resumed-gate route, including the C1 readopted row, and closes C1-b above.
+legacy resumed-gate route, including the C1 readopted row, and closes C1-b above for Claude-bound
+leads.
 
 - **The proof.** The flagged S2 report (`require_no_switch_pending: true`, the #4158 fence) is
   refused 409 `switch_pending` under the run-row lock while a credential switch is pending at the
@@ -370,9 +371,10 @@ legacy resumed-gate route, including the C1 readopted row, and closes C1-b above
   revision, payload digest, current plan sha256, and `plan_cross_check_settled` true. The worker
   compares against the server's presentation-time capture and does not hash the plan locally.
 - **Where.** `gatePlan`'s settle is the shared boundary (precedent: the witness revise arm). An
-  implementation-admission latch on the flight is deferred behind a credential switch that refused
-  or interrupted the approve's APPLIED receipt, then confirmed at the implement loop top in
-  `reportIteration`. A pre-launch guard `admitImplementationTurn` in the SDK executor's `driveTurn`
+  implementation-admission latch on the flight is deferred when a credential switch refused or
+  interrupted the approve's APPLIED receipt, or was already delivered before the flagged report went
+  out; it is then confirmed at the implement loop top in `reportIteration`. An iteration park while
+  the latch is pending takes the retained stop below. A pre-launch guard `admitImplementationTurn` in the SDK executor's `driveTurn`
   (implement phase, after the tool refresh, nothing awaited before `startTurn`) serves a pending
   switch for this generation in place, or refuses while the latch is pending. Only flights whose
   latch was ever armed are affected.
@@ -382,9 +384,9 @@ legacy resumed-gate route, including the C1 readopted row, and closes C1-b above
   paused with `budget_exhausted` is a server wall park; paused with no hold reason is an owner
   pause; completed or failed takes the terminal-ACK stop. Everything else stops in retained recovery
   (`ApprovedRunningUnconfirmedStop`): `switch_pending`, an untyped 409, a 400 from an older API, 404,
-  transport exhaustion, an unreadable ACK, a failed proof, and a credential switch after the approve
-  applied. That stop reports no failure, starts no provider turn, keeps the clone, session and hold,
-  and installs no custody. A paused ACK with a non-budget hold reason is deliberately this retained
+  transport exhaustion, an unreadable ACK, a failed proof, and a credential switch stamped after the
+  approve applied but not yet delivered when the flagged report is sent. That stop reports no failure, starts no provider turn, keeps the clone, session and hold,
+  and installs no custody authority (unlike the #4158 handoff). A paused ACK with a non-budget hold reason is deliberately this retained
   stop. A non-switch receipt failure keeps the existing receipt arm (the run is reported failed), at
   settle and at the loop top alike; an uncertain receipt give-up therefore also ends failed here,
   unlike the #4158 handoff's custody stop.
@@ -397,7 +399,8 @@ legacy resumed-gate route, including the C1 readopted row, and closes C1-b above
   APPLIED commit: reclaim re-presents the gate. A crash after APPLIED and before S2 commits, or with
   S2 committed and its ACK lost: the next claim resumes approved and is gated only by its first
   `running` (residual).
-- **Residuals.** Repeated stops are not proven bounded (requeue bound; #4891). An API without the S2
+- **Residuals.** Repeated stops are not proven bounded: the requeue bound is unproven (see
+  "Readoption residuals"), and #4891 records an over-budget case that escapes charging. An API without the S2
   fence and reconciliation stops every approved cross-checked gate, so roll the API first. Codex-bound
   leads are unchanged. A `plan_approved === true` reclaim skips the gate. The semantic route is
   included and fails closed without proof.
