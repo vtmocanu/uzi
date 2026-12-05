@@ -329,7 +329,7 @@ never shown as zero when nothing was recorded.
 |---|---|---|
 | `complete` | Every event of the bucket falls inside the known recording boundaries. | a number |
 | `partial` | The bucket contains `history_start` or, for closes, the retention horizon. It can undercount. | a number |
-| `pre_tracking` | The bucket is wholly before `history_start`. The value counts only backdated forge-timed events (PRs first seen already merged or closed, with a forge time inside the bucket), so it can undercount. | a number |
+| `pre_tracking` | The bucket is wholly before `history_start`. The value counts every counted event whose time falls in the bucket. Such an event can be a PR first seen already merged or closed, with a forge time inside the bucket, or a later change whose event time (the forge's time, or when no forge time is recorded, the time uzi observed it) is earlier than `history_start`. The value can undercount. | a number |
 | `retention_trimmed` | Closes only: the bucket is wholly before the retention horizon, whose closes may have been deleted. | null, reason `retention_trimmed` |
 | `not_recorded` | No PR in scope has a history head (`history_start` is null). | null, reason `not_recorded` |
 
