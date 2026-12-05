@@ -267,7 +267,44 @@ func TestQuestionCardPostedCardHasNoCredential(t *testing.T) {
 	e := newCardEnv(t, p)
 	e.fs.msg.QuestionID, e.fs.msg.QuestionTs = pgNullText(), pgNullText()
 	e.n.handle(context.Background(), stateEvent{runID: e.rc.ID, status: "awaiting_input"})
-	raw, _ := json.Marshal(e.fp.blocks)
+	// The notifier may post other messages; the card is the post carrying a question action block.
+	var card [][]slack.Block
+	for _, blks := range e.fp.blocksRaw {
+		ids, _ := blockSummary(blks)
+		for _, id := range ids {
+			if strings.HasPrefix(id, "slack_q_") {
+				card = append(card, blks)
+				break
+			}
+		}
+	}
+	if len(card) != 1 {
+		t.Fatalf("want exactly one posted card, got %d of %d posts", len(card), len(e.fp.blocksRaw))
+	}
+	const marker = "[redacted]"
+	ids, section := blockSummary(card[0])
+	if !strings.Contains(section, "use ") || !strings.Contains(section, "?") || !strings.Contains(section, marker) {
+		t.Fatalf("card section lost its safe text or the scrub marker: %q", section)
+	}
+	var label string
+	for _, b := range card[0] {
+		ab, ok := b.(*slack.ActionBlock)
+		if !ok || ab.Elements == nil {
+			continue
+		}
+		for _, el := range ab.Elements.ElementSet {
+			if btn, ok := el.(*slack.ButtonBlockElement); ok && strings.HasPrefix(btn.ActionID, "slack_q_option_") && btn.Text != nil {
+				label = btn.Text.Text
+			}
+		}
+	}
+	if !strings.Contains(label, marker) {
+		t.Fatalf("option button label %q (ids %v) lacks the scrub marker", label, ids)
+	}
+	raw, err := json.Marshal(card)
+	if err != nil {
+		t.Fatalf("marshal the posted card: %v", err)
+	}
 	if strings.Contains(string(raw), "ghp_") || strings.Contains(string(raw), "AAAAAAAAAA") {
 		t.Fatalf("credential leaked: %s", raw)
 	}
