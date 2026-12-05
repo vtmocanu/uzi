@@ -59,16 +59,7 @@ func newAsanaLive(t *testing.T) *asanaLive {
 	}
 	t.Cleanup(pool.Close)
 
-	srv := asanatest.NewServer(t)
-	// The driver builds its transport from http.DefaultTransport and takes no TLS option by
-	// design, so trust the fake there for the test only.
-	def, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		t.Fatal("http.DefaultTransport is not an *http.Transport")
-	}
-	saved := def.TLSClientConfig
-	def.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-	t.Cleanup(func() { def.TLSClientConfig = saved })
+	srv := asanatest.NewOriginServer(t)
 
 	box, err := secretbox.New(make([]byte, secretbox.KeySize))
 	if err != nil {

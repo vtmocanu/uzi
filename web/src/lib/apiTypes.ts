@@ -1766,6 +1766,7 @@ export interface ForgeConfig {
 // GET /api/issue-trackers/config (PRD #4173 M6): the operator's issue tracker base URL
 // allowlist (always an array; empty means an operator must set it) and the supported kinds.
 export interface IssueTrackerConfig {
+  base_urls_by_kind: Record<string, string[]>;
   allowed_base_urls: string[];
   kinds: string[];
 }

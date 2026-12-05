@@ -21,8 +21,9 @@ describe("mock issue tracker connections", () => {
   it("serves the default allowlist, kind and one connection", async () => {
     const { mockApi } = await load();
     expect(await mockApi.issueTrackerConfig()).toEqual({
-      allowed_base_urls: ["https://youtrack.example.com", "https://asana.example.com"],
+      allowed_base_urls: ["https://youtrack.example.com", "https://app.asana.com"],
       kinds: ["youtrack", "asana"],
+      base_urls_by_kind: { youtrack: ["https://youtrack.example.com"], asana: ["https://app.asana.com"] },
     });
     const { connections } = await mockApi.listIssueTrackerConnections();
     expect(connections).toHaveLength(1);
@@ -46,6 +47,8 @@ describe("mock issue tracker connections", () => {
   it.each([
     ["youtrack", "https://other.example.com", TOKEN, 400, "base URL is not in the allowed issue tracker list"],
     ["youtrack", "https://youtrack.example.com", "", 400, "a token is required"],
+    ["asana", "https://youtrack.example.com", TOKEN, 400, "base URL is not valid for this issue tracker kind"],
+    ["youtrack", "https://app.asana.com", TOKEN, 400, "base URL is not valid for this issue tracker kind"],
     ["jira", "https://youtrack.example.com", TOKEN, 400, "unsupported issue tracker kind"],
   ])("refuses %s %s", async (kind, baseUrl, token, status, message) => {
     const { mockApi } = await load();
@@ -58,7 +61,7 @@ describe("mock issue tracker connections", () => {
 
   it("binds the single Asana workspace and maps its project sections and Completed", async () => {
     const { mockApi } = await load();
-    const base = "https://asana.example.com";
+    const base = "https://app.asana.com";
     await expect(mockApi.createIssueTrackerConnection("asana", base, TOKEN, "99")).rejects.toMatchObject({
       status: 400, message: "issuetracker: the account does not belong to that workspace",
     });

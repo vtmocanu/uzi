@@ -8,7 +8,6 @@ package forgesvc
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"os"
 	"slices"
 	"testing"
@@ -58,14 +57,7 @@ func newAsanaIntake(t *testing.T) *asanaIntake {
 	t.Cleanup(pool.Close)
 	q := store.New(pool)
 
-	srv := asanatest.NewServer(t)
-	def, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		t.Fatal("http.DefaultTransport is not an *http.Transport")
-	}
-	saved := def.TLSClientConfig
-	def.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-	t.Cleanup(func() { def.TLSClientConfig = saved })
+	srv := asanatest.NewOriginServer(t)
 
 	box, err := secretbox.New(make([]byte, secretbox.KeySize))
 	if err != nil {

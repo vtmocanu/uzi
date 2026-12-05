@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/issuetracker"
+	"github.com/vtmocanu/uzi/api/internal/issuetracker/asanatest"
 	"github.com/vtmocanu/uzi/api/internal/issuetracker/issuetrackertest"
 	"github.com/vtmocanu/uzi/api/internal/secretbox"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -202,6 +203,70 @@ func TestConnectRefusesWhenAllowlistEmpty(t *testing.T) {
 	}
 	if len(h.q.rows) != 0 {
 		t.Fatal("a row was stored for a refused host")
+	}
+}
+
+func TestConnectionRefusesWrongTrackerOrigin(t *testing.T) {
+	srv := asanatest.NewOriginServer(t)
+	for _, tc := range []struct {
+		kind issuetracker.Kind
+		base string
+	}{
+		{issuetracker.KindAsana, testHost},
+		{issuetracker.KindYouTrack, srv.URL},
+	} {
+		for _, action := range []string{"connect", "reconnect", "open stored row"} {
+			t.Run(string(tc.kind)+"/"+action, func(t *testing.T) {
+				h := newHarness(t)
+				h.allow = map[string]bool{tc.base: true}
+				srv.ResetRequests()
+				builds := 0
+				h.svc.newDriver = func(kind issuetracker.Kind, opts issuetracker.Options) (issuetracker.Driver, error) {
+					builds++
+					return issuetracker.New(kind, opts)
+				}
+				user, conn := uuid.New(), uuid.New()
+				token := testToken("fixture")
+				if action != "connect" {
+					sealed, err := sealToken(h.box, user, tc.kind, tc.base, token)
+					if err != nil {
+						t.Fatal(err)
+					}
+					h.q.rows = []store.IssueTrackerConnection{{
+						UserID: user, ID: conn, Kind: string(tc.kind), BaseUrl: tc.base, TokenCiphertext: sealed,
+						AccountID: "11", AccountLogin: "bot", WorkspaceID: pgtype.Text{String: "12", Valid: tc.kind.UsesWorkspace()},
+					}}
+				}
+				var err error
+				if action == "open stored row" {
+					var d issuetracker.Driver
+					d, err = h.svc.DriverFor(t.Context(), user, conn, issuetracker.Binding{}, issuetracker.StateMapping{})
+					if d != nil {
+						t.Error("DriverFor returned a driver for the wrong host")
+						_, _ = d.VerifyToken(t.Context())
+					}
+				} else {
+					_, err = h.svc.Connect(t.Context(), user, string(tc.kind), tc.base, token)
+				}
+				if got := srv.Requests(); len(got) != 0 || builds != 0 {
+					t.Errorf("driver builds = %d, outbound requests = %v, want neither", builds, got)
+				}
+				if e := wantKind(t, err, KindBadRequest); e.Message != "base URL is not valid for this issue tracker kind" {
+					t.Errorf("unexpected refusal: %q", e.Message)
+				}
+			})
+		}
+	}
+}
+
+func TestAsanaConnectUsesNormalizedOrigin(t *testing.T) {
+	srv := asanatest.NewOriginServer(t)
+	h := newHarness(t)
+	h.allow = map[string]bool{srv.URL: true}
+	h.svc.newDriver = issuetracker.New
+	_, err := h.svc.Connect(t.Context(), uuid.New(), "asana", "https://APP.ASANA.COM/", srv.Token)
+	if err != nil || len(srv.Requests()) != 1 {
+		t.Fatalf("Connect: %v, requests = %v", err, srv.Requests())
 	}
 }
 

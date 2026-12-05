@@ -10,8 +10,10 @@
 package asanatest
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -83,6 +85,25 @@ func NewServer(t testing.TB) *Server {
 			t.Errorf("asanatest: requests reached routes the fake does not model:\n  %s", strings.Join(s.unmodelled, "\n  "))
 		}
 	})
+	return s
+}
+
+// NewOriginServer serves the documented Asana origin to production drivers in serial
+// service tests. Their cloned HTTP transports dial only this loopback TLS listener,
+// including when a regression sends a request to an unexpected host.
+func NewOriginServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewServer(t)
+	addr := s.Listener.Addr().(*net.TCPAddr)
+	tr := s.Client().Transport.(*http.Transport)
+	tr.TLSClientConfig.ServerName = addr.IP.String()
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, addr.String())
+	}
+	saved := http.DefaultTransport
+	http.DefaultTransport = tr
+	t.Cleanup(func() { http.DefaultTransport = saved })
+	s.URL = "https://app.asana.com"
 	return s
 }
 

@@ -17,8 +17,9 @@ import { daysAgo, minsAgo } from "./time";
 // token field, and the create mock never stores the one it is given.
 
 export const mockIssueTrackerConfig: IssueTrackerConfig = {
-  allowed_base_urls: ["https://youtrack.example.com", "https://asana.example.com"],
+  allowed_base_urls: ["https://youtrack.example.com", "https://app.asana.com"],
   kinds: ["youtrack", "asana"],
+  base_urls_by_kind: { youtrack: ["https://youtrack.example.com"], asana: ["https://app.asana.com"] },
 };
 
 export const mockIssueTrackerConnection: IssueTrackerConnection = {

@@ -11,7 +11,7 @@ import (
 )
 
 // DriverFor builds a driver for a stored connection. It re-checks the strict
-// base URL form and the allowlist against the stored row BEFORE opening the
+// base URL form, allowlist and tracker kind against the stored row BEFORE opening the
 // token, so removing a host from the allowlist stops use of existing rows
 // (fail closed). The token is opened with the row's user, kind and base URL as
 // AAD, used only to build the driver, and never returned or logged. binding is
@@ -47,8 +47,8 @@ func (s *Service) driverForRow(userID, connID uuid.UUID, row store.IssueTrackerC
 	if err != nil || norm != row.BaseUrl {
 		return nil, &Error{Kind: KindBadRequest, Message: "base URL is not valid for an issue tracker connection"}
 	}
-	if !s.allowed(norm) {
-		return nil, &Error{Kind: KindBadRequest, Message: "base URL is not in the allowed issue tracker list"}
+	if err := s.checkAllowedBaseURL(kind, norm); err != nil {
+		return nil, err
 	}
 	token, err := openToken(s.box, userID, kind, norm, row.TokenCiphertext)
 	if err != nil {

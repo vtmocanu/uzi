@@ -60,3 +60,14 @@ func strictBaseURL(raw string) (string, error) {
 	}
 	return norm, nil
 }
+
+// checkAllowedBaseURL runs before a driver is built or a stored token is opened.
+func (s *Service) checkAllowedBaseURL(kind issuetracker.Kind, normalized string) error {
+	if !s.allowed(normalized) {
+		return &Error{Kind: KindBadRequest, Message: "base URL is not in the allowed issue tracker list"}
+	}
+	if !issuetracker.ValidBaseURLFor(kind, normalized) {
+		return &Error{Kind: KindBadRequest, Message: "base URL is not valid for this issue tracker kind"}
+	}
+	return nil
+}

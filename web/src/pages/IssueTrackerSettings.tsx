@@ -39,8 +39,8 @@ function workspaceChoices(message: string) {
 
 export function IssueTrackerSettings() {
   const demo = useDemoMode();
-  const [kind, setKind] = useState("");
-  const [baseUrl, setBaseUrl] = useState("");
+  const [selectedKind, setKind] = useState("");
+  const [selectedBaseUrl, setBaseUrl] = useState("");
   const [workspaceId, setWorkspaceId] = useState("");
   const [token, setToken] = useState("");
   const [connecting, setConnecting] = useState(false);
@@ -63,15 +63,17 @@ export function IssueTrackerSettings() {
   const { data, loading, error: loadError, reload } = useAsyncData(
     async () => {
       const [cfg, conns] = await Promise.all([api.issueTrackerConfig(), api.listIssueTrackerConnections()]);
-      setKind((prev) => prev || cfg.kinds[0] || "");
-      setBaseUrl((prev) => prev || (cfg.allowed_base_urls.length === 1 ? cfg.allowed_base_urls[0] : ""));
-      return { allowedUrls: cfg.allowed_base_urls, kinds: cfg.kinds, connections: conns.connections };
+      const urlsByKind = cfg.base_urls_by_kind ?? {};
+      const kinds = cfg.kinds.filter((k) => urlsByKind[k]?.length);
+      return { urlsByKind, kinds, connections: conns.connections };
     },
     [],
     { fallback: "Failed to load issue tracker settings" },
   );
-  const allowedUrls = data?.allowedUrls ?? [];
   const kinds = data?.kinds ?? [];
+  const kind = kinds.includes(selectedKind) ? selectedKind : kinds[0] ?? "";
+  const allowedUrls = data?.urlsByKind[kind] ?? [];
+  const baseUrl = allowedUrls.includes(selectedBaseUrl) ? selectedBaseUrl : allowedUrls.length === 1 ? allowedUrls[0] : "";
   const connections = data?.connections ?? [];
   const isAsana = kind === "asana";
   const resetCredentials = () => {
@@ -79,6 +81,12 @@ export function IssueTrackerSettings() {
     setToken("");
     setConnectError("");
   };
+  // Clear the draft before a different destination renders, including after a config reload.
+  const [previousTarget, setPreviousTarget] = useState({ kind, baseUrl });
+  if (kind !== previousTarget.kind || baseUrl !== previousTarget.baseUrl) {
+    setPreviousTarget({ kind, baseUrl });
+    resetCredentials();
+  }
 
   // Focus the warning, not the destructive button, when a confirm arms (OAuthConnections).
   useEffect(() => {
@@ -144,7 +152,7 @@ export function IssueTrackerSettings() {
   };
 
   const configLoaded = data !== null;
-  const noAllowlist = configLoaded && allowedUrls.length === 0;
+  const noAllowlist = configLoaded && kinds.length === 0;
 
   return (
     <SettingsShell description="Connect the issue tracker account a linked repo takes its issues from.">
@@ -183,8 +191,7 @@ export function IssueTrackerSettings() {
               <Field label="Kind" htmlFor="issue-tracker-kind">
                 <Select id="issue-tracker-kind" value={kind} disabled={connecting} onChange={(e) => {
                   setKind(e.target.value);
-                  setBaseUrl(allowedUrls.length === 1 ? allowedUrls[0] : "");
-                  resetCredentials();
+                  setBaseUrl(data.urlsByKind[e.target.value][0]);
                 }}>
                   {kinds.map((k) => (
                     <option key={k} value={k}>
@@ -195,10 +202,7 @@ export function IssueTrackerSettings() {
               </Field>
             )}
             <Field label="Base URL" htmlFor="issue-tracker-base-url">
-              <Select id="issue-tracker-base-url" value={baseUrl} disabled={connecting} onChange={(e) => {
-                setBaseUrl(e.target.value);
-                resetCredentials();
-              }}>
+              <Select id="issue-tracker-base-url" value={baseUrl} disabled={connecting} onChange={(e) => setBaseUrl(e.target.value)}>
                 {allowedUrls.length > 1 && <option value="">Choose a base URL</option>}
                 {allowedUrls.map((u) => (
                   <option key={u} value={u}>

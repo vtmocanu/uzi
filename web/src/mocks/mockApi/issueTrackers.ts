@@ -24,6 +24,7 @@
 //   ?mock=issue-tracker-allowlist-empty → no allowed base URL and no connection
 
 import type {
+  IssueTrackerConfig,
   IssueTrackerConnection,
   IssueTrackerLinkRequest,
   IssueTrackerState,
@@ -58,10 +59,9 @@ const stateMappings = new Map<string, IssueTrackerStateMapping>();
 if (scenario === "issue-tracker-linked" || scenario === "issue-tracker-state-machine") stateMappings.set(mockLinkedRepo.id, cloneMapping(mockLinkedMapping));
 if (scenario === "issue-tracker-unmapped") stateMappings.set(mockLinkedRepo.id, cloneMapping(mockUnmappedMapping));
 
-const config = {
-  allowed_base_urls: scenario === "issue-tracker-allowlist-empty" ? [] : [...mockIssueTrackerConfig.allowed_base_urls],
-  kinds: [...mockIssueTrackerConfig.kinds],
-};
+const config: IssueTrackerConfig = scenario === "issue-tracker-allowlist-empty"
+  ? { ...mockIssueTrackerConfig, allowed_base_urls: [], base_urls_by_kind: {} }
+  : mockIssueTrackerConfig;
 
 function findRepo(id: string) {
   const r = repos.find((x) => x.id === id);
@@ -143,7 +143,7 @@ function trackerData(id: string) {
 export const issueTrackersApi = {
   issueTrackerConfig: async () => {
     requireSession();
-    return delay({ allowed_base_urls: [...config.allowed_base_urls], kinds: [...config.kinds] });
+    return delay(structuredClone(config));
   },
   listIssueTrackerConnections: async () => {
     requireSession();
@@ -157,6 +157,9 @@ export const issueTrackersApi = {
     if (token.trim() === "") throw new ApiError(400, "a token is required");
     if (!config.allowed_base_urls.includes(baseUrl)) {
       throw new ApiError(400, "base URL is not in the allowed issue tracker list");
+    }
+    if (!config.base_urls_by_kind[kind]?.includes(baseUrl)) {
+      throw new ApiError(400, "base URL is not valid for this issue tracker kind");
     }
     if (workspaceId && kind !== "asana") {
       throw new ApiError(400, "this issue tracker has no workspaces; leave the workspace out");

@@ -1,6 +1,10 @@
 package issuetracker
 
-import "fmt"
+import (
+	"fmt"
+	"net/url"
+	"strings"
+)
 
 // Constructor builds a driver from options. A build error never carries the
 // token, a part of it or any other remote content, because callers show it to
@@ -49,6 +53,22 @@ var idGrammars = map[Kind]func(string) bool{
 func ValidIDFor(kind Kind, id string) bool {
 	grammar, ok := idGrammars[kind]
 	return ok && ValidProjectID(id) && grammar(id)
+}
+
+// ValidBaseURLFor checks an already normalized HTTPS allowlist entry against the
+// tracker kind. Only the documented origin accepts Asana credentials. Reserve its
+// hostname for Asana even if an operator lists it with a port or a final DNS dot.
+func ValidBaseURLFor(kind Kind, normalizedBaseURL string) bool {
+	const asanaHost = "app.asana.com"
+	switch kind {
+	case KindAsana:
+		return normalizedBaseURL == "https://"+asanaHost
+	case KindYouTrack:
+		u, err := url.Parse(normalizedBaseURL)
+		return err == nil && u.Hostname() != "" && strings.TrimSuffix(u.Hostname(), ".") != asanaHost
+	default:
+		return false
+	}
 }
 
 // New constructs the driver for kind. An unknown kind wraps ErrUnsupportedKind.

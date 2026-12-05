@@ -3,7 +3,6 @@ package workersvc_test
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"os"
 	"slices"
 	"testing"
@@ -53,12 +52,7 @@ func newAsanaMappingFixture(t *testing.T) asanaMappingFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := asanatest.NewServer(t)
-	// The production driver clones the default transport. Trust the fixture's TLS
-	// certificate for this serial test and restore the transport before the next test.
-	saved := http.DefaultTransport
-	http.DefaultTransport = srv.Client().Transport
-	t.Cleanup(func() { http.DefaultTransport = saved })
+	srv := asanatest.NewOriginServer(t)
 
 	exec := func(sql string, args ...any) {
 		t.Helper()
