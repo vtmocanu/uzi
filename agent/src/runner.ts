@@ -15169,15 +15169,10 @@ export class RunRunner {
             }
           }
         }
-        // Issue #4158: an applied running ACK lifts the custody entry the exact claim (or a newer claim on this
-        // worker) protects; the authority re-validates every identity proof itself.
-        if (!checked && body.status === "running" && ack.applied === true && ack.status === "running")
-          this.custody.liftOnRunningAck({
-            runId, generation: flight.claimGeneration, registrationToken: flight.registrationToken,
-            registerNonce: flight.registerNonce,
-            currentRegistryToken: this.snapshotRegistry?.currentRegistrationToken(runId),
-            currentNonce: this.client.registrationNonce(),
-          });
+        // Issue #4158: ordinary running ACKs can lift custody. The handoff checks and lifts
+        // its exact admission entry itself before it enters recovery.
+        if (!checked && body.status === "running" && body.require_no_switch_pending !== true &&
+            ack.applied === true && ack.status === "running") this.liftCustodyOnRunningAck(flight);
         // Issue #4201: the ledger is cleaned up only at a terminal state (and keeps any entry still
         // sending or ambiguous for this generation); never while a switch could still be applying.
         if (this.credentialSwitchLedger && (body.status === "completed" || body.status === "failed") &&
@@ -33444,6 +33439,15 @@ export class RunRunner {
 
   // --- Issue #4158: the retained same-gate handoff ------------------------------------------------------------------
 
+  private liftCustodyOnRunningAck(flight: RunFlight): boolean {
+    return this.custody.liftOnRunningAck({
+      runId: flight.runId, generation: flight.claimGeneration, registrationToken: flight.registrationToken,
+      registerNonce: flight.registerNonce,
+      currentRegistryToken: this.snapshotRegistry?.currentRegistrationToken(flight.runId),
+      currentNonce: this.client.registrationNonce(),
+    });
+  }
+
   /**
    * Issue #4158. A claim resuming an UNCHANGED retained plan gate (the server proved it retainable: the claim carries
    * `resume_gate_retainable === true`) is handed the gate back without provider work: the worker re-presents the
@@ -33627,9 +33631,9 @@ export class RunRunner {
       // S2: running, only after the durable approval.
       const running = await flight.reportState({ status: "running", require_no_switch_pending: true }, lifecycle());
       if (!(running.applied === true && running.status === "running")) stop("running_unconfirmed");
-      // reportState lifted the custody entry on this applied ACK when the exact claim's proofs held; an entry still installed means
-      // the lift was refused, and the flight must not go on into recovery as if the custody had ended.
-      if (this.custody.isProtected(runId)) stop("custody_lift_refused");
+      // Only a lift of this flight's exact admission entry on this ACK authorizes recovery.
+      // A replacement entry or a terminal sweep while the ACK was in flight stops this flight.
+      if (!intact() || !this.liftCustodyOnRunningAck(flight) || this.custody.isProtected(runId)) stop("custody_lift_refused");
       flight.runningAckStatus = "running";
       flight.handoffVerdict = approve.verdict as Extract<PlanVerdict, { kind: "approve" }>;
       flight.handoffUnrecovered = false;

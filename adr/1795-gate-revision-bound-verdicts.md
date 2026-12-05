@@ -273,11 +273,12 @@ implementation turn, a recovery attempt or a provider call.
   fresh read of the claimed source. An approve, reject or deadline after presentation requires a
   fresh read of the awaiting_approval source. Both reads require G, an unreleased claim and
   revision N. An unreadable or divergent source stops with custody kept. The reject read cannot
-  fence a same-generation phase change that lands before the later terminal write. After the
-  applied S2 ACK, any remaining custody entry for the run, including a replacement, stops recovery.
+  fence a same-generation phase change that lands before the later terminal write. The applied S2
+  ACK must lift the handoff's exact custody entry before recovery. A terminal sweep or a
+  replacement in the ACK window stops the flight.
   The single send accepts only an ACK naming the exact run and refuses a 200 body saying
   `applied:false`.
-- **Custody stop.** A revise observed before approval receipt dispatch, a credential switch,
+- **Custody stop.** A revise observed before approval receipt dispatch, a credential switch that interrupts handoff before the applied S2 ACK,
   an uncertain receipt, a legacy reply without receipts, an ownership change, pause, disk, wall
   or shutdown before recovery, the approval deadline, and any refusal or unknown answer to a flagged
   report end the flight with the clone, journal, guarded inventory and recovery hold kept, and no

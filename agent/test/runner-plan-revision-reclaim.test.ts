@@ -781,6 +781,7 @@ it("8: an S2 refusal whose ACK still echoes running (applied false) never lifts 
   await rig.park();
   const claim = rig.resume(2);
   offerClaimed(rig, 2, claim);
+  const phaseWrites = t.mock.method(rig.registry, "setPhase");
   api.refuseHandoffNext(rig.runId, "S2", undefined, 1, "running");
   const [approve] = send(rig.runId, bound());
   await rig.runner.execute(claim);
@@ -789,7 +790,10 @@ it("8: an S2 refusal whose ACK still echoes running (applied false) never lifts 
   assertCustodyStop(rig, "refused running echoing running");
   assert.equal(recovery.mock.callCount(), 0, "the refused running report never enters retained recovery");
   assert.equal(client.custody()?.entry(rig.runId)?.entry.holdId, HOLD_ID, "the exact protected entry is unchanged");
-  assert.notEqual(listedPhase(rig), "running", "the registry never listed running");
+  const phases = phaseWrites.mock.calls.map(call => call.arguments[1]);
+  const gate = phases.indexOf("awaiting_approval");
+  assert.ok(gate >= 0, "the applied presentation recorded the gate phase");
+  assert.equal(phases.slice(gate + 1).includes("running"), false, "the refused running report never advanced the registry phase");
 });
 
 it("16: the ownership poll leaves no growing set of abort listeners on its signals", async t => {
@@ -1298,9 +1302,8 @@ it("4: the gate moved on while the switch was pending: the old approve is stale 
   api.registerClaim(next);
   const before = api.handoffRequests.length;
   const done = rig.runner.execute(next);
-  assert.ok(await until(() => api.isDiscarded(rig.runId, approve!.id) || api.handoffRequests.length > before, 6000));
-  await new Promise(r => setTimeout(r, 200));
-  assert.equal(api.isApplied(rig.runId, approve!.id) && !api.isDiscarded(rig.runId, approve!.id), false, "the stale approve is never an approval");
+  assert.ok(await until(() => api.isDiscarded(rig.runId, approve!.id), 6000), "the stale approve received a discarded disposition");
+  assert.equal(appliedCall(rig.runId, approve!.id), false, "the stale approve was never sent as APPLIED");
   assert.equal(api.handoffRequests.slice(before).some(r => r.flag === "S2"), false, "no running");
   assert.equal(rig.executor.starts.length, 0, "no implementation");
   send(rig.runId, row("cancel"));
@@ -1629,6 +1632,29 @@ it("17: replacement custody installed while S2 is in flight stops the old flight
   assert.ok(rig.lines.some(l => (l as { reason?: string }).reason === "custody_lift_refused"), "remaining custody stopped the flight");
 });
 
+it("17: a terminal custody sweep while S2 is in flight stops the flight before recovery", async t => {
+  const { rig, done } = await presented();
+  const recovery = spyOn(t, rig.runner, "recoverRetainedClaim");
+  const custody = client.custody()!;
+  const ack = barrier();
+  api.afterPersistState(rig.runId, body => body.require_no_switch_pending === true, ack.promise);
+  try {
+    send(rig.runId, bound());
+    assert.ok(await until(() => api.handoffRequests.some(r => r.flag === "S2" && r.outcome === "applied")), "S2 applied with its ACK held");
+    api.setOwnershipStatus(rig.runId, "completed", 2);
+    assert.equal(await custody.sweepTerminalLifts((...args) => client.getExactRecoveryHold(...args)), 1, "the terminal sweep removed the entry");
+    assert.equal(custody.isProtected(rig.runId), false);
+  } finally {
+    ack.release();
+  }
+  assert.equal(await settled(done, 6000), true, "the flight ended");
+  assert.equal(recovery.mock.callCount(), 0, "the late ACK never entered retained recovery");
+  assert.equal(rig.executor.starts.length, 0, "no executor start");
+  assert.equal(rig.sdkStarts.length, 0, "no provider start");
+  assert.equal(wires(rig.runId).some(w => w.status === "failed"), false, "no failed report was attempted");
+  assert.ok(rig.lines.some(l => (l as { reason?: string }).reason === "custody_lift_refused"), "only a lift by this ACK authorizes recovery");
+});
+
 it("18: a row readopted to running after the presentation and an approve before the next poll: custody stop, the approve is never committed", async () => {
   const { rig, done } = await presented({ runner: { handoffOwnershipIntervalMs: 600_000 } });
   api.setOwnershipStatus(rig.runId, "running", 2);
@@ -1736,11 +1762,12 @@ it("20: a bound reject that wins the wait after the row was readopted elsewhere 
 // --- a present but non-boolean `applied` on a flagged ACK is unreadable -------------------------------------------------------
 
 for (const malformed of [null, "false"] as const) {
-  it(`21: an S3 ACK whose applied is ${JSON.stringify(malformed)} is a custody stop: the phase does not advance`, async () => {
+  it(`21: an S3 ACK whose applied is ${JSON.stringify(malformed)} is a custody stop: the phase does not advance`, async t => {
     const rig = await handoffRig();
     await rig.park();
     const claim = rig.resume(2);
     offerClaimed(rig, 2, claim);
+    const phaseWrites = t.mock.method(rig.registry, "setPhase");
     let malformedSent = false;
     api.stateAckWire = (body, run) => {
       if (body.require_claimed_source !== true) return undefined;
@@ -1751,14 +1778,15 @@ for (const malformed of [null, "false"] as const) {
     api.stateAckWire = undefined;
     assert.equal(malformedSent, true, "the fake sent the malformed S3 ACK");
     assertCustodyStop(rig, "malformed S3 ACK");
-    assert.notEqual(listedPhase(rig), "awaiting_approval", "the registry phase never advanced");
+    assert.equal(phaseWrites.mock.calls.some(call => call.arguments[1] === "awaiting_approval"), false, "the registry phase never advanced");
   });
 
-  it(`21: an S2 ACK whose applied is ${JSON.stringify(malformed)} is a custody stop: custody is not lifted`, async () => {
+  it(`21: an S2 ACK whose applied is ${JSON.stringify(malformed)} is a custody stop: custody is not lifted`, async t => {
     const rig = await handoffRig();
     await rig.park();
     const claim = rig.resume(2);
     offerClaimed(rig, 2, claim);
+    const phaseWrites = t.mock.method(rig.registry, "setPhase");
     let malformedSent = false;
     api.stateAckWire = (body, run) => {
       if (body.require_no_switch_pending !== true) return undefined;
@@ -1773,7 +1801,10 @@ for (const malformed of [null, "false"] as const) {
     assert.equal(client.custody()?.isProtected(rig.runId), true, "the custody entry stays installed");
     assert.equal(rig.executor.starts.length, 0, "no recovery or provider start");
     assert.equal(reportedFailed(rig.runId), false, "no failed report");
-    assert.notEqual(listedPhase(rig), "running", "the registry phase never moved to running on the malformed ACK");
+    const phases = phaseWrites.mock.calls.map(call => call.arguments[1]);
+    const gate = phases.indexOf("awaiting_approval");
+    assert.ok(gate >= 0, "the applied presentation recorded the gate phase");
+    assert.equal(phases.slice(gate + 1).includes("running"), false, "the malformed ACK never advanced the registry phase");
   });
 }
 

@@ -410,15 +410,18 @@ regardless of the worker.
   This needs the same worker to reclaim it with its retained work still on
   disk, the claim's recovery hold to be verified, and a worker and api new
   enough to support it; otherwise the run takes the previous path. The
-  worker re-presents the same plan at the same revision, waits for your
-  approval, and only then restarts, so a plain approve (no pending input) no
+  worker re-presents the same plan at the same revision, waits until your
+  approval is durably applied and the api confirms the run is `running`, and
+  only then restarts, so a plain approve (no pending input) no
   longer loops waiting for an approval it cannot receive. What happens when
   something else is pending at that moment depends on the case, and none of
   them records a failure or discards your work:
 
-  - **Pending token switch:** the worker stops with your work kept; the switch
-    is not served at that moment, and the next claim clears it, so you may
-    need to approve again.
+  - **Pending token switch:** a switch that interrupts the handoff before the
+    `running` acknowledgement stops the worker with your work kept. A later
+    claim can handle the switch, and you may need to approve again. Once the
+    acknowledgement lifts custody, a pending switch can be served in place at
+    executor entry without another claim or approval.
   - **Pending plan revision:** not served yet. The worker stops with your work
     kept, but the api still treats the gate as retainable, so each later
     reclaim on the same worker stops again before re-presenting the gate (the
@@ -442,7 +445,8 @@ regardless of the worker.
   next reclaim presents the gate again.
 
   Not covered, and tracked in [#4158](https://github.com/vtmocanu/uzi/issues/4158)
-  (which stays open): serving a token switch or a revision at that restart
+  (which stays open): serving a token switch or a revision before the handoff
+  confirms `running`
   (a switch made at the gate by `uzi run approve --token`, the plan-gate picker
   or `set-token` still ends the worker's attempt with your work kept, rather
   than being applied at that moment), gates that carry semantic planning,
@@ -456,8 +460,11 @@ regardless of the worker.
   On that previous path, if you had requested changes (a revise) before the
   release and the worker and api both support plan revision recovery, the
   restarted flight re-presents the unchanged gate and, once the api confirms
-  it, revises (#4917). The flight still stops without revising, usually with
-  a feed notice naming why, for a legacy gate without a presentation id, a
+  it, revises (#4917). A guarded retained claim that cannot use the handoff
+  and whose first `running` report is refused can stay `claimed` and stop
+  before the executor takes the revision, even when an approval is buffered.
+  The flight also stops without revising, usually with a feed notice naming
+  why, for a legacy gate without a presentation id, a
   claim with frozen execution milestones, a flight enrolled in the worker
   memory guard, or a re-presentation the api refuses or that cannot be
   confirmed; the run is then requeued or parked, and after an unconfirmed
