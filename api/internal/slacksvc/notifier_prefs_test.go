@@ -953,19 +953,15 @@ func TestPrefsSuppressionStampFailureLeavesTheRowPending(t *testing.T) {
 	}
 }
 
-// A stored automation value other than "off" posts like Ping me: digest_only is admitted by the
-// column CHECK for #4850 but refused by the API until then, and an unknown value must never quiet
-// anything. Only an explicit "off" holds an automation notice back.
-func TestPrefsAutomationNonOffValuesPostLikePing(t *testing.T) {
-	for _, v := range []string{apitypes.SlackNotifyDigestOnly, "some_future_value"} {
-		t.Run(v, func(t *testing.T) {
-			e := newNotifyEnv(t, prefsRow(apitypes.SlackNotifyPing, apitypes.SlackNotifyPing, apitypes.SlackNotifyPing, v))
-			id := uuid.New()
-			e.n.handleNotify(context.Background(), notifyEvent{userID: uuid.New(), title: "halted", kind: "ci_autofix_halted", deliveryID: id})
-			if len(e.fp.blocks) != 1 || len(e.pf.suppressed) != 0 || !slices.Equal(e.fs.marked, []uuid.UUID{id}) {
-				t.Fatalf("posts=%d suppressed=%v marked=%v, want a delivered post", len(e.fp.blocks), e.pf.suppressed, e.fs.marked)
-			}
-		})
+// A stored automation value this version does not know posts like Ping me, and must never quiet
+// anything: only an explicit "off" holds an automation notice back, and only "digest_only" routes it
+// into the digest (digest_routing_test.go).
+func TestPrefsAutomationUnknownValuePostsLikePing(t *testing.T) {
+	e := newNotifyEnv(t, prefsRow(apitypes.SlackNotifyPing, apitypes.SlackNotifyPing, apitypes.SlackNotifyPing, "some_future_value"))
+	id := uuid.New()
+	e.n.handleNotify(context.Background(), notifyEvent{userID: uuid.New(), title: "halted", kind: "ci_autofix_halted", deliveryID: id})
+	if len(e.fp.blocks) != 1 || len(e.pf.suppressed) != 0 || !slices.Equal(e.fs.marked, []uuid.UUID{id}) {
+		t.Fatalf("posts=%d suppressed=%v marked=%v, want a delivered post", len(e.fp.blocks), e.pf.suppressed, e.fs.marked)
 	}
 }
 

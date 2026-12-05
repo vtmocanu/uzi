@@ -685,6 +685,327 @@ describe("SlackNotifications against a server from before quiet hours (PRD #4850
   });
 });
 
+describe("SlackNotifications daily digest (#4850 M2)", () => {
+  const digestSwitch = async () => (await screen.findByRole("switch", { name: "Daily digest" })) as HTMLButtonElement;
+  const digestInput = () => screen.getByLabelText("Send at") as HTMLInputElement;
+  const saveDigest = () => screen.getByRole("button", { name: "Save digest time" }) as HTMLButtonElement;
+  const automation = async () => (await screen.findByLabelText("Automation")) as HTMLSelectElement;
+  const digestOnlyOption = async () =>
+    Array.from((await automation()).options).find((o) => o.value === "digest_only") as HTMLOptionElement | undefined;
+  const automationHint = () => document.getElementById("slack-pref-automation-hint") as HTMLElement;
+  const expectDigestSaveInert = () => {
+    expect(saveDigest().getAttribute("aria-disabled")).toBe("true");
+    expect(saveDigest().disabled).toBe(false);
+  };
+
+  // A server that knows the digest: it keeps what was saved, and enforces the pairing rule on
+  // the row a save would leave, with the handler's two messages.
+  function serve(initial: Partial<SlackNotifyPrefs>) {
+    let stored = prefs({ digest_at: null, ...initial });
+    mockApi.getMySlackPrefs.mockImplementation(async () => stored);
+    mockApi.setMySlackPrefs.mockImplementation(async (patch) => {
+      const next = { ...stored, ...patch };
+      if (next.automation === "digest_only" && !next.digest_at) {
+        throw new ApiError(
+          400,
+          patch.automation === "digest_only"
+            ? "Set a daily digest time before choosing Digest only for automation"
+            : "Choose Ping me or Off for automation first",
+        );
+      }
+      stored = { ...next, digest_at: next.digest_at || null };
+      return stored;
+    });
+  }
+
+  it("enables the digest from the default off state and sends only digest_at", async () => {
+    serve({});
+    renderCard();
+    const toggle = await digestSwitch();
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByLabelText("Send at")).toBeNull();
+    fireEvent.click(toggle);
+    // Turning the switch on only opens a draft, at the example morning.
+    expect(mockApi.setMySlackPrefs).not.toHaveBeenCalled();
+    expect(digestInput().value).toBe("08:30");
+    expect(saveDigest().parentElement?.textContent).toContain("Not saved yet");
+    fireEvent.change(digestInput(), { target: { value: "09:15" } });
+    fireEvent.click(saveDigest());
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1));
+    expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ digest_at: "09:15" });
+    await waitFor(() => expect(saveDigest().parentElement?.textContent).toContain("Saved"));
+    expectDigestSaveInert();
+    expect((await digestSwitch()).getAttribute("aria-checked")).toBe("true");
+    expect(digestInput().value).toBe("09:15");
+  });
+
+  it("shows the saved digest time, switched on", async () => {
+    serve({ digest_at: "07:45" });
+    renderCard();
+    expect((await digestSwitch()).getAttribute("aria-checked")).toBe("true");
+    expect(digestInput().value).toBe("07:45");
+    expectDigestSaveInert();
+  });
+
+  it("hides the digest row and Digest only when the response has no digest_at", async () => {
+    // prefs() carries the zone but no digest_at key: a server from before the digest.
+    const { container } = renderCard();
+    expect((await automation()).value).toBe("ping");
+    await screen.findByRole("switch", { name: "Quiet hours" });
+    expect(screen.queryByRole("switch", { name: "Daily digest" })).toBeNull();
+    expect(Array.from((await automation()).options).map((o) => o.textContent)).toEqual(["Ping me", "Off"]);
+    expect(container.textContent).not.toContain("Digest only");
+    expect(container.textContent).not.toContain("Daily digest");
+  });
+
+  it("shows the digest row when digest_at is present but null", async () => {
+    serve({ digest_at: null });
+    const { container } = renderCard();
+    expect((await digestSwitch()).getAttribute("aria-checked")).toBe("false");
+    expect(container.textContent).toContain(
+      "One DM a day: what waits on you, what finished, the latest schedule fires and your usage over the last 7 days.",
+    );
+  });
+
+  it("disables Digest only while the digest is off, with a hint, and enables it once a time is saved", async () => {
+    serve({});
+    renderCard();
+    expect(Array.from((await automation()).options).map((o) => o.textContent)).toEqual([
+      "Ping me",
+      "Digest only",
+      "Off",
+    ]);
+    expect((await digestOnlyOption())?.disabled).toBe(true);
+    // The hint is part of the select's description, so a screen reader hears why.
+    expect((await automation()).getAttribute("aria-describedby")).toBe("slack-pref-automation-hint");
+    expect(automationHint().textContent).toContain("Save a daily digest time below to choose Digest only.");
+    // A drafted, unsaved time does not unlock it.
+    fireEvent.click(await digestSwitch());
+    expect((await digestOnlyOption())?.disabled).toBe(true);
+    fireEvent.click(saveDigest());
+    await waitFor(async () => expect((await digestOnlyOption())?.disabled).toBe(false));
+    expect(automationHint().textContent).not.toContain("Save a daily digest time");
+  });
+
+  it("selecting Digest only sends digest_only", async () => {
+    serve({ digest_at: "08:30" });
+    renderCard();
+    const select = await automation();
+    await waitFor(async () => expect((await digestOnlyOption())?.disabled).toBe(false));
+    fireEvent.change(select, { target: { value: "digest_only" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1));
+    expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ automation: "digest_only" });
+    await waitFor(() => expect(select.value).toBe("digest_only"));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("refuses turning the digest off while Automation is Digest only, with the server's wording and no request", async () => {
+    serve({ digest_at: "08:30", automation: "digest_only" });
+    renderCard();
+    const toggle = await digestSwitch();
+    fireEvent.click(toggle);
+    expect(
+      await screen.findByText("Couldn't turn the daily digest off: Choose Ping me or Off for automation first"),
+    ).toBeTruthy();
+    expect(mockApi.setMySlackPrefs).not.toHaveBeenCalled();
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(digestInput().value).toBe("08:30");
+    // Choosing Ping me first makes the same switch work.
+    fireEvent.change(await automation(), { target: { value: "ping" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ automation: "ping" }));
+    await waitFor(() => expect(screen.queryByText(/Choose Ping me or Off/)).toBeNull());
+    fireEvent.click(await digestSwitch());
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenLastCalledWith({ digest_at: null }));
+    await waitFor(async () => expect((await digestSwitch()).getAttribute("aria-checked")).toBe("false"));
+  });
+
+  it("says before the click that Digest only keeps the digest on, only while the stored Automation is Digest only", async () => {
+    const locked = "Automation is set to Digest only, so the digest stays on until you change Automation.";
+    serve({ digest_at: "08:30", automation: "digest_only" });
+    renderCard();
+    const toggle = await digestSwitch();
+    const note = document.getElementById("slack-digest-locked") as HTMLElement;
+    expect(note.textContent).toBe(locked);
+    // The switch's description carries it, so a screen reader hears it before toggling.
+    expect(toggle.getAttribute("aria-describedby")).toBe("slack-digest-hint slack-digest-locked");
+    // Once Automation is saved as Ping me, the note goes and the switch describes only the hint.
+    fireEvent.change(await automation(), { target: { value: "ping" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ automation: "ping" }));
+    await waitFor(() => expect(document.getElementById("slack-digest-locked")).toBeNull());
+    expect((await digestSwitch()).getAttribute("aria-describedby")).toBe("slack-digest-hint");
+    expect(screen.queryByText(locked)).toBeNull();
+  });
+
+  it("does not show the Digest only note while Automation is Ping me or Off", async () => {
+    for (const value of ["ping", "off"] as const) {
+      serve({ digest_at: "08:30", automation: value });
+      const { unmount } = renderCard();
+      expect((await digestSwitch()).getAttribute("aria-describedby")).toBe("slack-digest-hint");
+      expect(document.getElementById("slack-digest-locked")).toBeNull();
+      unmount();
+    }
+  });
+
+  it("surfaces the server's refusal when turning the digest off, and keeps it on", async () => {
+    // The page still shows Ping me, but another tab chose Digest only meanwhile.
+    serve({ digest_at: "08:30" });
+    mockApi.setMySlackPrefs.mockRejectedValueOnce(new ApiError(400, "Choose Ping me or Off for automation first"));
+    renderCard();
+    fireEvent.click(await digestSwitch());
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ digest_at: null }));
+    expect(
+      await screen.findByText("Couldn't turn the daily digest off: Choose Ping me or Off for automation first"),
+    ).toBeTruthy();
+    await waitFor(async () => expect((await digestSwitch()).getAttribute("aria-checked")).toBe("true"));
+    expect(digestInput().value).toBe("08:30");
+  });
+
+  it("turning the digest off sends digest_at null and disables Digest only again", async () => {
+    serve({ digest_at: "08:30" });
+    renderCard();
+    await waitFor(async () => expect((await digestOnlyOption())?.disabled).toBe(false));
+    fireEvent.click(await digestSwitch());
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1));
+    expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ digest_at: null });
+    await waitFor(() => expect(screen.queryByLabelText("Send at")).toBeNull());
+    expect((await digestOnlyOption())?.disabled).toBe(true);
+    // Turning it back on offers the last saved time as a draft.
+    fireEvent.click(await digestSwitch());
+    expect(digestInput().value).toBe("08:30");
+    expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks an empty digest time before it reaches the server", async () => {
+    serve({ digest_at: "08:30" });
+    renderCard();
+    await digestSwitch();
+    const live = document.getElementById("slack-digest-invalid") as HTMLElement;
+    expect(live.getAttribute("aria-live")).toBe("polite");
+    expect(live.textContent).toBe("");
+    fireEvent.change(digestInput(), { target: { value: "" } });
+    expect(screen.getByText("Set a time for the digest.")).toBe(live);
+    expect(digestInput().getAttribute("aria-invalid")).toBe("true");
+    expect(digestInput().getAttribute("aria-describedby")).toBe("slack-digest-invalid slack-digest-zone");
+    expectDigestSaveInert();
+    fireEvent.click(saveDigest());
+    expect(mockApi.setMySlackPrefs).not.toHaveBeenCalled();
+    fireEvent.change(digestInput(), { target: { value: "06:00" } });
+    expect(live.textContent).toBe("");
+    expect(digestInput().getAttribute("aria-invalid")).toBeNull();
+  });
+
+  it("keeps the drafted time after a refused save, still unsaved", async () => {
+    serve({ digest_at: "08:30" });
+    mockApi.setMySlackPrefs.mockRejectedValueOnce(
+      new ApiError(400, "digest_at must be a time as HH:MM, from 00:00 to 23:59, or null to turn the daily digest off"),
+    );
+    renderCard();
+    await digestSwitch();
+    fireEvent.change(digestInput(), { target: { value: "10:00" } });
+    fireEvent.click(saveDigest());
+    expect(
+      await screen.findByText(
+        "Couldn't save the daily digest: digest_at must be a time as HH:MM, from 00:00 to 23:59, or null to turn the daily digest off",
+      ),
+    ).toBeTruthy();
+    expect(digestInput().value).toBe("10:00");
+    expect(saveDigest().parentElement?.textContent).toContain("Not saved yet");
+    expect(saveDigest().getAttribute("aria-disabled")).toBeNull();
+  });
+
+  it("shows the Slack zone beside the digest row while quiet hours are off", async () => {
+    serve({ tz: "Europe/Bucharest", tz_source: "slack" });
+    const { container } = renderCard();
+    expect((await screen.findByRole("switch", { name: "Quiet hours" })).getAttribute("aria-checked")).toBe("false");
+    await digestSwitch();
+    expect(document.getElementById("slack-digest-zone")?.textContent).toBe(
+      "The digest time uses your Slack time zone: Europe/Bucharest.",
+    );
+    expect(container.textContent).not.toContain("The digest time uses UTC");
+  });
+
+  it("says the digest time is UTC when Slack reported no zone, with quiet hours off", async () => {
+    serve({ tz: "UTC", tz_source: "utc_fallback" });
+    renderCard();
+    expect((await screen.findByRole("switch", { name: "Quiet hours" })).getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(await digestSwitch());
+    const zone = document.getElementById("slack-digest-zone") as HTMLElement;
+    expect(zone.textContent).toBe("The digest time uses UTC: Slack did not report a time zone.");
+    expect(digestInput().getAttribute("aria-describedby")).toBe("slack-digest-zone");
+  });
+
+  it("disables the digest controls while Slack notifications are off, styled disabled", async () => {
+    mockApi.getMySlack.mockResolvedValue({ slack: link({ notify: false }) });
+    serve({ digest_at: "08:30" });
+    renderCard();
+    expect((await digestSwitch()).disabled).toBe(true);
+    expect(digestInput().disabled).toBe(true);
+    expect(saveDigest().disabled).toBe(true);
+    expect(digestInput().className).toContain("disabled:opacity-50");
+    expect(digestInput().className).toContain("disabled:cursor-not-allowed");
+  });
+
+  it("holds the digest controls while another preference save is pending", async () => {
+    let resolveSave: (value: SlackNotifyPrefs) => void = () => {};
+    serve({ digest_at: "08:30" });
+    mockApi.setMySlackPrefs.mockImplementationOnce(
+      () => new Promise<SlackNotifyPrefs>((resolve) => { resolveSave = resolve; }),
+    );
+    renderCard();
+    fireEvent.change(await screen.findByLabelText("Progress"), { target: { value: "card_only" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1));
+    const toggle = await digestSwitch();
+    expect(toggle.getAttribute("aria-disabled")).toBe("true");
+    expect(digestInput().disabled).toBe(true);
+    fireEvent.click(toggle);
+    expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1);
+    resolveSave(prefs({ digest_at: "08:30", progress: "card_only" }));
+    await waitFor(() => expect(digestInput().disabled).toBe(false));
+    expect(toggle.getAttribute("aria-disabled")).toBeNull();
+  });
+
+  it("follows a digest time another tab saved when an unrelated save returns it", async () => {
+    serve({});
+    // Another tab turned the digest on at 07:45; this tab's Progress save returns that row.
+    mockApi.setMySlackPrefs.mockImplementationOnce(async (patch) => prefs({ ...patch, digest_at: "07:45" }));
+    renderCard();
+    expect((await digestSwitch()).getAttribute("aria-checked")).toBe("false");
+    expect((await digestOnlyOption())?.disabled).toBe(true);
+    fireEvent.change(await screen.findByLabelText("Progress"), { target: { value: "card_only" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ progress: "card_only" }));
+    // The switch, the time and Digest only agree with the stored row.
+    await waitFor(async () => expect((await digestSwitch()).getAttribute("aria-checked")).toBe("true"));
+    expect(digestInput().value).toBe("07:45");
+    expectDigestSaveInert();
+    expect((await digestOnlyOption())?.disabled).toBe(false);
+    expect(automationHint().textContent).not.toContain("Save a daily digest time");
+    expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an unsaved digest draft when an unrelated save returns another tab's time", async () => {
+    serve({});
+    mockApi.setMySlackPrefs.mockImplementationOnce(async (patch) => prefs({ ...patch, digest_at: "07:45" }));
+    renderCard();
+    fireEvent.click(await digestSwitch());
+    fireEvent.change(digestInput(), { target: { value: "10:00" } });
+    fireEvent.change(await screen.findByLabelText("Progress"), { target: { value: "card_only" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ progress: "card_only" }));
+    await waitFor(async () => expect((await digestOnlyOption())?.disabled).toBe(false));
+    // The draft stays, still unsaved against the stored 07:45.
+    expect((await digestSwitch()).getAttribute("aria-checked")).toBe("true");
+    expect(digestInput().value).toBe("10:00");
+    expect(saveDigest().parentElement?.textContent).toContain("Not saved yet");
+    expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1);
+    // The remembered last saved time moved: turning the digest off (now a stored time, so a
+    // request) and on again offers 07:45, not the example morning.
+    fireEvent.click(await digestSwitch());
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenLastCalledWith({ digest_at: null }));
+    await waitFor(() => expect(screen.queryByLabelText("Send at")).toBeNull());
+    fireEvent.click(await digestSwitch());
+    expect(digestInput().value).toBe("07:45");
+  });
+});
+
 describe("SlackNotifications run details (issue #4952)", () => {
   const details = async () => (await screen.findByLabelText("Show run details")) as HTMLInputElement;
 

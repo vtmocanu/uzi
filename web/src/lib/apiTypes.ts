@@ -892,10 +892,12 @@ export interface SlackLink {
 
 // SlackNotifyPrefs is the current user's choice, per informational Slack event class
 // (PRD #4849): "ping" posts a thread reply as before, "card_only" updates the live run
-// card silently. Automation can also be "off". Owner-action holds and account notices
-// have no field: account notices always post, owner-action holds always post but an
-// eligible hold waits out quiet hours. A server with no saved row reports every class as
-// "ping". "digest_only" is refused by the server until the daily digest lands (#4850 M2).
+// card silently. Automation can also be "off", or "digest_only" (#4850 M2): no DM, the
+// notice appears in the next daily digest. The server accepts "digest_only" only while
+// digest_at is set (it refuses it otherwise, and refuses clearing digest_at while it is
+// chosen); both may be sent in one PUT. Owner-action holds and account notices have no
+// field: account notices always post, owner-action holds always post but an eligible hold
+// waits out quiet hours. A server with no saved row reports every class as "ping".
 //
 // Quiet hours (PRD #4850): quiet_start and quiet_end are "HH:MM" wall-clock times (00:00
 // to 23:59) read in the member's zone, both set or both "" (off); the window may cross
@@ -911,10 +913,13 @@ export interface SlackNotifyPrefs {
   outcome: "ping" | "card_only";
   progress: "ping" | "card_only";
   health: "ping" | "card_only";
-  automation: "ping" | "off";
+  automation: "ping" | "off" | "digest_only";
   quiet_start: string;
   quiet_end: string;
   decisions_respect_quiet: boolean;
+  // digest_at is the daily digest time ("HH:MM"), null when the digest is off; absent from a
+  // server that predates the digest (#4850 M2).
+  digest_at?: string | null;
   show_run_details: boolean;
   tz: string;
   tz_source: "slack" | "utc_fallback";
@@ -922,7 +927,7 @@ export interface SlackNotifyPrefs {
 
 // SlackNotifyPrefsPatch is the PUT body: any subset of the writable fields. An omitted
 // field keeps its stored value; quiet_start and quiet_end go together (both "" clears the
-// window). tz and tz_source are read-only, and the server refuses a body that names them.
+// window); digest_at null (or "") turns the daily digest off. tz and tz_source are read-only, and the server refuses a body that names them.
 export type SlackNotifyPrefsPatch = Partial<Omit<SlackNotifyPrefs, "tz" | "tz_source">>;
 
 // AgentTemplate is a stored agent definition. tools is null when the template

@@ -160,7 +160,16 @@ func (fx *quietFx) claim(t *testing.T, owner uuid.UUID, slot string, slotEnd tim
 
 func (fx *quietFx) start(t *testing.T, id uuid.UUID, listed []uuid.UUID, overflow int32) {
 	t.Helper()
-	n, err := fx.q.MarkSlackSendStarted(fx.ctx, store.MarkSlackSendStartedParams{ID: id, Boot: fx.boot, ListedDecisions: listed, OverflowReported: overflow})
+	// A message that carries an overflow count also records the id of the counter row it read (the
+	// owner's live overflow row of the claim's route), as the notifier does.
+	var counter pgtype.UUID
+	if overflow > 0 {
+		counter = quietScalar[pgtype.UUID](t, fx, `SELECT d.id FROM slack_scheduled_sends s
+			JOIN slack_deferred_items d ON d.user_id = s.user_id AND d.class = 'overflow' AND d.consumed_at IS NULL
+			 AND d.route = CASE s.kind WHEN 'digest' THEN 'digest' ELSE 'quiet' END
+			WHERE s.id = $1`, id)
+	}
+	n, err := fx.q.MarkSlackSendStarted(fx.ctx, store.MarkSlackSendStartedParams{ID: id, Boot: fx.boot, ListedDecisions: listed, OverflowReported: overflow, OverflowItemID: counter})
 	if err != nil || n != 1 {
 		t.Fatalf("MarkSlackSendStarted: n=%d err=%v", n, err)
 	}
@@ -2824,10 +2833,10 @@ func TestSlackQuietRetentionLiveDB(t *testing.T) {
 	consume(anchoredSumm, old) // deleted
 
 	// Deletes happen in bounded batches.
-	if n, err := q.DeleteExpiredSlackDeferredItems(fx.ctx, 1); err != nil || n != 1 {
+	if n, err := q.DeleteExpiredSlackDeferredItems(fx.ctx, store.DeleteExpiredSlackDeferredItemsParams{IncludeOverflow: true, Lim: 1}); err != nil || n != 1 {
 		t.Fatalf("batch of one: n=%d err=%v", n, err)
 	}
-	if n, err := q.DeleteExpiredSlackDeferredItems(fx.ctx, 100); err != nil || n != 1 {
+	if n, err := q.DeleteExpiredSlackDeferredItems(fx.ctx, store.DeleteExpiredSlackDeferredItemsParams{IncludeOverflow: true, Lim: 100}); err != nil || n != 1 {
 		t.Fatalf("expired: n=%d err=%v, want the second of the two expired rows", n, err)
 	}
 	if n, err := q.DeleteConsumedSlackDeferredItems(fx.ctx, 100); err != nil || n != 4 {
@@ -2850,7 +2859,7 @@ func TestSlackQuietRetentionLiveDB(t *testing.T) {
 		}
 	}
 	// Nothing left to delete.
-	if n, err := q.DeleteExpiredSlackDeferredItems(fx.ctx, 100); err != nil || n != 0 {
+	if n, err := q.DeleteExpiredSlackDeferredItems(fx.ctx, store.DeleteExpiredSlackDeferredItemsParams{IncludeOverflow: true, Lim: 100}); err != nil || n != 0 {
 		t.Errorf("second expired pass: n=%d err=%v", n, err)
 	}
 	if n, err := q.DeleteConsumedSlackDeferredItems(fx.ctx, 100); err != nil || n != 0 {
@@ -2858,7 +2867,7 @@ func TestSlackQuietRetentionLiveDB(t *testing.T) {
 	}
 	// When the claim ends the released row is deleted like any other expired row.
 	fx.exec(t, `UPDATE slack_deferred_items SET summary_claim_id = NULL WHERE id = $1`, ownedOld)
-	if n, _ := q.DeleteExpiredSlackDeferredItems(fx.ctx, 100); n != 1 || fx.exists(t, ownedOld) {
+	if n, _ := q.DeleteExpiredSlackDeferredItems(fx.ctx, store.DeleteExpiredSlackDeferredItemsParams{IncludeOverflow: true, Lim: 100}); n != 1 || fx.exists(t, ownedOld) {
 		t.Errorf("a released expired row was not deleted (n=%d)", n)
 	}
 }
