@@ -438,17 +438,18 @@ describe("JudgeRunner in provider mode (no longer a refused lane)", () => {
 
 describe("lanes the server refuses reject a provider claim with provider_lane_unsupported", () => {
   const secrets = { forge_pat: "", anthropic_oauth_token: "", provider: binding() };
-  // PRD #4322 M1b: an ordinary Claude provider job runs; only a site-list job (isolated_fetch next to
-  // the provider) stays refused until M3.
+  // PRD #4322 M3: a Claude provider job on the isolated lane (isolated_fetch next to the provider) is served by
+  // the JobRunner's lane mode. It is refused here only because this runner has no fetcher config, by the lane
+  // preflight's own reason; the typed provider_lane_unsupported reason is left to a non-Claude binding (below).
   const siteList = { profile: "p", hosts: ["a.example.test"], credential: "fetch-credential-do-not-scan-0001" };
 
-  it("site-list job: fails terminally with the typed reason before any workspace or model work", async () => {
+  it("site-list job on a worker without the lane config: fails terminally before any workspace or model work, with the lane preflight's reason", async () => {
     const { client, states } = recordingClient();
     let modelCalls = 0;
     const queryFn = (() => { modelCalls++; return (async function* () { /* none */ })(); }) as unknown as SdkQueryFn;
     const jobsRoot = path.join(homeDir, "jobs");
     const { logger, added, removed } = secretRecordingLogger();
-    await new JobRunner(client, logger, { queryFn, jobsRoot, batchMs: 5, cancelPollMs: 10 }).execute({
+    await new JobRunner(client, logger, { queryFn, jobsRoot, batchMs: 5, cancelPollMs: 10, splitActive: false }).execute({
       run_id: "job-1", kind: "job", issue_iid: null, issue_title: "", issue_description: "", repo: undefined, secrets: secrets as never, last_seq: 0, agents: [],
       claim_generation: 4, budget_wall_seconds: 30, job: { type: "research", title: "t", prompt: "p", inputs: [] }, config: {}, isolated_fetch: siteList,
     } as unknown as ClaimResponse);
@@ -456,18 +457,36 @@ describe("lanes the server refuses reject a provider claim with provider_lane_un
     assert.ok(!fs.existsSync(jobsRoot) || fs.readdirSync(jobsRoot).length === 0, "no workspace was created");
     const failed = states.find((s) => s.body.status === "failed");
     assert.ok(failed, "the job is reported failed");
-    assert.match(failed.body.failure_reason ?? "", /provider_lane_unsupported/);
+    assert.match(failed.body.failure_reason ?? "", /UZI_FETCHER_URL and UZI_FETCHER_CA_FILE are required/);
+    assert.doesNotMatch(failed.body.failure_reason ?? "", /provider_lane_unsupported/);
     assert.ok(added.includes(KEY), "the gateway key was registered with the logger");
     assert.ok(removed.includes(KEY), "and evicted again when the job ended");
   });
 
-  it("site-list job: a sibling holder of the same key keeps it scrubbed after the refusal (add/remove are symmetric)", async () => {
+  it("non-Claude binding on the lane: fails terminally with the typed provider_lane_unsupported reason before any workspace or model work", async () => {
+    const { client, states } = recordingClient();
+    let modelCalls = 0;
+    const queryFn = (() => { modelCalls++; return (async function* () { /* none */ })(); }) as unknown as SdkQueryFn;
+    const jobsRoot = path.join(homeDir, "jobs");
+    const codexSecrets = { forge_pat: "", anthropic_oauth_token: "", provider: { ...binding(), engine: "codex", protocol: "openai_responses", model_map: { default: { model: "m" } } } };
+    await new JobRunner(client, secretRecordingLogger().logger, { queryFn, jobsRoot, batchMs: 5, cancelPollMs: 10, fetcherUrl: "https://fetcher.test:8443", fetcherCaFile: "/ca.pem", splitActive: false }).execute({
+      run_id: "job-3", kind: "job", issue_iid: null, issue_title: "", issue_description: "", repo: undefined, secrets: codexSecrets as never, last_seq: 0, agents: [],
+      claim_generation: 4, budget_wall_seconds: 30, job: { type: "research", title: "t", prompt: "p", inputs: [] }, config: {}, isolated_fetch: siteList,
+    } as unknown as ClaimResponse);
+    assert.equal(modelCalls, 0);
+    assert.ok(!fs.existsSync(jobsRoot) || fs.readdirSync(jobsRoot).length === 0, "no workspace was created");
+    assert.deepEqual(states.filter((s) => s.body.status === "failed").map((s) => s.body.failure_reason), ["provider_lane_unsupported"]);
+  });
+
+  it("refused lane claim: a sibling holder of the same key keeps it scrubbed after the refusal (add/remove are symmetric)", async () => {
     const { client } = recordingClient();
     const logger = createLogger("error");
     logger.addSecret(KEY); // a concurrent run on the shared logger holds the same key
+    // A non-Claude binding is refused at the gate, before the lane preflight, so the production logger writes nothing here.
+    const codexSecrets = { forge_pat: "", anthropic_oauth_token: "", provider: { ...binding(), engine: "codex", protocol: "openai_responses", model_map: { default: { model: "m" } } } };
     await new JobRunner(client, logger, { queryFn: (() => (async function* () { /* none */ })()) as unknown as SdkQueryFn,
       jobsRoot: path.join(homeDir, "jobs"), batchMs: 5, cancelPollMs: 10 }).execute({
-      run_id: "job-2", kind: "job", issue_iid: null, issue_title: "", issue_description: "", repo: undefined, secrets: secrets as never, last_seq: 0, agents: [],
+      run_id: "job-2", kind: "job", issue_iid: null, issue_title: "", issue_description: "", repo: undefined, secrets: codexSecrets as never, last_seq: 0, agents: [],
       claim_generation: 4, budget_wall_seconds: 30, job: { type: "research", title: "t", prompt: "p", inputs: [] }, config: {}, isolated_fetch: siteList,
     } as unknown as ClaimResponse);
     assert.ok(!logger.redactDiagnostic!(`leak ${KEY} here`).includes(KEY), "the holder's registration survives the refusal");

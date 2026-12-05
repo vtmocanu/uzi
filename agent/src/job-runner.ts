@@ -32,6 +32,13 @@
 // registered as a secret the moment the grant validates, so every message, failure reason, log line
 // and the posted result are scrubbed of it.
 //
+// PRD #4322 M3: a Claude provider binding on a lane claim (the operator-listed model channel) also
+// runs here. The lane preflight runs in provider mode (a Claude binding replaces the OAuth token;
+// every other check is unchanged), the session env is the provider env, the fetch tool refuses any
+// request whose URL or body carries one of the run's key forms (refuseForms), and a session refused
+// at init publishes only the refusal's fixed code. The research lane (IsolatedRunner) never serves a
+// provider.
+//
 // A job NEVER parks (Decision D-E): a usage-limit death is reported `failed` with the structured
 // limit facts, never `limit_wait`; the wall-clock budget aborts the session and reports `failed`.
 // A live worker cannot report `cancelled` (the api derives it from the consumed cancel input's stop
@@ -46,11 +53,13 @@ import type { ActiveRunRegistry } from "./active-run-registry.js";
 import { MessageBatcher } from "./batcher.js";
 import { chunkedTimeout } from "./chunked-timeout.js";
 import { JobFileTimeoutError, type WorkerClient } from "./client.js";
+import { guardedClaimLog } from "./cross-check-runner.js";
 import type { EmittedMessage } from "./executor.js";
 import { buildFetchToolsServer, FETCH_SERVER_NAME, SOURCES_DIR } from "./fetch-tools.js";
 import {
   buildIsolatedPreToolUse,
   guardIsolatedFrame,
+  guardIsolatedFrameRefusal,
   isolatedDisallowedTools,
   isolateSdkEnv,
   ISOLATED_TOOLS,
@@ -89,7 +98,8 @@ import type {
   JobRefusedOutput,
   JobResultRequest,
 } from "./protocol.js";
-import { makeRedactor, makeTextRedactor, providerKeyForms, redactStrings, type PayloadRedactor, type TextRedactor } from "./redact.js";
+import { makeProviderSerializationCheck } from "./provider-verdict-guard.js";
+import { REDACTION_WITHHELD, makeRedactor, makeTextRedactor, providerKeyForms, redactStrings, type PayloadRedactor, type TextRedactor } from "./redact.js";
 import { buildSdkEnv, type SdkCredential } from "./sdk-env.js";
 import {
   isGatewayLimitStatus,
@@ -264,7 +274,26 @@ export function validateJobResult(
   return { ok: true, value: { status: r.status, report_md: reportMd, findings }, outputFiles: outputFiles.value, keyedOutputs };
 }
 
-function validateFinding(raw: unknown, scrub?: TextRedactor): { ok: true; value: JobFindingBody } | { ok: false; error: string } {
+/** A text redactor that can also report whether its output was replaced because it carried a provider key form. */
+type KeyCheckingRedactor = TextRedactor & { check(text: string): { text: string; withheld: boolean } };
+
+/** The error for a finding url that is not an acceptable http(s) URL, or undefined. The messages never echo the url. */
+function checkFindingUrl(url: unknown): string | undefined {
+  if (typeof url !== "string" || url === "") return "url must be a non-empty string";
+  if (byteLen(url) > FINDING_URL_MAX_BYTES) return `url exceeds ${FINDING_URL_MAX_BYTES} bytes`;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return "url is not a valid URL";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "url must be an http or https URL";
+  if (!parsed.hostname) return "url must include a host";
+  if (parsed.username || parsed.password) return "url must not carry credentials";
+  return undefined;
+}
+
+function validateFinding(raw: unknown, scrub?: TextRedactor & Partial<Pick<KeyCheckingRedactor, "check">>): { ok: true; value: JobFindingBody } | { ok: false; error: string } {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, error: "must be an object" };
   const f = raw as Record<string, unknown>;
   if (typeof f.severity !== "string" || !FINDING_SEVERITIES.has(f.severity)) {
@@ -274,25 +303,34 @@ function validateFinding(raw: unknown, scrub?: TextRedactor): { ok: true; value:
   const message = scrub ? scrub(f.message_md) : f.message_md;
   if (byteLen(message) > FINDING_MESSAGE_MAX_BYTES) return { ok: false, error: `message_md exceeds ${FINDING_MESSAGE_MAX_BYTES} bytes` };
   const scrubField = (v: unknown): unknown => (scrub && typeof v === "string" ? scrub(v) : v);
-  const url = f.url === null ? undefined : scrubField(f.url);
-  const file = f.file === null ? undefined : scrubField(f.file);
+  // Presence is decided on the raw fields (the scrub only changes strings), before any scrub or key check of url or file.
+  const hasUrl = f.url !== undefined && f.url !== null;
+  const hasFile = f.file !== undefined && f.file !== null;
+  const file = hasFile ? scrubField(f.file) : undefined;
   const line = f.line === null ? undefined : f.line;
-  if (url !== undefined && file !== undefined) return { ok: false, error: "a finding names a url or a file, not both" };
-  if (line !== undefined && file === undefined) return { ok: false, error: "line requires file" };
+  if (hasUrl && hasFile) return { ok: false, error: "a finding names a url or a file, not both" };
+  if (line !== undefined && !hasFile) return { ok: false, error: "line requires file" };
+  // A url-only finding whose scrubbed url still carries a form of the run's provider key is published without the url: the
+  // key-form check never fails the job (PRD #4322 D55), and the withheld marker text is not a URL. The decision comes from
+  // the scrub's own check (called once), never from comparing the output to the marker. A withheld url is still checked
+  // as submitted, so one that is independently invalid keeps being rejected.
+  let url: unknown;
+  let omitUrl = false;
+  if (hasUrl) {
+    if (scrub?.check && typeof f.url === "string") {
+      const c = scrub.check(f.url);
+      if (c.withheld) {
+        const err = checkFindingUrl(f.url);
+        if (err !== undefined) return { ok: false, error: err };
+        omitUrl = true;
+      } else url = c.text;
+    } else url = scrubField(f.url);
+  }
   const out: JobFindingBody = { severity: f.severity as JobFindingBody["severity"], message_md: message };
-  if (url !== undefined) {
-    if (typeof url !== "string" || url === "") return { ok: false, error: "url must be a non-empty string" };
-    if (byteLen(url) > FINDING_URL_MAX_BYTES) return { ok: false, error: `url exceeds ${FINDING_URL_MAX_BYTES} bytes` };
-    let parsed: URL;
-    try {
-      parsed = new URL(url);
-    } catch {
-      return { ok: false, error: "url is not a valid URL" };
-    }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { ok: false, error: "url must be an http or https URL" };
-    if (!parsed.hostname) return { ok: false, error: "url must include a host" };
-    if (parsed.username || parsed.password) return { ok: false, error: "url must not carry credentials" };
-    out.url = url;
+  if (hasUrl && !omitUrl) {
+    const err = checkFindingUrl(url);
+    if (err !== undefined) return { ok: false, error: err };
+    out.url = url as string;
   }
   if (file !== undefined) {
     if (typeof file !== "string" || file === "") return { ok: false, error: "file must be a non-empty string" };
@@ -321,6 +359,30 @@ function redactJobResult(result: JobResultBody, redactText: TextRedactor): JobRe
       ...(f.file !== undefined ? { file: redactText(f.file) } : {}),
     })),
   };
+}
+
+/** What a provider-bound lane job publishes in place of a text that still carried a form of the run's provider key after its
+ *  scrub (withProviderKeyCheck). Fixed: it names no part of the key. */
+const PROVIDER_TEXT_WITHHELD = "the text was withheld: it carried a form of the run's provider key";
+
+/** `redact` with its output checked for a form of the provider key (PRD #4322 D33). The scrub masks each registered secret once
+ *  and does not rescan, so one secret's mask followed by a suffix can spell another secret: with a key of the mask plus a suffix, a
+ *  text of the lane fetch credential plus that suffix scrubs to the key itself. A scrubbed text that carries a form of the key
+ *  (makeProviderSerializationCheck: a decoded string, its JSON.stringify, that text with Go's HTML escapes written out) is replaced by
+ *  PROVIDER_TEXT_WITHHELD. A scrub that ran out of its work budget returns REDACTION_WITHHELD, a fixed text that does not depend
+ *  on the input, so it is passed on as it is (the check counts that marker as a hit, and the fixed text would then assert a key form
+ *  the scrub never established).
+ *  Used only for a provider-bound lane claim, for every text the claim publishes through its text redactor: the failure reasons,
+ *  the SDK frame strings and member names runSession scrubs (model usage names included), the batcher's kind and agent strings,
+ *  the result's fields and the result tool's diagnostics, and the output names. */
+function withProviderKeyCheck(redact: TextRedactor, forms: readonly string[]): KeyCheckingRedactor {
+  const carriesKey = makeProviderSerializationCheck(forms);
+  const check = (text: string): { text: string; withheld: boolean } => {
+    const out = redact(text);
+    if (out === REDACTION_WITHHELD) return { text: out, withheld: false };
+    return carriesKey(out) ? { text: PROVIDER_TEXT_WITHHELD, withheld: true } : { text: out, withheld: false };
+  };
+  return Object.assign((text: string) => check(text).text, { check });
 }
 
 const isPlainRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -842,7 +904,6 @@ export class JobRunner {
   async execute(claim: ClaimResponse): Promise<void> {
     const runId = claim.run_id;
     const generation = claim.claim_generation;
-    const runLog = this.log.child({ run_id: runId, kind: "job" });
     this.activeRuns?.add(runId, generation ?? 0);
     const token = claim.secrets?.anthropic_oauth_token?.trim();
     if (token) this.log.addSecret(token);
@@ -853,19 +914,38 @@ export class JobRunner {
     // finish() and the failure reports use.
     const providerKeys = claim.secrets?.provider?.credential ? providerKeyForms(claim.secrets.provider.credential) : [];
     const provider = claim.secrets?.provider;
+    // PRD #4322 M3 (D33): a provider-bound job on the isolated lane logs through the guarded logger. The ordinary logger scrubs a
+    // record once and does not rescan, so another registered secret's mask followed by a suffix can spell the key: with a key of
+    // the mask plus a suffix, an error text of the lane fetch credential plus that suffix reaches the log as the key itself.
+    // The guarded logger checks the scrubbed line, and that line scrubbed again, for every key form and writes a fixed
+    // withheld line instead. A withheld line never fails the job (onRefusal does nothing). An ordinary provider job and a
+    // vendor lane job keep the plain logger.
+    // The same reconstruction reaches the api through the other two sinks, so the same claims check both after the scrub: the
+    // batcher refuses (drops, with a fixed log line) a message whose final envelope carries a key form (providerKeyForms below), and
+    // the text redactor (textRedactorFor) replaces a text that carries one with a fixed text. Neither fails the job. Like the guarded
+    // logger they check per serialization and per token, and this runner does not apply the key-shape rule (providerKeyShapeRefusal):
+    // for a key of a shape that rule refuses they are best-effort.
+    const laneProviderBound = Boolean(provider) && claim.isolated_fetch !== undefined && claim.isolated_fetch !== null;
+    const textRedactorFor = (list: Array<string | undefined>): TextRedactor => {
+      const scrub = makeTextRedactor(list);
+      return laneProviderBound ? withProviderKeyCheck(scrub, providerKeys) : scrub;
+    };
+    const baseRunLog = this.log.child({ run_id: runId, kind: "job" });
+    const runLog = laneProviderBound ? guardedClaimLog(baseRunLog, { forms: providerKeys, onRefusal: () => undefined }) : baseRunLog;
     // PRD #4322 M1b: every key form is registered with the worker log for the WHOLE claim, before any
     // report, and removed in the finally below. A refusal, a failure and the terminal outbox replay
     // are all scrubbed of it.
     for (const k of providerKeys) this.log.addSecret(k);
     let secrets: Array<string | undefined> = [token, ...providerKeys, this.joinToken];
-    let redactText: TextRedactor = makeTextRedactor(secrets);
+    let redactText: TextRedactor = textRedactorFor(secrets);
     let laneCredential: string | undefined;
     try {
-      // A provider-bound job runs only as an ordinary (non-isolated) Claude job: a site-list job stays
-      // refused until M3 (the lane branch below rebuilds the secrets list), and a non-Claude binding
-      // is not served here. The server refuses both first; this is the worker's second layer. The
-      // reason is the constant, never a value from the claim.
-      if (provider && ((claim.isolated_fetch !== undefined && claim.isolated_fetch !== null) || provider.engine !== "claude")) {
+      // A provider-bound job runs as a Claude job, ordinary or (PRD #4322 M3) on the isolated lane when
+      // the claim is profile-bound: the lane branch below runs preflightReason in provider mode, which
+      // accepts a Claude binding in place of the OAuth token. A non-Claude binding is not served here.
+      // The server refuses it first; this is the worker's second layer. The reason is the constant,
+      // never a value from the claim.
+      if (provider && provider.engine !== "claude") {
         await this.fail(runId, generation, PROVIDER_LANE_UNSUPPORTED);
         return;
       }
@@ -903,7 +983,7 @@ export class JobRunner {
       let grant: IsolatedFetchClaim | undefined;
       if (claim.isolated_fetch !== undefined && claim.isolated_fetch !== null) {
         grant = validGrant(claim.isolated_fetch);
-        const refused = preflightReason(claim, this.laneConfig);
+        const refused = preflightReason(claim, provider ? { ...this.laneConfig, providerMode: true } : this.laneConfig);
         if (refused || !grant) {
           runLog.error("profile-bound job refused before start", { reason: refused });
           await this.fail(runId, generation, refused ?? "malformed profile-bound job claim");
@@ -912,7 +992,7 @@ export class JobRunner {
         laneCredential = grant.credential;
         this.log.addSecret(laneCredential);
         secrets = [token, ...providerKeys, this.joinToken, laneCredential];
-        redactText = makeTextRedactor(secrets);
+        redactText = textRedactorFor(secrets);
       }
 
       // The job's wall-clock budget runs from here: the server measures it from started_at, which
@@ -943,6 +1023,8 @@ export class JobRunner {
         generation,
         ...(this.transientTripMs !== undefined ? { transientTripMs: this.transientTripMs } : {}),
         ...(this.outboxSpillBufferBytes !== undefined ? { spillBufferBytes: this.outboxSpillBufferBytes } : {}),
+        // A provider-bound lane claim: the batcher drops a message whose scrubbed envelope carries a key form (see above).
+        ...(laneProviderBound ? { providerKeyForms: providerKeys, onProviderRefusal: () => undefined } : {}),
       });
 
       const session = new AbortController();
@@ -1021,6 +1103,10 @@ export class JobRunner {
             workspace: ws.work,
             log: runLog,
             signal: session.signal,
+            // PRD #4322 M3: a provider lane run screens every fetch request for its own key forms
+            // (providerKeys, never the rebuilt `secrets` list: that one also holds the lane fetch
+            // credential and the join token, and can hold undefined). The vendor lane passes none.
+            ...(provider ? { refuseForms: providerKeys } : {}),
           }).server
         : undefined;
       const resultTool = buildJobResultServer(store, {
@@ -1291,13 +1377,28 @@ export class JobRunner {
       const q = this.queryFn({ prompt: promptStream(args.prompt), options });
       for await (const msg of q) {
         if (args.lane) {
-          const refusal = guardIsolatedFrame(msg, args.lane.gate, args.lane.surface);
-          if (refusal) {
-            policyReason = `the isolated job session was refused: ${refusal}`;
-            log.error("job lane session refused; aborting", { reason: refusal });
-            session.abort();
-            reap();
-            break;
+          // A provider claim publishes only the refusal's fixed code: the prose beside it interpolates
+          // names the init frame controls (the local CLI emits it), and this reason reaches the worker log,
+          // the failed report and the terminal outbox, where a frame-controlled name could spell the
+          // key or the lane credential. The vendor lane keeps the full message.
+          if (args.provider) {
+            const refusal = guardIsolatedFrameRefusal(msg, args.lane.gate, args.lane.surface);
+            if (refusal) {
+              policyReason = `the isolated job session was refused: ${refusal.code}`;
+              log.error("job lane session refused; aborting", { code: refusal.code });
+              session.abort();
+              reap();
+              break;
+            }
+          } else {
+            const refusal = guardIsolatedFrame(msg, args.lane.gate, args.lane.surface);
+            if (refusal) {
+              policyReason = `the isolated job session was refused: ${refusal}`;
+              log.error("job lane session refused; aborting", { reason: refusal });
+              session.abort();
+              reap();
+              break;
+            }
           }
         }
         // The tool policy reads the ORIGINAL frame: scrubbing could rename a tool and flip the decision.

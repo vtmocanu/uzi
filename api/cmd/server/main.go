@@ -404,6 +404,7 @@ func run() error {
 		CustodyHoldLimit: settingsCache,
 		// PRD #4320: the operator's provider allowlist, re-checked by run creation (api-enforced).
 		ProviderAllowedBaseURLs:       cfg.ProviderAllowedBaseURLs,
+		IsolatedProviderHosts:         cfg.IsolatedProviderHosts,
 		ProviderAllowLoopback:         cfg.ProviderAllowLoopback,
 		RunTimeout:                    cfg.RunTimeout,
 		RunWallCeiling:                cfg.RunWallCeiling,

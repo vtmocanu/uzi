@@ -39,13 +39,20 @@ const (
 	// resolved model the frozen provider's map no longer carries (PRD #4322 D-F, M1b). It is never
 	// a park reason: finishRunClaim settles a judge's or job's provider refusal as a failed run.
 	holdProviderModelUnmapped = "provider_model_unmapped"
+	// holdProviderHostNotAdmittedIsolated is the typed terminal reason of a provider-bound site-list JOB
+	// claim whose frozen provider host is no longer an operator-listed isolated provider host on port 443
+	// (PRD #4322 M3, D41). Like holdProviderModelUnmapped it is never a park reason: a job's provider
+	// refusal settles as a failed run (credential_unavailable), and only a job carries an egress profile.
+	holdProviderHostNotAdmittedIsolated = "provider_host_not_admitted_isolated"
 )
 
 // errProviderLaneClaimRefused is the claim-assembly refusal of a provider-bound run on a lane that
-// has no provider support yet (cross-check, isolated, Codex job or chat; Claude and Codex judges are
-// supported since PRD #4322 M1a and #4574 M1, and a Claude job since M1b), or on a worker lacking the lane's capability. It wraps
-// errCredentialUnavailable, so finishRunClaim fails the claim terminally exactly as it does for the
-// other refused-lane shapes (errIsolatedClaimRefused), never delivering anything.
+// has no provider support (an engine other than Claude or Codex, a Codex job or chat, or a profile-bound
+// run that is not a Claude job; Claude and Codex judges are supported since PRD #4322 M1a and #4574 M1, a
+// Claude job since M1b, and a profile-bound Claude job since M3), or on a worker lacking the lane's
+// capability (claude_provider_isolated_v1 for a profile-bound job). It wraps errCredentialUnavailable,
+// so finishRunClaim fails the claim terminally exactly as it does for the other refused-lane shapes
+// (errIsolatedClaimRefused), never delivering anything.
 var errProviderLaneClaimRefused = fmt.Errorf("%w: %w", errCredentialUnavailable, ErrProviderLaneUnsupported)
 
 // providerClaimRefusal is the typed claim-time refusal of a provider-bound run's frozen binding.
@@ -73,8 +80,19 @@ func (e *providerClaimRefusal) Is(target error) bool {
 		return e.Reason == holdProviderModelUnmapped
 	case ErrProviderNotGranted:
 		return e.Reason == holdProviderNotGranted
+	case ErrProviderHostNotAdmittedIsolated:
+		return e.Reason == holdProviderHostNotAdmittedIsolated
 	}
 	return false
+}
+
+// providerHostRefused is the PRD #4322 M3 host decision of a claim: true when the run is profile-bound (an
+// isolated site-list job, the only run shape that carries an egress profile) and baseURL, the provider
+// base URL the claim path holds, is not an exact operator-listed isolated provider host on port 443. A run
+// without an egress profile is never refused here, so every other lane is unchanged. It is pure and
+// reads nothing, so each call site places it by what it must precede.
+func (s *Service) providerHostRefused(run store.Run, baseURL string) bool {
+	return run.EgressProfileID.Valid && !isolatedProviderHostAdmitted(baseURL, s.p.IsolatedProviderHosts)
 }
 
 func staleProviderRefusal(detail string) *providerClaimRefusal {
@@ -200,6 +218,11 @@ func (s *Service) providerBindingRefusal(run store.Run, rev *store.GetModelProvi
 // frozen key mode BEFORE any lookup: user_key re-checks the personal key (lockedUserKeyRefusal, unchanged),
 // operator_key re-checks the organization key under the definition-row fence (lockedOperatorRefusal).
 // Unknown modes are stale. A not-provider-bound run with no payload binding returns "".
+//
+// PRD #4322 M3: for a profile-bound (isolated site-list) job both arms end with the isolated host decision
+// (provider_host_not_admitted_isolated), after every other check and against the locked revision's base
+// URL. The payload of such a job carries its binding (isolateClaimKeeping keeps it), so the shape checks
+// above hold for it like for any provider job.
 func (s *Service) lockedProviderRefusal(ctx context.Context, q any, locked store.Run, binding *ClaimProviderBinding) (string, error) {
 	bound := providerBoundRun(locked)
 	if !bound && binding == nil {
@@ -227,8 +250,9 @@ func (s *Service) lockedProviderRefusal(ctx context.Context, q any, locked store
 // blocking under the run lock), then reads the frozen revision FOR KEY SHARE NOWAIT too (a blocking
 // revision lock can form a lock cycle with a provider delete, which cascades the revision and key
 // rows in either order: 40P01, which the finishers do not retry; NOWAIT makes it 55P03, which they do), and
-// returns the refusal reason or "" when intact. A missing key row or revision is stale. A
-// not-provider-bound run returns "".
+// returns the refusal reason or "" when intact: stale, then destination, then (PRD #4322 M3, profile-bound
+// job only) provider_host_not_admitted_isolated against the locked revision's base URL. A missing key row or
+// revision is stale. A not-provider-bound run returns "".
 func (s *Service) lockedUserKeyRefusal(ctx context.Context, q any, locked store.Run) (string, error) {
 	if !providerBoundRun(locked) {
 		return "", nil
@@ -259,7 +283,15 @@ func (s *Service) lockedUserKeyRefusal(ctx context.Context, q any, locked store.
 	}
 	facts := providerKeyFacts{Kind: k.Kind, ProviderID: k.ProviderID, Disabled: k.DisabledAt.Valid, EnablementRev: k.EnablementRev}
 	revRow := store.GetModelProviderRevisionForOwnerRow(rev)
-	return s.providerBindingRefusal(locked, &revRow, &facts), nil
+	if reason := s.providerBindingRefusal(locked, &revRow, &facts); reason != "" {
+		return reason, nil
+	}
+	// PRD #4322 M3 (site (c)): stale, then destination, then the isolated host, against the LOCKED revision.
+	// Assembly already opened the credential by now, so a refusal here is "no payload delivered", not "no read".
+	if s.providerHostRefused(locked, revRow.BaseUrl) {
+		return holdProviderHostNotAdmittedIsolated, nil
+	}
+	return "", nil
 }
 
 // assembleProviderBinding builds the `provider` object of a provider-bound run's claim from the
@@ -271,14 +303,16 @@ func (s *Service) lockedUserKeyRefusal(ctx context.Context, q any, locked store.
 // openWithAutoRetry, recordRunCredential or SetRunAnthropicSecret, so runs.anthropic_secret_id and
 // anthropic_rejected_at stay untouched, and the claiming worker's anthropic_bind_mode is ignored.
 //
-// The claiming worker must advertise its engine provider capability (checked before any read).
+// The claiming worker must advertise its engine provider capability (checked before any read); a
+// profile-bound job also needs claude_provider_isolated_v1 (PRD #4322 M3), and its provider host must still
+// be an operator-listed isolated provider host on port 443, judged after the destination and before the open.
 //
 // The finisher re-checks the same binding under locks (lockedProviderRefusal) after this open: a
 // rotation between the open and the delivery bumps enablement_rev, so the locked re-check refuses it
 // and the possibly re-keyed payload is never delivered.
 func (s *Service) assembleProviderBinding(ctx context.Context, wkr store.Worker, run store.Run) (*ClaimProviderBinding, error) {
 	// Require the complete engine protocol before any binding read or vault open.
-	if !workerSupportsProvider(wkr, run.Harness, run.Kind) {
+	if !workerSupportsProvider(wkr, run.Harness, run.Kind, run.EgressProfileID.Valid) {
 		return nil, errProviderLaneClaimRefused
 	}
 	// PRD #4540 R8: dispatch on the frozen key mode before any lookup. No arm falls back to the other
@@ -326,6 +360,12 @@ func (s *Service) assembleUserKeyBinding(ctx context.Context, run store.Run) (*C
 		return nil, &providerClaimRefusal{Reason: reason}
 	}
 	entry, _ := s.providerAllow(rev.BaseUrl) // allowlisted: providerBindingRefusal just proved it
+	// PRD #4322 M3 (site (a)): a profile-bound job's delivered destination must still be an operator-listed
+	// isolated provider host. After the metadata, identity and destination checks above and BEFORE the vault
+	// open below, whose first read is the key's ciphertext: a refusal here reads and decrypts nothing.
+	if s.providerHostRefused(run, entry) {
+		return nil, &providerClaimRefusal{Reason: holdProviderHostNotAdmittedIsolated}
+	}
 	var mm providers.ModelMap
 	if err := json.Unmarshal(rev.ModelMap, &mm); err != nil || providers.ValidateModelMapForEngine(run.Harness, mm) != nil {
 		return nil, fmt.Errorf("%w: the bound provider revision has an invalid model map", errCredentialUnavailable)
@@ -421,8 +461,8 @@ func operatorIdentityStale(run store.Run, rev *store.GetOperatorBindingRevisionR
 // reads ONLY the custody table, never user_secrets, the vault or the vendor resolver. The PRELIMINARY
 // decision runs before anything is opened, in this precedence: identity (the frozen revision and custody
 // row by identity, no grant term; a miss, change, disabled key or changed key_rev is stale), then the grant
-// (one statement; missing is provider_not_granted), then the destination allowlist. Any denial makes zero
-// opens. Then the sealed key is read once, by the exact frozen id, provider and key_rev, and opened once.
+// (one statement; missing is provider_not_granted), then the destination allowlist, then (PRD #4322 M3, a
+// profile-bound job only) the isolated provider host. Any denial makes zero opens. Then the sealed key is read once, by the exact frozen id, provider and key_rev, and opened once.
 // The opened facts travel with the payload for the finisher's final decision (lockedOperatorRefusal).
 func (s *Service) assembleOperatorBinding(ctx context.Context, run store.Run) (*ClaimProviderBinding, error) {
 	custodyID, keyRev, ok := frozenOperatorKey(run)
@@ -472,6 +512,12 @@ func (s *Service) assembleOperatorBinding(ctx context.Context, run store.Run) (*
 	if !ok {
 		return nil, &providerClaimRefusal{Reason: holdProviderDestinationNotAllowed}
 	}
+	// PRD #4322 M3 (site (b)): after the destination refusal, and BEFORE the sealed-key read and open at
+	// step 4 (GetOperatorProviderKeyForClaim returns the ciphertext): a refusal here reads and decrypts
+	// nothing. The identity, grant and destination reads above are metadata only.
+	if s.providerHostRefused(run, entry) {
+		return nil, &providerClaimRefusal{Reason: holdProviderHostNotAdmittedIsolated}
+	}
 	var mm providers.ModelMap
 	if err := json.Unmarshal(rev.ModelMap, &mm); err != nil || providers.ValidateModelMapForEngine(run.Harness, mm) != nil {
 		return nil, fmt.Errorf("%w: the bound provider revision has an invalid model map", errCredentialUnavailable)
@@ -519,7 +565,9 @@ func (s *Service) assembleOperatorBinding(ctx context.Context, run store.Run) (*
 // bounded whole-transaction retry; no wait spans the run lock. Under the fence it keeps the revision twin
 // FOR KEY SHARE NOWAIT, reads the custody row and the grant plainly, and judges in the same precedence as
 // the preliminary decision: identity (stale), the grant (provider_not_granted), the destination
-// (provider_destination_not_allowed). It returns "" when the binding is intact.
+// (provider_destination_not_allowed), then (PRD #4322 M3, profile-bound job only) the isolated host
+// (provider_host_not_admitted_isolated) against the locked revision's base URL. It returns "" when the
+// binding is intact.
 func (s *Service) lockedOperatorRefusal(ctx context.Context, q any, locked store.Run, b *ClaimProviderBinding) (string, error) {
 	custodyID, keyRev, ok := frozenOperatorKey(locked)
 	if !ok || b.KeyMode != providerKeyModeOperator || b.CustodyID == uuid.Nil || b.CustodyID != custodyID ||
@@ -569,6 +617,11 @@ func (s *Service) lockedOperatorRefusal(ctx context.Context, q any, locked store
 	if _, ok := s.providerAllow(rev.BaseUrl); !ok {
 		return holdProviderDestinationNotAllowed, nil
 	}
+	// PRD #4322 M3 (site (d)): the isolated host, last, against the LOCKED revision. Assembly opened the
+	// credential already, so a refusal here is "no payload delivered", not "no read".
+	if s.providerHostRefused(locked, rev.BaseUrl) {
+		return holdProviderHostNotAdmittedIsolated, nil
+	}
 	return "", nil
 }
 
@@ -578,8 +631,12 @@ func (s *Service) lockedOperatorRefusal(ctx context.Context, q any, locked store
 // codex_provider_judge_v1 (PRD #4574 M1), a Codex cross-check checker codex_provider_checker_v1
 // (PRD #4574 M2), a Claude cross-check checker claude_provider_checker_v1 (PRD #4322 M2; eval grading
 // needs the judge capability, not the checker one), and a Claude job claude_provider_job_v1 (PRD #4322
-// M1b), each mirroring the SQL claim clause.
-func workerSupportsProvider(w store.Worker, engine, kind string) bool {
+// M1b), each mirroring the SQL claim clause. isolated is true for a profile-bound run (its row has an
+// egress_profile_id): a profile-bound Claude job additionally needs claude_provider_isolated_v1 (PRD #4322
+// M3), mirroring the SQL clause on r.egress_profile_id. A caller deciding for a run passes whether its row has an
+// egress_profile_id; the term applies to kind job only, so a caller deciding for another kind passes false (the
+// code cross-check fast-fail does, for runkind.CrossCheck, though it has a run in hand).
+func workerSupportsProvider(w store.Worker, engine, kind string, isolated bool) bool {
 	if kind == runkind.EvalGrade && (!slices.Contains(w.ProtocolCapabilities, capability.EvalGradeV1) ||
 		!slices.Contains(w.ProtocolCapabilities, capability.EvalGradeProviderV1)) {
 		return false
@@ -589,7 +646,8 @@ func workerSupportsProvider(w store.Worker, engine, kind string) bool {
 		return slices.Contains(w.ProtocolCapabilities, capability.ClaudeProviderV1) &&
 			((kind != runkind.Judge && kind != runkind.EvalGrade) || slices.Contains(w.ProtocolCapabilities, capability.ClaudeProviderJudgeV1)) &&
 			(kind != runkind.CrossCheck || slices.Contains(w.ProtocolCapabilities, capability.ClaudeProviderCheckerV1)) &&
-			(kind != runkind.Job || slices.Contains(w.ProtocolCapabilities, capability.ClaudeProviderJobV1))
+			(kind != runkind.Job || slices.Contains(w.ProtocolCapabilities, capability.ClaudeProviderJobV1)) &&
+			(!isolated || kind != runkind.Job || slices.Contains(w.ProtocolCapabilities, capability.ClaudeProviderIsolatedV1))
 	case harnessCodex:
 		return slices.Contains(w.ProtocolCapabilities, capability.CodexProviderV1) &&
 			slices.Contains(w.ProtocolCapabilities, capability.CodexHarnessV1) &&

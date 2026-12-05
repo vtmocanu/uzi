@@ -423,10 +423,16 @@ check_codex_egress "$RENDER" || exit $?
 #       re-aimed at the fetcher's component and container port. No ipBlock, no web peer,
 #       nothing appended (so neither allowWebService, on in ci-render, nor extraEgress);
 #   (c) the lane's Antrea policy: every rule names a peer; its Allow rules are the floor's
-#       three in-cluster rules (signature-equal) plus exactly one fqdn, api.anthropic.com,
-#       on TCP/443; its ipBlock-only Drop belt holds 169.254.169.254/32, fd00:ec2::254/128,
-#       every configured cluster range and every addrpolicy.go range (bar IPv4-mapped),
-#       and precedes the fqdn Allow; it has no spec.ingress;
+#       three in-cluster rules (signature-equal) plus FQDN Allows whose destination set is
+#       EXACTLY {api.anthropic.com, gateway.example.com} (the model host and the one
+#       providerHosts entry deploy/values/ci-render.yaml lists), each rule one exact fqdn
+#       (no `*`) on TCP/443 only; its ipBlock-only Drop belt holds 169.254.169.254/32,
+#       fd00:ec2::254/128, every configured cluster range and every addrpolicy.go range
+#       (bar IPv4-mapped), and EVERY FQDN Allow comes after EVERY Drop (an FQDN Allow
+#       admits whatever its DNS answer carried, so one ahead of a Drop could open a dropped
+#       address); it has no spec.ingress. Three planted-defect mutants of the real render
+#       (an Allow moved ahead of a Drop, an unlisted fqdn, a wrong port) must each trip this
+#       check with their own message before the real render is trusted (exit 2 otherwise);
 #   (d) uzi-fetcher's policy admits ingress from the lane's worker pods (and the api's
 #       probe CIDRs) on the fetcher port only, every rule with a `from` peer; its egress
 #       rules all name a peer and are DNS, the api, and TCP/443 to 0.0.0.0/0 and 2000::/3
@@ -436,7 +442,8 @@ check_codex_egress "$RENDER" || exit $?
 #       arithmetic 169.254.169.254, fd00:ec2::254 and every one of those ranges fall
 #       outside every allowed ipBlock while two public addresses fall inside;
 #   (e) the api admits the lane's worker pods and the fetcher pods on its worker port;
-#   (f) the controller and the api carry the lane's env;
+#   (f) the controller and the api carry the lane's env, the api's UZI_ISOLATED_PROVIDER_HOSTS
+#       being exactly gateway.example.com (the same providerHosts list (c) checks);
 #   (g) the lane namespace holds exactly the lane's two policy objects (by apiVersion,
 #       kind and name) and the render has no cluster-scoped network policy: policies are
 #       additive, so any other one could open what (b)-(c) close;
@@ -664,16 +671,19 @@ $_want
 --- got
 $_got"
 
-  # (c) the model host. The Antrea policy's rules, in order: Allow rules for the floor's
-  # three in-cluster peers (signature-equal to the floor's, so they admit nothing it does
-  # not), a Drop belt, then the one FQDN Allow. Every rule names a peer (a rule without
-  # `to` matches every destination), every Drop is ipBlock-only with no port narrowing,
-  # the belt holds the metadata addresses, every configured cluster range and every range
-  # api/internal/fetcher/addrpolicy.go refuses (so every uzi.isolatedLaneExceptV4 entry, the
-  # set the OVN branch excepts, and the non-global IPv6 ranges), and no Drop follows the
-  # FQDN Allow (a DNS answer for the model host must not reach a dropped address through
-  # it). The policy carries no ingress: an Antrea Allow ingress rule would jump past the
-  # floor's `ingress: []` and admit whatever it names into every lane pod.
+  # (c) the model host and the listed provider hosts. The Antrea policy's rules, in order:
+  # Allow rules for the floor's three in-cluster peers (signature-equal to the floor's, so
+  # they admit nothing it does not), a Drop belt, then the FQDN Allows. Every rule names a
+  # peer (a rule without `to` matches every destination), every Drop is ipBlock-only with no
+  # port narrowing, the belt holds the metadata addresses, every configured cluster range and
+  # every range api/internal/fetcher/addrpolicy.go refuses (so every uzi.isolatedLaneExceptV4
+  # entry, the set the OVN branch excepts, and the non-global IPv6 ranges), and no Drop
+  # follows ANY FQDN Allow (a DNS answer for an admitted host must not reach a dropped
+  # address through it): the FIRST FQDN Allow's index is compared with the LAST Drop's. Each
+  # FQDN Allow is one exact fqdn with no `*` on TCP/443 only, and their set is exactly
+  # {api.anthropic.com, gateway.example.com}. The policy carries no ingress: an Antrea Allow
+  # ingress rule would jump past the floor's `ingress: []` and admit whatever it names into
+  # every lane pod.
   _policy_go="$SCRIPT_DIR/../api/internal/fetcher/addrpolicy.go"
   _fixed=$(awk '/^var blockedPrefixes = mustPrefixes\(/ { f = 1; next } f && /^\)/ { f = 0 } f && match($0, /"[^"]+"/) { print substr($0, RSTART + 1, RLENGTH - 2) }' "$_policy_go" 2>/dev/null | tr '\n' ' ') || true
   if [ "$(printf '%s' "$_fixed" | wc -w)" -lt 20 ]; then
@@ -686,7 +696,7 @@ $_got"
     _fail "the lane's Antrea policy has a spec.ingress: it is egress-only, and an Antrea ingress Allow skips the floor's ingress: []"
   fi
   _mn=$(count_items "$_flat" "$_model" spec.egress)
-  _in_allow=""; _fqdn_at=""; _fqdn_n=0; _last_drop=-1; _drops=" "
+  _in_allow=""; _fqdn_first=""; _fqdn_n=0; _fqdns=""; _last_drop=-1; _drops=" "
   i=0
   while [ "$i" -lt "$_mn" ]; do
     _core=$(sig "$_flat" "$_model" "spec.egress[$i]" | tr ';' '\n' | awk 'NF && !/^(name|action)=/' | tr '\n' ';')
@@ -702,9 +712,16 @@ $_got"
         _drops="$_drops$(values_under "$_flat" "$_model" "spec.egress[$i].to" ipBlock.cidr | tr '\n' ' ')" ;;
       Allow)
         if [ -n "$(values_under "$_flat" "$_model" "spec.egress[$i].to" fqdn)" ]; then
-          _fqdn_at=$i; _fqdn_n=$((_fqdn_n + 1))
-          [ "$_core" = "ports[0].port=443;ports[0].protocol=TCP;to[0].fqdn=api.anthropic.com;" ] \
-            || _fail "the lane's Antrea FQDN rule $i must allow exactly api.anthropic.com on TCP/443: $_core"
+          [ -n "$_fqdn_first" ] || _fqdn_first=$i
+          _fqdn_n=$((_fqdn_n + 1))
+          _fq=$(values_under "$_flat" "$_model" "spec.egress[$i].to" fqdn | head -n 1)
+          _fqdns="$_fqdns$_fq
+"
+          [ "$_core" = "ports[0].port=443;ports[0].protocol=TCP;to[0].fqdn=$_fq;" ] \
+            || _fail "the lane's Antrea FQDN rule $i must be exactly one fqdn on TCP/443 only (no other port, protocol, peer or field): $_core"
+          case "$_fq" in
+            *'*'*) _fail "the lane's Antrea FQDN rule $i names a wildcard destination: $_fq" ;;
+          esac
         else
           _in_allow="$_in_allow$_core
 "
@@ -713,8 +730,12 @@ $_got"
     esac
     i=$((i + 1))
   done
-  [ "$_fqdn_n" = 1 ] || _fail "the lane's Antrea policy has $_fqdn_n FQDN Allow rules, want exactly 1 (api.anthropic.com)"
-  [ "$_last_drop" -lt "${_fqdn_at:-0}" ] || _fail "the lane's Antrea Drop rule $_last_drop follows the FQDN Allow (rule ${_fqdn_at:-none}), so the model host's DNS answer can open a dropped address"
+  _fq_got=$(printf '%s' "$_fqdns" | awk NF | LC_ALL=C sort | tr '\n' ' ')
+  [ "$_fq_got" = "api.anthropic.com gateway.example.com " ] \
+    || _fail "the lane's Antrea FQDN Allow set is '${_fq_got% }', want exactly {api.anthropic.com, gateway.example.com} (the model host and the one providerHosts entry deploy/values/ci-render.yaml lists)"
+  [ "$_fqdn_n" = 2 ] || _fail "the lane's Antrea policy has $_fqdn_n FQDN Allow rules, want exactly 2 (one per name)"
+  [ "$_last_drop" -lt "${_fqdn_first:-0}" ] \
+    || _fail "the lane's Antrea FQDN Allow rule ${_fqdn_first:-none} precedes Drop rule $_last_drop, so an admitted host's DNS answer can open a dropped address"
   _in_sorted=$(printf '%s' "$_in_allow" | awk NF | LC_ALL=C sort)
   [ "$_in_sorted" = "$_got" ] || _fail "the lane's Antrea in-cluster Allow rules are not exactly the floor's three (an Antrea Allow skips the floor, so any difference widens the lane):
 --- want (the floor's)
@@ -848,6 +869,9 @@ $_in_sorted"
   case "$(_env "$_cdep" UZI_WORKER_ISOLATED_FETCHER_URL)" in "https://uzi-fetcher."*":$_fport") ;; *) _fail "the controller's UZI_WORKER_ISOLATED_FETCHER_URL is not https://uzi-fetcher.<ns>...:$_fport" ;; esac
   [ -n "$(_env "$_cdep" UZI_WORKER_ISOLATED_FETCHER_CA_FILE)" ] || _fail "the controller carries no UZI_WORKER_ISOLATED_FETCHER_CA_FILE"
   [ -n "$(_env "$_adep" UZI_FETCHER_TOKEN_SHA256)" ] || _fail "the api carries no UZI_FETCHER_TOKEN_SHA256"
+  _phosts=$(_env "$_adep" UZI_ISOLATED_PROVIDER_HOSTS)
+  [ "$_phosts" = "gateway.example.com" ] \
+    || _fail "the api's UZI_ISOLATED_PROVIDER_HOSTS is '$_phosts', want exactly gateway.example.com (workers.isolatedLane.providerHosts in deploy/values/ci-render.yaml, the list (c) admits)"
 
   # (g) the lane namespace holds exactly the lane's two policy objects, and the render
   # carries no cluster-scoped network policy. A second policy there is additive (an
@@ -1000,9 +1024,92 @@ $_inv"
 
   rm -f "$_flat" "$_flat.in"
   if [ "$_bad" -ne 0 ]; then return 1; fi
-  echo "OK: isolated lane -- $_lane_ns is restricted and default-deny with egress exactly {DNS, api, fetcher} and holds no other policy object; its Antrea policy re-allows only those three, carries no ingress, drops the metadata addresses, every cluster range and every range the fetcher refuses, then allows api.anthropic.com TCP/443; the fetcher's internet rule excludes every addrpolicy.go and configured range and every rule names a peer; the api admits the lane and the fetcher; the fetcher URL, env names, Secret keys and mounted files line up"
+  echo "OK: isolated lane -- $_lane_ns is restricted and default-deny with egress exactly {DNS, api, fetcher} and holds no other policy object; its Antrea policy re-allows only those three, carries no ingress, drops the metadata addresses, every cluster range and every range the fetcher refuses, then allows exactly api.anthropic.com and gateway.example.com on TCP/443, each after every Drop; the api's UZI_ISOLATED_PROVIDER_HOSTS is exactly gateway.example.com; the fetcher's internet rule excludes every addrpolicy.go and configured range and every rule names a peer; the api admits the lane and the fetcher; the fetcher URL, env names, Secret keys and mounted files line up"
   return 0
 }
+
+# --- lane Antrea mutant self-test: prove section (c) fires on a planted defect ---------
+# Section (c) is only worth its green if it goes red on the defects it exists for. So each
+# of three mutants of the REAL render under test (derived here, so they track the chart:
+# nothing is a stale copy) must make check_isolated_lane fail with its own named message, and
+# a mutant that trips nothing means the instrument is broken (exit 2), never a pass.
+#
+# mutate_lane_antrea <mode> <render>: print the render with ONE defect planted in the lane's
+# Antrea model-egress policy (the document named uzi-worker-isolated-model-egress under
+# crd.antrea.io), every other document byte-for-byte. A rule is the block from one
+# `    - name:` line to the line before the next. The defect is applied to the LAST rule that
+# carries an `fqdn:` (the provider host in the CI render):
+#   order    the rule is moved ahead of the first Drop rule;
+#   unlisted its fqdn becomes a name the CI render does not list;
+#   port     its TCP port 443 becomes 8443.
+# A render without an Antrea lane policy, an fqdn rule or a Drop rule comes out unchanged,
+# which the caller reports as a broken instrument.
+mutate_lane_antrea() {
+  awk -v mode="$1" '
+    function flush(   i, k, nr, kd, kf, e) {
+      if (!(isdoc && index(buf, "crd.antrea.io") && index(buf, "name: uzi-worker-isolated-model-egress"))) {
+        for (i = 1; i <= n; i++) print L[i]
+        return
+      }
+      nr = 0
+      for (i = 1; i <= n; i++) if (L[i] ~ /^    - name:/) { nr++; S[nr] = i }
+      kd = 0; kf = 0
+      for (k = 1; k <= nr; k++) {
+        e = (k < nr) ? S[k + 1] - 1 : n
+        for (i = S[k]; i <= e; i++) {
+          if (L[i] ~ /action:[[:space:]]*Drop/ && !kd) kd = k
+          if (L[i] ~ /fqdn:/) fq = k
+        }
+        if (fq == k) kf = k
+      }
+      if (!kd || !kf) { for (i = 1; i <= n; i++) print L[i]; return }
+      e = (kf < nr) ? S[kf + 1] - 1 : n
+      if (mode == "order") {
+        for (i = 1; i < S[kd]; i++) print L[i]
+        for (i = S[kf]; i <= e; i++) print L[i]
+        for (i = S[kd]; i < S[kf]; i++) print L[i]
+        for (i = e + 1; i <= n; i++) print L[i]
+        return
+      }
+      for (i = 1; i <= n; i++) {
+        if (i >= S[kf] && i <= e) {
+          if (mode == "unlisted") sub(/fqdn:.*$/, "fqdn: \"unlisted.example.net\"", L[i])
+          if (mode == "port") sub(/port: 443$/, "port: 8443", L[i])
+        }
+        print L[i]
+      }
+    }
+    function reset() { n = 0; buf = ""; isdoc = 0; fq = 0 }
+    BEGIN { reset() }
+    /^---[[:space:]]*$/ { flush(); print; reset(); next }
+    { L[++n] = $0; buf = buf $0 "\n"; if ($0 ~ /^kind:[[:space:]]*NetworkPolicy[[:space:]]*$/) isdoc = 1 }
+    END { flush() }
+  ' "$2"
+}
+
+# lane_mutant_trips <mode> <needle> <what>: the mutant must fail section (c) with <needle>.
+lane_mutant_trips() {
+  _m=$(mktemp)
+  mutate_lane_antrea "$1" "$RENDER" > "$_m"
+  if cmp -s "$_m" "$RENDER"; then
+    echo "BROKEN: the lane Antrea mutant '$3' left the render unchanged (no Antrea model-egress policy, no FQDN rule or no Drop rule in it), so there is nothing to detect" >&2
+    rm -f "$_m"; exit 2
+  fi
+  _mrc=0
+  _mout=$(check_isolated_lane "$_m") || _mrc=$?
+  rm -f "$_m"
+  if [ "$_mrc" -eq 1 ] && printf '%s\n' "$_mout" | grep -F -q -- "$2"; then
+    echo "OK: lane Antrea mutant self-test: $3 trips section (c) ($2)"
+  else
+    echo "BROKEN: the lane Antrea mutant '$3' did not trip section (c) with '$2' (rc=$_mrc): the check is not working," >&2
+    echo "        so that defect in a real render would read as green. Output was:" >&2
+    printf '%s\n' "$_mout" | sed 's/^/          /' >&2
+    exit 2
+  fi
+}
+lane_mutant_trips order "precedes Drop rule" "an FQDN Allow moved ahead of a Drop"
+lane_mutant_trips unlisted "FQDN Allow set is" "an unlisted FQDN destination"
+lane_mutant_trips port "exactly one fqdn on TCP/443 only" "a wrong port on an FQDN Allow"
 
 check_isolated_lane "$RENDER" || exit $?
 

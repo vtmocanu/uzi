@@ -52,7 +52,11 @@
 // checks over the whole line read anything a split entry can spell (test/log.test.ts models the driver and asserts on every entry).
 //
 // The cross-check runner refuses a bound key of any other shape before any model or gateway request, and is the only caller of the
-// rule (the batcher does not apply it); the judge, job, chat and main-run lanes do not apply the rule and do not use these checks.
+// rule (the batcher does not apply it). The provider-bound job on the isolated lane (job-runner.ts) uses these checks (the guarded
+// run logger, the batcher's envelope check, and a check of every text its text redactor returns) WITHOUT the rule: D38 keeps a key of
+// any shape working for a job. For a key of a shape the rule refuses (one that holds a quote or a backslash, or is otherwise able to
+// span tokens) those checks are best-effort. The judge, chat and main-run lanes and the ordinary (non-lane) job do not apply the
+// rule and do not use these checks.
 // Terminal-outbox, GitCache and the vendor-only operation scope log through the runner's base logger and carry no model text; they are
 // outside this argument.
 

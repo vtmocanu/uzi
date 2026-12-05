@@ -117,16 +117,23 @@ export function validGrant(v: unknown): IsolatedFetchClaim | undefined {
  * Why this isolated claim must not start, or undefined when it may. Pure: no I/O, so a
  * refused claim touches nothing on the worker. Shared with the JobRunner's lane mode, which
  * passes its own fetcher config and uid-split knob.
+ *
+ * `providerMode` is passed only by the JobRunner. In it, a Claude provider binding (PRD #4322 M3:
+ * the operator-listed model channel) is accepted and replaces the Anthropic OAuth token requirement;
+ * every other check is unchanged. Without it (the IsolatedRunner's research lane) every provider
+ * claim is refused.
  */
 export function preflightReason(
   claim: ClaimResponse,
-  opts: Pick<IsolatedRunnerOptions, "fetcherUrl" | "fetcherCaFile" | "splitActive">,
+  opts: Pick<IsolatedRunnerOptions, "fetcherUrl" | "fetcherCaFile" | "splitActive"> & { providerMode?: boolean },
 ): string | undefined {
   if (!validGrant(claim.isolated_fetch)) return "profile-bound claim carried a malformed isolated_fetch grant";
   const secrets = claim.secrets as Partial<ClaimResponse["secrets"]> | undefined;
-  // PRD #4320: the isolated lane's network admits one exact model host, so it cannot serve a provider
-  // until PRD #4322 M3. The server refuses it first; this is the worker's second layer.
-  if (secrets?.provider) return PROVIDER_LANE_UNSUPPORTED;
+  // PRD #4322 M3: only the JobRunner's lane mode serves a provider (a Claude binding); the research
+  // lane (IsolatedRunner, IsolatedExecutor) never does. The server refuses the other cases first; this
+  // is the worker's second layer.
+  const claudeProvider = opts.providerMode === true && secrets?.provider?.engine === "claude";
+  if (secrets?.provider && !claudeProvider) return PROVIDER_LANE_UNSUPPORTED;
   if (secrets?.codex !== undefined && secrets.codex !== null) {
     return "a profile-bound run cannot run on the Codex harness (its web search is server-side)";
   }
@@ -137,7 +144,7 @@ export function preflightReason(
   if (!opts.fetcherUrl || !opts.fetcherCaFile) {
     return "this worker is not configured for the isolated lane (UZI_FETCHER_URL and UZI_FETCHER_CA_FILE are required)";
   }
-  if (!secrets?.anthropic_oauth_token?.trim()) return "profile-bound claim carried no Anthropic OAuth token";
+  if (!claudeProvider && !secrets?.anthropic_oauth_token?.trim()) return "profile-bound claim carried no Anthropic OAuth token";
   return undefined;
 }
 

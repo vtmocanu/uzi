@@ -214,16 +214,16 @@ func TestProviderJobCreateRefusalsLiveDB(t *testing.T) {
 			p.wantNoNewJob(before)
 		})
 	}
-	t.Run("a site-list job under a selected source is refused, usable or not", func(t *testing.T) {
-		p := newPJobFix(t)
+	t.Run("a site-list job under a selected source is judged source first, then host (PRD #4322 M3)", func(t *testing.T) {
+		p := newPJobFix(t) // lists no isolated provider host
 		_, name := p.je.seedProfile(t, "docs.example.com")
 		before := p.jobCount()
-		if _, err := p.svc.CreateJobRun(p.env.ctx, profileReq(cliCaller(p.userID), name)); !errors.Is(err, ErrProviderLaneUnsupported) {
-			t.Fatalf("usable source: err = %v, want provider_lane_unsupported", err)
+		if _, err := p.svc.CreateJobRun(p.env.ctx, profileReq(cliCaller(p.userID), name)); !errors.Is(err, ErrProviderHostNotAdmittedIsolated) {
+			t.Fatalf("usable source, host not listed: err = %v, want provider_host_not_admitted_isolated", err)
 		}
 		p.env.exec(`UPDATE model_providers SET retired_at = now() WHERE id = $1`, p.provider)
-		if _, err := p.svc.CreateJobRun(p.env.ctx, profileReq(cliCaller(p.userID), name)); !errors.Is(err, ErrProviderLaneUnsupported) {
-			t.Fatalf("unusable source: err = %v, want provider_lane_unsupported", err)
+		if _, err := p.svc.CreateJobRun(p.env.ctx, profileReq(cliCaller(p.userID), name)); !isUnusable(err, SourceUnusableRetired) {
+			t.Fatalf("unusable source: err = %v, want provider_source_unusable (retired), which outranks the host", err)
 		}
 		p.wantNoNewJob(before)
 	})
@@ -291,14 +291,15 @@ func TestProviderJobCreateStrictModelLiveDB(t *testing.T) {
 	})
 }
 
-// TestProviderJobCreateClosureBackstopLiveDB: createRunAtomic refuses a site-list job under a selected
-// source before the insert closure runs, so the closure's own provider-and-profile backstop is reached
-// only with an origin that disagrees with the parameters. Driving createJobRun with JobLane set and
-// JobSiteList unset, a usable source and an allowed profile reaches it: ErrProviderLaneUnsupported and
-// no row (read through a separate connection).
+// TestProviderJobCreateClosureHostCheckIgnoresTheOriginLiveDB: the isolated provider-host decision is the
+// insert closure's own (PRD #4322 M3), keyed on the profile the closure resolved, not on the creation
+// origin's JobSiteList flag (which only the non-transactional path still reads). Driving createJobRun with
+// JobLane set and JobSiteList unset, a usable source and an allowed profile, an origin that disagrees with
+// the parameters, still reaches the closure's check: ErrProviderHostNotAdmittedIsolated and no row (read
+// through a separate connection). With the host listed, the same call commits the job.
 //
-// MUTATION CHECK: deleting the closure's resolved.ProviderSource/profileID check makes this red.
-func TestProviderJobCreateClosureBackstopLiveDB(t *testing.T) {
+// MUTATION CHECK: deleting the closure's host check makes the refusal subtest red (the job commits).
+func TestProviderJobCreateClosureHostCheckIgnoresTheOriginLiveDB(t *testing.T) {
 	p := newPJobFix(t)
 	_, name := p.je.seedProfile(t, "docs.example.com")
 	req := profileReq(cliCaller(p.userID), name)
@@ -306,13 +307,22 @@ func TestProviderJobCreateClosureBackstopLiveDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = p.svc.createJobRun(p.env.ctx, req, v, defaultJobMaxActive, harnessCreationOrigin{JobLane: true, JobSiteList: false})
-	if !errors.Is(err, ErrProviderLaneUnsupported) {
-		t.Fatalf("err = %v, want provider_lane_unsupported", err)
+	disagreeing := harnessCreationOrigin{JobLane: true, JobSiteList: false}
+	_, err = p.svc.createJobRun(p.env.ctx, req, v, defaultJobMaxActive, disagreeing)
+	if !errors.Is(err, ErrProviderHostNotAdmittedIsolated) {
+		t.Fatalf("err = %v, want provider_host_not_admitted_isolated", err)
 	}
 	var n int
 	if err := p.aux.QueryRow(p.env.ctx, `SELECT count(*) FROM runs WHERE user_id = $1 AND kind = 'job'`, p.userID).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("separate-connection job count = %d (%v), want 0", n, err)
+	}
+	p.svc.p.IsolatedProviderHosts = []string{pisoLaneHost}
+	view, err := p.svc.createJobRun(p.env.ctx, req, v, defaultJobMaxActive, disagreeing)
+	if err != nil {
+		t.Fatalf("listed host: %v", err)
+	}
+	if r := mustRun(t, p.env, view.ID); !r.EgressProfileID.Valid || !providerBoundRun(r) {
+		t.Fatalf("listed host: run = %+v profile %v, want a provider-bound site-list job", bindingOfRun(r), r.EgressProfileID)
 	}
 }
 
@@ -475,15 +485,23 @@ func TestProviderJobCreateRaceWriterFirstLiveDB(t *testing.T) {
 			},
 		},
 		{
-			name: "a site-list job is refused once the writer selects a source",
+			// PRD #4322 M3: a site-list job decides its lane under the same lock, so the source the writer
+			// selected is the one it freezes; with the host listed it is admitted, on its egress profile.
+			name: "a site-list job is bound to the source the writer selects",
 			start: func(p *pjobFix) {
 				p.env.exec(`UPDATE users SET claude_provider_id = NULL, claude_provider_scope_id = NULL WHERE id = $1`, p.userID)
+				p.svc.p.IsolatedProviderHosts = []string{pisoLaneHost}
 			},
 			to:       func(p *pjobFix) uuid.UUID { return p.altID },
 			siteList: true,
 			check: func(t *testing.T, p *pjobFix, v JobView, err error) {
-				if !errors.Is(err, ErrProviderLaneUnsupported) {
-					t.Fatalf("err = %v, want provider_lane_unsupported", err)
+				if err != nil {
+					t.Fatalf("job create: %v", err)
+				}
+				r := mustRun(t, p.env, v.ID)
+				p.wantProviderJob(r, p.altID, p.altKy)
+				if !r.EgressProfileID.Valid {
+					t.Fatal("the site-list job lost its egress profile")
 				}
 			},
 		},
@@ -895,25 +913,25 @@ func TestProviderJobGatewayLimitFailsTerminallyLiveDB(t *testing.T) {
 		}
 		return gen
 	}
-	t.Run("provider job with a limit type", func(t *testing.T) {
-		p := newPJobFix(t)
-		r := p.mustCreate()
-		w := p.jobWorker(pjobWorkerCaps...)
-		gen := running(p, w, r)
-		// The owner's vendor Anthropic credential (the fixture's usable token) and its limit state: a
-		// gateway limit is the provider's, so none of it may move.
-		vendorState := func() string {
-			var st string
-			if err := p.env.pool.QueryRow(p.env.ctx, `SELECT to_jsonb(s)::text || '|' || COALESCE((SELECT jsonb_agg(to_jsonb(l))::text FROM anthropic_rate_limits l WHERE l.user_secret_id = s.id), 'none')
-				FROM user_secrets s WHERE s.id = $1 AND s.kind = 'anthropic_token'`, p.token).Scan(&st); err != nil {
-				t.Fatalf("read the vendor credential state: %v", err)
-			}
-			return st
+	// The owner's vendor Anthropic credential (the fixture's usable token) and its limit state: a gateway
+	// limit is the provider's, so none of it may move.
+	vendorState := func(t *testing.T, p *pjobFix) string {
+		t.Helper()
+		var st string
+		if err := p.env.pool.QueryRow(p.env.ctx, `SELECT to_jsonb(s)::text || '|' || COALESCE((SELECT jsonb_agg(to_jsonb(l))::text FROM anthropic_rate_limits l WHERE l.user_secret_id = s.id), 'none')
+			FROM user_secrets s WHERE s.id = $1 AND s.kind = 'anthropic_token'`, p.token).Scan(&st); err != nil {
+			t.Fatalf("read the vendor credential state: %v", err)
 		}
-		beforeVendor := vendorState()
-		reset := time.Now().Add(5 * time.Hour).UnixMilli()
+		return st
+	}
+	// failWithLimit reports a limit of rateType (with the optional reset, nil for none) on the running job
+	// and asserts the terminal job wording, the NULL limit columns, no wait and an untouched vendor
+	// credential.
+	failWithLimit := func(t *testing.T, p *pjobFix, w store.Worker, r store.Run, gen int64, rateType string, reset *int64) {
+		t.Helper()
+		beforeVendor := vendorState(t, p)
 		got, applied, err := p.svc.SetState(p.env.ctx, w, r.ID, StateRequest{State: "failed", ClaimGeneration: &gen,
-			FailureReason: strPtr("worker text"), RateLimitType: strPtr("five_hour"), LimitResetsAt: &reset})
+			FailureReason: strPtr("worker text"), RateLimitType: strPtr(rateType), LimitResetsAt: reset})
 		if err != nil || !applied || got.Status != "failed" {
 			t.Fatalf("failed report: status=%s applied=%v err=%v", got.Status, applied, err)
 		}
@@ -923,9 +941,40 @@ func TestProviderJobGatewayLimitFailsTerminallyLiveDB(t *testing.T) {
 			t.Fatalf("reason=%q resets=%v retry=%v type=%v waits=%d, want the job wording and NULL limit columns",
 				row.FailureReason.String, row.LimitResetsAt, row.RetryNotBefore, row.RateLimitType, row.LimitWaitCount)
 		}
-		if after := vendorState(); after != beforeVendor {
+		if after := vendorState(t, p); after != beforeVendor {
 			t.Fatalf("the vendor credential's limit state moved on a gateway limit:\nbefore %s\nafter  %s", beforeVendor, after)
 		}
+	}
+	t.Run("provider job with a limit type", func(t *testing.T) {
+		p := newPJobFix(t)
+		r := p.mustCreate()
+		w := p.jobWorker(pjobWorkerCaps...)
+		reset := time.Now().Add(5 * time.Hour).UnixMilli()
+		failWithLimit(t, p, w, r, running(p, w, r), "five_hour", &reset)
+	})
+	// PRD #4322 M3: the same terminal settlement for a SITE-LIST provider job on its lane worker. A gateway
+	// limit is the provider's, never an account cooldown: no limit columns, no wait, no vendor credential move.
+	t.Run("site-list provider job with a limit type", func(t *testing.T) {
+		p := newPIsoFix(t)
+		r := p.mustCreateSite()
+		if !r.EgressProfileID.Valid || !providerBoundRun(r) {
+			t.Fatalf("setup: the job is not a provider-bound site-list job: %+v", bindingOfRun(r))
+		}
+		w := p.laneWorker(r)
+		reset := time.Now().Add(5 * time.Hour).UnixMilli()
+		failWithLimit(t, p.pjobFix, w, r, running(p.pjobFix, w, r), "five_hour", &reset)
+	})
+	// PRD #4322 M3: the report the lane worker actually sends for a provider gateway 429/529 is
+	// rate_limit_type "provider_gateway_limit" with NO reset (agent lane-job.test.ts pins that shape on the
+	// lane, as job-runner-provider.test.ts does for an ordinary job), not the five_hour type with a reset above. The site-list job must settle the same way for it.
+	t.Run("site-list provider job with the worker's gateway-limit report", func(t *testing.T) {
+		p := newPIsoFix(t)
+		r := p.mustCreateSite()
+		if !r.EgressProfileID.Valid || !providerBoundRun(r) {
+			t.Fatalf("setup: the job is not a provider-bound site-list job: %+v", bindingOfRun(r))
+		}
+		w := p.laneWorker(r)
+		failWithLimit(t, p.pjobFix, w, r, running(p.pjobFix, w, r), RateLimitTypeProviderGatewayLimit, nil)
 	})
 	t.Run("limit_wait is refused and the job is untouched", func(t *testing.T) {
 		p := newPJobFix(t)

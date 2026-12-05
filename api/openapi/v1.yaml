@@ -64,14 +64,17 @@ paths:
       description: >-
         Queues a job that runs as the token's user, on that user's own Claude source:
         their Anthropic credential, or their model provider when they selected one
-        and the job names no site list (the provider binding is frozen onto the job
-        at creation; a provider job never parks, and a provider refusal fails it).
+        (the provider binding is frozen onto the job at creation; a provider job
+        never parks, and a provider refusal fails it).
         Needs the jobs:run scope. A product token may create only the job
         types its product allows. The job starts queued and runs to completion with no
         approval step; poll GET /jobs/{id} for progress. Naming a site list in
         egress_profile runs the job on the isolated lane, where only that list's hosts
         are reachable through the fetcher; a product token may name only a list its
-        product is allowed to use.
+        product is allowed to use. A job that names a site list under a provider
+        source is admitted only when the provider's host is an operator-listed
+        isolated provider host on port 443; otherwise the request is refused with 409
+        (reason provider_host_not_admitted_isolated).
       requestBody:
         required: true
         content:
@@ -487,8 +490,9 @@ components:
         base URL no longer allowed, or an organization-funded provider no longer shared with the
         owner), the provider's model map does not map the job's model (reason
         provider_model_unmapped), or the job names a site list in egress_profile
-        while that source is a model provider, which site-list jobs do not support
-        yet (reason provider_lane_unsupported).
+        while that source is a model provider whose host is not an operator-listed
+        isolated-lane provider host on port 443 (reason
+        provider_host_not_admitted_isolated).
       content:
         application/json:
           schema:
@@ -739,7 +743,10 @@ components:
             its product is allowed to use (403, reason egress_profile_not_allowed); an
             unknown list is 404 (reason unknown_egress_profile); an empty string is 422. A
             deployment with no isolated research lane enabled refuses it with 503 (reason
-            isolated_lane_unavailable).
+            isolated_lane_unavailable). Under a provider source, the job is admitted only
+            when the provider's host is an operator-listed isolated provider host on
+            port 443; otherwise it is refused with 409 (reason
+            provider_host_not_admitted_isolated).
             Omit it, or send null, for a job with no site list.
     JobInput:
       type: object

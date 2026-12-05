@@ -596,8 +596,9 @@ func TestOperatorProviderUnreachableLiveDB(t *testing.T) {
 
 // TestOperatorSelectionForcedReadsMissingLiveDB: an organization-funded definition forced (in SQL) as a
 // user's Claude source, with no grant, reads as not_granted to every path that resolves the source (PRD
-// #4540 D15): the schedule preview, run creation and job creation answer a typed refusal and write no run; a lane that refuses
-// any selected provider (a site-list job) still answers provider_lane_unsupported.
+// #4540 D15): the schedule preview, run creation and job creation answer a typed refusal and write no run. A
+// site-list job answers the same provider_source_unusable (PRD #4322 M3: the isolated lane admits a provider
+// job, so the unusable-source rung, which precedes every host check, speaks first) and discloses nothing more.
 func TestOperatorSelectionForcedReadsMissingLiveDB(t *testing.T) {
 	t.Run("preview and run creation", func(t *testing.T) {
 		f := newEffFix(t, nil)
@@ -625,7 +626,7 @@ func TestOperatorSelectionForcedReadsMissingLiveDB(t *testing.T) {
 		}
 	})
 
-	t.Run("job creation and the lane that refuses any selected source", func(t *testing.T) {
+	t.Run("job creation, a site-list job included", func(t *testing.T) {
 		e := newV1JobsEnv(t, 0)
 		e.enableLane(true)
 		for _, tc := range []struct {
@@ -633,7 +634,7 @@ func TestOperatorSelectionForcedReadsMissingLiveDB(t *testing.T) {
 			body         func() string
 		}{
 			{"a plain job", "provider_source_unusable", func() string { return v1MinimalJob }},
-			{"a site-list job", "provider_lane_unsupported", func() string {
+			{"a site-list job", "provider_source_unusable", func() string {
 				return `{"type":"research","prompt":"p","egress_profile":"` + e.siteList() + `"}`
 			}},
 		} {

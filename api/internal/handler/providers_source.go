@@ -25,6 +25,9 @@ const (
 	reasonProviderBindingStale          = "provider_binding_stale"
 	reasonProviderDestinationNotAllowed = "provider_destination_not_allowed"
 	reasonProviderNotGranted            = "provider_not_granted"
+	// reasonProviderHostNotAdmittedIsolated is the typed 409 of a site-list job under a selected provider
+	// source whose frozen host is not an operator-listed isolated provider host on port 443 (PRD #4322 M3).
+	reasonProviderHostNotAdmittedIsolated = "provider_host_not_admitted_isolated"
 
 	providerSourceUnusableMessagePrefix    = "the provider cannot be the source: "
 	providerSourceUnusableRunMessagePrefix = "your source is a model provider that cannot serve a run: "
@@ -67,6 +70,9 @@ func writeProviderCreateRefusal(w http.ResponseWriter, err error) bool {
 	case errors.Is(err, workersvc.ErrProviderLaneUnsupported):
 		httpx.ErrorReason(w, http.StatusConflict,
 			"this run type does not support a model-provider source yet", reasonProviderLaneUnsupported)
+	case errors.Is(err, workersvc.ErrProviderHostNotAdmittedIsolated):
+		httpx.ErrorReason(w, http.StatusConflict,
+			"the provider's host is not an operator-listed isolated provider host on port 443", reasonProviderHostNotAdmittedIsolated)
 	case errors.As(err, &unmapped):
 		httpx.ErrorReason(w, http.StatusConflict,
 			"the provider's model map does not map "+quoteModel(unmapped.Model)+" ("+unmapped.Source+"); map it or change the model", reasonProviderModelUnmapped)

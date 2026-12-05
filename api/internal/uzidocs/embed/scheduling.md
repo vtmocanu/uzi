@@ -869,10 +869,12 @@ exceed `max_issues` once backfill walks past a skip), which ones
   operator allowlist, or its key is missing or disabled; for an organization-funded
   provider you selected and are no longer granted, the fire records only this reason
   (the schedule preview adds the detail `not_granted`) and holds a one-time schedule like the other causes, until an admin restores access.
-  `provider_lane_unsupported`: isolated and site-list job runs do not
-  support a provider yet (the run judge does, for Claude since PRD #4322 M1a and for
-  Codex since #4574 M1; an ordinary job does since M1b; plan and code cross-check
-  checkers do for Codex since #4574 M2 and for Claude since #4322 M2). `provider_model_unmapped`: a model the run would use
+  `provider_lane_unsupported`: the run's lane cannot serve a provider, such as a
+  Codex job or chat (the run judge does, for Claude since PRD #4322 M1a and for
+  Codex since #4574 M1; a job does since M1b, and a site-list job since #4322 M3
+  when the provider's host is on the operator's isolated-lane list, which a job
+  create refuses as `provider_host_not_admitted_isolated` otherwise; plan and code
+  cross-check checkers do for Codex since #4574 M2 and for Claude since #4322 M2). `provider_model_unmapped`: a model the run would use
   is not in the provider's model map (for a Codex provider, a model pinned on the
   schedule needs its own key; models uzi picks fall back to `default`). `provider_binding_stale`: an inherited
   provider key was rotated, disabled or deleted since the source run.

@@ -35,3 +35,19 @@ func TestClaudeProviderCheckerProtocolVocabulary(t *testing.T) {
 		t.Fatal("claude_provider_checker_v1 must not be a repo capability")
 	}
 }
+
+// PRD #4322 M3: claude_provider_isolated_v1 is a protocol capability only. FilterProtocol keeps it (a
+// vocabulary miss drops it silently, and the claim clause would then never see a worker carry it), in the
+// server-owned order right after claude_provider_checker_v1, and it is never a repo capability.
+func TestClaudeProviderIsolatedProtocolVocabulary(t *testing.T) {
+	if ClaudeProviderIsolatedV1 != "claude_provider_isolated_v1" {
+		t.Fatalf("wire name drifted: %q", ClaudeProviderIsolatedV1)
+	}
+	got := FilterProtocol([]string{CodexProviderV1, ClaudeProviderIsolatedV1, ClaudeProviderCheckerV1, IsolatedJobV1, ClaudeProviderIsolatedV1, "unknown"})
+	if want := []string{IsolatedJobV1, ClaudeProviderCheckerV1, ClaudeProviderIsolatedV1, CodexProviderV1}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("FilterProtocol = %v, want %v", got, want)
+	}
+	if len(Filter([]string{ClaudeProviderIsolatedV1})) != 0 || len(SelfReportable([]string{ClaudeProviderIsolatedV1})) != 0 {
+		t.Fatal("claude_provider_isolated_v1 must not be a repo capability")
+	}
+}

@@ -404,7 +404,8 @@ func (s *Service) CreateJobRun(ctx context.Context, p CreateJobParams) (JobView,
 }
 
 // createJobRun is CreateJobRun's body after validation, with the creation origin as a parameter so a
-// LiveDB test can drive the closure's own backstops (an origin the wrapper never builds).
+// LiveDB test can drive the closure with an origin the wrapper never builds (one that disagrees with the
+// parameters) and prove the closure's own isolated provider-host decision does not read the origin.
 func (s *Service) createJobRun(ctx context.Context, p CreateJobParams, v validatedJob, maxActive int, origin harnessCreationOrigin) (JobView, error) {
 	explicit := HarnessClaude
 	runID := uuid.New()
@@ -457,12 +458,17 @@ func (s *Service) createJobRun(ctx context.Context, p CreateJobParams, v validat
 			}
 			profileID = pgtype.UUID{Bytes: prof.ID, Valid: true}
 		}
-		// Backstop of the lane decision above: a provider-bound job is never profile-bound. createRunAtomic
-		// refuses a site-list job under a selected Claude source before this closure runs, so reaching
-		// this with both set means the origin and the parameters disagree; refuse rather than insert a
-		// row an isolated worker could never serve with its provider binding.
-		if resolved.ProviderSource != nil && profileID.Valid {
-			return store.Run{}, ErrProviderLaneUnsupported
+		// PRD #4322 M3 (D41): a provider-bound site-list job runs on the isolated lane, whose network policy
+		// reaches only the model host and the operator-listed provider hosts on TCP 443. createRunAtomic has
+		// already frozen the provider source (the provider_source_unusable rung, before this closure) and this
+		// closure has just resolved the profile (404 and product 403 above), so the decision here is only the
+		// host: the frozen provider's host must be an exact entry of the isolated provider-host list with an
+		// effective port of 443, else provider_host_not_admitted_isolated and the create rolls back. It
+		// runs before LockJobCreate and the over-cap and model checks, so the order of refusals is source,
+		// profile, host, cap, model. It is pure and takes no lock; the claim re-checks the same host at
+		// assembly and at the final locked recheck (isolatedProviderHostAdmitted).
+		if resolved.ProviderSource != nil && profileID.Valid && !isolatedProviderHostAdmitted(resolved.ProviderSource.BaseURL, s.p.IsolatedProviderHosts) {
+			return store.Run{}, ErrProviderHostNotAdmittedIsolated
 		}
 		// Lock order of a job create (PRD #4322 M1b): the secret-mutation lock (shared; taken by the
 		// job lane and again by freezeProviderSource), then the provider row FOR SHARE (the freeze),

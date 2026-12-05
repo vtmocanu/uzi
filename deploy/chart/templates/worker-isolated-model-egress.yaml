@@ -2,10 +2,12 @@
 {{- $provider := .Values.workers.fqdnEgress.provider | default "antrea" }}
 {{- if eq $provider "antrea" }}
 {{- /*
-  The isolated lane's ONE external destination, Antrea-native (PRD #1906 M6): its model
-  host, by exact name, on TCP 443. Modelled on worker-fqdn-egress.yaml, with the
-  allow list cut down to that single name: no forge host (a lane claim carries no forge
-  credential), no package hosts, no wildcard (uzi.validateIsolatedLane refuses one).
+  The isolated lane's external destinations, Antrea-native (PRD #1906 M6): its model host
+  plus the operator-listed provider gateway hosts (workers.isolatedLane.providerHosts,
+  PRD #4322 M3), each by exact name, on TCP 443. Modelled on worker-fqdn-egress.yaml, with
+  the allow list cut down to those names: no forge host (a lane claim carries no forge
+  credential), no package hosts, no wildcard (uzi.validateIsolatedLane refuses one). With
+  providerHosts empty (the default) the lane's one external destination is the model host.
 
   Rules are evaluated in order, first match wins:
     1. the lane floor's three in-cluster peers (DNS, the api, uzi-fetcher), as Allow rules
@@ -16,11 +18,14 @@
        lane's clusterCIDRs, every IPv4 range the OVN branch excepts, i.e.
        uzi.isolatedLaneExceptV4, and the non-global IPv6 ranges uzi-fetcher refuses,
        fc00::/7 and fe80::/10 among them), then the IPv6 metadata address fd00:ec2::254.
-       It precedes the FQDN Allow for the same reason as in worker-fqdn-egress.yaml: an
+       It precedes every FQDN Allow for the same reason as in worker-fqdn-egress.yaml: an
        FQDN Allow admits whatever addresses the DNS answer carried, so a hostile answer
-       mapping the model host to the metadata address, a node, an in-cluster pod or any
-       other non-public address would otherwise open it through step 3.
-    3. the model host, by exact name, on TCP 443.
+       mapping the model host or a provider host to the metadata address, a node, an
+       in-cluster pod or any other non-public address would otherwise open it through
+       step 3.
+    3. the model host, then each distinct provider host that is not the model host (one
+       rule per name, allow-provider-host-<i>), each by exact name on TCP 443. All of them
+       follow every Drop. The model host stays one rule even when it is also listed.
 
   An Antrea Allow jumps past the k8s NetworkPolicy tables, so the lane floor
   (worker-isolated-networkpolicy.yaml) needs no external rule of its own.
@@ -68,12 +73,22 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+    {{- range $i, $h := fromJsonArray (include "uzi.isolatedProviderExtraHosts" .) }}
+    - name: allow-provider-host-{{ $i }}
+      action: Allow
+      to:
+        - fqdn: {{ $h | quote }}
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
 {{- else if and (eq $provider "ovn") (.Capabilities.APIVersions.Has "k8s.ovn.org/v1/EgressFirewall") }}
 {{- /*
-  The same destination on OVN-Kubernetes, as the COMPOSED pair worker-ovn-egress.yaml
+  The same destinations on OVN-Kubernetes, as the COMPOSED pair worker-ovn-egress.yaml
   explains: (a) a NetworkPolicy opening the floor to external addresses on TCP 443 only,
   and (b) the lane namespace's
-  EgressFirewall `default` narrowing that to the model host. Either half alone is wrong,
+  EgressFirewall `default` narrowing that to the model host and the listed provider
+  hosts. Either half alone is wrong,
   so both sit behind ONE guard: where the cluster does not serve EgressFirewall, neither
   renders and the lane reaches no external address at all (it fails closed: the first
   model call times out), rather than (a) opening the internet unfiltered.
@@ -132,7 +147,7 @@ metadata:
     {{- include "uzi.labels" . | nindent 4 }}
     app.kubernetes.io/component: worker-isolated
 spec:
-  # First match wins: the deny belt, the model host, then deny everything else.
+  # First match wins: the deny belt, the model host,{{ if fromJsonArray (include "uzi.isolatedProviderExtraHosts" .) }} each listed provider host that is not the model host,{{ end }} then deny everything else.
   egress:
     {{- range .Values.workers.fqdnEgress.denyCIDRs }}
     - type: Deny
@@ -145,6 +160,14 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+    {{- range fromJsonArray (include "uzi.isolatedProviderExtraHosts" .) }}
+    - type: Allow
+      to:
+        dnsName: {{ . | quote }}
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
     - type: Deny
       to:
         cidrSelector: 0.0.0.0/0

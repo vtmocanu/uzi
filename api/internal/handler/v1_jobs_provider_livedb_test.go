@@ -79,7 +79,8 @@ func (e *v1JobsEnv) jobOriginCount(user uuid.UUID) int {
 	return n
 }
 
-// TestV1JobsProviderSourceLiveDB: every reachable provider-source outcome of POST /api/v1/jobs.
+// TestV1JobsProviderSourceLiveDB: every reachable provider-source outcome of POST /api/v1/jobs, with this
+// router's service listing no isolated provider host (the admitted host is covered at the service seam).
 func TestV1JobsProviderSourceLiveDB(t *testing.T) {
 	e := newV1JobsEnv(t, 0)
 	e.enableLane(true) // the site-list case needs the isolated lane enabled (issue #1965)
@@ -109,11 +110,24 @@ func TestV1JobsProviderSourceLiveDB(t *testing.T) {
 		reason string
 		msg    string
 	}{
-		{"a site-list job under a usable source", func(u uuid.UUID) { e.selectUsableProvider(u, v1ProviderMap) },
+		// PRD #4322 M3: a site-list job under a usable source is provider-bound on the isolated lane, and is
+		// admitted only for an operator-listed provider host. This router's service lists none, so the
+		// usable gateway's host is refused with the new typed reason (not provider_lane_unsupported).
+		{"a site-list job under a usable source whose host is not listed", func(u uuid.UUID) { e.selectUsableProvider(u, v1ProviderMap) },
 			func() string {
 				return fmt.Sprintf(`{"type":"research","prompt":"p","egress_profile":%q}`, e.siteList())
 			},
-			"provider_lane_unsupported", "this run type does not support a model-provider source yet"},
+			"provider_host_not_admitted_isolated", "the provider's host is not an operator-listed isolated provider host on port 443"},
+		{"a site-list job under a source with a model map that lacks sonnet: the host is judged first", func(u uuid.UUID) { e.selectUsableProvider(u, v1ProviderMapNoSonnet) },
+			func() string {
+				return fmt.Sprintf(`{"type":"research","prompt":"p","egress_profile":%q}`, e.siteList())
+			},
+			"provider_host_not_admitted_isolated", ""},
+		{"a site-list job under a source off the allowlist: the source is judged first", func(u uuid.UUID) { e.selectProviderAt(u, "https://other.example.com/x", v1ProviderMap) },
+			func() string {
+				return fmt.Sprintf(`{"type":"research","prompt":"p","egress_profile":%q}`, e.siteList())
+			},
+			"provider_source_unusable", ""},
 		{"a source with no revision", func(u uuid.UUID) { e.selectProvider(u) }, func() string { return v1MinimalJob },
 			"provider_source_unusable", ""},
 		{"a base url off the operator allowlist", func(u uuid.UUID) { e.selectProviderAt(u, "https://other.example.com/x", v1ProviderMap) }, func() string { return v1MinimalJob },

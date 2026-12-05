@@ -21,6 +21,7 @@ func TestWriteProviderCreateRefusalMapsTheTypedErrors(t *testing.T) {
 		{"unusable (typed)", fmt.Errorf("create: %w", &workersvc.ProviderSourceUnusableError{Reason: workersvc.SourceUnusableRetired}), "provider_source_unusable"},
 		{"unusable (sentinel)", workersvc.ErrProviderSourceUnusable, "provider_source_unusable"},
 		{"lane", fmt.Errorf("x: %w", workersvc.ErrProviderLaneUnsupported), "provider_lane_unsupported"},
+		{"isolated host", fmt.Errorf("x: %w", workersvc.ErrProviderHostNotAdmittedIsolated), "provider_host_not_admitted_isolated"},
 		{"unmapped", &workersvc.ProviderModelUnmappedError{Model: "fable", Source: "run"}, "provider_model_unmapped"},
 		{"stale", fmt.Errorf("%w: rotated", workersvc.ErrProviderBindingStale), "provider_binding_stale"},
 		{"destination", workersvc.ErrProviderDestinationNotAllowed, "provider_destination_not_allowed"},

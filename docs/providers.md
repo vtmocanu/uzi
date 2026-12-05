@@ -214,13 +214,14 @@ unless the provider is yours (or an [admin-shared definition](#admin-shared-prov
 - **Jobs run on your provider.** A [job](./jobs.md#jobs-on-a-model-provider) created through
   `/api/v1/jobs` for an owner whose Claude source is a provider runs on that provider, frozen when
   the job is created, with your provider key and no Anthropic token. A job that names a site list
-  (`egress_profile`) is still refused with `provider_lane_unsupported`, and site-list jobs on a
-  provider are not shipped yet. A job never parks: revocation (a removed allowlist entry or a replaced, disabled or deleted key) or a gateway rate limit fails it. The
+  (`egress_profile`) runs on the isolated research lane and is admitted only when your operator listed
+  the provider's host for that lane (see [Site-list jobs on a provider](./jobs.md#site-list-jobs-on-a-provider)). A job never parks: revocation (a removed allowlist entry or a replaced, disabled or deleted key) or a gateway rate limit fails it. The
   same redirect risk applies, and the job's agent can see your provider key in its environment. The
   worker scrubs the key from what the job publishes and withholds output files that carry it, but
   matching covers only the key's raw, JSON-escaped, `\/`, `\u`-escaped and percent-encoded forms (other
   encodings such as base64 are not detected), so this guards against accidental
-  publication only, not a malicious or prompt-injected job; see the linked section.
+  publication only, not a malicious or prompt-injected job; see [Jobs on a model
+  provider](./jobs.md#jobs-on-a-model-provider).
 - **Cross-check checkers run on your sources.** A plan or code check whose checker is Claude (the
   checker of a Codex lead) runs on your selected Claude source, and one whose checker is Codex on
   your selected Codex source, each frozen when the checker is created and never falling back to a
@@ -233,9 +234,22 @@ unless the provider is yours (or an [admin-shared definition](#admin-shared-prov
   [Cross-check on a Codex provider](#cross-check-on-a-codex-provider). Before PRD #4322 M2 a Claude
   checker was refused for such an owner, so older Codex-lead plans can show the human gate and older
   code checks the checker unavailable.
-- **Other lanes that cannot use a provider refuse.** The isolated research lane refuses provider
-  runs, and a site-list job is refused with `provider_lane_unsupported` while your Claude source is
-  a provider (see the job bullet above).
+- **Site-list jobs need a gateway host your operator listed.** The isolated research lane has no
+  internet: it reaches only its model host and the gateway hosts the operator listed
+  (`workers.isolatedLane.providerHosts`, empty by default). A site-list job under a provider source
+  is admitted only if the provider's base URL is `https` on port 443 and its host is on that list;
+  otherwise the create is refused with 409 `provider_host_not_admitted_isolated` and no job is created.
+  The host is checked again at every claim, so a host the operator removes while the job is queued
+  fails it terminally at its next claim. The job keeps the lane's tools: it reads the web only
+  through the fetch service, and only the model's traffic goes to your gateway. That traffic
+  includes the pages the fetch tool saved, so fetched pages reach your gateway, and through any
+  redirect it issues, as inputs do (the redirect warning above applies). A gateway that searches or
+  proxies the web itself can add content that is not on the site list, so the "official sources
+  only" property holds only for a gateway that does neither; your operator decides what to list. See
+  [Site-list jobs on a provider](./jobs.md#site-list-jobs-on-a-provider) and, for operators,
+  [Provider gateways on the lane](./isolated-research-lane.md#provider-gateways-on-the-lane).
+  Hosted acceptance (a real gateway, Antrea and OVN reach, a private CA, shared and
+  organization-funded keys, a mixed fleet) is pending in #4473 and is not verified here.
 - **Where judged traces go.** A provider judge sends the judged run's trace to your gateway, including
   the trace of a run that used an Anthropic token. A pinned vendor judge sends a provider run's trace to
   Anthropic. Because the Claude CLI follows gateway redirects (the warning above), judged trace bodies
@@ -354,8 +368,7 @@ refused a Claude checker for a provider-bound lead before PRD #4322 M2.
 - **Cost reads as unknown.** The checker's usage is tokens only, with no vendor pricing applied to
   a gateway model.
 
-Hosted acceptance with a real gateway is pending and not verified here (#4473). The isolated
-research lane and site-list jobs on a provider are not shipped.
+Hosted acceptance with a real gateway is pending and not verified here (#4473).
 
 ## Use a provider as your Codex source
 
@@ -819,8 +832,11 @@ The Test probe trusts the operator's `workers.extraCA` bundle (the chart also mo
 api pod). For a Claude provider under the chart's `workers.uidSplit`, the Claude CLI runs as a different uid that
 cannot read that bundle, so `workers.extraCA` reaches only the worker process there, not the CLI.
 A private-CA gateway can therefore pass **Test** and still fail from a run on a uid-split worker.
-Workers without `uidSplit` are covered. (The isolated research lane refuses provider runs, so it
-never reaches a gateway.) Ask your operator which applies.
+Workers without `uidSplit` are covered. A site-list job runs on an isolated-lane worker, which
+never takes the uid split, so `workers.extraCA` does reach its CLI even on a cluster that runs
+`workers.uidSplit` for other workers (and the gateway must also be listed for the lane, see
+[Provider gateways on the lane](./isolated-research-lane.md#listing-gateway-hosts); not yet
+verified on a live cluster). Ask your operator which applies.
 
 ## Retire or delete
 

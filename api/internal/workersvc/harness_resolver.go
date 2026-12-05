@@ -960,9 +960,9 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 				return store.Run{}, resolvedHarness{}, ErrProviderLaneUnsupported
 			}
 		case sources.ClaudeProviderID.Valid:
-			if origin.JobSiteList {
-				return store.Run{}, resolvedHarness{}, ErrProviderLaneUnsupported
-			}
+			// A site-list job under a selected Claude source is provider-bound like any other job (PRD
+			// #4322 M3): it freezes the source below, and the create closure then admits it only when the
+			// frozen provider's host is an operator-listed isolated provider host on port 443.
 			jobProvider = true
 		}
 	}
@@ -1378,8 +1378,9 @@ func (s *Service) checkerLaneNonAtomic(ctx context.Context, q providerLaneSource
 // jobLaneNonAtomic is the job lane check for the creation paths that have no transaction (no beginner
 // wired, or the in-memory fake store), so no secret-mutation lock: it can refuse and can admit a vendor
 // job, but it cannot freeze a provider binding, so a selected Claude source fails closed with
-// errProviderCreateRequiresTx (ErrProviderLaneUnsupported for a site-list job, as in the transaction).
-// A Codex job keeps the legacy refusal of any selected source.
+// errProviderCreateRequiresTx (ErrProviderLaneUnsupported for a site-list job: PRD #4322 M3 admits one only
+// through the create transaction, whose closure applies the isolated provider-host check, so the
+// non-transactional path never admits it). A Codex job keeps the legacy refusal of any selected source.
 func (s *Service) jobLaneNonAtomic(ctx context.Context, q providerLaneSourceReader, userID uuid.UUID, lane Harness, siteList bool) error {
 	if lane == HarnessCodex {
 		return s.refuseProviderLane(ctx, q, userID, lane)

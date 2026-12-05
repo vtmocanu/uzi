@@ -1549,22 +1549,28 @@ workers:
     ephemeralRequest: 5Gi
   # --- the isolated lane (PRD #1906 M6) ---------------------------------------------
   #
-  # A THIRD worker namespace for runs bound to a site list: no internet. Its pods may
-  # reach exactly DNS, the api's worker port, uzi-fetcher (below) and ONE model host by
-  # exact name, and nothing else (worker-isolated-networkpolicy.yaml). Web content
-  # reaches a lane run only through uzi-fetcher, which checks every URL against the
-  # run's site list and logs every attempt.
+  # A THIRD worker namespace for runs bound to a site list: no general internet access.
+  # Its pods may reach DNS, the api's worker port and uzi-fetcher (below) by label
+  # selector, plus the model host and the operator-listed provider gateway hosts
+  # (providerHosts, below) by name. The model host and the provider hosts are each
+  # admitted by exact name at DNS time and enforced per resolved address, so other hosts
+  # sharing those addresses are reachable too (ADR-0285; worker-isolated-model-egress.yaml).
+  # The agent's own web reads reach a lane run only through uzi-fetcher, which checks
+  # every URL against the run's site list and returns content only for an attempt whose
+  # log write the api has confirmed; a listed provider gateway is a separate, operator-trusted content
+  # channel (docs/isolated-research-lane.md).
   #
   # OFF by default, and off renders NO object at all: no namespace, no fetcher, no
   # policy, no controller env, no api rule.
   #
   # TURNING IT ON REQUIRES (each is a render-time `fail`, uzi.validateIsolatedLane):
   #   * workers.enabled and api.tls.enabled (the fetcher dials the api over https only);
-  #   * workers.fqdnEgress.enabled: the model host is admitted through the same Antrea
-  #     or OVN provider (workers.fqdnEgress.provider) the restricted tier uses. Under
-  #     provider ovn the lane's pair (external-egress NetworkPolicy + EgressFirewall)
-  #     renders only where the cluster serves k8s.ovn.org/v1 EgressFirewall; elsewhere
-  #     it is omitted and the lane cannot reach its model (fail-closed, not open);
+  #   * workers.fqdnEgress.enabled: the model host and the provider hosts are admitted
+  #     through the same Antrea or OVN provider (workers.fqdnEgress.provider) the
+  #     restricted tier uses. Under provider ovn the lane's pair (external-egress
+  #     NetworkPolicy + EgressFirewall) renders only where the cluster serves
+  #     k8s.ovn.org/v1 EgressFirewall; elsewhere it is omitted and the lane cannot reach
+  #     its model (fail-closed, not open);
   #   * clusterCIDRs.pod, .service and .node, each non-empty (below).
   #
   # WHAT IS NOT A KNOB HERE, ON PURPOSE: the lane policy honours neither
@@ -1577,18 +1583,50 @@ workers:
     # (not relaxed by workers.uidSplit), so the controller must render lane pods with no
     # root entry. Must differ from workers.namespace and workers.docker.namespace.
     namespace: uzi-workers-isolated
-    # The ONE model host the lane may reach, by exact name (a `*` fails the render).
-    # Admitted on TCP 443 only. Enforced per resolved address, like every FQDN rule
-    # here: another host sharing the address is reachable too (ADR-0285). Change it
-    # only from a real failure.
+    # The model host the lane always reaches, by exact name (a `*` fails the render):
+    # the vendor's own endpoint. Admitted on TCP 443 only. Enforced per resolved
+    # address, like every FQDN rule here: another host sharing the address is reachable
+    # too (ADR-0285). Change it only from a real failure. It is NOT a provider host:
+    # providerHosts below is a separate list, and a custom provider gateway that runs on
+    # this very host name must be listed there explicitly to be admitted for provider
+    # runs (the rule renders once, not twice).
     modelHost: api.anthropic.com
+    # Operator-listed provider gateway host names, in addition to modelHost (PRD #4322
+    # M3, D41). Default empty: the api admits no provider gateway (the network still
+    # allows modelHost and anything that shares an allowed resolved address).
+    #   * Each entry is an EXACT lowercase host name (letters, digits, hyphens, at least
+    #     two dot-separated labels, the last starting with a letter), never a wildcard,
+    #     scheme, port, path, IP address or IPv6 literal. With the lane on, a bad entry,
+    #     or a value that is not a list, fails the render naming this key (and, for a
+    #     bad entry, its position).
+    #     fixtures/isolated-provider-hosts/cases.json pins this grammar for the chart
+    #     and for the api's UZI_ISOLATED_PROVIDER_HOSTS parser alike.
+    #   * Admitted on TCP 443 only, by exact name, enforced per resolved address like
+    #     every FQDN rule here: another host sharing the address is reachable too
+    #     (ADR-0285 shared-IP limits).
+    #   * The reach is NAMESPACE-WIDE. Every lane pod, vendor (Anthropic) runs included,
+    #     can reach every listed host. What a given run may actually send to a gateway
+    #     is the api's per-run credential binding (D41), not this list.
+    #   * In-cluster and private gateways are unsupported: names ending in .localhost,
+    #     .local, .internal, .arpa, .svc or .cluster.local are refused, and the lane's
+    #     Drop belt keeps the cluster's own ranges unreachable even if a name resolves
+    #     into them.
+    #   * modelHost is NOT an admitted provider host. To admit a custom gateway that runs
+    #     on that host name, list it here; it then stays in the api's list and renders
+    #     no second network rule.
+    #   * The list renders the api's env UZI_ISOLATED_PROVIDER_HOSTS (reserved: setting
+    #     it through api.config or api.secretEnv fails the render) and the lane's
+    #     network policies (Antrea fqdn Allow rules after the Drop belt; OVN
+    #     EgressFirewall Allow rules before the final Deny). It never reaches a worker
+    #     pod spec.
+    providerHosts: []
     # The cluster's own address ranges, IPv4 and IPv6 alike. REQUIRED with the lane on.
     # uzi-fetcher's NetworkPolicy allows TCP 443 to 0.0.0.0/0 and 2000::/3 MINUS these
     # (plus every non-public range the fetcher's own address check refuses, see
     # uzi.isolatedLaneExceptV4/V6 in _helpers.tpl), and the fetcher refuses them itself
     # (UZI_FETCHER_BLOCKED_CIDRS), so an internal destination is blocked twice. They are
-    # also dropped ahead of the lane's model-host FQDN rule (Antrea) and excepted from
-    # the lane's external-egress policy (OVN).
+    # also dropped ahead of the lane's model-host and provider-host FQDN rules (Antrea)
+    # and excepted from the lane's external-egress policy (OVN).
     # Example: pod: [10.244.0.0/16], service: [10.96.0.0/12], node: [192.0.2.0/24]
     clusterCIDRs:
       pod: []

@@ -1106,8 +1106,10 @@ func TestProviderOwnerJudgeSkipIsVisibleLiveDB(t *testing.T) {
 // TestProviderOwnerGetsNoJobLiveDB: the entry-point proof of the job lane (PRD #4322 M1b; the name is
 // kept, the contract flipped). A job is created as before for an owner with no source; with a usable
 // Claude source it is provider-bound (never refused); an unusable source is the typed
-// provider_source_unusable refusal; and a site-list job under a selected source (usable or not) keeps
-// provider_lane_unsupported. Refusals leave no run.
+// provider_source_unusable refusal; and a site-list job under a selected source is judged source first,
+// then host (PRD #4322 M3): an unusable source is provider_source_unusable, a usable one whose host is not
+// an operator-listed isolated provider host is provider_host_not_admitted_isolated, and a listed host is
+// provider-bound with its egress profile. Refusals leave no run.
 func TestProviderOwnerGetsNoJobLiveDB(t *testing.T) {
 	e := setupJobLiveDB(t, 0)
 	e.svc.p.ProviderAllowedBaseURLs = []string{pvBase}
@@ -1140,18 +1142,30 @@ func TestProviderOwnerGetsNoJobLiveDB(t *testing.T) {
 	}
 
 	before := e.jobCount(t, u)
-	if _, err := e.svc.CreateJobRun(e.ctx, profileReq(cliCaller(u), siteList)); !errors.Is(err, ErrProviderLaneUnsupported) {
-		t.Fatalf("site-list job under a usable source: err = %v, want provider_lane_unsupported", err)
+	if _, err := e.svc.CreateJobRun(e.ctx, profileReq(cliCaller(u), siteList)); !errors.Is(err, ErrProviderHostNotAdmittedIsolated) {
+		t.Fatalf("site-list job under a usable source with no listed host: err = %v, want provider_host_not_admitted_isolated", err)
 	}
 	e.exec(`UPDATE model_providers SET retired_at = now() WHERE id = $1`, provider)
 	if _, err := e.svc.CreateJobRun(e.ctx, jobReq(cliCaller(u))); !isUnusable(err, SourceUnusableRetired) {
 		t.Fatalf("unusable source: err = %v, want provider_source_unusable (retired)", err)
 	}
-	if _, err := e.svc.CreateJobRun(e.ctx, profileReq(cliCaller(u), siteList)); !errors.Is(err, ErrProviderLaneUnsupported) {
-		t.Fatalf("site-list job under an unusable source: err = %v, want provider_lane_unsupported", err)
+	if _, err := e.svc.CreateJobRun(e.ctx, profileReq(cliCaller(u), siteList)); !isUnusable(err, SourceUnusableRetired) {
+		t.Fatalf("site-list job under an unusable source: err = %v, want provider_source_unusable (retired), judged before the host", err)
 	}
 	if e.jobCount(t, u) != before {
 		t.Fatal("a refused job left a run")
+	}
+
+	// A listed host admits the site-list job, frozen to the source with its egress profile.
+	e.exec(`UPDATE model_providers SET retired_at = NULL WHERE id = $1`, provider)
+	e.svc.p.IsolatedProviderHosts = []string{"gw.example.com"}
+	v, err = e.svc.CreateJobRun(e.ctx, profileReq(cliCaller(u), siteList))
+	if err != nil {
+		t.Fatalf("site-list job under a usable source with a listed host: %v", err)
+	}
+	admitted := mustRun(t, e.codexTestEnv, v.ID)
+	if uuid.UUID(admitted.ModelProviderID.Bytes) != provider || uuid.UUID(admitted.ModelProviderKeySecretID.Bytes) != key || !admitted.EgressProfileID.Valid || admitted.AnthropicSecretID.Valid {
+		t.Fatalf("site-list provider job = %+v profile %v, want it frozen to provider %s key %s with its egress profile and no vendor credential", bindingOfRun(admitted), admitted.EgressProfileID, provider, key)
 	}
 }
 

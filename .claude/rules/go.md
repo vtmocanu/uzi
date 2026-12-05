@@ -52,6 +52,7 @@ cd api && ../scripts/sqlc.sh v1.31.1 generate
 | `fixtures/run-start-options/cases.json` | `api/internal/handler/run_start_options_livedb_test.go` (LiveDB; the web mock test joins it in M2) |
 | `fixtures/forge-api-origin/cases.json` | `api/internal/store/forge_api_origin_livedb_test.go` (LiveDB), `agent/test/forge-api-origin-parity.test.ts` |
 | `fixtures/recovery-archive-redundancy/vectors.json` | `api/internal/workersvc/archive_redundancy_test.go`, `agent/test/recovery-archive-redundancy.test.ts` |
+| `fixtures/isolated-provider-hosts/cases.json` | `api/internal/config/isolated_provider_hosts_test.go`, `scripts/assert-openshift-render.sh` |
 | `api/internal/hostedsvc/testdata/` | the controller's contract goldens, the other way |
 
 - Two `api` packages read `fixtures/api-contract/`, so `-count=1` must cover the whole `go test ./...`, not one package.
