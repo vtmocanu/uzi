@@ -616,7 +616,9 @@ describe("provider lane job: the result fields are checked after the scrub (PRD 
     const suffix = ["-report", "0123456789"].join("-");
     const key = MASK + suffix;
     const cap = newCapture();
-    const h = await runOnLane(submitReport(`report ${CRED}${suffix}`), { providerKey: key, capture: cap });
+    // The suffix twice: the report is scrubbed at submit and again when posted, and a single suffix would be masked by the
+    // second plain scrub; with two, the plain scrubs still spell the key, so the no-key check below bites without the wrapper.
+    const h = await runOnLane(submitReport(`report ${CRED}${suffix}${suffix}`), { providerKey: key, capture: cap });
     assert.equal(h.results.length, 1, "the result was posted");
     assert.equal(h.results[0]!.report_md, "the text was withheld: it carried a form of the run's provider key");
     assertNoKey(key, JSON.stringify([h.states, h.results, cap.messages]), "a posted body");
