@@ -11,6 +11,7 @@ import type { RunRunner } from "../src/runner.js";
 import { api, client, fakeGitHub, fakeGitlab, git, gitlabClaim, runnerWith } from "./runner-harness.js";
 import { followSuccessfulPush } from "./publication-fixture.js";
 import type { CodexExecutionSafety } from "../src/harness.js";
+import type { Logger } from "../src/log.js";
 
 export const TICK_MS = 424_242;
 export const INTERVAL_MS = 1_000;
@@ -67,6 +68,8 @@ export interface Scene {
   elapse: (ms?: number) => void;
   /** Fields merged into the executor's result when the body returns. */
   result: Record<string, unknown>;
+  /** End the executor by throwing `error` once the body returns (a limit park, a credential switch, a shutdown). */
+  endWith: (error: unknown) => void;
 }
 
 let nextIid = 5_042_000;
@@ -89,6 +92,8 @@ export interface Options {
   safety?: CodexExecutionSafety;
   /** Use the fake GitHub client (a GitHub claim must be passed in `claim`). */
   github?: boolean;
+  /** A recording logger for the runner (assert on its log lines). */
+  logger?: Logger;
 }
 
 export const CONFIRMED = { ok: true, body: { published: true, ref: "refs/uzi-checkpoints/fixture" } };
@@ -108,6 +113,7 @@ export async function scenario(opts: Options, body: (s: Scene) => Promise<void>)
   const outcomes: string[] = [];
   const waiters: Array<(o: string) => void> = [];
   let failure: unknown;
+  let ending: unknown;
   let flight: Flight | undefined;
   const { gitlab, pr } = fakeGitlab();
   if (opts.follow) followSuccessfulPush(git, pr, true);
@@ -138,16 +144,18 @@ export async function scenario(opts: Options, body: (s: Scene) => Promise<void>)
             routine: async () => { await ctx.checkpoint!({ reap: false }); },
             elapse: (ms = INTERVAL_MS + 1) => { clock.t += ms; },
             result,
+            endWith: (error) => { ending = error; },
           });
         } catch (e) {
           failure = e;
           throw e;
         }
+        if (ending !== undefined) throw ending;
         return { branch: ctx.branch, ...result };
       },
       ...(opts.safety ? { safety: opts.safety } : {}),
     },
-  }), gitlab, undefined, undefined, {
+  }), gitlab, undefined, opts.logger, {
     ...(opts.github ? { github } : {}),
     checkpointIntervalMs: INTERVAL_MS,
     now: () => clock.t,

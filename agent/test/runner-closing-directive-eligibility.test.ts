@@ -116,6 +116,40 @@ describe("rewrite range and eligibility (#5042)", () => {
     });
   });
 
+  it("T10/T19 (upload record): a clean descendant the run itself uploaded makes a later rewrite range that contains it ineligible, with no ref made by the test", async () => {
+    const sinkUpload = (s: Scene) => (s.r as unknown as {
+      captureRecoveryRestorePoint: (c: unknown, f: unknown, l: unknown, site: string) => Promise<{ published: boolean }>;
+    }).captureRecoveryRestorePoint(s.claim, s.f, (s.f as unknown as { runLog: unknown }).runLog, "recovery_capture");
+    await scenario({ tickRig: true }, async (s) => {
+      const tree = s.ctx.worktreePath;
+      const base = gitIn(tree, ["rev-parse", "HEAD"]);
+      const flagged = commitMsg(tree, "a.txt", CLOSING(s.iid));
+      const clean = commitMsg(tree, "b.txt", REFS(s.iid));
+      // The run uploads the clean descendant through a sink (a sink is never held): the real upload record.
+      assert.equal((await sinkUpload(s)).published, true);
+      assert.deepEqual(s.uploads, [clean]);
+      assert.ok(s.f.closingDirective.uploadedTips.includes(clean), "the confirmed upload landed in uploadedTips");
+      // The branch moves elsewhere and uploads a different tip, so the floor no longer covers the first range.
+      gitIn(tree, ["reset", "-q", "--hard", base]);
+      const other = commitMsg(tree, "c.txt", REFS(s.iid));
+      assert.equal((await sinkUpload(s)).published, true);
+      assert.equal(s.uploads.at(-1), other);
+      // The lead returns to the uploaded work and adds a commit: the closing commit is a hit again, and its
+      // rewrite range (flagged, clean, new) contains the uploaded clean commit.
+      gitIn(tree, ["reset", "-q", "--hard", clean]);
+      const next = commitMsg(tree, "d.txt", REFS(s.iid));
+      s.elapse();
+      assert.equal(await s.tick(), "published", "no hold: the range is not provably unpublished");
+      assert.equal(s.uploads.at(-1), next);
+      const feed = await s.feed();
+      assert.match(lines(feed, LIFTED).join("\n"), /\(uploaded\)/, JSON.stringify(feed));
+      assert.ok(feed.join("\n").includes(flagged.slice(0, 12)));
+      assert.deepEqual(lines(feed, /checkpoint publish withheld/), []);
+      assert.equal((await s.midRun()).action, "proceed");
+      assert.equal(s.f.closingDirective.attempts, 0, "no reword turn was offered");
+    });
+  });
+
   it("T7/T11: a closing commit the clone already had at hand-off is never flagged or reworded in the next flight", async () => {
     // Run 1 commits a closing message; its routine publish is withheld, so the commit lives only in the worker's
     // bare and in the branch run 1's finalize pushes. Run 2 resumes the same branch.

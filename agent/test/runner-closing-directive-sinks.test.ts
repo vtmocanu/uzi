@@ -5,7 +5,10 @@ import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { BoundaryPermit, CodexExecutionSafety } from "../src/harness.js";
+import { LimitReachedError } from "../src/limit.js";
+import { CredentialSwitchSignal } from "../src/steering.js";
 import { api, fx, git, installHarness } from "./runner-harness.js";
+import { recordingLogger } from "./helpers.js";
 import {
   CLOSING, ENV, IDENT, REFS, commitMsg, gitIn, lines, scenario, type Scene,
 } from "./runner-closing-directive-fixture.js";
@@ -50,6 +53,18 @@ describe("sinks are never held (#5042)", () => {
       assert.ok(s.f.closingDirective.uploadedTips.includes(head), "the sink upload is recorded");
       assert.equal(verdicts.calls(), 0, "the pause sink never consults the closing check");
       assert.ok(!(await s.feed()).some((t) => /pause_failed|pause failed/i.test(t)));
+      // Resume: the pause uploaded the whole range, so the next consumer judgement and tick find nothing to
+      // flag and offer no new reword turn for those commits.
+      assert.equal(s.f.closingDirective.attempts, 1, "one turn was offered before the pause");
+      assert.equal((await s.midRun()).action, "proceed", "no new mid-run reword turn after the resume");
+      assert.equal((await s.done()).action, "proceed", "no new done-gate reword turn after the resume");
+      assert.equal(s.f.closingDirective.attempts, 1, "no attempt was spent after the resume");
+      assert.equal(s.f.closingDirective.trigger, undefined);
+      s.elapse();
+      assert.notEqual(await s.tick(), "closing_directive_pending", "the resumed run never holds the published range again");
+      const after = await s.feed();
+      assert.equal(lines(after, /reword requested/).length, 1, JSON.stringify(after));
+      assert.deepEqual(lines(after, /lifted/), [], "the hit simply disappears under the published floor: no lifted line");
       s.result.pausedAt = { completedCount: 1, total: 2 };
     });
     assert.ok(api.states.some((st) => st.body.status === "paused"), "the run parked paused");
@@ -78,6 +93,71 @@ describe("sinks are never held (#5042)", () => {
       assert.ok(lines(await s.feed(), /checkpoint publish withheld/).some((t) => t.includes(later.slice(0, 12))));
     });
   });
+});
+
+const feedOf = (runId: string): string[] =>
+  api.messages(runId).filter((m) => m.kind === "status" && m.agent === "worker").map((m) => String(m.payload.text));
+
+describe("terminal sinks publish a held closing commit unheld (#5042, T15)", () => {
+  const sinks: Array<{ name: string; claim?: Record<string, unknown>; end: (s: Scene) => unknown; status?: string }> = [
+    {
+      name: "limit park", claim: { wait_on_limit: true }, status: "limit_wait",
+      end: () => new LimitReachedError({ resetsAtMs: Date.now() + 3600_000, rateLimitType: "five_hour" }),
+    },
+    { name: "worker shutdown", end: (s) => { s.r.shutdown(); return new Error("shutdown fixture"); } },
+    { name: "credential-switch capture", status: "credential_switch", end: () => new CredentialSwitchSignal() },
+  ];
+  for (const sink of sinks) {
+    it(`${sink.name}: the held commit is uploaded unheld, never judged, and the recovery is reported after the confirmation`, async () => {
+      let verdicts: { calls: () => number } | undefined;
+      let sha = "";
+      let flight: Scene["f"] | undefined;
+      const res = await scenario({ tickRig: true, ...(sink.claim ? { claim: sink.claim } : {}) }, async (s) => {
+        sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+        s.elapse();
+        assert.equal(await s.tick(), "closing_directive_pending");
+        assert.deepEqual(s.uploads, []);
+        verdicts = countVerdicts(s);
+        flight = s.f;
+        s.endWith(sink.end(s));
+      });
+      assert.ok(sink.status === undefined || api.states.some((st) => st.runId === res.runId && st.body.status === sink.status),
+        `${sink.name}: reached ${sink.status}: ${JSON.stringify(api.states.filter((st) => st.runId === res.runId).map((st) => st.body.status))}`);
+      assert.deepEqual(res.uploads, [sha], `${sink.name} published the held commit`);
+      assert.equal(verdicts!.calls(), 0, `${sink.name} never consults the closing check`);
+      assert.ok(flight!.closingDirective.uploadedTips.includes(sha), "the sink upload is recorded");
+      assert.equal(flight!.closingDirective.attempts, 0, "no reword turn was spent");
+      const feed = feedOf(res.runId);
+      assert.equal(lines(feed, /checkpoint publish withheld: closing_directive/).length, 1, JSON.stringify(feed));
+      assert.deepEqual(lines(feed, /lifted|reword requested/), [], "a sink upload leaves no lifted line and no turn");
+      assert.equal(lines(feed, /checkpoint publishing recovered — published to origin/).length, 1, JSON.stringify(feed));
+    });
+  }
+
+  // The capture-first wall park the executor requests mid-body publishes through the shared hold capture, unheld.
+  // (The iteration park needs a negotiated protocol feature the harness claim does not carry: not drivable here.)
+  const parks: Array<{ name: string; call: (s: Scene) => Promise<unknown> }> = [
+    { name: "wall park", call: (s) => s.ctx.parkForWall!({ completedCount: 1, total: 2 }) },
+  ];
+  for (const park of parks) {
+    it(`${park.name}: the held commit is uploaded unheld and never judged`, async () => {
+      let verdicts: { calls: () => number } | undefined;
+      let sha = "";
+      await scenario({ tickRig: true }, async (s) => {
+        sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+        s.elapse();
+        assert.equal(await s.tick(), "closing_directive_pending");
+        verdicts = countVerdicts(s);
+        const outcome = await park.call(s);
+        assert.equal(outcome, "parked");
+        assert.deepEqual(s.uploads, [sha], `${park.name} published the held commit (outcome ${String(outcome)})`);
+        assert.equal(verdicts.calls(), 0, `${park.name} never consults the closing check`);
+        assert.equal(s.f.closingDirective.attempts, 0);
+        assert.deepEqual(lines(await s.feed(), /lifted|reword requested/), []);
+        s.result.pausedAt = { completedCount: 1, total: 2 };
+      });
+    });
+  }
 });
 
 /** A Codex-style execution safety: `withBoundary` runs the checkpoint inside a permit, children spawn for real. */
@@ -156,6 +236,11 @@ describe("Codex in-permit milestone (#5042, T16)", () => {
         assert.notEqual(s.uploads[0], real, "the upload is the overlay commit");
         assert.equal(gitIn(s.f.barePath, ["rev-list", "--parents", "-n", "1", s.uploads[0]!]).split(" ").at(-1), real, "over the real tip");
         assert.equal(proofs.inPermit(), 0);
+        // An overlay-only upload records the overlay tip AND the raw source SHA it was built over, so the
+        // unpublished proof recognises the real commit as published too (T19).
+        const recorded = s.f.closingDirective.uploadedTips;
+        assert.ok(recorded.includes(s.uploads[0]!), "the overlay tip is recorded");
+        assert.ok(recorded.includes(real), "the raw source SHA is recorded alongside the overlay tip");
         assert.deepEqual(lines(await s.feed(), /closing|withheld|lifted/), []);
       });
       assert.equal(proofs.total(), 0, "a clean candidate never reaches the proof");
@@ -201,6 +286,46 @@ describe("Codex in-permit milestone (#5042, T16)", () => {
     assert.ok(soft > 0, "the soft deadline was armed");
     assert.ok(seen.some((c) => c.name === "packFloorFor") && seen.some((c) => c.name === "closingScanMessages"), JSON.stringify(seen));
     for (const c of seen) assert.ok(c.deadlineAt <= soft, `${c.name} deadline ${c.deadlineAt - soft}ms past the soft deadline`);
+  });
+
+  it("a soft deadline that expires during the closing detection of a permit milestone is the existing soft-deadline outcome: nothing is uploaded and the closing state is untouched", async () => {
+    advanceWorkflow("base");
+    const permit = { now: false };
+    const g = git as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    const real = g.closingScanMessages!.bind(git);
+    let fire: (() => void) | undefined;
+    let expiries = 0;
+    const { logger, lines: logged } = recordingLogger();
+    try {
+      await scenario({
+        claim: githubRepo(), github: true, safety: codexSafety(permit), tickRig: true, logger,
+        hooks: {
+          armSoftDeadline: (f: () => void) => { fire = f; return { deadlineAt: Date.now() + 600_000, cancel: () => undefined }; },
+        },
+      }, async (s) => {
+        const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+        advanceWorkflow("advanced");
+        // The soft budget runs out while the closing scan of the milestone candidate is reading.
+        g.closingScanMessages = async (...a) => { expiries++; fire!(); return real(...a); };
+        await s.ctx.checkpoint!({ reap: true, progress });
+        g.closingScanMessages = real;
+        assert.equal(expiries, 1, "the closing detection ran inside the permit and the soft deadline fired during it");
+        const warned = logged.filter((l) => /closing-directive check failed/.test(String((l as { msg?: string }).msg)));
+        assert.deepEqual(warned, [], "the soft deadline is rethrown, never swallowed as a failed closing check");
+        assert.deepEqual(s.uploads, [], "nothing was uploaded");
+        const feed = await s.feed();
+        assert.equal(lines(feed, /checkpoint publish skipped: soft deadline/).length, 1, JSON.stringify(feed));
+        assert.deepEqual(lines(feed, /closing|withheld|lifted|reword/), [], "no closing line: the soft deadline is not a closing outcome");
+        assert.equal(s.f.closingDirective.trigger, undefined);
+        assert.equal(s.f.closingDirective.attempts, 0);
+        assert.ok(!s.f.closingDirective.released.has(sha), "nothing was released");
+        // The run goes on: the out-of-permit tick still finds and holds the commit.
+        s.elapse();
+        assert.equal(await s.tick(), "closing_directive_pending");
+      });
+    } finally {
+      g.closingScanMessages = real;
+    }
   });
 
   it("a flagged milestone is deferred out of the permit with no proof work in it, and the next tick holds it", async () => {

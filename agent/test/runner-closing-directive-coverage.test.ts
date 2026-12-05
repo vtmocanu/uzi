@@ -5,7 +5,7 @@ import { describe, it } from "node:test";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { git, installHarness } from "./runner-harness.js";
+import { api, git, installHarness } from "./runner-harness.js";
 import { CheckpointSoftDeadlineError } from "../src/git.js";
 import { SecretRemediationStoppedError } from "../src/executor.js";
 import { CheckpointUnsafeCleanupError, GitBoundaryAbortError } from "../src/checkpoint-stop.js";
@@ -54,6 +54,30 @@ describe("rewritten published tip, completed finalize, precedence and owed pins 
       assert.equal((await s.done()).action, "proceed");
     });
     assert.equal(res.status, "completed");
+  });
+
+  it("T4 (one scenario): the reworded SHA's done checkpoint is confirmed AND the declared non-closing finalize completes", async () => {
+    const res = await scenario({
+      follow: true,
+      claim: { config: { non_closing: { reason: "Human acceptance pending" } } },
+      result: { nonClosing: { reason: "Human acceptance pending" } },
+    }, async (s) => {
+      const flagged = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+      assert.equal((await s.done()).action, "remediate");
+      const fixed = amend(s.ctx.worktreePath, REFS(s.iid));
+      assert.notEqual(fixed, flagged);
+      assert.equal((await s.done()).action, "proceed");
+      s.elapse();
+      await s.ctx.checkpoint!({ reap: true, sink: "done_checkpoint" });
+      assert.deepEqual(s.uploads, [fixed], "only the reworded SHA was uploaded");
+      assert.ok(s.f.closingDirective.uploadedTips.includes(fixed), "the confirmed upload of the reworded SHA is recorded");
+      assert.equal(s.f.lastCheckpointRefTip, fixed, "the checkpoint ref advanced to the reworded SHA on a confirmed publish");
+      assert.ok(!s.f.closingDirective.uploadedTips.includes(flagged), "the closing SHA never left the worker");
+      assert.deepEqual(lines(await s.feed(), /lifted|withheld/), []);
+    });
+    assert.equal(res.status, "completed", "the non-closing finalize completed (no publication-time refusal)");
+    const failed = api.states.find((st) => st.runId === res.runId && st.body.status === "failed");
+    assert.equal(failed, undefined);
   });
 
   // A GitHub-PAT-shaped value the test scanner flags, assembled at runtime (never a literal token).

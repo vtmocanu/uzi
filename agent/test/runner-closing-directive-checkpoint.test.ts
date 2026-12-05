@@ -2,7 +2,7 @@
 // checkpoint publish, through the real runner (real git, real mid-turn tick, real consumer seams).
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { git } from "./runner-harness.js";
+import { api, git, input } from "./runner-harness.js";
 import { installHarness } from "./runner-harness.js";
 import { CLOSING_HOLD_MAX_MS, CLOSING_HOLD_MAX_PUBLISHES } from "../src/closing-directive-remediation.js";
 import { CLOSING, CONFIRMED, REFS, amend, commitMsg, lines, scenario } from "./runner-closing-directive-fixture.js";
@@ -137,6 +137,35 @@ describe("closing directive flagged before the first routine checkpoint publish 
     });
   });
 
+  it("T22 (pending hold first): a routine tick holds and arms the trigger, the done gate defers, and the done checkpoint releases it with done_boundary and publishes", async () => {
+    await scenario({ tickRig: true }, async (s) => {
+      const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+      s.elapse();
+      assert.equal(await s.tick(), "closing_directive_pending");
+      assert.deepEqual(s.f.closingDirective.trigger?.shas, [sha], "the hold armed the trigger");
+      assert.deepEqual(s.uploads, []);
+      const real = git.closingScanMessages.bind(git);
+      // The done gate's own detection cannot read (a non-boundary failure): it defers and keeps the trigger.
+      git.closingScanMessages = async () => { throw new Error("transient"); };
+      try {
+        assert.equal((await s.done()).action, "proceed", "the deferred done gate proceeds");
+      } finally {
+        git.closingScanMessages = real;
+      }
+      assert.deepEqual(s.f.closingDirective.trigger?.shas, [sha], "a deferral keeps the pending hold");
+      assert.equal(s.f.closingDirective.attempts, 0);
+      assert.deepEqual(s.uploads, []);
+      s.elapse();
+      await s.ctx.checkpoint!({ reap: true, sink: "done_checkpoint" });
+      assert.deepEqual(s.uploads, [sha], "the done checkpoint never holds");
+      const feed = await s.feed();
+      assert.equal(lines(feed, /checkpoint withholding lifted.*\(done_boundary\)/).length, 1, JSON.stringify(feed));
+      assert.equal(s.f.closingDirective.trigger, undefined, "the release cleared the trigger");
+      assert.ok(s.f.closingDirective.released.has(sha));
+      assert.equal(lines(feed, /checkpoint publishing recovered — published to origin/).length, 1, JSON.stringify(feed));
+    });
+  });
+
   it("T21: a release line never claims a publish; failure, skip and the later confirmation use the existing lines", async () => {
     for (const failing of [{ ok: false, httpStatus: 503 }, { ok: true, body: { published: false, ref: "x", skipped: "not_descendant" } }]) {
       // The upload keeps failing (a 5xx is retried within one logical upload) until the test confirms it,
@@ -229,6 +258,91 @@ describe("hold budget (#5042)", () => {
     names.forEach((k, i) => { g[k] = (...a) => { n++; return reals[i]!(...a); }; });
     return { n: () => n, restore: () => names.forEach((k, i) => { g[k] = reals[i]!; }) };
   }
+
+  it("T14 (cleared trigger): after the boundary cleared the trigger, a new hit is released by the done CHECKPOINT with done_boundary, not by a tick", async () => {
+    await scenario({ tickRig: true }, async (s) => {
+      const first = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+      s.elapse();
+      assert.equal(await s.tick(), "closing_directive_pending");
+      s.elapse(CLOSING_HOLD_MAX_MS);
+      assert.equal((await s.midRun()).action, "proceed");
+      assert.equal(s.f.closingDirective.trigger, undefined, "the boundary cleared the trigger");
+      const second = commitMsg(s.ctx.worktreePath, "b.txt", CLOSING(s.iid));
+      assert.equal((await s.done()).action, "proceed", "the spent budget gives the done gate no turn");
+      assert.equal(s.f.closingDirective.attempts, 0);
+      s.elapse();
+      await s.ctx.checkpoint!({ reap: true, sink: "done_checkpoint" });
+      assert.deepEqual(s.uploads, [second], "the done checkpoint published the new hit's tip");
+      const feed = await s.feed();
+      const lifted = lines(feed, /checkpoint withholding lifted/);
+      assert.ok(lifted.some((t) => t.includes(first.slice(0, 12)) && /\(hold_budget\)/.test(t)), JSON.stringify(lifted));
+      const done = lifted.filter((t) => /\(done_boundary\)/.test(t));
+      assert.equal(done.length, 1, JSON.stringify(lifted));
+      assert.ok(done[0]!.includes(second.slice(0, 12)));
+      assert.ok(s.f.closingDirective.released.has(second));
+    });
+  });
+
+  it("T14 (clarification wait): a routine checkpoint before a clarification question, then only ticks while the run waits, spend the budget in 6 held publishes", async () => {
+    await scenario({ tickRig: true, claim: { config: { question_timeout_seconds: 3600 } } }, async (s) => {
+      const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+      // The executor's checkpoint before it asks: held (publish 1).
+      s.elapse();
+      await s.routine();
+      assert.deepEqual(s.uploads, []);
+      assert.equal(s.f.closingDirective.heldPublishes, 1);
+      // The question parks the run; the run is now waiting for the human with no mid-run seam.
+      let parked = false;
+      api.onState(s.f.runId, (body) => { if (body.status === "awaiting_input" && body.open_question_id) parked = true; });
+      const asking = s.ctx.askUser!([{ question: "which one?", header: "Q1" }]);
+      for (let i = 0; i < 200 && !parked; i++) await new Promise((r) => setTimeout(r, 25));
+      assert.ok(parked, "the run parked for the question");
+      for (let held = 2; held <= CLOSING_HOLD_MAX_PUBLISHES; held++) {
+        s.elapse();
+        assert.equal(await s.tick(), "closing_directive_pending", `hold ${held} while waiting`);
+      }
+      assert.equal(s.f.closingDirective.heldPublishes, CLOSING_HOLD_MAX_PUBLISHES);
+      assert.deepEqual(s.uploads, []);
+      s.elapse();
+      assert.equal(await s.tick(), "published", "the budget is spent while the run waits: lifted with hold_budget");
+      assert.deepEqual(s.uploads, [sha]);
+      assert.match((await s.feed()).join("\n"), /\(hold_budget\)/);
+      const qid = api.states.filter((st) => st.runId === s.f.runId && st.body.status === "awaiting_input").at(-1)!.body.open_question_id!;
+      api.setInputs(s.f.runId, [input("answer", JSON.stringify({ question_id: qid, answers: ["a"] }))]);
+      assert.equal((await asking).kind, "answer");
+    });
+  });
+
+  it("T14 (surviving tick process): with an expired budget, step 0 still releases at the mid-run seam although tickSurvivorsRemain is true", async () => {
+    let alive = false;
+    await scenario({ tickRig: true, hooks: { tickSpawn: { groupAlive: () => alive } } }, async (s) => {
+      const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+      s.elapse();
+      assert.equal(await s.tick(), "closing_directive_pending");
+      s.f.survivingTickGroups = [{ pgid: 424_242, identity: undefined, killConfirmed: true }];
+      alive = true;
+      assert.equal((s.r as unknown as { tickSurvivorsRemain: (f: unknown) => boolean }).tickSurvivorsRemain(s.f), true, "a tick process survives");
+
+      // Control: with the budget unspent the survivor defers the consumer and keeps the trigger.
+      assert.equal((await s.midRun()).action, "proceed");
+      assert.ok(s.f.closingDirective.trigger, "the survivor deferred the unspent-budget consumer");
+      assert.equal(s.f.closingDirective.attempts, 0);
+      assert.deepEqual(lines(await s.feed(), /lifted/), []);
+
+      // Spent budget: step 0 runs before the survivor deferral.
+      s.elapse(CLOSING_HOLD_MAX_MS);
+      assert.equal((await s.midRun()).action, "proceed");
+      assert.equal(s.f.closingDirective.trigger, undefined);
+      assert.ok(s.f.closingDirective.released.has(sha));
+      assert.equal(s.f.closingDirective.attempts, 0);
+      assert.equal((s.r as unknown as { tickSurvivorsRemain: (f: unknown) => boolean }).tickSurvivorsRemain(s.f), true, "the survivor was still there");
+      const lifted = lines(await s.feed(), /checkpoint withholding lifted/);
+      assert.equal(lifted.length, 1, JSON.stringify(lifted));
+      assert.match(lifted[0]!, /\(hold_budget\)/);
+      alive = false;
+      s.f.survivingTickGroups = [];
+    });
+  });
 
   it("T14c: step 0 is first and unconditional: a spent budget lifts with hold_budget before any git read, whatever evaluation would say", async () => {
     await scenario({ tickRig: true }, async (s) => {
