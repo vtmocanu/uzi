@@ -339,6 +339,9 @@ exact approval of the plan the worker implements. This is identical on the base 
 here; it is raised for owner review under the plan's C1 stop-and-escalate rule rather than folded
 into this slice.
 
+C1-b is closed by the 2026-12-05 amendment below (#4939); the text above is kept as history of
+the gap.
+
 ### Not built (why #4158 stays open)
 
 - Revise preparation at the handoff: revise keeps precedence and ends in a custody stop.
@@ -352,6 +355,52 @@ into this slice.
 - Worker-memory receipt continuations, fresh resumes, eval trials, flights without an in-place
   credential route, and a reclaim on a different worker (no retained journal there) keep today's
   behaviour.
+
+### Amendment 2026-12-05: confirmed running before implementing an approved gate (#4939)
+
+After a human approve on a Claude cross-checked plan gate (`plan_cross_check_gated` or
+`plan_cross_check_required`, not auto-approved, not Codex-bound), no implementation provider turn
+starts until the worker holds a confirmed `running`. This covers the first-flight gate and the
+legacy resumed-gate route, including the C1 readopted row, and closes C1-b above.
+
+- **The proof.** The flagged S2 report (`require_no_switch_pending: true`, the #4158 fence) is
+  refused 409 `switch_pending` under the run-row lock while a credential switch is pending at the
+  generation. Its applied ACK carries the transaction-derived LeadReconciliation, which must match
+  this gate's own applied `awaiting_approval` reconciliation: claim generation, presentation id, gate
+  revision, payload digest, current plan sha256, and `plan_cross_check_settled` true. The worker
+  compares against the server's presentation-time capture and does not hash the plan locally.
+- **Where.** `gatePlan`'s settle is the shared boundary (precedent: the witness revise arm). An
+  implementation-admission latch on the flight is deferred behind a credential switch that refused
+  or interrupted the approve's APPLIED receipt, then confirmed at the implement loop top in
+  `reportIteration`. A pre-launch guard `admitImplementationTurn` in the SDK executor's `driveTurn`
+  (implement phase, after the tool refresh, nothing awaited before `startTurn`) serves a pending
+  switch for this generation in place, or refuses while the latch is pending. Only flights whose
+  latch was ever armed are affected.
+- **Answer mapping.** Local cancel, claim fence, shutdown and pause/stale lifecycle aborts keep their
+  arms. Refusal-ACK fields are read only when the ACK names this run with a readable status:
+  stale claim raises `StaleClaimError` (wall: server wall park); cancelled takes the cancel arm;
+  paused with `budget_exhausted` is a server wall park; paused with no hold reason is an owner
+  pause; completed or failed takes the terminal-ACK stop. Everything else stops in retained recovery
+  (`ApprovedRunningUnconfirmedStop`): `switch_pending`, an untyped 409, a 400 from an older API, 404,
+  transport exhaustion, an unreadable ACK, a failed proof, and a credential switch after the approve
+  applied. That stop reports no failure, starts no provider turn, keeps the clone, session and hold,
+  and installs no custody. A paused ACK with a non-budget hold reason is deliberately this retained
+  stop. A non-switch receipt failure keeps the existing receipt arm (the run is reported failed), at
+  settle and at the loop top alike; an uncertain receipt give-up therefore also ends failed here,
+  unlike the #4158 handoff's custody stop.
+- **First-flight behaviour change (maintainer decision 2026-12-02).** A refused `running` after an
+  applied approve now stops the run with work kept instead of starting one implementation turn.
+- **Switch boundary.** The guard covers every switch the worker has received before launch. A stamp
+  committed after the confirmed `running` but not yet delivered at launch is an ordinary mid-turn
+  switch served in place (ADR-4201); no worker-only check closes that race.
+- **Crash model (process crash only; no storage or power-loss claim).** A crash before the approve's
+  APPLIED commit: reclaim re-presents the gate. A crash after APPLIED and before S2 commits, or with
+  S2 committed and its ACK lost: the next claim resumes approved and is gated only by its first
+  `running` (residual).
+- **Residuals.** Repeated stops are not proven bounded (requeue bound; #4891). An API without the S2
+  fence and reconciliation stops every approved cross-checked gate, so roll the API first. Codex-bound
+  leads are unchanged. A `plan_approved === true` reclaim skips the gate. The semantic route is
+  included and fails closed without proof.
 
 ## Alternatives considered
 
