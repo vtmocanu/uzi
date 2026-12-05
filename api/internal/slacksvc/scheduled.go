@@ -94,9 +94,9 @@ const (
 	// test runs in Go over every page, so the page size bounds one read, never the owners considered.
 	schedDigestPage = 200
 	// schedDigestTZRefreshes is how many background zone fetches (users.info) one digest scan may
-	// start. Each fetch is bounded by tzLazyTimeout, well inside schedTickEvery, so this also bounds
-	// how many run at once from the scan; the owners past it are still scanned for a due digest and
-	// refreshed on a later tick.
+	// start. It bounds the burst one scan admits, not how many run at once: a slow scan's fetches can
+	// still be in flight when the next scan starts (each is bounded by tzLazyTimeout). The owners past
+	// it are still scanned for a due digest and refreshed on a later scan.
 	schedDigestTZRefreshes = 10
 	// schedStaleSecs is how old an in-flight claim of this boot must be (database clock) before
 	// recovery resolves it as one no live sender holds.

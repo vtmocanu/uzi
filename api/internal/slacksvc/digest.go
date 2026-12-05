@@ -319,14 +319,17 @@ func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
 		return
 	}
 	if content.empty {
-		// The slot passed the lateness check above before the reads, and the reads can cross the cutoff:
-		// a slot already past it is recorded late (as any other slot read that late is), not empty.
-		if n.now().After(due.Add(digestLateAfter)) {
-			n.finishDigestLate(ctx, id, ev, due)
+		// The settings are re-read first: a digest turned off or moved during the reads is released
+		// unsent, not finalized. The slot passed the lateness check above before the reads, and the reads
+		// can cross the cutoff: a slot past it under the fresh due time is recorded late (as any other
+		// slot read that late is), not empty.
+		freshDue, owed := n.digestStillOwed(ctx, ev.owner, date)
+		if !owed {
+			n.releaseDigestUnsent(ctx, id)
 			return
 		}
-		if !n.digestStillOwed(ctx, ev.owner, date) {
-			n.releaseDigestUnsent(ctx, id)
+		if n.now().After(freshDue.Add(digestLateAfter)) {
+			n.finishDigestLate(ctx, id, ev, freshDue)
 			return
 		}
 		s.finish(ctx, "skipped empty", func(c context.Context) (int32, error) {
@@ -344,17 +347,18 @@ func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
 			}
 		}
 	}
-	// The digest may have been turned off, or its time moved, during the claim, the reads and the wait:
-	// re-read and give the attempt back unsent, releasing the owned rows, so nothing posts after the
-	// owner changed it.
-	if !n.digestStillOwed(ctx, ev.owner, date) {
+	// The digest may have been turned off, or its time or zone changed, during the claim, the reads and
+	// the wait: re-read and give the attempt back unsent, releasing the owned rows, so nothing posts
+	// after the owner turned it off, and the cutoff below uses the due time under the current settings.
+	freshDue, owed := n.digestStillOwed(ctx, ev.owner, date)
+	if !owed {
 		n.releaseDigestUnsent(ctx, id)
 		return
 	}
 	// PRD D9: the cutoff is checked here, immediately before the claim is marked started; the check
 	// that follows reads no clock and makes no call.
-	if n.now().After(due.Add(digestLateAfter)) {
-		n.finishDigestLate(ctx, id, ev, due)
+	if n.now().After(freshDue.Add(digestLateAfter)) {
+		n.finishDigestLate(ctx, id, ev, freshDue)
 		return
 	}
 	if content.overflow > 0 && content.overflowID == uuid.Nil {
@@ -382,17 +386,17 @@ func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
 	})
 }
 
-// digestStillOwed re-reads the owner's settings and reports whether the slot of date is still owed:
-// the digest is on, the slot's due instant under the current time and zone is not after now, and the
-// time was not changed after it. A failed read gives the defaults, which have no digest, so it is not
-// owed: an unreadable setting never sends.
-func (n *Notifier) digestStillOwed(ctx context.Context, owner uuid.UUID, date civilDate) bool {
+// digestStillOwed re-reads the owner's settings and reports the slot's due instant under the current
+// time and zone, and whether the slot of date is still owed: the digest is on, that instant is not
+// after now, and the time was not changed after it. A failed read gives the defaults, which have no
+// digest, so it is not owed: an unreadable setting never sends.
+func (n *Notifier) digestStillOwed(ctx context.Context, owner uuid.UUID, date civilDate) (time.Time, bool) {
 	dg := n.viewFor(ctx, owner)().digest
 	if !dg.on {
-		return false
+		return time.Time{}, false
 	}
 	due := localInstant(date, dg.atMin/60, dg.atMin%60, dg.loc)
-	return !due.After(n.now()) && due.After(dg.setAt)
+	return due, !due.After(n.now()) && due.After(dg.setAt)
 }
 
 // releaseDigestUnsent gives a claimed digest's attempt back and releases its owned rows with no
