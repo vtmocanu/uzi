@@ -105,11 +105,6 @@
       "note": "CPU budget the worker sets for Go processes"
     },
     {
-      "value": "RUST_MIN_STACK",
-      "invariant": "harness_control",
-      "note": "default stack size for threads spawned by the Rust runtime in Codex"
-    },
-    {
       "value": "GOFLAGS",
       "invariant": "harness_control",
       "note": "Go build flags the worker sets"
@@ -1283,6 +1278,24 @@
       "harness": "codex",
       "decision": "denied",
       "reason": "provider credential selection for Codex; denied by the OPENAI_ prefix"
+    },
+    {
+      "name": "RUST_MIN_STACK",
+      "harness": "codex",
+      "decision": "allowed",
+      "reason": "used by Rust builds and tests to size thread stacks; the Codex app-server uses a worker-owned environment without run variables"
+    },
+    {
+      "name": "AWS_RETRY_MODE",
+      "harness": "codex",
+      "decision": "allowed",
+      "reason": "read by the aws-config defaults in both Codex 0.171.0 and 0.172.0; the app-server uses a worker-owned environment without run variables"
+    },
+    {
+      "name": "AWS_SDK_UA_APP_ID",
+      "harness": "codex",
+      "decision": "allowed",
+      "reason": "read by the aws-config defaults in both Codex 0.171.0 and 0.172.0; the app-server uses a worker-owned environment without run variables"
     },
     {
       "name": "NO_COLOR",

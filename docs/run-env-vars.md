@@ -362,8 +362,7 @@ denied:
   `API_TIMEOUT_MS`, `MAX_THINKING_TOKENS`, `MAX_MCP_OUTPUT_TOKENS`,
   `NODE_INSPECTOR_IPC`, `VSCODE_INSPECTOR_OPTIONS`, `API_FORCE_IDLE_TIMEOUT`,
   `ENABLE_TOOL_SEARCH`, `SLASH_COMMAND_TOOL_CHAR_BUDGET`, `AUTOMODE_DECISION_LOG`,
-  `NODE_USE_SYSTEM_CA`, `SANDBOX_RUNTIME`, `SANDBOX_OFFICE_PDF_SEND`,
-  `RUST_MIN_STACK` (the default stack size for threads spawned by Codex), and
+  `NODE_USE_SYSTEM_CA`, `SANDBOX_RUNTIME`, `SANDBOX_OFFICE_PDF_SEND`, and
   `_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL` (a
   provider selector whose leading underscore escapes the `CLAUDE_` prefix).
 - Telemetry switches the Claude CLI reads outside the denied prefixes:
@@ -385,8 +384,11 @@ denied:
 
 Allowed: `DATABASE_URL`, cloud credentials such as `AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` and `GOOGLE_APPLICATION_CREDENTIALS`,
-`NPM_TOKEN`, `GRADLE_OPTS`, `DOCKER_AUTH_CONFIG`, `NO_COLOR`. The bullets above
-are examples; the full list is `fixtures/run-env/name-rules.json`.
+`NPM_TOKEN`, `GRADLE_OPTS`, `DOCKER_AUTH_CONFIG`, and `NO_COLOR`.
+`RUST_MIN_STACK`, `AWS_RETRY_MODE`, and `AWS_SDK_UA_APP_ID` are available to
+repository commands. The Codex app-server starts with a worker-owned
+environment that excludes run variables. The full rules and reviewed
+overlaps are in `fixtures/run-env/name-rules.json`.
 
 Saving or enabling a variable checks the full list. **Disable** and **Delete**
 check only the name's shape, so a stored variable whose name a later rule denies

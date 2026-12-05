@@ -41,7 +41,6 @@ var deniedNames = []deniedRule{
 	{"DOCKER_CERT_PATH", "network_wiring", "Docker endpoint TLS wiring"},
 	{"BUILDKIT_HOST", "network_wiring", "BuildKit endpoint the worker provisions"},
 	{"GOMAXPROCS", "harness_control", "CPU budget the worker sets for Go processes"},
-	{"RUST_MIN_STACK", "harness_control", "default stack size for threads spawned by the Rust runtime in Codex"},
 	{"GOFLAGS", "harness_control", "Go build flags the worker sets"},
 	{"GOTMPDIR", "managed_dirs", "Go temporary directory the worker manages"},
 	{"GOMODCACHE", "managed_dirs", "Go module cache the worker manages"},
