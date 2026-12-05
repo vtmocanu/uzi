@@ -582,6 +582,28 @@ func (p *HomePublisher) bindFailed(err error) (noToken bool) {
 	return false
 }
 
+// installDeferredUntil reports whether a bind error is a rate-limited install discovery and, if so,
+// the instant before which the poster makes no discovery call. The publisher waits that instant out
+// (plus a millisecond) without counting a failure or warning.
+func installDeferredUntil(err error) (time.Time, bool) {
+	var d *homeInstallDeferredError
+	if errors.As(err, &d) {
+		return d.until, true
+	}
+	return time.Time{}, false
+}
+
+// installDeferredWake is installDeferredUntil for a job: when err is a rate-limited discovery it
+// logs at Debug (no warning, no failure) and returns the wake, a millisecond past the deadline.
+func (p *HomePublisher) installDeferredWake(err error) (time.Time, bool) {
+	until, ok := installDeferredUntil(err)
+	if !ok {
+		return time.Time{}, false
+	}
+	p.log.Debug("slacksvc: home installation discovery rate limited", "error", Redact(err.Error()))
+	return until.Add(time.Millisecond), true
+}
+
 // installChanged resets everything keyed by Slack id (hashes, spacing, fingerprints, the viewer index
 // and the permalink cache) and the delivery verifier's DM cache, which are only valid for the
 // installation they were filled under. The re-check queue and any running sweep belong to the old
@@ -861,6 +883,11 @@ func (p *HomePublisher) clearInline(ctx context.Context, b *homeBind, slackID st
 func (p *HomePublisher) runClear(ctx context.Context, c *homeClear) {
 	b, err := p.bind(ctx)
 	if err != nil {
+		if at, ok := p.installDeferredWake(err); ok {
+			// Not a failure: like the budget-wake path the clear waits with its count reset.
+			p.requeueClear(c, at, false)
+			return
+		}
 		if p.bindFailed(err) {
 			// No bot token: the clear stays queued (a token may be added later), a wake per interval
 			// and no failure counted.
@@ -914,6 +941,11 @@ func (p *HomePublisher) runOwner(ctx context.Context, j *homeOwnerJob) {
 	backoff := func() { retry(p.now().Add(homeBackoffDelay(j.fails)), j.fails+1) }
 	b, err := p.bind(ctx)
 	if err != nil {
+		if at, ok := p.installDeferredWake(err); ok {
+			// The owner job has no non-failure reset path, so it keeps its count.
+			retry(at, j.fails)
+			return
+		}
 		if p.bindFailed(err) {
 			// No bot token: the owner key stays queued (a token may be added later), a wake per
 			// interval and no failure counted.
@@ -964,6 +996,10 @@ func deferAttempt(at time.Time) homeAttempt { return homeAttempt{next: homeNextD
 func (p *HomePublisher) runOpen(ctx context.Context, o *homeOpenJob) {
 	b, err := p.bind(ctx)
 	if err != nil {
+		if at, ok := p.installDeferredWake(err); ok {
+			p.deferOpen(o, at)
+			return
+		}
 		if p.bindFailed(err) {
 			return // no bot token: opens arrive only over the socket, which needs one; drop it
 		}
@@ -1396,6 +1432,10 @@ func (p *HomePublisher) runPassJob(ctx context.Context) {
 func (p *HomePublisher) pass(ctx context.Context) {
 	b, err := p.bind(ctx)
 	if err != nil {
+		if at, ok := p.installDeferredWake(err); ok {
+			p.sweepRetryAt = at // a rate limit is not a read failure: sweepFails stays
+			return
+		}
 		if p.bindFailed(err) {
 			// No bot token: not a read error (no backoff, sweepFails unchanged); look again in a
 			// whole interval. runPassJob made the sweep, so sweepRetryAt is what passDue reads.

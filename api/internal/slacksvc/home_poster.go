@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/slack-go/slack"
 )
@@ -64,7 +65,11 @@ const installKeyCacheMax = 8
 // returns a fresh client for the token just read.
 //
 // auth.test and bots.info are not registered with the admission budget (no registered method fits
-// them): they are rare, because the answer is cached for as long as the token stays the same.
+// them): they are rare, because the answer is cached for as long as the token stays the same. Their
+// 429 is held per token digest instead: a rate limit from either call records the Retry-After
+// deadline, and until it passes InstallClient makes no Slack call and returns a
+// *homeInstallDeferredError (the publisher waits the deadline out without counting a failure). Any
+// other discovery error records no hold.
 func (p *slackPoster) InstallClient(ctx context.Context) (*homeClient, string, error) {
 	tok, err := p.token(ctx)
 	if err != nil {
@@ -76,14 +81,27 @@ func (p *slackPoster) InstallClient(ctx context.Context) (*homeClient, string, e
 
 	p.installMu.Lock()
 	key, ok := p.installKeys[digest]
+	var held time.Time
+	if !ok {
+		if until, waiting := p.installWait[digest]; waiting {
+			if p.clock().Before(until) {
+				held = until
+			} else {
+				delete(p.installWait, digest)
+			}
+		}
+	}
 	p.installMu.Unlock()
 	if ok {
 		return c, key, nil
 	}
+	if !held.IsZero() {
+		return nil, "", &homeInstallDeferredError{until: held, err: errors.New("slack install discovery held by an earlier rate limit")}
+	}
 
 	auth, err := api.AuthTestContext(ctx)
 	if err != nil {
-		return nil, "", fmt.Errorf("slack auth.test: %w", err)
+		return nil, "", p.discoveryFailed(digest, "slack auth.test", err)
 	}
 	if auth.TeamID == "" {
 		return nil, "", errors.New("slack auth.test returned no team id")
@@ -93,7 +111,7 @@ func (p *slackPoster) InstallClient(ctx context.Context) (*homeClient, string, e
 	}
 	bot, err := api.GetBotInfoContext(ctx, slack.GetBotInfoParameters{Bot: auth.BotID})
 	if err != nil {
-		return nil, "", fmt.Errorf("slack bots.info: %w", err)
+		return nil, "", p.discoveryFailed(digest, "slack bots.info", err)
 	}
 	if bot == nil || bot.AppID == "" {
 		return nil, "", errors.New("slack bots.info returned no app id")
@@ -110,8 +128,50 @@ func (p *slackPoster) InstallClient(ctx context.Context) (*homeClient, string, e
 		p.installKeys = make(map[[sha256.Size]byte]string)
 	}
 	p.installKeys[digest] = key
+	delete(p.installWait, digest)
 	p.installMu.Unlock()
 	return c, key, nil
+}
+
+// homeInstallDeferredError is an install discovery that Slack rate limited (or that is held by an
+// earlier rate limit): no key was resolved, and nothing should retry before until.
+type homeInstallDeferredError struct {
+	until time.Time
+	err   error
+}
+
+func (e *homeInstallDeferredError) Error() string {
+	return fmt.Sprintf("slack install discovery deferred until %s: %v", e.until.UTC().Format(time.RFC3339), e.err)
+}
+
+func (e *homeInstallDeferredError) Unwrap() error { return e.err }
+
+// discoveryFailed wraps a failed auth.test or bots.info call (what names it). A 429 records the
+// token's hold, from a FRESH clock read taken after the response (receivedAt + Retry-After), and
+// returns the deferral wrapping the Slack error; any other error records nothing and is only wrapped.
+func (p *slackPoster) discoveryFailed(digest [sha256.Size]byte, what string, err error) error {
+	wrapped := fmt.Errorf("%s: %w", what, err)
+	wait, limited := retryAfterOf(err)
+	if !limited {
+		return wrapped
+	}
+	receivedAt := p.clock()
+	until := receivedAt.Add(wait)
+	p.installMu.Lock()
+	defer p.installMu.Unlock()
+	// Prune before insert, so the map holds only unexpired deadlines and needs no capacity bound.
+	for d, t := range p.installWait {
+		if !receivedAt.Before(t) {
+			delete(p.installWait, d)
+		}
+	}
+	if p.installWait == nil {
+		p.installWait = make(map[[sha256.Size]byte]time.Time)
+	}
+	if prev, ok := p.installWait[digest]; !ok || until.After(prev) {
+		p.installWait[digest] = until
+	}
+	return &homeInstallDeferredError{until: until, err: wrapped}
 }
 
 // PublishHomeEmpty publishes blocks as slackUserID's Home with NO hash: Slack applies it
