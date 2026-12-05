@@ -113,6 +113,12 @@ const (
 	// checkEvalProviderClaim takes the organization-funded definition FOR SHARE NOWAIT and then reads the
 	// owner's grant; that check reads no key material. evalOperatorReaderCallOrderPins pins the order.
 	evalTrialClaimFile = "workersvc/eval_trial_claim.go"
+	// evalCredentialFile is the eval candidate freeze and trial admission re-check (issue #4900): the explicit-id
+	// freeze (freezeOperatorCandidate) and the admission check (validateFrozenOperatorCredential) take the
+	// organization-funded definition FOR SHARE and then read grant, custody identity and revision; the selected-source
+	// freeze takes LockSelectedProviderForFreeze and re-reads the source. evalOperatorReaderCallOrderPins pins all
+	// three orders.
+	evalCredentialFile = "evalsvc/credential.go"
 
 	// sharedBothModes is the credential-mode predicate of every admin statement: a shared definition is
 	// per-user-key or organization-funded, and the admin catalogue, cap and edits cover both.
@@ -200,7 +206,7 @@ var visibilityTable = map[string]visEntry{
 		claudeMust: []string{"p.engine = @engine", "@engine::text = 'claude'", "p.scope_owner_id = u.claude_provider_scope_id", "d.scope_owner_id = u.claude_provider_scope_id"},
 		codexMust:  []string{"p.engine = @engine", "@engine::text = 'codex'", "p.scope_owner_id = u.codex_provider_scope_id"},
 		grantAware: true, operatorCustodyReader: true,
-		callers: []string{"workersvc/credential_override.go", "workersvc/provider_source.go"}},
+		callers: []string{evalCredentialFile, "workersvc/credential_override.go", "workersvc/provider_source.go"}},
 	"SetUserProviderSource": {class: classVIS, id: "u.id", codexFrom: "(@engine::text = 'codex' AND EXISTS", exact: exactSQL["SetUserProviderSource"],
 		claudeMust: []string{"p.engine = 'claude'"},
 		codexMust:  []string{"p.engine = 'codex'"},
@@ -212,10 +218,14 @@ var visibilityTable = map[string]visEntry{
 		grantAware: true, callers: []string{"workersvc/run_provider_names.go"}},
 	"ListVisibleProviders": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["ListVisibleProviders"],
 		grantAware: true, callers: []string{"handler/providers.go"}},
-	// evalsvc/credential.go (eval candidate freeze) takes LockModelProviderForShare first, which admits no
-	// operator_key definition, so an organization-funded selection is refused before this grant-aware read.
+	// evalsvc/credential.go (eval candidate freeze) reads a per-user-key or owned definition through this
+	// grant-aware read after LockModelProviderForShare, which admits no operator_key definition. For an explicit
+	// organization-funded id (freezeOperatorCandidate) it is the gate that runs BEFORE any lock: a caller who is not
+	// granted (or no longer) gets no row and is refused as an unknown definition without waiting behind an
+	// administrator's in-flight edit. The freeze takes nothing else from that row; every fact it keeps is read
+	// after the definition lock.
 	"GetVisibleProviderForUse": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["GetVisibleProviderForUse"],
-		grantAware: true, callers: []string{"evalsvc/credential.go", "handler/providers.go", "handler/providers_probe.go", "handler/providers_source.go"}},
+		grantAware: true, callers: []string{evalCredentialFile, "handler/providers.go", "handler/providers_probe.go", "handler/providers_source.go"}},
 	// The select lock (R6): FOR SHARE, the same predicate; the grant and usability are re-read by a separate
 	// statement after it (a locking statement's own predicate sees its pre-wait snapshot).
 	"LockProviderForSelect": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["LockProviderForSelect"],
@@ -304,11 +314,11 @@ var visibilityTable = map[string]visEntry{
 	// at claim, pinned to the exact frozen id, provider and key_rev while enabled (rule (d)); the grant check
 	// is ONE statement, never two reads (rule (e)).
 	"GetOperatorProviderKeyIdentity": {class: classOperatorCustody, caller: claimDecision, exact: exactSQL["GetOperatorProviderKeyIdentity"],
-		must: []string{"WHERE provider_id = @provider_id;"}, callers: []string{claimFile, inheritFile}},
+		must: []string{"WHERE provider_id = @provider_id;"}, callers: []string{evalCredentialFile, claimFile, inheritFile}},
 	"GetOperatorProviderKeyForClaim": {class: classOperatorCustody, caller: claimDecision, exact: exactSQL["GetOperatorProviderKeyForClaim"], ciphertext: true,
 		must: []string{"WHERE id = @id AND provider_id = @provider_id AND key_rev = @key_rev AND disabled_at IS NULL"}, callers: []string{claimFile}},
 	"GetOperatorBindingGrant": {class: classOperatorGrant, caller: claimDecision, exact: exactSQL["GetOperatorBindingGrant"],
-		must: []string{operatorClaimGrantRead}, callers: []string{evalTrialClaimFile, claimFile, inheritFile}},
+		must: []string{operatorClaimGrantRead}, callers: []string{evalCredentialFile, evalTrialClaimFile, claimFile, inheritFile}},
 
 	// identity-only: keyed by an id the caller already holds under a prior visibility check
 	"InsertModelProviderRevision": {class: classIdentity, must: []string{"WHERE p.id = @provider_id"},
@@ -334,28 +344,33 @@ var visibilityTable = map[string]visEntry{
 		callers: []string{"handler/providers.go"}},
 	// workersvc/cross_check_gate_reason.go (PRD #4574 M2 attestation) passes lead.UserID, the lead
 	// run's own owner, to re-derive the checker lane decision; it reads only the owner's selections.
-	// evalsvc/credential.go (#4809) passes the authenticated eval owner to find that owner's selected
-	// provider for a candidate, then reads it through the visibility-checked GetVisibleProviderForUse.
+	// evalsvc/credential.go (#4809) passes the authenticated eval owner to learn which provider that owner has
+	// selected for a candidate (and, at admission, that no provider is selected). That id is only a pointer, read
+	// with no lock: a per-user-key or owned definition is then locked and read through the visibility-checked
+	// GetVisibleProviderForUse, and an organization-funded one is locked by LockSelectedProviderForFreeze and
+	// re-read by GetUserProviderSource (freezeSelectedOperatorCandidate), so no fact the freeze keeps comes from
+	// this read.
 	"GetUserProviderLaneSources": {class: classIdentity, must: []string{"WHERE id = $1"},
-		callers: []string{"evalsvc/credential.go", "workersvc/cross_check_gate_reason.go", "workersvc/harness_resolver.go"}},
+		callers: []string{evalCredentialFile, "workersvc/cross_check_gate_reason.go", "workersvc/harness_resolver.go"}},
 	"GetUserJudgeLanePolicy": {class: classIdentity, must: []string{"WHERE id = $1"},
 		callers: []string{"workersvc/harness_resolver.go"}},
 	// The freeze lock (PRD #4540 R6): FOR SHARE on the definition the caller has SELECTED for the frozen engine,
 	// by identity (id and scope pair from the users row) with no grant term. The grant and key facts are re-read
 	// by GetUserProviderSource in a separate statement once the lock is held (a locking statement's own
-	// predicate sees its pre-wait snapshot); the only caller is the freeze, after the per-user secret lock.
+	// predicate sees its pre-wait snapshot); the callers are the run freeze and the eval candidate's
+	// selected-source freeze (freezeSelectedOperatorCandidate), each after the per-user secret lock.
 	"LockSelectedProviderForFreeze": {class: classIdentity, must: []string{
 		"FOR SHARE OF p", "p.id = CASE @engine::text WHEN 'claude' THEN u.claude_provider_id WHEN 'codex' THEN u.codex_provider_id END",
 		"p.scope_owner_id = CASE @engine::text WHEN 'claude' THEN u.claude_provider_scope_id WHEN 'codex' THEN u.codex_provider_scope_id END",
 		"WHERE u.id = @user_id::uuid", "JOIN model_providers p ON p.engine = @engine",
 		"AND (@engine::text = 'claude' OR p.owner_user_id = u.id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))"},
-		callers: []string{"workersvc/provider_source.go"}},
+		callers: []string{evalCredentialFile, "workersvc/provider_source.go"}},
 	// The operator-mode identity twins of the two per-user-key revision reads and the final decision's definition
 	// fence (PRD #4540 R8, R9): by identity (a NULL owner, the operator mode), no grant term, and the lock
 	// strength of the original (FOR KEY SHARE OF r, and NOWAIT for the finisher). The originals keep their own
 	// predicate and miss an operator revision.
 	"GetOperatorBindingRevision": {class: classIdentity, must: []string{operatorRevisionTwinRead + " FOR KEY SHARE OF r;"},
-		callers: []string{claimFile, inheritFile}},
+		callers: []string{evalCredentialFile, claimFile, inheritFile}},
 	"LockOperatorBindingRevisionForKeyShareNowait": {class: classIdentity, must: []string{operatorRevisionTwinRead + " FOR KEY SHARE OF r NOWAIT;"},
 		callers: []string{claimFile}},
 	"LockOperatorBindingDefinitionForShareNowait": {class: classIdentity, must: []string{
@@ -366,7 +381,7 @@ var visibilityTable = map[string]visEntry{
 	// in-flight revoke) and with no grant term.
 	"LockOperatorBindingDefinitionForInherit": {class: classIdentity, must: []string{
 		"SELECT p.id, p.current_revision, p.retired_at FROM model_providers p WHERE p.id = @id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' FOR SHARE OF p;"},
-		callers: []string{inheritFile}},
+		callers: []string{evalCredentialFile, inheritFile}},
 	// The grantee's user row, locked after the definition (grantCallOrderPins): no row is 404 user_not_found.
 	"LockUserForGrant": {class: classIdentity, must: []string{"FROM users WHERE id = @user_id FOR KEY SHARE"},
 		callers: []string{handlerGrants}},
@@ -1119,10 +1134,23 @@ var definitionCallOrderPins = []callOrderPin{
 // waits for the decision or has committed before it) and only then reads the recipient's grant. The
 // callOrderPin's second slot therefore holds reads here, not writes: a grant read made before the fence can
 // be stale by the time the fence is held. The eval trial claim check pairs the fence with the owner's grant
-// read.
+// read; the candidate freeze and the trial admission re-check pair the waiting form of the fence with the
+// grant, custody identity and revision reads.
 var evalOperatorReaderCallOrderPins = []callOrderPin{
 	{evalTrialClaimFile, "checkEvalProviderClaim", []string{"LockOperatorBindingDefinitionForShareNowait"},
 		[]string{"GetOperatorBindingGrant"}},
+	// The eval candidate's explicit-id freeze and the trial admission re-check take the definition FOR SHARE
+	// (without NOWAIT: neither holds a run lock) and then read the grant, the custody identity and the frozen or
+	// current revision. The explicit-id freeze's grant-aware pre-read (GetVisibleProviderForUse) is a gate and is
+	// deliberately outside these lists, so it may precede the lock.
+	{evalCredentialFile, "freezeOperatorCandidate", []string{"LockOperatorBindingDefinitionForInherit"},
+		[]string{"GetOperatorBindingGrant", "GetOperatorProviderKeyIdentity", "GetOperatorBindingRevision"}},
+	{evalCredentialFile, "validateFrozenOperatorCredential", []string{"LockOperatorBindingDefinitionForInherit"},
+		[]string{"GetOperatorBindingGrant", "GetOperatorProviderKeyIdentity", "GetOperatorBindingRevision"}},
+	// The eval candidate's selected-source freeze locks the selection by identity (no grant term) and only then
+	// re-reads the source, whose grant, key and destination facts are the ones it freezes.
+	{evalCredentialFile, "freezeSelectedOperatorCandidate", []string{"LockSelectedProviderForFreeze"},
+		[]string{"GetUserProviderSource"}},
 }
 
 // TestEvalOperatorReaderCallOrderPinFiresOnProductionReorder runs every evalOperatorReaderCallOrderPins entry
