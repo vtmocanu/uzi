@@ -45,6 +45,21 @@ type slackPoster struct {
 	// home_poster.go). Guarded by installMu.
 	installMu   sync.Mutex
 	installKeys map[[sha256.Size]byte]string
+	// installWait holds, per bot-token digest, the instant before which InstallClient makes no
+	// discovery call because Slack rate limited the last one (its Retry-After). Guarded by
+	// installMu. It has no capacity bound: every insert prunes expired entries and a lookup
+	// deletes the expired entry it finds, so an unexpired deadline is never evicted.
+	installWait map[[sha256.Size]byte]time.Time
+
+	now func() time.Time // nil = time.Now (set by tests)
+}
+
+// clock is the poster's current time.
+func (p *slackPoster) clock() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
 }
 
 // ScheduledPoster is the optional Poster capability the scheduler (quiet-hours summaries, the daily

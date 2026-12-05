@@ -527,6 +527,70 @@ func TestHomeWaitingDropsRowsThatAreNoLongerDecisions(t *testing.T) {
 	}
 }
 
+// The decision read and the Runs read are two reads (#4930): for a run in both, the Runs row (the
+// newer read) decides. A run approved between them shows under Running only; a run still at the
+// gate stays under Waiting; a decision beyond the Runs window stays under Waiting.
+func TestHomeReconcilesDecisionsWithTheNewerRunsRead(t *testing.T) {
+	approved := homeLive(1, 10) // run 1 was a gate at the decision read, running at the Runs read
+	stillGate := homeGate(2, 1)
+	stillGate.StatusSince = tp(homeRead.Add(-30 * time.Minute)) // the Runs read's newer gate stamp
+	old := homeGate(250, 1)                                     // beyond the Runs window
+
+	d := HomeData{ReadAt: homeRead,
+		Decisions: []apitypes.RunListItemDTO{homeGate(1, 1), homeGate(2, 1), old},
+		Runs:      []apitypes.RunListItemDTO{approved, stillGate},
+	}
+	s := parseHome(t, homeBlocks(d, homeBase, nil))
+	if got, want := titlesIn(s["running"]), []string{"1"}; !eqStrings(got, want) {
+		t.Fatalf("running = %v, want %v", got, want)
+	}
+	if got, want := titlesIn(s["waiting"]), []string{"250", "2"}; !eqStrings(got, want) {
+		t.Fatalf("waiting = %v, want %v (the approved run must not also wait)", got, want)
+	}
+}
+
+// For a run that is an open decision in both reads, the waiting row is the Runs row's.
+func TestHomeReconcileRendersTheNewerRunsRow(t *testing.T) {
+	stillGate := homeGate(2, 1)
+	stillGate.StatusSince = tp(homeRead.Add(-30 * time.Minute)) // the Runs read's newer gate stamp
+	d := HomeData{ReadAt: homeRead,
+		Decisions: []apitypes.RunListItemDTO{homeGate(2, 1)},
+		Runs:      []apitypes.RunListItemDTO{stillGate},
+	}
+	s := parseHome(t, homeBlocks(d, homeBase, nil))
+	if n := len(s["waiting"].Rows); n != 1 {
+		t.Fatalf("waiting rows = %d, want 1", n)
+	}
+	r := s["waiting"].Rows[0]
+	want := []homeEl{{"mrkdwn", "waiting since " + dateToken(homeRead.Add(-30*time.Minute))}}
+	if len(r.Ctx) != 1 || r.Ctx[0] != want[0] {
+		t.Fatalf("run 2 context = %+v, want the Runs row's %+v", r.Ctx, want)
+	}
+	// A run listed twice in Runs: the first row (the list's own order) is the one used.
+	stale := homeGate(2, 1)
+	d.Runs = append(d.Runs, stale)
+	s = parseHome(t, homeBlocks(d, homeBase, nil))
+	if r := s["waiting"].Rows[0]; len(r.Ctx) != 1 || r.Ctx[0] != want[0] {
+		t.Fatalf("duplicate Runs row: context = %+v, want the first row's %+v", r.Ctx, want)
+	}
+}
+
+// Preservation controls for the reconcile: a gate in both reads and still a gate in Runs, and a
+// decision missing from Runs, stay under Waiting only.
+func TestHomeReconcileKeepsOpenDecisions(t *testing.T) {
+	d := HomeData{ReadAt: homeRead,
+		Decisions: []apitypes.RunListItemDTO{homeGate(2, 1), homeAsk(300)},
+		Runs:      []apitypes.RunListItemDTO{homeGate(2, 1), homeLive(1, 10)},
+	}
+	s := parseHome(t, homeBlocks(d, homeBase, nil))
+	if got, want := titlesIn(s["waiting"]), []string{"300", "2"}; !eqStrings(got, want) {
+		t.Fatalf("waiting = %v, want %v", got, want)
+	}
+	if got, want := titlesIn(s["running"]), []string{"1"}; !eqStrings(got, want) {
+		t.Fatalf("running = %v, want %v", got, want)
+	}
+}
+
 func TestHomeRunningMembershipOrderAndStates(t *testing.T) {
 	revising := homeItem(7, "awaiting_approval", func(d *apitypes.RunListItemDTO) {
 		d.IsRevising, d.GateRevision = true, 2
@@ -1278,6 +1342,14 @@ func TestHomeFingerprintIgnoresReadTimeAndTheNonceStamp(t *testing.T) {
 	}
 }
 
+// decisionEdit applies edit to homeExample1's decision in both reads (Decisions[0] and Runs[0]).
+func decisionEdit(edit func(*apitypes.RunListItemDTO)) func(*HomeData) {
+	return func(d *HomeData) {
+		edit(&d.Decisions[0])
+		edit(&d.Runs[0])
+	}
+}
+
 func TestHomeFingerprintChangesWithAnyVisibleDatum(t *testing.T) {
 	base := homeExample1()
 	want := homeFingerprint(homeBlocks(base, homeBase, nil))
@@ -1289,10 +1361,12 @@ func TestHomeFingerprintChangesWithAnyVisibleDatum(t *testing.T) {
 		return d
 	}
 	mutations := map[string]func(*HomeData){
-		"decision title": func(d *HomeData) { d.Decisions[0].IssueTitle = "Other title" },
-		"gate revision":  func(d *HomeData) { d.Decisions[0].GateRevision = 2 },
-		"waiting since":  func(d *HomeData) { d.Decisions[0].StatusSince = tp(homeRead.Add(-13 * time.Minute)) },
-		"decision kind":  func(d *HomeData) { d.Decisions[0].Status = "awaiting_input" },
+		// The decision is run 1, also Runs[0]: the Runs row is what Waiting renders (#4930), so
+		// the edit is made in both reads.
+		"decision title": decisionEdit(func(r *apitypes.RunListItemDTO) { r.IssueTitle = "Other title" }),
+		"gate revision":  decisionEdit(func(r *apitypes.RunListItemDTO) { r.GateRevision = 2 }),
+		"waiting since":  decisionEdit(func(r *apitypes.RunListItemDTO) { r.StatusSince = tp(homeRead.Add(-13 * time.Minute)) }),
+		"decision kind":  decisionEdit(func(r *apitypes.RunListItemDTO) { r.Status = "awaiting_input" }),
 		"more decisions": func(d *HomeData) { d.MoreDecisions = true },
 		"percent": func(d *HomeData) {
 			d.Runs[1].Progress = &apitypes.RunProgress{State: "percent", Pct: ip(47), MilestoneDone: 2, MilestoneTotal: 5}
@@ -1565,6 +1639,8 @@ func TestHomeLiveGlyphIsTheCards(t *testing.T) {
 		dto  func(*apitypes.RunDTO)
 		pp   *publicationPark
 		want string
+		// deadline is the near-timeout flag both paths must set: true only near the timeout (#4930).
+		deadline bool
 	}
 	prog := func(state string) func(*apitypes.RunDTO) {
 		return func(d *apitypes.RunDTO) {
@@ -1572,21 +1648,21 @@ func TestHomeLiveGlyphIsTheCards(t *testing.T) {
 		}
 	}
 	cases := []c{
-		{"percent", nil, prog("percent"), nil, "▶️ Running"},
-		{"planning", nil, prog("planning"), nil, "🧭 Planning"},
-		{"stalled", nil, prog("stalled"), nil, "💤 Running · stalled"},
-		{"near timeout", func(rc *store.GetSlackRunContextRow) { rc.Health = healthSlow }, func(d *apitypes.RunDTO) { d.Health = healthSlow; prog("percent")(d) }, nil, "⏰ Running"},
-		{"owner pause", func(rc *store.GetSlackRunContextRow) { rc.Status = "paused" }, func(d *apitypes.RunDTO) { d.Status = "paused" }, nil, "⏸️ Paused"},
+		{"percent", nil, prog("percent"), nil, "▶️ Running", false},
+		{"planning", nil, prog("planning"), nil, "🧭 Planning", false},
+		{"stalled", nil, prog("stalled"), nil, "💤 Running · stalled", false},
+		{"near timeout", func(rc *store.GetSlackRunContextRow) { rc.Health = healthSlow }, func(d *apitypes.RunDTO) { d.Health = healthSlow; prog("percent")(d) }, nil, "⏰ Running", true},
+		{"owner pause", func(rc *store.GetSlackRunContextRow) { rc.Status = "paused" }, func(d *apitypes.RunDTO) { d.Status = "paused" }, nil, "⏸️ Paused", false},
 		{"revising", func(rc *store.GetSlackRunContextRow) { rc.Status = "awaiting_approval" },
-			func(d *apitypes.RunDTO) { d.Status, d.IsRevising = "awaiting_approval", true; prog("planning")(d) }, nil, "🧭 Revising the plan"},
+			func(d *apitypes.RunDTO) { d.Status, d.IsRevising = "awaiting_approval", true; prog("planning")(d) }, nil, "🧭 Revising the plan", false},
 		{"publication hold", func(rc *store.GetSlackRunContextRow) {
 			rc.Status, rc.RecoveryWaitCause = "recovery_wait", pgtype.Text{String: "forge_unreachable", Valid: true}
 		}, func(d *apitypes.RunDTO) {
 			d.Status, d.RecoveryWaitCause, d.RecoveryWaitPhase = "recovery_wait", sp("forge_unreachable"), sp("publication")
 			d.PublicationHoldReason = sp("publication_source_unavailable")
-		}, &publicationPark{hold: true, reason: "publication_source_unavailable"}, "⚠️ Needs your attention · publishing held"},
+		}, &publicationPark{hold: true, reason: "publication_source_unavailable"}, "⚠️ Needs your attention · publishing held", false},
 		{"plain gate", func(rc *store.GetSlackRunContextRow) { rc.Status = "awaiting_approval" },
-			func(d *apitypes.RunDTO) { d.Status = "awaiting_approval"; prog("waiting")(d) }, nil, "⏸️ Needs your approval"},
+			func(d *apitypes.RunDTO) { d.Status = "awaiting_approval"; prog("waiting")(d) }, nil, "⏸️ Needs your approval", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1603,9 +1679,12 @@ func TestHomeLiveGlyphIsTheCards(t *testing.T) {
 			if got := strings.TrimSpace(v.Emoji + " " + v.Label); got != c.want {
 				t.Fatalf("card status line = %q, want %q", got, c.want)
 			}
+			if v.ShowDeadline != c.deadline {
+				t.Fatalf("card deadline flag = %v, want %v", v.ShowDeadline, c.deadline)
+			}
 			emoji, label, deadline := liveGlyphOf(liveFactsOfDTO(d))
-			if got := strings.TrimSpace(emoji + " " + label); got != c.want || deadline != v.ShowDeadline {
-				t.Fatalf("home status line = %q (deadline %v), want the card's %q (deadline %v)", got, deadline, c.want, v.ShowDeadline)
+			if got := strings.TrimSpace(emoji + " " + label); got != c.want || deadline != c.deadline {
+				t.Fatalf("home status line = %q (deadline %v), want %q (deadline %v)", got, deadline, c.want, c.deadline)
 			}
 		})
 	}

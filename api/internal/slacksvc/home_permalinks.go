@@ -352,6 +352,10 @@ func (p *HomePublisher) deferFill(f *homeFill, at time.Time) {
 func (p *HomePublisher) runFill(ctx context.Context, f *homeFill) {
 	b, err := p.bind(ctx)
 	if err != nil {
+		if at, ok := p.installDeferredWake(err); ok {
+			p.deferFill(f, at)
+			return
+		}
 		if p.bindFailed(err) {
 			return // no bot token: there is nothing to fill with; the next publish asks again
 		}

@@ -150,6 +150,10 @@ func (p *HomePublisher) deferChange(j *homeOpenJob, at time.Time) {
 func (p *HomePublisher) runChange(ctx context.Context, j *homeOpenJob) {
 	b, err := p.bind(ctx)
 	if err != nil {
+		if at, ok := p.installDeferredWake(err); ok {
+			p.deferChange(j, at)
+			return
+		}
 		if p.bindFailed(err) {
 			return
 		}

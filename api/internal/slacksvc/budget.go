@@ -308,6 +308,27 @@ func (b *SlackBudget) Admissible(method string, prio Priority) bool {
 	return m.tokensAt(now) >= prio.reserve()
 }
 
+// retryAfterOf reports whether err is a Slack 429 and, if so, how long Slack asked to wait: the
+// RateLimitedError's RetryAfter (budgetDefaultRetry when it is not positive), or budgetDefaultRetry
+// for a bare 429 status error. Any other error is (0, false).
+func retryAfterOf(err error) (time.Duration, bool) {
+	var rl *slack.RateLimitedError
+	var sc slack.StatusCodeError
+	var scp *slack.StatusCodeError
+	switch {
+	case errors.As(err, &rl):
+		if rl.RetryAfter <= 0 {
+			return budgetDefaultRetry, true
+		}
+		return rl.RetryAfter, true
+	case errors.As(err, &sc) && sc.Code == statusCodeTooMany,
+		errors.As(err, &scp) && scp != nil && scp.Code == statusCodeTooMany:
+		return budgetDefaultRetry, true
+	default:
+		return 0, false
+	}
+}
+
 // Observe feeds a Slack call result back: a 429 (slack.RateLimitedError, or a
 // slack.StatusCodeError with Code 429) sets the method's notBefore so every admission until then
 // is denied (for a hold-only method, so every scheduled call until then is refused). Other errors
@@ -316,20 +337,8 @@ func (b *SlackBudget) Observe(method string, err error) {
 	if b == nil || err == nil {
 		return
 	}
-	var wait time.Duration
-	var rl *slack.RateLimitedError
-	var sc slack.StatusCodeError
-	var scp *slack.StatusCodeError
-	switch {
-	case errors.As(err, &rl):
-		wait = rl.RetryAfter
-		if wait <= 0 {
-			wait = budgetDefaultRetry
-		}
-	case errors.As(err, &sc) && sc.Code == statusCodeTooMany,
-		errors.As(err, &scp) && scp.Code == statusCodeTooMany:
-		wait = budgetDefaultRetry
-	default:
+	wait, limited := retryAfterOf(err)
+	if !limited {
 		return
 	}
 	b.mu.Lock()
