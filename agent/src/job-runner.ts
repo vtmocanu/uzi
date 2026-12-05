@@ -99,7 +99,7 @@ import type {
   JobResultRequest,
 } from "./protocol.js";
 import { makeProviderSerializationCheck } from "./provider-verdict-guard.js";
-import { makeRedactor, makeTextRedactor, providerKeyForms, redactStrings, type PayloadRedactor, type TextRedactor } from "./redact.js";
+import { REDACTION_WITHHELD, makeRedactor, makeTextRedactor, providerKeyForms, redactStrings, type PayloadRedactor, type TextRedactor } from "./redact.js";
 import { buildSdkEnv, type SdkCredential } from "./sdk-env.js";
 import {
   isGatewayLimitStatus,
@@ -341,12 +341,16 @@ const PROVIDER_TEXT_WITHHELD = "the text was withheld: it carried a form of the 
  *  and does not rescan, so one secret's mask followed by a suffix can spell another secret: with a key of the mask plus a suffix, a
  *  text of the lane fetch credential plus that suffix scrubs to the key itself. A scrubbed text that carries a form of the key
  *  (makeProviderSerializationCheck: a decoded string, its JSON.stringify, that text with Go's HTML escapes written out) is replaced by
- *  PROVIDER_TEXT_WITHHELD. Used only for a provider-bound lane claim, for every text the claim publishes through its text redactor:
- *  the failure reasons, the batcher's kind and agent strings, the result's fields and the output names. */
+ *  PROVIDER_TEXT_WITHHELD. A scrub that ran out of its work budget returns REDACTION_WITHHELD, which holds no key form, so it is
+ *  passed on as it is (the check counts that marker as a hit, and the fixed text would then claim a key form the text never held).
+ *  Used only for a provider-bound lane claim, for every text the claim publishes through its text redactor: the failure reasons,
+ *  the SDK frame strings and member names runSession scrubs (model usage names included), the batcher's kind and agent strings,
+ *  the result's fields and the result tool's diagnostics, and the output names. */
 function withProviderKeyCheck(redact: TextRedactor, forms: readonly string[]): TextRedactor {
   const carriesKey = makeProviderSerializationCheck(forms);
   return (text) => {
     const out = redact(text);
+    if (out === REDACTION_WITHHELD) return out;
     return carriesKey(out) ? PROVIDER_TEXT_WITHHELD : out;
   };
 }

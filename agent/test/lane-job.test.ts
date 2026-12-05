@@ -606,6 +606,33 @@ describe("provider lane job: the production log scrubs the key (PRD #4322 M3)", 
   });
 });
 
+describe("provider lane job: the result fields are checked after the scrub (PRD #4322 M3)", { skip: process.platform !== "linux" ? "requires Linux descriptor-relative output opens" : false }, () => {
+  const submitReport = (report: string) => async function* ({ options }: { options: SdkOptions }): AsyncGenerator<unknown> {
+    yield LANE_INIT;
+    await toolHandler(options, "job", "submit_job_result")({ status: "completed", report_md: report, findings: [], output_files: [] }, {});
+    yield RESULT_OK;
+  };
+  it("a report whose scrubbed text spells the key (the lane credential plus a suffix) is posted as the fixed withheld text", async () => {
+    const suffix = ["-report", "0123456789"].join("-");
+    const key = MASK + suffix;
+    const cap = newCapture();
+    const h = await runOnLane(submitReport(`report ${CRED}${suffix}`), { providerKey: key, capture: cap });
+    assert.equal(h.results.length, 1, "the result was posted");
+    assert.equal(h.results[0]!.report_md, "the text was withheld: it carried a form of the run's provider key");
+    assertNoKey(key, JSON.stringify([h.states, h.results, cap.messages]), "a posted body");
+  });
+  it("a report whose scrub runs out of its work budget is posted as the budget marker, not as a key form", async () => {
+    // A long periodic key against a long periodic text that holds no form of it: the plain scrub gives up and returns its
+    // budget marker. The marker holds no key form, so the lane must not claim one.
+    const key = "ab".repeat(2047) + "ac";
+    const report = ("ab".repeat(2047) + "ad").repeat(25);
+    const cap = newCapture();
+    const h = await runOnLane(submitReport(report), { providerKey: key, capture: cap });
+    assert.equal(h.results.length, 1, "the result was posted");
+    assert.equal(h.results[0]!.report_md, "[withheld: redaction work budget exceeded]");
+  });
+});
+
 describe("provider lane job: a session refused at init publishes only the fixed code (PRD #4322 M3)", () => {
   const SUFFIX = ["-reconstructed", "0123456789"].join("-");
   // (a) an extra tool named as the key; (b) an extra tool named as the lane fetch credential plus a suffix, where the
