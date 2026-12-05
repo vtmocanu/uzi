@@ -568,17 +568,58 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 	if anchor.QuestionID.Valid && anchor.QuestionID.String == q.QuestionID {
 		// Already on screen in this thread: a re-park, not a new question. Bring the card up to
 		// date only if it was edited away from what the database now says.
-		n.syncQuestionCard(ctx, rc.ID, rc.UserID, *anchor, rc.Status, q.QuestionID)
-		return stepOK
+		trusted, stop := n.questionCardTrusted(ctx, rc.ID, q, *anchor)
+		if stop {
+			return stepOK
+		}
+		if trusted {
+			n.syncQuestionCard(ctx, rc.ID, rc.UserID, *anchor, rc.Status, q.QuestionID)
+			return stepOK
+		}
+		// The recorded card cannot be shown to render this payload (a legacy row with no digest, a
+		// changed same-id payload, or a payload-less "Answer submitted" card with no receipt). Retire
+		// it and fall through to post a fresh card below (issue #4869).
+		cleared, err := n.store.ClearSlackRunQuestionIf(ctx, store.ClearSlackRunQuestionIfParams{
+			RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
+			QuestionID: anchor.QuestionID.String, QuestionTs: anchor.QuestionTs.String,
+		})
+		if err != nil {
+			if !errors.Is(err, pgx.ErrNoRows) {
+				n.logf("clear question card", err)
+			}
+			// ErrNoRows: the anchor moved or was already cleared. Any other error is a DB error,
+			// logged above. Either way nothing is posted and a later pass retries.
+			return stepOK
+		}
+		if oldTS := strings.TrimSpace(anchor.QuestionTs.String); oldTS != "" {
+			blocks, fallback := questionRetiredBlocks()
+			res := editVerified(ctx, n.verifier, n.store, n.poster, editOp{
+				Kind: editQuestionRetired, RunID: rc.ID, OwnerID: rc.UserID, ChannelID: anchor.ChannelID, RootTS: anchor.RootTs,
+				TS: oldTS, Fallback: fallback, Blocks: blocks,
+			})
+			switch {
+			case res.Err != nil:
+				n.logf("retire edit failed", fmt.Errorf("run %s: retire edit not delivered (outcome %d): %v", rc.ID, res.Outcome, res.Err))
+			case res.Outcome != editDelivered:
+				// Skipped by the live-anchor or verified-DM check: best effort, nothing waits on it.
+				n.logger.Warn(fmt.Sprintf("slack notifier: retire edit skipped (outcome %d): old card left as is", res.Outcome), "run", rc.ID)
+			}
+		}
+		delete(n.qcards, rc.ID)
+		*anchor = cleared
 	}
 	// A different question: the previous card (if any) is closed first.
 	n.syncQuestionCard(ctx, rc.ID, rc.UserID, *anchor, rc.Status, q.QuestionID)
 
+	// The digest recorded with the card is the digest of the payload the card RENDERS: an
+	// "Answer submitted" card renders none, so it records the sentinel, never Digest(q).
 	blocks, fallback, state := questionThreadBlocks(rc.ID, q, base), "The run needs your answer", openState(q)
+	digest := runquestion.Digest(q)
 	switch receipt, rerr := n.store.GetAnswerSubmissionReceipt(ctx, store.GetAnswerSubmissionReceiptParams{RunID: rc.ID, QuestionID: q.QuestionID}); {
 	case rerr == nil:
 		blocks, fallback = questionStateBlocks(false, receipt.AnswerLabel.String)
 		state = submittedState(receipt)
+		digest = runquestion.NoPayloadDigest
 	case !errors.Is(rerr, pgx.ErrNoRows):
 		n.logf("read question receipt", rerr)
 		return stepOK // do not post a card whose answer state is unknown; a later event retries
@@ -612,6 +653,7 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 	}
 	if _, err := n.store.SetSlackRunQuestion(ctx, store.SetSlackRunQuestionParams{
 		RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs, QuestionID: pgconv.Text(q.QuestionID), QuestionTs: pgconv.Text(ts),
+		QuestionDigest: pgconv.Text(digest),
 	}); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return stepStop
@@ -625,6 +667,30 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 	n.rememberQuestionCard(rc.ID, ts, state)
 	n.markCard(rc.ID, PriorityDecision)
 	return stepOK
+}
+
+// questionCardTrusted reports whether the card the anchor records for q's id can stand for q's
+// current payload (issue #4869). The anchor's digest says what the card renders: a hex digest is
+// trusted only when it equals Digest(q); NULL or empty is a legacy row and never trusted; the
+// no-payload sentinel is trusted only while the receipt that made it an "Answer submitted" card
+// still exists. stop is true when the receipt could not be read: the pass does nothing and a later
+// event retries.
+func (n *Notifier) questionCardTrusted(ctx context.Context, runID uuid.UUID, q runquestion.Payload, anchor store.SlackRunMessage) (trusted, stop bool) {
+	if !anchor.QuestionDigest.Valid || anchor.QuestionDigest.String == "" {
+		return false, false
+	}
+	if anchor.QuestionDigest.String != runquestion.NoPayloadDigest {
+		return anchor.QuestionDigest.String == runquestion.Digest(q), false
+	}
+	_, err := n.store.GetAnswerSubmissionReceipt(ctx, store.GetAnswerSubmissionReceiptParams{RunID: runID, QuestionID: q.QuestionID})
+	switch {
+	case err == nil:
+		return true, false
+	case errors.Is(err, pgx.ErrNoRows):
+		return false, false
+	}
+	n.logf("read question receipt", err)
+	return false, true
 }
 
 // handleGate manages the approval-gate message's lifecycle on the notifier's
@@ -2025,7 +2091,7 @@ func (n *Notifier) syncQuestionCard(ctx context.Context, runID, ownerID uuid.UUI
 			// restart emptied the memo, or a same-id re-park changed the payload) is rendered
 			// open again: one idempotent chat.update.
 			var ok bool
-			if blocks, state, ok = n.openQuestionBlocks(ctx, runID, anchor.QuestionID.String); !ok {
+			if blocks, state, ok = n.openQuestionBlocks(ctx, runID, anchor.QuestionID.String, anchor.QuestionDigest); !ok {
 				return ""
 			}
 			fallback = "The run needs your answer"
@@ -2052,8 +2118,11 @@ func (n *Notifier) syncQuestionCard(ctx context.Context, runID, ownerID uuid.UUI
 }
 
 // openQuestionBlocks re-renders the open card for questionID from the stored payload and
-// returns the card's memo state (openState).
-func (n *Notifier) openQuestionBlocks(ctx context.Context, runID uuid.UUID, questionID string) ([]slack.Block, string, bool) {
+// returns the card's memo state (openState). It renders only when the anchor's recorded digest is
+// a hex digest equal to the latest payload's: a card is never re-rendered in place for a changed
+// payload (handleQuestion retires it and posts a new one), and a payload-less card (the no-payload
+// sentinel) or a legacy row has nothing to restore.
+func (n *Notifier) openQuestionBlocks(ctx context.Context, runID uuid.UUID, questionID string, anchorDigest pgtype.Text) ([]slack.Block, string, bool) {
 	raw, err := n.store.GetLatestRunQuestion(ctx, runID)
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -2063,6 +2132,10 @@ func (n *Notifier) openQuestionBlocks(ctx context.Context, runID uuid.UUID, ques
 	}
 	q, ok := runquestion.Parse(raw)
 	if !ok || q.QuestionID != questionID {
+		return nil, "", false
+	}
+	if !anchorDigest.Valid || anchorDigest.String == "" || anchorDigest.String == runquestion.NoPayloadDigest ||
+		anchorDigest.String != runquestion.Digest(q) {
 		return nil, "", false
 	}
 	base, _ := n.baseURL(ctx)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
+	"github.com/vtmocanu/uzi/api/internal/runquestion"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -83,6 +85,8 @@ const (
 	cardSweepEvery = time.Minute
 	// cardSweepTimeout bounds the one store call of a sweep.
 	cardSweepTimeout = 30 * time.Second
+	// cardDetailsReadTimeout bounds the show_run_details lookup of one card write (issue #4952).
+	cardDetailsReadTimeout = 2 * time.Second
 )
 
 var (
@@ -417,6 +421,9 @@ type cardWriter struct {
 	ambiguousOverflow bool
 	// fingerprint is cardFingerprint; a test replaces it.
 	fingerprint func(string, []slack.Block) string
+	// detailsReadTimeout is the child deadline of the show_run_details lookup (default
+	// cardDetailsReadTimeout); a test shortens it.
+	detailsReadTimeout time.Duration
 
 	// sweepAt is when the next reconcile sweep is due (zero: at once). Touched only by run.
 	sweepAt time.Time
@@ -443,6 +450,8 @@ func newCardWriter(n *Notifier) *cardWriter {
 		ownerForcedAt: make(map[uuid.UUID]time.Time),
 		roots:         make(map[uuid.UUID]rootRecord),
 		fingerprint:   cardFingerprint,
+
+		detailsReadTimeout: cardDetailsReadTimeout,
 	}
 }
 
@@ -1143,11 +1152,28 @@ func hasPlanBlock(blocks []slack.Block) bool {
 
 func isInvalidBlocks(err error) bool { return strings.Contains(err.Error(), "invalid_blocks") }
 
-// renderCard builds the card for a view: its blocks, the fallback text and the fingerprint.
+// renderCard builds the card for a view: its blocks, the fallback text and the fingerprint. A
+// compact live card's fingerprint carries the mode (compactFingerprint): block ids are stripped
+// before hashing, so a card whose only details content is the PR link or the health flag would
+// otherwise hash the same in both modes and a preference flip would be skipped.
 func (w *cardWriter) renderCard(v cardView, base string) (blocks []slack.Block, fallback, fp string) {
 	v.planFallback = v.planFallback || w.noPlan.Load()
 	blocks, fallback = cardBlocks(v, base, cardNonce)
-	return blocks, fallback, w.fingerprint(fallback, blocks)
+	fp = w.fingerprint(fallback, blocks)
+	if v.Compact && !v.Terminal && fp != "" {
+		fp = compactFingerprint(fp)
+	}
+	return blocks, fallback, fp
+}
+
+// compactFingerprint marks a compact card's fingerprint as its own. cardFingerprint strips block
+// ids, so a card whose only difference between the two modes is a card_pr or card_health block
+// instead of card_details (a PR-only or health-only card) would hash the same in both modes, and a
+// preference flip would be skipped as an unchanged render. Hashing the mode in keeps the two
+// fingerprints apart, so the flip edits the card.
+func compactFingerprint(fp string) string {
+	sum := sha256.Sum256([]byte(fp + "\x00compact"))
+	return hex.EncodeToString(sum[:])
 }
 
 // writeCard serves one run's mark: it reads the run, renders its card and makes the one write the
@@ -1274,6 +1300,9 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 	// The action row, drawn only while the row the read came from agrees with rc, and the quiet-run
 	// wake; both are decided before any write, so a skipped edit still arms the wake.
 	n.cardControlsOf(ctx, rc, row, haveRow, readAt).applyTo(&view)
+	if !view.Terminal {
+		view.Compact = !n.cardShowsDetails(ctx, rc.UserID)
+	}
 	blocks, fallback, fp := w.renderCard(view, base)
 	meta := &cardMeta{fingerprint: fp, seq: cardSeq, status: rc.Status + "|" + rc.Health, final: view.Terminal}
 	render := func() (string, []slack.Block) { return fallback, blocks }
@@ -1598,10 +1627,41 @@ func (n *Notifier) cardThreadWork(ctx context.Context, rc store.GetSlackRunConte
 		need = (count > stored || gateRevisionAdvanced(rc, anchor)) && !gateDecidedFor(anchor, rc.GateRevision)
 	case rc.Status == "awaiting_input":
 		need = rc.LatestQuestionID != "" && (!anchor.QuestionID.Valid || anchor.QuestionID.String != rc.LatestQuestionID)
+		if !need && rc.LatestQuestionID != "" {
+			need = n.questionDigestStale(ctx, rc.ID, anchor)
+		}
 	}
 	if need {
 		n.enqueueReconcile(rc.ID)
 	}
+}
+
+// questionDigestStale is cardThreadWork's same-id arm (issue #4869), for an anchor that already
+// names the latest question id: true when it has a card ts and its recorded digest is NULL or empty
+// (the Go twin of the needs_thread SQL arm: a legacy row), or a hex digest that differs from the latest payload's. The
+// hex-mismatch arm is Go-only because SQL cannot compute the digest. The no-payload sentinel sets
+// neither: a payload-less card has no payload to be stale against. A failed read or parse is not
+// work.
+func (n *Notifier) questionDigestStale(ctx context.Context, runID uuid.UUID, anchor store.SlackRunMessage) bool {
+	if !anchor.QuestionID.Valid || anchor.QuestionID.String == "" {
+		return false
+	}
+	if !anchor.QuestionDigest.Valid || anchor.QuestionDigest.String == "" {
+		// The SQL arm: a posted card (question_ts set) with no recorded digest.
+		return anchor.QuestionTs.Valid && anchor.QuestionTs.String != ""
+	}
+	if anchor.QuestionDigest.String == runquestion.NoPayloadDigest {
+		return false
+	}
+	raw, err := n.store.GetLatestRunQuestion(ctx, runID)
+	if err != nil {
+		return false
+	}
+	q, ok := runquestion.Parse(raw)
+	if !ok || q.QuestionID != anchor.QuestionID.String {
+		return false
+	}
+	return runquestion.Digest(q) != anchor.QuestionDigest.String
 }
 
 // enqueueReconcile queues a threadReconcile event for the drain without blocking, one per run

@@ -102,6 +102,9 @@ func TestGatekeeperPressStaleClaimStillAwaitingRestores(t *testing.T) {
 	if len(e.cl.submits) != 2 {
 		t.Fatalf("the restored gate must take the new press's verdict: %+v", e.cl.submits)
 	}
+	if e.cl.submits[1].Kind != GateClaimApprove || e.cl.landed[e.cl.submits[1].ClaimID] != "approve_plan" {
+		t.Fatalf("the landed verdict must be the approval: submit kind %q landed %q", e.cl.submits[1].Kind, e.cl.landed[e.cl.submits[1].ClaimID])
+	}
 	if a := e.cl.Anchor(); a.GateClaimID.Valid || a.GateState.String == gateStateSubmitting || !a.GateDecidedRevision.Valid {
 		t.Fatalf("the landed verdict must settle the restored gate: %+v", a)
 	}
@@ -155,7 +158,7 @@ func TestGateModalRawLengthBound(t *testing.T) {
 func TestAnswerModalRawLengthBound(t *testing.T) {
 	e := newQEnv(t, qShapes()["single"])
 	padded := "  " + strings.Repeat("a", maxModalTextRunes-1) + "  "
-	resp := e.submit(t, e.meta(t, nil), vals("q0_choice", choice("0"), "q0_text", textVal(padded)))
+	resp := e.submit(t, e.meta(t, nil), vals("q0_choice", radio("0"), "q0_text", textVal(padded)))
 	if resp.Errors["q0_text"] != "Keep this to 2000 characters or fewer." || len(e.sub.answers) != 0 {
 		t.Fatalf("a padded over-limit value must be refused: %+v %+v", resp, e.sub.answers)
 	}

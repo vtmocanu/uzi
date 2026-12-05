@@ -35,6 +35,14 @@ func providerHaikuModel(raw []byte) string {
 // one probe in flight per owner, four instance-wide, 30 per owner per hour.
 const reasonProviderProbeRateLimited = "provider_probe_rate_limited"
 
+// errBusyProviderProbeMessage is the 409 body of a Test whose result transaction ran out of its lock wait.
+const errBusyProviderProbeMessage = "the provider or your key is being changed; test it again"
+
+// providerProbeEvidenceLockWait bounds each lock wait of the result transaction
+// (recordProviderProbeResult). It is a variable only so a LiveDB test can lower it; nothing else
+// assigns it.
+var providerProbeEvidenceLockWait = 2 * time.Second
+
 // providerProbeResponseGrace is added to the two probe steps when extending the response write
 // deadline: the listener's own WriteTimeout (15 s from the request start) is shorter than a probe.
 const providerProbeResponseGrace = 10 * time.Second
@@ -184,6 +192,10 @@ func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 	}
 
 	written, err := h.recordProviderProbeResult(r.Context(), user.ID, id, row, res.Auth, res.Tool)
+	if isLockTimeout(err) {
+		httpx.Error(w, http.StatusConflict, errBusyProviderProbeMessage)
+		return
+	}
 	if err != nil {
 		internalProviderError(w, "store provider probe result", err)
 		return
@@ -216,6 +228,16 @@ func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 // provider row lock before the key row lock, the order every key mutation uses. A rotation, disable,
 // delete, edit or retire that committed first leaves a lock with no row, so a late result writes
 // nothing and the caller reports the conflict; one still in flight is waited for and re-checked.
+//
+// From the statement that sets it onward, providerProbeEvidenceLockWait is the transaction's PostgreSQL
+// lock_timeout, so it covers every lock wait in this transaction, row or table: the two FOR SHARE locks
+// and the upsert's own waits (a conflicting or concurrently inserted result row, and the foreign-key
+// checks on insert). PostgreSQL applies it separately to each lock acquisition attempt, so the bound is
+// per acquisition and the total wait is not bounded. A wait that runs out returns SQLSTATE 55P03
+// (isLockTimeout), stores nothing and rolls back; the handler answers 409 and frees the admission slot.
+// A holder that ends within the bound is still waited for and re-checked (READ COMMITTED), and a tuple
+// mismatch at those locks stores nothing. The setting ends with the transaction, committed or rolled
+// back, so the pooled connection keeps its own value.
 func (h *Handler) recordProviderProbeResult(ctx context.Context, userID, providerID uuid.UUID, row providerRow, auth, tool string) (bool, error) {
 	if h.pool == nil {
 		return false, store.ErrVaultTransactionRequired
@@ -229,6 +251,12 @@ func (h *Handler) recordProviderProbeResult(ctx context.Context, userID, provide
 		defer cancel()
 		_ = tx.Rollback(cleanup)
 	}()
+	// Transaction-local, on tx and not on the pool. A value under 1 ms is raised to 1 ms: 0 would disable
+	// the timeout.
+	if _, err := tx.Exec(ctx, "SELECT set_config('lock_timeout', $1, true)",
+		strconv.FormatInt(max(providerProbeEvidenceLockWait.Milliseconds(), 1), 10)+"ms"); err != nil {
+		return false, err
+	}
 	q := store.New(tx)
 	if _, err := q.LockVisibleProviderForEvidence(ctx, store.LockVisibleProviderForEvidenceParams{ID: providerID, UserID: userID, Revision: row.CurrentRevision}); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

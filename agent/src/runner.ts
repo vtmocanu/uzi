@@ -339,7 +339,7 @@ import {
   type ReconcileResult,
 } from "./pr-description-publisher.js";
 import { linkedIssueKey, linkedIssueLabel } from "./linked-issue.js";
-import { closingDirectiveFor, escapeInline, nonClosingTitle, renderCompletionBlock, type KindSection } from "./pr-description.js";
+import { closingDirectiveFor, codeCrossCheckFeedLine, escapeInline, nonClosingTitle, renderCompletionBlock, type KindSection } from "./pr-description.js";
 import type { CompletionQuestionTrigger } from "./completion-attempt.js";
 import type { SummaryRunner } from "./summary-runner.js";
 import { NowSummaryController, holdContextCallbacks, nowSummaryCodexClaim } from "./now-summary.js";
@@ -19772,7 +19772,7 @@ export class RunRunner {
           }
           // The completion section uses the server row, retaining the original checked identity.
           batcher.emit({ kind: "status", agent: "worker", payload: {
-            text: record && !("result" in record) ? "Code cross-check advisory result" : "Code cross-check incomplete",
+            text: codeCrossCheckFeedLine(summary),
           } });
           return decision;
         },

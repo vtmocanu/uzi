@@ -151,6 +151,16 @@ func (c *fakeClaimer) submit(req GateSubmitRequest) error {
 	if !c.holds(req.ClaimID) {
 		return fmt.Errorf("%w: %w", ErrGateNotWritten, ErrGateClaimLost)
 	}
+	// The write is bound to the claim's coordinates, not only its id. Order mirrors
+	// SlackGatePrecondition's anchor branch: binding first, then the delivery fence. Known
+	// divergence: production checks the RUN's revision first and reports a mismatch as
+	// ErrGateRevisionMismatch (superseded), and a wrong run id never reaches this anchor; the
+	// fake reports both as ErrGateClaimLost. Either way nothing lands, which is what this pins;
+	// a handler test that depends on the refusal kind must model the run revision itself.
+	if a := *c.cur(); req.RunID != a.RunID || req.ChannelID != a.ChannelID || req.RootTS != a.RootTs ||
+		!a.GateTs.Valid || a.GateTs.String != req.GateTS || req.GateRevision != anchorRevision(a) {
+		return fmt.Errorf("%w: %w", ErrGateNotWritten, ErrGateClaimLost)
+	}
 	// SlackGatePrecondition: a held claim on an invalidated delivery writes nothing.
 	if c.cur().DeliveryInvalidatedAt.Valid {
 		return fmt.Errorf("%w: %w", ErrGateNotWritten, ErrGateDeliveryInvalidated)

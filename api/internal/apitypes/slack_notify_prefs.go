@@ -34,7 +34,8 @@ const (
 //
 // QuietStart and QuietEnd are "HH:MM" wall-clock times in the owner's zone, both set or both ""
 // (quiet hours off); the window may cross midnight. DecisionsRespectQuiet lets plan and question
-// cards wait for the window to end too. TZ and TZSource are read-only: the IANA zone the times are
+// cards wait for the window to end too. ShowRunDetails (default false) makes active live run cards
+// show the detailed view; unless it is true they stay compact. Terminal cards are unchanged. TZ and TZSource are read-only: the IANA zone the times are
 // read in ("UTC" when TZSource is SlackTZSourceUTCFallback) and where it came from.
 type SlackNotifyPrefsDTO struct {
 	Outcome               string `json:"outcome"`
@@ -44,6 +45,7 @@ type SlackNotifyPrefsDTO struct {
 	QuietStart            string `json:"quiet_start"`
 	QuietEnd              string `json:"quiet_end"`
 	DecisionsRespectQuiet bool   `json:"decisions_respect_quiet"`
+	ShowRunDetails        bool   `json:"show_run_details"`
 	TZ                    string `json:"tz"`
 	TZSource              string `json:"tz_source"`
 }

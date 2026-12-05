@@ -40,12 +40,14 @@ func newAnswerFix(t *testing.T, question string) *answerFix {
 	return &answerFix{gateFix: f, reader: reader, run: id}
 }
 
+// counts returns the run's answer inputs and receipts. Receipts are counted run-wide, so a stray
+// receipt under any question id is caught; question is only named in the wantCounts failure message.
 func (a *answerFix) counts(t *testing.T, question string) (inputs, receipts int) {
 	t.Helper()
 	if err := a.reader.QueryRow(a.ctx, `SELECT count(*) FROM run_user_inputs WHERE run_id = $1 AND kind = 'answer'`, a.run).Scan(&inputs); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.reader.QueryRow(a.ctx, `SELECT count(*) FROM answer_submission_receipts WHERE run_id = $1 AND question_id = $2`, a.run, question).Scan(&receipts); err != nil {
+	if err := a.reader.QueryRow(a.ctx, `SELECT count(*) FROM answer_submission_receipts WHERE run_id = $1`, a.run).Scan(&receipts); err != nil {
 		t.Fatal(err)
 	}
 	return inputs, receipts
@@ -55,7 +57,7 @@ func (a *answerFix) wantCounts(t *testing.T, question string, inputs, receipts i
 	t.Helper()
 	gi, gr := a.counts(t, question)
 	if gi != inputs || gr != receipts {
-		t.Fatalf("answer inputs=%d receipts=%d, want inputs=%d receipts=%d", gi, gr, inputs, receipts)
+		t.Fatalf("question %q: answer inputs=%d receipts=%d, want inputs=%d receipts=%d", question, gi, gr, inputs, receipts)
 	}
 }
 
@@ -90,9 +92,36 @@ func TestAnswerRacingRequiredSubmitsOneWinnerLiveDB(t *testing.T) {
 		t.Fatalf("winners=%d duplicates=%d, want exactly 1 and %d", wins, dups, n-1)
 	}
 	a.wantCounts(t, "q-race", 1, 1)
+	var inputQ, inputBody *string
+	if err := a.reader.QueryRow(a.ctx, `SELECT question_id, body FROM run_user_inputs WHERE run_id = $1 AND kind = 'answer'`, a.run).Scan(&inputQ, &inputBody); err != nil {
+		t.Fatalf("read the winning answer input: %v", err)
+	}
+	if inputQ == nil || *inputQ != "q-race" {
+		got := "<NULL>"
+		if inputQ != nil {
+			got = *inputQ
+		}
+		t.Fatalf("input question_id column = %q, want q-race", got)
+	}
+	if inputBody == nil {
+		t.Fatal("input body is NULL")
+	}
+	var body AnswerBody
+	if err := json.Unmarshal([]byte(*inputBody), &body); err != nil {
+		t.Fatalf("input body %q: %v", *inputBody, err)
+	}
+	if body.QuestionID != "q-race" || len(body.Answers) != 1 || body.Answers[0] != "yes" {
+		t.Fatalf("input body = %+v, want question q-race answers [yes]", body)
+	}
+	// The one receipt (the run-wide count above) must belong to the submitted question.
+	var receiptQ string
 	var label *string
-	if err := a.reader.QueryRow(a.ctx, `SELECT answer_label FROM answer_submission_receipts WHERE run_id = $1`, a.run).Scan(&label); err != nil || label == nil || *label != "Yes" {
-		t.Fatalf("receipt label = %v (err %v), want Yes", label, err)
+	if err := a.reader.QueryRow(a.ctx, `SELECT question_id, answer_label FROM answer_submission_receipts WHERE run_id = $1`, a.run).Scan(&receiptQ, &label); err != nil || receiptQ != "q-race" || label == nil || *label != "Yes" {
+		got := "<NULL>"
+		if label != nil {
+			got = *label
+		}
+		t.Fatalf("receipt question_id = %q label = %q (err %v), want q-race / Yes", receiptQ, got, err)
 	}
 }
 
@@ -102,6 +131,13 @@ func TestAnswerOversizeLeavesNoReceiptLiveDB(t *testing.T) {
 	_, err := a.svc.SubmitAnswers(a.ctx, a.userID, a.run, "q-big", []string{huge}, AnswerOptions{Mode: AnswerRequired})
 	if !errors.Is(err, ErrInvalidAnswer) {
 		t.Fatalf("oversize answer error = %v, want ErrInvalidAnswer", err)
+	}
+	var tl *AnswerTotalTooLongError
+	if !errors.As(err, &tl) || tl.Total != maxAnswerTotalRunes+1 || tl.Limit != maxAnswerTotalRunes {
+		t.Fatalf("oversize answer error = %#v, want *AnswerTotalTooLongError total %d limit %d", err, maxAnswerTotalRunes+1, maxAnswerTotalRunes)
+	}
+	if want := "invalid answer: answers total 40001 runes, over the 40000-rune limit (largest is answer 1 of 1); shorten and resend"; err.Error() != want {
+		t.Fatalf("oversize answer text = %q, want %q", err.Error(), want)
 	}
 	a.wantCounts(t, "q-big", 0, 0)
 	if _, err := a.svc.SubmitAnswers(a.ctx, a.userID, a.run, "q-big", []string{"short"}, AnswerOptions{Mode: AnswerRequired}); err != nil {
@@ -157,11 +193,13 @@ func TestAnswerReceiptPrecedesStaleChecksLiveDB(t *testing.T) {
 	if _, err := other.svc.SubmitAnswers(other.ctx, other.userID, other.run, "q-ctl", []string{"yes"}, AnswerOptions{Mode: AnswerRequired}); !errors.Is(err, ErrRunNotAwaitingInput) {
 		t.Fatalf("control without a receipt = %v, want ErrRunNotAwaitingInput", err)
 	}
+	other.wantCounts(t, "q-ctl", 0, 0)
 	// With a receipt, the same departed run answers already-submitted.
 	a.exec(`UPDATE runs SET status = 'running', open_question_id = NULL WHERE id = $1`, a.run)
 	if _, err := a.svc.SubmitAnswers(a.ctx, a.userID, a.run, "q-prec", []string{"again"}, AnswerOptions{Mode: AnswerRequired}); !errors.Is(err, ErrAnswerAlreadySubmitted) {
 		t.Fatalf("a receipt must win over not-awaiting: %v", err)
 	}
+	a.wantCounts(t, "q-prec", 1, 1)
 	// A stale question id on a parked run, receipt absent, stays stale.
 	third := newAnswerFix(t, "q-now")
 	if _, err := third.svc.SubmitAnswers(third.ctx, third.userID, third.run, "q-old", []string{"x"}, AnswerOptions{Mode: AnswerRequired}); !errors.Is(err, ErrStaleAnswer) {
@@ -197,6 +235,18 @@ func (a *answerFix) anchor(t *testing.T, channel, root, questionTS, questionID s
 	a.exec(`UPDATE slack_run_messages SET question_ts = $2, question_id = $3 WHERE run_id = $1`, a.run, questionTS, questionID)
 }
 
+// anchorDigest is anchor plus the digest the recorded question card carries (a hex digest, the
+// runquestion.NoPayloadDigest sentinel, or "" for a legacy NULL).
+func (a *answerFix) anchorDigest(t *testing.T, channel, root, questionTS, questionID, digest string) {
+	t.Helper()
+	a.anchor(t, channel, root, questionTS, questionID)
+	if digest == "" {
+		a.exec(`UPDATE slack_run_messages SET question_digest = NULL WHERE run_id = $1`, a.run)
+		return
+	}
+	a.exec(`UPDATE slack_run_messages SET question_digest = $2 WHERE run_id = $1`, a.run, digest)
+}
+
 // question stores a kind='question' run message at seq, as the worker's flush does.
 func (a *answerFix) question(t *testing.T, seq int, p runquestion.Payload) {
 	t.Helper()
@@ -225,7 +275,7 @@ func TestSlackAnswerDigestPreconditionLiveDB(t *testing.T) {
 
 	t.Run("a re-park with reordered options refuses the old digest", func(t *testing.T) {
 		a := newAnswerFix(t, qid)
-		a.anchor(t, ch, root, qts, qid)
+		a.anchorDigest(t, ch, root, qts, qid, runquestion.Digest(seen))
 		a.question(t, 1, seen)
 		a.question(t, 2, reordered) // the resumed run re-parked the SAME id
 		if err := submit(a, runquestion.Digest(seen)); !errors.Is(err, ErrAnswerCardReplaced) {
@@ -236,7 +286,7 @@ func TestSlackAnswerDigestPreconditionLiveDB(t *testing.T) {
 
 	t.Run("an unchanged payload accepts its digest", func(t *testing.T) {
 		a := newAnswerFix(t, qid)
-		a.anchor(t, ch, root, qts, qid)
+		a.anchorDigest(t, ch, root, qts, qid, runquestion.Digest(seen))
 		a.question(t, 1, seen)
 		if err := submit(a, runquestion.Digest(seen)); err != nil {
 			t.Fatalf("matching digest = %v, want success", err)
@@ -246,9 +296,66 @@ func TestSlackAnswerDigestPreconditionLiveDB(t *testing.T) {
 
 	t.Run("no stored question refuses a digest", func(t *testing.T) {
 		a := newAnswerFix(t, qid)
-		a.anchor(t, ch, root, qts, qid)
+		a.anchorDigest(t, ch, root, qts, qid, runquestion.Digest(seen))
 		if err := submit(a, runquestion.Digest(seen)); !errors.Is(err, ErrAnswerCardReplaced) {
 			t.Fatalf("no question = %v, want ErrAnswerCardReplaced", err)
+		}
+		a.wantCounts(t, qid, 0, 0)
+	})
+
+	// Issue #4869: the anchor's recorded digest binds the answer to the payload the card showed.
+	t.Run("a recorded digest different from the passed one refuses", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		a.anchorDigest(t, ch, root, qts, qid, runquestion.Digest(reordered)) // the card showed another payload
+		a.question(t, 1, seen)                                               // the passed digest equals the latest
+		if err := submit(a, runquestion.Digest(seen)); !errors.Is(err, ErrAnswerCardReplaced) {
+			t.Fatalf("row digest != passed digest = %v, want ErrAnswerCardReplaced", err)
+		}
+		a.wantCounts(t, qid, 0, 0)
+	})
+
+	t.Run("a no-payload card refuses the sentinel itself in record-only mode", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		a.anchorDigest(t, ch, root, qts, qid, runquestion.NoPayloadDigest)
+		a.question(t, 1, seen)
+		_, err := a.svc.SubmitAnswers(a.ctx, a.userID, a.run, qid, []string{"redis"}, AnswerOptions{
+			Mode: AnswerRecordOnly, Precondition: SlackAnswerAnchorPrecondition(ch, root, qts, qid, runquestion.NoPayloadDigest),
+		})
+		if !errors.Is(err, ErrAnswerCardReplaced) {
+			t.Fatalf("sentinel passed against a sentinel row = %v, want ErrAnswerCardReplaced", err)
+		}
+		a.wantCounts(t, qid, 0, 0)
+	})
+
+	t.Run("a no-payload card refuses a real digest in record-only mode", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		a.anchorDigest(t, ch, root, qts, qid, runquestion.NoPayloadDigest)
+		a.question(t, 1, seen)
+		_, err := a.svc.SubmitAnswers(a.ctx, a.userID, a.run, qid, []string{"redis"}, AnswerOptions{
+			Mode: AnswerRecordOnly, Precondition: SlackAnswerAnchorPrecondition(ch, root, qts, qid, runquestion.Digest(seen)),
+		})
+		if !errors.Is(err, ErrAnswerCardReplaced) {
+			t.Fatalf("sentinel row = %v, want ErrAnswerCardReplaced", err)
+		}
+		a.wantCounts(t, qid, 0, 0)
+	})
+
+	t.Run("a matching recorded digest still refuses when the latest payload differs", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		a.anchorDigest(t, ch, root, qts, qid, runquestion.Digest(seen))
+		a.question(t, 1, reordered) // row == passed, but the newest stored payload is another one
+		if err := submit(a, runquestion.Digest(seen)); !errors.Is(err, ErrAnswerCardReplaced) {
+			t.Fatalf("latest payload differs = %v, want ErrAnswerCardReplaced", err)
+		}
+		a.wantCounts(t, qid, 0, 0)
+	})
+
+	t.Run("a legacy NULL recorded digest refuses a passed digest", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		a.anchorDigest(t, ch, root, qts, qid, "")
+		a.question(t, 1, seen)
+		if err := submit(a, runquestion.Digest(seen)); !errors.Is(err, ErrAnswerCardReplaced) {
+			t.Fatalf("NULL row digest = %v, want ErrAnswerCardReplaced", err)
 		}
 		a.wantCounts(t, qid, 0, 0)
 	})

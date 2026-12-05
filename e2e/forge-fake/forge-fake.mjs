@@ -352,7 +352,7 @@ function toIssueComment(note) {
   };
 }
 
-function sendPage(req, res, url, items, sizeKey, defaultSize) {
+function sendPage(req, res, url, items, sizeKey, defaultSize, link = true) {
   const positive = (key, fallback) => {
     const raw = url.searchParams.get(key);
     if (raw === null) return fallback;
@@ -363,7 +363,7 @@ function sendPage(req, res, url, items, sizeKey, defaultSize) {
   if (page === null || requestedSize === null) return send(res, 400, { message: "pagination must use positive integers" });
   const size = Math.min(requestedSize, 100);
   const start = (page - 1) * size;
-  if (start + size < items.length) {
+  if (link && start + size < items.length) {
     const next = new URL(req.url, `https://${req.headers.host}`);
     next.searchParams.set("page", String(page + 1));
     res.setHeader("Link", `<${next.href}>; rel="next"`);
@@ -1320,10 +1320,13 @@ const server = https.createServer(
       // cannot).
       const fjTimeline = rest.match(/^\/issues\/(\d+)\/timeline$/);
       if (method === "GET" && fjTimeline) {
+        // Paged like the real endpoint, which sends no Link header: the driver reads
+        // pages until an empty one.
         const evts = state.labelEvents[Number(fjTimeline[1])] || [];
-        return send(
+        return sendPage(
+          req,
           res,
-          200,
+          url,
           evts.map((e) => ({
             id: e.id,
             type: "label",
@@ -1332,6 +1335,9 @@ const server = https.createServer(
             label: { id: flabelId(e.label?.name || ""), name: e.label?.name || "" },
             created_at: e.created_at,
           })),
+          "limit",
+          50,
+          false,
         );
       }
       // Repo label catalog (ListRepoLabels / EnsureLabels). GET returns every known

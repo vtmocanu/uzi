@@ -59,6 +59,8 @@ type lateEdit struct{ ts, fp string }
 func newRefreshEnv(t *testing.T, render string) *refreshEnv {
 	t.Helper()
 	r := &refreshEnv{writerCardEnv: newWriterCardEnv(t, "running"), render: render, shows: map[string]string{}}
+	// The scripted fingerprint models the details-on card: a compact card marks its own fingerprint.
+	r.showDetails()
 	r.n.cards.fingerprint = func(string, []slack.Block) string { return r.currentRender() }
 	r.fp.updErr = r.edit
 	return r

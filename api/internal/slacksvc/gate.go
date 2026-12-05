@@ -123,6 +123,12 @@ var ErrGateRevisionMismatch = errors.New("slack: plan gate revision changed")
 // translates it, keeping slacksvc free of a workersvc import.
 var ErrFollowUpFinalizing = errors.New("slack: run is finishing; follow-up not delivered")
 
+// ErrEvalInputNotAllowed translates the refusal to control a run owned by an eval.
+var ErrEvalInputNotAllowed = errors.New("slack: run is controlled by its eval")
+
+// EvalInputNotAllowedText directs users to the eval that owns the run.
+const EvalInputNotAllowedText = "This run is controlled by its eval. To stop it, cancel the eval in uzi."
+
 // followUpFinalizingText answers a threaded reply the finalizing run refused.
 const followUpFinalizingText = "That run is finishing; your follow-up was not delivered."
 
@@ -179,6 +185,18 @@ var (
 	ErrAnswerCardReplaced = errors.New("slack: the question card was replaced")
 )
 
+// AnswerTotalTooLongError is ErrAnswerInvalid for the one rejection whose cause the modal can
+// name: the answers together exceed the per-submission limit (workersvc.AnswerTotalTooLongError).
+// Total and Limit are in runes.
+type AnswerTotalTooLongError struct{ Total, Limit int }
+
+func (e *AnswerTotalTooLongError) Error() string {
+	return fmt.Sprintf("%s: answers total %d runes, over the %d-rune limit", ErrAnswerInvalid.Error(), e.Total, e.Limit)
+}
+
+// Unwrap lets errors.Is(err, ErrAnswerInvalid) keep matching.
+func (e *AnswerTotalTooLongError) Unwrap() error { return ErrAnswerInvalid }
+
 // AnswerMode selects how SubmitAnswers treats an existing receipt.
 type AnswerMode int
 
@@ -198,8 +216,9 @@ type AnswerOptions struct {
 	QuestionTS string
 	QuestionID string
 	// QuestionDigest is the digest of the payload the surface was rendered from; the answer
-	// transaction refuses when the newest stored payload differs. Empty skips that check (a
-	// threaded free-text reply resolves no option index).
+	// transaction refuses when the anchor's recorded digest or the newest stored payload differs.
+	// A threaded reply passes the anchor's recorded digest; empty skips the check and is only for
+	// callers that bind no payload.
 	QuestionDigest string
 	Mode           AnswerMode
 	Label          string

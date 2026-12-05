@@ -258,12 +258,15 @@ func run() error {
 	diskFull := dbdiskfull.New(time.Now)
 	pool, err := store.OpenPool(ctx, cfg.DatabaseURL,
 		store.WithQueryTracer(&dbdiskfull.Tracer{Signal: diskFull}),
-		store.WithMaxConns(cfg.DBMaxConns))
+		store.WithMaxConns(cfg.DBMaxConns),
+		store.WithMinIdleConns(cfg.DBMinIdleConns))
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
-	slog.Info("db pool sized", "max_conns", pool.Config().MaxConns, "source", cfg.DBMaxConnsSource)
+	slog.Info("db pool sized", "max_conns", pool.Config().MaxConns, "source", cfg.DBMaxConnsSource,
+		"min_idle_conns", pool.Config().MinIdleConns, "min_idle_conns_source", cfg.DBMinIdleConnsSource,
+		"min_idle_conns_clamped", cfg.DBMinIdleConns > pool.Config().MinIdleConns)
 
 	q := store.New(pool)
 
@@ -536,6 +539,7 @@ func run() error {
 	// submitter as the gatekeeper.
 	slackReplier := slacksvc.NewReplier(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
 	slackReplier.SetDeliveryVerifier(slackDelivery)
+	slackReplier.SetBaseURL(settingsCache.PublicBaseURL)
 
 	// ONE per-Slack-user flood window shared by thread replies and the interactive path
 	// (question actions, modal opens, view submissions; PRD #4847).
@@ -852,6 +856,9 @@ func run() error {
 		// PRD #4849: per-owner notification preferences (Card only, Off) and the markers a held-back
 		// post leaves.
 		slacksvc.WithNotifyPrefs(q),
+		// Issue #4952: the live card reads the owner's Show run details preference. Without it every
+		// active card renders compact, so an owner who opted in would silently lose the details.
+		slacksvc.WithCardDetails(q),
 		// PRD #4850: a fresh boot id per process start. It is the owner_instance of every quiet-hours
 		// summary this process claims, so a claim a previous process left in flight is resolved by
 		// its state at the next start (claimed: failed_definite, sending: ambiguous) and never sent
@@ -2159,6 +2166,8 @@ func translateGateSubmitErr(err error) error {
 	case errors.Is(err, workersvc.ErrFollowUpFinalizing):
 		// Issue #4479: the interactive run is finishing; the replier tells the user.
 		return slacksvc.ErrFollowUpFinalizing
+	case errors.Is(err, workersvc.ErrEvalInputNotAllowed):
+		return slacksvc.ErrEvalInputNotAllowed
 	}
 	return err
 }
@@ -2305,6 +2314,7 @@ func translateClaimedGateErr(err error) error {
 	case errors.Is(err, workersvc.ErrInvalidSelection):
 		return notWritten(slacksvc.ErrSelectionRejected)
 	case errors.Is(err, workersvc.ErrRunTerminal), errors.Is(err, workersvc.ErrRunNotFound),
+		errors.Is(err, workersvc.ErrEvalInputNotAllowed),
 		// Transaction setup (BEGIN, SET LOCAL, the initial run lock) failed before any write.
 		errors.Is(err, workersvc.ErrGateTxNotStarted),
 		errors.Is(err, workersvc.ErrCapabilityUnmet), errors.Is(err, workersvc.ErrReconciliationRequired),
@@ -2364,6 +2374,7 @@ func (g gateSubmitter) SubmitAnswers(ctx context.Context, userID, runID uuid.UUI
 // checked first: it wraps the underlying commit error, which must never be read as any other
 // outcome.
 func translateAnswerErr(err error) error {
+	var tl *workersvc.AnswerTotalTooLongError
 	switch {
 	case err == nil:
 		return nil
@@ -2377,6 +2388,8 @@ func translateAnswerErr(err error) error {
 		return slacksvc.ErrAnswerStale
 	case errors.Is(err, workersvc.ErrRunNotAwaitingInput):
 		return slacksvc.ErrNotAwaitingInput
+	case errors.As(err, &tl):
+		return &slacksvc.AnswerTotalTooLongError{Total: tl.Total, Limit: tl.Limit}
 	case errors.Is(err, workersvc.ErrInvalidAnswer):
 		return slacksvc.ErrAnswerInvalid
 	}
@@ -2611,7 +2624,7 @@ func cancelRunFromCard(ctx context.Context, userID, runID uuid.UUID, reason stri
 
 // isExpectedCancelRefusal reports whether err is one of the typed refusals a cancel can meet
 // in normal operation (a foreign, finished or moved run, a result waiting on its worker, a
-// card that is no longer the run's, an eval trial), which are not worth an error log.
+// card that is no longer the run's, an eval-controlled run), which are not worth an error log.
 func isExpectedCancelRefusal(err error) bool {
 	for _, target := range []error{
 		workersvc.ErrRunNotFound, workersvc.ErrRunTerminal, workersvc.ErrOutcomePendingConfirmationRequired,
@@ -2637,6 +2650,8 @@ func cancelRunCardMessage(err error) string {
 		return "That run has already finished."
 	case errors.Is(err, workersvc.ErrOutcomePendingConfirmationRequired):
 		return "This run has a result waiting on its worker; resolve it in uzi"
+	case errors.Is(err, workersvc.ErrEvalInputNotAllowed):
+		return slacksvc.EvalInputNotAllowedText
 	case errors.Is(err, workersvc.ErrCardAnchorMoved), errors.Is(err, workersvc.ErrCardDeliveryInvalidated):
 		return "This card is no longer live. Use the newest run card in your uzi DM."
 	default:
@@ -2711,6 +2726,7 @@ func (g gateSubmitter) SteerRunFromCard(ctx context.Context, userID, runID uuid.
 	case errors.Is(err, workersvc.ErrChatInputNotAllowed),
 		errors.Is(err, workersvc.ErrRunNotFound),
 		errors.Is(err, workersvc.ErrRunTerminal),
+		errors.Is(err, workersvc.ErrEvalInputNotAllowed),
 		errors.Is(err, workersvc.ErrFollowUpFinalizing):
 		return errors.New(steerRunCardMessage(err))
 	default:
@@ -2731,6 +2747,8 @@ func steerRunCardMessage(err error) string {
 		return "That run isn't yours, or it no longer exists."
 	case errors.Is(err, workersvc.ErrRunTerminal):
 		return "That run has already finished."
+	case errors.Is(err, workersvc.ErrEvalInputNotAllowed):
+		return slacksvc.EvalInputNotAllowedText
 	case errors.Is(err, workersvc.ErrFollowUpFinalizing):
 		// Issue #4479: the worker is finalizing the run; retrying cannot succeed.
 		return "That run is finishing; your follow-up was not delivered."

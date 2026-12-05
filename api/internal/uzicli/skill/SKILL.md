@@ -403,11 +403,13 @@ uzi version
   running runs are paused), `Codex account mode:`, and `Harness overflow:`.
   `--json` carries `weekly_reserve_pct` (null = off), `weekly_reserve_pause_running`,
   `codex_account_mode`, and `harness_overflow_enabled`. The table also ends with a
-  `Slack pings:` summary line; it is left out when the server cannot answer the read
+  `Slack pings:` summary line (it always ends ` · run card details shown` or
+  ` · run card details hidden (compact card)`); it is left out when the server cannot answer the read
   (an older server), and `--json` does not carry it.
 - `uzi settings slack get` — show which Slack events ping you: one line per class
   (`Run finished (outcome)`, `Progress`, `Health`, `Automation`), each `ping me`,
-  `card only` or `off`, then the quiet hours (`Quiet hours: 22:00–08:00`, or `off`),
+  `card only` or `off`, then `Run card details: shown|hidden (compact card)`, then the
+  quiet hours (`Quiet hours: 22:00–08:00`, or `off`),
   `Decisions wait during quiet hours: yes|no`, the zone the window is read in
   (`Time zone: Europe/Bucharest (from Slack)`, or `Time zone: UTC (Slack did not report a
   time zone)`), and a line naming what the class choices do not affect (decisions, holds
@@ -415,11 +417,12 @@ uzi version
   hours can hold all but account notices until the window ends, decisions only with
   `--decisions-respect-quiet`). `--json` returns
   `{outcome, progress, health, automation, quiet_start, quiet_end, decisions_respect_quiet,
-  tz, tz_source}`: the class values are `ping`, `card_only` and `off`; `quiet_start` and
+  show_run_details, tz, tz_source}` (`show_run_details` is a bool, default false): the
+  class values are `ping`, `card_only` and `off`; `quiet_start` and
   `quiet_end` are `HH:MM` or both `""` (quiet hours off); `tz` is read-only and
   `tz_source` is `slack` or `utc_fallback`. A new account pings for every class with no
   quiet hours. `uzi settings slack` alone shows help.
-- `uzi settings slack set [--outcome ping|card-only] [--progress ping|card-only] [--health ping|card-only] [--automation ping|off] [--quiet HH:MM-HH:MM|off] [--decisions-respect-quiet[=false]]` —
+- `uzi settings slack set [--outcome ping|card-only] [--progress ping|card-only] [--health ping|card-only] [--automation ping|off] [--quiet HH:MM-HH:MM|off] [--decisions-respect-quiet[=false]] [--show-run-details[=false]]` —
   choose, per class, a Slack ping or only the live run card (`card-only`, `card_only` is
   accepted too); `--automation` takes `ping` or `off`. `--quiet 22:00-08:00` holds pings
   back during that window, read in your Slack time zone (UTC when Slack reported none),
@@ -429,7 +432,9 @@ uzi version
   en dash `get` prints (`22:00–08:00`) is accepted in place of the hyphen. `--quiet off`
   turns quiet hours off. `--decisions-respect-quiet` also makes plans and questions that need you
   wait for the window to end (`=false` turns that off; it takes effect only while quiet
-  hours are set). Only the flags you pass are sent (a setting you omit keeps its value) and
+  hours are set). `--show-run-details` adds the Now note, last activity and details line to
+  the active live run card in Slack (`=false` returns to the compact card, the default);
+  finished-run cards are unchanged. Only the flags you pass are sent (a setting you omit keeps its value) and
   at least one is required. Prints the resulting preferences like `get` (`--json` the same
   object). Usage exit 2, with no request sent, on no flag or a value that is not accepted
   (for example `--outcome off`, `--automation card-only`, `digest-only`,

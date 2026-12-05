@@ -17,6 +17,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
+	"github.com/vtmocanu/uzi/api/internal/runquestion"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -59,6 +60,16 @@ type ReplierStore interface {
 // their forms (PRD #4847 module 3).
 const gateNudgeText = "The plan gate takes Approve, Request changes, or Reject — a bare reply isn't a verdict. " +
 	"Press Request changes or Reject to open a form, or open the run in uzi."
+
+// Refusals of a threaded answer whose card cannot be bound to a payload (issue #4869). The
+// Replier has no base URL, so none of them links the run.
+const (
+	answerNoCardText = "That question's card isn't posted here yet. Answer the new question card when it appears, or open the run in uzi."
+	// answerCardReplacedText covers a legacy card with no recorded digest and a submit that found
+	// the card replaced. It is separate from answerReplacedText, which buttons and the modal use.
+	answerCardReplacedText    = "That question changed or its card was replaced. Answer the latest question card when it appears, or open the run in uzi."
+	answerAlreadyAnsweredText = "That question was already answered here. To answer again, open the run in uzi."
+)
 
 const (
 	// maxReplyRunes bounds an accepted reply before it becomes a reject_plan reason
@@ -119,7 +130,15 @@ type Replier struct {
 
 	// noticeOffer hands an async notice to the process-lifetime notice worker (SetNoticeOffer).
 	noticeOffer NoticeOffer
+
+	// baseURL resolves the public base URL for the run link in the already-answered refusal
+	// (SetBaseURL). Nil, an error, or an empty base leaves the plain text.
+	baseURL func(context.Context) (string, error)
 }
+
+// SetBaseURL wires the public base URL source used to link the run in the already-answered
+// refusal. Call once at startup.
+func (r *Replier) SetBaseURL(fn func(context.Context) (string, error)) { r.baseURL = fn }
 
 // QuestionCardRequest asks the notifier to refresh a run's question card after an answer was
 // accepted from a surface that is not the card itself. QuestionID and QuestionTS name the card
@@ -350,11 +369,14 @@ func (r *Replier) HandleMessage(ctx context.Context, m MessageReply) {
 		// notifier's statusGlyph — and so a future change to the default cannot silently break
 		// the resume of a parked interactive task.
 		if err := r.svc.SubmitInput(ctx, user.ID, anchor.RunID, "follow_up", text, nil); err != nil {
-			if errors.Is(err, ErrFollowUpFinalizing) {
+			switch {
+			case errors.Is(err, ErrFollowUpFinalizing):
 				r.ephemeral(ctx, m, followUpFinalizingText)
-				return
+			case errors.Is(err, ErrEvalInputNotAllowed):
+				r.ephemeral(ctx, m, EvalInputNotAllowedText)
+			default:
+				r.logf("submit follow_up (awaiting_followup)", err)
 			}
-			r.logf("submit follow_up (awaiting_followup)", err)
 			return
 		}
 		r.ack(ctx, m)
@@ -362,11 +384,14 @@ func (r *Replier) HandleMessage(ctx context.Context, m MessageReply) {
 	default:
 		// Live run, no gate → follow_up for the next implement turn.
 		if err := r.svc.SubmitInput(ctx, user.ID, anchor.RunID, "follow_up", text, nil); err != nil {
-			if errors.Is(err, ErrFollowUpFinalizing) {
+			switch {
+			case errors.Is(err, ErrFollowUpFinalizing):
 				r.ephemeral(ctx, m, followUpFinalizingText)
-				return
+			case errors.Is(err, ErrEvalInputNotAllowed):
+				r.ephemeral(ctx, m, EvalInputNotAllowedText)
+			default:
+				r.logf("submit follow_up", err)
 			}
-			r.logf("submit follow_up", err)
 			return
 		}
 		r.ack(ctx, m)
@@ -392,10 +417,13 @@ func (r *Replier) HandleMessage(ctx context.Context, m MessageReply) {
 //   - reply after the current question's message ⇒ it answers that question;
 //   - reply before it ⇒ it answers a superseded one ⇒ refuse, and say so.
 //
-// It survives a requeue for free, which is the property every clock-based scheme
-// failed: the re-park re-uses the question id, so the notifier's identity dedupe does
-// NOT re-post, so the recorded ts still points at the ORIGINAL card — and an answer
-// written before a worker death is still after it, and is still honoured.
+// It survives a requeue for an IDENTICAL payload, which is the property every clock-based
+// scheme failed: the re-park re-uses the question id and the notifier's identity dedupe does
+// NOT re-post, so the recorded ts still points at the ORIGINAL card — and an answer written
+// before a worker death is still after it, and is still honoured. A re-park whose payload
+// changed gets a NEW card (the old one is retired and the anchor takes the new ts), so the ts
+// ordering applies to it like any other new card, and the anchor's recorded digest must still
+// match the latest payload when the answer commits (AnswerOptions.QuestionDigest).
 //
 // The id submitted is the ANCHOR's, i.e. the question the user actually saw, not the
 // run's currently-open one. The server then checks it against runs.open_question_id,
@@ -429,7 +457,7 @@ func (r *Replier) answer(ctx context.Context, m MessageReply, userID uuid.UUID, 
 		// failed, or the state report outran the question message and the notifier is still
 		// waiting. There is nothing to bind the reply to, and guessing is exactly what this
 		// function refuses to do.
-		r.ephemeral(ctx, m, "I haven't posted that question here yet — open the run in uzi to answer it.")
+		r.ephemeral(ctx, m, answerNoCardText)
 		return
 	}
 	if !replyFollows(m.MessageTS, qts) {
@@ -447,15 +475,36 @@ func (r *Replier) answer(ctx context.Context, m MessageReply, userID uuid.UUID, 
 			"That reply had no text — answer in words and I'll pass it to the run.")
 		return
 	}
+	// The anchor's digest says what the card renders. A row with none is a legacy card whose
+	// payload is unknown, and the sentinel marks a payload-less "Answer submitted" card: neither
+	// can be the question a reply answers.
+	digest := strings.TrimSpace(anchor.QuestionDigest.String)
+	if !anchor.QuestionDigest.Valid || digest == "" {
+		r.coalescedEphemeral(ctx, m, "card-replaced", answerCardReplacedText)
+		return
+	}
+	if digest == runquestion.NoPayloadDigest {
+		notice := answerAlreadyAnsweredText
+		if r.baseURL != nil {
+			if base, berr := r.baseURL(ctx); berr == nil {
+				if u := runURL(base, anchor.RunID); u != "" {
+					notice = "That question was already answered here. To answer again, open the run in uzi: " + u
+				}
+			}
+		}
+		r.coalescedEphemeral(ctx, m, "already-answered", notice)
+		return
+	}
 	// RecordOnly: a threaded reply stays acceptable after a modal answer, and twice; the
-	// receipt only records that an answer exists. The coordinates are the anchor's own, so
-	// the submit refuses when a re-card replaced the question between this read and the lock.
+	// receipt only records that an answer exists. The coordinates and digest are the anchor's
+	// own, so the submit refuses when a re-card replaced the question between this read and the lock.
 	wctx, wcancel := writeContext(ctx)
 	defer wcancel()
 	err := r.svc.SubmitAnswers(wctx, userID, anchor.RunID, qid, []string{text}, AnswerOptions{
 		ChannelID: anchor.ChannelID, RootTS: anchor.RootTs,
 		QuestionTS: anchor.QuestionTs.String, QuestionID: anchor.QuestionID.String,
-		Mode: AnswerRecordOnly,
+		QuestionDigest: anchor.QuestionDigest.String,
+		Mode:           AnswerRecordOnly,
 	})
 	switch {
 	case err == nil:
@@ -474,7 +523,7 @@ func (r *Replier) answer(ctx context.Context, m MessageReply, userID uuid.UUID, 
 			})
 		}
 	case errors.Is(err, ErrAnswerCardReplaced):
-		r.ephemeral(ctx, m, "This card was replaced, answer in the newer thread.")
+		r.ephemeral(ctx, m, answerCardReplacedText)
 	case errors.Is(err, ErrAnswerUncertain):
 		// The reply's own context may be dead, and the notice is a message to a person: it goes
 		// out only after the actor, the run's owner and the DM are verified again.

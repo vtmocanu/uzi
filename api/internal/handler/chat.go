@@ -262,6 +262,8 @@ func (h *Handler) CancelChatRun(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusNotFound, "run not found")
 		case errors.Is(err, workersvc.ErrRunTerminal):
 			httpx.Error(w, http.StatusConflict, "run has already finished")
+		case errors.Is(err, workersvc.ErrEvalInputNotAllowed):
+			httpx.ErrorReason(w, http.StatusConflict, err.Error(), "eval_input_not_allowed")
 		default:
 			slog.Error("cancel chat run", "error", err)
 			httpx.Error(w, http.StatusInternalServerError, "internal error")
@@ -318,6 +320,8 @@ func (h *Handler) SteerChatRun(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, workersvc.ErrFollowUpFinalizing):
 			// Issue #4479: the run's worker is finalizing it; the follow-up was not delivered.
 			httpx.ErrorReason(w, http.StatusConflict, "run is finishing; your follow-up was not delivered", "follow_up_finalizing")
+		case errors.Is(err, workersvc.ErrEvalInputNotAllowed):
+			httpx.ErrorReason(w, http.StatusConflict, err.Error(), "eval_input_not_allowed")
 		default:
 			slog.Error("steer chat run", "error", err)
 			httpx.Error(w, http.StatusInternalServerError, "internal error")

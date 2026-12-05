@@ -92,6 +92,13 @@ func (e *writerCardEnv) lastRootEditFallback() string {
 }
 
 func TestCardTerminalGoldensM4(t *testing.T) {
+	for _, c := range terminalSweepGoldenTable() {
+		t.Run(c.name, func(t *testing.T) { renderGolden(t, c.name, c.view()) })
+	}
+}
+
+// terminalSweepGoldenTable is the terminal cases of the sweep milestone.
+func terminalSweepGoldenTable() []cardGoldenCase {
 	finished := time.Date(2026, 11, 29, 14, 26, 0, 0, time.UTC)
 	mr := func(rc *store.GetSlackRunContextRow) {
 		rc.MrWebUrl = pgtype.Text{String: "https://github.com/acme/api/pull/4744", Valid: true}
@@ -128,14 +135,14 @@ func TestCardTerminalGoldensM4(t *testing.T) {
 			rc.FailureReason = pgtype.Text{String: "Push rejected: the branch touches .github/workflows.", Valid: true}
 		}, done(4, "M1", "M2", "M3", "M4")},
 	}
+	var out []cardGoldenCase
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			rc, dto := cardRCUsage(cardRC()), cardDTO()
-			c.rc(&rc)
-			c.dto(&dto)
-			cardGolden(t, c.name, rc, dto, nil)
-		})
+		rc, dto := cardRCUsage(cardRC()), cardDTO()
+		c.rc(&rc)
+		c.dto(&dto)
+		out = append(out, cardGoldenCase{name: c.name, rc: rc, dto: dto, cap: cardTestCap})
 	}
+	return out
 }
 
 // A terminal status renders the final card and records card_final_at on every write path.
@@ -745,5 +752,55 @@ func TestCardSweepMarksAtThePriorityTheDriftWarrants(t *testing.T) {
 				t.Fatalf("mark priority = %v (marked %v), want %v", got, ok, c.want)
 			}
 		})
+	}
+}
+
+// A legacy anchor (a question card recorded with no digest) is selected by the sweep's needs_thread
+// arm. The sweep's reconcile reaches handleQuestion even though the root edit is refused, retires
+// the old card and posts a fresh one that records a digest.
+func TestCardSweepRecardsALegacyQuestionAnchorWhenTheRootEditIsRefused(t *testing.T) {
+	e := newWriterCardEnv(t, "awaiting_input")
+	sw := e.withSweep()
+	e.rc().LatestQuestionID = "q-1"
+	e.cl.question = questionJSON(t, "q-1", questionItem())
+	e.publish("awaiting_input")
+	e.settle()
+	if e.row() == nil || !e.row().QuestionTs.Valid || !e.row().QuestionDigest.Valid {
+		t.Fatalf("setup: the question card must be recorded with a digest: %+v", e.row())
+	}
+	oldTS := e.row().QuestionTs.String
+	e.row().QuestionDigest = pgtype.Text{} // the row a previous release wrote
+	posts := len(e.fp.blocks)
+
+	e.restart()
+	rootTS := e.row().RootTs
+	var rootRefusals []error
+	e.fp.updErr = func(_ int, ts string, _ []slack.Block) error {
+		err := fmt.Errorf("edit: %w", ErrSlackBudgetDenied)
+		if ts == rootTS {
+			rootRefusals = append(rootRefusals, err)
+		}
+		return err
+	}
+	// A changed root render (a new progress note and sequence), so the card writer really attempts
+	// the root edit instead of skipping an unchanged card.
+	e.bumpNote("progress while the card was legacy")
+	e.rc().LastSeq += 3
+	e.clk.advance(time.Minute)
+	sw.queue(e.claimRow("awaiting_input", true, true, false))
+	e.sweep()
+	e.settle()
+
+	if len(rootRefusals) == 0 || e.rootEdits() == 0 {
+		t.Fatalf("the root edit must have reached the fake and been refused: refusals=%d rootEdits=%d", len(rootRefusals), e.rootEdits())
+	}
+	if !errors.Is(rootRefusals[0], ErrSlackBudgetDenied) {
+		t.Fatalf("the root edit must return the injected error: %v", rootRefusals[0])
+	}
+	if len(e.fp.blocks) != posts+1 {
+		t.Fatalf("one fresh question card must post: %d -> %d", posts, len(e.fp.blocks))
+	}
+	if got := e.row(); !got.QuestionDigest.Valid || got.QuestionDigest.String == "" || got.QuestionTs.String == oldTS {
+		t.Fatalf("the anchor must record the new card and its digest: %+v", got)
 	}
 }

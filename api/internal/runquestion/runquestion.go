@@ -117,6 +117,11 @@ func Excerpt(raw []byte) (string, bool) {
 	return text, true
 }
 
+// NoPayloadDigest is the value recorded in slack_run_messages.question_digest when the recorded
+// question card renders no question payload (for example an "Answer submitted" card), so no
+// answer may ever be bound to it. It can never equal a Digest, which is hex.
+const NoPayloadDigest = "none"
+
 // Digest is a short fingerprint of a parsed payload (PRD #4847). A Slack question card or
 // Answer modal carries the digest of the payload it was rendered from, and the answer path
 // compares it with the newest stored payload, before and inside the answer transaction: a

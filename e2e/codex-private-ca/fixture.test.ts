@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import fs from "node:fs/promises";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createServer as httpsServer } from "node:https";
 import { createServer as httpServer, type ServerResponse } from "node:http";
 import { createServer as netServer, type Socket } from "node:net";
@@ -189,7 +190,7 @@ for (const row of ["stalled", "trusted", "no-extra", "unrelated"] as const) {
         const result = JSON.parse(execFileSync(probe.command, probe.args, {
           env: { PATH: "/usr/bin:/bin" }, encoding: "utf8", timeout: 5000,
           input: JSON.stringify({ root: `/data/agent-home/${id}`, source: caFile,
-            key: credential, pem: execFileSync("cat", [caFile], { encoding: "utf8" }) }),
+            key: credential, pem: readFileSync(caFile, "utf8") }),
           stdio: ["pipe", "pipe", "pipe"],
         }));
         assert.equal(result.uid, 10002, "filesystem probe runs as runner");

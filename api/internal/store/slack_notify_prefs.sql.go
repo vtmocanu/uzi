@@ -13,7 +13,7 @@ import (
 )
 
 const getSlackNotifyPrefs = `-- name: GetSlackNotifyPrefs :one
-SELECT user_id, outcome, progress, health, automation, updated_at, quiet_start, quiet_end, decisions_respect_quiet FROM slack_notify_prefs WHERE user_id = $1
+SELECT user_id, outcome, progress, health, automation, updated_at, quiet_start, quiet_end, decisions_respect_quiet, show_run_details FROM slack_notify_prefs WHERE user_id = $1
 `
 
 // The owner's saved Slack notification preferences (PRD #4849). No row (pgx.ErrNoRows) means the
@@ -31,13 +31,27 @@ func (q *Queries) GetSlackNotifyPrefs(ctx context.Context, userID uuid.UUID) (Sl
 		&i.QuietStart,
 		&i.QuietEnd,
 		&i.DecisionsRespectQuiet,
+		&i.ShowRunDetails,
 	)
 	return i, err
 }
 
+const getSlackShowRunDetails = `-- name: GetSlackShowRunDetails :one
+SELECT show_run_details FROM slack_notify_prefs WHERE user_id = $1
+`
+
+// The live card writer's own read of the owner's Show run details preference (issue #4952). No row
+// (pgx.ErrNoRows) means the default: compact.
+func (q *Queries) GetSlackShowRunDetails(ctx context.Context, userID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, getSlackShowRunDetails, userID)
+	var show_run_details bool
+	err := row.Scan(&show_run_details)
+	return show_run_details, err
+}
+
 const upsertSlackNotifyPrefs = `-- name: UpsertSlackNotifyPrefs :one
 INSERT INTO slack_notify_prefs (user_id, outcome, progress, health, automation,
-                                quiet_start, quiet_end, decisions_respect_quiet)
+                                quiet_start, quiet_end, decisions_respect_quiet, show_run_details)
 SELECT $1::uuid,
        COALESCE($2::text, p.outcome, 'ping'),
        COALESCE($3::text, p.progress, 'ping'),
@@ -45,7 +59,8 @@ SELECT $1::uuid,
        COALESCE($5::text, p.automation, 'ping'),
        CASE WHEN $6::boolean THEN $7::time ELSE p.quiet_start END,
        CASE WHEN $6::boolean THEN $8::time ELSE p.quiet_end END,
-       COALESCE($9::boolean, p.decisions_respect_quiet, false)
+       COALESCE($9::boolean, p.decisions_respect_quiet, false),
+       COALESCE($10::boolean, p.show_run_details, false)
 FROM (SELECT 1) one
 LEFT JOIN slack_notify_prefs p ON p.user_id = $1::uuid
 ON CONFLICT (user_id) DO UPDATE SET
@@ -56,8 +71,9 @@ ON CONFLICT (user_id) DO UPDATE SET
     quiet_start = CASE WHEN $6::boolean THEN $7::time ELSE slack_notify_prefs.quiet_start END,
     quiet_end   = CASE WHEN $6::boolean THEN $8::time ELSE slack_notify_prefs.quiet_end END,
     decisions_respect_quiet = COALESCE($9::boolean, slack_notify_prefs.decisions_respect_quiet),
+    show_run_details = COALESCE($10::boolean, slack_notify_prefs.show_run_details),
     updated_at = now()
-RETURNING user_id, outcome, progress, health, automation, updated_at, quiet_start, quiet_end, decisions_respect_quiet
+RETURNING user_id, outcome, progress, health, automation, updated_at, quiet_start, quiet_end, decisions_respect_quiet, show_run_details
 `
 
 type UpsertSlackNotifyPrefsParams struct {
@@ -70,12 +86,14 @@ type UpsertSlackNotifyPrefsParams struct {
 	QuietStart            pgtype.Time `json:"quiet_start"`
 	QuietEnd              pgtype.Time `json:"quiet_end"`
 	DecisionsRespectQuiet pgtype.Bool `json:"decisions_respect_quiet"`
+	ShowRunDetails        pgtype.Bool `json:"show_run_details"`
 }
 
 // Create or partially update the owner's preferences (PRD #4849, #4850). A NULL class argument
 // means "leave that class as it is"; quiet hours use an explicit @set_quiet flag because NULL is
 // also a value there (both times NULL = quiet hours off): @set_quiet false keeps the stored pair,
-// true writes @quiet_start/@quiet_end (NULL clears). A NULL @decisions_respect_quiet keeps it.
+// true writes @quiet_start/@quiet_end (NULL clears). A NULL @decisions_respect_quiet keeps it, and so
+// does a NULL @show_run_details (issue #4952).
 //
 // The proposed INSERT row is MERGED from a snapshot of the stored row (the LEFT JOIN), not built
 // from the arguments alone. Postgres validates CHECK constraints on the proposed row before it
@@ -98,6 +116,7 @@ func (q *Queries) UpsertSlackNotifyPrefs(ctx context.Context, arg UpsertSlackNot
 		arg.QuietStart,
 		arg.QuietEnd,
 		arg.DecisionsRespectQuiet,
+		arg.ShowRunDetails,
 	)
 	var i SlackNotifyPref
 	err := row.Scan(
@@ -110,6 +129,7 @@ func (q *Queries) UpsertSlackNotifyPrefs(ctx context.Context, arg UpsertSlackNot
 		&i.QuietStart,
 		&i.QuietEnd,
 		&i.DecisionsRespectQuiet,
+		&i.ShowRunDetails,
 	)
 	return i, err
 }

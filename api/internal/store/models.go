@@ -2572,6 +2572,7 @@ type SlackNotifyPref struct {
 	QuietStart            pgtype.Time        `json:"quiet_start"`
 	QuietEnd              pgtype.Time        `json:"quiet_end"`
 	DecisionsRespectQuiet bool               `json:"decisions_respect_quiet"`
+	ShowRunDetails        bool               `json:"show_run_details"`
 }
 
 type SlackRunMessage struct {
@@ -2602,6 +2603,7 @@ type SlackRunMessage struct {
 	DeliveryInvalidatedAt       pgtype.Timestamptz `json:"delivery_invalidated_at"`
 	GateClosePending            bool               `json:"gate_close_pending"`
 	ParkSuppressedAt            pgtype.Timestamptz `json:"park_suppressed_at"`
+	QuestionDigest              pgtype.Text        `json:"question_digest"`
 }
 
 type SlackScheduledSend struct {
