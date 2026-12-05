@@ -7,7 +7,7 @@
  *  update the fixture, which test/run-env-names.test.ts enforces. */
 export const RUN_ENV_HARNESS_VERSIONS = {
   claude_agent_sdk: "0.3.332",
-  codex: "0.171.0",
+  codex: "0.172.0",
 } as const;
 
 /** The worker invariants a denylist entry protects (fixtures/run-env/name-rules.json "invariants"). */
@@ -48,6 +48,7 @@ export const RUN_ENV_DENIED_NAMES: readonly RunEnvDeniedRule[] = [
   { value: "DOCKER_CERT_PATH", invariant: "network_wiring", note: "Docker endpoint TLS wiring" },
   { value: "BUILDKIT_HOST", invariant: "network_wiring", note: "BuildKit endpoint the worker provisions" },
   { value: "GOMAXPROCS", invariant: "harness_control", note: "CPU budget the worker sets for Go processes" },
+  { value: "RUST_MIN_STACK", invariant: "harness_control", note: "default stack size for threads spawned by the Rust runtime in Codex" },
   { value: "GOFLAGS", invariant: "harness_control", note: "Go build flags the worker sets" },
   { value: "GOTMPDIR", invariant: "managed_dirs", note: "Go temporary directory the worker manages" },
   { value: "GOMODCACHE", invariant: "managed_dirs", note: "Go module cache the worker manages" },

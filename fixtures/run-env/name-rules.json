@@ -1,7 +1,7 @@
 {
   "harness_versions": {
     "claude_agent_sdk": "0.3.332",
-    "codex": "0.171.0"
+    "codex": "0.172.0"
   },
   "invariants": [
     "worker_credentials",
@@ -103,6 +103,11 @@
       "value": "GOMAXPROCS",
       "invariant": "harness_control",
       "note": "CPU budget the worker sets for Go processes"
+    },
+    {
+      "value": "RUST_MIN_STACK",
+      "invariant": "harness_control",
+      "note": "default stack size for threads spawned by the Rust runtime in Codex"
     },
     {
       "value": "GOFLAGS",

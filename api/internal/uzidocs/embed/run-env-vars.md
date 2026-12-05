@@ -362,7 +362,8 @@ denied:
   `API_TIMEOUT_MS`, `MAX_THINKING_TOKENS`, `MAX_MCP_OUTPUT_TOKENS`,
   `NODE_INSPECTOR_IPC`, `VSCODE_INSPECTOR_OPTIONS`, `API_FORCE_IDLE_TIMEOUT`,
   `ENABLE_TOOL_SEARCH`, `SLASH_COMMAND_TOOL_CHAR_BUDGET`, `AUTOMODE_DECISION_LOG`,
-  `NODE_USE_SYSTEM_CA`, `SANDBOX_RUNTIME`, `SANDBOX_OFFICE_PDF_SEND`, and
+  `NODE_USE_SYSTEM_CA`, `SANDBOX_RUNTIME`, `SANDBOX_OFFICE_PDF_SEND`,
+  `RUST_MIN_STACK` (the default stack size for threads spawned by Codex), and
   `_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL` (a
   provider selector whose leading underscore escapes the `CLAUDE_` prefix).
 - Telemetry switches the Claude CLI reads outside the denied prefixes:
