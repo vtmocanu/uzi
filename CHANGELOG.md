@@ -29,11 +29,6 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 ## [Unreleased]
 
-### Added
-
-- **Connect Asana in the web and manage tasks from the board (#4765).**
-  Choose a workspace, create tasks, move them between project sections, and close or reopen them. The issue tracker guide covers setup, polling costs and supported features.
-
 ## [0.87.0] - 2026-11-05
 
 ### Fixed
