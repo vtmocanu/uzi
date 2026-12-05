@@ -717,11 +717,12 @@ all (the first attempt and up to two retries). If the outcome is unknown (a time
 request, a Slack 5xx, or the API restarting mid-send), the summary is marked
 ambiguous and is **not** resent: the lines it covered are treated as handled,
 so a lost summary is not retried and can leave those lines unseen in Slack.
-A lost summary deletes nothing from uzi: a run's live card and thread still show
-its events, and the web UI still shows your runs and schedules. A line with no
-run behind it (a schedule error, for example) has no card or thread, and uzi's
-notification record follows its own retention, so a lost summary can leave such
-a line unseen. uzi tries to post each waiting decision's card to its run's thread before
+A lost summary deletes no run or schedule from uzi: a run's live card still shows
+its current state and the web UI still shows your runs and schedules. The lines
+the summary carried were never posted to a thread (quiet hours held them instead
+of posting them), and a notification line has no card or thread at all (a
+schedule error, or a CI auto-fix or MR rework halt); uzi's notification record
+follows its own retention, so a lost summary can leave those lines unseen. uzi tries to post each waiting decision's card to its run's thread before
 the summary. If that post fails, the decision stays open in uzi and is retried
 separately, so for a while you may see neither the card nor the summary in
 Slack; the decision is always available in the web UI.
@@ -854,11 +855,11 @@ uzi tries it at most three times in all. If the outcome is unknown (a timeout or
 lost connection after the request, a Slack 5xx, or the API restarting mid-send),
 the digest is marked ambiguous and is **not** resent: the Digest-only notices it
 covered are treated as handled, so a lost digest can leave them unseen in
-Slack. A lost digest deletes nothing from uzi: a run's live card and thread still
-show its events, and the web UI still shows your runs and schedules. A notice
-with no run behind it (a schedule error, for example) has no card or thread, and
-uzi's notification record follows its own retention, so a lost digest can leave
-such a notice unseen.
+Slack. A lost digest deletes no run or schedule from uzi: a run's live card still
+shows its current state and the web UI still shows your runs and schedules.
+Digest-only notices are DMs, not thread posts, so none of them appears on a card
+or in a thread (whether or not it names a run), and uzi's notification record
+follows its own retention, so a lost digest can leave such a notice unseen.
 
 ### Digest only
 

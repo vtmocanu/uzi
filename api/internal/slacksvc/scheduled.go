@@ -195,7 +195,7 @@ type scheduler struct {
 
 // schedProgress counts what the scheduler and its drain have done, for ScheduledQuiesced.
 type schedProgress struct {
-	ticks   atomic.Int64 // ticks that ran to the end (selection included)
+	ticks   atomic.Int64 // ticks that ran to the end after a successful recovery (digest selection included)
 	offered atomic.Int64 // events put on the drain channel
 	handled atomic.Int64 // scheduled events the drain handled to the end
 	timers  atomic.Int64 // offers still waiting on a timer
@@ -208,10 +208,13 @@ type schedProgress struct {
 // work already offered: a later tick can offer more.
 func (n *Notifier) ScheduledQuiesced() bool {
 	p := &n.schedProgress
-	if p.ticks.Load() == 0 || p.timers.Load() != 0 {
+	// Load order matters. handled first: a handler registers any re-offer timer (timers+1) before its
+	// handled count rises, so a handled value seen here implies its timer is visible below. offered
+	// last: a timer that fired in between did offered+1 before timers-1, so it reads as not handled.
+	handled := p.handled.Load()
+	if p.timers.Load() != 0 || p.ticks.Load() == 0 {
 		return false
 	}
-	handled := p.handled.Load() // before offered: an offer made in between reads as not yet handled
 	return handled >= p.offered.Load()
 }
 
@@ -305,7 +308,13 @@ func (s *scheduler) tick(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	defer s.n.schedProgress.ticks.Add(1)
+	defer func() {
+		// Only a tick that ran after a successful recovery counts: before it, digest selection is
+		// skipped, and a test waiting for a settled scheduler must not take that tick as one.
+		if s.recovered {
+			s.n.schedProgress.ticks.Add(1)
+		}
+	}()
 	now := s.n.now()
 	_ = s.recoverClaims(ctx) // a failure is logged there; s.recovered gates what needs recovery done
 	if s.lastHourly.IsZero() || now.Sub(s.lastHourly) >= schedHourly {

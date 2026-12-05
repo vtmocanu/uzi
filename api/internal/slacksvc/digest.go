@@ -51,8 +51,9 @@ const (
 	// The schedule fires window takes no lag (readDigest): fires are read from the single, overwritten
 	// run_schedules.last_fire, so a schedule that fires more often than G always has a last_fire newer
 	// than claimed_at - G, and a lagged window would leave it out of every digest. A fire's fired_at is
-	// stamped by the API just before the one statement that stores it, so the commit race the lag
-	// closes for runs spans one statement for a fire; without the lag a fire stamped before a claim
+	// stamped by the API just before the write that stores it (one statement for recurring schedules,
+	// a short transaction that may wait on the schedule row lock for one-time sweeps), so the commit
+	// race the lag closes for runs is short for a fire; without the lag a fire stamped before a claim
 	// that commits after its reads can still fall between two windows (and API/database clock skew
 	// moves the edge by the skew).
 	digestWindowLag = 5 * time.Minute
@@ -227,9 +228,11 @@ func (s *scheduler) digestPage(ctx context.Context, after uuid.UUID) ([]store.Li
 //  1. Eligibility is re-applied from fresh state: the digest is still on, the slot's due instant is
 //     recomputed from the CURRENT time and zone and is not after now, not at or before the moment
 //     the time was last changed and not older than digestLookback, and the slot is not final. Nothing
-//     re-checks the owner's latest recorded slot or other slots in flight: only this drain claims
-//     digest slots and it holds at most one digest event per owner (schedKey), so no other slot of the
-//     owner has been claimed since the selection.
+//     re-checks the owner's latest recorded slot: only this drain claims digest slots, but the event's
+//     key is released before it is handled, so a later tick can queue a second event for the same
+//     owner meanwhile. Both normally name the same oldest slot and the per-slot final check stops the
+//     second; only a zone change between the two selections could let an earlier date be claimed
+//     after a later one, which still sends at most one digest per local date.
 //  2. Later than digestLateAfter after due: claim the slot only to record skipped_late and release
 //     its rows. No DM is resolved and no Slack call is made.
 //  3. Otherwise: verified DM, readiness, claim, then every read. A read error finishes the claim as
