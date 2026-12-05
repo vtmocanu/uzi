@@ -862,6 +862,9 @@ func TestEvalOperatorProviderOpacityLiveDB(t *testing.T) {
 	if got := notFound("revoked: the selected source", post(candidate("a", ""), candidate("b", ""), lead(""))); got != unknown {
 		t.Fatalf("the revoked selected source answered %q, want the body of an unknown id %q", got, unknown)
 	}
+	// Clear the selection so the other candidates resolve as in the ungranted phase: otherwise every request
+	// would get its 404 from the revoked selected source before the explicit id or the reviewer is read.
+	cliMustExec(t, pool, "UPDATE users SET claude_provider_id=NULL, claude_provider_scope_id=NULL WHERE id=$1", owner)
 	checkNotFound("revoked", random)
 }
 

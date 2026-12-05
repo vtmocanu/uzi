@@ -50,14 +50,14 @@ type frozenReviewerBinding struct {
 	VendorEnablementRev int64      `json:"vendor_enablement_rev"`
 	ProviderKeySecretID *uuid.UUID `json:"provider_key_secret_id,omitempty"`
 	ProviderKeyRev      *int64     `json:"provider_key_rev,omitempty"`
-	// ProviderKeyMode is the provider pin's frozen key mode. A pin frozen before
-	// issue #4900 has none and reads as user_key (keyMode). The schema Down
+	// ProviderKeyMode is the provider pin's frozen key mode. A per-user-key pin,
+	// legacy or new, has none and reads as user_key (keyMode). The schema Down
 	// guards and the documented pre-rollback check read this JSON key at the
 	// top level (the lead pin) and inside cross_binding.
 	ProviderKeyMode string `json:"provider_key_mode,omitempty"`
 }
 
-// keyMode returns the pin's frozen provider key mode, user_key for a legacy pin.
+// keyMode returns the pin's frozen provider key mode, user_key for a pin with none.
 func (b frozenReviewerBinding) keyMode() string {
 	if b.ProviderKeyMode == "" {
 		return "user_key"
