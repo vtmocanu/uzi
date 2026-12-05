@@ -238,11 +238,50 @@ func checkEvalProviderClaim(ctx context.Context, q *store.Queries, run store.Run
 		run.ModelProviderKeyRev != c.ProviderKeyRev {
 		return ErrEvalConfigurationInvalidated
 	}
-	provider, err := q.LockModelProviderForShare(ctx, store.LockModelProviderForShareParams{
-		ID: uuid.UUID(c.ProviderID.Bytes), OwnerUserID: run.UserID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && provider.RetiredAt.Valid) {
+	providerID := uuid.UUID(c.ProviderID.Bytes)
+	// The frozen key mode (equal on the run and the candidate after the compare above) picks the definition
+	// fence. LockModelProviderForShare admits only the owner's own or a shared per-user-key definition, so it
+	// reads an organization-funded definition as missing: the operator arm below takes its own fence.
+	switch c.ProviderKeyMode.String {
+	case providerKeyModeUser:
+		provider, lockErr := q.LockModelProviderForShare(ctx, store.LockModelProviderForShareParams{
+			ID: providerID, OwnerUserID: run.UserID,
+		})
+		if errors.Is(lockErr, pgx.ErrNoRows) || (lockErr == nil && provider.RetiredAt.Valid) {
+			return ErrEvalConfigurationInvalidated
+		}
+		return lockErr
+	case providerKeyModeOperator:
+		// The definition row is taken FOR SHARE NOWAIT under the run lock the finisher holds. A held row
+		// (an admin edit, revoke or key write in flight) is 55P03, which is returned as is and never
+		// mapped to a configuration invalidation: finishRunClaim retries the whole transaction on it, and a
+		// busy definition must not fail the trial.
+		def, lockErr := q.LockOperatorBindingDefinitionForShareNowait(ctx, providerID)
+		if errors.Is(lockErr, pgx.ErrNoRows) {
+			return ErrEvalConfigurationInvalidated
+		}
+		if lockErr != nil {
+			return lockErr
+		}
+		// The grant is read after the fence, in its own statement, so a revoke either committed first and
+		// is seen here, or waits for this claim decision.
+		granted, grantErr := q.GetOperatorBindingGrant(ctx, store.GetOperatorBindingGrantParams{
+			ProviderID: providerID, UserID: run.UserID,
+		})
+		if errors.Is(grantErr, pgx.ErrNoRows) {
+			return ErrEvalConfigurationInvalidated
+		}
+		if grantErr != nil {
+			return grantErr
+		}
+		// An owner who is not granted passes this check on purpose: the claim then settles as
+		// provider_not_granted (the assembly refusal, or lockedProviderRefusal), so the definition's
+		// retirement is never disclosed to a recipient who lost access.
+		if granted && def.RetiredAt.Valid {
+			return ErrEvalConfigurationInvalidated
+		}
+		return nil
+	default:
 		return ErrEvalConfigurationInvalidated
 	}
-	return err
 }
