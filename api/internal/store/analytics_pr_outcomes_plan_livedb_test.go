@@ -302,7 +302,8 @@ func proCounterRange(raw *json.Number, f float64, docDecimals int, loops int64) 
 		return 0, 0
 	}
 	if loops <= 1 {
-		// One loop (or none): the counter is an exact integer, printed as such.
+		// One loop (or none): the counter is an exact integer (PG 18 may print it with zero decimals,
+		// e.g. "5.00"), so floor and ceil agree.
 		return proRatFloor(v).Int64(), proRatCeil(v).Int64()
 	}
 	// Several loops: PostgreSQL prints the per-loop average rounded to dec digits, so the printed
@@ -369,20 +370,19 @@ type proQueryer interface {
 }
 
 // proCheckRowsBudget applies proRowsBudget and reports anything but "within" with t.Errorf. A range
-// that came from multi-loop averages is only trusted on PG 18. It returns the range and whether the
-// budget was met.
-func proCheckRowsBudget(ctx context.Context, t *testing.T, db proQueryer, label string, root *proPlanNode, nodes []*proPlanNode, budget int64, what string) (lo, hi int64, ok bool) {
+// that came from multi-loop averages is only trusted on PG 18.
+func proCheckRowsBudget(ctx context.Context, t *testing.T, db proQueryer, label string, root *proPlanNode, nodes []*proPlanNode, budget int64, what string) {
 	t.Helper()
 	_, _, multi := proRowsRange(nodes)
 	if multi {
 		var major int
 		if err := db.QueryRow(ctx, `SELECT current_setting('server_version_num')::int / 10000`).Scan(&major); err != nil {
 			t.Errorf("%s: read server version: %v", label, err)
-			return 0, 0, false
+			return
 		}
 		if major != 18 {
 			t.Errorf("%s: a runs node ran in several loops and its row range relies on the PostgreSQL 18 EXPLAIN formats, but the server is major %d; re-verify the formats (explain.c Actual Rows and removed counters) before trusting this check:\n%s", label, major, proRender(root, 0))
-			return 0, 0, false
+			return
 		}
 	}
 	verdict, lo, hi := proRowsBudget(nodes, budget)
@@ -392,7 +392,6 @@ func proCheckRowsBudget(ctx context.Context, t *testing.T, db proQueryer, label 
 	case "inconclusive":
 		t.Errorf("%s: inconclusive: runs nodes examined between %d and %d rows (multi-loop averages are rounded), which straddles %s (%d); the plan cannot prove the bound:\n%s", label, lo, hi, what, budget, proRender(root, 0))
 	}
-	return lo, hi, verdict == "within"
 }
 
 // proCheckEventProbe requires the event lookup to be the one index probe, run once per eligible PR.

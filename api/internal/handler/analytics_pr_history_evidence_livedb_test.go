@@ -1649,6 +1649,19 @@ func TestPRHistoryValidateBucketBounds(t *testing.T) {
 	weekly := func() []bk {
 		return []bk{{monday, monday.AddDate(0, 0, 7)}, {monday.AddDate(0, 0, 7), monday.AddDate(0, 0, 14)}, {monday.AddDate(0, 0, 14), now}}
 	}
+	// long: buckets of w weeks from longMonday, the last ending at now.
+	longMonday := time.Date(2024, 9, 2, 0, 0, 0, 0, time.UTC)
+	long := func(w int) []bk {
+		var bs []bk
+		for s := longMonday; s.Before(now); s = s.AddDate(0, 0, 7*w) {
+			e := s.AddDate(0, 0, 7*w)
+			if !e.Before(now) {
+				e = now
+			}
+			bs = append(bs, bk{s, e})
+		}
+		return bs
+	}
 	check := func(window string, bs []bk, allStart *time.Time) error {
 		_, err := prhevValidate(body(window, bs, now), prhevCase{window: window, owner: true}, owner, now, allStart)
 		return err
@@ -1660,7 +1673,11 @@ func TestPRHistoryValidateBucketBounds(t *testing.T) {
 		t.Fatalf("valid all envelope refused: %v", err)
 	}
 	wrongMonday := monday.AddDate(0, 0, 1)
-	short := daily()[1:]
+	// merged: two day buckets merged into one, so the first start, contiguity and the last end
+	// still hold and only the count check can refuse it.
+	merged := daily()
+	merged[2].e = merged[3].e
+	merged = append(merged[:3], merged[4:]...)
 	gap := daily()
 	gap[3].e = gap[3].e.Add(-time.Hour)
 	shifted := daily()
@@ -1680,14 +1697,23 @@ func TestPRHistoryValidateBucketBounds(t *testing.T) {
 		{"shifted first start", "7d", shifted, nil},
 		{"last end is not now", "7d", lastEnd, nil},
 		{"gap between buckets", "7d", gap, nil},
-		{"wrong bucket count", "7d", short, nil},
+		{"wrong bucket count", "7d", merged, nil},
 		{"wrong Monday", "all", weekly(), &wrongMonday},
 		{"all gap", "all", allGap, &monday},
 		{"all wrong count", "all", allCount, &monday},
 		{"all without expected start", "all", weekly(), nil},
+		{"all long history at one-week width", "all", long(1), &longMonday},
 	} {
 		if err := check(tc.window, tc.bs, tc.start); err == nil {
 			t.Errorf("%s: envelope accepted, want refusal", tc.name)
 		}
+	}
+	// Width doubling: 2024-09-02 (a Monday) to 2026-11-20 is 809 days, so one-week buckets would be
+	// 809/7+1 = 116 > 104 and the width doubles to two weeks: 809/14+1 = 58 buckets.
+	if n := len(long(2)); n != 58 {
+		t.Fatalf("fixture has %d two-week buckets, want 58", n)
+	}
+	if err := check("all", long(2), &longMonday); err != nil {
+		t.Errorf("valid two-week all envelope refused: %v", err)
 	}
 }

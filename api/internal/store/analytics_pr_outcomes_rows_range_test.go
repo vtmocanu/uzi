@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -15,7 +16,7 @@ func proTestDoc(node string) []byte { return []byte(`[{"Plan": ` + node + `}]`) 
 
 func TestPRORowsBudget(t *testing.T) {
 	node := func(rows string, loops int, extra string) *proPlanNode {
-		n := `{"Node Type": "Index Scan", "Relation Name": "runs", "Actual Rows": ` + rows + `, "Actual Loops": ` + string(rune('0'+loops)) + extra + `}`
+		n := `{"Node Type": "Index Scan", "Relation Name": "runs", "Actual Rows": ` + rows + `, "Actual Loops": ` + strconv.Itoa(loops) + extra + `}`
 		return proParse(t, "fixture", proTestDoc(n))
 	}
 	for _, c := range []struct {
