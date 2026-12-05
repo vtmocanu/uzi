@@ -1522,8 +1522,8 @@ chain in the diagram above, with no intervening `running`.
 
 - **claimed → paused (`provider_not_granted`)** (PRD #4540 M2): a run bound to an
   organization-funded key whose owner is no longer granted it is refused at its next claim (an issue,
-  task or chat run parks; a judge or job fails with the typed reason, and never parks; an eval trial fails and fails
-  its eval as `configuration_invalidated`, and an eval grade run fails `reviewer_unavailable`, issue #4900). Unlike
+  task or chat run parks; a judge or job fails with the typed reason, and never parks; an eval trial fails with the typed reason
+  and fails its eval as `configuration_invalidated`, and an eval grade run fails `reviewer_unavailable`, issue #4900). Unlike
   `provider_destination_not_allowed` it is not auto-promoted (it is outside the promoter's
   worklist), and unlike `provider_binding_stale` an owner **Resume** is admitted: the next claim decides
   again and re-parks, opening nothing, while the grant is missing. When the promoter sees a
