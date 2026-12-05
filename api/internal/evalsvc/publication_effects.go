@@ -453,24 +453,42 @@ func preparePublicationRef(ctx context.Context, options pushbroker.EvalCreateOpt
 	}
 }
 
-// An expired attempt supersedes an incomplete read or guard walk, but cannot
-// erase a protected-path difference that preparation already observed.
+// A deadline supersedes an incomplete read or guard walk. Preserve a
+// definitive preparation result even if the attempt expired as it returned.
 func publicationPreparationAttemptError(err, attemptErr error) error {
-	if attemptErr != nil && !errors.Is(err, pushbroker.ErrCIConfigPathChanged) {
+	if attemptErr != nil && !definitivePublicationPreparationError(err) {
 		return attemptErr
 	}
 	return err
 }
 
+func definitivePublicationPreparationError(err error) bool {
+	return errors.Is(err, pushbroker.ErrCIConfigPathChanged) || errors.Is(err, pushbroker.ErrRefExists) ||
+		errors.Is(err, pushbroker.ErrInvalidRef) || errors.Is(err, evalartifact.ErrInvalid) ||
+		errors.Is(err, evalartifact.ErrTooLarge) || errors.Is(err, pushbroker.ErrPackTooLarge)
+}
+
 func retryPublicationPreparation(err error) bool {
-	if !retryablePublicationObservation(err) || errors.Is(err, context.Canceled) ||
-		errors.Is(err, pushbroker.ErrRefExists) || errors.Is(err, evalartifact.ErrInvalid) ||
-		errors.Is(err, evalartifact.ErrTooLarge) || errors.Is(err, pushbroker.ErrPackTooLarge) {
+	if !retryablePublicationObservation(err) || errors.Is(err, context.Canceled) || definitivePublicationPreparationError(err) {
 		return false
 	}
 	// A snapshot transport error can be inside the CI guard wrapper. Only an
 	// actual guard refusal is a permanent judgment about the candidate.
 	return !errors.Is(err, pushbroker.ErrCIConfigGuard) || errors.Is(err, pushbroker.ErrEvalSnapshotRead)
+}
+
+func publicationPreparationFailureReason(err error, extended bool) string {
+	var unavailable *pushbroker.EvalUploadUnavailableError
+	switch {
+	case errors.Is(err, pushbroker.ErrRefExists):
+		return "ref_already_present"
+	case errors.As(err, &unavailable), extended && errors.Is(err, pushbroker.ErrEvalSnapshotRead):
+		return "ref_prepare_failed"
+	case errors.Is(err, pushbroker.ErrCIConfigGuard):
+		return "ci_config_changed"
+	default:
+		return "ref_prepare_failed"
+	}
 }
 
 func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPaths []string, now func() time.Time) (publicationResult, error) {
@@ -497,16 +515,8 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 		Patch: trial.Patch, Pack: trial.NeutralPack, CIConfigPaths: ciPaths,
 	}
 	prepared, extended, err := preparePublicationRef(ctx, options, now)
-	var unavailable *pushbroker.EvalUploadUnavailableError
-	switch {
-	case errors.Is(err, pushbroker.ErrRefExists):
-		return publicationNext(pubReleased, "ref_already_present"), nil
-	case errors.As(err, &unavailable), extended && errors.Is(err, pushbroker.ErrEvalSnapshotRead):
-		return publicationNext(pubReleased, "ref_prepare_failed"), nil
-	case errors.Is(err, pushbroker.ErrCIConfigGuard):
-		return publicationNext(pubReleased, "ci_config_changed"), nil
-	case err != nil:
-		return publicationNext(pubReleased, "ref_prepare_failed"), nil
+	if err != nil {
+		return publicationNext(pubReleased, publicationPreparationFailureReason(err, extended)), nil
 	}
 	// Check the fresh ID/visibility binding again after the potentially long
 	// pack fetch and reconstruction. The prepared request is tied to this URL.

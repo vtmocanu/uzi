@@ -64,6 +64,29 @@ func TestPublicationPreparationAttemptErrorPreservesObservedGuardRefusal(t *test
 	}
 }
 
+func TestPublicationPreparationCutoffKeepsDefinitiveResults(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		err          error
+	}{
+		{"existing ref", "ref_already_present", pushbroker.ErrRefExists},
+		{"invalid ref", "ref_prepare_failed", pushbroker.ErrInvalidRef},
+		{"invalid artifact", "ref_prepare_failed", evalartifact.ErrInvalid},
+		{"oversized artifact", "ref_prepare_failed", evalartifact.ErrTooLarge},
+		{"oversized pack", "ref_prepare_failed", pushbroker.ErrPackTooLarge},
+		{"changed CI path", "ci_config_changed", pushbroker.ErrCIConfigPathChanged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := publicationPreparationAttemptError(tc.err, context.DeadlineExceeded)
+			if !errors.Is(got, tc.err) || retryPublicationPreparation(got) ||
+				publicationPreparationFailureReason(got, false) != tc.reason {
+				t.Fatalf("preparation at cutoff: err=%v retry=%t reason=%q, want %v without retry and reason %q",
+					got, retryPublicationPreparation(got), publicationPreparationFailureReason(got, false), tc.err, tc.reason)
+			}
+		})
+	}
+}
+
 func TestPublicationRetriesTransientPreparationLiveDB(t *testing.T) {
 	for _, tc := range []struct {
 		name string
