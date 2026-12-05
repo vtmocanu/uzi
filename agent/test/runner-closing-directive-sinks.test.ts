@@ -124,54 +124,106 @@ describe("Codex in-permit milestone (#5042, T16)", () => {
   const progress = { completed: ["m1"], in_progress: [] };
 
   /** Count the proof-phase git reads, which must never run inside the permit. */
-  function proofCalls(permit: { now: boolean }): { inPermit: () => number; total: () => number } {
+  function proofCalls(permit: { now: boolean }): { inPermit: () => number; total: () => number; restore: () => void } {
     let inside = 0;
     let total = 0;
+    const reals = new Map<string, unknown>();
     for (const name of ["closingRewriteRange", "unpublishedRangeProof"] as const) {
       const real = (git[name] as (...a: unknown[]) => Promise<unknown>).bind(git);
+      reals.set(name, real);
       (git as unknown as Record<string, unknown>)[name] = async (...a: unknown[]) => {
         total++;
         if (permit.now) inside++;
         return real(...a);
       };
     }
-    return { inPermit: () => inside, total: () => total };
+    return {
+      inPermit: () => inside, total: () => total,
+      restore: () => { for (const [name, real] of reals) (git as unknown as Record<string, unknown>)[name] = real; },
+    };
   }
 
   it("a clean milestone lands with the workflow overlay, with no proof work in the permit", async () => {
     advanceWorkflow("base");
     const permit = { now: false };
     const proofs = proofCalls(permit);
-    await scenario({ claim: githubRepo(), github: true, safety: codexSafety(permit), tickRig: true }, async (s) => {
-      const real = commitMsg(s.ctx.worktreePath, "a.txt", REFS(s.iid));
-      advanceWorkflow("advanced");
-      await s.ctx.checkpoint!({ reap: true, progress });
-      assert.equal(s.uploads.length, 1, "the milestone published inside the permit");
-      assert.notEqual(s.uploads[0], real, "the upload is the overlay commit");
-      assert.equal(gitIn(s.f.barePath, ["rev-list", "--parents", "-n", "1", s.uploads[0]!]).split(" ").at(-1), real, "over the real tip");
-      assert.equal(proofs.inPermit(), 0);
-      assert.deepEqual(lines(await s.feed(), /closing|withheld|lifted/), []);
-    });
-    assert.equal(proofs.total(), 0, "a clean candidate never reaches the proof");
+    try {
+      await scenario({ claim: githubRepo(), github: true, safety: codexSafety(permit), tickRig: true }, async (s) => {
+        const real = commitMsg(s.ctx.worktreePath, "a.txt", REFS(s.iid));
+        advanceWorkflow("advanced");
+        await s.ctx.checkpoint!({ reap: true, progress });
+        assert.equal(s.uploads.length, 1, "the milestone published inside the permit");
+        assert.notEqual(s.uploads[0], real, "the upload is the overlay commit");
+        assert.equal(gitIn(s.f.barePath, ["rev-list", "--parents", "-n", "1", s.uploads[0]!]).split(" ").at(-1), real, "over the real tip");
+        assert.equal(proofs.inPermit(), 0);
+        assert.deepEqual(lines(await s.feed(), /closing|withheld|lifted/), []);
+      });
+      assert.equal(proofs.total(), 0, "a clean candidate never reaches the proof");
+    } finally {
+      proofs.restore();
+    }
+  });
+
+  it("the closing reads of a permit milestone never outlive its soft deadline, even with a longer scan budget", async () => {
+    advanceWorkflow("base");
+    const permit = { now: false };
+    const seen: Array<{ name: string; deadlineAt: number }> = [];
+    const g = git as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    const reals = new Map<string, (...a: unknown[]) => Promise<unknown>>();
+    for (const name of ["packFloorFor", "closingScanMessages"]) {
+      const real = g[name]!.bind(git);
+      reals.set(name, real);
+      g[name] = (...a) => {
+        if (recording) seen.push({ name, deadlineAt: (a.at(-1) as { deadlineAt: number }).deadlineAt });
+        return real(...a);
+      };
+    }
+    let soft = 0;
+    let recording = false;
+    try {
+      await scenario({
+        claim: githubRepo(), github: true, safety: codexSafety(permit), tickRig: true,
+        hooks: {
+          scanDeadlineMs: 600_000,
+          armSoftDeadline: () => { soft = Date.now() + 5_000; return { deadlineAt: soft, cancel: () => undefined }; },
+        },
+      }, async (s) => {
+        commitMsg(s.ctx.worktreePath, "a.txt", REFS(s.iid));
+        advanceWorkflow("advanced");
+        recording = true;
+        await s.ctx.checkpoint!({ reap: true, progress });
+        recording = false;
+        assert.equal(s.uploads.length, 1, "the milestone published inside the permit");
+      });
+    } finally {
+      for (const [name, real] of reals) g[name] = real;
+    }
+    assert.ok(soft > 0, "the soft deadline was armed");
+    assert.ok(seen.some((c) => c.name === "packFloorFor") && seen.some((c) => c.name === "closingScanMessages"), JSON.stringify(seen));
+    for (const c of seen) assert.ok(c.deadlineAt <= soft, `${c.name} deadline ${c.deadlineAt - soft}ms past the soft deadline`);
   });
 
   it("a flagged milestone is deferred out of the permit with no proof work in it, and the next tick holds it", async () => {
     advanceWorkflow("base");
     const permit = { now: false };
     const proofs = proofCalls(permit);
-    await scenario({ claim: githubRepo(), github: true, safety: codexSafety(permit), tickRig: true }, async (s) => {
-      const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
-      advanceWorkflow("advanced");
-      await s.ctx.checkpoint!({ reap: true, progress });
-      assert.deepEqual(s.uploads, [], "nothing was published inside the permit");
-      assert.equal(s.f.pendingPublish, true, "the publish is owed to a tick outside the permit");
-      assert.equal(proofs.total(), 0, "no proof work ran in the permit");
-      assert.equal(await s.tick(), "closing_directive_pending", "the out-of-permit tick holds it");
-      assert.equal(proofs.inPermit(), 0);
-      assert.ok(proofs.total() > 0, "the full check ran on the tick");
-      assert.ok((await s.feed()).join("\n").includes(sha.slice(0, 12)));
-      const turn = await s.midRun();
-      assert.equal(turn.action, "remediate");
-    });
+    try {
+      await scenario({ claim: githubRepo(), github: true, safety: codexSafety(permit), tickRig: true }, async (s) => {
+        const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+        advanceWorkflow("advanced");
+        await s.ctx.checkpoint!({ reap: true, progress });
+        assert.deepEqual(s.uploads, [], "nothing was published inside the permit");
+        assert.equal(s.f.pendingPublish, true, "the publish is owed to a tick outside the permit");
+        assert.equal(proofs.total(), 0, "no proof work ran in the permit");
+        assert.equal(await s.tick(), "closing_directive_pending", "the out-of-permit tick holds it");
+        assert.equal(proofs.inPermit(), 0);
+        assert.ok(proofs.total() > 0, "the full check ran on the tick");
+        assert.ok((await s.feed()).join("\n").includes(sha.slice(0, 12)));
+        const turn = await s.midRun();
+        assert.equal(turn.action, "remediate");
+      });
+    } finally {
+      proofs.restore();
+    }
   });
 });

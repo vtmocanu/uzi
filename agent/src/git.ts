@@ -1790,7 +1790,7 @@ export interface CommitObjectIndex {
 
 /** issue #5042 — the rewrite range of closing-directive hits (see GitCache.closingRewriteRange). */
 export type ClosingRewriteRange =
-  | { shape: "tip"; commits: [string] }
+  | { shape: "tip"; base: string; commits: [string] }
   | { shape: "linear"; base: string; commits: string[] }
   | { shape: "unsupported" };
 
@@ -24613,21 +24613,6 @@ export class GitCache {
     }
   }
 
-  /** issue #5042 — the first parent of `commit` under the scan budget; null when unresolved or the budget is missed (fail closed). */
-  async closingFirstParent(
-    barePath: string,
-    commit: string,
-    opts: { deadlineAt: number; signal?: AbortSignal },
-  ): Promise<string | null> {
-    try {
-      if (!SHA40_RE.test(commit)) return null;
-      return await this.budgetedResolveCommit(barePath, `${commit}^1`, opts);
-    } catch (err) {
-      if (this.isScanRethrow(err, opts.signal)) throw err;
-      return null;
-    }
-  }
-
   /**
    * issue #5042 — the rewrite range of the closing-directive `hits` under `tip`. Tip-only when every
    * hit is `tip`; linear when the first parents of the hits share a merge base, no hit is a root,
@@ -24647,7 +24632,7 @@ export class GitCache {
         // A tip-only reword amends a commit with exactly one parent: a root or a merge tip is not supported.
         const f = (await this.budgetedBareGit(barePath, ["rev-list", "--parents", "-n", "1", tip, "--"], opts)).trim().split(" ");
         if (f[0] !== tip || !f.slice(1).every((p) => SHA40_RE.test(p))) return null;
-        return f.length === 2 ? { shape: "tip", commits: [tip] } : { shape: "unsupported" };
+        return f.length === 2 ? { shape: "tip", base: f[1]!, commits: [tip] } : { shape: "unsupported" };
       }
       const parents: string[] = [];
       for (const hit of unique) {
@@ -24684,22 +24669,29 @@ export class GitCache {
    * must list `expected` and nothing else (as a set). Every uploaded tip and the bridge floor must
    * resolve to a commit, else the proof fails closed with `uploaded`. When only the bridge floor
    * keeps commits out of the listing the reason is `bridge_retained`. A git failure or a missed
-   * deadline is `unverifiable`, and so is an `excludeRefs` pattern outside the `refs/uzi-` namespaces
-   * that is not exactly `trackingRef`; a checkpoint-boundary failure and an abort are rethrown.
+   * deadline is `unverifiable`, and so is an `excludeRefs` pattern that is neither exactly `trackingRef`
+   * nor one of the runner's per-run local shapes for `runId`; a checkpoint-boundary failure and an abort are rethrown.
    */
   async unpublishedRangeProof(barePath: string, opts: {
     tip: string; base: string; expected: readonly string[]; uploadedTips: readonly string[];
-    bridgeFloor?: string; excludeRefs: readonly string[]; trackingRef?: string; deadlineAt: number; signal?: AbortSignal;
+    bridgeFloor?: string; excludeRefs: readonly string[]; trackingRef?: string; runId: string;
+    deadlineAt: number; signal?: AbortSignal;
   }): Promise<{ ok: true } | { ok: false; reason: "uploaded" | "bridge_retained" | "unverifiable" }> {
     try {
       if (!SHA40_RE.test(opts.tip) || !SHA40_RE.test(opts.base) || !opts.expected.every((c) => SHA40_RE.test(c))) {
         return { ok: false, reason: "unverifiable" };
       }
-      // An excluded ref is invisible to the proof, so only run-scoped uzi namespaces (a literal ref or a
-      // trailing `/*`) and the caller's own tracking ref may be excluded: anything wider could hide a
-      // published copy of the range and let the proof pass. Fail closed.
-      const allowed = (p: string): boolean => p === opts.trackingRef ||
-        (/^refs\/uzi-[^*\s]*(\/\*)?$/.test(p) && !p.includes(".."));
+      // An excluded ref is invisible to the proof, so only the caller's own tracking ref and the runner's
+      // per-run local namespaces for this `runId` may be excluded. Any other pattern (for example the
+      // mirrored published `refs/uzi-checkpoints/*`, another run's namespace or `refs/uzi-held/*`) could
+      // hide a published copy of the range and let the proof pass. Fail closed.
+      const perRun = new Set([
+        ...["owed", "recovery-episode", "recovery-pin", "coverage", "settle", "archive", "incoming"]
+          .map((ns) => `refs/uzi-${ns}/${opts.runId}/*`),
+        `refs/uzi-cross-check/${opts.runId}`,
+      ]);
+      const runIdOk = /^[A-Za-z0-9_-]+$/.test(opts.runId);
+      const allowed = (p: string): boolean => p === opts.trackingRef || (runIdOk && perRun.has(p));
       if (!opts.excludeRefs.every(allowed)) return { ok: false, reason: "unverifiable" };
       const uploaded: string[] = [];
       for (const t of new Set(opts.uploadedTips)) {

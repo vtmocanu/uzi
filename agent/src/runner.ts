@@ -22926,14 +22926,7 @@ export class RunRunner {
     const range = await this.git.closingRewriteRange(barePath, tip, hits, o);
     if (range === null) return { turn: false, reason: "unverifiable" };
     if (range.shape === "unsupported") return { turn: false, reason: "unsupported_shape" };
-    let base: string;
-    if (range.shape === "tip") {
-      const parent = await this.git.closingFirstParent(barePath, range.commits[0]!, o);
-      if (parent === null) return { turn: false, reason: "unsupported_shape" };
-      base = parent;
-    } else {
-      base = range.base;
-    }
+    const base = range.base;
     if (range.commits.some((c) => state.snapshot!.has(c))) return { turn: false, reason: "inherited" };
     if (state.uploadOverflow) return { turn: false, reason: "unverifiable" };
     // A local-only bridge checkpoint floor is re-added by the finalize bridge over any rewrite
@@ -22945,7 +22938,7 @@ export class RunRunner {
     const proof = await this.git.unpublishedRangeProof(barePath, {
       tip, base, expected: range.commits, uploadedTips: state.uploadedTips,
       ...(bridgeFloor !== undefined ? { bridgeFloor } : {}),
-      trackingRef: runnerTrackingRef(branch),
+      trackingRef: runnerTrackingRef(branch), runId: id,
       excludeRefs: [
         runnerTrackingRef(branch),
         `refs/uzi-owed/${id}/*`, `refs/uzi-recovery-episode/${id}/*`, `refs/uzi-recovery-pin/${id}/*`,

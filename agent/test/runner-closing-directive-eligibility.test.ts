@@ -140,6 +140,45 @@ describe("rewrite range and eligibility (#5042)", () => {
     });
   });
 
+  it("T7b: a closing commit that sat in the clone's object store at hand-off, on no ref, and is resurrected later is inherited", async () => {
+    await scenario({ tickRig: true }, async (s) => {
+      const tree = s.ctx.worktreePath;
+      const head = gitIn(tree, ["rev-parse", "HEAD"]);
+      // The commit exists only as a dangling object when the hand-off snapshot is taken: on no floor and no bare ref.
+      const dangling = commitMsg(tree, "a.txt", CLOSING(s.iid));
+      gitIn(tree, ["reset", "-q", "--hard", head]);
+      const snapshot = await git.commitObjectSnapshot(tree);
+      assert.ok(snapshot?.has(dangling), "the snapshot holds the dangling commit");
+      s.f.closingDirective.snapshot = snapshot!;
+      gitIn(tree, ["update-ref", "HEAD", dangling]);
+      gitIn(tree, ["reset", "-q", "--hard", "HEAD"]);
+      s.elapse();
+      assert.equal(await s.tick(), "published");
+      assert.deepEqual(s.uploads, [dangling]);
+      const feed = await s.feed();
+      assert.match(lines(feed, LIFTED).join("\n"), /\(inherited\)/, JSON.stringify(feed));
+      assert.deepEqual(lines(feed, /withheld/), []);
+      assert.equal((await s.midRun()).action, "proceed");
+      assert.equal(s.f.closingDirective.attempts, 0);
+    });
+  });
+
+  it("T7c: a new flagged commit whose rewrite range holds a pre-existing clean commit is inherited too", async () => {
+    await scenario({ tickRig: true }, async (s) => {
+      const tree = s.ctx.worktreePath;
+      commitMsg(tree, "a.txt", CLOSING(s.iid));
+      const clean = commitMsg(tree, "b.txt", REFS(s.iid));
+      // Only the clean descendant (a member of the rewrite range, not a hit) pre-dates the hand-off.
+      s.f.closingDirective.snapshot = { has: (sha: string) => sha === clean };
+      s.elapse();
+      assert.equal(await s.tick(), "published");
+      assert.deepEqual(s.uploads, [clean]);
+      assert.match(lines(await s.feed(), LIFTED).join("\n"), /\(inherited\)/);
+      assert.equal((await s.midRun()).action, "proceed");
+      assert.equal(s.f.closingDirective.attempts, 0);
+    });
+  });
+
   it("T8: a local-only bridge floor that contains the commit means the finalize bridge would re-add it: lifted as bridge_retained", async () => {
     await scenario({ tickRig: true }, async (s) => {
       const flagged = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));

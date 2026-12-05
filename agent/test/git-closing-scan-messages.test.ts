@@ -37,8 +37,8 @@ afterEach(() => fx.cleanup());
 
 async function bareWith(branch: string): Promise<{ bare: string; tip: string }> {
   const bare = await gc.ensureClone(fx.originPath);
-  execFileSync("git", ["-C", bare, "fetch", "--refmap=", "origin", `+refs/heads/${branch}:refs/uzi-test/${branch}`], { env: ENV });
-  return { bare, tip: git(bare, "rev-parse", `refs/uzi-test/${branch}`) };
+  execFileSync("git", ["-C", bare, "fetch", "--refmap=", "origin", `+refs/heads/${branch}:refs/uzi-owed/r1/${branch}`], { env: ENV });
+  return { bare, tip: git(bare, "rev-parse", `refs/uzi-owed/r1/${branch}`) };
 }
 
 /** A branch `work` with three commits; returns them oldest first. */
@@ -155,7 +155,7 @@ describe("closingRewriteRange", () => {
   it("is tip-only when the only hit is the tip", async () => {
     const [, , c] = threeCommits() as [string, string, string];
     const { bare, tip } = await bareWith("work");
-    assert.deepStrictEqual(await gc.closingRewriteRange(bare, tip, [c], budget()), { shape: "tip", commits: [c] });
+    assert.deepStrictEqual(await gc.closingRewriteRange(bare, tip, [c], budget()), { shape: "tip", base: git(bare, "rev-parse", `${c}^`), commits: [c] });
   });
 
   it("is linear from the octopus merge base of the hits' first parents, oldest first", async () => {
@@ -211,6 +211,15 @@ describe("closingRewriteRange tip shape", () => {
     const m = await bareWith("mrg");
     assert.deepStrictEqual(await gc.closingRewriteRange(m.bare, m.tip, [m.tip], budget()), { shape: "unsupported" });
   });
+
+  it("the tip shape's parent read is budgeted: null past the deadline, an abort is rethrown", async () => {
+    const [, , c] = threeCommits() as [string, string, string];
+    const { bare, tip } = await bareWith("work");
+    assert.strictEqual(await gc.closingRewriteRange(bare, tip, [c], { deadlineAt: Date.now() - 1 }), null);
+    const ctl = new AbortController();
+    ctl.abort(new Error("stop tip"));
+    await assert.rejects(gc.closingRewriteRange(bare, tip, [c], { deadlineAt: FAR(), signal: ctl.signal }), /stop tip/);
+  });
 });
 
 /** An error the checkpoint boundary classifies as a failure to preserve (no aborted signal anywhere). */
@@ -261,7 +270,7 @@ describe("checkpoint-boundary errors are rethrown, never folded into a null or a
         const gcN = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions());
         failGitWhen(gcN, needle, boundaryError(kind));
         await assert.rejects(gcN.unpublishedRangeProof(bare, { tip, base, expected: [a, b, c], uploadedTips: [b],
-          excludeRefs: ["refs/uzi-test/*"], deadlineAt: FAR() }), /boundary/, needle);
+          excludeRefs: ["refs/uzi-owed/r1/*"], runId: "r1", deadlineAt: FAR() }), /boundary/, needle);
       }
     });
 
@@ -286,7 +295,7 @@ describe("checkpoint-boundary errors are rethrown, never folded into a null or a
     await assert.rejects(mk("log").closingScanMessages(bare, tip, [], budget()), GitBoundaryAbortError);
     await assert.rejects(mk("--parents").closingRewriteRange(bare, tip, [a, c], budget()), GitBoundaryAbortError);
     await assert.rejects(mk("rev-list").unpublishedRangeProof(bare, { tip, base, expected: [a, b, c], uploadedTips: [],
-      excludeRefs: ["refs/uzi-test/*"], deadlineAt: FAR() }), GitBoundaryAbortError);
+      excludeRefs: ["refs/uzi-owed/r1/*"], runId: "r1", deadlineAt: FAR() }), GitBoundaryAbortError);
     await assert.rejects(mk("rev-parse").packFloorFor(bare, "work", tip, budget()), GitBoundaryAbortError);
   });
 
@@ -299,7 +308,7 @@ describe("checkpoint-boundary errors are rethrown, never folded into a null or a
     const g2 = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions());
     failGitWhen(g2, "rev-list", new Error("plain failure"));
     assert.deepStrictEqual(await g2.unpublishedRangeProof(bare, { tip, base, expected: [a, b, c], uploadedTips: [],
-      excludeRefs: ["refs/uzi-test/*"], deadlineAt: FAR() }), { ok: false, reason: "unverifiable" });
+      excludeRefs: ["refs/uzi-owed/r1/*"], runId: "r1", deadlineAt: FAR() }), { ok: false, reason: "unverifiable" });
   });
 });
 
@@ -358,7 +367,7 @@ describe("closingScanMessages / packFloorFor bound every git read by the deadlin
 
 describe("unpublishedRangeProof", () => {
   // The test bare mirrors origin's `work` branch (as the tracking ref the caller excludes in prod).
-  const EXCL = ["refs/uzi-test/*"];
+  const EXCL = ["refs/uzi-owed/r1/*"];
 
   async function setup() {
     const [a, b, c] = threeCommits() as [string, string, string];
@@ -369,7 +378,7 @@ describe("unpublishedRangeProof", () => {
     return { a, b, c, bare, tip, base };
   }
   const prove = (bare: string, o: { tip: string; base: string; expected: string[]; uploadedTips?: string[]; bridgeFloor?: string; excludeRefs?: string[]; trackingRef?: string }) =>
-    gc.unpublishedRangeProof(bare, { uploadedTips: [], excludeRefs: EXCL, deadlineAt: FAR(), ...o });
+    gc.unpublishedRangeProof(bare, { uploadedTips: [], excludeRefs: EXCL, runId: "r1", deadlineAt: FAR(), ...o });
 
   it("passes when nothing outside the excluded refs holds the range", async () => {
     const s = await setup();
@@ -384,18 +393,26 @@ describe("unpublishedRangeProof", () => {
 
   it("fails when another ref (not excluded) contains the commit", async () => {
     const s = await setup();
-    git(s.bare, "update-ref", "refs/uzi-other/elsewhere", s.b);
+    git(s.bare, "update-ref", "refs/uzi-coverage/r1/elsewhere", s.b);
     assert.deepStrictEqual(await prove(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c] }), { ok: false, reason: "uploaded" });
-    // An excluded pattern for that ref makes it invisible again.
-    assert.deepStrictEqual(await prove(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c], excludeRefs: [...EXCL, "refs/uzi-other/*"] }),
+    // An excluded per-run pattern for that ref makes it invisible again.
+    assert.deepStrictEqual(await prove(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c], excludeRefs: [...EXCL, "refs/uzi-coverage/r1/*"] }),
       { ok: true });
   });
 
-  it("fails closed on an exclude pattern outside refs/uzi- that is not the caller's tracking ref", async () => {
+  it("fails closed when an uploaded tip or the bridge floor does not resolve", async () => {
+    const s = await setup();
+    const base = { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c] };
+    assert.deepStrictEqual(await prove(s.bare, { ...base, uploadedTips: ["e".repeat(40)] }), { ok: false, reason: "uploaded" });
+    assert.deepStrictEqual(await prove(s.bare, { ...base, bridgeFloor: "e".repeat(40) }), { ok: false, reason: "uploaded" });
+  });
+
+  it("fails closed on an exclude pattern that is not the tracking ref or this run's per-run shape", async () => {
     const s = await setup();
     git(s.bare, "update-ref", "refs/heads/elsewhere", s.b);
     const base = { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c] };
-    for (const bad of ["refs/heads/elsewhere", "refs/heads/*", "refs/*", "refs/uzi-*", "refs/uzi-test/../heads/*", "refs/uzi-x y", "*"]) {
+    for (const bad of ["refs/heads/elsewhere", "refs/heads/*", "refs/*", "refs/uzi-*", "refs/uzi-owed/r1/../heads/*", "refs/uzi-x y", "*",
+      "refs/uzi-checkpoints/*", "refs/uzi-owed/other/*", "refs/uzi-held/x", "refs/uzi-owed/r1/x", "refs/uzi-cross-check/r1/*", "refs/uzi-owed/r1/*/*"]) {
       assert.deepStrictEqual(await prove(s.bare, { ...base, excludeRefs: [...EXCL, bad] }), { ok: false, reason: "unverifiable" }, bad);
     }
     // The caller's own tracking ref is allowed by exact match only.
@@ -403,6 +420,13 @@ describe("unpublishedRangeProof", () => {
     git(s.bare, "update-ref", "refs/heads/work", s.c);
     assert.deepStrictEqual(await prove(s.bare, { ...base, excludeRefs: [...EXCL, "refs/heads/work"] }), { ok: false, reason: "unverifiable" });
     assert.deepStrictEqual(await prove(s.bare, { ...base, excludeRefs: [...EXCL, "refs/heads/work"], trackingRef: "refs/heads/work" }), { ok: true });
+  });
+
+  it("accepts the runner's real per-run exclude shapes", async () => {
+    const s = await setup();
+    const shapes = ["owed", "recovery-episode", "recovery-pin", "coverage", "settle", "archive", "incoming"]
+      .map((ns) => `refs/uzi-${ns}/r1/*`).concat("refs/uzi-cross-check/r1");
+    assert.deepStrictEqual(await prove(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c], excludeRefs: [...EXCL, ...shapes] }), { ok: true });
   });
 
   it("names `bridge_retained` when only the bridge floor holds the commits back", async () => {
@@ -414,7 +438,7 @@ describe("unpublishedRangeProof", () => {
   it("is unverifiable when the deadline has passed", async () => {
     const s = await setup();
     assert.deepStrictEqual(await gc.unpublishedRangeProof(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c],
-      uploadedTips: [], excludeRefs: EXCL, deadlineAt: Date.now() - 1 }), { ok: false, reason: "unverifiable" });
+      uploadedTips: [], excludeRefs: EXCL, runId: "r1", deadlineAt: Date.now() - 1 }), { ok: false, reason: "unverifiable" });
   });
 });
 

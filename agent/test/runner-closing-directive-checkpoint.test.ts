@@ -193,4 +193,136 @@ describe("hold budget (#5042)", () => {
       });
     }
   });
+
+  /** Count the consumer's git reads (the closing scan and the branch-tip read that opens the run) from now on. */
+  function countReads(names: readonly string[]): { n: () => number; restore: () => void } {
+    const g = git as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    const reals = names.map((k) => g[k]!.bind(git));
+    let n = 0;
+    names.forEach((k, i) => { g[k] = (...a) => { n++; return reals[i]!(...a); }; });
+    return { n: () => n, restore: () => names.forEach((k, i) => { g[k] = reals[i]!; }) };
+  }
+
+  it("T14c: step 0 is first and unconditional: a spent budget lifts with hold_budget before any git read, whatever evaluation would say", async () => {
+    await scenario({ tickRig: true }, async (s) => {
+      const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+      s.elapse();
+      assert.equal(await s.tick(), "closing_directive_pending");
+      // Evaluation would now reject the candidate for a different reason (unverifiable).
+      s.f.closingDirective.heldPublishes = CLOSING_HOLD_MAX_PUBLISHES;
+      s.f.closingDirective.uploadOverflow = true;
+      const reads = countReads(["closingScanMessages", "branchTip"]);
+      try {
+        assert.equal((await s.midRun()).action, "proceed");
+        assert.equal(reads.n(), 0, "no git read happens before the budget check");
+      } finally {
+        reads.restore();
+      }
+      assert.equal(s.f.closingDirective.attempts, 0);
+      assert.equal(s.f.closingDirective.trigger, undefined);
+      assert.ok(s.f.closingDirective.released.has(sha));
+      const lifted = lines(await s.feed(), /checkpoint withholding lifted/);
+      assert.equal(lifted.length, 1, JSON.stringify(lifted));
+      assert.match(lifted[0]!, /\(hold_budget\)/);
+    });
+  });
+
+  it("T14d: step 0 runs even when no trigger is pending: a spent budget gives the done gate no turn and no attempt", async () => {
+    await scenario({ tickRig: true }, async (s) => {
+      const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+      s.elapse();
+      assert.equal(await s.tick(), "closing_directive_pending");
+      s.f.closingDirective.trigger = undefined;
+      s.f.closingDirective.heldPublishes = CLOSING_HOLD_MAX_PUBLISHES;
+      const reads = countReads(["closingScanMessages"]);
+      try {
+        assert.equal((await s.done()).action, "proceed", "the hit is still pending but the budget is spent: no turn");
+        assert.equal(reads.n(), 0);
+      } finally {
+        reads.restore();
+      }
+      assert.equal(s.f.closingDirective.attempts, 0);
+      s.elapse();
+      assert.equal(await s.tick(), "published", "the next routine publish releases the pending hit");
+      assert.deepEqual(s.uploads, [sha]);
+      assert.match((await s.feed()).join("\n"), /\(hold_budget\)/);
+    });
+  });
+
+  it("T14e: the consumer's budget boundary: 6 held publishes or 30 minutes is spent, one less is not", async () => {
+    for (const [count, spent] of [[CLOSING_HOLD_MAX_PUBLISHES, true], [CLOSING_HOLD_MAX_PUBLISHES - 1, false]] as const) {
+      await scenario({ tickRig: true }, async (s) => {
+        commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+        s.elapse();
+        assert.equal(await s.tick(), "closing_directive_pending");
+        s.f.closingDirective.heldPublishes = count;
+        const decision = await s.midRun();
+        assert.equal(decision.action, spent ? "proceed" : "remediate", `heldPublishes=${count}`);
+        assert.equal(s.f.closingDirective.attempts, spent ? 0 : 1);
+        assert.equal(lines(await s.feed(), /checkpoint withholding lifted/).length, spent ? 1 : 0);
+      });
+    }
+    for (const [ms, spent] of [[CLOSING_HOLD_MAX_MS, true], [CLOSING_HOLD_MAX_MS - 1, false]] as const) {
+      await scenario({ tickRig: true }, async (s) => {
+        commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+        s.elapse();
+        assert.equal(await s.tick(), "closing_directive_pending");
+        s.elapse(ms);
+        assert.equal((await s.midRun()).action, spent ? "proceed" : "remediate", `elapsed=${ms}`);
+        assert.equal(s.f.closingDirective.attempts, spent ? 0 : 1);
+      });
+    }
+  });
+
+  it("T14f: a budget spent while the proof ran lifts instead of returning a turn", async () => {
+    const g = git as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    const real = g.unpublishedRangeProof!.bind(git);
+    try {
+      await scenario({ tickRig: true }, async (s) => {
+        const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+        s.elapse();
+        assert.equal(await s.tick(), "closing_directive_pending");
+        g.unpublishedRangeProof = async (...a) => { s.clock.t += CLOSING_HOLD_MAX_MS; return real(...a); };
+        assert.equal((await s.midRun()).action, "proceed");
+        assert.equal(s.f.closingDirective.attempts, 0);
+        assert.equal(s.f.closingDirective.trigger, undefined);
+        assert.ok(s.f.closingDirective.released.has(sha));
+        assert.match((await s.feed()).join("\n"), /\(hold_budget\)/);
+      });
+    } finally {
+      g.unpublishedRangeProof = real;
+    }
+  });
+});
+
+describe("the lifted line is a publish outcome (#5042)", () => {
+  it("T21b: a lift is reported once per hit set, and a later confirmed upload reports the recovery", async () => {
+    await scenario({ tickRig: true }, async (s) => {
+      const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+      s.elapse();
+      assert.equal(await s.tick(), "closing_directive_pending");
+      s.elapse(CLOSING_HOLD_MAX_MS);
+      assert.equal((await s.midRun()).action, "proceed");
+      // The same hit set is lifted again: the outcome key dedupes it.
+      s.f.closingDirective.released.delete(sha);
+      assert.equal(await s.tick(), "published");
+      assert.deepEqual(s.uploads, [sha]);
+      const feed = await s.feed();
+      assert.equal(lines(feed, /checkpoint withholding lifted/).length, 1, JSON.stringify(feed));
+    });
+  });
+
+  it("T21c: with no other outcome line, a lift alone arms the later recovery line", async () => {
+    await scenario({}, async (s) => {
+      commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+      s.elapse();
+      await s.ctx.checkpoint!({ reap: true, sink: "done_checkpoint" });
+      const feed = await s.feed();
+      const lifted = feed.findIndex((t) => /checkpoint withholding lifted.*done_boundary/.test(t));
+      const recovered = feed.findIndex((t) => t === "checkpoint publishing recovered — published to origin");
+      assert.ok(lifted >= 0, JSON.stringify(feed));
+      assert.ok(recovered > lifted, JSON.stringify(feed));
+      assert.equal(lines(feed, /withheld|failed|skipped|could not read/).length, 0, "the lift is the only outcome line");
+    });
+  });
 });
