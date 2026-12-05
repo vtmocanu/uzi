@@ -4,7 +4,9 @@
   to exactly three in-cluster destinations: cluster DNS, the api's worker port and
   uzi-fetcher. The model host and the operator-listed provider hosts
   (workers.isolatedLane.providerHosts) are the only external destinations, added by the
-  FQDN provider in worker-isolated-model-egress.yaml, never here.
+  FQDN provider in worker-isolated-model-egress.yaml, never here. Each is admitted by
+  exact name at DNS time and enforced per resolved address, so other hosts that share
+  those addresses are reachable too (ADR-0285).
 
   WHAT IS DELIBERATELY ABSENT, compared with worker-networkpolicy.yaml:
     * workers.networkPolicy.allowWebService: uzi's own web UI is content that does not
