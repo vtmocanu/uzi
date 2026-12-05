@@ -663,6 +663,26 @@ describe("provider lane job: the result fields are checked after the scrub (PRD 
     assert.equal(h.results.length, 0, "nothing was posted");
     assert.ok(replies[0]!.startsWith("error: ") && replies[0]!.includes("a finding names a url or a file, not both"), replies.join(" | "));
   });
+  it("a key-carrying url with a disallowed scheme is still rejected", async () => {
+    const key = MASK + findingSuffix;
+    const cap = newCapture();
+    const replies: string[] = [];
+    const url = "ftp://docs.example.com/p?q=" + CRED + findingSuffix + findingSuffix;
+    const h = await runOnLane(submitFinding({ severity: "info", message_md: "m", url }, replies), { providerKey: key, capture: cap });
+    assert.equal(h.results.length, 0, "nothing was posted");
+    assert.ok(replies[0]!.startsWith("error: ") && replies[0]!.includes("url must be an http or https URL"), replies.join(" | "));
+    assertNoKey(key, JSON.stringify([h.states, h.results, cap.messages, replies]), "a posted body");
+  });
+  it("a key-carrying url with userinfo is still rejected", async () => {
+    const key = MASK + findingSuffix;
+    const cap = newCapture();
+    const replies: string[] = [];
+    const url = "https://someone@docs.example.com/p?q=" + CRED + findingSuffix + findingSuffix;
+    const h = await runOnLane(submitFinding({ severity: "info", message_md: "m", url }, replies), { providerKey: key, capture: cap });
+    assert.equal(h.results.length, 0, "nothing was posted");
+    assert.ok(replies[0]!.startsWith("error: ") && replies[0]!.includes("url must not carry credentials"), replies.join(" | "));
+    assertNoKey(key, JSON.stringify([h.states, h.results, cap.messages, replies]), "a posted body");
+  });
   it("a report whose scrub runs out of its work budget is posted as the budget marker, not as a key form", async () => {
     // A long periodic key against a long periodic text that holds no form of it: the plain scrub gives up and returns its
     // budget marker. The marker holds no key form, so the lane must not claim one.

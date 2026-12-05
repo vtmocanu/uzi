@@ -277,6 +277,22 @@ export function validateJobResult(
 /** A text redactor that can also report whether its output was replaced because it carried a provider key form. */
 type KeyCheckingRedactor = TextRedactor & { check(text: string): { text: string; withheld: boolean } };
 
+/** The error for a finding url that is not an acceptable http(s) URL, or undefined. The messages never echo the url. */
+function checkFindingUrl(url: unknown): string | undefined {
+  if (typeof url !== "string" || url === "") return "url must be a non-empty string";
+  if (byteLen(url) > FINDING_URL_MAX_BYTES) return `url exceeds ${FINDING_URL_MAX_BYTES} bytes`;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return "url is not a valid URL";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "url must be an http or https URL";
+  if (!parsed.hostname) return "url must include a host";
+  if (parsed.username || parsed.password) return "url must not carry credentials";
+  return undefined;
+}
+
 function validateFinding(raw: unknown, scrub?: TextRedactor & Partial<Pick<KeyCheckingRedactor, "check">>): { ok: true; value: JobFindingBody } | { ok: false; error: string } {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, error: "must be an object" };
   const f = raw as Record<string, unknown>;
@@ -287,29 +303,34 @@ function validateFinding(raw: unknown, scrub?: TextRedactor & Partial<Pick<KeyCh
   const message = scrub ? scrub(f.message_md) : f.message_md;
   if (byteLen(message) > FINDING_MESSAGE_MAX_BYTES) return { ok: false, error: `message_md exceeds ${FINDING_MESSAGE_MAX_BYTES} bytes` };
   const scrubField = (v: unknown): unknown => (scrub && typeof v === "string" ? scrub(v) : v);
-  let url = f.url === null ? undefined : scrubField(f.url);
-  const file = f.file === null ? undefined : scrubField(f.file);
+  // Presence is decided on the raw fields (the scrub only changes strings), before any scrub or key check of url or file.
+  const hasUrl = f.url !== undefined && f.url !== null;
+  const hasFile = f.file !== undefined && f.file !== null;
+  const file = hasFile ? scrubField(f.file) : undefined;
   const line = f.line === null ? undefined : f.line;
-  if (url !== undefined && file !== undefined) return { ok: false, error: "a finding names a url or a file, not both" };
+  if (hasUrl && hasFile) return { ok: false, error: "a finding names a url or a file, not both" };
+  if (line !== undefined && !hasFile) return { ok: false, error: "line requires file" };
   // A url-only finding whose scrubbed url still carries a form of the run's provider key is published without the url: the
   // key-form check never fails the job (PRD #4322 D55), and the withheld marker text is not a URL. The decision comes from
-  // the scrub's own check, never from comparing the output to the marker.
-  if (url !== undefined && typeof f.url === "string" && scrub?.check?.(f.url).withheld) url = undefined;
-  if (line !== undefined && file === undefined) return { ok: false, error: "line requires file" };
+  // the scrub's own check (called once), never from comparing the output to the marker. A withheld url is still checked
+  // as submitted, so one that is independently invalid keeps being rejected.
+  let url: unknown;
+  let omitUrl = false;
+  if (hasUrl) {
+    if (scrub?.check && typeof f.url === "string") {
+      const c = scrub.check(f.url);
+      if (c.withheld) {
+        const err = checkFindingUrl(f.url);
+        if (err !== undefined) return { ok: false, error: err };
+        omitUrl = true;
+      } else url = c.text;
+    } else url = scrubField(f.url);
+  }
   const out: JobFindingBody = { severity: f.severity as JobFindingBody["severity"], message_md: message };
-  if (url !== undefined) {
-    if (typeof url !== "string" || url === "") return { ok: false, error: "url must be a non-empty string" };
-    if (byteLen(url) > FINDING_URL_MAX_BYTES) return { ok: false, error: `url exceeds ${FINDING_URL_MAX_BYTES} bytes` };
-    let parsed: URL;
-    try {
-      parsed = new URL(url);
-    } catch {
-      return { ok: false, error: "url is not a valid URL" };
-    }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { ok: false, error: "url must be an http or https URL" };
-    if (!parsed.hostname) return { ok: false, error: "url must include a host" };
-    if (parsed.username || parsed.password) return { ok: false, error: "url must not carry credentials" };
-    out.url = url;
+  if (hasUrl && !omitUrl) {
+    const err = checkFindingUrl(url);
+    if (err !== undefined) return { ok: false, error: err };
+    out.url = url as string;
   }
   if (file !== undefined) {
     if (typeof file !== "string" || file === "") return { ok: false, error: "file must be a non-empty string" };
