@@ -1121,7 +1121,7 @@ for (const stage of ["plan", "code"] as const) {
  });
 }
 
-// Codex plan tool budget (#4987). Calls 1-200 reach the broker, request 201 is refused with a reply,
+// Codex plan and code tool budget (#4987, #5040). Calls 1-200 reach the broker, request 201 is refused with a reply,
 // request 202 ends the check. The grace timer is told apart from the checkpoint timer by its delay.
 const GRACE_MS = 123_457;
 const REFUSAL_SEEN = /refused and not executed/;
@@ -1361,7 +1361,7 @@ it("plan and Codex code briefs state the 200-call budget and the refusal rule", 
  assert.ok(codeBrief.startsWith(codeCrossCheckBrief("Read and Search") + "\n"));
  for (const brief of [planBrief, codeBrief]) {
   assert.match(brief, /budget of 200 tool calls/);
-  assert.match(brief, /refused and not executed/);
+  assert.match(brief, /first tool request after the 200th is refused and not executed/);
   assert.match(brief, /another tool request ends the check without a verdict/);
  }
 });
@@ -1375,19 +1375,17 @@ const providerGrade = () => ({
   credential: "fixture-gateway-credential", model_map: { default: { model: "gateway/reviewer" } } } },
 }) as unknown as Parameters<CodexCrossCheck["runGrade"]>[0];
 
-{
- it("preserved cap (grade): request 201 ends the check with no reply, no notice and no budget timer", async (t) => {
-  const b = budgetRig(t);
-  const attempt = b.r.checker.runGrade(providerGrade(), "Frozen proposal", "/checkout", "/owned", new AbortController().signal, async () => {}, () => {});
-  await assert.rejects(attempt, /tool budget/);
-  assert.equal(b.replies.length, 200, "request 201 got no reply");
-  assert.equal(b.emitted(), 201);
-  assert.equal(b.brokerEntries(), 200);
-  assert.equal(b.replies.some((frame) => textOf(frame).includes("[uzi]")), false);
-  assert.equal(graceTimer(b.timers), undefined);
-  assert.equal(b.timers.pending.length, 0);
- });
-}
+it("preserved cap (grade): request 201 ends the check with no reply, no notice and no budget timer", async (t) => {
+ const b = budgetRig(t);
+ const attempt = b.r.checker.runGrade(providerGrade(), "Frozen proposal", "/checkout", "/owned", new AbortController().signal, async () => {}, () => {});
+ await assert.rejects(attempt, /tool budget/);
+ assert.equal(b.replies.length, 200, "request 201 got no reply");
+ assert.equal(b.emitted(), 201);
+ assert.equal(b.brokerEntries(), 200);
+ assert.equal(b.replies.some((frame) => textOf(frame).includes("[uzi]")), false);
+ assert.equal(graceTimer(b.timers), undefined);
+ assert.equal(b.timers.pending.length, 0);
+});
 
 it("bounds streaming plus complete text and rejects duplicate assistant items", async () => {
  for (const mode of ["delta", "complete", "combined", "duplicate"]) {
