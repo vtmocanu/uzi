@@ -1689,7 +1689,9 @@ for (const stage of ["plan", "code"] as const) {
    const assertBudgetSummary = (): void => {
     const summaries = result.messages.filter(m => m.payload.event === "check_activity_summary");
     assert.equal(summaries.length, 1);
-    const s = summaries[0]!.payload as { reads: Record<string, number>; searches: Record<string, number>; unsettled: number; untracked: number };
+    const s = summaries[0]!.payload as { reads: Record<string, number>; searches: Record<string, number>; unsettled: number; untracked: number; dropped: number; complete: boolean };
+    assert.equal(s.dropped, 0, "no activity event was dropped");
+    if (mode === "budget200" || mode === "budget201") assert.equal(s.complete, true, "the activity capture is complete");
     assert.deepEqual(s.reads, { ok: 200, denied: 0, oversize: 0, limit: 0, error: 0 });
     assert.deepEqual(s.searches, { ok: 0, denied: 0, oversize: 0, limit: 0, error: 0 });
     assert.equal(s.unsettled, 0);
