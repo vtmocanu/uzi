@@ -365,11 +365,15 @@ func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
 		failBeforeCall("mark the daily digest started", errors.New("overflow count without its counter row"))
 		return
 	}
-	started, err := qs.MarkSlackSendStarted(ctx, store.MarkSlackSendStartedParams{
+	// The start waits on the settings and user row locks of its fence: it runs under the same short
+	// deadline as the claim, so an open transaction cannot stall the drain.
+	sctx, scancel := context.WithTimeout(ctx, s.claimTimeout())
+	started, err := qs.MarkSlackSendStarted(sctx, store.MarkSlackSendStartedParams{
 		ID: id, Boot: s.boot, OverflowReported: content.overflow,
 		OverflowItemID: pgtype.UUID{Bytes: content.overflowID, Valid: content.overflowID != uuid.Nil},
 		FenceDigest:    true, FenceDigestAt: fence.at, FenceDigestSetAt: fence.setAt, FenceTz: fence.tz,
 	})
+	scancel()
 	if err != nil {
 		failBeforeCall("mark the daily digest started", err)
 		return
@@ -379,6 +383,13 @@ func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
 		// digest settings after the re-read above. The release is fenced on this claim still being
 		// held, so it gives the attempt back only in the second case and is a no-op in the first.
 		n.logger.Warn("slack notifier: the digest claim moved or its settings changed before its send; nothing was posted", "claim", id.String())
+		n.releaseDigestUnsent(ctx, id)
+		return
+	}
+	// PRD D9 again, after the start: its lock wait can cross the cutoff. Nothing has been sent, so the
+	// slot is released unsent and the next tick records it skipped_late.
+	if n.now().After(freshDue.Add(digestLateAfter)) {
+		n.logger.Info("slack notifier: the digest start crossed its cutoff; released unsent", "claim", id.String())
 		n.releaseDigestUnsent(ctx, id)
 		return
 	}

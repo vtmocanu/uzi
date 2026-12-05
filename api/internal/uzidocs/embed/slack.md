@@ -1316,10 +1316,14 @@ the queue first:
    and leave their digest time set.
 2. Let the pending digests go out at their next digest times, so the waiting
    notices are sent and settled.
-3. Stop every `api` replica, then check that nothing is still waiting:
+3. Stop every `api` replica, then check that nothing is still waiting. An
+   overflow row counts only while it holds folded items and is inside the
+   7-day digest retention; older or empty overflow rows never reach a digest:
 
    ```sql
-   SELECT count(*) FROM slack_deferred_items WHERE route = 'digest' AND consumed_at IS NULL;
+   SELECT count(*) FROM slack_deferred_items
+   WHERE route = 'digest' AND consumed_at IS NULL
+     AND (class <> 'overflow' OR (folded > 0 AND created_at >= now() - interval '7 days'));
    ```
 
 4. Run the `Down` only when the count is 0.

@@ -1687,3 +1687,50 @@ func TestDigestClaimHeldByALockGivesUpAtItsDeadline(t *testing.T) {
 		t.Fatalf("after the lock cleared the digest posted %d times, want 1", n)
 	}
 }
+
+// The start waits on the settings row locks of its fence: a start that cannot get them gives up at
+// its deadline, posts nothing and gives the slot back for a later tick.
+func TestDigestStartHeldByALockGivesUpAtItsDeadline(t *testing.T) {
+	e := newDigestEnv(t, digestDue.Add(time.Hour))
+	e.s.claimTimeoutOverride = 20 * time.Millisecond
+	e.fs.mu.Lock()
+	e.fs.startBlocks = true
+	e.fs.mu.Unlock()
+	done := make(chan struct{})
+	go func() { e.tick(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a digest start blocked on a settings lock stalled the drain")
+	}
+	if n := len(e.summaries()); n != 0 {
+		t.Fatalf("a start that timed out posted %d digests", n)
+	}
+	if s := e.onlyDigest(); s.state != "failed_definite" {
+		t.Fatalf("send = %s/%d, want failed before the call", s.state, s.attempts)
+	}
+}
+
+// A start whose lock wait crosses the cutoff posts nothing: the slot is released unsent and the
+// next tick records it skipped_late (PRD D9).
+func TestDigestStartThatCrossesTheCutoffIsReleasedThenLate(t *testing.T) {
+	e := newDigestEnv(t, digestDue.Add(time.Hour))
+	crossed := false
+	e.fs.hooks["MarkSlackSendStarted"] = func() {
+		if !crossed {
+			crossed = true
+			e.setNow(digestDue.Add(digestLateAfter + time.Second))
+		}
+	}
+	e.tick()
+	if n := len(e.summaries()); n != 0 {
+		t.Fatalf("a start past the cutoff posted %d digests", n)
+	}
+	if s := e.onlyDigest(); s.state != "failed_definite" || s.attempts != 0 {
+		t.Fatalf("send = %s/%d, want released unsent", s.state, s.attempts)
+	}
+	e.tick()
+	if s := e.onlyDigest(); s.state != "skipped_late" {
+		t.Fatalf("next tick = %s/%d, want skipped_late", s.state, s.attempts)
+	}
+}

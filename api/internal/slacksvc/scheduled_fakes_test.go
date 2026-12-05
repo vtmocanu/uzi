@@ -97,6 +97,9 @@ type fakeSched struct {
 	// claimBlocks makes ClaimAndOwnSlackSend wait for its context to end, as a claim waiting on a row
 	// lock another transaction holds would.
 	claimBlocks bool
+	// startBlocks makes MarkSlackSendStarted wait for its context to end, as a start waiting on the
+	// settings row lock of an open save would.
+	startBlocks bool
 	digestPages []uuid.UUID // the keyset cursor of every ListSlackDigestOwners call
 	windows     []fsWindow  // the (after, upto] of every finished-runs and schedule-fires read
 	items       []*fsItem
@@ -651,9 +654,16 @@ func (f *fakeSched) fenced(id, boot uuid.UUID, state string) *fsSend {
 	return nil
 }
 
-func (f *fakeSched) MarkSlackSendStarted(_ context.Context, a store.MarkSlackSendStartedParams) (int64, error) {
+func (f *fakeSched) MarkSlackSendStarted(ctx context.Context, a store.MarkSlackSendStartedParams) (int64, error) {
 	if err := f.enter("MarkSlackSendStarted"); err != nil {
 		return 0, err
+	}
+	f.mu.Lock()
+	blocks := f.startBlocks
+	f.mu.Unlock()
+	if blocks {
+		<-ctx.Done()
+		return 0, ctx.Err()
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
