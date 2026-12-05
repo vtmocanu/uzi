@@ -440,9 +440,10 @@ func (n *Notifier) flushSummary(ctx context.Context, ev schedEvent, channel, sla
 	if err != nil {
 		// The start may have committed with its answer lost; no Slack request was made either way. A
 		// still-claimed slot fails before the call as usual; a slot a successful finish reports as not
-		// claimed (0 rows) is released unsent under this boot, so recovery never reads it as an ambiguous
-		// send and consumes its notices. If every finish try errors, nothing more is tried: recovery
-		// resolves the slot as before.
+		// claimed (0 rows) is released unsent under this boot. A release that commits before recovery
+		// reaches the slot keeps recovery from reading it as an ambiguous send and consuming its notices;
+		// if the release fails on every try, or recovery resolved the slot first, recovery's outcome
+		// stands. If every finish try errors, nothing more is tried: recovery resolves the slot as before.
 		n.logf("mark the quiet-hours summary started", err)
 		fenced := int32(-1)
 		s.finish(ctx, "failed before call", func(c context.Context) (int32, error) {

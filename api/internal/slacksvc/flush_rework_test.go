@@ -833,7 +833,7 @@ func TestFlushStartMarkAppliedWithLostAnswerIsReleasedUnsent(t *testing.T) {
 			}
 			e.fs.startAppliedErr = nil
 			e.otherBootRecovery()
-			if s := e.fs.onlySend(); s.state != "failed_definite" || notice.consumed || notice.claim != uuid.Nil {
+			if s := e.fs.onlySend(); s.state != "failed_definite" || s.attempts != 0 || notice.consumed || notice.claim != uuid.Nil {
 				t.Fatalf("send %+v row %+v after recovery", s, notice)
 			}
 			e.clock.advance(time.Minute)
