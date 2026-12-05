@@ -1253,29 +1253,37 @@ func TestDigestRecoveryInterleavings(t *testing.T) {
 			t.Fatalf("the retry: %+v", e.onlyDigest())
 		}
 	})
-	t.Run("the start mark errors but was applied: nothing is posted and recovery makes it ambiguous", func(t *testing.T) {
-		e := newDigestEnv(t, digestDue)
-		notice := e.notice("schedule_error", "")
-		e.fs.startAppliedErr = errors.New("connection reset by peer")
-		e.tick()
-		if len(e.summaries()) != 0 {
-			t.Fatalf("a digest was posted after the start mark failed: %+v", e.summaries())
-		}
-		if s := e.onlyDigest(); s.state != "sending" || notice.consumed {
-			t.Fatalf("send %+v row %+v: the applied start leaves the claim sending for recovery", s, notice)
-		}
-		e.fs.startAppliedErr = nil
-		// A later process (another boot id) resolves it by state: ambiguous, never resent.
-		otherBoot(e)
-		if s := e.onlyDigest(); s.state != "ambiguous" || !notice.consumed {
-			t.Fatalf("send %+v row %+v after recovery", s, notice)
-		}
-		e.clock.advance(time.Minute)
-		e.tick()
-		if len(e.summaries()) != 0 {
-			t.Fatalf("an ambiguous slot was sent: %+v", e.summaries())
-		}
-	})
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"a dropped connection", errors.New("connection reset by peer")},
+		{"its deadline", context.DeadlineExceeded},
+	} {
+		t.Run("the start mark was applied but its answer was lost to "+tc.name+": released unsent, then retried", func(t *testing.T) {
+			e := newDigestEnv(t, digestDue)
+			notice := e.notice("schedule_error", "")
+			e.fs.startAppliedErr = tc.err
+			e.tick()
+			if len(e.summaries()) != 0 {
+				t.Fatalf("a digest was posted after the start mark failed: %+v", e.summaries())
+			}
+			if s := e.onlyDigest(); s.state != "failed_definite" || s.attempts != 0 || notice.consumed || notice.claim != uuid.Nil {
+				t.Fatalf("send %+v row %+v: an applied start with a lost answer must be released unsent", s, notice)
+			}
+			e.fs.startAppliedErr = nil
+			// Recovery by another boot finds nothing in flight to call ambiguous.
+			otherBoot(e)
+			if s := e.onlyDigest(); s.state != "failed_definite" || notice.consumed {
+				t.Fatalf("send %+v row %+v after recovery", s, notice)
+			}
+			e.clock.advance(time.Minute)
+			e.tick()
+			if len(e.summaries()) != 1 || e.onlyDigest().state != "posted" || !notice.consumed {
+				t.Fatalf("the retry: %+v row %+v, %d posts", e.onlyDigest(), notice, len(e.summaries()))
+			}
+		})
+	}
 	t.Run("recovery resolves the claim before the start mark: no post", func(t *testing.T) {
 		e := newDigestEnv(t, digestDue)
 		notice := e.notice("schedule_error", "")

@@ -375,7 +375,20 @@ func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
 	})
 	scancel()
 	if err != nil {
-		failBeforeCall("mark the daily digest started", err)
+		// The start may have committed with its answer lost (a timeout or a dropped connection). This
+		// caller made no Slack request either way: a still-claimed slot fails before the call as usual,
+		// and a slot the start did move to sending is released unsent under this boot, so recovery never
+		// reads it as an ambiguous send and consumes its notices.
+		n.logf("mark the daily digest started", err)
+		fenced := int32(-1)
+		s.finish(ctx, "failed before call", func(c context.Context) (int32, error) {
+			r, e := qs.FinishSlackSendFailedBeforeCall(c, store.FinishSlackSendFailedBeforeCallParams{ID: id, Boot: s.boot})
+			fenced = r.Fenced
+			return r.Fenced, e
+		})
+		if fenced == 0 {
+			n.releaseDigestUnsent(ctx, id)
+		}
 		return
 	}
 	if started == 0 {
