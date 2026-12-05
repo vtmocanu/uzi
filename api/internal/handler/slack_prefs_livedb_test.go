@@ -519,12 +519,16 @@ func TestSlackPrefsShowRunDetailsRoundTripLiveDB(t *testing.T) {
 	if got := get(t); !got.ShowRunDetails || got.DigestAt == nil || *got.DigestAt != "08:30" || !cardWriterRead(t) {
 		t.Fatalf("a digest-only PUT lost show_run_details, or the digest did not save: %+v", got)
 	}
+	before, err := q.GetSlackNotifyPrefs(ctx, owner)
+	if err != nil || !before.DigestSetAt.Valid {
+		t.Fatalf("stored digest_set_at = %+v (err %v), want it set by the digest save", before.DigestSetAt, err)
+	}
 	put(t, `{"show_run_details":false}`)
 	if got := get(t); got.ShowRunDetails || got.DigestAt == nil || *got.DigestAt != "08:30" {
 		t.Fatalf("a show_run_details-only PUT lost the digest time: %+v", got)
 	}
-	row, err := q.GetSlackNotifyPrefs(ctx, owner)
-	if err != nil || !row.DigestSetAt.Valid {
-		t.Fatalf("stored digest_set_at = %+v (err %v), want it kept by the show_run_details save", row.DigestSetAt, err)
+	after, err := q.GetSlackNotifyPrefs(ctx, owner)
+	if err != nil || !after.DigestSetAt.Valid || !after.DigestSetAt.Time.Equal(before.DigestSetAt.Time) {
+		t.Fatalf("digest_set_at %v -> %+v (err %v), want it unchanged by the show_run_details save", before.DigestSetAt.Time, after.DigestSetAt, err)
 	}
 }
