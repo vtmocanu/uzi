@@ -1148,6 +1148,19 @@ refresh of the latest state (see
 - **A refresh can be missed.** uzi drops a change when too many are pending at
   once, and a publish can fail. The view then waits for the next change or your
   next open.
+- **Late blank views are repaired on a best-effort basis.** When uzi sends a
+  blank view (a cleared Home, the link prompt or the first placeholder) and
+  Slack's answer is lost or times out, Slack may still apply it late and wipe
+  your Home. For the next 24 hours uzi therefore does not skip a refresh for
+  that member as unchanged: each open of the tab or run change republishes
+  against the view Slack last acknowledged, and if Slack reports a conflict uzi
+  publishes your Home again. This needs an open or a run change to trigger it,
+  and is forgotten on an `api` restart, when the member drops out of the
+  tracked set or when the Slack installation changes. After 24 hours a late
+  blank view is repaired only by an open that reports a different view or by
+  changed content. A second conflict leaves the Home blank until your next
+  open. The extra republishes still stay within the 10-second pacing and the
+  Slack rate limit.
 
 ### Thread links
 
