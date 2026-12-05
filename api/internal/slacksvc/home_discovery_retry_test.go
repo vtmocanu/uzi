@@ -41,6 +41,12 @@ func TestInstallClientRateLimitedDiscoveryIsNotRepeatedInsideRetryAfter(t *testi
 
 // Two queued hook clears share the token: one rate limited discovery must serve both, so the drain
 // makes one auth.test and one bots.info call in total.
+//
+// The poster here keeps its real clock while the publisher's clock is the fake one fixed at
+// 2026-12-01 (the base-compatible helpers cannot inject the poster's clock). The test therefore
+// relies on the real wall clock being later than that fake instant plus the 17s Retry-After: the
+// hold's deadline then lies in the publisher's future, so the publisher's wake for the held clears is
+// not yet due and the drain stops instead of retrying discovery.
 func TestHomeRateLimitedDiscoveryIsSharedByQueuedClears(t *testing.T) {
 	e := newHPEnv(t)
 	s := newHomeSlackServer(t)

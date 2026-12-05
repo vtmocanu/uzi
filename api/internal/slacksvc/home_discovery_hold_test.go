@@ -201,6 +201,58 @@ func TestInstallClientHoldsEveryRateLimitedTokenAndPrunesExpiredOnes(t *testing.
 	}
 }
 
+// A change, a permalink fill and an owner job that run while discovery is held are re-queued at the
+// deadline plus a millisecond with their failure counts untouched, and make no discovery request.
+func TestHomeRateLimitedDiscoveryDefersChangeFillAndOwnerJobsWithoutFailures(t *testing.T) {
+	e := newHPEnv(t)
+	s := newHomeSlackServer(t)
+	s.reply("auth.test", authTestGrid)
+	replyAdvancing(s, "bots.info", e.clock, 0, http.StatusTooManyRequests, "17", "")
+	poster, _ := homePosterOver(t, s, e.budget)
+	poster.now = e.clock.Now
+	pub, err := newHomePublisher(e.cfg, &hpDiscoveryAPI{hpSlack: e.slack, poster: poster})
+	if err != nil {
+		t.Fatalf("newHomePublisher: %v", err)
+	}
+	e.pub = pub
+
+	deadline := e.clock.at().Add(17 * time.Second)
+	wake := deadline.Add(time.Millisecond)
+
+	// A hook clear runs first and records the hold.
+	e.pub.LinkChanged([]string{"U2"}, uuid.Nil)
+	e.drain()
+	if a, b := s.count("auth.test"), s.count("bots.info"); a != 1 || b != 1 {
+		t.Fatalf("auth.test=%d bots.info=%d, want 1 and 1", a, b)
+	}
+
+	// Jobs that were already failing twice, ready now, run while the hold is active.
+	const priorFails = 2
+	changeKey := homeOpenKey{origin: "T1", slack: "U5"}
+	fillKey := homeOpenKey{origin: "T1", slack: "U6"}
+	owner := uuid.New()
+	e.pub.changes.put(changeKey, &homeOpenJob{kind: homeRefreshChange, origin: "T1", slack: "U5", fails: priorFails})
+	e.pub.fills.put(fillKey, &homeFill{origin: "T1", slack: "U6", fails: priorFails,
+		targets: []homeFillTarget{{run: uuid.New(), channel: "D1", ts: "1.1"}}})
+	e.pub.mu.Lock()
+	e.pub.hookOwners.put(owner, &homeOwnerJob{owner: owner, fails: priorFails})
+	e.pub.mu.Unlock()
+	e.drain()
+
+	if a, b := s.count("auth.test"), s.count("bots.info"); a != 1 || b != 1 {
+		t.Fatalf("held jobs made auth.test=%d bots.info=%d requests, want 1 and 1", a, b)
+	}
+	if j, ok := e.pub.changes.get(changeKey); !ok || !j.readyAt.Equal(wake) || j.fails != priorFails {
+		t.Errorf("change job not deferred to %v with %d fails: %+v ok=%v", wake, priorFails, j, ok)
+	}
+	if f, ok := e.pub.fills.get(fillKey); !ok || !f.readyAt.Equal(wake) || f.fails != priorFails {
+		t.Errorf("fill job not deferred to %v with %d fails: %+v ok=%v", wake, priorFails, f, ok)
+	}
+	if j, ok := e.pub.hookOwners.get(owner); !ok || !j.readyAt.Equal(wake) || j.fails != priorFails {
+		t.Errorf("owner job not deferred to %v with %d fails: %+v ok=%v", wake, priorFails, j, ok)
+	}
+}
+
 // The publisher waits a rate-limited discovery out: queued hook clears and a queued open all wake a
 // millisecond past the deadline, count no failure, and run again once it has passed.
 func TestHomeRateLimitedDiscoveryWakesJobsAtTheDeadlineWithoutFailures(t *testing.T) {
