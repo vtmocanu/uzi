@@ -151,6 +151,10 @@ func TestPosterMarksOnlyAPacedPostThatWasTriedAndFailed(t *testing.T) {
 			_, err := p.PostBlocks(ctx, "D1", "", "x", nil)
 			return err
 		},
+		"PostThreadBroadcast": func(ctx context.Context, p *slackPoster) error {
+			_, err := p.PostThreadBroadcast(ctx, "D1", "1.0", "x", nil)
+			return err
+		},
 		"Post": func(ctx context.Context, p *slackPoster) error {
 			_, err := p.Post(ctx, "D1", "", "x")
 			return err

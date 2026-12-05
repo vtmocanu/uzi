@@ -41,6 +41,10 @@ func (p *prefsRedeliveryPoster) PostBlocks(_ context.Context, channel, _, _ stri
 	return "1.0", nil
 }
 
+func (p *prefsRedeliveryPoster) PostThreadBroadcast(ctx context.Context, channel, thread, fallback string, blocks []slack.Block) (string, error) {
+	return p.PostBlocks(ctx, channel, thread, fallback, blocks)
+}
+
 func (p *prefsRedeliveryPoster) postsTo(channel string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()

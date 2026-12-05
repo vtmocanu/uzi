@@ -338,6 +338,7 @@ type blockCall struct {
 	sectionText               string
 	contextText               string
 	actionIDs                 []string
+	broadcast                 bool
 }
 type updateBlockCall struct {
 	channel, ts, fallback string
@@ -441,8 +442,17 @@ func (p *fakePoster) Update(_ context.Context, ch, ts, text string) error {
 	return nil
 }
 func (p *fakePoster) PostBlocks(_ context.Context, ch, thread, fallback string, blks []slack.Block) (string, error) {
+	return p.recordBlocks(ch, thread, fallback, blks, false)
+}
+
+// PostThreadBroadcast records in the same log and kind as PostBlocks, with the broadcast flag set.
+func (p *fakePoster) PostThreadBroadcast(_ context.Context, ch, thread, fallback string, blks []slack.Block) (string, error) {
+	return p.recordBlocks(ch, thread, fallback, blks, true)
+}
+
+func (p *fakePoster) recordBlocks(ch, thread, fallback string, blks []slack.Block, broadcast bool) (string, error) {
 	ids, sectionText := blockSummary(blks)
-	call := blockCall{channel: ch, thread: thread, fallback: fallback, sectionText: sectionText, contextText: contextText(blks), actionIDs: ids}
+	call := blockCall{channel: ch, thread: thread, fallback: fallback, sectionText: sectionText, contextText: contextText(blks), actionIDs: ids, broadcast: broadcast}
 	p.blocks = append(p.blocks, call)
 	p.blocksRaw = append(p.blocksRaw, blks)
 	p.tsSeq++
