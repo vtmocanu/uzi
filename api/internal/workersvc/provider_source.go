@@ -29,14 +29,21 @@ var (
 	// (retired, URL no longer allowlisted, key missing or disabled). Never falls back to a vendor
 	// credential or to the other engine. 409 provider_source_unusable.
 	ErrProviderSourceUnusable = errors.New("provider_source_unusable")
-	// ErrProviderLaneUnsupported: isolated (egress-profile, i.e. site-list job) runs, a cross-check
-	// checker whose engine is neither Claude nor Codex (checkerLaneDecision), and a checker create whose
-	// lead's frozen binding changed between the read and the lock (the create closure's fail-closed
-	// fence); a checker under a selected source for its own engine is provider-bound (Codex PRD #4574 M2,
-	// Claude PRD #4322 M2, whatever the lead's binding), as are a Claude judge (PRD #4322 M1a), a Codex
-	// judge (PRD #4574 M1) and a Claude job without a site list (M1b), while a
-	// site-list job under a selected Claude source is refused, usable or not. 409 provider_lane_unsupported.
+	// ErrProviderLaneUnsupported: a cross-check checker whose engine is neither Claude nor Codex
+	// (checkerLaneDecision), a checker create whose lead's frozen binding changed between the read and the
+	// lock (the create closure's fail-closed fence), and a job created without a transaction (jobLaneNonAtomic
+	// refuses a site-list job under a selected source); a checker under a selected source for its own engine
+	// is provider-bound (Codex PRD #4574 M2, Claude PRD #4322 M2, whatever the lead's binding), as are a
+	// Claude judge (PRD #4322 M1a), a Codex judge (PRD #4574 M1) and a Claude job, with or without a site
+	// list (M1b, and M3 for a site-list job, which ErrProviderHostNotAdmittedIsolated gates). It is also the
+	// claim-time refusal of a provider-bound run on a lane or worker that cannot carry it. 409
+	// provider_lane_unsupported.
 	ErrProviderLaneUnsupported = errors.New("provider_lane_unsupported")
+	// ErrProviderHostNotAdmittedIsolated: a provider-bound site-list job whose frozen provider host is not an
+	// operator-listed isolated provider host on port 443 (PRD #4322 M3, D41). At create it is a typed 409
+	// with the create rolled back; at claim time it is the terminal failure_reason of the exact claim.
+	// 409 provider_host_not_admitted_isolated.
+	ErrProviderHostNotAdmittedIsolated = errors.New("provider_host_not_admitted_isolated")
 	// ErrProviderModelUnmapped: a model the run would use is neither a mapped alias nor a mapped
 	// target of the bound provider's model map. 409 provider_model_unmapped.
 	ErrProviderModelUnmapped = errors.New("provider_model_unmapped")

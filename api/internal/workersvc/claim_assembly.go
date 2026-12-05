@@ -265,14 +265,16 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// Codex judge is supported (PRD #4322 M1a, #4574 M1); the worker capability check below gates it.
 	// A provider-bound cross-check checker is supported for either engine (Codex PRD #4574 M2, Claude
 	// PRD #4322 M2); the worker capability check below gates each engine.
-	// A Claude job is supported (PRD #4322 M1b); a provider-bound Codex job (a data error) stays refused,
-	// and a profile-bound (isolated) provider job is refused by the isolated term.
+	// A Claude job is supported (PRD #4322 M1b), a profile-bound (isolated site-list) Claude job too since
+	// M3 (it needs claude_provider_isolated_v1, checked below, and the host decision of assembleProviderBinding);
+	// a provider-bound Codex job (a data error) stays refused, and so does every other profile-bound
+	// provider run: only a job is admitted onto the isolated lane.
 	if providerBoundRun(run) && ((run.Kind == runkind.Job && run.Harness != harnessClaude) ||
-		isolated || (run.Harness != harnessClaude && run.Harness != harnessCodex) ||
+		(isolated && run.Kind != runkind.Job) || (run.Harness != harnessClaude && run.Harness != harnessCodex) ||
 		(run.Harness == harnessCodex && run.Kind == runkind.Chat)) {
 		return nil, errProviderLaneClaimRefused
 	}
-	if providerBoundRun(run) && !workerSupportsProvider(wkr, run.Harness, run.Kind) {
+	if providerBoundRun(run) && !workerSupportsProvider(wkr, run.Harness, run.Kind, isolated) {
 		return nil, errProviderLaneClaimRefused
 	}
 	// PRD #1906 M5 (Decision 9): the Go backstop of ClaimRun's two-way isolated-lane clause. A

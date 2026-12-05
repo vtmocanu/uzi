@@ -136,8 +136,9 @@ func writeV1JobError(w http.ResponseWriter, op string, err error) {
 	case errors.Is(err, workersvc.ErrJobTerminal):
 		httpx.ErrorReason(w, http.StatusConflict, "the job has already finished", v1ReasonJobTerminal)
 	case writeProviderCreateRefusal(w, err):
-		// Issue #4541: the typed provider refusals of run creation (PRD #4322 M1b: an unusable source,
-		// an unmapped job model, or a site-list job under a Claude source), answered by the shared helper.
+		// Issue #4541: the typed provider refusals of run creation (PRD #4322 M1b: an unusable source or
+		// an unmapped job model; M3: a site-list job whose provider host is not an operator-listed isolated
+		// provider host, provider_host_not_admitted_isolated), answered by the shared helper.
 	default:
 		slog.Error("v1 jobs: "+op, "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")

@@ -487,8 +487,9 @@ components:
         base URL no longer allowed, or an organization-funded provider no longer shared with the
         owner), the provider's model map does not map the job's model (reason
         provider_model_unmapped), or the job names a site list in egress_profile
-        while that source is a model provider, which site-list jobs do not support
-        yet (reason provider_lane_unsupported).
+        while that source is a model provider whose host is not an operator-listed
+        isolated-lane provider host on port 443 (reason
+        provider_host_not_admitted_isolated).
       content:
         application/json:
           schema:

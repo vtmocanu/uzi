@@ -137,7 +137,7 @@ func (s *Service) SubmitCodeCrossCheck(ctx context.Context, worker store.Worker,
 		}
 		// Fast-fail for a Provider decision only (the code checker runs on the lead's worker, so that
 		// worker must advertise the provider checker capabilities); a vendor checker is unaffected.
-		if resolved.ProviderSource != nil && !workerSupportsProvider(worker, string(harness), runkind.CrossCheck) {
+		if resolved.ProviderSource != nil && !workerSupportsProvider(worker, string(harness), runkind.CrossCheck, false) {
 			return store.Run{}, ErrCrossCheckUnavailable
 		}
 		contextBytes, e := json.Marshal(map[string]any{"issue_title": locked.IssueTitle, "issue_description": locked.IssueDescription})

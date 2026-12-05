@@ -54,10 +54,14 @@ type harnessCreationOrigin struct {
 	// before the lane read, a job whose owner selected no Claude source is a vendor job (resolved
 	// exactly as before), and one whose owner selected a Claude source is provider-bound to it (frozen
 	// under the same lock, then verified against its model map); a job on a site list (JobSiteList) with
-	// a Claude source selected is refused (ErrProviderLaneUnsupported), usable or not. It requires an
-	// explicit recognized harness and is mutually exclusive with CheckerLane and JudgeLane.
+	// a Claude source selected is provider-bound too (PRD #4322 M3), and the create closure admits it only
+	// when the frozen provider's host is an operator-listed isolated provider host on port 443
+	// (ErrProviderHostNotAdmittedIsolated otherwise). It requires an explicit recognized harness and is
+	// mutually exclusive with CheckerLane and JudgeLane.
 	JobLane bool
-	// JobSiteList says the job names an egress profile (a site list). Only meaningful with JobLane.
+	// JobSiteList says the job names an egress profile (a site list). Only meaningful with JobLane; the
+	// transactional create reads the closure's resolved profile instead, and only the non-transactional
+	// path (jobLaneNonAtomic, which keeps refusing a site-list job under a selected source) reads this flag.
 	JobSiteList bool
 	// ConsumerGateRepo, when valid, makes createRunAtomic take that repository's shared terminal
 	// consumer gate as the first lock of the create transaction (issue #4488, ADR-4007 T3). The zero

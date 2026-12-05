@@ -1613,7 +1613,7 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 				slices.Contains(w.ProtocolCapabilities, protocol) &&
 				(!r.EvalGradePairwise || slices.Contains(w.ProtocolCapabilities, capability.EvalGradePairwiseV1)) &&
 				(r.Kind != runkind.EvalGrade || !r.ModelProviderKeyMode.Valid ||
-					workerSupportsProvider(store.Worker{ProtocolCapabilities: w.ProtocolCapabilities}, r.Harness, r.Kind))
+					workerSupportsProvider(store.Worker{ProtocolCapabilities: w.ProtocolCapabilities}, r.Harness, r.Kind, r.EgressProfileID.Valid))
 		}) {
 			return unavailable
 		}

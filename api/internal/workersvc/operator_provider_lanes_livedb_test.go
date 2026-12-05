@@ -289,12 +289,14 @@ func TestOperatorBoundClaudeCheckerClaimLiveDB(t *testing.T) {
 	}
 }
 
-// TestOperatorSourceIsRefusedByTheIsolatedLaneLiveDB pins the isolated-lane refusal for an organization-funded
-// source (R12: refused until #4322 M3): a site-list job under a granted, usable organization selection is
-// refused at creation with no row, and an organization-bound run that carries an egress profile is refused at
-// claim assembly before any credential read.
-func TestOperatorSourceIsRefusedByTheIsolatedLaneLiveDB(t *testing.T) {
-	t.Run("a site-list job is refused at creation", func(t *testing.T) {
+// TestOperatorSourceIsolatedLaneAdmissionLiveDB pins the isolated-lane rules for an organization-funded
+// source (R12; PRD #4322 M3 admits it): a site-list job under a granted, usable organization selection is
+// refused at creation with no row unless its host is an operator-listed isolated provider host (judged after
+// the grant, which the source rung holds), and is then frozen as an operator_key job on its egress profile;
+// an organization-bound run that carries an egress profile and is NOT a job is still refused at claim
+// assembly before any credential read. (Renamed from TestOperatorSourceIsRefusedByTheIsolatedLaneLiveDB.)
+func TestOperatorSourceIsolatedLaneAdmissionLiveDB(t *testing.T) {
+	t.Run("a site-list job: refused for an unlisted host, admitted for a listed one", func(t *testing.T) {
 		p := newPJobFix(t)
 		d := newOpDef(t, p.env, p.userID)
 		d.grant()
@@ -304,12 +306,30 @@ func TestOperatorSourceIsRefusedByTheIsolatedLaneLiveDB(t *testing.T) {
 		}
 		_, name := p.je.seedProfile(t, "docs.example.com")
 		before := p.jobCount()
-		if _, err := p.svc.CreateJobRun(p.env.ctx, profileReq(cliCaller(p.userID), name)); !errors.Is(err, ErrProviderLaneUnsupported) {
-			t.Fatalf("site-list job err = %v, want provider_lane_unsupported", err)
+		if _, err := p.svc.CreateJobRun(p.env.ctx, profileReq(cliCaller(p.userID), name)); !errors.Is(err, ErrProviderHostNotAdmittedIsolated) {
+			t.Fatalf("site-list job with no listed host: err = %v, want provider_host_not_admitted_isolated", err)
 		}
 		p.wantNoNewJob(before)
+
+		p.svc.p.IsolatedProviderHosts = []string{pisoLaneHost}
+		v, err := p.svc.CreateJobRun(p.env.ctx, profileReq(cliCaller(p.userID), name))
+		if err != nil {
+			t.Fatalf("site-list job with the host listed: %v", err)
+		}
+		r := mustRun(t, p.env, v.ID)
+		if r.ModelProviderKeyMode.String != "operator_key" || uuid.UUID(r.ModelProviderID.Bytes) != d.op || uuid.UUID(r.ModelProviderKeySecretID.Bytes) != d.custody ||
+			r.ModelProviderKeyRev.Int64 != d.custRev || !r.EgressProfileID.Valid || r.AnthropicSecretID.Valid {
+			t.Fatalf("admitted job = %+v profile %v, want operator_key on %s custody %s key_rev %d with its egress profile and no vendor credential",
+				bindingOfRun(r), r.EgressProfileID, d.op, d.custody, d.custRev)
+		}
+
+		// Revoking the grant leaves the next create at the source rung: provider_source_unusable, never the host.
+		d.revoke()
+		if _, err := p.svc.CreateJobRun(p.env.ctx, profileReq(cliCaller(p.userID), name)); !isUnusable(err, SourceUnusableNotGranted) {
+			t.Fatalf("site-list job after the grant is revoked: err = %v, want provider_source_unusable (not_granted)", err)
+		}
 	})
-	t.Run("a profile-bound organization run is refused at claim assembly", func(t *testing.T) {
+	t.Run("a profile-bound organization ISSUE run is refused at claim assembly", func(t *testing.T) {
 		f := newOpClaim(t)
 		f.d.grant()
 		profile := uuid.New()
@@ -326,7 +346,7 @@ func TestOperatorSourceIsRefusedByTheIsolatedLaneLiveDB(t *testing.T) {
 		            $6, 1, 'operator_key', $7, $8)`,
 			runID, f.userID, f.repoID, f.workerID, profile, f.d.op, f.d.custody, f.d.custRev)
 		run := mustRun(t, f.env, runID)
-		// The lane worker advertises claude_provider_v1, so the isolated term (not the capability check) refuses.
+		// The lane worker advertises claude_provider_v1, so the isolated non-job term (not the capability check) refuses.
 		lane := store.Worker{IsolatedLane: true, ProtocolCapabilities: []string{capability.ClaudeProviderV1}}
 		_, err := f.svc.assembleClaim(f.env.ctx, lane, run)
 		if !errors.Is(err, ErrProviderLaneUnsupported) {
