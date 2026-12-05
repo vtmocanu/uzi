@@ -20,6 +20,10 @@ import (
 // error, the entry cap, a cancelled context). It fails closed; the caller skips the publication.
 var ErrCIConfigGuard = errors.New("pushbroker: ci-config guard refused the publication")
 
+// ErrCIConfigPathChanged is a positive protected-path mismatch. It also
+// satisfies ErrCIConfigGuard, which includes incomplete comparisons.
+var ErrCIConfigPathChanged = fmt.Errorf("%w: protected path differs from the default branch", ErrCIConfigGuard)
+
 const (
 	// ciConfigWalkCap bounds the tree walk: every tree entry visited across BOTH trees, subtree
 	// entries included, counts one. Reaching the cap is a refusal (fail closed), never a verdict.
@@ -201,7 +205,7 @@ func (w *ciConfigWalk) tree(h plumbing.Hash) (*object.Tree, error) {
 
 func (w *ciConfigWalk) hit(path string) error {
 	if w.match(path) {
-		return fmt.Errorf("%w: protected path differs from the default branch", ErrCIConfigGuard)
+		return ErrCIConfigPathChanged
 	}
 	return nil
 }

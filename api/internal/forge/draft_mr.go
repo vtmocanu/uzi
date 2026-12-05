@@ -19,6 +19,10 @@ var (
 	// the expected mutation evidence.
 	ErrDraftEvidenceConflict = errors.New("forge: conflicting draft evidence")
 	ErrDraftEvidence         = errors.New("forge: incomplete or conflicting draft evidence")
+	// ErrDraftRouteRenamed identifies a valid repository whose consented path changed.
+	ErrDraftRouteRenamed = errors.New("forge: consented draft repository path changed")
+	// ErrDraftListObservedMatch means the listing saw a matching PR before its final route check failed.
+	ErrDraftListObservedMatch = errors.New("forge: draft list observed a matching pull request")
 )
 
 // DraftRepository carries the immutable repository ID and observed publication scope.

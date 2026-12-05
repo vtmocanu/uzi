@@ -5,11 +5,68 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
 )
+
+func TestGitHubNodeBoundDraftCreateAcknowledgesMovedBase(t *testing.T) {
+	// Model the base branch moving from draftTestBase before GitHub creates the draft.
+	const movedBase = "fedcbafedcbafedcbafedcbafedcbafedcbafedc"
+	ack := draftTestCreateAck(strings.Replace(draftTestNodePR(7),
+		fmt.Sprintf(`"baseRefOid":%q`, draftTestBase), fmt.Sprintf(`"baseRefOid":%q`, movedBase), 1))
+	in := draftTestInput()
+	repo := DraftRepository{ID: 7, Visibility: RepositoryPrivate, Path: "acme/renamed", TargetRef: "refs/heads/main"}
+	var mutations atomic.Int32
+	g := draftTestDriver(t, map[string]http.HandlerFunc{
+		"/api/graphql": func(w http.ResponseWriter, r *http.Request) {
+			mutations.Add(1)
+			var request struct {
+				Query     string
+				Variables map[string]string
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || r.Method != http.MethodPost {
+				t.Errorf("GraphQL request = %s, decode error = %v", r.Method, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			wantVars := map[string]string{
+				"repository": "R_node", "headRepository": "R_node",
+				"head": draftTestSource, "base": "main",
+				"title": evaluationDraftNotice, "body": evaluationDraftNotice + "\n\n" + draftMarker(draftTestPublication),
+			}
+			if !maps.Equal(request.Variables, wantVars) {
+				t.Errorf("create variables = %v, want exactly %v", request.Variables, wantVars)
+			}
+			query := strings.Join(strings.Fields(request.Query), " ")
+			const wantInput = `createPullRequest(input: {repositoryId: $repository, headRepositoryId: $headRepository, headRefName: $head, baseRefName: $base, title: $title, body: $body, draft: true})`
+			if !strings.HasPrefix(query, "mutation") || !strings.Contains(query, wantInput) ||
+				!strings.Contains(query, " baseRefOid ") {
+				t.Errorf("create mutation = %s", query)
+			}
+			_, _ = io.WriteString(w, ack)
+		},
+	})
+
+	got, err := g.CreateDraftMergeRequest(t.Context(), repo, in)
+	if err != nil {
+		t.Fatalf("CreateDraftMergeRequest: %v", err)
+	}
+	if got.BaseSHA != movedBase {
+		t.Errorf("acknowledged base SHA = %q, want %q", got.BaseSHA, movedBase)
+	}
+	if got.ID != 109 || got.IID != 9 || got.NodeID != "PR_node" ||
+		got.SourceRepositoryID != 7 || got.TargetRepositoryID != 7 ||
+		got.SourceRef != in.SourceRef || got.TargetRef != in.TargetRef || got.HeadSHA != in.HeadSHA ||
+		got.State != MRStateOpened || !got.Draft || got.Merged || got.PublicationID != in.PublicationID {
+		t.Errorf("unexpected draft acknowledgement: %+v", got)
+	}
+	if count := mutations.Load(); count != 1 {
+		t.Errorf("GraphQL mutations = %d, want 1", count)
+	}
+}
 
 func TestGitHubNodeBoundDraftEvidence(t *testing.T) {
 	const repoFields = `"id":"R_node","fullDatabaseId":"7","nameWithOwner":"acme/renamed","visibility":"PRIVATE","defaultBranchRef":{"name":"main"}`

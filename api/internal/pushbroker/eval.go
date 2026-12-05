@@ -71,6 +71,10 @@ var (
 	ErrEvalForeignTip    = errors.New("pushbroker: eval ref has a different tip")
 )
 
+// ErrEvalSnapshotRead marks unavailable or incomplete snapshots for the eval
+// CI-config guard.
+var ErrEvalSnapshotRead = errors.New("pushbroker: eval snapshot read failed")
+
 func validEvalEndpoint(url string) bool {
 	ep, err := transport.NewEndpoint(url)
 	if err != nil || ep.User != "" || ep.Password != "" {
@@ -101,7 +105,8 @@ func PrepareEvalCreate(ctx context.Context, o EvalCreateOptions) (*PreparedEvalC
 	}
 	remote := ListRefsOptions{CloneURL: o.CloneURL, Username: o.Username, PAT: o.PAT}
 	auth := authFor(Options{Username: o.Username, PAT: o.PAT})
-	tips, err := evalAdvertisedRefs(ctx, o.CloneURL, auth)
+	var discovery evalUploadTransport
+	tips, err := evalAdvertisedRefs(ctx, o.CloneURL, auth, &discovery)
 	if err != nil {
 		return nil, err
 	}
@@ -114,11 +119,11 @@ func PrepareEvalCreate(ctx context.Context, o EvalCreateOptions) (*PreparedEvalC
 	base, live := plumbing.NewHash(o.BaseSHA), tips[target.String()]
 	baseObjects, err := fetchEvalSnapshot(ctx, o.CloneURL, auth, base)
 	if err != nil {
-		return nil, errors.Join(ErrCIConfigGuard, &safeReportError{text: "pushbroker: eval pinned snapshot fetch failed", cause: err})
+		return nil, errors.Join(ErrCIConfigGuard, ErrEvalSnapshotRead, &safeReportError{text: "pushbroker: eval pinned snapshot fetch failed", cause: err})
 	}
 	baseCommit, err := object.GetCommit(baseObjects, base)
 	if err != nil {
-		return nil, errors.Join(ErrCIConfigGuard, ErrSourceMissing)
+		return nil, errors.Join(ErrCIConfigGuard, ErrEvalSnapshotRead, ErrSourceMissing)
 	}
 	candidate, err := evalartifact.VerifyPublication(ctx, evalartifact.Publication{
 		BaseSHA: o.BaseSHA, TreeSHA: o.TreeSHA, NeutralSHA: o.NeutralSHA, Patch: o.Patch, Pack: pack, PAT: o.PAT,
@@ -134,11 +139,11 @@ func PrepareEvalCreate(ctx context.Context, o EvalCreateOptions) (*PreparedEvalC
 	if live != base {
 		liveObjects, err := fetchEvalSnapshot(ctx, o.CloneURL, auth, live)
 		if err != nil {
-			return nil, errors.Join(ErrCIConfigGuard, &safeReportError{text: "pushbroker: eval live snapshot fetch failed", cause: err})
+			return nil, errors.Join(ErrCIConfigGuard, ErrEvalSnapshotRead, &safeReportError{text: "pushbroker: eval live snapshot fetch failed", cause: err})
 		}
 		liveCommit, err := object.GetCommit(liveObjects, live)
 		if err != nil {
-			return nil, errors.Join(ErrCIConfigGuard, ErrSourceMissing)
+			return nil, errors.Join(ErrCIConfigGuard, ErrEvalSnapshotRead, ErrSourceMissing)
 		}
 		if err := ciConfigTreeGuard(ctx, evalObjectFallback{EncodedObjectStorer: combined, secondary: liveObjects}, tree, liveCommit.TreeHash, match); err != nil {
 			return nil, err
@@ -195,7 +200,7 @@ func readEvalRefs(ctx context.Context, o ListRefsOptions) (map[string]plumbing.H
 	}
 	ctx, cancel := context.WithTimeout(WithoutRedirects(ctx), 5*time.Second)
 	defer cancel()
-	return evalAdvertisedRefs(ctx, o.CloneURL, authFor(Options{Username: o.Username, PAT: o.PAT}))
+	return evalAdvertisedRefs(ctx, o.CloneURL, authFor(Options{Username: o.Username, PAT: o.PAT}), nil)
 }
 
 // SendEvalCreate invokes at most one zero-old-tip CAS. Readback at the same tip
@@ -294,13 +299,13 @@ func DeleteEvalRef(ctx context.Context, o DeleteOptions) error {
 
 // evalAdvertisedRefs consumes only a successfully decoded advertisement. An
 // empty-remote error is insufficient evidence for custody reconciliation.
-func evalAdvertisedRefs(ctx context.Context, url string, auth transport.AuthMethod) (_ map[string]plumbing.Hash, err error) {
+func evalAdvertisedRefs(ctx context.Context, url string, auth transport.AuthMethod, upload *evalUploadTransport) (_ map[string]plumbing.Hash, err error) {
 	defer func() {
 		if err != nil {
-			err = &safeReportError{text: "pushbroker: eval upload discovery failed", cause: err}
+			err = &safeReportError{text: "pushbroker: eval upload discovery failed", cause: upload.failure(err)}
 		}
 	}()
-	sess, err := openBoundedUpload(ctx, url, auth, nil)
+	sess, err := openBoundedUpload(ctx, url, auth, upload.wrap)
 	if err != nil {
 		return nil, err
 	}

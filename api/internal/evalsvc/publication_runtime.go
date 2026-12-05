@@ -32,6 +32,14 @@ type publicationRuntime struct {
 	credential PublicationCredential
 	ciPaths    []string
 	ciClock    func() time.Time
+	refClock   func() time.Time
+}
+
+func (r publicationRuntime) refNow() time.Time {
+	if r.refClock != nil {
+		return r.refClock()
+	}
+	return time.Now()
 }
 
 // RunPublications runs separate due loops for publication effects and CI.

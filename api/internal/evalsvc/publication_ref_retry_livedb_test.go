@@ -1,7 +1,9 @@
 package evalsvc
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/cgi" //nolint:gosec // G504: test-only CGI host for git http-backend on a fixed modern Go toolchain; httpoxy (CVE-2016-5386) affects Go < 1.6.3 only.
 	"net/http/httptest"
@@ -23,11 +25,11 @@ import (
 )
 
 func TestPublicationRetriesProvenPreSendFailureLiveDB(t *testing.T) {
-	testPublicationRefDiscovery(t, http.StatusServiceUnavailable, "", false, false, 0)
+	testPublicationRefDiscovery(t, publicationRefScenario{discoveryStatus: http.StatusServiceUnavailable})
 }
 
 func TestPublicationReleasesDefinitiveRefDiscoveryRefusalLiveDB(t *testing.T) {
-	testPublicationRefDiscovery(t, http.StatusForbidden, "", false, false, 0)
+	testPublicationRefDiscovery(t, publicationRefScenario{discoveryStatus: http.StatusForbidden})
 }
 
 func TestPublicationReleasesPreexistingRefLiveDB(t *testing.T) {
@@ -41,23 +43,264 @@ func TestPublicationReleasesPreexistingRefLiveDB(t *testing.T) {
 		{"receive foreign tip", "base", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testPublicationRefDiscovery(t, 0, tc.tip, tc.atReceive, false, 0)
+			testPublicationRefDiscovery(t, publicationRefScenario{preexisting: tc.tip, atReceive: tc.atReceive})
 		})
 	}
 }
 
 func TestPublicationReconcilesAmbiguousRefWithoutRepreparingLiveDB(t *testing.T) {
-	testPublicationRefDiscovery(t, 0, "", false, true, 0)
+	testPublicationRefDiscovery(t, publicationRefScenario{loseReply: true})
+}
+
+func TestPublicationPreparationAttemptErrorPreservesObservedGuardRefusal(t *testing.T) {
+	refusal := pushbroker.ErrCIConfigPathChanged
+	if got := publicationPreparationAttemptError(refusal, context.DeadlineExceeded); !errors.Is(got, refusal) ||
+		!errors.Is(got, pushbroker.ErrCIConfigGuard) {
+		t.Fatalf("completed guard refusal at cutoff = %v", got)
+	}
+	incomplete := errors.Join(pushbroker.ErrCIConfigGuard, pushbroker.ErrEvalSnapshotRead)
+	if got := publicationPreparationAttemptError(incomplete, context.DeadlineExceeded); !errors.Is(got, context.DeadlineExceeded) ||
+		errors.Is(got, pushbroker.ErrCIConfigGuard) || errors.Is(got, pushbroker.ErrEvalSnapshotRead) {
+		t.Fatalf("incomplete snapshot at cutoff = %v", got)
+	}
+}
+
+func TestPublicationPreparationFailureReasonDistinguishesSnapshotRead(t *testing.T) {
+	incomplete := errors.Join(pushbroker.ErrCIConfigGuard, pushbroker.ErrEvalSnapshotRead)
+	if got := publicationPreparationFailureReason(incomplete); got != "ref_prepare_failed" {
+		t.Fatalf("incomplete snapshot reason = %q, want ref_prepare_failed", got)
+	}
+	if got := publicationPreparationFailureReason(pushbroker.ErrCIConfigPathChanged); got != "ci_config_changed" {
+		t.Fatalf("observed path change reason = %q, want ci_config_changed", got)
+	}
+}
+
+func TestPublicationPreparationCutoffKeepsDefinitiveResults(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		err          error
+	}{
+		{"existing ref", "ref_already_present", pushbroker.ErrRefExists},
+		{"invalid ref", "ref_prepare_failed", pushbroker.ErrInvalidRef},
+		{"invalid artifact", "ref_prepare_failed", evalartifact.ErrInvalid},
+		{"oversized artifact", "ref_prepare_failed", evalartifact.ErrTooLarge},
+		{"oversized pack", "ref_prepare_failed", pushbroker.ErrPackTooLarge},
+		{"changed CI path", "ci_config_changed", pushbroker.ErrCIConfigPathChanged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := publicationPreparationAttemptError(tc.err, context.DeadlineExceeded)
+			if !errors.Is(got, tc.err) || retryPublicationPreparation(got) ||
+				publicationPreparationFailureReason(got) != tc.reason {
+				t.Fatalf("preparation at cutoff: err=%v retry=%t reason=%q, want %v without retry and reason %q",
+					got, retryPublicationPreparation(got), publicationPreparationFailureReason(got), tc.err, tc.reason)
+			}
+		})
+	}
+}
+
+func TestPublicationRetriesTransientPreparationLiveDB(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		test publicationRefPreparation
+	}{
+		{"discovery", publicationRefPreparation{
+			discovery:  publicationUploadFault{count: 3, status: http.StatusServiceUnavailable},
+			want:       publicationRefRequests{uploadDiscoveries: 6, snapshotPosts: 1, receiveDiscoveries: 1, updates: 1},
+			wantRoutes: 2,
+		}},
+		{"snapshot POST", publicationRefPreparation{
+			snapshot:   publicationUploadFault{count: 3, status: http.StatusBadGateway},
+			want:       publicationRefRequests{uploadDiscoveries: 9, snapshotPosts: 4, receiveDiscoveries: 1, updates: 1},
+			wantRoutes: 2,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testPublicationRefDiscovery(t, publicationRefScenario{preparation: &tc.test})
+		})
+	}
 }
 
 func TestPublicationReleasesExhaustedPreparationLiveDB(t *testing.T) {
-	testPublicationRefDiscovery(t, 0, "", false, false, http.StatusServiceUnavailable)
+	for _, tc := range []struct {
+		name string
+		test publicationRefPreparation
+	}{
+		{"discovery", publicationRefPreparation{
+			discovery:   publicationUploadFault{count: 4, status: http.StatusServiceUnavailable},
+			want:        publicationRefRequests{uploadDiscoveries: 4},
+			wantRoutes:  1,
+			wantRelease: "ref_prepare_failed",
+		}},
+		{"snapshot POST", publicationRefPreparation{
+			snapshot:    publicationUploadFault{count: 4, status: http.StatusBadGateway},
+			want:        publicationRefRequests{uploadDiscoveries: 8, snapshotPosts: 4},
+			wantRoutes:  1,
+			wantRelease: "ref_prepare_failed",
+		}},
+		{"Retry-After discovery empty body", publicationRefPreparation{
+			discovery:   publicationUploadFault{count: 1, status: http.StatusServiceUnavailable, retryAfter: true},
+			want:        publicationRefRequests{uploadDiscoveries: 1},
+			wantRoutes:  1,
+			wantRelease: "ref_prepare_failed",
+		}},
+		{"Retry-After discovery truncated body", publicationRefPreparation{
+			discovery:   publicationUploadFault{count: 1, status: http.StatusServiceUnavailable, retryAfter: true, truncated: true},
+			want:        publicationRefRequests{uploadDiscoveries: 1},
+			wantRoutes:  1,
+			wantRelease: "ref_prepare_failed",
+		}},
+		{"Retry-After snapshot POST empty body", publicationRefPreparation{
+			snapshot:    publicationUploadFault{count: 1, status: http.StatusServiceUnavailable, retryAfter: true},
+			want:        publicationRefRequests{uploadDiscoveries: 2, snapshotPosts: 1},
+			wantRoutes:  1,
+			wantRelease: "ref_prepare_failed",
+		}},
+		{"Retry-After snapshot POST truncated body", publicationRefPreparation{
+			snapshot:    publicationUploadFault{count: 1, status: http.StatusServiceUnavailable, retryAfter: true, truncated: true},
+			want:        publicationRefRequests{uploadDiscoveries: 2, snapshotPosts: 1},
+			wantRoutes:  1,
+			wantRelease: "ref_prepare_failed",
+		}},
+		{"CI config guard", publicationRefPreparation{
+			changeWorkflow: true,
+			want:           publicationRefRequests{uploadDiscoveries: 2, snapshotPosts: 1},
+			wantRoutes:     1,
+			wantRelease:    "ci_config_changed",
+		}},
+		{"untyped server error cannot admit fourth attempt", publicationRefPreparation{
+			discovery:   publicationUploadFault{count: 4, status: http.StatusInternalServerError},
+			want:        publicationRefRequests{uploadDiscoveries: 3},
+			wantRoutes:  1,
+			wantRelease: "ref_prepare_failed",
+		}},
+		{"fourth snapshot POST has incomplete body", publicationRefPreparation{
+			snapshot:       publicationUploadFault{count: 3, status: http.StatusBadGateway},
+			fourthSnapshot: publicationUploadFault{count: 1, status: http.StatusOK, truncated: true},
+			want:           publicationRefRequests{uploadDiscoveries: 8, snapshotPosts: 4},
+			wantRoutes:     1,
+			wantRelease:    "ref_prepare_failed",
+		}},
+		{"fourth snapshot POST omits requested commit", publicationRefPreparation{
+			snapshot:         publicationUploadFault{count: 3, status: http.StatusBadGateway},
+			omitFourthCommit: true,
+			want:             publicationRefRequests{uploadDiscoveries: 8, snapshotPosts: 4},
+			wantRoutes:       1,
+			wantRelease:      "ref_prepare_failed",
+		}},
+		{"fourth attempt cannot fit", publicationRefPreparation{
+			discovery:     publicationUploadFault{count: 3, status: http.StatusServiceUnavailable},
+			parentTimeout: 46 * time.Second,
+			want:          publicationRefRequests{uploadDiscoveries: 3},
+			wantRoutes:    1,
+			wantRelease:   "ref_prepare_failed",
+		}},
+		{"fourth snapshot POST stalls", publicationRefPreparation{
+			snapshot:      publicationUploadFault{count: 3, status: http.StatusBadGateway},
+			stallFourth:   true,
+			parentTimeout: 48 * time.Second,
+			want:          publicationRefRequests{uploadDiscoveries: 8, snapshotPosts: 4},
+			wantRoutes:    1,
+			wantRelease:   "ref_prepare_failed",
+		}},
+		{"cutoff before initial route", publicationRefPreparation{
+			advanceBeforeRoute: true,
+			wantRelease:        "ref_prepare_failed",
+		}},
+		{"cutoff after initial route", publicationRefPreparation{
+			advanceDuringInitialRoute: true,
+			wantRoutes:                1,
+			wantRelease:               "ref_prepare_failed",
+		}},
+		{"ordinary preparation leaves too little send reserve", publicationRefPreparation{
+			advanceDuringRebind: 30 * time.Second,
+			want:                publicationRefRequests{uploadDiscoveries: 2, snapshotPosts: 1},
+			wantRoutes:          2,
+			wantRelease:         "ref_prepare_failed",
+		}},
+		{"ordinary preparation leaves enough time to send after rebind", publicationRefPreparation{
+			advanceDuringRebind: 20 * time.Second,
+			want:                publicationRefRequests{uploadDiscoveries: 3, snapshotPosts: 1, receiveDiscoveries: 1, updates: 1},
+			wantRoutes:          2,
+		}},
+		{"insufficient reserve after successful rebind", publicationRefPreparation{
+			discovery:           publicationUploadFault{count: 3, status: http.StatusServiceUnavailable},
+			advanceDuringRebind: 30 * time.Second,
+			want:                publicationRefRequests{uploadDiscoveries: 5, snapshotPosts: 1},
+			wantRoutes:          2,
+			wantRelease:         "ref_prepare_failed",
+		}},
+		{"insufficient reserve after transient rebind", publicationRefPreparation{
+			discovery:           publicationUploadFault{count: 3, status: http.StatusServiceUnavailable},
+			advanceDuringRebind: 30 * time.Second,
+			transientRoute:      true,
+			want:                publicationRefRequests{uploadDiscoveries: 5, snapshotPosts: 1},
+			wantRoutes:          2,
+			wantRelease:         "ref_prepare_failed",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testPublicationRefDiscovery(t, publicationRefScenario{preparation: &tc.test})
+		})
+	}
 }
 
-func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting string, atReceive, loseReply bool, prepareStatus int) {
+type publicationRefScenario struct {
+	discoveryStatus int
+	preexisting     string
+	atReceive       bool
+	loseReply       bool
+	preparation     *publicationRefPreparation
+}
+
+type publicationRefPreparation struct {
+	discovery, snapshot       publicationUploadFault
+	fourthSnapshot            publicationUploadFault
+	omitFourthCommit          bool
+	changeWorkflow            bool
+	stallFourth               bool
+	parentTimeout             time.Duration
+	advanceBeforeRoute        bool
+	advanceDuringInitialRoute bool
+	advanceDuringRebind       time.Duration
+	transientRoute            bool
+	want                      publicationRefRequests
+	wantRoutes                int
+	wantRelease               string
+}
+
+type publicationRefRequests struct {
+	uploadDiscoveries, snapshotPosts, receiveDiscoveries, updates int32
+}
+
+type publicationUploadFault struct {
+	count      int32
+	status     int
+	retryAfter bool
+	truncated  bool
+}
+
+func (f publicationUploadFault) respond(w http.ResponseWriter, n int32) bool {
+	if n > f.count {
+		return false
+	}
+	if f.retryAfter {
+		w.Header().Set("Retry-After", "120")
+	}
+	if f.truncated {
+		w.Header().Set("Content-Length", "64")
+	}
+	w.WriteHeader(f.status)
+	if f.truncated {
+		_, _ = io.WriteString(w, "incomplete")
+	}
+	return true
+}
+
+func testPublicationRefDiscovery(t *testing.T, scenario publicationRefScenario) {
 	t.Helper()
 	fixture := newPublicationAdmissionFixture(t)
 	ctx := t.Context()
+	preparation := scenario.preparation
 	root := t.TempDir()
 	work := filepath.Join(root, "work")
 	remote := filepath.Join(root, "upstream.git")
@@ -65,7 +308,12 @@ func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting 
 		t.Helper()
 		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // All Git state and arguments belong to the test fixture.
 		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
+		for _, entry := range os.Environ() {
+			if !strings.HasPrefix(entry, "GIT_") || strings.HasPrefix(entry, "GIT_EXEC_PATH=") {
+				cmd.Env = append(cmd.Env, entry)
+			}
+		}
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
 			"GIT_AUTHOR_NAME="+evalartifact.NeutralName, "GIT_AUTHOR_EMAIL="+evalartifact.NeutralEmail, "GIT_AUTHOR_DATE=@0 +0000",
 			"GIT_COMMITTER_NAME="+evalartifact.NeutralName, "GIT_COMMITTER_EMAIL="+evalartifact.NeutralEmail, "GIT_COMMITTER_DATE=@0 +0000")
 		cmd.Stdin = strings.NewReader(input)
@@ -94,6 +342,16 @@ func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting 
 		t.Fatal(err)
 	}
 	inWork("", "add", "candidate.txt")
+	if preparation != nil && preparation.changeWorkflow {
+		workflow := ".github/workflows/check.yml"
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(work, workflow)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(work, workflow), []byte("name: changed\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		inWork("", "add", workflow)
+	}
 	tree := strings.TrimSpace(string(inWork("", "write-tree")))
 	neutral := strings.TrimSpace(string(inWork(evalartifact.NeutralMessage, "commit-tree", tree, "-p", base)))
 	patch := inWork("", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
@@ -106,22 +364,37 @@ func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting 
 		t.Fatal(err)
 	}
 
-	var discoveries, updates, uploadDiscoveries atomic.Int32
+	var emptySnapshotPack []byte
+	if preparation != nil && preparation.omitFourthCommit {
+		emptySnapshotPack = inWork("", "pack-objects", "--stdout")
+	}
+	var discoveries, updates, uploadDiscoveries, snapshotPosts atomic.Int32
 	var failReadback atomic.Bool
+	stallCanceled := make(chan time.Time, 1)
+	requests := func() publicationRefRequests {
+		return publicationRefRequests{
+			uploadDiscoveries:  uploadDiscoveries.Load(),
+			snapshotPosts:      snapshotPosts.Load(),
+			receiveDiscoveries: discoveries.Load(),
+			updates:            updates.Load(),
+		}
+	}
 	backendPath := filepath.Join(strings.TrimSpace(string(git("", "--exec-path"))), "git-http-backend")
 	if _, err := os.Stat(backendPath); err != nil {
 		t.Fatal(err)
 	}
-	backend := &cgi.Handler{Path: backendPath, Dir: root, Env: []string{"GIT_PROJECT_ROOT=" + root, "GIT_HTTP_EXPORT_ALL=1"}}
+	backend := &cgi.Handler{Path: backendPath, Dir: root, Env: []string{
+		"GIT_PROJECT_ROOT=" + root, "GIT_HTTP_EXPORT_ALL=1",
+		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
+	}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("service") == "git-receive-pack" && discoveries.Add(1) == 1 && discoveryStatus != 0 {
-			w.WriteHeader(discoveryStatus)
+		if r.URL.Query().Get("service") == "git-receive-pack" && discoveries.Add(1) == 1 && scenario.discoveryStatus != 0 {
+			w.WriteHeader(scenario.discoveryStatus)
 			return
 		}
 		if r.URL.Query().Get("service") == "git-upload-pack" {
-			uploadDiscoveries.Add(1)
-			if prepareStatus != 0 {
-				w.WriteHeader(prepareStatus)
+			n := uploadDiscoveries.Add(1)
+			if preparation != nil && preparation.discovery.respond(w, n) {
 				return
 			}
 			if failReadback.Load() {
@@ -129,9 +402,38 @@ func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting 
 				return
 			}
 		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git-upload-pack") {
+			n := snapshotPosts.Add(1)
+			if preparation != nil {
+				if preparation.snapshot.respond(w, n) {
+					return
+				}
+				if n == 4 && preparation.fourthSnapshot.respond(w, 1) {
+					return
+				}
+				if n == 4 && preparation.omitFourthCommit {
+					w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+					// Empty shallow update, NAK, then a valid pack with zero objects.
+					_, _ = io.WriteString(w, "00000008NAK\n")
+					_, _ = w.Write(emptySnapshotPack)
+					return
+				}
+				if preparation.stallFourth && n == 4 {
+					// Drain the upload-pack request so the HTTP server observes the
+					// client's disconnect while the handler is waiting for cancellation.
+					if _, err := io.Copy(io.Discard, r.Body); err != nil {
+						t.Errorf("drain fourth snapshot request: %v", err)
+						return
+					}
+					<-r.Context().Done()
+					stallCanceled <- time.Now()
+					return
+				}
+			}
+		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git-receive-pack") {
 			updates.Add(1)
-			if loseReply {
+			if scenario.loseReply {
 				backend.ServeHTTP(httptest.NewRecorder(), r)
 				failReadback.Store(true)
 				w.WriteHeader(http.StatusBadGateway)
@@ -141,6 +443,9 @@ func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting 
 		backend.ServeHTTP(w, r)
 	}))
 	defer server.Close()
+	if preparation != nil && preparation.stallFourth {
+		defer server.CloseClientConnections()
+	}
 
 	src := &publicationSourceFixture{
 		sourceFixture: sourceFixture{
@@ -168,9 +473,14 @@ func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting 
 		neutral_pack=$6, publication_scan_digest=$2, publication_scanned_at=now() WHERE eval_id=$1`,
 		created.ID, digest, neutral, tree, patch, pack)
 	code := &publicationForgeFixture{url: server.URL + "/upstream.git"}
+	var routeBudgetAdvance time.Duration
 	r := publicationRuntime{Service: svc, credential: func(conn store.ForgeConnection) (forge.CodeHost, string, error) {
 		if conn.ID != fixture.conn || conn.UserID != fixture.owner {
 			t.Fatalf("unexpected connection: %v / %v", conn.ID, conn.UserID)
+		}
+		if preparation != nil && preparation.advanceBeforeRoute {
+			// Spend the preparation budget before the initial resolver can run.
+			routeBudgetAdvance = 56 * time.Second
 		}
 		return code, "disposable-fixture", nil
 	}}
@@ -185,16 +495,16 @@ func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting 
 	}
 	first := rows[0]
 	wantTip := base
-	if preexisting == "neutral" {
+	if scenario.preexisting == "neutral" {
 		wantTip = neutral
 	}
 	wantDiscoveries := int32(0)
-	if preexisting != "" {
+	if scenario.preexisting != "" {
 		seedRef := func() {
 			t.Helper()
 			inWork("", "push", remote, wantTip+":"+first.SourceRef)
 		}
-		if atReceive {
+		if scenario.atReceive {
 			wantDiscoveries = 1
 			routes := 0
 			code.route = func(forge.DraftRepository, string) error {
@@ -220,19 +530,88 @@ func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting 
 		}
 		return rows[0]
 	}
-	if err := r.process(ctx, first); err != nil {
+	var routes int
+	processCtx := ctx
+	if preparation != nil {
+		code.route = func(forge.DraftRepository, string) error {
+			routes++
+			if routes == 2 && preparation.wantRelease == "" {
+				// Rebind follows the last successful preparation. The additional
+				// upload discovery in the final count is post-update readback.
+				want := publicationRefRequests{
+					uploadDiscoveries: preparation.want.uploadDiscoveries - 1,
+					snapshotPosts:     preparation.want.snapshotPosts,
+				}
+				if got := requests(); got != want {
+					t.Errorf("requests before rebind = %+v, want %+v", got, want)
+				}
+			}
+			if routes == 1 && preparation.advanceDuringInitialRoute {
+				routeBudgetAdvance = 56 * time.Second
+			}
+			if routes == 2 && preparation.advanceDuringRebind != 0 {
+				routeBudgetAdvance = preparation.advanceDuringRebind
+				if preparation.transientRoute {
+					return context.DeadlineExceeded
+				}
+			}
+			return nil
+		}
+		timeout := 60 * time.Second
+		if preparation.parentTimeout != 0 {
+			timeout = preparation.parentTimeout
+		}
+		var cancel context.CancelFunc
+		processCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+		if preparation.advanceBeforeRoute || preparation.advanceDuringInitialRoute || preparation.advanceDuringRebind != 0 {
+			// Spend budget during route resolution without delaying the resolver
+			// or expiring the real database transaction context.
+			r.refClock = func() time.Time { return time.Now().Add(routeBudgetAdvance) }
+		}
+	}
+	if err := r.process(processCtx, first); err != nil {
 		t.Fatal(err)
 	}
 	retry := read()
-	if prepareStatus != 0 {
-		if retry.Stage != pubReleased || retry.Reason.String != "ref_prepare_failed" || retry.Slot.Valid ||
-			uploadDiscoveries.Load() != 3 || discoveries.Load() != 0 || updates.Load() != 0 {
-			t.Fatalf("exhausted preparation: stage=%s reason=%s slot=%+v upload reads=%d receive reads=%d writes=%d",
-				retry.Stage, retry.Reason.String, retry.Slot, uploadDiscoveries.Load(), discoveries.Load(), updates.Load())
+	if preparation != nil {
+		if got := requests(); got != preparation.want || routes != preparation.wantRoutes {
+			t.Fatalf("preparation requests=%+v routes=%d, want %+v routes=%d (stage=%s reason=%s)",
+				got, routes, preparation.want, preparation.wantRoutes, retry.Stage, retry.Reason.String)
+		}
+		if code.creates != 0 || code.closed != 0 || code.labelled != 0 || code.lists != 0 {
+			t.Fatalf("preparation touched drafts: creates=%d closes=%d labels=%d lists=%d",
+				code.creates, code.closed, code.labelled, code.lists)
+		}
+		tip := strings.TrimSpace(string(git("", "-C", remote, "for-each-ref", "--format=%(objectname)", first.SourceRef)))
+		if preparation.wantRelease != "" {
+			if retry.Stage != pubReleased || retry.Reason.String != preparation.wantRelease || retry.Slot.Valid ||
+				retry.Generation != first.Generation+2 || retry.CleanupVerified || tip != "" {
+				t.Fatalf("preparation did not release: stage=%s reason=%s slot=%+v generation=%d cleanup=%v tip=%q",
+					retry.Stage, retry.Reason.String, retry.Slot, retry.Generation, retry.CleanupVerified, tip)
+			}
+		} else if retry.Stage != pubRefCreated || retry.Reason.Valid || retry.Slot != first.Slot ||
+			retry.Generation != first.Generation+2 || retry.GuardedTargetSha.String != base || tip != neutral {
+			t.Fatalf("preparation did not publish the prepared ref: stage=%s reason=%s slot=%+v generation=%d target=%q tip=%q",
+				retry.Stage, retry.Reason.String, retry.Slot, retry.Generation, retry.GuardedTargetSha.String, tip)
+		}
+		if preparation.stallFourth {
+			select {
+			case canceledAt := <-stallCanceled:
+				deadline, _ := processCtx.Deadline()
+				// The 48s parent must still have its send and settlement
+				// budget when cancellation reaches the HTTP server.
+				const minRemaining = 44 * time.Second
+				if remaining := deadline.Sub(canceledAt); remaining < minRemaining {
+					t.Errorf("fourth POST cancellation left %v of the parent budget, want at least %v", remaining, minRemaining)
+				}
+			case <-processCtx.Done():
+				t.Fatal("fourth POST did not observe cancellation before the parent deadline")
+			}
 		}
 		return
 	}
-	if loseReply {
+	if scenario.loseReply {
 		if retry.Stage != pubRefPending || retry.Reason.String != "ref_create_unacknowledged" ||
 			retry.Slot != first.Slot || updates.Load() != 1 {
 			t.Fatalf("lost reply did not keep pending custody: stage=%s reason=%s updates=%d", retry.Stage, retry.Reason.String, updates.Load())
@@ -256,9 +635,9 @@ func testPublicationRefDiscovery(t *testing.T, discoveryStatus int, preexisting 
 		}
 		return
 	}
-	if discoveryStatus != http.StatusServiceUnavailable {
+	if scenario.discoveryStatus != http.StatusServiceUnavailable {
 		wantReason := "ref_already_present"
-		if discoveryStatus == http.StatusForbidden {
+		if scenario.discoveryStatus == http.StatusForbidden {
 			wantReason = "ref_create_refused"
 			wantTip = ""
 			wantDiscoveries = 1

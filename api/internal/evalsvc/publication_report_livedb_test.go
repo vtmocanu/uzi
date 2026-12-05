@@ -45,6 +45,32 @@ func TestPublicationReportLiveDB(t *testing.T) {
 		t.Fatalf("attributed result: %+v", check)
 	}
 
+	// The old slug can now name a different repository with the same PR number.
+	const historicalURL = "https://github.com/example/old-slug/pull/4"
+	if _, err := good.pool.Exec(ctx, "UPDATE eval_publications SET pr_url=$1 WHERE id=$2", historicalURL, good.draft.ID); err != nil {
+		t.Fatal(err)
+	}
+	reportWithHistoricalURL, err := good.svc.Report(ctx, good.worker.UserID, good.evalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reportWithHistoricalURL.Publications) != 1 {
+		t.Fatalf("publication count after seeding historical URL: %d", len(reportWithHistoricalURL.Publications))
+	}
+	entryWithHistoricalURL := reportWithHistoricalURL.Publications[0]
+	rawHistoricalEntry, err := json.Marshal(entryWithHistoricalURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawHistoricalEntry), `"draft_url"`) || strings.Contains(string(rawHistoricalEntry), historicalURL) {
+		t.Fatalf("report emitted the historical draft link: %s", rawHistoricalEntry)
+	}
+	if entryWithHistoricalURL.CIOnLiveTarget == nil || entryWithHistoricalURL.CIOnLiveTarget.PRID != 100 ||
+		entryWithHistoricalURL.CIOnLiveTarget.PRNumber != 4 || len(entryWithHistoricalURL.CIOnLiveTarget.Checks) != 1 ||
+		entryWithHistoricalURL.CIOnLiveTarget.Checks[0].Status != "passed" {
+		t.Fatalf("historical link affected draft identity or CI evidence: %s", rawHistoricalEntry)
+	}
+
 	run := ambiguous.code.runs[0]
 	run.ID++
 	ambiguous.code.runs = append(ambiguous.code.runs, run)

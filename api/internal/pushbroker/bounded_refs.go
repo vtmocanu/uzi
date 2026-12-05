@@ -130,7 +130,8 @@ func boundedRefTips(ctx context.Context, url string, auth transport.AuthMethod, 
 }
 
 // openBoundedUpload caps discovery on the same session used for optional fetch.
-// wrap, when provided, bounds the HTTP POST before protocol decoding.
+// wrap, when provided, runs below the GET cap so it can observe raw headers
+// and bound POST responses before protocol decoding.
 func openBoundedUpload(ctx context.Context, url string, auth transport.AuthMethod, wrap func(http.RoundTripper) http.RoundTripper) (transport.UploadPackSession, error) {
 	ep, err := transport.NewEndpoint(url)
 	if err != nil {
@@ -141,10 +142,10 @@ func openBoundedUpload(ctx context.Context, url string, auth transport.AuthMetho
 	if isHTTP {
 		copied := *brokerHTTPClient
 		copied.CheckRedirect = func(req *http.Request, via []*http.Request) error { return checkRedirect(ctx, req, via) }
-		copied.Transport = refAdvertisementTransport{original: brokerHTTPClient.Transport}
 		if wrap != nil {
 			copied.Transport = wrap(copied.Transport)
 		}
+		copied.Transport = refAdvertisementTransport{original: copied.Transport}
 		c = githttp.NewClient(&copied)
 	} else {
 		c, err = transportFor(ep)

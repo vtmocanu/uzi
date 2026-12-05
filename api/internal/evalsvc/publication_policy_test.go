@@ -1111,6 +1111,7 @@ type publicationGitFixture struct {
 	targetTip       atomic.Value // string
 	deletes         atomic.Int32
 	uploadErrors    atomic.Int32
+	uploadReads     atomic.Int32
 	discoveryErrors atomic.Int32
 	deleteAttempts  atomic.Int32
 	unknownDelete   atomic.Bool
@@ -1126,6 +1127,9 @@ func newPublicationGitFixture(t *testing.T, row store.EvalPublication, allowDele
 		enc := pktline.NewEncoder(w)
 		if r.Method == http.MethodGet && r.URL.Path == "/info/refs" &&
 			(service == "git-upload-pack" || allowDelete && service == "git-receive-pack") {
+			if service == "git-upload-pack" {
+				f.uploadReads.Add(1)
+			}
 			if service == "git-upload-pack" && f.uploadErrors.Load() > 0 && f.uploadErrors.Add(-1) >= 0 ||
 				service == "git-receive-pack" && f.discoveryErrors.CompareAndSwap(1, 0) {
 				w.WriteHeader(http.StatusServiceUnavailable)

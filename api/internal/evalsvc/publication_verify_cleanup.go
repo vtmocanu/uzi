@@ -94,7 +94,17 @@ func (s *Service) VerifyPublicationCleanup(ctx context.Context, owner, id uuid.U
 		return ErrPublicationCleanupUnverified
 	}
 	repo := forge.DraftRepository{ID: row.ForgeProjectID, Visibility: currentRepo.Visibility}
-	clone, err := resolvePublicationGitURL(readCtx, resolver, repo, row.ForgeOrigin)
+	var clone string
+	if heldForDraftRename(row) {
+		if !row.RepositoryVisibility.Valid || currentRepo.Visibility != forge.RepositoryVisibility(row.RepositoryVisibility.String) {
+			return ErrPublicationCleanupUnverified
+		}
+		routeCtx, cancel := context.WithTimeout(readCtx, publicationReadLimit)
+		clone, err = resolver.ResolveEvalGitURL(routeCtx, repo, row.ForgeOrigin)
+		cancel()
+	} else {
+		clone, err = resolvePublicationGitURL(readCtx, resolver, repo, row.ForgeOrigin)
+	}
 	if err != nil || clone == "" {
 		return ErrPublicationCleanupUnverified
 	}
@@ -136,8 +146,26 @@ func (s *Service) VerifyPublicationCleanup(ctx context.Context, owner, id uuid.U
 	return nil
 }
 
+func heldForDraftRename(row store.EvalPublication) bool {
+	return row.Stage == pubManual && row.Reason.String == draftRouteRenamed &&
+		!row.PrNumber.Valid && !row.PrID.Valid && !row.PrNodeID.Valid
+}
+
 func (e publicationEffect) verifyCleanupReadback(ctx context.Context) (proof publicationResult) {
 	row := e.row
+	if heldForDraftRename(row) {
+		reader, ok := e.code.(forge.DraftEvidenceReader)
+		if !ok {
+			return proof
+		}
+		prs, err := reader.ListMergeRequestsBySourceHeadBound(ctx, e.repo, row.SourceRef)
+		if err != nil || len(prs) != 0 || ctx.Err() != nil {
+			return proof
+		}
+		tip, exists, err := reader.ReadDraftRef(ctx, e.repo, row.SourceRef)
+		proof.cleanupVerified = err == nil && ctx.Err() == nil && !exists && tip == ""
+		return proof
+	}
 	confirmedPR := false
 	if row.PrNumber.Valid || row.PrID.Valid || row.PrNodeID.Valid {
 		if !row.PrNumber.Valid || !row.PrID.Valid || !row.PrNodeID.Valid {

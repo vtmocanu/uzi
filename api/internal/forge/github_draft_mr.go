@@ -94,6 +94,11 @@ func (g *github) draftRoute(ctx context.Context, repo DraftRepository) (githubDr
 		return githubDraftRepo{}, err
 	}
 	if !r.matchesDraftScope(repo) {
+		scope := repo
+		scope.Path = ""
+		if repo.Path != "" && r.FullName != repo.Path && r.matchesDraftScope(scope) {
+			return githubDraftRepo{}, errors.Join(ErrDraftEvidence, ErrDraftRouteRenamed)
+		}
 		return githubDraftRepo{}, ErrDraftEvidence
 	}
 	var routed githubDraftRepo
@@ -371,11 +376,14 @@ func (g *github) ListMergeRequestsBySourceHead(ctx context.Context, repo DraftRe
 	}
 	// Recheck the routing before treating the pages as complete for this slug.
 	after, err := g.draftRoute(ctx, repo)
-	if err != nil {
-		return nil, err
+	if err == nil && after.FullName != r.FullName {
+		err = ErrDraftEvidence
 	}
-	if after.FullName != r.FullName {
-		return nil, ErrDraftEvidence
+	if err != nil {
+		if len(out) != 0 {
+			err = errors.Join(ErrDraftListObservedMatch, err)
+		}
+		return nil, err
 	}
 	return out, nil
 }
