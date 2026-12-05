@@ -11,7 +11,7 @@ import (
 
 // The operator procedure "Before rolling back an image (organization-funded evals)" (issue #4900) is
 // written twice on purpose: in docs/providers.md, which `uzi docs` ships, and in the ADR-4324 amendment,
-// which records why. The ADR says its copy is verbatim, so this test holds it to that: the first fenced
+// which records why. The ADR calls its copy a copy to keep in step, so this test holds it to that: the first fenced
 // sql block and the whole prose of the subsection must be byte-identical in both. It reads the ADR across
 // the module boundary the way TestEmbeddedDocsMatchSource reads docs/, so it is cache-invisible and runs
 // under -count=1. Every way of not finding the subsection fails the test; none skips it.

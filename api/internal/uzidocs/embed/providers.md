@@ -762,11 +762,15 @@ this order: the frozen key or revision changed (`provider_binding_stale`), then 
   final re-check. A job a
   granted user starts with a product job token spends the key as that user's delegated authority; it is
   refused once the user is not granted.
-- **Evals end.** An [eval](./evals.md#use-an-organization-funded-provider) trial bound to the key fails
-  at its next claim with the typed reason (`provider_not_granted`, `provider_binding_stale` or
-  `provider_destination_not_allowed`), and a retired definition fails a granted owner's not-yet-claimed
-  trial as `configuration_invalidated`. A grade whose reviewer lost the grant, whose key changed or whose
-  URL was removed is refused before any model call and settles `reviewer_unavailable`; retiring the
+- **Evals end.** An [eval](./evals.md#use-an-organization-funded-provider) trial bound to the key is not
+  parked: at its next claim it fails with a reason that begins with the typed reason
+  (`provider_not_granted`, `provider_binding_stale` or `provider_destination_not_allowed`; a detail can
+  follow after a colon), and a retired definition fails a granted owner's not-yet-claimed trial as
+  `configuration_invalidated`. A trial claim refused for these causes fails the whole eval with reason
+  `configuration_invalidated`, so its remaining trials never start, and so does a trial admission refused
+  for the same causes. A grade whose reviewer lost the grant, whose key changed or whose
+  URL was removed is refused before any model call and settles `reviewer_unavailable`, as is a grade whose
+  definition was retired before the grade was admitted; retiring the
   definition after the grade was admitted does not stop it. An admin write
   that holds the definition past a short retry budget can also settle an in-flight grade
   `reviewer_unavailable`.
@@ -861,10 +865,14 @@ added organization-funded evals:
    that probe as a superuser, the API's database role or a member of `pg_read_all_stats`: for other roles'
    sessions PostgreSQL hides `backend_type`, so the count would miss them. Run that way, another client,
    a monitor say, can only block the rollback here, never unblock it.
-4. **Zero rows:** run any schema downgrade now, while the API is still stopped. Then deploy the older
-   image, pinning the older chart version (a `0.*` target revision re-resolves to the newest chart), and
-   restore `api.replicaCount` or self-heal. **Any rows:** start the current image again, have the listed
-   owners resolve them, and repeat from step 2.
+4. **Zero rows:** run any schema downgrade now, while the API is still stopped. Confirm zero API replicas
+   again right before deploying the older image: under the pause-self-heal option of step 2, a parent
+   app-of-apps can re-sync the paused Application, and a current image that restarts between the downgrade
+   and that deploy re-applies the migrations on boot and could write a new organization-funded pin
+   unchecked. If the current image came back, start over from step 2 and run the check again. Then deploy
+   the older image, pinning the older chart version (a `0.*` target revision re-resolves to the newest
+   chart), and restore `api.replicaCount` or self-heal. **Any rows:** start the current image again, have
+   the listed owners resolve them, and repeat from step 2.
 
 ```sql
 SELECT DISTINCT 'operator_candidate' AS blocker, e.owner_user_id AS owner_user_id, c.eval_id AS eval_id, NULL::uuid AS run_id
@@ -890,8 +898,7 @@ The run rows are a fail-closed backstop: a run of an eval that still exists is a
 candidate or reviewer rows, and an eval delete leaves its runs behind, although their claims are refused
 because the eval is gone. Only `completed`, `failed` and `cancelled` runs are finished; any other status,
 `paused` or `recovery_wait` included, can still be claimed or resumed. Zero rows covers evals only:
-every other organization-funded run follows the drain guidance above (issue, task, chat, judge, job,
-`ci_fix`, `mr_rework`, `cross_check` and `self_improve` runs can all carry provider bindings). The schema
+every other organization-funded run, of any kind, follows the drain guidance above. The schema
 downgrade itself refuses while an organization-funded candidate or reviewer exists, but it cannot see
 runs or a newer image still running, which is why the API stays stopped and this check comes first.
 

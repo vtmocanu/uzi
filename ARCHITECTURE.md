@@ -683,9 +683,11 @@ definition row without updating it. Refusal is `provider_not_granted`; the selec
 (preview, create, freeze) report it as `provider_source_unusable` with the cause `not_granted` (the previews
 return it as `refusal_detail`; a create or freeze 409 carries the reason, with the cause named in its message).
 Evals (issue #4900) bind it too: a Claude eval candidate (selected source or explicit id) and a Claude
-reviewer (explicit id) freeze the same operator binding, an ungranted caller gets the unknown-id 404, and
-trial and grade runs are re-checked at admission, claim and grader input under the same definition-row
-fence. Lock orders,
+reviewer (explicit id) freeze the same operator binding, and an ungranted caller gets the unknown-id 404.
+The frozen binding is re-checked at Confirm and at trial and grade admission under the definition row
+`FOR SHARE` (blocking), at a trial or grade claim under `FOR SHARE NOWAIT`, and at a grade's grader input
+under `FOR SHARE NOWAIT` (a trial has no grader input). A refused trial claim or admission fails the whole
+eval as `configuration_invalidated`; a refused grade settles `reviewer_unavailable` before any model call. Lock orders,
 migrations and the M2 and #4900 rollbacks: [adr/4324-admin-shared-providers.md](adr/4324-admin-shared-providers.md);
 rationale: [PRD #4540](prds/4540-organization-funded-provider-keys.md); user and incident docs:
 [docs/providers.md](docs/providers.md#organization-key).
