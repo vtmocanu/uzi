@@ -501,14 +501,15 @@ The Codex Plan checker requests a JSON verdict using the expected schema.
 The worker still validates the complete final text: prose, Markdown fences,
 invalid verdicts and results over the UTF-8 byte caps fail as malformed. The
 schema does not replace those checks or add retries, rounds or fallback.
-Code checks and the Claude policy below are unchanged. See
+Code checks keep their own verdict format, and the Claude policy below is unchanged. See
 [ADR-2149's #4103 amendment](../adr/2149-cross-check.md#amendment-2026-11-09--4103-codex-plan-output-schema)
 for the evidence and pending hosted owner acceptance.
 
-**Tool budget.** The Codex Plan and Code checkers may each make 200 Read and
-Search calls, and their instructions say so. The result of the call that leaves 20 calls
-tells the checker to stop exploring and give its verdict. Its first request past the
-200th is refused without running, and the checker then has up to five
+**Tool budget.** The Codex Plan and Code checkers may each make 200 Read
+and Search calls, and their instructions say so. The result of the call that
+leaves 20 calls tells the checker to stop exploring and give its verdict. Its
+first request past the 200th is refused without running, and the checker
+then has up to five
 minutes to return its verdict from what it has already read; that verdict
 goes through the same validation as any other, so an incomplete one still
 fails as `no_complete_verdict`. Another valid tool request after the

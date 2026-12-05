@@ -33,8 +33,8 @@ comparison against the baseline names every brief change it spans. Since
 receives: the code brief plus its Codex-only tool-budget note. Revised Codex
 records made before that change carry the old hash and are rejected as stale.
 A Codex replay that reaches its 200-call budget now has its 201st request
-refused and may then take up to five more minutes to return its result,
-instead of failing at once.
+refused and may then take up to five more minutes, within the case's
+timeout, to return its result instead of failing at once.
 
 On the M2 checkout, select `--profile revised` explicitly for `verify`,
 `replay` and `score`. For example:
