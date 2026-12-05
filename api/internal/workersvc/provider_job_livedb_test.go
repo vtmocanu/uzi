@@ -924,14 +924,14 @@ func TestProviderJobGatewayLimitFailsTerminallyLiveDB(t *testing.T) {
 		}
 		return st
 	}
-	// failWithLimit reports a limit on the running job and asserts the terminal job wording, the NULL limit
-	// columns, no wait and an untouched vendor credential.
-	failWithLimit := func(t *testing.T, p *pjobFix, w store.Worker, r store.Run, gen int64) {
+	// failWithLimit reports a limit of rateType (with the optional reset, nil for none) on the running job
+	// and asserts the terminal job wording, the NULL limit columns, no wait and an untouched vendor
+	// credential.
+	failWithLimit := func(t *testing.T, p *pjobFix, w store.Worker, r store.Run, gen int64, rateType string, reset *int64) {
 		t.Helper()
 		beforeVendor := vendorState(t, p)
-		reset := time.Now().Add(5 * time.Hour).UnixMilli()
 		got, applied, err := p.svc.SetState(p.env.ctx, w, r.ID, StateRequest{State: "failed", ClaimGeneration: &gen,
-			FailureReason: strPtr("worker text"), RateLimitType: strPtr("five_hour"), LimitResetsAt: &reset})
+			FailureReason: strPtr("worker text"), RateLimitType: strPtr(rateType), LimitResetsAt: reset})
 		if err != nil || !applied || got.Status != "failed" {
 			t.Fatalf("failed report: status=%s applied=%v err=%v", got.Status, applied, err)
 		}
@@ -949,7 +949,8 @@ func TestProviderJobGatewayLimitFailsTerminallyLiveDB(t *testing.T) {
 		p := newPJobFix(t)
 		r := p.mustCreate()
 		w := p.jobWorker(pjobWorkerCaps...)
-		failWithLimit(t, p, w, r, running(p, w, r))
+		reset := time.Now().Add(5 * time.Hour).UnixMilli()
+		failWithLimit(t, p, w, r, running(p, w, r), "five_hour", &reset)
 	})
 	// PRD #4322 M3: the same terminal settlement for a SITE-LIST provider job on its lane worker. A gateway
 	// limit is the provider's, never an account cooldown: no limit columns, no wait, no vendor credential move.
@@ -960,7 +961,20 @@ func TestProviderJobGatewayLimitFailsTerminallyLiveDB(t *testing.T) {
 			t.Fatalf("setup: the job is not a provider-bound site-list job: %+v", bindingOfRun(r))
 		}
 		w := p.laneWorker(r)
-		failWithLimit(t, p.pjobFix, w, r, running(p.pjobFix, w, r))
+		reset := time.Now().Add(5 * time.Hour).UnixMilli()
+		failWithLimit(t, p.pjobFix, w, r, running(p.pjobFix, w, r), "five_hour", &reset)
+	})
+	// PRD #4322 M3: the report the lane worker actually sends for a provider gateway 429/529 is
+	// rate_limit_type "provider_gateway_limit" with NO reset (agent job-runner-provider.test.ts pins that
+	// shape), not the five_hour type with a reset above. The site-list job must settle the same way for it.
+	t.Run("site-list provider job with the worker's gateway-limit report", func(t *testing.T) {
+		p := newPIsoFix(t)
+		r := p.mustCreateSite()
+		if !r.EgressProfileID.Valid || !providerBoundRun(r) {
+			t.Fatalf("setup: the job is not a provider-bound site-list job: %+v", bindingOfRun(r))
+		}
+		w := p.laneWorker(r)
+		failWithLimit(t, p.pjobFix, w, r, running(p.pjobFix, w, r), RateLimitTypeProviderGatewayLimit, nil)
 	})
 	t.Run("limit_wait is refused and the job is untouched", func(t *testing.T) {
 		p := newPJobFix(t)
