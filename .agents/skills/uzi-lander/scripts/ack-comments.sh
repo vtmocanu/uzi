@@ -59,11 +59,10 @@ case "$1" in
 esac
 
 args_json=$(printf '%s\n' "$@" | jq -Rsc 'split("\n") | map(select(. != ""))')
+# Whole-argument match: every accepted argument is echoed back on an ACKED line, so nothing
+# beyond the id and the 16-hex digest may ride along.
 for a in "$@"; do
-  case "$a" in
-    c[0-9]*@[0-9a-f]*|r[0-9]*@[0-9a-f]*) ;;
-    *) echo "bad argument '$a' (want c<id>@<digest> or r<id>@<digest>, as --show prints)" >&2; exit 2 ;;
-  esac
+  [[ "$a" =~ ^[cr][0-9]+@[0-9a-f]{16}$ ]] || { echo "bad argument '$a' (want c<id>@<digest> or r<id>@<digest>, as --show prints)" >&2; exit 2; }
 done
 missing=$(jq -nr --rawfile it <(printf '%s' "$items") --argjson a "$args_json" '($it | fromjson) as $it | ($a | map(split("@")[0])) - [$it[].key] | join(" ")')
 if [ -n "$missing" ]; then
@@ -83,6 +82,7 @@ if ! jq -n --argjson a "$acks" --argjson args "$args_json" \
   rm -f "$tmp"; echo "could not write the ack store" >&2; exit 3
 fi
 mv "$tmp" "$f" || { rm -f "$tmp"; exit 3; }
-acked=$(jq -c --argjson a "$args_json" '[.[] | select(.key as $k | $a | map(split("@")[0]) | index($k))]' <<<"$items")
-echo "acknowledged on #$PR:"
-print_items "$acked"
+# One unambiguous line per acknowledged version; the untrusted rows are not re-printed, so
+# this output cannot be mistaken for --list's open items.
+jq -r '.[] | "ACKED " + .' <<<"$args_json"
+echo "ACKED_COUNT=$(jq 'length' <<<"$args_json") on #$PR"

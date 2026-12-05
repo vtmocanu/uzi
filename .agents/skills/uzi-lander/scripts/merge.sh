@@ -41,7 +41,7 @@
 # while its trail survives until the post-merge CI result is appended and printed.
 #
 # Exit codes:
-#   0  merged — prints MERGE_SHA=<sha>; next: watch-run-ci.sh --sha <sha>
+#   0  merged — prints MERGE_SHA=<sha>; next: watch-run-ci.sh --repo <repo> --sha <sha> --follow ...
 #   1  a required check is failing on the head — not merged
 #   2  usage, or required checks still pending, not yet all reported, unreadable, none
 #      reported, none passed, or gh failed without a failing/pending check explaining it, or
@@ -175,7 +175,7 @@ report_merged() {  # $1 = merge commit sha; return 1 (write NOTHING) when the sh
   echo "MERGED #$PR"; echo "MERGE_SHA=$sha"
   "$HERE/trail.sh" "#$PR" "admin-merged ${sha:0:8}" 2>/dev/null || true
   "$HERE/claims.sh" release "#$PR" 2>/dev/null || true
-  echo "next: watch-run-ci.sh --sha $sha --interval 60"
+  echo "next: watch-run-ci.sh --repo $REPO --sha $sha --follow --interval 60 --max-ticks 200"
 }
 
 # --confirm-only reconciles a merge that landed OUTSIDE this script (the classifier refused
