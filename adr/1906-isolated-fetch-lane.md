@@ -180,9 +180,15 @@ to drop direct model egress, and the `providerHosts` Allows with it.
     replica with `strategy: Recreate`, so a `providerHosts` change restarts it,
     and claims after the restart use the new list. The CNI converges on its own
     schedule. When a host is added, every lane pod may reach it before the new
-    api admits a binding to it. When a host is removed, a claim already
-    delivered keeps its credential and its reach until the removal converges;
-    only the next claim is refused. An image-only rollback of the api to a
+    api admits a binding to it. When a host is removed, the api refuses a claim
+    to it only once it runs with the updated configuration, after its restart
+    (`providerHosts` reaches the api only through its environment). A claim
+    already delivered keeps its credential. Its network reach is separate: it
+    ends only after the CNI converges and only if nothing else still admits the
+    host's addresses. The model host has its own Allow, independent of
+    `providerHosts`, and another allowed name on a shared resolved address
+    admits the same traffic, because Allows are enforced per resolved address.
+    Revocation needs every admission path removed. An image-only rollback of the api to a
     release from before M3 fails closed: a queued provider site-list job fails
     terminally at its next claim (`credential unavailable:
     provider_lane_unsupported`), and a create gets 409 `provider_lane_unsupported`.

@@ -361,10 +361,16 @@ vendor fallback.
 - **The network converges on its own.** When you **add** a host, every lane pod
   (vendor Anthropic runs included, since the policy is namespace-wide) may reach
   it as soon as the CNI applies the rule, which can be before the new api admits
-  any job to it. When you **remove** a host, a claim already delivered keeps its
-  credential and its reach until the removal converges; only the next claim is
-  refused, so removal is not instant revocation. Cancelling the job is the
-  immediate stop.
+  any job to it. When you **remove** a host, the api refuses new claims to it only
+  once it runs with the updated list, after its restart (`providerHosts`
+  reaches the api only through its environment). A claim already delivered keeps
+  its credential. Its network reach is separate: it ends only after the CNI
+  converges, and only if nothing else still admits the host's addresses. The
+  model host has its own Allow, independent of `providerHosts`, and another
+  allowed name on a shared resolved address admits the same traffic (see
+  "Check each host's hosting"). Revocation needs every admission path removed,
+  so removal is not instant revocation. Cancelling the job is the immediate stop
+  for a running job.
 - **Rolling the api back to a release from before this change fails closed.** A
   queued provider site-list job fails terminally at its next claim
   (`credential unavailable: provider_lane_unsupported`), and a create gets 409
