@@ -274,9 +274,10 @@ func checkEvalProviderClaim(ctx context.Context, q *store.Queries, run store.Run
 		if grantErr != nil {
 			return grantErr
 		}
-		// An owner who is not granted passes this check on purpose: the claim then settles as
-		// provider_not_granted (the assembly refusal, or lockedProviderRefusal), so the definition's
-		// retirement is never disclosed to a recipient who lost access.
+		// An owner who is not granted passes this check on purpose: the claim then settles with the refusal
+		// of the assembly or of lockedProviderRefusal (a changed binding first, otherwise
+		// provider_not_granted), so the definition's retirement is never disclosed to a recipient who lost
+		// access.
 		if granted && def.RetiredAt.Valid {
 			return ErrEvalConfigurationInvalidated
 		}
