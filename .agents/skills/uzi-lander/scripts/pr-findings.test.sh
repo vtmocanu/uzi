@@ -456,7 +456,17 @@ pb cr_body
 grep -qF 'unacknowledged=1' "$WORK/pb.cr_body" || fail "only the review body should need an ack: $(cat "$WORK/pb.cr_body")"
 grep -qF '[review-body r31] author=coderabbitai[bot]' "$WORK/pb.cr_body" || fail "CR review body not listed: $(cat "$WORK/pb.cr_body")"
 if grep -qE 'r31@[0-9a-f]{16}' "$WORK/pb.cr_body"; then fail "an excerpt row exposed the ack digest: $(cat "$WORK/pb.cr_body")"; fi
-ackc "r31@$(digest review-body r31)" > /dev/null 2>&1 || fail "ack of r31 failed"
+d31=$(digest review-body r31)
+# Anything after the 16-hex digest is refused whole: exit 2, store untouched, no receipt.
+store="$UZI_LANDER_STATE_DIR/acks/test+repo+42.json"
+before=$(cat "$store" 2>/dev/null || echo ABSENT)
+set +e; ackc "r31@$d31@extra" > "$WORK/ack.extra" 2>&1; arc=$?; set -e
+[ "$arc" -eq 2 ] || fail "an ack argument with a suffix was not refused, rc=$arc: $(cat "$WORK/ack.extra")"
+[ "$(cat "$store" 2>/dev/null || echo ABSENT)" = "$before" ] || fail "a refused ack argument changed the ack store"
+if grep -q '^ACKED' "$WORK/ack.extra"; then fail "a refused ack printed a receipt: $(cat "$WORK/ack.extra")"; fi
+ackc "r31@$d31" > "$WORK/ack.ok" 2>&1 || fail "ack of r31 failed: $(cat "$WORK/ack.ok")"
+grep -qxF "ACKED r31@$d31" "$WORK/ack.ok" || fail "ack receipt line missing: $(cat "$WORK/ack.ok")"
+grep -qxF 'ACKED_COUNT=1 on #42' "$WORK/ack.ok" || fail "ack count line missing: $(cat "$WORK/ack.ok")"
 pb cr_body_acked
 [ "$rc" -eq 0 ] || fail "an acknowledged review body still blocked, rc=$rc: $(cat "$WORK/pb.cr_body_acked")"
 # A human's conversation comment needs an ack, is listed inert, and an edit re-blocks it.

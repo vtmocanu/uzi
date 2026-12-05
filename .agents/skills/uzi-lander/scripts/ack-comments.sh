@@ -59,11 +59,10 @@ case "$1" in
 esac
 
 args_json=$(printf '%s\n' "$@" | jq -Rsc 'split("\n") | map(select(. != ""))')
+# Whole-argument match: every accepted argument is echoed back on an ACKED line, so nothing
+# beyond the id and the 16-hex digest may ride along.
 for a in "$@"; do
-  case "$a" in
-    c[0-9]*@[0-9a-f]*|r[0-9]*@[0-9a-f]*) ;;
-    *) echo "bad argument '$a' (want c<id>@<digest> or r<id>@<digest>, as --show prints)" >&2; exit 2 ;;
-  esac
+  [[ "$a" =~ ^[cr][0-9]+@[0-9a-f]{16}$ ]] || { echo "bad argument '$a' (want c<id>@<digest> or r<id>@<digest>, as --show prints)" >&2; exit 2; }
 done
 missing=$(jq -nr --rawfile it <(printf '%s' "$items") --argjson a "$args_json" '($it | fromjson) as $it | ($a | map(split("@")[0])) - [$it[].key] | join(" ")')
 if [ -n "$missing" ]; then
