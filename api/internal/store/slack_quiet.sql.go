@@ -856,7 +856,8 @@ SELECT
     u.slack_tz_fetched_at AS slack_tz_fetched_at,
     u.slack_tz_for_id AS slack_tz_for_id,
     u.slack_resolved_id AS slack_resolved_id,
-    u.slack_link_confirmed_at AS slack_link_confirmed_at
+    u.slack_link_confirmed_at AS slack_link_confirmed_at,
+    COALESCE(p.show_run_details, false)::boolean AS show_run_details
 FROM users u
 LEFT JOIN slack_notify_prefs p ON p.user_id = u.id
 WHERE u.id = $1::uuid
@@ -875,6 +876,7 @@ type GetSlackNotifyContextRow struct {
 	SlackTzForID          pgtype.Text        `json:"slack_tz_for_id"`
 	SlackResolvedID       pgtype.Text        `json:"slack_resolved_id"`
 	SlackLinkConfirmedAt  pgtype.Timestamptz `json:"slack_link_confirmed_at"`
+	ShowRunDetails        bool               `json:"show_run_details"`
 }
 
 // Slack quiet hours (PRD #4850 M1): the owner's time zone, the deferred-item store, the scheduled
@@ -896,7 +898,7 @@ type GetSlackNotifyContextRow struct {
 //	counted rows        a user's unconsumed rows whose class is neither 'decision' nor 'overflow'.
 //
 // Everything the notifier reads once per drained event: the owner's preferences (the defaults when
-// no row exists: every class pings, no quiet hours), the fenced Slack time zone and the tz fetch
+// no row exists: every class pings, no quiet hours, compact live cards), the fenced Slack time zone and the tz fetch
 // bookkeeping. fenced_tz is the cached zone ONLY while it was fetched for the current resolved id
 // AND the link is confirmed, else ” (the caller then falls back to UTC). No row (pgx.ErrNoRows)
 // = no such user.
@@ -916,6 +918,7 @@ func (q *Queries) GetSlackNotifyContext(ctx context.Context, userID uuid.UUID) (
 		&i.SlackTzForID,
 		&i.SlackResolvedID,
 		&i.SlackLinkConfirmedAt,
+		&i.ShowRunDetails,
 	)
 	return i, err
 }

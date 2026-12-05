@@ -73,6 +73,7 @@ func slackPrefsDTO(row store.SlackNotifyPref) apitypes.SlackNotifyPrefsDTO {
 	dto.QuietStart = slackQuietClock(row.QuietStart)
 	dto.QuietEnd = slackQuietClock(row.QuietEnd)
 	dto.DecisionsRespectQuiet = row.DecisionsRespectQuiet
+	dto.ShowRunDetails = row.ShowRunDetails
 	return dto
 }
 
@@ -90,6 +91,7 @@ func slackPrefsFromContext(row store.GetSlackNotifyContextRow) apitypes.SlackNot
 		QuietStart:            slackQuietClock(row.QuietStart),
 		QuietEnd:              slackQuietClock(row.QuietEnd),
 		DecisionsRespectQuiet: row.DecisionsRespectQuiet,
+		ShowRunDetails:        row.ShowRunDetails,
 		TZ:                    name,
 		TZSource:              source,
 	}
@@ -221,15 +223,16 @@ func (h *Handler) PutMySlackPrefs(w http.ResponseWriter, r *http.Request) {
 		QuietStart            *string `json:"quiet_start"`
 		QuietEnd              *string `json:"quiet_end"`
 		DecisionsRespectQuiet *bool   `json:"decisions_respect_quiet"`
+		ShowRunDetails        *bool   `json:"show_run_details"`
 	}
 	if err := httpx.DecodeJSONStrict(r, &req); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	if req.Outcome == nil && req.Progress == nil && req.Health == nil && req.Automation == nil &&
-		req.QuietStart == nil && req.QuietEnd == nil && req.DecisionsRespectQuiet == nil {
+		req.QuietStart == nil && req.QuietEnd == nil && req.DecisionsRespectQuiet == nil && req.ShowRunDetails == nil {
 		httpx.Error(w, http.StatusBadRequest,
-			"at least one of outcome, progress, health, automation, quiet_start with quiet_end, or decisions_respect_quiet is required")
+			"at least one of outcome, progress, health, automation, quiet_start with quiet_end, decisions_respect_quiet, or show_run_details is required")
 		return
 	}
 	var arg store.UpsertSlackNotifyPrefsParams
@@ -259,6 +262,9 @@ func (h *Handler) PutMySlackPrefs(w http.ResponseWriter, r *http.Request) {
 	arg.SetQuiet, arg.QuietStart, arg.QuietEnd = setQuiet, quietStart, quietEnd
 	if req.DecisionsRespectQuiet != nil {
 		arg.DecisionsRespectQuiet = pgtype.Bool{Bool: *req.DecisionsRespectQuiet, Valid: true}
+	}
+	if req.ShowRunDetails != nil {
+		arg.ShowRunDetails = pgtype.Bool{Bool: *req.ShowRunDetails, Valid: true}
 	}
 	row, err := h.q.UpsertSlackNotifyPrefs(r.Context(), arg)
 	if err != nil {

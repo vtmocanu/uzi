@@ -9,6 +9,7 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const deleteIssueTrackerConnectionForUser = `-- name: DeleteIssueTrackerConnectionForUser :execrows
@@ -29,7 +30,7 @@ func (q *Queries) DeleteIssueTrackerConnectionForUser(ctx context.Context, arg D
 }
 
 const getIssueTrackerConnectionForUser = `-- name: GetIssueTrackerConnectionForUser :one
-SELECT id, user_id, kind, base_url, account_id, account_login, token_ciphertext, created_at, last_verified_at FROM issue_tracker_connections WHERE id = $1 AND user_id = $2
+SELECT id, user_id, kind, base_url, account_id, account_login, token_ciphertext, created_at, last_verified_at, workspace_id FROM issue_tracker_connections WHERE id = $1 AND user_id = $2
 `
 
 type GetIssueTrackerConnectionForUserParams struct {
@@ -50,25 +51,45 @@ func (q *Queries) GetIssueTrackerConnectionForUser(ctx context.Context, arg GetI
 		&i.TokenCiphertext,
 		&i.CreatedAt,
 		&i.LastVerifiedAt,
+		&i.WorkspaceID,
 	)
 	return i, err
 }
 
+const getIssueTrackerTaskRefExternalID = `-- name: GetIssueTrackerTaskRefExternalID :one
+SELECT external_id FROM issue_tracker_task_refs
+WHERE connection_id = $1 AND project_id = $2 AND iid = $3
+`
+
+type GetIssueTrackerTaskRefExternalIDParams struct {
+	ConnectionID uuid.UUID `json:"connection_id"`
+	ProjectID    string    `json:"project_id"`
+	Iid          int64     `json:"iid"`
+}
+
+func (q *Queries) GetIssueTrackerTaskRefExternalID(ctx context.Context, arg GetIssueTrackerTaskRefExternalIDParams) (string, error) {
+	row := q.db.QueryRow(ctx, getIssueTrackerTaskRefExternalID, arg.ConnectionID, arg.ProjectID, arg.Iid)
+	var external_id string
+	err := row.Scan(&external_id)
+	return external_id, err
+}
+
 const insertIssueTrackerConnectionIfAbsent = `-- name: InsertIssueTrackerConnectionIfAbsent :one
 INSERT INTO issue_tracker_connections (
-    user_id, kind, base_url, account_id, account_login, token_ciphertext, last_verified_at
-) VALUES ($1, $2, $3, $4, $5, $6, now())
+    user_id, kind, base_url, account_id, account_login, token_ciphertext, workspace_id, last_verified_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7::text, now())
 ON CONFLICT (user_id, kind, base_url) DO NOTHING
-RETURNING id, user_id, kind, base_url, account_id, account_login, token_ciphertext, created_at, last_verified_at
+RETURNING id, user_id, kind, base_url, account_id, account_login, token_ciphertext, created_at, last_verified_at, workspace_id
 `
 
 type InsertIssueTrackerConnectionIfAbsentParams struct {
-	UserID          uuid.UUID `json:"user_id"`
-	Kind            string    `json:"kind"`
-	BaseUrl         string    `json:"base_url"`
-	AccountID       string    `json:"account_id"`
-	AccountLogin    string    `json:"account_login"`
-	TokenCiphertext []byte    `json:"token_ciphertext"`
+	UserID          uuid.UUID   `json:"user_id"`
+	Kind            string      `json:"kind"`
+	BaseUrl         string      `json:"base_url"`
+	AccountID       string      `json:"account_id"`
+	AccountLogin    string      `json:"account_login"`
+	TokenCiphertext []byte      `json:"token_ciphertext"`
+	WorkspaceID     pgtype.Text `json:"workspace_id"`
 }
 
 // The first-connect insert: never updates, so it cannot overwrite a row (and its account)
@@ -82,6 +103,7 @@ func (q *Queries) InsertIssueTrackerConnectionIfAbsent(ctx context.Context, arg 
 		arg.AccountID,
 		arg.AccountLogin,
 		arg.TokenCiphertext,
+		arg.WorkspaceID,
 	)
 	var i IssueTrackerConnection
 	err := row.Scan(
@@ -94,12 +116,40 @@ func (q *Queries) InsertIssueTrackerConnectionIfAbsent(ctx context.Context, arg 
 		&i.TokenCiphertext,
 		&i.CreatedAt,
 		&i.LastVerifiedAt,
+		&i.WorkspaceID,
 	)
 	return i, err
 }
 
+const insertIssueTrackerTaskRef = `-- name: InsertIssueTrackerTaskRef :one
+INSERT INTO issue_tracker_task_refs (connection_id, project_id, iid, external_id)
+SELECT $1::uuid, $2::text,
+       COALESCE((SELECT max(r.iid) FROM issue_tracker_task_refs r
+                 WHERE r.connection_id = $1 AND r.project_id = $2), 0) + 1,
+       $3::text
+ON CONFLICT (connection_id, project_id, external_id) DO NOTHING
+RETURNING iid
+`
+
+type InsertIssueTrackerTaskRefParams struct {
+	ConnectionID uuid.UUID `json:"connection_id"`
+	ProjectID    string    `json:"project_id"`
+	ExternalID   string    `json:"external_id"`
+}
+
+// Allocates the next number of the project to one external id: max + 1, from 1. No row
+// returned means the id already has a number (ON CONFLICT on external_id). A concurrent
+// allocation of another id that took the same number raises a unique violation on the
+// (connection, project, iid) key, which the caller retries with a fresh max.
+func (q *Queries) InsertIssueTrackerTaskRef(ctx context.Context, arg InsertIssueTrackerTaskRefParams) (int64, error) {
+	row := q.db.QueryRow(ctx, insertIssueTrackerTaskRef, arg.ConnectionID, arg.ProjectID, arg.ExternalID)
+	var iid int64
+	err := row.Scan(&iid)
+	return iid, err
+}
+
 const listIssueTrackerConnectionsByUser = `-- name: ListIssueTrackerConnectionsByUser :many
-SELECT id, user_id, kind, base_url, account_id, account_login, token_ciphertext, created_at, last_verified_at FROM issue_tracker_connections WHERE user_id = $1 ORDER BY created_at ASC, id ASC
+SELECT id, user_id, kind, base_url, account_id, account_login, token_ciphertext, created_at, last_verified_at, workspace_id FROM issue_tracker_connections WHERE user_id = $1 ORDER BY created_at ASC, id ASC
 `
 
 func (q *Queries) ListIssueTrackerConnectionsByUser(ctx context.Context, userID uuid.UUID) ([]IssueTrackerConnection, error) {
@@ -121,6 +171,7 @@ func (q *Queries) ListIssueTrackerConnectionsByUser(ctx context.Context, userID 
 			&i.TokenCiphertext,
 			&i.CreatedAt,
 			&i.LastVerifiedAt,
+			&i.WorkspaceID,
 		); err != nil {
 			return nil, err
 		}
@@ -133,7 +184,7 @@ func (q *Queries) ListIssueTrackerConnectionsByUser(ctx context.Context, userID 
 }
 
 const lockIssueTrackerConnectionByIdentityForUpdate = `-- name: LockIssueTrackerConnectionByIdentityForUpdate :one
-SELECT id, user_id, kind, base_url, account_id, account_login, token_ciphertext, created_at, last_verified_at FROM issue_tracker_connections
+SELECT id, user_id, kind, base_url, account_id, account_login, token_ciphertext, created_at, last_verified_at, workspace_id FROM issue_tracker_connections
 WHERE user_id = $1 AND kind = $2 AND base_url = $3
 FOR UPDATE
 `
@@ -161,12 +212,13 @@ func (q *Queries) LockIssueTrackerConnectionByIdentityForUpdate(ctx context.Cont
 		&i.TokenCiphertext,
 		&i.CreatedAt,
 		&i.LastVerifiedAt,
+		&i.WorkspaceID,
 	)
 	return i, err
 }
 
 const lockIssueTrackerConnectionForShareForUser = `-- name: LockIssueTrackerConnectionForShareForUser :one
-SELECT id, user_id, kind, base_url, account_id, account_login, token_ciphertext, created_at, last_verified_at FROM issue_tracker_connections WHERE id = $1 AND user_id = $2
+SELECT id, user_id, kind, base_url, account_id, account_login, token_ciphertext, created_at, last_verified_at, workspace_id FROM issue_tracker_connections WHERE id = $1 AND user_id = $2
 FOR SHARE
 `
 
@@ -191,32 +243,75 @@ func (q *Queries) LockIssueTrackerConnectionForShareForUser(ctx context.Context,
 		&i.TokenCiphertext,
 		&i.CreatedAt,
 		&i.LastVerifiedAt,
+		&i.WorkspaceID,
 	)
 	return i, err
+}
+
+const lookupIssueTrackerTaskRefs = `-- name: LookupIssueTrackerTaskRefs :many
+
+SELECT external_id, iid FROM issue_tracker_task_refs
+WHERE connection_id = $1 AND project_id = $2 AND external_id = ANY($3::text[])
+`
+
+type LookupIssueTrackerTaskRefsParams struct {
+	ConnectionID uuid.UUID `json:"connection_id"`
+	ProjectID    string    `json:"project_id"`
+	ExternalIds  []string  `json:"external_ids"`
+}
+
+type LookupIssueTrackerTaskRefsRow struct {
+	ExternalID string `json:"external_id"`
+	Iid        int64  `json:"iid"`
+}
+
+// Task numbers (PRD #4765 A1) ----------------------------------------------
+// The numbers of the given external ids that already have one. An unknown id is simply absent.
+func (q *Queries) LookupIssueTrackerTaskRefs(ctx context.Context, arg LookupIssueTrackerTaskRefsParams) ([]LookupIssueTrackerTaskRefsRow, error) {
+	rows, err := q.db.Query(ctx, lookupIssueTrackerTaskRefs, arg.ConnectionID, arg.ProjectID, arg.ExternalIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LookupIssueTrackerTaskRefsRow{}
+	for rows.Next() {
+		var i LookupIssueTrackerTaskRefsRow
+		if err := rows.Scan(&i.ExternalID, &i.Iid); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const upsertIssueTrackerConnection = `-- name: UpsertIssueTrackerConnection :one
 
 INSERT INTO issue_tracker_connections (
-    user_id, kind, base_url, account_id, account_login, token_ciphertext, last_verified_at
-) VALUES ($1, $2, $3, $4, $5, $6, now())
+    user_id, kind, base_url, account_id, account_login, token_ciphertext, workspace_id, last_verified_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7::text, now())
 ON CONFLICT (user_id, kind, base_url) DO UPDATE
 SET account_id       = EXCLUDED.account_id,
     account_login    = EXCLUDED.account_login,
+    workspace_id     = EXCLUDED.workspace_id,
     token_ciphertext = EXCLUDED.token_ciphertext,
     last_verified_at = now()
-WHERE issue_tracker_connections.account_id = EXCLUDED.account_id
+WHERE (issue_tracker_connections.account_id = EXCLUDED.account_id
+       AND issue_tracker_connections.workspace_id IS NOT DISTINCT FROM EXCLUDED.workspace_id)
    OR NOT EXISTS (SELECT 1 FROM repos WHERE repos.issue_tracker_connection_id = issue_tracker_connections.id)
-RETURNING id, user_id, kind, base_url, account_id, account_login, token_ciphertext, created_at, last_verified_at
+RETURNING id, user_id, kind, base_url, account_id, account_login, token_ciphertext, created_at, last_verified_at, workspace_id
 `
 
 type UpsertIssueTrackerConnectionParams struct {
-	UserID          uuid.UUID `json:"user_id"`
-	Kind            string    `json:"kind"`
-	BaseUrl         string    `json:"base_url"`
-	AccountID       string    `json:"account_id"`
-	AccountLogin    string    `json:"account_login"`
-	TokenCiphertext []byte    `json:"token_ciphertext"`
+	UserID          uuid.UUID   `json:"user_id"`
+	Kind            string      `json:"kind"`
+	BaseUrl         string      `json:"base_url"`
+	AccountID       string      `json:"account_id"`
+	AccountLogin    string      `json:"account_login"`
+	TokenCiphertext []byte      `json:"token_ciphertext"`
+	WorkspaceID     pgtype.Text `json:"workspace_id"`
 }
 
 // Issue tracker connections ------------------------------------------------
@@ -237,6 +332,7 @@ func (q *Queries) UpsertIssueTrackerConnection(ctx context.Context, arg UpsertIs
 		arg.AccountID,
 		arg.AccountLogin,
 		arg.TokenCiphertext,
+		arg.WorkspaceID,
 	)
 	var i IssueTrackerConnection
 	err := row.Scan(
@@ -249,6 +345,7 @@ func (q *Queries) UpsertIssueTrackerConnection(ctx context.Context, arg UpsertIs
 		&i.TokenCiphertext,
 		&i.CreatedAt,
 		&i.LastVerifiedAt,
+		&i.WorkspaceID,
 	)
 	return i, err
 }

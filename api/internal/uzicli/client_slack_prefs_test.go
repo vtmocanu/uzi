@@ -50,6 +50,8 @@ func TestHTTPClientSetMySlackPrefsSendsOnlySetFields(t *testing.T) {
 		{"quiet off", SlackPrefsUpdate{QuietStart: &none, QuietEnd: &none}, `{"quiet_start":"","quiet_end":""}`},
 		{"decisions opt-in on", SlackPrefsUpdate{DecisionsRespectQuiet: &yes}, `{"decisions_respect_quiet":true}`},
 		{"decisions opt-in off", SlackPrefsUpdate{DecisionsRespectQuiet: &no}, `{"decisions_respect_quiet":false}`},
+		{"run details on", SlackPrefsUpdate{ShowRunDetails: &yes}, `{"show_run_details":true}`},
+		{"run details off", SlackPrefsUpdate{ShowRunDetails: &no}, `{"show_run_details":false}`},
 		{"class with quiet hours and opt-in", SlackPrefsUpdate{Outcome: &cardOnly, QuietStart: &start, QuietEnd: &end, DecisionsRespectQuiet: &yes},
 			`{"outcome":"card_only","quiet_start":"22:00","quiet_end":"08:00","decisions_respect_quiet":true}`},
 	} {

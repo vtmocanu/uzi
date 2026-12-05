@@ -44,6 +44,7 @@ function prefs(overrides: Partial<SlackNotifyPrefs> = {}): SlackNotifyPrefs {
     quiet_start: "",
     quiet_end: "",
     decisions_respect_quiet: false,
+    show_run_details: false,
     tz: "UTC",
     tz_source: "utc_fallback",
     ...overrides,
@@ -653,6 +654,7 @@ describe("SlackNotifications against a server from before quiet hours (PRD #4850
     const progress = (await screen.findByLabelText("Progress")) as HTMLSelectElement;
     expect(screen.queryByRole("switch", { name: "Quiet hours" })).toBeNull();
     expect(screen.queryByLabelText("Let decisions wait too")).toBeNull();
+    expect(screen.queryByLabelText("Show run details")).toBeNull();
     expect(container.textContent).not.toContain("Quiet hours");
     expect(container.textContent).not.toContain("Times are using UTC");
     expect(container.textContent).toContain("Not affected by the choices above:");
@@ -680,5 +682,133 @@ describe("SlackNotifications against a server from before quiet hours (PRD #4850
     fireEvent.click(toggle);
     fireEvent.click(toggle);
     expect(mockApi.setMySlackPrefs).not.toHaveBeenCalled();
+  });
+});
+
+describe("SlackNotifications run details (issue #4952)", () => {
+  const details = async () => (await screen.findByLabelText("Show run details")) as HTMLInputElement;
+
+  it("renders the choice off by default, with what each state shows", async () => {
+    const { container } = renderCard();
+    const box = await details();
+    expect(box.checked).toBe(false);
+    expect(box.disabled).toBe(false);
+    expect(box.getAttribute("aria-describedby")).toBe("slack-run-details-hint");
+    expect(container.textContent).toContain("Live run card");
+    expect(container.textContent).toContain("On: it also shows the Now note, the last activity");
+    expect(container.textContent).toContain("Finished-run cards don't change.");
+  });
+
+  it("renders a saved choice as on", async () => {
+    mockApi.getMySlackPrefs.mockResolvedValue(prefs({ show_run_details: true }));
+    renderCard();
+    expect((await details()).checked).toBe(true);
+  });
+
+  it("saves exactly the details choice, on and back off", async () => {
+    renderCard();
+    fireEvent.click(await details());
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1));
+    expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ show_run_details: true });
+    await waitFor(async () => expect((await details()).checked).toBe(true));
+    fireEvent.click(await details());
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(2));
+    expect(mockApi.setMySlackPrefs).toHaveBeenLastCalledWith({ show_run_details: false });
+    await waitFor(async () => expect((await details()).checked).toBe(false));
+  });
+
+  it("keeps the previous choice and says what failed when the save fails", async () => {
+    mockApi.setMySlackPrefs.mockRejectedValue(new ApiError(500, "could not save preferences"));
+    renderCard();
+    fireEvent.click(await details());
+    expect(await screen.findByText("Couldn't save the run card setting: could not save preferences")).toBeTruthy();
+    await waitFor(async () => expect((await details()).checked).toBe(false));
+    expect((await details()).getAttribute("aria-disabled")).toBeNull();
+  });
+
+  it("stays focusable but inert while any save is pending, then re-enables", async () => {
+    let resolveSave: (value: SlackNotifyPrefs) => void = () => {};
+    mockApi.setMySlackPrefs.mockImplementation(
+      () => new Promise<SlackNotifyPrefs>((resolve) => { resolveSave = resolve; }),
+    );
+    renderCard();
+    const box = await details();
+    box.focus();
+    fireEvent.click(box);
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1));
+    expect(box.getAttribute("aria-disabled")).toBe("true");
+    expect(box.disabled).toBe(false);
+    expect(document.activeElement).toBe(box);
+    expect(box.parentElement?.textContent).toContain("Saving…");
+    // Every other preference control is held too, and a second click sends nothing.
+    expect((screen.getByLabelText("Run finished") as HTMLSelectElement).disabled).toBe(true);
+    fireEvent.click(box);
+    expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1);
+    resolveSave(prefs({ show_run_details: true }));
+    await waitFor(() => expect(box.getAttribute("aria-disabled")).toBeNull());
+    expect(box.checked).toBe(true);
+    expect(screen.queryByText("Saving…")).toBeNull();
+  });
+
+  it("is held while another preference save is pending", async () => {
+    let resolveSave: (value: SlackNotifyPrefs) => void = () => {};
+    mockApi.setMySlackPrefs.mockImplementation(
+      () => new Promise<SlackNotifyPrefs>((resolve) => { resolveSave = resolve; }),
+    );
+    renderCard();
+    const box = await details();
+    fireEvent.change(screen.getByLabelText("Progress"), { target: { value: "card_only" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1));
+    expect(box.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(box);
+    expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1);
+    resolveSave(prefs({ progress: "card_only" }));
+    await waitFor(() => expect(box.getAttribute("aria-disabled")).toBeNull());
+    expect(box.checked).toBe(false);
+  });
+
+  it("is disabled while Slack notifications are off", async () => {
+    mockApi.getMySlack.mockResolvedValue({ slack: link({ notify: false }) });
+    renderCard();
+    expect((await details()).disabled).toBe(true);
+  });
+
+  it("is hidden when the server's response carries no show_run_details", async () => {
+    const partial: Partial<SlackNotifyPrefs> = prefs();
+    delete partial.show_run_details;
+    mockApi.getMySlackPrefs.mockResolvedValue(partial as SlackNotifyPrefs);
+    mockApi.setMySlackPrefs.mockImplementation(async (patch) => {
+      const reply: Partial<SlackNotifyPrefs> = prefs(patch);
+      delete reply.show_run_details;
+      return reply as SlackNotifyPrefs;
+    });
+    const { container } = renderCard();
+    const progress = (await screen.findByLabelText("Progress")) as HTMLSelectElement;
+    // Quiet hours are still offered: this server knows them, just not the details choice.
+    expect(await screen.findByRole("switch", { name: "Quiet hours" })).toBeTruthy();
+    expect(screen.queryByLabelText("Show run details")).toBeNull();
+    expect(container.textContent).not.toContain("Live run card");
+    fireEvent.change(progress, { target: { value: "card_only" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ progress: "card_only" }));
+    await waitFor(() => expect(progress.value).toBe("card_only"));
+    expect(screen.queryByLabelText("Show run details")).toBeNull();
+  });
+
+  it("hides the choice when a save's response carries no show_run_details (server rolled back)", async () => {
+    // The load came from a server that knows the choice; the save is answered by an older one.
+    mockApi.setMySlackPrefs.mockImplementation(async (patch) => {
+      const reply: Partial<SlackNotifyPrefs> = prefs(patch);
+      delete reply.show_run_details;
+      return reply as SlackNotifyPrefs;
+    });
+    renderCard();
+    await details();
+    const progress = screen.getByLabelText("Progress") as HTMLSelectElement;
+    fireEvent.change(progress, { target: { value: "card_only" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ progress: "card_only" }));
+    await waitFor(() => expect(screen.queryByLabelText("Show run details")).toBeNull());
+    expect(progress.value).toBe("card_only");
+    // That server still knows quiet hours (its reply carries the zone), so they stay.
+    expect(screen.getByRole("switch", { name: "Quiet hours" })).toBeTruthy();
   });
 });

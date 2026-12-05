@@ -159,7 +159,7 @@ func (s *Service) patchOnePRDLink(ctx context.Context, forgeProjectID int64, ch 
 	issue, err := tr.GetIssue(ctx, forgeProjectID, c.IssueIid.Int64)
 	if err != nil {
 		if IssueWriteSkippable(err) {
-			s.settlePRDLink(ctx, lg, c.ID, "PRD link patch: the linked issue is gone; nothing to patch")
+			s.settlePRDLink(ctx, lg, c.ID, "PRD link patch: the linked issue is gone or the write is not offered; nothing to patch")
 			return
 		}
 		// Case 1 again: a failed read is not evidence about the description.
@@ -183,7 +183,7 @@ func (s *Service) patchOnePRDLink(ctx context.Context, forgeProjectID int64, ch 
 
 	if err := tr.UpdateIssueDescription(ctx, forgeProjectID, c.IssueIid.Int64, desc); err != nil {
 		if IssueWriteSkippable(err) {
-			s.settlePRDLink(ctx, lg, c.ID, "PRD link patch: the linked issue is gone; nothing to patch")
+			s.settlePRDLink(ctx, lg, c.ID, "PRD link patch: the linked issue is gone or the write is not offered; nothing to patch")
 			return
 		}
 		// Leave the marker: the write is what we are retrying.

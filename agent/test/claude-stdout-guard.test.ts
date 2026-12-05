@@ -808,8 +808,9 @@ describe("a refusal never relabels a failure the worker classified from an earli
     });
 
     it(`${stage}: a branded execution error (provider_error) before a garbage line keeps its code`, async () => {
-      const { code } = await failedWith(stage, [initFrame(), assistantError("rate_limit")]);
+      const { code, error } = await failedWith(stage, [initFrame(), assistantError("rate_limit")]);
       assert.equal(code, "provider_error");
+      assert.equal(crossCheckDiagnostic(error, stage, "claude").provider_class, "rate_limit");
     });
 
     it(`${stage}: an unbranded assistant error (an untyped failure) before a garbage line is replaced by the stdout refusal`, async () => {

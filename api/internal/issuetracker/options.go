@@ -1,6 +1,9 @@
 package issuetracker
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // ProjectRef identifies the project a connection is bound to.
 type ProjectRef struct {
@@ -34,6 +37,23 @@ type StateMapping struct {
 	Columns map[string]string
 }
 
+// TaskRefs gives an issue tracker whose tasks have no per-project number one it can
+// stand behind (PRD #4765 A1): uzi allocates 1, 2, 3 ... per (connection, project) and
+// keeps it. An implementation is already scoped to one connection and project. Every
+// method takes a batch and a ctx. The driver allocates in exactly two places
+// (ListIssuesWithState and CreateIssue); everything else resolves only.
+type TaskRefs interface {
+	// Numbers returns the number of each external id, allocating one for an id seen
+	// for the first time. The same id always has the same number.
+	Numbers(ctx context.Context, externalIDs []string) (map[string]int64, error)
+	// Lookup returns the numbers of the external ids that already have one and leaves
+	// the others out. It never allocates.
+	Lookup(ctx context.Context, externalIDs []string) (map[string]int64, error)
+	// External returns the external id a number was allocated to, or
+	// ErrTaskRefNotFound.
+	External(ctx context.Context, number int64) (string, error)
+}
+
 // Options configures a driver. There is deliberately no TLS field: a driver
 // trusts the system roots and nothing else (PRD #4173 S3).
 type Options struct {
@@ -57,6 +77,13 @@ type Options struct {
 	// ColumnStates maps a board column label to the State name MoveToColumn
 	// writes for it. A column absent from it is refused with ErrColumnNotMapped.
 	ColumnStates map[string]string
+	// Workspace is the workspace the connection is bound to (Asana, PRD #4765 SA2, A4).
+	// Every call of a driver that has one is confined to it. Empty for a kind with none,
+	// and for the unbound driver that verifies a token before a workspace is chosen.
+	Workspace string
+	// TaskRefs numbers tasks for a kind that has no number of its own (Asana). A driver
+	// bound to a project refuses construction without it; nil for YouTrack.
+	TaskRefs TaskRefs
 	// Timeout bounds one HTTP request; zero selects defaultTimeout.
 	Timeout time.Duration
 }

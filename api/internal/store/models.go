@@ -990,6 +990,15 @@ type IssueTrackerConnection struct {
 	TokenCiphertext []byte             `json:"token_ciphertext"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	LastVerifiedAt  pgtype.Timestamptz `json:"last_verified_at"`
+	WorkspaceID     pgtype.Text        `json:"workspace_id"`
+}
+
+type IssueTrackerTaskRef struct {
+	ConnectionID uuid.UUID          `json:"connection_id"`
+	ProjectID    string             `json:"project_id"`
+	Iid          int64              `json:"iid"`
+	ExternalID   string             `json:"external_id"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 }
 
 type JobFile struct {
@@ -2563,6 +2572,7 @@ type SlackNotifyPref struct {
 	QuietStart            pgtype.Time        `json:"quiet_start"`
 	QuietEnd              pgtype.Time        `json:"quiet_end"`
 	DecisionsRespectQuiet bool               `json:"decisions_respect_quiet"`
+	ShowRunDetails        bool               `json:"show_run_details"`
 }
 
 type SlackRunMessage struct {

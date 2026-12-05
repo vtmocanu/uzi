@@ -8,10 +8,17 @@ type Kind string
 // KindYouTrack is the JetBrains YouTrack driver.
 const KindYouTrack Kind = "youtrack"
 
+// KindAsana is the Asana driver (PRD #4765).
+const KindAsana Kind = "asana"
+
 // SupportedKinds lists every driver, in the order a connect UI would offer them.
 func SupportedKinds() []Kind {
-	return []Kind{KindYouTrack}
+	return []Kind{KindYouTrack, KindAsana}
 }
+
+// UsesWorkspace reports whether a connection of this kind is bound to a workspace chosen
+// at connect (PRD #4765 A4): Asana is, YouTrack has none.
+func (k Kind) UsesWorkspace() bool { return k == KindAsana }
 
 // ParseKind returns the driver named by s, or false when s names none.
 // Matching is exact.

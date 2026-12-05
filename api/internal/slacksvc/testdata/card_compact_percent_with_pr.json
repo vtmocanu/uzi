@@ -1,0 +1,131 @@
+{
+  "fallback": "Running · acme/api#4812 · 46% · milestone 3 of 5",
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "▶️ Running · acme/api#4812 · Retry forge webhooks on 502 with backoff",
+        "emoji": true
+      },
+      "block_id": "card_status"
+    },
+    {
+      "type": "rich_text",
+      "block_id": "card_progress",
+      "elements": [
+        {
+          "type": "rich_text_preformatted",
+          "elements": [
+            {
+              "type": "text",
+              "text": "██████░░░░░░"
+            }
+          ],
+          "border": 0
+        },
+        {
+          "type": "rich_text_section",
+          "elements": [
+            {
+              "type": "text",
+              "text": "46% · Milestone 3 of 5 · Persist retry attempts and surface them on the run · implement"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "context",
+      "block_id": "card_pr",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "🔀 \u003chttps://github.com/acme/api/pull/4744|PR #4744\u003e"
+        }
+      ]
+    },
+    {
+      "type": "plan",
+      "block_id": "plan-n0nce",
+      "title": "Milestones 2/5",
+      "tasks": [
+        {
+          "task_id": "M1",
+          "title": "Classify retryable webhook failures",
+          "status": "complete"
+        },
+        {
+          "task_id": "M2",
+          "title": "Exponential backoff with jitter in the forge client",
+          "status": "complete"
+        },
+        {
+          "task_id": "M3",
+          "title": "Persist retry attempts and surface them on the run",
+          "status": "in_progress"
+        },
+        {
+          "task_id": "M4",
+          "title": "CLI and web show the retry history",
+          "status": "pending"
+        },
+        {
+          "task_id": "M5",
+          "title": "Docs, changelog fragment and regression tests",
+          "status": "pending"
+        }
+      ]
+    },
+    {
+      "type": "actions",
+      "block_id": "card_actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Cancel run",
+            "emoji": false
+          },
+          "action_id": "slack_card_cancel",
+          "value": "{\"run_id\":\"0b0c0d0e-1111-4222-8333-444455556666\"}",
+          "confirm": {
+            "title": {
+              "type": "plain_text",
+              "text": "Cancel this run?",
+              "emoji": false
+            },
+            "text": {
+              "type": "plain_text",
+              "text": "An open PR stays open. Work not yet pushed or captured may be lost.",
+              "emoji": false
+            },
+            "confirm": {
+              "type": "plain_text",
+              "text": "Cancel run",
+              "emoji": false
+            },
+            "deny": {
+              "type": "plain_text",
+              "text": "Keep running",
+              "emoji": false
+            },
+            "style": "danger"
+          },
+          "style": "danger"
+        }
+      ]
+    },
+    {
+      "type": "context",
+      "block_id": "card_footer",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "Updated \u003c!date^1795962660^{date_short_pretty} {time}|2026-11-29 14:31 UTC\u003e · \u003chttps://uzi.example.com/runs/0b0c0d0e-1111-4222-8333-444455556666|Open in uzi\u003e"
+        }
+      ]
+    }
+  ]
+}
