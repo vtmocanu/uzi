@@ -1694,10 +1694,12 @@ for (const change of ["none", "remediation", "journal", "attempt", "lease", "tra
         transports++;
         assert.equal(activeAuthorityTransaction(f.lifetime), undefined, "actual file transport has no A");
         assert.equal((f.cache as any).recoveryOperations.getStore().deadline, deadline);
-        assert.deepEqual(args.slice(0, 7), ["-c", "protocol.file.allow=user", "fetch", "--refmap=",
-          "--no-tags", "--no-write-fetch-head", "file://" + f.clone.path]);
+        assert.deepEqual(args.slice(0, 6), ["-c", "protocol.file.allow=user", "fetch", "--refmap=",
+          "--no-tags", "--no-write-fetch-head"]);
+        assert.match(args[6]!, /^--upload-pack=\/usr\/bin\/env /);
+        assert.equal(args[7], "file://" + f.clone.path);
         const escapedRun = f.claim.run_id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        assert.match(args[7]!, new RegExp(`^\\+refs/heads/agent/issue-3747:refs/uzi-incoming/${escapedRun}/2/import-[A-Za-z0-9-]+-[0-9a-f-]+$`));
+        assert.match(args[8]!, new RegExp(`^\\+refs/heads/agent/issue-3747:refs/uzi-incoming/${escapedRun}/2/import-[A-Za-z0-9-]+-[0-9a-f-]+$`));
         started.release();
         await resume.promise;
         wall += 31_000; // Transport consumes its parent budget, not a fresh admission clock.

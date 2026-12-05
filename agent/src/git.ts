@@ -1103,6 +1103,7 @@ const GIT_CODE_EXEC_KEY_PINS: ReadonlyArray<readonly [key: string, value: string
 ];
 
 const GIT_TIMEOUT_MS = 10 * 60_000; // 10m — clones can be large on cold caches.
+const OBJECT_CLOSURE_WALK = ["rev-list", "--objects", "--missing=error", "--quiet"] as const;
 /** issue #1783: provisioning's `check-ignore` of the scratch dir reads only the local ignore
  *  files, so it is bounded far below GIT_TIMEOUT_MS (a planted FIFO would otherwise stall it). */
 const SCRATCH_IGNORE_CHECK_TIMEOUT_MS = 15_000;
@@ -7518,6 +7519,22 @@ export class GitCache {
     });
   }
 
+  /** Check the reachable object graph without fetching missing objects or trusting history decorations. */
+  private async requireObjectClosure(barePath: string, shas: readonly string[]): Promise<void> {
+    const tips = [...new Set(shas)];
+    if (!tips.length || !tips.every(sha => SHA40_RE.test(sha))) throw new Error("invalid object closure roots");
+    // A single walk shares the deadline and visits the common history of all roots once.
+    await this.execScoped("git", withDir(barePath, [
+      // The pinned graft file emits an advisory on newer Git. Keep this quiet
+      // walk quiet without suppressing actual Git errors.
+      "--no-replace-objects", "-c", "advice.graftFileDeprecated=false", ...OBJECT_CLOSURE_WALK, ...tips,
+    ]), {
+      env: { ...gitEnv(), GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1",
+        GIT_SHALLOW_FILE: "/dev/null", GIT_GRAFT_FILE: "/dev/null", GIT_ALLOW_PROTOCOL: RUNNER_GIT_NO_PROTOCOL },
+      timeout: 10_000, maxBuffer: 4_096,
+    });
+  }
+
   /** Public bridge entry point: validate the exact commit before changing custody. */
   async scratchPublicationPreflight(barePath: string, branch: string, candidateSha?: string): Promise<string> {
     try {
@@ -7551,9 +7568,9 @@ export class GitCache {
       // Walk all reachable objects without collecting object names. Missing objects,
       // a deadline, or output overflow must all refuse publication.
       try {
-        await this.execScoped("git", withDir(barePath, [
-          "rev-list", "--objects", "--missing=error", "--quiet", candidate,
-        ]), { env: gitEnv(), timeout: 10_000, maxBuffer: 4_096 });
+        await this.execScoped("git", withDir(barePath, [...OBJECT_CLOSURE_WALK, candidate]), {
+          env: gitEnv(), timeout: 10_000, maxBuffer: 4_096,
+        });
       } catch (cause) {
         const failure = classifyExecFailure(cause);
         const gitExit = failure.exitCode !== undefined && failure.exitCode !== 0;
@@ -9742,6 +9759,44 @@ export class GitCache {
     return Number.isFinite(n) && n > 0 ? n : 0;
   }
 
+  private async assertPlainSourceHistory(clonePath: string): Promise<void> {
+    try {
+      if (!await this.realCloneDir(clonePath)) throw new Error("source Git directory unavailable");
+      const gitDir = path.join(clonePath, ".git");
+      for (const name of ["commondir", "shallow", "info/grafts", "refs/replace", "reftable"]) {
+        try {
+          await fs.lstat(path.join(gitDir, name));
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+          throw error;
+        }
+        throw new Error("source history metadata present");
+      }
+      // The additional preflight must not load source Git config. Read the
+      // file-backend table through the existing byte-bounded, no-follow reader.
+      let packed: Buffer;
+      try {
+        ({ bytes: packed } = await readSmallRegularFile(path.join(gitDir, "packed-refs"), 16 * 1024 * 1024));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+        throw error;
+      }
+      for (const line of packed.toString("utf8").split("\n")) {
+        if (line === "" || line.startsWith("#") || /^\^[0-9a-f]{40}$/.test(line)) continue;
+        const ref = /^[0-9a-f]{40} (refs\/.+)$/s.exec(line)?.[1];
+        if (!ref || ref.startsWith("refs/replace/")) throw new Error("source replacement refs present or unreadable");
+        for (const char of ref) {
+          const code = char.charCodeAt(0);
+          if (code <= 0x20 || code === 0x7f) throw new Error("unreadable source packed ref");
+        }
+      }
+    } catch (error) {
+      const abort = this.boundaryAbortError(error);
+      if (abort) throw abort;
+      throw new Error("source repository history is unavailable", { cause: error });
+    }
+  }
+
   /**
    * Worker fetches the agent branch BACK from the runner clone into the worker bare
    * (PRD #51 M3, B2). The worker is bare-only and the runner clone is runner-owned, so
@@ -9864,18 +9919,26 @@ export class GitCache {
     const acquireIncoming = async (): Promise<string | undefined> => {
       this.checkCheckpointCooperation();
       if (this.refusalGenerationClosed(opts.context)) return undefined;
+      await this.assertPlainSourceHistory(clonePath);
+      this.checkCheckpointCooperation();
       opts.checkpointStep?.("checkpoint_import_transport");
       if (attributedStage) this.liveImportStages.add(stage);
-      // Ordinary transport failures (including boundary aborts) deliberately throw.
+      // The source can still change after the read. Pin the history view in upload-pack
+      // itself: Git clears repository-local variables before it starts the file transport.
+      // The command is entirely worker-fixed. Git appends the quoted repository operand.
+      const uploadPack = "/usr/bin/env GIT_NO_REPLACE_OBJECTS=1 GIT_SHALLOW_FILE=/dev/null " +
+        `GIT_GRAFT_FILE=/dev/null GIT_NO_LAZY_FETCH=1 ${GIT_BIN} --no-replace-objects upload-pack`;
       await this.runGit(barePath, [
         "-c", "protocol.file.allow=user", "fetch", "--refmap=", "--no-tags",
-        "--no-write-fetch-head", `file://${clonePath}`, `+refs/heads/${branch}:${stage}`,
+        "--no-write-fetch-head", `--upload-pack=${uploadPack}`,
+        `file://${clonePath}`, `+refs/heads/${branch}:${stage}`,
       ]);
       const fetchedOid = attributedStage ? await rawStageOid() : undefined;
       try {
         opts.checkpointStep?.("checkpoint_import_poststage");
         const incoming = await this.resolveCommitStrict(barePath, stage);
         await this.requireOwedCommit(barePath, incoming);
+        await this.requireObjectClosure(barePath, [incoming]);
         if (opts.expectedCandidateSha !== undefined && incoming !== opts.expectedCandidateSha) {
           throw new Error("checkpoint candidate changed during acquisition");
         }
@@ -11954,10 +12017,11 @@ export class GitCache {
       return await this.withLock(barePath, async () => {
         for (const [, sha] of entries) {
           const present = (
-            await this.runGit(barePath, ["rev-parse", "--verify", `${sha}^{commit}`]).catch(() => "")
+            await this.runGit(barePath, ["--no-replace-objects", "rev-parse", "--verify", `${sha}^{commit}`]).catch(() => "")
           ).trim();
           if (present !== sha) return false;
         }
+        await this.requireObjectClosure(barePath, entries.map(([, sha]) => sha));
         for (const [kind, sha] of entries) {
           await this.runGit(barePath, ["update-ref", `${base}${kind}`, sha]);
         }
@@ -31625,6 +31689,7 @@ try {
   private async pinOwedUnderLock(c: StoredOwedContext, sha: string, refusalPath: RefusalPath): Promise<void> {
     await this.assertBareClear(c.barePath, "owed-pin");
     await this.requireOwedCommit(c.barePath, sha);
+    await this.requireObjectClosure(c.barePath, [sha]);
     const ref = `refs/uzi-owed/${c.runId}/${sha}`;
     // issue #4627: a wrong-target ref refuses here, before the cap, marker, context or candidate writes.
     const refState = await this.classifyRetentionRefUnderLock(c.barePath, ref, sha);
@@ -33204,6 +33269,7 @@ try {
       if (!roots.length) throw new Error("recovery coverage needs original roots");
       await this.requireOwedCommit(barePath, currentSha);
       for (const root of roots) await this.requireOwedCommit(barePath, root);
+      await this.requireObjectClosure(barePath, [...roots, currentSha]);
       const tree = (await this.runGit(barePath, ["--no-replace-objects", "rev-parse", `${currentSha}^{tree}`])).trim();
       if (!OWED_OID.test(tree) || (await this.runGit(barePath, ["--no-replace-objects", "cat-file", "-t", tree])).trim() !== "tree") {
         throw new Error("recovery current tree unavailable");
@@ -33279,6 +33345,7 @@ try {
       await this.requireOwedCommit(barePath, currentSha);
       for (const root of roots) await this.requireOwedCommit(barePath, root);
       await this.requireOwedCommit(barePath, expected.sha);
+      await this.requireObjectClosure(barePath, [...roots, currentSha, expected.sha]);
       const tree = (await this.runGit(barePath, ["--no-replace-objects", "rev-parse", `${currentSha}^{tree}`])).trim();
       if (!OWED_OID.test(tree) || (await this.runGit(barePath, ["--no-replace-objects", "cat-file", "-t", tree])).trim() !== "tree") {
         throw new Error("recovery current tree unavailable");
