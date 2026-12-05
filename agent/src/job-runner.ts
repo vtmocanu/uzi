@@ -98,6 +98,7 @@ import type {
   JobRefusedOutput,
   JobResultRequest,
 } from "./protocol.js";
+import { makeProviderSerializationCheck } from "./provider-verdict-guard.js";
 import { makeRedactor, makeTextRedactor, providerKeyForms, redactStrings, type PayloadRedactor, type TextRedactor } from "./redact.js";
 import { buildSdkEnv, type SdkCredential } from "./sdk-env.js";
 import {
@@ -329,6 +330,24 @@ function redactJobResult(result: JobResultBody, redactText: TextRedactor): JobRe
       ...(f.url !== undefined ? { url: redactText(f.url) } : {}),
       ...(f.file !== undefined ? { file: redactText(f.file) } : {}),
     })),
+  };
+}
+
+/** What a provider-bound lane job publishes in place of a text that still carried a form of the run's provider key after its
+ *  scrub (withProviderKeyCheck). Fixed: it names no part of the key. */
+const PROVIDER_TEXT_WITHHELD = "the text was withheld: it carried a form of the run's provider key";
+
+/** `redact` with its output checked for a form of the provider key (PRD #4322 D33). The scrub masks each registered secret once
+ *  and does not rescan, so one secret's mask followed by a suffix can spell another secret: with a key of the mask plus a suffix, a
+ *  text of the lane fetch credential plus that suffix scrubs to the key itself. A scrubbed text that carries a form of the key
+ *  (makeProviderSerializationCheck: a decoded string, its JSON.stringify, that text with Go's HTML escapes written out) is replaced by
+ *  PROVIDER_TEXT_WITHHELD. Used only for a provider-bound lane claim, for every text the claim publishes through its text redactor:
+ *  the failure reasons, the batcher's kind and agent strings, the result's fields and the output names. */
+function withProviderKeyCheck(redact: TextRedactor, forms: readonly string[]): TextRedactor {
+  const carriesKey = makeProviderSerializationCheck(forms);
+  return (text) => {
+    const out = redact(text);
+    return carriesKey(out) ? PROVIDER_TEXT_WITHHELD : out;
   };
 }
 
@@ -867,7 +886,16 @@ export class JobRunner {
     // The guarded logger checks the scrubbed line, and that line scrubbed again, for every key form and writes a fixed
     // withheld line instead. A withheld line never fails the job (onRefusal does nothing). An ordinary provider job and a
     // vendor lane job keep the plain logger.
+    // The same reconstruction reaches the api through the other two sinks, so the same claims check both after the scrub: the
+    // batcher refuses (drops, with a fixed log line) a message whose final envelope carries a key form (providerKeyForms below), and
+    // the text redactor (textRedactorFor) replaces a text that carries one with a fixed text. Neither fails the job. Like the guarded
+    // logger they check per serialization and per token, and this runner does not apply the key-shape rule (providerKeyShapeRefusal):
+    // for a key of a shape that rule refuses they are best-effort.
     const laneProviderBound = Boolean(provider) && claim.isolated_fetch !== undefined && claim.isolated_fetch !== null;
+    const textRedactorFor = (list: Array<string | undefined>): TextRedactor => {
+      const scrub = makeTextRedactor(list);
+      return laneProviderBound ? withProviderKeyCheck(scrub, providerKeys) : scrub;
+    };
     const baseRunLog = this.log.child({ run_id: runId, kind: "job" });
     const runLog = laneProviderBound ? guardedClaimLog(baseRunLog, { forms: providerKeys, onRefusal: () => undefined }) : baseRunLog;
     // PRD #4322 M1b: every key form is registered with the worker log for the WHOLE claim, before any
@@ -875,7 +903,7 @@ export class JobRunner {
     // are all scrubbed of it.
     for (const k of providerKeys) this.log.addSecret(k);
     let secrets: Array<string | undefined> = [token, ...providerKeys, this.joinToken];
-    let redactText: TextRedactor = makeTextRedactor(secrets);
+    let redactText: TextRedactor = textRedactorFor(secrets);
     let laneCredential: string | undefined;
     try {
       // A provider-bound job runs as a Claude job, ordinary or (PRD #4322 M3) on the isolated lane when
@@ -930,7 +958,7 @@ export class JobRunner {
         laneCredential = grant.credential;
         this.log.addSecret(laneCredential);
         secrets = [token, ...providerKeys, this.joinToken, laneCredential];
-        redactText = makeTextRedactor(secrets);
+        redactText = textRedactorFor(secrets);
       }
 
       // The job's wall-clock budget runs from here: the server measures it from started_at, which
@@ -961,6 +989,8 @@ export class JobRunner {
         generation,
         ...(this.transientTripMs !== undefined ? { transientTripMs: this.transientTripMs } : {}),
         ...(this.outboxSpillBufferBytes !== undefined ? { spillBufferBytes: this.outboxSpillBufferBytes } : {}),
+        // A provider-bound lane claim: the batcher drops a message whose scrubbed envelope carries a key form (see above).
+        ...(laneProviderBound ? { providerKeyForms: providerKeys, onProviderRefusal: () => undefined } : {}),
       });
 
       const session = new AbortController();

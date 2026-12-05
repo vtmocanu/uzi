@@ -117,7 +117,9 @@ function asciiOnly(line: string): string {
  *  key can also start with; that is safe because the line holds no raw character below U+0020 (JSON.stringify escapes them) and the
  *  one newline the driver appends is followed by the `"` that closes the log string, which a key never holds. So the raw checks over
  *  the whole line read anything a split entry can spell (log.test.ts models the driver and asserts on every entry). The checks are
- *  per line and per token: a key that could span tokens is refused up front by the runner. */
+ *  per line and per token: the cross-check runner refuses a key that could span tokens up front (providerKeyShapeRefusal), but the
+ *  provider-bound lane job (job-runner.ts) does not apply that rule, so for a key of a shape it refuses (one holding a quote or a
+ *  backslash, or otherwise able to span tokens) these checks are best-effort there. */
 function lineCarriesKey(line: string, state: GuardState): boolean {
   if (state.rawHit(line)) return true;
   const served = goHtmlEscaped(line);

@@ -562,23 +562,47 @@ describe("provider lane job: the production log scrubs the key (PRD #4322 M3)", 
 
   // PRD #4322 D33: the plain logger scrubs a record once and never rescans, so the mask one registered secret leaves, followed by
   // a suffix, can spell another secret. Here the key is the mask plus a suffix and the error text is the lane fetch credential
-  // plus that suffix: the scrub turns the text into the key itself. The guarded run logger checks the scrubbed line and writes
-  // the fixed withheld line instead.
-  it("an input-download failure whose scrubbed text spells the key (the mask plus a suffix) is withheld from the log, not written", async () => {
+  // plus that suffix: the scrub turns the text into the key itself. Every sink of the provider-bound lane claim checks what its scrub
+  // left: the guarded run logger writes the fixed withheld line, the batcher drops the message (a fixed warn line says so), and the
+  // text redactor gives the failed report and its journaled terminal the fixed withheld text. None of them fails the job.
+  it("an input-download failure whose scrubbed text spells the key (the mask plus a suffix) reaches no log line, posted message, failure reason or outbox record", async () => {
     const suffix = ["-rebuilt", "0123456789"].join("-");
     const key = MASK + suffix;
-    const cap = newCapture();
-    const { value: h, lines, text } = await withLogCapture(() =>
-      runOnLane(async function* () { yield RESULT_OK; }, {
-        providerKey: key, capture: cap, logger: createLogger("info"), downloadError: `the gateway said ${CRED}${suffix}`,
-      }));
-    // The records were written: the job failed at its setup, and the log holds the fixed withheld line in place of that record.
-    assert.equal(h.states.at(-1)!.status, "failed");
-    const withheld = lines.filter((l) => l["msg"] === "log record withheld: provider key form");
-    assert.ok(withheld.length >= 1, "the setup-failure record was replaced by the fixed withheld line");
-    assert.deepEqual(Object.keys(withheld[0]!).sort(), ["level", "msg", "ts"], "the withheld line holds only logger-generated values");
-    assert.deepEqual(lines.filter((l) => l["msg"] === "job workspace setup failed"), [], "the setup-failure record itself was not written");
-    assertNoKey(key, text, "the production log");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "uzi-lane-rebuilt-"));
+    try {
+      const outbox = new Outbox({ root: path.join(root, "outbox"), log: nullLogger(), runMaxBytes: 1e6, maxBytes: 1e6, retentionMs: 86_400_000 });
+      await outbox.init();
+      const cap = newCapture();
+      const { value: h, lines, text } = await withLogCapture(() =>
+        runOnLane(async function* () { yield RESULT_OK; }, {
+          providerKey: key, capture: cap, logger: createLogger("info"), downloadError: `the gateway said ${CRED}${suffix}`, outbox, terminalDeliveryFails: true,
+        }));
+      // The records were emitted, so the absence checks below are not vacuous: the job failed at its setup, the log holds the fixed
+      // withheld line in place of that record, the batcher refused the error message it was handed, and the terminal is journaled.
+      const failed = h.states.filter((s) => s.status === "failed");
+      assert.equal(failed.length, 1, "one failed report was sent");
+      const withheld = lines.filter((l) => l["msg"] === "log record withheld: provider key form");
+      assert.equal(withheld.length, 1, "exactly one log record was replaced by the fixed withheld line");
+      assert.equal(withheld[0]!["level"], "warn", "it replaced the setup-failure warning");
+      assert.deepEqual(Object.keys(withheld[0]!).sort(), ["level", "msg", "ts"], "the withheld line holds only logger-generated values");
+      assert.deepEqual(lines.filter((l) => l["msg"] === "job workspace setup failed"), [], "the setup-failure record itself was not written");
+      const refused = lines.filter((l) => l["msg"] === "provider-bound run message refused; not delivered");
+      assert.equal(refused.length, 1, "the batcher refused one message");
+      assert.equal(refused[0]!["reason"], "key_form");
+      const pending = outbox.listPendingTerminals();
+      assert.equal(pending.length, 1, "the terminal is journaled and pending");
+      const journal = await outbox.readTerminalJournal(pending[0]!.run_id, pending[0]!.claim_generation);
+      assert.ok(journal, "the journal is readable");
+
+      assert.equal(failed[0]!.failure_reason, "the text was withheld: it carried a form of the run's provider key");
+      assertNoKey(key, text, "the production log");
+      assertNoKey(key, JSON.stringify([h.states, cap.messages]), "a posted body");
+      assert.deepEqual(cap.messages.filter((m) => m.kind === "error"), [], "the error message was dropped, not posted in any spelling");
+      assertNoKey(key, JSON.stringify(journal), "the outbox record");
+      assert.ok(JSON.stringify(journal).includes("the text was withheld"), "the journaled terminal carries the fixed text");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
