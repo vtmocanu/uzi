@@ -512,4 +512,19 @@ func TestSlackPrefsShowRunDetailsRoundTripLiveDB(t *testing.T) {
 	if get(t).ShowRunDetails || cardWriterRead(t) {
 		t.Fatal("after PUT false, GET or the card writer read is still true")
 	}
+
+	// The daily digest (#4850 M2) and Show run details share the row: a save of either keeps the other.
+	put(t, `{"show_run_details":true}`)
+	put(t, `{"digest_at":"08:30"}`)
+	if got := get(t); !got.ShowRunDetails || got.DigestAt == nil || *got.DigestAt != "08:30" || !cardWriterRead(t) {
+		t.Fatalf("a digest-only PUT lost show_run_details, or the digest did not save: %+v", got)
+	}
+	put(t, `{"show_run_details":false}`)
+	if got := get(t); got.ShowRunDetails || got.DigestAt == nil || *got.DigestAt != "08:30" {
+		t.Fatalf("a show_run_details-only PUT lost the digest time: %+v", got)
+	}
+	row, err := q.GetSlackNotifyPrefs(ctx, owner)
+	if err != nil || !row.DigestSetAt.Valid {
+		t.Fatalf("stored digest_set_at = %+v (err %v), want it kept by the show_run_details save", row.DigestSetAt, err)
+	}
 }
