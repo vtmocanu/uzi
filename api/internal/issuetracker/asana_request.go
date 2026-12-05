@@ -209,23 +209,28 @@ type asPage[T any] struct {
 	} `json:"next_page"`
 }
 
+// asanaPageTotals counts all pages in a listing, which may span several tags.
+type asanaPageTotals struct {
+	pages, items, bytes int
+}
+
 // asanaPages walks every page of a list endpoint by following next_page.offset, under the
 // same item, page and byte ceilings as paginate (PRD #4765 A8), and calls visit with each
 // page; visit returns true to stop early. The ceilings count every item the endpoint
 // returns, before any filter the caller applies. An offset the server stops honouring
 // fails the walk; the next pass lists again. Errors come back redacted.
-func asanaPages[T any](ctx context.Context, a *asana, path []string, query url.Values, visit func([]T) bool) error {
+func asanaPages[T any](ctx context.Context, a *asana, totals *asanaPageTotals, path []string, query url.Values, visit func([]T) bool) error {
 	q := url.Values{}
 	for k, v := range query {
 		q[k] = v
 	}
 	q.Set("limit", strconv.Itoa(pageSize))
-	var seen, total int
 	prev := ""
-	for page := 0; ; page++ {
-		if page >= maxPages {
+	for {
+		if totals.pages >= maxPages {
 			return a.red.sentinel(errPageCeiling, 0, "")
 		}
+		totals.pages++
 		var p asPage[T]
 		_, n, err := a.do(ctx, asCall{
 			path: path, query: q, limit: listPageBytes, prov: forge.ResponseSuccess,
@@ -251,12 +256,12 @@ func asanaPages[T any](ctx context.Context, a *asana, path []string, query url.V
 		if err != nil {
 			return err
 		}
-		total += n
-		if total > maxTotalBytes {
+		totals.bytes += n
+		if totals.bytes > maxTotalBytes {
 			return a.red.sentinel(errByteCeiling, 0, "")
 		}
-		seen += len(p.Data)
-		if seen > maxItems {
+		totals.items += len(p.Data)
+		if totals.items > maxItems {
 			return a.red.sentinel(errItemCeiling, 0, "")
 		}
 		if visit(p.Data) || p.NextPage == nil {
@@ -279,7 +284,7 @@ func asanaPages[T any](ctx context.Context, a *asana, path []string, query url.V
 // asanaList collects every item of a list endpoint.
 func asanaList[T any](ctx context.Context, a *asana, path []string, query url.Values) ([]T, error) {
 	var all []T
-	err := asanaPages(ctx, a, path, query, func(page []T) bool {
+	err := asanaPages(ctx, a, &asanaPageTotals{}, path, query, func(page []T) bool {
 		all = append(all, page...)
 		return false
 	})

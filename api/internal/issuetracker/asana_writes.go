@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"slices"
 
 	"github.com/vtmocanu/uzi/api/internal/forge"
 )
@@ -136,15 +135,13 @@ func (a *asana) CreateIssue(ctx context.Context, projectID int64, title, descrip
 	if err != nil {
 		return forge.Issue{}, err
 	}
-	ids, err := a.resolveTagGIDs(ctx, labels, nil, true)
+	resolved, err := a.tagsToAdd(ctx, labels, nil)
 	if err != nil {
 		return forge.Issue{}, err
 	}
-	tags := make([]string, 0, len(ids))
-	for _, l := range labels {
-		if id := ids[l]; !slices.Contains(tags, id) {
-			tags = append(tags, id)
-		}
+	tags := make([]string, 0, len(resolved))
+	for _, tag := range resolved {
+		tags = append(tags, tag.GID)
 	}
 	var out asData[asTask]
 	_, _, err = a.do(ctx, asCall{

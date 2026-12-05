@@ -8,52 +8,68 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/forge"
 )
 
-// resolveTagGIDs resolves the eligibility name by its bound gid. For other names,
-// writes use the oldest workspace tag and create missing adds. Missing removes
-// and ambiguous read filters stay unresolved.
-func (a *asana) resolveTagGIDs(ctx context.Context, add, remove []string, write bool) (map[string]string, error) {
-	ids := map[string]string{}
-	var others []string
-	for _, names := range [][]string{add, remove} {
-		for _, n := range names {
-			if labelNameProblem(n) {
-				return nil, a.red.sentinel(ErrInvalidLabelName, 0, "name is empty, too long, or has a brace or control character")
-			}
-			if n == a.eligibility.Name {
-				ids[n] = a.eligibility.ID
-			} else {
-				others = append(others, n)
-			}
+// labelName maps the bound gid to its stored name, even after a rename. An
+// ordinary tag cannot stand in for eligibility by borrowing that name.
+func (a *asana) labelName(tag asRef) string {
+	switch {
+	case tag.GID == a.eligibility.ID:
+		return a.eligibility.Name
+	case tag.Name == a.eligibility.Name:
+		return ""
+	default:
+		return tag.Name
+	}
+}
+
+func (a *asana) checkLabelNames(names []string) error {
+	for _, name := range names {
+		if labelNameProblem(name) {
+			return a.red.sentinel(ErrInvalidLabelName, 0, "name is empty, too long, or has a brace or control character")
 		}
 	}
-	if len(others) == 0 {
-		return ids, nil
-	}
-	byName, err := a.workspaceTagGIDs(ctx, write)
-	if err != nil {
+	return nil
+}
+
+// tagsToAdd returns one tag per requested label missing from the task. A nil
+// attachment map is used when ensuring workspace labels or creating a task.
+func (a *asana) tagsToAdd(ctx context.Context, names []string, attached map[string][]string) ([]asRef, error) {
+	if err := a.checkLabelNames(names); err != nil {
 		return nil, err
 	}
-	for _, n := range others {
-		if id := byName[n]; id != "" {
-			ids[n] = id
+	var tags []asRef
+	seen := map[string]bool{}
+	var ordinary map[string]string
+	for _, name := range names {
+		if seen[name] || len(attached[name]) != 0 {
+			continue
 		}
-	}
-	if write {
-		for _, n := range add {
-			if _, ok := ids[n]; ok {
-				continue
-			}
-			id, err := a.createTag(ctx, n)
+		seen[name] = true
+		if name == a.eligibility.Name {
+			tags = append(tags, asRef{GID: a.eligibility.ID, Name: name})
+			continue
+		}
+		var err error
+		if ordinary == nil {
+			ordinary, err = a.workspaceTagGIDs(ctx)
 			if err != nil {
 				return nil, err
 			}
-			ids[n] = id
 		}
+		id := ordinary[name]
+		if id == "" {
+			id, err = a.createTag(ctx, name)
+			if err != nil {
+				return nil, err
+			}
+		}
+		tags = append(tags, asRef{GID: id, Name: name})
 	}
-	return ids, nil
+	return tags, nil
 }
 
-func (a *asana) workspaceTagGIDs(ctx context.Context, write bool) (map[string]string, error) {
+// workspaceTagGIDs picks a stable gid for attaching an ordinary label when
+// several listed tags share its name.
+func (a *asana) workspaceTagGIDs(ctx context.Context) (map[string]string, error) {
 	tags, err := a.workspaceTags(ctx)
 	if err != nil {
 		return nil, err
@@ -63,14 +79,8 @@ func (a *asana) workspaceTagGIDs(ctx context.Context, write bool) (map[string]st
 		if tag.GID == a.eligibility.ID {
 			continue
 		}
-		id, found := byName[tag.Name]
-		switch {
-		case !found:
-			byName[tag.Name] = tag.GID
-		case !write:
-			byName[tag.Name] = ""
-		// Decimal gids sort numerically by length, then lexically within a length.
-		case len(tag.GID) < len(id) || (len(tag.GID) == len(id) && tag.GID < id):
+		id := byName[tag.Name]
+		if id == "" || len(tag.GID) < len(id) || (len(tag.GID) == len(id) && tag.GID < id) {
 			byName[tag.Name] = tag.GID
 		}
 	}
@@ -96,15 +106,7 @@ func (a *asana) createTag(ctx context.Context, name string) (string, error) {
 	if !ValidIDFor(KindAsana, tag.Data.GID) || tag.Data.Name != name || tag.Data.GID == a.eligibility.ID {
 		return "", a.fail("asana: unexpected tag in create response")
 	}
-	// Another writer may have created an older tag after our first listing.
-	byName, err := a.workspaceTagGIDs(ctx, true)
-	if err != nil {
-		return "", err
-	}
-	if id := byName[name]; id != "" {
-		return id, nil
-	}
-	return "", a.fail("asana: workspace tag %s missing after create", quoteName(name))
+	return tag.Data.GID, nil
 }
 
 func (a *asana) EnsureLabels(ctx context.Context, projectID int64, labels []forge.Label) error {
@@ -115,43 +117,51 @@ func (a *asana) EnsureLabels(ctx context.Context, projectID int64, labels []forg
 	for _, l := range labels {
 		names = append(names, l.Name)
 	}
-	_, err := a.resolveTagGIDs(ctx, names, nil, true)
+	_, err := a.tagsToAdd(ctx, names, nil)
 	return err
 }
 
 func (a *asana) UpdateIssueLabels(ctx context.Context, projectID, iid int64, add, remove []string) error {
-	const fields = taskGuardFields + ",tags.gid"
+	const fields = taskGuardFields + ",tags.gid,tags.name"
 	task, err := a.resolveTask(ctx, projectID, iid, fields)
 	if err != nil {
 		return err
 	}
-	ids, err := a.resolveTagGIDs(ctx, add, remove, true)
+	if err := a.checkLabelNames(remove); err != nil {
+		return err
+	}
+	if task.Tags == nil {
+		return a.fail("asana: task response missing tags")
+	}
+	attached := make(map[string][]string, len(task.Tags))
+	for _, tag := range task.Tags {
+		if tag.GID != a.eligibility.ID && tag.Name == "" {
+			return a.fail("asana: task response missing tag name")
+		}
+		name := a.labelName(tag)
+		attached[name] = append(attached[name], tag.GID)
+	}
+	tags, err := a.tagsToAdd(ctx, add, attached)
 	if err != nil {
 		return err
 	}
-	present := make(map[string]bool, len(task.Tags))
-	for _, tag := range task.Tags {
-		present[tag.GID] = true
-	}
 	guard := a.taskWriteGuard(ctx, task.GID, false)
-	for _, delta := range []struct {
-		names []string
-		op    string
-	}{{add, "addTag"}, {remove, "removeTag"}} {
-		for _, n := range delta.names {
-			id := ids[n]
-			if id == "" {
-				continue
-			}
-			adding := delta.op == "addTag"
-			if present[id] == adding {
-				continue
-			}
-			if err := a.writeTask(ctx, http.MethodPost, []string{"tasks", task.GID, delta.op}, map[string]string{"tag": id}, guard); err != nil {
+	change := func(op, id string) error {
+		return a.writeTask(ctx, http.MethodPost, []string{"tasks", task.GID, op}, map[string]string{"tag": id}, guard)
+	}
+	for _, tag := range tags {
+		if err := change("addTag", tag.GID); err != nil {
+			return err
+		}
+		attached[tag.Name] = []string{tag.GID}
+	}
+	for _, name := range remove {
+		for _, id := range attached[name] {
+			if err := change("removeTag", id); err != nil {
 				return err
 			}
-			present[id] = adding
 		}
+		delete(attached, name)
 	}
 	return nil
 }

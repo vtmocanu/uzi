@@ -88,7 +88,7 @@ func (a *asana) ListTags(ctx context.Context) ([]Tag, error) {
 }
 
 // ListLabels implements forge.IssueTracker: the stored eligibility name first, then the
-// workspace tags uzi can address by name (a name borne by one tag only), each once.
+// ordinary workspace labels, once per usable name.
 func (a *asana) ListLabels(ctx context.Context, projectID int64) ([]forge.Label, error) {
 	if err := a.requireProject(projectID); err != nil {
 		return nil, err
@@ -97,16 +97,10 @@ func (a *asana) ListLabels(ctx context.Context, projectID int64) ([]forge.Label,
 	if err != nil {
 		return nil, err
 	}
-	count := map[string]int{}
-	for _, t := range tags {
-		if t.GID != a.eligibility.ID {
-			count[t.Name]++
-		}
-	}
 	out := []forge.Label{{Name: a.eligibility.Name}}
 	seen := map[string]bool{a.eligibility.Name: true}
 	for _, t := range tags {
-		if t.GID == a.eligibility.ID || seen[t.Name] || count[t.Name] != 1 || labelNameProblem(t.Name) {
+		if t.GID == a.eligibility.ID || seen[t.Name] || labelNameProblem(t.Name) {
 			continue
 		}
 		seen[t.Name] = true

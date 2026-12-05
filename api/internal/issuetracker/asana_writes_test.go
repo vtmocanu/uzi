@@ -201,26 +201,20 @@ func createAsanaTaskWithTwin(t *testing.T, f *asanaFix) string {
 	return task.Tags[0].GID
 }
 
-func TestAsanaWriteUsesOldestTag(t *testing.T) {
+func TestAsanaWriteUsesStableWorkspaceTag(t *testing.T) {
 	f := newAsanaFix(t)
 	ws := f.srv.WorkspaceGID
-	older := f.srv.AddTag(ws, "twin")
-	newer := f.srv.AddTag(ws, "twin")
-	// List the newer tag first. Also exercise the decimal-width boundary,
-	// where "1000" sorts lexically before the fake's three-digit older gid.
-	for _, gid := range []string{newer, "1000"} {
-		f.srv.Override("/tags", fmt.Sprintf(`{"data":[{"gid":%q,"name":"twin","workspace":{"gid":%q}},{"gid":%q,"name":"twin","workspace":{"gid":%q}}]}`, gid, ws, older, ws))
-		if got := createAsanaTaskWithTwin(t, f); got != older {
-			t.Errorf("tags %s and %s: attached %s, want %s", gid, older, got, older)
+	first := f.srv.AddTag(ws, "twin")
+	second := f.srv.AddTag(ws, "twin")
+	for _, gid := range []string{second, "1000"} {
+		f.srv.Override("/tags", fmt.Sprintf(`{"data":[{"gid":%q,"name":"twin","workspace":{"gid":%q}},{"gid":%q,"name":"twin","workspace":{"gid":%q}}]}`, gid, ws, first, ws))
+		if got := createAsanaTaskWithTwin(t, f); got != first {
+			t.Errorf("tags %s and %s: attached %s, want %s", gid, first, got, first)
 		}
-	}
-	issues, err := f.drv.ListIssues(t.Context(), asanaForgeID, forge.ListIssuesOptions{Labels: []string{"twin"}})
-	if err != nil || len(issues) != 0 {
-		t.Errorf("ambiguous read filter returned %v, err %v", issues, err)
 	}
 }
 
-func TestAsanaWriteRelistsTagsAfterRacingCreate(t *testing.T) {
+func TestAsanaCreateUsesReturnedTagWithoutRelisting(t *testing.T) {
 	f := newAsanaFix(t)
 	var competing string
 	base := f.srv.Client().Transport
@@ -230,24 +224,91 @@ func TestAsanaWriteRelistsTagsAfterRacingCreate(t *testing.T) {
 		}
 		return base.RoundTrip(r)
 	})
-	if got := createAsanaTaskWithTwin(t, f); got != competing {
-		t.Fatalf("attached %s, want competing writer's older tag %s", got, competing)
+	attached := createAsanaTaskWithTwin(t, f)
+	var tagCalls []string
+	for _, r := range f.srv.Requests() {
+		if r.Path == asanaAPIPath+"/tags" {
+			tagCalls = append(tagCalls, r.Method)
+		}
+	}
+	if attached == competing || !slices.Equal(tagCalls, []string{"GET", "POST"}) {
+		t.Errorf("attached %q, competing tag %q, workspace tag calls %v", attached, competing, tagCalls)
 	}
 }
 
-func TestAsanaWriteRequiresCreatedTagInWorkspaceListing(t *testing.T) {
+func TestAsanaAddAlreadyAttachedTwin(t *testing.T) {
 	f := newAsanaFix(t)
+	f.srv.AddTag(f.srv.WorkspaceGID, "twin")
+	other := f.srv.AddTag(f.srv.WorkspaceGID, "twin")
+	f.task("card", other)
+	iid := asanaList2(t, f, forge.ListIssuesOptions{})[0].Issue.IID
+	if err := f.drv.EnsureLabels(t.Context(), asanaForgeID, []forge.Label{{Name: "twin"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.drv.UpdateIssueLabels(t.Context(), asanaForgeID, iid, []string{"twin"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if writes := asanaWrites(f.srv); len(writes) != 0 {
+		t.Errorf("ensuring and adding an existing label wrote %v", writes)
+	}
+}
+
+func TestAsanaRemoveAttachedTwins(t *testing.T) {
+	for _, both := range []bool{false, true} {
+		t.Run(fmt.Sprintf("both=%t", both), func(t *testing.T) {
+			f := newAsanaFix(t)
+			// The bound tag's live name is also "uzi". Removing the ordinary
+			// label must leave that gid attached under its stored name.
+			opts := f.opts()
+			opts.EligibilityTag.Name = "stored"
+			f.drv = f.build(t, opts)
+			first := f.srv.AddTag(f.srv.WorkspaceGID, "uzi")
+			other := f.srv.AddTag(f.srv.WorkspaceGID, "uzi")
+			gid := f.task("card", other)
+			if both {
+				f.srv.AddTagTo(gid, first)
+			}
+			iid := asanaList2(t, f, forge.ListIssuesOptions{})[0].Issue.IID
+			if err := f.drv.UpdateIssueLabels(t.Context(), asanaForgeID, iid, nil, []string{"uzi"}); err != nil {
+				t.Fatal(err)
+			}
+			issue, err := f.drv.GetIssue(t.Context(), asanaForgeID, iid)
+			if err != nil || !slices.Equal(issue.Labels, []string{"stored"}) {
+				t.Fatalf("after removal: labels %v, err %v", issue.Labels, err)
+			}
+		})
+	}
+}
+
+func TestAsanaRemoveRequiresTaskTagDetails(t *testing.T) {
+	for _, tags := range []string{"null", `[{"name":"twin","gid":"/"}]`, `[{"gid":"110"}]`} {
+		f := newAsanaFix(t)
+		gid := f.task("card")
+		iid := asanaList2(t, f, forge.ListIssuesOptions{})[0].Issue.IID
+		f.srv.Override("/tasks/"+gid, fmt.Sprintf(`{"data":{"gid":%q,"workspace":{"gid":%q},"memberships":[{"project":{"gid":%q}}],"tags":%s}}`, gid, f.srv.WorkspaceGID, f.project, tags))
+		if err := f.drv.UpdateIssueLabels(t.Context(), asanaForgeID, iid, nil, []string{"twin"}); err == nil || len(asanaWrites(f.srv)) != 0 {
+			t.Errorf("incomplete task tags %s: err %v, writes %v", tags, err, asanaWrites(f.srv))
+		}
+	}
+}
+
+func TestAsanaRemoveReportsFailureOnSecondTwin(t *testing.T) {
+	f := newAsanaFix(t)
+	first := f.srv.AddTag(f.srv.WorkspaceGID, "twin")
+	other := f.srv.AddTag(f.srv.WorkspaceGID, "twin")
+	f.task("card", first, other)
+	iid := asanaList2(t, f, forge.ListIssuesOptions{})[0].Issue.IID
 	base := f.srv.Client().Transport
 	f.drv.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		resp, err := base.RoundTrip(r)
-		if err == nil && r.Method == http.MethodPost && r.URL.Path == asanaAPIPath+"/tags" {
-			f.srv.Override("/tags", `{"data":[]}`)
+		if strings.HasSuffix(r.URL.Path, "/removeTag") {
+			f.srv.OverrideStatus("/removeTag", http.StatusForbidden, `{"errors":[{"message":"removal refused"}]}`)
 		}
 		return resp, err
 	})
-	_, err := f.drv.CreateIssue(t.Context(), asanaForgeID, "card", "", []string{"twin"})
-	if err == nil || !slices.Equal(asanaWrites(f.srv), []string{"POST /tags"}) {
-		t.Fatalf("tag missing after create: err %v, writes %v", err, asanaWrites(f.srv))
+	err := f.drv.UpdateIssueLabels(t.Context(), asanaForgeID, iid, nil, []string{"twin"})
+	if err == nil || !strings.Contains(err.Error(), "removal refused") || len(asanaWrites(f.srv)) != 2 {
+		t.Fatalf("second removal: err %v, writes %v", err, asanaWrites(f.srv))
 	}
 }
 

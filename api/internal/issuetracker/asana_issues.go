@@ -54,6 +54,11 @@ func (a *asana) checkTask(t asTask) error {
 	if len(t.Tags) > maxNestedItems || len(t.Memberships) > maxNestedItems {
 		return a.fail("asana: a task carries more nested entries than the ceiling allows")
 	}
+	for _, tag := range t.Tags {
+		if !ValidIDFor(KindAsana, tag.GID) {
+			return a.fail("asana: task tag with a malformed id in the response")
+		}
+	}
 	return nil
 }
 
@@ -79,14 +84,8 @@ func (a *asana) toIssue(t asTask, iid int64) forge.Issue {
 		issue.Author = t.CreatedBy.GID
 	}
 	for _, tag := range t.Tags {
-		name := tag.Name
-		switch {
-		case tag.GID == a.eligibility.ID:
-			name = a.eligibility.Name
-		case name == a.eligibility.Name || labelNameProblem(name):
-			continue
-		}
-		if !slices.Contains(issue.Labels, name) {
+		name := a.labelName(tag)
+		if !labelNameProblem(name) && !slices.Contains(issue.Labels, name) {
 			issue.Labels = append(issue.Labels, name)
 		}
 	}
@@ -129,11 +128,9 @@ func (a *asana) ListIssuesWithState(ctx context.Context, projectID int64, opts f
 	return a.list(ctx, projectID, opts, true)
 }
 
-// list is the one walk behind both listings. It pages the tasks of one tag by gid (the
-// listing covers the whole workspace, so the item, page and byte ceilings count before the
-// project filter, A7), keeps the members of the bound project that match the options,
-// numbers them (allocating only when allocate is set), and sorts them by update instant
-// and number before honouring opts.Limit.
+// list pages the bound tag for eligibility queries. For ordinary labels alone
+// it pages every tag named by the first label, sharing the paging ceilings
+// across tags before filtering tasks or dropping duplicates.
 func (a *asana) list(ctx context.Context, projectID int64, opts forge.ListIssuesOptions, allocate bool) ([]issuesource.StatedIssue, error) {
 	if err := a.requireProject(projectID); err != nil {
 		return nil, err
@@ -141,32 +138,29 @@ func (a *asana) list(ctx context.Context, projectID int64, opts forge.ListIssues
 	if err := a.requireWorkspace(); err != nil {
 		return nil, err
 	}
-	tagIDs, err := a.resolveTagGIDs(ctx, opts.Labels, nil, false)
+	if err := a.checkLabelNames(opts.Labels); err != nil {
+		return nil, err
+	}
+	tagIDs, err := a.listingTagGIDs(ctx, opts.Labels)
 	if err != nil {
 		return nil, err
 	}
-	for _, l := range opts.Labels {
-		if _, ok := tagIDs[l]; !ok {
-			return []issuesource.StatedIssue{}, nil
-		}
-	}
-	listingTag := a.eligibility.ID
-	if len(opts.Labels) > 0 && !slices.Contains(opts.Labels, a.eligibility.Name) {
-		listingTag = tagIDs[opts.Labels[0]]
-	}
 	var matched []asTask
 	seen := map[string]bool{}
-	err = asanaPages(ctx, a, []string{"tags", listingTag, "tasks"}, url.Values{"opt_fields": {taskListFields}}, func(page []asTask) bool {
+	visit := func(page []asTask) bool {
 		for _, t := range page {
-			if a.matches(t, opts, tagIDs) && !seen[t.GID] {
+			if a.matches(t, opts) && !seen[t.GID] {
 				seen[t.GID] = true
 				matched = append(matched, t)
 			}
 		}
 		return false
-	})
-	if err != nil {
-		return nil, err
+	}
+	var totals asanaPageTotals
+	for _, id := range tagIDs {
+		if err := asanaPages(ctx, a, &totals, []string{"tags", id, "tasks"}, url.Values{"opt_fields": {taskListFields}}, visit); err != nil {
+			return nil, err
+		}
 	}
 	for _, t := range matched {
 		if err := a.checkTask(t); err != nil {
@@ -214,15 +208,34 @@ func (a *asana) list(ctx context.Context, projectID int64, opts forge.ListIssues
 	return out, nil
 }
 
+func (a *asana) listingTagGIDs(ctx context.Context, labels []string) ([]string, error) {
+	if len(labels) == 0 || slices.Contains(labels, a.eligibility.Name) {
+		return []string{a.eligibility.ID}, nil
+	}
+	tags, err := a.workspaceTags(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	seen := map[string]bool{}
+	for _, tag := range tags {
+		if a.labelName(tag) == labels[0] && !seen[tag.GID] {
+			seen[tag.GID] = true
+			ids = append(ids, tag.GID)
+		}
+	}
+	return ids, nil
+}
+
 // matches is the client-side filter of a listing: the task is in the connection's
-// workspace and the bound project, carries the resolved gid of every label, and matches
+// workspace and the bound project, carries every requested label, and matches
 // the state and the update instant.
-func (a *asana) matches(t asTask, opts forge.ListIssuesOptions, tagIDs map[string]string) bool {
+func (a *asana) matches(t asTask, opts forge.ListIssuesOptions) bool {
 	if !a.inWorkspace(t) || !a.inBoundProject(t) {
 		return false
 	}
 	for _, l := range opts.Labels {
-		if !slices.ContainsFunc(t.Tags, func(g asRef) bool { return g.GID == tagIDs[l] }) {
+		if !slices.ContainsFunc(t.Tags, func(tag asRef) bool { return a.labelName(tag) == l }) {
 			return false
 		}
 	}
