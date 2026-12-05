@@ -109,6 +109,10 @@ const (
 	// inheritFile is the inherited creation's operator arm (PRD #4540 M2 R6, D19): the definition-row FOR SHARE
 	// twin, then the same identity, custody and grant statements the claim reads, in one creation transaction.
 	inheritFile = "workersvc/provider_source.go"
+	// evalTrialClaimFile is the eval trial claim's definition check (issue #4900): under the finisher's run lock
+	// checkEvalProviderClaim takes the organization-funded definition FOR SHARE NOWAIT and then reads the
+	// owner's grant; that check reads no key material. evalOperatorReaderCallOrderPins pins the order.
+	evalTrialClaimFile = "workersvc/eval_trial_claim.go"
 
 	// sharedBothModes is the credential-mode predicate of every admin statement: a shared definition is
 	// per-user-key or organization-funded, and the admin catalogue, cap and edits cover both.
@@ -304,7 +308,7 @@ var visibilityTable = map[string]visEntry{
 	"GetOperatorProviderKeyForClaim": {class: classOperatorCustody, caller: claimDecision, exact: exactSQL["GetOperatorProviderKeyForClaim"], ciphertext: true,
 		must: []string{"WHERE id = @id AND provider_id = @provider_id AND key_rev = @key_rev AND disabled_at IS NULL"}, callers: []string{claimFile}},
 	"GetOperatorBindingGrant": {class: classOperatorGrant, caller: claimDecision, exact: exactSQL["GetOperatorBindingGrant"],
-		must: []string{operatorClaimGrantRead}, callers: []string{claimFile, inheritFile}},
+		must: []string{operatorClaimGrantRead}, callers: []string{evalTrialClaimFile, claimFile, inheritFile}},
 
 	// identity-only: keyed by an id the caller already holds under a prior visibility check
 	"InsertModelProviderRevision": {class: classIdentity, must: []string{"WHERE p.id = @provider_id"},
@@ -356,7 +360,7 @@ var visibilityTable = map[string]visEntry{
 		callers: []string{claimFile}},
 	"LockOperatorBindingDefinitionForShareNowait": {class: classIdentity, must: []string{
 		"SELECT p.id, p.current_revision, p.retired_at FROM model_providers p WHERE p.id = @id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' FOR SHARE OF p NOWAIT;"},
-		callers: []string{claimFile}},
+		callers: []string{evalTrialClaimFile, claimFile}},
 	// The inherited creation's definition fence (PRD #4540 R6, D19): the same statement as the finisher's, FOR
 	// SHARE and scoped to the operator mode, but WITHOUT NOWAIT (creation holds no run lock, so it waits for an
 	// in-flight revoke) and with no grant term.
@@ -820,6 +824,9 @@ func TestIdentityQueryCallersArePinned(t *testing.T) {
 	for _, pin := range definitionCallOrderPins {
 		checkCallOrder(t, files[pin.file], pin, true)
 	}
+	for _, pin := range evalOperatorReaderCallOrderPins {
+		checkCallOrder(t, files[pin.file], pin, true)
+	}
 	if got := operatorKeyAliasViolations(files); len(got) != 0 {
 		t.Errorf("production files import operatorkey under a non-default name (the Seal/Open caller pin cannot see them):\n  %s", strings.Join(got, "\n  "))
 	}
@@ -1107,6 +1114,49 @@ var definitionCallOrderPins = []callOrderPin{
 		[]string{"RetireSharedModelProvider"}},
 }
 
+// evalOperatorReaderCallOrderPins are the eval paths that READ an organization-funded definition (issue
+// #4900), not writers: each takes the definition row first (FOR SHARE, so an admin revoke, edit or key write
+// waits for the decision or has committed before it) and only then reads the recipient's grant. The
+// callOrderPin's second slot therefore holds reads here, not writes: a grant read made before the fence can
+// be stale by the time the fence is held. The eval trial claim check pairs the fence with the owner's grant
+// read.
+var evalOperatorReaderCallOrderPins = []callOrderPin{
+	{evalTrialClaimFile, "checkEvalProviderClaim", []string{"LockOperatorBindingDefinitionForShareNowait"},
+		[]string{"GetOperatorBindingGrant"}},
+}
+
+// TestEvalOperatorReaderCallOrderPinFiresOnProductionReorder runs every evalOperatorReaderCallOrderPins entry
+// over the REAL production source of its function with the fence mutated: the unmutated source is clean, the
+// first fence call replaced by a non-lock selector names a violation, and the first read copied in as its own
+// statement ahead of the fence's statement (the fence's own call kept) names one too.
+func TestEvalOperatorReaderCallOrderPinFiresOnProductionReorder(t *testing.T) {
+	if len(evalOperatorReaderCallOrderPins) == 0 {
+		t.Fatal("no eval operator reader pins to mutate")
+	}
+	files := productionGoFiles(t)
+	for _, pin := range evalOperatorReaderCallOrderPins {
+		t.Run(pin.file+" "+pin.fn, func(t *testing.T) {
+			src, ok := files[pin.file]
+			if !ok {
+				t.Fatalf("no production source %s", pin.file)
+			}
+			body := functionSource(t, src, pin.fn)
+			lock, read := "q."+pin.locks[0]+"(", "q."+pin.writes[0]+"("
+			if strings.Count(body, lock) != 1 || strings.Count(body, read) != 1 {
+				t.Fatalf("%s: want exactly one %s and one %s in the production source", pin.fn, lock, read)
+			}
+			checkCallOrder(t, src, pin, true)
+			noLock := strings.Replace(body, lock, "q.GetEvalCandidateByRunForOwner(", 1)
+			checkCallOrder(t, strings.Replace(src, body, noLock, 1), pin, false)
+			// The read is inserted as its own statement on the line before the fence's statement, so the
+			// mutant parses whether the fence is an assignment or sits in an if header.
+			at := strings.LastIndex(body[:strings.Index(body, lock)], "\n") + 1
+			moved := body[:at] + "_, _ = " + read + "ctx, nil)\n" + body[at:]
+			checkCallOrder(t, strings.Replace(src, body, moved, 1), pin, false)
+		})
+	}
+}
+
 // TestDefinitionCallOrderPinFiresOnProductionReorder runs the pin over the REAL production source of the
 // two definition writers with their lock mutated: a lock call replaced by a read-only one (no lock), and a
 // lock moved to after the first write each name a violation, while the unmutated source is clean.
@@ -1135,15 +1185,19 @@ func TestDefinitionCallOrderPinFiresOnProductionReorder(t *testing.T) {
 	}
 }
 
-// functionSource returns the text of one top-level function of src, from its func keyword to the
-// next top-level function (or the end of the file).
+// functionSource returns the text of one top-level function or method of src, from its func keyword to the
+// next top-level function (or the end of the file). A method is found by its receiver's closing parenthesis,
+// a plain function by its own declaration line.
 func functionSource(t *testing.T, src, name string) string {
 	t.Helper()
-	i := strings.Index(src, ") "+name+"(")
-	if i < 0 {
-		t.Fatalf("no method %s in the source", name)
+	var i int
+	if m := strings.Index(src, ") "+name+"("); m >= 0 {
+		i = strings.LastIndex(src[:m], "\nfunc ") + 1
+	} else if p := strings.Index(src, "\nfunc "+name+"("); p >= 0 {
+		i = p + 1
+	} else {
+		t.Fatalf("no function or method %s in the source", name)
 	}
-	i = strings.LastIndex(src[:i], "\nfunc ") + 1
 	end := strings.Index(src[i+1:], "\nfunc ")
 	if end < 0 {
 		return src[i:]
