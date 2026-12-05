@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import { WorkerClient } from "../src/client.js";
-import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "../src/provider-binding.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_ISOLATED_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "../src/provider-binding.js";
 import { makeClaim, recordingLogger } from "./helpers.js";
 
 // PRD #4320 module 5: the claim decoder is fail-closed on a provider binding, on the run lane
@@ -144,6 +144,76 @@ describe("a provider job claim requires claude_provider_job_v1", () => {
     await client.register("provider-worker", undefined, undefined, undefined, [CLAUDE_PROVIDER_CAPABILITY]);
     setBody("job", { forge_pat: "", anthropic_oauth_token: "vendor-token-do-not-scan" });
     assert.ok(await client.claimRun());
+  });
+});
+
+// PRD #4322 M3: a provider-bound JOB claim that is also profile-bound (it carries `isolated_fetch`) additionally
+// needs claude_provider_isolated_v1 on this registration (the worker-side backstop of the api's placement clause).
+// An ordinary provider job and a vendor lane job are decided exactly as before.
+describe("a provider isolated job claim requires claude_provider_isolated_v1", () => {
+  const LANE_CAPS = [CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY];
+  const withGrant = (): void => { body.isolated_fetch = { credential: "lane-fetch-credential-do-not-scan-1", profile: "p", hosts: ["docs.example.com"] }; };
+  const isolatedJobBody = (): void => { setBody("job", { forge_pat: "", anthropic_oauth_token: "", provider: provider() }); withGrant(); };
+
+  it("refuses an isolated provider job on the job capability alone, decodes it with the isolated capability", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined, LANE_CAPS);
+    isolatedJobBody();
+    await assert.rejects(client.claimRun(), (e: Error) => /malformed provider binding on claim: isolated job capability not advertised/.test(e.message) && !e.message.includes(KEY));
+    await client.register("provider-worker", undefined, undefined, undefined, [...LANE_CAPS, CLAUDE_PROVIDER_ISOLATED_CAPABILITY]);
+    isolatedJobBody();
+    const decoded = await client.claimRun();
+    assert.equal((decoded!.secrets as Secrets).provider?.credential, KEY);
+    assert.equal(decoded!.isolated_fetch?.profile, "p", "the grant is delivered beside the binding");
+  });
+
+  it("does not let the isolated capability stand in for the job capability", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined, [CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_ISOLATED_CAPABILITY]);
+    isolatedJobBody();
+    await assert.rejects(client.claimRun(), /job capability not advertised/);
+  });
+
+  it("leaves an ordinary provider job (no isolated_fetch) gated by the job capability alone", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined, LANE_CAPS);
+    setBody("job", { forge_pat: "", anthropic_oauth_token: "", provider: provider() });
+    const decoded = await client.claimRun();
+    assert.equal((decoded!.secrets as Secrets).provider?.credential, KEY);
+  });
+
+  it("leaves a vendor lane job (no provider) untouched without the isolated capability", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined, LANE_CAPS);
+    setBody("job", { forge_pat: "", anthropic_oauth_token: "vendor-token-do-not-scan" });
+    withGrant();
+    assert.ok(await client.claimRun());
+  });
+
+  it("a null isolated_fetch is not a lane job", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined, LANE_CAPS);
+    setBody("job", { forge_pat: "", anthropic_oauth_token: "", provider: provider() });
+    body.isolated_fetch = null;
+    assert.ok(await client.claimRun());
+  });
+
+  it("clears the capability on a re-register that no longer advertises it", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined, [...LANE_CAPS, CLAUDE_PROVIDER_ISOLATED_CAPABILITY]);
+    isolatedJobBody();
+    assert.ok(await client.claimRun());
+    await client.register("provider-worker", undefined, undefined, undefined, LANE_CAPS);
+    isolatedJobBody();
+    await assert.rejects(client.claimRun(), /isolated job capability not advertised/);
+  });
+
+  it("refuses the claim after a re-register that throws following a successful one", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined, [...LANE_CAPS, CLAUDE_PROVIDER_ISOLATED_CAPABILITY]);
+    mock.restoreAll();
+    mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const pathname = new URL(String(input)).pathname;
+      if (pathname.endsWith("/register")) return new Response("bad request", { status: 400 });
+      if (pathname.endsWith("/runs/claim")) return Response.json(body);
+      throw new Error("unexpected request: " + pathname);
+    });
+    await assert.rejects(client.register("provider-worker", undefined, undefined, undefined, [...LANE_CAPS, CLAUDE_PROVIDER_ISOLATED_CAPABILITY]));
+    isolatedJobBody();
+    await assert.rejects(client.claimRun(), (e: Error) => /malformed provider binding on claim/.test(e.message) && !e.message.includes(KEY));
   });
 });
 

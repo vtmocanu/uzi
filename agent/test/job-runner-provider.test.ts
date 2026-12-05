@@ -224,9 +224,10 @@ describe("provider job: SDK options (A5 worker side)", () => {
 
 describe("provider job: lane refusals (constant reason, before the first report)", () => {
   const isolated = { profile: "p", hosts: ["a.example.test"], credential: "fetch-credential-do-not-scan-0001", fetcher: "x" };
+  const codex = { engine: "codex", protocol: "openai_responses", model_map: { default: { model: "m" } } };
   for (const [name, claim] of [
-    ["a site-list job (isolated_fetch next to the provider)", providerJobClaim(KEY, { isolated_fetch: isolated } as never)],
-    ["a non-Claude engine binding", providerJobClaim(KEY, {}, { engine: "codex", protocol: "openai_responses", model_map: { default: { model: "m" } } })],
+    ["a non-Claude engine binding", providerJobClaim(KEY, {}, codex)],
+    ["a non-Claude engine binding on the lane (isolated_fetch next to it)", providerJobClaim(KEY, { isolated_fetch: isolated } as never, codex)],
   ] as const) {
     it(`refuses ${name}`, async () => {
       const { client, calls } = fakeClient();
@@ -235,6 +236,32 @@ describe("provider job: lane refusals (constant reason, before the first report)
       await runner(client, await tmpJobsRoot(), qf).execute(claim);
       assert.equal((seen as { calls: number }).calls, 0);
       assert.deepEqual(calls.states.map((s) => [s.status, s.failure_reason]), [["failed", PROVIDER_LANE_UNSUPPORTED]]);
+    });
+  }
+});
+
+// PRD #4322 M3: a site-list job (isolated_fetch next to a Claude provider binding) is no longer refused for being
+// one. The lane branch runs the preflight in provider mode, which keeps the grant, fetcher-config and uid-split
+// checks, so a worker that cannot serve the lane refuses it before the first report, with that check's own reason.
+describe("provider job: a site-list job on a worker that cannot serve the lane is refused by the lane preflight", () => {
+  const isolated = { profile: "p", hosts: ["a.example.test"], credential: "fetch-credential-do-not-scan-0001", fetcher: "x" };
+  for (const [name, claim, extra, want] of [
+    ["has no fetcher config", providerJobClaim(KEY, { isolated_fetch: isolated } as never), { splitActive: false }, /UZI_FETCHER_URL and UZI_FETCHER_CA_FILE are required/],
+    ["runs the uid split", providerJobClaim(KEY, { isolated_fetch: isolated } as never), { fetcherUrl: "https://fetcher.test:8443", fetcherCaFile: "/ca.pem", splitActive: true }, /UZI_UID_SPLIT/],
+    ["receives a malformed grant", providerJobClaim(KEY, { isolated_fetch: { profile: "p", hosts: [] } } as never), { fetcherUrl: "https://fetcher.test:8443", fetcherCaFile: "/ca.pem", splitActive: false }, /malformed isolated_fetch grant/],
+  ] as const) {
+    it(`a worker that ${name}: no workspace, no session, one failed report, never the provider_lane_unsupported reason`, async () => {
+      const { client, calls } = fakeClient();
+      const seen = { calls: 0 };
+      const jobsRoot = await tmpJobsRoot();
+      const qf = scripted(async function* () { yield INIT_OK; }, seen as never);
+      await runner(client, jobsRoot, qf, nullLogger(), extra).execute(claim);
+      assert.equal((seen as { calls: number }).calls, 0, "no session was started");
+      assert.equal(calls.states.length, 1, "exactly one report");
+      assert.equal(calls.states[0]!.status, "failed");
+      assert.match(calls.states[0]!.failure_reason ?? "", want);
+      assert.notEqual(calls.states[0]!.failure_reason, PROVIDER_LANE_UNSUPPORTED);
+      await assert.rejects(fsp.stat(jobsRoot), { code: "ENOENT" }, "no workspace was created");
     });
   }
 });
@@ -252,9 +279,10 @@ describe("provider job: a late terminal replay", () => {
       },
     });
     // A refused lane fails the job before any workspace (so this runs on every platform) and journals the terminal.
+    // The runner has no fetcher config, so the lane preflight (provider mode) refuses the site-list job.
     const qf = scripted(async function* () { yield INIT_OK; });
     const claim = providerJobClaim(KEY, { isolated_fetch: { profile: "p", hosts: ["a.example.test"], credential: "fetch-credential-do-not-scan-0001", fetcher: "x" } } as never);
-    await runner(client, path.join(root, "jobs"), qf, nullLogger(), { outbox, outboxTerminalMaxBytes: 1 << 20, gapFillMax: 100 }).execute(claim);
+    await runner(client, path.join(root, "jobs"), qf, nullLogger(), { outbox, outboxTerminalMaxBytes: 1 << 20, gapFillMax: 100, splitActive: false }).execute(claim);
     const mine = outbox.listPendingTerminals().find((p) => p.run_id === claim.run_id && p.claim_generation === GEN);
     assert.ok(mine, "the job's terminal is journaled and pending");
     // The late replay runs on the plain worker logger (no per-run redactor): the error response echoes

@@ -23,6 +23,8 @@
 //     tool under `sources/`, so the model cannot later change the bytes behind that name.
 //   - final_url and content_type are site-controlled text: control and bidi characters are
 //     escaped before they reach the model.
+//   - A provider lane run passes its credential forms as `refuseForms`: a request whose URL or
+//     serialized body carries one is refused before any socket opens (byte-exact screen only).
 //   - A fetch never outlives its run: the run's AbortSignal abandons it (socket destroyed,
 //     partial file removed), `timeoutMs` is a TOTAL deadline on top of the socket's idle
 //     timer, and `sources/` is created non-recursively under the EXISTING workspace, so a
@@ -86,6 +88,14 @@ export interface FetchToolDeps {
   connectTimeoutMs?: number;
   /** The run's signal: aborted when the run is cancelled or ends, it abandons every fetch. */
   signal?: AbortSignal;
+  /**
+   * Byte-exact strings a fetch request must never carry (PRD #4322 M3: a provider lane run's
+   * credential forms). A request whose URL, or whose serialized request body, contains any of them
+   * is refused before a socket opens, so the credential is neither written to the fetcher nor to the
+   * upstream site's log. This is accidental-publication protection only: a form the agent encodes
+   * differently (a partial percent-encoding, say) is not matched. Unset or empty screens nothing.
+   */
+  refuseForms?: readonly string[];
 }
 
 /** What one fetch produced: the saved file's metadata, or the refusal. */
@@ -380,10 +390,18 @@ export async function fetchIntoWorkspace(deps: FetchToolDeps, url: string): Prom
     if (typeof url !== "string" || url.length === 0 || url.length > MAX_URL_LEN) {
       throw new Refusal("url_too_long", `the URL must be 1 to ${MAX_URL_LEN} characters`);
     }
+    // The exact bytes that will be sent, built once: the screen below checks this string, and
+    // postOver sends it, so there is no gap between what was checked and what leaves the worker.
+    const body = JSON.stringify({ url });
+    // JSON escaping can change a form's bytes (a quote becomes `\"`), so the URL and the body are
+    // both checked. The refusal text is fixed: it never echoes the URL or the matched form.
+    if (deps.refuseForms?.some((form) => form.length > 0 && (url.includes(form) || body.includes(form)))) {
+      throw new Refusal("provider_key_in_url", "the URL carries run credential material and was not sent");
+    }
     const endpoint = endpointOf(deps.fetcherUrl);
     socket = await connectVerified(endpoint, deps.ca, connectTimeoutMs, signal);
     if (signal.aborted) throw abortRefusal(signal);
-    const { res, abort } = await postOver(socket, endpoint, deps.credential, JSON.stringify({ url }), timeoutMs);
+    const { res, abort } = await postOver(socket, endpoint, deps.credential, body, timeoutMs);
     try {
       if (res.statusCode !== 200) throw await refusalFrom(res);
       return await saveBody(res, deps, maxBytes, signal);

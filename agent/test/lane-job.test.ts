@@ -7,6 +7,11 @@
 // (which the production init check verifies) and calls the MCP tool handlers directly, so the
 // PreToolUse tool gate is built into the options but NOT consulted here; that gate's allow/deny
 // behaviour is covered in job-runner.test.ts (the lane tool gate test).
+//
+// PRD #4322 M3: the same path with a Claude provider binding in place of the OAuth token (the
+// operator-listed model channel). Those cases observe more (every posted message, every upload attempt
+// with its bytes, the fake fetcher's received URLs and TCP connections) through an opt-in Capture, so the
+// base case above is unchanged.
 
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -24,9 +29,12 @@ import type { WorkerClient } from "../src/client.js";
 import type { Config } from "../src/config.js";
 import type { ChatRunner } from "../src/chat-runner.js";
 import { ISOLATED_TOOLS } from "../src/isolated-executor.js";
-import { JobRunner } from "../src/job-runner.js";
+import { JobRunner, laneJobSurface } from "../src/job-runner.js";
 import type { JudgeRunner } from "../src/judge-runner.js";
-import type { ChatClaimResponse, ClaimResponse, JobFileUploadMeta, JobResultRequest, StateRequest } from "../src/protocol.js";
+import { createLogger, type Logger } from "../src/log.js";
+import { Outbox } from "../src/outbox.js";
+import type { ChatClaimResponse, ClaimResponse, JobFileUploadMeta, JobResultRequest, OutgoingMessage, StateRequest } from "../src/protocol.js";
+import { providerKeyForms } from "../src/redact.js";
 import type { ReviewRunner } from "../src/review-runner.js";
 import type { RunRunner } from "../src/runner.js";
 import type { SdkQueryFn } from "../src/sdk-executor.js";
@@ -58,16 +66,26 @@ before(() => {
 });
 after(() => fs.rmSync(pkiDir, { recursive: true, force: true }));
 
-/** A fake uzi-fetcher over real TLS: serves docs.example.com, refuses every other host as off_list. */
+/** What the fake fetcher saw, for the cases that opt in: each received URL and each TCP connection. */
+interface FetcherProbe {
+  urls: string[];
+  connections: number;
+}
+
+/** A fake uzi-fetcher over real TLS: serves docs.example.com, refuses every other host as off_list.
+ *  With a `probe` it also records each received URL and counts every TCP connection (the server's
+ *  `connection` event fires before the TLS handshake, so a socket the tool opened and dropped counts). */
 async function fakeFetcher(
   onRequest: (outcome: "allowed" | "refused", url: string, auth: string | undefined) => void,
   page: Buffer,
+  probe?: FetcherProbe,
 ): Promise<{ url: string; close: () => Promise<void> }> {
   const server = https.createServer({ key: pki.key, cert: pki.cert }, (req, res) => {
     let body = "";
     req.on("data", (c: Buffer) => (body += c.toString("utf8")));
     req.on("end", () => {
       const target = (JSON.parse(body) as { url: string }).url;
+      probe?.urls.push(target);
       if (new URL(target).hostname === "docs.example.com") {
         onRequest("allowed", target, req.headers.authorization);
         res.writeHead(200, { "Content-Type": "text/html", "X-Uzi-Final-Url": target, "X-Uzi-Sha256": sha(page), "X-Uzi-Bytes": String(page.length) });
@@ -80,6 +98,7 @@ async function fakeFetcher(
     });
   });
   server.on("tlsClientError", () => undefined);
+  if (probe) server.on("connection", () => void probe.connections++);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
     url: `https://localhost:${(server.address() as AddressInfo).port}`,
@@ -107,17 +126,59 @@ interface Harness {
   fetcherAuth: Array<string | undefined>;
 }
 
+/** The extra observations the provider cases opt into. Kept apart from the Harness so the base case's
+ *  own `JSON.stringify(h)` scan never walks SDK options or secrets this adds. */
+interface Capture {
+  /** Every message the run posted to the api, in order. */
+  messages: OutgoingMessage[];
+  /** Every upload attempt, with the bytes it streamed. */
+  attempts: Array<{ meta: JobFileUploadMeta; bytes: Buffer }>;
+  fetcher: FetcherProbe;
+  /** The name of every WorkerClient member the process read, in order. A method call reads its member first, so
+   *  this includes every call, and also a member the fake client does not define. */
+  clientCalls: string[];
+  /** The SDK session's env and tool list. */
+  env?: Record<string, string | undefined>;
+  tools?: readonly string[];
+}
+const newCapture = (): Capture => ({ messages: [], attempts: [], fetcher: { urls: [], connections: 0 }, clientCalls: [] });
+
+/** A Claude provider binding as the claim decoder delivers it. */
+const PROVIDER_BASE_URL = "https://gw.example.test/anthropic";
+function providerBinding(key: string): Record<string, unknown> {
+  return {
+    provider_id: "p-1", revision: 3, engine: "claude", protocol: "anthropic_messages", base_url: PROVIDER_BASE_URL,
+    auth_style: "bearer", credential: key, model_map: { haiku: { model: "corp-haiku" }, sonnet: { model: "corp-sonnet" } },
+  };
+}
+
+interface LaneOpts {
+  fetcher?: boolean;
+  /** Run the claim on a Claude provider binding with this gateway key, in place of the OAuth token. */
+  providerKey?: string;
+  capture?: Capture;
+  /** The logger the JobRunner writes to (default: a no-op one). */
+  logger?: Logger;
+  /** A terminal outbox for the JobRunner: each terminal report is journaled before it is sent. */
+  outbox?: Outbox;
+  /** Fail the input download with this message. */
+  downloadError?: string;
+  /** The api is unreachable for the terminal report: it is journaled (when an outbox is wired) and stays pending. */
+  terminalDeliveryFails?: boolean;
+}
+
 /** Drive one claim through Worker dispatch with the given scripted session; resolves on the first
  *  terminal state report (observed event, not a sleep). */
-async function runOnLane(script: (ctx: { options: SdkOptions; order: string[]; h: Harness }) => AsyncGenerator<unknown>, opts: { fetcher?: boolean } = {}): Promise<Harness> {
+async function runOnLane(script: (ctx: { options: SdkOptions; order: string[]; h: Harness }) => AsyncGenerator<unknown>, opts: LaneOpts = {}): Promise<Harness> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uzi-lane-job-"));
   const page = Buffer.from("<html>official datasheet: rated 5V</html>");
   const input = Buffer.from("the caller's input document");
+  const cap = opts.capture;
   const h: Harness = { order: [], states: [], results: [], uploads: [], capabilities: undefined, workspace: {}, fetcherAuth: [] };
   const fetcher = await fakeFetcher((outcome, _url, auth) => {
     h.order.push(`fetch:${outcome}`);
     h.fetcherAuth.push(auth);
-  }, page);
+  }, page, cap?.fetcher);
   const caFile = path.join(dir, "fetcher-ca.pem");
   fs.writeFileSync(caFile, pki.ca);
 
@@ -129,12 +190,14 @@ async function runOnLane(script: (ctx: { options: SdkOptions; order: string[]; h
     issue_title: "",
     issue_description: "",
     repo: undefined,
-    secrets: { forge_pat: "", anthropic_oauth_token: "sk-lane-fixture-model-credential" },
+    secrets: opts.providerKey !== undefined
+      ? { forge_pat: "", anthropic_oauth_token: "", provider: providerBinding(opts.providerKey) }
+      : { forge_pat: "", anthropic_oauth_token: "sk-lane-fixture-model-credential" },
     last_seq: 0,
     agents: [],
     claim_generation: 4,
     budget_wall_seconds: 60,
-    config: {},
+    config: opts.providerKey !== undefined ? { default_model: "sonnet" } : {},
     isolated_fetch: { credential: CRED, profile: "vendor-docs", hosts: ["docs.example.com"] },
     job: { type: "research", title: "Check the datasheet", prompt: "Find the rated voltage.", inputs: [], files: [inputFile] },
   } as unknown as ClaimResponse;
@@ -143,7 +206,7 @@ async function runOnLane(script: (ctx: { options: SdkOptions; order: string[]; h
   let finished!: () => void;
   const terminal = new Promise<void>((resolve) => (finished = resolve));
   let gave = false;
-  const client = {
+  const rawClient = {
     register: async (_n: string, _t: string, _m: number, _c?: string[], protocolCapabilities?: string[]) => {
       h.capabilities = protocolCapabilities;
       return {};
@@ -159,19 +222,29 @@ async function runOnLane(script: (ctx: { options: SdkOptions; order: string[]; h
     reportState: async (_id: string, body: StateRequest) => {
       h.states.push(body);
       h.order.push(`state:${body.status}`);
-      if (body.status === "completed" || body.status === "failed") finished();
+      if (body.status === "completed" || body.status === "failed") {
+        finished();
+        if (opts.terminalDeliveryFails) throw new Error("connect ECONNRESET: api unreachable");
+      }
       return { applied: true, status: body.status };
     },
-    postMessages: async () => ({}),
+    postMessages: async (_id: string, messages: OutgoingMessage[]) => {
+      cap?.messages.push(...messages);
+      return {};
+    },
     getInputs: async () => ({ inputs: [], receipts: false }),
     ackInputs: async () => ({ active: true, inputs: [] }),
     applyInputs: async () => ({ active: true, inputs: [] }),
     downloadJobFile: async (_id: string, fileId: string, _g: number, sink: (body: Readable) => Promise<void>) => {
       h.order.push(`download:${fileId === inputFile.id ? "input" : fileId}`);
+      if (opts.downloadError !== undefined) throw new Error(opts.downloadError);
       await sink(Readable.from([input]));
     },
     uploadJobFile: async (_id: string, meta: JobFileUploadMeta, body: Buffer | (() => Readable | Promise<Readable>)) => {
-      if (!Buffer.isBuffer(body)) for await (const _ of await body()) void _;
+      const parts: Buffer[] = [];
+      if (Buffer.isBuffer(body)) parts.push(body);
+      else for await (const c of await body()) parts.push(Buffer.from(c as Uint8Array));
+      cap?.attempts.push({ meta, bytes: Buffer.concat(parts) });
       h.uploads.push(meta);
       h.order.push(`upload:${meta.display_name}`);
       return { status: 201, file: { id: "f", display_name: meta.display_name, storage_name: `${meta.sha256}.txt`, content_type: "text/plain", byte_size: meta.size, sha256: meta.sha256, state: "attached", expires_at: null } };
@@ -181,19 +254,35 @@ async function runOnLane(script: (ctx: { options: SdkOptions; order: string[]; h
       h.results.push(body);
     },
     hasFeature: () => false,
-  } as unknown as WorkerClient;
+  };
+  // With a capture, every member the process reads off the client is recorded by name, whether or not rawClient
+  // defines it: rawClient has no credential-switch or fallback method, so recording only the members it defines
+  // would let a call to one of those pass unseen.
+  const client = (cap
+    ? new Proxy(rawClient, {
+        get(target, prop, receiver) {
+          if (typeof prop === "string") cap.clientCalls.push(prop);
+          return Reflect.get(target, prop, receiver);
+        },
+      })
+    : rawClient) as unknown as WorkerClient;
 
   const queryFn = (({ options }: { options: SdkOptions }) => {
     h.workspace.cwd = options.cwd;
+    if (cap) {
+      cap.env = options.env as Record<string, string | undefined>;
+      cap.tools = options.tools as readonly string[];
+    }
     return script({ options, order: h.order, h });
   }) as unknown as SdkQueryFn;
-  const jobRunner = new JobRunner(client, nullLogger(), {
+  const jobRunner = new JobRunner(client, opts.logger ?? nullLogger(), {
     queryFn,
     jobsRoot: path.join(dir, "jobs"),
     batchMs: 5,
     cancelPollMs: 10,
     outputRetryDelaysMs: [1, 1],
     ...(opts.fetcher === false ? {} : { fetcherUrl: fetcher.url, fetcherCaFile: caFile }),
+    ...(opts.outbox ? { outbox: opts.outbox, outboxTerminalMaxBytes: 1 << 20, gapFillMax: 100 } : {}),
     splitActive: false,
   });
   const config = {
@@ -301,4 +390,215 @@ describe("lane job end to end (PRD #1976)", { skip: process.platform !== "linux"
     assert.deepEqual(h.order, ["claim", "state:failed"]);
     assert.match(h.states.at(-1)!.failure_reason ?? "", /UZI_FETCHER_URL/);
   });
+});
+
+// ── PRD #4322 M3: a Claude provider binding on the lane ─────────────────────────────────────────
+
+// Assembled at runtime and prefixless: no complete provider-token-shaped literal in source. Every
+// character is URL-safe, so the key can sit in a fetch URL's path or query.
+const GW_KEY = ["gw", "lane", "test", "fixture", "value"].join("-");
+const MASK = "***REDACTED***";
+
+/** Every form of the key (and its JSON-escaped spelling) must be absent from `text`. */
+function assertNoKey(key: string, text: string, what: string): void {
+  for (const f of providerKeyForms(key)) {
+    assert.ok(!text.includes(f), `${what}: a form of the key is present: ${f}`);
+    assert.ok(!text.includes(JSON.stringify(f).slice(1, -1)), `${what}: a JSON-escaped form of the key is present: ${f}`);
+  }
+}
+
+/**
+ * Capture what the production logger writes (JSON lines that open with the `ts` member) to stdout and stderr while
+ * `work` runs, and pass every other write on untouched: the test runner's own events travel over this process's
+ * stdout, and a mock that swallowed all of it would lose the events of whatever test began or finished in the window.
+ */
+async function withLogCapture<T>(work: () => Promise<T>): Promise<{ value: T; lines: Array<Record<string, unknown>>; text: string }> {
+  const chunks: string[] = [];
+  const originals = [process.stdout.write, process.stderr.write] as const;
+  const intercept = (original: typeof process.stdout.write, stream: NodeJS.WriteStream): typeof process.stdout.write =>
+    ((chunk: unknown, ...rest: unknown[]): boolean => {
+      if (typeof chunk === "string" && chunk.startsWith('{"ts":"')) { chunks.push(chunk); return true; }
+      return (original as (...a: unknown[]) => boolean).call(stream, chunk, ...rest);
+    }) as typeof process.stdout.write;
+  process.stdout.write = intercept(originals[0], process.stdout);
+  process.stderr.write = intercept(originals[1], process.stderr);
+  let value: T;
+  try { value = await work(); } finally { process.stdout.write = originals[0]; process.stderr.write = originals[1]; }
+  const lines = chunks.flatMap((c) => c.split("\n").filter(Boolean)).map((l) => JSON.parse(l) as Record<string, unknown>);
+  return { value, lines, text: chunks.join("") };
+}
+
+describe("provider lane job end to end (PRD #4322 M3)", { skip: process.platform !== "linux" ? "requires Linux descriptor-relative output opens" : false }, () => {
+  const CLEAN_URL = "https://docs.example.com/datasheet.html";
+  const KEYED_URL = `https://docs.example.com/search?q=${GW_KEY}`;
+  const PRICED = {
+    ...RESULT_OK, total_cost_usd: 1.25,
+    usage: { input_tokens: 123, output_tokens: 45, cache_read_input_tokens: 678, cache_creation_input_tokens: 91 },
+    modelUsage: { "corp-sonnet": { inputTokens: 123, outputTokens: 45, cacheReadInputTokens: 678, cacheCreationInputTokens: 91, webSearchRequests: 3, costUSD: 0.5 } },
+  };
+
+  it("runs on the gateway env, fetches a clean page, refuses a key-bearing fetch before any socket, and publishes no key anywhere", async () => {
+    const cap = newCapture();
+    // What the scripted session saw. It records and never asserts: a failed assertion inside the generator would fail
+    // the job instead of the test, and the checks below run on the finished run.
+    const fetchOutcomes: Array<{ isError: boolean; text: string }> = [];
+    let sourceBytes: string | undefined;
+    let submit: { isError: boolean; text: string } | undefined;
+    const h = await runOnLane(async function* ({ options }) {
+      yield LANE_INIT;
+      const fetchTool = toolHandler(options, "uzi_fetch", "fetch_url");
+      const clean = await fetchTool({ url: CLEAN_URL }, {});
+      fetchOutcomes.push({ isError: clean.isError === true, text: clean.content[0]?.text ?? "" });
+      try {
+        const meta = JSON.parse(clean.content[0]?.text ?? "{}") as { path?: string };
+        sourceBytes = meta.path ? fs.readFileSync(path.join(options.cwd!, meta.path), "utf8") : undefined;
+      } catch { /* the fetch outcome above already says what went wrong */ }
+      const keyed = await fetchTool({ url: KEYED_URL }, {});
+      fetchOutcomes.push({ isError: keyed.isError === true, text: keyed.content[0]?.text ?? "" });
+      yield { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: `the gateway echoed ${GW_KEY}` }] } };
+      fs.writeFileSync(path.join(options.cwd!, "outputs", "clean.txt"), "clean sibling");
+      fs.writeFileSync(path.join(options.cwd!, "outputs", "leak.txt"), `x ${GW_KEY} y`);
+      const res = await toolHandler(options, "job", "submit_job_result")({
+        status: "completed",
+        report_md: `report ${GW_KEY}`,
+        findings: [{ severity: "info", message_md: `finding ${GW_KEY}`, url: CLEAN_URL }],
+        output_files: ["outputs/leak.txt", "outputs/clean.txt"],
+      }, {});
+      submit = { isError: res.isError === true, text: res.content[0]?.text ?? "" };
+      yield PRICED;
+    }, { providerKey: GW_KEY, capture: cap });
+
+    // 1. The expected records were emitted, so the absence checks below are not vacuous.
+    assert.equal(fetchOutcomes.length, 2, "both fetch outcomes were recorded");
+    assert.equal(submit?.isError, false, JSON.stringify(submit));
+    assert.equal(h.states.at(-1)!.status, "completed", JSON.stringify(h.states.at(-1)));
+    assert.equal(h.results.length, 1, "the result was posted");
+    assert.ok(cap.messages.some((m) => JSON.stringify(m.payload).includes(`the gateway echoed ${MASK}`)), "the assistant text was posted, scrubbed");
+    assert.equal(cap.messages.filter((m) => "usage" in (m.payload as Record<string, unknown>)).length, 1, "the usage frame was posted once");
+    assert.deepEqual(cap.attempts.map((a) => a.meta.display_name), ["clean.txt"], "only the clean sibling was uploaded");
+    assert.deepEqual(cap.attempts[0]!.bytes, Buffer.from("clean sibling"));
+
+    // 2. The fetch sequence: a clean on-list URL went through; the key-bearing one was refused before any socket.
+    const [clean, keyed] = fetchOutcomes as [{ isError: boolean; text: string }, { isError: boolean; text: string }];
+    assert.equal(clean.isError, false, clean.text);
+    const cleanMeta = JSON.parse(clean.text) as { ok: boolean; path: string };
+    assert.equal(cleanMeta.ok, true);
+    assert.ok(sourceBytes !== undefined, "the saved source was readable");
+    assert.equal(cleanMeta.path, `sources/${sha(sourceBytes)}`, "the page is saved under sources/<sha256>");
+    // What reached the fetcher first: a key-bearing request that got through shows here as a second fetch, connection and URL.
+    assert.deepEqual(h.order.filter((e) => e.startsWith("fetch:")), ["fetch:allowed"], "exactly one fetch reached the fetcher");
+    assert.equal(cap.fetcher.connections, 1, "exactly one TCP connection: the refused fetch opened none");
+    assert.deepEqual(cap.fetcher.urls, [CLEAN_URL], "the fetcher received the clean URL and nothing else");
+    assert.equal(keyed.isError, true);
+    assert.equal((JSON.parse(keyed.text) as { reason?: string }).reason, "provider_key_in_url");
+    assert.ok(!keyed.text.includes(GW_KEY), "the refusal never echoes the key");
+    assert.deepEqual(h.order, ["claim", "state:running", "download:input", "fetch:allowed", "upload:clean.txt", "result", "state:completed"]);
+    assert.ok(h.fetcherAuth.every((a) => a === `Bearer ${CRED}`), "only the lane fetch credential rode the fetcher request");
+
+    // 3. The key is in no body the run sent anywhere.
+    assert.match(h.results[0]!.report_md, /^report \*\*\*REDACTED\*\*\*$/);
+    assert.deepEqual(h.results[0]!.refused_outputs, [{ display_name: "leak.txt", reason: "worker_unreadable" }]);
+    const bodies = JSON.stringify([h.states, cap.messages, h.results, cap.attempts.map((a) => [a.meta, a.bytes.toString("latin1")]), cap.fetcher.urls, h.fetcherAuth]);
+    assertNoKey(GW_KEY, bodies, "a posted body");
+
+    // 4. The posted usage reports tokens, never a provider cost.
+    const usage = cap.messages.find((m) => "usage" in (m.payload as Record<string, unknown>))!.payload as Record<string, unknown>;
+    assert.ok(!Object.hasOwn(usage, "total_cost_usd"), "no top-level cost");
+    assert.equal((usage["usage"] as Record<string, unknown>)["input_tokens"], 123, "the token counters survive");
+    const perModel = (usage["modelUsage"] as Record<string, Record<string, unknown>>)["corp-sonnet"]!;
+    assert.equal(perModel["inputTokens"], 123);
+    assert.ok(!Object.hasOwn(perModel, "costUSD"), "no per-model cost");
+
+    // 5. The session ran on the gateway: provider env, no vendor token, the closed lane surface.
+    const env = cap.env!;
+    assert.equal(env.ANTHROPIC_BASE_URL, PROVIDER_BASE_URL);
+    assert.equal(env.ANTHROPIC_AUTH_TOKEN, GW_KEY);
+    assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+    for (const knob of ["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS", "CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]) {
+      assert.equal(env[knob], "1", knob);
+    }
+    assert.deepEqual(cap.tools, [...laneJobSurface().tools]);
+    assert.ok(!h.order.includes("ISOLATED-RUNNER") && !h.order.includes("RUN-RUNNER"), "dispatched to the JobRunner only");
+  });
+
+  // PRD #4320 D11 on the lane: a gateway 429 or 529 is the provider gateway limit, a plain terminal failure with no
+  // reset time. It never parks the run and never reads as a vendor limit.
+  for (const status of [429, 529]) {
+    it(`a gateway ${status} ends the job as the provider gateway limit: failed, no reset, no vendor limit, no park or switch`, async () => {
+      const cap = newCapture();
+      const h = await runOnLane(async function* () {
+        yield LANE_INIT;
+        yield { type: "result", subtype: "success", is_error: true, result: "gateway error", api_error_status: status };
+      }, { providerKey: GW_KEY, capture: cap });
+      assert.deepEqual(h.states.map((s) => s.status), ["running", "failed"], "the run reported running, then failed, and nothing else");
+      const last = h.states.at(-1)!;
+      assert.equal(last.rate_limit_type, "provider_gateway_limit");
+      assert.equal(last.limit_resets_at, undefined);
+      assert.deepEqual(h.states.filter((s) => s.rate_limit_type !== undefined && s.rate_limit_type !== "provider_gateway_limit"), [], "no report carries a vendor limit type");
+      assert.ok(!h.states.some((s) => (s.status as string) === "limit_wait"));
+      assert.ok(cap.clientCalls.includes("reportState"), "the recorder saw the run's own client calls, so the absence below is not vacuous");
+      assert.deepEqual(cap.clientCalls.filter((c) => /switch|fallback/i.test(c)), [], "no credential-switch or fallback call");
+      assert.ok(!h.order.includes("result"), "no result was posted");
+    });
+  }
+});
+
+describe("provider lane job: the production log scrubs the key (PRD #4322 M3)", () => {
+  it("an input-download failure that echoes the key is logged scrubbed: the key is registered for the whole claim", async () => {
+    const cap = newCapture();
+    const { value: h, lines, text } = await withLogCapture(() =>
+      runOnLane(async function* () { yield RESULT_OK; }, {
+        providerKey: GW_KEY, capture: cap, logger: createLogger("info"), downloadError: `the gateway said ${GW_KEY} is not allowed`,
+      }));
+    // The records were written: the setup-failure line reached the log and the failed report was sent.
+    const setup = lines.filter((l) => l["msg"] === "job workspace setup failed");
+    assert.equal(setup.length, 1, "the setup-failure record was logged once");
+    assert.ok(String(setup[0]!["error"]).includes(MASK), "the record carries the error, scrubbed");
+    assert.equal(h.states.at(-1)!.status, "failed");
+    assert.ok((h.states.at(-1)!.failure_reason ?? "").includes(MASK), "the failed reason carries the error, scrubbed");
+    assertNoKey(GW_KEY, text, "the production log");
+    assertNoKey(GW_KEY, JSON.stringify([h.states, cap.messages]), "a posted body");
+  });
+});
+
+describe("provider lane job: a session refused at init publishes only the fixed code (PRD #4322 M3)", () => {
+  const SUFFIX = ["-reconstructed", "0123456789"].join("-");
+  // (a) an extra tool named as the key; (b) an extra tool named as the lane fetch credential plus a suffix, where the
+  // key is the redaction marker plus that suffix: masking the credential in the old message would write the key itself.
+  for (const [name, key, extraTool] of [
+    ["an extra tool named as the key", GW_KEY, GW_KEY],
+    ["an extra tool named as the lane credential plus a suffix, where the redaction of the credential spells the key", MASK + SUFFIX, CRED + SUFFIX],
+  ] as const) {
+    it(`${name}: the failed reason is the fixed code, and the key is in no log, report or outbox record`, async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "uzi-lane-refused-"));
+      try {
+        const outbox = new Outbox({ root: path.join(root, "outbox"), log: nullLogger(), runMaxBytes: 1e6, maxBytes: 1e6, retentionMs: 86_400_000 });
+        await outbox.init();
+        const cap = newCapture();
+        const { value: h, lines, text } = await withLogCapture(() =>
+          runOnLane(async function* () { yield { ...LANE_INIT, tools: [...LANE_INIT.tools, extraTool] }; }, {
+            providerKey: key, capture: cap, logger: createLogger("info"), outbox, terminalDeliveryFails: true,
+          }));
+        // The records were emitted: the refusal line, the failed report, and the journaled terminal.
+        const refusal = lines.filter((l) => l["msg"] === "job lane session refused; aborting");
+        assert.equal(refusal.length, 1, "the refusal was logged once");
+        assert.equal(refusal[0]!["code"], "init_tools");
+        assert.ok(!("reason" in refusal[0]!), "the log record carries the code, not the message");
+        const failed = h.states.filter((s) => s.status === "failed");
+        assert.equal(failed.length, 1, "one failed report was sent");
+        const pending = outbox.listPendingTerminals();
+        assert.equal(pending.length, 1, "the terminal is journaled and pending");
+        const journal = await outbox.readTerminalJournal(pending[0]!.run_id, pending[0]!.claim_generation);
+        assert.ok(journal, "the journal is readable");
+
+        assert.equal(failed[0]!.failure_reason, "the isolated job session was refused: init_tools");
+        assertNoKey(key, text, "the production log");
+        assertNoKey(key, JSON.stringify(h.states), "the failed-state payload");
+        assertNoKey(key, JSON.stringify(journal), "the outbox record");
+        assertNoKey(key, JSON.stringify(cap.messages), "a posted message");
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
 });

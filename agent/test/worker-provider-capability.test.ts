@@ -5,12 +5,16 @@ import type { RunRunner } from "../src/runner.js";
 import type { ChatRunner } from "../src/chat-runner.js";
 import type { JudgeRunner } from "../src/judge-runner.js";
 import type { ReviewRunner } from "../src/review-runner.js";
-import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "../src/provider-binding.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_ISOLATED_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "../src/provider-binding.js";
 
 // PRD #4320 / #4505: the pinned Claude CLI follows gateway redirects (see the PRD Decision Log), and
 // that risk was accepted on 2026-11-19 (ADR-4320), so the worker advertises claude_provider_v1 on
 // registration and the api may hand it provider-bound runs. The relay (#4496) is the future mitigation.
-async function registeredCaps(advertise: boolean, crossCheck: { slots: number; runner: boolean } = { slots: 0, runner: false }): Promise<string[]> {
+async function registeredCaps(
+  advertise: boolean,
+  crossCheck: { slots: number; runner: boolean } = { slots: 0, runner: false },
+  lane: { fetcherUrl?: string; fetcherCaFile?: string; uidSplit?: boolean } = {},
+): Promise<string[]> {
   const { Worker } = await import("../src/worker.js");
   const { WorkerClient } = await import("../src/client.js");
   const { ActiveRunRegistry } = await import("../src/active-run-registry.js");
@@ -27,11 +31,22 @@ async function registeredCaps(advertise: boolean, crossCheck: { slots: number; r
     workerName: "prov", workerTemplate: "base", maxConcurrentRuns: 1, crossCheckSlots: crossCheck.slots,
     heartbeatIntervalMs: 15_000, pollIntervalMs: 1000, dataDir: ".",
     codexHarness: { advertise },
+    ...(lane.fetcherUrl !== undefined ? { fetcherUrl: lane.fetcherUrl } : {}),
+    ...(lane.fetcherCaFile !== undefined ? { fetcherCaFile: lane.fetcherCaFile } : {}),
   } as Config, client, {} as RunRunner, {} as ChatRunner, {} as JudgeRunner, {} as ReviewRunner,
   nullLogger(), () => ({ ok: true, missing: [] }), undefined, undefined, new ActiveRunRegistry(),
   undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
   crossCheck.runner ? { execute: async () => {} } : undefined);
-  await (worker as unknown as { registerWithRetry(s: AbortSignal): Promise<void> }).registerWithRetry(new AbortController().signal);
+  // The uid-split detector reads the process env at registration. A case that names it pins it for the call
+  // (restored after); one that does not leaves the ambient value, as before.
+  const savedSplit = process.env.UZI_UID_SPLIT;
+  if (lane.uidSplit === true) process.env.UZI_UID_SPLIT = "1";
+  else if (lane.uidSplit === false) delete process.env.UZI_UID_SPLIT;
+  try {
+    await (worker as unknown as { registerWithRetry(s: AbortSignal): Promise<void> }).registerWithRetry(new AbortController().signal);
+  } finally {
+    if (savedSplit === undefined) delete process.env.UZI_UID_SPLIT; else process.env.UZI_UID_SPLIT = savedSplit;
+  }
   const reg = requests.find(r => r.path.endsWith("/register"));
   assert.ok(reg, "the worker registered");
   const caps = reg.body.protocol_capabilities as string[];
@@ -62,6 +77,35 @@ it("the worker advertises claude_provider_job_v1 on registration", async () => {
     const caps = await registeredCaps(advertise);
     assert.equal(caps.includes(CLAUDE_PROVIDER_JOB_CAPABILITY), true);
     assert.equal(caps.includes("claude_provider_job_v1"), true);
+  }
+});
+
+// PRD #4322 M3: claude_provider_isolated_v1 says this image's JobRunner lane mode runs a Claude provider job (the
+// operator-listed model channel). It is advertised under exactly the isolated-lane gate (fetcher URL and CA both
+// configured, no uid split), beside isolated_fetch_v1 and isolated_job_v1, and never on an ordinary or uid-split worker.
+it("claude_provider_isolated_v1 is advertised exactly when isolated_fetch_v1 and isolated_job_v1 are", async () => {
+  const laneCaps = { fetcherUrl: "https://uzi-fetcher.test:8443", fetcherCaFile: "/run/ca.pem" };
+  for (const advertise of [false, true]) {
+    const caps = await registeredCaps(advertise, undefined, { ...laneCaps, uidSplit: false });
+    for (const c of ["isolated_fetch_v1", "isolated_job_v1", "claude_provider_isolated_v1", CLAUDE_PROVIDER_ISOLATED_CAPABILITY]) {
+      assert.equal(caps.includes(c), true, `${c} on a lane worker, harness advertise=${advertise}`);
+    }
+    assert.equal(caps.includes(CLAUDE_PROVIDER_JOB_CAPABILITY), true, "it rides with the ordinary provider job capability, which it never replaces");
+  }
+});
+
+it("claude_provider_isolated_v1 is never advertised on an ordinary worker or under the uid split", async () => {
+  for (const [label, lane] of [
+    ["an ordinary worker (no fetcher config)", { uidSplit: false }],
+    ["a worker with only the fetcher URL", { fetcherUrl: "https://uzi-fetcher.test:8443", uidSplit: false }],
+    ["a worker with only the fetcher CA", { fetcherCaFile: "/run/ca.pem", uidSplit: false }],
+    ["a lane-configured worker under the uid split", { fetcherUrl: "https://uzi-fetcher.test:8443", fetcherCaFile: "/run/ca.pem", uidSplit: true }],
+  ] as const) {
+    const caps = await registeredCaps(false, undefined, lane);
+    for (const c of ["isolated_fetch_v1", "isolated_job_v1", "claude_provider_isolated_v1"]) {
+      assert.equal(caps.includes(c), false, `${label}: ${c}`);
+    }
+    assert.equal(caps.includes(CLAUDE_PROVIDER_JOB_CAPABILITY), true, `${label}: the ordinary provider job capability is unchanged`);
   }
 });
 

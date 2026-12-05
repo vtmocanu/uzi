@@ -4,7 +4,7 @@ import { freshResumeCapabilities } from "./fresh-resume.js";
 import { TASK_CHECKPOINT_COORDINATES_CAPABILITY } from "./checkpoint-coordinates.js";
 import type { WorkerClient } from "./client.js";
 import { RequestError } from "./client.js";
-import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "./provider-binding.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_ISOLATED_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "./provider-binding.js";
 import { RUN_ENV_CAPABILITY, RUN_ENV_V2_CAPABILITY } from "./run-env-claim.js";
 import { TerminalRejectionCoordinator } from "./terminal-rejections.js";
 import { replaySegment } from "./batcher.js";
@@ -1127,8 +1127,13 @@ export class Worker {
         // under the UZI_UID_SPLIT uid split: the isolated runner's preflight refuses every
         // claim there (the same uidSplitActive detector), so advertising would only attract
         // runs this worker fails.
+        // PRD #4322 M3: the same guard also advertises claude_provider_isolated_v1: this image's
+        // JobRunner lane mode runs a Claude provider-bound job (provider-mode preflight, the
+        // fetch-request key screen). It is advertised only with the lane caps, never on an ordinary
+        // or uid-split worker, so the api places a provider job that is also profile-bound only on a
+        // worker that can run it, and client.ts requireProviderCapability refuses one elsewhere.
         if (this.config.fetcherUrl && this.config.fetcherCaFile && !uidSplitActive()) {
-          protocolCapabilities.push(ISOLATED_FETCH_CAPABILITY, ISOLATED_JOB_CAPABILITY);
+          protocolCapabilities.push(ISOLATED_FETCH_CAPABILITY, ISOLATED_JOB_CAPABILITY, CLAUDE_PROVIDER_ISOLATED_CAPABILITY);
         }
         // PRD #1332 D3 (M5A / C2), refined by PRD #1493 M3: advertise the Codex harness
         // PROTOCOL capability ONLY on an HONEST availability result. The old gate was the

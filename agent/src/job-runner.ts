@@ -32,6 +32,13 @@
 // registered as a secret the moment the grant validates, so every message, failure reason, log line
 // and the posted result are scrubbed of it.
 //
+// PRD #4322 M3: a Claude provider binding on a lane claim (the operator-listed model channel) also
+// runs here. The lane preflight runs in provider mode (a Claude binding replaces the OAuth token;
+// every other check is unchanged), the session env is the provider env, the fetch tool refuses any
+// request whose URL or body carries one of the run's key forms (refuseForms), and a session refused
+// at init publishes only the refusal's fixed code. The research lane (IsolatedRunner) never serves a
+// provider.
+//
 // A job NEVER parks (Decision D-E): a usage-limit death is reported `failed` with the structured
 // limit facts, never `limit_wait`; the wall-clock budget aborts the session and reports `failed`.
 // A live worker cannot report `cancelled` (the api derives it from the consumed cancel input's stop
@@ -51,6 +58,7 @@ import { buildFetchToolsServer, FETCH_SERVER_NAME, SOURCES_DIR } from "./fetch-t
 import {
   buildIsolatedPreToolUse,
   guardIsolatedFrame,
+  guardIsolatedFrameRefusal,
   isolatedDisallowedTools,
   isolateSdkEnv,
   ISOLATED_TOOLS,
@@ -861,11 +869,12 @@ export class JobRunner {
     let redactText: TextRedactor = makeTextRedactor(secrets);
     let laneCredential: string | undefined;
     try {
-      // A provider-bound job runs only as an ordinary (non-isolated) Claude job: a site-list job stays
-      // refused until M3 (the lane branch below rebuilds the secrets list), and a non-Claude binding
-      // is not served here. The server refuses both first; this is the worker's second layer. The
-      // reason is the constant, never a value from the claim.
-      if (provider && ((claim.isolated_fetch !== undefined && claim.isolated_fetch !== null) || provider.engine !== "claude")) {
+      // A provider-bound job runs as a Claude job, ordinary or (PRD #4322 M3) on the isolated lane when
+      // the claim is profile-bound: the lane branch below runs preflightReason in provider mode, which
+      // accepts a Claude binding in place of the OAuth token. A non-Claude binding is not served here.
+      // The server refuses it first; this is the worker's second layer. The reason is the constant,
+      // never a value from the claim.
+      if (provider && provider.engine !== "claude") {
         await this.fail(runId, generation, PROVIDER_LANE_UNSUPPORTED);
         return;
       }
@@ -903,7 +912,7 @@ export class JobRunner {
       let grant: IsolatedFetchClaim | undefined;
       if (claim.isolated_fetch !== undefined && claim.isolated_fetch !== null) {
         grant = validGrant(claim.isolated_fetch);
-        const refused = preflightReason(claim, this.laneConfig);
+        const refused = preflightReason(claim, provider ? { ...this.laneConfig, providerMode: true } : this.laneConfig);
         if (refused || !grant) {
           runLog.error("profile-bound job refused before start", { reason: refused });
           await this.fail(runId, generation, refused ?? "malformed profile-bound job claim");
@@ -1021,6 +1030,10 @@ export class JobRunner {
             workspace: ws.work,
             log: runLog,
             signal: session.signal,
+            // PRD #4322 M3: a provider lane run screens every fetch request for its own key forms
+            // (providerKeys, never the rebuilt `secrets` list: that one also holds the lane fetch
+            // credential and the join token, and can hold undefined). The vendor lane passes none.
+            ...(provider ? { refuseForms: providerKeys } : {}),
           }).server
         : undefined;
       const resultTool = buildJobResultServer(store, {
@@ -1291,13 +1304,28 @@ export class JobRunner {
       const q = this.queryFn({ prompt: promptStream(args.prompt), options });
       for await (const msg of q) {
         if (args.lane) {
-          const refusal = guardIsolatedFrame(msg, args.lane.gate, args.lane.surface);
-          if (refusal) {
-            policyReason = `the isolated job session was refused: ${refusal}`;
-            log.error("job lane session refused; aborting", { reason: refusal });
-            session.abort();
-            reap();
-            break;
+          // A provider claim publishes only the refusal's fixed code: the prose beside it interpolates
+          // names the init frame controls (the local CLI emits it), and this reason reaches the worker log,
+          // the failed report and the terminal outbox, where a frame-controlled name could spell the
+          // key or the lane credential. The vendor lane keeps the full message.
+          if (args.provider) {
+            const refusal = guardIsolatedFrameRefusal(msg, args.lane.gate, args.lane.surface);
+            if (refusal) {
+              policyReason = `the isolated job session was refused: ${refusal.code}`;
+              log.error("job lane session refused; aborting", { code: refusal.code });
+              session.abort();
+              reap();
+              break;
+            }
+          } else {
+            const refusal = guardIsolatedFrame(msg, args.lane.gate, args.lane.surface);
+            if (refusal) {
+              policyReason = `the isolated job session was refused: ${refusal}`;
+              log.error("job lane session refused; aborting", { reason: refusal });
+              session.abort();
+              reap();
+              break;
+            }
           }
         }
         // The tool policy reads the ORIGINAL frame: scrubbing could rename a tool and flip the decision.

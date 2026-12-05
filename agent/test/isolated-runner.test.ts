@@ -12,7 +12,7 @@ import type { WorkerClient } from "../src/client.js";
 import type { Config } from "../src/config.js";
 import type { ChatRunner } from "../src/chat-runner.js";
 import type { IsolatedContext } from "../src/isolated-executor.js";
-import { IsolatedRunner, type IsolatedRunnerOptions } from "../src/isolated-runner.js";
+import { IsolatedRunner, preflightReason, type IsolatedRunnerOptions } from "../src/isolated-runner.js";
 import type { JudgeRunner } from "../src/judge-runner.js";
 import type { ChatClaimResponse, ClaimResponse, StateRequest } from "../src/protocol.js";
 import type { ReviewRunner } from "../src/review-runner.js";
@@ -510,7 +510,7 @@ describe("Worker: isolated_fetch_v1 advertisement", () => {
   it("is not advertised under the UZI_UID_SPLIT uid split, whose preflight refuses every isolated claim", async () => {
     process.env.UZI_UID_SPLIT = "1";
     const caps = await advertised(fakeConfig({ fetcherUrl: "https://f:8443", fetcherCaFile: "/run/ca.pem" }));
-    assert.ok(caps && !caps.includes("isolated_fetch_v1") && !caps.includes("isolated_job_v1"), JSON.stringify(caps));
+    assert.ok(caps && !caps.includes("isolated_fetch_v1") && !caps.includes("isolated_job_v1") && !caps.includes("claude_provider_isolated_v1"), JSON.stringify(caps));
   });
 
   it("is advertised only when both UZI_FETCHER_URL and UZI_FETCHER_CA_FILE are configured", async () => {
@@ -519,9 +519,10 @@ describe("Worker: isolated_fetch_v1 advertisement", () => {
     assert.ok(both?.includes("isolated_fetch_v1"));
     assert.equal(ISOLATED_JOB_CAPABILITY, "isolated_job_v1");
     assert.ok(both?.includes("isolated_job_v1"), "isolated_job_v1 rides with isolated_fetch_v1");
+    assert.ok(both?.includes("claude_provider_isolated_v1"), "claude_provider_isolated_v1 (PRD #4322 M3) rides with isolated_fetch_v1");
     for (const partial of [{}, { fetcherUrl: "https://f:8443" }, { fetcherCaFile: "/run/ca.pem" }]) {
       const caps = await advertised(fakeConfig(partial));
-      assert.ok(caps && !caps.includes("isolated_fetch_v1") && !caps.includes("isolated_job_v1"), JSON.stringify(partial));
+      assert.ok(caps && !caps.includes("isolated_fetch_v1") && !caps.includes("isolated_job_v1") && !caps.includes("claude_provider_isolated_v1"), JSON.stringify(partial));
     }
   });
 });
@@ -597,5 +598,52 @@ describe("IsolatedRunner: a provider claim's gateway key is registered and evict
     assert.ok(added.includes(key), "the provider key was registered");
     assert.ok(removed.includes(key), "and evicted");
     assert.equal(states.at(-1)?.status, "failed");
+    // PRD #4322 M3: only the JobRunner's lane mode serves a provider; the research lane still refuses it, with the typed reason.
+    assert.equal(states.at(-1)?.failure_reason, "provider_lane_unsupported");
+  });
+});
+
+// PRD #4322 M3: the lane preflight has an explicit provider mode that only the JobRunner passes. In it a Claude
+// provider binding replaces the OAuth token requirement; every other check is unchanged. Without it (the
+// IsolatedRunner's research lane) every provider claim is still refused.
+describe("preflightReason: provider mode (PRD #4322 M3)", () => {
+  // Assembled at runtime: no provider-token-shaped literal in source.
+  const key = ["gw", "key", "do-not-scan", "7374", "abcdefgh"].join("-");
+  const claudeBinding = {
+    provider_id: "p-1", revision: 1, engine: "claude", protocol: "anthropic_messages", base_url: "https://gw.example.test/a",
+    auth_style: "bearer", credential: key, model_map: { haiku: { model: "corp-haiku" } },
+  };
+  const codexBinding = { ...claudeBinding, engine: "codex", protocol: "openai_responses", model_map: { default: { model: "m" } } };
+  const lane = { fetcherUrl: "https://uzi-fetcher.test:8443", fetcherCaFile: "/ca.pem", splitActive: false };
+  const providerClaim = (provider: unknown, over: Partial<ClaimResponse> = {}): ClaimResponse =>
+    isolatedClaim({ secrets: { forge_pat: "", anthropic_oauth_token: "", provider } as never, ...over });
+
+  it("the default mode refuses a Claude provider claim, as the research lane always has", () => {
+    assert.equal(preflightReason(providerClaim(claudeBinding), lane), "provider_lane_unsupported");
+    assert.equal(preflightReason(providerClaim(claudeBinding), { ...lane, providerMode: false }), "provider_lane_unsupported");
+  });
+
+  it("provider mode accepts a Claude binding with no OAuth token", () => {
+    assert.equal(preflightReason(providerClaim(claudeBinding), { ...lane, providerMode: true }), undefined);
+  });
+
+  it("provider mode refuses a non-Claude binding with the typed reason", () => {
+    assert.equal(preflightReason(providerClaim(codexBinding), { ...lane, providerMode: true }), "provider_lane_unsupported");
+  });
+
+  it("provider mode keeps the grant, Codex, forge-credential, uid-split and fetcher-config checks", () => {
+    const mode = { ...lane, providerMode: true };
+    assert.match(preflightReason(providerClaim(claudeBinding, { isolated_fetch: { credential: "", profile: "p", hosts: [] } }), mode) ?? "", /malformed isolated_fetch/);
+    assert.match(preflightReason(isolatedClaim({ secrets: { forge_pat: "", anthropic_oauth_token: "", provider: claudeBinding, codex: { auth_mode: "api_key" } } as never }), mode) ?? "", /Codex harness/);
+    assert.match(preflightReason(isolatedClaim({ secrets: { forge_pat: "fixture-forge-pat-000000", anthropic_oauth_token: "", provider: claudeBinding } as never }), mode) ?? "", /forge credential/);
+    assert.match(preflightReason(providerClaim(claudeBinding), { ...mode, splitActive: true }) ?? "", /UZI_UID_SPLIT/);
+    assert.match(preflightReason(providerClaim(claudeBinding), { ...mode, fetcherUrl: undefined }) ?? "", /UZI_FETCHER_URL/);
+    assert.match(preflightReason(providerClaim(claudeBinding), { ...mode, fetcherCaFile: undefined }) ?? "", /UZI_FETCHER_CA_FILE/);
+  });
+
+  it("provider mode still requires the OAuth token when the claim carries no provider binding", () => {
+    const mode = { ...lane, providerMode: true };
+    assert.match(preflightReason(isolatedClaim({ secrets: { forge_pat: "" } as never }), mode) ?? "", /no Anthropic OAuth token/);
+    assert.equal(preflightReason(isolatedClaim(), mode), undefined);
   });
 });

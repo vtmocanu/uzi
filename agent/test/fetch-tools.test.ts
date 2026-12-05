@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { fetchIntoWorkspace, FETCH_TOOL_QUALIFIED, type FetchToolDeps } from "../src/fetch-tools.js";
+import { providerKeyForms } from "../src/redact.js";
 import { nullLogger } from "./helpers.js";
 
 const CREDENTIAL = "fetch-cred-" + "test-only-0123456789";
@@ -44,9 +45,12 @@ function makeCaAndServer(dir: string, name: string): { ca: string; key: string; 
 
 type Handler = (req: { auth?: string; body: string }, res: import("node:http").ServerResponse) => void;
 
-/** A fake fetcher: records every HTTP request it receives, answers with `handler`. */
-async function fakeFetcher(key: string, cert: string, handler: Handler): Promise<{ url: string; requests: Array<{ auth?: string; body: string }>; close: () => Promise<void> }> {
+/** A fake fetcher: records every HTTP request it receives, answers with `handler`, and counts every TCP
+ *  connection (the server's `connection` event fires before the TLS handshake, so a connection the tool
+ *  opened and dropped is counted even when no request ever followed). */
+async function fakeFetcher(key: string, cert: string, handler: Handler): Promise<{ url: string; requests: Array<{ auth?: string; body: string }>; stats: { connections: number }; close: () => Promise<void> }> {
   const requests: Array<{ auth?: string; body: string }> = [];
+  const stats = { connections: 0 };
   const server = https.createServer({ key, cert }, (req, res) => {
     let body = "";
     req.on("data", (c: Buffer) => (body += c.toString("utf8")));
@@ -57,11 +61,13 @@ async function fakeFetcher(key: string, cert: string, handler: Handler): Promise
     });
   });
   server.on("tlsClientError", () => undefined);
+  server.on("connection", () => void stats.connections++);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as AddressInfo).port;
   return {
     url: `https://localhost:${port}`,
     requests,
+    stats,
     close: () =>
       new Promise((resolve) => {
         server.closeAllConnections();
@@ -336,6 +342,89 @@ describe("fetch tool (uzi_fetch / fetch_url)", () => {
       assert.equal(out.ok && out.final_url, "https://a.example/\\u009bevil");
     } finally {
       await f.close();
+    }
+  });
+});
+
+// PRD #4322 M3: a provider lane run's fetch tool screens every request for the run's own credential forms
+// (`refuseForms`). The screen reads the URL AND the exact serialized body that would be sent, and refuses
+// before any socket opens, with fixed text. Keys are prefixless and assembled at runtime.
+describe("fetch tool: refuseForms (a request that carries run credential material)", () => {
+  const BACKSLASH = String.fromCharCode(92);
+  const KEY = ["gw-fetch", "test", "fixture", "value"].join("-");
+  // A key that itself holds a backslash and a double quote: JSON writes the quote as backslash + quote.
+  const ESC_KEY = ["gw-esc", BACKSLASH, '"', "test-fixture-value"].join("");
+  const CLEAN_URL = "https://docs.example.com/guide.pdf";
+  const page = Buffer.from("%PDF-1.7 clean page");
+  const servePage: Handler = (_r, res) => {
+    res.writeHead(200, { "Content-Type": "application/pdf", "X-Uzi-Final-Url": CLEAN_URL, "X-Uzi-Sha256": sha(page), "X-Uzi-Bytes": String(page.length) });
+    res.end(page);
+  };
+
+  /** A refusal that reached no socket, whose text names neither the key nor the URL. */
+  function assertRefusedBeforeAnySocket(out: Awaited<ReturnType<typeof fetchIntoWorkspace>>, f: { requests: unknown[]; stats: { connections: number } }, key: string, url: string): void {
+    assert.equal(out.ok, false, JSON.stringify(out));
+    assert.equal(!out.ok && out.reason, "provider_key_in_url");
+    const text = JSON.stringify(out);
+    assert.ok(!text.includes(key) && !text.includes(url), "the refusal never echoes the key or the URL");
+    assert.equal(f.stats.connections, 0, "no TCP connection was opened");
+    assert.equal(f.requests.length, 0, "no request reached the fetcher");
+    assert.deepEqual(sources(), []);
+  }
+
+  it("a clean URL with refuseForms set is fetched: one connection, one request (control)", async () => {
+    const f = await fakeFetcher(pki.goodKey, pki.goodCert, servePage);
+    try {
+      const out = await fetchIntoWorkspace(deps(f.url, { refuseForms: providerKeyForms(KEY) }), CLEAN_URL);
+      assert.equal(out.ok, true, JSON.stringify(out));
+      assert.equal(f.stats.connections, 1);
+      assert.equal(f.requests.length, 1);
+      assert.deepEqual(JSON.parse(f.requests[0]!.body), { url: CLEAN_URL });
+      assert.deepEqual(sources(), [sha(page)]);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("a key in the URL is refused before any socket opens", async () => {
+    const f = await fakeFetcher(pki.goodKey, pki.goodCert, servePage);
+    const url = `https://docs.example.com/search?q=${KEY}`;
+    try {
+      const out = await fetchIntoWorkspace(deps(f.url, { refuseForms: providerKeyForms(KEY) }), url);
+      assertRefusedBeforeAnySocket(out, f, KEY, url);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("a key the JSON body spells but the URL does not (a quote the serialization escapes) is refused before any socket opens", async () => {
+    assert.ok(ESC_KEY.includes(BACKSLASH + '"'), "the fixture key holds a backslash and a quote");
+    // The URL carries the key with a bare quote where the key has backslash + quote, so no form of the key is in it;
+    // JSON.stringify({ url }) writes that quote as backslash + quote, which spells the key.
+    const url = `https://docs.example.com/x?q=${ESC_KEY.replace(BACKSLASH + '"', '"')}`;
+    const forms = providerKeyForms(ESC_KEY);
+    assert.deepEqual(forms.filter((form) => url.includes(form)), [], "control: the URL alone passes a URL-only screen");
+    assert.ok(forms.some((form) => JSON.stringify({ url }).includes(form)), "control: the serialized body carries a form of the key");
+    const f = await fakeFetcher(pki.goodKey, pki.goodCert, servePage);
+    try {
+      const out = await fetchIntoWorkspace(deps(f.url, { refuseForms: forms }), url);
+      assertRefusedBeforeAnySocket(out, f, ESC_KEY, url);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("without forms (unset, empty, or only an empty string) nothing is screened: the vendor lane is unchanged", async () => {
+    for (const refuseForms of [undefined, [], [""]] as const) {
+      const f = await fakeFetcher(pki.goodKey, pki.goodCert, servePage);
+      try {
+        const out = await fetchIntoWorkspace(deps(f.url, refuseForms === undefined ? {} : { refuseForms }), `${CLEAN_URL}?q=${KEY}`);
+        assert.equal(out.ok, true, JSON.stringify(refuseForms));
+        assert.equal(f.stats.connections, 1);
+        assert.equal(f.requests.length, 1);
+      } finally {
+        await f.close();
+      }
     }
   });
 });

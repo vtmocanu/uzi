@@ -30,6 +30,15 @@ export const CLAUDE_PROVIDER_JUDGE_CAPABILITY = "claude_provider_judge_v1";
  *  requireProviderCapability refuses one on a registration that did not. */
 export const CLAUDE_PROVIDER_JOB_CAPABILITY = "claude_provider_job_v1";
 
+/** The additional protocol capability a worker must advertise (at register) to accept a Claude
+ *  provider-bound JOB claim that is also profile-bound, i.e. carries `isolated_fetch` (PRD #4322 M3:
+ *  the operator-listed model channel): this image runs the provider job path on the isolated lane
+ *  (job-runner.ts lane mode with the provider-mode preflight and the fetch-request key screen).
+ *  Advertised only under the isolated-lane caps' own guard (worker.ts); the api places such a job only
+ *  on a worker advertising it, and client.ts requireProviderCapability refuses one on a registration
+ *  that did not. An ordinary (non-isolated) provider job is gated by CLAUDE_PROVIDER_JOB_CAPABILITY alone. */
+export const CLAUDE_PROVIDER_ISOLATED_CAPABILITY = "claude_provider_isolated_v1";
+
 /** The protocol capability a worker must advertise (at register) to accept a Codex provider-bound
  *  claim. Advertised only together with the Codex harness and runtime v2 capabilities (worker.ts),
  *  and the api admits a Codex provider claim only on provider, harness and runtime v2. */
