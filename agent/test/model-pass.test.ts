@@ -1,8 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import { promises as fs } from "node:fs";
 import { existsSync } from "node:fs";
+import path from "node:path";
 
 import type { Options as SdkOptions } from "@anthropic-ai/claude-agent-sdk";
 
@@ -11,8 +13,8 @@ import { classifyLimitFailure, LimitReachedError, type RateLimitObservation } fr
 import { mapSdkMessage } from "../src/sdk-messages.js";
 import type { SdkQueryFn } from "../src/sdk-executor.js";
 import type { WorkerClient } from "../src/client.js";
-import type { StateRequest } from "../src/protocol.js";
-import { nullLogger } from "./helpers.js";
+import type { ClaimProviderBinding, StateRequest } from "../src/protocol.js";
+import { nullLogger, recordingLogger } from "./helpers.js";
 import { portableTeardownTestDeps } from "./teardown-fixtures.js";
 
 // A queryFn that records the `options` object the helper built, then yields a scripted
@@ -553,5 +555,69 @@ describe("runReadOnlyModelPass — Codex advice routing (PRD #1429 M3)", () => {
       ),
       /review model call exceeded 5ms/,
     );
+  });
+});
+
+/** Every string in a value, member names included, so a key can be hunted in names and values alike. */
+function collectStrings(value: unknown, out: string[] = []): string[] {
+  if (typeof value === "string") out.push(value);
+  else if (value && typeof value === "object") {
+    for (const [name, child] of Object.entries(value)) {
+      out.push(name);
+      collectStrings(child, out);
+    }
+  }
+  return out;
+}
+
+// Issue #4900: an organization-funded gateway key is a provider binding like any other, and the
+// pass's own log lines must never carry it. This drives a log call the pass makes itself, rather
+// than calling the scoped logger directly.
+describe("runReadOnlyModelPass — the scoped logger reached by a real logging call (issue #4900)", () => {
+  it("scrubs every key form out of the HOME cleanup warning the pass logs when its teardown refuses", async () => {
+    // The suffix makes every wire encoding of the key differ from the raw one. The forms are spelled
+    // out here, not derived from the redactor under test.
+    const body = "org-gw-key-" + randomUUID();
+    const key = body + '/<&"';
+    const forms = [
+      key,
+      body + '/<&\\"',
+      body + '\\/<&\\"',
+      body + '/\\u003c\\u0026\\"',
+      body + '/\\u003C\\u0026\\"',
+      body + "%2F%3C%26%22",
+      body + "%2f%3c%26%22",
+    ];
+    const provider: ClaimProviderBinding = {
+      engine: "claude", provider_id: "org-gateway-fixture", revision: 2, base_url: "https://gateway.example.test",
+      protocol: "anthropic_messages", auth_style: "x_api_key", credential: key,
+      model_map: { haiku: { model: "gateway/haiku" }, sonnet: { model: "gateway/reviewer" }, opus: { model: "gateway/opus" } },
+    };
+    const { logger, lines } = recordingLogger();
+    const homeRoot = await fs.mkdtemp(path.join(os.tmpdir(), "uzi-modelpass-scoped-log-"));
+    try {
+      const { queryFn } = capturingQueryFn([assistantText("fine"), successResult()]);
+      const text = await runReadOnlyModelPass(baseOpts({
+        queryFn, token: undefined, provider, model: "sonnet", homeRoot, log: logger,
+        teardownTestDeps: {
+          removeTreePinned: async () => { throw new Error("pinned removal refused for " + forms.join(" | ")); },
+        },
+      }));
+      assert.equal(text, "fine");
+
+      const cleanup = lines.filter((line) => String((line as { msg?: unknown }).msg).includes("HOME cleanup failed"));
+      assert.equal(cleanup.length, 1, JSON.stringify(cleanup.map((line) => (line as { msg?: unknown }).msg)));
+      const record = cleanup[0] as { level: string; msg: string; error: string };
+      assert.equal(record.level, "warn");
+      assert.equal(record.msg, "review HOME cleanup failed");
+      assert.ok(record.error.startsWith("pinned removal refused for "), "the diagnostic text must survive the redaction");
+      for (const [index, form] of forms.entries()) {
+        const leaked = collectStrings(record).find((value) => value.includes(form));
+        assert.equal(leaked, undefined, `key form ${index} reached the HOME cleanup record`);
+      }
+      assert.equal(collectStrings(lines).find((value) => value.includes(body)), undefined, "no part of the key may reach any log record");
+    } finally {
+      await fs.rm(homeRoot, { recursive: true, force: true });
+    }
   });
 });
