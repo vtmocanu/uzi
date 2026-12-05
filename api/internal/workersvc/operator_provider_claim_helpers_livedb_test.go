@@ -180,12 +180,17 @@ func (d *opDef) wantBound(runID uuid.UUID, custody uuid.UUID, rev int64) {
 
 // opHookTracer is a statement trace that also runs fn once, right after the first statement whose SQL
 // starts with prefix finishes (with that statement's error). The callback runs on the statement's own
-// goroutine, so a test uses it to commit a change at an exact point of a claim's transaction.
+// goroutine, so a test uses it to commit a change at an exact point of a claim's transaction. When armAfter
+// is set the hook is held back until a statement whose SQL starts with armAfter has ended, and then fires on
+// the next statement that starts with prefix: it picks one occurrence of a statement that a claim issues
+// more than once.
 type opHookTracer struct {
 	*queryTrace
-	prefix string
-	fn     func(err error)
-	fired  bool
+	prefix   string
+	armAfter string
+	fn       func(err error)
+	fired    bool
+	armed    bool
 }
 
 func (h *opHookTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
@@ -193,7 +198,12 @@ func (h *opHookTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data p
 	if h.fired || h.fn == nil {
 		return
 	}
-	if sql, _ := ctx.Value(queryTraceKey{}).(string); strings.HasPrefix(sql, h.prefix) {
+	sql, _ := ctx.Value(queryTraceKey{}).(string)
+	if h.armAfter != "" && !h.armed {
+		h.armed = strings.HasPrefix(sql, h.armAfter)
+		return
+	}
+	if strings.HasPrefix(sql, h.prefix) {
 		h.fired = true
 		h.fn(data.Err)
 	}

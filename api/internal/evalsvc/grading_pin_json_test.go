@@ -116,18 +116,29 @@ func pinJSONShapeLegacy(t *testing.T) {
 }
 
 // TestValidateFrozenReviewerRefusesUnadmittedModes: a provider pin whose frozen mode the reviewer path
-// does not admit is refused as a binding error before any query runs, so its key id never reaches a
-// user_secrets lookup. The nil queries handle proves no statement is issued on the way to the refusal.
+// does not admit (neither user_key nor operator_key) is refused as a binding error before any query runs, so
+// its key id never reaches a lookup. The nil queries handle proves no statement is issued on the way to the
+// refusal: a regression that admits a mode would dereference it, and the recover turns that into a named
+// failure. A random mode sits beside the named one so that a deny-list of two literals cannot pass.
 func TestValidateFrozenReviewerRefusesUnadmittedModes(t *testing.T) {
 	provider, custody := uuid.New(), uuid.New()
 	revision, keyRev := int32(1), int64(3)
 	reviewer := ReviewerRequest{Harness: "claude", Model: "sonnet", ProviderID: &provider}
-	// operator_key is refused until the organization-funded reviewer path validates it.
-	for _, mode := range []string{"operator_key", "service_key"} {
-		pin := frozenReviewerBinding{ProviderKeySecretID: &custody, ProviderKeyRev: &keyRev, ProviderKeyMode: mode}
-		err := (&Service{}).validateFrozenReviewer(context.Background(), nil, uuid.New(), reviewer, &revision, pin)
-		if !errors.Is(err, ErrCredentialBinding) {
-			t.Errorf("a %s reviewer pin: err = %v, want ErrCredentialBinding", mode, err)
-		}
+	for _, tc := range []struct{ name, mode string }{
+		{"a named mode", "service_key"},
+		{"a random mode", uuid.NewString()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("a %q reviewer pin reached a query (panic on the nil queries handle: %v), want ErrCredentialBinding before any query", tc.mode, r)
+				}
+			}()
+			pin := frozenReviewerBinding{ProviderKeySecretID: &custody, ProviderKeyRev: &keyRev, ProviderKeyMode: tc.mode}
+			err := (&Service{}).validateFrozenReviewer(context.Background(), nil, uuid.New(), reviewer, &revision, pin)
+			if !errors.Is(err, ErrCredentialBinding) {
+				t.Errorf("a %q reviewer pin: err = %v, want ErrCredentialBinding", tc.mode, err)
+			}
+		})
 	}
 }
