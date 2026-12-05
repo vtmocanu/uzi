@@ -438,7 +438,26 @@ func (n *Notifier) flushSummary(ctx context.Context, ev schedEvent, channel, sla
 		OverflowItemID: pgtype.UUID{Bytes: sum.overflowID, Valid: sum.overflowID != uuid.Nil},
 	})
 	if err != nil {
-		failBeforeCall("mark the quiet-hours summary started", err)
+		// The start may have committed with its answer lost; no Slack request was made either way. A
+		// still-claimed slot fails before the call as usual; a slot a successful finish reports as not
+		// claimed (0 rows) is released unsent under this boot, so recovery never reads it as an ambiguous
+		// send and consumes its notices. If every finish try errors, nothing more is tried: recovery
+		// resolves the slot as before.
+		n.logf("mark the quiet-hours summary started", err)
+		fenced := int32(-1)
+		s.finish(ctx, "failed before call", func(c context.Context) (int32, error) {
+			r, e := qs.FinishSlackSendFailedBeforeCall(c, store.FinishSlackSendFailedBeforeCallParams{ID: id, Boot: s.boot})
+			if e == nil {
+				fenced = r.Fenced
+			}
+			return r.Fenced, e
+		})
+		if fenced == 0 {
+			s.finish(ctx, "released unsent (start answer lost)", func(c context.Context) (int32, error) {
+				r, e := qs.ReleaseSlackSendUnsent(c, store.ReleaseSlackSendUnsentParams{ID: id, Boot: s.boot})
+				return r.Fenced, e
+			})
+		}
 		return
 	}
 	if started == 0 {
