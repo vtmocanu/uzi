@@ -54,6 +54,11 @@ func (a *asana) checkTask(t asTask) error {
 	if len(t.Tags) > maxNestedItems || len(t.Memberships) > maxNestedItems {
 		return a.fail("asana: a task carries more nested entries than the ceiling allows")
 	}
+	for _, tag := range t.Tags {
+		if !ValidIDFor(KindAsana, tag.GID) {
+			return a.fail("asana: task tag with a malformed id in the response")
+		}
+	}
 	return nil
 }
 
@@ -72,21 +77,15 @@ func (a *asana) toIssue(t asTask, iid int64) forge.Issue {
 		UpdatedAt:   parseAsanaTime(t.ModifiedAt),
 		Assignees:   []int64{},
 	}
-	if t.Completed {
+	if t.isCompleted() {
 		issue.State = string(forge.StateClosed)
 	}
 	if t.CreatedBy != nil && ValidIDFor(KindAsana, t.CreatedBy.GID) {
 		issue.Author = t.CreatedBy.GID
 	}
 	for _, tag := range t.Tags {
-		name := tag.Name
-		switch {
-		case tag.GID == a.eligibility.ID:
-			name = a.eligibility.Name
-		case name == a.eligibility.Name || labelNameProblem(name):
-			continue
-		}
-		if !slices.Contains(issue.Labels, name) {
+		name := a.labelName(tag)
+		if !labelNameProblem(name) && !slices.Contains(issue.Labels, name) {
 			issue.Labels = append(issue.Labels, name)
 		}
 	}
@@ -96,7 +95,7 @@ func (a *asana) toIssue(t asTask, iid int64) forge.Issue {
 // stateName is the State a task is in: Completed once completed, else its section in the
 // bound project (never another project's), "" when it has none or the name is refused.
 func (a *asana) stateName(t asTask) string {
-	if t.Completed {
+	if t.isCompleted() {
 		return completedStateName
 	}
 	if m := a.membership(t); m != nil && m.Section != nil && !stateNameProblem(m.Section.Name) {
@@ -129,11 +128,9 @@ func (a *asana) ListIssuesWithState(ctx context.Context, projectID int64, opts f
 	return a.list(ctx, projectID, opts, true)
 }
 
-// list is the one walk behind both listings. It pages the tasks of one tag by gid (the
-// listing covers the whole workspace, so the item, page and byte ceilings count before the
-// project filter, A7), keeps the members of the bound project that match the options,
-// numbers them (allocating only when allocate is set), and sorts them by update instant
-// and number before honouring opts.Limit.
+// list pages the bound tag for eligibility queries. For ordinary labels alone
+// it pages every tag named by the first label, sharing the paging ceilings
+// across tags before filtering tasks or dropping duplicates.
 func (a *asana) list(ctx context.Context, projectID int64, opts forge.ListIssuesOptions, allocate bool) ([]issuesource.StatedIssue, error) {
 	if err := a.requireProject(projectID); err != nil {
 		return nil, err
@@ -141,37 +138,29 @@ func (a *asana) list(ctx context.Context, projectID int64, opts forge.ListIssues
 	if err := a.requireWorkspace(); err != nil {
 		return nil, err
 	}
-	for _, l := range opts.Labels {
-		if labelNameProblem(l) {
-			return nil, a.red.sentinel(ErrInvalidLabelName, 0, "name is empty, too long, or has a brace or control character")
-		}
+	if err := a.checkLabelNames(opts.Labels); err != nil {
+		return nil, err
 	}
-	tagIDs, err := a.resolveTagGIDs(ctx, opts.Labels)
+	tagIDs, err := a.listingTagGIDs(ctx, opts.Labels)
 	if err != nil {
 		return nil, err
 	}
-	for _, l := range opts.Labels {
-		if _, ok := tagIDs[l]; !ok {
-			return []issuesource.StatedIssue{}, nil
-		}
-	}
-	listingTag := a.eligibility.ID
-	if len(opts.Labels) > 0 && !slices.Contains(opts.Labels, a.eligibility.Name) {
-		listingTag = tagIDs[opts.Labels[0]]
-	}
 	var matched []asTask
 	seen := map[string]bool{}
-	err = asanaPages(ctx, a, []string{"tags", listingTag, "tasks"}, url.Values{"opt_fields": {taskListFields}}, func(page []asTask) bool {
+	visit := func(page []asTask) bool {
 		for _, t := range page {
-			if a.matches(t, opts, tagIDs) && !seen[t.GID] {
+			if a.matches(t, opts) && !seen[t.GID] {
 				seen[t.GID] = true
 				matched = append(matched, t)
 			}
 		}
 		return false
-	})
-	if err != nil {
-		return nil, err
+	}
+	var totals asanaPageTotals
+	for _, id := range tagIDs {
+		if err := asanaPages(ctx, a, &totals, []string{"tags", id, "tasks"}, url.Values{"opt_fields": {taskListFields}}, visit); err != nil {
+			return nil, err
+		}
 	}
 	for _, t := range matched {
 		if err := a.checkTask(t); err != nil {
@@ -219,44 +208,60 @@ func (a *asana) list(ctx context.Context, projectID int64, opts forge.ListIssues
 	return out, nil
 }
 
+func (a *asana) listingTagGIDs(ctx context.Context, labels []string) ([]string, error) {
+	if len(labels) == 0 || slices.Contains(labels, a.eligibility.Name) {
+		return []string{a.eligibility.ID}, nil
+	}
+	tags, err := a.workspaceTags(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	seen := map[string]bool{}
+	for _, tag := range tags {
+		if a.labelName(tag) == labels[0] && !seen[tag.GID] {
+			seen[tag.GID] = true
+			ids = append(ids, tag.GID)
+		}
+	}
+	return ids, nil
+}
+
 // matches is the client-side filter of a listing: the task is in the connection's
-// workspace and the bound project, carries the resolved gid of every label, and matches
+// workspace and the bound project, carries every requested label, and matches
 // the state and the update instant.
-func (a *asana) matches(t asTask, opts forge.ListIssuesOptions, tagIDs map[string]string) bool {
+func (a *asana) matches(t asTask, opts forge.ListIssuesOptions) bool {
 	if !a.inWorkspace(t) || !a.inBoundProject(t) {
 		return false
 	}
 	for _, l := range opts.Labels {
-		if !slices.ContainsFunc(t.Tags, func(g asRef) bool { return g.GID == tagIDs[l] }) {
+		if !slices.ContainsFunc(t.Tags, func(tag asRef) bool { return a.labelName(tag) == l }) {
 			return false
 		}
 	}
 	switch opts.State {
 	case forge.StateOpened:
-		if t.Completed {
+		if t.isCompleted() {
 			return false
 		}
 	case forge.StateClosed:
-		if !t.Completed {
+		if !t.isCompleted() {
 			return false
 		}
 	}
 	return opts.UpdatedAfter == nil || !parseAsanaTime(t.ModifiedAt).Before(*opts.UpdatedAfter)
 }
 
-// resolveTask is the one step every per-task method starts with. It checks projectID
-// against the bound project and resolves the number to its gid before any task request; an
-// unknown number is *forge.IssueNotFoundError and no request is made. The task must then be
-// in the connection's workspace and a member of the bound project (PRD #4765 A4): a task
-// removed from the project, or one outside the workspace, reads as gone.
-func (a *asana) resolveTask(ctx context.Context, projectID, issueIID int64, fields string) (asTask, error) {
+// taskGID resolves the repo-local number. An unknown number or a different
+// forge project is refused before contacting Asana.
+func (a *asana) taskGID(ctx context.Context, projectID, issueIID int64) (string, error) {
 	if err := a.requireProject(projectID); err != nil {
-		return asTask{}, err
+		return "", err
 	}
 	if err := a.requireWorkspace(); err != nil {
-		return asTask{}, err
+		return "", err
 	}
-	notFound := func(err error) (asTask, error) { return asTask{}, &forge.IssueNotFoundError{Err: err} }
+	notFound := func(err error) (string, error) { return "", &forge.IssueNotFoundError{Err: err} }
 	if issueIID <= 0 {
 		return notFound(a.fail("asana: issue number %d is out of range", issueIID))
 	}
@@ -265,11 +270,26 @@ func (a *asana) resolveTask(ctx context.Context, projectID, issueIID int64, fiel
 		return notFound(a.fail("asana: issue number %d is unknown", issueIID))
 	}
 	if err != nil {
-		return asTask{}, a.red.error(err)
+		return "", a.red.error(err)
 	}
 	if !ValidIDFor(KindAsana, gid) {
-		return asTask{}, a.fail("asana: stored task id is malformed")
+		return "", a.fail("asana: stored task id is malformed")
 	}
+	return gid, nil
+}
+
+func (a *asana) resolveTask(ctx context.Context, projectID, issueIID int64, fields string) (asTask, error) {
+	gid, err := a.taskGID(ctx, projectID, issueIID)
+	if err != nil {
+		return asTask{}, err
+	}
+	return a.readTask(ctx, gid, fields)
+}
+
+// readTask requires a current membership in the bound project and workspace
+// (A4). It runs again before replaying a per-task write after a 429.
+func (a *asana) readTask(ctx context.Context, gid, fields string) (asTask, error) {
+	notFound := func(err error) (asTask, error) { return asTask{}, &forge.IssueNotFoundError{Err: err} }
 	var out asData[asTask]
 	status, _, err := a.do(ctx, asCall{
 		path:  []string{"tasks", gid},

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -31,16 +32,19 @@ const asanaNoShortName = "TASK"
 // does, and every per-task method first checks that the task is a member of the bound
 // project (A4).
 type asana struct {
-	baseURL     string // scheme and host, no trailing slash
-	host        string // host[:port] of baseURL; a permalink must be on it (SA3)
-	token       string
-	workspace   string // the connection's workspace gid; "" only on the unbound verifier
-	project     ProjectRef
-	projectID   int64  // the forge project id the driver answers to
-	eligibility TagRef // the eligibility tag; its name always resolves to its gid
-	refs        TaskRefs
-	client      *http.Client
-	red         redactor
+	baseURL      string // scheme and host, no trailing slash
+	host         string // host[:port] of baseURL; a permalink must be on it (SA3)
+	token        string
+	workspace    string // the connection's workspace gid; "" only on the unbound verifier
+	project      ProjectRef
+	projectID    int64  // the forge project id the driver answers to
+	eligibility  TagRef // the eligibility tag; its name always resolves to its gid
+	openState    string
+	closedState  string
+	columnStates map[string]string
+	refs         TaskRefs
+	client       *http.Client
+	red          redactor
 	// sleep waits for a Retry-After and returns early with the ctx's error.
 	sleep func(ctx context.Context, d time.Duration) error
 
@@ -98,17 +102,20 @@ func buildAsana(opts Options, base http.RoundTripper, sleep func(context.Context
 		sleep = sleepCtx
 	}
 	return &asana{
-		baseURL:     baseURL,
-		host:        strings.ToLower(u.Host),
-		token:       opts.Token,
-		workspace:   opts.Workspace,
-		project:     opts.Project,
-		projectID:   opts.ProjectID,
-		eligibility: opts.EligibilityTag,
-		refs:        opts.TaskRefs,
-		client:      newHTTPClient(opts.Timeout, base),
-		red:         newRedactor(opts.Token),
-		sleep:       sleep,
+		baseURL:      baseURL,
+		host:         strings.ToLower(u.Host),
+		token:        opts.Token,
+		workspace:    opts.Workspace,
+		project:      opts.Project,
+		projectID:    opts.ProjectID,
+		eligibility:  opts.EligibilityTag,
+		refs:         opts.TaskRefs,
+		openState:    opts.OpenState,
+		closedState:  opts.ClosedState,
+		columnStates: maps.Clone(opts.ColumnStates),
+		client:       newHTTPClient(opts.Timeout, base),
+		red:          newRedactor(opts.Token),
+		sleep:        sleep,
 	}, nil
 }
 
@@ -203,48 +210,20 @@ func (a *asana) safePermalink(raw string) string {
 	return raw
 }
 
-// notOffered is the error of a write the Asana driver does not offer (yet): it is the
-// seam's permanent skip, so a caller logs and moves on instead of retrying (PRD #4765
-// A3, A6, A11).
-func (a *asana) notOffered(what string) error {
+// A task removed from the binding must still read as gone to bookkeeping callers.
+func (a *asana) unsupportedTaskOperation(ctx context.Context, projectID, iid int64, what string) error {
+	if _, err := a.resolveTask(ctx, projectID, iid, taskGuardFields); err != nil {
+		return err
+	}
 	return fmt.Errorf("asana: %s: %w", what, issuesource.ErrIssueWriteNotOffered)
 }
 
-// The writes of milestone A3 and the two that are never offered on Asana. Each refuses
-// before any request.
-
-func (a *asana) EnsureLabels(context.Context, int64, []forge.Label) error {
-	return a.notOffered("ensure labels")
+// UpdateIssueDescription preserves rich text: writing notes flattens it (A11).
+func (a *asana) UpdateIssueDescription(ctx context.Context, projectID, iid int64, _ string) error {
+	return a.unsupportedTaskOperation(ctx, projectID, iid, "update issue description")
 }
 
-func (a *asana) CreateIssue(context.Context, int64, string, string, []string) (forge.Issue, error) {
-	return forge.Issue{}, a.notOffered("create issue")
-}
-
-func (a *asana) UpdateIssueLabels(context.Context, int64, int64, []string, []string) error {
-	return a.notOffered("update issue labels")
-}
-
-func (a *asana) MoveToColumn(context.Context, int64, int64, forge.ColumnMove) error {
-	return a.notOffered("move to column")
-}
-
-// UpdateIssueDescription is never offered on Asana: writing notes flattens the rich-text
-// body (PRD #4765 A11, confirmed live).
-func (a *asana) UpdateIssueDescription(context.Context, int64, int64, string) error {
-	return a.notOffered("update issue description")
-}
-
-func (a *asana) SetIssueState(context.Context, int64, int64, forge.IssueState) error {
-	return a.notOffered("set issue state")
-}
-
-// ListIssueLabelEvents is not offered on Asana: only autopilot reads label events, and
-// autopilot is not offered on a linked repo (PRD #4765 A6).
-func (a *asana) ListIssueLabelEvents(context.Context, int64, int64) ([]forge.LabelEvent, error) {
-	return nil, a.notOffered("list issue label events")
-}
-
-func (a *asana) CreateIssueNote(context.Context, int64, int64, string) (forge.IssueNote, error) {
-	return forge.IssueNote{}, a.notOffered("create issue note")
+// ListIssueLabelEvents is unused on linked repos (A6).
+func (a *asana) ListIssueLabelEvents(ctx context.Context, projectID, iid int64) ([]forge.LabelEvent, error) {
+	return nil, a.unsupportedTaskOperation(ctx, projectID, iid, "list issue label events")
 }

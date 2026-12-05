@@ -39,6 +39,9 @@ func (f *asanaFix) opts() Options {
 		ProjectID:      asanaForgeID,
 		EligibilityTag: TagRef{ID: f.tag, Name: "uzi"},
 		TaskRefs:       f.refs,
+		OpenState:      "To do",
+		ClosedState:    "Completed",
+		ColumnStates:   map[string]string{"active": "Doing"},
 	}
 }
 
@@ -283,18 +286,18 @@ func TestAsanaCheckStateFieldRefusesASectionNamedCompleted(t *testing.T) {
 func TestAsanaListingsRequireAPositiveWorkspaceMatch(t *testing.T) {
 	ctx := context.Background()
 	for _, c := range []struct{ name, entry string }{
-		{"workspace absent", `{"gid":"1300000000000001","name":"x"}`},
-		{"workspace null", `{"gid":"1300000000000001","name":"x","workspace":null}`},
+		{"workspace absent", `{"gid":"201","name":"x"}`},
+		{"workspace null", `{"gid":"201","name":"x","workspace":null}`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newAsanaFix(t)
-			ok := fmt.Sprintf(`{"gid":"1300000000000002","name":"kept","workspace":{"gid":%q}}`, f.srv.WorkspaceGID)
+			ok := fmt.Sprintf(`{"gid":"202","name":"kept","workspace":{"gid":%q}}`, f.srv.WorkspaceGID)
 			f.srv.Override("/tags", `{"data":[`+c.entry+`,`+ok+`],"next_page":null}`)
 			tags, err := f.drv.ListTags(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(tags) != 1 || tags[0].ID != "1300000000000002" {
+			if len(tags) != 1 || tags[0].ID != "202" {
 				t.Errorf("tags = %+v, want only the one placed in the workspace", tags)
 			}
 			f.srv.Override("/projects", `{"data":[`+strings.Replace(c.entry, `"name":"x"`, `"name":"x","archived":false`, 1)+`,`+strings.Replace(ok, `"name":"kept"`, `"name":"kept","archived":false`, 1)+`],"next_page":null}`)
@@ -302,7 +305,7 @@ func TestAsanaListingsRequireAPositiveWorkspaceMatch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(projects) != 1 || projects[0].ID != "1300000000000002" {
+			if len(projects) != 1 || projects[0].ID != "202" {
 				t.Errorf("projects = %+v, want only the one placed in the workspace", projects)
 			}
 		})
@@ -417,8 +420,6 @@ func TestAsanaListIssuesOnlyResolvesNumbers(t *testing.T) {
 func TestAsanaListOptions(t *testing.T) {
 	f := newAsanaFix(t)
 	bug := f.srv.AddTag(f.srv.WorkspaceGID, "bug")
-	f.srv.AddTag(f.srv.WorkspaceGID, "dup")
-	f.srv.AddTag(f.srv.WorkspaceGID, "dup")
 	a := f.task("a", bug)
 	b := f.task("b")
 	f.task("c")
@@ -437,13 +438,10 @@ func TestAsanaListOptions(t *testing.T) {
 		t.Errorf("two labels: %v", got)
 	}
 	if got := titles(forge.ListIssuesOptions{Labels: []string{"bug"}}); !slices.Equal(got, []string{"a"}) {
-		t.Errorf("a non-eligibility label lists by that tag: %v", got)
+		t.Errorf("a non-eligibility label: %v", got)
 	}
 	if got := titles(forge.ListIssuesOptions{Labels: []string{"nope"}}); len(got) != 0 {
 		t.Errorf("an unknown label: %v", got)
-	}
-	if got := titles(forge.ListIssuesOptions{Labels: []string{"dup"}}); len(got) != 0 {
-		t.Errorf("a name two tags share must resolve to nothing: %v", got)
 	}
 	if got := titles(forge.ListIssuesOptions{State: forge.StateOpened}); !slices.Equal(got, []string{"a", "c"}) {
 		t.Errorf("opened: %v", got)
@@ -465,6 +463,87 @@ func TestAsanaListOptions(t *testing.T) {
 	_ = a
 	if _, err := f.drv.ListIssues(context.Background(), asanaForgeID, forge.ListIssuesOptions{Labels: []string{"a}b"}}); !errors.Is(err, ErrInvalidLabelName) {
 		t.Errorf("a bad label name: %v", err)
+	}
+}
+
+func TestAsanaListIssuesByLabel(t *testing.T) {
+	f := newAsanaFix(t)
+	first := f.srv.AddTag(f.srv.WorkspaceGID, "twin")
+	second := f.srv.AddTag(f.srv.WorkspaceGID, "twin")
+	review := f.srv.AddTag(f.srv.WorkspaceGID, "review")
+	lookalike := f.srv.AddTag(f.srv.WorkspaceGID, "uzi")
+	a := f.task("first", first, lookalike, review)
+	f.srv.RemoveTag(a, f.tag)
+	f.srv.SetCompleted(a, true)
+	b := f.task("second", second)
+	both := f.task("both", first, second)
+	c := f.task("unmatched", review)
+	if _, err := f.refs.Numbers(t.Context(), []string{a, b, both, c}); err != nil {
+		t.Fatal(err)
+	}
+	// Each tag listing fits, but the project's unrelated completed history does not.
+	defer func(old int) { maxItems = old }(maxItems)
+	maxItems = 5
+	for range maxItems {
+		f.srv.AddTask(asanatest.TaskSpec{Name: "old", Workspace: f.srv.WorkspaceGID, Completed: true,
+			Placements: []asanatest.Placement{{Project: f.project}}})
+	}
+
+	for _, tc := range []struct {
+		name                  string
+		labels, titles, paths []string
+	}{
+		{"ordinary", []string{"review", "twin"}, []string{"first"}, []string{"/tags", "/tags/" + review + "/tasks"}},
+		{"duplicated", []string{"twin"}, []string{"first", "second", "both"}, []string{"/tags", "/tags/" + first + "/tasks", "/tags/" + second + "/tasks"}},
+		{"missing", []string{"absent"}, nil, []string{"/tags"}},
+		{"eligibility", []string{"twin", "uzi"}, []string{"second", "both"}, []string{"/tags/" + f.tag + "/tasks"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.srv.ResetRequests()
+			issues, err := f.drv.ListIssues(t.Context(), asanaForgeID, forge.ListIssuesOptions{Labels: tc.labels})
+			var paths, titles []string
+			for _, r := range f.srv.Requests() {
+				paths = append(paths, strings.TrimPrefix(r.Path, asanaAPIPath))
+			}
+			if !slices.Equal(paths, tc.paths) {
+				t.Errorf("request paths = %v, want %v", paths, tc.paths)
+			}
+			for _, issue := range issues {
+				titles = append(titles, issue.Title)
+			}
+			if err != nil || !slices.Equal(titles, tc.titles) {
+				t.Errorf("ListIssues = %v, %v, want %v", titles, err, tc.titles)
+			}
+		})
+	}
+}
+
+func TestAsanaDuplicateTagListingsShareCeilings(t *testing.T) {
+	f := newAsanaFix(t)
+	first := f.srv.AddTag(f.srv.WorkspaceGID, "twin")
+	second := f.srv.AddTag(f.srv.WorkspaceGID, "twin")
+	// Each tag lists the same two tasks. Every appearance counts before deduplication.
+	for range 2 {
+		f.task(strings.Repeat("x", 2048), first, second)
+	}
+	for _, tc := range []struct {
+		name  string
+		limit *int
+		value int
+		want  error
+	}{
+		{"items", &maxItems, 3, errItemCeiling},
+		{"pages", &maxPages, 1, errPageCeiling},
+		{"bytes", &maxTotalBytes, 6 << 10, errByteCeiling},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func(old int) { *tc.limit = old }(*tc.limit)
+			*tc.limit = tc.value
+			got, err := f.drv.ListIssuesWithState(t.Context(), asanaForgeID, forge.ListIssuesOptions{Labels: []string{"twin"}})
+			if !errors.Is(err, tc.want) || len(got) != 0 {
+				t.Errorf("got %d issues and %v, want no issues and %v", len(got), err, tc.want)
+			}
+		})
 	}
 }
 
@@ -765,26 +844,23 @@ func TestAsanaIssueTextMappedIsAlwaysFalse(t *testing.T) {
 	} = f.drv
 }
 
-func TestAsanaWritesAreNotOfferedAndSendNothing(t *testing.T) {
-	ctx := context.Background()
+func TestAsanaUnsupportedOperations(t *testing.T) {
 	f := newAsanaFix(t)
+	f.task("kept")
+	iid := asanaList2(t, f, forge.ListIssuesOptions{})[0].Issue.IID
 	f.srv.ResetRequests()
-	errs := map[string]error{}
-	errs["ensure"] = f.drv.EnsureLabels(ctx, asanaForgeID, []forge.Label{{Name: "x"}})
-	_, errs["create"] = f.drv.CreateIssue(ctx, asanaForgeID, "t", "d", nil)
-	errs["labels"] = f.drv.UpdateIssueLabels(ctx, asanaForgeID, 1, []string{"a"}, nil)
-	errs["move"] = f.drv.MoveToColumn(ctx, asanaForgeID, 1, forge.ColumnMove{Column: "Doing"})
-	errs["description"] = f.drv.UpdateIssueDescription(ctx, asanaForgeID, 1, "x")
-	errs["state"] = f.drv.SetIssueState(ctx, asanaForgeID, 1, forge.StateClosed)
-	_, errs["events"] = f.drv.ListIssueLabelEvents(ctx, asanaForgeID, 1)
-	_, errs["note"] = f.drv.CreateIssueNote(ctx, asanaForgeID, 1, "x")
-	for name, err := range errs {
-		if !errors.Is(err, issuesource.ErrIssueWriteNotOffered) {
-			t.Errorf("%s: %v, want ErrIssueWriteNotOffered", name, err)
-		}
+	err := f.drv.UpdateIssueDescription(t.Context(), asanaForgeID, iid, "replacement")
+	if !errors.Is(err, issuesource.ErrIssueWriteNotOffered) {
+		t.Errorf("update description: %v", err)
 	}
-	if n := len(f.srv.Requests()); n != 0 {
-		t.Errorf("%d requests sent by writes that are not offered", n)
+	_, err = f.drv.ListIssueLabelEvents(t.Context(), asanaForgeID, iid)
+	if !errors.Is(err, issuesource.ErrIssueWriteNotOffered) {
+		t.Errorf("label events: %v", err)
+	}
+	for _, r := range f.srv.Requests() {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected write: %+v", r)
+		}
 	}
 }
 
@@ -803,7 +879,7 @@ func TestAsanaListLabels(t *testing.T) {
 	for _, l := range got {
 		names = append(names, l.Name)
 	}
-	if !slices.Equal(names, []string{"uzi", "bug"}) {
+	if !slices.Equal(names, []string{"uzi", "bug", "twin"}) {
 		t.Errorf("labels = %v", names)
 	}
 	if _, err := f.drv.ListLabels(ctx, asanaForgeID+1); !errors.Is(err, ErrProjectMismatch) {

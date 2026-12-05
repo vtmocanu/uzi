@@ -100,7 +100,7 @@ func TestIssueTrackerConfigRoute(t *testing.T) {
 		if err := json.Unmarshal(m["allowed_base_urls"], &urls); err != nil || !slices.Equal(urls, []string{"https://tracker.example.test"}) {
 			t.Errorf("allowed_base_urls = %s (%v)", m["allowed_base_urls"], err)
 		}
-		if err := json.Unmarshal(m["kinds"], &kinds); err != nil || !slices.Contains(kinds, "youtrack") {
+		if err := json.Unmarshal(m["kinds"], &kinds); err != nil || !slices.Equal(kinds, []string{"youtrack", "asana"}) {
 			t.Errorf("kinds = %s (%v)", m["kinds"], err)
 		}
 	})

@@ -1,6 +1,7 @@
 package issuetrackertest
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -17,11 +18,16 @@ type Subject struct {
 	IssueTracker forge.IssueTracker
 	// ProjectID is passed as the projectID argument of every call.
 	ProjectID int64
+	// HumanAuthor names the seeded commenter when the tracker identifies authors by ID.
+	HumanAuthor string
+	// NoDescriptionUpdate means the tracker preserves a rich-text body it cannot edit.
+	NoDescriptionUpdate bool
 	// SeedHumanComment adds a comment by username on issue iid, bypassing the
 	// IssueTracker under test.
 	SeedHumanComment func(t *testing.T, iid int64, username, body string)
 	// SeedLabelEvent records that username added ("add") or removed ("remove")
-	// label on issue iid, bypassing the IssueTracker under test.
+	// label on issue iid, bypassing the IssueTracker under test. Nil for trackers
+	// that do not offer label events.
 	SeedLabelEvent func(t *testing.T, iid int64, action, label, username string)
 	// SeedDeletedComment adds a comment that the issue tracker reports as
 	// deleted. Nil means the implementation has no such comment.
@@ -115,7 +121,10 @@ func RunContract(t *testing.T, newSubject func(t *testing.T) Subject) {
 		{"EnsureLabelsIsIdempotent", caseEnsureLabels},
 		{"CreateIssueRoundTrips", caseCreateIssue},
 		{"ListIssuesFilters", caseListIssues},
-		{"UpdateLabelsAndDescription", caseUpdate},
+		{"UpdateLabelsAndDescription", func(t *testing.T, c *contract) {
+			t.Run("Labels", func(t *testing.T) { caseUpdateLabels(t, c) })
+			t.Run("Description", func(t *testing.T) { caseUpdateDescription(t, c) })
+		}},
 		{"MoveToColumnMovesTheIssue", caseMoveToColumn},
 		{"SetIssueStateClosesAndReopens", caseSetState},
 		{"CommentsOldestFirst", caseComments},
@@ -276,20 +285,28 @@ func caseListIssues(t *testing.T, c *contract) {
 	}
 }
 
-func caseUpdate(t *testing.T, c *contract) {
+func caseUpdateLabels(t *testing.T, c *contract) {
 	l1, l2 := unique("contract-label"), unique("contract-label")
 	c.ensure(t, l1, l2)
 	issue := c.create(t, "before", l1)
 	if err := c.IssueTracker.UpdateIssueLabels(c.ctx, c.ProjectID, issue.IID, []string{l2}, []string{l1}); err != nil {
 		t.Fatalf("UpdateIssueLabels: %v", err)
 	}
-	if err := c.IssueTracker.UpdateIssueDescription(c.ctx, c.ProjectID, issue.IID, "after"); err != nil {
-		t.Fatalf("UpdateIssueDescription: %v", err)
-	}
 	got := c.get(t, issue.IID)
 	if !sameSet(got.Labels, []string{l2}) {
 		t.Errorf("Labels = %v, want only %v", got.Labels, l2)
 	}
+}
+
+func caseUpdateDescription(t *testing.T, c *contract) {
+	if c.NoDescriptionUpdate {
+		t.Skip("description updates are not offered")
+	}
+	issue := c.create(t, "before")
+	if err := c.IssueTracker.UpdateIssueDescription(c.ctx, c.ProjectID, issue.IID, "after"); err != nil {
+		t.Fatalf("UpdateIssueDescription: %v", err)
+	}
+	got := c.get(t, issue.IID)
 	if got.Description != "after" {
 		t.Errorf("Description = %q, want after", got.Description)
 	}
@@ -370,7 +387,8 @@ func caseSetState(t *testing.T, c *contract) {
 func caseComments(t *testing.T, c *contract) {
 	issue := c.create(t, "comments")
 	human, note := unique("human comment"), unique("bot note")
-	c.SeedHumanComment(t, issue.IID, "alice", human)
+	author := cmp.Or(c.HumanAuthor, "alice")
+	c.SeedHumanComment(t, issue.IID, author, human)
 	created, err := c.IssueTracker.CreateIssueNote(c.ctx, c.ProjectID, issue.IID, note)
 	if err != nil {
 		t.Fatalf("CreateIssueNote: %v", err)
@@ -393,8 +411,8 @@ func caseComments(t *testing.T, c *contract) {
 		switch cm.Body {
 		case human:
 			humanAt = i
-			if cm.AuthorUsername != "alice" {
-				t.Errorf("human comment author = %q, want alice", cm.AuthorUsername)
+			if cm.AuthorUsername != author {
+				t.Errorf("human comment author = %q, want %q", cm.AuthorUsername, author)
 			}
 		case note:
 			noteAt = i
@@ -422,6 +440,9 @@ func caseComments(t *testing.T, c *contract) {
 }
 
 func caseLabelEvents(t *testing.T, c *contract) {
+	if c.SeedLabelEvent == nil {
+		t.Skip("label events are not offered")
+	}
 	label := unique("contract-label")
 	c.ensure(t, label)
 	issue := c.create(t, "events")

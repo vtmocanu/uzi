@@ -24,13 +24,18 @@
 //   ?mock=issue-tracker-allowlist-empty → no allowed base URL and no connection
 
 import type {
+  IssueTrackerConfig,
   IssueTrackerConnection,
   IssueTrackerLinkRequest,
+  IssueTrackerState,
   IssueTrackerStateMapping,
 } from "../../lib/api";
 import { ApiError } from "../../lib/apiError";
 import {
   issueTrackerScenario,
+  mockAsanaProject,
+  mockAsanaStates,
+  mockAsanaTag,
   mockIssueTrackerConfig,
   mockIssueTrackerConnection,
   mockIssueTrackerProjects,
@@ -54,10 +59,9 @@ const stateMappings = new Map<string, IssueTrackerStateMapping>();
 if (scenario === "issue-tracker-linked" || scenario === "issue-tracker-state-machine") stateMappings.set(mockLinkedRepo.id, cloneMapping(mockLinkedMapping));
 if (scenario === "issue-tracker-unmapped") stateMappings.set(mockLinkedRepo.id, cloneMapping(mockUnmappedMapping));
 
-const config = {
-  allowed_base_urls: scenario === "issue-tracker-allowlist-empty" ? [] : [...mockIssueTrackerConfig.allowed_base_urls],
-  kinds: [...mockIssueTrackerConfig.kinds],
-};
+const config: IssueTrackerConfig = scenario === "issue-tracker-allowlist-empty"
+  ? { ...mockIssueTrackerConfig, allowed_base_urls: [], base_urls_by_kind: {} }
+  : mockIssueTrackerConfig;
 
 function findRepo(id: string) {
   const r = repos.find((x) => x.id === id);
@@ -76,9 +80,9 @@ function cloneMapping(m: IssueTrackerStateMapping): IssueTrackerStateMapping {
 }
 
 // checkMapping mirrors the server's validateMappingShape and checkMappingStates (the
-// project's States are mockIssueTrackerStates) and its board column check, in the
+// project's States come from the linked tracker) and its board column check, in the
 // server's order.
-function checkMapping(m: IssueTrackerStateMapping, columns: string[]) {
+function checkMapping(m: IssueTrackerStateMapping, columns: string[], states: IssueTrackerState[]) {
   const bad = (msg: string) => new ApiError(400, msg);
   const used = new Set([m.open_state]);
   if (used.has(m.closed_state)) throw bad("the open and the closed state must be different states");
@@ -95,7 +99,7 @@ function checkMapping(m: IssueTrackerStateMapping, columns: string[]) {
     used.add(c.state);
   }
   const find = (name: string) => {
-    const st = mockIssueTrackerStates.find((x) => x.name === name);
+    const st = states.find((x) => x.name === name);
     if (!st) throw bad(`the state ${JSON.stringify(name)} is not a state of the linked project`);
     return st;
   };
@@ -130,23 +134,38 @@ function findConnection(id: string): IssueTrackerConnection {
   return c;
 }
 
+function trackerData(id: string) {
+  return findConnection(id).kind === "asana"
+    ? { projects: [mockAsanaProject], tags: [mockAsanaTag], states: mockAsanaStates }
+    : { projects: mockIssueTrackerProjects, tags: mockIssueTrackerTags, states: mockIssueTrackerStates };
+}
+
 export const issueTrackersApi = {
   issueTrackerConfig: async () => {
     requireSession();
-    return delay({ allowed_base_urls: [...config.allowed_base_urls], kinds: [...config.kinds] });
+    return delay(structuredClone(config));
   },
   listIssueTrackerConnections: async () => {
     requireSession();
     return delay({ connections: connections.map((c) => ({ ...c })) });
   },
-  createIssueTrackerConnection: async (kind: string, baseUrl: string, token: string) => {
+  createIssueTrackerConnection: async (kind: string, baseUrl: string, token: string, workspaceId?: string) => {
     requireSession();
     if (!config.kinds.includes(kind)) {
-      throw new ApiError(400, "unsupported issue tracker kind; supported values: youtrack");
+      throw new ApiError(400, `unsupported issue tracker kind; supported values: ${config.kinds.join(", ")}`);
     }
     if (token.trim() === "") throw new ApiError(400, "a token is required");
     if (!config.allowed_base_urls.includes(baseUrl)) {
       throw new ApiError(400, "base URL is not in the allowed issue tracker list");
+    }
+    if (!config.base_urls_by_kind[kind]?.includes(baseUrl)) {
+      throw new ApiError(400, "base URL is not valid for this issue tracker kind");
+    }
+    if (workspaceId && kind !== "asana") {
+      throw new ApiError(400, "this issue tracker has no workspaces; leave the workspace out");
+    }
+    if (workspaceId && workspaceId !== "12") {
+      throw new ApiError(400, "issuetracker: the account does not belong to that workspace");
     }
     const now = new Date().toISOString();
     // Reconnecting with the same base URL replaces the token on the existing row.
@@ -160,6 +179,7 @@ export const issueTrackersApi = {
       id: `itc-${Date.now()}`,
       kind,
       base_url: baseUrl,
+      ...(kind === "asana" && { workspace_id: "12", account_id: "34" }),
       created_at: now,
       last_verified_at: now,
     };
@@ -180,13 +200,11 @@ export const issueTrackersApi = {
   },
   listIssueTrackerProjects: async (id: string) => {
     requireSession();
-    findConnection(id);
-    return delay({ projects: mockIssueTrackerProjects.map((p) => ({ ...p })) }, 350);
+    return delay({ projects: trackerData(id).projects.map((p) => ({ ...p })) }, 350);
   },
   listIssueTrackerTags: async (id: string) => {
     requireSession();
-    findConnection(id);
-    return delay({ tags: structuredClone(mockIssueTrackerTags) }, 350);
+    return delay({ tags: structuredClone(trackerData(id).tags) }, 350);
   },
   linkRepoToIssueTracker: async (repoId: string, body: IssueTrackerLinkRequest) => {
     requireSession();
@@ -202,10 +220,10 @@ export const issueTrackersApi = {
         "only a repo that has never been enabled can be linked to an issue tracker; this one was enabled before",
       );
     }
-    findConnection(body.connection_id);
-    const project = mockIssueTrackerProjects.find((p) => p.id === body.project_id);
+    const { projects, tags } = trackerData(body.connection_id);
+    const project = projects.find((p) => p.id === body.project_id);
     if (!project) throw new ApiError(400, "project not found among the projects this connection can see");
-    const tag = mockIssueTrackerTags.find((t) => t.id === body.tag_id);
+    const tag = tags.find((t) => t.id === body.tag_id);
     if (!tag) throw new ApiError(400, "tag not found among the tags this connection's account can see");
     if (!tag.account_can_apply) {
       throw new ApiError(
@@ -241,12 +259,14 @@ export const issueTrackersApi = {
   getIssueTrackerStates: async (repoId: string) => {
     requireSession();
     const r = linkedRepo(repoId);
-    if (scenario === "issue-tracker-state-machine") throw new ApiError(409, mockStateMachineRefusal);
+    if (scenario === "issue-tracker-state-machine" && r.issue_tracker_link?.project_short_name === mockStateMachineProject) {
+      throw new ApiError(409, mockStateMachineRefusal);
+    }
     const saved = stateMappings.get(r.id);
     return delay(
       {
         mapping: saved ? cloneMapping(saved) : null,
-        states: mockIssueTrackerStates.map((st) => ({ ...st })),
+        states: trackerData(r.issue_tracker_link!.connection_id).states.map((st) => ({ ...st })),
       },
       350,
     );
@@ -255,7 +275,7 @@ export const issueTrackersApi = {
     requireSession();
     const r = linkedRepo(repoId);
     const columns = (state.boards.get(r.id)?.columns ?? []).map((c) => c.label_name);
-    checkMapping(mapping, columns);
+    checkMapping(mapping, columns, trackerData(r.issue_tracker_link!.connection_id).states);
     stateMappings.set(r.id, cloneMapping(mapping));
     return delay({ mapping: cloneMapping(mapping) }, 400);
   },

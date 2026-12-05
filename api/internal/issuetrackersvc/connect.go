@@ -16,7 +16,7 @@ import (
 // Connect verifies a token against the issue tracker and stores it sealed for
 // the user, creating the connection or rotating the existing one for the same
 // (user, kind, base URL). The order is fixed: kind, token presence, token shape
-// (issuetracker.ValidateToken), strict base URL, allowlist, driver build, token
+// (issuetracker.ValidateToken), strict base URL, allowlist and kind binding, driver build, token
 // verification, account check, seal, upsert. A refused base URL never reaches the driver factory, so no outbound
 // request or token use happens for it. The token is trimmed of surrounding
 // whitespace, and it appears in no returned error or log line.
@@ -54,8 +54,8 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, kind, baseURL, 
 	if err != nil {
 		return Connection{}, &Error{Kind: KindBadRequest, Message: err.Error()}
 	}
-	if !s.allowed(norm) {
-		return Connection{}, &Error{Kind: KindBadRequest, Message: "base URL is not in the allowed issue tracker list"}
+	if err := s.checkAllowedBaseURL(parsedKind, norm); err != nil {
+		return Connection{}, err
 	}
 
 	d, err := s.newDriver(parsedKind, issuetracker.Options{BaseURL: norm, Token: token, Workspace: workspace})

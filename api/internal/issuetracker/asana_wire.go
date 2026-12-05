@@ -25,16 +25,21 @@ type asMembership struct {
 }
 
 type asTask struct {
-	GID          string         `json:"gid"`
-	Name         string         `json:"name"`
-	Notes        string         `json:"notes"`
-	Completed    bool           `json:"completed"`
-	ModifiedAt   string         `json:"modified_at"`
-	PermalinkURL string         `json:"permalink_url"`
-	CreatedBy    *asRef         `json:"created_by"`
-	Workspace    *asRef         `json:"workspace"`
-	Memberships  []asMembership `json:"memberships"`
-	Tags         []asRef        `json:"tags"`
+	GID             string         `json:"gid"`
+	ResourceSubtype string         `json:"resource_subtype"`
+	Name            string         `json:"name"`
+	Notes           string         `json:"notes"`
+	Completed       *bool          `json:"completed"`
+	ModifiedAt      string         `json:"modified_at"`
+	PermalinkURL    string         `json:"permalink_url"`
+	CreatedBy       *asRef         `json:"created_by"`
+	Workspace       *asRef         `json:"workspace"`
+	Memberships     []asMembership `json:"memberships"`
+	Tags            []asRef        `json:"tags"`
+}
+
+func (t asTask) isCompleted() bool {
+	return t.Completed != nil && *t.Completed
 }
 
 type asStory struct {
@@ -43,6 +48,11 @@ type asStory struct {
 	CreatedAt       string `json:"created_at"`
 	CreatedBy       *asRef `json:"created_by"`
 	Text            string `json:"text"`
+}
+
+type asTag struct {
+	asRef
+	Workspace *asRef `json:"workspace"`
 }
 
 type asProject struct {

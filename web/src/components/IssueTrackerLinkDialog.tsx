@@ -104,6 +104,7 @@ export function IssueTrackerLinkDialog({
   const tag = tags.state === "ok" ? (tags.items.find((t) => t.id === tagId) ?? null) : null;
   const accountLogin = connection ? maskUsername(stripUnsafeChars(connection.account_login), "bot", demo) : "";
   const showLogin = (login: string) => maskUsername(login, "human", demo);
+  const workspaceTags = connection?.kind === "asana";
   const tagUsable = tag !== null && tag.account_can_apply && tag.others_can_apply;
   const canLink = !linking && connection !== null && projectId !== "" && tagUsable && confirmed;
 
@@ -119,7 +120,7 @@ export function IssueTrackerLinkDialog({
       });
       onLinked(link, connection);
     } catch (err) {
-      // Every selection and the confirmation stay, so a fix in YouTrack is one retry.
+      // Every selection and the confirmation stay, so a fix in the tracker is one retry.
       setLinkError(stripUnsafeChars(errorMessage(err, "Link failed")));
       setLinking(false);
     }
@@ -235,14 +236,14 @@ export function IssueTrackerLinkDialog({
                     {tags.state === "ok" &&
                       tags.items.map((t) => (
                         <option key={t.id} value={t.id}>
-                          {stripUnsafeChars(t.name)} (owner {showLogin(stripUnsafeChars(t.owner.login))})
+                          {stripUnsafeChars(t.name)} ({workspaceTags ? stripUnsafeChars(t.id) : `owner ${showLogin(stripUnsafeChars(t.owner.login))}`})
                         </option>
                       ))}
                   </Select>
                 )}
               </Field>
 
-              {tag && <TagSharing tag={tag} accountLogin={accountLogin} showLogin={showLogin} />}
+              {tag && <TagSharing tag={tag} workspaceTags={workspaceTags} accountLogin={accountLogin} showLogin={showLogin} />}
 
               {/* The commitment: what cannot be undone, and what uzi cannot check. */}
               <div className="space-y-2 rounded-lg border border-warn/40 bg-warn/5 px-3 py-3 text-sm">
@@ -289,27 +290,35 @@ export function IssueTrackerLinkDialog({
 // A verdict that fails says what to change in YouTrack.
 function TagSharing({
   tag,
+  workspaceTags,
   accountLogin,
   showLogin,
 }: {
   tag: IssueTrackerTag;
+  workspaceTags: boolean;
   accountLogin: string;
   showLogin: (login: string) => string;
 }) {
   return (
     <section aria-label={`Who can apply ${stripUnsafeChars(tag.name)}`} className="rounded-lg border border-edge bg-raised/30">
-      <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1.5 px-3 py-3 text-sm">
-        <dt className="text-muted">Owner</dt>
-        <dd className="break-words text-fg">{showLogin(stripUnsafeChars(tag.owner.login))}</dd>
-        <dt className="text-muted">Can see it</dt>
-        <dd className="break-words text-fg">{describeSharing(tag.read, showLogin)}</dd>
-        <dt className="text-muted">Can apply it</dt>
-        <dd className="break-words text-fg">{describeSharing(tag.use, showLogin)}</dd>
-      </dl>
+      {workspaceTags ? (
+        <p className="px-3 py-3 text-sm">Workspace members can apply Asana tags.</p>
+      ) : (
+        <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1.5 px-3 py-3 text-sm">
+          <dt className="text-muted">Owner</dt>
+          <dd className="break-words text-fg">{showLogin(stripUnsafeChars(tag.owner.login))}</dd>
+          <dt className="text-muted">Can see it</dt>
+          <dd className="break-words text-fg">{describeSharing(tag.read, showLogin)}</dd>
+          <dt className="text-muted">Can apply it</dt>
+          <dd className="break-words text-fg">{describeSharing(tag.use, showLogin)}</dd>
+        </dl>
+      )}
       <ul className="space-y-2 border-t border-edge px-3 py-3 text-sm">
         <Verdict ok={tag.account_can_apply}>
           {tag.account_can_apply ? (
             <>The connection&apos;s account, {accountLogin}, can apply this tag.</>
+          ) : workspaceTags ? (
+            <>The connection&apos;s account cannot apply this tag. Choose another workspace tag.</>
           ) : (
             <>
               The connection&apos;s account, {accountLogin}, cannot apply this tag. In YouTrack, share the tag&apos;s
@@ -320,6 +329,8 @@ function TagSharing({
         <Verdict ok={tag.others_can_apply}>
           {tag.others_can_apply ? (
             <>People other than {accountLogin} can apply it, so they can start work by tagging an issue.</>
+          ) : workspaceTags ? (
+            <>Other members cannot apply this tag. Choose another workspace tag.</>
           ) : (
             <>
               Nobody other than {accountLogin} can apply it, so nobody could start work by tagging an issue. In

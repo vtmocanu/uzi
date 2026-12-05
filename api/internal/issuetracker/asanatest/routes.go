@@ -17,6 +17,13 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("GET "+prefix+"/tags/{gid}/tasks", s.listTagTasks)
 	mux.HandleFunc("GET "+prefix+"/tasks/{gid}", s.getTask)
 	mux.HandleFunc("GET "+prefix+"/tasks/{gid}/stories", s.listStories)
+	mux.HandleFunc("POST "+prefix+"/tasks", s.createTask)
+	mux.HandleFunc("PUT "+prefix+"/tasks/{gid}", s.completeTask)
+	mux.HandleFunc("POST "+prefix+"/sections/{gid}/addTask", s.addToSection)
+	mux.HandleFunc("POST "+prefix+"/tags", s.createTag)
+	mux.HandleFunc("POST "+prefix+"/tasks/{gid}/addTag", s.addTag)
+	mux.HandleFunc("POST "+prefix+"/tasks/{gid}/removeTag", s.removeTag)
+	mux.HandleFunc("POST "+prefix+"/tasks/{gid}/stories", s.createStory)
 	return mux
 }
 
@@ -162,14 +169,18 @@ func (s *Server) listStories(w http.ResponseWriter, r *http.Request) {
 		if st.task != g {
 			continue
 		}
-		var by any
-		if st.createdBy != "" {
-			by = ref(st.createdBy, s.m.userName(st.createdBy))
-		}
-		items = append(items, map[string]any{
-			"gid": st.gid, "resource_subtype": st.subtype, "text": st.text, "created_by": by,
-			"created_at": st.createdAt.Format("2006-01-02T15:04:05.000Z"),
-		})
+		items = append(items, s.storyJSON(st))
 	}
 	page(w, r, items)
+}
+
+func (s *Server) storyJSON(st storyRec) map[string]any {
+	var by any
+	if st.createdBy != "" {
+		by = ref(st.createdBy, s.m.userName(st.createdBy))
+	}
+	return map[string]any{
+		"gid": st.gid, "resource_subtype": st.subtype, "text": st.text, "created_by": by,
+		"created_at": st.createdAt.Format("2006-01-02T15:04:05.000Z"),
+	}
 }

@@ -50,11 +50,7 @@ func (a *asana) workspaceTags(ctx context.Context) ([]asRef, error) {
 	if err := a.requireWorkspace(); err != nil {
 		return nil, err
 	}
-	type tagWire struct {
-		asRef
-		Workspace *asRef `json:"workspace"`
-	}
-	wire, err := asanaList[tagWire](ctx, a, []string{"tags"}, url.Values{
+	wire, err := asanaList[asTag](ctx, a, []string{"tags"}, url.Values{
 		"workspace":  {a.workspace},
 		"opt_fields": {"gid,name,workspace.gid"},
 	})
@@ -91,43 +87,8 @@ func (a *asana) ListTags(ctx context.Context) ([]Tag, error) {
 	return out, nil
 }
 
-// resolveTagGIDs maps label names to tag gids without creating any (PRD #4765 A6). The
-// eligibility name is the stored eligibility tag's gid, whatever other tag carries the
-// name. Any other name is the workspace tag that bears it, only when exactly one does: a
-// name two tags share cannot be told apart, so it is left out of the result.
-func (a *asana) resolveTagGIDs(ctx context.Context, names []string) (map[string]string, error) {
-	ids := make(map[string]string, len(names))
-	var others []string
-	for _, n := range names {
-		if n == a.eligibility.Name {
-			ids[n] = a.eligibility.ID
-		} else {
-			others = append(others, n)
-		}
-	}
-	if len(others) == 0 {
-		return ids, nil
-	}
-	tags, err := a.workspaceTags(ctx)
-	if err != nil {
-		return nil, err
-	}
-	byName := map[string][]string{}
-	for _, t := range tags {
-		if t.GID != a.eligibility.ID && t.Name != a.eligibility.Name {
-			byName[t.Name] = append(byName[t.Name], t.GID)
-		}
-	}
-	for _, n := range others {
-		if g := byName[n]; len(g) == 1 {
-			ids[n] = g[0]
-		}
-	}
-	return ids, nil
-}
-
 // ListLabels implements forge.IssueTracker: the stored eligibility name first, then the
-// workspace tags uzi can address by name (a name borne by one tag only), each once.
+// ordinary workspace labels, once per usable name.
 func (a *asana) ListLabels(ctx context.Context, projectID int64) ([]forge.Label, error) {
 	if err := a.requireProject(projectID); err != nil {
 		return nil, err
@@ -136,14 +97,10 @@ func (a *asana) ListLabels(ctx context.Context, projectID int64) ([]forge.Label,
 	if err != nil {
 		return nil, err
 	}
-	count := map[string]int{}
-	for _, t := range tags {
-		count[t.Name]++
-	}
 	out := []forge.Label{{Name: a.eligibility.Name}}
 	seen := map[string]bool{a.eligibility.Name: true}
 	for _, t := range tags {
-		if t.GID == a.eligibility.ID || seen[t.Name] || count[t.Name] != 1 || labelNameProblem(t.Name) {
+		if t.GID == a.eligibility.ID || seen[t.Name] || labelNameProblem(t.Name) {
 			continue
 		}
 		seen[t.Name] = true
@@ -170,6 +127,9 @@ func (a *asana) sections(ctx context.Context, projectID string) ([]asRef, error)
 	}, &p)
 	if err != nil {
 		return nil, err
+	}
+	if p.Data.GID != projectID {
+		return nil, a.fail("asana: project read back under a different id")
 	}
 	if p.Data.Workspace == nil || p.Data.Workspace.GID != a.workspace {
 		return nil, a.red.sentinel(ErrWorkspaceMismatch, 0, "project")
@@ -224,6 +184,10 @@ func (a *asana) CheckStateField(ctx context.Context, project ProjectRef) error {
 	if err != nil {
 		return err
 	}
+	return a.checkSectionNames(secs)
+}
+
+func (a *asana) checkSectionNames(secs []asRef) error {
 	seen := map[string]bool{}
 	for _, s := range secs {
 		if stateNameProblem(s.Name) {

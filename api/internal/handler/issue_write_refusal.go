@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -61,7 +62,7 @@ func writeIssueWriteNotOffered(w http.ResponseWriter, err error) bool {
 
 // writeLinkedMoveError answers a failed card move or State write on a repo linked
 // to an issue tracker (PRD #4173 M5) and reports whether it did. A column or State
-// the driver refused before any write is a 409, and a moved-away issue is a 404
+// the driver refused is a 409, and a moved-away issue is a 404
 // (D10); an issue whose State field is run by a state machine is a 409 with the link's
 // project named, and so is one whose State field uzi cannot read as a plain one; an
 // issue the issue tracker shows as resolved is a 409 too, refused after the reads and
@@ -77,7 +78,7 @@ func writeLinkedMoveError(w http.ResponseWriter, err error, projectShort string)
 	case errors.Is(err, issuetracker.ErrStateFieldUnreadable):
 		httpx.Error(w, http.StatusConflict, issuetrackersvc.StateFieldUnreadableRefusal(projectShort, err))
 	case errors.Is(err, issuetracker.ErrStateNotAllowed):
-		httpx.Error(w, http.StatusConflict, "the target issue tracker State is not allowed for this move")
+		httpx.Error(w, http.StatusConflict, cmp.Or(issuetracker.RemedyOf(err), "the target issue tracker State is not allowed for this move"))
 	case errors.Is(err, issuetracker.ErrStateMappingUnset):
 		httpx.Error(w, http.StatusConflict, "the open and closed issue tracker States are not set for this repo")
 	case forgesvc.LinkedIssueResolved(err):

@@ -42,6 +42,20 @@ describe("cross-check history HTTP contract", () => {
   });
 });
 
+it("sends a workspace_id only when the issue tracker connect request names one", async () => {
+  const post = vi.fn(async (_url: string, _init?: RequestInit) => fakeResponse(201, {}));
+  vi.stubGlobal("fetch", post);
+  vi.stubGlobal("document", { cookie: "" });
+  const base = "https://tracker.example.test";
+  await api.createIssueTrackerConnection("asana", base, "test", "w-34");
+  await api.createIssueTrackerConnection("asana", base, "test");
+  const bodies = post.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+  expect(bodies).toEqual([
+    { kind: "asana", base_url: base, token: "test", workspace_id: "w-34" },
+    { kind: "asana", base_url: base, token: "test" },
+  ]);
+});
+
 describe("vault lifecycle HTTP request contract", () => {
   it.each(["login password", "chosen OIDC passphrase"])(
     "enables protection with the password field, cookies and CSRF: %s",

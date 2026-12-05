@@ -1,5 +1,5 @@
 // Package asanatest is an in-process HTTPS fake of the Asana REST API, modelling only the
-// read routes the issuetracker Asana driver uses (PRD #4765 A2). It honours opt_fields (a
+// routes the issuetracker Asana driver uses (PRD #4765). It honours opt_fields (a
 // field the driver did not ask for is not in the answer, as on the real API), pages with
 // next_page.offset cursors, answers 429 with Retry-After on demand, and models what the
 // driver has to be careful about: a task in several projects and sections, two sections
@@ -10,8 +10,10 @@
 package asanatest
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -67,7 +69,7 @@ func NewServer(t testing.TB) *Server {
 	s := &Server{
 		t:     t,
 		m:     newModel(),
-		Token: strings.Join([]string{"2/", "1200000000000000/", "fixture:", "Yk3mQ8vR2xTn5Lw7"}, ""),
+		Token: strings.Join([]string{"2/", "101/", "fixture:", "Yk3mQ8vR2xTn5Lw7"}, ""),
 	}
 	s.WorkspaceGID = s.m.addWorkspace("Main workspace")
 	s.UserGID = s.m.addUser("Bot User", "bot@example.com")
@@ -83,6 +85,25 @@ func NewServer(t testing.TB) *Server {
 			t.Errorf("asanatest: requests reached routes the fake does not model:\n  %s", strings.Join(s.unmodelled, "\n  "))
 		}
 	})
+	return s
+}
+
+// NewOriginServer serves the documented Asana origin to production drivers in serial
+// service tests. Their cloned HTTP transports dial only this loopback TLS listener,
+// including when a regression sends a request to an unexpected host.
+func NewOriginServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewServer(t)
+	addr := s.Listener.Addr().(*net.TCPAddr)
+	tr := s.Client().Transport.(*http.Transport)
+	tr.TLSClientConfig.ServerName = addr.IP.String()
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, addr.String())
+	}
+	saved := http.DefaultTransport
+	http.DefaultTransport = tr
+	t.Cleanup(func() { http.DefaultTransport = saved })
+	s.URL = "https://app.asana.com"
 	return s
 }
 

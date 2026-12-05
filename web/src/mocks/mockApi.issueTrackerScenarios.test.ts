@@ -34,7 +34,7 @@ afterEach(() => {
 describe("issue tracker demo scenarios", () => {
   it("issue-tracker-none: no connection, so the link dialog says to connect one first", async () => {
     const api = await load("issue-tracker-none");
-    expect((await api.issueTrackerConfig()).allowed_base_urls).toEqual(["https://youtrack.example.com"]);
+    expect((await api.issueTrackerConfig()).allowed_base_urls).toEqual(["https://youtrack.example.com", "https://app.asana.com"]);
     expect((await api.listIssueTrackerConnections()).connections).toEqual([]);
     const { repos } = await api.listProjects("conn-1");
     expect(repos.filter((r) => r.issue_tracker_linkable).map((r) => r.id)).toEqual([LINKABLE]);
@@ -157,7 +157,7 @@ describe("issue tracker demo scenarios", () => {
 
   it("issue-tracker-allowlist-empty: no allowed base URL, no connection, and connecting is refused", async () => {
     const api = await load("issue-tracker-allowlist-empty");
-    expect(await api.issueTrackerConfig()).toEqual({ allowed_base_urls: [], kinds: ["youtrack"] });
+    expect(await api.issueTrackerConfig()).toEqual({ allowed_base_urls: [], kinds: ["youtrack", "asana"], base_urls_by_kind: {} });
     expect((await api.listIssueTrackerConnections()).connections).toEqual([]);
     const token = ["perm", "bW9jaw", "not-a-real-token"].join(":");
     const err = await refusal(api.createIssueTrackerConnection("youtrack", "https://youtrack.example.com", token));

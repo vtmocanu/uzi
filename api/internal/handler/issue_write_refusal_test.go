@@ -13,6 +13,26 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/issuetrackersvc"
 )
 
+func TestWriteLinkedMoveErrorStateNotAllowed(t *testing.T) {
+	const remedy = "Manage this Approval task in Asana."
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{issuetracker.ErrStateNotAllowed, "the target issue tracker State is not allowed for this move"},
+		{fmt.Errorf("move: %w", issuetracker.WithRemedy(issuetracker.ErrStateNotAllowed, remedy)), remedy},
+	} {
+		rr := httptest.NewRecorder()
+		if !writeLinkedMoveError(rr, tc.err, "UZI") || rr.Code != http.StatusConflict {
+			t.Fatalf("state refusal: status = %d, want 409", rr.Code)
+		}
+		var body struct{ Error string }
+		if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil || body.Error != tc.want {
+			t.Errorf("message = %q, want %q, err = %v", body.Error, tc.want, err)
+		}
+	}
+}
+
 // The state-machine refusal is also what forgesvc.ColumnMoveRefused matches, so its case must
 // come first: a 409 with the project named, never the "map this column" hint.
 func TestWriteLinkedMoveErrorStateMachineIs409WithTheProjectNamed(t *testing.T) {
