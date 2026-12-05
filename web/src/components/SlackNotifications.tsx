@@ -189,7 +189,7 @@ const PREF_ROWS: { key: ClassPrefKey; label: string; hint: string; options: Pref
 ];
 
 // Automation's options on a server that knows the daily digest, in the order the design mock
-// shows them (prds/mockups/4845-slack-live-run-card.html).
+// shows them (the PRD #4845 design mock).
 const AUTOMATION_WITH_DIGEST: PrefOption[] = [
   { value: "ping", label: "Ping me" },
   { value: "digest_only", label: "Digest only" },

@@ -681,22 +681,59 @@ WHERE n.id = @id::uuid AND n.user_id = @user_id::uuid;
 -- rendered message carries (the decision rows it lists, the overflow count and the id of the
 -- overflow row that count was read from; NULL id only with a zero count). Returns the rows
 -- changed: 0 = the claim moved (recovery resolved it, another owner holds it): the caller aborts
+-- With @fence_digest (the digest path only; a quiet summary passes false), the transition is also
+-- fenced on the owner's digest settings the caller last read: digest_at, digest_set_at and the
+-- fenced Slack zone (the GetSlackNotifyContext CASE) must still equal @fence_digest_at,
+-- @fence_digest_set_at and @fence_tz. The settings and user rows are locked FOR SHARE (settings
+-- first, the documented lock order), so a save cannot commit between the check and the write. A
+-- mismatch changes nothing; the caller then releases the claim unsent.
 -- without posting.
+WITH pf AS (
+    SELECT p.user_id
+    FROM slack_scheduled_sends fs
+    JOIN slack_notify_prefs p ON p.user_id = fs.user_id
+    JOIN users u ON u.id = fs.user_id
+    WHERE fs.id = @id::uuid AND @fence_digest::boolean
+      AND p.digest_at IS NOT DISTINCT FROM sqlc.narg('fence_digest_at')::time
+      AND p.digest_set_at IS NOT DISTINCT FROM sqlc.narg('fence_digest_set_at')::timestamptz
+      AND COALESCE(CASE WHEN u.slack_tz_for_id = u.slack_resolved_id AND u.slack_link_confirmed_at IS NOT NULL
+                        THEN u.slack_tz END, '') = @fence_tz::text
+    FOR SHARE OF p, u
+)
 UPDATE slack_scheduled_sends
 SET state = 'sending', send_started_at = now(),
     listed_decisions = COALESCE(@listed_decisions::uuid[], '{}'::uuid[]), overflow_reported = @overflow_reported::int,
     overflow_item_id = sqlc.narg('overflow_item_id')::uuid
-WHERE id = @id::uuid AND state = 'claimed' AND owner_instance = @boot::uuid;
+WHERE id = @id::uuid AND state = 'claimed' AND owner_instance = @boot::uuid
+  AND (NOT @fence_digest::boolean OR EXISTS (SELECT 1 FROM pf));
 
 -- name: FinishSlackSendSkipped :one
 -- claimed -> skipped_empty or skipped_late (@state), fenced on the claim id, boot id and the
 -- claimed state. The owned rows are consumed (consumed_at, consumed_by) when @release is false and
 -- released (summary_claim_id NULL, no failure stamped) when it is true: a late digest releases its
 -- rows so the next digest can carry them. Returns fenced (0 or 1), consumed and released counts.
-WITH f AS (
+-- With @fence_digest (the digest path only; a quiet summary passes false), the transition is also
+-- fenced on the owner's digest settings the caller last read: digest_at, digest_set_at and the
+-- fenced Slack zone (the GetSlackNotifyContext CASE) must still equal @fence_digest_at,
+-- @fence_digest_set_at and @fence_tz. The settings and user rows are locked FOR SHARE (settings
+-- first, the documented lock order), so a save cannot commit between the check and the write. A
+-- mismatch changes nothing; the caller then releases the claim unsent.
+WITH pf AS (
+    SELECT p.user_id
+    FROM slack_scheduled_sends fs
+    JOIN slack_notify_prefs p ON p.user_id = fs.user_id
+    JOIN users u ON u.id = fs.user_id
+    WHERE fs.id = @id::uuid AND @fence_digest::boolean
+      AND p.digest_at IS NOT DISTINCT FROM sqlc.narg('fence_digest_at')::time
+      AND p.digest_set_at IS NOT DISTINCT FROM sqlc.narg('fence_digest_set_at')::timestamptz
+      AND COALESCE(CASE WHEN u.slack_tz_for_id = u.slack_resolved_id AND u.slack_link_confirmed_at IS NOT NULL
+                        THEN u.slack_tz END, '') = @fence_tz::text
+    FOR SHARE OF p, u
+), f AS (
     UPDATE slack_scheduled_sends s SET state = @state::text
     WHERE s.id = @id::uuid AND s.owner_instance = @boot::uuid AND s.state = 'claimed'
       AND @state::text IN ('skipped_empty', 'skipped_late')
+      AND (NOT @fence_digest::boolean OR EXISTS (SELECT 1 FROM pf))
     RETURNING s.id
 ), con AS (
     UPDATE slack_deferred_items d SET consumed_at = now(), consumed_by = f.id

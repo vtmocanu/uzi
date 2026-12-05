@@ -86,6 +86,17 @@ type digestSetting struct {
 	// setAt is when the time was last changed (digest_set_at); the zero time when the store holds
 	// none. A date whose due instant is not after it is never sent (the scheduler's rule).
 	setAt time.Time
+	// fence is the stored values this setting was read from, which the digest's transitions are
+	// fenced on (MarkSlackSendStarted, FinishSlackSendSkipped): a save in between refuses them.
+	fence digestFence
+}
+
+// digestFence is the stored digest settings a decision was made with: digest_at, digest_set_at and
+// the fenced Slack zone ("" = none, the UTC fallback), exactly as GetSlackNotifyContext returned them.
+type digestFence struct {
+	at    pgtype.Time
+	setAt pgtype.Timestamptz
+	tz    string
 }
 
 // notifyView is everything the notifier decides a post with, read once per drained event: the
@@ -180,7 +191,8 @@ func viewOfContext(row store.GetSlackNotifyContextRow) notifyView {
 		}
 	}
 	if row.DigestAt.Valid {
-		v.digest = digestSetting{on: true, atMin: minutesOf(row.DigestAt), loc: loc}
+		v.digest = digestSetting{on: true, atMin: minutesOf(row.DigestAt), loc: loc,
+			fence: digestFence{at: row.DigestAt, setAt: row.DigestSetAt, tz: row.FencedTz}}
 		if row.DigestSetAt.Valid {
 			v.digest.setAt = row.DigestSetAt.Time
 		}

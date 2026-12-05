@@ -1560,3 +1560,101 @@ func TestSlackDigestOffKeepsRecentCounterLiveDB(t *testing.T) {
 		}
 	}
 }
+
+// The digest transitions are fenced on the owner's digest settings (CodeRabbit on PR #5011): the
+// start and the skipped finishes apply only while digest_at, digest_set_at and the fenced zone still
+// equal what the caller decided with; a save that is open when they run makes them wait and then
+// refuse. A transition without the fence (the quiet summary) is unaffected.
+func TestSlackDigestTransitionsAreFencedOnSettingsLiveDB(t *testing.T) {
+	setAt := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	at := pgtype.Time{Microseconds: (8*60 + 30) * 60 * 1_000_000, Valid: true}
+	seed := func(t *testing.T) (*quietFx, uuid.UUID, store.ClaimAndOwnSlackSendRow) {
+		fx := newQuietFx(t)
+		u := fx.user(t)
+		fx.exec(t, `UPDATE users SET slack_tz = 'Europe/Bucharest', slack_tz_for_id = slack_resolved_id WHERE id = $1`, u)
+		fx.exec(t, `INSERT INTO slack_notify_prefs (user_id, digest_at, digest_set_at) VALUES ($1, '08:30', $2)`, u, setAt)
+		fx.seed(t, u, "digest", 2, "n")
+		return fx, u, fx.claimDigest(t, u, "2026-12-01")
+	}
+	match := store.MarkSlackSendStartedParams{FenceDigest: true, FenceDigestAt: at, FenceDigestSetAt: quietTS(setAt), FenceTz: "Europe/Bucharest"}
+	state := func(t *testing.T, fx *quietFx, id uuid.UUID) string {
+		return quietScalar[string](t, fx, `SELECT state FROM slack_scheduled_sends WHERE id = $1`, id)
+	}
+
+	t.Run("unchanged settings start", func(t *testing.T) {
+		fx, _, c := seed(t)
+		p := match
+		p.ID, p.Boot = c.ClaimID, fx.boot
+		if n, err := fx.q.MarkSlackSendStarted(fx.ctx, p); err != nil || n != 1 {
+			t.Fatalf("start under unchanged settings: n=%d err=%v", n, err)
+		}
+	})
+	for _, c := range []struct {
+		name, change string
+	}{
+		{"time changed", `UPDATE slack_notify_prefs SET digest_at = '09:00', digest_set_at = now() WHERE user_id = $1`},
+		{"digest turned off", `UPDATE slack_notify_prefs SET digest_at = NULL, digest_set_at = NULL WHERE user_id = $1`},
+		{"zone changed", `UPDATE users SET slack_tz = 'Asia/Kolkata' WHERE id = $1`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fx, u, cl := seed(t)
+			fx.exec(t, c.change, u)
+			p := match
+			p.ID, p.Boot = cl.ClaimID, fx.boot
+			if n, err := fx.q.MarkSlackSendStarted(fx.ctx, p); err != nil || n != 0 {
+				t.Fatalf("start after %s: n=%d err=%v, want refused", c.name, n, err)
+			}
+			for _, st := range []string{"skipped_empty", "skipped_late"} {
+				r, err := fx.q.FinishSlackSendSkipped(fx.ctx, store.FinishSlackSendSkippedParams{
+					State: st, ID: cl.ClaimID, Boot: fx.boot, Release: st == "skipped_late",
+					FenceDigest: true, FenceDigestAt: at, FenceDigestSetAt: quietTS(setAt), FenceTz: "Europe/Bucharest",
+				})
+				if err != nil || r.Fenced != 0 || r.Consumed != 0 || r.Released != 0 {
+					t.Fatalf("%s after %s = %+v (%v), want refused with nothing consumed", st, c.name, r, err)
+				}
+			}
+			if got := state(t, fx, cl.ClaimID); got != "claimed" {
+				t.Fatalf("claim state = %s, want still claimed for the caller to release", got)
+			}
+			// The quiet summary path passes no fence and is unaffected.
+			if n, err := fx.q.MarkSlackSendStarted(fx.ctx, store.MarkSlackSendStartedParams{ID: cl.ClaimID, Boot: fx.boot}); err != nil || n != 1 {
+				t.Fatalf("unfenced start: n=%d err=%v", n, err)
+			}
+		})
+	}
+	t.Run("a save open during the start makes it wait, then refuse", func(t *testing.T) {
+		fx, u, cl := seed(t)
+		tx, err := fx.pool.Begin(fx.ctx)
+		if err != nil {
+			t.Fatalf("begin save: %v", err)
+		}
+		defer func() { _ = tx.Rollback(fx.ctx) }()
+		if _, err := tx.Exec(fx.ctx, `UPDATE slack_notify_prefs SET digest_at = '09:00', digest_set_at = now() WHERE user_id = $1`, u); err != nil {
+			t.Fatalf("open save: %v", err)
+		}
+		p := match
+		p.ID, p.Boot = cl.ClaimID, fx.boot
+		type res struct {
+			n   int64
+			err error
+		}
+		done := make(chan res, 1)
+		go func() { n, err := fx.q.MarkSlackSendStarted(fx.ctx, p); done <- res{n, err} }()
+		select {
+		case r := <-done:
+			t.Fatalf("start returned %+v while the save was open, want it to wait", r)
+		case <-time.After(300 * time.Millisecond):
+		}
+		if err := tx.Commit(fx.ctx); err != nil {
+			t.Fatalf("commit save: %v", err)
+		}
+		select {
+		case r := <-done:
+			if r.err != nil || r.n != 0 {
+				t.Fatalf("start after the save committed: n=%d err=%v, want refused", r.n, r.err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("start never returned after the save committed")
+		}
+	})
+}

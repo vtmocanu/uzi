@@ -39,6 +39,8 @@ const (
 	// data source, the finished runs and the schedule fires). A timeout is a read error: the claim
 	// finishes failed before the call and the slot is retried.
 	digestReadTimeout = time.Minute
+	// digestClaimTimeout bounds the digest claim statement, which waits on row locks (claimDigest).
+	digestClaimTimeout = 10 * time.Second
 	// digestWindowLag is how far both edges of the FINISHED RUNS window sit behind the claim's own
 	// claimed_at. A run's finished_at is the start time of the transaction that finished it (now()),
 	// which can be long-running: it can be stamped before this claim yet commit after the window's
@@ -323,19 +325,16 @@ func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
 		// unsent, not finalized. The slot passed the lateness check above before the reads, and the reads
 		// can cross the cutoff: a slot past it under the fresh due time is recorded late (as any other
 		// slot read that late is), not empty.
-		freshDue, owed := n.digestStillOwed(ctx, ev.owner, date)
+		freshDue, fence, owed := n.digestStillOwed(ctx, ev.owner, date)
 		if !owed {
 			n.releaseDigestUnsent(ctx, id)
 			return
 		}
 		if n.now().After(freshDue.Add(digestLateAfter)) {
-			n.finishDigestLate(ctx, id, ev, freshDue)
+			n.finishDigestLate(ctx, id, ev, freshDue, fence)
 			return
 		}
-		s.finish(ctx, "skipped empty", func(c context.Context) (int32, error) {
-			r, e := qs.FinishSlackSendSkipped(c, store.FinishSlackSendSkippedParams{State: "skipped_empty", ID: id, Boot: s.boot})
-			return r.Fenced, e
-		})
+		n.finishDigestSkipped(ctx, id, "skipped_empty", false, fence)
 		return
 	}
 
@@ -350,7 +349,7 @@ func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
 	// The digest may have been turned off, or its time or zone changed, during the claim, the reads and
 	// the wait: re-read and give the attempt back unsent, releasing the owned rows, so nothing posts
 	// after the owner turned it off, and the cutoff below uses the due time under the current settings.
-	freshDue, owed := n.digestStillOwed(ctx, ev.owner, date)
+	freshDue, fence, owed := n.digestStillOwed(ctx, ev.owner, date)
 	if !owed {
 		n.releaseDigestUnsent(ctx, id)
 		return
@@ -358,7 +357,7 @@ func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
 	// PRD D9: the cutoff is checked here, immediately before the claim is marked started; the check
 	// that follows reads no clock and makes no call.
 	if n.now().After(freshDue.Add(digestLateAfter)) {
-		n.finishDigestLate(ctx, id, ev, freshDue)
+		n.finishDigestLate(ctx, id, ev, freshDue, fence)
 		return
 	}
 	if content.overflow > 0 && content.overflowID == uuid.Nil {
@@ -369,13 +368,18 @@ func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
 	started, err := qs.MarkSlackSendStarted(ctx, store.MarkSlackSendStartedParams{
 		ID: id, Boot: s.boot, OverflowReported: content.overflow,
 		OverflowItemID: pgtype.UUID{Bytes: content.overflowID, Valid: content.overflowID != uuid.Nil},
+		FenceDigest:    true, FenceDigestAt: fence.at, FenceDigestSetAt: fence.setAt, FenceTz: fence.tz,
 	})
 	if err != nil {
 		failBeforeCall("mark the daily digest started", err)
 		return
 	}
 	if started == 0 {
-		n.logger.Warn("slack notifier: the digest claim moved before its send; nothing was posted", "claim", id.String())
+		// Either the claim moved (recovery resolved it, another owner holds it) or the owner saved the
+		// digest settings after the re-read above. The release is fenced on this claim still being
+		// held, so it gives the attempt back only in the second case and is a no-op in the first.
+		n.logger.Warn("slack notifier: the digest claim moved or its settings changed before its send; nothing was posted", "claim", id.String())
+		n.releaseDigestUnsent(ctx, id)
 		return
 	}
 	blocks, fallback := digestBlocks(content.in)
@@ -390,14 +394,40 @@ func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
 // time and zone, and whether the slot of date is still owed: the digest is on, that instant is not
 // after now and not older than digestLookback, and the time was not changed after it. A failed read gives the defaults, which have no
 // digest, so it is not owed: an unreadable setting never sends.
-func (n *Notifier) digestStillOwed(ctx context.Context, owner uuid.UUID, date civilDate) (time.Time, bool) {
+//
+// It also returns the stored values the answer was computed from: the transition that acts on the
+// answer is fenced on them, so a save after this read refuses it instead of finalizing a slot under
+// settings the owner has already changed.
+func (n *Notifier) digestStillOwed(ctx context.Context, owner uuid.UUID, date civilDate) (time.Time, digestFence, bool) {
 	dg := n.viewFor(ctx, owner)().digest
 	if !dg.on {
-		return time.Time{}, false
+		return time.Time{}, digestFence{}, false
 	}
 	due := localInstant(date, dg.atMin/60, dg.atMin%60, dg.loc)
 	now := n.now()
-	return due, !due.After(now) && due.After(now.Add(-digestLookback)) && due.After(dg.setAt)
+	return due, dg.fence, !due.After(now) && due.After(now.Add(-digestLookback)) && due.After(dg.setAt)
+}
+
+// finishDigestSkipped finishes a claimed digest slot as skipped_empty or skipped_late, fenced on the
+// settings the decision was made with. When the finish is refused while this process still holds the
+// claim, the settings changed after the decision: the slot is released unsent instead (no attempt
+// spent, no row consumed), so a rescheduled digest for the same date can still be claimed.
+func (n *Notifier) finishDigestSkipped(ctx context.Context, id uuid.UUID, state string, release bool, fence digestFence) {
+	s := n.sched
+	s.finish(ctx, strings.ReplaceAll(state, "_", " "), func(c context.Context) (int32, error) {
+		r, e := s.st.FinishSlackSendSkipped(c, store.FinishSlackSendSkippedParams{
+			State: state, ID: id, Boot: s.boot, Release: release,
+			FenceDigest: true, FenceDigestAt: fence.at, FenceDigestSetAt: fence.setAt, FenceTz: fence.tz,
+		})
+		if e != nil || r.Fenced == 1 {
+			return r.Fenced, e
+		}
+		rel, e := s.st.ReleaseSlackSendUnsent(c, store.ReleaseSlackSendUnsentParams{ID: id, Boot: s.boot})
+		if e == nil && rel.Fenced == 1 {
+			n.logger.Info("slack notifier: digest settings changed before its finish; released unsent", "claim", id.String(), "finish", state)
+		}
+		return rel.Fenced, e
+	})
 }
 
 // releaseDigestUnsent gives a claimed digest's attempt back and releases its owned rows with no
@@ -413,7 +443,14 @@ func (n *Notifier) releaseDigestUnsent(ctx context.Context, id uuid.UUID) {
 // claimDigest claims the event's slot, owning the owner's digest-route rows created within the last
 // seven days (the statement's retention boundary is claim time). pgx.ErrNoRows = the slot is not
 // claimable.
+//
+// The claim takes plain FOR UPDATE row locks, so it runs under digestClaimTimeout: a row another
+// transaction holds must not stall the notifier's shared drain. A timeout is a claim error and the
+// slot is offered again on a later tick. If the statement committed but its answer was lost, the
+// claim is left 'claimed' under this boot and RecoverSlackSends resolves it once it is stale.
 func (n *Notifier) claimDigest(ctx context.Context, ev schedEvent) (store.ClaimAndOwnSlackSendRow, error) {
+	ctx, cancel := context.WithTimeout(ctx, n.sched.claimTimeout())
+	defer cancel()
 	return n.sched.st.ClaimAndOwnSlackSend(ctx, store.ClaimAndOwnSlackSendParams{
 		UserID: ev.owner, Kind: kindDigest, Slot: ev.slot, Boot: n.sched.boot,
 		SlotEnd: pgtype.Timestamptz{Time: n.now(), Valid: true},
@@ -436,26 +473,22 @@ func (n *Notifier) digestSkipLate(ctx context.Context, ev schedEvent, date civil
 	// The settings can change while the slot is claimed: finalize skipped_late only while the slot is
 	// still owed and still late under the current settings; otherwise give the attempt back unsent, so
 	// a re-enabled or moved digest can still be selected.
-	freshDue, owed := n.digestStillOwed(ctx, ev.owner, date)
+	freshDue, fence, owed := n.digestStillOwed(ctx, ev.owner, date)
 	if !owed || !n.now().After(freshDue.Add(digestLateAfter)) {
 		n.releaseDigestUnsent(ctx, claim.ClaimID)
 		return
 	}
-	n.finishDigestLate(ctx, claim.ClaimID, ev, freshDue)
+	n.finishDigestLate(ctx, claim.ClaimID, ev, freshDue, fence)
 }
 
 // finishDigestLate finishes a claimed digest slot as skipped_late with its rows released, the one
 // place both late paths (before the claim and at the cutoff check before the start) end. It logs how
 // late the digest was against the recomputed due instant and the one the scheduler selected.
-func (n *Notifier) finishDigestLate(ctx context.Context, claimID uuid.UUID, ev schedEvent, due time.Time) {
-	s := n.sched
+func (n *Notifier) finishDigestLate(ctx context.Context, claimID uuid.UUID, ev schedEvent, due time.Time, fence digestFence) {
 	n.logger.Info("slack notifier: daily digest skipped as late",
 		"owner", ev.owner.String(), "slot", ev.slot, "late_by", n.now().Sub(due).Round(time.Second).String(),
 		"due", due.UTC().Format(time.RFC3339), "selected_due", ev.due.UTC().Format(time.RFC3339))
-	s.finish(ctx, "skipped late", func(c context.Context) (int32, error) {
-		r, e := s.st.FinishSlackSendSkipped(c, store.FinishSlackSendSkippedParams{State: "skipped_late", ID: claimID, Boot: s.boot, Release: true})
-		return r.Fenced, e
-	})
+	n.finishDigestSkipped(ctx, claimID, "skipped_late", true, fence)
 }
 
 // digestContent is what a digest drain read: the rendered input, what the claim must be told about

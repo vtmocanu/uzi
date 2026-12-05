@@ -7,7 +7,9 @@ SET LOCAL lock_timeout = '5s';
 -- Rollback: rolling back to the previous binary requires running this migration's Down first (or,
 -- at the least, UPDATE slack_notify_prefs SET automation = 'ping' WHERE automation = 'digest_only').
 -- The older upsert proposes digest_at NULL, and the digest_only CHECK below refuses every save for
--- an owner whose automation is still digest_only.
+-- an owner whose automation is still digest_only. The Down also deletes every digest-route row
+-- still waiting (those notices are already marked handled, so nothing older resends them): drain
+-- the digest queue first, as docs/slack.md "Rolling back uzi" describes.
 --
 -- Lock order is the same on every path: slack_notify_prefs first, then slack_scheduled_sends.
 --

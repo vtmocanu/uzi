@@ -1600,3 +1600,90 @@ func TestDigestTurnedOffDuringALateClaimIsReleased(t *testing.T) {
 		t.Fatalf("disabled slot finalized as %s/%d, want released unsent", s.state, s.attempts)
 	}
 }
+
+// A settings save that commits after the final re-read of an empty slot, before its skipped_empty
+// write, refuses the finish: the slot is released unsent instead of being recorded empty, and the
+// rescheduled digest for the same date is still claimed and finished (CodeRabbit on PR #5011).
+func TestDigestSettingsSavedBeforeTheEmptyFinishAreReleased(t *testing.T) {
+	e := newDigestEnv(t, digestDue.Add(time.Hour))
+	e.src.data = DigestData{}
+	saved := false
+	e.fs.hooks["FinishSlackSendSkipped"] = func() {
+		if !saved {
+			saved = true
+			e.setDigest(9, 0, "Europe/Bucharest", digestDue)
+		}
+	}
+	e.tick()
+	if s := e.onlyDigest(); s.state != "failed_definite" || s.attempts != 0 {
+		t.Fatalf("send = %s/%d, want released unsent (failed_definite, attempt given back)", s.state, s.attempts)
+	}
+	e.tick()
+	if s := e.onlyDigest(); s.state != "skipped_empty" {
+		t.Fatalf("rescheduled slot = %s/%d, want claimed again and recorded skipped_empty", s.state, s.attempts)
+	}
+}
+
+// A settings save that commits after the final re-read, before the claim is marked started, refuses
+// the start: nothing is posted, the slot is released unsent and the waiting notice stays unconsumed.
+func TestDigestSettingsSavedBeforeTheStartPostNothing(t *testing.T) {
+	e := newDigestEnv(t, digestDue.Add(time.Hour))
+	pending := e.notice("schedule_error", "waiting automation notice")
+	e.fs.hooks["MarkSlackSendStarted"] = func() {
+		e.fs.mu.Lock()
+		defer e.fs.mu.Unlock()
+		row := e.fs.ctxByUser[parityUser]
+		row.DigestAt, row.DigestSetAt = pgtype.Time{}, pgtype.Timestamptz{}
+		e.fs.ctxByUser[parityUser] = row
+	}
+	e.tick()
+	if n := len(e.summaries()); n != 0 {
+		t.Fatalf("digest turned off before its start posted %d digests", n)
+	}
+	if s := e.onlyDigest(); s.state != "failed_definite" || s.attempts != 0 {
+		t.Fatalf("send = %s/%d, want released unsent", s.state, s.attempts)
+	}
+	if pending.consumed || pending.claim != uuid.Nil {
+		t.Fatalf("waiting notice should be released without consumption: %+v", pending)
+	}
+}
+
+// A late slot whose digest is moved after the claim's re-read, before its skipped_late write, is
+// released unsent, not finalized late under the old time.
+func TestDigestSettingsSavedBeforeTheLateFinishAreReleased(t *testing.T) {
+	e := newDigestEnv(t, digestDue.Add(4*time.Hour))
+	e.fs.hooks["FinishSlackSendSkipped"] = func() {
+		e.setDigest(12, 0, "Europe/Bucharest", digestDue)
+	}
+	e.tick()
+	if s := e.onlyDigest(); s.state != "failed_definite" || s.attempts != 0 {
+		t.Fatalf("send = %s/%d, want released unsent", s.state, s.attempts)
+	}
+}
+
+// The digest claim waits on row locks: a claim that cannot get them gives up at its deadline, so the
+// drain goes on to its next event instead of stalling (CodeRabbit on PR #5011).
+func TestDigestClaimHeldByALockGivesUpAtItsDeadline(t *testing.T) {
+	e := newDigestEnv(t, digestDue.Add(time.Hour))
+	e.s.claimTimeoutOverride = 20 * time.Millisecond
+	e.fs.mu.Lock()
+	e.fs.claimBlocks = true
+	e.fs.mu.Unlock()
+	done := make(chan struct{})
+	go func() { e.tick(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a digest claim blocked on a row lock stalled the drain")
+	}
+	if n := len(e.summaries()); n != 0 {
+		t.Fatalf("a claim that timed out posted %d digests", n)
+	}
+	e.fs.mu.Lock()
+	e.fs.claimBlocks = false
+	e.fs.mu.Unlock()
+	e.tick()
+	if n := len(e.summaries()); n != 1 {
+		t.Fatalf("after the lock cleared the digest posted %d times, want 1", n)
+	}
+}

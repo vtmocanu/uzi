@@ -814,20 +814,32 @@ func (q *Queries) FinishSlackSendPosted(ctx context.Context, arg FinishSlackSend
 }
 
 const finishSlackSendSkipped = `-- name: FinishSlackSendSkipped :one
-WITH f AS (
-    UPDATE slack_scheduled_sends s SET state = $1::text
-    WHERE s.id = $2::uuid AND s.owner_instance = $3::uuid AND s.state = 'claimed'
-      AND $1::text IN ('skipped_empty', 'skipped_late')
+WITH pf AS (
+    SELECT p.user_id
+    FROM slack_scheduled_sends fs
+    JOIN slack_notify_prefs p ON p.user_id = fs.user_id
+    JOIN users u ON u.id = fs.user_id
+    WHERE fs.id = $1::uuid AND $2::boolean
+      AND p.digest_at IS NOT DISTINCT FROM $3::time
+      AND p.digest_set_at IS NOT DISTINCT FROM $4::timestamptz
+      AND COALESCE(CASE WHEN u.slack_tz_for_id = u.slack_resolved_id AND u.slack_link_confirmed_at IS NOT NULL
+                        THEN u.slack_tz END, '') = $5::text
+    FOR SHARE OF p, u
+), f AS (
+    UPDATE slack_scheduled_sends s SET state = $6::text
+    WHERE s.id = $1::uuid AND s.owner_instance = $7::uuid AND s.state = 'claimed'
+      AND $6::text IN ('skipped_empty', 'skipped_late')
+      AND (NOT $2::boolean OR EXISTS (SELECT 1 FROM pf))
     RETURNING s.id
 ), con AS (
     UPDATE slack_deferred_items d SET consumed_at = now(), consumed_by = f.id
     FROM f
-    WHERE d.summary_claim_id = f.id AND d.consumed_at IS NULL AND NOT $4::boolean
+    WHERE d.summary_claim_id = f.id AND d.consumed_at IS NULL AND NOT $8::boolean
     RETURNING d.id
 ), rel AS (
     UPDATE slack_deferred_items d SET summary_claim_id = NULL
     FROM f
-    WHERE d.summary_claim_id = f.id AND d.consumed_at IS NULL AND $4::boolean
+    WHERE d.summary_claim_id = f.id AND d.consumed_at IS NULL AND $8::boolean
     RETURNING d.id
 )
 SELECT (SELECT count(*) FROM f)::int AS fenced,
@@ -836,10 +848,14 @@ SELECT (SELECT count(*) FROM f)::int AS fenced,
 `
 
 type FinishSlackSendSkippedParams struct {
-	State   string    `json:"state"`
-	ID      uuid.UUID `json:"id"`
-	Boot    uuid.UUID `json:"boot"`
-	Release bool      `json:"release"`
+	ID               uuid.UUID          `json:"id"`
+	FenceDigest      bool               `json:"fence_digest"`
+	FenceDigestAt    pgtype.Time        `json:"fence_digest_at"`
+	FenceDigestSetAt pgtype.Timestamptz `json:"fence_digest_set_at"`
+	FenceTz          string             `json:"fence_tz"`
+	State            string             `json:"state"`
+	Boot             uuid.UUID          `json:"boot"`
+	Release          bool               `json:"release"`
 }
 
 type FinishSlackSendSkippedRow struct {
@@ -852,10 +868,20 @@ type FinishSlackSendSkippedRow struct {
 // claimed state. The owned rows are consumed (consumed_at, consumed_by) when @release is false and
 // released (summary_claim_id NULL, no failure stamped) when it is true: a late digest releases its
 // rows so the next digest can carry them. Returns fenced (0 or 1), consumed and released counts.
+// With @fence_digest (the digest path only; a quiet summary passes false), the transition is also
+// fenced on the owner's digest settings the caller last read: digest_at, digest_set_at and the
+// fenced Slack zone (the GetSlackNotifyContext CASE) must still equal @fence_digest_at,
+// @fence_digest_set_at and @fence_tz. The settings and user rows are locked FOR SHARE (settings
+// first, the documented lock order), so a save cannot commit between the check and the write. A
+// mismatch changes nothing; the caller then releases the claim unsent.
 func (q *Queries) FinishSlackSendSkipped(ctx context.Context, arg FinishSlackSendSkippedParams) (FinishSlackSendSkippedRow, error) {
 	row := q.db.QueryRow(ctx, finishSlackSendSkipped,
-		arg.State,
 		arg.ID,
+		arg.FenceDigest,
+		arg.FenceDigestAt,
+		arg.FenceDigestSetAt,
+		arg.FenceTz,
+		arg.State,
 		arg.Boot,
 		arg.Release,
 	)
@@ -1287,25 +1313,48 @@ func (q *Queries) MarkSlackDecisionStale(ctx context.Context, arg MarkSlackDecis
 }
 
 const markSlackSendStarted = `-- name: MarkSlackSendStarted :execrows
+WITH pf AS (
+    SELECT p.user_id
+    FROM slack_scheduled_sends fs
+    JOIN slack_notify_prefs p ON p.user_id = fs.user_id
+    JOIN users u ON u.id = fs.user_id
+    WHERE fs.id = $4::uuid AND $6::boolean
+      AND p.digest_at IS NOT DISTINCT FROM $7::time
+      AND p.digest_set_at IS NOT DISTINCT FROM $8::timestamptz
+      AND COALESCE(CASE WHEN u.slack_tz_for_id = u.slack_resolved_id AND u.slack_link_confirmed_at IS NOT NULL
+                        THEN u.slack_tz END, '') = $9::text
+    FOR SHARE OF p, u
+)
 UPDATE slack_scheduled_sends
 SET state = 'sending', send_started_at = now(),
     listed_decisions = COALESCE($1::uuid[], '{}'::uuid[]), overflow_reported = $2::int,
     overflow_item_id = $3::uuid
 WHERE id = $4::uuid AND state = 'claimed' AND owner_instance = $5::uuid
+  AND (NOT $6::boolean OR EXISTS (SELECT 1 FROM pf))
 `
 
 type MarkSlackSendStartedParams struct {
-	ListedDecisions  []uuid.UUID `json:"listed_decisions"`
-	OverflowReported int32       `json:"overflow_reported"`
-	OverflowItemID   pgtype.UUID `json:"overflow_item_id"`
-	ID               uuid.UUID   `json:"id"`
-	Boot             uuid.UUID   `json:"boot"`
+	ListedDecisions  []uuid.UUID        `json:"listed_decisions"`
+	OverflowReported int32              `json:"overflow_reported"`
+	OverflowItemID   pgtype.UUID        `json:"overflow_item_id"`
+	ID               uuid.UUID          `json:"id"`
+	Boot             uuid.UUID          `json:"boot"`
+	FenceDigest      bool               `json:"fence_digest"`
+	FenceDigestAt    pgtype.Time        `json:"fence_digest_at"`
+	FenceDigestSetAt pgtype.Timestamptz `json:"fence_digest_set_at"`
+	FenceTz          string             `json:"fence_tz"`
 }
 
 // claimed -> sending, committed BEFORE the Slack call, fenced on this boot id; records what the
 // rendered message carries (the decision rows it lists, the overflow count and the id of the
 // overflow row that count was read from; NULL id only with a zero count). Returns the rows
 // changed: 0 = the claim moved (recovery resolved it, another owner holds it): the caller aborts
+// With @fence_digest (the digest path only; a quiet summary passes false), the transition is also
+// fenced on the owner's digest settings the caller last read: digest_at, digest_set_at and the
+// fenced Slack zone (the GetSlackNotifyContext CASE) must still equal @fence_digest_at,
+// @fence_digest_set_at and @fence_tz. The settings and user rows are locked FOR SHARE (settings
+// first, the documented lock order), so a save cannot commit between the check and the write. A
+// mismatch changes nothing; the caller then releases the claim unsent.
 // without posting.
 func (q *Queries) MarkSlackSendStarted(ctx context.Context, arg MarkSlackSendStartedParams) (int64, error) {
 	result, err := q.db.Exec(ctx, markSlackSendStarted,
@@ -1314,6 +1363,10 @@ func (q *Queries) MarkSlackSendStarted(ctx context.Context, arg MarkSlackSendSta
 		arg.OverflowItemID,
 		arg.ID,
 		arg.Boot,
+		arg.FenceDigest,
+		arg.FenceDigestAt,
+		arg.FenceDigestSetAt,
+		arg.FenceTz,
 	)
 	if err != nil {
 		return 0, err

@@ -162,6 +162,14 @@ type schedKey struct {
 
 func (e schedEvent) key() schedKey { return schedKey{e.kind, e.owner} }
 
+// claimTimeout is the deadline of the digest claim statement.
+func (s *scheduler) claimTimeout() time.Duration {
+	if s.claimTimeoutOverride > 0 {
+		return s.claimTimeoutOverride
+	}
+	return digestClaimTimeout
+}
+
 // scheduler is the scheduled-send machinery of one notifier.
 type scheduler struct {
 	n    *Notifier
@@ -183,6 +191,8 @@ type scheduler struct {
 	// early with ctx's error). Both are injectable for tests.
 	afterFunc func(d time.Duration, f func()) (stop func() bool)
 	sleep     func(ctx context.Context, d time.Duration) error
+	// claimTimeoutOverride, when positive, replaces digestClaimTimeout (test-only hook).
+	claimTimeoutOverride time.Duration
 
 	// lastHourly is when the hourly pass last ran; only tick touches it.
 	lastHourly time.Time

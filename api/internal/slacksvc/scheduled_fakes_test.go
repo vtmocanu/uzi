@@ -94,10 +94,13 @@ type fakeSched struct {
 	fires        []fsFire
 	// startAppliedErr makes MarkSlackSendStarted apply and then fail, as a lost answer would.
 	startAppliedErr error
-	digestPages     []uuid.UUID // the keyset cursor of every ListSlackDigestOwners call
-	windows         []fsWindow  // the (after, upto] of every finished-runs and schedule-fires read
-	items           []*fsItem
-	sends           []*fsSend
+	// claimBlocks makes ClaimAndOwnSlackSend wait for its context to end, as a claim waiting on a row
+	// lock another transaction holds would.
+	claimBlocks bool
+	digestPages []uuid.UUID // the keyset cursor of every ListSlackDigestOwners call
+	windows     []fsWindow  // the (after, upto] of every finished-runs and schedule-fires read
+	items       []*fsItem
+	sends       []*fsSend
 
 	repairDeadline    time.Time // the deadline RepairSlackDeferredBound last saw
 	repairHasDeadline bool
@@ -500,9 +503,16 @@ func (f *fakeSched) ClaimSlackFlushCandidates(_ context.Context, lim int32) ([]s
 	return out, nil
 }
 
-func (f *fakeSched) ClaimAndOwnSlackSend(_ context.Context, a store.ClaimAndOwnSlackSendParams) (store.ClaimAndOwnSlackSendRow, error) {
+func (f *fakeSched) ClaimAndOwnSlackSend(ctx context.Context, a store.ClaimAndOwnSlackSendParams) (store.ClaimAndOwnSlackSendRow, error) {
 	if err := f.enter("ClaimAndOwnSlackSend"); err != nil {
 		return store.ClaimAndOwnSlackSendRow{}, err
+	}
+	f.mu.Lock()
+	blocks := f.claimBlocks
+	f.mu.Unlock()
+	if blocks {
+		<-ctx.Done()
+		return store.ClaimAndOwnSlackSendRow{}, ctx.Err()
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -612,6 +622,26 @@ func (f *fakeSched) GetSlackSummaryNotificationTitle(_ context.Context, a store.
 
 // --- the finishes
 
+// digestFenceHolds is the settings fence of MarkSlackSendStarted / FinishSlackSendSkipped: with
+// fence false it always holds; otherwise the send owner's stored digest settings (the context row
+// GetSlackNotifyContext serves) must still equal the fenced values. Called with f.mu held.
+func (f *fakeSched) digestFenceHolds(id uuid.UUID, fence bool, at pgtype.Time, setAt pgtype.Timestamptz, tz string) bool {
+	if !fence {
+		return true
+	}
+	var user uuid.UUID
+	for _, s := range f.sends {
+		if s.id == id {
+			user = s.user
+		}
+	}
+	row, ok := f.ctxByUser[user]
+	if !ok {
+		row = f.ctxRow
+	}
+	return row.DigestAt == at && row.DigestSetAt.Valid == setAt.Valid && row.DigestSetAt.Time.Equal(setAt.Time) && row.FencedTz == tz
+}
+
 func (f *fakeSched) fenced(id, boot uuid.UUID, state string) *fsSend {
 	for _, s := range f.sends {
 		if s.id == id && s.owner == boot && s.state == state {
@@ -628,7 +658,7 @@ func (f *fakeSched) MarkSlackSendStarted(_ context.Context, a store.MarkSlackSen
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	s := f.fenced(a.ID, a.Boot, "claimed")
-	if s == nil {
+	if s == nil || !f.digestFenceHolds(a.ID, a.FenceDigest, a.FenceDigestAt, a.FenceDigestSetAt, a.FenceTz) {
 		return 0, nil
 	}
 	s.state, s.started, s.listed, s.overflowReported = "sending", f.now(), a.ListedDecisions, a.OverflowReported
@@ -649,7 +679,7 @@ func (f *fakeSched) FinishSlackSendSkipped(ctx context.Context, a store.FinishSl
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	s := f.fenced(a.ID, a.Boot, "claimed")
-	if s == nil {
+	if s == nil || !f.digestFenceHolds(a.ID, a.FenceDigest, a.FenceDigestAt, a.FenceDigestSetAt, a.FenceTz) {
 		return store.FinishSlackSendSkippedRow{}, nil
 	}
 	s.state = a.State

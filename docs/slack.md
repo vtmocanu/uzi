@@ -1304,6 +1304,31 @@ the count:
   rows of an installation uzi no longer holds, which nothing clears (see
   [Replacing the Slack app](#replacing-the-slack-app)).
 
+Rolling back past the migration that adds the [daily digest](#daily-digest)
+discards every notice still waiting for a digest. A notice that waits under
+**Digest only** is already marked handled in uzi, so no older release sends it
+again, and the migration's `Down` deletes the waiting copy. To keep them, drain
+the queue first:
+
+1. Stop new Digest-only waits while keeping the digest on: move every owner's
+   automation choice off Digest only (in SQL,
+   `UPDATE slack_notify_prefs SET automation = 'ping' WHERE automation = 'digest_only';`),
+   and leave their digest time set.
+2. Let the pending digests go out at their next digest times, so the waiting
+   notices are sent and settled.
+3. Stop every `api` replica, then check that nothing is still waiting:
+
+   ```sql
+   SELECT count(*) FROM slack_deferred_items WHERE route = 'digest' AND consumed_at IS NULL;
+   ```
+
+4. Run the `Down` only when the count is 0.
+
+If you cannot drain the queue, the `Down` discards those pending Slack
+deliveries; the notifications stay in uzi itself. Do not re-send a digest whose
+send outcome is unknown (a claim left `ambiguous`): Slack may already have
+posted it.
+
 ## Good to know
 
 - **Privacy**: the `users:read.email` scope lets uzi resolve workspace
