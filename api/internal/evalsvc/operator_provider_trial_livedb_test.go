@@ -223,11 +223,14 @@ func TestEvalOperatorProviderTrialLiveDB(t *testing.T) {
 					req.LeadReviewer.ProviderID = &id
 				}
 				release := s.def.holdEdit()
-				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				// The edit is held until after the call returns, so a Create that waited on the definition lock
+				// would block to this deadline whatever its length; a generous one only avoids a false red on a
+				// slow -race host.
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 				defer cancel()
 				start := time.Now()
 				if _, err := s.svc.Create(ctx, s.owner, req); !errors.Is(err, ErrNotFound) || ctx.Err() != nil {
-					t.Fatalf("ungranted create behind a held edit = %v after %s (deadline hit %t), want ErrNotFound within 2s", err, time.Since(start), ctx.Err() != nil)
+					t.Fatalf("ungranted create behind a held edit = %v after %s (deadline hit %t), want ErrNotFound before the deadline", err, time.Since(start), ctx.Err() != nil)
 				}
 				// Control: once granted, the same request waits for the definition lock the edit holds.
 				s.def.grant(s.owner)
