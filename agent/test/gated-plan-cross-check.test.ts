@@ -410,6 +410,8 @@ describe("gated plan cross-check: semantic candidate", () => {
         current_plan_sha256: hash(body.plan_md ?? ""), gate_presentation_id: body.presentation_id,
         gate_payload_digest: hash("payload") } };
     };
+    // Issue #4939: the approved running echoes the digest the scripted presentation ACK carried.
+    api.overrideRunningReconciliation(c.run_id, { gate_payload_digest: hash("payload") });
     api.crossCheckHandler = ({ runId, body }) => {
       const { stage: _stage, claim_generation: _generation, round = 1, ...candidate } = body;
       const identity = server.compiled().candidate;
