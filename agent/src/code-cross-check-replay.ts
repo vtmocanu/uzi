@@ -11,7 +11,7 @@ import type { ClaimResponse } from "./protocol.js";
 import type { Logger } from "./log.js";
 import type { WorkerClient } from "./client.js";
 import { ClaudeCrossCheck } from "./claude-cross-check.js";
-import { CodexCrossCheck, CrossCheckMalformedError, codeCrossCheckBrief, validateCodeFindings } from "./codex/cross-check.js";
+import { CodexCrossCheck, CrossCheckMalformedError, codeCrossCheckBrief, codexCodeCrossCheckBrief, validateCodeFindings } from "./codex/cross-check.js";
 import { CrossCheckCheckerUnavailableError } from "./codex/model-rejection.js";
 import { CrossCheckConfinementError } from "./cross-check-confinement.js";
 import { decodeCrossCheckClaim, decodeCodeFindings, type CodeFinding } from "./code-cross-check-contract.js";
@@ -334,7 +334,7 @@ export async function loadReplayCorpus(checkout: string, opts: { manifestSha256?
   if (profile !== "baseline" && profile !== "revised") throw new ReplayError("brief_drift");
   for (const family of ["codex", "claude"] as const) {
     if (brief_sha256[family] !== REPLAY_PROFILES.baseline[family]
-      || REPLAY_PROFILES[profile][family] !== sha256Hex(codeCrossCheckBrief(BRIEF_TOOLS[family]))) throw new ReplayError("brief_drift");
+      || REPLAY_PROFILES[profile][family] !== sha256Hex(family === "codex" ? codexCodeCrossCheckBrief() : codeCrossCheckBrief(BRIEF_TOOLS[family]))) throw new ReplayError("brief_drift");
   }
   const entries = arr(manifest.cases, 200).map((raw) => {
     const e = strict(raw, ["id", "case_sha256"]);

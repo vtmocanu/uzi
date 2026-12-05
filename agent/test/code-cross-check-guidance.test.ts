@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { codeCrossCheckBrief, codeCrossCheckBriefWithGuidance, crossCheckPrompt } from "../src/codex/cross-check.js";
+import { codeCrossCheckBrief, codeCrossCheckBriefWithGuidance, crossCheckPrompt, OWNER_GUIDANCE_LABEL } from "../src/codex/cross-check.js";
 import type { ClaimResponse } from "../src/protocol.js";
 
 // Instruction contracts only: these fixtures do not simulate model behavior.
@@ -70,13 +70,17 @@ test("both families wire the same code brief and DATA prompt, with owner precede
   const claude = readFileSync(new URL("../src/claude-cross-check.ts", import.meta.url), "utf8");
   const codex = readFileSync(new URL("../src/codex/cross-check.ts", import.meta.url), "utf8");
   assert.match(claude, /brief: grading \? EVAL_GRADE_BRIEF : code \? codeCrossCheckBriefWithGuidance\("Read, Grep and Glob", codeGuidanceOf\(claim\)\)/);
-  assert.match(codex, /developerInstructions: grading \? EVAL_GRADE_BRIEF : claim\.cross_check\?\.stage === "code"\s+\? codeCrossCheckBriefWithGuidance\("Read and Search", codeGuidanceOf\(claim\)\)/);
+  assert.match(codex, /developerInstructions: grading \? EVAL_GRADE_BRIEF : claim\.cross_check\?\.stage === "code"\s+\? codexCodeCrossCheckBrief\(codeGuidanceOf\(claim\)\)/);
   assert.match(claude, /const prompt = gradePrompt \?\? crossCheckPrompt\(claim\)/);
   assert.match(codex, /const prompt = grade\?\.prompt \?\? crossCheckPrompt\(claim\)/);
   for (const tools of ["Read and Search", "Read, Grep and Glob"]) {
     const brief = codeCrossCheckBrief(tools);
     const guided = codeCrossCheckBriefWithGuidance(tools, "OWNER-ADDITION");
     assert.ok(guided.startsWith(brief));
+    const withAddendum = codeCrossCheckBriefWithGuidance(tools, "OWNER-ADDITION", "ADDENDUM-LINE");
+    assert.ok(withAddendum.startsWith(brief + "\nADDENDUM-LINE\n\n" + OWNER_GUIDANCE_LABEL), "the addendum precedes the guidance block");
+    assert.equal(codeCrossCheckBriefWithGuidance(tools, "", "ADDENDUM-LINE"), brief + "\nADDENDUM-LINE");
+    assert.equal(codeCrossCheckBriefWithGuidance(tools, ""), brief);
     assert.match(guided, /cannot remove the required checks, change the output format or the read-only rules/);
     assert.match(brief, /worker-provided changed_paths inventory, including deleted paths and both names of renames/);
     assert.match(brief, /Missing judgments are unassessed/);
