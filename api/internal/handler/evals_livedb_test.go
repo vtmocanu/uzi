@@ -1,8 +1,10 @@
 package handler
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,9 +13,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/vtmocanu/uzi/api/internal/auth"
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
+	"github.com/vtmocanu/uzi/api/internal/evalsvc/evalsvctest"
 	"github.com/vtmocanu/uzi/api/internal/forgesvc"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
@@ -172,13 +177,13 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 	}
 	cliMustExec(t, pool, `UPDATE evals SET finished_at=now()-interval '31 days' WHERE id=$1`, evalID)
 	assertStatus(t, bearerReq(router, http.MethodGet, patchPath, ownerToken), http.StatusNotFound)
-	if err := h.evalSvc.Maintain(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	var purged bool
-	if err := pool.QueryRow(t.Context(), `SELECT patch IS NULL AND patch_size=$2 AND artifacts_purged_at IS NOT NULL
-		FROM eval_trials WHERE id=$1`, trialID, len(patch)).Scan(&purged); err != nil || !purged {
-		t.Fatalf("expiry did not preserve metadata: purged=%t err=%v", purged, err)
+	if err := evalsvctest.MaintainUntil(t.Context(), h.evalSvc.Maintain, func(ctx context.Context) (bool, error) {
+		var purged bool
+		err := pool.QueryRow(ctx, `SELECT patch IS NULL AND patch_size=$2 AND artifacts_purged_at IS NOT NULL
+			FROM eval_trials WHERE id=$1`, trialID, len(patch)).Scan(&purged)
+		return purged, err
+	}); err != nil {
+		t.Fatalf("expiry did not preserve metadata: %v", err)
 	}
 	assertStatus(t, bearerReq(router, http.MethodDelete, evalPath, foreignToken), http.StatusNotFound)
 	assertStatus(t, bearerReq(router, http.MethodDelete, evalPath, ownerToken), http.StatusNoContent)
@@ -259,29 +264,82 @@ func TestEvalRetentionCapOnCancelLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cliMustExec(t, pool, "UPDATE evals SET finished_at=now()-interval '32 days' WHERE owner_user_id=$1", owner)
-	remaining := func() int {
-		t.Helper()
-		var n int
-		if err := pool.QueryRow(ctx, `SELECT count(*) FROM eval_trials t JOIN evals e ON e.id=t.eval_id
-			WHERE e.owner_user_id=$1 AND (t.patch IS NOT NULL OR t.neutral_pack IS NOT NULL)`, owner).Scan(&n); err != nil {
-			t.Fatal(err)
+	// Put this fixture ahead of other expired rows in the shared LiveDB.
+	cliMustExec(t, pool, `UPDATE evals SET finished_at='0002-01-01 UTC' WHERE owner_user_id=$1`, owner)
+	t.Run("expiry page limit", func(t *testing.T) {
+		probe := &evalExpiryPageProbe{DB: pool}
+		err := evalsvc.New(probe, nil, nil).Maintain(t.Context())
+		if !errors.Is(err, errEvalExpiryPageProbe) || probe.err != nil || probe.count != 32 {
+			t.Fatalf("expiry selected %d rows, want 32 (query error=%v, maintenance error=%v)", probe.count, probe.err, err)
 		}
-		return n
-	}
-	if err := h.evalSvc.Maintain(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if n := remaining(); n == 0 || n >= 50 {
-		t.Fatalf("first expiry page removed the wrong number of artifacts: remaining=%d", n)
-	}
-	if err := h.evalSvc.Maintain(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if n := remaining(); n != 0 {
-		t.Fatalf("second expiry page left %d artifacts", n)
-	}
+	})
 
+	// Force one item to hit its real deadline while the rest of the page can
+	// make progress. Keep the lock until the first maintenance pass returns.
+	expiryLock, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = expiryLock.Rollback(ctx) }()
+	var lockedTrial uuid.UUID
+	if err := expiryLock.QueryRow(ctx, `SELECT t.id
+		FROM eval_trials t JOIN evals e ON e.id=t.eval_id
+		WHERE e.owner_user_id=$1 AND (t.patch IS NOT NULL OR t.neutral_pack IS NOT NULL)
+		ORDER BY e.finished_at,e.id LIMIT 1 FOR UPDATE OF t`, owner).Scan(&lockedTrial); err != nil {
+		t.Fatal(err)
+	}
+	firstPass := true
+	maintain := func(ctx context.Context) error {
+		err := h.evalSvc.Maintain(ctx)
+		if firstPass {
+			firstPass = false
+			if releaseErr := expiryLock.Rollback(t.Context()); releaseErr != nil {
+				t.Fatal(releaseErr)
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expiry pass did not hit the forced item deadline: %v", err)
+			}
+		}
+		return err
+	}
+	if err := evalsvctest.MaintainUntil(ctx, maintain, func(ctx context.Context) (bool, error) {
+		var remaining int
+		err := pool.QueryRow(ctx, `SELECT count(*) FROM eval_trials t JOIN evals e ON e.id=t.eval_id
+			WHERE e.owner_user_id=$1 AND (t.patch IS NOT NULL OR t.neutral_pack IS NOT NULL)`, owner).Scan(&remaining)
+		return remaining == 0, err
+	}); err != nil {
+		t.Fatalf("expiry did not drain all retained artifacts: %v", err)
+	}
+}
+
+var errEvalExpiryPageProbe = errors.New("stop maintenance probe before processing page")
+
+// evalExpiryPageProbe runs the actual expiry selector and counts its rows
+// without executing maintenance writes or timing any per-item transactions.
+type evalExpiryPageProbe struct {
+	evalsvc.DB
+	count int
+	err   error
+}
+
+func (p *evalExpiryPageProbe) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
+}
+
+func (p *evalExpiryPageProbe) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if strings.Contains(sql, "e.finished_at <") {
+		rows, err := p.DB.Query(ctx, sql, args...)
+		if err != nil {
+			p.err = err
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			p.count++
+		}
+		p.err = rows.Err()
+	}
+	return nil, errEvalExpiryPageProbe
 }
 
 func TestEvalSnapshotReadQuotasLiveDB(t *testing.T) {

@@ -298,6 +298,8 @@ func TestEvalArtifactReplayAfterRetentionLiveDB(t *testing.T) {
 				if err := f.q.WithTx(tx).LockEvalOwner(ctx, owner); err != nil {
 					t.Fatal(err)
 				}
+				// A revisit would time out on this owner lock. Retrying
+				// would hide that regression.
 				if err := f.svc.Maintain(ctx); err != nil {
 					t.Fatalf("maintenance revisited a purged eval under owner lock: %v", err)
 				}
