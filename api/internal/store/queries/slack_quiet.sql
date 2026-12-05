@@ -76,8 +76,12 @@ RETURNING slack_tz_fetched_at;
 -- Defer one item into the owner's quiet-hours summary AND hold the per-user bound, in ONE
 -- statement. (1) Upsert the row: a repeated key refreshes created_at, window_end and kind and
 -- releases any send's ownership and moves the row to the latest route (latest wins; a crashed owner
--- is released; a notice deferred to quiet hours and again to the digest ends on the digest), but a
--- repeated DECISION (or
+-- is released; a notice deferred to quiet hours and again to the digest ends on the digest). A
+-- repeat that CHANGES the route also clears the failure stamps (attempts = 0, first_failed_at and
+-- last_failed_at NULL): the refreshed notice starts a new age on its new route, and a delivery
+-- failure stamped on the old route (DeleteExpiredSlackDeferredItems expires on first_failed_at for
+-- every route) must not age it out before its next digest. A same-route repeat keeps its stamps
+-- (M1: the first-failure age of a quiet row still counts). A repeated DECISION (or
 -- overflow) key writes nothing and returns no row (pgx.ErrNoRows = already deferred: hold). The
 -- conflict target is the live-key partial unique index. (2) When a COUNTED row was INSERTED (a new
 -- key whose class is neither decision nor overflow; a refreshed key or a decision or overflow row
@@ -108,7 +112,10 @@ WITH up AS (
     )
     ON CONFLICT (user_id, item_key) WHERE consumed_at IS NULL DO UPDATE
         SET created_at = now(), window_end = EXCLUDED.window_end, kind = EXCLUDED.kind,
-            route = EXCLUDED.route, summary_claim_id = NULL
+            route = EXCLUDED.route, summary_claim_id = NULL,
+            attempts = CASE WHEN d.route IS DISTINCT FROM EXCLUDED.route THEN 0 ELSE d.attempts END,
+            first_failed_at = CASE WHEN d.route IS DISTINCT FROM EXCLUDED.route THEN NULL ELSE d.first_failed_at END,
+            last_failed_at = CASE WHEN d.route IS DISTINCT FROM EXCLUDED.route THEN NULL ELSE d.last_failed_at END
         WHERE d.class NOT IN ('decision', 'overflow')
     RETURNING d.id, (d.xmax = 0) AS inserted
 ), owned AS (
@@ -168,8 +175,8 @@ SELECT up.id, up.inserted FROM up;
 -- someone else; its stored reason is untouched), is another owner's, or a repeated decision or
 -- overflow key wrote nothing. The existence check is on the id alone, so a row that exists but
 -- was settled by someone else, or is another owner's, still holds. The deferred row's kind and
--- run id come from the arguments, never from the notifications row. Bound and overflow: exactly
--- as DeferSlackItem.
+-- run id come from the arguments, never from the notifications row. Conflict arm (latest route
+-- wins, failure stamps cleared on a route change), bound and overflow: exactly as DeferSlackItem.
 WITH settled AS (
     UPDATE notifications n
     SET slack_delivered_at = now(), slack_suppressed_reason = @reason::text
@@ -184,7 +191,10 @@ WITH settled AS (
        OR NOT EXISTS (SELECT 1 FROM notifications n0 WHERE n0.id = @notification_id::uuid)
     ON CONFLICT (user_id, item_key) WHERE consumed_at IS NULL DO UPDATE
         SET created_at = now(), window_end = EXCLUDED.window_end, kind = EXCLUDED.kind,
-            route = EXCLUDED.route, summary_claim_id = NULL
+            route = EXCLUDED.route, summary_claim_id = NULL,
+            attempts = CASE WHEN d.route IS DISTINCT FROM EXCLUDED.route THEN 0 ELSE d.attempts END,
+            first_failed_at = CASE WHEN d.route IS DISTINCT FROM EXCLUDED.route THEN NULL ELSE d.first_failed_at END,
+            last_failed_at = CASE WHEN d.route IS DISTINCT FROM EXCLUDED.route THEN NULL ELSE d.last_failed_at END
         WHERE d.class NOT IN ('decision', 'overflow')
     RETURNING d.id, (d.xmax = 0) AS inserted
 ), owned AS (

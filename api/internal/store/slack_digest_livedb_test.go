@@ -1219,3 +1219,344 @@ func TestSlackDigestHaltRouteInvariantsLiveDB(t *testing.T) {
 		t.Fatal("control: the unsettled twin was not claimed, so the claim query proves nothing")
 	}
 }
+
+// A repeat deferral that moves a notice to another route starts it over: the failure stamps of the
+// old route are cleared, so a delivery failure stamped 8 days ago cannot age a notice that was just
+// re-deferred out of its next digest (DeleteExpiredSlackDeferredItems expires on first_failed_at for
+// every route). A same-route repeat keeps its stamps (the M1 behaviour: a quiet row's first-failure
+// age still counts). Both deferral statements share the conflict arm.
+func TestSlackDigestRouteChangeFailureStampsLiveDB(t *testing.T) {
+	type stamps struct {
+		Attempts int32
+		First    pgtype.Timestamptz
+		Last     pgtype.Timestamptz
+		Route    string
+		Created  time.Time
+	}
+	statements := []struct {
+		name    string
+		deferFn func(t *testing.T, fx *quietFx, owner uuid.UUID, key, route string) store.DeferSlackItemRow
+	}{
+		{"DeferSlackItem", func(t *testing.T, fx *quietFx, owner uuid.UUID, key, route string) store.DeferSlackItemRow {
+			row, err := fx.q.DeferSlackItem(fx.ctx, store.DeferSlackItemParams{UserID: owner, Class: "automation", ItemKey: key, Route: route, Kind: "k"})
+			if err != nil {
+				t.Fatalf("DeferSlackItem(%s, %s): %v", route, key, err)
+			}
+			return row
+		}},
+		{"DeferSlackNotificationDurable", func(t *testing.T, fx *quietFx, owner uuid.UUID, key, route string) store.DeferSlackItemRow {
+			// A fresh unsettled notification per call: a settled one would hold instead of deferring.
+			n := uuid.New()
+			fx.exec(t, `INSERT INTO notifications (id, user_id, kind) VALUES ($1, $2, 'schedule_fired')`, n, owner)
+			rows, err := fx.q.DeferSlackNotificationDurable(fx.ctx, store.DeferSlackNotificationDurableParams{
+				Reason: "preference_" + route, NotificationID: n, UserID: owner, Class: "automation", ItemKey: key, Route: route, Kind: "k",
+			})
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("DeferSlackNotificationDurable(%s, %s) = %+v (%v), want one row", route, key, rows, err)
+			}
+			return store.DeferSlackItemRow{ID: rows[0].ID, Inserted: rows[0].Inserted}
+		}},
+	}
+	for _, st := range statements {
+		for _, from := range []string{"quiet", "digest"} {
+			for _, to := range []string{"quiet", "digest"} {
+				t.Run(fmt.Sprintf("%s %s then %s", st.name, from, to), func(t *testing.T) {
+					fx := newQuietFx(t)
+					u := fx.user(t)
+					key := "notif:" + uuid.NewString()
+					first := st.deferFn(t, fx, u, key, from)
+					if !first.Inserted {
+						t.Fatalf("first deferral = %+v, want an insert", first)
+					}
+					// A delivery failure stamped 8 days ago, two attempts.
+					fx.exec(t, `UPDATE slack_deferred_items SET attempts = 2, first_failed_at = now() - interval '8 days',
+						last_failed_at = now() - interval '8 days' WHERE id = $1`, first.ID)
+
+					again := st.deferFn(t, fx, u, key, to)
+					if again.Inserted || again.ID != first.ID {
+						t.Fatalf("repeat deferral = %+v, want the same row %v refreshed", again, first.ID)
+					}
+					var got stamps
+					if err := fx.pool.QueryRow(fx.ctx, `SELECT attempts, first_failed_at, last_failed_at, route, created_at
+						FROM slack_deferred_items WHERE id = $1`, first.ID).Scan(&got.Attempts, &got.First, &got.Last, &got.Route, &got.Created); err != nil {
+						t.Fatalf("read stamps: %v", err)
+					}
+					if got.Route != to || time.Since(got.Created) > time.Hour {
+						t.Fatalf("row after the repeat = %+v, want route %s and a fresh created_at", got, to)
+					}
+
+					if from == to {
+						// M1: the stamps stay, so the first-failure age still expires the row.
+						if got.Attempts != 2 || !got.First.Valid || !got.Last.Valid || time.Since(got.First.Time) < 7*24*time.Hour {
+							t.Fatalf("same-route repeat stamps = %+v, want attempts 2 and the 8-day-old failure stamps kept", got)
+						}
+						if n := fx.sweep(t, false, 100); n != 1 || fx.exists(t, first.ID) {
+							t.Fatalf("sweep deleted n=%d (exists=%v), want the row with the 8-day first failure expired", n, fx.exists(t, first.ID))
+						}
+						return
+					}
+
+					if got.Attempts != 0 || got.First.Valid || got.Last.Valid {
+						t.Fatalf("route-change stamps = %+v, want attempts 0 and both failure times NULL", got)
+					}
+					if n := fx.sweep(t, true, 100); n != 0 || !fx.exists(t, first.ID) {
+						t.Fatalf("sweep deleted n=%d (exists=%v), want the re-deferred notice to survive", n, fx.exists(t, first.ID))
+					}
+					if to == "digest" {
+						claim := fx.claimDigest(t, u, "2026-12-01")
+						if len(claim.OwnedIds) != 1 || claim.OwnedIds[0] != first.ID {
+							t.Fatalf("the next digest claim owns %v, want the re-deferred notice %v", claim.OwnedIds, first.ID)
+						}
+						if _, ok := fx.renderedIDs(t, claim.ClaimID)[first.ID]; !ok {
+							t.Fatal("the next digest must render the re-deferred notice")
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// DeferSlackNotificationDurable with the digest route (the Digest-only halt path) in each state the
+// notifications row can be in: concurrently pruned, missing, and already settled.
+func TestSlackDigestDurableBranchesLiveDB(t *testing.T) {
+	fx := newQuietFx(t)
+	params := func(owner, n uuid.UUID) store.DeferSlackNotificationDurableParams {
+		return store.DeferSlackNotificationDurableParams{
+			Reason: "preference_digest", NotificationID: n, UserID: owner, Class: "automation",
+			ItemKey: "notif:" + n.String(), Route: "digest", Kind: "schedule_error",
+		}
+	}
+	deferred := func(t *testing.T, owner uuid.UUID, n uuid.UUID) int {
+		t.Helper()
+		return quietScalar[int](t, fx, `SELECT count(*) FROM slack_deferred_items WHERE user_id = $1 AND item_key = $2`, owner, "notif:"+n.String())
+	}
+
+	// Session A locks the notifications row and deletes it inside a transaction; session B's
+	// statement blocks on that lock after taking its snapshot (so its existence check sees the row),
+	// and when A commits the settle finds the row gone. That holds: a lost line, never a duplicate.
+	t.Run("a prune concurrent with the statement holds", func(t *testing.T) {
+		u := fx.user(t)
+		n := uuid.New()
+		fx.exec(t, `INSERT INTO notifications (id, user_id, kind) VALUES ($1, $2, 'schedule_error')`, n, u)
+
+		// A deadline on every call, so a mis-ordered interleaving fails the test instead of hanging.
+		ctx, cancel := context.WithTimeout(fx.ctx, 30*time.Second)
+		defer cancel()
+		a, err := fx.pool.Acquire(ctx)
+		if err != nil {
+			t.Fatalf("acquire session A: %v", err)
+		}
+		defer a.Release()
+		tx, err := a.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin session A: %v", err)
+		}
+		defer func() { _ = tx.Rollback(context.Background()) }()
+		if _, err := tx.Exec(ctx, `SELECT id FROM notifications WHERE id = $1 FOR UPDATE`, n); err != nil {
+			t.Fatalf("session A lock: %v", err)
+		}
+		if tag, err := tx.Exec(ctx, `DELETE FROM notifications WHERE id = $1`, n); err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("session A delete: %v (%d rows)", err, tag.RowsAffected())
+		}
+
+		type result struct {
+			rows []store.DeferSlackNotificationDurableRow
+			err  error
+		}
+		done := make(chan result, 1)
+		go func() {
+			rows, err := fx.q.DeferSlackNotificationDurable(ctx, params(u, n))
+			done <- result{rows, err}
+		}()
+
+		// Commit only once B is waiting on A's row lock (its own statement text, not this poll's).
+		blocked := false
+		for !blocked && ctx.Err() == nil {
+			select {
+			case r := <-done:
+				t.Fatalf("session B returned before session A committed: %+v (%v)", r.rows, r.err)
+			default:
+			}
+			if err := fx.pool.QueryRow(ctx, `SELECT count(*) > 0 FROM pg_stat_activity
+				WHERE pid <> pg_backend_pid() AND datname = current_database() AND wait_event_type = 'Lock'
+				  AND query LIKE '%slack_suppressed_reason%'`).Scan(&blocked); err != nil {
+				t.Fatalf("poll for the blocked statement: %v", err)
+			}
+			if !blocked {
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+		if !blocked {
+			t.Fatal("session B never blocked on session A's lock")
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("session A commit: %v", err)
+		}
+
+		select {
+		case r := <-done:
+			if r.err != nil || len(r.rows) != 0 {
+				t.Fatalf("session B = %+v (%v), want zero rows (hold)", r.rows, r.err)
+			}
+		case <-ctx.Done():
+			t.Fatal("session B did not return after session A committed")
+		}
+		if got := deferred(t, u, n); got != 0 {
+			t.Fatalf("a concurrent prune left %d deferred rows, want none", got)
+		}
+		if got := quietScalar[int](t, fx, `SELECT count(*) FROM notifications WHERE id = $1`, n); got != 0 {
+			t.Fatalf("the notification row is back (%d)", got)
+		}
+	})
+
+	// With the row gone there is nothing to settle: the digest row is inserted, the digest claim owns
+	// and renders it, and the renderer's title lookup finds no row (its fallback input).
+	for _, c := range []struct {
+		name  string
+		setup func(t *testing.T, owner, n uuid.UUID)
+	}{
+		{"never existed", func(*testing.T, uuid.UUID, uuid.UUID) {}},
+		{"pruned", func(t *testing.T, owner, n uuid.UUID) {
+			fx.exec(t, `INSERT INTO notifications (id, user_id, kind) VALUES ($1, $2, 'schedule_error')`, n, owner)
+			fx.exec(t, `DELETE FROM notifications WHERE id = $1`, n)
+		}},
+	} {
+		t.Run("a missing notification row is deferred: "+c.name, func(t *testing.T) {
+			u := fx.user(t)
+			n := uuid.New()
+			c.setup(t, u, n)
+			rows, err := fx.q.DeferSlackNotificationDurable(fx.ctx, params(u, n))
+			if err != nil || len(rows) != 1 || !rows[0].Inserted {
+				t.Fatalf("a missing row: %+v (%v), want one inserted row", rows, err)
+			}
+			if got := quietScalar[int](t, fx, `SELECT count(*) FROM notifications WHERE id = $1`, n); got != 0 {
+				t.Fatalf("the statement created %d notification rows", got)
+			}
+			if route := quietScalar[string](t, fx, `SELECT route FROM slack_deferred_items WHERE id = $1`, rows[0].ID); route != "digest" {
+				t.Fatalf("deferred row route = %q, want digest", route)
+			}
+			claim := fx.claimDigest(t, u, "2026-12-01")
+			if len(claim.OwnedIds) != 1 || claim.OwnedIds[0] != rows[0].ID {
+				t.Fatalf("digest claim owns %v, want the deferred row %v", claim.OwnedIds, rows[0].ID)
+			}
+			listed := fx.renderedIDs(t, claim.ClaimID)
+			if r, ok := listed[rows[0].ID]; !ok || r.Class != "automation" || r.Route != "digest" || r.Kind != "schedule_error" {
+				t.Fatalf("ListSlackOwnedItems = %+v, want the deferred row", listed)
+			}
+			_, err = fx.q.GetSlackSummaryNotificationTitle(fx.ctx, store.GetSlackSummaryNotificationTitleParams{ID: n, UserID: u})
+			if !errors.Is(err, pgx.ErrNoRows) {
+				t.Fatalf("GetSlackSummaryNotificationTitle = %v, want pgx.ErrNoRows", err)
+			}
+		})
+	}
+
+	t.Run("an already settled notification holds", func(t *testing.T) {
+		u := fx.user(t)
+		n := uuid.New()
+		fx.exec(t, `INSERT INTO notifications (id, user_id, kind, slack_delivered_at, slack_suppressed_reason) VALUES ($1, $2, 'schedule_error', now(), 'preference')`, n, u)
+		rows, err := fx.q.DeferSlackNotificationDurable(fx.ctx, params(u, n))
+		if err != nil || len(rows) != 0 {
+			t.Fatalf("a settled notification: %+v (%v), want zero rows", rows, err)
+		}
+		if got := deferred(t, u, n); got != 0 {
+			t.Fatalf("an already-settled notification inserted %d rows", got)
+		}
+		if got := quietScalar[string](t, fx, `SELECT slack_suppressed_reason FROM notifications WHERE id = $1`, n); got != "preference" {
+			t.Fatalf("the settled reason was rewritten to %q", got)
+		}
+		if claim := fx.claimDigest(t, u, "2026-12-01"); len(claim.OwnedIds) != 0 {
+			t.Fatalf("digest claim owns %v, want nothing", claim.OwnedIds)
+		}
+	})
+}
+
+// Repeated folding across several 7-day periods: a digest counter that expires takes no further
+// folds, is swept, and is replaced by a new counter, so a rendered counter never carries a
+// contribution older than 7 days, however many periods pass.
+func TestSlackDigestCounterRepeatedPeriodsLiveDB(t *testing.T) {
+	fx := newQuietFx(t)
+	u := fx.user(t)
+	fx.seed(t, u, "digest", 200, "seed")
+	send := fx.sendRow(t, u, "digest", "2026-12-01", "claimed", fx.boot, 0, nil)
+	rendered := func() (store.ListSlackOwnedItemsRow, bool) {
+		for _, r := range fx.renderedIDs(t, send) {
+			if r.Class == "overflow" {
+				return r, true
+			}
+		}
+		return store.ListSlackOwnedItemsRow{}, false
+	}
+
+	seen := map[uuid.UUID]bool{}
+	for period := 0; period < 3; period++ {
+		// Two folds while the counter is young: it counts exactly these two.
+		fx.deferRoute(t, u, "digest", fmt.Sprintf("p%d:a", period))
+		c := fx.mustCounter(t, u, "digest")
+		if seen[c.ID] || c.Folded != 1 {
+			t.Fatalf("period %d: counter = %+v (ids seen %v), want a NEW counter folded 1", period, c, seen)
+		}
+		seen[c.ID] = true
+		fx.deferRoute(t, u, "digest", fmt.Sprintf("p%d:b", period))
+		r, ok := rendered()
+		if !ok || r.ID != c.ID || r.Folded != 2 || time.Since(r.CreatedAt.Time) >= 7*24*time.Hour {
+			t.Fatalf("period %d: rendered counter = %+v (found %v), want %v folded 2 and under 7 days old", period, r, ok, c.ID)
+		}
+
+		// Its oldest notice passes 7 days: it stops rendering and a further fold is dropped.
+		fx.setCreatedAt(t, c.ID, "7 days 1 minute")
+		if r, ok := rendered(); ok {
+			t.Fatalf("period %d: an expired counter rendered: %+v", period, r)
+		}
+		fx.deferRoute(t, u, "digest", fmt.Sprintf("p%d:c", period))
+		if got := fx.mustCounter(t, u, "digest"); got.ID != c.ID || got.Folded != 2 {
+			t.Fatalf("period %d: expired counter after a fold = %+v, want unchanged (id %v, folded 2)", period, got, c.ID)
+		}
+		if r, ok := rendered(); ok {
+			t.Fatalf("period %d: the expired counter rendered after a dropped fold: %+v", period, r)
+		}
+
+		// The gated sweep deletes it; the next period's first fold starts a new counter.
+		if n := fx.sweep(t, true, 100); n != 1 || fx.exists(t, c.ID) {
+			t.Fatalf("period %d: sweep deleted n=%d (exists=%v), want the expired counter only", period, n, fx.exists(t, c.ID))
+		}
+		if _, ok := fx.counter(t, u, "digest"); ok {
+			t.Fatalf("period %d: a live counter remains after the sweep", period)
+		}
+	}
+}
+
+// Turning the digest off leaves a recent counter alone: the sweep removes only a counter whose
+// oldest notice is 7 or more days old, whatever the owner's digest setting.
+func TestSlackDigestOffKeepsRecentCounterLiveDB(t *testing.T) {
+	fx := newQuietFx(t)
+	u, other := fx.user(t), fx.user(t)
+	if row, err := fx.q.UpsertSlackNotifyPrefs(fx.ctx, store.UpsertSlackNotifyPrefsParams{
+		UserID: u, Automation: quietTxt("digest_only"), SetDigest: true, DigestAt: quietTime(8, 0),
+	}); err != nil || !row.DigestAt.Valid {
+		t.Fatalf("turn the digest on: %+v (%v)", row, err)
+	}
+	counter := fx.plantCounter(t, u, "digest", 3, 24*time.Hour)
+	notices := fx.seed(t, u, "digest", 2, "n")
+
+	row, err := fx.q.UpsertSlackNotifyPrefs(fx.ctx, store.UpsertSlackNotifyPrefsParams{
+		UserID: u, Automation: quietTxt("ping"), SetDigest: true,
+	})
+	if err != nil || row.DigestAt.Valid || row.Automation != "ping" {
+		t.Fatalf("turn the digest off: %+v (%v), want digest_at NULL and automation ping", row, err)
+	}
+
+	// Control: an expired counter of another owner is swept by the same pass.
+	expired := fx.plantCounter(t, other, "digest", 1, 8*24*time.Hour)
+	if n := fx.sweep(t, true, 100); n != 1 || fx.exists(t, expired) {
+		t.Fatalf("sweep deleted n=%d (control exists=%v), want only the other owner's expired counter", n, fx.exists(t, expired))
+	}
+	if got := fx.mustCounter(t, u, "digest"); got.ID != counter || got.Folded != 3 {
+		t.Fatalf("recent counter after the sweep = %+v, want id %v folded 3 untouched", got, counter)
+	}
+	for _, id := range notices {
+		if !fx.exists(t, id) {
+			t.Fatalf("recent digest notice %v was swept after the digest was turned off", id)
+		}
+	}
+}
