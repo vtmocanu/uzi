@@ -354,9 +354,18 @@ the secret-scan hold above, and it does not raise the _publication withheld_ fla
   if the tip moved after the check; the next tick retries.
 - **Hold budget.** The hold and the reword turns share one budget: 6 held routine
   publishes or 30 minutes from the first hold since the last confirmed checkpoint,
-  whichever comes first. When it is spent, the withholding is lifted and a pending
-  reword loses its turn. That is a deliberate trade-off for durability: work reaches
-  origin rather than staying on the worker.
+  whichever comes first. The budget resets only when a routine checkpoint is confirmed,
+  not on sink uploads. When it is spent, the withholding is lifted and a pending reword
+  loses its turn. That is a deliberate trade-off for durability: work reaches origin
+  rather than staying on the worker.
+- **After the second reword turn.** Once the second turn is handed out, routine
+  checkpoints stay withheld until the next boundary judges the result; exhaustion is
+  decided only after that last opportunity, still within the hold budget.
+- **Secret findings first.** A secret finding discovered on the same routine
+  checkpoint takes precedence over the closing hold.
+- **Reword recipe.** The lead's recipe first checks that the run branch is checked out
+  at the proven tip and stops, changing nothing, if not. Uncommitted changes are
+  stashed, never committed.
 - **Otherwise the withholding is lifted** with one feed line naming a reason class:
   `exhausted` (both reword turns used), `inherited` (a commit to rewrite existed before
   this worker session), `uploaded` (a commit was already uploaded, or could not be
@@ -376,14 +385,14 @@ the secret-scan hold above, and it does not raise the _publication withheld_ fla
   - `closing-directive check could not read the new commit messages; checkpoint withholding not applied; the publication-time guard still applies`
 
   When a checkpoint is later confirmed, the existing `checkpoint publishing recovered —
-  published to origin` line follows. It appears only then.
+  published to origin` line follows, including after a `reword requested … attempt A of
+  2` line. It appears only then.
 - **Unchanged.** The publication-time refusal of a non-closing delivery whose history
   contains a closing directive still applies; this hold only gives the lead a chance to
   reword first. Checkpoint refs do not close issues.
 - **No reword turns without the snapshot.** The proof needs a start-of-session snapshot
-  of the commits already in the worker's clone, read with `git cat-file --filter`. If the
-  worker's git lacks that option (older than 2.50) or the snapshot fails, no reword turns
-  are offered: the check only posts its diagnostics and the checkpoint is not held.
+  of the commits already in the worker's clone (older git falls back to a typed object
+  listing). If the snapshot fails, no reword turns are offered: the check only posts its diagnostics and the checkpoint is not held.
 
 ## This is an early-warning aid, not a guardrail
 
