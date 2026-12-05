@@ -623,6 +623,46 @@ describe("provider lane job: the result fields are checked after the scrub (PRD 
     assert.equal(h.results[0]!.report_md, "the text was withheld: it carried a form of the run's provider key");
     assertNoKey(key, JSON.stringify([h.states, h.results, cap.messages]), "a posted body");
   });
+  // Submits one finding and records what the tool answered, so a rejection is visible next to the posted result.
+  const submitFinding = (finding: Record<string, unknown>, replies: string[]) => async function* ({ options }: { options: SdkOptions }): AsyncGenerator<unknown> {
+    yield LANE_INIT;
+    const r = await toolHandler(options, "job", "submit_job_result")({ status: "completed", report_md: "report", findings: [finding], output_files: [] }, {});
+    replies.push(`${r.isError === true ? "error" : "ok"}: ${r.content.map((c) => c.text ?? "").join(" ")}`);
+    yield RESULT_OK;
+  };
+  const findingSuffix = ["-finding", "plain", "words"].join("-");
+  it("a finding url whose scrubbed text spells the key is posted without the url, not rejected", async () => {
+    const key = MASK + findingSuffix;
+    const cap = newCapture();
+    const replies: string[] = [];
+    const url = "https://docs.example.com/p?q=" + CRED + findingSuffix + findingSuffix;
+    const h = await runOnLane(submitFinding({ severity: "warning", message_md: "a finding", url }, replies), { providerKey: key, capture: cap });
+    assert.equal(h.results.length, 1, `the result was posted; the tool said ${replies.join(" | ")}`);
+    assert.equal(h.results[0]!.findings.length, 1);
+    const posted = h.results[0]!.findings[0]!;
+    assert.equal(posted.severity, "warning");
+    assert.equal(posted.message_md, "a finding");
+    assert.ok(!("url" in posted), "the finding carries no url");
+    assert.equal(h.states.at(-1)!.status, "completed", JSON.stringify(h.states.at(-1)));
+    assertNoKey(key, JSON.stringify([h.states, h.results, cap.messages, replies]), "a posted body");
+  });
+  it("a finding url that is the withheld marker text itself, with no key involved, is still rejected as not a URL", async () => {
+    const cap = newCapture();
+    const replies: string[] = [];
+    const marker = "the text was withheld: it carried a form of the run's provider key";
+    const h = await runOnLane(submitFinding({ severity: "info", message_md: "m", url: marker }, replies), { providerKey: GW_KEY, capture: cap });
+    assert.equal(h.results.length, 0, "nothing was posted");
+    assert.ok(replies[0]!.startsWith("error: ") && replies[0]!.includes("url is not a valid URL"), replies.join(" | "));
+  });
+  it("a key-carrying url together with a file is still rejected as naming both", async () => {
+    const key = MASK + findingSuffix;
+    const cap = newCapture();
+    const replies: string[] = [];
+    const url = "https://docs.example.com/p?q=" + CRED + findingSuffix + findingSuffix;
+    const h = await runOnLane(submitFinding({ severity: "info", message_md: "m", url, file: "a.txt" }, replies), { providerKey: key, capture: cap });
+    assert.equal(h.results.length, 0, "nothing was posted");
+    assert.ok(replies[0]!.startsWith("error: ") && replies[0]!.includes("a finding names a url or a file, not both"), replies.join(" | "));
+  });
   it("a report whose scrub runs out of its work budget is posted as the budget marker, not as a key form", async () => {
     // A long periodic key against a long periodic text that holds no form of it: the plain scrub gives up and returns its
     // budget marker. The marker holds no key form, so the lane must not claim one.

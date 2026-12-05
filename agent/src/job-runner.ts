@@ -274,7 +274,10 @@ export function validateJobResult(
   return { ok: true, value: { status: r.status, report_md: reportMd, findings }, outputFiles: outputFiles.value, keyedOutputs };
 }
 
-function validateFinding(raw: unknown, scrub?: TextRedactor): { ok: true; value: JobFindingBody } | { ok: false; error: string } {
+/** A text redactor that can also report whether its output was replaced because it carried a provider key form. */
+type KeyCheckingRedactor = TextRedactor & { check(text: string): { text: string; withheld: boolean } };
+
+function validateFinding(raw: unknown, scrub?: TextRedactor & Partial<Pick<KeyCheckingRedactor, "check">>): { ok: true; value: JobFindingBody } | { ok: false; error: string } {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, error: "must be an object" };
   const f = raw as Record<string, unknown>;
   if (typeof f.severity !== "string" || !FINDING_SEVERITIES.has(f.severity)) {
@@ -284,10 +287,14 @@ function validateFinding(raw: unknown, scrub?: TextRedactor): { ok: true; value:
   const message = scrub ? scrub(f.message_md) : f.message_md;
   if (byteLen(message) > FINDING_MESSAGE_MAX_BYTES) return { ok: false, error: `message_md exceeds ${FINDING_MESSAGE_MAX_BYTES} bytes` };
   const scrubField = (v: unknown): unknown => (scrub && typeof v === "string" ? scrub(v) : v);
-  const url = f.url === null ? undefined : scrubField(f.url);
+  let url = f.url === null ? undefined : scrubField(f.url);
   const file = f.file === null ? undefined : scrubField(f.file);
   const line = f.line === null ? undefined : f.line;
   if (url !== undefined && file !== undefined) return { ok: false, error: "a finding names a url or a file, not both" };
+  // A url-only finding whose scrubbed url still carries a form of the run's provider key is published without the url: the
+  // key-form check never fails the job (PRD #4322 D55), and the withheld marker text is not a URL. The decision comes from
+  // the scrub's own check, never from comparing the output to the marker.
+  if (url !== undefined && typeof f.url === "string" && scrub?.check?.(f.url).withheld) url = undefined;
   if (line !== undefined && file === undefined) return { ok: false, error: "line requires file" };
   const out: JobFindingBody = { severity: f.severity as JobFindingBody["severity"], message_md: message };
   if (url !== undefined) {
@@ -347,13 +354,14 @@ const PROVIDER_TEXT_WITHHELD = "the text was withheld: it carried a form of the 
  *  Used only for a provider-bound lane claim, for every text the claim publishes through its text redactor: the failure reasons,
  *  the SDK frame strings and member names runSession scrubs (model usage names included), the batcher's kind and agent strings,
  *  the result's fields and the result tool's diagnostics, and the output names. */
-function withProviderKeyCheck(redact: TextRedactor, forms: readonly string[]): TextRedactor {
+function withProviderKeyCheck(redact: TextRedactor, forms: readonly string[]): KeyCheckingRedactor {
   const carriesKey = makeProviderSerializationCheck(forms);
-  return (text) => {
+  const check = (text: string): { text: string; withheld: boolean } => {
     const out = redact(text);
-    if (out === REDACTION_WITHHELD) return out;
-    return carriesKey(out) ? PROVIDER_TEXT_WITHHELD : out;
+    if (out === REDACTION_WITHHELD) return { text: out, withheld: false };
+    return carriesKey(out) ? { text: PROVIDER_TEXT_WITHHELD, withheld: true } : { text: out, withheld: false };
   };
+  return Object.assign((text: string) => check(text).text, { check });
 }
 
 const isPlainRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);

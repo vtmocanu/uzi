@@ -365,8 +365,19 @@ describe("fetch tool: refuseForms (a request that carries run credential materia
   function assertRefusedBeforeAnySocket(out: Awaited<ReturnType<typeof fetchIntoWorkspace>>, f: { requests: unknown[]; stats: { connections: number } }, key: string, url: string): void {
     assert.equal(out.ok, false, JSON.stringify(out));
     assert.equal(!out.ok && out.reason, "provider_key_in_url");
-    const text = JSON.stringify(out);
-    assert.ok(!text.includes(key) && !text.includes(url), "the refusal never echoes the key or the URL");
+    // Search the decoded string values, not the JSON text: a JSON-escaped spelling of a needle would not match the needle there.
+    const strings: string[] = [];
+    const collect = (v: unknown): void => {
+      if (typeof v === "string") strings.push(v);
+      else if (Array.isArray(v)) v.forEach(collect);
+      else if (v !== null && typeof v === "object") Object.values(v).forEach(collect);
+    };
+    collect(out);
+    for (const n of [url, ...providerKeyForms(key)]) {
+      for (const needle of [n, JSON.stringify(n).slice(1, -1)]) {
+        assert.ok(!strings.some((s) => s.includes(needle)), "the refusal never echoes the key or the URL in any spelling");
+      }
+    }
     assert.equal(f.stats.connections, 0, "no TCP connection was opened");
     assert.equal(f.requests.length, 0, "no request reached the fetcher");
     assert.deepEqual(sources(), []);
