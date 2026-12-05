@@ -212,7 +212,7 @@ main_tip_has_replacement() {
 decision() { judgement=$1; reason=$2; }
 
 classify() {
-  local run=$1 tip=$2 id head branch workflow workflow_path event first job_rows='' related run_state age replacement
+  local run=$1 tip=$2 id head branch workflow workflow_path event first job_rows='' related run_state age replacement started
   judgement=UNKNOWN; reason='unclassified workflow or missing evidence'; pr=null; owner=null
   id=$(jq -er '.id | select(type=="number" and .>0 and .==floor)' <<< "$run") || return
   head=$(jq -r '.head_sha // empty' <<< "$run")
@@ -229,6 +229,29 @@ classify() {
   run_state=$(jq -r '.status // empty' <<< "$run")
   case "$run_state" in queued|requested|waiting|pending|in_progress) ;; *) return ;; esac
   valid_head "$head" && [ -n "$branch" ] || return
+  # A started main-push CI or KinD run finishes; only runs with no started job are replaced.
+  # A run can stay "queued" while some jobs already run (runner cap), so read the jobs.
+  # Checked before the stale branch; apply re-classifies the live run before every cancel.
+  if [ "$branch" = main ] && [ "$event" = push ]; then
+    case "$workflow" in
+      CI|'KinD Smoke')
+        if [ "$run_state" = in_progress ]; then decision KEEP 'running main-push CI or KinD'; return; fi
+        job_rows=$(read_jobs "$id") || { decision UNKNOWN 'jobs unreadable or incomplete'; return; }
+        # Positive start evidence: running, finished with a real result, or picked up by a
+        # runner or with a started step (a cancelled job may have run before cancellation).
+        started=$(jq -r 'if any(.[]; .status=="in_progress"
+          or (.status=="completed" and ((.conclusion // "")|IN("skipped","cancelled")|not))
+          or ((.runner_name // "") != "")
+          or any((.steps // [])[]; .status|IN("in_progress","completed")))
+          then "yes" else "no" end' <<< "$job_rows" 2>/dev/null) ||
+          { decision UNKNOWN 'job start evidence unreadable'; return; }
+        case "$started" in
+          yes) decision KEEP 'main-push CI or KinD with a started job'; return ;;
+          no) ;;
+          *) decision UNKNOWN 'job start evidence unreadable'; return ;;
+        esac ;;
+    esac
+  fi
   if [ "$run_state" = queued ]; then
     age=$(jq -er '.created_at | now - fromdateiso8601 | select(.>=0)' <<< "$run" 2>/dev/null) ||
       { decision UNKNOWN 'queued run age unreadable'; return; }
@@ -260,7 +283,7 @@ classify() {
   fi
   case "$workflow" in
     'Codex packaged proof') decision KEEP 'packaged proof'; return ;;
-    CodeQL) if [ "$event" = pull_request ] || [ "$branch" != main ]; then decision KEEP 'non-main CodeQL'; return; fi ;;
+    CodeQL) decision KEEP 'CodeQL is never cancelled'; return ;;
   esac
   if [ "$event" = pull_request ] && [ "$pr" != null ]; then
     case "$workflow" in
@@ -278,12 +301,6 @@ classify() {
     { decision UNKNOWN 'main commit subject unreadable'; return; }
   if [[ "$first" == 'chore(release)'* ]] && ! release_published "$first"; then
     decision KEEP 'release publication not proven'; return
-  fi
-  # These workflows let an in-progress main run finish and replace only pending runs.
-  if [ "$event" = push ] && [ "$run_state" = in_progress ]; then
-    case "$workflow" in
-      CI|'KinD Smoke') decision KEEP 'running main-push CI or KinD'; return ;;
-    esac
   fi
   if [ -z "$job_rows" ]; then
     job_rows=$(read_jobs "$id") || { decision UNKNOWN 'jobs unreadable or incomplete'; return; }

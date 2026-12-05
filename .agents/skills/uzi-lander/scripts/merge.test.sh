@@ -1421,7 +1421,7 @@ pol_reset; pol_pr main-ci-gate
 export POLICY_REWORK=1 HELPER_REPO=vtmocanu/uzi ADMIN_RW=1
 export HELPER_CALLS="$WORK/helper.calls" WRITERS_CALLS="$WORK/writers.calls" WRITERS_ARGS="$WORK/writers.args"
 export WRITERS_OUT='{"writers":[],"complete":true}'
-export PR_FILES_JSON='[{"filename":".agents/skills/uzi-lander/references/batch.md","status":"modified"}]'
+export PR_FILES_JSON='[{"filename":"docs/cli.md","status":"modified"},{"filename":"web/package-lock.json","status":"modified"}]'
 CHECKS_JSON='[]' policy_run vtmocanu/uzi --main-ci-gate
 pol_want 'main CI gate on unregistered checks' 0 1
 grep -qF "MAIN_CI_GATE: PR #42 at $POLICY_HEAD" "$WORK/policy.out" || fail 'main CI waiver not logged'
@@ -1436,6 +1436,36 @@ PR_FILES_JSON='[{"filename":"tmp/archive.sql","status":"renamed","previous_filen
 pol_want 'main CI gate refuses a renamed-away migration' 2 0
 PR_FILES_JSON='[{"filename":"agent/src/guardrails.ts","status":"modified"}]' policy_run vtmocanu/uzi --main-ci-gate
 pol_want 'main CI gate refuses a trust-boundary path' 2 0
+for guard in agent/src/runner.ts agent/package.json e2e/lib.sh scripts/lint-shell.test.sh .github/workflows/ci.yml .github/actions/setup-task/action.yml \
+    .agents/skills/uzi-lander/scripts/merge.sh Taskfile.yml web/scripts/vite-mf-no-new-function.mjs; do
+  PR_FILES_JSON="[{\"filename\":\"$guard\",\"status\":\"modified\"}]" policy_run vtmocanu/uzi --main-ci-gate
+  pol_want "main CI gate refuses guard path $guard" 2 0
+  grep -qF 'MAIN_CI_GATE_REFUSED: agent/** outside agent/test/' "$WORK/policy.out" ||
+    fail "guard path $guard was refused for another reason"
+done
+PR_FILES_JSON='[{"filename":"docs/old-guard.md","status":"renamed","previous_filename":"web/scripts/vite-mf-no-new-function.mjs"}]' \
+  policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate refuses a renamed-away guard path' 2 0
+PR_FILES_JSON='[{"filename":"agent/src/copy.ts","status":"copied","previous_filename":"docs/cli.md"}]' \
+  policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate refuses a guard path copied into place' 2 0
+PR_FILES_JSON='[{"filename":"agent/test/moved.test.ts","status":"renamed","previous_filename":"agent/src/moved.ts"}]' \
+  policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate refuses agent source renamed into agent/test' 2 0
+PR_FILES_JSON='[{"filename":"agent/test/runner.test.ts","status":"modified"}]' CHECKS_JSON='[]' \
+  policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate accepts an agent/test-only diff' 0 1
+PR_FILES_JSON='[{"filename":"agent/test/runner.test.ts","status":"modified"},{"filename":"web/src/App.tsx","status":"modified"}]' \
+  policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate refuses agent/test mixed with other paths' 2 0
+grep -qF 'MAIN_CI_GATE_REFUSED: an agent/test/** change must be the whole diff' "$WORK/policy.out" ||
+  fail 'mixed agent/test diff was refused for another reason'
+PR_FILES_JSON='[{"filename":"agent/test/moved.test.ts","status":"renamed","previous_filename":"docs/moved.md"}]' \
+  policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate refuses a non-agent path renamed into agent/test' 2 0
+PR_FILES_JSON='[{"filename":"agent/test/runner.test.ts","status":"modified"},{"filename":"changelog.d/0b1c2d3e-4f50-4a61-8b72-93a4b5c6d7e8.md","status":"added"}]' CHECKS_JSON='[]' \
+  policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate accepts agent/test with a changelog fragment' 0 1
 POLICY_LABELS='[{"name":"area::security"}]' policy_run vtmocanu/uzi --main-ci-gate
 pol_want 'main CI gate refuses a trust-boundary marker' 2 0
 POLICY_ROLLUP='[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"FAILURE"}]' \
@@ -1455,7 +1485,7 @@ WRITERS_LATE=1 WRITERS_OUT='{"writers":[{"run_id":"late-fix","kind":"ci_fix","st
 pol_want 'main CI gate refuses a pending writer at the final recheck' 14 0
 [ "$(cat "$WRITERS_CALLS")" = 2 ] || fail 'main CI gate skipped the final writer read'
 unset POLICY_REWORK HELPER_REPO ADMIN_RW HELPER_CALLS WRITERS_CALLS WRITERS_ARGS WRITERS_OUT PR_FILES_JSON
-echo 'PASS main-ci-gate: exact-head waiver does not bypass migration, trust, known red or writer refusal'
+echo 'PASS main-ci-gate: exact-head waiver does not bypass migration, trust, agent/** or guard paths, known red or writer refusal'
 
 echo 'PASS merge-policy: six changes/admin modes/repo spellings refuse stale policy; rebase/unrelated-main/own-policy-edit/remote-head accept; Git errors refuse; optional lock still checks; confirm-only skips; fragment guard refuses uncited multi-fragment PRs (15) and incomplete metadata (2), counting only added <uuid>.md fragments'
 if [ "${UZI_MERGE_POLICY_ONLY:-0}" = 1 ]; then exit 0; fi

@@ -1113,7 +1113,9 @@ case "$*" in
   *'/issues/42/comments?'*) cat "$ACTIVITY/comment" ;;
   *'/pulls/42/reviews?'*) cat "$ACTIVITY/review" ;;
   *'/pulls/42/comments?'*) cat "$ACTIVITY/reply" ;;
-  *'/actions/runs?'*) cat "$ACTIVITY/runs" ;;
+  *'/actions/runs?'*)
+    if [ -e "$ACTIVITY/runs.next" ] && [ -e "$ACTIVITY/runs.read" ]; then cat "$ACTIVITY/runs.next"
+    else touch "$ACTIVITY/runs.read"; cat "$ACTIVITY/runs"; fi ;;
   *) echo "unexpected author lookup: $*" >&2; exit 1 ;;
 esac
 STUB
@@ -1127,6 +1129,7 @@ reset_activity() {
   printf '[]\n' > "$ACTIVITY/review"
   printf '[]\n' > "$ACTIVITY/reply"
   printf '{"workflow_runs":[]}\n' > "$ACTIVITY/runs"
+  rm -f "$ACTIVITY/runs.next" "$ACTIVITY/runs.read"
   printf '{"resources":{"core":{"limit":5000,"remaining":10,"reset":1800000000}}}\n' > "$ACTIVITY/quota"
   : > "$ACTIVITY/calls"
   unset AUTHOR_HEAD AUTHOR_VIEW_FAIL AUTHOR_LOGIN
@@ -1157,9 +1160,25 @@ printf '[]\n[{"id":124,"user":{"type":"User","login":"pr-contributor"},"created_
 author_watch pagination 13
 
 reset_activity
-jq -n --arg sha "$since" '{workflow_runs:[{id:456,head_sha:$sha,status:"completed",conclusion:"action_required"}]}' > "$ACTIVITY/runs"
-author_watch approval 13 --after 2100-01-01T00:00:00Z
-grep -qxF "RESULT=author_attention reason=ci_approval_required run=456 head=$since" "$WORK/author-approval.out" || fail 'approval not named'
+# An approval request pending at startup stays quiet; a new one, or a new attempt, exits 13.
+jq -n --arg sha "$since" '{workflow_runs:[{id:456,run_attempt:1,head_sha:$sha,status:"completed",conclusion:"action_required"}]}' > "$ACTIVITY/runs"
+author_watch approval-baseline 2 --after 2100-01-01T00:00:00Z
+grep -qxF RESULT=timeout "$WORK/author-approval-baseline.out" || fail 'pending approval at startup was not quiet'
+# A missing or malformed attempt is unknown and cannot initialize the baseline.
+for bad in 'del(.run_attempt)' '.run_attempt="2"' '.run_attempt=0' '.run_attempt=1.5'; do
+  reset_activity
+  jq -n --arg sha "$since" --arg bad "$bad" '{workflow_runs:[{id:456,run_attempt:1,head_sha:$sha,status:"completed",conclusion:"action_required"}]} | .workflow_runs[0] |= ('"$bad"')' > "$ACTIVITY/runs"
+  author_watch "approval-bad-attempt" 9 --after 2100-01-01T00:00:00Z
+  grep -q 'author_ci' "$WORK/author-approval-bad-attempt.out" || fail "malformed attempt ($bad) was not unknown"
+done
+for next in new-run new-attempt; do
+  reset_activity
+  printf '{"workflow_runs":[]}\n' > "$ACTIVITY/runs"
+  [ "$next" = new-attempt ] && jq -n --arg sha "$since" '{workflow_runs:[{id:456,run_attempt:1,head_sha:$sha,status:"completed",conclusion:"action_required"}]}' > "$ACTIVITY/runs"
+  jq -n --arg sha "$since" --arg next "$next" '{workflow_runs:[{id:456,run_attempt:(if $next=="new-attempt" then 2 else 1 end),head_sha:$sha,status:"completed",conclusion:"action_required"}]}' > "$ACTIVITY/runs.next"
+  author_watch "approval-$next" 13 --after 2100-01-01T00:00:00Z
+  grep -qxF "RESULT=author_attention reason=ci_approval_required run=456 head=$since" "$WORK/author-approval-$next.out" || fail "approval $next not named"
+done
 
 reset_activity
 jq -n '[{id:1,user:{type:"Bot",login:"pr-contributor"},created_at:"2026-11-19T10:00:00Z"},
