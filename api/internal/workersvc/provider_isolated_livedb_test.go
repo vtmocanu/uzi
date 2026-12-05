@@ -183,7 +183,8 @@ func (p *pisoFix) cloneService(hosts ...string) *Service {
 
 // TestProviderSiteListJobCreateLiveDB: a site-list job under a selected provider source is admitted for a
 // listed host on 443 and frozen on all five binding columns and its egress profile; every single fault
-// (unusable source, unknown profile, unlisted host, a non-443 port, an unmapped model) is its own typed
+// (unusable source, unknown profile, a product's disallowed profile, unlisted host, a non-443 port, an
+// unmapped model) is its own typed
 // refusal and commits NOTHING: no run, no input, no origin, and the stored input file the create was about
 // to attach is back to unattached. The vendor site-list job is unchanged.
 //
@@ -243,6 +244,17 @@ func TestProviderSiteListJobCreateLiveDB(t *testing.T) {
 			p.wantRolledBack(f.ID)
 		})
 	}
+	t.Run("a product token naming a profile its product is not allowed (host listed): 403, nothing committed, input unattached", func(t *testing.T) {
+		// pisoLaneHost is listed (newPIsoFix), so the product's disallowed profile is the only fault.
+		p := newPIsoFix(t)
+		prod, tok := p.je.seedProduct(t, p.userID, []string{"research"}) // allowed no site list
+		req, f := p.siteInput(productCaller(p.userID, prod, tok))
+		_, err := p.svc.CreateJobRun(p.env.ctx, req)
+		if !errors.Is(err, ErrJobProfileNotAllowed) { // the handler maps it to 403 egress_profile_not_allowed
+			t.Fatalf("err = %v, want ErrJobProfileNotAllowed", err)
+		}
+		p.wantRolledBack(f.ID)
+	})
 	t.Run("an unmapped model: typed refusal, nothing committed, input unattached", func(t *testing.T) {
 		p := newPIsoFixMap(t, pvJobNoSonnetMap)
 		req, f := p.siteInput(cliCaller(p.userID))

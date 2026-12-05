@@ -633,7 +633,9 @@ func (s *Service) lockedOperatorRefusal(ctx context.Context, q any, locked store
 // needs the judge capability, not the checker one), and a Claude job claude_provider_job_v1 (PRD #4322
 // M1b), each mirroring the SQL claim clause. isolated is true for a profile-bound run (its row has an
 // egress_profile_id): a profile-bound Claude job additionally needs claude_provider_isolated_v1 (PRD #4322
-// M3), mirroring the SQL clause on r.egress_profile_id. Callers with no run in hand pass false.
+// M3), mirroring the SQL clause on r.egress_profile_id. A caller deciding for a run passes whether its row has an
+// egress_profile_id; the term applies to kind job only, so a caller deciding for another kind passes false (the
+// code cross-check fast-fail does, for runkind.CrossCheck, though it has a run in hand).
 func workerSupportsProvider(w store.Worker, engine, kind string, isolated bool) bool {
 	if kind == runkind.EvalGrade && (!slices.Contains(w.ProtocolCapabilities, capability.EvalGradeV1) ||
 		!slices.Contains(w.ProtocolCapabilities, capability.EvalGradeProviderV1)) {

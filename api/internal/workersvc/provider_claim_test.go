@@ -226,15 +226,17 @@ func TestProviderBoundRowsRefuseUnsupportedLanes(t *testing.T) {
 		t.Errorf("isolated: err = %v, want provider_lane_unsupported", err)
 	}
 	// A profile-bound provider JOB is admitted on the isolated lane since PRD #4322 M3, but only for a lane worker
-	// advertising claude_provider_isolated_v1. The old-capability fixture is the real pre-M3 lane job worker
-	// (job_runner_v1, job_files_v1, claude_provider_v1, claude_provider_job_v1, isolated_fetch_v1,
-	// isolated_job_v1, lane marker set) minus ONLY the new capability: it is refused terminally against a
-	// counting store that fails the test on any provider read and on the vault's ciphertext read, so nothing
-	// was read and nothing opened. The fully capable lane worker is the positive control: it passes the same
-	// lane gates and reaches the provider reads (its host is listed), so the zero above is the capability
-	// term's doing and not a fake that reads nothing.
+	// advertising claude_provider_isolated_v1. The old-capability fixture is the job-relevant subset of the
+	// pre-M3 lane job worker (job_runner_v1, job_files_v1, claude_provider_v1, claude_provider_job_v1,
+	// isolated_fetch_v1, isolated_job_v1, lane marker set) minus ONLY the new capability: it is refused
+	// terminally against a counting store that fails the test on any provider read, on the vault's ciphertext
+	// read and on the job-lane write that precedes the binding reads (ClearJobResultForRun), so nothing was
+	// read, written or opened: assembleClaim's own capability backstop refuses it, not the later check inside
+	// assembleProviderBinding. The fully capable lane worker is the positive control: it passes the same
+	// lane gates and reaches the job-lane write and the provider reads (its host is listed), so the zero above
+	// is the capability term's doing and not a fake that counts nothing.
 	isoJob := pisoIsolatedJob(providerKeyModeUser)
-	oldReads := newPisoReads(t, "GetModelProviderRevisionForOwner", "GetProviderBindingKeyByID", "GetUserSecretCiphertextByID")
+	oldReads := newPisoReads(t, "ClearJobResultForRun", "GetModelProviderRevisionForOwner", "GetProviderBindingKeyByID", "GetUserSecretCiphertextByID")
 	oldSvc, _ := pisoUser(t, isoJob, oldReads, pisoLaneHost)
 	oldLane := store.Worker{ProtocolCapabilities: pisoOldLaneCaps, IsolatedLane: true}
 	if _, err := oldSvc.assembleClaim(context.Background(), oldLane, isoJob); !errors.Is(err, ErrProviderLaneUnsupported) || !errors.Is(err, errCredentialUnavailable) {
@@ -249,8 +251,8 @@ func TestProviderBoundRowsRefuseUnsupportedLanes(t *testing.T) {
 	if _, err := fullSvc.assembleClaim(context.Background(), fullLane, isoJob); errors.Is(err, ErrProviderLaneUnsupported) || errors.Is(err, errIsolatedLaneMismatch) || errors.Is(err, errIsolatedClaimRefused) {
 		t.Errorf("isolated job on a fully capable lane worker: err = %v, want it past every lane gate", err)
 	}
-	if fullReads.counts["GetModelProviderRevisionForOwner"] == 0 {
-		t.Errorf("isolated job on a fully capable lane worker: reads = %v, want the provider reads the control exists to reach", fullReads.counts)
+	if fullReads.counts["ClearJobResultForRun"] != 1 || fullReads.counts["GetModelProviderRevisionForOwner"] == 0 {
+		t.Errorf("isolated job on a fully capable lane worker: reads = %v, want the job-lane write and the provider reads the control exists to reach", fullReads.counts)
 	}
 	// The lane assemblers themselves refuse too (defence in depth for a direct call).
 	if _, err := svc.assembleJudgeClaim(context.Background(), store.Worker{}, providerBoundRow(runkind.Judge)); !errors.Is(err, ErrProviderLaneUnsupported) {

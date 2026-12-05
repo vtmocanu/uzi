@@ -48,6 +48,11 @@ func TestProviderIsolatedCapabilityClauseFormsPinned(t *testing.T) {
 		return `AND \(` + run + `\.model_provider_key_mode IS NULL OR ` + run + `\.egress_profile_id IS NULL OR 'claude_provider_isolated_v1' = ANY\(` + caps + `\)\)`
 	}
 	type occurrence struct{ run, caps string }
+	// boundCaps is the capability source of ClaimRun's primary clause: a bind parameter, whose number the
+	// generated SQL fixes. The number is read from that occurrence's own isolated_job_v1 clause and the same
+	// literal is then required in its provider term, so a term mis-sourced to another array parameter is named.
+	const boundCaps = `\$\d+::text\[\]`
+	boundParam := regexp.MustCompile(`^'isolated_job_v1' = ANY\((\$\d+)::text\[\]\)`)
 	// Textual order within each constant: the primary ClaimRun clause precedes its fleet-spread peer mirror,
 	// and the two saturation arms follow each other.
 	sites := []struct {
@@ -55,7 +60,7 @@ func TestProviderIsolatedCapabilityClauseFormsPinned(t *testing.T) {
 		occurrences []occurrence
 	}{
 		{jobs, "lockUnservableEphemeralJobWorkers", []occurrence{{"r", `w\.protocol_capabilities`}}},
-		{runtime, "claimRun", []occurrence{{"r", `\$\d+::text\[\]`}, {"r", `p\.protocol_capabilities`}}},
+		{runtime, "claimRun", []occurrence{{"r", boundCaps}, {"r", `p\.protocol_capabilities`}}},
 		{runtime, "countOnlineWorkersClaimableForRun", []occurrence{{"run", `w\.protocol_capabilities`}}},
 		{runtime, "listUnplaceableQueuedRunsForEphemeral", []occurrence{{"r", `wj\.protocol_capabilities`}}},
 		{runtime, "listSaturationQueuedRunsForEphemeral", []occurrence{{"r", `w\.protocol_capabilities`}, {"r", `w\.protocol_capabilities`}}},
@@ -79,6 +84,14 @@ func TestProviderIsolatedCapabilityClauseFormsPinned(t *testing.T) {
 		}
 		for i, start := range starts {
 			o := site.occurrences[i]
+			if o.caps == boundCaps {
+				m := boundParam.FindStringSubmatch(sql[start:])
+				if m == nil {
+					t.Errorf("%s occurrence %d: the isolated_job_v1 clause is not on a bind parameter array", site.query, i+1)
+					continue
+				}
+				o.caps = regexp.QuoteMeta(m[1]) + `::text\[\]`
+			}
 			// Anchored to its own clause: the isolated_job_v1 clause on this capability source, then (past
 			// the comment lines of the arm) this occurrence's term on the same run alias and source.
 			anchored := regexp.MustCompile(`^'isolated_job_v1' = ANY\(` + o.caps + `\)\)\s*(?:--[^\n]*\n\s*)*` + term(o.run, o.caps))

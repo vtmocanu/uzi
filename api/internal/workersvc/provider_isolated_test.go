@@ -125,16 +125,17 @@ var pisoFullCaps = []string{
 	capability.IsolatedFetchV1, capability.IsolatedJobV1, capability.ClaudeProviderIsolatedV1,
 }
 
-// pisoOldLaneCaps is the real pre-M3 lane worker: every capability a lane job worker advertised before the
-// isolated provider capability existed, and no other.
+// pisoOldLaneCaps is the job-relevant subset (plan R6) of what a pre-M3 lane job worker advertised: the
+// capabilities the provider job gates consult, minus claude_provider_isolated_v1. It does not list the
+// worker's other, unrelated capabilities.
 var pisoOldLaneCaps = []string{
 	capability.JobRunnerV1, capability.JobFilesV1, capability.ClaudeProviderV1, capability.ClaudeProviderJobV1,
 	capability.IsolatedFetchV1, capability.IsolatedJobV1,
 }
 
-// pisoReads counts the store reads the claim made, by statement, and fails the test on any read named in
-// forbidden: the nil-embedded fakeStore panics on every method not overridden here, so an unexpected read
-// fails loudly too.
+// pisoReads counts the store statements the claim made (reads, and the one job-lane write), by name, and fails
+// the test on any named in forbidden: the nil-embedded fakeStore panics on every method not overridden here, so
+// an unexpected read fails loudly too.
 type pisoReads struct {
 	t         *testing.T
 	forbidden map[string]bool
@@ -182,8 +183,13 @@ func (s *pisoUserStore) GetUserSecretCiphertextByID(context.Context, store.GetUs
 	return store.GetUserSecretCiphertextByIDRow{}, errors.New("the ciphertext read stops the fake claim")
 }
 
-// ClearJobResultForRun is the one job-lane write ahead of the provider binding reads; it is a no-op here.
-func (s *pisoUserStore) ClearJobResultForRun(context.Context, uuid.UUID) error { return nil }
+// ClearJobResultForRun is the one job-lane write ahead of the provider binding reads. It is a no-op here,
+// but it is counted like a read so that a test can forbid it: a claim refused before any store access
+// (the capability backstop in assembleClaim) must not reach it.
+func (s *pisoUserStore) ClearJobResultForRun(context.Context, uuid.UUID) error {
+	s.reads.read("ClearJobResultForRun")
+	return nil
+}
 
 // pisoOperatorStore is the organization-funded claim read surface: identity, revision and grant are served
 // from fixtures; the sealed-key read is counted and stops the claim.
@@ -580,8 +586,9 @@ func TestIsolatedJobClaimKeepsOnlyTheProviderBinding(t *testing.T) {
 			Repo: ClaimRepo{ID: "r", URL: "u", CloneURL: "c"},
 			Secrets: ClaimSecrets{
 				ForgeUsername: secret("forge-user"), ForgePAT: secret("forge-pat"), Codex: &ClaimCodexSecrets{},
-				RunEnv:   []ClaimRunEnvVar{{Name: "SYNTHETIC_VAR", Value: secret("run-env"), Secret: true}},
-				Provider: &ClaimProviderBinding{ProviderID: uuid.NewString(), Revision: 1, Engine: harnessClaude, Credential: secret("gateway-key")},
+				RunEnv:       []ClaimRunEnvVar{{Name: "SYNTHETIC_VAR", Value: secret("run-env"), Secret: true}},
+				RunEnvRedact: []ClaimRunEnvRedact{{Name: "SYNTHETIC_OLD_VAR", Value: secret("run-env-old")}},
+				Provider:     &ClaimProviderBinding{ProviderID: uuid.NewString(), Revision: 1, Engine: harnessClaude, Credential: secret("gateway-key")},
 			},
 			Skills: []ClaimSkill{{Name: "product-skill"}}, SkillsDropped: []ClaimSkillDrop{},
 		}
@@ -609,9 +616,13 @@ func TestIsolatedJobClaimKeepsOnlyTheProviderBinding(t *testing.T) {
 		if in.Secrets.Provider != want || in.Secrets.Provider.Credential == "" {
 			t.Fatalf("secrets.provider = %+v, want the binding the job claim carried", in.Secrets.Provider)
 		}
-		s := in.Secrets
-		if s.AnthropicOAuthToken != "" || s.ForgePAT != "" || s.ForgeUsername != "" || s.ForgeFetchPAT != "" || s.Codex != nil || s.RunEnv != nil || s.RunEnvRedact != nil {
-			t.Fatalf("secrets = %+v, want only the provider binding", s)
+		// The fixture seeds every secret the strip clears (forge username and PAT, the Codex block, the run
+		// environment and its redaction set), so the whole struct must end as the provider binding alone. It
+		// seeds no AnthropicOAuthToken and no ForgeFetchPAT on purpose: assembleJobClaim builds a provider
+		// job's secrets with only the provider binding, so neither is ever present on such a claim, and
+		// stripForIsolation never clears the Anthropic token (the vendor subtest below pins that).
+		if !reflect.DeepEqual(in.Secrets, ClaimSecrets{Provider: want}) {
+			t.Fatalf("secrets = %+v, want only the provider binding", in.Secrets)
 		}
 		if !reflect.DeepEqual(in.Repo, ClaimRepo{}) || len(in.Agents) != 0 {
 			t.Fatalf("repo %+v agents %v, want none", in.Repo, in.Agents)

@@ -54,9 +54,10 @@ func (s *Service) isolateClaim(ctx context.Context, run store.Run, payload *Clai
 // the lane's job runner needs it (it replaces the Anthropic OAuth token a vendor claim carries), so
 // it is saved before the strip and re-attached only when keepProductSkills AND providerBoundRun(run)
 // hold. The final provider recheck (lockedProviderRefusal) refuses a bound row whose payload carries
-// no binding as provider_binding_stale, so a claim that lost it here would never be delivered. Every
-// other secret the strip clears stays cleared: no OAuth token, forge credential, Codex block or run
-// environment reaches an isolated provider job.
+// no binding as provider_binding_stale, so a claim that lost it here would never be delivered.
+// assembleJobClaim builds a provider job's secrets with only the provider binding (no OAuth token is
+// ever present on it), the strip clears the forge credentials, the Codex block and the run
+// environment, and the provider binding is the only secret re-attached.
 func (s *Service) isolateClaimKeeping(ctx context.Context, run store.Run, payload *ClaimPayload, keepProductSkills bool) error {
 	if s.txBeginner == nil {
 		return fmt.Errorf("%w: no transaction source to mint the fetch credential", errIsolatedClaimRefused)

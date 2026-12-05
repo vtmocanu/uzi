@@ -341,8 +341,9 @@ const ClaudeProviderJobV1 = "claude_provider_job_v1"
 // fetch credential and the site-list snapshot, and no Anthropic OAuth token. A protocol capability and a
 // NON-BYPASSABLE ClaimRun, placement and sweep clause, layered on claude_provider_job_v1 and
 // isolated_job_v1 for a job that carries both a provider binding and an egress profile: a lane worker
-// released before M3 has the other two, would refuse the provider claim at its preflight, and so is never
-// handed one. Vendor site-list jobs and provider jobs without a site list are unchanged.
+// released before M3 has the other two, would refuse the provider claim at its JobRunner provider gate
+// (before any lane preflight), and so is never handed one. Vendor site-list jobs and provider jobs without
+// a site list are unchanged.
 const ClaudeProviderIsolatedV1 = "claude_provider_isolated_v1"
 
 // ClaudeProviderCheckerV1 identifies workers whose cross-check runner can run a provider-bound
