@@ -11,7 +11,7 @@ The isolated research lane is a worker namespace with no internet, plus
 content. It exists so an official-sources research run ([PRD
 #1906](../prds/done/1906-official-sources-web-research.md)) can read a vendor's
 documentation and datasheets from hosts on an admin-approved [site
-list](egress-profiles.md) and nowhere else, with every attempt that reaches the fetcher logged. The
+list](egress-profiles.md) and nowhere else, with every attempt the fetcher admits logged. The
 design rationale is in [ADR-1906](../adr/1906-isolated-fetch-lane.md).
 
 **What uses the lane.** A run is placed in the lane only when it is bound to a
@@ -327,8 +327,8 @@ A listed gateway is therefore an operator-trusted content channel: it holds the
 run's key and writes the model's responses. A gateway that itself searches or
 proxies the web can put content into a run that is not on the site list, which
 the fetcher and its source log never see. Agent-initiated URL retrieval is still
-only through the fetcher, and every such attempt that reaches the fetcher is still
-in the source log.
+only through the fetcher, and every such attempt the fetcher admits is still in
+the source log.
 
 ### The fetch tool and the key
 
@@ -447,7 +447,7 @@ The reason codes a refused row carries include `off_list`, `redirect_off_list`,
 `bad_request`, `url_too_long` (the requested URL itself is too long),
 `admission_refused`, `credential_invalid`, `control_unavailable` or `busy`;
 those refusals happen before a row is written, so they never appear in the log.
-On a provider run the worker's key screen answers `provider_key_in_url` before
+On a provider-bound job the worker's key screen answers `provider_key_in_url` before
 the request leaves the worker, so that refusal is not in the log either.
 `log_failed` means the fetcher could not confirm the log write: the row may or
 may not exist.

@@ -266,7 +266,7 @@ its revision or the allowlist entry is gone when it is claimed, it fails termina
 **Rolling out provider jobs.** A provider-bound job is claimed only by a non-Docker worker advertising
 both `claude_provider_job_v1` and `claude_provider_v1`, which means a worker image from a release that
 includes provider jobs. Upgrade worker images before owners rely on provider jobs. Until a capable
-worker is online the job stays `queued` and its health reads "no worker that supports provider jobs
+worker is online a provider job without a site list stays `queued` and its health reads "no worker that supports provider jobs
 (claude_provider_job_v1) is online"; this covers a fleet of only older workers and a fleet of only
 isolated (Docker) ephemeral workers. A job already bound to an ephemeral worker that registered
 without the capabilities is failed by the sweeper as `no_job_capable_worker` with the reason "the
@@ -282,12 +282,13 @@ is a provider runs on the isolated research lane and is admitted only through a 
 also advertises `claude_provider_isolated_v1`, which a lane worker advertises with `isolated_fetch_v1`
 and `isolated_job_v1` (and never under the uid split). Upgrade the lane's worker image before or with the
 api: a lane worker without it never claims such a job, and once bound to one the sweeper fails it with
-the reason above. There is no migration and no new health text. The api is a single replica with
+the reason above. There is no migration and no new health text: while it waits, a provider site-list job's
+health reads the isolated-lane wait reason, like any site-list job. The api is a single replica with
 `strategy: Recreate`, so changing `providerHosts` restarts it, and claims after the restart use the new
 list; the lane's network policy converges on its own schedule (see [Rolling out and removing a
 host](./isolated-research-lane.md#rolling-out-and-removing-a-host)). An image-only rollback of the api to
 a release from before M3 fails closed: a queued provider site-list job fails terminally at its next claim
-(`credential unavailable: provider_lane_unsupported`), and a create gets 409 with the same reason.
+(`credential unavailable: provider_lane_unsupported`), and a create gets 409 `provider_lane_unsupported`.
 
 **Activated, with an accepted redirect risk.** Workers advertise the capability `claude_provider_v1`
 by default (no switch), so a run bound to a provider starts on a current worker. The pinned Claude

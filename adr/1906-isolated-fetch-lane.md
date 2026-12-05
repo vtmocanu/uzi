@@ -185,7 +185,7 @@ to drop direct model egress, and the `providerHosts` Allows with it.
     only the next claim is refused. An image-only rollback of the api to a
     release from before M3 fails closed: a queued provider site-list job fails
     terminally at its next claim (`credential unavailable:
-    provider_lane_unsupported`), and a create gets 409 with the same reason.
+    provider_lane_unsupported`), and a create gets 409 `provider_lane_unsupported`.
   - **Internal and in-cluster gateways are unsupported.** Names ending in
     `.localhost`, `.local`, `.internal`, `.arpa`, `.svc` or `.cluster.local` are
     refused, and the Drop belts keep the cluster's own ranges and the non-public

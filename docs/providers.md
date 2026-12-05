@@ -213,7 +213,8 @@ unless the provider is yours (or an [admin-shared definition](#admin-shared-prov
   worker scrubs the key from what the job publishes and withholds output files that carry it, but
   matching covers only the key's raw, JSON-escaped, `\/`, `\u`-escaped and percent-encoded forms (other
   encodings such as base64 are not detected), so this guards against accidental
-  publication only, not a malicious or prompt-injected job; see the linked section.
+  publication only, not a malicious or prompt-injected job; see [Jobs on a model
+  provider](./jobs.md#jobs-on-a-model-provider).
 - **Cross-check checkers run on your sources.** A plan or code check whose checker is Claude (the
   checker of a Codex lead) runs on your selected Claude source, and one whose checker is Codex on
   your selected Codex source, each frozen when the checker is created and never falling back to a
