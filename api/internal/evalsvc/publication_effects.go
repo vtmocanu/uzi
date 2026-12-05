@@ -477,12 +477,12 @@ func retryPublicationPreparation(err error) bool {
 	return !errors.Is(err, pushbroker.ErrCIConfigGuard) || errors.Is(err, pushbroker.ErrEvalSnapshotRead)
 }
 
-func publicationPreparationFailureReason(err error, extended bool) string {
+func publicationPreparationFailureReason(err error) string {
 	var unavailable *pushbroker.EvalUploadUnavailableError
 	switch {
 	case errors.Is(err, pushbroker.ErrRefExists):
 		return "ref_already_present"
-	case errors.As(err, &unavailable), extended && errors.Is(err, pushbroker.ErrEvalSnapshotRead):
+	case errors.As(err, &unavailable), errors.Is(err, pushbroker.ErrEvalSnapshotRead):
 		return "ref_prepare_failed"
 	case errors.Is(err, pushbroker.ErrCIConfigGuard):
 		return "ci_config_changed"
@@ -516,7 +516,7 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 	}
 	prepared, extended, err := preparePublicationRef(ctx, options, now)
 	if err != nil {
-		return publicationNext(pubReleased, publicationPreparationFailureReason(err, extended)), nil
+		return publicationNext(pubReleased, publicationPreparationFailureReason(err)), nil
 	}
 	// Check the fresh ID/visibility binding again after the potentially long
 	// pack fetch and reconstruction. The prepared request is tied to this URL.

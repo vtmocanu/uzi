@@ -59,8 +59,19 @@ func TestPublicationPreparationAttemptErrorPreservesObservedGuardRefusal(t *test
 		t.Fatalf("completed guard refusal at cutoff = %v", got)
 	}
 	incomplete := errors.Join(pushbroker.ErrCIConfigGuard, pushbroker.ErrEvalSnapshotRead)
-	if got := publicationPreparationAttemptError(incomplete, context.DeadlineExceeded); !errors.Is(got, context.DeadlineExceeded) {
+	if got := publicationPreparationAttemptError(incomplete, context.DeadlineExceeded); !errors.Is(got, context.DeadlineExceeded) ||
+		errors.Is(got, pushbroker.ErrCIConfigGuard) || errors.Is(got, pushbroker.ErrEvalSnapshotRead) {
 		t.Fatalf("incomplete snapshot at cutoff = %v", got)
+	}
+}
+
+func TestPublicationPreparationFailureReasonDistinguishesSnapshotRead(t *testing.T) {
+	incomplete := errors.Join(pushbroker.ErrCIConfigGuard, pushbroker.ErrEvalSnapshotRead)
+	if got := publicationPreparationFailureReason(incomplete); got != "ref_prepare_failed" {
+		t.Fatalf("incomplete snapshot reason = %q, want ref_prepare_failed", got)
+	}
+	if got := publicationPreparationFailureReason(pushbroker.ErrCIConfigPathChanged); got != "ci_config_changed" {
+		t.Fatalf("observed path change reason = %q, want ci_config_changed", got)
 	}
 }
 
@@ -79,9 +90,9 @@ func TestPublicationPreparationCutoffKeepsDefinitiveResults(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got := publicationPreparationAttemptError(tc.err, context.DeadlineExceeded)
 			if !errors.Is(got, tc.err) || retryPublicationPreparation(got) ||
-				publicationPreparationFailureReason(got, false) != tc.reason {
+				publicationPreparationFailureReason(got) != tc.reason {
 				t.Fatalf("preparation at cutoff: err=%v retry=%t reason=%q, want %v without retry and reason %q",
-					got, retryPublicationPreparation(got), publicationPreparationFailureReason(got, false), tc.err, tc.reason)
+					got, retryPublicationPreparation(got), publicationPreparationFailureReason(got), tc.err, tc.reason)
 			}
 		})
 	}
