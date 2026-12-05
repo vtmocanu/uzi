@@ -717,8 +717,11 @@ all (the first attempt and up to two retries). If the outcome is unknown (a time
 request, a Slack 5xx, or the API restarting mid-send), the summary is marked
 ambiguous and is **not** resent: the lines it covered are treated as handled,
 so a lost summary is not retried and can leave those lines unseen in Slack.
-Nothing is lost from uzi: the run's card, its thread and the web UI carry every
-fact. uzi tries to post each waiting decision's card to its run's thread before
+A lost summary deletes nothing from uzi: a run's live card and thread still show
+its events, and the web UI still shows your runs and schedules. A line with no
+run behind it (a schedule error, for example) has no card or thread, and uzi's
+notification record follows its own retention, so a lost summary can leave such
+a line unseen. uzi tries to post each waiting decision's card to its run's thread before
 the summary. If that post fails, the decision stays open in uzi and is retried
 separately, so for a while you may see neither the card nor the summary in
 Slack; the decision is always available in the web UI.
@@ -760,6 +763,10 @@ more than 7 days old and its owner cannot be reached at that moment
 (deactivated, Slack notifications off, or unlinked), or when its first delivery
 failure is more than 7 days old, whether or not the owner can be reached now. A
 brief unlink can therefore remove a line that was already more than 7 days old.
+A notice deferred again onto a different route (quiet hours, then
+[Digest only](#digest-only)) starts its failure count over, so a failure
+recorded on the old route cannot expire it before the digest that now holds it;
+one deferred again on the same route keeps its first-failure age.
 Open decisions are never deleted while they are open.
 
 ### Daily digest
@@ -799,7 +806,8 @@ ending with a link to uzi for the rest:
   but nothing started) or `fired` when the fire record cannot be read. Below those come the automation
   notices that waited under [Digest only](#digest-only), and an `N more in uzi`
   line for fires and notices past the 10-line limit or folded into the notice
-  overflow count (see [Digest only](#digest-only)).
+  overflow count (see [Digest only](#digest-only)). Notices past the limit are
+  counted without being looked up, and the send still treats them as handled.
 
 Under the sections, one line gives your usage for the last 7 days, for example
 `Last 7 days: 1.2M tokens · $4.10 est. (2 subscription, 1 unreported runs)`:
@@ -814,17 +822,28 @@ Slack message, so a title cannot add a link or a mention.
 that day. Usage alone does not trigger one.
 
 **What the window covers.** Finished and Scheduled cover the time since your
-previous *posted* digest (the first digest covers about the previous 24 hours). Both
-edges sit 5 minutes behind the moment the digest is built, so windows are
-contiguous and a run that finished in the last few minutes before a digest
-appears in the next one. The window has no lower bound: after days without a
-posted digest it reaches back to the last one, and a digest whose result was
-unknown (below) does not move that start, so its lines can repeat in the next
-digest.
+previous *posted* digest (the first digest covers about the previous 24 hours),
+but only Finished is lagged. Its window starts 5 minutes before the moment the
+previous digest was built and ends 5 minutes before this one is built, so
+windows are contiguous and a run that finished in the last few minutes before a
+digest appears in the next one. Scheduled has no lag: it runs from the moment the
+previous posted digest was built to the moment this one is built, because uzi
+keeps only each schedule's latest fire and a lag would drop a schedule that fires
+more often than every 5 minutes. A fire stamped just before a digest is built
+but saved after uzi read it can still fall between two digests, as can a gap
+between the API and database clocks. Neither window has a lower bound: after
+days without a posted digest it reaches back to the last one, and a digest whose
+result was unknown (below) does not move that start, so its lines can repeat in
+the next digest.
 
-**When it is sent.** At your time. If uzi was down, the digest is still sent up
-to 3 hours late; after that the day's digest is skipped and recorded as late,
-and notices it would have carried wait for the next digest. Quiet hours do not
+**When it is sent.** At your time. If uzi was down, the digest can still start
+sending up to 3 hours late. The 3 hours bound when the send starts: uzi checks
+the cutoff immediately before it marks the send as started, and the final DM
+check and send preparation can push the actual Slack request slightly past 3
+hours. After the cutoff the day's digest is skipped and recorded as late, and
+notices it would have carried wait for the next digest. A digest with nothing to
+show whose reads finish after the cutoff is recorded as late, not as empty, and a
+day more than 48 hours past its time is not picked up at all. Quiet hours do not
 hold a digest: it posts at its time even inside your quiet window.
 
 **Sent at most once.** Slack gives `chat.postMessage` no way to detect a
@@ -835,8 +854,11 @@ uzi tries it at most three times in all. If the outcome is unknown (a timeout or
 lost connection after the request, a Slack 5xx, or the API restarting mid-send),
 the digest is marked ambiguous and is **not** resent: the Digest-only notices it
 covered are treated as handled, so a lost digest can leave them unseen in
-Slack. Nothing is lost from uzi: the run's card, its thread and the web UI carry
-every fact, and uzi's notification record keeps its own retention.
+Slack. A lost digest deletes nothing from uzi: a run's live card and thread still
+show its events, and the web UI still shows your runs and schedules. A notice
+with no run behind it (a schedule error, for example) has no card or thread, and
+uzi's notification record follows its own retention, so a lost digest can leave
+such a notice unseen.
 
 ### Digest only
 
@@ -857,7 +879,9 @@ recorded as handled by preference, so uzi does not retry it as a DM.
 - **Notices wait at most 7 days.** A notice older than 7 days when a digest is
   built is dropped, including one a skipped digest released after it crossed 7
   days. Only the Slack line is dropped: uzi's notification record follows its own
-  retention. A repeated notice for the same event refreshes its age.
+  retention. A repeated notice for the same event refreshes its age, and one
+  that moves from quiet hours to the digest also starts its failure count over
+  (see **Retention** under [Quiet hours](#quiet-hours)).
 - **Switching away.** Notices already waiting stay with the digest and are not
   turned back into DMs when you switch to Ping me. If you then turn the digest
   off, nothing carries them and they are dropped after 7 days. A notice already
