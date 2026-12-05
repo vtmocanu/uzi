@@ -268,8 +268,9 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 	}
 	// Leave time on the original transaction context after outbound work stops.
 	refSender := authorized && send && row.Stage == pubRefPending
+	draftSender := authorized && send && row.Stage == pubDraftPending
 	outboundDeadline := time.Now().Add(publicationOperationLimit - publicationSettlementTime)
-	if deadline, ok := ctx.Deadline(); refSender && ok {
+	if deadline, ok := ctx.Deadline(); (refSender || draftSender) && ok {
 		if cutoff := deadline.Add(-publicationSettlementTime); cutoff.Before(outboundDeadline) {
 			outboundDeadline = cutoff
 		}
@@ -303,7 +304,7 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 	if refSender && !publicationRefBudgetAvailable(ctx, r.refNow(), 0) {
 		return publicationNext(pubReleased, "ref_prepare_failed"), row, nil
 	}
-	if row.Stage == pubDraftPending && send && authorized && errors.Is(err, forge.ErrDraftRouteRenamed) {
+	if draftSender && errors.Is(err, forge.ErrDraftRouteRenamed) {
 		return publicationNext(pubManual, draftRouteRenamed), row, nil
 	}
 	if err != nil || clone == "" {
