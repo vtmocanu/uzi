@@ -681,8 +681,8 @@ Evals (issue #4900) bind it too: a Claude eval candidate (selected source or exp
 reviewer (explicit id) freeze the same operator binding, and an ungranted caller gets the unknown-id 404.
 The frozen binding is re-checked at Confirm and at trial and grade admission under the definition row
 `FOR SHARE` (blocking), at a trial or grade claim under `FOR SHARE NOWAIT`, and at a grade's grader input
-under `FOR SHARE NOWAIT` (a trial has no grader input). A refused trial claim or admission fails the whole
-eval as `configuration_invalidated`; a refused grade settles `reviewer_unavailable` before any model call. Lock orders,
+under `FOR SHARE NOWAIT` (a trial has no grader input). A trial claim refused for a provider cause, or a refused trial admission, fails
+the whole eval as `configuration_invalidated`; a refused grade settles `reviewer_unavailable` before any model call. Lock orders,
 migrations and the M2 and #4900 rollbacks: [adr/4324-admin-shared-providers.md](adr/4324-admin-shared-providers.md);
 rationale: [PRD #4540](prds/4540-organization-funded-provider-keys.md); user and incident docs:
 [docs/providers.md](docs/providers.md#organization-key).
@@ -1517,7 +1517,8 @@ chain in the diagram above, with no intervening `running`.
 
 - **claimed → paused (`provider_not_granted`)** (PRD #4540 M2): a run bound to an
   organization-funded key whose owner is no longer granted it is refused at its next claim (an issue,
-  task or chat run parks; a judge or job fails with the typed reason, and never parks). Unlike
+  task or chat run parks; a judge or job fails with the typed reason, and never parks; an eval trial fails and fails
+  its eval as `configuration_invalidated`, and an eval grade run fails `reviewer_unavailable`, issue #4900). Unlike
   `provider_destination_not_allowed` it is not auto-promoted (it is outside the promoter's
   worklist), and unlike `provider_binding_stale` an owner **Resume** is admitted: the next claim decides
   again and re-parks, opening nothing, while the grant is missing. When the promoter sees a
