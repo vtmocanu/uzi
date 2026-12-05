@@ -325,7 +325,7 @@ func TestAnalyticsPROutcomesWithoutRunEndGenericPlanLiveDB(t *testing.T) {
 			}
 			return proParse(t, c.name, raw)
 		}
-		doc := func(args []any) map[string]json.RawMessage {
+		doc := func(args []any) (map[string]json.RawMessage, []byte) {
 			var raw []byte
 			if err := conn.QueryRow(poolCtx, fmt.Sprintf("EXECUTE %s(%s)", stmt, lits(args)), pgx.QueryExecModeSimpleProtocol).Scan(&raw); err != nil {
 				t.Fatalf("%s: EXECUTE: %v", c.name, err)
@@ -334,7 +334,7 @@ func TestAnalyticsPROutcomesWithoutRunEndGenericPlanLiveDB(t *testing.T) {
 			if err := json.Unmarshal(raw, &m); err != nil {
 				t.Fatalf("%s: decode document %s: %v", c.name, raw, err)
 			}
-			return m
+			return m, raw
 		}
 
 		// With the run end: the run end CTE reads its inputs and sorts them (the control, so the
@@ -380,7 +380,8 @@ func TestAnalyticsPROutcomesWithoutRunEndGenericPlanLiveDB(t *testing.T) {
 		t.Logf("%s with_run_end=false, CTE re node:\n%s", c.name, proRender(offRE, 0))
 
 		// The document is the same except for run_end, which is the empty aggregate when false.
-		offDoc, onDoc := doc(c.off), doc(c.on)
+		offDoc, offRaw := doc(c.off)
+		onDoc, onRaw := doc(c.on)
 		for _, key := range []string{"history_start", "buckets", "merge_days"} {
 			if len(offDoc[key]) == 0 || string(offDoc[key]) != string(onDoc[key]) {
 				t.Errorf("%s: member %s differs with the flag:\n false: %s\n true:  %s", c.name, key, offDoc[key], onDoc[key])
@@ -389,18 +390,22 @@ func TestAnalyticsPROutcomesWithoutRunEndGenericPlanLiveDB(t *testing.T) {
 		if len(offDoc) != len(onDoc) {
 			t.Errorf("%s: document members differ: %d without, %d with the run end", c.name, len(offDoc), len(onDoc))
 		}
-		var offRE2, onRE2 store.AnalyticsPROutcomesRunEnd
-		if err := json.Unmarshal(offDoc["run_end"], &offRE2); err != nil {
-			t.Fatalf("%s: decode run_end %s: %v", c.name, offDoc["run_end"], err)
+		if err := proCheckRunEndFlag(offRaw, onRaw); err != nil {
+			t.Errorf("%s: %v", c.name, err)
 		}
-		if err := json.Unmarshal(onDoc["run_end"], &onRE2); err != nil {
-			t.Fatalf("%s: decode run_end %s: %v", c.name, onDoc["run_end"], err)
+		// Sensitivity: the real off document with ONLY run_end replaced by JSON null must be refused,
+		// so a null member can never pass as the zero value.
+		nulled := make(map[string]json.RawMessage, len(offDoc))
+		for k, v := range offDoc {
+			nulled[k] = v
 		}
-		if offRE2.Measured != 0 || offRE2.NoRunEnd != 0 || offRE2.P50 != nil || offRE2.P90 != nil || offRE2.Provider != 0 || offRE2.ObservationFallback != 0 {
-			t.Errorf("%s: run_end without the run end = %s, want measured 0, no_run_end 0, null percentiles", c.name, offDoc["run_end"])
+		nulled["run_end"] = json.RawMessage("null")
+		nulledRaw, err := json.Marshal(nulled)
+		if err != nil {
+			t.Fatalf("%s: marshal the nulled document: %v", c.name, err)
 		}
-		if onRE2.Measured+onRE2.NoRunEnd == 0 || onRE2.P50 == nil {
-			t.Errorf("%s: run_end with the run end = %s; the fixture must measure something for the comparison to mean anything", c.name, onDoc["run_end"])
+		if err := proCheckRunEndFlag(nulledRaw, onRaw); err == nil || !strings.Contains(err.Error(), "run_end") {
+			t.Errorf("%s: the off document with run_end null was not refused for run_end: %v", c.name, err)
 		}
 	}
 }
