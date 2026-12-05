@@ -360,7 +360,7 @@ func TestLinkedTerminalCommentOnAMovedAwayIssueIsLoggedAndTheLifecycleContinuesL
 	if w := f.writes(); len(w) != 0 {
 		t.Fatalf("a write reached the moved-away issue: %+v", w)
 	}
-	if !strings.Contains(logs.String(), "autopilot terminal comment skipped, the linked issue is gone or moved") {
+	if !strings.Contains(logs.String(), "autopilot terminal comment skipped on linked repo") {
 		t.Fatalf("the skipped comment was not logged: %s", logs.String())
 	}
 	if pending, _ := f.pending(t, runID); pending {

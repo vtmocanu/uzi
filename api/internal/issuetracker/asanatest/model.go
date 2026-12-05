@@ -43,7 +43,7 @@ type model struct {
 }
 
 func newModel() *model {
-	return &model{next: 1200000000000000, clock: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	return &model{next: 100, clock: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 }
 
 func (m *model) gid() string {
@@ -215,6 +215,10 @@ type TaskSpec struct {
 func (s *Server) AddTask(spec TaskSpec) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.addTask(spec).gid
+}
+
+func (s *Server) addTask(spec TaskSpec) *taskRec {
 	g := s.m.gid()
 	t := &taskRec{
 		gid: g, name: spec.Name, notes: spec.Notes, workspace: spec.Workspace, completed: spec.Completed,
@@ -231,7 +235,7 @@ func (s *Server) AddTask(spec TaskSpec) string {
 		t.permalink = fmt.Sprintf("%s/0/%s/%s", s.URL, project, g)
 	}
 	s.m.tasks = append(s.m.tasks, t)
-	return g
+	return t
 }
 
 func (s *Server) edit(task string, f func(*taskRec)) {
@@ -286,4 +290,18 @@ func (s *Server) AddStory(task string, role StoryRole, createdBy, text string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.m.stories = append(s.m.stories, storyRec{gid: s.m.gid(), task: task, subtype: string(role), text: text, createdBy: createdBy, createdAt: s.m.tick()})
+}
+
+// TaskSection returns the task's section gid in project, or "" when absent.
+func (s *Server) TaskSection(task, project string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t := s.m.task(task); t != nil {
+		for _, p := range t.memberships {
+			if p.project == project {
+				return p.section
+			}
+		}
+	}
+	return ""
 }

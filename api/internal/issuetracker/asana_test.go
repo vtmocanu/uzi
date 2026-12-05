@@ -39,6 +39,9 @@ func (f *asanaFix) opts() Options {
 		ProjectID:      asanaForgeID,
 		EligibilityTag: TagRef{ID: f.tag, Name: "uzi"},
 		TaskRefs:       f.refs,
+		OpenState:      "To do",
+		ClosedState:    "Completed",
+		ColumnStates:   map[string]string{"active": "Doing"},
 	}
 }
 
@@ -283,18 +286,18 @@ func TestAsanaCheckStateFieldRefusesASectionNamedCompleted(t *testing.T) {
 func TestAsanaListingsRequireAPositiveWorkspaceMatch(t *testing.T) {
 	ctx := context.Background()
 	for _, c := range []struct{ name, entry string }{
-		{"workspace absent", `{"gid":"1300000000000001","name":"x"}`},
-		{"workspace null", `{"gid":"1300000000000001","name":"x","workspace":null}`},
+		{"workspace absent", `{"gid":"201","name":"x"}`},
+		{"workspace null", `{"gid":"201","name":"x","workspace":null}`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newAsanaFix(t)
-			ok := fmt.Sprintf(`{"gid":"1300000000000002","name":"kept","workspace":{"gid":%q}}`, f.srv.WorkspaceGID)
+			ok := fmt.Sprintf(`{"gid":"202","name":"kept","workspace":{"gid":%q}}`, f.srv.WorkspaceGID)
 			f.srv.Override("/tags", `{"data":[`+c.entry+`,`+ok+`],"next_page":null}`)
 			tags, err := f.drv.ListTags(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(tags) != 1 || tags[0].ID != "1300000000000002" {
+			if len(tags) != 1 || tags[0].ID != "202" {
 				t.Errorf("tags = %+v, want only the one placed in the workspace", tags)
 			}
 			f.srv.Override("/projects", `{"data":[`+strings.Replace(c.entry, `"name":"x"`, `"name":"x","archived":false`, 1)+`,`+strings.Replace(ok, `"name":"kept"`, `"name":"kept","archived":false`, 1)+`],"next_page":null}`)
@@ -302,7 +305,7 @@ func TestAsanaListingsRequireAPositiveWorkspaceMatch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(projects) != 1 || projects[0].ID != "1300000000000002" {
+			if len(projects) != 1 || projects[0].ID != "202" {
 				t.Errorf("projects = %+v, want only the one placed in the workspace", projects)
 			}
 		})
@@ -765,26 +768,23 @@ func TestAsanaIssueTextMappedIsAlwaysFalse(t *testing.T) {
 	} = f.drv
 }
 
-func TestAsanaWritesAreNotOfferedAndSendNothing(t *testing.T) {
-	ctx := context.Background()
+func TestAsanaUnsupportedOperations(t *testing.T) {
 	f := newAsanaFix(t)
+	f.task("kept")
+	iid := asanaList2(t, f, forge.ListIssuesOptions{})[0].Issue.IID
 	f.srv.ResetRequests()
-	errs := map[string]error{}
-	errs["ensure"] = f.drv.EnsureLabels(ctx, asanaForgeID, []forge.Label{{Name: "x"}})
-	_, errs["create"] = f.drv.CreateIssue(ctx, asanaForgeID, "t", "d", nil)
-	errs["labels"] = f.drv.UpdateIssueLabels(ctx, asanaForgeID, 1, []string{"a"}, nil)
-	errs["move"] = f.drv.MoveToColumn(ctx, asanaForgeID, 1, forge.ColumnMove{Column: "Doing"})
-	errs["description"] = f.drv.UpdateIssueDescription(ctx, asanaForgeID, 1, "x")
-	errs["state"] = f.drv.SetIssueState(ctx, asanaForgeID, 1, forge.StateClosed)
-	_, errs["events"] = f.drv.ListIssueLabelEvents(ctx, asanaForgeID, 1)
-	_, errs["note"] = f.drv.CreateIssueNote(ctx, asanaForgeID, 1, "x")
-	for name, err := range errs {
-		if !errors.Is(err, issuesource.ErrIssueWriteNotOffered) {
-			t.Errorf("%s: %v, want ErrIssueWriteNotOffered", name, err)
-		}
+	err := f.drv.UpdateIssueDescription(t.Context(), asanaForgeID, iid, "replacement")
+	if !errors.Is(err, issuesource.ErrIssueWriteNotOffered) {
+		t.Errorf("update description: %v", err)
 	}
-	if n := len(f.srv.Requests()); n != 0 {
-		t.Errorf("%d requests sent by writes that are not offered", n)
+	_, err = f.drv.ListIssueLabelEvents(t.Context(), asanaForgeID, iid)
+	if !errors.Is(err, issuesource.ErrIssueWriteNotOffered) {
+		t.Errorf("label events: %v", err)
+	}
+	for _, r := range f.srv.Requests() {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected write: %+v", r)
+		}
 	}
 }
 

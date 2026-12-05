@@ -26,3 +26,8 @@ var (
 	Credential = credential
 	TokenForms = tokenForms
 )
+
+// NewAsanaOver builds a driver over the contract fake's TLS transport.
+func NewAsanaOver(opts Options, base http.RoundTripper) (Driver, error) {
+	return buildAsana(opts, base, nil)
+}

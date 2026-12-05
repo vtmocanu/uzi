@@ -1,5 +1,5 @@
 // Package asanatest is an in-process HTTPS fake of the Asana REST API, modelling only the
-// read routes the issuetracker Asana driver uses (PRD #4765 A2). It honours opt_fields (a
+// routes the issuetracker Asana driver uses (PRD #4765). It honours opt_fields (a
 // field the driver did not ask for is not in the answer, as on the real API), pages with
 // next_page.offset cursors, answers 429 with Retry-After on demand, and models what the
 // driver has to be careful about: a task in several projects and sections, two sections
@@ -67,7 +67,7 @@ func NewServer(t testing.TB) *Server {
 	s := &Server{
 		t:     t,
 		m:     newModel(),
-		Token: strings.Join([]string{"2/", "1200000000000000/", "fixture:", "Yk3mQ8vR2xTn5Lw7"}, ""),
+		Token: strings.Join([]string{"2/", "101/", "fixture:", "Yk3mQ8vR2xTn5Lw7"}, ""),
 	}
 	s.WorkspaceGID = s.m.addWorkspace("Main workspace")
 	s.UserGID = s.m.addUser("Bot User", "bot@example.com")

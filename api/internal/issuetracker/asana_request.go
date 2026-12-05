@@ -1,6 +1,7 @@
 package issuetracker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,18 +27,22 @@ const (
 	maxAsanaOffset = 1024
 )
 
-// asCall describes one GET. path holds unescaped segments below the API prefix; each is
-// escaped when the URL is built. Writes arrive with milestone A3.
+// asCall describes one request. path holds unescaped segments below the API prefix; each is
+// escaped when the URL is built. An empty method is GET.
 type asCall struct {
-	path  []string
-	query url.Values
-	limit int64
-	prov  forge.ResponseProvenance
+	method string
+	data   any // write payload inside Asana's data envelope
+	path   []string
+	query  url.Values
+	limit  int64
+	prov   forge.ResponseProvenance
+	// beforeSend rechecks the task on each write attempt, including after Retry-After.
+	beforeSend func() error
 	// decode, when set, replaces json.Unmarshal into out.
 	decode func([]byte) error
 }
 
-// do sends one GET and decodes a successful JSON answer into out (nil to discard). It
+// do sends one request and decodes a successful JSON answer into out (nil to discard). It
 // returns the HTTP status and the number of body bytes read. Every error is already
 // redacted; a redirect is refused before any body is read; the response is read through a
 // cap. A 429 that carries a Retry-After within asanaRetryCap, and that the ctx can wait
@@ -48,13 +53,31 @@ func (a *asana) do(ctx context.Context, c asCall, out any) (status, n int, err e
 	if len(c.query) > 0 {
 		target += "?" + c.query.Encode()
 	}
+	if c.method == "" {
+		c.method = http.MethodGet
+	}
+	var body []byte
+	if c.data != nil {
+		body, err = json.Marshal(asData[any]{Data: c.data})
+		if err != nil {
+			return 0, 0, a.red.error(err)
+		}
+	}
 	for attempt := 0; ; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		if c.beforeSend != nil {
+			if err := c.beforeSend(); err != nil {
+				return 0, 0, err
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, c.method, target, bytes.NewReader(body))
 		if err != nil {
 			return 0, 0, a.red.error(err)
 		}
 		req.Header.Set("Authorization", "Bearer "+a.token)
 		req.Header.Set("Accept", "application/json")
+		if c.data != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		resp, err := a.client.Do(req)
 		if err != nil {
 			return 0, 0, a.red.error(err)
@@ -70,7 +93,7 @@ func (a *asana) do(ctx context.Context, c asCall, out any) (status, n int, err e
 				continue
 			}
 			// Past the cap, or no time left: the 429 is the answer, classed rate-limited.
-			return status, 0, a.red.sentinel(errRateLimited, status, fmt.Sprintf("GET %s answered HTTP 429", path))
+			return status, 0, a.red.sentinel(errRateLimited, status, fmt.Sprintf("%s %s answered HTTP 429", c.method, path))
 		}
 		return a.finish(resp, c, path, out)
 	}
@@ -85,14 +108,14 @@ func (a *asana) finish(resp *http.Response, c asCall, path string, out any) (sta
 	defer func() { _ = resp.Body.Close() }()
 	status = resp.StatusCode
 	if isRedirect(resp) {
-		return status, 0, a.red.sentinel(ErrRedirectRefused, status, fmt.Sprintf("GET %s answered HTTP %d", path, status))
+		return status, 0, a.red.sentinel(ErrRedirectRefused, status, fmt.Sprintf("%s %s answered HTTP %d", c.method, path, status))
 	}
 	if status < 200 || status > 299 {
 		body, err := readBounded(resp.Body, errorBodyBytes, forge.ResponseError, status)
 		if err != nil {
 			return status, 0, a.red.errorStatus(err, status)
 		}
-		return status, len(body), a.red.errorStatus(fmt.Errorf("asana: GET %s: HTTP %d: %s", path, status, a.errorText(body)), status)
+		return status, len(body), a.red.errorStatus(fmt.Errorf("asana: %s %s: HTTP %d: %s", c.method, path, status, a.errorText(body)), status)
 	}
 	body, err := readBounded(resp.Body, c.limit, c.prov, status)
 	if err != nil {
@@ -111,9 +134,9 @@ func (a *asana) finish(resp *http.Response, c asCall, path string, out any) (sta
 	}
 	if decodeErr != nil {
 		if isPackageSentinel(decodeErr) {
-			return status, len(body), a.red.sentinel(decodeErr, status, fmt.Sprintf("GET %s: decode response", path))
+			return status, len(body), a.red.sentinel(decodeErr, status, fmt.Sprintf("%s %s: decode response", c.method, path))
 		}
-		return status, len(body), a.red.errorStatus(fmt.Errorf("asana: GET %s: decode response: %w", path, decodeErr), status)
+		return status, len(body), a.red.errorStatus(fmt.Errorf("asana: %s %s: decode response: %w", c.method, path, decodeErr), status)
 	}
 	return status, len(body), nil
 }

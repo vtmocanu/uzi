@@ -72,7 +72,7 @@ func (a *asana) toIssue(t asTask, iid int64) forge.Issue {
 		UpdatedAt:   parseAsanaTime(t.ModifiedAt),
 		Assignees:   []int64{},
 	}
-	if t.Completed {
+	if t.isCompleted() {
 		issue.State = string(forge.StateClosed)
 	}
 	if t.CreatedBy != nil && ValidIDFor(KindAsana, t.CreatedBy.GID) {
@@ -96,7 +96,7 @@ func (a *asana) toIssue(t asTask, iid int64) forge.Issue {
 // stateName is the State a task is in: Completed once completed, else its section in the
 // bound project (never another project's), "" when it has none or the name is refused.
 func (a *asana) stateName(t asTask) string {
-	if t.Completed {
+	if t.isCompleted() {
 		return completedStateName
 	}
 	if m := a.membership(t); m != nil && m.Section != nil && !stateNameProblem(m.Section.Name) {
@@ -141,12 +141,7 @@ func (a *asana) list(ctx context.Context, projectID int64, opts forge.ListIssues
 	if err := a.requireWorkspace(); err != nil {
 		return nil, err
 	}
-	for _, l := range opts.Labels {
-		if labelNameProblem(l) {
-			return nil, a.red.sentinel(ErrInvalidLabelName, 0, "name is empty, too long, or has a brace or control character")
-		}
-	}
-	tagIDs, err := a.resolveTagGIDs(ctx, opts.Labels)
+	tagIDs, err := a.resolveTagGIDs(ctx, opts.Labels, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -233,30 +228,27 @@ func (a *asana) matches(t asTask, opts forge.ListIssuesOptions, tagIDs map[strin
 	}
 	switch opts.State {
 	case forge.StateOpened:
-		if t.Completed {
+		if t.isCompleted() {
 			return false
 		}
 	case forge.StateClosed:
-		if !t.Completed {
+		if !t.isCompleted() {
 			return false
 		}
 	}
 	return opts.UpdatedAfter == nil || !parseAsanaTime(t.ModifiedAt).Before(*opts.UpdatedAfter)
 }
 
-// resolveTask is the one step every per-task method starts with. It checks projectID
-// against the bound project and resolves the number to its gid before any task request; an
-// unknown number is *forge.IssueNotFoundError and no request is made. The task must then be
-// in the connection's workspace and a member of the bound project (PRD #4765 A4): a task
-// removed from the project, or one outside the workspace, reads as gone.
-func (a *asana) resolveTask(ctx context.Context, projectID, issueIID int64, fields string) (asTask, error) {
+// taskGID resolves the repo-local number. An unknown number or a different
+// forge project is refused before contacting Asana.
+func (a *asana) taskGID(ctx context.Context, projectID, issueIID int64) (string, error) {
 	if err := a.requireProject(projectID); err != nil {
-		return asTask{}, err
+		return "", err
 	}
 	if err := a.requireWorkspace(); err != nil {
-		return asTask{}, err
+		return "", err
 	}
-	notFound := func(err error) (asTask, error) { return asTask{}, &forge.IssueNotFoundError{Err: err} }
+	notFound := func(err error) (string, error) { return "", &forge.IssueNotFoundError{Err: err} }
 	if issueIID <= 0 {
 		return notFound(a.fail("asana: issue number %d is out of range", issueIID))
 	}
@@ -265,11 +257,26 @@ func (a *asana) resolveTask(ctx context.Context, projectID, issueIID int64, fiel
 		return notFound(a.fail("asana: issue number %d is unknown", issueIID))
 	}
 	if err != nil {
-		return asTask{}, a.red.error(err)
+		return "", a.red.error(err)
 	}
 	if !ValidIDFor(KindAsana, gid) {
-		return asTask{}, a.fail("asana: stored task id is malformed")
+		return "", a.fail("asana: stored task id is malformed")
 	}
+	return gid, nil
+}
+
+func (a *asana) resolveTask(ctx context.Context, projectID, issueIID int64, fields string) (asTask, error) {
+	gid, err := a.taskGID(ctx, projectID, issueIID)
+	if err != nil {
+		return asTask{}, err
+	}
+	return a.readTask(ctx, gid, fields)
+}
+
+// readTask requires a current membership in the bound project and workspace
+// (A4). It runs again before replaying a per-task write after a 429.
+func (a *asana) readTask(ctx context.Context, gid, fields string) (asTask, error) {
+	notFound := func(err error) (asTask, error) { return asTask{}, &forge.IssueNotFoundError{Err: err} }
 	var out asData[asTask]
 	status, _, err := a.do(ctx, asCall{
 		path:  []string{"tasks", gid},

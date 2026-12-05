@@ -650,7 +650,7 @@ func (l *Lifecycle) maybeTerminalComment(ctx context.Context, runID uuid.UUID, s
 	if _, err := tracker.CreateIssueNote(ctx, mc.ForgeProjectID, mc.IssueIid.Int64, body); err != nil {
 		// Already PAT-redacted by the driver. Recorded but lost (never retried).
 		if forgesvc.IssueWriteSkippable(err) {
-			slog.Info("run lifecycle: autopilot terminal comment skipped, the linked issue is gone or moved", "run", runID, "reason", err)
+			slog.Info("run lifecycle: autopilot terminal comment skipped on linked repo", "run", runID, "reason", err)
 			return
 		}
 		slog.Warn("run lifecycle: post autopilot terminal comment", "run", runID, "error", err)
