@@ -49,6 +49,12 @@ import (
 //     UZI_PRH_EXPECT_OUTCOMES=1 go test -tags analyticsevidence -count=1 -v -timeout 55m \
 //     -run '^TestAnalyticsPRHistoryReadsEvidenceLiveDB$' ./internal/handler
 //
+// Fingerprint provenance: a fingerprint counts only if TestAnalyticsPRHistorySeedEvidenceLiveDB
+// printed it on a freshly seeded throwaway database. A retained database of unknown provenance is
+// re-seeded, never re-fingerprinted (fingerprinting what is there would only certify it to itself).
+// A base-revision run copies BOTH harness files into the base export: this tagged file and
+// analytics_pr_history_fingerprint_livedb_test.go (untagged, the digest templates it needs).
+//
 // Optional environment:
 //
 //	UZI_EVIDENCE_LOG              absolute path, appended (every PRH- line)
@@ -353,9 +359,10 @@ func prhevCheckInvariants(ctx context.Context, q prhevQuerier) error {
 	return nil
 }
 
-// prhevFingerprint is the seed's identity: row counts, an md5 over every history row and over
-// the heavy owner's delivery runs on the heavy PR, and the heavy ids. The session time zone is
-// pinned to UTC so the row text is the same on every connection.
+// prhevFingerprint is the seed's identity: row counts, an md5 over every history row, md5 digests
+// of every run (the columns the analytics statements read), repo and forge connection, and the
+// heavy ids. The digests are the shared templates of analytics_pr_history_fingerprint_livedb_test.go.
+// The session time zone is pinned to UTC so the row text is the same on every connection.
 func prhevFingerprint(ctx context.Context, c *pgx.Conn) (string, prhevHeavy, error) {
 	var h prhevHeavy
 	if _, err := c.Exec(ctx, `SET TimeZone = 'UTC'`); err != nil {
@@ -367,7 +374,7 @@ func prhevFingerprint(ctx context.Context, c *pgx.Conn) (string, prhevHeavy, err
 		return "", h, fmt.Errorf("heavy repo: %w", err)
 	}
 	var runs, repos, heads, events int64
-	var headsMD5, eventsMD5, runsMD5 string
+	var headsMD5, eventsMD5, runsMD5, reposMD5, connsMD5 string
 	for _, q := range []struct {
 		sql string
 		dst []any
@@ -378,15 +385,16 @@ func prhevFingerprint(ctx context.Context, c *pgx.Conn) (string, prhevHeavy, err
 		{`SELECT count(*) FROM pr_history_events`, []any{&events}},
 		{`SELECT COALESCE(md5(string_agg(md5(h::text), '' ORDER BY h.repo_id, h.mr_iid)), '') FROM pr_history_heads h`, []any{&headsMD5}},
 		{`SELECT COALESCE(md5(string_agg(md5(e::text), '' ORDER BY e.id)), '') FROM pr_history_events e`, []any{&eventsMD5}},
-		{`SELECT COALESCE(md5(string_agg(concat_ws('|', r.user_id, r.repo_id, r.mr_iid, r.kind, r.status, r.created_at, r.finished_at), ',' ORDER BY r.finished_at)), '')
-		  FROM runs r WHERE r.repo_id = ` + "'" + h.repo.String() + "'", []any{&runsMD5}},
+		{fmt.Sprintf(prfpRunsDigestSQL, "runs"), []any{&runsMD5}},
+		{fmt.Sprintf(prfpReposDigestSQL, "repos"), []any{&reposMD5}},
+		{fmt.Sprintf(prfpConnectionsDigestSQL, "forge_connections"), []any{&connsMD5}},
 	} {
 		if err := c.QueryRow(ctx, q.sql).Scan(q.dst...); err != nil {
 			return "", h, fmt.Errorf("fingerprint %.60q: %w", q.sql, err)
 		}
 	}
-	return fmt.Sprintf("runs=%d,repos=%d,heads=%d,events=%d,heads_md5=%s,events_md5=%s,heavy_runs_md5=%s,heavy_repo=%s,heavy_mr=%d,heavy_user=%s",
-		runs, repos, heads, events, headsMD5, eventsMD5, runsMD5, h.repo, h.mr, h.user), h, nil
+	return fmt.Sprintf("runs=%d,repos=%d,heads=%d,events=%d,heads_md5=%s,events_md5=%s,runs_md5=%s,repos_md5=%s,connections_md5=%s,heavy_repo=%s,heavy_mr=%d,heavy_user=%s",
+		runs, repos, heads, events, headsMD5, eventsMD5, runsMD5, reposMD5, connsMD5, h.repo, h.mr, h.user), h, nil
 }
 
 func prhevSQLList(vals []string) string {
@@ -599,7 +607,10 @@ type prhevEnvelope struct {
 }
 
 // prhevValidate decodes body and checks what every sample must carry.
-func prhevValidate(body []byte, c prhevCase, owner uuid.UUID, now time.Time) (*prhevEnvelope, error) {
+//
+// allStart is the expected first bucket start of an owner "all" window (prhevOwnerAllStart); it is
+// ignored for the other windows.
+func prhevValidate(body []byte, c prhevCase, owner uuid.UUID, now time.Time, allStart *time.Time) (*prhevEnvelope, error) {
 	var env prhevEnvelope
 	if err := json.Unmarshal(body, &env); err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
@@ -620,7 +631,95 @@ func prhevValidate(body []byte, c prhevCase, owner uuid.UUID, now time.Time) (*p
 	case len(env.Buckets) == 0:
 		return nil, errors.New("no buckets")
 	}
+	if err := prhevCheckBucketBounds(&env, c.window, now, allStart); err != nil {
+		return nil, err
+	}
 	return &env, nil
+}
+
+// prhevMaxBuckets is the most weekly buckets an "all" window may carry before the width doubles.
+const prhevMaxBuckets = 104
+
+// prhevCheckBucketBounds checks the envelope's buckets against the pinned clock and the request's
+// window, without calling the production bounds code: every bucket ends where the next starts, the
+// last one ends at now, a day window starts at the UTC midnight of its first day and has one bucket
+// per day, and an "all" window starts at the UTC Monday of the owner's history start (allStart) with
+// a weekly width that doubles while the span would exceed prhevMaxBuckets buckets. The handler's
+// default time zone is UTC.
+func prhevCheckBucketBounds(env *prhevEnvelope, window string, now time.Time, allStart *time.Time) error {
+	b := env.Buckets
+	if len(b) == 0 {
+		return errors.New("no buckets")
+	}
+	for i := 0; i+1 < len(b); i++ {
+		if !b[i].End.Equal(b[i+1].Start) {
+			return fmt.Errorf("bucket %d ends %s but bucket %d starts %s", i, b[i].End, i+1, b[i+1].Start)
+		}
+	}
+	if last := b[len(b)-1]; !last.End.Equal(now) {
+		return fmt.Errorf("last bucket ends %s, want the pinned clock %s", last.End, now)
+	}
+	midnight := func(t time.Time) time.Time {
+		y, m, d := t.UTC().Date()
+		return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+	}
+	days := map[string]int{"7d": 7, "30d": 30, "90d": 90}[window]
+	switch {
+	case days > 0:
+		want := midnight(now).AddDate(0, 0, -(days - 1))
+		if !b[0].Start.Equal(want) {
+			return fmt.Errorf("%s first bucket starts %s, want %s", window, b[0].Start, want)
+		}
+		if len(b) != days {
+			return fmt.Errorf("%s has %d buckets, want %d", window, len(b), days)
+		}
+	case window == "all":
+		if allStart == nil {
+			return errors.New("all window: no expected history start was supplied")
+		}
+		monday := *allStart
+		span := int(midnight(now).Sub(monday).Hours() / 24)
+		w := 1
+		for span/(7*w)+1 > prhevMaxBuckets {
+			w *= 2
+		}
+		n := span/(7*w) + 1
+		if len(b) != n {
+			return fmt.Errorf("all has %d buckets, want %d (history start %s, width %d weeks)", len(b), n, monday, w)
+		}
+		for i := range b {
+			if want := monday.AddDate(0, 0, i*w*7); !b[i].Start.Equal(want) {
+				return fmt.Errorf("all bucket %d starts %s, want %s (history start %s, width %d weeks)", i, b[i].Start, want, monday, w)
+			}
+		}
+	default:
+		return fmt.Errorf("no bounds rule for window %q", window)
+	}
+	return nil
+}
+
+// prhevOwnerAllStart is the expected first bucket start of the owner "all" window: the UTC Monday of
+// the owner's earliest run of any kind (no repo or harness filter, the AnalyticsOwnerHistoryStart
+// statement's scope), clamped to today. It is computed with the harness's own SQL on q.
+func prhevOwnerAllStart(ctx context.Context, q prhevQuerier, owner uuid.UUID, now time.Time) (*time.Time, error) {
+	var earliest *time.Time
+	if err := q.QueryRow(ctx, `SELECT min(created_at) FROM runs WHERE user_id = $1::uuid AND kind = ANY($2::text[])`,
+		owner.String(), runkind.All()).Scan(&earliest); err != nil {
+		return nil, fmt.Errorf("owner history start: %w", err)
+	}
+	if earliest == nil {
+		return nil, fmt.Errorf("owner %s has no runs, so no all window start can be expected", owner)
+	}
+	date := func(t time.Time) time.Time {
+		y, m, d := t.UTC().Date()
+		return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+	}
+	d, today := date(*earliest), date(now)
+	if today.Before(d) {
+		d = today
+	}
+	monday := d.AddDate(0, 0, -((int(d.Weekday()) + 6) % 7))
+	return &monday, nil
 }
 
 func (e *prhevEnvelope) bounds() (starts, ends []time.Time) {
@@ -1319,6 +1418,10 @@ func TestAnalyticsPRHistoryReadsEvidenceLiveDB(t *testing.T) {
 
 	f := newAnFixture(t, 2026)
 	f.now = prhevNow(t)
+	allStart, err := prhevOwnerAllStart(ctx, dbc, owner, f.now)
+	if err != nil {
+		t.Fatal(err)
+	}
 	s := &prhevSession{t: t, f: f, owner: owner}
 	admin := f.user(true)
 	s.jwtAdmin, s.jwtOwner = cliMintJWT(t, f.pool, admin), cliMintJWT(t, f.pool, owner)
@@ -1368,7 +1471,7 @@ func TestAnalyticsPRHistoryReadsEvidenceLiveDB(t *testing.T) {
 		var boundsKey string
 		if code != http.StatusOK {
 			fail("probe status %d: %.120s", code, strings.TrimSpace(string(body)))
-		} else if env, err := prhevValidate(body, c, owner, f.now); err != nil {
+		} else if env, err := prhevValidate(body, c, owner, f.now, allStart); err != nil {
 			fail("probe: %v", err)
 		} else {
 			starts, ends := env.bounds()
@@ -1408,7 +1511,7 @@ func TestAnalyticsPRHistoryReadsEvidenceLiveDB(t *testing.T) {
 			var problem string
 			if code != http.StatusOK {
 				problem = fmt.Sprintf("status %d: %.120s", code, strings.TrimSpace(string(body)))
-			} else if env, err := prhevValidate(body, c, owner, f.now); err != nil {
+			} else if env, err := prhevValidate(body, c, owner, f.now, allStart); err != nil {
 				problem = err.Error()
 			} else {
 				if starts, ends := env.bounds(); boundsKey != "" && fmt.Sprint(starts, ends) != boundsKey {
@@ -1511,5 +1614,80 @@ func prhevOracleScope(outcomes, runEnd bool) string {
 		return "run_end"
 	default:
 		return "none(base)"
+	}
+}
+
+// TestPRHistoryValidateBucketBounds is a pure test (no database) of the bucket bounds checks in
+// prhevValidate: a valid envelope passes and each defect is refused.
+func TestPRHistoryValidateBucketBounds(t *testing.T) {
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC) // a Friday
+	owner := uuid.MustParse("00000000-0000-0000-0000-0000000000a1")
+	day := func(n int) time.Time { return time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC).AddDate(0, 0, n) }
+	type bk struct{ s, e time.Time }
+	body := func(window string, bs []bk, generated time.Time) []byte {
+		var parts []string
+		for _, b := range bs {
+			parts = append(parts, fmt.Sprintf(`{"start":%q,"end":%q}`, b.s.Format(time.RFC3339), b.e.Format(time.RFC3339)))
+		}
+		return []byte(fmt.Sprintf(`{"scope":{"route":"owner","user":%q},"generated_at":%q,"window":%q,"buckets":[%s]}`,
+			owner, generated.Format(time.RFC3339), window, strings.Join(parts, ",")))
+	}
+	// daily: seven day buckets ending at now.
+	daily := func() []bk {
+		var bs []bk
+		for i := -6; i <= 0; i++ {
+			e := day(i + 1)
+			if i == 0 {
+				e = now
+			}
+			bs = append(bs, bk{day(i), e})
+		}
+		return bs
+	}
+	// weekly: Monday 2026-11-02 start, three weekly buckets (Nov 2, 9, 16), the last ending at now.
+	monday := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
+	weekly := func() []bk {
+		return []bk{{monday, monday.AddDate(0, 0, 7)}, {monday.AddDate(0, 0, 7), monday.AddDate(0, 0, 14)}, {monday.AddDate(0, 0, 14), now}}
+	}
+	check := func(window string, bs []bk, allStart *time.Time) error {
+		_, err := prhevValidate(body(window, bs, now), prhevCase{window: window, owner: true}, owner, now, allStart)
+		return err
+	}
+	if err := check("7d", daily(), nil); err != nil {
+		t.Fatalf("valid 7d envelope refused: %v", err)
+	}
+	if err := check("all", weekly(), &monday); err != nil {
+		t.Fatalf("valid all envelope refused: %v", err)
+	}
+	wrongMonday := monday.AddDate(0, 0, 1)
+	short := daily()[1:]
+	gap := daily()
+	gap[3].e = gap[3].e.Add(-time.Hour)
+	shifted := daily()
+	shifted[0].s = shifted[0].s.Add(time.Hour)
+	lastEnd := daily()
+	lastEnd[6].e = now.Add(time.Minute)
+	allGap := weekly()
+	allGap[1].e = allGap[1].e.AddDate(0, 0, 1)
+	allCount := weekly()[:2]
+	allCount[1].e = now
+	for _, tc := range []struct {
+		name   string
+		window string
+		bs     []bk
+		start  *time.Time
+	}{
+		{"shifted first start", "7d", shifted, nil},
+		{"last end is not now", "7d", lastEnd, nil},
+		{"gap between buckets", "7d", gap, nil},
+		{"wrong bucket count", "7d", short, nil},
+		{"wrong Monday", "all", weekly(), &wrongMonday},
+		{"all gap", "all", allGap, &monday},
+		{"all wrong count", "all", allCount, &monday},
+		{"all without expected start", "all", weekly(), nil},
+	} {
+		if err := check(tc.window, tc.bs, tc.start); err == nil {
+			t.Errorf("%s: envelope accepted, want refusal", tc.name)
+		}
 	}
 }
