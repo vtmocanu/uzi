@@ -145,7 +145,7 @@ func (a *asana) UpdateIssueLabels(ctx context.Context, projectID, iid int64, add
 	if err != nil {
 		return err
 	}
-	guard := a.taskWriteGuard(ctx, task.GID, false)
+	guard := a.taskWriteGuard(ctx, task.GID, taskWriteChecks{})
 	change := func(op, id string) error {
 		return a.writeTask(ctx, http.MethodPost, []string{"tasks", task.GID, op}, map[string]string{"tag": id}, guard)
 	}

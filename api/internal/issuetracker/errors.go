@@ -17,9 +17,8 @@ var (
 	// ErrColumnNotMapped is returned by MoveToColumn for a board column that has
 	// no issue tracker State mapped to it.
 	ErrColumnNotMapped = errors.New("issuetracker: board column has no state mapped")
-	// ErrStateNotAllowed is returned before a State write whose target the
-	// project's State bundle does not allow: the value is missing, archived, or
-	// has the wrong resolved flag or meaning for the role it is written in.
+	// ErrStateNotAllowed refuses a State write when the target State is unusable
+	// or the task's current type or placement prevents the transition.
 	ErrStateNotAllowed = errors.New("issuetracker: state value is not allowed for this write")
 	// ErrInvalidLabelName is returned for a label name the issue tracker cannot carry.
 	ErrInvalidLabelName = errors.New("issuetracker: invalid label name")

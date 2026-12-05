@@ -17,6 +17,7 @@ type tagRec struct{ gid, name, workspace string }
 type membershipRec struct{ project, section string }
 type taskRec struct {
 	gid, name, notes, workspace, permalink string
+	subtype                                string
 	completed                              bool
 	modifiedAt                             time.Time
 	createdBy                              string // a user gid, or "" for a task nobody created
@@ -137,11 +138,15 @@ func (m *model) taskJSON(t *taskRec) map[string]any {
 			ws = ref(w.gid, w.name)
 		}
 	}
-	return map[string]any{
+	obj := map[string]any{
 		"gid": t.gid, "resource_type": "task", "name": t.name, "notes": t.notes, "completed": t.completed,
 		"modified_at": t.modifiedAt.Format("2006-01-02T15:04:05.000Z"), "permalink_url": t.permalink,
 		"created_by": createdBy, "workspace": ws, "tags": tags, "memberships": mems,
 	}
+	if t.subtype != "" {
+		obj["resource_subtype"] = t.subtype
+	}
+	return obj
 }
 
 // The seeding API. Each method takes the server's lock.
@@ -221,7 +226,7 @@ func (s *Server) AddTask(spec TaskSpec) string {
 func (s *Server) addTask(spec TaskSpec) *taskRec {
 	g := s.m.gid()
 	t := &taskRec{
-		gid: g, name: spec.Name, notes: spec.Notes, workspace: spec.Workspace, completed: spec.Completed,
+		gid: g, name: spec.Name, notes: spec.Notes, workspace: spec.Workspace, completed: spec.Completed, subtype: "default_task",
 		createdBy: spec.CreatedBy, tags: slices.Clone(spec.Tags), modifiedAt: s.m.tick(), permalink: spec.Permalink,
 	}
 	for _, p := range spec.Placements {
@@ -252,6 +257,26 @@ func (s *Server) edit(task string, f func(*taskRec)) {
 // SetCompleted completes or reopens a task.
 func (s *Server) SetCompleted(task string, completed bool) {
 	s.edit(task, func(t *taskRec) { t.completed = completed })
+}
+
+// SetTaskSubtype changes the task's resource_subtype. An empty value omits the field.
+func (s *Server) SetTaskSubtype(task, subtype string) {
+	s.edit(task, func(t *taskRec) { t.subtype = subtype })
+}
+
+// MoveToSection moves the task within the section's project.
+func (s *Server) MoveToSection(task, section string) {
+	s.edit(task, func(t *taskRec) { t.place(s.m.sectionOf(section)) })
+}
+
+func (t *taskRec) place(sec *sectionRec) {
+	for i, m := range t.memberships {
+		if m.project == sec.project {
+			t.memberships[i].section = sec.gid
+			return
+		}
+	}
+	t.memberships = append(t.memberships, membershipRec{sec.project, sec.gid})
 }
 
 // SetPermalink replaces a task's permalink.

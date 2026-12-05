@@ -11,24 +11,50 @@ import (
 
 const taskGuardFields = "gid,workspace.gid,memberships.project.gid"
 
+type taskWriteChecks struct {
+	requireOpen        bool   // ordinary column move
+	requireNonApproval bool   // close or reopen, including reopen placement
+	reopenSection      string // target section required for the reopen PUT
+}
+
 // taskWriteGuard checks the live task immediately before each HTTP mutation.
-// An ordinary column move also needs positive evidence the task is still open.
-func (a *asana) taskWriteGuard(ctx context.Context, gid string, requireOpen bool) func() error {
+func (a *asana) taskWriteGuard(ctx context.Context, gid string, checks taskWriteChecks) func() error {
+	fields := taskGuardFields
+	if checks.requireOpen {
+		fields += ",completed"
+	}
+	if checks.requireNonApproval {
+		fields += ",resource_subtype"
+	}
+	if checks.reopenSection != "" {
+		fields += ",memberships.section.gid"
+	}
 	return func() error {
-		fields := taskGuardFields
-		if requireOpen {
-			fields += ",completed"
-		}
 		task, err := a.readTask(ctx, gid, fields)
 		if err != nil {
 			return err
 		}
-		if requireOpen {
+		if checks.requireOpen {
 			if task.Completed == nil {
 				return a.fail("asana: task response missing completion state")
 			}
 			if *task.Completed {
 				return a.red.sentinel(ErrIssueResolved, 0, "")
+			}
+		}
+		if checks.requireNonApproval {
+			// Completing an Approval task records an approved verdict in Asana.
+			switch task.ResourceSubtype {
+			case "approval":
+				return WithRemedy(ErrStateNotAllowed, "Change this Approval task's status in Asana.")
+			case "":
+				return WithRemedy(ErrStateNotAllowed, "Asana did not return the task type. Check the task and change its status in Asana.")
+			}
+		}
+		if checks.reopenSection != "" {
+			m := a.membership(task) // readTask verified the bound project membership
+			if m.Section == nil || m.Section.GID != checks.reopenSection {
+				return WithRemedy(ErrStateNotAllowed, "Asana could not confirm the task is still in the target section. Check its section before retrying the reopen.")
 			}
 		}
 		return nil
@@ -77,7 +103,7 @@ func (a *asana) MoveToColumn(ctx context.Context, projectID, iid int64, move for
 	}
 	// A task outside the binding is gone even if its old mapping is unusable.
 	// Recheck after section discovery, which can span several requests.
-	guard := a.taskWriteGuard(ctx, gid, !move.Reopen)
+	guard := a.taskWriteGuard(ctx, gid, taskWriteChecks{requireOpen: !move.Reopen, requireNonApproval: move.Reopen})
 	if err := guard(); err != nil {
 		return err
 	}
@@ -92,19 +118,19 @@ func (a *asana) MoveToColumn(ctx context.Context, projectID, iid int64, move for
 	if err != nil {
 		return err
 	}
-	// Place first so an unsuccessful move leaves a closed task closed. If the
-	// completion write fails, a retry can safely place it in the same section.
+	// Place first so an unsuccessful move leaves a closed task closed.
 	if err := a.writeTask(ctx, http.MethodPost, []string{"sections", target, "addTask"}, map[string]string{"task": gid}, guard); err != nil {
 		return err
 	}
 	if move.Reopen {
-		return a.setCompleted(ctx, gid, false)
+		return a.setCompleted(ctx, gid, false, target)
 	}
 	return nil
 }
 
-func (a *asana) setCompleted(ctx context.Context, gid string, completed bool) error {
-	return a.writeTask(ctx, http.MethodPut, []string{"tasks", gid}, map[string]bool{"completed": completed}, a.taskWriteGuard(ctx, gid, false))
+func (a *asana) setCompleted(ctx context.Context, gid string, completed bool, reopenSection string) error {
+	guard := a.taskWriteGuard(ctx, gid, taskWriteChecks{requireNonApproval: true, reopenSection: reopenSection})
+	return a.writeTask(ctx, http.MethodPut, []string{"tasks", gid}, map[string]bool{"completed": completed}, guard)
 }
 
 func (a *asana) SetIssueState(ctx context.Context, projectID, iid int64, state forge.IssueState) error {
@@ -121,7 +147,7 @@ func (a *asana) SetIssueState(ctx context.Context, projectID, iid int64, state f
 	if _, err := a.targetState(ctx, a.closedState, true); err != nil {
 		return err
 	}
-	return a.setCompleted(ctx, task.GID, true)
+	return a.setCompleted(ctx, task.GID, true, "")
 }
 
 // CreateIssue sets the project and its open section in the create-only
@@ -192,7 +218,7 @@ func (a *asana) CreateIssueNote(ctx context.Context, projectID, iid int64, body 
 		method:     http.MethodPost,
 		path:       []string{"tasks", gid, "stories"},
 		data:       map[string]string{"text": body},
-		beforeSend: a.taskWriteGuard(ctx, gid, false),
+		beforeSend: a.taskWriteGuard(ctx, gid, taskWriteChecks{}),
 		query:      url.Values{"opt_fields": {"gid,text,resource_subtype"}},
 		limit:      objectBytes,
 		prov:       forge.ResponseSuccess,

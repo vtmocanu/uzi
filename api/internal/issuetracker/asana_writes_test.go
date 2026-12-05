@@ -43,6 +43,147 @@ func TestAsanaMoveAndReopenMultiHomedTask(t *testing.T) {
 	if err != nil || issue.State != string(forge.StateOpened) || f.srv.TaskSection(gid, f.project) != f.doing || f.srv.TaskSection(gid, other) != section {
 		t.Fatalf("after reopening: issue %+v, sections %q/%q, err %v", issue, f.srv.TaskSection(gid, f.project), f.srv.TaskSection(gid, other), err)
 	}
+	f.srv.SetTaskSubtype(gid, "approval")
+	f.srv.ResetRequests()
+	err = f.drv.MoveToColumn(t.Context(), asanaForgeID, iid, forge.ColumnMove{})
+	if err != nil || f.srv.TaskSection(gid, f.project) != f.todo || !slices.Equal(asanaWrites(f.srv), []string{"POST /sections/" + f.todo + "/addTask"}) {
+		t.Fatalf("ordinary move of open Approval task: %v, writes %v", err, asanaWrites(f.srv))
+	}
+}
+
+func TestAsanaCompletionChecksTaskSubtype(t *testing.T) {
+	for _, tc := range []struct {
+		name, subtype, wantRemedy string
+	}{
+		{"ordinary", "default_task", ""},
+		{"approval", "approval", "Approval"},
+		{"missing subtype", "", "task type"},
+	} {
+		for _, state := range []forge.IssueState{forge.StateClosed, forge.StateOpened} {
+			t.Run(tc.name+"/"+string(state), func(t *testing.T) {
+				f := newAsanaFix(t)
+				gid := f.task("card")
+				if tc.subtype != "default_task" {
+					f.srv.SetTaskSubtype(gid, tc.subtype)
+				}
+				initial := forge.StateOpened
+				wantWrites := []string{"PUT /tasks/" + gid}
+				if state == forge.StateOpened {
+					f.srv.SetCompleted(gid, true)
+					f.srv.MoveToSection(gid, f.doing)
+					initial = forge.StateClosed
+					wantWrites = []string{"POST /sections/" + f.todo + "/addTask", "PUT /tasks/" + gid}
+				}
+				iid := asanaList2(t, f, forge.ListIssuesOptions{})[0].Issue.IID
+				err := f.drv.SetIssueState(t.Context(), asanaForgeID, iid, state)
+				wantState := state
+				if tc.wantRemedy != "" {
+					if !errors.Is(err, ErrStateNotAllowed) || !strings.Contains(RemedyOf(err), tc.wantRemedy) {
+						t.Errorf("refusal = %v, remedy = %q", err, RemedyOf(err))
+					}
+					wantWrites, wantState = nil, initial
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				if got := asanaWrites(f.srv); !slices.Equal(got, wantWrites) {
+					t.Errorf("writes = %v, want %v", got, wantWrites)
+				}
+				issue, err := f.drv.GetIssue(t.Context(), asanaForgeID, iid)
+				if err != nil || issue.State != string(wantState) {
+					t.Errorf("state = %q, want %q, err = %v", issue.State, wantState, err)
+				}
+			})
+		}
+	}
+}
+
+func TestAsanaCompletionRechecksAfterRetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name, throttleMethod string
+		reopen, moveSection  bool
+	}{
+		{"approval before close retry", http.MethodPut, false, false},
+		{"approval before placement retry", http.MethodPost, true, false},
+		{"approval before reopen retry", http.MethodPut, true, false},
+		{"section changed before reopen retry", http.MethodPut, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAsanaFix(t)
+			gid := f.task("card")
+			f.srv.SetCompleted(gid, tc.reopen)
+			iid := asanaList2(t, f, forge.ListIssuesOptions{})[0].Issue.IID
+			base := f.srv.Client().Transport
+			throttled := false
+			f.drv.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if !throttled && r.Method == tc.throttleMethod {
+					f.srv.Throttle(1, "1")
+					throttled = true
+				}
+				return base.RoundTrip(r)
+			})
+			f.drv.sleep = func(_ context.Context, wait time.Duration) error {
+				if wait != time.Second {
+					t.Fatalf("Retry-After wait = %v", wait)
+				}
+				if tc.moveSection {
+					if got := f.srv.TaskSection(gid, f.project); got != f.doing {
+						t.Fatalf("section before concurrent move = %q, want %q", got, f.doing)
+					}
+					f.srv.MoveToSection(gid, f.todo)
+				} else {
+					f.srv.SetTaskSubtype(gid, "approval")
+				}
+				return nil
+			}
+			var err error
+			wantState := forge.StateOpened
+			wantWrites := []string{"PUT /tasks/" + gid}
+			if tc.reopen {
+				err = f.drv.MoveToColumn(t.Context(), asanaForgeID, iid, forge.ColumnMove{Column: "active", Reopen: true})
+				wantState = forge.StateClosed
+				wantWrites = []string{"POST /sections/" + f.doing + "/addTask"}
+				if tc.throttleMethod == http.MethodPut {
+					wantWrites = append(wantWrites, "PUT /tasks/"+gid)
+				}
+			} else {
+				err = f.drv.SetIssueState(t.Context(), asanaForgeID, iid, forge.StateClosed)
+			}
+			wantRemedy := "Approval"
+			if tc.moveSection {
+				wantRemedy = "section"
+			}
+			if !errors.Is(err, ErrStateNotAllowed) || !strings.Contains(RemedyOf(err), wantRemedy) {
+				t.Errorf("after Retry-After: err = %v, remedy = %q", err, RemedyOf(err))
+			}
+			if got := asanaWrites(f.srv); !slices.Equal(got, wantWrites) {
+				t.Errorf("writes = %v, want %v", got, wantWrites)
+			}
+			issue, err := f.drv.GetIssue(t.Context(), asanaForgeID, iid)
+			if err != nil || issue.State != string(wantState) {
+				t.Errorf("state = %q, want %q, err = %v", issue.State, wantState, err)
+			}
+		})
+	}
+}
+
+func TestAsanaReopenRequiresSectionBeforeFirstPUT(t *testing.T) {
+	f := newAsanaFix(t)
+	gid := f.task("card")
+	f.srv.SetCompleted(gid, true)
+	iid := asanaList2(t, f, forge.ListIssuesOptions{})[0].Issue.IID
+	base := f.srv.Client().Transport
+	f.drv.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp, err := base.RoundTrip(r)
+		if err == nil && r.Method == http.MethodPost {
+			// Placement succeeded but the following read lacks the section.
+			f.srv.Override("/tasks/"+gid, fmt.Sprintf(`{"data":{"gid":%q,"workspace":{"gid":%q},"resource_subtype":"default_task","memberships":[{"project":{"gid":%q}}]}}`, gid, f.srv.WorkspaceGID, f.project))
+		}
+		return resp, err
+	})
+	err := f.drv.MoveToColumn(t.Context(), asanaForgeID, iid, forge.ColumnMove{Column: "active", Reopen: true})
+	if !errors.Is(err, ErrStateNotAllowed) || !slices.Equal(asanaWrites(f.srv), []string{"POST /sections/" + f.doing + "/addTask"}) {
+		t.Fatalf("reopen without a section: %v, writes %v", err, asanaWrites(f.srv))
+	}
 }
 
 func TestAsanaStateWriteRefusals(t *testing.T) {

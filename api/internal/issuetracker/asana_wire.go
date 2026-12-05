@@ -25,16 +25,17 @@ type asMembership struct {
 }
 
 type asTask struct {
-	GID          string         `json:"gid"`
-	Name         string         `json:"name"`
-	Notes        string         `json:"notes"`
-	Completed    *bool          `json:"completed"`
-	ModifiedAt   string         `json:"modified_at"`
-	PermalinkURL string         `json:"permalink_url"`
-	CreatedBy    *asRef         `json:"created_by"`
-	Workspace    *asRef         `json:"workspace"`
-	Memberships  []asMembership `json:"memberships"`
-	Tags         []asRef        `json:"tags"`
+	GID             string         `json:"gid"`
+	ResourceSubtype string         `json:"resource_subtype"`
+	Name            string         `json:"name"`
+	Notes           string         `json:"notes"`
+	Completed       *bool          `json:"completed"`
+	ModifiedAt      string         `json:"modified_at"`
+	PermalinkURL    string         `json:"permalink_url"`
+	CreatedBy       *asRef         `json:"created_by"`
+	Workspace       *asRef         `json:"workspace"`
+	Memberships     []asMembership `json:"memberships"`
+	Tags            []asRef        `json:"tags"`
 }
 
 func (t asTask) isCompleted() bool {

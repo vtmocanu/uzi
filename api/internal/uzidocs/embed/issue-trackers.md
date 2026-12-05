@@ -193,7 +193,7 @@ honours a short `Retry-After` when the request deadline allows it.
 | Issue keys and links | uzi derives the prefix from the project name and assigns a number per project. The board and issue page link to the Asana task. |
 | Run input and worker issue reads | The worker can read the title, plain-text body and eligible comments through the usual issue routes. |
 | Scheduled auto-approval | Every scheduled plan needs human approval. Asana's story history cannot establish who wrote the current title and body. |
-| Board moves, close and reopen | Columns map to sections of the linked project. The fixed closed State is `Completed`. |
+| Board moves, close and reopen | Columns map to sections of the linked project. The closed State is `Completed`. Close or reopen Approval tasks directly in Asana. If a task changes sections during a reopen, check its section before retrying. |
 | Create an issue | The board, findings, judge, review and proposals create tasks in the linked project's open section. |
 | Lifecycle comments and merge request links | uzi posts comments as Asana stories, including the merge request link. The merge request body refers to the uzi key and omits the Asana permalink. |
 | PRD link in the task description | Unavailable. Writing the plain-text body would discard rich formatting. |

@@ -99,12 +99,7 @@ func (s *Server) addToSection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown section or task")
 		return
 	}
-	idx := slices.IndexFunc(task.memberships, func(m membershipRec) bool { return m.project == sec.project })
-	if idx < 0 {
-		task.memberships = append(task.memberships, membershipRec{sec.project, sec.gid})
-	} else {
-		task.memberships[idx].section = sec.gid
-	}
+	task.place(sec)
 	task.modifiedAt = s.m.tick()
 	one(w, r, nil)
 }
