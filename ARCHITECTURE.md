@@ -537,12 +537,14 @@ vendor fallback. A provider run's claim carries one `provider` object and no
 `anthropic_oauth_token`; the worker maps it onto the SDK env in `buildSdkEnv`. Issue runs wait out
 a gateway 429 or overload as `limit_wait` (`provider_gateway_limit`) on a 1, 5, 15 minute
 schedule and then for the owner; chat ends the turn instead. Usage is recorded with
-`cost_status='unreported'`. The isolated lane refuses provider-sourced
-owners (`provider_lane_unsupported`), as does a site-list job; the cross-check lane serves a provider through
-the checker rows described below. An ordinary job (no `egress_profile`) no
-longer does (PRD #4322 M1b): `CreateJobRun` freezes the owner's Claude source under the secret-mutation lock
+`cost_status='unreported'`. The isolated lane's own research runner (`IsolatedRunner`) refuses provider
+claims, and a site-list job reaches a provider only through an operator-listed gateway host (PRD #4322 M3,
+below and in the isolated research lane section); the cross-check lane serves a provider through
+the checker rows described below. A job no longer refuses one (PRD #4322 M1b; a site-list job since M3):
+`CreateJobRun` freezes the owner's Claude source under the secret-mutation lock
 and validates one canonical job model, its claim carries only the provider binding (no Anthropic token or
-run credential epoch) and needs `claude_provider_job_v1` plus `claude_provider_v1` on a non-Docker worker,
+run credential epoch) and needs `claude_provider_job_v1` plus `claude_provider_v1` on a non-Docker worker
+(a site-list job also `claude_provider_isolated_v1`, on a lane worker),
 a provider refusal fails it as `credential_unavailable` and a gateway limit fails it (jobs never park),
 and the worker scrubs the bound key from results and scans every output file for its bytes (byte-exact only;
 accidental-publication protection, not a defence against the job's own agent). The judge no longer refuses for Claude (PRD #4322 M1a): its
@@ -600,6 +602,9 @@ retries, resume and cold resume use the frozen binding (provider, revision, key 
 `mr_rework` and follow-ups inherit it, CI-fix and handoff resolve the owner's current Codex source.
 Interim refusals (`provider_lane_unsupported`): the Codex judge half is resolved
 (#4574 M1: a Codex-source owner's judge runs on the provider; earlier skip rows are historical).
+The site-list job half is resolved for Claude (#4322 M3: a provider job runs on the isolated lane only
+through an operator-listed gateway host, see the isolated research lane section; hosted acceptance in
+#4473 pending); a Codex job or chat still refuses.
 Cross-check (#4574 M2, #4322 M2; hosted acceptance #4761 and #4473 pending): a plan or code checker
 runs on the owner's selected, usable source for the checker's own engine (the Provider lane), Codex
 or Claude alike. One `checkerLaneDecision` (`harness_resolver.go`) returns Refused, Vendor or Provider
@@ -3059,9 +3064,12 @@ puts a per-URL check in front of the one path left. Operator view:
 the invariants a change must keep: [ADR-1906](adr/1906-isolated-fetch-lane.md).
 
 - **Lane pods have no internet.** A default-deny `NetworkPolicy` admits DNS, the
-  api's worker port, `uzi-fetcher`, and one model host by exact name
-  (`api.anthropic.com`) through the same Antrea or OVN provider as the standard
-  tier. It honours neither `allowWebService` nor `extraEgress`. The controller
+  api's worker port, `uzi-fetcher`, and the model destinations by exact name on
+  TCP 443: the model host (`api.anthropic.com`) and any operator-listed provider
+  gateway hosts (`workers.isolatedLane.providerHosts`, empty by default), through
+  the same Antrea or OVN provider as the standard tier (Antrea: one FQDN Allow per
+  name after every Drop; OVN: one `dnsName` Allow per name before the final Deny).
+  It honours neither `allowWebService` nor `extraEgress`. The controller
   renders `Isolated` workers into the lane namespace, relays the fetcher's CA in
   the worker's own token Secret, and refuses to start when the lane is
   half-configured or shares a namespace with itself, the standard tier or the
@@ -3087,11 +3095,35 @@ the invariants a change must keep: [ADR-1906](adr/1906-isolated-fetch-lane.md).
 - **The agent runs a fixed tool set** (`Read`, `Write`, `Edit`, `Grep`, `Glob`
   and the in-process `fetch_url` tool) and fails the run if the SDK's effective
   tool list differs. The fetch credential stays in the worker's node process.
+- **A provider site-list job runs here only through a listed gateway host**
+  (PRD #4322 M3, D41). The operator's `providerHosts` list is rendered once, into
+  both the policy above and the api's `UZI_ISOLATED_PROVIDER_HOSTS`. The api
+  admits the job only when its frozen provider's base URL is `https` on port 443
+  with an exact list host (`CreateJobRun`'s insert closure, after the site-list
+  lookup and before the cap and model checks), and checks the same host again at
+  claim assembly (before any sealed key is read) and in the final locked recheck,
+  for personal, shared and organization-funded keys; a failure fails the job
+  terminally (`credential_unavailable`), never parks it. `isolateClaimKeeping`
+  keeps `secrets.provider` on a job claim, and the worker's `JobRunner` lane mode
+  (not `IsolatedRunner`, which still refuses providers) runs it with the
+  provider credential in place of the OAuth token, behind the new
+  `claude_provider_isolated_v1` capability (advertised with the lane caps, never
+  under the uid split). The tool set is unchanged, and the fetch tool refuses a
+  request whose URL or body carries a key form (byte-exact). Decisions:
+  [PRD #4322](prds/4322-custom-providers-server-lanes.md) D4, D5, D41.
 
 Residuals are recorded, not closed: DNS is a channel, the model API is a
-channel, the model host check is point-in-time, and a multi-publisher host
-admitted by an override admits every publisher on it. No run is bound to a site
-list until job creation (PRD #1908, this PRD's M8), so the lane is idle.
+channel (so is every listed gateway, which is also an operator-trusted content
+channel that receives the fetched pages and holds the key), the model host
+check is point-in-time (and a listed host's hosting is the operator's to check),
+and a multi-publisher host admitted by an override admits every publisher on it.
+The reach to a listed host is namespace-wide (every lane pod, vendor runs
+included), host-list changes restart the single-replica api while the CNI
+converges separately (a delivered claim keeps its credential and reach until the
+removal lands), redirects are bounded only by the unchanged policy and its
+ADR-0285 limits, and in-cluster gateways are unsupported. A run is bound to a
+site list only by job creation (PRD #1976, this PRD's M8), so with no such job
+the lane is idle. The full list: [ADR-1906](adr/1906-isolated-fetch-lane.md).
 
 ### Worker version and upgrade health
 

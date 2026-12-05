@@ -1,10 +1,10 @@
 # ADR-1906: Web research runs in a no-internet lane and reads the web only through a fetcher
 
-**Status**: Accepted (PRD #1906 M1-M7 implemented; M8, job integration, and M9, live k8s acceptance, are not done: no run is bound to a site list yet and no lane measurement has been taken on a real cluster)
-**Date**: 2026-09-29
+**Status**: Accepted (PRD #1906 M1-M8 implemented; M8, job integration, shipped as [PRD #1976](../prds/done/1976-site-list-jobs.md). M9, live k8s acceptance, is not done: no lane measurement has been taken on a real cluster, tracked in [#3346](https://github.com/vtmocanu/uzi/issues/3346)). Amended 2026-12-05 by [PRD #4322](../prds/4322-custom-providers-server-lanes.md) M3: the lane's model destinations are the model host plus operator-listed provider gateway hosts, see [the invariants](#invariants-a-future-change-must-not-break) and the residuals. Live acceptance of that change (a real gateway, Antrea and OVN reach, a private CA, shared and organization-funded keys, a mixed fleet) is pending in #4473 and is not verified here.
+**Date**: 2026-09-29 (amended 2026-12-05)
 **Issue**: [vtmocanu/uzi#1906](https://github.com/vtmocanu/uzi/issues/1906)
 **PRD**: [prds/done/1906-official-sources-web-research.md](../prds/done/1906-official-sources-web-research.md)
-**Related**: [ADR-0285](0285-worker-egress-tier-trust-model.md) (the two-tier egress model this lane sits beside), [#1651](https://github.com/vtmocanu/uzi/issues/1651) (the allowlist is IP-level, not host-level)
+**Related**: [ADR-0285](0285-worker-egress-tier-trust-model.md) (the two-tier egress model this lane sits beside), [#1651](https://github.com/vtmocanu/uzi/issues/1651) (the allowlist is IP-level, not host-level), [ADR-4320](4320-custom-model-providers.md) (the providers whose gateways the lane's listed hosts serve), [PRD #50](../prds/50-llm-egress-proxy.md) (the proxy that would remove direct model egress)
 
 ## Decision (summary)
 
@@ -16,8 +16,10 @@ and logs every attempt.
 - **A separate no-internet lane.** A third hosted-worker namespace
   (`workers.isolatedLane.namespace`, default `uzi-workers-isolated`) at Pod
   Security `restricted`. Its default-deny `NetworkPolicy` admits DNS, the api's
-  worker port, `uzi-fetcher`, and one model host by exact name. It honours
-  neither `workers.networkPolicy.allowWebService` nor
+  worker port, `uzi-fetcher`, and its model destinations by exact name on TCP
+  443: the model host and any provider gateway hosts the operator lists in
+  `workers.isolatedLane.providerHosts` (empty by default; PRD #4322 M3). It
+  honours neither `workers.networkPolicy.allowWebService` nor
   `workers.networkPolicy.extraEgress`, and is not gated on
   `workers.networkPolicy.enabled`.
 - **The fetcher is the only web path.** `uzi-fetcher` is its own Deployment
@@ -48,8 +50,9 @@ and logs every attempt.
   and the capability-aware kill-switch, keyed on a server-set
   `workers.isolated_lane` column plus the `isolated_fetch_v1` protocol
   capability. A lane worker reaches only an allowlist of `/api/worker` routes.
-- **`api.anthropic.com` only.** The lane admits its model host by exact name,
-  never a wildcard, and no OpenAI host. The lane runs Claude only.
+- **Model destinations by exact name only.** The lane admits `modelHost`
+  (`api.anthropic.com` by default) and the operator-listed `providerHosts` by
+  exact name, never a wildcard, and no OpenAI host. The lane runs Claude only.
 
 ## Context
 
@@ -100,34 +103,101 @@ provisioner's own decision; no registration, heartbeat or worker input reaches
 it. A worker-side purpose check (`laneMismatch`) and the orphan reaper's lane
 arms are defence in depth behind the claim clause.
 
-### Only the exact model host
-`api.anthropic.com` on TCP 443, through the same Antrea or OVN provider as the
-standard tier. On 2026-09-29 its addresses were registered to Anthropic, PBC,
-not a shared CDN. That is a point-in-time observation. The FQDN rule is enforced
-per resolved address, so if the host later moves to shared hosting, other hosts
-on those addresses become reachable at the network layer. That opens no content
-path by itself, since the agent has no client to use it. When PRD #50 lands, the
-lane is meant to drop direct model egress.
+### Only exact model destinations
+`modelHost` (`api.anthropic.com` by default) and the operator-listed
+`providerHosts` (PRD #4322 M3, empty by default), each by exact name on TCP 443,
+through the same Antrea or OVN provider as the standard tier. Antrea renders
+one FQDN Allow per name, each after every Drop; OVN renders one `dnsName` Allow
+per name before the final Deny. `modelHost` is not a provider host: a gateway
+that runs on that name is listed explicitly, and the policy still renders one
+rule for it. On 2026-09-29 `api.anthropic.com`'s addresses were registered to
+Anthropic, PBC, not a shared CDN. That is a point-in-time observation, and uzi
+makes none for a listed gateway: the operator checks the hosting of each name
+they list. The FQDN rule is enforced per resolved address, so if a host later
+moves to (or already sits on) shared hosting, other hosts on those addresses
+become reachable at the network layer. That opens no content path by itself,
+since the agent has no client to use it. When PRD #50 lands, the lane is meant
+to drop direct model egress, and the `providerHosts` Allows with it.
 
 ## Consequences
 
-- The lane is **inert until PRD #1908 (M8)**: nothing sets a run's site list, so
-  no run is placed in it. Turning it on renders the namespace, the fetcher and
-  the policies and nothing else changes. Live acceptance (M9) is
-  maintainer-owned and not done; the network guarantees are what the chart and
-  code are built to enforce, not yet a measurement (record the tier and cluster
-  type with every measurement, ADR-0285).
+- A run is placed in the lane only by job creation: a job that names a site
+  list is bound to it (M8, shipped as PRD #1976), and nothing else sets a run's
+  site list. Turning the lane on renders the namespace, the fetcher and the
+  policies and nothing else changes, so with no such job the lane is idle.
+  Live acceptance (M9) is maintainer-owned and not done (#3346); the network
+  guarantees are what the chart and code are built to enforce, not yet a
+  measurement (record the tier and cluster type with every measurement,
+  ADR-0285).
 - **Residuals, recorded and not closed:**
   - DNS is a channel (a lane pod must resolve names).
   - The model API is a channel (the same class the standard tier accepts for
-    `*.anthropic.com`).
-  - The model-host ownership check is point-in-time and must be re-checked.
+    `*.anthropic.com`), and so is every listed provider gateway host. A gateway
+    is also a content channel, below.
+  - The model-host ownership check is point-in-time and must be re-checked. For
+    a listed provider host there is no uzi check at all: it is the operator's.
   - A multi-publisher host admitted by an explicit override admits every
     publisher on it; the fetcher checks the host, not the path.
   - Content from an approved host is not vetted; the lane restricts where it
     comes from.
   - Enforcement depends on the CNI; a CNI that enforces no `NetworkPolicy` (KinD's
     default) enforces no lane.
+  - **A listed gateway is an operator-trusted content channel** (PRD #4322 D5).
+    It holds the run's provider key, authors the model's responses and receives
+    everything the run sends the model: the job's inputs, the pages the fetch
+    tool saved and the agent read, and the agent's output. The official-sources
+    guarantee (a run reads web content only from its site list) holds for
+    model-side content only when the listed gateway neither searches nor proxies
+    arbitrary web content. That is operator advice, not enforced: uzi cannot
+    tell what a gateway does behind its URL, so the operator should not list
+    one that does. Agent-initiated URL retrieval is unchanged: it goes through
+    the fetcher and its source log.
+  - **The fetch tool's key screen is byte-exact.** A provider lane run's fetch
+    tool refuses a request whose URL, or whose exact JSON request body, contains
+    a form of the run's provider key (`provider_key_in_url`), before any
+    connection. A key the agent only partly percent-encodes into a URL is not
+    caught and reaches the upstream site and the fetcher's source log: the
+    encoded-key residual of PRD #4322 D19, applied to the fetch sinks. It is
+    accidental-publication protection only, not a defence against a key the
+    agent has deliberately transformed.
+  - **Redirects.** The pinned Claude CLI follows gateway redirects (an accepted
+    risk, see [ADR-4320](4320-custom-model-providers.md#known-accepted-limit-the-cli-follows-redirects-activated-without-the-relay)).
+    Under either auth style a request body can reach a redirect destination,
+    and the key can reach another path on the same host, or another host under
+    `x_api_key`; Bearer is recommended. A redirect can only use the network
+    reach the lane policy already grants, with ADR-0285's known IP and FQDN
+    limits. This is not cryptographic confinement to host labels.
+  - **The reach is namespace-wide** (D41). Every lane pod, vendor (Anthropic)
+    runs included, can reach every listed host at the network layer, with no
+    per-run reach. What a run may send to a gateway is the api's per-run
+    credential binding, checked at create and at every claim, not the list.
+  - **A CDN-fronted gateway shares its addresses.** The rule is per resolved
+    address, so every other site on a listed gateway's addresses is reachable
+    too. Check the hosting of each listed host.
+  - **Rollout and removal are not instant revocation.** The api is a single
+    replica with `strategy: Recreate`, so a `providerHosts` change restarts it,
+    and claims after the restart use the new list. The CNI converges on its own
+    schedule. When a host is added, every lane pod may reach it before the new
+    api admits a binding to it. When a host is removed, a claim already
+    delivered keeps its credential and its reach until the removal converges;
+    only the next claim is refused. An image-only rollback of the api to a
+    release from before M3 fails closed: a queued provider site-list job fails
+    terminally with `provider_lane_unsupported`, and a create gets 409 with the
+    same reason.
+  - **Internal and in-cluster gateways are unsupported.** Names ending in
+    `.localhost`, `.local`, `.internal`, `.arpa`, `.svc` or `.cluster.local` are
+    refused, and the Drop belts keep the cluster's own ranges and the non-public
+    ranges they list unreachable even if a public-looking name resolves into
+    one. Reach to a private gateway is not promised.
+  - **A private CA is delivered, not bypassed.** `workers.extraCA` reaches a
+    lane worker's Claude CLI: the controller sets `UZI_CLI_CA_FILE` on a lane pod
+    when an extra CA exists, whatever `workers.uidSplit` says, because the lane
+    never takes the uid split (`agent/src/isolated-runner.ts` refuses a claim
+    under it, and the controller renders a lane pod without it), and
+    `buildSdkEnv` points the CLI's `NODE_EXTRA_CA_CERTS` at it. TLS verification
+    stays on. The uid-split caveat in
+    [docs/providers.md](../docs/providers.md#gateways-behind-a-private-ca)
+    therefore does not arise on the lane. Not live-verified.
 - Operationally: a rotated fetcher CA reaches only lane workers created after a
   controller restart; a fetcher URL change is a pod-spec change that rolls lane
   pods; turning the lane off leaves existing lane objects in place for the
@@ -166,3 +236,20 @@ lane is meant to drop direct model egress.
    remove one because the other exists.
 9. **No lane object is rendered when the lane is off**, and existing tiers'
    egress is unchanged by turning it on.
+10. **Model destinations are exactly `modelHost` plus the operator-listed
+    `providerHosts`, each by exact name on TCP 443** (PRD #4322 M3). Invariant 1
+    stands as written: a listed host is a model destination, not a path to web
+    content. The policy gains no wildcard, CIDR, other port or in-cluster peer
+    for it; Antrea renders each name as an FQDN Allow after every Drop and OVN as
+    a `dnsName` Allow before the final Deny. The names are enforced per resolved
+    address, with ADR-0285's limits, and not per request hostname. The api admits
+    a provider-bound site-list job only for an exact list entry on port 443, at
+    create and again at every claim; `modelHost` is not admitted implicitly. One
+    chart value renders both the policy and the api's
+    `UZI_ISOLATED_PROVIDER_HOSTS` (the chart refuses the variable in
+    `api.config` and `api.secretEnv`), and the list never reaches a worker pod
+    spec.
+    `scripts/assert-chart-render.sh` and `scripts/assert-openshift-render.sh`
+    guard the shape; keep them failing when an Allow precedes a Drop, an
+    unlisted destination or another port is admitted, or a list entry is
+    malformed.

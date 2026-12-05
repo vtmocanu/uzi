@@ -271,7 +271,7 @@ These are recipient-trust conditions, not a promise of per-user isolation at the
 - **Judge and jobs** (#4322 M1a, M1b) reuse the helpers and keep their settlement. Jobs spend under D9.
 - **Reachable after #4574 M2: an operator-funded Claude lead with a Codex provider checker**, at the plan and code stages. #4574's same-model guard reads the lead's revision by identity (R8). #4540 M2 owns these tests.
 - **Operator-funded Claude checker child.** #4540 M2 and #4322 M2 are serialized, and #4540 M2 lands first. The existing blanket refusals already cover it: `checkerLaneDecision` refuses a Claude checker for any selected Claude source, and claim assembly refuses every provider-bound Claude cross-check. M2 adds no mode column to `GetUserProviderLaneSources` (it would be a dead branch) and pins the existing refusals with a test. #4322 M2 lifts the Claude-checker refusal, flips that pin test and carries the operator-funded checker rows (`prds/4322-custom-providers-server-lanes.md`, its M2 acceptance and D23); a mode refusal applies there only if the order flips.
-- **Isolated lane:** refused until #4322 M3.
+- **Isolated lane:** refused until #4322 M3, which admits an organization-funded (`operator_key`) site-list job only through an operator-listed gateway host. The host is checked at assembly, after the identity, grant and destination checks and before the sealed key is read, and again in the final locked recheck (`lockedOperatorRefusal`); a failure fails the job terminally. Hosted acceptance of the organization-funded isolated row is pending in #4473.
 
 ### R13. Redaction, audit, docs
 

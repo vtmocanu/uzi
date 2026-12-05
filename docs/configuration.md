@@ -250,6 +250,7 @@ possible with an allowlist that is **separate** from every other allowlist on th
 | `UZI_PROVIDER_ALLOWED_BASE_URLS` | *(empty)* | Comma-separated list of exact provider base URLs, **path included** (for example `https://gw.example.com/anthropic`). A provider's base URL must equal one entry after normalization; there is no host, prefix or path-segment matching, so one tenant's path on a shared gateway cannot be repointed to another's. Entries are normalized (lowercase scheme and host, default port elided, one trailing `/` removed). An entry with a query, fragment, userinfo, a `.` or `..` path segment, any `%` encoding (`%2e`, `%2f`, ...), `;`, `\`, non-ASCII characters, more than 2048 bytes, a host with a trailing dot (`gw.example.com.`), a numeric-shorthand IPv4 host (`127.1`, `2130706433`, `0x7f.1`) or an unspecified or link-local IP literal (`0.0.0.0`, `::`, `169.254.169.254`, `fe80::1`) fails boot, naming the variable and the entry's position. **Empty or unset turns the feature off:** no provider can be created and the API reports `enabled: false`. |
 | `UZI_PROVIDER_ALLOW_LOOPBACK` | `false` | Dev flag. Only when `true` may the list hold a loopback host (`localhost`, any `*.localhost` name, `127.0.0.0/8`, `::1`) and plain `http` for it, and only then may the Test probe connect to a loopback address, so a local fake gateway works under compose. Never set it in production: the probe would be able to reach the api's own local ports. |
 | `UZI_PROVIDER_EXTRA_CA_FILE` | *(empty)* | Path to a PEM bundle the provider **Test** probe trusts **in addition to** the system roots, for a gateway behind a private CA. Unset means system roots only. The file is read once at boot; an unreadable file, or one with no certificate, refuses boot (the message names the variable, never the content). Only the probe's HTTP client uses it: the api's other outbound calls (forge, Anthropic, OIDC, ...) keep the system roots. Compose has no equivalent mount, so there set the variable to a file you bind-mount into the api container. Helm sets it for you, see below. |
+| `UZI_ISOLATED_PROVIDER_HOSTS` | *(empty)* | Comma-separated exact host names of the provider gateways a site-list job may use on the [isolated research lane](./isolated-research-lane.md#provider-gateways-on-the-lane) (PRD #4322 M3). Each entry is an exact lowercase host name: at least two labels, a last label that starts with a letter, no wildcard, scheme, port, path, IP literal or trailing dot, and not ending in `.localhost`, `.local`, `.internal`, `.arpa`, `.svc` or `.cluster.local`. A bad entry fails boot, naming `UZI_ISOLATED_PROVIDER_HOSTS entry <n>` (its 1-based position, never its text); the list is parsed whether or not the lane is on. **Empty or unset admits no gateway:** a job that names a site list under a provider source is refused (409 `provider_host_not_admitted_isolated`) and one already queued fails at its next claim. The list only names hosts: a provider's base URL must still equal an entry of `UZI_PROVIDER_ALLOWED_BASE_URLS`, its effective port must be 443, and `api.anthropic.com` is admitted only if listed here. **Chart-rendered:** set `workers.isolatedLane.providerHosts` (it also renders the lane's network policies, so the api and the network admit the same hosts); the chart refuses this variable in `api.config` and `api.secretEnv`, and renders it only when the lane is on and the list is non-empty. |
 
 The api is the destination authority: it checks the list when a provider is saved or its endpoint
 edited, and a saved URL is stored as the matching list entry. Removing an entry stops later saves and
@@ -270,9 +271,23 @@ worker is online the job stays `queued` and its health reads "no worker that sup
 isolated (Docker) ephemeral workers. A job already bound to an ephemeral worker that registered
 without the capabilities is failed by the sweeper as `no_job_capable_worker` with the reason "the
 worker provisioned for this job lacks the job_runner_v1 capability (or, for a job created with files
-support, job_files_v1, for a site-list job, isolated_job_v1, or for a provider job, claude_provider_v1
-and claude_provider_job_v1); update the worker image". Persistent older workers never claim a provider
-job and are not swept, so update them yourself.
+support, job_files_v1, for a site-list job, isolated_job_v1, for a provider job, claude_provider_v1
+and claude_provider_job_v1, or for a provider site-list job, claude_provider_isolated_v1); update the
+worker image". Persistent older workers never claim a provider job and are not swept, so update them
+yourself.
+
+**Provider site-list jobs (PRD #4322 M3).** A job that names a site list for an owner whose Claude source
+is a provider runs on the isolated research lane and is admitted only through a gateway host you list in
+`workers.isolatedLane.providerHosts` (`UZI_ISOLATED_PROVIDER_HOSTS` above). It needs a lane worker that
+also advertises `claude_provider_isolated_v1`, which a lane worker advertises with `isolated_fetch_v1`
+and `isolated_job_v1` (and never under the uid split). Upgrade the lane's worker image before or with the
+api: a lane worker without it never claims such a job, and once bound to one the sweeper fails it with
+the reason above. There is no migration and no new health text. The api is a single replica with
+`strategy: Recreate`, so changing `providerHosts` restarts it, and claims after the restart use the new
+list; the lane's network policy converges on its own schedule (see [Provider gateways on the
+lane](./isolated-research-lane.md#rolling-out-and-removing-a-host)). An image-only rollback of the api to
+a release from before M3 fails closed: a queued provider site-list job fails terminally with
+`provider_lane_unsupported`, and a create gets 409 with the same reason.
 
 **Activated, with an accepted redirect risk.** Workers advertise the capability `claude_provider_v1`
 by default (no switch), so a run bound to a provider starts on a current worker. The pinned Claude
@@ -367,7 +382,9 @@ fails the render). The chart checks every entry's shape (https only; no userinfo
 behind a private CA, set `workers.extraCA` (it needs `api.tls.enabled`): the chart mounts the same
 bundle read-only into the api pod, sets `UZI_PROVIDER_EXTRA_CA_FILE` to it and rolls the pod when the
 inline `pem` changes (an in-place edit of an existing ConfigMap needs an api restart). Without it, a
-private-CA gateway always tests as inconclusive while runs may still reach it.
+private-CA gateway always tests as inconclusive while runs may still reach it. The same bundle also
+reaches an isolated-lane worker's Claude CLI, which never runs uid-split (see [Isolated research
+lane](./isolated-research-lane.md#listing-gateway-hosts)).
 
 ### The Test probe
 
