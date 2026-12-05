@@ -647,6 +647,16 @@ type homeSlack struct {
 	fpOwner uuid.UUID
 	fpGen   string
 
+	// blankRiskUntil: while now is before it, an unconditional (hashless) empty view we sent with an
+	// ambiguous outcome may still be applied late by Slack, over a populated view recorded after it.
+	// send then leaves fp empty, so no refresh skips on the fingerprint and every open or change
+	// refresh republishes against the acknowledged hash; a late blank surfaces as a hash conflict,
+	// which the existing re-run (forget, bootstrap, populated) repairs. Clears stay unconditional
+	// on purpose: revocation must never wait on a compare-and-set, and the held hash is exactly
+	// what an ambiguous outcome forgets. Best effort: the guard is lost on expiry, on LRU eviction
+	// (homeStateCap), on installChanged and on restart, and a repair needs a trigger.
+	blankRiskUntil time.Time
+
 	lastRead     time.Time // the last Home read (lastAttemptStart)
 	lastSend     time.Time // the last populated attempt, stamped at the call
 	lastCourtesy time.Time // the last link view
@@ -697,6 +707,20 @@ func (p *HomePublisher) recordAck(st *homeSlack, hash string) {
 func forget(st *homeSlack) {
 	st.hash, st.hasHash = "", false
 	st.fp = ""
+}
+
+// homeLateEmptyHorizon is how long after an ambiguous unconditional empty publish the Slack id's
+// fingerprint stays unrecorded. By analogy with PRD #4848 decision (w), which holds an ambiguous
+// populated request for 24 h; Slack gives no delivery bound for an empty request, so this is best
+// effort.
+const homeLateEmptyHorizon = 24 * time.Hour
+
+// markBlankRisk extends the late-blank window after an ambiguous empty publish sent at sentAt
+// (stamped before the call).
+func markBlankRisk(st *homeSlack, sentAt time.Time) {
+	if until := sentAt.Add(homeLateEmptyHorizon); until.After(st.blankRiskUntil) {
+		st.blankRiskUntil = until
+	}
 }
 
 // ---- Clear(S) ------------------------------------------------------------------------------
@@ -776,6 +800,7 @@ func (p *HomePublisher) sendClear(ctx context.Context, b *homeBind, slackID stri
 	if linked {
 		blocks = homeBlankBlocks(base)
 	}
+	sentAt := p.now()
 	sctx, cancel := context.WithTimeout(WithSlackPriority(ctx, PriorityDecision), p.timeout)
 	hash, err := p.api.PublishHomeEmpty(sctx, b.c, slackID, blocks)
 	cancel()
@@ -813,6 +838,7 @@ func (p *HomePublisher) sendClear(ctx context.Context, b *homeBind, slackID stri
 		p.warn("home clear failed", err)
 		if !errors.Is(err, ErrHomeRateLimited) {
 			forget(st)
+			markBlankRisk(st, sentAt)
 		}
 		switch {
 		case !hook: // a pass or sweep clear made its single attempt; the next pass retries
@@ -849,12 +875,14 @@ func (p *HomePublisher) courtesy(ctx context.Context, b *homeBind, slackID strin
 		return clearResult{dropped: true}
 	}
 	st.lastCourtesy = now
+	sentAt := p.now()
 	sctx, cancel := context.WithTimeout(WithSlackPriority(ctx, PriorityTelemetry), p.timeout)
 	hash, err := p.api.PublishHomeEmpty(sctx, b.c, slackID, homeLinkBlocks(p.base(ctx)))
 	cancel()
 	if err != nil {
 		if !errors.Is(err, ErrSlackBudgetDenied) && !errors.Is(err, ErrHomeRateLimited) {
 			forget(st)
+			markBlankRisk(st, sentAt)
 		}
 		p.log.Debug("slacksvc: home link view not sent", "error", Redact(err.Error()))
 		return clearResult{dropped: true}
@@ -1224,6 +1252,7 @@ func (r *homeRefresh) bootstrap(ctx context.Context) (string, *homeAttempt) {
 	}
 	o.bootstraps++
 	now := p.now()
+	sentAt := now
 	sctx, cancel := context.WithTimeout(WithSlackPriority(ctx, r.prio), p.timeout)
 	hash, err := p.api.PublishHomeEmpty(sctx, r.b.c, o.slack, homeBlankBlocks(r.base))
 	cancel()
@@ -1242,6 +1271,7 @@ func (r *homeRefresh) bootstrap(ctx context.Context) (string, *homeAttempt) {
 	default:
 		p.warn("home bootstrap failed", err)
 		forget(r.st)
+		markBlankRisk(r.st, sentAt)
 		return "", ptr(doneAttempt())
 	}
 }
@@ -1297,7 +1327,15 @@ func (r *homeRefresh) send(ctx context.Context) homeAttempt {
 	case err == nil:
 		p.settle(ctx, r.b.key, o.slack, r.seq)
 		p.recordAck(st, hash)
-		st.fp, st.fpOwner, st.fpGen = r.fp, r.owner, r.gen
+		// While a late hashless empty view may still land, no refresh may skip on the fingerprint:
+		// leaving it unrecorded makes every open or change refresh republish against the
+		// acknowledged hash, so a late blank surfaces as a hash conflict that the existing re-run
+		// (forget, bootstrap, populated) repairs. Best effort, see homeSlack.blankRiskUntil.
+		if p.now().Before(st.blankRiskUntil) {
+			st.fp = ""
+		} else {
+			st.fp, st.fpOwner, st.fpGen = r.fp, r.owner, r.gen
+		}
 		// A definite populated success: the owner's Home is on display, so their run changes
 		// publish, and the permalinks this render wanted are asked for next.
 		p.viewers.set(r.owner, r.b.key, o.slack, r.gen)

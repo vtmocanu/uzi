@@ -517,7 +517,7 @@ type hpView struct{ kind, fp, content, hash string }
 
 type hpLate struct {
 	key  string
-	req  string
+	req  *string // nil: a hashless request
 	view hpView
 }
 
@@ -707,9 +707,10 @@ func (s *hpSlack) publish(ctx context.Context, c *homeClient, slackID string, bl
 		call.outcome, raw429 = "error-lost", errors.New("context deadline exceeded")
 	case actErrLate:
 		call.outcome, raw429 = "error-late", errors.New("context deadline exceeded")
-		req := ""
+		var req *string // nil: a hashless request, which Slack applies unconditionally
 		if hash != nil {
-			req = *hash
+			h := *hash
+			req = &h
 		}
 		s.late = append(s.late, hpLate{key: key, req: req, view: view})
 	default: // apply, apply and fail, apply and drop the hash
@@ -816,8 +817,7 @@ func (s *hpSlack) applyLate(i int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	l := s.late[i]
-	req := l.req
-	_, ok := s.applyLocked(l.key, &req, l.view)
+	_, ok := s.applyLocked(l.key, l.req, l.view)
 	return ok
 }
 
