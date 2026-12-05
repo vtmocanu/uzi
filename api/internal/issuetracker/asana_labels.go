@@ -8,9 +8,9 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/forge"
 )
 
-// resolveTagGIDs looks up both sets in one workspace listing. On a write it creates
-// missing adds and refuses ambiguous names before creating anything. Missing removes
-// and ambiguous read filters stay unresolved. The eligibility name always uses its bound gid.
+// resolveTagGIDs resolves the eligibility name by its bound gid. For other names,
+// writes use the oldest workspace tag and create missing adds. Missing removes
+// and ambiguous read filters stay unresolved.
 func (a *asana) resolveTagGIDs(ctx context.Context, add, remove []string, write bool) (map[string]string, error) {
 	ids := map[string]string{}
 	var others []string
@@ -29,25 +29,13 @@ func (a *asana) resolveTagGIDs(ctx context.Context, add, remove []string, write 
 	if len(others) == 0 {
 		return ids, nil
 	}
-	tags, err := a.workspaceTags(ctx)
+	byName, err := a.workspaceTagGIDs(ctx, write)
 	if err != nil {
 		return nil, err
 	}
-	byName := map[string][]string{}
-	for _, t := range tags {
-		if t.GID != a.eligibility.ID {
-			byName[t.Name] = append(byName[t.Name], t.GID)
-		}
-	}
 	for _, n := range others {
-		switch matches := byName[n]; len(matches) {
-		case 0:
-		case 1:
-			ids[n] = matches[0]
-		default:
-			if write {
-				return nil, a.fail("asana: more than one workspace tag is named %s", quoteName(n))
-			}
+		if id := byName[n]; id != "" {
+			ids[n] = id
 		}
 	}
 	if write {
@@ -63,6 +51,30 @@ func (a *asana) resolveTagGIDs(ctx context.Context, add, remove []string, write 
 		}
 	}
 	return ids, nil
+}
+
+func (a *asana) workspaceTagGIDs(ctx context.Context, write bool) (map[string]string, error) {
+	tags, err := a.workspaceTags(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byName := make(map[string]string, len(tags))
+	for _, tag := range tags {
+		if tag.GID == a.eligibility.ID {
+			continue
+		}
+		id, found := byName[tag.Name]
+		switch {
+		case !found:
+			byName[tag.Name] = tag.GID
+		case !write:
+			byName[tag.Name] = ""
+		// Decimal gids sort numerically by length, then lexically within a length.
+		case len(tag.GID) < len(id) || (len(tag.GID) == len(id) && tag.GID < id):
+			byName[tag.Name] = tag.GID
+		}
+	}
+	return byName, nil
 }
 
 func (a *asana) createTag(ctx context.Context, name string) (string, error) {
@@ -84,7 +96,15 @@ func (a *asana) createTag(ctx context.Context, name string) (string, error) {
 	if !ValidIDFor(KindAsana, tag.Data.GID) || tag.Data.Name != name || tag.Data.GID == a.eligibility.ID {
 		return "", a.fail("asana: unexpected tag in create response")
 	}
-	return tag.Data.GID, nil
+	// Another writer may have created an older tag after our first listing.
+	byName, err := a.workspaceTagGIDs(ctx, true)
+	if err != nil {
+		return "", err
+	}
+	if id := byName[name]; id != "" {
+		return id, nil
+	}
+	return "", a.fail("asana: workspace tag %s missing after create", quoteName(name))
 }
 
 func (a *asana) EnsureLabels(ctx context.Context, projectID int64, labels []forge.Label) error {

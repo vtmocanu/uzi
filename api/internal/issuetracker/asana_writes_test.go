@@ -168,25 +168,86 @@ func TestAsanaCreateAllocationFailureLeavesOneTaskForIntake(t *testing.T) {
 	}
 }
 
-func TestAsanaAmbiguousAndInvalidTagsRefusedBeforeWrites(t *testing.T) {
+func TestAsanaInvalidTagRefusedBeforeWrites(t *testing.T) {
 	f := newAsanaFix(t)
-	f.srv.AddTag(f.srv.WorkspaceGID, "twin")
-	f.srv.AddTag(f.srv.WorkspaceGID, "twin")
 	f.task("card")
 	iid := asanaList2(t, f, forge.ListIssuesOptions{})[0].Issue.IID
-	for _, name := range []string{"twin", "bad}name"} {
-		if err := f.drv.EnsureLabels(t.Context(), asanaForgeID, []forge.Label{{Name: "fresh"}, {Name: name}}); err == nil {
-			t.Errorf("ensured %q", name)
-		}
-		if _, err := f.drv.CreateIssue(t.Context(), asanaForgeID, "title", "", []string{"fresh", name}); err == nil {
-			t.Errorf("created with %q", name)
-		}
-		if err := f.drv.UpdateIssueLabels(t.Context(), asanaForgeID, iid, []string{"fresh"}, []string{name}); err == nil {
-			t.Errorf("removed %q", name)
-		}
+	const invalid = "bad}name"
+	if err := f.drv.EnsureLabels(t.Context(), asanaForgeID, []forge.Label{{Name: "fresh"}, {Name: invalid}}); !errors.Is(err, ErrInvalidLabelName) {
+		t.Errorf("ensure: %v", err)
+	}
+	if _, err := f.drv.CreateIssue(t.Context(), asanaForgeID, "title", "", []string{"fresh", invalid}); !errors.Is(err, ErrInvalidLabelName) {
+		t.Errorf("create: %v", err)
+	}
+	if err := f.drv.UpdateIssueLabels(t.Context(), asanaForgeID, iid, []string{"fresh"}, []string{invalid}); !errors.Is(err, ErrInvalidLabelName) {
+		t.Errorf("update: %v", err)
 	}
 	if got := asanaWrites(f.srv); len(got) != 0 {
 		t.Errorf("writes %v", got)
+	}
+}
+
+// Read the created task's tag by gid because either twin has the same display name.
+func createAsanaTaskWithTwin(t *testing.T, f *asanaFix) string {
+	t.Helper()
+	issue, err := f.drv.CreateIssue(t.Context(), asanaForgeID, "card", "", []string{"twin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := f.drv.resolveTask(t.Context(), asanaForgeID, issue.IID, taskFields)
+	if err != nil || len(task.Tags) != 1 {
+		t.Fatalf("created task tags = %v, err = %v", task.Tags, err)
+	}
+	return task.Tags[0].GID
+}
+
+func TestAsanaWriteUsesOldestTag(t *testing.T) {
+	f := newAsanaFix(t)
+	ws := f.srv.WorkspaceGID
+	older := f.srv.AddTag(ws, "twin")
+	newer := f.srv.AddTag(ws, "twin")
+	// List the newer tag first. Also exercise the decimal-width boundary,
+	// where "1000" sorts lexically before the fake's three-digit older gid.
+	for _, gid := range []string{newer, "1000"} {
+		f.srv.Override("/tags", fmt.Sprintf(`{"data":[{"gid":%q,"name":"twin","workspace":{"gid":%q}},{"gid":%q,"name":"twin","workspace":{"gid":%q}}]}`, gid, ws, older, ws))
+		if got := createAsanaTaskWithTwin(t, f); got != older {
+			t.Errorf("tags %s and %s: attached %s, want %s", gid, older, got, older)
+		}
+	}
+	issues, err := f.drv.ListIssues(t.Context(), asanaForgeID, forge.ListIssuesOptions{Labels: []string{"twin"}})
+	if err != nil || len(issues) != 0 {
+		t.Errorf("ambiguous read filter returned %v, err %v", issues, err)
+	}
+}
+
+func TestAsanaWriteRelistsTagsAfterRacingCreate(t *testing.T) {
+	f := newAsanaFix(t)
+	var competing string
+	base := f.srv.Client().Transport
+	f.drv.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost && r.URL.Path == asanaAPIPath+"/tags" {
+			competing = f.srv.AddTag(f.srv.WorkspaceGID, "twin")
+		}
+		return base.RoundTrip(r)
+	})
+	if got := createAsanaTaskWithTwin(t, f); got != competing {
+		t.Fatalf("attached %s, want competing writer's older tag %s", got, competing)
+	}
+}
+
+func TestAsanaWriteRequiresCreatedTagInWorkspaceListing(t *testing.T) {
+	f := newAsanaFix(t)
+	base := f.srv.Client().Transport
+	f.drv.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp, err := base.RoundTrip(r)
+		if err == nil && r.Method == http.MethodPost && r.URL.Path == asanaAPIPath+"/tags" {
+			f.srv.Override("/tags", `{"data":[]}`)
+		}
+		return resp, err
+	})
+	_, err := f.drv.CreateIssue(t.Context(), asanaForgeID, "card", "", []string{"twin"})
+	if err == nil || !slices.Equal(asanaWrites(f.srv), []string{"POST /tags"}) {
+		t.Fatalf("tag missing after create: err %v, writes %v", err, asanaWrites(f.srv))
 	}
 }
 
@@ -330,8 +391,10 @@ func TestAsanaCreatedTagMustMatchRequest(t *testing.T) {
 			}
 			return base.RoundTrip(r)
 		})
-		if err := f.drv.UpdateIssueLabels(t.Context(), asanaForgeID, iid, []string{"new"}, nil); err == nil || !slices.Equal(asanaWrites(f.srv), []string{"POST /tags"}) {
-			t.Errorf("tag response %s: %v, writes %v", response, err, asanaWrites(f.srv))
+		err := f.drv.UpdateIssueLabels(t.Context(), asanaForgeID, iid, []string{"new"}, nil)
+		requests := f.srv.Requests()
+		if err == nil || !slices.Equal(asanaWrites(f.srv), []string{"POST /tags"}) || requests[len(requests)-1].Method != http.MethodPost {
+			t.Errorf("tag response %s: %v, requests %v", response, err, requests)
 		}
 	}
 }
