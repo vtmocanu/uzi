@@ -254,7 +254,7 @@ func TestAnalyticsPRHistoryPlanEvidenceLiveDB(t *testing.T) {
 		// connections (so the repo loop is driven by the owner's connection, not by every repo), and
 		// the rows examined on runs across all loops, including rows removed by filter or recheck,
 		// stay within the owner's run count. That count is the budget of THIS evidence fixture, the
-		// one the 2026-12-01 maintainer decision records in prds/done/4892-analytics-pr-history-read.md,
+		// one the 2026-12-01 maintainer decision records in PRD #4892's Decision Log,
 		// not a general bound. The scoping predicates themselves are pinned by
 		// TestAnalyticsPROutcomesStatementsDoNotDrift.
 		runsNodes := proRelationNodes(root, "runs", nil)
