@@ -1821,7 +1821,7 @@ function makeCommitObjectIndex(sorted: Buffer): CommitObjectIndex {
 }
 
 const RUNNER_TRACKING_PREFIX = "refs/uzi-runner/";
-function runnerTrackingRef(branch: string): string {
+export function runnerTrackingRef(branch: string): string {
   return `${RUNNER_TRACKING_PREFIX}${branch}`;
 }
 
@@ -24544,6 +24544,23 @@ export class GitCache {
       for (let i = 0; i < lines.length; i++) entries.push(oids.subarray(i * 20, i * 20 + 20));
       entries.sort(Buffer.compare);
       return makeCommitObjectIndex(Buffer.concat(entries));
+    } catch (err) {
+      if (isCheckpointBoundaryFailure(err)) throw err;
+      return null;
+    }
+  }
+
+  /**
+   * issue #5042 — the abbreviated object names of `shas`, in order, as the runner uid sees them in
+   * its own clone (what an interactive rebase todo prints). Null when git cannot answer.
+   */
+  async shortShas(clonePath: string, shas: readonly string[]): Promise<string[] | null> {
+    try {
+      if (shas.length === 0 || !shas.every((s) => SHA40_RE.test(s))) return null;
+      const out = await this.runGitAsRunner(clonePath, ["rev-list", "--no-walk=unsorted", "--abbrev-commit", ...shas, "--"],
+        { timeoutMs: 15_000, env: { ...NO_REPLACE_ENV, GIT_ALLOW_PROTOCOL: RUNNER_GIT_NO_PROTOCOL } });
+      const lines = out.split("\n").filter((l) => l !== "");
+      return lines.length === shas.length && lines.every((l) => /^[0-9a-f]{7,40}$/.test(l)) ? lines : null;
     } catch (err) {
       if (isCheckpointBoundaryFailure(err)) throw err;
       return null;
