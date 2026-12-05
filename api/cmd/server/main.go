@@ -538,6 +538,7 @@ func run() error {
 	// submitter as the gatekeeper.
 	slackReplier := slacksvc.NewReplier(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
 	slackReplier.SetDeliveryVerifier(slackDelivery)
+	slackReplier.SetBaseURL(settingsCache.PublicBaseURL)
 
 	// ONE per-Slack-user flood window shared by thread replies and the interactive path
 	// (question actions, modal opens, view submissions; PRD #4847).

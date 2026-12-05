@@ -2605,6 +2605,7 @@ type SlackRunMessage struct {
 	DeliveryInvalidatedAt       pgtype.Timestamptz `json:"delivery_invalidated_at"`
 	GateClosePending            bool               `json:"gate_close_pending"`
 	ParkSuppressedAt            pgtype.Timestamptz `json:"park_suppressed_at"`
+	QuestionDigest              pgtype.Text        `json:"question_digest"`
 }
 
 type SlackScheduledSend struct {

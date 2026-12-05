@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/runquestion"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -157,7 +158,7 @@ func TestSlackAnchorFencesLiveDB(t *testing.T) {
 		}},
 		{"SetSlackRunQuestion", ``, func(id uuid.UUID, ch, root string) error {
 			_, err := fx.q.SetSlackRunQuestion(fx.ctx, store.SetSlackRunQuestionParams{RunID: id, ChannelID: ch, RootTs: root,
-				QuestionID: saTxt("q1"), QuestionTs: saTxt("qts1")})
+				QuestionID: saTxt("q1"), QuestionTs: saTxt("qts1"), QuestionDigest: saTxt("abcd0123abcd0123")})
 			return err
 		}},
 		{"ClearSlackRunGateIf", `UPDATE slack_run_messages SET gate_ts = 'g1', gate_state = 'open', gate_generation = 2 WHERE run_id = $1`, func(id uuid.UUID, ch, root string) error {
@@ -321,7 +322,7 @@ func TestSlackAnchorFencesLiveDB(t *testing.T) {
 	t.Run("swap", func(t *testing.T) {
 		id, ch, root, _ := saAnchor(fx)
 		mustExec(fx.ctx, t, fx.pool, `UPDATE slack_run_messages SET gate_ts='g', gate_state='open', gate_generation=3, gate_revision=4,
-			question_id='q', question_ts='qt', card_checked_at=now(), gate_close_pending=true, milestones_notified_completed=2,
+			question_id='q', question_ts='qt', question_digest='abcd0123abcd0123', card_checked_at=now(), gate_close_pending=true, milestones_notified_completed=2,
 			limit_paused_at='2026-01-02T03:04:05Z', park_kind='paused', status_ts='st' WHERE run_id = $1`, id)
 		swap := store.SwapSlackRunAnchorParams{RunID: id, OldChannelID: ch, OldRootTs: root, NewChannelID: "D-new", NewRootTs: "root-new",
 			CardFingerprint: saTxt("fp2"), CardSeq: pgtype.Int8{Int64: 9, Valid: true}, CardRenderedStatus: saTxt("completed|ok")}
@@ -345,17 +346,54 @@ func TestSlackAnchorFencesLiveDB(t *testing.T) {
 			t.Fatalf("new anchor and render metadata not installed: %+v", row)
 		}
 		if row.GateTs.Valid || row.GateState.Valid || row.GateGeneration.Valid || row.GateRevision.Valid || row.QuestionID.Valid ||
-			row.QuestionTs.Valid || row.CardCheckedAt.Valid || row.GateClosePending || row.DeliveryInvalidatedAt.Valid || row.CardFinalAt.Valid {
+			row.QuestionTs.Valid || row.QuestionDigest.Valid || row.CardCheckedAt.Valid || row.GateClosePending || row.DeliveryInvalidatedAt.Valid || row.CardFinalAt.Valid {
 			t.Fatalf("swap must reset the message-bound state: %+v", row)
 		}
 		if row.MilestonesNotifiedCompleted.Int32 != 2 || !row.LimitPausedAt.Valid || row.ParkKind.String != "paused" || row.StatusTs.String != "st" {
 			t.Fatalf("swap must keep milestones, park marker/kind and status_ts: %+v", row)
 		}
 		// The swapped anchor is live again, and the old coordinates no longer fence in.
-		_, err = fx.q.SetSlackRunQuestion(fx.ctx, store.SetSlackRunQuestionParams{RunID: id, ChannelID: "D-new", RootTs: "root-new", QuestionID: saTxt("q"), QuestionTs: saTxt("t")})
+		_, err = fx.q.SetSlackRunQuestion(fx.ctx, store.SetSlackRunQuestionParams{RunID: id, ChannelID: "D-new", RootTs: "root-new", QuestionID: saTxt("q"), QuestionTs: saTxt("t"), QuestionDigest: saTxt("none")})
 		saOK(t, "write on the new anchor", err)
-		_, err = fx.q.SetSlackRunQuestion(fx.ctx, store.SetSlackRunQuestionParams{RunID: id, ChannelID: ch, RootTs: root, QuestionID: saTxt("q"), QuestionTs: saTxt("t")})
+		_, err = fx.q.SetSlackRunQuestion(fx.ctx, store.SetSlackRunQuestionParams{RunID: id, ChannelID: ch, RootTs: root, QuestionID: saTxt("q"), QuestionTs: saTxt("t"), QuestionDigest: saTxt("none")})
 		saNoRows(t, "write on the old anchor", err)
+	})
+
+	t.Run("set stores the digest and clear-if retires all three", func(t *testing.T) {
+		id, ch, root, _ := saAnchor(fx)
+		set := func(digest string) store.SlackRunMessage {
+			row, err := fx.q.SetSlackRunQuestion(fx.ctx, store.SetSlackRunQuestionParams{RunID: id, ChannelID: ch, RootTs: root,
+				QuestionID: saTxt("q1"), QuestionTs: saTxt("t1"), QuestionDigest: saTxt(digest)})
+			saOK(t, "set "+digest, err)
+			return row
+		}
+		if row := set("0123456789abcdef"); row.QuestionDigest.String != "0123456789abcdef" || !row.QuestionDigest.Valid {
+			t.Fatalf("hex digest not stored: %+v", row)
+		}
+		if row := set(runquestion.NoPayloadDigest); row.QuestionDigest.String != runquestion.NoPayloadDigest || !row.QuestionDigest.Valid {
+			t.Fatalf("sentinel not stored: %+v", row)
+		}
+		clear := func(c, r, qid, qts string) error {
+			_, err := fx.q.ClearSlackRunQuestionIf(fx.ctx, store.ClearSlackRunQuestionIfParams{RunID: id, ChannelID: c, RootTs: r, QuestionID: qid, QuestionTs: qts})
+			return err
+		}
+		saNoRows(t, "mismatched question_ts", clear(ch, root, "q1", "other"))
+		saNoRows(t, "mismatched question_id", clear(ch, root, "other", "t1"))
+		saNoRows(t, "wrong root", clear(ch, root+"x", "q1", "t1"))
+		if got := saGet(fx, id); got.QuestionID.String != "q1" || got.QuestionTs.String != "t1" || !got.QuestionDigest.Valid {
+			t.Fatalf("a refused clear must leave the card recorded: %+v", got)
+		}
+		saOK(t, "matching clear", clear(ch, root, "q1", "t1"))
+		if got := saGet(fx, id); got.QuestionID.Valid || got.QuestionTs.Valid || got.QuestionDigest.Valid {
+			t.Fatalf("clear must null id, ts and digest: %+v", got)
+		}
+		saNoRows(t, "second clear (already cleared)", clear(ch, root, "q1", "t1"))
+
+		// An invalidated anchor is fenced out.
+		set("0123456789abcdef")
+		_, err := fx.q.InvalidateSlackRunDelivery(fx.ctx, store.InvalidateSlackRunDeliveryParams{RunID: id, ChannelID: ch, RootTs: root})
+		saOK(t, "invalidate", err)
+		saNoRows(t, "invalidated anchor", clear(ch, root, "q1", "t1"))
 	})
 
 	t.Run("gate close bindings", func(t *testing.T) {
@@ -874,7 +912,15 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 		swMsg(fx, qFirst, 1, "question", `{"question_id":"q1"}`)
 		qCurrent := quiet("awaiting_input")
 		swMsg(fx, qCurrent, 1, "question", `{"question_id":"q1"}`)
-		swSet(fx, qCurrent, "question_id = 'q1', question_ts = 't'")
+		swSet(fx, qCurrent, "question_id = 'q1', question_ts = 't', question_digest = 'abcd0123abcd0123'")
+		// Issue #4869: the current question recorded with no digest (legacy) is untrusted and re-carded;
+		// one recorded with the no-payload sentinel is trusted as recorded.
+		qLegacy := quiet("awaiting_input")
+		swMsg(fx, qLegacy, 1, "question", `{"question_id":"q1"}`)
+		swSet(fx, qLegacy, "question_id = 'q1', question_ts = 't'")
+		qSentinel := quiet("awaiting_input")
+		swMsg(fx, qSentinel, 1, "question", `{"question_id":"q1"}`)
+		swSet(fx, qSentinel, "question_id = 'q1', question_ts = 't', question_digest = 'none'")
 		qNone := quiet("awaiting_input") // no question message: the notifier waits for a later event
 		// Close pending and an open gate while not awaiting approval; both on a FINAL card.
 		closePending := swRun(fx, "completed", "issue")
@@ -895,12 +941,12 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 
 		got := swClaim(fx)
 		for name, id := range map[string]uuid.UUID{"plan newer than a NULL generation": gateNew, "plan newer than generation 1": gateNext,
-			"revision advanced": gateRev, "legacy NULL revision reads as 0": gateLegacyRev, "new question": qNew, "first question": qFirst,
+			"revision advanced": gateRev, "legacy NULL revision reads as 0": gateLegacyRev, "new question": qNew, "first question": qFirst, "current question with a NULL digest": qLegacy,
 			"close pending (final card)": closePending, "final card behind in seq and status with an open gate": finalDrifted, "open gate on a final card": openGate, "open gate while running": openGateLive} {
 			t.Run(name, func(t *testing.T) { swWant(t, got, id, false, true, false) })
 		}
 		for name, id := range map[string]uuid.UUID{"gate current": gateCurrent,
-			"no plan message": noPlan, "question current": qCurrent, "no question message": qNone} {
+			"no plan message": noPlan, "question current": qCurrent, "question current with the sentinel digest": qSentinel, "no question message": qNone} {
 			swNot(t, got, name, id)
 		}
 	})
