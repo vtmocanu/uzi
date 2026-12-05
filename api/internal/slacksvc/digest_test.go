@@ -1473,3 +1473,69 @@ func TestScheduledQuiescedMeansOfferedWorkWasHandled(t *testing.T) {
 		t.Fatal("not quiesced after the timer fired and its event was handled")
 	}
 }
+
+// The digest turned off while its content is read posts nothing: the attempt is given back unsent and
+// the owned notices are released, not consumed.
+func TestDigestTurnedOffDuringTheReadsPostsNothing(t *testing.T) {
+	e := newDigestEnv(t, digestDue)
+	pending := e.notice("schedule_error", "waiting automation notice")
+	events := e.offered()
+	if len(events) != 1 {
+		t.Fatalf("digest selection = %v, want one event", events)
+	}
+	e.src.hook = func() {
+		e.fs.mu.Lock()
+		defer e.fs.mu.Unlock()
+		row := e.fs.ctxByUser[parityUser]
+		row.DigestAt, row.DigestSetAt = pgtype.Time{}, pgtype.Timestamptz{}
+		e.fs.ctxByUser[parityUser] = row
+	}
+	e.n.handleScheduled(context.Background(), events[0])
+	if n := len(e.summaries()); n != 0 {
+		t.Fatalf("digest disabled before MarkSlackSendStarted posted %d summaries", n)
+	}
+	if pending.consumed || pending.claim != uuid.Nil {
+		t.Fatalf("waiting notice should be released without consumption: %+v", pending)
+	}
+}
+
+// One scan starts at most schedDigestTZRefreshes zone fetches, however many owners are stale, and
+// still tests every owner after the cap for a due digest.
+func TestDigestSelectionBoundsZoneRefreshes(t *testing.T) {
+	e := newDigestEnv(t, digestDue.Add(time.Hour))
+	e.fs.digestOwners, e.fs.ctxByUser = nil, nil
+	// 250 stale owners with nothing owed yet (two pages), and one due stale owner whose id sorts last.
+	for i := 0; i < 250; i++ {
+		id := uuid.MustParse(fmt.Sprintf("00000000-0000-4000-8000-%012d", i+1))
+		e.fs.addDigestOwner(id, 8, 30, "Europe/Bucharest", e.clock.now().Add(-time.Minute))
+		e.fs.staleZone(id)
+	}
+	last := uuid.MustParse("ffffffff-ffff-4fff-8fff-ffffffffffff")
+	e.fs.addDigestOwner(last, 8, 30, "Europe/Bucharest", time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC))
+	e.fs.staleZone(last)
+	got := e.offered()
+	if len(got) != 1 || got[0].owner != last {
+		t.Fatalf("offered %+v, want the due owner past the refresh cap", got)
+	}
+	waitLookups(e.schedEnv, schedDigestTZRefreshes)
+	if n := e.sp.lookups.Load(); n != schedDigestTZRefreshes {
+		t.Fatalf("zone fetches = %d, want the per-scan cap %d", n, schedDigestTZRefreshes)
+	}
+}
+
+// An empty slot whose digest was turned off during the reads is released, not recorded skipped_empty.
+func TestDigestTurnedOffDuringAnEmptyReadIsReleased(t *testing.T) {
+	e := newDigestEnv(t, digestDue.Add(time.Hour))
+	e.src.data = DigestData{}
+	e.src.hook = func() {
+		e.fs.mu.Lock()
+		defer e.fs.mu.Unlock()
+		row := e.fs.ctxByUser[parityUser]
+		row.DigestAt, row.DigestSetAt = pgtype.Time{}, pgtype.Timestamptz{}
+		e.fs.ctxByUser[parityUser] = row
+	}
+	e.tick()
+	if s := e.onlyDigest(); s.state != "failed_definite" || s.attempts != 0 {
+		t.Fatalf("send = %+v, want released unsent (failed_definite, attempt given back)", s)
+	}
+}

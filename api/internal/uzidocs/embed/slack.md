@@ -877,9 +877,10 @@ recorded as handled by preference, so uzi does not retry it as a DM.
   Automation is Digest only is refused with "Choose Ping me or Off for
   automation first". Change Automation first, or in the same save (`uzi
   settings slack set --automation ping --digest off`).
-- **Notices wait at most 7 days.** A notice older than 7 days when a digest is
-  built is dropped, including one a skipped digest released after it crossed 7
-  days. Only the Slack line is dropped: uzi's notification record follows its own
+- **Notices wait at most 7 days.** A notice older than 7 days when a digest
+  claims its slot is dropped, including one a skipped digest released after it
+  crossed 7 days. A notice the digest has already claimed is still listed even
+  if it crosses 7 days before the message is built. Only the Slack line is dropped: uzi's notification record follows its own
   retention. A repeated notice for the same event refreshes its age, and one
   that moves from quiet hours to the digest also starts its failure count over
   (see **Retention** under [Quiet hours](#quiet-hours)).

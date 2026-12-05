@@ -162,8 +162,9 @@ func recordedRetryable(row store.ListSlackDigestOwnersRow, slot string) bool {
 	return false
 }
 
-// selectDigest pages through every deliverable owner with a digest time, refreshes the zone of each
-// as it goes, and offers the owners with an eligible slot, oldest due first, at most
+// selectDigest pages through every deliverable owner with a digest time, starts a zone refresh for
+// stale owners as it goes (at most schedDigestTZRefreshes per scan; the rest wait for a later tick
+// and are still tested for a due digest with the zone they have), and offers the owners with an eligible slot, oldest due first, at most
 // schedDigestBatch of them that were actually queued (an owner whose event is already queued or
 // waiting on a timer does not use up the cap, so a slow pacer cannot starve the owners behind it). A
 // full drain channel ends the offering for this tick: the rest would be dropped, and logged, one by
@@ -178,6 +179,7 @@ func (s *scheduler) selectDigest(ctx context.Context) {
 	now := s.n.now()
 	var cands []digestCandidate
 	after := uuid.Nil
+	refreshes := 0
 	for ctx.Err() == nil {
 		rows, err := s.digestPage(ctx, after)
 		if err != nil {
@@ -185,7 +187,9 @@ func (s *scheduler) selectDigest(ctx context.Context) {
 			break
 		}
 		for _, r := range rows {
-			s.n.lazyTZRefresh(r.UserID, tzInputOfDigestOwner(r))
+			if refreshes < schedDigestTZRefreshes && s.n.lazyTZRefresh(r.UserID, tzInputOfDigestOwner(r)) {
+				refreshes++
+			}
 			if c, ok := oldestDueDigest(r, now); ok {
 				cands = append(cands, c)
 			}
@@ -321,6 +325,10 @@ func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
 			n.finishDigestLate(ctx, id, ev, due)
 			return
 		}
+		if !n.digestStillOwed(ctx, ev.owner, date) {
+			n.releaseDigestUnsent(ctx, id)
+			return
+		}
 		s.finish(ctx, "skipped empty", func(c context.Context) (int32, error) {
 			r, e := qs.FinishSlackSendSkipped(c, store.FinishSlackSendSkippedParams{State: "skipped_empty", ID: id, Boot: s.boot})
 			return r.Fenced, e
@@ -335,6 +343,13 @@ func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
 				return
 			}
 		}
+	}
+	// The digest may have been turned off, or its time moved, during the claim, the reads and the wait:
+	// re-read and give the attempt back unsent, releasing the owned rows, so nothing posts after the
+	// owner changed it.
+	if !n.digestStillOwed(ctx, ev.owner, date) {
+		n.releaseDigestUnsent(ctx, id)
+		return
 	}
 	// PRD D9: the cutoff is checked here, immediately before the claim is marked started; the check
 	// that follows reads no clock and makes no call.
@@ -364,6 +379,29 @@ func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
 		owner: ev.owner, channel: channel, slackID: slackID, claim: id, fallback: fallback, blocks: blocks,
 		what:    "the daily digest",
 		reoffer: func(at time.Time) { s.offerAt(ev, at) },
+	})
+}
+
+// digestStillOwed re-reads the owner's settings and reports whether the slot of date is still owed:
+// the digest is on, the slot's due instant under the current time and zone is not after now, and the
+// time was not changed after it. A failed read gives the defaults, which have no digest, so it is not
+// owed: an unreadable setting never sends.
+func (n *Notifier) digestStillOwed(ctx context.Context, owner uuid.UUID, date civilDate) bool {
+	dg := n.viewFor(ctx, owner)().digest
+	if !dg.on {
+		return false
+	}
+	due := localInstant(date, dg.atMin/60, dg.atMin%60, dg.loc)
+	return !due.After(n.now()) && due.After(dg.setAt)
+}
+
+// releaseDigestUnsent gives a claimed digest's attempt back and releases its owned rows with no
+// failure stamped: the slot was not sent and no Slack call was made.
+func (n *Notifier) releaseDigestUnsent(ctx context.Context, id uuid.UUID) {
+	s := n.sched
+	s.finish(ctx, "released unsent (digest changed)", func(c context.Context) (int32, error) {
+		r, e := s.st.ReleaseSlackSendUnsent(c, store.ReleaseSlackSendUnsentParams{ID: id, Boot: s.boot})
+		return r.Fenced, e
 	})
 }
 

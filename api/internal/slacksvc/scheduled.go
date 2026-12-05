@@ -93,6 +93,11 @@ const (
 	// schedDigestPage is the keyset page of the digest owner scan (ListSlackDigestOwners): the due
 	// test runs in Go over every page, so the page size bounds one read, never the owners considered.
 	schedDigestPage = 200
+	// schedDigestTZRefreshes is how many background zone fetches (users.info) one digest scan may
+	// start. Each fetch is bounded by tzLazyTimeout, well inside schedTickEvery, so this also bounds
+	// how many run at once from the scan; the owners past it are still scanned for a due digest and
+	// refreshed on a later tick.
+	schedDigestTZRefreshes = 10
 	// schedStaleSecs is how old an in-flight claim of this boot must be (database clock) before
 	// recovery resolves it as one no live sender holds.
 	schedStaleSecs = 600
@@ -638,20 +643,21 @@ func tzInputOfDigestOwner(row store.ListSlackDigestOwnersRow) tzRefreshInput {
 // hours or a digest time whose last attempt for the current Slack id is older than a day (or was
 // never made). The fetch is RefreshUserTZ(.., false), which re-checks the cadence itself and is
 // single-flight per user, so repeated reads add no fetches; the owner's zone is then right for the
-// window or digest time the next read computes. It never delays the drained event.
-func (n *Notifier) lazyTZRefresh(userID uuid.UUID, in tzRefreshInput) {
+// window or digest time the next read computes. It never delays the drained event. It reports
+// whether it started a fetch, so a caller scanning many owners can bound how many it starts.
+func (n *Notifier) lazyTZRefresh(userID uuid.UUID, in tzRefreshInput) bool {
 	if !in.quietSet && !in.digestSet {
-		return
+		return false
 	}
 	if !in.resolvedID.Valid || in.resolvedID.String == "" || !in.confirmedAt.Valid {
-		return
+		return false
 	}
 	if in.fetchedAt.Valid && in.forID.Valid && in.forID.String == in.resolvedID.String &&
 		n.now().Sub(in.fetchedAt.Time) < tzRefreshEvery {
-		return
+		return false
 	}
 	if _, running := n.lazyTZ.LoadOrStore(userID, struct{}{}); running {
-		return
+		return false
 	}
 	go func() {
 		defer n.lazyTZ.Delete(userID)
@@ -661,4 +667,5 @@ func (n *Notifier) lazyTZRefresh(userID uuid.UUID, in tzRefreshInput) {
 			n.logf("refresh slack time zone (lazy)", err)
 		}
 	}()
+	return true
 }
