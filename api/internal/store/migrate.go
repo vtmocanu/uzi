@@ -485,11 +485,12 @@ func MigrateDownTo(ctx context.Context, dsn string, version int64) error {
 	return nil
 }
 
-// migrateConnConfig parses dsn for the migration connection through pgxpool.ParseConfig, the
-// parser OpenPool uses: it validates the pgxpool-only settings (pool_max_conns etc.) and strips
-// them, so they are never sent to Postgres as runtime parameters, which the server rejects.
+// migrateConnConfig parses dsn for the migration connection through parsePoolConfig, the
+// parser OpenPool uses: it validates the pgxpool-only settings (pool_max_conns,
+// pool_min_idle_conns etc.) and strips them, so they are never sent to Postgres as runtime
+// parameters, which the server rejects.
 func migrateConnConfig(dsn string) (*pgx.ConnConfig, error) {
-	cfg, err := pgxpool.ParseConfig(dsn)
+	cfg, err := parsePoolConfig(dsn)
 	if err != nil {
 		return nil, err
 	}
