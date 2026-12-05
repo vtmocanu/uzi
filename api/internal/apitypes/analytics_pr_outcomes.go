@@ -17,8 +17,10 @@ import "time"
 //   - "complete": every event of the bucket falls inside the known recording boundaries;
 //   - "partial": the bucket contains the first observation (history_start) or, for closes, the
 //     retention horizon, so it can be an undercount;
-//   - "pre_tracking": the bucket ends at or before history_start; the value counts only the
-//     forge-timed events of PRs first seen in that state later, so it can be an undercount;
+//   - "pre_tracking": the bucket ends at or before history_start; the value counts every counted
+//     event whose event time falls in the bucket (a backdated forge-timed bootstrap, or a later
+//     provider-timed or observation-fallback event timed before history_start), so it can be an
+//     undercount;
 //   - "retention_trimmed": a close bucket ending at or before the retention horizon (value null);
 //   - "not_recorded": no PR in scope has a history head (value null).
 //
