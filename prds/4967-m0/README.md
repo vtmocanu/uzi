@@ -1,10 +1,10 @@
 # Issue #4967 M1 prototype: provider headroom read designs
 
-Status: non-normative prototype artifacts. Nothing here is wired to a gate, a build or a deploy. Part D1a (this
-state of the directory) is the infrastructure only, validated at small scale: the throwaway database, the real
-schema, the seed, the oracle statements, the calendar and the self-compare harness. The candidate designs, the
-full-scale timings and the maintenance measurements are added by later parts; the results section below stays
-empty until then.
+Status: non-normative prototype artifacts. Nothing here is wired to a gate, a build or a deploy. Part D1a is the
+infrastructure, validated at small scale: the throwaway database, the real schema, the seed, the oracle statements,
+the calendar and the self-compare harness. Part D1b adds the rollup tiers, the candidate statements and lever 1,
+validated for correctness at scale 0.02 (see "Part D1b"). The full-scale timings and the maintenance measurements are
+added by later parts; the results section below stays open until then.
 
 ## Purpose
 
@@ -33,6 +33,12 @@ quarter-hour stack, and "lever 1") against the four raw statements, which stay t
 | `oracle.sql` | `PREPARE` of the four raw statements, copied verbatim |
 | `bounds.sql` | the route calendar for a case (SQL replica of `ComputeBounds` for non-DST zones) |
 | `compare.sql` | the per-case bidirectional EXCEPT ALL harness over 16 cases and both providers |
+| `rollup.sql` | D1b: install/drop of a rollup tier set (tables, maintenance triggers, state, the pass, repair, `m0r.verify()`) |
+| `templates.sql` | D1b: the segmenter `m0.segments`, its tiling check, and the statement templates shared by the candidates |
+| `candidate.sql` | D1b: the four rewritten statements for the installed tier set, `m0.<tierset>_{owner,all}_{claude,codex}` |
+| `lever1.sql` | D1b: `m0.lever1_{owner,all}_{claude,codex}` (Codex aggregation pushed inside the per-pair LATERAL) |
+| `segtest.sql`, `trigger_path.sql`, `poison.sql`, `hammer.sql` | D1b: the segmenter tiling test, the trigger-path sanity, the poison fixtures, the concurrency smoke |
+| `d1b_validate.sh` | D1b: one tier set (or `lever1`) end to end at scale 0.02, through `proto.sh` only |
 
 ## Reproduce
 
@@ -136,7 +142,54 @@ while sampling, about once a second, the free bytes of both sides and the size o
 (`pg_ls_tmpdir()`, superuser), then logs the maxima, the minimum free space and the cumulative
 `pg_stat_database.temp_bytes` delta (labelled cumulative: it counts every database since the stats reset).
 
+## Part D1b: the candidates (correctness only, scale 0.02)
+
+Designs prototyped in SQL (the real design segments in Go; `m0.segments` is its SQL stand-in):
+
+- Tier sets `H` (1h), `HQ` (1h + 15m), `6HQ` (6h + 1h + 15m), one table per provider and tier in schema `m0r`, all on
+  the date_bin origin 2000-01-01 00:00:00+00; the lock chunk is one day. `rollup.sql` holds the maintenance
+  (statement-level triggers with transition tables, advisory chunk locks in key order, fail closed unless READ
+  COMMITTED), the poison rules, the pass (one transaction per chunk) and repair.
+- A candidate reads `m0r.state`; not ready means the oracle statement unchanged, ready means the rewritten statement
+  whose aggregation is the sum of per-segment partial aggregates (rollup grains plus raw edges and the grain
+  containing now). Identity scan, probes, 200 cap, labels and output are the oracle's.
+- Lever 1 pushes the Codex aggregation inside the per-pair LATERAL, otherwise the oracle.
+
+Reproduce one tier set (the stack and the migrated `proto` database from the section above must exist):
+
+```sh
+prds/4967-m0/d1b_validate.sh HQ        # seed 0.02, segmenter test, install, pass, verify, compare A, trigger path, compare B, drop
+prds/4967-m0/d1b_validate.sh lever1
+P=prds/4967-m0/proto.sh
+$P psql -d proto_poison -v action=install -v tierset=HQ -f - < prds/4967-m0/rollup.sql
+$P psql -d proto_poison -f - < prds/4967-m0/poison.sql
+```
+
+Correctness results (compare A at the seed clock 2026-11-20T12:00:00Z, compare B at the off-grid clock 12:37:12Z after
+the trigger path; every compare is 16 cases x 2 providers = 32 comparisons):
+
+| candidate | segmenter tiling | m0r.verify after the pass | compare A | trigger path (13 verifies) | compare B |
+| --- | --- | --- | --- | --- | --- |
+| H | 312 scenarios, 0 failures | 0 / 0 | 32 of 32, 0 errors, 0 differing rows | 0 differences | 32 of 32, 0 errors, 0 differing rows |
+| HQ | same | 0 / 0 | same | 0 differences | same |
+| 6HQ | same | 0 / 0 | same | 0 differences | same |
+| lever1 | n/a | n/a | 32 of 32, 0 errors, 0 differing rows | n/a | n/a |
+
+The trigger path (`trigger_path.sql`): direct inserts at 12:00 to 12:35 (both providers, ON CONFLICT DO NOTHING,
+single-row statements up to 12:59:55, so the grain containing now holds rows at or after now), mid-grain deletes and
+re-inserts that differ, the Kolkata half-hour edge, a whole-grain delete, a retention-style
+`bucket_start < 2026-11-15 07:23:41` delete, the cascade of a throwaway user and of fleet user evid-0030, UPDATE
+rejection, and the READ COMMITTED fail-closed check for INSERT and DELETE; `m0r.verify()` is zero after each step.
+Sensitivity: corrupting one rollup row per provider makes compare fail (16 differing rows) and `m0r.repair` restores it.
+Poison (`poison.sql`, database `proto_poison`): 3,960 w/p/rd combinations agree with the reader's casts; 19 insert
+cases (10 that must poison, 9 that must not) behave as specified and no insert raises; the pass keeps the state
+poisoned while poison rows exist, repair after deleting them flips it back; TRUNCATE empties the rollups; raw rows of
+a missing owner are poison in the pass. Concurrency (`hammer.sql`): four writers plus a pass and a repair, no
+deadlock, `m0r.verify()` zero.
+
+Timings are not part of D1b. Full-scale timings and the maintenance measurements are recorded by later parts.
+
 ## Results
 
-Not filled yet. Later parts record here: the self-compare of each candidate, full-scale timings of the compared
-statements, and the maintenance measurements.
+Correctness results of the candidates are in the section above. Full-scale timings of the compared statements and the
+maintenance measurements are not recorded yet.
