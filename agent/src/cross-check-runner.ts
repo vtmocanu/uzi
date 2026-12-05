@@ -67,7 +67,7 @@ class ProviderKeyShapeError extends CrossCheckCheckerUnavailableError {
  * The logger of one provider-bound claim: `base.guarded` when it has one (the real logger checks every record it writes, after its own
  * scrub), else a wrapper that does the same over the fields it is handed. A logger that cannot guard is never used bare.
  */
-function guardedClaimLog(base: Logger, guard: LogGuard): Logger {
+export function guardedClaimLog(base: Logger, guard: LogGuard): Logger {
   return base.guarded?.(guard) ?? fieldGuardedLogger(base, guard, {}, base);
 }
 

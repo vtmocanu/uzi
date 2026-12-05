@@ -53,6 +53,7 @@ import type { ActiveRunRegistry } from "./active-run-registry.js";
 import { MessageBatcher } from "./batcher.js";
 import { chunkedTimeout } from "./chunked-timeout.js";
 import { JobFileTimeoutError, type WorkerClient } from "./client.js";
+import { guardedClaimLog } from "./cross-check-runner.js";
 import type { EmittedMessage } from "./executor.js";
 import { buildFetchToolsServer, FETCH_SERVER_NAME, SOURCES_DIR } from "./fetch-tools.js";
 import {
@@ -850,7 +851,6 @@ export class JobRunner {
   async execute(claim: ClaimResponse): Promise<void> {
     const runId = claim.run_id;
     const generation = claim.claim_generation;
-    const runLog = this.log.child({ run_id: runId, kind: "job" });
     this.activeRuns?.add(runId, generation ?? 0);
     const token = claim.secrets?.anthropic_oauth_token?.trim();
     if (token) this.log.addSecret(token);
@@ -861,6 +861,15 @@ export class JobRunner {
     // finish() and the failure reports use.
     const providerKeys = claim.secrets?.provider?.credential ? providerKeyForms(claim.secrets.provider.credential) : [];
     const provider = claim.secrets?.provider;
+    // PRD #4322 M3 (D33): a provider-bound job on the isolated lane logs through the guarded logger. The ordinary logger scrubs a
+    // record once and does not rescan, so another registered secret's mask followed by a suffix can spell the key: with a key of
+    // the mask plus a suffix, an error text of the lane fetch credential plus that suffix reaches the log as the key itself.
+    // The guarded logger checks the scrubbed line, and that line scrubbed again, for every key form and writes a fixed
+    // withheld line instead. A withheld line never fails the job (onRefusal does nothing). An ordinary provider job and a
+    // vendor lane job keep the plain logger.
+    const laneProviderBound = Boolean(provider) && claim.isolated_fetch !== undefined && claim.isolated_fetch !== null;
+    const baseRunLog = this.log.child({ run_id: runId, kind: "job" });
+    const runLog = laneProviderBound ? guardedClaimLog(baseRunLog, { forms: providerKeys, onRefusal: () => undefined }) : baseRunLog;
     // PRD #4322 M1b: every key form is registered with the worker log for the WHOLE claim, before any
     // report, and removed in the finally below. A refusal, a failure and the terminal outbox replay
     // are all scrubbed of it.

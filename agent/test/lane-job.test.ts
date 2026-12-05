@@ -559,6 +559,27 @@ describe("provider lane job: the production log scrubs the key (PRD #4322 M3)", 
     assertNoKey(GW_KEY, text, "the production log");
     assertNoKey(GW_KEY, JSON.stringify([h.states, cap.messages]), "a posted body");
   });
+
+  // PRD #4322 D33: the plain logger scrubs a record once and never rescans, so the mask one registered secret leaves, followed by
+  // a suffix, can spell another secret. Here the key is the mask plus a suffix and the error text is the lane fetch credential
+  // plus that suffix: the scrub turns the text into the key itself. The guarded run logger checks the scrubbed line and writes
+  // the fixed withheld line instead.
+  it("an input-download failure whose scrubbed text spells the key (the mask plus a suffix) is withheld from the log, not written", async () => {
+    const suffix = ["-rebuilt", "0123456789"].join("-");
+    const key = MASK + suffix;
+    const cap = newCapture();
+    const { value: h, lines, text } = await withLogCapture(() =>
+      runOnLane(async function* () { yield RESULT_OK; }, {
+        providerKey: key, capture: cap, logger: createLogger("info"), downloadError: `the gateway said ${CRED}${suffix}`,
+      }));
+    // The records were written: the job failed at its setup, and the log holds the fixed withheld line in place of that record.
+    assert.equal(h.states.at(-1)!.status, "failed");
+    const withheld = lines.filter((l) => l["msg"] === "log record withheld: provider key form");
+    assert.ok(withheld.length >= 1, "the setup-failure record was replaced by the fixed withheld line");
+    assert.deepEqual(Object.keys(withheld[0]!).sort(), ["level", "msg", "ts"], "the withheld line holds only logger-generated values");
+    assert.deepEqual(lines.filter((l) => l["msg"] === "job workspace setup failed"), [], "the setup-failure record itself was not written");
+    assertNoKey(key, text, "the production log");
+  });
 });
 
 describe("provider lane job: a session refused at init publishes only the fixed code (PRD #4322 M3)", () => {
