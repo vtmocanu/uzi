@@ -212,10 +212,15 @@ func TestPublicationReleasesExhaustedPreparationLiveDB(t *testing.T) {
 			wantRelease:               "ref_prepare_failed",
 		}},
 		{"ordinary preparation leaves too little send reserve", publicationRefPreparation{
-			advanceDuringRebind: 20 * time.Second,
+			advanceDuringRebind: 30 * time.Second,
 			want:                publicationRefRequests{uploadDiscoveries: 2, snapshotPosts: 1},
 			wantRoutes:          2,
 			wantRelease:         "ref_prepare_failed",
+		}},
+		{"ordinary preparation leaves enough time to send after rebind", publicationRefPreparation{
+			advanceDuringRebind: 20 * time.Second,
+			want:                publicationRefRequests{uploadDiscoveries: 3, snapshotPosts: 1, receiveDiscoveries: 1, updates: 1},
+			wantRoutes:          2,
 		}},
 		{"insufficient reserve after successful rebind", publicationRefPreparation{
 			discovery:           publicationUploadFault{count: 3, status: http.StatusServiceUnavailable},

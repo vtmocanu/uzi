@@ -202,3 +202,7 @@ reconciliation. Extend `docs/evals.md` and run `task docs:sync`.
   The API and CLI reports omit draft URLs and retain publication status, cleanup
   information, and available live-target CI evidence, including PR and repository
   identifiers. (AI-synced 2026-12-05)
+- #4903 supersedes the M1 reason for an incomplete CI-config comparison snapshot.
+  An incomplete snapshot keeps the trial local with `ref_prepare_failed`.
+  A confirmed protected-path change keeps the `ci_config_changed` reason.
+  (AI-synced 2026-12-05)
