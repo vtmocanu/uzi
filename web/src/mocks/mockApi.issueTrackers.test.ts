@@ -21,8 +21,8 @@ describe("mock issue tracker connections", () => {
   it("serves the default allowlist, kind and one connection", async () => {
     const { mockApi } = await load();
     expect(await mockApi.issueTrackerConfig()).toEqual({
-      allowed_base_urls: ["https://youtrack.example.com"],
-      kinds: ["youtrack"],
+      allowed_base_urls: ["https://youtrack.example.com", "https://asana.example.com"],
+      kinds: ["youtrack", "asana"],
     });
     const { connections } = await mockApi.listIssueTrackerConnections();
     expect(connections).toHaveLength(1);
@@ -54,6 +54,28 @@ describe("mock issue tracker connections", () => {
     expect((err as Error).name).toBe("ApiError");
     expect((err as ApiError).status).toBe(status);
     expect((err as ApiError).message).toContain(message);
+  });
+
+  it("binds the single Asana workspace and maps its project sections and Completed", async () => {
+    const { mockApi } = await load();
+    const base = "https://asana.example.com";
+    await expect(mockApi.createIssueTrackerConnection("asana", base, TOKEN, "99")).rejects.toMatchObject({
+      status: 400, message: "issuetracker: the account does not belong to that workspace",
+    });
+    await expect(mockApi.createIssueTrackerConnection("youtrack", "https://youtrack.example.com", TOKEN, "12")).rejects.toMatchObject({
+      status: 400, message: "this issue tracker has no workspaces; leave the workspace out",
+    });
+    const { connection } = await mockApi.createIssueTrackerConnection("asana", base, TOKEN);
+    expect(connection.workspace_id).toBe("12");
+    const { projects } = await mockApi.listIssueTrackerProjects(connection.id);
+    const { tags } = await mockApi.listIssueTrackerTags(connection.id);
+    const repoId = "repo-atlas-web";
+    await mockApi.linkRepoToIssueTracker(repoId, { connection_id: connection.id, project_id: projects[0].id, tag_id: tags[0].id });
+    const { states } = await mockApi.getIssueTrackerStates(repoId);
+    expect(states.filter((s) => s.closable).map((s) => s.name)).toEqual(["Completed"]);
+    const mapping = { open_state: "Open", closed_state: "Completed", columns: [] };
+    await mockApi.putIssueTrackerStates(repoId, mapping);
+    expect((await mockApi.getIssueTrackerStates(repoId)).mapping).toEqual(mapping);
   });
 
   it("deletes an unlinked connection and refuses one a repo is linked to", async () => {

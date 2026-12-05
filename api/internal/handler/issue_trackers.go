@@ -313,18 +313,8 @@ func (h *Handler) IssueTrackerConfig(w http.ResponseWriter, r *http.Request) {
 	if allowed == nil {
 		allowed = []string{}
 	}
-	kinds := issuetracker.SupportedKinds()
-	names := make([]string, 0, len(kinds))
-	for _, k := range kinds {
-		// The web connect form cannot pick an Asana workspace yet (PRD #4765 A3), so it is
-		// not offered there; the API accepts the kind already. Drop this skip with A3.
-		if k == issuetracker.KindAsana {
-			continue
-		}
-		names = append(names, string(k))
-	}
 	httpx.JSON(w, http.StatusOK, map[string]any{
 		"allowed_base_urls": allowed,
-		"kinds":             names,
+		"kinds":             issuetracker.SupportedKinds(),
 	})
 }

@@ -9,6 +9,7 @@ import { stripUnsafeChars } from "./safeText";
 // issueTrackerKindLabel names a kind the way the issue tracker names itself. An
 // unknown kind (a newer API than this bundle) shows its raw, sanitized value.
 export function issueTrackerKindLabel(kind: string): string {
+  if (kind === "asana") return "Asana";
   if (kind === "youtrack") return "YouTrack";
   return stripUnsafeChars(kind);
 }

@@ -17,8 +17,8 @@ import { daysAgo, minsAgo } from "./time";
 // token field, and the create mock never stores the one it is given.
 
 export const mockIssueTrackerConfig: IssueTrackerConfig = {
-  allowed_base_urls: ["https://youtrack.example.com"],
-  kinds: ["youtrack"],
+  allowed_base_urls: ["https://youtrack.example.com", "https://asana.example.com"],
+  kinds: ["youtrack", "asana"],
 };
 
 export const mockIssueTrackerConnection: IssueTrackerConnection = {
@@ -109,6 +109,18 @@ export const mockIssueTrackerStates: IssueTrackerState[] = [
   { name: "Fixed", resolved: true, archived: false, closable: true, openable: false },
   { name: "Won't fix", resolved: true, archived: false, closable: false, openable: false },
   { name: "Duplicate", resolved: true, archived: false, closable: false, openable: false },
+];
+
+// The demo account belongs to a single Asana workspace.
+export const mockAsanaProject: IssueTrackerProject = { id: "23", short_name: "DEMO", name: "Demo" };
+export const mockAsanaTag: IssueTrackerTag = {
+  id: "45", name: "demo-uzi", owner: { id: "", login: "" },
+  read: { groups: [], users: [] }, use: { groups: [], users: [] },
+  account_can_apply: true, others_can_apply: true,
+};
+export const mockAsanaStates: IssueTrackerState[] = [
+  ...mockIssueTrackerStates.filter((st) => st.openable),
+  { name: "Completed", resolved: true, archived: false, closable: true, openable: false },
 ];
 
 // ── Issue tracker demo scenarios (PRD #4173 M8) ───────────────────────────────

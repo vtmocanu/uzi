@@ -1,14 +1,13 @@
 ---
-title: Issue trackers (YouTrack)
+title: Issue trackers (YouTrack and Asana)
 order: 76
 audience: user
 ---
 
-# Issue trackers (YouTrack)
+# Issue trackers (YouTrack and Asana)
 
-A repo can take its issues from a YouTrack project while its code, merge
-requests and CI stay on its forge. YouTrack is the only issue tracker
-supported. A repo with no link behaves as before.
+A repo can take its issues from a YouTrack or Asana project while its code, merge
+requests and CI stay on its forge.
 
 ## Before you start (operator)
 
@@ -20,16 +19,14 @@ not supported. See [Configuration](./configuration.md).
 
 ## Connect
 
-1. In YouTrack, open Profile, Account Security, New token. Give it the scope
-   YouTrack, for the account uzi acts as.
-2. In uzi, open Settings, Issue trackers, and add a connection: pick the base
-   URL from the operator's allowed list and paste the token. (A kind picker
-   shows only once more than one kind is supported; today YouTrack is implicit.)
+In Settings → Issue trackers, choose the tracker kind and its allowed base URL.
+For YouTrack, open Profile → Account Security → New token and select the YouTrack
+scope. For Asana, follow the [workspace setup](#asana) below. Paste the token
+into the form and select **Connect**.
 
-The token is write-only: it is stored sealed, never shown again, and never sent
-to the worker. Reconnecting with the same base URL replaces the token; if a repo
-is linked, the new token must belong to the same YouTrack account. A connection
-with a linked repo cannot be deleted.
+uzi seals the token and keeps it on the API server. To rotate it, connect again
+with the same kind and base URL. A linked connection must keep the same account
+and, for Asana, the same workspace. Only unlinked connections can be deleted.
 
 ## Link a repo
 
@@ -43,8 +40,9 @@ includes every repo that existed when issue tracker links were added and a repo
 that was enabled, then removed and listed again. Link in the web before
 anything enables the repo, including `/server setup`.
 
-Issues carrying the eligibility tag come into uzi. The tag is chosen by id: a
-same-named tag of another user does not count, and renaming it keeps working.
+uzi tracks the eligibility tag by ID, so a rename keeps working and a second
+tag with the same name does not qualify an issue. On YouTrack the following
+sharing rules apply.
 
 - The connection's account must be able to apply the tag, and so must the people
   who start work by tagging.
@@ -57,7 +55,7 @@ same-named tag of another user does not count, and renaming it keeps working.
 
 ## A plain State field is required
 
-uzi needs the project's State field to be a plain one it can read. A project
+On YouTrack, uzi needs the project's State field to be a plain one it can read. A project
 whose State field is run by a state-machine workflow rule in YouTrack is not
 supported, and neither is one whose State field the connection's account cannot
 read as a plain State field.
@@ -131,10 +129,10 @@ Autopilot, GitHub Projects v2 sync, creating repo labels, eligibility by
 assigning the issue to the uzi bot, and changing the issue source after the
 first enable.
 
-There is no author mapping setting: only the connection's own YouTrack account
-counts as a uzi user. Comments by anyone else are withheld from runs, and a
-scheduled run auto-approves its plan only for an issue that account reported
-and whose title and body only it edited.
+Only comments from the connection's account can reach a run. On YouTrack, a
+scheduled run can auto-approve its plan only for an issue that account reported
+and whose title and body only it edited. On Asana, scheduled plans always wait
+for a person to approve them.
 
 ## An issue moved to another YouTrack project
 
@@ -142,6 +140,65 @@ It gets a new number there, so uzi treats it as gone from the linked project.
 Later issue writes for a live run are skipped and logged, the run's code side
 (branch, MR, CI) continues, and the next full sync (every
 `FORGE_RECONCILE_EVERY`-th poll, default 10) removes it from the board.
+
+## Asana
+
+### Connect a workspace
+
+1. Ask the operator to add `https://app.asana.com` to
+   `ISSUE_TRACKER_ALLOWED_BASE_URLS` (Helm `issueTracker.allowedBaseURLs`).
+   `FORGE_ALLOWED_BASE_URLS` controls code hosts separately.
+2. Use a dedicated Asana account that belongs only to the projects uzi should
+   see. A personal access token has the same access as its owner.
+3. In Settings → Issue trackers, choose **Asana** and the Asana base URL. Paste
+   the personal access token. Leave **Workspace GID** blank to use the account's
+   only workspace. If the account belongs to several, Connect returns workspace
+   names and GIDs. Choose or enter the intended GID, paste the token again and
+   connect. A user can connect one Asana workspace.
+
+### Link a project and map its sections
+
+Create a separate eligibility tag for each project. With the token's account,
+apply it once to a task in the project that other members can see. This makes
+the existing tag discoverable in their Asana tag picker and helps them avoid
+creating another tag with the same name. On the Repos page, link the project
+and select that tag by its GID.
+
+In **Map States**, choose a project section for the open State and a different
+section for each column you map. Choose **Completed** for the closed State.
+Give each section a distinct name and reserve `Completed` for task completion.
+Moving a card changes its section in the linked project. Closing marks the
+task complete. Reopening marks it incomplete and moves it to the target section.
+
+### Poll cost
+
+Each enabled repo lists all tasks carrying its eligibility tag across the
+workspace on every `FORGE_POLL_INTERVAL`. Intake makes one Asana request per
+page of up to 100 tagged tasks, including one request for an empty tag. For
+example, 240 tagged tasks take three requests before retries, even if only
+ten belong to the linked project. Completed tasks count. Sharing a tag between
+projects makes each repo pay for the same pages and can exhaust the listing
+limits before uzi filters by project. If a listing exceeds a limit, intake
+fails and keeps the existing cards. A successful full reconciliation removes
+cards for tasks that lost the tag or left the project.
+
+Board actions and runs also use the token. On a rate limit (HTTP 429), uzi
+honours a short `Retry-After` when the request deadline allows it.
+
+### Feature parity for an Asana-linked repo
+
+| Feature | Asana behavior |
+|---|---|
+| Intake | Tasks in the linked project qualify by eligibility tag GID. Assigning a task to the connection's account does not qualify it. |
+| Issue keys and links | uzi derives the prefix from the project name and assigns a number per project. The board and issue page link to the Asana task. |
+| Run input and worker issue reads | The worker can read the title, plain-text body and eligible comments through the usual issue routes. |
+| Scheduled auto-approval | Every scheduled plan needs human approval. Asana's story history cannot establish who wrote the current title and body. |
+| Board moves, close and reopen | Columns map to sections of the linked project. The fixed closed State is `Completed`. |
+| Create an issue | The board, findings, judge, review and proposals create tasks in the linked project's open section. |
+| Lifecycle comments and merge request links | uzi posts comments as Asana stories, including the merge request link. The merge request body refers to the uzi key and omits the Asana permalink. |
+| PRD link in the task description | Unavailable. Writing the plain-text body would discard rich formatting. |
+| Autopilot and changing the issue source after first enable | Unavailable, as on other linked repos. |
+| Privilege checks, claim, settle, CI, merge requests, clone and push | The code host handles these operations. |
 
 ## From the CLI
 

@@ -1,5 +1,5 @@
 // Settings → Issue trackers (PRD #4173 M6): connect, list and delete the issue tracker
-// accounts (YouTrack today) that a linked repo takes its issues from. Linking a repo to
+// accounts that a linked repo takes its issues from. Linking a repo to
 // a project and tag happens on the Repos page; this screen only owns the connections.
 //
 // The token follows ForgeSettings exactly: a masked PasswordInput with autoComplete off,
@@ -19,17 +19,29 @@ import { issueTrackerKindLabel } from "../lib/issueTrackerText";
 import { DOC_ISSUE_TRACKERS } from "../lib/doclinks";
 import { useDemoMode } from "../lib/demoMode";
 import { maskHost, maskUsername } from "../lib/demoMask";
-import { Alert, Badge, Button, Card, EmptyState, Field, PasswordInput, SectionTitle, Select, Skeleton } from "../components/ui";
+import { Alert, Badge, Button, Card, EmptyState, Field, Input, PasswordInput, SectionTitle, Select, Skeleton } from "../components/ui";
 import { SettingsShell } from "../components/SettingsShell";
 import { DocLink } from "../components/DocLink";
 import { BoardIcon } from "../components/icons";
 
 const TOKEN_FIELD_ID = "issue-tracker-token";
 
+// A2 returns choices in the refusal text as gid ("Go-quoted name"), with a cap
+// on the message length. Suggest complete entries and allow any gid to be typed.
+function workspaceChoices(message: string) {
+  const prefix = "issuetracker: the account belongs to several workspaces; name one: ";
+  if (!message.startsWith(prefix)) return [];
+  const entries = /([A-Za-z0-9][A-Za-z0-9_-]*) \("((?:[^"\\]|\\.)*)"\)(?:, |$)/gy;
+  return Array.from(message.slice(prefix.length).matchAll(entries), ([, gid, name]) => ({
+    gid, name: name.replace(/\\(["\\])/g, "$1"),
+  }));
+}
+
 export function IssueTrackerSettings() {
   const demo = useDemoMode();
   const [kind, setKind] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
+  const [workspaceId, setWorkspaceId] = useState("");
   const [token, setToken] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState("");
@@ -52,7 +64,7 @@ export function IssueTrackerSettings() {
     async () => {
       const [cfg, conns] = await Promise.all([api.issueTrackerConfig(), api.listIssueTrackerConnections()]);
       setKind((prev) => prev || cfg.kinds[0] || "");
-      setBaseUrl((prev) => prev || cfg.allowed_base_urls[0] || "");
+      setBaseUrl((prev) => prev || (cfg.allowed_base_urls.length === 1 ? cfg.allowed_base_urls[0] : ""));
       return { allowedUrls: cfg.allowed_base_urls, kinds: cfg.kinds, connections: conns.connections };
     },
     [],
@@ -61,6 +73,12 @@ export function IssueTrackerSettings() {
   const allowedUrls = data?.allowedUrls ?? [];
   const kinds = data?.kinds ?? [];
   const connections = data?.connections ?? [];
+  const isAsana = kind === "asana";
+  const resetCredentials = () => {
+    setWorkspaceId("");
+    setToken("");
+    setConnectError("");
+  };
 
   // Focus the warning, not the destructive button, when a confirm arms (OAuthConnections).
   useEffect(() => {
@@ -86,8 +104,9 @@ export function IssueTrackerSettings() {
     setRowError(null);
     setConnecting(true);
     try {
-      const { connection } = await api.createIssueTrackerConnection(kind, baseUrl, token);
-      setToken("");
+      const workspace = isAsana ? workspaceId.trim() : "";
+      const { connection } = await api.createIssueTrackerConnection(kind, baseUrl, token, workspace || undefined);
+      resetCredentials();
       setNotice(
         `Connected to ${maskHost(stripUnsafeChars(connection.base_url), demo)} as ${maskUsername(
           stripUnsafeChars(connection.account_login),
@@ -155,15 +174,18 @@ export function IssueTrackerSettings() {
         <Card>
           <SectionTitle>Connect an issue tracker</SectionTitle>
           <p className="mt-2 max-w-prose text-sm text-muted">
-            uzi reads and writes a linked repo&apos;s issues as the account the token belongs to. In YouTrack, open
-            Profile, Account Security, New token, and give it the scope YouTrack. The token is write-only: it is
-            stored sealed and never shown again. Step-by-step instructions are in the{" "}
+            uzi reads and writes a linked repo&apos;s issues as the account the token belongs to. uzi stores the token sealed
+            and never shows it again. Step-by-step instructions are in the{" "}
             <DocLink slug={DOC_ISSUE_TRACKERS}>issue trackers setup guide</DocLink>.
           </p>
           <form className="mt-4 space-y-4" onSubmit={connect}>
             {kinds.length > 1 && (
               <Field label="Kind" htmlFor="issue-tracker-kind">
-                <Select id="issue-tracker-kind" value={kind} onChange={(e) => setKind(e.target.value)}>
+                <Select id="issue-tracker-kind" value={kind} disabled={connecting} onChange={(e) => {
+                  setKind(e.target.value);
+                  setBaseUrl(allowedUrls.length === 1 ? allowedUrls[0] : "");
+                  resetCredentials();
+                }}>
                   {kinds.map((k) => (
                     <option key={k} value={k}>
                       {issueTrackerKindLabel(k)}
@@ -173,7 +195,11 @@ export function IssueTrackerSettings() {
               </Field>
             )}
             <Field label="Base URL" htmlFor="issue-tracker-base-url">
-              <Select id="issue-tracker-base-url" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)}>
+              <Select id="issue-tracker-base-url" value={baseUrl} disabled={connecting} onChange={(e) => {
+                setBaseUrl(e.target.value);
+                resetCredentials();
+              }}>
+                {allowedUrls.length > 1 && <option value="">Choose a base URL</option>}
                 {allowedUrls.map((u) => (
                   <option key={u} value={u}>
                     {stripUnsafeChars(u)}
@@ -181,15 +207,41 @@ export function IssueTrackerSettings() {
                 ))}
               </Select>
             </Field>
-            <Field label="Permanent token (scope: YouTrack)" htmlFor={TOKEN_FIELD_ID}>
+            <Field label={isAsana ? "Personal access token" : "Permanent token (scope: YouTrack)"} htmlFor={TOKEN_FIELD_ID}>
               <PasswordInput
                 id={TOKEN_FIELD_ID}
+                aria-describedby="issue-tracker-token-help"
                 autoComplete="off"
-                placeholder="your YouTrack permanent token"
+                disabled={connecting}
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
               />
+              <p id="issue-tracker-token-help" className="text-xs text-muted">
+                {isAsana
+                  ? "Use a dedicated Asana account with access to the projects uzi should see."
+                  : "In YouTrack, open Profile → Account Security → New token and select the YouTrack scope."}
+              </p>
             </Field>
+            {isAsana && (
+              <Field label="Workspace GID" htmlFor="issue-tracker-workspace">
+                <Input
+                  id="issue-tracker-workspace"
+                  list="issue-tracker-workspaces"
+                  aria-describedby="issue-tracker-workspace-help"
+                  autoComplete="off"
+                  disabled={connecting}
+                  value={workspaceId}
+                  onChange={(e) => setWorkspaceId(e.target.value)}
+                />
+                <datalist id="issue-tracker-workspaces">
+                  {workspaceChoices(connectError).map(({ gid, name }) => <option key={gid} value={gid} label={name} />)}
+                </datalist>
+                <p id="issue-tracker-workspace-help" className="text-xs text-muted">
+                  Leave blank for a single workspace. If your account has several, Connect lists their names and GIDs.
+                  Choose or enter a GID, then paste the token again.
+                </p>
+              </Field>
+            )}
             {connectError && <Alert message={connectError} />}
             <Button type="submit" disabled={connecting || !kind || !baseUrl || !token}>
               {connecting ? "Verifying…" : "Connect"}
@@ -249,7 +301,7 @@ export function IssueTrackerSettings() {
 
       <p className="max-w-prose text-xs text-faint">
         To replace a token, connect again with the same base URL. If a repo is linked to the connection, the new
-        token must belong to the same account, and the connection cannot be deleted.
+        token must belong to the same account. An Asana connection must also keep the same workspace. Linked connections cannot be deleted.
       </p>
     </SettingsShell>
   );

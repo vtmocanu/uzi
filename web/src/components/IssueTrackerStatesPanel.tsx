@@ -145,6 +145,7 @@ export function IssueTrackerStatesPanel({
   };
 
   const openable = loaded?.states.filter((s) => s.openable) ?? [];
+  const closable = loaded?.states.filter((s) => s.closable) ?? [];
   // A saved value the row does not offer: its option is drawn here, disabled.
   const isOffered = (value: string, role: "open" | "closed") =>
     value === "" ||
@@ -268,7 +269,9 @@ export function IssueTrackerStatesPanel({
             <MappingRow
               id={`${ids}-closed`}
               label="Closed"
-              hint="uzi writes it when an issue is done. It must mean done, never Won't fix."
+              hint={closable.length === 1
+                ? `Only ${stripUnsafeChars(closable[0].name)} can be the closed State.`
+                : "uzi writes it when an issue is done. It must mean done, never Won't fix."}
               marker="end"
               note={staleNote(closedState, "closed", "another State")}
             >

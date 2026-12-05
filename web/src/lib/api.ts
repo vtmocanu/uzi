@@ -1212,11 +1212,11 @@ const realApi = {
       "GET",
       "/issue-trackers/connections",
     ),
-  createIssueTrackerConnection: (kind: string, baseUrl: string, token: string) =>
+  createIssueTrackerConnection: (kind: string, baseUrl: string, token: string, workspaceId?: string) =>
     request<{ connection: IssueTrackerConnection }>(
       "POST",
       "/issue-trackers/connections",
-      { kind, base_url: baseUrl, token },
+      { kind, base_url: baseUrl, token, workspace_id: workspaceId },
     ),
   deleteIssueTrackerConnection: (id: string) =>
     request<null>(

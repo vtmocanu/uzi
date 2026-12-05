@@ -145,6 +145,17 @@ describe("IssueTrackerLinkDialog", () => {
     expect(within(screen.getByLabelText("Eligibility tag")).getByText("triage (owner dana)")).toBeTruthy();
   });
 
+  it("identifies workspace tags by gid and shows who can apply them on Asana", async () => {
+    mockApi.listIssueTrackerConnections.mockResolvedValue({ connections: [{ ...CONN, kind: "asana" }] });
+    mockApi.listIssueTrackerTags.mockResolvedValue({ tags: [tag({ id: "72", owner: { id: "", login: "" } })] });
+    renderDialog();
+    await choose("72");
+    expect(within(screen.getByLabelText("Eligibility tag")).getByRole("option", { name: "uzi (72)" })).toBeTruthy();
+    const sharing = screen.getByRole("region", { name: "Who can apply uzi" });
+    expect(within(sharing).getByText(/workspace members can apply/i)).toBeTruthy();
+    expect(within(sharing).queryByText("Owner")).toBeNull();
+  });
+
   it("links after the confirmation and hands the link back", async () => {
     const link = {
       repo_id: "repo-1",

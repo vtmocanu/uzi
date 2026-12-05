@@ -137,6 +137,33 @@ describe("IssueTrackerStatesPanel", () => {
     }
   });
 
+  it("maps Asana sections to open rows and offers only Completed for the closed State", async () => {
+    mockApi.getIssueTrackerStates.mockResolvedValue({
+      mapping: null,
+      states: [
+        { name: "Inbox", openable: true, closable: false, resolved: false, archived: false },
+        { name: "In review", openable: true, closable: false, resolved: false, archived: false },
+        { name: "Completed", openable: false, closable: true, resolved: true, archived: false },
+      ],
+    });
+    renderPanel(["Review"]);
+    await screen.findByLabelText("Review");
+    expect(within(rowOf("Closed")).getByText("Only Completed can be the closed State.")).toBeTruthy();
+    for (const row of ["Open", "Review"]) {
+      expect(Array.from(select(row).options, (o) => o.value)).toEqual(["", "Inbox", "In review"]);
+    }
+    const closed = select("Closed");
+    expect(Array.from(closed.options).filter((o) => o.value && !o.disabled).map((o) => o.value)).toEqual(["Completed"]);
+    fireEvent.change(select("Open"), { target: { value: "Inbox" } });
+    fireEvent.change(select("Review"), { target: { value: "In review" } });
+    fireEvent.change(closed, { target: { value: "Completed" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save States" }));
+    await screen.findByText("State mapping saved.");
+    expect(mockApi.putIssueTrackerStates).toHaveBeenCalledWith("repo-1", {
+      open_state: "Inbox", closed_state: "Completed", columns: [{ label_name: "Review", state: "In review" }],
+    });
+  });
+
   it("does not let a non-closable State be the closed State", async () => {
     renderPanel();
     await screen.findByLabelText("Ready");

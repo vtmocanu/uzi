@@ -107,6 +107,50 @@ describe("IssueTrackerSettings", () => {
     expect(within(picker).getByText("YouTrack")).toBeTruthy();
   });
 
+  it("offers the workspaces from a refused Asana connect and retries with the chosen gid", async () => {
+    const base = "https://asana.example.test";
+    mockApi.issueTrackerConfig.mockResolvedValue({ allowed_base_urls: [BASE, base], kinds: ["youtrack", "asana"] });
+    mockApi.createIssueTrackerConnection
+      .mockRejectedValueOnce(new ApiError(400, 'issuetracker: the account belongs to several workspaces; name one: 12 ("Demo, east"), w-34 ("Demo west"), ...'))
+      .mockResolvedValueOnce({ connection: conn({ kind: "asana", base_url: base, workspace_id: "w-34" }) });
+    renderPage();
+    const kind = await screen.findByLabelText("Kind");
+    expect(within(kind).getByRole("option", { name: "Asana" })).toBeTruthy();
+    fireEvent.change(kind, { target: { value: "asana" } });
+    fireEvent.change(screen.getByLabelText("Base URL"), { target: { value: base } });
+    const input = screen.getByLabelText("Personal access token") as HTMLInputElement;
+    const workspace = screen.getByLabelText("Workspace GID") as HTMLInputElement;
+    const submit = screen.getByRole("button", { name: "Connect" });
+    fireEvent.change(input, { target: { value: TOKEN } });
+    fireEvent.click(submit);
+    await screen.findByRole("alert");
+    expect(mockApi.createIssueTrackerConnection).toHaveBeenNthCalledWith(1, "asana", base, TOKEN, undefined);
+    expect(input.value).toBe("");
+    expect(Array.from(workspace.list!.options, (o) => [o.value, o.label])).toEqual([
+      ["12", "Demo, east"], ["w-34", "Demo west"],
+    ]);
+    fireEvent.change(workspace, { target: { value: "w-34" } });
+    fireEvent.change(input, { target: { value: TOKEN } });
+    fireEvent.click(submit);
+    await screen.findByText(/Connected to/);
+    expect(mockApi.createIssueTrackerConnection).toHaveBeenNthCalledWith(2, "asana", base, TOKEN, "w-34");
+    expect(input.value).toBe("");
+    expect(workspace.value).toBe("");
+  });
+
+  it("drops the Asana workspace and token when switching tracker kinds", async () => {
+    mockApi.issueTrackerConfig.mockResolvedValue({ allowed_base_urls: [BASE], kinds: ["asana", "youtrack"] });
+    renderPage();
+    const workspace = await screen.findByLabelText("Workspace GID");
+    fireEvent.change(workspace, { target: { value: "12" } });
+    fireEvent.change(screen.getByLabelText("Personal access token"), { target: { value: TOKEN } });
+    fireEvent.change(screen.getByLabelText("Kind"), { target: { value: "youtrack" } });
+    expect(screen.queryByLabelText("Workspace GID")).toBeNull();
+    expect(tokenInput().value).toBe("");
+    await submitToken();
+    expect(mockApi.createIssueTrackerConnection).toHaveBeenCalledWith("youtrack", BASE, TOKEN, undefined);
+  });
+
   it("connects, clears the token field and reloads the list", async () => {
     mockApi.createIssueTrackerConnection.mockResolvedValue({ connection: conn() });
     const { container } = renderPage();
@@ -117,7 +161,7 @@ describe("IssueTrackerSettings", () => {
     await submitToken();
 
     await screen.findByText(`Connected to ${BASE} as uzi-bot.`);
-    expect(mockApi.createIssueTrackerConnection).toHaveBeenCalledWith("youtrack", BASE, TOKEN);
+    expect(mockApi.createIssueTrackerConnection).toHaveBeenCalledWith("youtrack", BASE, TOKEN, undefined);
     expect(tokenInput().value).toBe("");
     expect(container.innerHTML).not.toContain(TOKEN);
     await waitFor(() => expect(mockApi.listIssueTrackerConnections).toHaveBeenCalledTimes(2));
@@ -310,7 +354,7 @@ describe("IssueTrackerSettings", () => {
   it("says the token is stored sealed", async () => {
     renderPage();
     await findRow();
-    expect(screen.getByText(/it is stored sealed and never shown again/)).toBeTruthy();
+    expect(screen.getByText(/uzi stores the token sealed and never shows it again/)).toBeTruthy();
   });
 
   it("shows a load failure", async () => {
