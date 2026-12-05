@@ -3078,7 +3078,7 @@ the invariants a change must keep: [ADR-1906](adr/1906-isolated-fetch-lane.md).
   second binary), in the release namespace, so untrusted content is never parsed
   in the process that holds the secrets. It checks each request (https/443,
   host on the run's site list, every resolved address public, pinned connection,
-  decoded-byte caps), then reports every attempt to the api. Its own
+  decoded-byte caps), then reports every attempt it admits to the api. Its own
   `NetworkPolicy` allows the internet minus the cluster's pod, service and node
   ranges, so an internal destination is blocked at the network layer as well.
 - **The api owns the per-run state.** It mints a per-run fetch credential at

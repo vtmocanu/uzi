@@ -1552,8 +1552,10 @@ workers:
   # (providerHosts, below) by name. The model host and the provider hosts are each
   # admitted by exact name at DNS time and enforced per resolved address, so other hosts
   # sharing those addresses are reachable too (ADR-0285; worker-isolated-model-egress.yaml).
-  # Web content reaches a lane run only through uzi-fetcher, which checks every URL
-  # against the run's site list and logs every attempt.
+  # The agent's own web reads reach a lane run only through uzi-fetcher, which checks
+  # every URL against the run's site list and returns content only for an attempt it
+  # has logged; a listed provider gateway is a separate, operator-trusted content
+  # channel (docs/isolated-research-lane.md).
   #
   # OFF by default, and off renders NO object at all: no namespace, no fetcher, no
   # policy, no controller env, no api rule.

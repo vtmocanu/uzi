@@ -11,7 +11,9 @@ The isolated research lane is a worker namespace with no internet, plus
 content. It exists so an official-sources research run ([PRD
 #1906](../prds/done/1906-official-sources-web-research.md)) can read a vendor's
 documentation and datasheets from hosts on an admin-approved [site
-list](egress-profiles.md) and nowhere else, and gets content only from fetches in the source log. The
+list](egress-profiles.md) and nowhere else; the agent's own web reads return content only for
+fetches in the source log (a listed provider gateway is a separate, operator-trusted channel: see
+[Provider gateways on the lane](#provider-gateways-on-the-lane)). The
 design rationale is in [ADR-1906](../adr/1906-isolated-fetch-lane.md).
 
 **What uses the lane.** A run is placed in the lane only when it is bound to a
@@ -54,7 +56,8 @@ here.
   `workers.networkPolicy.extraEgress`.
 - **`uzi-fetcher`**, a Deployment in the release namespace that runs `/fetcher`
   from the api image (no new image). It checks each URL against the run's site
-  list, fetches it, and reports every attempt it admits to the api, which logs it. It is a
+  list, fetches it, reports every attempt it admits to the api for the source log,
+  and returns content only once that log write is confirmed. It is a
   separate Deployment because it parses untrusted internet content and the api
   holds every secret.
 - **A per-run fetch credential** (prefix `uzf_`). The api mints it when a bound
@@ -415,7 +418,7 @@ On every request, and on every redirect hop:
   other two. A refused admission
   returns `admission_refused` with the reason (`run_bytes`, `run_files`,
   `concurrency` or `attempts`).
-- **Every admitted attempt is logged, or it did not happen.** The fetcher reports
+- **Every admitted attempt is logged, or it returns no content.** The fetcher reports
   each admitted attempt, allowed or refused, and returns content only after the
   api acknowledged the log write. If the api cannot be reached, the fetch is
   refused (`control_unavailable` or `log_failed`). An admission refused by a
@@ -431,7 +434,7 @@ On every request, and on every redirect hop:
 ### Reading the source log
 
 A run's owner reads its source log with `uzi run fetches <run-id>` (see the
-[CLI reference](cli.md)) or `GET /api/runs/{id}/fetches`: one row per attempt,
+[CLI reference](cli.md)) or `GET /api/runs/{id}/fetches`: one row per logged attempt,
 oldest first, with the verdict (`allowed` or `refused`), the reason code, the
 HTTP status, bytes, content type, the requested URL, the final URL after
 redirects, and (in `--json`) the file's sha256. Only the owner can read it;
