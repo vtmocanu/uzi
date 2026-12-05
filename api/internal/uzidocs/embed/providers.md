@@ -707,8 +707,14 @@ after a retire. Bodies with unknown fields are refused.
   organization has no key for this provider yet. Ask an admin to add one", or that the key is disabled
   or the provider retired) and the server refuses with `provider_source_unusable`. The key's state
   shows as **No organization key** or **Organization key disabled**, never a "Set a key" prompt.
+- **Evals.** A granted user can also use it in an [eval](./evals.md#use-an-organization-funded-provider):
+  for a Claude candidate (as the selected Claude source, or by provider id) and for a Claude lead or
+  cross reviewer (named explicitly). A Codex candidate or reviewer cannot use one.
 - **Not granted.** A user who is not granted gets the same 404 or empty result as for an unknown id:
   the definition cannot be listed, read, selected or probed, and its name and URL are not disclosed.
+  One exception: an eval you created while granted keeps showing you its frozen consent summary (the
+  reviewer endpoint and provider ids) after a revoke, because you are its owner. It holds no key
+  material, and a user who was never granted cannot obtain it.
 - **Key routes.** For a granted user, Test, key set, key delete and key enable or disable are refused with a
   409 `provider_key_managed_by_organization` ("Your organization manages this provider's key"), before
   any key is read; an ungranted or revoked user gets the unknown-id 404.
@@ -744,6 +750,14 @@ this order: the frozen key or revision changed (`provider_binding_stale`), then 
   final re-check. A job a
   granted user starts with a product job token spends the key as that user's delegated authority; it is
   refused once the user is not granted.
+- **Evals end.** An [eval](./evals.md#use-an-organization-funded-provider) trial bound to the key fails
+  at its next claim with the typed reason (`provider_not_granted`, `provider_binding_stale` or
+  `provider_destination_not_allowed`), and a retired definition fails a granted owner's not-yet-claimed
+  trial as `configuration_invalidated`. A grade whose reviewer lost the grant, whose key changed or whose
+  URL was removed is refused before any model call and settles `reviewer_unavailable`; retiring the
+  definition after the grade was admitted does not stop it. An admin write
+  that holds the definition past a short retry budget can also settle an in-flight grade
+  `reviewer_unavailable`.
 - **Inherited runs refuse.** A run that inherits its binding (MR rework, chat continuation, task
   review or then-fix) checks the same things before it is created, in the order identity, grant,
   destination, and answers 409 `provider_not_granted` when the user is no longer granted. Review and
@@ -822,9 +836,10 @@ added organization-funded evals:
    included) with hand-written SQL: a delete bypasses the holdout teardown, and an edit can rewrite a
    frozen key mode. While an owner has not drained, the rollback stays blocked.
 2. **Stop the API and keep it stopped.** While the API serves, a new organization-funded eval, admission or
-   claim can appear after a clean check. Under GitOps with automated self-heal, first pause auto-sync and
-   self-heal for the uzi Application, or set `api.replicaCount: 0` in the GitOps source; otherwise
-   self-heal recreates the current API pod. Then scale the api Deployment to 0 and wait until its pod is
+   claim can appear after a clean check. Under GitOps with automated self-heal, set `api.replicaCount: 0`
+   in the GitOps source (the sturdier option: a paused child Application can be re-synced by a parent
+   app-of-apps), or first pause auto-sync and self-heal for the uzi Application; otherwise self-heal
+   recreates the current API pod. Then scale the api Deployment to 0 and wait until its pod is
    gone. On compose, stop the `api` service. Confirm zero API replicas right before step 3 and again
    before step 4.
 3. **Run the check below** with `psql` against the primary database, inside `BEGIN READ ONLY;` and
@@ -863,7 +878,8 @@ The run rows are a fail-closed backstop: a run of an eval that still exists is a
 candidate or reviewer rows, and an eval delete leaves its runs behind, although their claims are refused
 because the eval is gone. Only `completed`, `failed` and `cancelled` runs are finished; any other status,
 `paused` or `recovery_wait` included, can still be claimed or resumed. Zero rows covers evals only:
-organization-funded issue, task, chat, judge and job runs follow the drain guidance above. The schema
+every other organization-funded run follows the drain guidance above (issue, task, chat, judge, job,
+`ci_fix`, `mr_rework`, `cross_check` and `self_improve` runs can all carry provider bindings). The schema
 downgrade itself refuses while an organization-funded candidate or reviewer exists, but it cannot see
 runs or a newer image still running, which is why the API stays stopped and this check comes first.
 
