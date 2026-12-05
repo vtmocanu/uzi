@@ -381,8 +381,8 @@ run takes a snapshot of its list when it is claimed, so editing a list changes
 only runs that have not been claimed yet.
 
 Official files often live on a different host than the main site (a CDN or a
-downloads host), so a list usually needs tuning. The source log shows every
-off-list refusal.
+downloads host), so a list usually needs tuning. The source log's off-list refusals
+(`off_list`, `redirect_off_list`) name the hosts a list is missing.
 
 ## What the fetcher guarantees
 

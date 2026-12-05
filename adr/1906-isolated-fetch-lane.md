@@ -11,7 +11,7 @@
 A research run that must read **official sources only** runs in a third worker
 lane with no internet, and reads web content only through `uzi-fetcher`, a
 separate service that checks every URL against the run's admin-managed site list
-and returns content only for an attempt it has logged.
+and returns content only for an attempt whose log write the api has confirmed.
 
 - **A separate no-internet lane.** A third hosted-worker namespace
   (`workers.isolatedLane.namespace`, default `uzi-workers-isolated`) at Pod
