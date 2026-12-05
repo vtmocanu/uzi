@@ -3122,7 +3122,7 @@ included), host-list changes restart the single-replica api while the CNI
 converges separately (a removed host is refused to new claims only after the api
 restarts; a delivered claim keeps its credential, and its reach ends only once
 the CNI converges and no other Allow, such as the model host's or a shared
-resolved address, still admits it), redirects are bounded only by the unchanged policy and its
+resolved address, still admits it; cancelling the job is the immediate stop), redirects are bounded only by the unchanged policy and its
 ADR-0285 limits, and in-cluster gateways are unsupported. A run is bound to a
 site list only by job creation (PRD #1976, this PRD's M8), so with no such job
 the lane is idle. The full list: [ADR-1906](adr/1906-isolated-fetch-lane.md).

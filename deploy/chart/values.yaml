@@ -1592,7 +1592,8 @@ workers:
     # runs (the rule renders once, not twice).
     modelHost: api.anthropic.com
     # Operator-listed provider gateway host names, in addition to modelHost (PRD #4322
-    # M3, D41). Default empty: no provider gateway is reachable from the lane.
+    # M3, D41). Default empty: the api admits no provider gateway (the network still
+    # allows modelHost and anything that shares an allowed resolved address).
     #   * Each entry is an EXACT lowercase host name (letters, digits, hyphens, at least
     #     two dot-separated labels, the last starting with a letter), never a wildcard,
     #     scheme, port, path, IP address or IPv6 literal. With the lane on, a bad entry,

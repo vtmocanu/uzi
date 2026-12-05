@@ -154,8 +154,9 @@ source (a bad value fails the render); the rest it does not check:
   lane](#provider-gateways-on-the-lane)). uzi renders no OpenAI host by default
   and the lane runs Claude only (the api admits only Claude provider site-list
   jobs); the operator decides what `providerHosts` lists.
-- **`workers.isolatedLane.providerHosts`** is empty by default, so the lane
-  reaches no provider gateway. Set it only if site-list jobs should run on a
+- **`workers.isolatedLane.providerHosts`** is empty by default, so the api
+  admits no provider gateway. The network still allows `modelHost` and anything
+  that shares a resolved address with an allowed name. Set it only if site-list jobs should run on a
   [custom model provider](providers.md); see [Listing gateway
   hosts](#listing-gateway-hosts).
 - **Under `provider: ovn`** the lane's model-egress pair (a NetworkPolicy plus an
@@ -197,8 +198,9 @@ A site-list job whose owner's Claude source is a [custom model
 provider](providers.md#use-a-provider-as-your-claude-source) (their own, an
 admin-shared definition with their key, or an organization-funded one they are
 granted) runs on that provider's gateway instead of an Anthropic token. The lane
-has no internet, so it reaches the gateway only if you listed the gateway's exact
-host name. Everything else about the lane is unchanged: the fixed tool set (no
+has no internet, and the api admits a gateway for a lane job only if you listed
+its exact host name. (The network allows by name and resolved address, so
+reach can be wider than admission.) Everything else about the lane is unchanged: the fixed tool set (no
 shell, no HTTP tool), the fetcher as the only way to read web content, and the
 site-list checks. The provider changes where the model's traffic goes, not what
 the agent can do. Design and the invariant it adds:
@@ -207,7 +209,8 @@ the agent can do. Design and the invariant it adds:
 ### Listing gateway hosts
 
 `workers.isolatedLane.providerHosts` is a list of exact host names, empty by
-default (no gateway is reachable):
+default: the api then admits no provider gateway (the network still allows
+`modelHost` and anything sharing an allowed address):
 
 ```yaml
 workers:
