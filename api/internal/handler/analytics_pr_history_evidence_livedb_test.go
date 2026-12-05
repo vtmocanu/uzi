@@ -374,7 +374,7 @@ func prhevFingerprint(ctx context.Context, c *pgx.Conn) (string, prhevHeavy, err
 		return "", h, fmt.Errorf("heavy repo: %w", err)
 	}
 	var runs, repos, heads, events int64
-	var headsMD5, eventsMD5, runsMD5, reposMD5, connsMD5 string
+	var headsMD5, eventsMD5 string
 	for _, q := range []struct {
 		sql string
 		dst []any
@@ -385,13 +385,14 @@ func prhevFingerprint(ctx context.Context, c *pgx.Conn) (string, prhevHeavy, err
 		{`SELECT count(*) FROM pr_history_events`, []any{&events}},
 		{`SELECT COALESCE(md5(string_agg(md5(h::text), '' ORDER BY h.repo_id, h.mr_iid)), '') FROM pr_history_heads h`, []any{&headsMD5}},
 		{`SELECT COALESCE(md5(string_agg(md5(e::text), '' ORDER BY e.id)), '') FROM pr_history_events e`, []any{&eventsMD5}},
-		{fmt.Sprintf(prfpRunsDigestSQL, "runs"), []any{&runsMD5}},
-		{fmt.Sprintf(prfpReposDigestSQL, "repos"), []any{&reposMD5}},
-		{fmt.Sprintf(prfpConnectionsDigestSQL, "forge_connections"), []any{&connsMD5}},
 	} {
 		if err := c.QueryRow(ctx, q.sql).Scan(q.dst...); err != nil {
 			return "", h, fmt.Errorf("fingerprint %.60q: %w", q.sql, err)
 		}
+	}
+	runsMD5, reposMD5, connsMD5, err := prfpSeedDigests(ctx, c, prfpSeedRelations)
+	if err != nil {
+		return "", h, fmt.Errorf("fingerprint: %w", err)
 	}
 	return fmt.Sprintf("runs=%d,repos=%d,heads=%d,events=%d,heads_md5=%s,events_md5=%s,runs_md5=%s,repos_md5=%s,connections_md5=%s,heavy_repo=%s,heavy_mr=%d,heavy_user=%s",
 		runs, repos, heads, events, headsMD5, eventsMD5, runsMD5, reposMD5, connsMD5, h.repo, h.mr, h.user), h, nil

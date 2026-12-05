@@ -68,6 +68,28 @@ func prfpDigest(ctx context.Context, q prfpQuerier, tmpl, rel string) (string, e
 	return d, nil
 }
 
+// prfpRelations names the runs, repos and forge connections relations the seed digests read.
+type prfpRelations struct{ runs, repos, conns string }
+
+// prfpSeedRelations are the real tables prhevFingerprint digests.
+var prfpSeedRelations = prfpRelations{runs: "runs", repos: "repos", conns: "forge_connections"}
+
+// prfpSeedDigests is the runs, repos and connections part of the seed fingerprint: prhevFingerprint
+// calls it on prfpSeedRelations, and TestPRHistoryFingerprintRunsDigestLiveDB calls the same
+// function on temp tables, so the control exercises the fingerprint's own entry point.
+func prfpSeedDigests(ctx context.Context, q prfpQuerier, rel prfpRelations) (runs, repos, conns string, err error) {
+	if runs, err = prfpDigest(ctx, q, prfpRunsDigestSQL, rel.runs); err != nil {
+		return "", "", "", err
+	}
+	if repos, err = prfpDigest(ctx, q, prfpReposDigestSQL, rel.repos); err != nil {
+		return "", "", "", err
+	}
+	if conns, err = prfpDigest(ctx, q, prfpConnectionsDigestSQL, rel.conns); err != nil {
+		return "", "", "", err
+	}
+	return runs, repos, conns, nil
+}
+
 // prfpRun is one synthetic run row.
 type prfpRun struct {
 	id, user, repo uuid.UUID
@@ -86,9 +108,12 @@ func prfpInsert(ctx context.Context, tx pgx.Tx, rel string, r prfpRun) error {
 	return nil
 }
 
-// TestPRHistoryFingerprintRunsDigestLiveDB proves on temp tables (nothing real is written, the
-// transaction is rolled back) that the runs digest sees a change the old heavy-repo-only
-// expression missed, does not depend on insertion order, and keeps NULL and delimiters distinct.
+// TestPRHistoryFingerprintRunsDigestLiveDB proves, through prfpSeedDigests on temp tables, that the
+// runs digest sees a change the old heavy-repo-only expression missed, that the repos and
+// connections digests move with the scoping columns, that the digest does not depend on insertion
+// order, and that the row encoding keeps NULL and delimiters distinct. store.Migrate first applies
+// any pending migrations to the database under test (as every live-DB test does); after that, every
+// write is to temp tables inside one transaction that is rolled back.
 func TestPRHistoryFingerprintRunsDigestLiveDB(t *testing.T) {
 	dsn := os.Getenv("UZI_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -112,25 +137,62 @@ func TestPRHistoryFingerprintRunsDigestLiveDB(t *testing.T) {
 		`SET LOCAL TimeZone = 'UTC'`,
 		`CREATE TEMP TABLE prfp_runs (LIKE runs INCLUDING DEFAULTS) ON COMMIT DROP`,
 		`CREATE TEMP TABLE prfp_nulls (LIKE runs INCLUDING DEFAULTS) ON COMMIT DROP`,
+		// The repos and connections digests read only these columns.
+		`CREATE TEMP TABLE prfp_repos (id uuid PRIMARY KEY, connection_id uuid NOT NULL) ON COMMIT DROP`,
+		`CREATE TEMP TABLE prfp_conns (id uuid PRIMARY KEY, user_id uuid NOT NULL) ON COMMIT DROP`,
 	} {
 		if _, err := tx.Exec(ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
 		}
 	}
-	digest := func() string {
+	rels := prfpRelations{runs: "prfp_runs", repos: "prfp_repos", conns: "prfp_conns"}
+	seed := func() (runs, repos, conns string) {
 		t.Helper()
-		d, err := prfpDigest(ctx, tx, prfpRunsDigestSQL, "prfp_runs")
+		runs, repos, conns, err := prfpSeedDigests(ctx, tx, rels)
 		if err != nil {
 			t.Fatal(err)
 		}
+		return runs, repos, conns
+	}
+	digest := func() string {
+		t.Helper()
+		d, _, _ := seed()
 		return d
 	}
 
-	// The repos and connections digests are valid statements over the real tables (read only).
-	for _, p := range []struct{ tmpl, rel string }{{prfpReposDigestSQL, "repos"}, {prfpConnectionsDigestSQL, "forge_connections"}} {
-		if _, err := prfpDigest(ctx, tx, p.tmpl, p.rel); err != nil {
-			t.Fatal(err)
+	// The fingerprint's own relations are valid inputs to the same entry point (read only).
+	if _, _, _, err := prfpSeedDigests(ctx, tx, prfpSeedRelations); err != nil {
+		t.Fatal(err)
+	}
+
+	// Scoping columns: moving a repo to another connection, or a connection to another user, must
+	// move the repos or connections digest and leave the others alone.
+	conn1, conn2, owner1, owner2, repo1 := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	for _, stmt := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO prfp_conns (id, user_id) VALUES ($1::uuid, $2::uuid), ($3::uuid, $4::uuid)`, []any{conn1.String(), owner1.String(), conn2.String(), owner1.String()}},
+		{`INSERT INTO prfp_repos (id, connection_id) VALUES ($1::uuid, $2::uuid)`, []any{repo1.String(), conn1.String()}},
+	} {
+		if _, err := tx.Exec(ctx, stmt.sql, stmt.args...); err != nil {
+			t.Fatalf("scoping fixture: %v", err)
 		}
+	}
+	r0, p0, c0 := seed()
+	if _, err := tx.Exec(ctx, `UPDATE prfp_repos SET connection_id = $1::uuid WHERE id = $2::uuid`, conn2.String(), repo1.String()); err != nil {
+		t.Fatalf("move repo: %v", err)
+	}
+	r1, p1, c1 := seed()
+	if p1 == p0 || r1 != r0 || c1 != c0 {
+		t.Fatalf("moving a repo to another connection: repos digest changed=%v (want true), runs changed=%v, connections changed=%v (want false)", p1 != p0, r1 != r0, c1 != c0)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE prfp_conns SET user_id = $1::uuid WHERE id = $2::uuid`, owner2.String(), conn2.String()); err != nil {
+		t.Fatalf("move connection: %v", err)
+	}
+	r2, p2, c2 := seed()
+	if c2 == c1 || r2 != r1 || p2 != p1 {
+		t.Fatalf("moving a connection to another user: connections digest changed=%v (want true), runs changed=%v, repos changed=%v (want false)", c2 != c1, r2 != r1, p2 != p1)
 	}
 
 	// Drift on a run outside the heavy repo: the new digest must move, the old one must not.
@@ -167,9 +229,9 @@ func TestPRHistoryFingerprintRunsDigestLiveDB(t *testing.T) {
 		t.Fatalf("the old heavy-repo expression changed (%s -> %s), so this case no longer shows the gap the digest closes", o0, o1)
 	}
 
-	// Encoding: concat_ws collapses NULL and delimiters, the jsonb array does not.
+	// Encoding: concat_ws collapses NULL and delimiters; the shared row encoding must not.
 	var oldN, newN int
-	if err := tx.QueryRow(ctx, `SELECT count(DISTINCT concat_ws('|', a, b)), count(DISTINCT md5(jsonb_build_array(a, b)::text))
+	if err := tx.QueryRow(ctx, `SELECT count(DISTINCT concat_ws('|', a, b)), count(DISTINCT `+prfpRowExpr("a, b")+`)
 		FROM (VALUES (NULL::text, 'a|b'), ('a', 'b')) v(a, b)`).Scan(&oldN, &newN); err != nil {
 		t.Fatalf("encoding probe: %v", err)
 	}
