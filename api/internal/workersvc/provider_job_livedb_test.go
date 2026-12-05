@@ -965,8 +965,8 @@ func TestProviderJobGatewayLimitFailsTerminallyLiveDB(t *testing.T) {
 		failWithLimit(t, p.pjobFix, w, r, running(p.pjobFix, w, r), "five_hour", &reset)
 	})
 	// PRD #4322 M3: the report the lane worker actually sends for a provider gateway 429/529 is
-	// rate_limit_type "provider_gateway_limit" with NO reset (agent job-runner-provider.test.ts pins that
-	// shape), not the five_hour type with a reset above. The site-list job must settle the same way for it.
+	// rate_limit_type "provider_gateway_limit" with NO reset (agent lane-job.test.ts pins that shape on the
+	// lane, as job-runner-provider.test.ts does for an ordinary job), not the five_hour type with a reset above. The site-list job must settle the same way for it.
 	t.Run("site-list provider job with the worker's gateway-limit report", func(t *testing.T) {
 		p := newPIsoFix(t)
 		r := p.mustCreateSite()
