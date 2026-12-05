@@ -342,8 +342,16 @@ the secret-scan hold above, and it does not raise the _publication withheld_ fla
   when all of these hold: the commits a reword would rewrite were created in this worker
   session and are proven never uploaded; the range is the tip commit, or a linear range
   with no merges; fewer than 2 reword turns have been used in this worker session; and
-  the hold budget is not spent. The lead is then given the full SHAs to reword
-  (message only, never file contents) at its next turn boundary, or at `signal_done`.
+  the hold budget is not spent. A _worker session_ is one claim of the run: a resumed
+  run starts a new session, with a fresh count of 2 turns and a fresh snapshot.
+- **When the lead is asked.** The lead is given the full SHAs to reword (message only,
+  never file contents), at most 200, then "and N more". Offers happen at the next turn
+  boundary after a hold; at `signal_done`, where any remaining closing commits are
+  checked and offered a reword turn if eligible, with no prior hold needed; and before
+  the first work turn of a resumed run.
+- **Milestones and moved tips.** A milestone inside a Codex permit with a closing commit
+  defers its publish to the next tick, which runs the full check. A publish is skipped
+  if the tip moved after the check; the next tick retries.
 - **Hold budget.** The hold and the reword turns share one budget: 6 held routine
   publishes or 30 minutes from the first hold since the last confirmed checkpoint,
   whichever comes first. When it is spent, the withholding is lifted and a pending
@@ -351,7 +359,8 @@ the secret-scan hold above, and it does not raise the _publication withheld_ fla
   origin rather than staying on the worker.
 - **Otherwise the withholding is lifted** with one feed line naming a reason class:
   `exhausted` (both reword turns used), `inherited` (a commit to rewrite existed before
-  this worker session), `uploaded` (a commit was already uploaded), `bridge_retained`
+  this worker session), `uploaded` (a commit was already uploaded, or could not be
+  proven unpublished), `bridge_retained`
   (a local-only bridge checkpoint would re-add it), `unsupported_shape` (a merge, a root
   commit, or a hit outside one linear range), `unverifiable` (the proof could not be
   completed), `hold_budget`, `done_boundary` or `interactive`.
@@ -360,6 +369,7 @@ the secret-scan hold above, and it does not raise the _publication withheld_ fla
   because of a closing commit. Interactive runs are never held.
 - **Feed lines.** They carry only 12-character commit abbreviations (at most five, then
   "and N more"), never commit message text, and never say "published". The texts are:
+  - `closing-directive reword requested for N commit(s) (<shas>): attempt A of 2` (posted whenever a reword turn is handed to the lead)
   - `checkpoint publish withheld: closing_directive (N commit(s) carry a closing directive for the source issue: <shas>); the lead will be asked to reword them`
   - `checkpoint withholding lifted for N commit(s) carrying a closing directive for the source issue (<shas>): no reword is possible (<reason>); the publication-time guard still refuses a non-closing delivery`
   - `closing-directive reword attempts exhausted (2 of 2) for N commit(s) (<shas>); checkpoint withholding lifted; the publication-time guard still refuses a non-closing delivery` (the `exhausted` form of the lifted line)

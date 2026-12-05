@@ -1171,7 +1171,7 @@ in [ADR-1225](../adr/1225-structural-completion-interlock-invariants.md#addendum
 - Issue runs check new commit messages for a source-issue closing directive before
   each routine checkpoint; the checkpoint is withheld only while a message-only reword
   of a proven-unpublished range is still possible (at most 2 turns per worker session,
-  budget 6 held publishes or 30 minutes), otherwise publication proceeds with one
+  budget 6 held publishes or 30 minutes), otherwise the publish proceeds with one
   diagnostic; sinks, pauses and the done checkpoint are never held; the
   publication-time refusal is unchanged; checkpoint refs do not close issues
   (ADR-1225). (AI-synced 2026-12-05, #5042)
