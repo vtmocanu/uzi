@@ -119,6 +119,15 @@ const (
 	// freeze takes LockSelectedProviderForFreeze and re-reads the source. evalOperatorReaderCallOrderPins pins all
 	// three orders.
 	evalFreezeFile = "evalsvc/credential.go"
+	// evalGradeFreezeFile is the grade reviewer freeze (issue #4900): once the candidate freeze has taken the
+	// organization-funded definition FOR SHARE (held to commit), freezeReviewer reads the frozen revision for the
+	// destination it pins.
+	evalGradeFreezeFile = "evalsvc/grading.go"
+	// evalGradeInputFile is the grade input read's provider recheck (issue #4900): under the exact grade claim,
+	// recheckOperatorGradeProviderInput takes the organization-funded definition FOR SHARE NOWAIT and the frozen
+	// revision FOR KEY SHARE NOWAIT, and only then reads the custody identity and the owner's grant.
+	// evalOperatorReaderCallOrderPins pins the order.
+	evalGradeInputFile = "evalsvc/grade_result.go"
 
 	// sharedBothModes is the credential-mode predicate of every admin statement: a shared definition is
 	// per-user-key or organization-funded, and the admin catalogue, cap and edits cover both.
@@ -314,11 +323,11 @@ var visibilityTable = map[string]visEntry{
 	// at claim, pinned to the exact frozen id, provider and key_rev while enabled (rule (d)); the grant check
 	// is ONE statement, never two reads (rule (e)).
 	"GetOperatorProviderKeyIdentity": {class: classOperatorCustody, caller: claimDecision, exact: exactSQL["GetOperatorProviderKeyIdentity"],
-		must: []string{"WHERE provider_id = @provider_id;"}, callers: []string{evalFreezeFile, claimFile, inheritFile}},
+		must: []string{"WHERE provider_id = @provider_id;"}, callers: []string{evalFreezeFile, evalGradeInputFile, claimFile, inheritFile}},
 	"GetOperatorProviderKeyForClaim": {class: classOperatorCustody, caller: claimDecision, exact: exactSQL["GetOperatorProviderKeyForClaim"], ciphertext: true,
 		must: []string{"WHERE id = @id AND provider_id = @provider_id AND key_rev = @key_rev AND disabled_at IS NULL"}, callers: []string{claimFile}},
 	"GetOperatorBindingGrant": {class: classOperatorGrant, caller: claimDecision, exact: exactSQL["GetOperatorBindingGrant"],
-		must: []string{operatorClaimGrantRead}, callers: []string{evalFreezeFile, evalTrialClaimFile, claimFile, inheritFile}},
+		must: []string{operatorClaimGrantRead}, callers: []string{evalFreezeFile, evalGradeInputFile, evalTrialClaimFile, claimFile, inheritFile}},
 
 	// identity-only: keyed by an id the caller already holds under a prior visibility check
 	"InsertModelProviderRevision": {class: classIdentity, must: []string{"WHERE p.id = @provider_id"},
@@ -370,12 +379,12 @@ var visibilityTable = map[string]visEntry{
 	// strength of the original (FOR KEY SHARE OF r, and NOWAIT for the finisher). The originals keep their own
 	// predicate and miss an operator revision.
 	"GetOperatorBindingRevision": {class: classIdentity, must: []string{operatorRevisionTwinRead + " FOR KEY SHARE OF r;"},
-		callers: []string{evalFreezeFile, claimFile, inheritFile}},
+		callers: []string{evalFreezeFile, evalGradeFreezeFile, claimFile, inheritFile}},
 	"LockOperatorBindingRevisionForKeyShareNowait": {class: classIdentity, must: []string{operatorRevisionTwinRead + " FOR KEY SHARE OF r NOWAIT;"},
-		callers: []string{claimFile}},
+		callers: []string{evalGradeInputFile, claimFile}},
 	"LockOperatorBindingDefinitionForShareNowait": {class: classIdentity, must: []string{
 		"SELECT p.id, p.current_revision, p.retired_at FROM model_providers p WHERE p.id = @id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' FOR SHARE OF p NOWAIT;"},
-		callers: []string{evalTrialClaimFile, claimFile}},
+		callers: []string{evalGradeInputFile, evalTrialClaimFile, claimFile}},
 	// The inherited creation's definition fence (PRD #4540 R6, D19): the same statement as the finisher's, FOR
 	// SHARE and scoped to the operator mode, but WITHOUT NOWAIT (creation holds no run lock, so it waits for an
 	// in-flight revoke) and with no grant term.
@@ -1151,6 +1160,13 @@ var evalOperatorReaderCallOrderPins = []callOrderPin{
 	// re-reads the source, whose grant, key and destination facts are the ones it freezes.
 	{evalFreezeFile, "freezeSelectedOperatorCandidate", []string{"LockSelectedProviderForFreeze"},
 		[]string{"GetUserProviderSource"}},
+	// The grade input read's organization-funded arm takes the definition FOR SHARE NOWAIT and the frozen
+	// revision FOR KEY SHARE NOWAIT (the revision is read through its lock, so it is not in the read list), and
+	// only then reads the custody identity and the owner's grant: a read made before the fences can be stale by
+	// the time they are held.
+	{evalGradeInputFile, "recheckOperatorGradeProviderInput",
+		[]string{"LockOperatorBindingDefinitionForShareNowait", "LockOperatorBindingRevisionForKeyShareNowait"},
+		[]string{"GetOperatorProviderKeyIdentity", "GetOperatorBindingGrant"}},
 }
 
 // TestEvalOperatorReaderCallOrderPinFiresOnProductionReorder runs every evalOperatorReaderCallOrderPins entry
