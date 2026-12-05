@@ -160,6 +160,13 @@ func (p *tslessPoster) PostBlocks(ctx context.Context, ch, thread, fallback stri
 	return "", nil
 }
 
+func (p *tslessPoster) PostThreadBroadcast(ctx context.Context, ch, thread, fallback string, blks []slack.Block) (string, error) {
+	if _, err := p.fakePoster.PostThreadBroadcast(ctx, ch, thread, fallback, blks); err != nil {
+		return "", err
+	}
+	return "", nil
+}
+
 // A genuinely NEW question (question 2 of the run) carries a new id and does post,
 // which is the control that makes the dedupe above a dedupe rather than a mute.
 func TestNotifierAwaitingInputSecondQuestionPosts(t *testing.T) {

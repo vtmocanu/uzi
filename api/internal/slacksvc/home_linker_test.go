@@ -228,6 +228,12 @@ func (p *blockingPoster) PostBlocks(ctx context.Context, ch, ts, fb string, b []
 	return p.fakePoster.PostBlocks(ctx, ch, ts, fb, b)
 }
 
+func (p *blockingPoster) PostThreadBroadcast(ctx context.Context, ch, ts, fb string, b []slack.Block) (string, error) {
+	close(p.entered)
+	<-p.gate
+	return p.fakePoster.PostThreadBroadcast(ctx, ch, ts, fb, b)
+}
+
 // The hook fires right after the commit, before the confirmation DM: a slow Slack call never
 // delays the Home re-check.
 func TestLinkerAutoMatchCallsLinkChangedBeforeTheConfirmationDM(t *testing.T) {

@@ -117,16 +117,28 @@ type cardPoster struct {
 }
 
 func (p *cardPoster) PostBlocks(ctx context.Context, ch, thread, fb string, blks []slack.Block) (string, error) {
+	if err := p.notePost(ctx, thread, blks); err != nil {
+		return "", err
+	}
+	return p.fakePoster.PostBlocks(ctx, ch, thread, fb, blks)
+}
+
+func (p *cardPoster) PostThreadBroadcast(ctx context.Context, ch, thread, fb string, blks []slack.Block) (string, error) {
+	if err := p.notePost(ctx, thread, blks); err != nil {
+		return "", err
+	}
+	return p.fakePoster.PostThreadBroadcast(ctx, ch, thread, fb, blks)
+}
+
+func (p *cardPoster) notePost(ctx context.Context, thread string, blks []slack.Block) error {
 	p.mu.Lock()
 	p.posted = append(p.posted, blks)
 	p.postCtxErr = append(p.postCtxErr, ctx.Err())
 	p.mu.Unlock()
 	if p.postErr != nil {
-		if err := p.postErr(thread, blks); err != nil {
-			return "", err
-		}
+		return p.postErr(thread, blks)
 	}
-	return p.fakePoster.PostBlocks(ctx, ch, thread, fb, blks)
+	return nil
 }
 
 func (p *cardPoster) UpdateBlocks(ctx context.Context, ch, ts, fb string, blks []slack.Block) error {

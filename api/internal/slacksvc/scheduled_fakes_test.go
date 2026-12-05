@@ -1024,6 +1024,7 @@ type schedReq struct {
 	start     time.Time
 	ret       time.Time
 	paced     bool
+	broadcast bool // a PostThreadBroadcast (kind is still "blocks")
 	fallback  string
 	text      string // the section text of the blocks
 	contextTx string
@@ -1079,7 +1080,17 @@ func (p *fakeScheduledPoster) requests(kind string) []schedReq {
 // PostBlocks is the production poster's Post/PostBlocks: the token read, then the request inside the
 // pacer when ctx is marked; its result feeds the Retry-After hold (Observe) and the context's
 // failed-post slot (notePacedPost), exactly where slackPoster does.
-func (p *fakeScheduledPoster) PostBlocks(ctx context.Context, ch, thread, fallback string, blks []slack.Block) (ts string, rerr error) {
+func (p *fakeScheduledPoster) PostBlocks(ctx context.Context, ch, thread, fallback string, blks []slack.Block) (string, error) {
+	return p.postBlocks(ctx, ch, thread, fallback, blks, false)
+}
+
+// PostThreadBroadcast is PostBlocks with reply_broadcast: the same request kind, pacing and token
+// read, recorded with broadcast set.
+func (p *fakeScheduledPoster) PostThreadBroadcast(ctx context.Context, ch, thread, fallback string, blks []slack.Block) (string, error) {
+	return p.postBlocks(ctx, ch, thread, fallback, blks, true)
+}
+
+func (p *fakeScheduledPoster) postBlocks(ctx context.Context, ch, thread, fallback string, blks []slack.Block, broadcast bool) (ts string, rerr error) {
 	defer func() { notePacedPost(ctx, rerr) }()
 	p.token("blocks")
 	var err error
@@ -1087,8 +1098,12 @@ func (p *fakeScheduledPoster) PostBlocks(ctx context.Context, ch, thread, fallba
 	send := func() error {
 		start := p.clock.now()
 		p.clock.advance(p.took)
-		ts, err = p.parityPoster.PostBlocks(ctx, ch, thread, fallback, blks)
-		p.record(schedReq{kind: "blocks", channel: ch, thread: thread, start: start, ret: p.clock.now(), paced: scheduledPacingMarked(ctx), fallback: fallback, text: section})
+		if broadcast {
+			ts, err = p.parityPoster.PostThreadBroadcast(ctx, ch, thread, fallback, blks)
+		} else {
+			ts, err = p.parityPoster.PostBlocks(ctx, ch, thread, fallback, blks)
+		}
+		p.record(schedReq{kind: "blocks", channel: ch, thread: thread, start: start, ret: p.clock.now(), paced: scheduledPacingMarked(ctx), broadcast: broadcast, fallback: fallback, text: section})
 		p.b.Observe(MethodChatPostMessage, err)
 		return err
 	}

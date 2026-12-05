@@ -1227,6 +1227,9 @@ func TestOrdinaryStatePostsAreNeverDelayedOrCounted(t *testing.T) {
 		if r.paced {
 			t.Fatalf("an ordinary post must not run under the pacer: %+v", r)
 		}
+		if !r.broadcast {
+			t.Fatalf("a completion reply is a broadcast (#5022): %+v", r)
+		}
 	}
 	if len(e.b.stamps) != 0 || len(e.b.chanNotBefore) != 0 {
 		t.Fatalf("ordinary posts must never be counted: %v %v", e.b.stamps, e.b.chanNotBefore)

@@ -80,6 +80,8 @@ type postRecord struct {
 	ThreadTS string          `json:"thread_ts"`
 	Fallback string          `json:"fallback"`
 	Blocks   json.RawMessage `json:"blocks"`
+	// Broadcast is true for a thread reply posted with reply_broadcast (#5022).
+	Broadcast bool `json:"broadcast,omitempty"`
 }
 
 type parityGolden struct {
@@ -125,6 +127,15 @@ func (p *parityPoster) PostBlocks(ctx context.Context, ch, thread, fallback stri
 	}
 	p.posts = append(p.posts, postRecord{Step: p.step, Channel: ch, ThreadTS: thread, Fallback: fallback, Blocks: parityNormalise(raw)})
 	return p.fakePoster.PostBlocks(ctx, ch, thread, fallback, blks)
+}
+
+func (p *parityPoster) PostThreadBroadcast(ctx context.Context, ch, thread, fallback string, blks []slack.Block) (string, error) {
+	raw, err := parityJSON(blks, false)
+	if err != nil && p.err == nil {
+		p.err = fmt.Errorf("marshal blocks of %s: %w", p.step, err)
+	}
+	p.posts = append(p.posts, postRecord{Step: p.step, Channel: ch, ThreadTS: thread, Fallback: fallback, Blocks: parityNormalise(raw), Broadcast: true})
+	return p.fakePoster.PostThreadBroadcast(ctx, ch, thread, fallback, blks)
 }
 
 // parityStep is one scripted event of a run.
