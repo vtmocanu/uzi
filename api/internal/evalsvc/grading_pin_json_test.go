@@ -1,0 +1,114 @@
+package evalsvc
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/google/uuid"
+)
+
+// The schema Down guards and the documented pre-rollback check (docs/providers.md) read a reviewer pin's
+// frozen key mode from evals.grade_config at the top level (the lead pin) and inside cross_binding.
+// These tests pin the JSON the service writes there, so a rename of the key or a change to how the
+// embedded lead pin is flattened cannot silently blind the rollback guards.
+
+func TestFrozenGradeConfigPinJSONShape(t *testing.T) {
+	t.Run("operator pins sit where the guards read them", pinJSONShapeOperator)
+	t.Run("a legacy pin reads as user_key", pinJSONShapeLegacy)
+}
+
+func pinJSONShapeOperator(t *testing.T) {
+	provider, crossProvider := uuid.New(), uuid.New()
+	secret, crossSecret := uuid.New(), uuid.New()
+	rev, crossRev := int64(4), int64(7)
+	cfg := frozenGradeConfig{
+		GradingConsent: GradingConsent{
+			LeadReviewer:  ReviewerRequest{Harness: "claude", Model: "sonnet", ProviderID: &provider},
+			CrossReviewer: &ReviewerRequest{Harness: "claude", Model: "haiku", ProviderID: &crossProvider},
+			RubricVersion: 1,
+		},
+		frozenReviewerBinding: frozenReviewerBinding{
+			ProviderKeySecretID: &secret, ProviderKeyRev: &rev, ProviderKeyMode: "operator_key",
+		},
+		CrossBinding: &frozenReviewerBinding{
+			ProviderKeySecretID: &crossSecret, ProviderKeyRev: &crossRev, ProviderKeyMode: "operator_key",
+		},
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	if mode, _ := got["provider_key_mode"].(string); mode != "operator_key" {
+		t.Errorf("top-level provider_key_mode = %v, want operator_key (the lead pin, flattened beside lead_reviewer): %s", got["provider_key_mode"], raw)
+	}
+	cross, ok := got["cross_binding"].(map[string]any)
+	if !ok {
+		t.Fatalf("cross_binding = %v, want an object: %s", got["cross_binding"], raw)
+	}
+	if mode, _ := cross["provider_key_mode"].(string); mode != "operator_key" {
+		t.Errorf("cross_binding.provider_key_mode = %v, want operator_key: %s", cross["provider_key_mode"], raw)
+	}
+	// The request objects carry no pin: a guard that read lead_reviewer would be reading the wrong place.
+	for _, key := range []string{"lead_reviewer", "cross_reviewer"} {
+		req, ok := got[key].(map[string]any)
+		if !ok {
+			t.Fatalf("%s = %v, want an object: %s", key, got[key], raw)
+		}
+		if _, present := req["provider_key_mode"]; present {
+			t.Errorf("%s carries provider_key_mode; only the pins do: %s", key, raw)
+		}
+	}
+
+	// It survives the round trip the grade admission reads it back through.
+	var back frozenGradeConfig
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.keyMode() != "operator_key" || back.CrossBinding == nil || back.CrossBinding.keyMode() != "operator_key" {
+		t.Errorf("round trip lost the modes: lead %q, cross %+v", back.keyMode(), back.CrossBinding)
+	}
+}
+
+func pinJSONShapeLegacy(t *testing.T) {
+	if got := (frozenReviewerBinding{}).keyMode(); got != "user_key" {
+		t.Errorf("an empty mode reads as %q, want user_key", got)
+	}
+
+	// A pin frozen before the organization mode existed has no provider_key_mode key at all.
+	legacy := `{"vendor_secret_id":"` + uuid.NewString() + `","vendor_auth_mode":"oauth","vendor_enablement_rev":0,` +
+		`"provider_key_secret_id":"` + uuid.NewString() + `","provider_key_rev":2}`
+	var pin frozenReviewerBinding
+	if err := json.Unmarshal([]byte(legacy), &pin); err != nil {
+		t.Fatal(err)
+	}
+	if got := pin.keyMode(); got != "user_key" {
+		t.Errorf("a legacy pin reads as %q, want user_key", got)
+	}
+	if pin.ProviderKeyMode != "" {
+		t.Errorf("unmarshalling a legacy pin invented ProviderKeyMode %q", pin.ProviderKeyMode)
+	}
+
+	// An unset mode is not written, so a legacy pin's stored bytes keep their shape on re-freeze.
+	raw, err := json.Marshal(pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := out["provider_key_mode"]; present {
+		t.Errorf("a pin without a mode wrote provider_key_mode: %s", raw)
+	}
+
+	for _, explicit := range []string{"user_key", "operator_key"} {
+		if got := (frozenReviewerBinding{ProviderKeyMode: explicit}).keyMode(); got != explicit {
+			t.Errorf("an explicit %q reads as %q", explicit, got)
+		}
+	}
+}

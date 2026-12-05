@@ -101,7 +101,8 @@ FOR SHARE OF p;
 -- key facts are NOT decided here: the caller re-reads them in a SEPARATE statement once the lock is held
 -- (GetUserProviderSource, which reads not_granted for a denied operator selection). Locking by identity
 -- is what lets a revoke that committed before this statement still take the lock and then be refused
--- as not_granted, instead of reading as a missing definition.
+-- as not_granted, instead of reading as a missing definition. The eval candidate's organization-funded
+-- selected-source freeze (evalsvc/credential.go, issue #4900) takes it the same way.
 SELECT p.id, p.current_revision, p.retired_at
 FROM users u
 JOIN model_providers p ON p.engine = @engine
@@ -268,7 +269,8 @@ FOR KEY SHARE OF r;
 -- PRELIMINARY decision: the frozen revision of an organization-funded definition, read by identity with
 -- credential_mode = 'operator_key', a NULL owner and NO grant term (the grant is a separate read). The
 -- per-user-key original keeps its own predicate and misses an operator revision. Same lock strength as the
--- original: FOR KEY SHARE OF r. A missing row is pgx.ErrNoRows (stale). Authorized caller: claim assembly, inherited run creation and the promoter's operator arm.
+-- original: FOR KEY SHARE OF r. A missing row is pgx.ErrNoRows (stale). Authorized caller: claim assembly, inherited run creation, the promoter's operator arm,
+-- and eval candidate and reviewer freeze and admission (evalsvc, issue #4900), which hold it to commit.
 SELECT r.provider_id, r.revision, r.protocol, r.base_url, r.auth_style, r.model_map, p.engine
 FROM model_provider_revisions r
 JOIN model_providers p ON p.id = r.provider_id
@@ -281,7 +283,7 @@ FOR KEY SHARE OF r;
 -- the claim finisher's FINAL decision: the same identity read as GetOperatorBindingRevision with the same
 -- lock strength as the original, FOR KEY SHARE OF r NOWAIT, so a held row is 55P03 and the finishers'
 -- bounded whole-transaction retry applies. A missing row is pgx.ErrNoRows (stale). Authorized caller: the
--- claim finisher.
+-- claim finisher and the eval grader-input fence (evalsvc/grade_result.go, issue #4900).
 SELECT r.provider_id, r.revision, r.protocol, r.base_url, r.auth_style, r.model_map, p.engine
 FROM model_provider_revisions r
 JOIN model_providers p ON p.id = r.provider_id
@@ -296,7 +298,8 @@ FOR KEY SHARE OF r NOWAIT;
 -- delete's FOR UPDATE, so a revoke or rotation either committed first (seen by the plain reads that follow,
 -- under READ COMMITTED) or waits for this decision to commit. NOWAIT turns a held row into 55P03, which the
 -- finishers retry; no wait ever spans the run lock. A missing row is pgx.ErrNoRows (stale). Authorized
--- caller: the claim finisher.
+-- caller: the claim finisher, the eval trial claim check (workersvc/eval_trial_claim.go) and the eval
+-- grader-input fence (evalsvc/grade_result.go), issue #4900.
 SELECT p.id, p.current_revision, p.retired_at
 FROM model_providers p
 WHERE p.id = @id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
@@ -309,7 +312,8 @@ FOR SHARE OF p NOWAIT;
 -- (LockOperatorBindingDefinitionForShareNowait) but WITHOUT NOWAIT: creation holds no run lock, so waiting
 -- for an in-flight revoke, edit or rotation to commit is safe, and the plain reads that follow then see its
 -- committed result under READ COMMITTED. A missing row is pgx.ErrNoRows (stale). Authorized caller:
--- inherited run creation (workersvc/provider_source.go).
+-- inherited run creation (workersvc/provider_source.go), and eval candidate and reviewer freeze and trial
+-- and grade admission (evalsvc/credential.go, issue #4900), which likewise hold no run lock.
 SELECT p.id, p.current_revision, p.retired_at
 FROM model_providers p
 WHERE p.id = @id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
@@ -320,7 +324,8 @@ FOR SHARE OF p;
 -- exact named grant for this user (PRD #4540 R5 (e), R8, R9). Both facts are read together so no split read
 -- can pair a stale all-users flag with a fresh grant list. Never a lock: a missing grant is protected by the
 -- definition-row fence, not by locking an absent row. A missing definition is pgx.ErrNoRows. Authorized
--- caller: the claim's preliminary and final decisions, inherited run creation and the promoter's operator arm.
+-- caller: the claim's preliminary and final decisions, inherited run creation, the promoter's operator arm,
+-- and eval freeze, admission, the eval trial claim check and the eval grader-input fence (issue #4900).
 SELECT (p.operator_all_users OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid))::boolean AS granted
 FROM model_providers p
 WHERE p.id = @provider_id AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key';
@@ -776,7 +781,8 @@ WHERE id = @id AND provider_id = @provider_id AND key_rev = @key_rev AND disable
 -- The organization key's identity, revision and enablement by definition, a plain read with no lock and no
 -- ciphertext (PRD #4540 R8, R9): the claim's preliminary decision compares it to the run's frozen
 -- binding, and the final decision re-reads it under the definition-row fence. No row (pgx.ErrNoRows) means
--- no key is set. Authorized caller: claim assembly, the claim finisher, inherited run creation and the promoter's operator arm.
+-- no key is set. Authorized caller: claim assembly, the claim finisher, inherited run creation, the promoter's operator arm,
+-- and eval freeze, admission and the eval grader-input fence (issue #4900).
 SELECT id, key_rev, disabled_at FROM model_provider_operator_keys
 WHERE provider_id = @provider_id;
 
