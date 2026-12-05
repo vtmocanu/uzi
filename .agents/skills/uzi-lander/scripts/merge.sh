@@ -685,6 +685,14 @@ if [ "$MAIN_CI_GATE" -eq 1 ]; then
     echo 'MAIN_CI_GATE_REFUSED: migration, trust-boundary path or incomplete file evidence; not merging'
     exit 2
   fi
+  # agent/** carries the exact-head agent CI obligation; the rest are CI, merge or build guards.
+  if ! jq -e '
+    all(.[] | .filename, (.previous_filename // "");
+      test("^(agent/|\\.github/|\\.agents/skills/uzi-lander/|Taskfile\\.yml$|web/scripts/vite-mf-no-new-function\\.mjs$)") | not)
+    ' <<< "$migration_files" >/dev/null; then
+    echo 'MAIN_CI_GATE_REFUSED: agent/** or a CI, merge or build guard path; not merging'
+    exit 2
+  fi
 fi
 migration_info=$(migration_report "$migration_files" '[]') \
   || { echo 'cannot read introduced migration versions; not merging'; exit 2; }

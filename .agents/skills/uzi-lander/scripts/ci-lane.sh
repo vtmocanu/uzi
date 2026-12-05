@@ -229,6 +229,20 @@ classify() {
   run_state=$(jq -r '.status // empty' <<< "$run")
   case "$run_state" in queued|requested|waiting|pending|in_progress) ;; *) return ;; esac
   valid_head "$head" && [ -n "$branch" ] || return
+  # A started main-push CI or KinD run finishes; only runs with no started job are replaced.
+  # A run can stay "queued" while some jobs already run (runner cap), so read the jobs.
+  # Checked before the stale branch; apply re-classifies the live run before every cancel.
+  if [ "$branch" = main ] && [ "$event" = push ]; then
+    case "$workflow" in
+      CI|'KinD Smoke')
+        if [ "$run_state" = in_progress ]; then decision KEEP 'running main-push CI or KinD'; return; fi
+        job_rows=$(read_jobs "$id") || { decision UNKNOWN 'jobs unreadable or incomplete'; return; }
+        if jq -e 'any(.[]; .status=="in_progress"
+          or (.status=="completed" and ((.conclusion // "")|IN("skipped","cancelled")|not)))' <<< "$job_rows" >/dev/null; then
+          decision KEEP 'main-push CI or KinD with a started job'; return
+        fi ;;
+    esac
+  fi
   if [ "$run_state" = queued ]; then
     age=$(jq -er '.created_at | now - fromdateiso8601 | select(.>=0)' <<< "$run" 2>/dev/null) ||
       { decision UNKNOWN 'queued run age unreadable'; return; }
@@ -260,7 +274,7 @@ classify() {
   fi
   case "$workflow" in
     'Codex packaged proof') decision KEEP 'packaged proof'; return ;;
-    CodeQL) if [ "$event" = pull_request ] || [ "$branch" != main ]; then decision KEEP 'non-main CodeQL'; return; fi ;;
+    CodeQL) decision KEEP 'CodeQL is never cancelled'; return ;;
   esac
   if [ "$event" = pull_request ] && [ "$pr" != null ]; then
     case "$workflow" in
@@ -278,12 +292,6 @@ classify() {
     { decision UNKNOWN 'main commit subject unreadable'; return; }
   if [[ "$first" == 'chore(release)'* ]] && ! release_published "$first"; then
     decision KEEP 'release publication not proven'; return
-  fi
-  # These workflows let an in-progress main run finish and replace only pending runs.
-  if [ "$event" = push ] && [ "$run_state" = in_progress ]; then
-    case "$workflow" in
-      CI|'KinD Smoke') decision KEEP 'running main-push CI or KinD'; return ;;
-    esac
   fi
   if [ -z "$job_rows" ]; then
     job_rows=$(read_jobs "$id") || { decision UNKNOWN 'jobs unreadable or incomplete'; return; }

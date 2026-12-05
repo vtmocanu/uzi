@@ -24,8 +24,9 @@
 #                    [--max-unknown N]
 #   --since SHA       wait for contributor activity instead of merge-readiness. Use the
 #                     full reviewed commit SHA. Exit 13 on a changed head, a PR-author
-#                     comment/review/thread reply created after watcher startup, or head
-#                     CI needing approval. Ignore other humans, bots and edits to older
+#                     comment/review/thread reply created after watcher startup, or a head
+#                     CI approval request (run id + attempt) not already pending at the first
+#                     read. Ignore other humans, bots and edits to older
 #                     comments. Never merges,
 #                     requests reviews, or approves CI. Other readiness flags do not gate.
 #   --writers-only    hold watch for a PR you are not landing yet (waiting for a CI slot, or a
@@ -94,8 +95,8 @@
 #      (RESULT=unknown_persistent lookups=a,b). Fix or inspect that lookup; never merge on it.
 #  10  ci_fix ownership — active on this branch (even with green CI), or recent while CI is red.
 #      CI_FIX_ACTIVE/RECENT name the runs; decide wait/cancel/review before local work.
-#  13  author attention — --since observed head_changed, author_activity or
-#      ci_approval_required. Inspect the reason; this is never merge-readiness.
+#  13  author attention — --since observed head_changed, author_activity or a
+#      new ci_approval_required. Inspect the reason; this is never merge-readiness.
 #  14  head moved — --writers-only saw the PR head change from the first head it read
 #      (RESULT=head_changed from=<sha> to=<sha>). Someone pushed; re-snapshot.
 # Branch-writer resolution precedes conflicts: unreadable uzi plus CONFLICTING is exit 9, not 8.
@@ -143,7 +144,7 @@ net_retry_install
 usage() { echo "usage: watch-pr.sh OWNER/REPO PR [--since FULL_SHA [--after ISO8601] | --writers-only] [interval_secs] [max_polls] [--reviewer any|coderabbit|greptile|none] [--reviewer-grace MIN] [--max-unknown N] [--ci-grace MIN]" >&2; exit 2; }
 
 REVIEWER="any"; GRACE_MIN=10; MAX_UNKNOWN="${WATCH_PR_MAX_UNKNOWN:-5}"; CI_GRACE_MIN="${WATCH_PR_CI_GRACE:-15}"
-SINCE=""; AFTER=""; activity_after=""; WRITERS_ONLY=0; held_head=""
+SINCE=""; AFTER=""; activity_after=""; WRITERS_ONLY=0; held_head=""; approval_baseline=""
 POS=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -227,14 +228,18 @@ watch_author_activity() {
       fi
     else unk "author_$kind"; fi
   done
+  # Approval requests already pending at the first successful read are the baseline, keyed
+  # by run id and attempt (a rerun reuses the id); only a later request exits 13.
   if runs=$(gh api --paginate "repos/$REPO/actions/runs?head_sha=$head&event=pull_request&per_page=100" 2>/dev/null) &&
-     run_id=$(printf '%s' "$runs" | jq -ers --arg head "$head" '
+     pending=$(printf '%s' "$runs" | jq -cs --arg head "$head" '
        if length > 0 and all(.[]; (.workflow_runs | type) == "array") then
          [.[].workflow_runs[] | select(.head_sha == $head)
            | select(.status == "action_required" or .conclusion == "action_required")
-           | .id | if type == "number" then . else error("invalid run id") end]
-         | first // "none"
+           | if (.id | type) == "number" then "\(.id):\(.run_attempt // 1)" else error("invalid run id") end]
        else error("unreadable runs") end' 2>/dev/null); then
+    if [ -z "$approval_baseline" ]; then approval_baseline=$pending; return; fi
+    run_id=$(jq -nr --argjson now "$pending" --argjson seen "$approval_baseline" '
+      [$now[] | select(. as $k | $seen | index($k) | not)] | first // "none" | split(":")[0]')
     if [ "$run_id" != none ]; then
       echo "RESULT=author_attention reason=ci_approval_required run=$run_id head=$head"; exit 13
     fi
