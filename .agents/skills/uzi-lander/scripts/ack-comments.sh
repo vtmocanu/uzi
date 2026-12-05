@@ -83,6 +83,7 @@ if ! jq -n --argjson a "$acks" --argjson args "$args_json" \
   rm -f "$tmp"; echo "could not write the ack store" >&2; exit 3
 fi
 mv "$tmp" "$f" || { rm -f "$tmp"; exit 3; }
-acked=$(jq -c --argjson a "$args_json" '[.[] | select(.key as $k | $a | map(split("@")[0]) | index($k))]' <<<"$items")
-echo "acknowledged on #$PR:"
-print_items "$acked"
+# One unambiguous line per acknowledged version; the untrusted rows are not re-printed, so
+# this output cannot be mistaken for --list's open items.
+jq -r '.[] | "ACKED " + .' <<<"$args_json"
+echo "ACKED_COUNT=$(jq 'length' <<<"$args_json") on #$PR"
