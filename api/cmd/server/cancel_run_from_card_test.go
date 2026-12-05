@@ -154,6 +154,8 @@ func TestCancelRunFromCardRefusalsAreUserSafeMessages(t *testing.T) {
 		want  string
 	}{
 		{"chat card, terminal", nil, workersvc.ErrRunTerminal, "That run has already finished."},
+		{"chat card, eval-controlled run", nil, workersvc.ErrEvalInputNotAllowed, "This run is controlled by its eval. To stop it, cancel the eval in uzi."},
+		{"run card, eval-controlled run", fence, fmt.Errorf("cancel: %w", workersvc.ErrEvalInputNotAllowed), "This run is controlled by its eval. To stop it, cancel the eval in uzi."},
 		{"chat card, foreign run", nil, workersvc.ErrRunNotFound, "That run isn't yours, or it no longer exists."},
 		{"run card, terminal", fence, workersvc.ErrRunTerminal, "That run has already finished."},
 		{"run card, pending outcome", fence, fmt.Errorf("cancel: %w", workersvc.ErrOutcomePendingConfirmationRequired), "This run has a result waiting on its worker; resolve it in uzi"},
