@@ -1442,8 +1442,11 @@ describe("RunRunner — M4 resume-reviewed-plan predicate (PRD #759 M4)", () => 
           },
         },
       });
+      // Issue #4939: an approve on a cross-checked gate is confirmed by a flagged running, which needs the claim fence and the
+      // gate revision the api negotiates; this fixture models an api that sends both.
+      client.protocolFeatures = [...client.protocolFeatures, "claim_generation_fence", "gate_revision_v1"];
       await runnerWith(factory, gitlab).execute(
-        historyClaim(3104, runId, { plan_cross_check_required: true }),
+        historyClaim(3104, runId, { plan_cross_check_required: true, claim_generation: 1 }),
       );
       assert.deepStrictEqual(gateErrors, []);
       assert.deepStrictEqual(verdicts, ["revise", "approve"], "both verdicts come from the human");

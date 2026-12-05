@@ -360,6 +360,7 @@ it("11 C1-a: a readopted row refuses the first running, the handoff is not admit
 
 // C1-b: after the re-presented approve is taken. PRE-DECLARED outcome of every variant but the last: no implementation turn
 // (no provider implementation start). The last variant RECORDS what the code does.
+const reportedFailed = (runId: string): boolean => api.states.some(s => s.runId === runId && s.body.status === "failed");
 const failedWith = (runId: string): string | undefined =>
   api.states.find(s => s.runId === runId && s.body.status === "failed")?.body.failure_reason;
 
@@ -401,26 +402,27 @@ for (const variant of ["definitive_refusal", "released_fence", "switch_pending",
   });
 }
 
-it("11 C1-b (running_refused_after_applied_approval): the server refuses running after an applied approval (payload mismatch)", async () => {
-  // The plan's RECORDED pre-existing legacy behaviour (C1-b, recorded and not escalated): the re-presented approve is applied,
-  // the api then refuses every running report (the stored plan no longer equals the gate payload) and the legacy flight
-  // nonetheless proceeds to its single implementation turn. This is today's behaviour on a readopted row, not a handoff effect.
+it("11 C1-b (running_refused_after_applied_approval): the server refuses running after an applied approval (payload mismatch): a retained stop, no implementation turn", async () => {
+  // Issue #4939: the re-presented approve is applied, the api then refuses the flagged running (the stored plan no longer equals
+  // the gate payload) and the flight stops with its source and accounting kept: no implementation turn, no failed report.
   const { rig, claim } = await readopted();
   const done = rig.runner.execute(claim);
   assert.ok(await until(() => gates(rig.runId).length >= 1), "the legacy path re-presents the gate");
   api.setStoredPlan(rig.runId, "# a different stored plan");
   const [approve] = send(rig.runId, bound());
-  assert.ok(await until(() => rig.sdkStarts.length >= 1, 5000), "the legacy flight reaches its implementation turn");
+  const said = (msg: string): boolean => (rig.lines as { msg?: string }[]).some(l => l.msg === msg);
+  assert.ok(await until(() => said("retained recovery stopped; source and accounting kept"), 8000), "the retained recovery stop ran");
   assert.equal(api.isApplied(rig.runId, approve!.id), true, "the approve was applied");
   assert.ok(api.crossCheckRunningRefusals.filter(r => r.runId === rig.runId).length >= 1, "the api refused running at least once");
-  assert.equal(rig.sdkStarts.length, 1, "exactly one implementation turn started");
+  assert.equal(rig.sdkStarts.length, 0, "no implementation turn started");
+  assert.equal(reportedFailed(rig.runId), false, "no failed report");
+  assert.equal(client.custody()?.isProtected(rig.runId), false, "no custody authority was installed on the readopted route");
   send(rig.runId, row("cancel"));
   await settled(done, 3000);
 });
 
 // --- the handoff's own paths ----------------------------------------------------------------------------------------
 
-const reportedFailed = (runId: string): boolean => api.states.some(s => s.runId === runId && s.body.status === "failed");
 
 /** A custody stop leaves the hold protected, with no applied S2, failed report or executor/provider start. */
 function assertCustodyStop(rig: Awaited<ReturnType<typeof handoffRig>>, what: string): void {

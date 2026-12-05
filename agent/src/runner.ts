@@ -44,7 +44,7 @@ import type { BaseAttestationHoldOutcome, PhaseSwitchHoldOutcome, MemoryIncarnat
 import { BASE_ATTESTATION_HOLD_REASON, PHASE_SWITCH_HOLD_REASON, CAPABILITY_INFERENCE_EVIDENCE_FEATURE, CHECKPOINT_PUBLICATION_WITHHELD_FEATURE, PLAN_AGENT_SOURCE_FEATURE, REPO_AGENT_SOURCE_FEATURE, REPO_AGENT_SOURCE_HOLD_REASON } from "./protocol.js";
 import { PublicationContextLatch, publicationContextReason } from "./publication-context.js";
 import { RetainedHandoffSendError, RequestError, ReportPreconditionError, SpendLimitParkUnsupportedError, StateReportUnappliedError, isRunOwnershipLost, isTransient, isTransientStatus, HELD_PUBLICATION_FEATURE, CHECKPOINT_PUBLISH_TIMEOUT_MS, CREDENTIAL_SWITCH_HOLD_FEATURE, CLARIFICATION_REVISION_SETTLEMENT_FEATURE, FOLLOWUP_FINALIZE_ADMISSION_FEATURE, isFollowupFinalizeUnsupported } from "./client.js";
-import type { ClarificationSettlement } from "./protocol.js";
+import type { ClarificationSettlement, PlanCrossCheckReconciliation } from "./protocol.js";
 import { RecoveryClosureLimitError, recoveryClosureLimitDetail, formatRecoveryDecodedLimit } from "./recovery-closure.js";
 import { MaintenanceBudget, RetainedSwitchSettlement } from "./maintenance-budget.js";
 import { MaintenanceResources } from "./recovery-maintenance.js";
@@ -1545,6 +1545,31 @@ export class RetainedRecoveryStop extends Error {
 
 class RetainedRecoveryCancelled extends RetainedRecoveryStop {}
 
+/** Issue #4939: a human-approved cross-checked plan gate whose `running` confirmation (the flagged report that proves the exact
+ *  claim, the presented gate and no pending switch) never came back confirmed. Nothing implementation-shaped has started: the
+ *  flight takes the ordinary retained-recovery stop (clone, HOME and custody kept, no failed report). `why` names the cause for
+ *  the log only; the message stays the parent's. */
+class ApprovedRunningUnconfirmedStop extends RetainedRecoveryStop {
+  constructor(readonly why: string, options?: ErrorOptions) { super(options); this.name = "ApprovedRunningUnconfirmedStop"; }
+}
+
+/** Issue #4939: the errors the approved-running confirmation mapping constructed itself. checkedFailure rethrows a member
+ *  unchanged, so a checked human gate never rewraps it into a plan cross-check failure. */
+const APPROVED_RUNNING_ERRORS = new WeakSet<object>();
+
+/** The gate presentation a confirmed `running` must echo: the applied awaiting_approval ACK of the gate the human approved. */
+interface PresentedGateProof {
+  reconciliation: PlanCrossCheckReconciliation | undefined;
+  gateRevision: number | undefined;
+  presentationId: string | undefined;
+}
+
+/** Issue #4939: set when a human approve is taken on a Claude cross-checked gate and cleared only by a confirmed `running`. */
+interface ImplementationAdmission {
+  pending: boolean;
+  presentedProof: PresentedGateProof;
+}
+
 /** issue #3644: a nonterminal stop decided by the independent-restore route (a composite, a refusal, a seed that refused, or an
  *  eligible verdict with the restore disabled). The discovery catch rethrows it untouched: it is never a discovery failure and
  *  never reported. */
@@ -1891,8 +1916,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  * throw; this is the non-stale terminal case. Local, thrown and caught entirely within this file.
  */
 class RunningAckTerminalError extends Error {
-  constructor(readonly runStatus: string) {
-    super(`first running report refused with a terminal status (${runStatus})`);
+  constructor(readonly runStatus: string, site = "first running report") {
+    super(`${site} refused with a terminal status (${runStatus})`);
     this.name = "RunningAckTerminalError";
   }
 }
@@ -2947,6 +2972,11 @@ interface RunFlight {
   handoffGateResume?: GateResume;
   /** Issue #4158: the approve the handoff applied; handed to the executor as RunContext.resumedGateVerdict. */
   handoffVerdict?: Extract<PlanVerdict, { kind: "approve" }>;
+  /** Issue #4939: the implementation-admission latch. Armed when a human approve is taken on a Claude cross-checked gate; no
+   *  provider implementation turn starts while it is pending. `implementationAdmissionEverArmed` is never cleared, so the
+   *  executor guard keeps serving a switch that arrives after the latch cleared. */
+  implementationAdmission?: ImplementationAdmission;
+  implementationAdmissionEverArmed?: boolean;
   /** Per-writer attribution behind preserveRecoveryClone, preserveSession and keepGuardedInventoryOpen. */
   readonly retention: FlightRetention;
   registrationToken?: symbol;
@@ -17964,6 +17994,8 @@ export class RunRunner {
         pendingCheckedApproval = undefined;
         pendingCheckedRevise = undefined;
       }
+      // Issue #4939: an error the approved-running confirmation mapping built is already the final typed outcome.
+      if (typeof error === "object" && error !== null && APPROVED_RUNNING_ERRORS.has(error)) throw error;
       if (isCheckedLifecycleControl(error)) throw error;
       steering.lifecycleSignal().throwIfAborted();
       const reason = errMessage(error).startsWith("plan cross-check:") ? errMessage(error) :
@@ -18874,6 +18906,19 @@ export class RunRunner {
           return retain();
         } finally { clearTimeout(timer); }
       },
+      // Issue #4939: the last check before an implementation provider turn is built. Acts only on a flight whose approve armed the
+      // implementation-admission latch. A switch pending for this claim is served first (the executor's turn catch handles the
+      // signal in place), then an unconfirmed `running` stops the flight. It never keys on a trip or on a refused approve.
+      admitImplementationTurn: () => {
+        if (flight.implementationAdmissionEverArmed !== true) return;
+        const pending = steering.pendingCredentialSwitchOp();
+        if (pending !== undefined && pending.generation === flight.claimGeneration) throw new CredentialSwitchSignal();
+        if (flight.implementationAdmission?.pending === true) {
+          const stop = new ApprovedRunningUnconfirmedStop("implementation_turn");
+          APPROVED_RUNNING_ERRORS.add(stop);
+          throw stop;
+        }
+      },
       attemptCredentialSwitch: async (opts) => {
         // Issue #3974: an owner cancel was committed while the switch was withheld. Do not enter the
         // switch (no capture, no credential_switch* report): throw the ordinary cancel error so the
@@ -19424,6 +19469,10 @@ export class RunRunner {
             flight.ordinaryGateWait = { gate, wait };
             return gate;
           }, clear: (gate) => { if (flight.ordinaryGateWait?.gate === gate) flight.ordinaryGateWait = undefined; } } : undefined,
+          // Issue #4939: a human approve on a Claude cross-checked gate admits no implementation turn until a confirmed `running`.
+          // Sent here, never through this closure's `reportState` argument: the checked and semantic routes take other client paths.
+          !effectiveAutoApprove && (claim.plan_cross_check_gated || claim.plan_cross_check_required) && !isCodexBoundClaim(claim)
+            ? (proof) => this.confirmApprovedRunning(flight, "settle", proof) : undefined,
         ).catch((error) => {
           if (checkedHuman || checkedApproval) {
             if (error instanceof CredentialSwitchSignal) {
@@ -19639,6 +19688,12 @@ export class RunRunner {
         // PRD #2603: the turn-boundary snapshot also feeds the Now summary (the claim's frozen list
         // is only a fallback: it never replaces a list reportProgress already gave the controller).
         if (progress) nowSummary?.observeProgress(progress, claim.milestones ?? undefined, true);
+        // Issue #4939: an approve whose `running` confirmation was deferred (a switch was pending) is confirmed first, with the
+        // flagged report only (no iteration fields). It runs outside the try below on purpose: a refusal must end the flight,
+        // never be swallowed as an iteration report that could not be sent. A still-pending switch returns no budget and keeps the
+        // latch pending, so the executor's admission guard serves the switch in place before any turn.
+        if (flight.implementationAdmission?.pending === true &&
+            await enqueueRunningReport(() => this.confirmApprovedRunning(flight, "loop")) === "deferred") return undefined;
         try {
           // PRD #1064 M1: enqueue onto the per-run chain so any still-in-flight immediate
           // push (from the prior turn's scan loop) is sent BEFORE this turn-boundary report
@@ -20051,7 +20106,15 @@ export class RunRunner {
       parkForIteration: claim.config?.iteration_park_version === 1 &&
         ["issue", "mr_rework", "ci_fix", "task", "prompt", "self_improve"].some(kind => kind === claim.kind) &&
         !claim.interactive && !claim.review_target_run_id && !claim.isolated_fetch
-        ? at => this.enterIterationPark(flight, claim, runLog, at)
+        ? at => {
+          // Issue #4939: a park reports the iteration as running work; none is owed while the approved `running` is unproven.
+          if (flight.implementationAdmission?.pending) {
+            const stop = new ApprovedRunningUnconfirmedStop("iteration_park");
+            APPROVED_RUNNING_ERRORS.add(stop);
+            throw stop;
+          }
+          return this.enterIterationPark(flight, claim, runLog, at);
+        }
         : undefined,
       parkForWall: async () => {
         if (claim.eval_trial) throw new EvalTrialError("wall_exceeded");
@@ -33449,6 +33512,114 @@ export class RunRunner {
   }
 
   /**
+   * Issue #4939. After a human approve on a Claude cross-checked gate no implementation provider turn starts until the worker
+   * holds a confirmed `running`: an applied ACK, for exactly this claim, that echoes the gate the human was shown and proves no
+   * credential switch is pending at admission. `settle` arms the latch (the approve was taken) and sends the flagged report once
+   * the approve's APPLIED receipt has settled; the loop top sends it when a switch deferred it. Returns "deferred" only when a
+   * switch is pending before anything was sent (the latch stays pending); every other outcome is a confirmation or a thrown,
+   * typed stop. A credential switch is never rethrown from here: the executor's admission guard serves it in place.
+   */
+  private async confirmApprovedRunning(flight: RunFlight, mode: "settle" | "loop", presented?: PresentedGateProof): Promise<"confirmed" | "deferred"> {
+    const { runId, steering, runLog } = flight;
+    if (mode === "settle") {
+      flight.implementationAdmission = {
+        pending: true,
+        presentedProof: presented ?? { reconciliation: undefined, gateRevision: undefined, presentationId: undefined },
+      };
+      flight.implementationAdmissionEverArmed = true;
+    }
+    const admission = flight.implementationAdmission;
+    if (admission?.pending !== true) return "confirmed";
+    // The approve's APPLIED receipt must be durable before `running` goes out (the api's running rule reads the applied approve).
+    try {
+      await steering.awaitReceiptSettlement(steering.lifecycleSignal());
+    } catch (error) {
+      if (this.approvedRunningSwitchDeferral(flight, error)) return "deferred";
+      // Today's arm for a definitive or uncertain receipt failure is the report that waits on it; both modes keep that arm.
+      throw error;
+    }
+    if (steering.approveRefusedBySwitchPending()) return "deferred";
+    const lifecycle = steering.lifecycleSignal();
+    if (lifecycle.aborted && lifecycle.reason instanceof CredentialSwitchSignal) return "deferred";
+    let ack: StateAck;
+    try {
+      ack = await flight.reportState({ status: "running", require_no_switch_pending: true }, lifecycle);
+    } catch (error) {
+      throw this.approvedRunningStop(flight, error);
+    }
+    if (!this.approvedRunningProven(flight, admission.presentedProof, ack))
+      throw this.approvedRunningStop(flight, new Error("the running acknowledgement does not prove the presented gate"));
+    admission.pending = false;
+    flight.runningAckStatus = "running";
+    this.liftCustodyOnRunningAck(flight);
+    runLog.info("approved running confirmed; implementation admitted", { run_id: runId, mode });
+    return "confirmed";
+  }
+
+  /** Whether a failed receipt wait was only a credential switch refusing or interrupting the approve's APPLIED. */
+  private approvedRunningSwitchDeferral(flight: RunFlight, error: unknown): boolean {
+    if (error instanceof CredentialSwitchSignal) return true;
+    if (error instanceof Error && error.name === "ReceiptWaitInterrupted" &&
+        (error as { interruption?: unknown }).interruption instanceof CredentialSwitchSignal) return true;
+    return flight.steering.approveRefusedBySwitchPending();
+  }
+
+  /** The exact proof: an applied `running` for this claim that echoes the gate this presentation was acknowledged with. */
+  private approvedRunningProven(flight: RunFlight, presented: PresentedGateProof, ack: StateAck): boolean {
+    const running = ack.reconciliation;
+    const shown = presented.reconciliation;
+    if (ack.applied !== true || ack.status !== "running" || ack.runId !== flight.runId || running === undefined || shown === undefined) return false;
+    if (running.planCrossCheckSettled !== true || running.claimGeneration !== flight.claimGeneration) return false;
+    if (presented.presentationId === undefined || presented.gateRevision === undefined) return false;
+    if (running.gatePresentationId !== presented.presentationId || shown.gatePresentationId !== presented.presentationId) return false;
+    if (running.gateRevision !== presented.gateRevision || shown.gateRevision !== presented.gateRevision) return false;
+    return running.gatePayloadDigest !== undefined && running.gatePayloadDigest === shown.gatePayloadDigest &&
+      running.currentPlanSHA256 === shown.currentPlanSHA256;
+  }
+
+  /**
+   * Issue #4939: the one answer mapping for an approved `running` that did not confirm. Local controls win (cancel, a claim
+   * fence, shutdown, a pause or a stale claim keep their existing arms); then the api's own ACK, read only when it names this
+   * run; everything else (a switch_pending 409, an untyped 409, a 400, a 404, an exhausted transport, an unreadable or
+   * unproven ACK) is the retained-recovery stop. The returned error is marked, so a checked gate passes it through unchanged.
+   */
+  private approvedRunningStop(flight: RunFlight, error: unknown): Error {
+    const { runId, steering, runLog } = flight;
+    const marked = <T extends Error>(stop: T): T => { APPROVED_RUNNING_ERRORS.add(stop); return stop; };
+    try { this.retainedTerminalGuard(flight); } catch (stop) { return marked(stop as Error); }
+    const lifecycle = steering.lifecycleSignal();
+    if (lifecycle.aborted && (lifecycle.reason instanceof PauseNowSignal || lifecycle.reason instanceof StaleClaimError))
+      return marked(lifecycle.reason as Error);
+    if (error instanceof StaleClaimError || error instanceof ServerWallParkedError || error instanceof PauseNowSignal ||
+        error instanceof DiskParkSignal || error instanceof RetainedRecoveryStop || error instanceof OrdinaryOwnerPaused) return marked(error);
+    let why = errMessage(error);
+    if (error instanceof RetainedHandoffSendError && error.ack !== undefined) {
+      const ack = error.ack;
+      if (ack.runId === runId && typeof ack.status === "string") {
+        why = `${ack.status}${ack.reason !== undefined ? ` (${ack.reason})` : ""}`;
+        if (ack.staleClaim) {
+          if (ack.status === "paused" && ack.holdReason === "budget_exhausted") return marked(new ServerWallParkedError());
+          this.retireWorkerMemory(flight);
+          if (flight.workerMemory) flight.workerMemory.ended = true;
+          return marked(new StaleClaimError());
+        }
+        if (ack.status === "cancelled") {
+          this.observeCancellation(flight);
+          return marked(new RetainedRecoveryCancelled());
+        }
+        if (ack.status === "paused") {
+          if (ack.holdReason === "budget_exhausted") return marked(new ServerWallParkedError());
+          if (!ack.holdReason) return marked(new OrdinaryOwnerPaused());
+        }
+        if (ack.status === "completed" || ack.status === "failed")
+          return marked(new RunningAckTerminalError(ack.status, "approved running confirmation"));
+      }
+    }
+    runLog.info("approved running unconfirmed; stopping before any implementation turn", { run_id: runId, reason: why });
+    return marked(new ApprovedRunningUnconfirmedStop(why, { cause: error }));
+  }
+
+  /**
    * Issue #4158. A claim resuming an UNCHANGED retained plan gate (the server proved it retainable: the claim carries
    * `resume_gate_retainable === true`) is handed the gate back without provider work: the worker re-presents the
    * persisted gate once (S3), waits for a durable approval on this very worker, reports `running` only after it (S2)
@@ -35101,6 +35272,9 @@ export class RunRunner {
     releaseSwitchDefer?: () => void,
     // Issue #4806: where an ordinary human gate (no associated checked gate) keeps its published wait.
     gateWaitSlot?: { set(wait: () => Promise<PlanVerdict>): symbol; clear(gate: symbol): void },
+    // Issue #4939: set only for a human gate on a Claude cross-checked claim. An approve verdict hands the presented gate's proof
+    // to it, and it confirms `running` (or defers the confirmation behind a credential switch) before the verdict is returned.
+    confirmApprovedRunning?: (proof: PresentedGateProof) => Promise<"confirmed" | "deferred">,
   ): Promise<PlanVerdict> {
     // PRD #1795 (decision 6): nothing is confirmed until THIS gate's own applied awaiting_approval
     // ACK says which revision it published, so a verdict bound to an earlier gate cannot act on
@@ -35303,6 +35477,8 @@ export class RunRunner {
     let appliedAck: StateAck | undefined;
     let epoch: number;
     let pendingSwitchDefer = releaseSwitchDefer;
+    // Issue #4939: this gate's own confirmed presentation (the applied awaiting_approval ACK), kept for every re-joined wait.
+    let presentedProof: PresentedGateProof | undefined;
     // Issue #4806: release at the verdict wait only after this presentation applied or was explicitly declined.
     let gatePersisted = false;
     let gateDeclined = false;
@@ -35355,6 +35531,7 @@ export class RunRunner {
       steering.setGateRevision(ack.gateRevision);
     gatePersisted = ack.applied === true && ack.status === "awaiting_approval";
     gateDeclined = ack.applied === false;
+    if (gatePersisted) presentedProof = { reconciliation: ack.reconciliation, gateRevision: ack.gateRevision, presentationId: request.presentation_id };
     if (this.gatedRuns.has(runId)) steering.bumpEpoch();
     else this.gatedRuns.add(runId);
     epoch = steering.currentEpoch();
@@ -35412,6 +35589,11 @@ export class RunRunner {
         // A buffered approval cannot restart the witnessed source.
         throw new RetainedRecoveryStop();
       }
+      // Issue #4939: a human approve on a Claude cross-checked gate admits no implementation turn until the worker holds a
+      // confirmed `running` that proves the exact claim, this presented gate and no pending switch. Before the gate state is
+      // closed: a refusal ends the flight with the gate untouched, and a switch defers the confirmation to the loop top.
+      if (!witness && v.kind === "approve" && confirmApprovedRunning)
+        await confirmApprovedRunning(presentedProof ?? { reconciliation: undefined, gateRevision: undefined, presentationId: undefined });
       if (witness && v.kind === "revise") {
         try {
           const running = await reportState({ status: "running" }) as StateAck;

@@ -878,6 +878,13 @@ export interface RunContext {
    * runner's outer catch, byte-identical to the pre-fix behaviour.
    */
   attemptCredentialSwitch?(opts?: { site: InPlaceSwitchSite; laneSettled: boolean; signal?: unknown }): Promise<"released" | "gave_up" | "applied">;
+  /**
+   * Issue #4939: the last synchronous check before an IMPLEMENTATION provider turn is built (not a plan or revision turn).
+   * Throws when the flight must not start the turn: a CredentialSwitchSignal for a switch pending on this claim (the
+   * implement-turn catch serves it in place, then re-drives), or a retained-recovery stop when a human approve's `running`
+   * confirmation is still unproven. A no-op on a run whose approve armed no admission latch. Absent on stub/test executors.
+   */
+  admitImplementationTurn?(): void;
   /** Codex-only settled-boundary coordinator; only confirmed continuations return. */
   attemptCodexCredentialSwitch?(opts: { site: InPlaceSwitchSite; laneSettled: boolean }): Promise<"continued_A" | "resumed_B" | "fresh_B">;
   /**

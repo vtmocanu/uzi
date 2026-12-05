@@ -1816,7 +1816,8 @@ describe("issue #3953 m3: semantic coverage forces a human gate after the checke
       if (body.status !== "awaiting_approval") return undefined;
       const ack = server.gateAck(body.claim_generation!, api.gateResumeFields(String(run.id)).resume_gate_revision!,
         body.semantic_park);
-      return { status: 200, body: { run, ...ack } };
+      // Issue #4939: the reconciliation group the real api returns on an applied gate, which the approved running must echo.
+      return { status: 200, body: { run, ...ack, ...api.reconciliationFor(String(run.id), body) } };
     };
     const switchSeen = watchSwitchDelivery();
     api.crossCheckHandler = async ({ runId, body }) => {
