@@ -15,6 +15,7 @@ import {
   mermaidRemovalReason,
   nonClosingTitle,
   closingDirectiveFor,
+  codeCrossCheckFeedLine,
   codeSpan,
   composeBody,
   escapeInline,
@@ -1383,5 +1384,58 @@ describe("maintainer-pending rendering under a scope cap and at the decoder maxi
     for (const c of criteria) assert.ok(body.includes(c.criterion_id), c.criterion_id);
     assert.match(body, /more criteria are shown in brief; their full text is on the run page for the run owner/);
     assert.equal(body.split(COMPLETION_END).length, 2);
+  });
+});
+
+describe("codeCrossCheckFeedLine", () => {
+  const P = "Code cross-check incomplete: ";
+  const mrSection = (summary: ReturnType<typeof codeSummary> | { incomplete: string }): string => {
+    const body = renderCompletionBlock({ issueIid: 5, branch: "b", closes: false, kindSections: [[{ codeCrossCheck: summary as ReturnType<typeof codeSummary> }]] });
+    const start = body.indexOf("Code cross-check");
+    return body.slice(start, body.indexOf("\n", start));
+  };
+  const known: Record<string, string> = {
+    worker_unsupported: "worker unsupported", snapshot_failed: "snapshot failed", malformed: "checker output malformed",
+    model_error: "checker model error", model_timeout: "checker model timed out", checker_unavailable: "no local checker",
+    confinement_failed: "checker confinement failed", timed_out: "timed out", superseded: "superseded by a later change",
+  };
+
+  it("names an unreadable status", () => {
+    assert.equal(codeCrossCheckFeedLine(undefined), `${P}status unavailable`);
+  });
+  it("passes allowlisted worker reasons and replaces unlisted ones", () => {
+    for (const t of ["status unavailable", "interrupted", "skipped: report_only was declared"])
+      assert.equal(codeCrossCheckFeedLine({ incomplete: t }), `${P}${t}`);
+    assert.equal(codeCrossCheckFeedLine({ incomplete: "something else" }), `${P}unrecognized reason`);
+  });
+  it("reads interrupted for a completed row with an interrupted_at stamp, like the MR section", () => {
+    const row = codeSummary({ outcome: "completed", interrupted_at: new Date().toISOString() });
+    assert.equal(codeCrossCheckFeedLine(row), `${P}interrupted`);
+    assert.equal(mrSection(row), `${P}interrupted`);
+  });
+  it("reads not finished for a pending row without a reason", () => {
+    assert.equal(codeCrossCheckFeedLine(codeSummary({ outcome: "pending", reason_class: null, findings: [], dispositions: null })), `${P}not finished`);
+  });
+  for (const [reason, prose] of Object.entries(known)) {
+    it(`maps reason_class ${reason} to its prose`, () => {
+      assert.equal(codeCrossCheckFeedLine(codeSummary({ outcome: "failed", reason_class: reason, findings: [], dispositions: null })), `${P}${prose}`);
+    });
+  }
+  it("reads snapshot failed when a completed row lacks a commit", () => {
+    assert.equal(codeCrossCheckFeedLine(codeSummary({ head_commit: null })), `${P}snapshot failed`);
+  });
+  it("reads advisory result for a completed, uninterrupted row with both commits", () => {
+    assert.equal(codeCrossCheckFeedLine(codeSummary()), "Code cross-check advisory result");
+  });
+  it("trusts the worker status text only, never a server reason_class", () => {
+    assert.equal(codeCrossCheckFeedLine({ incomplete: "status unavailable" }), `${P}status unavailable`);
+    assert.equal(codeCrossCheckFeedLine(codeSummary({ outcome: "failed", reason_class: "status unavailable", findings: [], dispositions: null })), `${P}unrecognized reason`);
+  });
+  it("never echoes a hostile unknown reason_class", () => {
+    const marker = "MARK" + "ER-" + "4242";
+    const hostile = `${marker}\u001b[31m\u0007\u202E **bold** <b>x</b> [l](http://x) \`c\` @owner`;
+    const line = codeCrossCheckFeedLine(codeSummary({ outcome: "failed", reason_class: hostile, findings: [], dispositions: null }));
+    assert.equal(line, `${P}unrecognized reason`);
+    assert.ok(!line.includes(marker));
   });
 });

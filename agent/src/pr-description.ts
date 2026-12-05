@@ -1250,27 +1250,66 @@ const CODE_CROSS_CHECK_REASON_PROSE: ReadonlyMap<string, string> = new Map([
   ["superseded", "superseded by a later change"],
 ]);
 
+const value = (s: string | null | undefined, cap = 256): string => {
+  // Strip complete ANSI sequences before dropping the remaining invisible controls.
+  // eslint-disable-next-line no-control-regex -- Literal ESC/BEL matching removes hostile ANSI sequences.
+  const clean = (s ?? "").replace(/\u001b\[[0-?]*[ -/]*[@-~]/gu, "").replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/gu, "");
+  let bounded = "";
+  for (const rune of clean) {
+    if (Buffer.byteLength(bounded + rune) > cap) break;
+    bounded += rune;
+  }
+  return escapeInline(bounded);
+};
+
+type CodeCrossCheckClass =
+  | { kind: "advisory" }
+  | { kind: "fixed"; text: string }
+  | { kind: "worker_incomplete"; text: string }
+  | { kind: "server_reason"; text: string };
+
+function classifyCodeCrossCheck(summary: import("./code-cross-check-gate.js").CodeCrossCheckSummary | undefined): CodeCrossCheckClass {
+  if (summary === undefined) return { kind: "fixed", text: "status unavailable" };
+  if ("incomplete" in summary) return { kind: "worker_incomplete", text: summary.incomplete };
+  if (summary.interrupted_at !== null || summary.reason_class === "interrupted") return { kind: "fixed", text: "interrupted" };
+  if (summary.outcome !== "completed") {
+    const reason = summary.reason_class;
+    if (reason === null) return { kind: "fixed", text: "not finished" };
+    const prose = CODE_CROSS_CHECK_REASON_PROSE.get(reason);
+    return prose !== undefined ? { kind: "fixed", text: prose } : { kind: "server_reason", text: reason };
+  }
+  if (!summary.head_commit || !summary.base_commit) return { kind: "fixed", text: "snapshot failed" };
+  return { kind: "advisory" };
+}
+
+/** Worker-authored `incomplete` strings that may appear verbatim in the run feed. */
+const CODE_CROSS_CHECK_FEED_WORKER_TEXT: ReadonlySet<string> = new Set([
+  "status unavailable",
+  "interrupted",
+  "skipped: report_only was declared",
+]);
+
+/** One run-feed status line for the code cross-check. Feed text is worker-authored only: a
+ *  server-supplied reason or an unlisted `incomplete` string is never echoed. */
+export function codeCrossCheckFeedLine(summary: import("./code-cross-check-gate.js").CodeCrossCheckSummary | undefined): string {
+  const c = classifyCodeCrossCheck(summary);
+  switch (c.kind) {
+    case "advisory": return "Code cross-check advisory result";
+    case "fixed": return `Code cross-check incomplete: ${c.text}`;
+    case "worker_incomplete":
+      return `Code cross-check incomplete: ${CODE_CROSS_CHECK_FEED_WORKER_TEXT.has(c.text) ? c.text : "unrecognized reason"}`;
+    case "server_reason": return "Code cross-check incomplete: unrecognized reason";
+  }
+}
+
 /** Code data occupies escaped value slots only; the 4 KiB budget drops unassessed paths first,
  *  then verification-caveat lines, then graded finding lines, leaving counted omission lines. */
 function renderCodeCrossCheck(summary: import("./code-cross-check-gate.js").CodeCrossCheckSummary): string {
-  const value = (s: string | null | undefined, cap = 256): string => {
-    // Strip complete ANSI sequences before dropping the remaining invisible controls.
-    // eslint-disable-next-line no-control-regex -- Literal ESC/BEL matching removes hostile ANSI sequences.
-    const clean = (s ?? "").replace(/\u001b\[[0-?]*[ -/]*[@-~]/gu, "").replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/gu, "");
-    let bounded = "";
-    for (const rune of clean) {
-      if (Buffer.byteLength(bounded + rune) > cap) break;
-      bounded += rune;
-    }
-    return escapeInline(bounded);
-  };
-  if ("incomplete" in summary) return `Code cross-check incomplete: ${value(summary.incomplete)}`;
-  if (summary.interrupted_at !== null || summary.reason_class === "interrupted") return "Code cross-check incomplete: interrupted";
-  if (summary.outcome !== "completed") {
-    const reason = summary.reason_class;
-    return `Code cross-check incomplete: ${reason === null ? "not finished" : CODE_CROSS_CHECK_REASON_PROSE.get(reason) ?? value(reason)}`;
-  }
-  if (!summary.head_commit || !summary.base_commit) return "Code cross-check incomplete: snapshot failed";
+  const cls = classifyCodeCrossCheck(summary);
+  if (cls.kind === "fixed") return `Code cross-check incomplete: ${cls.text}`;
+  if (cls.kind === "worker_incomplete" || cls.kind === "server_reason") return `Code cross-check incomplete: ${value(cls.text)}`;
+  // Narrowing only: the classifier returns "advisory" solely for a row with both commits.
+  if ("incomplete" in summary || !summary.head_commit || !summary.base_commit) return "Code cross-check incomplete: snapshot failed";
   const dispositions = new Map((summary.dispositions ?? []).map(d => [d.finding_id, d]));
   // A verification caveat is a finding whose raw title starts with the checker's fixed prefix;
   // every other finding (Requirement gap: included) is graded.
