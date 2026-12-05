@@ -541,7 +541,7 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 	if err != nil || clone != e.remote.CloneURL {
 		return publicationNext(pubReleased, "repository_evidence_unavailable"), nil
 	}
-	if extended && !publicationRefBudgetAvailable(ctx, now(), pushbroker.MaxCreateRefDuration) {
+	if !publicationRefBudgetAvailable(ctx, now(), publicationRefSendReserve) {
 		return publicationNext(pubReleased, "ref_prepare_failed"), nil
 	}
 	outcome, err := pushbroker.SendEvalCreate(ctx, prepared)

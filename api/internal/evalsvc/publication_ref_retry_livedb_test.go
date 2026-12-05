@@ -207,24 +207,30 @@ func TestPublicationReleasesExhaustedPreparationLiveDB(t *testing.T) {
 			wantRelease:        "ref_prepare_failed",
 		}},
 		{"cutoff after initial route", publicationRefPreparation{
-			advanceOnRoute: 1,
-			wantRoutes:     1,
-			wantRelease:    "ref_prepare_failed",
+			advanceDuringInitialRoute: true,
+			wantRoutes:                1,
+			wantRelease:               "ref_prepare_failed",
+		}},
+		{"ordinary preparation leaves too little send reserve", publicationRefPreparation{
+			advanceDuringRebind: 20 * time.Second,
+			want:                publicationRefRequests{uploadDiscoveries: 2, snapshotPosts: 1},
+			wantRoutes:          2,
+			wantRelease:         "ref_prepare_failed",
 		}},
 		{"insufficient reserve after successful rebind", publicationRefPreparation{
-			discovery:      publicationUploadFault{count: 3, status: http.StatusServiceUnavailable},
-			advanceOnRoute: 2,
-			want:           publicationRefRequests{uploadDiscoveries: 5, snapshotPosts: 1},
-			wantRoutes:     2,
-			wantRelease:    "ref_prepare_failed",
+			discovery:           publicationUploadFault{count: 3, status: http.StatusServiceUnavailable},
+			advanceDuringRebind: 30 * time.Second,
+			want:                publicationRefRequests{uploadDiscoveries: 5, snapshotPosts: 1},
+			wantRoutes:          2,
+			wantRelease:         "ref_prepare_failed",
 		}},
 		{"insufficient reserve after transient rebind", publicationRefPreparation{
-			discovery:      publicationUploadFault{count: 3, status: http.StatusServiceUnavailable},
-			advanceOnRoute: 2,
-			transientRoute: true,
-			want:           publicationRefRequests{uploadDiscoveries: 5, snapshotPosts: 1},
-			wantRoutes:     2,
-			wantRelease:    "ref_prepare_failed",
+			discovery:           publicationUploadFault{count: 3, status: http.StatusServiceUnavailable},
+			advanceDuringRebind: 30 * time.Second,
+			transientRoute:      true,
+			want:                publicationRefRequests{uploadDiscoveries: 5, snapshotPosts: 1},
+			wantRoutes:          2,
+			wantRelease:         "ref_prepare_failed",
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -242,18 +248,19 @@ type publicationRefScenario struct {
 }
 
 type publicationRefPreparation struct {
-	discovery, snapshot publicationUploadFault
-	fourthSnapshot      publicationUploadFault
-	omitFourthCommit    bool
-	changeWorkflow      bool
-	stallFourth         bool
-	parentTimeout       time.Duration
-	advanceBeforeRoute  bool
-	advanceOnRoute      int
-	transientRoute      bool
-	want                publicationRefRequests
-	wantRoutes          int
-	wantRelease         string
+	discovery, snapshot       publicationUploadFault
+	fourthSnapshot            publicationUploadFault
+	omitFourthCommit          bool
+	changeWorkflow            bool
+	stallFourth               bool
+	parentTimeout             time.Duration
+	advanceBeforeRoute        bool
+	advanceDuringInitialRoute bool
+	advanceDuringRebind       time.Duration
+	transientRoute            bool
+	want                      publicationRefRequests
+	wantRoutes                int
+	wantRelease               string
 }
 
 type publicationRefRequests struct {
@@ -534,11 +541,11 @@ func testPublicationRefDiscovery(t *testing.T, scenario publicationRefScenario) 
 					t.Errorf("requests before rebind = %+v, want %+v", got, want)
 				}
 			}
-			if routes == preparation.advanceOnRoute {
-				routeBudgetAdvance = 30 * time.Second
-				if routes == 1 {
-					routeBudgetAdvance = 56 * time.Second
-				}
+			if routes == 1 && preparation.advanceDuringInitialRoute {
+				routeBudgetAdvance = 56 * time.Second
+			}
+			if routes == 2 && preparation.advanceDuringRebind != 0 {
+				routeBudgetAdvance = preparation.advanceDuringRebind
 				if preparation.transientRoute {
 					return context.DeadlineExceeded
 				}
@@ -552,7 +559,7 @@ func testPublicationRefDiscovery(t *testing.T, scenario publicationRefScenario) 
 		var cancel context.CancelFunc
 		processCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
-		if preparation.advanceBeforeRoute || preparation.advanceOnRoute != 0 {
+		if preparation.advanceBeforeRoute || preparation.advanceDuringInitialRoute || preparation.advanceDuringRebind != 0 {
 			// Spend budget during route resolution without delaying the resolver
 			// or expiring the real database transaction context.
 			r.refClock = func() time.Time { return time.Now().Add(routeBudgetAdvance) }
