@@ -589,6 +589,9 @@ func TestDigestWindowIgnoresDigestsThatWereNotPosted(t *testing.T) {
 	skipped := e.fs.addSend(parityUser, kindDigest, "2026-11-30", "skipped_late", 1)
 	skipped.claimedAt = digestDue.Add(-24 * time.Hour)
 	e.tick()
+	if n := len(e.summaries()); n != 1 || len(e.fs.windows) != 2 {
+		t.Fatalf("posted %d digests, read windows %+v: want one digest over both windows", n, e.fs.windows)
+	}
 	for _, w := range e.fs.windows {
 		want := posted.claimedAt.Add(-5 * time.Minute) // finished runs: the posted digest's claim minus the lag
 		if w.call == "fires" {
@@ -1570,6 +1573,9 @@ func TestDigestZoneChangeDuringTheReadsAppliesToTheCutoff(t *testing.T) {
 	e.n.handleScheduled(context.Background(), events[0])
 	if n := len(e.summaries()); n != 0 {
 		t.Fatalf("the slot was more than three hours late in the refreshed zone, posted %d digests", n)
+	}
+	if s := e.onlyDigest(); s.state != "skipped_late" {
+		t.Fatalf("send = %s/%d, want skipped_late under the refreshed zone", s.state, s.attempts)
 	}
 }
 

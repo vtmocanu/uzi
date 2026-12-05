@@ -1384,7 +1384,7 @@ func (f *fakeSched) staleZone(user uuid.UUID) {
 		}
 	}
 	row := f.ctxByUser[user]
-	row.SlackTzFetchedAt, row.SlackTzForID = pgtype.Timestamptz{}, pgtype.Text{}
+	row.SlackTzFetchedAt = tstzOrNull(f.now().Add(-tzRefreshEvery - time.Hour))
 	f.ctxByUser[user] = row
 }
 
@@ -1433,8 +1433,11 @@ func (f *fakeSched) ListSlackDigestOwners(_ context.Context, a store.ListSlackDi
 		if o.quiet {
 			row.QuietStart, row.QuietEnd = clockTime(22, 0), clockTime(8, 0)
 		}
-		if !o.staleTZ {
-			row.SlackTzFetchedAt, row.SlackTzForID = tstzOrNull(f.now()), pgtype.Text{String: "U1", Valid: true}
+		// A stale zone is still fenced (fetched for the linked member) but its last fetch is old: the
+		// production query returns a zone only while slack_tz_for_id matches the resolved id.
+		row.SlackTzFetchedAt, row.SlackTzForID = tstzOrNull(f.now()), pgtype.Text{String: "U1", Valid: true}
+		if o.staleTZ {
+			row.SlackTzFetchedAt = tstzOrNull(f.now().Add(-tzRefreshEvery - time.Hour))
 		}
 		var mine []*fsSend
 		for _, s := range f.sends {
