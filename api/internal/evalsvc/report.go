@@ -157,11 +157,19 @@ type CandidateReport struct {
 }
 
 type PublicationReport struct {
-	TrialID        uuid.UUID            `json:"trial_id"`
-	Stage          string               `json:"stage"`
-	Reason         string               `json:"reason,omitempty"`
-	DraftURL       string               `json:"draft_url,omitempty"`
-	CIOnLiveTarget *PublicationCIReport `json:"ci_on_live_target,omitempty"`
+	TrialID        uuid.UUID                 `json:"trial_id"`
+	Stage          string                    `json:"stage"`
+	Reason         string                    `json:"reason,omitempty"`
+	DraftURL       string                    `json:"draft_url,omitempty"`
+	RenameCleanup  *PublicationRenameCleanup `json:"rename_cleanup,omitempty"`
+	CIOnLiveTarget *PublicationCIReport      `json:"ci_on_live_target,omitempty"`
+}
+
+type PublicationRenameCleanup struct {
+	PublicationID uuid.UUID `json:"publication_id"`
+	SourceRef     string    `json:"source_ref"`
+	RepositoryID  string    `json:"repository_id"`
+	ForgeOrigin   string    `json:"forge_origin"`
 }
 
 const publicationCINotice = "CI on live target records observed check evidence. A target move and return between polls can go undetected. The tested merge SHA is unknown."
@@ -392,6 +400,12 @@ func addPublicationReport(ctx context.Context, q *store.Queries, owner uuid.UUID
 	for _, row := range rows {
 		entry := PublicationReport{
 			TrialID: row.TrialID, Stage: row.Stage, Reason: strings.TrimPrefix(row.Reason.String, deletePending), DraftURL: publicationReportURL(row),
+		}
+		if heldForDraftRename(row) {
+			entry.RenameCleanup = &PublicationRenameCleanup{
+				PublicationID: row.ID, SourceRef: row.SourceRef,
+				RepositoryID: strconv.FormatInt(row.ForgeProjectID, 10), ForgeOrigin: row.ForgeOrigin,
+			}
 		}
 		if len(expected) != 0 && hasPublicationDraft(row) {
 			entry.CIOnLiveTarget = publicationCIReport(row, expected, checksByPublication[row.ID])

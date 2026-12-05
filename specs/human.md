@@ -2148,6 +2148,10 @@ PRD at `prds/done/4691-pr-merge-close-history.md`.
 
 - An operator can set `UZI_HISTORY_RETENTION` (a Go duration, at least `24h`; unset, empty or `0` is off, and it is off by default) so a sweeper pass deletes ordinary history older than that age: `pr_history_events` (not `first_merge` rows), `anthropic_usage_samples`, `codex_usage_samples` and `worker_capacity_samples`. `pr_history_heads` and `first_merge` events are never expired and keep the repository cascade; owner and repository cascades are unchanged. A malformed, negative or too-short value aborts boot. Deletes are irreversible (a backup is the only recovery) and every database call of the deleting pass is bound to a 2 s client budget, though the pass's actual return time also depends on the driver and scheduling, so it is measured, not guaranteed (`docs/configuration.md`). (AI-synced 2026-11-27)
 
+## Feature #4903: Eval draft publication custody
+
+- A repository rename detected before draft creation retains the acknowledged eval ref and slot in manual cleanup. The owner confirms the original forge and repository identity, removes the exact leftover eval ref, and requests read-only verification. The slot is released after repository-bound reads confirm the draft listing is empty and the ref is absent. (AI-synced 2026-12-05)
+
 ## Deferred (user, "later stuff")
 
 - On-demand worker spawning: on compose the worker simply runs always-on (idle is

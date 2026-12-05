@@ -30,6 +30,7 @@ const (
 	closePending         = "cleanup_close_pending:"
 	deletePending        = "cleanup_delete_pending:"
 	publicationReadLimit = 10 * time.Second
+	draftRouteRenamed    = "draft_route_renamed"
 )
 
 type publicationResult struct {
@@ -287,6 +288,9 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 		}
 	}
 	clone, err := resolvePublicationGitURL(ctx, resolver, repo, row.ForgeOrigin)
+	if row.Stage == pubDraftPending && send && authorized && errors.Is(err, forge.ErrDraftRouteRenamed) {
+		return publicationNext(pubManual, draftRouteRenamed), row, nil
+	}
 	if err != nil || clone == "" {
 		if retryablePublicationObservation(err) {
 			stage := row.Stage
@@ -359,9 +363,14 @@ func resolvePublicationGitURL(ctx context.Context, resolver evalGitResolver, rep
 	})
 }
 
-func (e publicationEffect) listDrafts(ctx context.Context) ([]forge.DraftMergeRequest, error) {
+func (e publicationEffect) listDrafts(ctx context.Context, preflight bool) ([]forge.DraftMergeRequest, error) {
 	return retryPublicationRead(ctx, publicationReadLimit, func(ctx context.Context) ([]forge.DraftMergeRequest, error) {
-		return e.code.ListMergeRequestsBySourceHead(ctx, e.repo, e.row.SourceRef)
+		prs, err := e.code.ListMergeRequestsBySourceHead(ctx, e.repo, e.row.SourceRef)
+		if preflight && errors.Is(err, forge.ErrDraftListObservedMatch) {
+			// A later retry could obscure a positive pre-mutation observation.
+			return nil, forge.ErrDraftEvidence
+		}
+		return prs, err
 	})
 }
 
@@ -495,7 +504,10 @@ func (e publicationEffect) createDraft(ctx context.Context) publicationResult {
 	if err != nil || !exists || tip != row.NeutralSha {
 		return publicationNext(pubManual, "draft_ref_unverified")
 	}
-	before, err := e.listDrafts(ctx)
+	before, err := e.listDrafts(ctx, true)
+	if errors.Is(err, forge.ErrDraftRouteRenamed) {
+		return publicationNext(pubManual, draftRouteRenamed)
+	}
 	if retryablePublicationObservation(err) {
 		return publicationWait(pubRefCreated, "draft_read_retry", publicationRetry)
 	}
@@ -525,7 +537,11 @@ func (e publicationEffect) createDraft(ctx context.Context) publicationResult {
 	if errors.Is(err, forge.ErrDraftEvidenceConflict) {
 		return publicationNext(pubManual, "draft_ack_conflict")
 	}
-	sendFailure := classifyPublicationSendFailure(errors.Is(err, forge.ErrDraftPreSend), err)
+	preSend := errors.Is(err, forge.ErrDraftPreSend)
+	if preSend && errors.Is(err, forge.ErrDraftRouteRenamed) {
+		return publicationNext(pubManual, draftRouteRenamed)
+	}
+	sendFailure := classifyPublicationSendFailure(preSend, err)
 	if sendFailure == publicationPreSendTransient {
 		return publicationWait(pubRefCreated, "draft_route_retry", publicationRetry)
 	}
@@ -563,7 +579,7 @@ func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMe
 	if ack.ID > 0 && (!e.matchesPR(ack) || ack.State != forge.MRStateOpened) {
 		return publicationNext(pubManual, "draft_ack_conflict")
 	}
-	refs, err := e.listDrafts(ctx)
+	refs, err := e.listDrafts(ctx, false)
 	if err != nil || len(refs) != 1 || !e.matchesPR(refs[0]) {
 		result := publicationNext(pubManual, "draft_create_unacknowledged")
 		if retryablePublicationObservation(err) {
