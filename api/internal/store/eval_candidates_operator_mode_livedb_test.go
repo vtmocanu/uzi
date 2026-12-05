@@ -156,7 +156,7 @@ type evalCand struct {
 	provider       uuid.UUID
 	revision       int32
 	mode           string
-	secret         uuid.UUID
+	custody        uuid.UUID
 	keyRev         int64
 	trials         int
 }
@@ -172,14 +172,14 @@ func (d *evalOpDB) candidate(evalID uuid.UUID, c evalCand) (uuid.UUID, error) {
 		c.trials = 1
 	}
 	var (
-		provider, secret pgtype.UUID
-		revision         pgtype.Int4
-		mode             pgtype.Text
-		keyRev           pgtype.Int8
+		provider, custody pgtype.UUID
+		revision          pgtype.Int4
+		mode              pgtype.Text
+		keyRev            pgtype.Int8
 	)
 	if c.provider != uuid.Nil {
 		provider = pgtype.UUID{Bytes: c.provider, Valid: true}
-		secret = pgtype.UUID{Bytes: c.secret, Valid: true}
+		custody = pgtype.UUID{Bytes: c.custody, Valid: true}
 		revision = pgtype.Int4{Int32: c.revision, Valid: true}
 		mode = pgtype.Text{String: c.mode, Valid: true}
 		keyRev = pgtype.Int8{Int64: c.keyRev, Valid: true}
@@ -187,7 +187,7 @@ func (d *evalOpDB) candidate(evalID uuid.UUID, c evalCand) (uuid.UUID, error) {
 	_, err := d.pool.Exec(d.ctx, `INSERT INTO eval_candidates (id, eval_id, label, harness, model, effort, trials, provider_id,
 		provider_revision, provider_key_mode, provider_key_secret_id, provider_key_rev)
 		VALUES ($1, $2, $3, $4, 'fixture-model', 'medium', $5, $6, $7, $8, $9, $10)`,
-		id, evalID, c.label, c.harness, c.trials, provider, revision, mode, secret, keyRev)
+		id, evalID, c.label, c.harness, c.trials, provider, revision, mode, custody, keyRev)
 	return id, err
 }
 
@@ -219,12 +219,12 @@ func (d *evalOpDB) finishTrial(trial uuid.UUID) {
 type runBinding struct {
 	provider uuid.UUID
 	mode     string
-	secret   uuid.UUID
+	custody  uuid.UUID
 	keyRev   int64
 }
 
 func operatorBinding(def uuid.UUID) runBinding {
-	return runBinding{provider: def, mode: "operator_key", secret: uuid.New(), keyRev: 1}
+	return runBinding{provider: def, mode: "operator_key", custody: uuid.New(), keyRev: 1}
 }
 
 // run inserts a run of the kind (eval_trial, eval_grade or task) owned by d.owner in the given status.
@@ -232,14 +232,14 @@ func (d *evalOpDB) run(kind, status string, b runBinding) uuid.UUID {
 	d.t.Helper()
 	id := uuid.New()
 	var (
-		provider, secret pgtype.UUID
-		revision         pgtype.Int4
-		mode             pgtype.Text
-		keyRev           pgtype.Int8
+		provider, custody pgtype.UUID
+		revision          pgtype.Int4
+		mode              pgtype.Text
+		keyRev            pgtype.Int8
 	)
 	if b.provider != uuid.Nil {
 		provider = pgtype.UUID{Bytes: b.provider, Valid: true}
-		secret = pgtype.UUID{Bytes: b.secret, Valid: true}
+		custody = pgtype.UUID{Bytes: b.custody, Valid: true}
 		revision = pgtype.Int4{Int32: 1, Valid: true}
 		mode = pgtype.Text{String: b.mode, Valid: true}
 		keyRev = pgtype.Int8{Int64: b.keyRev, Valid: true}
@@ -248,7 +248,7 @@ func (d *evalOpDB) run(kind, status string, b runBinding) uuid.UUID {
 		harness, status, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
 		VALUES ($1, $2, $3, $4::text, 'title', 'description', $4::text <> 'task', CASE WHEN $4::text = 'task' THEN 'b' END,
 		        'claude', $5, $6, $7, $8, $9, $10)`,
-		id, d.owner, d.repo, kind, status, provider, revision, mode, secret, keyRev)
+		id, d.owner, d.repo, kind, status, provider, revision, mode, custody, keyRev)
 	return id
 }
 
@@ -330,12 +330,12 @@ var evalOpBlockers = []blockingEval{
 	{"operator_key candidate", func(d *evalOpDB) uuid.UUID {
 		def := grantsInsertOperatorDef(d.ctx, d.t, d.pool, "opcand-"+uuid.NewString()[:8])
 		id := d.eval("draft", "")
-		d.mustCandidate(id, evalCand{label: "a", provider: def, revision: 1, mode: "operator_key", secret: uuid.New(), keyRev: 1})
+		d.mustCandidate(id, evalCand{label: "a", provider: def, revision: 1, mode: "operator_key", custody: uuid.New(), keyRev: 1})
 		return id
 	}},
 	{"operator lead pin on a grader-only eval", func(d *evalOpDB) uuid.UUID {
 		id := d.eval("draft", pinConfig("operator_key", "-"))
-		d.mustCandidate(id, evalCand{label: "a", provider: uuid.New(), revision: 1, mode: "user_key", secret: uuid.New(), keyRev: 0})
+		d.mustCandidate(id, evalCand{label: "a", provider: uuid.New(), revision: 1, mode: "user_key", custody: uuid.New(), keyRev: 0})
 		return id
 	}},
 	{"operator cross pin with a vendor lead", func(d *evalOpDB) uuid.UUID {
@@ -413,7 +413,7 @@ func TestEvalCandidatesOperatorModeDownGuardsLiveDB(t *testing.T) {
 					t.Fatalf("head after the Down = %d, want %d", head, g.m.predecessor)
 				}
 				probe := d.eval("draft", "")
-				operatorCand := evalCand{label: "a", provider: uuid.New(), revision: 1, mode: "operator_key", secret: uuid.New(), keyRev: 1}
+				operatorCand := evalCand{label: "a", provider: uuid.New(), revision: 1, mode: "operator_key", custody: uuid.New(), keyRev: 1}
 				if g.m == add {
 					// The widening is gone: the restored CHECK is the original, validated, and admits user_key only.
 					if got := d.modeCheckDef(); got != wantDef {
@@ -471,7 +471,7 @@ func TestEvalCandidatesOperatorModeDownGuardsLiveDB(t *testing.T) {
 				d.eval("draft", `{"rubric_version":1,"lead_reviewer":{"harness":"claude","model":"sonnet","provider_key_mode":"operator_key"}}`)
 			}},
 			{"a user_key candidate", func(d *evalOpDB) {
-				d.mustCandidate(d.eval("draft", ""), evalCand{label: "a", provider: uuid.New(), revision: 1, mode: "user_key", secret: uuid.New(), keyRev: 0})
+				d.mustCandidate(d.eval("draft", ""), evalCand{label: "a", provider: uuid.New(), revision: 1, mode: "user_key", custody: uuid.New(), keyRev: 0})
 			}},
 		}
 		for _, c := range controls {
@@ -497,7 +497,7 @@ func TestEvalCandidatesOperatorModeDownGuardsLiveDB(t *testing.T) {
 	t.Run("operator_key stays Claude-only", func(t *testing.T) {
 		d := versions.db(t, "evcand_codex_", add.version)
 		def := grantsInsertOperatorDef(d.ctx, t, d.pool, "opcodex-"+uuid.NewString()[:8])
-		codexOperator := evalCand{label: "a", harness: "codex", provider: def, revision: 1, mode: "operator_key", secret: uuid.New(), keyRev: 1}
+		codexOperator := evalCand{label: "a", harness: "codex", provider: def, revision: 1, mode: "operator_key", custody: uuid.New(), keyRev: 1}
 		_, err := d.candidate(d.eval("draft", ""), codexOperator)
 		wantViolation(t, "an operator_key Codex candidate at the widening", err, "23514", evalCandidatesModeCheck)
 		// The controls: the same candidate is fine for Claude, and a Codex candidate is fine with user_key.
@@ -539,17 +539,17 @@ func TestEvalCandidatesOperatorModeMigrationShapeLiveDB(t *testing.T) {
 			}
 			def := uuid.New()
 			for name, c := range map[string]evalCand{
-				"user_key Claude":     {label: "a", provider: def, revision: 1, mode: "user_key", secret: uuid.New(), keyRev: 0},
-				"operator_key Claude": {label: "a", provider: def, revision: 1, mode: "operator_key", secret: uuid.New(), keyRev: 1},
+				"user_key Claude":     {label: "a", provider: def, revision: 1, mode: "user_key", custody: uuid.New(), keyRev: 0},
+				"operator_key Claude": {label: "a", provider: def, revision: 1, mode: "operator_key", custody: uuid.New(), keyRev: 1},
 				"no provider":         {label: "a"},
 			} {
 				if _, err := d.candidate(d.eval("draft", ""), c); err != nil {
 					t.Errorf("%s candidate refused at %s: %v", name, h.name, err)
 				}
 			}
-			_, err := d.candidate(d.eval("draft", ""), evalCand{label: "a", provider: def, revision: 1, mode: "service_key", secret: uuid.New(), keyRev: 1})
+			_, err := d.candidate(d.eval("draft", ""), evalCand{label: "a", provider: def, revision: 1, mode: "service_key", custody: uuid.New(), keyRev: 1})
 			wantViolation(t, "an unknown mode", err, "23514", evalCandidatesModeCheck)
-			codexOperator := evalCand{label: "a", harness: "codex", provider: def, revision: 1, mode: "operator_key", secret: uuid.New(), keyRev: 1}
+			codexOperator := evalCand{label: "a", harness: "codex", provider: def, revision: 1, mode: "operator_key", custody: uuid.New(), keyRev: 1}
 			_, err = d.candidate(d.eval("draft", ""), codexOperator)
 			wantViolation(t, "an operator_key Codex candidate", err, "23514", evalCandidatesModeCheck)
 			if got := d.modeCheckDef(); !strings.Contains(got, "operator_key") || !strings.Contains(got, "user_key") || !strings.Contains(got, "claude") {
@@ -751,13 +751,13 @@ func TestEvalOperatorPreRollbackCheckLiveDB(t *testing.T) {
 	cases := []preRollbackCase{
 		{"an operator_key candidate", func(d *evalOpDB, def uuid.UUID) fixture {
 			eval := d.eval("draft", "")
-			d.mustCandidate(eval, evalCand{label: "a", provider: def, revision: 1, mode: "operator_key", secret: uuid.New(), keyRev: 1})
+			d.mustCandidate(eval, evalCand{label: "a", provider: def, revision: 1, mode: "operator_key", custody: uuid.New(), keyRev: 1})
 			return fixture{[]string{wantPreRollbackRow("operator_candidate", d.owner, eval, uuid.Nil)}, func() { d.deleteEval(eval) }}
 		}},
 		{"two operator_key candidates of one eval", func(d *evalOpDB, def uuid.UUID) fixture {
 			eval := d.eval("draft", `{"rubric_version":1}`)
 			for _, label := range []string{"a", "b"} {
-				d.mustCandidate(eval, evalCand{label: label, provider: def, revision: 1, mode: "operator_key", secret: uuid.New(), keyRev: 1})
+				d.mustCandidate(eval, evalCand{label: label, provider: def, revision: 1, mode: "operator_key", custody: uuid.New(), keyRev: 1})
 			}
 			return fixture{[]string{wantPreRollbackRow("operator_candidate", d.owner, eval, uuid.Nil)}, func() { d.deleteEval(eval) }}
 		}},
@@ -777,7 +777,7 @@ func TestEvalOperatorPreRollbackCheckLiveDB(t *testing.T) {
 		}},
 		{"a candidate and a pin on one eval", func(d *evalOpDB, def uuid.UUID) fixture {
 			eval := d.eval("draft", pinConfig("-", "operator_key"))
-			d.mustCandidate(eval, evalCand{label: "a", provider: def, revision: 1, mode: "operator_key", secret: uuid.New(), keyRev: 1})
+			d.mustCandidate(eval, evalCand{label: "a", provider: def, revision: 1, mode: "operator_key", custody: uuid.New(), keyRev: 1})
 			return fixture{[]string{
 				wantPreRollbackRow("operator_candidate", d.owner, eval, uuid.Nil),
 				wantPreRollbackRow("operator_reviewer_pin", d.owner, eval, uuid.Nil),
@@ -818,7 +818,7 @@ func TestEvalOperatorPreRollbackCheckLiveDB(t *testing.T) {
 	t.Run("state that is not organization-funded is not reported", func(t *testing.T) {
 		d := newEvalOpDB(t, "evop_prerb_ctrl_", 0)
 		def := newOperatorProvider(d.ctx, t, d.q, "org-"+uuid.NewString()[:8]).ID
-		perUser := evalCand{label: "a", provider: uuid.New(), revision: 1, mode: "user_key", secret: uuid.New(), keyRev: 0}
+		perUser := evalCand{label: "a", provider: uuid.New(), revision: 1, mode: "user_key", custody: uuid.New(), keyRev: 0}
 		d.mustCandidate(d.eval("draft", ""), perUser)
 		d.eval("draft", pinConfig("", "-"))
 		d.eval("draft", pinConfig("user_key", "user_key"))
@@ -861,7 +861,7 @@ func (d *evalOpDB) admission(def uuid.UUID, mode string, custody uuid.UUID, tria
 	d.t.Helper()
 	a := evalAdmission{def: def, custody: custody, keyRev: admissionKeyRev}
 	a.eval = d.eval("running", "")
-	a.candidate = d.mustCandidate(a.eval, evalCand{label: "a", provider: def, revision: 1, mode: mode, secret: custody, keyRev: admissionKeyRev, trials: trials})
+	a.candidate = d.mustCandidate(a.eval, evalCand{label: "a", provider: def, revision: 1, mode: mode, custody: custody, keyRev: admissionKeyRev, trials: trials})
 	a.trial = d.trial(a.eval, a.candidate, 1)
 	return a
 }
@@ -922,7 +922,7 @@ func TestAdmitEvalTrialOperatorArmLiveDB(t *testing.T) {
 		}
 		trial, run := d.wantAdmitted("a valid operator candidate", a)
 		var (
-			owner, def, secret              uuid.UUID
+			owner, def, custody             uuid.UUID
 			kind, harness, mode             string
 			revision                        int32
 			keyRev                          int64
@@ -930,16 +930,16 @@ func TestAdmitEvalTrialOperatorArmLiveDB(t *testing.T) {
 		)
 		err := d.pool.QueryRow(d.ctx, `SELECT user_id, kind, harness, report_only, auto_approve, wait_on_limit, model_provider_id, model_provider_revision,
 			model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev FROM runs WHERE id = $1`, run).
-			Scan(&owner, &kind, &harness, &reportOnly, &autoApprove, &waitOn, &def, &revision, &mode, &secret, &keyRev)
+			Scan(&owner, &kind, &harness, &reportOnly, &autoApprove, &waitOn, &def, &revision, &mode, &custody, &keyRev)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if owner != d.owner || kind != "eval_trial" || harness != "claude" || !reportOnly || !autoApprove || !waitOn {
 			t.Errorf("run shape: owner %s kind %q harness %q report_only %t auto_approve %t wait_on_limit %t", owner, kind, harness, reportOnly, autoApprove, waitOn)
 		}
-		if def != a.def || revision != 1 || mode != "operator_key" || secret != a.custody || keyRev != a.keyRev {
+		if def != a.def || revision != 1 || mode != "operator_key" || custody != a.custody || keyRev != a.keyRev {
 			t.Errorf("run binding = (%s, rev %d, %s, %s, key rev %d), want (%s, rev 1, operator_key, %s, key rev %d)",
-				def, revision, mode, secret, keyRev, a.def, a.custody, a.keyRev)
+				def, revision, mode, custody, keyRev, a.def, a.custody, a.keyRev)
 		}
 		if got := scalar[uuid.UUID](d.ctx, t, d.pool, `SELECT run_id FROM eval_trials WHERE id = $1`, trial.ID); got != run {
 			t.Errorf("the trial links run %s, want %s", got, run)
@@ -1031,7 +1031,7 @@ func TestAdmitEvalTrialOperatorArmLiveDB(t *testing.T) {
 	t.Run("refuses a Codex operator_key candidate", func(t *testing.T) {
 		d := newEvalOpDB(t, "evop_admit_codex_", 0)
 		def := newOperatorProvider(d.ctx, t, d.q, "org-"+uuid.NewString()[:8])
-		codex := evalCand{label: "a", harness: "codex", provider: def.ID, revision: 1, mode: "operator_key", secret: uuid.New(), keyRev: admissionKeyRev}
+		codex := evalCand{label: "a", harness: "codex", provider: def.ID, revision: 1, mode: "operator_key", custody: uuid.New(), keyRev: admissionKeyRev}
 		// The CHECK keeps operator_key Claude-only, so such a candidate cannot be stored.
 		_, err := d.candidate(d.eval("running", ""), codex)
 		wantViolation(t, "a Codex operator_key candidate", err, "23514", evalCandidatesModeCheck)
@@ -1042,7 +1042,7 @@ func TestAdmitEvalTrialOperatorArmLiveDB(t *testing.T) {
 		mustExec(d.ctx, t, d.pool, `ALTER TABLE eval_candidates DROP CONSTRAINT `+evalCandidatesModeCheck)
 		eval := d.eval("running", "")
 		cand := d.mustCandidate(eval, codex)
-		a := evalAdmission{eval: eval, candidate: cand, trial: d.trial(eval, cand, 1), def: def.ID, custody: codex.secret, keyRev: admissionKeyRev}
+		a := evalAdmission{eval: eval, candidate: cand, trial: d.trial(eval, cand, 1), def: def.ID, custody: codex.custody, keyRev: admissionKeyRev}
 		d.wantNotAdmitted("a Codex operator_key candidate with no CHECK", d.owner, a)
 	})
 
@@ -1244,7 +1244,7 @@ type gradeRunBinding struct {
 	provider pgtype.UUID
 	revision pgtype.Int4
 	mode     pgtype.Text
-	secret   pgtype.UUID
+	custody  pgtype.UUID
 	keyRev   pgtype.Int8
 }
 
@@ -1252,7 +1252,7 @@ func (d *evalOpDB) readGradeBinding(run uuid.UUID) gradeRunBinding {
 	d.t.Helper()
 	var b gradeRunBinding
 	err := d.pool.QueryRow(d.ctx, `SELECT model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev
-		FROM runs WHERE id = $1 AND kind = 'eval_grade'`, run).Scan(&b.provider, &b.revision, &b.mode, &b.secret, &b.keyRev)
+		FROM runs WHERE id = $1 AND kind = 'eval_grade'`, run).Scan(&b.provider, &b.revision, &b.mode, &b.custody, &b.keyRev)
 	if err != nil {
 		d.t.Fatal(err)
 	}
@@ -1265,7 +1265,7 @@ func TestAdmitLeadEvalGradeKeyModeLiveDB(t *testing.T) {
 	d := newEvalOpDB(t, "evop_grade_mode_", 0)
 	own := newProvider(d.ctx, t, d.q, d.owner, "own-"+uuid.NewString()[:8])
 	operator := newOperatorProvider(d.ctx, t, d.q, "org-"+uuid.NewString()[:8])
-	admit := func(eval, trial uuid.UUID, def uuid.UUID, mode pgtype.Text, secret uuid.UUID, keyRev int64) (pgtype.UUID, error) {
+	admit := func(eval, trial uuid.UUID, def uuid.UUID, mode pgtype.Text, custody uuid.UUID, keyRev int64) (pgtype.UUID, error) {
 		params := store.AdmitLeadEvalGradeParams{
 			EvalID: eval, TrialID: trial, Harness: "claude",
 			Model: pgtype.Text{String: "sonnet", Valid: true}, Effort: pgtype.Text{String: "medium", Valid: true},
@@ -1274,7 +1274,7 @@ func TestAdmitLeadEvalGradeKeyModeLiveDB(t *testing.T) {
 		if def != uuid.Nil {
 			params.ProviderID = pgtype.UUID{Bytes: def, Valid: true}
 			params.ProviderRevision = pgtype.Int4{Int32: 1, Valid: true}
-			params.ProviderKeySecretID = pgtype.UUID{Bytes: secret, Valid: true}
+			params.ProviderKeySecretID = pgtype.UUID{Bytes: custody, Valid: true}
 			params.ProviderKeyRev = pgtype.Int8{Int64: keyRev, Valid: true}
 		}
 		return d.q.AdmitLeadEvalGrade(d.ctx, params)
@@ -1297,7 +1297,7 @@ func TestAdmitLeadEvalGradeKeyModeLiveDB(t *testing.T) {
 				t.Fatalf("AdmitLeadEvalGrade: %v (%+v)", err, run)
 			}
 			b := d.readGradeBinding(uuid.UUID(run.Bytes))
-			boundID := uuid.UUID(b.secret.Bytes)
+			boundID := uuid.UUID(b.custody.Bytes)
 			if !b.mode.Valid || b.mode.String != c.mode || uuid.UUID(b.provider.Bytes) != c.def || b.revision.Int32 != 1 {
 				t.Errorf("run binding = %+v, want (%s, rev 1, %s)", b, c.def, c.mode)
 			}
@@ -1332,7 +1332,7 @@ func TestAdmitLeadEvalGradeKeyModeLiveDB(t *testing.T) {
 		if err != nil || !run.Valid {
 			t.Fatalf("AdmitLeadEvalGrade: %v (%+v)", err, run)
 		}
-		if b := d.readGradeBinding(uuid.UUID(run.Bytes)); b.provider.Valid || b.mode.Valid || b.secret.Valid || b.keyRev.Valid || b.revision.Valid {
+		if b := d.readGradeBinding(uuid.UUID(run.Bytes)); b.provider.Valid || b.mode.Valid || b.custody.Valid || b.keyRev.Valid || b.revision.Valid {
 			t.Errorf("an unbound grade run carries a binding: %+v", b)
 		}
 	})
