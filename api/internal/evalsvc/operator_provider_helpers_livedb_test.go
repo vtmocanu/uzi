@@ -15,6 +15,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/operatorkey"
+	"github.com/vtmocanu/uzi/api/internal/secretbox"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
@@ -101,6 +103,17 @@ func opLockTimeout(d string) store.PoolOption {
 	}
 }
 
+// opDefaultIsolation makes every transaction of a pool begin at the given isolation level unless it sets its own,
+// as the server's default_transaction_isolation does.
+func opDefaultIsolation(level string) store.PoolOption {
+	return func(cfg *pgxpool.Config) {
+		if cfg.ConnConfig.RuntimeParams == nil {
+			cfg.ConnConfig.RuntimeParams = map[string]string{}
+		}
+		cfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = level
+	}
+}
+
 func (e *opEnv) newUser(t *testing.T) uuid.UUID {
 	t.Helper()
 	id := uuid.New()
@@ -149,6 +162,37 @@ func (e *opEnv) newPersonalProvider(t *testing.T, owner uuid.UUID) (provider, ke
 	})
 	if err != nil {
 		t.Fatalf("insert the personal key: %v", err)
+	}
+	return p.ID, secret.ID
+}
+
+// opCodexMap maps the Codex reviewer model a cross-reviewer scenario names.
+const opCodexMap = `{"default":{"model":"codex-default"},"gpt-6-sol":{"model":"codex-review"}}`
+
+// newPersonalCodexProvider is the owner's own Codex definition at opBase with revision 1 and the owner's key for
+// it: a per-user-key reviewer beside an organization-funded Claude one. It returns the definition and the key row.
+func (e *opEnv) newPersonalCodexProvider(t *testing.T, owner uuid.UUID) (provider, key uuid.UUID) {
+	t.Helper()
+	ctx := t.Context()
+	p, err := e.q.InsertModelProvider(ctx, store.InsertModelProviderParams{OwnerUserID: owner, Name: "codex-" + uuid.NewString()[:8], Engine: "codex"})
+	if err != nil {
+		t.Fatalf("insert the personal Codex definition: %v", err)
+	}
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = e.pool.Exec(bg, `DELETE FROM user_secrets WHERE provider_id = $1`, p.ID)
+		_, _ = e.pool.Exec(bg, `DELETE FROM model_providers WHERE id = $1`, p.ID)
+	})
+	if err := e.q.InsertModelProviderRevision(ctx, store.InsertModelProviderRevisionParams{
+		ProviderID: p.ID, Revision: 1, Protocol: "openai_responses", BaseUrl: opBase, AuthStyle: "bearer", ModelMap: []byte(opCodexMap),
+	}); err != nil {
+		t.Fatalf("insert the personal Codex revision: %v", err)
+	}
+	secret, err := e.q.InsertProviderKeySecret(ctx, store.InsertProviderKeySecretParams{
+		UserID: owner, Label: p.ID.String(), Ciphertext: []byte{1}, SealedWith: "master", ProviderID: pgtype.UUID{Bytes: p.ID, Valid: true},
+	})
+	if err != nil {
+		t.Fatalf("insert the personal Codex key: %v", err)
 	}
 	return p.ID, secret.ID
 }
@@ -227,6 +271,25 @@ func (d *operatorDef) refresh() {
 }
 
 func (d *operatorDef) sealedKey() []byte { return []byte("org-gw-key-" + uuid.NewString()) }
+
+// seal replaces the custody key with one sealed under box for this definition, as the administrator's key write
+// does (the same custody row at its next key_rev), and returns the plaintext a real claim delivers. The other key
+// writes of this fixture store an opaque value no claim could open.
+func (d *operatorDef) seal(box *secretbox.Box) string {
+	d.t.Helper()
+	plain := "org-gw-key-" + uuid.NewString()
+	sealed, err := operatorkey.Seal(box, d.id, []byte(plain))
+	if err != nil {
+		d.t.Fatalf("seal the key: %v", err)
+	}
+	if _, err := d.env.q.ReplaceOperatorProviderKey(d.t.Context(), store.ReplaceOperatorProviderKeyParams{
+		ProviderID: d.id, Ciphertext: sealed, SetBy: uuid.New(),
+	}); err != nil {
+		d.t.Fatalf("replace the key with a sealed one: %v", err)
+	}
+	d.refresh()
+	return plain
+}
 
 // rotateKey is the administrator's key replace: the same custody row at a new key_rev.
 func (d *operatorDef) rotateKey() {

@@ -25,6 +25,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/forgesvc"
 	"github.com/vtmocanu/uzi/api/internal/jointoken"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
+	"github.com/vtmocanu/uzi/api/internal/operatorkey"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
@@ -61,7 +62,8 @@ func TestEvalWorkerFlowLiveDB(t *testing.T) {
 }
 
 func TestEvalGradeWorkerFlowLiveDB(t *testing.T) {
-	for _, scenario := range []string{"grade_pairwise", "grade_provider_claude", "grade_provider_codex", "grade_provider_revoked", "grade_provider_key_busy"} {
+	for _, scenario := range []string{"grade_pairwise", "grade_provider_claude", "grade_provider_codex", "grade_provider_revoked", "grade_provider_key_busy",
+		"grade_provider_operator", "grade_provider_operator_revoked"} {
 		t.Run(scenario, func(t *testing.T) { testEvalWorkerFlow(t, scenario, "completed", "") })
 	}
 	t.Run("result", func(t *testing.T) {
@@ -77,6 +79,10 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 	fixture, _, pool := cliLiveDB(t)
 	ctx := t.Context()
 	providerGrade := strings.HasPrefix(scenario, "grade_provider_")
+	// An organization-funded reviewer is a Claude definition the administrator owns, funded by a sealed custody key
+	// and granted to the owner by name; the others are the owner's own definitions with the owner's own key.
+	operatorGrade := strings.HasPrefix(scenario, "grade_provider_operator")
+	claudeProvider := scenario == "grade_provider_claude" || operatorGrade
 	pairwise := scenario == "grade_pairwise"
 	grading := providerGrade || pairwise || scenario == "grade_claim" || scenario == "grade_cancel"
 	const reviewerEndpoint = "https://reviewer.example.test"
@@ -167,34 +173,67 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 	}
 	reviewer := `{"harness":"claude","model":"opus"}`
 	var reviewerProvider, reviewerKey uuid.UUID
+	var operatorKey string
 	providerCaps := ""
 	if providerGrade {
 		engine, model, protocol := "claude", "opus", "anthropic_messages"
 		models := `{"sonnet":{"model":"gateway-sonnet"},"haiku":{"model":"gateway-haiku"},"opus":{"model":"gateway-opus"}}`
 		providerCaps = `,"claude_provider_v1"`
-		if scenario != "grade_provider_claude" {
+		if !claudeProvider {
 			engine, model, protocol = "codex", "gpt-6-sol", "openai_responses"
 			models = `{"default":{"model":"gateway-default"},"gpt-6-sol":{"model":"gateway-reviewer"}}`
 			providerCaps = `,"codex_provider_v1","codex_harness_v1","codex_runtime_v2","codex_runtime_v3","codex_custom_model_v1"`
 		}
-		provider, err := fixture.q.InsertModelProvider(ctx, store.InsertModelProviderParams{
-			OwnerUserID: owner, Name: "eval-reviewer", Engine: engine,
-		})
-		if err != nil {
-			t.Fatal(err)
+		var providerID uuid.UUID
+		if operatorGrade {
+			shared, err := fixture.q.InsertSharedOperatorModelProvider(ctx, "eval-operator-reviewer-"+uuid.NewString()[:8])
+			if err != nil {
+				t.Fatal(err)
+			}
+			providerID = shared.ID
+			t.Cleanup(func() {
+				bg := context.Background()
+				_, _ = pool.Exec(bg, `UPDATE users SET claude_provider_id=NULL, claude_provider_scope_id=NULL WHERE claude_provider_id=$1`, providerID)
+				if _, err := pool.Exec(bg, `DELETE FROM model_providers WHERE id=$1`, providerID); err != nil {
+					t.Errorf("delete the organization definition: %v", err)
+				}
+			})
+		} else {
+			provider, err := fixture.q.InsertModelProvider(ctx, store.InsertModelProviderParams{
+				OwnerUserID: owner, Name: "eval-reviewer", Engine: engine,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			providerID = provider.ID
 		}
 		if err := fixture.q.InsertModelProviderRevision(ctx, store.InsertModelProviderRevisionParams{
-			ProviderID: provider.ID, Revision: 1, Protocol: protocol, BaseUrl: reviewerEndpoint, AuthStyle: "bearer", ModelMap: []byte(models),
+			ProviderID: providerID, Revision: 1, Protocol: protocol, BaseUrl: reviewerEndpoint, AuthStyle: "bearer", ModelMap: []byte(models),
 		}); err != nil {
 			t.Fatal(err)
 		}
-		key, err := fixture.q.InsertProviderKeySecret(ctx, store.InsertProviderKeySecretParams{
-			UserID: owner, Label: "reviewer key", SealedWith: "master", Ciphertext: credential, ProviderID: pgconv.UUID(provider.ID),
-		})
-		if err != nil {
-			t.Fatal(err)
+		if operatorGrade {
+			operatorKey = "org-gw-key-" + uuid.NewString()
+			sealed, err := operatorkey.Seal(fixture.box, providerID, []byte(operatorKey))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fixture.q.InsertOperatorProviderKey(ctx, store.InsertOperatorProviderKeyParams{
+				ProviderID: providerID, Ciphertext: sealed, SetBy: uuid.New(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			cliMustExec(t, pool, `INSERT INTO model_provider_grants (provider_id, user_id) VALUES ($1, $2)`, providerID, owner)
+			reviewerProvider = providerID
+		} else {
+			key, err := fixture.q.InsertProviderKeySecret(ctx, store.InsertProviderKeySecretParams{
+				UserID: owner, Label: "reviewer key", SealedWith: "master", Ciphertext: credential, ProviderID: pgconv.UUID(providerID),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reviewerProvider, reviewerKey = providerID, key.ID
 		}
-		reviewerProvider, reviewerKey = provider.ID, key.ID
 		reviewer = fmt.Sprintf(`{"harness":%q,"model":%q,"provider":%q}`, engine, model, reviewerProvider)
 	}
 	createEval := func(key string) *httptest.ResponseRecorder {
@@ -413,7 +452,7 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 		if providerGrade {
 			register(gradeCaps + `,"eval_grade_provider_v1"]`)
 			workerPost("/runs/claim", "", http.StatusNoContent)
-			if scenario == "grade_provider_claude" {
+			if claudeProvider {
 				gradeCaps += `,"claude_provider_judge_v1"`
 			} else {
 				gradeCaps += `,"codex_provider_checker_v1"`
@@ -444,6 +483,9 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 			grade.Secrets.Provider.Revision != 1 || grade.Secrets.Provider.BaseURL != reviewerEndpoint ||
 			grade.Secrets.AnthropicOAuthToken != "" || grade.Secrets.Codex != nil || grade.EvalGrade.CodexCapability != "") {
 			t.Fatal("provider grade claim omitted or mixed its frozen authority")
+		}
+		if operatorGrade && grade.Secrets.Provider.Credential != operatorKey {
+			t.Fatal("the grade claim did not deliver the organization key sealed on the definition's custody row")
 		}
 		gradePath := "/api/worker/runs/" + grade.RunID
 		makeRequest := func(method, suffix, body string, gen int64, want int) *httptest.ResponseRecorder {
@@ -478,10 +520,14 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 			}
 			return
 		}
-		if scenario == "grade_provider_revoked" || scenario == "grade_provider_key_busy" {
-			if scenario == "grade_provider_revoked" {
+		if scenario == "grade_provider_revoked" || scenario == "grade_provider_key_busy" || scenario == "grade_provider_operator_revoked" {
+			switch scenario {
+			case "grade_provider_revoked":
 				cliMustExec(t, pool, "UPDATE user_secrets SET enablement_rev=enablement_rev+1 WHERE id=$1", reviewerKey)
-			} else {
+			case "grade_provider_operator_revoked":
+				// The grade was delivered with the key; the administrator then revokes the owner's named grant.
+				cliMustExec(t, pool, "DELETE FROM model_provider_grants WHERE provider_id=$1 AND user_id=$2", reviewerProvider, owner)
+			default:
 				tx, err := pool.Begin(ctx)
 				if err != nil {
 					t.Fatal(err)
@@ -678,6 +724,145 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 	if stillDraft.ID != occupyingDraft.ID || stillDraft.Status != "draft" {
 		t.Fatalf("spend stop changed the owner's second draft: %+v", stillDraft)
 	}
+}
+
+// TestEvalOperatorProviderOpacityLiveDB: over the public API an organization-funded definition the caller is not
+// granted is indistinguishable from a definition that does not exist. The 404 of an ungranted explicit candidate
+// provider, of an ungranted explicit reviewer provider and of a candidate that takes the caller's selected source
+// (still the definition, its grant removed) is byte-identical to the 404 of a random id, and a granted caller is
+// admitted by the very same requests.
+func TestEvalOperatorProviderOpacityLiveDB(t *testing.T) {
+	fixture, _, pool := cliLiveDB(t)
+	ctx := t.Context()
+	const reviewerEndpoint = "https://reviewer.example.test"
+	forges := forgesvc.NewWithForgeBuilder(fixture.q, fixture.box, time.Second, nil,
+		func(forge.Type, string, string, time.Duration) (forge.Forge, error) {
+			return forgetest.NewRecorder(&evalFlowForge{}), nil
+		})
+	fixture.wsvc = workersvc.New(fixture.q, fixture.box, workersvc.Params{
+		CustodyHoldLimit: defaultCustodyLimit(), ProviderAllowedBaseURLs: []string{reviewerEndpoint},
+	})
+	fixture.wsvc.SetVault(fixture.vault)
+	fixture.wsvc.SetTxBeginner(pool)
+	h := New(pool, fixture.q, fixture.cfg, fixture.box, forges, fixture.wsvc, nil, fixture.hub, fixture.settings)
+	lim := mw.NewLimiter(100, time.Minute, nil)
+	router := h.Routes(lim, lim, lim, lim, lim, lim, lim, lim, lim, lim, lim)
+
+	owner := cliSeedUser(t, pool, false)
+	ownerToken := cliMintToken(t, pool, owner, "user")
+	repo := cliSeedOwnedRepo(t, pool, owner)
+	cliMustExec(t, pool, "UPDATE users SET default_claude_model='sonnet' WHERE id=$1", owner)
+	pat, err := forges.EncryptToken("eval-forge-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliMustExec(t, pool, "UPDATE forge_connections SET token_ciphertext=$2 WHERE user_id=$1", owner, pat)
+	credential, err := fixture.box.Seal([]byte("eval-model-fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliMustExec(t, pool, `INSERT INTO user_secrets (user_id, kind, label, ciphertext, sealed_with, is_default)
+		VALUES ($1,'anthropic_token','eval credential',$2,'master',true)`, owner, credential)
+
+	shared, err := fixture.q.InsertSharedOperatorModelProvider(ctx, "eval-opaque-"+uuid.NewString()[:8])
+	if err != nil {
+		t.Fatal(err)
+	}
+	definition := shared.ID
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = pool.Exec(bg, `UPDATE users SET claude_provider_id=NULL, claude_provider_scope_id=NULL WHERE claude_provider_id=$1`, definition)
+		if _, err := pool.Exec(bg, `DELETE FROM model_providers WHERE id=$1`, definition); err != nil {
+			t.Errorf("delete the organization definition: %v", err)
+		}
+	})
+	if err := fixture.q.InsertModelProviderRevision(ctx, store.InsertModelProviderRevisionParams{
+		ProviderID: definition, Revision: 1, Protocol: "anthropic_messages", BaseUrl: reviewerEndpoint, AuthStyle: "bearer",
+		ModelMap: []byte(`{"sonnet":{"model":"gateway-sonnet"},"haiku":{"model":"gateway-haiku"},"opus":{"model":"gateway-opus"}}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := operatorkey.Seal(fixture.box, definition, []byte("org-gw-key-"+uuid.NewString()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.q.InsertOperatorProviderKey(ctx, store.InsertOperatorProviderKeyParams{
+		ProviderID: definition, Ciphertext: sealed, SetBy: uuid.New(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// vendor names no provider: with the owner's selected source cleared it takes the owner's Anthropic credential.
+	candidate := func(label, provider string) string {
+		if provider == "" {
+			return fmt.Sprintf(`{"label":%q,"harness":"claude","model":"inherit","trials":1}`, label)
+		}
+		return fmt.Sprintf(`{"label":%q,"harness":"claude","model":"sonnet","provider_id":%q,"trials":1}`, label, provider)
+	}
+	lead := func(provider string) string {
+		if provider == "" {
+			return `{"harness":"claude","model":"opus"}`
+		}
+		return fmt.Sprintf(`{"harness":"claude","model":"opus","provider":%q}`, provider)
+	}
+	post := func(a, b, reviewer string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"base_sha":%q,"idempotency_key":%q,"candidates":[%s,%s],"lead_reviewer":%s}`,
+			repo, evalFlowBase, uuid.NewString(), a, b, reviewer)
+		return bearerReqBody(router, http.MethodPost, "/api/evals", ownerToken, body)
+	}
+	notFound := func(name string, rec *httptest.ResponseRecorder) string {
+		t.Helper()
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s = %d, body = %s, want 404", name, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+	// created posts a request that must be admitted and deletes the draft again: an owner holds two at most.
+	created := func(name string, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		var view evalsvc.View
+		if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &view) != nil || view.ID == uuid.Nil {
+			t.Fatalf("%s = %d, body = %s, want 201", name, rec.Code, rec.Body.String())
+		}
+		if del := bearerReq(router, http.MethodDelete, "/api/evals/"+view.ID.String(), ownerToken); del.Code != http.StatusNoContent {
+			t.Fatalf("delete the %s draft = %d, body = %s", name, del.Code, del.Body.String())
+		}
+	}
+	checkNotFound := func(phase, random string) {
+		t.Helper()
+		missingCandidate := notFound(phase+": a random candidate provider", post(candidate("a", random), candidate("b", ""), lead("")))
+		missingReviewer := notFound(phase+": a random reviewer provider", post(candidate("a", ""), candidate("b", ""), lead(random)))
+		if missingCandidate != missingReviewer {
+			t.Fatalf("%s: the unknown-id bodies differ: %q and %q", phase, missingCandidate, missingReviewer)
+		}
+		for name, rec := range map[string]*httptest.ResponseRecorder{
+			"the operator id as a candidate provider": post(candidate("a", definition.String()), candidate("b", ""), lead("")),
+			"the operator id as the lead reviewer":    post(candidate("a", ""), candidate("b", ""), lead(definition.String())),
+		} {
+			if got := notFound(phase+": "+name, rec); got != missingCandidate {
+				t.Fatalf("%s: %s answered %q, want the body of an unknown id %q", phase, name, got, missingCandidate)
+			}
+		}
+	}
+
+	// Not granted.
+	checkNotFound("ungranted", uuid.NewString())
+
+	// Granted: the same requests, and the selected source, are admitted.
+	cliMustExec(t, pool, `INSERT INTO model_provider_grants (provider_id, user_id) VALUES ($1, $2)`, definition, owner)
+	created("granted explicit candidate", post(candidate("a", definition.String()), candidate("b", ""), lead("")))
+	created("granted explicit reviewer", post(candidate("a", ""), candidate("b", ""), lead(definition.String())))
+	cliMustExec(t, pool, "UPDATE users SET claude_provider_id=$2, claude_provider_scope_id=$3 WHERE id=$1", owner, definition, uuid.Nil)
+	created("granted selected source", post(candidate("a", ""), candidate("b", ""), lead("")))
+
+	// The grant is removed while the selection still names the definition.
+	cliMustExec(t, pool, `DELETE FROM model_provider_grants WHERE provider_id=$1 AND user_id=$2`, definition, owner)
+	random := uuid.NewString()
+	unknown := notFound("revoked: a random candidate provider", post(candidate("a", random), candidate("b", ""), lead("")))
+	if got := notFound("revoked: the selected source", post(candidate("a", ""), candidate("b", ""), lead(""))); got != unknown {
+		t.Fatalf("the revoked selected source answered %q, want the body of an unknown id %q", got, unknown)
+	}
+	checkNotFound("revoked", random)
 }
 
 func proveEvalUsageBeforeCancel(t *testing.T, pool *pgxpool.Pool, router http.Handler, evalPath, runPath, workerToken, ownerToken string) {
