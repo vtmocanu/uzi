@@ -1168,6 +1168,13 @@ in [ADR-1225](../adr/1225-structural-completion-interlock-invariants.md#addendum
   affirmative non-closing evidence can restrict without a stamp; historical
   publications receive no backfill. Pull/merge request text grants no authority.
   (AI-synced 2026-10-22)
+- Issue runs check new commit messages for a source-issue closing directive before
+  each routine checkpoint; the checkpoint is withheld only while a message-only reword
+  of a proven-unpublished range is still possible (at most 2 turns per worker session,
+  budget 6 held publishes or 30 minutes), otherwise publication proceeds with one
+  diagnostic; sinks, pauses and the done checkpoint are never held; the
+  publication-time refusal is unchanged; checkpoint refs do not close issues
+  (ADR-1225). (AI-synced 2026-12-05, #5042)
 - Refreshes re-resolve before each exact-candidate push attempt, including
   retries and transformed candidates, keep source identity stable and latch
   observed restrictions. Non-closing sources require a default-branch..candidate

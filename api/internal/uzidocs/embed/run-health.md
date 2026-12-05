@@ -331,6 +331,50 @@ only; it never stops, fails or requeues the run.
   accepted, and only if no newer trusted finding arrived after that admission. A scan
   finding alone, or the passage of time, does not clear it.
 
+### Closing directive in a commit message
+
+On an issue run, the worker checks the new commit messages for a closing directive for
+the source issue (for example `Fixes #N`; `Refs #N` is fine) before each routine
+checkpoint publish: a tick, an iteration boundary or a milestone. This is separate from
+the secret-scan hold above, and it does not raise the _publication withheld_ flag.
+
+- **Withheld only while a reword is possible.** The routine checkpoint is withheld only
+  when all of these hold: the commits a reword would rewrite were created in this worker
+  session and are proven never uploaded; the range is the tip commit, or a linear range
+  with no merges; fewer than 2 reword turns have been used in this worker session; and
+  the hold budget is not spent. The lead is then given the full SHAs to reword
+  (message only, never file contents) at its next turn boundary, or at `signal_done`.
+- **Hold budget.** The hold and the reword turns share one budget: 6 held routine
+  publishes or 30 minutes from the first hold since the last confirmed checkpoint,
+  whichever comes first. When it is spent, the withholding is lifted and a pending
+  reword loses its turn. That is a deliberate trade-off for durability: work reaches
+  origin rather than staying on the worker.
+- **Otherwise the withholding is lifted** with one feed line naming a reason class:
+  `exhausted` (both reword turns used), `inherited` (a commit to rewrite existed before
+  this worker session), `uploaded` (a commit was already uploaded), `bridge_retained`
+  (a local-only bridge checkpoint would re-add it), `unsupported_shape` (a merge, a root
+  commit, or a hit outside one linear range), `unverifiable` (the proof could not be
+  completed), `hold_budget`, `done_boundary` or `interactive`.
+- **Never held.** The done checkpoint, pause, park, hold captures, shutdown, credential
+  switch and retained-recovery uploads are never held, and a pause is never refused
+  because of a closing commit. Interactive runs are never held.
+- **Feed lines.** They carry only 12-character commit abbreviations (at most five, then
+  "and N more"), never commit message text, and never say "published". The texts are:
+  - `checkpoint publish withheld: closing_directive (N commit(s) carry a closing directive for the source issue: <shas>); the lead will be asked to reword them`
+  - `checkpoint withholding lifted for N commit(s) carrying a closing directive for the source issue (<shas>): no reword is possible (<reason>); the publication-time guard still refuses a non-closing delivery`
+  - `closing-directive reword attempts exhausted (2 of 2) for N commit(s) (<shas>); checkpoint withholding lifted; the publication-time guard still refuses a non-closing delivery` (the `exhausted` form of the lifted line)
+  - `closing-directive check could not read the new commit messages; checkpoint withholding not applied; the publication-time guard still applies`
+
+  When a checkpoint is later confirmed, the existing `checkpoint publishing recovered —
+  published to origin` line follows. It appears only then.
+- **Unchanged.** The publication-time refusal of a non-closing delivery whose history
+  contains a closing directive still applies; this hold only gives the lead a chance to
+  reword first. Checkpoint refs do not close issues.
+- **No reword turns without the snapshot.** The proof needs a start-of-session snapshot
+  of the commits already in the worker's clone, read with `git cat-file --filter`. If the
+  worker's git lacks that option (older than 2.50) or the snapshot fails, no reword turns
+  are offered: the check only posts its diagnostics and the checkpoint is not held.
+
 ## This is an early-warning aid, not a guardrail
 
 A flag never stops, kills, or requeues a run — the idle and iteration caps
