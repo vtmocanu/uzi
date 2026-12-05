@@ -441,10 +441,25 @@ ORDER BY seq DESC LIMIT 1;
 -- FENCED (PRD #4845): there is no value compare-and-swap here (the notifier drains in one
 -- goroutine), but the write is bound to the caller's anchor (@channel_id + @root_ts) and refused
 -- on an invalidated delivery, so a write racing an anchor swap cannot land on the new root.
+--
+-- The id, the ts and the digest are one fact (issue #4869): this question, on this card, showing
+-- this payload. @question_digest is the runquestion.Digest of the rendered payload, or the
+-- runquestion.NoPayloadDigest sentinel for a card that renders none.
 UPDATE slack_run_messages
-SET question_id = @question_id, question_ts = @question_ts, updated_at = now()
+SET question_id = @question_id, question_ts = @question_ts, question_digest = @question_digest,
+    updated_at = now()
 WHERE run_id = @run_id
   AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
+RETURNING *;
+
+-- name: ClearSlackRunQuestionIf :one
+-- Retires the recorded question card (issue #4869): compare-and-swap on the shown card, fenced like
+-- SetSlackRunQuestion. No row = the anchor moved, was invalidated, or another pass already cleared it.
+UPDATE slack_run_messages
+SET question_id = NULL, question_ts = NULL, question_digest = NULL, updated_at = now()
+WHERE run_id = @run_id AND channel_id = @channel_id AND root_ts = @root_ts
+  AND delivery_invalidated_at IS NULL
+  AND question_id = @question_id::text AND question_ts = @question_ts::text
 RETURNING *;
 
 -- name: ClearSlackRunGateIf :one
@@ -493,7 +508,7 @@ RETURNING *;
 -- Replace an invalidated anchor with a fresh root (PRD #4845). Requires the OLD coordinates AND
 -- delivery_invalidated_at IS NOT NULL, so a live anchor is never repointed. Installs the new
 -- channel/root and render metadata, and resets everything bound to the old message: the gate
--- (ts, state, generation, revision, close-pending, claim columns), the question anchor and the card check time,
+-- (ts, state, generation, revision, close-pending, claim columns), the question anchor (id, ts and digest) and the card check time,
 -- and clears the invalidation. Keeps what describes the RUN rather than the message:
 -- milestones_notified_completed, limit_paused_at, park_kind, park_suppressed_at (PRD #4849) and status_ts,
 -- and gate_decided_revision (a decision already recorded for a gate revision must survive the move, so the replacement
@@ -507,7 +522,7 @@ SET channel_id = @new_channel_id, root_ts = @new_root_ts,
     card_rendered_status = sqlc.narg('card_rendered_status'), card_final_at = sqlc.narg('card_final_at'),
     card_checked_at = NULL,
     gate_ts = NULL, gate_state = NULL, gate_generation = NULL, gate_revision = NULL,
-    gate_close_pending = false, question_id = NULL, question_ts = NULL,
+    gate_close_pending = false, question_id = NULL, question_ts = NULL, question_digest = NULL,
     gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
     delivery_invalidated_at = NULL, updated_at = now()
 WHERE run_id = @run_id AND channel_id = @old_channel_id AND root_ts = @old_root_ts
@@ -607,8 +622,9 @@ LIMIT 200;
 --                 revision reads as 0, so a swapped or legacy anchor with no gate card is selected),
 --                 unless that revision is already decided (gate_decided_revision), a newer
 --                 question than the anchor's, a pending gate close, a gate claim older than 30
---                 seconds (a crashed writer's claim, for the reconciler), or a gate card left open
---                 after the run left awaiting_approval.
+--                 seconds (a crashed writer's claim, for the reconciler), a gate card left open
+--                 after the run left awaiting_approval, or a question card recorded with no digest
+--                 (legacy, pre-#4869), which is untrusted and re-carded by handleQuestion.
 --   status_changed the rendered `status|health` differs from the run's (as opposed to telemetry-only
 --                 drift: a newer last_seq or the 10-minute re-check), so the caller marks at status
 --                 priority only for a real change.
@@ -648,7 +664,9 @@ WITH picked AS MATERIALIZED (
                          OR r.gate_revision > COALESCE(m2.gate_revision, 0))
                     AND (m2.gate_decided_revision IS NULL OR r.gate_revision > m2.gate_decided_revision))
                 OR (r.status = 'awaiting_input' AND COALESCE(lq.id, '') <> ''
-                    AND lq.id IS DISTINCT FROM m2.question_id)) AS needs_thread,
+                    AND lq.id IS DISTINCT FROM m2.question_id)
+                OR (r.status = 'awaiting_input' AND m2.question_id IS NOT NULL
+                    AND m2.question_ts IS NOT NULL AND m2.question_digest IS NULL)) AS needs_thread,
                (m2.card_rendered_status IS DISTINCT FROM (r.status || '|' || r.health)) AS status_changed
     ) f
     WHERE m2.run_id = ANY (ARRAY(SELECT r0.id FROM runs r0

@@ -41,6 +41,9 @@ const (
 	editClose
 	// editQuestion: a question card; the anchor must still name this question ts and id.
 	editQuestion
+	// editQuestionRetired: the question card the anchor named before a changed same-id payload
+	// cleared it; the anchor must no longer name this ts (it is NULL or a newer card).
+	editQuestionRetired
 )
 
 // editOutcome is what an edit did.
@@ -106,6 +109,8 @@ func (op editOp) holds(fresh store.SlackRunMessage) bool {
 	case editQuestion:
 		return fresh.QuestionTs.Valid && fresh.QuestionTs.String == op.TS &&
 			fresh.QuestionID.Valid && fresh.QuestionID.String == op.QuestionID
+	case editQuestionRetired:
+		return !fresh.QuestionTs.Valid || fresh.QuestionTs.String != op.TS
 	}
 	return false
 }

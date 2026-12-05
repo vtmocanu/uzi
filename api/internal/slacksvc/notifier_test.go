@@ -71,9 +71,10 @@ type fakeNotifStore struct {
 	// PRD #88 M3: the latest kind='question' payload and the anchor write recording
 	// which question the thread already carries. A nil question with no error models
 	// "no row" the way the generated :one query surfaces it.
-	question    []byte
-	questionErr error
-	questionSet []store.SetSlackRunQuestionParams
+	question        []byte
+	questionErr     error
+	questionSet     []store.SetSlackRunQuestionParams
+	questionCleared []store.ClearSlackRunQuestionIfParams
 	// PRD #122 M4: the milestone thread-line dedup writes. Each SetSlackRunMilestoneNotified
 	// call is captured so a test can assert the advanced count was recorded (or that a
 	// deduped/no-milestone report recorded nothing).
@@ -282,7 +283,18 @@ func (f *fakeNotifStore) GetLatestRunQuestion(context.Context, uuid.UUID) ([]byt
 }
 func (f *fakeNotifStore) SetSlackRunQuestion(_ context.Context, arg store.SetSlackRunQuestionParams) (store.SlackRunMessage, error) {
 	f.questionSet = append(f.questionSet, arg)
-	return store.SlackRunMessage{RunID: arg.RunID, QuestionID: arg.QuestionID}, nil
+	f.msg.QuestionID, f.msg.QuestionTs, f.msg.QuestionDigest = arg.QuestionID, arg.QuestionTs, arg.QuestionDigest
+	return store.SlackRunMessage{RunID: arg.RunID, QuestionID: arg.QuestionID, QuestionTs: arg.QuestionTs, QuestionDigest: arg.QuestionDigest}, nil
+}
+func (f *fakeNotifStore) ClearSlackRunQuestionIf(_ context.Context, arg store.ClearSlackRunQuestionIfParams) (store.SlackRunMessage, error) {
+	f.questionCleared = append(f.questionCleared, arg)
+	m := f.msg
+	if m.ChannelID != arg.ChannelID || m.RootTs != arg.RootTs || m.DeliveryInvalidatedAt.Valid ||
+		!m.QuestionID.Valid || m.QuestionID.String != arg.QuestionID || !m.QuestionTs.Valid || m.QuestionTs.String != arg.QuestionTs {
+		return store.SlackRunMessage{}, pgx.ErrNoRows
+	}
+	f.msg.QuestionID, f.msg.QuestionTs, f.msg.QuestionDigest = pgtype.Text{}, pgtype.Text{}, pgtype.Text{}
+	return f.msg, nil
 }
 func (f *fakeNotifStore) SetSlackRunMilestoneNotified(_ context.Context, arg store.SetSlackRunMilestoneNotifiedParams) (store.SlackRunMessage, error) {
 	f.milestoneSet = append(f.milestoneSet, arg)

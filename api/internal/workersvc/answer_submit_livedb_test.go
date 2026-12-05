@@ -235,6 +235,18 @@ func (a *answerFix) anchor(t *testing.T, channel, root, questionTS, questionID s
 	a.exec(`UPDATE slack_run_messages SET question_ts = $2, question_id = $3 WHERE run_id = $1`, a.run, questionTS, questionID)
 }
 
+// anchorDigest is anchor plus the digest the recorded question card carries (a hex digest, the
+// runquestion.NoPayloadDigest sentinel, or "" for a legacy NULL).
+func (a *answerFix) anchorDigest(t *testing.T, channel, root, questionTS, questionID, digest string) {
+	t.Helper()
+	a.anchor(t, channel, root, questionTS, questionID)
+	if digest == "" {
+		a.exec(`UPDATE slack_run_messages SET question_digest = NULL WHERE run_id = $1`, a.run)
+		return
+	}
+	a.exec(`UPDATE slack_run_messages SET question_digest = $2 WHERE run_id = $1`, a.run, digest)
+}
+
 // question stores a kind='question' run message at seq, as the worker's flush does.
 func (a *answerFix) question(t *testing.T, seq int, p runquestion.Payload) {
 	t.Helper()
@@ -263,7 +275,7 @@ func TestSlackAnswerDigestPreconditionLiveDB(t *testing.T) {
 
 	t.Run("a re-park with reordered options refuses the old digest", func(t *testing.T) {
 		a := newAnswerFix(t, qid)
-		a.anchor(t, ch, root, qts, qid)
+		a.anchorDigest(t, ch, root, qts, qid, runquestion.Digest(seen))
 		a.question(t, 1, seen)
 		a.question(t, 2, reordered) // the resumed run re-parked the SAME id
 		if err := submit(a, runquestion.Digest(seen)); !errors.Is(err, ErrAnswerCardReplaced) {
@@ -274,7 +286,7 @@ func TestSlackAnswerDigestPreconditionLiveDB(t *testing.T) {
 
 	t.Run("an unchanged payload accepts its digest", func(t *testing.T) {
 		a := newAnswerFix(t, qid)
-		a.anchor(t, ch, root, qts, qid)
+		a.anchorDigest(t, ch, root, qts, qid, runquestion.Digest(seen))
 		a.question(t, 1, seen)
 		if err := submit(a, runquestion.Digest(seen)); err != nil {
 			t.Fatalf("matching digest = %v, want success", err)
@@ -284,9 +296,66 @@ func TestSlackAnswerDigestPreconditionLiveDB(t *testing.T) {
 
 	t.Run("no stored question refuses a digest", func(t *testing.T) {
 		a := newAnswerFix(t, qid)
-		a.anchor(t, ch, root, qts, qid)
+		a.anchorDigest(t, ch, root, qts, qid, runquestion.Digest(seen))
 		if err := submit(a, runquestion.Digest(seen)); !errors.Is(err, ErrAnswerCardReplaced) {
 			t.Fatalf("no question = %v, want ErrAnswerCardReplaced", err)
+		}
+		a.wantCounts(t, qid, 0, 0)
+	})
+
+	// Issue #4869: the anchor's recorded digest binds the answer to the payload the card showed.
+	t.Run("a recorded digest different from the passed one refuses", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		a.anchorDigest(t, ch, root, qts, qid, runquestion.Digest(reordered)) // the card showed another payload
+		a.question(t, 1, seen)                                               // the passed digest equals the latest
+		if err := submit(a, runquestion.Digest(seen)); !errors.Is(err, ErrAnswerCardReplaced) {
+			t.Fatalf("row digest != passed digest = %v, want ErrAnswerCardReplaced", err)
+		}
+		a.wantCounts(t, qid, 0, 0)
+	})
+
+	t.Run("a no-payload card refuses the sentinel itself in record-only mode", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		a.anchorDigest(t, ch, root, qts, qid, runquestion.NoPayloadDigest)
+		a.question(t, 1, seen)
+		_, err := a.svc.SubmitAnswers(a.ctx, a.userID, a.run, qid, []string{"redis"}, AnswerOptions{
+			Mode: AnswerRecordOnly, Precondition: SlackAnswerAnchorPrecondition(ch, root, qts, qid, runquestion.NoPayloadDigest),
+		})
+		if !errors.Is(err, ErrAnswerCardReplaced) {
+			t.Fatalf("sentinel passed against a sentinel row = %v, want ErrAnswerCardReplaced", err)
+		}
+		a.wantCounts(t, qid, 0, 0)
+	})
+
+	t.Run("a no-payload card refuses a real digest in record-only mode", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		a.anchorDigest(t, ch, root, qts, qid, runquestion.NoPayloadDigest)
+		a.question(t, 1, seen)
+		_, err := a.svc.SubmitAnswers(a.ctx, a.userID, a.run, qid, []string{"redis"}, AnswerOptions{
+			Mode: AnswerRecordOnly, Precondition: SlackAnswerAnchorPrecondition(ch, root, qts, qid, runquestion.Digest(seen)),
+		})
+		if !errors.Is(err, ErrAnswerCardReplaced) {
+			t.Fatalf("sentinel row = %v, want ErrAnswerCardReplaced", err)
+		}
+		a.wantCounts(t, qid, 0, 0)
+	})
+
+	t.Run("a matching recorded digest still refuses when the latest payload differs", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		a.anchorDigest(t, ch, root, qts, qid, runquestion.Digest(seen))
+		a.question(t, 1, reordered) // row == passed, but the newest stored payload is another one
+		if err := submit(a, runquestion.Digest(seen)); !errors.Is(err, ErrAnswerCardReplaced) {
+			t.Fatalf("latest payload differs = %v, want ErrAnswerCardReplaced", err)
+		}
+		a.wantCounts(t, qid, 0, 0)
+	})
+
+	t.Run("a legacy NULL recorded digest refuses a passed digest", func(t *testing.T) {
+		a := newAnswerFix(t, qid)
+		a.anchorDigest(t, ch, root, qts, qid, "")
+		a.question(t, 1, seen)
+		if err := submit(a, runquestion.Digest(seen)); !errors.Is(err, ErrAnswerCardReplaced) {
+			t.Fatalf("NULL row digest = %v, want ErrAnswerCardReplaced", err)
 		}
 		a.wantCounts(t, qid, 0, 0)
 	})
