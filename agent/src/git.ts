@@ -1788,6 +1788,38 @@ const BRIDGE_MAX_EXTRA_PARENTS = 8;
 // tracking namespace, never commingled with the bare's heads); pushBranch then pushes
 // FROM this ref to origin's refs/heads/<branch>. The worker owns its bare, so this ref
 // is worker-controlled and read only by worker-side git on gitEnv.
+/** issue #5042 — a sorted index of commit object ids (20-byte entries) with binary-search lookup. */
+export interface CommitObjectIndex {
+  readonly size: number;
+  has(sha40: string): boolean;
+}
+
+/** issue #5042 — the rewrite range of closing-directive hits (see GitCache.closingRewriteRange). */
+export type ClosingRewriteRange =
+  | { shape: "tip"; commits: [string] }
+  | { shape: "linear"; base: string; commits: string[] }
+  | { shape: "unsupported" };
+
+function makeCommitObjectIndex(sorted: Buffer): CommitObjectIndex {
+  const size = sorted.length / 20;
+  return {
+    size,
+    has(sha40: string): boolean {
+      if (!SHA40_RE.test(sha40)) return false;
+      const key = Buffer.from(sha40, "hex");
+      let lo = 0;
+      let hi = size - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const cmp = Buffer.compare(sorted.subarray(mid * 20, mid * 20 + 20), key);
+        if (cmp === 0) return true;
+        if (cmp < 0) lo = mid + 1; else hi = mid - 1;
+      }
+      return false;
+    },
+  };
+}
+
 const RUNNER_TRACKING_PREFIX = "refs/uzi-runner/";
 function runnerTrackingRef(branch: string): string {
   return `${RUNNER_TRACKING_PREFIX}${branch}`;
@@ -24369,46 +24401,262 @@ export class GitCache {
     try {
       if (!SHA40_RE.test(tip)) return null;
       const baseRef = await this.defaultBranchRef(barePath);
-      // Read through the same hardened view verifyRecoveryClosure uses: replacement refs, grafts, a
-      // shallow file and lazy fetches must not change which commits or messages this reads.
-      const env = { ...gitEnv(), GIT_NO_REPLACE_OBJECTS: "1", GIT_SHALLOW_FILE: "/dev/null", GIT_GRAFT_FILE: "/dev/null",
-        GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "none" };
-      const read = async (args: string[], input?: string): Promise<string> =>
-        (await this.execScoped("git", withDir(barePath, ["--no-replace-objects", ...args]),
-          { env, timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER, ...(input === undefined ? {} : { input }) })).stdout;
-      // git re-encodes `--format` output to UTF-8, and a non-UTF-8 `encoding` header can blank or
-      // garble `%B`, so the `%e` refusal below is the gate: never drop it as redundant. `--format`
-      // output under `--encoding=none` is still not the raw message bytes. `%e` is git's own
-      // per-commit reading of that header (empty when absent), so no framing can be forged in a
-      // message to hide it. `-z` with %x00 between fields yields a flat NUL-delimited stream of
-      // (sha, encoding, message) triples. A commit OBJECT can still carry a NUL inside its message
-      // (git hash-object --literally writes one, and %B stops printing at it), which would hide the
-      // text after it; a literal NUL is written as a \u escape (never a raw control byte in source).
-      const out = await read(["log", "--encoding=none", "-z", "--format=%H%x00%e%x00%B", `${baseRef}..${tip}`]);
-      const tokens = out.split("\u0000");
-      // The trailing NUL from `-z` leaves one empty final token.
-      if (tokens.pop() !== "") return null;
-      if (tokens.length % 3 !== 0) return null;
-      const commits: { sha: string; message: string }[] = [];
-      for (let i = 0; i < tokens.length; i += 3) {
-        const sha = tokens[i]!;
-        if (!SHA40_RE.test(sha)) return null;
-        // A declared non-UTF-8 encoding means the message bytes are not text we can scan: refuse.
-        const enc = tokens[i + 1]!.trim();
-        if (enc !== "" && !/^utf-?8$/i.test(enc)) return null;
-        commits.push({ sha, message: tokens[i + 2]! });
-      }
-      // Read each commit object raw: a NUL in its bytes would hide the message text after it from
-      // %B, so fail closed. `cat-file commit` exits non-zero on a missing object, and the content
-      // must open with a tree header; `cat-file --batch` instead answers `<sha> missing` with exit 0,
-      // which a NUL-only check would accept as clean.
-      for (const { sha } of commits) {
-        const raw = await read(["cat-file", "commit", sha]);
-        if (!/^tree [0-9a-f]{40}\n/.test(raw) || raw.includes("\u0000")) return null;
-      }
-      return commits;
+      return await this.readCommitMessages(barePath, ["log", "--encoding=none", "-z", "--format=%H%x00%e%x00%B", `${baseRef}..${tip}`],
+        () => GIT_TIMEOUT_MS);
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * issue #5042 — the commit messages of the not-yet-uploaded range of a checkpoint tip: commits
+   * reachable from `tip` and from neither the default ref nor any of `excludes`. Same hardened read
+   * as {@link publishedCommitMessages}. Excludes that are not 40-hex or do not resolve to a commit
+   * are dropped (which only widens the range). Every git read is bounded by `deadlineAt`, and
+   * `signal` plus the deadline are checked before each raw commit read. Returns null on any failure
+   * or a missed deadline (callers treat null as "could not read"); a checkpoint-boundary failure and
+   * an abort are rethrown.
+   */
+  async closingScanMessages(
+    barePath: string,
+    tip: string,
+    excludes: readonly string[],
+    opts: { deadlineAt: number; signal?: AbortSignal },
+  ): Promise<{ sha: string; message: string }[] | null> {
+    try {
+      if (!SHA40_RE.test(tip)) return null;
+      this.assertScanBudget(opts);
+      const baseRef = await this.defaultBranchRef(barePath);
+      const kept: string[] = [];
+      for (const x of new Set(excludes)) {
+        this.assertScanBudget(opts);
+        if (SHA40_RE.test(x) && await this.revParse(barePath, `${x}^{commit}`) === x) kept.push(x);
+      }
+      return await this.readCommitMessages(
+        barePath,
+        ["log", "--encoding=none", "-z", "--format=%H%x00%e%x00%B", tip, "--not", baseRef, ...kept, "--"],
+        () => Math.max(1, opts.deadlineAt - Date.now()),
+        () => this.assertScanBudget(opts),
+      );
+    } catch (err) {
+      if (this.isScanRethrow(err, opts.signal)) throw err;
+      return null;
+    }
+  }
+
+  private assertScanBudget(opts: { deadlineAt: number; signal?: AbortSignal }): void {
+    if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("aborted");
+    if (Date.now() >= opts.deadlineAt) throw new Error("closing scan deadline passed");
+  }
+
+  private isScanRethrow(err: unknown, signal?: AbortSignal): boolean {
+    return signal?.aborted === true || isCheckpointBoundaryFailure(err) || err instanceof GitBoundaryAbortError ||
+      (err as { name?: unknown } | null)?.name === "AbortError";
+  }
+
+  /**
+   * The shared hardened reader behind publishedCommitMessages and closingScanMessages. `logArgs`
+   * is the full `git log -z --format=%H%x00%e%x00%B` argv. Returns null for an unreadable commit
+   * (non-UTF-8 encoding, NUL in the object, malformed output); git failures throw.
+   */
+  private async readCommitMessages(
+    barePath: string,
+    logArgs: string[],
+    timeout: () => number,
+    beforeEach?: () => void,
+  ): Promise<{ sha: string; message: string }[] | null> {
+    // Read through the same hardened view verifyRecoveryClosure uses: replacement refs, grafts, a
+    // shallow file and lazy fetches must not change which commits or messages this reads.
+    const env = { ...gitEnv(), GIT_NO_REPLACE_OBJECTS: "1", GIT_SHALLOW_FILE: "/dev/null", GIT_GRAFT_FILE: "/dev/null",
+      GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "none" };
+    const read = async (args: string[], input?: string): Promise<string> =>
+      (await this.execScoped("git", withDir(barePath, ["--no-replace-objects", ...args]),
+        { env, timeout: timeout(), maxBuffer: GIT_MAX_BUFFER, ...(input === undefined ? {} : { input }) })).stdout;
+    // git re-encodes `--format` output to UTF-8, and a non-UTF-8 `encoding` header can blank or
+    // garble `%B`, so the `%e` refusal below is the gate: never drop it as redundant. `--format`
+    // output under `--encoding=none` is still not the raw message bytes. `%e` is git's own
+    // per-commit reading of that header (empty when absent), so no framing can be forged in a
+    // message to hide it. `-z` with %x00 between fields yields a flat NUL-delimited stream of
+    // (sha, encoding, message) triples. A commit OBJECT can still carry a NUL inside its message
+    // (git hash-object --literally writes one, and %B stops printing at it), which would hide the
+    // text after it; a literal NUL is written as a \u escape (never a raw control byte in source).
+    const out = await read(logArgs);
+    const tokens = out.split("\u0000");
+    // The trailing NUL from `-z` leaves one empty final token.
+    if (tokens.pop() !== "") return null;
+    if (tokens.length % 3 !== 0) return null;
+    const commits: { sha: string; message: string }[] = [];
+    for (let i = 0; i < tokens.length; i += 3) {
+      const sha = tokens[i]!;
+      if (!SHA40_RE.test(sha)) return null;
+      // A declared non-UTF-8 encoding means the message bytes are not text we can scan: refuse.
+      const enc = tokens[i + 1]!.trim();
+      if (enc !== "" && !/^utf-?8$/i.test(enc)) return null;
+      commits.push({ sha, message: tokens[i + 2]! });
+    }
+    // Read each commit object raw: a NUL in its bytes would hide the message text after it from
+    // %B, so fail closed. `cat-file commit` exits non-zero on a missing object, and the content
+    // must open with a tree header; `cat-file --batch` instead answers `<sha> missing` with exit 0,
+    // which a NUL-only check would accept as clean.
+    for (const { sha } of commits) {
+      beforeEach?.();
+      const raw = await read(["cat-file", "commit", sha]);
+      if (!/^tree [0-9a-f]{40}\n/.test(raw) || raw.includes("\u0000")) return null;
+    }
+    return commits;
+  }
+
+  /**
+   * issue #5042 — the pack floor a checkpoint of `tip` on `branch` would exclude (origin's branch
+   * when present, else the merge base with the default), resolved to a 40-hex commit. Null when it
+   * does not resolve. A checkpoint-boundary failure is rethrown.
+   */
+  async packFloorFor(barePath: string, branch: string, tip: string): Promise<string | null> {
+    try {
+      if (!SHA40_RE.test(tip)) return null;
+      const ref = await this.checkpointExcludeRef(barePath, branch, tip);
+      return await this.revParse(barePath, `${ref}^{commit}`);
+    } catch (err) {
+      if (isCheckpointBoundaryFailure(err)) throw err;
+      return null;
+    }
+  }
+
+  /**
+   * issue #5042 — every commit object the run clone can see (its own and its alternates), as a
+   * sorted index of 20-byte object ids, read as the runner uid. Null on any failure: git without
+   * `cat-file --filter`, a timeout, output over the buffer limit or a line that is not a SHA-1.
+   */
+  async commitObjectSnapshot(clonePath: string, opts: { timeoutMs?: number } = {}): Promise<CommitObjectIndex | null> {
+    try {
+      const out = await this.runGitAsRunner(clonePath, [
+        "cat-file", "--batch-all-objects", "--batch-check=%(objectname)", "--filter=object:type=commit", "--unordered",
+      ], { timeoutMs: opts.timeoutMs ?? 60_000, env: { ...NO_REPLACE_ENV, GIT_ALLOW_PROTOCOL: RUNNER_GIT_NO_PROTOCOL } });
+      const lines = out.split("\n");
+      if (lines.pop() !== "" && out !== "") return null;
+      const oids = Buffer.alloc(lines.length * 20);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!;
+        if (!SHA40_RE.test(line)) return null;
+        Buffer.from(line, "hex").copy(oids, i * 20);
+      }
+      const entries: Buffer[] = [];
+      for (let i = 0; i < lines.length; i++) entries.push(oids.subarray(i * 20, i * 20 + 20));
+      entries.sort(Buffer.compare);
+      return makeCommitObjectIndex(Buffer.concat(entries));
+    } catch (err) {
+      if (isCheckpointBoundaryFailure(err)) throw err;
+      return null;
+    }
+  }
+
+  /** A hardened bare-repo git read bounded by `deadlineAt` and `signal` (see closingScanMessages). */
+  private async budgetedBareGit(barePath: string, args: string[], opts: { deadlineAt: number; signal?: AbortSignal }): Promise<string> {
+    this.assertScanBudget(opts);
+    const env = { ...gitEnv(), GIT_NO_REPLACE_OBJECTS: "1", GIT_SHALLOW_FILE: "/dev/null", GIT_GRAFT_FILE: "/dev/null",
+      GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "none" };
+    return (await this.execScoped("git", withDir(barePath, ["--no-replace-objects", ...args]),
+      { env, timeout: Math.max(1, opts.deadlineAt - Date.now()), maxBuffer: GIT_MAX_BUFFER })).stdout;
+  }
+
+  private async budgetedResolveCommit(barePath: string, rev: string, opts: { deadlineAt: number; signal?: AbortSignal }): Promise<string | null> {
+    this.assertScanBudget(opts);
+    try {
+      const out = (await this.budgetedBareGit(barePath, ["rev-parse", "--verify", "--quiet", `${rev}^{commit}`], opts)).trim();
+      return SHA40_RE.test(out) ? out : null;
+    } catch (err) {
+      // `--verify --quiet` exits 1 for an object that is not there: that is "does not resolve".
+      if (this.isScanRethrow(err, opts.signal) || (err as { code?: unknown } | null)?.code !== 1) throw err;
+      return null;
+    }
+  }
+
+  /**
+   * issue #5042 — the rewrite range of the closing-directive `hits` under `tip`. Tip-only when every
+   * hit is `tip`; linear when the first parents of the hits share a merge base, no hit is a root,
+   * no merge lies in `base..tip` and every hit is in that range (commits oldest first, clean
+   * descendants included); otherwise `unsupported`. Null when git cannot answer (fail closed).
+   */
+  async closingRewriteRange(
+    barePath: string,
+    tip: string,
+    hits: readonly string[],
+    opts: { deadlineAt: number; signal?: AbortSignal },
+  ): Promise<ClosingRewriteRange | null> {
+    try {
+      const unique = [...new Set(hits)];
+      if (!SHA40_RE.test(tip) || unique.length === 0 || !unique.every((h) => SHA40_RE.test(h))) return null;
+      if (unique.length === 1 && unique[0] === tip) return { shape: "tip", commits: [tip] };
+      const parents: string[] = [];
+      for (const hit of unique) {
+        const fields = (await this.budgetedBareGit(barePath, ["rev-list", "--parents", "-n", "1", hit, "--"], opts)).trim().split(" ");
+        if (fields[0] !== hit || !fields.slice(1).every((p) => SHA40_RE.test(p))) return null;
+        if (fields.length === 1) return { shape: "unsupported" };
+        parents.push(fields[1]!);
+      }
+      let base: string;
+      try {
+        base = (await this.budgetedBareGit(barePath, ["merge-base", "--octopus", ...new Set(parents)], opts)).trim();
+      } catch (err) {
+        if (this.isScanRethrow(err, opts.signal)) throw err;
+        return { shape: "unsupported" };
+      }
+      if (!SHA40_RE.test(base)) return { shape: "unsupported" };
+      const merges = await this.budgetedBareGit(barePath, ["rev-list", "--merges", `${base}..${tip}`, "--"], opts);
+      if (merges.trim() !== "") return { shape: "unsupported" };
+      const commits = (await this.budgetedBareGit(barePath, ["rev-list", "--reverse", `${base}..${tip}`, "--"], opts))
+        .split("\n").filter((l) => l !== "");
+      if (!commits.every((c) => SHA40_RE.test(c))) return null;
+      const inRange = new Set(commits);
+      if (!unique.every((h) => inRange.has(h))) return { shape: "unsupported" };
+      return { shape: "linear", base, commits };
+    } catch (err) {
+      if (this.isScanRethrow(err, opts.signal)) throw err;
+      return null;
+    }
+  }
+
+  /**
+   * issue #5042 — prove that exactly the commits in `expected` are unpublished: in the bare,
+   * `rev-list tip ^base --not <uploadedTips> [bridgeFloor] --exclude=<each excludeRefs pattern> --all`
+   * must list `expected` and nothing else (as a set). Every uploaded tip and the bridge floor must
+   * resolve to a commit, else the proof fails closed with `uploaded`. When only the bridge floor
+   * keeps commits out of the listing the reason is `bridge_retained`. A git failure or a missed
+   * deadline is `unverifiable`; a checkpoint-boundary failure and an abort are rethrown.
+   */
+  async unpublishedRangeProof(barePath: string, opts: {
+    tip: string; base: string; expected: readonly string[]; uploadedTips: readonly string[];
+    bridgeFloor?: string; excludeRefs: readonly string[]; deadlineAt: number; signal?: AbortSignal;
+  }): Promise<{ ok: true } | { ok: false; reason: "uploaded" | "bridge_retained" | "unverifiable" }> {
+    try {
+      if (!SHA40_RE.test(opts.tip) || !SHA40_RE.test(opts.base) || !opts.expected.every((c) => SHA40_RE.test(c))) {
+        return { ok: false, reason: "unverifiable" };
+      }
+      const uploaded: string[] = [];
+      for (const t of new Set(opts.uploadedTips)) {
+        const sha = SHA40_RE.test(t) ? await this.budgetedResolveCommit(barePath, t, opts) : null;
+        if (sha === null) return { ok: false, reason: "uploaded" };
+        uploaded.push(sha);
+      }
+      let bridge: string | undefined;
+      if (opts.bridgeFloor !== undefined) {
+        const sha = SHA40_RE.test(opts.bridgeFloor) ? await this.budgetedResolveCommit(barePath, opts.bridgeFloor, opts) : null;
+        if (sha === null) return { ok: false, reason: "uploaded" };
+        bridge = sha;
+      }
+      const want = [...new Set(opts.expected)].sort();
+      const list = async (negatives: string[]): Promise<string[]> =>
+        (await this.budgetedBareGit(barePath, [
+          "rev-list", opts.tip, `^${opts.base}`, "--not", ...negatives,
+          ...opts.excludeRefs.map((p) => `--exclude=${p}`), "--all", "--",
+        ], opts)).split("\n").filter((l) => l !== "").sort();
+      const same = (got: string[]) => got.length === want.length && got.every((c, i) => c === want[i]);
+      if (same(await list([...uploaded, ...(bridge === undefined ? [] : [bridge])]))) return { ok: true };
+      if (bridge !== undefined && same(await list(uploaded))) return { ok: false, reason: "bridge_retained" };
+      return { ok: false, reason: "uploaded" };
+    } catch (err) {
+      if (this.isScanRethrow(err, opts.signal)) throw err;
+      return { ok: false, reason: "unverifiable" };
     }
   }
 
