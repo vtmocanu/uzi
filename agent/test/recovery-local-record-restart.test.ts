@@ -231,8 +231,10 @@ async function runChild(w: World, action: ChildSpec["action"], killAt?: KillAt, 
   children.add(child);
   let stderr = "";
   child.stderr!.on("data", (chunk: Buffer) => { if (stderr.length < 8000) stderr += chunk.toString("utf8"); });
+  const stderrClosed = new Promise<void>(resolve => child.stderr!.once("close", () => resolve()));
   const exited = waitExit(child);
   const deadline = Date.now() + (killAt ? SEAM_WAIT_MS : CHILD_WALL_MS);
+  let endedBeforeKill = false;
   if (killAt) {
     let ended = false;
     void exited.then(() => { ended = true; });
@@ -242,6 +244,7 @@ async function runChild(w: World, action: ChildSpec["action"], killAt?: KillAt, 
       await sleep(25);
     }
     assert.equal(fsSync.readFileSync(spec.marker, "utf8"), killAt);
+    endedBeforeKill = ended;
     assert.equal(child.kill("SIGKILL"), true);
   } else {
     const timer = setTimeout(() => child.kill("SIGKILL"), CHILD_WALL_MS);
@@ -250,8 +253,14 @@ async function runChild(w: World, action: ChildSpec["action"], killAt?: KillAt, 
   const exit = await exited;
   assert.equal(gone(child.pid!), true, "the child process is gone");
   children.delete(child);
-  if (killAt) assert.equal(exit.signal, "SIGKILL", "the worker died by SIGKILL, not a cooperative exit");
-  else assert.deepEqual(exit, { code: 0, signal: null }, stderr);
+  if (killAt && exit.signal !== "SIGKILL") {
+    // issue #5043: name how the child ended. stderr is a bounded capture (the collector stops at its limit), read
+    // after the pipe closes or a 2 s wait; exitedBeforeKill is whether the parent had observed the exit before its kill.
+    await Promise.race([stderrClosed, sleep(2_000)]);
+    assert.fail(`the worker died by SIGKILL, not a cooperative exit: code=${exit.code} signal=${exit.signal} ` +
+      `exitedBeforeKill=${endedBeforeKill} stderr=${JSON.stringify(stderr)}`);
+  }
+  if (!killAt) assert.deepEqual(exit, { code: 0, signal: null }, stderr);
   let result: { described?: Described; stale?: Resolved; resolved?: Resolved; steps?: string[] } = {};
   try { result = JSON.parse(fsSync.readFileSync(spec.result, "utf8")); } catch { /* a killed child may not have described yet */ }
   return { ...result, exit, stderr };
