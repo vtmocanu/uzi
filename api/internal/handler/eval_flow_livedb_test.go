@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -281,7 +282,17 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 				t.Fatalf("remaining trial was not stopped: %+v", trial)
 			}
 		}
-		if err := restarted.Maintain(ctx); err != nil {
+		if err := evalsvctest.MaintainUntil(ctx, restarted.Maintain, func(ctx context.Context) (bool, error) {
+			current, err := restarted.Get(ctx, owner, draft.ID)
+			if err != nil {
+				return false, err
+			}
+			if current.Status != after.Status || current.FailureReason != after.FailureReason ||
+				!reflect.DeepEqual(current.Trials, after.Trials) {
+				return false, fmt.Errorf("maintenance changed the invalidated eval: before=%+v after=%+v", after, current)
+			}
+			return true, nil
+		}); err != nil {
 			t.Fatal(err)
 		}
 		workerPost("/runs/claim", "", http.StatusNoContent)
