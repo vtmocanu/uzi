@@ -185,6 +185,18 @@ var (
 	ErrAnswerCardReplaced = errors.New("slack: the question card was replaced")
 )
 
+// AnswerTotalTooLongError is ErrAnswerInvalid for the one rejection whose cause the modal can
+// name: the answers together exceed the per-submission limit (workersvc.AnswerTotalTooLongError).
+// Total and Limit are in runes.
+type AnswerTotalTooLongError struct{ Total, Limit int }
+
+func (e *AnswerTotalTooLongError) Error() string {
+	return fmt.Sprintf("%s: answers total %d runes, over the %d-rune limit", ErrAnswerInvalid.Error(), e.Total, e.Limit)
+}
+
+// Unwrap lets errors.Is(err, ErrAnswerInvalid) keep matching.
+func (e *AnswerTotalTooLongError) Unwrap() error { return ErrAnswerInvalid }
+
 // AnswerMode selects how SubmitAnswers treats an existing receipt.
 type AnswerMode int
 

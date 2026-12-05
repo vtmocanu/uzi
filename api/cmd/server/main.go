@@ -2372,6 +2372,7 @@ func (g gateSubmitter) SubmitAnswers(ctx context.Context, userID, runID uuid.UUI
 // checked first: it wraps the underlying commit error, which must never be read as any other
 // outcome.
 func translateAnswerErr(err error) error {
+	var tl *workersvc.AnswerTotalTooLongError
 	switch {
 	case err == nil:
 		return nil
@@ -2385,6 +2386,8 @@ func translateAnswerErr(err error) error {
 		return slacksvc.ErrAnswerStale
 	case errors.Is(err, workersvc.ErrRunNotAwaitingInput):
 		return slacksvc.ErrNotAwaitingInput
+	case errors.As(err, &tl):
+		return &slacksvc.AnswerTotalTooLongError{Total: tl.Total, Limit: tl.Limit}
 	case errors.Is(err, workersvc.ErrInvalidAnswer):
 		return slacksvc.ErrAnswerInvalid
 	}

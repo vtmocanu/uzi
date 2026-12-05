@@ -340,7 +340,9 @@ type deleteCall struct{ channel, ts string }
 type fakePoster struct {
 	dmChannel string
 	// updateRaw holds each UpdateBlocks call's blocks, for tests that read button values.
-	updateRaw    [][]slack.Block
+	updateRaw [][]slack.Block
+	// blocksRaw holds each PostBlocks call's blocks, for tests that must inspect what was posted.
+	blocksRaw    [][]slack.Block
 	posts        []postCall
 	updates      []updateCall
 	blocks       []blockCall
@@ -430,6 +432,7 @@ func (p *fakePoster) PostBlocks(_ context.Context, ch, thread, fallback string, 
 	ids, sectionText := blockSummary(blks)
 	call := blockCall{channel: ch, thread: thread, fallback: fallback, sectionText: sectionText, contextText: contextText(blks), actionIDs: ids}
 	p.blocks = append(p.blocks, call)
+	p.blocksRaw = append(p.blocksRaw, blks)
 	p.tsSeq++
 	if p.blocksErr != nil {
 		if err := p.blocksErr(call); err != nil {

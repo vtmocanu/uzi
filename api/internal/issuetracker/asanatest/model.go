@@ -250,9 +250,6 @@ func (s *Server) SetCompleted(task string, completed bool) {
 	s.edit(task, func(t *taskRec) { t.completed = completed })
 }
 
-// SetNotes replaces a task's plain-text body.
-func (s *Server) SetNotes(task, notes string) { s.edit(task, func(t *taskRec) { t.notes = notes }) }
-
 // SetPermalink replaces a task's permalink.
 func (s *Server) SetPermalink(task, link string) {
 	s.edit(task, func(t *taskRec) { t.permalink = link })

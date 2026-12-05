@@ -158,6 +158,13 @@ and broadcast addresses. Loopback is refused unless the operator turned on the d
 flag. Limits: one test at a time per user, 30 per hour per user, and at most 4 tests running at once across the whole instance; the counts reset when the
 api restarts. Past any of these limits the request fails with the reason `provider_probe_rate_limited`.
 
+If a change to the provider or your key is still being saved when the Test stores its result, the
+Test waits for it. When the change finishes in time, the Test re-checks that the provider revision
+and your key are still the ones it tested; if they are not, it stores no result and answers 409
+(test again). Each lock the Test waits for while storing its result is bounded at 2 seconds,
+separately for each lock, so the total wait is not bounded. When one of those waits runs out, the
+Test stores no result, answers 409 (test again) and frees your Test slot.
+
 ## Use a provider as your Claude source
 
 Your **Claude source** decides which credential your Claude runs and chats use. Unset (the
