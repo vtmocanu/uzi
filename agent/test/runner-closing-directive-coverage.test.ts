@@ -133,6 +133,20 @@ describe("rewritten published tip, completed finalize, precedence and owed pins 
     }
   });
 
+  it("interactive issue run: no reword consumer exists, so a closing commit is never held; the withholding is lifted once with reason interactive", async () => {
+    await scenario({ tickRig: true, claim: { interactive: true } }, async (s) => {
+      const closing = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+      s.elapse();
+      assert.equal(await s.tick(), "published");
+      assert.equal(s.uploads.at(-1), closing);
+      assert.equal(s.f.closingDirective.trigger, undefined);
+      assert.equal(s.f.closingDirective.heldPublishes, 0);
+      const feed = await s.feed();
+      assert.equal(lines(feed, /checkpoint withholding lifted .*\(interactive\)/).length, 1, JSON.stringify(feed));
+      assert.equal(lines(feed, /checkpoint publish withheld: closing_directive/).length, 0, JSON.stringify(feed));
+    });
+  });
+
   it("T18: two reword attempts leave at most two extra owed heads and never reach the owed cap", async () => {
     await scenario({ tickRig: true }, async (s) => {
       const tree = s.ctx.worktreePath;

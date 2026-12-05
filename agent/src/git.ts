@@ -24613,6 +24613,21 @@ export class GitCache {
     }
   }
 
+  /** issue #5042 — the first parent of `commit` under the scan budget; null when unresolved or the budget is missed (fail closed). */
+  async closingFirstParent(
+    barePath: string,
+    commit: string,
+    opts: { deadlineAt: number; signal?: AbortSignal },
+  ): Promise<string | null> {
+    try {
+      if (!SHA40_RE.test(commit)) return null;
+      return await this.budgetedResolveCommit(barePath, `${commit}^1`, opts);
+    } catch (err) {
+      if (this.isScanRethrow(err, opts.signal)) throw err;
+      return null;
+    }
+  }
+
   /**
    * issue #5042 — the rewrite range of the closing-directive `hits` under `tip`. Tip-only when every
    * hit is `tip`; linear when the first parents of the hits share a merge base, no hit is a root,

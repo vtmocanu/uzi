@@ -3603,7 +3603,7 @@ interface RunFlight {
   /** Issue #4479: how many times a followup_pending refusal re-armed this flight's follow-up wait. */
   followUpPendingRearms?: number;
   /** issue #5042: set for an issue run with a source issue number: the closing-directive scan's issue and repo path. */
-  closingDirectiveScan?: { iid: number; repoPath: string | undefined };
+  closingDirectiveScan?: { iid: number; repoPath: string | undefined; interactive: boolean };
   /** issue #5042: the closing-directive hold state (present exactly when `closingDirectiveScan` is). */
   closingDirective?: ClosingDirectiveState;
 }
@@ -15310,7 +15310,9 @@ export class RunRunner {
       reportedPublishOutcomes: new Set<string>(),
       ...(resolveRunKind(claim.kind) === "issue" && typeof claim.issue_iid === "number" && !claim.eval_trial
         ? {
-            closingDirectiveScan: { iid: claim.issue_iid, repoPath: repoPathFromUrl(claim.repo.url) },
+            closingDirectiveScan: {
+              iid: claim.issue_iid, repoPath: repoPathFromUrl(claim.repo.url), interactive: claim.interactive === true,
+            },
             closingDirective: {
               attempts: 0, released: new Set<string>(), heldPublishes: 0, snapshotTaken: false,
               uploadedTips: [], uploadOverflow: false,
@@ -22926,7 +22928,7 @@ export class RunRunner {
     if (range.shape === "unsupported") return { turn: false, reason: "unsupported_shape" };
     let base: string;
     if (range.shape === "tip") {
-      const parent = await this.git.revParse(barePath, `${range.commits[0]}^1`);
+      const parent = await this.git.closingFirstParent(barePath, range.commits[0]!, o);
       if (parent === null) return { turn: false, reason: "unsupported_shape" };
       base = parent;
     } else {
@@ -22978,6 +22980,11 @@ export class RunRunner {
     }
     if (hits.length === 0) {
       state.trigger = undefined;
+      return { kind: "proceed" };
+    }
+    // An interactive run's executors never call the reword consumer, so no reword turn is possible: never hold.
+    if (flight.closingDirectiveScan.interactive) {
+      this.releaseClosingHits(flight, hits, "interactive");
       return { kind: "proceed" };
     }
     // The done checkpoint is the last boundary: whatever the done gate did not turn into a reword can no
