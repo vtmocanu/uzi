@@ -19,18 +19,20 @@ import (
 )
 
 const (
-	pubReserved          = "reserved"
-	pubRefPending        = "ref_pending"
-	pubRefCreated        = "ref_created"
-	pubDraftPending      = "draft_pending"
-	pubPublished         = "published"
-	pubCleanup           = "cleanup_pending"
-	pubManual            = "manual_cleanup"
-	pubReleased          = "released"
-	closePending         = "cleanup_close_pending:"
-	deletePending        = "cleanup_delete_pending:"
-	publicationReadLimit = 10 * time.Second
-	draftRouteRenamed    = "draft_route_renamed"
+	pubReserved               = "reserved"
+	pubRefPending             = "ref_pending"
+	pubRefCreated             = "ref_created"
+	pubDraftPending           = "draft_pending"
+	pubPublished              = "published"
+	pubCleanup                = "cleanup_pending"
+	pubManual                 = "manual_cleanup"
+	pubReleased               = "released"
+	closePending              = "cleanup_close_pending:"
+	deletePending             = "cleanup_delete_pending:"
+	publicationReadLimit      = 10 * time.Second
+	publicationSettlementTime = 5 * time.Second
+	publicationRefSendReserve = publicationReadLimit + pushbroker.MaxCreateRefDuration + time.Second
+	draftRouteRenamed         = "draft_route_renamed"
 )
 
 type publicationResult struct {
@@ -264,8 +266,13 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 	if !ok {
 		return publicationNext(pubManual, "draft_unavailable"), row, nil
 	}
-	// Leave time to commit the result after the remote operation budget expires.
-	ctx, cancel := context.WithTimeout(ctx, publicationOperationLimit-5*time.Second)
+	// Leave time on the original transaction context after outbound work stops.
+	refSender := authorized && send && row.Stage == pubRefPending
+	outboundTimeout := publicationOperationLimit - publicationSettlementTime
+	if deadline, ok := ctx.Deadline(); refSender && ok {
+		outboundTimeout = min(outboundTimeout, time.Until(deadline)-publicationSettlementTime)
+	}
+	ctx, cancel := context.WithTimeout(ctx, outboundTimeout)
 	defer cancel()
 	repo := forge.DraftRepository{ID: row.ForgeProjectID, Visibility: forge.RepositoryVisibility(row.RepositoryVisibility.String)}
 	var consented forge.DraftRepository
@@ -287,7 +294,13 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 			repo = consented
 		}
 	}
+	if refSender && !publicationRefBudgetAvailable(ctx, r.refNow(), 0) {
+		return publicationNext(pubReleased, "ref_prepare_failed"), row, nil
+	}
 	clone, err := resolvePublicationGitURL(ctx, resolver, repo, row.ForgeOrigin)
+	if refSender && !publicationRefBudgetAvailable(ctx, r.refNow(), 0) {
+		return publicationNext(pubReleased, "ref_prepare_failed"), row, nil
+	}
 	if row.Stage == pubDraftPending && send && authorized && errors.Is(err, forge.ErrDraftRouteRenamed) {
 		return publicationNext(pubManual, draftRouteRenamed), row, nil
 	}
@@ -317,7 +330,7 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 	switch row.Stage {
 	case pubRefPending:
 		if send && authorized {
-			result, err := effect.createRef(ctx, q, r.ciPaths)
+			result, err := effect.createRef(ctx, q, r.ciPaths, r.refNow)
 			return result, row, err
 		}
 		return effect.reconcileRef(ctx), row, nil
@@ -390,7 +403,65 @@ func (e publicationEffect) getDraft(ctx context.Context, number int64) (forge.Dr
 	})
 }
 
-func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPaths []string) (publicationResult, error) {
+func publicationRefBudgetAvailable(ctx context.Context, now time.Time, reserve time.Duration) bool {
+	deadline, ok := ctx.Deadline()
+	return ctx.Err() == nil && (!ok || (now.Before(deadline) && deadline.Sub(now) >= reserve))
+}
+
+func preparePublicationRef(ctx context.Context, options pushbroker.EvalCreateOptions, now func() time.Time) (*pushbroker.PreparedEvalCreate, bool, error) {
+	deadline, hasDeadline := ctx.Deadline()
+	cutoff := deadline.Add(-publicationRefSendReserve)
+	for attempt := 0; ; attempt++ {
+		extended := attempt == 3
+		attemptLimit := pushbroker.MaxCreateRefDuration
+		if extended {
+			attemptLimit = min(attemptLimit, time.Until(cutoff))
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptLimit)
+		if err := attemptCtx.Err(); err != nil {
+			cancel()
+			return nil, extended, err
+		}
+		prepared, err := pushbroker.PrepareEvalCreate(attemptCtx, options)
+		attemptErr := attemptCtx.Err()
+		cancel()
+		var unavailable *pushbroker.EvalUploadUnavailableError
+		if errors.As(err, &unavailable) && unavailable.RetryAfter {
+			return nil, extended, err
+		}
+		if attemptErr != nil {
+			err = attemptErr
+			prepared = nil
+		}
+		if extended || !retryPublicationPreparation(err) {
+			return prepared, extended, err
+		}
+		delay := 100 * time.Millisecond << attempt
+		if attempt == 2 && (unavailable == nil || !hasDeadline || !now().Add(delay).Before(cutoff)) {
+			return nil, false, err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, false, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func retryPublicationPreparation(err error) bool {
+	if !retryablePublicationObservation(err) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, pushbroker.ErrRefExists) || errors.Is(err, evalartifact.ErrInvalid) ||
+		errors.Is(err, evalartifact.ErrTooLarge) || errors.Is(err, pushbroker.ErrPackTooLarge) {
+		return false
+	}
+	// A snapshot transport error can be inside the CI guard wrapper. Only an
+	// actual guard refusal is a permanent judgment about the candidate.
+	return !errors.Is(err, pushbroker.ErrCIConfigGuard) || errors.Is(err, pushbroker.ErrEvalSnapshotRead)
+}
+
+func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPaths []string, now func() time.Time) (publicationResult, error) {
 	row := e.row
 	trial, err := q.GetEvalPublicationTrial(ctx, store.GetEvalPublicationTrialParams{ID: row.TrialID, EvalID: row.EvalID})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -413,12 +484,13 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 		BaseSHA: row.BaseSha, TreeSHA: row.TreeSha, NeutralSHA: row.NeutralSha,
 		Patch: trial.Patch, Pack: trial.NeutralPack, CIConfigPaths: ciPaths,
 	}
-	prepared, err := retryPublicationRead(ctx, pushbroker.MaxCreateRefDuration, func(ctx context.Context) (*pushbroker.PreparedEvalCreate, error) {
-		return pushbroker.PrepareEvalCreate(ctx, options)
-	}, pushbroker.ErrRefExists, pushbroker.ErrInvalidRef, evalartifact.ErrInvalid, evalartifact.ErrTooLarge)
+	prepared, extended, err := preparePublicationRef(ctx, options, now)
+	var unavailable *pushbroker.EvalUploadUnavailableError
 	switch {
 	case errors.Is(err, pushbroker.ErrRefExists):
 		return publicationNext(pubReleased, "ref_already_present"), nil
+	case errors.As(err, &unavailable):
+		return publicationNext(pubReleased, "ref_prepare_failed"), nil
 	case errors.Is(err, pushbroker.ErrCIConfigGuard):
 		return publicationNext(pubReleased, "ci_config_changed"), nil
 	case err != nil:
@@ -427,7 +499,20 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 	// Check the fresh ID/visibility binding again after the potentially long
 	// pack fetch and reconstruction. The prepared request is tied to this URL.
 	resolver := e.code.(evalGitResolver)
-	clone, err := resolvePublicationGitURL(ctx, resolver, e.repo, row.ForgeOrigin)
+	var clone string
+	if extended {
+		routeCtx, cancel := context.WithTimeout(ctx, publicationReadLimit)
+		clone, err = resolver.ResolveEvalGitURL(routeCtx, e.repo, row.ForgeOrigin)
+		if routeErr := routeCtx.Err(); routeErr != nil && err == nil {
+			err = routeErr
+		}
+		cancel()
+		if !publicationRefBudgetAvailable(ctx, now(), pushbroker.MaxCreateRefDuration) {
+			return publicationNext(pubReleased, "ref_prepare_failed"), nil
+		}
+	} else {
+		clone, err = resolvePublicationGitURL(ctx, resolver, e.repo, row.ForgeOrigin)
+	}
 	if retryablePublicationObservation(err) {
 		return publicationWait(pubReserved, row.Reason.String, publicationRetry), nil
 	}
