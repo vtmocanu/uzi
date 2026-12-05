@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/uuid"
@@ -389,6 +390,117 @@ func TestEvalCreateCrossReviewerProviders(t *testing.T) {
 		"--cross-reviewer", "gpt-6-sol", "--cross-reviewer-provider", evalTestTrial, "--cross-reviewer-effort", "medium")
 	if code != uzicli.ExitOK {
 		t.Fatalf("create exit=%d, stderr=%q", code, stderr)
+	}
+}
+
+// TestEvalCreateOrganizationFundedProviders is the CLI compatibility smoke for organization-funded Claude
+// providers in evals (issue #4900). The CLI gained no flag for them: an organization-funded definition
+// is one more entry in the visible provider list, so a reviewer names it by name or id, and a candidate
+// passes its id through --provider-id. The server derives the key mode and holds the key; the request
+// carries ids and nothing else about the definition.
+func TestEvalCreateOrganizationFundedProviders(t *testing.T) {
+	const (
+		orgID    = "44444444-4444-4444-8444-444444444444"
+		sharedID = "55555555-5555-4555-8555-555555555555"
+		orgName  = "Org Claude"
+		orgURL   = "https://gateway.org-claude.example.test"
+	)
+	listing := `{"enabled":true,"allowed_base_urls":[],"providers":[` +
+		`{"id":"` + sharedID + `","name":"Team Claude","engine":"claude","credential_mode":"per_user_key","base_url":"https://gateway.team-claude.example.test","has_key":true,"key_enabled":true},` +
+		`{"id":"` + orgID + `","name":"` + orgName + `","engine":"claude","credential_mode":"operator_key","base_url":"` + orgURL + `","has_key":true,"key_enabled":true,"probe":null}]}`
+	candidates := func(aProvider string) []any {
+		a := map[string]any{"label": "a", "harness": "claude", "model": "sonnet", "trials": float64(1)}
+		if aProvider != "" {
+			a["provider_id"] = aProvider
+		}
+		return []any{a, map[string]any{"label": "b", "harness": "codex", "model": "gpt-6-sol", "trials": float64(1)}}
+	}
+	base := []string{"create", "--repo", evalTestRepo, "--issue", "7", "--candidate", "a=claude:sonnet", "--candidate", "b=codex:gpt-6-sol"}
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		want      map[string]any
+		listCalls int32
+	}{
+		{
+			name: "lead reviewer by name and candidate by id",
+			args: []string{"--lead-reviewer", "claude:sonnet", "--lead-reviewer-provider", orgName, "--provider-id", "a=" + orgID},
+			want: map[string]any{
+				"candidates":    candidates(orgID),
+				"lead_reviewer": map[string]any{"harness": "claude", "model": "sonnet", "provider": orgID},
+			},
+			listCalls: 1,
+		},
+		{
+			// The cross reviewer is on the opposite harness, so a Claude cross reviewer pairs with a Codex lead.
+			name: "cross reviewer by name, matched case-insensitively",
+			args: []string{"--lead-reviewer", "codex:gpt-6-sol", "--cross-reviewer", "sonnet", "--cross-reviewer-provider", "org claude"},
+			want: map[string]any{
+				"candidates":     candidates(""),
+				"lead_reviewer":  map[string]any{"harness": "codex", "model": "gpt-6-sol"},
+				"cross_reviewer": map[string]any{"model": "sonnet", "provider": orgID},
+			},
+			listCalls: 1,
+		},
+		{
+			name: "ids pass through without reading the provider list",
+			args: []string{"--lead-reviewer", "claude:sonnet", "--lead-reviewer-provider", orgID, "--provider-id", "a=" + orgID},
+			want: map[string]any{
+				"candidates":    candidates(orgID),
+				"lead_reviewer": map[string]any{"harness": "claude", "model": "sonnet", "provider": orgID},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := tc.want
+			want["repo_id"], want["issue_iid"] = evalTestRepo, float64(7)
+			var listed, created atomic.Int32
+			code, _, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/me/providers":
+					listed.Add(1)
+					_, _ = io.WriteString(w, listing)
+				case r.Method == http.MethodPost && r.URL.Path == "/api/evals":
+					created.Add(1)
+					raw, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Errorf("read create body: %v", err)
+					}
+					var got map[string]any
+					if err := json.Unmarshal(raw, &got); err != nil {
+						t.Errorf("decode create body: %v", err)
+					}
+					if value, _ := got["idempotency_key"].(string); uuid.Validate(value) != nil {
+						t.Errorf("expected generated idempotency key UUID, got %q", value)
+					}
+					delete(got, "idempotency_key")
+					// Equality over the whole decoded body: ids only, no field beyond the documented request shape.
+					if !reflect.DeepEqual(got, want) {
+						t.Errorf("create payload = %#v, want %#v", got, want)
+					}
+					// Nothing about the definition itself travels: not its name, endpoint, mode or key state.
+					lowered := strings.ToLower(string(raw))
+					for _, leak := range []string{orgName, orgURL, "operator_key", "credential_mode", "base_url", "has_key", "key_enabled"} {
+						if strings.Contains(lowered, strings.ToLower(leak)) {
+							t.Errorf("create body carries %q: %s", leak, raw)
+						}
+					}
+					_, _ = io.WriteString(w, `{}`)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}, false, append(append([]string{}, base...), tc.args...)...)
+			if code != uzicli.ExitOK {
+				t.Fatalf("create exit=%d, stderr=%q", code, stderr)
+			}
+			if created.Load() != 1 {
+				t.Errorf("create requests = %d, want 1", created.Load())
+			}
+			if listed.Load() != tc.listCalls {
+				t.Errorf("provider list reads = %d, want %d", listed.Load(), tc.listCalls)
+			}
+		})
 	}
 }
 
