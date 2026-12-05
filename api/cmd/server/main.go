@@ -47,6 +47,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/oidc"
 	"github.com/vtmocanu/uzi/api/internal/poller"
 	"github.com/vtmocanu/uzi/api/internal/privcheck"
+	"github.com/vtmocanu/uzi/api/internal/pushbroker"
 	"github.com/vtmocanu/uzi/api/internal/releasecheck"
 	"github.com/vtmocanu/uzi/api/internal/runlifecycle"
 	"github.com/vtmocanu/uzi/api/internal/schedsvc"
@@ -217,6 +218,21 @@ func healthcheck() int {
 	return 0
 }
 
+// configureBrokerScratch boots the push broker's disk scratch from the configured base directory
+// and budgets and installs it as the broker's process default (pushbroker.ConfigureScratch). Any
+// error refuses boot: the message names the base directory and carries the broker's own reason.
+func configureBrokerScratch(cfg config.Config) (*pushbroker.Scratch, error) {
+	s, err := pushbroker.ConfigureScratch(pushbroker.ScratchConfig{
+		Dir:          cfg.BrokerScratchDir,
+		TotalBytes:   cfg.BrokerScratchBytes,
+		RequestBytes: cfg.BrokerScratchRequestBytes,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("broker scratch (UZI_BROKER_SCRATCH_DIR=%q): %w", cfg.BrokerScratchDir, err)
+	}
+	return s, nil
+}
+
 func run() error {
 	cfg, err := config.Load()
 	if err != nil {
@@ -242,12 +258,15 @@ func run() error {
 	diskFull := dbdiskfull.New(time.Now)
 	pool, err := store.OpenPool(ctx, cfg.DatabaseURL,
 		store.WithQueryTracer(&dbdiskfull.Tracer{Signal: diskFull}),
-		store.WithMaxConns(cfg.DBMaxConns))
+		store.WithMaxConns(cfg.DBMaxConns),
+		store.WithMinIdleConns(cfg.DBMinIdleConns))
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
-	slog.Info("db pool sized", "max_conns", pool.Config().MaxConns, "source", cfg.DBMaxConnsSource)
+	slog.Info("db pool sized", "max_conns", pool.Config().MaxConns, "source", cfg.DBMaxConnsSource,
+		"min_idle_conns", pool.Config().MinIdleConns, "min_idle_conns_source", cfg.DBMinIdleConnsSource,
+		"min_idle_conns_clamped", cfg.DBMinIdleConns > pool.Config().MinIdleConns)
 
 	q := store.New(pool)
 
@@ -355,6 +374,24 @@ func run() error {
 	// backs the user-settings override / test-DM endpoints. Best-effort throughout —
 	// it never affects a run or the socket.
 	slackLinker := slacksvc.NewLinker(q, slackPoster, slog.Default())
+
+	// The push broker's disk scratch (issue #4910, D4): boot it before the workersvc is built and
+	// before any listener starts, so no publish runs on anything else. A scratch that cannot be set up
+	// (an unusable or shared base directory, a second process on the same root) refuses boot rather
+	// than serving on the broker's unconfigured stand-in, a per-process temporary directory with no
+	// crash reclaim and no lock that exists for tests. It is closed when run returns, after the
+	// shutdown wait below, which is bounded (10 s). A request that outlives that wait (a held-work
+	// publication runs up to its 150 s service budget, workersvc.HeldServiceBudget) keeps its own
+	// handles, and what it leaves is reclaimed at the next boot (see (*pushbroker.Scratch).Close).
+	brokerScratch, err := configureBrokerScratch(cfg)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := brokerScratch.Close(); err != nil {
+			slog.Warn("broker scratch: close", "error", err)
+		}
+	}()
 
 	// Agent-runtime service (PRD #4): the run queue, worker protocol, and sweeper
 	// DB work. Shares the same secret cipher (sole key holder) as the forge svc.
@@ -817,6 +854,14 @@ func run() error {
 		// PRD #4849: per-owner notification preferences (Card only, Off) and the markers a held-back
 		// post leaves.
 		slacksvc.WithNotifyPrefs(q),
+		// Issue #4952: the live card reads the owner's Show run details preference. Without it every
+		// active card renders compact, so an owner who opted in would silently lose the details.
+		slacksvc.WithCardDetails(q),
+		// PRD #4850: a fresh boot id per process start. It is the owner_instance of every quiet-hours
+		// summary this process claims, so a claim a previous process left in flight is resolved by
+		// its state at the next start (claimed: failed_definite, sending: ambiguous) and never sent
+		// twice. The scheduler (quiet-hours flush, decision retry) stays off without it.
+		slacksvc.WithBootID(uuid.New()),
 	)
 	// Live run card (PRD #4845): an inbound gate or answer, and a Slack link confirmation, mark the
 	// run for the card writer. All three are non-blocking.
@@ -1279,6 +1324,13 @@ func run() error {
 
 	h := handler.New(pool, q, cfg, box, svc, wsvc, pcheck, liveHub, settingsCache)
 	h.SetWeeklyLimit(weeklyLimits)
+	// PRD #4850: a preferences save that sets quiet hours fetches the owner's Slack time zone once
+	// (the handler bounds the wait and skips an owner that already has an attempt for the current
+	// Slack account), so the response carries the zone the hours will be read in. slackNotifier is
+	// always built, so the hook is wired whether or not Slack is configured; it fetches only while
+	// the integration is enabled (slackTZRefresher), and an owner with no confirmed Slack link never
+	// reaches the fetch.
+	h.SetSlackTZRefresher(slackTZRefresher(settingsCache.SlackEnabled, slackNotifier.RefreshUserTZ))
 	// The Slack live run card reads the run detail through the handler, as the owner and trimmed
 	// to what the card projects (PRD #4845). Set before slackNotifier.Run starts the card writer.
 	slackNotifier.SetRunCardSource(slackCardSource{h: h, q: q})
@@ -2112,6 +2164,8 @@ func translateGateSubmitErr(err error) error {
 	case errors.Is(err, workersvc.ErrFollowUpFinalizing):
 		// Issue #4479: the interactive run is finishing; the replier tells the user.
 		return slacksvc.ErrFollowUpFinalizing
+	case errors.Is(err, workersvc.ErrEvalInputNotAllowed):
+		return slacksvc.ErrEvalInputNotAllowed
 	}
 	return err
 }
@@ -2258,6 +2312,7 @@ func translateClaimedGateErr(err error) error {
 	case errors.Is(err, workersvc.ErrInvalidSelection):
 		return notWritten(slacksvc.ErrSelectionRejected)
 	case errors.Is(err, workersvc.ErrRunTerminal), errors.Is(err, workersvc.ErrRunNotFound),
+		errors.Is(err, workersvc.ErrEvalInputNotAllowed),
 		// Transaction setup (BEGIN, SET LOCAL, the initial run lock) failed before any write.
 		errors.Is(err, workersvc.ErrGateTxNotStarted),
 		errors.Is(err, workersvc.ErrCapabilityUnmet), errors.Is(err, workersvc.ErrReconciliationRequired),
@@ -2317,6 +2372,7 @@ func (g gateSubmitter) SubmitAnswers(ctx context.Context, userID, runID uuid.UUI
 // checked first: it wraps the underlying commit error, which must never be read as any other
 // outcome.
 func translateAnswerErr(err error) error {
+	var tl *workersvc.AnswerTotalTooLongError
 	switch {
 	case err == nil:
 		return nil
@@ -2330,6 +2386,8 @@ func translateAnswerErr(err error) error {
 		return slacksvc.ErrAnswerStale
 	case errors.Is(err, workersvc.ErrRunNotAwaitingInput):
 		return slacksvc.ErrNotAwaitingInput
+	case errors.As(err, &tl):
+		return &slacksvc.AnswerTotalTooLongError{Total: tl.Total, Limit: tl.Limit}
 	case errors.Is(err, workersvc.ErrInvalidAnswer):
 		return slacksvc.ErrAnswerInvalid
 	}
@@ -2564,7 +2622,7 @@ func cancelRunFromCard(ctx context.Context, userID, runID uuid.UUID, reason stri
 
 // isExpectedCancelRefusal reports whether err is one of the typed refusals a cancel can meet
 // in normal operation (a foreign, finished or moved run, a result waiting on its worker, a
-// card that is no longer the run's, an eval trial), which are not worth an error log.
+// card that is no longer the run's, an eval-controlled run), which are not worth an error log.
 func isExpectedCancelRefusal(err error) bool {
 	for _, target := range []error{
 		workersvc.ErrRunNotFound, workersvc.ErrRunTerminal, workersvc.ErrOutcomePendingConfirmationRequired,
@@ -2590,6 +2648,8 @@ func cancelRunCardMessage(err error) string {
 		return "That run has already finished."
 	case errors.Is(err, workersvc.ErrOutcomePendingConfirmationRequired):
 		return "This run has a result waiting on its worker; resolve it in uzi"
+	case errors.Is(err, workersvc.ErrEvalInputNotAllowed):
+		return slacksvc.EvalInputNotAllowedText
 	case errors.Is(err, workersvc.ErrCardAnchorMoved), errors.Is(err, workersvc.ErrCardDeliveryInvalidated):
 		return "This card is no longer live. Use the newest run card in your uzi DM."
 	default:
@@ -2664,6 +2724,7 @@ func (g gateSubmitter) SteerRunFromCard(ctx context.Context, userID, runID uuid.
 	case errors.Is(err, workersvc.ErrChatInputNotAllowed),
 		errors.Is(err, workersvc.ErrRunNotFound),
 		errors.Is(err, workersvc.ErrRunTerminal),
+		errors.Is(err, workersvc.ErrEvalInputNotAllowed),
 		errors.Is(err, workersvc.ErrFollowUpFinalizing):
 		return errors.New(steerRunCardMessage(err))
 	default:
@@ -2684,6 +2745,8 @@ func steerRunCardMessage(err error) string {
 		return "That run isn't yours, or it no longer exists."
 	case errors.Is(err, workersvc.ErrRunTerminal):
 		return "That run has already finished."
+	case errors.Is(err, workersvc.ErrEvalInputNotAllowed):
+		return slacksvc.EvalInputNotAllowedText
 	case errors.Is(err, workersvc.ErrFollowUpFinalizing):
 		// Issue #4479: the worker is finalizing the run; retrying cannot succeed.
 		return "That run is finishing; your follow-up was not delivered."

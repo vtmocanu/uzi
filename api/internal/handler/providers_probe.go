@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/providers"
@@ -33,6 +34,14 @@ func providerHaikuModel(raw []byte) string {
 // reasonProviderProbeRateLimited is the 429 code of the provider Test route (PRD #4320 section 8):
 // one probe in flight per owner, four instance-wide, 30 per owner per hour.
 const reasonProviderProbeRateLimited = "provider_probe_rate_limited"
+
+// errBusyProviderProbeMessage is the 409 body of a Test whose result transaction ran out of its lock wait.
+const errBusyProviderProbeMessage = "the provider or your key is being changed; test it again"
+
+// providerProbeEvidenceLockWait bounds each lock wait of the result transaction
+// (recordProviderProbeResult). It is a variable only so a LiveDB test can lower it; nothing else
+// assigns it.
+var providerProbeEvidenceLockWait = 2 * time.Second
 
 // providerProbeResponseGrace is added to the two probe steps when extending the response write
 // deadline: the listener's own WriteTimeout (15 s from the request start) is shorter than a probe.
@@ -65,7 +74,9 @@ func (h *Handler) providerProbe() (*providers.Prober, *providers.ProbeLimiter) {
 // TestMyProvider probes a provider visible to the caller, with the caller's own key (POST /api/me/providers/{id}/test): a bounded
 // request in the profile's protocol and, if it succeeds, a forced single-tool request at its base URL
 // with its key. The key is opened for the call and dropped after it; the response carries the two
-// outcomes and nothing from the gateway's bodies. The result is stored for the current revision.
+// outcomes, the fixed key-shape category when the key has one up-to-date workers refuse for
+// cross-checks (issue #4948), and nothing from the gateway's bodies. The result is stored for the
+// current revision.
 func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 	user, ok := userForProviderRoute(w, r)
 	if !ok {
@@ -147,6 +158,9 @@ func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 			key[i] = 0
 		}
 	}()
+	// A fixed key-shape category (issue #4948) of the opened key, computed before the buffer is zeroed;
+	// the response carries the category and never the key.
+	keyShape := providers.KeyShapeWarning(key)
 	// The ID alone does not bind the opened material: rotation keeps the secret
 	// ID and bumps enablement_rev without changing the provider revision. Re-read
 	// both revisions in one snapshot after opening and before any network request,
@@ -178,6 +192,10 @@ func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 	}
 
 	written, err := h.recordProviderProbeResult(r.Context(), user.ID, id, row, res.Auth, res.Tool)
+	if isLockTimeout(err) {
+		httpx.Error(w, http.StatusConflict, errBusyProviderProbeMessage)
+		return
+	}
 	if err != nil {
 		internalProviderError(w, "store provider probe result", err)
 		return
@@ -192,12 +210,16 @@ func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// No current evidence after the commit means the key rotated, or the provider changed, after the
-	// write: the same benign race as a lost write, not a server fault.
-	if err != nil || !fresh.ProbeAuthResult.Valid || fresh.RetiredAt.Valid {
+	// write: the same benign race as a lost write, not a server fault. The reread row must also match the
+	// tuple captured before the dial (revision, key row, key enablement revision), so the key-shape
+	// warning and the probe returned both describe the key that was probed.
+	if err != nil || !fresh.ProbeAuthResult.Valid || fresh.RetiredAt.Valid ||
+		fresh.CurrentRevision != row.CurrentRevision || fresh.KeySecretID != row.KeySecretID ||
+		fresh.KeyEnablementRev != row.KeyEnablementRev {
 		httpx.Error(w, http.StatusConflict, "the provider was edited or removed while it was being tested; test it again")
 		return
 	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"probe": providerDTO(fresh).Probe})
+	httpx.JSON(w, http.StatusOK, apitypes.ProviderTestResultDTO{Probe: providerDTO(fresh).Probe, KeyShapeWarning: keyShape})
 }
 
 // recordProviderProbeResult stores a Test result for the exact tuple the probe ran against: the
@@ -206,6 +228,16 @@ func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 // provider row lock before the key row lock, the order every key mutation uses. A rotation, disable,
 // delete, edit or retire that committed first leaves a lock with no row, so a late result writes
 // nothing and the caller reports the conflict; one still in flight is waited for and re-checked.
+//
+// From the statement that sets it onward, providerProbeEvidenceLockWait is the transaction's PostgreSQL
+// lock_timeout, so it covers every lock wait in this transaction, row or table: the two FOR SHARE locks
+// and the upsert's own waits (a conflicting or concurrently inserted result row, and the foreign-key
+// checks on insert). PostgreSQL applies it separately to each lock acquisition attempt, so the bound is
+// per acquisition and the total wait is not bounded. A wait that runs out returns SQLSTATE 55P03
+// (isLockTimeout), stores nothing and rolls back; the handler answers 409 and frees the admission slot.
+// A holder that ends within the bound is still waited for and re-checked (READ COMMITTED), and a tuple
+// mismatch at those locks stores nothing. The setting ends with the transaction, committed or rolled
+// back, so the pooled connection keeps its own value.
 func (h *Handler) recordProviderProbeResult(ctx context.Context, userID, providerID uuid.UUID, row providerRow, auth, tool string) (bool, error) {
 	if h.pool == nil {
 		return false, store.ErrVaultTransactionRequired
@@ -219,6 +251,12 @@ func (h *Handler) recordProviderProbeResult(ctx context.Context, userID, provide
 		defer cancel()
 		_ = tx.Rollback(cleanup)
 	}()
+	// Transaction-local, on tx and not on the pool. A value under 1 ms is raised to 1 ms: 0 would disable
+	// the timeout.
+	if _, err := tx.Exec(ctx, "SELECT set_config('lock_timeout', $1, true)",
+		strconv.FormatInt(max(providerProbeEvidenceLockWait.Milliseconds(), 1), 10)+"ms"); err != nil {
+		return false, err
+	}
 	q := store.New(tx)
 	if _, err := q.LockVisibleProviderForEvidence(ctx, store.LockVisibleProviderForEvidenceParams{ID: providerID, UserID: userID, Revision: row.CurrentRevision}); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

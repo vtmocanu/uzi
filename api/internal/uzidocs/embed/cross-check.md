@@ -123,8 +123,8 @@ each of Claude and Codex, a selected, usable [model provider](./providers.md)
 source counts, a selected but unusable source refuses the setting even when
 you also hold that family's vendor credential, and with no source selected the
 vendor credential is checked as before. An owner with a usable Claude source, no
-Codex source and a usable vendor Codex credential can enable it (#4762), but
-their Codex-lead checks, which need a Claude checker, are still refused. The setting applies to new eligible runs, not existing runs. On an auto-approved
+Codex source and a usable vendor Codex credential can enable it (#4762); their
+Codex-lead checks run on a Claude checker on that source (#4322 M2). The setting applies to new eligible runs, not existing runs. On an auto-approved
 run it covers issue, prompt, self-improvement, CI fix and merge request rework
 plans that reach the auto-approval gate. On a run that is not auto-approved it
 covers issue, prompt and CI fix plans, checked before your review (see
@@ -139,7 +139,12 @@ effort is. Or choose a hard pin, including a custom model ID or a lower effort. 
 pin does not pin effort, and an effort pin does not pin model. Pins do not
 substitute models, clamp effort or retry on a default. The Claude cell
 configures the Claude checker that checks a Codex lead; at Default its model
-follows your Claude worker default.
+follows your Claude worker default. On a [Claude provider](./providers.md#cross-check-on-a-claude-provider)
+that model must be in the provider's map, and a checker with no model at all
+resolves `sonnet` through it. Only a vendor Claude checker (no Claude source)
+beside a Codex provider lead needs a model: a Cross-check pin, a Claude worker
+default or a lead template model. Pin the full model ID there, because the
+same-model guard compares an alias as written.
 
 ## 2. Wait for the checked plan
 
@@ -181,7 +186,8 @@ Checker runs use a dedicated cross-check lane (one slot by default); the lead
 holds its run slot while waiting. A worker supporting both families can check
 its own Claude lead on Codex even with a run cap of 1. A Claude checker (for a Codex lead) additionally requires
 `cross_check_codex_lead_v1` on the worker that claims it; without one it stays
-queued. Code cross-check has its own, stricter placement
+queued. One that runs on a [model provider](./providers.md#cross-check-on-a-claude-provider)
+also needs `claude_provider_checker_v1`. Code cross-check has its own, stricter placement
 (see [Code cross-check](#code-cross-check)).
 
 Plan and Code checker children (`kind = 'cross_check'`) in both harness families
@@ -236,9 +242,12 @@ disabled at claim time, or the automatic Claude pool is empty. No credential is
 delivered, and your non-pooled default is never spent. A locked credential
 vault remains a transient wait for protected users; Off users have no unlock
 dependency (see [Vault choice](./anthropic-token.md#vault-choice)). A pinned Claude model the account cannot use
-(the SDK reports `model_not_found`) is treated the same way. A checker session
-whose confinement cannot be confirmed at startup fails the check with
-`confinement_failed`.
+(the SDK reports `model_not_found`) is treated the same way. With a Claude model
+provider selected, an unusable source is unavailable the same way, and your
+Anthropic token is not used instead (see
+[Checks on a Claude model provider](#checks-on-a-claude-model-provider)). A
+checker session whose confinement cannot be confirmed at startup fails the check
+with `confinement_failed`.
 
 ### Automatic plan revision contract
 
@@ -496,6 +505,18 @@ Code checks and the Claude policy below are unchanged. See
 [ADR-2149's #4103 amendment](../adr/2149-cross-check.md#amendment-2026-11-09--4103-codex-plan-output-schema)
 for the evidence and pending hosted owner acceptance.
 
+**Tool budget.** The Codex Plan checker may make 200 Read and Search calls,
+and its instructions say so. The result of the call that leaves 20 calls
+tells it to stop exploring and give its verdict. Its first request past the
+200th is refused without running, and the checker then has up to five
+minutes to return its verdict from what it has already read; that verdict
+goes through the same validation as any other, so an incomplete one still
+fails as `no_complete_verdict`. Another valid tool request after the
+refusal, the connection closing before a verdict, or the end of those five
+minutes fails the check as `tool_budget_exceeded`; a malformed or foreign
+tool request and a protocol error keep their own failures. Codex Code checks
+and eval grading keep the plain cap: their 201st call fails at once.
+
 ## Claude checker isolation
 
 The Claude checker's repository access tools are `Read`, `Grep` and `Glob`: no
@@ -506,8 +527,14 @@ network. When that verdict does not match the expected schema, the SDK re-asks
 within the same session (up to five attempts, same turn limit, deadline and
 usage); if those retries are exhausted the check fails as malformed. A verdict
 that matches the schema but fails uzi's other verdict checks (size caps,
-duplicate finding ids and the like) is not retried and also fails as malformed. It runs with an isolated environment holding only your Anthropic token
-(a Codex checker holds only Codex credentials), as the worker's runner user.
+duplicate finding ids and the like) is not retried and also fails as malformed.
+A checker on a [Claude model provider](#checks-on-a-claude-model-provider) requests
+no structured output, so it has no `StructuredOutput` tool and no re-ask: its
+verdict is its plain result text, screened for your provider key first, and a
+verdict that fails uzi's verdict checks fails the check as malformed. Its code
+stage keeps the same tool budget. It runs with an isolated environment holding only
+its one credential, your Anthropic token or, on a provider, your provider key (a
+Codex checker holds only Codex credentials), as the worker's runner user.
 Direct reads are limited to its own checkout, plus its own SDK spill files for
 oversized tool output. Glob and Grep patterns that are absolute, home-relative
 or have a `..` path segment in any brace expansion are denied, as are patterns
@@ -596,6 +623,28 @@ the run's current attempt has arrived. Before then, or when it never arrives:
 | `earlier attempt (generation N): ...` | A reclaimed checker's earlier attempt left a summary. It is labelled as that attempt's, and shown after the current state. A newer generation than the run reports is ignored. |
 | `historical; current capture unknown: ...` | The API predates the run's `claim_generation` field, so the newest summary cannot be bound to the current attempt. |
 
+### Provider error class
+
+When a Claude checker fails on a provider error the SDK classified as one of
+its typed values (`authentication_failed`, `oauth_org_not_allowed`,
+`account_on_hold`, `verification_required`, `billing_error`, `rate_limit`,
+`overloaded`, `invalid_request`, `model_not_found`, `server_error`, `unknown`,
+`max_output_tokens`, `cloud_credential_error`), it records the fixed
+diagnostic "Cross-check incomplete: provider reported an error." with the
+`provider_error` code, and the diagnostic and the worker's warning also carry
+that value as `provider_class`. An assistant error outside this set stays an
+unclassified `unknown_execution_error`, and a pinned model rejected with
+`model_not_found` before the model has produced any content makes the checker
+unavailable instead. The checker run page and `uzi run logs` show the class
+after the text, for example `(provider class: rate_limit)`, and
+`uzi run logs --json` keeps it in the payload. The field goes through the same
+secret redaction as every other diagnostic field: in the unlikely case a
+registered secret matches all or part of a class name, the value is masked,
+and the run page and `uzi run logs` then show the text alone (the worker's
+warning line may instead be withheld). Only these pinned values are ever
+displayed, never provider text. Codex checkers and every other code carry no
+`provider_class`, and older diagnostics without it display as before.
+
 ### Rolling out activity
 
 - Web and CLI releases that predate this feature show an unknown activity
@@ -660,16 +709,11 @@ records the checker as unavailable with no verdict. With no Codex source, the
 Codex checker runs on your vendor Codex credential, including for a lead bound
 to a Claude provider and for an owner with a Claude source (#4762); that sends
 the lead's plan and diff to vendor OpenAI even when you selected a Claude
-provider source. Rows that stay refused, and the worker capability this needs,
-are listed on the providers page. Two consequences to know:
+provider source. The worker capability this needs is listed on the providers
+page. A Codex lead's Claude checker has its own section,
+[Checks on a Claude model provider](#checks-on-a-claude-model-provider). One
+consequence to know:
 
-- A Claude checker is refused while you have a Claude source or a
-  provider-bound lead, and a Codex lead's check is refused for an owner who has
-  both sources, until the Claude checker lane ships with #4322 M2. An owner with
-  both sources who enables cross-check therefore sees Codex-lead checks end as
-  checker unavailable (the plan goes to the human gate). The same holds for an
-  owner with a Claude source and no Codex source, whose Codex-lead checks need
-  a Claude checker.
 - Gateway models are mapped, so a different checker family does not prove a
   different model. On an auto-approved run, an unavailable check sends the plan
   to the human gate. If your Codex gateway maps its model to the same target as
@@ -679,37 +723,55 @@ are listed on the providers page. Two consequences to know:
   lead's model (a vendor lead: a model whose id differs from the gateway's target; a lead on a Claude
   provider: another key of its own provider's map with a different target). A Codex cell pinned to a
   model that is not a key of the Codex provider's model map makes the check unavailable. The Claude
-  cell does not affect this guard.
+  cell does not affect this guard for a Codex checker.
 
 ### The same-model guard
 
 When either side of a check is bound to a provider, the server compares the
-models before delivering any credential:
+models before delivering any credential. It covers a Codex checker and a Claude
+checker alike:
 
-- **Lead side.** A lead on a provider is identified by the model it requested,
-  resolved through the provider's frozen model map. A vendor lead is identified
-  by the model its CLI reported, else the model it requested. Both come from
-  the lead's reported configuration for the check's own generation and phase
-  (the highest-numbered record).
+- **Lead side.** A Claude lead on a provider is identified by the model it
+  requested, resolved through the provider's frozen model map. A Codex lead on a
+  provider is identified by the model it reported sending, which is its slot's
+  mapped model, and that report counts only if it equals some entry's mapped
+  model in the frozen map: a value no entry maps to, or no report, is
+  unresolved (a key name counts only when it equals some entry's mapped model),
+  and the key-or-default rule is not applied to it. A vendor lead
+  is identified by the model its CLI reported, else the model it requested. All
+  come from the lead's reported configuration for the check's own generation and
+  phase (the highest-numbered record).
 - **Checker side.** The checker's resolved model, through its provider's frozen
-  map, and the gateway host. A vendor Codex checker (no Codex source) is its
-  resolved model id alone, with no host.
+  map, and the gateway host. A vendor checker (a Codex checker with no Codex
+  source, a Claude checker with no Claude source) is its resolved model id
+  alone, with no host; a vendor side with no model at all is unresolved.
 - **Comparison.** Exact string equality on model IDs. The same ID is the same
   model; two provider-bound sides also need the same gateway host to match; with only
-  one provider-bound side (a Claude-provider lead and a vendor Codex checker)
-  the model ID alone decides. If either side cannot be resolved, the check is
-  unavailable. A check with no provider on either side (a vendor Claude lead and
-  a vendor Codex checker) reads nothing extra.
+  one provider-bound side (a Claude-provider lead and a vendor Codex checker, or
+  a Codex-provider lead and a vendor Claude checker) the model ID alone decides.
+  If either side cannot be resolved, the check is unavailable. A check with no
+  provider on either side (a vendor Claude lead and a vendor Codex checker, or a
+  vendor Codex lead and a vendor Claude checker) reads nothing extra.
 - **Result.** A match or an unresolved side decides the check unavailable
   (plan: human gate; code: no verdict), and no credential is delivered. The
-  reason is not shown beyond that; no new gate reason exists.
+  reason is not shown beyond that; no new gate reason exists. Unknown identity
+  is never treated as independence.
+
+A vendor Claude checker beside a Codex provider lead has no model when there is
+no Claude pin under
+[Settings → Models → Cross-check](./configuration.md#plan-cross-check-model-and-effort-pins),
+no Claude worker default and no lead template model; that check is then always
+unavailable. Pin the Claude cell to the full model ID.
 
 Accepted limits:
 
 - **Aliases.** A vendor alias is not an exact match for a mapped ID. A vendor
   lead that requested `opus` and reported nothing else can pass as independent
-  of a checker whose target equals that alias's canonical ID. Different names do
-  not prove independence, and uzi keeps no alias catalog.
+  of a checker whose target equals that alias's canonical ID. Likewise a vendor
+  Claude checker pinned to an alias such as `opus` is compared as that string,
+  so pin the full model ID, the one equal to a gateway's mapped model you want
+  caught. Different names do not prove independence, and uzi keeps no alias
+  catalog.
 - **Case and hosts.** IDs compare case-sensitively. Two gateways on different
   hosts always count as different models, even for the same model ID.
 - **Best-effort evidence.** The lead's configuration record is reported by the
@@ -720,6 +782,103 @@ out, so the last record carries the latest known values) is used as it stands. A
   resumed generation with no plan-phase record is unavailable at the plan
   stage, and the code stage sees only the generation that submitted the code.
   The records come from your own worker and are trusted like the claim itself.
+
+## Checks on a Claude model provider
+
+A Codex lead's plan or code checker is a Claude checker. When you have a
+selected, usable Claude [model provider](./providers.md#cross-check-on-a-claude-provider)
+(your own, an admin-shared definition, or an organization-funded one you are
+granted), it runs on that provider, frozen when the checker is created, with
+your provider key and no Anthropic token, whatever the lead itself runs on
+(#4322 M2). With no Claude source it uses your Anthropic token as before beside
+a vendor Codex lead; beside a Codex provider lead that pair is new, because a
+Claude checker was refused for a provider-bound lead before #4322 M2. A
+selected Claude source that is unusable makes the check unavailable instead of
+spending your Anthropic token: the plan takes the human gate and the code stage
+records the checker as unavailable with no verdict. These pairs run, at both
+stages:
+
+| Lead | Checker | When |
+|---|---|---|
+| Vendor Codex | Claude provider | A Claude source is selected |
+| Codex provider | Claude provider | Both sources are selected |
+| Codex provider | Vendor Claude (your Anthropic token) | A Codex source and no Claude source |
+
+- **Model.** The checker's model is resolved through the provider's map (an
+  alias key or a mapped model ID); one that is not in the map makes the check
+  unavailable.
+- **Same-model guard.** It compares the two models before any credential is
+  delivered, as [above](#the-same-model-guard).
+- **Plain verdict.** The checker asks for no structured output, so a verdict
+  that fails the verdict checks is not re-asked (see
+  [Claude checker isolation](#claude-checker-isolation)).
+- **Revocation.** A key rotated, disabled or deleted while the checker is
+  queued, a destination removed from the allowlist, or an organization grant
+  revoked decides the check unavailable, at the claim or at its final re-check;
+  the checker is never parked for you to resume.
+- **Workers.** A provider-bound Claude checker needs a worker advertising
+  `claude_provider_checker_v1`. The capability and the rollout order are on the
+  [providers page](./providers.md#cross-check-on-a-claude-provider).
+
+Hosted acceptance with a real gateway is pending and not verified here (#4473).
+
+## Provider-bound checks and your key
+
+A check whose checker runs on a model provider (Claude or Codex, plan or code
+stage) holds your provider key in the worker while the checker's output comes
+back. The worker screens what leaves the check for that key, and fails the check
+instead of delivering a result it cannot show is clear of it. A vendor check and
+eval grading are unchanged.
+
+- **Masked.** A literal key in the verdict is delivered masked. That covers the
+  key's JSON-escaped, `\/`, HTML-safe and percent-encoded spellings, and a
+  spelling split inside one string by format characters (such as a zero-width
+  space), DEL or a C1 control character.
+- **Fails closed.** The check fails, with no verdict delivered, when the verdict
+  has a duplicate JSON member or a structure past its size or nesting bound
+  (malformed), or when a key is still readable after masking, including one
+  written with escapes inside a member name or value, or when masking itself
+  produces a key. A key split by a control character below U+0020 or an ANSI
+  sequence fails the check too: written as a JSON escape it is still readable after masking, and
+  written as a raw character below U+0020 the verdict is invalid JSON
+  (malformed). A final key check runs at the point each of the verdict, the
+  run messages, the usage checkpoints and the log lines leaves the worker.
+- **Claude CLI output is scanned first.** For a Claude provider checker, the
+  CLI's output is scanned structurally before the SDK parses each line. A line
+  over 4 MiB, nested deeper than 64 levels, holding more than 65,536 values or
+  holding a raw U+2028 or U+2029 is refused, and so is a result or init event
+  past its size or nesting bound.
+- **The check's own log lines are written ASCII-only**: a character past U+007F
+  is written as a `\u` escape. The terminal outbox, the git cache and other runs
+  log through the worker's base logger and are not.
+- **A fixed diagnostic, never the key.** The checker run records one of these:
+  `provider_redaction_withheld`, `provider_key_residual`,
+  `provider_frame_bound` and `provider_stdout_refused` for a failed check, and
+  `provider_key_shape` for an unavailable one. A key found in a message, a
+  usage checkpoint, a log line or the verdict body at delivery fails the check
+  with `provider_key_sink`, but that is raised after the check's message channel
+  has closed, so the run records only `model_error` and the code appears in the
+  worker's log.
+- **Key shape is refused up front.** A key made only of number characters or
+  holding a quote, a backslash, a comma, a colon, a bracket or a brace makes the
+  check unavailable (`provider_key_shape`) before any model or gateway request.
+  Settings, the admin page and `uzi provider test` warn when such a key is saved
+  or tested. See [The key](./providers.md#the-key) for the exact rule and how to
+  replace the key.
+
+Not covered, by design:
+
+- A key split across two string tokens, split by visible characters, or split by
+  invisible characters other than control and format characters.
+- A key nested in another encoding, such as base64.
+- Text a reader's viewer renders: the web's Markdown decodes a backslash escape
+  such as `\_`, a character reference such as `&#45;` and emphasis, so text with
+  no form of the key can be shown as one.
+
+A worker released before #4322 M2 already masks the exact key forms in a
+Codex provider check's verdict, run messages and log lines, but runs it without the fail-closed checks above
+(duplicate and bound checks, residual or reconstructed keys, the message,
+checkpoint and log sinks) and without the key-shape rule until it is upgraded.
 
 ## Rolling out Codex-lead checks
 

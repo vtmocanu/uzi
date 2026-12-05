@@ -30,8 +30,11 @@ import type { ClaimResponse } from "./protocol.js";
 import { PROVIDER_LANE_UNSUPPORTED, resolveProviderModel, sdkCredentialFromBinding, stripProviderCost } from "./provider-binding.js";
 import { makeTextRedactor, providerKeyForms, redactStrings } from "./redact.js";
 import type { Logger } from "./log.js";
+import type { Readable } from "node:stream";
 import type { SdkQueryFn } from "./sdk-executor.js";
-import { CODE_VERDICT_SCHEMA, PLAN_VERDICT_SCHEMA, codeCrossCheckBrief, codeCrossCheckBriefWithGuidance, codeGuidanceOf, crossCheckBrief, crossCheckPrompt, CrossCheckMalformedError, validateCodeFindings, validateVerdict } from "./codex/cross-check.js";
+import { CODE_VERDICT_SCHEMA, PLAN_VERDICT_SCHEMA, codeCrossCheckBrief, codeCrossCheckBriefWithGuidance, codeGuidanceOf, crossCheckBrief, crossCheckPrompt, CrossCheckMalformedError, guardedProviderVerdict, validateCodeFindings, validateVerdict } from "./codex/cross-check.js";
+import { boundedWalk, FRAME_WALK_LIMITS } from "./bounded-json.js";
+import { ClaudeStdoutGuard } from "./claude-stdout-guard.js";
 import { CrossCheckCheckerUnavailableError } from "./codex/model-rejection.js";
 import {
   buildIsolatedPreToolUse,
@@ -44,7 +47,7 @@ import {
   type IsolationSurface,
 } from "./isolated-executor.js";
 import { buildSdkEnv, type SdkCredential } from "./sdk-env.js";
-import { crossCheckExecutionError } from "./cross-check-diagnostic.js";
+import { crossCheckDiagnostic, crossCheckExecutionError, crossCheckProviderError, providerClassOf } from "./cross-check-diagnostic.js";
 import { defaultQueryFn, isErrorResult, isResult, mapSdkMessage, promptStream } from "./sdk-messages.js";
 import { killProcessGroup, killProcessGroupOnly, processGroupPresent, spawnDetached } from "./sdk-spawn.js";
 import { CrossCheckConfinementError, priorCrossCheckFailure } from "./cross-check-confinement.js";
@@ -58,7 +61,8 @@ export function checkerSurface(structured: boolean): IsolationSurface {
   return structured ? { ...CHECKER_SURFACE, structuredOutputCarrier: STRUCTURED_OUTPUT_CARRIER } : CHECKER_SURFACE;
 }
 
-/** The verdict is the result frame's structured_output (serialized) when present, else the final result text; anything larger is malformed. */
+/** The verdict is the result frame's structured_output (serialized) when present, else the final result text; anything larger is malformed.
+ *  A provider-bound check sets no outputFormat: its verdict is the raw result text only (providerVerdictText). */
 const MAX_VERDICT_BYTES = 64 * 1024;
 /** A bounded turn budget: a check is a handful of reads, never an open-ended session. */
 const DEFAULT_MAX_TURNS = 60;
@@ -229,14 +233,15 @@ export class CodeToolBudget {
   private readonly observed = new Set<string>();
   private readonly denied = new Set<string>();
   private exceeded = false;
-  constructor(private readonly abort: AbortController, private readonly carrier?: string) {}
+  constructor(private readonly abort: AbortController, private readonly carrier?: string,
+    private readonly onDenied?: (id: string) => void) {}
   /** Whether the budget hook refused this tool call (read-only; activity evidence maps it to `limit`). */
   wasDenied(id: string): boolean { return this.denied.has(id); }
-  private admit(id: unknown): boolean {
+  private admit(id: unknown, abortOnLimit = true): boolean {
     if (this.exceeded) return false;
     if (typeof id !== "string" || !id || (!this.ids.has(id) && this.ids.size >= 200)) {
       this.exceeded = true;
-      this.abort.abort(new CrossCheckConfinementError("tool_budget"));
+      if (abortOnLimit) this.abort.abort(new CrossCheckConfinementError("tool_budget"));
       return false;
     }
     this.ids.add(id);
@@ -248,9 +253,13 @@ export class CodeToolBudget {
     // The carrier ends the turn and is neither a read nor an effect: it is not counted, but an
     // already exceeded budget still refuses it (falls through to the deny path below).
     if (!this.exceeded && this.carrier !== undefined && input.tool_name === this.carrier) return {};
-    if (!this.executed.has(id) && this.admit(id)) { this.executed.add(id); return {}; }
+    if (!this.executed.has(id) && this.admit(id, false)) { this.executed.add(id); return {}; }
     this.exceeded = true;
-    if (typeof id === "string") this.denied.add(id);
+    if (typeof id === "string") {
+      this.denied.add(id);
+      // The abort closes provider stdout. Settle the pending call before its tool_result can be lost.
+      this.onDenied?.(id);
+    }
     this.abort.abort(new CrossCheckConfinementError("tool_budget"));
     return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny",
       permissionDecisionReason: "cross-check tool budget exceeded" } };
@@ -327,6 +336,11 @@ class ActivityMapper {
     } catch { /* telemetry only */ }
   }
 
+  settleDenied(id: string): void {
+    if (!this.begun.delete(id)) return;
+    try { this.recorder.settle(id, { outcome: "limit" }); } catch { /* telemetry only */ }
+  }
+
   private onAssistant(frame: Record<string, unknown>): void {
     const content = asRecord(frame["message"])?.["content"];
     if (!Array.isArray(content)) return;
@@ -394,6 +408,58 @@ class ActivityMapper {
   }
 }
 
+/** The members of a result frame the D33 frame walk leaves out: `result` is the verdict text (it has its own
+ *  byte cap and scan, providerVerdictText) and `structured_output` is only ever tested for presence. */
+const RESULT_FRAME_UNWALKED: readonly string[] = ["result", "structured_output"];
+
+/**
+ * PRD #4322 D33: whether a provider-bound init or result frame fits FRAME_WALK_LIMITS, answered BEFORE any
+ * projection, cost stripping, redaction or serialisation of it. The walk covers the frame minus the `skip`
+ * members: they are left out of a view of the frame's own members (member references only; no nested value
+ * is read), and a frame with more members than the node budget is refused at the member that passes it.
+ */
+function frameWithinBound(frame: Record<string, unknown>, skip: readonly string[]): boolean {
+  const view: Record<string, unknown> = Object.create(null);
+  let members = 0;
+  for (const key in frame) {
+    if (!Object.hasOwn(frame, key) || skip.includes(key)) continue;
+    if (++members > FRAME_WALK_LIMITS.maxNodes) return false;
+    view[key] = frame[key];
+  }
+  return boundedWalk(view, FRAME_WALK_LIMITS).ok;
+}
+
+/**
+ * PRD #4322 D33 and D34: the verdict text of a SUCCESSFUL provider-bound result frame. The request set no
+ * outputFormat, so the verdict is the raw `result` text. It goes through guardedProviderVerdict (byte cap,
+ * bounded scan, key mask, residual-key check) BEFORE any validator parses it, and the validators and the
+ * returned text are the guarded (masked) one. A present `structured_output` is a frame this request cannot
+ * have earned: it is refused by presence, never stringified.
+ */
+function providerVerdictText(resultFrame: Record<string, unknown>, code: boolean, forms: readonly string[]): string {
+  if (resultFrame["structured_output"] !== undefined) {
+    throw new CrossCheckMalformedError("cross-check provider result carries structured output", "completion_invalid");
+  }
+  const result = resultFrame["result"];
+  // The byte cap is the guard's first step, so an oversized string is refused there as result_cap.
+  if (typeof result !== "string") throw new CrossCheckMalformedError("cross-check requires one bounded complete verdict", "result_cap");
+  const guarded = guardedProviderVerdict(result, code ? CODE_COVERAGE_LIMITS.verdictBytes : MAX_VERDICT_BYTES, forms);
+  if (code) validateCodeFindings(guarded);
+  else validateVerdict(guarded);
+  return guarded;
+}
+
+/**
+ * A failure the worker itself classified: a typed class, or an error branded by `crossCheckExecutionError`, read from the
+ * class and the brand and never from text. `transport_ended` is not one: it is the absence of a result, which a refusal
+ * of the stream explains better.
+ */
+function workerClassified(error: unknown): boolean {
+  if (priorCrossCheckFailure(error) !== "unknown") return true;
+  const code = crossCheckDiagnostic(error, "plan", "claude").code;
+  return code !== "unknown_execution_error" && code !== "transport_ended";
+}
+
 /** A timeout never certifies a still-pending reader shutdown. */
 async function boundedCleanup<T>(work: Promise<T>, deadline: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
@@ -404,31 +470,33 @@ async function boundedCleanup<T>(work: Promise<T>, deadline: number): Promise<T>
   } finally { if (timer) clearTimeout(timer); }
 }
 
+/** What the checker needs of a spawned CLI: its pid, and (a provider-bound check) the stdout it wraps. */
+type CheckerSpawn = (opts: SpawnOptions) => { pid?: number; stdout?: Readable | null };
+
 export interface ClaudeCrossCheckOptions {
   /** Worker credential paths the path guard denies. Required and non-empty. */
   secretPaths: readonly string[];
   queryFn?: SdkQueryFn;
-  spawn?: (opts: SpawnOptions) => { pid?: number };
+  spawn?: CheckerSpawn;
   kill?: (pid: number | undefined) => boolean;
   /** Code cleanup uses group-only signals, never a reused bare PID. */
   killGroupOnly?: (pgid: number) => boolean;
   groupPresent?: (pgid: number) => boolean | undefined;
   maxTurns?: number;
+  /**
+   * TEST ONLY: main.ts never sets it. Called with the stdout guard of every provider-bound spawn, as soon as it
+   * is installed, so a test can read its `stats` and its stream state (the memory, work and backpressure pins).
+   */
+  stdoutGuardForTest?: (guard: ClaudeStdoutGuard) => void;
 }
 
-// Pinned SDKAssistantMessageError literals; arbitrary assistant errors remain unclassified.
-const ASSISTANT_ERRORS = new Set<string>([
-  "authentication_failed", "oauth_org_not_allowed", "account_on_hold", "verification_required",
-  "billing_error", "rate_limit", "overloaded", "invalid_request", "model_not_found",
-  "server_error", "unknown", "max_output_tokens", "cloud_credential_error",
-]);
 const ERROR_RESULTS = new Set<string>([
   "error_during_execution", "error_max_turns", "error_max_budget_usd",
 ]);
 
 export class ClaudeCrossCheck {
   private readonly queryFn: SdkQueryFn;
-  private readonly spawn: (opts: SpawnOptions) => { pid?: number };
+  private readonly spawn: CheckerSpawn;
   private readonly kill: (pid: number | undefined) => boolean;
 
   constructor(private readonly log: Logger, private readonly opts: ClaudeCrossCheckOptions) {
@@ -444,8 +512,10 @@ export class ClaudeCrossCheck {
   async run(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
     postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
     /** Activity recorder (PRD #3166): fed paths, line ranges and counts from SDK frames, never queries or content. */
-    activity?: CheckActivityRecorder): Promise<string> {
-    return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, activity);
+    activity?: CheckActivityRecorder,
+    /** The logger of THIS claim, in place of the checker's own (PRD #4322 D33: a provider-bound claim hands its guarded one). */
+    log?: Logger): Promise<string> {
+    return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, activity, undefined, undefined, log);
   }
 
   async runGrade(claim: ClaimResponse, prompt: string, checkout: string, home: string, signal: AbortSignal,
@@ -456,7 +526,8 @@ export class ClaudeCrossCheck {
 
   private async runChecker(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
     postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
-    activity?: CheckActivityRecorder, gradePrompt?: string, observeModel?: (model: string) => void): Promise<string> {
+    activity?: CheckActivityRecorder, gradePrompt?: string, observeModel?: (model: string) => void, runLog?: Logger): Promise<string> {
+    const log = runLog ?? this.log;
     const grading = gradePrompt !== undefined;
     if (claim.kind !== (grading ? "eval_grade" : "cross_check")) throw new Error("cross-check requires a cross_check claim");
     if (claim.secrets.codex) {
@@ -465,7 +536,9 @@ export class ClaudeCrossCheck {
     }
     const provider = claim.secrets.provider;
     const token = claim.secrets.anthropic_oauth_token?.trim();
-    if (provider && (!grading || provider.engine !== "claude" || token)) {
+    // PRD #4322 M2: a Claude-engine provider binding with no OAuth token is the one provider claim this
+    // lane runs, for a check or a grade; a Codex-engine binding, or one that also carries a token, is refused.
+    if (provider && (provider.engine !== "claude" || token)) {
       if (grading) confirmNativeCleanup?.();
       throw new Error(PROVIDER_LANE_UNSUPPORTED);
     }
@@ -492,7 +565,7 @@ export class ClaudeCrossCheck {
       throw new CrossCheckCheckerUnavailableError();
     }
     const protectedValues = provider ? providerKeyForms(provider.credential) : [token!];
-    for (const value of protectedValues) this.log.addSecret(value);
+    for (const value of protectedValues) log.addSecret(value);
     const scrub = grading ? makeTextRedactor(protectedValues) : undefined;
     const gradeUsage = (payload: Record<string, unknown>) => postUsage(scrub ? redactStrings(payload, scrub) : payload);
     const gate: InitGate = { passed: false };
@@ -502,15 +575,34 @@ export class ClaudeCrossCheck {
     else signal.addEventListener("abort", onCancel, { once: true });
     const pids = new Set<number>();
     let unknownSpawn = false;
+    // PRD #4322 D33: set by `refuseStdout`, which the stdout guard of a provider-bound check calls when it
+    // refuses the CLI's output and the seam calls (reason "not_guarded") when it cannot install the guard.
+    // A local flag, because the SDK may replace the text of the stream error the refusal raises.
+    let stdoutRefused = false;
     let iterator: AsyncIterator<unknown> | undefined;
     let readersStopped = false;
     let queryStarted = false;
     // Grading needs the original JSON tokens. The SDK's structured output
-    // has already decoded numbers and discarded duplicate members.
-    const schema = grading ? undefined : code ? CODE_VERDICT_SCHEMA : PLAN_VERDICT_SCHEMA;
-    const surface = checkerSurface(!grading);
-    const budget = grading || code ? new CodeToolBudget(abort, grading ? undefined : STRUCTURED_OUTPUT_CARRIER) : undefined;
-    const mapper = activity ? new ActivityMapper(activity, checkout, budget) : undefined;
+    // has already decoded numbers and discarded duplicate members. A provider-bound check
+    // (PRD #4322 D34) needs them too: its raw result text is scanned and masked before any parse,
+    // which the carrier's decoded value would bypass. With no schema the carrier leaves BOTH surface
+    // call sites (the options surface and the run loop's init check) and the read budget.
+    const schema = grading || provider ? undefined : code ? CODE_VERDICT_SCHEMA : PLAN_VERDICT_SCHEMA;
+    const surface = checkerSurface(schema !== undefined);
+    let mapper: ActivityMapper | undefined;
+    const budget = grading || code ? new CodeToolBudget(abort, schema !== undefined ? STRUCTURED_OUTPUT_CARRIER : undefined,
+      provider && code && activity ? (id) => mapper?.settleDenied(id) : undefined) : undefined;
+    // PRD #4322 D33: the frame bound and the guarded verdict apply to a provider-bound CHECK only; grading
+    // and the vendor path are unchanged.
+    const providerBound = provider !== undefined && !grading;
+    // Record the refusal and abort the LOCAL controller: the `finally` below then stops the SDK readers and
+    // kills or confirms the process group of every pid recorded in `pids`, exactly as for any other failure.
+    const refuseStdout = (reason: string): void => {
+      stdoutRefused = true;
+      log.warn("cross-check Claude stdout refused", { reason });
+      abort.abort(crossCheckExecutionError("provider_stdout_refused"));
+    };
+    mapper = activity ? new ActivityMapper(activity, checkout, budget) : undefined;
     let usageInit = false;
     let resultPosted = false;
     let failed = true;
@@ -519,15 +611,31 @@ export class ClaudeCrossCheck {
     let nativeClean = false;
     try {
       const options = buildClaudeCrossCheckOptions({
-        cwd: checkout, homeDir: home, credential, log: this.log, secretPaths: this.opts.secretPaths, gate,
+        cwd: checkout, homeDir: home, credential, log, secretPaths: this.opts.secretPaths, gate,
         grading, brief: grading ? EVAL_GRADE_BRIEF : code ? codeCrossCheckBriefWithGuidance("Read, Grep and Glob", codeGuidanceOf(claim)) : crossCheckBrief("Read, Grep and Glob"), maxTurns: this.opts.maxTurns,
         outputSchema: schema,
         ...(budget ? { toolBudgetHook: budget.hook } : {}),
         ...(resolvedModel ? { model: resolvedModel } : {}), ...(effort ? { effort } : {}),
         spawn: (spawnOpts) => {
           const proc = this.spawn(spawnOpts);
+          // The pid is recorded first, so the stage's own cleanup in `finally` covers this process even when the guard fails to install.
           if (Number.isSafeInteger(proc.pid) && proc.pid! > 0) pids.add(proc.pid!);
           else unknownSpawn = true;
+          if (providerBound) {
+            // PRD #4322 D33: a structural bound on the raw stdout, ahead of the SDK's reader. The stream is
+            // replaced ON the spawned object, so its live `killed`, `exitCode`, `signalCode`, `kill`, `on`
+            // and `off` stay the SDK's to use. A child without a stdout cannot be bounded: fail closed.
+            try {
+              const stdout = proc.stdout;
+              if (!stdout) throw new Error("no stdout");
+              const guard = new ClaudeStdoutGuard(stdout, abort.signal, refuseStdout);
+              proc.stdout = guard;
+              this.opts.stdoutGuardForTest?.(guard);
+            } catch {
+              refuseStdout("not_guarded");
+              throw crossCheckExecutionError("provider_stdout_refused");
+            }
+          }
           return proc as unknown as SpawnedProcess;
         },
       });
@@ -544,12 +652,19 @@ export class ClaudeCrossCheck {
         if (next.done) { readersStopped = true; break; }
         const msg = next.value;
         signal.throwIfAborted();
+        const frame = asRecord(msg);
+        // PRD #4322 D33: the first thing done with an init or result frame of a provider-bound check, ahead
+        // of the activity mapper, the init check, the projection and the cost stripping. An over-bound frame
+        // is refused here, so none of them reads it.
+        if (providerBound && frame) {
+          const unwalked = isResult(msg) ? RESULT_FRAME_UNWALKED : frame["type"] === "system" && frame["subtype"] === "init" ? [] : undefined;
+          if (unwalked && !frameWithinBound(frame, unwalked)) throw crossCheckExecutionError("provider_frame_bound");
+        }
         // Before the budget latch can throw: a hook-denied call's tool_result must still settle as `limit`.
-        mapper?.observe(asRecord(msg));
+        mapper?.observe(frame);
         budget?.assertWithinBudget();
         const refusal = guardIsolatedFrameRefusal(msg, gate, surface);
         if (refusal) throw new CrossCheckConfinementError(refusal.code);
-        const frame = asRecord(msg);
         budget?.observe(frame);
         if (frame?.["type"] === "system" && frame["subtype"] === "init") {
           // The validated init frame is the first evidence that the model session started.
@@ -570,7 +685,7 @@ export class ClaudeCrossCheck {
             // PINNED model rejected before any model content is the user's configuration; any
             // other error, or the same classification on a worker-default model, stays model_error.
             if (error === "model_not_found" && modelPinned && !sawContent) throw new CrossCheckCheckerUnavailableError();
-            if (typeof error === "string" && ASSISTANT_ERRORS.has(error)) throw crossCheckExecutionError("provider_error");
+            if (providerClassOf(error) !== undefined) throw crossCheckProviderError(error);
             throw new Error("cross-check model error");
           }
           if (hasContent(frame)) sawContent = true;
@@ -598,19 +713,24 @@ export class ClaudeCrossCheck {
           && ERROR_RESULTS.has(resultFrame["subtype"])) throw crossCheckExecutionError("checker_error_result");
         throw new Error("cross-check model error");
       }
-      const structured = resultFrame["structured_output"];
-      const text = !grading && structured !== undefined ? JSON.stringify(structured) : resultFrame["result"];
-      if (typeof text !== "string" || Buffer.byteLength(text) > (grading ? EVAL_GRADE_RESULT_LIMIT : code ? CODE_COVERAGE_LIMITS.verdictBytes : MAX_VERDICT_BYTES)) {
-        if (grading) throw new InvalidEvalGradeResult();
-        throw new CrossCheckMalformedError("cross-check requires one bounded complete verdict", "result_cap");
-      }
-      if (grading) {
-        if (protectedValues.some(value => text.includes(value))) throw new InvalidEvalGradeResult();
-        completedText = validateEvalGradeResult(text, scrub);
+      if (providerBound) {
+        // D34 and D33: the raw result text, guarded (masked) before any validator, and the guarded text is the verdict.
+        completedText = providerVerdictText(resultFrame, code, protectedValues);
       } else {
-        if (code) validateCodeFindings(text);
-        else validateVerdict(text);
-        completedText = text;
+        const structured = resultFrame["structured_output"];
+        const text = !grading && structured !== undefined ? JSON.stringify(structured) : resultFrame["result"];
+        if (typeof text !== "string" || Buffer.byteLength(text) > (grading ? EVAL_GRADE_RESULT_LIMIT : code ? CODE_COVERAGE_LIMITS.verdictBytes : MAX_VERDICT_BYTES)) {
+          if (grading) throw new InvalidEvalGradeResult();
+          throw new CrossCheckMalformedError("cross-check requires one bounded complete verdict", "result_cap");
+        }
+        if (grading) {
+          if (protectedValues.some(value => text.includes(value))) throw new InvalidEvalGradeResult();
+          completedText = validateEvalGradeResult(text, scrub);
+        } else {
+          if (code) validateCodeFindings(text);
+          else validateVerdict(text);
+          completedText = text;
+        }
       }
       failed = false;
     } catch (err) {
@@ -655,12 +775,17 @@ export class ClaudeCrossCheck {
       } catch (error) {
         failure ??= { error };
       } finally {
-        for (const value of protectedValues) this.log.removeSecret(value);
+        for (const value of protectedValues) log.removeSecret(value);
       }
     }
     if ((code || confirmNativeCleanup) && !nativeClean) throw new CrossCheckConfinementError("cleanup_unconfirmed", failure ? priorCrossCheckFailure(failure.error) : undefined);
     if (nativeClean) confirmNativeCleanup?.();
     budget?.assertWithinBudget();
+    // The one place a refusal is weighed, after the cleanup (a bad line in the result's own chunk fails a check
+    // whose result was already read). The guard forwards nothing after a refusal, so a failure the worker classified
+    // from an earlier frame (a confinement, malformed or unavailable error, a branded execution error) keeps its class;
+    // the refusal replaces success and an untyped failure, such as the stream error the SDK raises for the refused line.
+    if (stdoutRefused && !(failure && workerClassified(failure.error))) throw crossCheckExecutionError("provider_stdout_refused");
     if (failure) throw failure.error;
     if (completedText === undefined) throw new Error("cross-check ended without a result");
     return completedText;

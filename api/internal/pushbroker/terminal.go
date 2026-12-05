@@ -33,7 +33,7 @@ func TerminalRef(runID uuid.UUID) string {
 
 // maxTerminalWalkObjects bounds the connectivity walk: the number of distinct commits, trees and
 // blobs it may visit before giving up with ErrTerminalWalkTooLarge. The walk only touches objects
-// already in the in-memory storer (the budgeted pack plus the shallow-fetched bases).
+// already in the request's store (the budgeted pack plus the shallow-fetched bases).
 const maxTerminalWalkObjects = 500_000
 
 // maxTerminalPrepareDuration bounds PrepareTerminalPack and maxTerminalSendDuration bounds each
@@ -103,10 +103,18 @@ type TerminalPackOptions struct {
 	// Roots are the declared manifest roots, each of which must be a commit reachable from Tip
 	// whose tree is the declared tree.
 	Roots []TerminalRoot
+	// OnFetched has the contract of Options.OnFetched: called once, after the base fetch succeeds.
+	OnFetched func(FetchReport)
+	// Scratch is the disk scratch the preparation runs on. Nil means the process default.
+	Scratch *Scratch
 }
 
 // PreparedTerminalPack is a pack that passed PrepareTerminalPack. It holds the credential and the
-// pack until the send, never the in-memory object storer.
+// pack until the send, and it OWNS the open scratch request the preparation ran on (the
+// request's directory, its handles and its charge against the scratch budget) until Close. The
+// send builds its own remote and never reads that store, so keeping it open only extends the
+// scratch occupancy through the send. Every caller of a successful PrepareTerminalPack must call
+// Close, after the send or when it gives up.
 type PreparedTerminalPack struct {
 	ref   string
 	tip   plumbing.Hash
@@ -114,6 +122,17 @@ type PreparedTerminalPack struct {
 	pack  []byte
 	url   string
 	o     TerminalPackOptions
+	req   *scratchRequest
+}
+
+// Close releases the scratch request the preparation owns: it closes the store and every
+// handle and removes the request directory. It is safe to call on a nil pointer, on a zero
+// value and more than once.
+func (p *PreparedTerminalPack) Close() {
+	if p == nil || p.req == nil {
+		return
+	}
+	p.req.release()
 }
 
 // Ref is the terminal ref the prepared pack will be written to.
@@ -156,7 +175,8 @@ func (o TerminalOutcome) String() string {
 }
 
 // PrepareTerminalPack validates the worker's pack for a terminal create or update and proves,
-// read-only: the pack is within the inflation budget and applies on the fetched bases, the tip is
+// read-only toward the forge: the pack is within the inflation budget and applies on the fetched
+// bases (in the request's disk scratch), the tip is
 // present, the ci-config guard passes (when set), every object reachable from the tip is present
 // (shallow-fetched base snapshots are the only permitted gaps in history), every declared root is a
 // reachable commit with its declared tree and, for an update, PriorTip is a proper ancestor of the
@@ -165,14 +185,20 @@ func (o TerminalOutcome) String() string {
 // missing object), ErrPackTooLarge, ErrTipMissing, ErrCIConfigGuard, ErrTerminalRootUnreachable,
 // ErrTerminalTreeMismatch, ErrTerminalWalkTooLarge, ErrRefAdvertisementTooLarge,
 // ErrTerminalPriorMoved (update: the fetched
-// terminal ref is absent or not at PriorTip) and ErrNotDescendant (prior tip).
+// terminal ref is absent or not at PriorTip) and ErrNotDescendant (prior tip). The request's
+// disk scratch adds ErrScratchExhausted (ErrScratchDegraded is the same refusal while boot
+// accounting is degraded), ErrScratchRequestBudget and ErrFetchedPackTooLarge, which the caller
+// answers as busy; ErrScratchRefusalUnreported, a budget or out-of-space refusal go-git swallowed
+// (it wraps the refusal, so errors.Is still matches that class); and ErrScratchIO, a disk error
+// that is joined with the error the call would otherwise have returned, so a caller tests
+// ErrScratchIO before any definitive sentinel in the list above.
 //
 // Producer rule: bases are fetched at depth 1, so only each fetched base tip (default branch, work
 // branch, checkpoint ref, BaseRefs and, on update, the terminal ref) is present without its
 // history. The declared tip must therefore descend one of those fetched base tips, or the pack must
 // carry the history down to one; a commit whose parent is in neither is ErrPackInvalid. Declared
 // roots must be reachable from the tip within the pack plus those depth-1 bases.
-func PrepareTerminalPack(ctx context.Context, o TerminalPackOptions) (*PreparedTerminalPack, error) {
+func PrepareTerminalPack(ctx context.Context, o TerminalPackOptions) (prepared *PreparedTerminalPack, err error) {
 	ctx, cancel := context.WithTimeout(ctx, maxTerminalPrepareDuration)
 	defer cancel()
 
@@ -200,21 +226,44 @@ func PrepareTerminalPack(ctx context.Context, o TerminalPackOptions) (*PreparedT
 		CloneURL: o.CloneURL, Username: o.Username, PAT: o.PAT,
 		WorkBranch: o.WorkBranch, CheckpointKey: o.CheckpointKey, DefaultBranch: o.DefaultBranch,
 		BaseRefs: o.BaseRefs, Tip: o.Tip, Pack: o.Pack, AllowEmptyPack: true, CheckAdvertisement: true,
-		CIConfigGuard: o.CIConfigGuard, CIConfigPaths: o.CIConfigPaths,
+		CIConfigGuard: o.CIConfigGuard, CIConfigPaths: o.CIConfigPaths, OnFetched: o.OnFetched,
+		Scratch: o.Scratch,
 	}
 	if !prior.IsZero() {
 		in.ExtraBaseRefs = []string{ref}
 	}
-	repo, tipCommit, err := prepareFetchedPack(ctx, in)
+	fp, err := prepareFetchedPack(ctx, in)
 	if err != nil {
 		return nil, err
 	}
+	repo, tipCommit := fp.repo, fp.tip
+	// The request is open from here, and every read below is a read of the scratch: the prior
+	// ref, the shallow set, the connectivity walk. The request is released on every refusal
+	// unless it was handed to the prepared pack, and the latch check (declared last, so it runs
+	// first) clears the hand-off when it converts the outcome. A disk error on one of these
+	// reads therefore comes back marked ErrScratchIO, which a caller checks before any
+	// definitive refusal the joined error also matches.
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			fp.req.release()
+		}
+	}()
+	defer func() {
+		if out, replaced := fp.req.settle(err); replaced {
+			prepared, err, handedOff = nil, out, false
+		}
+	}()
 
 	if !prior.IsZero() {
 		// The terminal ref was fetched as a base. A ref that is gone or no longer at PriorTip is a
-		// moved or deleted ref, not a bad pack: say so before the walk reports a missing object.
-		cur, rerr := repo.Storer.Reference(plumbing.ReferenceName(ref))
-		if rerr != nil || cur.Hash() != prior {
+		// moved or deleted ref, not a bad pack: say so before the walk reports a missing object. A
+		// ref the fetch requested that cannot be read back is neither: it fails the call.
+		cur, rerr := resolveExpected(repo, plumbing.ReferenceName(ref), fp.fetched[ref])
+		if rerr != nil {
+			return nil, rerr
+		}
+		if cur != prior {
 			return nil, fmt.Errorf("%w: %s", ErrTerminalPriorMoved, ref)
 		}
 	}
@@ -249,7 +298,8 @@ func PrepareTerminalPack(ctx context.Context, o TerminalPackOptions) (*PreparedT
 		// receive-pack reads a pack for every non-delete command; the objects are already on origin.
 		pack = emptyPack()
 	}
-	return &PreparedTerminalPack{ref: ref, tip: tipCommit.Hash, prior: prior, pack: pack, url: o.CloneURL, o: o}, nil
+	handedOff = true
+	return &PreparedTerminalPack{ref: ref, tip: tipCommit.Hash, prior: prior, pack: pack, url: o.CloneURL, o: o, req: fp.req}, nil
 }
 
 // walkTerminalConnectivity visits every commit, tree and blob reachable from tip in the storer.

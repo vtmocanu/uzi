@@ -608,7 +608,7 @@ func TestAnalyticsCapacitySlotsEvidenceLiveDB(t *testing.T) {
 		t.Fatalf("open production-sized pool: %v", err)
 	}
 	t.Cleanup(prod.Close)
-	h.analyticsDeps = newAnalyticsDeps(prod)
+	h.analyticsDeps = newAnalyticsDeps(prod, 0)
 	d := h.analyticsDeps
 	now, err := time.Parse(time.RFC3339, pcNowRFC)
 	if err != nil {

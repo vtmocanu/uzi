@@ -29,8 +29,10 @@ type liveStore struct {
 	*fakeNotifStore
 	row *store.SlackRunMessage
 
-	// slackID is the owner's current resolved Slack id ("" = no deliverable link).
+	// slackID is the owner's current resolved Slack id ("" = no deliverable link); slackByUser
+	// overrides it for the owners it names.
 	slackID       string
+	slackByUser   map[uuid.UUID]string
 	deliveryErr   error
 	deliveryFn    func(call int) (pgtype.Text, error)
 	deliveryCalls int
@@ -48,13 +50,16 @@ type liveStore struct {
 	gateSetIf []store.SetSlackRunGateIfParams
 }
 
-func (l *liveStore) GetSlackDeliveryForUser(context.Context, uuid.UUID) (pgtype.Text, error) {
+func (l *liveStore) GetSlackDeliveryForUser(_ context.Context, user uuid.UUID) (pgtype.Text, error) {
 	l.deliveryCalls++
 	if l.deliveryFn != nil {
 		return l.deliveryFn(l.deliveryCalls)
 	}
 	if l.deliveryErr != nil {
 		return pgtype.Text{}, l.deliveryErr
+	}
+	if id, ok := l.slackByUser[user]; ok {
+		return txt(id), nil
 	}
 	if l.slackID == "" {
 		return pgtype.Text{}, pgx.ErrNoRows

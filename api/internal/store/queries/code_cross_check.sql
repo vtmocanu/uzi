@@ -32,7 +32,7 @@ SELECT * FROM cross_checks WHERE checker_run_id = @child_id;
 -- name: CreateCodeCrossCheckChild :one
 -- Preserve the lead's frozen inference policy; declared requirements keep their repo-hint source.
 -- The five model_provider_* columns (PRD #4574 M2) are stamped from sqlc.narg parameters: all NULL is a vendor checker, all set is a provider-bound checker. createRunAtomic decides the lane under the shared secret-mutation lock (checkerLaneDecision) and verifyRunBinding asserts the inserted row equals the resolution, so an unstamped provider decision fails closed (errProviderBindingMismatch).
--- Code stage only: the child runs on the lead's worker, so a provider-bound stamp additionally requires that worker to carry the Codex provider capabilities and codex_provider_checker_v1 (the SQL twin of workerSupportsProvider for kind cross_check); a vendor stamp (model_provider_id NULL) is unaffected.
+-- Code stage only: the child runs on the lead's worker, so a provider-bound stamp additionally requires that worker to carry its engine's provider capabilities (the SQL twin of workerSupportsProvider for kind cross_check): the Codex provider capabilities and codex_provider_checker_v1 for a Codex child, claude_provider_v1 and claude_provider_checker_v1 for a Claude child (PRD #4322 M2), and nothing else is admitted; a vendor stamp (model_provider_id NULL) is unaffected.
 INSERT INTO runs (id, user_id, repo_id, kind, target_run_id, harness, priority,
  report_only, budget_wall_seconds, dispatched_at, auto_approve, issue_title,
  issue_description, required_capabilities, hinted_capabilities, ignored_inferred_capabilities, trigger_source, worker_id, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
@@ -49,9 +49,15 @@ WHERE lead.id = @lead_run_id AND lead.user_id = @user_id AND lead.worker_id = @w
  AND 'cross_check_lane_v1' = ANY(w.protocol_capabilities)
  AND w.max_cross_check_slots > 0 AND NOT w.isolated_lane AND NOT w.maintenance_fenced
  AND (sqlc.narg('model_provider_id')::uuid IS NULL OR
-      ('codex_provider_v1' = ANY(w.protocol_capabilities) AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
-       AND 'codex_runtime_v2' = ANY(w.protocol_capabilities) AND 'codex_runtime_v3' = ANY(w.protocol_capabilities)
-       AND 'codex_provider_checker_v1' = ANY(w.protocol_capabilities)))
+      CASE @child_harness::text
+       WHEN 'codex' THEN
+        ('codex_provider_v1' = ANY(w.protocol_capabilities) AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
+         AND 'codex_runtime_v2' = ANY(w.protocol_capabilities) AND 'codex_runtime_v3' = ANY(w.protocol_capabilities)
+         AND 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))
+       WHEN 'claude' THEN
+        ('claude_provider_v1' = ANY(w.protocol_capabilities) AND 'claude_provider_checker_v1' = ANY(w.protocol_capabilities))
+       ELSE false
+      END)
  AND NOT lead.report_only AND lead.fix_verdict IS DISTINCT FROM 'not_code'
  AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = lead.id AND cc.stage = 'code')
 RETURNING *;

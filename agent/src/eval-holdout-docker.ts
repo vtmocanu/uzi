@@ -179,6 +179,8 @@ async function readLauncherFrame(stream: Duplex): Promise<LauncherOutcome> {
   // Matching its wire form also rejects duplicate keys and extra lines.
   const line = frame.toString("latin1", 0, frameSize);
   if (line === '{"kind":"setup_failed"}\n') return setupFailed;
+  if (line === '{"kind":"compile_failed"}\n') return { kind: "compile_failed" };
+  if (line === '{"kind":"dependency_unavailable"}\n') return { kind: "dependency_unavailable" };
   const match = /^\{"kind":"test_completed","exitCode":(0|[1-9][0-9]{0,2}),"declaredCase":"(passed|failed|invalid)"\}\n/.exec(line);
   const exitCode = Number(match?.[1]);
   const declaredCase = match?.[2];
@@ -299,7 +301,7 @@ export function createHoldoutDockerClient(options: {
       return { id: created.Id };
     },
 
-    async startAndWait(id, launcherInput, signal) {
+    async startAndWait(id, launcherInput, signal, trial) {
       if (!/^[0-9a-f]{64}$/.test(id) || launcherInput.length === 0 || launcherInput.length > maxManifestBytes) {
         return setupFailed;
       }
@@ -313,28 +315,42 @@ export function createHoldoutDockerClient(options: {
         const attached = stream;
         operationSignal.throwIfAborted();
         operationSignal.addEventListener("abort", abort, { once: true });
-        const [outcome] = await Promise.all([
-          readLauncherFrame(attached),
+        const frame = readLauncherFrame(attached);
+        const [outcome, { wait, inputSent }] = await Promise.all([
+          // An OOM may stop the launcher halfway through its frame. On a
+          // trial, still wait for Docker's exit and inspect evidence.
+          trial ? frame.catch(() => undefined) : frame,
           (async () => {
             await call("POST", `${path}/start`, operationSignal, 204);
             operationSignal.throwIfAborted();
             // Half-close the hijacked socket to deliver EOF while retaining stdout.
-            if (!attached.writable) throw new Error("Docker attach input closed before write");
-            const inputFinished = finished(attached, { readable: false, signal: operationSignal, cleanup: true });
-            attached.end(launcherInput);
-            await inputFinished;
-            z.object({ StatusCode: z.literal(0), Error: z.null().optional() }).parse(
-              await call("POST", `${path}/wait?condition=not-running`, operationSignal, 200),
-            );
+            let inputSent = false;
+            if (attached.writable) {
+              const inputFinished = finished(attached, { readable: false, signal: operationSignal, cleanup: true });
+              attached.end(launcherInput);
+              inputSent = await inputFinished.then(() => true, error => {
+                if (!trial) throw error;
+                return false;
+              });
+            } else if (!trial) {
+              throw new Error("Docker attach input closed before write");
+            }
+            const wait = z.object({
+              StatusCode: trial ? z.number().int().min(0).max(255) : z.literal(0),
+              Error: z.null().optional(),
+            }).parse(await call("POST", `${path}/wait?condition=not-running`, operationSignal, 200));
+            return { wait, inputSent };
           })(),
         ]);
-        z.object({
+        const { State: state } = z.object({
+          Id: trial ? z.literal(id) : z.string().optional(),
           State: z.object({
-            Status: z.literal("exited"), ExitCode: z.literal(0), OOMKilled: z.literal(false), Error: z.literal(""),
+            Status: z.literal("exited"), ExitCode: z.literal(wait.StatusCode), OOMKilled: z.boolean(), Error: z.literal(""),
           }),
         }).parse(await call("GET", `${path}/json`, operationSignal, 200));
         operationSignal.throwIfAborted();
-        return outcome;
+        if (state.OOMKilled) return trial ? { kind: "oom" } : setupFailed;
+        return inputSent && wait.StatusCode === 0 && outcome ? outcome : setupFailed;
       } catch {
         return setupFailed;
       } finally {

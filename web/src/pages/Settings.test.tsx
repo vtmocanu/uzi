@@ -125,7 +125,18 @@ beforeEach(() => {
   mockApi.getMySlack.mockResolvedValue({
     slack: { member_id: null, notify: true, resolved_id: null, confirmed: false, state: "unlinked", workspace: "connected" },
   });
-  mockApi.getMySlackPrefs.mockResolvedValue({ outcome: "ping", progress: "ping", health: "ping", automation: "ping" });
+  mockApi.getMySlackPrefs.mockResolvedValue({
+    outcome: "ping",
+    progress: "ping",
+    health: "ping",
+    automation: "ping",
+    quiet_start: "",
+    quiet_end: "",
+    decisions_respect_quiet: false,
+    show_run_details: false,
+    tz: "UTC",
+    tz_source: "utc_fallback",
+  });
   mockAuth(baseUser);
 });
 

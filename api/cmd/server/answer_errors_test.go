@@ -41,6 +41,15 @@ func TestTranslateAnswerErr(t *testing.T) {
 			}
 		})
 	}
+	typed := &workersvc.AnswerTotalTooLongError{Total: 40250, Limit: 40000, Largest: 1, Count: 1}
+	got := translateAnswerErr(typed)
+	var tl *slacksvc.AnswerTotalTooLongError
+	if !errors.As(got, &tl) || tl.Total != 40250 || tl.Limit != 40000 || !errors.Is(got, slacksvc.ErrAnswerInvalid) {
+		t.Fatalf("typed total-too-long = %v, want *slacksvc.AnswerTotalTooLongError{40250, 40000} wrapping ErrAnswerInvalid", got)
+	}
+	if got := translateAnswerErr(commit(typed)); !errors.Is(got, slacksvc.ErrAnswerUncertain) {
+		t.Fatalf("commit-uncertain wrapping the typed error = %v, want ErrAnswerUncertain", got)
+	}
 	if got := translateAnswerErr(boom); got != boom {
 		t.Fatalf("an unrelated error must pass through unchanged, got %v", got)
 	}

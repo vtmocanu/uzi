@@ -15,6 +15,7 @@ type IssueTrackerConnection struct {
 	BaseURL        string    `json:"base_url"`
 	AccountID      string    `json:"account_id"`
 	AccountLogin   string    `json:"account_login"`
+	WorkspaceID    string    `json:"workspace_id,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
 	LastVerifiedAt time.Time `json:"last_verified_at"`
 }

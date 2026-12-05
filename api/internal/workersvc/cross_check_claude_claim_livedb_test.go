@@ -396,35 +396,60 @@ func TestClaudeCheckerChildInvalidPinIsCheckerUnavailableLiveDB(t *testing.T) {
 	fx.assertCheckerUnavailable(t, fx.claim(t), false, true)
 }
 
-// The assembly guard itself: a Claude child's payload carrying Codex credentials (or no
-// Anthropic token) is refused before the check row records any execution.
+// The assembly guard itself: a Claude child's payload must carry exactly one Claude credential source and
+// no Codex credentials (PRD #4322 M2: the Anthropic token OR a claude-engine provider binding). Every other
+// shape is refused before the check row records any execution: a Codex block (alone, or beside either
+// Claude source), a token beside a provider binding, a provider binding of the codex engine (alone or
+// beside the token), and no credential at all. The two accepted shapes each record the claim.
 func TestClaudeCheckerChildAssemblyRefusesLeakedFamilyLiveDB(t *testing.T) {
-	fx := newClaudeCheckerFix(t, BindModePinned)
-	worker := wkrRow(t, fx.env, fx.workerID)
-	child, err := fx.env.q.ClaimRun(fx.env.ctx, crossCheckClaimParams(worker))
-	if err != nil || child.ID != fx.kid {
-		t.Fatalf("ClaimRun: id=%s err=%v", child.ID, err)
+	setup := func(t *testing.T) (*claudeCheckerFix, store.Worker, store.Run) {
+		t.Helper()
+		fx := newClaudeCheckerFix(t, BindModePinned)
+		worker := wkrRow(t, fx.env, fx.workerID)
+		child, err := fx.env.q.ClaimRun(fx.env.ctx, crossCheckClaimParams(worker))
+		if err != nil || child.ID != fx.kid {
+			t.Fatalf("ClaimRun: id=%s err=%v", child.ID, err)
+		}
+		return fx, worker, child
 	}
-	payload := func(anthropic string, codex *ClaimCodexSecrets) *ClaimPayload {
+	payload := func(anthropic string, codex *ClaimCodexSecrets, provider *ClaimProviderBinding) *ClaimPayload {
 		p := &ClaimPayload{IssueTitle: "lead issue", IssueDescription: "lead body"}
-		p.Secrets.AnthropicOAuthToken, p.Secrets.Codex = anthropic, codex
+		p.Secrets.AnthropicOAuthToken, p.Secrets.Codex, p.Secrets.Provider = anthropic, codex, provider
 		return p
 	}
-	for name, p := range map[string]*ClaimPayload{
-		"anthropic token plus Codex credentials": payload("tok", &ClaimCodexSecrets{Capability: "cap"}),
-		"Codex credentials only":                 payload("", &ClaimCodexSecrets{Capability: "cap"}),
-		"no credential":                          payload("", nil),
-	} {
-		if err := fx.svc.assemblePlanCrossCheckInput(fx.env.ctx, worker, child, p); !errors.Is(err, ErrCrossCheckRefused) {
-			t.Fatalf("%s: err=%v, want ErrCrossCheckRefused", name, err)
+	claudeProvider := func() *ClaimProviderBinding { return &ClaimProviderBinding{Engine: "claude"} }
+	codexProvider := func() *ClaimProviderBinding { return &ClaimProviderBinding{Engine: "codex"} }
+	t.Run("refused shapes record nothing", func(t *testing.T) {
+		fx, worker, child := setup(t)
+		for name, p := range map[string]*ClaimPayload{
+			"anthropic token plus Codex credentials":                   payload("tok", &ClaimCodexSecrets{Capability: "cap"}, nil),
+			"Codex credentials only":                                   payload("", &ClaimCodexSecrets{Capability: "cap"}, nil),
+			"no credential":                                            payload("", nil, nil),
+			"anthropic token plus a claude-engine provider binding":    payload("tok", nil, claudeProvider()),
+			"codex-engine provider binding only":                       payload("", nil, codexProvider()),
+			"anthropic token plus a codex-engine provider binding":     payload("tok", nil, codexProvider()),
+			"claude-engine provider binding plus Codex credentials":    payload("", &ClaimCodexSecrets{Capability: "cap"}, claudeProvider()),
+			"token, claude-engine provider binding and Codex block":    payload("tok", &ClaimCodexSecrets{Capability: "cap"}, claudeProvider()),
+			"a provider binding with no engine and no Anthropic token": payload("", nil, &ClaimProviderBinding{}),
+		} {
+			if err := fx.svc.assemblePlanCrossCheckInput(fx.env.ctx, worker, child, p); !errors.Is(err, ErrCrossCheckRefused) {
+				t.Fatalf("%s: err=%v, want ErrCrossCheckRefused", name, err)
+			}
 		}
-	}
-	var model any
-	if err := fx.env.pool.QueryRow(fx.env.ctx, `SELECT checker_model FROM cross_checks WHERE lead_run_id=$1`, fx.lead).Scan(&model); err != nil || model != nil {
-		t.Fatalf("a refused claim recorded an execution snapshot: %v (err=%v)", model, err)
-	}
-	ok := payload("tok", nil)
-	if err := fx.svc.assemblePlanCrossCheckInput(fx.env.ctx, worker, child, ok); err != nil || ok.CrossCheck == nil {
-		t.Fatalf("Anthropic-only Claude child refused: %v", err)
+		var model any
+		if err := fx.env.pool.QueryRow(fx.env.ctx, `SELECT checker_model FROM cross_checks WHERE lead_run_id=$1`, fx.lead).Scan(&model); err != nil || model != nil {
+			t.Fatalf("a refused claim recorded an execution snapshot: %v (err=%v)", model, err)
+		}
+	})
+	for name, p := range map[string]*ClaimPayload{
+		"Anthropic-only Claude child":              payload("tok", nil, nil),
+		"claude-engine provider-only Claude child": payload("", nil, claudeProvider()),
+	} {
+		t.Run(name+" is accepted", func(t *testing.T) {
+			fx, worker, child := setup(t)
+			if err := fx.svc.assemblePlanCrossCheckInput(fx.env.ctx, worker, child, p); err != nil || p.CrossCheck == nil {
+				t.Fatalf("%s refused: %v", name, err)
+			}
+		})
 	}
 }

@@ -104,9 +104,24 @@ current `main` with one `main` CI per batch, fixing forward. Releases still gate
   with `--peak-jobs N`. Treat the result as an estimate against the 20-job cap. Include
   pending demand when planning the push wave. A missing proof stays unknown.
 - **CI slots**: let the lane owner (tower) grant at most two concurrent PR CI runs
+  (three on the user's word: run every `ci-lane.sh` call with `UZI_CI_SLOTS_MAX=3`)
   alongside main CI with `S/ci-lane.sh grant PR FULL_SHA --owner NAME`, then
   `S/ci-lane.sh release PR` after the slot is no longer needed. Use `list` to see grants.
   Keep the local slot state outside the checkout.
+  Before a grant, compare the paths each side changed since the merge base of the live
+  PR head and current `main`. On overlap the owner integrates `main`, gets `PUSH?`
+  approval and pushes; the tower then verifies the new live PR SHA, rechecks overlap if
+  `main` advanced, and grants that exact SHA. A local merge or a `PUSH?` alone is not
+  enough. This avoids a rerun for overlap already on `main`; later merges can still
+  require reintegration and fresh CI. Within the slot order below, prefer concurrent
+  slots for PRs with disjoint files.
+  Overlap confined to `specs/human.md` (on the user's word) waives only the rerun that
+  overlap would cause. Pin three SHAs: the PR head whose exact-head CI is green, the
+  `main` parent of a pure integration onto it (clean, zero remerge diff), and the
+  resulting merge head the owner's buddy approved. Any later head change, or new overlap
+  outside `specs/human.md`, voids it. `merge.sh` checks and any other exact-head CI
+  obligation still apply; if a helper refuses, the exception is no bypass. All other
+  paths, including `docs/`, use the normal rule.
   `plan` prints `SLOT IDLE` for a grant whose PR is still at the granted head, that no
   owner relies on (`relied_on`), where both CI and KinD Smoke ran on that head with no
   attempt active, the latest of each finished with one red, and the last finished over

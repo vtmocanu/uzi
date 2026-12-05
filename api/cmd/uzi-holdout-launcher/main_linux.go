@@ -24,9 +24,11 @@ const (
 type outcomeKind string
 
 const (
-	setupFailed   outcomeKind           = "setup_failed"
-	testCompleted outcomeKind           = "test_completed"
-	invalidCase   holdoutjunit.Evidence = "invalid"
+	setupFailed           outcomeKind           = "setup_failed"
+	compileFailed         outcomeKind           = "compile_failed"
+	dependencyUnavailable outcomeKind           = "dependency_unavailable"
+	testCompleted         outcomeKind           = "test_completed"
+	invalidCase           holdoutjunit.Evidence = "invalid"
 )
 
 type outcome struct {
@@ -39,6 +41,7 @@ type launcher struct {
 	stage     string
 	scratch   string
 	binPath   string
+	python    pythonBuild
 	namespace namespaceOps
 }
 
@@ -60,6 +63,7 @@ func main() {
 
 	l := launcher{
 		stage: "/stage", scratch: "/scratch", binPath: executablePath,
+		python:    pythonBuild{executable: pythonExecutable, inventory: pythonInventory},
 		namespace: namespaceOps{pid: os.Getpid(), kill: unix.Kill, wait: unix.Wait4},
 	}
 	if err := l.serve(os.Args[1:], os.Stdin, os.Stdout); err != nil {
@@ -82,10 +86,20 @@ func (l launcher) run(input io.Reader) outcome {
 		return failure
 	}
 
-	build := l.command(manifest.BuildArgv)
-	if build == nil || build.Run() != nil ||
-		!stopBuildDescendants(l.namespace.pid, l.namespace.kill, l.namespace.wait) {
+	var buildOutcome outcomeKind
+	if manifest.BuildArgv[0] == pythonBuildName {
+		buildOutcome = l.runPythonBuild(manifest.BuildArgv[1:])
+	} else {
+		build := l.command(manifest.BuildArgv)
+		if build == nil || build.Run() != nil {
+			return failure
+		}
+	}
+	if !stopBuildDescendants(l.namespace.pid, l.namespace.kill, l.namespace.wait) {
 		return failure
+	}
+	if buildOutcome != "" {
+		return outcome{Kind: buildOutcome}
 	}
 
 	// Create the report directory only after the build has finished. Its

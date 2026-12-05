@@ -11,7 +11,7 @@ import { api, type AdminSharedProvider, type User } from "../lib/api";
 // Cancel takes focus (never the destructive button) with a visible focus ring.
 vi.mock("../lib/api", async original => {
   const actual = await original<typeof import("../lib/api")>();
-  return { ...actual, api: { adminListSharedProviders: vi.fn(), listProviders: vi.fn(), adminDeleteSharedProvider: vi.fn(), adminPatchSharedProvider: vi.fn(), listUsers: vi.fn(), adminListProviderGrants: vi.fn() } };
+  return { ...actual, api: { adminListSharedProviders: vi.fn(), listProviders: vi.fn(), adminDeleteSharedProvider: vi.fn(), adminPatchSharedProvider: vi.fn(), listUsers: vi.fn(), adminListProviderGrants: vi.fn(), adminTestOperatorKey: vi.fn() } };
 });
 afterEach(cleanup);
 
@@ -147,6 +147,43 @@ it("keeps an organization-key card, its key controls and recipients inside 390px
   ]) {
     expect(within(panel).getByRole("button", { name })).toBeTruthy();
   }
+  expect(panel.scrollWidth).toBeLessThanOrEqual(panel.clientWidth + 1);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+});
+
+// PRD #4322 D38: an organization key Test whose answer carries the cross-check key-shape advisory,
+// at phone width. The advisory shows in the key panel as a status, survives the page reload the
+// Test triggers, and its long copy wraps inside the panel.
+it("shows the cross-check key-shape advisory in the organization-key panel after a Test at 390px", async () => {
+  await page.viewport(390, 844);
+  const mock = vi.mocked(api);
+  const probe = { auth_result: "ok" as const, tool_result: "passed" as const, probed_at: "2026-11-21T00:00:00Z" };
+  const row: AdminSharedProvider = {
+    id: "o2", name: "organization-gateway-with-a-rather-long-name", engine: "claude", retired: false, current_revision: 1,
+    protocol: "anthropic_messages", base_url: "https://gateway.example.com/anthropic/v1", auth_style: "bearer",
+    model_map: { haiku: { model: "org-small" } },
+    credential_mode: "operator_key", selected_user_count: 0, attached_key_count: 0, operator_all_users: false, named_grant_count: 0,
+    operator_key: { present: true, enabled: true, set_at: "2026-11-20T10:00:00Z" },
+  };
+  mock.adminListSharedProviders.mockResolvedValue({ providers: [row] });
+  mock.listProviders.mockResolvedValue({ enabled: true, allowed_base_urls: [row.base_url], providers: [] });
+  mock.listUsers.mockResolvedValue({ users: [] });
+  mock.adminListProviderGrants.mockResolvedValue({ operator_all_users: false, named_grant_count: 0, grants: [], next_cursor: null });
+  mock.adminTestOperatorKey.mockResolvedValue({ probe, key_shape_warning: "structural_character" });
+  render(<MemoryRouter><div className="px-4"><AdminSharedProviders /></div></MemoryRouter>);
+  const panel = await screen.findByTestId("operator-key-o2");
+  const loads = mock.adminListSharedProviders.mock.calls.length;
+  await userEvent.click(within(panel).getByRole("button", { name: `Test organization key for ${row.name}` }));
+  const status = within(await within(panel).findByTestId("key-shape-warning-o2")).getByRole("status");
+  await expect.poll(() => mock.adminListSharedProviders.mock.calls.length).toBeGreaterThan(loads);
+  await expect.poll(() => (within(panel).getByRole("button", { name: `Test organization key for ${row.name}` }) as HTMLButtonElement).disabled).toBe(false);
+  expect(within(panel).getByTestId("key-shape-warning-o2").contains(status)).toBe(true);
+  expect(status.textContent).toBe(
+    `Up-to-date workers refuse cross-checks on ${row.name} with this organization key: it contains a quote, backslash, comma, colon, bracket or brace. Runs, the judge, jobs and chat still use it. To use it for cross-check, replace the organization key on this page.`,
+  );
+  expect(status.getBoundingClientRect().height).toBeGreaterThan(0);
+  expect(getComputedStyle(status).visibility).toBe("visible");
+  expect(status.scrollWidth).toBeLessThanOrEqual(status.clientWidth + 1);
   expect(panel.scrollWidth).toBeLessThanOrEqual(panel.clientWidth + 1);
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
 });

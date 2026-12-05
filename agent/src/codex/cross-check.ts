@@ -26,6 +26,7 @@ import { selectCodexExecutionAuthority } from "./select.js";
 import { codexCustomProviderName } from "./config.js";
 import { ProviderModelUnmappedError, resolveCodexProviderModelSlot } from "../provider-binding.js";
 import { makeTextRedactor, providerKeyForms, redactStrings } from "../redact.js";
+import { guardProviderVerdictText } from "../provider-verdict-guard.js";
 import type { ClaimCodexProviderBinding } from "../protocol.js";
 import { CodexUsageAccountant } from "./token-accounting.js";
 import { launchCodexRoot, launchCodexEffectRoot, CODEX_BIN, SUPERVISOR_BIN, PROVIDER_CHILD_ARGV, type CodexRootHandle } from "./launcher.js";
@@ -42,6 +43,33 @@ export class CrossCheckMalformedError extends Error {
  };
  constructor(message: string, readonly subreason?: CrossCheckMalformedSubreason) {
   super(message);
+ }
+}
+
+/** The content-free shape of a final verdict text: its size, emptiness and whether it opens with a code fence. */
+function finalTextShapeOf(text: string): NonNullable<CrossCheckMalformedError["finalTextShape"]> {
+ return {
+  final_text_bytes: Buffer.byteLength(text, "utf8"),
+  final_text_empty: text.length === 0,
+  final_text_starts_with_code_fence: text.startsWith("```"),
+ };
+}
+
+/**
+ * The provider-bound pre-parse guard (provider-verdict-guard.ts) for both checker engines: returns the
+ * text the verdict validators must parse, the bound key masked, or throws the error each refusal earns.
+ * A byte-cap or bounds violation is `result_cap`; a duplicate member or syntax error, in the original
+ * text or one the mask created, is `invalid_json`; a redaction that exceeded its work budget and a key
+ * still readable in a decoded member name or string value are fixed model errors, each with its own code.
+ */
+export function guardedProviderVerdict(text: string, byteCap: number, forms: readonly string[]): string {
+ const guarded = guardProviderVerdictText(text, byteCap, forms);
+ if (guarded.ok) return guarded.text;
+ switch (guarded.refusal) {
+  case "result_cap": throw new CrossCheckMalformedError("cross-check requires one bounded complete verdict", "result_cap");
+  case "invalid_json": throw new CrossCheckMalformedError("cross-check invalid verdict JSON", "invalid_json");
+  case "redaction_withheld": throw crossCheckExecutionError("provider_redaction_withheld");
+  case "key_residual": throw crossCheckExecutionError("provider_key_residual");
  }
 }
 
@@ -93,7 +121,13 @@ Return exactly one complete JSON object, no prose, markdown fences or trailing t
 {"verdict":"approve|revise|block","summary":"...","items":[{"file":"...","severity":"info|warning|error","summary":"...","rationale":"..."}]}
 Only an evidenced plan merits approve. You cannot change files, run commands or delegate.`;
 }
-const BRIEF = crossCheckBrief("Read and Search");
+const CODEX_TOOL_BUDGET = 200;
+const CODEX_TOOL_RESERVE = 20;
+const CODEX_PLAN_BUDGET_NOTE = `You have a budget of ${CODEX_TOOL_BUDGET} tool calls (Read and Search) for this check. Pace exploration and reserve calls for your verdict. When told only a few calls remain, stop exploring and return your verdict from the evidence you already have. The first tool request after the ${CODEX_TOOL_BUDGET}th is refused and not executed; you must then return your verdict without any further tool request, because another tool request ends the check without a verdict.`;
+const CODEX_PLAN_RESERVE_NOTICE = `[uzi] Tool budget: ${CODEX_TOOL_RESERVE} calls remain. Stop exploring and return your verdict from the evidence you already have.`;
+const CODEX_PLAN_BUDGET_REFUSAL = `[uzi] Tool budget exhausted: this request was refused and not executed. Return your verdict now without any further tool request.`;
+const TOOL_BUDGET_GRACE_MS = 5 * 60_000;
+const BRIEF = crossCheckBrief("Read and Search") + "\n" + CODEX_PLAN_BUDGET_NOTE;
 export function codeCrossCheckBrief(tools: string): string {
  return `You are the code cross-checker. Use only ${tools}; you cannot change files, run commands or delegate.
 Check correctness against the issue and approved plan, contracts and safety invariants,
@@ -361,9 +395,11 @@ export interface CrossCheckModelDeps {
  launchFileop?: typeof launchCodexEffectRoot;
  prepareHome?: typeof prepareCodexRunHome;
  wireFileop?: typeof wireFileopHelper;
- /** Usage-checkpoint pacing (issue #4842); test seams. Defaults: 10 s, 100 offers per claim, the real clock and timers. */
+ /** Usage-checkpoint pacing (issue #4842); test seams. Defaults: 10 s, 100 offers per claim, the real clock and timers. setTimer/clearTimer also drive the plan checker's post-refusal grace timer. */
  usageCheckpointIntervalMs?: number;
  usageCheckpointCap?: number;
+ /** How long a Codex plan checker may take to return its verdict after its over-budget tool request was refused. Default 5 min. */
+ toolBudgetGraceMs?: number;
  now?: () => number;
  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
  clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
@@ -380,8 +416,10 @@ export class CodexCrossCheck {
  async run(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
   postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
     /** Activity recorder (PRD #3166); fed paths, line ranges and counts only: never a query or file content. */
-    activity?: CheckActivityRecorder): Promise<string> {
-  return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, activity);
+    activity?: CheckActivityRecorder,
+    /** The logger of THIS claim, in place of the checker's own (PRD #4322 D33: a provider-bound claim hands its guarded one). */
+    log?: Logger): Promise<string> {
+  return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, activity, undefined, undefined, log);
  }
 
  async runGrade(claim: EvalGradeClaim, prompt: string, checkout: string, home: string, signal: AbortSignal,
@@ -411,7 +449,8 @@ export class CodexCrossCheck {
  private async runChecker(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
   postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
   activity?: CheckActivityRecorder, grade?: { prompt: string; capability?: undefined; authMode?: undefined } | { prompt: string; capability: string; authMode: "api_key" | "subscription" },
-  observeModel?: (model: string) => void): Promise<string> {
+  observeModel?: (model: string) => void, runLog?: Logger): Promise<string> {
+  const log = runLog ?? this.log;
   const grading = grade !== undefined;
   let selected: ReturnType<typeof selectCodexExecutionAuthority> | undefined;
   try {
@@ -455,7 +494,7 @@ export class CodexCrossCheck {
   const model = providerEntry ? providerEntry.model : logicalModel!;
   const secrets = new Set<string>();
   const registerToken = (token: string): void => {
-   if (!secrets.has(token)) { secrets.add(token); this.log.addSecret(token); }
+   if (!secrets.has(token)) { secrets.add(token); log.addSecret(token); }
   };
   if (grade?.capability !== undefined) registerToken(grade.capability);
   if (binding) {
@@ -463,7 +502,8 @@ export class CodexCrossCheck {
    registerToken(binding.capability);
   }
   // Reference-counted against the runner's own registration of the same forms.
-  if (providerAuthority) for (const form of providerKeyForms(providerAuthority.providerBinding.credential)) registerToken(form);
+  const providerForms = providerAuthority ? providerKeyForms(providerAuthority.providerBinding.credential) : [];
+  for (const form of providerForms) registerToken(form);
   const gradeUsage = (payload: Record<string, unknown>) =>
    postUsage(grading ? redactStrings(payload, makeTextRedactor(Array.from(secrets))) : payload);
   const registry = new ExecutionRegistry(newLocalExecutionEpoch(0));
@@ -496,9 +536,9 @@ export class CodexCrossCheck {
     cpOffered++;
     cpLastAt = cpNow();
     void Promise.resolve(gradeUsage({ event: CODEX_USAGE_CHECKPOINT_EVENT, subtype: "cross_check", modelUsage }))
-     .catch((error: unknown) => this.log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) }));
+     .catch((error: unknown) => log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) }));
    } catch (error) {
-    this.log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) });
+    log.warn("cross-check usage checkpoint failed", { run_id: claim.run_id, error: error instanceof Error ? error.message : String(error) });
    }
   };
   const noteUsageAdopted = (): void => {
@@ -515,9 +555,18 @@ export class CodexCrossCheck {
   let completedText: string | undefined;
   let failure: { error: unknown } | undefined;
   const operation = !grading && binding?.authMode === "subscription"
-   ? acquireCodexOperationScope(this.client, claim.run_id, claim.claim_generation ?? 0, {}, undefined, undefined, this.log, codexOperationAuthorityIdentity(binding.capability)) : undefined;
+   ? acquireCodexOperationScope(this.client, claim.run_id, claim.claim_generation ?? 0, {}, undefined, undefined, log, codexOperationAuthorityIdentity(binding.capability)) : undefined;
   const failedRoot = new AbortController();
-  signal = AbortSignal.any([signal, failedRoot.signal]);
+  // Codex plan stage only: an over-budget request is refused once, then the verdict is bounded by a grace timer.
+  const planBudget = !grading && claim.cross_check?.stage === "plan";
+  const budgetRoot = new AbortController();
+  let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+  let budgetExpired = false;
+  let refused = false;
+  const clearBudgetTimer = (): void => {
+   if (budgetTimer !== undefined) { cpClear(budgetTimer); budgetTimer = undefined; }
+  };
+  signal = AbortSignal.any([signal, failedRoot.signal, budgetRoot.signal]);
   const stopAdmission = (): void => {
    auth?.closeAdmissionAndCancel();
    void transport?.close();
@@ -735,15 +784,31 @@ export class CodexCrossCheck {
      if (hasOutput(note.usage)) modelActivity = true;
      if (accountant.record(threadId, note.usage)) noteUsageAdopted();
     } else if (note.method === "item/tool/call" && note.kind === "activity" && note.requestId !== undefined) {
-     if (++calls > 200) throw crossCheckExecutionError("tool_budget_exceeded");
+     if (!planBudget && ++calls > CODEX_TOOL_BUDGET) throw crossCheckExecutionError("tool_budget_exceeded");
      if (!bound || typeof params?.callId !== "string") throw new Error("cross-check foreign tool callback");
+     if (planBudget) {
+      ++calls;
+      if (calls > CODEX_TOOL_BUDGET + 1) throw crossCheckExecutionError("tool_budget_exceeded");
+      if (calls === CODEX_TOOL_BUDGET + 1) {
+       refused = true;
+       budgetTimer = cpSet(() => {
+        budgetTimer = undefined;
+        budgetExpired = true;
+        budgetRoot.abort();
+       }, this.deps.toolBudgetGraceMs ?? TOOL_BUDGET_GRACE_MS);
+       transport.respond(note.requestId, { result: {
+        contentItems: [{ type: "inputText", text: CODEX_PLAN_BUDGET_REFUSAL }], success: false } });
+       continue;
+      }
+     }
      const activityKind = activity ? beginActivity(activity, params.callId, params.tool, params.arguments) : undefined;
      const result = await broker.handleToolCall({ threadId, turnId, callId: params.callId },
       params.tool, params.arguments, "root");
      if (activity && activityKind) settleActivity(activity, params.callId, activityKind, result);
+     const body = result.ok ? fence("repository_excerpt", JSON.stringify(result.output)) : result.message;
      transport.respond(note.requestId, { result: {
-      contentItems: [{ type: "inputText", text: result.ok
-       ? fence("repository_excerpt", JSON.stringify(result.output)) : result.message }],
+      contentItems: [{ type: "inputText", text: planBudget && calls === CODEX_TOOL_BUDGET - CODEX_TOOL_RESERVE
+       ? `${body}\n${CODEX_PLAN_RESERVE_NOTICE}` : body }],
       success: result.ok,
      } });
     } else if (note.kind === "activity" && note.requestId !== undefined) {
@@ -801,6 +866,16 @@ export class CodexCrossCheck {
       if (authenticatedNotes.has(note)) throw crossCheckExecutionError("no_complete_verdict");
       throw new Error("cross-check terminal turn has no complete verdict");
      }
+     if (!grading && providerAuthority) {
+      // PRD #4322: the provider pre-parse guard runs before either verdict validator, and the text it
+      // returns (the key masked) is what they parse and what this check returns. Grading and vendor checks skip it.
+      const original = verdictText;
+      try { verdictText = guardedProviderVerdict(original, verdictLimit, providerForms); }
+      catch (error) {
+       if (error instanceof CrossCheckMalformedError && claim.cross_check?.stage !== "code") error.finalTextShape = finalTextShapeOf(original);
+       throw error;
+      }
+     }
      if (grading) {
       if (Array.from(secrets).some(secret => verdictText!.includes(secret))) throw new InvalidEvalGradeResult();
       verdictText = validateEvalGradeResult(verdictText, makeTextRedactor(Array.from(secrets)));
@@ -809,11 +884,7 @@ export class CodexCrossCheck {
      } else {
       try { validateVerdict(verdictText); }
       catch (error) {
-       if (error instanceof CrossCheckMalformedError) error.finalTextShape = {
-        final_text_bytes: Buffer.byteLength(verdictText, "utf8"),
-        final_text_empty: verdictText.length === 0,
-        final_text_starts_with_code_fence: verdictText.startsWith("```"),
-       };
+       if (error instanceof CrossCheckMalformedError) error.finalTextShape = finalTextShapeOf(verdictText);
        throw error;
       }
      }
@@ -822,15 +893,17 @@ export class CodexCrossCheck {
      if (transport.protocolFailure) throw transport.protocolFailure;
      succeeded = true;
      completedText = verdictText;
+     clearBudgetTimer();
      break;
     } else if (note.method === "turn/completed" || note.method === "item/tool/call") {
      throw new Error("cross-check malformed lifecycle frame");
     }
    }
-   if (!succeeded) throw crossCheckExecutionError("transport_ended");
+   if (!succeeded) throw crossCheckExecutionError(refused ? "tool_budget_exceeded" : "transport_ended");
   } catch (error) {
-   failure = { error };
+   failure = { error: budgetExpired ? crossCheckExecutionError("tool_budget_exceeded") : error };
   } finally {
+   clearBudgetTimer();
    // The last coalesced checkpoint goes out first, synchronously, and the path then closes so the
    // final result is always the last usage frame.
    if (cpDirty) offerCheckpoint();
@@ -855,7 +928,7 @@ export class CodexCrossCheck {
    } catch (error) {
     failure ??= { error };
    } finally {
-    for (const secret of secrets) this.log.removeSecret(secret);
+    for (const secret of secrets) log.removeSecret(secret);
    }
   }
   if (!cleanupOK) throw new Error("cross-check cleanup unconfirmed");

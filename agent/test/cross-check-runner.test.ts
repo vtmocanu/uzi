@@ -39,6 +39,9 @@ function rig(options: {
  holdTurn?: boolean;
  holdStat?: boolean;
  refresh?: boolean;
+ /** Ordered event log: the root disposals append "dispose:<name>". */
+ events?: string[];
+ deps?: Partial<CrossCheckModelDeps>;
 } = {}) {
  const requests: Frame[] = [];
  const ops: string[] = [];
@@ -66,6 +69,7 @@ function rig(options: {
   return { transport: { stdin, stdout, stderr: null }, whenFailed, failed: undefined,
    dispose: async () => {
     disposed.push(name);
+    options.events?.push("dispose:" + name);
     stdout.end();
     if (options.failDispose && name === "provider") throw new Error("dispose");
     return { clean: options.clean !== false };
@@ -97,6 +101,7 @@ function rig(options: {
    data: Buffer.from("export const anchor = true;").toString("base64"), size: Buffer.byteLength("export const anchor = true;") });
  });
  const deps: CrossCheckModelDeps = {
+  ...options.deps,
   prepareHome: async () => {},
   launchFileop: async (spec) => { specs.push(spec); return fileop; },
   launchProvider: async (spec) => { specs.push(spec); return provider; },
@@ -1153,7 +1158,7 @@ for (const stage of ["plan", "code"] as const) {
      yield sdkInit; yield { type: "assistant", parent_tool_use_id: null, error };
     })()) as unknown as SdkQueryFn,
    }) });
-   assertDiagnostic(r, stage, "claude", "provider_error");
+   assertDiagnostic(r, stage, "claude", "provider_error", true, undefined, error);
   });
  }
  for (const subtype of ["error_during_execution", "error_max_turns", "error_max_budget_usd", "error_max_structured_output_retries"]) {
@@ -1255,6 +1260,7 @@ async function diagnosticScenario(stage: "plan" | "code", harness: "claude" | "c
  error?: unknown;
  post?: (messages: any[], index: number) => void;
  authenticatedMessages?: boolean;
+ modelTimeoutMs?: number;
 } = {}) {
  const root = await fs.mkdtemp(path.resolve(import.meta.dirname, "../../.uzi/scratch/diagnostic-"));
  const recorded = recordingLogger();
@@ -1363,7 +1369,7 @@ async function diagnosticScenario(stage: "plan" | "code", harness: "claude" | "c
    messageClient.hasFeature = (name) => name === "claim_generation_fence";
   }
   await new CrossCheckRunner(client, git, recorded.logger, { homeRoot: root, outbox, rearm,
-   pollMs: 1000, batchMs: 60_000, modelTimeoutMs: 5000,
+   pollMs: 1000, batchMs: 60_000, modelTimeoutMs: options.modelTimeoutMs ?? 5000,
    ...(harness === "codex" ? { model } : { claudeModel: model }),
   }).execute(c);
   if (handlerErrors.length) throw new AggregateError(handlerErrors, "authenticated message handler assertions failed");
@@ -1384,13 +1390,14 @@ async function diagnosticScenario(stage: "plan" | "code", harness: "claude" | "c
  }
 }
 
-function exactDiagnostic(stage: "plan" | "code", harness: "claude" | "codex", code: DiagnosticCode) {
- return { event: "cross_check_diagnostic", stage, harness, reason_class: "model_error", code, text: diagnosticPairs[code] };
+function exactDiagnostic(stage: "plan" | "code", harness: "claude" | "codex", code: DiagnosticCode, providerClass?: string) {
+ return { event: "cross_check_diagnostic", stage, harness, reason_class: "model_error", code,
+  ...(providerClass === undefined ? {} : { provider_class: providerClass }), text: diagnosticPairs[code] };
 }
 function assertDiagnostic(r: Awaited<ReturnType<typeof diagnosticScenario>>, stage: "plan" | "code",
  harness: "claude" | "codex", code: DiagnosticCode, open = true,
- identity: Record<string, unknown> = { error_name: "Error", local_abort: false }) {
- const payload = exactDiagnostic(stage, harness, code);
+ identity: Record<string, unknown> = { error_name: "Error", local_abort: false }, providerClass?: string) {
+ const payload = exactDiagnostic(stage, harness, code, providerClass);
  assert.deepEqual(r.diagnostics, open ? [payload] : []);
  assert.deepEqual(r.warnings, [{ level: "warn", msg: "cross-check execution incomplete", run_id: "check", ...payload, ...identity }]);
  if (open) {
@@ -1437,6 +1444,36 @@ for (const stage of ["plan", "code"] as const) for (const harness of ["claude", 
  }
 }
 
+for (const stage of ["plan", "code"] as const) {
+ for (const error of ["rate_limit", "overloaded"]) {
+  it("#4988 Claude provider class " + error + " " + stage, async () => {
+   const r = await diagnosticScenario(stage, "claude", { model: (_client, log) => new ClaudeCrossCheck(log, {
+    secretPaths: ["/run/secrets/"], queryFn: (() => (async function* () {
+     yield sdkInit; yield { type: "assistant", parent_tool_use_id: null, error };
+    })()) as unknown as SdkQueryFn,
+   }) });
+   assertDiagnostic(r, stage, "claude", "provider_error", true, undefined, error);
+   assert.equal(r.diagnostics[0].provider_class, error);
+  });
+ }
+ // Unpinned assistant error strings are never classified and never echoed.
+ const unpinned = [["glpat-", "C".repeat(20)].join(""), "https://example.test/private?x=1", "rate_limit\u001b[31m\n\u0000"];
+ for (const [i, error] of unpinned.entries()) {
+  it("#4988 Claude unpinned assistant error " + stage + " " + i, async () => {
+   const r = await diagnosticScenario(stage, "claude", { model: (_client, log) => new ClaudeCrossCheck(log, {
+    secretPaths: ["/run/secrets/"], queryFn: (() => (async function* () {
+     yield sdkInit; yield { type: "assistant", parent_tool_use_id: null, error };
+    })()) as unknown as SdkQueryFn,
+   }) });
+   assertDiagnostic(r, stage, "claude", "unknown_execution_error");
+   assert.equal("provider_class" in r.diagnostics[0], false);
+   const serialized = JSON.stringify([r.messages, r.warnings]);
+   assert.equal(serialized.includes(error), false);
+   assert.equal(serialized.includes(JSON.stringify(error).slice(1, -1)), false);
+  });
+ }
+}
+
 it("M1 unknown throws cannot brand themselves or leak arbitrary data", async () => {
  const data = ["glpat-", "A".repeat(20), " excerpt https://example.test/private /secret/path\n\t\u001b"].join("");
  const known = crossCheckExecutionError("provider_error");
@@ -1444,7 +1481,9 @@ it("M1 unknown throws cannot brand themselves or leak arbitrary data", async () 
   Object.assign(new Error(data), { name: data, code: "provider_error", reason_class: "model_error", cause: known }),
   Object.create(Object.getPrototypeOf(known)), { constructor: { name: "CrossCheckExecutionError" }, code: "provider_error" },
   Object.defineProperty({}, "code", { get() { throw new Error("must not inspect"); } }),
-  Object.create(Error.prototype)];
+  Object.create(Error.prototype),
+  Object.assign(new Error("x"), { provider_class: "rate_limit", code: "provider_error" }),
+  { provider_class: "rate_limit", code: "provider_error" }];
  // Identity is the fixed literal for the exact prototype only: Errors are "Error", everything else "other".
  const expectedName = (value: unknown) => typeof value === "object" && value !== null
   && Object.getPrototypeOf(value) === Error.prototype ? "Error" : "other";
@@ -1589,13 +1628,20 @@ for (const stage of ["plan", "code"] as const) {
   const r = await diagnosticScenario(stage, "claude", { model: (_client, log) => new ClaudeCrossCheck(log, {
    secretPaths: ["/run/secrets/"], queryFn: (() => (async function* () { yield* frames; })()) as unknown as SdkQueryFn,
   }) });
-  assertDiagnostic(r, stage, "claude", code);
+  assertDiagnostic(r, stage, "claude", code, true, undefined, code === "provider_error" ? "rate_limit" : undefined);
   assert.ok(r.messages.some(m => m.payload.event === "result"), "result accounting survives failure");
   if (name === "provider after Read" || name === "provider after Search") assert.ok(r.messages.some(m => m.payload.event === "check_activity" && m.payload.outcome === "ok"));
  });
 
- for (const mode of ["provider", "provider-search", "failed", "no-verdict", "active", "exhausted", "foreign", "future", "preauth", "interrupted", "absent-status", "future-status", "budget200", "budget201"] as const) {
+ // The Codex plan checker refuses request 201 with a reply (budget201 then approves); only a further request
+ // (budget202) or the end of the grace window (budgetGrace) fails it. The runner deadline keeps its precedence.
+ const planOnly = ["budget202", "budgetGrace", "budgetRunnerDeadline"];
+ for (const mode of (["provider", "provider-search", "failed", "no-verdict", "active", "exhausted", "foreign", "future", "preauth", "interrupted", "absent-status", "future-status", "budget200", "budget201", "budget202", "budgetGrace", "budgetRunnerDeadline"] as const)
+  .filter((m) => stage === "plan" || !planOnly.includes(m))) {
   it("M1 composed Codex " + stage + " " + mode, async () => {
+   const GRACE_MS = 654_321;
+   const events: string[] = [];
+   let replies = 0;
    const providerError = (emit: Emit, params: Record<string, unknown> = {}) => emit({ method: "error", params: {
     threadId: "thread", turnId: "turn", willRetry: false, error: { message: ["glpat-", "B".repeat(20), " excerpt https://example.test/private /private/path\\n"].join(""), codexErrorInfo: "serverOverloaded" }, ...params } });
    let count = 0;
@@ -1614,29 +1660,78 @@ for (const stage of ["plan", "code"] as const) {
      callId: "read-" + count, tool: mode === "provider-search" ? "Search" : "Read",
      arguments: mode === "provider-search" ? { path: ".", query: "anchor" } : { path: "anchor.ts" } } });
    };
-   r = rig({ notes: send,
+   const planBudget = stage === "plan" && mode.startsWith("budget");
+   const limit = mode.startsWith("budget") && mode !== "budget200" ? 201 : 200;
+   const graceMs = mode === "budgetGrace" ? 23 : GRACE_MS;
+   const deps: Partial<CrossCheckModelDeps> = mode === "budgetGrace" || mode === "budgetRunnerDeadline" ? {
+    toolBudgetGraceMs: graceMs,
+    // Real timers; only the grace timer is told apart (by its delay) and logged when it fires.
+    setTimer: (fn, ms) => setTimeout(() => { if (ms === graceMs) events.push("grace-fired"); fn(); }, ms),
+   } as Partial<CrossCheckModelDeps> : {};
+   r = rig({ notes: send, events, deps,
     beforeResponse: (frame, emit) => { if (mode === "preauth" && frame.method === "account/login/start") providerError(emit); },
     onToolReply: (frame, emit) => {
+     replies++;
+     const refusal = planBudget && replies === 201;
+     if (refusal) {
+      assert.equal(frame.result.success, false, "reply 201 is the refusal");
+      assert.match(frame.result.contentItems[0].text, /refused and not executed/);
+      events.push("reply201");
+      if (mode === "budget201") r.terminal(emit, verdict);
+      else if (mode === "budget202") send(emit);
+      return;
+     }
      assert.equal(frame.result.success, true);
      if (mode === "provider" || mode === "provider-search") providerError(emit);
-     else if (count < (mode === "budget201" ? 201 : 200)) send(emit);
+     else if (count < limit) send(emit);
      else r.terminal(emit, stage === "code" ? '{"findings":[]}' : verdict);
     },
    });
-   const result = await diagnosticScenario(stage, "codex", { model: (client, log) => new CodexCrossCheck(client, log, r.deps) });
-   if (mode === "budget200") {
+   // The refused request 201 registered no activity: only the 200 successful Reads are counted, nothing pending or untracked.
+   const assertBudgetSummary = (): void => {
+    const summaries = result.messages.filter(m => m.payload.event === "check_activity_summary");
+    assert.equal(summaries.length, 1);
+    const s = summaries[0]!.payload as { reads: Record<string, number>; searches: Record<string, number>; unsettled: number; untracked: number };
+    assert.deepEqual(s.reads, { ok: 200, denied: 0, oversize: 0, limit: 0, error: 0 });
+    assert.deepEqual(s.searches, { ok: 0, denied: 0, oversize: 0, limit: 0, error: 0 });
+    assert.equal(s.unsettled, 0);
+    assert.equal(s.untracked, 0);
+   };
+   const result = await diagnosticScenario(stage, "codex", { modelTimeoutMs: mode === "budgetRunnerDeadline" ? 2000 : undefined,
+    model: (client, log) => {
+     const inner = new CodexCrossCheck(client, log, r.deps);
+     return { run: (c, co, h, signal, ...rest) => {
+      signal.addEventListener("abort", () => events.push("runner-abort"), { once: true });
+      return inner.run(c, co, h, signal, ...rest);
+     } };
+    } });
+   if (mode === "budget200" || (planBudget && mode === "budget201")) {
     assert.deepEqual(result.diagnostics, []); assert.deepEqual(result.warnings, []);
     assert.equal(result.decisions[0][stage === "code" ? "outcome" : "verdict"], stage === "code" ? "completed" : "approve");
+    if (planBudget) assertBudgetSummary();
+   } else if (mode === "budgetRunnerDeadline") {
+    assert.equal(result.decisions[0].reason_class, "model_timeout");
+    assert.deepEqual(result.diagnostics, []);
+    const grace = events.indexOf("grace-fired");
+    assert.equal(grace, -1, "the grace timer never fires before the runner deadline wins");
+    assert.deepEqual(events.slice(0, 3), ["reply201", "runner-abort", "dispose:provider"]);
    } else {
     const code = mode === "provider" || mode === "provider-search" ? "provider_error" : mode === "failed" ? "checker_error_result"
      : mode === "no-verdict" || mode === "active" ? "no_complete_verdict" : mode === "exhausted" ? "transport_ended"
-     : mode === "budget201" ? "tool_budget_exceeded" : "unknown_execution_error";
+     : mode.startsWith("budget") ? "tool_budget_exceeded" : "unknown_execution_error";
     assertDiagnostic(result, stage, "codex", code);
+    if (planBudget) {
+     assert.ok(result.messages.some(m => m.payload.event === "result"), "result accounting survives the budget failure");
+     assertBudgetSummary();
+    }
+    if (mode === "budgetGrace") assert.deepEqual(events.slice(0, 3), ["reply201", "grace-fired", "dispose:provider"]);
+    for (const d of result.diagnostics) assert.equal("provider_class" in d, false, "Codex diagnostics never carry provider_class");
+    for (const w of result.warnings as object[]) assert.equal("provider_class" in w, false);
    }
    assert.deepEqual(r.disposed, ["provider", "fileop"]);
    assert.equal(JSON.stringify(result).includes("B".repeat(20)), false, "provider data never enters logs or diagnostics");
    if (mode === "provider" || mode === "provider-search") assert.ok(result.messages.some(m => m.payload.event === "check_activity" && m.payload.outcome === "ok"));
-   if (mode.startsWith("budget")) assert.equal(count, mode === "budget200" ? 200 : 201);
+   if (mode.startsWith("budget")) assert.equal(count, mode === "budget200" ? 200 : mode === "budget202" ? 202 : 201);
   });
  }
 }

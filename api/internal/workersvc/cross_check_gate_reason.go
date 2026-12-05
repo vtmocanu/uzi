@@ -102,11 +102,12 @@ func (s *Service) validatePlanCrossCheckGateReason(ctx context.Context, q Store,
 		if !ok {
 			return ErrInvalidState
 		}
-		// PRD #4574 M2: the same checkerLaneDecision the creation used, over a fresh read of the lead's
-		// frozen binding and the owner's sources. Refused is the server's own fact (the stage lands on
-		// the human gate; a non-pass never auto-approves). Provider is attested only when its source
-		// is unusable, since no child exists at attestation; a usable source has a checker lane, and
-		// a source that vanished is no fact to attest. Only Vendor runs the vendor-resolution check.
+		// PRD #4574 M2, PRD #4322 M2: the same checkerLaneDecision the creation used, over a fresh read
+		// of the owner's sources (the lane does not read the lead's binding). Refused is the server's
+		// own fact (the stage lands on the human gate; a non-pass never auto-approves). Provider is
+		// attested only when its source is unusable, since no child exists at attestation; a usable
+		// source has a checker lane, and a source that vanished is no fact to attest. Only Vendor runs
+		// the vendor-resolution check.
 		harness, known := OppositeHarness(lead.Harness)
 		if !known {
 			return ErrInvalidState
@@ -115,7 +116,7 @@ func (s *Service) validatePlanCrossCheckGateReason(ctx context.Context, q Store,
 		if serr != nil {
 			return serr
 		}
-		switch checkerLaneDecision(providerBoundRun(lead), harness, sources) {
+		switch checkerLaneDecision(harness, sources) {
 		case checkerLaneRefused:
 			return nil
 		case checkerLaneProvider:

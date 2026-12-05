@@ -1,7 +1,6 @@
 package pushbroker
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,9 +10,7 @@ import (
 	git "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/format/packfile"
 	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/go-git/go-git/v5/storage/memory"
 	"github.com/google/uuid"
 )
 
@@ -22,15 +19,16 @@ import (
 // push. The work is split in two so the caller can commit a "may have invoked" marker between
 // them:
 //
-//   - PrepareHeldPack is READ-ONLY: it budgets the worker's pack, fetches the bases, applies the
-//     pack in memory and proves the declared tip is present. Nothing is sent.
+//   - PrepareHeldPack is READ-ONLY toward the forge: it budgets the worker's pack, fetches the
+//     bases, applies the pack in the request's disk scratch and proves the declared tip is
+//     present. Nothing is sent.
 //   - SendHeldCreate sends ONE receive-pack command, Old = zero hash (the remote's
 //     compare-and-swap refuses an existing ref), then reads the ref back.
 //
 // No path here is forced, and a held ref is never moved: an existing ref is refused.
 
 // maxHeldPrepareDuration bounds PrepareHeldPack: the pack budget scan, the base fetch and the
-// in-memory apply. maxHeldSendDuration bounds SendHeldCreate: the push and the read-back. Each
+// apply. maxHeldSendDuration bounds SendHeldCreate: the push and the read-back. Each
 // sits inside the step-A service budget its caller derives.
 const (
 	maxHeldPrepareDuration = 60 * time.Second
@@ -73,16 +71,35 @@ type HeldPackOptions struct {
 	CIConfigGuard bool
 	// CIConfigPaths are the protected globs (runs.ci_config_paths), server-derived.
 	CIConfigPaths []string
+	// OnFetched has the contract of Options.OnFetched: called once, after the base fetch succeeds.
+	OnFetched func(FetchReport)
+	// Scratch is the disk scratch the preparation runs on. Nil means the process default.
+	Scratch *Scratch
 }
 
 // PreparedHeldPack is a pack that passed PrepareHeldPack. It holds the credential and the pack
-// until SendHeldCreate, never the in-memory object storer.
+// until SendHeldCreate, and it OWNS the open scratch request the preparation ran on (the
+// request's directory, its handles and its charge against the scratch budget) until Close.
+// The send never reads that store, so keeping it open only extends the scratch occupancy through
+// the send. Every caller of a successful PrepareHeldPack must call Close, after the send or
+// when it gives up.
 type PreparedHeldPack struct {
 	ref    string
 	tip    plumbing.Hash
 	pack   []byte
 	remote *git.Remote
 	o      HeldPackOptions
+	req    *scratchRequest
+}
+
+// Close releases the scratch request the preparation owns: it closes the store and every
+// handle and removes the request directory. It is safe to call on a nil pointer, on a zero
+// value and more than once.
+func (p *PreparedHeldPack) Close() {
+	if p == nil || p.req == nil {
+		return
+	}
+	p.req.release()
 }
 
 // Ref is the held ref the prepared pack will be created at.
@@ -123,10 +140,17 @@ var ErrHeldCreateRefused = errors.New("pushbroker: held create refused by the re
 
 // PrepareHeldPack validates the worker's pack for a held create and proves, read-only, that it
 // is applicable: the pack is within the inflation budget, the bases are fetched, the pack
-// applies on them in memory and the declared tip is a commit present afterwards. It sends
+// applies on them in the request's disk scratch and the declared tip is a commit present
+// afterwards. The returned pack owns that scratch until its Close. It sends
 // nothing and never creates the ref. Bad inputs return ErrInvalidRef (or ErrTipMissing /
-// ErrPackInvalid / ErrPackTooLarge) before any network I/O where possible.
-func PrepareHeldPack(ctx context.Context, o HeldPackOptions) (*PreparedHeldPack, error) {
+// ErrPackInvalid / ErrPackTooLarge) before any network I/O where possible. The request's disk
+// scratch adds ErrScratchExhausted (ErrScratchDegraded is the same refusal while boot accounting
+// is degraded), ErrScratchRequestBudget and ErrFetchedPackTooLarge, which the caller answers as
+// busy; ErrScratchRefusalUnreported, a budget or out-of-space refusal go-git swallowed (it wraps
+// the refusal, so errors.Is still matches that class); and ErrScratchIO, a disk error that is
+// joined with the error the call would otherwise have returned, so a caller tests ErrScratchIO
+// before any definitive sentinel (ErrCIConfigGuard, ErrPackInvalid, ErrTipMissing).
+func PrepareHeldPack(ctx context.Context, o HeldPackOptions) (prepared *PreparedHeldPack, err error) {
 	ctx, cancel := context.WithTimeout(ctx, maxHeldPrepareDuration)
 	defer cancel()
 
@@ -137,22 +161,39 @@ func PrepareHeldPack(ctx context.Context, o HeldPackOptions) (*PreparedHeldPack,
 	if !validRefUnder(ref, HeldRefPrefix) {
 		return nil, ErrInvalidRef
 	}
-	_, _, err := prepareFetchedPack(ctx, packPrep{
+	fp, err := prepareFetchedPack(ctx, packPrep{
 		CloneURL: o.CloneURL, Username: o.Username, PAT: o.PAT,
 		Branch: o.Branch, WorkBranch: o.WorkBranch, CheckpointKey: o.CheckpointKey, DefaultBranch: o.DefaultBranch,
 		BaseRefs: o.BaseRefs, Tip: o.Tip, Pack: o.Pack,
-		CIConfigGuard: o.CIConfigGuard, CIConfigPaths: o.CIConfigPaths,
+		CIConfigGuard: o.CIConfigGuard, CIConfigPaths: o.CIConfigPaths, OnFetched: o.OnFetched,
+		Scratch: o.Scratch,
 	})
 	if err != nil {
 		return nil, err
 	}
+	// The request is open from here: it is released on every refusal below unless it was handed
+	// to the prepared pack, and the latch check (declared last, so it runs first) clears the
+	// hand-off when it converts the outcome, which releases the request and returns no result.
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			fp.req.release()
+		}
+	}()
+	// Defence in depth for code added after prepareFetchedPack's own latch check; currently redundant with it, as nothing touches the scratch in between.
+	defer func() {
+		if out, replaced := fp.req.settle(err); replaced {
+			prepared, err, handedOff = nil, out, false
+		}
+	}()
 	// The send needs only the URL, so it gets a fresh remote rather than one that pins the
-	// storer holding every fetched base object.
+	// store holding every fetched base object.
 	sendRemote, err := newOriginRemote(o.CloneURL)
 	if err != nil {
 		return nil, err
 	}
-	return &PreparedHeldPack{ref: ref, tip: plumbing.NewHash(o.Tip), pack: o.Pack, remote: sendRemote, o: o}, nil
+	handedOff = true
+	return &PreparedHeldPack{ref: ref, tip: plumbing.NewHash(o.Tip), pack: o.Pack, remote: sendRemote, o: o, req: fp.req}, nil
 }
 
 // SendHeldCreate sends the single create command for a prepared pack: Old = zero hash, New = the
@@ -224,34 +265,69 @@ type packPrep struct {
 	CheckAdvertisement bool
 	CIConfigGuard      bool
 	CIConfigPaths      []string
+	// OnFetched is called once after the base fetch succeeds (see Options.OnFetched).
+	OnFetched func(FetchReport)
+	// Scratch is the disk scratch the preparation runs on; nil means the process default.
+	Scratch *Scratch
+}
+
+// fetchedPack is a prepared request that is still open: the repository on the request's store,
+// the declared tip, the refs the base fetch requested and the scratch request that owns the
+// store. Whoever receives it must release the request, or hand it on.
+type fetchedPack struct {
+	repo    *git.Repository
+	tip     *object.Commit
+	fetched map[string]bool
+	req     *scratchRequest
 }
 
 // prepareFetchedPack is the read-only core of both preparations: base-ref validation, pack
-// budget, base fetch, in-memory apply, tip lookup and the ci-config guard. It returns the
-// in-memory repository and the tip commit so a caller can verify further. Nothing is sent.
-func prepareFetchedPack(ctx context.Context, in packPrep) (*git.Repository, *object.Commit, error) {
+// budget, base fetch, apply onto the request's store, tip lookup and the ci-config guard. It
+// returns the repository and the tip commit so a caller can verify further, and the OPEN scratch
+// request that backs them; it releases that request itself on every exit but the hand-off of
+// that request: a failure, a failure the I/O latch converts (a success whose latch is set is not
+// a success) and a panic. Nothing is sent.
+func prepareFetchedPack(ctx context.Context, in packPrep) (fp *fetchedPack, err error) {
 	for _, b := range in.BaseRefs {
 		if !validRefUnder(b, "refs/heads/") && !validManagedRef(b) {
-			return nil, nil, ErrInvalidRef
+			return nil, ErrInvalidRef
 		}
 	}
 	havePack := len(in.Pack) != 0
 	if !havePack && !in.AllowEmptyPack {
-		return nil, nil, ErrPackInvalid
+		return nil, ErrPackInvalid
 	}
 	if havePack {
 		if err := scanPackBudget(ctx, in.Pack); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
 
-	repo, err := git.Init(memory.NewStorage(), nil)
+	req, err := scratchFor(in.Scratch).begin()
 	if err != nil {
-		return nil, nil, fmt.Errorf("pushbroker: init: %w", err)
+		return nil, err
+	}
+	// The request is released on every exit except the hand-off at the final return: an error, an
+	// outcome the latch converts, and a panic (a caller hook's, say), which unwinds with err still
+	// nil and so cannot be told from a success by err alone.
+	handed := false
+	defer func() {
+		if out, replaced := req.settle(err); replaced {
+			fp, err = nil, out
+		}
+		if err != nil || !handed {
+			req.release()
+		}
+	}()
+	store := newRequestStore(req)
+
+	repo, err := git.Init(store, nil)
+	if err != nil {
+		return nil, fmt.Errorf("pushbroker: init: %w", err)
 	}
 	remote, err := repo.CreateRemote(&config.RemoteConfig{Name: "origin", URLs: []string{in.CloneURL}})
 	if err != nil {
-		return nil, nil, fmt.Errorf("pushbroker: create remote: %w", err)
+		return nil, fmt.Errorf("pushbroker: create remote: %w", err)
 	}
 	auth := authFor(Options{Username: in.Username, PAT: in.PAT})
 
@@ -282,29 +358,33 @@ func prepareFetchedPack(ctx context.Context, in packPrep) (*git.Repository, *obj
 	// a later remote ref change can still make send/read-back ambiguous.
 	if in.CheckAdvertisement {
 		if _, err := boundedRefTips(ctx, in.CloneURL, auth, nil); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
-	if err := fetchWantedRefs(ctx, remote, auth, want); err != nil {
-		return nil, nil, err
+	fetchStarted := time.Now()
+	fetched, err := fetchWantedRefs(ctx, remote, auth, store, want)
+	if err != nil {
+		return nil, err
 	}
+	reportFetched(in.OnFetched, time.Since(fetchStarted), req.charged())
 	if havePack {
-		if err := packfile.UpdateObjectStorage(repo.Storer, bytes.NewReader(in.Pack)); err != nil {
-			return nil, nil, fmt.Errorf("pushbroker: apply pack: %w", err)
+		if err := applyWorkerPack(req, store, in.Pack); err != nil {
+			return nil, fmt.Errorf("pushbroker: apply pack: %w", err)
 		}
 	}
 	tip := plumbing.NewHash(in.Tip)
 	tipCommit, err := object.GetCommit(repo.Storer, tip)
 	if err != nil {
 		if errors.Is(err, plumbing.ErrObjectNotFound) {
-			return nil, nil, ErrTipMissing
+			return nil, ErrTipMissing
 		}
-		return nil, nil, fmt.Errorf("pushbroker: read declared tip: %w", err)
+		return nil, fmt.Errorf("pushbroker: read declared tip: %w", err)
 	}
 	if in.CIConfigGuard {
 		if err := ciConfigGuard(ctx, repo, tipCommit, in.DefaultBranch, in.CIConfigPaths); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
-	return repo, tipCommit, nil
+	handed = true
+	return &fetchedPack{repo: repo, tip: tipCommit, fetched: fetched, req: req}, nil
 }

@@ -24,6 +24,9 @@ func (s *Service) SetGradeAdmission(enabled bool) {
 // progression. Failed bindings roll back the run before settling the grade.
 func (s *Service) advanceGradeLocked(ctx context.Context, tx pgx.Tx, q *store.Queries, row store.Eval) error {
 	if len(row.GradeConfig) == 0 {
+		if row.HoldoutVersion.Valid {
+			return q.FinishEvalAfterGrades(ctx, row.ID)
+		}
 		return nil
 	}
 	// Only an eval with no outstanding expected grades can finish while closed.
@@ -166,7 +169,12 @@ func (s *Service) stopGradedEvalAtSpendThreshold(ctx context.Context, tx pgx.Tx,
 		)`, row.ID); err != nil {
 		return false, err
 	}
-	if s.gradeAdmissionEnabled {
+	if row.HoldoutVersion.Valid {
+		if err := stopUnreservedTrialHoldouts(ctx, tx, row.ID); err != nil {
+			return false, err
+		}
+	}
+	if s.gradeAdmissionEnabled && len(row.GradeConfig) != 0 {
 		result, err := json.Marshal(evalgrade.Result{RubricVersion: evalgrade.RubricVersion, Verdict: "unknown", Reason: spendThresholdReason})
 		if err != nil {
 			return false, err

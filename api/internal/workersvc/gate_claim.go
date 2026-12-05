@@ -192,6 +192,9 @@ func (s *Service) submitClaimedVerdict(ctx context.Context, userID, runID uuid.U
 	if run.UserID != userID || run.Kind == runkind.CrossCheck {
 		return SubmitInputResult{}, ErrRunNotFound
 	}
+	if EvalControlsRun(run.Kind) {
+		return SubmitInputResult{}, ErrEvalInputNotAllowed
+	}
 	if opts.ExpectedGateRevision != nil {
 		if err := checkExpectedGateRevision(run, *opts.ExpectedGateRevision); err != nil {
 			return SubmitInputResult{}, err

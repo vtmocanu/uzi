@@ -136,7 +136,11 @@ func questionPayloadDigest(p runquestion.Payload) string { return runquestion.Di
 //
 // Options are listed as suggestions, never as a closed set: free text is always a
 // valid answer (PRD #88 Decision 1), and a thread reply is always accepted.
+//
+// On the one-click shape (oneClickLabels) each option is numbered from 1, in the same order and
+// with the same empty-label skip as the buttons, so "2." names the second button.
 func questionBody(p runquestion.Payload) string {
+	numbered := oneClickLabels(p) != nil
 	var b strings.Builder
 	for i, q := range p.Questions {
 		if i > 0 {
@@ -161,12 +165,18 @@ func questionBody(p runquestion.Payload) string {
 		} else {
 			b.WriteString("\nSuggested answers (or your own words):")
 		}
+		n := 0
 		for _, o := range q.Options {
 			label := normalizedLabel(o)
 			if label == "" {
 				continue
 			}
-			b.WriteString("\n• " + label)
+			n++
+			if numbered {
+				fmt.Fprintf(&b, "\n• %d. %s", n, label)
+			} else {
+				b.WriteString("\n• " + label)
+			}
 			if d := strings.TrimSpace(normalizeModelText(o.Description)); d != "" {
 				b.WriteString(": " + d)
 			}

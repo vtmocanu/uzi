@@ -25,14 +25,8 @@ const cardBase = "https://uzi.example.com"
 
 func fixedNonce() string { return "n0nce" }
 
-// cardGolden renders the case through projectCard, the card's controls (drawn from a run row that
-// agrees with rc) and cardBlocks and compares the marshalled JSON with testdata/card_<name>.json.
-func cardGolden(t *testing.T, name string, rc store.GetSlackRunContextRow, dto apitypes.RunDTO, pp *publicationPark) {
-	t.Helper()
-	dto.Status = rc.Status // the DTO and the run row describe one run
-	renderGolden(t, name, withTestControls(projectCard(dto, rc, pp, cardRead), rc, cardTestCap))
-}
-
+// renderGolden renders the view through cardBlocks and compares the marshalled JSON with
+// testdata/card_<name>.json.
 func renderGolden(t *testing.T, name string, v cardView) {
 	t.Helper()
 	blocks, fallback := cardBlocks(v, cardBase, fixedNonce)
@@ -60,7 +54,45 @@ func renderGolden(t *testing.T, name string, v cardView) {
 	}
 }
 
-func TestCardGoldens(t *testing.T) {
+// cardGoldenCase is one golden case in both modes: the inputs of a card and its extension cap.
+// view renders the details-on card (Compact false, the mode every existing golden pins) and
+// compactView the compact one (issue #4952).
+type cardGoldenCase struct {
+	name         string
+	rc           store.GetSlackRunContextRow
+	dto          apitypes.RunDTO
+	pp           *publicationPark
+	cap          int
+	planFallback bool
+}
+
+func (c cardGoldenCase) view() cardView {
+	dto := c.dto
+	dto.Status = c.rc.Status // the DTO and the run row describe one run
+	v := withTestControls(projectCard(dto, c.rc, c.pp, cardRead), c.rc, c.cap)
+	v.planFallback = c.planFallback
+	return v
+}
+
+func (c cardGoldenCase) compactView() cardView {
+	v := c.view()
+	v.Compact = true
+	return v
+}
+
+// cardGoldenTable is every golden case of the card renderer (the main table, the plan fallback,
+// the extend cases and the sweep terminal cases), shared by the details-on goldens and the compact
+// parity and property tests.
+func cardGoldenTable() []cardGoldenCase {
+	out := cardMainGoldenTable()
+	pf := cardRCUsage(cardRC())
+	out = append(out, cardGoldenCase{name: "plan_fallback", rc: pf, dto: cardDTO(), cap: cardTestCap, planFallback: true})
+	out = append(out, extendGoldenTable()...)
+	out = append(out, terminalSweepGoldenTable()...)
+	return out
+}
+
+func cardMainGoldenTable() []cardGoldenCase {
 	retry := time.Date(2026, 11, 29, 16, 0, 0, 0, time.UTC)
 	since := time.Date(2026, 11, 29, 14, 10, 0, 0, time.UTC)
 	finished := time.Date(2026, 11, 29, 14, 26, 0, 0, time.UTC)
@@ -183,25 +215,34 @@ func TestCardGoldens(t *testing.T) {
 			d.Usage = &apitypes.UsageDTO{InputTokens: 2_400_000, OutputTokens: 160_000, CostUSD: 7.7, CostStatus: "metered"}
 		}, nil},
 	}
+	var out []cardGoldenCase
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			rc, dto := withUsage(cardRC()), cardDTO()
-			if c.rc != nil {
-				c.rc(&rc)
-			}
-			if c.dto != nil {
-				c.dto(&dto)
-			}
-			cardGolden(t, c.name, rc, dto, c.pp)
-		})
+		rc, dto := withUsage(cardRC()), cardDTO()
+		if c.rc != nil {
+			c.rc(&rc)
+		}
+		if c.dto != nil {
+			c.dto(&dto)
+		}
+		out = append(out, cardGoldenCase{name: c.name, rc: rc, dto: dto, pp: c.pp, cap: cardTestCap})
+	}
+	return out
+}
+
+func TestCardGoldens(t *testing.T) {
+	for _, c := range cardMainGoldenTable() {
+		t.Run(c.name, func(t *testing.T) { renderGolden(t, c.name, c.view()) })
 	}
 }
 
 func TestCardGoldenPlanFallback(t *testing.T) {
-	rc := cardRCUsage(cardRC())
-	v := withTestControls(projectCard(cardDTO(), rc, nil, cardRead), rc, cardTestCap)
-	v.planFallback = true
-	renderGolden(t, "plan_fallback", v)
+	for _, c := range cardGoldenTable() {
+		if c.name == "plan_fallback" {
+			renderGolden(t, c.name, c.view())
+			return
+		}
+	}
+	t.Fatal("no plan_fallback case")
 }
 
 // walk calls f on every JSON object of the marshalled blocks.

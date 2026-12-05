@@ -14,6 +14,9 @@ import { api, client, git, fakeGitlab, gitlabClaim, installHarness, runnerWith, 
 
 installHarness();
 
+/** The fixed start of every remediation hold feed line (issue #4918 appends the class and evidence). */
+const HOLD_PREFIX = "checkpoint publish skipped: secret_remediation_pending";
+
 type State = {
   attempts: number;
   known?: object[];
@@ -147,8 +150,13 @@ it("common source guard: state table, metadata independence, failed ancestry, no
     assert.equal(packs, 0, "source refusal happens before checkpointPack");
     assert.equal(tips.length, 1);
     await (f.batcher as { flush: () => Promise<void> }).flush();
-    assert.equal(api.messages(String(f.runId)).filter((m) =>
-      m.payload.text === "checkpoint publish skipped: secret_remediation_pending").length, 1);
+    // Issue #4918: the line names the hold's class, so each distinct key shows once however often it repeats: the
+    // unavailable-proof states share one line and the reachable flagged commit has its own.
+    assert.deepEqual(api.messages(String(f.runId)).map((m) => m.payload.text)
+      .filter((t): t is string => typeof t === "string" && t.startsWith(HOLD_PREFIX)), [
+      `${HOLD_PREFIX} (proof_unavailable)`,
+      `${HOLD_PREFIX} (restricted_root_reachable: restricted commit ${sha.slice(0, 12)})`,
+    ]);
     // A fresh flight has no remediation memory; the unscanned sink can publish this same history.
     f.secretRemediation = undefined;
     assert.deepEqual(await r.publishCheckpointOutcome(f, bare, ctx.branch), { published: true });
@@ -322,7 +330,7 @@ it("checkpointBody preserves the closed time gate and a defensive seam hold leav
     assert.deepEqual(snapshot(f), before);
     await (f.batcher as { flush: () => Promise<void> }).flush();
     assert.equal(api.messages(String(f.runId)).filter((m) =>
-      m.payload.text === "checkpoint publish skipped: secret_remediation_pending").length, 0,
+      typeof m.payload.text === "string" && m.payload.text.startsWith(HOLD_PREFIX)).length, 0,
       "a closed time gate retains its own outcome");
     f.secretRemediation = { attempts: 0 };
     f.pendingPublish = true;

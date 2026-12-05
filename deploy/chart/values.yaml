@@ -255,6 +255,40 @@ api:
   # api.secretEnv fails the render, whatever the value.
   adminRunDebug:
     enabled: false
+  # Issue #4910: the push broker's scratch space. The checkpoint push broker's object store
+  # (the fetched depth-1 base snapshot and the worker's pack applied on top of it) used to
+  # be in memory; it now lives in a request-scoped directory on a DISK-backed emptyDir
+  # (never `medium: Memory`), mounted in the api container only at
+  # /var/lib/uzi/broker-scratch. The uploaded pack and the pack parser's per-object index
+  # stay in the api's memory.
+  # sizeLimit is that emptyDir's size and the one knob. The chart derives the api's three
+  # UZI_BROKER_SCRATCH_* variables from it, so they are reserved: setting one in api.config
+  # or api.secretEnv fails the render.
+  #   - The process-wide budget is 50% of sizeLimit (floor); one request's is min(1 GiB,
+  #     that). A request past its budget, or the total exhausted, is answered "busy" and
+  #     retried by the caller (docs/configuration.md).
+  #   - The render fails unless sizeLimit minus that budget is at least 256Mi (at 50%,
+  #     sizeLimit >= 512Mi). That margin is the only cover for allocation the broker's
+  #     reservations under-count between reconciliations (filesystem metadata, directory
+  #     growth, XFS speculative preallocation). The budget is a MARGIN, NOT A
+  #     FILESYSTEM-PROOF BOUND: exceeding the emptyDir sizeLimit evicts the single api pod.
+  #   - On XFS, speculative preallocation of one near-budget fetch can transiently use the
+  #     whole margin. Use a larger sizeLimit there (the budget follows it).
+  #   - Repository content sits on the node's disk while a request runs, and after an api
+  #     crash until the next boot reclaims it. Kubelet node-pressure eviction can fire
+  #     before any ENOSPC and the broker does not control it: size the node's ephemeral
+  #     storage for it.
+  #   - The emptyDir counts toward the pod's ephemeral-storage usage, so
+  #     resources.requests.ephemeral-storage below must cover sizeLimit plus /tmp (64Mi) and
+  #     container logs. A resources.limits.ephemeral-storage, when you set one, must be at
+  #     least the larger of sizeLimit + 256Mi (the render fails below that, and for a
+  #     spelling it cannot parse) and requests.ephemeral-storage (the Kubernetes API server
+  #     rejects a request above its limit; the render does not check this one). With the
+  #     defaults that is 2560Mi, so 3Gi works. Raise both with sizeLimit.
+  # A Kubernetes quantity in a spelling the chart parses (docs/configuration.md); anything
+  # else fails the render, because the budget cannot be derived from it.
+  brokerScratch:
+    sizeLimit: 2Gi
   resources:
     # Requests sized to a live fleet's steady state (~107m CPU / ~280Mi measured
     # 2026-10-06 with 8 hosted workers); running above its request
@@ -262,15 +296,65 @@ api:
     requests:
       cpu: 100m
       memory: 320Mi
+      # Issue #4910: brokerScratch.sizeLimit (2Gi) plus the /tmp emptyDir (64Mi) and
+      # headroom for container logs. The render checks it against neither sizeLimit nor a
+      # limits.ephemeral-storage you set (the API server rejects a request above its
+      # limit): raise it when you raise sizeLimit, and keep a set limit at or above it.
+      ephemeral-storage: 2560Mi
     limits:
-      # 512Mi -> 1Gi (PRD #122 M8). On top of that steady state, the M8 checkpoint
-      # push broker (pushbroker) spikes ~194 MB RSS per publish
-      # (a shallow go-git base fetch + thin-pack apply + push; the pre-shallow full
-      # fetch spiked 742 MB and OOM-killed this pod). 1Gi is headroom for a few
-      # CONCURRENT publishes (single-publish already fits under 512Mi post-shallow-fix).
-      # A publish-concurrency semaphore in the api would let this drop back; tracked as
-      # a follow-up.
-      memory: 1Gi
+      # 1Gi -> 6Gi (issue #4910). The api's checkpoint publication paths (the push broker,
+      # pushbroker) hold at most ONE live checkpoint upload plus up to FOUR held or terminal
+      # publications at once. The live publish route admits one upload at a time per api
+      # process (a request that finds the slot taken after a 3 s wait has its body drained
+      # and, once the drain completes, is answered 200 skipped "busy", not queued; a body over
+      # the cap gets 413, one not fully received by the upload deadline 408, any other read
+      # failure 400), and the
+      # held-publication and terminal-preservation routes share a pool of 4 slots, one per
+      # worker. Both caps are fixed in code, not chart values; a release that raises one
+      # must raise this limit with it. How the single live slot is shared between runs is a
+      # fairness question tracked as #3892.
+      #
+      # 6Gi is sized from the memory evidence measured for issue #4910: G is 320 MiB (an
+      # assumed, unmeasured baseline) plus the LARGER of the worst measured overlap of those
+      # five publications (3149.9 MiB) and the additive sum of the measured per-request
+      # terms (3648.0 MiB), and it binds on the additive sum: G = 3968.0 MiB (3.87 GiB), from
+      # the full 60-case matrix at 6Gi on the chart's scratch budget (the 5Gi matrix gave
+      # 3727.8 MiB and the earlier 8Gi one 3804.7 MiB; the largest is the budget). The
+      # GOMEMLIMIT below (5529.6 MiB) sits 1561.6 MiB (about 1.5 GiB, 39%) above G, so G is
+      # 71.8% of it, and the limit itself is 2176.0 MiB above G.
+      #
+      # 6Gi was first chosen from an earlier run of the same harness (G about 3.9 GiB) whose
+      # raw records were lost; fresh runs re-measured every term and re-validated it. It is
+      # the default chosen with headroom over G, not the smallest limit that passed: 5Gi
+      # passed the same checks (the full 60-case matrix) and 4Gi was not run. It was kept
+      # over 5Gi because G is 71.8% of 90% of 6Gi against 86.1% of 90% of 5Gi (73.2% against
+      # 87.8% under the noise-sensitive G, 4047.5 MiB, each per-request term at its largest
+      # over the five candidate sets), and the 320 MiB baseline is assumed.
+      #
+      # G is sized from measurements in this range only: delta chains up to depth 50 of
+      # objects up to 32 MiB, a single object up to 96 MiB, up to 500,000 fetched objects and
+      # up to 200,001 advertised refs on the live and held paths (12,001 on the terminal
+      # path, a tested point and not a bound: the 1 MiB advertisement cap covers that path's
+      # preflight, read-back and reconcile listing, not its base fetch's advertisement or any
+      # send's discovery). Beyond that range memory is NOT bounded (deep delta
+      # chains, huge objects and a very large ref advertisement can still take the api past
+      # this limit and OOM-kill it), except the fetched-object count, which the 500,000 cap
+      # refuses as busy. Not run: a five-way mix at the object cap, a broker-only five-way
+      # mix on the depth-50 fixture and a ref-heavy mix.
+      #
+      # requests.memory above stays 320Mi, so the pod is burstable: running above that
+      # request raises the api's eviction risk under node memory pressure. The evidence
+      # covers 5Gi and above; going below 5Gi, raising a slot cap or a pack, object or
+      # advertisement limit, or changing the broker request store's settings (open
+      # descriptors, object cache, large-object threshold) needs a re-measurement: see
+      # docs/configuration.md "API memory budget" and scripts/broker-mem-evidence.sh.
+      #
+      # The chart renders the api's GOMEMLIMIT as 90% of this limit (since #4910; 5798205849
+      # bytes, ~5.4 GiB, at 6Gi), so the Go GC collects harder as the heap nears the limit
+      # instead of growing past it between collections. It is skipped when this limit is
+      # unset or its spelling is not one the chart parses, and api.config / api.secretEnv
+      # GOMEMLIMIT overrides it.
+      memory: 6Gi
   # The api Service. Named "api" (see uzi.apiServiceName) so the web nginx
   # `proxy_pass http://api:8080` resolves it — same-origin, no CORS.
   service:
@@ -297,6 +381,9 @@ api:
   # api replicas x value against Postgres max_connections. Unset means the DATABASE_URL
   # pool_max_conns, else 20. Per-connection memory, statement-cache overrides and the sizing
   # estimate: docs/configuration.md "Database connection memory and sizing".
+  # DB_MIN_IDLE_CONNS (optional, QUOTED string, e.g. "2"): idle connections each api replica
+  # keeps warm; default 2, "0" disables. Unset means the DATABASE_URL pool_min_idle_conns, else 2.
+  # Clamped to the effective pool size. Warm connections count within replicas x DB_MAX_CONNS.
   config:
     API_ADDR: ":8080"
     # Optional startup forge seed type: gitlab (default), forgejo, or github.
@@ -779,7 +866,7 @@ workers:
     # so the fleet rolls as its workers finish their runs. It must be concrete: the
     # controller-deployment template wraps it in `required`, so a blank tag fails the
     # render loudly rather than shipping an empty image reference.
-    tag: "0.87.0-rc.33"
+    tag: "0.87.0-rc.35"
   # The Harbor pull secret IN THE WORKER NAMESPACE. It cannot be the release
   # namespace's copy: a ServiceAccount's imagePullSecrets can only name a Secret in
   # its OWN namespace. Empty = no pull secret (the KinD smoke, where the agent image
@@ -1987,8 +2074,9 @@ infisicalList:
 # database.simple.podSecurityContext). runAsNonRoot, seccomp and the dropped capabilities
 # stay. See docs/openshift.md.
 #
-# api: distroless static-nonroot image (uid/gid 65532); the server writes nothing
-# to disk, so its root fs is read-only (a small emptyDir covers /tmp for TLS/temp).
+# api: distroless static-nonroot image (uid/gid 65532); the server writes only to
+# emptyDirs, so its root fs is read-only (a small one covers /tmp for TLS/temp, and the
+# push broker's scratch has its own, api.brokerScratch).
 api_podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532

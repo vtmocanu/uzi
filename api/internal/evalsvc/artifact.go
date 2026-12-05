@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/google/uuid"
 
 	"github.com/vtmocanu/uzi/api/internal/evalartifact"
@@ -74,6 +75,25 @@ func (a ArtifactUpload) validate(ctx context.Context) (ArtifactUpload, string, e
 		Contents: [2][sha256.Size]byte{sha256.Sum256(a.Patch), sha256.Sum256(a.Pack)},
 	})
 	return a, digest, err
+}
+
+func verifyFrozenEvalArtifact(ctx context.Context, trial store.EvalTrial) (digest, neutral string, err error) {
+	identity := evalartifact.NeutralName + " <" + evalartifact.NeutralEmail + "> " + evalartifact.NeutralDate + "\n"
+	commit := "tree " + trial.TreeSha.String + "\nparent " + trial.BaseSha +
+		"\nauthor " + identity + "committer " + identity + "\n" + evalartifact.NeutralMessage
+	neutral = plumbing.ComputeHash(plumbing.CommitObject, []byte(commit)).String()
+	upload := ArtifactUpload{
+		BaseSHA: trial.BaseSha, HeadSHA: trial.HeadSha.String, TreeSHA: trial.TreeSha.String,
+		NeutralSHA: neutral, Patch: trial.Patch, Pack: trial.NeutralPack,
+	}
+	_, digest, err = upload.validate(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	if !trial.ArtifactDigest.Valid || digest != trial.ArtifactDigest.String {
+		return "", "", ErrArtifactConflict
+	}
+	return digest, neutral, nil
 }
 
 func (a ArtifactUpload) publicationScanDigest(runID uuid.UUID, digest string) string {

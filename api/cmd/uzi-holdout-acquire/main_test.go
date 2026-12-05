@@ -22,7 +22,7 @@ func TestReadRequest(t *testing.T) {
 	const sha = "0123456789abcdef0123456789abcdef01234567"
 	const good = `{"repoUrl":"https://example.test/org/repo.git","authorization":"Bearer fixture","sha":"` + sha + `"}`
 	got, ok := readRequest(strings.NewReader(good))
-	if !ok || got != (request{"https://example.test/org/repo.git", "Bearer fixture", sha}) {
+	if !ok || got.repoURL != "https://example.test/org/repo.git" || got.authorization != "Bearer fixture" || got.sha != sha || got.treeSHA != "" || got.patch != nil {
 		t.Fatal("valid request rejected or changed")
 	}
 	for name, input := range map[string]string{
@@ -169,18 +169,22 @@ func TestAcquireRequiresEmptyWorkspace(t *testing.T) {
 	if err := os.WriteFile(foreign, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	empty := t.TempDir()
 	link := filepath.Join(t.TempDir(), "link")
-	if err := os.Symlink(root, link); err != nil {
+	if err := os.Symlink(empty, link); err != nil {
 		t.Fatal(err)
 	}
 	fetch := func(context.Context, request) (*holdoutpack.Pack, error) {
 		t.Error("invalid workspace reached fetch")
 		return nil, errors.New("test fixture")
 	}
-	for _, dir := range []string{root, link, filepath.Join(root, "absent"), foreign} {
+	for _, dir := range []string{root, link, empty + "/.", filepath.Join(root, "absent"), foreign} {
 		if got := acquire(t.Context(), dir, request{sha: pin}, fetch); got != badWorkspace {
 			t.Errorf("acquire status %d, want workspace failure", got)
 		}
+	}
+	if entries, err := os.ReadDir(empty); err != nil || len(entries) != 0 {
+		t.Fatal("refused alias left output in its target")
 	}
 	if got, err := os.ReadFile(foreign); err != nil || string(got) != "keep" { //nolint:gosec // Fixed file under the test workspace.
 		t.Fatal("refused workspace was changed")
@@ -206,6 +210,35 @@ func TestAcquireReservesWorkspace(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
 		t.Fatal("fetch failure left partial output")
+	}
+}
+
+func TestCheckLooseObjectsRefusesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	const pin = "0123456789abcdef0123456789abcdef01234567"
+	for _, name := range []string{"alternate/info", "alternate/pack", "alternate/" + pin[:2]} {
+		if err := root.MkdirAll(name, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := root.WriteFile("alternate/"+pin[:2]+"/"+pin[2:], []byte("loose object fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Symlink("alternate", "objects"); err != nil {
+		t.Fatal(err)
+	}
+	if checkLooseObjects(t.Context(), root, ".", pin) {
+		t.Fatal("loose-object inventory followed an objects symlink")
+	}
+	for _, name := range []string{"alternate/info", "alternate/pack"} {
+		if info, err := root.Lstat(name); err != nil || !info.IsDir() {
+			t.Fatal("refused inventory removed data behind the symlink")
+		}
 	}
 }
 

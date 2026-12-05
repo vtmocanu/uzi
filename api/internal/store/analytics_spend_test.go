@@ -43,14 +43,36 @@ func TestAnalyticsSQLForbiddenConstructs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, text := range map[string]string{"analytics.sql": file, "analytics_quality.sql": string(quality)} {
-		for _, c := range []struct{ what, pattern string }{
+	prOutcomes, err := os.ReadFile("queries/analytics_pr_outcomes.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Issue #4892: the PR outcomes file carries no clock and no zone arithmetic at all. Its one
+	// zone conversion is the UTC rendering of a timestamp for output.
+	prOutcomesOnly := []struct{ what, pattern string }{
+		{"statement_timestamp(", `(?i)statement_timestamp\s*\(`},
+		{"clock_timestamp(", `(?i)clock_timestamp\s*\(`},
+		{"transaction_timestamp(", `(?i)transaction_timestamp\s*\(`},
+		{"current_timestamp", `(?i)\bcurrent_timestamp\b`},
+		{"::date", `(?i)::\s*date\b`},
+	}
+	for name, text := range map[string]string{"analytics.sql": file, "analytics_quality.sql": string(quality), "analytics_pr_outcomes.sql": string(prOutcomes)} {
+		checks := []struct{ what, pattern string }{
 			{"now()", `(?i)\bnow\s*\(`},
 			{"generate_series", `(?i)generate_series`},
 			{"date_trunc", `(?i)date_trunc`},
 			{"run_usage_messages", `(?i)run_usage_messages`},
 			{"run_usage_estimated", `(?i)run_usage_estimated`},
-		} {
+		}
+		if name == "analytics_pr_outcomes.sql" {
+			checks = append(checks, prOutcomesOnly...)
+			for _, m := range regexp.MustCompile(`(?i)\bat\s+time\s+zone\s+(\S+)`).FindAllStringSubmatchIndex(text, -1) {
+				if zone := text[m[2]:m[3]]; zone != "'UTC'" && zone != "'UTC'," {
+					t.Errorf("%s contains AT TIME ZONE %s at line %d, only 'UTC' is allowed", name, zone, strings.Count(text[:m[0]], "\n")+1)
+				}
+			}
+		}
+		for _, c := range checks {
 			if loc := regexp.MustCompile(c.pattern).FindStringIndex(text); loc != nil {
 				line := strings.Count(text[:loc[0]], "\n") + 1
 				t.Errorf("%s contains %s at line %d", name, c.what, line)

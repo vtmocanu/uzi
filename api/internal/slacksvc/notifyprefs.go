@@ -2,10 +2,8 @@ package slacksvc
 
 import (
 	"context"
-	"errors"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/notifysvc"
@@ -19,7 +17,8 @@ import (
 // the markers that follow a delivered post) runs exactly as it would after a delivery, so
 // switching back to Ping me never replays a held-back milestone, pause or resume line (PRD D4).
 // Terminal replies and health nudges carry no marker: one independently redelivered after the
-// switch follows the current preference (PRD D9).
+// switch follows the current preference (PRD D9). A post that quiet hours defer (PRD #4850,
+// quiet.go) is skipped the same way, so its markers advance too.
 
 // NotifyPrefsStore is the slice of the store the notification preferences need. It is not part of
 // NotifierStore: a notifier built without it (WithNotifyPrefs unset) behaves as every owner on
@@ -36,26 +35,9 @@ func WithNotifyPrefs(s NotifyPrefsStore) NotifierOption {
 	return func(n *Notifier) { n.prefs = s }
 }
 
-// prefsFor reads the owner's preferences. No store, no saved row and a failed read all give the
-// defaults: a read that fails must never turn a post into a held-back one (PRD D-c), so the
-// worst a database error does is let the owner be pinged as before. A stored value this version
-// does not act on (digest_only, reserved for a later release) is neither card_only nor off, so
-// it posts like ping.
-func (n *Notifier) prefsFor(ctx context.Context, userID uuid.UUID) notifyPrefs {
-	if n.prefs == nil {
-		return defaultNotifyPrefs()
-	}
-	row, err := n.prefs.GetSlackNotifyPrefs(ctx, userID)
-	switch {
-	case err == nil:
-		return notifyPrefs{outcome: row.Outcome, progress: row.Progress, health: row.Health, automation: row.Automation}
-	case errors.Is(err, pgx.ErrNoRows):
-		return defaultNotifyPrefs()
-	default:
-		n.logf("load slack notification preferences", err)
-		return defaultNotifyPrefs()
-	}
-}
+// The owner's preferences are read once per drained event, through the lazy getter quiet.go builds
+// at each drain entry point (viewFor / readView); the defaults rule (no store, no saved row and a
+// failed read all give the defaults) is documented there.
 
 // cardOnlyEligible reports whether a run's Card only choice can take effect: the live card is on,
 // so the card carries the state the held-back reply would have, and the run's kind gets a card at
@@ -67,7 +49,8 @@ func (n *Notifier) cardOnlyEligible(rc store.GetSlackRunContextRow) bool {
 // holdsBack reports whether the owner's choice for class c holds a post of that class back.
 // cardOK is cardOnlyEligible for a run-thread post. The outcome, progress and health classes are
 // held back by Card only (when a card carries them); automation notifications by Off. The
-// classes that always post (decision, attention, account) never are.
+// classes no preference holds back (decision, attention, account) never are here; whether quiet
+// hours defer one is the quiet policy's call (quiet.go), and account never waits.
 func (p notifyPrefs) holdsBack(c notifyClass, cardOK bool) bool {
 	switch c {
 	case classOutcome:
@@ -85,15 +68,6 @@ func (p notifyPrefs) holdsBack(c notifyClass, cardOK bool) bool {
 // holdsBackRun is holdsBack for a post in a run's thread.
 func (n *Notifier) holdsBackRun(p notifyPrefs, c notifyClass, rc store.GetSlackRunContextRow) bool {
 	return p.holdsBack(c, n.cardOnlyEligible(rc))
-}
-
-// heldOp is op, or an op that posts nothing and succeeds when held. It is what a held-back post
-// passes to sendAnchored, so the verifier and the relink handling see a delivered post.
-func heldOp(held bool, op func(channel string) error) func(channel string) error {
-	if held {
-		return func(string) error { return nil }
-	}
-	return op
 }
 
 // settleSuppressed settles a durable notification whose class the owner turned Off: the row is

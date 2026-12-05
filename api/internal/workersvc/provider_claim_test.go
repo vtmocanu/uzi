@@ -180,16 +180,20 @@ func providerBoundRow(kind string) store.Run {
 	}
 }
 
-// Cross-check claims (and an isolated profile-bound one) refuse a provider-bound row with
+// Unsupported lanes (an isolated profile-bound one, a Codex-bound job) refuse a provider-bound row with
 // provider_lane_unsupported before anything is opened: the store is a nil-embedding fake, so any
 // credential read would panic. The judge and job rows are refused here too, but only because the zero
-// Worker lacks claude_provider_v1 / claude_provider_judge_v1 / claude_provider_job_v1 (a Claude judge
-// is provider-bound since PRD #4322 M1a, a Claude job since M1b); a Codex-bound judge is likewise
-// refused only for a missing capability (PRD #4574 M1), while a Codex-bound job is the one refused
-// as an unsupported lane (its worker below advertises every Claude capability).
+// Worker lacks claude_provider_v1 / claude_provider_judge_v1 / claude_provider_job_v1 (a Claude judge is
+// provider-bound since PRD #4322 M1a and a Claude job since M1b, which the worker-capability backstop in
+// front of the vault open refuses); a Codex-bound judge is likewise refused only for a missing capability
+// (PRD #4574 M1), while a Codex-bound job is the one refused as an unsupported lane (its worker below
+// advertises every Claude capability). A provider-bound cross-check checker is not in this table at all:
+// it is a supported lane since PRD #4322 M2 (Claude) and PRD #4574 M2 (Codex), so a zero Worker would
+// refuse it only on the missing checker capability, which says nothing about the lane;
+// TestAssembleClaimProviderCrossCheckLane owns that lane, with the capable-worker control.
 func TestProviderBoundRowsRefuseUnsupportedLanes(t *testing.T) {
 	svc := New(&fakeStore{}, newBox(t), testParams())
-	for _, kind := range []string{runkind.Judge, runkind.Job, runkind.CrossCheck} {
+	for _, kind := range []string{runkind.Judge, runkind.Job} {
 		_, err := svc.assembleClaim(context.Background(), store.Worker{}, providerBoundRow(kind))
 		if !errors.Is(err, ErrProviderLaneUnsupported) || !errors.Is(err, errCredentialUnavailable) {
 			t.Errorf("%s: err = %v, want terminal provider_lane_unsupported", kind, err)
@@ -244,8 +248,8 @@ func TestProviderBoundRowsRefuseUnsupportedLanes(t *testing.T) {
 	if _, err := jobSvc.assembleJobClaim(context.Background(), allClaude, codexJob); !errors.Is(err, errCredentialUnavailable) {
 		t.Errorf("assembleJobClaim codex: err = %v, want errCredentialUnavailable", err)
 	}
-	if singleFamilyCheckerCustody(string(HarnessClaude), &ClaimPayload{Secrets: ClaimSecrets{AnthropicOAuthToken: "t", Provider: &ClaimProviderBinding{}}}) {
-		t.Error("a checker child holding a provider binding passed the custody rule")
+	if singleFamilyCheckerCustody(string(HarnessClaude), &ClaimPayload{Secrets: ClaimSecrets{AnthropicOAuthToken: "t", Provider: &ClaimProviderBinding{Engine: harnessClaude}}}) {
+		t.Error("a Claude checker child holding both an Anthropic token and a provider binding passed the custody rule")
 	}
 }
 

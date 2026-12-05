@@ -30,7 +30,7 @@ func TestCancelRunCardMessage(t *testing.T) {
 		{"card anchor moved", workersvc.ErrCardAnchorMoved, notLive},
 		{"card delivery invalidated", workersvc.ErrCardDeliveryInvalidated, notLive},
 		{"worker changed under the lock", workersvc.ErrCardRetry, generic},
-		{"eval trial", workersvc.ErrEvalInputNotAllowed, generic},
+		{"eval-controlled run", workersvc.ErrEvalInputNotAllowed, "This run is controlled by its eval. To stop it, cancel the eval in uzi."},
 		{"transaction not started", workersvc.ErrGateTxNotStarted, generic},
 		{"commit uncertain", workersvc.ErrCommitUncertain, generic},
 		{"unexpected", errors.New("pq: connection reset"), generic},

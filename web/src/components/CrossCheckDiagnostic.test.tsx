@@ -125,6 +125,120 @@ describe("persisted cross-check diagnostic status", () => {
     expect(r.container.querySelector("img, script, a[href], [onerror]")).toBeNull();
   });
 
+  it("ignores extraneous metadata alongside a valid provider class", () => {
+    const [code, text] = diagnostics[0];
+    const metadata = {
+      error: "provider exception " + "glpat-" + "D".repeat(20),
+      url: "https://example.invalid/private",
+      excerpt: "<img src=x onerror=alert(1)>",
+      stack: "private stack\u001b[31m",
+    };
+    const message = status(1, {
+      event: "cross_check_diagnostic", stage: "code", harness: "claude",
+      reason_class: "model_error", code, text, provider_class: "overloaded", ...metadata,
+    });
+    const expected = `${text} (provider class: overloaded)`;
+    expect(describeStatus(message.payload)).toBe(expected);
+    const r = renderCheckerTrace([message]);
+    expect(r.container.textContent).toContain(expected);
+    for (const value of Object.values(metadata)) {
+      expect(r.container.textContent).not.toContain(value);
+      expect(r.container.innerHTML).not.toContain(value);
+    }
+    expect(r.container.querySelector("img, script, a[href], [onerror]")).toBeNull();
+  });
+
+  describe("provider_class member", () => {
+    const [code, text] = diagnostics[0];
+    const withClass = (providerClass: unknown, over: Record<string, unknown> = {}) =>
+      status(1, {
+        event: "cross_check_diagnostic", stage: "plan", harness: "claude",
+        reason_class: "model_error", code, text, provider_class: providerClass, ...over,
+      });
+
+    for (const stage of ["plan", "code"]) {
+      for (const cls of ["rate_limit", "overloaded"]) {
+        it(`shows ${cls} for ${stage} / claude in describeStatus, row and checker trace`, () => {
+          const message = withClass(cls, { stage });
+          const expected = `${text} (provider class: ${cls})`;
+          expect(describeStatus(message.payload)).toBe(expected);
+          const row = render(<RunEventRow msg={message} harness="claude" live={false} />);
+          // MetaLine splits a line at its first "(" into styled spans, so assert on textContent.
+          expect(row.container.textContent).toContain(expected);
+          row.unmount();
+          const feed = renderCheckerTrace([message]);
+          expect(feed.container.textContent).toContain(expected);
+        });
+      }
+    }
+
+    // Every pinned class (PROVIDER_CLASSES in agent/src/cross-check-diagnostic.ts) renders,
+    // so a misspelt or dropped allowlist entry fails here.
+    it.each([
+      "authentication_failed", "oauth_org_not_allowed", "account_on_hold", "verification_required",
+      "billing_error", "rate_limit", "overloaded", "invalid_request", "model_not_found",
+      "server_error", "unknown", "max_output_tokens", "cloud_credential_error",
+    ])("shows every pinned class: %s", (cls) => {
+      expect(describeStatus(withClass(cls).payload)).toBe(`${text} (provider class: ${cls})`);
+    });
+
+    it("reads only the exact provider_class member, never a differently cased alias", () => {
+      const message = status(1, {
+        event: "cross_check_diagnostic", stage: "plan", harness: "claude",
+        reason_class: "model_error", code, text, Provider_Class: "overloaded", PROVIDER_CLASS: "rate_limit",
+      });
+      expect(describeStatus(message.payload)).toBe(text);
+    });
+
+    it("shows the exact documented line for rate_limit", () => {
+      expect(describeStatus(withClass("rate_limit").payload)).toBe(
+        "Cross-check incomplete: provider reported an error. (provider class: rate_limit)");
+    });
+
+    it.each([
+      "Rate_limit",
+      "rate_limit ",
+      "glpat-" + "D".repeat(20),
+      "https://example.invalid/leak",
+      "\u001b[31m",
+      "<img src=x onerror=alert(1)>",
+    ])("renders only the fixed text for an unlisted class %j", (value) => {
+      const message = withClass(value);
+      expect(describeStatus(message.payload)).toBe(text);
+      const row = render(<RunEventRow msg={message} live={false} />);
+      expect(row.container.textContent).not.toContain("provider class");
+      expect(row.container.textContent).not.toContain(value);
+      expect(row.container.innerHTML).not.toContain(value);
+      row.unmount();
+      const feed = renderCheckerTrace([message]);
+      expect(feed.container.textContent).not.toContain("provider class");
+      expect(feed.container.textContent).not.toContain(value);
+      expect(feed.container.innerHTML).not.toContain(value);
+      expect(feed.container.querySelector("img, script, a[href], [onerror]")).toBeNull();
+    });
+
+    it.each([42, {}, ["rate_limit"], null])("renders text only for non-string class %j", (value) => {
+      const message = withClass(value);
+      expect(describeStatus(message.payload)).toBe(text);
+      const row = render(<RunEventRow msg={message} live={false} />);
+      expect(row.getByText(text)).toBeTruthy();
+      expect(row.container.textContent).not.toContain("provider class");
+    });
+
+    it.each([{ text: undefined }, { text: null }, { text: 42 }, { text: ["x"] }])(
+      "falls back to the generic line for a valid class with text %j", (over) => {
+        const message = withClass("rate_limit", over);
+        expect(describeStatus(message.payload)).toBe("status: cross_check_diagnostic");
+        const row = render(<RunEventRow msg={message} live={false} />);
+        expect(row.getByText("status: cross_check_diagnostic")).toBeTruthy();
+        expect(row.container.textContent).not.toContain("rate_limit");
+      });
+
+    it("does not append the class to a non-diagnostic status carrying provider_class", () => {
+      expect(describeStatus({ event: "other", text: "hello", provider_class: "rate_limit" })).toBe("hello");
+    });
+  });
+
   it("renders HTML-looking status text as inert React text, without claiming to scrub it", () => {
     // This is deliberately not a canonical producer output: the producer guarantees
     // fixed text; this test only pins the existing React escaping at the render sink.

@@ -17,7 +17,7 @@ import type { PublicationIntentRequest, PublicationIntentResult } from "./public
 import type { CodexCatalogDefaultBody, LeadConfigReportBody } from "./protocol.js";
 import { decodeCompletionPending, type CompletionPending } from "./completion-pending.js";
 import { CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY } from "./codex/codex-runtime-probe.js";
-import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY, decodeProviderBinding, ProviderBindingError, ProviderLaneUnsupportedError } from "./provider-binding.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY, decodeProviderBinding, ProviderBindingError, ProviderLaneUnsupportedError } from "./provider-binding.js";
 import { decodeRunEnvClaim, decodeRunEnvRedactResponse } from "./run-env-claim.js";
 import { SEMANTIC_GATE_ACK_MAX_BYTES, semanticGateAckSchema } from "./semantic-gate-wire.js";
 import { decodeInterruptedCalls, interruptedRegistration, type InterruptedRegistration, type InterruptedCalls } from "./interrupted-calls.js";
@@ -593,6 +593,16 @@ function withoutCheckpointPublication<T extends { checkpoint_publication?: unkno
   if (b.checkpoint_publication === undefined) return b;
   const copy = { ...b };
   delete copy.checkpoint_publication;
+  return copy;
+}
+
+/** Issue #4918: the same retained-park report without the two display-only evidence fields; every other field
+ *  (`recovery_detail`, `claim_generation`, `register_nonce`) is kept exactly as given. */
+function withoutRetainedEvidence<T extends { recovery_detail_reason?: unknown; recovery_detail_finding?: unknown }>(b: T): T {
+  if (b.recovery_detail_reason === undefined && b.recovery_detail_finding === undefined) return b;
+  const copy = { ...b };
+  delete copy.recovery_detail_reason;
+  delete copy.recovery_detail_finding;
   return copy;
 }
 interface StateAttemptEvidence {
@@ -1599,6 +1609,7 @@ export class WorkerClient {
   private hasClaudeProviderJudgeCapability = false;
   private hasCodexProviderJudgeCapability = false;
   private hasCodexProviderCheckerCapability = false;
+  private hasClaudeProviderCheckerCapability = false;
   private hasClaudeProviderJobCapability = false;
   private hasCodexProviderCapability = false;
   private memoryAuthorityLostLogged = false;
@@ -1866,6 +1877,9 @@ export class WorkerClient {
   private readonly witnessedRunning = new Map<string, RunRegistrationEvidence>();
   /** Issue #4257: same shape for `checkpoint_publication`; sticky until the next register(). */
   private checkpointPublicationDropped = false;
+  /** Issue #4918: same shape for the retained-park evidence fields (`recovery_detail_reason`,
+   *  `recovery_detail_finding`); sticky until the next register(). */
+  private retainedEvidenceDropped = false;
 
   /**
    * The per-registration nonce the api minted on the last successful register (PRD #1390
@@ -2199,6 +2213,7 @@ export class WorkerClient {
     this.hasClaudeProviderJudgeCapability = false;
     this.hasCodexProviderJudgeCapability = false;
     this.hasCodexProviderCheckerCapability = false;
+    this.hasClaudeProviderCheckerCapability = false;
     this.hasClaudeProviderJobCapability = false;
     this.hasCodexProviderCapability = false;
     this.hasBindinglessHoldCapability = false;
@@ -2211,6 +2226,7 @@ export class WorkerClient {
     this.registrationEvidenceDropped = false;
     this.witnessedRunning.clear();
     this.checkpointPublicationDropped = false;
+    this.retainedEvidenceDropped = false;
     this.registrationReport = undefined;
     const originalCapabilities = Array.isArray(protocolCapabilities) ? [...protocolCapabilities] : undefined;
     const body: RegisterRequest = { name, version: this.version };
@@ -2289,6 +2305,7 @@ export class WorkerClient {
     this.hasClaudeProviderJudgeCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_JUDGE_CAPABILITY) ?? false;
     this.hasCodexProviderJudgeCapability = originalCapabilities?.includes(CODEX_PROVIDER_JUDGE_CAPABILITY) ?? false;
     this.hasCodexProviderCheckerCapability = originalCapabilities?.includes(CODEX_PROVIDER_CHECKER_CAPABILITY) ?? false;
+    this.hasClaudeProviderCheckerCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_CHECKER_CAPABILITY) ?? false;
     this.hasClaudeProviderJobCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_JOB_CAPABILITY) ?? false;
     this.hasCodexProviderCapability = [CODEX_PROVIDER_CAPABILITY, CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY]
       .every(c => originalCapabilities?.includes(c) ?? false);
@@ -2969,10 +2986,12 @@ export class WorkerClient {
    *  claude_provider_v1; Codex needs codex_provider_v1 together with the Codex harness and runtime
    *  v2 (the api's claim SQL clause checks codex_provider_v1; its Go admission checks the trio of
  *  provider, harness and runtime v2), else the lane refuses. A Claude JUDGE claim (PRD #4322 M1a)
- *  additionally needs claude_provider_judge_v1, and a Claude provider JOB claim (PRD #4322 M1b)
- *  claude_provider_job_v1, on this registration; a Codex JUDGE claim (issue #4574)
+ *  additionally needs claude_provider_judge_v1, a Claude provider JOB claim (PRD #4322 M1b)
+ *  claude_provider_job_v1, and a Claude provider CROSS-CHECK claim (PRD #4322 M2)
+ *  claude_provider_checker_v1, on this registration; a Codex JUDGE claim (issue #4574)
  *  additionally needs codex_provider_judge_v1, and a Codex CROSS-CHECK claim (issue #4574 M2)
- *  codex_provider_checker_v1. */
+ *  codex_provider_checker_v1. A Claude EVAL GRADE claim is gated by claude_provider_judge_v1, not by
+ *  the Claude checker capability, whereas a Codex eval grade claim needs the Codex checker one. */
   private requireProviderCapability(engine: "claude" | "codex", kind?: string): void {
     if (kind === "eval_grade" && !this.hasEvalGradeProviderCapability) {
       throw new ProviderBindingError("eval grade capability not advertised");
@@ -2986,6 +3005,7 @@ export class WorkerClient {
     if (!this.hasClaudeProviderCapability) throw new ProviderBindingError("capability not advertised");
     if ((kind === "judge" || kind === "eval_grade") && !this.hasClaudeProviderJudgeCapability) throw new ProviderBindingError("judge capability not advertised");
     if (kind === "job" && !this.hasClaudeProviderJobCapability) throw new ProviderBindingError("job capability not advertised");
+    if (kind === "cross_check" && !this.hasClaudeProviderCheckerCapability) throw new ProviderBindingError("checker capability not advertised");
   }
 
   /** Claim guard (PRD #3247): a `config.default_effort` outside the closed HARNESS_EFFORTS set
@@ -3450,8 +3470,21 @@ export class WorkerClient {
           (body.register_nonce !== this.sourceEndDeclinedRegistration(runId, body.claim_generation!) ||
            !body.register_nonce)) throw new Error("source end hold requires current running witness");
       const evidence: StateAttemptEvidence = { ambiguous: false, refusals: 0 };
+      // Issue #4918: the display-only evidence fields are the newest members of this report. On the exact strict-decode
+      // refusal strip ONLY them, remember that for this registration and resend ONCE through the SAME evidence object, so
+      // an earlier ambiguous send still turns a later refusal into "outcome uncertain" below. A refusal of the resend
+      // propagates as it always did.
+      const first = this.retainedEvidenceDropped ? withoutRetainedEvidence(body) : body;
       try {
-        return await this.reportStateOnce(runId, path, Object.freeze({ ...body }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+        try {
+          return await this.reportStateOnce(runId, path, Object.freeze({ ...first }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+        } catch (error) {
+          if (!isStrictDecodeError(error) || !(error instanceof StateDecodeRefusalError) ||
+              (first.recovery_detail_reason === undefined && first.recovery_detail_finding === undefined)) throw error;
+          this.retainedEvidenceDropped = true;
+          this.log.warn("retained park evidence rejected by an api that cannot decode it; re-sent without it and stopped sending it for this registration", { run_id: runId });
+          return await this.reportStateOnce(runId, path, Object.freeze({ ...withoutRetainedEvidence(first) }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+        }
       } catch (error) {
         // A later validation refusal says nothing about an earlier possibly applied send.
         if (evidence.refusedAfterAmbiguity) throw new Error("retained recovery park outcome uncertain", { cause: error });

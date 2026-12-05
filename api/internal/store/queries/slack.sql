@@ -19,10 +19,13 @@ RETURNING slack_member_id, slack_notify, slack_resolved_id, slack_link_confirmed
 -- the effective resolved id in one write, resetting confirmation so the new
 -- target must Confirm before content flows. Own-user only; the unique partial
 -- index on slack_resolved_id rejects a collision with another user's id.
+-- The cached Slack time zone (PRD #4850) belongs to the old id, so it is cleared in the same
+-- UPDATE: no reader can see a zone next to an id it was not fetched for.
 UPDATE users
 SET slack_member_id = @slack_member_id,
     slack_resolved_id = @slack_resolved_id,
-    slack_link_confirmed_at = NULL
+    slack_link_confirmed_at = NULL,
+    slack_tz = NULL, slack_tz_fetched_at = NULL, slack_tz_for_id = NULL
 WHERE id = @id
 RETURNING slack_member_id, slack_notify, slack_resolved_id, slack_link_confirmed_at;
 
@@ -30,10 +33,11 @@ RETURNING slack_member_id, slack_notify, slack_resolved_id, slack_link_confirmed
 -- Cache an email auto-match result as the effective resolved id, resetting
 -- confirmation so a link DM is (re)sent. Skips users who set a manual override
 -- (slack_member_id NOT NULL) — the override is authoritative. The unique index
--- rejects a collision.
+-- rejects a collision. Clears the cached Slack time zone like SetUserSlackOverride (PRD #4850).
 UPDATE users
 SET slack_resolved_id = @slack_resolved_id,
-    slack_link_confirmed_at = NULL
+    slack_link_confirmed_at = NULL,
+    slack_tz = NULL, slack_tz_fetched_at = NULL, slack_tz_for_id = NULL
 WHERE id = @id AND slack_member_id IS NULL
 RETURNING slack_member_id, slack_notify, slack_resolved_id, slack_link_confirmed_at;
 
@@ -44,9 +48,11 @@ UPDATE users SET slack_link_confirmed_at = now()
 WHERE slack_resolved_id = @slack_resolved_id AND slack_link_confirmed_at IS NULL;
 
 -- name: ClearUserSlackLink :execrows
--- Drop the resolved id + confirmation (a "Not me" DM press, or an email change).
+-- Drop the resolved id + confirmation (a "Not me" DM press, or an email change). Clears the
+-- cached Slack time zone like SetUserSlackOverride (PRD #4850).
 UPDATE users
-SET slack_resolved_id = NULL, slack_link_confirmed_at = NULL
+SET slack_resolved_id = NULL, slack_link_confirmed_at = NULL,
+    slack_tz = NULL, slack_tz_fetched_at = NULL, slack_tz_for_id = NULL
 WHERE slack_resolved_id = @slack_resolved_id;
 
 -- name: GetConfirmedUserBySlackID :one

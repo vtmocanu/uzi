@@ -263,6 +263,7 @@ func (q *QuestionActions) answerSubmission(ctx context.Context, v ViewSubmission
 		ChannelID: ver.anchor.ChannelID, RootTS: ver.anchor.RootTs, QuestionTS: ver.anchor.QuestionTs.String,
 		QuestionID: p.QuestionID, QuestionDigest: meta.QuestionDigest, Mode: AnswerRequired,
 	})
+	var tl *AnswerTotalTooLongError
 	switch {
 	case err == nil:
 		// The modal closes with the ACK, so the notice (when the card edit misses) waits for it.
@@ -275,6 +276,8 @@ func (q *QuestionActions) answerSubmission(ctx context.Context, v ViewSubmission
 		return fail(first, answerReplacedText)
 	case errors.Is(err, ErrAnswerStale), errors.Is(err, ErrNotAwaitingInput):
 		return fail(first, answerMovedOnText)
+	case errors.As(err, &tl):
+		return fail(first, answerTotalTooLongText(tl.Total, tl.Limit))
 	case errors.Is(err, ErrAnswerInvalid):
 		return fail(first, answerInvalidText)
 	case errors.Is(err, ErrAnswerUncertain):
@@ -289,20 +292,25 @@ func (q *QuestionActions) answerSubmission(ctx context.Context, v ViewSubmission
 	return fail(first, answerFailedText)
 }
 
+// answerTotalTooLongText names the aggregate limit and how much to cut, in the modal's field error.
+func answerTotalTooLongText(total, limit int) string {
+	return fmt.Sprintf("Your answers come to about %d characters together, over the %d-character limit for one submission. Remove about %d characters and try again.", total, limit, total-limit)
+}
+
 // selectedOptions maps the submitted option values to labels re-read by index from the stored
-// payload. It reports bad when a value is not an in-range index, a single-select question
-// carries more than one, or an index repeats.
+// payload. It reports bad when a value is not an in-range index, an index repeats, or a
+// single-select question (radio buttons, which Slack reports only in SelectedOption) arrives
+// with any SelectedOptions array, which only a forged payload carries.
 func selectedOptions(el slack.BlockAction, it runquestion.Item, labels []string) ([]string, bool) {
 	var values []string
 	if it.MultiSelect {
 		for _, o := range el.SelectedOptions {
 			values = append(values, o.Value)
 		}
+	} else if len(el.SelectedOptions) > 0 {
+		return nil, true
 	} else if el.SelectedOption.Value != "" {
 		values = append(values, el.SelectedOption.Value)
-	}
-	if !it.MultiSelect && len(values) > 1 {
-		return nil, true
 	}
 	seen := map[int]bool{}
 	idxs := make([]int, 0, len(values))

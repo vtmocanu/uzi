@@ -38,7 +38,12 @@ what differs.
 > the run stays queued with "no worker that supports model providers is online" until the worker
 > is updated. And uzi blocks any push to the forge, including checkpoints, whose commits contain
 > your provider key, so work that carries it stays on the worker and the run does not push it
-> (`push_secret_blocked` / `secret_remediation_pending`). Details:
+> (`push_secret_blocked` / `secret_remediation_pending`). A held checkpoint says so on the run's
+> activity feed, for example `checkpoint publish skipped: secret_remediation_pending
+> (finding_on_source: exact-value match of the provider key, commit 1a2b3c4d5e6f)`: the reason
+> class, that your key matched, and the commit (with a qualifier when it may not be the commit
+> that added the key), never the key or a path. A scan that could not finish reads
+> `(proof_unavailable)`; see [Publication withheld](./run-health.md#publication-withheld). Details:
 > [ADR-4320](../adr/4320-custom-model-providers.md#known-accepted-limit-the-cli-follows-redirects-activated-without-the-relay).
 
 ## Which URLs you can use
@@ -103,6 +108,30 @@ it back. The CLI has no key verb and no flag that accepts one, so a stolen CLI t
 mint or swap a credential. A provider without a key cannot be tested or used. Changing a
 provider's base URL or auth style, and deleting a provider, are web-only for the same reason.
 
+**Cross-check is stricter about the key's shape.** A provider-bound plan or code cross-check
+(Claude or Codex checker) refuses to run when the key is made only of number characters (digits,
+`.`, `e`, `E`, `+`, `-`) or holds any of `"` `\` `,` `:` `[` `]` `{` `}`. It does so before any
+model or gateway request: the check is unavailable, with the diagnostic `provider_key_shape` on
+the checker run. A key like that could be written across several JSON tokens, or be re-encoded
+after the worker checks it (stored JSON reordered, a number expanded), so the worker could not
+show that it stayed out of the results. Settings still saves such a key, and your runs, judge,
+jobs and chat accept it; only cross-check refuses. If you use cross-check on a provider, generate
+a key without those characters and replace the old one. See
+[Cross-check on a Claude provider](#cross-check-on-a-claude-provider).
+
+**Settings and `uzi provider test` warn about that shape.** Saving a key (Settings) or testing it
+(Settings, `uzi provider test`) shows a warning with a fixed reason when up-to-date workers would
+refuse cross-check with it: the key holds one of those characters (`structural_character`) or is
+made only of number characters (`number_only`). The key is still saved and keeps working for runs,
+the judge, jobs and chat. Nothing is stored, so a later list or GET does not show the warning, and
+no part of the key is ever shown. The warning describes the rule up-to-date workers apply: Codex
+checker workers released before this rule do not enforce it until they are upgraded, and a
+provider-bound Claude checker already needs an upgraded worker (both under **Worker capability and
+rollout** in [Cross-check on a Claude provider](#cross-check-on-a-claude-provider)). No warning is
+not a promise that cross-check will accept the key: only these two shapes are advised, and the
+other refusals are in [Provider-bound checks and your
+key](./cross-check.md#provider-bound-checks-and-your-key).
+
 `uzi provider edit <name|id>` renames a provider and/or replaces its model map. Any `--model`
 replaces the whole map, so repeat every alias you want to keep.
 
@@ -119,7 +148,8 @@ and reports them as two separate lines:
 `inconclusive` means the gateway could not be judged (a network error, a timeout, a redirect or
 an unexpected reply), which is not a failure of the key. **Neither result certifies full
 compatibility with the engine.** A gateway can pass both and still differ on streaming, long
-contexts or other features.
+contexts or other features. The Test response, including through a CLI token, may also carry the
+fixed category of your own key's shape (`key_shape_warning`), never the key; see [The key](#the-key).
 
 The probe is dialed from the api directly, not from a worker, and it ignores proxy
 environment variables. It admits private gateway addresses (RFC 1918, carrier-grade NAT,
@@ -127,6 +157,13 @@ IPv6 unique-local) and refuses link-local (including cloud metadata), unspecifie
 and broadcast addresses. Loopback is refused unless the operator turned on the development
 flag. Limits: one test at a time per user, 30 per hour per user, and at most 4 tests running at once across the whole instance; the counts reset when the
 api restarts. Past any of these limits the request fails with the reason `provider_probe_rate_limited`.
+
+If a change to the provider or your key is still being saved when the Test stores its result, the
+Test waits for it. When the change finishes in time, the Test re-checks that the provider revision
+and your key are still the ones it tested; if they are not, it stores no result and answers 409
+(test again). Each lock the Test waits for while storing its result is bounded at 2 seconds,
+separately for each lock, so the total wait is not bounded. When one of those waits runs out, the
+Test stores no result, answers 409 (test again) and frees your Test slot.
 
 ## Use a provider as your Claude source
 
@@ -184,21 +221,39 @@ unless the provider is yours (or an [admin-shared definition](#admin-shared-prov
   matching covers only the key's raw, JSON-escaped, `\/`, `\u`-escaped and percent-encoded forms (other
   encodings such as base64 are not detected), so this guards against accidental
   publication only, not a malicious or prompt-injected job; see the linked section.
-- **Other lanes that cannot use a provider refuse.** The Codex checker lane runs on a selected
-  Codex source. Without one, a Codex checker runs on your vendor Codex credential, even for an
-  owner with a Claude source or a lead bound to a provider (#4762). A Claude checker is refused under a provider-bound lead or for an
-  owner with a Claude source. Refusals use `provider_lane_unsupported`, including for that
-  owner's runs that use an Anthropic token. A plan
-  cross-check whose checker would be refused sends the plan to the human plan gate instead; for a
-  Codex lead that means a Codex lead with plan cross-check, owned by someone with a Claude source,
-  waits for you to approve the plan. See
-  [Cross-check on a Codex provider](#cross-check-on-a-codex-provider) for the open and refused rows. The isolated research lane
-  refuses provider runs.
+- **Cross-check checkers run on your sources.** A plan or code check whose checker is Claude (the
+  checker of a Codex lead) runs on your selected Claude source, and one whose checker is Codex on
+  your selected Codex source, each frozen when the checker is created and never falling back to a
+  vendor credential. With no Claude source, a Claude checker uses your Anthropic token as before
+  beside a vendor Codex lead, and beside a Codex provider lead that pair is new (it was refused
+  before PRD #4322 M2); with no Codex source, a Codex checker uses your vendor Codex credential, even for an owner with a
+  Claude source or a lead bound to a provider (#4762). A selected source that is unusable makes the
+  check unavailable instead, and a plan then goes to the human plan gate. See
+  [Cross-check on a Claude provider](#cross-check-on-a-claude-provider) and
+  [Cross-check on a Codex provider](#cross-check-on-a-codex-provider). Before PRD #4322 M2 a Claude
+  checker was refused for such an owner, so older Codex-lead plans can show the human gate and older
+  code checks the checker unavailable.
+- **Other lanes that cannot use a provider refuse.** The isolated research lane refuses provider
+  runs, and a site-list job is refused with `provider_lane_unsupported` while your Claude source is
+  a provider (see the job bullet above).
 - **Where judged traces go.** A provider judge sends the judged run's trace to your gateway, including
   the trace of a run that used an Anthropic token. A pinned vendor judge sends a provider run's trace to
   Anthropic. Because the Claude CLI follows gateway redirects (the warning above), judged trace bodies
   can reach redirect destinations under either auth style, and the key can reach other paths on the
   same host, or other hosts with `x_api_key`. Bearer is recommended.
+- **Where checked snapshots go.** A checker sends the plan (plan stage) or the code snapshot (code
+  stage) it is asked to check, and the repository files it reads, to its own destination: its
+  gateway when it runs on a provider, the vendor when it runs on a vendor credential. Both stages
+  also send the issue title and description. The plan-stage checker adds the planning diff, the
+  lead's questions with your answers, and your plan revise feedback, and the repository's root `CLAUDE.md` when both
+  [repository-instructions consents](./cross-check.md#plan-checks-and-repository-instructions) are
+  on; the code-stage checker adds the approved plan and milestones, the committed diff and the
+  changed-path list, the repository's owner
+  guidance when one is set, and `CLAUDE.md` when the toggle is on. For a Claude
+  provider checker, because the Claude CLI follows gateway redirects (the warning above), those
+  bodies can reach redirect destinations under either auth style, and the key can reach other paths
+  on the same host, or other hosts only with `x_api_key`. Bearer is recommended. A Codex provider
+  checker carries the Codex runtime's redirect risk instead (the second warning above).
 - **Models.** Every model the run uses (the lead, each agent template, summaries and advice
   passes) must be in the provider's model map. An unmapped alias or a full Anthropic model id is
   refused with `provider_model_unmapped`; uzi never swaps it for another model.
@@ -237,6 +292,70 @@ for that view, for example after the provider was deleted; the TUI board's narro
 show as **unknown** for provider runs: the model names are the gateway's, so the vendor price
 table does not apply. Token counts are still recorded, and run, time and
 concurrency limits still apply.
+
+### Cross-check on a Claude provider
+
+A Codex lead's plan or code check runs on a Claude checker. When your Claude source is a provider
+(your own, an [admin-shared definition](#admin-shared-providers) with your key, or an
+[organization-funded](#organization-key) one you are granted), that checker runs on it, frozen when
+the checker is created, with your provider key and no Anthropic token. The decision is taken under
+the same secret-mutation lock as the freeze, and it does not depend on the lead. A selected Claude
+source that is unusable (retired, off the allowlist, key missing or disabled) makes the check
+unavailable rather than falling back to your Anthropic token: the plan goes to the human plan gate
+and the code stage records the checker as unavailable with no verdict (`provider_source_unusable`
+internally; no new public reason). With no Claude source, the checker uses your Anthropic token as
+before beside a vendor Codex lead; beside a Codex provider lead it is a new pair, because uzi
+refused a Claude checker for a provider-bound lead before PRD #4322 M2.
+
+- **Which pairs run.** Lead and checker, at both stages: a vendor Codex lead with a Claude provider
+  checker, a Codex provider lead with a Claude provider checker, and a Codex provider lead with a
+  vendor Claude checker (your Anthropic token, no Claude source). A Codex lead with no provider on
+  either side runs as before; the three provider pairs are new, because a Claude checker was
+  refused before #4322 M2 when you had a Claude source or the lead was provider-bound.
+- **The checker's model must be in the map.** The checker's Claude model is your pin under
+  [Settings → Models → Cross-check](./configuration.md#plan-cross-check-model-and-effort-pins),
+  else your Claude worker default, else the first delivered lead template's Claude model, else
+  `sonnet`. It resolves through the provider's model map: an alias key (`haiku`, `sonnet`, `opus` or
+  `fable`) or a model id equal to a mapped model. A model that is not in the map makes the check
+  unavailable; uzi never swaps it for another.
+- **The same model cannot check itself.** The lead's and the checker's models are compared before
+  any credential is delivered ([the guard](./cross-check.md#the-same-model-guard)). A Codex provider
+  lead is identified by the model it reported sending, which is the mapped model in its provider's
+  map, not the map key you picked, and it must equal a mapped model of that frozen map or the check
+  is unavailable. A vendor Claude checker beside a Codex provider lead needs a model of its own: pin
+  it, because with no pin, worker default or template model the check is always unavailable. Pin the
+  full model id rather than an alias; an alias is compared as written, so it can pass as different
+  from a gateway model that is the same one.
+- **No structured output.** A Claude provider checker returns its verdict as plain text, with no
+  SDK re-ask: a verdict that does not validate fails the check as malformed. The code stage keeps
+  its tool budget. A vendor Claude checker is unchanged.
+- **Your key is screened out of the result.** A key in the verdict is delivered masked, and the
+  check fails instead of delivering a result, a message or a log line that still carries it in a
+  spelling the worker screens for. This applies to Claude and Codex provider checks at both stages,
+  with documented limits; see
+  [Provider-bound checks and your key](./cross-check.md#provider-bound-checks-and-your-key). A key
+  whose shape cannot be screened is refused up front (see [The key](#the-key)).
+- **Worker capability and rollout.** A provider-bound Claude checker needs a worker advertising
+  `claude_provider_checker_v1` in addition to `claude_provider_v1`; a worker advertises it with its
+  cross-check slots (`WORKER_CROSS_CHECK_SLOTS` above zero). Claim, placement and the code-stage
+  child, which runs on the lead's worker, all require it. A provider-bound Claude checker therefore
+  needs an upgraded worker: with the API upgraded first, a plan-stage one waits until its deadline,
+  then times out (`timed_out`) and the plan takes the human gate, and a code-stage one is
+  unavailable at once. While a plan-stage checker waits, the lead run's health reads "no eligible
+  cross-check worker"; only the checker's own run reads "no worker that supports model providers is
+  online", and only once it has aged. Codex provider checks, shipped earlier with #4574, still
+  reach workers released before this change: those advertise `codex_provider_checker_v1` and
+  already mask the exact key forms in the verdict, run messages and log lines, but lack the fail-closed screening (duplicate
+  and bound checks, residual or reconstructed keys, the message, checkpoint and log sinks) and the
+  key-shape rule above until they are upgraded.
+- **A revoked key never parks the checker.** A key rotated, disabled or deleted while the checker
+  is queued, a destination removed from the allowlist, or (for an organization-funded definition)
+  your grant revoked decides the check unavailable; the checker is not paused for you to resume.
+- **Cost reads as unknown.** The checker's usage is tokens only, with no vendor pricing applied to
+  a gateway model.
+
+Hosted acceptance with a real gateway is pending and not verified here (#4473). The isolated
+research lane and site-list jobs on a provider are not shipped.
 
 ## Use a provider as your Codex source
 
@@ -323,13 +442,13 @@ a disabled key or a map without `default`) refuses the check rather than falling
 Codex credential: the plan goes to the human plan gate and the code stage records the checker as
 unavailable with no verdict (`provider_source_unusable` internally; no new public reason).
 
-- **Which rows stay refused.** These keep `provider_lane_unsupported` (plan: human plan gate;
-  code: checker unavailable): a Claude checker when the lead is bound to a provider or your Claude
-  source is selected; and Codex-lead checks for an owner who has both sources, until the Claude
-  checker lane ships with #4322 M2. A Codex checker with no Codex source is not refused: it runs
+- **Where a Codex checker runs.** A Codex checker with no Codex source is not refused: it runs
   on your vendor Codex credential (#4762), so a vendor Claude lead under a selected Claude source,
   and a Claude-provider lead, both get a vendor Codex checker. A selected but unusable Codex source
-  is still refused, with no vendor fallback.
+  is refused (plan: human plan gate; code: checker unavailable), with no vendor fallback. No
+  checker row is refused any more: a Codex lead's Claude checker, refused with
+  `provider_lane_unsupported` until #4322 M2, now runs as described under
+  [Cross-check on a Claude provider](#cross-check-on-a-claude-provider).
 - **A vendor Codex checker sends content to OpenAI.** With a Codex checker on your vendor
   credential, the lead's plan and diff go to vendor OpenAI even when you selected a Claude provider
   source: the Claude source governs only Claude lanes. A Claude-provider lead's content is sent
@@ -337,8 +456,8 @@ unavailable with no verdict (`provider_source_unusable` internally; no new publi
   the checker runs there.
 - **Enabling cross-check.** An owner with a usable Claude source, no Codex source and a usable
   vendor Codex credential can enable plan and code cross-check (it was refused before #4762). Their
-  Codex-lead checks, which need a Claude checker, are still refused and go to the human plan gate or
-  end as checker unavailable.
+  Codex-lead checks run on a Claude checker on that Claude source (since #4322 M2; before it they
+  went to the human plan gate or ended as checker unavailable).
 - **The same model cannot check itself.** When either side is bound to a provider, the claim
   compares the lead's model with the checker's model; a match, or evidence that
   cannot be resolved, makes the check unavailable. The gateway host is compared only when both
@@ -349,7 +468,11 @@ unavailable with no verdict (`provider_source_unusable` internally; no new publi
   Codex provider capabilities, can claim or be placed a provider checker. At the code stage the
   checker runs on the lead's worker, so a lead on a worker without it fails the check immediately;
   at the plan stage the checker waits up to its deadline for a capable worker, which also happens
-  while an API rollout is ahead of the worker fleet.
+  while an API rollout is ahead of the worker fleet. A worker released before #4322 M2 still
+  advertises it and still runs a Codex provider check, and already masks the exact key forms in the
+  verdict, run messages and log lines, but it lacks the fail-closed screening (duplicate and bound checks, residual or
+  reconstructed keys, the message, checkpoint and log sinks) and the key-shape rule
+  ([The key](#the-key)) until it is upgraded.
 - **A revoked key never parks the checker.** A key revoked, rotated or disabled while the checker is
   queued, or a destination removed from the allowlist, decides the check unavailable; the
   checker is not paused for you to resume.
@@ -358,17 +481,17 @@ unavailable with no verdict (`provider_source_unusable` internally; no new publi
   `workers.extraCA` upgrade note applies.
 - **Cost reads as unknown.** The checker's usage is reported as tokens only: cost is unreported,
   and no vendor pricing is applied to a gateway model. A gateway 429 or overload is a non-pass
-  with no vendor cooldown. A key echoed by the gateway is redacted from the verdict, usage frames
-  and logs for the whole claim, within the exact-match limits above. An explicit checker model pin
-  that is missing from the provider's model map makes the check unavailable.
+  with no vendor cooldown. A key echoed by the gateway is masked in the verdict, usage frames
+  and logs for the whole claim, and a check whose output still carries it fails; see
+  [Provider-bound checks and your key](./cross-check.md#provider-bound-checks-and-your-key). An
+  explicit checker model pin that is missing from the provider's model map makes the check
+  unavailable.
 
 ### What a Codex provider run does not do
 
-- **Cross-check, held rows.** The rows listed under
-  [Cross-check on a Codex provider](#cross-check-on-a-codex-provider) stay refused with
-  `provider_lane_unsupported` (a Claude checker under a provider-bound lead or a Claude source,
-  and Codex-lead checks for an owner with both sources), and a Codex provider lead's check on a
-  Claude checker waits for #4322 M2.
+- **Cross-check has no held rows.** Every checker pair runs since #4322 M2; a Codex provider
+  lead's check on a Claude checker is described under
+  [Cross-check on a Claude provider](#cross-check-on-a-claude-provider).
 - **Jobs and chat** are Claude-only and unchanged by a Codex source. A Codex source does not
   affect them. A job follows your **Claude** source (see
   [Use a provider as your Claude source](#use-a-provider-as-your-claude-source)).
@@ -507,11 +630,12 @@ definitions work. This is Claude only; a Codex definition is always per-user-key
 - **The key.** It is sealed with the instance key (`UZI_SECRET_KEY`) with the definition's id bound
   into the encryption, so a copied ciphertext does not open under another definition. There is no
   reveal route and no API or CLI returns the key; only its presence, enablement, set time and last
-  Test outcome are shown. Key controls, all cookie and CSRF admin writes:
+  Test outcome are shown, plus the fixed key-shape warning on the admin's own save or Test, which is
+  not stored. Key controls, all cookie and CSRF admin writes:
 
   | Control | Route | Effect |
   |---|---|---|
-  | Set or replace | `PUT /api/admin/providers/{id}/key` | Stores the key (16 to 4096 printable ASCII characters, excluding space: 0x21 to 0x7E). A replace makes a new key version, keeps enabled or disabled as it was, and makes the previous Test result read as not tested. Allowed on a retired definition. Retirement alone keeps a run's frozen binding valid; a replace makes a new key version, so a run bound to the old key then refuses with `provider_binding_stale`. |
+  | Set or replace | `PUT /api/admin/providers/{id}/key` | Stores the key (16 to 4096 printable ASCII characters, excluding space: 0x21 to 0x7E; a provider-bound cross-check refuses some shapes, see [The key](#the-key)); the key is still saved, and the 200 response carries `key_shape_warning` (`structural_character` or `number_only`) when up-to-date workers would refuse cross-checks with it, which the page shows as a warning. A replace makes a new key version, keeps enabled or disabled as it was, and makes the previous Test result read as not tested. Allowed on a retired definition. Retirement alone keeps a run's frozen binding valid; a replace makes a new key version, so a run bound to the old key then refuses with `provider_binding_stale`. |
   | Enable or disable | `PATCH /api/admin/providers/{id}/key/enabled` | Sets `{"enabled": true\|false}`. Changing it makes a new key version, so the previous Test result is hidden. Test is refused while the key is disabled. |
   | Delete | `DELETE /api/admin/providers/{id}/key` | Removes the key and its Test result. |
 
@@ -614,7 +738,10 @@ this order: the frozen key or revision changed (`provider_binding_stale`), then 
   run that was bound to the old key refuse with `provider_binding_stale` and never receive the new key;
   that hold cannot be resumed (cancel it and start a new run).
 - **Judges and jobs end.** A judge or [job](./jobs.md#jobs-on-a-model-provider) bound to the key is
-  not parked: when the grant is missing or the key changed it fails with the typed reason. A job a
+  not parked: when the grant is missing or the key changed it fails with the typed reason. A
+  [Claude cross-check checker](#cross-check-on-a-claude-provider) bound to the key is not parked
+  either: a revoked grant or a changed key decides the check unavailable, at the claim or at its
+  final re-check. A job a
   granted user starts with a product job token spends the key as that user's delegated authority; it is
   refused once the user is not granted.
 - **Inherited runs refuse.** A run that inherits its binding (MR rework, chat continuation, task

@@ -50,6 +50,11 @@ const RecoveryDetailSourceEndDeclined = "source_end_declined"
 // RecoveryDetailFeature gates the original adoption-refusal detail values.
 const RecoveryDetailFeature = "recovery_detail_adoption_refusal_v1"
 
+// RecoveryDetailEvidenceFeature is the protocol feature token the API advertises once it accepts
+// StateRequest.RecoveryDetailReason and RecoveryDetailFinding (issue #4918): diagnostics-only
+// evidence of an adoption-refusal park. A worker sends the two fields only after seeing it.
+const RecoveryDetailEvidenceFeature = "recovery_detail_evidence_v1"
+
 // Closed set of recovery_wait_detail values for a retained_recovery_adoption_failed park.
 const (
 	// RecoveryDetailSecretRemediationActive: retrying unchanged cannot help; Resume is refused.
@@ -154,6 +159,9 @@ func (s *Service) parkRetainedRecovery(ctx context.Context, wkr store.Worker, ow
 	if err := tx.Commit(ctx); err != nil {
 		return run, 0, err
 	}
+	// Issue #4918: the diagnostics-only evidence is written after the park committed and after the
+	// response, from the RETURNING row's stamp. It cannot change this return value or the ACK.
+	s.queueRecoveryWaitEvidence(ctx, req, parked)
 	return parked, 1, nil
 }
 

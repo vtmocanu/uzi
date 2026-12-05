@@ -109,7 +109,8 @@ func TestTaskCheckpointWritableDescendantHeldPublicationLiveDB(t *testing.T) {
 		o.CloneURL = g.url // Only transport destination is substituted.
 		wrong := o
 		wrong.CheckpointKey = x.rootKey
-		if _, err := pushbroker.PrepareHeldPack(ctx, wrong); err == nil {
+		if wp, err := pushbroker.PrepareHeldPack(ctx, wrong); err == nil {
+			wp.Close() // a prepared pack owns its scratch request until Close, even on a failing control
 			t.Fatal("thin-pack control: root decoy unexpectedly supplied the child-only base")
 		} else {
 			if !errors.Is(err, plumbing.ErrObjectNotFound) || !strings.HasPrefix(err.Error(), "pushbroker: apply pack:") {

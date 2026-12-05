@@ -77,13 +77,14 @@ func TestHeldPackNamedCoordinates(t *testing.T) {
 	checkpoint := f.commit("child.txt", "child", "child")
 	f.git("push", "origin", checkpoint+":refs/uzi-checkpoints/review/child")
 	tip := f.commit("held.txt", "held", "held")
-	_, err := pushbroker.PrepareHeldPack(context.Background(), pushbroker.HeldPackOptions{
+	p, err := pushbroker.PrepareHeldPack(context.Background(), pushbroker.HeldPackOptions{
 		CloneURL: f.cloneURL(), RunID: uuid.New(), Generation: 1, WorkBranch: "work/root",
 		CheckpointKey: "review/child", DefaultBranch: "main", Tip: tip, Pack: f.pack(tip, checkpoint),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(p.Close)
 }
 
 func TestDeleteNamedCheckpointKey(t *testing.T) {

@@ -500,7 +500,7 @@ func TestAnswerModalOnDecisionAndRefresh(t *testing.T) {
 
 	v := ViewSubmission{
 		SlackUserID: "Uauth", CallbackID: "uzi_answer", PrivateMetadata: e.meta(t, nil), ViewID: "V1",
-		Values: vals("q0_choice", choice("1"), "q0_text", textVal("")),
+		Values: vals("q0_choice", radio("1"), "q0_text", textVal("")),
 	}
 	if resp := e.qa.HandleViewSubmission(context.Background(), v); !resp.isEmpty() {
 		t.Fatalf("a landed answer closes the modal: %+v", resp)
@@ -521,7 +521,7 @@ func TestAnswerModalOnDecisionAndRefresh(t *testing.T) {
 	var decided2 int
 	e2.qa.SetOnDecision(func(uuid.UUID) { decided2++ })
 	e2.sub.answerErr = ErrAnswerInvalid
-	e2.submit(t, e2.meta(t, nil), vals("q0_choice", choice("1"), "q0_text", textVal("")))
+	e2.submit(t, e2.meta(t, nil), vals("q0_choice", radio("1"), "q0_text", textVal("")))
 	if decided2 != 0 || len(e2.pub.reqs) != 0 {
 		t.Fatalf("a refused answer must announce and refresh nothing: decided %d reqs %+v", decided2, e2.pub.reqs)
 	}

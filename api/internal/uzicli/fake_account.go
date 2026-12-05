@@ -317,10 +317,14 @@ func (f *FakeClient) GetMySlackPrefs(context.Context) (apitypes.SlackNotifyPrefs
 func (f *FakeClient) SetMySlackPrefs(_ context.Context, req SlackPrefsUpdate) (apitypes.SlackNotifyPrefsDTO, error) {
 	f.SlackPrefsSets++
 	f.LastSlackPrefsUpdate = SlackPrefsUpdate{
-		Outcome:    copyStrPtr(req.Outcome),
-		Progress:   copyStrPtr(req.Progress),
-		Health:     copyStrPtr(req.Health),
-		Automation: copyStrPtr(req.Automation),
+		Outcome:               copyStrPtr(req.Outcome),
+		Progress:              copyStrPtr(req.Progress),
+		Health:                copyStrPtr(req.Health),
+		Automation:            copyStrPtr(req.Automation),
+		QuietStart:            copyStrPtr(req.QuietStart),
+		QuietEnd:              copyStrPtr(req.QuietEnd),
+		DecisionsRespectQuiet: copyBoolPtr(req.DecisionsRespectQuiet),
+		ShowRunDetails:        copyBoolPtr(req.ShowRunDetails),
 	}
 	if f.SlackPrefsErr != nil {
 		return apitypes.SlackNotifyPrefsDTO{}, f.SlackPrefsErr
@@ -344,11 +348,31 @@ func (f *FakeClient) SetMySlackPrefs(_ context.Context, req SlackPrefsUpdate) (a
 	if req.Automation != nil {
 		cur.Automation = *req.Automation
 	}
+	if req.QuietStart != nil {
+		cur.QuietStart = *req.QuietStart
+	}
+	if req.QuietEnd != nil {
+		cur.QuietEnd = *req.QuietEnd
+	}
+	if req.DecisionsRespectQuiet != nil {
+		cur.DecisionsRespectQuiet = *req.DecisionsRespectQuiet
+	}
+	if req.ShowRunDetails != nil {
+		cur.ShowRunDetails = *req.ShowRunDetails
+	}
 	f.SlackPrefs = &cur
 	return cur, nil
 }
 
 func copyStrPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func copyBoolPtr(p *bool) *bool {
 	if p == nil {
 		return nil
 	}
