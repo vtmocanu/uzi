@@ -681,8 +681,12 @@ is **one statement** (`GetOperatorBindingGrant`; a missing grant is `provider_no
 authority. Those transactions begin READ COMMITTED explicitly, because a named-grant revoke locks the
 definition row without updating it. Refusal is `provider_not_granted`; the selection-based paths
 (preview, create, freeze) report it as `provider_source_unusable` with the cause `not_granted` (the previews
-return it as `refusal_detail`; a create or freeze 409 carries the reason, with the cause named in its message). Lock orders,
-migrations and the M2 rollback: [adr/4324-admin-shared-providers.md](adr/4324-admin-shared-providers.md);
+return it as `refusal_detail`; a create or freeze 409 carries the reason, with the cause named in its message).
+Evals (issue #4900) bind it too: a Claude eval candidate (selected source or explicit id) and a Claude
+reviewer (explicit id) freeze the same operator binding, an ungranted caller gets the unknown-id 404, and
+trial and grade runs are re-checked at admission, claim and grader input under the same definition-row
+fence. Lock orders,
+migrations and the M2 and #4900 rollbacks: [adr/4324-admin-shared-providers.md](adr/4324-admin-shared-providers.md);
 rationale: [PRD #4540](prds/4540-organization-funded-provider-keys.md); user and incident docs:
 [docs/providers.md](docs/providers.md#organization-key).
 
