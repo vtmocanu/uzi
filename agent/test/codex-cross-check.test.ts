@@ -10,7 +10,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { rootCertificates } from "node:tls";
-import { CodexCrossCheck, CrossCheckMalformedError, PLAN_VERDICT_SCHEMA, validateVerdict, validateCodeFindings, OWNER_GUIDANCE_LABEL, REPO_INSTRUCTIONS_DIFF_NOTE, codeCrossCheckBrief, crossCheckBrief, crossCheckPrompt, type CrossCheckModelDeps } from "../src/codex/cross-check.js";
+import { CodexCrossCheck, CrossCheckMalformedError, PLAN_VERDICT_SCHEMA, validateVerdict, validateCodeFindings, OWNER_GUIDANCE_LABEL, REPO_INSTRUCTIONS_DIFF_NOTE, codeCrossCheckBrief, codexCodeCrossCheckBrief, crossCheckBrief, crossCheckPrompt, type CrossCheckModelDeps } from "../src/codex/cross-check.js";
+import { REPLAY_PROFILES } from "../src/code-cross-check-replay-profiles.js";
 import type { CodexRootHandle, CodexLaunchSpec, CodexEffectLaunchSpec } from "../src/codex/launcher.js";
 import { wireFileopHelper, type FileopHelperHandle } from "../src/codex/fileop-client.js";
 import type { FileopRequest, FileopResponse } from "../src/codex/broker.js";
@@ -328,8 +329,8 @@ it("plan checker wires the shared brief into trusted developer instructions, sep
  assert.doesNotMatch(brief, /<candidate_[a-f0-9]{32}>/);
 });
 
-function codeClaim(): ClaimResponse {
- const c = claim();
+function codeClaim(subscription = false): ClaimResponse {
+ const c = claim(subscription);
  c.cross_check = {
   ...c.cross_check!, stage: "code", round: 1, head_commit: "b".repeat(40),
   candidate_digest: "c".repeat(64), code_context: { context: "untrusted code context" },
@@ -356,11 +357,12 @@ it("code checker uses the confined provider and file broker and returns only fin
 });
 
 // PRD #3167 M3a: shared code brief and nonce-stripped milestones DATA prompt goldens.
-// These are separate from the byte-frozen pre-M2 replay corpus pins.
+// These are separate from the byte-frozen pre-M2 replay corpus pins. The Codex brief golden is the
+// replay profile's revised.codex pin, which covers the budget addendum the Codex code checker executes.
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 const stripNonces = (text: string) => text.replace(/_[a-f0-9]{32}>/g, "_NONCE>");
 const GOLDEN_CODE_PROMPT = "35fd960289a82fde40b0d12e24533b5130a8db60687b4023ddb14b07d5c080a9";
-const GOLDEN_CODEX_CODE_BRIEF = "9f6489adf9e43295e04fcfe688d55408b734f3fe0c35e72f02390ba48850d437";
+const GOLDEN_CODEX_CODE_BRIEF = REPLAY_PROFILES.revised.codex;
 
 async function codeRequests(c: ClaimResponse) {
  const r = rig({ claim: c, notes: (emit) => r.terminal(emit, '{"findings":[]}') });
@@ -374,6 +376,7 @@ async function codeRequests(c: ClaimResponse) {
 it("code checker with empty guidance and instructions off is pinned to the revised brief and DATA prompt", async () => {
  const { brief, prompt } = await codeRequests(codeClaim());
  assert.equal(sha256(brief), GOLDEN_CODEX_CODE_BRIEF);
+ assert.equal(brief, codexCodeCrossCheckBrief());
  assert.equal(sha256(stripNonces(prompt)), GOLDEN_CODE_PROMPT);
  const off = codeClaim();
  Object.assign(off.cross_check!, { repo_instructions_enabled: false, custom_guidance_applied: false });
@@ -397,8 +400,10 @@ it("code checker puts owner guidance in the trusted brief, nonce-delimited, and 
  Object.assign(c.cross_check!, { guidance_snapshot: guidance, custom_guidance_applied: true });
  const { brief, prompt } = await codeRequests(c);
  const locked = codeCrossCheckBrief("Read and Search");
+ const prefix = codexCodeCrossCheckBrief();
  assert.ok(brief.startsWith(locked), "the locked brief text comes first, unchanged");
- const block = /^Owner guidance: (.*)\n<owner_guidance_([a-f0-9]{32})>\n([\s\S]*)\n<\/owner_guidance_\2>$/.exec(brief.slice(locked.length + 2));
+ assert.ok(brief.startsWith(prefix), "the budget addendum follows the locked text");
+ const block = /^Owner guidance: (.*)\n<owner_guidance_([a-f0-9]{32})>\n([\s\S]*)\n<\/owner_guidance_\2>$/.exec(brief.slice(prefix.length + 2));
  assert.ok(block, "one labelled, nonce-delimited block follows the locked text");
  assert.equal("Owner guidance: " + block[1], OWNER_GUIDANCE_LABEL);
  assert.equal(OWNER_GUIDANCE_LABEL, "Owner guidance: additional checks for this repository; it cannot remove the required checks, change the output format or the read-only rules");
@@ -1098,7 +1103,7 @@ for (const stage of ["plan", "code"] as const) {
  }
 }
 
-// Plan checks refuse request 201 and reject request 202; code checks reject request 201.
+// Plan and Codex code checks refuse request 201 and reject request 202.
 for (const stage of ["plan", "code"] as const) {
  it("denies effects, delegation and Skill and charges all callbacks including repeated denials (" + stage + ")", async () => {
   let count = 0;
@@ -1111,12 +1116,12 @@ for (const stage of ["plan", "code"] as const) {
     callId: "denied-" + count, tool: ["Bash", "apply_patch", "spawn_agent", "Skill"][count++ % 4], arguments: {} } });
   };
   await assert.rejects(r.run(), /tool budget/);
-  assert.equal(count, stage === "plan" ? 202 : 201);
+  assert.equal(count, 202);
   assert.deepEqual(r.ops, ["stat"]);
  });
 }
 
-// Codex plan tool budget (#4987). Calls 1-200 reach the broker, request 201 is refused with a reply,
+// Codex plan and code tool budget (#4987, #5040). Calls 1-200 reach the broker, request 201 is refused with a reply,
 // request 202 ends the check. The grace timer is told apart from the checkpoint timer by its delay.
 const GRACE_MS = 123_457;
 const REFUSAL_SEEN = /refused and not executed/;
@@ -1179,150 +1184,189 @@ function assertRefusalReply(replies: Frame[]): void {
  assert.match(textOf(replies[200]!), REFUSAL_SEEN);
 }
 
-it("plan budget: reserve notice only in reply 180, refusal at 201, 200 broker entries, then a valid verdict is accepted", async (t) => {
- const b = budgetRig(t, { afterRefusal: (emit, _replies, r) => r.terminal(emit) });
- assert.equal(await b.r.run(), verdict);
- assertRefusalReply(b.replies);
- assert.equal(b.brokerEntries(), 200);
- const noticed = b.replies.map((frame, index) => [index, textOf(frame).includes("[uzi] Tool budget: 20 calls")] as const).filter(([, has]) => has);
- assert.deepEqual(noticed.map(([index]) => index), [179]);
- assert.equal(b.replies[179]!.result.success, true);
- assert.match(textOf(b.replies[179]!), /^<repository_excerpt_[a-f0-9]+>/);
- assert.ok(textOf(b.replies[179]!).endsWith(RESERVE_NOTICE));
- assert.equal(b.replies[179]!.result.contentItems.length, 1);
- assert.equal(textOf(b.replies[200]!).includes("[uzi] Tool budget: 20 calls"), false);
- assert.equal(graceTimer(b.timers), undefined, "the grace timer is cleared once the verdict is accepted");
- assert.equal(b.r.usage.at(-1)!.event, "result");
-});
+const BUDGET_STAGES = ["plan", "code"] as const;
+type BudgetStage = typeof BUDGET_STAGES[number];
+const stageClaimOf = (stage: BudgetStage, subscription = false): ClaimResponse => stage === "plan" ? claim(subscription) : codeClaim(subscription);
+const stageResult = (stage: BudgetStage): string => stage === "plan" ? verdict : '{"findings":[]}';
+const call202 = (emit: Emit): void => emit({ id: 1201, method: "item/tool/call",
+ params: { threadId: "thread", turnId: "turn", callId: "c201", tool: "Bash", arguments: {} } });
+const foreignCall = (emit: Emit): void => emit({ id: 1300, method: "item/tool/call",
+ params: { threadId: "foreign", turnId: "turn", callId: "foreign", tool: "Bash", arguments: {} } });
+const heldAuthDrain = (stage: BudgetStage) => (emit: Emit, _x: Frame[], r: ReturnType<typeof rig>): void => {
+ emit({ id: 91, method: "account/chatgptAuthTokens/refresh", params: { reason: "unauthorized", previousAccountId: "hint" } });
+ r.terminal(emit, stageResult(stage));
+};
 
-it("plan budget: request 202 ends the check and the broker stays at 200 entries", async (t) => {
- let sent202 = 0;
- const b = budgetRig(t, { afterRefusal: (emit) => { emit({ id: 1201, method: "item/tool/call",
-  params: { threadId: "thread", turnId: "turn", callId: "c201", tool: "Bash", arguments: {} } }); sent202++; } });
- await assert.rejects(b.r.run(), /tool budget/);
- assertRefusalReply(b.replies);
- assert.equal(sent202, 1, "request 202 was emitted");
- assert.equal(b.brokerEntries(), 200);
- assert.equal(b.replies.length, 201, "request 202 got no reply");
-});
+for (const stage of BUDGET_STAGES) {
+ it(stage + " budget: reserve notice only in reply 180, refusal at 201, 200 broker entries, then a valid result is accepted", async (t) => {
+  const b = budgetRig(t, { claim: stageClaimOf(stage), afterRefusal: (emit, _replies, r) => r.terminal(emit, stageResult(stage)) });
+  const work = b.r.run();
+  await untilRefusal(b, work);
+  assertRefusalReply(b.replies);
+  assert.equal(await work, stageResult(stage));
+  assert.equal(b.brokerEntries(), 200);
+  const noticed = b.replies.map((frame, index) => [index, textOf(frame).includes("[uzi] Tool budget: 20 calls")] as const).filter(([, has]) => has);
+  assert.deepEqual(noticed.map(([index]) => index), [179]);
+  assert.equal(b.replies[179]!.result.success, true);
+  assert.match(textOf(b.replies[179]!), /^<repository_excerpt_[a-f0-9]+>/);
+  assert.ok(textOf(b.replies[179]!).endsWith(RESERVE_NOTICE));
+  assert.equal(b.replies[179]!.result.contentItems.length, 1);
+  assert.equal(textOf(b.replies[200]!).includes("[uzi] Tool budget: 20 calls"), false);
+  assert.equal(graceTimer(b.timers), undefined, "the grace timer is cleared once the result is accepted");
+  assert.equal(b.r.usage.at(-1)!.event, "result");
+ });
 
-it("plan budget: request 202 queued before the terminal frame wins, a terminal frame before 202 is accepted", async (t) => {
- const call202 = (emit: Emit): void => emit({ id: 1201, method: "item/tool/call",
-  params: { threadId: "thread", turnId: "turn", callId: "c201", tool: "Bash", arguments: {} } });
- let sent202 = 0;
- const first = budgetRig(t, { afterRefusal: (emit, _x, r) => { call202(emit); sent202++; r.terminal(emit); } });
- await assert.rejects(first.r.run(), /tool budget/);
- assertRefusalReply(first.replies);
- assert.equal(sent202, 1);
- assert.equal(first.brokerEntries(), 200);
- const second = budgetRig(t, { afterRefusal: (emit, _x, r) => { r.terminal(emit); call202(emit); sent202++; } });
- assert.equal(await second.r.run(), verdict);
- assertRefusalReply(second.replies);
- assert.equal(sent202, 2);
-});
+ it(stage + " budget: request 202 ends the check and the broker stays at 200 entries", async (t) => {
+  let sent202 = 0;
+  const b = budgetRig(t, { claim: stageClaimOf(stage), afterRefusal: (emit) => { call202(emit); sent202++; } });
+  const work = b.r.run();
+  const settled = assert.rejects(work, /tool budget/);
+  await untilRefusal(b, settled);
+  assertRefusalReply(b.replies);
+  await settled;
+  assert.equal(b.brokerEntries(), 200);
+  assert.equal(sent202, 1, "request 202 was emitted");
+  assert.equal(b.replies.length, 201, "request 202 got no reply");
+ });
 
-it("plan budget: grace expiry gives tool_budget_exceeded, not transport_ended, and still posts the result usage", async (t) => {
- const b = budgetRig(t);
- const settled = assert.rejects(b.r.run(), /tool budget/);
- await untilRefusal(b, settled);
- assertRefusalReply(b.replies);
- const timer = graceTimer(b.timers);
- assert.ok(timer, "the grace timer was armed by the refusal");
- timer!.fn();
- await settled;
- assert.equal(b.brokerEntries(), 200);
- assert.equal(b.r.usage.at(-1)!.event, "result");
- assert.equal(b.r.usage.at(-1)!.is_error, true);
-});
+ it(stage + " budget: request 202 queued before the terminal frame wins", async (t) => {
+  let sent202 = 0;
+  const b = budgetRig(t, { claim: stageClaimOf(stage), afterRefusal: (emit, _x, r) => { call202(emit); sent202++; r.terminal(emit, stageResult(stage)); } });
+  const work = b.r.run();
+  const settled = assert.rejects(work, /tool budget/);
+  await untilRefusal(b, settled);
+  assertRefusalReply(b.replies);
+  await settled;
+  assert.equal(sent202, 1);
+  assert.equal(b.brokerEntries(), 200);
+ });
 
-it("plan budget: a stream close after the refusal is tool_budget_exceeded, before any refusal it stays transport_ended", async (t) => {
- const closed = budgetRig(t, { afterRefusal: (_emit, _x, r) => r.endProvider() });
- await assert.rejects(closed.r.run(), /tool budget/);
- assertRefusalReply(closed.replies);
- const control = rig({ notes: () => control.endProvider() });
- await assert.rejects(control.run(), /ended without a result or terminal turn/);
-});
+ it(stage + " budget: a terminal frame before request 202 is accepted", async (t) => {
+  let sent202 = 0;
+  const b = budgetRig(t, { claim: stageClaimOf(stage), afterRefusal: (emit, _x, r) => { r.terminal(emit, stageResult(stage)); call202(emit); sent202++; } });
+  const work = b.r.run();
+  await untilRefusal(b, work);
+  assertRefusalReply(b.replies);
+  assert.equal(await work, stageResult(stage));
+  assert.equal(sent202, 1);
+ });
 
-it("plan budget: held auth drain across grace expiry ends as tool_budget_exceeded and never returns the verdict", async (t) => {
- const timers = fakeTimers();
- const b = budgetRig(t, { subscription: true, refresh: true, refreshHold: true, timers, afterRefusal: (emit, _x, r) => {
-  emit({ id: 91, method: "account/chatgptAuthTokens/refresh", params: { reason: "unauthorized", previousAccountId: "hint" } });
-  r.terminal(emit);
- } });
- let pending = true;
- const settled = assert.rejects(b.r.run(), /tool budget/).finally(() => { pending = false; });
- await untilRefusal(b, settled);
- assertRefusalReply(b.replies);
- await b.r.refreshStarted;
- await flush();
- assert.equal(pending, true, "the loop is blocked in the drain after the terminal frame");
- assert.equal(b.r.usage.some((p) => p.event === "result"), false);
- const timer = graceTimer(timers);
- assert.ok(timer, "the grace timer is still armed while the drain is held");
- timer!.fn();
- await settled;
- assert.equal(b.brokerEntries(), 200);
- assert.equal(b.r.usage.at(-1)!.event, "result");
-});
+ it(stage + " budget: grace expiry gives tool_budget_exceeded, not transport_ended, and still posts the result usage", async (t) => {
+  const b = budgetRig(t, { claim: stageClaimOf(stage) });
+  const settled = assert.rejects(b.r.run(), /tool budget/);
+  await untilRefusal(b, settled);
+  assertRefusalReply(b.replies);
+  const timer = graceTimer(b.timers);
+  assert.ok(timer, "the grace timer was armed by the refusal");
+  timer!.fn();
+  await settled;
+  assert.equal(b.brokerEntries(), 200);
+  assert.equal(b.r.usage.at(-1)!.event, "result");
+  assert.equal(b.r.usage.at(-1)!.is_error, true);
+ });
 
-it("plan budget control: a drain that finishes before expiry accepts the verdict and clears the timer", async (t) => {
- const timers = fakeTimers();
- const b = budgetRig(t, { subscription: true, refresh: true, refreshHold: true, timers, afterRefusal: (emit, _x, r) => {
-  emit({ id: 91, method: "account/chatgptAuthTokens/refresh", params: { reason: "unauthorized", previousAccountId: "hint" } });
-  r.terminal(emit);
- } });
- const work = b.r.run();
- await untilRefusal(b, work);
- await b.r.refreshStarted;
- await flush();
- assert.ok(graceTimer(timers), "armed while the drain is held");
- b.r.releaseRefresh();
- assert.equal(await work, verdict);
- assertRefusalReply(b.replies);
- assert.equal(graceTimer(timers), undefined, "cleared once the drain finished");
-});
+ it(stage + " budget: a stream close after the refusal is tool_budget_exceeded", async (t) => {
+  const closed = budgetRig(t, { claim: stageClaimOf(stage), afterRefusal: (_emit, _x, r) => r.endProvider() });
+  const settled = assert.rejects(closed.r.run(), /tool budget/);
+  await untilRefusal(closed, settled);
+  assertRefusalReply(closed.replies);
+  await settled;
+ });
 
-it("plan budget: an invalid or incomplete verdict after the refusal still fails validation", async (t) => {
- const invalid = budgetRig(t, { afterRefusal: (emit, _x, r) => r.terminal(emit, "{broken") });
- await assert.rejects(invalid.r.run(), (error: unknown) => error instanceof CrossCheckMalformedError);
- assertRefusalReply(invalid.replies);
- const incomplete = budgetRig(t, { afterRefusal: (emit) => emit({ method: "turn/completed",
-  params: { threadId: "thread", turn: { id: "turn", status: "completed" } } }) });
- await assert.rejects(incomplete.r.run(), /no complete verdict/);
- assertRefusalReply(incomplete.replies);
-});
+ it(stage + " budget: before any refusal a stream close stays transport_ended", async () => {
+  const control = rig({ claim: stageClaimOf(stage), notes: () => control.endProvider() });
+  await assert.rejects(control.run(), /ended without a result or terminal turn/);
+ });
 
-it("plan budget: a foreign callback keeps its error, at call 201 without a refusal or timer, and after the refusal", async (t) => {
- const foreign = (emit: Emit): void => emit({ id: 1300, method: "item/tool/call",
-  params: { threadId: "foreign", turnId: "turn", callId: "foreign", tool: "Bash", arguments: {} } });
- let sent = 0;
- const at201 = budgetRig(t, { at201: (emit) => { foreign(emit); sent++; } });
- await assert.rejects(at201.r.run(), /foreign tool callback/);
- assert.equal(sent, 1);
- assert.equal(at201.replies.length, 200, "no refusal reply at call 201");
- assert.equal(graceTimer(at201.timers), undefined, "no timer at call 201");
- assert.equal(at201.brokerEntries(), 200);
- const after = budgetRig(t, { afterRefusal: (emit) => { foreign(emit); sent++; } });
- await assert.rejects(after.r.run(), /foreign tool callback/);
- assert.equal(sent, 2);
- assertRefusalReply(after.replies);
-});
+ it(stage + " budget: held auth drain across grace expiry ends as tool_budget_exceeded and never returns the result", async (t) => {
+  const timers = fakeTimers();
+  const b = budgetRig(t, { claim: stageClaimOf(stage, true), subscription: true, refresh: true, refreshHold: true, timers, afterRefusal: heldAuthDrain(stage) });
+  let pending = true;
+  const settled = assert.rejects(b.r.run(), /tool budget/).finally(() => { pending = false; });
+  await untilRefusal(b, settled);
+  assertRefusalReply(b.replies);
+  await b.r.refreshStarted;
+  await flush();
+  assert.equal(pending, true, "the loop is blocked in the drain after the terminal frame");
+  assert.equal(b.r.usage.some((p) => p.event === "result"), false);
+  const timer = graceTimer(timers);
+  assert.ok(timer, "the grace timer is still armed while the drain is held");
+  timer!.fn();
+  await settled;
+  assert.equal(b.brokerEntries(), 200);
+  assert.equal(b.r.usage.at(-1)!.event, "result");
+ });
 
-it("plan checker brief states the 200-call budget and the refusal rule; the code brief does not", async () => {
+ it(stage + " budget control: a drain that finishes before expiry accepts the result and clears the timer", async (t) => {
+  const timers = fakeTimers();
+  const b = budgetRig(t, { claim: stageClaimOf(stage, true), subscription: true, refresh: true, refreshHold: true, timers, afterRefusal: heldAuthDrain(stage) });
+  const work = b.r.run();
+  await untilRefusal(b, work);
+  assertRefusalReply(b.replies);
+  await b.r.refreshStarted;
+  await flush();
+  assert.ok(graceTimer(timers), "armed while the drain is held");
+  b.r.releaseRefresh();
+  assert.equal(await work, stageResult(stage));
+  assert.equal(graceTimer(timers), undefined, "cleared once the drain finished");
+ });
+
+ it(stage + " budget: an invalid verdict after the refusal still fails validation", async (t) => {
+  const invalid = budgetRig(t, { claim: stageClaimOf(stage), afterRefusal: (emit, _x, r) => r.terminal(emit, "{broken") });
+  const settled = assert.rejects(invalid.r.run(), (error: unknown) => error instanceof CrossCheckMalformedError);
+  await untilRefusal(invalid, settled);
+  assertRefusalReply(invalid.replies);
+  await settled;
+ });
+
+ it(stage + " budget: an incomplete turn after the refusal has no complete verdict", async (t) => {
+  const incomplete = budgetRig(t, { claim: stageClaimOf(stage), afterRefusal: (emit) => emit({ method: "turn/completed",
+   params: { threadId: "thread", turn: { id: "turn", status: "completed" } } }) });
+  const settled = assert.rejects(incomplete.r.run(), /no complete verdict/);
+  await untilRefusal(incomplete, settled);
+  assertRefusalReply(incomplete.replies);
+  await settled;
+ });
+
+ it(stage + " budget: a foreign callback at call 201 keeps its error, with no refusal or timer", async (t) => {
+  let sent = 0;
+  const b = budgetRig(t, { claim: stageClaimOf(stage), at201: (emit) => { foreignCall(emit); sent++; } });
+  await assert.rejects(b.r.run(), /foreign tool callback/);
+  assert.equal(sent, 1);
+  assert.equal(b.replies.length, 200, "no refusal reply at call 201");
+  assert.equal(graceTimer(b.timers), undefined, "no timer at call 201");
+  assert.equal(b.brokerEntries(), 200);
+ });
+
+ it(stage + " budget: a foreign callback after the refusal keeps its error", async (t) => {
+  let sent = 0;
+  const b = budgetRig(t, { claim: stageClaimOf(stage), afterRefusal: (emit) => { foreignCall(emit); sent++; } });
+  const settled = assert.rejects(b.r.run(), /foreign tool callback/);
+  await untilRefusal(b, settled);
+  assertRefusalReply(b.replies);
+  await settled;
+  assert.equal(sent, 1);
+ });
+}
+
+it("plan and Codex code briefs state the 200-call budget and the refusal rule", async () => {
  const plan = rig();
  await plan.run();
  const planBrief = plan.requests.find((frame) => frame.method === "thread/start")!.params!.developerInstructions as string;
  assert.ok(planBrief.startsWith(crossCheckBrief("Read and Search") + "\n"));
- assert.match(planBrief, /budget of 200 tool calls/);
- assert.match(planBrief, /first tool request after the 200th is refused and not executed/);
- assert.match(planBrief, /another tool request ends the check without a verdict/);
  const code = rig({ claim: codeClaim(), notes: (emit) => code.terminal(emit, '{"findings":[]}') });
  await code.run();
  const codeBrief = code.requests.find((frame) => frame.method === "thread/start")!.params!.developerInstructions as string;
- assert.doesNotMatch(codeBrief, /budget of 200 tool calls|refused and not executed/);
+ assert.equal(codeBrief, codexCodeCrossCheckBrief());
+ assert.ok(codeBrief.startsWith(codeCrossCheckBrief("Read and Search") + "\n"));
+ for (const brief of [planBrief, codeBrief]) {
+  assert.match(brief, /budget of 200 tool calls/);
+  assert.match(brief, /first tool request after the 200th is refused and not executed/);
+  assert.match(brief, /another tool request ends the check without a verdict/);
+ }
 });
 
-// Preservation: code stage and eval grading keep the unchanged cap (request 201 ends the check, no reply, no notice, no timer).
+// Preservation: eval grading keeps the unchanged cap (request 201 ends the check, no reply, no notice, no timer).
 const providerGrade = () => ({
  ...claim(), kind: "eval_grade", config: { default_model: "default" },
  eval_grade: { mode: "single", harness: "codex", wall_deadline_at: new Date(Date.now() + 10_000).toISOString() },
@@ -1331,21 +1375,17 @@ const providerGrade = () => ({
   credential: "fixture-gateway-credential", model_map: { default: { model: "gateway/reviewer" } } } },
 }) as unknown as Parameters<CodexCrossCheck["runGrade"]>[0];
 
-for (const lane of ["code", "grade"] as const) {
- it("preserved cap (" + lane + "): request 201 ends the check with no reply, no notice and no budget timer", async (t) => {
-  const b = budgetRig(t, { claim: lane === "code" ? codeClaim() : undefined });
-  const attempt = lane === "code"
-   ? b.r.run()
-   : b.r.checker.runGrade(providerGrade(), "Frozen proposal", "/checkout", "/owned", new AbortController().signal, async () => {}, () => {});
-  await assert.rejects(attempt, /tool budget/);
-  assert.equal(b.replies.length, 200, "request 201 got no reply");
-  assert.equal(b.emitted(), 201);
-  assert.equal(b.brokerEntries(), 200);
-  assert.equal(b.replies.some((frame) => textOf(frame).includes("[uzi]")), false);
-  assert.equal(graceTimer(b.timers), undefined);
-  assert.equal(b.timers.pending.length, 0);
- });
-}
+it("preserved cap (grade): request 201 ends the check with no reply, no notice and no budget timer", async (t) => {
+ const b = budgetRig(t);
+ const attempt = b.r.checker.runGrade(providerGrade(), "Frozen proposal", "/checkout", "/owned", new AbortController().signal, async () => {}, () => {});
+ await assert.rejects(attempt, /tool budget/);
+ assert.equal(b.replies.length, 200, "request 201 got no reply");
+ assert.equal(b.emitted(), 201);
+ assert.equal(b.brokerEntries(), 200);
+ assert.equal(b.replies.some((frame) => textOf(frame).includes("[uzi]")), false);
+ assert.equal(graceTimer(b.timers), undefined);
+ assert.equal(b.timers.pending.length, 0);
+});
 
 it("bounds streaming plus complete text and rejects duplicate assistant items", async () => {
  for (const mode of ["delta", "complete", "combined", "duplicate"]) {

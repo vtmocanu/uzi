@@ -11,7 +11,7 @@ import {
 } from "../src/code-cross-check-replay.js";
 import type { ClaudeCrossCheck } from "../src/claude-cross-check.js";
 import { createReplayRecordsFile, defaultReplayCliDeps, runReplayCli } from "../src/code-cross-check-replay-cli.js";
-import { codeCrossCheckBrief, crossCheckPrompt } from "../src/codex/cross-check.js";
+import { codeCrossCheckBrief, codexCodeCrossCheckBrief, crossCheckPrompt } from "../src/codex/cross-check.js";
 import { REPLAY_PROFILES } from "../src/code-cross-check-replay-profiles.js";
 import { decodeCrossCheckClaim } from "../src/code-cross-check-contract.js";
 import { CrossCheckCheckerUnavailableError } from "../src/codex/model-rejection.js";
@@ -63,7 +63,7 @@ test("baseline remains drift-checked while revised profile preserves frozen pins
   });
   assert.deepEqual(revised.pins.brief_sha256, REPLAY_PROFILES.baseline);
   for (const family of ["claude", "codex"] as const) {
-    assert.equal(REPLAY_PROFILES.revised[family], sha256(codeCrossCheckBrief(BRIEF_TOOLS[family])));
+    assert.equal(REPLAY_PROFILES.revised[family], sha256(family === "codex" ? codexCodeCrossCheckBrief() : codeCrossCheckBrief(BRIEF_TOOLS[family])));
     assert.equal(revised.brief_sha256[family], REPLAY_PROFILES.revised[family]);
   }
 });
@@ -124,7 +124,7 @@ test("records carry every pinned field", async () => {
   assert.equal(claude.reader_implementation, "claude sdk Read+Grep+Glob");
   assert.equal(codex.reader_implementation, "codex fileop Read+Search");
   assert.equal(claude.brief_sha256, sha256(codeCrossCheckBrief(BRIEF_TOOLS.claude)));
-  assert.equal(codex.brief_sha256, sha256(codeCrossCheckBrief("Read and Search")));
+  assert.equal(codex.brief_sha256, sha256(codexCodeCrossCheckBrief()));
   for (const r of records) {
     assert.deepEqual(r.checker_version, { uzi_head: "a".repeat(40), agent_version: "0.0.0-test", corpus_version: "test-1" });
     assert.equal(r.model, "haiku");
