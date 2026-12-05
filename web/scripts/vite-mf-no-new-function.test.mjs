@@ -70,13 +70,13 @@ describe("vite-mf-no-new-function", () => {
   });
 
   it("throws on an sdk version change", () => {
-    const root = fixture("ver", "2.9.4", { "utils.js": UTILS });
-    assert.throws(() => run(UTILS, `${root}/dist/utils.js`), /expected 2\.9\.3/);
+    const root = fixture("ver", "2.9.3", { "utils.js": UTILS });
+    assert.throws(() => run(UTILS, `${root}/dist/utils.js`), /sdk is 2\.9\.3, expected /);
   });
 
   it("buildStart throws when the resolved sdk version is not the pin", () => {
-    const p = mfNoNewFunction({ resolveSdkVersion: () => "2.9.4" });
-    assert.throws(() => p.buildStart(), /expected 2\.9\.3/);
+    const p = mfNoNewFunction({ resolveSdkVersion: () => "2.9.3" });
+    assert.throws(() => p.buildStart(), /sdk is 2\.9\.3, expected /);
   });
 
   it("buildStart passes on the pinned version, and the real install is the pin", () => {

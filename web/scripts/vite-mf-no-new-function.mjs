@@ -19,7 +19,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const PINNED_SDK_VERSION = "2.9.3";
+export const PINNED_SDK_VERSION = "2.9.4";
 
 // The expression every site is replaced with. It must not contain the literals the
 // scanner (scripts/csp-build-scan.mjs) looks for.
