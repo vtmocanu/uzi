@@ -177,8 +177,7 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   plan, gate card, question, milestone lines and health nudges stay in the
   thread, where you approve, answer and steer. The run's final reply is also
   a thread reply, and Slack additionally shows that same single message in the
-  DM conversation, as a reference to the thread reply ("also sent to the
-  conversation"). When the run ends
+  DM conversation, as a reference to the thread reply. When the run ends
   the card shows the final state, without buttons.
 - **Card controls**: a card of a run that has not finished ends with an
   action row, the last row before the `Updated … · Open in uzi` footer: a
@@ -316,8 +315,8 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   current linked DM. If you relink Slack to another member, the next refresh
   posts a fresh card in the new DM and re-posts the open gate or question in
   its thread; the old message stops being edited, and pressing a button on it
-  is refused with a short notice. A final reply's copy in the DM conversation
-  goes through the same send, so it follows the same check. Gate and question edits follow the same
+  is refused with a short notice. The final reply's appearance in the DM
+  conversation comes from the same send, so it follows the same check. Gate and question edits follow the same
   rules: each one re-reads your current linked DM first, so once a relink is
   seen they stop editing the old message. The one exception: an edit that
   already passed its final check before the relink was swapped in may still
