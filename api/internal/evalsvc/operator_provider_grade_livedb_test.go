@@ -32,14 +32,15 @@ import (
 // IngestGradeResult, Maintain) and, where a delivered key matters, the real workersvc claim path (Claim).
 // The oracles are the stored pin, run and grade rows, the statement trace with its arguments, a second
 // connection's view of uncommitted work, and pg_stat_activity for a call that waits on a lock. The trial
-// candidates of every scenario are vendor-funded, so a change to the reviewer's definition never touches
-// trial admission. Run it via ./e2e/run-store-it.sh.
+// candidates of every reviewer scenario are vendor-funded, so a change to the reviewer's definition never
+// touches trial admission (the holdout test at the end uses organization-funded candidates on purpose). Run
+// it via ./e2e/run-store-it.sh.
 
 const (
 	opAdmitGradeStmt  = "-- name: AdmitLeadEvalGrade"
 	opSkipGradeStmt   = "-- name: RecordSkippedEvalGrade"
 	opSkipPrefStmt    = "-- name: RecordSkippedEvalPreference"
-	opWorkerStmt      = "-- name: GetWorkerForUpdate"
+	workerRowLockStmt = "-- name: GetWorkerForUpdate"
 	opShareNowaitStmt = "-- name: LockOperatorBindingDefinitionForShareNowait"
 	opRevisionStmt    = "-- name: GetOperatorBindingRevision"
 	opPairwisePref    = `{"rubric_version":1,"preference":"X"}`
@@ -981,9 +982,9 @@ func TestEvalOperatorReviewerLiveDB(t *testing.T) {
 		}
 		g.def.grant(g.owner)
 		svc := g.serviceOn(rr)
-		tr.addHook("", opWorkerStmt, func() { g.def.revoke(g.owner) })
+		tr.addHook("", workerRowLockStmt, func() { g.def.revoke(g.owner) })
 		input, err := svc.ReadGradeInput(t.Context(), g.worker, run, 1)
-		if n := len(tr.named(opWorkerStmt)); n == 0 {
+		if n := len(tr.named(workerRowLockStmt)); n == 0 {
 			t.Fatal("the worker lock statement never ran, so the revoke hook proved nothing")
 		}
 		g.def.wantGranted(g.owner, false)
@@ -1185,6 +1186,40 @@ func TestEvalOperatorReviewerLiveDB(t *testing.T) {
 		}
 		if g.tr.argsMention("-- name: GetSecretEnablement", g.def.custody) {
 			t.Fatal("GetSecretEnablement received the custody id")
+		}
+		if g.tr.argsMention("user_secrets", g.def.custody) {
+			t.Fatal("a statement over the personal secrets received the custody id as an argument")
+		}
+	})
+
+	// The grader-input fence dispatches on the pin's mode and requires it to equal the run's. A pin that lost its
+	// mode (it then reads as user_key) on an organization-funded run must be refused before either arm reads
+	// anything: the per-user arm would otherwise look the custody id up among the owner's personal keys.
+	t.Run("a pin whose mode no longer matches the run is refused before any key read", func(t *testing.T) {
+		g := env.newGrade(t, opGradeOpts{traced: true})
+		g.def.plantDecoy(g.owner)
+		g.start()
+		g.finishTrial(0)
+		g.advance()
+		run := g.openGrade()
+		payload, err := g.claim()
+		g.wantDelivered(payload, err, run)
+		env.exec(t, `UPDATE evals SET grade_config = grade_config - 'provider_key_mode' WHERE id = $1`, g.view.ID)
+		if mode, _, _ := g.pin(g.view.ID, false); mode != nil {
+			t.Fatalf("precondition: the lead pin still carries mode %q", *mode)
+		}
+		// The claim above already took the definition fence; count only what the input read adds.
+		keyReads := []string{"-- name: LockProviderBindingKeyForShareNowait", "-- name: LockOperatorBindingDefinitionForShareNowait"}
+		before := make(map[string]int, len(keyReads))
+		for _, name := range keyReads {
+			before[name] = len(g.tr.named(name))
+		}
+		input, err := g.read(run)
+		g.wantRefusedInput(run, input, err)
+		for _, name := range keyReads {
+			if n := len(g.tr.named(name)) - before[name]; n != 0 {
+				t.Fatalf("%s ran %d times at the input of a pin whose mode differs from the run's, want 0", name, n)
+			}
 		}
 		if g.tr.argsMention("user_secrets", g.def.custody) {
 			t.Fatal("a statement over the personal secrets received the custody id as an argument")
