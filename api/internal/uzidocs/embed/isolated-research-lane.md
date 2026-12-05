@@ -374,7 +374,8 @@ vendor fallback.
   "Check each host's hosting"). Revocation needs every admission path removed,
   so removal is not instant revocation. Cancelling a running job asks its live
   worker to stop; the stop takes effect only when the worker applies the cancel,
-  so a worker that cannot reach the API keeps running until it receives it.
+  so a worker that cannot reach the API may continue running until it receives
+  and applies the cancel.
 - **Rolling the api back to a release from before this change fails closed.** A
   queued provider site-list job fails terminally at its next claim
   (`credential unavailable: provider_lane_unsupported`), and a create gets 409
