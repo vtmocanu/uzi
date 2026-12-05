@@ -100,33 +100,35 @@ func (f *cncFixture) noApprovalNoRunning(t *testing.T, run uuid.UUID, minGen int
 	return r
 }
 
-// TestRetainedHandoffC1HeartbeatReadoptLiveDB: claimed@G, requeued by the stale-worker sweep, then
-// readopted to running by a heartbeat that lists the flight (FrozenReadoptRunsFromSnapshot). The
-// worker's first unflagged running report is refused with the row echoing running, no approval is
-// applied, and a flagged S3 report from that row is refused.
+// TestRetainedHandoffC1HeartbeatReadoptLiveDB covers a claim requeued with stale-worker provenance.
+// Without a current approval the heartbeat leaves it queued (#4951). With an approval it readopts
+// to running, where the original claim's retained presentation still fails the S3 source fence.
 func TestRetainedHandoffC1HeartbeatReadoptLiveDB(t *testing.T) {
 	f := newHandoffCNC(t, 3)
 	run, _ := f.gatedPresented(t)
 	claim := f.claimPayload(t, run)
+	if !claim.ResumeGateRetainable {
+		t.Fatal("claim not retainable before readoption")
+	}
 	g := claim.ClaimGeneration
 	f.env.exec(`UPDATE runs SET status = 'queued', stale_requeue_generation = claim_generation WHERE id = $1`, run)
+	f.listAt(t, run, g, "running")
+	if r := f.noApprovalNoRunning(t, run, g, "readoption without a bound approval"); r.Status != "queued" || r.ClaimGeneration != g || r.ClaimReleasedAt.Valid {
+		t.Fatalf("unapproved readoption: status %q gen %d released %v, want queued at %d, claim kept", r.Status, r.ClaimGeneration, r.ClaimReleasedAt.Valid, g)
+	}
+	f.approveBound(t, run, 1)
 	f.listAt(t, run, g, "running")
 	if r := f.run(t, run); r.Status != "running" || r.ClaimGeneration != g {
 		t.Fatalf("readopt: status %q gen %d, want running at %d", r.Status, r.ClaimGeneration, g)
 	}
-	res, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, run, StateRequest{State: "running", ClaimGeneration: &g})
-	if err != nil || res.Applied || res.Run.Status != "running" {
-		t.Fatalf("first running = applied %v status %q err %v, want refused echoing running", res.Applied, res.Run.Status, err)
+	w, ok := handoffWireReport(claim)
+	if !ok {
+		t.Fatal("no handoff report")
 	}
-	f.noApprovalNoRunning(t, run, g, "readopt before the first report")
-	w, _ := handoffWireReport(claim)
 	if _, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, run, w.request()); !errors.Is(err, ErrRetainedHandoffRefused) {
 		t.Fatalf("the handoff presentation from a readopted running row = %v, want ErrRetainedHandoffRefused", err)
 	}
-	// The last leg: a later applied bound approve at the current gate revision, and the running
-	// report is then accepted on the readopted row with the claim untouched.
-	f.approveBound(t, run, 1)
-	res, err = f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, run, StateRequest{State: "running", ClaimGeneration: &g})
+	res, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, run, StateRequest{State: "running", ClaimGeneration: &g})
 	if err != nil || !res.Applied || res.Run.Status != "running" {
 		t.Fatalf("running after the bound approve = applied %v status %q err %v, want accepted", res.Applied, res.Run.Status, err)
 	}

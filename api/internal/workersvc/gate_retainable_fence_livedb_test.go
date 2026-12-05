@@ -3,6 +3,7 @@ package workersvc
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -688,8 +689,12 @@ func TestRetainedHandoffComposedLiveDB(t *testing.T) {
 	for _, lane := range []string{"gated", "required"} {
 		t.Run(lane, func(t *testing.T) {
 			run := f.laneRun(lane)
-			f.publishGate(run, someMilestones)
-			f.seedCrossCheck(run)
+			req := gateReq(i64(1), uid())
+			size, tools := "s", []string{}
+			req.SizeClass, req.RequiredTools, req.Milestones = &size, &tools, someMilestones
+			// The checker finishes before the initial park. The database stamps
+			// interrupted_at when the lead first leaves running for that gate.
+			req.CandidateDigest = f.seedCrossCheck(run, req)
 			ccBefore, intBefore := f.crossCheckRow(run), f.crossCheckInterruptedAt(run)
 			if ccBefore == "" {
 				t.Fatal("the seeded cross_checks plan row is missing")
@@ -697,21 +702,24 @@ func TestRetainedHandoffComposedLiveDB(t *testing.T) {
 			if intBefore != "" {
 				t.Fatalf("seeded interrupted_at = %q, want NULL", intBefore)
 			}
+			f.mustPublish(run, req, 1)
+			intPark := f.crossCheckInterruptedAt(run)
+			if intPark == "" {
+				t.Fatal("initial gate park did not stamp cross_checks.interrupted_at")
+			}
 			claim := f.claimRetained(run)
 			if !claim.ResumeGateRetainable {
 				t.Fatal("claim not retainable")
 			}
-			// Observed: the recovering claim itself stamps interrupted_at on the plan row; the
-			// handoff must not move it again.
-			intClaim := f.crossCheckInterruptedAt(run)
-			t.Logf("OBS after claim: %q", intClaim)
+			if got := f.crossCheckInterruptedAt(run); got != intPark {
+				t.Fatalf("recovering claim changed cross_checks.interrupted_at: %q -> %q", intPark, got)
+			}
 			g := claim.ClaimGeneration
 			_, gen0, rq0, rel0, _ := f.rowLine(run)
 			// 1. The first running report is refused (no approval).
 			if res, err := f.sendReport(run, StateRequest{State: "running", ClaimGeneration: &g}); err != nil || res.Applied || res.Run.Status != "claimed" {
 				t.Fatalf("first running = applied %v status %q err %v, want refused while claimed", res.Applied, res.Run.Status, err)
 			}
-			t.Logf("OBS after step1: %q", f.crossCheckInterruptedAt(run))
 			// 2. The fenced same-id report is retained at N.
 			res, err := f.sendReport(run, f.handoff(claim))
 			if err != nil || !res.Applied || res.GateRevision != 1 || res.Run.Status != "awaiting_approval" {
@@ -731,7 +739,6 @@ func TestRetainedHandoffComposedLiveDB(t *testing.T) {
 					t.Fatalf("required lane gate reason = %v, want interrupted (a recovered claim)", gateReason)
 				}
 			}
-			t.Logf("OBS after step2: %q", f.crossCheckInterruptedAt(run))
 			// 3. Approve, then the flagged running applies.
 			f.approveBound(run, 1)
 			if res, err := f.sendReport(run, StateRequest{State: "running", ClaimGeneration: &g, RequireNoSwitchPending: true}); err != nil || !res.Applied || res.Run.Status != "running" {
@@ -740,30 +747,46 @@ func TestRetainedHandoffComposedLiveDB(t *testing.T) {
 			if _, gen1, rq1, rel1, ref := f.rowLine(run); gen1 != gen0 || rq1 != rq0 || rel1 != rel0 || ref != 0 {
 				t.Fatalf("generation/requeue/release/refusals moved: %d/%d/%v/%d", gen1, rq1, rel1, ref)
 			}
-			// 4. The cross_checks row is unchanged apart from interrupted_at, which the claim stamped.
+			// 4. The checker verdict and its original interruption stamp survive the handoff.
 			if ccAfter := f.crossCheckRow(run); ccAfter != ccBefore {
 				t.Fatalf("cross_checks row changed beyond interrupted_at:\n before %s\n after  %s", ccBefore, ccAfter)
 			}
-			if got := f.crossCheckInterruptedAt(run); got != intClaim {
-				t.Fatalf("cross_checks.interrupted_at %q -> %q, want unchanged by the handoff after the claim", intClaim, got)
+			if got := f.crossCheckInterruptedAt(run); got != intPark {
+				t.Fatalf("cross_checks.interrupted_at %q -> %q, want unchanged from the initial gate park", intPark, got)
 			}
 		})
 	}
 }
 
-// seedCrossCheck inserts a decided plan cross_checks row for the lead run, with a checker child
-// run, the way cross_check_gate_reason_livedb_test.go seeds one.
-func (f *gateFix) seedCrossCheck(run uuid.UUID) {
+// seedCrossCheck inserts a decided plan checker for the exact candidate the lead will present.
+func (f *gateFix) seedCrossCheck(run uuid.UUID, req StateRequest) string {
 	f.t.Helper()
+	ms, err := json.Marshal(*req.Milestones)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	candidate, err := NormalizePlanCrossCheckCandidate(PlanCrossCheckCandidate{
+		PlanMd: *req.PlanMd, Milestones: ms, RequiredCapabilities: *req.RequiredCapabilities,
+		RequiredTools: *req.RequiredTools, SizeClass: *req.SizeClass, BaseCommit: strings.Repeat("a", 40),
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	digest, err := candidate.Digest()
+	if err != nil {
+		f.t.Fatal(err)
+	}
 	child := uuid.New()
 	f.exec(`INSERT INTO runs (id,user_id,repo_id,kind,target_run_id,harness,report_only,budget_wall_seconds,issue_title,issue_description)
 		VALUES ($1,$2,$3,'cross_check',$4,'codex',true,1800,'check','check')`, child, f.userID, f.repoID, run)
 	f.exec(`INSERT INTO cross_checks (lead_run_id,stage,round,lead_claim_generation,plan_md,milestones,
 		required_capabilities,required_tools,size_class,base_commit,planning_diff,candidate_digest,
-		checker_run_id,checker_harness,verdict,reason_class,findings,deadline_at)
-		VALUES ($1,'plan',1,1,$2,'[]','{}','{}','s',$3,'',$4,$5,'codex','approve','approve',
-			'{"summary":"ok","items":[]}',now()+interval '30 minutes')`,
-		run, gatePlanA, strings.Repeat("a", 40), []byte{1, 2, 3}, child)
+		checker_run_id,checker_harness,verdict,reason_class,findings,deadline_at,decided_at)
+		VALUES ($1,'plan',1,1,$2,$3,$4,$5,$6,$7,'',$8,$9,'codex','approve','approve',
+			'{"summary":"ok","items":[]}',now()+interval '30 minutes',now())`,
+		run, candidate.PlanMd, candidate.Milestones, candidate.RequiredCapabilities, candidate.RequiredTools,
+		candidate.SizeClass, candidate.BaseCommit, digest, child)
+	return hex.EncodeToString(digest)
 }
 
 // crossCheckInterruptedAt is interrupted_at of the lead's plan cross_checks row ("" when NULL).
