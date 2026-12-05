@@ -282,7 +282,7 @@ func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
 	}
 
 	if n.now().After(due.Add(digestLateAfter)) {
-		n.digestSkipLate(ctx, ev, due)
+		n.digestSkipLate(ctx, ev, date)
 		return
 	}
 
@@ -388,7 +388,7 @@ func (n *Notifier) handleDigest(ctx context.Context, ev schedEvent) {
 
 // digestStillOwed re-reads the owner's settings and reports the slot's due instant under the current
 // time and zone, and whether the slot of date is still owed: the digest is on, that instant is not
-// after now, and the time was not changed after it. A failed read gives the defaults, which have no
+// after now and not older than digestLookback, and the time was not changed after it. A failed read gives the defaults, which have no
 // digest, so it is not owed: an unreadable setting never sends.
 func (n *Notifier) digestStillOwed(ctx context.Context, owner uuid.UUID, date civilDate) (time.Time, bool) {
 	dg := n.viewFor(ctx, owner)().digest
@@ -396,7 +396,8 @@ func (n *Notifier) digestStillOwed(ctx context.Context, owner uuid.UUID, date ci
 		return time.Time{}, false
 	}
 	due := localInstant(date, dg.atMin/60, dg.atMin%60, dg.loc)
-	return due, !due.After(n.now()) && due.After(dg.setAt)
+	now := n.now()
+	return due, !due.After(now) && due.After(now.Add(-digestLookback)) && due.After(dg.setAt)
 }
 
 // releaseDigestUnsent gives a claimed digest's attempt back and releases its owned rows with no
@@ -420,9 +421,10 @@ func (n *Notifier) claimDigest(ctx context.Context, ev schedEvent) (store.ClaimA
 }
 
 // digestSkipLate records a slot that is past its catch-up bound: the claim is taken only to be
-// finished as skipped_late with its rows released for the next digest. Nothing is resolved or sent.
-// due is the slot's due instant as the drain recomputed it.
-func (n *Notifier) digestSkipLate(ctx context.Context, ev schedEvent, due time.Time) {
+// finished as skipped_late with its rows released for the next digest, or released unsent when the
+// settings changed during the claim. Nothing is resolved or sent.
+// date is the slot's local date; the due instant is recomputed from the settings read after the claim.
+func (n *Notifier) digestSkipLate(ctx context.Context, ev schedEvent, date civilDate) {
 	claim, err := n.claimDigest(ctx, ev)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return
@@ -431,7 +433,15 @@ func (n *Notifier) digestSkipLate(ctx context.Context, ev schedEvent, due time.T
 		n.logf("claim digest (late)", err)
 		return
 	}
-	n.finishDigestLate(ctx, claim.ClaimID, ev, due)
+	// The settings can change while the slot is claimed: finalize skipped_late only while the slot is
+	// still owed and still late under the current settings; otherwise give the attempt back unsent, so
+	// a re-enabled or moved digest can still be selected.
+	freshDue, owed := n.digestStillOwed(ctx, ev.owner, date)
+	if !owed || !n.now().After(freshDue.Add(digestLateAfter)) {
+		n.releaseDigestUnsent(ctx, claim.ClaimID)
+		return
+	}
+	n.finishDigestLate(ctx, claim.ClaimID, ev, freshDue)
 }
 
 // finishDigestLate finishes a claimed digest slot as skipped_late with its rows released, the one

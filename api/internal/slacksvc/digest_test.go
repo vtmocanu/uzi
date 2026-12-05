@@ -1583,3 +1583,20 @@ func TestDigestTurnedOffDuringALateEmptyReadIsReleased(t *testing.T) {
 		t.Fatalf("disabled slot = %s/%d, want released unsent", s.state, s.attempts)
 	}
 }
+
+// A digest turned off while a late slot is being claimed is released unsent, not finalized
+// skipped_late, so re-enabling it later that day can still send.
+func TestDigestTurnedOffDuringALateClaimIsReleased(t *testing.T) {
+	e := newDigestEnv(t, digestDue.Add(4*time.Hour))
+	e.fs.hooks["ClaimAndOwnSlackSend"] = func() {
+		e.fs.mu.Lock()
+		defer e.fs.mu.Unlock()
+		row := e.fs.ctxByUser[parityUser]
+		row.DigestAt, row.DigestSetAt = pgtype.Time{}, pgtype.Timestamptz{}
+		e.fs.ctxByUser[parityUser] = row
+	}
+	e.tick()
+	if s := e.onlyDigest(); s.state != "failed_definite" || s.attempts != 0 {
+		t.Fatalf("disabled slot finalized as %s/%d, want released unsent", s.state, s.attempts)
+	}
+}
