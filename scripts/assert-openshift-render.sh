@@ -10,15 +10,17 @@
 # Antrea and OVN allow sets, the OVN rule order, the host grammar (shared with the api's
 # parser through fixtures/isolated-provider-hosts/cases.json) and the reserved env key.
 # Those hosts are held to two whole-render properties as well, not only to one property
-# at a time: (1) each with-hosts render, minus exactly the provider rules and the api env
-# entry, equals the render without providerHosts (Antrea, OVN, and OVN without the
-# EgressFirewall API), so nothing else in any document, and no extra document, moves with
-# the list; (2) the lane namespace holds exactly the lane's policy objects and the render
-# has no cluster-scoped network policy. The lane's networking.k8s.io/v1 NetworkPolicy
+# at a time: (1) the two-host render (Antrea, OVN, and OVN without the EgressFirewall API),
+# minus exactly the provider rules and the api env entry, equals the render without
+# providerHosts at the same pinned values, so at that values point nothing else in any
+# document, and no extra document, moves with the list; (2) the lane namespace holds exactly
+# the lane's policy objects and the render has no cluster-scoped network policy, checked on
+# the Antrea and OVN renders with and without hosts and on both OVN renders without the
+# EgressFirewall API (default-deny alone there: the lane fails closed). The lane's networking.k8s.io/v1 NetworkPolicy
 # objects are also compared directly, with and without hosts. Each of these checks is
 # proven on planted defects (a widening rule, a Pass rule, a new cluster-scoped policy,
-# a renamed EgressFirewall, an extra NetworkPolicy, a lane pair without its API), exit 2
-# when one does not trip.
+# a renamed EgressFirewall, an extra NetworkPolicy, a lane pair without its API, an extra
+# NetworkPolicy without the API), exit 2 when one does not trip.
 #
 # WHY THIS EXISTS. Every knob here is off by default and targets a cluster no CI job
 # runs (OpenShift admission, OVN-Kubernetes, a Gateway API implementation). A template
@@ -757,6 +759,7 @@ nocap_hosts_findings() {
   _np=$(lane_pair_count "$1") || { echo "yq could not count the lane pair objects"; return; }
   [ "$_np" = 0 ] || echo "$_np lane pair objects (an EgressFirewall or the external-egress NetworkPolicy) render without the EgressFirewall API"
   subtract_findings "the OVN render without the EgressFirewall API" "$LANE_FW | .spec.egress[] | $OVN_PROVIDER_SEL" "$1" "$WORK/lane-ovn-nocap.yaml"
+  nocap_inventory_findings "$1"
 }
 # lane_inventory <file>: the lane namespace's policy objects, then any cluster-scoped network policy
 # (suffixed), as sorted "apiVersion kind name" lines. A "policy object" is a kind ending in Policy or
@@ -786,6 +789,10 @@ lane_inventory_findings() {
 }
 antrea_inventory_findings() { lane_inventory_findings "$1" "$WANT_INV_ANTREA"; }
 ovn_inventory_findings() { lane_inventory_findings "$1" "$WANT_INV_OVN"; }
+# Without the EgressFirewall API neither half of the OVN pair renders, so the lane namespace holds
+# only the default-deny floor: anything else there would be egress the missing firewall cannot narrow.
+WANT_INV_NOCAP='networking.k8s.io/v1 NetworkPolicy uzi-worker-isolated-default-deny'
+nocap_inventory_findings() { lane_inventory_findings "$1" "$WANT_INV_NOCAP"; }
 # antrea_hosts_findings <file>: every Antrea property of a with-hosts render, for the self-tests.
 antrea_hosts_findings() {
   antrea_lane_findings "$1" "$WANT_AB"
@@ -843,6 +850,9 @@ for f in lane-on lane-hosts; do
 done
 for f in lane-ovn lane-ovn-hosts; do
   expect_findings "$f: the lane namespace holds exactly the lane's EgressFirewall default and its two NetworkPolicy objects, and the render has no cluster-scoped network policy" "$(ovn_inventory_findings "$WORK/$f.yaml")"
+done
+for f in lane-ovn-nocap lane-ovn-nocap-hosts; do
+  expect_findings "$f: without the EgressFirewall API the lane namespace holds only the default-deny NetworkPolicy, and the render has no cluster-scoped network policy" "$(nocap_inventory_findings "$WORK/$f.yaml")"
 done
 # No lane EgressFirewall rule has a type other than Allow or Deny, with and without hosts (the full
 # findings are asserted above; this names the property on its own).
@@ -908,7 +918,7 @@ ovn_mutant_trips() { # <what> <finding needle> <yq expression>
   esac
 }
 
-# The whole-render checks, proven on six more planted defects of the real renders. Each is a defect
+# The whole-render checks, proven on seven more planted defects of the real renders. Each is a defect
 # that no rule filter above selects: an Allow by ipBlock where they look at fqdn, a rule of a type
 # they do not read, a policy object beside the lane's own, a renamed EgressFirewall, a lane pair
 # rendered without its API. Each is built with yq from the real render (a rule inserted, a name
@@ -919,7 +929,8 @@ ovn_mutant_trips() { # <what> <finding needle> <yq expression>
 #   F   OVN, two hosts: a cluster-scoped AdminNetworkPolicy for the lane namespace, Allow 0.0.0.0/0;
 #   D2  OVN, two hosts: the lane EgressFirewall renamed away from `default`;
 #   K   OVN, no hosts: an extra lane NetworkPolicy with `egress: [{}]`;
-#   H   OVN, two hosts, no EgressFirewall API: the external-egress NetworkPolicy rendering alone.
+#   H   OVN, two hosts, no EgressFirewall API: the external-egress NetworkPolicy rendering alone;
+#   N1  OVN, no EgressFirewall API (with and without hosts): an extra lane NetworkPolicy with `egress: [{}]`.
 # planted_trips <what> <finding needle> <findings function> <source render> <mutant render>
 planted_trips() {
   if cmp -s "$4" "$5"; then
@@ -997,6 +1008,21 @@ if selftest_ready "the OVN render with providerHosts and without the EgressFirew
   } > "$WORK/mut-h.yaml"
   planted_trips "H, the external-egress NetworkPolicy rendering alone (OVN, two hosts, no EgressFirewall API)" "lane pair objects" nocap_hosts_findings "$WORK/lane-ovn-nocap-hosts.yaml" "$WORK/mut-h.yaml"
   planted_trips "H, the external-egress NetworkPolicy rendering alone (OVN, two hosts, no EgressFirewall API)" "differs from the render without providerHosts" nocap_hosts_findings "$WORK/lane-ovn-nocap-hosts.yaml" "$WORK/mut-h.yaml"
+  {
+    cat "$WORK/lane-ovn-nocap-hosts.yaml"
+    echo '---'
+    yq ea 'select(.kind == "NetworkPolicy" and .apiVersion == "networking.k8s.io/v1" and .metadata.name == "uzi-worker-isolated-default-deny") | .metadata.name = "uzi-worker-isolated-fallback" | .spec.egress = [{}]' "$WORK/lane-ovn-nocap-hosts.yaml"
+  } > "$WORK/mut-n1h.yaml"
+  planted_trips "N1, an extra lane NetworkPolicy with egress [{}] (OVN, two hosts, no EgressFirewall API)" "the policy objects in uzi-workers-isolated" nocap_hosts_findings "$WORK/lane-ovn-nocap-hosts.yaml" "$WORK/mut-n1h.yaml"
+fi
+
+if selftest_ready "the OVN render without providerHosts and without the EgressFirewall API" "$(nocap_inventory_findings "$WORK/lane-ovn-nocap.yaml")"; then
+  {
+    cat "$WORK/lane-ovn-nocap.yaml"
+    echo '---'
+    yq ea 'select(.kind == "NetworkPolicy" and .apiVersion == "networking.k8s.io/v1" and .metadata.name == "uzi-worker-isolated-default-deny") | .metadata.name = "uzi-worker-isolated-fallback" | .spec.egress = [{}]' "$WORK/lane-ovn-nocap.yaml"
+  } > "$WORK/mut-n1.yaml"
+  planted_trips "N1, an extra lane NetworkPolicy with egress [{}] (OVN, no hosts, no EgressFirewall API)" "the policy objects in uzi-workers-isolated" nocap_inventory_findings "$WORK/lane-ovn-nocap.yaml" "$WORK/mut-n1.yaml"
 fi
 
 # Lane off renders none of it, and does not read the list: not the env, not a rule, and not even an invalid entry.
