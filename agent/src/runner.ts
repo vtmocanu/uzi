@@ -33586,12 +33586,12 @@ export class RunRunner {
   private approvedRunningStop(flight: RunFlight, error: unknown): Error {
     const { runId, steering, runLog } = flight;
     const marked = <T extends Error>(stop: T): T => { APPROVED_RUNNING_ERRORS.add(stop); return stop; };
-    if (error instanceof StaleClaimError || error instanceof ServerWallParkedError || error instanceof PauseNowSignal ||
-        error instanceof DiskParkSignal || error instanceof RetainedRecoveryStop || error instanceof OrdinaryOwnerPaused) return marked(error);
     try { this.retainedTerminalGuard(flight); } catch (stop) { return marked(stop as Error); }
     const lifecycle = steering.lifecycleSignal();
     if (lifecycle.aborted && (lifecycle.reason instanceof PauseNowSignal || lifecycle.reason instanceof StaleClaimError))
       return marked(lifecycle.reason as Error);
+    if (error instanceof StaleClaimError || error instanceof ServerWallParkedError || error instanceof PauseNowSignal ||
+        error instanceof DiskParkSignal || error instanceof RetainedRecoveryStop || error instanceof OrdinaryOwnerPaused) return marked(error);
     let why = errMessage(error);
     if (error instanceof RetainedHandoffSendError && error.ack !== undefined) {
       const ack = error.ack;

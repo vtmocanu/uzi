@@ -9,7 +9,7 @@ import { providerFixture } from "./plan-revision-provider-fixture.js";
 import { recordingLogger } from "./helpers.js";
 import { PlanRejectedError, type Executor, type RunContext } from "../src/executor.js";
 import { SteeringChannel, type PlanVerdict } from "../src/steering.js";
-import type { RunnerOptions } from "../src/runner.js";
+import { ServerWallParkedError, type RunnerOptions } from "../src/runner.js";
 import type { WorkerClient } from "../src/client.js";
 
 type StateAck = Awaited<ReturnType<WorkerClient["reportState"]>>;
@@ -172,6 +172,31 @@ for (const c of MATRIX) {
     await settled(done, 3000);
   });
 }
+
+it("a local cancel wins over a late typed wall answer to S2", async t => {
+  const { rig, claim } = await readopted();
+  const report = client.reportState.bind(client);
+  let answeredAfterCancel = false;
+  t.mock.method(client, "reportState", async (...args: Parameters<typeof report>) => {
+    if (args[0] !== rig.runId || args[1].require_no_switch_pending !== true) return report(...args);
+    const active = (rig.runner as unknown as { activeRuns: Map<string, { steering: SteeringChannel }> }).activeRuns;
+    const steering = active.get(rig.runId)!.steering;
+    steering.markCancelled();
+    answeredAfterCancel = steering.isCancelled();
+    throw new ServerWallParkedError();
+  });
+  const done = rig.runner.execute(claim);
+  try {
+    assert.ok(await until(() => gates(rig.runId).length >= 1), "the gate is re-presented");
+    send(rig.runId, bound());
+    assert.equal(await settled(done, 8000), true, "the flight ended");
+    assert.equal(answeredAfterCancel, true, "the typed wall answer followed the local cancel");
+    assert.equal(said(rig, WALL_LINE), false, "the wall arm must not take precedence");
+    assert.equal(api.states.find(s => s.runId === rig.runId && s.body.status === "failed")?.body.failure_reason,
+      "run cancelled", "the cancel arm reported cancellation");
+    assert.equal(rig.sdkStarts.length, 0, "no implementation turn");
+  } finally { rig.runner.shutdown(); await settled(done, 5000); }
+});
 
 // The client already drops a reconciliation of another claim generation and an ack of another run before the runner sees them, so
 // the runner's own identity clauses are pinned by handing it the ack the client would never produce.
@@ -375,21 +400,40 @@ it("switch v: a switch refusing the approve's APPLIED whose apply gives up (a sp
   await settled(done, 3000);
 });
 
-it("switch vi: a stamp that arrives after the turn began is served in place without re-presenting the gate", async () => {
+it("switch vi: a post-S2 stamp delivered after launch is served in place without re-presenting the gate", async () => {
   const { rig, claim, marks } = await readopted();
   api.scriptApply(rig.runId, { outcome: "applied", token: NEW_TOKEN });
+  let delivery: ReturnType<typeof api.holdNextInputGet> | undefined;
+  let launchesAtStamp: number | undefined;
+  api.afterPersistState(rig.runId, body => {
+    if (body.require_no_switch_pending !== true) return false;
+    // The server has applied S2. Hold the next inputs read before it can carry the new stamp.
+    launchesAtStamp = rig.sdkStarts.length;
+    delivery = api.holdNextInputGet(rig.runId);
+    api.requestCredentialSwitch(rig.runId, 2, "op-vi");
+    return true;
+  }, Promise.resolve());
   const done = rig.runner.execute(claim);
-  assert.ok(await until(() => gates(rig.runId).length >= 1), "the gate is re-presented");
-  send(rig.runId, bound());
-  assert.ok(await until(() => rig.sdkStarts.length >= 1, 12_000), "the implementation turn started");
-  assert.deepEqual(marks[0], { switched: false, confirmed: 1, s2: 1, gates: 1 }, "the first turn began after the one confirmed running, before any switch");
-  api.requestCredentialSwitch(rig.runId, 2, "op-vi");
-  assert.ok(await until(() => said(rig, SWITCH_LINE), 12_000), "the later switch was served in place");
-  assert.equal(gates(rig.runId).length, 1, "no gate re-entry");
-  assert.equal(api.s2Arrivals.filter(s => s.runId === rig.runId).length, 1, "the running was confirmed once");
-  assert.equal(reportedFailed(rig.runId), false);
-  send(rig.runId, row("cancel"));
-  await settled(done, 3000);
+  try {
+    assert.ok(await until(() => gates(rig.runId).length >= 1), "the gate is re-presented");
+    send(rig.runId, bound());
+    assert.ok(await until(() => delivery !== undefined), "the post-commit S2 hook stamped the switch");
+    assert.equal(launchesAtStamp, 0, "the stamp preceded the first implementation turn");
+    assert.equal(await settled(delivery!.entered, 8000), true, "the inputs response carrying the switch is held");
+    assert.ok(await until(() => rig.sdkStarts.length >= 1, 8000), "the implementation turn started while delivery was held");
+    assert.deepEqual(marks[0], { switched: false, confirmed: 1, s2: 1, gates: 1 }, "the first turn began with confirmed running and the stamped switch still undelivered");
+    assert.equal(switchOps(rig.runId).length, 0, "no switch apply before delivery");
+    delivery!.release();
+    assert.ok(await until(() => marks.some(mark => mark.switched), 12_000), "delivery served the switch in place and the next turn started");
+    assert.equal(switchOps(rig.runId).length, 1, "the switch was applied once");
+    assert.equal(gates(rig.runId).length, 1, "no gate re-entry");
+    assert.equal(api.s2Arrivals.filter(s => s.runId === rig.runId).length, 1, "running was confirmed once");
+    assert.equal(reportedFailed(rig.runId), false);
+  } finally {
+    delivery?.release();
+    send(rig.runId, row("cancel"));
+    assert.equal(await settled(done, 5000), true, "the flight ended");
+  }
 });
 
 // --- the executor's admission guard, reached with a switch pending and no interrupt tripped ---------------------------------
