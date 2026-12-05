@@ -875,7 +875,7 @@ func (p *HomePublisher) courtesy(ctx context.Context, b *homeBind, slackID strin
 		return clearResult{dropped: true}
 	}
 	st.lastCourtesy = now
-	sentAt := p.now()
+	sentAt := now
 	sctx, cancel := context.WithTimeout(WithSlackPriority(ctx, PriorityTelemetry), p.timeout)
 	hash, err := p.api.PublishHomeEmpty(sctx, b.c, slackID, homeLinkBlocks(p.base(ctx)))
 	cancel()
