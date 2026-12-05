@@ -252,6 +252,20 @@ export function SlackNotifications() {
     }
   };
 
+  // followDigest re-adopts the digest from a save's response, because another tab may have
+  // changed it since this one loaded. An unsaved digest draft stays on screen (still unsaved
+  // against the new stored time); only the remembered last saved time moves. The digest
+  // controls are disabled while a save is in flight, so the draft cannot change meanwhile.
+  const followDigest = (saved: SlackNotifyPrefs, previous: SlackNotifyPrefs) => {
+    const draftInProgress = digestOn && draftDigest !== (previous.digest_at ?? "");
+    if (!draftInProgress) {
+      if (saved.digest_at !== previous.digest_at) setDigestJustSaved(false);
+      adoptDigest(saved);
+      return;
+    }
+    if (saved.digest_at) lastSavedDigest.current = saved.digest_at;
+  };
+
   const { loading: prefsLoading, error: prefsLoadError } = useAsyncData(
     async ({ isCurrent }) => {
       const loaded = readPrefs(await api.getMySlackPrefs());
@@ -286,6 +300,8 @@ export function SlackNotifications() {
     try {
       const saved = readPrefs(await api.setMySlackPrefs(patch)).prefs;
       setPrefs(saved);
+      // The digest saves adopt their own result; any other save follows the stored digest too.
+      if (key !== "digest" && key !== "digestOff") followDigest(saved, previous);
       return saved;
     } catch (err) {
       setPrefs(previous);

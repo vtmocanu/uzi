@@ -961,4 +961,45 @@ describe("SlackNotifications daily digest (#4850 M2)", () => {
     await waitFor(() => expect(digestInput().disabled).toBe(false));
     expect(toggle.getAttribute("aria-disabled")).toBeNull();
   });
+
+  it("follows a digest time another tab saved when an unrelated save returns it", async () => {
+    serve({});
+    // Another tab turned the digest on at 07:45; this tab's Progress save returns that row.
+    mockApi.setMySlackPrefs.mockImplementationOnce(async (patch) => prefs({ ...patch, digest_at: "07:45" }));
+    renderCard();
+    expect((await digestSwitch()).getAttribute("aria-checked")).toBe("false");
+    expect((await digestOnlyOption())?.disabled).toBe(true);
+    fireEvent.change(await screen.findByLabelText("Progress"), { target: { value: "card_only" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ progress: "card_only" }));
+    // The switch, the time and Digest only agree with the stored row.
+    await waitFor(async () => expect((await digestSwitch()).getAttribute("aria-checked")).toBe("true"));
+    expect(digestInput().value).toBe("07:45");
+    expectDigestSaveInert();
+    expect((await digestOnlyOption())?.disabled).toBe(false);
+    expect(automationHint().textContent).not.toContain("Save a daily digest time");
+    expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an unsaved digest draft when an unrelated save returns another tab's time", async () => {
+    serve({});
+    mockApi.setMySlackPrefs.mockImplementationOnce(async (patch) => prefs({ ...patch, digest_at: "07:45" }));
+    renderCard();
+    fireEvent.click(await digestSwitch());
+    fireEvent.change(digestInput(), { target: { value: "10:00" } });
+    fireEvent.change(await screen.findByLabelText("Progress"), { target: { value: "card_only" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ progress: "card_only" }));
+    await waitFor(async () => expect((await digestOnlyOption())?.disabled).toBe(false));
+    // The draft stays, still unsaved against the stored 07:45.
+    expect((await digestSwitch()).getAttribute("aria-checked")).toBe("true");
+    expect(digestInput().value).toBe("10:00");
+    expect(saveDigest().parentElement?.textContent).toContain("Not saved yet");
+    expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1);
+    // The remembered last saved time moved: turning the digest off (now a stored time, so a
+    // request) and on again offers 07:45, not the example morning.
+    fireEvent.click(await digestSwitch());
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenLastCalledWith({ digest_at: null }));
+    await waitFor(() => expect(screen.queryByLabelText("Send at")).toBeNull());
+    fireEvent.click(await digestSwitch());
+    expect(digestInput().value).toBe("07:45");
+  });
 });
