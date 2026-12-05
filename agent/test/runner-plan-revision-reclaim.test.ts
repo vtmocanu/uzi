@@ -266,10 +266,28 @@ it("1: an unchanged retained gate is handed back, approved durably, then recover
   assert.equal(rig.executor.starts.length, 0, "no provider start before an approval");
   assert.equal(client.custody()?.entry(rig.runId)?.entry.holdId, HOLD_ID, "the verified guarded hold is protected while the gate is handed back");
   assert.ok(await until(() => listedPhase(rig) === "awaiting_approval"), "the registry phase advanced on the applied presentation ACK");
-  assert.equal(api.handoffRequests.some(r => r.flag === "S2"), false, "no running before the durable approval");
-  const [approve] = send(rig.runId, bound());
+  const releaseReceipt = api.holdNextInputReceipt("applied");
+  const runningAck = barrier();
+  try {
+    const [approve] = send(rig.runId, bound());
+    let approvalAtRunning: boolean | undefined;
+    api.afterPersistState(rig.runId, body => {
+      if (body.require_no_switch_pending !== true) return false;
+      approvalAtRunning = api.isApplied(rig.runId, approve!.id);
+      return true;
+    }, runningAck.promise);
+    assert.ok(await until(() => appliedCall(rig.runId, approve!.id)), "the applied receipt reached the server and is held");
+    assert.equal(api.isApplied(rig.runId, approve!.id), false, "the held receipt has not committed");
+    assert.equal(wires(rig.runId).some(w => w.require_no_switch_pending === true), false, "no S2 while the receipt is held");
+    releaseReceipt();
+    assert.ok(await until(() => approvalAtRunning !== undefined), "the S2 report reached the server");
+    assert.equal(approvalAtRunning, true, "the approve was already durable when S2 arrived");
+    assert.equal(rig.executor.starts.length, 0, "no provider start while the running ACK is held");
+  } finally {
+    releaseReceipt();
+    runningAck.release();
+  }
   await done;
-  assert.equal(api.isApplied(rig.runId, approve!.id), true, "the approve was durably applied");
   assert.deepEqual(api.handoffRequests.map(r => [r.flag, r.outcome]), [["S3", "applied"], ["S2", "applied"]]);
   assert.deepEqual(api.handoffRequests[1]!.body, { status: "running", claim_generation: 2, require_no_switch_pending: true });
   assert.equal(rig.executor.starts.length, 1);
@@ -404,7 +422,7 @@ it("11 C1-b (running_refused_after_applied_approval): the server refuses running
 
 const reportedFailed = (runId: string): boolean => api.states.some(s => s.runId === runId && s.body.status === "failed");
 
-/** A custody stop: the flight ended with no failed report, no provider start and no recovery, and the guarded hold stays protected. */
+/** A custody stop leaves the hold protected, with no applied S2, failed report or executor/provider start. */
 function assertCustodyStop(rig: Awaited<ReturnType<typeof handoffRig>>, what: string): void {
   assert.equal(reportedFailed(rig.runId), false, `${what}: no failed report`);
   assert.equal(rig.executor.starts.length, 0, `${what}: no executor start`);
@@ -460,8 +478,9 @@ it("7: an idle switch-only wake is a custody stop without a verdict, well before
 });
 
 for (const reason of ["switch_pending", undefined] as const) {
-  it(`8: a refused S2 (${reason ?? "untyped"}) is a custody stop: no recovery, no provider`, async () => {
+  it(`8: a refused S2 (${reason ?? "untyped"}) is a custody stop: no recovery, no provider`, async t => {
     const rig = await handoffRig();
+    const recovery = spyOn(t, rig.runner, "recoverRetainedClaim");
     await rig.park();
     const claim = rig.resume(2);
     offerClaimed(rig, 2, claim);
@@ -471,6 +490,7 @@ for (const reason of ["switch_pending", undefined] as const) {
     assert.equal(api.isApplied(rig.runId, approve!.id), true, "the approval itself was durable");
     assert.deepEqual(api.handoffRequests.map(r => [r.flag, r.outcome, r.reason]), [["S3", "applied", undefined], ["S2", "refused", reason]]);
     assertCustodyStop(rig, "S2 refusal");
+    assert.equal(recovery.mock.callCount(), 0, "the refused running report never enters retained recovery");
   });
 }
 
@@ -648,6 +668,28 @@ it("16: a reject already queued when the flight starts fails the run before anyt
   assert.equal(rig.executor.starts.length, 0);
 });
 
+it("16: a buffered reject after the claimed source moved to running stops before presentation or failure", async () => {
+  const rig = await handoffRig();
+  await rig.park();
+  const claim = rig.resume(2);
+  offerClaimed(rig, 2, claim);
+  const inputs = api.holdNextInputGet(rig.runId);
+  const done = rig.runner.execute(claim);
+  try {
+    assert.equal(await settled(inputs.entered, 8000), true, "the initial delivery is held");
+    assert.ok(await until(() => client.custody()?.isProtected(rig.runId) === true), "the claimed source was admitted");
+    api.setOwnershipStatus(rig.runId, "running", 2);
+    send(rig.runId, row("reject_plan", "no", { gate_binding: "bound", gate_revision: REVISION }));
+  } finally {
+    inputs.release();
+  }
+  assert.equal(await settled(done, 8000), true, "the flight ended");
+  assertCustodyStop(rig, "pre-presentation ownership changed");
+  assert.equal(api.handoffRequests.length, 0, "nothing was presented");
+  assert.equal(wires(rig.runId).some(w => w.status === "failed"), false, "no failed report was attempted");
+  assert.ok(rig.lines.some(l => (l as { reason?: string }).reason === "reject_ownership_diverged"), "the fresh read stopped the reject");
+});
+
 it("16: a cancel while the gate is handed back reports the run cancelled with custody kept and no running", async () => {
   const { rig, done } = await presented();
   send(rig.runId, row("cancel"));
@@ -731,10 +773,11 @@ it("16: a lost S2 acknowledgement is answered by the identical retry and the run
 
 // --- review rework: the wait, the receipt arms, readoption-to-legacy, completion state -----------------------------------
 
-it("8: an S2 refusal whose ACK still echoes running (applied false) never lifts custody or advances the phase", async () => {
+it("8: an S2 refusal whose ACK still echoes running (applied false) never lifts custody or advances the phase", async t => {
   // The client throws RetainedHandoffSendError on any non-applied handoff ACK, so the runner's running-ACK lift path
   // (guarded on applied === true) is unreachable for it: the entry must survive with its identity intact.
   const rig = await handoffRig();
+  const recovery = spyOn(t, rig.runner, "recoverRetainedClaim");
   await rig.park();
   const claim = rig.resume(2);
   offerClaimed(rig, 2, claim);
@@ -744,6 +787,7 @@ it("8: an S2 refusal whose ACK still echoes running (applied false) never lifts 
   assert.equal(api.isApplied(rig.runId, approve!.id), true);
   assert.deepEqual(api.handoffRequests.map(r => [r.flag, r.outcome]), [["S3", "applied"], ["S2", "refused"]]);
   assertCustodyStop(rig, "refused running echoing running");
+  assert.equal(recovery.mock.callCount(), 0, "the refused running report never enters retained recovery");
   assert.equal(client.custody()?.entry(rig.runId)?.entry.holdId, HOLD_ID, "the exact protected entry is unchanged");
   assert.notEqual(listedPhase(rig), "running", "the registry never listed running");
 });
@@ -1548,14 +1592,41 @@ for (const [what, drift] of [
 
 it("17: a refused custody lift on the applied running ACK is a custody stop: no recovery, no provider", async t => {
   const { rig, done } = await presented();
+  const recovery = spyOn(t, rig.runner, "recoverRetainedClaim");
   const mocked = t.mock.method(client.custody()!, "liftOnRunningAck", () => false);
   send(rig.runId, bound());
   assert.equal(await settled(done, 6000), true, "the flight ended");
   assert.ok(mocked.mock.callCount() >= 1, "the lift was attempted on the applied running ACK");
   assert.equal(api.handoffRequests.some(r => r.flag === "S2" && r.outcome === "applied"), true, "the premise: the running report was applied");
   assert.equal(reportedFailed(rig.runId), false, "no failed report");
-  assert.equal(rig.executor.starts.length, 0, "recovery never ran: no executor start");
+  assert.equal(recovery.mock.callCount(), 0, "retained recovery was never entered");
+  assert.equal(rig.executor.starts.length, 0, "no executor start");
+  assert.equal(rig.sdkStarts.length, 0, "no provider start");
   assert.equal(client.custody()?.isProtected(rig.runId), true, "the custody entry stays installed");
+});
+
+it("17: replacement custody installed while S2 is in flight stops the old flight before recovery", async t => {
+  const { rig, done } = await presented();
+  const recovery = spyOn(t, rig.runner, "recoverRetainedClaim");
+  const custody = client.custody()!;
+  const original = custody.entry(rig.runId)!;
+  const ack = barrier();
+  api.afterPersistState(rig.runId, body => body.require_no_switch_pending === true, ack.promise);
+  let replacement: ReturnType<typeof custody.protect>;
+  try {
+    send(rig.runId, bound());
+    assert.ok(await until(() => api.handoffRequests.some(r => r.flag === "S2" && r.outcome === "applied")), "S2 applied with its ACK held");
+    replacement = custody.protect({ ...original.entry, generation: 3, registrationToken: rig.registry.add(rig.runId, 3) });
+  } finally {
+    ack.release();
+  }
+  assert.equal(await settled(done, 6000), true, "the old flight ended");
+  assert.equal(recovery.mock.callCount(), 0, "the old flight never entered retained recovery");
+  assert.equal(rig.executor.starts.length, 0, "no executor start");
+  assert.equal(rig.sdkStarts.length, 0, "no provider start");
+  assert.equal(reportedFailed(rig.runId), false, "no failed report");
+  assert.equal(custody.entry(rig.runId), replacement, "the newer custody entry is still installed");
+  assert.ok(rig.lines.some(l => (l as { reason?: string }).reason === "custody_lift_refused"), "remaining custody stopped the flight");
 });
 
 it("18: a row readopted to running after the presentation and an approve before the next poll: custody stop, the approve is never committed", async () => {
@@ -1670,10 +1741,15 @@ for (const malformed of [null, "false"] as const) {
     await rig.park();
     const claim = rig.resume(2);
     offerClaimed(rig, 2, claim);
-    api.stateAckWire = (body, run) => body.require_claimed_source === true
-      ? { status: 200, body: { applied: malformed, gate_revision: REVISION, run } } : undefined;
+    let malformedSent = false;
+    api.stateAckWire = (body, run) => {
+      if (body.require_claimed_source !== true) return undefined;
+      malformedSent = true;
+      return { status: 200, body: { applied: malformed, gate_revision: REVISION, run } };
+    };
     assert.equal(await settled(rig.runner.execute(claim), 8000), true, "the flight ended");
     api.stateAckWire = undefined;
+    assert.equal(malformedSent, true, "the fake sent the malformed S3 ACK");
     assertCustodyStop(rig, "malformed S3 ACK");
     assert.notEqual(listedPhase(rig), "awaiting_approval", "the registry phase never advanced");
   });
@@ -1683,11 +1759,17 @@ for (const malformed of [null, "false"] as const) {
     await rig.park();
     const claim = rig.resume(2);
     offerClaimed(rig, 2, claim);
-    api.stateAckWire = (body, run) => body.require_no_switch_pending === true
-      ? { status: 200, body: { applied: malformed, run } } : undefined;
-    send(rig.runId, bound());
+    let malformedSent = false;
+    api.stateAckWire = (body, run) => {
+      if (body.require_no_switch_pending !== true) return undefined;
+      malformedSent = true;
+      return { status: 200, body: { applied: malformed, run } };
+    };
+    const [approve] = send(rig.runId, bound());
     assert.equal(await settled(rig.runner.execute(claim), 8000), true, "the flight ended");
     api.stateAckWire = undefined;
+    assert.equal(api.isApplied(rig.runId, approve!.id), true, "the bound approval committed");
+    assert.equal(malformedSent, true, "the fake sent the malformed S2 ACK");
     assert.equal(client.custody()?.isProtected(rig.runId), true, "the custody entry stays installed");
     assert.equal(rig.executor.starts.length, 0, "no recovery or provider start");
     assert.equal(reportedFailed(rig.runId), false, "no failed report");
@@ -1738,6 +1820,8 @@ for (const [name, retainable] of [["handoff", true], ["legacy (not retainable)",
       assert.equal(rig.executor.starts.length, 0, `g${generation}: no executor start`);
       assert.equal(rig.sdkStarts.length, 0, `g${generation}: no provider turn`);
       assert.equal(api.isApplied(rig.runId, rev!.id), false, `g${generation}: the revise stays unapplied`);
+      assert.deepEqual(receiptFor(rig.runId, rev!.id), [], `g${generation}: the revise was not disposed of`);
+      assert.ok(api.pendingInputRows(rig.runId).some(input => input.id === rev!.id), `g${generation}: the revise is still pending`);
       assert.equal(api.isApplied(rig.runId, app!.id), false, `g${generation}: the buffered approve stays unapplied`);
       assert.deepEqual(receiptFor(rig.runId, app!.id), [], `g${generation}: the approve was not disposed of`);
       assert.equal(api.handoffRequests.some(r => r.flag === "S2" || r.flag === "S3"), false, `g${generation}: nothing was presented or run`);

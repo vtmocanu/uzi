@@ -33480,6 +33480,20 @@ export class RunRunner {
       admittedToken !== undefined && this.snapshotRegistry?.currentRegistrationToken(runId) === admittedToken &&
       admittedNonce !== undefined && this.client.registrationNonce() === admittedNonce;
     const recheck = (why: string): void => { if (!intact()) stop(`${why}_identity_changed`); };
+    const readOwnership = async (): Promise<RunOwnershipResponse | undefined> => {
+      try {
+        return await this.getObservedRunOwnership(flight, lifecycle());
+      } catch (err) {
+        if (isRunOwnershipLost(err, runId)) throw err;
+        return undefined;
+      }
+    };
+    const requireOwnership = (own: RunOwnershipResponse | undefined, status: string, action: string): void => {
+      this.retainedLifecycleGuard(flight);
+      if (own === undefined || own.status !== status || own.claim_generation !== generation ||
+          own.claim_released !== false || own.gate_revision !== revision) stop(`${action}_ownership_diverged`);
+      recheck(`${action}_read`);
+    };
     try {
       // 1. Barrier: the replayed backlog must be read before anything is offered.
       // A switch latched by the prologue hold never marks the first read delivered (the pending stamp drains no rows), so the
@@ -33521,6 +33535,9 @@ export class RunRunner {
         stop("revise_pending");
       }
       if (pending?.kind === "reject") {
+        requireOwnership(await readOwnership(), "claimed", "reject");
+        if (hold.latched()) stop("switch_latched");
+        if (steering.peekHandoffEvent(revision)?.kind !== "reject") stop("reject_unreadable");
         const verdict = steering.takeResumedGateEvent();
         if (verdict?.kind === "reject") throw new PlanRejectedError(verdict.reason, verdict.sourceGateRevision);
         stop("reject_unreadable");
@@ -33555,17 +33572,7 @@ export class RunRunner {
       // approve, a reject or the deadline can win the wait before the next poll. One fresh read runs BEFORE any verdict acts (and
       // before the approve's take, so take, check and commit stay synchronous): a run no longer at this presented gate at this
       // claim is a custody stop, never a failed report.
-      let reread: RunOwnershipResponse | undefined;
-      try {
-        reread = await this.getObservedRunOwnership(flight, lifecycle());
-      } catch (err) {
-        if (isRunOwnershipLost(err, runId)) throw err;
-        this.retainedLifecycleGuard(flight);
-      }
-      this.retainedLifecycleGuard(flight);
-      if (reread === undefined || reread.status !== "awaiting_approval" || reread.claim_generation !== generation ||
-          reread.claim_released !== false || reread.gate_revision !== revision) stop(`${ended}_ownership_diverged`);
-      recheck(`${ended}_read`);
+      requireOwnership(await readOwnership(), "awaiting_approval", ended);
       // The owner deadline on the handoff route is a custody stop, never a failed report: the api admits a failed report
       // carrying expected_gate_revision only under a stamped plan_rejected stop (workersvc SetRunState), which a timer never
       // supplies. Custody, clone and hold stay; the next reclaim re-presents the gate.
@@ -33622,7 +33629,7 @@ export class RunRunner {
       if (!(running.applied === true && running.status === "running")) stop("running_unconfirmed");
       // reportState lifted the custody entry on this applied ACK when the exact claim's proofs held; an entry still installed means
       // the lift was refused, and the flight must not go on into recovery as if the custody had ended.
-      if (this.custody.isCurrent(custodyEntry!)) stop("custody_lift_refused");
+      if (this.custody.isProtected(runId)) stop("custody_lift_refused");
       flight.runningAckStatus = "running";
       flight.handoffVerdict = approve.verdict as Extract<PlanVerdict, { kind: "approve" }>;
       flight.handoffUnrecovered = false;

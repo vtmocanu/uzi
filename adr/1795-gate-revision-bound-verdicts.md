@@ -269,13 +269,15 @@ implementation turn, a recovery attempt or a provider call.
   stop. The registry phases advance only on applied ACKs.
 - **Identity re-check.** Before each effect (S3, approve take and commit, S2) and after each await,
   the worker re-checks the claim generation, its current registry token, the register nonce and
-  that its custody entry is still installed; when the wait ends on an approve it re-reads ownership
-  (awaiting_approval at G, unreleased, revision N) before taking it. Any mismatch, or an unreadable
-  read, is a custody stop, so a re-registration during the wait (for example after an api roll)
-  also stops. After the applied S2 ACK, an entry that the lift refused to remove is a custody stop.
+  that its custody entry is still installed. A buffered reject before presentation requires a
+  fresh read of the claimed source. An approve, reject or deadline after presentation requires a
+  fresh read of the awaiting_approval source. Both reads require G, an unreleased claim and
+  revision N. An unreadable or divergent source stops with custody kept. The reject read cannot
+  fence a same-generation phase change that lands before the later terminal write. After the
+  applied S2 ACK, any remaining custody entry for the run, including a replacement, stops recovery.
   The single send accepts only an ACK naming the exact run and refuses a 200 body saying
   `applied:false`.
-- **Custody stop.** Revise (revise keeps precedence over a buffered approve), a credential switch,
+- **Custody stop.** A revise observed before approval receipt dispatch, a credential switch,
   an uncertain receipt, a legacy reply without receipts, an ownership change, pause, disk, wall
   or shutdown before recovery, the approval deadline, and any refusal or unknown answer to a flagged
   report end the flight with the clone, journal, guarded inventory and recovery hold kept, and no
@@ -283,6 +285,8 @@ implementation turn, a recovery attempt or a provider call.
   stamped `plan_rejected` stop, which a deadline never has). A reject, a definitive refusal of the
   approval and a trusted-execution refusal fail the run visibly, custody kept. A queued revise is not applied: the api still marks
   the gate retainable, so each reclaim stops again until the requeue cap (not proven by a test).
+  A same-revision revise can still commit after the worker's precheck and before the server applies
+  the approval receipt. The generic APPLIED transaction does not order those two verdicts.
 - **Custody authority (worker side).** While the handoff is unrecovered, a worker-side authority
   refuses recovery-hold release, settle and FINAL for any generation below the protected
   generation G (omitted or unknown generations included) before any request: no POST, no
@@ -317,10 +321,12 @@ transaction) interacts with the handoff as follows; the LiveDB cases a to d2 pin
 
 ### The readopt-before-first-report route (C1) is existing behaviour
 
-Direct readoption can write `running` before the worker's first report. For an unapproved gated
-row the first `running` report is then refused (`applied` false, echoing `running`), yet the
-legacy runner proceeds into retained recovery and re-presents the gate through today's resumed
-path; the handoff stays ineligible there. This route is unchanged. The narrowed enforcement
+The current heartbeat readoption fence (#4961) leaves an unapproved human-gated cross-check
+lead with a stored plan queued. A current bound approval for the presented payload permits
+readoption to `running`, and that source stays ineligible for the handoff. The original C1
+observation below concerns a legacy row already readopted to `running` without approval. The
+first `running` report is refused (`applied` false, echoing `running`), yet the legacy runner
+proceeds into retained recovery and re-presents the gate. The narrowed enforcement
 statement: *no implementation turn before an exact bound approval is durably applied* rests on
 `reportState`'s throws, namely `CredentialSwitchSignal`, a sticky `InputReceiptError` and
 `StaleClaimError`, and not on a `running`-ACK check; publication is fenced separately. The loop-top
