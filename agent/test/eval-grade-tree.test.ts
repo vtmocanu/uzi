@@ -1,12 +1,13 @@
 import { deflateSync } from "node:zlib";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { reconstructEvalGradeTree } from "../src/eval-grade-tree.js";
 import { ClaudeCrossCheck } from "../src/claude-cross-check.js";
-import { WorkerClient } from "../src/client.js";
+import { RequestError, WorkerClient } from "../src/client.js";
 import { isLiveEvalGradeWorkspace, runEvalGrade } from "../src/eval-grade.js";
 import type { AdviceRequest } from "../src/harness.js";
 import type { CodexAdviceHarnessBuildParams } from "../src/codex/codex-executor.js";
@@ -497,4 +498,142 @@ test("a grader workspace stays protected when native checker cleanup is unconfir
   assert.ok(workspace);
   assert.equal(isLiveEvalGradeWorkspace(path.relative(process.cwd(), workspace)), true);
   assert.deepEqual(await fs.readdir(workspace), ["home", "tree"]);
+});
+
+/** Every string in a value, member names included, so a key can be hunted in names and values alike. */
+function collectStrings(value: unknown, out: string[] = []): string[] {
+  if (typeof value === "string") out.push(value);
+  else if (value && typeof value === "object") {
+    for (const [name, child] of Object.entries(value)) {
+      out.push(name);
+      collectStrings(child, out);
+    }
+  }
+  return out;
+}
+
+// Issue #4900: an organization-funded reviewer reaches the worker as the same provider binding a
+// user-funded one does. This pins the worker's refusal path: the server answers the input read 422.
+test("single grade, input refused: a 422 answer to the input read ends the claim with no model call, no result post and no workspace", async t => {
+  const { fixture, cache, directory } = await setup(t);
+  const key = "org-gw-key-" + randomUUID();
+  const log = nullLogger();
+  const requests: string[] = [];
+  const client = new WorkerClient("http://worker.invalid", "fixture-join", "test", log, {
+    fetch: async (url, init) => {
+      requests.push(`${init?.method} ${new URL(String(url)).pathname}`);
+      return new Response(null, { status: 422 });
+    },
+  });
+  let modelCalls = 0;
+  let usagePosts = 0;
+  const queryFn = (() => {
+    modelCalls++;
+    return (async function* () {})();
+  }) as unknown as SdkQueryFn;
+  const claim = { kind: "eval_grade", run_id: "frozen", repo: { clone_url: fixture.originPath },
+    claim_generation: 3, config: { default_model: "sonnet" },
+    secrets: { forge_pat: "", provider: {
+      engine: "claude", provider_id: "org-gateway-fixture", revision: 2, base_url: "https://gateway.example.test",
+      protocol: "anthropic_messages", auth_style: "x_api_key", credential: key,
+      model_map: { haiku: { model: "gateway/haiku" }, opus: { model: "gateway/opus" }, sonnet: { model: "gateway/reviewer" } },
+    } },
+    eval_grade: { mode: "single", harness: "claude", wall_deadline_at: new Date(Date.now() + 10_000).toISOString() },
+  } as EvalGradeClaim;
+  await assert.rejects(runEvalGrade(claim, {
+    client, git: cache, log, homeRoot: directory, deadline: Date.now() + 10_000,
+    signal: new AbortController().signal,
+    claude: new ClaudeCrossCheck(log, { secretPaths: ["/run/secrets"], queryFn }),
+    codex: { runGrade: async () => { modelCalls++; return "{}"; } },
+    postUsage: async () => { usagePosts++; },
+  }), (error: unknown) => {
+    assert.ok(error instanceof RequestError, String(error));
+    assert.equal(error.status, 422);
+    assert.equal(error.method, "GET");
+    assert.ok(!String(error.message).includes(key), "the refusal must not echo the gateway key");
+    return true;
+  });
+  assert.deepEqual(requests, ["GET /api/worker/runs/frozen/eval-grade-input"], "no result post and no retry after a refused read");
+  assert.equal(modelCalls, 0, "a refused input must never reach a model call");
+  assert.equal(usagePosts, 0);
+  assert.deepEqual(await fs.readdir(directory), [], "a refused input must leave no grade workspace");
+});
+
+test("provider-backed pairwise usage containment: a valid preference is accepted while the usage upload carries no gateway key form", async t => {
+  const { fixture, git, cache, baseSha, directory } = await setup(t);
+  const artifacts: { base_sha: string; tree_sha: string; patch: string }[] = [];
+  for (const text of ["First proposed replacement for the line.", "A second, independent replacement of the line."]) {
+    await fs.writeFile(path.join(fixture.originPath, "README.md"), text + "\n");
+    git("add", "README.md");
+    artifacts.push({ base_sha: baseSha, tree_sha: git("write-tree").toString().trim(),
+      patch: git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha).toString("base64") });
+  }
+  // The suffix makes every wire encoding of the key differ from the raw one. The forms are spelled
+  // out here, not derived from the redactor under test.
+  const body = "org-gw-key-" + randomUUID();
+  const key = body + '/<&"';
+  const forms = {
+    raw: key,
+    json: body + '/<&\\"',
+    slash: body + '\\/<&\\"',
+    htmlLower: body + '/\\u003c\\u0026\\"',
+    htmlUpper: body + '/\\u003C\\u0026\\"',
+    percentUpper: body + "%2F%3C%26%22",
+    percentLower: body + "%2f%3c%26%22",
+  };
+  const preference = '{"rubric_version":1,"preference":"X"}';
+  const results: unknown[] = [];
+  const resultBodies: string[] = [];
+  const usageFrames: Record<string, unknown>[] = [];
+  let calls = 0;
+  let authToken: string | undefined;
+  const queryFn = (async function* (request) {
+    calls++;
+    for await (const frame of request.prompt) void frame;
+    authToken = request.options!.env!.ANTHROPIC_AUTH_TOKEN;
+    yield { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: preference }] } };
+    // A gateway can echo the key into the model ids of its usage evidence.
+    yield { type: "result", subtype: "success", is_error: false,
+      modelUsage: Object.fromEntries(Object.entries(forms).map(([name, form], index) =>
+        [`gw-${name}/${form}`, { inputTokens: index + 1, outputTokens: 2 }])) };
+  }) as SdkQueryFn;
+  const claim = {
+    kind: "eval_grade", run_id: "org-pair-run", claim_generation: 1, repo: { clone_url: fixture.originPath },
+    config: { default_model: "sonnet" },
+    eval_grade: { mode: "pairwise", harness: "claude", wall_deadline_at: new Date(Date.now() + 15_000).toISOString() },
+    secrets: { forge_pat: "", provider: { engine: "claude", provider_id: "org-pair-reviewer", revision: 3,
+      base_url: "https://reviewer.invalid", protocol: "anthropic_messages", auth_style: "bearer", credential: key,
+      model_map: { haiku: { model: "test-haiku" }, sonnet: { model: "test-sonnet" }, opus: { model: "test-opus" } },
+    } },
+  } as EvalGradeClaim;
+  await runEvalGrade(claim, {
+    client: {
+      fetchEvalGradeInput: async () => decodeEvalGradeInput({ mode: "pairwise", artifacts, prompt: "Frozen task and blinded proposals" }),
+      postEvalGradeResult: async (_id, _generation, result) => {
+        resultBodies.push(result);
+        results.push(JSON.parse(result));
+      },
+    },
+    pairwise: { queryFn, buildCodex: async () => assert.fail("a Claude provider must not build a Codex harness") },
+    claude: { runGrade: async () => assert.fail("pairwise must not launch the single-grade checker") },
+    codex: { runGrade: async () => assert.fail("pairwise must not launch the single-grade checker") },
+    git: cache, log: nullLogger(), homeRoot: directory, signal: new AbortController().signal,
+    deadline: Date.now() + 15_000, postUsage: async frame => { usageFrames.push(frame); },
+  });
+  assert.equal(calls, 1);
+  assert.equal(authToken, key, "the pass must have run under the organization-funded key");
+  assert.deepEqual(results, [{ rubric_version: 1, preference: "X" }], "a valid preference is accepted, not rejected to {}");
+
+  assert.deepEqual(usageFrames.map(frame => frame.event), ["init", "result"]);
+  const usage = usageFrames[1]!.modelUsage as Record<string, { inputTokens: number; outputTokens: number }>;
+  assert.equal(Object.keys(usage).length, Object.keys(forms).length, "every reported model keeps its own usage row");
+  assert.equal(Object.values(usage).reduce((sum, row) => sum + row.inputTokens, 0), 28, "the token counts survive the redaction");
+  assert.equal(Object.values(usage).reduce((sum, row) => sum + row.outputTokens, 0), 14);
+  const uploaded = [JSON.stringify(usageFrames), ...collectStrings(usageFrames), ...resultBodies];
+  for (const [name, form] of Object.entries(forms)) {
+    const leaked = uploaded.find(text => text.includes(form));
+    assert.equal(leaked, undefined, `the ${name} form of the gateway key reached an upload`);
+  }
+  assert.equal(uploaded.find(text => text.includes(body)), undefined, "no part of the gateway key may reach an upload");
+  assert.deepEqual(await fs.readdir(directory), []);
 });
