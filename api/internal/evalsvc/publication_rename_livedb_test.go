@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/pushbroker"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -22,26 +23,38 @@ const (
 	publicationRenameTestNewPath = "example/renamed"
 )
 
-type publicationRenameForge struct {
+type publicationRenameUnavailable struct{}
+
+func (publicationRenameUnavailable) Error() string           { return "fixture HTTP 503 Service Unavailable" }
+func (publicationRenameUnavailable) Class() forge.ErrorClass { return forge.ErrorClassServerError }
+
+type publicationRenameSenderForge struct {
 	*publicationCIForge
-	resolvedRepo forge.DraftRepository
-	boundList    func(forge.DraftRepository, string) ([]forge.DraftMergeRequest, error)
-	boundRef     func(forge.DraftRepository, string) (string, bool, error)
+	list func(forge.DraftRepository, string) ([]forge.DraftMergeRequest, error)
 }
 
-func (f *publicationRenameForge) ResolveDraftRepository(ctx context.Context, id int64) (forge.DraftRepository, error) {
-	if f.resolvedRepo.ID != 0 && id == f.pr.TargetRepositoryID {
-		return f.resolvedRepo, nil
-	}
-	return f.publicationCIForge.ResolveDraftRepository(ctx, id)
+func (f *publicationRenameSenderForge) ListMergeRequestsBySourceHead(_ context.Context, repo forge.DraftRepository, ref string) ([]forge.DraftMergeRequest, error) {
+	f.publicationForgeFixture.lists++
+	return f.list(repo, ref)
 }
 
-func (f *publicationRenameForge) ListMergeRequestsBySourceHeadBound(_ context.Context, repo forge.DraftRepository, ref string) ([]forge.DraftMergeRequest, error) {
+type publicationRenameCleanupForge struct {
+	*publicationCIForge
+	resolveRepo func(int64) forge.DraftRepository
+	boundList   func(forge.DraftRepository, string) ([]forge.DraftMergeRequest, error)
+	boundRef    func(context.Context, forge.DraftRepository, string) (string, bool, error)
+}
+
+func (f *publicationRenameCleanupForge) ResolveDraftRepository(_ context.Context, id int64) (forge.DraftRepository, error) {
+	return f.resolveRepo(id), nil
+}
+
+func (f *publicationRenameCleanupForge) ListMergeRequestsBySourceHeadBound(_ context.Context, repo forge.DraftRepository, ref string) ([]forge.DraftMergeRequest, error) {
 	return f.boundList(repo, ref)
 }
 
-func (f *publicationRenameForge) ReadDraftRef(_ context.Context, repo forge.DraftRepository, ref string) (string, bool, error) {
-	return f.boundRef(repo, ref)
+func (f *publicationRenameCleanupForge) ReadDraftRef(ctx context.Context, repo forge.DraftRepository, ref string) (string, bool, error) {
+	return f.boundRef(ctx, repo, ref)
 }
 
 func publicationRenameCredential(t *testing.T, row store.EvalPublication, code forge.CodeHost) PublicationCredential {
@@ -102,78 +115,126 @@ func commitPublicationRenameSend(t *testing.T, f publicationCIFixture) store.Eva
 }
 
 func TestPublicationRenameBeforeDraftSendLiveDB(t *testing.T) {
-	renamed := errors.Join(forge.ErrDraftRouteRenamed, forge.ErrDraftEvidence)
 	for _, tc := range []struct {
-		name       string
-		check      string
-		wantLists  int
-		wantCalls  int
-		wantReason string
+		name               string
+		check              string
+		wantLists          int
+		wantCreateAttempts int
+		wantReason         string
 	}{
 		{name: "initial resolver", check: "resolve"},
 		{name: "preflight listing", check: "list", wantLists: 1},
-		{name: "driver pre-send with same-ref same-SHA replacement", check: "create", wantLists: 1, wantCalls: 1},
+		{name: "driver pre-send with same-ref same-SHA replacement", check: "create", wantLists: 1, wantCreateAttempts: 1},
 		{name: "observed draft then post-page rename", check: "matched rename", wantLists: 1, wantReason: "draft_preexisting_or_unverified"},
 		{name: "observed draft then post-page 503", check: "matched transient", wantLists: 1, wantReason: "draft_preexisting_or_unverified"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newPublicationCIFixture(t, time.Minute)
 			pending := commitPublicationRenameSend(t, f)
-			git := newPublicationGitFixture(t, pending, false)
+			original := newPublicationGitFixture(t, pending, true)
+			replacement := newPublicationGitFixture(t, pending, true)
 			host := &f.code.publicationForgeFixture
+			draft := host.pr
 			host.pr = forge.DraftMergeRequest{}
-			host.url = git.url
+			if tc.check == "matched rename" || tc.check == "matched transient" {
+				host.listedPR = &draft
+			}
 			consented := forge.DraftRepository{
 				ID: pending.ForgeProjectID, Visibility: forge.RepositoryPrivate,
 				Path: publicationRenameTestOldPath, TargetRef: pending.TargetRef,
 			}
+			replacementRepo := consented
+			replacementRepo.ID++
+			reposByID := map[int64]forge.DraftRepository{consented.ID: consented}
+			gitByPath := map[string]*publicationGitFixture{consented.Path: original}
 			reached := false
-			slugRepoID := pending.ForgeProjectID
+			rename := func() {
+				current := reposByID[consented.ID]
+				current.Path = publicationRenameTestNewPath
+				reposByID[current.ID] = current
+				reposByID[replacementRepo.ID] = replacementRepo
+				gitByPath[current.Path] = original
+				gitByPath[replacementRepo.Path] = replacement
+				reached = true
+			}
+			checkRoute := func(repo forge.DraftRepository) error {
+				current, ok := reposByID[repo.ID]
+				if !ok || repo.Visibility != current.Visibility || repo.TargetRef != current.TargetRef {
+					return forge.ErrDraftEvidence
+				}
+				if repo.Path != current.Path {
+					return errors.Join(forge.ErrDraftRouteRenamed, forge.ErrDraftEvidence)
+				}
+				return nil
+			}
 			host.route = func(repo forge.DraftRepository, origin string) error {
 				if repo != consented || origin != pending.ForgeOrigin {
 					t.Fatalf("sender resolved %+v at %s, want %+v at %s", repo, origin, consented, pending.ForgeOrigin)
 				}
 				if tc.check == "resolve" {
-					reached = true
-					return renamed
+					rename()
 				}
+				if err := checkRoute(repo); err != nil {
+					return err
+				}
+				host.url = gitByPath[repo.Path].url
 				return nil
 			}
-			host.beforeList = func(attempt int) error {
-				if tc.check == "matched rename" || tc.check == "matched transient" {
-					reached = true
-					if tc.check == "matched rename" || attempt > 1 {
-						return errors.Join(forge.ErrDraftListObservedMatch, renamed)
+			code := &publicationRenameSenderForge{
+				publicationCIForge: f.code,
+				list: func(repo forge.DraftRepository, ref string) ([]forge.DraftMergeRequest, error) {
+					if repo != consented || ref != pending.SourceRef {
+						t.Fatalf("sender listed repo=%+v ref=%q", repo, ref)
 					}
-					return errors.Join(forge.ErrDraftListObservedMatch, errors.New("fixture post-page route unavailable"))
-				}
-				if tc.check == "list" {
-					reached = true
-					return renamed
-				}
-				if tc.check == "create" {
-					slugRepoID = pending.ForgeProjectID + 1
-				}
-				return nil
+					if tc.check == "list" {
+						rename()
+					}
+					if err := checkRoute(repo); err != nil {
+						return nil, err
+					}
+					if host.listedPR == nil {
+						return nil, nil
+					}
+					if tc.check == "matched rename" {
+						rename()
+					}
+					err := checkRoute(repo)
+					if tc.check == "matched transient" && host.lists == 1 {
+						reached = true
+						err = publicationRenameUnavailable{}
+					}
+					if err != nil {
+						return nil, errors.Join(forge.ErrDraftListObservedMatch, err)
+					}
+					return []forge.DraftMergeRequest{*host.listedPR}, nil
+				},
 			}
+			f.runtime.credential = publicationRenameCredential(t, pending, code)
+			createMutations := 0
 			host.create = func(repo forge.DraftRepository, in forge.DraftMergeRequestInput) (forge.DraftMergeRequest, error) {
-				if tc.check != "create" {
-					t.Fatal("sender reached create after the rename check")
-				}
 				want := forge.DraftMergeRequestInput{
 					PublicationID: pending.ID, SourceRef: pending.SourceRef, TargetRef: pending.TargetRef, HeadSHA: pending.NeutralSha,
 				}
 				if repo != consented || in != want {
 					t.Fatalf("create routed to %+v with input %+v, want %+v with %+v", repo, in, consented, want)
 				}
-				// The old slug now belongs to a different repository. Its local
-				// Git advertisement still contains the exact source and target tips.
-				// The driver's identity check refuses before sending a mutation.
-				if slugRepoID == repo.ID {
-					t.Fatal("driver reached create before the fixture reassigned the consented slug")
+				if tc.check == "create" {
+					rename()
+					for _, id := range []int64{consented.ID, replacementRepo.ID} {
+						current := reposByID[id]
+						remote := pushbroker.ListRefsOptions{CloneURL: gitByPath[current.Path].url}
+						tips, err := pushbroker.ReadEvalDraftTips(t.Context(), remote, in.SourceRef, in.TargetRef)
+						if err != nil || tips.Source != in.HeadSHA || tips.Target != pending.GuardedTargetSha.String {
+							t.Fatalf("repo %d at %q advertises %+v, err=%v", id, current.Path, tips, err)
+						}
+					}
 				}
-				reached = true
-				return forge.DraftMergeRequest{}, errors.Join(forge.ErrDraftPreSend, renamed)
+				if err := checkRoute(repo); err != nil {
+					return forge.DraftMergeRequest{}, errors.Join(forge.ErrDraftPreSend, err)
+				}
+				createMutations++
+				host.pr = draft
+				return host.pr, nil
 			}
 			next, send, err := f.runtime.advance(t.Context(), pending, true)
 			got := readPublicationRename(t, f)
@@ -186,16 +247,25 @@ func TestPublicationRenameBeforeDraftSendLiveDB(t *testing.T) {
 				got.CleanupVerified || got.PrID.Valid || got.PrNumber.Valid || got.PrNodeID.Valid {
 				t.Fatalf("sender did not park renamed draft with unverified custody: row=%+v send=%v reached=%v err=%v", got, send, reached, err)
 			}
-			if host.lists != tc.wantLists || host.creates != tc.wantCalls || host.pr.ID != 0 || host.labelled != 0 ||
-				host.closed != 0 || git.deleteAttempts.Load() != 0 || git.tip.Load() != pending.NeutralSha {
-				t.Fatalf("rename crossed an effect boundary: lists=%d create calls=%d pr=%+v labels=%d closes=%d deletes=%d tip=%v",
-					host.lists, host.creates, host.pr, host.labelled, host.closed, git.deleteAttempts.Load(), git.tip.Load())
+			if host.lists != tc.wantLists || host.creates != tc.wantCreateAttempts || createMutations != 0 ||
+				host.pr.ID != 0 || host.labelled != 0 || host.closed != 0 {
+				t.Fatalf("rename crossed a forge effect boundary: lists=%d create attempts=%d mutations=%d pr=%+v labels=%d closes=%d",
+					host.lists, host.creates, createMutations, host.pr, host.labelled, host.closed)
 			}
+			assertPublicationRenameGitUnchanged(t, original, "original", pending.NeutralSha)
+			assertPublicationRenameGitUnchanged(t, replacement, "replacement", pending.NeutralSha)
 			assertRenamedPublicationNotDue(t, f, got)
 			if tc.check == "create" {
 				assertPublicationRenameReport(t, f, got)
 			}
 		})
+	}
+}
+
+func assertPublicationRenameGitUnchanged(t *testing.T, git *publicationGitFixture, repo, wantTip string) {
+	t.Helper()
+	if attempts, deletes, tip := git.deleteAttempts.Load(), git.deletes.Load(), git.tip.Load(); attempts != 0 || deletes != 0 || tip != wantTip {
+		t.Fatalf("%s Git fixture changed: delete attempts=%d deletes=%d tip=%v, want tip=%q", repo, attempts, deletes, tip, wantTip)
 	}
 }
 
@@ -287,11 +357,11 @@ func assertPublicationRenameReport(t *testing.T, f publicationCIFixture, row sto
 }
 
 func TestPublicationVerifyRenamedCleanupLiveDB(t *testing.T) {
-	transient := errors.New("fixture transport unavailable")
 	for _, tc := range []struct {
-		name      string
-		wantReads []string
-		release   bool
+		name          string
+		wantReads     []string
+		release       bool
+		transientRead string
 	}{
 		{name: "empty bound listing then absent ref", wantReads: []string{"list", "ref"}, release: true},
 		{name: "present ref", wantReads: []string{"list", "ref"}},
@@ -299,8 +369,8 @@ func TestPublicationVerifyRenamedCleanupLiveDB(t *testing.T) {
 		{name: "incomplete listing", wantReads: []string{"list"}},
 		{name: "wrong repository ID"},
 		{name: "changed visibility"},
-		{name: "transient list no retry", wantReads: []string{"list"}},
-		{name: "transient ref no retry", wantReads: []string{"list", "ref"}},
+		{name: "transient list no retry", wantReads: []string{"list"}, transientRead: "list"},
+		{name: "transient ref no retry", wantReads: []string{"list", "ref"}, transientRead: "ref"},
 		{name: "missing bound capability"},
 		{name: "other reason"},
 	} {
@@ -311,10 +381,33 @@ func TestPublicationVerifyRenamedCleanupLiveDB(t *testing.T) {
 				reason += "_other"
 			}
 			before := seedPublicationWithoutDraft(t, f, pubManual, reason)
-			git := newPublicationGitFixture(t, before, false)
-			// The old address still advertises this ref at the same SHA.
-			// Bound reads below answer for the original repository ID.
-			f.code.url = git.url
+			if !before.Slot.Valid || before.CleanupVerified {
+				t.Fatalf("fixture is missing a held, unverified slot: %+v", before)
+			}
+			original := newPublicationGitFixture(t, before, true)
+			replacement := newPublicationGitFixture(t, before, true)
+			originalTip, replacementTip := "", before.NeutralSha
+			if tc.name == "present ref" {
+				originalTip, replacementTip = before.NeutralSha, ""
+			}
+			original.tip.Store(originalTip)
+			replacement.tip.Store(replacementTip)
+			ctx := t.Context()
+			for _, repo := range []struct {
+				name string
+				git  *publicationGitFixture
+				tip  string
+			}{
+				{"original", original, originalTip},
+				{"replacement", replacement, replacementTip},
+			} {
+				tip, present, err := pushbroker.ReadEvalTip(ctx, pushbroker.ListRefsOptions{CloneURL: repo.git.url}, before.SourceRef)
+				if err != nil || tip != repo.tip || present != (repo.tip != "") {
+					t.Fatalf("%s ref probe = (%q, %t, %v), want tip %q", repo.name, tip, present, err, repo.tip)
+				}
+			}
+
+			f.code.url = original.url
 			f.code.publicationForgeFixture.beforeList = func(int) error {
 				t.Fatal("cleanup attempted an unbound listing")
 				return forge.ErrDraftEvidence
@@ -341,11 +434,29 @@ func TestPublicationVerifyRenamedCleanupLiveDB(t *testing.T) {
 					t.Fatalf("cleanup read used repo=%+v ref=%q", repo, ref)
 				}
 			}
-			code := &publicationRenameForge{
-				publicationCIForge: f.code, resolvedRepo: resolved,
+			f.code.route = func(repo forge.DraftRepository, origin string) error {
+				checkBinding(repo, before.SourceRef)
+				if origin != before.ForgeOrigin {
+					t.Fatalf("cleanup resolved forge origin %q, want %q", origin, before.ForgeOrigin)
+				}
+				return nil
+			}
+			unavailableRead := tc.transientRead
+			code := &publicationRenameCleanupForge{
+				publicationCIForge: f.code,
+				resolveRepo: func(id int64) forge.DraftRepository {
+					if id != before.ForgeProjectID {
+						t.Fatalf("cleanup discovered repository ID %d, want %d", id, before.ForgeProjectID)
+					}
+					return resolved
+				},
 				boundList: func(repo forge.DraftRepository, ref string) ([]forge.DraftMergeRequest, error) {
 					checkBinding(repo, ref)
 					reads = append(reads, "list")
+					if unavailableRead == "list" {
+						unavailableRead = ""
+						return nil, publicationRenameUnavailable{}
+					}
 					switch tc.name {
 					case "nonempty listing":
 						pr := f.code.pr
@@ -353,25 +464,17 @@ func TestPublicationVerifyRenamedCleanupLiveDB(t *testing.T) {
 						return []forge.DraftMergeRequest{pr}, nil
 					case "incomplete listing":
 						return nil, forge.ErrDraftEvidence
-					case "transient list no retry":
-						if len(reads) == 1 {
-							return nil, transient
-						}
 					}
 					return nil, nil
 				},
-				boundRef: func(repo forge.DraftRepository, ref string) (string, bool, error) {
+				boundRef: func(ctx context.Context, repo forge.DraftRepository, ref string) (string, bool, error) {
 					checkBinding(repo, ref)
 					reads = append(reads, "ref")
-					switch tc.name {
-					case "present ref":
-						return before.NeutralSha, true, nil
-					case "transient ref no retry":
-						if len(reads) == 2 {
-							return "", false, transient
-						}
+					if unavailableRead == "ref" {
+						unavailableRead = ""
+						return "", false, publicationRenameUnavailable{}
 					}
-					return "", false, nil
+					return pushbroker.ReadEvalTip(ctx, pushbroker.ListRefsOptions{CloneURL: original.url}, ref)
 				},
 			}
 			var host forge.CodeHost = code
@@ -382,7 +485,6 @@ func TestPublicationVerifyRenamedCleanupLiveDB(t *testing.T) {
 				}{CodeHost: code, evalGitResolver: code}
 			}
 			credential := publicationRenameCredential(t, before, host)
-			ctx := t.Context()
 			if tc.release {
 				if err := f.svc.VerifyPublicationCleanup(ctx, uuid.New(), before.ID, credential); err == nil {
 					t.Fatal("non-owner verified rename cleanup")
@@ -392,13 +494,17 @@ func TestPublicationVerifyRenamedCleanupLiveDB(t *testing.T) {
 				}
 			}
 
+			assertReleased := func(err error, row store.EvalPublication) {
+				t.Helper()
+				if err != nil || row.Stage != pubReleased || row.Slot.Valid || !row.CleanupVerified ||
+					row.Generation != before.Generation+1 || row.PrID.Valid || row.PrNumber.Valid || row.PrNodeID.Valid {
+					t.Fatalf("empty bound listing and absent ref did not release custody: row=%+v err=%v", row, err)
+				}
+			}
 			err := f.svc.VerifyPublicationCleanup(ctx, before.OwnerUserID, before.ID, credential)
 			got := readPublicationRename(t, f)
 			if tc.release {
-				if err != nil || got.Stage != pubReleased || got.Slot.Valid || !got.CleanupVerified ||
-					got.Generation != before.Generation+1 || got.PrID.Valid || got.PrNumber.Valid || got.PrNodeID.Valid {
-					t.Fatalf("empty bound listing and absent ref did not release custody: row=%+v err=%v", got, err)
-				}
+				assertReleased(err, got)
 			} else if !errors.Is(err, ErrPublicationCleanupUnverified) || got != before {
 				t.Fatalf("failed cleanup proof changed custody: row=%+v err=%v", got, err)
 			}
@@ -409,13 +515,22 @@ func TestPublicationVerifyRenamedCleanupLiveDB(t *testing.T) {
 					t.Fatalf("legacy cleanup reason reached ref proof: %v", reads)
 				}
 			} else if !slices.Equal(reads, tc.wantReads) {
-				t.Fatalf("bound read sequence = %v, want %v", reads, tc.wantReads)
+				t.Fatalf("first verification bound reads = %v, want %v", reads, tc.wantReads)
 			}
-			if f.code.creates != 0 || f.code.reads != 0 || f.code.closed != 0 || f.code.labelled != 0 ||
-				git.deleteAttempts.Load() != 0 || git.tip.Load() != before.NeutralSha {
-				t.Fatalf("no-PR cleanup touched a draft or changed the replacement ref: creates=%d reads=%d closes=%d labels=%d deletes=%d tip=%v",
-					f.code.creates, f.code.reads, f.code.closed, f.code.labelled, git.deleteAttempts.Load(), git.tip.Load())
+			if tc.transientRead != "" {
+				reads = nil
+				err := f.svc.VerifyPublicationCleanup(ctx, before.OwnerUserID, before.ID, credential)
+				if want := []string{"list", "ref"}; !slices.Equal(reads, want) {
+					t.Fatalf("second verification bound reads = %v, want %v", reads, want)
+				}
+				assertReleased(err, readPublicationRename(t, f))
 			}
+			if f.code.creates != 0 || f.code.reads != 0 || f.code.closed != 0 || f.code.labelled != 0 {
+				t.Fatalf("no-PR cleanup touched a draft: creates=%d reads=%d closes=%d labels=%d",
+					f.code.creates, f.code.reads, f.code.closed, f.code.labelled)
+			}
+			assertPublicationRenameGitUnchanged(t, original, "original", originalTip)
+			assertPublicationRenameGitUnchanged(t, replacement, "replacement", replacementTip)
 		})
 	}
 }
