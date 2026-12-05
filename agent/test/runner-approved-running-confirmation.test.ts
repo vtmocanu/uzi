@@ -1,7 +1,7 @@
 // Issue #4939: after a human APPLIED approve on a Claude cross-checked plan gate, no implementation provider turn starts until the
 // worker holds a confirmed `running` that proves the exact claim, the presented gate and no pending switch at admission.
 import assert from "node:assert/strict";
-import { afterEach, it } from "node:test";
+import { afterEach, it, type TestContext } from "node:test";
 import { api, client, fakeGitlab, installHarness, runnerWith } from "./runner-harness.js";
 import { feed, freshClaim, gates, newApi, row, send, until } from "./gate-revision-harness.js";
 import { REVISION, handoffRig, shutdownRigs } from "./retained-handoff-rig.js";
@@ -10,6 +10,9 @@ import { recordingLogger } from "./helpers.js";
 import { PlanRejectedError, type Executor, type RunContext } from "../src/executor.js";
 import { SteeringChannel, type PlanVerdict } from "../src/steering.js";
 import type { RunnerOptions } from "../src/runner.js";
+import type { WorkerClient } from "../src/client.js";
+
+type StateAck = Awaited<ReturnType<WorkerClient["reportState"]>>;
 
 afterEach(shutdownRigs);
 installHarness();
@@ -29,14 +32,24 @@ const CONFIRMED_LINE = "approved running confirmed; implementation admitted";
 const confirmedBy = (rig: { lines: unknown[] }): string[] =>
   (rig.lines as { msg?: string; mode?: string }[]).filter(l => l.msg === CONFIRMED_LINE).map(l => String(l.mode));
 
-/** A gate resume whose row was readopted to `running`: the legacy path presents the gate, a human approve then reaches the flagged running. */
+/** What had happened when an implementation provider turn started: the ordering evidence the switch tests assert. */
+interface StartMark { switched: boolean; confirmed: number; s2: number; gates: number }
+
+/** A gate resume whose row was readopted to `running`: the legacy path presents the gate, a human approve then reaches the flagged running.
+ *  `marks` records, at every implementation provider start, whether the switch was already served and the running already confirmed. */
 async function readopted(extra: { runner?: Partial<RunnerOptions> } = {}) {
-  const rig = await handoffRig({ sdk: true, ...extra });
+  const marks: StartMark[] = [];
+  let live: { runId: string; lines: unknown[] } | undefined;
+  const rig = await handoffRig({ sdk: true, ...extra, onSdkStart: () => {
+    if (live) marks.push({ switched: said(live, SWITCH_LINE), confirmed: confirmedBy(live).length,
+      s2: api.s2Arrivals.filter(s => s.runId === live!.runId).length, gates: gates(live.runId).length });
+  } });
+  live = rig;
   await rig.park();
   const claim = rig.resume(2);
   api.setOwnershipStatus(rig.runId, "running", 2);
   api.setGuardedHold(rig.runId, { holdId: "0f5c2d4e-2222-4a2b-8c3d-000000000002", repoId: claim.repo.id, generation: 2 });
-  return { rig, claim };
+  return { rig, claim, marks };
 }
 
 // --- first flight: a checked human gate whose stored plan changed after the presentation --------------------------------------
@@ -85,10 +98,12 @@ async function firstFlight(changeStoredPlan: boolean) {
 it("first flight: a checked human gate whose stored plan changed after the presentation admits no implementation", async () => {
   const { claim, verdicts, done, flight, lines } = await firstFlight(true);
   try {
-    assert.ok(await until(() => lines.some(l => l.msg === STOP_LINE), 8000), "the retained recovery stop ran");
-    assert.equal(api.s2Arrivals.filter(s => s.runId === claim.run_id).length, 1, "the flagged running was sent once");
+    const stopped = await until(() => lines.some(l => l.msg === STOP_LINE) || verdicts.length > 0, 8000);
+    // Safety first, so a base run fails on the missing guard and not on the missing arm.
     assert.equal(verdicts.length, 0, "the executor never received the approve: no implementation start");
     assert.equal(reportedFailed(claim.run_id), false, "no failed report");
+    assert.equal(api.s2Arrivals.filter(s => s.runId === claim.run_id).length, 1, "the flagged running was sent once");
+    assert.ok(stopped && lines.some(l => l.msg === STOP_LINE), "the retained recovery stop ran");
   } finally { flight.shutdown(); await settled(done); }
 });
 
@@ -124,6 +139,7 @@ const MATRIX: { name: string; arm: Arm; setup: (rig: { runId: string }) => void 
   { name: "a different gate presentation", arm: "stop", setup: rig => api.overrideRunningReconciliation(run(rig), { gate_presentation_id: "0f5c2d4e-9999-4a2b-8c3d-00000000ffff" }) },
   { name: "a different payload digest", arm: "stop", setup: rig => api.overrideRunningReconciliation(run(rig), { gate_payload_digest: "c".repeat(64) }) },
   { name: "a different stored plan", arm: "stop", setup: rig => api.overrideRunningReconciliation(run(rig), { current_plan_sha256: "d".repeat(64) }) },
+  { name: "an applied running for another claim generation", arm: "stop", setup: rig => api.overrideRunningReconciliation(run(rig), { claim_generation: 9 }) },
   { name: "an unsettled cross-check", arm: "stop", setup: rig => api.overrideRunningReconciliation(run(rig), { plan_cross_check_settled: false }) },
   { name: "a switch_pending 409", arm: "stop", setup: rig => api.forceNextRunningAnswer(run(rig), { status: 409, body: { run: { id: run(rig), status: "claimed", hold_reason: null }, reason: "switch_pending" } }) },
   { name: "a run parked at its wall (stale claim)", arm: "wall", setup: rig => api.forceNextRunningAnswer(run(rig), { status: 409, body: { applied: false, disposition: "stale_claim", run: { id: run(rig), status: "paused", hold_reason: "budget_exhausted" } } }) },
@@ -142,13 +158,42 @@ for (const c of MATRIX) {
     c.setup(rig);
     send(rig.runId, bound());
     const line = { stop: STOP_LINE, wall: WALL_LINE, stale: STALE_LINE, terminal: TERMINAL_LINE, owner_pause: undefined, cancelled: STOP_LINE }[c.arm];
-    if (line !== undefined) assert.ok(await until(() => said(rig, line), 8000), `the ${c.arm} arm ran`);
-    else assert.ok(await until(() => api.s2Arrivals.some(s => s.runId === rig.runId), 8000) && await settled(done, 8000), "the flight ended on the owner pause");
-    assert.equal(api.s2Arrivals.filter(s => s.runId === rig.runId).length > 0, true, "the flagged running was sent");
+    // Wait for the arm evidence or an implementation start without asserting, then assert safety before the arm.
+    const reached = line !== undefined
+      ? await until(() => said(rig, line) || rig.sdkStarts.length > 0, 8000)
+      : await until(() => api.s2Arrivals.some(s => s.runId === rig.runId) || rig.sdkStarts.length > 0, 8000) && await settled(done, 8000);
     assert.equal(rig.sdkStarts.length, 0, "no implementation turn");
     if (c.arm !== "cancelled") assert.equal(reportedFailed(rig.runId), false, "no failed report");
+    assert.equal(api.s2Arrivals.filter(s => s.runId === rig.runId).length > 0, true, "the flagged running was sent");
+    assert.ok(reached, line !== undefined ? `the ${c.arm} arm ran` : "the flight ended on the owner pause");
     if (c.arm === "owner_pause") assert.equal(said(rig, STOP_LINE), false, "the owner-pause arm, not the generic stop");
     if (c.arm === "wall" || c.arm === "stale") assert.equal(said(rig, STOP_LINE), false, `the ${c.arm} arm, not the generic stop`);
+    send(rig.runId, row("cancel"));
+    await settled(done, 3000);
+  });
+}
+
+// The client already drops a reconciliation of another claim generation and an ack of another run before the runner sees them, so
+// the runner's own identity clauses are pinned by handing it the ack the client would never produce.
+for (const c of [
+  { name: "names another run", change: (ack: StateAck) => ({ ...ack, runId: "0f5c2d4e-7777-4a2b-8c3d-00000000aaaa" }) },
+  { name: "carries another claim generation", change: (ack: StateAck) => ({ ...ack, reconciliation: { ...ack.reconciliation!, claimGeneration: 9 } }) },
+]) {
+  it(`ack identity: an applied running that ${c.name} starts no implementation turn and takes the stop arm`, async t => {
+    const { rig, claim } = await readopted();
+    const report = client.reportState.bind(client);
+    t.mock.method(client, "reportState", async (...args: Parameters<typeof report>) => {
+      const ack = await report(...args);
+      return args[0] === rig.runId && args[1].require_no_switch_pending === true ? c.change(ack) : ack;
+    });
+    const done = rig.runner.execute(claim);
+    assert.ok(await until(() => gates(rig.runId).length >= 1), "the gate is re-presented");
+    send(rig.runId, bound());
+    const reached = await until(() => said(rig, STOP_LINE) || rig.sdkStarts.length > 0, 8000);
+    assert.equal(rig.sdkStarts.length, 0, "no implementation turn");
+    assert.equal(reportedFailed(rig.runId), false, "no failed report");
+    assert.equal(api.s2Arrivals.filter(s => s.runId === rig.runId).length, 1, "the flagged running was sent");
+    assert.ok(reached, "the stop arm ran");
     send(rig.runId, row("cancel"));
     await settled(done, 3000);
   });
@@ -192,13 +237,14 @@ const NEW_TOKEN = ["sk-ant-oat01-", "CONFIRM-NEWTOKEN-0123456789"].join("");
 const switchOps = (runId: string) => api.applyRequests.filter(r => r.runId === runId);
 
 it("switch ii: a stamp that lands on the confirming ACK is served in place before the first turn, with no second gate", async () => {
-  const { rig, claim } = await readopted();
+  const { rig, claim, marks } = await readopted();
   api.scriptApply(rig.runId, { outcome: "applied", token: NEW_TOKEN });
   const done = rig.runner.execute(claim);
   assert.ok(await until(() => gates(rig.runId).length >= 1), "the gate is re-presented");
   api.stampAfterRunning(rig.runId, 2, "op-ii");
   send(rig.runId, bound());
   assert.ok(await until(() => rig.sdkStarts.length >= 1, 12_000), "the implementation turn started after the switch");
+  assert.deepEqual(marks[0], { switched: true, confirmed: 1, s2: 1, gates: 1 }, "at the first turn the switch was served, running confirmed once, one gate");
   assert.equal(said(rig, SWITCH_LINE), true, "the switch was served in place");
   assert.equal(switchOps(rig.runId).length, 1, "one apply");
   assert.deepEqual(confirmedBy(rig), ["settle"], "confirmed at the verdict, the stamp arrived on that ACK");
@@ -234,7 +280,7 @@ it("switch i: a stamp that lands after the approve's APPLIED and before the flag
 });
 
 it("switch iii: a switch that refuses the approve's APPLIED is served in place, then the deferred running confirms before the first turn", async t => {
-  const { rig, claim } = await readopted();
+  const { rig, claim, marks } = await readopted();
   api.scriptApply(rig.runId, { outcome: "applied", token: NEW_TOKEN });
   // The stamp lands after the approve was ACKed (taken) and before its APPLIED: only the refusal reveals it to the verdict.
   const ack = client.ackInputs.bind(client);
@@ -251,6 +297,7 @@ it("switch iii: a switch that refuses the approve's APPLIED is served in place, 
   assert.ok(await until(() => gates(rig.runId).length >= 1), "the gate is re-presented");
   const [approve] = send(rig.runId, bound());
   assert.ok(await until(() => rig.sdkStarts.length >= 1, 12_000), "the implementation turn started after the switch");
+  assert.deepEqual(marks[0], { switched: true, confirmed: 1, s2: 1, gates: 1 }, "at the first turn the switch was served, the deferred running confirmed and no second gate");
   assert.equal(said(rig, SWITCH_LINE), true, "the switch was served in place");
   assert.equal(api.isApplied(rig.runId, approve!.id), true, "the approve was applied once the switch settled");
   assert.deepEqual(confirmedBy(rig), ["loop"], "the deferred confirmation ran at the loop top");
@@ -298,7 +345,7 @@ it("switch iv: a refused approve with no switch pending anywhere is a retained s
 });
 
 it("switch v: a switch refusing the approve's APPLIED whose apply gives up (a spent signal) neither loops nor re-presents the gate", async t => {
-  const { rig, claim } = await readopted();
+  const { rig, claim, marks } = await readopted();
   api.scriptApply(rig.runId, { outcome: "not_applied", reason: "no_pending_switch" });
   const ack = client.ackInputs.bind(client);
   let stamped = false;
@@ -315,6 +362,7 @@ it("switch v: a switch refusing the approve's APPLIED whose apply gives up (a sp
   const [approve] = send(rig.runId, bound());
   const reached = await until(() => rig.sdkStarts.length >= 1 || said(rig, STOP_LINE), 12_000);
   assert.ok(reached, "the flight reached a turn or a stop");
+  assert.deepEqual(marks[0], { switched: true, confirmed: 1, s2: 1, gates: 1 }, "at the first turn the switch was served, the deferred running confirmed and no second gate");
   assert.equal(said(rig, SWITCH_LINE), true, "the switch was served in place");
   assert.equal(rig.sdkStarts.length >= 1, true, "the give-up continued the run on the old token and started its turn");
   assert.equal(api.isApplied(rig.runId, approve!.id), true, "the approve was applied after the switch gave up");
@@ -328,17 +376,126 @@ it("switch v: a switch refusing the approve's APPLIED whose apply gives up (a sp
 });
 
 it("switch vi: a stamp that arrives after the turn began is served in place without re-presenting the gate", async () => {
-  const { rig, claim } = await readopted();
+  const { rig, claim, marks } = await readopted();
   api.scriptApply(rig.runId, { outcome: "applied", token: NEW_TOKEN });
   const done = rig.runner.execute(claim);
   assert.ok(await until(() => gates(rig.runId).length >= 1), "the gate is re-presented");
   send(rig.runId, bound());
   assert.ok(await until(() => rig.sdkStarts.length >= 1, 12_000), "the implementation turn started");
+  assert.deepEqual(marks[0], { switched: false, confirmed: 1, s2: 1, gates: 1 }, "the first turn began after the one confirmed running, before any switch");
   api.requestCredentialSwitch(rig.runId, 2, "op-vi");
   assert.ok(await until(() => said(rig, SWITCH_LINE), 12_000), "the later switch was served in place");
   assert.equal(gates(rig.runId).length, 1, "no gate re-entry");
   assert.equal(api.s2Arrivals.filter(s => s.runId === rig.runId).length, 1, "the running was confirmed once");
   assert.equal(reportedFailed(rig.runId), false);
   send(rig.runId, row("cancel"));
+  await settled(done, 3000);
+});
+
+// --- the executor's admission guard, reached with a switch pending and no interrupt tripped ---------------------------------
+
+it("admission guard: a switch pending for this claim when the first turn is built, with no interrupt tripped, is served in place before any turn", async t => {
+  const { rig, claim, marks } = await readopted();
+  api.scriptApply(rig.runId, { outcome: "applied", token: NEW_TOKEN });
+  // The stamp lands on the confirming ACK as in switch ii, but the trip's aborts and interrupt are withheld until the switch is being served, so the
+  // pending op exists with nothing interrupted: only the admission guard can serve it before the turn is built.
+  const proto = SteeringChannel.prototype as unknown as Record<string, (...a: unknown[]) => unknown>;
+  for (const name of ["abortCancel", "abortLifecycle", "rejectParkedWaiters"]) {
+    const original = proto[name]!;
+    t.mock.method(proto, name, function (this: unknown, ...args: unknown[]) {
+      return said(rig, SWITCH_LINE) ? original.apply(this, args) : undefined;
+    });
+  }
+  const register = SteeringChannel.prototype.onCredentialSwitch;
+  t.mock.method(SteeringChannel.prototype, "onCredentialSwitch", function (this: SteeringChannel, cb: () => void) {
+    register.call(this, () => { if (said(rig, SWITCH_LINE)) cb(); });
+  });
+  const done = rig.runner.execute(claim);
+  assert.ok(await until(() => gates(rig.runId).length >= 1), "the gate is re-presented");
+  api.stampAfterRunning(rig.runId, 2, "op-guard");
+  send(rig.runId, bound());
+  assert.ok(await until(() => rig.sdkStarts.length >= 1, 12_000), "the implementation turn started after the switch");
+  assert.deepEqual(marks[0], { switched: true, confirmed: 1, s2: 1, gates: 1 }, "no turn was built before the switch was served");
+  assert.equal(switchOps(rig.runId).length, 1, "one apply");
+  assert.equal(reportedFailed(rig.runId), false);
+  send(rig.runId, row("cancel"));
+  await settled(done, 3000);
+});
+
+// --- the loop-top confirmation after a switch deferred it -----------------------------------------------------------------
+
+/** The switch iii flow (a stamp refuses the approve's APPLIED, the switch is served, the deferral reaches the loop top) with the
+ *  loop-top flagged running answered by `answerFor(runId)`. Returns once an arm line or an implementation start was seen. */
+async function deferredThenRefused(t: TestContext, answerFor: (runId: string) => { status: number; body: unknown }, armLine: string) {
+  const ctx = await readopted();
+  const { rig, claim } = ctx;
+  api.scriptApply(rig.runId, { outcome: "applied", token: NEW_TOKEN });
+  const ack = client.ackInputs.bind(client);
+  let stamped = false;
+  t.mock.method(client, "ackInputs", async (...args: Parameters<typeof ack>) => {
+    const receipt = await ack(...args);
+    if (!stamped && args[0] === rig.runId && receipt.active && api.inputRows(rig.runId).some(r => r.kind === "approve_plan" && args[1].includes(r.id))) {
+      stamped = true;
+      api.requestCredentialSwitch(rig.runId, 2, "op-loop");
+    }
+    return receipt;
+  });
+  api.forceNextRunningAnswer(rig.runId, answerFor(rig.runId));
+  const done = rig.runner.execute(claim);
+  assert.ok(await until(() => gates(rig.runId).length >= 1), "the gate is re-presented");
+  send(rig.runId, bound());
+  const reached = await until(() => said(rig, armLine) || rig.sdkStarts.length > 0, 12_000);
+  return { ...ctx, done, reached, stamped };
+}
+
+for (const c of [
+  { name: "a switch_pending 409", arm: "stop", line: STOP_LINE, answer: (id: string) => ({ status: 409, body: { reason: "switch_pending", run: { id, status: "claimed", hold_reason: null } } }) },
+  { name: "an untyped 409", arm: "stop", line: STOP_LINE, answer: () => ({ status: 409, body: {} }) },
+  { name: "a run parked at its wall", arm: "wall", line: WALL_LINE, answer: (id: string) => ({ status: 409, body: { applied: false, run: { id, status: "paused", hold_reason: "budget_exhausted" } } }) },
+  { name: "a cancelled run", arm: "cancelled", line: STOP_LINE, answer: (id: string) => ({ status: 409, body: { applied: false, run: { id, status: "cancelled" } } }) },
+]) {
+  it(`loop mode: after a switch deferral, ${c.name} at the loop-top running starts no turn and takes the ${c.arm} arm`, async t => {
+    const { rig, done, reached, stamped } = await deferredThenRefused(t, c.answer, c.line);
+    assert.equal(stamped, true, "the stamp refused the approve's APPLIED");
+    assert.equal(rig.sdkStarts.length, 0, "no implementation turn");
+    if (c.arm !== "cancelled") assert.equal(reportedFailed(rig.runId), false, "no failed report");
+    assert.equal(said(rig, SWITCH_LINE), true, "the switch was served in place first");
+    assert.deepEqual(confirmedBy(rig), [], "never confirmed");
+    assert.ok(reached, `the ${c.arm} arm ran`);
+    if (c.arm === "wall") assert.equal(said(rig, STOP_LINE), false, "the wall arm, not the generic stop");
+    send(rig.runId, row("cancel"));
+    await settled(done, 3000);
+  });
+}
+
+it("loop mode: a non-switch receipt failure at the loop top keeps today's failed arm and starts no turn", async t => {
+  const { rig, claim } = await readopted();
+  api.scriptApply(rig.runId, { outcome: "applied", token: NEW_TOKEN });
+  const ack = client.ackInputs.bind(client);
+  let stamped = false;
+  t.mock.method(client, "ackInputs", async (...args: Parameters<typeof ack>) => {
+    const receipt = await ack(...args);
+    if (!stamped && args[0] === rig.runId && receipt.active && api.inputRows(rig.runId).some(r => r.kind === "approve_plan" && args[1].includes(r.id))) {
+      stamped = true;
+      api.requestCredentialSwitch(rig.runId, 2, "op-loop-receipt");
+    }
+    return receipt;
+  });
+  // The settle-mode wait is refused by the stamp (a deferral); the loop-top wait then fails definitively and is not a switch.
+  const original = SteeringChannel.prototype.awaitReceiptSettlement;
+  let confirmWaits = 0;
+  t.mock.method(SteeringChannel.prototype, "awaitReceiptSettlement", function (this: SteeringChannel, ...args: Parameters<typeof original>) {
+    if (!new Error().stack?.includes("confirmApprovedRunning")) return original.apply(this, args);
+    return ++confirmWaits === 1 ? original.apply(this, args)
+      : Promise.reject(Object.assign(new Error("input receipt refused"), { name: "InputReceiptError", definitive: true }));
+  });
+  const done = rig.runner.execute(claim);
+  assert.ok(await until(() => gates(rig.runId).length >= 1), "the gate is re-presented");
+  send(rig.runId, bound());
+  const failed = await until(() => reportedFailed(rig.runId) || rig.sdkStarts.length > 0, 12_000);
+  assert.equal(rig.sdkStarts.length, 0, "no implementation turn");
+  assert.equal(said(rig, STOP_LINE), false, "not the retained recovery stop");
+  assert.equal(confirmWaits >= 2, true, "the loop-top confirmation waited on the receipt");
+  assert.ok(failed && reportedFailed(rig.runId), "today's visible failed arm");
   await settled(done, 3000);
 });

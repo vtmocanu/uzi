@@ -729,8 +729,8 @@ export class FakeApi {
     const claim = this.claimByRun.get(runId);
     if (!claim || this.reconciliationOff.has(runId) || body.claim_generation === undefined) return undefined;
     if (body.status !== "awaiting_approval" && body.status !== "running") return undefined;
-    const auto = this.autoApproveByRun.get(runId) === true;
-    if (!((claim.plan_cross_check_gated === true && !auto) || claim.plan_cross_check_required === true)) return undefined;
+    // The api's service.go sends the reconciliation for any run that is PlanCrossCheckRequired or PlanCrossCheckGated.
+    if (claim.plan_cross_check_gated !== true && claim.plan_cross_check_required !== true) return undefined;
     const real = this.gateByRun.get(runId);
     let gate: { revision: number; id?: string; digest?: string };
     if (real !== undefined && real.revision > 0) {
@@ -2613,7 +2613,7 @@ export class FakeApi {
         return send(res, 409, { run: { id: runId, status: this.rowStatusByRun.get(runId) ?? "claimed", hold_reason: null }, reason: "switch_pending" });
     }
     // Issue #4158 (opt-in, modelRetainedHandoff): the two flagged handoff reports.
-    const handoffFlag =!this.modelRetainedHandoff ? undefined
+    const handoffFlag = !this.modelRetainedHandoff ? undefined
       : body.require_no_switch_pending === true ? "S2" as const : body.require_claimed_source === true ? "S3" as const : undefined;
     if (handoffFlag !== undefined) {
       const rowStatus = this.rowStatusByRun.get(runId) ?? "claimed";

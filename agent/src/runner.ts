@@ -33535,9 +33535,8 @@ export class RunRunner {
       await steering.awaitReceiptSettlement(steering.lifecycleSignal());
     } catch (error) {
       if (this.approvedRunningSwitchDeferral(flight, error)) return "deferred";
-      // Today's arm for a definitive or uncertain receipt failure is the report that waits on it; settle keeps that arm.
-      if (mode === "settle") throw error;
-      throw this.approvedRunningStop(flight, error);
+      // Today's arm for a definitive or uncertain receipt failure is the report that waits on it; both modes keep that arm.
+      throw error;
     }
     if (steering.approveRefusedBySwitchPending()) return "deferred";
     const lifecycle = steering.lifecycleSignal();
