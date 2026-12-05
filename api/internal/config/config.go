@@ -59,6 +59,35 @@ func resolveDBMaxConns(raw, dsn string) (int32, string) {
 	return defaultDBMaxConns, "default"
 }
 
+// defaultDBMinIdleConns is the pgx pool idle floor when neither DB_MIN_IDLE_CONNS nor the
+// DATABASE_URL pool_min_idle_conns parameter sets one.
+const defaultDBMinIdleConns int32 = 2
+
+// resolveDBMinIdleConns picks the pool idle floor from raw (the DB_MIN_IDLE_CONNS value), then
+// the dsn's pool_min_idle_conns parameter, then defaultDBMinIdleConns, and reports which one won
+// ("env", "dsn", "default"). Zero is valid and disables the floor. An invalid raw value is warned
+// about once and skipped. A dsn pool_min_idle_conns that is present but not a non-negative int32
+// returns (-1, "dsn"): no override, so the store's own parse fails boot. A dsn pgconn cannot
+// parse is never logged (it holds credentials) and falls through to the default.
+func resolveDBMinIdleConns(raw, dsn string) (int32, string) {
+	raw = strings.TrimSpace(raw)
+	if raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 32); err == nil && v >= 0 {
+			return int32(v), "env"
+		}
+		slog.Warn("DB_MIN_IDLE_CONNS is not a non-negative 32-bit integer; ignoring it", "value", raw)
+	}
+	if pc, err := pgconn.ParseConfig(dsn); err == nil {
+		if p, ok := pc.RuntimeParams["pool_min_idle_conns"]; ok {
+			if v, perr := strconv.ParseInt(p, 10, 32); perr == nil && v >= 0 {
+				return int32(v), "dsn"
+			}
+			return -1, "dsn"
+		}
+	}
+	return defaultDBMinIdleConns, "default"
+}
+
 // Config holds all runtime settings derived from the environment.
 type Config struct {
 	// EvalGradingEnabled opens admission after every API and maintenance process is upgraded.
@@ -94,6 +123,13 @@ type Config struct {
 	DBMaxConns int32
 	// DBMaxConnsSource says where DBMaxConns came from: "env", "dsn" or "default".
 	DBMaxConnsSource string
+	// DBMinIdleConns is the resolved pgx pool idle floor: DB_MIN_IDLE_CONNS first, then the
+	// DATABASE_URL pool_min_idle_conns parameter, then defaultDBMinIdleConns. 0 disables the
+	// floor; -1 means "do not override" (the DSN carried an invalid pool_min_idle_conns, which
+	// the store rejects at boot).
+	DBMinIdleConns int32
+	// DBMinIdleConnsSource says where DBMinIdleConns came from: "env", "dsn" or "default".
+	DBMinIdleConnsSource string
 	// JWTSecret is the validated HS256 signing key.
 	JWTSecret []byte
 	// AuthTokenTTL is the session lifetime and cookie MaxAge.
@@ -1050,6 +1086,7 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("%s is required", dbSource)
 	}
 	cfg.DBMaxConns, cfg.DBMaxConnsSource = resolveDBMaxConns(os.Getenv("DB_MAX_CONNS"), cfg.DatabaseURL)
+	cfg.DBMinIdleConns, cfg.DBMinIdleConnsSource = resolveDBMinIdleConns(os.Getenv("DB_MIN_IDLE_CONNS"), cfg.DatabaseURL)
 
 	jwtRaw, jwtSource, err := resolveSecret("JWT_SECRET")
 	if err != nil {

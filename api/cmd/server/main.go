@@ -258,12 +258,15 @@ func run() error {
 	diskFull := dbdiskfull.New(time.Now)
 	pool, err := store.OpenPool(ctx, cfg.DatabaseURL,
 		store.WithQueryTracer(&dbdiskfull.Tracer{Signal: diskFull}),
-		store.WithMaxConns(cfg.DBMaxConns))
+		store.WithMaxConns(cfg.DBMaxConns),
+		store.WithMinIdleConns(cfg.DBMinIdleConns))
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
-	slog.Info("db pool sized", "max_conns", pool.Config().MaxConns, "source", cfg.DBMaxConnsSource)
+	slog.Info("db pool sized", "max_conns", pool.Config().MaxConns, "source", cfg.DBMaxConnsSource,
+		"min_idle_conns", pool.Config().MinIdleConns, "min_idle_conns_source", cfg.DBMinIdleConnsSource,
+		"min_idle_conns_clamped", cfg.DBMinIdleConns > pool.Config().MinIdleConns)
 
 	q := store.New(pool)
 
