@@ -1,0 +1,86 @@
+{
+  "description": "Issue #4158: the retained same-gate handoff's awaiting_approval re-presentation body. Each case maps the relevant claim fields to the exact JSON body the worker POSTs to /api/worker/runs/{id}/state. api/internal/workersvc/retained_handoff_test.go checks handoffWireReport against it and agent/test (retainedHandoffReport) checks the TypeScript builder against the same file. Milestones are carried exactly as delivered: absent stays absent, [] stays [], a list stays a list.",
+  "cases": [
+    {
+      "name": "milestones absent",
+      "claim": {
+        "claim_generation": 3,
+        "session_id": "sess-handoff",
+        "plan_md": "# Plan\n\nDo the thing.",
+        "resume_gate_presentation_id": "6f0b1f3e-0c53-4c1e-9d7e-1d2b9a1e4a01",
+        "resume_gate_presented": {
+          "required_capabilities": ["docker"],
+          "required_tools": []
+        }
+      },
+      "report": {
+        "status": "awaiting_approval",
+        "claim_generation": 3,
+        "session_id": "sess-handoff",
+        "presentation_id": "6f0b1f3e-0c53-4c1e-9d7e-1d2b9a1e4a01",
+        "plan_md": "# Plan\n\nDo the thing.",
+        "required_capabilities": ["docker"],
+        "required_tools": [],
+        "require_claimed_source": true
+      }
+    },
+    {
+      "name": "milestones empty list",
+      "claim": {
+        "claim_generation": 2,
+        "session_id": "sess-handoff",
+        "plan_md": "# Plan\n\nNo milestones.",
+        "milestones": [],
+        "resume_gate_presentation_id": "6f0b1f3e-0c53-4c1e-9d7e-1d2b9a1e4a02",
+        "resume_gate_presented": {
+          "required_capabilities": [],
+          "required_tools": ["go"],
+          "size_class": "m"
+        }
+      },
+      "report": {
+        "status": "awaiting_approval",
+        "claim_generation": 2,
+        "session_id": "sess-handoff",
+        "presentation_id": "6f0b1f3e-0c53-4c1e-9d7e-1d2b9a1e4a02",
+        "plan_md": "# Plan\n\nNo milestones.",
+        "milestones": [],
+        "required_capabilities": [],
+        "required_tools": ["go"],
+        "size_class": "m",
+        "require_claimed_source": true
+      }
+    },
+    {
+      "name": "milestones non-empty",
+      "claim": {
+        "claim_generation": 5,
+        "session_id": "sess-handoff",
+        "plan_md": "# Plan\n\nTwo steps.",
+        "milestones": [
+          { "id": "m1", "title": "First" },
+          { "id": "m2", "title": "Second" }
+        ],
+        "resume_gate_presentation_id": "6f0b1f3e-0c53-4c1e-9d7e-1d2b9a1e4a03",
+        "resume_gate_presented": {
+          "required_capabilities": ["docker", "gpu"],
+          "required_tools": ["go", "node"]
+        }
+      },
+      "report": {
+        "status": "awaiting_approval",
+        "claim_generation": 5,
+        "session_id": "sess-handoff",
+        "presentation_id": "6f0b1f3e-0c53-4c1e-9d7e-1d2b9a1e4a03",
+        "plan_md": "# Plan\n\nTwo steps.",
+        "milestones": [
+          { "id": "m1", "title": "First" },
+          { "id": "m2", "title": "Second" }
+        ],
+        "required_capabilities": ["docker", "gpu"],
+        "required_tools": ["go", "node"],
+        "require_claimed_source": true
+      }
+    }
+  ]
+}

@@ -12,6 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { MaintenanceBudget } from "../src/maintenance-budget.js";
 import { RequestError } from "../src/client.js";
+import { CustodyFenceRefusal } from "../src/custody-authority.js";
 import { RecoveryClosureLimitError } from "../src/recovery-closure.js";
 import {
   PREDECESSOR_REFUSAL_CLASSES, PredecessorAuthorityLost, RecoveryCoordinator, canonicalJson, classifyPredecessorRefusal,
@@ -1201,6 +1202,18 @@ it("an exhausted shared decoded-closure budget is an ordinary skip under the pre
     const outcome = await ordinary.coordinator.operateFrozenInventory({ record: ordinary.record, barePath: ordinary.context.barePath, defaultBranch: "main" });
     assert.notEqual(outcome.reason, "predecessor_decoded_budget");
   } finally { await ordinary.close(); }
+});
+
+it("a custody-fenced predecessor FINAL is an ordinary unmet, never a latched integrity failure (issue #4158)", async () => {
+  const h = await harness();
+  try {
+    (h.coordinator as unknown as { client: { releaseRecoveryCustody: unknown } }).client.releaseRecoveryCustody =
+      async () => { throw new CustodyFenceRefusal(RUN, 7, 8); };
+    const outcome = await h.operate();
+    assert.notEqual(outcome.held, "acked");
+    assert.equal(outcome.predecessor, undefined, "ordinary skip: the runner's pass is not stopped with integrity:custody_fence");
+    assert.equal(h.s.releases.length, 0, "no POST was sent");
+  } finally { await h.close(); }
 });
 
 for (const [name, binding] of [

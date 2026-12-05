@@ -1029,6 +1029,12 @@ export class Worker {
           // UNCONDITIONALLY: the new report fields themselves are sent only when the api's register
           // response advertises the gate_revision_v1 feature, so an older api never sees them.
           "gate_revision_v1",
+          // Issue #4158: this image can re-present an unchanged retained gate and report `running`
+          // only after a durable approval (retained-handoff.ts, the single-send client branch).
+          // Advertised UNCONDITIONALLY: the api sends `resume_gate_retainable` and accepts the
+          // require_no_switch_pending / require_claimed_source flags only for a worker advertising
+          // this, and the worker acts only on a claim carrying an explicit true.
+          "retained_gate_handoff_v1",
           // Issue #1423: this image stamps claim_generation and advice_run_id on its advice POSTs
           // (/review and /task-review). Advertised UNCONDITIONALLY: the api refuses an unstamped
           // advice post only from a worker advertising this, never on credential_switch_v1, which

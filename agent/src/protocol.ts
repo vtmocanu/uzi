@@ -2253,6 +2253,10 @@ export interface ClaimResponse extends ClaimMemoryState {
    *  re-presentation sends exactly these instead of a fresh toolchain detection, so a reclaimed
    *  worker never re-sends different requirements and conflicts. */
   resume_gate_presented?: GatePresentedRequirements;
+  /** Issue #4158 (S1): a SERVER-PROVEN fact that the gate this claim re-presents is retainable by
+   *  the same-gate handoff (sent only to a worker advertising `retained_gate_handoff_v1`). Never
+   *  inferred from other resume fields; the worker sends the handoff report only on exactly `true`. */
+  resume_gate_retainable?: boolean;
   /** PRD #1798 D9 step 2: the existing PR's description record (Go:
    *  workersvc.ClaimPayload.PrDescription, `json:"pr_description,omitempty"`). Present for a
    *  PR-producing run whose PR already exists (an mr_rework run, a run whose completion recorded
@@ -3232,6 +3236,14 @@ export interface StateRequest {
     published_head: string;
     non_closing: boolean;
   };
+  /** Issue #4158 (S2): on the handoff's `running` report, asks the api to refuse (409
+   *  `switch_pending`) while a credential switch is pending at this generation. Only the literal
+   *  `true`; the client sends it exactly alone (see WorkerClient.reportState). */
+  require_no_switch_pending?: true;
+  /** Issue #4158 (S3): on the handoff's `awaiting_approval` re-presentation, asks the api to admit
+   *  it only from a still-`claimed` source (409 `retained_handoff_refused` otherwise). Only the
+   *  literal `true`. */
+  require_claimed_source?: true;
   /** Required for an opted-in autopilot plan write; server-computed at submission. */
   candidate_digest?: string;
   /** PRD #1230 M4 (dormant): the autopilot coverage-park reason on a semantic awaiting_approval

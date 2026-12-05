@@ -144,6 +144,6 @@ legacy same-incarnation execution.
 - #3644 / ADR-1783: already accurate as eligible independent verified-pin restore with two-source guards; no new restore authority.
 - #4177 / #4254: already accurate as reused detail/remediation guards; secret-remediation refusal remains separate.
 - #3831: already accurate as the unaffected bare-writer exclusion boundary.
-- #4158: positive declined-end classification is covered here; the broader issue remains open.
+- #4158: positive declined-end classification is covered here; the broader issue remains open. The retained same-gate handoff is a separate, partial change described in [ADR-1795](1795-gate-revision-bound-verdicts.md#amendment-2026-12-01-retained-same-gate-handoff-4158-partial); it adds no source-end classification.
 
 These are implementation-scope dispositions, not remote issue-closing claims.

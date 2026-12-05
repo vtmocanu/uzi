@@ -536,3 +536,21 @@ func TestFilterProtocol_KeepsCodexPhaseModelsV1(t *testing.T) {
 		t.Errorf("SelfReportable(%q) = %v, want empty", CodexPhaseModelsV1, got)
 	}
 }
+
+// TestFilterProtocol_KeepsRetainedGateHandoffV1 pins issue #4158: retained_gate_handoff_v1
+// survives registration, is not a scheduler capability, and orders after gate_revision_v1.
+func TestFilterProtocol_KeepsRetainedGateHandoffV1(t *testing.T) {
+	want := []string{GateRevisionV1, RetainedGateHandoffV1}
+	if got := FilterProtocol([]string{RetainedGateHandoffV1, GateRevisionV1}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("FilterProtocol = %v, want %v", got, want)
+	}
+	if got := Filter([]string{RetainedGateHandoffV1}); len(got) != 0 {
+		t.Fatalf("Filter(%q) = %v, want empty (a protocol cap must not be a scheduler cap)", RetainedGateHandoffV1, got)
+	}
+	if got := SelfReportable([]string{RetainedGateHandoffV1}); len(got) != 0 {
+		t.Fatalf("SelfReportable(%q) = %v, want empty", RetainedGateHandoffV1, got)
+	}
+	if RetainedGateHandoffV1 != "retained_gate_handoff_v1" {
+		t.Fatalf("token = %q", RetainedGateHandoffV1)
+	}
+}

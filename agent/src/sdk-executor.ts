@@ -1008,6 +1008,8 @@ export class SdkExecutor implements Executor {
   /** Issue #1604: see Executor.resumesAtGate — the plan gate reads a resumed claim's pending
    *  inputs (takeResumedGateEvent) and re-presents an awaiting_approval claim's plan. */
   readonly resumesAtGate = true;
+  /** Issue #4158: run() takes RunContext.resumedGateVerdict as the resumed gate's verdict (see Executor). */
+  readonly consumesResumedGateVerdict = true;
   private readonly timeoutNow?: () => number;
   private readonly queryFn: SdkQueryFn;
   private readonly spawn: (opts: SpawnOptions) => { pid?: number };
@@ -2788,7 +2790,9 @@ export class SdkExecutor implements Executor {
           candidateMilestones = ctx.frozenMilestones ?? undefined;
           gateMilestones = candidateMilestones;
         } else if (resumeAtGate) {
-          ctx.emit({
+          // Issue #4158: a retained same-gate handoff already re-presented this gate and took its approve, so no
+          // "re-presenting" status is emitted: nothing is re-presented here.
+          if (ctx.resumedGateVerdict === undefined) ctx.emit({
             kind: "status",
             agent: "worker",
             payload: {
@@ -2871,7 +2875,15 @@ export class SdkExecutor implements Executor {
         // already offered, and the revise enters the revision loop directly.
         let verdict: PlanVerdict;
         if (resumedRevise) verdict = resumedRevise;
-        else {
+        else if (resumeAtGate && ctx.resumedGateVerdict !== undefined) {
+          // Issue #4158: the gate was already settled by the runner's retained handoff: no gatePlan, no presentation.
+          verdict = ctx.resumedGateVerdict;
+          ctx.emit({
+            kind: "status",
+            agent: "worker",
+            payload: { text: "the re-presented plan was approved — implementing it" },
+          });
+        } else {
           const onPlanPersisted = this.beginPlanSummary(ctx, prdInputP);
           const g0 = await this.runThroughSwitch(ctx, state, () =>
             ctx.gatePlan!(approvedPlan, gateMilestones, onPlanPersisted, undefined, semanticSubmission),

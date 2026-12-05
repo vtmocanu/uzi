@@ -7,6 +7,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { MaintenanceBudget } from "../src/maintenance-budget.js";
 import { prepareFrozenHeld, type HeldGit } from "../src/frozen-held.js";
+import { CustodyFenceRefusal } from "../src/custody-authority.js";
 import { RecoveryCoordinator } from "../src/recovery.js";
 import { nullLogger } from "./helpers.js";
 
@@ -244,4 +245,29 @@ it("#4140 R0 cancellation observed during preparation activates the attempt's ow
       assert.equal(MaintenanceBudget.current(), activated, "the attempt's own budget is now active");
     });
   } finally { activated?.dispose(); }
+});
+
+it("issue #4158: a custody-fenced unadopted release ends retained with no retry", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "custody-unadopted-"));
+  let releases = 0;
+  try {
+    const coordinator = new RecoveryCoordinator({ ...NO_SCAN_NEEDLES,
+      recoveryRoot: root, workerToken: "fixture", log: nullLogger(),
+      client: {
+        hasFeature: () => true,
+        listRecoveryHolds: async () => ({ run_id: "run", holds: [{
+          hold_id: "hold", generation: 1, inventory_guarded: true,
+        }] }),
+        releaseRecoveryCustody: async () => { releases++; throw new CustodyFenceRefusal("run", 1, 2); },
+      } as never,
+      git: {} as never, unadoptedSettleRetryDelaysMs: [1, 1, 1],
+    });
+    const result = await coordinator.settleUnadoptedGuardedGeneration({
+      runId: "run", generation: 1, barePath: path.join(root, "absent-bare"),
+    });
+    assert.equal(result, "retained");
+    assert.equal(releases, 1, "a definite refusal is never retried");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });

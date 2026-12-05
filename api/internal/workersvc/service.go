@@ -4498,6 +4498,17 @@ type StateRequest struct {
 	SupersededRevisionInputIDs []int64                         `json:"superseded_revision_input_ids,omitempty"`
 	// RequireRunning fences a question write against a flight that has already parked.
 	RequireRunning bool `json:"require_running,omitempty"`
+	// RequireNoSwitchPending (issue #4158, feature retained_gate_handoff_v1) fences a `running`
+	// report against a pending credential switch at the claim's generation: under the run-row lock a
+	// pending stamp answers ErrRunningSwitchPending and writes nothing. Valid only as the exact
+	// retained-handoff running report (see validateRetainedHandoffShape).
+	RequireNoSwitchPending bool `json:"require_no_switch_pending,omitempty"`
+	// RequireClaimedSource (issue #4158, feature retained_gate_handoff_v1) makes an awaiting_approval
+	// report a retain-only re-presentation: it is admitted only from a `claimed` run, or as the exact
+	// retry of its own lost ACK, and any other source answers ErrRetainedHandoffRefused with no
+	// write and no refusal count. Either flag on an eval-trial run is refused with
+	// ErrRetainedHandoffShape (400) before the trial state machine sees the report.
+	RequireClaimedSource bool `json:"require_claimed_source,omitempty"`
 	// CompletionFinalHead is the durably delivered final SHA, negotiated separately from permits.
 	CompletionFinalHead *string `json:"completion_final_head,omitempty"`
 	State               string  `json:"status"` // running|awaiting_approval|awaiting_input|awaiting_followup|limit_wait|recovery_wait|paused|pause_failed|credential_switch|credential_switch_failed|credential_switch_held|credential_switch_hold_settled|credential_switch_uncertain|codex_switch_stopped|clarification_settled|completed|failed
@@ -4951,6 +4962,11 @@ func (s *Service) setState(ctx context.Context, wkr store.Worker, runID uuid.UUI
 
 // setStateWithTx receives the actual parent transaction only from the claim-locked facade.
 func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uuid.UUID, req StateRequest, gateRevisionOut *int64, reconciliationOut **LeadReconciliation, holdReceiptOut **PublicationHoldReceipt, parentTx pgx.Tx) (run store.Run, applied bool, err error) {
+	// Issue #4158: the retained-handoff flags are shape-checked before anything else, for every run
+	// kind, so no later branch (the eval-trial route included) can act on a malformed flagged report.
+	if err := validateRetainedHandoffShape(wkr, req); err != nil {
+		return store.Run{}, false, err
+	}
 	if req.State == stateCodexSwitchStopped {
 		return s.stopCodexSwitch(ctx, wkr, runID, req)
 	}
@@ -5037,6 +5053,12 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		return store.Run{}, false, ErrInvalidState
 	}
 	if owned.Kind == runkind.EvalTrial {
+		// Issue #4158: an eval trial never takes the retained handoff, so any flagged report is
+		// refused here as a shape violation (400) with no write, before setEvalTrialState could
+		// ignore the fence flags.
+		if req.RequireClaimedSource || req.RequireNoSwitchPending {
+			return owned, false, ErrRetainedHandoffShape
+		}
 		return s.setEvalTrialState(ctx, wkr, owned, req)
 	}
 
@@ -5315,7 +5337,7 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	if req.ClaimGeneration == nil && stateUsesForUpdateFence(req.State, owned) && owned.ClaimReleasedAt.Valid {
 		return owned, false, ErrStaleClaim
 	}
-	if (req.ClaimGeneration != nil || s.txBeginner != nil) && (req.RequireRunning || stateUsesForUpdateFence(req.State, owned)) {
+	if (req.ClaimGeneration != nil || s.txBeginner != nil) && (req.RequireRunning || req.RequireNoSwitchPending || req.RequireClaimedSource || stateUsesForUpdateFence(req.State, owned)) {
 		if s.txBeginner == nil {
 			return store.Run{}, false, fmt.Errorf("state fence unavailable: no tx beginner wired for run %s", runID)
 		}
@@ -5420,6 +5442,13 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			if deadline != nil && !s.now().Before(*deadline) {
 				return locked, false, ErrRunWallExpired
 			}
+		}
+		// Issue #4158 S2: a flagged running report is refused while a credential switch is pending at
+		// this claim's generation. The row lock serializes this read with StampHeldCredentialSwitch, so
+		// the stamp is either visible here or lands after this report applied. The error rolls the
+		// fence back: nothing is written.
+		if req.RequireNoSwitchPending && PendingCredentialSwitchSignal(locked) != nil {
+			return locked, false, ErrRunningSwitchPending
 		}
 		// Locked and current: the arms below mutate through the tx, and the lock is held
 		// until the post-mutation commit, so no ClaimRun/release can interleave. Use the
@@ -5691,7 +5720,6 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		// same report (PRD #84 M4 4b): it is clamped to the {s,m,l} vocabulary and passed
 		// as an absent-safe pgtype.Text, so an off-vocabulary or absent value is an invalid
 		// (SQL NULL) param the query's COALESCE keeps out of the column.
-		inferredCaps, inferredTools, sizeClass := inferredRequirementParams(req)
 		if owned.PlanCrossCheckRequired || owned.PlanCrossCheckGated {
 			if req.ClaimGeneration == nil {
 				if !legacyGatedReport || owned.PlanCrossCheckRequired || !gatedServerGateReason(owned, wkr, req).Valid ||
@@ -5708,43 +5736,17 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		} else if req.PlanCrossCheckGateReason != nil || req.PlanCrossCheckDiffRefusal != "" || req.PlanCrossCheckRefusal != "" {
 			return owned, false, ErrInvalidState
 		}
-		approvalParams := store.SetRunAwaitingApprovalParams{
-			PlanCrossCheckGateReason:  pgconv.TextPtr(req.PlanCrossCheckGateReason),
-			PlanCrossCheckDiffRefusal: pgconv.TextOrNull(req.PlanCrossCheckDiffRefusal),
-			ClaimGeneration:           pgconv.Int8Ptr(stateClaimGeneration),
-			PlanMd:                    stripNULParam(req.PlanMd), SessionID: sessionID, ID: runID, WorkerID: pgconv.UUID(wkr.ID),
-			// Issue #1626: an interlocked run's FIRST plan-bearing report with no milestones is the
-			// explicit `[]` (planMilestonesParam), so the approve freeze builds a criteria:[]
-			// contract. `owned` predates this report's plan_md write, which is what lets
-			// planMilestonesParam tell a first report (stored plan_md NULL) from a later one. A
-			// milestone-less re-presentation of the SAME plan (a gate reclaim) keeps a stored
-			// candidate unchanged, a revise round with a DIFFERENT plan and no milestones resets a
-			// non-empty candidate to `[]` (no superseded criteria freeze), and after a REJECTED list
-			// (stored candidate NULL beside a stored plan_md) it stays NULL: nothing freezes and the
-			// run holds at finalize.
-			MilestonesCandidate:         reportPlanMilestonesParam(owned, req),
-			InferredCapabilities:        inferredCaps,
-			CapabilityInferenceEvidence: capabilityEvidenceParam(req),
-			InferredTools:               inferredTools,
-			SizeClass:                   sizeClass,
-			PlanChangedFiles:            planChangedFilesParam(req.PlanChangedFiles),
-		}
 		// PRD #1795 M1: classify the report under the run-row lock BEFORE any write (see
 		// gate_revision.go). The effective presented payload is computed in Go, so a conflict
-		// needs no trial write.
-		var semanticPresentation *apitypes.SemanticGatePresentation
-		if txq, ok := q.(*store.Queries); ok {
-			semanticPresentation, err = semanticGateReport(ctx, txq, owned, req)
-			if err != nil {
-				return owned, false, err
-			}
+		// needs no trial write. awaitingApprovalGateFields builds the SetRunAwaitingApproval
+		// parameters and the presented-payload inputs; the retained-handoff claim probe (issue
+		// #4158) calls the same function, so the two cannot drift.
+		var gate awaitingApprovalGate
+		gate, err = awaitingApprovalGateFields(ctx, q, owned, wkr, req, stateClaimGeneration, sessionID, runID)
+		if err != nil {
+			return owned, false, err
 		}
-		if owned.PlanCrossCheckGated {
-			// PRD #3708: set only after validation. The digest binds a "passed" gate to the
-			// exact candidate the checker approved; both are inputs, never grants.
-			approvalParams.ServerGateReason = gatedServerGateReason(owned, wkr, req)
-			bindGatedAwaitingApproval(owned, req, semanticPresentation != nil, &approvalParams)
-		}
+		approvalParams := gate.params
 		decision := gateDecision{class: gateClassUntracked}
 		if gateTracked && fenceTx != nil {
 			var witnessWorker *uuid.UUID
@@ -5755,28 +5757,21 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 				id := wkr.ID
 				witnessWorker = &id
 			}
-			decision, err = classifyGateReport(ctx, q, owned, req, gateReportFields{
-				semantic:          semanticPresentation,
-				checkpointWitness: req.GateCheckpointWitness,
-				witnessWorkerID:   witnessWorker,
-				witnessClaimGeneration: func() *int64 {
-					if witnessWorker != nil {
-						return req.ClaimGeneration
-					}
-					return nil
-				}(),
-				planMd:             approvalParams.PlanMd,
-				milestones:         approvalParams.MilestonesCandidate,
-				milestonesReported: req.Milestones != nil,
-				// approvalParams, not the pre-bind inferred values: for a gated run
-				// bindGatedAwaitingApproval rewrote them, and SetRunAwaitingApproval writes
-				// those, so the presented payload must describe the same requirements.
-				caps:      approvalParams.InferredCapabilities,
-				tools:     approvalParams.InferredTools,
-				sizeClass: approvalParams.SizeClass,
-			})
+			fields := gate.fields
+			fields.checkpointWitness = req.GateCheckpointWitness
+			fields.witnessWorkerID = witnessWorker
+			if witnessWorker != nil {
+				fields.witnessClaimGeneration = req.ClaimGeneration
+			}
+			decision, err = classifyGateReport(ctx, q, owned, req, fields)
 			if err != nil {
 				return store.Run{}, false, err
+			}
+		}
+		// Issue #4158 S3: the retain-only fence, before any refusal accounting or write.
+		if req.RequireClaimedSource {
+			if err := admitRetainedHandoff(owned, req, gateTracked && fenceTx != nil, decision); err != nil {
+				return owned, false, err
 			}
 		}
 		if req.ExpectedGateRevision != nil && decision.class == gateClassDeclined {

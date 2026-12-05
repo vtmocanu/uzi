@@ -260,7 +260,7 @@ Scope: Claude runs with the worker memory guard on, at a parked human plan gate.
 
 ### Residuals
 
-1. The fail-closed `CredentialSwitchRetainedStop("unconfirmed")` exit leaves the run non-terminal and requeueable. On a gated cross-check run, its reclaim meets #4158's `claimed` loop until #4158 lands. Today's untagged path ends in the same retained stop through the D8 409, so this is not a regression. That behaviour is cited from the issue and is not verified by these tests.
+1. The fail-closed `CredentialSwitchRetainedStop("unconfirmed")` exit leaves the run non-terminal and requeueable. On a gated cross-check run, its reclaim met #4158's `claimed` loop. The retained same-gate handoff ([ADR-1795](1795-gate-revision-bound-verdicts.md#amendment-2026-12-01-retained-same-gate-handoff-4158-partial)) now covers the plain unapproved case (re-present the same gate, wait for a durable approve, then `running`); a credential switch or revise at that gate is still a custody stop there, so switch serving at the handoff is not built and #4158 stays open for it. Today's untagged path ends in the same retained stop through the D8 409, so this is not a regression. That behaviour is cited from the issue and is not verified by these tests.
 2. A non-negotiated (v1) worker inside the extended window now fails closed instead of releasing, consistent with #4807.
 3. A now pause routed at the implement-turn site shows `completed: 0` in the paused feed line. This is display only.
 4. A milestone pause that coincides with a tagged receipt signal is classified fail-closed. That is safe and costs only availability; it is a follow-up.

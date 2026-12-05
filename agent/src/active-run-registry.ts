@@ -243,6 +243,13 @@ export class ActiveRunRegistry {
     return entry !== undefined && !entry.policyPendingOnly;
   }
 
+  /** Issue #4158: the registration token of the run's CURRENT live entry (undefined when there is none or it is
+   *  pending-only). The custody authority's identity proof compares a flight's own token against it. */
+  currentRegistrationToken(runId: string): symbol | undefined {
+    const entry = this.runs.get(runId);
+    return entry !== undefined && !entry.policyPendingOnly ? entry.registrationToken : undefined;
+  }
+
   /**
    * PRD #1391 Run B M4 — the PRODUCTION claim-loop gate (D7): whether the pending terminal set
    * exceeds what the api will lease (`pending_overflow`). While true, #1390's claim exclusion closes
