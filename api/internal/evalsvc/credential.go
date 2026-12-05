@@ -105,8 +105,9 @@ func (s *Service) freezeCandidate(ctx context.Context, q *store.Queries, ownerID
 // freezeSelectedOperatorCandidate freezes the owner's selected Claude source when it is an organization-funded
 // definition. Like the run freeze, the lock reads by the selection's identity with no grant term, and the grant,
 // key and destination facts the candidate keeps come from the separate re-read after it. Unlike the run freeze,
-// which answers every unusable reason with a typed refusal, an eval reads not granted or missing as an unknown
-// definition (the opaque 404) and any other unusable reason as an unavailable credential.
+// which answers every unusable reason with a 409 provider_source_unusable carrying the reason, an eval reads not
+// granted or missing as an unknown definition (the opaque 404) and any other unusable reason as an unavailable
+// credential.
 func (s *Service) freezeSelectedOperatorCandidate(ctx context.Context, q *store.Queries, ownerID uuid.UUID, c Candidate, id uuid.UUID) (store.CreateEvalCandidateParams, error) {
 	frozen := candidateParams(c)
 	if _, err := q.LockSelectedProviderForFreeze(ctx, store.LockSelectedProviderForFreezeParams{UserID: ownerID, Engine: providers.EngineClaude}); err != nil {
@@ -153,11 +154,11 @@ func (s *Service) freezeSelectedOperatorCandidate(ctx context.Context, q *store.
 // first and only gates: a caller who is not granted is refused as an unknown definition before the definition
 // lock, so it never waits behind an administrator's in-flight edit. The definition lock then waits for any edit,
 // revoke or key write to finish; its own post-wait row supplies the current revision and the retirement, and
-// every other fact the freeze keeps comes from statements after it: the grant first (so every ungranted variant
-// reads as an unknown definition, whatever else is wrong with it), then retirement, the key's identity and
-// enablement, and the current revision's profile. The revision is kept because the definition lock, held to
-// commit, stops an edit from making it non-current before the candidate row that references it commits; the
-// revision read's FOR KEY SHARE only covers a prune that got there first.
+// every other fact the freeze keeps comes from statements after it. The checks run in this order: the grant
+// first (so every ungranted variant reads as an unknown definition, whatever else is wrong with it), then the
+// retirement, the key's identity and enablement, and the current revision's profile. The revision is kept
+// because the definition lock, held to commit, stops an edit from making it non-current before the candidate
+// row that references it commits (a prune deletes only non-current, unreferenced revisions).
 func (s *Service) freezeOperatorCandidate(ctx context.Context, q *store.Queries, ownerID uuid.UUID, c Candidate, id uuid.UUID) (store.CreateEvalCandidateParams, error) {
 	frozen := candidateParams(c)
 	visible, err := q.GetVisibleProviderForUse(ctx, store.GetVisibleProviderForUseParams{ID: id, UserID: ownerID})
