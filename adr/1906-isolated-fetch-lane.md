@@ -188,8 +188,8 @@ to drop direct model egress, and the `providerHosts` Allows with it.
     host's addresses. The model host has its own Allow, independent of
     `providerHosts`, and another allowed name on a shared resolved address
     admits the same traffic, because Allows are enforced per resolved address.
-    Revocation needs every admission path removed. Cancelling the job is the
-    immediate stop for a running one. An image-only rollback of the api to a
+    Revocation needs every admission path removed. Cancelling a running job asks its
+    worker to stop; the stop takes effect when the worker applies the cancel. An image-only rollback of the api to a
     release from before M3 fails closed: a queued provider site-list job fails
     terminally at its next claim (`credential unavailable:
     provider_lane_unsupported`), and a create gets 409 `provider_lane_unsupported`.
