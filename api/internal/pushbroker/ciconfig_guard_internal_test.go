@@ -84,6 +84,13 @@ func TestCIConfigTreeGuardPathCases(t *testing.T) {
 	}
 	def := with(wf("ci.yml", "v1"))
 
+	t.Run("modified floor file", func(t *testing.T) {
+		err := guard(t, b, with(wf("ci.yml", "v2")), def, floorGlobs...)
+		if !errors.Is(err, ErrCIConfigPathChanged) || !errors.Is(err, ErrCIConfigGuard) {
+			t.Fatalf("err = %v, want a protected-path mismatch and ErrCIConfigGuard", err)
+		}
+	})
+
 	cases := []struct {
 		name    string
 		cand    plumbing.Hash
@@ -91,7 +98,6 @@ func TestCIConfigTreeGuardPathCases(t *testing.T) {
 		refused bool
 	}{
 		{"identical trees", def, floorGlobs, false},
-		{"modified floor file", with(wf("ci.yml", "v2")), floorGlobs, true},
 		{"added floor file", with(wf("ci.yml", "v1"), file(".gitlab-ci.yml", "x")), floorGlobs, true},
 		{"deleted floor file", b.tree(base...), floorGlobs, true},
 		{"rename out of protected dir", with(b.dir(".github", b.dir("workflows"))), floorGlobs, true},

@@ -146,6 +146,13 @@ func TestPublicationReleasesExhaustedPreparationLiveDB(t *testing.T) {
 			wantRoutes:     1,
 			wantRelease:    "ref_prepare_failed",
 		}},
+		{"fourth snapshot POST omits requested commit", publicationRefPreparation{
+			snapshot:         publicationUploadFault{count: 3, status: http.StatusBadGateway},
+			omitFourthCommit: true,
+			want:             publicationRefRequests{uploadDiscoveries: 8, snapshotPosts: 4},
+			wantRoutes:       1,
+			wantRelease:      "ref_prepare_failed",
+		}},
 		{"fourth attempt cannot fit", publicationRefPreparation{
 			discovery:     publicationUploadFault{count: 3, status: http.StatusServiceUnavailable},
 			parentTimeout: 46 * time.Second,
@@ -203,6 +210,7 @@ type publicationRefScenario struct {
 type publicationRefPreparation struct {
 	discovery, snapshot publicationUploadFault
 	fourthSnapshot      publicationUploadFault
+	omitFourthCommit    bool
 	changeWorkflow      bool
 	stallFourth         bool
 	parentTimeout       time.Duration
@@ -310,6 +318,10 @@ func testPublicationRefDiscovery(t *testing.T, scenario publicationRefScenario) 
 		t.Fatal(err)
 	}
 
+	var emptySnapshotPack []byte
+	if preparation != nil && preparation.omitFourthCommit {
+		emptySnapshotPack = inWork("", "pack-objects", "--stdout")
+	}
 	var discoveries, updates, uploadDiscoveries, snapshotPosts atomic.Int32
 	var failReadback atomic.Bool
 	stallCanceled := make(chan time.Time, 1)
@@ -351,6 +363,13 @@ func testPublicationRefDiscovery(t *testing.T, scenario publicationRefScenario) 
 					return
 				}
 				if n == 4 && preparation.fourthSnapshot.respond(w, 1) {
+					return
+				}
+				if n == 4 && preparation.omitFourthCommit {
+					w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+					// Empty shallow update, NAK, then a valid pack with zero objects.
+					_, _ = io.WriteString(w, "00000008NAK\n")
+					_, _ = w.Write(emptySnapshotPack)
 					return
 				}
 				if preparation.stallFourth && n == 4 {

@@ -71,8 +71,8 @@ var (
 	ErrEvalForeignTip    = errors.New("pushbroker: eval ref has a different tip")
 )
 
-// ErrEvalSnapshotRead marks failures fetching a pinned or live snapshot for
-// the eval CI-config guard.
+// ErrEvalSnapshotRead marks unavailable or incomplete snapshots for the eval
+// CI-config guard.
 var ErrEvalSnapshotRead = errors.New("pushbroker: eval snapshot read failed")
 
 func validEvalEndpoint(url string) bool {
@@ -123,7 +123,7 @@ func PrepareEvalCreate(ctx context.Context, o EvalCreateOptions) (*PreparedEvalC
 	}
 	baseCommit, err := object.GetCommit(baseObjects, base)
 	if err != nil {
-		return nil, errors.Join(ErrCIConfigGuard, ErrSourceMissing)
+		return nil, errors.Join(ErrCIConfigGuard, ErrEvalSnapshotRead, ErrSourceMissing)
 	}
 	candidate, err := evalartifact.VerifyPublication(ctx, evalartifact.Publication{
 		BaseSHA: o.BaseSHA, TreeSHA: o.TreeSHA, NeutralSHA: o.NeutralSHA, Patch: o.Patch, Pack: pack, PAT: o.PAT,
@@ -143,7 +143,7 @@ func PrepareEvalCreate(ctx context.Context, o EvalCreateOptions) (*PreparedEvalC
 		}
 		liveCommit, err := object.GetCommit(liveObjects, live)
 		if err != nil {
-			return nil, errors.Join(ErrCIConfigGuard, ErrSourceMissing)
+			return nil, errors.Join(ErrCIConfigGuard, ErrEvalSnapshotRead, ErrSourceMissing)
 		}
 		if err := ciConfigTreeGuard(ctx, evalObjectFallback{EncodedObjectStorer: combined, secondary: liveObjects}, tree, liveCommit.TreeHash, match); err != nil {
 			return nil, err
