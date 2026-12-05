@@ -119,7 +119,8 @@ func pinJSONShapeLegacy(t *testing.T) {
 // does not admit (neither user_key nor operator_key) is refused as a binding error before any query runs, so
 // its key id never reaches a lookup. The nil queries handle proves no statement is issued on the way to the
 // refusal: a regression that routes an unknown mode into a provider arm would dereference it, and the recover
-// turns that into a named failure; one that merely stops refusing fails the ErrCredentialBinding check. A random mode sits beside the named one so that a deny-list of two literals cannot pass.
+// turns that into a named failure; one that merely stops refusing fails the ErrCredentialBinding check. A
+// random mode sits beside the named one so that a deny-list of two literals cannot pass.
 func TestValidateFrozenReviewerRefusesUnadmittedModes(t *testing.T) {
 	provider, custody := uuid.New(), uuid.New()
 	revision, keyRev := int32(1), int64(3)
