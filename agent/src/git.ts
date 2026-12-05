@@ -1782,12 +1782,6 @@ export interface BoundedRead {
 // descendant-of-P parents would stall the run's own finalize. 8 is a safe headroom over 2.
 const BRIDGE_MAX_EXTRA_PARENTS = 8;
 
-// PRD #51 M3 — (b) separate-runner-clone: the worker-side tracking-ref namespace the
-// worker's fetch-back writes the agent branch into. Deliberately NOT refs/heads/* (B2
-// invariant 2: the runner's branch is admitted only into a demarcated worker-side
-// tracking namespace, never commingled with the bare's heads); pushBranch then pushes
-// FROM this ref to origin's refs/heads/<branch>. The worker owns its bare, so this ref
-// is worker-controlled and read only by worker-side git on gitEnv.
 /** issue #5042 — a sorted index of commit object ids (20-byte entries) with binary-search lookup. */
 export interface CommitObjectIndex {
   readonly size: number;
@@ -1820,6 +1814,12 @@ function makeCommitObjectIndex(sorted: Buffer): CommitObjectIndex {
   };
 }
 
+// PRD #51 M3 — (b) separate-runner-clone: the worker-side tracking-ref namespace the
+// worker's fetch-back writes the agent branch into. Deliberately NOT refs/heads/* (B2
+// invariant 2: the runner's branch is admitted only into a demarcated worker-side
+// tracking namespace, never commingled with the bare's heads); pushBranch then pushes
+// FROM this ref to origin's refs/heads/<branch>. The worker owns its bare, so this ref
+// is worker-controlled and read only by worker-side git on gitEnv.
 const RUNNER_TRACKING_PREFIX = "refs/uzi-runner/";
 export function runnerTrackingRef(branch: string): string {
   return `${RUNNER_TRACKING_PREFIX}${branch}`;
@@ -24412,10 +24412,11 @@ export class GitCache {
    * issue #5042 — the commit messages of the not-yet-uploaded range of a checkpoint tip: commits
    * reachable from `tip` and from neither the default ref nor any of `excludes`. Same hardened read
    * as {@link publishedCommitMessages}. Excludes that are not 40-hex or do not resolve to a commit
-   * are dropped (which only widens the range). Every git read is bounded by `deadlineAt`, and
-   * `signal` plus the deadline are checked before each raw commit read. Returns null on any failure
-   * or a missed deadline (callers treat null as "could not read"); a checkpoint-boundary failure and
-   * an abort are rethrown.
+   * are dropped (which only widens the range). EVERY git read here (the default-branch lookup, each
+   * exclude's resolution, the log and each raw commit read) runs in the hardened env with a timeout
+   * of the time left to `deadlineAt`, and `signal` plus the deadline are checked before each one.
+   * Returns null on any failure or a missed deadline (callers treat null as "could not read"); a
+   * checkpoint-boundary failure and an abort are rethrown.
    */
   async closingScanMessages(
     barePath: string,
@@ -24426,15 +24427,14 @@ export class GitCache {
     try {
       if (!SHA40_RE.test(tip)) return null;
       this.assertScanBudget(opts);
-      const baseRef = await this.defaultBranchRef(barePath);
+      const baseSha = await this.budgetedDefaultBase(barePath, opts);
       const kept: string[] = [];
       for (const x of new Set(excludes)) {
-        this.assertScanBudget(opts);
-        if (SHA40_RE.test(x) && await this.revParse(barePath, `${x}^{commit}`) === x) kept.push(x);
+        if (SHA40_RE.test(x) && await this.budgetedResolveCommit(barePath, x, opts) === x) kept.push(x);
       }
       return await this.readCommitMessages(
         barePath,
-        ["log", "--encoding=none", "-z", "--format=%H%x00%e%x00%B", tip, "--not", baseRef, ...kept, "--"],
+        ["log", "--encoding=none", "-z", "--format=%H%x00%e%x00%B", tip, "--not", baseSha, ...kept, "--"],
         () => Math.max(1, opts.deadlineAt - Date.now()),
         () => this.assertScanBudget(opts),
       );
@@ -24509,17 +24509,43 @@ export class GitCache {
   /**
    * issue #5042 — the pack floor a checkpoint of `tip` on `branch` would exclude (origin's branch
    * when present, else the merge base with the default), resolved to a 40-hex commit. Null when it
-   * does not resolve. A checkpoint-boundary failure is rethrown.
+   * does not resolve. Same decision as checkpointExcludeRef, but every read is hardened and bounded
+   * by `deadlineAt` and `signal`. A checkpoint-boundary failure and an abort are rethrown; a missed
+   * deadline or any other failure is null.
    */
-  async packFloorFor(barePath: string, branch: string, tip: string): Promise<string | null> {
+  async packFloorFor(
+    barePath: string, branch: string, tip: string, opts: { deadlineAt: number; signal?: AbortSignal },
+  ): Promise<string | null> {
     try {
       if (!SHA40_RE.test(tip)) return null;
-      const ref = await this.checkpointExcludeRef(barePath, branch, tip);
-      return await this.revParse(barePath, `${ref}^{commit}`);
+      const origin = await this.budgetedResolveCommit(barePath, `refs/remotes/origin/${branch}`, opts);
+      if (origin !== null) return origin;
+      const baseSha = await this.budgetedDefaultBase(barePath, opts);
+      const mb = (await this.budgetedBareGit(barePath, ["merge-base", baseSha, tip], opts)).trim();
+      return SHA40_RE.test(mb) ? mb : baseSha;
     } catch (err) {
-      if (isCheckpointBoundaryFailure(err)) throw err;
+      if (this.isScanRethrow(err, opts.signal)) throw err;
       return null;
     }
+  }
+
+  /**
+   * The default branch tip as a 40-hex commit, resolved like defaultBranchRef (origin/HEAD, the
+   * common names, then HEAD) but with every read bounded by `opts`. Throws when none resolves.
+   */
+  private async budgetedDefaultBase(barePath: string, opts: { deadlineAt: number; signal?: AbortSignal }): Promise<string> {
+    let head = "";
+    try {
+      head = (await this.budgetedBareGit(barePath, ["symbolic-ref", "refs/remotes/origin/HEAD"], opts)).trim();
+    } catch (err) {
+      if (this.isScanRethrow(err, opts.signal)) throw err;
+    }
+    for (const cand of [head, "refs/remotes/origin/main", "refs/remotes/origin/master", "refs/heads/main", "refs/heads/master", "HEAD"]) {
+      if (cand === "") continue;
+      const sha = await this.budgetedResolveCommit(barePath, cand, opts);
+      if (sha !== null) return sha;
+    }
+    throw new Error(`cannot resolve default branch for bare repo ${barePath}`);
   }
 
   /**
@@ -24534,16 +24560,15 @@ export class GitCache {
       ], { timeoutMs: opts.timeoutMs ?? 60_000, env: { ...NO_REPLACE_ENV, GIT_ALLOW_PROTOCOL: RUNNER_GIT_NO_PROTOCOL } });
       const lines = out.split("\n");
       if (lines.pop() !== "" && out !== "") return null;
+      // Lowercase hex sorts like the raw bytes, so sort the lines and write each into one buffer.
+      lines.sort();
       const oids = Buffer.alloc(lines.length * 20);
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
         if (!SHA40_RE.test(line)) return null;
-        Buffer.from(line, "hex").copy(oids, i * 20);
+        oids.write(line, i * 20, 20, "hex");
       }
-      const entries: Buffer[] = [];
-      for (let i = 0; i < lines.length; i++) entries.push(oids.subarray(i * 20, i * 20 + 20));
-      entries.sort(Buffer.compare);
-      return makeCommitObjectIndex(Buffer.concat(entries));
+      return makeCommitObjectIndex(oids);
     } catch (err) {
       if (isCheckpointBoundaryFailure(err)) throw err;
       return null;
@@ -24603,7 +24628,12 @@ export class GitCache {
     try {
       const unique = [...new Set(hits)];
       if (!SHA40_RE.test(tip) || unique.length === 0 || !unique.every((h) => SHA40_RE.test(h))) return null;
-      if (unique.length === 1 && unique[0] === tip) return { shape: "tip", commits: [tip] };
+      if (unique.length === 1 && unique[0] === tip) {
+        // A tip-only reword amends a commit with exactly one parent: a root or a merge tip is not supported.
+        const f = (await this.budgetedBareGit(barePath, ["rev-list", "--parents", "-n", "1", tip, "--"], opts)).trim().split(" ");
+        if (f[0] !== tip || !f.slice(1).every((p) => SHA40_RE.test(p))) return null;
+        return f.length === 2 ? { shape: "tip", commits: [tip] } : { shape: "unsupported" };
+      }
       const parents: string[] = [];
       for (const hit of unique) {
         const fields = (await this.budgetedBareGit(barePath, ["rev-list", "--parents", "-n", "1", hit, "--"], opts)).trim().split(" ");
@@ -24639,16 +24669,23 @@ export class GitCache {
    * must list `expected` and nothing else (as a set). Every uploaded tip and the bridge floor must
    * resolve to a commit, else the proof fails closed with `uploaded`. When only the bridge floor
    * keeps commits out of the listing the reason is `bridge_retained`. A git failure or a missed
-   * deadline is `unverifiable`; a checkpoint-boundary failure and an abort are rethrown.
+   * deadline is `unverifiable`, and so is an `excludeRefs` pattern outside the `refs/uzi-` namespaces
+   * that is not exactly `trackingRef`; a checkpoint-boundary failure and an abort are rethrown.
    */
   async unpublishedRangeProof(barePath: string, opts: {
     tip: string; base: string; expected: readonly string[]; uploadedTips: readonly string[];
-    bridgeFloor?: string; excludeRefs: readonly string[]; deadlineAt: number; signal?: AbortSignal;
+    bridgeFloor?: string; excludeRefs: readonly string[]; trackingRef?: string; deadlineAt: number; signal?: AbortSignal;
   }): Promise<{ ok: true } | { ok: false; reason: "uploaded" | "bridge_retained" | "unverifiable" }> {
     try {
       if (!SHA40_RE.test(opts.tip) || !SHA40_RE.test(opts.base) || !opts.expected.every((c) => SHA40_RE.test(c))) {
         return { ok: false, reason: "unverifiable" };
       }
+      // An excluded ref is invisible to the proof, so only run-scoped uzi namespaces (a literal ref or a
+      // trailing `/*`) and the caller's own tracking ref may be excluded: anything wider could hide a
+      // published copy of the range and let the proof pass. Fail closed.
+      const allowed = (p: string): boolean => p === opts.trackingRef ||
+        (/^refs\/uzi-[^*\s]*(\/\*)?$/.test(p) && !p.includes(".."));
+      if (!opts.excludeRefs.every(allowed)) return { ok: false, reason: "unverifiable" };
       const uploaded: string[] = [];
       for (const t of new Set(opts.uploadedTips)) {
         const sha = SHA40_RE.test(t) ? await this.budgetedResolveCommit(barePath, t, opts) : null;

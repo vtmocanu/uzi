@@ -47,7 +47,7 @@ function recipeLines(text: string): string[] {
 const SHA = (c: string) => c.repeat(40);
 
 describe("follow-up text", () => {
-  const base = { kind: "closing" as const, issueIid: 42, shape: "tip" as const, attempt: 1, maxAttempts: 2, phase: "mid-run" as const };
+  const base = { issueIid: 42, shape: "tip" as const, attempt: 1, maxAttempts: 2, phase: "mid-run" as const };
 
   it("lists full SHAs, never any message text, and says attempt k of 2", () => {
     const text = buildClosingDirectiveFollowUp({ ...base, shas: [SHA("a"), SHA("b")] });
@@ -76,19 +76,25 @@ describe("follow-up text", () => {
     assert.throws(() => buildClosingDirectiveFollowUp({ ...base, shas: [SHA("a")], shape: "linear", base: SHA("b"), abbrevs: ["a;rm"] }));
   });
 
-  it("differs by phase in its ending only, and by kind in its opening", () => {
+  it("differs by phase in its ending only", () => {
     const mid = buildClosingDirectiveFollowUp({ ...base, shas: [SHA("a")] });
     const done = buildClosingDirectiveFollowUp({ ...base, shas: [SHA("a")], phase: "done" });
-    const unread = buildClosingDirectiveFollowUp({ ...base, shas: [SHA("a")], kind: "unreadable" });
     assert.notStrictEqual(mid, done);
-    assert.ok(unread.includes("could not be checked"));
+    assert.ok(done.includes("last chance") && !mid.includes("last chance"));
+  });
+
+  it("the linear recipe tells the lead to commit or stash first and never to use --autostash", () => {
+    const text = buildClosingDirectiveFollowUp({ ...base, shas: [SHA("a")], shape: "linear", base: SHA("b"), abbrevs: ["aaaaaaa"] });
+    assert.ok(/clean worktree: commit or stash/.test(text));
+    assert.ok(/do not use `--autostash`/.test(text));
+    assert.ok(!recipeLines(text).some((l) => l.includes("autostash")));
   });
 
   it("no builder output contains the word published, and feed lines carry only hex", () => {
     const shas = Array.from({ length: 8 }, (_, i) => i.toString(16).padStart(40, "e"));
     const texts = [
       buildClosingDirectiveFollowUp({ ...base, shas }),
-      buildClosingDirectiveFollowUp({ ...base, shas, phase: "done", kind: "unreadable" }),
+      buildClosingDirectiveFollowUp({ ...base, shas, phase: "done" }),
       buildClosingDirectiveFollowUp({ ...base, shas: [SHA("a")], shape: "linear", base: SHA("b"), abbrevs: ["aaaaaaa"] }),
       closingWithheldLine(shas), closingLiftedLine(shas, "hold_budget"), closingUnreadLine(),
       closingAttemptLine(shas, 1, 2), closingExhaustedLine(shas, 2),
@@ -138,7 +144,7 @@ describe("rendered recipes in throwaway repos", () => {
     const tipSha = commit("b.txt", "tip\n\nCloses #5");
     fs.writeFileSync(path.join(dir, "staged.txt"), "staged\n");
     git("add", "staged.txt");
-    const text = buildClosingDirectiveFollowUp({ kind: "closing", shas: [tipSha], issueIid: 5, shape: "tip", attempt: 1, maxAttempts: 2, phase: "mid-run" });
+    const text = buildClosingDirectiveFollowUp({ shas: [tipSha], issueIid: 5, shape: "tip", attempt: 1, maxAttempts: 2, phase: "mid-run" });
     const r = runRecipe(text, "tip\n\nRefs #5");
     assert.strictEqual(r.status, 0, r.out);
     assert.notStrictEqual(git("rev-parse", "HEAD"), tipSha);
@@ -158,7 +164,7 @@ describe("rendered recipes in throwaway repos", () => {
     return { base, hits: [c1, c3], shas: [c1, c2, c3, c4] };
   }
   const linearText = (base: string, hits: string[]) => buildClosingDirectiveFollowUp({
-    kind: "closing", shas: hits, issueIid: 5, shape: "linear", base,
+    shas: hits, issueIid: 5, shape: "linear", base,
     abbrevs: hits.map((h) => git("rev-parse", "--short", h)), attempt: 1, maxAttempts: 2, phase: "mid-run",
   });
 
@@ -172,6 +178,25 @@ describe("rendered recipes in throwaway repos", () => {
     assert.deepStrictEqual(msgs, ["reworded", "two", "reworded", "four"]);
     assert.ok(!git("log", "--format=%B", `${base}..HEAD`).includes("Closes"));
     assert.strictEqual(git("log", "--reverse", "--format=%T", `${base}..HEAD`), git("log", "--reverse", "--format=%T", `${base}..${old}`));
+  });
+
+  it("linear: a staged change makes the rebase refuse; after a stash the recipe succeeds and the stash pops back", () => {
+    const { base, hits } = threeCommitRepo();
+    fs.writeFileSync(path.join(dir, "staged.txt"), "staged\n");
+    git("add", "staged.txt");
+    const old = git("rev-parse", "HEAD");
+    const text = linearText(base, hits);
+    // The instruction names the stash path; without it the recipe stops at the dirty tree.
+    const refused = runRecipe(text, "reworded\n\nRefs #5", 2);
+    assert.notStrictEqual(refused.status, 0, refused.out);
+    assert.strictEqual(git("rev-parse", "HEAD"), old);
+    // Follow the instruction: stash, run the recipe, restore.
+    git("stash", "push", "-q");
+    const ok = runRecipe(text, "reworded\n\nRefs #5", 2);
+    assert.strictEqual(ok.status, 0, ok.out);
+    assert.ok(!git("log", "--format=%B", `${base}..HEAD`).includes("Closes"));
+    git("stash", "pop", "-q");
+    assert.strictEqual(git("diff", "--cached", "--name-only"), "staged.txt");
   });
 
   /** Apply `mutate` between the rebase and the verify lines of the recipe. */

@@ -6,6 +6,7 @@ import path from "node:path";
 import { makeFixture, type Fixture } from "./fixture-repo.js";
 import { nullLogger, testGitCacheOptions } from "./helpers.js";
 import { GitCache } from "../src/git.js";
+import { GitBoundaryAbortError } from "../src/checkpoint-stop.js";
 
 // issue #5042 — the closing-directive reader, the unpublished-range proof, the rewrite-range
 // helper and the commit object snapshot, over REAL repos.
@@ -190,17 +191,184 @@ describe("closingRewriteRange", () => {
   });
 });
 
+describe("closingRewriteRange tip shape", () => {
+  const budget = () => ({ deadlineAt: FAR() });
+
+  it("is unsupported for a root tip and for a merge tip", async () => {
+    git(fx.originPath, "checkout", "--orphan", "rooty");
+    git(fx.originPath, "rm", "-rf", "-q", ".");
+    const root = commit(fx.originPath, "r.txt", "root Closes #7");
+    git(fx.originPath, "checkout", "-b", "mrg", "main");
+    commit(fx.originPath, "h.txt", "side one");
+    git(fx.originPath, "checkout", "-b", "side", "main");
+    commit(fx.originPath, "s.txt", "side two");
+    git(fx.originPath, "checkout", "mrg");
+    git(fx.originPath, ...IDENT, "merge", "--no-ff", "-m", "merge Closes #7", "side");
+    git(fx.originPath, "checkout", "main");
+    const r = await bareWith("rooty");
+    assert.strictEqual(r.tip, root);
+    assert.deepStrictEqual(await gc.closingRewriteRange(r.bare, r.tip, [root], budget()), { shape: "unsupported" });
+    const m = await bareWith("mrg");
+    assert.deepStrictEqual(await gc.closingRewriteRange(m.bare, m.tip, [m.tip], budget()), { shape: "unsupported" });
+  });
+});
+
+/** An error the checkpoint boundary classifies as a failure to preserve (no aborted signal anywhere). */
+function boundaryError(kind: "hard" | "unsafe_cleanup" | "soft"): Error {
+  return Object.assign(new Error(`boundary ${kind}`), { checkpointBoundary: kind });
+}
+
+/** Make every git call whose argv contains `needle` throw `err`; other calls run for real. */
+function failGitWhen(gc: GitCache, needle: string, err: Error): { calls: string[][] } {
+  const calls: string[][] = [];
+  const original = Reflect.get(gc, "execScoped").bind(gc);
+  Reflect.set(gc, "execScoped", async (command: string, args: string[], options: unknown) => {
+    if (command === "git") calls.push(args);
+    if (command === "git" && args.includes(needle)) throw err;
+    return original(command, args, options);
+  });
+  return { calls };
+}
+
+describe("checkpoint-boundary errors are rethrown, never folded into a null or a failed proof", () => {
+  const budget = () => ({ deadlineAt: FAR() });
+  for (const kind of ["hard", "unsafe_cleanup", "soft"] as const) {
+    it(`closingScanMessages (${kind}): at the log read and at an exclude read`, async () => {
+      const [a] = threeCommits() as [string, string, string];
+      const { bare, tip } = await bareWith("work");
+      for (const needle of ["log", "cat-file", "rev-parse"]) {
+        const gcN = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions());
+        failGitWhen(gcN, needle, boundaryError(kind));
+        await assert.rejects(gcN.closingScanMessages(bare, tip, [a], budget()), /boundary/, needle);
+      }
+    });
+
+    it(`closingRewriteRange (${kind}): at the parents read, the merge-base and the listing`, async () => {
+      const [a, , c] = threeCommits() as [string, string, string];
+      const { bare, tip } = await bareWith("work");
+      for (const needle of ["--parents", "merge-base", "--reverse"]) {
+        const gcN = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions());
+        failGitWhen(gcN, needle, boundaryError(kind));
+        await assert.rejects(gcN.closingRewriteRange(bare, tip, [a, c], budget()), /boundary/, needle);
+      }
+    });
+
+    it(`unpublishedRangeProof (${kind}): at the tip resolution and at the listing`, async () => {
+      const [a, b, c] = threeCommits() as [string, string, string];
+      const { bare, tip } = await bareWith("work");
+      const base = git(bare, "rev-parse", "refs/remotes/origin/main");
+      for (const needle of ["rev-parse", "rev-list"]) {
+        const gcN = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions());
+        failGitWhen(gcN, needle, boundaryError(kind));
+        await assert.rejects(gcN.unpublishedRangeProof(bare, { tip, base, expected: [a, b, c], uploadedTips: [b],
+          excludeRefs: ["refs/uzi-test/*"], deadlineAt: FAR() }), /boundary/, needle);
+      }
+    });
+
+    it(`packFloorFor (${kind}) rethrows`, async () => {
+      threeCommits();
+      const { bare, tip } = await bareWith("work");
+      failGitWhen(gc, "rev-parse", boundaryError(kind));
+      await assert.rejects(gc.packFloorFor(bare, "work", tip, budget()), /boundary/);
+    });
+  }
+
+  it("a GitBoundaryAbortError (the real hard class) is rethrown by all four readers", async () => {
+    const [a, b, c] = threeCommits() as [string, string, string];
+    const { bare, tip } = await bareWith("work");
+    const base = git(bare, "rev-parse", "refs/remotes/origin/main");
+    const hard = () => new GitBoundaryAbortError("checkpoint authority revoked");
+    const mk = (needle: string) => {
+      const g = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions());
+      failGitWhen(g, needle, hard());
+      return g;
+    };
+    await assert.rejects(mk("log").closingScanMessages(bare, tip, [], budget()), GitBoundaryAbortError);
+    await assert.rejects(mk("--parents").closingRewriteRange(bare, tip, [a, c], budget()), GitBoundaryAbortError);
+    await assert.rejects(mk("rev-list").unpublishedRangeProof(bare, { tip, base, expected: [a, b, c], uploadedTips: [],
+      excludeRefs: ["refs/uzi-test/*"], deadlineAt: FAR() }), GitBoundaryAbortError);
+    await assert.rejects(mk("rev-parse").packFloorFor(bare, "work", tip, budget()), GitBoundaryAbortError);
+  });
+
+  it("an ordinary git failure is still null / unverifiable (not a rethrow)", async () => {
+    const [a, b, c] = threeCommits() as [string, string, string];
+    const { bare, tip } = await bareWith("work");
+    const base = git(bare, "rev-parse", "refs/remotes/origin/main");
+    failGitWhen(gc, "log", new Error("plain failure"));
+    assert.strictEqual(await gc.closingScanMessages(bare, tip, [], budget()), null);
+    const g2 = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions());
+    failGitWhen(g2, "rev-list", new Error("plain failure"));
+    assert.deepStrictEqual(await g2.unpublishedRangeProof(bare, { tip, base, expected: [a, b, c], uploadedTips: [],
+      excludeRefs: ["refs/uzi-test/*"], deadlineAt: FAR() }), { ok: false, reason: "unverifiable" });
+  });
+});
+
+describe("closingScanMessages / packFloorFor bound every git read by the deadline", () => {
+  /** Record each git call's argv, env and timeout. */
+  function spy(g: GitCache): Array<{ args: string[]; timeout: number; env: Record<string, string | undefined> }> {
+    const seen: Array<{ args: string[]; timeout: number; env: Record<string, string | undefined> }> = [];
+    const original = Reflect.get(g, "execScoped").bind(g);
+    Reflect.set(g, "execScoped", async (command: string, args: string[], options: { timeout: number; env: Record<string, string | undefined> }) => {
+      if (command === "git") seen.push({ args, timeout: options.timeout, env: options.env });
+      return original(command, args, options);
+    });
+    return seen;
+  }
+
+  it("every git child (default branch, each exclude, log, raw reads) is hardened and capped at the time left", async () => {
+    const [a] = threeCommits() as [string, string, string];
+    const { bare, tip } = await bareWith("work");
+    const seen = spy(gc);
+    const deadlineAt = Date.now() + 20_000;
+    const out = await gc.closingScanMessages(bare, tip, [a, "refs/heads/nope"], { deadlineAt });
+    assert.ok(out);
+    assert.ok(seen.length >= 5, `expected several git calls, saw ${seen.length}`);
+    for (const c of seen) {
+      assert.ok(c.args.includes("--no-replace-objects"), c.args.join(" "));
+      assert.strictEqual(c.env.GIT_NO_REPLACE_OBJECTS, "1");
+      assert.strictEqual(c.env.GIT_ALLOW_PROTOCOL, "none");
+      assert.ok(c.timeout >= 1 && c.timeout <= 20_000, `${c.args.join(" ")} timeout ${c.timeout}`);
+    }
+    assert.ok(seen.some((c) => c.args.includes("symbolic-ref")), "the default-branch lookup is one of the budgeted reads");
+  });
+
+  it("packFloorFor: every read is bounded; origin branch, else merge base; null past the deadline", async () => {
+    threeCommits();
+    const { bare, tip } = await bareWith("work");
+    const main = git(bare, "rev-parse", "refs/remotes/origin/main");
+    const seen = spy(gc);
+    const deadlineAt = Date.now() + 20_000;
+    // Origin carries `work` in the test bare (a clone), so the origin branch wins.
+    assert.strictEqual(await gc.packFloorFor(bare, "work", tip, { deadlineAt }), tip);
+    // A branch origin does not carry falls back to the merge base with the default.
+    assert.strictEqual(await gc.packFloorFor(bare, "unpublished-branch", tip, { deadlineAt }), main);
+    for (const c of seen) assert.ok(c.timeout >= 1 && c.timeout <= 20_000 && c.args.includes("--no-replace-objects"), c.args.join(" "));
+    assert.strictEqual(await gc.packFloorFor(bare, "work", tip, { deadlineAt: Date.now() - 1 }), null);
+    assert.strictEqual(await gc.packFloorFor(bare, "work", "nothex", { deadlineAt }), null);
+  });
+
+  it("packFloorFor rethrows an abort", async () => {
+    threeCommits();
+    const { bare, tip } = await bareWith("work");
+    const ctl = new AbortController();
+    ctl.abort(new Error("stop floor"));
+    await assert.rejects(gc.packFloorFor(bare, "work", tip, { deadlineAt: FAR(), signal: ctl.signal }), /stop floor/);
+  });
+});
+
 describe("unpublishedRangeProof", () => {
   // The test bare mirrors origin's `work` branch (as the tracking ref the caller excludes in prod).
-  const EXCL = ["refs/uzi-test/*", "refs/remotes/origin/work", "refs/heads/work"];
+  const EXCL = ["refs/uzi-test/*"];
 
   async function setup() {
     const [a, b, c] = threeCommits() as [string, string, string];
     const { bare, tip } = await bareWith("work");
+    // Only the run-scoped mirror holds the range: the clone's own copies of `work` are not excludable.
+    for (const ref of ["refs/remotes/origin/work", "refs/heads/work"]) git(bare, "update-ref", "-d", ref);
     const base = git(bare, "rev-parse", "refs/remotes/origin/main");
     return { a, b, c, bare, tip, base };
   }
-  const prove = (bare: string, o: { tip: string; base: string; expected: string[]; uploadedTips?: string[]; bridgeFloor?: string; excludeRefs?: string[] }) =>
+  const prove = (bare: string, o: { tip: string; base: string; expected: string[]; uploadedTips?: string[]; bridgeFloor?: string; excludeRefs?: string[]; trackingRef?: string }) =>
     gc.unpublishedRangeProof(bare, { uploadedTips: [], excludeRefs: EXCL, deadlineAt: FAR(), ...o });
 
   it("passes when nothing outside the excluded refs holds the range", async () => {
@@ -216,19 +384,25 @@ describe("unpublishedRangeProof", () => {
 
   it("fails when another ref (not excluded) contains the commit", async () => {
     const s = await setup();
-    git(s.bare, "update-ref", "refs/heads/elsewhere", s.b);
+    git(s.bare, "update-ref", "refs/uzi-other/elsewhere", s.b);
     assert.deepStrictEqual(await prove(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c] }), { ok: false, reason: "uploaded" });
     // An excluded pattern for that ref makes it invisible again.
-    assert.deepStrictEqual(await prove(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c], excludeRefs: [...EXCL, "refs/heads/elsewhere"] }),
+    assert.deepStrictEqual(await prove(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c], excludeRefs: [...EXCL, "refs/uzi-other/*"] }),
       { ok: true });
   });
 
-  it("fails closed when an uploaded tip or the bridge floor does not resolve", async () => {
+  it("fails closed on an exclude pattern outside refs/uzi- that is not the caller's tracking ref", async () => {
     const s = await setup();
-    assert.deepStrictEqual(await prove(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c], uploadedTips: ["e".repeat(40)] }),
-      { ok: false, reason: "uploaded" });
-    assert.deepStrictEqual(await prove(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c], bridgeFloor: "e".repeat(40) }),
-      { ok: false, reason: "uploaded" });
+    git(s.bare, "update-ref", "refs/heads/elsewhere", s.b);
+    const base = { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c] };
+    for (const bad of ["refs/heads/elsewhere", "refs/heads/*", "refs/*", "refs/uzi-*", "refs/uzi-test/../heads/*", "refs/uzi-x y", "*"]) {
+      assert.deepStrictEqual(await prove(s.bare, { ...base, excludeRefs: [...EXCL, bad] }), { ok: false, reason: "unverifiable" }, bad);
+    }
+    // The caller's own tracking ref is allowed by exact match only.
+    git(s.bare, "update-ref", "-d", "refs/heads/elsewhere");
+    git(s.bare, "update-ref", "refs/heads/work", s.c);
+    assert.deepStrictEqual(await prove(s.bare, { ...base, excludeRefs: [...EXCL, "refs/heads/work"] }), { ok: false, reason: "unverifiable" });
+    assert.deepStrictEqual(await prove(s.bare, { ...base, excludeRefs: [...EXCL, "refs/heads/work"], trackingRef: "refs/heads/work" }), { ok: true });
   });
 
   it("names `bridge_retained` when only the bridge floor holds the commits back", async () => {

@@ -8,7 +8,9 @@ import { AsyncResource } from "node:async_hooks";
 import type { Readable } from "node:stream";
 import type { RunContext } from "../src/executor.js";
 import type { RunRunner } from "../src/runner.js";
-import { api, client, fakeGitlab, gitlabClaim, runnerWith } from "./runner-harness.js";
+import { api, client, fakeGitHub, fakeGitlab, git, gitlabClaim, runnerWith } from "./runner-harness.js";
+import { followSuccessfulPush } from "./publication-fixture.js";
+import type { CodexExecutionSafety } from "../src/harness.js";
 
 export const TICK_MS = 424_242;
 export const INTERVAL_MS = 1_000;
@@ -37,6 +39,7 @@ export type Flight = Record<string, unknown> & {
   runId: string;
   barePath: string;
   batcher: { flush: () => Promise<void> };
+  steering: { markCancelled: () => void };
   closingDirective: {
     attempts: number; released: Set<string>; heldPublishes: number; heldSince?: number; trigger?: { shas: string[] };
     uploadedTips: string[]; uploadOverflow: boolean; snapshot?: { has: (s: string) => boolean };
@@ -62,6 +65,8 @@ export interface Scene {
   routine: () => Promise<void>;
   /** Advance the fake clock past the checkpoint interval. */
   elapse: (ms?: number) => void;
+  /** Fields merged into the executor's result when the body returns. */
+  result: Record<string, unknown>;
 }
 
 let nextIid = 5_042_000;
@@ -76,6 +81,14 @@ export interface Options {
   iid?: number;
   /** Extra checkpoint test hooks. */
   hooks?: Record<string, unknown>;
+  /** Fields merged into the executor's result (e.g. a declared `nonClosing`). */
+  result?: Record<string, unknown>;
+  /** Let the fake forge follow the finalize push, so a clean run reaches `completed`. */
+  follow?: boolean;
+  /** A Codex-style execution safety on the executor (checkpoint permits). */
+  safety?: CodexExecutionSafety;
+  /** Use the fake GitHub client (a GitHub claim must be passed in `claim`). */
+  github?: boolean;
 }
 
 export const CONFIRMED = { ok: true, body: { published: true, ref: "refs/uzi-checkpoints/fixture" } };
@@ -96,7 +109,10 @@ export async function scenario(opts: Options, body: (s: Scene) => Promise<void>)
   const waiters: Array<(o: string) => void> = [];
   let failure: unknown;
   let flight: Flight | undefined;
-  const { gitlab } = fakeGitlab();
+  const { gitlab, pr } = fakeGitlab();
+  if (opts.follow) followSuccessfulPush(git, pr, true);
+  const { github } = fakeGitHub();
+  const result: Record<string, unknown> = { ...opts.result };
   const claim = gitlabClaim(iid, opts.claim ?? {});
   const runner = runnerWith(() => ({
     executor: {
@@ -121,15 +137,18 @@ export async function scenario(opts: Options, body: (s: Scene) => Promise<void>)
             midRun: async () => (await ctx.midRunSecretRemediation!()) as Decision,
             routine: async () => { await ctx.checkpoint!({ reap: false }); },
             elapse: (ms = INTERVAL_MS + 1) => { clock.t += ms; },
+            result,
           });
         } catch (e) {
           failure = e;
           throw e;
         }
-        return { branch: ctx.branch };
+        return { branch: ctx.branch, ...result };
       },
+      ...(opts.safety ? { safety: opts.safety } : {}),
     },
   }), gitlab, undefined, undefined, {
+    ...(opts.github ? { github } : {}),
     checkpointIntervalMs: INTERVAL_MS,
     now: () => clock.t,
     checkpointTestHooks: {

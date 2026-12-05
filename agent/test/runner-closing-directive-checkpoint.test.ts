@@ -112,8 +112,10 @@ describe("closing directive flagged before the first routine checkpoint publish 
 
   it("T21: a release line never claims a publish; failure, skip and the later confirmation use the existing lines", async () => {
     for (const failing of [{ ok: false, httpStatus: 503 }, { ok: true, body: { published: false, ref: "x", skipped: "not_descendant" } }]) {
-      // A 5xx is retried within one logical upload (three requests); a 2xx skip is not.
-      await scenario({ publish: (n) => (n < (failing.ok ? 1 : 3) ? failing : CONFIRMED) }, async (s) => {
+      // The upload keeps failing (a 5xx is retried within one logical upload) until the test confirms it,
+      // so the outcome never depends on how many retries a loaded host fits in.
+      let confirm = false;
+      await scenario({ publish: () => (confirm ? CONFIRMED : failing) }, async (s) => {
         const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
         s.elapse();
         await s.ctx.checkpoint!({ reap: true, sink: "done_checkpoint" });
@@ -123,6 +125,7 @@ describe("closing directive flagged before the first routine checkpoint publish 
         assert.ok(lifted >= 0, JSON.stringify(feed));
         assert.ok(feed.some((t) => /checkpoint publish (failed: HTTP 503|skipped: not_descendant)/.test(t)), JSON.stringify(feed));
         assert.ok(!feed.some((t) => /published/.test(t)), "no worker line says published before a confirmed upload");
+        confirm = true;
         s.elapse();
         const next = commitMsg(s.ctx.worktreePath, "b.txt", REFS(s.iid));
         await s.routine();

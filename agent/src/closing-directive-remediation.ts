@@ -74,7 +74,6 @@ export function closingExhaustedLine(shas: readonly string[], maxAttempts: numbe
 }
 
 export interface ClosingFollowUpInput {
-  kind: "closing" | "unreadable";
   shas: readonly string[];
   issueIid: number;
   shape: "tip" | "linear";
@@ -101,7 +100,8 @@ function tipRecipe(): string[] {
 function linearRecipe(base: string, shas: readonly string[], abbrevs: readonly string[]): string[] {
   const sed = abbrevs.map((a) => `-e '/^pick ${a} /a break'`).join(" ");
   return [
-    "The commits to reword are older than HEAD, so reword them with an interactive rebase that stops after each one. Run:",
+    "The commits to reword are older than HEAD, so reword them with an interactive rebase that stops after each one.",
+    "The rebase needs a clean worktree: commit or stash any pending changes first (do not use `--autostash`), and restore them when the rebase is done. Run:",
     "  old=$(git rev-parse HEAD)",
     `  n=$(git rev-list --count ${base}..$old)`,
     `  GIT_SEQUENCE_EDITOR="sed -i ${sed}" git rebase -i ${base}`,
@@ -131,11 +131,7 @@ export function buildClosingDirectiveFollowUp(input: ClosingFollowUpInput): stri
   const listed = input.shas.slice(0, CLOSING_FOLLOW_UP_MAX_SHAS);
   const more = input.shas.length - listed.length;
   const lines: string[] = [];
-  if (input.kind === "closing") {
-    lines.push(`Commit messages on this branch carry a closing keyword for issue #${n}. A closing keyword closes the issue when the change merges, which this delivery must not do on its own.`);
-  } else {
-    lines.push(`The commit messages for ${input.shas.length} commit(s) on this branch could not be checked for a closing keyword for issue #${n}.`);
-  }
+  lines.push(`Commit messages on this branch carry a closing keyword for issue #${n}. A closing keyword closes the issue when the change merges, which this delivery must not do on its own.`);
   lines.push(`Reword the commit message(s) below so that no closing keyword for #${n} remains (\`Refs #${n}\` is fine). Change messages only, never file contents. Do not push.`);
   lines.push("Commits (oldest first):");
   for (const sha of listed) lines.push(`  ${sha}`);

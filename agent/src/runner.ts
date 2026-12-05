@@ -17528,7 +17528,8 @@ export class RunRunner {
                 signal: checkpointSoft
                   ? AbortSignal.any([checkpointSoft.permit.signal, checkpointSoft.signal])
                   : opts.signal,
-                deadlineAt: Date.now() + this.scanDeadlineMs(),
+                // Never past the checkpoint's own soft deadline (a Codex permit's 10 s budget).
+                deadlineAt: Math.min(Date.now() + this.scanDeadlineMs(), checkpointSoft?.deadlineAt ?? Infinity),
               }));
           } catch (error) {
             if (isCheckpointBoundaryFailure(error) || error instanceof GitBoundaryAbortError ||
@@ -22891,7 +22892,7 @@ export class RunRunner {
     const scan = flight.closingDirectiveScan;
     const state = flight.closingDirective;
     if (!scan || !state) return [];
-    const floor = await this.git.packFloorFor(barePath, branch, tip);
+    const floor = await this.git.packFloorFor(barePath, branch, tip, o);
     const excludes = [...(floor ? [floor] : []), ...this.remediationFloorCandidates(flight)];
     const messages = await this.git.closingScanMessages(barePath, tip, excludes, o);
     if (messages === null) return null;
@@ -22942,6 +22943,7 @@ export class RunRunner {
     const proof = await this.git.unpublishedRangeProof(barePath, {
       tip, base, expected: range.commits, uploadedTips: state.uploadedTips,
       ...(bridgeFloor !== undefined ? { bridgeFloor } : {}),
+      trackingRef: runnerTrackingRef(branch),
       excludeRefs: [
         runnerTrackingRef(branch),
         `refs/uzi-owed/${id}/*`, `refs/uzi-recovery-episode/${id}/*`, `refs/uzi-recovery-pin/${id}/*`,
@@ -23136,7 +23138,7 @@ export class RunRunner {
     return {
       action: "remediate",
       followUp: buildClosingDirectiveFollowUp({
-        kind: "closing", shas: ordered, issueIid: scan.iid, shape: verdict.shape,
+        shas: ordered, issueIid: scan.iid, shape: verdict.shape,
         ...(verdict.shape === "linear" ? { base: verdict.base, abbrevs } : {}),
         attempt: state.attempts, maxAttempts: CLOSING_MAX_ATTEMPTS, phase: kind === "done" ? "done" : "mid-run",
       }),
