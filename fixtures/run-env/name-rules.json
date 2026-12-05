@@ -680,6 +680,21 @@
       "note": "hub CLI configuration and credentials"
     },
     {
+      "value": "AZURE_DEVOPS_EXT_PAT",
+      "invariant": "git_authority",
+      "note": "Azure DevOps forge credential"
+    },
+    {
+      "value": "BITBUCKET_TOKEN",
+      "invariant": "git_authority",
+      "note": "Bitbucket forge credential"
+    },
+    {
+      "value": "GITEA_TOKEN",
+      "invariant": "git_authority",
+      "note": "Gitea and Forgejo forge credential"
+    },
+    {
       "value": "DEBUG",
       "invariant": "harness_control",
       "note": "debug, telemetry or control switch read by the Node runtime or the Claude CLI"
@@ -1340,7 +1355,7 @@
       "name": "AWS_CONFIG_FILE",
       "harness": "claude",
       "decision": "allowed",
-      "reason": "cloud SDK configuration or credential used by builds and tests; it reaches the commands the agent runs, not the Claude CLI process (cloud use by the CLI needs a CLAUDE_CODE_USE_* selector, denied by the CLAUDE_ prefix)"
+      "reason": "cloud SDK configuration or credential used by builds and tests; it reaches the commands the agent runs. The Claude CLI also reads the path to recognise a credential file inside the workspace for its diff file selection, with no provider or authentication effect (cloud use by the CLI needs a CLAUDE_CODE_USE_* selector, denied by the CLAUDE_ prefix)"
     },
     {
       "name": "AWS_CONTAINER_AUTHORIZATION_TOKEN",
@@ -1460,7 +1475,7 @@
       "name": "AWS_SHARED_CREDENTIALS_FILE",
       "harness": "claude",
       "decision": "allowed",
-      "reason": "cloud SDK configuration or credential used by builds and tests; it reaches the commands the agent runs, not the Claude CLI process (cloud use by the CLI needs a CLAUDE_CODE_USE_* selector, denied by the CLAUDE_ prefix)"
+      "reason": "cloud SDK configuration or credential used by builds and tests; it reaches the commands the agent runs. The Claude CLI also reads the path to recognise a credential file inside the workspace for its diff file selection, with no provider or authentication effect (cloud use by the CLI needs a CLAUDE_CODE_USE_* selector, denied by the CLAUDE_ prefix)"
     },
     {
       "name": "AWS_USE_FIPS_ENDPOINT",
@@ -1472,7 +1487,7 @@
       "name": "AWS_WEB_IDENTITY_TOKEN_FILE",
       "harness": "claude",
       "decision": "allowed",
-      "reason": "cloud SDK configuration or credential used by builds and tests; it reaches the commands the agent runs, not the Claude CLI process (cloud use by the CLI needs a CLAUDE_CODE_USE_* selector, denied by the CLAUDE_ prefix)"
+      "reason": "cloud SDK configuration or credential used by builds and tests; it reaches the commands the agent runs. The Claude CLI also reads the path to recognise a credential file inside the workspace for its diff file selection, with no provider or authentication effect (cloud use by the CLI needs a CLAUDE_CODE_USE_* selector, denied by the CLAUDE_ prefix)"
     },
     {
       "name": "AZURE_ADDITIONALLY_ALLOWED_TENANTS",
@@ -2701,20 +2716,20 @@
     {
       "name": "AZURE_DEVOPS_EXT_PAT",
       "harness": "claude",
-      "decision": "allowed",
-      "reason": "forge credential used by builds and tests; the Claude CLI reads its value only to recognise it as a secret, never as authority"
+      "decision": "denied",
+      "reason": "forge credential: only the worker holds a forge credential (PRD #4416); the Claude CLI reads its value only to refuse that exact secret in commit or comment text"
     },
     {
       "name": "BITBUCKET_TOKEN",
       "harness": "claude",
-      "decision": "allowed",
-      "reason": "forge credential used by builds and tests; the Claude CLI reads its value only to recognise it as a secret, never as authority"
+      "decision": "denied",
+      "reason": "forge credential: only the worker holds a forge credential (PRD #4416); the Claude CLI reads its value only to refuse that exact secret in commit or comment text"
     },
     {
       "name": "GITEA_TOKEN",
       "harness": "claude",
-      "decision": "allowed",
-      "reason": "forge credential used by builds and tests; the Claude CLI reads its value only to recognise it as a secret, never as authority"
+      "decision": "denied",
+      "reason": "forge credential: only the worker holds a forge credential (PRD #4416); the Claude CLI reads its value only to refuse that exact secret in commit or comment text"
     }
   ]
 }

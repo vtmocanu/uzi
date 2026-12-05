@@ -344,6 +344,9 @@ denied:
   `PATH`, `HOME`, `TMPDIR`, `SHELL`, `DOCKER_HOST`, `DOCKER_CONFIG`, `GOFLAGS`,
   `NODE`, `NODE_OPTIONS`, `UV_USE_IO_URING`, `JAVA_TOOL_OPTIONS`, `NETRC`,
   `CURL_CA_BUNDLE`, `RUBYOPT`.
+- Forge credentials: the `GH_`, `GITHUB_`, `GITLAB_` and `GLAB_` prefixes above,
+  plus `AZURE_DEVOPS_EXT_PAT`, `BITBUCKET_TOKEN` and `GITEA_TOKEN`. Only the worker
+  holds a forge credential.
 - Network and cloud endpoint settings the harness reads, such as
   `AWS_EC2_METADATA_SERVICE_ENDPOINT`, `AWS_ENDPOINT_URL` (the global AWS
   endpoint override also routes Bedrock traffic), `AWS_ENDPOINT_URL_STS`,
