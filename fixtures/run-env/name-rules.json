@@ -1,6 +1,6 @@
 {
   "harness_versions": {
-    "claude_agent_sdk": "0.3.330",
+    "claude_agent_sdk": "0.3.332",
     "codex": "0.171.0"
   },
   "invariants": [
@@ -1110,6 +1110,11 @@
       "value": "SELF_HOSTED_RUNNER_",
       "invariant": "harness_control",
       "note": "Claude CLI internal controls"
+    },
+    {
+      "value": "SELF_HOSTED_AGENT_PROXY_",
+      "invariant": "harness_control",
+      "note": "Claude CLI agent proxy controls (hooks directory, key file, log file)"
     },
     {
       "value": "BUGHUNTER_",
@@ -2692,6 +2697,24 @@
       "harness": "claude",
       "decision": "denied",
       "reason": "Claude CLI reads this trusted runtime marker when evaluating permission-mode transitions"
+    },
+    {
+      "name": "AZURE_DEVOPS_EXT_PAT",
+      "harness": "claude",
+      "decision": "allowed",
+      "reason": "forge credential used by builds and tests; the Claude CLI reads its value only to recognise it as a secret, never as authority"
+    },
+    {
+      "name": "BITBUCKET_TOKEN",
+      "harness": "claude",
+      "decision": "allowed",
+      "reason": "forge credential used by builds and tests; the Claude CLI reads its value only to recognise it as a secret, never as authority"
+    },
+    {
+      "name": "GITEA_TOKEN",
+      "harness": "claude",
+      "decision": "allowed",
+      "reason": "forge credential used by builds and tests; the Claude CLI reads its value only to recognise it as a secret, never as authority"
     }
   ]
 }

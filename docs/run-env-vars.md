@@ -331,7 +331,7 @@ denied:
 - Prefixes: `UZI_`, `CLAUDE_`, `ANTHROPIC_`, `CODEX_`, `OPENAI_`, `MCP_`,
   `DISABLE_`, `GH_`, `GITHUB_`, `GITLAB_`, `GLAB_`, `GIT_`, `SSH_`, `LD_`,
   `DYLD_`, `BASH_`, `XDG_`, `SSL_CERT_`, `PYTHON`, `PERL5`, `NIX_`, `DEVBOX_`,
-  `BUN_`, `CCR_`, `SELF_HOSTED_RUNNER_`, `BUGHUNTER_`, `_CLAUDE_`, `ANT_OTEL_`,
+  `BUN_`, `CCR_`, `SELF_HOSTED_RUNNER_`, `SELF_HOSTED_AGENT_PROXY_`, `BUGHUNTER_`, `_CLAUDE_`, `ANT_OTEL_`,
   `ANT_CLAUDE_`, `OTEL_LOG_`, `LC_`, `GCM_`, `OTEL_EXPORTER_OTLP_`,
   `GCE_METADATA_`, `AWS_ENDPOINT_URL_BEDROCK` (which also covers
   `AWS_ENDPOINT_URL_BEDROCK_AGENT*`), `AWS_ENDPOINT_URL_` (every per-service

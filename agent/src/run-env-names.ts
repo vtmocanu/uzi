@@ -6,7 +6,7 @@
 /** Harness versions the lists below were derived from. A bump of either harness must
  *  update the fixture, which test/run-env-names.test.ts enforces. */
 export const RUN_ENV_HARNESS_VERSIONS = {
-  claude_agent_sdk: "0.3.330",
+  claude_agent_sdk: "0.3.332",
   codex: "0.171.0",
 } as const;
 
@@ -253,6 +253,7 @@ export const RUN_ENV_DENIED_PREFIXES: readonly RunEnvDeniedRule[] = [
   { value: "BUN_", invariant: "harness_control", note: "Bun runtime controls (BUN_CONFIG_VERBOSE_FETCH prints request headers, BUN_BE_BUN, BUN_OPTIONS, BUN_INSPECT)" },
   { value: "CCR_", invariant: "harness_control", note: "Claude CLI internal controls (CCR_AGENT_PROXY_TOKEN_FILE_DESCRIPTOR is auth)" },
   { value: "SELF_HOSTED_RUNNER_", invariant: "harness_control", note: "Claude CLI internal controls" },
+  { value: "SELF_HOSTED_AGENT_PROXY_", invariant: "harness_control", note: "Claude CLI agent proxy controls (hooks directory, key file, log file)" },
   { value: "BUGHUNTER_", invariant: "harness_control", note: "Claude CLI internal controls" },
   { value: "_CLAUDE_", invariant: "harness_control", note: "Claude CLI internal settings behind a leading underscore" },
   { value: "ANT_OTEL_", invariant: "harness_control", note: "Claude CLI internal telemetry exporter settings (ANT_OTEL_*); narrower than ANT_ so Apache Ant's ANT_OPTS and ANT_HOME stay allowed" },

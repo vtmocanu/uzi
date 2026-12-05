@@ -246,6 +246,7 @@ var deniedPrefixes = []deniedRule{
 	{"BUN_", "harness_control", "Bun runtime controls (BUN_CONFIG_VERBOSE_FETCH prints request headers, BUN_BE_BUN, BUN_OPTIONS, BUN_INSPECT)"},
 	{"CCR_", "harness_control", "Claude CLI internal controls (CCR_AGENT_PROXY_TOKEN_FILE_DESCRIPTOR is auth)"},
 	{"SELF_HOSTED_RUNNER_", "harness_control", "Claude CLI internal controls"},
+	{"SELF_HOSTED_AGENT_PROXY_", "harness_control", "Claude CLI agent proxy controls (hooks directory, key file, log file)"},
 	{"BUGHUNTER_", "harness_control", "Claude CLI internal controls"},
 	{"_CLAUDE_", "harness_control", "Claude CLI internal settings behind a leading underscore"},
 	{"ANT_OTEL_", "harness_control", "Claude CLI internal telemetry exporter settings (ANT_OTEL_*); narrower than ANT_ so Apache Ant's ANT_OPTS and ANT_HOME stay allowed"},
