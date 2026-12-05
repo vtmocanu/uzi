@@ -125,6 +125,7 @@ import { ExternalLinkIcon } from "../components/icons";
 import { gateMismatchMessage, PlanPanel, SeededPlanPanel, type GateMismatch } from "./runView/PlanPanel";
 import { CapabilitySources } from "./runView/CapabilitySources";
 import { InjectedEnvSection } from "./runView/InjectedEnvSection";
+import { RemediationEvidence } from "./runView/RemediationEvidence";
 import { FullPlanPanel } from "./runView/FullPlanPanel";
 import { CompletionPending } from "./runView/CompletionPending";
 import { SemanticDrift } from "./runView/SemanticDrift";
@@ -1576,7 +1577,7 @@ function codexHoldCopy(
 // Issue #4177: closed copy map for the adoption-failure detail classification.
 const ADOPTION_DETAIL_COPY = {
   secret_remediation_active:
-    "Resume is unavailable: the retained source is held under an active secret-scan remediation, so Resume cannot succeed unchanged. To recover the work, either export an available recovery archive (uzi run export <run-id> --output <path>), which may omit later work kept on the worker, or ask an operator to recover the retained work from worker storage. Cancel ends the run.",
+    "Resume is unavailable: the retained source is held under an active secret-scan remediation, so Resume cannot succeed unchanged. To recover the work, either export an available recovery archive (uzi run export <run-id> --output <path>), which may omit later work kept on the worker, or ask an operator to recover the retained work from worker storage. Before Cancel, check that the exported archive or the operator recovery contains the work you need. Cancel ends the run. After Cancel, remove every flagged value from the recovered work locally, including from every unpublished commit that would be pushed (not just the working tree), and verify the resulting history no longer contains any of them before publishing. Then continue from the clean result: push the cleaned branch, or start a new run. A new run for the same issue is refused while the held run is open.",
   remediation_proof_unknown:
     "The secret-scan remediation proof could not be verified, so a retry may help.",
 } as const;
@@ -1676,6 +1677,9 @@ function WorkerDecisionPanel({ run, ownerProof, busy, onResume, onCancel }: {
       {secretActive && <p id={resumeReasonId} className="mt-1.5 text-xs text-warn">
         {ADOPTION_DETAIL_COPY.secret_remediation_active}
       </p>}
+      {/* Issue #4918: diagnostics for the two remediation details only; a null detail,
+          source_end_declined and every other cause keep their DOM unchanged. */}
+      {(secretActive || proofUnknown) && <RemediationEvidence reason={run.recovery_wait_reason} finding={run.recovery_wait_finding} />}
       {idleStall && <p className="mt-1.5 text-xs text-muted">Resume starts a fresh wall and resets the idle-stall count. Cancel ends this run. Resume requests an attempt; success is not assured.</p>}
       {!retained && <p className="mt-1.5 text-xs text-muted">
         {memoryHeld

@@ -112,7 +112,8 @@ func (h *Handler) mountMeRoutes(r chi.Router, authLimiter *mw.Limiter) {
 			r.Put("/claude-source", h.SetMyClaudeProviderSource)
 			r.Put("/codex-source", h.SetMyCodexProviderSource)
 			// The Test probe sends the stored key to the stored (allowlisted) destination and
-			// returns only two outcome words, so a Bearer caller can run it but cannot read the
+			// returns two outcome words, plus the fixed key-shape category of the caller's own key
+			// when it has one (issue #4948), so a Bearer caller can run it but cannot read the
 			// key or move the destination. Rate-limited by its own in-memory admission limiter.
 			r.Post("/{id}/test", h.TestMyProvider)
 		})

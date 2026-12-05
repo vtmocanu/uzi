@@ -126,6 +126,13 @@ func TestAnalyticsCrossCheckSeedEvidenceLiveDB(t *testing.T) {
 	if dsn == "" {
 		t.Fatal("UZI_TEST_DATABASE_URL not set; the evidence harness needs the retained throwaway database")
 	}
+	ccSeedApply(t, dsn)
+}
+
+// ccSeedApply is the seed step itself, shared with TestAnalyticsEvidenceStatsCheckLiveDB (issue
+// #4921), which applies it to the database it seeded in the same process.
+func ccSeedApply(t *testing.T, dsn string) {
+	t.Helper()
 	ctx := context.Background()
 	// The marker comes first: nothing below connects for writing, migrates or inserts until it holds.
 	pmRequireThrowawayDB(ctx, t, dsn)

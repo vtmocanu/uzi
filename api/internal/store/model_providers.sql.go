@@ -1805,8 +1805,15 @@ type LockOperatorProviderKeyForEvidenceRow struct {
 }
 
 // Second half of the admin Test evidence fence: the exact key row the probe used, locked FOR SHARE, only
-// while it is at the probed key_rev and enabled. A replace, disable or delete that committed first finds
-// no row; one in flight holds the row FOR UPDATE, so this waits for it and re-checks (READ COMMITTED).
+// while it is at the probed key_rev and enabled. Every supported organization-key write (set, replace,
+// enable, disable, delete) takes the definition FOR NO KEY UPDATE before the key row, and a definition
+// delete takes it FOR UPDATE first; both conflict with LockOperatorProviderForEvidence's FOR SHARE, which
+// this transaction already holds, so contention with those writes serializes at the definition lock.
+// Under READ COMMITTED this statement's snapshot is taken after that lock was granted, so it sees the
+// committed key state and finds no row if the probed key id, key_rev or enablement no longer matches (a
+// no-op enable or disable changes none of them); a committed definition delete already left the first
+// half with no row. The key-row FOR SHARE still waits, bounded by lock_timeout, on a conflicting lock on
+// this row taken without the definition lock, and once acquired is held until the transaction ends.
 // Authorized caller: admin Test.
 func (q *Queries) LockOperatorProviderKeyForEvidence(ctx context.Context, arg LockOperatorProviderKeyForEvidenceParams) (LockOperatorProviderKeyForEvidenceRow, error) {
 	row := q.db.QueryRow(ctx, lockOperatorProviderKeyForEvidence, arg.KeyID, arg.ProviderID, arg.KeyRev)

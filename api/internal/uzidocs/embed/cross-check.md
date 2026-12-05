@@ -505,6 +505,18 @@ Code checks and the Claude policy below are unchanged. See
 [ADR-2149's #4103 amendment](../adr/2149-cross-check.md#amendment-2026-11-09--4103-codex-plan-output-schema)
 for the evidence and pending hosted owner acceptance.
 
+**Tool budget.** The Codex Plan checker may make 200 Read and Search calls,
+and its instructions say so. The result of the call that leaves 20 calls
+tells it to stop exploring and give its verdict. Its first request past the
+200th is refused without running, and the checker then has up to five
+minutes to return its verdict from what it has already read; that verdict
+goes through the same validation as any other, so an incomplete one still
+fails as `no_complete_verdict`. Another valid tool request after the
+refusal, the connection closing before a verdict, or the end of those five
+minutes fails the check as `tool_budget_exceeded`; a malformed or foreign
+tool request and a protocol error keep their own failures. Codex Code checks
+and eval grading keep the plain cap: their 201st call fails at once.
+
 ## Claude checker isolation
 
 The Claude checker's repository access tools are `Read`, `Grep` and `Glob`: no
@@ -610,6 +622,28 @@ the run's current attempt has arrived. Before then, or when it never arrives:
 | `activity capture unavailable` | The run started and finished but the current attempt emitted no marker. A missing marker does not prove an older worker; it can also mean capture failed early. |
 | `earlier attempt (generation N): ...` | A reclaimed checker's earlier attempt left a summary. It is labelled as that attempt's, and shown after the current state. A newer generation than the run reports is ignored. |
 | `historical; current capture unknown: ...` | The API predates the run's `claim_generation` field, so the newest summary cannot be bound to the current attempt. |
+
+### Provider error class
+
+When a Claude checker fails on a provider error the SDK classified as one of
+its typed values (`authentication_failed`, `oauth_org_not_allowed`,
+`account_on_hold`, `verification_required`, `billing_error`, `rate_limit`,
+`overloaded`, `invalid_request`, `model_not_found`, `server_error`, `unknown`,
+`max_output_tokens`, `cloud_credential_error`), it records the fixed
+diagnostic "Cross-check incomplete: provider reported an error." with the
+`provider_error` code, and the diagnostic and the worker's warning also carry
+that value as `provider_class`. An assistant error outside this set stays an
+unclassified `unknown_execution_error`, and a pinned model rejected with
+`model_not_found` before the model has produced any content makes the checker
+unavailable instead. The checker run page and `uzi run logs` show the class
+after the text, for example `(provider class: rate_limit)`, and
+`uzi run logs --json` keeps it in the payload. The field goes through the same
+secret redaction as every other diagnostic field: in the unlikely case a
+registered secret matches all or part of a class name, the value is masked,
+and the run page and `uzi run logs` then show the text alone (the worker's
+warning line may instead be withheld). Only these pinned values are ever
+displayed, never provider text. Codex checkers and every other code carry no
+`provider_class`, and older diagnostics without it display as before.
 
 ### Rolling out activity
 
@@ -828,8 +862,9 @@ eval grading are unchanged.
 - **Key shape is refused up front.** A key made only of number characters or
   holding a quote, a backslash, a comma, a colon, a bracket or a brace makes the
   check unavailable (`provider_key_shape`) before any model or gateway request.
-  See [The key](./providers.md#the-key) for the exact rule and how to replace the
-  key.
+  Settings, the admin page and `uzi provider test` warn when such a key is saved
+  or tested. See [The key](./providers.md#the-key) for the exact rule and how to
+  replace the key.
 
 Not covered, by design:
 

@@ -39,6 +39,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/ciartifacts"
 	"github.com/vtmocanu/uzi/api/internal/config"
 	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/forgecred"
 	"github.com/vtmocanu/uzi/api/internal/issueinput"
 	"github.com/vtmocanu/uzi/api/internal/issuesource"
 	"github.com/vtmocanu/uzi/api/internal/jointoken"
@@ -495,6 +496,12 @@ type Store interface {
 	PruneExpiredPendingOutcomeIdentities(context.Context, store.PruneExpiredPendingOutcomeIdentitiesParams) (int64, error)
 	GetCrossCheckChildProtocol(context.Context, uuid.UUID) (int32, error)
 	TerminalRejectionCustodySnapshot(context.Context, store.TerminalRejectionCustodySnapshotParams) (store.TerminalRejectionCustodySnapshotRow, error)
+	// Issue #4918: diagnostics-only evidence of an adoption-refusal park. The upsert returns rows
+	// affected (0 = stale or unpaired as the statement's snapshot saw it, a no-op; a stale write can
+	// still insert, so the reader re-checks stamp and pairing); the read is bound to the viewer through
+	// the run.
+	UpsertRunRecoveryWaitEvidence(context.Context, store.UpsertRunRecoveryWaitEvidenceParams) (int64, error)
+	GetRunRecoveryWaitEvidence(context.Context, store.GetRunRecoveryWaitEvidenceParams) (store.RunRecoveryWaitEvidence, error)
 	// Workers.
 	CreateWorker(ctx context.Context, arg store.CreateWorkerParams) (store.Worker, error)
 	GetWorkerByID(ctx context.Context, id uuid.UUID) (store.Worker, error)
@@ -4825,6 +4832,14 @@ type StateRequest struct {
 	// recovery_detail_adoption_refusal_v1; source_end_declined requires retained_source_end_hold_v1
 	// paired with run_registration_evidence_v1. httpx.DecodeJSON rejects unknown fields.
 	RecoveryDetail *string `json:"recovery_detail,omitempty"`
+	// RecoveryDetailReason and RecoveryDetailFinding are the diagnostics-only evidence of an
+	// adoption-refusal park (issue #4918): a closed-set reason and one redacted finding record, never
+	// a path. They are RAW JSON so no value can fail the strict request decode and refuse a park:
+	// recoveryWaitEvidenceOf validates them after the park committed and drops a malformed value
+	// with a fixed log code, and the park, its ACK, Resume and every SQL fence read only
+	// RecoveryDetail. A worker sends them only once the api advertises recovery_detail_evidence_v1.
+	RecoveryDetailReason  json.RawMessage `json:"recovery_detail_reason,omitempty"`
+	RecoveryDetailFinding json.RawMessage `json:"recovery_detail_finding,omitempty"`
 	// ProductiveTurns qualifies a recovery_cause "provider_outage" park (PRD #1733): the number
 	// of model turns the PARKING FLIGHT completed without error since its claim. A positive value
 	// is progress and starts a new provider-park streak at this park; zero or absent continues
@@ -7674,10 +7689,18 @@ func (s *Service) publishAttested(ctx context.Context, wkr store.Worker, runID u
 
 	// 5. Decrypt the bot PAT under the master box. box.Open errors carry no
 	// plaintext; wrap without exposing it (mirrors assembleClaim).
-	botPAT, err := s.box.Open(rc.TokenCiphertext)
+	botPAT, err := forgecred.Open(s.box, rc.TokenCiphertext)
 	if err != nil {
 		return PublishResult{}, fmt.Errorf("publish: bot PAT could not be decrypted")
 	}
+	// An App connection stores key material, not a usable token: exchange it for a
+	// short-lived installation token before the push.
+	pat, _, err := forge.ResolveRepoGitCredentialWithExpiry(ctx, forge.Type(rc.ForgeType), rc.BaseUrl, string(botPAT),
+		forge.GitRepo{Path: rc.RepoPath, ID: rc.ForgeProjectID, CloneURL: cloneURL}, 20*time.Second)
+	if err != nil {
+		return PublishResult{}, fmt.Errorf("publish: forge credential unavailable")
+	}
+	botPAT = []byte(pat)
 
 	// 6. Hand the mechanical push to the go-git broker (stubbable seam). Map its
 	// benign sentinels to skips; anything else is a best-effort 5xx.
@@ -7690,7 +7713,7 @@ func (s *Service) publishAttested(ctx context.Context, wkr store.Worker, runID u
 		WorkBranch:    coordinates.WorkBranch,
 		CheckpointKey: coordinates.CheckpointKey,
 		DefaultBranch: rc.DefaultBranch.String,
-		Username:      rc.BotUsername,
+		Username:      gitCredentialUsername(rc.ForgeType, rc.BotUsername, string(botPAT)),
 		PAT:           string(botPAT),
 		DeclaredTip:   tipOid,
 		Pack:          pack,

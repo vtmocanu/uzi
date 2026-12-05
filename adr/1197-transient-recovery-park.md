@@ -2269,3 +2269,198 @@ Decision record (AI-synced 2026-11-25). `ResumeWorkerRecoveryEpisode` is no long
 ## Amendment 2026-11-25, #4689: claim-time `forge_unreachable` park
 
 Decision record (AI-synced 2026-11-25). A started run whose claim-time default-branch guardrail refusal was caused only by a transient api-side forge read failure now enters `recovery_wait` with cause `forge_unreachable` instead of failing `guardrail_blocked`. It records no worker cooldown or health evidence. See the [ADR-1392 amendment](1392-forge-unreachable-preclone-park.md#amendment--2026-11-25-claim-time-guardrail-refusal-parks-a-started-run-4689).
+
+## Amendment 2026-12-02, #4918: a reason class and one redacted finding on secret-remediation holds (diagnostics only)
+
+Decision record (AI-synced 2026-12-02). This builds on the #4177 amendment
+([amendment](#amendment-2026-11-12-4177-a-closed-set-detail-on-the-adoption-failed-park-resume-refused-on-an-active-secret-remediation)).
+The owner of a `secret_remediation_active` or `remediation_proof_unknown` hold learned the detail but not
+which detector fired or which commit is restricted, and a routine checkpoint held under remediation said only
+`secret_remediation_pending`. A history rewrite needs the commit, and the choice between export and
+remediation needs the class. This amendment adds both as evidence that describes a hold and never decides
+one. Unchanged: guards, scans, admission proofs, custody and journal bytes; the Resume and fresh-resume
+predicates and their SQL fences; the park transaction, its acknowledgement and its timing. No new git work is
+added.
+
+**Reason classes.** Each class is bound to the tip actually probed or scanned.
+
+| Class | Meaning | Surfaces |
+|---|---|---|
+| `finding_on_source` | a trusted finding from a scan of exactly this hold's source or candidate | park, feed |
+| `restricted_root_reachable` | a restricted commit with an `ancestor` relation probed against exactly this hold's source or candidate | park, feed |
+| `restricted_root_on_related_tip` | an `ancestor` relation probed against another tip the guard must prove | park, feed |
+| `proof_unavailable` | missing, untrusted, unknown or stale proof | park, feed |
+| `finding_on_related_tip` | a trusted finding from the admission guard's own current scan of another tip it must prove | feed only |
+
+- Unclassified means no evidence. That includes an `unknown` probe interrupted by an abort or a deadline,
+  the rule `classifyRestrictedRoots` already applies. A class is never guessed.
+- Pairing: the three active park classes go with `secret_remediation_active`, and `proof_unavailable` with
+  `remediation_proof_unknown`. The worker sends evidence only when its reason pairs with the detail it sends,
+  the api drops an unpaired record, and the reader hides one.
+- Where two explanations exist, the earlier of the four park rows wins (`strongerHold`).
+- Where every relation is collected (`reachableFlaggedFindings`), one `ancestor` among mixed relations gives
+  `restricted_root_reachable`. Accepted limit: the loops that stop at the first non-divergent probe are not
+  changed to collect more.
+- User copy says "restricted commit".
+
+**Wire contract (frozen).**
+
+- On a `retained_recovery_adoption_failed` park report, `recovery_detail_reason` is one of the four park
+  classes, and `recovery_detail_finding` is `{ commit, detector?, rule_id?, attribution?, variable?, more? }`:
+  `commit` is 12 lowercase hex, `detector` is `gitleaks_rule` or `exact_value`, `attribution` is one of the
+  five kinds below, and `more` (1 to 999) counts the further valid findings.
+- `detector`, `rule_id` and `attribution` are all present or all absent; a commit alone is valid (a restricted
+  root). `exact_value` holds exactly when `rule_id` is `uzi-run-env` or `uzi-provider-key`, and
+  `detector_commit` exactly when the detector is `gitleaks_rule`. `variable` comes only with `uzi-run-env`,
+  and `more` only with a detector. A finding comes only with an active class.
+- Feature `recovery_detail_evidence_v1`, advertised unconditionally by the api. The worker sends the two fields
+  only after seeing it, and only beside a pairing `recovery_detail`, because an older api's strict decoder
+  answers 400 to unknown fields.
+- Client strip-resend: on the exact strict-decode refusal of a retained park, the client strips only the two
+  evidence fields and resends once. It keeps `recovery_detail`, `claim_generation` and `register_nonce`, and
+  resends through the same attempt evidence, so an earlier ambiguous send still turns a later refusal into
+  "outcome uncertain". Later sends on that registration are pre-stripped until the next register. Evidence can
+  cost at most one round trip and never the park.
+- The Run DTO gains the owner overlay `recovery_wait_reason?` and `recovery_wait_finding?` of the same shape.
+  Neither is in the `/api/v1` OpenAPI.
+
+**Attribution: the commit says how it was obtained.** A finding's commit can be later than the one that
+introduced the literal, and a rewrite aimed at it leaves the secret in place. So each producer records how it
+chose the commit, at the point where it already chooses it, with no new git work. The qualifiers are fixed
+strings without a semicolon, the separator of finding lists.
+
+| Kind | Producer | Qualifier shown with the commit |
+|---|---|---|
+| `commit_hit` | exact-value object scan; the hit object is a commit | none |
+| `object_history` | bounded `log -m --reverse --find-object` returned a first commit | `commit returned by object-history lookup` |
+| `scanned_tip` | no lookup answered (empty log, caught error, timeout, deadline spent) | `scanned tip, introducing commit unknown` |
+| `path_change` | exact-value path pass | `commit changes this path, introducing commit unknown` |
+| `detector_commit` | a Gitleaks finding with a non-empty commit, including a merge's own contribution | none |
+
+- The first four kinds come only with `exact_value`, `detector_commit` only with `gitleaks_rule`. When an object
+  finding and a path finding share a commit, the object finding comes first and wins the dedupe.
+- A finding label (`<commit12> <path>:<line> (rule X[, variable Y])`) gains `, <qualifier>` inside the
+  parentheses only for the three qualified kinds; every other label is byte-identical to before. The lead's
+  remediation prompt adds one sentence, to fix up the earliest unpublished commit that adds the literal, only
+  when a shown finding is qualified; a Gitleaks-only prompt is unchanged.
+- Rehydration exception: no worker state is added, so a finding rehydrated from a publication intent carries
+  no attribution. Its label renders as before, a plain commit, and it never becomes a finding record: a hold
+  explained only by restored findings has no recorded scan tip and reads `proof_unavailable`, and a restricted
+  root whose earlier finding was restored shows the root commit alone. Likewise, the #4177 crash rediscovery re-derives a restricted root from the
+  journal as a commit only, shown with "detector unavailable".
+
+**Field provenance.** Every outbound string is a fixed literal, a closed-set value or a field that passed
+validation. One worker validator (`agent/src/remediation-hold-evidence.ts`) covers the feed suffix, the park
+wire and the persistence log.
+
+- Rule id: it must match the id grammar and be `uzi-run-env`, `uzi-provider-key` or a rule id of the pinned
+  Gitleaks default ruleset, or the record is dropped. A rule id is scanner output, so it is attacker-reachable
+  text; with an allowlist, a stale list can only drop an id, never admit one.
+- Variable: it must match the name grammar, be one of the run's secret variables (the names of its scan
+  needles) and not look secret-shaped, since a name can be a value. Otherwise only the variable is dropped.
+- Redactor: the rule id, the commit, the variable and the composed feed suffix must come back from the run's
+  redactor unchanged; a placeholder from a spent budget counts as changed. A failing rule id or commit drops the
+  record, a failing variable drops the variable, and a failing suffix falls back to the bare class.
+- At most 1000 findings are examined, which caps `more` at 999.
+- The api checks the strict shape, the grammar and the pairing again and runs `ScrubUntrustedText` on the rule
+  id and variable. It drops a variable name holding an AWS key-id shape, and at write time keeps the variable
+  only when `rule_id` is `uzi-run-env` and the run holds a secret delivery receipt for that name (retired
+  versions included). Malformed or out-of-range evidence is dropped with a fixed log code; the park is never
+  refused for it. The table's CHECK constraints mirror the api validator, so a change to one must change the other;
+  `TestRecoveryWaitEvidenceOfRejectsEveryCheckViolation` fails when a CHECK has no fixture the validator refuses
+  (one direction only).
+
+**The vendored Gitleaks rule-id list.** `agent/src/gitleaks-rule-ids.ts` is generated by
+`scripts/gen-gitleaks-rule-ids.sh` from `config/gitleaks.toml` of the pinned release (v8.30.1: 222 ids, a
+recorded module sum and list digest). The generator downloads the module and checks its go.sum hash. Only when
+the download is unavailable (subject to the accepted limit below) does it read the baked binary, whose Go build info must name exactly the pinned
+module, version and sum. Either way it writes nothing unless the id grammar, the count and the digest hold.
+`agent/test/gitleaks-rule-ids.test.ts` recomputes the digest and pins parity with the three Gitleaks pins (the
+base and JVM worker Dockerfiles and Taskfile `GITLEAKS_VERSION`), so a version bump fails until the list is
+regenerated.
+
+Accepted limit (the generator header's LIMIT): the generator tells "unavailable" from "refused" by matching
+Go's error text, and Go embeds server-supplied text in some of those errors. Whoever answers the
+checksum-database requests can therefore steer a rejected answer into the fallback. That party can force the
+fallback without forging text anyway (refused connection, stalled TLS handshake, a 5xx). The fallback output
+is pinned by the same module sum, count and digest, so it can only reproduce the vendored list. Some
+checksum-database transport failures fail closed (reset, EOF, 429, 403); `GONOSUMDB` or `GOSUMDB=off` is a
+safe workaround, because the script checks the pinned sum itself.
+
+**Write path: asynchronous, monotonic, self-guarded.** The evidence write cannot delay, reshape or fail
+the park or its acknowledgement. The handler dispatches the job after its response writes without waiting
+for evidence storage. Those writes do not establish when the worker receives the acknowledgement.
+
+- The worker-state handler opens a request-scoped queue (`workersvc.WithAfterResponse`) and defers its flush.
+  After `tx.Commit`, an applied adoption park with validated evidence enqueues one job, stamped with the park's
+  own episode (the returned row's `recovery_wait_count`, after the park's +1). With no queue in ctx the job is
+  dispatched at once. The flush is idempotent and closes the queue; an append after the close dispatches at
+  once. `parkSourceEndDeclined` creates no job.
+- The job runs on the pool, never in the park transaction, under `context.WithTimeout(context.WithoutCancel(...), 2s)`.
+  It recovers panics, logs fixed codes only and is never retried.
+- The upsert guards itself. `INSERT … SELECT … FROM runs` requires the stamped `recovery_wait_count`,
+  `status = 'recovery_wait'`, cause `retained_recovery_adoption_failed` and the reason/detail pairing.
+  `ON CONFLICT (run_id) DO UPDATE` sets every column from `EXCLUDED`, NULLs and `recorded_at` included, so a
+  newer `proof_unavailable` clears an older full finding, but only `WHERE` the stored stamp is at most the new
+  one, so an older episode never replaces a newer row.
+- The reader's check is load-bearing. The guard sees only its own statement snapshot, so a write whose
+  snapshot predates a newer park or an uncommitted Resume can still insert a row stamped with the older
+  episode. `RecoveryWaitEvidenceForOwner` shows a row only while its stamp equals the loaded run's
+  `recovery_wait_count` and its reason pairs with the run's current detail. A later change must keep that
+  check: it can only omit evidence, never show another episode's.
+- Migration `00595_run_recovery_wait_evidence.sql` holds one row per
+  run, with `ON DELETE CASCADE` because the data is diagnostic and nothing gates on it, unlike the ADR-1296
+  custody tables. Up and Down set `lock_timeout = '5s'`. Down is lossy by design.
+
+**Visibility.** The overlay is set only on the run owner's single-run read (inside
+`viewer.ID == run.UserID && !opt.ForCard`), and the query binds the viewer through the run. It is never set in
+`runToDTO`, a list, a summary or the Slack card. `GetRunForViewer` admits admins, so a non-owner admin sees
+none. A lookup error is logged and leaves the fields absent; it never fails the run read.
+
+**Failure model.** Covered, meaning the outcome is defined and safe: a worker or api process crash with
+PostgreSQL running, a graceful api restart, and a lost HTTP ACK. Excluded: a PostgreSQL crash and storage or
+power loss.
+
+- Park committed, evidence not: the park stands and the owner sees the fallback. This is the outcome of a crash
+  or restart before the job ran (the job is a detached in-process goroutine and a graceful shutdown does not
+  wait for it), a job error, the 2 s timeout, and the foreign key's `KEY SHARE` lock waiting behind a
+  `FOR UPDATE` on the run.
+- Under a REPEATABLE READ or SERIALIZABLE server default, a concurrent writer can fail the job with 40001. That
+  is logged at Info as a no-op, the evidence is lost and the owner sees the fallback.
+- Lost ACK: the worker's resend finds the claim released and is refused with `ErrStaleClaim`. Nothing new is
+  written; the first attempt's job stands if it ran.
+- Worker crash, by settled journal state (no new journal write; the predecessor's detector is never recovered):
+  (A) not blocked and the old flagged commit not persisted: the old evidence is lost, and any reason comes from
+  the new claim's own callback scan; (B) not blocked, flagged commit persisted: `restricted_root_reachable` with
+  that root, commit only; (C) blocked with the runner gate satisfied: rediscovery gives
+  `restricted_root_reachable` with the root, or `proof_unavailable`, otherwise the fallback.
+- No outcome shows another episode's evidence or a wrong pairing; the worst case is omission.
+
+**Feed and run log.**
+
+- A routine publish (tick, milestone, iteration) shows at most 16 distinct hold keys between confirmed
+  publishes, then one notice, then the run log only, so a hold that keeps changing shape cannot fill the feed.
+  A hold line whose typed error a later failure replaced has its own 16-key budget, with no notice and no
+  run-log line past it.
+  A sink publish (park, pause, capture, credential switch, shutdown) is deduped by key and never capped.
+- The dedupe key leaves out the attribution, and for `scanned_tip` the commit (only the moving tip), so a
+  repeat of one finding stays one line per path (typed and replaced hold lines dedupe in separate sets, so one
+  shape can appear once on each).
+- Each completed persistence of at least one flagged commit writes one run-log line,
+  `remediation flagged commits persisted`, with a call-site label from a closed set and at most 20 validated
+  entries (detector, rule id, the variable when kept, 12-hex commit, attribution). It carries no path and no value and is
+  never a feed line. An in-memory-only latch writes no line.
+
+**Owner-accepted requirement gaps (owner decision 2026-12-01).**
+
+- Paths are withheld on every #4918 evidence surface: the feed line, park record and run-log entry carry no
+  path, and the CLI, TUI and web say "path withheld". The older #1932 push-block text, remediation prompt and
+  `secret_found` run-log fields still show paths (not covered by this withholding). A finding's path is attacker-authored repo text that can carry the
+  secret itself or forged copy (`agent/src/secret-finding-render.ts`).
+- Live checkpoint evidence stays on the feed. The `publication_withheld` run-health flag (#4257) stays
+  content-free, and a NULL-detail adoption park keeps the generic #4177 copy.
+
+**Known limits (not owner decisions).**
+
+- Like the #4177 class, the evidence is reported by the worker. It can be absent or under-report, and it
+  grants nothing.

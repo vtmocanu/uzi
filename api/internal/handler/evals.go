@@ -263,7 +263,11 @@ func writeEvalError(w http.ResponseWriter, err error) {
 	case errors.Is(err, evalsvc.ErrHoldoutTeardown):
 		httpx.ErrorReason(w, http.StatusConflict, "holdout cleanup is pending", evalsvc.ErrHoldoutTeardown.Error())
 	case errors.Is(err, evalsvc.ErrHoldoutConfirm):
-		httpx.ErrorReason(w, http.StatusConflict, "holdout evals cannot start yet", evalsvc.ErrHoldoutConfirm.Error())
+		httpx.ErrorReason(w, http.StatusConflict, "verify that the attached holdout fails on the pinned base before confirming", evalsvc.ErrHoldoutConfirm.Error())
+	case errors.Is(err, evalsvc.ErrHoldoutDisabled), errors.Is(err, evalsvc.ErrHoldoutImageDenied):
+		httpx.ErrorReason(w, http.StatusConflict, "holdout policy prevents confirmation", err.Error())
+	case errors.Is(err, evalsvc.ErrHoldoutReupload):
+		httpx.ErrorReason(w, http.StatusConflict, "upload the holdout manifest again", err.Error())
 	case errors.Is(err, evalsvc.ErrPublicationPolicyConflict):
 		httpx.ErrorReason(w, http.StatusConflict, "eval publication policy revision no longer matches", evalsvc.ErrPublicationPolicyConflict.Error())
 	case errors.Is(err, evalsvc.ErrRevisionConflict):

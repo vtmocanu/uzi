@@ -381,6 +381,9 @@ api:
   # api replicas x value against Postgres max_connections. Unset means the DATABASE_URL
   # pool_max_conns, else 20. Per-connection memory, statement-cache overrides and the sizing
   # estimate: docs/configuration.md "Database connection memory and sizing".
+  # DB_MIN_IDLE_CONNS (optional, QUOTED string, e.g. "2"): idle connections each api replica
+  # keeps warm; default 2, "0" disables. Unset means the DATABASE_URL pool_min_idle_conns, else 2.
+  # Clamped to the effective pool size. Warm connections count within replicas x DB_MAX_CONNS.
   config:
     API_ADDR: ":8080"
     # Optional startup forge seed type: gitlab (default), forgejo, or github.
@@ -863,7 +866,7 @@ workers:
     # so the fleet rolls as its workers finish their runs. It must be concrete: the
     # controller-deployment template wraps it in `required`, so a blank tag fails the
     # render loudly rather than shipping an empty image reference.
-    tag: "0.87.0-rc.33"
+    tag: "0.87.0-rc.34"
   # The Harbor pull secret IN THE WORKER NAMESPACE. It cannot be the release
   # namespace's copy: a ServiceAccount's imagePullSecrets can only name a Secret in
   # its OWN namespace. Empty = no pull secret (the KinD smoke, where the agent image

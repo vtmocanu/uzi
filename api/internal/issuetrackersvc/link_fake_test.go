@@ -135,6 +135,9 @@ func (f *fakeQuerier) LockIssueTrackerConnectionByIdentityForUpdate(_ context.Co
 }
 
 func (f *fakeQuerier) LockIssueTrackerConnectionForShareForUser(ctx context.Context, a store.LockIssueTrackerConnectionForShareForUserParams) (store.IssueTrackerConnection, error) {
+	if f.beforeShareLock != nil {
+		f.beforeShareLock()
+	}
 	return f.GetIssueTrackerConnectionForUser(ctx, store.GetIssueTrackerConnectionForUserParams(a))
 }
 

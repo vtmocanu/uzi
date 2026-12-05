@@ -1,13 +1,15 @@
 package apitypes
 
-// Slack notification preference wire types (PRD #4849). Each owner chooses, per informational
-// event class, whether uzi pings them in Slack or only updates the live run card. No saved row
-// means every class pings, which is the behaviour before preferences existed.
+// Slack notification preference wire types (PRD #4849, #4850). Each owner chooses, per
+// informational event class, whether uzi pings them in Slack or only updates the live run card,
+// and may set quiet hours during which pingable events wait for one "While you were away" summary.
+// No saved row means every class pings and no quiet hours, which is the behaviour before
+// preferences existed.
 
 // The values a Slack notification class can take. Outcome, Progress and Health accept
 // SlackNotifyPing and SlackNotifyCardOnly. Automation accepts SlackNotifyPing and SlackNotifyOff;
-// SlackNotifyDigestOnly is admitted by the store CHECK for the digest work (#4850) but the API
-// refuses it until then.
+// SlackNotifyDigestOnly is admitted by the store CHECK for the daily digest work (#4850 M2) but the
+// API refuses it until the digest lands.
 const (
 	SlackNotifyPing       = "ping"
 	SlackNotifyCardOnly   = "card_only"
@@ -15,22 +17,49 @@ const (
 	SlackNotifyDigestOnly = "digest_only"
 )
 
+// Where the time zone behind the quiet window came from (SlackNotifyPrefsDTO.TZSource): the zone
+// Slack reported for the linked member, or UTC because Slack reported none (missing, invalid, not
+// yet fetched, or fetched for a different Slack member). SlackTZSourceUTCFallback is also returned
+// when the zone could not be read: a PUT whose save committed answers 200 with the saved
+// preferences and the UTC fallback if its follow-up read fails. A client's "using UTC" line is
+// therefore a best-effort description, not proof that Slack reported no zone.
+const (
+	SlackTZSourceSlack       = "slack"
+	SlackTZSourceUTCFallback = "utc_fallback"
+)
+
 // SlackNotifyPrefsDTO is the body of GET and PUT /api/me/slack/prefs: the owner's choice for
-// each configurable event class. The classes that always post (decisions, owner-action holds
-// and account notices) have no field.
+// each configurable event class, their quiet hours and the zone those hours are read in. The
+// classes no preference holds back (owner-action holds and account notices) have no field.
+//
+// QuietStart and QuietEnd are "HH:MM" wall-clock times in the owner's zone, both set or both ""
+// (quiet hours off); the window may cross midnight. DecisionsRespectQuiet lets plan and question
+// cards wait for the window to end too. ShowRunDetails (default false) makes active live run cards
+// show the detailed view; unless it is true they stay compact. Terminal cards are unchanged. TZ and TZSource are read-only: the IANA zone the times are
+// read in ("UTC" when TZSource is SlackTZSourceUTCFallback) and where it came from.
 type SlackNotifyPrefsDTO struct {
-	Outcome    string `json:"outcome"`
-	Progress   string `json:"progress"`
-	Health     string `json:"health"`
-	Automation string `json:"automation"`
+	Outcome               string `json:"outcome"`
+	Progress              string `json:"progress"`
+	Health                string `json:"health"`
+	Automation            string `json:"automation"`
+	QuietStart            string `json:"quiet_start"`
+	QuietEnd              string `json:"quiet_end"`
+	DecisionsRespectQuiet bool   `json:"decisions_respect_quiet"`
+	ShowRunDetails        bool   `json:"show_run_details"`
+	TZ                    string `json:"tz"`
+	TZSource              string `json:"tz_source"`
 }
 
-// DefaultSlackNotifyPrefs is what an owner with no saved preferences gets: every class pings.
+// DefaultSlackNotifyPrefs is what an owner with no saved preferences gets: every class pings, no
+// quiet hours, and the UTC fallback zone (the handler overwrites the zone from the owner's Slack
+// link when there is one).
 func DefaultSlackNotifyPrefs() SlackNotifyPrefsDTO {
 	return SlackNotifyPrefsDTO{
 		Outcome:    SlackNotifyPing,
 		Progress:   SlackNotifyPing,
 		Health:     SlackNotifyPing,
 		Automation: SlackNotifyPing,
+		TZ:         "UTC",
+		TZSource:   SlackTZSourceUTCFallback,
 	}
 }

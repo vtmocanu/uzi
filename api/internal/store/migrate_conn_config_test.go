@@ -36,6 +36,21 @@ func TestMigrateConnConfigRejectsInvalidPoolParam(t *testing.T) {
 	}
 }
 
+// TestMigrateConnConfigRejectsNegativeMinIdleConns keeps boot failing on a negative idle floor
+// and accepts (and strips) a valid one.
+func TestMigrateConnConfigRejectsNegativeMinIdleConns(t *testing.T) {
+	if _, err := migrateConnConfig("postgres://u@db:5432/uzi?pool_min_idle_conns=-1"); err == nil {
+		t.Fatal("migrateConnConfig accepted pool_min_idle_conns=-1")
+	}
+	cc, err := migrateConnConfig("postgres://u@db:5432/uzi?pool_min_idle_conns=2")
+	if err != nil {
+		t.Fatalf("migrateConnConfig rejected pool_min_idle_conns=2: %v", err)
+	}
+	if _, ok := cc.RuntimeParams["pool_min_idle_conns"]; ok {
+		t.Errorf("pool_min_idle_conns would be sent to Postgres; params: %v", cc.RuntimeParams)
+	}
+}
+
 // TestRegisterMigrationDSN pins the boot wiring's seam: a DSN carrying pool settings registers
 // (Migrate then opens the stripped config by name), and an invalid pool setting fails boot.
 func TestRegisterMigrationDSN(t *testing.T) {

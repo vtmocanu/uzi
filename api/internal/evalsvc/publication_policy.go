@@ -367,6 +367,14 @@ func refreshPublicationAdmission(ctx context.Context, tx pgx.Tx, q *store.Querie
 		return store.Eval{}, false, err
 	}
 	if next.Mode == publishDraftPR && row.BaseSha != next.BaseSHA {
+		// A return to this base later must not revive the old attachment.
+		// Keep its metadata while retiring the ciphertext and custody.
+		if err := revokeHoldoutAttempts(ctx, tx, &row.ID, nil); err != nil {
+			return store.Eval{}, false, err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE eval_holdouts SET ciphertext=NULL WHERE eval_id=$1 AND ciphertext IS NOT NULL`, row.ID); err != nil {
+			return store.Eval{}, false, err
+		}
 		if _, err := tx.Exec(ctx, "UPDATE evals SET base_sha = $2 WHERE id = $1", row.ID, next.BaseSHA); err != nil {
 			return store.Eval{}, false, err
 		}

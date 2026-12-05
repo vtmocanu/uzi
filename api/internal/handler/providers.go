@@ -723,7 +723,11 @@ func (h *Handler) PutMyProviderKey(w http.ResponseWriter, r *http.Request) {
 	if snapshot.Engine == providers.EngineCodex {
 		expectedKind = store.KindOpenAICompatibleKey
 	}
-	material, err := h.sealUserSecret(r.Context(), user.ID, expectedKind, []byte(key))
+	// The key-shape advisory is a fixed category computed from the trimmed key before it is sealed; the
+	// response carries the category and never the key.
+	plain := []byte(key)
+	keyShape := providers.KeyShapeWarning(plain)
+	material, err := h.sealUserSecret(r.Context(), user.ID, expectedKind, plain)
 	if err != nil {
 		if h.writeVaultLocked(w, err) {
 			return
@@ -792,7 +796,11 @@ func (h *Handler) PutMyProviderKey(w http.ResponseWriter, r *http.Request) {
 		internalProviderError(w, "set provider key", err)
 		return
 	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"provider": providerDTO(row)})
+	body := map[string]any{"provider": providerDTO(row)}
+	if keyShape != "" {
+		body["key_shape_warning"] = keyShape
+	}
+	httpx.JSON(w, http.StatusOK, body)
 }
 
 // DeleteMyProviderKey removes the provider's key.

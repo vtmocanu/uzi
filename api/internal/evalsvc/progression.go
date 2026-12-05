@@ -26,6 +26,9 @@ func (s *Service) Advance(ctx context.Context, ownerID, evalID uuid.UUID) error 
 	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
 		return err
 	}
+	if err := store.LockSettingsAdmission(ctx, tx); err != nil {
+		return err
+	}
 	q := s.q.WithTx(tx)
 	if err := store.LockSecretMutationShared(ctx, tx, ownerID); err != nil {
 		return err
@@ -40,12 +43,15 @@ func (s *Service) Advance(ctx context.Context, ownerID, evalID uuid.UUID) error 
 	if row.Status != "running" && row.Status != "grading" {
 		return nil
 	}
-	if len(row.GradeConfig) != 0 && row.SpendThresholdUsd.Valid {
+	if (len(row.GradeConfig) != 0 || row.HoldoutVersion.Valid) && row.SpendThresholdUsd.Valid {
 		stopped, err := s.stopGradedEvalAtSpendThreshold(ctx, tx, q, row)
 		if err != nil {
 			return err
 		}
 		if stopped {
+			if err := advanceHoldoutLocked(ctx, tx, q, row, true); err != nil {
+				return err
+			}
 			if err := trimIfEvalTerminal(ctx, tx, row.ID, row.OwnerUserID); err != nil {
 				return err
 			}
@@ -83,6 +89,9 @@ func (s *Service) Advance(ctx context.Context, ownerID, evalID uuid.UUID) error 
 		}
 	}
 	if err == nil {
+		if err := advanceHoldoutLocked(ctx, tx, q, row, false); err != nil {
+			return err
+		}
 		if err := s.advanceGradeLocked(ctx, tx, q, row); err != nil {
 			return err
 		}

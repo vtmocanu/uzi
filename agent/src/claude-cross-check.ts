@@ -47,7 +47,7 @@ import {
   type IsolationSurface,
 } from "./isolated-executor.js";
 import { buildSdkEnv, type SdkCredential } from "./sdk-env.js";
-import { crossCheckDiagnostic, crossCheckExecutionError } from "./cross-check-diagnostic.js";
+import { crossCheckDiagnostic, crossCheckExecutionError, crossCheckProviderError, providerClassOf } from "./cross-check-diagnostic.js";
 import { defaultQueryFn, isErrorResult, isResult, mapSdkMessage, promptStream } from "./sdk-messages.js";
 import { killProcessGroup, killProcessGroupOnly, processGroupPresent, spawnDetached } from "./sdk-spawn.js";
 import { CrossCheckConfinementError, priorCrossCheckFailure } from "./cross-check-confinement.js";
@@ -490,12 +490,6 @@ export interface ClaudeCrossCheckOptions {
   stdoutGuardForTest?: (guard: ClaudeStdoutGuard) => void;
 }
 
-// Pinned SDKAssistantMessageError literals; arbitrary assistant errors remain unclassified.
-const ASSISTANT_ERRORS = new Set<string>([
-  "authentication_failed", "oauth_org_not_allowed", "account_on_hold", "verification_required",
-  "billing_error", "rate_limit", "overloaded", "invalid_request", "model_not_found",
-  "server_error", "unknown", "max_output_tokens", "cloud_credential_error",
-]);
 const ERROR_RESULTS = new Set<string>([
   "error_during_execution", "error_max_turns", "error_max_budget_usd",
 ]);
@@ -691,7 +685,7 @@ export class ClaudeCrossCheck {
             // PINNED model rejected before any model content is the user's configuration; any
             // other error, or the same classification on a worker-default model, stays model_error.
             if (error === "model_not_found" && modelPinned && !sawContent) throw new CrossCheckCheckerUnavailableError();
-            if (typeof error === "string" && ASSISTANT_ERRORS.has(error)) throw crossCheckExecutionError("provider_error");
+            if (providerClassOf(error) !== undefined) throw crossCheckProviderError(error);
             throw new Error("cross-check model error");
           }
           if (hasContent(frame)) sawContent = true;

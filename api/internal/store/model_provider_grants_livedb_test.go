@@ -31,9 +31,58 @@ func grantsInsertOperatorDef(ctx context.Context, t *testing.T, pool *pgxpool.Po
 	return id
 }
 
+// grantPair is one model_provider_grants row.
+type grantPair struct{ provider, user uuid.UUID }
+
+// grantsSeed names every row a Down case seeded, so the state read before the Down is pinned to it.
+type grantsSeed struct {
+	defs   []uuid.UUID
+	grants []grantPair
+}
+
+// grantsDownState is what a refused Down must leave identical: every definition's values (ordered by
+// id), the definition identity set, and the complete ordered set of grant pairs.
+type grantsDownState struct{ defValues, defIDs, grants string }
+
+// The Down cases run goose at 00577 and 00578, so the reads name the columns those heads carry
+// (00476, 00524, 00577) and never use SELECT * or a generated reader, whose column lists belong to head.
+// COALESCE turns an empty set into "" rather than a NULL a string cannot hold.
+const (
+	grantsDownDefValuesSQL = `SELECT COALESCE(string_agg(row_to_json(d)::text, E'\n' ORDER BY d.id), '') FROM (
+        SELECT id, owner_user_id, name, engine, current_revision, retired_at, created_at, credential_mode, scope_owner_id, operator_all_users
+        FROM model_providers) d`
+	grantsDownDefIDsSQL = `SELECT COALESCE(string_agg(id::text, ',' ORDER BY id), '') FROM model_providers`
+	grantsDownPairsSQL  = `SELECT COALESCE(string_agg((provider_id, user_id)::text, ',' ORDER BY provider_id, user_id), '') FROM model_provider_grants`
+)
+
+func readGrantsDownState(ctx context.Context, t *testing.T, pool *pgxpool.Pool) grantsDownState {
+	t.Helper()
+	return grantsDownState{
+		defValues: scalar[string](ctx, t, pool, grantsDownDefValuesSQL),
+		defIDs:    scalar[string](ctx, t, pool, grantsDownDefIDsSQL),
+		grants:    scalar[string](ctx, t, pool, grantsDownPairsSQL),
+	}
+}
+
+// want renders the seed the way readGrantsDownState renders the identity and grant sets.
+func (s grantsSeed) want() (defIDs, grants string) {
+	ids := make([]string, len(s.defs))
+	for i, d := range s.defs {
+		ids[i] = d.String()
+	}
+	slices.Sort(ids)
+	pairs := make([]string, len(s.grants))
+	for i, g := range s.grants {
+		pairs[i] = fmt.Sprintf("(%s,%s)", g.provider, g.user)
+	}
+	slices.Sort(pairs)
+	return strings.Join(ids, ","), strings.Join(pairs, ",")
+}
+
 // TestModelProviderGrantsDownGuardsLiveDB: each Down is tested one step from exactly its own version. It
-// refuses with its own sentinel while a grant exists or the all-users switch is on, changing nothing, and
-// succeeds when neither does.
+// refuses with its own sentinel while a grant exists or the all-users switch is on, and succeeds when
+// neither does. A refused Down leaves every definition's values (by id, operator_all_users included), the
+// definition identity set and the complete ordered set of grant pairs identical, not merely the counts.
 func TestModelProviderGrantsDownGuardsLiveDB(t *testing.T) {
 	const (
 		sGrant    = "refusing to roll back 00577: recipient grant(s) exist"
@@ -41,29 +90,31 @@ func TestModelProviderGrantsDownGuardsLiveDB(t *testing.T) {
 		sValidate = "refusing to roll back 00578: all-users organization definition(s) exist"
 		sValGrant = "refusing to roll back 00578: recipient grant(s) exist"
 	)
+	grantFixture := func(name string) func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) grantsSeed {
+		return func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) grantsSeed {
+			def := grantsInsertOperatorDef(ctx, t, pool, name)
+			user, _ := newProductUser(ctx, t, pool)
+			mustExec(ctx, t, pool, `INSERT INTO model_provider_grants (provider_id, user_id) VALUES ($1, $2)`, def, user)
+			return grantsSeed{defs: []uuid.UUID{def}, grants: []grantPair{{def, user}}}
+		}
+	}
+	allUsersFixture := func(name string) func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) grantsSeed {
+		return func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) grantsSeed {
+			def := grantsInsertOperatorDef(ctx, t, pool, name)
+			mustExec(ctx, t, pool, `UPDATE model_providers SET operator_all_users = true WHERE id = $1`, def)
+			return grantsSeed{defs: []uuid.UUID{def}}
+		}
+	}
 	cases := []struct {
 		name, migrate string
-		fixture       func(ctx context.Context, t *testing.T, pool *pgxpool.Pool)
+		fixture       func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) grantsSeed
+		allUsers      bool
 		sentinel      string
 	}{
-		{"00577 with a grant", grantsMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
-			def := grantsInsertOperatorDef(ctx, t, pool, "g560")
-			user, _ := newProductUser(ctx, t, pool)
-			mustExec(ctx, t, pool, `INSERT INTO model_provider_grants (provider_id, user_id) VALUES ($1, $2)`, def, user)
-		}, sGrant},
-		{"00577 with all-users on", grantsMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
-			def := grantsInsertOperatorDef(ctx, t, pool, "a560")
-			mustExec(ctx, t, pool, `UPDATE model_providers SET operator_all_users = true WHERE id = $1`, def)
-		}, sAllUsers},
-		{"00578 with all-users on", grantsValidateMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
-			def := grantsInsertOperatorDef(ctx, t, pool, "a561")
-			mustExec(ctx, t, pool, `UPDATE model_providers SET operator_all_users = true WHERE id = $1`, def)
-		}, sValidate},
-		{"00578 with a named grant only", grantsValidateMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
-			def := grantsInsertOperatorDef(ctx, t, pool, "g561")
-			user, _ := newProductUser(ctx, t, pool)
-			mustExec(ctx, t, pool, `INSERT INTO model_provider_grants (provider_id, user_id) VALUES ($1, $2)`, def, user)
-		}, sValGrant},
+		{"00577 with a grant", grantsMigration, grantFixture("g560"), false, sGrant},
+		{"00577 with all-users on", grantsMigration, allUsersFixture("a560"), true, sAllUsers},
+		{"00578 with all-users on", grantsValidateMigration, allUsersFixture("a561"), true, sValidate},
+		{"00578 with a named grant only", grantsValidateMigration, grantFixture("g561"), false, sValGrant},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -72,11 +123,29 @@ func TestModelProviderGrantsDownGuardsLiveDB(t *testing.T) {
 			if head := appliedVersion(ctx, t, pool); head != m.version {
 				t.Fatalf("database head = %d, want exactly %d", head, m.version)
 			}
-			c.fixture(ctx, t, pool)
-			before := opRowCounts(ctx, t, pool, "model_providers", "model_provider_grants")
+			seed := c.fixture(ctx, t, pool)
+			before := readGrantsDownState(ctx, t, pool)
+			// Pin the baseline to the seed, so an empty-equals-empty comparison cannot pass.
+			wantIDs, wantGrants := seed.want()
+			if before.defIDs != wantIDs {
+				t.Fatalf("definitions before the Down = %q, want exactly the seeded %q", before.defIDs, wantIDs)
+			}
+			if before.grants != wantGrants {
+				t.Fatalf("grant pairs before the Down = %q, want exactly the seeded %q", before.grants, wantGrants)
+			}
+			if c.allUsers && (wantGrants != "" || !strings.Contains(before.defValues, `"operator_all_users":true`)) {
+				t.Fatalf("an all-users case must seed no grant and an all-users definition: grants %q, definitions %s", wantGrants, before.defValues)
+			}
 			wantPgError(t, "the guarded Down", store.MigrateDownTo(ctx, dsn, m.predecessor), "P0001", c.sentinel)
-			if after := opRowCounts(ctx, t, pool, "model_providers", "model_provider_grants"); after != before {
-				t.Errorf("a refused Down changed the data: %s -> %s", before, after)
+			after := readGrantsDownState(ctx, t, pool)
+			if after.defValues != before.defValues {
+				t.Errorf("a refused Down changed the definition values:\nbefore:\n%s\nafter:\n%s", before.defValues, after.defValues)
+			}
+			if after.defIDs != before.defIDs {
+				t.Errorf("a refused Down changed the definition set: %q -> %q", before.defIDs, after.defIDs)
+			}
+			if after.grants != before.grants {
+				t.Errorf("a refused Down changed the grant pairs: %q -> %q", before.grants, after.grants)
 			}
 			if head := appliedVersion(ctx, t, pool); head != m.version {
 				t.Errorf("a refused Down moved the goose head to %d, want %d", head, m.version)

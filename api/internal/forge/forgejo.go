@@ -23,9 +23,12 @@ import (
 // self-reported, so nothing security-relevant may hang on it (D4 L2).
 const forgejoMinVersion = "v16.0.0"
 
-// forgejoPerPage is the pagination page size for every list call. 50 is a safe
-// value under Forgejo's default MAX_RESPONSE_ITEMS; the driver paginates until
-// the Link header stops advancing, so the exact size only trades round-trips.
+// forgejoPerPage is the requested pagination page size for every list call. 50 is
+// Forgejo's default MAX_RESPONSE_ITEMS, and the server clamps a larger request
+// down to that setting. The SDK loops follow the Link header (resp.NextPage), so
+// the exact size only trades round-trips. The hand-rolled issue-timeline loop
+// (ListIssueLabelEvents) gets no Link header and ends only on an empty page,
+// since a lowered setting makes every page shorter than this.
 const forgejoPerPage = 50
 
 // forgejoDefaultLabelColor is used when EnsureLabels is handed a label with no

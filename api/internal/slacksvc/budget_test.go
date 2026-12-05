@@ -18,6 +18,10 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
+// methodUnregisteredForTest is a Slack method the budget has no registration for, neither a token
+// bucket nor a hold.
+const methodUnregisteredForTest = "chat.pinMessage"
+
 type budgetClock struct {
 	mu sync.Mutex
 	t  time.Time
@@ -156,8 +160,13 @@ func TestBudgetIgnoresOtherErrorsAndUnknownMethods(t *testing.T) {
 	if !b.Admit(MethodChatUpdate, PriorityDecision) {
 		t.Fatal("non-429 errors must not deny")
 	}
-	if !b.Admit("chat.postMessage", PriorityTelemetry) {
+	if !b.Admit(methodUnregisteredForTest, PriorityTelemetry) {
 		t.Fatal("unregistered methods are unbudgeted")
+	}
+	// An unregistered method records no hold either: its 429 is dropped.
+	b.Observe(methodUnregisteredForTest, &slack.RateLimitedError{RetryAfter: time.Minute})
+	if ready, _ := b.ScheduledReady("C1", PriorityDecision, 1); !ready {
+		t.Fatal("an unregistered method's 429 must not hold chat.postMessage")
 	}
 	var nilB *SlackBudget
 	if !nilB.Admit(MethodChatUpdate, PriorityTelemetry) {
@@ -574,7 +583,7 @@ func TestBudgetNextAdmit(t *testing.T) {
 	if got := b.NextAdmit(MethodChatUpdate, PriorityDecision).Sub(c.now()); got != time.Minute {
 		t.Fatalf("inside a 429 window the next admission is its end, got %v", got)
 	}
-	if !b.NextAdmit("chat.postMessage", PriorityDecision).IsZero() {
+	if !b.NextAdmit(methodUnregisteredForTest, PriorityDecision).IsZero() {
 		t.Fatal("an unbudgeted method has no admission time")
 	}
 }
@@ -949,5 +958,22 @@ func TestBudgetAdmissibleHoldsOnAClockThatAdvancesEveryRead(t *testing.T) {
 	drainMethod(t, b, MethodViewsPublish, 80, 0)
 	if b.Admissible(MethodViewsPublish, PriorityDecision) {
 		t.Fatal("an empty bucket must not be admissible on an advancing clock")
+	}
+}
+
+// chat.postMessage is registered hold-only: Admit and the non-consuming Admissible both treat it as
+// unbudgeted, at every priority, and agree with each other (the App Home's pre-read gate and the
+// consuming call must never disagree on a method).
+func TestBudgetHoldOnlyPostMessageIsUnbudgetedInAdmitAndAdmissible(t *testing.T) {
+	b, _ := newTestBudget()
+	for _, prio := range []Priority{PriorityTelemetry, PriorityStatus} {
+		for i := 0; i < 3; i++ {
+			if !b.Admissible(MethodChatPostMessage, prio) {
+				t.Fatalf("Admissible(chat.postMessage, %v) refused a hold-only method", prio)
+			}
+			if !b.Admit(MethodChatPostMessage, prio) {
+				t.Fatalf("Admit(chat.postMessage, %v) refused a hold-only method", prio)
+			}
+		}
 	}
 }

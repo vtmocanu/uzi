@@ -20,6 +20,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/capability"
 	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/forgecred"
 	"github.com/vtmocanu/uzi/api/internal/issueinput"
 	"github.com/vtmocanu/uzi/api/internal/issuetracker"
 	"github.com/vtmocanu/uzi/api/internal/leadcfg"
@@ -419,11 +420,24 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// nothing reaches the forge.
 	var botPAT []byte
 	if !isolated {
-		botPAT, err = s.box.Open(rc.TokenCiphertext)
+		// forgecred.Open, not box.Open: a GitHub App connection stores a
+		// domain-separated envelope, and the raw box cannot authenticate it.
+		botPAT, err = forgecred.Open(s.box, rc.TokenCiphertext)
 		if err != nil {
-			// box.Open errors carry no plaintext.
+			// Decrypt errors carry no plaintext.
 			return nil, fmt.Errorf("%w: bot PAT could not be decrypted", errCredentialUnavailable)
 		}
+		// An App connection is refused here until worker delivery is enabled (see
+		// forgeAppWorkerDelivery). The App private key never reaches a worker either way.
+		if err := refuseAppForWorker(botPAT); err != nil {
+			return nil, err
+		}
+		gitToken, _, resolveErr := forge.ResolveRepoGitCredentialWithExpiry(ctx, forge.Type(rc.ForgeType), rc.BaseUrl, string(botPAT),
+			forge.GitRepo{Path: rc.RepoPath, ID: rc.ForgeProjectID, CloneURL: rc.RepoWebUrl + ".git"}, 20*time.Second)
+		if resolveErr != nil {
+			return nil, fmt.Errorf("%w: forge credential could not be resolved", errCredentialUnavailable)
+		}
+		botPAT = []byte(gitToken)
 	}
 
 	// A trial's only forge credential goes to the worker's checkout seam.
@@ -1115,7 +1129,9 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 			ForgeType:       rc.ForgeType,
 		},
 		Secrets: ClaimSecrets{
-			ForgeUsername:       rc.BotUsername,
+			// Installation tokens authenticate as GitHub's machine user, not as the
+			// App's bot login; commit and PR attribution still use rc.BotUsername.
+			ForgeUsername:       gitCredentialUsername(rc.ForgeType, rc.BotUsername, string(botPAT)),
 			ForgePAT:            string(botPAT),
 			ForgeFetchPAT:       forgeFetchPAT,
 			AnthropicOAuthToken: string(anthropic),

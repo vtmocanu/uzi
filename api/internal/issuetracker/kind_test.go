@@ -9,6 +9,8 @@ func TestParseKind(t *testing.T) {
 		ok   bool
 	}{
 		{"youtrack", KindYouTrack, true},
+		{"asana", KindAsana, true},
+		{"Asana", "", false},
 		{"YouTrack", "", false},
 		{" youtrack", "", false},
 		{"", "", false},
@@ -31,7 +33,7 @@ func TestSupportedKindsRoundTrip(t *testing.T) {
 			t.Errorf("ParseKind(%q) = %q, %v", k, got, ok)
 		}
 	}
-	if got := SupportedKindsList(); got != "youtrack" {
+	if got := SupportedKindsList(); got != "youtrack, asana" {
 		t.Errorf("SupportedKindsList() = %q", got)
 	}
 }

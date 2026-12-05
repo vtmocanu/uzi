@@ -2,5 +2,11 @@
   "outcome": "x",
   "progress": "x",
   "health": "x",
-  "automation": "x"
+  "automation": "x",
+  "quiet_start": "x",
+  "quiet_end": "x",
+  "decisions_respect_quiet": true,
+  "show_run_details": true,
+  "tz": "x",
+  "tz_source": "x"
 }

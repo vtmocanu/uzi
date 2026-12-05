@@ -849,10 +849,13 @@ var wantRouteMounts = []routeMount{
 	{"GET", "/api/controller/holdouts/{attemptID}/provision", noLimiter},
 	{"POST", "/api/controller/holdouts/{attemptID}/provision", noLimiter},
 	{"POST", "/api/controller/holdouts/{attemptID}/transition", noLimiter},
+	{"GET", "/api/holdout-worker/{attemptID}/artifact", noLimiter},
+	{"POST", "/api/holdout-worker/{attemptID}/artifact-verified", noLimiter},
 	{"GET", "/api/holdout-worker/{attemptID}/bundle", noLimiter},
 	{"POST", "/api/holdout-worker/{attemptID}/claim", noLimiter},
 	{"POST", "/api/holdout-worker/{attemptID}/launch", noLimiter},
 	{"POST", "/api/holdout-worker/{attemptID}/result", noLimiter},
+	{"POST", "/api/holdout-worker/{attemptID}/stage-verified", noLimiter},
 	// Controller cordon control-write (PRD #422 M4): a fleet-scoped controller-only
 	// route behind RequireController, not a per-user credential, so no per-user
 	// limiter — like the poll and status routes above.
@@ -867,6 +870,9 @@ var wantRouteMounts = []routeMount{
 	{"POST", "/api/chats/{id}/proposals/{pid}/confirm", limForge},
 	{"POST", "/api/chats/{id}/proposals/{pid}/dismiss", noLimiter},
 	{"POST", "/api/forge/connections/", noLimiter},
+	// The App route mints an installation token upstream, so it rides the same
+	// per-user forge budget as the other proxying routes.
+	{"POST", "/api/forge/connections/github-app", limForge},
 	{"POST", "/api/forge/connections/{id}/privilege-check", limForge},
 	{"POST", "/api/forge/connections/{id}/verify", limForge},
 	{"POST", "/api/issue-trackers/connections/", limForge},
