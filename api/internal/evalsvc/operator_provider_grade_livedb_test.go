@@ -335,7 +335,7 @@ func (g *opGrade) wantPin(evalID uuid.UUID, cross, operator bool) {
 	}
 	if !operator {
 		if mode != nil {
-			g.t.Fatalf("pin (cross=%t) mode = %q, want a legacy pin with no provider_key_mode", cross, got)
+			g.t.Fatalf("pin (cross=%t) mode = %q, want a per-user-key pin with no provider_key_mode", cross, got)
 		}
 		return
 	}
@@ -593,7 +593,7 @@ func TestEvalOperatorReviewerLiveDB(t *testing.T) {
 			}
 			g.claimSQL(run)
 			if input, err := g.read(run); err != nil || len(input.Patch) == 0 {
-				t.Fatalf("legacy pin input = %+v, err=%v", input, err)
+				t.Fatalf("per-user pin with no mode: input = %+v, err=%v", input, err)
 			}
 			g.ingest(run, gradeTestResult("5"))
 		})
@@ -757,6 +757,11 @@ func TestEvalOperatorReviewerLiveDB(t *testing.T) {
 			apply func(g *opGrade)
 		}{
 			{"key disabled", func(g *opGrade) { g.def.disableKey() }},
+			// The admin disable always draws a new key generation too, which the key_rev comparison already
+			// refuses; this direct write disables the key in place, so only the enablement check can refuse it.
+			{"key disabled without a new key generation", func(g *opGrade) {
+				env.exec(g.t, `UPDATE model_provider_operator_keys SET disabled_at = now() WHERE provider_id = $1`, g.def.id)
+			}},
 			{"custody row deleted and set again under a new id", func(g *opGrade) {
 				before := g.def.custody
 				g.def.deleteKey()
