@@ -268,11 +268,13 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 	}
 	// Leave time on the original transaction context after outbound work stops.
 	refSender := authorized && send && row.Stage == pubRefPending
-	outboundTimeout := publicationOperationLimit - publicationSettlementTime
+	outboundDeadline := time.Now().Add(publicationOperationLimit - publicationSettlementTime)
 	if deadline, ok := ctx.Deadline(); refSender && ok {
-		outboundTimeout = min(outboundTimeout, time.Until(deadline)-publicationSettlementTime)
+		if cutoff := deadline.Add(-publicationSettlementTime); cutoff.Before(outboundDeadline) {
+			outboundDeadline = cutoff
+		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, outboundTimeout)
+	ctx, cancel := context.WithDeadline(ctx, outboundDeadline)
 	defer cancel()
 	repo := forge.DraftRepository{ID: row.ForgeProjectID, Visibility: forge.RepositoryVisibility(row.RepositoryVisibility.String)}
 	var consented forge.DraftRepository
@@ -413,11 +415,11 @@ func preparePublicationRef(ctx context.Context, options pushbroker.EvalCreateOpt
 	cutoff := deadline.Add(-publicationRefSendReserve)
 	for attempt := 0; ; attempt++ {
 		extended := attempt == 3
-		attemptLimit := pushbroker.MaxCreateRefDuration
-		if extended {
-			attemptLimit = min(attemptLimit, time.Until(cutoff))
+		attemptDeadline := time.Now().Add(pushbroker.MaxCreateRefDuration)
+		if extended && cutoff.Before(attemptDeadline) {
+			attemptDeadline = cutoff
 		}
-		attemptCtx, cancel := context.WithTimeout(ctx, attemptLimit)
+		attemptCtx, cancel := context.WithDeadline(ctx, attemptDeadline)
 		if err := attemptCtx.Err(); err != nil {
 			cancel()
 			return nil, extended, err
@@ -430,7 +432,7 @@ func preparePublicationRef(ctx context.Context, options pushbroker.EvalCreateOpt
 			return nil, extended, err
 		}
 		if attemptErr != nil {
-			err = attemptErr
+			err = publicationPreparationAttemptError(err, attemptErr)
 			prepared = nil
 		}
 		if extended || !retryPublicationPreparation(err) {
@@ -448,6 +450,15 @@ func preparePublicationRef(ctx context.Context, options pushbroker.EvalCreateOpt
 		case <-timer.C:
 		}
 	}
+}
+
+// An expired attempt supersedes an incomplete read or guard walk, but cannot
+// erase a protected-path difference that preparation already observed.
+func publicationPreparationAttemptError(err, attemptErr error) error {
+	if attemptErr != nil && !errors.Is(err, pushbroker.ErrCIConfigPathChanged) {
+		return attemptErr
+	}
+	return err
 }
 
 func retryPublicationPreparation(err error) bool {
@@ -489,7 +500,7 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 	switch {
 	case errors.Is(err, pushbroker.ErrRefExists):
 		return publicationNext(pubReleased, "ref_already_present"), nil
-	case errors.As(err, &unavailable):
+	case errors.As(err, &unavailable), extended && errors.Is(err, pushbroker.ErrEvalSnapshotRead):
 		return publicationNext(pubReleased, "ref_prepare_failed"), nil
 	case errors.Is(err, pushbroker.ErrCIConfigGuard):
 		return publicationNext(pubReleased, "ci_config_changed"), nil
@@ -518,6 +529,9 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 	}
 	if err != nil || clone != e.remote.CloneURL {
 		return publicationNext(pubReleased, "repository_evidence_unavailable"), nil
+	}
+	if extended && !publicationRefBudgetAvailable(ctx, now(), pushbroker.MaxCreateRefDuration) {
+		return publicationNext(pubReleased, "ref_prepare_failed"), nil
 	}
 	outcome, err := pushbroker.SendEvalCreate(ctx, prepared)
 	switch outcome {

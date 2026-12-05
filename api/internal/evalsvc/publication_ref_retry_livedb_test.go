@@ -52,6 +52,18 @@ func TestPublicationReconcilesAmbiguousRefWithoutRepreparingLiveDB(t *testing.T)
 	testPublicationRefDiscovery(t, publicationRefScenario{loseReply: true})
 }
 
+func TestPublicationPreparationAttemptErrorPreservesObservedGuardRefusal(t *testing.T) {
+	refusal := pushbroker.ErrCIConfigPathChanged
+	if got := publicationPreparationAttemptError(refusal, context.DeadlineExceeded); !errors.Is(got, refusal) ||
+		!errors.Is(got, pushbroker.ErrCIConfigGuard) {
+		t.Fatalf("completed guard refusal at cutoff = %v", got)
+	}
+	incomplete := errors.Join(pushbroker.ErrCIConfigGuard, pushbroker.ErrEvalSnapshotRead)
+	if got := publicationPreparationAttemptError(incomplete, context.DeadlineExceeded); !errors.Is(got, context.DeadlineExceeded) {
+		t.Fatalf("incomplete snapshot at cutoff = %v", got)
+	}
+}
+
 func TestPublicationRetriesTransientPreparationLiveDB(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -121,6 +133,19 @@ func TestPublicationReleasesExhaustedPreparationLiveDB(t *testing.T) {
 			wantRoutes:     1,
 			wantRelease:    "ci_config_changed",
 		}},
+		{"untyped server error cannot admit fourth attempt", publicationRefPreparation{
+			discovery:   publicationUploadFault{count: 4, status: http.StatusInternalServerError},
+			want:        publicationRefRequests{uploadDiscoveries: 3},
+			wantRoutes:  1,
+			wantRelease: "ref_prepare_failed",
+		}},
+		{"fourth snapshot POST has incomplete body", publicationRefPreparation{
+			snapshot:       publicationUploadFault{count: 3, status: http.StatusBadGateway},
+			fourthSnapshot: publicationUploadFault{count: 1, status: http.StatusOK, truncated: true},
+			want:           publicationRefRequests{uploadDiscoveries: 8, snapshotPosts: 4},
+			wantRoutes:     1,
+			wantRelease:    "ref_prepare_failed",
+		}},
 		{"fourth attempt cannot fit", publicationRefPreparation{
 			discovery:     publicationUploadFault{count: 3, status: http.StatusServiceUnavailable},
 			parentTimeout: 46 * time.Second,
@@ -177,6 +202,7 @@ type publicationRefScenario struct {
 
 type publicationRefPreparation struct {
 	discovery, snapshot publicationUploadFault
+	fourthSnapshot      publicationUploadFault
 	changeWorkflow      bool
 	stallFourth         bool
 	parentTimeout       time.Duration
@@ -322,6 +348,9 @@ func testPublicationRefDiscovery(t *testing.T, scenario publicationRefScenario) 
 			n := snapshotPosts.Add(1)
 			if preparation != nil {
 				if preparation.snapshot.respond(w, n) {
+					return
+				}
+				if n == 4 && preparation.fourthSnapshot.respond(w, 1) {
 					return
 				}
 				if preparation.stallFourth && n == 4 {
@@ -507,7 +536,7 @@ func testPublicationRefDiscovery(t *testing.T, scenario publicationRefScenario) 
 				deadline, _ := processCtx.Deadline()
 				// The 48s parent must still have its send and settlement
 				// budget when cancellation reaches the HTTP server.
-				const minRemaining = 39 * time.Second
+				const minRemaining = 44 * time.Second
 				if remaining := deadline.Sub(canceledAt); remaining < minRemaining {
 					t.Errorf("fourth POST cancellation left %v of the parent budget, want at least %v", remaining, minRemaining)
 				}
