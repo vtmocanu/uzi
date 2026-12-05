@@ -527,6 +527,66 @@ func TestHomeWaitingDropsRowsThatAreNoLongerDecisions(t *testing.T) {
 	}
 }
 
+// The decision read and the Runs read are two reads (#4930): for a run in both, the Runs row (the
+// newer read) decides. A run approved between them shows under Running only; a run still at the
+// gate stays under Waiting; a decision beyond the Runs window stays under Waiting.
+func TestHomeReconcilesDecisionsWithTheNewerRunsRead(t *testing.T) {
+	approved := homeLive(1, 10) // run 1 was a gate at the decision read, running at the Runs read
+	stillGate := homeGate(2, 1)
+	stillGate.StatusSince = tp(homeRead.Add(-30 * time.Minute)) // the Runs read's newer gate stamp
+	old := homeGate(250, 1)                                     // beyond the Runs window
+
+	d := HomeData{ReadAt: homeRead,
+		Decisions: []apitypes.RunListItemDTO{homeGate(1, 1), homeGate(2, 1), old},
+		Runs:      []apitypes.RunListItemDTO{approved, stillGate},
+	}
+	s := parseHome(t, homeBlocks(d, homeBase, nil))
+	if got, want := titlesIn(s["running"]), []string{"1"}; !eqStrings(got, want) {
+		t.Fatalf("running = %v, want %v", got, want)
+	}
+	if got, want := titlesIn(s["waiting"]), []string{"250", "2"}; !eqStrings(got, want) {
+		t.Fatalf("waiting = %v, want %v (the approved run must not also wait)", got, want)
+	}
+}
+
+// For a run that is an open decision in both reads, the waiting row is the Runs row's.
+func TestHomeReconcileRendersTheNewerRunsRow(t *testing.T) {
+	stillGate := homeGate(2, 1)
+	stillGate.StatusSince = tp(homeRead.Add(-30 * time.Minute)) // the Runs read's newer gate stamp
+	d := HomeData{ReadAt: homeRead,
+		Decisions: []apitypes.RunListItemDTO{homeGate(2, 1)},
+		Runs:      []apitypes.RunListItemDTO{stillGate},
+	}
+	s := parseHome(t, homeBlocks(d, homeBase, nil))
+	if n := len(s["waiting"].Rows); n != 1 {
+		t.Fatalf("waiting rows = %d, want 1", n)
+	}
+	for _, r := range s["waiting"].Rows {
+		if strings.Contains(r.Line, "Task 2 ") {
+			want := []homeEl{{"mrkdwn", "waiting since " + dateToken(homeRead.Add(-30*time.Minute))}}
+			if len(r.Ctx) != 1 || r.Ctx[0] != want[0] {
+				t.Fatalf("run 2 context = %+v, want the Runs row's %+v", r.Ctx, want)
+			}
+		}
+	}
+}
+
+// Preservation controls for the reconcile: a gate in both reads and still a gate in Runs, and a
+// decision missing from Runs, stay under Waiting only.
+func TestHomeReconcileKeepsOpenDecisions(t *testing.T) {
+	d := HomeData{ReadAt: homeRead,
+		Decisions: []apitypes.RunListItemDTO{homeGate(2, 1), homeAsk(300)},
+		Runs:      []apitypes.RunListItemDTO{homeGate(2, 1), homeLive(1, 10)},
+	}
+	s := parseHome(t, homeBlocks(d, homeBase, nil))
+	if got, want := titlesIn(s["waiting"]), []string{"300", "2"}; !eqStrings(got, want) {
+		t.Fatalf("waiting = %v, want %v", got, want)
+	}
+	if got, want := titlesIn(s["running"]), []string{"1"}; !eqStrings(got, want) {
+		t.Fatalf("running = %v, want %v", got, want)
+	}
+}
+
 func TestHomeRunningMembershipOrderAndStates(t *testing.T) {
 	revising := homeItem(7, "awaiting_approval", func(d *apitypes.RunListItemDTO) {
 		d.IsRevising, d.GateRevision = true, 2
