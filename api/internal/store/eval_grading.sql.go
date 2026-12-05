@@ -26,8 +26,8 @@ WITH pair AS (
     )
     SELECT e.owner_user_id, e.repo_id, 'eval_grade', 'Eval grade', '', true, $6, $7, $8, false, false,
         $9::uuid, $10::int,
-        CASE WHEN $9::uuid IS NOT NULL THEN 'user_key' END,
-        $11::uuid, $12::bigint
+        CASE WHEN $9::uuid IS NOT NULL THEN $11::text END,
+        $12::uuid, $13::bigint
     FROM evals e JOIN eval_trials t ON t.eval_id = e.id
     WHERE e.id = $1 AND t.id = $2::uuid AND e.status IN ('running', 'grading')
       AND e.confirmed_at IS NOT NULL AND t.status = 'completed' AND t.usage_finalized_at IS NOT NULL
@@ -63,6 +63,7 @@ type AdmitLeadEvalGradeParams struct {
 	Effort              pgtype.Text `json:"effort"`
 	ProviderID          pgtype.UUID `json:"provider_id"`
 	ProviderRevision    pgtype.Int4 `json:"provider_revision"`
+	ProviderKeyMode     pgtype.Text `json:"provider_key_mode"`
 	ProviderKeySecretID pgtype.UUID `json:"provider_key_secret_id"`
 	ProviderKeyRev      pgtype.Int8 `json:"provider_key_rev"`
 }
@@ -82,6 +83,7 @@ func (q *Queries) AdmitLeadEvalGrade(ctx context.Context, arg AdmitLeadEvalGrade
 		arg.Effort,
 		arg.ProviderID,
 		arg.ProviderRevision,
+		arg.ProviderKeyMode,
 		arg.ProviderKeySecretID,
 		arg.ProviderKeyRev,
 	)

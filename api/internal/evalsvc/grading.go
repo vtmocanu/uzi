@@ -50,6 +50,19 @@ type frozenReviewerBinding struct {
 	VendorEnablementRev int64      `json:"vendor_enablement_rev"`
 	ProviderKeySecretID *uuid.UUID `json:"provider_key_secret_id,omitempty"`
 	ProviderKeyRev      *int64     `json:"provider_key_rev,omitempty"`
+	// ProviderKeyMode is the provider pin's frozen key mode. A pin frozen before
+	// issue #4900 has none and reads as user_key (keyMode). The schema Down
+	// guards and the documented pre-rollback check read this JSON key at the
+	// top level (the lead pin) and inside cross_binding.
+	ProviderKeyMode string `json:"provider_key_mode,omitempty"`
+}
+
+// keyMode returns the pin's frozen provider key mode, user_key for a legacy pin.
+func (b frozenReviewerBinding) keyMode() string {
+	if b.ProviderKeyMode == "" {
+		return "user_key"
+	}
+	return b.ProviderKeyMode
 }
 
 func normalizeReviewer(reviewer ReviewerRequest, field string) (ReviewerRequest, error) {
@@ -163,8 +176,15 @@ func (s *Service) validateFrozenReviewer(ctx context.Context, q *store.Queries, 
 		if revision == nil || pin.ProviderKeySecretID == nil || pin.ProviderKeyRev == nil {
 			return ErrCredentialBinding
 		}
+		mode := pin.keyMode()
+		if mode != "user_key" {
+			return ErrCredentialBinding
+		}
 		frozen := store.EvalCandidate{Harness: reviewer.Harness, Model: reviewer.Model,
-			ProviderID: pgconv.UUID(*reviewer.ProviderID), ProviderRevision: pgtype.Int4{Int32: *revision, Valid: true}}
+			ProviderID: pgconv.UUID(*reviewer.ProviderID), ProviderRevision: pgtype.Int4{Int32: *revision, Valid: true},
+			ProviderKeyMode:     pgtype.Text{String: mode, Valid: true},
+			ProviderKeySecretID: pgconv.UUID(*pin.ProviderKeySecretID),
+			ProviderKeyRev:      pgtype.Int8{Int64: *pin.ProviderKeyRev, Valid: true}}
 		if err := s.validateFrozenCredential(ctx, q, ownerID, frozen); err != nil {
 			return err
 		}
