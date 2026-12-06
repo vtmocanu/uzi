@@ -6705,6 +6705,70 @@ func (q *Queries) FailClaimAssemblyExact(ctx context.Context, arg FailClaimAssem
 	return result.RowsAffected(), nil
 }
 
+const failOrphanedEvalTrialRunOnRegister = `-- name: FailOrphanedEvalTrialRunOnRegister :execrows
+UPDATE runs SET plan_cross_check_gate_reason = NULL,
+    status             = 'failed',
+    status_since       = clock_timestamp(),
+    failure_reason     = $1,
+    fail_origin        = $2,
+    move_pending_since = CASE WHEN issue_iid IS NOT NULL THEN now() END,
+    finished_at        = clock_timestamp(),
+    claim_released_at  = clock_timestamp(),
+    released_worker_id = $3,
+    released_worker_nonce = $4,
+    codex_cap_hash     = NULL,
+    codex_claim_epoch  = codex_claim_epoch + 1,
+    milestones_in_progress = NULL,
+    milestones_agents = NULL,
+    pause_requested_at = NULL, pause_mode = NULL, pause_after_count = NULL,
+    credential_switch_requested_at = NULL, credential_switch_generation = NULL,
+    health = 'ok', health_reason = NULL, health_since = NULL,
+    policy_required_head = NULL, policy_recovery_verified_generation = NULL, policy_recovery_verified_head = NULL,
+    updated_at         = now()
+WHERE runs.id = $5 AND runs.user_id = $6 AND runs.worker_id = $3 AND runs.kind = 'eval_trial'
+  AND runs.claim_generation = $7
+  AND runs.status IN ('claimed', 'running', 'limit_wait')
+  AND runs.claim_released_at IS NULL AND runs.stop_kind IS NULL
+  AND NOT EXISTS (SELECT 1 FROM eval_trials t WHERE t.run_id = runs.id)
+  AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+`
+
+type FailOrphanedEvalTrialRunOnRegisterParams struct {
+	FailureReason       pgtype.Text `json:"failure_reason"`
+	FailOrigin          pgtype.Text `json:"fail_origin"`
+	WorkerID            pgtype.UUID `json:"worker_id"`
+	ReleasedWorkerNonce pgtype.Text `json:"released_worker_nonce"`
+	ID                  uuid.UUID   `json:"id"`
+	UserID              uuid.UUID   `json:"user_id"`
+	ClaimGeneration     int64       `json:"claim_generation"`
+}
+
+// Issue #4900: a worker that re-registers while holding an eval_trial run whose eval_trials link no longer
+// exists (its eval was deleted and the cascade took the trial row) must not be blocked by it. Register
+// settles each held trial through the eval settler, which needs the link; for an orphan there is nothing to
+// settle into, so this one write fails the run (worker_lost) and closes the claim the way the eval settler's
+// closeClaim does (released_worker_id/nonce stamped from the registering worker's old nonce, codex cap hash
+// cleared, codex_claim_epoch advanced). The terminal SET list is SetRunFailed's. The link check, the
+// exact claim generation and the unreleased, unstopped nonterminal status are part of this statement, so a
+// linked trial, a run cancelled by its owner meanwhile, or one reclaimed at another generation matches 0
+// rows and nothing is written. An eval_trial never has a run_fresh_resumes row; the literal is the registry's
+// guard for a writer of these columns.
+func (q *Queries) FailOrphanedEvalTrialRunOnRegister(ctx context.Context, arg FailOrphanedEvalTrialRunOnRegisterParams) (int64, error) {
+	result, err := q.db.Exec(ctx, failOrphanedEvalTrialRunOnRegister,
+		arg.FailureReason,
+		arg.FailOrigin,
+		arg.WorkerID,
+		arg.ReleasedWorkerNonce,
+		arg.ID,
+		arg.UserID,
+		arg.ClaimGeneration,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const failRunAutoStop = `-- name: FailRunAutoStop :execrows
 UPDATE runs SET plan_cross_check_gate_reason = NULL,
     status = 'failed', status_since = now(),

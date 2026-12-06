@@ -276,20 +276,32 @@ func (s *Service) settleEvalTrialsOnRegister(ctx context.Context, tx pgx.Tx, pri
 		return nil, nil
 	}
 	rows, err := tx.Query(ctx, `
-		SELECT id FROM runs WHERE worker_id = $1 AND kind = 'eval_trial'
+		SELECT id, claim_generation FROM runs WHERE worker_id = $1 AND kind = 'eval_trial'
 		AND claim_generation >= 1 AND claim_released_at IS NULL AND stop_kind IS NULL
 		AND status IN ('claimed', 'running', 'limit_wait') ORDER BY id`, prior.ID)
 	if err != nil {
 		return nil, err
 	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	held, err := pgx.CollectRows(rows, pgx.RowToStructByPos[heldEvalTrial])
 	if err != nil {
 		return nil, err
 	}
 	q := store.New(tx)
 	var settled []store.Run
-	for _, id := range ids {
+	for _, h := range held {
+		id := h.ID
 		l, err := lockEvalTrial(ctx, q, prior, id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			// An orphaned trial (issue #4900): its eval was deleted, so there is nothing to settle into.
+			run, ok, orphanErr := failOrphanedEvalTrialOnRegister(ctx, tx, q, prior, h, err)
+			if orphanErr != nil {
+				return nil, orphanErr
+			}
+			if ok {
+				settled = append(settled, run)
+			}
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -311,6 +323,46 @@ func (s *Service) settleEvalTrialsOnRegister(ctx context.Context, tx pgx.Tx, pri
 		settled = append(settled, run)
 	}
 	return settled, nil
+}
+
+type heldEvalTrial struct {
+	ID         uuid.UUID
+	Generation int64
+}
+
+// failOrphanedEvalTrialOnRegister ends a trial run the registering worker holds whose eval_trials link is
+// gone (issue #4900), so it cannot block Register. It writes on the Register transaction's queries, never the
+// pool. ok reports a run it failed. A zero-row write is skipped only when a fresh read proves the owner's
+// cancel already settled the very same claim of this orphan (cancelled, stop_kind cancelled, claim released,
+// no link); anything else, including the run being gone, returns lockErr so Register still refuses.
+func failOrphanedEvalTrialOnRegister(ctx context.Context, tx pgx.Tx, q *store.Queries, prior store.Worker, h heldEvalTrial, lockErr error) (store.Run, bool, error) {
+	rows, err := q.FailOrphanedEvalTrialRunOnRegister(ctx, store.FailOrphanedEvalTrialRunOnRegisterParams{
+		ID: h.ID, UserID: prior.UserID, WorkerID: pgconv.UUID(prior.ID), ClaimGeneration: h.Generation,
+		FailureReason: pgconv.Text(evalWorkerLost), FailOrigin: pgconv.Text("agent_failure"),
+		ReleasedWorkerNonce: prior.SnapshotRegisterNonce,
+	})
+	if err != nil {
+		return store.Run{}, false, err
+	}
+	if rows == 1 {
+		run, err := q.GetRunByID(ctx, h.ID)
+		return run, err == nil, err
+	}
+	var cancelled bool
+	err = tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM runs r WHERE r.id = $1 AND r.worker_id = $2 AND r.user_id = $3 AND r.kind = 'eval_trial'
+			AND r.claim_generation = $4 AND r.status = 'cancelled' AND r.stop_kind = 'cancelled'
+			AND r.claim_released_at IS NOT NULL
+			AND NOT EXISTS (SELECT 1 FROM eval_trials t WHERE t.run_id = r.id))`,
+		h.ID, prior.ID, prior.UserID, h.Generation).Scan(&cancelled)
+	if err != nil {
+		return store.Run{}, false, err
+	}
+	if !cancelled {
+		return store.Run{}, false, lockErr
+	}
+	return store.Run{}, false, nil
 }
 
 type evalSweepCandidate struct {
