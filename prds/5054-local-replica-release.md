@@ -296,12 +296,15 @@ Why a smaller variant fails:
 
 ### Schema rollback
 
-Fail-closed, with no prerequisite.
+Fail-closed down to migration 00305; below that, a prerequisite applies.
+
+- **Supported floor: 00305.** At any schema at or above 00305, the marker, its sweep filter and the 00374 guard (where applied) exist, and the Down body below keeps every sole archive protected.
+- **Below 00305 the protection is gone.** 00305's Down drops the marker columns and their guard (`00305_recovery_inventory.sql:151`), and the older expiry sweep does not check a marker, so a sole archive expires at its deadline. Prerequisite before rolling back below 00305: the owner exports or deliberately discards each sole archive they want kept, or accepts its expiry; the rollback runbook states this.
 
 - Down installs an I1-free body with `CREATE OR REPLACE FUNCTION`. It renews every selected capture, as now, and sets `local_replica_worker_id = CASE WHEN c.state <> 'available' THEN NULL ELSE local_replica_worker_id END`. It also drops the owner-gone `users` trigger and its function, and instead keeps an owner-gone arm in the worker body (`OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = c.user_id)`), which reads only `users`. Keeping the `users` trigger would break every `DELETE FROM users` after a rollback below 00305 (`42703`, since 00305's Down drops the marker columns, `00305_recovery_inventory.sql:151`) or below 00223 (`42P01`), and a plain `CREATE TRIGGER` would fail with `42710` on Up after Down.
 - This differs from the approved plan, which kept the new I1-aware body on Down. It is a proposed amendment for the owner's decision under D3 (see [Decision Log](#decision-log)); review found the kept body raises `42703` after a rollback below 00318.
 - Why not keep the new body: it reads columns that 00318's Down drops (`h.completion_identity` and `r.completion_final_head`; `00318_completed_publication.sql:331,334`). After a deeper rollback, every worker DELETE would raise `42703`, a deletion outage.
-- The I1-free body depends only on columns present once 00305 is applied. It is strictly more protective: after rollback, no archive is auto-released on worker deletion. It stays fail-closed with no prerequisite.
+- The I1-free body depends only on columns present once 00305 is applied. It is strictly more protective: after a rollback to 00305 or above, no archive is auto-released on worker deletion.
 - Precedent for a Down that does not restore the old body: `00436_intake_pause_string_body.sql:13`. Old app code never depends on the trigger body.
 - So after rollback a sole archive stays protected even if its worker is deleted later.
 - Down never runs an orphan-marker repair.
@@ -460,7 +463,7 @@ None of these is needed for D1–D5.
 ## Answers to the issue's questions
 
 - **Existing captures whose journals are gone** qualify through D-op. I1 archives get a fresh window, never immediate expiry, so budget relief arrives about one window later. I2 answers `retained` and stays protected.
-- **A failed or cancelled run's final archive** is never released by a report. Under (b) it survives worker deletion and later sweeps until owner discard, and schema rollback keeps it protected.
+- **A failed or cancelled run's final archive** is never released by a report. Under (b) it survives worker deletion and later sweeps until owner discard, and a schema rollback to 00305 or above keeps it protected (below 00305, see [Schema rollback](#schema-rollback)).
 - Renewal does not by itself make an archive fresh-resumable: Start requires `recovery_wait`.
 
 ## Decision points
