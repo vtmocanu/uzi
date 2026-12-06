@@ -1912,7 +1912,11 @@ keeps its normal retention. A refusal caused by forge answers, including timeout
 answers, is not retried for an hour. The worker sends these claims from its
 completion cleanup and its covering final-acknowledgement cleanup, once
 per archive in practice, and a missed or failed claim never blocks cleanup; it
-only leaves the normal window in place. Failed, cancelled and parked runs (the API refuses a run that did not
+only leaves the normal window in place. A completion cleanup that keeps the run's
+local records because its whole completion record set predates certified
+publication still sends the claim, and the worker process repeats it at most
+once an hour per archive while those records remain (the limit is kept in
+memory and resets when the worker restarts). Failed, cancelled and parked runs (the API refuses a run that did not
 complete as `not_completed`), and archives without a complete proof, are unchanged, and an explicit discard
 behaves as before.
 
