@@ -29,7 +29,7 @@ import { CheckpointChildStartupTimeoutError } from "./harness.js";
 import type { CredentialFreeCaptureContext } from "./harness.js";
 import type { CommandSandboxMode } from "./config.js";
 import { validateCaptureGitRequest } from "./credential-free-capture.js";
-import { processGroupAlive } from "./tick-spawner.js";
+import { processGroupAlive, TickSubprocessSurvivedError } from "./tick-spawner.js";
 import { syncDirectory } from "./authority-lock.js";
 import { isIssuedManagedBareGroupTrust, type ManagedBareGroupTrust } from "./runner-group-trust.js";
 import { RUNNER_UID, WORKER_UID, killRunnerGroupOnly, killRunnerGroup, runnerCommand, runnerPath, runnerTmpdir, uidSplitActive } from "./runner-uid.js";
@@ -24400,12 +24400,15 @@ export class GitCache {
       for (const x of new Set(excludes)) {
         if (SHA40_RE.test(x) && await this.budgetedResolveCommit(barePath, x, opts) === x) kept.push(x);
       }
-      return await this.readCommitMessages(
+      const messages = await this.readCommitMessages(
         barePath,
         ["log", "--encoding=none", "-z", "--format=%H%x00%e%x00%B", tip, "--not", baseSha, ...kept, "--"],
         () => Math.max(1, opts.deadlineAt - Date.now()),
         () => this.assertScanBudget(opts),
       );
+      // The last raw read can finish after the deadline or an abort: judge the budget once more.
+      this.assertScanBudget(opts);
+      return messages;
     } catch (err) {
       if (this.isScanRethrow(err, opts.signal)) throw err;
       return null;
@@ -24419,6 +24422,7 @@ export class GitCache {
 
   private isScanRethrow(err: unknown, signal?: AbortSignal): boolean {
     return signal?.aborted === true || isCheckpointBoundaryFailure(err) || err instanceof GitBoundaryAbortError ||
+      err instanceof TickSubprocessSurvivedError ||
       (err as { name?: unknown } | null)?.name === "AbortError";
   }
 

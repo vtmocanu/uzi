@@ -9,10 +9,20 @@ import { makeFixture, type Fixture } from "./fixture-repo.js";
 import { hermeticGitEnv, nullLogger, testGitCacheOptions } from "./helpers.js";
 import { GitCache } from "../src/git.js";
 import { GitBoundaryAbortError } from "../src/checkpoint-stop.js";
+import { TickSubprocessSurvivedError } from "../src/tick-spawner.js";
 
 // issue #5042 — the closing-directive reader and the pack floor, over REAL repos.
 
-const ENV = { ...hermeticGitEnv(), GIT_TERMINAL_PROMPT: "0" };
+/** Drop every inline git config variable (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, GIT_CONFIG_PARAMETERS). */
+function withoutInlineGitConfig(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out = { ...env };
+  for (const key of Object.keys(out)) {
+    if (key === "GIT_CONFIG_COUNT" || key === "GIT_CONFIG_PARAMETERS" || /^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key)) delete out[key];
+  }
+  return out;
+}
+
+const ENV = withoutInlineGitConfig({ ...hermeticGitEnv(), GIT_TERMINAL_PROMPT: "0" });
 const IDENT = ["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false"];
 const FAR = () => Date.now() + 60_000;
 
@@ -135,6 +145,36 @@ describe("closingScanMessages", () => {
     await assert.rejects(gc.closingScanMessages(bare, tip, [], { deadlineAt: FAR(), signal: ctl.signal }), /mid scan/);
   });
 
+  /** Let the Nth raw commit read (cat-file) succeed for real, then run `after` before returning its output. */
+  function afterLastRawRead(g: GitCache, total: number, after: () => Promise<void> | void): { reads: () => number } {
+    let n = 0;
+    const original = Reflect.get(g, "execScoped").bind(g);
+    Reflect.set(g, "execScoped", async (command: string, args: string[], options: unknown) => {
+      const out = await original(command, args, options);
+      if (command === "git" && args.includes("cat-file") && ++n === total) await after();
+      return out;
+    });
+    return { reads: () => n };
+  }
+
+  it("a deadline that passes during the LAST raw read returns null", async () => {
+    threeCommits();
+    const { bare, tip } = await bareWith("work");
+    const deadlineAt = Date.now() + 3_000;
+    const spy = afterLastRawRead(gc, 3, () => new Promise<void>((r) => setTimeout(r, Math.max(0, deadlineAt - Date.now()) + 20)));
+    assert.strictEqual(await gc.closingScanMessages(bare, tip, [], { deadlineAt }), null);
+    assert.strictEqual(spy.reads(), 3, "the final read ran and succeeded");
+  });
+
+  it("an abort during the LAST raw read rethrows", async () => {
+    threeCommits();
+    const { bare, tip } = await bareWith("work");
+    const ctl = new AbortController();
+    const spy = afterLastRawRead(gc, 3, () => ctl.abort(new Error("during last read")));
+    await assert.rejects(gc.closingScanMessages(bare, tip, [], { deadlineAt: FAR(), signal: ctl.signal }), /during last read/);
+    assert.strictEqual(spy.reads(), 3);
+  });
+
   it("keeps publishedCommitMessages on its exact range arguments", async () => {
     threeCommits();
     const { bare, tip } = await bareWith("work");
@@ -199,6 +239,21 @@ describe("checkpoint-boundary errors are rethrown, never folded into a null or a
     };
     await assert.rejects(mk("log").closingScanMessages(bare, tip, [], budget()), GitBoundaryAbortError);
     await assert.rejects(mk("rev-parse").packFloorFor(bare, "work", tip, budget()), GitBoundaryAbortError);
+  });
+
+  it("the spawner's real TickSubprocessSurvivedError (survived cleanup) is rethrown by both readers, not folded into null", async () => {
+    threeCommits();
+    const { bare, tip } = await bareWith("work");
+    const err = () => new TickSubprocessSurvivedError();
+    assert.match(err().message, /tick subprocess process group survived cleanup/);
+    for (const needle of ["log", "cat-file", "rev-parse"]) {
+      const g = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions());
+      failGitWhen(g, needle, err());
+      await assert.rejects(g.closingScanMessages(bare, tip, [], budget()), TickSubprocessSurvivedError, needle);
+    }
+    const f = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions());
+    failGitWhen(f, "rev-parse", err());
+    await assert.rejects(f.packFloorFor(bare, "work", tip, budget()), TickSubprocessSurvivedError);
   });
 
   it("an ordinary git failure is still null (not a rethrow)", async () => {
@@ -283,12 +338,24 @@ describe("ambient git location variables", () => {
         index: fs.readFileSync(indexFile).toString("hex"),
         refs: git(decoy, "for-each-ref", "--format=%(refname) %(objectname)"),
       });
+      // An inline `core.worktree` aimed at a decoy worktree: any git call that honours it would write there.
+      const decoyTree = path.join(root, "decoy-tree");
+      fs.mkdirSync(decoyTree);
+      fs.writeFileSync(path.join(decoyTree, "keep.txt"), "keep\n");
+      const treeSnapshot = () => fs.readdirSync(decoyTree).sort().map((f) => `${f}:${fs.readFileSync(path.join(decoyTree, f), "utf8")}`);
+      // Inline config can also reach git through a hooks path: a post-commit hook there writes into the decoy tree.
+      const hooksDir = path.join(root, "decoy-hooks");
+      fs.mkdirSync(hooksDir);
+      fs.writeFileSync(path.join(hooksDir, "post-commit"), `#!/bin/sh\necho ran > "${decoyTree}/hook-ran"\n`, { mode: 0o755 });
+      const treeBefore = treeSnapshot();
       const before = snapshot();
       const childTmp = path.join(root, "tmp");
       fs.mkdirSync(childTmp);
       const testFile = fileURLToPath(new URL("./git-closing-scan-messages.test.ts", import.meta.url));
       // A child `node --test` that inherits the parent runner's context runs inline and reports nothing of its own.
-      const childEnv: NodeJS.ProcessEnv = { ...hermeticGitEnv(), GIT_DIR: gitDir, GIT_INDEX_FILE: indexFile, UZI_DECOY_CHILD: "1", TMPDIR: childTmp };
+      const childEnv: NodeJS.ProcessEnv = { ...hermeticGitEnv(), GIT_DIR: gitDir, GIT_INDEX_FILE: indexFile, UZI_DECOY_CHILD: "1", TMPDIR: childTmp,
+        GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "core.worktree", GIT_CONFIG_VALUE_0: decoyTree,
+        GIT_CONFIG_KEY_1: "core.hooksPath", GIT_CONFIG_VALUE_1: hooksDir };
       delete childEnv.NODE_TEST_CONTEXT;
       const { code, output } = await new Promise<{ code: number | null; output: string }>((resolve) => {
         execFile("node", ["--import", "tsx", "--test", "--test-timeout=120000", testFile], {
@@ -304,6 +371,7 @@ describe("ambient git location variables", () => {
       assert.match(output, /(?:ℹ|#) fail 0/, output);
       assert.strictEqual(code, 0, output);
       assert.deepStrictEqual(snapshot(), before);
+      assert.deepStrictEqual(treeSnapshot(), treeBefore, "no file was written into the decoy worktree");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

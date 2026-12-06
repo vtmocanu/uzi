@@ -8,6 +8,7 @@ import path from "node:path";
 import type { BoundaryPermit, CodexExecutionSafety } from "../src/harness.js";
 import { fx, git, installHarness } from "./runner-harness.js";
 import { recordingLogger } from "./helpers.js";
+import { TickSubprocessSurvivedError } from "../src/tick-spawner.js";
 import {
   CLOSING, CONFIRMED, IDENT, REFS, commitMsg, gitIn, lines, scenario,
 } from "./runner-closing-directive-fixture.js";
@@ -35,10 +36,16 @@ function countScan(): { calls: () => number; restore: () => void } {
 
 describe("closing keyword notice on a checkpoint candidate (#5042)", () => {
   it("a routine tick posts exactly one notice with the full SHA, still publishes the candidate, and never reports a recovery", async () => {
-    const res = await scenario({ tickRig: true }, async (s) => {
+    let atHook: { feed: string[]; uploads: number } | undefined;
+    let probe: (() => Promise<{ feed: string[]; uploads: number }>) | undefined;
+    const res = await scenario({ tickRig: true, hooks: { afterClosingNotice: async () => { atHook = await probe!(); } } }, async (s) => {
+      probe = async () => ({ feed: await s.feed(), uploads: s.uploads.length });
       const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
       s.elapse();
       assert.equal(await s.tick(), "published");
+      assert.ok(atHook, "afterClosingNotice fired");
+      assert.equal(lines(atHook.feed, NOTICE).length, 1, "the notice is already on the feed when the hook fires");
+      assert.equal(atHook.uploads, 0, "nothing was uploaded before the notice");
       assert.deepEqual(s.uploads, [sha]);
       const feed = await s.feed();
       const notices = lines(feed, NOTICE);
@@ -62,18 +69,23 @@ describe("closing keyword notice on a checkpoint candidate (#5042)", () => {
     });
   });
 
-  it("the body outcome and the publish call are the same with and without a closing keyword", async () => {
-    const observed: Array<{ outcome: string; uploads: number }> = [];
-    for (const message of [CLOSING, REFS]) {
-      await scenario({ tickRig: true }, async (s) => {
-        commitMsg(s.ctx.worktreePath, "a.txt", message(s.iid));
-        s.elapse();
-        const outcome = await s.tick();
-        observed.push({ outcome, uploads: s.uploads.length });
-      });
-    }
-    assert.deepEqual(observed[0], observed[1]);
-    assert.deepEqual(observed[0], { outcome: "published", uploads: 1 });
+  it("the SAME candidate commit with detection off and then on: same body outcome and same recorded candidate tip", async () => {
+    await scenario({ tickRig: true, publish: () => ({ ok: true, body: { published: false, skipped: "fixture" } }) }, async (s) => {
+      const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+      const flight = s.f as { closingDirectiveScan?: unknown };
+      const scan = flight.closingDirectiveScan;
+      assert.ok(scan, "detection is enabled for the run");
+      delete flight.closingDirectiveScan;
+      s.elapse();
+      const off = await s.tick();
+      assert.deepEqual(lines(await s.feed(), NOTICE), [], "no notice with detection disabled");
+      flight.closingDirectiveScan = scan;
+      s.elapse();
+      const on = await s.tick();
+      assert.equal(on, off);
+      assert.deepEqual(s.uploads, [sha, sha], "both ticks recorded the identical candidate tip");
+      assert.equal(lines(await s.feed(), NOTICE).length, 1);
+    });
   });
 
   it("a failed publish (5xx) after a hit leaves one notice and no line that claims an upload", async () => {
@@ -263,17 +275,30 @@ describe("no notice (#5042)", () => {
         counter.restore();
       }
     });
+    it("the done-fallback republish of a deferred done publish posts no notice", async () => {
+      const permit = { now: false };
+      await scenario({ safety: codexSafety(permit), noTicker: true }, async (s) => {
+        const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+        s.elapse();
+        await s.ctx.checkpoint!({ reap: true, sink: "done_checkpoint" });
+        assert.deepEqual(s.uploads, [sha], "the deferred done publish was republished outside the permit");
+        assert.deepEqual(lines(await s.feed(), NOTICE), []);
+      });
+    });
   });
 
   it("the executor's done gate and mid-run seam return proceed: no closing remediate turn exists", async () => {
     await scenario({ tickRig: true }, async (s) => {
       commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+      const resume = async () => (await s.ctx.secretRemediationGate!({ unpublishedOnly: true })) as { action: string; followUp?: string };
       assert.equal((await s.midRun()).action, "proceed");
       assert.equal((await s.done()).action, "proceed");
+      assert.deepEqual(await resume(), { action: "proceed" });
       s.elapse();
       assert.equal(await s.tick(), "published");
       assert.equal((await s.midRun()).action, "proceed");
       assert.equal((await s.done()).action, "proceed");
+      assert.equal((await resume()).action, "proceed");
     });
   });
 });
@@ -299,5 +324,96 @@ describe("an aborted quiet tick (#5042)", () => {
       (logged as Array<{ level: string; msg: string }>).filter((l) => l.level === "warn" && /closing/.test(l.msg)),
       [],
     );
+  });
+});
+
+describe("unsafe cleanup, a late abort and a mid-scan deadline (#5042)", () => {
+  /** Wrap git.execScoped; `wrap` sees each call and may delay or fail it. */
+  function wrapExec(wrap: (command: string, args: string[], run: () => Promise<unknown>) => Promise<unknown>): () => void {
+    const g = git as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    const real = g.execScoped!;
+    g.execScoped = function (this: unknown, ...a: unknown[]) {
+      return wrap(a[0] as string, a[1] as string[], () => real.apply(git, a));
+    };
+    return () => { g.execScoped = real; };
+  }
+
+  it("a surviving tick process group (the spawner's real error) during the notice read stops the checkpoint: no upload", async () => {
+    const stub = stubScan(async () => { throw new TickSubprocessSurvivedError(); });
+    try {
+      await scenario({ tickRig: true }, async (s) => {
+        commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+        s.elapse();
+        const outcome = await s.tick();
+        assert.notEqual(outcome, "published");
+        assert.deepEqual(s.uploads, []);
+        assert.deepEqual(lines(await s.feed(), NOTICE), []);
+      });
+    } finally {
+      stub.restore();
+    }
+  });
+
+  it("a milestone checkpoint rethrows the surviving-group error instead of logging it and uploading", async () => {
+    const { logger, lines: logged } = recordingLogger();
+    const stub = stubScan(async () => { throw new TickSubprocessSurvivedError(); });
+    try {
+      await scenario({ tickRig: true, logger }, async (s) => {
+        commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+        await assert.rejects(s.ctx.checkpoint!({ reap: true, progress }), /survived cleanup/);
+        assert.deepEqual(s.uploads, []);
+      }).catch(() => undefined);
+    } finally {
+      stub.restore();
+    }
+    assert.deepEqual(
+      (logged as Array<{ level: string; msg: string }>).filter((l) => /closing-directive notice check failed/.test(l.msg)),
+      [],
+    );
+  });
+
+  it("a cancel that lands after the scan returned its hits posts no notice", async () => {
+    const g = git as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    const real = g.closingScanMessages!.bind(git);
+    const stub = stubScan(async () => undefined);
+    try {
+      await scenario({ tickRig: true }, async (s) => {
+        commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+        s.elapse();
+        g.closingScanMessages = async (...a) => {
+          const out = await real(...a);
+          s.f.steering.markCancelled();
+          return out;
+        };
+        assert.equal(await s.tick(), "aborted");
+        assert.deepEqual(s.uploads, []);
+        assert.deepEqual(lines(await s.feed(), NOTICE), []);
+      });
+    } finally {
+      stub.restore();
+    }
+  });
+
+  it("a scan deadline that really expires during the raw commit read posts no notice and the checkpoint still publishes", async () => {
+    let delayed = 0;
+    const restore = wrapExec(async (command, args, run) => {
+      const out = await run();
+      if (command === "git" && args.includes("cat-file") && args.includes("commit") && delayed++ === 0) {
+        await new Promise<void>((r) => setTimeout(r, 3_000));
+      }
+      return out;
+    });
+    try {
+      await scenario({ tickRig: true, hooks: { scanDeadlineMs: 2_500 } }, async (s) => {
+        const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+        s.elapse();
+        assert.equal(await s.tick(), "published");
+        assert.deepEqual(s.uploads, [sha]);
+        assert.deepEqual(lines(await s.feed(), NOTICE), []);
+      });
+    } finally {
+      restore();
+    }
+    assert.ok(delayed >= 1, "the raw read was reached and delayed past the deadline");
   });
 });

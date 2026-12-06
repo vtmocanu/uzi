@@ -11,10 +11,20 @@ import { api, client, fakeGitHub, fakeGitlab, gitlabClaim, runnerWith } from "./
 import { hermeticGitEnv } from "./helpers.js";
 import type { CodexExecutionSafety } from "../src/harness.js";
 import type { Logger } from "../src/log.js";
+import type { CheckpointTestHooks } from "../src/runner.js";
+
+/** Drop every inline git config variable (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, GIT_CONFIG_PARAMETERS). */
+function withoutInlineGitConfig(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out = { ...env };
+  for (const key of Object.keys(out)) {
+    if (key === "GIT_CONFIG_COUNT" || key === "GIT_CONFIG_PARAMETERS" || /^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key)) delete out[key];
+  }
+  return out;
+}
 
 export const TICK_MS = 424_242;
 export const INTERVAL_MS = 1_000;
-export const ENV = { ...hermeticGitEnv(), GIT_TERMINAL_PROMPT: "0" };
+export const ENV = withoutInlineGitConfig({ ...hermeticGitEnv(), GIT_TERMINAL_PROMPT: "0" });
 export const IDENT = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
 
 export function gitIn(dir: string, args: string[], extraEnv: Record<string, string> = {}): string {
@@ -68,6 +78,10 @@ export interface Options {
   github?: boolean;
   /** A recording logger for the runner (assert on its log lines). */
   logger?: Logger;
+  /** Extra checkpoint test hooks (e.g. afterClosingNotice, scanDeadlineMs). */
+  hooks?: CheckpointTestHooks;
+  /** Run without the mid-turn ticker (a deferred publish is then republished by the checkpoint itself). */
+  noTicker?: boolean;
 }
 
 export const CONFIRMED = { ok: true, body: { published: true, ref: "refs/uzi-checkpoints/fixture" } };
@@ -134,8 +148,10 @@ export async function scenario(opts: Options, body: (s: Scene) => Promise<void>)
     ...(opts.github ? { github } : {}),
     checkpointIntervalMs: INTERVAL_MS,
     now: () => clock.t,
+    ...(opts.noTicker ? { checkpointTickIntervalMs: 0 } : {}),
     checkpointTestHooks: {
       retryBackoffMs: [0, 0] as const,
+      ...opts.hooks,
       ...(opts.tickRig
         ? { onTickOutcome: (o: string) => { outcomes.push(o); waiters.shift()?.(o); } }
         : {}),

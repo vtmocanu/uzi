@@ -146,6 +146,7 @@ import {
   processGroupAlive,
   signalProcessGroup,
   type RetainedLock,
+  TickSubprocessSurvivedError,
   type SurvivingGroup,
   type TickSpawnerTestHooks,
 } from "./tick-spawner.js";
@@ -1212,6 +1213,8 @@ type CheckpointBodyOpts = Parameters<NonNullable<RunContext["checkpoint"]>>[0] &
   signal?: AbortSignal;
   /** Run the secret scan under a tighter sub-scope (the tick's 60s scan deadline). */
   scanScope?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** issue #5042: set only by the Codex done-fallback republish, which has no done provenance but must not emit the closing notice. */
+  doneFallback?: boolean;
 };
 
 /** issue #1597 M2: the hard cap on one mid-turn tick (probe excluded): its signal aborts at this
@@ -3738,6 +3741,8 @@ export interface CheckpointTestHooks {
   beforeBusyProbe?: () => Promise<void>;
   /** Fires between the pinned secret scan and the pack of an overlay-less checkpoint publish. */
   afterCheckpointScan?: (ctx: { barePath: string; branch: string; range: CheckpointRange }) => Promise<void>;
+  /** issue #5042: fires right after the closing-directive notice block of the checkpoint body, before the publish. */
+  afterClosingNotice?: () => void | Promise<void>;
   /** Fires right after the done/resume remediation gate's range scan resolves, before any state write. */
   afterRemediationGateScan?: () => void | Promise<void>;
   /** Rewrite / observe the tick's child processes (see TickSpawnerTestHooks). */
@@ -17481,14 +17486,14 @@ export class RunRunner {
         // issue #5042: an owner-facing diagnostic only. The candidate's new commit messages are read for a closing
         // keyword for the source issue; the publish below is never held, reworded or reordered by the result.
         if (!remediationHold && flight.closingDirectiveScan && hasNewWork && (opts.reap || timeGateOpen || flight.pendingPublish) &&
-            opts.doneAttempt === undefined && opts.sink !== "done_checkpoint" && !inPermit) {
+            opts.doneAttempt === undefined && opts.sink !== "done_checkpoint" && !opts.doneFallback && !inPermit) {
           try {
             await withCheckpointPostImportGit(() => this.closingCheckpointNotice(
               flight, barePath, runnerClone.branch, postBridgeTip,
               { signal: opts.signal, deadlineAt: Date.now() + this.scanDeadlineMs() }));
           } catch (error) {
             if (isCheckpointBoundaryFailure(error) || error instanceof GitBoundaryAbortError ||
-                error instanceof CheckpointSoftDeadlineError) throw error;
+                error instanceof TickSubprocessSurvivedError || error instanceof CheckpointSoftDeadlineError) throw error;
             if (checkpointSoft?.signal.aborted) throw new CheckpointSoftDeadlineError();
             if (opts.signal?.aborted) {
               bodyOutcome = "aborted";
@@ -17497,6 +17502,7 @@ export class RunRunner {
             runLog.warn("closing-directive notice check failed", { run_id: runId, error: errMessage(error) });
           }
         }
+        await this.checkpointTestHooks?.afterClosingNotice?.();
         checkpointSteps?.enter("checkpoint_overlay");
         // Resolve the GitHub overlay context after the candidate is in the
         // worker bare. Even a slow local default-branch lookup now runs under
@@ -19807,7 +19813,7 @@ export class RunRunner {
           // The done permit has now drained. Like the milestone fallback, an
           // owed scan/publish with no ticker must run outside that permit.
           if (flight.pendingPublish && !flight.kickMidTurnTick && !steering.lifecycleSignal().aborted) {
-            await this.runGatedSink(flight, () => checkpointBody({ reap: false, quiet: true }));
+            await this.runGatedSink(flight, () => checkpointBody({ reap: false, quiet: true, doneFallback: true }));
           }
           return;
         }
@@ -22786,7 +22792,7 @@ export class RunRunner {
     o: { signal?: AbortSignal; deadlineAt: number },
   ): Promise<void> {
     const hits = await this.closingDetect(flight, barePath, branch, tip, o);
-    if (hits === null || hits.length === 0) return;
+    if (hits === null || hits.length === 0 || o.signal?.aborted) return;
     const key = [...hits].sort().join(",");
     const seen = (flight.closingNoticeKeys ??= new Set<string>());
     if (seen.has(key)) return;
