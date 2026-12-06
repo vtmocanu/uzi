@@ -188,6 +188,9 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 			// tclass is the preference class of the line; a line that is not classified here is
 			// attention, which no preference holds back (a quiet window can defer it).
 			tclass = classAttention
+			// broadcast marks the run's terminal reply (the post classOfTerminal classifies):
+			// it is posted with reply_broadcast so it also shows in the DM timeline (#5022).
+			broadcast bool
 		)
 		if !holdAnnounced {
 			if pp != nil {
@@ -206,8 +209,10 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 					}
 					tblocks, tfallback = withCodeCrossCheckAdvisory(tblocks, tfallback, advisory)
 					tclass = classOfTerminal(rc, advisory, aerr != nil)
+					broadcast = true
 				case isTerminalStatus(rc.Status):
 					tclass = classOfTerminal(rc, "", false)
+					broadcast = true
 				default:
 					tclass = classOfParkReply(rc, nil, wl)
 				}
@@ -226,7 +231,12 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 			rc.StatusSince.Valid && anchor.ParkSuppressedAt.Valid && anchor.ParkSuppressedAt.Time.Equal(rc.StatusSince.Time)
 		if tok && !holdAnnounced && !replayed {
 			st, perr := n.sendAnchored(ctx, rc, &anchor, render, info.op(ctx, func(ch string) error {
-				_, e := n.poster.PostBlocks(ctx, ch, anchor.RootTs, tfallback, tblocks)
+				var e error
+				if broadcast {
+					_, e = n.poster.PostThreadBroadcast(ctx, ch, anchor.RootTs, tfallback, tblocks)
+				} else {
+					_, e = n.poster.PostBlocks(ctx, ch, anchor.RootTs, tfallback, tblocks)
+				}
 				return e
 			}))
 			if st != stepOK {

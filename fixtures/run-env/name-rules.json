@@ -1,7 +1,7 @@
 {
   "harness_versions": {
-    "claude_agent_sdk": "0.3.330",
-    "codex": "0.171.0"
+    "claude_agent_sdk": "0.3.332",
+    "codex": "0.172.0"
   },
   "invariants": [
     "worker_credentials",
@@ -680,6 +680,21 @@
       "note": "hub CLI configuration and credentials"
     },
     {
+      "value": "AZURE_DEVOPS_EXT_PAT",
+      "invariant": "git_authority",
+      "note": "Azure DevOps forge credential"
+    },
+    {
+      "value": "BITBUCKET_TOKEN",
+      "invariant": "git_authority",
+      "note": "Bitbucket forge credential"
+    },
+    {
+      "value": "GITEA_TOKEN",
+      "invariant": "git_authority",
+      "note": "Gitea and Forgejo forge credential"
+    },
+    {
       "value": "DEBUG",
       "invariant": "harness_control",
       "note": "debug, telemetry or control switch read by the Node runtime or the Claude CLI"
@@ -1112,6 +1127,11 @@
       "note": "Claude CLI internal controls"
     },
     {
+      "value": "SELF_HOSTED_AGENT_PROXY_",
+      "invariant": "harness_control",
+      "note": "Claude CLI agent proxy controls (hooks directory, key file, log file)"
+    },
+    {
       "value": "BUGHUNTER_",
       "invariant": "harness_control",
       "note": "Claude CLI internal controls"
@@ -1260,6 +1280,24 @@
       "reason": "provider credential selection for Codex; denied by the OPENAI_ prefix"
     },
     {
+      "name": "RUST_MIN_STACK",
+      "harness": "codex",
+      "decision": "allowed",
+      "reason": "used by Rust builds and tests to size thread stacks; the Codex app-server uses a worker-owned environment without run variables"
+    },
+    {
+      "name": "AWS_RETRY_MODE",
+      "harness": "codex",
+      "decision": "allowed",
+      "reason": "read by the aws-config defaults in both Codex 0.171.0 and 0.172.0; the app-server uses a worker-owned environment without run variables"
+    },
+    {
+      "name": "AWS_SDK_UA_APP_ID",
+      "harness": "codex",
+      "decision": "allowed",
+      "reason": "read by the aws-config defaults in both Codex 0.171.0 and 0.172.0; the app-server uses a worker-owned environment without run variables"
+    },
+    {
       "name": "NO_COLOR",
       "harness": "codex",
       "decision": "allowed",
@@ -1335,7 +1373,7 @@
       "name": "AWS_CONFIG_FILE",
       "harness": "claude",
       "decision": "allowed",
-      "reason": "cloud SDK configuration or credential used by builds and tests; it reaches the commands the agent runs, not the Claude CLI process (cloud use by the CLI needs a CLAUDE_CODE_USE_* selector, denied by the CLAUDE_ prefix)"
+      "reason": "cloud SDK configuration or credential used by builds and tests; it reaches the commands the agent runs. The Claude CLI also reads the path to recognise a credential file inside the workspace for its diff file selection, with no provider or authentication effect (cloud use by the CLI needs a CLAUDE_CODE_USE_* selector, denied by the CLAUDE_ prefix)"
     },
     {
       "name": "AWS_CONTAINER_AUTHORIZATION_TOKEN",
@@ -1455,7 +1493,7 @@
       "name": "AWS_SHARED_CREDENTIALS_FILE",
       "harness": "claude",
       "decision": "allowed",
-      "reason": "cloud SDK configuration or credential used by builds and tests; it reaches the commands the agent runs, not the Claude CLI process (cloud use by the CLI needs a CLAUDE_CODE_USE_* selector, denied by the CLAUDE_ prefix)"
+      "reason": "cloud SDK configuration or credential used by builds and tests; it reaches the commands the agent runs. The Claude CLI also reads the path to recognise a credential file inside the workspace for its diff file selection, with no provider or authentication effect (cloud use by the CLI needs a CLAUDE_CODE_USE_* selector, denied by the CLAUDE_ prefix)"
     },
     {
       "name": "AWS_USE_FIPS_ENDPOINT",
@@ -1467,7 +1505,7 @@
       "name": "AWS_WEB_IDENTITY_TOKEN_FILE",
       "harness": "claude",
       "decision": "allowed",
-      "reason": "cloud SDK configuration or credential used by builds and tests; it reaches the commands the agent runs, not the Claude CLI process (cloud use by the CLI needs a CLAUDE_CODE_USE_* selector, denied by the CLAUDE_ prefix)"
+      "reason": "cloud SDK configuration or credential used by builds and tests; it reaches the commands the agent runs. The Claude CLI also reads the path to recognise a credential file inside the workspace for its diff file selection, with no provider or authentication effect (cloud use by the CLI needs a CLAUDE_CODE_USE_* selector, denied by the CLAUDE_ prefix)"
     },
     {
       "name": "AZURE_ADDITIONALLY_ALLOWED_TENANTS",
@@ -2692,6 +2730,24 @@
       "harness": "claude",
       "decision": "denied",
       "reason": "Claude CLI reads this trusted runtime marker when evaluating permission-mode transitions"
+    },
+    {
+      "name": "AZURE_DEVOPS_EXT_PAT",
+      "harness": "claude",
+      "decision": "denied",
+      "reason": "forge credential: only the worker holds a forge credential (PRD #4416); the Claude CLI reads its value only to refuse that exact secret in commit or comment text"
+    },
+    {
+      "name": "BITBUCKET_TOKEN",
+      "harness": "claude",
+      "decision": "denied",
+      "reason": "forge credential: only the worker holds a forge credential (PRD #4416); the Claude CLI reads its value only to refuse that exact secret in commit or comment text"
+    },
+    {
+      "name": "GITEA_TOKEN",
+      "harness": "claude",
+      "decision": "denied",
+      "reason": "forge credential: only the worker holds a forge credential (PRD #4416); the Claude CLI reads its value only to refuse that exact secret in commit or comment text"
     }
   ]
 }

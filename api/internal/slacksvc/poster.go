@@ -207,11 +207,35 @@ func (p *slackPoster) PostBlocks(ctx context.Context, channelID, threadTS, fallb
 	if err != nil {
 		return "", err
 	}
+	return p.postBlocks(ctx, c, channelID, threadTS, fallbackText, blocks, false)
+}
+
+// errEmptyBroadcastThread is what PostThreadBroadcast returns for an empty threadTS: a broadcast
+// needs a thread to reply to, and the call is refused before any request or paced-slot mark.
+var errEmptyBroadcastThread = errors.New("slack: thread broadcast needs a thread_ts")
+
+// PostThreadBroadcast posts a thread reply with reply_broadcast=true (#5022).
+func (p *slackPoster) PostThreadBroadcast(ctx context.Context, channelID, threadTS, fallbackText string, blocks []slack.Block) (ts string, err error) {
+	if threadTS == "" {
+		return "", errEmptyBroadcastThread
+	}
+	defer func() { notePacedPost(ctx, err) }()
+	c, err := p.api(ctx)
+	if err != nil {
+		return "", err
+	}
+	return p.postBlocks(ctx, c, channelID, threadTS, fallbackText, blocks, true)
+}
+
+func (p *slackPoster) postBlocks(ctx context.Context, c *slack.Client, channelID, threadTS, fallbackText string, blocks []slack.Block, broadcast bool) (string, error) {
 	// fallbackText is the plain-text fallback (notifications, no-blocks clients);
 	// the blocks carry the actual buttons.
 	opts := []slack.MsgOption{slack.MsgOptionText(fallbackText, false), slack.MsgOptionBlocks(blocks...)}
 	if threadTS != "" {
 		opts = append(opts, slack.MsgOptionTS(threadTS))
+	}
+	if broadcast {
+		opts = append(opts, slack.MsgOptionBroadcast())
 	}
 	return p.postMessage(ctx, c, channelID, opts)
 }

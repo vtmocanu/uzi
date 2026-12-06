@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/analytics"
@@ -44,6 +46,39 @@ type proPlanNode struct {
 	RowsRemovedByFilter  float64       `json:"Rows Removed by Filter"`
 	RowsRemovedByRecheck float64       `json:"Rows Removed by Index Recheck"`
 	Plans                []proPlanNode `json:"Plans"`
+
+	// Exact copies of the printed numbers (nil = key absent), see UnmarshalJSON and proRowsRange.
+	rawActualRows, rawRemovedByFilter, rawRemovedByRecheck *json.Number
+}
+
+// UnmarshalJSON decodes the node as a plain decode would (the float64 fields keep their values)
+// and also records the printed text of the three row counters, which proRowsRange needs: a float64
+// cannot tell "1.33" (a rounded average) from an exact count, and cannot tell an omitted counter
+// from a reported zero.
+func (n *proPlanNode) UnmarshalJSON(data []byte) error {
+	type plain proPlanNode // no methods, so no recursion; Plans children still use this method
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*n = proPlanNode(p)
+	n.rawActualRows = proRawNumber(raw["Actual Rows"])
+	n.rawRemovedByFilter = proRawNumber(raw["Rows Removed by Filter"])
+	n.rawRemovedByRecheck = proRawNumber(raw["Rows Removed by Index Recheck"])
+	return nil
+}
+
+func proRawNumber(m json.RawMessage) *json.Number {
+	s := strings.TrimSpace(string(m))
+	if s == "" || s == "null" {
+		return nil
+	}
+	num := json.Number(s)
+	return &num
 }
 
 // proParse decodes one EXPLAIN (ANALYZE, FORMAT JSON) result.
@@ -236,13 +271,127 @@ func proCapturedArgsRunEnd(t *testing.T, seeded proSeeded, withRunEnd bool) (own
 	return ownerArgs, allArgs
 }
 
-// proRowsExamined sums, over every node that scans runs, the rows it examined across all its loops.
-func proRowsExamined(runs []*proPlanNode) float64 {
-	var total float64
-	for _, n := range runs {
-		total += (n.ActualRows + n.RowsRemovedByFilter + n.RowsRemovedByRecheck) * n.ActualLoops
+func proRatFloor(r *big.Rat) *big.Int { return new(big.Int).Div(r.Num(), r.Denom()) } // Denom > 0: Euclidean = floor
+
+func proRatCeil(r *big.Rat) *big.Int {
+	return new(big.Int).Neg(proRatFloor(new(big.Rat).Neg(r)))
+}
+
+// proCounterRange bounds the total of one row counter over all loops of a node. raw is the printed
+// value (nil = the key was absent: exactly 0), f the float64 decode (used only when raw is nil and
+// f is not zero, i.e. a node built by hand), docDecimals the digits PostgreSQL prints for it.
+func proCounterRange(raw *json.Number, f float64, docDecimals int, loops int64) (lo, hi int64) {
+	var v *big.Rat
+	dec := docDecimals
+	switch {
+	case raw != nil:
+		s := raw.String()
+		r, ok := new(big.Rat).SetString(s)
+		if !ok {
+			panic("proCounterRange: unparsable EXPLAIN number " + s) // the same token already decoded as a float64
+		}
+		v = r
+		if _, frac, found := strings.Cut(s, "."); found {
+			dec = min(len(frac), docDecimals)
+		} else {
+			dec = 0
+		}
+	case f != 0:
+		v = new(big.Rat).SetFloat64(f)
+	default:
+		return 0, 0
 	}
-	return total
+	if loops <= 1 {
+		// One loop (or none): the counter is an exact integer (PG 18 may print it with zero decimals,
+		// e.g. "5.00"), so floor and ceil agree.
+		return proRatFloor(v).Int64(), proRatCeil(v).Int64()
+	}
+	// Several loops: PostgreSQL prints the per-loop average rounded to dec digits, so the printed
+	// value is within half a unit of that precision of the true average.
+	half := new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Mul(big.NewInt(2), new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(dec)), nil)))
+	l := new(big.Rat).SetInt64(loops)
+	loR := new(big.Rat).Mul(l, new(big.Rat).Sub(v, half))
+	hiR := new(big.Rat).Mul(l, new(big.Rat).Add(v, half))
+	lo = proRatCeil(loR).Int64()
+	if lo < 0 {
+		lo = 0
+	}
+	return lo, proRatFloor(hiR).Int64()
+}
+
+// proRowsRange bounds the rows the given nodes examined (rows returned + removed by filter +
+// removed by index recheck), summed over all their loops. A node that ran at most once has exact
+// integer counters. A node that ran several times prints per-loop AVERAGES, rounded: PostgreSQL
+// REL_18 src/backend/commands/explain.c prints Actual Rows as ntuples/nloops via
+// ExplainPropertyFloat(..., 2) (~lines 1835/1855) and the removed counters through
+// show_instrumentation_count as nfiltered/nloops with 0 digits (~line 3984). No exact multi-loop
+// row total is exposed ("Index Searches" counts index descents, not rows), so the total is only
+// known to a range, and multiLoop reports that some node needed one (callers then require PG 18, the
+// version those formats were verified on; PG 17 and earlier print Actual Rows as an integer average).
+func proRowsRange(nodes []*proPlanNode) (lo, hi int64, multiLoop bool) {
+	for _, n := range nodes {
+		loops := int64(n.ActualLoops)
+		if loops > 1 {
+			multiLoop = true
+		}
+		for _, c := range []struct {
+			raw  *json.Number
+			f    float64
+			docD int
+		}{
+			{n.rawActualRows, n.ActualRows, 2},
+			{n.rawRemovedByFilter, n.RowsRemovedByFilter, 0},
+			{n.rawRemovedByRecheck, n.RowsRemovedByRecheck, 0},
+		} {
+			l, h := proCounterRange(c.raw, c.f, c.docD, loops)
+			lo += l
+			hi += h
+		}
+	}
+	return lo, hi, multiLoop
+}
+
+// proRowsBudget compares the rows range of the nodes with a budget: "within" when even the upper
+// bound fits, "over" when even the lower bound exceeds it, else "inconclusive".
+func proRowsBudget(nodes []*proPlanNode, budget int64) (verdict string, lo, hi int64) {
+	lo, hi, _ = proRowsRange(nodes)
+	switch {
+	case hi <= budget:
+		return "within", lo, hi
+	case lo > budget:
+		return "over", lo, hi
+	default:
+		return "inconclusive", lo, hi
+	}
+}
+
+type proQueryer interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// proCheckRowsBudget applies proRowsBudget and reports anything but "within" with t.Errorf. A range
+// that came from multi-loop averages is only trusted on PG 18.
+func proCheckRowsBudget(ctx context.Context, t *testing.T, db proQueryer, label string, root *proPlanNode, nodes []*proPlanNode, budget int64, what string) {
+	t.Helper()
+	_, _, multi := proRowsRange(nodes)
+	if multi {
+		var major int
+		if err := db.QueryRow(ctx, `SELECT current_setting('server_version_num')::int / 10000`).Scan(&major); err != nil {
+			t.Errorf("%s: read server version: %v", label, err)
+			return
+		}
+		if major != 18 {
+			t.Errorf("%s: a runs node ran in several loops and its row range relies on the PostgreSQL 18 EXPLAIN formats, but the server is major %d; re-verify the formats (explain.c Actual Rows and removed counters) before trusting this check:\n%s", label, major, proRender(root, 0))
+			return
+		}
+	}
+	verdict, lo, hi := proRowsBudget(nodes, budget)
+	switch verdict {
+	case "over":
+		t.Errorf("%s: runs nodes examined %d to %d rows, want at most %s (%d):\n%s", label, lo, hi, what, budget, proRender(root, 0))
+	case "inconclusive":
+		t.Errorf("%s: inconclusive: runs nodes examined between %d and %d rows (multi-loop averages are rounded), which straddles %s (%d); the plan cannot prove the bound:\n%s", label, lo, hi, what, budget, proRender(root, 0))
+	}
 }
 
 // proCheckEventProbe requires the event lookup to be the one index probe, run once per eligible PR.
@@ -341,9 +490,7 @@ func TestAnalyticsPROutcomesPlanShapeLiveDB(t *testing.T) {
 		if !viaIndex {
 			t.Errorf("the owner statement does not reach runs through idx_runs_user:\n%s", proRender(root, 0))
 		}
-		if got := proRowsExamined(runs); got > float64(seeded.OwnerRuns) {
-			t.Errorf("runs nodes examined %.0f rows, want at most the owner's %d runs:\n%s", got, seeded.OwnerRuns, proRender(root, 0))
-		}
+		proCheckRowsBudget(ctx, t, tx, "owner", root, runs, int64(seeded.OwnerRuns), "the owner's run count")
 		proCheckEventProbe(t, "owner", root, seeded.OwnerEligible)
 		proCheckRunEnd(t, "owner", root)
 		proCheckNoRescans(t, "owner", root)
@@ -365,9 +512,7 @@ func TestAnalyticsPROutcomesPlanShapeLiveDB(t *testing.T) {
 		if len(runs) != 1 || runs[0].ActualLoops != 1 {
 			t.Errorf("the all statement must read runs in exactly one scan node that runs once, got %d nodes:\n%s", len(runs), proRender(root, 0))
 		}
-		if got := proRowsExamined(runs); got > float64(seeded.TotalRuns) {
-			t.Errorf("runs nodes examined %.0f rows, want at most the table's %d:\n%s", got, seeded.TotalRuns, proRender(root, 0))
-		}
+		proCheckRowsBudget(ctx, t, tx, "all", root, runs, int64(seeded.TotalRuns), "the table's run count")
 		proCheckEventProbe(t, "all", root, seeded.AllEligible)
 		proCheckRunEnd(t, "all", root)
 		proCheckNoRescans(t, "all", root)

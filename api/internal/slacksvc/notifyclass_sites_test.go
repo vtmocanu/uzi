@@ -12,12 +12,12 @@ import (
 )
 
 // Post-site guard (PRD #4849). Notification preferences gate Slack posts by event class, so a
-// new Poster.Post or Poster.PostBlocks call in this package must be either classified (and
+// new Poster.Post, Poster.PostBlocks or Poster.PostThreadBroadcast call in this package must be either classified (and
 // gated by the class functions in notifyclass.go) or deliberately exempt. This test finds every
 // such call by syntax and compares the result with the two declared tables below; it fails on a
 // call in neither table and on a table entry that no longer exists.
 //
-// A call site is a call of Post, PostBlocks or PostScheduled (PRD #4850: the scheduled summary
+// A call site is a call of Post, PostBlocks, PostThreadBroadcast or PostScheduled (PRD #4850: the scheduled summary
 // poster) on a receiver expression that ends in `poster` (n.poster, r.poster, l.poster, c.poster,
 // or a bare poster), looking through a type assertion on it (`n.poster.(ScheduledPoster)`).
 // PostEphemeral is a different method and is not a site. Sites are keyed "file:enclosingFunc"
@@ -26,8 +26,9 @@ import (
 // classifiedSites are the run-thread and health posts the class gate covers.
 var classifiedSites = map[string]int{
 	// Park, publication and terminal thread lines: the first-root publication line and the
-	// existing-anchor line (classOfParkReply, classOfTerminal).
-	"notifier_state.go:handlePass": 2,
+	// existing-anchor line (classOfParkReply, classOfTerminal), the latter as a PostBlocks and, for
+	// the terminal reply, a PostThreadBroadcast (#5022).
+	"notifier_state.go:handlePass": 3,
 	// The resume line (classOfResume).
 	"notifier_state.go:handleLimitResume": 1,
 	// The question card (classOfQuestion, never held back by a preference; quiet hours defer it only
@@ -82,10 +83,10 @@ func endsInPoster(x ast.Expr) bool {
 
 // isPostMethod reports whether a method name posts a message the preference classes govern.
 func isPostMethod(name string) bool {
-	return name == "Post" || name == "PostBlocks" || name == "PostScheduled"
+	return name == "Post" || name == "PostBlocks" || name == "PostScheduled" || name == "PostThreadBroadcast"
 }
 
-// postSitesIn counts the Post, PostBlocks and PostScheduled calls on a poster receiver of the
+// postSitesIn counts the Post, PostBlocks, PostThreadBroadcast and PostScheduled calls on a poster receiver of the
 // parsed file f (named name in its key) by "file:enclosingFunc".
 func postSitesIn(name string, f *ast.File, sites map[string]int) {
 	for _, d := range f.Decls {
@@ -143,6 +144,7 @@ func asserted(n *N)    { n.poster.(ScheduledPoster).PostScheduled(ctx, "c", "f",
 func viaLocal(n *N)    { sp, _ := n.poster.(ScheduledPoster); sp.PostScheduled(ctx, "c", "f", nil) }
 func parens(n *N)      { (n.poster).Post(ctx, "c", "", "t") }
 func assertedPost(n *N) { n.poster.(Other).Post(ctx, "c", "", "t") }
+func broadcast(n *N)   { n.poster.PostThreadBroadcast(ctx, "c", "t", "f", nil) }
 func ephemeral(n *N)   { n.poster.PostEphemeral(ctx, "c", "u", "t") }
 func notAPoster(n *N)  { n.client.(Other).Post(ctx, "c", "", "t"); n.other.PostScheduled(ctx, "c", "f", nil) }
 `
@@ -158,6 +160,7 @@ func notAPoster(n *N)  { n.client.(Other).Post(ctx, "c", "", "t"); n.other.PostS
 		"synthetic.go:asserted":     1,
 		"synthetic.go:parens":       1,
 		"synthetic.go:assertedPost": 1,
+		"synthetic.go:broadcast":    1,
 	}
 	// viaLocal calls PostScheduled on a local variable, not on a receiver that ends in poster: a
 	// known limit of a syntactic scan, which is why the assertion is written inline at the site.

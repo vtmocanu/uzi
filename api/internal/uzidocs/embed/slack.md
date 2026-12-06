@@ -174,8 +174,10 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   plus an **Extend** button
   while the run is close to its time limit or parked at it, each only while
   the card's run row agrees with the run (see **Card controls** below); the
-  plan, gate card, question, milestone lines, health nudges and final reply
-  stay in the thread, where you approve, answer and steer. When the run ends
+  plan, gate card, question, milestone lines and health nudges stay in the
+  thread, where you approve, answer and steer. The run's final reply is also
+  a thread reply, and Slack additionally shows that same single message in the
+  DM conversation, as a reference to the thread reply. When the run ends
   the card shows the final state, without buttons.
 - **Card controls**: a card of a run that has not finished ends with an
   action row, the last row before the `Updated … · Open in uzi` footer: a
@@ -313,7 +315,8 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   current linked DM. If you relink Slack to another member, the next refresh
   posts a fresh card in the new DM and re-posts the open gate or question in
   its thread; the old message stops being edited, and pressing a button on it
-  is refused with a short notice. Gate and question edits follow the same
+  is refused with a short notice. The final reply's appearance in the DM
+  conversation comes from the same send, so it follows the same check. Gate and question edits follow the same
   rules: each one re-reads your current linked DM first, so once a relink is
   seen they stop editing the old message. The one exception: an edit that
   already passed its final check before the relink was swapped in may still
@@ -616,7 +619,7 @@ every class and behaves exactly as uzi did before this choice existed.
 
 | Class | What it covers | Choices | Default |
 |---|---|---|---|
-| Run finished (`outcome`) | A run's final reply in the thread: completed, failed, cancelled, plan rejected | Ping me / Card only | Ping me |
+| Run finished (`outcome`) | A run's final reply in the thread, also shown in the DM conversation (same single message): completed, failed, cancelled, plan rejected | Ping me / Card only | Ping me |
 | Progress (`progress`) | Milestone lines; the timed usage-limit pause line; `Publishing paused · forge unreachable`; and the plain `Resumed` line after any pause or hold that did not involve a credential switch (usage-limit clear, publishing again) | Ping me / Card only | Ping me |
 | Health (`health`) | Run health nudges: stalled, looping, near deadline, waiting for a worker, and the approval-idle reminder | Ping me / Card only | Ping me |
 | Automation (`automation`) | A scheduled run paused, a self-improvement cycle skipped, CI auto-fix halted, MR rework halted, a judge review ready | Ping me / Digest only / Off | Ping me |
@@ -787,7 +790,8 @@ summary instead:
   failed post, which uzi keeps retrying. The other lines are re-checked: a
   progress line is dropped once the run has finished, a health line only while
   the run is still flagged, and a hold only while the run is still held. A line
-  never claims a card exists. If nothing survives, no DM is sent.
+  never claims a card exists. If nothing survives, no DM is sent. The summary
+  does not replay or broadcast any individual final reply.
 - If several windows passed (for example the API was down), one summary covers
   all of them, however old; there is no lateness cut-off for quiet hours.
 - The DM lists at most 20 lines and ends with `N more in uzi` for the rest.

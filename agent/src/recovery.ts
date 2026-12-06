@@ -1089,6 +1089,8 @@ export interface RecoveryCoordinatorOptions {
     afterPinObserve?: () => Promise<void>;
     /** Schedules the redundancy abort; tests fire it at an observed boundary and return a disposer. */
     redundancyTimer?: (fire: () => void, ms: number) => () => void;
+    /** Clock (ms) for the retained-cohort claim throttle, default `Date.now()`. */
+    now?: () => number;
     maintenanceBudget?: () => MaintenanceBudget;
     /** Awaited by {@link RecoveryCoordinator.retireCompletedSourceForHandoff} right after it selected the
      *  generation (holding A only), before the cycle lock is tried. */
@@ -1140,7 +1142,13 @@ const TRANSIENT_REDUNDANCY_REASONS: ReadonlySet<string> = new Set([
 ]);
 
 /** A claim built under the journal lock and submitted after it is released. */
-interface PendingRedundancyClaim { runId: string; generation: number; captureId: string; request: RecoveryArchiveRedundancyRequest }
+interface PendingRedundancyClaim {
+  runId: string; generation: number; captureId: string; request: RecoveryArchiveRedundancyRequest;
+  /** Built for a retained all-legacy cohort: dispatch is stamped in {@link RecoveryCoordinator.redundancyRetainedDispatchAt}. */
+  throttled?: true;
+}
+/** One hour: a retained all-legacy capture is claimed at most this often per coordinator. */
+const RETAINED_CLAIM_THROTTLE_MS = 3_600_000;
 /** Issue #2625: the ONE deadline for a cleanup's redundancy work, started before claims are built
  *  so building (under the journal lock) and submitting (after it) share it. */
 interface RedundancyBudget { signal: AbortSignal; deadline: number; dispose(): void }
@@ -2148,6 +2156,9 @@ export class RecoveryCoordinator {
   private readonly pendingReportLogged = new Set<string>();
   /** serverCaptureIds whose redundancy claim got a final answer (expired, or a non-transient retained). */
   private readonly redundancySettled = new Set<string>();
+  /** serverCaptureId -> time (ms) its retained all-legacy claim was last dispatched; expired entries are pruned when the next
+   *  throttled claim is stamped. */
+  private readonly redundancyRetainedDispatchAt = new Map<string, number>();
   /** Last logged re-drive exit per run/generation/capture (bounded; pruned with the live journal snapshot). */
   private readonly redriveExitLogged = new Map<string, { captureId: string; value: string }>();
   // Separate lifetime: a reconstruction context may have no capture to prune yet.
@@ -4319,7 +4330,7 @@ export class RecoveryCoordinator {
     path: RedrivePath = "live"): Promise<RecoveryOutcome | void> {
     if (record.holdSettlement && !record.finalRequest && !record.finalAcknowledged && !record.completionReceipt) return this.heldStopped(record, "settled");
     if (record.completionReceipt) {
-      const outcome = await this.forgetCompletedGeneration(record.runId, record.generation!, isExecuting, signal);
+      const outcome = await this.forgetCompletedGeneration(record.runId, record.generation!, isExecuting, signal, true);
       this.noteRedriveExit(path, record, "completion_retirement", undefined, false,
         { outcome: outcome.kind, ...("why" in outcome ? { why: outcome.why } : {}) });
       return;
@@ -6553,14 +6564,22 @@ export class RecoveryCoordinator {
    * certified V2 source, and the completing bare journal's fence. Legacy V1, mixed, partial, corrupt or
    * unknown records retain. The in-memory binding of the runner stays a veto (never the authority): a
    * restarted process has none and proceeds only on the durable proof. Destruction is a retiring
-   * transaction (see {@link retiringManifest}). */
+   * transaction (see {@link retiringManifest}).
+   *
+   * One narrow exception to "an unknown or unproven source never reaches the redundancy claims": with
+   * `claimOnLegacyRetained` (set only by the receipt re-drive in resumeInventory: boot sweep, terminal-source pass
+   * and live re-drive; never the handoff caller) a cohort whose every record carries an unversioned
+   * legacy source and whose verdict is `invalid` still builds claims from the owned bare, at most one
+   * dispatch per capture per hour. It inspects no clone, runs no preflight and enters no boundary, the
+   * outcome stays `invalid`, and the api re-proves each claim. */
   private async forgetCompletedGeneration(runId: string, generation: number, isExecuting: (runId: string) => boolean,
-    signal?: AbortSignal): Promise<CompletedRetirement> {
+    signal?: AbortSignal, claimOnLegacyRetained = false): Promise<CompletedRetirement> {
     if (!this.withCompletionSourceBoundary) return { kind: "unsupported", why: "no_boundary" };
     if (isExecuting(runId) || this.isExecuting(runId)) return { kind: "pending", why: "executing" };
     let claims: PendingRedundancyClaim[] = [];
     const budget = this.startRedundancyBudget(signal);
-    const outcome = await this.withJournalLock(runId, async (): Promise<CompletedRetirement> => {
+    let outcome: CompletedRetirement;
+    try { outcome = await this.withJournalLock(runId, async (): Promise<CompletedRetirement> => {
       const records = await this.checkedRecords(runId);
       const selected = records.filter(r => r.generation === generation);
       const authority = selected.find(r => r.completionReceipt && r.completionSource);
@@ -6574,9 +6593,17 @@ export class RecoveryCoordinator {
         return { kind: "invalid", why: "mismatch" };
       }
       // The durable authority comes BEFORE the bare resolution, the redundancy claims, the bundle checks and the
-      // completion-check preflight: an unknown or unproven source never reaches any of them.
+      // completion-check preflight: an unknown or unproven source never reaches any of them. The one narrow exception
+      // is below: on the resumeInventory re-drive, a cohort that is entirely legacy (unversioned) may still read claim evidence from the
+      // owned bare, with no clone inspection, no preflight and no boundary; the api re-proves the claim.
       const verdict = this.authority ? await this.verifyDurableRetirement(runId, generation, authority, records, selected, source) : undefined;
-      if (verdict && verdict.kind !== "plan") return this.verdictOutcome(verdict.kind);
+      if (verdict && verdict.kind !== "plan") {
+        if (claimOnLegacyRetained && verdict.kind === "invalid" &&
+            selected.every(r => r.completionSource !== undefined && !("version" in r.completionSource))) {
+          claims = await this.buildRetainedLegacyClaims(selected, generation, ctx.barePath, budget, authority.completionReceipt!.final_head);
+        }
+        return this.verdictOutcome(verdict.kind);
+      }
       const plan = verdict?.plan;
       // Without an authority scope nothing can verify a V2 source, and reading it as its legacy core would turn
       // an unverified certificate into release authority: a coordinator that cannot check it retains.
@@ -6727,9 +6754,40 @@ export class RecoveryCoordinator {
         case "unsupported_platform": return { kind: "unsupported", why: "platform" };
         default: return { kind: "uncertain", why: "boundary_error" };
       }
-    });
+    }); } catch (err) {
+      // submitRedundancyClaims is the sole disposer on the normal path; a throw out of the lock never reaches it.
+      budget.dispose();
+      throw err;
+    }
     await this.submitRedundancyClaims(claims, budget);
     return outcome;
+  }
+
+  /** The retained all-legacy claim build (see {@link forgetCompletedGeneration}), called under the journal lock.
+   *  Never throws except for an authority refusal, an abort or an exhausted maintenance budget, which the
+   *  caller's cycle must see. */
+  private async buildRetainedLegacyClaims(selected: RecoveryRecord[], generation: number, barePath: string,
+    budget: RedundancyBudget, witnessHead: string): Promise<PendingRedundancyClaim[]> {
+    if (budget.signal.aborted) return [];
+    const at = this.testHooks?.now?.() ?? Date.now();
+    const due = selected.filter(r => {
+      if (r.serverCaptureId === undefined || r.state !== "uploaded" || this.redundancySettled.has(r.serverCaptureId)) return false;
+      const last = this.redundancyRetainedDispatchAt.get(r.serverCaptureId);
+      return last === undefined || at - last >= RETAINED_CLAIM_THROTTLE_MS;
+    });
+    if (!due.length) return [];
+    try {
+      const bare = await ownedRecoveryIO(() => this.git.resolveRecoveryBareDir?.(path.basename(barePath)));
+      if (budget.signal.aborted) return [];
+      if (bare !== barePath) return [];
+      const built = await this.buildRedundancyClaims(due, generation, bare, budget, witnessHead);
+      return built.map(c => ({ ...c, throttled: true as const }));
+    } catch (err) {
+      MaintenanceBudget.current()?.check();
+      if (err instanceof AuthorityRefusal || (err as Error)?.name === "AbortError") throw err;
+      this.log.debug("recovery: archive redundancy claims not built", { generation, error: errText(err) });
+      return [];
+    }
   }
 
   private verdictOutcome(kind: "invalid" | "pending" | "uncertain" | "unsupported"): CompletedRetirement {
@@ -7821,8 +7879,21 @@ export class RecoveryCoordinator {
       for (const claim of claims) {
         if (budget.signal.aborted) break;
         try {
+          // The throttle stamp is taken inside the action, after recoveryRPC's saved-metadata, pass-signal and
+          // budget checks and maintenanceSignal have passed: a dispatch refused before the client is invoked
+          // must not suppress the next sweep's claim.
           const res = await withinBudget(budget.signal, () =>
-            this.recoveryRPC(() => this.client.proveRecoveryArchiveRedundancy!(claim.runId, claim.captureId, claim.request, maintenanceSignal(budget.signal))));
+            this.recoveryRPC(() => {
+              const sig = maintenanceSignal(budget.signal);
+              if (claim.throttled) {
+                const at = this.testHooks?.now?.() ?? Date.now();
+                for (const [id, stamped] of this.redundancyRetainedDispatchAt) {
+                  if (at - stamped >= RETAINED_CLAIM_THROTTLE_MS) this.redundancyRetainedDispatchAt.delete(id);
+                }
+                this.redundancyRetainedDispatchAt.set(claim.captureId, at);
+              }
+              return this.client.proveRecoveryArchiveRedundancy!(claim.runId, claim.captureId, claim.request, sig);
+            }));
           if (!res) break;
           this.log.info("recovery: archive redundancy claim answered", {
             run_id: claim.runId, generation: claim.generation, capture_id: claim.captureId,

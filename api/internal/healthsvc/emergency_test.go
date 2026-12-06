@@ -81,6 +81,10 @@ func (p *emergencyPoster) PostBlocks(_ context.Context, channel, _, fallback str
 	return "1.1", nil
 }
 
+func (p *emergencyPoster) PostThreadBroadcast(ctx context.Context, channel, thread, fallback string, blocks []slack.Block) (string, error) {
+	return p.PostBlocks(ctx, channel, thread, fallback, blocks)
+}
+
 func (p *emergencyPoster) postsTo(uid uuid.UUID) []emergencyPost {
 	p.mu.Lock()
 	defer p.mu.Unlock()

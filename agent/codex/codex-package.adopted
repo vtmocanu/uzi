@@ -1,2 +1,2 @@
-lock-sha256=599b1ab6037bd57e1565c0b24b7e49a0f81ea9fdb51e15d8cfb55ad7353c14e0
-runtime-tag=rust-v0.171.0
+lock-sha256=e23464b77907e2a5fbd975eb03bb1db8ecbfb6e5a65403da15d3c2314a0dd440
+runtime-tag=rust-v0.172.0

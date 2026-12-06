@@ -2272,7 +2272,7 @@ the pool only after a false try-lock or a proven unlock.
 
 ## Current Codex worker baseline
 
-The current Codex worker uses runtime 0.171.0 and defaults to `gpt-6.2-sol`
+The current Codex worker uses runtime 0.172.0 and defaults to `gpt-6.2-sol`
 when no worker-model override is set. Explicit model preferences remain
 unchanged. Both harnesses inherit medium reasoning effort; Claude and Codex
 keep separate overrides, and each can instead be set to **Runtime default**,

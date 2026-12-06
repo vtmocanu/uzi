@@ -123,11 +123,12 @@ Only an evidenced plan merits approve. You cannot change files, run commands or 
 }
 const CODEX_TOOL_BUDGET = 200;
 const CODEX_TOOL_RESERVE = 20;
-const CODEX_PLAN_BUDGET_NOTE = `You have a budget of ${CODEX_TOOL_BUDGET} tool calls (Read and Search) for this check. Pace exploration and reserve calls for your verdict. When told only a few calls remain, stop exploring and return your verdict from the evidence you already have. The first tool request after the ${CODEX_TOOL_BUDGET}th is refused and not executed; you must then return your verdict without any further tool request, because another tool request ends the check without a verdict.`;
-const CODEX_PLAN_RESERVE_NOTICE = `[uzi] Tool budget: ${CODEX_TOOL_RESERVE} calls remain. Stop exploring and return your verdict from the evidence you already have.`;
-const CODEX_PLAN_BUDGET_REFUSAL = `[uzi] Tool budget exhausted: this request was refused and not executed. Return your verdict now without any further tool request.`;
+const CODEX_BUDGET_NOTE = `You have a budget of ${CODEX_TOOL_BUDGET} tool calls (Read and Search) for this check. Pace exploration and reserve calls for your verdict. When told only a few calls remain, stop exploring and return your verdict from the evidence you already have. The first tool request after the ${CODEX_TOOL_BUDGET}th is refused and not executed; you must then return your verdict without any further tool request, because another tool request ends the check without a verdict.`;
+const CODEX_RESERVE_NOTICE = `[uzi] Tool budget: ${CODEX_TOOL_RESERVE} calls remain. Stop exploring and return your verdict from the evidence you already have.`;
+const CODEX_BUDGET_REFUSAL = `[uzi] Tool budget exhausted: this request was refused and not executed. Return your verdict now without any further tool request.`;
+const CODEX_CODE_BUDGET_NOTE = CODEX_BUDGET_NOTE + " Your verdict is the one JSON object described above.";
 const TOOL_BUDGET_GRACE_MS = 5 * 60_000;
-const BRIEF = crossCheckBrief("Read and Search") + "\n" + CODEX_PLAN_BUDGET_NOTE;
+const BRIEF = crossCheckBrief("Read and Search") + "\n" + CODEX_BUDGET_NOTE;
 export function codeCrossCheckBrief(tools: string): string {
  return `You are the code cross-checker. Use only ${tools}; you cannot change files, run commands or delegate.
 Check correctness against the issue and approved plan, contracts and safety invariants,
@@ -174,13 +175,20 @@ export function codeGuidanceOf(claim: ClaimResponse): string {
  * block. The guidance is the repository owner's own instruction, so it belongs here with the other
  * trusted instructions and not in the DATA prompt, whose nonce-fenced excerpts the locked brief
  * calls untrusted. The label states what it cannot do; the locked text above it still binds. With
- * empty guidance the result is byte-identical to the locked brief.
+ * empty guidance and no addendum the result is byte-identical to the locked brief. An addendum
+ * (trusted, harness-specific text such as the Codex tool-budget note) follows the locked brief on
+ * its own line, before any guidance block.
  */
-export function codeCrossCheckBriefWithGuidance(tools: string, guidance: string): string {
- const locked = codeCrossCheckBrief(tools);
+export function codeCrossCheckBriefWithGuidance(tools: string, guidance: string, addendum?: string): string {
+ const locked = codeCrossCheckBrief(tools) + (addendum ? "\n" + addendum : "");
  if (guidance === "") return locked;
  const nonce = randomBytes(16).toString("hex");
  return `${locked}\n\n${OWNER_GUIDANCE_LABEL}\n<owner_guidance_${nonce}>\n${guidance}\n</owner_guidance_${nonce}>`;
+}
+
+/** The Codex code checker's trusted brief: the locked brief, the tool-budget note, then any owner guidance. */
+export function codexCodeCrossCheckBrief(guidance = ""): string {
+ return codeCrossCheckBriefWithGuidance("Read and Search", guidance, CODEX_CODE_BUDGET_NOTE);
 }
 
 /**
@@ -395,10 +403,10 @@ export interface CrossCheckModelDeps {
  launchFileop?: typeof launchCodexEffectRoot;
  prepareHome?: typeof prepareCodexRunHome;
  wireFileop?: typeof wireFileopHelper;
- /** Usage-checkpoint pacing (issue #4842); test seams. Defaults: 10 s, 100 offers per claim, the real clock and timers. setTimer/clearTimer also drive the plan checker's post-refusal grace timer. */
+ /** Usage-checkpoint pacing (issue #4842); test seams. Defaults: 10 s, 100 offers per claim, the real clock and timers. setTimer/clearTimer also drive the plan and code checkers' post-refusal grace timer. */
  usageCheckpointIntervalMs?: number;
  usageCheckpointCap?: number;
- /** How long a Codex plan checker may take to return its verdict after its over-budget tool request was refused. Default 5 min. */
+ /** How long a Codex plan or code checker may take to return its verdict after its over-budget tool request was refused. Default 5 min. */
  toolBudgetGraceMs?: number;
  now?: () => number;
  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -557,8 +565,8 @@ export class CodexCrossCheck {
   const operation = !grading && binding?.authMode === "subscription"
    ? acquireCodexOperationScope(this.client, claim.run_id, claim.claim_generation ?? 0, {}, undefined, undefined, log, codexOperationAuthorityIdentity(binding.capability)) : undefined;
   const failedRoot = new AbortController();
-  // Codex plan stage only: an over-budget request is refused once, then the verdict is bounded by a grace timer.
-  const planBudget = !grading && claim.cross_check?.stage === "plan";
+  // Codex plan and code stages (not grading): the brief states the budget; an over-budget request is refused once, then the verdict is bounded by a grace timer.
+  const statedBudget = !grading && (claim.cross_check?.stage === "plan" || claim.cross_check?.stage === "code");
   const budgetRoot = new AbortController();
   let budgetTimer: ReturnType<typeof setTimeout> | undefined;
   let budgetExpired = false;
@@ -687,7 +695,7 @@ export class CodexCrossCheck {
     model, modelProvider: providerAuthority ? codexCustomProviderName(providerAuthority.providerBinding) : "openai",
     cwd: checkout, approvalPolicy: "never", ephemeral: true,
     environments: [], dynamicTools: buildCodexDynamicTools(GRANTS), developerInstructions: grading ? EVAL_GRADE_BRIEF : claim.cross_check?.stage === "code"
-    ? codeCrossCheckBriefWithGuidance("Read and Search", codeGuidanceOf(claim)) : BRIEF,
+    ? codexCodeCrossCheckBrief(codeGuidanceOf(claim)) : BRIEF,
     config: { shell_tool: false, project_doc_max_bytes: 0, projects: { [checkout]: { trust_level: "untrusted" } },
      ...(providerEntry?.context_window !== undefined ? { model_context_window: providerEntry.context_window } : {}) },
    });
@@ -784,9 +792,9 @@ export class CodexCrossCheck {
      if (hasOutput(note.usage)) modelActivity = true;
      if (accountant.record(threadId, note.usage)) noteUsageAdopted();
     } else if (note.method === "item/tool/call" && note.kind === "activity" && note.requestId !== undefined) {
-     if (!planBudget && ++calls > CODEX_TOOL_BUDGET) throw crossCheckExecutionError("tool_budget_exceeded");
+     if (!statedBudget && ++calls > CODEX_TOOL_BUDGET) throw crossCheckExecutionError("tool_budget_exceeded");
      if (!bound || typeof params?.callId !== "string") throw new Error("cross-check foreign tool callback");
-     if (planBudget) {
+     if (statedBudget) {
       ++calls;
       if (calls > CODEX_TOOL_BUDGET + 1) throw crossCheckExecutionError("tool_budget_exceeded");
       if (calls === CODEX_TOOL_BUDGET + 1) {
@@ -797,7 +805,7 @@ export class CodexCrossCheck {
         budgetRoot.abort();
        }, this.deps.toolBudgetGraceMs ?? TOOL_BUDGET_GRACE_MS);
        transport.respond(note.requestId, { result: {
-        contentItems: [{ type: "inputText", text: CODEX_PLAN_BUDGET_REFUSAL }], success: false } });
+        contentItems: [{ type: "inputText", text: CODEX_BUDGET_REFUSAL }], success: false } });
        continue;
       }
      }
@@ -807,8 +815,8 @@ export class CodexCrossCheck {
      if (activity && activityKind) settleActivity(activity, params.callId, activityKind, result);
      const body = result.ok ? fence("repository_excerpt", JSON.stringify(result.output)) : result.message;
      transport.respond(note.requestId, { result: {
-      contentItems: [{ type: "inputText", text: planBudget && calls === CODEX_TOOL_BUDGET - CODEX_TOOL_RESERVE
-       ? `${body}\n${CODEX_PLAN_RESERVE_NOTICE}` : body }],
+      contentItems: [{ type: "inputText", text: statedBudget && calls === CODEX_TOOL_BUDGET - CODEX_TOOL_RESERVE
+       ? `${body}\n${CODEX_RESERVE_NOTICE}` : body }],
       success: result.ok,
      } });
     } else if (note.kind === "activity" && note.requestId !== undefined) {

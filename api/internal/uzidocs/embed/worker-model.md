@@ -526,7 +526,7 @@ Where to see it:
 
 ## Current Codex worker baseline
 
-The current Codex worker uses runtime 0.171.0 and defaults to `gpt-6.2-sol`
+The current Codex worker uses runtime 0.172.0 and defaults to `gpt-6.2-sol`
 when no schedule model, worker-model override or lead Codex pin is set.
 Explicit model preferences remain unchanged. Both harnesses inherit medium
 reasoning effort; Claude and Codex keep separate overrides, and each can

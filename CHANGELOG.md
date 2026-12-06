@@ -525,6 +525,30 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **A per-user provider Test now waits at most 2 seconds for each lock while it stores its result ([#4927](https://github.com/vtmocanu/uzi/pull/4927), [#5003](https://github.com/vtmocanu/uzi/pull/5003)).**
   The bound applies to each lock separately; a change that finishes sooner is still waited for and re-checked, and when a wait runs out the Test stores no result, answers 409 so you can test again and frees your Test slot.
 
+- **Approved cross-checked plans on Claude runs now implement only after a confirmed running for the presented plan ([#4939](https://github.com/vtmocanu/uzi/pull/4939), [#5039](https://github.com/vtmocanu/uzi/pull/5039)).**
+  After a human approve, the worker starts no implementation turn until the server confirms `running` for this claim and the presented plan with no credential switch pending; a refusal stops the run with its work kept instead of starting a turn, and an older API stops these runs, so roll the API before the worker.
+
+- **A Slack thread reply to a question is bound to the question payload the card showed ([#4869](https://github.com/vtmocanu/uzi/pull/4869), [#5001](https://github.com/vtmocanu/uzi/pull/5001)).**
+  A same-id question with changed content now gets a fresh card (the old one is edited to "This card was refreshed", best effort) and replies sent before it are refused; a reply only identifies the thread, so a reply sent after the fresh card is still taken as its answer (the issue's option 2, ts ordering). Question cards open at upgrade are re-carded once, so buttons on the old card stop working and replies in flight are refused. A question already answered from Slack that returns changed shows a read-only "Answer submitted" card, so answer it from uzi. On a rollback below this release, pause ArgoCD auto-sync, scale the api to 0 and verify no api pods, run `UPDATE slack_run_messages SET question_digest = NULL WHERE question_digest IS NOT NULL;`, then roll forward and re-enable auto-sync (see deploy/README.md). Inside an opted-in quiet window the fresh card waits for the window to end. A crash between clearing the anchor and editing the old card can leave the old card visibly unchanged, though it no longer accepts answers. A Slack post that times out and completes late can leave a duplicate card. The catch-up summary can rarely list the question twice (existing behaviour).
+
+- **The worker run-feed line after the advisory code cross-check now names the reason ([#5018](https://github.com/vtmocanu/uzi/pull/5018)).**
+  It uses the merge request's wording: a failed check reads its reason (for example "incomplete: checker model timed out"), an interrupted or superseded check reads "incomplete: interrupted", a check still pending at the deadline reads "incomplete: not finished", and an unreadable status reads "incomplete: status unavailable". None of these read "advisory result" or a bare "incomplete" any more, and an unknown server reason reads "unrecognized reason".
+
+- **PR history coverage docs describe `pre_tracking` accurately ([#4957](https://github.com/vtmocanu/uzi/pull/4957), [#5037](https://github.com/vtmocanu/uzi/pull/5037)).**
+  A `pre_tracking` bucket counts every counted event in a bucket wholly before `history_start`, including later changes whose event time precedes it, not only backdated bootstraps, and can undercount.
+
+- **Eval trial and holdout runs now refuse generic run controls ([#4953](https://github.com/vtmocanu/uzi/pull/4953), [#4980](https://github.com/vtmocanu/uzi/pull/4980)).**
+  Cancel, follow-up and other run inputs on an eval holdout, and chat cancel or steer on any eval trial or holdout run, now return 409 `eval_input_not_allowed` instead of acting on the run or failing with a server error; cancel the parent eval to revoke a holdout attempt and request teardown.
+
+- **Eval drafts retain cleanup custody after repository renames and target drift ([#4903](https://github.com/vtmocanu/uzi/pull/4903), [#5033](https://github.com/vtmocanu/uzi/pull/5033)).**
+  Reports show cleanup coordinates for a detected rename and omit draft URLs that could point to a reused slug. A draft acknowledged on a changed target stays in custody and its live-target CI is ungraded. Eligible temporary Git upload failures can earn one more preparation attempt within the deadline.
+
+- **Slack App Home recovers from a late blank view and stays consistent under rate limits ([#4930](https://github.com/vtmocanu/uzi/pull/4930), [#5032](https://github.com/vtmocanu/uzi/pull/5032)).**
+  Home no longer lists a just-approved run under both Waiting on you and Running (the newer run-list read wins), install discovery waits out Slack's `Retry-After` per bot token, and for 24 hours after an ambiguous blank-view publish uzi no longer skips an open or run-change refresh as unchanged, so a late-applied blank view can be repaired; best effort, in memory, lost on restart.
+
+- **A Claude run reclaimed at an unapproved cross-check human gate no longer loops waiting for an approval it cannot receive when nothing else is pending ([#4158](https://github.com/vtmocanu/uzi/pull/4158), [#4934](https://github.com/vtmocanu/uzi/pull/4934)).**
+  The worker re-presents the same gate at the same revision, waits for a durably applied approve and only then reports running; a queued revise is not served (each later reclaim stops again before re-presenting; these stops are expected, not yet proven by a test, to end in a park), a token switch, uncertain receipt, pause or shutdown is a custody stop, and semantic-planning, no-session, witness and restore-route shapes, revise preparation and switch serving at the handoff are not covered, so #4158 stays open.
+
 ### Added
 
 - **A preview of the new Overview at /overview/next, decisions first ([#3878](https://github.com/vtmocanu/uzi/pull/3878), [#3952](https://github.com/vtmocanu/uzi/pull/3952)).**
@@ -905,7 +929,19 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **An Asana project can be an issue source: connect, link and intake ([#4765](https://github.com/vtmocanu/uzi/pull/4765), [#4993](https://github.com/vtmocanu/uzi/pull/4993)).**
   A repo can link to an Asana project and eligibility tag and take the tagged tasks as issues (key from the project name, linked to the task's permalink); connecting is API-only for now; writes to Asana and the web connect form follow.
 
+- **Connect Asana in the web and manage tasks from the board ([#4765](https://github.com/vtmocanu/uzi/pull/4765), [#5019](https://github.com/vtmocanu/uzi/pull/5019)).**
+  Choose a workspace, create tasks, move them between project sections, close or reopen them, and read the Asana setup, polling costs and supported features in the issue tracker guide.
+
+- **Site-list jobs can run on a Claude model provider through an operator-listed gateway host ([#4322](https://github.com/vtmocanu/uzi/pull/4322), [#5025](https://github.com/vtmocanu/uzi/pull/5025)).**
+  Set `workers.isolatedLane.providerHosts` to the gateway's exact host names (TCP 443, empty by default, namespace-wide reach, the model host is not implied); the api admits a job only for a listed host at create and at every claim, and fetched pages reach the gateway, so list only gateways that do not search or proxy the web. A job needs a lane worker that advertises `claude_provider_isolated_v1`, and a host-list change restarts the api.
+
+- **Get one Slack digest a day, and hold automation notices for it with Digest only ([#4850](https://github.com/vtmocanu/uzi/pull/4850), [#5011](https://github.com/vtmocanu/uzi/pull/5011)).**
+  Set a digest time in Settings → Notifications → Daily digest or with `uzi settings slack set --digest 08:30` (`--digest off` turns it off), read in your Slack time zone (UTC when Slack reports none); the DM lists what waits on you, what finished and what your schedules did since the previous digest, with a 7-day usage line, and is skipped when there is nothing to report (usage alone does not count). After downtime it still starts sending if it is less than 3 hours late and is skipped for that day after that, quiet hours do not hold it, and at most one digest per day is accepted, so a send with an unknown result is never repeated. Automation can now be set to Digest only (`--automation digest-only`), which posts no DM and lists the notice in the next digest instead; it needs a digest time, and a notice that waits more than 7 days is dropped from the digest. Finished runs are read up to 5 minutes before the digest is built, so a run that finished in the last few minutes appears in the next digest.
+
 ### Changed
+
+- **Routine dependency updates ([#5024](https://github.com/vtmocanu/uzi/pull/5024)).**
+  Dependency manifest and image bumps that carry no entry of their own.
 
 - **Routine dependency updates ([#4908](https://github.com/vtmocanu/uzi/pull/4908), [#4899](https://github.com/vtmocanu/uzi/pull/4899)).**
   Dependency manifest and image bumps that carry no entry of their own.
@@ -1197,6 +1233,21 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **The api keeps 2 idle database connections warm by default ([#4945](https://github.com/vtmocanu/uzi/pull/4945), [#4954](https://github.com/vtmocanu/uzi/pull/4954)).**
   New `DB_MIN_IDLE_CONNS` (default 2, `0` disables) sets the pgx pool's idle floor, falling back to `pool_min_idle_conns` in `DATABASE_URL`.
+
+- **Run environment variables refuse more harness controls and forge credentials ([#5013](https://github.com/vtmocanu/uzi/pull/5013), [#5038](https://github.com/vtmocanu/uzi/pull/5038)).**
+  Names starting with `SELF_HOSTED_AGENT_PROXY_`, and `AZURE_DEVOPS_EXT_PAT`, `BITBUCKET_TOKEN` and `GITEA_TOKEN`, are denied after the Claude Agent SDK 0.3.332 update.
+
+- **A Slack run's final thread reply is also shown in the DM conversation ([#5022](https://github.com/vtmocanu/uzi/pull/5022), [#5045](https://github.com/vtmocanu/uzi/pull/5045)).**
+  The reply is posted once with Slack's reply broadcast option, so the same single message appears in the thread and, as a reference to it, in the DM conversation; plan, gate, question, milestone, health, pause, resume, publication and other thread lines stay thread-only, and Run finished = Card only and quiet hours behave as before.
+
+- **Refreshed the worker Go nixpkgs pin ([#5005](https://github.com/vtmocanu/uzi/pull/5005), [#5047](https://github.com/vtmocanu/uzi/pull/5047)).**
+  The new pin resolves to the same Go 1.27.4 builds on Linux amd64 and arm64.
+
+- **A Codex code cross-check that reaches its 200-call tool budget can still return its findings ([#5040](https://github.com/vtmocanu/uzi/pull/5040), [#5044](https://github.com/vtmocanu/uzi/pull/5044)).**
+  Its instructions now state the budget, it is told when 20 calls remain, and its first request past the cap is refused without running and followed by the same five-minute window plan checks have, to return a result that goes through the usual validation; a further valid tool request or the window running out still fails as `tool_budget_exceeded` (a malformed or foreign tool request keeps its own failure), and eval grading keeps the plain cap.
+
+- **Updated Module Federation for web modules ([#5006](https://github.com/vtmocanu/uzi/pull/5006), [#5027](https://github.com/vtmocanu/uzi/pull/5027)).**
+  The host runtime and example module build now share the same SDK pin for the CSP transform.
 
 ### Security
 

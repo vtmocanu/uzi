@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"testing"
 	"time"
 
@@ -46,9 +47,69 @@ const (
 	prhevpMarker        = "recovery-reset-v1"
 )
 
+// prhevpSampleConfig reads the measured-run count and warm-up count from the UZI_PRH_N and
+// UZI_PRH_WARM values: empty means the default (25 and 2), anything else must be a whole number
+// with 1 <= n <= 100000 and 0 <= warm <= 100000, so a typo can neither empty the sample (the
+// percentile ranks index it) nor run unbounded.
+func prhevpSampleConfig(nEnv, warmEnv string) (n, warm int, err error) {
+	const limit = 100000
+	n, warm = 25, 2
+	if nEnv != "" {
+		if n, err = strconv.Atoi(nEnv); err != nil {
+			return 0, 0, fmt.Errorf("UZI_PRH_N %q: %w", nEnv, err)
+		}
+	}
+	if warmEnv != "" {
+		if warm, err = strconv.Atoi(warmEnv); err != nil {
+			return 0, 0, fmt.Errorf("UZI_PRH_WARM %q: %w", warmEnv, err)
+		}
+	}
+	if n < 1 || n > limit {
+		return 0, 0, fmt.Errorf("UZI_PRH_N = %d, want 1..%d", n, limit)
+	}
+	if warm < 0 || warm > limit {
+		return 0, 0, fmt.Errorf("UZI_PRH_WARM = %d, want 0..%d", warm, limit)
+	}
+	return n, warm, nil
+}
+
+func TestPRHistoryPlanEvidenceSampleConfig(t *testing.T) {
+	for _, c := range []struct {
+		name, n, warm string
+		wantN, wantW  int
+		wantErr       bool
+	}{
+		{"defaults", "", "", 25, 2, false},
+		{"n accepted", "3", "", 3, 2, false},
+		{"warm zero accepted", "", "0", 25, 0, false},
+		{"n zero", "0", "", 0, 0, true},
+		{"n negative", "-1", "", 0, 0, true},
+		{"n trailing junk", "12abc", "", 0, 0, true},
+		{"n too large", "100001", "", 0, 0, true},
+		{"n max accepted", "100000", "", 100000, 2, false},
+		{"warm overflow", "", strconv.Itoa(math.MaxInt), 0, 0, true},
+		{"warm negative", "", "-1", 0, 0, true},
+		{"warm junk", "", "x", 0, 0, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			n, w, err := prhevpSampleConfig(c.n, c.warm)
+			if (err != nil) != c.wantErr {
+				t.Fatalf("err = %v, want error: %v", err, c.wantErr)
+			}
+			if err == nil && (n != c.wantN || w != c.wantW) {
+				t.Errorf("got n=%d warm=%d, want %d and %d", n, w, c.wantN, c.wantW)
+			}
+		})
+	}
+}
+
 func TestAnalyticsPRHistoryPlanEvidenceLiveDB(t *testing.T) {
 	if os.Getenv("UZI_ANALYTICS_PR_HISTORY_EVIDENCE") != "1" {
 		t.Skip("UZI_ANALYTICS_PR_HISTORY_EVIDENCE=1 not set; this is a measurement harness, not a gate")
+	}
+	n, warm, cfgErr := prhevpSampleConfig(os.Getenv("UZI_PRH_N"), os.Getenv("UZI_PRH_WARM"))
+	if cfgErr != nil {
+		t.Fatalf("sample configuration: %v", cfgErr)
 	}
 	dsn := os.Getenv("UZI_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -128,14 +189,6 @@ func TestAnalyticsPRHistoryPlanEvidenceLiveDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, warm := 25, 2
-	if v := os.Getenv("UZI_PRH_N"); v != "" {
-		_, _ = fmt.Sscanf(v, "%d", &n)
-	}
-	if v := os.Getenv("UZI_PRH_WARM"); v != "" {
-		_, _ = fmt.Sscanf(v, "%d", &warm)
-	}
-
 	var settings string
 	if err := pool.QueryRow(ctx, `SELECT format('server=%s enable_seqscan=%s enable_indexscan=%s enable_bitmapscan=%s random_page_cost=%s work_mem=%s jit=%s plan_cache_mode=%s',
 	    current_setting('server_version'), current_setting('enable_seqscan'), current_setting('enable_indexscan'), current_setting('enable_bitmapscan'),
@@ -196,12 +249,14 @@ func TestAnalyticsPRHistoryPlanEvidenceLiveDB(t *testing.T) {
 		if err := json.Unmarshal(raw, &top); err != nil || len(top) != 1 {
 			t.Fatalf("EXPLAIN timing decode: %v", err)
 		}
-		// The owner statement must read runs bounded by the owner (owner decision, 2026-12-01): every
-		// runs scan goes through idx_runs_user, or through idx_runs_repo probed at most once per repo
-		// on the owner's connections (so the repo loop is driven by the owner's connection, not by
-		// every repo), and the rows examined on runs across all loops, including rows removed by
-		// filter or recheck, stay within the owner's run count. The scoping predicates themselves are
-		// pinned by TestAnalyticsPROutcomesStatementsDoNotDrift.
+		// The owner statement must read runs bounded by the owner: every runs scan goes through
+		// idx_runs_user, or through idx_runs_repo probed at most once per repo on the owner's
+		// connections (so the repo loop is driven by the owner's connection, not by every repo), and
+		// the rows examined on runs across all loops, including rows removed by filter or recheck,
+		// stay within the owner's run count. That count is the budget of THIS evidence fixture, the
+		// one the 2026-12-01 maintainer decision records in PRD #4892's Decision Log,
+		// not a general bound. The scoping predicates themselves are pinned by
+		// TestAnalyticsPROutcomesStatementsDoNotDrift.
 		runsNodes := proRelationNodes(root, "runs", nil)
 		var scans []string
 		bounded := len(runsNodes) > 0
@@ -217,9 +272,9 @@ func TestAnalyticsPRHistoryPlanEvidenceLiveDB(t *testing.T) {
 				bounded = false
 			}
 		}
-		examined := proRowsExamined(runsNodes)
-		logf("explain window=%s planning_ms=%.1f execution_ms=%.1f runs_scans=%v runs_rows_examined=%.0f owner_runs=%d idx_runs_repo_loops=%.0f owner_repos=%d",
-			win, top[0].Planning, top[0].Execution, scans, examined, ownerRuns, repoLoops, ownerRepos)
+		examinedLo, examinedHi, _ := proRowsRange(runsNodes)
+		logf("explain window=%s planning_ms=%.1f execution_ms=%.1f runs_scans=%v runs_rows_examined=%d..%d owner_runs=%d idx_runs_repo_loops=%.0f owner_repos=%d",
+			win, top[0].Planning, top[0].Execution, scans, examinedLo, examinedHi, ownerRuns, repoLoops, ownerRepos)
 		logf("explain window=%s plan:\n%s", win, proRender(root, 0))
 		if !bounded {
 			t.Errorf("window %s: the owner statement reads runs other than through idx_runs_user or idx_runs_repo; runs scans: %v (full plan in the PRH-PLAN explain line above)", win, scans)
@@ -227,9 +282,7 @@ func TestAnalyticsPRHistoryPlanEvidenceLiveDB(t *testing.T) {
 		if repoLoops > float64(ownerRepos) {
 			t.Errorf("window %s: idx_runs_repo probed %.0f times, want at most once per repo on the owner's connections (%d)", win, repoLoops, ownerRepos)
 		}
-		if examined > float64(ownerRuns) {
-			t.Errorf("window %s: runs nodes examined %.0f rows, want at most the owner's %d runs", win, examined, ownerRuns)
-		}
+		proCheckRowsBudget(ctx, t, pool, "window "+string(win), root, runsNodes, ownerRuns, "the owner's run count")
 
 		// The bare statement, 2 warm-up and n measured executions, each in its own snapshot.
 		bare := func(label string, p store.AnalyticsOwnerPROutcomesParams) {

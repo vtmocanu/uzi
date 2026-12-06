@@ -126,6 +126,11 @@ type Poster interface {
 	// is the notification/plain-text fallback. Used for the link-confirmation DM
 	// (Confirm / Not me) and the approval gate (Approve / Reject).
 	PostBlocks(ctx context.Context, channelID, threadTS, fallbackText string, blocks []slack.Block) (string, error)
+	// PostThreadBroadcast posts a Block Kit thread reply that Slack also shows in the
+	// conversation (reply_broadcast), through the same single send as PostBlocks. threadTS is
+	// required: an empty one is refused before any request. Used only for a run's terminal reply
+	// (#5022).
+	PostThreadBroadcast(ctx context.Context, channelID, threadTS, fallbackText string, blocks []slack.Block) (string, error)
 	// UpdateBlocks edits a message in place to a new Block Kit body (fallbackText is
 	// the plain-text fallback). The gate flow swaps its buttons for a reject-pending
 	// or resolved state, which a text-only Update could not do.
@@ -151,6 +156,11 @@ type Poster interface {
 // rather than block the request path (Slack is strictly best-effort).
 const notifierQueue = 256
 
+// judgeRunLabelTimeout is how long a judge review DM waits for the reviewed run's label before it
+// posts without one. The deadline only signals cancellation: the drain still waits for the lookup to
+// return, so a store that ignores its context can hold the drain past it.
+const judgeRunLabelTimeout = 2 * time.Second
+
 // notifierMsgQueue bounds the chat message-frame backlog (PRD #191 M3). Larger than
 // notifierQueue because a chat turn emits many text frames; still bounded and
 // drop-when-full (Slack streaming is best-effort — a dropped frame at worst strands a
@@ -172,9 +182,9 @@ type Notifier struct {
 	ch      chan stateEvent
 	// notifyCh carries generic notifications (PRD #46 M2): judge reviews, halts,
 	// override decisions, anything the notifysvc seam publishes. It is a SEPARATE
-	// queue from ch on purpose: these events do NOT go through GetSlackRunContext
-	// (they are not run-state transitions and a judge run is repo-less), so they
-	// share none of the state path's run/repo rendering.
+	// queue from ch on purpose: these events are not run-state transitions, so they share none of
+	// the state path's run/repo rendering. The one run read they make is the judge review's
+	// reviewed-run label (judgeRunLabel), a single bounded GetSlackRunContext lookup.
 	notifyCh chan notifyEvent
 	healthCh chan healthEvent
 	// rootRenders is owned by the serial drain, like chatConvos; bounded by rememberRoot.
@@ -217,6 +227,9 @@ type Notifier struct {
 	// Zero until wired via WithRunWallCeiling; zero falls back to runTimeout in the room math.
 	runWallCeiling      time.Duration
 	notificationUserCap int32
+	// judgeLabelTimeout bounds the reviewed-run lookup of a judge review DM (judgeRunLabel). Unexported
+	// and without an option: NewNotifier sets judgeRunLabelTimeout, a test sets it directly.
+	judgeLabelTimeout time.Duration
 	// weeklyLimit returns the weekly-limit block of a run (PRD #4123), nil when it has none. nil
 	// until wired via WithWeeklyLimit; unwired parks render exactly as before.
 	weeklyLimit func(ctx context.Context, runID uuid.UUID) *apitypes.WeeklyLimitDTO
@@ -355,7 +368,7 @@ type stateEvent struct {
 // facts are caller-built TRUSTED short strings carrying intentional markup, built
 // from closed enums/ints (PRD #268 M3). The untrusted fields (title, body) are
 // escaped/scrubbed at render; facts are scrubbed but NOT escaped (see
-// notificationBlocks).
+// notificationBlocks). runLabel is not a publisher field: handleNotify derives it.
 type notifyEvent struct {
 	userID uuid.UUID
 	title  string
@@ -381,6 +394,10 @@ type notifyEvent struct {
 	// notifications row still existing when the summary is drained (PRD #4850).
 	notificationID uuid.UUID
 	runID          uuid.UUID
+	// runLabel names the run a judge review reviewed ("repo#iid title"). Only handleNotify sets it,
+	// on the judge immediate-post path, after the label lookup (judgeRunLabel); empty renders as
+	// before.
+	runLabel string
 }
 
 // healthEvent is a run-health flag change (PRD #47 M4). nudge is set only when the
@@ -406,6 +423,7 @@ func NewNotifier(s NotifierStore, poster Poster, baseURL func(context.Context) (
 	}
 	n := &Notifier{
 		notificationUserCap: notifysvc.DefaultUserCap,
+		judgeLabelTimeout:   judgeRunLabelTimeout,
 		store:               s,
 		poster:              poster,
 		baseURL:             baseURL,

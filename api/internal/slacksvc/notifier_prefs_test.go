@@ -38,8 +38,9 @@ type fakePrefs struct {
 	getErr error
 	reads  []uuid.UUID
 
-	suppressed []store.MarkNotificationSlackSuppressedParams
-	markErr    error
+	suppressed     []store.MarkNotificationSlackSuppressedParams
+	suppressedCtxs []context.Context // the ctx of every MarkNotificationSlackSuppressed call, in order
+	markErr        error
 
 	parkSet []store.SetSlackRunLimitPauseSuppressedParams
 	// parkErr fails the park stamp. With parkApplied it is a lost acknowledgement: the stamp
@@ -73,8 +74,9 @@ func (f *fakePrefs) GetSlackNotifyPrefs(_ context.Context, id uuid.UUID) (store.
 	return r, nil
 }
 
-func (f *fakePrefs) MarkNotificationSlackSuppressed(_ context.Context, a store.MarkNotificationSlackSuppressedParams) error {
+func (f *fakePrefs) MarkNotificationSlackSuppressed(ctx context.Context, a store.MarkNotificationSlackSuppressedParams) error {
 	f.suppressed = append(f.suppressed, a)
+	f.suppressedCtxs = append(f.suppressedCtxs, ctx)
 	return f.markErr
 }
 

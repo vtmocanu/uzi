@@ -119,9 +119,9 @@
         }
       }
     },
-    "github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107#go_1_27": {
-      "last_modified": "2026-11-23T13:34:36Z",
-      "resolved": "github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107?lastModified=1795440876&narHash=sha256-GW51Kwk3zVCD7%2FXRciUxdV0DIG%2B1RueWLbfdng2Y5Ss%3D#go_1_27",
+    "github:NixOS/nixpkgs/478c8314389ef60a6286b825d8ab363ab62f73bd#go_1_27": {
+      "last_modified": "2026-12-01T01:59:09Z",
+      "resolved": "github:NixOS/nixpkgs/478c8314389ef60a6286b825d8ab363ab62f73bd?lastModified=1796090349&narHash=sha256-5srci57zsJ5GoJXaLjCpxTUI%2FD8FJTt%2BuDCcC4gMcC0%3D#go_1_27",
       "version": "1.27.4",
       "systems": {
         "aarch64-linux": {

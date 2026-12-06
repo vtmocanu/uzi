@@ -68,7 +68,7 @@ export function validateCaptureGitRequest(
         `${canonical[`GIT_CONFIG_KEY_${n}`]}=${canonical[`GIT_CONFIG_VALUE_${n}`]}`);
       const fixedPins = ["protocol.file.allow=user", "core.untrackedCache=false", "core.ignoreStat=false", "core.checkStat=default",
         "core.trustctime=true", "core.fileMode=true", "core.ignoreCase=false", "core.excludesFile=/dev/null",
-        "commit.gpgsign=false"];
+        "commit.gpgsign=false", "advice.graftFileDeprecated=false"];
       if (forbiddenConfig(config.split("=")[0]!) || credentialText(config) ||
           (!trustedPins.includes(config) && !fixedPins.includes(config))) refuse();
     }

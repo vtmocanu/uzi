@@ -5470,6 +5470,8 @@ export class SdkExecutor implements Executor {
       // the current-child sink; the adapter assembles the SdkOptions and finalizes
       // resume/abort/spawn per turn.
       if (phase === "implement") await state.refreshCodeCrossCheckTools?.();
+      // Issue #4939: no implementation turn is built while a switch is pending or the approved `running` is unconfirmed.
+      if (phase === "implement") ctx.admitImplementationTurn?.();
       // Issue #2471: fail closed if a guard-bound run is ever about to build a turn without the
       // guarded command routing (native Bash would then bypass the supervised lane).
       if (lane && turnConfig.guardedCommand !== true) {

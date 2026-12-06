@@ -692,6 +692,69 @@ export class FakeApi {
    *  carries claim_released / inventory_guarded / hold_reason / gate_revision; and the guarded-hold routes answer from
    *  {@link setGuardedHold}. Meant to be combined with modelCrossCheckRunningRule (S2's approval rule) and gateRevisions. */
   modelRetainedHandoff = false;
+
+  // --- issue #4939: the approved-running confirmation ------------------------------------------------
+  // The real api answers every APPLIED awaiting_approval and running report of a cross-checked run (gated and not auto, or
+  // required) that carries claim_generation with the atomic reconciliation snapshot (workersvc/service.go). The fake does the
+  // same from the claim the run executes under, and models the S2 `switch_pending` fence whether or not the whole handoff is
+  // modelled. Every hook below is per run and one-shot unless it says otherwise.
+  private readonly reconciliationOff = new Set<string>();
+  private readonly synthGates = new Map<string, { revision: number; id: string; digest: string }>();
+  private readonly runningAnswers = new Map<string, { times: number; answer: "destroy" | { status: number; body: unknown } }>();
+  private readonly runningProofOverrides = new Map<string, { times: number; fields: Record<string, unknown> }>();
+  private readonly runningStamps = new Map<string, { generation: number; opId: string }>();
+  /** Every flagged S2 (`running` with require_no_switch_pending) that reached the api, whether or not the handoff is modelled. */
+  readonly s2Arrivals: { runId: string; body: StateRequest }[] = [];
+  /** Stop answering this run's applied acks with the reconciliation snapshot (an api that does not send it). */
+  suppressReconciliation(runId: string, off = true): void {
+    if (off) this.reconciliationOff.add(runId); else this.reconciliationOff.delete(runId);
+  }
+  /** Answer the next `times` S2 of the run with `answer` instead of processing it: a raw status and body (a string body is sent
+   *  verbatim), or "destroy" to drop the connection. Nothing is recorded as applied. */
+  forceNextRunningAnswer(runId: string, answer: "destroy" | { status: number; body: unknown }, times = 1): void {
+    this.runningAnswers.set(runId, { times, answer });
+  }
+  /** Overwrite fields of the reconciliation on the next `times` APPLIED flagged-running (S2) acks (an undefined value removes the field). */
+  overrideRunningReconciliation(runId: string, fields: Record<string, unknown>, times = 1): void {
+    this.runningProofOverrides.set(runId, { times, fields });
+  }
+  /** Stamp a credential switch (carried on the ACK, as the api's workerStateAck does) right after the next applied S2. */
+  stampAfterRunning(runId: string, generation: number, opId: string): void {
+    this.runningStamps.set(runId, { generation, opId });
+  }
+
+  /** The reconciliation fields of an applied awaiting_approval/running ack of a cross-checked run, or undefined. Public so a test
+   *  that scripts the ACK itself (stateAckWire) can carry the group the real api returns. */
+  reconciliationFor(runId: string, body: StateRequest): Record<string, unknown> | undefined {
+    const claim = this.claimByRun.get(runId);
+    if (!claim || this.reconciliationOff.has(runId) || body.claim_generation === undefined) return undefined;
+    if (body.status !== "awaiting_approval" && body.status !== "running") return undefined;
+    // The api's service.go sends the reconciliation for any run that is PlanCrossCheckRequired or PlanCrossCheckGated.
+    if (claim.plan_cross_check_gated !== true && claim.plan_cross_check_required !== true) return undefined;
+    const real = this.gateByRun.get(runId);
+    let gate: { revision: number; id?: string; digest?: string };
+    if (real !== undefined && real.revision > 0) {
+      gate = { revision: real.revision, ...(real.currentId !== null ? { id: real.currentId } : {}),
+        digest: createHash("sha256").update(JSON.stringify(real.snapshot)).digest("hex") };
+    } else {
+      // No modelled gate (gateRevisions off): a presentation still gets a revision, id and digest, as the api's always do.
+      let synth = this.synthGates.get(runId);
+      if (body.status === "awaiting_approval") {
+        synth = { revision: (synth?.revision ?? 0) + 1, id: body.presentation_id ?? randomUUID(),
+          digest: createHash("sha256").update(body.plan_md ?? "").digest("hex") };
+        this.synthGates.set(runId, synth);
+      }
+      gate = synth ?? { revision: 0 };
+    }
+    return {
+      claim_generation: body.claim_generation, plan_cross_check_settled: true,
+      lead_last_seq: Math.max(0, ...this.messages(runId).map((m) => m.seq)),
+      current_plan_sha256: createHash("sha256").update(this.storedPlanByRun.get(runId) ?? "").digest("hex"),
+      gate_revision: gate.revision,
+      ...(gate.revision > 0 ? { gate_presentation_id: gate.id, gate_payload_digest: gate.digest } : {}),
+    };
+  }
+
   private readonly retainableGateRuns = new Set<string>();
   /** S1: mark the run's gate retainable, so {@link gateResumeFields} carries `resume_gate_retainable: true` (the server's
    *  proof). Only a worker advertising retained_gate_handoff_v1 receives it, which every test worker does. */
@@ -2533,6 +2596,22 @@ export class FakeApi {
     ) {
       return send(res, 409, { error: "run is not running", run: { id: runId, status: lastStatus } });
     }
+    // Issue #4939: the flagged S2 on its own (no handoff modelled): a scripted answer, then the api's switch fence.
+    const s2 = body.require_no_switch_pending === true && body.require_claimed_source === undefined;
+    if (s2) {
+      this.s2Arrivals.push({ runId, body: structuredClone(body) });
+      const forced = this.runningAnswers.get(runId);
+      if (forced !== undefined && forced.times > 0) {
+        forced.times--;
+        if (forced.answer === "destroy") { res.destroy(); return; }
+        const raw = forced.answer.body;
+        res.writeHead(forced.answer.status, { "Content-Type": "application/json" });
+        res.end(typeof raw === "string" ? raw : JSON.stringify(raw));
+        return;
+      }
+      if (!this.modelRetainedHandoff && this.switchPendingRuns.has(runId))
+        return send(res, 409, { run: { id: runId, status: this.rowStatusByRun.get(runId) ?? "claimed", hold_reason: null }, reason: "switch_pending" });
+    }
     // Issue #4158 (opt-in, modelRetainedHandoff): the two flagged handoff reports.
     const handoffFlag = !this.modelRetainedHandoff ? undefined
       : body.require_no_switch_pending === true ? "S2" as const : body.require_claimed_source === true ? "S3" as const : undefined;
@@ -2638,7 +2717,8 @@ export class FakeApi {
     this.states.push({ runId, body });
     this.requestLog.push(`state:${body.status}`);
     this.lastRecordedStatus.set(runId, body.status);
-    this.rowStatusByRun.set(runId, body.status);
+    // Issue #4939: a give-up report clears the stamp and leaves the row in the status it held (the api's SetRunCredentialSwitchFailed).
+    if (body.status !== "credential_switch_failed") this.rowStatusByRun.set(runId, body.status);
     if (handoffFlag !== undefined) {
       this.handoffRequests.push({ runId, flag: handoffFlag, body: structuredClone(body), outcome: "applied" });
       // The api's flip: an applied S3 moves the ownership row to awaiting_approval at its generation.
@@ -2705,7 +2785,26 @@ export class FakeApi {
       });
       if (answer) return send(res, answer.status, answer.body);
     }
+    // Issue #4939: the reconciliation snapshot (and a synthesized revision when no gate is modelled), then a scripted proof change
+    // and a stamp that lands right after this applied S2.
+    const reconciliation = this.reconciliationFor(runId, body);
+    if (reconciliation !== undefined && s2) {
+      const override = this.runningProofOverrides.get(runId);
+      if (override !== undefined && override.times > 0) {
+        override.times--;
+        for (const [key, value] of Object.entries(override.fields)) if (value === undefined) delete reconciliation[key]; else reconciliation[key] = value;
+      }
+    }
+    const stamp = s2 ? this.runningStamps.get(runId) : undefined;
+    if (stamp !== undefined) {
+      this.runningStamps.delete(runId);
+      this.requestCredentialSwitch(runId, stamp.generation, stamp.opId);
+    }
     send(res, 200, {
+      ...reconciliation,
+      ...(reconciliation !== undefined && gateRevision === undefined && body.status === "awaiting_approval" && typeof reconciliation.gate_revision === "number" && reconciliation.gate_revision > 0
+        ? { gate_revision: reconciliation.gate_revision } : {}),
+      ...(stamp !== undefined ? { credential_switch: { generation: stamp.generation, op_id: stamp.opId } } : {}),
       ...(this.checkedTransport && body.status === "awaiting_approval" ? {
         claim_generation: body.claim_generation, plan_cross_check_settled: true,
         lead_last_seq: Math.max(0, ...this.messages(runId).map((m) => m.seq)),

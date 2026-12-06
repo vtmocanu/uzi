@@ -1633,11 +1633,9 @@ for (const stage of ["plan", "code"] as const) {
   if (name === "provider after Read" || name === "provider after Search") assert.ok(r.messages.some(m => m.payload.event === "check_activity" && m.payload.outcome === "ok"));
  });
 
- // The Codex plan checker refuses request 201 with a reply (budget201 then approves); only a further request
+ // The Codex plan and code checkers refuse request 201 with a reply (budget201 then completes); only a further request
  // (budget202) or the end of the grace window (budgetGrace) fails it. The runner deadline keeps its precedence.
- const planOnly = ["budget202", "budgetGrace", "budgetRunnerDeadline"];
- for (const mode of (["provider", "provider-search", "failed", "no-verdict", "active", "exhausted", "foreign", "future", "preauth", "interrupted", "absent-status", "future-status", "budget200", "budget201", "budget202", "budgetGrace", "budgetRunnerDeadline"] as const)
-  .filter((m) => stage === "plan" || !planOnly.includes(m))) {
+ for (const mode of (["provider", "provider-search", "failed", "no-verdict", "active", "exhausted", "foreign", "future", "preauth", "interrupted", "absent-status", "future-status", "budget200", "budget201", "budget202", "budgetGrace", "budgetRunnerDeadline"] as const)) {
   it("M1 composed Codex " + stage + " " + mode, async () => {
    const GRACE_MS = 654_321;
    const events: string[] = [];
@@ -1660,7 +1658,7 @@ for (const stage of ["plan", "code"] as const) {
      callId: "read-" + count, tool: mode === "provider-search" ? "Search" : "Read",
      arguments: mode === "provider-search" ? { path: ".", query: "anchor" } : { path: "anchor.ts" } } });
    };
-   const planBudget = stage === "plan" && mode.startsWith("budget");
+   const budgetMode = mode.startsWith("budget");
    const limit = mode.startsWith("budget") && mode !== "budget200" ? 201 : 200;
    const graceMs = mode === "budgetGrace" ? 23 : GRACE_MS;
    const deps: Partial<CrossCheckModelDeps> = mode === "budgetGrace" || mode === "budgetRunnerDeadline" ? {
@@ -1672,12 +1670,12 @@ for (const stage of ["plan", "code"] as const) {
     beforeResponse: (frame, emit) => { if (mode === "preauth" && frame.method === "account/login/start") providerError(emit); },
     onToolReply: (frame, emit) => {
      replies++;
-     const refusal = planBudget && replies === 201;
+     const refusal = budgetMode && replies === 201;
      if (refusal) {
       assert.equal(frame.result.success, false, "reply 201 is the refusal");
       assert.match(frame.result.contentItems[0].text, /refused and not executed/);
       events.push("reply201");
-      if (mode === "budget201") r.terminal(emit, verdict);
+      if (mode === "budget201") r.terminal(emit, stage === "code" ? '{"findings":[]}' : verdict);
       else if (mode === "budget202") send(emit);
       return;
      }
@@ -1691,7 +1689,9 @@ for (const stage of ["plan", "code"] as const) {
    const assertBudgetSummary = (): void => {
     const summaries = result.messages.filter(m => m.payload.event === "check_activity_summary");
     assert.equal(summaries.length, 1);
-    const s = summaries[0]!.payload as { reads: Record<string, number>; searches: Record<string, number>; unsettled: number; untracked: number };
+    const s = summaries[0]!.payload as { reads: Record<string, number>; searches: Record<string, number>; unsettled: number; untracked: number; dropped: number; complete: boolean };
+    assert.equal(s.dropped, 0, "no activity event was dropped");
+    if (mode === "budget200" || mode === "budget201") assert.equal(s.complete, true, "the activity capture is complete");
     assert.deepEqual(s.reads, { ok: 200, denied: 0, oversize: 0, limit: 0, error: 0 });
     assert.deepEqual(s.searches, { ok: 0, denied: 0, oversize: 0, limit: 0, error: 0 });
     assert.equal(s.unsettled, 0);
@@ -1705,10 +1705,11 @@ for (const stage of ["plan", "code"] as const) {
       return inner.run(c, co, h, signal, ...rest);
      } };
     } });
-   if (mode === "budget200" || (planBudget && mode === "budget201")) {
+   if (stage === "code" && mode.startsWith("budget") && mode !== "budget200") assert.ok(events.includes("reply201"), "reply 201 was the refusal");
+   if (mode === "budget200" || mode === "budget201") {
     assert.deepEqual(result.diagnostics, []); assert.deepEqual(result.warnings, []);
     assert.equal(result.decisions[0][stage === "code" ? "outcome" : "verdict"], stage === "code" ? "completed" : "approve");
-    if (planBudget) assertBudgetSummary();
+    if (budgetMode) assertBudgetSummary();
    } else if (mode === "budgetRunnerDeadline") {
     assert.equal(result.decisions[0].reason_class, "model_timeout");
     assert.deepEqual(result.diagnostics, []);
@@ -1720,7 +1721,7 @@ for (const stage of ["plan", "code"] as const) {
      : mode === "no-verdict" || mode === "active" ? "no_complete_verdict" : mode === "exhausted" ? "transport_ended"
      : mode.startsWith("budget") ? "tool_budget_exceeded" : "unknown_execution_error";
     assertDiagnostic(result, stage, "codex", code);
-    if (planBudget) {
+    if (budgetMode) {
      assert.ok(result.messages.some(m => m.payload.event === "result"), "result accounting survives the budget failure");
      assertBudgetSummary();
     }
