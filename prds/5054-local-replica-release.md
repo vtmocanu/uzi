@@ -466,6 +466,15 @@ None of these is needed for D1–D5.
 - **A failed or cancelled run's final archive** is never released by a report. Under (b) it survives worker deletion and later sweeps until owner discard, and a schema rollback to 00305 or above keeps it protected (below 00305, see [Schema rollback](#schema-rollback)).
 - Renewal does not by itself make an archive fresh-resumable: Start requires `recovery_wait`.
 
+## Open review questions
+
+Raised by bot review of this PRD (2026-12-06). They are owner decisions required before implementation, settled with D1 to D5; this PRD records them and does not resolve them.
+
+- **Q1. Run deleted after an I1 release.** A report can clear an I1 capture's marker before repository removal deletes its run. I1 then reads false, but the marker stays clear, so the sweep can expire the capture after its window. Decide whether a prior I1 release stays effective after run deletion (and document that exception to I2), or specify how run deletion restores protection before the sweep. Ties to D1 and D3.
+- **Q2. Owner discovery after repository removal.** Under D3(b), the owner is the only exit for a pinned archive. The [discharge path](#discharge-path-for-archives-whose-run-row-is-gone) already lets discard accept the original run and capture ids after the run row is gone. The open gap is how the owner discovers such an archive and reaches that discard action once the repository and run UI are gone. Specify that workflow (CLI and web), with tests for discovery and discard after removal. Ties to D3.
+- **Q3. Ownerless markers after a rollback window.** A worker deleted during a rollback window, followed by deletion of its owner, leaves a marked capture no owner can discard, consuming shared quota. Specify a safe repair (for example, an operator path limited to captures whose owner row is gone) that leaves archives of remaining owners untouched. Ties to [Schema rollback](#schema-rollback) residual (b).
+- **Q4. Orphan bundle after power loss in option A.** Power loss before the first run-directory sync can keep a sibling journal's unlink but restore its bundle. The intent binds only the covering ACK capture id and generation, so the drain cannot attribute that bundle. Specify how the intent binds bundle paths (or how the drain attributes the bundle) so the absence check neither stalls forever nor deletes another generation's bundle. Ties to D1.
+
 ## Decision points
 
 - **D1:** A against the alternatives, including the I1 disclosure and the new attestation authority.
