@@ -22,7 +22,7 @@
 # Every psql carries -v ON_ERROR_STOP=1. The driver is started only through this script.
 # Guards: every session starts with a temp_file_limit (MAINT_TEMP_FILE_LIMIT, default 5GB, for the psql helper Q and, through the
 # driver's -temp-file-limit, for every copybench connection); a sub-run's phase may SET its own. proto.sh sample only RECORDS peaks, it
-# never stops a workload: the cap and the diskcheck before each phase are the guards. A run tag's outputs are never overwritten or
+# never stops a workload: the cap and the diskcheck before each phase are the guards. A run tag's driver outputs (.tsv/.locks/.log/.ret and the contention files) are never overwritten or
 # deleted: a second run under the same tag refuses (use another tag or move the files away). Before dispatch the plan's
 # (identity, bucket) pairs and (identity, observed_at) pairs must be unique. The contended sub-runs (s1-chunk, s1w, s2-cascade) end
 # non-zero, verdict FAIL, when the competing pass or DELETE failed or did not overlap the copy window.
@@ -134,7 +134,7 @@ drive() {
   plan_unique "$run" "$pv"
   local -a extra=()
   case " $* " in *" -retention "*) extra=(-ret-out "$base.ret") ;; esac
-  PGDSN="$("$P" dsn "$DB")" "$BIN" copy -run "$run" -provider "$pv" -out "$base.tsv" -locks "$base.locks" \
+  PGDSN="$("$P" dsn "$DB")" "$BIN" copy -temp-file-limit "$TFL" -run "$run" -provider "$pv" -out "$base.tsv" -locks "$base.locks" \
     -sqlsrc "$ROOT/api/internal/store/provider_usage_history.sql.go" -retsrc "$ROOT/api/internal/store/history_retention.sql.go" \
     "${extra[@]}" "$@" 2>"$base.log" || { cat "$base.log" >&2; return 1; }
   cat "$base.log" >&2
@@ -347,7 +347,7 @@ retention() {
   shift
   base="$O/m5-$run"
   fresh "$base.ret" "$base.log"
-  PGDSN="$("$P" dsn "$DB")" "$BIN" retention -ret-out "$base.ret" -retsrc "$ROOT/api/internal/store/history_retention.sql.go" "$@" 2>"$base.log" || { cat "$base.log" >&2; return 1; }
+  PGDSN="$("$P" dsn "$DB")" "$BIN" retention -temp-file-limit "$TFL" -ret-out "$base.ret" -retsrc "$ROOT/api/internal/store/history_retention.sql.go" "$@" 2>"$base.log" || { cat "$base.log" >&2; return 1; }
   cat "$base.log" >&2
   load_ret "$run" "$base.ret"
 }
