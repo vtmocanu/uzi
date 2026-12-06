@@ -6771,7 +6771,8 @@ export class RecoveryCoordinator {
     if (budget.signal.aborted) return [];
     const at = this.testHooks?.now?.() ?? Date.now();
     const due = selected.filter(r => {
-      const last = r.serverCaptureId === undefined ? undefined : this.redundancyRetainedDispatchAt.get(r.serverCaptureId);
+      if (r.serverCaptureId === undefined || r.state !== "uploaded" || this.redundancySettled.has(r.serverCaptureId)) return false;
+      const last = this.redundancyRetainedDispatchAt.get(r.serverCaptureId);
       return last === undefined || at - last >= RETAINED_CLAIM_THROTTLE_MS;
     });
     if (!due.length) return [];
@@ -7878,15 +7879,21 @@ export class RecoveryCoordinator {
       for (const claim of claims) {
         if (budget.signal.aborted) break;
         try {
-          if (claim.throttled) {
-            const at = this.testHooks?.now?.() ?? Date.now();
-            for (const [id, stamped] of this.redundancyRetainedDispatchAt) {
-              if (at - stamped >= RETAINED_CLAIM_THROTTLE_MS) this.redundancyRetainedDispatchAt.delete(id);
-            }
-            this.redundancyRetainedDispatchAt.set(claim.captureId, at);
-          }
+          // The throttle stamp is taken inside the action, after recoveryRPC's saved-metadata, pass-signal and
+          // budget checks and maintenanceSignal have passed: a dispatch refused before the client is invoked
+          // must not suppress the next sweep's claim.
           const res = await withinBudget(budget.signal, () =>
-            this.recoveryRPC(() => this.client.proveRecoveryArchiveRedundancy!(claim.runId, claim.captureId, claim.request, maintenanceSignal(budget.signal))));
+            this.recoveryRPC(() => {
+              const sig = maintenanceSignal(budget.signal);
+              if (claim.throttled) {
+                const at = this.testHooks?.now?.() ?? Date.now();
+                for (const [id, stamped] of this.redundancyRetainedDispatchAt) {
+                  if (at - stamped >= RETAINED_CLAIM_THROTTLE_MS) this.redundancyRetainedDispatchAt.delete(id);
+                }
+                this.redundancyRetainedDispatchAt.set(claim.captureId, at);
+              }
+              return this.client.proveRecoveryArchiveRedundancy!(claim.runId, claim.captureId, claim.request, sig);
+            }));
           if (!res) break;
           this.log.info("recovery: archive redundancy claim answered", {
             run_id: claim.runId, generation: claim.generation, capture_id: claim.captureId,

@@ -810,6 +810,17 @@ describe("retained all-legacy cohort claims (issue #5053)", () => {
     return { ineligible, eligible: { ...ineligible, serverCaptureId: "server-second" } as RecoveryRecord };
   }
   const provenIds = (h: Awaited<ReturnType<typeof harness>>, from: number) => h.state.proveCalls.slice(from).map(c => c.captureId).sort();
+  const recordIds = async (h: Awaited<ReturnType<typeof harness>>) => (await h.coordinator.inspect(h.runId)).map(r => r.captureId).sort();
+  const exitOf = (log: { lines: unknown[] }) => {
+    const exit = redriveOutcome(log.lines);
+    return [exit?.outcome, exit?.why];
+  };
+  /** Counts the bare lookups the coordinator makes from here on. */
+  function countBareLookups(h: Awaited<ReturnType<typeof harness>>) {
+    const counter = { calls: 0 };
+    (h.git as Mutable).resolveRecoveryBareDir = async () => { counter.calls++; return h.ctx.barePath; };
+    return counter;
+  }
 
   it("an all-legacy cohort whose verdict is invalid still sends its claim and retains everything", async () => {
     const log = recordingLogger();
@@ -817,9 +828,10 @@ describe("retained all-legacy cohort claims (issue #5053)", () => {
     try {
       const rec = await h.uploaded(false);
       const withReceipt = await h.receipted(rec);
+      const before = await recordIds(h);
       await h.coordinator.resumePending(undefined, [withReceipt]);
       assert.equal(h.state.inspectCalls, 0, "a legacy source never reaches the authority inspect");
-      assert.ok((await h.coordinator.inspect(h.runId)).length > 0, "the records are retained");
+      assert.deepEqual(await recordIds(h), before, "the full record set is retained");
       assert.equal(h.state.cleanupCalls, 0, "no preflight and no destructive cleanup");
       const exit = redriveOutcome(log.lines);
       assert.deepEqual([exit?.outcome, exit?.why], ["invalid", "unverified"]);
@@ -832,18 +844,21 @@ describe("retained all-legacy cohort claims (issue #5053)", () => {
   });
 
   it("a mixed cohort (one versioned source) claims nothing", async () => {
-    const h = await harness({ authority: "full" });
+    const log = recordingLogger();
+    const h = await harness({ authority: "full", log: log.logger });
     try {
       const rec = await h.uploaded(false);
       const withReceipt = await h.receipted(rec);
       const current = (await h.coordinator.inspect(h.runId)).find(r => r.captureId === rec.archive.captureId)!;
       await h.sign({ ...current, completionSource: v2Of(current.completionSource!) });
       assert.ok((await h.coordinator.inspect(h.runId)).find(r => r.captureId === current.captureId && "version" in r.completionSource!), "the V2 record is readable");
+      const before = await recordIds(h);
       await h.coordinator.resumePending(undefined, [withReceipt]);
       assert.equal(h.state.proveCalls.length, 0);
       assert.equal(h.state.claimReads.length, 0);
       assert.equal(h.state.cleanupCalls, 0);
-      assert.ok((await h.coordinator.inspect(h.runId)).length > 0);
+      assert.deepEqual(exitOf(log), ["invalid", "unverified"]);
+      assert.deepEqual(await recordIds(h), before);
     } finally { await h.close(); }
   });
 
@@ -852,22 +867,27 @@ describe("retained all-legacy cohort claims (issue #5053)", () => {
     ["authority without a retirement scope", () => undefined],
   ] as const) {
     it(`unsupported (${name}) claims nothing`, async () => {
-      const h = await harness({ authority: name.includes("retirement") ? "no-retirement" : "full" });
+      const log = recordingLogger();
+      const h = await harness({ authority: name.includes("retirement") ? "no-retirement" : "full", log: log.logger });
       try {
         const rec = await h.uploaded(false);
         setup(h);
         const withReceipt = await h.receipted(rec);
+        const before = await recordIds(h);
         await h.coordinator.resumePending(undefined, [withReceipt]);
         assert.equal(h.state.proveCalls.length, 0);
         assert.equal(h.state.claimReads.length, 0);
         assert.equal(h.state.cleanupCalls, 0);
+        assert.deepEqual(exitOf(log), ["unsupported", "no_retirement_scope"]);
+        assert.deepEqual(await recordIds(h), before);
       } finally { await h.close(); }
     });
   }
 
   for (const kind of ["pending", "uncertain", "invalid-v2"] as const) {
     it(`a ${kind} verdict claims nothing`, async t => {
-      const h = await harness({ authority: "full" });
+      const log = recordingLogger();
+      const h = await harness({ authority: "full", log: log.logger });
       try {
         const rec = await h.uploaded(false);
         const withReceipt = await h.receipted(rec);
@@ -877,11 +897,15 @@ describe("retained all-legacy cohort claims (issue #5053)", () => {
           }
         }
         const stub = t.mock.method(internals(h), "verifyDurableRetirement", async () => ({ kind: kind === "invalid-v2" ? "invalid" : kind }));
+        const before = await recordIds(h);
         await h.coordinator.resumePending(undefined, [withReceipt]);
         assert.equal(stub.mock.callCount(), 1, "the stubbed verdict ran");
         assert.equal(h.state.proveCalls.length, 0);
         assert.equal(h.state.claimReads.length, 0);
-        assert.ok((await h.coordinator.inspect(h.runId)).length > 0);
+        const expected = { pending: ["pending", "unresolved_operation"], uncertain: ["uncertain", "verify_error"],
+          "invalid-v2": ["invalid", "unverified"] }[kind];
+        assert.deepEqual(exitOf(log), expected);
+        assert.deepEqual(await recordIds(h), before);
       } finally { await h.close(); }
     });
   }
@@ -923,21 +947,64 @@ describe("retained all-legacy cohort claims (issue #5053)", () => {
       const withReceipt = await h.receipted(rec);
       h.state.prove = async () => ({ capture_id: "", outcome: "retained", reason: "ancestry_unknown" });
       const a = rec.archive.serverCaptureId!;
+      const bare = countBareLookups(h);
       await h.coordinator.resumePending(undefined, [withReceipt]);
-      assert.deepEqual(provenIds(h, 0), [a], "sweep 1: only the eligible capture");
+      assert.deepEqual(provenIds(h, 0), [a], "sweep 1 (t0): only the eligible capture");
       const bound = (await h.coordinator.inspect(h.runId)).find(r => r.captureId === SECOND)!;
       assert.ok(bound.completionSource, "the second record is part of the bound cohort");
+      clock += HOUR / 2;
       await h.sign({ ...bound, serverCaptureId: "server-second" });
       await h.coordinator.resumePending(undefined, [withReceipt]);
-      assert.deepEqual(provenIds(h, 1), ["server-second"], "sweep 2: the newly eligible capture, not the one just claimed");
+      assert.deepEqual(provenIds(h, 1), ["server-second"], "sweep 2 (t0+30m): the newly eligible capture, not the one just claimed");
       const reads = h.state.claimReads.length;
+      const lookups = bare.calls;
       await h.coordinator.resumePending(undefined, [withReceipt]);
       assert.equal(h.state.proveCalls.length, 2, "sweep 3: both throttled");
       assert.equal(h.state.claimReads.length, reads, "nothing is even read inside the hour");
-      clock += HOUR + 1;
+      assert.equal(bare.calls, lookups, "a throttled sweep makes no bare lookup");
+      clock += 31 * 60_000; // t0 + 61m
       await h.coordinator.resumePending(undefined, [withReceipt]);
-      assert.deepEqual(provenIds(h, 2), [a, "server-second"].sort(), "sweep 4: both again after the hour");
+      assert.deepEqual(provenIds(h, 2), [a], "sweep 4 (t0+61m): only the first capture, its hour elapsed and the second's has not");
+      clock += HOUR / 2; // t0 + 91m
+      await h.coordinator.resumePending(undefined, [withReceipt]);
+      assert.deepEqual(provenIds(h, 3), ["server-second"], "sweep 5 (t0+91m): only the second capture, the first was re-claimed 30m ago");
       assert.equal(h.state.cleanupCalls, 0);
+    } finally { await h.close(); }
+  });
+
+  it("a settled capture makes the next sweep skip even the bare lookup", async () => {
+    const h = await harness({ authority: "full", now: () => 5_000_000 });
+    try {
+      const rec = await h.uploaded(false);
+      const withReceipt = await h.receipted(rec);
+      h.state.prove = async () => ({ capture_id: "", outcome: "retained", reason: "not_ancestor" });
+      const bare = countBareLookups(h);
+      await h.coordinator.resumePending(undefined, [withReceipt]);
+      assert.equal(h.state.proveCalls.length, 1);
+      assert.equal(bare.calls, 1);
+      await h.coordinator.resumePending(undefined, [withReceipt]);
+      assert.equal(h.state.proveCalls.length, 1, "a settled capture is never claimed again");
+      assert.equal(bare.calls, 1, "and its sweep makes no bare lookup");
+    } finally { await h.close(); }
+  });
+
+  it("a dispatch refused before the client is invoked leaves no throttle stamp", async t => {
+    const h = await harness({ authority: "full", now: () => 5_000_000 });
+    try {
+      const rec = await h.uploaded(false);
+      const withReceipt = await h.receipted(rec);
+      h.state.prove = async () => ({ capture_id: "", outcome: "retained", reason: "ancestry_unknown" });
+      const real = internals(h).recoveryRPC!.bind(h.coordinator);
+      const refuse = t.mock.method(internals(h), "recoveryRPC", async (...args: unknown[]) => {
+        if (String(args[0]).includes("proveRecoveryArchiveRedundancy")) throw new Error("dispatch refused before the client call");
+        return real(...args);
+      });
+      await h.coordinator.resumePending(undefined, [withReceipt]);
+      assert.ok(refuse.mock.calls.some(c => String(c.arguments[0]).includes("proveRecoveryArchiveRedundancy")), "the dispatch was attempted");
+      assert.equal(h.state.proveCalls.length, 0, "the client was never invoked");
+      refuse.mock.restore();
+      await h.coordinator.resumePending(undefined, [withReceipt]);
+      assert.deepEqual(provenIds(h, 0), [rec.archive.serverCaptureId!], "the next sweep, inside the hour, claims it");
     } finally { await h.close(); }
   });
 
@@ -968,10 +1035,12 @@ describe("retained all-legacy cohort claims (issue #5053)", () => {
 
   it("a deadline that fires while the bare is being resolved builds nothing", async () => {
     const clock = controlledRedundancyTimer();
-    const h = await harness({ authority: "full", redundancyTimer: clock.schedule });
+    const log = recordingLogger();
+    const h = await harness({ authority: "full", redundancyTimer: clock.schedule, log: log.logger });
     try {
       const rec = await h.uploaded(false);
       const withReceipt = await h.receipted(rec);
+      const before = await recordIds(h);
       const entered = observedEvent();
       let release!: () => void;
       (h.git as Mutable).resolveRecoveryBareDir = () => new Promise<string>(resolve => { release = () => resolve(h.ctx.barePath); entered.resolve(); });
@@ -982,7 +1051,8 @@ describe("retained all-legacy cohort claims (issue #5053)", () => {
       await bounded(running, "sweep return");
       assert.equal(h.state.claimReads.length, 0);
       assert.equal(h.state.proveCalls.length, 0);
-      assert.ok((await h.coordinator.inspect(h.runId)).length > 0);
+      assert.deepEqual(exitOf(log), ["invalid", "unverified"]);
+      assert.deepEqual(await recordIds(h), before);
     } finally { await h.close(); }
   });
 

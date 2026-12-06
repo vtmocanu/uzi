@@ -1432,13 +1432,14 @@ before any source inspection or source-dependent preflight, under the outer A:
   reaching inventory;
 - one narrow exception (issue #5053): on the receipt re-drive only (the boot
   sweep, the terminal-source pass and the live re-drive, all through
-  `resumeInventory`; the handoff caller claims nothing), a generation
+  `resumeInventory`), a generation
   whose every record carries an unversioned legacy source and whose verdict is
   `invalid` still reads #2625 redundancy-claim evidence from the owned bare
   (resolved and matched exactly as on the release path). It inspects no clone,
   runs no preflight, enters no boundary and keeps the `invalid` outcome; the api
-  re-proves the claim. Mixed cohorts, the handoff caller and every other
-  verdict claim nothing;
+  re-proves the claim. Mixed cohorts, every other retained verdict and the
+  handoff caller's retained (non-plan) verdicts claim nothing; the certified
+  plan path, handoff included, claims as before;
 - the in-memory binding of a running process remains a veto, never the authority;
   the existing receipt, custody, quarantine, live-execution, Docker, cancellation,
   identity and content safeguards still apply.
