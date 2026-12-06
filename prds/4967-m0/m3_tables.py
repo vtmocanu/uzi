@@ -9,7 +9,8 @@ Run from the repository root:
       the 16 rows (8 cases x UTC, Asia/Kolkata) of one tag, measured and projected
   python3 -I prds/4967-m0/m3_tables.py explain <glob-of-x3-files>
       one row per EXPLAIN file: instrumented total, root buffers (shared hit / read), the per-pair LATERAL, the rest, and per relation the index
-      probes (loops) / rows returned / heap fetches of index-only scans
+      probes (loops) / rows returned / heap fetches of index-only scans. This is THE EXPLAIN parser of the prototype: m2_tables.py explain
+      (round 2 files, prefix x-xs-) calls it; there is no other
 Rows come from .uzi/scratch/4967-proto/m2-<tag>.tsv (candidate case zone provider run ms; run 0 is the warm-up and is ignored)."""
 import glob
 import os
@@ -77,10 +78,10 @@ def full(tag, label):
 REL = r"(anthropic|codex)_(6h|1h|30m|15m|usage_samples)"
 
 
-def explain(pattern):
+def explain(pattern, prefix="x3-", sort_key=None):
     print("| plan | total ms | root buffers hit / read | per-pair LATERAL ms (share) | rest ms | per relation: probes / rows [heap fetches] |")
     print("| --- | --- | --- | --- | --- | --- |")
-    for fn in sorted(glob.glob(O + pattern)):
+    for fn in sorted(glob.glob(O + pattern), key=sort_key):
         lines = open(fn).read().splitlines()
         total, lat, probes, rows, fetches, root = None, 0.0, {}, {}, {}, None
         for i, l in enumerate(lines):
@@ -112,7 +113,9 @@ def explain(pattern):
                     for l2 in lines[i + 1:i + 6]:
                         hf = re.search(r"Heap Fetches: (\d+)", l2) or hf
                     fetches[t] = fetches.get(t, 0) + (int(hf.group(1)) if hf else 0)
-        name = os.path.basename(fn)[len("x3-"):-len(".txt")].replace("Asia_Kolkata", "Kolkata")
+        if total is None:
+            raise SystemExit(f"no Execution Time in {fn}: not a complete EXPLAIN ANALYZE")
+        name = os.path.basename(fn)[len(prefix):-len(".txt")].replace("Asia_Kolkata", "Kolkata")
         pr = "; ".join(f"{t.replace('anthropic_', 'a ').replace('codex_', 'c ').replace('_usage_samples', ' raw')}: {int(probes[t]):,} / {int(rows[t]):,}"
                        + (f" [{fetches[t]:,}]" if t in fetches else "") for t in sorted(probes))
         rb = f"{root[0]:,} / {root[1]:,}" if root else "n/a"

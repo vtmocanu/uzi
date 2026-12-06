@@ -7,8 +7,9 @@
 #                                                                         candidates v2<set>, v2m<set>, v3k<set>, v3p<set>, v3q<set>; round 3)
 #
 # The database must be migrated and must NOT have a tier set installed. The script RESEEDS it at scale 0.02 (so the
-# fixture expectations of compare.sql hold, whatever an earlier trigger path did) and therefore REFUSES the default
-# database `proto` (the 0.5-scale seed) unless PROTO_V2_ALLOW_PROTO=1. Steps:
+# fixture expectations of compare.sql hold, whatever an earlier trigger path did) and therefore REFUSES any database that is not a fresh
+# small one: the default database `proto` by name (unless PROTO_V2_ALLOW_PROTO=1), and ANY database that already holds more than 100,000
+# Claude sample rows (d1b_validate.sh's guard; unless PROTO_RESEED_LARGE=1), whatever its name. Steps:
 #   seed 0.02 -> install the tier set -> strict-mode negative control (the rollup is not ready: the v2 wrapper must RAISE, so a compare
 #   at one clock must end in COMPARE FAIL) -> pass (both providers) -> VACUUM (ANALYZE) -> m0.assert_ready -> compare A
 #   (the four default clocks, 336 comparisons, row order included) for v2<set> (mode range) and v2m<set> (mode ranges),
@@ -38,6 +39,15 @@ compare() { # <label> <mode> <rank> <candidate> [nows expect]
 }
 
 step "seed (scale 0.02) into database $DB"
+big="$("${PSQL[@]}" -Atc "SELECT CASE WHEN to_regclass('anthropic_usage_samples') IS NULL THEN false ELSE (SELECT count(*) > 100000 FROM (SELECT 1 FROM anthropic_usage_samples LIMIT 100001) x) END")"
+if [ "$big" != t ] && [ "$big" != f ]; then
+  echo "v2_validate.sh: could not read the size of database $DB (got '$big'); refusing to reseed it" >&2
+  exit 1
+fi
+if [ "$big" = t ] && [ "${PROTO_RESEED_LARGE:-0}" != 1 ]; then
+  echo "v2_validate.sh: database $DB already holds a large seed; refusing to reseed it at 0.02 (use a small database such as proto_small, or PROTO_RESEED_LARGE=1)" >&2
+  exit 1
+fi
 "$P" diskcheck "v2v-$SET-seed" 1 0.1
 "${PSQL[@]}" -v scale=0.02 -v now=2026-11-20T12:00:00Z -f - <"$HERE/seed.sql" >"$(log seed)" 2>&1
 

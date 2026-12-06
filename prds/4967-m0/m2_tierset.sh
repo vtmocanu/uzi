@@ -21,6 +21,20 @@ SET="${2:-}"
 pq() { "$P" psql -d proto -v ON_ERROR_STOP=1 "$@"; }
 step() { printf '== r2 %s: %s\n' "${SET:-}" "$*" >&2; }
 die() { echo "m2_tierset.sh: $*" >&2; exit 1; }
+# timing <tag> <cand> <phase> [md]: one timed pass of the eight cases x two zones. Refuses a TSV of the same tag that exists (never removes
+# a previous one), keeps the status of the sampled command (a failed case-zone, a missing run or an ERR row fails the step), then makes the
+# report (m1_report.py fails closed too).
+timing() {
+  local tag="$1" cand="$2" phase="$3" rc=0
+  [ ! -e "$O/m2-$tag.tsv" ] || die "$O/m2-$tag.tsv already exists (a previous run of tag $tag): move it away or use another tag"
+  "$P" diskcheck "$phase" 7.5 0.2 || exit $?
+  # shellcheck disable=SC2086
+  "$P" sample "$phase" -- "$R" time "$tag" "$cand" 5 both 4MB 600s 5GB $CZ >"$O/m2-$tag.out" 2>&1 || rc=$?
+  grep -E '^ERR' "$O/m2-$tag.out" >&2 || true
+  [ "$rc" -eq 0 ] || die "timing $tag failed (rc=$rc, see $O/m2-$tag.out)"
+  python3 -I "$HERE/m1_report.py" "$O/m2-$tag.tsv" >"$O/m2-$tag.md" || die "report of $tag failed"
+  cut -d'|' -f2-12 "$O/m2-$tag.md" | grep -E 'admin|candidate' >&2 || true
+}
 # the eight timing cases x UTC and Asia/Kolkata
 CZ=""
 for c in owner0002-7d owner0002-30d owner0002-90d owner0001-all admin-7d admin-30d admin-90d admin-all; do
@@ -54,24 +68,17 @@ case "$sub" in
       step "$cand: cases, equivalence"
       "$R" cases "$mode" >/dev/null 2>&1 || die "cases failed"
       "$P" diskcheck "r2-$SET-eq-$mode" 7.5 0.2 || exit $?
-      "$P" sample "r2-$SET-eq-$mode" -- "$R" check "$cand" 2>&1 | grep -E 'EQSUMMARY|NEGCTL|ERROR' >&2
-      [ "${PIPESTATUS[0]}" -eq 0 ] || die "equivalence check of $cand failed"
+      rc=0
+      "$P" sample "r2-$SET-eq-$mode" -- "$R" check "$cand" >"$O/m2-eq-$cand.out" 2>&1 || rc=$?
+      grep -E 'EQSUMMARY|NEGCTL|ERROR|FP ok' "$O/m2-eq-$cand.out" >&2 || true
+      [ "$rc" -eq 0 ] || die "equivalence check of $cand failed (rc=$rc, see $O/m2-eq-$cand.out)"
       step "$cand: timing ($tag)"
-      rm -f "$O/m2-$tag.tsv"
-      "$P" diskcheck "r2-$SET-time-$mode" 7.5 0.2 || exit $?
-      # shellcheck disable=SC2086
-      "$P" sample "r2-$SET-time-$mode" -- "$R" time "$tag" "$cand" 5 both 4MB 600s 5GB $CZ 2>&1 | grep -E '^ERR' >&2
-      python3 -I "$HERE/m1_report.py" "$O/m2-$tag.tsv" | cut -d'|' -f2-12 | grep -E 'admin|candidate' >&2
+      timing "$tag" "$cand" "r2-$SET-time-$mode"
     done
     step "extended statistics, v2m timing again"
     "$P" sample "r2-$SET-stats" -- "$P" psql -d proto -v ON_ERROR_STOP=1 -v action=stats -f - <"$HERE/rollup.sql" >"$O/m2-stats-$SET.log" 2>&1 || die "stats failed"
     cand="v2m$SET"; tag="R2-$SET-v2m-xs"
-    rm -f "$O/m2-$tag.tsv"
-    "$P" diskcheck "r2-$SET-time-xs" 7.5 0.2 || exit $?
-    # shellcheck disable=SC2086
-    "$P" sample "r2-$SET-time-xs" -- "$R" time "$tag" "$cand" 5 both 4MB 600s 5GB $CZ 2>&1 | grep -E '^ERR' >&2
-    python3 -I "$HERE/m1_report.py" "$O/m2-$tag.tsv" >"$O/m2-$tag.md"
-    cut -d'|' -f2-12 "$O/m2-$tag.md" | grep -E 'admin|candidate' >&2
+    timing "$tag" "$cand" "r2-$SET-time-xs"
     step "EXPLAIN (ANALYZE, BUFFERS)"
     "$P" diskcheck "r2-$SET-explain" 7.5 0.2 || exit $?
     for cz in admin-90d:UTC admin-90d:Asia/Kolkata admin-30d:UTC admin-30d:Asia/Kolkata; do

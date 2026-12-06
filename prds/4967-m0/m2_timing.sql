@@ -15,6 +15,15 @@
 --                                    the ones that exist
 --   m2.eq_script(cand)               script: CREATE TABLE AS EXECUTE of the v2 statement, the same identity column, then
 --                                    EXCEPT ALL both ways over every column INCLUDING the output position; prints EQ lines
+--   m2.data_fp()                     fingerprint of the data the cached oracle results depend on: per table (users, user_secrets,
+--                                    codex_provider_account, codex_credential_state, anthropic_usage_samples, codex_usage_samples)
+--                                    row count, max(xmin) and the pg_stat counters n_tup_ins / n_tup_upd / n_tup_del
+--   m2.fp_begin()                    first statement of oracle_script: store the fingerprint when the cache is first built (refuse to extend a
+--                                    cache that has no fingerprint or a different one); oracle_script ends with m2.fp_check() (data unchanged)
+--   m2.fp_check()                    called by eq_script at its start and end: RAISE (so psql exits non-zero) when the data differs from
+--                                    the fingerprint stored with the cache; prints one FP line
+--   m2.calibrate(tbl, mode)          order-capture calibration: re-materialise a cached oracle result in the same, the reversed or a random
+--                                    heap order, add the identity column the check adds, and EXCEPT ALL it against the cache
 CREATE SCHEMA IF NOT EXISTS m2;
 
 CREATE OR REPLACE FUNCTION m2.tiers() RETURNS int[] LANGUAGE sql STABLE AS $$ SELECT array_agg(secs ORDER BY secs DESC) FROM m0r.tier $$;
@@ -155,11 +164,84 @@ BEGIN
 END
 $$;
 
+
+-- ---- data fingerprint of the cached oracle results ---------------------------------------------------------------------------
+-- The cached oracle results (m2.o_*) are only valid while the data the oracle statements read is unchanged. The fingerprint is
+-- taken when the cache is built and re-checked by every equivalence run; a mismatch RAISEs. Known false positives (they fail closed):
+-- a crash or pg_stat_reset (the counters restart), a VACUUM FREEZE (frozen tuples report xmin 2).
+CREATE TABLE IF NOT EXISTS m2.oracle_fp (
+    id int PRIMARY KEY CHECK (id = 1), taken_at timestamptz NOT NULL DEFAULT clock_timestamp(), fp text NOT NULL
+);
+
+CREATE OR REPLACE FUNCTION m2.data_fp() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+    t text; n bigint; x bigint; s record; r text := '';
+BEGIN
+    PERFORM pg_stat_clear_snapshot();
+    FOREACH t IN ARRAY ARRAY['users', 'user_secrets', 'codex_provider_account', 'codex_credential_state', 'anthropic_usage_samples', 'codex_usage_samples'] LOOP
+        EXECUTE format('SELECT count(*), COALESCE(max(xmin::text::bigint), 0) FROM %I', t) INTO n, x;
+        SELECT n_tup_ins, n_tup_upd, n_tup_del INTO s FROM pg_stat_user_tables WHERE relid = t::regclass;
+        r := r || format('%s:rows=%s,maxxmin=%s,ins=%s,upd=%s,del=%s;', t, n, x, s.n_tup_ins, s.n_tup_upd, s.n_tup_del);
+    END LOOP;
+    RETURN r;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION m2.fp_begin() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+    v_have text; v_now text := m2.data_fp(); v_n int;
+BEGIN
+    SELECT count(*) INTO v_n FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'm2' AND c.relname LIKE 'o\_%' AND c.relkind = 'r';
+    SELECT fp INTO v_have FROM m2.oracle_fp WHERE id = 1;
+    IF v_have IS NULL AND v_n > 0 THEN
+        RAISE EXCEPTION 'm2.o_* holds % cached oracle results but no data fingerprint: the cache is of unknown currency; drop the m2.o_* tables and rebuild', v_n;
+    ELSIF v_have IS NOT NULL AND v_have IS DISTINCT FROM v_now THEN
+        RAISE EXCEPTION 'the data changed since the oracle cache was built (stored % / now %); drop m2.o_* and m2.oracle_fp and rebuild', v_have, v_now;
+    ELSIF v_have IS NULL THEN
+        INSERT INTO m2.oracle_fp (id, fp) VALUES (1, v_now);
+    END IF;
+    RETURN 'FP stored ' || md5(v_now);
+END
+$$;
+
+CREATE OR REPLACE FUNCTION m2.fp_check() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+    v_have text; v_when timestamptz; v_now text := m2.data_fp();
+BEGIN
+    SELECT fp, taken_at INTO v_have, v_when FROM m2.oracle_fp WHERE id = 1;
+    IF v_have IS NULL THEN
+        RAISE EXCEPTION 'no data fingerprint is stored with the oracle cache: rebuild it (m2_run.sh oracle after dropping m2.o_*)';
+    ELSIF v_have IS DISTINCT FROM v_now THEN
+        RAISE EXCEPTION 'the data changed since the oracle cache was built: stored % / now %; the cached oracle results are stale', v_have, v_now;
+    END IF;
+    RETURN format('FP ok %s taken_at=%s', md5(v_now), to_char(v_when AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'));
+END
+$$;
+
+CREATE OR REPLACE FUNCTION m2.calibrate(p_tbl regclass, p_mode text) RETURNS TABLE (what text, oracle_rows bigint, copy_rows bigint, only_oracle bigint, only_copy bigint)
+LANGUAGE plpgsql AS $$
+DECLARE
+    cols text; a bigint; b bigint; n bigint; m bigint;
+BEGIN
+    IF p_mode NOT IN ('same', 'reverse', 'random') THEN RAISE EXCEPTION 'mode same|reverse|random'; END IF;
+    SELECT string_agg(quote_ident(attname), ', ' ORDER BY attnum) INTO cols FROM pg_attribute
+     WHERE attrelid = p_tbl AND attnum > 0 AND NOT attisdropped AND attname <> 'ord';
+    DROP TABLE IF EXISTS cal_x;
+    EXECUTE format('CREATE TEMP TABLE cal_x AS SELECT %s FROM %s ORDER BY %s', cols, p_tbl,
+                   CASE p_mode WHEN 'same' THEN 'ord' WHEN 'reverse' THEN 'ord DESC' ELSE 'random()' END);
+    ALTER TABLE cal_x ADD COLUMN ord bigint GENERATED ALWAYS AS IDENTITY;
+    EXECUTE format('SELECT (SELECT count(*) FROM %s), (SELECT count(*) FROM cal_x), (SELECT count(*) FROM (SELECT * FROM %s EXCEPT ALL SELECT * FROM cal_x) q), (SELECT count(*) FROM (SELECT * FROM cal_x EXCEPT ALL SELECT * FROM %s) q)', p_tbl, p_tbl, p_tbl)
+        INTO n, m, a, b;
+    DROP TABLE cal_x;
+    RETURN QUERY SELECT format('%s %s', p_tbl, p_mode), n, m, a, b;
+END
+$$;
+
 CREATE OR REPLACE FUNCTION m2.oracle_script() RETURNS text LANGUAGE plpgsql AS $$
 DECLARE
     e record; pv text; tn text; s text;
 BEGIN
-    s := E'SET plan_cache_mode = force_custom_plan;\nSET jit = off;\nSET statement_timeout = 0;\nSET work_mem = ''256MB'';\nSET temp_file_limit = ''5GB'';\n';
+    s := E'SET plan_cache_mode = force_custom_plan;\nSET jit = off;\nSET statement_timeout = 0;\nSET work_mem = ''256MB'';\nSET temp_file_limit = ''5GB'';\nSELECT m2.fp_begin();\n';
     FOR e IN SELECT * FROM m2.eq ORDER BY eid LOOP
         FOREACH pv IN ARRAY ARRAY['claude', 'codex'] LOOP
             tn := format('o_%s_%s', e.eid, pv);
@@ -168,7 +250,7 @@ BEGIN
                              tn, CASE e.scope WHEN 'admin' THEN 'all' ELSE 'owner' END, pv, e.oargs);
         END LOOP;
     END LOOP;
-    RETURN s;
+    RETURN s || E'SELECT ''end '' || m2.fp_check();\n';
 END
 $$;
 
@@ -180,7 +262,7 @@ CREATE OR REPLACE FUNCTION m2.eq_script(p_cand text, p_negctl boolean DEFAULT tr
 DECLARE
     e record; pv text; on_ text; s text;
 BEGIN
-    s := format(E'SET plan_cache_mode = force_custom_plan;\nSET jit = off;\nSET statement_timeout = 0;\nSET work_mem = ''256MB'';\nSET temp_file_limit = ''5GB'';\nSET m0.require_ready = on;\nSELECT m2.prep(%L);\nSELECT m0.assert_ready();\n', p_cand);
+    s := format(E'SET plan_cache_mode = force_custom_plan;\nSET jit = off;\nSET statement_timeout = 0;\nSET work_mem = ''256MB'';\nSET temp_file_limit = ''5GB'';\nSET m0.require_ready = on;\nSELECT m2.prep(%L);\nSELECT m0.assert_ready();\nSELECT ''start '' || m2.fp_check();\n', p_cand);
     FOR e IN SELECT * FROM m2.eq ORDER BY eid LOOP
         FOREACH pv IN ARRAY ARRAY['claude', 'codex'] LOOP
             on_ := format('m2.o_%s_%s', e.eid, pv);
@@ -191,6 +273,6 @@ BEGIN
     IF p_negctl THEN
         s := s || E'BEGIN;\nCREATE TEMP TABLE c_neg ON COMMIT DROP AS SELECT * FROM m2.o_admin90_utc_1200_codex;\nUPDATE c_neg SET ord = (SELECT max(ord) + 1 FROM m2.o_admin90_utc_1200_codex) - ord;\nSELECT ''NEGCTL order-reversed oracle copy'' AS what, (SELECT count(*) FROM m2.o_admin90_utc_1200_codex) AS oracle_rows, (SELECT count(*) FROM c_neg) AS cand_rows, (SELECT count(*) FROM (SELECT * FROM m2.o_admin90_utc_1200_codex EXCEPT ALL SELECT * FROM c_neg) a) AS only_oracle, (SELECT count(*) FROM (SELECT * FROM c_neg EXCEPT ALL SELECT * FROM m2.o_admin90_utc_1200_codex) b) AS only_cand;\nCOMMIT;\n';
     END IF;
-    RETURN s || E'SELECT m0.assert_ready();\n';
+    RETURN s || E'SELECT m0.assert_ready();\nSELECT ''end '' || m2.fp_check();\n';
 END
 $$;

@@ -77,17 +77,22 @@ case "$sub" in
   eq)
     cand="${1:?candidate}"
     "$P" diskcheck "r3-eq-$cand" 7.5 0.2 || exit $?
-    "$P" sample "r3-eq-$cand" -- "$R" check "$cand" 2>&1 | grep -E 'EQSUMMARY|NEGCTL|ERROR' >&2
-    [ "${PIPESTATUS[0]}" -eq 0 ] || die "equivalence check of $cand failed"
+    rc=0
+    "$P" sample "r3-eq-$cand" -- "$R" check "$cand" >"$O/m3-eq-$cand.out" 2>&1 || rc=$?
+    grep -E 'EQSUMMARY|NEGCTL|ERROR|FP ok' "$O/m3-eq-$cand.out" >&2 || true
+    [ "$rc" -eq 0 ] || die "equivalence check of $cand failed (rc=$rc, see $O/m3-eq-$cand.out)"
     ;;
   time)
     tag="${1:?tag}"; cand="${2:?candidate}"
-    rm -f "$O/m2-$tag.tsv"
+    [ ! -e "$O/m2-$tag.tsv" ] || die "$O/m2-$tag.tsv already exists (a previous run of tag $tag): move it away or use another tag"
     "$P" diskcheck "r3-time-$tag" 7.5 0.2 || exit $?
+    rc=0
     # shellcheck disable=SC2086
-    "$P" sample "r3-time-$tag" -- "$R" time "$tag" "$cand" 5 both 4MB 600s 5GB $CZ 2>&1 | grep -E '^ERR' >&2
+    "$P" sample "r3-time-$tag" -- "$R" time "$tag" "$cand" 5 both 4MB 600s 5GB $CZ >"$O/m3-$tag.out" 2>&1 || rc=$?
+    grep -E '^ERR' "$O/m3-$tag.out" >&2 || true
+    [ "$rc" -eq 0 ] || die "timing $tag failed (rc=$rc, see $O/m3-$tag.out)"
     python3 -I "$HERE/m1_report.py" "$O/m2-$tag.tsv" >"$O/m3-$tag.md" || die "report failed"
-    cut -d'|' -f2-12 "$O/m3-$tag.md" | grep -E 'admin|candidate' >&2
+    cut -d'|' -f2-12 "$O/m3-$tag.md" | grep -E 'admin|candidate' >&2 || true
     ;;
   explain)
     tag="${1:?tag}"; cand="${2:?candidate}"; shift 2

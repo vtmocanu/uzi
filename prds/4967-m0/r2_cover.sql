@@ -1,0 +1,5 @@
+SET maintenance_work_mem = '256MB';
+SELECT format('CREATE INDEX %I ON m0r.%I (user_id, user_secret_id, grain_start) INCLUDE (samples, five_n, five_max, seven_n, seven_max)', relname || '_cov', relname) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='m0r' AND relkind='r' AND relname ~ '^anthropic_' ORDER BY 1 \gexec
+SELECT format('CREATE INDEX %I ON m0r.%I (user_id, provider_account_id, grain_start) INCLUDE (window_id, slot, window_seconds_null, window_seconds, samples, reported, max_used, approx)', relname || '_cov', relname) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='m0r' AND relkind='r' AND relname ~ '^codex_' ORDER BY 1 \gexec
+SELECT format('VACUUM (ANALYZE) m0r.%I', relname) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='m0r' AND relkind='r' AND relname ~ '^(anthropic|codex)_' ORDER BY 1 \gexec
+SELECT relname, pg_size_pretty(pg_relation_size(c.oid)) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='m0r' AND relkind='i' AND relname LIKE '%\_cov' ORDER BY 1;

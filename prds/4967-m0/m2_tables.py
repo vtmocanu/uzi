@@ -5,9 +5,8 @@ Run from the repository root: python3 -I prds/4967-m0/m2_tables.py matrix|measur
             case, and whether all eight cases pass in both zones ("F" marks a value above its decision-rule (c) limit)
   measured  the same layout with the measured combined median of the 5 timed runs
   full      the 16 rows (8 cases x UTC, Asia/Kolkata) of one tier set for v2m + extended statistics, measured and projected
-  explain   one row per EXPLAIN file of admin 90d and 30d: total, the per-pair LATERAL, the rest, probes and rows read
+  explain   one row per EXPLAIN file of admin 90d and 30d (the parser is m3_tables.explain): total, the per-pair LATERAL, the rest, probes and rows read
 Rows come from .uzi/scratch/4967-proto/m2-R2-<tag>.tsv (candidate case zone provider run ms; run 0 is the warm-up and is ignored)."""
-import glob
 import os
 import re
 import sys
@@ -76,33 +75,12 @@ def full(ts):
 
 
 def explain():
-    print("| plan (v2m + xs, work_mem 4MB, instrumented) | total ms | per-pair LATERAL ms (share) | rest ms (outer windows, sorts, joins, identity scan) | rollup / raw index probes and rows read |")
-    print("| --- | --- | --- | --- | --- |")
-    for fn in sorted(glob.glob(O + "x-xs-v2m*-admin-*.txt"), key=lambda f: (re.search(r"v2m(\w+?)-admin", f).group(1) != "H", re.search(r"v2m(\w+?)-admin", f).group(1) != "HQ", "90d" not in f, "UTC" not in f, "codex" in f)):
-        lines = open(fn).read().splitlines()
-        total, lat, probes, rows = None, 0.0, {}, {}
-        for i, l in enumerate(lines):
-            m = re.search(r"Execution Time: ([\d.]+) ms", l)
-            if m:
-                total = float(m.group(1))
-            m = re.search(r"->\s+(HashAggregate|GroupAggregate)\s+\(cost=.*\) \(actual time=[\d.]+\.\.([\d.]+) rows=([\d.]+) loops=(\d+)\)", l)
-            if m and int(m.group(4)) >= 100 and lat == 0.0:
-                ind = len(l) - len(l.lstrip())
-                blk = []
-                for l2 in lines[i + 1:]:
-                    if len(l2) - len(l2.lstrip()) <= ind and l2.strip().startswith("->"):
-                        break
-                    blk.append(l2)
-                if any(re.search(r"Index Scan using (anthropic|codex)_(6h|1h|15m|usage_samples)", b) for b in blk):
-                    lat = float(m.group(2)) * int(m.group(4))
-            m = re.search(r"Index Scan using (\w+) on (\w+) .*\(actual time=[\d.]+\.\.[\d.]+ rows=([\d.]+) loops=(\d+)\)", l)
-            if m and int(m.group(4)) >= 100 and re.match(r"(anthropic|codex)_(6h|1h|15m|usage_samples)$", m.group(2)):
-                t = m.group(2)
-                probes[t] = probes.get(t, 0) + int(m.group(4))
-                rows[t] = rows.get(t, 0) + float(m.group(3)) * int(m.group(4))
-        name = os.path.basename(fn)[len("x-xs-"):-len(".txt")].replace("Asia_Kolkata", "Kolkata")
-        pr = "; ".join(f"{t.replace('anthropic_', 'a ').replace('codex_', 'c ').replace('_usage_samples', ' raw')}: {int(probes[t]):,} / {int(rows[t]):,}" for t in sorted(probes))
-        print(f"| {name} | {total:.0f} | {lat:.0f} ({100 * lat / total:.0f}%) | {total - lat:.0f} | {pr} |")
+    # the one EXPLAIN parser is m3_tables.explain (loaded by path: python -I does not put this directory on sys.path)
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("m3_tables", os.path.join(os.path.dirname(os.path.abspath(__file__)), "m3_tables.py"))
+    m3 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m3)
+    m3.explain("x-xs-v2m*-admin-*.txt", prefix="x-xs-", sort_key=lambda f: (re.search(r"v2m(\w+?)-admin", f).group(1) != "H", re.search(r"v2m(\w+?)-admin", f).group(1) != "HQ", "90d" not in f, "UTC" not in f, "codex" in f))
 
 
 if __name__ == "__main__":

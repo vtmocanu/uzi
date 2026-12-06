@@ -6,8 +6,8 @@ the calendar and the self-compare harness. Part D1b adds the rollup tiers, the c
 validated for correctness at scale 0.02 (see "Part D1b"). The 0.5-scale timings and exactness of the first statement shape
 (m1, phases P0 to P4) are recorded in "Round 1" below; "Round 2" measures a second statement shape (v2: segment arrays as
 parameters, one range read per pair and tier, aggregation inside the per-pair LATERAL) on the same data, and lists the review
-fixes of the prototype tooling; "Round 3" measures a 30 minute tier, a restructured outer ranking and covering rollup indexes, and records the candidate left installed. The maintenance
-measurements and the full exactness pass A at 0.5 scale on that candidate are added by a later part.
+fixes of the prototype tooling; "Round 3" measures a 30 minute tier, a restructured outer ranking and covering rollup indexes, and records the candidate left installed. The full exactness pass A at 0.5 scale on that exact candidate is recorded at the end of Round 3
+("Pass A at 0.5 scale on the exact final shape"); the maintenance measurements are added by a later part.
 
 ## Purpose
 
@@ -46,13 +46,15 @@ quarter-hour stack, and "lever 1") against the four raw statements, which stay t
 | `d1b_validate.sh` | D1b: one tier set (or `lever1`) end to end at scale 0.02, through `proto.sh` only |
 | `m1_timing.sql`, `m1_time.sh`, `m1_check.sh`, `m1_explain.sh` | m1: statement text for the candidates (`m1.to_stmt`, `m1.prep`), the eight timing cases, the timing driver, the statement-equivalence check, EXPLAIN driver |
 | `m1_lever2.sql`, `m1_maxrow.sql` | m1 P3 diagnostics: the typed Codex child table (lever 2) and the largest-row covering-index fixture |
-| `m1_summarize.py`, `m1_report.py`, `m1_disk_table.py` | m1: median/max per case, the (c) verdict tables, the per-phase disk table (these produced the tables below) |
+| `m1_summarize.py`, `m1_report.py`, `m1_disk_table.py` | m1: median/max per case, the (c) verdict tables, the per-phase disk table (these produced the tables below); `m1_report.py` fails closed (an ERR row, a missing case-zone or a missing run raises and prints nothing) |
 | `v2.sql` | round 2: the v2 statements (`m0.v2<set>_*` mode range, `m0.v2m<set>_*` mode ranges) and the segment-array helper `m2.seg_arrays` |
 | `v2_validate.sh` | round 2: one tier set end to end at scale 0.02 in a small database (strict-mode negative control, pass, vacuum, compare A for both modes) |
-| `m2_timing.sql`, `m2_run.sh`, `m2_tierset.sh` | round 2: statement text and arguments (`m2.to_stmt`, `m2.mk_args`), the cached-oracle equivalence check, the timing and EXPLAIN drivers, the per-tier-set phases |
-| `m2_tables.py`, `m2_plan_summary.py` | round 2: the matrices, the per-set tables and the EXPLAIN summary below |
+| `m2_timing.sql`, `m2_run.sh`, `m2_tierset.sh` | round 2: statement text and arguments (`m2.to_stmt`, `m2.mk_args`), the cached-oracle equivalence check, the timing and EXPLAIN drivers, the per-tier-set phases. Follow-up: the cache carries a data fingerprint (`m2.data_fp`, `m2.oracle_fp`; the check refuses on a mismatch), `m2_run.sh calibrate` (order-capture calibration), a diskcheck inside every heavy `m2_run.sh` subcommand, `m2_run.sh time` exits non-zero on any ERR or missing run and quiesces first |
+| `m2_tables.py` | round 2: the matrices, the per-set tables and the EXPLAIN summary below (its `explain` calls the one EXPLAIN parser, `m3_tables.py explain`; `m2_plan_summary.py` was a second parser and has been removed) |
 | `m3_tierset.sh`, `m3_tables.py` | round 3: the phases of one tier set / candidate (`build`, `oracle`, `stats`, `cover`, `eq`, `time`, `explain`, `best`, `drop`), the projected / measured matrices, the full table and the EXPLAIN summary (rows, probes, buffers, heap fetches) |
 | `r3_best_statements.sql` | round 3: the generated statement texts of the candidate left installed (v3q6HQ + xs + cov), as timed |
+| `m4_passA.sh` | m1 follow-up: the full exactness pass A of the candidate AS INSTALLED (four clocks, one psql session each, behind a diskcheck, wrapped in the sampler) |
+| `round1_wrappers/run-*.sh`, `r2_cover.sql`, `m3_ranges.sql` | the ad-hoc drivers of round 1 (P0, P2, P3 incl. the lever-4 index drivers `run-p3a.sh` / `run-p3b.sh`, P4, pass A, verify), of the round-2 covering-index diagnostic and of the round-3 range-count query, committed unchanged from the scratch directory (see "How round 1 was driven") |
 
 Round 3 also changed: `rollup.sql` (tier sets 6H30 and 6H30Q, `-v action=cover|uncover`), `v2.sql` (four tiers, `rank` oracle / keys / pair / pairk: candidates `v3k`, `v3p`, `v3q`), `m2_timing.sql` (four tiers),
 `m2_run.sh load` (third argument: the outer ranking), `segtest.sql` (five tier sets), `v2_validate.sh` (`V2V_VARIANTS`, the two new tier sets).
@@ -80,8 +82,9 @@ $P sample seed -- $P psql -d proto -v ON_ERROR_STOP=1 -v scale=0.02 -v now=2026-
 
 # oracle self-compare: 42 cases x 4 clocks x both providers = 336 comparisons; exits non-zero on any difference,
 # error or failed fixture expectation. -v ON_ERROR_STOP=1 is REQUIRED (compare.sql refuses to run without it).
+$P diskcheck oracle-self-compare 7.5 0.2     # every heavy step: a fresh diskcheck first (fails closed, tears down), then the sampler around it
 (cd prds/4967-m0 && cat oracle.sql bounds.sql compare.sql) \
-  | $P psql -d proto -v ON_ERROR_STOP=1 -v candidate=oracle -f -
+  | $P sample oracle-self-compare -- $P psql -d proto -v ON_ERROR_STOP=1 -v candidate=oracle -f -
 
 $P teardown                                 # verified removal of the recorded container and volume
 ```
@@ -249,8 +252,8 @@ off-grid clocks 12:37:12Z and 13:07:12Z, the latter after the last trigger-path 
 | candidate | segmenter tiling | m0r.verify after the pass | compare A | trigger path (13 verifies) | compare B |
 | --- | --- | --- | --- | --- | --- |
 | H | 516 scenarios, 0 failures | 0 / 0 | 336 of 336, 0 errors, 0 differing rows | 0 differences | 168 of 168, 0 errors, 0 differing rows |
-| HQ | same | 0 / 0 | same | 0 differences | same |
-| 6HQ | same | 0 / 0 | same | 0 differences | same |
+| HQ | same | 0 / 0 | same (**pre-strict-mode; readiness inferred**: no writes between the pass and the compare) | 0 differences | same (pre-strict-mode, same inference) |
+| 6HQ | same | 0 / 0 | same (**pre-strict-mode; readiness inferred**: no writes between the pass and the compare) | 0 differences | same (pre-strict-mode, same inference) |
 | lever1 | n/a | n/a | 336 of 336, 0 errors, 0 differing rows | n/a | n/a |
 
 The trigger path (`trigger_path.sql`): direct inserts at 12:00 to 12:35 (both providers, ON CONFLICT DO NOTHING,
@@ -264,6 +267,8 @@ cases (10 that must poison, 9 that must not) behave as specified and no insert r
 poisoned while poison rows exist, repair after deleting them flips it back; TRUNCATE empties the rollups; raw rows of
 a missing owner are poison in the pass. Concurrency (`hammer.sql`): four writers plus a pass and a repair, no
 deadlock, `m0r.verify()` zero.
+
+The HQ and 6HQ rows were produced before strict mode existed (round 2): `compare.sql` then ran whatever the wrapper chose, so "the rewritten statement ran" is inferred from the order of events (the pass, `m0r.verify`, then compare A with no write in between, so the state was ready), not asserted. The H row was re-run in strict mode in round 2 (`d1b_validate.sh H` on `proto_small`: compare A 336 of 336, compare B 168 of 168); HQ and 6HQ were covered in strict mode only for the v2 / v2m statements (round 2) and for v3q6HQ at 0.02 (round 3), not for the D1b `candidate.sql` statements.
 
 Timings are not part of D1b. Full-scale timings and the maintenance measurements are recorded by later parts.
 
@@ -297,12 +302,23 @@ run), `\timing on`, all rows fetched to the client and discarded (`\o /dev/null`
 (`m1_check.sh`: `CREATE TABLE AS EXECUTE` of both, `EXCEPT ALL` both ways, 0 / 0) at admin 7d UTC, owner evid-0002 30d Kolkata and owner evid-0001 window=all for H, HQ
 and 6HQ, at admin 7d UTC for lever1, and at admin 7d UTC and Kolkata for lever2 (row order is covered by pass A on the function wrappers of the same text).
 
+#### How round 1 was driven (disclosure)
+
+Round 1's phases (P0 screening, P2 builds and `m0r.verify`, P3 diagnostics, P4 timings, pass A) were NOT run by a committed driver: each was an ad-hoc shell wrapper in the scratch directory (calling `m1_time.sh`, `m1_check.sh`, `m1_explain.sh`
+and `proto.sh`). They are now committed unchanged under `round1_wrappers/` (`run-p0.sh`, `run-p0b.sh`, `run-p0c.sh`, `run-p2.sh`, `run-p3a.sh` and `run-p3b.sh` = the lever-4 index drivers for Claude and Codex, `run-p3c.sh` = lever 2, `run-p4t.sh`,
+`run-passA.sh`, `run-verify.sh`), with three comment lines added to each (what they are, and a shellcheck directive: their unquoted expansions are as run, not fixed). The round-2 covering-index diagnostic driver is committed as
+`r2_cover.sql` and the round-3 per-tier range count query as `m3_ranges.sql`. File times in the scratch directory (2026-12-05 19:16Z to 20:54Z) put the last edit of every wrapper before the end of round 1; `run-p2.sh` and `run-verify.sh` were last edited at 20:54Z,
+after the H build and its verify attempts had run (the 5GB verify attempt started at 19:57Z), so the version that ran the H build may be an earlier one: the exact text used for every phase cannot be proven. The `proto.sh sample` lines of these phases record the wrapper (`cmd=bash`) and its exit status,
+which is the status of the wrapper's LAST command, not of the statement it ran (see `P2-H-verify5GB` below); outcomes in this section were read from the per-phase logs.
+
 #### Disk checks and sampled peaks (`.uzi/scratch/4967-proto/disk.log`; thresholds are max(20 GiB, estimate + 10 GiB reserve, shared filesystems summed); every check passed)
 
 Estimates passed: P1 seed 6 / 0.2, P0 3 / 0.1, P2 each tier build 1.5 / 0.1, P3 each diagnostic object 4.5 / 0.1, P4 each comparison 7.5 / 0.2 (docker / scratch GiB).
 temp_file_limit set on the measuring sessions: P0 2GB, P1 2GB, P2 1GB, P3 5GB, P4 5GB. "Free before" is the docker-side data directory and the scratch filesystem. The
-temp_bytes delta is cumulative over every database (labelled so in `proto.sh`). `P2-H-verify5GB` is the first `m0r.verify()` attempt that hit 53400 (see
-"Timeouts"); the sampled free space fell to 18.2 GiB during it, below the 20 GiB floor that is checked before a phase, not during one. `P0` also covers the first two aborted
+temp_bytes delta is cumulative over every database (labelled so in `proto.sh`). `P2-H-verify5GB` is the SECOND `m0r.verify()` attempt that hit 53400 (the first was at the 1GB limit inside the `P2-H` phase; see
+"Timeouts"); the sampled free space fell to 18.2 GiB during it, below the 20 GiB floor that is checked before a phase, not during one. Its sample line in `disk.log` reads
+`rc=0` although the statement hit 53400: the sampled command was the ad-hoc wrapper `run-verify.sh`, whose last command is `cat`, so the wrapper's status was 0; the outcome was read from the log
+(`m1-P2-H-verify5g.log`), not from `disk.log`. `P0` also covers the first two aborted
 setup attempts (a script-generation bug and a scope-name bug in `m1_timing.sql`, no statement ran).
 
 | phase | docker/scratch est (GiB) | reserve | threshold (GiB) | free before docker/scratch (GiB) | result | wall s | peak pgsql_tmp (GiB) | docker peak use (GiB) | scratch peak use (MiB) | temp_bytes delta cumulative (GiB) |
@@ -364,19 +380,19 @@ raw Codex statement (6.17 to 4.41 s at 7d, 41.2 to 31.2 s at 30d, 59.6 to 47.1 s
 | lever 2: typed Codex child table (last 7 days: bucket_start >= 2026-11-13, 1,746,121 rows, 180 MB heap + 36 MB index, built in 8 s) | Codex admin 7d UTC / Kolkata | median 3.771 / 3.988 s (max 3.790 / 4.030); combined with Claude oracle 4.412 / 4.681 s median (max 4.458 / 4.708) | oracle Codex 6.167 s (UTC); projected combined max 8.9 (UTC) and 9.4 (Kolkata) against 3.34. EXPLAIN: external sort of the per-bucket aggregation still spills (123 MB), the child-table reads take about 1.6 s of 4.4 s. Statement equals the oracle's on content at both zones |
 | lever 4, Claude: `CREATE INDEX ... ON anthropic_usage_samples (user_id, user_secret_id, bucket_start) INCLUDE (five_hour_pct, seven_day_pct)` (176 MB, built in 3.7 s) | Claude admin 90d UTC | median 1.070 s, max 1.071 (oracle 5.783 s) | projected max 2.14 s for Claude alone, against the combined 1.0 s limit, with the Codex statement (59.6 s raw) still to add. EXPLAIN ANALYZE (BUFFERS): the 200 per-pair reads become index-only scans (heap fetches 0, 4.2 ms and 12,894 rows per pair, about 0.83 s of 1.31 s), the rest is the per-row `width_bucket` and hash aggregation; before the index it was a bitmap heap scan (2.48M buffer hits, 6.51 s). Scan time is about two thirds of what is left |
 | lever 4, Codex: `INCLUDE (buckets)` (1519 MB, built in 12.9 s) | Codex admin 7d UTC | median 7.059 s, max 7.078 (oracle 6.167 s): no gain | EXPLAIN ANALYZE: the per-pair index scan time falls from 669 to 385 ms of about 7.1 to 8.2 s (instrumented); the 1.46M-row external sort (221 MB spilled) and the jsonb expansion are untouched. An index alone cannot remove the jsonb work |
-| tuple limit of the covering index over the largest admissible Codex row | `m1_maxrow.sql`: 100 rows (10 accounts x 10 grid points) of 17 buckets, both windows, uniform id length 84 (the longest that keeps `octet_length(buckets::text) <= 4096` with worst-case digits), text length 4035 to 4046 B, `pg_column_size` 2100 B avg / 2129 max (inline, compressed) | `CREATE INDEX ... INCLUDE (buckets)` SUCCEEDED, no "index row size exceeds" error; a second fixture with alphanumeric ids (2136 B avg / 2161 max) also built; inserting the same rows into an existing covering index also succeeded | the btree item limit (2704 B) is not reached because the row compresses to about 2.1 KB; a reading that compressed less could exceed it (not demonstrated; the table CHECK keeps the text at 4096 B). Informational |
+| tuple limit of the covering index over the Codex row that is longest by text (the table CHECK caps `buckets::text` at 4096 B; this fixture is 4035 to 4046 B, uniform id length 84; it is not shown to be the largest by stored, compressed size) | `m1_maxrow.sql`: 100 rows (10 accounts x 10 grid points) of 17 buckets, both windows, uniform id length 84 (the longest that keeps `octet_length(buckets::text) <= 4096` with worst-case digits), text length 4035 to 4046 B, `pg_column_size` 2100 B avg / 2129 max (inline, compressed) | `CREATE INDEX ... INCLUDE (buckets)` SUCCEEDED, no "index row size exceeds" error; a second fixture with alphanumeric ids (2136 B avg / 2161 max) also built; inserting the same rows into an existing covering index also succeeded | the btree item limit (2704 B) is not reached because the row compresses to about 2.1 KB; a reading that compressed less could exceed it (not demonstrated; the table CHECK keeps the text at 4096 B). Informational |
 
 #### P2 builds, P4 timings and exactness (per tier set; build = install + one `m0r.pass` per provider, `temp_file_limit` 1GB, no 53400 in a build)
 
 | tier set | rollup rows (Claude / Codex per tier) | rollup size | pass time (Claude + Codex) | ready | `m0r.verify()` | exactness pass A | statement equivalence |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| H | 1h: 224,801 / 899,506 | 236 MB | 16.6 s + 3 m 13.7 s | both true, not poisoned | 0 / 0 | 4 clock runs x 84 = 336 of 336, 0 errors, 0 differing rows, 0 failed fixture expectations | 3 cases, 0 / 0 |
-| HQ | 1h as above; 15m: 899,176 / 3,597,160 | 1180 MB | 35.7 s + 6 m 17.2 s | same | 0 / 0 | 336 of 336, same | 3 cases, 0 / 0 |
-| 6HQ | 6h: 37,476 / 150,072; 1h, 15m as above | 1220 MB | 43.3 s + 8 m 37.1 s | same | 0 / 0 | 336 of 336, same | 3 cases, 0 / 0 |
+| H | 1h: 224,801 / 899,506 | 236 MB | 16.6 s + 3 m 13.7 s | both true, not poisoned | 0 / 0 | 4 clock runs x 84 = 336 of 336, 0 errors, 0 differing rows, 0 failed fixture expectations (**pre-strict-mode; readiness inferred**: no writes between the pass and the compare) | 3 cases, 0 / 0 |
+| HQ | 1h as above; 15m: 899,176 / 3,597,160 | 1180 MB | 35.7 s + 6 m 17.2 s | same | 0 / 0 | 336 of 336, same (pre-strict-mode; readiness inferred) | 3 cases, 0 / 0 |
+| 6HQ | 6h: 37,476 / 150,072; 1h, 15m as above | 1220 MB | 43.3 s + 8 m 37.1 s | same | 0 / 0 | 336 of 336, same (pre-strict-mode; readiness inferred) | 3 cases, 0 / 0 |
 
 Pass A is the full `compare.sql` (14 calendars x 3 zones x both providers) at the four default clocks, run as four psql sessions, one per clock with `-v nows=<clock> -v
 expect=84` (84 comparisons each, 336 in all; one session is about 11 minutes and a single 336-comparison session would exceed the 60-minute command deadline); the
-candidate wrappers read `m0r.state`, which was ready, so the rewritten statement ran. Row order is part of every comparison. `m0r.verify()` first hit 53400 at the P2
+candidate wrappers read `m0r.state`; the rewritten statement ran only if it was ready, which is INFERRED (the pass and the verify were the last writes, nothing wrote between them and the compare): round 1 pre-dates strict mode, so nothing asserted it. Row order is part of every comparison. `m0r.verify()` first hit 53400 at the P2
 1GB limit (and again at a 5GB limit) at work_mem 4MB, because it recomputes every rollup from raw in one function; it is a correctness check, not a measured statement, and
 it ran clean at `SET work_mem = '1GB'` with `temp_file_limit` 5GB (0 bytes of temp) for all three tier sets.
 
@@ -499,7 +515,9 @@ Reproduce (the stack and the migrated, 0.5-seeded `proto` database must exist; e
 export TMPDIR="$PWD/.uzi/scratch/tmp"; mkdir -p "$TMPDIR"
 M=prds/4967-m0; P=$M/proto.sh
 $M/m2_tierset.sh build HQ                       # install, pass, VACUUM (ANALYZE), assert ready, load v2 and v2m
-$M/m2_run.sh cases range && $M/m2_run.sh oracle # once per database: cache the oracle results of the 14 equivalence cases
+$M/m2_run.sh cases range
+$P diskcheck r2-oracle-cache 7.5 0.2            # a fresh diskcheck and the sampler before every heavy step (m2_run.sh oracle / check / time also run their own and fail closed)
+$P sample r2-oracle-cache -- $M/m2_run.sh oracle   # once per database: cache the oracle results of the 14 equivalence cases, with their data fingerprint
 $M/m2_tierset.sh measure HQ                     # equivalence check, timings (v2, v2m, v2m + xs), EXPLAIN of admin 90d / 30d
 $M/m2_tierset.sh drop                           # drop the tier set, CHECKPOINT
 $P dbs proto_small && $P migrate proto_small    # once, for the small-scale validation of the v2 functions
@@ -559,8 +577,10 @@ Round 1 for comparison (projected max, admin 90d UTC / Kolkata): H 5.76 / 9.92, 
 Per provider, 6HQ admin 90d, medians: Claude UTC 0.263 s -> 0.044 s, Kolkata 1.773 s -> 0.290 s; Codex UTC 2.028 s -> 0.369 s, Kolkata 2.708 s -> 0.906 s (v2m + xs).
 
 Reading of the matrix:
-- **The statement shape mattered, much more for Claude than for Codex.** Claude admin 90d is 5 to 10 times faster in every tier set and zone (H UTC 1.435 -> 0.163 s); Codex gains 1.1 times (H Kolkata 2.922 -> 2.581 s) to 5.5 times (6HQ UTC 2.028 -> 0.369 s),
-  because its cost is the number of rollup rows read and aggregated, which the shape cannot change.
+- **The statement shape mattered for Claude; for Codex it helped 6HQ and the extended statistics did the rest.** Claude admin 90d medians, shape alone (v2m, no statistics) against round 1: 4.7 to 9.1 times faster in every tier set and zone (H UTC 1.435 -> 0.158 s, H Kolkata 1.942 -> 0.411 s, 6HQ UTC 0.263 -> 0.049 s);
+  the statistics add little for Claude (H Kolkata 0.411 -> 0.392 s). Codex admin 90d medians, round 1 -> v2m (shape alone) -> v2m + xs: **the shape alone made H and HQ slower** (H UTC 1.412 -> 1.551 -> 0.941 s; **H Kolkata 2.922 -> 3.239 -> 2.581 s**; HQ UTC 1.355 -> 1.553 -> 0.937 s; HQ Kolkata 1.703 -> 1.934 -> 1.202 s)
+  and helped 6HQ (UTC 2.028 -> 0.445 -> 0.369 s; Kolkata 2.708 -> 1.210 -> 0.906 s). So the Codex gain over round 1 needs the extended statistics (1.1 times for H Kolkata, 1.4 times for HQ Kolkata) except for 6HQ, where the shape carries most of it (4.6 times at UTC); the Codex cost is
+  the number of rollup rows read and aggregated, which the shape cannot change.
 - **Mode range (the specified single scan) is bad wherever segments are sparse**: Kolkata with H reads the raw rows of the whole interval (admin 90d projected 32.96 s against 7.36 s for v2m), and with HQ and 6HQ the 15 minute and
   1 hour tiers are scanned in full (HQ 7.41 s, 6HQ 6.17 s against 4.55 s and 3.04 s). With UTC (one range per tier) the two modes are the same scan and the same speed. The merged scan ranges (v2m) are the better shape; a real
   segmenter would also coalesce ranges whose gap is cheaper to read than to probe (not tried).
@@ -632,7 +652,7 @@ Full rows, v2m + extended statistics (measured median and max, projected max):
 #### EXPLAIN (ANALYZE, BUFFERS) summary
 
 Plans of the v2m + xs statements at admin 90d and 30d, UTC and Asia/Kolkata, both providers, in the timing environment (work_mem 4MB, force_custom_plan, REPEATABLE READ READ ONLY), one run each;
-EXPLAIN ANALYZE adds instrumentation overhead (the instrumented totals are 15 to 40 percent above the timed medians). `m2_plan_summary.py` / `m2_tables.py explain` produced the table; "per-pair LATERAL" is the
+EXPLAIN ANALYZE adds instrumentation overhead (the instrumented totals are 15 to 40 percent above the timed medians). `m2_plan_summary.py` (a second parser, since removed) and `m2_tables.py explain` produced the table; the one parser now is `m3_tables.py explain`, which `m2_tables.py explain` calls; "per-pair LATERAL" is the
 HashAggregate / GroupAggregate of the per-pair subquery times its 200 loops. In the probes column the first number is index probes (loops), the second the rows they returned; the usage_samples entry with
 about 206 probes and 0 rows is the identity scan's outside count, not a raw read.
 
@@ -681,28 +701,38 @@ Thresholds are max(20 GiB, estimate + 10 GiB reserve, shared filesystems summed)
 (docker / scratch GiB). `temp_file_limit` 1GB on the passes, 5GB on the equivalence checks, timings and EXPLAIN. The small-scale validations (`d1b-*` and `v2v-*` phases, 28 of them, 0.02 scale in `proto_small`) also all passed and are not repeated here.
 The lowest docker-side free space read at a check was 22.08 GiB (6HQ installed). The oracle cache, with `work_mem` 256MB, peaked at 1.50 GiB of `pgsql_tmp`.
 
+Corrections to the first version of this table: **`r2-HQ-build` EXCEEDED its estimate** (docker peak 1.67 GiB against the 1.5 GiB passed to `diskcheck`; it did not matter against the 20 GiB floor, but the estimate was wrong, and the other builds peaked at 0.23 (H), 1.19 (6HQ round 2), 1.19 and 0.73 (round 3 6HQ, 6H30) GiB); and the sampled sub-steps `r2-small-migrate`, `r2-H-vacuum`, `r2-HQ-vacuum`, `r2-HQ-stats`, `r2-6HQ-vacuum` and
+`r2-6HQ-stats` were omitted (added above; they have no check line of their own). `disk.log` holds no `r2-H-stats` line: the H statistics step ran without a sampler. **Estimates are guesses made before a phase and are not a basis for full-scale planning: any full-scale disk estimate
+for the PRD or the maintenance dispatch must be derived from the measured peaks in these tables (docker peak, `pgsql_tmp` peak, temp_bytes), scaled from 0.5 with the row counts, not from the estimates.**
+
 | phase | docker/scratch est (GiB) | reserve | threshold (GiB) | free before docker/scratch (GiB) | result | wall s | peak pgsql_tmp (GiB) | docker peak use (GiB) | scratch peak use (MiB) | temp_bytes delta cumulative (GiB) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | r2-small-db | 1.5 / 0.2 | 10 | 20.000 | 23.43 / 42.90 | OK | - | - | - | - | - |
+| r2-small-migrate | - / - | - | - | - / - | (no check line) | 7 | 0.00 | 0.01 | 52.4 | 0.00 |
 | r2-H-build | 1.5 / 0.1 | 10 | 20.000 | 23.80 / 42.24 | OK | 204 | 0.00 | 0.23 | 1.7 | 0.00 |
+| r2-H-vacuum | - / - | - | - | - / - | (no check line) | 4 | 0.00 | 0.00 | 0.0 | 0.00 |
 | r2-oracle-cache | 7.5 / 0.2 | 10 | 20.000 | 23.57 / 42.75 | OK | 463 | 1.50 | 1.50 | 1.3 | 10.78 |
 | r2-H-eq-range | 7.5 / 0.2 | 10 | 20.000 | 23.57 / 42.75 | OK | 64 | 0.00 | 0.00 | 0.3 | 0.00 |
 | r2-H-v2H-timing | 7.5 / 0.2 | 10 | 20.000 | 23.57 / 42.75 | OK | 291 | 0.00 | 0.00 | 2.6 | 0.04 |
 | r2-H-eq-ranges | 7.5 / 0.2 | 10 | 20.000 | 23.57 / 42.75 | OK | 21 | 0.00 | 0.00 | 0.2 | 0.00 |
 | r2-H-v2mH-timing | 7.5 / 0.2 | 10 | 20.000 | 23.57 / 42.75 | OK | 84 | 0.00 | 0.00 | 1.7 | 0.04 |
 | r2-H-v2mH-xs-timing | 7.5 / 0.2 | 10 | 20.000 | 23.57 / 42.75 | OK | 65 | 0.00 | 0.00 | 0.8 | 0.04 |
-| r2-HQ-build | 1.5 / 0.1 | 10 | 20.000 | 23.80 / 42.75 | OK | 409 | 0.00 | 1.67 | 0.5 | 0.00 |
+| r2-HQ-build | 1.5 / 0.1 | 10 | 20.000 | 23.80 / 42.75 | OK | 409 | 0.00 | **1.67** | 0.5 | 0.00 |
+| r2-HQ-vacuum | - / - | - | - | - / - | (no check line) | 7 | 0.00 | 0.02 | 0.1 | 0.00 |
 | r2-HQ-eq-range | 7.5 / 0.2 | 10 | 20.000 | 22.12 / 42.75 | OK | 22 | 0.00 | 0.00 | 0.2 | 0.00 |
 | r2-HQ-time-range | 7.5 / 0.2 | 10 | 20.000 | 22.12 / 42.75 | OK | 94 | 0.00 | 0.00 | 1.4 | 0.04 |
 | r2-HQ-eq-ranges | 7.5 / 0.2 | 10 | 20.000 | 22.12 / 42.75 | OK | 17 | 0.00 | 0.00 | 0.2 | 0.00 |
 | r2-HQ-time-ranges | 7.5 / 0.2 | 10 | 20.000 | 22.12 / 42.75 | OK | 68 | 0.00 | 0.00 | 1.0 | 0.04 |
+| r2-HQ-stats | - / - | - | - | - / - | (no check line) | 4 | 0.00 | 0.00 | 0.1 | 0.00 |
 | r2-HQ-time-xs | 7.5 / 0.2 | 10 | 20.000 | 22.12 / 42.75 | OK | 48 | 0.00 | 0.00 | 1.8 | 0.04 |
 | r2-HQ-explain | 7.5 / 0.2 | 10 | 20.000 | 22.12 / 42.74 | OK | - | - | - | - | - |
 | r2-6HQ-build | 1.5 / 0.1 | 10 | 20.000 | 23.27 / 42.75 | OK | 551 | 0.00 | 1.19 | 134.8 | 0.00 |
+| r2-6HQ-vacuum | - / - | - | - | - / - | (no check line) | 7 | 0.00 | 0.02 | 0.0 | 0.00 |
 | r2-6HQ-eq-range | 7.5 / 0.2 | 10 | 20.000 | 22.08 / 42.68 | OK | 19 | 0.00 | 0.00 | 7.7 | 0.00 |
 | r2-6HQ-time-range | 7.5 / 0.2 | 10 | 20.000 | 22.08 / 42.66 | OK | 75 | 0.00 | 0.00 | 3.9 | 0.04 |
 | r2-6HQ-eq-ranges | 7.5 / 0.2 | 10 | 20.000 | 22.08 / 42.68 | OK | 12 | 0.00 | 0.00 | 0.0 | 0.00 |
 | r2-6HQ-time-ranges | 7.5 / 0.2 | 10 | 20.000 | 22.08 / 42.68 | OK | 48 | 0.00 | 0.00 | 16.6 | 0.04 |
+| r2-6HQ-stats | - / - | - | - | - / - | (no check line) | 3 | 0.00 | 0.00 | 0.0 | 0.00 |
 | r2-6HQ-time-xs | 7.5 / 0.2 | 10 | 20.000 | 22.08 / 42.68 | OK | 29 | 0.00 | 0.00 | 0.9 | 0.04 |
 | r2-6HQ-explain | 7.5 / 0.2 | 10 | 20.000 | 22.08 / 42.67 | OK | - | - | - | - | - |
 | r2-6HQ-cover | 1.5 / 0.1 | 10 | 20.000 | 22.08 / 42.66 | OK | 13 | 0.32 | 0.78 | 1.8 | 0.32 |
@@ -726,6 +756,11 @@ The lowest docker-side free space read at a check was 22.08 GiB (6HQ installed).
 | N-g | `negctl.sql` negident checks each of its two replacements separately | the DO block ran in `proto_small` (three controls created) and all three controls still end in `COMPARE FAIL` with the earlier counts |
 | (also) | `d1b_validate.sh`: `PROTO_DB` selects the database and the script refuses to reseed one that holds more than 100,000 Claude sample rows; VACUUM (ANALYZE) after the pass and after the trigger path; `proto.sh dbs [db...]` | ran `d1b_validate.sh H` on `proto_small`: segmenter 516 scenarios, compare A 336 of 336, trigger path 13 steps + the fail-closed pass, compare B 168 of 168 |
 
+Which files round 2 measured. Commit `0630ed361` (2026-12-06T00:48:54Z) was made after the last round-2 measurement artifact (`m2-R2-6HQ-v2m-xs.tsv`, 00:42:34Z; the first was `m2-load-H-range.log`, 00:06:15Z). By file times: `proto.sh`, `compare.sql`, `templates.sql`, `candidate.sql`, `negctl.sql`, `trigger_path.sql`, `d1b_validate.sh`, `m1_report.py` and `m1_disk_table.py` were last
+edited at 23:06Z to 23:19Z on 2026-12-05, before the first round-2 session, and are unchanged since; `m2_plan_summary.py` (00:43Z), `m2_tables.py` (00:45Z) and `m2_tierset.sh` (00:47Z) were edited AFTER the last timing (reporting tools and the phase driver; their content at the time of each session is not recorded), and `rollup.sql`, `m2_timing.sql`, `v2.sql`,
+`m2_run.sh` and `v2_validate.sh` were edited again in round 3 (additive: two more tier sets, four tiers, the `rank` argument; the diff is in git between `0630ed361` and `985b62d43`), so their state during 00:06Z to 00:42Z is not separately provable. So `0630ed361` holds the round-2 measured files with these post-measurement edits (`m2_tierset.sh`, `m2_tables.py`, `m2_plan_summary.py`) and no way to show the rest are
+byte-identical to what ran.
+
 #### Left in place for the next dispatch (round 2)
 
 The owned stack is up (`.uzi/scratch/4967-proto/resources.env`: container `cdr-4967-a712bb0b-ea1470b4`, volume `cdr-4967-a712bb0b-ea1470b4-data`); database `proto` seeded at 0.5 (2484 MB), NO tier set installed
@@ -747,9 +782,10 @@ Reproduce (the stack and the migrated `proto` database exist; every heavy phase 
 
 ```sh
 export TMPDIR="$PWD/.uzi/scratch/tmp"; mkdir -p "$TMPDIR"
-M=prds/4967-m0
+M=prds/4967-m0; P=$M/proto.sh
 $M/m3_tierset.sh build 6HQ        # install, pass, VACUUM (ANALYZE), load v2m6HQ (oracle outer ranking), v3k, v3p, v3q; cases for the installed set (6H30, 6H30Q the same way)
-$M/m3_tierset.sh oracle           # once per database: the cached oracle results of the 14 equivalence cases
+$P diskcheck r3-oracle-cache 7.5 0.2   # before every heavy step you run yourself (m3_tierset.sh and m2_run.sh also run their own diskcheck and fail closed)
+$M/m3_tierset.sh oracle           # once per database: the cached oracle results of the 14 equivalence cases and their data fingerprint (m2.oracle_fp)
 $M/m3_tierset.sh stats            # extended statistics (xs)
 $M/m3_tierset.sh cover            # covering secondary indexes + VACUUM (ANALYZE)
 $M/m3_tierset.sh eq v3q6HQ        # statement equivalence against the cached oracle, content and order, 14 cases x 2 providers
@@ -843,7 +879,9 @@ Effect: Kolkata Codex 856 to 697 ms instrumented (-19 percent; shared reads 46,9
 #### Equivalence (statement text against the oracle, content AND order)
 
 - Small scale (0.02, `v2_validate.sh`, `compare.sql`, 14 calendars x 3 zones x 4 clocks x both providers, row order included): 336 of 336 comparisons, 0 errors, 0 differing rows, 0 failed fixture expectations for 6H30 with v2m, v3k and v3p; 6H30Q with v2m and v3k; 6HQ with v3q; each tier set preceded by the strict-mode negative control (rollup not ready: `COMPARE FAIL`, psql exit 3). The segmenter tiling test over five tier sets: 860 scenarios, 77,799 segments, no gap, no overlap, every probe instant covered exactly once. The harness negative controls (`negctl.sql`) were not re-run (compare.sql is unchanged).
-- 0.5 scale (`m2_run.sh check` through `m3_tierset.sh eq`: both materialised with `CREATE TABLE ... AS EXECUTE` plus an output-position column, `EXCEPT ALL` both ways over every column including the position, 14 cases x both providers = 28 checks, non-empty results, each 0 / 0; the oracle results are the cached `m2.o_*` of this stack, the sample tables were not written since): **v2m, v3k, v3p, v3q on 6HQ; v2m and v3q on 6H30 (without and with the covering indexes); the final installed v3q6HQ with extended statistics and covering indexes: 28 of 28 each**. The order-reversed oracle copy differs in 798 of 798 rows at every run (the method detects a row-order difference). Not run with the covering index installed: the first-build 6HQ v2m and v3q timings (+cov); the final rebuilt installation is covered. Pass A (336 comparisons x four clocks at 0.5 scale) is left to the next dispatch, on the installed shape.
+- 0.5 scale (`m2_run.sh check` through `m3_tierset.sh eq`: both materialised with `CREATE TABLE ... AS EXECUTE` plus an output-position column, `EXCEPT ALL` both ways over every column including the position, 14 cases x both providers = 28 checks, non-empty results, each 0 / 0; the oracle results are the cached `m2.o_*` of this stack, the sample tables were not written since): **v2m, v3k, v3p, v3q on 6HQ; v2m and v3q on 6H30 (without and with the covering indexes); the final installed v3q6HQ with extended statistics and covering indexes: 28 of 28 each**. The order-reversed oracle copy differs in 798 of 798 rows at every run (the method detects a row-order difference). Not run with the covering index installed: the first-build 6HQ v2m and v3q timings (+cov); the final rebuilt installation is covered. Pass A (336 comparisons x four clocks at 0.5 scale) on the installed shape is recorded in "Pass A at 0.5 scale on the exact final shape" below.
+  The **14 cases** of the 0.5-scale statement equivalence are NOT the eight timed cases: seven calendars, each at two clocks (12:00:00Z and 11:52:30Z, the second off the five-minute grid): admin 90d UTC, admin 90d Asia/Kolkata, admin 30d Asia/Kolkata, owner evid-0002 7d UTC, owner evid-0001 `window=all` Asia/Kolkata,
+  all-users `window=all` UTC, owner evid-0060 `window=all` Asia/Kathmandu (`m2.build_eq`; ids `<calendar>_<hhmm>`), each for Claude and Codex = 28 checks. The timed case-zones that none of the 14 covers (admin 7d at both zones, admin 30d at UTC, admin `window=all` at Kolkata, owner evid-0002 7d at Kolkata and 30d and 90d at both zones, owner evid-0001 `window=all` at UTC) are covered by pass A only.
 
 #### Timings (strict readiness, work_mem 4MB, 1 warm-up + 5 runs; xs = extended statistics, cov = covering indexes, v2m/v3k/v3p/v3q = the outer ranking)
 
@@ -1003,3 +1041,110 @@ was 21.53 GiB (6HQ with the covering indexes). Phases that ran more than once (t
 
 - Timeouts (57014), lock timeouts (55P03), cancellations, 53400 (temp_file_limit): none in any timed statement, EXPLAIN, equivalence check or pass (searched the logs for the codes; no ERR row in any timing TSV); the longest timed statement run was 0.94 s combined (6H30 v2m + xs).
 - Unknown outcomes: none. Attempts that produced no numbers: none (every script run in this round completed with exit status 0). One tooling surprise: the first `m3_tables.py explain` counted the identity scan's own Index Only Scans of the raw sample tables as raw reads of the candidate (824 probes, 618 rows); fixed to ignore them, as the round-2 summary did.
+
+### Round 3 follow-up (m1, INFORMATIONAL; 2026-12-06 07:41Z to 08:37Z, branch agent/issue-4967 on 985b62d43 plus the uncommitted edits of this part)
+
+Two things: the review fixes of the prototype tooling (table below) and the full exactness pass A at 0.5 scale on the candidate as installed (maintainer decision of 2026-12-06, item 3). Same stack as round 3 (container `cdr-4967-a712bb0b-3bba5f26`, database `proto`, 0.5 scale, now 2026-11-20T12:00:00Z). No timings were taken in this part.
+
+Pass A ran although no candidate passes decision-rule (c) on all eight cases (admin 90d at Asia/Kolkata fails, see "Best candidate and what is installed"): the maintainer asked for the exactness evidence of the best candidate regardless, so that it exists whichever way the (c) question is decided. Round 1 ran pass A for H, HQ and 6HQ before strict mode existed; round 2 and round 3 ran none at 0.5 scale.
+
+#### Pass A at 0.5 scale on the exact final shape
+
+The candidate is `v3q6HQ` AS INSTALLED: the functions `m0.v3q6HQ_{owner,all}_{claude,codex}` and their `_core_` statements built at 07:32Z, NOT reloaded or regenerated for this run (`m4_passA.sh` loads only `oracle.sql`, `bounds.sql` and `compare.sql`). Tier set 6HQ, both providers `ready = true`, `poisoned = false`, six extended statistics, six valid covering indexes
+(each asserted and logged before every session by `m4_passA.sh`; the same state and the same md5 of the eight installed function bodies were logged before clock 1 and after clock 4: `v3q6HQ_all_claude` 0e1a3375, `_all_codex` ef8d312d, `_core_all_claude` b67b57e1, `_core_all_codex` 4034449d, `_core_owner_claude` bb71b105, `_core_owner_codex` e3c1eb0d, `_owner_claude` 5bc3ccbf, `_owner_codex` 5c224b59).
+Four psql sessions, one per default clock of `compare.sql` (`-v candidate=v3q6HQ -v nows=<clock> -v expect=84`): 14 calendars x 3 zones x 2 providers = 84 comparisons per clock, both sides in one `REPEATABLE READ READ ONLY` transaction per case, `EXCEPT ALL` both ways over every column including the output position (row order is part of every comparison), the oracle's own output
+checked against the fixture expectations, strict mode (`m0.require_ready = on`: a wrapper that is not ready RAISES instead of running the oracle), `SET temp_file_limit = '5GB'`, `compare.sql`'s own `SET LOCAL work_mem = '256MB'`. A `proto.sh diskcheck` (7.5 / 0.2) before and `proto.sh sample` around each session; `m0.assert_ready()` before and after each.
+
+| clock (UTC, 2026-11-20) | comparisons | errors | differing rows | failed fixture expectations | empty oracle results | wall s | peak pgsql_tmp (GiB) | verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 12:00:00 | 84 of 84 | 0 | 0 | 0 | 0 | 653 | 1.50 | COMPARE PASS |
+| 11:52:30 (off the 5 minute grid) | 84 of 84 | 0 | 0 | 0 | 0 | 586 | 1.50 | COMPARE PASS |
+| 09:37:30 (off grid, before samples that exist) | 84 of 84 | 0 | 0 | 0 | 0 | 572 | 1.51 | COMPARE PASS |
+| 18:29:59 (after every sample, one second before Kolkata midnight) | 84 of 84 | 0 | 0 | 0 | 0 | 566 | 1.50 | COMPARE PASS |
+| **total** | **336 of 336** | **0** | **0** | **0** | **0** | | | |
+
+Scope of what this shows: exactness (content and row order) of the four statements as functions with the oracle's signature, in strict mode, against the oracle statements, at 0.5 scale, 14 calendars x 3 zones (UTC, Asia/Kolkata, Asia/Kathmandu) x 4 clocks x both providers. The sessions run at `work_mem` 256MB, as `compare.sql` does for the untimed materialisation, while the timings ran at the route's 4MB: the statement text and the arguments are the same, but the plans (hash against sort) can differ, and a result that depended on the plan would not be seen here (the ORDER BY is the oracle's; equality at 4MB was not tested).
+Not covered: the maintenance paths at this scale (`trigger_path.sql` ran at 0.02 only), concurrent writers, a cold cache. Logs: `.uzi/scratch/4967-proto/m4-passA-v3q6HQ-c<1..4>.log` (and `.state-before.log`, `.state-after.log`); `grep` of those logs for 57014, 55P03, 53400 and "canceling" finds nothing.
+
+#### Equivalence of the statements once more, with the fingerprint guard; order-capture calibration
+
+- **The cache was rebuilt with a fingerprint.** The cache built in round 2 carried no record of the data it was computed from. `m2.fp_begin()` (the first statement of `m2.oracle_script()`) refuses to extend a cache that has no fingerprint or a different one, and `m2.fp_check()` (the last statement of `oracle_script`, and the first and last of every `m2.eq_script`) RAISEs on a mismatch, so `m2_run.sh check` exits non-zero. On the existing cache both raised ("holds 28 cached oracle results but no data fingerprint" /
+  "no data fingerprint is stored"). The 28 tables were renamed `m2.old_o_*`, the cache was rebuilt by `m2_run.sh oracle` (481 s, peak `pgsql_tmp` 1.50 GiB; its first invocation cached all 28 and then exited 1 because of a bug in the script's own final `grep` (aligned psql output), which was fixed, and a second invocation cached 0 and confirmed the fingerprint), and the new tables were compared with the old ones
+  (`EXCEPT ALL` both ways over every column including the output position): **28 tables, 8,082 rows each side, 0 differing rows**, so the round-2 and round-3 cached results were current. The old tables were then dropped. Fingerprint (taken 07:46:05Z, md5 `c94eafca99ade118e93e9af9012588b6`): `users` 53 rows, max xmin 1462, inserted 55, deleted 2; `user_secrets` 358 / 1871; `codex_provider_account` 187 / 1467;
+  `codex_credential_state` 173 / 1872; `anthropic_usage_samples` 2,697,500 / 1868; `codex_usage_samples` 2,697,553 / 1870 (rows / max xmin; inserted = rows, no update, no delete for those). The fingerprint is the row count, `max(xmin)` and the `pg_stat_user_tables` counters `n_tup_ins`, `n_tup_upd`, `n_tup_del` of the six tables the oracle statements read.
+  It fails closed: a crash or `pg_stat_reset` (the counters restart) or a `VACUUM FREEZE` (frozen tuples report xmin 2) would also mismatch.
+- **Statement equivalence, 28 of 28** (`m3_tierset.sh eq v3q6HQ`, 07:54:50Z; the 14 cases above x both providers, content AND order, non-empty results, each 0 / 0; the Claude admin results 200 rows, the Codex ones 799 to 802): `EQSUMMARY cand=v3q6HQ equivalence_checks=28 failing=0 order_negative_control_detected=1 fingerprint_checks=2`, with `start FP ok c94eafca...` and `end FP ok c94eafca...` (same digest), the order-reversed oracle copy differing in 798 of 798 rows.
+- **The guard works.** With the stored fingerprint altered (a `1` inserted into the `codex_usage_samples` row count; the original was saved and restored afterwards, `m2.fp_check()` ok again), `m2_run.sh check v3q6HQ` exited 1 with "the data changed since the oracle cache was built: stored ... / now ..." and printed no EQ line (`.uzi/scratch/4967-proto/m4-fp-tamper.log`).
+- **Order-capture calibration** (`m2_run.sh calibrate [table]`, `m2.calibrate`). The check materialises each side with `CREATE TABLE ... AS EXECUTE` and adds the identity column by `ALTER TABLE ... ADD COLUMN ord ... GENERATED ALWAYS AS IDENTITY`, so `ord` is the HEAP order of the materialised rows; the existing negative control only reverses `ord` by an `UPDATE`. The calibration re-creates a cached oracle result with the same columns in a different HEAP order (`ORDER BY ord`, `ORDER BY ord DESC`, `ORDER BY random()`), adds the identity column the same way and compares with the original by `EXCEPT ALL` both ways over all columns including `ord`:
+
+| cached result | rows | same order (`ORDER BY ord`) | reversed (`ORDER BY ord DESC`) | random order |
+| --- | --- | --- | --- | --- |
+| `m2.o_admin90_utc_1200_codex` | 799 | 0 / 0 differing | **798 / 798** (all but the middle row of an odd count) | 797 / 797 |
+| `m2.o_admin30_kol_1152_claude` | 200 | 0 / 0 | **200 / 200** | 199 / 199 |
+| `m2.o_own0002_7_utc_1200_claude` | 4 | 0 / 0 | 4 / 4 | 3 / 3 |
+
+  The method therefore detects a full row-order difference introduced in the heap order (as a different `ORDER BY` of a candidate would produce), and a same-order copy gives exactly 0. What it does not test: that the oracle's own ORDER BY is total for every possible input (ties would let two executions of the SAME statement order differently); pass A and the 28 checks passed repeatedly, which is evidence, not a proof.
+
+#### Review fixes of the prototype tooling (m1 follow-up, disposition)
+
+| id | change | verified |
+| --- | --- | --- |
+| S-1 | README: `P2-H-verify5GB` was the second 53400 hit (the first at 1GB inside `P2-H`); the round-2 "statement shape" bullet separates the shape effect from the xs effect (Codex H admin 90d Kolkata: 2.922 s round 1, 3.239 s with the shape alone, 2.581 s with xs; the gain needs xs, for H and HQ) | the medians recomputed from `m1-P4-*.tsv` and `m2-R2-*.tsv` (the numbers are in the bullet) |
+| S-2 | README: `r2-HQ-build` exceeded its estimate (1.67 against 1.5 GiB); the omitted `r2-small-migrate` and `r2-{H,HQ,6HQ}-vacuum`, `r2-{HQ,6HQ}-stats` sample rows added (there is no `r2-H-stats` line in `disk.log`); full-scale estimates must derive from the measured peaks | rows regenerated by `m1_disk_table.py` from `disk.log`; no `result=FAIL` line in `disk.log` |
+| S-3 | README: round-1 pass A (all three tier sets) and the D1b HQ and 6HQ rows labelled "pre-strict-mode; readiness inferred (no writes between pass and compare)" | read |
+| S-4 | `m2_timing.sql`: `m2.data_fp`, `m2.oracle_fp`, `m2.fp_begin`, `m2.fp_check`; `oracle_script` and `eq_script` call them; `m2_run.sh oracle` requires both fingerprint lines with one digest, `m2_run.sh check` requires two `FP ok` lines | the legacy cache refused; cache rebuilt; 28 of 28 with FP lines; the tampered fingerprint exited 1 (above) |
+| S-5 | README Reproduce blocks: a `diskcheck` (and the sampler) before the oracle self-compare, `m2_run.sh oracle`, `m3_tierset.sh oracle`; `m2_run.sh oracle`, `check` and `time` run their own `diskcheck` (7.5 / 0.2) first and exit with its status (3 after the teardown) | `disk.log` lines `phase=m2run-oracle`, `m2run-check`, `m2run-time-<tag>` |
+| S-6 | README "How round 1 was driven": the ad-hoc wrappers, the lever-4 index drivers (`run-p3a.sh`, `run-p3b.sh`), the round-2 cover driver (`r2_cover.sql`), `m3_ranges.sql`, copied unchanged into `prds/4967-m0/` (not committed by this part: the lead commits); `disk.log` records `P2-H-verify5GB` rc=0 although it hit 53400 (the wrapper's last command was `cat`; the outcome was read from the logs) | `shellcheck` clean on every file (the wrappers carry a directive for their as-run unquoted expansions) |
+| S-7 | `m1_report.py` raises on an ERR row, a malformed row, a candidate without all eight cases in both zones, or a case-zone without runs 1 to 5 of both providers; `m2_run.sh time` exits non-zero on a failed psql, an ERR row or fewer than (runs + 1) x providers timed rows per case-zone (the ERR row is written, the other case-zones still run); `m2_tierset.sh` and `m3_tierset.sh` keep the status of the sampled command (no `\| grep` in front of it) and fail on a failed report | a TSV with an ERR row: `m1_report.py` exit 1; a TSV with 40 rows: exit 1 "lacks case-zones"; `m2_run.sh time` on one good case-zone: exit 0 (rows discarded); on a nonexistent case: exit 1; with `statement_timeout` 1ms (an INDUCED 57014, test only): ERR row and exit 1; the real v3q6HQ TSV still reports |
+| S-8 | `m2.calibrate`, `m2_run.sh calibrate` | the table above |
+| S-9 | README: the 0.5 equivalence coverage is "14 cases" and they are listed (seven calendars x two clocks; they are not the eight timed cases, and the timed case-zones they do not cover are named) | read |
+| N-1 | README: the P3 covering-index fixture is "longest by text", not "largest admissible" | read |
+| N-2 | README: `0630ed361` holds the round-2 measured files with named post-measurement edits (`m2_tierset.sh`, `m2_tables.py`, `m2_plan_summary.py`), and which files cannot be proven byte-identical | file times and `git diff 0630ed361 985b62d43 --stat` |
+| N-3 | `v2_validate.sh` refuses any database that holds more than 100,000 Claude sample rows (`d1b_validate.sh`'s guard), or whose size cannot be read, unless `PROTO_RESEED_LARGE=1`; the default-name refusal stays | `PROTO_DB=proto` refused by name; `PROTO_V2_ALLOW_PROTO=1 PROTO_DB=proto` refused by the row-count guard |
+| N-4 | `m2_tierset.sh` and `m3_tierset.sh` no longer `rm -f` the TSV of a tag: they refuse if it exists | read; shellcheck clean |
+| N-5 | one EXPLAIN parser: `m3_tables.py explain` (with `prefix` and `sort_key`); `m2_tables.py explain` calls it by path; `m2_plan_summary.py` removed | `m2_tables.py explain` (26 lines) and `m3_tables.py explain 'x3-*.txt'` (50 lines) run on the existing plan files |
+| S-c | the timing-hygiene table below | |
+| SF3, invariants | the design notes below | |
+
+Timing hygiene (dba S-c). No timing was taken in this part, so the "do a CHECKPOINT and a short quiescence before timing" instruction had nothing to apply to; the status of each item for the timings recorded in rounds 1 to 3:
+
+| item | status | detail |
+| --- | --- | --- |
+| CHECKPOINT and quiescence before a timed batch | OPEN for every recorded timing; CLOSED in the tooling | rounds 1 to 3 timed right after builds, vacuums and index creation with no `CHECKPOINT` and no wait (round 3's final timing started within about a minute of the `VACUUM (ANALYZE)` that followed the covering-index build); `m2_run.sh time` now does `CHECKPOINT`, waits (at most 60 s, else it fails) until no autovacuum worker runs and sleeps 5 s before the first run. Any later timing (the maintenance dispatch) inherits it |
+| interleaving against back-to-back variants | OPEN | each candidate was timed in its own sessions, variant after variant; variants were never interleaved, so a slow drift (cache state, background load) would bias the later variant. The only repeat measures: the same final candidate measured twice, first build and installed rebuild, projected 1.68 and 1.72 s at admin 90d Kolkata (2.4 percent), and the round-3 6HQ columns against the 6H30 ones within about 3 percent |
+| OS page cache | OPEN | not dropped or controlled (host about 98 GB RAM, `shared_buffers` 128MB): a warm-up run per session is discarded, every timed run is warm at the OS level; the reads that `shared_buffers` misses are served from the page cache and not distinguished from the device; cold-cache latency is unmeasured |
+| concurrent sampler | OPEN | every timed session ran inside `proto.sh sample`, whose once-a-second probe (a `docker exec` with `du` and `psql`) runs concurrently; its cost was never measured against an unsampled run; the timed numbers are with the sampler |
+
+#### Design notes for the PRD (from the dba review)
+
+1. **Statistics are part of the design, not tuning.** Ship the `CREATE STATISTICS` objects (the per-table `ndistinct, dependencies` on `(user_id, <identity>)`, `rollup.sql -v action=stats`) in the migration that creates the rollup tables, and run `ANALYZE` on the rollup tables BEFORE a provider's state flips to `ready = true`. The measured plans depend on them: without the statistics the per-pair range reads are estimated about 50 times too low (82 against 4,235 rows) and the planner sorts instead of hashing (round 2: 25 to 40 percent of the Codex time);
+   with the covering indexes the index-only scans also depend on the visibility map (a vacuum after the writes). In the prototype `m0r.pass` flips `ready` (a compare-and-set on the generation) WITHOUT an `ANALYZE` or a vacuum; the harness ran `VACUUM (ANALYZE)` as a separate step (`rollup.sql -v action=vacuum`) after every pass. A product that flips `ready` first serves the first reads with default statistics.
+2. **Invariants the statements rely on.** (a) The segment arrays (`a<i>s`, `a<i>e`, and `a<i>o` in mode range) must be SORTED by start, DISJOINT, and of EQUAL LENGTH per tier: the statement `unnest`s them in parallel (an unequal pair is padded with NULLs, which would be read as an unbounded range) and assigns grains with `width_bucket` over the sorted starts. The prototype's `m0.segments` guarantees it (`segtest.sql`: 860 scenarios, no gap, no overlap, every probe instant covered once); a Go segmenter must test the same and the API should validate the arrays before executing. (b) The Claude max composition (the maximum over per-tier maxima equals the maximum over raw rows, with the raw edges composed by the oracle's own expressions) relies on the table CHECKs `five_hour_pct` and `seven_day_pct` BETWEEN 0 AND 100
+   (`api/internal/store/migrations/00547_provider_usage_samples.sql` lines 30 and 32); a migration that relaxes them breaks the composition.
+
+#### Disk checks and sampled peaks (m1 follow-up; `.uzi/scratch/4967-proto/disk.log`; every check passed, no `result=FAIL` line)
+
+Thresholds as before; estimates 7.5 / 0.2 (docker / scratch GiB). `m2run-*` lines are the checks that `m2_run.sh` now runs itself (nested in the sampled phase of the same step, so they have no sample line). `r4-oracle-rebuild` is the first, failed-by-script-bug oracle invocation described above. The lowest docker-side free space read at a check was 21.53 GiB; the lowest sampled during a session 20.04 GiB (21,521,674,240 B), above the 20 GiB floor.
+
+| phase | docker/scratch est (GiB) | reserve | threshold (GiB) | free before docker/scratch (GiB) | result | wall s | peak pgsql_tmp (GiB) | docker peak use (GiB) | scratch peak use (MiB) | temp_bytes delta cumulative (GiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| m2run-oracle | 7.5 / 0.2 | 10 | 20.000 | 21.53 / 38.05 | OK | - | - | - | - | - |
+| r4-oracle-rebuild | - / - | - | - | - / - | (no check line) | 481 | 1.50 | 1.50 | 458.7 | 10.78 |
+| r3-eq-v3q6HQ | 7.5 / 0.2 | 10 | 20.000 | 21.54 / 38.05 | OK | 8 | 0.00 | 0.00 | 0.0 | 0.00 |
+| m2run-check (nested in `r3-eq-v3q6HQ` and in the tampered-fingerprint run) | 7.5 / 0.2 | 10 | 20.000 | 21.54 / 38.05 | OK | - | - | - | - | - |
+| m4-passA-v3q6HQ-c1 | 7.5 / 0.2 | 10 | 20.000 | 21.54 / 38.05 | OK | 653 | 1.50 | 1.50 | 280.5 | 16.40 |
+| m4-passA-v3q6HQ-c2 | 7.5 / 0.2 | 10 | 20.000 | 21.54 / 45.00 | OK | 586 | 1.50 | 1.50 | 0.1 | 16.40 |
+| m4-passA-v3q6HQ-c3 | 7.5 / 0.2 | 10 | 20.000 | 21.54 / 45.00 | OK | 572 | 1.51 | 1.49 | 0.0 | 16.52 |
+| m4-passA-v3q6HQ-c4 | 7.5 / 0.2 | 10 | 20.000 | 21.56 / 45.00 | OK | 566 | 1.50 | 1.50 | 0.0 | 16.16 |
+
+(The scratch peak of `r4-oracle-rebuild` and clock 1 is the growth of the scratch filesystem, which other writers share; not attributed to the phase.)
+
+#### Timeouts and unknown outcomes (m1 follow-up)
+
+- Timeouts (57014), lock timeouts (55P03), cancellations, 53400 (temp_file_limit): none in the four pass A sessions, the equivalence check or the oracle rebuild (searched the logs). Exactly one 57014 was INDUCED on purpose: a functional test of the fail-closed path of `m2_run.sh time` ran one admin 7d case with `statement_timeout` 1ms; the ERR row and the non-zero exit were the expected outcome, and the row was deleted (it is no measurement).
+- Unknown outcomes: none. Attempts that produced no result: the first `m2_run.sh oracle` exited 1 although it had cached all 28 results (a `grep` of the aligned output in the script itself; fixed, then re-run: cached 0, fingerprint ok); the deliberate tampered-fingerprint check (exit 1, expected); a `time` test with a nonexistent case (script generation error, expected).
+
+#### Left in place (after the m1 follow-up)
+
+The owned stack is UP and was not touched beyond the above: container `cdr-4967-a712bb0b-3bba5f26`, volume `cdr-4967-a712bb0b-3bba5f26-data` (`.uzi/scratch/4967-proto/resources.env`). Database `proto` (0.5 scale, 4283 MB): tier set 6HQ installed with six extended statistics and six covering indexes, both providers ready and not poisoned (`m0.assert_ready()` passed after the last session), `CHECKPOINT` done; the candidate functions `m0.v3q6HQ_*`; the rebuilt oracle cache `m2.o_*` (28 tables) with `m2.oracle_fp`
+(`m2.fp_check()` ok); the old cache tables were dropped. `proto_small` (0.02 scale, no tier set) and `proto_poison` also exist. Docker-side free space 21.57 GiB at the last check (`r4-final`). The next dispatch measures maintenance on this stack and must do its own `diskcheck` first, then a `CHECKPOINT` and quiescence before any timing (as `m2_run.sh time` now does). Files of this part (uncommitted in the worktree): the modified scripts and README, the new `m4_passA.sh`, `round1_wrappers/`, `r2_cover.sql`, `m3_ranges.sql`, and the removed `m2_plan_summary.py`.
