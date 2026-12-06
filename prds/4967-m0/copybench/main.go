@@ -18,7 +18,7 @@
 //
 // Exit status: non-zero when a result file cannot be written or closed, when -target > 0 and fewer inserting copies completed
 // (whatever stopped the run: plan exhausted, attempt cap, time cap), and when a retention loop never committed one batch (unless
-// -ret-allow-none: the runs that DEMONSTRATE that batch 1000 cannot commit). The result files are complete either way; the caller
+// -ret-allow-none and every failure was 57014: the runs that DEMONSTRATE that batch 1000 cannot commit). The result files are complete either way; the caller
 // (maint_run.sh) decides whether to load them.
 //
 // The copy items come from mb.plan (maint_fixture.sql): per item the driver first writes the gauge row to the item's values
@@ -187,7 +187,7 @@ func main() {
 	retTables := fs.String("ret-tables", "anthropic,codex", "tables, in order")
 	retAdaptive := fs.Bool("ret-adaptive", false, "retention: size each table's batch like historyretention.BatchController (start at -ret-batch, halve on 57014, grow back)")
 	retMaxFail := fs.Int("ret-maxfail", 50, "retention: stop after this many failed batches")
-	retAllowNone := fs.Bool("ret-allow-none", false, "retention: do not fail when no batch ever committed (for the runs that show that a batch size cannot commit)")
+	retAllowNone := fs.Bool("ret-allow-none", false, "retention: do not fail when no batch ever committed, provided every failure was 57014 (for the runs that show that a batch size cannot commit)")
 	must(fs.Parse(os.Args[2:]), "flags")
 	if *dsn == "" {
 		must(errors.New("no -dsn and no $PGDSN"), "dsn")
@@ -618,7 +618,7 @@ func (c *batchCtl) succeeded(b int32) {
 // one cutoff, then one batch per table (in -ret-tables order), the way one retention tick does; batches run back to back
 // (-ret-pause 0) so the benchmark is the worst case a tick can create. It ends at -ret-max batches, or after a cycle in which
 // every table deleted nothing (the loop is bounded by those two conditions and by -ret-maxfail failed batches). It returns an error
-// when no batch ever committed, unless allowNone is set, and when the result file cannot be written or closed.
+// when no batch ever committed (unless allowNone is set and every failure was 57014), and when the result file cannot be written or closed.
 func retentionLoop(ctx context.Context, dsn, retsrc, outPath string, delay, pause time.Duration, batch, maxBatches int, cutoffSpec, tables string, adaptive bool, maxFail int, allowNone bool) (err error) {
 	if delay > 0 {
 		time.Sleep(delay)
