@@ -434,7 +434,7 @@ added organization-funded evals:
    run rows leave `eval_id` empty. Have the listed owners resolve them: for an `operator_candidate` or
    `operator_reviewer_pin` row, as in step 1; for a `nonterminal_operator_eval_trial` row, the owner runs
    `uzi run cancel <run-id>`, which ends the run if its eval was deleted. If that is refused with
-   `eval_input_not_allowed`, the trial's eval still exists: find it with `uzi eval list`. If the eval is still
+   `eval_input_not_allowed`, the trial's eval still exists: find it with `uzi eval list` and `uzi eval get <eval-id> --json`, whose trials name their `run_id`. If the eval is still
    running, stop it with `uzi eval cancel <eval-id>`. If it has already finished, delete it with
    `uzi eval delete <eval-id>` and then run `uzi run cancel <run-id>` again. For a
    `nonterminal_operator_eval_grade` row, the owner runs `uzi run cancel <run-id>`. After the listed rows
