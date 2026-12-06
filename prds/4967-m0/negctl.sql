@@ -55,17 +55,22 @@ END
 $b$$f$, v_scope, v_prov, v_args, v_cols, replace(v_sel, 'o.outside_calendar_samples', '0::bigint'), v_call);
 
         -- negident: the oracle statement with the owner key removed from the per-pair reads and the metadata joins
+        -- Each of the two replacements must change the text on its own (a first replacement that did something
+        -- must not hide a second one that matched nothing).
         v_stmt := substr(r.statement, position('-- name:' IN r.statement));
         v_mut := v_stmt;
         IF v_prov = 'claude' THEN
             v_mut := replace(v_mut, 'WHERE s.user_id = k.user_id AND s.user_secret_id = k.ident', 'WHERE s.user_secret_id = k.ident');
+            IF v_mut = v_stmt THEN RAISE EXCEPTION 'the negident per-pair read replacement changed nothing in %', r.name; END IF;
+            v_stmt := v_mut;
             v_mut := replace(v_mut, 'ON us.id = k.ident AND us.user_id = k.user_id', 'ON us.id = k.ident');
+            IF v_mut = v_stmt THEN RAISE EXCEPTION 'the negident metadata join replacement changed nothing in %', r.name; END IF;
         ELSE
             v_mut := replace(v_mut, 'WHERE s.user_id = k.user_id AND s.provider_account_id = k.ident', 'WHERE s.provider_account_id = k.ident');
+            IF v_mut = v_stmt THEN RAISE EXCEPTION 'the negident per-pair read replacement changed nothing in %', r.name; END IF;
+            v_stmt := v_mut;
             v_mut := replace(v_mut, 'ON a.id = k.ident AND a.user_id = k.user_id', 'ON a.id = k.ident');
-        END IF;
-        IF v_mut = v_stmt THEN
-            RAISE EXCEPTION 'the negident mutation changed nothing in %', r.name;
+            IF v_mut = v_stmt THEN RAISE EXCEPTION 'the negident metadata join replacement changed nothing in %', r.name; END IF;
         END IF;
         EXECUTE format('CREATE OR REPLACE FUNCTION m0.negident_%s_%s(%s) RETURNS TABLE (%s) LANGUAGE sql STABLE AS %L',
                        v_scope, v_prov, v_args, v_cols, v_mut);

@@ -69,6 +69,9 @@
 \endif
 SET statement_timeout = 0;
 SET jit = off;
+-- Strict mode: a rollup candidate wrapper RAISES (an error row, a failed verdict) when its provider's rollup is not
+-- ready, instead of silently running the oracle. The oracle self-compare and lever1 do not read the state.
+SELECT set_config('m0.require_ready', 'on', false) AS _r \gset
 SELECT set_config('m0.candidate', :'candidate', false) AS _c \gset
 
 -- ---- the oracle as functions ---------------------------------------------------------------------------

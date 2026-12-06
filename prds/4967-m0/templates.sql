@@ -487,9 +487,26 @@ BEGIN
 END
 $$;
 
+-- m0.assert_ready(): raises unless the rollup state has exactly the two provider rows and both are ready=true,
+-- poisoned=false. Called by the validation scripts before and after every compare, so a compare that ran the oracle
+-- fallback (state not ready) cannot be mistaken for a rollup run. plpgsql: m0r.state exists only while a tier set is
+-- installed.
+CREATE OR REPLACE FUNCTION m0.assert_ready() RETURNS void LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_n int; v_bad text;
+BEGIN
+    SELECT count(*), string_agg(st.provider || ': ready=' || st.ready || ' poisoned=' || st.poisoned, ', ') FILTER (WHERE NOT st.ready OR st.poisoned)
+      INTO v_n, v_bad FROM m0r.state st;
+    IF v_n <> 2 OR v_bad IS NOT NULL THEN
+        RAISE EXCEPTION 'm0.assert_ready: the rollup is not ready for both providers (% state rows; %)', v_n, COALESCE(v_bad, 'none flagged');
+    END IF;
+END
+$$;
+
 -- m0.gen_wrapper(name, core_name, scope, provider, state_provider): m0.<name>_<scope>_<provider> reads the
--- provider's rollup state; ready -> the core statement, otherwise the oracle, exactly. (The route reads state and data
--- in one snapshot; the compare harness's REPEATABLE READ transaction does too.)
+-- provider's rollup state; ready -> the core statement, otherwise the oracle, exactly, EXCEPT under the GUC
+-- m0.require_ready = on (strict mode, set by compare.sql and the timing scripts), where not ready is an error. (The
+-- route reads state and data in one snapshot; the compare harness's REPEATABLE READ transaction does too.)
 CREATE OR REPLACE FUNCTION m0.gen_wrapper(p_name text, p_scope text, p_prov text) RETURNS void LANGUAGE plpgsql AS $wrap$
 DECLARE
     v_args text := CASE p_scope WHEN 'owner' THEN 'p_user uuid, ' ELSE '' END
@@ -505,6 +522,10 @@ BEGIN
 BEGIN
     IF (SELECT st.ready FROM m0r.state st WHERE st.provider = %4$L) IS TRUE THEN
         RETURN QUERY SELECT * FROM m0.%5$I(%6$s);
+    ELSIF COALESCE(current_setting('m0.require_ready', true), 'off') IN ('on', 'true', '1', 'yes') THEN
+        -- strict mode (every compare and timing run): a rollup that is not ready is an error, never a silent oracle run
+        RAISE EXCEPTION USING ERRCODE = 'object_not_in_prerequisite_state',
+            MESSAGE = 'm0.require_ready is on and the %4$s rollup is not ready: refusing the oracle fallback';
     ELSE
         RETURN QUERY SELECT * FROM m0.%7$I(%6$s);
     END IF;

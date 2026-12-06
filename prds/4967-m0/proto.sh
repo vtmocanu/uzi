@@ -4,7 +4,7 @@
 # any gate. See README.md in this directory.
 #
 #   proto.sh create                              create the volume and container (one owned stack at a time)
-#   proto.sh dbs                                 create databases proto and proto_poison, apply the test marker
+#   proto.sh dbs [db...]                         create databases (default proto and proto_poison), apply the test marker
 #   proto.sh migrate <db>                        run the repo's goose migrations into <db> (via one store LiveDB test)
 #   proto.sh psql [psql args...]                 psql as superuser inside the recorded container (reads stdin)
 #   proto.sh dsn <db>                            print a loopback DSN for <db> (contains the throwaway password)
@@ -285,7 +285,10 @@ cmd_create() {
     fail_setup "docker volume create failed; tearing down what is recorded"
   fi
   # Prove both labels are ours (docker returns an existing same-name volume silently).
-  got="$(vol_ident "$vol" || true)"
+  got="$(vol_ident "$vol" 2>/dev/null || true)"
+  # The volume was created one line above by this script, so an unreadable inspect (an empty answer) is an UNKNOWN
+  # state, not a foreign collision: nothing is removed, the record stays, exit 5.
+  [ -n "$got" ] || leave_unknown "volume $vol was just created (ours by construction) but its labels could not be read"
   if [ "$got" != "$owner $sfx" ]; then
     trap - ERR
     err "collision: volume $vol exists but its labels are '$got', not ours; removing only our record, touching nothing else"
@@ -388,10 +391,14 @@ cmd_create() {
 
 # ---- databases and schema -----------------------------------------------------------------------
 
+# cmd_dbs [db...]: create the databases (default: proto proto_poison) and apply the test marker to each.
 cmd_dbs() {
   local db
+  local -a dbs=("$@")
   need_cid >/dev/null
-  for db in proto proto_poison; do
+  [ "${#dbs[@]}" -gt 0 ] || dbs=(proto proto_poison)
+  for db in "${dbs[@]}"; do
+    [[ "$db" =~ ^[a-z][a-z0-9_]*$ ]] || die "invalid database name: $db"
     dexec psql -X -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $db" >/dev/null
     dexec psql -X -U postgres -d "$db" -v ON_ERROR_STOP=1 -q <"$ROOT/e2e/test-database-marker.sql" >/dev/null
     say "created database $db with the test marker"
@@ -491,23 +498,25 @@ probe() {
 }
 
 temp_bytes() {
-  # No -i: the sampled command owns stdin.
-  docker exec "$(need_cid)" psql -X -U postgres -d postgres -Atc 'SELECT coalesce(sum(temp_bytes),0) FROM pg_stat_database' </dev/null
+  # No -i: the sampled command owns stdin. A failed read prints nothing (the caller validates).
+  docker exec "$(need_cid)" psql -X -U postgres -d postgres -Atc 'SELECT coalesce(sum(temp_bytes),0) FROM pg_stat_database' </dev/null 2>/dev/null || true
 }
 
 # temp_bytes_stable polls temp_bytes about once a second until two readings 2 s apart agree (statistics reach
-# pg_stat_database after a statement ends and its parallel workers exit), at most 30 polls.
+# pg_stat_database after a statement ends and its parallel workers exit), at most 30 polls. A reading counts only
+# when it is a non-negative integer (as a probe line does); an unreadable or non-numeric reading never agrees with
+# anything and is never turned into 0: if the last reading is not numeric the function prints "unreadable".
 temp_bytes_stable() {
   local prev cur same=0 i
   prev="$(temp_bytes)"
   for i in $(seq 1 30); do
     sleep 1
     cur="$(temp_bytes)"
-    if [ "$cur" = "$prev" ]; then same=$((same + 1)); else same=0; fi
+    if [[ "$cur" =~ ^[0-9]+$ ]] && [ "$cur" = "$prev" ]; then same=$((same + 1)); else same=0; fi
     prev="$cur"
     [ "$same" -lt 2 ] || break
   done
-  printf '%s\n' "$prev"
+  if [[ "$prev" =~ ^[0-9]+$ ]]; then printf '%s\n' "$prev"; else printf 'unreadable\n'; fi
 }
 
 cmd_sample() {
@@ -535,13 +544,15 @@ cmd_sample() {
   ta="$(temp_bytes_stable)"
   # A failed or partial probe leaves a line with a missing field; only complete numeric lines count, so a
   # missing field can never shift the columns.
+  # temp_bytes_delta_cumulative_B is "unreadable" unless BOTH temp_bytes readings were non-negative integers.
   line="$(awk -v phase="$phase" -v rc="$rc" -v wall="$((SECONDS - t0))" -v tb="$tb" -v ta="$ta" -v cmd="$1" -v ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
     NF != 3 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ { bad++; next }
     n == 0 { d0 = $2; s0 = $3; md = $2; ms = $3 }
     { n++; if ($1 > mt) mt = $1; if ($2 < md) md = $2; if ($3 < ms) ms = $3 }
     END {
-      printf "%s phase=%s sample cmd=%s rc=%s wall_s=%s samples=%d dropped_probes=%d max_pgsql_tmp_B=%d docker_free_start_B=%d docker_free_min_B=%d docker_peak_use_B=%d scratch_free_start_B=%d scratch_free_min_B=%d scratch_peak_use_B=%d temp_bytes_delta_cumulative_B=%d\n",
-        ts, phase, cmd, rc, wall, n, bad, mt, d0, md, d0 - md, s0, ms, s0 - ms, ta - tb
+      dl = (tb ~ /^[0-9]+$/ && ta ~ /^[0-9]+$/) ? sprintf("%d", ta - tb) : "unreadable"
+      printf "%s phase=%s sample cmd=%s rc=%s wall_s=%s samples=%d dropped_probes=%d max_pgsql_tmp_B=%d docker_free_start_B=%d docker_free_min_B=%d docker_peak_use_B=%d scratch_free_start_B=%d scratch_free_min_B=%d scratch_peak_use_B=%d temp_bytes_delta_cumulative_B=%s\n",
+        ts, phase, cmd, rc, wall, n, bad, mt, d0, md, d0 - md, s0, ms, s0 - ms, dl
     }' "$f")"
   rm -f "$f"
   printf '%s\n' "$line" | tee -a "$DISKLOG" >&2

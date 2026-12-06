@@ -4,7 +4,10 @@
 --
 -- Load order in ONE psql session (compare.sql builds the m0.oracle_* functions the wrappers fall back to):
 --   cat oracle.sql bounds.sql templates.sql candidate.sql compare.sql \
---     | proto.sh psql -d proto -v now=... -v candidate=HQ -v tierset=HQ -f -
+--     | proto.sh psql -d proto -v ON_ERROR_STOP=1 -v candidate=HQ -v tierset=HQ [-v nows=<clocks> -v expect=<n> [-v relaxed=1]] -f -
+-- (-v ON_ERROR_STOP=1 is required by compare.sql; nows, if given, needs expect; the default is the four clocks and 336
+-- comparisons; relaxed=1 only after trigger_path.sql). compare.sql turns the strict mode m0.require_ready on, so a
+-- wrapper whose rollup is not ready raises instead of running the oracle.
 -- tierset defaults to candidate. The rollup tier set must be installed first (rollup.sql, same tier set).
 --
 -- Per statement two functions are created: m0.<tierset>_core_<scope>_<provider> (the rewritten statement) and

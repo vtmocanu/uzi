@@ -3,6 +3,10 @@
 --
 --   psql ... -v action=install -v tierset=HQ -f rollup.sql     build one tier set (drops any earlier m0r first)
 --   psql ... -v action=drop -f rollup.sql                      DROP SCHEMA m0r CASCADE (takes the triggers with it)
+--   psql ... -v action=vacuum -f rollup.sql                    VACUUM (ANALYZE) every m0r table (after each pass / trigger work)
+--   psql ... -v action=stats -f rollup.sql                     CREATE STATISTICS (ndistinct, dependencies) on (user, identity) of
+--                                                              every m0r tier table, then ANALYZE them (round 2 lever, see README)
+-- Always run with -v ON_ERROR_STOP=1.
 --
 -- Tier sets (every tier divides the 1-day lock chunk and shares the date_bin origin 2000-01-01 00:00:00+00):
 --   H = 1h      HQ = 1h + 15m      6HQ = 6h + 1h + 15m
@@ -36,11 +40,31 @@
 \else
   \set action install
 \endif
-SELECT (:'action' = 'drop') AS m0r_is_drop, (:'action' = 'install') AS m0r_is_install \gset
+SELECT (:'action' = 'drop') AS m0r_is_drop, (:'action' = 'install') AS m0r_is_install,
+       (:'action' = 'vacuum') AS m0r_is_vacuum, (:'action' = 'stats') AS m0r_is_stats \gset
 \if :m0r_is_drop
   DROP SCHEMA IF EXISTS m0r CASCADE;
   SELECT count(*) AS m0r_triggers_left FROM pg_trigger WHERE tgname LIKE 'm0r\_%';
   \echo 'm0r dropped'
+\elif :m0r_is_vacuum
+  -- VACUUM (ANALYZE) of every m0r table (statistics and visibility for the readers; run after each pass and after any
+  -- trigger work). VACUUM cannot run in a function or a transaction block, hence \gexec at the top level.
+  SELECT format('VACUUM (ANALYZE) %s', c.oid::regclass) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = 'm0r' AND c.relkind = 'r' ORDER BY c.relname \gexec
+  SELECT count(*) AS m0r_tables_analyzed FROM pg_stat_user_tables WHERE schemaname = 'm0r' AND last_analyze IS NOT NULL;
+  \echo 'm0r vacuumed'
+\elif :m0r_is_stats
+  -- The per-pair range reads of the v2 statements are estimated as if user and identity were independent (about 50 times
+  -- too few rows), which makes the planner sort for the per-pair aggregation instead of hashing. Extended statistics on
+  -- the pair (user, identity) give it the pair's real row count. Idempotent.
+  SELECT format('CREATE STATISTICS IF NOT EXISTS m0r.%I (ndistinct, dependencies) ON user_id, %I FROM m0r.%I',
+                c.relname || '_pair_st', CASE WHEN c.relname LIKE 'anthropic\_%' THEN 'user_secret_id' ELSE 'provider_account_id' END, c.relname)
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = 'm0r' AND c.relkind = 'r' AND c.relname ~ '^(anthropic|codex)_' ORDER BY c.relname \gexec
+  SELECT format('ANALYZE m0r.%I', c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = 'm0r' AND c.relkind = 'r' AND c.relname ~ '^(anthropic|codex)_' ORDER BY c.relname \gexec
+  SELECT count(*) AS m0r_statistics_objects FROM pg_statistic_ext e JOIN pg_namespace n ON n.oid = e.stxnamespace WHERE n.nspname = 'm0r';
+  \echo 'm0r extended statistics created and analyzed'
 \elif :m0r_is_install
 
 DROP SCHEMA IF EXISTS m0r CASCADE;
@@ -511,6 +535,14 @@ BEGIN
     COMMIT;
 
     FOR v_i IN 1..v_n LOOP
+        -- Each chunk is its own transaction (the COMMIT before the loop and at the end of every iteration starts the
+        -- next one). The statements below rely on a fresh snapshot per statement taken after the chunk lock is held,
+        -- which only READ COMMITTED gives: fail closed (before anything is read or written) when a session default
+        -- such as default_transaction_isolation made the chunk transaction REPEATABLE READ or SERIALIZABLE.
+        IF current_setting('transaction_isolation') <> 'read committed' THEN
+            RAISE EXCEPTION 'm0r.pass requires READ COMMITTED chunk transactions, got %', current_setting('transaction_isolation')
+                USING ERRCODE = 'feature_not_supported';
+        END IF;
         SELECT * INTO STRICT v_rec FROM pg_temp.m0r_chunks WHERE id = v_i;
         PERFORM 1 FROM users WHERE id = v_rec.user_id FOR KEY SHARE;
         IF NOT FOUND THEN
@@ -568,6 +600,6 @@ $$;
 SELECT m0r.install(:'tierset') AS installed;
 SELECT provider, ready, poisoned, generation FROM m0r.state ORDER BY provider;
 \else
-  \echo 'rollup.sql: -v action=install|drop (and -v tierset=H|HQ|6HQ for install)'
+  \echo 'rollup.sql: -v action=install|drop|vacuum|stats (and -v tierset=H|HQ|6HQ for install)'
   SELECT 1/0;
 \endif

@@ -26,6 +26,6 @@ for ph in order:
     s = smp.get(ph, [{}])
     s0 = s[-1]
     n = len(chk.get(ph, [])) if len(chk.get(ph, [])) > 1 else 1
-    f = lambda k, d, fmt="{:.2f}": fmt.format(int(d[k]) / GIB) if k in d else "-"
+    f = lambda k, d, fmt="{:.2f}": (fmt.format(int(d[k]) / GIB) if d[k].isdigit() else d[k]) if k in d else "-"
     thr = c.get("threshold_docker_GiB", "-")
     print(f"| {ph} | {c.get('docker_est_GiB','-')} / {c.get('scratch_est_GiB','-')} | {c.get('reserve_GiB','-')} | {thr} | {f('free_docker_B', c)} / {f('free_scratch_B', c)} | {c.get('result','(no check line)')} | {s0.get('wall_s','-')} | {f('max_pgsql_tmp_B', s0)} | {f('docker_peak_use_B', s0)} | {int(s0['scratch_peak_use_B'])/1048576:.1f} | {f('temp_bytes_delta_cumulative_B', s0)} |" if s0 else f"| {ph} | {c.get('docker_est_GiB','-')} / {c.get('scratch_est_GiB','-')} | {c.get('reserve_GiB','-')} | {thr} | {f('free_docker_B', c)} / {f('free_scratch_B', c)} | {c.get('result','-')} | - | - | - | - | - |")

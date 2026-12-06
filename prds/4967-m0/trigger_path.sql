@@ -2,11 +2,14 @@
 -- Non-normative prototype artifact; it modifies the sample tables of the prototype database (inserts after the
 -- seed clock, mid-grain and grain-sized deletes, a retention-style cutoff delete, two user cascades), so run it
 -- after the first compare and compare again afterwards with an off-grid clock:
---   proto.sh psql -d proto -f - < trigger_path.sql
---   cat oracle.sql bounds.sql templates.sql candidate.sql compare.sql | proto.sh psql -d proto \
---       -v now=2026-11-20T12:37:12Z -v candidate=HQ -v tierset=HQ -f -
+--   proto.sh psql -d proto -v ON_ERROR_STOP=1 -f - < trigger_path.sql
+--   cat oracle.sql bounds.sql templates.sql candidate.sql compare.sql | proto.sh psql -d proto -v ON_ERROR_STOP=1 \
+--       -v nows=2026-11-20T12:37:12Z,2026-11-20T13:07:12Z -v expect=168 -v relaxed=1 -v candidate=HQ -v tierset=HQ -f -
+-- (nows needs expect = clocks x 84; relaxed=1 because this script deletes four fleet identities.)
 -- After every step m0r.verify() recomputes every rollup of the installed tier set from raw and must find zero
 -- differences in both directions. It is idempotent (a second tier set can run it on the already modified data).
+-- The rollup state must be ready and not poisoned at the start and at the end (m0.assert_ready, templates.sql), and
+-- m0r.pass must fail closed when its chunk transactions would not be READ COMMITTED (last step).
 \set ON_ERROR_STOP on
 SET jit = off;
 SET statement_timeout = 0;
@@ -24,6 +27,7 @@ BEGIN
 END
 $$;
 
+SELECT m0.assert_ready();
 SELECT m0.assert_rollup_clean('start (after the pass)');
 
 -- ---- 1. inserts after the seed clock: direct rows, ON CONFLICT DO NOTHING, 12:00 to 12:35 -------------------------
@@ -209,6 +213,29 @@ END
 $$;
 ROLLBACK;
 SELECT m0.assert_rollup_clean('the rejected statements');
+
+-- ---- 8. m0r.pass fails closed when its chunk transactions would not be READ COMMITTED ---------------------------------
+-- A session default of REPEATABLE READ makes every chunk transaction RR; the pass must raise (0A000) before it writes,
+-- and the state must stay ready and the rollups clean. ON_ERROR_STOP is off for the one expected failure only.
+\set ON_ERROR_STOP off
+SET default_transaction_isolation = 'repeatable read';
+CALL m0r.pass('anthropic');
+\set pass_rr_failed :ERROR
+\set pass_rr_sqlstate :SQLSTATE
+RESET default_transaction_isolation;
+\set ON_ERROR_STOP on
+\if :pass_rr_failed
+  \echo 'OK: m0r.pass under default_transaction_isolation = repeatable read failed closed (SQLSTATE' :pass_rr_sqlstate ')'
+\else
+  SELECT 1/0 AS m0r_pass_did_not_fail_closed;
+\endif
+SELECT (:'pass_rr_sqlstate' = '0A000') AS pass_rr_is_feature_not_supported \gset
+\if :pass_rr_is_feature_not_supported
+\else
+  SELECT 1/0 AS m0r_pass_failed_for_another_reason;
+\endif
+SELECT m0.assert_ready();
+SELECT m0.assert_rollup_clean('the fail-closed pass');
 
 SELECT provider, ready, poisoned, generation FROM m0r.state ORDER BY provider;
 \echo 'TRIGGER PATH PASS'
