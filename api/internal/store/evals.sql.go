@@ -1164,26 +1164,38 @@ func (q *Queries) NextPendingEvalTrial(ctx context.Context, evalID uuid.UUID) (E
 
 const releaseUndeliveredEvalTrialClaim = `-- name: ReleaseUndeliveredEvalTrialClaim :execrows
 UPDATE runs SET status = 'queued', status_since = now(), updated_at = now(),
+    health = 'ok', health_reason = NULL, health_since = NULL,
     codex_cap_hash = NULL, codex_claim_epoch = runs.codex_claim_epoch + 1
 WHERE runs.id = $1 AND runs.kind = 'eval_trial' AND runs.status = 'claimed'
   AND runs.claim_generation = $2 AND runs.worker_id = $3
-  AND runs.first_started_at IS NULL
+  AND runs.first_started_at IS NULL AND runs.claim_released_at IS NULL AND runs.stop_kind IS NULL
+  AND runs.codex_claim_epoch = $4
+  AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
 `
 
 type ReleaseUndeliveredEvalTrialClaimParams struct {
 	ID              uuid.UUID   `json:"id"`
 	ClaimGeneration int64       `json:"claim_generation"`
 	WorkerID        pgtype.UUID `json:"worker_id"`
+	ExpectedEpoch   int64       `json:"expected_epoch"`
 }
 
 // Issue #4900: give an eval trial claim whose finish could not take the operator definition fence back to
 // the queue, so a reclaim at the next generation delivers it. The caller holds the worker, the eval locks
 // and the run row. status, status_since and updated_at move; worker_id and claim_generation are kept (the
-// reclaim is the same worker's next generation) and claim_released_at, released_worker_* and hold_reason
-// stay unset (the claim was never delivered, so nothing is released or held). The claim's Codex capability
-// is revoked exactly as RequeueClaimAssemblyExact does. Fenced to the exact never-started claim.
+// reclaim takes the next generation; worker affinity only gives the kept worker priority) and
+// claim_released_at, released_worker_* and hold_reason stay unset (the claim was never delivered, so
+// nothing is released or held). The claim's Codex capability is revoked and health returns to ok exactly as
+// RequeueClaimAssemblyExact does. Self-fenced to the exact never-started, unreleased, unstopped claim at the
+// caller's Codex claim epoch. An eval_trial never has a run_fresh_resumes row; the literal is the registry's
+// guard for a writer of these columns.
 func (q *Queries) ReleaseUndeliveredEvalTrialClaim(ctx context.Context, arg ReleaseUndeliveredEvalTrialClaimParams) (int64, error) {
-	result, err := q.db.Exec(ctx, releaseUndeliveredEvalTrialClaim, arg.ID, arg.ClaimGeneration, arg.WorkerID)
+	result, err := q.db.Exec(ctx, releaseUndeliveredEvalTrialClaim,
+		arg.ID,
+		arg.ClaimGeneration,
+		arg.WorkerID,
+		arg.ExpectedEpoch,
+	)
 	if err != nil {
 		return 0, err
 	}

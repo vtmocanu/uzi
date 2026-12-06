@@ -3,6 +3,7 @@ package evalsvc
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
@@ -54,11 +55,16 @@ func TestEvalQueuedReleaseWallSweepLiveDB(t *testing.T) {
 			first_started_at = NULL WHERE id = $1`, f.runID); err != nil {
 			t.Fatal(err)
 		}
-		runs := workersvc.New(f.q, nil, workersvc.Params{})
+		// A stale worker heartbeat under a real stale window: were the release not exempt from the
+		// heartbeat branch, the sweep would fail the queued trial as worker_lost even inside its wall.
+		if _, err := f.pool.Exec(ctx, `UPDATE workers SET last_heartbeat_at = now() - interval '1 hour' WHERE id = $1`, f.worker.ID); err != nil {
+			t.Fatal(err)
+		}
+		runs := workersvc.New(f.q, nil, workersvc.Params{WorkerHeartbeatStale: time.Minute})
 		runs.SetTxBeginner(f.pool)
 		runs.SetEvalTrialSettler(f.svc.SettleWorkerTrial)
 		if _, err := runs.Sweep(ctx); err != nil {
-			t.Logf("Sweep returned %v after the eval pass", err)
+			t.Fatalf("Sweep: %v", err)
 		}
 		return f
 	}
@@ -95,6 +101,27 @@ func TestEvalCancelQueuedReleaseLiveDB(t *testing.T) {
 	}
 	if _, err := f.svc.Cancel(ctx, f.worker.UserID, f.evalID); err != nil {
 		t.Fatalf("cancel with an undelivered release: %v", err)
+	}
+	run, err := f.q.GetRunByIDForUpdate(ctx, f.runID)
+	if err != nil || run.Status != "cancelled" || !run.ClaimReleasedAt.Valid {
+		t.Fatalf("run = %s released=%t (%v), want cancelled with the claim closed", run.Status, run.ClaimReleasedAt.Valid, err)
+	}
+	trial, err := f.q.GetEvalTrialByRun(ctx, pgconv.UUID(f.runID))
+	if err != nil || trial.Status != "cancelled" || !trial.UsageFinalizedAt.Valid {
+		t.Fatalf("trial = %+v (%v), want cancelled and finalized", trial, err)
+	}
+}
+
+func TestEvalCancelReclaimedRunningTrialLiveDB(t *testing.T) {
+	req := testArtifact(t)
+	f := newArtifactFixture(t, req.BaseSHA, 0)
+	ctx := t.Context()
+	// The reclaimed flight: generation 2, running, never released.
+	if _, err := f.pool.Exec(ctx, `UPDATE runs SET claim_generation = 2 WHERE id = $1`, f.runID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Cancel(ctx, f.worker.UserID, f.evalID); err != nil {
+		t.Fatalf("cancel of a running generation-2 trial: %v", err)
 	}
 	run, err := f.q.GetRunByIDForUpdate(ctx, f.runID)
 	if err != nil || run.Status != "cancelled" || !run.ClaimReleasedAt.Valid {

@@ -293,6 +293,8 @@ WHERE w.ephemeral
 --       Issue #4900: the same holds for a registered worker missing eval_trial_reclaim_v1 whose
 --       queued eval trial is organization-funded (operator_key) and either never claimed or
 --       an undelivered release (generation >= 1, claim not released, never started).
+--       The busy guard makes the generation >= 1 sub-arm unreachable for the releasing worker (its
+--       released run keeps it bound and busy), so the wall sweep owns that case; the arm stays.
 --       The busy and custody guards still apply, and unregistered workers keep
 --       their normal provision deadline.
 --   (f) PRD #2006: arm (a) is spared while the worker's ephemeral lease is live at

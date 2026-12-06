@@ -334,9 +334,9 @@ const evalClaimReleaseTimeout = 5 * time.Second
 
 // releaseContendedEvalClaim gives an undelivered eval trial claim back to the queue after finishRunClaim spent
 // its attempts on the operator definition fence (issue #4900). It runs once, with no retry, on a context
-// that survives the caller's cancellation. The run returns to queued at the SAME claim generation with its
-// worker kept and the claim unreleased, so the next claim (generation + 1, which only an
-// eval_trial_reclaim_v1 worker is offered) delivers it; the trial row and its wall deadline are untouched.
+// that survives the caller's cancellation. The run returns to queued at the same claim generation with its
+// worker kept and the claim unreleased; the reclaim takes the next generation (which only an
+// eval_trial_reclaim_v1 worker is offered), and affinity only gives the kept worker priority; the trial row and its wall deadline are untouched.
 // Every fence miss is an idle (nil, nil): another writer already moved the claim. An error before the commit
 // leaves the claimed row exactly as it was; the original contention error is returned joined with it, and a
 // failed COMMIT is never retried.
@@ -387,6 +387,8 @@ func (s *Service) releaseContendedEvalClaimTx(ctx context.Context, run store.Run
 		l.run.ClaimGeneration != run.ClaimGeneration || l.run.WorkerID != pgconv.UUID(identity.workerID) ||
 		l.run.CodexClaimEpoch != epoch || !bytes.Equal(l.run.CodexCapHash, hash) ||
 		!slices.Contains(worker.ProtocolCapabilities, capability.EvalTrialReclaimV1) {
+		slog.Info("eval trial claim release skipped: claim no longer matches the exact undelivered claim", "run", run.ID,
+			"generation", run.ClaimGeneration)
 		return false, nil
 	}
 	if err := optInRunFences(ctx, q, identity.workerID, true); err != nil {
@@ -394,11 +396,14 @@ func (s *Service) releaseContendedEvalClaimTx(ctx context.Context, run store.Run
 	}
 	n, err := q.ReleaseUndeliveredEvalTrialClaim(ctx, store.ReleaseUndeliveredEvalTrialClaimParams{
 		ID: run.ID, WorkerID: pgconv.UUID(identity.workerID), ClaimGeneration: run.ClaimGeneration,
+		ExpectedEpoch: epoch,
 	})
 	if err != nil {
 		return false, err
 	}
 	if n != 1 {
+		slog.Info("eval trial claim release fenced out: another writer moved the claim", "run", run.ID,
+			"generation", run.ClaimGeneration)
 		return false, nil
 	}
 	if h := s.claimHooks; h != nil && h.beforeReleaseCommit != nil {
