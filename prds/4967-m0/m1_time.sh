@@ -23,6 +23,7 @@ OUT="$ROOT/.uzi/scratch/4967-proto"
 TAG="${1:?tag}"; CAND="${2:?candidate}"; RUNS="${3:?runs}"; PROV="${4:?providers}"; WM="${5:?work_mem}"; LWM="${6:?local wm or -}"
 TMO="${7:?stmt timeout}"; TFL="${8:?temp_file_limit}"; shift 8
 TSV="$OUT/m1-$TAG.tsv"
+"$P" diskcheck "m1-time-$TAG" 7.5 0.2 || exit $?   # fail closed (tears the stack down, exit 3); the cap is the temp_file_limit of the script
 [ "$LWM" != "-" ] || LWM=""
 for cz in "$@"; do
   c="${cz%%:*}"; z="${cz#*:}"

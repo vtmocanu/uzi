@@ -65,7 +65,9 @@ if [ "$SET" != lever1 ]; then
   "$P" diskcheck "d1b-$SET-pass" 0.3 0.1
   "${PSQL[@]}" -c "CALL m0r.pass('anthropic')" -c "CALL m0r.pass('codex')" >"$(log pass)" 2>&1
   "${PSQL[@]}" -Atc "SELECT provider || ' ready=' || ready || ' poisoned=' || poisoned || ' generation=' || generation FROM m0r.state ORDER BY 1" >&2
-  "${PSQL[@]}" -c 'SELECT * FROM m0r.verify()' 2>&1 | tee "$(log verify)" >&2
+  # m0r.verify() is the heavy statement here: behind its own diskcheck and with an explicit temp-file cap (PGOPTIONS is passed on by proto.sh psql)
+  "$P" diskcheck "d1b-$SET-verify" 0.3 0.1
+  PGOPTIONS="-c temp_file_limit=5GB" "${PSQL[@]}" -c 'SELECT * FROM m0r.verify()' 2>&1 | tee "$(log verify)" >&2
   "${PSQL[@]}" -v action=vacuum -f - <"$HERE/rollup.sql" >"$(log vacuum)" 2>&1
   assert_ready "after the pass"
 fi
@@ -83,6 +85,7 @@ if [ "$SET" != lever1 ]; then
   "${PSQL[@]}" -v action=vacuum -f - <"$HERE/rollup.sql" >"$(log vacuum-after-trigger)" 2>&1
 
   step "compare B (clocks $NOWS_B, relaxed)"
+  "$P" diskcheck "d1b-$SET-compareB" 0.2 0.1
   assert_ready "before compare B"
   compare B "$NOWS_B" "$EXPECT_B" 1
   assert_ready "after compare B"

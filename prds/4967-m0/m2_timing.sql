@@ -15,7 +15,7 @@
 --                                    the ones that exist
 --   m2.eq_script(cand)               script: CREATE TABLE AS EXECUTE of the v2 statement, the same identity column, then
 --                                    EXCEPT ALL both ways over every column INCLUDING the output position; prints EQ lines
---   m2.data_fp()                     fingerprint of the data the cached oracle results depend on: per table (users, user_secrets,
+--   m2.data_fp()                     fingerprint (a quiescence heuristic, see below) of the data the cached oracle results depend on: per table (users, user_secrets,
 --                                    codex_provider_account, codex_credential_state, anthropic_usage_samples, codex_usage_samples)
 --                                    row count, max(xmin) and the pg_stat counters n_tup_ins / n_tup_upd / n_tup_del
 --   m2.fp_begin()                    first statement of oracle_script: store the fingerprint when the cache is first built (refuse to extend a
@@ -169,6 +169,10 @@ $$;
 -- The cached oracle results (m2.o_*) are only valid while the data the oracle statements read is unchanged. The fingerprint is
 -- taken when the cache is built and re-checked by every equivalence run; a mismatch RAISEs. Known false positives (they fail closed):
 -- a crash or pg_stat_reset (the counters restart), a VACUUM FREEZE (frozen tuples report xmin 2).
+-- WHAT THIS IS: a quiescence heuristic, not a snapshot proof. The six tables are read one statement at a time, outside one snapshot, so
+-- the fingerprint only means something when NOTHING writes the compared tables between the moment the cache is built and the moment it is
+-- checked (true in the recorded runs: no writer ran). A concurrent writer, or a change that leaves the counts as they were, is not
+-- guaranteed to be detected. The exact method is the same-snapshot comparison of compare.sql (oracle and candidate in one transaction).
 CREATE TABLE IF NOT EXISTS m2.oracle_fp (
     id int PRIMARY KEY CHECK (id = 1), taken_at timestamptz NOT NULL DEFAULT clock_timestamp(), fp text NOT NULL
 );

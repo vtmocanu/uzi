@@ -116,6 +116,7 @@ case "$sub" in
     ;;
   calibrate)
     tbl="${1:-m2.o_admin90_utc_1200_codex}"
+    dcheck calibrate
     out="$OUT/m2-calibrate.log"
     {
       printf 'SET client_min_messages = warning;\n'
@@ -134,6 +135,7 @@ case "$sub" in
     ;;
   explain)
     cand="${1:?}"; c="${2:?}"; z="${3:?}"; pv="${4:?}"; wm="${5:?}"; tfl="${6:?}"; outf="${7:?}"
+    dcheck "explain-$cand-$c"
     { pq -At -c "SELECT m2.script('$cand', '$c', '$z', 0, '$wm', '0', '$tfl', '$pv')" \
         | grep -v '^\\o /dev/null' | grep -v '^\\timing' | sed -E 's/^EXECUTE /EXPLAIN (ANALYZE, BUFFERS) EXECUTE /'
     } | pq -f - >"$outf" 2>&1

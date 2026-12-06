@@ -245,8 +245,8 @@ END
 $$;
 
 -- Settlement snapshots: mb.settled holds, for the runs whose fixture is deleted afterwards (the worst-case chunk sub-run), the bucket-row / payload-match
--- facts taken BEFORE the deletion; mb.v_res prefers them over the current data. (Copies of an owner-delete cascade need none: no row can exist
--- for a deleted owner.)
+-- facts taken BEFORE the deletion; mb.v_res prefers them over the current data. A cascade run takes none: its unknown outcomes whose owner or identity
+-- is gone are unresolved (class unknown_unresolved), because the copy may have committed before the delete removed the row.
 CREATE TABLE IF NOT EXISTS mb.settled (
     run text NOT NULL, provider text NOT NULL, seq int NOT NULL, bucket_row boolean NOT NULL, payload_match boolean NOT NULL,
     PRIMARY KEY (run, provider, seq)
@@ -257,19 +257,23 @@ CREATE TABLE IF NOT EXISTS mb.settled (
 --   insert        the copy returned 1 row
 --   n0_conflict   it returned 0 rows and the (identity, bucket) row exists (a row that was there before it, since nothing is reused)
 --   n0_guard      it returned 0 rows and no row exists for the bucket (the guard selected nothing)
---   unknown_committed / unknown_not_committed   a deadline or cancellation: the bucket row's FULL payload (Claude: observed_at,
---                 enablement_rev, source, both pcts and both resets; Codex: observed_at, observed_generation,
+--   unknown_committed / unknown_not_committed / unknown_unresolved   an UNKNOWN outcome: a deadline, a cancellation or a transport error
+--                 (a non-PostgreSQL, non-deadline client error such as a lost reply; outcome 'transport'). The bucket row's FULL payload (Claude:
+--                 observed_at, enablement_rev, source, both pcts and both resets; Codex: observed_at, observed_generation,
 --                 observed_credential_revision, buckets = the independently computed projection mb.cx_expected) matches the copy's
---                 parameters (committed) or not
---   error         any server or client error other than a deadline (sqlstate in its own column); setup = the untimed gauge write failed
+--                 parameters (committed) or not (not committed). When no row matches AND the owner or the identity no longer exists
+--                 AND no mb.settled snapshot was taken before it was deleted (a cascade run), the copy cannot be settled: its class is
+--                 unknown_unresolved, never "not committed" (the row may have been committed and then deleted with its owner).
+--   error         a server error with a known SQLSTATE (a *pgconn.PgError; sqlstate in its own column); setup = the untimed gauge write failed
 CREATE OR REPLACE VIEW mb.v_res AS
 SELECT r.run, r.provider, r.seq, r.kind, r.worker, r.started_us, r.lat_us, r.outcome, r.rowcount, r.sqlstate,
        p.user_id, p.ident, p.bucket, p.observed_at, COALESCE(st.bucket_row, x.bucket_row) AS bucket_row, COALESCE(st.payload_match, x.payload_match) AS payload_match,
        CASE WHEN r.outcome = 'ok' AND r.rowcount = 1 THEN 'insert'
             WHEN r.outcome = 'ok' AND COALESCE(st.bucket_row, x.bucket_row) THEN 'n0_conflict'
             WHEN r.outcome = 'ok' THEN 'n0_guard'
-            WHEN r.outcome IN ('deadline', 'cancel') AND COALESCE(st.payload_match, x.payload_match) THEN 'unknown_committed'
-            WHEN r.outcome IN ('deadline', 'cancel') THEN 'unknown_not_committed'
+            WHEN r.outcome IN ('deadline', 'cancel', 'transport') AND COALESCE(st.payload_match, x.payload_match) THEN 'unknown_committed'
+            WHEN r.outcome IN ('deadline', 'cancel', 'transport') AND st.run IS NULL AND x.gone THEN 'unknown_unresolved'
+            WHEN r.outcome IN ('deadline', 'cancel', 'transport') THEN 'unknown_not_committed'
             ELSE r.outcome END AS class,
        r.gauge_rows
 FROM mb.res r
@@ -286,7 +290,12 @@ CROSS JOIN LATERAL (
                              AND s.seven_day_pct IS NOT DISTINCT FROM p.a_seven AND s.seven_day_resets_at IS NOT DISTINCT FROM p.a_seven_reset)
                 ELSE EXISTS (SELECT 1 FROM codex_usage_samples s WHERE s.user_id = p.user_id AND s.provider_account_id = p.ident AND s.bucket_start = p.bucket
                              AND s.observed_at = p.observed_at AND s.observed_generation = p.c_gen AND s.observed_credential_revision = p.c_credrev
-                             AND s.buckets = p.c_expected) END AS payload_match
+                             AND s.buckets = p.c_expected) END AS payload_match,
+           -- the owner or the identity was deleted (an owner-delete cascade): no row can be found for a copy that was committed first
+           (NOT EXISTS (SELECT 1 FROM users u WHERE u.id = p.user_id)
+            OR CASE WHEN r.provider = 'anthropic'
+                    THEN NOT EXISTS (SELECT 1 FROM user_secrets us WHERE us.id = p.ident AND us.user_id = p.user_id)
+                    ELSE NOT EXISTS (SELECT 1 FROM codex_provider_account a WHERE a.id = p.ident AND a.user_id = p.user_id) END) AS gone
 ) x;
 
 -- The retention batches of a run (loaded from the driver's TSV by maint_run.sh, one line per DeleteExpired* statement).

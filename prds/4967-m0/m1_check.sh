@@ -7,6 +7,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 P="$HERE/proto.sh"
 CAND="${1:?candidate}"; shift
 bad=0
+"$P" diskcheck "m1-check-$CAND" 7.5 0.2 || exit $?   # fail closed (tears the stack down, exit 3); sessions run under proto.sh's default temp_file_limit
 for cz in "$@"; do
   c="${cz%%:*}"; z="${cz#*:}"
   out="$({ cat "$HERE/oracle.sql"; "$P" psql -d proto -v ON_ERROR_STOP=1 -X -At -c "SELECT m1.check_script('$CAND', '$c', '$z')"; } | "$P" psql -d proto -v ON_ERROR_STOP=1 -X -At -F ' ' -f - 2>&1)" || { echo "ERROR $CAND $cz: $out" | head -5; bad=1; continue; }

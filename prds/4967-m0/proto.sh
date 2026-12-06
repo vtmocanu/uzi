@@ -14,17 +14,25 @@
 #   proto.sh teardown                            verified removal of the recorded container and volume only
 #
 # Exit codes: 0 ok, 1 failure, 2 refused (a stack is already recorded), 3 disk check failed
-# (teardown already ran), 4 name collision (nothing of the other party touched), 5 unknown state (a label
-# read failed on something that is ours by construction: nothing removed, the record kept).
+# (teardown already ran), 4 name collision or leftover cdr-4967-* resources (STOP: nothing created or touched; the
+# operator decides), 5 unknown state (a label read failed on something that is ours by construction, or a planned
+# volume exists whose ownership is not established: nothing removed, the record kept).
 #
 # Setup failures: once create has recorded the volume, ANY failure (an explicit check or an unexpected
 # command error, through an ERR trap) runs the verified teardown of exactly what is recorded.
-# Environment: PROTO_RUN, PROTO_IMAGE, PROTO_SHM_SIZE (default 1g), PROTO_FS_DISTINCT=1 (see diskcheck).
+# Environment: PROTO_RUN, PROTO_IMAGE, PROTO_SHM_SIZE (default 1g), PROTO_TEMP_FILE_LIMIT (default 5GB: the temp_file_limit the
+# server, every database made by `dbs` and every session of `proto.sh psql` start with; a session may SET its own, as the
+# measuring scripts do), PROTO_LOCK_WAIT (seconds to wait for the lifecycle lock, default 900).
+# The disk guards are the temp_file_limit cap (per process: each parallel worker counts separately, so the largest possible
+# temp use of one query is (1 + workers) x the limit) and the diskcheck before each heavy phase. `sample` only RECORDS peaks;
+# it never stops a workload.
 #
 # Owned-resource protocol: every docker object this script touches was created by this script, is
 # named cdr-4967-<RUN>-<SFX>[-data], carries the labels cdr.owner and cdr.nonce, and is recorded in
-# resources.env BEFORE anything depends on it. Teardown acts on the recorded ids and names only,
-# after re-reading the labels. It never lists, globs, filters or prunes.
+# resources.env once its labels are verified (the planned volume name is kept in VOLUME_PLANNED, which teardown never
+# removes, until then). Teardown acts on the recorded ids and names only, after re-reading the labels. It never
+# lists, globs, filters or prunes. Create, teardown and the teardown of a failed diskcheck hold an exclusive flock on
+# <scratch>/4967-proto/lifecycle.lock across their existence checks and record writes.
 set -Eeuo pipefail
 umask 077
 
@@ -32,6 +40,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 STATE="$ROOT/.uzi/scratch/4967-proto"
 REC="$STATE/resources.env"
+LOCK="$STATE/lifecycle.lock"
+LOCK_HELD=0
 CIDFILE="$STATE/container.cid"
 DISKLOG="$STATE/disk.log"
 PWFILE="$STATE/pgpassword"
@@ -39,10 +49,25 @@ RUN="${PROTO_RUN:-a712bb0b}"
 IMAGE="${PROTO_IMAGE:-postgres:18.7}"
 RESERVE_GIB=10
 FLOOR_GIB=20
+TEMP_LIMIT="${PROTO_TEMP_FILE_LIMIT:-5GB}"
 
 err() { printf 'proto.sh: %s\n' "$*" >&2; }
 say() { printf '%s\n' "$*" >&2; }
 die() { err "$*"; exit 1; }
+
+[[ "$TEMP_LIMIT" =~ ^[0-9]+(kB|MB|GB|TB)$ ]] || die "PROTO_TEMP_FILE_LIMIT must look like 5GB (got '$TEMP_LIMIT')"
+
+# lock_lifecycle takes the exclusive lifecycle lock once per process (fd 9, released when the process exits) and waits at most
+# PROTO_LOCK_WAIT seconds. It is held across an existence check and the record write that depends on it, so two lifecycle
+# operations never interleave.
+lock_lifecycle() {
+  [ "$LOCK_HELD" -eq 0 ] || return 0
+  command -v flock >/dev/null || die "flock not found (util-linux): create and teardown are serialised with it"
+  mkdir -p "$STATE"
+  exec 9>"$LOCK"
+  flock -x -w "${PROTO_LOCK_WAIT:-900}" 9 || die "could not take the lifecycle lock $LOCK within ${PROTO_LOCK_WAIT:-900} s (another create or teardown is running)"
+  LOCK_HELD=1
+}
 
 usage() {
   sed -n "2,/^set -/p" "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//' >&2
@@ -113,19 +138,33 @@ dexec() {
 # ---- teardown -----------------------------------------------------------------------------------
 
 # do_teardown removes ONLY what resources.env records, in order container then volume, re-reading the
-# labels first and confirming each removal. Any mismatch or unreadable state leaves the object, reports
-# it and returns non-zero. On full success the record is moved aside so a later create may proceed.
+# labels first and confirming each removal. It holds the lifecycle lock and reads the record ONCE, from a snapshot copy
+# (no field-by-field reads of a file another process could rewrite in between). Any mismatch or unreadable state leaves
+# the object, reports it and returns non-zero. On full success the record is moved aside so a later create may proceed.
+# Only the container (docker rm -f -v, which also removes the anonymous volumes OF THAT container) and the recorded,
+# label-verified VOLUME are ever removed: an anonymous volume that is still present afterwards, a planned volume that was
+# never verified (VOLUME_PLANNED) and any state docker cannot answer for are reported and left.
 do_teardown() {
-  local rc=0 cid vol anon owner nonce st got ctr_gone=1 a
+  local rc=0 cid vol planned anon owner nonce st got ctr_gone=1 a snap k v
+  lock_lifecycle
   if [ ! -f "$REC" ]; then
     say "teardown: nothing recorded"
     return 0
   fi
-  owner="$(rec_get OWNER)"
-  nonce="$(rec_get NONCE)"
-  cid="$(rec_get CONTAINER_ID)"
-  vol="$(rec_get VOLUME)"
-  anon="$(rec_get ANON_VOLUMES)"
+  owner="" nonce="" cid="" vol="" planned="" anon=""
+  snap="$(mktemp "$STATE/resources.snap.XXXXXX")"
+  cp "$REC" "$snap"
+  while IFS='=' read -r k v; do
+    case "$k" in
+      OWNER) owner="$v" ;;
+      NONCE) nonce="$v" ;;
+      CONTAINER_ID) cid="$v" ;;
+      VOLUME) vol="$v" ;;
+      VOLUME_PLANNED) planned="$v" ;;
+      ANON_VOLUMES) anon="$v" ;;
+    esac
+  done <"$snap"
+  rm -f "$snap"
   if [ -n "$cid" ]; then
     st="$(obj_state container "$cid")"
     case "$st" in
@@ -156,15 +195,17 @@ do_teardown() {
   fi
   if [ "$ctr_gone" -eq 1 ]; then
     for a in ${anon//,/ }; do
-      if [ "$(obj_state volume "$a")" = present ]; then
-        docker volume rm "$a" >/dev/null || true
-        if [ "$(obj_state volume "$a")" = absent ]; then
-          say "teardown: recorded anonymous volume $a removed and confirmed gone"
-        else
-          err "teardown: recorded anonymous volume $a is still present"
+      case "$(obj_state volume "$a")" in
+        absent) say "teardown: anonymous volume $a of our container is gone (removed by docker rm -v)" ;;
+        present)
+          err "teardown: anonymous volume $a is still present although docker rm -v removed our container; a volume has no ownership label here, so it is NOT removed: inspect it and remove it by hand if it is ours"
           rc=1
-        fi
-      fi
+          ;;
+        *)
+          err "teardown: cannot tell whether anonymous volume $a exists; leaving it"
+          rc=1
+          ;;
+      esac
     done
     if [ -n "$vol" ]; then
       st="$(obj_state volume "$vol")"
@@ -188,6 +229,19 @@ do_teardown() {
             err "teardown: volume $vol labels do not match the record ($got); leaving it"
             rc=1
           fi
+          ;;
+      esac
+    elif [ -n "$planned" ]; then
+      # create never reached "labels verified": the planned name is never removed by teardown, only reported.
+      case "$(obj_state volume "$planned")" in
+        absent) say "teardown: planned volume $planned was never created" ;;
+        present)
+          err "teardown: planned volume $planned exists but was never recorded as ours (labels not verified); it is NOT removed: inspect it"
+          rc=1
+          ;;
+        *)
+          err "teardown: cannot tell whether planned volume $planned exists; leaving the record"
+          rc=1
           ;;
       esac
     fi
@@ -218,8 +272,9 @@ leave_unknown() {
   exit 5
 }
 
-# create_failed is the ERR trap while create runs after the volume is recorded: any unexpected command
-# failure (an inspect, a pipeline, a record write) goes through the same teardown as an explicit failure.
+# create_failed is the ERR trap while create runs after the plan is recorded: any unexpected command failure (an inspect, a
+# pipeline, a record write) goes through the same teardown as an explicit failure, which removes only what is recorded as
+# ours (a planned but unverified volume is reported, not removed).
 create_failed() {
   local rc="$1" line="$2"
   trap - ERR
@@ -246,43 +301,61 @@ wait_ready() {
 }
 
 cmd_create() {
-  local sfx owner ctr vol pw run_rc=0 id got st mounts rows port line typ name dest found=0 bad=0 anon=""
+  local sfx owner ctr vol pw run_rc=0 id got st mounts rows port typ name dest found=0 bad=0 anon="" names vnames cleft vleft
   command -v docker >/dev/null || die "docker not found"
   command -v openssl >/dev/null || die "openssl not found"
   mkdir -p "$STATE"
+  lock_lifecycle
   if [ -e "$REC" ]; then
     err "refusing to create: $REC already records resources (one owned stack at a time):"
     sed -E 's/^(MOUNTS_JSON)=.*/\1=<elided>/' "$REC" >&2
     exit 2
   fi
-  # Report, never touch, anything left over from an earlier attempt.
-  line="$( { docker ps -a --format '{{.Names}}' | grep '^cdr-4967-' || true; } | tr '\n' ' ')"
-  [ -z "$line" ] || say "NOTICE: pre-existing cdr-4967-* containers (not ours, not touched): $line"
-  line="$( { docker volume ls --format '{{.Name}}' | grep '^cdr-4967-' || true; } | tr '\n' ' ')"
-  [ -z "$line" ] || say "NOTICE: pre-existing cdr-4967-* volumes (not ours, not touched): $line"
+  # (0) Collision protocol. A listing is a REPORT only; if it shows any cdr-4967-* resource at all the script STOPS (exit 4)
+  # and touches nothing: whose they are is the operator's call (ask the human), never a reason to proceed or to clean up.
+  names="$(docker ps -a --format '{{.Names}}')" || die "docker ps failed: cannot report leftovers; touching nothing"
+  vnames="$(docker volume ls --format '{{.Name}}')" || die "docker volume ls failed: cannot report leftovers; touching nothing"
+  cleft="$( { printf '%s\n' "$names" | grep '^cdr-4967-' || true; } | tr '\n' ' ')"
+  vleft="$( { printf '%s\n' "$vnames" | grep '^cdr-4967-' || true; } | tr '\n' ' ')"
+  if [ -n "$cleft$vleft" ]; then
+    err "STOP: cdr-4967-* resources are already present (containers: ${cleft:-none}; volumes: ${vleft:-none}). They are not ours, nothing was created, touched or recorded. Ask the human who owns them before retrying."
+    exit 4
+  fi
 
   sfx="$(openssl rand -hex 4)"
   owner="uzi-run-4967-${RUN}"
   ctr="cdr-4967-${RUN}-${sfx}"
   vol="cdr-4967-${RUN}-${sfx}-data"
 
-  # (1) The volume name must be free.
-  st="$(obj_state volume "$vol")"
-  case "$st" in
-    present)
-      err "collision: volume $vol already exists; touching nothing"
-      exit 4
-      ;;
-    unknown) die "cannot tell whether volume $vol exists; touching nothing" ;;
-  esac
+  # (1) Inspect only the exact planned names: both must be free.
+  for typ in volume container; do
+    name="$vol"
+    [ "$typ" = volume ] || name="$ctr"
+    st="$(obj_state "$typ" "$name")"
+    case "$st" in
+      present)
+        err "collision: $typ $name already exists; touching nothing"
+        exit 4
+        ;;
+      unknown) die "cannot tell whether $typ $name exists; touching nothing" ;;
+    esac
+  done
 
-  # (2) Record the planned names, ALL keys in one atomic write, BEFORE the volume exists: a kill after the
-  # create leaves a record that names it, and teardown on a name that was never created reads "absent".
-  rec_put RUN "$RUN" OWNER "$owner" NONCE "$sfx" VOLUME "$vol" VOLUME_LABELS "cdr.owner=$owner,cdr.nonce=$sfx" \
+  # (2) Record the plan, ALL keys in one atomic write, BEFORE the volume exists. The planned volume name goes in
+  # VOLUME_PLANNED, which teardown never removes: it becomes VOLUME (removable) only after the create succeeded and both
+  # labels were read back as ours.
+  rec_put RUN "$RUN" OWNER "$owner" NONCE "$sfx" VOLUME_PLANNED "$vol" VOLUME_LABELS "cdr.owner=$owner,cdr.nonce=$sfx" \
     CONTAINER_NAME_PLANNED "$ctr" IMAGE "$IMAGE"
   trap 'create_failed $? $LINENO' ERR
   if ! docker volume create --label "cdr.owner=$owner" --label "cdr.nonce=$sfx" "$vol" >/dev/null; then
-    fail_setup "docker volume create failed; tearing down what is recorded"
+    trap - ERR
+    st="$(obj_state volume "$vol")"
+    if [ "$st" = absent ]; then
+      mv "$REC" "$STATE/resources.env.volume-create-failed.$(date +%s)"
+      die "docker volume create failed and $vol does not exist; nothing was created, removed or left recorded"
+    fi
+    err "docker volume create failed and the state of the planned volume $vol is '$st': nothing is removed; the record keeps it only as VOLUME_PLANNED (teardown never removes it)"
+    exit 5
   fi
   # Prove both labels are ours (docker returns an existing same-name volume silently).
   got="$(vol_ident "$vol" 2>/dev/null || true)"
@@ -295,6 +368,7 @@ cmd_create() {
     mv "$REC" "$STATE/resources.env.not-ours.$(date +%s)"
     exit 4
   fi
+  rec_put VOLUME "$vol"
   say "recorded volume $vol (labels confirmed)"
   test_fail after-volume
 
@@ -310,7 +384,7 @@ cmd_create() {
     -p 127.0.0.1::5432 -e POSTGRES_PASSWORD "${shm[@]}" \
     -v "$vol:/var/lib/postgresql" "$IMAGE" \
     -c shared_buffers=128MB -c max_parallel_workers_per_gather=2 -c work_mem=4MB -c jit=off \
-    -c max_parallel_maintenance_workers=0 >/dev/null || run_rc=$?
+    -c max_parallel_maintenance_workers=0 -c "temp_file_limit=$TEMP_LIMIT" >/dev/null || run_rc=$?
   if [ "$run_rc" -ne 0 ]; then
     err "docker run failed (rc=$run_rc)"
     id=""
@@ -400,8 +474,9 @@ cmd_dbs() {
   for db in "${dbs[@]}"; do
     [[ "$db" =~ ^[a-z][a-z0-9_]*$ ]] || die "invalid database name: $db"
     dexec psql -X -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $db" >/dev/null
+    dexec psql -X -U postgres -v ON_ERROR_STOP=1 -c "ALTER DATABASE $db SET temp_file_limit = '$TEMP_LIMIT'" >/dev/null
     dexec psql -X -U postgres -d "$db" -v ON_ERROR_STOP=1 -q <"$ROOT/e2e/test-database-marker.sql" >/dev/null
-    say "created database $db with the test marker"
+    say "created database $db with the test marker and temp_file_limit $TEMP_LIMIT"
   done
 }
 
@@ -449,24 +524,18 @@ cmd_diskcheck() {
   s="$(fs_scratch 2>/dev/null)" || s=""
   read -r ddev dfree dmnt <<<"$d" || true
   read -r sdev sfree smnt <<<"$s" || true
-  # Shared unless shown distinct: from inside a container the two almost always look shared, so
-  # distinct needs the explicit PROTO_FS_DISTINCT=1 from someone who has shown it.
+  # The two filesystems are ALWAYS treated as shared: from inside a container they almost always look shared, the script cannot
+  # prove otherwise, and there is no override (summing the two estimates is the conservative reading). An old PROTO_FS_DISTINCT
+  # in the environment is reported and ignored.
   mode=shared
-  [ "${PROTO_FS_DISTINCT:-0}" != 1 ] || mode=distinct
+  [ -z "${PROTO_FS_DISTINCT:-}" ] || err "PROTO_FS_DISTINCT is no longer supported and is ignored: the thresholds always sum the shared filesystems"
   if [[ "${dfree:-}" =~ ^[0-9]+$ ]] && [[ "${sfree:-}" =~ ^[0-9]+$ ]]; then
-    verdict="$(awk -v de="$de" -v se="$se" -v df="$dfree" -v sf="$sfree" -v mode="$mode" -v res="$RESERVE_GIB" -v floor="$FLOOR_GIB" 'BEGIN {
+    verdict="$(awk -v de="$de" -v se="$se" -v df="$dfree" -v sf="$sfree" -v res="$RESERVE_GIB" -v floor="$FLOOR_GIB" 'BEGIN {
       g = 1024 * 1024 * 1024
-      if (mode == "shared") {
-        need = de + se + res; if (need < floor) need = floor
-        m = (df < sf) ? df : sf
-        ok = (m >= need * g)
-        printf "%s %.3f %.3f", (ok ? "OK" : "FAIL"), need, need
-      } else {
-        nd = de + res; if (nd < floor) nd = floor
-        ns = se + res; if (ns < floor) ns = floor
-        ok = (df >= nd * g && sf >= ns * g)
-        printf "%s %.3f %.3f", (ok ? "OK" : "FAIL"), nd, ns
-      }
+      need = de + se + res; if (need < floor) need = floor
+      m = (df < sf) ? df : sf
+      ok = (m >= need * g)
+      printf "%s %.3f %.3f", (ok ? "OK" : "FAIL"), need, need
     }')"
     read -r verdict thr_d thr_s <<<"$verdict"
   else
@@ -561,8 +630,12 @@ cmd_sample() {
 
 # ---- misc ---------------------------------------------------------------------------------------
 
+# cmd_psql starts every session with the default temp_file_limit unless the caller exports its own PGOPTIONS; a SET inside the
+# session (the measuring scripts) overrides it for that session.
 cmd_psql() {
-  dexec psql -X -U postgres "$@"
+  local cid
+  cid="$(need_cid)"
+  docker exec -i -e "PGOPTIONS=${PGOPTIONS:--c temp_file_limit=$TEMP_LIMIT}" "$cid" psql -X -U postgres "$@"
 }
 
 cmd_status() {

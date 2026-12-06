@@ -6,6 +6,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 P="$HERE/proto.sh"
 CAND="${1:?}"; C="${2:?}"; Z="${3:?}"; PV="${4:?}"; WM="${5:?}"; TFL="${6:?}"; OUTF="${7:?}"
+"$P" diskcheck "m1-explain-$CAND-$C" 7.5 0.2 || exit $?   # fail closed (tears the stack down, exit 3)
 { cat "$HERE/oracle.sql"
   "$P" psql -d proto -v ON_ERROR_STOP=1 -X -At -c "SELECT m1.script('$CAND', '$C', '$Z', 0, '$WM', '0', '$TFL', NULL, '$PV')" \
     | grep -v '^\\o /dev/null' | grep -v '^\\timing' | sed -E 's/^EXECUTE /EXPLAIN (ANALYZE, BUFFERS) EXECUTE /'

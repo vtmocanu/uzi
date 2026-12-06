@@ -13,7 +13,7 @@ SELECT format('| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |', run, provid
        to_char(percentile_cont(0.99) WITHIN GROUP (ORDER BY lat_us) FILTER (WHERE class = 'insert') / 1000, 'FM990.000'),
        to_char(max(lat_us) FILTER (WHERE class = 'insert') / 1000.0, 'FM990.000'),
        count(*) FILTER (WHERE class LIKE 'n0%'), count(*) FILTER (WHERE class LIKE 'unknown%'),
-       count(*) FILTER (WHERE class NOT IN ('insert', 'n0_conflict', 'n0_guard', 'unknown_committed', 'unknown_not_committed')))
+       count(*) FILTER (WHERE class NOT IN ('insert', 'n0_conflict', 'n0_guard', 'unknown_committed', 'unknown_not_committed', 'unknown_unresolved')))
 FROM mb.v_res WHERE run ~ :'runs' GROUP BY run, provider ORDER BY run, provider;
 \echo 'n = 0 split (cause decided afterwards) and kind (designed or natural):'
 SELECT format('| %s | %s | %s | %s | %s | %s | %s |', run, provider, class, kind, count(*),
@@ -38,6 +38,6 @@ SELECT format('| %s | %s | %s | %s | %s | %s | %s | %s (p99 %s, max %s) | %s | %
        to_char(percentile_cont(0.99) WITHIN GROUP (ORDER BY lat_us) FILTER (WHERE class LIKE 'n0%') / 1000, 'FM990.000'),
        to_char(max(lat_us) FILTER (WHERE class LIKE 'n0%') / 1000.0, 'FM990.000'),
        count(*) FILTER (WHERE class LIKE 'unknown%'),
-       count(*) FILTER (WHERE class NOT IN ('insert', 'n0_conflict', 'n0_guard', 'unknown_committed', 'unknown_not_committed')),
-       to_char(max(lat_us) FILTER (WHERE class NOT IN ('insert', 'n0_conflict', 'n0_guard', 'unknown_committed', 'unknown_not_committed')) / 1000.0, 'FM990.000'))
+       count(*) FILTER (WHERE class NOT IN ('insert', 'n0_conflict', 'n0_guard', 'unknown_committed', 'unknown_not_committed', 'unknown_unresolved')),
+       to_char(max(lat_us) FILTER (WHERE class NOT IN ('insert', 'n0_conflict', 'n0_guard', 'unknown_committed', 'unknown_not_committed', 'unknown_unresolved')) / 1000.0, 'FM990.000'))
 FROM mb.v_res WHERE run ~ :'runs' GROUP BY provider ORDER BY provider;

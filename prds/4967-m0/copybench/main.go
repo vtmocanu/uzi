@@ -15,6 +15,8 @@
 //	                     -ret-adaptive -ret-maxfail 50 -ret-allow-none]
 //	copybench retention -dsn D -ret-out FILE [-ret-batch 1000] [-ret-max N] [-ret-cutoff now-24h|RFC3339] [-ret-tables anthropic,codex]
 //	                    [-ret-adaptive] [-ret-maxfail 50] [-ret-allow-none]
+//	both: [-temp-file-limit 5GB]   every session of the driver (copy pool, setup pool, plan loader, lock sampler, retention connection)
+//	                               starts with this temp_file_limit (a startup parameter; the benchmark role is the superuser)
 //
 // Exit status: non-zero when a result file cannot be written or closed, when -target > 0 and fewer inserting copies completed
 // (whatever stopped the run: plan exhausted, attempt cap, time cap), and when a retention loop never committed one batch (unless
@@ -45,6 +47,11 @@ import (
 )
 
 const copyTimeout = 250 * time.Millisecond
+
+// tempFileLimit is the temp_file_limit every session of the driver starts with; set from -temp-file-limit before any connection is made.
+var tempFileLimit = "5GB"
+
+var tempFileLimitRE = regexp.MustCompile(`^[0-9]+(kB|MB|GB|TB)$`)
 
 type item struct {
 	seq                 int
@@ -139,6 +146,10 @@ func extractConst(file, name string) string {
 	return string(m[1])
 }
 
+// classify names the outcome of one statement. A deadline, a cancellation and a transport error (any error that is neither a
+// context error nor a *pgconn.PgError: a closed or reset connection, a lost reply) are UNKNOWN outcomes: the server may have
+// committed the statement before the client lost the answer, so maint_funcs.sql (mb.v_res) settles all three by the stored payload.
+// A *pgconn.PgError carries a known SQLSTATE: the server answered, the statement did not commit, and it is an "error" row.
 func classify(cctx context.Context, err error) (outcome, sqlstate string) {
 	if err == nil {
 		return "ok", ""
@@ -152,7 +163,7 @@ func classify(cctx context.Context, err error) (outcome, sqlstate string) {
 	case errors.As(err, &pe):
 		return "error", pe.Code
 	default:
-		return "error", "client:" + strings.ReplaceAll(fmt.Sprintf("%T", err), " ", "_")
+		return "transport", "client:" + strings.ReplaceAll(fmt.Sprintf("%T", err), " ", "_")
 	}
 }
 
@@ -188,7 +199,12 @@ func main() {
 	retAdaptive := fs.Bool("ret-adaptive", false, "retention: size each table's batch like historyretention.BatchController (start at -ret-batch, halve on 57014, grow back)")
 	retMaxFail := fs.Int("ret-maxfail", 50, "retention: stop after this many failed batches")
 	retAllowNone := fs.Bool("ret-allow-none", false, "retention: do not fail when no batch ever committed, provided every failure was 57014 (for the runs that show that a batch size cannot commit)")
+	tfl := fs.String("temp-file-limit", tempFileLimit, "temp_file_limit of every session of the driver (e.g. 5GB)")
 	must(fs.Parse(os.Args[2:]), "flags")
+	if !tempFileLimitRE.MatchString(*tfl) {
+		must(fmt.Errorf("%q is not a size like 5GB", *tfl), "-temp-file-limit")
+	}
+	tempFileLimit = *tfl
 	if *dsn == "" {
 		must(errors.New("no -dsn and no $PGDSN"), "dsn")
 	}
@@ -233,11 +249,17 @@ func poolFor(ctx context.Context, dsn, app string, n int) (*pgxpool.Pool, error)
 	cfg.MaxConns = int32(n)
 	cfg.MinConns = int32(n)
 	cfg.ConnConfig.RuntimeParams["application_name"] = app
+	cfg.ConnConfig.RuntimeParams["temp_file_limit"] = tempFileLimit
 	return pgxpool.NewWithConfig(ctx, cfg)
 }
 
 func loadPlan(ctx context.Context, dsn, run, provider string) ([]item, error) {
-	conn, err := pgx.Connect(ctx, dsn)
+	cc, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	cc.RuntimeParams["temp_file_limit"] = tempFileLimit
+	conn, err := pgx.ConnectConfig(ctx, cc)
 	if err != nil {
 		return nil, err
 	}
@@ -549,6 +571,7 @@ func lockSampler(ctx context.Context, dsn string, f *tsvFile, period time.Durati
 		return
 	}
 	cfg.RuntimeParams["application_name"] = "sampler"
+	cfg.RuntimeParams["temp_file_limit"] = tempFileLimit
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		f.printf("ERR\tsampler connect: %v\n", err)
@@ -632,6 +655,7 @@ func retentionLoop(ctx context.Context, dsn, retsrc, outPath string, delay, paus
 		return err
 	}
 	cfg.RuntimeParams["application_name"] = "ret"
+	cfg.RuntimeParams["temp_file_limit"] = tempFileLimit
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return err

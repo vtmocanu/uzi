@@ -20,6 +20,12 @@
 #
 # Part C (database proto, MAINT_DB=proto): c-prep, c-trigger, c-retention, c-cascade, c-stats <tag> (see the functions below).
 # Every psql carries -v ON_ERROR_STOP=1. The driver is started only through this script.
+# Guards: every session starts with a temp_file_limit (MAINT_TEMP_FILE_LIMIT, default 5GB, for the psql helper Q and, through the
+# driver's -temp-file-limit, for every copybench connection); a sub-run's phase may SET its own. proto.sh sample only RECORDS peaks, it
+# never stops a workload: the cap and the diskcheck before each phase are the guards. A run tag's outputs are never overwritten or
+# deleted: a second run under the same tag refuses (use another tag or move the files away). Before dispatch the plan's
+# (identity, bucket) pairs and (identity, observed_at) pairs must be unique. The contended sub-runs (s1-chunk, s1w, s2-cascade) end
+# non-zero, verdict FAIL, when the competing pass or DELETE failed or did not overlap the copy window.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -28,7 +34,9 @@ O="$ROOT/.uzi/scratch/4967-proto"
 B="$ROOT/.uzi/scratch/copybench-build"
 BIN="$B/copybench"
 DB="${MAINT_DB:-proto_maint}"   # part C runs with MAINT_DB=proto (the 0.5-scale compared database)
-Q() { "$P" psql -d "$DB" -v ON_ERROR_STOP=1 -X "$@"; }
+TFL="${MAINT_TEMP_FILE_LIMIT:-5GB}"
+[[ "$TFL" =~ ^[0-9]+(kB|MB|GB|TB)$ ]] || { echo "maint_run.sh: MAINT_TEMP_FILE_LIMIT must look like 5GB (got '$TFL')" >&2; exit 1; }
+Q() { PGOPTIONS="-c temp_file_limit=$TFL" "$P" psql -d "$DB" -v ON_ERROR_STOP=1 -X "$@"; }
 step() { printf '== m5 %s\n' "$*" >&2; }
 die() { echo "maint_run.sh: $*" >&2; exit 1; }
 
@@ -50,7 +58,10 @@ require (
 	golang.org/x/text v0.44.0
 )
 EOF
-  (cd "$B" && GOFLAGS=-mod=mod GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOMAXPROCS=2 go build -o copybench .)
+  # The committed api/go.sum is the trust anchor (no GOSUMDB=off, no -mod=mod): the build is offline (GOPROXY=off, module cache) and
+  # fails when a module's checksum is not in it.
+  cp "$ROOT/api/go.sum" "$B/go.sum"
+  (cd "$B" && GOFLAGS=-mod=readonly GOPROXY=off GOTOOLCHAIN=local GOMAXPROCS=2 go build -o copybench .)
   step "built $BIN"
 }
 
@@ -70,6 +81,41 @@ plan() {
   Q -At -c "SELECT mb.make_plan('$run', '$pv', $n, $ids, '$lo', '$hi', $abs, $ce, $ge)"
 }
 
+# fresh <file>...: the outputs of a run tag are never overwritten or deleted by this script: refuse when one exists
+fresh() {
+  local f
+  for f in "$@"; do
+    [ ! -e "$f" ] || die "output $f of this run tag already exists: use another run tag or move it away (nothing is deleted here)"
+  done
+}
+
+# plan_unique <run> <provider>: the plan holds items, its (identity, bucket) pairs are unique and so are its (identity, observed_at)
+# pairs; anything else would let one committed row settle two copies. (make_plan gives every (identity, bucket) one observed_at
+# = bucket + (20 + hash(identity) % 200) s, so the pairs are unique by construction; this checks the plan that is actually there.)
+plan_unique() {
+  local row n nb no
+  row="$(Q -At -F ' ' -c "SELECT count(*), count(DISTINCT (ident, bucket)), count(DISTINCT (ident, observed_at)) FROM mb.plan WHERE run = '$1' AND provider = '$2'")"
+  read -r n nb no <<<"$row"
+  { [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -gt 0 ] && [ "$n" = "${nb:-x}" ] && [ "$n" = "${no:-x}" ]; } ||
+    die "plan $1 $2 is empty or not unique (items / distinct identity+bucket / distinct identity+observed_at: $row)"
+}
+
+# contention_result <run> <provider regex> <blocker_start_ns> <blocker_end_ns> <failures>: prints one TSV line (blocker start and end,
+# copy window start and end, all microseconds since the epoch; overlap yes|no|NA; verdict) and returns non-zero for FAIL: the competing
+# statement or pass failed (failures is not 0), or its [start, end] does not overlap the window of the copies loaded in mb.res.
+contention_result() {
+  local run="$1" pv="$2" bs="$3" be="$4" fails="$5" win cs ce overlap=NA verdict=PASS
+  win="$(Q -At -F ' ' -c "SELECT min(started_us), max(started_us + lat_us) FROM mb.res WHERE run = '$run' AND provider ~ '$pv'")"
+  read -r cs ce <<<"$win"
+  if [[ "${cs:-}" =~ ^[0-9]+$ ]] && [[ "${ce:-}" =~ ^[0-9]+$ ]]; then
+    overlap=no
+    if [ $((bs / 1000)) -lt "$ce" ] && [ $((be / 1000)) -gt "$cs" ]; then overlap=yes; fi
+  fi
+  { [ "$fails" = 0 ] && [ "$overlap" = yes ]; } || verdict=FAIL
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$((bs / 1000))" "$((be / 1000))" "${cs:-NA}" "${ce:-NA}" "$overlap" "$verdict"
+  [ "$verdict" = PASS ]
+}
+
 # lines <file>: the number of lines of a file, without padding
 lines() { wc -l <"$1" | tr -d ' '; }
 
@@ -84,7 +130,8 @@ drive() {
   local run="$1" pv="$2" base attempts n before after
   shift 2
   base="$O/m5-$run-$pv"
-  rm -f "$base.tsv" "$base.locks" "$base.log" "$base.ret"
+  fresh "$base.tsv" "$base.locks" "$base.log" "$base.ret"
+  plan_unique "$run" "$pv"
   local -a extra=()
   case " $* " in *" -retention "*) extra=(-ret-out "$base.ret") ;; esac
   PGDSN="$("$P" dsn "$DB")" "$BIN" copy -run "$run" -provider "$pv" -out "$base.tsv" -locks "$base.locks" \
@@ -204,7 +251,7 @@ ids_of() { # <provider> <where-sql> [limit]: a uuid[] literal of identity ids
 # session per hot identity, each calling m0r.pass for that identity back to back for 15 s: the chunk of every hot identity is replaced
 # almost continuously, the heaviest chunk-replacement load the benchmark can put on a copy).
 cmd_s1_chunk() {
-  local hot="${1:-100}" rate="${2:-60}" run="${S1_RUN:-S1_chunk}" par="${S1_PARALLEL:-0}" pv ids chunk stop items id
+  local hot="${1:-100}" rate="${2:-60}" run="${S1_RUN:-S1_chunk}" par="${S1_PARALLEL:-0}" pv ids chunk stop items id bs be fails passlog cres bad=0
   local -a pids
   "$P" diskcheck m5-s1-chunk 4 0.1
   for pv in anthropic codex; do
@@ -213,7 +260,9 @@ cmd_s1_chunk() {
     items="$(plan "$run" "$pv" 1500 "'$ids'::uuid[]" '56 minutes' '13 minutes')"
     step "S1 $run $pv: $items planned for $hot hot identities, chunk $chunk, parallel=$par"
     stop="$O/m5-$run-$pv.stop"
-    rm -f "$stop" "$O/m5-$run-$pv.pass.log" "$O/m5-$run-$pv.pass.cycles"
+    passlog="$O/m5-$run-$pv.pass.log"
+    fresh "$stop" "$passlog" "$O/m5-$run-$pv.pass.cycles" "$O/m5-$run-$pv.contention"
+    bs="$(date +%s%N)"
     pids=()
     if [ "$par" = 1 ]; then
       for id in $(tr -d '{}' <<<"$ids" | tr ',' ' '); do
@@ -233,18 +282,28 @@ cmd_s1_chunk() {
     sdrive "m5-s1-chunk-$pv" "$run" "$pv" -mode copy -workers 4 -rate "$rate"
     touch "$stop"
     wait "${pids[@]}"
-    grep -c 'FAILED' "$O/m5-$run-$pv.pass.log" || true
+    be="$(date +%s%N)"
     unplan_unused "$run" "$pv" >/dev/null
+    # a failed pass (its psql exited non-zero: the "PASS FAILED" marker line) or a missing pass log fails the sub-run
+    if [ -f "$passlog" ]; then fails="$(grep -c '^PASS FAILED$' "$passlog" || true)"; else fails=NA; fi
+    cres="$(contention_result "$run" "^$pv\$" "$bs" "$be" "$fails")" || bad=1
+    printf '%s\t%s\t%s\tpass_failures=%s\n' "$run" "$pv" "$cres" "$fails" | tee "$O/m5-$run-$pv.contention" >&2
   done
   assert_clean s1-chunk
+  [ "$bad" = 0 ] || die "S1 $run: verdict FAIL (a pass failed, or the passes did not overlap the copy window): see $O/m5-$run-*.contention"
 }
 
 # s2-cascade <victims> [rate=40] [delay=1.2] [first=1] (env S2_MODE=copy|direct, S2_PREFIX=S2, S2_HIST=26 hours of history per identity): per victim a fresh owner of 10 Claude tokens and 10 Codex accounts with 26 hours of history is created;
 # copies for ITS identities (both providers, concurrently) run while the owner is deleted (DELETE FROM users, the FK cascade) after <delay> seconds.
 cmd_s2_cascade() {
-  local pre="${S2_PREFIX:-S2}" mode="${S2_MODE:-copy}" hours="${S2_HIST:-26}" n="${1:?victims}" rate="${2:-40}" delay="${3:-1.2}" first="${4:-1}" k uid hist ia ic t0 t1 rows
+  local pre="${S2_PREFIX:-S2}" mode="${S2_MODE:-copy}" hours="${S2_HIST:-26}" n="${1:?victims}" rate="${2:-40}" delay="${3:-1.2}" first="${4:-1}" k uid hist ia ic t0 t1 rows delrc left cres
   "$P" diskcheck m5-s2-cascade 4 0.1
-  [ "$first" -gt 1 ] || : >"$O/m5-$pre-cascade.tsv"
+  if [ "$first" -gt 1 ]; then
+    [ -e "$O/m5-$pre-cascade.tsv" ] || die "first=$first appends to $O/m5-$pre-cascade.tsv, which does not exist"
+  else
+    fresh "$O/m5-$pre-cascade.tsv"
+    : >"$O/m5-$pre-cascade.tsv"
+  fi
   for k in $(seq "$first" $((first + n - 1))); do
     hist="date_bin(interval '5 minutes', now() - interval '65 minutes', TIMESTAMPTZ '2000-01-01 00:00:00+00')"
     Q -At -c "SELECT mb.mk_identities('victim', 'v$(date +%H%M%S)$k', 1, 10, $hours, $hist)" >/dev/null
@@ -257,18 +316,27 @@ cmd_s2_cascade() {
     # no proto.sh sample here: it waits for the temp_bytes statistic to settle (at least two polls, 2 s) before it starts its command,
     # which would delay the copies past the delete. (No CHECKPOINT and no autovacuum-idle wait is done anywhere in the maintenance timings.)
     drive "${pre}_$k" anthropic -mode "$mode" -workers 2 -rate "$rate" &
-    local pa=$! rca=0 rcc=0
+    local pa=$! rca=0 rcc=0 bad=0
     drive "${pre}_$k" codex -mode "$mode" -workers 2 -rate "$rate" &
     local pc=$!
     sleep "$delay"
     t0="$(date +%s%N)"
-    Q -c "SET application_name = 'cascade'" -c "DELETE FROM users WHERE id = '$uid'" >"$O/m5-$pre-$k.delete.log" 2>&1 || echo "DELETE FAILED" >>"$O/m5-$pre-$k.delete.log"
+    delrc=0
+    Q -c "SET application_name = 'cascade'" -c "DELETE FROM users WHERE id = '$uid'" >"$O/m5-$pre-$k.delete.log" 2>&1 || { delrc=$?; echo "DELETE FAILED" >>"$O/m5-$pre-$k.delete.log"; }
     t1="$(date +%s%N)"
+    # the owner must be gone, else the delete did not do its job whatever psql said
+    left="$(Q -At -c "SELECT count(*) FROM users WHERE id = '$uid'")" || left=NA
+    [ "$left" = 0 ] || delrc=1
     # each background driver is waited on separately: `wait a b` returns only the status of b
     wait "$pa" || rca=$?
     wait "$pc" || rcc=$?
-    printf '%s\t%s\t%s\t%s\t%s\n' "$k" "$uid" "$(( (t1 - t0) / 1000000 ))" "$(( t0 / 1000 ))" "$rows" | tee -a "$O/m5-$pre-cascade.tsv" >&2
+    # the blocker's start and end and the copy window (both providers) are part of the result; FAIL when the DELETE failed or
+    # did not overlap the copies
+    bad=0
+    cres="$(contention_result "${pre}_$k" '.' "$t0" "$t1" "$delrc")" || bad=1
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$k" "$uid" "$(( (t1 - t0) / 1000000 ))" "$(( t0 / 1000 ))" "$rows" "$cres" | tee -a "$O/m5-$pre-cascade.tsv" >&2
     [ "$rca" = 0 ] && [ "$rcc" = 0 ] || die "S2 victim $k: a driver failed (anthropic rc=$rca, codex rc=$rcc)"
+    [ "$bad" = 0 ] || die "S2 victim $k: verdict FAIL (the owner DELETE failed, the owner is still there, or the DELETE did not overlap the copy window): see $O/m5-$pre-cascade.tsv"
   done
   assert_clean s2-cascade
 }
@@ -278,7 +346,7 @@ retention() {
   local run="$1" base
   shift
   base="$O/m5-$run"
-  rm -f "$base.ret" "$base.log"
+  fresh "$base.ret" "$base.log"
   PGDSN="$("$P" dsn "$DB")" "$BIN" retention -ret-out "$base.ret" -retsrc "$ROOT/api/internal/store/history_retention.sql.go" "$@" 2>"$base.log" || { cat "$base.log" >&2; return 1; }
   cat "$base.log" >&2
   load_ret "$run" "$base.ret"
@@ -339,6 +407,7 @@ cmd_s3_run() {
 # c-stats <tag>: HOT / size / tuple counters of the sample tables and the rollup tables (cumulative counters: the report takes deltas)
 cmd_c_stats() {
   local tag="${1:?tag}"
+  fresh "$O/m5-C-stats-$tag.tsv" "$O/m5-C-stats-$tag.txt"
   Q -At -F $'\t' -c "SELECT '$tag', s.schemaname || '.' || s.relname, s.n_tup_ins, s.n_tup_upd, s.n_tup_hot_upd, s.n_tup_del, s.n_live_tup, s.n_dead_tup,
        pg_relation_size(s.relid), pg_indexes_size(s.relid), pg_total_relation_size(s.relid)
      FROM pg_stat_user_tables s
@@ -352,7 +421,6 @@ cmd_c_prep() {
   "$P" diskcheck m5-c-prep 7.5 0.2
   Q -q -f - <"$HERE/maint_funcs.sql" >"$O/m5-C-prep.log" 2>&1
   Q -At -c "SELECT m0.assert_ready()" >>"$O/m5-C-prep.log"
-  rm -f "$O/m5-C-stats-before.txt"
   cmd_c_stats before
 }
 
@@ -418,6 +486,7 @@ cmd_c_cascade() {
 cmd_c_chunks() {
   local reps="${1:-10}" tag="${C_CHUNKS_TAG:-}" worst="${C_CHUNKS_WORST:-1}" wid wchunk tchunk pv id i out ms
   "$P" diskcheck m5-c-chunks 4 0.1
+  fresh "$O/m5-C-chunks$tag.tsv" "$O/m5-C-chunks$tag.txt"
   : >"$O/m5-C-chunks$tag.tsv"
   : >"$O/m5-C-chunks$tag.txt"
   if [ "$worst" = 1 ]; then
@@ -453,7 +522,7 @@ cmd_c_chunks() {
 # the chunk start to 65 minutes before now, about 265 rows each) are created; copies for exactly those accounts run while one session per account
 # calls m0r.pass for that account's chunk back to back. The fixture's owner is deleted afterwards. Codex only.
 cmd_s1w() {
-  local bh="${1:?B-hour}" n="${2:-10}" rate="${3:-40}" ids chunk items id run="${S1W_RUN:-S1w_chunk}"
+  local bh="${1:?B-hour}" n="${2:-10}" rate="${3:-40}" ids chunk items id run="${S1W_RUN:-S1w_chunk}" bs be fails passlog cres bad=0
   local -a pids
   "$P" diskcheck m5-s1w 4 0.1
   Q -c "UPDATE mb.ident SET kind = 'worst_done' WHERE kind = 'worst'" >/dev/null
@@ -464,6 +533,9 @@ cmd_s1w() {
   step "S1w: $(Q -At -c "SELECT count(*) || ' raw rows, ' || count(*) FILTER (WHERE bucket_start >= '$chunk') || ' of them in the current chunk' FROM codex_usage_samples WHERE provider_account_id = ANY ('$ids'::uuid[])")"
   items="$(plan "$run" codex 400 "'$ids'::uuid[]" '56 minutes' '13 minutes')"
   step "S1w codex: $items copies planned for $n worst-case accounts, chunk $chunk"
+  passlog="$O/m5-$run-codex.pass.log"
+  fresh "$passlog" "$O/m5-$run-codex.contention"
+  bs="$(date +%s%N)"
   pids=()
   for id in $(tr -d '{}' <<<"$ids" | tr ',' ' '); do
     Q -c "SET application_name = 'pass'" -c "DO \$\$ DECLARE t timestamptz := clock_timestamp() + interval '25 seconds'; BEGIN WHILE clock_timestamp() < t LOOP CALL m0r.pass('codex', '$chunk'::timestamptz, ARRAY['$id']::uuid[]); END LOOP; END \$\$" >>"$O/m5-$run-codex.pass.log" 2>&1 || echo "PASS FAILED" >>"$O/m5-$run-codex.pass.log" &
@@ -472,13 +544,17 @@ cmd_s1w() {
   sleep 1
   sdrive m5-s1w-codex "$run" codex -mode copy -workers 4 -rate "$rate"
   wait "${pids[@]}"
-  grep -c 'FAILED' "$O/m5-$run-codex.pass.log" || true
+  be="$(date +%s%N)"
   unplan_unused "$run" codex >/dev/null
+  if [ -f "$passlog" ]; then fails="$(grep -c '^PASS FAILED$' "$passlog" || true)"; else fails=NA; fi
+  cres="$(contention_result "$run" '^codex$' "$bs" "$be" "$fails")" || bad=1
+  printf '%s\tcodex\t%s\tpass_failures=%s\n' "$run" "$cres" "$fails" | tee "$O/m5-$run-codex.contention" >&2
   # settle every copy against the rows BEFORE the fixture is deleted
   Q -c "INSERT INTO mb.settled (run, provider, seq, bucket_row, payload_match) SELECT run, provider, seq, bucket_row, payload_match FROM mb.v_res WHERE run = '$run' ON CONFLICT DO NOTHING" >/dev/null
   Q -c "DELETE FROM users WHERE id = (SELECT user_id FROM mb.ident WHERE kind = 'worst' ORDER BY n DESC LIMIT 1)" >/dev/null
   Q -c "UPDATE mb.ident SET kind = 'worst_done' WHERE kind = 'worst'" >/dev/null
   assert_clean s1w
+  [ "$bad" = 0 ] || die "S1w $run: verdict FAIL (a pass failed, or the passes did not overlap the copy window): see $O/m5-$run-codex.contention"
 }
 
 cmd_report() {
