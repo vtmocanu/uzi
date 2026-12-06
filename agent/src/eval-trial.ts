@@ -41,7 +41,7 @@ export function validateEvalClaim(claim: ClaimResponse): void {
   if (!trial || typeof trial.base_sha !== "string" || !/^[a-f0-9]{40}$/.test(trial.base_sha) ||
       !Number.isFinite(deadline) ||
       deadline - Date.now() > 2_147_483_647 ||
-      !Number.isSafeInteger(claim.claim_generation) || claim.claim_generation !== 1 ||
+      !Number.isSafeInteger(claim.claim_generation) || (claim.claim_generation ?? 0) < 1 ||
       claim.secrets?.forge_pat !== "" || typeof claim.secrets.forge_fetch_pat !== "string" ||
       !claim.secrets.forge_fetch_pat.trim() || !claim.repo?.clone_url ||
       claim.issue_iid != null || claim.session_id != null ||
