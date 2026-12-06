@@ -328,6 +328,28 @@ describe("Codex in-permit milestone (#5042, T16)", () => {
     }
   });
 
+  it("a GitHub overlay milestone with a closing commit stays held when the secret scan is untrusted, and adds no second scan", async () => {
+    advanceWorkflow("base");
+    const g = git as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    const real = g.secretScanCheckpointRange!.bind(git);
+    let scans = 0;
+    g.secretScanCheckpointRange = async () => { scans++; return { findings: [], trusted: false }; };
+    try {
+      await scenario({ claim: githubRepo(), github: true, tickRig: true }, async (s) => {
+        const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+        advanceWorkflow("advanced");
+        await s.ctx.checkpoint!({ reap: true, progress });
+        assert.deepEqual(s.uploads, [], "the closing commit is held, never uploaded under an overlay");
+        assert.ok(!s.f.closingDirective.uploadedTips.includes(sha));
+        // The one scan is the checkpoint's own remediation-hold judgement, as before #5042; the closing check adds none.
+        assert.equal(scans, 1, "the overlay publish runs no secret scan, so the closing check adds none");
+        assert.equal(lines(await s.feed(), /checkpoint publish withheld: closing_directive/).length, 1);
+      });
+    } finally {
+      g.secretScanCheckpointRange = real;
+    }
+  });
+
   it("a flagged milestone is deferred out of the permit with no proof work in it, and the next tick holds it", async () => {
     advanceWorkflow("base");
     const permit = { now: false };

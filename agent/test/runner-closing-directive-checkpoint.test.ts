@@ -98,6 +98,33 @@ describe("closing directive flagged before the first routine checkpoint publish 
     });
   });
 
+  it("T5c: a consumer entry that defers (surviving tick process) still ends the outstanding offer, so the next tick lifts as exhausted", async () => {
+    let alive = false;
+    await scenario({ tickRig: true, hooks: { tickSpawn: { groupAlive: () => alive } } }, async (s) => {
+      const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+      for (let i = 0; i < 2; i++) {
+        s.elapse();
+        assert.equal(await s.tick(), "closing_directive_pending");
+        assert.equal((await s.midRun()).action, "remediate");
+      }
+      assert.equal(s.f.closingDirective.attempts, 2);
+      assert.equal((s.f.closingDirective as { offerOutstanding?: boolean }).offerOutstanding, true, "the second turn is outstanding");
+      s.elapse();
+      assert.equal(await s.tick(), "closing_directive_pending", "the outstanding turn is held, re-arming the trigger");
+      // The next mid-run entry returns early: a tick process survives. It still ends the outstanding offer.
+      s.f.survivingTickGroups = [{ pgid: 424_242, identity: undefined, killConfirmed: true }];
+      alive = true;
+      assert.equal((await s.midRun()).action, "proceed");
+      assert.ok(s.f.closingDirective.trigger, "the deferral keeps the trigger");
+      assert.equal((s.f.closingDirective as { offerOutstanding?: boolean }).offerOutstanding, false, "the early return still cleared the outstanding offer");
+      alive = false;
+      s.f.survivingTickGroups = [];
+      s.elapse();
+      assert.equal(await s.tick(), "published", "no offer is outstanding: the exhausted withholding is lifted");
+      assert.deepEqual(s.uploads, [sha]);
+    });
+  });
+
   it("T5b: a reword turn handed over at the done gate with no prior hold reports through the publish-outcome path, and a confirmed checkpoint then reports recovery", async () => {
     await scenario({}, async (s) => {
       const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));

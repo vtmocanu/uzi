@@ -128,7 +128,13 @@ export async function scenario(opts: Options, body: (s: Scene) => Promise<void>)
           assert.ok(flight, "flight captured");
           const f = flight;
           const feed = async (): Promise<string[]> => {
-            await f.batcher.flush();
+            // flush() returns at once while the batcher's periodic send is in flight and leaves anything emitted
+            // after that send started unsent, so under load a fresh line could be missing. flushOwnedMessages joins
+            // the in-flight send first, then sends the rest; it reports whether nothing was left buffered.
+            for (let i = 0; i < 20; i++) {
+              const owned = (f.batcher as unknown as { flushOwnedMessages: (signal: AbortSignal) => Promise<boolean> }).flushOwnedMessages;
+              if (await owned.call(f.batcher, new AbortController().signal)) break;
+            }
             return api.messages(f.runId).filter((m) => m.kind === "status" && m.agent === "worker").map((m) => String(m.payload.text));
           };
           await body({

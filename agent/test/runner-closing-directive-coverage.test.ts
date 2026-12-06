@@ -120,6 +120,7 @@ describe("rewritten published tip, completed finalize, precedence and owed pins 
     for (const seam of ["midRun", "done"] as const) {
       it(`${seam}: the scope's own timer expiring mid-read is closing:unread and a deferral, never a failure`, async () => {
         const real = g().packFloorFor!.bind(git);
+        const realTracking = g().trackingTip!.bind(git);
         try {
           await scenario({ tickRig: true }, async (s) => {
             const sha = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
@@ -127,13 +128,18 @@ describe("rewritten published tip, completed finalize, precedence and owed pins 
             assert.equal(await s.tick(), "closing_directive_pending");
             // The read budget (computed first) is generous; the scope's own timer (read next) is 30 ms, so the
             // read outlives that timer while its own deadline is far off, then reaches git inside the aborted scope.
+            // The seam reads the budget right after its tracking-tip check, so the counting starts there: an
+            // earlier read at the done seam must not consume the generous first value.
             let reads = 0;
+            let armed = false;
             Object.defineProperty((s.r as unknown as { checkpointTestHooks: object }).checkpointTestHooks, "scanDeadlineMs", {
-              configurable: true, get: () => (reads++ === 0 ? 60_000 : 30),
+              configurable: true, get: () => (!armed ? 60_000 : reads++ === 0 ? 60_000 : 30),
             });
+            g().trackingTip = async (...a) => { const t = await realTracking(...a); reads = 0; armed = true; return t; };
             g().packFloorFor = async (...a) => { await sleep(150); return real(...a); };
             const d = await s[seam]();
             g().packFloorFor = real;
+            g().trackingTip = realTracking;
             assert.equal(d.action, "proceed");
             assert.equal(s.f.closingDirective.attempts, 0);
             assert.ok(s.f.closingDirective.trigger, "a deferral keeps the trigger");
@@ -142,6 +148,7 @@ describe("rewritten published tip, completed finalize, precedence and owed pins 
           });
         } finally {
           g().packFloorFor = real;
+          g().trackingTip = realTracking;
         }
       });
     }

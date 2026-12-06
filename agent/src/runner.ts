@@ -17541,8 +17541,9 @@ export class RunRunner {
                 // Never past the checkpoint's own soft deadline (a Codex permit's 10 s budget).
                 deadlineAt: Math.min(Date.now() + this.scanDeadlineMs(), checkpointSoft?.deadlineAt ?? Infinity),
                 // A hold skips the publish and with it its secret discovery scan. When the publish would have
-                // run that scan (no resolved overlay), run it first: a block wins over the closing hold.
-                ...(typeof overlay === "function" || overlay === undefined
+                // run that scan (no overlay at all), run it first: a block wins over the closing hold. An overlay
+                // publish never runs the scan, so a pre-scan there would be unused and only latch nothing.
+                ...(overlay === undefined
                   ? {
                       secretFirst: async () => {
                         preScanned = await this.scanCheckpointForPublish(flight, barePath, runnerClone.branch, opts.scanScope);
