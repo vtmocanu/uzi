@@ -349,11 +349,33 @@ func detailElements(v cardView) []slack.MixedElement {
 func budgetText(v cardView) string {
 	switch {
 	case v.BudgetUsedMin != nil && v.BudgetTotalMin != nil:
-		return fmt.Sprintf("%d of %d min budget used", *v.BudgetUsedMin, *v.BudgetTotalMin)
+		return fmt.Sprintf("%s of %s budget used", budgetMinutes(*v.BudgetUsedMin), budgetMinutes(*v.BudgetTotalMin))
 	case v.BudgetUsedMin != nil:
-		return fmt.Sprintf("%d min used", *v.BudgetUsedMin)
+		return budgetMinutes(*v.BudgetUsedMin) + " used"
 	}
 	return ""
+}
+
+func budgetMinutes(m int) string { return budgetDuration(time.Duration(m) * time.Minute) }
+
+// budgetDuration renders a budget span in the web's budget vocabulary
+// (web/src/lib/budget.ts formatBudgetDuration): at most two units, a space between them, a zero
+// lower unit dropped, floored to the minute: "45m", "1h", "10h 28m", "1d", "2d 4h". Below one
+// minute, and for a negative span, it is "0m".
+func budgetDuration(d time.Duration) string {
+	m := max(int64(d/time.Minute), 0)
+	days, hours, mins := m/(24*60), m%(24*60)/60, m%60
+	switch {
+	case days > 0 && hours > 0:
+		return fmt.Sprintf("%dd %dh", days, hours)
+	case days > 0:
+		return fmt.Sprintf("%dd", days)
+	case hours > 0 && mins > 0:
+		return fmt.Sprintf("%dh %dm", hours, mins)
+	case hours > 0:
+		return fmt.Sprintf("%dh", hours)
+	}
+	return fmt.Sprintf("%dm", mins)
 }
 
 // engineText is "Claude · model", "Claude · model (configured)", the harness alone, or the model

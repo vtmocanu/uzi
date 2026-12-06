@@ -236,7 +236,7 @@ func TestCardCompactProperty(t *testing.T) {
 				}
 			}
 			all := emittedText(t, compact).all()
-			for _, banned := range []string{"⏱ Started", "budget used", "min used", "🤖", "🔢", "💲"} {
+			for _, banned := range []string{"⏱ Started", "budget used", "🤖", "🔢", "💲"} {
 				if strings.Contains(all, banned) {
 					t.Fatalf("a compact card carries %q: %s", banned, all)
 				}
@@ -657,7 +657,7 @@ func TestPrefsHealthCardOnlyCompactCardStillShowsTheFlag(t *testing.T) {
 			if !strings.Contains(health, "⚠️ stalled") {
 				t.Fatalf("the flag must sit inside the card_health block: %q", health)
 			}
-			r.wantNotCard("compact", "Last activity", "Wiring the attempt counter", "min budget used")
+			r.wantNotCard("compact", "Last activity", "Wiring the attempt counter", "budget used")
 			if r.n.holdsNudge(r.id) {
 				t.Fatal("a held-back nudge must not be kept for a relink")
 			}

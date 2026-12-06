@@ -106,8 +106,8 @@ func TestCardExtendExampleOne(t *testing.T) {
 	if btns[ActionCardExtend] == nil || btns[ActionCardExtend].Text.Text != "Extend 1 h" || btns[ActionCardCancel] == nil || len(btns) != 2 {
 		t.Fatalf("a run 10 minutes from its deadline must offer Extend 1 h and Cancel run, got %+v", btns)
 	}
-	if all := emittedText(t, e.rootBlocks()).all(); !strings.Contains(all, "of 120 min budget used") {
-		t.Fatalf("the first card must show the 120 min budget: %q", all)
+	if all := emittedText(t, e.rootBlocks()).all(); !strings.Contains(all, "of 2h budget used") {
+		t.Fatalf("the first card must show the 2h budget: %q", all)
 	}
 	snap := decodeExtend(t, e.id, btns[ActionCardExtend].Value)
 	if snap.Mode != workersvc.CardExtendModeActive || snap.Secs != 3600 || snap.Ext != 0 || !snap.StartedAt.Equal(e.rc().StartedAt.Time) {
@@ -130,8 +130,8 @@ func TestCardExtendExampleOne(t *testing.T) {
 	if got := e.fp.prios[before]; got != PriorityDecision {
 		t.Fatalf("the refreshed card was served at priority %v, want PriorityDecision (%v)", got, PriorityDecision)
 	}
-	if all := emittedText(t, e.rootBlocks()).all(); !strings.Contains(all, "of 180 min budget used") || strings.Contains(all, "of 120 min budget used") {
-		t.Fatalf("the refreshed card must show the new 180 min budget: %q", all)
+	if all := emittedText(t, e.rootBlocks()).all(); !strings.Contains(all, "of 3h budget used") || strings.Contains(all, "of 2h budget used") {
+		t.Fatalf("the refreshed card must show the new 3h budget: %q", all)
 	}
 	btns = e.buttons()
 	if btns[ActionCardExtend] != nil || btns[ActionCardCancel] == nil || len(btns) != 1 {
