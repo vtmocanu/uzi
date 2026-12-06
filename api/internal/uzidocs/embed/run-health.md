@@ -356,8 +356,8 @@ directive`
   proceeds.
 - **Unchanged.** The publication-time guard still refuses a non-closing delivery whose
   outgoing history contains a closing directive. Checkpoint refs do not close issues.
-- **Known limit.** A Codex milestone published inside a permit (GitHub, with an overlay
-  and no secret variables) is not checked, and its commits fall below the floor once
+- **Known limit.** A Codex milestone published inside a permit (GitHub, with an overlay,
+  no secret variables and within the scan budget) is not checked, and its commits fall below the floor once
   published, so no notice appears for them; the guard still applies at delivery.
   Worker-owned rewording is tracked in [#5055](https://github.com/vtmocanu/uzi/issues/5055).
 
