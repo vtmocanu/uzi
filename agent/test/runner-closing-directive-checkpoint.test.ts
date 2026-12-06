@@ -105,6 +105,43 @@ describe("closing keyword notice on a checkpoint candidate (#5042)", () => {
     });
   });
 
+  it("two ticks whose publish is skipped (no attempted tip) re-detect the same hit set and post exactly one notice", async () => {
+    await scenario({ tickRig: true, publish: () => ({ ok: true, body: { published: false, skipped: "fixture" } }) }, async (s) => {
+      const tree = s.ctx.worktreePath;
+      const sha = commitMsg(tree, "a.txt", CLOSING(s.iid));
+      const counter = countScan();
+      try {
+        s.elapse();
+        await s.tick();
+        s.elapse();
+        await s.tick();
+        assert.equal(s.uploads.length, 2, "both ticks offered the same candidate");
+        assert.ok(counter.calls() >= 2, "the second tick scanned the same hit set again");
+      } finally {
+        counter.restore();
+      }
+      const notices = lines(await s.feed(), NOTICE);
+      assert.equal(notices.length, 1, JSON.stringify(notices));
+      assert.ok(notices[0]!.includes(sha));
+    });
+  });
+
+  it("after a confirmed publish of closing commit A, a later hit C is reported without A", async () => {
+    await scenario({ tickRig: true }, async (s) => {
+      const a = commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
+      s.elapse();
+      assert.equal(await s.tick(), "published");
+      const c = commitMsg(s.ctx.worktreePath, "c.txt", CLOSING(s.iid));
+      s.elapse();
+      assert.equal(await s.tick(), "published");
+      const notices = lines(await s.feed(), NOTICE);
+      assert.equal(notices.length, 2, JSON.stringify(notices));
+      assert.ok(notices[0]!.includes(a));
+      assert.ok(notices[1]!.includes(c), "the later notice names C");
+      assert.ok(!notices[1]!.includes(a), "the later notice does not name the published A");
+    });
+  });
+
   it("a repeat tick on the same unpublished hit set posts no second notice; a new hit posts another", async () => {
     let confirm = false;
     await scenario({ tickRig: true, publish: () => (confirm ? CONFIRMED : { ok: false, httpStatus: 503 }) }, async (s) => {

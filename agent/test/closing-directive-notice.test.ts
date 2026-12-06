@@ -11,7 +11,7 @@ describe("closingNoticeLine", () => {
     assert.ok(text.includes(sha(1)) && text.includes(sha(2)));
     assert.match(text, /2 commit\(s\)/);
     assert.match(text, /closing keyword for the source issue/);
-    assert.match(text, /guard still applies/);
+    assert.match(text, /publication-time guard refuses a non-closing delivery whose outgoing history contains a closing directive$/);
     assert.doesNotMatch(text, /reword|upload|publish/i);
     assert.doesNotMatch(text, /and \d+ more/);
   });
@@ -22,7 +22,7 @@ describe("closingNoticeLine", () => {
     for (const s of shas.slice(0, 10)) assert.ok(text.includes(s));
     assert.ok(!text.includes(shas[10]!));
     assert.match(text, /11 commit\(s\)/);
-    assert.match(text, /and 1 more;/);
+    assert.match(text, /and 1 more; the publication-time guard/);
   });
 
   it("throws on an empty list and on anything that is not a 40-hex SHA", () => {

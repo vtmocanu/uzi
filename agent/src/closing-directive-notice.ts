@@ -11,5 +11,5 @@ export function closingNoticeLine(shas: readonly string[]): string {
   }
   const n = shas.length;
   const more = n > SHOWN ? ` and ${n - SHOWN} more` : "";
-  return `new commit messages in the checkpoint candidate carry a closing keyword for the source issue: ${n} commit(s): ${shas.slice(0, SHOWN).join(", ")}${more}; the publication-time closing-directive guard still applies`;
+  return `new commit messages in the checkpoint candidate carry a closing keyword for the source issue: ${n} commit(s): ${shas.slice(0, SHOWN).join(", ")}${more}; the publication-time guard refuses a non-closing delivery whose outgoing history contains a closing directive`;
 }

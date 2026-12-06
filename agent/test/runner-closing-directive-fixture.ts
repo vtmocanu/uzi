@@ -7,10 +7,8 @@ import path from "node:path";
 import { AsyncResource } from "node:async_hooks";
 import type { Readable } from "node:stream";
 import type { RunContext } from "../src/executor.js";
-import type { RunRunner } from "../src/runner.js";
-import { api, client, fakeGitHub, fakeGitlab, git, gitlabClaim, runnerWith } from "./runner-harness.js";
+import { api, client, fakeGitHub, fakeGitlab, gitlabClaim, runnerWith } from "./runner-harness.js";
 import { hermeticGitEnv } from "./helpers.js";
-import { followSuccessfulPush } from "./publication-fixture.js";
 import type { CodexExecutionSafety } from "../src/harness.js";
 import type { Logger } from "../src/log.js";
 
@@ -37,17 +35,13 @@ export type Flight = Record<string, unknown> & {
   barePath: string;
   batcher: { flush: () => Promise<void> };
   steering: { markCancelled: () => void };
-  closingNoticeKeys?: Set<string>;
 };
 export type Decision = { action: string; followUp?: string };
 
 export interface Scene {
   ctx: RunContext;
   f: Flight;
-  r: RunRunner;
   iid: number;
-  claim: ReturnType<typeof gitlabClaim>;
-  clock: { t: number };
   /** Every tip the run uploaded, in order. */
   uploads: string[];
   /** Worker status lines on the run feed so far. */
@@ -56,13 +50,8 @@ export interface Scene {
   tick: () => Promise<string>;
   done: () => Promise<Decision>;
   midRun: () => Promise<Decision>;
-  routine: () => Promise<void>;
   /** Advance the fake clock past the checkpoint interval. */
   elapse: (ms?: number) => void;
-  /** Fields merged into the executor's result when the body returns. */
-  result: Record<string, unknown>;
-  /** End the executor by throwing `error` once the body returns (a limit park, a credential switch, a shutdown). */
-  endWith: (error: unknown) => void;
 }
 
 let nextIid = 5_042_000;
@@ -73,14 +62,6 @@ export interface Options {
   publish?: (n: number, tip: string) => unknown;
   /** Wait for the run to end; otherwise the test body's own outcome is returned. */
   tickRig?: boolean;
-  /** Reuse an issue number (a second run on the same branch). */
-  iid?: number;
-  /** Extra checkpoint test hooks. */
-  hooks?: Record<string, unknown>;
-  /** Fields merged into the executor's result (e.g. a declared `nonClosing`). */
-  result?: Record<string, unknown>;
-  /** Let the fake forge follow the finalize push, so a clean run reaches `completed`. */
-  follow?: boolean;
   /** A Codex-style execution safety on the executor (checkpoint permits). */
   safety?: CodexExecutionSafety;
   /** Use the fake GitHub client (a GitHub claim must be passed in `claim`). */
@@ -93,7 +74,7 @@ export const CONFIRMED = { ok: true, body: { published: true, ref: "refs/uzi-che
 
 /** Drives one run: the body runs inside the executor's turn, after the flight is captured. */
 export async function scenario(opts: Options, body: (s: Scene) => Promise<void>): Promise<{ runId: string; iid: number; status: string | undefined; uploads: string[] }> {
-  const iid = opts.iid ?? nextIid++;
+  const iid = nextIid++;
   const uploads: string[] = [];
   client.publishCheckpoint = async (_id, tip, pack: Readable) => {
     for await (const _chunk of pack) { /* drain the real producer */ }
@@ -106,12 +87,9 @@ export async function scenario(opts: Options, body: (s: Scene) => Promise<void>)
   const outcomes: string[] = [];
   const waiters: Array<(o: string) => void> = [];
   let failure: unknown;
-  let ending: unknown;
   let flight: Flight | undefined;
-  const { gitlab, pr } = fakeGitlab();
-  if (opts.follow) followSuccessfulPush(git, pr, true);
+  const { gitlab } = fakeGitlab();
   const { github } = fakeGitHub();
-  const result: Record<string, unknown> = { ...opts.result };
   const claim = gitlabClaim(iid, opts.claim ?? {});
   const runner = runnerWith(() => ({
     executor: {
@@ -133,7 +111,7 @@ export async function scenario(opts: Options, body: (s: Scene) => Promise<void>)
             return api.messages(f.runId).filter((m) => m.kind === "status" && m.agent === "worker").map((m) => String(m.payload.text));
           };
           await body({
-            ctx, f, r: runner, iid, claim, clock, uploads, feed,
+            ctx, f, iid, uploads, feed,
             tick: () => {
               assert.ok(tickCb, "the tick timer is armed");
               const next = new Promise<string>((resolve) => waiters.push(resolve));
@@ -142,17 +120,13 @@ export async function scenario(opts: Options, body: (s: Scene) => Promise<void>)
             },
             done: async () => (await ctx.secretRemediationGate!()) as Decision,
             midRun: async () => (await ctx.midRunSecretRemediation!()) as Decision,
-            routine: async () => { await ctx.checkpoint!({ reap: false }); },
             elapse: (ms = INTERVAL_MS + 1) => { clock.t += ms; },
-            result,
-            endWith: (error) => { ending = error; },
           });
         } catch (e) {
           failure = e;
           throw e;
         }
-        if (ending !== undefined) throw ending;
-        return { branch: ctx.branch, ...result };
+        return { branch: ctx.branch };
       },
       ...(opts.safety ? { safety: opts.safety } : {}),
     },
@@ -165,7 +139,6 @@ export async function scenario(opts: Options, body: (s: Scene) => Promise<void>)
       ...(opts.tickRig
         ? { onTickOutcome: (o: string) => { outcomes.push(o); waiters.shift()?.(o); } }
         : {}),
-      ...opts.hooks,
     },
     ...(opts.tickRig
       ? {

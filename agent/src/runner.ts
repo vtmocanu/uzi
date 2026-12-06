@@ -3740,8 +3740,6 @@ export interface CheckpointTestHooks {
   afterCheckpointScan?: (ctx: { barePath: string; branch: string; range: CheckpointRange }) => Promise<void>;
   /** Fires right after the done/resume remediation gate's range scan resolves, before any state write. */
   afterRemediationGateScan?: () => void | Promise<void>;
-  /** issue #5042: fires after the closing-directive notice check of a checkpoint, before the overlay and the pinned scan. */
-  afterClosingNotice?: () => void | Promise<void>;
   /** Rewrite / observe the tick's child processes (see TickSpawnerTestHooks). */
   tickSpawn?: TickSpawnerTestHooks;
   /** Observe every tick's outcome class (the same value logged as "mid-turn checkpoint tick"). */
@@ -17498,7 +17496,6 @@ export class RunRunner {
             }
             runLog.warn("closing-directive notice check failed", { run_id: runId, error: errMessage(error) });
           }
-          await this.checkpointTestHooks?.afterClosingNotice?.();
         }
         checkpointSteps?.enter("checkpoint_overlay");
         // Resolve the GitHub overlay context after the candidate is in the
