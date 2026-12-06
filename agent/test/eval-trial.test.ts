@@ -3,12 +3,12 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { describe, test } from "node:test";
+import { describe, test, type TestContext } from "node:test";
 import { WorkerClient } from "../src/client.js";
 import { EVAL_ARTIFACT_LIMIT, EvalTrialError, evalPublicationScanProof, validateEvalClaim } from "../src/eval-trial.js";
 import { LeadConfigReporter } from "../src/lead-config-report.js";
 import { LimitReachedError } from "../src/limit.js";
-import { GitCache, gitBasicCredential, gitEnv } from "../src/git.js";
+import { GitCache, RecoveryDeadlineExhaustedError, gitBasicCredential, gitEnv } from "../src/git.js";
 import type { ClaimResponse } from "../src/protocol.js";
 import { deriveCloneKey } from "../src/run-kind.js";
 import { makeFixture } from "./fixture-repo.js";
@@ -381,6 +381,7 @@ describe("eval worker delivery", () => {
   let observeArtifactUpload: (() => void) | undefined;
   let onArtifactRequest: (() => void) | undefined;
   let leadConfigResponse: ((call: Request) => Promise<Response>) | undefined;
+  let stateGate: ((call: Request) => Promise<void>) | undefined;
   installHarness({
     fetch: async (url, init) => {
       const call = new Request(url, init);
@@ -393,6 +394,7 @@ describe("eval worker delivery", () => {
         return new Response(null, { status: 204 });
       }
       if (refuseMessages && path.endsWith("/messages")) return new Response(null, { status: 503 });
+      if (stateGate && path.endsWith("/state")) await stateGate(call.clone());
       return fetch(url, init);
     },
   });
@@ -512,6 +514,142 @@ describe("eval worker delivery", () => {
     await git.withBareLock(bare, async () => {
       assert.equal(fs.existsSync(bare), false, "the expired waiter must not initialize the cache");
     });
+  });
+
+  /** Issue #5059: route the eval clone operation (the only withRecoveryOperation call whose deadline is the claim's
+   *  wall) through a trigger that aborts its scope with RecoveryDeadlineExhaustedError on demand, as its own deadline
+   *  timer would. Every other call, nested ones included, passes through unchanged. */
+  const evalCloneScope = (t: TestContext, claim: ClaimResponse) => {
+    const wall = Date.parse(claim.eval_trial!.wall_deadline_at);
+    const trigger = new AbortController();
+    const seen: { signal?: AbortSignal; scope?: AbortSignal } = {};
+    const original = git.withRecoveryOperation as (...args: unknown[]) => Promise<unknown>;
+    t.mock.method(git, "withRecoveryOperation", function (this: GitCache, signal: AbortSignal, deadline: number,
+      action: (scope: AbortSignal) => Promise<unknown>, ...rest: unknown[]) {
+      if (deadline !== wall) return original.call(this, signal, deadline, action, ...rest);
+      seen.signal = signal;
+      return original.call(this, AbortSignal.any([signal, trigger.signal]), deadline, (scope: AbortSignal) => {
+        seen.scope = scope;
+        return action(scope);
+      }, ...rest);
+    } as never);
+    return { trigger, seen, wall };
+  };
+  const settledBefore = (run: Promise<unknown>, barrier: string) =>
+    run.then(() => { throw new Error(`execute settled before ${barrier}`); });
+
+  test("eval clone operation's own deadline under the bare-lock wait reports wall_exceeded (#5059)", async t => {
+    const bare = git.barePathFor(fx.originPath);
+    const base = inspectGit(fx.originPath, "rev-parse", "HEAD");
+    let markHeld!: () => void;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { markHeld = resolve; });
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const holder = git.withBareLock(bare, async () => {
+      markHeld();
+      await released;
+    });
+    await held;
+    const prepare = t.mock.method(git, "ensureEvalBase");
+    const execute = t.mock.fn(async (ctx: { branch: string }) => ({ branch: ctx.branch }));
+    const claim = trialClaim(base);
+    const { trigger, seen, wall } = evalCloneScope(t, claim);
+    let markQueued!: () => void;
+    const queued = new Promise<void>(resolve => { markQueued = resolve; });
+    const withLock = (git as unknown as { withLock: (...args: unknown[]) => Promise<unknown> }).withLock;
+    t.mock.method(git, "withLock" as never, function (this: GitCache, ...args: unknown[]) {
+      // Synchronous delegate: once it returns, the waiter is queued behind the holder with its abort listeners set.
+      const result = withLock.apply(this, args);
+      if (args[0] === bare) markQueued();
+      return result;
+    } as never);
+    let atBarrier: { prepared: number; evalSignalAborted?: boolean; beforeWall: boolean } | undefined;
+    const run = runner({ run: execute }, fakeGitlab().gitlab).execute(claim);
+    try {
+      await Promise.race([queued, settledBefore(run, "the bare-lock waiter queued")]);
+      atBarrier = { prepared: prepare.mock.callCount(), evalSignalAborted: seen.signal?.aborted, beforeWall: Date.now() < wall };
+      trigger.abort(new RecoveryDeadlineExhaustedError());
+    } finally {
+      release();
+      await holder;
+      await run;
+    }
+    assert.deepEqual(atBarrier, { prepared: 1, evalSignalAborted: false, beforeWall: true });
+    assert.ok(seen.scope?.reason instanceof RecoveryDeadlineExhaustedError);
+    assert.equal(execute.mock.callCount(), 0);
+    const states = api.states.filter(state => state.runId === claim.run_id);
+    assert.equal(states.at(-1)?.body.failure_reason, "wall_exceeded");
+    await git.withBareLock(bare, async () => {
+      assert.equal(fs.existsSync(bare), false, "the expired waiter must not initialize the cache");
+    });
+  });
+
+  test("a nested recovery deadline inside the eval clone still reports eval_trial_failed (#5059 control)", async t => {
+    const base = inspectGit(fx.originPath, "rev-parse", "HEAD");
+    const execute = t.mock.fn(async (ctx: { branch: string }) => ({ branch: ctx.branch }));
+    const claim = trialClaim(base);
+    const { seen } = evalCloneScope(t, claim);
+    let entered = 0;
+    let nestedError: unknown;
+    let outerAbortedAtNested: boolean | undefined;
+    t.mock.method(git, "ensureEvalBase", async () => {
+      entered++;
+      try {
+        await git.withRecoveryOperation(new AbortController().signal, Date.now(), async () => undefined);
+      } catch (error) {
+        nestedError = error;
+        outerAbortedAtNested = seen.scope?.aborted;
+        throw error;
+      }
+      throw new Error("the nested operation did not reject");
+    });
+    await runner({ run: execute }, fakeGitlab().gitlab).execute(claim);
+    assert.equal(entered, 1);
+    assert.ok(nestedError instanceof RecoveryDeadlineExhaustedError, `nested rejection: ${String(nestedError)}`);
+    assert.equal(outerAbortedAtNested, false);
+    assert.equal(execute.mock.callCount(), 0);
+    const states = api.states.filter(state => state.runId === claim.run_id);
+    assert.equal(states.at(-1)?.body.failure_reason, "eval_trial_failed");
+  });
+
+  test("a stale running ACK after the eval clone deadline sends no failed report (#5059)", async t => {
+    const base = inspectGit(fx.originPath, "rev-parse", "HEAD");
+    const execute = t.mock.fn(async (ctx: { branch: string }) => ({ branch: ctx.branch }));
+    const claim = trialClaim(base);
+    const { trigger, seen } = evalCloneScope(t, claim);
+    api.failStateWhen(claim.run_id, body => body.status === "running", { disposition: "stale_claim", runStatus: "running" });
+    let markPosted!: () => void;
+    let releasePost!: () => void;
+    const posted = new Promise<void>(resolve => { markPosted = resolve; });
+    const postGate = new Promise<void>(resolve => { releasePost = resolve; });
+    let gated = false;
+    stateGate = async call => {
+      const body = await call.json() as { status?: string };
+      if (gated || body.status !== "running") return;
+      gated = true;
+      markPosted();
+      await postGate;
+    };
+    t.after(() => { stateGate = undefined; });
+    let atGate: { inScope: boolean; scopeReasonIsDeadline: boolean; evalSignalAborted?: boolean } | undefined;
+    const run = runner({ run: execute }, fakeGitlab().gitlab).execute(claim);
+    try {
+      await Promise.race([posted, settledBefore(run, "the running report")]);
+      trigger.abort(new RecoveryDeadlineExhaustedError());
+      atGate = {
+        inScope: seen.scope !== undefined,
+        scopeReasonIsDeadline: seen.scope?.reason instanceof RecoveryDeadlineExhaustedError,
+        evalSignalAborted: seen.signal?.aborted,
+      };
+    } finally {
+      releasePost();
+      await run;
+    }
+    assert.deepEqual(atGate, { inScope: true, scopeReasonIsDeadline: true, evalSignalAborted: false });
+    assert.equal(execute.mock.callCount(), 0);
+    const states = api.states.filter(state => state.runId === claim.run_id);
+    assert.equal(states.some(state => state.body.status === "failed"), false,
+      `reports: ${JSON.stringify(states.map(state => state.body.status))}`);
   });
 
   for (const [alias, resolved, evidence] of [
