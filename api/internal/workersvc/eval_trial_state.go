@@ -157,6 +157,11 @@ func (s *Service) setEvalTrialState(ctx context.Context, wkr store.Worker, obser
 	}
 	l, err := lockEvalTrial(ctx, q, worker, observed.ID)
 	if err != nil {
+		// An orphaned trial (its eval was deleted, so the eval_trials link is gone) has nothing left
+		// to report into: answer the worker as a stale claim.
+		if errors.Is(err, pgx.ErrNoRows) {
+			return observed, false, ErrStaleClaim
+		}
 		return observed, false, err
 	}
 	if !l.active() || l.run.ClaimGeneration != *req.ClaimGeneration {
