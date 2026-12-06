@@ -529,10 +529,9 @@ unavailable with no verdict (`provider_source_unusable` internally; no new publi
   percent-encoded) from model, review and summary output, PR text and forge pushes. Transformed
   encodings are not detected, and the private recovery archive is not scanned, as for Claude
   providers (#4505).
-- **Runtime.** The pinned Codex runtime is 0.171.0. The cited maintainer observation that the
-  response body limit was unset was made on 2026-11-23 at tag `rust-v0.169.0`; it is historical
-  evidence, not a response-size guarantee for the current pin. Updating the pin does not by
-  itself remove the owner-accepted model-response ingestion risk above.
+- **Runtime.** The worker's Codex runtime is pinned in `agent/codex/codex-package.lock`. The cited
+  maintainer observation about the unset response body limit describes tag `rust-v0.169.0`
+  on 2026-11-23. The owner-accepted model-response ingestion risk above still applies.
 
 ## Admin-shared providers
 

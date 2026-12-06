@@ -1,7 +1,7 @@
 {
   "harness_versions": {
     "claude_agent_sdk": "0.3.332",
-    "codex": "0.171.0"
+    "codex": "0.172.0"
   },
   "invariants": [
     "worker_credentials",
@@ -1278,6 +1278,24 @@
       "harness": "codex",
       "decision": "denied",
       "reason": "provider credential selection for Codex; denied by the OPENAI_ prefix"
+    },
+    {
+      "name": "RUST_MIN_STACK",
+      "harness": "codex",
+      "decision": "allowed",
+      "reason": "used by Rust builds and tests to size thread stacks; the Codex app-server uses a worker-owned environment without run variables"
+    },
+    {
+      "name": "AWS_RETRY_MODE",
+      "harness": "codex",
+      "decision": "allowed",
+      "reason": "read by the aws-config defaults in both Codex 0.171.0 and 0.172.0; the app-server uses a worker-owned environment without run variables"
+    },
+    {
+      "name": "AWS_SDK_UA_APP_ID",
+      "harness": "codex",
+      "decision": "allowed",
+      "reason": "read by the aws-config defaults in both Codex 0.171.0 and 0.172.0; the app-server uses a worker-owned environment without run variables"
     },
     {
       "name": "NO_COLOR",
