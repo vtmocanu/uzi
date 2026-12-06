@@ -341,8 +341,8 @@ the secret-scan hold above, and it does not raise the _publication withheld_ fla
 - **Withheld only while a reword is possible.** The routine checkpoint is withheld only
   when all of these hold: the commits a reword would rewrite were created in this worker
   session and are proven never uploaded; the range is the tip commit, or a linear range
-  with no merges; fewer than 2 reword turns have been used in this worker session; and
-  the hold budget is not spent. A _worker session_ is one claim of the run: a resumed
+  with no merges; fewer than 2 reword turns have been used in this worker session, or
+  the second turn's result has not yet been judged; and the hold budget is not spent. A _worker session_ is one claim of the run: a resumed
   run starts a new session, with a fresh count of 2 turns and a fresh snapshot.
 - **When the lead is asked.** The lead is given the full SHAs to reword (message only,
   never file contents), at most 200, then "and N more". Offers happen at the next turn
@@ -353,19 +353,24 @@ the secret-scan hold above, and it does not raise the _publication withheld_ fla
   defers its publish to the next tick, which runs the full check. A publish is skipped
   if the tip moved after the check; the next tick retries.
 - **Hold budget.** The hold and the reword turns share one budget: 6 held routine
-  publishes or 30 minutes from the first hold since the last confirmed checkpoint,
-  whichever comes first. The budget resets only when a routine checkpoint is confirmed,
-  not on sink uploads. When it is spent, the withholding is lifted and a pending reword
+  publishes or 30 minutes from the first hold since the last such confirmed checkpoint,
+  whichever comes first. The budget resets only when a checkpoint publish from a tick,
+  an iteration boundary, a milestone or the done checkpoint is confirmed; park, pause,
+  capture, credential-switch, shutdown and retained-recovery uploads do not reset it.
+  When it is spent, the withholding is lifted and a pending reword
   loses its turn. That is a deliberate trade-off for durability: work reaches origin
   rather than staying on the worker.
 - **After the second reword turn.** Once the second turn is handed out, routine
   checkpoints stay withheld until the next boundary judges the result; exhaustion is
-  decided only after that last opportunity, still within the hold budget.
-- **Secret findings first.** A secret finding discovered on the same routine
-  checkpoint takes precedence over the closing hold.
+  decided only after that last opportunity, still within the hold budget. Any
+  confirmed checkpoint upload, sinks included, also ends this extra hold.
+- **Secret findings first.** A secret finding discovered by the checkpoint's own
+  secret scan (publishes without a workflow overlay) takes precedence over the closing
+  hold.
 - **Reword recipe.** The lead's recipe first checks that the run branch is checked out
-  at the proven tip and stops, changing nothing, if not. Uncommitted changes are
-  stashed, never committed.
+  at the proven tip and stops, changing nothing, if not. Uncommitted changes are never
+  committed: the tip recipe amends with `--only`, and the rebase recipe stashes tracked
+  changes first (untracked files are ignored) and restores them afterwards.
 - **Otherwise the withholding is lifted** with one feed line naming a reason class:
   `exhausted` (both reword turns used), `inherited` (a commit to rewrite existed before
   this worker session), `uploaded` (a commit was already uploaded, or could not be
@@ -392,7 +397,8 @@ the secret-scan hold above, and it does not raise the _publication withheld_ fla
   reword first. Checkpoint refs do not close issues.
 - **No reword turns without the snapshot.** The proof needs a start-of-session snapshot
   of the commits already in the worker's clone (older git falls back to a typed object
-  listing). If the snapshot fails, no reword turns are offered: the check only posts its diagnostics and the checkpoint is not held.
+  listing). If the snapshot fails, no reword turns are offered: the check only posts
+  its diagnostics and the checkpoint is not held.
 
 ## This is an early-warning aid, not a guardrail
 
