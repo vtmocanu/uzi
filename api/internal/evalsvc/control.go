@@ -142,7 +142,7 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 		case runkind.EvalTrial:
 			if run.ClaimReleasedAt.Valid ||
 				(!run.WorkerID.Valid && (run.ClaimGeneration != 0 || run.Status != "queued")) ||
-				(run.WorkerID.Valid && run.ClaimGeneration != 1) {
+				(run.WorkerID.Valid && run.ClaimGeneration < 1) {
 				return ErrStateConflict
 			}
 			trial, err := q.LockEvalTrialByRun(ctx, pgconv.UUID(run.ID))

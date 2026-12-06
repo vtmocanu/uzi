@@ -564,6 +564,15 @@ WHERE w.id = ANY($1::uuid[])
                       AND r.status = 'queued'
                       AND r.claim_generation = 0))
       OR (w.last_heartbeat_at IS NOT NULL
+          AND NOT ('eval_trial_reclaim_v1' = ANY(w.protocol_capabilities))
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_trial'
+                      AND r.model_provider_key_mode = 'operator_key'
+                      AND r.status = 'queued'
+                      AND (r.claim_generation = 0
+                           OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL
+                               AND r.first_started_at IS NULL AND r.stop_kind IS NULL))))
+      OR (w.last_heartbeat_at IS NOT NULL
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
                       AND r.kind = 'eval_grade'
                       AND NOT fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
@@ -1078,6 +1087,15 @@ WHERE w.ephemeral
                       AND r.status = 'queued'
                       AND r.claim_generation = 0))
       OR (w.last_heartbeat_at IS NOT NULL
+          AND NOT ('eval_trial_reclaim_v1' = ANY(w.protocol_capabilities))
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_trial'
+                      AND r.model_provider_key_mode = 'operator_key'
+                      AND r.status = 'queued'
+                      AND (r.claim_generation = 0
+                           OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL
+                               AND r.first_started_at IS NULL AND r.stop_kind IS NULL))))
+      OR (w.last_heartbeat_at IS NOT NULL
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
                       AND r.kind = 'eval_grade'
                       AND NOT fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
@@ -1147,6 +1165,9 @@ type LockReapableEphemeralWorkersParams struct {
 //	    unbounded while the provisioned image lacks v3. Busy and custody guards apply.
 //	(i) A registered worker missing eval_trial_v1 cannot serve its queued, never
 //	    claimed eval trial. Reap it to free the bound-worker slot for a replacement.
+//	    Issue #4900: the same holds for a registered worker missing eval_trial_reclaim_v1 whose
+//	    queued eval trial is organization-funded (operator_key) and either never claimed or
+//	    an undelivered release (generation >= 1, claim not released, never started).
 //	    The busy and custody guards still apply, and unregistered workers keep
 //	    their normal provision deadline.
 //	(f) PRD #2006: arm (a) is spared while the worker's ephemeral lease is live at

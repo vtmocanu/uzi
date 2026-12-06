@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/capability"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/providers"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -133,6 +134,9 @@ func newOpEvalClaim(t *testing.T) *opEvalClaim {
 	t.Helper()
 	pf := newPCFix(t)
 	enableEvalClaim(pf)
+	// An organization-funded trial is claimable only by a worker that accepts a reclaim (issue #4900).
+	pf.env.exec(`UPDATE workers SET protocol_capabilities = array_append(protocol_capabilities, $2) WHERE id = $1`,
+		pf.workerID, capability.EvalTrialReclaimV1)
 	d := newOpDef(t, pf.env, pf.userID)
 	gw := newEvalGateway(t)
 	pf.env.exec(`UPDATE model_provider_revisions SET base_url = $2 WHERE provider_id = $1 AND revision = 1`, d.op, gw.base)
@@ -460,9 +464,11 @@ func TestEvalOperatorTrialClaimLiveDB(t *testing.T) {
 		f := newOpEvalClaim(t)
 		release := f.d.holdEdit()
 		defer release()
+		defer func(d time.Duration) { finishRunClaimRetryDelay = d }(finishRunClaimRetryDelay)
+		finishRunClaimRetryDelay = time.Millisecond
 		payload, err := f.claim(t)
-		if payload != nil || !isLockNotAvailable(err) {
-			t.Fatalf("Claim = (delivered=%t, %v), want no delivery and the 55P03", payload != nil, err)
+		if payload != nil || err != nil {
+			t.Fatalf("Claim = (delivered=%t, %v), want no delivery and no error (the claim is released)", payload != nil, err)
 		}
 		var total, failed int
 		for _, r := range f.trace.named(evalFenceMarker) {
@@ -478,15 +484,16 @@ func TestEvalOperatorTrialClaimLiveDB(t *testing.T) {
 			t.Fatalf("sealed-key reads = %d, want the one assembly made before the retries", n)
 		}
 		f.gw.wantRequests(t, 0, f.d.plain)
-		// A busy definition is not a configuration change: nothing settled, and the run, trial and eval are
-		// untouched, so the never-started sweeper still owns the claim.
+		// A busy definition is not a configuration change: nothing settled, and the run goes back to the queue
+		// at its generation (issue #4900) for a reclaim, with the trial and eval untouched. The full reclaim
+		// path is TestEvalOperatorTrialReclaimLiveDB.
 		run := mustRun(t, f.env, f.runID())
 		trial, terr := f.env.q.GetEvalTrialByRun(f.env.ctx, f.trial.RunID)
 		eval, eerr := f.env.q.GetEvalForOwner(f.env.ctx, store.GetEvalForOwnerParams{ID: f.trial.EvalID, OwnerUserID: f.userID})
-		if len(f.settled) != 0 || run.Status != "claimed" || run.HoldReason.Valid || run.ClaimReleasedAt.Valid ||
+		if len(f.settled) != 0 || run.Status != "queued" || run.ClaimGeneration != 1 || run.HoldReason.Valid || run.ClaimReleasedAt.Valid ||
 			terr != nil || eerr != nil || trial.Status != "running" || eval.Status != "running" {
-			t.Fatalf("after exhaustion: %d settlements, run %s (hold %v, released %t), trial %q (%v), eval %q (%v); want none, claimed, running, running",
-				len(f.settled), run.Status, run.HoldReason, run.ClaimReleasedAt.Valid, trial.Status, terr, eval.Status, eerr)
+			t.Fatalf("after exhaustion: %d settlements, run %s generation %d (hold %v, released %t), trial %q (%v), eval %q (%v); want none, queued at 1, running, running",
+				len(f.settled), run.Status, run.ClaimGeneration, run.HoldReason, run.ClaimReleasedAt.Valid, trial.Status, terr, eval.Status, eerr)
 		}
 		f.wantContained(t)
 	})

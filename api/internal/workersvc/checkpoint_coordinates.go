@@ -83,7 +83,7 @@ func (s *Service) claimCheckpointRun(ctx context.Context, tx pgx.Tx, params stor
 			run, err = expireCodexSwitchOnFreshClaim(ctx, q, run)
 		}
 		if err == nil && run.Kind == runkind.EvalTrial {
-			if run.ClaimGeneration != 1 {
+			if run.ClaimGeneration < 1 {
 				_ = sp.Rollback(ctx)
 				return store.Run{}, pgx.ErrNoRows
 			}

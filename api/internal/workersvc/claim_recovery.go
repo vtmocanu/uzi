@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/vtmocanu/uzi/api/internal/capability"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -144,6 +146,10 @@ type claimTestHooks struct {
 	// last read and write) and before its commit; a returned error aborts the transaction, the seam that
 	// proves a failure there leaves only the step-1 claimed row.
 	beforeFinishCommit func(ctx context.Context) error
+	// beforeReleaseCommit runs inside releaseContendedEvalClaim after its write and before its commit
+	// (issue #4900); a returned error aborts the transaction, the seam that proves a failure there leaves the
+	// claimed row at the claim's generation.
+	beforeReleaseCommit func(ctx context.Context) error
 	// beforeClaimParkCommit runs after the claim-time forge park's writes, before its commit (issue #4689).
 	beforeClaimParkCommit func(context.Context) error
 	// commitAckLost makes the claim-time forge park return an error AFTER a successful commit,
@@ -294,7 +300,15 @@ func (s *Service) finishRunClaim(ctx context.Context, run store.Run, payload *Cl
 		if errors.Is(err, errClaimRecoveryNoTx) && assemblyErr != nil {
 			return nil, fmt.Errorf("%w: %w", err, assemblyErr)
 		}
-		if !isLockNotAvailable(err) || attempt >= finishRunClaimAttempts {
+		if !isLockNotAvailable(err) {
+			return nil, err
+		}
+		if attempt >= finishRunClaimAttempts {
+			if releasesContendedEvalClaim(run.Kind, err) {
+				// Issue #4900: a held definition row must neither fail the trial nor strand it claimed
+				// (ClaimRun admits an eval trial at generation 0 only); give the claim back for a reclaim.
+				return s.releaseContendedEvalClaim(ctx, run, payload, assemblyErr, identity, err)
+			}
 			return nil, err
 		}
 		timer := time.NewTimer(finishRunClaimRetryDelay)
@@ -306,6 +320,116 @@ func (s *Service) finishRunClaim(ctx context.Context, run store.Run, payload *Cl
 		case <-timer.C:
 		}
 	}
+}
+
+// releasesContendedEvalClaim is the whole trigger of releaseContendedEvalClaim: an eval trial whose last
+// finish attempt ended on the operator definition fence's 55P03. Every other 55P03 source keeps returning
+// the error with the claim in place.
+func releasesContendedEvalClaim(kind string, err error) bool {
+	return kind == runkind.EvalTrial && isLockNotAvailable(err) && errors.Is(err, errEvalDefinitionContended)
+}
+
+// evalClaimReleaseTimeout bounds the single, unretried release of releaseContendedEvalClaim.
+const evalClaimReleaseTimeout = 5 * time.Second
+
+// releaseContendedEvalClaim gives an undelivered eval trial claim back to the queue after finishRunClaim spent
+// its attempts on the operator definition fence (issue #4900). It runs once, with no retry, on a context
+// that survives the caller's cancellation. The run returns to queued at the SAME claim generation with its
+// worker kept and the claim unreleased, so the next claim (generation + 1, which only an
+// eval_trial_reclaim_v1 worker is offered) delivers it; the trial row and its wall deadline are untouched.
+// Every fence miss is an idle (nil, nil): another writer already moved the claim. An error before the commit
+// leaves the claimed row exactly as it was; the original contention error is returned joined with it, and a
+// failed COMMIT is never retried.
+func (s *Service) releaseContendedEvalClaim(ctx context.Context, run store.Run, payload *ClaimPayload, assemblyErr error, identity claimRecoveryIdentity, contention error) (*ClaimPayload, error) {
+	if s.txBeginner == nil {
+		return nil, contention
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), evalClaimReleaseTimeout)
+	defer cancel()
+	released, err := s.releaseContendedEvalClaimTx(ctx, run, payload, assemblyErr, identity)
+	if err != nil {
+		return nil, errors.Join(contention, err)
+	}
+	if released {
+		s.publishSwept(run.ID, "queued")
+	}
+	return nil, nil
+}
+
+func (s *Service) releaseContendedEvalClaimTx(ctx context.Context, run store.Run, payload *ClaimPayload, assemblyErr error, identity claimRecoveryIdentity) (bool, error) {
+	epoch, hash, err := claimMintIdentity(run, payload, assemblyErr)
+	if err != nil {
+		return false, err
+	}
+	tx, err := s.beginReadCommitted(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := store.New(tx)
+	// Worker, then the eval trial's owner, eval, usage and run locks, then the opt-in: the order the finisher
+	// takes. model_providers is never touched here, so a held definition cannot block the release.
+	worker, err := q.GetWorkerForUpdate(ctx, identity.workerID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	l, err := lockEvalTrial(ctx, q, worker, run.ID)
+	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, ErrRunNotOwned) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !l.active() || l.run.Status != "claimed" || l.run.FirstStartedAt.Valid ||
+		l.run.ClaimGeneration != run.ClaimGeneration || l.run.WorkerID != pgconv.UUID(identity.workerID) ||
+		l.run.CodexClaimEpoch != epoch || !bytes.Equal(l.run.CodexCapHash, hash) ||
+		!slices.Contains(worker.ProtocolCapabilities, capability.EvalTrialReclaimV1) {
+		return false, nil
+	}
+	if err := optInRunFences(ctx, q, identity.workerID, true); err != nil {
+		return false, err
+	}
+	n, err := q.ReleaseUndeliveredEvalTrialClaim(ctx, store.ReleaseUndeliveredEvalTrialClaimParams{
+		ID: run.ID, WorkerID: pgconv.UUID(identity.workerID), ClaimGeneration: run.ClaimGeneration,
+	})
+	if err != nil {
+		return false, err
+	}
+	if n != 1 {
+		return false, nil
+	}
+	if h := s.claimHooks; h != nil && h.beforeReleaseCommit != nil {
+		if err := h.beforeReleaseCommit(ctx); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// claimMintIdentity is the Codex capability identity a claim's settlement is fenced to. The claim snapshot is
+// the no-mint identity. A successful mint, including one followed by an assembly error, carries its actual
+// persisted identity.
+func claimMintIdentity(run store.Run, payload *ClaimPayload, assemblyErr error) (int64, []byte, error) {
+	epoch, hash := run.CodexClaimEpoch, run.CodexCapHash
+	var minted *codexMintedClaimError
+	if errors.As(assemblyErr, &minted) {
+		epoch, hash = minted.epoch, minted.hash
+	} else if assemblyErr == nil && payload != nil && payload.Secrets.Codex != nil {
+		var secret string
+		var ok bool
+		epoch, secret, ok = parseCodexCapability(payload.Secrets.Codex.Capability)
+		if !ok {
+			return 0, nil, errors.New("invalid minted claim capability")
+		}
+		hash = hashCodexCapability(secret)
+	}
+	return epoch, hash, nil
 }
 
 // isClaudeCheckerChild reports a Claude cross-check child, the one run
@@ -471,20 +595,9 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		return nil, "", nil // another transition won; idle with no mutation
 	}
 
-	// The claim snapshot is the no-mint identity. A successful mint, including
-	// one followed by an assembly error, must carry its actual persisted identity.
-	epoch, hash := run.CodexClaimEpoch, run.CodexCapHash
-	var minted *codexMintedClaimError
-	if errors.As(assemblyErr, &minted) {
-		epoch, hash = minted.epoch, minted.hash
-	} else if assemblyErr == nil && payload != nil && payload.Secrets.Codex != nil {
-		var secret string
-		var ok bool
-		epoch, secret, ok = parseCodexCapability(payload.Secrets.Codex.Capability)
-		if !ok {
-			return nil, "", errors.New("invalid minted claim capability")
-		}
-		hash = hashCodexCapability(secret)
+	epoch, hash, err := claimMintIdentity(run, payload, assemblyErr)
+	if err != nil {
+		return nil, "", err
 	}
 	if locked.CodexClaimEpoch != epoch || !bytes.Equal(locked.CodexCapHash, hash) {
 		return nil, "", nil // superseded mint; never settle a newer claim's custody

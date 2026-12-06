@@ -1162,6 +1162,34 @@ func (q *Queries) NextPendingEvalTrial(ctx context.Context, evalID uuid.UUID) (E
 	return i, err
 }
 
+const releaseUndeliveredEvalTrialClaim = `-- name: ReleaseUndeliveredEvalTrialClaim :execrows
+UPDATE runs SET status = 'queued', status_since = now(), updated_at = now(),
+    codex_cap_hash = NULL, codex_claim_epoch = runs.codex_claim_epoch + 1
+WHERE runs.id = $1 AND runs.kind = 'eval_trial' AND runs.status = 'claimed'
+  AND runs.claim_generation = $2 AND runs.worker_id = $3
+  AND runs.first_started_at IS NULL
+`
+
+type ReleaseUndeliveredEvalTrialClaimParams struct {
+	ID              uuid.UUID   `json:"id"`
+	ClaimGeneration int64       `json:"claim_generation"`
+	WorkerID        pgtype.UUID `json:"worker_id"`
+}
+
+// Issue #4900: give an eval trial claim whose finish could not take the operator definition fence back to
+// the queue, so a reclaim at the next generation delivers it. The caller holds the worker, the eval locks
+// and the run row. status, status_since and updated_at move; worker_id and claim_generation are kept (the
+// reclaim is the same worker's next generation) and claim_released_at, released_worker_* and hold_reason
+// stay unset (the claim was never delivered, so nothing is released or held). The claim's Codex capability
+// is revoked exactly as RequeueClaimAssemblyExact does. Fenced to the exact never-started claim.
+func (q *Queries) ReleaseUndeliveredEvalTrialClaim(ctx context.Context, arg ReleaseUndeliveredEvalTrialClaimParams) (int64, error) {
+	result, err := q.db.Exec(ctx, releaseUndeliveredEvalTrialClaim, arg.ID, arg.ClaimGeneration, arg.WorkerID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const stampEvalTrialDeadline = `-- name: StampEvalTrialDeadline :one
 UPDATE eval_trials t SET wall_deadline_at = COALESCE(t.wall_deadline_at,
     r.claimed_at + make_interval(secs => e.trial_wall_seconds))
