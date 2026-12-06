@@ -277,7 +277,7 @@ func (s *Service) gradeProviderBinding(ctx context.Context, worker store.Worker,
 	if err := json.Unmarshal(row.GradeConfig, &pin); err != nil {
 		return nil, err
 	}
-	// A per-user-key pin, legacy or new, records no mode.
+	// A new pin records its mode; only a legacy per-user-key pin, frozen before the organization mode existed, has none.
 	if pin.KeyMode == "" {
 		pin.KeyMode = providerKeyModeUser
 	}

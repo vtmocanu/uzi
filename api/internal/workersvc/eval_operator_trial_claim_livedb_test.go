@@ -317,14 +317,29 @@ func TestEvalOperatorTrialClaimLiveDB(t *testing.T) {
 		f.wantContained(t)
 	})
 
+	// The revoke commits in claimHooks.afterAssembly, which runs with assembleClaim's result: the key is already
+	// opened (the hook asserts it holds the known plaintext), so the finisher's final fence is the only check left
+	// between the open and the delivery. A revoke at the end of the sealed-key statement would land before
+	// operatorkey.Open and prove nothing about that fence. The hook lives on the Service the claim uses (f.svc);
+	// the statement trace f.trace was bound to it by newOpEvalClaim.
 	t.Run("revoked after the open", func(t *testing.T) {
 		f := newOpEvalClaim(t)
 		other := f.otherGrantee(t)
 		revoked := 0
-		f.trace = traceService(t, f.env, f.svc, false, &opHookTracer{prefix: opSinkMarker, fn: func(error) { revoked++; f.d.revoke() }})
+		f.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, _ store.Run, assembled *ClaimPayload, assemblyErr error) {
+			revoked++
+			var b *ClaimProviderBinding
+			if assembled != nil {
+				b = assembled.Secrets.Provider
+			}
+			if assemblyErr != nil || b == nil || b.KeyMode != providerKeyModeOperator || b.CustodyID != f.d.custody || b.Credential != f.d.plain {
+				t.Errorf("assembly before the revoke = (err %v, binding present %t), want the organization binding with its custody id and the opened key", assemblyErr, b != nil)
+			}
+			f.d.revoke()
+		}}
 		payload, err := f.claim(t)
 		if revoked != 1 {
-			t.Fatalf("the revoke hook ran %d times, want once after the sealed-key read", revoked)
+			t.Fatalf("the afterAssembly hook ran %d times, want once after the key was opened", revoked)
 		}
 		f.wantStillGranted(t, other)
 		f.wantRefused(t, payload, err, "provider_not_granted")
