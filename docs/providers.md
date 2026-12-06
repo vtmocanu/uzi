@@ -769,7 +769,7 @@ this order: the frozen key or revision changed (`provider_binding_stale`), then 
   `configuration_invalidated`. A trial claim refused for these causes fails the whole eval with reason
   `configuration_invalidated`, so its remaining trials never start, and so does a trial admission refused
   for the same causes. A grade whose reviewer lost the grant, whose key changed or whose
-  URL was removed is refused before any model call and settles `reviewer_unavailable`, as is a grade whose
+  URL was removed before its grader input is delivered is refused before any model call and settles `reviewer_unavailable`, as is a grade whose
   definition was retired before the grade was admitted; retiring the
   definition after the grade was admitted does not stop it. An admin write
   that holds the definition past a short retry budget can also settle an in-flight grade
