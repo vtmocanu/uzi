@@ -1,0 +1,345 @@
+# PRD #4967: Provider headroom read design (follow-up to #4894)
+
+**Issue**: #4967
+**Builds on**: PRD 4894 (`prds/4894-capacity-provider-headroom-read.md`). Refs #4894, which stays open until its API lands.
+**Evidence**: the M1 prototype and every measurement below, `prds/4967-m0/README.md` (cited by section name).
+**Status**: Open — negative result: no measured design meets the unchanged #4894 gates; the provisional design (6HQ) is subject to an open maintainer decision (see Decision Log).
+
+> **Negative result.** Nothing measured in M1 meets the M1 decision rule on both reads (c) and maintenance (b). Everything was measured at 0.5 scale; "projected" means measured × 2 and only screens candidates. Nothing was measured at full scale. Section 4 is the best measured candidate. It is *provisional*: no migration lands until the open maintainer decision is taken and the section 6(a) full-scale run passes.
+
+## 1. Problem
+
+The #4894 readers (four sqlc statements over the raw five-minute sample tables) are too slow for the Capacity route. #4894's M1 measured at 0.1 scale (`prds/4894-capacity-provider-headroom-read.md`, Decision Log, "M1 measurement and the go/no-go"):
+- admin all-users 7d: median 7.68 s, of which the Codex statement took about 7.0 s;
+- admin 30d and 90d hit the 8 s snapshot deadline.
+
+A full-scale miss was **predicted, not measured**: linear extrapolation put admin 90d at about 100 to 120 s for Codex. The stored pass came to about 4 min 47 s by extrapolation, so neither a pass nor a miss was established. The maintainer stopped #4894 before the API (2026-12-01).
+
+The cost is per raw row: the Codex statement expands each row's jsonb and sorts a large intermediate. Admin 90d reads about 5.2M rows per table at full scale.
+
+## 2. Outcome
+
+If the maintainer decision allows it, the implementation delivers:
+- an exact, trigger-maintained rollup of the provider sample tables;
+- the four #4894 statements rewritten to read it.
+
+It changes no API. #4894's API milestone then proves the gates.
+
+**Exactness invariant.** For every scope, calendar, time zone and clock, a rewritten statement returns the same rows, in the same order, as the #4894 raw statement over the same snapshot. That covers non-whole-hour offsets (+05:30, +05:45, +12:45), DST days, partial edge buckets, the grain containing `now`, and retention cutoffs.
+
+**Gates: unchanged**, quoted from `prds/4894-capacity-provider-headroom-read.md`:
+- :92: "**Live:** owner and admin all-users at 7d, 30d and 90d, plus the owner at `window=all`. Pass is each p95 at most 4 s, on top of the worker-slot reader."
+- :93: "**Stored build:** one full scheduled all-time pass within 5 minutes, with the time this PRD adds reported."
+
+## 3. Out of scope
+
+- The API: handler, DTO, web, docs of the Capacity route, `specs/human.md`, and its changelog. They stay with #4894.
+- Pollers, cadence, admission, retention policy and the copy statements' guards, beyond the isolation pin in section 4.
+- The run that authored this PRD changed no product code and added no migration.
+
+## 4. Design (PROVISIONAL: 6HQ)
+
+**Shape.** The rollup is three tiers, 6h, 1h and 15m; the 5m grain is the raw table. The rewritten statements use the round-3 "v3q" shape, with extended statistics and covering rollup reads. Each piece is measured in the README, "Round 3", "Best candidate and what is installed".
+
+### 4.1 Tables
+
+- One table per provider and tier, `<provider>_usage_rollup_<tier>` (names final at implementation).
+  - Every grain is `date_bin(tier, bucket_start, '2000-01-01 00:00:00+00')`.
+  - Every tier divides the 1-day lock chunk. A unit test asserts both properties for every tier.
+- **Codex.**
+  - PK `(user_id, provider_account_id, grain_start, window_id, slot, window_seconds_null, window_seconds)`, where:
+    - `window_id text COLLATE "C" CHECK (octet_length(window_id) BETWEEN 1 AND 99)`;
+    - `slot smallint CHECK (slot IN (1, 2))`;
+    - `window_seconds_null boolean`, `window_seconds bigint`, with the one-way `CHECK (NOT window_seconds_null OR window_seconds = 0)`.
+  - Values: `samples > 0`, `reported BETWEEN 0 AND samples`, `max_used numeric` (NULL exactly when `reported = 0`), `approx boolean`.
+  - The read applies `COALESCE(max, 0)::float8` and `COALESCE(bool_or, false)`, as the raw statement's expressions require.
+- **Claude.** `samples`, `five_n`, `five_max`, `seven_n` (always equal to `samples`) and `seven_max`.
+  - Composing maxima across tiers relies on the 0..100 CHECKs on `five_hour_pct` and `seven_day_pct` (`api/internal/store/migrations/00547_provider_usage_samples.sql`). Relaxing them breaks the composition; the ADR records this.
+- Both providers' tables carry `REFERENCES users ON DELETE CASCADE` and `fillfactor 80`.
+- **Covering reads** are kept, as `PRIMARY KEY (...) INCLUDE (<payload columns>)`, not as a second index.
+  - Measured cost (README, "C. Maintenance in the 0.5-scale compared database"): with covering indexes, **0 HOT updates** on every rollup table, against 91 to 100 percent without. A direct insert's p50 rises 0.04 to 0.15 ms and its p99 0.4 to 1.0 ms.
+  - A PK INCLUDE is expected to lose HOT the same way, because INCLUDE columns are indexed. It saves the second index write. Not measured.
+  - Per-table autovacuum reloptions on the rollup tables: **flag for the infra owner.** The index-only reads depend on the visibility map.
+- `CREATE STATISTICS (ndistinct, dependencies) ON user_id, <identity>` per table, shipped in the creating migration. Without these statistics the pair estimate is about 50 times too low and Codex reads were 25 to 40 percent slower (README, "Design notes for the PRD").
+- **Unchanged raw reads.** `first_sample`, `in_window` and the outside-calendar count stay raw primary-key probes, as in #4894.
+
+### 4.2 Conversion (Codex)
+
+The rollup applies the raw reader's rules, or poisons the provider. Per window of a row's `buckets`:
+- **Validity tests.** Each is `pg_input_is_valid` on the text the reader casts:
+  - `w`: numeric, then the bigint range of `round(n)`;
+  - `p`: numeric;
+  - `rd`: boolean.
+  - NULL passes.
+- **On failure**, or a `window_id` outside 1..99 bytes:
+  - the window contributes nothing;
+  - the provider's state becomes `ready = false, poisoned = true, generation + 1` in the same transaction;
+  - the event is logged.
+  - It never raises, so a sample copy never fails on a bad payload.
+- `pg_input_is_valid` needs **PostgreSQL ≥ 16**. The bundled database is postgres:18.7, but the minimum engine version of supported external databases must be confirmed (Open questions).
+
+### 4.3 Lock protocol (single-statement writers)
+
+- **Key.** Advisory transaction locks, with a class distinct from `HistoryRetentionLockClass` and every other `*LockClass` in `api/internal/store`. The key is `hash(user_id, identity, date_bin('1 day', bucket_start, origin))`. Keys are taken sorted; rollup rows are written in one total order.
+- **INSERT trigger.** A statement-level trigger, `REFERENCING NEW TABLE`, with a VOLATILE function:
+  1. fail closed unless the transaction is READ COMMITTED;
+  2. take shared chunk locks;
+  3. run one grouped increment upsert per tier.
+- **DELETE trigger.** `REFERENCING OLD TABLE`, same isolation check:
+  1. skip users whose `users` row is already deleted in this transaction (the FK cascade removes their rollup rows);
+  2. take exclusive chunk locks;
+  3. recompute the affected grains from a fresh READ COMMITTED snapshot by UPSERT, deleting keys that reach zero.
+- **UPDATE** of a sample row is rejected for any change. The migration's Down restores the 00547 owner/identity trigger.
+- **AFTER TRUNCATE** deletes the provider's rollups.
+- **Lock counts per statement.**
+  - Copy: ≤ 2 (one row maps to one chunk key).
+  - Retention: ≤ min(1000, 2 × identities in the batch).
+  - Owner cascade: 0.
+- **One maintenance statement per transaction.** Production writes are single statements. A transaction that inserts and then deletes in the same chunk upgrades shared to exclusive and can deadlock with a peer doing the same (40P01; nothing is corrupted). This is the M1 hammer note, `prds/4967-m0/hammer.sql`. Multi-statement write transactions are unsupported; the ADR states this contract.
+
+### 4.4 Writer isolation
+
+The triggers refuse anything but READ COMMITTED, so each writer pins it explicitly.
+- **Copies.** `CopyAnthropicUsageSample` / `CopyCodexUsageSample`, called from `api/internal/usagepoller/history.go` and `api/internal/codexusagepoller/history.go`, run as one pgx batch:
+  1. `BEGIN ISOLATION LEVEL READ COMMITTED`;
+  2. `set_config('lock_timeout', '200', true)`;
+  3. the INSERT;
+  4. `COMMIT`.
+  - This only bounds lock waits. The existing "outcome unknown" contract on a deadline is kept.
+- **Retention.** The retention session (`api/internal/store/history_retention.go`, its `set_config` line) also sets `default_transaction_isolation = 'read committed'`.
+- **Test.** Fresh sessions after `ALTER DATABASE ... SET default_transaction_isolation = 'repeatable read'`, with a probe trigger. Both writers still succeed. A mutation removing either pin must fail the test.
+
+### 4.5 Readiness, backfill, repair, recovery
+
+- **State.** One row per provider: `(ready, poisoned, generation)`.
+- **Invariant.**
+  - `ready` ⇒ the rollup equals the aggregate of the present raw rows at every commit.
+  - Not ready ⇒ the rollup is never read.
+  - The reader reads the state in the same REPEATABLE READ snapshot as the statement.
+- **Migration.**
+  - Steps:
+    1. `SET LOCAL lock_timeout = '5s'`;
+    2. lock `users` and both sample tables;
+    3. create the tables, triggers, state and `CREATE STATISTICS`.
+  - It ends **not ready**, with no backfill.
+  - The migration number is assigned at merge time.
+- **Runner.**
+  - Exactly one, on its own connection, under a session advisory lock, with its own timeouts.
+  - Starts at boot and on a tick.
+- **Pass.**
+  1. Capture `generation`.
+  2. Enumerate chunks as raw UNION rollup.
+  3. Per chunk, one transaction:
+     - assert READ COMMITTED;
+     - take `users` `FOR KEY SHARE` and the exclusive chunk lock;
+     - replace the chunk's rollup rows from a fresh snapshot;
+     - delete keys the pass did not produce.
+     - A raw row whose owner is missing poisons the provider.
+  4. `ANALYZE` the rollup tables.
+  5. Compare-and-set `ready = true` on the captured generation.
+- **Repair** invalidates first (`ready = false`, `generation + 1`), then runs a pass.
+- **Unsupported bypass.** Disabled triggers or `session_replication_role = replica`; a repair is required after either.
+- **Failure model.**
+  - Tested:
+    - runner or session failure while PostgreSQL survives;
+    - takeover once the dead session has left `pg_stat_activity`;
+    - an independent snapshot across the flip.
+  - Not tested: a PostgreSQL crash.
+  - Durability is PostgreSQL's configured durability. The design adds atomic visibility with the raw rows only.
+
+### 4.6 Exact segmented read
+
+- **Go segmenter.** Runs only when ready. It splits each route bucket `[start, min(end, now))` into aligned grains, preferring the coarsest tier. Off-grid edges and the grain containing `now` read raw.
+- **Output.** Per tier, sorted, disjoint scan-range arrays of equal length: contiguous grains merged across buckets, the round-2 "v2m" ranges. The arrays are asserted before execution.
+- **SQL composition.**
+  1. Compose the segments inside the per-pair read: tier rows and raw rows, aggregated per pair.
+  2. Rank inside it (v3q).
+  3. Apply the caps (`rnk <= 8`, `window_total`).
+  4. Aggregate.
+  - The identity scan, probes, 200 cap, labels and output are #4894's.
+- **Tests.** The Go grain equals `date_bin`. Zones covered: Asia/Kolkata, Asia/Kathmandu, Pacific/Chatham, Australia/Lord_Howe and a US DST zone. Partial edge buckets are covered. A Go property test ports the prototype's tiling check (`segtest.sql`: 860 scenarios, no gap, no overlap, every instant covered once).
+
+### 4.7 Known blockers of the provisional design (from M1)
+
+- **(b) Retention.** Every real `DeleteExpired*` batch of 1000 rows rolls back on the 300 ms `statement_timeout`. The cause of the superlinear cost is OPEN.
+- **(b) Copies under contention.** Some contended copy sub-runs miss their deadline or fail with 23503, within the scope the README states.
+- **(c) Reads.** Admin 90d in Asia/Kolkata is a predicted miss.
+
+Figures are in the Decision Log.
+
+**Unmeasured levers** (none built or timed):
+- Retention (README, "Levers for retention (not measured)"):
+  1. hierarchical recompute (finest tier from raw, coarser from the next finer);
+  2. decrement the additive columns and recompute only the maxima that need it;
+  3. a 6h lock key instead of the 1-day chunk;
+  4. retention-horizon semantics (a product decision);
+  5. a deferred maintenance queue;
+  6. a smaller maximum batch (a fallback, not a fix).
+- Owner cascade: an early return in the delete trigger when no surviving owner is left in `old_rows`.
+- Kolkata reads:
+  - a per-tier scan mode chosen by density (coalesce ranges whose gap is cheaper to read than to probe);
+  - running Claude and Codex in parallel on two connections sharing an exported snapshot. This is a route-level change.
+
+## 5. Tests and mutations
+
+- **Plan.** A ready-path plan-shape test: rollup range reads on the PK, extended statistics present, no raw jsonb expansion outside the edge ranges. It updates the `Params` structs and the plan guard (`api/internal/store/analytics_capacity_headroom_plan_livedb_test.go:162-170`, `hrStatementCalls`).
+- **Named failing tests** (each written red first):
+  - maintenance disabled (triggers off) without repair;
+  - a stale aggregate;
+  - premature readiness (flip before the pass ends, or without `ANALYZE`);
+  - a segmentation gap or overlap.
+- **Fixtures** exercise both segment kinds: rollup grains, and raw edges plus the grain containing `now`.
+- **Oracle differential.** The PR #4929 raw statements become the `_test.go` oracle. Each rewritten statement is compared with the oracle in one snapshot, on content and order. Cases include conversion cases and poison.
+- **Poison and ownership.**
+  - Poison under retention and under the owner cascade.
+  - A missing owner (poison) is distinguished from an obsolete key (deleted).
+- **Two-session interleavings:**
+  - a new Codex key against retention;
+  - a copy against a chunk replacement;
+  - retention against a copy at the chunk boundary;
+  - the owner cascade;
+  - a re-appearing identity;
+  - a REPEATABLE READ writer rejected.
+- **Append-only regression.** The test makes a real `enablement_rev + 1` change and asserts the error and the unchanged value. This replaces the "non-identity update allowed" case at `api/internal/store/provider_usage_history_livedb_test.go:829-832`. Adjust L817-827 if the error message changes.
+- **Isolation pin** test, as in 4.4.
+- **Runner failure model**, as in 4.5.
+- **Mutations**, each turning a named test red:
+  - drop the READ COMMITTED check;
+  - take shared locks in the delete trigger;
+  - skip the generation compare-and-set;
+  - flip `ready` before `ANALYZE`;
+  - shift the date_bin origin;
+  - drop the segment-array assertion;
+  - drop a pin from 4.4.
+
+## 6. Measurement plan
+
+**(a) Implementation M1 go/no-go.** This is decision evidence, not gate proof.
+- **Seeds, exactly:**
+  - store seed ≥ 100,000 runs (`hevSeedMinRuns`, `api/internal/store/analytics_capacity_headroom_evidence_unit_test.go:60`);
+  - worker-slot seed of exactly 14,011,200 rows (`hevSlotSeedRows`, :74);
+  - provider seed of exactly 5,394,240 rows per table (`hevFullRowsPerProvider`, :69).
+- **Settings, as #4893:** `shared_buffers` 128MB, `max_parallel_workers_per_gather` 2, `work_mem` 4MB.
+- **Run:**
+  - `ready` flipped and the rollups `ANALYZE`d;
+  - 20 timed runs per case (`hevMinRuns`, :59);
+  - the unchanged gate cases, plus admin 90d in Asia/Kolkata held to the same 4 s (an extra case, not a gate change).
+- **Maintenance controls of M1, rerun at full scale:**
+  - the copy benchmark with per-copy rowcount and outcome attribution;
+  - the contended sub-runs;
+  - retention at batch 1000 under the retention session's settings.
+- **Exactness passes A and B** at full scale.
+- **Reporting.** Every timeout, lock timeout and unknown outcome, each settled. The largest admissible Codex row is informational (`prds/4894-capacity-provider-headroom-read.md`:87-90).
+- **Resources.** The prototype's disk rule and owned-resource protocol apply (`prds/4967-m0/README.md`, "Disk safety", "Owned-resource protocol"). Full-scale disk needs derive from the measured 0.5-scale peaks scaled by row count, never from pre-phase estimates. At 0.5 scale the database was 4.3 to 4.5 GB with 6HQ, statistics and covering indexes, with a peak `pgsql_tmp` of 1.5 GiB, before the store and slot seeds.
+- **A miss stops the run before the migration lands.**
+
+**(b) #4894's API milestone: the gate proof.**
+- The same seeds.
+- Whole-route p95 through the integrated handler with real encoding.
+- The actual scheduled stored build, against a matched folded base on the same fixture and database (the #4966 method, `prds/done/4892-analytics-pr-history-read.md`, "Stored pass fold check"). Report fold coverage, both wall times and the delta.
+
+## 7. Milestones
+
+**M1: exact provider headroom rollup and rewritten statements.**
+- **Blocked by:** the open maintainer decision (Decision Log). It starts only after that decision, and after a retention design that passes (b) is chosen.
+- **Scope:**
+  - Section 4, in a new migration (number at merge).
+  - The section 5 tests and mutations.
+  - Measurement (a).
+  - An ADR for the rollup invariant, the lock protocol and the one-statement contract: ADR-4967, a new file under adr/ with its slug chosen at implementation. Link it from `ARCHITECTURE.md`.
+  - Stale comments:
+    - the `api/internal/store/queries/provider_usage_history.sql` header ("no advisory lock");
+    - `00547_provider_usage_samples.sql` (the immutability trigger comment);
+    - `docs/provider-usage-history.md` (locking and writers).
+  - A changelog fragment (`scripts/lib/shipping-paths.sh`, `scripts/check-changelog-entry.sh`).
+- **Acceptance:** the section 5 tests green, the mutations red, and measurement (a) within the gates.
+- **In-run boundary:**
+  - `task check:api`;
+  - `go test -race -count=1` on the affected packages;
+  - the touched LiveDB tests via `./e2e/run-store-it.sh` with zero skips;
+  - the migration checks;
+  - `task docs:sync` with `task check-docs:web`;
+  - `task check:changelog-entry`;
+  - measurement (a).
+- Nothing under `.github/workflows/`.
+
+**Then #4894's API M1**, with measurement (b). It is blocked by this M1.
+
+**Landing obligations:** exact-head PR CI (full `test:api`, both LiveDB sweep jobs, `gate:repo`).
+
+## 8. Fate of the four statements
+
+- `AnalyticsOwnerAnthropicHeadroom`, `AnalyticsAllAnthropicHeadroom`, `AnalyticsOwnerCodexHeadroom` and `AnalyticsAllCodexHeadroom` (`api/internal/store/queries/analytics_capacity.sql` at :702, :851, :999 and :1196) are **rewritten in place**.
+  - Kept: names, loose identity scan, probes, caps, ranking, labels and outputs.
+  - Added: the segment-array parameters.
+- Their PR #4929 raw form moves to a `_test.go` oracle.
+- If the maintainer chooses redesign, this fate is revisited. Until M1 lands the statements stay unused, as #4894 left them.
+
+## 9. Decision Log
+
+- **0.5 scale (maintainer, 2026-12-05).** M1 ran at 0.5 scale, because the Docker data root could not hold full scale under the disk rule.
+  - Rule (c) read limits apply to measured × 2 projections.
+  - A projection only nominates a PROVISIONAL candidate. Full-scale measurement (a) is the go/no-go before any migration.
+  - The #4894 gates are unchanged.
+- **Lever 1, per-pair aggregation / work_mem (2026-12-05, measured).** Codex admin medians, raw → lever 1 at 4MB:
+  - 7d 6.17 → 4.41 s;
+  - 30d 41.2 → 31.2 s;
+  - 90d 59.6 → 47.1 s.
+  - At 256MB, 90d is 45.5 s. Projected admin 90d is 103 to 107 s against the 1.0 s statement limit. Rejected: the per-row jsonb expansion stays (README, "P0 screening").
+- **Lever 2, typed Codex child table (diagnostic).** Codex admin 7d median 3.77 s UTC, 3.99 s Kolkata. Projected combined is 8.9 / 9.4 s against 3.34 s; the per-bucket sort still spills. Rejected.
+- **Lever 4, index alone (diagnostic).**
+  - A Claude covering index takes admin 90d from 5.78 to 1.07 s, so Claude alone projects to 2.14 s against the combined 1.0 s limit.
+  - A Codex `INCLUDE (buckets)` index measured 7.06 s against 6.17 s raw: no gain.
+  - Rejected: an index cannot remove the jsonb work.
+- **Lever 3, tiers (2026-12-05/06, measured).** Projected admin 90d UTC / Kolkata:
+  - round 1 (first shape): H 5.76 / 9.92, HQ 5.69 / 6.82, 6HQ 4.69 / 9.10 s;
+  - round 2 (segment arrays as parameters, per-pair range reads "v2m", extended statistics): H 2.21 / 6.05, HQ 2.21 / 3.07, 6HQ 0.83 / 2.41 s.
+  - Single-scan "range" mode is far worse where segments are sparse (H Kolkata 32.96 s).
+  - Rollup size at 0.5 scale: H 236 MB, HQ 1180 MB, 6HQ 1220 MB.
+  - 6HQ passes: 43 s Claude, 8 min 37 s Codex.
+- **Round 3, bounded (maintainer, 2026-12-06).** One more round of levers, then pass A on the final shape and maintenance (b). If nothing qualifies, do not ask again; write this PRD as a negative result. Measured:
+  - **30-minute tier, 6H30.** Kolkata rows −17 percent, the same 54,000 probes, time within noise, rollup 748 MB against 1220 MB. 6H30 is the cheaper design if :15/:45 zones may read raw edges; that is a maintainer call.
+  - **Outer ranking v3q.** Admin 90d combined median UTC / Kolkata 0.421 / 1.201 → 0.253 / 1.014 s.
+  - **Covering rollup reads.** v3q 0.253 / 1.014 → 0.248 / 0.828 s.
+  - **Final installed candidate** (v3q6HQ + statistics + covering):
+    - admin 90d Kolkata: median 0.852, max 0.857, projected 1.715 s against 1.0 s;
+    - admin 90d UTC: projected 0.488 s;
+    - seven of eight cases pass in both zones.
+  - **Remaining Kolkata cost** (instrumented): Codex per-pair read 714 of 735 ms (54,000 probes, 423,540 rows), Claude 268 ms.
+- **Exactness (a): PASSES.**
+  - Pass A at 0.5 scale on the final shape: 336 of 336, 0 differences (strict readiness, 14 calendars × 3 zones × 4 clocks × 2 providers).
+  - Pass B after maintenance: 84 of 84.
+  - `m0r.verify()` 0 / 0.
+  - Both passes ran at `work_mem` 256MB. The 4MB equivalence is an analytical argument: the ORDER BY keys are unique (README, "Pass A at 0.5 scale on the exact final shape").
+- **Maintenance (b): FAILS** (README, "E. Rule (b)").
+  - **Copies, uncontended:** 10,004 inserting copies per provider; p99 2.2 / 3.7 ms; guard about 0.2 ms at p50 (Codex).
+  - **Retention:** all 150 batches of 1000 rows rolled back on 57014 (Claude 0.5 s, Codex 5.0 s per batch). The cost is superlinear in batch size, cause OPEN. With the product's controller, commits happen at 50 to 968 rows, every sixth to eighth batch still times out, and commits reach 340 ms.
+  - **Contended copies:**
+    - S3 deadline misses at batch 1000: 76 / 74 of 600. They are conditional on retention R below about 25 h 05 min, within about 65 minutes after a chunk boundary.
+    - 23503 on 33 copies during owner cascades.
+    - Deadline unknowns: 16 in the 30-day cascade, 61 in an adversarial worst-case chunk replacement.
+  - **Cascade:** cost multiplied by 4.6 to 4.8 against a single unlogged baseline.
+  - **Retention must be solved before any migration lands.**
+- **Triggers rather than a watermark or background rollup (2026-12-06).**
+  - A background rollup leaves a lagging tail that must be read raw, and that raw jsonb read is the cost being removed.
+  - Retention deletes the old end every tick, so a watermark would need invalidation anyway.
+  - Contrast ADR-4700 (`adr/4700-run-usage-model-folds.md`). It rejected per-row triggers on a hot upsert table and folds a non-fresh remainder live. Here the triggers are statement-level, the measured copy cost stays within budget, and admin scope cannot afford a live remainder.
+- **Online backfill, not in the migration.** Backfill inside the migration would hold the `users` and sample-table locks for minutes: the 6HQ Codex pass took 8 min 37 s at 0.5 scale. The api startup probe allows 5 minutes (`deploy/chart/values.yaml`, `startupProbe`). Rejected.
+- **1-day lock chunk.** Every tier divides it, which bounds retention's lock count. Cost: retention's exclusive chunk locks meet copies in the same chunk (S3). A 6h key is an unmeasured lever.
+- **Exclusive delete locks, shared insert locks.** Increments commute, but a recompute needs a stable chunk to be exact.
+- **Maintenance-mode trigger bypass declined.** It would add a second state that every writer must read. Bypass is unsupported, and a repair afterwards restores the invariant.
+- **Durability scope.** The rollup is derived data. It is visible atomically with its raw rows, durable as PostgreSQL is configured. A PostgreSQL crash was not tested.
+- **M1 disk-fill incident (disclosure).** A `m0r.verify()` at default `work_mem`, with no temp cap and outside the sampler, filled the Docker filesystem after 14 minutes. The transaction aborted and its temp files were removed. Fixed: `work_mem` 1GB, `temp_file_limit` 5GB, a disk check and the sampler. Full-scale estimates must derive from the measured peaks (README, "Mistakes made here").
+- **OPEN MAINTAINER DECISION (2026-12-06).** Choose one:
+  - **(1)** relax the admin 90d case for non-whole-hour time zones; or
+  - **(2)** redesign the read.
+  - Either way, retention (b) must be solved and measured before any migration lands.
+  - 6HQ is recorded as the best measured candidate, with Kolkata admin 90d as a predicted miss. Any provisional selection in this PRD is subject to this decision.
+
+## 10. Open questions
+
+- The open maintainer decision above.
+- The minimum PostgreSQL version supported for external databases (`pg_input_is_valid` needs ≥ 16).
+- Autovacuum reloptions on the rollup tables (infra owner).
+- 6HQ or 6H30 (raw :15/:45 edges).
+- What the route shows while a provider is not ready. The store returns a typed "not ready" result and runs no headroom statement; the rendering is #4894's DTO decision.
