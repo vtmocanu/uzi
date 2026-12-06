@@ -3,9 +3,9 @@
 **Issue**: #4967
 **Builds on**: PRD 4894 (`prds/4894-capacity-provider-headroom-read.md`). Refs #4894, which stays open until its API lands.
 **Evidence**: the M1 prototype and every measurement below, `prds/4967-m0/README.md` (cited by section name).
-**Status**: Open — negative result: nothing measured in M1 meets the M1 decision rule (section 2); a miss of the unchanged #4894 live gate is predicted for admin 90d in non-whole-hour zones; retention (b) fails. The provisional design (6HQ) is subject to an open maintainer decision (Decision Log). The PR carrying this PRD is non-closing: #4967 stays open as the tracking issue for that decision and the retention redesign.
+**Status**: Open — negative result: nothing measured in M1 meets the M1 decision rule (section 2); a miss of the unchanged #4894 live gate is predicted for admin 90d in Asia/Kolkata (+05:30), the only non-whole-hour zone timed (Asia/Kathmandu, +05:45, was checked for exactness only; no other non-whole-hour zone was run as a case zone); retention (b) fails. The provisional design (6HQ) is subject to an open maintainer decision (Decision Log). The PR carrying this PRD is non-closing: #4967 stays open as the tracking issue for that decision and the retention redesign.
 
-> **Negative result.** Nothing measured in M1 meets the M1 decision rule on both reads (c) and maintenance (b). Where it ran: read timings, exactness passes A and B and part C in the 0.5-scale database `proto`; the copy benchmark, the contended sub-runs and retention B in the separate maintenance database `proto_maint` (120 users × 10 + 10 identities, 26 h of history); D1b correctness at 0.02 scale. "Projected" means measured × 2 and only screens candidates. Nothing was measured at full scale. Section 4 is the best measured candidate. It is *provisional*: no migration lands until the open maintainer decision is taken and the section 6(a) full-scale run passes.
+> **Negative result.** Nothing measured in M1 meets the M1 decision rule on both reads (c) and maintenance (b). Where it ran: read timings, exactness passes A and B and part C in the 0.5-scale database `proto`, except part C's C4 chunk replacement and the HOT / insert-cost diagnostic; the copy benchmark, the contended sub-runs, retention B, C4 and that diagnostic in the separate maintenance database `proto_maint` (120 users × (10 Claude tokens + 10 Codex accounts) = 1,200 identities per provider, 26 h of history; README, "C. Maintenance in the 0.5-scale compared database", the C4 row and the HOT diagnostic); D1b correctness at 0.02 scale. "Projected" means measured × 2 and only screens candidates. Nothing was measured at full scale. Section 4 is the best measured candidate. It is *provisional*: no migration lands until the open maintainer decision is taken and the section 6(a) full-scale run passes.
 
 ## 1. Problem
 
@@ -38,9 +38,9 @@ It changes no API. #4894's API milestone then proves the gates.
   - copy p99 over the inserting copies, chunk waits included, ≤ 250 ms;
   - each contended sub-run: max over inserting copies ≤ 250 ms, with ≥ 100 inserting copies per provider;
   - zero errors, zero 55P03 and zero unknown (deadline) outcomes; an unknown is settled afterwards by payload and still counts;
-  - 10,000 inserting copies per provider within the cap;
-  - every `DeleteExpired*` batch commits (zero 57014, 55P03, cancellations, unknowns), max ≤ 300 ms, overlap batches included.
-- **(c) Reads.** Per-case limit = 4 s minus that case's #4893 worker-slot p95 (`docs/usage-analytics.md`:840-846) minus a 0.27 s margin: owner 7d 3.56, 30d 3.13, 90d 3.14, `window=all` 2.64 s; admin 7d 3.34, 30d 2.15, 90d 1.0 s. Admin all-users `window=all` ≤ 60 s, inside what the 5-minute stored gate leaves after the ~2m58s folded pass (`docs/usage-analytics.md`:848-849). (c) was M1's screening budget, applied to measured × 2 projections; it is not the gate.
+  - 10,000 inserting copies per provider within the cap (cap: 15,000 attempts or 60 minutes per provider);
+  - every `DeleteExpired*` batch commits (zero 57014, 55P03, cancellations, unknowns), max ≤ 300 ms, overlap batches included. For implementation M1 (section 6(a)) this retention clause must hold on both the full-scale seed and a fixture with ≥ 1,000 distinct identities in one expired bucket (the `proto_maint` 26 h shape), unless the maintainer records a supported identity count per instance.
+- **(c) Reads.** Per-case limit = 4 s minus that case's #4893 p95 (`docs/usage-analytics.md`:840-846; a whole-route p95 through the mounted router, which includes the history start, bounds, capacity, slots and gauges, not the slot statement alone) minus a 0.27 s margin. The margin and the limits below are the approved M1 decision rule (the plan of the #4967 M1 run), as the README timing tables apply them; they are not derived elsewhere: owner 7d 3.56, 30d 3.13, 90d 3.14, `window=all` 2.64 s; admin 7d 3.34, 30d 2.15, 90d 1.0 s. Admin all-users `window=all` ≤ 60 s, inside what the 5-minute stored gate leaves after the ~2m58s folded pass (`docs/usage-analytics.md`:848-849). (c) was M1's screening budget, applied to measured × 2 projections; it is not the gate.
 
 ## 3. Out of scope
 
@@ -68,7 +68,7 @@ It changes no API. #4894's API milestone then proves the gates.
   - Composing maxima across tiers relies on the 0..100 CHECKs on `five_hour_pct` and `seven_day_pct` (`api/internal/store/migrations/00547_provider_usage_samples.sql`). Relaxing them breaks the composition; the ADR records this.
 - Both providers' tables carry `REFERENCES users ON DELETE CASCADE` and `fillfactor 80`.
 - **Covering reads** are kept, as `PRIMARY KEY (...) INCLUDE (<payload columns>)`, not as a second index.
-  - Measured cost (README, "C. Maintenance in the 0.5-scale compared database"): with covering indexes, **0 HOT updates** on every rollup table, against 91 to 100 percent without. A direct insert's p50 rises 0.04 to 0.15 ms and its p99 0.4 to 1.0 ms.
+  - Measured cost (README, "C. Maintenance in the 0.5-scale compared database", the HOT diagnostic run in `proto_maint`): with covering indexes, **0 HOT updates** on every rollup table, against 91 to 100 percent without. A direct insert's p50 rises 0.04 to 0.15 ms and its p99 0.4 to 1.0 ms.
   - A PK INCLUDE is expected to lose HOT the same way, because INCLUDE columns are indexed. It saves the second index write. Not measured.
   - Its read effect is not measured either: M1 measured a secondary covering index (README, "Lever 3: covering rollup indexes"), and B-tree deduplication is disabled on INCLUDE indexes. Measurement 6(a) measures the PK INCLUDE form.
   - Per-table autovacuum reloptions on the rollup tables: **flag for the infra owner.** The index-only reads depend on the visibility map.
@@ -107,7 +107,7 @@ The rollup applies the raw reader's rules, or poisons the provider. Per window o
   - Copy: ≤ 1 chunk lock (one row maps to one chunk key).
   - Retention: ≤ min(1000, distinct (identity, day) pairs in the batch). 1000 is the hard bound; 2 × identities holds only in steady state.
   - Owner cascade: 0.
-  - Lock-table headroom (`max_locks_per_transaction` × `max_connections`) is a flag for small instances: one retention batch can take up to 1000 advisory locks.
+  - Lock-table headroom (`max_locks_per_transaction` × (`max_connections` + `max_prepared_transactions` + background and autovacuum workers)) is a flag for small instances: one retention batch can take up to 1000 advisory locks.
 - **One maintenance statement per transaction.** Production writes are single statements. A transaction that inserts and then deletes in the same chunk upgrades shared to exclusive and can deadlock with a peer doing the same (40P01; nothing is corrupted). This is the M1 hammer note, `prds/4967-m0/hammer.sql`. Multi-statement write transactions are unsupported; the ADR states this contract. Optional: a transaction-local marker makes a second maintenance statement fail with a clear error (the owner cascade, which fires both tables' delete triggers in one statement, must still pass).
 - **Risk, not demonstrated: retention against an owner cascade.** The delete trigger keeps owners whose delete has not committed, and the rollup tables cascade from `users`. Depending on the RI trigger firing order, a retention batch and a cascade of the same owner may deadlock on rollup rows. A two-session test in both orders is in section 5. Mitigations: rollup tables that do not cascade from `users`, with the delete trigger dropping a gone owner's rows; or document 40P01 with a retry on the user-delete path.
 
@@ -120,6 +120,7 @@ The triggers refuse anything but READ COMMITTED, so each writer pins it explicit
   3. the INSERT;
   4. `COMMIT`.
   - This only bounds lock waits. The existing "outcome unknown" contract on a deadline is kept.
+  - Implementation note: after an error, the single pgx batch (`BEGIN`…`COMMIT`) leaves the connection in an aborted transaction; pgxpool should discard it, which costs a reconnect per 55P03. `pool.BeginTx` at READ COMMITTED with `SET LOCAL lock_timeout` is the conventional alternative. Confirm the choice at implementation.
 - **Retention.** The retention session (`api/internal/store/history_retention.go`, its `set_config` line) also sets `default_transaction_isolation = 'read committed'`.
 - **Test.** Fresh sessions after `ALTER DATABASE ... SET default_transaction_isolation = 'repeatable read'`, with a probe trigger. Both writers still succeed. A mutation removing either pin must fail the test.
 
@@ -152,7 +153,7 @@ The triggers refuse anything but READ COMMITTED, so each writer pins it explicit
   4. `VACUUM (ANALYZE)` the rollup tables: the measured covering reads relied on an all-visible map and the extended statistics (README, "Design notes for the PRD").
   5. Compare-and-set `ready = true` on the captured generation.
 - **Repair** is an operator-invoked SQL function (name at implementation, documented in `docs/provider-usage-history.md`). It invalidates first (`ready = false`, `generation + 1`), then runs a pass.
-- **Unsupported bypass.** Disabled triggers, `session_replication_role = replica`, or a data-only restore; the operator runs repair after any of them.
+- **Unsupported bypass.** Disabled triggers, `session_replication_role = replica`, a data-only restore with `--disable-triggers` (or one that restores rollup data without maintenance), and logical-replication apply (which skips statement-level triggers; the initial table sync fires them) bypass maintenance; the operator runs repair afterwards.
 - **Failure model.**
   - Tested:
     - runner or session failure while PostgreSQL survives;
@@ -181,7 +182,7 @@ The triggers refuse anything but READ COMMITTED, so each writer pins it explicit
   - The cost scales with the distinct identities per expired bucket. The uncapped per-batch costs (0.5 s Claude, 5.0 s Codex) are diagnostic, at `statement_timeout` 0. The cause of the superlinear growth is OPEN.
   - (b) still fails.
 - **(b) Copies under contention.** Some contended copy sub-runs miss their deadline or fail with 23503, within the scope the README states. Attribution of the 23503s is OPEN: the control ran with the rollup triggers installed and the constraint that fired was not recorded; the copy-versus-owner-delete race exists without rollups too (the raw tables reference `users`).
-- **(c) Reads.** Admin 90d in Asia/Kolkata is a predicted miss of (c) and of the unchanged gate itself: projected 1.715 s headroom plus the 2.73 s slot p95 is about 4.45 s, over 4 s.
+- **(c) Reads.** Admin 90d in Asia/Kolkata (+05:30), the only non-whole-hour zone timed, is a predicted miss of (c) and of the unchanged gate itself: projected 1.715 s for the two headroom statements plus #4893's 2.73 s whole-route p95 (history start, bounds, capacity, slots and gauges; not the slot statement alone) is an estimated 4.45 s, over 4 s. Asia/Kathmandu (+05:45) was checked for exactness only; no other non-whole-hour zone was run as a case zone.
 
 Figures are in the Decision Log.
 
@@ -204,7 +205,7 @@ Figures are in the Decision Log.
 - **Named failing tests** (each written red first):
   - maintenance disabled (triggers off) without repair;
   - a stale aggregate;
-  - premature readiness (flip before the pass ends, or without `VACUUM (ANALYZE)`);
+  - premature readiness (flip before the pass ends, or without `VACUUM (ANALYZE)`). Observable, asserted before the `ready` compare-and-set commits: `pg_statistic_ext_data` rows exist for each rollup table's statistics object, and `pg_class.relallvisible > 0` on every non-empty rollup table;
   - a segmentation gap or overlap.
 - **Fixtures** exercise both segment kinds: rollup grains, and raw edges plus the grain containing `now`.
 - **Oracle differential.** The PR #4929 raw statements become the `_test.go` oracle. Each rewritten statement is compared with the oracle in one snapshot, on content and order. Cases include conversion cases and poison.
@@ -226,7 +227,7 @@ Figures are in the Decision Log.
   - drop the READ COMMITTED check;
   - take shared locks in the delete trigger;
   - skip the generation compare-and-set;
-  - flip `ready` before `VACUUM (ANALYZE)`;
+  - flip `ready` before `VACUUM (ANALYZE)` (red on the premature-readiness observable: no `pg_statistic_ext_data` rows, or `relallvisible` 0 on a non-empty rollup table, before the compare-and-set commits);
   - shift the date_bin origin;
   - drop the segment-array assertion;
   - drop a pin from 4.4.
@@ -242,18 +243,18 @@ Figures are in the Decision Log.
 - **Run:**
   - the pass completed (`VACUUM (ANALYZE)`, then `ready` flipped);
   - 20 timed runs per case (`hevMinRuns`, :59), each case timed twice: freshly vacuumed, and after a copy write load without vacuum;
-  - the M1 timing-hygiene items still open (README, the "Timing hygiene" table): `CHECKPOINT` and an autovacuum-idle wait before each timed batch, cases interleaved rather than back to back, and the sampler's presence recorded;
-  - the seven #4894 gate cases, plus admin 90d in Asia/Kolkata with the same metric and criterion (the #4894 gate names no zone).
+  - the M1 timing-hygiene items still open (README, the "Timing hygiene" table): `CHECKPOINT` and an autovacuum-idle wait before each timed batch, cases interleaved rather than back to back, the OS page cache controlled or its state recorded, and the sampler's presence recorded;
+  - the seven #4894 gate cases, plus admin 90d in Asia/Kolkata and admin 30d and 90d in Asia/Kathmandu, with the same metric and criterion (the #4894 gate names no zone).
 - **Pass metric, per case.** All three must hold:
-  1. the #4894 harness's combined route database work p95 (the worker-slot reader on the exact 14,011,200-row slot seed plus both headroom statements; `hevP95Limit`) ≤ 4 s. This is the unchanged gate as the harness measures it;
+  1. the #4894 harness's combined p95 ≤ 4 s (`hevP95Limit`). "Combined" is the route's database work in route order: the owner check (owner cases), history start, bounds, capacity, the worker-slot reader on the exact 14,011,200-row slot seed, both headroom statements and the gauges. This is the unchanged gate as the harness measures it;
   2. rule (a) at full scale (section 2);
   3. rule (b) at full scale (section 2).
-  - Kolkata admin 90d is a predicted miss of item 1 (about 4.45 s, section 4.7).
+  - Kolkata admin 90d is a predicted miss of item 1 (an estimated 4.45 s, section 4.7). Under option (1) of the open maintainer decision, this case (and any other relaxed case) takes the relaxed criterion the maintainer sets in PRD 4894 instead of item 1's 4 s.
 - **Maintenance controls of M1, rerun at full scale** on the product copy path as changed in section 4.4 (the pinned READ COMMITTED batch with `lock_timeout` 200 ms; a 55P03 counts under (b)):
   - the copy benchmark with per-copy rowcount and outcome attribution;
   - the contended sub-runs, each reaching ≥ 100 inserting copies per provider. M1 fell short in two: S1w 74 (Codex only) and S2x 99 / 98 (README, "Contended sub-runs");
   - the owner-cascade sub-run with a no-rollup control, to attribute 23503;
-  - retention at batch 1000 under the retention session's settings.
+  - retention at batch 1000 under the retention session's settings, on both the full-scale seed and a fixture with ≥ 1,000 distinct identities in one expired bucket (the `proto_maint` 26 h shape), unless the maintainer records a supported identity count per instance.
 - **Exactness passes A and B** at full scale.
 - **Reporting.** Every timeout, lock timeout and unknown outcome, each settled. The largest admissible Codex row is informational (`prds/4894-capacity-provider-headroom-read.md`:87-90).
 - **Resources.** The prototype's disk rule and owned-resource protocol apply (`prds/4967-m0/README.md`, "Disk safety", "Owned-resource protocol").
@@ -271,7 +272,7 @@ Figures are in the Decision Log.
 ## 7. Milestones
 
 **M1: exact provider headroom rollup and rewritten statements.**
-- **Blocked by:** the open maintainer decision (Decision Log), and a revision of this PRD that writes a chosen and measured retention design (passing (b)) into section 4. M1 cannot be dispatched as written.
+- **Blocked by:** the open maintainer decision (Decision Log), and a revision of this PRD that applies that decision and writes a chosen and measured retention design (passing (b), measured on both the full-scale seed and the ≥ 1,000-identity expired-bucket fixture of section 6(a), unless the maintainer records a supported identity count per instance) into section 4. M1 cannot be dispatched as written.
 - **Scope:**
   - Section 4, in a new migration (number at merge).
   - The section 5 tests and mutations.
@@ -345,7 +346,7 @@ Figures are in the Decision Log.
   - Both passes ran at `work_mem` 256MB. The 4MB equivalence is an analytical argument: the ORDER BY keys are unique (README, "Pass A at 0.5 scale on the exact final shape").
 - **Maintenance (b): FAILS** (README, "E. Rule (b)").
   - **Copies, uncontended:** 10,004 inserting copies per provider; p99 2.2 / 3.7 ms; guard about 0.2 ms at p50 (Codex).
-  - **Retention:** in `proto_maint` (about 1,000 identities per expired bucket) all 150 batches of 1000 rows rolled back on 57014 at about 301 ms; in the 0.5-scale `proto`, Claude committed 82 of 82 batches of 1000 (max 158 ms) and Codex 72 before 10 timed out. The cost scales with the distinct identities per expired bucket and is superlinear in batch size, cause OPEN; the uncapped per-batch costs (0.5 s Claude, 5.0 s Codex) are diagnostic, at `statement_timeout` 0. With the product's controller, commits happen at 50 to 968 rows, every sixth to eighth batch still times out, and commits reach 340 ms.
+  - **Retention:** in `proto_maint` (about 1,000 identities per expired bucket) all 150 batches of 1000 rows rolled back on 57014 at about 301 ms; in the 0.5-scale `proto`, Claude committed 82 of 82 batches of 1000 (max 158 ms) and Codex 72 before 10 timed out. The cost scales with the distinct identities per expired bucket and is superlinear in batch size, cause OPEN; the uncapped per-batch costs (0.5 s Claude, 5.0 s Codex) are diagnostic, at `statement_timeout` 0. With the product's controller in `proto_maint`, commits happen at 50 to 968 rows (`B_ret_adaptive` and S3) and every sixth to eighth batch still times out (`B_ret_adaptive`: 12 of 100 Claude, 101 of 674 Codex), with commits up to 311.6 ms there; in `proto` (`C_ret_r2_adaptive`) Codex commits reach 340.1 ms, with 55 × 57014.
   - **Contended copies:**
     - S3 deadline misses at batch 1000: 76 / 74 of 600. They are conditional on retention R below about 25 h 05 min, within about 65 minutes after a chunk boundary.
     - 23503 on 33 copies during owner cascades (attribution OPEN, section 4.7).
@@ -354,7 +355,7 @@ Figures are in the Decision Log.
   - **Retention must be solved before any migration lands.**
 - **Triggers rather than a watermark or background rollup (2026-12-06), qualified by (b).**
   - The reasons for triggers: a background rollup leaves a lagging tail that must be read raw, and that raw jsonb read is the cost being removed; retention deletes the old end every tick, so a watermark would need invalidation anyway.
-  - The qualification: the copy cost stays within budget only uncontended. Every (b) failure stems from synchronous maintenance in the triggers (the retention recompute, the chunk locks, the cascade cost).
+  - The qualification: uncontended copies stayed within budget (p99 2.2 / 3.7 ms), and so did the inserting copies of the contended S1, S1h and S2 sub-runs (max 64.7 ms, S1h Codex; README, "Contended sub-runs"). The misses were S1w (61 deadline outcomes), S3 (76 / 74 deadline outcomes at batch 1000, max 250.3 ms; 3 / 3 with the controller) and the cascade cases (S2 and S2h: 33 × 23503; S2x: 16 deadline outcomes). Every (b) failure except the unattributed 23503 errors stems from synchronous maintenance in the triggers (the retention recompute, the chunk locks, the cascade cost). The copy statement takes no lock on `users` in its guards (plain reads; only the FK check's `FOR KEY SHARE`, `api/internal/store/queries/provider_usage_history.sql` header), so the 23503 race with an owner delete can occur without any trigger.
   - Contrast ADR-4700 (`adr/4700-run-usage-model-folds.md`), which rejected per-row triggers on a hot upsert table and folds a non-fresh remainder live. An asynchronous fold with a watermark read in the same snapshot, in that style, avoids the synchronous maintenance and stays exact; the cost of its raw tail is unmeasured. It is a candidate for option (2), redesign, not rejected.
 - **Online backfill, not in the migration.** Backfill inside the migration would hold the `users` and sample-table locks for minutes: the 6HQ Codex pass took 8 min 37 s at 0.5 scale (round 1). The api startup probe allows 5 minutes (`deploy/chart/values.yaml`, `startupProbe`). Rejected.
 - **1-day lock chunk.** Every tier divides it, which bounds retention's lock count at min(1000, distinct (identity, day) pairs), with the lock-table caveat of section 4.3. Cost: retention's exclusive chunk locks meet copies in the same chunk (S3). A 6h key is an unmeasured lever.
@@ -363,7 +364,7 @@ Figures are in the Decision Log.
 - **Durability scope.** The rollup is derived data. It is visible atomically with its raw rows, durable as PostgreSQL is configured. A PostgreSQL crash was not tested.
 - **M1 disk-fill incident (disclosure).** A `m0r.verify()` at default `work_mem`, with no temp cap and outside the sampler, filled the Docker filesystem after 14 minutes. The transaction aborted and its temp files were removed. Fixed: `work_mem` 1GB, `temp_file_limit` 5GB, a disk check and the sampler. Full-scale estimates must derive from the measured peaks (README, "Mistakes made here").
 - **OPEN MAINTAINER DECISION (2026-12-06).** Choose one:
-  - **(1)** relax the admin 90d case for non-whole-hour time zones. This changes the #4894 live gate for that case (an edit of PRD 4894 by the maintainer); it is not "gates unchanged". Or
+  - **(1)** relax the admin 90d case where it is predicted to miss: Asia/Kolkata (+05:30), the only non-whole-hour zone timed; Asia/Kathmandu (+05:45) was checked for exactness only, and no other non-whole-hour zone was run as a case zone, so which zones a relaxation covers is part of the decision. This changes the #4894 live gate for that case (an edit of PRD 4894 by the maintainer); it is not "gates unchanged". Or
   - **(2)** redesign the read (candidates include the asynchronous fold above).
   - Either way, retention (b) must be solved and measured before any migration lands.
   - 6HQ is recorded as the best measured candidate, with Kolkata admin 90d as a predicted miss. Any provisional selection in this PRD is subject to this decision.
@@ -371,5 +372,5 @@ Figures are in the Decision Log.
 - **PostgreSQL ≥ 16 (settled, 2026-12-06).** Already required by existing migrations and queries (section 4.2).
 - **Open: 6HQ or 6H30** (raw :15/:45 edges; maintainer).
 - **Open: infra-owner flags.** Autovacuum reloptions on the rollup tables, and the WAL and backup volume the rollup tables add.
-- **Open: replication and data-only restore** skip the triggers; the operator repair (section 4.5) is the documented remedy, to be confirmed for the supported topologies.
+- **Open: replication and data-only restore.** A data-only restore with `--disable-triggers` (or one that restores rollup data without maintenance), and logical-replication apply (which skips statement-level triggers; the initial table sync fires them), bypass maintenance; repair (section 4.5) runs afterwards. To be confirmed for the supported topologies.
 - **Open: what the route shows while a provider is not ready.** The store returns a typed "not ready" result and runs no headroom statement; the rendering is #4894's DTO decision.

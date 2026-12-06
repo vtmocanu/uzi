@@ -3,7 +3,7 @@
 **Issue**: #4894
 **Builds on**: PRD 4692 (`prds/done/4692-provider-usage-limit-history.md`), which records the samples and left "any read API" to a later issue.
 **Blocked by**: the worker-slot samples PRD (#4893). Both change the Capacity DTO, handler and fixtures, so they land in sequence.
-**Status**: Open. The #4894 run's plan split section 6's M1 into three run milestones; its first (the store statements, their tests, the plan guard and the measurement harness) is delivered, so section 6's M1 is only partly delivered. The API, the full measurement, docs and specs are deferred by the maintainer (2026-12-01) after the M1 measurement predicted a miss on the live gate. Follow-up PRD 4967 (`prds/4967-provider-headroom-read-design.md`) records the read-design investigation (a negative result with a provisional design and an open maintainer decision); the API (section 6 M1 remainder) is blocked by PRD 4967 M1, which waits on that decision.
+**Status**: Open. The #4894 run's plan split section 6's M1 into three run milestones; its first (the store statements, their tests, the plan guard and the measurement harness) is delivered, so section 6's M1 is only partly delivered. The API, the full measurement, docs and specs are deferred by the maintainer (2026-12-01) after the M1 measurement predicted a miss on the live gate. Follow-up PRD 4967 (`prds/4967-provider-headroom-read-design.md`) records the read-design investigation (a negative result with a provisional design and an open maintainer decision); the API (section 6 M1 remainder) is blocked by PRD 4967 M1, which waits on that decision and also needs a measured retention redesign.
 
 ## 1. Problem
 
