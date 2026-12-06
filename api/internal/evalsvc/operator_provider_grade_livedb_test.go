@@ -321,21 +321,40 @@ func (g *opGrade) pin(evalID uuid.UUID, cross bool) (mode, custody *string, keyR
 	return mode, custody, keyRev
 }
 
-// wantPin asserts a frozen reviewer pin: an organization-funded one records its mode, the custody id and the
-// key_rev; a per-user-key one keeps the legacy shape (no mode) with its key row.
+// pinnedRevision reads the definition revision a reviewer pin froze out of the stored grade_config JSON: the lead's
+// lead_provider_revision or the cross reviewer's cross_provider_revision, the references the revision prune reads.
+func (g *opGrade) pinnedRevision(evalID uuid.UUID, cross bool) int32 {
+	g.t.Helper()
+	field := "lead_provider_revision"
+	if cross {
+		field = "cross_provider_revision"
+	}
+	var revision *int32
+	if err := g.env.pool.QueryRow(g.t.Context(), `SELECT (grade_config ->> $2::text)::int FROM evals WHERE id = $1`, evalID, field).Scan(&revision); err != nil {
+		g.t.Fatalf("read the pinned revision %s: %v", field, err)
+	}
+	if revision == nil {
+		g.t.Fatalf("the stored grade_config has no %s", field)
+	}
+	return *revision
+}
+
+// wantPin asserts a frozen reviewer pin: every provider pin records its mode, the key id and the key_rev. An
+// organization-funded one names operator_key and the custody row's identity; a per-user-key one names user_key
+// and carries its key row.
 func (g *opGrade) wantPin(evalID uuid.UUID, cross, operator bool) {
 	g.t.Helper()
 	mode, custody, keyRev := g.pin(evalID, cross)
 	if custody == nil || keyRev == nil {
-		g.t.Fatalf("pin (cross=%t) custody recorded %t, key_rev recorded %t, want both", cross, custody != nil, keyRev != nil)
+		g.t.Fatalf("pin (cross=%t) key id recorded %t, key_rev recorded %t, want both", cross, custody != nil, keyRev != nil)
 	}
 	got := "(none)"
 	if mode != nil {
 		got = *mode
 	}
 	if !operator {
-		if mode != nil {
-			g.t.Fatalf("pin (cross=%t) mode = %q, want a per-user-key pin with no provider_key_mode", cross, got)
+		if mode == nil || got != "user_key" {
+			g.t.Fatalf("pin (cross=%t) mode = %q, want a per-user-key pin that records provider_key_mode user_key", cross, got)
 		}
 		return
 	}
@@ -575,10 +594,17 @@ func TestEvalOperatorReviewerLiveDB(t *testing.T) {
 			g.ingest(cross, gradeTestResult("5"))
 		})
 
-		t.Run("a per-user pin with no mode still grades", func(t *testing.T) {
+		// A new per-user pin records user_key (wantPin); the pin of an eval frozen before the organization mode
+		// existed has no provider_key_mode at all. Strip the field from the stored pin to be that legacy shape.
+		t.Run("a legacy per-user pin with no mode still grades", func(t *testing.T) {
 			g := env.newGrade(t, opGradeOpts{lead: opLeadPersonal})
 			draft := g.create()
 			g.wantPin(draft.ID, false, false)
+			env.exec(t, `UPDATE evals SET grade_config = grade_config - 'provider_key_mode' WHERE id = $1`, draft.ID)
+			mode, custody, keyRev := g.pin(draft.ID, false)
+			if mode != nil || custody == nil || keyRev == nil {
+				t.Fatalf("precondition: mode present %t, key id present %t, key_rev present %t, want the mode stripped and the key row kept", mode != nil, custody != nil, keyRev != nil)
+			}
 			view, err := g.confirm(draft)
 			if err != nil || view.Status != "running" {
 				t.Fatalf("confirm: status=%q err=%v", view.Status, err)
@@ -593,7 +619,7 @@ func TestEvalOperatorReviewerLiveDB(t *testing.T) {
 			}
 			g.claimSQL(run)
 			if input, err := g.read(run); err != nil || len(input.Patch) == 0 {
-				t.Fatalf("per-user pin with no mode: input = %+v, err=%v", input, err)
+				t.Fatalf("legacy per-user pin with no mode: input = %+v, err=%v", input, err)
 			}
 			g.ingest(run, gradeTestResult("5"))
 		})
@@ -649,6 +675,70 @@ func TestEvalOperatorReviewerLiveDB(t *testing.T) {
 			input, err := g.read(cross)
 			g.wantRefusedInput(cross, input, err)
 		})
+	})
+
+	// The pin freezes a definition revision and an admin edit prunes the revisions nothing references. The trials
+	// of these scenarios are vendor-funded, so no candidate and no run references the reviewer's revision: the
+	// eval's own reviewer reference (grade_config's lead or cross provider revision) is the only thing that keeps
+	// it alive until its grade is admitted. The second edit shows the prune is live: the intermediate revision
+	// nothing references is deleted while the pinned one is not.
+	t.Run("an admin edit keeps the reviewer's frozen revision", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			opts  opGradeOpts
+			cross bool
+		}{
+			{"lead reviewer", opGradeOpts{}, false},
+			{"cross reviewer behind a Codex lead", opGradeOpts{cross: true}, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				g := env.newGrade(t, tc.opts)
+				draft := g.create()
+				g.wantPin(draft.ID, tc.cross, true)
+				if got := g.pinnedRevision(draft.ID, tc.cross); got != 1 {
+					t.Fatalf("the pin froze revision %d, want the definition's first revision", got)
+				}
+				if got := g.def.edit(); got != 2 {
+					t.Fatalf("the first edit committed revision %d, want 2", got)
+				}
+				if n := g.def.prune(); n != 0 || !g.def.hasRevision(1) || !g.def.hasRevision(2) {
+					t.Fatalf("prune after the first edit deleted %d revisions, revisions 1/2 present %t/%t, want none deleted: revision 1 is pinned and revision 2 is current",
+						n, g.def.hasRevision(1), g.def.hasRevision(2))
+				}
+				if got := g.def.edit(); got != 3 {
+					t.Fatalf("the second edit committed revision %d, want 3", got)
+				}
+				if n := g.def.prune(); n != 1 || g.def.hasRevision(2) || !g.def.hasRevision(1) || !g.def.hasRevision(3) {
+					t.Fatalf("prune after the second edit deleted %d revisions, revisions 1/2/3 present %t/%t/%t, want only the unreferenced revision 2 deleted",
+						n, g.def.hasRevision(1), g.def.hasRevision(2), g.def.hasRevision(3))
+				}
+				if got := g.pinnedRevision(draft.ID, tc.cross); got != 1 {
+					t.Fatalf("after the edits the pin names revision %d, want revision 1 unchanged", got)
+				}
+
+				view, err := g.confirm(draft)
+				if err != nil || view.Status != "running" {
+					t.Fatalf("confirm after the edits: status=%q err=%v, want running at the frozen revision", view.Status, err)
+				}
+				g.view = view
+				g.finishTrial(0)
+				g.advance()
+				if tc.cross {
+					g.settleSingle(g.openGrade())
+					g.advance()
+				}
+				run := g.openGrade()
+				// The grade run is bound at the frozen revision (1), not the current one (3), with the custody
+				// row's identity.
+				g.wantOperatorGradeRun(run)
+				payload, err := g.claim()
+				g.wantDelivered(payload, err, run)
+				input, err := g.read(run)
+				if err != nil || len(input.Patch) == 0 {
+					t.Fatalf("grader input at the frozen revision = %+v, err=%v, want the frozen artifact", input, err)
+				}
+			})
+		}
 	})
 
 	t.Run("revoked", func(t *testing.T) {
