@@ -22,10 +22,11 @@ import (
 
 // handleNotify delivers one generic notification to the user's DM (PRD #46
 // M2). It reuses the run-state path's delivery resolution + per-user opt-in gating
-// (DeliveryVerifier.VerifiedDM) but NOT its rendering: there is no run/repo context, so
-// it never calls GetSlackRunContext. Unlinked / opted-out / unconfirmed users drop
-// silently; every failure logs redacted and returns (a Slack problem never affects
-// the caller — the notification row is already persisted).
+// (DeliveryVerifier.VerifiedDM) but NOT its rendering: there is no run/repo card context.
+// The one run read it makes is a judge review's reviewed-run label (judgeRunLabel), taken only
+// once every routing decision before the post says the DM goes out. Unlinked / opted-out /
+// unconfirmed users drop silently; every failure logs redacted and returns (a Slack problem never
+// affects the caller — the notification row is already persisted).
 //
 // A durable notification (ev.deliveryID set, issue #1675) is marked delivered after the
 // DM posts, and also on the terminal no-link outcomes (the user has no confirmed Slack
@@ -68,6 +69,34 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 	// only where the post would have gone out.
 	if n.deferNotification(ctx, view, ev, class) {
 		return
+	}
+	// A judge review names the run it reviewed. The lookup is a store round trip bounded by
+	// judgeLabelTimeout, so everything it could have outlived is decided again after it: the
+	// destination (a relink or unlink while it ran), and the routing, from a deliberate second
+	// (fresh) read of the owner's view instead of the memoized one above. judge_review carries no
+	// codex or credential fence, so no fence pass is re-run. The post, settle and prune below use the
+	// drain's ctx, never the lookup's.
+	if label, looked := n.judgeRunLabel(ctx, ev); looked {
+		ch, _, v := n.verifier.VerifiedDM(ctx, ev.userID)
+		if v != VerdictMatch {
+			if v == VerdictUndeliverable {
+				n.markDelivered(ctx, ev)
+			}
+			return
+		}
+		channel = ch
+		fresh := n.viewFor(ctx, ev.userID)
+		if class == classAutomation && fresh().prefs.holdsBack(classAutomation, false) {
+			n.settleSuppressed(ctx, ev)
+			return
+		}
+		if n.deferNotification(ctx, fresh, ev, class) {
+			return
+		}
+		if label != "" {
+			ev.runLabel = label
+			blocks, fallback = notificationBlocks(ev)
+		}
 	}
 	if _, err := n.poster.PostBlocks(ctx, channel, "", fallback, blocks); err != nil {
 		n.logf("post notification", err)
@@ -145,6 +174,35 @@ func (n *Notifier) deferNotification(ctx context.Context, view viewFn, ev notify
 		n.pruneSettled(ctx, ev)
 	}
 	return v.holds()
+}
+
+// judgeRunLabel names the run a judge review reviewed: "repo#iid title", each part bounded and
+// scrubbed by cardText. looked reports whether a lookup was made (a judge_review with a run), which is
+// what makes handleNotify re-resolve the destination and routing; an empty label with looked true means
+// the review posts as it always has: the read failed or timed out, the row is another owner's, or the
+// run has no issue. The lookup runs under its own deadline; the deadline only signals cancellation, so
+// the drain waits for the lookup to return.
+func (n *Notifier) judgeRunLabel(ctx context.Context, ev notifyEvent) (label string, looked bool) {
+	if ev.kind != "judge_review" || ev.runID == uuid.Nil {
+		return "", false
+	}
+	lctx, cancel := context.WithTimeout(ctx, n.judgeLabelTimeout)
+	defer cancel()
+	rc, err := n.store.GetSlackRunContext(lctx, ev.runID)
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			n.logf("read judge run label", err)
+		}
+		return "", true
+	}
+	if lctx.Err() != nil {
+		return "", true
+	}
+	if rc.UserID != ev.userID || !rc.IssueIid.Valid {
+		return "", true
+	}
+	return strings.TrimSpace(fmt.Sprintf("%s#%d %s",
+		cardText(rc.PathWithNamespace, cardTitleMax), rc.IssueIid.Int64, cardText(rc.IssueTitle, cardTitleMax))), true
 }
 
 // verifiedForNotify resolves (and opens) the owner's DM before anything else. No deliverable
@@ -256,6 +314,9 @@ func notifyLinkLabel(raw string) string {
 //
 //   - title is a FIXED caller label, EscapeMrkdwn'd anyway (defense in depth) before it
 //     becomes the bold head; the emoji is a fixed caller glyph rendered raw.
+//   - runLabel (a judge review's reviewed run, "repo#iid title") is untrusted forge text: cardText
+//     bounds and scrubs it, and it is rendered as a plain_text context element directly after the
+//     title, so Slack shows it literally and none of its markup acts.
 //   - facts are caller-built TRUSTED strings that INTENTIONALLY carry markup (bold, code
 //     chips, verdict emoji) built from closed enums/ints, so they are ScrubSecrets'd but
 //     NOT EscapeMrkdwn'd — escaping would break the intended markup.
@@ -278,7 +339,8 @@ func notifyLinkLabel(raw string) string {
 //
 // The fallback is built from FIXED/escaped fields only — never a raw model summary alone:
 // the escaped title, then the facts with their markup stripped (so the verdict/count still
-// appear as the OS-notification text), then the escaped, length-bounded body.
+// appear as the OS-notification text), then the escaped, length-bounded body. A run label follows the
+// escaped title as " · label", escaped like it.
 func notificationBlocks(ev notifyEvent) (blocks []slack.Block, fallback string) {
 	title := EscapeMrkdwn(strings.TrimSpace(ev.title))
 	head := "*" + title + "*"
@@ -287,6 +349,11 @@ func notificationBlocks(ev notifyEvent) (blocks []slack.Block, fallback string) 
 	}
 	blocks = []slack.Block{slack.NewSectionBlock(
 		slack.NewTextBlockObject(slack.MarkdownType, head, false, false), nil, nil)}
+
+	if ev.runLabel != "" {
+		blocks = append(blocks, slack.NewContextBlock("slack_notify_run_ref",
+			slack.NewTextBlockObject(slack.PlainTextType, ev.runLabel, false, false)))
+	}
 
 	if len(ev.facts) > 0 {
 		blocks = append(blocks, slack.NewContextBlock("slack_notify_facts",
@@ -322,9 +389,13 @@ func notificationBlocks(ev notifyEvent) (blocks []slack.Block, fallback string) 
 
 // notificationFallback is the OS-notification text for a generic notification, built
 // from fixed/escaped fields ONLY (never a raw model summary alone): the escaped title,
-// the facts with their trusted markup stripped, and the escaped, length-bounded body.
+// the run label when there is one, the facts with their trusted markup stripped, and the escaped,
+// length-bounded body.
 func notificationFallback(ev notifyEvent) string {
 	s := EscapeMrkdwn(strings.TrimSpace(ev.title))
+	if ev.runLabel != "" {
+		s += " · " + EscapeMrkdwn(ev.runLabel)
+	}
 	if len(ev.facts) > 0 {
 		s += " — " + EscapeMrkdwn(notifyFactMarkupStripper.Replace(strings.Join(ev.facts, ", ")))
 	}

@@ -100,7 +100,9 @@ type digestFence struct {
 }
 
 // notifyView is everything the notifier decides a post with, read once per drained event: the
-// owner's choice for each class (#4849), their quiet window and their digest time.
+// owner's choice for each class (#4849), their quiet window and their digest time. The one deliberate
+// exception is a judge review DM with a run: its reviewed-run lookup (judgeRunLabel) is a store round
+// trip, so handleNotify reads a second, fresh view after it and decides the routing again.
 type notifyView struct {
 	prefs  notifyPrefs
 	quiet  quietHours
@@ -119,7 +121,8 @@ func (v notifyView) defers(c notifyClass, now time.Time) (bool, time.Time) {
 }
 
 // viewFn is the lazy, memoized read of an owner's notifyView for one drained event: the first call
-// reads the store, every later call returns the same view. Each drain entry point builds one
+// reads the store, every later call returns the same view. A second viewFor of the same drained event
+// is a fresh read: handleNotify takes one on the judge lookup path only. Each drain entry point builds one
 // (handle, handleHealth, reconcileThread, handleNotify) and passes it down, so a re-driven pass, a
 // replayed nudge or a second gate decision of the event never reads again.
 type viewFn func() notifyView
