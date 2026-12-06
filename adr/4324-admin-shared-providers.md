@@ -429,8 +429,13 @@ added organization-funded evals:
    and that deploy re-applies the migrations on boot and could write a new organization-funded pin
    unchecked. If the current image came back, start over from step 2 and run the check again. Then deploy
    the older image, pinning the older chart version (a `0.*` target revision re-resolves to the newest
-   chart), and restore `api.replicaCount` or self-heal. **Any rows:** start the current image again, have
-   the listed owners resolve them, and repeat from step 2.
+   chart), and restore `api.replicaCount` or self-heal. **Any rows:** start the current image again and
+   find the rows with the step 3 check, which lists `blocker`, `owner_user_id`, `eval_id` and `run_id`. Have
+   the listed owners resolve them: for an `operator_candidate` or `operator_reviewer_pin` row, as in step 1;
+   for a `nonterminal_operator_eval_trial` row, the owner runs `uzi eval cancel <eval-id>` if its eval still
+   exists, or `uzi run cancel <run-id>` if the eval was deleted and the run is orphaned; for a
+   `nonterminal_operator_eval_grade` row, the owner runs `uzi run cancel <run-id>`. After the listed rows
+   clear, repeat from step 2, including running the check again.
 
 ```sql
 SELECT DISTINCT 'operator_candidate' AS blocker, e.owner_user_id AS owner_user_id, c.eval_id AS eval_id, NULL::uuid AS run_id
