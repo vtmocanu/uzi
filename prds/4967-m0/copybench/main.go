@@ -9,10 +9,12 @@
 // connection configured like the retention session (statement_timeout 300ms, lock_timeout 200ms, read committed;
 // store.OpenHistoryRetentionSession) under a 1.75 s work context (historyretention.totalBudget minus cleanupReserve).
 //
-//   copybench copy      -dsn D -run R -provider anthropic|codex [-mode copy|direct] [-workers 4] [-target N] [-cap 15000]
-//                       [-tmax 60m] [-rate items/s] [-out FILE] [-locks FILE] [-lockms 20]
-//                       [-retention -ret-out FILE -ret-delay 0 -ret-pause 0 -ret-batch 1000 -ret-max N -ret-cutoff now-24h|RFC3339]
-//   copybench retention -dsn D -ret-out FILE [-ret-batch 1000] [-ret-max N] [-ret-cutoff now-24h|RFC3339] [-ret-tables anthropic,codex]
+//	copybench copy      -dsn D -run R -provider anthropic|codex [-mode copy|direct] [-workers 4] [-target N] [-cap 15000]
+//	                    [-tmax 60m] [-rate items/s] [-out FILE] [-locks FILE] [-lockms 20]
+//	                    [-retention -ret-out FILE -ret-delay 0 -ret-pause 0 -ret-batch 1000 -ret-max N -ret-cutoff now-24h|RFC3339 -ret-tables T
+//	                     -ret-adaptive -ret-maxfail 50]
+//	copybench retention -dsn D -ret-out FILE [-ret-batch 1000] [-ret-max N] [-ret-cutoff now-24h|RFC3339] [-ret-tables anthropic,codex]
+//	                    [-ret-adaptive] [-ret-maxfail 50]
 //
 // The copy items come from mb.plan (maint_fixture.sql): per item the driver first writes the gauge row to the item's values
 // (untimed; the poller's own upsert), then times ONE copy. Nothing is retried: a failed or skipped copy is recorded and the
@@ -39,20 +41,20 @@ import (
 const copyTimeout = 250 * time.Millisecond
 
 type item struct {
-	seq                         int
-	kind                        string
-	user, ident                 string
-	observed                    time.Time
-	aRev                        int64
-	aSource                     string
-	aFive                       *int16
-	aFiveReset                  *time.Time
-	aSeven                      *int16
-	aSevenReset                 *time.Time
-	gaugeRev                    int64
-	cGen, cCredRev              int64
-	cSig, gaugeSig              string
-	cBuckets, cExpected         []byte
+	seq                 int
+	kind                string
+	user, ident         string
+	observed            time.Time
+	aRev                int64
+	aSource             string
+	aFive               *int16
+	aFiveReset          *time.Time
+	aSeven              *int16
+	aSevenReset         *time.Time
+	gaugeRev            int64
+	cGen, cCredRev      int64
+	cSig, gaugeSig      string
+	cBuckets, cExpected []byte
 }
 
 type result struct {
@@ -131,6 +133,8 @@ func main() {
 	retMax := fs.Int("ret-max", 0, "stop after this many batches (0: until a cycle deletes nothing)")
 	retCut := fs.String("ret-cutoff", "now-24h", "now-24h (read from the database clock each cycle) or a fixed RFC3339 instant")
 	retTables := fs.String("ret-tables", "anthropic,codex", "tables, in order")
+	retAdaptive := fs.Bool("ret-adaptive", false, "retention: size each table's batch like historyretention.BatchController (start at -ret-batch, halve on 57014, grow back)")
+	retMaxFail := fs.Int("ret-maxfail", 50, "retention: stop after this many failed batches")
 	must(fs.Parse(os.Args[2:]), "flags")
 	if *dsn == "" {
 		must(errors.New("no -dsn and no $PGDSN"), "dsn")
@@ -139,30 +143,32 @@ func main() {
 
 	switch sub {
 	case "retention":
-		must(retentionLoop(ctx, *dsn, *retsrc, *retOut, 0, *retPause, *retBatch, *retMax, *retCut, *retTables, nil), "retention")
+		must(retentionLoop(ctx, *dsn, *retsrc, *retOut, 0, *retPause, *retBatch, *retMax, *retCut, *retTables, *retAdaptive, *retMaxFail), "retention")
 	case "copy":
 		must(copyRun(ctx, copyCfg{dsn: *dsn, run: *run, provider: *provider, mode: *mode, workers: *workers, target: *target,
 			capN: *capN, tmax: *tmax, rate: *rate, out: *out, locks: *locks, lockms: *lockms, sqlsrc: *sqlsrc, retsrc: *retsrc,
 			retOn: *retOn, retOut: *retOut, retDelay: *retDelay, retPause: *retPause, retBatch: *retBatch, retMax: *retMax,
-			retCut: *retCut, retTables: *retTables}), "copy")
+			retCut: *retCut, retTables: *retTables, retAdaptive: *retAdaptive, retMaxFail: *retMaxFail}), "copy")
 	default:
 		must(fmt.Errorf("unknown subcommand %q", sub), "usage")
 	}
 }
 
 type copyCfg struct {
-	dsn, run, provider, mode          string
-	workers, target, capN             int
-	tmax                              time.Duration
-	rate                              float64
-	out, locks                        string
-	lockms                            int
-	sqlsrc, retsrc                    string
-	retOn                             bool
-	retOut                            string
-	retDelay, retPause                time.Duration
-	retBatch, retMax                  int
-	retCut, retTables                 string
+	dsn, run, provider, mode string
+	workers, target, capN    int
+	tmax                     time.Duration
+	rate                     float64
+	out, locks               string
+	lockms                   int
+	sqlsrc, retsrc           string
+	retOn                    bool
+	retOut                   string
+	retDelay, retPause       time.Duration
+	retBatch, retMax         int
+	retCut, retTables        string
+	retAdaptive              bool
+	retMaxFail               int
 }
 
 func poolFor(ctx context.Context, dsn, app string, n int) (*pgxpool.Pool, error) {
@@ -318,13 +324,12 @@ func copyRun(ctx context.Context, c copyCfg) error {
 		}()
 	}
 	var retWG sync.WaitGroup
-	retDone := make(chan struct{})
 	var retErr error
 	if c.retOn {
 		retWG.Add(1)
 		go func() {
 			defer retWG.Done()
-			retErr = retentionLoop(ctx, c.dsn, c.retsrc, c.retOut, c.retDelay, c.retPause, c.retBatch, c.retMax, c.retCut, c.retTables, retDone)
+			retErr = retentionLoop(ctx, c.dsn, c.retsrc, c.retOut, c.retDelay, c.retPause, c.retBatch, c.retMax, c.retCut, c.retTables, c.retAdaptive, c.retMaxFail)
 		}()
 	}
 
@@ -521,11 +526,37 @@ func lockSampler(ctx context.Context, dsn string, f *os.File, period time.Durati
 
 func tabs(s string) string { return strings.ReplaceAll(s, "\t", " ") }
 
+// batchCtl is a port of historyretention.BatchController (maxBatch 1000, minBatch 50, holdTicks 20): a statement timeout halves the batch
+// and remembers the size that timed out as a ceiling; a success grows it halfway toward the ceiling (never to it) while the ceiling
+// holds, else doubles it toward maxBatch.
+type batchCtl struct {
+	batch, ceiling int32
+	hold           int
+}
+
+func (c *batchCtl) timedOut(b int32) {
+	c.ceiling, c.hold = b, 20
+	c.batch = max(b/2, 50)
+}
+
+func (c *batchCtl) succeeded(b int32) {
+	if c.ceiling == 0 || b >= c.ceiling {
+		c.ceiling, c.hold = 0, 0
+		c.batch = min(b*2, 1000)
+		return
+	}
+	c.hold--
+	c.batch = max(b, b+(c.ceiling-b)/2)
+	if c.hold <= 0 {
+		c.ceiling = 0
+	}
+}
+
 // retentionLoop runs the real DeleteExpired* statements on a connection set up like the retention session. Each cycle reads
 // one cutoff, then one batch per table (in -ret-tables order), the way one retention tick does; batches run back to back
 // (-ret-pause 0) so the benchmark is the worst case a tick can create. It ends at -ret-max batches, or after a cycle in which
 // every table deleted nothing, or when stop is closed (not used: the loop is bounded by the two conditions above).
-func retentionLoop(ctx context.Context, dsn, retsrc, outPath string, delay, pause time.Duration, batch, maxBatches int, cutoffSpec, tables string, _ chan struct{}) error {
+func retentionLoop(ctx context.Context, dsn, retsrc, outPath string, delay, pause time.Duration, batch, maxBatches int, cutoffSpec, tables string, adaptive bool, maxFail int) error {
 	if delay > 0 {
 		time.Sleep(delay)
 	}
@@ -562,6 +593,10 @@ func retentionLoop(ctx context.Context, dsn, retsrc, outPath string, delay, paus
 		}
 	}
 	n, fails := 0, 0
+	ctls := map[string]*batchCtl{}
+	for _, tb := range strings.Split(tables, ",") {
+		ctls[tb] = &batchCtl{batch: int32(batch)}
+	}
 	for {
 		allCommit := true
 		var cutoff time.Time
@@ -580,8 +615,12 @@ func retentionLoop(ctx context.Context, dsn, retsrc, outPath string, delay, paus
 				return fmt.Errorf("unknown table %q", tb)
 			}
 			wctx, cancel := context.WithTimeout(ctx, 1750*time.Millisecond)
+			size := int32(batch)
+			if adaptive {
+				size = ctls[tb].batch
+			}
 			start := time.Now()
-			tag, err := conn.Exec(wctx, sql, cutoff, int32(batch))
+			tag, err := conn.Exec(wctx, sql, cutoff, size)
 			dur := time.Since(start)
 			outcome, code := classify(wctx, err)
 			cancel()
@@ -597,7 +636,15 @@ func retentionLoop(ctx context.Context, dsn, retsrc, outPath string, delay, paus
 			total += rows
 			n++
 			if f != nil {
-				fmt.Fprintf(f, "%d\t%s\t%s\t%d\t%.3f\t%s\n", start.UnixMicro(), tb, cutoff.UTC().Format(time.RFC3339Nano), rows, float64(dur.Microseconds())/1000, outcome)
+				fmt.Fprintf(f, "%d\t%s\t%s\t%d\t%.3f\t%s\t%d\n", start.UnixMicro(), tb, cutoff.UTC().Format(time.RFC3339Nano), rows, float64(dur.Microseconds())/1000, outcome, size)
+			}
+			if adaptive {
+				switch outcome {
+				case "commit":
+					ctls[tb].succeeded(size)
+				case "57014":
+					ctls[tb].timedOut(size)
+				}
 			}
 			if maxBatches > 0 && n >= maxBatches {
 				return nil
@@ -606,8 +653,9 @@ func retentionLoop(ctx context.Context, dsn, retsrc, outPath string, delay, paus
 				// a failed batch is recorded; the next cycle retries the same range with a fresh cutoff (bounded: 50 failures)
 				allCommit = false
 				fails++
-				if fails >= 50 {
-					return fmt.Errorf("50 failed batches; stopping")
+				if fails >= maxFail {
+					fmt.Fprintf(os.Stderr, "copybench: retention: %d failed batches; stopping\n", fails)
+					return nil
 				}
 				time.Sleep(50 * time.Millisecond)
 			}

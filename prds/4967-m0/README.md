@@ -7,7 +7,7 @@ validated for correctness at scale 0.02 (see "Part D1b"). The 0.5-scale timings 
 (m1, phases P0 to P4) are recorded in "Round 1" below; "Round 2" measures a second statement shape (v2: segment arrays as
 parameters, one range read per pair and tier, aggregation inside the per-pair LATERAL) on the same data, and lists the review
 fixes of the prototype tooling; "Round 3" measures a 30 minute tier, a restructured outer ranking and covering rollup indexes, and records the candidate left installed. The full exactness pass A at 0.5 scale on that exact candidate is recorded at the end of Round 3
-("Pass A at 0.5 scale on the exact final shape"); the maintenance measurements are added by a later part.
+("Pass A at 0.5 scale on the exact final shape"); the maintenance measurements (rule (b): the copy benchmark, the contended sub-runs, retention, the 0.5-scale maintenance work and exactness pass B) are in "Maintenance (b) and pass B" at the end.
 
 ## Purpose
 
@@ -54,6 +54,8 @@ quarter-hour stack, and "lever 1") against the four raw statements, which stay t
 | `m3_tierset.sh`, `m3_tables.py` | round 3: the phases of one tier set / candidate (`build`, `oracle`, `stats`, `cover`, `eq`, `time`, `explain`, `best`, `drop`), the projected / measured matrices, the full table and the EXPLAIN summary (rows, probes, buffers, heap fetches) |
 | `r3_best_statements.sql` | round 3: the generated statement texts of the candidate left installed (v3q6HQ + xs + cov), as timed |
 | `m4_passA.sh` | m1 follow-up: the full exactness pass A of the candidate AS INSTALLED (four clocks, one psql session each, behind a diskcheck, wrapped in the sampler) |
+| `copybench/main.go`, `maint_run.sh`, `maint_funcs.sql`, `maint_fixture.sql`, `maint_report.sql`, `maint_locks.py` | maintenance part: the Go driver that runs the REAL copy and `DeleteExpired*` statements (pgxpool, 250 ms context; the retention session settings), the phase script (`build`, `setup`, `a-guard`, `a-bulk`, `s1-chunk`, `s1w`, `s2-cascade`, `b-ret`, `s3-prep`, `s3-run`, `c-*`), the benchmark schema `mb` (identities, plans, results, settlement of unknown outcomes), the fixture, the report tables and the lock-pair summary |
+| `m5_passB.sh` | maintenance part: exactness pass B (one clock after the maintenance work, `-v relaxed=1`) |
 | `round1_wrappers/run-*.sh`, `r2_cover.sql`, `m3_ranges.sql` | the ad-hoc drivers of round 1 (P0, P2, P3 incl. the lever-4 index drivers `run-p3a.sh` / `run-p3b.sh`, P4, pass A, verify), of the round-2 covering-index diagnostic and of the round-3 range-count query, committed unchanged from the scratch directory (see "How round 1 was driven") |
 
 Round 3 also changed: `rollup.sql` (tier sets 6H30 and 6H30Q, `-v action=cover|uncover`), `v2.sql` (four tiers, `rank` oracle / keys / pair / pairk: candidates `v3k`, `v3p`, `v3q`), `m2_timing.sql` (four tiers),
@@ -1148,3 +1150,273 @@ Thresholds as before; estimates 7.5 / 0.2 (docker / scratch GiB). `m2run-*` line
 
 The owned stack is UP and was not touched beyond the above: container `cdr-4967-a712bb0b-3bba5f26`, volume `cdr-4967-a712bb0b-3bba5f26-data` (`.uzi/scratch/4967-proto/resources.env`). Database `proto` (0.5 scale, 4283 MB): tier set 6HQ installed with six extended statistics and six covering indexes, both providers ready and not poisoned (`m0.assert_ready()` passed after the last session), `CHECKPOINT` done; the candidate functions `m0.v3q6HQ_*`; the rebuilt oracle cache `m2.o_*` (28 tables) with `m2.oracle_fp`
 (`m2.fp_check()` ok); the old cache tables were dropped. `proto_small` (0.02 scale, no tier set) and `proto_poison` also exist. Docker-side free space 21.57 GiB at the last check (`r4-final`). The next dispatch measures maintenance on this stack and must do its own `diskcheck` first, then a `CHECKPOINT` and quiescence before any timing (as `m2_run.sh time` now does). Files of this part (uncommitted in the worktree): the modified scripts and README, the new `m4_passA.sh`, `round1_wrappers/`, `r2_cover.sql`, `m3_ranges.sql`, and the removed `m2_plan_summary.py`.
+
+### Maintenance (b) and pass B (m1, INFORMATIONAL; 2026-12-06 08:55Z (the previous part's set-up) to 12:35Z, branch agent/issue-4967 on 882c3541a plus the uncommitted edits of this part)
+
+Maintenance of the best candidate (tier set 6HQ = 6h + 1h + 15m, six extended statistics, six covering indexes; the statements `v3q6HQ`), measured against decision rule (b) on the same stack as rounds 1 to 3 (container `cdr-4967-a712bb0b-3bba5f26`, postgres:18.7, `shared_buffers` 128MB, 4 CPUs on the host). Two databases: `proto_maint` (a purpose-built maintenance database, below) for the copy and retention benchmarks, and `proto` (the 0.5-scale compared database) for part C and exactness pass B. This part was a RESUME of an interrupted dispatch; the first table says what was already complete and valid and what was run here.
+
+**Verdict, in one paragraph.** The uncontended copy is cheap and the guard costs nothing measurable (10,004 inserting copies per provider, p99 2.2 ms Claude and 3.7 ms Codex, max 7.8 and 17.7 ms; no error, unknown or lock timeout). Rule (b) as written FAILS for this candidate, on two counts that are the same mechanism: (1) the delete trigger's exact recompute makes the real `DeleteExpired*` batch of 1000 rows exceed `statement_timeout` 300 ms (50 of 50 batches rolled back with 57014 when retention ran alone and 100 of 100 in S3, 0 rows deleted; with the product's batch controller they commit only at 50 to 968 rows, every sixth to eighth batch still times out and the commits reach 340 ms client-side) and (2) while such a statement runs, its exclusive chunk locks block the copies for the same chunk (S3: 76 and 74 of 600 copies hit the 250 ms deadline at batch 1000, 11 of them had committed). An owner-delete cascade of a long-history owner (S2x, 30 days) and a worst-case chunk replacement (S1w) also produce deadline outcomes. Exactness is not in question: pass B is 84 of 84 with 0 differences after the maintenance work, and `m0r.verify()` is 0 / 0 in all six tier checks. Details, numbers and the unknown-outcome list follow.
+
+#### What was complete when this part resumed, and what was run here
+
+| item | state at resume | validity | action here |
+| --- | --- | --- | --- |
+| `proto_maint` set-up (fixture 120 users x 10 Claude tokens and 10 Codex accounts = 1,200 identities per provider, 26 h of five minute history; tier set 6HQ installed, pass (Claude 2,400 chunks 7.4 s, Codex 2,400 chunks 66 s), stats, covering indexes, vacuum) | done (`m5-install.log`, `m5-pass.log`) | valid: `m0r.verify()` 0 differing rows, both providers ready, not poisoned | none |
+| A guard cost (4 x 1,000 copies per provider: direct, copy, direct, copy; 1 worker) | done | valid: 8,000 inserting copies, self-check 0 payload mismatches | none |
+| A bulk (target 10,000 inserting copies per provider, 4 workers, cap 15,000 attempts / 60 min) | done: 10,004 inserting copies per provider in 10,209 attempts (5.2 s and 8.2 s) | valid: 0 payload mismatches, designed conflicts and guard misses landed in the expected classes. The first codex invocation (09:03:57Z, rc 1 after 3 s, no results loaded) was repeated at 09:04:12Z; its cause was not recorded; only the repeated run's rows exist in `mb.res` | none |
+| S2 owner-delete cascade | 2 victims done, 49 + 50 (Claude) and 49 + 49 (Codex) inserting copies: 99 and 98 in total, i.e. BELOW the 100 inserting copies required | the two runs are valid but insufficient | 4 more victims (6 in total: 300 and 295 inserting copies), plus controls (below) |
+| S1 chunk replacement, B retention, S3 overlap, part C, pass B | not started | | run here; the driver and `maint_run.sh` were extended (see "Tooling changed") |
+
+#### Method
+
+- **Driver** (`copybench/main.go`, built by `maint_run.sh build` in `.uzi/scratch/copybench-build` with a generated `go.mod`, no product code touched): reads the real copy statements `copyAnthropicUsageSample` / `copyCodexUsageSample` and the retention statements `deleteExpiredAnthropicUsageSamples` / `deleteExpiredCodexUsageSamples` verbatim from the sqlc output of the api module, and executes each copy as ONE autocommit statement through a `pgxpool` under a 250 ms context that includes the pool acquisition (the pollers' `q.db.Exec`). Per copy it first writes the gauge row to the copy's values (untimed; the poller's own upsert), then times the copy. Each copy has its own (identity, 5 minute bucket) and its own `observed_at`; nothing is retried. Per copy it records rowcount, latency (client wall), outcome (`ok`, `deadline`, `cancel`, `error` + SQLSTATE, `setup`).
+- **Classes** (`mb.v_res`): `insert` = rowcount 1; `n = 0` split afterwards into `n0_conflict` (a row existed for the bucket) and `n0_guard` (no row: the guard selected nothing); an unknown (`deadline` or `cancel`) is SETTLED by the full payload: the bucket row's `observed_at`, `enablement_rev`, `source`, both pcts and both resets (Claude) or `observed_at`, generation, credential revision and the full `buckets` document compared with the independently computed projection `mb.cx_expected` (Codex) either matches the copy's parameters (`unknown_committed`) or not (`unknown_not_committed`). Unknowns are excluded from the inserting count and from p99 and still count against rule (b). Percentiles are `percentile_cont` over the inserting copies of the run, in ms.
+- **Retention session**: one dedicated connection with `statement_timeout` 300 ms, `lock_timeout` 200 ms, read committed, one `DeleteExpired*` per call under a 1.75 s context, cutoff `statement_timestamp() - 24h` read each cycle (or a fixed instant), batch 1000 (the product's maximum). `-ret-adaptive` ports `historyretention.BatchController` (start 1000, halve on 57014 with floor 50, grow back toward the ceiling).
+- **Lock sampler**: every 20 ms, one line per (waiting session, blocker) from `pg_stat_activity` / `pg_locks` / `pg_blocking_pids` (`maint_locks.py` summarises them as lock pairs). A wait shorter than the period can be missed, so the samples are a floor on the number of waits, not a count.
+- All copy and retention runs are in `proto_maint` (831 MB at the start of the contended runs); `proto` was used for part C and pass B only.
+
+#### A. Copy benchmark, uncontended
+
+Guard cost (4 runs per provider x 1,000 copies, 1 worker, pooled 2,000 per mode; every statement inserted one row; latencies in ms):
+
+| provider | mode | n | p50 | p90 | p99 | max |
+| --- | --- | --- | --- | --- | --- | --- |
+| Claude | direct `INSERT ... ON CONFLICT DO NOTHING` | 2,000 | 0.924 | 1.106 | 1.920 | 12.834 |
+| Claude | real copy statement | 2,000 | 0.874 | 1.008 | 1.188 | 12.067 |
+| Codex | direct INSERT | 2,000 | 1.491 | 1.696 | 3.077 | 19.410 |
+| Codex | real copy statement | 2,000 | 1.694 | 1.868 | 2.560 | 13.373 |
+
+**Guard cost** = real-copy minus direct-INSERT: p50 -0.05 ms (Claude) and +0.20 ms (Codex); p99 -0.73 and -0.52 ms (the copy's p99 is BELOW the direct INSERT's, i.e. no guard cost is measurable above the run-to-run noise: the four p99s per provider are 1.157 / 1.226 (copy) against 1.920 / 1.903 (direct) for Claude and 2.546 / 2.633 against 3.350 / 2.542 for Codex). The copy connections are warmed (statement described, three no-op copies); the direct runs are not.
+
+Bulk (4 workers, run `A_bulk`, designed n = 0 copies every 100th item: a conflict (a row written first) and a guard miss (stale enablement revision / signature)):
+
+| provider | attempts | inserting copies | rows inserted | p50 | p99 | p99.9 | max | n = 0 conflict (n, p99, max) | n = 0 guard (n, p99, max) | unknown | errors | wall |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Claude | 10,209 | **10,004** | 10,004 | 1.214 | 2.235 | 3.823 | 7.750 | 102 (0.632, 0.723) | 103 (0.686, 0.858) | 0 | 0 | 5.2 s |
+| Codex | 10,209 | **10,004** | 10,004 | 1.959 | 3.655 | 6.686 | 17.707 | 102 (1.453, 1.488) | 103 (0.603, 2.302) | 0 | 0 | 8.2 s |
+
+The target of 10,000 inserting copies per provider was reached inside the cap (15,000 attempts, 60 minutes). Codex: 10 copies above 10 ms, none above 20 ms. No lock wait was sampled in any uncontended run.
+
+#### Contended sub-runs
+
+Every row is a sub-run with at least 100 inserting copies per provider (S1w: Codex only, 74). Latencies in ms over the INSERTING copies; `n = 0` = copies that returned 0 rows (all `n0_guard`: the owner or the gauge was gone; the cause was decided afterwards from the data); an "error" is any server error other than a deadline; "unknown" = deadline outcomes, settled as described (committed / not committed).
+
+| sub-run | provider | attempts | inserting | p50 | p99 | max | n = 0 | unknown (committed / not) | errors |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| S1 chunk replacement, 20 hot identities, one `m0r.pass` loop over them (44 / 18 cycles) | Claude | 128 | 128 | 1.521 | 6.009 | 7.592 | 0 | 0 | 0 |
+| | Codex | 115 | 115 | 2.149 | 19.049 | 19.353 | 0 | 0 | 0 |
+| S1h chunk replacement, 40 hot identities, 40 parallel loops (one session per identity, back to back, 15 s) | Claude | 151 | 151 | 2.636 | 8.822 | 10.743 | 0 | 0 | 0 |
+| | Codex | 164 | 164 | 14.139 | 60.287 | 64.688 | 0 | 0 | 0 |
+| S1w WORST-case chunk replacement: 10 Codex accounts whose chunk holds about 258 rows x 17 buckets (chunk boundary at 12:00Z, the chunk is 21.4 h full), 10 parallel loops | Codex | 137 | 74 | 94.241 | 128.686 | 132.356 | 2 (guard, max 29.7) | **61** (0 / 61) | 0 |
+| S2 owner-delete cascade, 6 victims (10 tokens + 10 accounts, 26 h history, 3,120 + 3,120 raw rows, 5,440 to 5,480 rollup rows; `DELETE FROM users` 175 to 211 ms), 2 workers per provider at 40 items/s, delete after 1.2 s | Claude | 829 | 300 | 1.111 | 3.371 | 7.145 | 520 (guard, p99 1.172, max 1.347) | 0 | **9** x 23503 (max 73.5 ms) |
+| | Codex | 825 | 295 | 2.091 | 5.845 | 6.636 | 518 (p99 3.754, max 5.219) | 0 | **12** x 23503 (max 77.5 ms) |
+| S2h, 3 victims with 7 days of history (20,160 + 20,160 raw rows, 34,840 rollup rows; cascade 333 to 343 ms) | Claude | 410 | 148 | 1.495 | 3.561 | 7.882 | 256 | 0 | **6** x 23503 (max 214.1 ms) |
+| | Codex | 411 | 146 | 2.059 | 6.147 | 6.279 | 259 | 0 | **6** x 23503 (max 212.5 ms) |
+| S2x, 2 victims with 30 days of history (86,400 + 86,400 raw rows, 148,840 rollup rows; cascade 1,010 and 961 ms) | Claude | 279 | 99 | 1.215 | 4.962 | 5.240 | 172 | **8** (0 / 8) | 0 |
+| | Codex | 278 | 98 | 1.966 | 7.573 | 12.779 | 172 | **8** (0 / 8) | 0 |
+| S2 control: the same cascade (26 h victims, 3), DIRECT INSERT instead of the copy | Claude | 420 | 152 | 1.286 | 7.010 | 7.250 | n/a | n/a | 268 x 23503 (max 71.4 ms) |
+| | Codex | 420 | 152 | 1.755 | 9.222 | 14.710 | n/a | n/a | 268 x 23503 (max 70.6 ms) |
+| S3 retention overlap, fixed batch 1000 | Claude | 600 | 524 | 3.727 | 244.795 | **250.313** | 0 | **76** (6 / 70) | 0 |
+| | Codex | 600 | 526 | 5.293 | 248.954 | **250.305** | 0 | **74** (5 / 69) | 0 |
+| S3 retention overlap, batches sized by the controller | Claude | 600 | 597 | 1.466 | 216.101 | 248.237 | 0 | **3** (0 / 3) | 0 |
+| | Codex | 600 | 597 | 3.087 | 191.370 | 237.728 | 0 | **3** (1 / 2) | 0 |
+
+Lock pairs (waiter, wanted lock, blocker; from the sampler; `ret` = the retention session, `pass` = `m0r.pass`, `cascade` = the `DELETE FROM users` session):
+
+| sub-run | waiter | wanted lock | blocker | samples (waiting backends) | longest wait seen |
+| --- | --- | --- | --- | --- | --- |
+| S1 | copy | `advisory` ShareLock, class 1970959728 (the chunk lock, taken by the INSERT trigger) | `pass`, active (`CALL m0r.pass(...)`: its chunk transaction holds the EXCLUSIVE chunk lock) | Claude 0; Codex 2 (1) | 10 ms |
+| S1h | copy | same | `pass`, active (`DO` loop) | Claude 0; Codex 106 (3) | 50 ms |
+| S1w | copy | same | `pass`, active | 943 (64) | 251 ms (the copy's deadline) |
+| S1w | `pass` | `advisory` ExclusiveLock, class 1970959728 | copy, active | 4 (4) | n/a (the loops wait for a copy's shared lock; the 8.9 s is the age of the loop's own `DO`) |
+| S2 (26 h, 6 victims) | copy | `transactionid` ShareLock (the row lock of the deleted owner / its dependants: the INSERT's foreign-key check waits for the deleting transaction) | `cascade`, active (`DELETE FROM users WHERE id = ...`) | 112 (3 to 4 backends per victim) | 74 ms |
+| S2 | `setup` (the untimed gauge `UPDATE`) | `transactionid` ShareLock | `cascade` | 11 (1 per victim) | 27 ms |
+| S2x (30 d) | copy | `transactionid` ShareLock | `cascade` | 387 (8 + 8 backends) | 252 ms |
+| S3, batch 1000 | copy | `advisory` ShareLock, class 1970959728 | `ret`, active (`DeleteExpiredAnthropicUsageSamples` / `DeleteExpiredCodexUsageSamples`; its delete trigger holds the EXCLUSIVE chunk locks of up to 1000 keys until the statement ends or is cancelled at 300 ms) | Claude 2,219 (79), Codex 2,184 (77) | 249 ms |
+| S3, controller | copy | same | `ret`, active | Claude 357 (6), Codex 242 (6) | 249 ms |
+
+Reading the table:
+
+- **S1 (typical chunk replacement)** never hurts a copy beyond 65 ms, even with 40 sessions replacing the chunks of 40 identities back to back on a 4 CPU host (the CPU, not the lock, dominates the Codex p50 of 14 ms there). A typical chunk replacement is short (below), so a copy only collides with it rarely.
+- **S1w (worst case)**: a chunk replacement of a full 288 rows x 17 buckets takes 0.41 to 0.42 s (below; about 0.37 s for the 258 rows here, not measured separately), longer than the copy's 250 ms deadline. With ten such replacements running continuously on the ten identities being copied, 61 of 137 copies waited for the exclusive chunk lock until the deadline. All 61 were settled as NOT committed (the row is absent). The inserting copies' p99 (129 ms) hides them. This is an adversarial load (a repair running back to back on exactly the identities being written); a repair is not part of the routine write path.
+- **S2**: a copy in flight for an identity of the owner being deleted waits for the deleting transaction (the wait is the remaining cascade time) and then fails with 23503 (the owner is gone); the plain INSERT does exactly the same (control: 268 errors of 420 per provider, the same 23503, the same wait, because every insert after the delete fails there while the copy's guard returns 0 rows instead). The cascade with the rollups costs 4.7 to 5 times the raw cascade: 30 days of history cascade in 1,010 / 961 ms with the rollups (`S2x`) against 209 ms for the same data without them (`proto_small`, no tier set installed: 86,400 + 86,400 raw rows, `DELETE FROM users` 209 ms). At 30 days the wait exceeds the copy's 250 ms deadline, so the copies in flight at that moment return as deadline outcomes instead of an FK error (8 per provider here, all settled NOT committed: no row can exist for a deleted owner; the payload check agrees). evid-0003 of the 0.5-scale database (45 days, 54,664 + 54,664 raw rows and 116,260 rollup rows) cascades in 2.23 s (part C).
+- **S3** (the overlap): see the retention section. The numbers above are for the real statements at the batch size the protocol names (1000, which cannot commit) and for the sizes the product's own controller picks.
+
+#### B. Retention (`proto_maint`, real `DeleteExpired*`, retention-session settings)
+
+Batch 1000, cutoff `now() - 24h`, no copies (run `B_ret_main`): **50 of 50 batches rolled back with 57014 after 301 to 302 ms (25 per table), 0 rows deleted**, nothing else (no 55P03, no cancellation). The same result with copies running: 50 of 50 per table in S3 (100 of 100).
+
+Why (diagnostic, each statement in a rolled-back transaction with `statement_timeout` 0; `EXPLAIN (ANALYZE)` attributes 527 ms of the first 533 ms to the trigger `m0r_del`): the delete trigger recomputes every affected grain of every deleted row from the remaining raw rows, so the cost grows with the number of affected (identity, grain) pairs: the oldest 1000 rows of this database are one bucket of 1,000 different identities, i.e. 1,000 x (one 6h, one 1h and one or two 15m grains).
+
+| batch size | Claude `DELETE` (ms) | Codex `DELETE` (ms) |
+| --- | --- | --- |
+| 1000 | 510, 494 | 4,990, 4,952 |
+| 500 | 152 | 1,307 |
+| 250 | 65 | 382 |
+| 100 | 20 | 91 |
+| 50 | 13 | 38 |
+
+Retention with the product's batch controller (`B_ret_adaptive`, the backlog of 3.5 h = 54,410 rows per table, both tables interleaved like a tick, 209 s wall, temp files 2.96 GiB cumulative at `work_mem` 4MB, peak `pgsql_tmp` 12 MiB):
+
+| table | committing batches | rows | commit p50 / p99 / max (ms, client wall) | commits above 300 ms | batch sizes | 57014 (batch sizes) | other outcomes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Claude | 88 | 54,410 | 255.2 / 302.6 / 309.1 | 5 | 337 to 875 | 12 (675 to 1000) | none |
+| Codex | 573 | 54,410 | 274.3 / 301.3 / 311.6 | 19 | 50 to 233 | 101 (74 to 1000) | none |
+
+(The controller grows the batch back toward the size that timed out, so it keeps probing the limit: 12 and 101 rolled-back batches, each wasting 300 ms of a 2 s tick budget. The 575 zero-row commits of Claude that the loop made while Codex was still draining are not counted. A `commit` above 300 ms is the client-side wall of a statement the server finished before its timeout fired; `statement_timeout` is checked at interrupt points, not at commit.) At the sizes that commit, Codex retires about 95 rows per batch.
+
+Overlap batches (S3 pre-drain and the two S3 rounds) are in the S3 rows above. The pre-drain (`S3_predrain`, adaptive, rows older than 2026-12-05 12:00Z, 35,090 rows per table): Claude 54 committing batches (301.5 ms max), 7 x 57014; Codex 240 (302.8 ms max), 37 x 57014. S3 with the controller: Claude 11 committing batches (8,470 rows, p50 231 ms, max 284.9 ms, sizes 492 to 968) and 2 x 57014; Codex 112 (8,470 rows, p50 282 ms, max 301.0 ms, sizes 50 to 93), 5 above 300 ms, 22 x 57014. Chunk boundary for S3 moved to 12:00Z with `m0r.set_chunk_shift(12 h)` (a multiple of the largest tier), so that for `now` in [12:00Z + 15 min, 12:00Z + 50 min) the copies' `observed_at` before 12:00Z and the retention cutoff `now - 24h` lie in the SAME lock chunk (the S3 rounds ran at 12:27Z and 12:30Z); the retention backlog was 7,260 rows per table at 12:27:47Z (between 2026-12-05 12:00Z and the cutoff; 8,470 rows per table had been deleted when the controller round ended, the cutoff having advanced).
+
+#### C. Maintenance in the 0.5-scale compared database (`proto`)
+
+Counters before the work (`.uzi/scratch/4967-proto/m5-C-stats-before.tsv`): tier set 6HQ installed as of round 3 (the installed triggers predate `m0r.chunk_origin()`, so `proto` keeps the literal midnight chunk boundary and the old `m0r.pass(provider)` signature; the shifted-origin and partial-pass features were measured in `proto_maint`), both providers ready, not poisoned, 2,697,500 Claude and 2,697,553 Codex raw rows, database 4,491,179,711 bytes.
+
+| step | what | result |
+| --- | --- | --- |
+| C1 three backdated trigger-path days | 2026-11-20 12:05Z to 2026-11-23 12:00Z, 864 buckets x the first 60 fleet identities per provider, direct single-row `INSERT ... ON CONFLICT DO NOTHING`, one autocommit statement each, 1 worker, rollup triggers installed. Run in two invocations (`C_trig` = the first 15,000 statements: the driver's default attempt cap; `C_trig2` = the remaining 36,840) | 51,840 statements per provider, all rowcount 1 (0 conflicts). Claude p50 0.785 / p90 0.855 / p99 1.190 / p99.9 4.224 / max 51.395 ms (1 above 50 ms); Codex p50 1.195 / p90 1.325 / p99 2.182 / p99.9 8.259 / max 104.080 ms (3 above 50 ms). Adding the measured guard cost (p50 -0.05 and +0.20 ms; p99 not measurable above noise) does not change these figures materially |
+| C2 retention cutoff mid-grain in old data | `DeleteExpired*` with fixed cutoffs, batch 1000 unless noted. R1: 2026-06-02T07:23:41Z (the sparse range: two long-history identities) | 7 committing batches per table (6 of 1,000 and one of 803 rows, 6,803 rows) and one empty one, p50 17.4 / p99 33.2 / max 34.1 ms (Claude) and 31.6 / 49.0 / 50.0 ms (Codex) |
+| | R2 at the fixed batch 1000, cutoff 2026-10-07T01:07:41Z (the dense start: about 200 identities; stopped after 10 failures) | Claude: 82 batches committed (82,000 rows), p50 17.4 / p99 75.3 / max 158.0 ms. Codex: 72 batches committed (72,000 rows, max 47.5 ms) then **10 x 57014** (303.9 to 307.3 ms) |
+| | R2 with the controller, to the same cutoff | Claude 23 committing batches (22,615 rows, max 63.9 ms); Codex 326 committing batches (32,615 rows, p50 259.3 / p99 315.1 / max 340.1 ms, 11 above 300 ms, sizes 50 to 500) and **55 x 57014** |
+| | | no 55P03, no cancellation, no unknown outcome; 111,418 rows per table removed in total; both providers ready and not poisoned afterwards |
+| C3 owner-delete cascade of evid-0003 | `DELETE FROM users` of `evid-0003@e2e` | **2,231.8 ms** (psql `\timing`); 54,664 raw Claude + 54,664 raw Codex + 116,260 rollup rows removed |
+| C4 chunk replacement (`proto_maint`, `m0r.pass(provider, chunk, ARRAY[identity])`, one identity, one chunk; the duration the procedure reports, enumeration included, 10 repetitions) | typical, a 261-row day chunk (22 h, one fleet identity per repetition) | Claude mean 19.7 (17.7 to 27.7) ms; Codex mean 50.6 (46.6 to 57.7) ms (the same on a 9 h chunk: 18.3 and 36.9 ms) |
+| | worst case: a full 288-row day chunk of a Codex account whose rows carry 17 buckets x 2 windows (fixture of 864 raw rows, 9,792 15m / 2,448 1h / 408 6h rollup rows) | **0.414 to 0.425 s** (mean 0.421 s) |
+| C5 exactness and state | `m0r.verify()` after C1 to C4 and a `VACUUM (ANALYZE)` (`work_mem` 1GB, `temp_file_limit` 5GB, 787 s) | 0 / 0 in all six tier checks; `m0r.state`: both ready, not poisoned, generation 0 |
+
+HOT and size (counters are cumulative; deltas over C1 to C4, taken from `pg_stat_user_tables` before and after, the "after" before the vacuum):
+
+| table | inserts | updates | HOT updates | deletes | dead tuples before / after vacuum | total size before > after (bytes) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `m0r.anthropic_15m` | 17,340 | 39,143 | **0** | 55,236 | 94,379 / 0 | 235,864,064 > 247,078,912 |
+| `m0r.anthropic_1h` | 4,380 | 53,754 | **0** | 13,814 | 20,108 / 0 | 59,023,360 > 64,241,664 |
+| `m0r.anthropic_6h` | 780 | 57,884 | **0** | 2,276 | 764 / 0 | 9,904,128 > 12,181,504 |
+| `m0r.codex_15m` | 52,020 | 187,440 | **0** | 220,758 | 412,264 / 0 | 1,223,139,328 > 1,269,776,384 |
+| `m0r.codex_1h` | 13,140 | 261,056 | **0** | 55,266 | 146,271 / 0 | 305,979,392 > 336,281,600 |
+| `m0r.codex_6h` | 2,340 | 287,443 | **0** | 9,959 | 0 / 0 | 51,126,272 > 56,598,528 |
+| `anthropic_usage_samples` (raw) | 51,840 | 0 | 0 | 166,082 (111,418 retention + 54,664 cascade) | 166,082 / 0 | 682,745,856 > 696,057,856 |
+| `codex_usage_samples` (raw) | 51,840 | 0 | 0 | 186,076 (the same 166,082 + 19,994 tuple deletions that the counter holds for the 65 rolled-back Codex batches; inferred from the arithmetic, not separately verified) | 166,082 / 0 | 1,880,989,696 > 1,887,002,624 |
+
+The database grew from 4,491,179,711 to 4,707,358,399 bytes (+216 MB, 4.8 percent; the rows the three days add are 51,840 per provider, the retention and the cascade remove 111,418 + 54,664 per provider). **Not one HOT update on any rollup table**, although the tables have `fillfactor` 80: the covering indexes INCLUDE the counters that every increment changes, so every upsert writes a new heap tuple and new entries in the primary key and in the covering index. Diagnostic in `proto_maint` (`m5-hot.txt`; 3,000 direct inserts per provider with the covering indexes, then the same with them dropped and recreated afterwards; 6HQ):
+
+| | HOT updates / updates (Claude 15m, 1h, 6h; Codex 15m, 1h, 6h) | direct INSERT p50 / p99 (ms), Claude; Codex |
+| --- | --- | --- |
+| with the six covering indexes (one run each, not repeated) | 0 / 640, 0 / 2,801, 0 / 3,000; 0 / 1,920, 0 / 8,400, 0 / 9,000 | 0.823 / 1.447; 1.311 / 2.727 |
+| without them | 2,400 / 2,400, 2,193 / 2,400, 3,000 / 3,000; 6,921 / 7,200, 7,042 / 7,200, 9,000 / 9,000 | 0.786 / 1.034; 1.166 / 1.775 |
+
+So the covering indexes (which round 3 added to make the per-pair range reads index-only) cost the maintenance path every HOT update (0 percent against 91 to 100 percent) and about 0.04 to 0.15 ms at p50 and 0.4 to 1.0 ms at p99 of a direct insert; the vacuum after the writes is also what keeps the index-only scans index-only.
+
+#### D. Exactness pass B (`proto`, after part C)
+
+`m5_passB.sh`: the candidate as installed (the same eight function bodies, md5 `0e1a3375`, `ef8d312d`, `b67b57e1`, `4034449d`, `bb71b105`, `e3c1eb0d`, `5bc3ccbf`, `5c224b59`, logged before and after), clock **2026-11-23T12:37:12Z** (off the 5 minute grid, after the last trigger-path row of 2026-11-23 12:00), surviving owners (evid-0003 gone; retention removed everything before 2026-10-07 01:07:41Z), strict mode (`m0.require_ready = on`), `-v relaxed=1 -v expect=84`, `temp_file_limit` 5GB, 14 calendars x 3 zones (UTC, Asia/Kolkata, Asia/Kathmandu) x 2 providers, both sides `EXCEPT ALL` including the output position:
+
+| comparisons | cases | clocks | errors | failed fixture expectations | differing rows | empty oracle results | wall s | peak `pgsql_tmp` | verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 84 of 84 | 42 | 1 | 0 | 0 | 0 | 0 | 576 | 1.45 GiB | COMPARE PASS |
+
+`m0r.verify()` = 0 differing rows in all six tier checks (C5); `m0r.state` both ready and not poisoned, generation 0 (the state showed `poisoned = false` after every step in `proto` and in `proto_maint`); extended statistics 6 and valid covering indexes 6 before and after. Raw rows at the end: 2,583,258 Claude, 2,583,311 Codex.
+
+#### E. Rule (b) for the best candidate (6HQ + xs + covering indexes)
+
+| clause | measured | verdict |
+| --- | --- | --- |
+| copies: p99 over the INSERTING copies, chunk waits included, at most 250 ms | 2.2 / 3.7 ms uncontended; at most 60.3 ms in S1, S1h, S2 and 128.7 ms in S1w; 244.8 / 249.0 ms in S3 at batch 1000 (216.1 / 191.4 ms with the controller). The metric excludes the deadline outcomes: with them counted at their 250 ms the p99 of S1w and S3 is 250 ms | holds as defined, with 2.1 and 0.4 percent headroom in S3 at batch 1000 |
+| each contended sub-run: max over inserting copies at most 250 ms | S1 7.6 / 19.4, S1h 10.7 / 64.7, S1w 132.4 (Codex), S2 7.1 / 6.6, S2h 7.9 / 6.3, S2x 5.2 / 12.8, S3 controller 248.2 / 237.7 | holds, EXCEPT S3 at batch 1000: **250.313 / 250.305 ms** (a copy that returned success at its deadline) |
+| zero errors, 55P03 and unknowns anywhere | 55P03: none anywhere; cancellations: none; errors: 23503 in S2 (9 + 12) and S2h (6 + 6) (owner deleted mid-statement, the plain INSERT fails the same way); unknowns: S1w 61, S2x 16, S3 at batch 1000 150, S3 with the controller 6 (12 of them settled committed: 11 + 1) | **FAILS** |
+| 10,000 inserting copies per provider within the cap | 10,004 in 10,209 attempts per provider | holds |
+| every `DeleteExpired*` batch commits (zero 57014, 55P03, cancellations, unknowns) and max at most 300 ms, overlap batches included | batch 1000: 100 of 100 batches 57014 in `proto_maint` (50 + 50 in S3), 10 of 82 in `proto`; with the controller 331 x 57014 in `proto_maint` and 65 in `proto`, commits up to 340.1 ms; 55P03, cancellations, unknown outcomes: none | **FAILS** |
+
+**Rule (b) fails for the best candidate**, because of the retention delete path (the delete trigger's recompute at the product's batch size and the exclusive chunk locks it holds for the length of the statement) and, for the unknown count, the cascade of long-history owners and a worst-case chunk replacement. What holds: the guard costs nothing measurable, the target volume, no lock timeout anywhere, typical chunk replacement and typical-owner cascades stay far below 250 ms, and exactness survives all of it (pass B, `m0r.verify()`).
+
+Timeouts and unknown outcomes (every one, with case, lock pair and resolution; all statements are listed in `mb.res` / `mb.ret` of the throwaway databases and in the per-run TSVs under `.uzi/scratch/4967-proto/m5-*`):
+
+| case | what | count | lock pair | resolution |
+| --- | --- | --- | --- | --- |
+| `B_ret_main`, S3 batch 1000, `S3_predrain`, `C_ret_*` | 57014 (statement_timeout 300 ms) of a `DeleteExpired*` batch | `proto_maint` 331 (50 + 100 + 44 + 24 + the controller's 113), `proto` 65 | n/a (CPU in the delete trigger) | rolled back, 0 rows deleted, retried with a smaller batch or at the next cycle; no data effect |
+| S3 batch 1000 | copy deadline (250 ms) | 76 Claude + 74 Codex | copy waits for the chunk lock (`advisory` ShareLock 1970959728) held by `ret` (its delete trigger) | settled by the full payload: 11 committed (6 + 5: the row exists with exactly the copy's values, the client gave up before the answer), 139 not committed |
+| S3 controller | copy deadline | 3 + 3 | same | 1 committed, 5 not committed |
+| S1w | copy deadline | 61 Codex | copy waits for the chunk lock held by `pass` | 0 committed, 61 not committed (settled before the fixture was deleted) |
+| S2x | copy deadline | 8 + 8 | copy waits for `cascade` (`transactionid` ShareLock) | owner deleted: not committed (the payload check agrees) |
+| S2, S2h | 23503 after a wait | 9 + 12, 6 + 6 | same | the owner is gone; no row |
+| everywhere else | 57014, 55P03, cancellations, unknown outcomes, `setup` failures | 0 | | |
+
+An invalid first attempt is kept out of every figure: `S1w_void` (the same sub-run with the fixture deleted BEFORE the unknowns were settled; 140 attempts, 80 inserting, 60 deadline outcomes whose settlement was lost, which the view would have mislabelled "not committed"); the run was repeated with the settlement taken first.
+
+#### Design findings (not decisions)
+
+- Retention is the binding path. The trigger recomputes the affected grain from raw for every deleted row; at 1,200 identities and the product's batch of 1,000 the statement costs 0.5 s (Claude) and 5 s (Codex). A retention-aware maintenance (dropping whole rollup grains older than the cutoff and recomputing only the boundary grain per identity), a smaller maximum batch, or a retention that runs under its own lock policy are the levers; none was built or measured here.
+- A statement that holds the exclusive chunk locks for up to its `statement_timeout` (300 ms) is longer than the copy's deadline (250 ms): any maintenance statement longer than the copy deadline can produce deadline outcomes (committed or not), which the pollers cannot tell apart without the payload.
+- The covering indexes remove HOT (table above); they are the price of the index-only reads.
+- The owner cascade multiplies by 4.7 to 5 with the rollups (209 ms to 1.0 s for 30 days of one owner's history; 2.2 s for the 45 day evid-0003).
+
+#### Tooling changed in this part
+
+`copybench/main.go` (retention batch controller port, `-ret-adaptive`, `-ret-maxfail`, the batch size in the retention TSV; gofmt applied), `maint_run.sh` (subcommands `s2-cascade [victims rate delay first]` with `S2_MODE` / `S2_PREFIX` / `S2_HIST`, `s1-chunk` with `S1_RUN` / `S1_PARALLEL`, `s1w`, `b-ret`, `s3-prep`, `s3-run`, `c-prep`, `c-stats`, `c-trigger`, `c-retention`, `c-cascade`, `c-chunks`, `c-verify`; the database is `MAINT_DB`, default `proto_maint`), `maint_funcs.sql` (`mb.mk_worst_set`, `mb.settled`, the retention table with a batch column), `maint_report.sql` (an aggregate block per provider), `m5_passB.sh` (new), `rollup.sql` unchanged from the previous part. `shellcheck` is clean on both scripts; `gofmt -l` is clean; the driver builds with the api module's pgx.
+
+Mistakes made here and their disposition (disclosure): (1) `assert_clean` ran `m0r.verify()` on the 0.5-scale `proto` at the default `work_mem` and without `temp_file_limit` and outside the sampler: it spilled until the docker filesystem was full (`could not write to file "base/pgsql_tmp/...": No space left on device` after 14 minutes; the transaction aborted and the temp files were removed). The free space read 21.0 GiB at the check before it and 22.5 GiB afterwards (the diskcheck ran before the heavy step, not during it); no other container was running (`reviewer1-4780-pg` and `cdr-4628-pg` exited days earlier). Fixed: `assert_clean` checks the state only on `proto`, the verify is the separate `c-verify` with `work_mem` 1GB, `temp_file_limit` 5GB, a diskcheck and the sampler (peak 0). (2) C1's first invocation stopped at the driver's default attempt cap of 15,000 (the rest ran as `C_trig2`, below). (3) The first `b-ret` exited non-zero because the driver treated 50 failed batches as an error and did not load its rows; the driver now only stops and the rows were loaded from its TSV (no data lost). (4) `S1w_void`, above.
+
+#### Disk checks and sampled peaks (maintenance part; `.uzi/scratch/4967-proto/disk.log`; every `diskcheck` line passed, no `result=FAIL`)
+
+Thresholds as before: max(20 GiB, estimate + 10 GiB reserve), shared filesystems summed; estimates 4 / 0.1 (maintenance, docker / scratch GiB) and 7.5 / 0.2 (`proto`). The lowest docker-side free space read at a check was 20.97 GiB (the `m5-s2-cascade` check), the lowest sampled during a phase 20.55 GiB (22,069,989,376 B, during pass B); the unsampled `m0r.verify()` above is the one place where free space reached 0. Rows without a check line are the sampled commands nested in a checked phase.
+
+| phase | docker/scratch est (GiB) | reserve | threshold (GiB) | free before docker/scratch (GiB) | result | wall s | peak pgsql_tmp (GiB) | docker peak use (GiB) | scratch peak use (MiB) | temp delta (GiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| m5-fixture | 4 / 0.1 | 10 | 20.000 | 21.55 / 44.99 | OK | - | - | - | - | - |
+| m5-maint-install | 4 / 0.1 | 10 | 20.000 | 21.25 / 44.99 | OK | - | - | - | - | - |
+| m5-maint-pass | - / - | - | - | - / - | (no check line) | 77 | 0.00 | 0.13 | 0.2 | 0.00 |
+| m5-a-guard | 4 / 0.1 | 10 | 20.000 | 21.07 / 44.99 | OK | - | - | - | - | - |
+| m5-a-guard-anthropic-d1 | - / - | - | - | - / - | (no check line) | 3 | 0.00 | 0.00 | 0.1 | 0.00 |
+| m5-a-guard-anthropic-c1 | - / - | - | - | - / - | (no check line) | 4 | 0.00 | 0.00 | 0.1 | 0.00 |
+| m5-a-guard-anthropic-d2 | - / - | - | - | - / - | (no check line) | 4 | 0.00 | 0.00 | 0.1 | 0.00 |
+| m5-a-guard-anthropic-c2 | - / - | - | - | - / - | (no check line) | 4 | 0.00 | 0.00 | 0.1 | 0.00 |
+| m5-a-guard-codex-d1 | - / - | - | - | - / - | (no check line) | 4 | 0.00 | 0.00 | 0.1 | 0.00 |
+| m5-a-guard-codex-c1 | - / - | - | - | - / - | (no check line) | 6 | 0.00 | 0.00 | 0.1 | 0.00 |
+| m5-a-guard-codex-d2 | - / - | - | - | - / - | (no check line) | 4 | 0.00 | 0.02 | 0.1 | 0.00 |
+| m5-a-guard-codex-c2 | - / - | - | - | - / - | (no check line) | 5 | 0.00 | 0.00 | 0.1 | 0.00 |
+| m5-a-bulk | 4 / 0.1 | 10 | 20.000 | 21.04 / 44.99 | OK | - | - | - | - | - |
+| m5-a-bulk-anthropic | - / - | - | - | - / - | (no check line) | 8 | 0.00 | 0.01 | 0.5 | 0.00 |
+| m5-a-bulk-codex | - / - | - | - | - / - | (no check line) | 11 | 0.00 | 0.02 | 0.5 | 0.01 |
+| m5-s2-cascade | 4 / 0.1 | 10 | 20.000 | 20.97 / 44.99 | OK | - | - | - | - | - |
+| m5-s2-cascade-1-a | - / - | - | - | - / - | (no check line) | 6 | 0.00 | 0.00 | 0.0 | 0.00 |
+| m5-s2-cascade-1-c | - / - | - | - | - / - | (no check line) | 6 | 0.00 | 0.00 | 0.0 | 0.00 |
+| m5-s1-chunk | 4 / 0.1 | 10 | 20.000 | 21.05 / 44.98 | OK | - | - | - | - | - |
+| m5-s1-chunk-anthropic | - / - | - | - | - / - | (no check line) | 7 | 0.00 | 0.02 | 1.6 | 0.00 |
+| m5-s1-chunk-codex | - / - | - | - | - / - | (no check line) | 7 | 0.00 | 0.01 | 0.6 | 0.00 |
+| m5-b-ret | 4 / 0.1 | 10 | 20.000 | 21.00 / 44.98 | OK | - | - | - | - | - |
+| m5-b-ret-main | - / - | - | - | - / - | (no check line) | 20 | 0.00 | 0.00 | 0.0 | 0.00 |
+| m5-b-ret-adaptive | - / - | - | - | - / - | (no check line) | 209 | 0.01 | 0.01 | 0.1 | 2.96 |
+| m5-c-prep | 7.5 / 0.2 | 10 | 20.000 | 21.00 / 44.97 | OK | - | - | - | - | - |
+| m5-c-trigger | 7.5 / 0.2 | 10 | 20.000 | 21.00 / 44.97 | OK | - | - | - | - | - |
+| m5-c-trigger-anthropic | - / - | - | - | - / - | (no check line) | 15 | 0.00 | 0.01 | 0.8 | 0.00 |
+| m5-c-trigger-codex | - / - | - | - | - / - | (no check line) | 22 | 0.00 | 0.03 | 0.7 | 0.00 |
+| m5-post-enospc | 4 / 0.1 | 10 | 20.000 | 22.50 / 44.97 | OK | - | - | - | - | - |
+| m5-c-trigger2 | 7.5 / 0.2 | 10 | 20.000 | 22.48 / 44.97 | OK | - | - | - | - | - |
+| m5-c-trigger2-anthropic | - / - | - | - | - / - | (no check line) | 34 | 0.00 | 0.03 | 2.0 | 0.00 |
+| m5-c-trigger2-codex | - / - | - | - | - / - | (no check line) | 50 | 0.00 | 0.06 | 1.9 | 0.00 |
+| m5-c-retention | 7.5 / 0.2 | 10 | 20.000 | 22.39 / 44.97 | OK | - | - | - | - | - |
+| m5-c-retention-r1 | - / - | - | - | - / - | (no check line) | 4 | 0.00 | 0.00 | 0.0 | 0.00 |
+| m5-c-retention-r2-1000 | - / - | - | - | - / - | (no check line) | 11 | 0.01 | 0.01 | 0.0 | 0.14 |
+| m5-c-retention-r2-adaptive | - / - | - | - | - / - | (no check line) | 105 | 0.01 | 0.16 | 0.1 | 2.07 |
+| m5-c-cascade | 7.5 / 0.2 | 10 | 20.000 | 22.23 / 44.97 | OK | - | - | - | - | - |
+| m5-c-chunks | 4 / 0.1 | 10 | 20.000 | 22.01 / 44.97 | OK | - | - | - | - | - |
+| m5-c-vacuum | 7.5 / 0.2 | 10 | 20.000 | 22.01 / 44.97 | OK | 14 | 0.00 | 0.00 | 0.0 | 0.00 |
+| m5-c-verify | 7.5 / 0.2 | 10 | 20.000 | 22.01 / 44.97 | OK | 787 | 0.00 | 0.00 | 1858.5 | 0.00 |
+| m5-passB-v3q6HQ-c1 | 7.5 / 0.2 | 10 | 20.000 | 22.01 / 42.90 | OK | 576 | 1.45 | 1.46 | 190.7 | 15.00 |
+| m5-s1w | 4 / 0.1 | 10 | 20.000 | 22.01 / 42.71 | OK | - | - | - | - | - |
+| m5-s1w-codex | - / - | - | - | - / - | (no check line) | 9 | 0.00 | 0.00 | 0.3 | 0.00 |
+| m5-base-cascade | 4 / 0.1 | 10 | 20.000 | 22.01 / 43.15 | OK | - | - | - | - | - |
+| m5-hot-diag | 4 / 0.1 | 10 | 20.000 | 22.06 / 43.15 | OK | - | - | - | - | - |
+| m5-hot-H_cov-anthropic | - / - | - | - | - / - | (no check line) | 6 | 0.00 | 0.00 | 0.2 | 0.00 |
+| m5-hot-H_cov-codex | - / - | - | - | - / - | (no check line) | 7 | 0.00 | 0.00 | 0.2 | 0.00 |
+| m5-hot-H_nocov-anthropic | - / - | - | - | - / - | (no check line) | 6 | 0.00 | 0.00 | 0.2 | 0.00 |
+| m5-hot-H_nocov-codex | - / - | - | - | - / - | (no check line) | 6 | 0.00 | 0.00 | 0.2 | 0.00 |
+| m5-s3-prep | 4 / 0.1 | 10 | 20.000 | 22.21 / 43.15 | OK | - | - | - | - | - |
+| m5-s3-prep-drain | - / - | - | - | - / - | (no check line) | 87 | 0.01 | 0.01 | 13.8 | 0.12 |
+| m5-s3-run | 4 / 0.1 | 10 | 20.000 | 22.20 / 44.94 | OK | - | - | - | - | - |
+| m5-s3-run-1000-anthropic | - / - | - | - | - / - | (no check line) | 24 | 0.00 | 0.01 | 0.6 | 0.18 |
+| m5-s3-run-1000-codex | - / - | - | - | - / - | (no check line) | 23 | 0.01 | 0.01 | 0.6 | 0.57 |
+| m5-s3-run-adaptive-anthropic | - / - | - | - | - / - | (no check line) | 19 | 0.00 | 0.00 | 0.2 | 0.03 |
+| m5-s3-run-adaptive-codex | - / - | - | - | - / - | (no check line) | 40 | 0.01 | 0.01 | 0.1 | 0.68 |
+
+#### Teardown (2026-12-06 12:36Z)
+
+Final state read just before: `proto` 4,489 MB and `proto_maint` 836 MB, both providers ready, not poisoned, generation 0 in each. `proto.sh teardown` (verified): "container 70abc860a80dc3c11e338bde10b637bd5f00ef49624c5fba71cf197570a59ef3 removed and confirmed gone", "volume cdr-4967-a712bb0b-3bba5f26-data removed and confirmed gone", "verified, record moved aside"; `docker ps -a` lists only `reviewer1-4780-pg` and `cdr-4628-pg` (not ours, both exited days earlier, untouched), `docker volume inspect cdr-4967-a712bb0b-3bba5f26-data` answers "no such volume", `resources.env` is gone. Nothing is left running. The oracle cache `m2.o_*` of the round-3 follow-up and the `m5-*` result files under `.uzi/scratch/4967-proto/` (per-run TSVs, lock-sample files, retention TSVs, logs, `disk.log`) are the only artifacts of the measurements; the databases are gone with the volume, so a re-run starts from `proto.sh create`, the seed, `d1b`/`m3` installs and `maint_run.sh setup`.

@@ -215,6 +215,41 @@ BEGIN
 END
 $$;
 
+-- A SET of worst-case Codex identities for the contended chunk-replacement sub-run: one user, p_n accounts (each with its alias, linked credential state
+-- and a fresh gauge row, so the real copy statement's guard passes), every account carrying p_hours of five minute raw history ending at p_end whose rows
+-- have 17 buckets (two windows each). kind = 'worst'; the user id derives from p_tag. Returns the number of accounts.
+CREATE OR REPLACE FUNCTION mb.mk_worst_set(p_tag text, p_n int, p_hours int, p_end timestamptz) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE v_u uuid := md5('mb-worstset-user-' || p_tag)::uuid; v_base int;
+BEGIN
+    SELECT COALESCE(max(n), -1) + 1 INTO v_base FROM mb.ident;
+    INSERT INTO users (id, email, password_hash) VALUES (v_u, 'mb-worstset-' || p_tag || '@e2e', 'x');
+    INSERT INTO mb.ident (provider, n, id, user_id, alias_id, kind)
+    SELECT 'codex', v_base + j, md5('mb-worstset-acct-' || p_tag || j)::uuid, v_u, md5('mb-worstset-alias-' || p_tag || j)::uuid, 'worst' FROM generate_series(0, p_n - 1) j;
+    INSERT INTO codex_provider_account (id, user_id, provider_user_id, workspace_account_id, sealed_login, sealed_with, generation, credential_revision)
+    SELECT i.id, i.user_id, 'mb-' || i.id::text, 'mb-' || i.id::text, '\x01'::bytea, 'master', 1, 1 FROM mb.ident i WHERE i.kind = 'worst' AND i.user_id = v_u;
+    INSERT INTO user_secrets (id, user_id, kind, label, is_default, ciphertext, sealed_with, enablement_rev)
+    SELECT i.alias_id, i.user_id, 'codex_auth', 'mb-w-' || i.n, false, '\x01'::bytea, 'master', 1 FROM mb.ident i WHERE i.kind = 'worst' AND i.user_id = v_u;
+    INSERT INTO codex_credential_state (user_secret_id, user_id, status, provider_account_id)
+    SELECT i.alias_id, i.user_id, 'linked', i.id FROM mb.ident i WHERE i.kind = 'worst' AND i.user_id = v_u;
+    INSERT INTO codex_account_rate_limits (user_id, provider_account_id, buckets, observed_generation, observed_credential_revision, last_success_at,
+                                           last_attempt_at, attempt_status, enablement_sig)
+    SELECT i.user_id, i.id, mb.cx_gauge(i.n, 0, p_end), 1, 1, p_end, p_end, 'ok', i.alias_id::text || ':1' FROM mb.ident i WHERE i.kind = 'worst' AND i.user_id = v_u;
+    INSERT INTO codex_usage_samples (user_id, provider_account_id, observed_at, observed_generation, observed_credential_revision, buckets)
+    SELECT i.user_id, i.id, b.bs + interval '30 seconds', 1, 1, mb.cx_stored17(b.k, b.bs)
+    FROM mb.ident i CROSS JOIN LATERAL (SELECT k, p_end - k * interval '5 minutes' AS bs FROM generate_series(0, p_hours * 12 - 1) k) b
+    WHERE i.kind = 'worst' AND i.user_id = v_u ORDER BY b.bs, i.id;
+    RETURN p_n;
+END
+$$;
+
+-- Settlement snapshots: mb.settled holds, for the runs whose fixture is deleted afterwards (the worst-case chunk sub-run), the bucket-row / payload-match
+-- facts taken BEFORE the deletion; mb.v_res prefers them over the current data. (Copies of an owner-delete cascade need none: no row can exist
+-- for a deleted owner.)
+CREATE TABLE IF NOT EXISTS mb.settled (
+    run text NOT NULL, provider text NOT NULL, seq int NOT NULL, bucket_row boolean NOT NULL, payload_match boolean NOT NULL,
+    PRIMARY KEY (run, provider, seq)
+);
+
 -- ---- results ---------------------------------------------------------------------------------------------------------------
 -- mb.v_res: every executed copy joined to its plan row, with the outcome CLASS decided afterwards from the data:
 --   insert        the copy returned 1 row
@@ -227,15 +262,16 @@ $$;
 --   error         any server or client error other than a deadline (sqlstate in its own column); setup = the untimed gauge write failed
 CREATE OR REPLACE VIEW mb.v_res AS
 SELECT r.run, r.provider, r.seq, r.kind, r.worker, r.started_us, r.lat_us, r.outcome, r.rowcount, r.sqlstate,
-       p.user_id, p.ident, p.bucket, p.observed_at, x.bucket_row, x.payload_match,
+       p.user_id, p.ident, p.bucket, p.observed_at, COALESCE(st.bucket_row, x.bucket_row) AS bucket_row, COALESCE(st.payload_match, x.payload_match) AS payload_match,
        CASE WHEN r.outcome = 'ok' AND r.rowcount = 1 THEN 'insert'
-            WHEN r.outcome = 'ok' AND x.bucket_row THEN 'n0_conflict'
+            WHEN r.outcome = 'ok' AND COALESCE(st.bucket_row, x.bucket_row) THEN 'n0_conflict'
             WHEN r.outcome = 'ok' THEN 'n0_guard'
-            WHEN r.outcome IN ('deadline', 'cancel') AND x.payload_match THEN 'unknown_committed'
+            WHEN r.outcome IN ('deadline', 'cancel') AND COALESCE(st.payload_match, x.payload_match) THEN 'unknown_committed'
             WHEN r.outcome IN ('deadline', 'cancel') THEN 'unknown_not_committed'
             ELSE r.outcome END AS class
 FROM mb.res r
 JOIN mb.plan p ON p.run = r.run AND p.provider = r.provider AND p.seq = r.seq
+LEFT JOIN mb.settled st ON st.run = r.run AND st.provider = r.provider AND st.seq = r.seq
 CROSS JOIN LATERAL (
     SELECT CASE WHEN r.provider = 'anthropic'
                 THEN EXISTS (SELECT 1 FROM anthropic_usage_samples s WHERE s.user_id = p.user_id AND s.user_secret_id = p.ident AND s.bucket_start = p.bucket)
@@ -255,3 +291,4 @@ CREATE TABLE IF NOT EXISTS mb.ret (
     run text NOT NULL, started_us bigint NOT NULL, tbl text NOT NULL, cutoff timestamptz NOT NULL, rows bigint NOT NULL,
     dur_ms numeric NOT NULL, outcome text NOT NULL
 );
+ALTER TABLE mb.ret ADD COLUMN IF NOT EXISTS batch int;   -- the batch size the statement was given

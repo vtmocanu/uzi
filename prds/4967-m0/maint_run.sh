@@ -8,12 +8,16 @@
 #   maint_run.sh a-guard               A: uncontended guard cost (1 worker, 4 x 1000 per provider: direct INSERT, copy, direct INSERT, copy)
 #   maint_run.sh a-bulk                A: 10,000 inserting copies per provider (4 workers, cap 15,000 attempts, 60 minutes)
 #   maint_run.sh s1-chunk              contended sub-run: chunk replacement (m0r.pass on the current day chunk of a hot set) during the copies
-#   maint_run.sh s2-cascade <victims>  contended sub-run: an owner-delete cascade during the copies of the owner's identities
-#   maint_run.sh b-ret <tag>           B: retention batches (real DeleteExpired*, batch 1000) against now - 24h until nothing is left, no copies
-#   maint_run.sh s3-overlap <B-hour>   contended sub-run: retention overlapping copies in the previous lock chunk (chunk boundary at <B-hour> UTC today)
+#   maint_run.sh s2-cascade <victims> [rate] [delay] [first]   contended sub-run: an owner-delete cascade during the copies of the owner's identities
+#                                      (victims first .. first+victims-1; first > 1 appends to the TSV of the earlier ones)
+#   maint_run.sh b-ret <tag> [flags]   B: retention batches (real DeleteExpired*, default batch 1000; flags are copybench retention flags, e.g.
+#                                      -ret-adaptive, -ret-batch N -ret-tables T) against now - 24h until nothing is left, no copies
+#   maint_run.sh s3-prep <B-hour>      S3 preparation: move the lock-chunk boundary to <B-hour> UTC and drain everything older than B - 24h
+#   maint_run.sh s3-run <B-hour> <1000|adaptive> [rate] [items]   contended sub-run: retention (cutoff now - 24h) overlapping copies that land in the previous lock chunk
 #   maint_run.sh report <regex>        the markdown tables of the runs whose name matches the regex
 #   maint_run.sh state                 rollup state, verify, sizes
 #
+# Part C (database proto, MAINT_DB=proto): c-prep, c-trigger, c-retention, c-cascade, c-stats <tag> (see the functions below).
 # Every psql carries -v ON_ERROR_STOP=1. The driver is started only through this script.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,7 +26,7 @@ P="$HERE/proto.sh"
 O="$ROOT/.uzi/scratch/4967-proto"
 B="$ROOT/.uzi/scratch/copybench-build"
 BIN="$B/copybench"
-DB=proto_maint
+DB="${MAINT_DB:-proto_maint}"   # part C runs with MAINT_DB=proto (the 0.5-scale compared database)
 Q() { "$P" psql -d "$DB" -v ON_ERROR_STOP=1 -X "$@"; }
 step() { printf '== m5 %s\n' "$*" >&2; }
 die() { echo "maint_run.sh: $*" >&2; exit 1; }
@@ -86,12 +90,26 @@ unplan_unused() {
   Q -At -c "DELETE FROM mb.plan p WHERE p.run = '$1' AND p.provider = '$2' AND NOT EXISTS (SELECT 1 FROM mb.res r WHERE r.run = p.run AND r.provider = p.provider AND r.seq = p.seq)"
 }
 
-assert_clean() { # <label>: the rollups equal the raw rows and both providers are ready and not poisoned
+assert_clean() { # <label>: both providers ready and not poisoned and (small databases only) the rollups equal the raw rows
   local bad
-  bad="$(Q -At -c "SELECT COALESCE(sum(only_raw + only_rollup), 0) FROM m0r.verify()")"
-  [ "$bad" = 0 ] || die "m0r.verify() after $1: $bad differing rows"
+  # m0r.verify() on the 0.5-scale database needs work_mem 1GB and temp_file_limit 5GB and runs about 14 minutes: there it is the separate,
+  # sampled c-verify (an unbounded run at the default work_mem filled the docker filesystem; see the README).
+  if [ "$DB" = proto_maint ]; then
+    bad="$(Q -At -c "SELECT COALESCE(sum(only_raw + only_rollup), 0) FROM m0r.verify()")"
+    [ "$bad" = 0 ] || die "m0r.verify() after $1: $bad differing rows"
+  fi
   Q -At -c "SELECT string_agg(provider || ' ready=' || ready || ' poisoned=' || poisoned, '; ') FROM m0r.state" | sed "s/^/state after $1: /" >&2
   [ "$(Q -At -c "SELECT count(*) FROM m0r.state WHERE NOT ready OR poisoned")" = 0 ] || die "a provider is not ready or is poisoned after $1"
+}
+
+# c-verify: m0r.verify() on the 0.5-scale database: work_mem 1GB, temp_file_limit 5GB, behind a diskcheck, sampled; every difference count must be 0
+cmd_c_verify() {
+  local out="$O/m5-C-verify.log"
+  "$P" diskcheck m5-c-verify 7.5 0.2
+  "$P" sample m5-c-verify -- "$P" psql -d "$DB" -v ON_ERROR_STOP=1 -X -At -c "SET work_mem = '1GB'" -c "SET temp_file_limit = '5GB'" \
+    -c "SELECT provider || ' ' || tier || ' only_raw=' || only_raw || ' only_rollup=' || only_rollup FROM m0r.verify() ORDER BY 1" >"$out" 2>&1
+  cat "$out" >&2
+  [ "$(grep -c ' only_raw=0 only_rollup=0$' "$out")" = 6 ] || die "m0r.verify() is not 0 / 0 in all six tier checks"
 }
 
 sdrive() { # <phase> <run> <provider> [flags...]: drive under proto.sh sample (disk / temp peaks of the phase)
@@ -134,61 +152,281 @@ ids_of() { # <provider> <where-sql> [limit]: a uuid[] literal of identity ids
 
 # s1-chunk [hot=100] [rate=60]: copies for a hot set of identities while m0r.pass replaces the CURRENT day chunk of those identities in a loop
 # (one chunk transaction per identity: exclusive advisory chunk lock, fresh-snapshot statements). One provider after the other.
+# Env: S1_RUN (plan / result run name, default S1_chunk), S1_PARALLEL=1 (instead of ONE loop over all hot identities, one concurrent
+# session per hot identity, each calling m0r.pass for that identity back to back for 15 s: the chunk of every hot identity is replaced
+# almost continuously, the heaviest chunk-replacement load the benchmark can put on a copy).
 cmd_s1_chunk() {
-  local hot="${1:-100}" rate="${2:-60}" pv ids chunk stop pid items
+  local hot="${1:-100}" rate="${2:-60}" run="${S1_RUN:-S1_chunk}" par="${S1_PARALLEL:-0}" pv ids chunk stop items id
+  local -a pids
   "$P" diskcheck m5-s1-chunk 4 0.1
   for pv in anthropic codex; do
     ids="$(ids_of "$pv" "kind = 'fleet'" "$hot")"
     chunk="$(Q -At -c "SELECT date_bin(interval '1 day', now(), m0r.chunk_origin())")"
-    items="$(plan "S1_chunk" "$pv" 1500 "'$ids'::uuid[]" '56 minutes' '13 minutes')"
-    step "S1 $pv: $items planned for $hot hot identities, chunk $chunk"
-    stop="$O/m5-S1-$pv.stop"
-    rm -f "$stop" "$O/m5-S1-$pv.pass.log"
-    (
-      while [ ! -e "$stop" ]; do
-        Q -c "SET application_name = 'pass'" -c "CALL m0r.pass('$pv', '$chunk'::timestamptz, '$ids'::uuid[])" >>"$O/m5-S1-$pv.pass.log" 2>&1 || echo "PASS FAILED" >>"$O/m5-S1-$pv.pass.log"
-        date +%s%N >>"$O/m5-S1-$pv.pass.cycles"
+    items="$(plan "$run" "$pv" 1500 "'$ids'::uuid[]" '56 minutes' '13 minutes')"
+    step "S1 $run $pv: $items planned for $hot hot identities, chunk $chunk, parallel=$par"
+    stop="$O/m5-$run-$pv.stop"
+    rm -f "$stop" "$O/m5-$run-$pv.pass.log" "$O/m5-$run-$pv.pass.cycles"
+    pids=()
+    if [ "$par" = 1 ]; then
+      for id in $(tr -d '{}' <<<"$ids" | tr ',' ' '); do
+        Q -c "SET application_name = 'pass'" -c "DO \$\$ DECLARE t timestamptz := clock_timestamp() + interval '15 seconds'; BEGIN WHILE clock_timestamp() < t LOOP CALL m0r.pass('$pv', '$chunk'::timestamptz, ARRAY['$id']::uuid[]); END LOOP; END \$\$" >>"$O/m5-$run-$pv.pass.log" 2>&1 || echo "PASS FAILED" >>"$O/m5-$run-$pv.pass.log" &
+        pids+=("$!")
       done
-    ) &
-    pid=$!
+    else
+      (
+        while [ ! -e "$stop" ]; do
+          Q -c "SET application_name = 'pass'" -c "CALL m0r.pass('$pv', '$chunk'::timestamptz, '$ids'::uuid[])" >>"$O/m5-$run-$pv.pass.log" 2>&1 || echo "PASS FAILED" >>"$O/m5-$run-$pv.pass.log"
+          date +%s%N >>"$O/m5-$run-$pv.pass.cycles"
+        done
+      ) &
+      pids+=("$!")
+    fi
     sleep 1
-    sdrive "m5-s1-chunk-$pv" S1_chunk "$pv" -mode copy -workers 4 -rate "$rate"
+    sdrive "m5-s1-chunk-$pv" "$run" "$pv" -mode copy -workers 4 -rate "$rate"
     touch "$stop"
-    wait "$pid"
-    grep -c 'FAILED' "$O/m5-S1-$pv.pass.log" || true
-    unplan_unused S1_chunk "$pv" >/dev/null
+    wait "${pids[@]}"
+    grep -c 'FAILED' "$O/m5-$run-$pv.pass.log" || true
+    unplan_unused "$run" "$pv" >/dev/null
   done
   assert_clean s1-chunk
 }
 
-# s2-cascade <victims> [rate=40] [delay=1.2]: per victim a fresh owner of 10 Claude tokens and 10 Codex accounts with 26 hours of history is created;
+# s2-cascade <victims> [rate=40] [delay=1.2] [first=1] (env S2_MODE=copy|direct, S2_PREFIX=S2, S2_HIST=26 hours of history per identity): per victim a fresh owner of 10 Claude tokens and 10 Codex accounts with 26 hours of history is created;
 # copies for ITS identities (both providers, concurrently) run while the owner is deleted (DELETE FROM users, the FK cascade) after <delay> seconds.
 cmd_s2_cascade() {
-  local n="${1:?victims}" rate="${2:-40}" delay="${3:-1.2}" k uid hist ia ic t0 t1 rows
+  local pre="${S2_PREFIX:-S2}" mode="${S2_MODE:-copy}" hours="${S2_HIST:-26}" n="${1:?victims}" rate="${2:-40}" delay="${3:-1.2}" first="${4:-1}" k uid hist ia ic t0 t1 rows
   "$P" diskcheck m5-s2-cascade 4 0.1
-  : >"$O/m5-S2-cascade.tsv"
-  for k in $(seq 1 "$n"); do
+  [ "$first" -gt 1 ] || : >"$O/m5-$pre-cascade.tsv"
+  for k in $(seq "$first" $((first + n - 1))); do
     hist="date_bin(interval '5 minutes', now() - interval '65 minutes', TIMESTAMPTZ '2000-01-01 00:00:00+00')"
-    Q -At -c "SELECT mb.mk_identities('victim', 'v$(date +%H%M%S)$k', 1, 10, 26, $hist)" >/dev/null
+    Q -At -c "SELECT mb.mk_identities('victim', 'v$(date +%H%M%S)$k', 1, 10, $hours, $hist)" >/dev/null
     uid="$(Q -At -c "SELECT user_id FROM mb.ident WHERE kind = 'victim' ORDER BY n DESC LIMIT 1")"
     ia="$(ids_of anthropic "user_id = '$uid'")"
     ic="$(ids_of codex "user_id = '$uid'")"
-    plan "S2_$k" anthropic 400 "'$ia'::uuid[]" >/dev/null
-    plan "S2_$k" codex 400 "'$ic'::uuid[]" >/dev/null
+    plan "${pre}_$k" anthropic 400 "'$ia'::uuid[]" >/dev/null
+    plan "${pre}_$k" codex 400 "'$ic'::uuid[]" >/dev/null
     rows="$(Q -At -c "SELECT format('%s+%s raw rows, %s rollup rows', (SELECT count(*) FROM anthropic_usage_samples WHERE user_id = '$uid'), (SELECT count(*) FROM codex_usage_samples WHERE user_id = '$uid'), (SELECT sum(c) FROM (SELECT count(*) c FROM m0r.anthropic_6h WHERE user_id = '$uid' UNION ALL SELECT count(*) FROM m0r.anthropic_1h WHERE user_id = '$uid' UNION ALL SELECT count(*) FROM m0r.anthropic_15m WHERE user_id = '$uid' UNION ALL SELECT count(*) FROM m0r.codex_6h WHERE user_id = '$uid' UNION ALL SELECT count(*) FROM m0r.codex_1h WHERE user_id = '$uid' UNION ALL SELECT count(*) FROM m0r.codex_15m WHERE user_id = '$uid') x))")"
     # no proto.sh sample here: its quiescence wait before the command would delay the copies past the delete
-    drive "S2_$k" anthropic -mode copy -workers 2 -rate "$rate" &
+    drive "${pre}_$k" anthropic -mode "$mode" -workers 2 -rate "$rate" &
     local pa=$!
-    drive "S2_$k" codex -mode copy -workers 2 -rate "$rate" &
+    drive "${pre}_$k" codex -mode "$mode" -workers 2 -rate "$rate" &
     local pc=$!
     sleep "$delay"
     t0="$(date +%s%N)"
-    Q -c "SET application_name = 'cascade'" -c "DELETE FROM users WHERE id = '$uid'" >"$O/m5-S2-$k.delete.log" 2>&1 || echo "DELETE FAILED" >>"$O/m5-S2-$k.delete.log"
+    Q -c "SET application_name = 'cascade'" -c "DELETE FROM users WHERE id = '$uid'" >"$O/m5-$pre-$k.delete.log" 2>&1 || echo "DELETE FAILED" >>"$O/m5-$pre-$k.delete.log"
     t1="$(date +%s%N)"
     wait "$pa" "$pc"
-    printf '%s\t%s\t%s\t%s\t%s\n' "$k" "$uid" "$(( (t1 - t0) / 1000000 ))" "$(( t0 / 1000 ))" "$rows" | tee -a "$O/m5-S2-cascade.tsv" >&2
+    printf '%s\t%s\t%s\t%s\t%s\n' "$k" "$uid" "$(( (t1 - t0) / 1000000 ))" "$(( t0 / 1000 ))" "$rows" | tee -a "$O/m5-$pre-cascade.tsv" >&2
   done
   assert_clean s2-cascade
+}
+
+# retention <run> [driver flags...]: the real DeleteExpired* statements in a retention-like session, no copies; results into mb.ret
+retention() {
+  local run="$1" base
+  shift
+  base="$O/m5-$run"
+  rm -f "$base.ret" "$base.log"
+  PGDSN="$("$P" dsn "$DB")" "$BIN" retention -ret-out "$base.ret" -retsrc "$ROOT/api/internal/store/history_retention.sql.go" "$@" 2>"$base.log" || { cat "$base.log" >&2; return 1; }
+  cat "$base.log" >&2
+  awk -v r="$run" '{print r "\t" $0}' "$base.ret" | Q -c '\copy mb.ret FROM STDIN' >/dev/null
+}
+
+cmd__retention() { retention "$@"; }
+
+cmd_b_ret() { # <tag> [driver flags]: every batch below now - 24h until a cycle deletes nothing (default flags: -ret-batch 1000)
+  local tag="${1:?tag}"
+  shift
+  [ "$#" -gt 0 ] || set -- -ret-batch 1000
+  "$P" diskcheck m5-b-ret 4 0.1
+  "$P" sample "m5-b-ret-$tag" -- "${BASH_SOURCE[0]}" _retention "B_ret_$tag" "$@"
+  assert_clean "b-ret $tag"
+}
+
+# s3-prep <B-hour>: the lock-chunk boundary becomes <B-hour>:00 UTC (a multiple of the largest tier, 6 h) and every row older than
+# B - 24 h is deleted (fixed cutoff, the same real statements), so that the retention backlog of the sub-run is the rows between
+# B - 24 h and now - 24 h: the same lock chunk as the copies whose observed_at lies before B.
+cmd_s3_prep() {
+  local bh="${1:?B-hour (0, 6, 12 or 18)}" b
+  case "$bh" in 0 | 6 | 12 | 18) ;; *) die "B-hour must be 0, 6, 12 or 18" ;; esac
+  b="$(date -u -d "$(date -u +%Y-%m-%d) $(printf '%02d' "$bh"):00:00" +%Y-%m-%dT%H:%M:%SZ)"
+  "$P" diskcheck m5-s3-prep 4 0.1
+  Q -At -c "SELECT 'chunk origin ' || m0r.set_chunk_shift(interval '$bh hours')"
+  step "S3 boundary B = $b; draining everything older than B - 24 h"
+  "$P" sample m5-s3-prep-drain -- "${BASH_SOURCE[0]}" _retention S3_predrain -ret-adaptive -ret-batch 1000 -ret-maxfail 400 -ret-cutoff "$(date -u -d "$b - 24 hours" +%Y-%m-%dT%H:%M:%SZ)"
+  assert_clean s3-prep
+}
+
+# s3-run <B-hour> <1000|adaptive> [rate=40] [items=600]: now must be in [B + 15 min, B + 50 min) of today's boundary B (the previous chunk still
+# holds the observed_at window start .. B, and the retention cutoff now - 24 h lies in the same chunk). Per provider: copies for fleet
+# identities with observed_at < B, concurrently with the retention loop (cutoff now - 24 h) over that provider's table, either at the
+# fixed batch 1000 (a failed batch deletes nothing, so the backlog stays for the next round) or sized by the product's controller.
+cmd_s3_run() {
+  local bh="${1:?B-hour}" mode="${2:?1000|adaptive}" rate="${3:-40}" items="${4:-600}" pv b ok n
+  local -a rflags
+  case "$mode" in
+    1000) rflags=(-ret-batch 1000 -ret-maxfail 50) ;;
+    adaptive) rflags=(-ret-adaptive -ret-batch 1000 -ret-maxfail 400) ;;
+    *) die "mode must be 1000 or adaptive" ;;
+  esac
+  "$P" diskcheck m5-s3-run 4 0.1
+  b="$(Q -At -c "SELECT to_char(date_bin(interval '1 day', now(), m0r.chunk_origin()) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS+00')")"
+  ok="$(Q -At -c "SELECT (now() >= TIMESTAMPTZ '$b' + interval '15 minutes' AND now() < TIMESTAMPTZ '$b' + interval '50 minutes' AND EXTRACT(hour FROM TIMESTAMPTZ '$b' AT TIME ZONE 'UTC') = $bh)")"
+  [ "$ok" = t ] || die "now is not within [B + 15 min, B + 50 min) of the boundary $b (B-hour $bh)"
+  for pv in anthropic codex; do
+    n="$(plan "S3_$mode" "$pv" "$items" NULL '56 minutes' '13 minutes' "TIMESTAMPTZ '$b'")"
+    step "S3 $mode $pv: $n copies planned with observed_at before $b"
+    sdrive "m5-s3-run-$mode-$pv" "S3_$mode" "$pv" -mode copy -workers 4 -rate "$rate" -retention -ret-tables "$pv" "${rflags[@]}"
+    unplan_unused "S3_$mode" "$pv" >/dev/null
+  done
+  assert_clean s3-run
+}
+
+# ---- part C: the 0.5-scale compared database (MAINT_DB=proto) ------------------------------------------------------------------
+
+# c-stats <tag>: HOT / size / tuple counters of the sample tables and the rollup tables (cumulative counters: the report takes deltas)
+cmd_c_stats() {
+  local tag="${1:?tag}"
+  Q -At -F $'\t' -c "SELECT '$tag', s.schemaname || '.' || s.relname, s.n_tup_ins, s.n_tup_upd, s.n_tup_hot_upd, s.n_tup_del, s.n_live_tup, s.n_dead_tup,
+       pg_relation_size(s.relid), pg_indexes_size(s.relid), pg_total_relation_size(s.relid)
+     FROM pg_stat_user_tables s
+     WHERE (s.schemaname = 'public' AND s.relname IN ('anthropic_usage_samples', 'codex_usage_samples')) OR (s.schemaname = 'm0r' AND s.relname ~ '^(anthropic|codex)_')
+     ORDER BY 2" >"$O/m5-C-stats-$tag.tsv"
+  Q -At -c "SELECT '$tag database ' || pg_database_size('$DB')" >>"$O/m5-C-stats-$tag.txt"
+  step "stats $tag written ($(wc -l <"$O/m5-C-stats-$tag.tsv") tables)"
+}
+
+cmd_c_prep() {
+  "$P" diskcheck m5-c-prep 7.5 0.2
+  Q -q -f - <"$HERE/maint_funcs.sql" >"$O/m5-C-prep.log" 2>&1
+  Q -At -c "SELECT m0.assert_ready()" >>"$O/m5-C-prep.log"
+  rm -f "$O/m5-C-stats-before.txt"
+  cmd_c_stats before
+}
+
+# c-trigger [idents=60]: three backdated days (2026-11-20 12:05 .. 2026-11-23 12:00, 864 five minute buckets) of direct single-row
+# INSERT ... ON CONFLICT DO NOTHING for the first <idents> fleet identities of each provider, one autocommit statement each, one worker
+# (time ordered, bucket by bucket), run name C_trig. The rollup triggers are installed: every statement pays their maintenance.
+cmd_c_trigger() {
+  local n="${1:-60}" pv
+  "$P" diskcheck m5-c-trigger 7.5 0.2
+  Q -c "DELETE FROM mb.plan WHERE run = 'C_trig'" -c "DELETE FROM mb.res WHERE run = 'C_trig'" >/dev/null
+  Q -c "INSERT INTO mb.plan (run, seq, provider, user_id, ident, observed_at, bucket, kind, a_rev, a_source, a_five, a_five_reset, a_seven, a_seven_reset,
+          gauge_rev, c_gen, c_credrev, c_sig, gauge_sig, c_buckets, c_expected)
+        SELECT 'C_trig', (row_number() OVER (ORDER BY b.bs, i.n))::int, 'anthropic', i.user_id, i.id, b.bs + ((i.n * 7 + b.k * 13) % 250 + 10) * interval '1 second', b.bs, 'ok',
+               1, CASE WHEN (i.n + b.k) % 10 = 0 THEN 'header_probe' ELSE 'usage_endpoint' END,
+               CASE WHEN b.k % 20 <> 0 THEN ((i.n * 11 + b.k) % 101)::smallint END, CASE WHEN b.k % 20 <> 0 THEN b.bs + interval '2 hours' END,
+               ((i.n * 7 + b.k) % 101)::smallint, b.bs + interval '3 days', 1, NULL, NULL, NULL, NULL, NULL, NULL
+        FROM m0.ident i CROSS JOIN LATERAL (SELECT k, TIMESTAMPTZ '2026-11-20 12:05:00+00' + k * interval '5 minutes' AS bs FROM generate_series(0, 863) k) b
+        WHERE i.provider = 'claude' AND NOT i.supp AND i.n < $n" \
+    -c "INSERT INTO mb.plan (run, seq, provider, user_id, ident, observed_at, bucket, kind, a_rev, a_source, a_five, a_five_reset, a_seven, a_seven_reset,
+          gauge_rev, c_gen, c_credrev, c_sig, gauge_sig, c_buckets, c_expected)
+        SELECT 'C_trig', (row_number() OVER (ORDER BY b.bs, i.n))::int, 'codex', i.user_id, i.id, b.bs + ((i.n * 11 + b.k * 17) % 250 + 10) * interval '1 second', b.bs, 'ok',
+               NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1, 1, NULL, NULL, NULL, mb.cx_stored(i.n, b.k, b.bs)
+        FROM m0.ident i CROSS JOIN LATERAL (SELECT k, TIMESTAMPTZ '2026-11-20 12:05:00+00' + k * interval '5 minutes' AS bs FROM generate_series(0, 863) k) b
+        WHERE i.provider = 'codex' AND NOT i.supp AND i.n < $n" >/dev/null
+  for pv in anthropic codex; do
+    sdrive "m5-c-trigger-$pv" C_trig "$pv" -mode direct -workers 1 -cap 100000
+  done
+  assert_clean c-trigger
+}
+
+# c-retention: the real DeleteExpired* against the old data of proto. R1: a fixed mid-grain cutoff inside the sparse old range (two long-history
+# identities), batch 1000. R2: a fixed mid-grain cutoff just after the dense range starts (about 200 identities), first at the fixed batch 1000
+# (a failed batch deletes nothing; 10 failures stop the run), then with the product's batch controller until nothing older than the cutoff is left.
+cmd_c_retention() {
+  "$P" diskcheck m5-c-retention 7.5 0.2
+  "$P" sample m5-c-retention-r1 -- "${BASH_SOURCE[0]}" _retention C_ret_r1 -ret-batch 1000 -ret-maxfail 10 -ret-cutoff 2026-06-02T07:23:41Z
+  assert_clean c-retention-r1
+  "$P" sample m5-c-retention-r2-1000 -- "${BASH_SOURCE[0]}" _retention C_ret_r2_1000 -ret-batch 1000 -ret-maxfail 10 -ret-cutoff 2026-10-07T01:07:41Z
+  assert_clean c-retention-r2-1000
+  "$P" sample m5-c-retention-r2-adaptive -- "${BASH_SOURCE[0]}" _retention C_ret_r2_adaptive -ret-adaptive -ret-batch 1000 -ret-maxfail 400 -ret-cutoff 2026-10-07T01:07:41Z
+  assert_clean c-retention-r2-adaptive
+}
+
+# c-cascade: the owner-delete cascade of evid-0003 (timed, with the number of rows it removes)
+cmd_c_cascade() {
+  local uid rows ms
+  "$P" diskcheck m5-c-cascade 7.5 0.2
+  uid="$(Q -At -c "SELECT id FROM users WHERE email = 'evid-0003@e2e'")"
+  [ -n "$uid" ] || die "evid-0003 does not exist"
+  rows="$(Q -At -c "SELECT format('%s raw Claude, %s raw Codex, %s rollup rows', (SELECT count(*) FROM anthropic_usage_samples WHERE user_id = '$uid'), (SELECT count(*) FROM codex_usage_samples WHERE user_id = '$uid'),
+    (SELECT sum(c) FROM (SELECT count(*) c FROM m0r.anthropic_6h WHERE user_id = '$uid' UNION ALL SELECT count(*) FROM m0r.anthropic_1h WHERE user_id = '$uid' UNION ALL SELECT count(*) FROM m0r.anthropic_15m WHERE user_id = '$uid'
+      UNION ALL SELECT count(*) FROM m0r.codex_6h WHERE user_id = '$uid' UNION ALL SELECT count(*) FROM m0r.codex_1h WHERE user_id = '$uid' UNION ALL SELECT count(*) FROM m0r.codex_15m WHERE user_id = '$uid') x))")"
+  Q -c '\timing on' -c "DELETE FROM users WHERE id = '$uid'" >"$O/m5-C-cascade.log" 2>&1
+  ms="$(sed -n 's/^Time: \([0-9.]*\) ms.*/\1/p' "$O/m5-C-cascade.log" | tail -1)"
+  printf 'evid-0003 %s: DELETE FROM users took %s ms (psql \\timing), %s\n' "$uid" "$ms" "$rows" | tee "$O/m5-C-cascade.txt" >&2
+  assert_clean c-cascade
+}
+
+# c-chunks [reps=10]: chunk replacement, typical and worst case, in proto_maint. Typical: one fleet identity's day chunk (today), per provider, `reps`
+# distinct identities. Worst: a day chunk (288 raw rows, 17 buckets x 2 windows each = 9,792 window rows to aggregate) of the worst-case Codex
+# identity (mb.mk_worst), `reps` repetitions. Each figure is the duration m0r.pass reports for ONE identity and ONE chunk (it includes the
+# enumeration of the chunk keys and the chunk transaction); the worst fixture's owner is deleted afterwards (timed).
+cmd_c_chunks() {
+  local reps="${1:-10}" tag="${C_CHUNKS_TAG:-}" worst="${C_CHUNKS_WORST:-1}" wid wchunk tchunk pv id i out ms
+  "$P" diskcheck m5-c-chunks 4 0.1
+  : >"$O/m5-C-chunks$tag.tsv"
+  : >"$O/m5-C-chunks$tag.txt"
+  if [ "$worst" = 1 ]; then
+  Q -At -c "SELECT mb.mk_worst(72, TIMESTAMPTZ '2026-12-05 23:55:00+00')" >/dev/null
+  wid="$(Q -At -c "SELECT id FROM mb.ident WHERE kind = 'worst'")"
+  wchunk="$(Q -At -c "SELECT date_bin(interval '1 day', TIMESTAMPTZ '2026-12-05 12:00:00+00', m0r.chunk_origin())")"
+  Q -At -c "SELECT 'worst fixture: ' || (SELECT count(*) FROM codex_usage_samples WHERE provider_account_id = '$wid') || ' raw rows, ' || (SELECT count(*) FROM m0r.codex_15m WHERE provider_account_id = '$wid') || ' 15m / ' || (SELECT count(*) FROM m0r.codex_1h WHERE provider_account_id = '$wid') || ' 1h / ' || (SELECT count(*) FROM m0r.codex_6h WHERE provider_account_id = '$wid') || ' 6h rollup rows; day chunk ' || '$wchunk' || ' holds ' || (SELECT count(*) FROM codex_usage_samples WHERE provider_account_id = '$wid' AND bucket_start >= '$wchunk' AND bucket_start < '$wchunk'::timestamptz + interval '1 day') || ' raw rows'" | tee "$O/m5-C-chunks$tag.txt" >&2
+  for i in $(seq 1 "$reps"); do
+    out="$(Q -c "CALL m0r.pass('codex', '$wchunk'::timestamptz, ARRAY['$wid']::uuid[])" 2>&1)"
+    ms="$(sed -n 's/.*in 00:00:\([0-9.]*\),.*/\1/p' <<<"$out" | tail -1)"
+    printf 'worst\tcodex\t%s\t%s\n' "$i" "$ms" >>"$O/m5-C-chunks$tag.tsv"
+  done
+  fi
+  tchunk="$(Q -At -c "SELECT date_bin(interval '1 day', now(), m0r.chunk_origin())")"
+  Q -At -c "SELECT 'typical chunk ' || '$tchunk' || ': ' || (SELECT count(*) FROM codex_usage_samples s JOIN mb.ident i ON i.id = s.provider_account_id AND i.kind = 'fleet' AND i.n = (SELECT min(n) FROM mb.ident WHERE provider = 'codex' AND kind = 'fleet') WHERE s.bucket_start >= '$tchunk') || ' raw rows for the first fleet Codex identity'" >>"$O/m5-C-chunks$tag.txt"
+  for pv in anthropic codex; do
+    for i in $(seq 0 $((reps - 1))); do
+      id="$(Q -At -c "SELECT id FROM mb.ident WHERE provider = '$pv' AND kind = 'fleet' AND n = (SELECT min(n) FROM mb.ident WHERE provider = '$pv' AND kind = 'fleet') + $i * 7")"
+      out="$(Q -c "CALL m0r.pass('$pv', '$tchunk'::timestamptz, ARRAY['$id']::uuid[])" 2>&1)"
+      ms="$(sed -n 's/.*in 00:00:\([0-9.]*\),.*/\1/p' <<<"$out" | tail -1)"
+      printf 'typical\t%s\t%s\t%s\n' "$pv" "$((i + 1))" "$ms" >>"$O/m5-C-chunks$tag.tsv"
+    done
+  done
+  if [ "$worst" = 1 ]; then
+    Q -c '\timing on' -c "DELETE FROM users WHERE id = (SELECT user_id FROM mb.ident WHERE kind = 'worst')" 2>&1 | sed -n 's/^Time: \([0-9.]*\) ms.*/worst fixture owner cascade: \1 ms/p' >>"$O/m5-C-chunks$tag.txt"
+  fi
+  cat "$O/m5-C-chunks$tag.tsv" "$O/m5-C-chunks$tag.txt" >&2
+  assert_clean c-chunks
+}
+
+# s1w <B-hour> [accounts=10] [rate=40]: S1 against the WORST-case chunk replacement. The lock chunk boundary is moved to <B-hour>:00 (so the chunk that
+# holds the copies' observed_at window is nearly a full day old) and `accounts` worst-case Codex accounts (17 buckets x 2 windows per row, raw rows from
+# the chunk start to 65 minutes before now, about 265 rows each) are created; copies for exactly those accounts run while one session per account
+# calls m0r.pass for that account's chunk back to back. The fixture's owner is deleted afterwards. Codex only.
+cmd_s1w() {
+  local bh="${1:?B-hour}" n="${2:-10}" rate="${3:-40}" ids chunk items id run="${S1W_RUN:-S1w_chunk}"
+  local -a pids
+  "$P" diskcheck m5-s1w 4 0.1
+  Q -c "UPDATE mb.ident SET kind = 'worst_done' WHERE kind = 'worst'" >/dev/null
+  Q -At -c "SELECT 'chunk origin ' || m0r.set_chunk_shift(interval '$bh hours')" >&2
+  chunk="$(Q -At -c "SELECT date_bin(interval '1 day', now(), m0r.chunk_origin())")"
+  Q -At -c "SELECT mb.mk_worst_set('w' || to_char(clock_timestamp(), 'HH24MISS'), $n, 24, date_bin(interval '5 minutes', now() - interval '65 minutes', TIMESTAMPTZ '2000-01-01 00:00:00+00'))" >/dev/null
+  ids="$(ids_of codex "kind = 'worst'" "$n")"
+  step "S1w: $(Q -At -c "SELECT count(*) || ' raw rows, ' || count(*) FILTER (WHERE bucket_start >= '$chunk') || ' of them in the current chunk' FROM codex_usage_samples WHERE provider_account_id = ANY ('$ids'::uuid[])")"
+  items="$(plan "$run" codex 400 "'$ids'::uuid[]" '56 minutes' '13 minutes')"
+  step "S1w codex: $items copies planned for $n worst-case accounts, chunk $chunk"
+  pids=()
+  for id in $(tr -d '{}' <<<"$ids" | tr ',' ' '); do
+    Q -c "SET application_name = 'pass'" -c "DO \$\$ DECLARE t timestamptz := clock_timestamp() + interval '25 seconds'; BEGIN WHILE clock_timestamp() < t LOOP CALL m0r.pass('codex', '$chunk'::timestamptz, ARRAY['$id']::uuid[]); END LOOP; END \$\$" >>"$O/m5-$run-codex.pass.log" 2>&1 || echo "PASS FAILED" >>"$O/m5-$run-codex.pass.log" &
+    pids+=("$!")
+  done
+  sleep 1
+  sdrive m5-s1w-codex "$run" codex -mode copy -workers 4 -rate "$rate"
+  wait "${pids[@]}"
+  grep -c 'FAILED' "$O/m5-$run-codex.pass.log" || true
+  unplan_unused "$run" codex >/dev/null
+  # settle every copy against the rows BEFORE the fixture is deleted
+  Q -c "INSERT INTO mb.settled (run, provider, seq, bucket_row, payload_match) SELECT run, provider, seq, bucket_row, payload_match FROM mb.v_res WHERE run = '$run' ON CONFLICT DO NOTHING" >/dev/null
+  Q -c "DELETE FROM users WHERE id = (SELECT user_id FROM mb.ident WHERE kind = 'worst' ORDER BY n DESC LIMIT 1)" >/dev/null
+  Q -c "UPDATE mb.ident SET kind = 'worst_done' WHERE kind = 'worst'" >/dev/null
+  assert_clean s1w
 }
 
 cmd_report() {
@@ -214,6 +452,18 @@ main() {
     a-bulk) cmd_a_bulk "$@" ;;
     s1-chunk) cmd_s1_chunk "$@" ;;
     s2-cascade) cmd_s2_cascade "$@" ;;
+    _retention) cmd__retention "$@" ;;
+    b-ret) cmd_b_ret "$@" ;;
+    s3-prep) cmd_s3_prep "$@" ;;
+    s3-run) cmd_s3_run "$@" ;;
+    s1w) cmd_s1w "$@" ;;
+    c-verify) cmd_c_verify ;;
+    c-chunks) cmd_c_chunks "$@" ;;
+    c-prep) cmd_c_prep ;;
+    c-stats) cmd_c_stats "$@" ;;
+    c-trigger) cmd_c_trigger "$@" ;;
+    c-retention) cmd_c_retention ;;
+    c-cascade) cmd_c_cascade ;;
     report) cmd_report "${1:?regex}" ;;
     state) cmd_state ;;
     *) die "unknown subcommand $sub" ;;

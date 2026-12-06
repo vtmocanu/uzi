@@ -28,3 +28,15 @@ SELECT format('| %s | %s | insert rows without a payload match: %s | designed co
        count(*) FILTER (WHERE kind = 'conflict' AND class NOT IN ('n0_conflict', 'setup')),
        count(*) FILTER (WHERE kind = 'guard' AND class NOT IN ('n0_guard', 'n0_conflict', 'setup')))
 FROM mb.v_res WHERE run ~ :'runs' GROUP BY run, provider ORDER BY run, provider;
+\echo 'aggregate over every matched run, per provider (the sub-run as a whole): attempts, inserting, p50 / p99 / max over inserting copies, n = 0 (count, p99, max), unknown, errors (count, max ms):'
+SELECT format('| %s | %s | %s | %s | %s | %s | %s | %s (p99 %s, max %s) | %s | %s (max %s) |', :'runs', provider, count(*), count(*) FILTER (WHERE class = 'insert'),
+       to_char(percentile_cont(0.5) WITHIN GROUP (ORDER BY lat_us) FILTER (WHERE class = 'insert') / 1000, 'FM990.000'),
+       to_char(percentile_cont(0.99) WITHIN GROUP (ORDER BY lat_us) FILTER (WHERE class = 'insert') / 1000, 'FM990.000'),
+       to_char(max(lat_us) FILTER (WHERE class = 'insert') / 1000.0, 'FM990.000'),
+       count(*) FILTER (WHERE class LIKE 'n0%'),
+       to_char(percentile_cont(0.99) WITHIN GROUP (ORDER BY lat_us) FILTER (WHERE class LIKE 'n0%') / 1000, 'FM990.000'),
+       to_char(max(lat_us) FILTER (WHERE class LIKE 'n0%') / 1000.0, 'FM990.000'),
+       count(*) FILTER (WHERE class LIKE 'unknown%'),
+       count(*) FILTER (WHERE class NOT IN ('insert', 'n0_conflict', 'n0_guard', 'unknown_committed', 'unknown_not_committed')),
+       to_char(max(lat_us) FILTER (WHERE class NOT IN ('insert', 'n0_conflict', 'n0_guard', 'unknown_committed', 'unknown_not_committed')) / 1000.0, 'FM990.000'))
+FROM mb.v_res WHERE run ~ :'runs' GROUP BY provider ORDER BY provider;
