@@ -799,3 +799,160 @@ func TestSchedulerPacingBurstWithAReplacementRootAndTwoChannels(t *testing.T) {
 		t.Fatalf("the decision must be anchored: %+v", it)
 	}
 }
+
+// otherBootRecovery is a later boot's recovery pass over the claims this boot left in flight.
+func (e *schedEnv) otherBootRecovery() {
+	e.t.Helper()
+	if _, err := e.fs.RecoverSlackSends(context.Background(), store.RecoverSlackSendsParams{Boot: uuid.New(), StaleSecs: schedStaleSecs}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// A quiet-hours summary whose start mark committed but whose answer was lost made no Slack request: the
+// slot is given back unsent, so recovery never reads it as an ambiguous send (#5029).
+func TestFlushStartMarkAppliedWithLostAnswerIsReleasedUnsent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"a dropped connection", errors.New("connection reset by peer")},
+		{"its deadline", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newQuietSched(t, false)
+			e.notif("schedule_error", "")
+			notice := e.fs.items[0]
+			e.afterWindow()
+			e.fs.startAppliedErr = tc.err
+			e.tick()
+			if n := len(e.sp.requests("")); n != 0 {
+				t.Fatalf("%d requests after a failed start mark, want none", n)
+			}
+			if s := e.fs.onlySend(); s.state != "failed_definite" || s.attempts != 0 || notice.consumed || notice.claim != uuid.Nil {
+				t.Fatalf("send %+v row %+v: an applied start with a lost answer must be released unsent", s, notice)
+			}
+			e.fs.startAppliedErr = nil
+			e.otherBootRecovery()
+			if s := e.fs.onlySend(); s.state != "failed_definite" || s.attempts != 0 || notice.consumed || notice.claim != uuid.Nil {
+				t.Fatalf("send %+v row %+v after recovery", s, notice)
+			}
+			e.clock.advance(time.Minute)
+			e.tick()
+			if len(e.summaries()) != 1 || e.fs.onlySend().state != "posted" || !notice.consumed {
+				t.Fatalf("the retry: %+v row %+v, %d summaries", e.fs.onlySend(), notice, len(e.summaries()))
+			}
+		})
+	}
+}
+
+// The same loss with a decision listed on the started claim: recovery must not mark the decision summarized.
+func TestFlushLostStartAnswerKeepsAListedDecisionUnsummarized(t *testing.T) {
+	e := newQuietSched(t, true)
+	e.gate(2)
+	e.fire("awaiting_approval")
+	e.notif("schedule_error", "")
+	e.afterWindow()
+	e.fs.startAppliedErr = errors.New("connection reset by peer")
+	e.tick()
+	dec := e.fs.item(e.key("gate") + ":2")
+	if dec == nil {
+		t.Fatal("the gate decision row is missing")
+	}
+	s := e.fs.onlySend()
+	found := false
+	for _, id := range s.listed {
+		if id == dec.id {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("listed = %v, want it to contain the decision %s (the setup must list one)", s.listed, dec.id)
+	}
+	if n := len(e.summaries()); n != 0 {
+		t.Fatalf("%d summaries posted after a failed start mark", n)
+	}
+	e.fs.startAppliedErr = nil
+	e.otherBootRecovery()
+	if !dec.summarizedAt.IsZero() {
+		t.Fatalf("the decision was marked summarized by recovery: %+v", dec)
+	}
+}
+
+// The release itself failing leaves the slot to recovery, which is the pre-existing resolution.
+func TestFlushLostStartAnswerWithFailingReleaseLeavesTheSlotToRecovery(t *testing.T) {
+	e := newQuietSched(t, false)
+	e.notif("schedule_error", "")
+	notice := e.fs.items[0]
+	e.afterWindow()
+	e.fs.startAppliedErr = errors.New("connection reset by peer")
+	e.fs.errs["ReleaseSlackSendUnsent"] = errors.New("connection refused")
+	e.tick()
+	if got := e.fs.callCount("FinishSlackSendFailedBeforeCall"); got != 1 {
+		t.Fatalf("FinishSlackSendFailedBeforeCall calls = %d, want 1", got)
+	}
+	if got := e.fs.callCount("ReleaseSlackSendUnsent"); got != schedFinishTries {
+		t.Fatalf("ReleaseSlackSendUnsent calls = %d, want %d", got, schedFinishTries)
+	}
+	if n := len(e.sp.requests("")); n != 0 {
+		t.Fatalf("%d requests, want none", n)
+	}
+	if s := e.fs.onlySend(); s.state != "sending" {
+		t.Fatalf("send %+v, want it still sending", s)
+	}
+	delete(e.fs.errs, "ReleaseSlackSendUnsent")
+	e.fs.startAppliedErr = nil
+	e.otherBootRecovery()
+	if s := e.fs.onlySend(); s.state != "ambiguous" || !notice.consumed {
+		t.Fatalf("send %+v row %+v, want ambiguous and consumed", s, notice)
+	}
+}
+
+// Control: a start mark that errored without applying fails before the call, with no release.
+func TestFlushStartMarkNotAppliedFailsBeforeCallWithoutRelease(t *testing.T) {
+	e := newQuietSched(t, false)
+	e.notif("schedule_error", "")
+	notice := e.fs.items[0]
+	e.afterWindow()
+	e.fs.errs["MarkSlackSendStarted"] = errors.New("connection refused")
+	e.tick()
+	if s := e.fs.onlySend(); s.state != "failed_definite" || s.attempts != 1 || notice.consumed || notice.claim != uuid.Nil {
+		t.Fatalf("send %+v row %+v", s, notice)
+	}
+	if got := e.fs.callCount("ReleaseSlackSendUnsent"); got != 0 {
+		t.Fatalf("ReleaseSlackSendUnsent calls = %d, want 0", got)
+	}
+	if n := len(e.sp.requests("")); n != 0 {
+		t.Fatalf("%d requests, want none", n)
+	}
+	delete(e.fs.errs, "MarkSlackSendStarted")
+	e.clock.advance(time.Minute)
+	e.tick()
+	if s := e.fs.onlySend(); len(e.summaries()) != 1 || s.state != "posted" || s.attempts != 2 {
+		t.Fatalf("the retry: %+v, %d summaries", s, len(e.summaries()))
+	}
+}
+
+// Control: when every finish try errors, nothing more is tried and recovery resolves the slot.
+func TestFlushLostStartAnswerWithErroringFinishTriesNoRelease(t *testing.T) {
+	e := newQuietSched(t, false)
+	e.notif("schedule_error", "")
+	e.afterWindow()
+	e.fs.startAppliedErr = errors.New("connection reset by peer")
+	e.fs.errs["FinishSlackSendFailedBeforeCall"] = errors.New("connection refused")
+	e.tick()
+	if got := e.fs.callCount("ReleaseSlackSendUnsent"); got != 0 {
+		t.Fatalf("ReleaseSlackSendUnsent calls = %d, want 0", got)
+	}
+	if n := len(e.sp.requests("")); n != 0 {
+		t.Fatalf("%d requests, want none", n)
+	}
+	if s := e.fs.onlySend(); s.state != "sending" {
+		t.Fatalf("send %+v, want it still sending", s)
+	}
+	delete(e.fs.errs, "FinishSlackSendFailedBeforeCall")
+	e.fs.startAppliedErr = nil
+	e.otherBootRecovery()
+	if s := e.fs.onlySend(); s.state != "ambiguous" {
+		t.Fatalf("send %+v, want ambiguous", s)
+	}
+}
