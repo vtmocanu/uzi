@@ -95,7 +95,8 @@ func pinJSONShapeLegacy(t *testing.T) {
 		t.Errorf("unmarshalling a legacy pin invented ProviderKeyMode %q", pin.ProviderKeyMode)
 	}
 
-	// An unset mode is not written, so a legacy pin's stored bytes keep their shape on re-freeze.
+	// An unset mode is not written, so a legacy pin round-trips with its stored shape. New per-user pins do not
+	// take this path: freezeReviewer sets user_key on them (operator_provider_grade_livedb_test.go, wantPin).
 	raw, err := json.Marshal(pin)
 	if err != nil {
 		t.Fatal(err)
