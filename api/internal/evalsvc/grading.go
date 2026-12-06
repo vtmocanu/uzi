@@ -50,6 +50,21 @@ type frozenReviewerBinding struct {
 	VendorEnablementRev int64      `json:"vendor_enablement_rev"`
 	ProviderKeySecretID *uuid.UUID `json:"provider_key_secret_id,omitempty"`
 	ProviderKeyRev      *int64     `json:"provider_key_rev,omitempty"`
+	// ProviderKeyMode is the provider pin's frozen key mode. freezeReviewer
+	// writes it for every provider pin, user_key and operator_key alike; only a
+	// pin frozen before the organization mode existed has none, and keyMode reads
+	// that as user_key. The schema Down guards and the documented pre-rollback
+	// check read this JSON key at the top level (the lead pin) and inside
+	// cross_binding.
+	ProviderKeyMode string `json:"provider_key_mode,omitempty"`
+}
+
+// keyMode returns the pin's frozen provider key mode, user_key for a legacy pin with none.
+func (b frozenReviewerBinding) keyMode() string {
+	if b.ProviderKeyMode == "" {
+		return "user_key"
+	}
+	return b.ProviderKeyMode
 }
 
 func normalizeReviewer(reviewer ReviewerRequest, field string) (ReviewerRequest, error) {
@@ -108,15 +123,36 @@ func (s *Service) freezeReviewer(ctx context.Context, q *store.Queries, ownerID 
 		if err != nil {
 			return reviewer, "", nil, pin, err
 		}
-		rev, err := q.GetModelProviderRevisionForOwner(ctx, store.GetModelProviderRevisionForOwnerParams{
-			ProviderID: *reviewer.ProviderID, Revision: frozen.ProviderRevision.Int32, OwnerUserID: ownerID,
-		})
-		if err != nil {
-			return reviewer, "", nil, pin, mapNotFound(err)
+		// The destination comes from the revision the freeze froze, read through the statement that matches its
+		// mode: the per-user read misses an organization-funded definition, which has no owner. Each arm
+		// records the mode on the pin beside the custody id and key_rev, so every new provider pin names its
+		// mode; a pin frozen before the organization mode existed has none and reads as user_key (keyMode).
+		var baseURL string
+		switch frozen.ProviderKeyMode.String {
+		case evalKeyModeOperator:
+			rev, err := q.GetOperatorBindingRevision(ctx, store.GetOperatorBindingRevisionParams{
+				ProviderID: *reviewer.ProviderID, Revision: frozen.ProviderRevision.Int32,
+			})
+			if err != nil {
+				return reviewer, "", nil, pin, mapNotFound(err)
+			}
+			baseURL = rev.BaseUrl
+			pin.ProviderKeyMode = evalKeyModeOperator
+		case evalKeyModeUser:
+			rev, err := q.GetModelProviderRevisionForOwner(ctx, store.GetModelProviderRevisionForOwnerParams{
+				ProviderID: *reviewer.ProviderID, Revision: frozen.ProviderRevision.Int32, OwnerUserID: ownerID,
+			})
+			if err != nil {
+				return reviewer, "", nil, pin, mapNotFound(err)
+			}
+			baseURL = rev.BaseUrl
+			pin.ProviderKeyMode = evalKeyModeUser
+		default:
+			return reviewer, "", nil, pin, ErrCredentialBinding
 		}
 		key := uuid.UUID(frozen.ProviderKeySecretID.Bytes)
 		pin.ProviderKeySecretID, pin.ProviderKeyRev = &key, &frozen.ProviderKeyRev.Int64
-		return reviewer, rev.BaseUrl, &frozen.ProviderRevision.Int32, pin, nil
+		return reviewer, baseURL, &frozen.ProviderRevision.Int32, pin, nil
 	}
 	if s.harness == nil {
 		return reviewer, "", nil, pin, ErrCredentialBinding
@@ -163,10 +199,22 @@ func (s *Service) validateFrozenReviewer(ctx context.Context, q *store.Queries, 
 		if revision == nil || pin.ProviderKeySecretID == nil || pin.ProviderKeyRev == nil {
 			return ErrCredentialBinding
 		}
+		mode := pin.keyMode()
+		if mode != evalKeyModeUser && mode != evalKeyModeOperator {
+			return ErrCredentialBinding
+		}
 		frozen := store.EvalCandidate{Harness: reviewer.Harness, Model: reviewer.Model,
-			ProviderID: pgconv.UUID(*reviewer.ProviderID), ProviderRevision: pgtype.Int4{Int32: *revision, Valid: true}}
+			ProviderID: pgconv.UUID(*reviewer.ProviderID), ProviderRevision: pgtype.Int4{Int32: *revision, Valid: true},
+			ProviderKeyMode:     pgtype.Text{String: mode, Valid: true},
+			ProviderKeySecretID: pgconv.UUID(*pin.ProviderKeySecretID),
+			ProviderKeyRev:      pgtype.Int8{Int64: *pin.ProviderKeyRev, Valid: true}}
 		if err := s.validateFrozenCredential(ctx, q, ownerID, frozen); err != nil {
 			return err
+		}
+		if mode == evalKeyModeOperator {
+			// The pin's key id is a custody row, not a personal secret, and its generation is checked
+			// by validateFrozenCredential: the personal-secret enablement read below never sees it.
+			return nil
 		}
 		secretID, enablement = *pin.ProviderKeySecretID, *pin.ProviderKeyRev
 	}

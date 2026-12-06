@@ -80,9 +80,17 @@ func lockEvalTrial(ctx context.Context, q *store.Queries, worker store.Worker, i
 }
 
 func (l lockedEvalTrial) active() bool {
-	return l.eval.Status == "running" && l.trial.Status == "running" && l.run.ClaimGeneration == 1 &&
+	return l.eval.Status == "running" && l.trial.Status == "running" && l.run.ClaimGeneration >= 1 &&
 		!l.run.ClaimReleasedAt.Valid && !l.run.StopKind.Valid &&
 		(l.run.Status == "claimed" || l.run.Status == "running" || l.run.Status == "limit_wait")
+}
+
+// undeliveredRelease reports a trial whose claim the finisher released undelivered (issue #4900): queued at
+// its claimed generation (worker kept, claim not released, never started), waiting for the reclaim. Only its
+// wall can end it; no worker holds it, so there is no heartbeat to lose.
+func (l lockedEvalTrial) undeliveredRelease() bool {
+	return l.eval.Status == "running" && l.trial.Status == "running" && l.run.Status == "queued" &&
+		l.run.ClaimGeneration >= 1 && !l.run.ClaimReleasedAt.Valid && !l.run.StopKind.Valid && !l.run.FirstStartedAt.Valid
 }
 
 func (s *Service) finishEvalTrial(ctx context.Context, tx pgx.Tx, l lockedEvalTrial, status, reason string) (store.Run, error) {
@@ -149,6 +157,11 @@ func (s *Service) setEvalTrialState(ctx context.Context, wkr store.Worker, obser
 	}
 	l, err := lockEvalTrial(ctx, q, worker, observed.ID)
 	if err != nil {
+		// An orphaned trial (its eval was deleted, so the eval_trials link is gone) has nothing left
+		// to report into: answer the worker as a stale claim.
+		if errors.Is(err, pgx.ErrNoRows) {
+			return observed, false, ErrStaleClaim
+		}
 		return observed, false, err
 	}
 	if !l.active() || l.run.ClaimGeneration != *req.ClaimGeneration {
@@ -264,7 +277,7 @@ func (s *Service) settleEvalTrialsOnRegister(ctx context.Context, tx pgx.Tx, pri
 	}
 	rows, err := tx.Query(ctx, `
 		SELECT id FROM runs WHERE worker_id = $1 AND kind = 'eval_trial'
-		AND claim_generation = 1 AND claim_released_at IS NULL AND stop_kind IS NULL
+		AND claim_generation >= 1 AND claim_released_at IS NULL AND stop_kind IS NULL
 		AND status IN ('claimed', 'running', 'limit_wait') ORDER BY id`, prior.ID)
 	if err != nil {
 		return nil, err
@@ -351,11 +364,13 @@ func (s *Service) evalSweepCandidates(ctx context.Context, staleAfter pgtype.Int
 		JOIN evals e ON e.id = t.eval_id AND e.status = 'running'
 		JOIN runs r ON r.id = t.run_id
 		JOIN workers w ON w.id = r.worker_id
-		WHERE t.status = 'running' AND r.kind = 'eval_trial' AND r.claim_generation = 1
+		WHERE t.status = 'running' AND r.kind = 'eval_trial' AND r.claim_generation >= 1
 		  AND r.claim_released_at IS NULL AND r.stop_kind IS NULL
-		  AND r.status IN ('claimed', 'running', 'limit_wait')
-		  AND (t.wall_deadline_at <= statement_timestamp()
-		       OR ($1::interval IS NOT NULL AND (w.last_heartbeat_at IS NULL OR w.last_heartbeat_at < statement_timestamp() - $1::interval)))
+		  AND ((r.status IN ('claimed', 'running', 'limit_wait')
+		        AND (t.wall_deadline_at <= statement_timestamp()
+		             OR ($1::interval IS NOT NULL AND (w.last_heartbeat_at IS NULL OR w.last_heartbeat_at < statement_timestamp() - $1::interval))))
+		       -- An undelivered release (issue #4900) has no flight to lose: only its wall ends it.
+		       OR (r.status = 'queued' AND r.first_started_at IS NULL AND t.wall_deadline_at <= statement_timestamp()))
 		ORDER BY t.wall_deadline_at NULLS LAST, r.id LIMIT 64`, staleAfter)
 	if err != nil {
 		return nil, err
@@ -385,7 +400,8 @@ func (s *Service) sweepEvalTrial(ctx context.Context, c evalSweepCandidate, stal
 	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, ErrRunNotOwned) {
 		return store.Run{}, false, nil
 	}
-	if err != nil || !l.active() {
+	released := err == nil && l.undeliveredRelease()
+	if err != nil || (!l.active() && !released) {
 		return l.run, false, err
 	}
 	var dbNow time.Time
@@ -395,6 +411,9 @@ func (s *Service) sweepEvalTrial(ctx context.Context, c evalSweepCandidate, stal
 	expired := l.trial.WallDeadlineAt.Valid && !dbNow.Before(l.trial.WallDeadlineAt.Time)
 	status, reason := "failed", evalWallExceeded
 	if !expired {
+		if released {
+			return l.run, false, nil // never the heartbeat branch: no worker holds this trial
+		}
 		cutoff := dbNow.Add(-time.Duration(staleAfter.Microseconds) * time.Microsecond)
 		if !staleAfter.Valid || (worker.LastHeartbeatAt.Valid && !worker.LastHeartbeatAt.Time.Before(cutoff)) {
 			return l.run, false, nil

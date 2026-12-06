@@ -1,6 +1,6 @@
 # ADR-4324: Admin-shared provider definitions with per-user keys (Claude and Codex engines)
 
-**Status**: Accepted (PRD #4324, issue #4324). Delivered 2026-11-23 for the Claude engine with `per_user_key` custody only; amended for #4633 (2026-11-25) to admit the Codex engine, see [the amendment](#amended-for-4633-2026-11-25). Hosted acceptance of the Codex amendment is likewise owner acceptance, not verified here. Hosted acceptance is a separate maintainer-owned issue, not verified by this delivery. Amended for #4540 M1 (2026-11-27, staged organization keys) and M2 (2026-11-29, explicit recipients and next-claim revocation), see [the M2 amendment](#amended-for-4540-m2-2026-11-29); hosted acceptance of both is owner acceptance (#4770), not verified here.
+**Status**: Accepted (PRD #4324, issue #4324). Delivered 2026-11-23 for the Claude engine with `per_user_key` custody only; amended for #4633 (2026-11-25) to admit the Codex engine, see [the amendment](#amended-for-4633-2026-11-25). Hosted acceptance of the Codex amendment is likewise owner acceptance, not verified here. Hosted acceptance is a separate maintainer-owned issue, not verified by this delivery. Amended for #4540 M1 (2026-11-27, staged organization keys) and M2 (2026-11-29, explicit recipients and next-claim revocation), see [the M2 amendment](#amended-for-4540-m2-2026-11-29); hosted acceptance of both is owner acceptance (#4770), not verified here. Amended for #4900 (2026-12-05, organization-funded Claude providers for evals), see [the #4900 amendment](#amended-for-4900-2026-12-05); #4900 needs no hosted acceptance beyond exact-head CI.
 **Date**: 2026-11-23
 **Deciders**: the maintainer + agent team; the owner decisions of 2026-11-20 (the per-user-key split, the accepted redirect residual) and 2026-11-23 (the image-only rollback stance, deleting the owner-only Claude source twins) are in the PRD Decision Log.
 **Related**: [PRD #4324](../prds/done/4324-admin-shared-providers.md) (Decision Log D1-D11 and the delivery entries), [ADR-4320](4320-custom-model-providers.md) (the provider core, the owner-only model this extends), umbrella #4319.
@@ -347,3 +347,130 @@ Each Down takes `ACCESS EXCLUSIVE` locks before its guard. 00577's and 00578's r
 ### Rollback (image-only)
 
 An M1 image shows operator definitions to admins only and has no grant or operator-bound-run paths, and an older image treats an `operator_key` binding as stale: issue, task and chat claims park `provider_binding_stale` (a hold with no promoter that Resume refuses, so it survives a re-upgrade), and judges and jobs fail terminally (`credential_unavailable` with that reason). Runs are never rewritten into vendor runs. **Drain or cancel operator-bound runs before rolling back.** Grants and the all-users flag stay in the database untouched and re-upgrading restores them. A schema rollback of the runs migration is refused permanently once any operator-bound run exists, terminal ones included.
+
+## Amended for #4900 (2026-12-05)
+
+Organization-funded (`operator_key`) **Claude** providers for evals, as an eval candidate's provider and as an eval reviewer's provider (issue #4900). The decisions above and the #4540 amendments stand for runs and definitions; this section records what changed. **Not shipped:** Codex organization-funded evals (an organization-funded definition is Claude only, D4 and the M1 amendment) and a web provider picker for evals (the CLI and API take the provider explicitly). **Hosted acceptance:** none is required for #4900 beyond exact-head CI; the organization key's own hosted acceptance (#4770) is unchanged.
+
+### Behaviour
+
+- **Who and where.** A granted user creates an eval whose Claude candidate uses an organization-funded provider, either as their selected Claude source or by explicit provider id (`--provider-id label=<id>`, API candidate `provider_id`), and whose Claude lead or cross reviewer names one explicitly (`--lead-reviewer-provider` or `--cross-reviewer-provider`, by name or id; API reviewer object `provider` UUID). The draft freezes the organization key binding (the custody row id, `key_rev` and the provider revision); the key itself is never shown or stored per user. A reviewer with no named provider does not take the selected source (`freezeReviewer` reads a source only for an explicit provider id). A Codex candidate or reviewer cannot use one and gets the same 404 as an unknown id.
+- **Create.** A user who is not granted (never granted, or revoked) gets the same 404 as for an unknown id, whatever else is true of the definition, and also when the definition is their selected source. Unlike run create, which answers `provider_source_unusable` with the cause `not_granted`, an eval reads a not-granted or missing selected source as an unknown definition. A granted user whose definition is unusable (retired, no key, key disabled, or its URL no longer allowed) gets 422 with reason `no_credential_for_harness` (credential unavailable).
+- **Confirm.** Confirm re-checks the grant, the key (the same key and generation, still enabled), retirement, the frozen revision and, for the frozen profile, the destination allowlist. A change in the grant, key, retirement or revision since the draft is refused with 409 and reason `eval_admission_changed`, and nothing starts. A destination removed from the allowlist since the draft, or a profile that became invalid, is refused with 422 and reason `no_credential_for_harness`, not 409 (`validateFrozenOperatorCredential` ends in `validateProviderProfile`, which returns `ErrCredentialUnavailable`, and `writeEvalError` answers that 422), and nothing starts. A trial admission refused for one of these reasons after the eval started is a permanent admission error: it fails the whole eval as `configuration_invalidated` (`StopEvalAdmission` with status `failed`), so its remaining trials never start; an operational error such as a lock timeout propagates and never stops the eval. An admin edit of the definition does not refuse anything: trials and grades keep the frozen revision.
+- **Trial claim.** Revocation, key rotation, disabling and removal of the destination take effect at the trial's next claim, as on the other run lanes: the trial fails with a reason that begins with the typed reason (`provider_not_granted`, `provider_binding_stale` or `provider_destination_not_allowed`; the stale-binding refusal can carry a detail, as in `provider_binding_stale: <detail>`). A claim already delivered keeps its key until the run ends. A retired definition fails a granted owner's not-yet-claimed trial as `configuration_invalidated`; retirement is never disclosed to an owner who lost the grant. A trial claim refused for these causes does not park the trial: `invalidateEvalClaim` runs `StopEvalAdmission` with status `failed` and reason `configuration_invalidated`, so the whole eval fails and its remaining trials never start, as for a refused trial admission.
+- **Grades.** A reviewer whose grant was revoked, whose key changed or whose destination was removed is refused at grade admission (the grade is skipped as `reviewer_unavailable`), at claim (the run fails `reviewer_unavailable`) or at grader input (no input is returned and the grade closes `reviewer_unavailable`). No model call happens in any of the three. The grader-input read is the last check: once it has delivered the input, the worker holds the key and the input, and that grade can finish. A definition retired before grade admission skips the grade as `reviewer_unavailable` too (`validateFrozenOperatorCredential` returns `ErrAdmissionChanged`, a permanent admission error); retiring it after grade admission does not stop that grade. Advance admits grades only after its trial step succeeds in the same pass: a pass whose trial admission is refused (for example a candidate on the same definition) fails the eval before reaching any grade, so grades not yet admitted are neither admitted nor skipped; a grade reached in an earlier pass, while another trial ran or after another candidate's trial was admitted, is skipped as above.
+- **Disclosure.** The frozen consent shown to the eval owner (the reviewer endpoint and provider ids) holds no key material. Holdouts never carry a credential. Reports, views and comparisons carry no custody id or key.
+
+### D7, eval rows
+
+The existing orders stand. The eval paths add these (U = per-user secret lock, D = definition row, R = revision row):
+
+| Path | Order |
+|---|---|
+| Freeze (candidate or reviewer pin) | U shared -> D `FOR SHARE` (blocking, `LockOperatorBindingDefinitionForInherit`) -> grant and custody, plain `READ COMMITTED` reads -> R `FOR KEY SHARE` -> candidate insert. An explicit id passes a grant-aware pre-read gate before the D lock, so an ungranted caller never waits behind an admin write. A selected source locks by the selection's identity with no grant term (`LockSelectedProviderForFreeze`) and re-reads the facts afterwards, as the run freeze does |
+| Frozen-binding re-check (Confirm, trial admission and grade admission) | U shared (`LockSecretMutationShared`) -> D `FOR SHARE` (blocking, `LockOperatorBindingDefinitionForInherit`), held to commit -> grant (plain) -> custody identity (plain) -> R `FOR KEY SHARE` (`GetOperatorBindingRevision`), held to commit. Retirement is read from the locked D row itself, with no separate read, and the revision read is a lock, not a plain read. One routine, `validateFrozenOperatorCredential`, takes this order from Confirm (`Confirm` -> `validateFrozenCredential` for candidates, and `checkGradingConsent` -> `validateFrozenReviewer` for reviewers), from trial admission (`Advance` -> `advanceLocked` -> `validateFrozenCredential`) and from grade admission (`admitGradeLocked` -> `validateFrozenReviewer` -> `validateFrozenCredential`). Operational errors propagate: they never stop the eval and never skip a grade |
+| Trial claim | the finisher's run lock -> D `FOR SHARE NOWAIT` -> the grant. A held definition returns 55P03 raw so the finisher retries. An ungranted owner passes this check, so the existing claim decision settles `provider_not_granted` without disclosing retirement; a granted owner of a retired definition is invalidated |
+| Grader input | `READ COMMITTED`: D `FOR SHARE NOWAIT` -> R `FOR KEY SHARE NOWAIT` -> custody identity -> grant -> destination, retried within a bounded budget and then `reviewer_unavailable`. The pin's mode must equal the run's |
+
+The blocking paths (freeze and the Confirm, trial admission and grade admission re-check) take U before D, and take R after D, the order of the M2 recipient paths, and the admin writers take D with no per-user lock, so they add no cycle with the admin writers. The claim and grader-input locks are `NOWAIT`: they never wait on an admin writer, and a held definition surfaces as 55P03 for a bounded retry. The `READ COMMITTED` invariant of the M2 amendment applies to the grader-input fence for the same reason: a named-grant revoke locks the definition row without updating it.
+
+### Migrations
+
+Two migrations; their numbers are assigned at landing, so match by behaviour.
+
+| File | Does |
+|---|---|
+| widen (`eval_candidates_operator_mode`) | replaces `eval_candidates_provider_key_mode_check` with `provider_key_mode IN ('user_key', 'operator_key')` and `operator_key` only for `harness = 'claude'`, added `NOT VALID` (metadata only, under a 5 s lock timeout) |
+| validate (`validate_eval_candidates_operator_mode`) | validates that CHECK |
+
+Reviewer pins live in `evals.grade_config` and need no schema change.
+
+### Rollback boundary
+
+Each Down locks `evals` and then `eval_candidates` `ACCESS EXCLUSIVE` (parent before child) before its guard, so a pin or candidate written concurrently cannot land between the check and the constraint change. Each refuses while an `eval_candidates` row has `provider_key_mode = 'operator_key'`, or while a reviewer pin is organization-funded: `evals.grade_config ->> 'provider_key_mode'` (the lead pin) or `evals.grade_config -> 'cross_binding' ->> 'provider_key_mode'` (the cross pin) equals `operator_key`. The widen Down then restores `CHECK (provider_key_mode = 'user_key')`; the validate Down is a guarded no-op that keeps a rollback between the two in step. Nothing rewrites a frozen mode.
+
+**Runs are not seen by the guard.** An organization-funded eval run of a live eval is covered by the candidate or pin it came from, and runs an eval delete leaves behind are listed by the check below. A rollback past the runs migration of the M2 amendment still refuses while any `operator_key` run exists, terminal ones included. No CHECK on `grade_config` constrains the pin mode, so once a Down commits, a newer image that is still running could write a new pin; that is why the API stays stopped for the whole procedure.
+
+**Rollback procedure.** The operator procedure below is a copy of the subsection of the same name in [docs/providers.md](../docs/providers.md#before-rolling-back-an-image-organization-funded-evals); keep the two in step. `TestPreRollbackCheckADRMatchesDocs` (`api/internal/uzidocs/prerollback_adr_test.go`) fails when the subsection body or its SQL block differs between the two files. `api/internal/store/eval_operator_prerollback_test.go` reads its SQL block from the embedded copy of that page and a LiveDB test (`api/internal/store/eval_candidates_operator_mode_livedb_test.go`) runs it against PostgreSQL.
+
+### Before rolling back an image (organization-funded evals)
+
+An eval's Claude candidate or Claude reviewer can be bound to an organization key. An older image does
+not know that a reviewer is organization-funded: it reads the reviewer as using a per-user key. And on an
+older image, a grade run of a live eval still bound to an organization key can be claimed and handed the
+key; only the older grader-input check stops the model call. So before rolling the image back past the release that
+added organization-funded evals:
+
+1. **Drain, with the current image running.** Every eval route is owner-scoped, so each eval's owner does
+   this for their own evals. For every eval that carries organization-funded work, let it finish or cancel
+   it (`uzi eval cancel`), and wait until its trial and grade runs have ended. Save anything you need
+   (`uzi eval get`, `uzi eval report`, `uzi eval patch`): deleting an eval removes its trials, patches,
+   grades, eval usage and holdout storage. Then delete it (`uzi eval delete`); a 409 "holdout cleanup is
+   pending" means retry later. Never edit or delete `evals` or `eval_candidates` rows (`grade_config`
+   included) with hand-written SQL: a delete bypasses the holdout teardown, and an edit can rewrite a
+   frozen key mode. While an owner has not drained, the rollback stays blocked.
+2. **Stop the API and keep it stopped.** While the API serves, a new organization-funded eval, admission or
+   claim can appear after a clean check. Under GitOps with automated self-heal, set `api.replicaCount: 0`
+   in the GitOps source (the sturdier option: a paused child Application can be re-synced by a parent
+   app-of-apps), or first pause auto-sync and self-heal for the uzi Application; otherwise self-heal
+   recreates the current API pod. Then scale the api Deployment to 0 and wait until its pod is
+   gone. On compose, stop the `api` service. Confirm zero API replicas right before step 3 and again
+   before step 4.
+3. **Run the check below** with `psql` against the primary database, inside `BEGIN READ ONLY;` and
+   `ROLLBACK;`. It needs `SELECT` on `eval_candidates`, `evals` and `runs`, and lists each blocker with its
+   owner. Optionally, in the same session, `SELECT count(*) FROM pg_stat_activity WHERE datname =
+   current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()` must return 0. Run
+   that probe as a superuser, the API's database role or a member of `pg_read_all_stats`: for other roles'
+   sessions PostgreSQL hides `backend_type`, so the count would miss them. Run that way, another client,
+   a monitor say, can only block the rollback here, never unblock it.
+4. **Zero rows:** run any schema downgrade now, while the API is still stopped. Confirm zero API replicas
+   again right before deploying the older image: under the pause-self-heal option of step 2, a parent
+   app-of-apps can re-sync the paused Application, and a current image that restarts between the downgrade
+   and that deploy re-applies the migrations on boot and could write a new organization-funded pin
+   unchecked. If the current image came back, start over from step 2 and run the check again. Then deploy
+   the older image, pinning the older chart version (a `0.*` target revision re-resolves to the newest
+   chart), and restore `api.replicaCount` or self-heal. **Any rows:** start the current image again and
+   find the rows with the step 3 check, which lists `blocker`, `owner_user_id`, `eval_id` and `run_id`; the
+   run rows leave `eval_id` empty. Have the listed owners resolve them: for an `operator_candidate` or
+   `operator_reviewer_pin` row, as in step 1; for a `nonterminal_operator_eval_trial` row, the owner runs
+   `uzi run cancel <run-id>`, which ends the run if its eval was deleted. If that is refused with
+   `eval_input_not_allowed`, the trial's eval still exists: find it with `uzi eval list` and `uzi eval get <eval-id> --json`, whose trials name their `run_id`. If the eval is still
+   running, stop it with `uzi eval cancel <eval-id>`. If it has already finished, delete it with
+   `uzi eval delete <eval-id>` and then run `uzi run cancel <run-id>` again. For a
+   `nonterminal_operator_eval_grade` row, the owner runs `uzi run cancel <run-id>`. After the listed rows
+   clear, repeat from step 2, including running the check again.
+
+```sql
+SELECT DISTINCT 'operator_candidate' AS blocker, e.owner_user_id AS owner_user_id, c.eval_id AS eval_id, NULL::uuid AS run_id
+  FROM eval_candidates c
+  JOIN evals e ON e.id = c.eval_id
+ WHERE c.provider_key_mode = 'operator_key'
+UNION ALL
+SELECT 'operator_reviewer_pin', e.owner_user_id, e.id, NULL::uuid
+  FROM evals e
+ WHERE e.grade_config ->> 'provider_key_mode' = 'operator_key'
+    OR e.grade_config -> 'cross_binding' ->> 'provider_key_mode' = 'operator_key'
+UNION ALL
+SELECT 'nonterminal_operator_' || r.kind, r.user_id, NULL::uuid, r.id
+  FROM runs r
+ WHERE r.model_provider_id IS NOT NULL
+   AND r.kind IN ('eval_trial', 'eval_grade')
+   AND r.model_provider_key_mode = 'operator_key'
+   AND r.status NOT IN ('completed', 'failed', 'cancelled')
+ ORDER BY 1, 2, 3, 4;
+```
+
+The run rows are a fail-closed backstop: a run of an eval that still exists is also listed by the
+candidate or reviewer rows, and an eval delete leaves its runs behind, although their claims are refused
+because the eval is gone. Only `completed`, `failed` and `cancelled` runs are finished; any other status,
+`paused` or `recovery_wait` included, can still be claimed or resumed. Zero rows covers evals only:
+every other organization-funded run, of any kind, follows the drain guidance above. The schema
+downgrade itself refuses while an organization-funded candidate or reviewer exists, but it cannot see
+runs or a newer image still running, which is why the API stays stopped and this check comes first.
+
+### Accepted residuals
+
+- **The frozen consent stays visible after a revoke.** The eval owner keeps seeing the reviewer endpoint and provider ids that the draft froze, after the grant is revoked. It holds no key material, and a user who was never granted cannot obtain it. This is an exception to [docs/providers.md](../docs/providers.md#what-a-recipient-sees), which says an ungranted user is not told the definition's name or URL.
+- **An admin write can cost a grade.** An admin write that holds the definition past the grader-input retry budget settles an in-flight grade `reviewer_unavailable`. This fails closed: the grade is lost and no model call happens.
+- **An older API replica fails closed for the model call, not for key delivery.** During an upgrade, an older API replica (one with the #4540 operator claim arm but without #4900) can claim a surviving organization-funded grade run and hand its worker the key; only that replica's grader-input check then stops the model call, as the rollback procedure above says. The grade fails closed, but the key may have been delivered to a worker. The chart runs a single API replica with a `Recreate` strategy (`deploy/chart/templates/api-deployment.yaml`, a hard singleton), so its rollout never runs an older and a newer replica together; the residual applies to a deployment that runs more than one.
+- **Recipients can copy a delivered key.** As for #4540, a trial or grade run that holds the key, and code in it, can copy it. Revoking in uzi stops later claims and, for a grade, any grader input not yet delivered; it cannot take back a key or input already delivered, so rotating the key at the gateway is the only way to take a copy back.

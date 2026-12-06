@@ -1,0 +1,71 @@
+package store_test
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestEvalTrialReclaimClauseSitesPinned pins issue #4900's capability gate at every eligibility and
+// placement consumer of eval_trial_v1: each query that decides which worker may hold or be woken for an
+// eval trial carries the reclaim clause the same number of times it carries the base clause (two mentions per
+// site: the organization-funded arm and the generation arm), so a new consumer or a dropped mirror fails here
+// instead of stranding a released trial on a worker that refuses it.
+func TestEvalTrialReclaimClauseSitesPinned(t *testing.T) {
+	want := map[string]int{
+		"ClaimRun":                              4, // the claimant and the fleet-spread peer
+		"CountOnlineWorkersClaimableForRun":     2,
+		"ListUnplaceableQueuedRunsForEphemeral": 2,
+		"ListSaturationQueuedRunsForEphemeral":  4,
+		"WorkerHasPendingWakeDemand":            2,
+		"HibernationWakeProvenanceAdmits":       2,
+		"ListStaleHibernationWakes":             2,
+		"RunHasWakingHibernationWake":           2,
+		"HibernationWakeSuppresses":             2,
+		"ListHibernationWakeDemand":             4,
+		// The hosted reaper's two copies stay byte-identical; arm (i) names the capability once in each.
+		"LockReapableEphemeralWorkers": 1,
+		"DeleteLockedEphemeralWorkers": 1,
+	}
+	reclaim := map[string]int{}
+	base := map[string]int{}
+	files, err := filepath.Glob("queries/*.sql")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no query files (%v)", err)
+	}
+	for _, f := range files {
+		raw, err := os.ReadFile(filepath.Clean(f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, block := range strings.Split(string(raw), "\n-- name: ")[1:] {
+			name := strings.Fields(block)[0]
+			code := stripSQLCommentLines(block)
+			if n := strings.Count(code, "'eval_trial_reclaim_v1'"); n > 0 {
+				reclaim[name] = n
+			}
+			if n := strings.Count(code, "'eval_trial_v1'"); n > 0 {
+				base[name] = n
+			}
+		}
+	}
+	for name, n := range want {
+		if reclaim[name] != n {
+			t.Errorf("%s names eval_trial_reclaim_v1 %d times, want %d", name, reclaim[name], n)
+		}
+	}
+	for name, n := range reclaim {
+		if _, ok := want[name]; !ok && name != "ReleaseUndeliveredEvalTrialClaim" {
+			t.Errorf("%s names eval_trial_reclaim_v1 %d times but is not a pinned site", name, n)
+		}
+	}
+	for name := range base {
+		if strings.Contains(name, "Reapable") || strings.Contains(name, "EphemeralWorkers") {
+			continue
+		}
+		if _, ok := want[name]; !ok {
+			t.Errorf("%s gates on eval_trial_v1 without the reclaim clause", name)
+		}
+	}
+}

@@ -31,12 +31,16 @@ test("eval claim validation fails closed before ordinary delivery can use eval c
     auto_approve: true,
   } as ClaimResponse;
   assert.doesNotThrow(() => validateEvalClaim(claim));
+  // A re-delivered claim carries a later generation; it is echoed as received.
+  assert.doesNotThrow(() => validateEvalClaim({ ...claim, claim_generation: 2 }));
   for (const overrides of [
+    { claim_generation: 0 },
+    { claim_generation: -1 },
+    { claim_generation: 1.5 },
     { kind: "issue" },
     { secrets: { forge_pat: "delivery-fixture", forge_fetch_pat: "fetch-only-fixture" } },
     { secrets: { forge_pat: "" } },
     { eval_trial: undefined },
-    { claim_generation: 2 },
     { checkpoint_tip: "b".repeat(40) },
   ] satisfies Partial<ClaimResponse>[]) {
     assert.throws(() => validateEvalClaim({ ...claim, ...overrides }), /eval.*claim|claim.*eval/);
@@ -466,6 +470,19 @@ describe("eval worker delivery", () => {
       assert.equal(fs.existsSync(fetchHead) ? fs.readFileSync(fetchHead, "utf8") : undefined, beforeFetchHead);
     });
   }
+
+  test("a redelivered eval claim at generation 2 passes the entry check and reaches the executor", async t => {
+    const base = inspectGit(fx.originPath, "rev-parse", "HEAD");
+    const seen: Array<number | undefined> = [];
+    const execute = t.mock.fn(async (ctx: { branch: string; claimGeneration?: number }) => {
+      seen.push(ctx.claimGeneration);
+      return { branch: ctx.branch };
+    });
+    const claim = { ...trialClaim(base), claim_generation: 2 };
+    await runner({ run: execute }, fakeGitlab().gitlab).execute(claim);
+    assert.equal(execute.mock.callCount(), 1);
+    assert.deepEqual(seen, [2]);
+  });
 
   test("eval trial refuses a base holding a submodule gitlink before the executor starts", async t => {
     const blob = inspectGit(fx.originPath, "rev-parse", "HEAD:README.md");

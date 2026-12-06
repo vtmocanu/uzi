@@ -53,6 +53,13 @@ func (s *Service) withGradeClaim(ctx context.Context, presented store.Worker, ru
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// The organization-funded input fence takes a definition-row lock and then reads with plain statements. Those
+	// reads must each take a fresh snapshot after the lock (a snapshot taken at the first statement could miss a
+	// revoke that committed meanwhile), so the transaction runs READ COMMITTED whatever the pool's default is.
+	// This must stay the first statement: the isolation level cannot change once a query has run.
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return err
+	}
 	q := s.q.WithTx(tx)
 	worker, err := q.GetWorkerForUpdate(ctx, presented.ID)
 	if err != nil {
@@ -202,11 +209,17 @@ func (s *Service) recheckGradeProviderInput(ctx context.Context, q *store.Querie
 	if err := json.Unmarshal(grade.GradeConfig, &pin); err != nil {
 		return err
 	}
+	// The run's frozen mode must be the pin's, and only the two admitted modes are rechecked, each by its own
+	// arm: neither falls back to the other's tables.
+	mode := pin.keyMode()
 	if pin.ProviderKeySecretID == nil || pin.ProviderKeyRev == nil ||
 		run.ModelProviderKeySecretID != pgconv.UUID(*pin.ProviderKeySecretID) ||
 		!run.ModelProviderKeyRev.Valid || run.ModelProviderKeyRev.Int64 != *pin.ProviderKeyRev ||
-		run.ModelProviderKeyMode.String != "user_key" {
+		(mode != evalKeyModeUser && mode != evalKeyModeOperator) || run.ModelProviderKeyMode.String != mode {
 		return ErrCredentialUnavailable
+	}
+	if mode == evalKeyModeOperator {
+		return s.recheckOperatorGradeProviderInput(ctx, q, params, grade, run, *pin.ProviderKeySecretID, *pin.ProviderKeyRev)
 	}
 	key, err := q.LockProviderBindingKeyForShareNowait(ctx, store.LockProviderBindingKeyForShareNowaitParams{
 		ID: *pin.ProviderKeySecretID, UserID: run.UserID,
@@ -234,11 +247,81 @@ func (s *Service) recheckGradeProviderInput(ctx context.Context, q *store.Querie
 		s.validateProviderProfile(run.Harness, run.Model.String, revision.Protocol, revision.AuthStyle, revision.BaseUrl, revision.ModelMap) != nil {
 		return ErrCredentialUnavailable
 	}
-	if _, err := q.GetClaimedEvalGrade(ctx, params); errors.Is(err, pgx.ErrNoRows) {
+	return rereadClaimedGrade(ctx, q, params)
+}
+
+// rereadClaimedGrade repeats the exact-claim read after the provider checks, so a registration or claim
+// that changed meanwhile is a stale claim, never a delivered input.
+func rereadClaimedGrade(ctx context.Context, q *store.Queries, params store.GetClaimedEvalGradeParams) error {
+	_, err := q.GetClaimedEvalGrade(ctx, params)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrStaleClaim
-	} else {
+	}
+	return err
+}
+
+// recheckOperatorGradeProviderInput is the organization-funded arm of recheckGradeProviderInput. It takes
+// the steps of the claim finisher's final decision in that decision's order: the definition row FOR SHARE
+// NOWAIT, the frozen revision FOR KEY SHARE NOWAIT, plain reads of the custody row and the owner's grant,
+// then the destination. It reads no personal secret and no per-user provider key, and it does not check the
+// definition's retirement. Only a missing row or a mismatch refuses; any other error, a held lock (55P03)
+// included, is returned unchanged for the caller's bounded whole-transaction retry.
+func (s *Service) recheckOperatorGradeProviderInput(ctx context.Context, q *store.Queries, params store.GetClaimedEvalGradeParams,
+	grade store.GetClaimedEvalGradeRow, run store.Run, frozenCustodyID uuid.UUID, frozenKeyRev int64) error {
+	if run.Harness != providers.EngineClaude || !run.ModelProviderID.Valid || !run.ModelProviderRevision.Valid {
+		return ErrCredentialUnavailable
+	}
+	providerID := uuid.UUID(run.ModelProviderID.Bytes)
+	if _, err := q.LockOperatorBindingDefinitionForShareNowait(ctx, providerID); errors.Is(err, pgx.ErrNoRows) {
+		return ErrCredentialUnavailable
+	} else if err != nil {
 		return err
 	}
+	revision, err := q.LockOperatorBindingRevisionForKeyShareNowait(ctx, store.LockOperatorBindingRevisionForKeyShareNowaitParams{
+		ProviderID: providerID, Revision: run.ModelProviderRevision.Int32,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrCredentialUnavailable
+	}
+	if err != nil {
+		return err
+	}
+	custody, err := q.GetOperatorProviderKeyIdentity(ctx, providerID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrCredentialUnavailable
+	}
+	if err != nil {
+		return err
+	}
+	if custody.ID != frozenCustodyID || custody.KeyRev != frozenKeyRev || custody.DisabledAt.Valid ||
+		operatorGradeRevisionStale(run, revision) {
+		return ErrCredentialUnavailable
+	}
+	granted, err := q.GetOperatorBindingGrant(ctx, store.GetOperatorBindingGrantParams{ProviderID: providerID, UserID: run.UserID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrCredentialUnavailable
+	}
+	if err != nil {
+		return err
+	}
+	if !granted {
+		return ErrCredentialUnavailable
+	}
+	destination, err := providers.NormalizeBaseURL(grade.Endpoint, true)
+	if err != nil || destination != revision.BaseUrl ||
+		s.validateProviderProfile(run.Harness, run.Model.String, revision.Protocol, revision.AuthStyle, revision.BaseUrl, revision.ModelMap) != nil {
+		return ErrCredentialUnavailable
+	}
+	return rereadClaimedGrade(ctx, q, params)
+}
+
+// operatorGradeRevisionStale is the revision half of the organization-funded identity judgement: the locked
+// row is the run's frozen provider and revision, for the run's Claude engine, and its profile is valid.
+func operatorGradeRevisionStale(run store.Run, revision store.LockOperatorBindingRevisionForKeyShareNowaitRow) bool {
+	var models providers.ModelMap
+	return revision.Engine != run.Harness || revision.Revision != run.ModelProviderRevision.Int32 ||
+		revision.ProviderID != uuid.UUID(run.ModelProviderID.Bytes) || json.Unmarshal(revision.ModelMap, &models) != nil ||
+		providers.ValidateProfile(run.Harness, revision.Protocol, revision.AuthStyle, models) != nil
 }
 
 func (s *Service) IngestGradeResult(ctx context.Context, worker store.Worker, runID uuid.UUID, generation int64, raw []byte) error {

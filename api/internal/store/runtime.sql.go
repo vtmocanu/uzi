@@ -719,6 +719,47 @@ func (q *Queries) BumpContractRevision(ctx context.Context, arg BumpContractRevi
 	return contract_revision, err
 }
 
+const cancelOrphanedEvalTrialRun = `-- name: CancelOrphanedEvalTrialRun :execrows
+UPDATE runs SET plan_cross_check_gate_reason = NULL,
+    status = 'cancelled', status_since = now(), stop_kind = 'cancelled', move_pending_since = CASE WHEN runs.issue_iid IS NOT NULL THEN now() END, finished_at = now(),
+    stop_reason = $1,
+    claim_released_at = COALESCE(runs.claim_released_at, clock_timestamp()),
+    milestones_in_progress = NULL,
+    milestones_agents = NULL,
+    pause_requested_at = NULL, pause_mode = NULL, pause_after_count = NULL,
+    credential_switch_requested_at = NULL, credential_switch_generation = NULL,
+    health = 'ok', health_reason = NULL, health_since = NULL,
+    policy_required_head = NULL, policy_recovery_verified_generation = NULL, policy_recovery_verified_head = NULL,
+    updated_at = now()
+WHERE runs.id = $2 AND runs.user_id = $3 AND runs.kind = 'eval_trial'
+  AND runs.status NOT IN ('completed', 'failed', 'cancelled')
+  AND NOT EXISTS (SELECT 1 FROM eval_trials t WHERE t.run_id = runs.id)
+  AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+`
+
+type CancelOrphanedEvalTrialRunParams struct {
+	StopReason pgtype.Text `json:"stop_reason"`
+	ID         uuid.UUID   `json:"id"`
+	UserID     uuid.UUID   `json:"user_id"`
+}
+
+// Issue #4900: owner cancel of a nonterminal eval_trial run whose eval_trials link no longer exists (the eval
+// was deleted and the cascade took the trial row, leaving the run behind). The generic owner cancel refuses
+// an eval-controlled run, so this is the one write that stops it. The link check is part of this statement, so
+// a trial that still has its link (or a run of any other kind) matches 0 rows and nothing is written. It is
+// always server-side (an orphan has no eval to deliver a stop through), uses the terminal SET list of
+// CancelRunServerSide without that statement's cross-check candidate locks (an eval_trial is never a
+// cross_check run and has no lead parent), and stamps claim_released_at so a claimed worker's later report is
+// fenced as a released claim. An eval_trial never has a run_fresh_resumes row; the literal is the registry's
+// guard for a writer of these columns.
+func (q *Queries) CancelOrphanedEvalTrialRun(ctx context.Context, arg CancelOrphanedEvalTrialRunParams) (int64, error) {
+	result, err := q.db.Exec(ctx, cancelOrphanedEvalTrialRun, arg.StopReason, arg.ID, arg.UserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const cancelPauseInput = `-- name: CancelPauseInput :one
 WITH cancelled AS (
     UPDATE runs SET
@@ -1632,7 +1673,7 @@ WITH checker_template_pins AS MATERIALIZED (
       )
       -- Eval trials require a worker that implements forge-silent delivery.
       -- This protocol fence is independent of the ordinary capability override.
-      AND (r.kind <> 'eval_trial' OR (r.claim_generation = 0 AND 'eval_trial_v1' = ANY($29::text[])))
+      AND (r.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY($29::text[]) AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY($29::text[])) AND (r.claim_generation = 0 OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL AND r.first_started_at IS NULL AND r.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY($29::text[])))))
       AND (r.kind <> 'eval_grade' OR (
           r.claim_generation = 0 AND fn_eval_grade_run_protocol_admits($29::text[], r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
           AND EXISTS (SELECT 1 FROM eval_gradings eg WHERE eg.run_id = r.id
@@ -1891,7 +1932,7 @@ WITH checker_template_pins AS MATERIALIZED (
            OR 'cross_check_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(p.protocol_capabilities))
-      AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(p.protocol_capabilities))
+      AND (r.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY(p.protocol_capabilities) AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY(p.protocol_capabilities)) AND (r.claim_generation = 0 OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL AND r.first_started_at IS NULL AND r.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY(p.protocol_capabilities)))))
       AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(p.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
       AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
            OR 'cross_check_semantic_plan_v1' = ANY(p.protocol_capabilities))
@@ -3326,9 +3367,9 @@ WHERE run.id = $1
            OR (run.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities) AND (run.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (run.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
       AND (NOT (run.plan_cross_check_required OR (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(w.protocol_capabilities))
-      AND (run.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.kind = 'cross_check' AND run.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
+      AND (run.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY(w.protocol_capabilities) AND (run.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)) AND (run.claim_generation = 0 OR (run.claim_generation >= 1 AND run.claim_released_at IS NULL AND run.first_started_at IS NULL AND run.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)))))
       AND (run.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, run.harness, run.model_provider_key_mode IS NOT NULL, run.id))
       AND (NOT (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = run.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
            OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
@@ -17156,7 +17197,7 @@ WHERE r.status = 'queued'
              OR 'cross_check_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
-        AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY(w.protocol_capabilities) AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)) AND (r.claim_generation = 0 OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL AND r.first_started_at IS NULL AND r.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)))))
         AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
@@ -17283,7 +17324,7 @@ WHERE r.status = 'queued'
              OR 'cross_check_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
-        AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY(w.protocol_capabilities) AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)) AND (r.claim_generation = 0 OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL AND r.first_started_at IS NULL AND r.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)))))
         AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
@@ -17600,7 +17641,7 @@ WHERE r.status = 'queued'
       WHERE w.status = 'online'
         AND NOT w.maintenance_fenced
         AND w.hibernation_state = 'none'
-        AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY(w.protocol_capabilities) AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)) AND (r.claim_generation = 0 OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL AND r.first_started_at IS NULL AND r.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)))))
         AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
         AND ((fn_worker_accepts_new_intake(w))
              OR (r.kind = 'cross_check' AND r.worker_id = w.id))

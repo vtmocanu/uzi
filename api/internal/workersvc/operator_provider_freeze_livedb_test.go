@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/operatorkey"
@@ -21,10 +24,12 @@ import (
 // freeze as not_granted, which is the only thing that keeps a run from binding it. Skipped unless
 // UZI_TEST_DATABASE_URL points at a throwaway Postgres; run via ./e2e/run-store-it.sh.
 
-// queryRecord is one traced statement: its SQL text, the command tag it ended with and its error.
+// queryRecord is one traced statement: its SQL text, the command tag it ended with, its error and the
+// arguments it was sent with.
 type queryRecord struct {
 	sql, tag string
 	err      error
+	args     []any
 }
 
 // queryTrace is a pgx.QueryTracer that records every statement of the pool it is installed on.
@@ -33,17 +38,83 @@ type queryTrace struct {
 	records []queryRecord
 }
 
+// queryTraceKey carries the statement's SQL as a plain string (opHookTracer reads it as one);
+// queryArgsKey carries its arguments next to it.
 type queryTraceKey struct{}
+type queryArgsKey struct{}
 
 func (q *queryTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	return context.WithValue(ctx, queryTraceKey{}, data.SQL)
+	ctx = context.WithValue(ctx, queryTraceKey{}, data.SQL)
+	return context.WithValue(ctx, queryArgsKey{}, slices.Clone(data.Args))
 }
 
 func (q *queryTrace) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
 	sql, _ := ctx.Value(queryTraceKey{}).(string)
+	args, _ := ctx.Value(queryArgsKey{}).([]any)
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.records = append(q.records, queryRecord{sql: sql, tag: data.CommandTag.String(), err: data.Err})
+	q.records = append(q.records, queryRecord{sql: sql, tag: data.CommandTag.String(), err: data.Err, args: args})
+}
+
+// uuidArgBytes reads the 16 bytes of a UUID in any of the forms a statement argument takes: uuid.UUID, a
+// pointer to one, a bare [16]byte or a valid pgtype.UUID. A null pgtype.UUID is not a UUID.
+func uuidArgBytes(v any) ([16]byte, bool) {
+	switch x := v.(type) {
+	case uuid.UUID:
+		return x, true
+	case *uuid.UUID:
+		if x != nil {
+			return *x, true
+		}
+	case [16]byte:
+		return x, true
+	case pgtype.UUID:
+		return x.Bytes, x.Valid
+	}
+	return [16]byte{}, false
+}
+
+// queryArgIs reports whether one statement argument is the UUID want: in a UUID form, as its text, as 16
+// raw bytes, or as an element of a slice of any of these.
+func queryArgIs(arg any, want [16]byte) bool {
+	if b, ok := uuidArgBytes(arg); ok {
+		return b == want
+	}
+	switch x := arg.(type) {
+	case string:
+		id, err := uuid.Parse(x)
+		return err == nil && [16]byte(id) == want
+	case []byte:
+		return len(x) == len(want) && [16]byte(x) == want
+	}
+	if rv := reflect.ValueOf(arg); rv.Kind() == reflect.Slice {
+		for i := 0; i < rv.Len(); i++ {
+			if queryArgIs(rv.Index(i).Interface(), want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// argsMention reports whether any traced statement whose SQL contains sqlNeedle received an argument equal
+// to value. A UUID value (uuid.UUID, [16]byte or pgtype.UUID) matches an argument in any of those forms by its
+// 16 bytes; any other value is compared with reflect.DeepEqual.
+func (q *queryTrace) argsMention(sqlNeedle string, value any) bool {
+	want, isUUID := uuidArgBytes(value)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, r := range q.records {
+		if !strings.Contains(r.sql, sqlNeedle) {
+			continue
+		}
+		for _, a := range r.args {
+			if (isUUID && queryArgIs(a, want)) || (!isUUID && reflect.DeepEqual(a, value)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // named returns the records of the statement whose SQL starts with marker (a sqlc "-- name: X :one").
