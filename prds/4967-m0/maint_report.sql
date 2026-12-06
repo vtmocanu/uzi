@@ -22,11 +22,12 @@ FROM mb.v_res WHERE run ~ :'runs' AND class LIKE 'n0%' GROUP BY run, provider, c
 \echo 'unknown outcomes and errors (class, outcome, sqlstate):'
 SELECT format('| %s | %s | %s | %s | %s | %s | max %s ms |', run, provider, class, outcome, sqlstate, count(*), to_char(max(lat_us) / 1000.0, 'FM990.000'))
 FROM mb.v_res WHERE run ~ :'runs' AND class NOT IN ('insert', 'n0_conflict', 'n0_guard') GROUP BY run, provider, class, outcome, sqlstate ORDER BY 1;
-\echo 'self-check: inserting copies whose stored row does not match their own parameters (must be 0), designed kinds in an unexpected class:'
-SELECT format('| %s | %s | insert rows without a payload match: %s | designed conflict not n0_conflict: %s | designed guard not n0_guard: %s |', run, provider,
+\echo 'self-check: inserting copies whose stored row does not match their own parameters (must be 0), designed kinds in an unexpected class, gauge writes that matched other than one row (expected only where the owner is deleted on purpose, S2):'
+SELECT format('| %s | %s | insert rows without a payload match: %s | designed conflict not n0_conflict: %s | designed guard not n0_guard: %s | gauge write not matching one row: %s |', run, provider,
        count(*) FILTER (WHERE class = 'insert' AND NOT payload_match),
        count(*) FILTER (WHERE kind = 'conflict' AND class NOT IN ('n0_conflict', 'setup')),
-       count(*) FILTER (WHERE kind = 'guard' AND class NOT IN ('n0_guard', 'n0_conflict', 'setup')))
+       count(*) FILTER (WHERE kind = 'guard' AND class NOT IN ('n0_guard', 'n0_conflict', 'setup')),
+       count(*) FILTER (WHERE gauge_rows NOT IN (-1, 1)))
 FROM mb.v_res WHERE run ~ :'runs' GROUP BY run, provider ORDER BY run, provider;
 \echo 'aggregate over every matched run, per provider (the sub-run as a whole): attempts, inserting, p50 / p99 / max over inserting copies, n = 0 (count, p99, max), unknown, errors (count, max ms):'
 SELECT format('| %s | %s | %s | %s | %s | %s | %s | %s (p99 %s, max %s) | %s | %s (max %s) |', :'runs', provider, count(*), count(*) FILTER (WHERE class = 'insert'),

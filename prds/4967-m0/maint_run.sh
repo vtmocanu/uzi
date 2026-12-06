@@ -15,7 +15,8 @@
 #   maint_run.sh s3-prep <B-hour>      S3 preparation: move the lock-chunk boundary to <B-hour> UTC and drain everything older than B - 24h
 #   maint_run.sh s3-run <B-hour> <1000|adaptive> [rate] [items]   contended sub-run: retention (cutoff now - 24h) overlapping copies that land in the previous lock chunk
 #   maint_run.sh report <regex>        the markdown tables of the runs whose name matches the regex
-#   maint_run.sh state                 rollup state, verify, sizes
+#   maint_run.sh state                 rollup state, verify, sizes (refuses unless the database is proto_maint or holds at most 100,000 Claude
+#                                      sample rows; the verify runs behind a diskcheck, inside proto.sh sample, with temp_file_limit 5GB)
 #
 # Part C (database proto, MAINT_DB=proto): c-prep, c-trigger, c-retention, c-cascade, c-stats <tag> (see the functions below).
 # Every psql carries -v ON_ERROR_STOP=1. The driver is started only through this script.
@@ -69,9 +70,18 @@ plan() {
   Q -At -c "SELECT mb.make_plan('$run', '$pv', $n, $ids, '$lo', '$hi', $abs, $ce, $ge)"
 }
 
-# drive <run> <provider> [driver flags...]: one copybench run on plan <run>, results loaded into mb.res (and mb.ret when -ret-out is given)
+# lines <file>: the number of lines of a file, without padding
+lines() { wc -l <"$1" | tr -d ' '; }
+
+# loaded <what> <expected> <before> <after>: the rows a \copy added must equal the expected count (a short load is a failure)
+loaded() {
+  [ $(($4 - $3)) = "$2" ] || die "$1: loaded $(($4 - $3)) rows, expected $2"
+}
+
+# drive <run> <provider> [driver flags...]: one copybench run on plan <run>, results loaded into mb.res (and mb.ret when -ret-out is given).
+# The driver's attempts count, the TSV line count and the rows loaded into mb.res must all agree, else the run fails.
 drive() {
-  local run="$1" pv="$2" base
+  local run="$1" pv="$2" base attempts n before after
   shift 2
   base="$O/m5-$run-$pv"
   rm -f "$base.tsv" "$base.locks" "$base.log" "$base.ret"
@@ -81,8 +91,24 @@ drive() {
     -sqlsrc "$ROOT/api/internal/store/provider_usage_history.sql.go" -retsrc "$ROOT/api/internal/store/history_retention.sql.go" \
     "${extra[@]}" "$@" 2>"$base.log" || { cat "$base.log" >&2; return 1; }
   cat "$base.log" >&2
+  attempts="$(sed -n 's/^copybench: run .*: \([0-9][0-9]*\) attempts, .*/\1/p' "$base.log" | tail -1)"
+  [ -n "$attempts" ] || die "drive $run $pv: no attempts line in $base.log"
+  n="$(lines "$base.tsv")"
+  [ "$n" = "$attempts" ] || die "drive $run $pv: the driver reports $attempts attempts but $base.tsv holds $n lines"
+  before="$(Q -At -c "SELECT count(*) FROM mb.res WHERE run = '$run' AND provider = '$pv'")"
   Q -c '\copy mb.res FROM STDIN' <"$base.tsv" >/dev/null
-  if [ -s "$base.ret" ]; then awk -v r="$run" '{print r "\t" $0}' "$base.ret" | Q -c '\copy mb.ret FROM STDIN' >/dev/null; fi
+  after="$(Q -At -c "SELECT count(*) FROM mb.res WHERE run = '$run' AND provider = '$pv'")"
+  loaded "drive $run $pv" "$attempts" "$before" "$after"
+  if [ -s "$base.ret" ]; then load_ret "$run" "$base.ret"; fi
+}
+
+# load_ret <run> <file>: the retention batch TSV into mb.ret, the loaded row count checked against the file's line count
+load_ret() {
+  local before after
+  before="$(Q -At -c "SELECT count(*) FROM mb.ret WHERE run = '$1'")"
+  awk -v r="$1" '{print r "\t" $0}' "$2" | Q -c '\copy mb.ret FROM STDIN' >/dev/null
+  after="$(Q -At -c "SELECT count(*) FROM mb.ret WHERE run = '$1'")"
+  loaded "retention $1" "$(lines "$2")" "$before" "$after"
 }
 
 # drop the plan rows of a run and provider that were never executed (not copies: their buckets may be used again)
@@ -90,12 +116,34 @@ unplan_unused() {
   Q -At -c "DELETE FROM mb.plan p WHERE p.run = '$1' AND p.provider = '$2' AND NOT EXISTS (SELECT 1 FROM mb.res r WHERE r.run = p.run AND r.provider = p.provider AND r.seq = p.seq)"
 }
 
+# db_is_small: the database is proto_maint, or it holds at most 100,000 Claude sample rows (the d1b_validate.sh guard). On the 0.5-scale
+# database m0r.verify() needs work_mem 1GB and temp_file_limit 5GB and runs about 14 minutes (an unbounded run at the default work_mem
+# filled the docker filesystem; see the README): there it is the separate, sampled c-verify.
+db_is_small() {
+  local big
+  [ "$DB" = proto_maint ] && return 0
+  big="$(Q -At -c "SELECT CASE WHEN to_regclass('anthropic_usage_samples') IS NULL THEN false ELSE (SELECT count(*) > 100000 FROM (SELECT 1 FROM anthropic_usage_samples LIMIT 100001) x) END")"
+  [ "$big" = f ]
+}
+
+# guarded_verify <label>: m0r.verify() on a small database only, behind a diskcheck, inside proto.sh sample, with temp_file_limit set;
+# prints the number of differing rows (only the command's stdout goes to $out: proto.sh sample reports on stderr). The caller decides what
+# a non-zero count means.
+guarded_verify() {
+  local out="$O/m5-verify-$1.out" bad
+  db_is_small || die "$DB is not proto_maint and holds more than 100,000 Claude sample rows: m0r.verify() is only run there by c-verify"
+  "$P" diskcheck "m5-verify-$1" 4 0.1
+  "$P" sample "m5-verify-$1" -- "$P" psql -d "$DB" -v ON_ERROR_STOP=1 -X -q -At -c "SET temp_file_limit = '5GB'" \
+    -c "SELECT COALESCE(sum(only_raw + only_rollup), 0) FROM m0r.verify()" >"$out" || { cat "$out" >&2; die "m0r.verify() failed after $1"; }
+  bad="$(tail -n 1 "$out")"
+  [[ "$bad" =~ ^[0-9]+$ ]] || die "m0r.verify() after $1 printed no row count ($out)"
+  printf '%s\n' "$bad"
+}
+
 assert_clean() { # <label>: both providers ready and not poisoned and (small databases only) the rollups equal the raw rows
   local bad
-  # m0r.verify() on the 0.5-scale database needs work_mem 1GB and temp_file_limit 5GB and runs about 14 minutes: there it is the separate,
-  # sampled c-verify (an unbounded run at the default work_mem filled the docker filesystem; see the README).
-  if [ "$DB" = proto_maint ]; then
-    bad="$(Q -At -c "SELECT COALESCE(sum(only_raw + only_rollup), 0) FROM m0r.verify()")"
+  if db_is_small; then
+    bad="$(guarded_verify "$1")"
     [ "$bad" = 0 ] || die "m0r.verify() after $1: $bad differing rows"
   fi
   Q -At -c "SELECT string_agg(provider || ' ready=' || ready || ' poisoned=' || poisoned, '; ') FROM m0r.state" | sed "s/^/state after $1: /" >&2
@@ -206,17 +254,21 @@ cmd_s2_cascade() {
     plan "${pre}_$k" anthropic 400 "'$ia'::uuid[]" >/dev/null
     plan "${pre}_$k" codex 400 "'$ic'::uuid[]" >/dev/null
     rows="$(Q -At -c "SELECT format('%s+%s raw rows, %s rollup rows', (SELECT count(*) FROM anthropic_usage_samples WHERE user_id = '$uid'), (SELECT count(*) FROM codex_usage_samples WHERE user_id = '$uid'), (SELECT sum(c) FROM (SELECT count(*) c FROM m0r.anthropic_6h WHERE user_id = '$uid' UNION ALL SELECT count(*) FROM m0r.anthropic_1h WHERE user_id = '$uid' UNION ALL SELECT count(*) FROM m0r.anthropic_15m WHERE user_id = '$uid' UNION ALL SELECT count(*) FROM m0r.codex_6h WHERE user_id = '$uid' UNION ALL SELECT count(*) FROM m0r.codex_1h WHERE user_id = '$uid' UNION ALL SELECT count(*) FROM m0r.codex_15m WHERE user_id = '$uid') x))")"
-    # no proto.sh sample here: its quiescence wait before the command would delay the copies past the delete
+    # no proto.sh sample here: it waits for the temp_bytes statistic to settle (at least two polls, 2 s) before it starts its command,
+    # which would delay the copies past the delete. (No CHECKPOINT and no autovacuum-idle wait is done anywhere in the maintenance timings.)
     drive "${pre}_$k" anthropic -mode "$mode" -workers 2 -rate "$rate" &
-    local pa=$!
+    local pa=$! rca=0 rcc=0
     drive "${pre}_$k" codex -mode "$mode" -workers 2 -rate "$rate" &
     local pc=$!
     sleep "$delay"
     t0="$(date +%s%N)"
     Q -c "SET application_name = 'cascade'" -c "DELETE FROM users WHERE id = '$uid'" >"$O/m5-$pre-$k.delete.log" 2>&1 || echo "DELETE FAILED" >>"$O/m5-$pre-$k.delete.log"
     t1="$(date +%s%N)"
-    wait "$pa" "$pc"
+    # each background driver is waited on separately: `wait a b` returns only the status of b
+    wait "$pa" || rca=$?
+    wait "$pc" || rcc=$?
     printf '%s\t%s\t%s\t%s\t%s\n' "$k" "$uid" "$(( (t1 - t0) / 1000000 ))" "$(( t0 / 1000 ))" "$rows" | tee -a "$O/m5-$pre-cascade.tsv" >&2
+    [ "$rca" = 0 ] && [ "$rcc" = 0 ] || die "S2 victim $k: a driver failed (anthropic rc=$rca, codex rc=$rcc)"
   done
   assert_clean s2-cascade
 }
@@ -229,7 +281,7 @@ retention() {
   rm -f "$base.ret" "$base.log"
   PGDSN="$("$P" dsn "$DB")" "$BIN" retention -ret-out "$base.ret" -retsrc "$ROOT/api/internal/store/history_retention.sql.go" "$@" 2>"$base.log" || { cat "$base.log" >&2; return 1; }
   cat "$base.log" >&2
-  awk -v r="$run" '{print r "\t" $0}' "$base.ret" | Q -c '\copy mb.ret FROM STDIN' >/dev/null
+  load_ret "$run" "$base.ret"
 }
 
 cmd__retention() { retention "$@"; }
@@ -237,7 +289,7 @@ cmd__retention() { retention "$@"; }
 cmd_b_ret() { # <tag> [driver flags]: every batch below now - 24h until a cycle deletes nothing (default flags: -ret-batch 1000)
   local tag="${1:?tag}"
   shift
-  [ "$#" -gt 0 ] || set -- -ret-batch 1000
+  [ "$#" -gt 0 ] || set -- -ret-batch 1000 -ret-allow-none   # batch 1000 is expected to never commit here: that is the result
   "$P" diskcheck m5-b-ret 4 0.1
   "$P" sample "m5-b-ret-$tag" -- "${BASH_SOURCE[0]}" _retention "B_ret_$tag" "$@"
   assert_clean "b-ret $tag"
@@ -265,7 +317,7 @@ cmd_s3_run() {
   local bh="${1:?B-hour}" mode="${2:?1000|adaptive}" rate="${3:-40}" items="${4:-600}" pv b ok n
   local -a rflags
   case "$mode" in
-    1000) rflags=(-ret-batch 1000 -ret-maxfail 50) ;;
+    1000) rflags=(-ret-batch 1000 -ret-maxfail 50 -ret-allow-none) ;;
     adaptive) rflags=(-ret-adaptive -ret-batch 1000 -ret-maxfail 400) ;;
     *) die "mode must be 1000 or adaptive" ;;
   esac
@@ -434,8 +486,11 @@ cmd_report() {
 }
 
 cmd_state() {
+  local bad
+  db_is_small || die "state: $DB is not proto_maint and holds more than 100,000 Claude sample rows (use c-verify for m0r.verify() there)"
+  bad="$(guarded_verify state)"
   Q -At -c "SELECT 'state ' || provider || ' ready=' || ready || ' poisoned=' || poisoned || ' generation=' || generation FROM m0r.state ORDER BY 1" \
-    -c "SELECT 'verify differing rows: ' || COALESCE(sum(only_raw + only_rollup), 0) FROM m0r.verify()" \
+    -c "SELECT 'verify differing rows: $bad'" \
     -c "SELECT 'size ' || relname || ' ' || pg_size_pretty(pg_total_relation_size(c.oid)) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'm0r' AND c.relkind = 'r' AND c.relname ~ '^(anthropic|codex)_' ORDER BY 1" \
     -c "SELECT 'database ' || pg_size_pretty(pg_database_size('$DB'))"
 }

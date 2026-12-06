@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS mb.res (
     lat_us bigint NOT NULL, outcome text NOT NULL, rowcount bigint NOT NULL, sqlstate text NOT NULL,
     PRIMARY KEY (run, provider, seq)
 );
+-- gauge_rows: the row count of the untimed gauge UPDATE before the copy (the driver's last TSV column); -1 = no gauge write (direct mode) or it failed.
+ALTER TABLE mb.res ADD COLUMN IF NOT EXISTS gauge_rows int NOT NULL DEFAULT -1;
 
 -- ---- Codex payloads --------------------------------------------------------------------------------------------------------
 
@@ -268,7 +270,8 @@ SELECT r.run, r.provider, r.seq, r.kind, r.worker, r.started_us, r.lat_us, r.out
             WHEN r.outcome = 'ok' THEN 'n0_guard'
             WHEN r.outcome IN ('deadline', 'cancel') AND COALESCE(st.payload_match, x.payload_match) THEN 'unknown_committed'
             WHEN r.outcome IN ('deadline', 'cancel') THEN 'unknown_not_committed'
-            ELSE r.outcome END AS class
+            ELSE r.outcome END AS class,
+       r.gauge_rows
 FROM mb.res r
 JOIN mb.plan p ON p.run = r.run AND p.provider = r.provider AND p.seq = r.seq
 LEFT JOIN mb.settled st ON st.run = r.run AND st.provider = r.provider AND st.seq = r.seq
