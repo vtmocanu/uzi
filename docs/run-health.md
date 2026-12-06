@@ -331,6 +331,36 @@ only; it never stops, fails or requeues the run.
   accepted, and only if no newer trusted finding arrived after that admission. A scan
   finding alone, or the passage of time, does not clear it.
 
+### Closing directive in a commit message
+
+On an issue run, before a routine checkpoint publish of new work (a tick, an iteration
+boundary or a milestone), the worker reads the new commit messages above the checkpoint
+floor, using the same fail-closed reader as the publication-time guard. If any commit
+carries a closing keyword for the source issue (for example `Fixes #N`; `Refs #N` is
+fine), it posts one `worker` feed line, once per set of commits:
+
+`new commit messages in the checkpoint candidate carry a closing keyword for the source
+issue: N commit(s): <full SHAs, at most 10, then "and K more">; the publication-time
+guard refuses a non-closing delivery whose outgoing history contains a closing
+directive`
+
+- **Observability only.** The notice does not hold or delay the publish beyond the
+  bounded read (capped by the 60 s checkpoint scan timeout), does not ask the lead to do
+  anything, and does not say anything was uploaded. It does not raise the _publication
+  withheld_ flag.
+- **Where it runs.** Tick, iteration-boundary and milestone publishes. It does not run
+  on the done checkpoint, on sinks (park, pause, capture, credential switch, shutdown,
+  retained-recovery uploads), on a publish already withheld for a secret finding, or
+  inside a Codex permit.
+- **Unreadable messages.** If the read fails, nothing is posted and the checkpoint
+  proceeds.
+- **Unchanged.** The publication-time guard still refuses a non-closing delivery whose
+  outgoing history contains a closing directive. Checkpoint refs do not close issues.
+- **Known limit.** A Codex milestone published inside a permit (GitHub, with an overlay,
+  no secret variables and within the scan budget) is not checked, and its commits fall below the floor once
+  published, so no notice appears for them; the guard still applies at delivery.
+  Worker-owned rewording is tracked in [#5055](https://github.com/vtmocanu/uzi/issues/5055).
+
 ## This is an early-warning aid, not a guardrail
 
 A flag never stops, kills, or requeues a run — the idle and iteration caps

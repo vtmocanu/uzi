@@ -739,21 +739,21 @@ function refResolves(m: RegExpExecArray, iid: number, repoPath: string | undefin
  * holding `)` (`[Fix](a(b)c)es #7`, `[Fix](<1)>)es #7`), a custom tag with a quoted `>` in an
  * attribute (`Fix<foo title="a>b">es #7`), and (in parseOwnedBlocks, not here) list-item fences.
  *
- * Fails closed (true): an issueIid that is not a non-negative safe integer, a body over
+ * Returns "unclassifiable" for an issueIid that is not a non-negative safe integer, a body over
  * FORGE_BODY_MAX_CHARS, or a rendered view that does not converge.
  *
  * The U+200B breaker the api inserts after a keyword's first letter is NOT removed: a forge does not
  * remove it either, so a sanitized field is correctly read as non-closing.
  */
-export function closingDirectiveFor(body: string, issueIid: number, repoPath?: string): boolean {
-  if (!Number.isSafeInteger(issueIid) || issueIid < 0) return true;
-  if (body.length > FORGE_BODY_MAX_CHARS) return true;
+export function classifyClosingDirective(body: string, issueIid: number, repoPath?: string): "match" | "clear" | "unclassifiable" {
+  if (!Number.isSafeInteger(issueIid) || issueIid < 0) return "unclassifiable";
+  if (body.length > FORGE_BODY_MAX_CHARS) return "unclassifiable";
   const rendered = renderedView(body);
-  if (rendered === undefined) return true;
+  if (rendered === undefined) return "unclassifiable";
   const views = new Set<string>();
   const tagStripped = tagStrippedView(body);
   const composed = composedView(body);
-  if (composed === undefined) return true;
+  if (composed === undefined) return "unclassifiable";
   for (const base of new Set([body, rendered, decodedRawView(body), tagStripped, composed])) {
     for (const v of closingViews(base)) views.add(v.text);
   }
@@ -774,7 +774,7 @@ export function closingDirectiveFor(body: string, issueIid: number, repoPath?: s
       paths ??= new PathRefs(text, issueIid, repoPath);
       const hit = firstRef(text, at, paths, issueIid, repoPath);
       if (!hit) continue;
-      if (hit.resolves) return true;
+      if (hit.resolves) return "match";
       // Follow a GitLab reference list from where this reference ended (a sticky regex).
       let next = hit.end;
       while (!tried[next]) {
@@ -782,12 +782,17 @@ export function closingDirectiveFor(body: string, issueIid: number, repoPath?: s
         NEXT_REF_RE.lastIndex = next;
         const m = NEXT_REF_RE.exec(text);
         if (!m) break;
-        if (refResolves(m, issueIid, repoPath)) return true;
+        if (refResolves(m, issueIid, repoPath)) return "match";
         next = NEXT_REF_RE.lastIndex;
       }
     }
   }
-  return false;
+  return "clear";
+}
+
+/** Publication interlock: an unclassifiable message is refused just like a confirmed hit. */
+export function closingDirectiveFor(body: string, issueIid: number, repoPath?: string): boolean {
+  return classifyClosingDirective(body, issueIid, repoPath) !== "clear";
 }
 
 /**

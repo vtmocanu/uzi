@@ -37,6 +37,14 @@ import { assertNoCredentialedGitWhileQuarantined } from "./residue-quarantine.js
 import { runnerCommand, uidSplitActive } from "./runner-uid.js";
 import { WORKER_SPAWN_ENV, unmarkedSpawnEnv, workerSpawnEnv } from "./worker-spawn-mark.js";
 
+/** A tick child's process group could not be confirmed gone: unsafe to continue or publish. */
+export class TickSubprocessSurvivedError extends Error {
+  constructor() {
+    super("tick subprocess process group survived cleanup");
+    this.name = "TickSubprocessSurvivedError";
+  }
+}
+
 /** A tick child's process group that was still alive after its SIGKILL and the bounded wait. */
 export interface SurvivingGroup {
   pgid: number;
@@ -429,7 +437,7 @@ export class TickSpawner {
         if (groupWaitStarted) return;
         groupWaitStarted = true;
         tracked.survived = true;
-        rejectPrimary(new Error("tick subprocess process group survived cleanup"));
+        rejectPrimary(new TickSubprocessSurvivedError());
         this.live.delete(tracked);
         resolveGroup();
       };
@@ -452,7 +460,7 @@ export class TickSpawner {
       let failure: unknown;
       try { terminal = await primary; } catch (error) { failure = error; }
       await groupGone;
-      if (tracked.survived) throw new Error("tick subprocess process group survived cleanup");
+      if (tracked.survived) throw new TickSubprocessSurvivedError();
       if (groupFailure !== undefined) throw groupFailure;
       if (failure !== undefined) throw failure;
       return tracked.signalled ? { ...terminal!, code: terminal!.code || -1 } : terminal!;

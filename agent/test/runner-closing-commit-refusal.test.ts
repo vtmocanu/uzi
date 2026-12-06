@@ -4,7 +4,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { followSuccessfulPush } from "./publication-fixture.js";
-import { nullLogger } from "./helpers.js";
+import { hermeticGitEnv, nullLogger } from "./helpers.js";
+import { FORGE_BODY_MAX_CHARS } from "../src/pr-description.js";
 import { StubExecutor, type Executor, type ExecutorResult, type RunContext } from "../src/executor.js";
 import { api, client, fakeGitHub, fakeGitlab as rawFakeGitlab, fx, git, gitlabClaim, installHarness, runner } from "./runner-harness.js";
 
@@ -14,12 +15,12 @@ installHarness();
 // issue: the refusal happens before ANY push or forge call, names the offending commit SHA(s), and
 // leaves the run failed. Driven through the REAL RunRunner over the real fixture origin.
 
-const ENV = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
+const ENV = { ...hermeticGitEnv(), GIT_TERMINAL_PROMPT: "0" };
 const IDENT = ["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false"];
 const BRANCH = "agent/issue-2172";
 
-function gitIn(dir: string, args: string[]): string {
-  return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: ENV }).trim();
+function gitIn(dir: string, args: string[], input?: string): string {
+  return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: ENV, input }).trim();
 }
 
 const githubClaim = (iid: number) =>
@@ -53,7 +54,7 @@ function committing(message: string, obs: { sha?: string }, declare: boolean, fi
       fs.mkdirSync(path.dirname(path.join(ctx.worktreePath, file)), { recursive: true });
       fs.writeFileSync(path.join(ctx.worktreePath, file), "closing work\n");
       gitIn(ctx.worktreePath, ["add", file]);
-      gitIn(ctx.worktreePath, [...IDENT, "commit", "-m", message]);
+      gitIn(ctx.worktreePath, [...IDENT, "commit", "-q", "-F", "-"], message);
       obs.sha = gitIn(ctx.worktreePath, ["rev-parse", "HEAD"]);
       return { ...result, ...(declare ? { nonClosing: { reason: "Approved follow-up remains" } } : {}), ...extra };
     }
@@ -119,6 +120,18 @@ describe("declared non-closing run with a closing commit message (issue #2779)",
     assert.equal(all.length, 0, "no forge request of any kind");
     assert.equal(originHasBranch(), false, "nothing was pushed");
     assert.equal(api.completionHoldRequests.length, 0);
+  });
+
+  it("refuses an oversized commit message before any push or forge call", async () => {
+    const { gitlab, all } = fakeGitlab();
+    const obs: { sha?: string } = {};
+    const claim = gitlabClaim(2172);
+    await runner(committing("a".repeat(FORGE_BODY_MAX_CHARS + 1), obs, true), gitlab).execute(claim);
+    assert.ok(obs.sha);
+    assert.ok(statuses(claim.run_id).includes("failed"));
+    assert.ok((failureReason(claim.run_id) ?? "").includes(obs.sha));
+    assert.equal(all.length, 0);
+    assert.equal(originHasBranch(), false);
   });
 
   it("refuses when the commit range cannot be read (null never passes), pushing nothing", async () => {
