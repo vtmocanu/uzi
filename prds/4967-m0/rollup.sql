@@ -109,6 +109,15 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
 SELECT hashtext(p_user::text || p_ident::text || (extract(epoch FROM p_chunk))::bigint::text)
 $$;
 
+-- The origin of the 1-day LOCK chunk (distinct from the tier grains' date_bin origin 2000-01-01 00:00:00+00). The triggers and
+-- the pass read it through this function, so a maintenance benchmark can move the chunk boundary (m0r.set_chunk_shift);
+-- an IMMUTABLE SQL function with a constant body is inlined, so the call costs nothing at run time. The shift must be a
+-- multiple of the largest tier (a grain may never straddle two chunks: the pass rebuilds a chunk's grains from that chunk's
+-- raw rows only). Moving it changes every lock key: do it only while no writer and no pass runs (the benchmark does).
+CREATE FUNCTION m0r.chunk_origin() RETURNS timestamptz LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+SELECT TIMESTAMPTZ '2000-01-01 00:00:00+00'
+$$;
+
 -- True when (t)::numeric::bigint cannot raise: NULL passes, the text must be a valid numeric, and round(n) must
 -- be a bigint (a NaN or an infinity is not).
 CREATE FUNCTION m0r.bigint_ok(t text) RETURNS boolean
@@ -166,6 +175,7 @@ $$;
 CREATE FUNCTION m0r.install(p_set text) RETURNS text LANGUAGE plpgsql AS $install$
 DECLARE
     c_origin  constant text := 'TIMESTAMPTZ ''2000-01-01 00:00:00+00''';
+    c_corigin constant text := 'm0r.chunk_origin()';
     c_class   constant text := '1970959728';
     c_iso     constant text :=
         $iso$IF current_setting('transaction_isolation') <> 'read committed' THEN
@@ -430,7 +440,7 @@ BEGIN
     END LOOP;%4$s
     RETURN NULL;
 END
-$b$$f$, c_iso, c_class, c_origin, v_ins_a);
+$b$$f$, c_iso, c_class, c_corigin, v_ins_a);
     EXECUTE format($f$CREATE FUNCTION m0r.trg_del_anthropic() RETURNS trigger LANGUAGE plpgsql AS $b$
 DECLARE r record;
 BEGIN
@@ -443,7 +453,7 @@ BEGIN
     -- taken after the locks above are held.%5$s
     RETURN NULL;
 END
-$b$$f$, c_iso, c_class, c_origin, v_lock_a, v_rec_a);
+$b$$f$, c_iso, c_class, c_corigin, v_lock_a, v_rec_a);
     EXECUTE format($f$CREATE FUNCTION m0r.trg_trunc_anthropic() RETURNS trigger LANGUAGE plpgsql AS $b$
 BEGIN%1$s
     RETURN NULL;
@@ -468,7 +478,7 @@ BEGIN
     END IF;%4$s
     RETURN NULL;
 END
-$b$$f$, c_iso, c_class, c_origin, v_ins_c);
+$b$$f$, c_iso, c_class, c_corigin, v_ins_c);
     EXECUTE format($f$CREATE FUNCTION m0r.trg_del_codex() RETURNS trigger LANGUAGE plpgsql AS $b$
 DECLARE r record;
 BEGIN
@@ -481,7 +491,7 @@ BEGIN
     -- taken after the locks above are held.%5$s
     RETURN NULL;
 END
-$b$$f$, c_iso, c_class, c_origin, v_lock_c, v_rec_c);
+$b$$f$, c_iso, c_class, c_corigin, v_lock_c, v_rec_c);
     EXECUTE format($f$CREATE FUNCTION m0r.trg_trunc_codex() RETURNS trigger LANGUAGE plpgsql AS $b$
 BEGIN%1$s
     RETURN NULL;
@@ -531,24 +541,38 @@ $$;
 -- replace the chunk's rollup rows from raw and delete the chunk keys they did not produce; 4. flip
 -- ready=true, poisoned=false by compare-and-set on the captured generation, only when no poison was found. A
 -- poison found sets the state like the triggers do. The caller must not be inside a transaction block.
-CREATE PROCEDURE m0r.pass(p_provider text) LANGUAGE plpgsql AS $pass$
+CREATE PROCEDURE m0r.pass(p_provider text, p_from timestamptz DEFAULT NULL, p_idents uuid[] DEFAULT NULL) LANGUAGE plpgsql AS $pass$
 DECLARE
-    c_origin constant text := 'TIMESTAMPTZ ''2000-01-01 00:00:00+00''';
+    c_origin constant text := 'm0r.chunk_origin()';
     v_gen bigint; v_n int; v_i int; v_rec record; v_sql record; v_bad bigint; v_poison boolean := false;
     v_tbl text; v_ident text; v_cnt int; v_t0 timestamptz := clock_timestamp(); v_missing int := 0; v_q text;
+    v_partial boolean := p_from IS NOT NULL OR p_idents IS NOT NULL; v_wr text := 'true'; v_wg text := 'true';
 BEGIN
     IF p_provider NOT IN ('anthropic', 'codex') THEN RAISE EXCEPTION 'unknown provider %', p_provider; END IF;
+    IF p_from IS NOT NULL AND p_from <> date_bin(interval '1 day', p_from, m0r.chunk_origin()) THEN
+        RAISE EXCEPTION 'm0r.pass: p_from % is not the start of a lock chunk', p_from;
+    END IF;
     v_tbl := CASE p_provider WHEN 'anthropic' THEN 'anthropic_usage_samples' ELSE 'codex_usage_samples' END;
     v_ident := CASE p_provider WHEN 'anthropic' THEN 'user_secret_id' ELSE 'provider_account_id' END;
+    -- A partial pass (benchmark / targeted replacement): only the chunks at or after p_from and/or of the listed identities.
+    -- It never flips the provider's state: only a full pass proves every chunk.
+    IF p_from IS NOT NULL THEN
+        v_wr := v_wr || format(' AND bucket_start >= %L::timestamptz', p_from);
+        v_wg := v_wg || format(' AND grain_start >= %L::timestamptz', p_from);
+    END IF;
+    IF p_idents IS NOT NULL THEN
+        v_wr := v_wr || format(' AND %I = ANY (%L::uuid[])', v_ident, p_idents::text);
+        v_wg := v_wg || format(' AND %I = ANY (%L::uuid[])', v_ident, p_idents::text);
+    END IF;
     SELECT generation INTO STRICT v_gen FROM m0r.state WHERE provider = p_provider;
     COMMIT;
 
     DROP TABLE IF EXISTS pg_temp.m0r_chunks;
-    v_q := format('SELECT DISTINCT user_id, %1$I AS ident, date_bin(interval ''1 day'', bucket_start, %2$s) AS chunk FROM %3$I',
-                  v_ident, c_origin, v_tbl);
+    v_q := format('SELECT DISTINCT user_id, %1$I AS ident, date_bin(interval ''1 day'', bucket_start, %2$s) AS chunk FROM %3$I WHERE %4$s',
+                  v_ident, c_origin, v_tbl, v_wr);
     FOR v_sql IN SELECT name FROM m0r.tier ORDER BY rank LOOP
-        v_q := v_q || format(' UNION SELECT user_id, %1$I, date_bin(interval ''1 day'', grain_start, %2$s) FROM m0r.%3$I',
-                             v_ident, c_origin, p_provider || '_' || v_sql.name);
+        v_q := v_q || format(' UNION SELECT user_id, %1$I, date_bin(interval ''1 day'', grain_start, %2$s) FROM m0r.%3$I WHERE %4$s',
+                             v_ident, c_origin, p_provider || '_' || v_sql.name, v_wg);
     END LOOP;
     EXECUTE format('CREATE TEMP TABLE m0r_chunks AS SELECT (row_number() OVER (ORDER BY user_id, ident, chunk))::int AS id, user_id, ident, chunk FROM (%s) c', v_q);
     CREATE UNIQUE INDEX ON pg_temp.m0r_chunks (id);
@@ -595,6 +619,8 @@ BEGIN
 
     IF v_poison THEN
         PERFORM m0r.poison(p_provider, 'found by the pass');
+    ELSIF v_partial THEN
+        RAISE NOTICE 'm0r.pass(%): a partial pass does not change the state', p_provider;
     ELSE
         UPDATE m0r.state SET ready = true, poisoned = false WHERE provider = p_provider AND generation = v_gen;
         GET DIAGNOSTICS v_cnt = ROW_COUNT;
@@ -617,6 +643,22 @@ BEGIN
     CALL m0r.pass(p_provider);
 END
 $$;
+
+-- Moves the lock-chunk boundary to origin + p_shift (a multiple of the largest tier, below 1 day). Quiescent use only (see
+-- m0r.chunk_origin). Returns the new origin.
+CREATE FUNCTION m0r.set_chunk_shift(p_shift interval) RETURNS timestamptz LANGUAGE plpgsql AS $f$
+DECLARE
+    v_secs bigint := extract(epoch FROM p_shift)::bigint; v_big int;
+BEGIN
+    SELECT max(secs) INTO STRICT v_big FROM m0r.tier;
+    IF p_shift < interval '0' OR p_shift >= interval '1 day' OR v_secs % v_big <> 0 THEN
+        RAISE EXCEPTION 'm0r.set_chunk_shift: % is not a multiple of the largest tier (% s) within one day', p_shift, v_big;
+    END IF;
+    EXECUTE format($d$CREATE OR REPLACE FUNCTION m0r.chunk_origin() RETURNS timestamptz LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $b$
+SELECT TIMESTAMPTZ '2000-01-01 00:00:00+00' + interval '%s seconds' $b$$d$, v_secs);
+    RETURN m0r.chunk_origin();
+END
+$f$;
 
 SELECT m0r.install(:'tierset') AS installed;
 SELECT provider, ready, poisoned, generation FROM m0r.state ORDER BY provider;
