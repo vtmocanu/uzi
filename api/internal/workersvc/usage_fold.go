@@ -346,7 +346,7 @@ func (s *Service) appendMessagesLocked(ctx context.Context, wkr store.Worker, ru
 		if claimGen == nil {
 			return obs, ErrMissingClaimGeneration
 		}
-		if committedMessages == nil || *claimGen != run.ClaimGeneration || run.ClaimGeneration != 1 ||
+		if committedMessages == nil || *claimGen != run.ClaimGeneration || run.ClaimGeneration < 1 ||
 			run.ClaimReleasedAt.Valid || run.StopKind.Valid ||
 			(run.Status != "claimed" && run.Status != "running" && run.Status != "limit_wait") {
 			return obs, ErrStaleClaim

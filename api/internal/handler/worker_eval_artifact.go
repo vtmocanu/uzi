@@ -85,7 +85,7 @@ func (a *evalArtifactRoute) serveHTTP(w http.ResponseWriter, r *http.Request) {
 // decides whether a replay matches the frozen digest.
 func (a *evalArtifactRoute) checkClaim(ctx context.Context, worker store.Worker, runID uuid.UUID, generation int64) error {
 	const query = `-- name: CheckEvalArtifactClaim :one
-SELECT r.claim_generation = $4 AND r.claim_generation = 1 AND
+SELECT r.claim_generation = $4 AND r.claim_generation >= 1 AND
     CASE WHEN t.artifact_receipt_id IS NOT NULL
          THEN t.artifact_worker_id = $3 AND t.artifact_claim_generation = $4
          ELSE e.status = 'running' AND t.status = 'running' AND r.status = 'running'

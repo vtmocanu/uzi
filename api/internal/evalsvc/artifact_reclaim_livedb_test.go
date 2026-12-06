@@ -1,0 +1,107 @@
+package evalsvc
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/workersvc"
+)
+
+// Issue #4900: a trial reclaimed at generation 2 is the one live claim; its artifact route and the production
+// settlement follow the current generation, and a released-queued trial is ended by its wall alone. Run via
+// ./e2e/run-store-it.sh.
+
+func TestEvalReclaimedTrialArtifactLiveDB(t *testing.T) {
+	req := testArtifact(t)
+	f := newArtifactFixture(t, req.BaseSHA, 0)
+	ctx := t.Context()
+	if _, err := f.pool.Exec(ctx, `UPDATE runs SET claim_generation = 2 WHERE id = $1`, f.runID); err != nil {
+		t.Fatal(err)
+	}
+	// The generation-1 flight's upload is stale and settles nothing.
+	if _, err := f.svc.IngestArtifact(ctx, f.worker, f.runID, req); !errors.Is(err, ErrStaleClaim) {
+		t.Fatalf("generation-1 upload against a generation-2 claim: %v, want ErrStaleClaim", err)
+	}
+	trial, err := f.q.GetEvalTrialByRun(ctx, pgconv.UUID(f.runID))
+	if err != nil || trial.Status != "running" || trial.ArtifactReceiptID.Valid || trial.UsageFinalizedAt.Valid {
+		t.Fatalf("stale upload changed the trial: %+v, %v", trial, err)
+	}
+	// The reclaiming flight's upload is accepted and settles the trial.
+	req.ClaimGeneration = 2
+	receipt, err := f.svc.IngestArtifact(ctx, f.worker, f.runID, req)
+	if err != nil || receipt.ID.String() == "" {
+		t.Fatalf("generation-2 upload: %v, %v", receipt, err)
+	}
+	run, err := f.q.GetRunByIDForUpdate(ctx, f.runID)
+	if err != nil || run.Status != "completed" || !run.ClaimReleasedAt.Valid || run.ClaimGeneration != 2 {
+		t.Fatalf("run after the generation-2 upload: %s generation %d released=%t, %v", run.Status, run.ClaimGeneration, run.ClaimReleasedAt.Valid, err)
+	}
+	trial, err = f.q.GetEvalTrialByRun(ctx, pgconv.UUID(f.runID))
+	if err != nil || trial.Status != "completed" || !trial.UsageFinalizedAt.Valid {
+		t.Fatalf("trial after the generation-2 upload: %+v, %v", trial, err)
+	}
+}
+
+func TestEvalQueuedReleaseWallSweepLiveDB(t *testing.T) {
+	sweep := func(t *testing.T, claimAgeSeconds int32) artifactFixture {
+		t.Helper()
+		req := testArtifact(t)
+		f := newArtifactFixture(t, req.BaseSHA, claimAgeSeconds)
+		ctx := t.Context()
+		// The undelivered release: queued at its claimed generation, worker kept, never started.
+		if _, err := f.pool.Exec(ctx, `UPDATE runs SET status = 'queued', status_since = now(), started_at = NULL,
+			first_started_at = NULL WHERE id = $1`, f.runID); err != nil {
+			t.Fatal(err)
+		}
+		runs := workersvc.New(f.q, nil, workersvc.Params{})
+		runs.SetTxBeginner(f.pool)
+		runs.SetEvalTrialSettler(f.svc.SettleWorkerTrial)
+		if _, err := runs.Sweep(ctx); err != nil {
+			t.Logf("Sweep returned %v after the eval pass", err)
+		}
+		return f
+	}
+
+	t.Run("past its wall the production sweep and settler fail it as wall_exceeded", func(t *testing.T) {
+		f := sweep(t, trialWallSeconds+1)
+		ctx := t.Context()
+		run, err := f.q.GetRunByIDForUpdate(ctx, f.runID)
+		if err != nil || run.Status != "failed" || run.FailureReason.String != "wall_exceeded" || !run.ClaimReleasedAt.Valid {
+			t.Fatalf("run = %s reason %q released=%t (%v), want failed/wall_exceeded with the claim closed",
+				run.Status, run.FailureReason.String, run.ClaimReleasedAt.Valid, err)
+		}
+		trial, err := f.q.GetEvalTrialByRun(ctx, pgconv.UUID(f.runID))
+		if err != nil || trial.Status != "failed" || trial.FailureReason.String != "wall_exceeded" || !trial.UsageFinalizedAt.Valid {
+			t.Fatalf("trial = %+v (%v), want failed/wall_exceeded and finalized", trial, err)
+		}
+	})
+	t.Run("inside its wall the sweep leaves it queued", func(t *testing.T) {
+		f := sweep(t, 0)
+		run, err := f.q.GetRunByIDForUpdate(t.Context(), f.runID)
+		if err != nil || run.Status != "queued" || run.ClaimReleasedAt.Valid {
+			t.Fatalf("run = %s released=%t (%v), want untouched queued", run.Status, run.ClaimReleasedAt.Valid, err)
+		}
+	})
+}
+
+func TestEvalCancelQueuedReleaseLiveDB(t *testing.T) {
+	req := testArtifact(t)
+	f := newArtifactFixture(t, req.BaseSHA, 0)
+	ctx := t.Context()
+	if _, err := f.pool.Exec(ctx, `UPDATE runs SET status = 'queued', status_since = now(), started_at = NULL,
+		first_started_at = NULL WHERE id = $1`, f.runID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Cancel(ctx, f.worker.UserID, f.evalID); err != nil {
+		t.Fatalf("cancel with an undelivered release: %v", err)
+	}
+	run, err := f.q.GetRunByIDForUpdate(ctx, f.runID)
+	if err != nil || run.Status != "cancelled" || !run.ClaimReleasedAt.Valid {
+		t.Fatalf("run = %s released=%t (%v), want cancelled with the claim closed", run.Status, run.ClaimReleasedAt.Valid, err)
+	}
+	trial, err := f.q.GetEvalTrialByRun(ctx, pgconv.UUID(f.runID))
+	if err != nil || trial.Status != "cancelled" || !trial.UsageFinalizedAt.Valid {
+		t.Fatalf("trial = %+v (%v), want cancelled and finalized", trial, err)
+	}
+}

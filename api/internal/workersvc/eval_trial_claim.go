@@ -15,6 +15,16 @@ import (
 
 const reasonNoEvalTrialCapableWorker = "no worker that supports eval trials is online"
 
+// reasonNoEvalTrialReclaimWorker names eval_trial_reclaim_v1 (issue #4900): the organization-funded trial's
+// claim can be released and reclaimed, which only a worker with that capability accepts.
+const reasonNoEvalTrialReclaimWorker = "no worker that supports eval trial reclaim (eval_trial_reclaim_v1) is online"
+
+// evalTrialNeedsReclaim reports whether an eval trial's claim requires eval_trial_reclaim_v1: it is
+// organization-funded (operator_key) or the claim in question is already a reclaim.
+func evalTrialNeedsReclaim(keyMode pgtype.Text, reclaim bool) bool {
+	return reclaim || (keyMode.Valid && keyMode.String == providerKeyModeOperator)
+}
+
 // EvalProviderBaseURLAllowed applies the same operator allowlist used at claim.
 func (s *Service) EvalProviderBaseURLAllowed(baseURL string) bool {
 	_, allowed := s.providerAllow(baseURL)
@@ -222,6 +232,10 @@ func checkEvalVendorClaim(ctx context.Context, q evalVendorClaimReader, run stor
 	return err
 }
 
+// errEvalDefinitionContended marks a 55P03 from the operator definition fence of checkEvalProviderClaim,
+// the one contention finishRunClaim answers with a release of the undelivered claim (issue #4900).
+var errEvalDefinitionContended = errors.New("eval operator definition fence contended")
+
 func checkEvalProviderClaim(ctx context.Context, q *store.Queries, run store.Run) error {
 	c, err := q.GetEvalCandidateByRunForOwner(ctx, store.GetEvalCandidateByRunForOwnerParams{
 		RunID: pgconv.UUID(run.ID), OwnerUserID: run.UserID,
@@ -259,6 +273,11 @@ func checkEvalProviderClaim(ctx context.Context, q *store.Queries, run store.Run
 		def, lockErr := q.LockOperatorBindingDefinitionForShareNowait(ctx, providerID)
 		if errors.Is(lockErr, pgx.ErrNoRows) {
 			return ErrEvalConfigurationInvalidated
+		}
+		if isLockNotAvailable(lockErr) {
+			// Tagged so finishRunClaim can tell this fence from every other 55P03 source once its retries
+			// are spent (releaseContendedEvalClaim); isLockNotAvailable still sees through the wrap.
+			return fmt.Errorf("%w: %w", errEvalDefinitionContended, lockErr)
 		}
 		if lockErr != nil {
 			return lockErr

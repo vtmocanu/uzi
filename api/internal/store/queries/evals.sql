@@ -364,3 +364,16 @@ LEFT JOIN eval_gradings x ON x.eval_id = t.eval_id AND x.trial_id = t.id
     AND x.mode = 'single' AND x.reviewer = 'cross'
 WHERE e.owner_user_id = @owner_id AND e.id = ANY(@ids::uuid[])
 ORDER BY t.eval_id, t.id;
+
+-- name: ReleaseUndeliveredEvalTrialClaim :execrows
+-- Issue #4900: give an eval trial claim whose finish could not take the operator definition fence back to
+-- the queue, so a reclaim at the next generation delivers it. The caller holds the worker, the eval locks
+-- and the run row. status, status_since and updated_at move; worker_id and claim_generation are kept (the
+-- reclaim is the same worker's next generation) and claim_released_at, released_worker_* and hold_reason
+-- stay unset (the claim was never delivered, so nothing is released or held). The claim's Codex capability
+-- is revoked exactly as RequeueClaimAssemblyExact does. Fenced to the exact never-started claim.
+UPDATE runs SET status = 'queued', status_since = now(), updated_at = now(),
+    codex_cap_hash = NULL, codex_claim_epoch = runs.codex_claim_epoch + 1
+WHERE runs.id = @id AND runs.kind = 'eval_trial' AND runs.status = 'claimed'
+  AND runs.claim_generation = @claim_generation AND runs.worker_id = @worker_id
+  AND runs.first_started_at IS NULL;
