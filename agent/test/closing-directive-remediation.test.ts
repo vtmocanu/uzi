@@ -161,6 +161,15 @@ describe("rendered recipes in throwaway repos", () => {
     return sh(["set -e", ...expand(text, message, stops)].join("\n"));
   }
 
+  /** The recipe body in one shell, then its final restore line in a SEPARATE shell: the restore must not need any shell variable. */
+  function runSplitRestore(text: string, message: string, stops: number): { status: number | null; out: string } {
+    const lines = expand(text, message, stops);
+    const body = sh(["set -e", ...lines.slice(0, -1)].join("\n"));
+    if (body.status !== 0) return body;
+    const restore = sh(["set -e", lines[lines.length - 1]!].join("\n"));
+    return { status: restore.status, out: body.out + restore.out };
+  }
+
   it("tip-only: rewords HEAD, keeps a staged change staged, tree and parent unchanged", () => {
     init();
     commit("a.txt", "base");
@@ -208,9 +217,8 @@ describe("rendered recipes in throwaway repos", () => {
     const { base, hits } = threeCommitRepo();
     fs.writeFileSync(path.join(dir, "staged.txt"), "staged\n");
     git("add", "staged.txt");
-    const r = sh(["set -e", ...expand(linearText(base, hits), "reworded\n\nRefs #5", 2), 'echo "stashed=$stashed"'].join("\n"));
+    const r = runSplitRestore(linearText(base, hits), "reworded\n\nRefs #5", 2);
     assert.strictEqual(r.status, 0, r.out);
-    assert.ok(r.out.includes("stashed=1"), r.out);
     assert.ok(!git("log", "--format=%B", `${base}..HEAD`).includes("Closes"));
     assert.strictEqual(git("diff", "--cached", "--name-only"), "staged.txt");
     assert.strictEqual(git("stash", "list"), "");
@@ -219,9 +227,8 @@ describe("rendered recipes in throwaway repos", () => {
   it("linear: an untracked-only file pushes no stash and the recipe works", () => {
     const { base, hits } = threeCommitRepo();
     fs.writeFileSync(path.join(dir, "untracked.txt"), "u\n");
-    const r = sh(["set -e", ...expand(linearText(base, hits), "reworded\n\nRefs #5", 2), 'echo "stashed=$stashed"'].join("\n"));
+    const r = runSplitRestore(linearText(base, hits), "reworded\n\nRefs #5", 2);
     assert.strictEqual(r.status, 0, r.out);
-    assert.ok(r.out.includes("stashed=0"), r.out);
     assert.ok(!git("log", "--format=%B", `${base}..HEAD`).includes("Closes"));
     assert.strictEqual(git("stash", "list"), "");
     assert.ok(fs.existsSync(path.join(dir, "untracked.txt")));
@@ -238,12 +245,15 @@ describe("rendered recipes in throwaway repos", () => {
     assert.ok(popLine.includes("git stash pop"), popLine);
     const rebaseAt = lines.findIndex((l) => l.startsWith("GIT_SEQUENCE_EDITOR"));
     const script = restore === "abort"
-      ? ["set -e", ...lines.slice(0, rebaseAt + 1), "git rebase --abort", popLine]
+      ? ["set -e", ...lines.slice(0, rebaseAt + 1), "git rebase --abort"]
       : ["set -e", ...lines.slice(0, lines.findIndex((l) => l.startsWith("test -z"))), "git commit -q --allow-empty -m padding",
-         "git reset --keep \"$old\"", popLine];
-    const r = sh([...script, 'echo "head=$(git rev-parse HEAD)"'].join("\n"));
+         "git reset --keep \"$old\""];
+    const r = sh(script.join("\n"));
     assert.strictEqual(r.status, 0, r.out);
-    return { out: r.out, old };
+    // The restore line runs in its own shell: no variable from the recipe body is available to it.
+    const r2 = sh(["set -e", popLine, 'echo "head=$(git rev-parse HEAD)"'].join("\n"));
+    assert.strictEqual(r2.status, 0, r2.out);
+    return { out: r2.out, old };
   }
   for (const restore of ["reset", "abort"] as const) {
     it(`linear: the stash is popped after ${restore === "reset" ? "git reset --keep" : "git rebase --abort"}`, () => {

@@ -114,6 +114,25 @@ describe("rewritten published tip, completed finalize, precedence and owed pins 
     });
   }
 
+  it("T12 (milestone, non-GitHub forge): the overlay function resolves to nothing, so the publish scans itself and the secret wins over the closing hold", async () => {
+    await scenario({ tickRig: true }, async (s) => {
+      const tree = s.ctx.worktreePath;
+      commitMsg(tree, "a.txt", CLOSING(s.iid));
+      fs.writeFileSync(path.join(tree, "env.txt"), secretFile());
+      gitIn(tree, ["add", "env.txt"]);
+      gitIn(tree, [...IDENT, "commit", "-q", "-m", "add env"]);
+      await s.ctx.checkpoint!({ reap: true, progress: { completed: ["m1"], in_progress: [] } });
+      assert.deepEqual(s.uploads, [], "nothing was uploaded");
+      assert.equal(s.f.closingDirective.trigger, undefined, "no closing trigger was armed");
+      assert.equal(s.f.closingDirective.heldPublishes, 0, "no closing hold was counted");
+      assert.deepEqual(lines(await s.feed(), /closing_directive|withheld/), []);
+      const turn = await s.midRun();
+      assert.equal(turn.action, "remediate");
+      assert.ok(!turn.followUp!.includes("closing keyword"), "the secret turn, not the closing one, is returned");
+      assert.equal(s.f.closingDirective.attempts, 0, "no closing attempt was spent while the secret remediation won");
+    });
+  });
+
   describe("a local scan deadline is not a hard stop", () => {
     const g = (): Record<string, (...a: unknown[]) => Promise<unknown>> => git as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
     const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));

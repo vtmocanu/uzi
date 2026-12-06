@@ -342,8 +342,9 @@ the secret-scan hold above, and it does not raise the _publication withheld_ fla
   when all of these hold: the commits a reword would rewrite were created in this worker
   session and are proven never uploaded; the range is the tip commit, or a linear range
   with no merges; fewer than 2 reword turns have been used in this worker session, or
-  the second turn's result has not yet been judged; and the hold budget is not spent. A _worker session_ is one claim of the run: a resumed
-  run starts a new session, with a fresh count of 2 turns and a fresh snapshot.
+  the second turn's result has not yet been judged; and the hold budget is not spent. A
+  _worker session_ is one claim of the run: a resumed run starts a new session, with a
+  fresh count of 2 turns and a fresh snapshot.
 - **When the lead is asked.** The lead is given the full SHAs to reword (message only,
   never file contents), at most 200, then "and N more". Offers happen at the next turn
   boundary after a hold; at `signal_done`, where any remaining closing commits are

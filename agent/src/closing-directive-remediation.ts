@@ -116,9 +116,9 @@ function linearRecipe(base: string, shas: readonly string[], abbrevs: readonly s
   const sed = abbrevs.map((a) => `-e '/^pick ${a} /a break'`).join(" ");
   return [
     "The commits to reword are older than HEAD, so reword them with an interactive rebase that stops after each one.",
-    "The rebase needs no pending changes to tracked files (untracked files do not matter). Do not commit pending changes (that would add commits to the range being rewritten) and do not use `--autostash`. Run:",
+    "The rebase needs no pending changes to tracked files (untracked files do not matter). Do not commit pending changes (that would add commits to the range being rewritten) and do not use `--autostash`. Run these in one shell session (they share $old and $n):",
     "  old=$(git rev-parse HEAD)",
-    '  stashed=0; if test -n "$(git status --porcelain --untracked-files=no)"; then git stash push && stashed=1; fi',
+    '  if test -n "$(git status --porcelain --untracked-files=no)"; then git stash push -m uzi-closing-reword; fi',
     `  n=$(git rev-list --count ${base}..$old)`,
     `  GIT_SEQUENCE_EDITOR="sed -i ${sed}" git rebase -i ${base}`,
     "At each stop run:",
@@ -131,8 +131,8 @@ function linearRecipe(base: string, shas: readonly string[], abbrevs: readonly s
     `  test "$(git log --reverse --format=%T ${base}..$old)" = "$(git log --reverse --format=%T ${base}..HEAD)"`,
     'If a check fails, restore your work with: git reset --keep "$old"',
     "If the rebase reports a conflict, run: git rebase --abort",
-    'In every case (the checks passed, after `git reset --keep "$old"`, or after `git rebase --abort`), finish by restoring any stash you pushed:',
-    '  if test "$stashed" = 1; then git stash pop; fi',
+    'In every case (the checks passed, after `git reset --keep "$old"`, or after `git rebase --abort`), finish by restoring any stash you pushed (safe to run whether or not a stash was made; it needs no shell variable):',
+    "  ref=$(git stash list --format='%gd %s' | awk '/uzi-closing-reword$/{print $1; exit}'); test -z \"$ref\" || git stash pop \"$ref\"",
     `(Commits to reword: ${shas.length}.)`,
   ];
 }
