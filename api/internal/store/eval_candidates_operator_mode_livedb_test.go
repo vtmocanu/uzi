@@ -36,7 +36,7 @@ const (
 )
 
 // evalOpDB is an isolated database with one user, forge connection and repo, and raw-SQL builders for the
-// eval rows these tests need. The builders name only columns that exist at 00601 and before, so they work
+// eval rows these tests need. The builders name only columns that exist at 00603 and before, so they work
 // against a database migrated to any version a Down test stops at.
 type evalOpDB struct {
 	t     *testing.T
@@ -365,7 +365,7 @@ func crossOnlyPinConfig() string {
 
 // TestEvalCandidatesOperatorModeDownGuardsLiveDB: each kind of organization-funded eval state makes each
 // Down refuse with its own sentinel, changing nothing; once the eval is deleted the Down proceeds, the
-// restored CHECK is exactly the pre-00601 one and validated, and the pair re-applies. State that is not
+// restored CHECK is exactly the pre-00603 one and validated, and the pair re-applies. State that is not
 // organization-funded never blocks. The new CHECK keeps operator_key Claude-only.
 func TestEvalCandidatesOperatorModeDownGuardsLiveDB(t *testing.T) {
 	add := operatorMigration(t, evalCandidatesOperatorModeMigration)

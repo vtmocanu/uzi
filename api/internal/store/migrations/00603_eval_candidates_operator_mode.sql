@@ -5,7 +5,7 @@ SET LOCAL transaction_timeout = '30s';
 -- Issue #4900: an eval's Claude candidate may freeze an organization-funded (operator_key) binding, as
 -- runs may since 00579. Only the mode CHECK widens, and operator_key stays Claude-only, matching the
 -- definition CHECK in 00551. The replacement is added NOT VALID (a metadata-only change under the brief
--- lock) and validated in 00602. Both statements run in this one transaction, so no write sees the column
+-- lock) and validated in 00604. Both statements run in this one transaction, so no write sees the column
 -- without a mode CHECK. Reviewer pins live in evals.grade_config and need no schema change.
 ALTER TABLE eval_candidates DROP CONSTRAINT eval_candidates_provider_key_mode_check;
 ALTER TABLE eval_candidates ADD CONSTRAINT eval_candidates_provider_key_mode_check
@@ -35,7 +35,7 @@ BEGIN
     IF EXISTS (SELECT 1 FROM eval_candidates c WHERE c.provider_key_mode = 'operator_key')
        OR EXISTS (SELECT 1 FROM evals e WHERE e.grade_config ->> 'provider_key_mode' = 'operator_key'
           OR e.grade_config -> 'cross_binding' ->> 'provider_key_mode' = 'operator_key') THEN
-        RAISE EXCEPTION 'refusing to roll back 00601: organization-funded eval state exists (operator_key candidate or reviewer pin); delete those evals before downgrading';
+        RAISE EXCEPTION 'refusing to roll back 00603: organization-funded eval state exists (operator_key candidate or reviewer pin); delete those evals before downgrading';
     END IF;
 END
 $$;
