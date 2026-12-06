@@ -333,73 +333,33 @@ only; it never stops, fails or requeues the run.
 
 ### Closing directive in a commit message
 
-On an issue run, the worker checks the new commit messages for a closing directive for
-the source issue (for example `Fixes #N`; `Refs #N` is fine) before each routine
-checkpoint publish: a tick, an iteration boundary or a milestone. This is separate from
-the secret-scan hold above, and it does not raise the _publication withheld_ flag.
+On an issue run, before a routine checkpoint publish of new work (a tick, an iteration
+boundary or a milestone), the worker reads the new commit messages above the checkpoint
+floor, using the same fail-closed reader as the publication-time guard. If any commit
+carries a closing keyword for the source issue (for example `Fixes #N`; `Refs #N` is
+fine), it posts one `worker` feed line, once per set of commits:
 
-- **Withheld only while a reword is possible.** The routine checkpoint is withheld only
-  when all of these hold: the commits a reword would rewrite were created in this worker
-  session and are proven never uploaded; the range is the tip commit, or a linear range
-  with no merges; fewer than 2 reword turns have been used in this worker session, or
-  the second turn's result has not yet been judged; and the hold budget is not spent. A
-  _worker session_ is one claim of the run: a resumed run starts a new session, with a
-  fresh count of 2 turns and a fresh snapshot.
-- **When the lead is asked.** The lead is given the full SHAs to reword (message only,
-  never file contents), at most 200, then "and N more". Offers happen at the next turn
-  boundary after a hold; at `signal_done`, where any remaining closing commits are
-  checked and offered a reword turn if eligible, with no prior hold needed; and before
-  the first work turn of a resumed run.
-- **Milestones and moved tips.** A milestone inside a Codex permit with a closing commit
-  defers its publish to the next tick, which runs the full check. A publish is skipped
-  if the tip moved after the check; the next tick retries.
-- **Hold budget.** The hold and the reword turns share one budget: 6 held routine
-  publishes or 30 minutes from the first hold since the last such confirmed checkpoint,
-  whichever comes first. The budget resets only when a checkpoint publish from a tick,
-  an iteration boundary, a milestone or the done checkpoint is confirmed; park, pause,
-  capture, credential-switch, shutdown and retained-recovery uploads do not reset it.
-  When it is spent, the withholding is lifted and a pending reword
-  loses its turn. That is a deliberate trade-off for durability: work reaches origin
-  rather than staying on the worker.
-- **After the second reword turn.** Once the second turn is handed out, routine
-  checkpoints stay withheld until the next boundary judges the result; exhaustion is
-  decided only after that last opportunity, still within the hold budget. Any
-  confirmed checkpoint upload, sinks included, also ends this extra hold.
-- **Secret findings first.** A secret finding discovered by the checkpoint's own
-  secret scan (publishes without a workflow overlay) takes precedence over the closing
-  hold.
-- **Reword recipe.** The lead's recipe first checks that the run branch is checked out
-  at the proven tip and stops, changing nothing, if not. Uncommitted changes are never
-  committed: the tip recipe amends with `--only`, and the rebase recipe stashes tracked
-  changes first (untracked files are ignored) and restores them afterwards.
-- **Otherwise the withholding is lifted** with one feed line naming a reason class:
-  `exhausted` (both reword turns used), `inherited` (a commit to rewrite existed before
-  this worker session), `uploaded` (a commit was already uploaded, or could not be
-  proven unpublished), `bridge_retained`
-  (a local-only bridge checkpoint would re-add it), `unsupported_shape` (a merge, a root
-  commit, or a hit outside one linear range), `unverifiable` (the proof could not be
-  completed), `hold_budget`, `done_boundary` or `interactive`.
-- **Never held.** The done checkpoint, pause, park, hold captures, shutdown, credential
-  switch and retained-recovery uploads are never held, and a pause is never refused
-  because of a closing commit. Interactive runs are never held.
-- **Feed lines.** They carry only 12-character commit abbreviations (at most five, then
-  "and N more"), never commit message text, and never say "published". The texts are:
-  - `closing-directive reword requested for N commit(s) (<shas>): attempt A of 2` (posted whenever a reword turn is handed to the lead)
-  - `checkpoint publish withheld: closing_directive (N commit(s) carry a closing directive for the source issue: <shas>); the lead will be asked to reword them`
-  - `checkpoint withholding lifted for N commit(s) carrying a closing directive for the source issue (<shas>): no reword is possible (<reason>); the publication-time guard still refuses a non-closing delivery`
-  - `closing-directive reword attempts exhausted (2 of 2) for N commit(s) (<shas>); checkpoint withholding lifted; the publication-time guard still refuses a non-closing delivery` (the `exhausted` form of the lifted line)
-  - `closing-directive check could not read the new commit messages; checkpoint withholding not applied; the publication-time guard still applies`
+`new commit messages in the checkpoint candidate carry a closing keyword for the source
+issue: N commit(s): <full SHAs, at most 10, then "and K more">; the publication-time
+guard refuses a non-closing delivery whose outgoing history contains a closing
+directive`
 
-  When a checkpoint is later confirmed, the existing `checkpoint publishing recovered —
-  published to origin` line follows, including after a `reword requested … attempt A of
-  2` line. It appears only then.
-- **Unchanged.** The publication-time refusal of a non-closing delivery whose history
-  contains a closing directive still applies; this hold only gives the lead a chance to
-  reword first. Checkpoint refs do not close issues.
-- **No reword turns without the snapshot.** The proof needs a start-of-session snapshot
-  of the commits already in the worker's clone (older git falls back to a typed object
-  listing). If the snapshot fails, no reword turns are offered: the check only posts
-  its diagnostics and the checkpoint is not held.
+- **Observability only.** The notice does not hold or delay the publish beyond the
+  bounded read (capped by the 60 s checkpoint scan timeout), does not ask the lead to do
+  anything, and does not say anything was uploaded. It does not raise the _publication
+  withheld_ flag.
+- **Where it runs.** Tick, iteration-boundary and milestone publishes. It does not run
+  on the done checkpoint, on sinks (park, pause, capture, credential switch, shutdown,
+  retained-recovery uploads), on a publish already withheld for a secret finding, or
+  inside a Codex permit.
+- **Unreadable messages.** If the read fails, nothing is posted and the checkpoint
+  proceeds.
+- **Unchanged.** The publication-time guard still refuses a non-closing delivery whose
+  outgoing history contains a closing directive. Checkpoint refs do not close issues.
+- **Known limit.** A Codex milestone published inside a permit (GitHub, with an overlay
+  and no secret variables) is not checked, and its commits fall below the floor once
+  published, so no notice appears for them; the guard still applies at delivery.
+  Worker-owned rewording is tracked in [#5055](https://github.com/vtmocanu/uzi/issues/5055).
 
 ## This is an early-warning aid, not a guardrail
 
