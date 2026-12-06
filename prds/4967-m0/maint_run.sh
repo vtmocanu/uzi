@@ -132,7 +132,7 @@ db_is_small() {
 guarded_verify() {
   local out="$O/m5-verify-$1.out" bad
   db_is_small || die "$DB is not proto_maint and holds more than 100,000 Claude sample rows: m0r.verify() is only run there by c-verify"
-  "$P" diskcheck "m5-verify-$1" 4 0.1
+  "$P" diskcheck "m5-verify-$1" 4 0.1 || die "diskcheck failed before m0r.verify() ($1); proto.sh tore the stack down"
   "$P" sample "m5-verify-$1" -- "$P" psql -d "$DB" -v ON_ERROR_STOP=1 -X -q -At -c "SET temp_file_limit = '5GB'" \
     -c "SELECT COALESCE(sum(only_raw + only_rollup), 0) FROM m0r.verify()" >"$out" || { cat "$out" >&2; die "m0r.verify() failed after $1"; }
   bad="$(tail -n 1 "$out")"
@@ -292,7 +292,7 @@ cmd_b_ret() { # <tag> [driver flags]: every batch below now - 24h until a cycle 
   [ "$#" -gt 0 ] || set -- -ret-batch 1000 -ret-allow-none   # batch 1000 is expected to never commit here: that is the result
   "$P" diskcheck m5-b-ret 4 0.1
   "$P" sample "m5-b-ret-$tag" -- "${BASH_SOURCE[0]}" _retention "B_ret_$tag" "$@"
-  assert_clean "b-ret $tag"
+  assert_clean "b-ret-$tag"
 }
 
 # s3-prep <B-hour>: the lock-chunk boundary becomes <B-hour>:00 UTC (a multiple of the largest tier, 6 h) and every row older than

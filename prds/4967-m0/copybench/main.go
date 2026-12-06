@@ -659,10 +659,15 @@ func retentionLoop(ctx context.Context, dsn, retsrc, outPath string, delay, paus
 			return err
 		}
 	}
-	n, fails, commits := 0, 0, 0
+	n, fails, commits, other := 0, 0, 0, 0
 	finish := func() error {
 		if commits == 0 && !allowNone {
 			return fmt.Errorf("retention: no batch committed in %d attempts", n)
+		}
+		// allowNone only covers the demonstration that a batch size cannot commit within the statement timeout:
+		// any failure other than 57014 still fails the run.
+		if commits == 0 && allowNone && other > 0 {
+			return fmt.Errorf("retention: no batch committed and %d of %d failures were not 57014", other, n)
 		}
 		return nil
 	}
@@ -711,6 +716,8 @@ func retentionLoop(ctx context.Context, dsn, retsrc, outPath string, delay, paus
 			f.printf("%d\t%s\t%s\t%d\t%.3f\t%s\t%d\n", start.UnixMicro(), tb, cutoff.UTC().Format(time.RFC3339Nano), rows, float64(dur.Microseconds())/1000, outcome, size)
 			if outcome == "commit" {
 				commits++
+			} else if outcome != "57014" {
+				other++
 			}
 			if adaptive {
 				switch outcome {
