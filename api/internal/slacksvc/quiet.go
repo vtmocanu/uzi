@@ -122,9 +122,10 @@ func (v notifyView) defers(c notifyClass, now time.Time) (bool, time.Time) {
 
 // viewFn is the lazy, memoized read of an owner's notifyView for one drained event: the first call
 // reads the store, every later call returns the same view. A second viewFor of the same drained event
-// is a fresh read: handleNotify takes one on the judge lookup path only. Each drain entry point builds one
-// (handle, handleHealth, reconcileThread, handleNotify) and passes it down, so a re-driven pass, a
-// replayed nudge or a second gate decision of the event never reads again.
+// is a fresh read, and the only one: handleNotify takes it deliberately on the judge_review lookup path,
+// right after the run lookup. Each drain entry point builds one (handle, handleHealth, reconcileThread,
+// handleNotify) and passes it down, so apart from that exception a re-driven pass, a replayed nudge or
+// a second gate decision of the event never reads again.
 type viewFn func() notifyView
 
 func (n *Notifier) viewFor(ctx context.Context, userID uuid.UUID) viewFn {

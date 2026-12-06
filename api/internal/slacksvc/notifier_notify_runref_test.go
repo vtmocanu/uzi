@@ -99,8 +99,11 @@ func TestRunRefExpiredLookupPostsTodaysBytesOnTheDrainsContext(t *testing.T) {
 	if len(e.fp.blocks) != 1 {
 		t.Fatalf("posts = %d, want 1", len(e.fp.blocks))
 	}
-	if strings.Contains(runRefBlocksJSON(t, e), "slack_notify_run_ref") || strings.Contains(e.fp.blocks[0].fallback, " · ") {
-		t.Fatalf("an expired lookup must post without the label: %q", e.fp.blocks[0].fallback)
+	if got := e.fp.blocks[0].fallback; got != wantFallback {
+		t.Fatalf("fallback = %q, want %q", got, wantFallback)
+	}
+	if got := runRefBlocksJSON(t, e); got != "["+wantBlocks+"]" {
+		t.Fatalf("blocks = %s, want [%s]", got, wantBlocks)
 	}
 	if parent.Err() != nil || e.fp.blocksCtxs[0] != parent {
 		t.Fatal("the post must use the live drain ctx")
@@ -177,7 +180,11 @@ func TestRunRefRoutingChangedDuringTheLookup(t *testing.T) {
 				q := newQuietRun(t, parityCard, quietContext(false), quietMidday)
 				hooked(q, func() { q.fq.ctxRow.Automation = apitypes.SlackNotifyOff })
 				e := ev(q, durable)
-				q.n.handleNotify(context.Background(), e)
+				parent := context.WithValue(context.Background(), runRefCtxKey{}, "drain")
+				q.n.handleNotify(parent, e)
+				if durable && (len(q.fq.suppressedCtxs) != 1 || q.fq.suppressedCtxs[0] != parent) {
+					t.Fatalf("suppression ctxs = %d, want exactly one, the drain's", len(q.fq.suppressedCtxs))
+				}
 				if len(q.fp.blocks) != 0 || len(q.ls.rcAsked) != 1 {
 					t.Fatalf("posts %d lookups %d, want none posted after one lookup", len(q.fp.blocks), len(q.ls.rcAsked))
 				}
@@ -251,9 +258,13 @@ func TestRunRefRoutingChangedDuringTheLookup(t *testing.T) {
 		}
 		ev := runRefEvent()
 		ev.deliveryID = uuid.New()
-		e.n.handleNotify(context.Background(), ev)
+		parent := context.WithValue(context.Background(), runRefCtxKey{}, "drain")
+		e.n.handleNotify(parent, ev)
 		if len(e.fp.blocks) != 0 || len(e.pf.suppressed) != 1 || e.pf.suppressed[0].Reason != "preference" {
 			t.Fatalf("posts %d suppressed %+v, want none and one preference settle", len(e.fp.blocks), e.pf.suppressed)
+		}
+		if len(e.pf.suppressedCtxs) != 1 || e.pf.suppressedCtxs[0] != parent {
+			t.Fatalf("suppression ctxs = %d, want exactly one, the drain's", len(e.pf.suppressedCtxs))
 		}
 	})
 }

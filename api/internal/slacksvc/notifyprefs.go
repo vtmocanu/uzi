@@ -36,7 +36,8 @@ func WithNotifyPrefs(s NotifyPrefsStore) NotifierOption {
 }
 
 // The owner's preferences are read once per drained event, through the lazy getter quiet.go builds
-// at each drain entry point (viewFor / readView); the defaults rule (no store, no saved row and a
+// at each drain entry point (viewFor / readView). The one exception is a judge_review DM with a run:
+// handleNotify takes a deliberate second, fresh viewFor read after its run lookup. The defaults rule (no store, no saved row and a
 // failed read all give the defaults) is documented there.
 
 // cardOnlyEligible reports whether a run's Card only choice can take effect: the live card is on,

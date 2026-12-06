@@ -26,7 +26,7 @@ var (
 func runRefEvent() notifyEvent {
 	return notifyEvent{
 		userID: runRefUser, runID: runRefRun, kind: "judge_review",
-		title: "Run review ready", emoji: "⚖️",
+		title: "Run review ready", emoji: "🔎", // the producer's: handler buildReviewNotification
 		facts: []string{"Verdict ✅ *clean*"},
 		body:  "All good.",
 		link:  "https://uzi.example/runs/r1",
@@ -52,6 +52,48 @@ func runRefPost(t *testing.T, fs *fakeNotifStore, ev notifyEvent) (blockCall, []
 	return fp.blocks[0], fp.blocksRaw[0]
 }
 
+// The unlabelled render of runRefEvent, captured from the notifier before the label existed.
+const (
+	wantFallback = "Run review ready — Verdict ✅ clean — All good."
+	wantBlocks   = `[{"type":"section","text":{"type":"mrkdwn","text":"🔎 *Run review ready*"}},{"type":"context","block_id":"slack_notify_facts","elements":[{"type":"mrkdwn","text":"Verdict ✅ *clean*"}]},{"type":"section","text":{"type":"mrkdwn","text":"\u003e All good."}},{"type":"context","block_id":"slack_notify_link","elements":[{"type":"mrkdwn","text":"🔗 \u003chttps://uzi.example/runs/r1|Open in uzi\u003e"}]}]`
+)
+
+const (
+	runRefTitleText = "🔎 *Run review ready*"
+	runRefFactsText = "Verdict ✅ *clean*"
+)
+
+// runRefUnchanged asserts the title section (block 0) and the facts context block are what the
+// notifier posted before the label existed, and that neither carries the reference.
+func runRefUnchanged(t *testing.T, blks []slack.Block, ref string) {
+	t.Helper()
+	if len(blks) == 0 {
+		t.Fatal("no blocks")
+	}
+	sb, ok := blks[0].(*slack.SectionBlock)
+	if !ok || sb.Text == nil || sb.Text.Type != slack.MarkdownType || sb.Text.Text != runRefTitleText {
+		t.Fatalf("block 0 = %#v, want the mrkdwn title section %q", blks[0], runRefTitleText)
+	}
+	for _, b := range blks {
+		cb, ok := b.(*slack.ContextBlock)
+		if !ok || cb.BlockID != "slack_notify_facts" {
+			continue
+		}
+		if len(cb.ContextElements.Elements) != 1 {
+			t.Fatalf("facts block has %d elements, want 1", len(cb.ContextElements.Elements))
+		}
+		to, ok := cb.ContextElements.Elements[0].(*slack.TextBlockObject)
+		if !ok || to.Type != slack.MarkdownType || to.Text != runRefFactsText {
+			t.Fatalf("facts element = %#v, want mrkdwn %q", cb.ContextElements.Elements[0], runRefFactsText)
+		}
+		if strings.Contains(to.Text, ref) {
+			t.Fatalf("facts %q carries the reference %q", to.Text, ref)
+		}
+		return
+	}
+	t.Fatal("no slack_notify_facts block")
+}
+
 // runRefPlain returns the plain_text element the label is rendered in, directly after the title section.
 func runRefPlain(t *testing.T, blks []slack.Block) string {
 	t.Helper()
@@ -74,6 +116,7 @@ func TestRunRefOwnedRunIsNamedInBothRenders(t *testing.T) {
 	if got := runRefPlain(t, blks); got != "org/repo#42 Fix the thing" {
 		t.Fatalf("label = %q", got)
 	}
+	runRefUnchanged(t, blks, "org/repo#42")
 	const prefix = "Run review ready · org/repo#42 Fix the thing — "
 	if !strings.HasPrefix(call.fallback, prefix) {
 		t.Fatalf("fallback = %q, want prefix %q", call.fallback, prefix)
@@ -85,6 +128,7 @@ func TestRunRefEmptyTitleIsJustTheReference(t *testing.T) {
 	if got := runRefPlain(t, blks); got != "org/repo#42" {
 		t.Fatalf("label = %q, want org/repo#42", got)
 	}
+	runRefUnchanged(t, blks, "org/repo#42")
 }
 
 func TestRunRefHostileRepoAndTitleAreInertAndScrubbed(t *testing.T) {
@@ -111,9 +155,22 @@ func TestRunRefHostileRepoAndTitleAreInertAndScrubbed(t *testing.T) {
 			t.Fatalf("fallback %q lacks the escaped %q", call.fallback, want)
 		}
 	}
+	for _, raw := range []string{"<@U123>", "<!here>", "<https://evil|x>"} {
+		if strings.Contains(call.fallback, raw) {
+			t.Fatalf("fallback %q keeps the raw %q", call.fallback, raw)
+		}
+	}
+	if left := strings.NewReplacer("&amp;", "", "&lt;", "", "&gt;", "").Replace(call.fallback); strings.Contains(left, "&") {
+		t.Fatalf("fallback %q keeps a raw &", call.fallback)
+	}
 	if strings.ContainsAny(call.fallback, "\n\r") || strings.Contains(call.fallback, secret) {
 		t.Fatalf("fallback %q keeps a newline or the secret", call.fallback)
 	}
+	const wantHostileFallback = "Run review ready · org/*bold*&lt;@U123&gt;#42 &lt;!here&gt; &lt;https://evil|x&gt; &amp; :tada: first second [redacted] — Verdict ✅ clean — All good."
+	if call.fallback != wantHostileFallback {
+		t.Fatalf("fallback = %q, want %q", call.fallback, wantHostileFallback)
+	}
+	runRefUnchanged(t, blks, "org/")
 }
 
 func TestRunRefLongMultibyteTitleIsBoundedInBothRenders(t *testing.T) {
@@ -129,16 +186,13 @@ func TestRunRefLongMultibyteTitleIsBoundedInBothRenders(t *testing.T) {
 	if want := "Run review ready · org/repo#42 " + bounded + " — "; !strings.HasPrefix(call.fallback, want) {
 		t.Fatalf("fallback = %q, want prefix %q", call.fallback, want)
 	}
+	runRefUnchanged(t, blks, "org/repo#42")
 }
 
 // TestRunRefFallsBackToTheUnlabelledRender pins the bytes a judge review (or any other kind) posts
 // when it gets no label: the fallback text and the JSON of the posted blocks, captured from the
 // notifier before the label existed.
 func TestRunRefFallsBackToTheUnlabelledRender(t *testing.T) {
-	const (
-		wantFallback = "Run review ready — Verdict ✅ clean — All good."
-		wantBlocks   = `[{"type":"section","text":{"type":"mrkdwn","text":"⚖️ *Run review ready*"}},{"type":"context","block_id":"slack_notify_facts","elements":[{"type":"mrkdwn","text":"Verdict ✅ *clean*"}]},{"type":"section","text":{"type":"mrkdwn","text":"\u003e All good."}},{"type":"context","block_id":"slack_notify_link","elements":[{"type":"mrkdwn","text":"🔗 \u003chttps://uzi.example/runs/r1|Open in uzi\u003e"}]}]`
-	)
 	owned := runRefRow("org/repo", "Fix the thing")
 	other := owned
 	other.UserID = uuid.New()
