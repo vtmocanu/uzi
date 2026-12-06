@@ -374,6 +374,12 @@ for (const target of ["SIGINT", "SIGTERM", "child-SIGTERM", "SIGTERM-ignored"] a
     writeFileSync(handshake, [
       'if (process.execArgv.includes("--test")) {',
       ...(target === "SIGTERM-ignored" ? ['  process.on("SIGTERM", () => {});'] : []),
+      // child-SIGTERM creates the file empty and writes the pid 200 ms later, the window a reader that
+      // treats existence as readiness reads "" in (main CI, 802bc61b): the poll below must wait for content.
+      ...(target === "child-SIGTERM" ? [
+        '  require("node:fs").writeFileSync(process.env.FIXTURE_READY, "");',
+        '  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);',
+      ] : []),
       '  require("node:fs").writeFileSync(process.env.FIXTURE_READY, String(process.pid));',
       // Bound the readiness hold to ten seconds; signals arrive before any file workers start.
       '  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000);',
@@ -395,11 +401,16 @@ for (const target of ["SIGINT", "SIGTERM", "child-SIGTERM", "SIGTERM-ignored"] a
     try {
       // Bounded readiness polling, rather than racing a signal against startup.
       const deadline = Date.now() + 8_000;
-      while (!existsSync(ready) && Date.now() < deadline && launcher.exitCode === null) {
+      // The file exists before its pid is written: ready means a parsed pid, not existence.
+      const readPid = (): number | undefined => {
+        if (!existsSync(ready)) return undefined;
+        const text = readFileSync(ready, "utf8");
+        return /^[0-9]+$/.test(text) ? Number(text) : undefined;
+      };
+      while ((ownedPid = readPid()) === undefined && Date.now() < deadline && launcher.exitCode === null) {
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      assert.ok(existsSync(ready), output.join(""));
-      ownedPid = Number(readFileSync(ready, "utf8"));
+      assert.ok(ownedPid !== undefined, output.join(""));
       assert.ok(Number.isSafeInteger(ownedPid) && ownedPid > 1);
       assert.ok(alive(ownedPid));
       const sentAt = Date.now();
