@@ -1430,7 +1430,9 @@ before any source inspection or source-dependent preflight, under the outer A:
   known Codex additionally needs `sealed` and the exact certificate;
 - unknown, legacy, mixed, corrupt or unattributable records retain without
   reaching inventory;
-- one narrow exception (issue #5053): on the restart sweep only, a generation
+- one narrow exception (issue #5053): on the receipt re-drive only (the boot
+  sweep, the terminal-source pass and the live re-drive, all through
+  `resumeInventory`; the handoff caller claims nothing), a generation
   whose every record carries an unversioned legacy source and whose verdict is
   `invalid` still reads #2625 redundancy-claim evidence from the owned bare
   (resolved and matched exactly as on the release path). It inspects no clone,

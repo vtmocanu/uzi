@@ -6567,7 +6567,8 @@ export class RecoveryCoordinator {
    * transaction (see {@link retiringManifest}).
    *
    * One narrow exception to "an unknown or unproven source never reaches the redundancy claims": with
-   * `claimOnLegacyRetained` (the restart sweep only) a cohort whose every record carries an unversioned
+   * `claimOnLegacyRetained` (set only by the receipt re-drive in resumeInventory: boot sweep, terminal-source pass
+   * and live re-drive; never the handoff caller) a cohort whose every record carries an unversioned
    * legacy source and whose verdict is `invalid` still builds claims from the owned bare, at most one
    * dispatch per capture per hour. It inspects no clone, runs no preflight and enters no boundary, the
    * outcome stays `invalid`, and the api re-proves each claim. */
@@ -6593,7 +6594,7 @@ export class RecoveryCoordinator {
       }
       // The durable authority comes BEFORE the bare resolution, the redundancy claims, the bundle checks and the
       // completion-check preflight: an unknown or unproven source never reaches any of them. The one narrow exception
-      // is below: a sweep-path cohort that is entirely legacy (unversioned) may still read claim evidence from the
+      // is below: on the resumeInventory re-drive, a cohort that is entirely legacy (unversioned) may still read claim evidence from the
       // owned bare, with no clone inspection, no preflight and no boundary; the api re-proves the claim.
       const verdict = this.authority ? await this.verifyDurableRetirement(runId, generation, authority, records, selected, source) : undefined;
       if (verdict && verdict.kind !== "plan") {
