@@ -25,7 +25,8 @@
 # never stops a workload: the cap and the diskcheck before each phase are the guards. A run tag's driver outputs (.tsv/.locks/.log/.ret and the contention files) are never overwritten or
 # deleted: a second run under the same tag refuses (use another tag or move the files away). Before dispatch the plan's
 # (identity, bucket) pairs and (identity, observed_at) pairs must be unique. The contended sub-runs (s1-chunk, s1w, s2-cascade) end
-# non-zero, verdict FAIL, when the competing pass or DELETE failed or did not overlap the copy window.
+# non-zero, verdict FAIL, when the competing pass or DELETE failed, or (s2-cascade only) the DELETE did not overlap the copy window;
+# for s1-chunk and s1w the recorded blocker window brackets the whole pass loop, so their overlap column is descriptive only.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -290,7 +291,7 @@ cmd_s1_chunk() {
     printf '%s\t%s\t%s\tpass_failures=%s\n' "$run" "$pv" "$cres" "$fails" | tee "$O/m5-$run-$pv.contention" >&2
   done
   assert_clean s1-chunk
-  [ "$bad" = 0 ] || die "S1 $run: verdict FAIL (a pass failed, or the passes did not overlap the copy window): see $O/m5-$run-*.contention"
+  [ "$bad" = 0 ] || die "S1 $run: verdict FAIL (a pass failed): see $O/m5-$run-*.contention"
 }
 
 # s2-cascade <victims> [rate=40] [delay=1.2] [first=1] (env S2_MODE=copy|direct, S2_PREFIX=S2, S2_HIST=26 hours of history per identity): per victim a fresh owner of 10 Claude tokens and 10 Codex accounts with 26 hours of history is created;
@@ -554,7 +555,7 @@ cmd_s1w() {
   Q -c "DELETE FROM users WHERE id = (SELECT user_id FROM mb.ident WHERE kind = 'worst' ORDER BY n DESC LIMIT 1)" >/dev/null
   Q -c "UPDATE mb.ident SET kind = 'worst_done' WHERE kind = 'worst'" >/dev/null
   assert_clean s1w
-  [ "$bad" = 0 ] || die "S1w $run: verdict FAIL (a pass failed, or the passes did not overlap the copy window): see $O/m5-$run-codex.contention"
+  [ "$bad" = 0 ] || die "S1w $run: verdict FAIL (a pass failed): see $O/m5-$run-codex.contention"
 }
 
 cmd_report() {
