@@ -82,6 +82,8 @@ func TestEvalQueuedReleaseWallSweepLiveDB(t *testing.T) {
 			t.Fatalf("trial = %+v (%v), want failed/wall_exceeded and finalized", trial, err)
 		}
 	})
+	// Two guards cover the release exemption: the sweep's candidate SQL and the released early return in
+	// sweepEvalTrial. This subtest fails only if both are removed.
 	t.Run("inside its wall the sweep leaves it queued", func(t *testing.T) {
 		f := sweep(t, 0)
 		run, err := f.q.GetRunByIDForUpdate(t.Context(), f.runID)

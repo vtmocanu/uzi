@@ -336,7 +336,9 @@ const evalClaimReleaseTimeout = 5 * time.Second
 // its attempts on the operator definition fence (issue #4900). It runs once, with no retry, on a context
 // that survives the caller's cancellation. The run returns to queued at the same claim generation with its
 // worker kept and the claim unreleased; the reclaim takes the next generation (which only an
-// eval_trial_reclaim_v1 worker is offered), and affinity only gives the kept worker priority; the trial row and its wall deadline are untouched.
+// eval_trial_reclaim_v1 worker is offered). ClaimRun's affinity clause pins the queued run to that worker
+// while it is live; another reclaim-capable worker can take it only once that worker's row is gone, it is
+// stale and not draining, or the affinity ceiling passes. The trial row and its wall deadline are untouched.
 // Every fence miss is an idle (nil, nil): another writer already moved the claim. An error before the commit
 // leaves the claimed row exactly as it was; the original contention error is returned joined with it, and a
 // failed COMMIT is never retried.

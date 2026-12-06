@@ -1183,7 +1183,9 @@ type ReleaseUndeliveredEvalTrialClaimParams struct {
 // Issue #4900: give an eval trial claim whose finish could not take the operator definition fence back to
 // the queue, so a reclaim at the next generation delivers it. The caller holds the worker, the eval locks
 // and the run row. status, status_since and updated_at move; worker_id and claim_generation are kept (the
-// reclaim takes the next generation; worker affinity only gives the kept worker priority) and
+// reclaim takes the next generation; ClaimRun's affinity clause pins the queued run to that worker while it
+// is live, and another reclaim-capable worker takes it only once that worker's row is gone, it is stale and
+// not draining, or the affinity ceiling passes) and
 // claim_released_at, released_worker_* and hold_reason stay unset (the claim was never delivered, so
 // nothing is released or held). The claim's Codex capability is revoked and health returns to ok exactly as
 // RequeueClaimAssemblyExact does. Self-fenced to the exact never-started, unreleased, unstopped claim at the

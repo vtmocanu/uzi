@@ -430,10 +430,13 @@ added organization-funded evals:
    unchecked. If the current image came back, start over from step 2 and run the check again. Then deploy
    the older image, pinning the older chart version (a `0.*` target revision re-resolves to the newest
    chart), and restore `api.replicaCount` or self-heal. **Any rows:** start the current image again and
-   find the rows with the step 3 check, which lists `blocker`, `owner_user_id`, `eval_id` and `run_id`. Have
-   the listed owners resolve them: for an `operator_candidate` or `operator_reviewer_pin` row, as in step 1;
-   for a `nonterminal_operator_eval_trial` row, the owner runs `uzi eval cancel <eval-id>` if its eval still
-   exists, or `uzi run cancel <run-id>` if the eval was deleted and the run is orphaned; for a
+   find the rows with the step 3 check, which lists `blocker`, `owner_user_id`, `eval_id` and `run_id`; the
+   run rows leave `eval_id` empty. Have the listed owners resolve them: for an `operator_candidate` or
+   `operator_reviewer_pin` row, as in step 1; for a `nonterminal_operator_eval_trial` row, the owner runs
+   `uzi run cancel <run-id>`, which ends the run if its eval was deleted. If that is refused with
+   `eval_input_not_allowed`, the trial's eval still exists: find it with `uzi eval list`. If the eval is still
+   running, stop it with `uzi eval cancel <eval-id>`. If it has already finished, delete it with
+   `uzi eval delete <eval-id>` and then run `uzi run cancel <run-id>` again. For a
    `nonterminal_operator_eval_grade` row, the owner runs `uzi run cancel <run-id>`. After the listed rows
    clear, repeat from step 2, including running the check again.
 
