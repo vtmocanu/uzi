@@ -8012,8 +8012,22 @@ export class RunRunner {
       if (evalDeadline === undefined) await this.phaseClone(claim, flight);
       else {
         if (Date.now() >= evalDeadline) throw evalWallError;
-        await this.git.withRecoveryOperation(AbortSignal.any([cancel.signal, this.shutdownSignal.signal]),
-          evalDeadline, () => this.phaseClone(claim, flight));
+        let cloneScope: AbortSignal | undefined;
+        try {
+          await this.git.withRecoveryOperation(AbortSignal.any([cancel.signal, this.shutdownSignal.signal]),
+            evalDeadline, scope => { cloneScope = scope; return this.phaseClone(claim, flight); });
+        } catch (error) {
+          // Typed report stops (a stale or terminal running ACK, other report-control outcomes) keep their
+          // own handling, including dispatchFailure's no-report guard.
+          if (isReportControlOutcome(error) || error instanceof RunningAckTerminalError) throw error;
+          // Issue #5059: this operation's own deadline is the eval wall, but its timer can fire before
+          // evalTimer aborts `cancel` (and before Date.now() reaches evalDeadline). Only the outer scope
+          // aborting with RecoveryDeadlineExhaustedError while cancel has not qualifies: a nested operation's
+          // earlier deadline throws the same class without aborting this scope and is left as is.
+          if (cloneScope?.aborted === true && cloneScope.reason instanceof RecoveryDeadlineExhaustedError &&
+            !cancel.signal.aborted) throw evalWallError;
+          throw error;
+        }
       }
       executor = flight.executor;
       flight.cacheTarget?.refreshExecutor(executor);
