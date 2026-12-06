@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
+	"github.com/vtmocanu/uzi/api/internal/jointoken"
 	"github.com/vtmocanu/uzi/api/internal/settings/settingstest"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -47,7 +48,8 @@ func seedEvalTrialRun(t *testing.T, pool *pgxpool.Pool, owner, repo uuid.UUID, s
 // eval_trials link is gone succeeds; every other input, a cancel of a linked trial and a cancel of a
 // holdout run keep the eval-controlled refusal and leave the run row byte-identical.
 func TestOrphanedEvalTrialOwnerCancelLiveDB(t *testing.T) {
-	_, router, pool := cliLiveDB(t)
+	h, router, pool := cliLiveDB(t)
+	h.wsvc.SetTxBeginner(pool)
 	owner := cliSeedUser(t, pool, false)
 	other := cliSeedUser(t, pool, false)
 	token := cliMintToken(t, pool, owner, "user")
@@ -169,6 +171,35 @@ func TestOrphanedEvalTrialOwnerCancelLiveDB(t *testing.T) {
 			requireUnchanged(t, runID, before)
 		}
 	})
+
+	// A worker still flying an orphaned trial reports into a run whose eval_trials link is gone: the
+	// real worker route answers 409 with the stale-claim disposition, not 500.
+	for _, status := range []string{"claimed", "running"} {
+		t.Run("worker_state_report_on_orphan_is_stale_claim_"+status, func(t *testing.T) {
+			workerID := uuid.New()
+			workerToken := uuid.NewString()
+			cliMustExec(t, pool, `INSERT INTO workers (id,user_id,name,token_hash,status,last_heartbeat_at)
+				VALUES ($1,$2,$3,$4,'online',now())`, workerID, owner, workerID.String(), jointoken.Hash(workerToken))
+			t.Cleanup(func() {
+				cliMustExec(t, pool, `DELETE FROM runs WHERE worker_id=$1`, workerID)
+				cliMustExec(t, pool, `DELETE FROM workers WHERE id=$1`, workerID)
+			})
+			runID := seedEvalTrialRun(t, pool, owner, repo, status, true)
+			cliMustExec(t, pool, `UPDATE runs SET worker_id=$2, claim_generation=1, claimed_at=now() WHERE id=$1`, runID, workerID)
+			rec := bearerReqBody(router, http.MethodPost, "/api/worker/runs/"+runID.String()+"/state", workerToken,
+				`{"status":"running","claim_generation":1}`)
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("worker state report on an orphaned %s trial: status %d, body %s, want 409", status, rec.Code, rec.Body)
+			}
+			var resp map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode response %q: %v", rec.Body, err)
+			}
+			if resp["disposition"] != "stale_claim" {
+				t.Fatalf("response = %s, want disposition stale_claim", rec.Body)
+			}
+		})
+	}
 
 	t.Run("resume_now_on_paused_orphan_refused", func(t *testing.T) {
 		runID := seedEvalTrialRun(t, pool, owner, repo, "queued", true)

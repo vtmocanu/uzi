@@ -29,6 +29,13 @@ func TestEvalReclaimedTrialArtifactRouteLiveDB(t *testing.T) {
 	cliMustExec(t, pool, `INSERT INTO workers (id,user_id,name,token_hash,status)
 		VALUES ($1,$2,$3,$4,'online')`, workerID, owner, workerID.String(), jointoken.Hash(token))
 
+	// The worker has a NULL heartbeat, so a later in-package sweep could settle its run: remove the rows.
+	t.Cleanup(func() {
+		cliMustExec(t, pool, `DELETE FROM evals WHERE owner_user_id=$1`, owner)
+		cliMustExec(t, pool, `DELETE FROM runs WHERE user_id=$1`, owner)
+		cliMustExec(t, pool, `DELETE FROM workers WHERE id=$1`, workerID)
+	})
+
 	ctx := t.Context()
 	e, err := fixture.q.CreateEval(ctx, store.CreateEvalParams{
 		OwnerUserID: owner, RepoID: repo, IdempotencyKey: "worker-artifact-reclaim", IssueIid: 9,
