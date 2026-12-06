@@ -402,7 +402,7 @@
   // zizmor (scripts/worker-tool-version.sh) and keeps its sha256-pinned actionlint
   // tarball; `task check:actions-tool-parity` fails when either drifts from this lock.
   "packages": [
-    "github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107#go_1_27",
+    "github:NixOS/nixpkgs/478c8314389ef60a6286b825d8ab363ab62f73bd#go_1_27",
     "gcc",
     "python3",
     "python3Packages.pip",
