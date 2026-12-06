@@ -50,6 +50,8 @@ It changes no API. #4894's API milestone then proves the gates.
 
 ## 4. Design (PROVISIONAL: 6HQ)
 
+This section is the PRD's chosen design. It is provisional: subject to the open maintainer decision (Decision Log) and to the section 6(a) full-scale run.
+
 **Shape.** The rollup is three tiers, 6h, 1h and 15m; the 5m grain is the raw table. The rewritten statements use the round-3 "v3q" shape, with extended statistics and covering rollup reads. Each piece is measured in the README, "Round 3", "Best candidate and what is installed".
 
 ### 4.1 Tables
@@ -152,13 +154,18 @@ The triggers refuse anything but READ COMMITTED, so each writer pins it explicit
      - A raw row whose owner is missing poisons the provider.
   4. `VACUUM (ANALYZE)` the rollup tables: the measured covering reads relied on an all-visible map and the extended statistics (README, "Design notes for the PRD").
   5. Compare-and-set `ready = true` on the captured generation.
-- **Repair** is an operator-invoked SQL function (name at implementation, documented in `docs/provider-usage-history.md`). It invalidates first (`ready = false`, `generation + 1`), then runs a pass.
-- **Unsupported bypass.** Disabled triggers, `session_replication_role = replica`, a data-only restore with `--disable-triggers` (or one that restores rollup data without maintenance), and logical-replication apply (which skips statement-level triggers; the initial table sync fires them) bypass maintenance; the operator runs repair afterwards.
+- **Repair** is an operator entry point (form and name at implementation: a CLI subcommand, or a SQL procedure that takes the runner's session advisory lock; documented in `docs/provider-usage-history.md`). It is not a single SQL function: a function runs inside one transaction, so it cannot commit the invalidation before the rebuild, run one transaction per chunk, or run `VACUUM`. Two steps:
+  1. **Invalidate.** Commit `ready = false, generation + 1` in its own transaction. Every reader snapshot taken after that commit gets the typed "not ready" result, and a pass already in flight fails its compare-and-set.
+  2. **Rebuild.** Hand the pass to the runner, or run it under the runner's session advisory lock so two passes never overlap: the chunked pass above, one transaction per chunk, `VACUUM (ANALYZE)`, then the compare-and-set on the new generation.
+- **Unsupported bypass.** Disabled triggers, `session_replication_role = replica`, a data-only restore with `--disable-triggers` (or one that restores rollup data without maintenance), and logical-replication apply (which skips statement-level triggers; the initial table sync fires them) bypass maintenance.
+  - **Procedure:** invalidate, then bypass, then repair. The invalidation commits before any trigger-bypassing write becomes visible to readers. While the bypass runs, the operator holds the runner off (for example by holding its session advisory lock); otherwise a pass could flip `ready` mid-bypass on a rollup the bypass then makes stale. The final repair invalidates again, so a flip that slipped in is withdrawn.
+  - **Bypass without prior invalidation.** Readers may have seen a stale ready rollup from the bypassing commit until the invalidation commits. That window is outside the invariant (bypass is unsupported). Repair always invalidates first, which closes it.
 - **Failure model.**
   - Tested:
     - runner or session failure while PostgreSQL survives;
     - takeover once the dead session has left `pg_stat_activity`;
     - an independent snapshot across the flip.
+  - **Snapshot contract across the flip.** A reader whose REPEATABLE READ snapshot was taken before the `ready` compare-and-set commits sees `ready = false` and gets the typed "not ready" result for its whole transaction: no rollup read and no raw fallback. A reader whose snapshot is taken after sees `ready = true` and the complete rollup. No reader sees a mix. Section 5 names the test.
   - Not tested: a PostgreSQL crash.
   - Durability is PostgreSQL's configured durability. The design adds atomic visibility with the raw rows only.
 
@@ -172,7 +179,13 @@ The triggers refuse anything but READ COMMITTED, so each writer pins it explicit
   3. Apply the caps (`rnk <= 8`, `window_total`).
   4. Aggregate.
   - The identity scan, probes, 200 cap, labels and output are #4894's.
+- **Boundary argument (DST and midnight).**
+  - Bucket starts and ends are instants that `analytics.ComputeBounds` (`api/internal/analytics/calendar.go`) produces. The segmenter does no calendar arithmetic: it only splits each `[start, min(end, now))` into aligned grains plus raw edges.
+  - A rollup grain lies wholly inside one such interval. Its ordinal is `width_bucket(grain_start, bucket_starts)` over the route's `bucket_starts`, the same function the oracle applies to each sample's `bucket_start`, so every sample in the grain gets the grain's ordinal.
+  - A 23-hour or 25-hour DST day is just a longer or shorter interval between two instants; grain alignment is to the UTC `date_bin` origin, never to local time.
+  - When `now` is exactly a local midnight, `ComputeBounds` makes the last bucket empty (`start = end = now`; today is the latest date whose start is not after `now`). An empty interval yields no segment, and the oracle reads no sample at or after `now`, so the ordinals and half-open membership agree.
 - **Tests.** The Go grain equals `date_bin`. Zones covered: Asia/Kolkata, Asia/Kathmandu, Pacific/Chatham, Australia/Lord_Howe and a US DST zone. Partial edge buckets are covered. A Go property test ports the prototype's tiling check (`segtest.sql`: 860 scenarios, no gap, no overlap, every instant covered once).
+  - **Required: calendar differential.** Bounds come from the real Go `ComputeBounds`, not a SQL calendar. Rewritten statement against oracle, content and order, in one snapshot, at: America/New_York spring and fall transition days; Australia/Lord_Howe's 30-minute shift in both directions; and `now` exactly at a local midnight (empty last bucket) in a whole-hour and a non-whole-hour zone. Fixture samples sit on both sides of each transition and of that midnight.
 
 ### 4.7 Known blockers of the provisional design (from M1)
 
@@ -222,7 +235,13 @@ Figures are in the Decision Log.
   - a REPEATABLE READ writer rejected.
 - **Append-only regression.** The test makes a real `enablement_rev + 1` change and asserts the error and the unchanged value. This replaces the "non-identity update allowed" case at `api/internal/store/provider_usage_history_livedb_test.go:829-832`. Adjust L817-827 if the error message changes.
 - **Isolation pin** test, as in 4.4.
+- **Copy error versus lost commit** (named test). Two cases on the pinned copy batch of 4.4, each asserted separately:
+  - a server-confirmed 55P03 (a peer holds the exclusive chunk lock past `lock_timeout`): the rollback is known, the copy reports a failure (not "unknown"), and no sample row and no rollup change exist;
+  - a lost COMMIT reply (the client connection is cut after `COMMIT` is sent and before its reply is read): the copy reports "outcome unknown", and settlement by reading the row (by payload) returns the actual outcome. Run it once where the commit landed (row present, rollup incremented) and once where it did not (no row, no rollup change).
+  - A mutation that reports the 55P03 as unknown, or the lost reply as a failure, turns it red.
+- **Calendar differential**, as required in 4.6 (real Go `ComputeBounds` at DST transitions and at `now` on a local midnight).
 - **Runner failure model**, as in 4.5.
+- **Snapshot across the flip** (named test, the 4.5 contract). One session opens a REPEATABLE READ transaction and takes its snapshot while the provider is not ready; the pass then commits the compare-and-set. Inside that held snapshot, every read returns the complete old outcome: typed "not ready", no rollup read, no raw fallback. A fresh snapshot then returns the complete new outcome: the rollup result equal to the oracle. Both providers.
 - **Mutations**, each turning a named test red:
   - drop the READ COMMITTED check;
   - take shared locks in the delete trigger;
@@ -230,7 +249,8 @@ Figures are in the Decision Log.
   - flip `ready` before `VACUUM (ANALYZE)` (red on the premature-readiness observable: no `pg_stats_ext` rows, or `relallvisible` 0 on a non-empty rollup table, before the compare-and-set commits);
   - shift the date_bin origin;
   - drop the segment-array assertion;
-  - drop a pin from 4.4.
+  - drop a pin from 4.4;
+  - read the readiness state outside the statement's snapshot (red on the snapshot-across-the-flip test).
 
 ## 6. Measurement plan
 
@@ -306,7 +326,7 @@ Figures are in the Decision Log.
   - Kept: names, loose identity scan, probes, caps, ranking, labels and outputs.
   - Added: the segment-array parameters.
 - Their PR #4929 raw form moves to a `_test.go` oracle.
-- If the maintainer chooses redesign, this fate is revisited. Until M1 lands the statements stay unused, as #4894 left them.
+- This is the PRD's chosen disposition, subject to the open maintainer decision (Decision Log). If the maintainer chooses redesign, this fate is revisited. Until M1 lands the statements stay unused, as #4894 left them.
 
 ## 9. Decision Log
 
@@ -344,6 +364,7 @@ Figures are in the Decision Log.
   - Pass B after maintenance: 84 of 84.
   - `m0r.verify()` 0 / 0.
   - Both passes ran at `work_mem` 256MB. The 4MB equivalence is an analytical argument: the ORDER BY keys are unique (README, "Pass A at 0.5 scale on the exact final shape").
+  - **Not demonstrated in M1: DST and an empty last bucket.** The prototype calendar (`prds/4967-m0/bounds.sql`, `m0.case_bounds`) covers non-DST zones only (its LIMITATION note: UTC, Asia/Kolkata, Asia/Kathmandu), and its structural check raises on any bucket with `start >= end`, so `now` at a local midnight was never compared. Exactness at DST transitions and at an empty last bucket rests on the section 4.6 argument until the required calendar differential (section 4.6) passes.
 - **Maintenance (b): FAILS** (README, "E. Rule (b)").
   - **Copies, uncontended:** 10,004 inserting copies per provider; p99 2.2 / 3.7 ms; guard about 0.2 ms at p50 (Codex).
   - **Retention:** in `proto_maint` (about 1,000 identities per expired bucket) all 150 batches of 1000 rows rolled back on 57014 at about 301 ms; in the 0.5-scale `proto`, Claude committed 82 of 82 batches of 1000 (max 158 ms) and Codex 72 before 10 timed out. The cost scales with the distinct identities per expired bucket and is superlinear in batch size, cause OPEN; the uncapped per-batch costs (0.5 s Claude, 5.0 s Codex) are diagnostic, at `statement_timeout` 0. With the product's controller in `proto_maint`, commits happen at 50 to 968 rows (`B_ret_adaptive` and S3) and every sixth to eighth batch still times out (`B_ret_adaptive`: 12 of 100 Claude, 101 of 674 Codex), with commits up to 311.6 ms there; in `proto` (`C_ret_r2_adaptive`) Codex commits reach 340.1 ms, with 55 × 57014.
@@ -360,7 +381,7 @@ Figures are in the Decision Log.
 - **Online backfill, not in the migration.** Backfill inside the migration would hold the `users` and sample-table locks for minutes: the 6HQ Codex pass took 8 min 37 s at 0.5 scale (round 1). The api startup probe allows 5 minutes (`deploy/chart/values.yaml`, `startupProbe`). Rejected.
 - **1-day lock chunk.** Every tier divides it, which bounds retention's lock count at min(1000, distinct (identity, day) pairs), with the lock-table caveat of section 4.3. Cost: retention's exclusive chunk locks meet copies in the same chunk (S3). A 6h key is an unmeasured lever.
 - **Exclusive delete locks, shared insert locks.** Increments commute, but a recompute needs a stable chunk to be exact.
-- **Maintenance-mode trigger bypass declined.** It would add a second state that every writer must read. Bypass is unsupported, and a repair afterwards restores the invariant.
+- **Maintenance-mode trigger bypass declined.** It would add a second state that every writer must read. Bypass is unsupported; the operator invalidates before it and repairs after it (section 4.5), which restores the invariant.
 - **Durability scope.** The rollup is derived data. It is visible atomically with its raw rows, durable as PostgreSQL is configured. A PostgreSQL crash was not tested.
 - **M1 disk-fill incident (disclosure).** A `m0r.verify()` at default `work_mem`, with no temp cap and outside the sampler, filled the Docker filesystem after 14 minutes. The transaction aborted and its temp files were removed. Fixed: `work_mem` 1GB, `temp_file_limit` 5GB, a disk check and the sampler. Full-scale estimates must derive from the measured peaks (README, "Mistakes made here").
 - **OPEN MAINTAINER DECISION (2026-12-06).** Choose one:
@@ -372,5 +393,5 @@ Figures are in the Decision Log.
 - **PostgreSQL ≥ 16 (settled, 2026-12-06).** Already required by existing migrations and queries (section 4.2).
 - **Open: 6HQ or 6H30** (raw :15/:45 edges; maintainer).
 - **Open: infra-owner flags.** Autovacuum reloptions on the rollup tables, and the WAL and backup volume the rollup tables add.
-- **Open: replication and data-only restore.** A data-only restore with `--disable-triggers` (or one that restores rollup data without maintenance), and logical-replication apply (which skips statement-level triggers; the initial table sync fires them), bypass maintenance; repair (section 4.5) runs afterwards. To be confirmed for the supported topologies.
+- **Open: replication and data-only restore.** A data-only restore with `--disable-triggers` (or one that restores rollup data without maintenance), and logical-replication apply (which skips statement-level triggers; the initial table sync fires them), bypass maintenance; the section 4.5 procedure applies (invalidate first, repair afterwards). To be confirmed for the supported topologies.
 - **Open: what the route shows while a provider is not ready.** The store returns a typed "not ready" result and runs no headroom statement; the rendering is #4894's DTO decision.
