@@ -36,6 +36,7 @@ type fakeQuiet struct {
 	noUser   bool
 	ctxErr   error
 	ctxReads int
+	ctxCtxs  []context.Context // the ctx of every GetSlackNotifyContext call, in order
 
 	deferCalls int
 	deferErr   error
@@ -52,8 +53,9 @@ type fakeQuiet struct {
 	anchoredErr error
 }
 
-func (f *fakeQuiet) GetSlackNotifyContext(context.Context, uuid.UUID) (store.GetSlackNotifyContextRow, error) {
+func (f *fakeQuiet) GetSlackNotifyContext(ctx context.Context, _ uuid.UUID) (store.GetSlackNotifyContextRow, error) {
 	f.ctxReads++
+	f.ctxCtxs = append(f.ctxCtxs, ctx)
 	switch {
 	case f.ctxErr != nil:
 		return store.GetSlackNotifyContextRow{}, f.ctxErr
