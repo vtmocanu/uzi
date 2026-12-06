@@ -5,7 +5,7 @@
 **Evidence**: the M1 prototype and every measurement below, `prds/4967-m0/README.md` (cited by section name).
 **Status**: Open — negative result: nothing measured in M1 meets the M1 decision rule (section 2); a miss of the unchanged #4894 live gate is predicted for admin 90d in Asia/Kolkata (+05:30), the only non-whole-hour zone timed (Asia/Kathmandu, +05:45, was checked for exactness only; no other non-whole-hour zone was run as a case zone); retention (b) fails. The provisional design (6HQ) is subject to an open maintainer decision (Decision Log). The PR carrying this PRD is non-closing: #4967 stays open as the tracking issue for that decision and the retention redesign.
 
-> **Negative result.** Nothing measured in M1 meets the M1 decision rule on both reads (c) and maintenance (b). Where it ran: read timings, exactness passes A and B and part C in the 0.5-scale database `proto`, except part C's C4 chunk replacement and the HOT / insert-cost diagnostic; the copy benchmark, the contended sub-runs, retention B, C4 and that diagnostic in the separate maintenance database `proto_maint` (120 users × (10 Claude tokens + 10 Codex accounts) = 1,200 identities per provider, 26 h of history; README, "C. Maintenance in the 0.5-scale compared database", the C4 row and the HOT diagnostic); D1b correctness at 0.02 scale. "Projected" means measured × 2 and only screens candidates. Nothing was measured at full scale. Section 4 is the best measured candidate. It is *provisional*: no migration lands until the open maintainer decision is taken and the section 6(a) full-scale run passes.
+> **Negative result.** Nothing measured in M1 meets the M1 decision rule on both reads (c) and maintenance (b). Where it ran: read timings, exactness passes A and B and part C in the 0.5-scale database `proto`, except part C's C4 chunk replacement and the HOT / insert-cost diagnostic; the copy benchmark, the contended sub-runs, retention B, C4 and that diagnostic in the separate maintenance database `proto_maint` (120 users × 10 identities per provider (10 Claude tokens, 10 Codex accounts) = 1,200 identities per provider, 26 h of history; README, "C. Maintenance in the 0.5-scale compared database", the C4 row and the HOT diagnostic); D1b correctness at 0.02 scale. "Projected" means measured × 2 and only screens candidates. Nothing was measured at full scale. Section 4 is the best measured candidate. It is *provisional*: no migration lands until the open maintainer decision is taken and the section 6(a) full-scale run passes.
 
 ## 1. Problem
 
@@ -205,7 +205,7 @@ Figures are in the Decision Log.
 - **Named failing tests** (each written red first):
   - maintenance disabled (triggers off) without repair;
   - a stale aggregate;
-  - premature readiness (flip before the pass ends, or without `VACUUM (ANALYZE)`). Observable, asserted before the `ready` compare-and-set commits: `pg_statistic_ext_data` rows exist for each rollup table's statistics object, and `pg_class.relallvisible > 0` on every non-empty rollup table;
+  - premature readiness (flip before the pass ends, or without `VACUUM (ANALYZE)`). Observable, asserted before the `ready` compare-and-set commits: statistics rows exist (via `pg_stats_ext`, readable by the table owner; `pg_statistic_ext_data` needs a superuser) for each rollup table's statistics object, and `pg_class.relallvisible > 0` on every non-empty rollup table;
   - a segmentation gap or overlap.
 - **Fixtures** exercise both segment kinds: rollup grains, and raw edges plus the grain containing `now`.
 - **Oracle differential.** The PR #4929 raw statements become the `_test.go` oracle. Each rewritten statement is compared with the oracle in one snapshot, on content and order. Cases include conversion cases and poison.
@@ -227,7 +227,7 @@ Figures are in the Decision Log.
   - drop the READ COMMITTED check;
   - take shared locks in the delete trigger;
   - skip the generation compare-and-set;
-  - flip `ready` before `VACUUM (ANALYZE)` (red on the premature-readiness observable: no `pg_statistic_ext_data` rows, or `relallvisible` 0 on a non-empty rollup table, before the compare-and-set commits);
+  - flip `ready` before `VACUUM (ANALYZE)` (red on the premature-readiness observable: no `pg_stats_ext` rows, or `relallvisible` 0 on a non-empty rollup table, before the compare-and-set commits);
   - shift the date_bin origin;
   - drop the segment-array assertion;
   - drop a pin from 4.4.
