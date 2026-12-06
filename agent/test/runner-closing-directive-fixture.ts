@@ -9,13 +9,14 @@ import type { Readable } from "node:stream";
 import type { RunContext } from "../src/executor.js";
 import type { RunRunner } from "../src/runner.js";
 import { api, client, fakeGitHub, fakeGitlab, git, gitlabClaim, runnerWith } from "./runner-harness.js";
+import { hermeticGitEnv } from "./helpers.js";
 import { followSuccessfulPush } from "./publication-fixture.js";
 import type { CodexExecutionSafety } from "../src/harness.js";
 import type { Logger } from "../src/log.js";
 
 export const TICK_MS = 424_242;
 export const INTERVAL_MS = 1_000;
-export const ENV = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
+export const ENV = { ...hermeticGitEnv(), GIT_TERMINAL_PROMPT: "0" };
 export const IDENT = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
 
 export function gitIn(dir: string, args: string[], extraEnv: Record<string, string> = {}): string {
@@ -31,20 +32,12 @@ export function commitMsg(tree: string, file: string, msg: string): string {
   return gitIn(tree, ["rev-parse", "HEAD"]);
 }
 
-export const amend = (tree: string, msg: string): string => {
-  gitIn(tree, [...IDENT, "commit", "-q", "--amend", "--only", "-m", msg]);
-  return gitIn(tree, ["rev-parse", "HEAD"]);
-};
-
 export type Flight = Record<string, unknown> & {
   runId: string;
   barePath: string;
   batcher: { flush: () => Promise<void> };
   steering: { markCancelled: () => void };
-  closingDirective: {
-    attempts: number; released: Set<string>; heldPublishes: number; heldSince?: number; trigger?: { shas: string[] };
-    uploadedTips: string[]; uploadOverflow: boolean; snapshot?: { has: (s: string) => boolean };
-  };
+  closingNoticeKeys?: Set<string>;
 };
 export type Decision = { action: string; followUp?: string };
 

@@ -1,17 +1,18 @@
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { makeFixture, type Fixture } from "./fixture-repo.js";
-import { nullLogger, testGitCacheOptions } from "./helpers.js";
+import { hermeticGitEnv, nullLogger, testGitCacheOptions } from "./helpers.js";
 import { GitCache } from "../src/git.js";
 import { GitBoundaryAbortError } from "../src/checkpoint-stop.js";
 
-// issue #5042 — the closing-directive reader, the unpublished-range proof, the rewrite-range
-// helper and the commit object snapshot, over REAL repos.
+// issue #5042 — the closing-directive reader and the pack floor, over REAL repos.
 
-const ENV = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
+const ENV = { ...hermeticGitEnv(), GIT_TERMINAL_PROMPT: "0" };
 const IDENT = ["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false"];
 const FAR = () => Date.now() + 60_000;
 
@@ -149,79 +150,6 @@ describe("closingScanMessages", () => {
   });
 });
 
-describe("closingRewriteRange", () => {
-  const budget = () => ({ deadlineAt: FAR() });
-
-  it("is tip-only when the only hit is the tip", async () => {
-    const [, , c] = threeCommits() as [string, string, string];
-    const { bare, tip } = await bareWith("work");
-    assert.deepStrictEqual(await gc.closingRewriteRange(bare, tip, [c], budget()), { shape: "tip", base: git(bare, "rev-parse", `${c}^`), commits: [c] });
-  });
-
-  it("is linear from the octopus merge base of the hits' first parents, oldest first", async () => {
-    const [a, b, c] = threeCommits() as [string, string, string];
-    const { bare, tip } = await bareWith("work");
-    const main = git(bare, "rev-parse", "refs/remotes/origin/main");
-    const out = await gc.closingRewriteRange(bare, tip, [a, c], budget());
-    assert.deepStrictEqual(out, { shape: "linear", base: main, commits: [a, b, c] });
-  });
-
-  it("rejects a root commit hit, a merge in the range and a hit outside the range", async () => {
-    git(fx.originPath, "checkout", "--orphan", "rooty");
-    git(fx.originPath, "rm", "-rf", "-q", ".");
-    const root = commit(fx.originPath, "r.txt", "root Closes #7");
-    commit(fx.originPath, "r2.txt", "second");
-    git(fx.originPath, "checkout", "main");
-    const r = await bareWith("rooty");
-    assert.deepStrictEqual(await gc.closingRewriteRange(r.bare, r.tip, [root], budget()), { shape: "unsupported" });
-
-    git(fx.originPath, "checkout", "-b", "m1", "main");
-    const h = commit(fx.originPath, "h.txt", "hit Closes #7");
-    git(fx.originPath, "checkout", "-b", "side", "main");
-    commit(fx.originPath, "s.txt", "side");
-    git(fx.originPath, "checkout", "m1");
-    git(fx.originPath, ...IDENT, "merge", "--no-ff", "-m", "merge side", "side");
-    git(fx.originPath, "checkout", "main");
-    const m = await bareWith("m1");
-    execFileSync("git", ["-C", m.bare, "fetch", "--refmap=", "origin", "+refs/heads/side:refs/uzi-test/side"], { env: ENV });
-    assert.deepStrictEqual(await gc.closingRewriteRange(m.bare, m.tip, [h, m.tip], budget()), { shape: "unsupported" });
-
-    const main = git(m.bare, "rev-parse", "refs/remotes/origin/main");
-    assert.deepStrictEqual(await gc.closingRewriteRange(m.bare, m.tip, [h, main], budget()), { shape: "unsupported" });
-  });
-});
-
-describe("closingRewriteRange tip shape", () => {
-  const budget = () => ({ deadlineAt: FAR() });
-
-  it("is unsupported for a root tip and for a merge tip", async () => {
-    git(fx.originPath, "checkout", "--orphan", "rooty");
-    git(fx.originPath, "rm", "-rf", "-q", ".");
-    const root = commit(fx.originPath, "r.txt", "root Closes #7");
-    git(fx.originPath, "checkout", "-b", "mrg", "main");
-    commit(fx.originPath, "h.txt", "side one");
-    git(fx.originPath, "checkout", "-b", "side", "main");
-    commit(fx.originPath, "s.txt", "side two");
-    git(fx.originPath, "checkout", "mrg");
-    git(fx.originPath, ...IDENT, "merge", "--no-ff", "-m", "merge Closes #7", "side");
-    git(fx.originPath, "checkout", "main");
-    const r = await bareWith("rooty");
-    assert.strictEqual(r.tip, root);
-    assert.deepStrictEqual(await gc.closingRewriteRange(r.bare, r.tip, [root], budget()), { shape: "unsupported" });
-    const m = await bareWith("mrg");
-    assert.deepStrictEqual(await gc.closingRewriteRange(m.bare, m.tip, [m.tip], budget()), { shape: "unsupported" });
-  });
-
-  it("the tip shape's parent read is budgeted: null past the deadline, an abort is rethrown", async () => {
-    const [, , c] = threeCommits() as [string, string, string];
-    const { bare, tip } = await bareWith("work");
-    assert.strictEqual(await gc.closingRewriteRange(bare, tip, [c], { deadlineAt: Date.now() - 1 }), null);
-    const ctl = new AbortController();
-    ctl.abort(new Error("stop tip"));
-    await assert.rejects(gc.closingRewriteRange(bare, tip, [c], { deadlineAt: FAR(), signal: ctl.signal }), /stop tip/);
-  });
-});
-
 /** An error the checkpoint boundary classifies as a failure to preserve (no aborted signal anywhere). */
 function boundaryError(kind: "hard" | "unsafe_cleanup" | "soft"): Error {
   return Object.assign(new Error(`boundary ${kind}`), { checkpointBoundary: kind });
@@ -252,28 +180,6 @@ describe("checkpoint-boundary errors are rethrown, never folded into a null or a
       }
     });
 
-    it(`closingRewriteRange (${kind}): at the parents read, the merge-base and the listing`, async () => {
-      const [a, , c] = threeCommits() as [string, string, string];
-      const { bare, tip } = await bareWith("work");
-      for (const needle of ["--parents", "merge-base", "--reverse"]) {
-        const gcN = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions());
-        failGitWhen(gcN, needle, boundaryError(kind));
-        await assert.rejects(gcN.closingRewriteRange(bare, tip, [a, c], budget()), /boundary/, needle);
-      }
-    });
-
-    it(`unpublishedRangeProof (${kind}): at the tip resolution and at the listing`, async () => {
-      const [a, b, c] = threeCommits() as [string, string, string];
-      const { bare, tip } = await bareWith("work");
-      const base = git(bare, "rev-parse", "refs/remotes/origin/main");
-      for (const needle of ["rev-parse", "rev-list"]) {
-        const gcN = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions());
-        failGitWhen(gcN, needle, boundaryError(kind));
-        await assert.rejects(gcN.unpublishedRangeProof(bare, { tip, base, expected: [a, b, c], uploadedTips: [b],
-          excludeRefs: ["refs/uzi-owed/r1/*"], runId: "r1", deadlineAt: FAR() }), /boundary/, needle);
-      }
-    });
-
     it(`packFloorFor (${kind}) rethrows`, async () => {
       threeCommits();
       const { bare, tip } = await bareWith("work");
@@ -282,10 +188,9 @@ describe("checkpoint-boundary errors are rethrown, never folded into a null or a
     });
   }
 
-  it("a GitBoundaryAbortError (the real hard class) is rethrown by all four readers", async () => {
-    const [a, b, c] = threeCommits() as [string, string, string];
+  it("a GitBoundaryAbortError (the real hard class) is rethrown by both readers", async () => {
+    threeCommits();
     const { bare, tip } = await bareWith("work");
-    const base = git(bare, "rev-parse", "refs/remotes/origin/main");
     const hard = () => new GitBoundaryAbortError("checkpoint authority revoked");
     const mk = (needle: string) => {
       const g = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions());
@@ -293,22 +198,14 @@ describe("checkpoint-boundary errors are rethrown, never folded into a null or a
       return g;
     };
     await assert.rejects(mk("log").closingScanMessages(bare, tip, [], budget()), GitBoundaryAbortError);
-    await assert.rejects(mk("--parents").closingRewriteRange(bare, tip, [a, c], budget()), GitBoundaryAbortError);
-    await assert.rejects(mk("rev-list").unpublishedRangeProof(bare, { tip, base, expected: [a, b, c], uploadedTips: [],
-      excludeRefs: ["refs/uzi-owed/r1/*"], runId: "r1", deadlineAt: FAR() }), GitBoundaryAbortError);
     await assert.rejects(mk("rev-parse").packFloorFor(bare, "work", tip, budget()), GitBoundaryAbortError);
   });
 
-  it("an ordinary git failure is still null / unverifiable (not a rethrow)", async () => {
-    const [a, b, c] = threeCommits() as [string, string, string];
+  it("an ordinary git failure is still null (not a rethrow)", async () => {
+    threeCommits();
     const { bare, tip } = await bareWith("work");
-    const base = git(bare, "rev-parse", "refs/remotes/origin/main");
     failGitWhen(gc, "log", new Error("plain failure"));
     assert.strictEqual(await gc.closingScanMessages(bare, tip, [], budget()), null);
-    const g2 = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions());
-    failGitWhen(g2, "rev-list", new Error("plain failure"));
-    assert.deepStrictEqual(await g2.unpublishedRangeProof(bare, { tip, base, expected: [a, b, c], uploadedTips: [],
-      excludeRefs: ["refs/uzi-owed/r1/*"], runId: "r1", deadlineAt: FAR() }), { ok: false, reason: "unverifiable" });
   });
 });
 
@@ -365,123 +262,50 @@ describe("closingScanMessages / packFloorFor bound every git read by the deadlin
   });
 });
 
-describe("unpublishedRangeProof", () => {
-  // The test bare mirrors origin's `work` branch (as the tracking ref the caller excludes in prod).
-  const EXCL = ["refs/uzi-owed/r1/*"];
-
-  async function setup() {
-    const [a, b, c] = threeCommits() as [string, string, string];
-    const { bare, tip } = await bareWith("work");
-    // Only the run-scoped mirror holds the range: the clone's own copies of `work` are not excludable.
-    for (const ref of ["refs/remotes/origin/work", "refs/heads/work"]) git(bare, "update-ref", "-d", ref);
-    const base = git(bare, "rev-parse", "refs/remotes/origin/main");
-    return { a, b, c, bare, tip, base };
-  }
-  const prove = (bare: string, o: { tip: string; base: string; expected: string[]; uploadedTips?: string[]; bridgeFloor?: string; excludeRefs?: string[]; trackingRef?: string }) =>
-    gc.unpublishedRangeProof(bare, { uploadedTips: [], excludeRefs: EXCL, runId: "r1", deadlineAt: FAR(), ...o });
-
-  it("passes when nothing outside the excluded refs holds the range", async () => {
-    const s = await setup();
-    assert.deepStrictEqual(await prove(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c] }), { ok: true });
-  });
-
-  it("fails with `uploaded` when an uploaded tip covers part of the range", async () => {
-    const s = await setup();
-    assert.deepStrictEqual(await prove(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c], uploadedTips: [s.b] }),
-      { ok: false, reason: "uploaded" });
-  });
-
-  it("fails when another ref (not excluded) contains the commit", async () => {
-    const s = await setup();
-    git(s.bare, "update-ref", "refs/uzi-coverage/r1/elsewhere", s.b);
-    assert.deepStrictEqual(await prove(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c] }), { ok: false, reason: "uploaded" });
-    // An excluded per-run pattern for that ref makes it invisible again.
-    assert.deepStrictEqual(await prove(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c], excludeRefs: [...EXCL, "refs/uzi-coverage/r1/*"] }),
-      { ok: true });
-  });
-
-  it("fails closed when an uploaded tip or the bridge floor does not resolve", async () => {
-    const s = await setup();
-    const base = { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c] };
-    assert.deepStrictEqual(await prove(s.bare, { ...base, uploadedTips: ["e".repeat(40)] }), { ok: false, reason: "uploaded" });
-    assert.deepStrictEqual(await prove(s.bare, { ...base, bridgeFloor: "e".repeat(40) }), { ok: false, reason: "uploaded" });
-  });
-
-  it("fails closed on an exclude pattern that is not the tracking ref or this run's per-run shape", async () => {
-    const s = await setup();
-    git(s.bare, "update-ref", "refs/heads/elsewhere", s.b);
-    const base = { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c] };
-    for (const bad of ["refs/heads/elsewhere", "refs/heads/*", "refs/*", "refs/uzi-*", "refs/uzi-owed/r1/../heads/*", "refs/uzi-x y", "*",
-      "refs/uzi-checkpoints/*", "refs/uzi-owed/other/*", "refs/uzi-held/x", "refs/uzi-owed/r1/x", "refs/uzi-cross-check/r1/*", "refs/uzi-owed/r1/*/*"]) {
-      assert.deepStrictEqual(await prove(s.bare, { ...base, excludeRefs: [...EXCL, bad] }), { ok: false, reason: "unverifiable" }, bad);
+describe("ambient git location variables", () => {
+  // The child runs this very file with GIT_DIR and GIT_INDEX_FILE aimed at a decoy repo. Every git call of the
+  // tests and of the code under test must ignore them: the decoy's HEAD, index bytes and refs stay as they were.
+  it("a fresh run of this file under a decoy GIT_DIR and GIT_INDEX_FILE exits 0 and leaves the decoy untouched", {
+    skip: process.env.UZI_DECOY_CHILD === "1" ? "the child run skips the spawning test" : false,
+    timeout: 300_000,
+  }, async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "decoy-"));
+    try {
+      const decoy = path.join(root, "decoy");
+      fs.mkdirSync(decoy);
+      git(decoy, "init", "-q", "-b", "main");
+      commit(decoy, "d.txt", "decoy one");
+      git(decoy, "branch", "keep");
+      const gitDir = path.join(decoy, ".git");
+      const indexFile = path.join(gitDir, "index");
+      const snapshot = () => ({
+        head: fs.readFileSync(path.join(gitDir, "HEAD"), "utf8"),
+        index: fs.readFileSync(indexFile).toString("hex"),
+        refs: git(decoy, "for-each-ref", "--format=%(refname) %(objectname)"),
+      });
+      const before = snapshot();
+      const childTmp = path.join(root, "tmp");
+      fs.mkdirSync(childTmp);
+      const testFile = fileURLToPath(new URL("./git-closing-scan-messages.test.ts", import.meta.url));
+      // A child `node --test` that inherits the parent runner's context runs inline and reports nothing of its own.
+      const childEnv: NodeJS.ProcessEnv = { ...hermeticGitEnv(), GIT_DIR: gitDir, GIT_INDEX_FILE: indexFile, UZI_DECOY_CHILD: "1", TMPDIR: childTmp };
+      delete childEnv.NODE_TEST_CONTEXT;
+      const { code, output } = await new Promise<{ code: number | null; output: string }>((resolve) => {
+        execFile("node", ["--import", "tsx", "--test", "--test-timeout=120000", testFile], {
+          cwd: path.dirname(path.dirname(testFile)),
+          env: childEnv,
+          maxBuffer: 64 * 1024 * 1024,
+        }, (err, stdout, stderr) => {
+          const exit = err === null ? 0 : (err as { code?: number | string }).code;
+          resolve({ code: typeof exit === "number" ? exit : null, output: `${stdout}\n${stderr}`.slice(-4000) });
+        });
+      });
+      assert.match(output, /(?:ℹ|#) pass [1-9]\d*/, "the child ran the file's tests");
+      assert.match(output, /(?:ℹ|#) fail 0/, output);
+      assert.strictEqual(code, 0, output);
+      assert.deepStrictEqual(snapshot(), before);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
     }
-    // The caller's own tracking ref is allowed by exact match only.
-    git(s.bare, "update-ref", "-d", "refs/heads/elsewhere");
-    git(s.bare, "update-ref", "refs/heads/work", s.c);
-    assert.deepStrictEqual(await prove(s.bare, { ...base, excludeRefs: [...EXCL, "refs/heads/work"] }), { ok: false, reason: "unverifiable" });
-    assert.deepStrictEqual(await prove(s.bare, { ...base, excludeRefs: [...EXCL, "refs/heads/work"], trackingRef: "refs/heads/work" }), { ok: true });
-  });
-
-  it("accepts the runner's real per-run exclude shapes", async () => {
-    const s = await setup();
-    const shapes = ["owed", "recovery-episode", "recovery-pin", "coverage", "settle", "archive", "incoming"]
-      .map((ns) => `refs/uzi-${ns}/r1/*`).concat("refs/uzi-cross-check/r1");
-    assert.deepStrictEqual(await prove(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c], excludeRefs: [...EXCL, ...shapes] }), { ok: true });
-  });
-
-  it("names `bridge_retained` when only the bridge floor holds the commits back", async () => {
-    const s = await setup();
-    assert.deepStrictEqual(await prove(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c], bridgeFloor: s.b }),
-      { ok: false, reason: "bridge_retained" });
-  });
-
-  it("is unverifiable when the deadline has passed", async () => {
-    const s = await setup();
-    assert.deepStrictEqual(await gc.unpublishedRangeProof(s.bare, { tip: s.tip, base: s.base, expected: [s.a, s.b, s.c],
-      uploadedTips: [], excludeRefs: EXCL, runId: "r1", deadlineAt: Date.now() - 1 }), { ok: false, reason: "unverifiable" });
-  });
-});
-
-describe("commitObjectSnapshot", () => {
-  it("indexes the clone's commits, including alternates", async () => {
-    const [a, , c] = threeCommits() as [string, string, string];
-    const parent = path.join(fx.dataDir, "snap-parent");
-    execFileSync("git", ["clone", "-q", "-b", "work", fx.originPath, parent], { env: ENV });
-    const child = path.join(fx.dataDir, "snap-child");
-    execFileSync("git", ["clone", "-q", "--shared", "--no-checkout", parent, child], { env: ENV });
-    const own = git(child, "rev-parse", "HEAD");
-    // A commit that exists only in the child's own object database.
-    git(child, "checkout", "-q", "-b", "mine");
-    const mine = commit(child, "m.txt", "child only");
-    const idx = await gc.commitObjectSnapshot(child);
-    assert.ok(idx);
-    assert.ok(idx.has(a) && idx.has(c) && idx.has(own) && idx.has(mine), "own and alternate commits are present");
-    assert.ok(!idx.has("a".repeat(40)));
-    assert.ok(!idx.has("not-hex"));
-    assert.ok(idx.size >= 4);
-    // A tree object is not a commit.
-    assert.ok(!idx.has(git(child, "rev-parse", "HEAD^{tree}")));
-  });
-
-  it("the type-annotated fallback (git without cat-file --filter) yields the same commit index and no tree or blob", async () => {
-    const [a, , c] = threeCommits() as [string, string, string];
-    const parent = path.join(fx.dataDir, "snap-fb-parent");
-    execFileSync("git", ["clone", "-q", "-b", "work", fx.originPath, parent], { env: ENV });
-    const child = path.join(fx.dataDir, "snap-fb-child");
-    execFileSync("git", ["clone", "-q", "--shared", "--no-checkout", parent, child], { env: ENV });
-    git(child, "checkout", "-q", "-b", "mine");
-    const mine = commit(child, "m.txt", "child only");
-    const filtered = await gc.commitObjectSnapshot(child);
-    const fallback = await gc.commitObjectSnapshot(child, { skipFilterForm: true });
-    assert.ok(filtered && fallback);
-    assert.strictEqual(fallback.size, filtered.size);
-    assert.ok(fallback.has(a) && fallback.has(c) && fallback.has(mine));
-    assert.ok(!fallback.has(git(child, "rev-parse", "HEAD^{tree}")));
-    assert.ok(!fallback.has(git(child, "rev-parse", "HEAD:m.txt")), "a blob is not a commit");
-    assert.strictEqual(await gc.commitObjectSnapshot(path.join(fx.dataDir, "no-such-clone"), { skipFilterForm: true }), null);
-  });
-
-  it("returns null when git fails", async () => {
-    assert.strictEqual(await gc.commitObjectSnapshot(path.join(fx.dataDir, "no-such-clone")), null);
   });
 });
