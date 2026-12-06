@@ -973,7 +973,8 @@ describe("retained all-legacy cohort claims (issue #5053)", () => {
   });
 
   it("a settled capture makes the next sweep skip even the bare lookup", async () => {
-    const h = await harness({ authority: "full", now: () => 5_000_000 });
+    let now = 5_000_000;
+    const h = await harness({ authority: "full", now: () => now });
     try {
       const rec = await h.uploaded(false);
       const withReceipt = await h.receipted(rec);
@@ -982,9 +983,29 @@ describe("retained all-legacy cohort claims (issue #5053)", () => {
       await h.coordinator.resumePending(undefined, [withReceipt]);
       assert.equal(h.state.proveCalls.length, 1);
       assert.equal(bare.calls, 1);
+      // Past the hour, so only the settled answer (not the throttle) can stop the second sweep's lookup.
+      now += HOUR + 1;
       await h.coordinator.resumePending(undefined, [withReceipt]);
       assert.equal(h.state.proveCalls.length, 1, "a settled capture is never claimed again");
       assert.equal(bare.calls, 1, "and its sweep makes no bare lookup");
+    } finally { await h.close(); }
+  });
+
+  it("stamping a claim prunes dispatch stamps older than the hour", async () => {
+    let now = 5_000_000;
+    const h = await harness({ authority: "full", now: () => now });
+    try {
+      const rec = await h.uploaded(false);
+      const withReceipt = await h.receipted(rec);
+      h.state.prove = async () => ({ capture_id: "", outcome: "retained", reason: "ancestry_unknown" });
+      const stamps = (h.coordinator as unknown as { redundancyRetainedDispatchAt: Map<string, number> }).redundancyRetainedDispatchAt;
+      stamps.set("stale-capture", now - HOUR - 1);
+      stamps.set("fresh-capture", now - 1);
+      await h.coordinator.resumePending(undefined, [withReceipt]);
+      assert.equal(h.state.proveCalls.length, 1);
+      assert.equal(stamps.has("stale-capture"), false, "an entry past the hour is pruned at the next stamp");
+      assert.equal(stamps.get("fresh-capture"), now - 1, "an entry inside the hour is kept");
+      assert.equal(stamps.get(rec.archive.serverCaptureId!), now, "the dispatched capture is stamped");
     } finally { await h.close(); }
   });
 
