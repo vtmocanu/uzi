@@ -90,11 +90,14 @@ func TestRunRefEmptyTitleIsJustTheReference(t *testing.T) {
 func TestRunRefHostileRepoAndTitleAreInertAndScrubbed(t *testing.T) {
 	secret := "sk-" + "ant-" + "abc123DEF"
 	repo := "org/*bold*<@U123>"
-	title := "<!here> <https://evil|x> & first\nsecond " + secret
+	title := "<!here> <https://evil|x> & :tada: first\nsecond " + secret
 	call, blks := runRefPost(t, &fakeNotifStore{rc: runRefRow(repo, title)}, runRefEvent())
 
 	plain := runRefPlain(t, blks)
-	for _, want := range []string{"*bold*", "<@U123>", "<!here>", "<https://evil|x>", "&", "first second"} {
+	if obj := blks[1].(*slack.ContextBlock).ContextElements.Elements[0].(*slack.TextBlockObject); obj.Emoji == nil || *obj.Emoji {
+		t.Fatalf("plain_text Emoji = %v, want an explicit false so :tada: stays literal", obj.Emoji)
+	}
+	for _, want := range []string{"*bold*", "<@U123>", "<!here>", "<https://evil|x>", "&", ":tada:", "first second"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("plain_text %q lost %q: it is shown literally", plain, want)
 		}

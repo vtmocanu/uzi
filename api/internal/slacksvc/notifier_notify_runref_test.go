@@ -83,7 +83,11 @@ func TestRunRefExpiredLookupPostsTodaysBytesOnTheDrainsContext(t *testing.T) {
 	e := newRunRefEnv()
 	e.n.judgeLabelTimeout = 20 * time.Millisecond
 	e.fs.rcHook = func(ctx context.Context, _ uuid.UUID) (store.GetSlackRunContextRow, error) {
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+			t.Error("lookup ctx has no deadline")
+		}
 		return e.fs.rc, nil // a row that arrives after the deadline is not used
 	}
 	parent := context.WithValue(context.Background(), runRefCtxKey{}, "drain")
@@ -252,6 +256,28 @@ func TestRunRefRoutingChangedDuringTheLookup(t *testing.T) {
 			t.Fatalf("posts %d suppressed %+v, want none and one preference settle", len(e.fp.blocks), e.pf.suppressed)
 		}
 	})
+}
+
+// The fresh view read after the lookup runs on the drain's ctx, not the lookup's bounded child.
+func TestRunRefFreshViewReadUsesTheDrainsContext(t *testing.T) {
+	q := newQuietRun(t, parityCard, quietContext(false), quietMidday)
+	parent := context.WithValue(context.Background(), runRefCtxKey{}, "drain")
+	id := uuid.New()
+	ev := notifyEvent{userID: parityUser, title: "Run review ready", kind: "judge_review", notificationID: id, deliveryID: id, runID: q.id}
+
+	q.n.handleNotify(parent, ev)
+
+	if len(q.ls.rcAsked) != 1 {
+		t.Fatalf("lookups = %d, want 1", len(q.ls.rcAsked))
+	}
+	if len(q.fq.ctxCtxs) < 2 {
+		t.Fatalf("view reads = %d, want one before and one after the lookup", len(q.fq.ctxCtxs))
+	}
+	for i, c := range q.fq.ctxCtxs {
+		if c != parent {
+			t.Fatalf("view read %d did not use the drain's ctx", i)
+		}
+	}
 }
 
 // A notification already routed away before the lookup never makes it.
