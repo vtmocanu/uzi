@@ -64,8 +64,9 @@ const (
 )
 
 // runRefUnchanged asserts the title section (block 0) and the facts context block are what the
-// notifier posted before the label existed, and that neither carries the reference.
-func runRefUnchanged(t *testing.T, blks []slack.Block, ref string) {
+// notifier posted before the label existed (exact text, so neither carries the reference), and that
+// the title section has no fields or accessory a label could leak into.
+func runRefUnchanged(t *testing.T, blks []slack.Block) {
 	t.Helper()
 	if len(blks) == 0 {
 		t.Fatal("no blocks")
@@ -73,6 +74,9 @@ func runRefUnchanged(t *testing.T, blks []slack.Block, ref string) {
 	sb, ok := blks[0].(*slack.SectionBlock)
 	if !ok || sb.Text == nil || sb.Text.Type != slack.MarkdownType || sb.Text.Text != runRefTitleText {
 		t.Fatalf("block 0 = %#v, want the mrkdwn title section %q", blks[0], runRefTitleText)
+	}
+	if len(sb.Fields) != 0 || sb.Accessory != nil {
+		t.Fatalf("title section carries fields %#v / accessory %#v, want none", sb.Fields, sb.Accessory)
 	}
 	for _, b := range blks {
 		cb, ok := b.(*slack.ContextBlock)
@@ -85,9 +89,6 @@ func runRefUnchanged(t *testing.T, blks []slack.Block, ref string) {
 		to, ok := cb.ContextElements.Elements[0].(*slack.TextBlockObject)
 		if !ok || to.Type != slack.MarkdownType || to.Text != runRefFactsText {
 			t.Fatalf("facts element = %#v, want mrkdwn %q", cb.ContextElements.Elements[0], runRefFactsText)
-		}
-		if strings.Contains(to.Text, ref) {
-			t.Fatalf("facts %q carries the reference %q", to.Text, ref)
 		}
 		return
 	}
@@ -116,7 +117,7 @@ func TestRunRefOwnedRunIsNamedInBothRenders(t *testing.T) {
 	if got := runRefPlain(t, blks); got != "org/repo#42 Fix the thing" {
 		t.Fatalf("label = %q", got)
 	}
-	runRefUnchanged(t, blks, "org/repo#42")
+	runRefUnchanged(t, blks)
 	const prefix = "Run review ready · org/repo#42 Fix the thing — "
 	if !strings.HasPrefix(call.fallback, prefix) {
 		t.Fatalf("fallback = %q, want prefix %q", call.fallback, prefix)
@@ -128,7 +129,7 @@ func TestRunRefEmptyTitleIsJustTheReference(t *testing.T) {
 	if got := runRefPlain(t, blks); got != "org/repo#42" {
 		t.Fatalf("label = %q, want org/repo#42", got)
 	}
-	runRefUnchanged(t, blks, "org/repo#42")
+	runRefUnchanged(t, blks)
 }
 
 func TestRunRefHostileRepoAndTitleAreInertAndScrubbed(t *testing.T) {
@@ -170,7 +171,7 @@ func TestRunRefHostileRepoAndTitleAreInertAndScrubbed(t *testing.T) {
 	if call.fallback != wantHostileFallback {
 		t.Fatalf("fallback = %q, want %q", call.fallback, wantHostileFallback)
 	}
-	runRefUnchanged(t, blks, "org/")
+	runRefUnchanged(t, blks)
 }
 
 func TestRunRefLongMultibyteTitleIsBoundedInBothRenders(t *testing.T) {
@@ -186,7 +187,7 @@ func TestRunRefLongMultibyteTitleIsBoundedInBothRenders(t *testing.T) {
 	if want := "Run review ready · org/repo#42 " + bounded + " — "; !strings.HasPrefix(call.fallback, want) {
 		t.Fatalf("fallback = %q, want prefix %q", call.fallback, want)
 	}
-	runRefUnchanged(t, blks, "org/repo#42")
+	runRefUnchanged(t, blks)
 }
 
 // TestRunRefFallsBackToTheUnlabelledRender pins the bytes a judge review (or any other kind) posts
