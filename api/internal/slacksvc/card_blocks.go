@@ -349,14 +349,12 @@ func detailElements(v cardView) []slack.MixedElement {
 func budgetText(v cardView) string {
 	switch {
 	case v.BudgetUsedMin != nil && v.BudgetTotalMin != nil:
-		return fmt.Sprintf("%s of %s budget used", budgetMinutes(*v.BudgetUsedMin), budgetMinutes(*v.BudgetTotalMin))
+		return fmt.Sprintf("%s of %s budget used", budgetDuration(time.Duration(*v.BudgetUsedMin)*time.Minute), budgetDuration(time.Duration(*v.BudgetTotalMin)*time.Minute))
 	case v.BudgetUsedMin != nil:
-		return budgetMinutes(*v.BudgetUsedMin) + " used"
+		return budgetDuration(time.Duration(*v.BudgetUsedMin)*time.Minute) + " used"
 	}
 	return ""
 }
-
-func budgetMinutes(m int) string { return budgetDuration(time.Duration(m) * time.Minute) }
 
 // budgetDuration renders a budget span in the web's budget vocabulary
 // (web/src/lib/budget.ts formatBudgetDuration): at most two units, a space between them, a zero
