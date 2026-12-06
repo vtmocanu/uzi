@@ -8,7 +8,8 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { makeFixture, type Fixture } from "./fixture-repo.js";
-import { nullLogger, testGitCacheOptions, noProofReseed } from "./helpers.js";
+import { nullLogger, recordingLogger, testGitCacheOptions, noProofReseed } from "./helpers.js";
+import { MaintenanceBudget } from "../src/maintenance-budget.js";
 import { GitCache, type FetchAgentBranchOptions, type OwedCandidate, type PositiveOwedCandidateContext, type RecoveryCoverageClaim } from "../src/git.js";
 import { RecoveryCoordinator, canonicalJson, type RecoveryRecord } from "../src/recovery.js";
 import type { CompletedPublicationReceipt, RecoveryArchiveRedundancyRequest, RecoveryArchiveRedundancyResponse } from "../src/protocol.js";
@@ -306,7 +307,9 @@ async function bounded<T>(work: Promise<T>, event: string): Promise<T> {
 
 async function harness(opts: { features?: string[]; redundancyTimer?: (fire: () => void, ms: number) => () => void;
   onCompletionSourceForgotten?: () => void;
-  onCompletionGenerationForgotten?: (runId: string, generation: number) => void } = {}) {
+  onCompletionGenerationForgotten?: (runId: string, generation: number) => void;
+  /** Production wires an authority scope; `full` carries a retirement scope whose `inspect` must never be reached. */
+  authority?: "full" | "no-retirement"; now?: () => number; log?: ReturnType<typeof nullLogger> } = {}) {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "redundancy-"));
   await fsp.chmod(root, 0o700);
   const runId = "22222222-2222-4222-8222-222222222222";
@@ -320,6 +323,7 @@ async function harness(opts: { features?: string[]; redundancyTimer?: (fire: () 
     cleanupCalls: 0,
     pendingReport: false,
     executing: false,
+    inspectCalls: 0,
     claimResult: "ok" as "ok" | "none" | "throw" | "hang",
     claimReads: [] as Array<Record<string, unknown>>,
     claimStarted: undefined as (() => void) | undefined,
@@ -393,7 +397,17 @@ async function harness(opts: { features?: string[]; redundancyTimer?: (fire: () 
         chunkCount: 1, prerequisiteShas: [], selfContained: true, alreadyPublished: false };
     },
   };
+  const authority = opts.authority === undefined ? undefined : {
+    withTransaction: async (fn: (tx: never) => Promise<unknown>) => fn(undefined as never),
+    ...(opts.authority === "no-retirement" ? {} : { retirement: {
+      inspect: async () => { state.inspectCalls++; throw new Error("authority inspect must not run for a legacy source"); },
+      enter: async () => { throw new Error("authority enter must not run"); },
+    } }),
+  };
+  const hooks = { ...(opts.redundancyTimer === undefined ? {} : { redundancyTimer: opts.redundancyTimer }),
+    ...(opts.now === undefined ? {} : { now: opts.now }) };
   const wiring = {
+    readCompletionSourceFence: async () => undefined,
     cleanupRecoveryGeneration: async (...args: unknown[]) => {
       state.cleanupCalls++;
       return args[7] === "completion-check" ? "verified" : state.cleanup;
@@ -408,13 +422,14 @@ async function harness(opts: { features?: string[]; redundancyTimer?: (fire: () 
     },
   };
   const make = () => new RecoveryCoordinator({ ...NO_SCAN_NEEDLES,
-    recoveryRoot: path.join(root, "journal"), workerToken: TOKEN, log: nullLogger(), client: client as never, git: git as never,
+    recoveryRoot: path.join(root, "journal"), workerToken: TOKEN, log: opts.log ?? nullLogger(), client: client as never, git: git as never,
+    ...(authority === undefined ? {} : { authority: authority as never }),
     withCompletionSourceBoundary: async (_s, action) => { await action(() => true); return "passed"; },
     onCompletionSourceForgotten: opts.onCompletionSourceForgotten,
     onCompletionGenerationForgotten: opts.onCompletionGenerationForgotten,
     pendingGenerationReport: () => state.pendingReport,
     isExecuting: () => state.executing,
-    ...(opts.redundancyTimer === undefined ? {} : { testHooks: { redundancyTimer: opts.redundancyTimer } }),
+    ...(Object.keys(hooks).length === 0 ? {} : { testHooks: hooks }),
   });
   const coordinator = make();
   /** The cleanup journal lock is free iff an unrelated call that takes it finishes at once. */
@@ -760,6 +775,278 @@ describe("RecoveryCoordinator redundancy claims", () => {
     }
     it("an error is transient and is claimed again", async () => {
       assert.equal(await twice(new Error("boom")), 2);
+    });
+  });
+});
+
+// Issue #5053: with an authority scope (every production worker) a legacy, unversioned completion source
+// verifies as `invalid`, which used to end the sweep before any redundancy claim was built.
+describe("retained all-legacy cohort claims (issue #5053)", () => {
+  type Mutable = { resolveRecoveryBareDir?: () => Promise<string>; readCompletionSourceFence?: unknown };
+  const SECOND = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const HOUR = 3_600_000;
+  const redriveOutcome = (lines: unknown[]) => (lines as Array<Record<string, unknown>>).find(l =>
+    l.msg === "recovery: re-drive exit" && l.reason === "completion_retirement");
+  /** A strictly shaped (uncertified) V2 source over the legacy core: the journal keeps it, the authority would verify it. */
+  const v2Of = (legacy: NonNullable<RecoveryRecord["completionSource"]>) => ({ ...legacy, version: 2, storageId: "77777777-7777-4777-8777-777777777777",
+    layout: "fixture-layout", relativeSource: path.basename(legacy.clonePath), harness: "claude",
+    workerIncarnation: "88888888-8888-4888-8888-888888888888", sourceUseEpoch: "99999999-9999-4999-8999-999999999999" }) as never;
+  const internals = (h: { coordinator: RecoveryCoordinator }) => h.coordinator as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+
+  /** A timer whose callback a test fires itself and whose disposals are counted. */
+  function countingTimer() {
+    let fire: (() => void) | undefined;
+    const t = { armed: 0, disposed: 0, schedule(cb: () => void) { t.armed++; fire = cb; return () => { t.disposed++; }; }, fire: () => fire!() };
+    return t;
+  }
+
+  /** A second uploaded archive record in generation 7, cloned from the first with its own capture ids (the public
+   *  capture API yields one archive record per generation here). Written before the completion source is bound
+   *  so the cohort binds as one; `eligible: false` leaves it without a server capture id until re-signed. */
+  async function secondArchive(h: Awaited<ReturnType<typeof harness>>, archive: RecoveryRecord) {
+    const { finalRequest: _f, serverCaptureId: _s, bundlePath: _b, ...rest } = archive;
+    const ineligible = { ...rest, captureId: SECOND } as RecoveryRecord;
+    await h.sign(ineligible);
+    return { ineligible, eligible: { ...ineligible, serverCaptureId: "server-second" } as RecoveryRecord };
+  }
+  const provenIds = (h: Awaited<ReturnType<typeof harness>>, from: number) => h.state.proveCalls.slice(from).map(c => c.captureId).sort();
+
+  it("an all-legacy cohort whose verdict is invalid still sends its claim and retains everything", async () => {
+    const log = recordingLogger();
+    const h = await harness({ authority: "full", log: log.logger });
+    try {
+      const rec = await h.uploaded(false);
+      const withReceipt = await h.receipted(rec);
+      await h.coordinator.resumePending(undefined, [withReceipt]);
+      assert.equal(h.state.inspectCalls, 0, "a legacy source never reaches the authority inspect");
+      assert.ok((await h.coordinator.inspect(h.runId)).length > 0, "the records are retained");
+      assert.equal(h.state.cleanupCalls, 0, "no preflight and no destructive cleanup");
+      const exit = redriveOutcome(log.lines);
+      assert.deepEqual([exit?.outcome, exit?.why], ["invalid", "unverified"]);
+      assert.equal(h.state.proveCalls.length, 1, "a retained all-legacy cohort still sends its claim");
+      const call = h.state.proveCalls[0]!;
+      assert.equal(call.lockFree, true);
+      assert.equal(call.captureId, rec.archive.serverCaptureId);
+      assert.equal(h.state.claimReads[0]!.witnessHead, FINAL_HEAD);
+    } finally { await h.close(); }
+  });
+
+  it("a mixed cohort (one versioned source) claims nothing", async () => {
+    const h = await harness({ authority: "full" });
+    try {
+      const rec = await h.uploaded(false);
+      const withReceipt = await h.receipted(rec);
+      const current = (await h.coordinator.inspect(h.runId)).find(r => r.captureId === rec.archive.captureId)!;
+      await h.sign({ ...current, completionSource: v2Of(current.completionSource!) });
+      assert.ok((await h.coordinator.inspect(h.runId)).find(r => r.captureId === current.captureId && "version" in r.completionSource!), "the V2 record is readable");
+      await h.coordinator.resumePending(undefined, [withReceipt]);
+      assert.equal(h.state.proveCalls.length, 0);
+      assert.equal(h.state.claimReads.length, 0);
+      assert.equal(h.state.cleanupCalls, 0);
+      assert.ok((await h.coordinator.inspect(h.runId)).length > 0);
+    } finally { await h.close(); }
+  });
+
+  for (const [name, setup] of [
+    ["authority without a fence reader", (h: Awaited<ReturnType<typeof harness>>) => { delete (h.git as Mutable).readCompletionSourceFence; }],
+    ["authority without a retirement scope", () => undefined],
+  ] as const) {
+    it(`unsupported (${name}) claims nothing`, async () => {
+      const h = await harness({ authority: name.includes("retirement") ? "no-retirement" : "full" });
+      try {
+        const rec = await h.uploaded(false);
+        setup(h);
+        const withReceipt = await h.receipted(rec);
+        await h.coordinator.resumePending(undefined, [withReceipt]);
+        assert.equal(h.state.proveCalls.length, 0);
+        assert.equal(h.state.claimReads.length, 0);
+        assert.equal(h.state.cleanupCalls, 0);
+      } finally { await h.close(); }
+    });
+  }
+
+  for (const kind of ["pending", "uncertain", "invalid-v2"] as const) {
+    it(`a ${kind} verdict claims nothing`, async t => {
+      const h = await harness({ authority: "full" });
+      try {
+        const rec = await h.uploaded(false);
+        const withReceipt = await h.receipted(rec);
+        if (kind === "invalid-v2") {
+          for (const r of await h.coordinator.inspect(h.runId)) {
+            await h.sign({ ...r, completionSource: v2Of(r.completionSource!) });
+          }
+        }
+        const stub = t.mock.method(internals(h), "verifyDurableRetirement", async () => ({ kind: kind === "invalid-v2" ? "invalid" : kind }));
+        await h.coordinator.resumePending(undefined, [withReceipt]);
+        assert.equal(stub.mock.callCount(), 1, "the stubbed verdict ran");
+        assert.equal(h.state.proveCalls.length, 0);
+        assert.equal(h.state.claimReads.length, 0);
+        assert.ok((await h.coordinator.inspect(h.runId)).length > 0);
+      } finally { await h.close(); }
+    });
+  }
+
+  it("the handoff retirement never claims on a legacy invalid verdict", async t => {
+    const h = await harness({ authority: "full" });
+    try {
+      const rec = await h.uploaded(false);
+      await h.receipted(rec);
+      const select = t.mock.method(internals(h), "selectHandoffGeneration", async () => ({ kind: "selected", generation: 7 }));
+      const verify = t.mock.method(internals(h), "verifyDurableRetirement", async () => ({ kind: "invalid" }));
+      const outcome = await h.coordinator.retireCompletedSourceForHandoff({ runId: h.runId, wait: {} } as never);
+      assert.equal(select.mock.callCount(), 1);
+      assert.equal(verify.mock.callCount(), 1);
+      assert.deepEqual(outcome, { kind: "invalid", why: "unverified" });
+      assert.equal(h.state.proveCalls.length, 0);
+      assert.equal(h.state.claimReads.length, 0);
+    } finally { await h.close(); }
+  });
+
+  it("a bare that is not the context's bare builds no claim", async () => {
+    const h = await harness({ authority: "full" });
+    try {
+      const rec = await h.uploaded(false);
+      const withReceipt = await h.receipted(rec);
+      (h.git as Mutable).resolveRecoveryBareDir = async () => path.join(h.root, "elsewhere.git");
+      await h.coordinator.resumePending(undefined, [withReceipt]);
+      assert.equal(h.state.claimReads.length, 0);
+      assert.equal(h.state.proveCalls.length, 0);
+    } finally { await h.close(); }
+  });
+
+  it("each capture is claimed at most once an hour, in sweeps, by dispatch", async () => {
+    let clock = 5_000_000;
+    const h = await harness({ authority: "full", now: () => clock });
+    try {
+      const rec = await h.uploaded(false);
+      await secondArchive(h, rec.archive);
+      const withReceipt = await h.receipted(rec);
+      h.state.prove = async () => ({ capture_id: "", outcome: "retained", reason: "ancestry_unknown" });
+      const a = rec.archive.serverCaptureId!;
+      await h.coordinator.resumePending(undefined, [withReceipt]);
+      assert.deepEqual(provenIds(h, 0), [a], "sweep 1: only the eligible capture");
+      const bound = (await h.coordinator.inspect(h.runId)).find(r => r.captureId === SECOND)!;
+      assert.ok(bound.completionSource, "the second record is part of the bound cohort");
+      await h.sign({ ...bound, serverCaptureId: "server-second" });
+      await h.coordinator.resumePending(undefined, [withReceipt]);
+      assert.deepEqual(provenIds(h, 1), ["server-second"], "sweep 2: the newly eligible capture, not the one just claimed");
+      const reads = h.state.claimReads.length;
+      await h.coordinator.resumePending(undefined, [withReceipt]);
+      assert.equal(h.state.proveCalls.length, 2, "sweep 3: both throttled");
+      assert.equal(h.state.claimReads.length, reads, "nothing is even read inside the hour");
+      clock += HOUR + 1;
+      await h.coordinator.resumePending(undefined, [withReceipt]);
+      assert.deepEqual(provenIds(h, 2), [a, "server-second"].sort(), "sweep 4: both again after the hour");
+      assert.equal(h.state.cleanupCalls, 0);
+    } finally { await h.close(); }
+  });
+
+  it("a capture whose dispatch the deadline starved is claimed by the next sweep", async () => {
+    const clock = controlledRedundancyTimer();
+    const h = await harness({ authority: "full", redundancyTimer: clock.schedule });
+    try {
+      const rec = await h.uploaded(false);
+      const second = await secondArchive(h, rec.archive);
+      await h.sign(second.eligible);
+      const withReceipt = await h.receipted(rec);
+      const entered = observedEvent();
+      h.state.prove = () => { entered.resolve(); return new Promise<RecoveryArchiveRedundancyResponse>(() => undefined); };
+      const running = h.coordinator.resumePending(undefined, [withReceipt]);
+      await bounded(entered.promise, "first prove entry");
+      clock.fire();
+      await bounded(running, "sweep return after the deadline");
+      assert.equal(h.state.proveCalls.length, 1, "the second capture was never dispatched");
+      const first = h.state.proveCalls[0]!.captureId;
+      h.state.prove = async () => ({ capture_id: "", outcome: "retained", reason: "ancestry_unknown" });
+      await h.coordinator.resumePending(undefined, [withReceipt]);
+      const next = provenIds(h, 1);
+      assert.equal(next.length, 1, "within the hour only the starved capture is claimed");
+      assert.deepEqual([first, ...next].sort(), [rec.archive.serverCaptureId!, "server-second"].sort());
+      assert.notEqual(next[0], first);
+    } finally { await h.close(); }
+  });
+
+  it("a deadline that fires while the bare is being resolved builds nothing", async () => {
+    const clock = controlledRedundancyTimer();
+    const h = await harness({ authority: "full", redundancyTimer: clock.schedule });
+    try {
+      const rec = await h.uploaded(false);
+      const withReceipt = await h.receipted(rec);
+      const entered = observedEvent();
+      let release!: () => void;
+      (h.git as Mutable).resolveRecoveryBareDir = () => new Promise<string>(resolve => { release = () => resolve(h.ctx.barePath); entered.resolve(); });
+      const running = h.coordinator.resumePending(undefined, [withReceipt]);
+      await bounded(entered.promise, "bare resolution entry");
+      clock.fire();
+      release();
+      await bounded(running, "sweep return");
+      assert.equal(h.state.claimReads.length, 0);
+      assert.equal(h.state.proveCalls.length, 0);
+      assert.ok((await h.coordinator.inspect(h.runId)).length > 0);
+    } finally { await h.close(); }
+  });
+
+  it("an exhausted maintenance budget is rethrown, not swallowed", async () => {
+    let t = 0;
+    const budget = new MaintenanceBudget(600_000, () => t);
+    const h = await harness({ authority: "full" });
+    try {
+      const rec = await h.uploaded(false);
+      const withReceipt = await h.receipted(rec);
+      (h.git as Mutable).resolveRecoveryBareDir = async () => { t = 600_001; throw new Error("bare lookup failed"); };
+      await assert.rejects(MaintenanceBudget.run(budget, () => h.coordinator.resumePending(undefined, [withReceipt])), /maintenance deadline/);
+      assert.equal(h.state.proveCalls.length, 0);
+      assert.ok((await h.coordinator.inspect(h.runId)).length > 0);
+    } finally { budget.dispose(); await h.close(); }
+  });
+
+  describe("the redundancy timer is disposed exactly once", () => {
+    it("after a normal submission", async () => {
+      const timer = countingTimer();
+      const h = await harness({ authority: "full", redundancyTimer: timer.schedule });
+      try {
+        const rec = await h.uploaded(false);
+        await h.coordinator.resumePending(undefined, [await h.receipted(rec)]);
+        assert.equal(h.state.proveCalls.length, 1);
+        assert.deepEqual([timer.armed, timer.disposed], [1, 1]);
+      } finally { await h.close(); }
+    });
+
+    it("after a timeout during submission", async () => {
+      const timer = countingTimer();
+      const h = await harness({ authority: "full", redundancyTimer: timer.schedule });
+      try {
+        const rec = await h.uploaded(false);
+        const withReceipt = await h.receipted(rec);
+        const entered = observedEvent();
+        h.state.prove = () => { entered.resolve(); return new Promise<RecoveryArchiveRedundancyResponse>(() => undefined); };
+        const running = h.coordinator.resumePending(undefined, [withReceipt]);
+        await bounded(entered.promise, "prove entry");
+        timer.fire();
+        await bounded(running, "sweep return");
+        assert.deepEqual([timer.armed, timer.disposed], [1, 1]);
+      } finally { await h.close(); }
+    });
+
+    it("after the lock body throws", async t => {
+      const timer = countingTimer();
+      const h = await harness({ authority: "full", redundancyTimer: timer.schedule });
+      try {
+        const rec = await h.uploaded(false);
+        await h.receipted(rec);
+        const start = internals(h).startRedundancyBudget!.bind(h.coordinator);
+        const checked = internals(h).checkedRecords!.bind(h.coordinator);
+        let inForget = false;
+        t.mock.method(internals(h), "startRedundancyBudget", (...a: unknown[]) => { inForget = true; return start(...a); });
+        t.mock.method(internals(h), "checkedRecords", async (...a: unknown[]) => {
+          if (inForget) throw new Error("journal unreadable");
+          return checked(...a);
+        });
+        // The sweep logs and swallows a failed generation, so drive the retirement itself to see the throw.
+        await assert.rejects(internals(h).forgetCompletedGeneration!.call(h.coordinator, h.runId, 7, () => false, undefined, true), /journal unreadable/);
+        assert.deepEqual([timer.armed, timer.disposed], [1, 1]);
+        assert.equal(h.state.proveCalls.length, 0);
+      } finally { await h.close(); }
     });
   });
 });
