@@ -3,7 +3,8 @@
 -- installed (rollup.sql), in ONE psql session:
 --   cat oracle.sql bounds.sql templates.sql v2.sql compare.sql | proto.sh psql -d proto -v ON_ERROR_STOP=1 \
 --     -v candidate=v2HQ -v tierset=HQ -v mode=range -f -        (mode range -> v2<set>, ranges -> v2m<set>)
--- v2.sql reads the psql variables tierset and mode (defaults: the installed tier set and range) and creates, per
+-- v2.sql reads the psql variables tierset, mode and rank (defaults: the installed tier set, range, oracle; rank keys / pair = round 3,
+-- see the templates 'codex_shell_keys' / 'codex_shell_pair'; they use mode ranges) and creates, per
 -- statement, m0.<cand>_core_<scope>_<provider> (the statement with the segment arrays as parameters) and
 -- m0.<cand>_<scope>_<provider> (the oracle's signature: computes the arrays with the segmenter, then calls the core;
 -- not ready = the oracle, or an error under m0.require_ready). cand = v2<set> (mode range) or v2m<set> (mode ranges).
@@ -36,7 +37,8 @@ CREATE TYPE m2.segarr_t AS (
     a0s timestamptz[], a0e timestamptz[], a0o int[],
     a1s timestamptz[], a1e timestamptz[], a1o int[],
     a2s timestamptz[], a2e timestamptz[], a2o int[],
-    a3s timestamptz[], a3e timestamptz[], a3o int[]
+    a3s timestamptz[], a3e timestamptz[], a3o int[],
+    a4s timestamptz[], a4e timestamptz[], a4o int[]
 );
 
 -- The segment arrays the Go segmenter would pass (computed OUTSIDE the timed statement). mode 'range' = the segments
@@ -61,7 +63,8 @@ SELECT ROW(
     COALESCE((SELECT array_agg(r.s ORDER BY r.s) FROM r WHERE r.ti = 0), '{}'), COALESCE((SELECT array_agg(r.e ORDER BY r.s) FROM r WHERE r.ti = 0), '{}'), COALESCE((SELECT array_agg(r.o ORDER BY r.s) FROM r WHERE r.ti = 0), '{}'),
     COALESCE((SELECT array_agg(r.s ORDER BY r.s) FROM r WHERE r.ti = 1), '{}'), COALESCE((SELECT array_agg(r.e ORDER BY r.s) FROM r WHERE r.ti = 1), '{}'), COALESCE((SELECT array_agg(r.o ORDER BY r.s) FROM r WHERE r.ti = 1), '{}'),
     COALESCE((SELECT array_agg(r.s ORDER BY r.s) FROM r WHERE r.ti = 2), '{}'), COALESCE((SELECT array_agg(r.e ORDER BY r.s) FROM r WHERE r.ti = 2), '{}'), COALESCE((SELECT array_agg(r.o ORDER BY r.s) FROM r WHERE r.ti = 2), '{}'),
-    COALESCE((SELECT array_agg(r.s ORDER BY r.s) FROM r WHERE r.ti = 3), '{}'), COALESCE((SELECT array_agg(r.e ORDER BY r.s) FROM r WHERE r.ti = 3), '{}'), COALESCE((SELECT array_agg(r.o ORDER BY r.s) FROM r WHERE r.ti = 3), '{}')
+    COALESCE((SELECT array_agg(r.s ORDER BY r.s) FROM r WHERE r.ti = 3), '{}'), COALESCE((SELECT array_agg(r.e ORDER BY r.s) FROM r WHERE r.ti = 3), '{}'), COALESCE((SELECT array_agg(r.o ORDER BY r.s) FROM r WHERE r.ti = 3), '{}'),
+    COALESCE((SELECT array_agg(r.s ORDER BY r.s) FROM r WHERE r.ti = 4), '{}'), COALESCE((SELECT array_agg(r.e ORDER BY r.s) FROM r WHERE r.ti = 4), '{}'), COALESCE((SELECT array_agg(r.o ORDER BY r.s) FROM r WHERE r.ti = 4), '{}')
 )::m2.segarr_t
 $$;
 
@@ -247,22 +250,158 @@ cwo AS (
 )
 $t$);
 
+-- Round 3, outer ranking. The oracle ranks the per-bucket rows (about 36,000 at admin scope: 200 pairs x about 180 window-bucket rows) with
+-- three window passes (cwt, cwr, cwm) and only then caps at rnk <= 8. Two restructurings, both with the oracle's output:
+--   keys: cwo is MATERIALIZED; the total, the dense_rank (same ORDER BY: total DESC, wid COLLATE "C", slot COLLATE "C", w NULLS LAST)
+--         and window_total are computed over the distinct (pair, window key) rows (about 800), then rnk <= 8 is joined back to cwo
+--         for the per-bucket arrays (the join compares w as (w IS NULL, COALESCE(w, 0)) so that it is hashable and NULL-safe).
+--   pair: the same rank / cap and the arrays are computed INSIDE the per-pair LATERAL (a pair's rows are about 180, sorts fit in memory),
+--         so the outer plan sees only the rnk <= 8 rows (one per pair and window key).
+--   pairk: as pair, but the window keys come first: per pair one row per window key (about 4) carries the total and the per-bucket arrays
+--         (one grouped aggregate), the dense_rank and window_total are computed over those rows, rnk <= 8 caps them (no join back, no
+--         per-bucket window passes).
+-- Both feed the oracle's own tail from `idents AS (` on (the tail text is taken from m0.tpl 'codex_tail', not copied).
+INSERT INTO m2.tpl VALUES ('codex_shell_keys', $t$
+,
+cwo AS MATERIALIZED (
+    SELECT k.user_id, k.ident, a.wid, a.slot, a.w, a.ord, a.samples, a.reported, a.max_used, a.approx
+    FROM sel k
+    CROSS JOIN LATERAL (
+        SELECT x.wid, (CASE x.slot WHEN 1 THEN 'primary' ELSE 'secondary' END)::text AS slot, x.w, x.ord,
+               sum(x.samples)::bigint AS samples, sum(x.reported)::bigint AS reported,
+               COALESCE(max(x.max_used), 0)::float8 AS max_used, COALESCE(bool_or(x.approx), false) AS approx
+        FROM (
+@PARTS@
+        ) x
+        GROUP BY x.wid, x.slot, x.w, x.ord
+    ) a
+),
+cwk AS (
+    SELECT o.user_id, o.ident, o.wid, o.slot, o.w, (sum(o.samples))::bigint AS total
+    FROM cwo o
+    GROUP BY o.user_id, o.ident, o.wid, o.slot, o.w
+),
+cwr AS (
+    SELECT t.user_id, t.ident, t.wid, t.slot, t.w, t.total,
+           dense_rank() OVER (PARTITION BY t.user_id, t.ident
+                              ORDER BY t.total DESC, t.wid COLLATE "C", t.slot COLLATE "C", t.w NULLS LAST) AS rnk
+    FROM cwk t
+),
+cwm AS (
+    SELECT r.user_id, r.ident, r.wid, r.slot, r.w, r.rnk,
+           (max(r.rnk) OVER (PARTITION BY r.user_id, r.ident))::bigint AS window_total
+    FROM cwr r
+),
+windows AS (
+    SELECT m.user_id, m.ident, m.wid, m.slot, m.w, m.rnk, m.window_total,
+           array_agg(o.ord ORDER BY o.ord) AS ords,
+           array_agg(o.samples ORDER BY o.ord) AS samples,
+           array_agg(o.reported ORDER BY o.ord) AS reported,
+           array_agg(o.max_used ORDER BY o.ord) AS max_used,
+           array_agg(o.approx ORDER BY o.ord) AS approx
+    FROM cwm m
+    JOIN cwo o ON o.user_id = m.user_id AND o.ident = m.ident AND o.wid = m.wid AND o.slot = m.slot
+              AND (o.w IS NULL) = (m.w IS NULL) AND COALESCE(o.w, 0) = COALESCE(m.w, 0)
+    WHERE m.rnk <= 8
+    GROUP BY m.user_id, m.ident, m.wid, m.slot, m.w, m.rnk, m.window_total
+)
+$t$);
+
+INSERT INTO m2.tpl VALUES ('codex_shell_pair', $t$
+,
+windows AS (
+    SELECT k.user_id, k.ident, a.wid, a.slot, a.w, a.rnk, a.window_total, a.ords, a.samples, a.reported, a.max_used, a.approx
+    FROM sel k
+    CROSS JOIN LATERAL (
+        SELECT d.wid, d.slot, d.w, d.rnk, d.window_total,
+               array_agg(d.ord ORDER BY d.ord) AS ords,
+               array_agg(d.samples ORDER BY d.ord) AS samples,
+               array_agg(d.reported ORDER BY d.ord) AS reported,
+               array_agg(d.max_used ORDER BY d.ord) AS max_used,
+               array_agg(d.approx ORDER BY d.ord) AS approx
+        FROM (
+            SELECT r.wid, r.slot, r.w, r.ord, r.samples, r.reported, r.max_used, r.approx, r.rnk,
+                   (max(r.rnk) OVER ())::bigint AS window_total
+            FROM (
+                SELECT t.wid, t.slot, t.w, t.ord, t.samples, t.reported, t.max_used, t.approx,
+                       dense_rank() OVER (ORDER BY t.total DESC, t.wid COLLATE "C", t.slot COLLATE "C", t.w NULLS LAST) AS rnk
+                FROM (
+                    SELECT o.wid, o.slot, o.w, o.ord, o.samples, o.reported, o.max_used, o.approx,
+                           (sum(o.samples) OVER (PARTITION BY o.wid, o.slot, o.w))::bigint AS total
+                    FROM (
+                        SELECT x.wid, (CASE x.slot WHEN 1 THEN 'primary' ELSE 'secondary' END)::text AS slot, x.w, x.ord,
+                               sum(x.samples)::bigint AS samples, sum(x.reported)::bigint AS reported,
+                               COALESCE(max(x.max_used), 0)::float8 AS max_used, COALESCE(bool_or(x.approx), false) AS approx
+                        FROM (
+@PARTS@
+                        ) x
+                        GROUP BY x.wid, x.slot, x.w, x.ord
+                    ) o
+                ) t
+            ) r
+        ) d
+        WHERE d.rnk <= 8
+        GROUP BY d.wid, d.slot, d.w, d.rnk, d.window_total
+    ) a
+)
+$t$);
+
+INSERT INTO m2.tpl VALUES ('codex_shell_pairk', $t$
+,
+windows AS (
+    SELECT k.user_id, k.ident, a.wid, a.slot, a.w, a.rnk, a.window_total, a.ords, a.samples, a.reported, a.max_used, a.approx
+    FROM sel k
+    CROSS JOIN LATERAL (
+        SELECT s.wid, s.slot, s.w, s.rnk, s.window_total, s.ords, s.samples, s.reported, s.max_used, s.approx
+        FROM (
+            SELECT r.wid, r.slot, r.w, r.rnk, (max(r.rnk) OVER ())::bigint AS window_total,
+                   r.ords, r.samples, r.reported, r.max_used, r.approx
+            FROM (
+                -- one row per window key (about 4 per pair): the total, the rank over these rows, and the per-bucket arrays carried along
+                SELECT t.wid, t.slot, t.w, t.ords, t.samples, t.reported, t.max_used, t.approx,
+                       dense_rank() OVER (ORDER BY t.total DESC, t.wid COLLATE "C", t.slot COLLATE "C", t.w NULLS LAST) AS rnk
+                FROM (
+                    SELECT o.wid, o.slot, o.w, (sum(o.samples))::bigint AS total,
+                           array_agg(o.ord ORDER BY o.ord) AS ords,
+                           array_agg(o.samples ORDER BY o.ord) AS samples,
+                           array_agg(o.reported ORDER BY o.ord) AS reported,
+                           array_agg(o.max_used ORDER BY o.ord) AS max_used,
+                           array_agg(o.approx ORDER BY o.ord) AS approx
+                    FROM (
+                        SELECT x.wid, (CASE x.slot WHEN 1 THEN 'primary' ELSE 'secondary' END)::text AS slot, x.w, x.ord,
+                               sum(x.samples)::bigint AS samples, sum(x.reported)::bigint AS reported,
+                               COALESCE(max(x.max_used), 0)::float8 AS max_used, COALESCE(bool_or(x.approx), false) AS approx
+                        FROM (
+@PARTS@
+                        ) x
+                        GROUP BY x.wid, x.slot, x.w, x.ord
+                    ) o
+                    GROUP BY o.wid, o.slot, o.w
+                ) t
+            ) r
+        ) s
+        WHERE s.rnk <= 8
+    ) a
+)
+$t$);
+
 -- ---- the generator -------------------------------------------------------------------------------------------------------
 -- m2.gen(cand, set, mode): creates m0.<cand>_core_<scope>_<provider> and m0.<cand>_<scope>_<provider> (the four statements)
 -- for the installed tier set. cand = v2<set> (mode range) or v2m<set> (mode ranges).
-CREATE OR REPLACE FUNCTION m2.gen(p_cand text, p_set text, p_mode text) RETURNS void LANGUAGE plpgsql AS $gen$
+CREATE OR REPLACE FUNCTION m2.gen(p_cand text, p_set text, p_mode text, p_rank text DEFAULT 'oracle') RETURNS void LANGUAGE plpgsql AS $gen$
 DECLARE
     v_names text[]; v_secs int[]; nt int; i int;
     v_scope text; v_prov text; v_head text; v_tail text; v_parts text; v_body text;
     v_args text; v_cols text; v_arrs text; v_call text; v_wcall text;
 BEGIN
     IF p_mode NOT IN ('range', 'ranges') THEN RAISE EXCEPTION 'mode must be range or ranges'; END IF;
+    IF p_rank NOT IN ('oracle', 'keys', 'pair', 'pairk') THEN RAISE EXCEPTION 'rank must be oracle, keys, pair or pairk'; END IF;
     IF (SELECT tierset FROM m0r.config) IS DISTINCT FROM p_set THEN
         RAISE EXCEPTION 'tier set % is not the installed one (%)', p_set, (SELECT tierset FROM m0r.config);
     END IF;
     SELECT array_agg(name ORDER BY secs DESC), array_agg(secs ORDER BY secs DESC) INTO v_names, v_secs FROM m0r.tier;
     nt := cardinality(v_names);
-    IF nt > 3 THEN RAISE EXCEPTION 'at most 3 tiers'; END IF;
+    IF nt > 4 THEN RAISE EXCEPTION 'at most 4 tiers'; END IF;
     FOREACH v_scope IN ARRAY ARRAY['owner', 'all'] LOOP
         FOREACH v_prov IN ARRAY ARRAY['claude', 'codex'] LOOP
             v_head := (SELECT body FROM m0.tpl WHERE name = 'head');
@@ -274,7 +413,13 @@ BEGIN
                     || replace(replace((SELECT body FROM m2.tpl WHERE name = v_prov || '_tier_' || p_mode), '@TN@', v_names[i]), '@I@', i::text);
             END LOOP;
             v_parts := v_parts || E'\nUNION ALL\n' || (SELECT body FROM m2.tpl WHERE name = v_prov || '_raw_' || p_mode);
-            v_body := v_head || replace((SELECT body FROM m2.tpl WHERE name = v_prov || '_shell'), '@PARTS@', v_parts) || v_tail;
+            IF v_prov = 'codex' AND p_rank <> 'oracle' THEN
+                -- the oracle's tail from `idents AS (` on (cwt, cwr, cwm and windows are replaced by the shell)
+                v_tail := ',' || substr(v_tail, strpos(v_tail, E'\nidents AS ('));
+                v_body := v_head || replace((SELECT body FROM m2.tpl WHERE name = 'codex_shell_' || p_rank), '@PARTS@', v_parts) || v_tail;
+            ELSE
+                v_body := v_head || replace((SELECT body FROM m2.tpl WHERE name = v_prov || '_shell'), '@PARTS@', v_parts) || v_tail;
+            END IF;
             v_body := replace(replace(v_body, '@T@', CASE v_prov WHEN 'claude' THEN 'anthropic_usage_samples' ELSE 'codex_usage_samples' END),
                               '@I@', CASE v_prov WHEN 'claude' THEN 'user_secret_id' ELSE 'provider_account_id' END);
             v_body := replace(replace(v_body, '@OW1@', CASE v_scope WHEN 'owner' THEN 'WHERE s.user_id = p_user' ELSE '' END),
@@ -323,7 +468,7 @@ $b$$f$, p_cand || '_' || v_scope || '_' || v_prov,
                 CASE v_scope WHEN 'owner' THEN 'p_user, ' ELSE '' END || 'p_now, p_from, p_outside, p_starts, p_ends');
         END LOOP;
     END LOOP;
-    RAISE NOTICE 'candidate %: m0."%_{owner,all}_{claude,codex}" and the _core_ statements created over tiers % (mode %)', p_cand, p_cand, v_names, p_mode;
+    RAISE NOTICE 'candidate %: m0."%_{owner,all}_{claude,codex}" and the _core_ statements created over tiers % (mode %, outer ranking %)', p_cand, p_cand, v_names, p_mode, p_rank;
 END
 $gen$;
 
@@ -336,4 +481,10 @@ $gen$;
 \else
   \set mode range
 \endif
-SELECT m2.gen(CASE :'mode' WHEN 'range' THEN 'v2' ELSE 'v2m' END || :'tierset', :'tierset', :'mode');
+\if :{?rank}
+\else
+  \set rank oracle
+\endif
+-- candidate names: v2<set> (mode range), v2m<set> (mode ranges), v3k<set> / v3p<set> / v3q<set> (ranges, rank 'keys' / 'pair' / 'pairk')
+SELECT m2.gen(CASE WHEN :'rank' = 'keys' THEN 'v3k' WHEN :'rank' = 'pair' THEN 'v3p' WHEN :'rank' = 'pairk' THEN 'v3q' WHEN :'mode' = 'range' THEN 'v2' ELSE 'v2m' END || :'tierset',
+              :'tierset', :'mode', :'rank');

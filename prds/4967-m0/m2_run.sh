@@ -2,8 +2,10 @@
 # Issue #4967 M1 prototype, round 2: drive the v2 statements (v2.sql, m2_timing.sql) on the 0.5-scale `proto` database.
 # Non-normative prototype tooling; through proto.sh only; every psql carries -v ON_ERROR_STOP=1.
 #
-#   m2_run.sh load <set> <range|ranges>       load the oracle statements, templates, v2.sql and m2_timing.sql and create the
-#                                             v2<set> (range) or v2m<set> (ranges) functions; the tier set must be installed
+#   m2_run.sh load <set> <range|ranges> [oracle|keys|pair|pairk]
+#                                             load the oracle statements, templates, v2.sql and m2_timing.sql and create the
+#                                             v2<set> (range) or v2m<set> (ranges) functions; with the third argument keys / pair / pairk
+#                                             (mode ranges) the round-3 outer-ranking candidates v3k<set> / v3p<set> / v3q<set>; the tier set must be installed
 #   m2_run.sh cases <range|ranges>            m2.tcase (the eight timing cases x 2 zones, now 12:00:00Z) and m2.eq (14 equivalence cases)
 #   m2_run.sh oracle                          cache the ORACLE result of every equivalence case (m2.o_*), skipping cached ones
 #   m2_run.sh check <cand>                    the equivalence check of the candidate's statements against the cached oracle (EQ lines;
@@ -27,10 +29,10 @@ pq() { "$P" psql -d proto -v ON_ERROR_STOP=1 -X "$@"; }
 
 case "$sub" in
   load)
-    set_="${1:?tier set}"; mode="${2:?range|ranges}"
+    set_="${1:?tier set}"; mode="${2:?range|ranges}"; rank="${3:-oracle}"
     (cd "$HERE" && cat oracle.sql bounds.sql templates.sql m1_timing.sql v2.sql m2_timing.sql) |
-      pq -v "tierset=$set_" -v "mode=$mode" -f - >"$OUT/m2-load-$set_-$mode.log" 2>&1 || { tail -5 "$OUT/m2-load-$set_-$mode.log" >&2; exit 1; }
-    grep -E 'NOTICE.*candidate' "$OUT/m2-load-$set_-$mode.log" | sed 's/^psql:<stdin>:[0-9]*: //' >&2
+      pq -v "tierset=$set_" -v "mode=$mode" -v "rank=$rank" -f - >"$OUT/m2-load-$set_-$mode-$rank.log" 2>&1 || { tail -5 "$OUT/m2-load-$set_-$mode-$rank.log" >&2; exit 1; }
+    grep -E 'NOTICE.*candidate' "$OUT/m2-load-$set_-$mode-$rank.log" | sed 's/^psql:<stdin>:[0-9]*: //' >&2
     ;;
   cases)
     mode="${1:?range|ranges}"

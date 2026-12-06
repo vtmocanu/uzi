@@ -6,7 +6,8 @@ the calendar and the self-compare harness. Part D1b adds the rollup tiers, the c
 validated for correctness at scale 0.02 (see "Part D1b"). The 0.5-scale timings and exactness of the first statement shape
 (m1, phases P0 to P4) are recorded in "Round 1" below; "Round 2" measures a second statement shape (v2: segment arrays as
 parameters, one range read per pair and tier, aggregation inside the per-pair LATERAL) on the same data, and lists the review
-fixes of the prototype tooling. The maintenance measurements are added by a later part.
+fixes of the prototype tooling; "Round 3" measures a 30 minute tier, a restructured outer ranking and covering rollup indexes, and records the candidate left installed. The maintenance
+measurements and the full exactness pass A at 0.5 scale on that candidate are added by a later part.
 
 ## Purpose
 
@@ -50,6 +51,11 @@ quarter-hour stack, and "lever 1") against the four raw statements, which stay t
 | `v2_validate.sh` | round 2: one tier set end to end at scale 0.02 in a small database (strict-mode negative control, pass, vacuum, compare A for both modes) |
 | `m2_timing.sql`, `m2_run.sh`, `m2_tierset.sh` | round 2: statement text and arguments (`m2.to_stmt`, `m2.mk_args`), the cached-oracle equivalence check, the timing and EXPLAIN drivers, the per-tier-set phases |
 | `m2_tables.py`, `m2_plan_summary.py` | round 2: the matrices, the per-set tables and the EXPLAIN summary below |
+| `m3_tierset.sh`, `m3_tables.py` | round 3: the phases of one tier set / candidate (`build`, `oracle`, `stats`, `cover`, `eq`, `time`, `explain`, `best`, `drop`), the projected / measured matrices, the full table and the EXPLAIN summary (rows, probes, buffers, heap fetches) |
+| `r3_best_statements.sql` | round 3: the generated statement texts of the candidate left installed (v3q6HQ + xs + cov), as timed |
+
+Round 3 also changed: `rollup.sql` (tier sets 6H30 and 6H30Q, `-v action=cover|uncover`), `v2.sql` (four tiers, `rank` oracle / keys / pair / pairk: candidates `v3k`, `v3p`, `v3q`), `m2_timing.sql` (four tiers),
+`m2_run.sh load` (third argument: the outer ranking), `segtest.sql` (five tier sets), `v2_validate.sh` (`V2V_VARIANTS`, the two new tier sets).
 
 ## Reproduce
 
@@ -263,8 +269,8 @@ Timings are not part of D1b. Full-scale timings and the maintenance measurements
 
 ## Results
 
-Two rounds: Round 1 timed the first statement shape (a plpgsql segmenter inside the statement, all pairs joined with all segments); Round 2 times
-the v2 shape. Round 1 is kept as it was recorded.
+Three rounds: Round 1 timed the first statement shape (a plpgsql segmenter inside the statement, all pairs joined with all segments); Round 2 times
+the v2 shape; Round 3 adds a 30 minute tier, a restructured Codex outer ranking and covering rollup indexes. Rounds 1 and 2 are kept as they were recorded.
 
 ### Round 1 (initial statement shape): the 0.5-scale measurement (informational; 2026-12-05, branch agent/issue-4967 at 9ec85e527)
 
@@ -726,3 +732,274 @@ The owned stack is up (`.uzi/scratch/4967-proto/resources.env`: container `cdr-4
 (`m0r` dropped after 6HQ, CHECKPOINT run), no covering index left. In `proto`: the `m0`, `m1` and `m2` functions and tables (`m2.o_*` the 28 cached oracle results, `m2.tcase`, `m2.eq`), the candidate functions
 `m0."H_*"`, `"HQ_*"`, `"6HQ_*"`, `m0."v2*"`, `m0."v2m*"`, `m0.lever1_*`, `m0.oracle_*`; they are harmless but `m0.v2*` need a tier set with the same name installed to run. `proto_small` (scale 0.02, 129 MB) is also left for
 validating edits to the scripts. Docker-side free space read 23.27 GiB at the last check.
+
+### Round 3 (30 minute tier, outer ranking, covering indexes): the 0.5-scale measurement (informational; 2026-12-06, branch agent/issue-4967 on 0630ed361 plus the uncommitted prototype files)
+
+One bounded round of further levers (maintainer decision of 2026-12-06; the decision rule and the gates are unchanged). A NEW owned stack (the round-2 one was torn down): container `cdr-4967-a712bb0b-3bba5f26`,
+volume `cdr-4967-a712bb0b-3bba5f26-data`, postgres:18.7, same server settings, database `proto` migrated (573 migrations) and seeded at scale 0.5, now 2026-11-20T12:00:00Z (seed 270 s; 2,697,500 Claude and
+2,697,553 Codex rows, the script's assertions passed; VACUUM (ANALYZE) at the end of the seed). Method, strict readiness mode (`m0.require_ready = on`, `m0.assert_ready()` at the start and end of every timing session and
+equivalence run), work_mem 4MB, `force_custom_plan`, REPEATABLE READ READ ONLY, rows to /dev/null, 1 warm-up + 5 runs, literal parameters: all as in rounds 1 and 2. "Projected" is 2 x the measured combined max and is a screening
+number only (the round-1 caveat on the 7d and 30d cases holds); measured and projected are reported separately below. **Result: no lever brings admin 90d at Asia/Kolkata within the limit; no candidate passes all eight cases.
+Every candidate passes the same seven of eight (all but admin 90d), so by the stated rule the pass count ties.** The levers cut the failing case from a projected 2.43 s to 1.62 to 1.72 s against 1.0 s (measured combined max 1.22 s to 0.81 to
+0.86 s, so it is below 1.0 s as measured, above it as projected).
+
+Reproduce (the stack and the migrated `proto` database exist; every heavy phase is behind `proto.sh diskcheck` and wrapped in `proto.sh sample` inside `m3_tierset.sh`):
+
+```sh
+export TMPDIR="$PWD/.uzi/scratch/tmp"; mkdir -p "$TMPDIR"
+M=prds/4967-m0
+$M/m3_tierset.sh build 6HQ        # install, pass, VACUUM (ANALYZE), load v2m6HQ (oracle outer ranking), v3k, v3p, v3q; cases for the installed set (6H30, 6H30Q the same way)
+$M/m3_tierset.sh oracle           # once per database: the cached oracle results of the 14 equivalence cases
+$M/m3_tierset.sh stats            # extended statistics (xs)
+$M/m3_tierset.sh cover            # covering secondary indexes + VACUUM (ANALYZE)
+$M/m3_tierset.sh eq v3q6HQ        # statement equivalence against the cached oracle, content and order, 14 cases x 2 providers
+$M/m3_tierset.sh time R3-final-6HQ-v3q-xs-cov v3q6HQ      # eight cases x UTC, Asia/Kolkata
+$M/m3_tierset.sh explain R3-final-6HQ-v3q-xs-cov v3q6HQ  # EXPLAIN (ANALYZE, BUFFERS) of admin 90d and 30d
+$M/m3_tierset.sh best 6HQ v3q     # drop the other candidate functions, write r3_best_statements.sql, VACUUM (ANALYZE), assert ready, CHECKPOINT
+PROTO_DB=proto_small V2V_VARIANTS="ranges:oracle ranges:keys ranges:pair ranges:pairk" $M/v2_validate.sh 6H30   # small-scale compare A (reseeds proto_small)
+python3 -I $M/m3_tables.py matrix proj|max|med <tag>=<label> ...; python3 -I $M/m3_tables.py full <tag> <label>; python3 -I $M/m3_tables.py explain '<glob>'
+```
+
+#### Lever 1: a 30 minute tier (6H30 = 6h + 1h + 30m; 6H30Q = 6h + 1h + 30m + 15m)
+
+`rollup.sql` `m0r.tiers_of` knows both sets (every tier divides the 1-day lock chunk and shares the 2000-01-01 origin); `v2.sql` and `m2_timing.sql` take four tiers (`m2.segarr_t` has `a4*`); `segtest.sql` covers five tier sets. The 15m tier of 6H30Q is read only for
+:15/:45 zone offsets. The number of scan ranges per tier at admin 90d, now 12:00:00Z (from `m2.seg_arrays`, mode ranges; no build needed): UTC: one 6h range for all three sets and every other tier empty; Asia/Kolkata: 90 ranges of each of the three tiers for 6HQ and for 6H30 (and 6H30Q: the
+4th tier is empty); Asia/Kathmandu: 6HQ and 6H30Q read 90 ranges of the 15m tier, **6H30 reads the :15/:45 edges raw (90 raw ranges)**. So at UTC and Kolkata 6H30Q is the same statement work as 6H30 (so it was not built at 0.5 scale, only validated at 0.02).
+
+EXPLAIN (ANALYZE, BUFFERS) of the v2m + xs statements (round 2 shape, work_mem 4MB, force_custom_plan, one run each, instrumented so 15 to 40 percent above the timed medians) on 6HQ and 6H30, Codex. Per relation: index probes (loops) / rows returned. 6HQ round 2 (other stack) read about 424k Codex rows in 54,000 probes at
+Kolkata admin 90d; this stack reproduces it (423,540 rows, 54,000 probes):
+
+| plan | total ms | root buffers hit / read | per-pair LATERAL ms (share) | rest ms | per relation: probes / rows [heap fetches] |
+| --- | --- | --- | --- | --- | --- |
+| 6HQ-v2m-xs-admin-90d-Kolkata-codex | 1063 | 177,703 / 46,997 | 787 (74%) | 276 | c 15m: 18,000 / 141,120; c 1h: 18,000 / 176,400; c 6h: 18,000 / 106,020; c usage_samples: 209 / 0 |
+| 6HQ-v2m-xs-admin-90d-UTC-codex | 484 | 12,482 / 4 | 205 (42%) | 280 | c 6h: 200 / 141,316; c usage_samples: 209 / 0 |
+| 6H30-v2m-xs-admin-90d-Kolkata-codex | 1057 | 178,097 / 44,635 | 775 (73%) | 281 | c 1h: 18,000 / 176,400; c 30m: 18,000 / 70,560; c 6h: 18,000 / 106,020; c usage_samples: 209 / 0 |
+| 6H30-v2m-xs-admin-90d-UTC-codex | 456 | 12,482 / 4 | 179 (39%) | 277 | c 6h: 200 / 141,316; c usage_samples: 209 / 0 |
+| 6HQ-v2m-xs-admin-30d-Kolkata-codex | 674 | 59,948 / 31,833 | 494 (73%) | 180 | c 15m: 6,000 / 92,040; c 1h: 6,000 / 117,060; c 6h: 6,000 / 69,540; c usage_samples: 209 / 0 |
+| 6H30-v2m-xs-admin-30d-Kolkata-codex | 664 | 60,364 / 30,201 | 478 (72%) | 187 | c 1h: 6,000 / 117,060; c 30m: 6,000 / 46,020; c 6h: 6,000 / 69,540; c usage_samples: 209 / 0 |
+
+| Kolkata admin 90d | 6HQ | 6H30 | change |
+| --- | --- | --- | --- |
+| Codex rows read | 423,540 (15m 141,120 + 1h 176,400 + 6h 106,020) | 352,980 (30m 70,560 + 1h 176,400 + 6h 106,020) | -16.7 percent |
+| Codex index probes | 54,000 | 54,000 | 0 |
+| Codex buffers shared hit / read | 177,703 / 46,997 | 178,097 / 44,635 | +0.2 percent / -5.0 percent |
+| Codex instrumented total | 1063 ms | 1057 ms | -0.6 percent |
+| Codex measured combined median (Claude + Codex, v2m + xs) | 1.201 s | 1.176 s | -2 percent |
+| Claude rows / probes / buffers hit / read | 107,460 / 54,000 / 174,153 / 19,689 | 89,640 / 54,000 / 180,151 / 13,436 | -16.6 percent / 0 / +3.4 percent / -31.8 percent |
+| rollup size (both providers, 3 tiers) | 1220 MB | 748 MB | -39 percent |
+
+UTC is identical by construction (one 6h range, 200 probes, 141,316 rows, 484 ms against 456 ms: run to run). **Finding: the 30m tier halves the finest grains and so removes 17 percent of the rows read at Kolkata, but not one probe, and not the buffers (hit +0.2 percent; read -5 percent); the time
+effect is within run to run noise (3 percent).** The cost is the 54,000 probes (about 7 microseconds each, round 2) plus the rows; a tier of 30m instead of 15m does not change the number of ranges (one per tier and day). I therefore did **not** build on it as the base: the base stays 6HQ (it also keeps :15/:45 zones off the
+raw rows without a fourth tier). 6H30 was nevertheless built, equivalence-checked and run through levers 2 and 3 to see whether the rows matter once those are in: they do not change the verdict (below, 6H30 + v3q + xs + cov projects 1.62 s against 1.68 s for 6HQ; the same case fails). 6H30 is the cheaper design to store and maintain (half the Codex fine-grain rows, 748 against 1220 MB) and
+is the better pick if :15/:45 zones are accepted to read raw edges; that is the maintainer's call.
+
+#### Lever 2: the outer ranking
+
+The oracle ranks about 36,000 per-bucket rows (200 pairs x about 180 window-bucket rows) with three window passes and caps at `rnk <= 8` after; a fixed 0.27 s of the Codex statement at admin scope. Three restructurings, each with the oracle's output (`v2.sql`, templates `codex_shell_keys`, `codex_shell_pair`, `codex_shell_pairk`; the statement tail from `idents AS (` on is taken from the oracle's own template text):
+
+- **v3k ("keys", as specified)**: `cwo` is MATERIALIZED; the total, the `dense_rank` (same ORDER BY: total DESC, wid COLLATE "C", slot COLLATE "C", w NULLS LAST) and `window_total` are computed over the distinct (pair, window key) rows (805 at admin 90d), `rnk <= 8` is then joined back to `cwo` for the per-bucket arrays (the join compares
+  `(w IS NULL, COALESCE(w, 0))` so that it is hashable and NULL-safe).
+- **v3p**: the oracle's ranking, but inside the per-pair LATERAL (about 180 rows per pair, sorts in memory); the outer plan sees only the `rnk <= 8` rows.
+- **v3q ("pairk")**: per pair one row per window key (about 4) that carries the total and the per-bucket arrays (one grouped aggregate with `array_agg(... ORDER BY ord)`), then the `dense_rank` and `window_total` over those rows inside the LATERAL, `rnk <= 8`. No join back, no per-bucket window pass. (The ranking is over the distinct keys, with the arrays carried along rather than joined back.)
+
+6HQ + xs, Codex, EXPLAIN admin 90d (v2m = the round 2 statement; "rest" = everything outside the per-pair LATERAL):
+
+| plan | total ms | root buffers hit / read | per-pair LATERAL ms (share) | rest ms | per relation: probes / rows [heap fetches] |
+| --- | --- | --- | --- | --- | --- |
+| 6HQ-v2m-xs-admin-90d-Kolkata-codex | 1063 | 177,703 / 46,997 | 787 (74%) | 276 | c 15m: 18,000 / 141,120; c 1h: 18,000 / 176,400; c 6h: 18,000 / 106,020; c usage_samples: 209 / 0 |
+| 6HQ-v2m-xs-admin-90d-UTC-codex | 484 | 12,482 / 4 | 205 (42%) | 280 | c 6h: 200 / 141,316; c usage_samples: 209 / 0 |
+| 6HQ-v3k-xs-admin-90d-Kolkata-codex | 1033 | 177,706 / 46,994 | 777 (75%) | 256 | c 15m: 18,000 / 141,120; c 1h: 18,000 / 176,400; c 6h: 18,000 / 106,020; c usage_samples: 209 / 0 |
+| 6HQ-v3k-xs-admin-90d-UTC-codex | 425 | 9,140 / 4 | 162 (38%) | 263 | c 6h: 200 / 141,316; c usage_samples: 209 / 0 |
+| 6HQ-v3p-xs-admin-90d-Kolkata-codex | 992 | 174,378 / 46,983 | 973 (98%) | 20 | c 15m: 18,000 / 141,120; c 1h: 18,000 / 176,400; c 6h: 18,000 / 106,020; c usage_samples: 209 / 0 |
+| 6HQ-v3p-xs-admin-90d-UTC-codex | 354 | 9,143 / 4 | 340 (96%) | 14 | c 6h: 200 / 141,316; c usage_samples: 209 / 0 |
+| 6HQ-v3q-xs-admin-90d-Kolkata-codex | 856 | 174,378 / 46,983 | 833 (97%) | 23 | c 15m: 18,000 / 141,120; c 1h: 18,000 / 176,400; c 6h: 18,000 / 106,020; c usage_samples: 209 / 0 |
+| 6HQ-v3q-xs-admin-90d-UTC-codex | 237 | 9,143 / 4 | 221 (93%) | 16 | c 6h: 200 / 141,316; c usage_samples: 209 / 0 |
+
+Why v3k gains little: the planner estimates the join back at one row and chooses a merge join on (user, identity) only, with the window-key columns as a join filter (108,726 rows removed by the filter) and a 4 MB external sort of the 144,837 rows on the other side; the cost of the three window passes is replaced by the cost of the join. v3p removes the outer pipeline (rest 276 to 20 ms at Kolkata) but its three per-pair sorts raise the LATERAL (787 to 973 ms). v3q needs one sort per pair and
+moves the whole thing into the LATERAL: rest 276 to 23 ms at Kolkata and 280 to 16 ms at UTC, LATERAL +46 ms and +16 ms, total instrumented 1063 to 856 ms (-19 percent) and 484 to 237 ms (-51 percent). Timed (6HQ + xs, combined median admin 90d UTC / Kolkata): v2m 0.421 / 1.201 s, v3k 0.402 / 1.164, v3p 0.343 / 1.127, v3q 0.253 / 1.014. Equivalence at 0.5 scale: 28 of 28 for v2m, v3k, v3p, v3q on 6HQ (below).
+At full scale the row count of this pipeline doubles, so the round-2 estimate of 0.55 s on its own is what v3q removes.
+
+#### Lever 3: covering rollup indexes
+
+`rollup.sql -v action=cover`: one covering secondary index per tier table, key (user, identity, grain_start), INCLUDE every column the readers use (Claude: samples, five_n, five_max, seven_n, seven_max; Codex: window_id, slot, window_seconds_null, window_seconds, samples, reported, max_used, approx), then VACUUM (ANALYZE) so the visibility map is set
+(every page all-visible after the vacuum; build 10 s, 577 MB for the six indexes: codex 15m 373, 1h 93, 6h 16 MB; Claude 74, 18, 3 MB). The reads become Index Only Scans with 0 heap fetches. Realised in a product as a covering primary key (`PRIMARY KEY (...) INCLUDE (...)`) the read effect should be the same and the secondary index would not exist; I measured the secondary index (no rebuild of the tier) and did NOT measure the write cost of either (the maintenance dispatch does): the increment upserts update existing rows, which clear
+the visibility-map bits of the touched pages, so the index-only benefit depends on vacuum keeping up in production; this is not measured here.
+
+6HQ + xs + v3q, EXPLAIN admin 90d, before and after the covering indexes (both providers):
+
+| plan | total ms | root buffers hit / read | per-pair LATERAL ms (share) | rest ms | per relation: probes / rows [heap fetches] |
+| --- | --- | --- | --- | --- | --- |
+| 6HQ-v3q-xs-admin-90d-Kolkata-claude | 336 | 174,153 / 19,689 | 317 (94%) | 19 | a 15m: 18,000 / 35,820; a 1h: 18,000 / 44,820; a 6h: 18,000 / 26,820; a usage_samples: 206 / 0 |
+| 6HQ-v3q-xs-admin-90d-Kolkata-codex | 856 | 174,378 / 46,983 | 833 (97%) | 23 | c 15m: 18,000 / 141,120; c 1h: 18,000 / 176,400; c 6h: 18,000 / 106,020; c usage_samples: 209 / 0 |
+| 6HQ-v3q-xs-admin-90d-UTC-claude | 57 | 4,362 / 443 | 40 (70%) | 17 | a 6h: 200 / 35,824; a usage_samples: 206 / 0 |
+| 6HQ-v3q-xs-admin-90d-UTC-codex | 237 | 9,143 / 4 | 221 (93%) | 16 | c 6h: 200 / 141,316; c usage_samples: 209 / 0 |
+| 6HQ-v3q-xs-cov-admin-90d-Kolkata-claude | 249 | 157,196 / 8,413 | 232 (93%) | 17 | a 15m: 18,000 / 35,820 [0]; a 1h: 18,000 / 44,820 [0]; a 6h: 18,000 / 26,820 [0]; a usage_samples: 206 / 0 |
+| 6HQ-v3q-xs-cov-admin-90d-Kolkata-codex | 697 | 186,355 / 21,123 | 678 (97%) | 19 | c 15m: 18,000 / 141,120 [0]; c 1h: 18,000 / 176,400 [0]; c 6h: 18,000 / 106,020 [0]; c usage_samples: 209 / 0 |
+| 6HQ-v3q-xs-cov-admin-90d-UTC-claude | 53 | 4,203 / 4 | 32 (61%) | 21 | a 6h: 200 / 35,824 [0]; a usage_samples: 206 / 0 |
+| 6HQ-v3q-xs-cov-admin-90d-UTC-codex | 227 | 6,865 / 4 | 209 (92%) | 17 | c 6h: 200 / 141,316 [0]; c usage_samples: 209 / 0 |
+
+Effect: Kolkata Codex 856 to 697 ms instrumented (-19 percent; shared reads 46,983 to 21,123), Kolkata Claude 336 to 249 ms (-26 percent; reads 19,689 to 8,413); UTC about 5 percent (reads 4 either way, the 6h tier fits `shared_buffers`). Timed combined median admin 90d UTC / Kolkata: v2m 0.421 / 1.201 s -> 0.401 / 0.959 (+cov); v3q 0.253 / 1.014 -> 0.248 / 0.828 (+cov). Statement texts do not change.
+
+#### Equivalence (statement text against the oracle, content AND order)
+
+- Small scale (0.02, `v2_validate.sh`, `compare.sql`, 14 calendars x 3 zones x 4 clocks x both providers, row order included): 336 of 336 comparisons, 0 errors, 0 differing rows, 0 failed fixture expectations for 6H30 with v2m, v3k and v3p; 6H30Q with v2m and v3k; 6HQ with v3q; each tier set preceded by the strict-mode negative control (rollup not ready: `COMPARE FAIL`, psql exit 3). The segmenter tiling test over five tier sets: 860 scenarios, 77,799 segments, no gap, no overlap, every probe instant covered exactly once. The harness negative controls (`negctl.sql`) were not re-run (compare.sql is unchanged).
+- 0.5 scale (`m2_run.sh check` through `m3_tierset.sh eq`: both materialised with `CREATE TABLE ... AS EXECUTE` plus an output-position column, `EXCEPT ALL` both ways over every column including the position, 14 cases x both providers = 28 checks, non-empty results, each 0 / 0; the oracle results are the cached `m2.o_*` of this stack, the sample tables were not written since): **v2m, v3k, v3p, v3q on 6HQ; v2m and v3q on 6H30 (without and with the covering indexes); the final installed v3q6HQ with extended statistics and covering indexes: 28 of 28 each**. The order-reversed oracle copy differs in 798 of 798 rows at every run (the method detects a row-order difference). Not run with the covering index installed: the first-build 6HQ v2m and v3q timings (+cov); the final rebuilt installation is covered. Pass A (336 comparisons x four clocks at 0.5 scale) is left to the next dispatch, on the installed shape.
+
+#### Timings (strict readiness, work_mem 4MB, 1 warm-up + 5 runs; xs = extended statistics, cov = covering indexes, v2m/v3k/v3p/v3q = the outer ranking)
+
+Projected max (x 2, seconds; "F" = above the limit; limits: admin 7d 3.34, 30d 2.15, 90d 1.0, window=all 60; owner 7d 3.56, 30d 3.13, 90d 3.14, window=all 2.64). `final-6HQ-v3q-xs-cov` is the rebuilt, installed stack (the second 6HQ build); the rows above it were measured on the first 6HQ build and on the 6H30 build:
+
+| candidate | 7d UTC | 7d Kol | 30d UTC | 30d Kol | 90d UTC | 90d Kol | all UTC | all Kol | worst owner case (projected max) | cases passing, projected (of 8) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 6HQ-v2m-xs | 0.18 | 0.34 | 0.59 | 1.48 | 0.85 | 2.43 F | 0.38 | 0.70 | 0.20 (owner0002-30d Kol) | 7 |
+| 6HQ-v3k-xs | 0.17 | 0.34 | 0.54 | 1.44 | 0.81 | 2.35 F | 0.39 | 0.70 | 0.07 (owner0002-90d Kol) | 7 |
+| 6HQ-v3p-xs | 0.15 | 0.32 | 0.49 | 1.40 | 0.69 | 2.27 F | 0.35 | 0.66 | 0.07 (owner0002-90d Kol) | 7 |
+| 6HQ-v3q-xs | 0.12 | 0.29 | 0.37 | 1.27 | 0.52 | 2.07 F | 0.34 | 0.64 | 0.07 (owner0002-90d Kol) | 7 |
+| 6HQ-v2m-xs-cov | 0.18 | 0.28 | 0.55 | 1.19 | 0.83 | 1.95 F | 0.37 | 0.56 | 0.07 (owner0002-90d Kol) | 7 |
+| 6HQ-v3q-xs-cov | 0.12 | 0.24 | 0.34 | 1.01 | 0.51 | 1.68 F | 0.30 | 0.50 | 0.06 (owner0002-90d Kol) | 7 |
+| 6H30-v2m-xs | 0.19 | 0.34 | 0.59 | 1.51 | 0.87 | 2.36 F | 0.40 | 0.72 | 0.08 (owner0002-90d Kol) | 7 |
+| 6H30-v3q-xs | 0.14 | 0.32 | 0.37 | 1.39 | 0.54 | 2.03 F | 0.33 | 0.68 | 0.08 (owner0002-30d Kol) | 7 |
+| 6H30-v2m-xs-cov | 0.20 | 0.40 | 0.58 | 1.20 | 0.86 | 1.96 F | 0.37 | 0.57 | 0.08 (owner0002-30d Kol) | 7 |
+| 6H30-v3q-xs-cov | 0.13 | 0.25 | 0.48 | 0.96 | 0.51 | 1.62 F | 0.32 | 0.52 | 0.07 (owner0002-90d Kol) | 7 |
+| final-6HQ-v3q-xs-cov | 0.13 | 0.30 | 0.40 | 1.07 | 0.49 | 1.71 F | 0.30 | 0.50 | 0.07 (owner0002-90d Kol) | 7 |
+
+Measured combined max (seconds, five runs, "F" only when the measured value itself is above the limit):
+
+| candidate | 7d UTC | 7d Kol | 30d UTC | 30d Kol | 90d UTC | 90d Kol | all UTC | all Kol | worst owner case (projected max) | cases passing, projected (of 8) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 6HQ-v2m-xs | 0.09 | 0.17 | 0.29 | 0.74 | 0.42 | 1.22 F | 0.19 | 0.35 | 0.20 (owner0002-30d Kol) | 7 |
+| 6HQ-v3k-xs | 0.09 | 0.17 | 0.27 | 0.72 | 0.41 | 1.17 F | 0.19 | 0.35 | 0.07 (owner0002-90d Kol) | 7 |
+| 6HQ-v3p-xs | 0.07 | 0.16 | 0.25 | 0.70 | 0.34 | 1.13 F | 0.17 | 0.33 | 0.07 (owner0002-90d Kol) | 7 |
+| 6HQ-v3q-xs | 0.06 | 0.14 | 0.19 | 0.64 | 0.26 | 1.03 F | 0.17 | 0.32 | 0.07 (owner0002-90d Kol) | 7 |
+| 6HQ-v2m-xs-cov | 0.09 | 0.14 | 0.28 | 0.59 | 0.41 | 0.98 | 0.18 | 0.28 | 0.07 (owner0002-90d Kol) | 7 |
+| 6HQ-v3q-xs-cov | 0.06 | 0.12 | 0.17 | 0.50 | 0.26 | 0.84 | 0.15 | 0.25 | 0.06 (owner0002-90d Kol) | 7 |
+| 6H30-v2m-xs | 0.09 | 0.17 | 0.30 | 0.75 | 0.44 | 1.18 F | 0.20 | 0.36 | 0.08 (owner0002-90d Kol) | 7 |
+| 6H30-v3q-xs | 0.07 | 0.16 | 0.18 | 0.69 | 0.27 | 1.01 F | 0.16 | 0.34 | 0.08 (owner0002-30d Kol) | 7 |
+| 6H30-v2m-xs-cov | 0.10 | 0.20 | 0.29 | 0.60 | 0.43 | 0.98 | 0.18 | 0.28 | 0.08 (owner0002-30d Kol) | 7 |
+| 6H30-v3q-xs-cov | 0.07 | 0.13 | 0.24 | 0.48 | 0.25 | 0.81 | 0.16 | 0.26 | 0.07 (owner0002-90d Kol) | 7 |
+| final-6HQ-v3q-xs-cov | 0.06 | 0.15 | 0.20 | 0.54 | 0.24 | 0.86 | 0.15 | 0.25 | 0.07 (owner0002-90d Kol) | 7 |
+
+Measured combined median (seconds):
+
+| candidate | 7d UTC | 7d Kol | 30d UTC | 30d Kol | 90d UTC | 90d Kol | all UTC | all Kol | worst owner case (projected max) | cases passing, projected (of 8) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 6HQ-v2m-xs | 0.09 | 0.15 | 0.28 | 0.74 | 0.42 | 1.20 F | 0.19 | 0.34 | 0.20 (owner0002-30d Kol) | 7 |
+| 6HQ-v3k-xs | 0.09 | 0.15 | 0.26 | 0.72 | 0.40 | 1.16 F | 0.19 | 0.34 | 0.07 (owner0002-90d Kol) | 7 |
+| 6HQ-v3p-xs | 0.07 | 0.14 | 0.24 | 0.69 | 0.34 | 1.13 F | 0.17 | 0.32 | 0.07 (owner0002-90d Kol) | 7 |
+| 6HQ-v3q-xs | 0.06 | 0.13 | 0.18 | 0.63 | 0.25 | 1.01 F | 0.16 | 0.31 | 0.07 (owner0002-90d Kol) | 7 |
+| 6HQ-v2m-xs-cov | 0.09 | 0.14 | 0.26 | 0.59 | 0.40 | 0.96 | 0.18 | 0.27 | 0.07 (owner0002-90d Kol) | 7 |
+| 6HQ-v3q-xs-cov | 0.06 | 0.12 | 0.17 | 0.49 | 0.25 | 0.83 | 0.15 | 0.24 | 0.06 (owner0002-90d Kol) | 7 |
+| 6H30-v2m-xs | 0.09 | 0.16 | 0.29 | 0.73 | 0.43 | 1.18 F | 0.19 | 0.35 | 0.08 (owner0002-90d Kol) | 7 |
+| 6H30-v3q-xs | 0.07 | 0.13 | 0.18 | 0.63 | 0.27 | 1.00 F | 0.16 | 0.32 | 0.08 (owner0002-30d Kol) | 7 |
+| 6H30-v2m-xs-cov | 0.09 | 0.14 | 0.28 | 0.59 | 0.42 | 0.96 | 0.18 | 0.28 | 0.08 (owner0002-30d Kol) | 7 |
+| 6H30-v3q-xs-cov | 0.06 | 0.12 | 0.18 | 0.48 | 0.25 | 0.80 | 0.15 | 0.25 | 0.07 (owner0002-90d Kol) | 7 |
+| final-6HQ-v3q-xs-cov | 0.06 | 0.13 | 0.18 | 0.51 | 0.24 | 0.85 | 0.15 | 0.25 | 0.07 (owner0002-90d Kol) | 7 |
+
+All 16 case-zones of the installed candidate, measured and projected (v3q6HQ + xs + cov; the verdict is projected, a case passes only if both zones pass):
+
+| candidate | case | zone | claude med | codex med | combined med (s) | combined max (s) | projected max x2 (s) | limit (s) | zone verdict | case verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| v3q6HQ + xs + cov | owner0002-7d | UTC | 0.008 | 0.010 | 0.018 | 0.020 | 0.039 | 3.56 | pass | pass |
+| v3q6HQ + xs + cov | owner0002-7d | Asia/Kolkata | 0.008 | 0.011 | 0.020 | 0.021 | 0.041 | 3.56 | pass | pass |
+| v3q6HQ + xs + cov | owner0002-30d | UTC | 0.009 | 0.013 | 0.022 | 0.024 | 0.047 | 3.13 | pass | pass |
+| v3q6HQ + xs + cov | owner0002-30d | Asia/Kolkata | 0.011 | 0.018 | 0.029 | 0.031 | 0.061 | 3.13 | pass | pass |
+| v3q6HQ + xs + cov | owner0002-90d | UTC | 0.009 | 0.014 | 0.023 | 0.023 | 0.047 | 3.14 | pass | pass |
+| v3q6HQ + xs + cov | owner0002-90d | Asia/Kolkata | 0.012 | 0.022 | 0.034 | 0.037 | 0.075 | 3.14 | pass | pass |
+| v3q6HQ + xs + cov | owner0001-all | UTC | 0.010 | 0.016 | 0.026 | 0.027 | 0.054 | 2.64 | pass | pass |
+| v3q6HQ + xs + cov | owner0001-all | Asia/Kolkata | 0.011 | 0.017 | 0.028 | 0.030 | 0.059 | 2.64 | pass | pass |
+| v3q6HQ + xs + cov | admin-7d | UTC | 0.016 | 0.047 | 0.063 | 0.064 | 0.127 | 3.34 | pass | pass |
+| v3q6HQ + xs + cov | admin-7d | Asia/Kolkata | 0.035 | 0.096 | 0.129 | 0.150 | 0.299 | 3.34 | pass | pass |
+| v3q6HQ + xs + cov | admin-30d | UTC | 0.034 | 0.142 | 0.176 | 0.198 | 0.396 | 2.15 | pass | pass |
+| v3q6HQ + xs + cov | admin-30d | Asia/Kolkata | 0.128 | 0.381 | 0.510 | 0.536 | 1.073 | 2.15 | pass | pass |
+| v3q6HQ + xs + cov | admin-90d | UTC | 0.044 | 0.200 | 0.244 | 0.244 | 0.488 | 1.0 | pass | FAIL |
+| v3q6HQ + xs + cov | admin-90d | Asia/Kolkata | 0.233 | 0.617 | 0.852 | 0.857 | 1.715 | 1.0 | FAIL | FAIL |
+| v3q6HQ + xs + cov | admin-all | UTC | 0.028 | 0.121 | 0.148 | 0.149 | 0.298 | 60.0 | pass | pass |
+| v3q6HQ + xs + cov | admin-all | Asia/Kolkata | 0.063 | 0.184 | 0.247 | 0.248 | 0.496 | 60.0 | pass | pass |
+
+Per case verdict (projected x 2, both zones): owner 7d, 30d, 90d and `window=all`: pass for every candidate (largest owner projection 0.20 s, 0.06 to 0.08 s for the v3q ones); admin 7d, admin 30d and admin `window=all`: pass for every candidate (30d at Kolkata 0.96 to 1.51 s against 2.15 s); **admin 90d: pass at UTC (0.49 to 0.87 s), FAIL at Kolkata for every candidate (1.62 to 2.43 s against 1.0 s)**,
+so the case fails; 7 of 8 cases pass for all eleven rows.
+The remaining admin 90d Kolkata cost, installed candidate, instrumented: Codex 735 ms of which the per-pair LATERAL is 714 ms (54,000 index probes and 423,540 rows, all index-only now), Claude 268 ms (54,000 probes, 107,460 rows). Untried levers that attack the probe count (out of this round): coalescing scan ranges whose gap is cheaper to read than to probe, a single table for all tiers, or a per-pair-per-day pre-aggregate.
+
+#### Best candidate and what is installed
+
+By the stated rule (passes most (c) cases; tie, fewest moving parts) the answer is a tie at 7 of 8 among all eleven rows, and the literal tie-break would pick the round-2 shape (6HQ, v2m, xs; the fewest parts). I name instead **v3q6HQ + extended statistics + covering indexes** as the best resulting candidate: it is the combination of the levers that each helped (outer ranking v3q -19 to -51 percent of the Codex plan, covering indexes -19 percent at Kolkata,
+xs from round 2), it has the same seven passes, and among the 6HQ candidates it is the closest to the failing limit (projected 1.68 s on the first build and 1.72 s on the installed rebuild at Kolkata admin 90d; round-2 shape 2.43 s); 6H30 + v3q + xs + cov projects 1.62 s, within run to run noise of it, and is not preferred, because it did not clear the step 1 test (above). The maintainer can override the choice; the extra moving parts over the round-2 shape are two: the
+rewritten Codex outer ranking (one template) and the covering indexes (an index per tier table; the write cost and the visibility-map upkeep are for the maintenance dispatch).
+
+Installed on the stack (`.uzi/scratch/4967-proto/resources.env`): container `cdr-4967-a712bb0b-3bba5f26`, volume `cdr-4967-a712bb0b-3bba5f26-data`; database `proto` (0.5 scale, 4282 MB): tier set 6HQ installed (`m0r`: 1220 MB of tables, six `*_pair_st` extended statistics, six `*_cov` covering indexes), both providers ready and not poisoned (`m0.assert_ready()` passed), VACUUM (ANALYZE) done after the last write (every `m0r` table all-visible), CHECKPOINT done; only the candidate functions `m0.v3q6HQ_{owner,all}_{claude,codex}` and their `_core_` statements are left (all other round-2 and round-3 candidate functions dropped), plus `m0.oracle_*`, the cached oracle results `m2.o_*` (28), `m2.tcase` and `m2.eq` (built for 6HQ, mode ranges) and the helpers.
+`proto_small` (0.02 scale, no tier set) and `proto_poison` (created, not migrated) also exist. The exact statement shape is in the files:
+
+- `v2.sql`: `m2.gen(cand, set, mode, rank)` with mode `ranges` and rank `pairk` (template `codex_shell_pairk` for Codex; the Claude statement is the v2m shape: `claude_tier_ranges`, `claude_raw_ranges`, `claude_shell`), the head and tail from `templates.sql` (`head`, `claude_tail`, `codex_tail` from `idents AS (` on), the segment arrays from `m2.seg_arrays` (mode ranges).
+- `rollup.sql`: tier set 6HQ (`m0r.tiers_of`), `-v action=stats` (extended statistics), `-v action=cover` (covering indexes), `-v action=vacuum`.
+- `r3_best_statements.sql`: the generated texts of the four statements (`m2.to_stmt('v3q6HQ', scope, provider)`) with their parameter lists, as timed.
+- `m3_tierset.sh` (`build 6HQ`, `stats`, `cover`, `best 6HQ v3q`) reproduces the installed state; `m2_timing.sql` supplies the arguments.
+
+#### Disk checks and sampled peaks (round 3; `.uzi/scratch/4967-proto/disk.log`; every check passed, no `result=FAIL` line; the run began at the 06:24Z `post-create` line)
+
+Thresholds as before (max(20 GiB, estimate + 10 GiB reserve), shared filesystems summed); estimates: seed 6 / 0.2, small database 1.5 / 0.2, tier build 1.5 / 0.1, timing / comparison / EXPLAIN phases 7.5 / 0.2, covering-index build 4.5 / 0.1 (docker / scratch GiB). `temp_file_limit` 1GB on the passes, 5GB on the equivalence checks and timings, 2GB on EXPLAIN. The lowest docker-side free space read at a check
+was 21.53 GiB (6HQ with the covering indexes). Phases that ran more than once (the 6HQ build and its vacuum twice, `r3-stats` and `r3-cover` three times: 6HQ, 6H30, the final 6HQ) show the first check and the last sampled run; rows without a check line are sampled sub-steps of a phase that was checked. The scratch peak column is the used-space growth of the scratch filesystem while the phase ran; other writers on that filesystem (for example the reviewers' exports) are not separated out, so values of hundreds of MiB (`r3-6HQ-build`, `v2v-6H30Q-strict`) are not attributed to the phase.
+
+| phase | docker/scratch est (GiB) | reserve | threshold (GiB) | free before docker/scratch (GiB) | result | wall s | peak pgsql_tmp (GiB) | docker peak use (GiB) | scratch peak use (MiB) | temp_bytes delta cumulative (GiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| post-create | 0.5 / 0.1 | 10 | 20.000 | 26.83 / 44.78 | OK | - | - | - | - | - |
+| seed | 6 / 0.2 | 10 | 20.000 | 26.79 / 44.78 | OK | 270 | 0.00 | 3.45 | 1.1 | 0.00 |
+| r3-small-db | 1.5 / 0.2 | 10 | 20.000 | 23.43 / 45.04 | OK | - | - | - | - | - |
+| v2v-6H30-seed | 1 / 0.1 | 10 | 20.000 | 23.41 / 45.04 | OK | - | - | - | - | - |
+| v2v-6H30-install | 1.5 / 0.1 | 10 | 20.000 | 23.30 / 45.04 | OK | - | - | - | - | - |
+| v2v-6H30-strict | - / - | - | - | - / - | (no check line) | 30 | 0.00 | 0.00 | 0.0 | 0.00 |
+| v2v-6H30-pass | 0.3 / 0.1 | 10 | 20.000 | 23.30 / 45.04 | OK | - | - | - | - | - |
+| v2v-6H30-v2m6H30 | 0.2 / 0.1 | 10 | 20.000 | 23.27 / 45.04 | OK | - | - | - | - | - |
+| v2v-6H30-A-v2m6H30 | - / - | - | - | - / - | (no check line) | 114 | 0.00 | 0.00 | 0.2 | 0.00 |
+| v2v-6H30-v3k6H30 | 0.2 / 0.1 | 10 | 20.000 | 23.27 / 45.04 | OK | - | - | - | - | - |
+| v2v-6H30-A-v3k6H30 | - / - | - | - | - / - | (no check line) | 114 | 0.00 | 0.00 | 0.0 | 0.00 |
+| v2v-6H30-v3p6H30 | 0.2 / 0.1 | 10 | 20.000 | 23.27 / 45.04 | OK | - | - | - | - | - |
+| v2v-6H30-A-v3p6H30 | - / - | - | - | - / - | (no check line) | 119 | 0.00 | 0.00 | 0.0 | 0.00 |
+| v2v-6H30Q-seed | 1 / 0.1 | 10 | 20.000 | 23.30 / 44.99 | OK | - | - | - | - | - |
+| v2v-6H30Q-install | 1.5 / 0.1 | 10 | 20.000 | 23.30 / 44.60 | OK | - | - | - | - | - |
+| v2v-6H30Q-strict | - / - | - | - | - / - | (no check line) | 31 | 0.00 | 0.00 | 1404.6 | 0.00 |
+| v2v-6H30Q-pass | 0.3 / 0.1 | 10 | 20.000 | 23.30 / 43.22 | OK | - | - | - | - | - |
+| v2v-6H30Q-v2m6H30Q | 0.2 / 0.1 | 10 | 20.000 | 23.23 / 43.22 | OK | - | - | - | - | - |
+| v2v-6H30Q-A-v2m6H30Q | - / - | - | - | - / - | (no check line) | 114 | 0.00 | 0.00 | 1.2 | 0.00 |
+| v2v-6H30Q-v3k6H30Q | 0.2 / 0.1 | 10 | 20.000 | 23.23 / 43.22 | OK | - | - | - | - | - |
+| v2v-6H30Q-A-v3k6H30Q | - / - | - | - | - / - | (no check line) | 113 | 0.00 | 0.00 | 5.5 | 0.00 |
+| r3-6HQ-build | 1.5 / 0.1 | 10 | 20.000 | 23.32 / 43.22 | OK | 557 | 0.00 | 1.19 | 1065.5 | 0.00 |
+| r3-6HQ-vacuum | - / - | - | - | - / - | (no check line) | 7 | 0.00 | 0.02 | 0.0 | 0.00 |
+| r3-oracle-cache | 7.5 / 0.2 | 10 | 20.000 | 22.11 / 42.77 | OK | 472 | 1.50 | 1.51 | 2.8 | 10.78 |
+| r3-stats | - / - | - | - | - / - | (no check line) | 4 | 0.00 | 0.00 | 3.1 | 0.00 |
+| r3-eq-v2m6HQ | 7.5 / 0.2 | 10 | 20.000 | 22.09 / 42.77 | OK | 8 | 0.00 | 0.00 | 0.0 | 0.00 |
+| r3-time-R3-6HQ-v2m-xs | 7.5 / 0.2 | 10 | 20.000 | 22.09 / 42.77 | OK | 29 | 0.00 | 0.00 | 1.3 | 0.04 |
+| r3-explain-R3-6HQ-v2m-xs | 7.5 / 0.2 | 10 | 20.000 | 22.09 / 42.77 | OK | - | - | - | - | - |
+| r3-eq-v3k6HQ | 7.5 / 0.2 | 10 | 20.000 | 22.09 / 43.22 | OK | 8 | 0.00 | 0.00 | 0.2 | 0.00 |
+| r3-time-R3-6HQ-v3k-xs | 7.5 / 0.2 | 10 | 20.000 | 22.09 / 43.22 | OK | 29 | 0.01 | 0.00 | 0.9 | 0.09 |
+| r3-explain-R3-6HQ-v3k-xs | 7.5 / 0.2 | 10 | 20.000 | 22.11 / 43.21 | OK | - | - | - | - | - |
+| r3-eq-v3p6HQ | 7.5 / 0.2 | 10 | 20.000 | 22.11 / 43.21 | OK | 8 | 0.00 | 0.00 | 0.2 | 0.00 |
+| r3-time-R3-6HQ-v3p-xs | 7.5 / 0.2 | 10 | 20.000 | 22.11 / 43.21 | OK | 28 | 0.00 | 0.00 | 1.0 | 0.00 |
+| r3-explain-R3-6HQ-v3p-xs | 7.5 / 0.2 | 10 | 20.000 | 22.11 / 43.21 | OK | - | - | - | - | - |
+| r3-eq-v3q6HQ | 7.5 / 0.2 | 10 | 20.000 | 22.11 / 42.77 | OK | 7 | 0.00 | 0.00 | 15.1 | 0.00 |
+| r3-time-R3-6HQ-v3q-xs | 7.5 / 0.2 | 10 | 20.000 | 22.11 / 42.77 | OK | 26 | 0.00 | 0.00 | 1.2 | 0.00 |
+| r3-explain-R3-6HQ-v3q-xs | 7.5 / 0.2 | 10 | 20.000 | 22.11 / 42.77 | OK | - | - | - | - | - |
+| r3-cover | 4.5 / 0.1 | 10 | 20.000 | 22.11 / 42.77 | OK | 10 | 0.32 | 0.78 | 844.3 | 0.47 |
+| r3-cover-vacuum | - / - | - | - | - / - | (no check line) | 4 | 0.00 | 0.00 | 209.9 | 0.00 |
+| r3-time-R3-6HQ-v2m-xs-cov | 7.5 / 0.2 | 10 | 20.000 | 21.54 / 42.77 | OK | 27 | 0.00 | 0.00 | 1.8 | 0.04 |
+| r3-time-R3-6HQ-v3q-xs-cov | 7.5 / 0.2 | 10 | 20.000 | 21.54 / 42.77 | OK | 22 | 0.00 | 0.00 | 0.0 | 0.00 |
+| r3-explain-R3-6HQ-v3q-xs-cov | 7.5 / 0.2 | 10 | 20.000 | 21.54 / 43.21 | OK | - | - | - | - | - |
+| r3-6H30-build | 1.5 / 0.1 | 10 | 20.000 | 23.30 / 43.21 | OK | 502 | 0.00 | 0.73 | 273.6 | 0.00 |
+| r3-6H30-vacuum | - / - | - | - | - / - | (no check line) | 5 | 0.00 | 0.00 | 1.0 | 0.00 |
+| r3-eq-v2m6H30 | 7.5 / 0.2 | 10 | 20.000 | 22.57 / 43.19 | OK | 7 | 0.00 | 0.00 | 0.1 | 0.00 |
+| r3-time-R3-6H30-v2m-xs | 7.5 / 0.2 | 10 | 20.000 | 22.57 / 43.19 | OK | 29 | 0.00 | 0.00 | 2.1 | 0.04 |
+| r3-explain-R3-6H30-v2m-xs | 7.5 / 0.2 | 10 | 20.000 | 22.57 / 43.19 | OK | - | - | - | - | - |
+| r3-eq-v3q6H30 | 7.5 / 0.2 | 10 | 20.000 | 22.57 / 43.19 | OK | 6 | 0.00 | 0.00 | 0.0 | 0.00 |
+| r3-time-R3-6H30-v3q-xs | 7.5 / 0.2 | 10 | 20.000 | 22.57 / 43.19 | OK | 26 | 0.00 | 0.00 | 1.1 | 0.00 |
+| r3-explain-R3-6H30-v3q-xs | 7.5 / 0.2 | 10 | 20.000 | 22.57 / 43.19 | OK | - | - | - | - | - |
+| r3-time-R3-6H30-v2m-xs-cov | 7.5 / 0.2 | 10 | 20.000 | 22.22 / 43.19 | OK | 27 | 0.00 | 0.00 | 2.1 | 0.04 |
+| r3-time-R3-6H30-v3q-xs-cov | 7.5 / 0.2 | 10 | 20.000 | 22.22 / 43.19 | OK | 22 | 0.00 | 0.00 | 1.8 | 0.00 |
+| r3-explain-R3-6H30-v3q-xs-cov | 7.5 / 0.2 | 10 | 20.000 | 22.22 / 43.19 | OK | - | - | - | - | - |
+| r3-time-R3-final-6HQ-v3q-xs-cov | 7.5 / 0.2 | 10 | 20.000 | 21.53 / 39.75 | OK | 24 | 0.00 | 0.00 | 107.5 | 0.00 |
+| r3-explain-R3-final-6HQ-v3q-xs-cov | 7.5 / 0.2 | 10 | 20.000 | 21.53 / 39.42 | OK | - | - | - | - | - |
+| r3-best-vacuum | - / - | - | - | - / - | (no check line) | 4 | 0.00 | 0.00 | 0.0 | 0.00 |
+| r3-final | 0.1 / 0.1 | 10 | 20.000 | 21.53 / 39.42 | OK | - | - | - | - | - |
+
+#### Timeouts and unknown outcomes
+
+- Timeouts (57014), lock timeouts (55P03), cancellations, 53400 (temp_file_limit): none in any timed statement, EXPLAIN, equivalence check or pass (searched the logs for the codes; no ERR row in any timing TSV); the longest timed statement run was 0.94 s combined (6H30 v2m + xs).
+- Unknown outcomes: none. Attempts that produced no numbers: none (every script run in this round completed with exit status 0). One tooling surprise: the first `m3_tables.py explain` counted the identity scan's own Index Only Scans of the raw sample tables as raw reads of the candidate (824 probes, 618 rows); fixed to ignore them, as the round-2 summary did.

@@ -72,6 +72,7 @@ BEGIN
     IF nt >= 1 THEN s := s || m2.fmt_arr(sa.a1s, sa.a1e, sa.a1o, p_mode); END IF;
     IF nt >= 2 THEN s := s || m2.fmt_arr(sa.a2s, sa.a2e, sa.a2o, p_mode); END IF;
     IF nt >= 3 THEN s := s || m2.fmt_arr(sa.a3s, sa.a3e, sa.a3o, p_mode); END IF;
+    IF nt >= 4 THEN s := s || m2.fmt_arr(sa.a4s, sa.a4e, sa.a4o, p_mode); END IF;
     RETURN s || m2.fmt_arr(sa.a0s, sa.a0e, sa.a0o, p_mode);
 END
 $$;

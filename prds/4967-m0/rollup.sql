@@ -6,10 +6,15 @@
 --   psql ... -v action=vacuum -f rollup.sql                    VACUUM (ANALYZE) every m0r table (after each pass / trigger work)
 --   psql ... -v action=stats -f rollup.sql                     CREATE STATISTICS (ndistinct, dependencies) on (user, identity) of
 --                                                              every m0r tier table, then ANALYZE them (round 2 lever, see README)
+--   psql ... -v action=cover -f rollup.sql                     round 3: one covering secondary index per tier table (key = the leading
+--                                                              pair + grain_start, INCLUDE = every column the readers use); run
+--                                                              action=vacuum afterwards so the visibility map is set (index-only scans)
+--   psql ... -v action=uncover -f rollup.sql                   drop those indexes
 -- Always run with -v ON_ERROR_STOP=1.
 --
 -- Tier sets (every tier divides the 1-day lock chunk and shares the date_bin origin 2000-01-01 00:00:00+00):
 --   H = 1h      HQ = 1h + 15m      6HQ = 6h + 1h + 15m
+--   round 3:  6H30 = 6h + 1h + 30m      6H30Q = 6h + 1h + 30m + 15m (the 15m tier only serves :15/:45 zone offsets such as Asia/Kathmandu)
 --
 -- Per provider and tier one table, m0r.anthropic_<tier> and m0r.codex_<tier> (tier names 6h, 1h, 15m), keyed by
 -- (user, identity, grain_start[, window key]). State: m0r.state(provider, ready, poisoned, generation).
@@ -41,7 +46,8 @@
   \set action install
 \endif
 SELECT (:'action' = 'drop') AS m0r_is_drop, (:'action' = 'install') AS m0r_is_install,
-       (:'action' = 'vacuum') AS m0r_is_vacuum, (:'action' = 'stats') AS m0r_is_stats \gset
+       (:'action' = 'vacuum') AS m0r_is_vacuum, (:'action' = 'stats') AS m0r_is_stats,
+       (:'action' = 'cover') AS m0r_is_cover, (:'action' = 'uncover') AS m0r_is_uncover \gset
 \if :m0r_is_drop
   DROP SCHEMA IF EXISTS m0r CASCADE;
   SELECT count(*) AS m0r_triggers_left FROM pg_trigger WHERE tgname LIKE 'm0r\_%';
@@ -65,6 +71,20 @@ SELECT (:'action' = 'drop') AS m0r_is_drop, (:'action' = 'install') AS m0r_is_in
    WHERE n.nspname = 'm0r' AND c.relkind = 'r' AND c.relname ~ '^(anthropic|codex)_' ORDER BY c.relname \gexec
   SELECT count(*) AS m0r_statistics_objects FROM pg_statistic_ext e JOIN pg_namespace n ON n.oid = e.stxnamespace WHERE n.nspname = 'm0r';
   \echo 'm0r extended statistics created and analyzed'
+\elif :m0r_is_cover
+  -- Covering secondary indexes (round 3): the per-pair range reads become index-only scans when the visibility map is set.
+  SELECT format('CREATE INDEX IF NOT EXISTS %I ON m0r.%I (user_id, %I, grain_start) INCLUDE (%s)', c.relname || '_cov', c.relname,
+                CASE WHEN c.relname LIKE 'anthropic\_%' THEN 'user_secret_id' ELSE 'provider_account_id' END,
+                CASE WHEN c.relname LIKE 'anthropic\_%' THEN 'samples, five_n, five_max, seven_n, seven_max'
+                     ELSE 'window_id, slot, window_seconds_null, window_seconds, samples, reported, max_used, approx' END)
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = 'm0r' AND c.relkind = 'r' AND c.relname ~ '^(anthropic|codex)_' ORDER BY c.relname \gexec
+  SELECT count(*) AS m0r_covering_indexes FROM pg_indexes WHERE schemaname = 'm0r' AND indexname LIKE '%\_cov';
+  \echo 'm0r covering indexes created'
+\elif :m0r_is_uncover
+  SELECT format('DROP INDEX IF EXISTS m0r.%I', indexname) FROM pg_indexes WHERE schemaname = 'm0r' AND indexname LIKE '%\_cov' ORDER BY indexname \gexec
+  SELECT count(*) AS m0r_covering_indexes FROM pg_indexes WHERE schemaname = 'm0r' AND indexname LIKE '%\_cov';
+  \echo 'm0r covering indexes dropped'
 \elif :m0r_is_install
 
 DROP SCHEMA IF EXISTS m0r CASCADE;
@@ -160,7 +180,7 @@ DECLARE
     v_cols_c constant text := 'samples, reported, max_used, approx';
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM m0r.tiers_of(p_set)) THEN
-        RAISE EXCEPTION 'unknown tier set % (want H, HQ or 6HQ)', p_set;
+        RAISE EXCEPTION 'unknown tier set % (want H, HQ, 6HQ, 6H30 or 6H30Q)', p_set;
     END IF;
     INSERT INTO m0r.config VALUES (p_set);
     INSERT INTO m0r.tier SELECT * FROM m0r.tiers_of(p_set);
@@ -499,7 +519,8 @@ $install$;
 CREATE FUNCTION m0r.tiers_of(p_set text) RETURNS TABLE (name text, secs int, rank int)
 LANGUAGE sql IMMUTABLE AS $$
 SELECT t.name, t.secs, (row_number() OVER (ORDER BY t.secs DESC))::int
-FROM (VALUES ('6h', 21600, '{6HQ}'::text[]), ('1h', 3600, '{H,HQ,6HQ}'), ('15m', 900, '{HQ,6HQ}')) t(name, secs, sets)
+FROM (VALUES ('6h', 21600, '{6HQ,6H30,6H30Q}'::text[]), ('1h', 3600, '{H,HQ,6HQ,6H30,6H30Q}'), ('30m', 1800, '{6H30,6H30Q}'),
+             ('15m', 900, '{HQ,6HQ,6H30Q}')) t(name, secs, sets)
 WHERE p_set = ANY (t.sets)
 $$;
 
@@ -600,6 +621,6 @@ $$;
 SELECT m0r.install(:'tierset') AS installed;
 SELECT provider, ready, poisoned, generation FROM m0r.state ORDER BY provider;
 \else
-  \echo 'rollup.sql: -v action=install|drop|vacuum|stats (and -v tierset=H|HQ|6HQ for install)'
+  \echo 'rollup.sql: -v action=install|drop|vacuum|stats|cover|uncover (and -v tierset=H|HQ|6HQ|6H30|6H30Q for install)'
   SELECT 1/0;
 \endif

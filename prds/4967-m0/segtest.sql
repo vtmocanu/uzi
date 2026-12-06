@@ -2,7 +2,7 @@
 --
 --   cat bounds.sql templates.sql segtest.sql | proto.sh psql -d proto -f -
 --
--- For every scenario and every tier set (H = 3600; HQ = 3600,900; 6HQ = 21600,3600,900) m0.segments_check asserts
+-- For every scenario and every tier set (H = 3600; HQ = 3600,900; 6HQ = 21600,3600,900; round 3: 6H30 = 21600,3600,1800; 6H30Q = 21600,3600,1800,900) m0.segments_check asserts
 -- that the segments tile every route bucket with no gap and no overlap, that tier segments sit on their grid, and
 -- that every probe instant (segment edges +-1 microsecond, every distinct sample bucket_start of both tables) is
 -- covered by exactly one segment when the oracle's predicate admits it and by none otherwise. Scenarios: the
@@ -14,7 +14,7 @@
 SET TimeZone = 'America/Los_Angeles';
 DO $t$
 DECLARE
-    v_sets int[][] := ARRAY[ARRAY[3600, 0, 0], ARRAY[3600, 900, 0], ARRAY[21600, 3600, 900]];
+    v_sets int[][] := ARRAY[ARRAY[3600, 0, 0, 0], ARRAY[3600, 900, 0, 0], ARRAY[21600, 3600, 900, 0], ARRAY[21600, 3600, 1800, 0], ARRAY[21600, 3600, 1800, 900]];
     v_set int[];
     v_nows timestamptz[] := ARRAY['2026-11-20 12:00:00+00', '2026-11-20 12:37:12+00', '2026-11-20 12:37:12.345678+00',
                                   '2026-11-20 13:00:00+00', '2026-11-20 12:14:59.999999+00', '2026-11-20 00:00:01+00',
@@ -28,8 +28,8 @@ DECLARE
     v_tiers int[];
     v_starts timestamptz[]; v_ends timestamptz[]; v_pos timestamptz; v_len int; i int; j int;
 BEGIN
-    FOR j IN 1..3 LOOP
-        v_tiers := ARRAY(SELECT x FROM unnest(v_sets[j:j][1:3]) x WHERE x > 0);
+    FOR j IN 1..5 LOOP
+        v_tiers := ARRAY(SELECT x FROM unnest(v_sets[j:j][1:4]) x WHERE x > 0);
         FOREACH v_now IN ARRAY v_nows LOOP
             FOREACH v_tz IN ARRAY ARRAY['UTC', 'Asia/Kolkata', 'Asia/Kathmandu'] LOOP
                 FOREACH v_win IN ARRAY ARRAY['7d', '30d', '90d', 'all'] LOOP
@@ -54,7 +54,7 @@ BEGIN
             v_total := v_total + v_segs; v_n := v_n + 1;
         END LOOP;
     END LOOP;
-    RAISE NOTICE 'SEGMENTER PASS: % scenarios (3 tier sets), % segments checked, no gap, no overlap, every probe covered exactly once', v_n, v_total;
+    RAISE NOTICE 'SEGMENTER PASS: % scenarios (5 tier sets), % segments checked, no gap, no overlap, every probe covered exactly once', v_n, v_total;
 END
 $t$;
 RESET TimeZone;

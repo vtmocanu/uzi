@@ -2,7 +2,9 @@
 # Issue #4967 M1 prototype, round 2: the v2 candidates (v2.sql) for one tier set, correctness at SMALL scale.
 # Non-normative prototype tooling; through proto.sh only; every psql carries -v ON_ERROR_STOP=1.
 #
-#   PROTO_DB=proto_small v2_validate.sh <H|HQ|6HQ>
+#   PROTO_DB=proto_small v2_validate.sh <H|HQ|6HQ|6H30|6H30Q>
+#   V2V_VARIANTS="range:oracle ranges:oracle ranges:keys ranges:pair"   (default "range:oracle ranges:oracle"; <mode>:<outer ranking>,
+#                                                                         candidates v2<set>, v2m<set>, v3k<set>, v3p<set>, v3q<set>; round 3)
 #
 # The database must be migrated and must NOT have a tier set installed. The script RESEEDS it at scale 0.02 (so the
 # fixture expectations of compare.sql hold, whatever an earlier trigger path did) and therefore REFUSES the default
@@ -15,7 +17,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 P="$HERE/proto.sh"
-SET="${1:?usage: v2_validate.sh <H|HQ|6HQ>}"
+SET="${1:?usage: v2_validate.sh <H|HQ|6HQ|6H30|6H30Q>}"
+VARIANTS="${V2V_VARIANTS:-range:oracle ranges:oracle}"
 DB="${PROTO_DB:-proto}"
 OUT="$ROOT/.uzi/scratch/4967-proto"
 mkdir -p "$OUT"
@@ -27,11 +30,11 @@ PSQL=("$P" psql -d "$DB" -v ON_ERROR_STOP=1)
 step() { printf '== v2 %s: %s\n' "$SET" "$*" >&2; }
 log() { printf '%s/v2v-%s-%s.log' "$OUT" "$SET" "$1"; }
 
-compare() { # <label> <mode> <candidate> [nows expect]
-  local label="$1" mode="$2" cand="$3" extra=()
-  [ "$#" -le 3 ] || extra=(-v "nows=$4" -v "expect=$5")
+compare() { # <label> <mode> <rank> <candidate> [nows expect]
+  local label="$1" mode="$2" rank="$3" cand="$4" extra=()
+  [ "$#" -le 4 ] || extra=(-v "nows=$5" -v "expect=$6")
   (cd "$HERE" && cat oracle.sql bounds.sql templates.sql v2.sql compare.sql) |
-    "$P" sample "v2v-$SET-$label" -- "${PSQL[@]}" -v "candidate=$cand" -v "tierset=$SET" -v "mode=$mode" "${extra[@]}" -f - >"$(log "compare-$label")" 2>&1
+    "$P" sample "v2v-$SET-$label" -- "${PSQL[@]}" -v "candidate=$cand" -v "tierset=$SET" -v "mode=$mode" -v "rank=$rank" "${extra[@]}" -f - >"$(log "compare-$label")" 2>&1
 }
 
 step "seed (scale 0.02) into database $DB"
@@ -44,7 +47,7 @@ step "install"
 
 step "strict-mode negative control (rollup not ready: COMPARE FAIL expected)"
 rc=0
-compare strict range "v2$SET" 2026-11-20T12:00:00Z 84 || rc=$?
+compare strict range oracle "v2$SET" 2026-11-20T12:00:00Z 84 || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q 'COMPARE FAIL' "$(log compare-strict)" || ! grep -q 'object_not_in_prerequisite_state\|refusing the oracle fallback' "$(log compare-strict)"; then
   echo "v2_validate.sh: the strict-mode negative control did NOT fail as expected (rc=$rc)" >&2
   exit 1
@@ -58,13 +61,13 @@ step "pass, vacuum, assert"
 "${PSQL[@]}" -Atc 'SELECT m0.assert_ready()' >/dev/null
 "${PSQL[@]}" -Atc "SELECT provider || ' ready=' || ready || ' poisoned=' || poisoned FROM m0r.state ORDER BY 1" >&2
 
-for mode in range ranges; do
-  cand="v2$SET"
-  [ "$mode" = range ] || cand="v2m$SET"
-  step "compare A, $cand (mode $mode), default clocks"
+for variant in $VARIANTS; do
+  mode="${variant%%:*}"; rank="${variant#*:}"
+  case "$rank" in keys) cand="v3k$SET" ;; pair) cand="v3p$SET" ;; pairk) cand="v3q$SET" ;; *) if [ "$mode" = range ]; then cand="v2$SET"; else cand="v2m$SET"; fi ;; esac
+  step "compare A, $cand (mode $mode, outer ranking $rank), default clocks"
   "$P" diskcheck "v2v-$SET-$cand" 0.2 0.1
   "${PSQL[@]}" -Atc 'SELECT m0.assert_ready()' >/dev/null
-  compare "A-$cand" "$mode" "$cand"
+  compare "A-$cand" "$mode" "$rank" "$cand"
   grep -E 'COMPARE (PASS|FAIL)' "$(log "compare-A-$cand")" >&2
 done
 
