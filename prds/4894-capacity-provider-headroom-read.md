@@ -3,7 +3,7 @@
 **Issue**: #4894
 **Builds on**: PRD 4692 (`prds/done/4692-provider-usage-limit-history.md`), which records the samples and left "any read API" to a later issue.
 **Blocked by**: the worker-slot samples PRD (#4893). Both change the Capacity DTO, handler and fixtures, so they land in sequence.
-**Status**: Open. The #4894 run's plan split section 6's M1 into three run milestones; its first (the store statements, their tests, the plan guard and the measurement harness) is delivered, so section 6's M1 is only partly delivered. The API, the full measurement, docs and specs are deferred by the maintainer (2026-12-01) after the M1 measurement predicted a miss on the live gate. Follow-up: evaluate rollup and index options for provider headroom against the existing gates (4 s live route, 5 min stored pass). Follow-up PRD 4967 (`prds/4967-provider-headroom-read-design.md`) chooses the read design; the API (section 6 M1 remainder) is blocked by PRD 4967 M1, which waits on an open maintainer decision (negative M1 result).
+**Status**: Open. The #4894 run's plan split section 6's M1 into three run milestones; its first (the store statements, their tests, the plan guard and the measurement harness) is delivered, so section 6's M1 is only partly delivered. The API, the full measurement, docs and specs are deferred by the maintainer (2026-12-01) after the M1 measurement predicted a miss on the live gate. Follow-up PRD 4967 (`prds/4967-provider-headroom-read-design.md`) records the read-design investigation (a negative result with a provisional design and an open maintainer decision); the API (section 6 M1 remainder) is blocked by PRD 4967 M1, which waits on that decision.
 
 ## 1. Problem
 
@@ -113,7 +113,7 @@ Acceptance examples:
 
 ## 6. Milestones
 
-**M1: provider headroom history on Capacity.** Blocked by: #4893 merged.
+**M1: provider headroom history on Capacity.** Blocked by: #4893 merged and PRD 4967 M1.
 - Everything in section 4.
 - Docs: `docs/usage-analytics.md` Capacity, and `docs/provider-usage-history.md` loses "nothing reads this history". `task docs:sync`.
 - A `specs/human.md` AI-synced edit (the Capacity line listing headroom as `not_tracked`), and a changelog fragment.
@@ -156,5 +156,5 @@ Acceptance examples:
   - **Known gap.** The harness's Phase B route-error branch (an informational error instead of a test failure) has no test: it needs a database, and the route has no seam to inject a failure.
 - **Read design follow-up (2026-12-06, #4967 run).** PRD 4967 (`prds/4967-provider-headroom-read-design.md`) records a negative M1 result at 0.5 scale.
   - **Provisional design.** An exact, trigger-maintained 6h + 1h + 15m rollup ("6HQ"), read by segmented statements. It is exact on every measured case, but subject to an open maintainer decision: its admin 90d in Asia/Kolkata is a predicted read miss, and its retention maintenance fails.
-  - **The four statements.** They are rewritten in place (names, scan, caps, ranking and outputs kept). Their raw form becomes the `_test.go` oracle.
-  - **Gate proof.** This PRD's API milestone proves both gates, unchanged, on both full-scale seeds: the whole-route p95 through the handler, and one complete scheduled stored pass against a matched folded base.
+  - **The four statements.** If the provisional 6HQ design is kept, they are rewritten in place (names, scan, caps, ranking and outputs kept) and their raw form becomes the `_test.go` oracle.
+  - **Gate proof.** This PRD's API milestone proves both gates, unchanged unless the maintainer takes PRD 4967's option (1), at full scale on the provider and worker-slot seeds (and the store seed): the whole-route p95 through the handler, and one complete scheduled stored pass against a matched folded base.
