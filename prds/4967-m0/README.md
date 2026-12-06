@@ -295,6 +295,17 @@ The HQ and 6HQ rows were produced before strict mode existed (round 2): `compare
 
 Timings are not part of D1b. Full-scale timings and the maintenance measurements are recorded by later parts.
 
+## Known tooling gaps (PR review, not fixed)
+
+Review of the landing PR (#5062) reported these defects in the prototype tooling. They were not fixed, and neither the reports nor the recorded runs were re-checked against them; the scripts are non-normative and the stack is gone. Fix them before any re-run.
+
+- `hammer.sql`: the smoke test's bare `wait` ignores a writer's non-zero exit, and the maintenance session lacks `ON_ERROR_STOP`.
+- `m1_time.sh`, `m2_run.sh`: a repeated tag appends to an existing TSV, so the table scripts can mix two invocations.
+- `m2_tables.py`: the H variant tags (`H-v2H`, `H-v2mH`, `H-v2mH-xs`) do not match the files `m2_tierset.sh measure H` writes.
+- `maint_run.sh`: the S2 overlap verdict uses the whole copy window, not one timed operation; a failing copy driver exits before the S1 pass loop is stopped; S3 preparation does not check that the retention backlog was drained; a repeated `C_trig` tag deletes prior evidence before refusing; the fixed-size dense-range retention run lacks `-ret-allow-none`, so an all-57014 run stops before its rows load.
+- `proto.sh`: teardown does not check that the resource record was copied and retired; a failed disk check is not bound to the stack it measured (the lifecycle lock is taken after the measurement).
+- `rollup.sql`: the TRUNCATE triggers lack the READ COMMITTED check the other triggers have (the PRD's design, section 4.3, requires it).
+
 ## Results
 
 Three rounds: Round 1 timed the first statement shape (a plpgsql segmenter inside the statement, all pairs joined with all segments); Round 2 times

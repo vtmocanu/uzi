@@ -104,7 +104,7 @@ The rollup applies the raw reader's rules, or poisons the provider. Per window o
   2. take exclusive chunk locks;
   3. recompute the affected grains from a fresh READ COMMITTED snapshot by UPSERT, deleting keys that reach zero.
 - **UPDATE** of a sample row is rejected for any change, by replacing the body of the 00547 trigger function `provider_usage_samples_immutable_owner()` with `CREATE OR REPLACE FUNCTION` (no `DROP TRIGGER`). The migration's Down restores the 00547 body.
-- **AFTER TRUNCATE** deletes the provider's rollups.
+- **AFTER TRUNCATE**, same isolation check, deletes the provider's rollups. Under REPEATABLE READ its DELETE would use the transaction snapshot and miss a tier row committed after it, so a truncate outside READ COMMITTED fails closed like the other writers.
 - **Lock counts per statement.**
   - Copy: ≤ 1 chunk lock (one row maps to one chunk key).
   - Retention: ≤ min(1000, distinct (identity, day) pairs in the batch). 1000 is the hard bound; 2 × identities holds only in steady state.
@@ -158,7 +158,7 @@ The triggers refuse anything but READ COMMITTED, so each writer pins it explicit
   1. **Invalidate.** Commit `ready = false, generation + 1` in its own transaction. Every reader snapshot taken after that commit gets the typed "not ready" result, and a pass already in flight fails its compare-and-set.
   2. **Rebuild.** Run the pass from the same client connection while holding the runner's session advisory lock (or release the lock and let the runner's next tick run it), so two passes never overlap: the chunked pass above, one transaction per chunk, `VACUUM (ANALYZE)`, then the compare-and-set on the new generation.
 - **Unsupported bypass.** Disabled triggers, `session_replication_role = replica`, a data-only restore with `--disable-triggers` (or one that restores rollup data without maintenance), and logical-replication apply (which skips statement-level triggers; the initial table sync fires them) bypass maintenance.
-  - **Procedure:** invalidate, then bypass, then repair. The invalidation commits before any trigger-bypassing write becomes visible to readers. While the bypass runs, the operator holds the runner off (for example by holding its session advisory lock); otherwise a pass could flip `ready` mid-bypass on a rollup the bypass then makes stale. The final repair invalidates again, so a flip that slipped in is withdrawn. The operator releases that hold before running repair, which takes the same lock on its own connection; a runner tick that slips in between is a full rebuild from raw rows, and repair invalidates again.
+  - **Procedure:** hold the runner off (for example by holding its session advisory lock), then invalidate, then bypass, then repair. The hold is taken before the invalidation and kept until the bypass finishes, so no pass can start after the invalidation and set `ready` on a rollup the bypass then makes stale. The invalidation commits before any trigger-bypassing write becomes visible to readers. The final repair invalidates again, as a backstop. The operator releases that hold before running repair, which takes the same lock on its own connection; a runner tick that slips in between is a full rebuild from raw rows, and repair invalidates again.
   - **Bypass without prior invalidation.** Readers may have seen a stale ready rollup from the bypassing commit until the invalidation commits. That window is outside the invariant (bypass is unsupported). Repair always invalidates first, which closes it.
 - **Failure model.**
   - Tested:
@@ -232,7 +232,7 @@ Figures are in the Decision Log.
   - the owner cascade;
   - retention against an owner cascade of the same owner, in both RI trigger firing orders (the section 4.3 risk);
   - a re-appearing identity;
-  - a REPEATABLE READ writer rejected.
+  - a REPEATABLE READ writer rejected (INSERT, DELETE and TRUNCATE).
 - **Append-only regression.** The test makes a real `enablement_rev + 1` change and asserts the error and the unchanged value. This replaces the "non-identity update allowed" case at `api/internal/store/provider_usage_history_livedb_test.go:829-832`. Adjust L817-827 if the error message changes.
 - **Isolation pin** test, as in 4.4.
 - **Copy error versus lost commit** (named test). Two cases on the pinned copy batch of 4.4, each asserted separately:
