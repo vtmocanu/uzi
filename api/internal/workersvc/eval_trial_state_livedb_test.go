@@ -224,6 +224,9 @@ func TestEvalTrialWorkerReregisterOrphanedTrialsLiveDB(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("settler calls = %d, want 1 (the linked trial only)", calls)
 	}
+	if stored := pf.worker(t).SnapshotRegisterNonce.String; stored != nonce || stored == oldWorker.SnapshotRegisterNonce.String {
+		t.Fatalf("stored register nonce %q, want the returned %q (old %q)", stored, nonce, oldWorker.SnapshotRegisterNonce.String)
+	}
 	if run := mustRun(t, pf.env, id); run.Status != "failed" {
 		t.Fatalf("linked trial status = %s", run.Status)
 	}
@@ -261,6 +264,9 @@ func TestEvalTrialWorkerReregisterOrphanCancelRaceLiveDB(t *testing.T) {
 	if err != nil || nonce == oldWorker.SnapshotRegisterNonce.String || calls != 1 {
 		t.Fatalf("reregister rotated=%t calls=%d err=%v", nonce != oldWorker.SnapshotRegisterNonce.String, calls, err)
 	}
+	if stored := pf.worker(t).SnapshotRegisterNonce.String; stored != nonce || stored == oldWorker.SnapshotRegisterNonce.String {
+		t.Fatalf("stored register nonce %q, want the returned %q (old %q)", stored, nonce, oldWorker.SnapshotRegisterNonce.String)
+	}
 	orphan := mustRun(t, pf.env, orphanAfter1)
 	if orphan.Status != "cancelled" || orphan.StopKind.String != "cancelled" || orphan.StopReason.String != "owner stop" || !orphan.ClaimReleasedAt.Valid {
 		t.Fatalf("orphan status=%s stop_kind=%q stop_reason=%q released=%t", orphan.Status, orphan.StopKind.String, orphan.StopReason.String, orphan.ClaimReleasedAt.Valid)
@@ -275,17 +281,23 @@ func TestEvalTrialWorkerReregisterOrphanUnprovenZeroRowLiveDB(t *testing.T) {
 	oldWorker := pf.worker(t)
 	cloneOrphanTrialRun(t, pf, id, orphanBefore1, 1)
 	cloneOrphanTrialRun(t, pf, id, orphanAfter2, 1)
+	// limit_wait is an eligible orphan status (selection and the fenced write accept claimed, running and
+	// limit_wait) that the forge-origin claim-stamp trigger skips, so the generation bump below can commit
+	// on a separate pool connection without needing a lock on the worker row Register holds.
+	pf.env.exec("UPDATE runs SET status = 'limit_wait' WHERE id = $1", orphanAfter2)
 	epoch := mustRun(t, pf.env, orphanBefore1).CodexClaimEpoch
 	var calls int
 	pf.svc.SetEvalTrialSettler(func(ctx context.Context, tx pgx.Tx, _ store.Worker, _ store.Eval, _ store.EvalTrial, run store.Run, _, _ string) error {
 		calls++
-		// A reclaim moves the later orphan to another generation after Register selected it. The write runs on
-		// the Register transaction, not the pool: a generation change on a claimed row fires the forge-origin
-		// claim-stamp trigger (00392_forge_api_origin.sql), whose run_forge_origins insert needs FOR KEY SHARE on
-		// the worker row that Register holds FOR UPDATE, and this callback runs synchronously inside Register,
-		// so a pool write would wait forever (a test-only cycle the database cannot see). The bump is rolled
-		// back with Register and the later orphan ends at its original generation.
-		if _, err := tx.Exec(ctx, "UPDATE runs SET claim_generation = 3 WHERE id = $1", orphanAfter2); err != nil {
+		// A reclaim moves the later orphan to another generation after Register selected it. The bump commits
+		// on its own pool connection, so it survives Register's rollback. The claim-stamp trigger function
+		// (00392_forge_api_origin.sql, created by 00380_forge_origin_cooldown.sql) acts on a changed
+		// (worker_id, claim_generation) only for claimed or running rows, and its run_forge_origins insert would
+		// need FOR KEY SHARE on the worker row Register holds FOR UPDATE; the orphan is limit_wait, so no
+		// insert fires. The bounded context makes a regression fail fast instead of hanging.
+		bump, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if _, err := pf.env.pool.Exec(bump, "UPDATE runs SET claim_generation = 3 WHERE id = $1", orphanAfter2); err != nil {
 			t.Errorf("bump generation: %v", err)
 		}
 		_, err := tx.Exec(ctx, "UPDATE runs SET status = 'failed', finished_at = now() WHERE id = $1", run.ID)
@@ -304,8 +316,9 @@ func TestEvalTrialWorkerReregisterOrphanUnprovenZeroRowLiveDB(t *testing.T) {
 	if l := mustRun(t, pf.env, id); l.Status != "claimed" {
 		t.Fatalf("linked trial status = %s, want claimed", l.Status)
 	}
-	// The refused Register rolled the whole transaction back, the generation bump included.
-	if o2 := mustRun(t, pf.env, orphanAfter2); o2.ClaimGeneration != 1 || terminalStatuses[o2.Status] {
+	// The refused Register rolled its own writes back; the independently committed generation bump stands and
+	// the orphan is untouched by the settler.
+	if o2 := mustRun(t, pf.env, orphanAfter2); o2.ClaimGeneration != 3 || o2.Status != "limit_wait" || terminalStatuses[o2.Status] {
 		t.Fatalf("second orphan generation=%d status=%s", o2.ClaimGeneration, o2.Status)
 	}
 }

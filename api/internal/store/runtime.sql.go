@@ -6706,14 +6706,16 @@ func (q *Queries) FailClaimAssemblyExact(ctx context.Context, arg FailClaimAssem
 }
 
 const failOrphanedEvalTrialRunOnRegister = `-- name: FailOrphanedEvalTrialRunOnRegister :execrows
+WITH stamp AS (SELECT clock_timestamp() AS ts)
 UPDATE runs SET plan_cross_check_gate_reason = NULL,
     status             = 'failed',
-    status_since       = clock_timestamp(),
+    status_since       = stamp.ts,
     failure_reason     = $1,
     fail_origin        = $2,
+    preserved_patch    = NULL,
     move_pending_since = CASE WHEN issue_iid IS NOT NULL THEN now() END,
-    finished_at        = clock_timestamp(),
-    claim_released_at  = clock_timestamp(),
+    finished_at        = stamp.ts,
+    claim_released_at  = stamp.ts,
     released_worker_id = $3,
     released_worker_nonce = $4,
     codex_cap_hash     = NULL,
@@ -6724,7 +6726,8 @@ UPDATE runs SET plan_cross_check_gate_reason = NULL,
     credential_switch_requested_at = NULL, credential_switch_generation = NULL,
     health = 'ok', health_reason = NULL, health_since = NULL,
     policy_required_head = NULL, policy_recovery_verified_generation = NULL, policy_recovery_verified_head = NULL,
-    updated_at         = now()
+    updated_at         = stamp.ts
+FROM stamp
 WHERE runs.id = $5 AND runs.user_id = $6 AND runs.worker_id = $3 AND runs.kind = 'eval_trial'
   AND runs.claim_generation = $7
   AND runs.status IN ('claimed', 'running', 'limit_wait')
@@ -6748,7 +6751,9 @@ type FailOrphanedEvalTrialRunOnRegisterParams struct {
 // settles each held trial through the eval settler, which needs the link; for an orphan there is nothing to
 // settle into, so this one write fails the run (worker_lost) and closes the claim the way the eval settler's
 // closeClaim does (released_worker_id/nonce stamped from the registering worker's old nonce, codex cap hash
-// cleared, codex_claim_epoch advanced). The terminal SET list is SetRunFailed's. The link check, the
+// cleared, codex_claim_epoch advanced). The terminal SET list is SetRunFailed's except session_id (unchanged
+// here); like SetRunFailed called by the eval settler it clears preserved_patch, and like closeClaim it stamps
+// status_since, finished_at, claim_released_at and updated_at with one clock_timestamp(). The link check, the
 // exact claim generation and the unreleased, unstopped nonterminal status are part of this statement, so a
 // linked trial, a run cancelled by its owner meanwhile, or one reclaimed at another generation matches 0
 // rows and nothing is written. An eval_trial never has a run_fresh_resumes row; the literal is the registry's
