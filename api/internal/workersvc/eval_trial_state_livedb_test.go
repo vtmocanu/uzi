@@ -280,9 +280,11 @@ func TestEvalTrialWorkerReregisterOrphanUnprovenZeroRowLiveDB(t *testing.T) {
 	pf.svc.SetEvalTrialSettler(func(ctx context.Context, tx pgx.Tx, _ store.Worker, _ store.Eval, _ store.EvalTrial, run store.Run, _, _ string) error {
 		calls++
 		// A reclaim moves the later orphan to another generation after Register selected it. The write runs on
-		// the Register transaction because an autocommit write of this row from the pool was observed to block
-		// until the harness timeout while Register held its locks (cause not established), so the bump is
-		// rolled back with Register and the later orphan ends at its original generation.
+		// the Register transaction, not the pool: a generation change on a claimed row fires the forge-origin
+		// claim-stamp trigger (00392_forge_api_origin.sql), whose run_forge_origins insert needs FOR KEY SHARE on
+		// the worker row that Register holds FOR UPDATE, and this callback runs synchronously inside Register,
+		// so a pool write would wait forever (a test-only cycle the database cannot see). The bump is rolled
+		// back with Register and the later orphan ends at its original generation.
 		if _, err := tx.Exec(ctx, "UPDATE runs SET claim_generation = 3 WHERE id = $1", orphanAfter2); err != nil {
 			t.Errorf("bump generation: %v", err)
 		}
