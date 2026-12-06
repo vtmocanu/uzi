@@ -1430,6 +1430,13 @@ before any source inspection or source-dependent preflight, under the outer A:
   known Codex additionally needs `sealed` and the exact certificate;
 - unknown, legacy, mixed, corrupt or unattributable records retain without
   reaching inventory;
+- one narrow exception (issue #5053): on the restart sweep only, a generation
+  whose every record carries an unversioned legacy source and whose verdict is
+  `invalid` still reads #2625 redundancy-claim evidence from the owned bare
+  (resolved and matched exactly as on the release path). It inspects no clone,
+  runs no preflight, enters no boundary and keeps the `invalid` outcome; the api
+  re-proves the claim. Mixed cohorts, the handoff caller and every other
+  verdict claim nothing;
 - the in-memory binding of a running process remains a veto, never the authority;
   the existing receipt, custody, quarantine, live-execution, Docker, cancellation,
   identity and content safeguards still apply.

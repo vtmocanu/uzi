@@ -2156,7 +2156,8 @@ export class RecoveryCoordinator {
   private readonly pendingReportLogged = new Set<string>();
   /** serverCaptureIds whose redundancy claim got a final answer (expired, or a non-transient retained). */
   private readonly redundancySettled = new Set<string>();
-  /** serverCaptureId -> time (ms) its retained all-legacy claim was last dispatched; pruned after the throttle window. */
+  /** serverCaptureId -> time (ms) its retained all-legacy claim was last dispatched; expired entries are pruned when the next
+   *  throttled claim is stamped. */
   private readonly redundancyRetainedDispatchAt = new Map<string, number>();
   /** Last logged re-drive exit per run/generation/capture (bounded; pruned with the live journal snapshot). */
   private readonly redriveExitLogged = new Map<string, { captureId: string; value: string }>();
@@ -6762,7 +6763,8 @@ export class RecoveryCoordinator {
   }
 
   /** The retained all-legacy claim build (see {@link forgetCompletedGeneration}), called under the journal lock.
-   *  Never throws except for an authority refusal or an abort, which the caller's cycle must see. */
+   *  Never throws except for an authority refusal, an abort or an exhausted maintenance budget, which the
+   *  caller's cycle must see. */
   private async buildRetainedLegacyClaims(selected: RecoveryRecord[], generation: number, barePath: string,
     budget: RedundancyBudget, witnessHead: string): Promise<PendingRedundancyClaim[]> {
     if (budget.signal.aborted) return [];

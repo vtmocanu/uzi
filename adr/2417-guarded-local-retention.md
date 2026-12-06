@@ -561,6 +561,11 @@ is its ancestor; if those checks fail or ancestry is unknown, no claim is sent
 (fail-closed, with no broader search). The ACK path sends no witness.
 Cleanup usually removes the local source in the same pass, so each archive
 effectively gets one attempt; a missed or failed claim leaves the normal TTL.
+The exception is a receipt cleanup that retains a generation whose every record
+carries an unversioned legacy completion source (issue #5053): the restart sweep
+still claims it, at most once an hour per archive per worker process (an
+in-memory dispatch stamp taken just before the RPC, reset on restart), for as
+long as the generation stays on the worker.
 
 ### Durability policy
 
