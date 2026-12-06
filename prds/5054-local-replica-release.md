@@ -156,15 +156,24 @@ AND r.mr_iid::text = h.completion_identity->>'mr_iid'
 Monotonicity:
 
 - No run or hold write turns I1 from true to false while the original worker row and the run row both exist. Each column I1 reads:
-  - `status`: a completed run is never re-completed. `SetRunCompleted` (`runtime.sql:6318-6319`) excludes `completed`, `failed` and `cancelled` rows, except that it admits `status = 'failed' AND fail_origin = 'run_timeout'` (the issue #329 supersede). That arm only moves a row toward I1.
+  - `status`: the property I1 needs is that no writer moves a completed row out of `completed`. Every status-setting `UPDATE runs` in `queries/` guards its source status, either with a terminal exclusion such as `status NOT IN ('completed', 'failed', 'cancelled')` (for example `SetRunAwaitingFollowup`, `runtime.sql:6063`, guard at `:6131`) or with a positive non-completed source status. Two writers move a row into `completed`:
+    - `SetRunCompleted` (`runtime.sql:6318-6319`) excludes `completed`, `failed` and `cancelled` rows, except that it admits `status = 'failed' AND fail_origin = 'run_timeout'` (the issue #329 supersede). That arm only moves a row toward I1.
+    - `SweepIdleChatRuns` (`chat.sql:176`) completes `kind = 'chat'` runs only, from `claimed` or `running`. It writes no completion head, so a row it completes never satisfies I1.
   - `claim_generation`: advanced only by `ClaimRun` (`runtime.sql:2394`) and `ClaimChatRun` (`chat.sql:91`), both from `queued` (`runtime.sql:2441`, `chat.sql:110`).
-  - `worker_id`: on a completed row only the `ON DELETE SET NULL` (`00020_workers_runs.sql:39`) changes it. Every other writer requires a non-terminal status: `ClaimRun` (`runtime.sql:2389`) and `ClaimChatRun` (`chat.sql:87`) from `queued`; `fresh_resume.sql:239` and `memory.sql:180` and `runtime.sql:14726` from `recovery_wait`; `fresh_resume.sql:326` from `claimed` or `running`; `runtime.sql:7411` from `claimed`; `credential_disabled.sql:226,322`, `policy_hold.sql:87` and `runtime.sql:5158,11626,11712` from `paused`. Search: `grep -n "^\s*worker_id\s*=\s*[^=]" api/internal/store/queries/*.sql`.
-  - `completion_final_head`: written only by `SetRunCompleted` (`runtime.sql:6160`) and immutable once completed (`00318_completed_publication.sql:40-41`).
+  - `worker_id`: on a completed row only the `ON DELETE SET NULL` (`00020_workers_runs.sql:39`) changes it. Every other writer requires a non-terminal status: `ClaimRun` (`runtime.sql:2389`) and `ClaimChatRun` (`chat.sql:87`) from `queued`; `fresh_resume.sql:239` and `memory.sql:180` and `runtime.sql:14726` from `recovery_wait`; `fresh_resume.sql:326` from `claimed` or `running`; `runtime.sql:7411` from `claimed`; `credential_disabled.sql:226,322`, `policy_hold.sql:87` and `runtime.sql:5158,11626,11712` from `paused`. Search: `grep -n "^\s*worker_id\s*=\s*[^=]" api/internal/store/queries/*.sql`. The search also returns `publication_resume.sql:94`, which writes `run_publication_resume.worker_id`, not `runs`.
+  - `completion_final_head`: written only by `SetRunCompleted` (`runtime.sql:6160`) and immutable once completed. The live `completed_publication_run_guard` body is `00320_completed_publication_downgrade.sql:10-11`; it carries the same clause as `00318_completed_publication.sql:40-41`.
   - `mr_iid`: changes only through `SetRunCompleted` (`runtime.sql:6171`), which cannot re-run on a completed row, or through `ReconcileRunMR` (`runtime.sql:6321`), whose `COALESCE(mr_iid, @mr_iid)` (`runtime.sql:6331`) fills NULL only. That moves toward I1, never away.
   - `report_only`: set only by `SetRunCompleted` (`runtime.sql:6199`).
-  - The identity is immutable and the hold is frozen (see [Marker writers](#marker-writers)).
+  - The identity is immutable and the hold is frozen (see [Marker writers](#marker-writers)). The `00409_repo_agent_source_hold_settle.sql:9-12` freeze also covers `user_id` and `run_id`, which the I1 run↔hold join (`r.id = h.run_id`, `r.user_id = h.user_id`) reads.
 - Deleting the worker sets `runs.worker_id` to NULL and makes I1 permanently false. So every reader evaluates I1 before the delete's SET NULL action (in the BEFORE ROW trigger) or under the worker lock.
-- Deleting the run row also makes I1 false while the worker still exists. Repo removal cascades runs (`00020_workers_runs.sql:32`); no query deletes `runs` directly (`grep -n "DELETE FROM runs" api/internal/store/queries/*.sql` finds nothing). The hold and capture survive. This fails toward protection, but the archive then needs the [discharge path for archives whose run row is gone](#discharge-path-for-archives-whose-run-row-is-gone).
+- Deleting the run row also makes I1 false while the worker still exists. Run rows are removed in these ways:
+  - Repo removal, through `runs.repo_id ... ON DELETE CASCADE` (`00020_workers_runs.sql:32`).
+  - Connection removal. `DeleteForgeConnectionForUser` (`forge.sql:61-90`) deletes the connection, which cascades its repos (`repos.connection_id ... ON DELETE CASCADE`, `00002_forge.sql:25`) and through them their runs.
+  - Migration Downs: `00324_code_cross_check.sql:297`, `00300_cross_check_kind.sql:33` and `00314_cross_check_claude_checker.sql:43` (`cross_check` runs); `00275_run_job_kind.sql:146` (`job` runs); `00137_run_workflow_scope_missing.sql:52` and `00139_run_finalize_base_align_conflict.sql:52` (failed runs, by `fail_origin`).
+  - User deletion also cascades runs (`00020_workers_runs.sql:31`), but it removes the owner with them, so it is outside the owner-discharge path.
+  - No query deletes `runs` directly (`grep -n "DELETE FROM runs" api/internal/store/queries/*.sql` finds nothing).
+
+  The hold and capture survive. This fails toward protection, but the archive then needs the [discharge path for archives whose run row is gone](#discharge-path-for-archives-whose-run-row-is-gone).
 - The completion binding is enforced at four capture-expiry sites: the 00374 guard, `ExpireRedundantCapture`, the trigger, and the report route.
   - The two existing #2625 sites are not edited. Neither has `NOT r.report_only` or the explicit `IS NOT NULL` clauses.
   - `ExpireRedundantCapture`'s own text (`recovery.sql:1132-1136`) binds the MR through `h.completion_identity = @identity::jsonb`. It has no run-side `r.mr_iid` clause and no `completion_identity->>'hold_id'` self-binding. Both reach that statement only because its UPDATE fires the 00374 guard (`00374_recovery_available_guard.sql:30,37`).
@@ -195,11 +204,24 @@ Options:
 - Cross-feature effect: they also count in the shared stored-files budget (`SharedBytes`, `api/internal/store/storedfiles.go:62`). That budget also gates job-file uploads (`api/internal/workersvc/jobfiles.go:499`) and CI artifacts (`api/internal/workersvc/ci_artifacts.go:121`), so pinned recovery bytes can refuse those uploads too.
 - At quota a new final capture fails with `ErrQuota`, its hold stays open, and ephemeral teardown skips that worker (`hosted_workers.sql:228-237`).
 - Only the owner can discard. There is no admin path.
-- Owner-run, read-only sizing query, to be run only with permission:
+- Owner-run, read-only sizing query, to be run only with permission. "Owner-run" here means the instance operator with DB access. `i1` is the full I1 predicate, so it splits I1 from I2 exactly; the other columns say which clause fails.
 
   ```sql
-  SELECT r.id IS NULL AS run_gone, r.status, r.report_only, r.mr_iid IS NULL AS mr_null,
+  SELECT COALESCE(h.state = 'released' AND h.inventory_guarded
+                  AND h.completion_identity->>'hold_id' = h.id::text
+                  AND r.status = 'completed' AND NOT r.report_only
+                  AND r.claim_generation = h.generation AND r.worker_id = h.original_worker_id
+                  AND r.completion_final_head IS NOT NULL
+                  AND r.completion_final_head = h.completion_identity->>'final_head'
+                  AND h.completion_identity->>'mr_iid' IS NOT NULL AND r.mr_iid IS NOT NULL
+                  AND r.mr_iid::text = h.completion_identity->>'mr_iid', false) AS i1,
+         r.id IS NULL AS run_gone, r.status, r.report_only, r.mr_iid IS NULL AS mr_null,
          r.claim_generation = h.generation AS same_gen,
+         r.worker_id = h.original_worker_id AS same_worker,
+         COALESCE(h.state = 'released' AND h.inventory_guarded
+                  AND h.completion_identity->>'hold_id' = h.id::text, false) AS hold_bound,
+         COALESCE(r.completion_final_head = h.completion_identity->>'final_head', false) AS head_match,
+         COALESCE(r.mr_iid::text = h.completion_identity->>'mr_iid', false) AS mr_match,
          c.local_replica_worker_id IS NOT NULL AS marked, w.id IS NOT NULL AS worker_live,
          count(*), sum(c.byte_size)
   FROM recovery_custody_holds h
@@ -207,7 +229,7 @@ Options:
   LEFT JOIN runs r ON r.id = h.run_id
   LEFT JOIN workers w ON w.id = c.local_replica_worker_id
   WHERE h.final_disposition = 'archive' AND c.state = 'available'
-  GROUP BY 1,2,3,4,5,6,7;
+  GROUP BY 1,2,3,4,5,6,7,8,9,10,11,12;
   ```
 
 - Parked mitigation: an operator storage signal in healthsvc (`api/internal/healthsvc/recovery_storage.go` exists today).
@@ -218,7 +240,7 @@ Options:
 
 **Pinned runs stay visible.** They stay listed as recoverable indefinitely through the `has_available_capture` readers.
 
-**Run row gone.** A repo removal deletes the run rows of released archives. Without the discharge path below, such an archive marked to a worker that is later deleted is pinned forever.
+**Run row gone.** A repo or connection removal deletes the run rows of released archives. Without the required (ii) discharge path below, such an archive marked to a worker that is later deleted is pinned forever. Run-gone archives from before deploy that are still marked to a live worker end up the same way once that worker is deleted.
 
 ### Discharge path for archives whose run row is gone
 
@@ -226,22 +248,34 @@ This is a required part of (b), a precondition of shipping it.
 
 The problem:
 
-- Repo removal cascade-deletes runs (`00020_workers_runs.sql:32`).
-- Its custody guard counts only OPEN holds (`api/internal/handler/forge.go:1104-1118`; `CountOpenCustodyHoldsForRepo`, `forge.sql:369-379`).
+- Repo removal cascade-deletes runs (`00020_workers_runs.sql:32`). Its custody guard counts only OPEN holds (`api/internal/handler/forge.go:1104-1118`; `CountOpenCustodyHoldsForRepo`, `forge.sql:369-379`).
+- Connection removal also deletes runs: `DeleteForgeConnectionForUser` (`forge.sql:61-90`) cascades the connection's repos (`00002_forge.sql:25`), and they cascade their runs. `DeleteConnection` (`api/internal/handler/forge.go:599-722`) has no custody-hold guard at all.
 - Released holds and their captures survive, because their `run_id` and `user_id` are plain columns (`00223_recovery_archive.sql:23-28,71-74`).
-- Owner download and discard call `GetRun` first and answer 404 when the run is gone (`api/internal/handler/recovery.go:421` download, `:459` discard). The service-level discard itself authorizes from the capture row (`rc.run_id`, `rc.user_id`; `recovery.sql:174-193`).
-- So under (b): a failed run's archive is marked to W, the owner removes the repo, then W is deleted. The trigger finds no run, I1 is false, and the marker stays. The sweep skips the archive and discard answers 404, so it is pinned forever and cannot be discharged. Today W's deletion ends that pin.
+- Owner download and discard call `GetRun` first and answer 404 when the run is gone (`api/internal/handler/recovery.go:421` download, `:459` discard). The service-level paths already authorize from the capture row, scoped on `rc.id`, `rc.run_id` and `rc.user_id`: download through `GetCaptureForOwner` (`recovery.sql:63-68`), and discard through `LockCaptureForOwner` and `DiscardCaptureForOwner` (`recovery.sql:164-193`).
+- So under (b): a failed run's archive is marked to W, the owner removes the repo or its connection, then W is deleted. The trigger finds no run, I1 is false, and the marker stays. The sweep skips the archive and discard answers 404, so it is pinned forever and cannot be discharged. Today W's deletion ends that pin.
+- Archives orphaned this way before deploy also exist. The sizing query's `run_gone` column counts them.
 
-(b) requires at least one of:
+**(ii) is mandatory.** When the run row is gone, owner discard and owner download authorize from the capture row (`recovery_captures.user_id`, `run_id` and `id`) instead of answering 404 at the handler's `GetRun` (`recovery.go:421` download, `:459` discard).
 
-- **(i)** Extend the repo-delete guard to refuse with an enumerated 409, as it does for open holds, while a released hold of the repo still has an available final capture.
-- **(ii)** Let owner discard authorize from `recovery_captures.user_id` when the run row is gone.
+- The handlers fall back only on `workersvc.ErrRunNotFound`. Zero capture rows still answer 404: download through `ErrCaptureNotFound` (`recovery.go:52-53`), discard at `recovery.go:479`. `GetRun` is owner-scoped, so a foreign run also reads as not found, and the capture queries' `rc.user_id` scope then returns zero rows. The fallback is cross-tenant safe.
+- The capture's identity cannot drift. The capture guard freezes `hold_id`, `run_id` and `user_id` with a silent `RETURN NULL` (`00374_recovery_available_guard.sql:57-60`).
+- Owners can find these archives. `ListCustodyHoldsForOwner` (`recovery.sql:671`) joins `recovery_custody_hold_facts`, which LEFT JOINs `runs` (`00310_custody_admission_count.sql:38`), so it still returns a hold whose run row is gone, with its `final_capture_id`.
+- The implementation must check that the CLI and web surfaces that render or act on these archives do not call `GetRun` first. Known callers that do:
+  - the run's recovery summary endpoint, `ListRecoveryArchives` (`recovery.go:379`), which on `ErrRunNotFound` falls through to the admin debug path and refuses the owner;
+  - the hold list's `?run=` scope (`recovery.go:576`);
+  - hold discard, `DiscardRecoveryHold` (`recovery.go:659`);
+  - `uzi run recovery`, which also reads each relevant run through the GET run route (`api/cmd/uzi/run_recovery.go`, header comment).
+- No lock races. The runs cascade never touches captures, since they have no foreign key to runs. Discard (`LockCaptureForOwner`, `FOR UPDATE`) and the worker-delete trigger (`FOR UPDATE` on each marked final capture, `00305_recovery_inventory.sql:123-130`) both lock the capture row, so they serialize.
 
-The choice between (i) and (ii) is part of D3.
+**(i) is an optional addition, not sufficient alone.** It adds a removal guard on both repo delete and connection delete. It cannot reach archives orphaned before deploy, so (ii) is still required.
+
+- Predicate: a released hold of the repo (or of any repo of the connection) whose final capture has `c.state = 'available' AND c.local_replica_worker_id IS NOT NULL`. An unmarked archive already expires after its window, so it needs no refusal.
+- Effect on today's flow: removal currently returns 204 for a repo whose failed runs have released archives, because the guard counts only open holds. Under (i) the removal is refused with an enumerated 409 until the owner discards each archive one by one. There is no bulk discard path.
+- Race: the existing guards are pre-reads outside `withEvalRemovalFence` (repo delete: guard `forge.go:1104`, fence `:1181`; connection delete: fence `:674`). A hold can move from open to released between two separate reads and escape both. So read the open-hold and released-archive conditions in one statement (`count(*) FILTER (...)`), or read the open count first. Recheck inside the fence.
 
 The report route answers a missing run row with `retained` and writes nothing.
 
-Test (LiveDB): repo removal, then worker deletion, then the archive is still dischargeable by the owner. Under (i), the repo removal is refused instead.
+Tests (LiveDB), one each for repo removal, connection removal, and a seeded pre-existing run-gone marked row. In each, after the worker is deleted, the owner can download and discard the archive. If D3 adds (i), the repo and connection removals are refused instead, and the seeded row still discharges through (ii).
 
 ### Mechanism
 
@@ -274,6 +308,11 @@ Fail-closed, with no prerequisite.
 - Restoring the 00305 body would let post-rollback deletions renew and clear sole copies into automatic expiry.
 - I2 archives that worker deletions already cleared before deploy are not retroactively protected.
 
+Residuals of the I1-free Down body, disclosed:
+
+- **(a) A worker deleted during a rollback window pins its I1 archives permanently**, even after roll-forward. The I1-free body leaves their markers set. After roll-forward the trigger never fires again for that worker id, and the report route needs a live worker (`RequireWorker`). Their bytes stay in the per-owner, instance and shared stored-files budgets until the owner discards them.
+- **(b) After an app rollback, the (ii) fallback code is gone.** Run-gone archives cannot be discharged until roll-forward.
+
 ### Tests for (b)
 
 These are LiveDB tests. They must run through `./e2e/run-store-it.sh` with a positive PASS control.
@@ -287,9 +326,10 @@ These are LiveDB tests. They must run through `./e2e/run-store-it.sh` with a pos
 - A discarded marked final capture has its marker cleared.
 - Owner discard of an orphan-marked row frees bytes and the per-owner count.
 - After Down, a sweep and a further worker deletion leave the archive protected, and the function body equals the I1-free body.
+- After goose down past 00318, deleting a worker with a marked final capture succeeds (no `42703`) and the marker stays.
 - A recovery-wait run whose evidence capture's worker was deleted is still fresh-resumable inside the renewed window.
 - An I1 parity test: a behavioural fixture matrix run through each of the four capture-expiry sites' real statements, not a text comparison (for example, a mismatched `r.mr_iid` is refused at all four). It pins the shared completion-binding core and the run↔hold join (`r.id = h.run_id`, `r.user_id = h.user_id`) at all four, plus the I1-only clauses at the trigger and the report route.
-- The run-gone discharge test from [Discharge path for archives whose run row is gone](#discharge-path-for-archives-whose-run-row-is-gone).
+- The run-gone discharge tests from [Discharge path for archives whose run row is gone](#discharge-path-for-archives-whose-run-row-is-gone): repo removal, connection removal, and a seeded pre-existing run-gone marked row.
 
 ## Options for release while the original worker exists
 
@@ -333,7 +373,7 @@ Why a smaller variant fails: without the syncs, power loss can resurrect the ACK
 - Written with the `terminalWriteUnlocked` pattern, under the run journal lock, before the first destructive step.
 - Stored in a new sibling store in the data root named recovery-replica-reports. It does not exist yet.
 - Registered in the hibernation census `RECOVERY_STORES` (`hibernation-census.ts:86`). Otherwise it blocks hibernation as an unknown path.
-  - Registration only avoids the `unknown_path` blocker. A non-empty registered store classifies as `protected` (`hibernation-census.ts:435-437`), and every non-disposable entry is a blocker (`hibernation-census.ts:383-387`). So a pending intent blocks hibernation until it is drained.
+  - Registration only avoids the `unknown_path` blocker. A non-empty registered store is classified `protected` (`hibernation-census.ts:435-437`), and protected entries block: the api's `entryBlocker` (`api/internal/workersvc/hibernation_retirement.go:424-470`) answers `BlockerProtectedSource` for them (`:466-468`). So a pending intent blocks hibernation until it is drained.
 - Never read by boot discovery or by the cleanup and authority readers.
 - Reportable only when the invariant holds on a strict re-read under the lock, after the present run dir (or the data root) is fsynced.
 - Drained at three points: right after `"forgotten"`; a boot step that lists the store; and each live maintenance pass.
@@ -405,7 +445,6 @@ None of these is needed for D1–D5.
 - **Guard hardening** (a guard-computed renewal). The report UPDATE and the trigger already renew after their locks, and the existing guard blocks marked expiry. The only other marker clear without renewal is the proof-backed redundancy expiry, which is intended.
 - **A `local_replica_released_at` column.** Only a column-based sole-copy design needed it.
 - **Sweep clock-skew restructure.** Pre-existing: the app's `@now` against the DB clock can abort a sweep tick. No bytes are lost, because the guard rolls the statement back.
-- **Partial index on the marker.** No longer parked: milestone 1 decides it (see [Proposed implementation milestones](#proposed-implementation-milestones)).
 - **An owner "release to normal retention" action.**
 - **An operator quota signal.**
 - **fsync for ref deletion.**
@@ -422,7 +461,7 @@ None of these is needed for D1–D5.
 
 - **D1:** A against the alternatives, including the I1 disclosure and the new attestation authority.
 - **D2:** D-op, D-auto or D-none.
-- **D3:** (a), (b) or (c). Recommended: (b). Under (b), also choose (i) or (ii) for the [run-gone discharge path](#discharge-path-for-archives-whose-run-row-is-gone).
+- **D3:** (a), (b) or (c). Recommended: (b). Under (b), (ii) is required for the [run-gone discharge path](#discharge-path-for-archives-whose-run-row-is-gone); also decide whether to add (i), the repo- and connection-delete refusal.
 - **D4:** Un-park guard hardening? Recommended: keep it parked.
 - **D5:** Backfill expiry smoothing (jittered renewal or a batched sweep), since a backfill can make many captures expire in one sweep tick. That tick is one large `ExpireReadyCaptures` statement that deletes every expiring capture's chunks at once (`recovery.sql:195-230`), with the WAL, dead-tuple and vacuum load that brings. The parked sweep clock-skew abort then rolls back the whole batch for that tick.
 
@@ -433,15 +472,20 @@ For a future run, after the owner decides D1–D5.
 1. **Store.**
    - The (b) trigger replacement in a new goose migration (number assigned at merge; Down installs the I1-free body).
    - The report and list queries.
-   - The marker index decision. The new per-worker keyset list query sequentially scans `recovery_captures` on every page, and that table never shrinks (expired and discarded rows are kept). Assess the query's plan at the measured table size. If an index is needed, ship `(local_replica_worker_id, id) WHERE local_replica_worker_id IS NOT NULL` with `CREATE INDEX CONCURRENTLY` in a separate non-transactional migration (precedent: `00208_index_run_recovery_wait.sql`), with a LiveDB plan test.
+   - The marker index decision. No index covers `local_replica_worker_id` today (the `recovery_captures` indexes are `00223_recovery_archive.sql:113-116`), and the table never shrinks (expired and discarded rows are kept). Three readers filter on the marker:
+     - the new per-worker keyset list query, on every page;
+     - the worker-delete trigger's two `WHERE local_replica_worker_id = OLD.id` selects (`00305_recovery_inventory.sql:124,128`), which run under the worker lock in every worker DELETE;
+     - `ListWorkersWithLocalReplicaCaptures` (`hibernation.sql:547-551`).
+
+     Each is expected to scan `recovery_captures` sequentially; EXPLAIN of each at the measured table size settles it. If an index is needed, ship `(local_replica_worker_id, id) WHERE local_replica_worker_id IS NOT NULL` with `CREATE INDEX CONCURRENTLY` in a separate non-transactional migration (precedent: `00208_index_run_recovery_wait.sql`), with a LiveDB plan test.
    - Every test from [Tests for (b)](#tests-for-b).
    - Base-failing I1 tests on a retained worker: renewal; inclusion and exclusion for null-MR, mismatched-MR, report-only and failed runs; concurrency with every delete path, the sweep, redundancy, discard and Start.
 2. **API.**
    - The route, its feature token, and the capture-lock ordering.
-   - Lock-order tests that include the unserved-job sweep. It locks its worker first (`FOR UPDATE OF w`, `jobs.sql:294`), then writes the run (`FailUnservedJobRun`, `api/internal/workersvc/job_sweeps.go:70`) before `DeleteEphemeralWorkerForRun` (`job_sweeps.go:84`). So it holds a run lock when the delete's trigger runs. There is no deadlock today, because that run is a queued `job` run (`jobs.sql:316`), never the route's completed run, and its worker-then-run order matches the route's.
+   - Lock-order tests that include the unserved-job sweep. `LockUnservableEphemeralJobWorkers` locks all candidate workers in one statement (`ORDER BY w.id FOR UPDATE OF w`, `jobs.sql:293-294`, called at `api/internal/workersvc/job_sweeps.go:56`), before any run write. Then, per worker, it writes the run (`FailUnservedJobRun`, `job_sweeps.go:70`) before `DeleteEphemeralWorkerForRun` (`job_sweeps.go:84`), so it holds run locks when a delete's trigger runs. There is no deadlock today: that run is a queued `job` run (`jobs.sql:316`), never the route's completed run. The no-deadlock argument rests on the route taking nothing before its worker lock: while the route waits on a sweep-held worker, it holds nothing the sweep needs. The tests pin that ordering.
    - A token revalidation race test (rotation or deletion between the middleware and the lock).
    - The reply classes, including `retained` for a missing run, and a double-send test that asserts exactly one renewal.
-   - The [run-gone discharge path](#discharge-path-for-archives-whose-run-row-is-gone): the (i) repo-delete refusal or the (ii) discard fallback, as D3 decides, with its LiveDB test.
+   - The [run-gone discharge path](#discharge-path-for-archives-whose-run-row-is-gone): the required (ii) download and discard fallback, plus the audit of the surfaces that call `GetRun` first. If D3 adds it, also the (i) repo- and connection-delete refusal with its in-fence recheck. LiveDB tests cover repo removal, connection removal and a seeded pre-existing run-gone marked row.
 3. **Worker.**
    - Phased sync, the sibling store and its census registration, and the three drain points.
    - SIGKILL at each boundary, including after a sibling unlink but before the ACK: no report until the ACK is gone, then exactly one.
