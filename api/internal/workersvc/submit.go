@@ -150,6 +150,9 @@ func (s *Service) submitInput(ctx context.Context, userID, runID uuid.UUID, kind
 	if err != nil {
 		return SubmitInputResult{}, err
 	}
+	if kind == "cancel" && run.Kind == runkind.EvalTrial {
+		return s.cancelOrphanedEvalTrial(ctx, userID, run, body, opts)
+	}
 	if EvalControlsRun(run.Kind) {
 		return SubmitInputResult{}, ErrEvalInputNotAllowed
 	}
@@ -163,6 +166,38 @@ func (s *Service) submitInput(ctx context.Context, userID, runID uuid.UUID, kind
 		return s.admitApproval(ctx, userID, runID, body, sel, opts)
 	}
 	return s.submitInputForRun(ctx, userID, runID, run, kind, body, sel, opts)
+}
+
+// cancelOrphanedEvalTrial is the one owner input an eval_trial run accepts: a cancel of a run whose
+// eval_trials link is gone (its eval was deleted). The link check lives in the cancel write itself
+// (CancelOrphanedEvalTrialRun), so a trial that still has its eval refuses with ErrEvalInputNotAllowed
+// and nothing is written. It is always server-side: an orphan has no eval to deliver a stop through.
+func (s *Service) cancelOrphanedEvalTrial(ctx context.Context, userID uuid.UUID, run store.Run, body string, opts SubmitInputOptions) (SubmitInputResult, error) {
+	rows, err := s.q.CancelOrphanedEvalTrialRun(ctx, store.CancelOrphanedEvalTrialRunParams{
+		ID: run.ID, UserID: userID, StopReason: stopReasonParam(body),
+	})
+	if err != nil {
+		return SubmitInputResult{}, err
+	}
+	if rows == 0 {
+		current, err := s.GetRun(ctx, userID, run.ID)
+		if err != nil {
+			return SubmitInputResult{}, err
+		}
+		if terminalStatuses[current.Status] {
+			return SubmitInputResult{}, ErrRunTerminal
+		}
+		return SubmitInputResult{}, ErrEvalInputNotAllowed
+	}
+	fanOut := func(outer *Service) {
+		outer.serverSideTerminalFanOut(ctx, run.ID, "cancelled", run)
+	}
+	if opts.fanOutSink != nil {
+		*opts.fanOutSink = fanOut
+	} else {
+		fanOut(s)
+	}
+	return SubmitInputResult{ServerSide: true}, nil
 }
 
 // submitInputForRun uses the caller's run snapshot and query binding. Approval

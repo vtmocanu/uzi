@@ -74,6 +74,12 @@ func (s *chatStore) CancelRunServerSide(_ context.Context, arg store.CancelRunSe
 	return 1, nil
 }
 
+// CancelOrphanedEvalTrialRun matches no row: the fake's eval trial run still has its eval link, so the
+// owner cancel of an eval trial stays refused (issue #4900).
+func (s *chatStore) CancelOrphanedEvalTrialRun(context.Context, store.CancelOrphanedEvalTrialRunParams) (int64, error) {
+	return 0, nil
+}
+
 // GetRunByID is the unscoped reload maybeEnqueueJudgeByID does after a committed
 // terminal transition (best-effort; the judge gate then filters a cancelled run out).
 func (s *chatStore) GetRunByID(_ context.Context, id uuid.UUID) (store.Run, error) {

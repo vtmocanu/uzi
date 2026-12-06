@@ -719,6 +719,47 @@ func (q *Queries) BumpContractRevision(ctx context.Context, arg BumpContractRevi
 	return contract_revision, err
 }
 
+const cancelOrphanedEvalTrialRun = `-- name: CancelOrphanedEvalTrialRun :execrows
+UPDATE runs SET plan_cross_check_gate_reason = NULL,
+    status = 'cancelled', status_since = now(), stop_kind = 'cancelled', move_pending_since = CASE WHEN runs.issue_iid IS NOT NULL THEN now() END, finished_at = now(),
+    stop_reason = $1,
+    claim_released_at = COALESCE(runs.claim_released_at, clock_timestamp()),
+    milestones_in_progress = NULL,
+    milestones_agents = NULL,
+    pause_requested_at = NULL, pause_mode = NULL, pause_after_count = NULL,
+    credential_switch_requested_at = NULL, credential_switch_generation = NULL,
+    health = 'ok', health_reason = NULL, health_since = NULL,
+    policy_required_head = NULL, policy_recovery_verified_generation = NULL, policy_recovery_verified_head = NULL,
+    updated_at = now()
+WHERE runs.id = $2 AND runs.user_id = $3 AND runs.kind = 'eval_trial'
+  AND runs.status NOT IN ('completed', 'failed', 'cancelled')
+  AND NOT EXISTS (SELECT 1 FROM eval_trials t WHERE t.run_id = runs.id)
+  AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+`
+
+type CancelOrphanedEvalTrialRunParams struct {
+	StopReason pgtype.Text `json:"stop_reason"`
+	ID         uuid.UUID   `json:"id"`
+	UserID     uuid.UUID   `json:"user_id"`
+}
+
+// Issue #4900: owner cancel of a nonterminal eval_trial run whose eval_trials link no longer exists (the eval
+// was deleted and the cascade took the trial row, leaving the run behind). The generic owner cancel refuses
+// an eval-controlled run, so this is the one write that stops it. The link check is part of this statement, so
+// a trial that still has its link (or a run of any other kind) matches 0 rows and nothing is written. It is
+// always server-side (an orphan has no eval to deliver a stop through), uses the terminal SET list of
+// CancelRunServerSide without that statement's cross-check candidate locks (an eval_trial is never a
+// cross_check run and has no lead parent), and stamps claim_released_at so a claimed worker's later report is
+// fenced as a released claim. An eval_trial never has a run_fresh_resumes row; the literal is the registry's
+// guard for a writer of these columns.
+func (q *Queries) CancelOrphanedEvalTrialRun(ctx context.Context, arg CancelOrphanedEvalTrialRunParams) (int64, error) {
+	result, err := q.db.Exec(ctx, cancelOrphanedEvalTrialRun, arg.StopReason, arg.ID, arg.UserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const cancelPauseInput = `-- name: CancelPauseInput :one
 WITH cancelled AS (
     UPDATE runs SET

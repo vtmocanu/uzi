@@ -1106,6 +1106,9 @@ type Store interface {
 	// uq_runs_one_active_mr_rework partial unique index (migration 00167).
 	GetActiveMRReworkRunForMR(ctx context.Context, arg store.GetActiveMRReworkRunForMRParams) (store.Run, error)
 	CancelRunServerSide(ctx context.Context, arg store.CancelRunServerSideParams) (int64, error)
+	// CancelOrphanedEvalTrialRun cancels an eval_trial run whose eval_trials link no longer exists
+	// (issue #4900); the link check is part of the write. Returns rows affected.
+	CancelOrphanedEvalTrialRun(ctx context.Context, arg store.CancelOrphanedEvalTrialRunParams) (int64, error)
 	// RunHasPendingOutcomeLease reports whether a run's executor journaled a terminal outcome
 	// still leased on its owning worker (PRD #1391 Run B M3d, D13) — the POSITIVE form of the D11
 	// claim-exclusion predicate. Reused by hasLivePoller (such a run has no live poller for
