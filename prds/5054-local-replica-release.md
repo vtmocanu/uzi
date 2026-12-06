@@ -204,7 +204,7 @@ Options:
 - Cross-feature effect: they also count in the shared stored-files budget (`SharedBytes`, `api/internal/store/storedfiles.go:62`). That budget also gates job-file uploads (`api/internal/workersvc/jobfiles.go:499`) and CI artifacts (`api/internal/workersvc/ci_artifacts.go:121`), so pinned recovery bytes can refuse those uploads too.
 - At quota a new final capture fails with `ErrQuota`, its hold stays open, and ephemeral teardown skips that worker (`hosted_workers.sql:228-237`).
 - Only the owner can discard. There is no admin path.
-- Owner-run, read-only sizing query, to be run only with permission. "Owner-run" here means the instance operator with DB access. `i1` is the full I1 predicate, so it splits I1 from I2 exactly; the other columns say which clause fails.
+- Owner-run, read-only sizing query, to be run only with permission. "Owner-run" here means the instance operator with DB access. `i1` is the full I1 predicate, including the run↔hold (`r.user_id = h.user_id`) and capture↔hold (`c.hold_id = h.id`) bindings, so it splits I1 from I2 exactly; the runs join stays `LEFT JOIN runs r ON r.id = h.run_id` so that `run_gone` means only a missing row. `same_gen` and `same_worker` read NULL on a run-gone row; the other columns say which clause fails.
 
   ```sql
   SELECT COALESCE(h.state = 'released' AND h.inventory_guarded
@@ -214,7 +214,8 @@ Options:
                   AND r.completion_final_head IS NOT NULL
                   AND r.completion_final_head = h.completion_identity->>'final_head'
                   AND h.completion_identity->>'mr_iid' IS NOT NULL AND r.mr_iid IS NOT NULL
-                  AND r.mr_iid::text = h.completion_identity->>'mr_iid', false) AS i1,
+                  AND r.mr_iid::text = h.completion_identity->>'mr_iid'
+                  AND c.hold_id = h.id AND r.user_id = h.user_id, false) AS i1,
          r.id IS NULL AS run_gone, r.status, r.report_only, r.mr_iid IS NULL AS mr_null,
          r.claim_generation = h.generation AS same_gen,
          r.worker_id = h.original_worker_id AS same_worker,
@@ -249,7 +250,7 @@ This is a required part of (b), a precondition of shipping it.
 The problem:
 
 - Repo removal cascade-deletes runs (`00020_workers_runs.sql:32`). Its custody guard counts only OPEN holds (`api/internal/handler/forge.go:1104-1118`; `CountOpenCustodyHoldsForRepo`, `forge.sql:369-379`).
-- Connection removal also deletes runs: `DeleteForgeConnectionForUser` (`forge.sql:61-90`) cascades the connection's repos (`00002_forge.sql:25`), and they cascade their runs. `DeleteConnection` (`api/internal/handler/forge.go:599-722`) has no custody-hold guard at all.
+- Connection removal also deletes runs: `DeleteForgeConnectionForUser` (`forge.sql:61-90`) cascades the connection's repos (`00002_forge.sql:25`), and they cascade their runs. `DeleteConnection` (`api/internal/handler/forge.go:599-730`) has no custody-hold guard at all.
 - Released holds and their captures survive, because their `run_id` and `user_id` are plain columns (`00223_recovery_archive.sql:23-28,71-74`).
 - Owner download and discard call `GetRun` first and answer 404 when the run is gone (`api/internal/handler/recovery.go:421` download, `:459` discard). The service-level paths already authorize from the capture row, scoped on `rc.id`, `rc.run_id` and `rc.user_id`: download through `GetCaptureForOwner` (`recovery.sql:63-68`), and discard through `LockCaptureForOwner` and `DiscardCaptureForOwner` (`recovery.sql:164-193`).
 - So under (b): a failed run's archive is marked to W, the owner removes the repo or its connection, then W is deleted. The trigger finds no run, I1 is false, and the marker stays. The sweep skips the archive and discard answers 404, so it is pinned forever and cannot be discharged. Today W's deletion ends that pin.
@@ -264,14 +265,14 @@ The problem:
   - the run's recovery summary endpoint, `ListRecoveryArchives` (`recovery.go:379`), which on `ErrRunNotFound` falls through to the admin debug path and refuses the owner;
   - the hold list's `?run=` scope (`recovery.go:576`);
   - hold discard, `DiscardRecoveryHold` (`recovery.go:659`);
-  - `uzi run recovery`, which also reads each relevant run through the GET run route (`api/cmd/uzi/run_recovery.go`, header comment).
+  - `uzi run recovery`, which also reads each relevant run through the GET run route (`api/cmd/uzi/run_recovery.go`, header comment). It already degrades on a 404, so the audit checks that this fallback is enough rather than assuming it breaks.
 - No lock races. The runs cascade never touches captures, since they have no foreign key to runs. Discard (`LockCaptureForOwner`, `FOR UPDATE`) and the worker-delete trigger (`FOR UPDATE` on each marked final capture, `00305_recovery_inventory.sql:123-130`) both lock the capture row, so they serialize.
 
 **(i) is an optional addition, not sufficient alone.** It adds a removal guard on both repo delete and connection delete. It cannot reach archives orphaned before deploy, so (ii) is still required.
 
 - Predicate: a released hold of the repo (or of any repo of the connection) whose final capture has `c.state = 'available' AND c.local_replica_worker_id IS NOT NULL`. An unmarked archive already expires after its window, so it needs no refusal.
-- Effect on today's flow: removal currently returns 204 for a repo whose failed runs have released archives, because the guard counts only open holds. Under (i) the removal is refused with an enumerated 409 until the owner discards each archive one by one. There is no bulk discard path.
-- Race: the existing guards are pre-reads outside `withEvalRemovalFence` (repo delete: guard `forge.go:1104`, fence `:1181`; connection delete: fence `:674`). A hold can move from open to released between two separate reads and escape both. So read the open-hold and released-archive conditions in one statement (`count(*) FILTER (...)`), or read the open count first. Recheck inside the fence.
+- Effect on today's flow: unless another repo-delete guard fires (salvage, held publication, terminal preservation, prerequisite closure), removal currently returns 204 for a repo whose failed runs have released archives, because the custody guard counts only open holds. Under (i) the removal is refused with an enumerated 409 until the owner discards each archive one by one. There is no bulk discard path.
+- Race: the existing guards are pre-reads outside `withEvalRemovalFence` (repo delete: guard `forge.go:1104`, fence `:1181`; connection delete: fence `:674`). A hold can move from open to released between two separate reads and escape both. So read the open-hold and released-archive conditions in one statement (`count(*) FILTER (...)`), or read the open count first. Connection delete has no open-hold guard today, so its arm adds the open count itself. A recheck inside the fence only narrows the window: `withEvalRemovalFence` takes an eval-owner advisory lock that hold release never takes, so a release can still commit between the in-fence read and the DELETE. Either lock the scoped holds `FOR SHARE` in the in-fence statement (a still-open hold then fails the cascade on the `live_run_id` RESTRICT key with 23503, mapped to the same 409), or accept the escape, which (ii) still discharges.
 
 The report route answers a missing run row with `retained` and writes nothing.
 
