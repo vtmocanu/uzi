@@ -112,15 +112,31 @@ type fakeNotifStore struct {
 	settlementOrder []string
 	marked          []uuid.UUID
 	markErr         error
+	// Spies for the judge run-label lookup: the ctx each settle write received, every
+	// GetSlackRunContext call, an optional hook that answers it, and the one run id it answers
+	// (any other id is pgx.ErrNoRows) when rcID is set. All zero for every older test.
+	markCtxs  []context.Context
+	pruneCtxs []context.Context
+	rcAsked   []rcAsk
+	rcHook    func(ctx context.Context, id uuid.UUID) (store.GetSlackRunContextRow, error)
+	rcID      uuid.UUID
 }
 
-func (f *fakeNotifStore) MarkNotificationSlackDelivered(_ context.Context, id uuid.UUID) error {
+// rcAsk is one GetSlackRunContext call the fake saw.
+type rcAsk struct {
+	ctx context.Context
+	id  uuid.UUID
+}
+
+func (f *fakeNotifStore) MarkNotificationSlackDelivered(ctx context.Context, id uuid.UUID) error {
+	f.markCtxs = append(f.markCtxs, ctx)
 	f.settlementOrder = append(f.settlementOrder, "stamp")
 	f.marked = append(f.marked, id)
 	return f.markErr
 }
 
-func (f *fakeNotifStore) PruneNotificationsForUser(_ context.Context, a store.PruneNotificationsForUserParams) (int64, error) {
+func (f *fakeNotifStore) PruneNotificationsForUser(ctx context.Context, a store.PruneNotificationsForUserParams) (int64, error) {
+	f.pruneCtxs = append(f.pruneCtxs, ctx)
 	f.settlementOrder = append(f.settlementOrder, "prune")
 	f.pruned = append(f.pruned, a)
 	return 0, f.pruneErr
@@ -182,7 +198,14 @@ func (f *fakeNotifStore) GetActivePublicationResume(context.Context, uuid.UUID) 
 	return *f.pubSide, nil
 }
 
-func (f *fakeNotifStore) GetSlackRunContext(context.Context, uuid.UUID) (store.GetSlackRunContextRow, error) {
+func (f *fakeNotifStore) GetSlackRunContext(ctx context.Context, id uuid.UUID) (store.GetSlackRunContextRow, error) {
+	f.rcAsked = append(f.rcAsked, rcAsk{ctx, id})
+	if f.rcHook != nil {
+		return f.rcHook(ctx, id)
+	}
+	if f.rcID != uuid.Nil && id != f.rcID {
+		return store.GetSlackRunContextRow{}, pgx.ErrNoRows
+	}
 	return f.rc, f.rcErr
 }
 func (f *fakeNotifStore) GetSlackChatContext(context.Context, uuid.UUID) (store.GetSlackChatContextRow, error) {
@@ -355,7 +378,9 @@ type fakePoster struct {
 	// updateRaw holds each UpdateBlocks call's blocks, for tests that read button values.
 	updateRaw [][]slack.Block
 	// blocksRaw holds each PostBlocks call's blocks, for tests that must inspect what was posted.
-	blocksRaw    [][]slack.Block
+	blocksRaw [][]slack.Block
+	// blocksCtxs holds the ctx of each PostBlocks call, for tests that assert which context posted.
+	blocksCtxs   []context.Context
 	posts        []postCall
 	updates      []updateCall
 	blocks       []blockCall
@@ -441,7 +466,8 @@ func (p *fakePoster) Update(_ context.Context, ch, ts, text string) error {
 	p.updates = append(p.updates, updateCall{ch, ts, text})
 	return nil
 }
-func (p *fakePoster) PostBlocks(_ context.Context, ch, thread, fallback string, blks []slack.Block) (string, error) {
+func (p *fakePoster) PostBlocks(ctx context.Context, ch, thread, fallback string, blks []slack.Block) (string, error) {
+	p.blocksCtxs = append(p.blocksCtxs, ctx)
 	return p.recordBlocks(ch, thread, fallback, blks, false)
 }
 

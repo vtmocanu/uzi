@@ -94,6 +94,168 @@ beforeEach(async () => {
 });
 afterEach(() => fx.cleanup());
 
+function sourceAdmissionState() {
+  const owed = path.join(bare, "uzi-owed");
+  return {
+    refs: gitIn(bare, ["for-each-ref", "--format=%(refname) %(objectname)"]),
+    objects: gitIn(bare, ["count-objects", "-v"]),
+    journalConfig: fs.readFileSync(path.join(bare, "config"), "utf8"),
+    owed: fs.existsSync(owed) ? fs.readdirSync(owed).sort().map(name => [name, fs.readFileSync(path.join(owed, name), "utf8")]) : [],
+  };
+}
+
+for (const marker of ["shallow", "info/grafts", "reftable"] as const) {
+  it(`refuses source admission when ${marker} exists, before any transfer`, async () => {
+    const sha = root("candidate", [base]);
+    const file = path.join(clone, ".git", marker);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (marker === "reftable") fs.mkdirSync(file);
+    else fs.writeFileSync(file, "");
+    const before = sourceAdmissionState();
+    opts.checkpointStep = (step) => {
+      if (step === "checkpoint_import_transport") throw new Error("test stopped before transport");
+    };
+    await assert.rejects(fetch(), /source repository history is unavailable/);
+    assert.deepEqual(sourceAdmissionState(), before);
+    assert.equal(gitIn(clone, ["rev-parse", "HEAD"]), sha);
+  });
+}
+
+it("accepts an ordinary packed source ref table", async () => {
+  const sha = root("candidate", [base]);
+  gitIn(clone, ["pack-refs", "--all"]);
+  assert.equal(updated(await fetch()).candidateSha, sha);
+});
+
+it("refuses malformed packed source refs before any transfer", async () => {
+  root("candidate", [base]);
+  fs.writeFileSync(path.join(clone, ".git", "packed-refs"), "unreadable record\n");
+  const before = sourceAdmissionState();
+  opts.checkpointStep = (step) => {
+    if (step === "checkpoint_import_transport") throw new Error("test stopped before transport");
+  };
+  await assert.rejects(fetch(), /source repository history is unavailable/);
+  assert.deepEqual(sourceAdmissionState(), before);
+});
+
+it("refuses an unavailable source history check before transferring", async (t) => {
+  root("candidate", [base]);
+  const before = sourceAdmissionState();
+  const packed = path.join(clone, ".git", "packed-refs");
+  const lstat = fs.promises.lstat.bind(fs.promises);
+  t.mock.method(fs.promises, "lstat", async (...args: Parameters<typeof fs.promises.lstat>) => {
+    if (args[0] === packed) throw Object.assign(new Error("injected metadata failure"), { code: "EIO" });
+    return lstat(...args);
+  });
+  opts.checkpointStep = (step) => {
+    if (step === "checkpoint_import_transport") throw new Error("test stopped before transport");
+  };
+  await assert.rejects(fetch(), /source repository history is unavailable/);
+  assert.deepEqual(sourceAdmissionState(), before);
+});
+
+it("starts the real local upload process with worker-owned history controls", async () => {
+  const sha = root("candidate", [base]);
+  const trace = path.join(fx.dataDir, "local-transfer.trace");
+  opts.checkpointStep = (step) => {
+    if (step !== "checkpoint_import_transport") return;
+    const grafts = path.join(clone, ".git", "info", "grafts");
+    fs.mkdirSync(path.dirname(grafts), { recursive: true });
+    // Inert metadata at the transfer boundary leaves the fixture's graph intact.
+    fs.writeFileSync(grafts, "# no history entries\n");
+  };
+  const internals = cache as unknown as Internals;
+  const original = internals.execScoped.bind(cache);
+  internals.execScoped = (command, args, options) => original(command, args, args.includes("fetch") ? {
+    ...options,
+    env: { ...options.env, GIT_TRACE2_EVENT: trace,
+      GIT_TRACE2_ENV_VARS: "GIT_NO_REPLACE_OBJECTS,GIT_SHALLOW_FILE,GIT_GRAFT_FILE,GIT_NO_LAZY_FETCH" },
+  } : options);
+  try {
+    assert.equal(updated(await fetch()).candidateSha, sha);
+  } finally { internals.execScoped = original; }
+
+  assert.equal(await cache.verifyRecoveryClosure(bare, sha), true);
+  assert.equal(gitIn(bare, ["rev-parse", `${sha}^`]), base);
+  const events = fs.readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line) as {
+    event: string; name?: string; param?: string; value?: string; sid: string;
+  });
+  const upload = events.find(event => event.event === "cmd_name" && event.name === "upload-pack");
+  assert.ok(upload, "real Git upload-pack ran");
+  const environment = Object.fromEntries(events.filter(event => event.sid === upload.sid && event.event === "def_param")
+    .map(event => [event.param, event.value]));
+  for (const [key, value] of Object.entries({
+    GIT_NO_REPLACE_OBJECTS: "1", GIT_SHALLOW_FILE: "/dev/null", GIT_GRAFT_FILE: "/dev/null", GIT_NO_LAZY_FETCH: "1",
+  })) assert.equal(environment[key], value, key);
+});
+
+// A candidate whose own blob is gone from the bare: a real hole, not an injected failure.
+function rootWithBlob(label: string, parents: string[]): { sha: string; blob: string } {
+  const blob = execFileSync("git", ["-C", clone, "hash-object", "-w", "--stdin"],
+    { encoding: "utf8", env: ENV, input: `${label}\n` }).trim();
+  const tree = execFileSync("git", ["-C", clone, "mktree"],
+    { encoding: "utf8", env: ENV, input: `100644 blob ${blob}\tclosure-${label.replace(/\W/g, "-")}.txt\n` }).trim();
+  const args = [...IDENT, "commit-tree", tree, "-m", label];
+  for (const parent of parents) args.push("-p", parent);
+  const sha = gitIn(clone, args);
+  gitIn(clone, ["update-ref", `refs/heads/${BRANCH}`, sha]);
+  return { sha, blob };
+}
+function dropLooseObject(dir: string, oid: string): void {
+  const file = path.join(dir, "objects", oid.slice(0, 2), oid.slice(2));
+  assert.ok(fs.existsSync(file), `${oid} is a loose object in the bare`);
+  fs.chmodSync(file, 0o644);
+  fs.unlinkSync(file);
+  assert.throws(() => gitIn(dir, ["cat-file", "-e", oid]));
+}
+
+it("refuses a coverage pin over a real missing blob reachable from a root", async () => {
+  const { sha, blob } = rootWithBlob("closure hole", [base]);
+  updated(await fetch());
+  dropLooseObject(bare, blob);
+  assert.equal(gitIn(bare, ["cat-file", "-t", sha]), "commit");
+  const refs = gitIn(bare, ["for-each-ref", "--format=%(refname) %(objectname)"]);
+  await assert.rejects(cache.buildRecoveryCoverage(bare, positiveContext(), [base], sha));
+  assert.equal(gitIn(bare, ["for-each-ref", "--format=%(refname) %(objectname)"]), refs);
+});
+
+it("refuses settlement pins over a real missing blob and leaves refs unchanged", async () => {
+  const { sha, blob } = rootWithBlob("closure hole settlement", [base]);
+  updated(await fetch());
+  dropLooseObject(bare, blob);
+  const before = gitIn(bare, ["for-each-ref", "--format=%(refname) %(objectname)"]);
+  assert.equal(await cache.pinSettlementRefs(bare, RUN, "hold-fixture", { source: base, adopted: sha }), false);
+  assert.equal(gitIn(bare, ["for-each-ref", "--format=%(refname) %(objectname)"]), before);
+});
+
+it("refuses a coverage pin before synthesis when object connectivity cannot be proved", async () => {
+  const sha = root("candidate", [base]);
+  updated(await fetch());
+  const refs = gitIn(bare, ["for-each-ref", "--format=%(refname) %(objectname)"]);
+  const objects = gitIn(bare, ["count-objects", "-v"]);
+  const restore = faultGit((args) => args.includes("rev-list") && args.includes("--missing=error"));
+  try {
+    await assert.rejects(cache.buildRecoveryCoverage(bare, positiveContext(), [base], sha), /injected git failure/);
+  } finally { restore(); }
+  assert.equal(gitIn(bare, ["for-each-ref", "--format=%(refname) %(objectname)"]), refs);
+  assert.equal(gitIn(bare, ["count-objects", "-v"]), objects);
+});
+
+it("keeps owed metadata and settlement refs untouched when connectivity cannot be proved", async () => {
+  const sha = root("candidate", [base]);
+  updated(await fetch());
+  const before = gitIn(bare, ["for-each-ref", "--format=%(refname) %(objectname)"]);
+  const owed = path.join(bare, "uzi-owed");
+  const metadata = fs.readdirSync(owed).sort().map(name => [name, fs.readFileSync(path.join(owed, name), "utf8")]);
+  const restore = faultGit((args) => args.includes("rev-list") && args.includes("--missing=error"));
+  try {
+    assert.equal((await cache.retainCurrentOwedCandidate(bare, opts)).kind, "not_updated");
+    assert.equal(await cache.pinSettlementRefs(bare, RUN, "hold-fixture", { source: base, adopted: sha }), false);
+  } finally { restore(); }
+  assert.equal(gitIn(bare, ["for-each-ref", "--format=%(refname) %(objectname)"]), before);
+  assert.deepEqual(fs.readdirSync(owed).sort().map(name => [name, fs.readFileSync(path.join(owed, name), "utf8")]), metadata);
+});
+
 // Capture publication consumers byte-for-byte; archive retirement must not repair them.
 function trackingConsumers(): { refs: string; config: string; files: Record<string, string> } {
   const dir = path.join(bare, "uzi-owed");

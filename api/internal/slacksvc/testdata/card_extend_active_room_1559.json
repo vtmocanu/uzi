@@ -71,7 +71,7 @@
       "elements": [
         {
           "type": "mrkdwn",
-          "text": "⏱ Started \u003c!date^1795958040^{date_short_pretty} {time}|2026-11-29 13:14 UTC\u003e · 42 of 120 min budget used"
+          "text": "⏱ Started \u003c!date^1795958040^{date_short_pretty} {time}|2026-11-29 13:14 UTC\u003e · 42m of 2h budget used"
         },
         {
           "type": "plain_text",

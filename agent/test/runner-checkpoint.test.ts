@@ -2206,7 +2206,8 @@ describe("RunRunner — report_only orphan guard vs a stale local checkpoint mir
   for (const withCheckpoint of [true, false]) {
     const label = withCheckpoint ? "a content-free attempted tip" : "no publish at all";
     for (const kind of ["tip", "boundary", "outside-tree", "shallow"] as const) {
-      it(`r8 ${kind === "tip" ? "is refused (fails before the guard, at fetch-back)" : "fails (#299)"} over an unreadable mirror proof (${kind}) with ${label}, origin ref absent`, async () => {
+      const failsAtFetch = kind === "tip" || kind === "boundary";
+      it(`r8 ${failsAtFetch ? "is refused (fails before the guard, at fetch-back)" : "fails (#299)"} over an unreadable mirror proof (${kind}) with ${label}, origin ref absent`, async () => {
         const pred = seedPredecessor(39460);
         const res = await drive({
           n: 39460,
@@ -2219,8 +2220,8 @@ describe("RunRunner — report_only orphan guard vs a stale local checkpoint mir
             else fs.writeFileSync(path.join(bare, "shallow"), `${pred.base}\n`);
           },
         });
-        // A missing tip object breaks the later fetch-back before the orphan guard speaks.
-        if (kind === "tip") assertRefused(res);
+        // If the candidate's object graph cannot be proved, fetch-back refuses before the orphan guard.
+        if (failsAtFetch) assertRefused(res);
         else assertOrphanFailure(res);
       });
     }

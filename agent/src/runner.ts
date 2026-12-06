@@ -146,6 +146,7 @@ import {
   processGroupAlive,
   signalProcessGroup,
   type RetainedLock,
+  TickSubprocessSurvivedError,
   type SurvivingGroup,
   type TickSpawnerTestHooks,
 } from "./tick-spawner.js";
@@ -342,7 +343,8 @@ import {
   type ReconcileResult,
 } from "./pr-description-publisher.js";
 import { linkedIssueKey, linkedIssueLabel } from "./linked-issue.js";
-import { closingDirectiveFor, codeCrossCheckFeedLine, escapeInline, nonClosingTitle, renderCompletionBlock, type KindSection } from "./pr-description.js";
+import { closingNoticeLine } from "./closing-directive-notice.js";
+import { classifyClosingDirective, closingDirectiveFor, codeCrossCheckFeedLine, escapeInline, nonClosingTitle, renderCompletionBlock, type KindSection } from "./pr-description.js";
 import type { CompletionQuestionTrigger } from "./completion-attempt.js";
 import type { SummaryRunner } from "./summary-runner.js";
 import { NowSummaryController, holdContextCallbacks, nowSummaryCodexClaim } from "./now-summary.js";
@@ -1211,6 +1213,8 @@ type CheckpointBodyOpts = Parameters<NonNullable<RunContext["checkpoint"]>>[0] &
   signal?: AbortSignal;
   /** Run the secret scan under a tighter sub-scope (the tick's 60s scan deadline). */
   scanScope?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** issue #5042: set only by the Codex done-fallback republish, which has no done provenance but must not emit the closing notice. */
+  doneFallback?: boolean;
 };
 
 /** issue #1597 M2: the hard cap on one mid-turn tick (probe excluded): its signal aborts at this
@@ -3623,6 +3627,10 @@ interface RunFlight {
   };
   /** Issue #4479: how many times a followup_pending refusal re-armed this flight's follow-up wait. */
   followUpPendingRearms?: number;
+  /** issue #5042: set for an issue run with a source issue number: the closing-directive scan's issue and repo path. */
+  closingDirectiveScan?: { iid: number; repoPath: string | undefined };
+  /** issue #5042: the closing-notice dedupe keys (sorted hit SHAs) already posted for this flight. */
+  closingNoticeKeys?: Set<string>;
 }
 
 /** PRD #1390 M2a: the four run states a worker's ActiveSnapshot may report as a `phase`
@@ -3763,6 +3771,8 @@ export interface CheckpointTestHooks {
   beforeBusyProbe?: () => Promise<void>;
   /** Fires between the pinned secret scan and the pack of an overlay-less checkpoint publish. */
   afterCheckpointScan?: (ctx: { barePath: string; branch: string; range: CheckpointRange }) => Promise<void>;
+  /** issue #5042: fires right after the closing-directive notice block of the checkpoint body, before the publish. */
+  afterClosingNotice?: () => void | Promise<void>;
   /** Fires right after the done/resume remediation gate's range scan resolves, before any state write. */
   afterRemediationGateScan?: () => void | Promise<void>;
   /** Rewrite / observe the tick's child processes (see TickSpawnerTestHooks). */
@@ -15315,6 +15325,9 @@ export class RunRunner {
       scanLineForms: runEnvForms.lineForms,
       // issue #1030: per-run dedupe set for checkpoint-publish outcome feed lines.
       reportedPublishOutcomes: new Set<string>(),
+      ...(resolveRunKind(claim.kind) === "issue" && typeof claim.issue_iid === "number" && !claim.eval_trial
+        ? { closingDirectiveScan: { iid: claim.issue_iid, repoPath: repoPathFromUrl(claim.repo.url) }, closingNoticeKeys: new Set<string>() }
+        : {}),
       // issue #1597 M2: the per-flight sink gate (mid-turn tick vs every durable-state path) and the
       // latch a cancelled tick sets when it had to RETAIN a lock file in the worker bare.
       sinkGate: new SinkGate(),
@@ -17514,6 +17527,26 @@ export class RunRunner {
           hasNewWork && (opts.reap || timeGateOpen || flight.pendingPublish) &&
           await withCheckpointPostImportGit(() => this.checkpointRemediationHold(flight, barePath, postBridgeTip, opts.reap,
             undefined, undefined, undefined, remediationHoldSink));
+        // issue #5042: an owner-facing diagnostic only. The candidate's new commit messages are read for a closing
+        // keyword for the source issue; the publish below is never held, reworded or reordered by the result.
+        if (!remediationHold && flight.closingDirectiveScan && hasNewWork && (opts.reap || timeGateOpen || flight.pendingPublish) &&
+            opts.doneAttempt === undefined && opts.sink !== "done_checkpoint" && !opts.doneFallback && !inPermit) {
+          try {
+            await withCheckpointPostImportGit(() => this.closingCheckpointNotice(
+              flight, barePath, runnerClone.branch, postBridgeTip,
+              { signal: opts.signal, deadlineAt: Date.now() + this.scanDeadlineMs() }));
+          } catch (error) {
+            if (isCheckpointBoundaryFailure(error) || error instanceof GitBoundaryAbortError ||
+                error instanceof TickSubprocessSurvivedError || error instanceof CheckpointSoftDeadlineError) throw error;
+            if (checkpointSoft?.signal.aborted) throw new CheckpointSoftDeadlineError();
+            if (opts.signal?.aborted) {
+              bodyOutcome = "aborted";
+              return;
+            }
+            runLog.warn("closing-directive notice check failed", { run_id: runId, error: errMessage(error) });
+          }
+        }
+        await this.checkpointTestHooks?.afterClosingNotice?.();
         checkpointSteps?.enter("checkpoint_overlay");
         // Resolve the GitHub overlay context after the candidate is in the
         // worker bare. Even a slow local default-branch lookup now runs under
@@ -19849,7 +19882,7 @@ export class RunRunner {
           // The done permit has now drained. Like the milestone fallback, an
           // owed scan/publish with no ticker must run outside that permit.
           if (flight.pendingPublish && !flight.kickMidTurnTick && !steering.lifecycleSignal().aborted) {
-            await this.runGatedSink(flight, () => checkpointBody({ reap: false, quiet: true }));
+            await this.runGatedSink(flight, () => checkpointBody({ reap: false, quiet: true, doneFallback: true }));
           }
           return;
         }
@@ -22802,6 +22835,48 @@ export class RunRunner {
       this.git.secretScanCheckpointRange(barePath, range, { deadlineMs: this.scanDeadlineMs(), literals: keyFormsOf(flight), needles: needlesOf(flight) }));
     if (!scan.trusted) return { trusted: false, why: scan.reason ?? "scan_untrusted" };
     return { trusted: true, range, findings: scan.findings, floorCandidates };
+  }
+
+  /**
+   * issue #5042 — the closing-directive commits the candidate `tip` would newly upload (new commit messages
+   * carrying a closing keyword for the source issue); null = could not read.
+   */
+  private async closingDetect(
+    flight: RunFlight,
+    barePath: string,
+    branch: string,
+    tip: string,
+    o: { signal?: AbortSignal; deadlineAt: number },
+  ): Promise<string[] | null> {
+    const scan = flight.closingDirectiveScan;
+    if (!scan) return [];
+    const floor = await this.git.packFloorFor(barePath, branch, tip, o);
+    const excludes = [...(floor ? [floor] : []), ...this.remediationFloorCandidates(flight)];
+    const messages = await this.git.closingScanMessages(barePath, tip, excludes, o);
+    if (messages === null) return null;
+    return messages.filter((c) => classifyClosingDirective(c.message, scan.iid, scan.repoPath) === "match").map((c) => c.sha);
+  }
+
+  /**
+   * issue #5042 — post one owner-facing diagnostic per distinct hit set. Deliberately not reportPublishOutcome:
+   * that records into reportedPublishOutcomes and would make a later confirmed publish report "recovered".
+   */
+  private async closingCheckpointNotice(
+    flight: RunFlight,
+    barePath: string,
+    branch: string,
+    tip: string,
+    o: { signal?: AbortSignal; deadlineAt: number },
+  ): Promise<void> {
+    const hits = await this.closingDetect(flight, barePath, branch, tip, o);
+    if (hits === null || hits.length === 0 || o.signal?.aborted) return;
+    const key = [...hits].sort().join(",");
+    const seen = (flight.closingNoticeKeys ??= new Set<string>());
+    if (seen.has(key)) return;
+    seen.add(key);
+    const text = closingNoticeLine(hits);
+    flight.runLog.warn(text, { run_id: flight.runId });
+    this.emitWorkerDiagnostic(flight, "status", text);
   }
 
   /** The published-only floor SHAs (40-hex) shared by every remediation scan and the floor classifier. */

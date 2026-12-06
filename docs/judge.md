@@ -351,7 +351,9 @@ judged), a review lands in five places:
   where you work the list; the run page is where you see one run's verdict.
 - **The runs list**: each judged run's row carries a `⚖ verdict · N` badge.
 - **Slack** (if you've linked your account): a "Run review ready" DM with the
-  same summary, opening the Judge menu anchored to that run.
+  same summary, opening the Judge menu anchored to that run. When the reviewed
+  run came from an issue and its details can be read, the DM also names it
+  (repository, issue number and title); otherwise it reads as before.
 - **The [uzi CLI](./cli.md)**: `uzi review show <run-id>` prints the same
   verdict, recommendations, and your triage state from the terminal — see
   [Reading a review from the CLI](#reading-a-review-from-the-cli) below.
