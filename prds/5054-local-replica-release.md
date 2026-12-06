@@ -170,7 +170,7 @@ Monotonicity:
   - Repo removal, through `runs.repo_id ... ON DELETE CASCADE` (`00020_workers_runs.sql:32`).
   - Connection removal. `DeleteForgeConnectionForUser` (`forge.sql:61-90`) deletes the connection, which cascades its repos (`repos.connection_id ... ON DELETE CASCADE`, `00002_forge.sql:25`) and through them their runs.
   - Migration Downs: `00324_code_cross_check.sql:297`, `00300_cross_check_kind.sql:33` and `00314_cross_check_claude_checker.sql:43` (`cross_check` runs); `00275_run_job_kind.sql:146` (`job` runs); `00137_run_workflow_scope_missing.sql:52` and `00139_run_finalize_base_align_conflict.sql:52` (failed runs, by `fail_origin`).
-  - User deletion also cascades runs (`00020_workers_runs.sql:31`) and workers. It removes the owner too, so it is handled by the trigger's owner-gone arm (see [Mechanism](#mechanism)), not by the owner-discharge path.
+  - User deletion also cascades runs (`00020_workers_runs.sql:31`) and workers. It removes the owner too, so it is handled by the owner-gone trigger on `users` (see [Mechanism](#mechanism)), not by the owner-discharge path.
   - No query deletes `runs` directly (`grep -n "DELETE FROM runs" api/internal/store/queries/*.sql` finds nothing).
 
   The hold and capture survive. This fails toward protection, but the archive then needs the [discharge path for archives whose run row is gone](#discharge-path-for-archives-whose-run-row-is-gone).
@@ -261,7 +261,7 @@ The problem:
 - The handlers fall back only on `workersvc.ErrRunNotFound`. Zero capture rows still answer 404: download through `ErrCaptureNotFound` (`recovery.go:52-53`), discard at `recovery.go:479`. `GetRun` is owner-scoped, so a foreign run also reads as not found, and the capture queries' `rc.user_id` scope then returns zero rows. The fallback is cross-tenant safe.
 - The capture's identity cannot drift. The capture guard freezes `hold_id`, `run_id` and `user_id` with a silent `RETURN NULL` (`00374_recovery_available_guard.sql:57-60`).
 - Owners can find these archives. `ListCustodyHoldsForOwner` (`recovery.sql:671`) joins `recovery_custody_hold_facts`, which LEFT JOINs `runs` (`00310_custody_admission_count.sql:38`), so it still returns a hold whose run row is gone, with its `final_capture_id`.
-- (ii) also covers the owner-scoped archive summary. `uzi run export` reads the summary before any download, even with an explicit capture id, because it needs the size and checksum for a verified export (`api/cmd/uzi/run_export.go:59-63`). `ListRecoveryArchives` (`recovery.go:379`) therefore falls back to an owner-scoped capture read when the run row is gone, with the same cross-tenant rule as download.
+- (ii) also covers the owner-scoped archive summary. `uzi run export` reads the summary before any download, even with an explicit capture id, (`api/cmd/uzi/run_export.go:59-63`). `ListRecoveryArchives` (`recovery.go:379`) must therefore fall back in this order: on `ErrRunNotFound`, read the caller's own captures for that run id; if there is at least one, serve the summary with `admin_debug_read` false; if there are none, take the existing admin-debug path, which keeps today's 404 for everyone else. The summary query always returns one aggregate row (`recovery.sql:96-97`), so the zero-capture check is explicit, or an absent or foreign run id would answer 200 and break `uzi run export`'s 404 ownership gate (`run_export.go:59-62`). The export also needs the size and checksum from that summary (`run_export.go:83-93`). Tests: run gone with own captures, an admin reading a foreign live run, and a random id.
 - The implementation must check that the CLI and web surfaces that render or act on these archives do not call `GetRun` first. Known callers that do:
   - the run's recovery summary endpoint, `ListRecoveryArchives` (`recovery.go:379`), which on `ErrRunNotFound` falls through to the admin debug path and refuses the owner;
   - the hold list's `?run=` scope (`recovery.go:576`);
@@ -281,8 +281,8 @@ One `CREATE OR REPLACE FUNCTION recovery_inventory_worker_delete`. It does not r
 
 - Keep today's lock-every-capture-first `PERFORM` and loop. Each capture gets one UPDATE:
   - `expires_at = GREATEST(expires_at, clock_timestamp() + make_interval(secs => c.ready_retention_seconds))` for every selected capture. Renewal only extends, and keeps fresh resume reachable (`fresh_resume.sql:146,457`).
-  - `local_replica_worker_id = CASE WHEN c.state <> 'available' OR <I1> OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = c.user_id) THEN NULL ELSE local_replica_worker_id END`.
-- The owner-gone arm covers account removal. The users cascade deletes workers and runs (`00020_workers_runs.sql:11,31`) but not holds or captures, whose `user_id` is a plain column (`00223_recovery_archive.sql:26,74`). An I2 archive left marked after its owner is gone would count against shared instance quota forever with no actor able to discharge it, so account removal keeps today's renew-and-clear: the archive expires one window later. No product path deletes users today (`00121_repo_guardrail_override.sql:15`: no DeleteUser query or handler), so this arm covers direct or future deletions. The deleting statement sees its own deletion of the users row, so the arm reads true inside the cascade; a LiveDB test pins that.
+  - `local_replica_worker_id = CASE WHEN c.state <> 'available' OR <I1> THEN NULL ELSE local_replica_worker_id END`.
+- The owner-gone trigger covers account removal. The users cascade deletes workers and runs (`00020_workers_runs.sql:11,31`) but not holds or captures, whose `user_id` is a plain column (`00223_recovery_archive.sql:26,74`). An I2 archive left marked after its owner is gone would count against shared instance quota forever with no actor able to discharge it. A check inside the worker trigger would miss an archive whose worker was deleted before the account (the users cascade only reaches workers that still exist), so the design adds a separate `AFTER DELETE FOR EACH ROW` trigger on `users`: it locks the owner's remaining marked final captures (`WHERE c.user_id = OLD.id AND c.local_replica_worker_id IS NOT NULL AND EXISTS (... h.final_capture_id = c.id) ORDER BY id FOR UPDATE`) and gives them today's renew-and-clear, so they expire one window later. RI action triggers (`RI_ConstraintTrigger_*`) sort before it, so the workers are already gone when it fires. The report route cannot conflict: a deleted worker answers 401 before touching a capture. The function should pin `search_path` (house precedent `00559`), as an unqualified `users` could otherwise resolve to a temp table. No product path deletes users today (`00121_repo_guardrail_override.sql:15`: no DeleteUser query or handler), so this covers direct or future deletions.
 - A non-available marked final capture can only be `discarded`. Clearing its marker passes the 00374 guard.
 - An I2 capture keeps a marker naming the deleted id. The existing sweep filter and guard then protect it until owner discard.
 - I1 is evaluated in the BEFORE ROW trigger, before the referential SET NULL. The trigger's plain reads take no row locks, so it cannot deadlock with the report route, which also locks the worker first.
@@ -298,7 +298,7 @@ Why a smaller variant fails:
 
 Fail-closed, with no prerequisite.
 
-- Down installs an I1-free body with `CREATE OR REPLACE FUNCTION`. It renews every selected capture, as now, and sets `local_replica_worker_id = CASE WHEN c.state <> 'available' OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = c.user_id) THEN NULL ELSE local_replica_worker_id END`.
+- Down installs an I1-free body with `CREATE OR REPLACE FUNCTION`. It renews every selected capture, as now, and sets `local_replica_worker_id = CASE WHEN c.state <> 'available' THEN NULL ELSE local_replica_worker_id END`, and keeps the owner-gone trigger on `users`, whose body needs only 00305-era columns.
 - This differs from the approved plan, which kept the new I1-aware body on Down. It is a proposed amendment for the owner's decision under D3 (see [Decision Log](#decision-log)); review found the kept body raises `42703` after a rollback below 00318.
 - Why not keep the new body: it reads columns that 00318's Down drops (`h.completion_identity` and `r.completion_final_head`; `00318_completed_publication.sql:331,334`). After a deeper rollback, every worker DELETE would raise `42703`, a deletion outage.
 - The I1-free body depends only on columns present once 00305 is applied. It is strictly more protective: after rollback, no archive is auto-released on worker deletion. It stays fail-closed with no prerequisite.
@@ -328,7 +328,7 @@ These are LiveDB tests. They must run through `./e2e/run-store-it.sh` with a pos
 - After Down, a sweep and a further worker deletion leave the archive protected, and the function body equals the I1-free body.
 - After goose down past 00318, deleting a worker with a marked final capture succeeds (no `42703`) and the marker stays.
 - A recovery-wait run whose evidence capture's worker was deleted is still fresh-resumable inside the renewed window.
-- Account removal: deleting the owner's users row cascades the worker, and an I2 archive gets today's renew-and-clear (marker NULL, window renewed), so it expires and frees shared quota.
+- Account removal: (1) deleting the owner's users row cascades a live worker, and its I2 archive gets renew-and-clear; (2) deleting the worker first (I2 stays marked) and then the users row also ends with the marker NULL and the window renewed. Both run at READ COMMITTED and REPEATABLE READ, which take different RI cascade branches.
 - An I1 parity test: a behavioural fixture matrix run through each of the four capture-expiry sites' real statements, not a text comparison (for example, a mismatched `r.mr_iid` is refused at all four). It pins the shared completion-binding core and the run↔hold join (`r.id = h.run_id`, `r.user_id = h.user_id`) at all four, plus the I1-only clauses at the trigger and the report route.
 - The run-gone discharge tests from [Discharge path for archives whose run row is gone](#discharge-path-for-archives-whose-run-row-is-gone): repo removal, connection removal, and a seeded pre-existing run-gone marked row.
 
@@ -361,7 +361,7 @@ Outside the guarantee:
 4. fsync the run dir.
 5. `rmdir` the run dir:
    - `ENOTEMPTY`: done.
-   - Success: fsync the recovery root, the run directory's parent (`runDir` is `path.join(recoveryRoot, runId)`, `agent/src/recovery.ts:8336-8337`).
+   - Success: fsync the recovery root, the run directory's parent (`runDir` is `path.join(recoveryRoot, runId)`, `agent/src/recovery.ts:8336-8337`). If that sync fails: no send; the next drain re-syncs the root before reporting.
    - Any other error: no send.
 
 The pending-report exit sends nothing; a later `"forgotten"` pass syncs.
@@ -426,7 +426,7 @@ It needs "lease expiry proves the worker holds no guarded copy and cannot act on
   - the data root and recovery root are present as directories, with dev:ino and mount id bound into the digest;
   - a strict read finds no run dir, or an empty one;
   - no sibling store has an entry for the run;
-  - before dispatch, on that storage, the run directory is fsynced if it exists (empty) and the recovery root is always fsynced. Legacy cleanup never synced its unlinks or its `rmdir`, so without this a power loss after dispatch could restore cleanup authority after the archive's clock started. Any sync failure refuses.
+  - before dispatch, on that storage, the run directory is fsynced if it exists (empty) and the recovery root is always fsynced. Legacy cleanup never synced its unlinks or its `rmdir`, so without this a power loss after dispatch could restore cleanup authority after the archive's clock started. Each sync goes through a directory handle whose `fstat` matches the census-bound dev:ino, so a path swap cannot sync a different directory. Any sync failure refuses.
 - Anything unknown refuses. The operator affirms this is the original storage.
 - Resolve recomputes the census, then uses the same route: I1 decides; I2 answers `retained`.
 
@@ -438,7 +438,7 @@ Why a smaller variant fails: without root identity, a replaced root reads as abs
 
 ### E. Status quo (recommend rejecting)
 
-Its invariant: a marked final archive stays protected from normal expiry until worker deletion renews the window and clears the marker (ADR-2417, `00305_recovery_inventory.sql:115-142`). It holds, but on a long-lived worker it never ends, which is the pain the issue reports.
+Its invariant: a marked final archive stays protected from normal expiry until worker deletion renews the window and clears the marker (ADR-2417; the worker-delete trigger `00305_recovery_inventory.sql:115-142`, the sweep filter `recovery.sql:219` and the capture guard `00374_recovery_available_guard.sql:49-52`), or until owner discard or proof-backed redundancy expiry (`recovery.sql:1127`) ends it. It holds, but on a long-lived worker it never ends, which is the pain the issue reports.
 
 ## Parked
 
@@ -465,7 +465,7 @@ None of these is needed for D1–D5.
 
 - **D1:** A against the alternatives, including the I1 disclosure and the new attestation authority.
 - **D2:** D-op, D-auto or D-none.
-- **D3:** (a), (b) or (c). Recommended: (b). Under (b), (ii) is required for the [run-gone discharge path](#discharge-path-for-archives-whose-run-row-is-gone). D3 also covers the proposed rollback amendment in the [Decision Log](#decision-log).
+- **D3:** (a), (b) or (c). Recommended: (b). Under (b), (ii) is required for the [run-gone discharge path](#discharge-path-for-archives-whose-run-row-is-gone). D3 also covers the proposed amendments (rollback body, owner-gone trigger) in the [Decision Log](#decision-log).
 - **D4:** Un-park guard hardening? Recommended: keep it parked.
 - **D5:** Backfill expiry smoothing (jittered renewal or a batched sweep), since a backfill can make many captures expire in one sweep tick. That tick is one large `ExpireReadyCaptures` statement that deletes every expiring capture's chunks at once (`recovery.sql:195-230`), with the WAL, dead-tuple and vacuum load that brings. The parked sweep clock-skew abort then rolls back the whole batch for that tick.
 
@@ -518,5 +518,6 @@ For a future run, after the owner decides D1–D5.
 
 - Owner decisions on D1–D5 are pending.
 - Proposed amendments to the approved plan, for the owner's decision under D3. Neither is decided.
-  - Schema Down installs an I1-free body (plus the owner-gone arm) instead of keeping the new I1-aware body, because the kept body raises `42703` after a rollback below 00318. Cost: a worker deleted during a rollback window pins its I1 archives (see [Schema rollback](#schema-rollback)).
-  - The trigger gains an owner-gone arm so that account removal keeps today's renew-and-clear.
+  - Schema Down installs an I1-free body (and keeps the owner-gone trigger on `users`) instead of keeping the new I1-aware body, because the kept body raises `42703` after a rollback below 00318. Cost: a worker deleted during a rollback window pins its I1 archives (see [Schema rollback](#schema-rollback)).
+  - An owner-gone `AFTER DELETE` trigger on `users` renews and clears the owner's remaining marked final captures, so account removal keeps today's renew-and-clear.
+  - Parked scope amendment: the repo- and connection-delete refusal (see [Parked](#parked)).
