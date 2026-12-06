@@ -344,7 +344,7 @@ import {
 } from "./pr-description-publisher.js";
 import { linkedIssueKey, linkedIssueLabel } from "./linked-issue.js";
 import { closingNoticeLine } from "./closing-directive-notice.js";
-import { closingDirectiveFor, codeCrossCheckFeedLine, escapeInline, nonClosingTitle, renderCompletionBlock, type KindSection } from "./pr-description.js";
+import { classifyClosingDirective, closingDirectiveFor, codeCrossCheckFeedLine, escapeInline, nonClosingTitle, renderCompletionBlock, type KindSection } from "./pr-description.js";
 import type { CompletionQuestionTrigger } from "./completion-attempt.js";
 import type { SummaryRunner } from "./summary-runner.js";
 import { NowSummaryController, holdContextCallbacks, nowSummaryCodexClaim } from "./now-summary.js";
@@ -22777,7 +22777,7 @@ export class RunRunner {
     const excludes = [...(floor ? [floor] : []), ...this.remediationFloorCandidates(flight)];
     const messages = await this.git.closingScanMessages(barePath, tip, excludes, o);
     if (messages === null) return null;
-    return messages.filter((c) => closingDirectiveFor(c.message, scan.iid, scan.repoPath)).map((c) => c.sha);
+    return messages.filter((c) => classifyClosingDirective(c.message, scan.iid, scan.repoPath) === "match").map((c) => c.sha);
   }
 
   /**

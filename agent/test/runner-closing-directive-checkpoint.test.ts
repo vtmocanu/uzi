@@ -8,6 +8,7 @@ import path from "node:path";
 import type { BoundaryPermit, CodexExecutionSafety } from "../src/harness.js";
 import { fx, git, installHarness } from "./runner-harness.js";
 import { recordingLogger } from "./helpers.js";
+import { FORGE_BODY_MAX_CHARS } from "../src/pr-description.js";
 import { TickSubprocessSurvivedError } from "../src/tick-spawner.js";
 import {
   CLOSING, CONFIRMED, IDENT, REFS, commitMsg, gitIn, lines, scenario,
@@ -180,6 +181,16 @@ describe("no notice (#5042)", () => {
       commitMsg(s.ctx.worktreePath, "a.txt", REFS(s.iid));
       s.elapse();
       assert.equal(await s.tick(), "published");
+      assert.deepEqual(lines(await s.feed(), NOTICE), []);
+    });
+  });
+
+  it("an oversized message posts no closing notice and the checkpoint still publishes", async () => {
+    await scenario({ tickRig: true }, async (s) => {
+      const sha = commitMsg(s.ctx.worktreePath, "a.txt", "a".repeat(FORGE_BODY_MAX_CHARS + 1));
+      s.elapse();
+      assert.equal(await s.tick(), "published");
+      assert.deepEqual(s.uploads, [sha]);
       assert.deepEqual(lines(await s.feed(), NOTICE), []);
     });
   });
@@ -360,9 +371,9 @@ describe("unsafe cleanup, a late abort and a mid-scan deadline (#5042)", () => {
     try {
       await scenario({ tickRig: true, logger }, async (s) => {
         commitMsg(s.ctx.worktreePath, "a.txt", CLOSING(s.iid));
-        await assert.rejects(s.ctx.checkpoint!({ reap: true, progress }), /survived cleanup/);
+        await assert.rejects(s.ctx.checkpoint!({ reap: true, progress }), TickSubprocessSurvivedError);
         assert.deepEqual(s.uploads, []);
-      }).catch(() => undefined);
+      });
     } finally {
       stub.restore();
     }

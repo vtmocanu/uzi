@@ -27,8 +27,8 @@ export const INTERVAL_MS = 1_000;
 export const ENV = withoutInlineGitConfig({ ...hermeticGitEnv(), GIT_TERMINAL_PROMPT: "0" });
 export const IDENT = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
 
-export function gitIn(dir: string, args: string[], extraEnv: Record<string, string> = {}): string {
-  return execFileSync("git", ["-C", dir, ...args], { env: { ...ENV, ...extraEnv }, encoding: "utf8" }).trim();
+export function gitIn(dir: string, args: string[], extraEnv: Record<string, string> = {}, input?: string): string {
+  return execFileSync("git", ["-C", dir, ...args], { env: { ...ENV, ...extraEnv }, encoding: "utf8", input }).trim();
 }
 
 /** Commit `file` with the message `msg`; returns the new HEAD. */
@@ -36,7 +36,7 @@ export function commitMsg(tree: string, file: string, msg: string): string {
   fs.mkdirSync(path.dirname(path.join(tree, file)), { recursive: true });
   fs.writeFileSync(path.join(tree, file), `${file}\n`);
   gitIn(tree, ["add", file]);
-  gitIn(tree, [...IDENT, "commit", "-q", "-m", msg]);
+  gitIn(tree, [...IDENT, "commit", "-q", "-F", "-"], {}, msg);
   return gitIn(tree, ["rev-parse", "HEAD"]);
 }
 
