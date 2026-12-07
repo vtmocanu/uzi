@@ -160,11 +160,16 @@ export function AdminSharedProviders() {
   // Claude uses the directory for names and its grant picker. Staged Codex cleanup uses grant IDs.
   const needsDirectory = providers.some((p) => p.id !== editing && usesRecipientDirectory(p));
   const [users, setUsers] = useState<RecipientDirectory["users"]>(undefined);
+  const usersRequest = useRef(false);
   const loadUsers = useCallback(async () => {
+    if (usersRequest.current) return;
+    usersRequest.current = true;
     try {
       setUsers((await api.listUsers()).users);
     } catch {
       setUsers(null);
+    } finally {
+      usersRequest.current = false;
     }
   }, []);
   useEffect(() => {
@@ -177,10 +182,13 @@ export function AdminSharedProviders() {
     setEditing(null);
     setConfirm(null);
   };
-  const done = async (message: string) => {
-    reset();
+  const notifyAndReload = async (message: string) => {
     setNotice(message);
     await reload();
+  };
+  const done = async (message: string) => {
+    reset();
+    await notifyAndReload(message);
   };
   const canCreate = data?.enabled !== false && (data?.allowed.length ?? 0) > 0;
   const newButton = (
@@ -254,6 +262,7 @@ export function AdminSharedProviders() {
                   onAsk={(kind) => { setNotice(""); setConfirm({ kind, id: p.id }); }}
                   onCancel={() => setConfirm(null)}
                   onDone={done}
+                  onRecipientsDone={p.engine === "codex" ? notifyAndReload : done}
                   onApply={apply}
                   onStale={reload}
                   {...(usesRecipientDirectory(p) ? { directory: { users, reload: loadUsers } } : {})}
@@ -308,6 +317,7 @@ function ProviderCard({
   onAsk,
   onCancel,
   onDone,
+  onRecipientsDone,
   onApply,
   onStale,
   directory,
@@ -319,6 +329,7 @@ function ProviderCard({
   onAsk: (kind: "retire" | "delete") => void;
   onCancel: () => void;
   onDone: (message: string) => Promise<void>;
+  onRecipientsDone: (message: string) => Promise<void>;
   onApply: (p: AdminSharedProvider) => void;
   onStale: () => Promise<void>;
 }) {
@@ -405,7 +416,7 @@ function ProviderCard({
       {p.credential_mode === "operator_key" && (
         <>
           <OperatorKeyPanel provider={p} name={name} onDone={onDone} onApply={onApply} onStale={onStale} />
-          <RecipientsPanel provider={p} name={name} onDone={onDone} onStale={onStale} {...(directory && { directory })} />
+          <RecipientsPanel provider={p} name={name} onDone={onRecipientsDone} onStale={onStale} {...(directory && { directory })} />
         </>
       )}
 
@@ -814,20 +825,25 @@ function RecipientsPanel({
   const keyUsable = key?.present === true && key.enabled;
   const byId = new Map((users ?? []).map((u) => [u.id, u]));
 
+  const latestPage = useRef(0);
   const loadPage = useCallback(async (cursor?: string) => {
+    const request = ++latestPage.current;
     setLoadingGrants(true);
     setGrantsError("");
     try {
       const page = await api.adminListProviderGrants(p.id, { cursor, limit: GRANTS_PAGE });
+      if (request !== latestPage.current || !mounted.current) return;
       const ids = page.grants.map((g) => g.user_id);
       setGrants((prev) => (cursor ? [...prev, ...ids] : ids));
       setNext(page.next_cursor);
     } catch (err) {
-      setGrantsError(sharedError(err, "Failed to load the recipients", p.engine));
+      if (request === latestPage.current && mounted.current) {
+        setGrantsError(sharedError(err, "Failed to load the recipients", p.engine));
+      }
     } finally {
-      setLoadingGrants(false);
+      if (request === latestPage.current && mounted.current) setLoadingGrants(false);
     }
-  }, [p.id, p.engine]);
+  }, [mounted, p.id, p.engine]);
 
   // The first page again whenever the definition's recipient counts change (a write here, or a
   // reload that saw another admin's).
@@ -861,6 +877,11 @@ function RecipientsPanel({
   const finish = async (message: string) => {
     if (!mounted.current) {
       await onStale();
+      return;
+    }
+    if (staged) {
+      // Refresh immediately so an outstanding pagination reply cannot restore removed IDs.
+      await Promise.all([loadPage(), onDone(message)]);
       return;
     }
     await onDone(message);

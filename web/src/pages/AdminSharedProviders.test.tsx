@@ -1211,6 +1211,54 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
     expect(mockApi.adminPutProviderGrant).not.toHaveBeenCalled();
   });
 
+
+  it("keeps the first Claude directory load pending across opening and canceling Edit", async () => {
+    const directory = deferred<{ users: User[] }>();
+    mockApi.listUsers.mockReturnValueOnce(directory.promise);
+    await renderPage([operator(), codexOperator()]);
+    expect(mockApi.listUsers).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit org-gateway" }));
+    const form = within(screen.getByRole("form", { name: "Edit org-gateway" }));
+    fireEvent.click(form.getByRole("button", { name: "Cancel" }));
+
+    expect(mockApi.listUsers).toHaveBeenCalledTimes(1);
+    await act(async () => directory.resolve({ users: USERS }));
+    expect(await recipients().findByLabelText("Grant access to a user")).toBeTruthy();
+  });
+
+  it("preserves a Claude draft and discards an old grant page when Codex cleanup finishes", async () => {
+    const claude = operator();
+    let codex = codexOperator({ named_grant_count: 2, operator_all_users: true });
+    const oldPage = deferred<AdminProviderGrants>();
+    const revoke = deferred<{ named_grants_removed: number }>();
+    mockApi.adminListProviderGrants.mockImplementation(async (id, opts) => {
+      if (id !== codex.id || codex.named_grant_count === 0) return grantsPage([]);
+      return opts?.cursor ? oldPage.promise : grantsPage(["u-ana"], { named_grant_count: 2, next_cursor: "u-ana" });
+    });
+    mockApi.adminRevokeProviderRecipients.mockReturnValueOnce(revoke.promise);
+    await renderPage([claude, codex]);
+    mockApi.adminListSharedProviders.mockImplementation(async () => ({ providers: [claude, codex] }));
+
+    const staged = within(screen.getByTestId("recipients-c1"));
+    fireEvent.click(await staged.findByRole("button", { name: "Show more recipients" }));
+    fireEvent.click(staged.getByRole("button", { name: "Revoke all recipients of codex-org" }));
+    const confirm = within(staged.getByRole("group", { name: "Confirm revoking all recipients of codex-org" }));
+    fireEvent.click(confirm.getByRole("button", { name: "Revoke all recipients" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit org-gateway" }));
+    const form = within(screen.getByRole("form", { name: "Edit org-gateway" }));
+    fireEvent.change(form.getByLabelText("Provider name"), { target: { value: "claude-draft" } });
+
+    codex = { ...codex, named_grant_count: 0, operator_all_users: false };
+    await act(async () => revoke.resolve({ named_grants_removed: 2 }));
+    await waitFor(() => expect(staged.getByTestId("named-count-c1").textContent).toBe("Named users: 0"));
+    await act(async () => oldPage.resolve(grantsPage(["u-bo"])));
+
+    expect((form.getByLabelText("Provider name") as HTMLInputElement).value).toBe("claude-draft");
+    expect(staged.queryByRole("button", { name: "Remove u-bo from codex-org" })).toBeNull();
+    expect(staged.queryByRole("button", { name: "Remove u-ana from codex-org" })).toBeNull();
+  });
+
   it("shows the named-grant count and the granted users joined to their names", async () => {
     mockApi.adminListProviderGrants.mockResolvedValue(grantsPage(["u-ana", "u-bo", "u-gone"]));
     await renderPage([operator({ named_grant_count: 3 })]);
