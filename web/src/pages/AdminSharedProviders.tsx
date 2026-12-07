@@ -158,18 +158,16 @@ export function AdminSharedProviders() {
   const [confirm, setConfirm] = useState<Confirm>(null);
   const [notice, setNotice] = useState("");
   // Claude uses the directory for names and its grant picker. Staged Codex cleanup uses grant IDs.
-  const needsDirectory = providers.some((p) => p.id !== editing && usesRecipientDirectory(p));
+  const needsDirectory = providers.some(usesRecipientDirectory);
   const [users, setUsers] = useState<RecipientDirectory["users"]>(undefined);
-  const usersRequest = useRef(false);
+  const latestUsers = useRef(0);
   const loadUsers = useCallback(async () => {
-    if (usersRequest.current) return;
-    usersRequest.current = true;
+    const request = ++latestUsers.current;
     try {
-      setUsers((await api.listUsers()).users);
+      const result = await api.listUsers();
+      if (request === latestUsers.current) setUsers(result.users);
     } catch {
-      setUsers(null);
-    } finally {
-      usersRequest.current = false;
+      if (request === latestUsers.current) setUsers(null);
     }
   }, []);
   useEffect(() => {
@@ -881,8 +879,9 @@ function RecipientsPanel({
     }
     if (staged) {
       // Refresh immediately so an outstanding pagination reply cannot restore removed IDs.
-      await Promise.all([loadPage(), onDone(message)]);
-      return;
+      setGrants([]);
+      setNext(null);
+      void loadPage();
     }
     await onDone(message);
   };
