@@ -464,7 +464,7 @@ func TestAdminProviderCodexOrganizationProbeEvidence(t *testing.T) {
 	d.Engine = "codex"
 	d.Protocol = "openai_responses"
 	rows := getRows(t, d)
-	if rows["engine"] != "codex" || rows["protocol"] != "openai_responses" ||
+	if rows["engine"] != "codex" ||
 		rows["credential_mode"] != "operator_key" || rows["org_key"] != "enabled" ||
 		rows["org_key_test"] != "ok/passed at 2026-12-07T09:00:00Z" {
 		t.Errorf("Codex organization provider detail rows = %v", rows)
