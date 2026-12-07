@@ -409,7 +409,7 @@ func frozenBindingMode(run store.Run) string {
 }
 
 // frozenOperatorKey returns the custody row id and key_rev an organization-funded run froze, or false when
-// the binding is not the fully set operator_key shape on a Claude run (operator mode is Claude only; a
+// the binding is not the fully set operator_key shape on a Claude run (only Claude may use an organization key at claim; a
 // partial or wrong-engine shape is stale, never delivered).
 func frozenOperatorKey(run store.Run) (uuid.UUID, int64, bool) {
 	if run.Harness != harnessClaude || !run.ModelProviderID.Valid || !run.ModelProviderRevision.Valid ||

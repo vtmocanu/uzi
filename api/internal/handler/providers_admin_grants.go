@@ -14,6 +14,7 @@ import (
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
+	"github.com/vtmocanu/uzi/api/internal/providers"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -41,13 +42,15 @@ const (
 	// user lock and the insert reads as user_not_found, not a 500.
 	grantsUserFKConstraint = "model_provider_grants_user_id_fkey"
 
-	reasonUserNotFound        = "user_not_found"
-	reasonProviderGrantCapHit = "provider_grant_cap_reached"
+	reasonUserNotFound                       = "user_not_found"
+	reasonProviderGrantCapHit                = "provider_grant_cap_reached"
+	reasonCodexOperatorRecipientsUnavailable = "codex_operator_grants_unavailable"
 )
 
 var (
-	errGrantUserNotFound = errors.New("grantee not found")
-	errGrantCapReached   = errors.New("provider grant limit reached")
+	errGrantUserNotFound                  = errors.New("grantee not found")
+	errGrantCapReached                    = errors.New("provider grant limit reached")
+	errCodexOperatorRecipientsUnavailable = errors.New("organization-funded Codex providers cannot grant recipient access yet")
 )
 
 // writeGrantError maps the grant routes' errors, then the shared definition ones.
@@ -59,6 +62,8 @@ func writeGrantError(w http.ResponseWriter, err error) bool {
 		httpx.ErrorReason(w, http.StatusConflict,
 			"the definition already has "+strconv.Itoa(maxProviderGrants)+" named recipients; remove one first or use all users",
 			reasonProviderGrantCapHit)
+	case errors.Is(err, errCodexOperatorRecipientsUnavailable):
+		httpx.ErrorReason(w, http.StatusConflict, errCodexOperatorRecipientsUnavailable.Error(), reasonCodexOperatorRecipientsUnavailable)
 	default:
 		return writeSharedProviderError(w, err)
 	}
@@ -224,6 +229,9 @@ func (h *Handler) AdminPutProviderGrant(w http.ResponseWriter, r *http.Request) 
 		if err := operatorDefinitionError(cur.CredentialMode.String, err); err != nil {
 			return err
 		}
+		if cur.Engine == providers.EngineCodex {
+			return errCodexOperatorRecipientsUnavailable
+		}
 		// The grantee's row, locked after the definition: a user delete waits for this transaction, and a
 		// deleted user reads as no row.
 		if _, err := q.LockUserForGrant(r.Context(), userID); err != nil {
@@ -307,8 +315,8 @@ func (h *Handler) AdminDeleteProviderGrant(w http.ResponseWriter, r *http.Reques
 }
 
 // AdminPutProviderAllUsers is PUT /api/admin/providers/{id}/all-users {enabled}: makes every user a
-// recipient of the definition, or stops doing so. Idempotent, always a 204, and always one audit line
-// with `enabled` and `changed` (whether the previous value differed).
+// recipient of the definition, or stops doing so. Idempotent, with a 204 and one audit line on success
+// with `enabled` and `changed` (whether the previous value differed). Codex enablement is refused in M1.
 func (h *Handler) AdminPutProviderAllUsers(w http.ResponseWriter, r *http.Request) {
 	actor, ok := egressProfileAdmin(w, r)
 	if !ok {
@@ -334,6 +342,9 @@ func (h *Handler) AdminPutProviderAllUsers(w http.ResponseWriter, r *http.Reques
 		cur, err := q.LockSharedModelProviderForEdit(r.Context(), id)
 		if err := operatorDefinitionError(cur.CredentialMode.String, err); err != nil {
 			return err
+		}
+		if enabled && cur.Engine == providers.EngineCodex {
+			return errCodexOperatorRecipientsUnavailable
 		}
 		changed = cur.OperatorAllUsers != enabled
 		n, err := q.SetOperatorAllUsers(r.Context(), store.SetOperatorAllUsersParams{ID: id, Enabled: enabled})

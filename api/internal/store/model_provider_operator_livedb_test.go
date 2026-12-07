@@ -86,7 +86,7 @@ func opHeadDB(t *testing.T, prefix string) (context.Context, string, *pgxpool.Po
 // newOperatorProvider creates an organization-funded definition with revision 1, and returns it.
 func newOperatorProvider(ctx context.Context, t *testing.T, q *store.Queries, name string) store.InsertSharedOperatorModelProviderRow {
 	t.Helper()
-	p, err := q.InsertSharedOperatorModelProvider(ctx, name)
+	p, err := q.InsertSharedOperatorModelProvider(ctx, store.InsertSharedOperatorModelProviderParams{Name: name, Engine: "claude"})
 	if err != nil {
 		t.Fatalf("insert organization-funded provider %q: %v", name, err)
 	}
@@ -350,18 +350,17 @@ func TestOperatorShapeChecksLiveDB(t *testing.T) {
 
 	insert := `INSERT INTO model_providers (owner_user_id, name, engine, current_revision, credential_mode, scope_owner_id)
         VALUES (NULL, $1, $2, 1, $3, '00000000-0000-0000-0000-000000000000')`
-	// The otherwise identical Codex row fails the engine check; the Claude one inserts.
-	_, err := pool.Exec(ctx, insert, "shape-codex", "codex", "operator_key")
-	wantViolation(t, "an operator-key Codex definition", err, "23514", "model_providers_operator_engine_check")
-	if _, err := pool.Exec(ctx, insert, "shape-claude", "claude", "operator_key"); err != nil {
-		t.Errorf("an operator-key Claude definition: %v", err)
-	}
-	// A per-user-key shared Codex definition is still allowed (the engine check binds only the operator mode).
-	if _, err := pool.Exec(ctx, insert, "shape-peruser-codex", "codex", "per_user_key"); err != nil {
-		t.Errorf("a per-user-key shared Codex definition: %v", err)
+	for _, definition := range []struct{ name, engine, mode string }{
+		{"shape-codex", "codex", "operator_key"},
+		{"shape-claude", "claude", "operator_key"},
+		{"shape-peruser-codex", "codex", "per_user_key"},
+	} {
+		if _, err := pool.Exec(ctx, insert, definition.name, definition.engine, definition.mode); err != nil {
+			t.Errorf("insert %s: %v", definition.name, err)
+		}
 	}
 	// The refusals the older migrations set keep firing.
-	_, err = pool.Exec(ctx, insert, "shape-bogus", "claude", "bogus_mode")
+	_, err := pool.Exec(ctx, insert, "shape-bogus", "claude", "bogus_mode")
 	wantViolation(t, "an unknown credential mode", err, "23514", "model_providers_credential_mode_check")
 	_, err = pool.Exec(ctx, `INSERT INTO model_providers (owner_user_id, name, engine, current_revision, scope_owner_id)
         VALUES (NULL, 'shape-nomode', 'claude', 1, '00000000-0000-0000-0000-000000000000')`)
@@ -369,10 +368,8 @@ func TestOperatorShapeChecksLiveDB(t *testing.T) {
 	_, err = pool.Exec(ctx, `INSERT INTO model_providers (owner_user_id, name, engine, current_revision, credential_mode, scope_owner_id)
         VALUES ($1, 'shape-owned-operator', 'claude', 1, 'operator_key', $1)`, admin)
 	wantViolation(t, "an owned definition in the operator mode", err, "23514", "model_providers_shared_mode_check")
-	for _, c := range []string{"model_providers_credential_mode_check", "model_providers_operator_engine_check"} {
-		if !scalar[bool](ctx, t, pool, `SELECT convalidated FROM pg_constraint WHERE conrelid = 'model_providers'::regclass AND conname = $1`, c) {
-			t.Errorf("%s is not validated at head", c)
-		}
+	if !scalar[bool](ctx, t, pool, `SELECT convalidated FROM pg_constraint WHERE conrelid = 'model_providers'::regclass AND conname = 'model_providers_credential_mode_check'`) {
+		t.Error("model_providers_credential_mode_check is not validated at head")
 	}
 
 	// Custody: key_rev comes from the sequence; custody needs a definition; one key per definition.

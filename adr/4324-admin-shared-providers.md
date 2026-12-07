@@ -1,6 +1,6 @@
 # ADR-4324: Admin-shared provider definitions with per-user keys (Claude and Codex engines)
 
-**Status**: Accepted (PRD #4324, issue #4324). Delivered 2026-11-23 for the Claude engine with `per_user_key` custody only; amended for #4633 (2026-11-25) to admit the Codex engine, see [the amendment](#amended-for-4633-2026-11-25). Hosted acceptance of the Codex amendment is likewise owner acceptance, not verified here. Hosted acceptance is a separate maintainer-owned issue, not verified by this delivery. Amended for #4540 M1 (2026-11-27, staged organization keys) and M2 (2026-11-29, explicit recipients and next-claim revocation), see [the M2 amendment](#amended-for-4540-m2-2026-11-29); hosted acceptance of both is owner acceptance (#4770), not verified here. Amended for #4900 (2026-12-05, organization-funded Claude providers for evals), see [the #4900 amendment](#amended-for-4900-2026-12-05); #4900 needs no hosted acceptance beyond exact-head CI.
+**Status**: Accepted (PRD #4324, issue #4324). Delivered 2026-11-23 for the Claude engine with `per_user_key` custody only; amended for #4633 (2026-11-25) to admit the Codex engine, see [the amendment](#amended-for-4633-2026-11-25). Hosted acceptance of the Codex amendment is likewise owner acceptance, not verified here. Hosted acceptance is a separate maintainer-owned issue, not verified by this delivery. Amended for #4540 M1 (2026-11-27, staged organization keys) and M2 (2026-11-29, explicit recipients and next-claim revocation), see [the M2 amendment](#amended-for-4540-m2-2026-11-29); hosted acceptance of both is owner acceptance (#4770), not verified here. Amended for #4900 (2026-12-05, organization-funded Claude providers for evals), see [the #4900 amendment](#amended-for-4900-2026-12-05); #4900 needs no hosted acceptance beyond exact-head CI. Amended for [#5028 M1](#amended-for-5028-m1-2026-12-07) to stage Codex organization keys.
 **Date**: 2026-11-23
 **Deciders**: the maintainer + agent team; the owner decisions of 2026-11-20 (the per-user-key split, the accepted redirect residual) and 2026-11-23 (the image-only rollback stance, deleting the owner-only Claude source twins) are in the PRD Decision Log.
 **Related**: [PRD #4324](../prds/done/4324-admin-shared-providers.md) (Decision Log D1-D11 and the delivery entries), [ADR-4320](4320-custom-model-providers.md) (the provider core, the owner-only model this extends), umbrella #4319.
@@ -247,7 +247,7 @@ The API is a Recreate singleton, so this bites only on an image-only rollback. P
 
 ## Amended for #4540 M1 (2026-11-27)
 
-Organization-funded (`operator_key`) shared **Claude** definitions, staged only (PRD #4540 M1). The decisions above stand for `per_user_key` definitions; this section records what changed. **Not shipped:** recipient grants, run binding, claim-time authority and every recipient-facing path (M2, still to come). In M1 no user can list, select, attach a key to or test an operator definition, and no run can bind one. Hosted acceptance is owner acceptance (#4770 M1) and is not verified here.
+Organization-funded (`operator_key`) shared **Claude** definitions, staged only (PRD #4540 M1). The decisions above stand for `per_user_key` definitions; this section records what changed. **Not shipped at #4540 M1:** recipient grants, run binding, claim-time authority and recipient-facing paths (planned for #4540 M2). In M1 no user can list, select, attach a key to or test an operator definition, and no run can bind one. Hosted acceptance is owner acceptance (#4770 M1) and is not verified here.
 
 ### Behaviour
 
@@ -301,7 +301,7 @@ An older API image cannot see operator definitions, so it neither lists nor guar
 
 ## Amended for #4540 M2 (2026-11-29)
 
-Explicit recipients for an organization-funded (`operator_key`) Claude definition (PRD #4540 M2). The decisions above and the M1 amendment stand for `per_user_key` definitions and for the staged key; this section records what M2 changed. Hosted acceptance is owner acceptance (#4770 M2) and is not verified here. **Not shipped:** Codex operator keys, a shared-only source restriction, uzi-enforced spend budgets, instant revocation, and a key kept off workers. The Claude-checker refusals stood at M2 and were lifted by #4322 M2 (2026-12-02): a Codex lead's Claude checker for an owner whose Claude source is an organization-funded definition selects the lane like a personal source and freezes the operator binding, with no vendor Anthropic token. A grant revoked before the claim opens no sealed key, and one revoked between assembly and the final locked re-check delivers nothing; both decide the check `checker_unavailable` lead-first and never park the child. See [ADR-4320 D9](4320-custom-model-providers.md#codex-engine-prd-4323-2026-11-23).
+Explicit recipients for an organization-funded (`operator_key`) Claude definition (PRD #4540 M2). The decisions above and the M1 amendment stand for `per_user_key` definitions and for the staged key; this section records what M2 changed. Hosted acceptance is owner acceptance (#4770 M2) and is not verified here. **Not shipped at #4540 M2:** Codex operator keys, a shared-only source restriction, uzi-enforced spend budgets, instant revocation, and a key kept off workers. The Claude-checker refusals stood at M2 and were lifted by #4322 M2 (2026-12-02): a Codex lead's Claude checker for an owner whose Claude source is an organization-funded definition selects the lane like a personal source and freezes the operator binding, with no vendor Anthropic token. A grant revoked before the claim opens no sealed key, and one revoked between assembly and the final locked re-check delivers nothing; both decide the check `checker_unavailable` lead-first and never park the child. See [ADR-4320 D9](4320-custom-model-providers.md#codex-engine-prd-4323-2026-11-23).
 
 ### Behaviour
 
@@ -350,7 +350,7 @@ An M1 image shows operator definitions to admins only and has no grant or operat
 
 ## Amended for #4900 (2026-12-05)
 
-Organization-funded (`operator_key`) **Claude** providers for evals, as an eval candidate's provider and as an eval reviewer's provider (issue #4900). The decisions above and the #4540 amendments stand for runs and definitions; this section records what changed. **Not shipped:** Codex organization-funded evals (an organization-funded definition is Claude only, D4 and the M1 amendment) and a web provider picker for evals (the CLI and API take the provider explicitly). **Hosted acceptance:** none is required for #4900 beyond exact-head CI; the organization key's own hosted acceptance (#4770) is unchanged.
+Organization-funded (`operator_key`) **Claude** providers for evals, as an eval candidate's provider and as an eval reviewer's provider (issue #4900). The decisions above and the #4540 amendments stand for runs and definitions; this section records what changed. **Not shipped at #4900:** Codex organization-funded evals (at that point, the #4540 M1 engine constraint admitted Claude organization-funded definitions only) and a web provider picker for evals (the CLI and API take the provider explicitly). **Hosted acceptance:** none is required for #4900 beyond exact-head CI; the organization key's own hosted acceptance (#4770) is unchanged.
 
 ### Behaviour
 
@@ -474,3 +474,69 @@ runs or a newer image still running, which is why the API stays stopped and this
 - **An admin write can cost a grade.** An admin write that holds the definition past the grader-input retry budget settles an in-flight grade `reviewer_unavailable`. This fails closed: the grade is lost and no model call happens.
 - **An older API replica fails closed for the model call, not for key delivery.** During an upgrade, an older API replica (one with the #4540 operator claim arm but without #4900) can claim a surviving organization-funded grade run and hand its worker the key; only that replica's grader-input check then stops the model call, as the rollback procedure above says. The grade fails closed, but the key may have been delivered to a worker. The chart runs a single API replica with a `Recreate` strategy (`deploy/chart/templates/api-deployment.yaml`, a hard singleton), so its rollout never runs an older and a newer replica together; the residual applies to a deployment that runs more than one.
 - **Recipients can copy a delivered key.** As for #4540, a trial or grade run that holds the key, and code in it, can copy it. Revoking in uzi stops later claims and, for a grade, any grader input not yet delivered; it cannot take back a key or input already delivered, so rotating the key at the gateway is the only way to take a copy back.
+
+## Amended for #5028 M1 (2026-12-07)
+
+The admin catalogue, organization-key custody and admin Test cover both Claude
+and Codex. Codex requires `openai_responses`, Bearer auth and a `default` model
+slot. Creation requires `acknowledge_recipient_trust: true` on either engine.
+Admin Test uses the definition's engine and model map. For Codex it sends
+Responses requests to `<base_url>/responses` using the `default` model. Test
+refuses redirects for both engines.
+
+Codex stays staged in M1. The recipient list, lookup, selection and run-name
+queries constrain the grant-aware branch to Claude. A Codex organization-funded
+definition remains opaque to recipients even with a named grant or all-users
+access in the database. Source freeze, claim and eval admission also refuse it.
+The named-grant writer and all-users enable return 409
+`codex_operator_grants_unavailable` for a Codex organization-funded definition.
+Admin reads, named grant removal, all-users disable and revoke-all remain
+available. The #4540 recipient, claim, revocation and delegated-job rules above
+apply to Claude. Codex recipient runtime use, including judges and cross-checks,
+is planned for M2, and evals for M3.
+
+The owner's D2 acceptance covers future Codex runtime use: the pinned runtime
+can forward request bodies and may forward the Bearer key beyond the allowlisted
+gateway when following redirects. The allowlist controls the initial destination.
+Under D3, recipients and code in their runs can copy a delivered key. Rotation
+at the gateway invalidates copies. Delegated product-token jobs use the Claude
+flow. See [PRD #5028](../prds/5028-codex-organization-funded-provider-keys.md#owner-decisions-and-residuals).
+
+Migration 00605 drops `model_providers_operator_engine_check`. Its Down takes
+an `ACCESS EXCLUSIVE` lock on `model_providers`, then refuses while a Codex
+organization-funded definition exists before restoring the Claude-only CHECK.
+
+### Before rolling back an image (staged Codex organization keys)
+
+Before rolling back to a release that predates #5028 M1, require zero Codex
+organization-funded definitions. The chart's singleton API uses `Recreate` to
+avoid overlap between old and new API versions. Keep the API stopped throughout
+the check and image replacement.
+
+1. **Drain or cancel affected work** while the staged API is still running.
+2. **Stop the API.** On Kubernetes, set `api.replicaCount: 0` in the authoritative
+   GitOps source, sync it and wait until there are zero API pods. On Compose,
+   stop the `api` service and confirm it is stopped.
+3. **Run this read-only check** with `psql` against the API's primary database.
+   Proceed only if the query succeeds and returns zero rows.
+
+   ```sql
+   BEGIN READ ONLY;
+   SELECT id FROM model_providers WHERE engine = 'codex' AND credential_mode = 'operator_key';
+   ROLLBACK;
+   ```
+
+4. **If the check returns rows,** bring back the staged API and delete each
+   listed definition through the admin deletion route (`DELETE /api/admin/providers/{id}`).
+   Clear any source selection that blocks deletion. Retirement leaves the
+   definition row in place. Drain or cancel any affected work, stop the API
+   again and repeat the check.
+5. **With zero rows,** keep the API stopped for any schema downgrade and image
+   replacement. In GitOps, pin the older chart version and API image and apply
+   them with `api.replicaCount: 0`. On Compose, pin the older API image and
+   prepare the replacement without starting the service. Confirm the API is
+   still stopped before image replacement and again before restoring replicas
+   or starting the service. If the API came back during the procedure, stop it and start
+   again from step 2, including the database check. Restore replicas or start
+   the service only after the older version is pinned and the stopped-API
+   check is clean.

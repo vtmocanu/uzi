@@ -96,8 +96,8 @@ FOR SHARE OF p;
 -- revoker's and the editor's FOR NO KEY UPDATE. It reads by IDENTITY, with no grant term: the caller's
 -- selected provider id and scope pair for the frozen engine (Claude: claude_provider_id and
 -- claude_provider_scope_id; Codex: codex_provider_id and codex_provider_scope_id), the engine checked, each
--- matched to id and scope_owner_id. The Codex part keeps the per-user-key admit set, since operator mode is
--- Claude only. A locking statement's own predicate is evaluated on its pre-wait snapshot, so the grant and
+-- matched to id and scope_owner_id. The Codex part admits per-user keys only; Codex operator definitions are
+-- staged for admins only. A locking statement's own predicate is evaluated on its pre-wait snapshot, so the grant and
 -- key facts are NOT decided here: the caller re-reads them in a SEPARATE statement once the lock is held
 -- (GetUserProviderSource, which reads not_granted for a denied operator selection). Locking by identity
 -- is what lets a revoke that committed before this statement still take the lock and then be refused
@@ -164,7 +164,7 @@ SELECT r.id AS run_id, p.name
 FROM runs r
 JOIN model_providers p ON p.id = r.model_provider_id
  AND (p.owner_user_id = r.user_id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
-       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND p.engine = 'claude' AND (p.operator_all_users
            OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = r.user_id))))
 WHERE r.id = ANY(@run_ids::uuid[]);
 
@@ -401,7 +401,7 @@ SELECT judge_anthropic_bind_mode, judge_anthropic_secret_id, claude_provider_id,
 -- definition and never touches the Claude scope. Each branch accepts a definition of its own engine
 -- that the caller may use: the Claude branch the caller's own, a shared per-user-key one or a granted
 -- organization-funded one (the R5 (a) predicate above), the Codex branch only the caller's own or a shared
--- per-user-key one (operator mode is Claude only). A definition of the other engine is
+-- per-user-key one (Codex operator definitions are admin-only in PRD #5028 M1). A definition of the other engine is
 -- refused (no row). The composite foreign keys (users_claude_provider_fkey,
 -- users_codex_provider_fkey) independently reject a definition the caller may not use. Usability is
 -- checked by the caller, which holds the user's secret-mutation lock.
@@ -452,7 +452,7 @@ LEFT JOIN user_secrets k ON k.user_id = @user_id::uuid AND k.provider_id = p.id 
 LEFT JOIN model_provider_key_test_results t ON t.provider_id = p.id AND t.user_id = @user_id::uuid
      AND t.revision = p.current_revision AND t.key_secret_id = k.id AND t.key_enablement_rev = k.enablement_rev
 WHERE (p.owner_user_id = @user_id::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
-       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND p.engine = 'claude' AND (p.operator_all_users
            OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid))))
 ORDER BY lower(p.name), p.id;
 
@@ -476,7 +476,7 @@ LEFT JOIN model_provider_key_test_results t ON t.provider_id = p.id AND t.user_i
      AND t.revision = p.current_revision AND t.key_secret_id = k.id AND t.key_enablement_rev = k.enablement_rev
 WHERE p.id = @id
   AND (p.owner_user_id = @user_id::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
-       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND p.engine = 'claude' AND (p.operator_all_users
            OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid))));
 
 -- name: LockProviderForSelect :one
@@ -490,7 +490,7 @@ WHERE p.id = @id
 SELECT p.id, p.current_revision, p.retired_at FROM model_providers p
 WHERE p.id = @id
   AND (p.owner_user_id = @user_id::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
-       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND p.engine = 'claude' AND (p.operator_all_users
            OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid))))
 FOR SHARE OF p;
 
@@ -571,11 +571,10 @@ VALUES (NULL, @name, @engine, 1, 'per_user_key', '00000000-0000-0000-0000-000000
 RETURNING id, owner_user_id, name, engine, current_revision, retired_at, created_at, credential_mode, scope_owner_id;
 
 -- name: InsertSharedOperatorModelProvider :one
--- An organization-funded shared definition: NULL owner, operator-key mode, Claude only (the engine is a
--- literal here and model_providers_operator_engine_check enforces it), the nil shared scope. Its key is
--- held in model_provider_operator_keys. Authorized caller: the admin create path.
+-- An organization-funded shared definition: NULL owner, operator-key mode, the named engine, and the nil
+-- shared scope. Its key is held in model_provider_operator_keys. Authorized caller: the admin create path.
 INSERT INTO model_providers (owner_user_id, name, engine, current_revision, credential_mode, scope_owner_id)
-VALUES (NULL, @name, 'claude', 1, 'operator_key', '00000000-0000-0000-0000-000000000000'::uuid)
+VALUES (NULL, @name, @engine, 1, 'operator_key', '00000000-0000-0000-0000-000000000000'::uuid)
 RETURNING id, owner_user_id, name, engine, current_revision, retired_at, created_at, credential_mode, scope_owner_id;
 
 -- name: LockSharedModelProviderForEdit :one
@@ -798,7 +797,7 @@ WHERE id = @id AND provider_id = @provider_id AND key_rev = @key_rev AND disable
 -- The admin Test probe's snapshot of an organization-funded definition in one statement: whether it is
 -- retired, its current revision and that revision's profile, and the key's identity, revision and
 -- enablement (all NULL when no key is set). It never returns ciphertext. Authorized caller: admin Test.
-SELECT p.id, p.name, p.current_revision, p.retired_at,
+SELECT p.id, p.name, p.engine, p.current_revision, p.retired_at,
        r.protocol, r.base_url, r.auth_style, r.model_map,
        cust.id AS key_id, cust.key_rev AS key_rev, cust.disabled_at AS key_disabled_at
 FROM model_providers p

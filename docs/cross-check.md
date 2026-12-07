@@ -728,6 +728,11 @@ consequence to know:
   model that is not a key of the Codex provider's model map makes the check unavailable. The Claude
   cell does not affect this guard for a Codex checker.
 
+A staged [Codex organization key](./providers.md#organization-key) is available
+for admin Test in #5028 M1. Codex leads and checkers can use personal providers
+and shared definitions with their own keys. Organization-funded Codex leads
+and checkers are planned for M2.
+
 ### The same-model guard
 
 When either side of a check is bound to a provider, the server compares the

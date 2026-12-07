@@ -1,14 +1,11 @@
-// Admin → Shared providers (PRD #4324): Claude or Codex gateway definitions every user can
-// pick as their source for that engine, with their OWN key. The admin fixes the engine,
-// endpoint and auth style at creation and may later change only the name and model map;
-// there is no key here at all.
-// Every write is a cookie-only admin route, so the CLI can list and show but never write.
+// Admin → Shared providers (PRD #4324): Claude or Codex gateway definitions with per-user
+// keys. The admin fixes the engine, endpoint and auth style at creation and may later change
+// the name and model map. Every write is a cookie-only admin route.
 //
-// A Claude definition may instead be organization-funded (PRD #4540, credential_mode
-// "operator_key"): the admin sets one key that every granted user's runs receive. The create
-// form then shows six disclosures the admin must acknowledge, and the card carries the key
-// controls (set or replace, enable or disable, delete, Test). The key is typed into a password
-// input, cleared after every attempt and never rendered back; the server never returns it.
+// Either engine can use an organization key. Claude recipients can use it after a grant
+// (PRD #4540). Codex organization keys are staged for admin setup and Test (PRD #5028 M1).
+// The create form requires acknowledgment of the trust disclosures. The key input clears
+// after every save attempt and the server never returns the key.
 //
 // The page answers two questions per definition: what is fixed (endpoint, auth style: a
 // locked block, never an input once created) and who depends on it (how many users selected
@@ -59,12 +56,16 @@ const REASONS: Record<string, (engine: Engine) => string> = {
   provider_probe_rate_limited: () => "Tests are rate limited. Wait a moment, then test again.",
   provider_grant_cap_reached: () =>
     "This definition already has 10,000 named recipients, the limit. Remove one first, or give access to all users instead.",
-  user_not_found: () => "That user no longer exists, so access was not granted. The user list has been refreshed; pick another.",
+  codex_operator_grants_unavailable: () => "Recipient access is unavailable for staged Codex organization keys.",
+  user_not_found: (engine) => engine === "codex"
+    ? "That user no longer exists."
+    : "That user no longer exists, so access was not granted. The user list has been refreshed; pick another.",
 };
 
 // Default-deny (PRD #4540 M2): an organization-funded definition has no recipients until the
 // admin grants access, and every granted user's runs receive the one organization key.
 const DENY_COPY = "No user can see or use this definition until you grant access; granted users' runs receive the organization key.";
+const STAGED_COPY = "This Codex definition is staged for admin setup and Test. No user can see or use it, and recipient access cannot be granted yet.";
 
 // The server's stale-Test 409 carries no reason code, only its message.
 const STALE_TEST_COPY = "The provider or key changed while testing; test again.";
@@ -77,9 +78,7 @@ function sharedError(err: unknown, fallback: string, engine: Engine): string {
   return (reason && REASONS[reason]?.(engine)) || errorMessage(err, fallback);
 }
 
-// The six things an admin accepts before an organization key exists (PRD #4540). Each is one
-// list item with its own test id, so a test can pin them one by one.
-const OPERATOR_DISCLOSURES: { id: string; text: string }[] = [
+const OPERATOR_DISCLOSURES: { id: string; text: string; codexText?: string }[] = [
   {
     id: "disclosure-copy",
     text: "Granted users, and code in their runs, receive the key and can copy it. Revoking access in uzi does not take copies back; only rotating the key at the gateway revokes them. Rotate at the gateway when access ends, and set per-key spend limits there.",
@@ -87,10 +86,12 @@ const OPERATOR_DISCLOSURES: { id: string; text: string }[] = [
   {
     id: "disclosure-redirect",
     text: "A redirecting gateway can forward request bodies to the redirect host, and can send the key to a same-host sibling path, or to another host with the x_api_key auth style. Bearer is recommended.",
+    codexText: "When runtime access becomes available, the Codex runtime may forward request bodies and, depending on redirect handling, the Bearer key beyond the allowlisted gateway. Admin Test refuses redirects. Use only a gateway you trust to handle the key and request data.",
   },
   {
     id: "disclosure-product-token",
     text: "Jobs created through an external product's job token for a granted user can spend the key.",
+    codexText: "Delegated Codex jobs cannot use this key.",
   },
   {
     id: "disclosure-shared-identity",
@@ -121,6 +122,11 @@ const TOOL_RESULT_TEXT: Record<NonNullable<ProviderProbe["tool_result"]>, string
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 type Confirm = { kind: "retire" | "delete"; id: string } | null;
+type RecipientDirectory = { users: User[] | null | undefined; reload: () => Promise<void> };
+
+function usesRecipientDirectory(p: AdminSharedProvider): boolean {
+  return p.engine === "claude" && p.credential_mode === "operator_key";
+}
 
 interface PageData {
   providers: AdminSharedProvider[];
@@ -151,20 +157,22 @@ export function AdminSharedProviders() {
   const [editing, setEditing] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<Confirm>(null);
   const [notice, setNotice] = useState("");
-  // The admin user list, read once when an organization-funded card is on screen: grant rows carry
-  // only a user id, and the picker offers these users. undefined = not read yet, null = read failed.
-  const hasOperator = providers.some((p) => p.credential_mode === "operator_key");
-  const [users, setUsers] = useState<User[] | null | undefined>(undefined);
+  // Claude uses the directory for names and its grant picker. Staged Codex cleanup uses grant IDs.
+  const needsDirectory = providers.some(usesRecipientDirectory);
+  const [users, setUsers] = useState<RecipientDirectory["users"]>(undefined);
+  const latestUsers = useRef(0);
   const loadUsers = useCallback(async () => {
+    const request = ++latestUsers.current;
     try {
-      setUsers((await api.listUsers()).users);
+      const result = await api.listUsers();
+      if (request === latestUsers.current) setUsers(result.users);
     } catch {
-      setUsers(null);
+      if (request === latestUsers.current) setUsers(null);
     }
   }, []);
   useEffect(() => {
-    if (hasOperator && users === undefined) void loadUsers();
-  }, [hasOperator, users, loadUsers]);
+    if (needsDirectory && users === undefined) void loadUsers();
+  }, [needsDirectory, users, loadUsers]);
 
   const reset = () => {
     setNotice("");
@@ -172,10 +180,13 @@ export function AdminSharedProviders() {
     setEditing(null);
     setConfirm(null);
   };
-  const done = async (message: string) => {
-    reset();
+  const notifyAndReload = async (message: string) => {
     setNotice(message);
     await reload();
+  };
+  const done = async (message: string) => {
+    reset();
+    await notifyAndReload(message);
   };
   const canCreate = data?.enabled !== false && (data?.allowed.length ?? 0) > 0;
   const newButton = (
@@ -188,9 +199,9 @@ export function AdminSharedProviders() {
     <AdminShell
       description={
         <>
-          Shared providers are Claude or Codex gateways any user can pick as their source for that engine. You fix the
-          engine, endpoint and auth style and map the models. With a per-user key, each user attaches their own key, which
-          you never see. With an organization key, you set one key for the definition and choose which users can use it.
+          Shared providers are Claude or Codex gateways. You fix the engine, endpoint and auth style and map the
+          models. Users attach their own keys to per-user definitions. You can grant access to a Claude organization
+          key and stage a Codex organization key for setup and testing.
         </>
       }
     >
@@ -209,7 +220,9 @@ export function AdminSharedProviders() {
       {creating ? (
         <CreateForm allowed={data?.allowed ?? []} onCancel={() => setCreating(false)} onCreated={(p) => done(
           p.credential_mode === "operator_key"
-            ? `Shared provider ${sanitizeLabel(p.name)} created. Set its organization key and grant access next: no user can see or use it until you do.`
+            ? p.engine === "codex"
+              ? `Shared provider ${sanitizeLabel(p.name)} created for staging. Set its organization key and test it. Recipient access is unavailable.`
+              : `Shared provider ${sanitizeLabel(p.name)} created. Set its organization key and grant access next: no user can see or use it until you do.`
             : `Shared provider ${sanitizeLabel(p.name)} created. Users can now attach their own key to it.`,
         )} />
       ) : (
@@ -229,7 +242,7 @@ export function AdminSharedProviders() {
           <EmptyState
             icon={<KeyIcon />}
             title="No shared providers yet"
-            description="Create one so users can run Claude or Codex through your gateway with a key of their own."
+            description="Create a Claude or Codex gateway definition to configure its models and credential source."
             action={newButton}
           />
         )
@@ -247,10 +260,10 @@ export function AdminSharedProviders() {
                   onAsk={(kind) => { setNotice(""); setConfirm({ kind, id: p.id }); }}
                   onCancel={() => setConfirm(null)}
                   onDone={done}
+                  onRecipientsDone={p.engine === "codex" ? notifyAndReload : done}
                   onApply={apply}
                   onStale={reload}
-                  users={users}
-                  onUsersStale={loadUsers}
+                  {...(usesRecipientDirectory(p) ? { directory: { users, reload: loadUsers } } : {})}
                 />
               )}
             </li>
@@ -302,19 +315,19 @@ function ProviderCard({
   onAsk,
   onCancel,
   onDone,
+  onRecipientsDone,
   onApply,
   onStale,
-  users,
-  onUsersStale,
+  directory,
 }: {
   provider: AdminSharedProvider;
-  users: User[] | null | undefined;
-  onUsersStale: () => Promise<void>;
+  directory?: RecipientDirectory;
   confirm: "retire" | "delete" | null;
   onEdit: () => void;
   onAsk: (kind: "retire" | "delete") => void;
   onCancel: () => void;
   onDone: (message: string) => Promise<void>;
+  onRecipientsDone: (message: string) => Promise<void>;
   onApply: (p: AdminSharedProvider) => void;
   onStale: () => Promise<void>;
 }) {
@@ -401,7 +414,7 @@ function ProviderCard({
       {p.credential_mode === "operator_key" && (
         <>
           <OperatorKeyPanel provider={p} name={name} onDone={onDone} onApply={onApply} onStale={onStale} />
-          <RecipientsPanel provider={p} name={name} users={users} onUsersStale={onUsersStale} onDone={onDone} onStale={onStale} />
+          <RecipientsPanel provider={p} name={name} onDone={onRecipientsDone} onStale={onStale} {...(directory && { directory })} />
         </>
       )}
 
@@ -430,10 +443,11 @@ function ProviderCard({
           }
         >
           <p>
-            Retire {name}? No new run can start on it and nobody can newly select it. {plural(selected, "user keeps", "users keep")} it
-            selected but cannot use it until they choose another source; runs already started keep their binding. This cannot be undone.
+            Retire {name}? {operatorMode && p.engine === "codex"
+              ? "The staged definition can no longer be edited or tested."
+              : `No new run can start on it and nobody can newly select it. ${plural(selected, "user keeps", "users keep")} it selected but cannot use it until they choose another source; runs already started keep their binding.`} This cannot be undone.
           </p>
-          {operatorMode && (
+          {operatorMode && p.engine === "claude" && (
             <p className="text-muted" data-testid={`retire-effect-${p.id}`}>
               Retire stops fresh use only: runs already started keep the organization key. To stop everyone, disable or delete the key.
             </p>
@@ -522,6 +536,7 @@ function OperatorKeyPanel({
   // stored result after a key write, a model-map edit or a retire.
   const shownProbe = key.probe ?? null;
   const testable = key.present && key.enabled && !p.retired;
+  const staged = p.engine === "codex";
 
   // Clicking Edit swaps this card for the edit form, which unmounts the panel while a key action
   // may still be in flight. That action's reply must then neither overlay its (older) answer on the
@@ -568,7 +583,7 @@ function OperatorKeyPanel({
 
   // Shows a save or Test response's advisory, only on a panel still on screen (see mounted).
   const warnFrom = (value: unknown) => {
-    if (mounted.current) setKeyWarning(keyShapeWarningText(value, { name, scope: "organization" }));
+    if (mounted.current) setKeyWarning(keyShapeWarningText(value, { name, scope: staged ? "staged-organization" : "organization" }));
   };
 
   const save = () => {
@@ -638,7 +653,9 @@ function OperatorKeyPanel({
           </div>
           <p className="text-xs text-faint">
             {key.present
-              ? "Replacing the key clears the last Test result. Copies recipients already obtained keep working until the old key is rotated at the gateway."
+              ? staged
+                ? "Replacing the key clears the last Test result."
+                : "Replacing the key clears the last Test result. Copies recipients already obtained keep working until the old key is rotated at the gateway."
               : "Stored encrypted and never shown again."}
           </p>
         </div>
@@ -661,9 +678,11 @@ function OperatorKeyPanel({
                 {key.enabled ? "Disable key" : "Enable key"}
               </Button>
               <p className="max-w-xs text-xs text-faint" data-testid={`disable-effect-${p.id}`}>
-                {key.enabled
-                  ? "Stops everyone at the next claim: no recipient's run receives the key. Copies recipients already obtained are not revoked; rotate the key at the gateway for that."
-                  : "New runs can bind the key again. Runs bound before the disable do not resume on it; they refuse as stale."}
+                {staged
+                  ? key.enabled ? "Disabling the key prevents Test." : "Enable the key to make it available for Test."
+                  : key.enabled
+                    ? "Stops everyone at the next claim: no recipient's run receives the key. Copies recipients already obtained are not revoked; rotate the key at the gateway for that."
+                    : "New runs can bind the key again. Runs bound before the disable do not resume on it; they refuse as stale."}
               </p>
             </div>
           )}
@@ -699,6 +718,7 @@ function OperatorKeyPanel({
                   ? "A retired definition cannot be tested."
                   : key.enabled
                     ? "Makes up to two small requests to the gateway with this key: an authentication check, then a single-tool check."
+                      + (staged ? " Admin Test refuses redirects." : "")
                     : "Enable the key to test it."}
             </p>
           </div>
@@ -714,7 +734,9 @@ function OperatorKeyPanel({
                 Delete key
               </Button>
               <p className="max-w-xs text-xs text-faint" data-testid={`delete-key-effect-${p.id}`}>
-                Stops everyone at the next claim and removes the key from uzi; the definition and its recipients stay.
+                {staged
+                  ? "Removes the stored key and its Test result. The staged definition stays."
+                  : "Stops everyone at the next claim and removes the key from uzi; the definition and its recipients stay."}
               </p>
             </div>
           )}
@@ -740,8 +762,9 @@ function OperatorKeyPanel({
           }
         >
           <p>
-            Delete the organization key of {name}? Everyone stops at the next claim. The definition and its recipients stay;
-            set a key again to use it later. Copies recipients already obtained are not taken back; only rotating the key at the gateway revokes them.
+            Delete the organization key of {name}? {staged
+              ? "The staged definition stays. Set another key to test it again."
+              : "Everyone stops at the next claim. The definition and its recipients stay; set a key again to use it later. Copies recipients already obtained are not taken back; only rotating the key at the gateway revokes them."}
           </p>
         </ConfirmBox>
       )}
@@ -754,8 +777,8 @@ function OperatorKeyPanel({
 // switch, the named grants (paged; each row joined to the admin user list for its name) and the
 // incident stop. Default-deny: with neither, nobody sees the definition. Every write is idempotent
 // on the server; after one the page reloads, and a changed count refetches the first grant page.
-// On a retired definition only removal stays: no new grant and no switching all users on, while
-// removing a grant, turning all users off and revoking everyone stay available (R11).
+// Retired and staged definitions keep the cleanup controls: remove a grant, turn all users off,
+// or revoke everyone.
 const GRANTS_PAGE = 50;
 
 function userLabel(u: User | undefined, id: string): { name: string; detail: string } {
@@ -769,15 +792,13 @@ function userLabel(u: User | undefined, id: string): { name: string; detail: str
 function RecipientsPanel({
   provider: p,
   name,
-  users,
-  onUsersStale,
+  directory,
   onDone,
   onStale,
 }: {
   provider: AdminSharedProvider;
   name: string;
-  users: User[] | null | undefined;
-  onUsersStale: () => Promise<void>;
+  directory?: RecipientDirectory;
   onDone: (message: string) => Promise<void>;
   onStale: () => Promise<void>;
 }) {
@@ -793,26 +814,34 @@ function RecipientsPanel({
   const pickerId = useId();
   const allUsersHelpId = useId();
   const mounted = useMounted();
+  const staged = p.engine === "codex";
+  const { users } = directory ?? {};
   const allUsers = p.operator_all_users;
   const named = p.named_grant_count;
+  const canGrant = !staged && !p.retired;
   const key = p.operator_key;
   const keyUsable = key?.present === true && key.enabled;
   const byId = new Map((users ?? []).map((u) => [u.id, u]));
 
+  const latestPage = useRef(0);
   const loadPage = useCallback(async (cursor?: string) => {
+    const request = ++latestPage.current;
     setLoadingGrants(true);
     setGrantsError("");
     try {
       const page = await api.adminListProviderGrants(p.id, { cursor, limit: GRANTS_PAGE });
+      if (request !== latestPage.current || !mounted.current) return;
       const ids = page.grants.map((g) => g.user_id);
       setGrants((prev) => (cursor ? [...prev, ...ids] : ids));
       setNext(page.next_cursor);
     } catch (err) {
-      setGrantsError(sharedError(err, "Failed to load the recipients", p.engine));
+      if (request === latestPage.current && mounted.current) {
+        setGrantsError(sharedError(err, "Failed to load the recipients", p.engine));
+      }
     } finally {
-      setLoadingGrants(false);
+      if (request === latestPage.current && mounted.current) setLoadingGrants(false);
     }
-  }, [p.id, p.engine]);
+  }, [mounted, p.id, p.engine]);
 
   // The first page again whenever the definition's recipient counts change (a write here, or a
   // reload that saw another admin's).
@@ -830,9 +859,9 @@ function RecipientsPanel({
     } catch (err) {
       setError(sharedError(err, fallback, p.engine));
       const reason = err instanceof ApiError ? (err.body as { reason?: string } | null)?.reason : undefined;
-      if (reason === "user_not_found") {
+      if (reason === "user_not_found" && directory) {
         setPick("");
-        await onUsersStale();
+        await directory.reload();
       } else if (err instanceof ApiError && (err.status === 409 || err.status === 404)) {
         await onStale();
       }
@@ -848,18 +877,26 @@ function RecipientsPanel({
       await onStale();
       return;
     }
+    if (staged) {
+      // Refresh immediately so an outstanding pagination reply cannot restore removed IDs.
+      setGrants([]);
+      setNext(null);
+      void loadPage();
+    }
     await onDone(message);
   };
 
   const granted = new Set(grants);
   const candidates = (users ?? []).filter((u) => !granted.has(u.id));
-  const summary = allUsers
-    ? named > 0
-      ? `All users have access. ${plural(named, "named grant is", "named grants are")} kept and still apply if all users is turned off.`
-      : "All users have access."
-    : named > 0
-      ? `${plural(named, "named user has", "named users have")} access.`
-      : "No recipients yet.";
+  const summary = staged
+    ? `${plural(named, "named grant", "named grants")} recorded for cleanup.`
+    : allUsers
+      ? named > 0
+        ? `All users have access. ${plural(named, "named grant is", "named grants are")} kept and still apply if all users is turned off.`
+        : "All users have access."
+      : named > 0
+        ? `${plural(named, "named user has", "named users have")} access.`
+        : "No recipients yet.";
 
   return (
     <section
@@ -869,14 +906,14 @@ function RecipientsPanel({
     >
       <div className="space-y-1">
         <h3 className="font-medium text-fg">Recipients</h3>
-        <p className="text-muted" data-testid={`access-notice-${p.id}`}>{DENY_COPY}</p>
+        <p className="text-muted" data-testid={`access-notice-${p.id}`}>{staged ? STAGED_COPY : DENY_COPY}</p>
         <p className="text-fg" data-testid={`recipient-summary-${p.id}`}>{summary}</p>
-        {(allUsers || named > 0) && !keyUsable && !p.retired && (
+        {canGrant && (allUsers || named > 0) && !keyUsable && (
           <p className="text-xs text-warn" data-testid={`recipients-blocked-${p.id}`}>
             Recipients can see this definition but cannot run on it until its key is set and enabled.
           </p>
         )}
-        {p.retired && (
+        {p.retired && !staged && (
           <p className="text-xs text-faint">Retired: no new grants. You can still remove recipients.</p>
         )}
       </div>
@@ -884,20 +921,24 @@ function RecipientsPanel({
       <div className="flex items-start gap-3">
         <Toggle
           checked={allUsers}
-          disabled={working || (p.retired && !allUsers)}
-          label={`All users can use ${name}`}
+          disabled={working || (!canGrant && !allUsers)}
+          label={staged ? `All-users flag for ${name}` : `All users can use ${name}`}
           aria-describedby={allUsersHelpId}
           onChange={(enabled) => void run(async () => {
             await api.adminSetProviderAllUsers(p.id, enabled);
-            await finish(enabled ? `Every user can now use ${name}.` : `All users turned off for ${name}; named grants still apply.`);
+            await finish(staged
+              ? `All-users flag cleared for ${name}.`
+              : enabled ? `Every user can now use ${name}.` : `All users turned off for ${name}; named grants still apply.`);
           }, "Failed to change all-users access")}
         />
         <div className="min-w-0 space-y-0.5">
           <p className="text-fg">All users</p>
           <p id={allUsersHelpId} className="text-xs text-faint" data-testid={`all-users-effect-${p.id}`}>
-            {allUsers
-              ? "Every user, including users added later, can select this definition. Turning it off leaves only the named users below, from their next claim."
-              : "Off: only the named users below have access. On gives every user, including users added later, the organization key in their runs."}
+            {staged
+              ? allUsers ? "Turn off this stored flag to clear it." : "All-users access is unavailable while staged."
+              : allUsers
+                ? "Every user, including users added later, can select this definition. Turning it off leaves only the named users below, from their next claim."
+                : "Off: only the named users below have access. On gives every user, including users added later, the organization key in their runs."}
           </p>
         </div>
       </div>
@@ -911,9 +952,9 @@ function RecipientsPanel({
           <p className="text-xs text-warn">The user list could not be read, so names are not shown and no user can be picked.</p>
         )}
         {grants.length > 0 && (
-          <ul className="divide-y divide-edge rounded-md border border-edge" aria-label={`Users granted ${name}`}>
+          <ul className="divide-y divide-edge rounded-md border border-edge" aria-label={staged ? `Recorded grants for ${name}` : `Users granted ${name}`}>
             {grants.map((id) => {
-              const label = userLabel(byId.get(id), id);
+              const label = staged ? { name: sanitizeLabel(id), detail: "" } : userLabel(byId.get(id), id);
               return (
                 <li key={id} className="flex flex-wrap items-center justify-between gap-2 px-2 py-1.5">
                   <span className="min-w-0 [overflow-wrap:anywhere]">
@@ -928,9 +969,11 @@ function RecipientsPanel({
                     onClick={() => void run(async () => {
                       await api.adminDeleteProviderGrant(p.id, id);
                       await finish(
-                        allUsers
-                          ? `Removed ${label.name}'s named grant on ${name}. ${label.name} still has access because ${name} is shared with all users.`
-                          : `Removed ${label.name}'s named grant on ${name}. Their runs stop receiving the key at the next claim.`,
+                        staged
+                          ? `Removed named grant for ${label.name} from ${name}.`
+                          : allUsers
+                            ? `Removed ${label.name}'s named grant on ${name}. ${label.name} still has access because ${name} is shared with all users.`
+                            : `Removed ${label.name}'s named grant on ${name}. Their runs stop receiving the key at the next claim.`,
                       );
                     }, "Failed to remove the recipient")}
                   >
@@ -948,7 +991,7 @@ function RecipientsPanel({
           </Button>
         )}
 
-        {!p.retired && users && (
+        {canGrant && users && (
           <div className="space-y-1">
             <label htmlFor={pickerId} className="block text-muted">Grant access to a user</label>
             <div className="flex flex-wrap gap-2">
@@ -994,14 +1037,17 @@ function RecipientsPanel({
               Revoke all recipients
             </Button>
             <p className="max-w-sm text-xs text-faint" data-testid={`revoke-effect-${p.id}`}>
-              Turns all users off and removes every named grant. Takes effect at the next claim; copies already
-              obtained are revoked only by rotating the key at the gateway.
+              {staged
+                ? "Clears the all-users flag and removes every recorded named grant."
+                : "Turns all users off and removes every named grant. Takes effect at the next claim; copies already obtained are revoked only by rotating the key at the gateway."}
             </p>
           </div>
-          <p className="max-w-sm text-xs text-faint" data-testid={`stop-scope-${p.id}`}>
-            Disabling or deleting the key stops everyone at the next claim. Retire stops fresh use only: runs
-            already started keep the key.
-          </p>
+          {!staged && (
+            <p className="max-w-sm text-xs text-faint" data-testid={`stop-scope-${p.id}`}>
+              Disabling or deleting the key stops everyone at the next claim. Retire stops fresh use only: runs
+              already started keep the key.
+            </p>
+          )}
         </div>
       </div>
 
@@ -1016,8 +1062,10 @@ function RecipientsPanel({
                 const r = await api.adminRevokeProviderRecipients(p.id);
                 setConfirmingRevoke(false);
                 await finish(
-                  `Revoked every recipient of ${name}: all users turned off and ${plural(r.named_grants_removed, "named grant", "named grants")} removed. ` +
-                  "Runs stop receiving the key at their next claim; rotate the key at the gateway to revoke copies already obtained.",
+                  staged
+                    ? `Cleared recipient records for ${name}. All-users flag off and ${plural(r.named_grants_removed, "named grant", "named grants")} removed.`
+                    : `Revoked every recipient of ${name}: all users turned off and ${plural(r.named_grants_removed, "named grant", "named grants")} removed. ` +
+                      "Runs stop receiving the key at their next claim; rotate the key at the gateway to revoke copies already obtained.",
                 );
               }, "Failed to revoke the recipients")}>
                 {working ? "Revoking…" : "Revoke all recipients"}
@@ -1028,7 +1076,7 @@ function RecipientsPanel({
         >
           <p>
             Revoke every recipient of {name}? All users is turned off and {plural(named, "named grant is", "named grants are")} removed.
-            Nobody can start a run on it from the next claim. Copies already obtained are revoked only by rotating the key at the gateway.
+            {!staged && " Nobody can start a run on it from the next claim. Copies already obtained are revoked only by rotating the key at the gateway."}
           </p>
         </ConfirmBox>
       )}
@@ -1079,6 +1127,7 @@ function CreateForm({
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const operatorMode = mode === "operator_key";
+  const staged = engine === "codex" && operatorMode;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -1111,10 +1160,11 @@ function CreateForm({
         <h2 className="text-sm font-semibold text-fg">New shared provider</h2>
         <p className="text-sm text-muted">
           {operatorMode
-            ? `You set one organization key after creating it. ${DENY_COPY}`
+            ? staged
+              ? "You can set and test an organization key after creating the definition."
+              : `You set one organization key after creating it. ${DENY_COPY}`
             : "No key here: each user attaches their own."}{" "}
-          The engine, endpoint and auth style cannot be changed after you create it; a different gateway needs a new
-          definition, which users select again on purpose.
+          The engine, endpoint and auth style are fixed at creation.
         </p>
         {/* Switching engine starts the map and auth over: the two engines share no model slots,
             and Codex is bearer-only. */}
@@ -1126,7 +1176,7 @@ function CreateForm({
               setEngine(e.target.value as Engine);
               setRows(emptyRows());
               setAuth("bearer");
-              // An organization key is Claude only: leaving Claude drops the choice and its acknowledgment.
+              // A new engine needs a fresh credential choice and acknowledgment.
               setMode("per_user_key");
               setAcknowledged(false);
               setError("");
@@ -1136,22 +1186,20 @@ function CreateForm({
             <option value="codex">Codex</option>
           </Select>
         </Field>
-        {engine === "claude" && (
-          <Field label="Credential source">
-            <Select
-              aria-label="Credential source"
-              value={mode}
-              onChange={(e) => {
-                setMode(e.target.value as typeof mode);
-                setAcknowledged(false);
-                setError("");
-              }}
-            >
-              <option value="per_user_key">Each user attaches their own key</option>
-              <option value="operator_key">One organization key</option>
-            </Select>
-          </Field>
-        )}
+        <Field label="Credential source">
+          <Select
+            aria-label="Credential source"
+            value={mode}
+            onChange={(e) => {
+              setMode(e.target.value as typeof mode);
+              setAcknowledged(false);
+              setError("");
+            }}
+          >
+            <option value="per_user_key">Each user attaches their own key</option>
+            <option value="operator_key">One organization key</option>
+          </Select>
+        </Field>
         <p className="text-xs text-muted" data-testid="engine-protocol">Protocol: {PROTOCOL_LABELS[engine]}</p>
         <Field label="Name">
           <Input aria-label="Provider name" placeholder="platform-gateway" value={name} onChange={(e) => setName(e.target.value)} />
@@ -1160,7 +1208,9 @@ function CreateForm({
         <AuthStyleSelect engine={engine} value={auth} onChange={setAuth} />
         <p className={auth === "x_api_key" ? "text-xs text-warn" : "text-xs text-faint"} data-testid="auth-advice">
           {engine === "codex"
-            ? "Codex sends each user's key as a Bearer token. Codex runtime redirects may forward request bodies and authentication headers, so share only a gateway you trust not to redirect: allowlist admission is not confinement to that host."
+            ? staged
+              ? "Admin Test sends the organization key as a Bearer token."
+              : "Codex sends each user's key as a Bearer token. Codex runtime redirects may forward request bodies and authentication headers, so share only a gateway you trust not to redirect: allowlist admission is not confinement to that host."
             : auth === "x_api_key"
               ? "With x-api-key, a redirecting gateway can forward each user's key to another host. Bearer is recommended."
               : "Bearer is recommended: on a redirect the key can reach another path on the same host, but not another host. Request bodies can still follow a redirect."}
@@ -1174,11 +1224,11 @@ function CreateForm({
           >
             <p className="font-medium text-warn">Before you create an organization-funded definition</p>
             <p data-testid="access-notice-new">
-              {DENY_COPY} These terms apply to every user you grant access to.
+              {staged ? STAGED_COPY : `${DENY_COPY} These terms apply to every user you grant access to.`}
             </p>
             <ul className="list-disc space-y-1.5 pl-5">
               {OPERATOR_DISCLOSURES.map((d) => (
-                <li key={d.id} data-testid={d.id}>{d.text}</li>
+                <li key={d.id} data-testid={d.id}>{staged ? d.codexText ?? d.text : d.text}</li>
               ))}
             </ul>
             <label className="flex items-start gap-2 pt-1">
@@ -1188,7 +1238,9 @@ function CreateForm({
                 checked={acknowledged}
                 onChange={(e) => setAcknowledged(e.target.checked)}
               />
-              <span>I acknowledge these terms for every user I grant this key to.</span>
+              <span>{staged
+                ? "I acknowledge these terms for staging this key and any future recipient access."
+                : "I acknowledge these terms for every user I grant this key to."}</span>
             </label>
           </div>
         )}

@@ -186,7 +186,7 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 		}
 		var providerID uuid.UUID
 		if operatorGrade {
-			shared, err := fixture.q.InsertSharedOperatorModelProvider(ctx, "eval-operator-reviewer-"+uuid.NewString()[:8])
+			shared, err := fixture.q.InsertSharedOperatorModelProvider(ctx, store.InsertSharedOperatorModelProviderParams{Name: "eval-operator-reviewer-" + uuid.NewString()[:8], Engine: "claude"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -764,7 +764,7 @@ func TestEvalOperatorProviderOpacityLiveDB(t *testing.T) {
 	cliMustExec(t, pool, `INSERT INTO user_secrets (user_id, kind, label, ciphertext, sealed_with, is_default)
 		VALUES ($1,'anthropic_token','eval credential',$2,'master',true)`, owner, credential)
 
-	shared, err := fixture.q.InsertSharedOperatorModelProvider(ctx, "eval-opaque-"+uuid.NewString()[:8])
+	shared, err := fixture.q.InsertSharedOperatorModelProvider(ctx, store.InsertSharedOperatorModelProviderParams{Name: "eval-opaque-" + uuid.NewString()[:8], Engine: "claude"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -866,6 +866,56 @@ func TestEvalOperatorProviderOpacityLiveDB(t *testing.T) {
 	// requests would get their 404 from the revoked selected source (candidate a) before the reviewer is read.
 	cliMustExec(t, pool, "UPDATE users SET claude_provider_id=NULL, claude_provider_scope_id=NULL WHERE id=$1", owner)
 	checkNotFound("revoked", random)
+
+	codex := uuid.New()
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM model_providers WHERE id=$1`, codex)
+	})
+	cliMustExec(t, pool, `INSERT INTO model_providers (id, name, engine, current_revision, credential_mode, scope_owner_id)
+		VALUES ($1, $2, 'codex', 1, 'operator_key', $3)`, codex, "staged-"+codex.String()[:8], uuid.Nil)
+	if err := fixture.q.InsertModelProviderRevision(ctx, store.InsertModelProviderRevisionParams{
+		ProviderID: codex, Revision: 1, Protocol: "openai_responses", BaseUrl: reviewerEndpoint, AuthStyle: "bearer",
+		ModelMap: []byte(`{"default":{"model":"gateway-default"}}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	codexSealed, err := operatorkey.Seal(fixture.box, codex, []byte("org-gw-key-"+uuid.NewString()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.q.InsertOperatorProviderKey(ctx, store.InsertOperatorProviderKeyParams{
+		ProviderID: codex, Ciphertext: codexSealed, SetBy: uuid.New(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	codexCandidate := func(id string) string {
+		return fmt.Sprintf(`{"label":"a","harness":"codex","model":"gpt-5.3-codex","trials":1,"provider_id":%q}`, id)
+	}
+	codexReviewer := func(id string) string {
+		return fmt.Sprintf(`{"harness":"codex","model":"gpt-5.3-codex","provider":%q}`, id)
+	}
+	for _, mode := range []string{"namedGrant", "allUsers"} {
+		t.Run(mode, func(t *testing.T) {
+			if mode == "namedGrant" {
+				cliMustExec(t, pool, `INSERT INTO model_provider_grants (provider_id, user_id) VALUES ($1,$2)`, codex, owner)
+			} else {
+				cliMustExec(t, pool, `DELETE FROM model_provider_grants WHERE provider_id=$1`, codex)
+				cliMustExec(t, pool, `UPDATE model_providers SET operator_all_users=true WHERE id=$1`, codex)
+			}
+			missing := uuid.NewString()
+			for _, check := range []struct {
+				name      string
+				want, got *httptest.ResponseRecorder
+			}{
+				{"candidate", post(codexCandidate(missing), candidate("b", ""), lead("")), post(codexCandidate(codex.String()), candidate("b", ""), lead(""))},
+				{"reviewer", post(candidate("a", ""), candidate("b", ""), codexReviewer(missing)), post(candidate("a", ""), candidate("b", ""), codexReviewer(codex.String()))},
+			} {
+				if check.want.Code != http.StatusNotFound || check.got.Code != check.want.Code || check.got.Body.String() != check.want.Body.String() {
+					t.Errorf("staged Codex %s = %d %s, unknown = %d %s", check.name, check.got.Code, check.got.Body, check.want.Code, check.want.Body)
+				}
+			}
+		})
+	}
 }
 
 func proveEvalUsageBeforeCancel(t *testing.T, pool *pgxpool.Pool, router http.Handler, evalPath, runPath, workerToken, ownerToken string) {

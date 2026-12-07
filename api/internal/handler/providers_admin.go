@@ -186,8 +186,8 @@ func (h *Handler) AdminGetSharedProvider(w http.ResponseWriter, r *http.Request)
 // AdminCreateSharedProvider is POST /api/admin/providers: a keyless shared definition with revision 1.
 // The engine is claude (the default when omitted) or codex; any other engine is a 400 and writes no
 // row. An omitted protocol defaults per engine (anthropic_messages, openai_responses). The credential
-// mode is per_user_key (the default) or operator_key (PRD #4540): an organization-funded definition is
-// Claude only and needs acknowledge_recipient_trust, the admin's statement that they accept the terms
+// mode is per_user_key (the default) or operator_key (PRD #4540): an organization-funded definition
+// needs acknowledge_recipient_trust, the admin's statement that they accept the terms
 // of funding recipients' runs from one organization key. Its key is set afterwards, on the key route.
 func (h *Handler) AdminCreateSharedProvider(w http.ResponseWriter, r *http.Request) {
 	actor, ok := egressProfileAdmin(w, r)
@@ -225,10 +225,6 @@ func (h *Handler) AdminCreateSharedProvider(w http.ResponseWriter, r *http.Reque
 	switch req.CredentialMode {
 	case sharedProviderModeUserKey:
 	case sharedProviderModeOperatorKey:
-		if req.Engine != providers.EngineClaude {
-			httpx.Error(w, http.StatusBadRequest, "an organization key supports the claude engine only")
-			return
-		}
 		if !req.AcknowledgeRecipientTrust {
 			httpx.Error(w, http.StatusBadRequest, operatorTrustAckMessage)
 			return
@@ -271,7 +267,7 @@ func (h *Handler) AdminCreateSharedProvider(w http.ResponseWriter, r *http.Reque
 		}
 		var providerID uuid.UUID
 		if req.CredentialMode == sharedProviderModeOperatorKey {
-			p, err := q.InsertSharedOperatorModelProvider(r.Context(), name)
+			p, err := q.InsertSharedOperatorModelProvider(r.Context(), store.InsertSharedOperatorModelProviderParams{Name: name, Engine: req.Engine})
 			if err != nil {
 				return err
 			}

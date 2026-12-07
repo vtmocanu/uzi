@@ -663,10 +663,20 @@ key a run is refused, never sent on the vendor credential.
 Design record, lock orders and migration failure model:
 [adr/4324-admin-shared-providers.md](adr/4324-admin-shared-providers.md).
 
-**Organization-funded keys (PRD #4540).** A shared **Claude** definition may instead be
-`credential_mode = 'operator_key'`: one key, sealed with `UZI_SECRET_KEY` and bound to the provider id
-by AAD, in `model_provider_operator_keys` (custody; no reveal route). Who may use it is explicit and
-default-deny: `model_providers.operator_all_users` plus named rows in `model_provider_grants`
+**Organization-funded keys (PRDs #4540 and #5028 M1).** An admin can stage a shared
+`credential_mode = 'operator_key'` definition on either engine after acknowledging recipient trust.
+One key is sealed with `UZI_SECRET_KEY` and bound to the provider id by AAD in
+`model_provider_operator_keys`, with no reveal route. Admin Test uses the definition's engine
+and refuses redirects.
+Codex uses OpenAI Responses with Bearer auth. In M1 a Codex organization-funded definition
+stays out of recipient reads, source selection, freeze and claims even with a grant in the
+database. Named grant creation and turning on all-users access return 409
+`codex_operator_grants_unavailable`. Removing a grant, turning all-users access off and revoking
+all recipients remain available. Codex recipient use is planned for M2 and Codex evals for M3.
+See [ADR-4324's #5028 M1 amendment](adr/4324-admin-shared-providers.md#amended-for-5028-m1-2026-12-07).
+
+**Claude organization-key use.** Access is explicit and default-deny via
+`model_providers.operator_all_users` and named rows in `model_provider_grants`
 (admin API `/api/admin/providers/{id}/grants`, `/all-users`, `/revoke-recipients`). Recipient readers
 (`ListVisibleProviders`, `GetVisibleProviderForUse`, the select lock, `ListRunProviderNames` and the
 Claude part of source select) admit an operator definition only for a granted user, so an ungranted

@@ -28,7 +28,7 @@ const sharedScopeZero = "00000000-0000-0000-0000-000000000000"
 func (e *v1JobsEnv) selectOperatorDefinition(user uuid.UUID) (provider, custody uuid.UUID) {
 	e.t.Helper()
 	ctx := context.Background()
-	p, err := e.h.q.InsertSharedOperatorModelProvider(ctx, "org-"+uuid.NewString()[:8])
+	p, err := e.h.q.InsertSharedOperatorModelProvider(ctx, store.InsertSharedOperatorModelProviderParams{Name: "org-" + uuid.NewString()[:8], Engine: "claude"})
 	if err != nil {
 		e.t.Fatalf("insert operator definition: %v", err)
 	}

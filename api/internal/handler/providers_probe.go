@@ -22,13 +22,12 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/vault"
 )
 
-// providerHaikuModel is the mapped haiku model of a stored model map ("" when absent).
-func providerHaikuModel(raw []byte) string {
-	var m providers.ModelMap
-	if json.Unmarshal(raw, &m) != nil {
-		return ""
+// providerProbeModel chooses the engine's model for an already validated profile.
+func providerProbeModel(engine string, models providers.ModelMap) string {
+	if engine == providers.EngineCodex {
+		return models["default"].Model
 	}
-	return m[providers.HaikuAlias].Model
+	return models[providers.HaikuAlias].Model
 }
 
 // reasonProviderProbeRateLimited is the 429 code of the provider Test route (PRD #4320 section 8):
@@ -120,10 +119,9 @@ func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusConflict, "the provider profile is invalid")
 		return
 	}
-	model := providerHaikuModel(row.ModelMap)
+	model := providerProbeModel(row.Engine, models)
 	expectedKind := store.KindAnthropicCompatibleKey
 	if row.Engine == providers.EngineCodex {
-		model = models["default"].Model
 		expectedKind = store.KindOpenAICompatibleKey
 	}
 	if model == "" {

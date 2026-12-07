@@ -261,7 +261,7 @@ func countRowsPool(t *testing.T, pool *pgxpool.Pool, query string, args ...any) 
 func seedOperatorDefinition(t *testing.T, pool *pgxpool.Pool, q *store.Queries, box *secretbox.Box, base string) uuid.UUID {
 	t.Helper()
 	ctx := context.Background()
-	p, err := q.InsertSharedOperatorModelProvider(ctx, "operator-"+uuid.NewString()[:8])
+	p, err := q.InsertSharedOperatorModelProvider(ctx, store.InsertSharedOperatorModelProviderParams{Name: "operator-" + uuid.NewString()[:8], Engine: "claude"})
 	if err != nil {
 		t.Fatalf("insert operator definition: %v", err)
 	}

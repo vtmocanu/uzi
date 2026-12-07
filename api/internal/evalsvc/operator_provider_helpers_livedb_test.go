@@ -233,7 +233,7 @@ func (e *opEnv) newOperatorDef(t *testing.T, modelMap string) *operatorDef {
 		modelMap = opModelMap
 	}
 	ctx := t.Context()
-	p, err := e.q.InsertSharedOperatorModelProvider(ctx, "operator-"+uuid.NewString()[:8])
+	p, err := e.q.InsertSharedOperatorModelProvider(ctx, store.InsertSharedOperatorModelProviderParams{Name: "operator-" + uuid.NewString()[:8], Engine: "claude"})
 	if err != nil {
 		t.Fatalf("insert the operator definition: %v", err)
 	}

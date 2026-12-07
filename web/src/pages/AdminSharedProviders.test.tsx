@@ -402,6 +402,17 @@ function operator(over: Partial<AdminSharedProvider> = {}): AdminSharedProvider 
   });
 }
 
+function codexOperator(over: Partial<AdminSharedProvider> = {}): AdminSharedProvider {
+  return operator({
+    id: "c1",
+    name: "codex-org",
+    engine: "codex",
+    protocol: "openai_responses",
+    model_map: { default: { model: "gw-code" } },
+    ...over,
+  });
+}
+
 async function openOperatorForm() {
   await renderPage([]);
   fireEvent.click(screen.getByRole("button", { name: "New shared provider" }));
@@ -411,19 +422,77 @@ async function openOperatorForm() {
 }
 
 describe("AdminSharedProviders — organization key create", () => {
-  it("offers the credential source for Claude only", async () => {
-    await renderPage([]);
-    fireEvent.click(screen.getByRole("button", { name: "New shared provider" }));
-    const form = within(screen.getByRole("form", { name: "New shared provider" }));
+  it("offers an organization key on both engines and resets mode, acknowledgment, model map and auth when switching", async () => {
+    const form = await openOperatorForm();
     const source = form.getByLabelText("Credential source") as HTMLSelectElement;
+    const engine = form.getByLabelText("Engine");
     expect([...source.options].map((o) => o.value)).toEqual(["per_user_key", "operator_key"]);
-    fireEvent.change(source, { target: { value: "operator_key" } });
-    fireEvent.change(form.getByLabelText("Engine"), { target: { value: "codex" } });
-    expect(form.queryByLabelText("Credential source")).toBeNull();
+    fireEvent.change(form.getByLabelText("Auth style"), { target: { value: "x_api_key" } });
+    fireEvent.change(form.getByLabelText("Haiku model (required)"), { target: { value: "claude-draft" } });
+    fireEvent.click(form.getByRole("checkbox", { name: /acknowledge/i }));
+
+    fireEvent.change(engine, { target: { value: "codex" } });
+    expect(source.value).toBe("per_user_key");
+    expect([...source.options].map((o) => o.value)).toEqual(["per_user_key", "operator_key"]);
     expect(form.queryByRole("group", { name: "Organization key disclosures" })).toBeNull();
-    // Back to Claude: the choice starts over at per-user keys.
-    fireEvent.change(form.getByLabelText("Engine"), { target: { value: "claude" } });
-    expect((form.getByLabelText("Credential source") as HTMLSelectElement).value).toBe("per_user_key");
+    const auth = form.getByLabelText("Auth style") as HTMLSelectElement;
+    expect(auth.value).toBe("bearer");
+    expect([...auth.options].map((o) => o.value)).toEqual(["bearer"]);
+    expect(form.queryByLabelText("Haiku model (required)")).toBeNull();
+    fireEvent.change(form.getByLabelText("Default model (required)"), { target: { value: "codex-draft" } });
+    fireEvent.change(source, { target: { value: "operator_key" } });
+    const checkbox = () => form.getByRole("checkbox", { name: /acknowledge/i }) as HTMLInputElement;
+    expect(checkbox().checked).toBe(false);
+    fireEvent.click(checkbox());
+
+    fireEvent.change(engine, { target: { value: "claude" } });
+    expect(source.value).toBe("per_user_key");
+    expect((form.getByLabelText("Haiku model (required)") as HTMLInputElement).value).toBe("");
+    fireEvent.change(source, { target: { value: "operator_key" } });
+    expect(checkbox().checked).toBe(false);
+  });
+
+  it("shows the Codex trust terms and creates a staged Responses definition only after acknowledgment", async () => {
+    const form = await openOperatorForm();
+    fireEvent.change(form.getByLabelText("Engine"), { target: { value: "codex" } });
+    fireEvent.change(form.getByLabelText("Credential source"), { target: { value: "operator_key" } });
+    const group = within(form.getByRole("group", { name: "Organization key disclosures" }));
+    expect(group.getByTestId("access-notice-new").textContent).toMatch(/staged.*no user can see or use/i);
+    expect(group.getByTestId("disclosure-redirect").textContent).toMatch(
+      /Codex runtime may forward request bodies and, depending on redirect handling, the Bearer key beyond the allowlisted gateway.*Admin Test refuses redirects/,
+    );
+    expect(group.getByTestId("disclosure-product-token").textContent).toMatch(/Delegated Codex jobs cannot use this key/);
+    expect(group.getByTestId("disclosure-copy").textContent).toMatch(/copy it.*per-key spend limits/i);
+    expect(group.getByTestId("disclosure-shared-identity").textContent).toMatch(/shared identity.*expose recipients' work/i);
+    expect(group.getByTestId("disclosure-authorized-users").textContent).toMatch(/organization's authorized users/i);
+    expect(form.getByTestId("engine-protocol").textContent).toMatch(/OpenAI Responses/);
+
+    const row = codexOperator({ operator_key: { present: false, enabled: false } });
+    mockApi.adminCreateSharedProvider.mockResolvedValue({ provider: row });
+    mockApi.adminListSharedProviders.mockResolvedValue({ providers: [row] });
+    fireEvent.change(form.getByLabelText("Provider name"), { target: { value: "codex-org" } });
+    fireEvent.change(form.getByLabelText("Base URL"), { target: { value: URL_B } });
+    fireEvent.change(form.getByLabelText("Default model (required)"), { target: { value: "gw-code" } });
+    const save = form.getByRole("button", { name: "Create shared provider" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    fireEvent.click(save);
+    expect(mockApi.adminCreateSharedProvider).not.toHaveBeenCalled();
+    fireEvent.click(group.getByRole("checkbox", { name: /acknowledge/i }));
+    fireEvent.click(save);
+    expect(await screen.findByText(/codex-org created for staging\. Set its organization key and test it/)).toBeTruthy();
+    expect(mockApi.adminCreateSharedProvider).toHaveBeenCalledWith({
+      engine: "codex",
+      name: "codex-org",
+      base_url: URL_B,
+      auth_style: "bearer",
+      model_map: { default: { model: "gw-code" } },
+      credential_mode: "operator_key",
+      acknowledge_recipient_trust: true,
+    });
+    const keyPanel = within(await screen.findByTestId("operator-key-c1"));
+    expect(keyPanel.getByRole("button", { name: "Set organization key for codex-org" })).toBeTruthy();
+    expect((keyPanel.getByRole("button", { name: "Test organization key for codex-org" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(mockApi.listUsers).not.toHaveBeenCalled();
   });
 
   it("shows no disclosures for per-user keys", async () => {
@@ -1063,6 +1132,144 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
     await renderPage([shared()]);
     expect(mockApi.listUsers).not.toHaveBeenCalled();
     expect(mockApi.adminListProviderGrants).not.toHaveBeenCalled();
+  });
+
+  it("keeps Codex key controls and reads only paged grant IDs on a Codex-only list", async () => {
+    mockApi.adminListProviderGrants.mockResolvedValue(grantsPage(["u-ana"]));
+    await renderPage([codexOperator({ named_grant_count: 1 })]);
+    const staged = within(screen.getByTestId("recipients-c1"));
+    expect(await staged.findByRole("button", { name: "Remove u-ana from codex-org" })).toBeTruthy();
+    expect(staged.getByTestId("access-notice-c1").textContent).toMatch(/staged.*no user can see or use/i);
+    expect(staged.queryByLabelText("Grant access to a user")).toBeNull();
+    const toggle = staged.getByRole("switch", { name: "All-users flag for codex-org" }) as HTMLButtonElement;
+    expect(toggle.disabled).toBe(true);
+    fireEvent.click(toggle);
+    expect(mockApi.adminSetProviderAllUsers).not.toHaveBeenCalled();
+    expect(mockApi.adminListProviderGrants).toHaveBeenCalledWith("c1", { cursor: undefined, limit: 50 });
+    expect(mockApi.listUsers).not.toHaveBeenCalled();
+
+    const keyPanel = within(screen.getByTestId("operator-key-c1"));
+    expect(keyPanel.getByRole("button", { name: "Replace organization key for codex-org" })).toBeTruthy();
+    expect((keyPanel.getByRole("button", { name: "Test organization key for codex-org" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(keyPanel.getByTestId("test-effect-c1").textContent).toMatch(/refuses redirects/i);
+  });
+
+  it("loads the directory for Claude only and cleans up Codex grants by paged ID", async () => {
+    const claude = operator();
+    let codex = codexOperator({ named_grant_count: 2, operator_all_users: true });
+    mockApi.adminListProviderGrants.mockImplementation(async (id, opts) => {
+      if (id !== codex.id || codex.named_grant_count === 0) return grantsPage([]);
+      const page = { named_grant_count: codex.named_grant_count, operator_all_users: codex.operator_all_users };
+      if (codex.named_grant_count === 1) return grantsPage(["u-ana"], page);
+      return opts?.cursor ? grantsPage(["u-bo"], page) : grantsPage(["u-ana"], { ...page, next_cursor: "u-ana" });
+    });
+    await renderPage([claude, codex]);
+    mockApi.adminListSharedProviders.mockImplementation(async () => ({ providers: [claude, codex] }));
+    const staged = within(screen.getByTestId("recipients-c1"));
+    expect(await recipients().findByLabelText("Grant access to a user")).toBeTruthy();
+    expect(staged.queryByLabelText("Grant access to a user")).toBeNull();
+    expect(await staged.findByRole("button", { name: "Remove u-ana from codex-org" })).toBeTruthy();
+    fireEvent.click(staged.getByRole("button", { name: "Show more recipients" }));
+    const remove = await staged.findByRole("button", { name: "Remove u-bo from codex-org" });
+    expect(mockApi.adminListProviderGrants).toHaveBeenCalledWith("c1", { cursor: "u-ana", limit: 50 });
+    expect(staged.queryByText("bo@example.com")).toBeNull();
+
+    // A concurrent deletion can fail a cleanup without refreshing the directory for the Codex card.
+    mockApi.adminDeleteProviderGrant.mockRejectedValueOnce(new ApiError(404, "user not found", { reason: "user_not_found" }));
+    fireEvent.click(remove);
+    await staged.findByRole("alert");
+    await waitFor(() => expect((remove as HTMLButtonElement).disabled).toBe(false));
+    mockApi.adminDeleteProviderGrant.mockImplementation(async () => {
+      codex = { ...codex, named_grant_count: 1 };
+      return null;
+    });
+    fireEvent.click(remove);
+    expect(await screen.findByText(/Removed named grant for u-bo from codex-org/)).toBeTruthy();
+    expect(mockApi.adminDeleteProviderGrant).toHaveBeenLastCalledWith("c1", "u-bo");
+
+    mockApi.adminSetProviderAllUsers.mockImplementation(async (_id, enabled) => {
+      codex = { ...codex, operator_all_users: enabled };
+      return null;
+    });
+    const toggle = staged.getByRole("switch", { name: "All-users flag for codex-org" }) as HTMLButtonElement;
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
+    expect(toggle.disabled).toBe(true);
+    expect(mockApi.adminSetProviderAllUsers).toHaveBeenCalledExactlyOnceWith("c1", false);
+
+    mockApi.adminRevokeProviderRecipients.mockImplementation(async () => {
+      codex = { ...codex, named_grant_count: 0 };
+      return { named_grants_removed: 1 };
+    });
+    fireEvent.click(staged.getByRole("button", { name: "Revoke all recipients of codex-org" }));
+    const confirm = within(staged.getByRole("group", { name: "Confirm revoking all recipients of codex-org" }));
+    fireEvent.click(confirm.getByRole("button", { name: "Revoke all recipients" }));
+    expect(await screen.findByText(/Cleared recipient records for codex-org/)).toBeTruthy();
+    expect(mockApi.adminRevokeProviderRecipients).toHaveBeenCalledExactlyOnceWith("c1");
+    expect(mockApi.listUsers).toHaveBeenCalledTimes(1);
+    expect(mockApi.adminPutProviderGrant).not.toHaveBeenCalled();
+  });
+
+
+  it("keeps the first Claude directory load pending across opening and canceling Edit", async () => {
+    const directory = deferred<{ users: User[] }>();
+    mockApi.listUsers.mockReturnValueOnce(directory.promise);
+    await renderPage([operator(), codexOperator()]);
+    expect(mockApi.listUsers).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit org-gateway" }));
+    const form = within(screen.getByRole("form", { name: "Edit org-gateway" }));
+    fireEvent.click(form.getByRole("button", { name: "Cancel" }));
+
+    expect(mockApi.listUsers).toHaveBeenCalledTimes(1);
+    await act(async () => directory.resolve({ users: USERS }));
+    expect(await recipients().findByLabelText("Grant access to a user")).toBeTruthy();
+  });
+
+  it("preserves a Claude draft and discards an old grant page when Codex cleanup finishes", async () => {
+    const claude = operator();
+    let codex = codexOperator({ named_grant_count: 2, operator_all_users: true });
+    const oldPage = deferred<AdminProviderGrants>();
+    const newPage = deferred<AdminProviderGrants>();
+    const revoke = deferred<{ named_grants_removed: number }>();
+    const reload = deferred<{ providers: AdminSharedProvider[] }>();
+    mockApi.adminListProviderGrants.mockImplementation(async (id, opts) => {
+      if (id !== codex.id) return grantsPage([]);
+      if (codex.named_grant_count === 0) return newPage.promise;
+      return opts?.cursor ? oldPage.promise : grantsPage(["u-ana"], { named_grant_count: 2, next_cursor: "u-ana" });
+    });
+    mockApi.adminRevokeProviderRecipients.mockReturnValueOnce(revoke.promise);
+    await renderPage([claude, codex]);
+    mockApi.adminListSharedProviders.mockReturnValueOnce(reload.promise);
+
+    const staged = within(screen.getByTestId("recipients-c1"));
+    fireEvent.click(await staged.findByRole("button", { name: "Show more recipients" }));
+    fireEvent.click(staged.getByRole("button", { name: "Revoke all recipients of codex-org" }));
+    const confirm = within(staged.getByRole("group", { name: "Confirm revoking all recipients of codex-org" }));
+    fireEvent.click(confirm.getByRole("button", { name: "Revoke all recipients" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit org-gateway" }));
+    const form = within(screen.getByRole("form", { name: "Edit org-gateway" }));
+    fireEvent.change(form.getByLabelText("Provider name"), { target: { value: "claude-draft" } });
+
+    codex = { ...codex, named_grant_count: 0, operator_all_users: false };
+    await act(async () => revoke.resolve({ named_grants_removed: 2 }));
+    expect(await screen.findByText(/Cleared recipient records for codex-org/)).toBeTruthy();
+    await act(async () => oldPage.resolve(grantsPage(["u-bo"])));
+    expect(staged.getByTestId("named-count-c1").textContent).toBe("Named users: 2");
+    expect(mockApi.adminListProviderGrants).toHaveBeenLastCalledWith("c1", { cursor: undefined, limit: 50 });
+    expect(staged.getByText("Loading recipients…")).toBeTruthy();
+    expect(staged.queryByRole("button", { name: /show more recipients|loading/i })).toBeNull();
+    expect(staged.queryByRole("button", { name: "Remove u-ana from codex-org" })).toBeNull();
+    expect(staged.queryByRole("button", { name: "Remove u-bo from codex-org" })).toBeNull();
+
+    await act(async () => reload.resolve({ providers: [claude, codex] }));
+    await waitFor(() => expect(staged.getByTestId("named-count-c1").textContent).toBe("Named users: 0"));
+    await act(async () => newPage.resolve(grantsPage([])));
+    const liveForm = within(screen.getByRole("form", { name: "Edit org-gateway" }));
+    expect((liveForm.getByLabelText("Provider name") as HTMLInputElement).value).toBe("claude-draft");
+    expect(staged.queryByRole("button", { name: "Remove u-bo from codex-org" })).toBeNull();
+    expect(staged.queryByRole("button", { name: "Remove u-ana from codex-org" })).toBeNull();
   });
 
   it("shows the named-grant count and the granted users joined to their names", async () => {

@@ -13,7 +13,10 @@ vi.mock("../lib/api", async original => {
   const actual = await original<typeof import("../lib/api")>();
   return { ...actual, api: { adminListSharedProviders: vi.fn(), listProviders: vi.fn(), adminDeleteSharedProvider: vi.fn(), adminPatchSharedProvider: vi.fn(), listUsers: vi.fn(), adminListProviderGrants: vi.fn(), adminTestOperatorKey: vi.fn() } };
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.resetAllMocks();
+});
 
 it("keeps the card, fixed facts and delete confirmation inside a 390px viewport", async () => {
   await page.viewport(390, 844);
@@ -117,26 +120,37 @@ it("keeps the Codex edit form's focus order: name, then each Codex slot's model 
 // Issue #4540: an operator_key card (key controls, recipients with a long granted name, the
 // incident stop) and the organization-key create form (six disclosures, acknowledgment gate) at
 // phone width.
-it("keeps an organization-key card, its key controls and recipients inside 390px", async () => {
+it.each(["claude", "codex"] as const)("keeps a %s organization-key card and its recipients inside 390px", async (engine) => {
   await page.viewport(390, 844);
   const mock = vi.mocked(api);
   const url = "https://gateway.example.com/a/very/long/path/that/must/wrap/inside/the/card/anthropic/v1";
+  const staged = engine === "codex";
+  const userId = "a41e5331-dfb4-4948-afad-d283945fc229";
   const row: AdminSharedProvider = {
-    id: "o1", name: "organization-gateway-with-a-rather-long-name", engine: "claude", retired: false, current_revision: 1,
-    protocol: "anthropic_messages", base_url: url, auth_style: "bearer",
-    model_map: { haiku: { model: "org-small" } },
+    id: "o1", name: "organization-gateway-with-a-rather-long-name", engine, retired: false, current_revision: 1,
+    protocol: staged ? "openai_responses" : "anthropic_messages", base_url: url, auth_style: "bearer",
+    model_map: staged ? { default: { model: "org-code" } } : { haiku: { model: "org-small" } },
     credential_mode: "operator_key", selected_user_count: 0, attached_key_count: 0, operator_all_users: false, named_grant_count: 1,
     operator_key: { present: true, enabled: true, set_at: "2026-11-20T10:00:00Z" },
   };
   mock.adminListSharedProviders.mockResolvedValue({ providers: [row] });
   mock.listProviders.mockResolvedValue({ enabled: true, allowed_base_urls: [url], providers: [] });
-  mock.listUsers.mockResolvedValue({ users: [{ id: "u1", email: "a-very-long-address-that-must-wrap@example.com", display_name: "A rather long display name for one user", is_admin: false, is_active: true } as User] });
-  mock.adminListProviderGrants.mockResolvedValue({ operator_all_users: false, named_grant_count: 1, grants: [{ user_id: "u1" }], next_cursor: null });
+  const displayName = "A rather long display name for one user";
+  mock.listUsers.mockResolvedValue({ users: [{ id: userId, email: "a-very-long-address-that-must-wrap@example.com", display_name: displayName, is_admin: false, is_active: true } as User] });
+  mock.adminListProviderGrants.mockResolvedValue({ operator_all_users: false, named_grant_count: 1, grants: [{ user_id: userId }], next_cursor: null });
   render(<MemoryRouter><div className="px-4"><AdminSharedProviders /></div></MemoryRouter>);
   const panel = await screen.findByTestId("operator-key-o1");
   const recipients = screen.getByTestId("recipients-o1");
-  expect(within(recipients).getByTestId("access-notice-o1").textContent).toMatch(/No user can see or use this definition until you grant access/);
-  await within(recipients).findByRole("button", { name: `Remove A rather long display name for one user from ${row.name}` });
+  const access = within(recipients).getByTestId("access-notice-o1").textContent;
+  expect(access).toMatch(staged ? /staged for admin setup and Test/ : /No user can see or use this definition until you grant access/);
+  await within(recipients).findByRole("button", { name: `Remove ${staged ? userId : displayName} from ${row.name}` });
+  if (staged) {
+    expect(mock.listUsers).not.toHaveBeenCalled();
+    expect(within(recipients).queryByLabelText("Grant access to a user")).toBeNull();
+    expect((within(recipients).getByRole("switch", { name: `All-users flag for ${row.name}` }) as HTMLButtonElement).disabled).toBe(true);
+  } else {
+    expect(within(recipients).getByLabelText("Grant access to a user")).toBeTruthy();
+  }
   expect(within(recipients).getByRole("button", { name: `Revoke all recipients of ${row.name}` })).toBeTruthy();
   expect(recipients.scrollWidth).toBeLessThanOrEqual(recipients.clientWidth + 1);
   for (const name of [
@@ -154,14 +168,15 @@ it("keeps an organization-key card, its key controls and recipients inside 390px
 // PRD #4322 D38: an organization key Test whose answer carries the cross-check key-shape advisory,
 // at phone width. The advisory shows in the key panel as a status, survives the page reload the
 // Test triggers, and its long copy wraps inside the panel.
-it("shows the cross-check key-shape advisory in the organization-key panel after a Test at 390px", async () => {
+it.each(["claude", "codex"] as const)("shows the %s organization-key shape advisory after Test at 390px", async (engine) => {
   await page.viewport(390, 844);
   const mock = vi.mocked(api);
   const probe = { auth_result: "ok" as const, tool_result: "passed" as const, probed_at: "2026-11-21T00:00:00Z" };
   const row: AdminSharedProvider = {
-    id: "o2", name: "organization-gateway-with-a-rather-long-name", engine: "claude", retired: false, current_revision: 1,
-    protocol: "anthropic_messages", base_url: "https://gateway.example.com/anthropic/v1", auth_style: "bearer",
-    model_map: { haiku: { model: "org-small" } },
+    id: "o2", name: "organization-gateway-with-a-rather-long-name", engine, retired: false, current_revision: 1,
+    protocol: engine === "codex" ? "openai_responses" : "anthropic_messages",
+    base_url: "https://gateway.example.com/v1", auth_style: "bearer",
+    model_map: engine === "codex" ? { default: { model: "org-code" } } : { haiku: { model: "org-small" } },
     credential_mode: "operator_key", selected_user_count: 0, attached_key_count: 0, operator_all_users: false, named_grant_count: 0,
     operator_key: { present: true, enabled: true, set_at: "2026-11-20T10:00:00Z" },
   };
@@ -179,7 +194,9 @@ it("shows the cross-check key-shape advisory in the organization-key panel after
   await expect.poll(() => (within(panel).getByRole("button", { name: `Test organization key for ${row.name}` }) as HTMLButtonElement).disabled).toBe(false);
   expect(within(panel).getByTestId("key-shape-warning-o2").contains(status)).toBe(true);
   expect(status.textContent).toBe(
-    `Up-to-date workers refuse cross-checks on ${row.name} with this organization key: it contains a quote, backslash, comma, colon, bracket or brace. Runs, the judge, jobs and chat still use it. To use it for cross-check, replace the organization key on this page.`,
+    engine === "codex"
+      ? `Cross-check key-shape warning for ${row.name}. This organization key contains a quote, backslash, comma, colon, bracket or brace. Replace it on this page with a key without those characters.`
+      : `Up-to-date workers refuse cross-checks on ${row.name} with this organization key: it contains a quote, backslash, comma, colon, bracket or brace. Runs, the judge, jobs and chat still use it. To use it for cross-check, replace the organization key on this page.`,
   );
   expect(status.getBoundingClientRect().height).toBeGreaterThan(0);
   expect(getComputedStyle(status).visibility).toBe("visible");
@@ -188,7 +205,7 @@ it("shows the cross-check key-shape advisory in the organization-key panel after
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
 });
 
-it("shows the six disclosures at 390px and gates Create on the acknowledgment", async () => {
+it.each(["claude", "codex"] as const)("shows the six %s disclosures at 390px and gates Create on acknowledgment", async (engine) => {
   await page.viewport(390, 844);
   const mock = vi.mocked(api);
   const url = "https://gateway.example.com/a/very/long/path/that/must/wrap/inside/the/form/anthropic/v1";
@@ -198,9 +215,14 @@ it("shows the six disclosures at 390px and gates Create on the acknowledgment", 
   await userEvent.click(await screen.findByRole("button", { name: "New shared provider" }));
   const formEl = screen.getByRole("form", { name: "New shared provider" });
   const form = within(formEl);
+  await userEvent.selectOptions(form.getByLabelText("Engine"), engine);
   await userEvent.selectOptions(form.getByLabelText("Credential source"), "operator_key");
   const group = form.getByRole("group", { name: "Organization key disclosures" });
   expect(group.querySelectorAll("li").length).toBe(6);
+  if (engine === "codex") {
+    expect(within(group).getByTestId("disclosure-redirect").textContent).toMatch(/beyond the allowlisted gateway.*Admin Test refuses redirects/);
+  }
+  expect(group.scrollWidth).toBeLessThanOrEqual(group.clientWidth + 1);
   const create = form.getByRole("button", { name: "Create shared provider" }) as HTMLButtonElement;
   expect(create.disabled).toBe(true);
   await userEvent.click(form.getByRole("checkbox", { name: /acknowledge/i }));

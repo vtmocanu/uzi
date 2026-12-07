@@ -157,7 +157,7 @@ func (q *queryTrace) mentionsOutside(needle, exceptPrefix string) bool {
 // and registers its cleanup (selections cleared first, since a selected definition cannot be deleted).
 func seedOperatorDefinition(t *testing.T, env codexTestEnv) uuid.UUID {
 	t.Helper()
-	p, err := env.q.InsertSharedOperatorModelProvider(env.ctx, "operator-"+uuid.NewString()[:8])
+	p, err := env.q.InsertSharedOperatorModelProvider(env.ctx, store.InsertSharedOperatorModelProviderParams{Name: "operator-" + uuid.NewString()[:8], Engine: "claude"})
 	if err != nil {
 		t.Fatalf("insert operator definition: %v", err)
 	}

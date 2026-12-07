@@ -486,7 +486,7 @@ func (q *Queries) GetOperatorBindingRevision(ctx context.Context, arg GetOperato
 }
 
 const getOperatorProviderForTest = `-- name: GetOperatorProviderForTest :one
-SELECT p.id, p.name, p.current_revision, p.retired_at,
+SELECT p.id, p.name, p.engine, p.current_revision, p.retired_at,
        r.protocol, r.base_url, r.auth_style, r.model_map,
        cust.id AS key_id, cust.key_rev AS key_rev, cust.disabled_at AS key_disabled_at
 FROM model_providers p
@@ -498,6 +498,7 @@ WHERE p.id = $1 AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_ke
 type GetOperatorProviderForTestRow struct {
 	ID              uuid.UUID          `json:"id"`
 	Name            string             `json:"name"`
+	Engine          string             `json:"engine"`
 	CurrentRevision int32              `json:"current_revision"`
 	RetiredAt       pgtype.Timestamptz `json:"retired_at"`
 	Protocol        string             `json:"protocol"`
@@ -518,6 +519,7 @@ func (q *Queries) GetOperatorProviderForTest(ctx context.Context, id uuid.UUID) 
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
+		&i.Engine,
 		&i.CurrentRevision,
 		&i.RetiredAt,
 		&i.Protocol,
@@ -916,7 +918,7 @@ LEFT JOIN model_provider_key_test_results t ON t.provider_id = p.id AND t.user_i
      AND t.revision = p.current_revision AND t.key_secret_id = k.id AND t.key_enablement_rev = k.enablement_rev
 WHERE p.id = $2
   AND (p.owner_user_id = $1::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
-       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND p.engine = 'claude' AND (p.operator_all_users
            OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = $1::uuid))))
 `
 
@@ -1232,9 +1234,14 @@ func (q *Queries) InsertSharedModelProvider(ctx context.Context, arg InsertShare
 
 const insertSharedOperatorModelProvider = `-- name: InsertSharedOperatorModelProvider :one
 INSERT INTO model_providers (owner_user_id, name, engine, current_revision, credential_mode, scope_owner_id)
-VALUES (NULL, $1, 'claude', 1, 'operator_key', '00000000-0000-0000-0000-000000000000'::uuid)
+VALUES (NULL, $1, $2, 1, 'operator_key', '00000000-0000-0000-0000-000000000000'::uuid)
 RETURNING id, owner_user_id, name, engine, current_revision, retired_at, created_at, credential_mode, scope_owner_id
 `
+
+type InsertSharedOperatorModelProviderParams struct {
+	Name   string `json:"name"`
+	Engine string `json:"engine"`
+}
 
 type InsertSharedOperatorModelProviderRow struct {
 	ID              uuid.UUID          `json:"id"`
@@ -1248,11 +1255,10 @@ type InsertSharedOperatorModelProviderRow struct {
 	ScopeOwnerID    uuid.UUID          `json:"scope_owner_id"`
 }
 
-// An organization-funded shared definition: NULL owner, operator-key mode, Claude only (the engine is a
-// literal here and model_providers_operator_engine_check enforces it), the nil shared scope. Its key is
-// held in model_provider_operator_keys. Authorized caller: the admin create path.
-func (q *Queries) InsertSharedOperatorModelProvider(ctx context.Context, name string) (InsertSharedOperatorModelProviderRow, error) {
-	row := q.db.QueryRow(ctx, insertSharedOperatorModelProvider, name)
+// An organization-funded shared definition: NULL owner, operator-key mode, the named engine, and the nil
+// shared scope. Its key is held in model_provider_operator_keys. Authorized caller: the admin create path.
+func (q *Queries) InsertSharedOperatorModelProvider(ctx context.Context, arg InsertSharedOperatorModelProviderParams) (InsertSharedOperatorModelProviderRow, error) {
+	row := q.db.QueryRow(ctx, insertSharedOperatorModelProvider, arg.Name, arg.Engine)
 	var i InsertSharedOperatorModelProviderRow
 	err := row.Scan(
 		&i.ID,
@@ -1381,7 +1387,7 @@ SELECT r.id AS run_id, p.name
 FROM runs r
 JOIN model_providers p ON p.id = r.model_provider_id
  AND (p.owner_user_id = r.user_id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
-       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND p.engine = 'claude' AND (p.operator_all_users
            OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = r.user_id))))
 WHERE r.id = ANY($1::uuid[])
 `
@@ -1532,7 +1538,7 @@ LEFT JOIN user_secrets k ON k.user_id = $1::uuid AND k.provider_id = p.id AND p.
 LEFT JOIN model_provider_key_test_results t ON t.provider_id = p.id AND t.user_id = $1::uuid
      AND t.revision = p.current_revision AND t.key_secret_id = k.id AND t.key_enablement_rev = k.enablement_rev
 WHERE (p.owner_user_id = $1::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
-       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND p.engine = 'claude' AND (p.operator_all_users
            OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = $1::uuid))))
 ORDER BY lower(p.name), p.id
 `
@@ -1939,7 +1945,7 @@ const lockProviderForSelect = `-- name: LockProviderForSelect :one
 SELECT p.id, p.current_revision, p.retired_at FROM model_providers p
 WHERE p.id = $1
   AND (p.owner_user_id = $2::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
-       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND p.engine = 'claude' AND (p.operator_all_users
            OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = $2::uuid))))
 FOR SHARE OF p
 `
@@ -2034,8 +2040,8 @@ type LockSelectedProviderForFreezeRow struct {
 // revoker's and the editor's FOR NO KEY UPDATE. It reads by IDENTITY, with no grant term: the caller's
 // selected provider id and scope pair for the frozen engine (Claude: claude_provider_id and
 // claude_provider_scope_id; Codex: codex_provider_id and codex_provider_scope_id), the engine checked, each
-// matched to id and scope_owner_id. The Codex part keeps the per-user-key admit set, since operator mode is
-// Claude only. A locking statement's own predicate is evaluated on its pre-wait snapshot, so the grant and
+// matched to id and scope_owner_id. The Codex part admits per-user keys only; Codex operator definitions are
+// staged for admins only. A locking statement's own predicate is evaluated on its pre-wait snapshot, so the grant and
 // key facts are NOT decided here: the caller re-reads them in a SEPARATE statement once the lock is held
 // (GetUserProviderSource, which reads not_granted for a denied operator selection). Locking by identity
 // is what lets a revoke that committed before this statement still take the lock and then be refused
@@ -2461,7 +2467,7 @@ type SetUserProviderSourceRow struct {
 // definition and never touches the Claude scope. Each branch accepts a definition of its own engine
 // that the caller may use: the Claude branch the caller's own, a shared per-user-key one or a granted
 // organization-funded one (the R5 (a) predicate above), the Codex branch only the caller's own or a shared
-// per-user-key one (operator mode is Claude only). A definition of the other engine is
+// per-user-key one (Codex operator definitions are admin-only in PRD #5028 M1). A definition of the other engine is
 // refused (no row). The composite foreign keys (users_claude_provider_fkey,
 // users_codex_provider_fkey) independently reject a definition the caller may not use. Usability is
 // checked by the caller, which holds the user's secret-mutation lock.

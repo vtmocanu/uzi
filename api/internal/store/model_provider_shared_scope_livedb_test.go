@@ -1015,7 +1015,7 @@ func TestSharedScopeImageOnlyRollbackLiveDB(t *testing.T) {
 	// (copied from base 9be56a40c above) see only per-user-key rows, so the old image can neither edit,
 	// delete, list, read nor lock the operator definition; the control definition shows the same
 	// statements do work for a per-user-key one.
-	op, err := q.InsertSharedOperatorModelProvider(ctx, "rollback-operator")
+	op, err := q.InsertSharedOperatorModelProvider(ctx, store.InsertSharedOperatorModelProviderParams{Name: "rollback-operator", Engine: "claude"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1273,7 +1273,7 @@ func TestSharedCatalogueRacesLiveDB(t *testing.T) {
 		}
 		var providerID uuid.UUID
 		if operator {
-			p, err := q.InsertSharedOperatorModelProvider(ctx, name)
+			p, err := q.InsertSharedOperatorModelProvider(ctx, store.InsertSharedOperatorModelProviderParams{Name: name, Engine: "claude"})
 			if err != nil {
 				return false, err
 			}
