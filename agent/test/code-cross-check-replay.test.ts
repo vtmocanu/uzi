@@ -677,6 +677,33 @@ test("the split snapshot is group-readable, never group-writable, and single-uid
   } finally { await p.cleanup(); }
 });
 
+test("the fixture root under a setgid parent is a private 0700 own-gid root, so single-uid modes stay exact", async (t) => {
+  // A setgid TMPDIR (agents keep temp files under the setgid .uzi/scratch) must not leak S_ISGID or a
+  // foreign group into the fixture, or the exact single-uid 0700 assertions above fail for the environment.
+  const setgid = await fs.mkdtemp(path.join(tc.root, "setgid-parent-"));
+  let tc2: TempCorpus | undefined;
+  try {
+    // With a supplementary group available, give the parent a foreign group so the own-gid assertion
+    // below proves the fixture root was re-owned rather than merely inheriting the process gid.
+    if (splitGid !== process.getgid!()) await fs.chown(setgid, -1, splitGid);
+    await fs.chmod(setgid, 0o2770);
+    const probe = await fs.mkdtemp(path.join(setgid, "probe-"));
+    if ((await modeOf(setgid) & 0o2000) === 0 || (await modeOf(probe) & 0o2000) === 0) {
+      t.skip("host does not propagate S_ISGID to new directories");
+      return;
+    }
+    tc2 = await buildTempCorpus({ parent: setgid });
+    assert.equal(path.dirname(tc2.root), setgid, "the fixture root must be created under the supplied parent");
+    assert.equal(await modeOf(tc2.root), 0o700);
+    assert.equal((await fs.lstat(tc2.root)).gid, process.getgid!());
+    const plain = await createReplayRunDir(await fs.mkdtemp(path.join(tc2.root, "rundir-")), single);
+    assert.equal(await modeOf(plain), 0o700);
+  } finally {
+    await tc2?.cleanup();
+    await fs.rm(setgid, { recursive: true, force: true });
+  }
+});
+
 test("under umask 002 the split snapshot still ends with no group write bit anywhere, root included", async () => {
   const run = await createReplayRunDir(await fs.mkdtemp(path.join(tc.root, "umask-")), split);
   const previous = process.umask(0o002);
