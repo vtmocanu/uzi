@@ -16,10 +16,11 @@
 // named grants. The admin routes mirror the server: default-deny (no recipients), idempotent grant
 // PUT and DELETE (a PUT of an existing grant is accepted even at the cap), a 404 user_not_found for
 // a user not on the roster, a 409 provider_grant_cap_reached for a new grant at the cap, a 409
-// provider_not_operator_key for a per-user definition, and writes still allowed after retire.
+// provider_not_operator_key for a per-user definition. Staged Codex definitions allow cleanup
+// but refuse named grant PUT and all-users enablement (PRD #5028 M1).
 //
-// Recipient side (PRD #4540 R7): the demo user's list also carries every operator definition they
-// are granted (all users, or a named grant), retired or keyless included, with has_key / key_enabled
+// Recipient side (PRD #4540 R7): the demo user's list also carries every Claude operator definition
+// they are granted (all users, or a named grant), retired or keyless included, with has_key / key_enabled
 // projecting the organization key and probe null. The four user key and Test routes answer 409
 // provider_key_managed_by_organization for a granted definition and the unknown-id 404 otherwise.
 // Selecting one as the Claude source applies the usual usability check; an ungranted one is a 404.
@@ -107,8 +108,9 @@ function failPlain(status: number, message: string): never {
   throw new ApiError(status, message, { error: message });
 }
 
-// granted: the demo user is a recipient of operator definition `o` (all users, or a named grant).
 function granted(o: MockOperatorProvider): boolean {
+  // A staged Codex definition stays opaque even if its grant state was seeded.
+  if (o.def.engine !== "claude") return false;
   const r = recipientsOf(o.def.id);
   return r.allUsers || r.grants.has(requireSession().id);
 }
@@ -193,6 +195,12 @@ function operatorFor(id: string): MockOperatorProvider {
   if (o) return o;
   shared(id);
   return fail(409, "provider_not_operator_key", "the definition is not organization-funded: recipients attach their own key to it");
+}
+
+function refuseStagedRecipients(o: MockOperatorProvider): void {
+  if (o.def.engine === "codex") {
+    fail(409, "codex_operator_grants_unavailable", "organization-funded Codex providers cannot grant recipient access yet");
+  }
 }
 
 function operatorView(o: MockOperatorProvider): AdminSharedProvider {
@@ -385,7 +393,7 @@ export const providersApi = {
       codexProviderId = null;
       return delay({ codex_provider_id: null });
     }
-    // Operator mode is Claude only: an organization-funded definition is never a Codex source.
+    // Staged organization-funded definitions cannot be selected as a Codex source.
     if (findOperator(providerId)) notFound();
     const p = find(providerId);
     if (p.engine !== "codex") fail(404, "provider_not_found", "provider not found");
@@ -428,8 +436,8 @@ export const providersApi = {
     if (providers.filter(isShared).length + operators.length >= SHARED_CAP) {
       fail(409, "provider_limit_reached", "shared provider limit reached (50 definitions, retired ones included)");
     }
+    const protocol = engine === "codex" ? "openai_responses" : "anthropic_messages";
     if (input.credential_mode === "operator_key") {
-      if (engine !== "claude") fail(400, "invalid_provider", "an organization key is available for Claude only");
       if (input.acknowledge_recipient_trust !== true) {
         fail(400, "invalid_provider", "acknowledge_recipient_trust must be true for an organization-key definition");
       }
@@ -440,7 +448,7 @@ export const providersApi = {
           engine,
           retired: false,
           current_revision: 1,
-          protocol: "anthropic_messages",
+          protocol,
           base_url: input.base_url,
           auth_style: input.auth_style,
           model_map: input.model_map,
@@ -457,7 +465,7 @@ export const providersApi = {
       engine,
       retired: false,
       current_revision: 1,
-      protocol: engine === "codex" ? "openai_responses" : "anthropic_messages",
+      protocol,
       base_url: input.base_url,
       auth_style: input.auth_style,
       model_map: input.model_map,
@@ -596,7 +604,7 @@ export const providersApi = {
   },
   adminPutProviderGrant: async (id: string, userId: string) => {
     requireAdmin();
-    operatorFor(id);
+    refuseStagedRecipients(operatorFor(id));
     if (!users.some((u) => u.id === userId)) fail(404, "user_not_found", "user not found");
     const r = recipientsOf(id);
     if (!r.grants.has(userId)) {
@@ -616,7 +624,8 @@ export const providersApi = {
   },
   adminSetProviderAllUsers: async (id: string, enabled: boolean) => {
     requireAdmin();
-    operatorFor(id);
+    const o = operatorFor(id);
+    if (enabled) refuseStagedRecipients(o);
     recipientsOf(id).allUsers = enabled;
     return delay(null);
   },

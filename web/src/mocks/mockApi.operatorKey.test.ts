@@ -36,10 +36,20 @@ async function load() {
 const OP = "prov-operator-org";
 const GW = "https://gateway.example.com/v1";
 const MAP = { haiku: { model: "org-small" } };
+const CODEX_ORG = {
+  engine: "codex",
+  name: "codex-org",
+  base_url: GW,
+  auth_style: "bearer",
+  model_map: { default: { model: "org-code" } },
+  credential_mode: "operator_key",
+  acknowledge_recipient_trust: true,
+} as const;
 
 beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }));
 afterEach(() => {
   vi.useRealTimers();
+  vi.doUnmock("./data");
   window.localStorage.clear();
 });
 
@@ -67,18 +77,36 @@ describe("mock organization-funded definitions", () => {
     expect(perUser.operator_key).toBeUndefined();
   });
 
-  it("creates an operator definition only for Claude with the acknowledgment", async () => {
+  it("creates a Claude operator definition with the acknowledgment", async () => {
     const api = await load();
     const base = { name: "new-org", base_url: GW, auth_style: "bearer" as const, model_map: MAP };
     await expect(api.adminCreateSharedProvider({ ...base, engine: "claude", credential_mode: "operator_key" })).rejects.toMatchObject({ status: 400 });
-    await expect(
-      api.adminCreateSharedProvider({ ...base, engine: "codex", model_map: { default: { model: "m" } }, credential_mode: "operator_key", acknowledge_recipient_trust: true }),
-    ).rejects.toMatchObject({ status: 400 });
     const { provider } = await api.adminCreateSharedProvider({ ...base, engine: "claude", credential_mode: "operator_key", acknowledge_recipient_trust: true });
     expect(provider.credential_mode).toBe("operator_key");
     expect(provider.operator_key).toMatchObject({ present: false, enabled: false });
     expect((await api.listProviders()).providers.map((p) => p.id)).not.toContain(provider.id);
     await expect(api.adminCreateSharedProvider({ ...base, engine: "claude" })).rejects.toMatchObject({ status: 409, body: { reason: "provider_name_taken" } });
+  });
+
+  it("stages and tests a Codex organization key with Responses, Bearer and acknowledgment", async () => {
+    const api = await load();
+    for (const invalid of [
+      { ...CODEX_ORG, acknowledge_recipient_trust: undefined },
+      { ...CODEX_ORG, acknowledge_recipient_trust: false },
+      { ...CODEX_ORG, auth_style: "x_api_key" as const },
+    ]) {
+      await expect(api.adminCreateSharedProvider(invalid)).rejects.toMatchObject({ status: 400, body: { reason: "invalid_provider" } });
+    }
+    const { provider } = await api.adminCreateSharedProvider(CODEX_ORG);
+    expect(provider).toMatchObject({
+      engine: "codex", protocol: "openai_responses", auth_style: "bearer", model_map: CODEX_ORG.model_map,
+      credential_mode: "operator_key", operator_key: { present: false, enabled: false },
+    });
+    await api.adminPutOperatorKey(provider.id, "organization-key");
+    await expect(api.adminTestOperatorKey(provider.id)).resolves.toMatchObject({
+      probe: { auth_result: "ok", tool_result: "passed" },
+    });
+    expect((await api.listProviders()).providers.map((p) => p.id)).not.toContain(provider.id);
   });
 
   it("sets, disables, tests and deletes the key through the admin routes", async () => {
@@ -161,6 +189,49 @@ describe("mock recipient grants", () => {
     await expect(api.adminListProviderGrants(provider.id)).resolves.toEqual({ operator_all_users: false, named_grant_count: 0, grants: [], next_cursor: null });
     const perUser = (await api.adminListSharedProviders()).providers.find((p) => p.id === "prov-shared-platform")!;
     expect(perUser).toMatchObject({ operator_all_users: false, named_grant_count: 0 });
+  });
+
+  it("refuses Codex grant writes with the fixed reason and allows cleanup", async () => {
+    vi.doMock("./data", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("./data")>();
+      const seed = actual.mockOperatorProviders.find((o) => o.def.id === OP)!;
+      return {
+        ...actual,
+        mockOperatorProviders: [{ ...seed, def: { ...seed.def, engine: "codex", protocol: "openai_responses", model_map: CODEX_ORG.model_map } }],
+      };
+    });
+    const api = await load();
+    const page = await api.adminListProviderGrants(OP);
+    expect(page.grants).toEqual([{ user_id: "u-mira" }]);
+    const refusal = { status: 409, body: { reason: "codex_operator_grants_unavailable" } };
+    await expect(api.adminPutProviderGrant(OP, "u-admin")).rejects.toMatchObject(refusal);
+    await expect(api.adminPutProviderGrant(OP, "u-mira")).rejects.toMatchObject(refusal);
+    await expect(api.adminSetProviderAllUsers(OP, true)).rejects.toMatchObject(refusal);
+    await expect(api.adminListProviderGrants(OP)).resolves.toEqual(page);
+
+    const { state } = await import("./store");
+    const { mockUsers } = await import("./data");
+    const admin = state.session;
+    state.session = { ...mockUsers.find((u) => u.id === "u-mira")! };
+    expect((await api.listProviders()).providers.map((p) => p.id)).not.toContain(OP);
+    for (const call of [
+      (id: string) => api.putProviderKey(id, "unused-key"),
+      (id: string) => api.setProviderKeyEnabled(id, false),
+      (id: string) => api.deleteProviderKey(id),
+      (id: string) => api.testProvider(id),
+      (id: string) => api.setClaudeProviderSource(id),
+      (id: string) => api.setCodexProviderSource(id),
+    ]) {
+      const unknown = await call("unknown-provider").catch((err) => err);
+      expect(unknown).toMatchObject({ status: 404, body: { error: "provider not found" } });
+      await expect(call(OP)).rejects.toMatchObject({ status: unknown.status, body: unknown.body });
+    }
+
+    state.session = admin;
+    await expect(api.adminSetProviderAllUsers(OP, false)).resolves.toBeNull();
+    await expect(api.adminRevokeProviderRecipients(OP)).resolves.toEqual({ named_grants_removed: 1 });
+    await expect(api.adminDeleteProviderGrant(OP, "u-mira")).resolves.toBeNull();
+    await expect(api.adminListProviderGrants(OP)).resolves.toEqual({ operator_all_users: false, named_grant_count: 0, grants: [], next_cursor: null });
   });
 
   it("adds and removes grants idempotently and pages them by user id", async () => {
@@ -253,7 +324,7 @@ describe("mock recipient view", () => {
     // Still not the caller's own provider: the owner routes stay 404.
     await expect(api.patchProvider(OP, { name: "x" })).rejects.toMatchObject({ status: 404 });
     await expect(api.deleteProvider(OP)).rejects.toMatchObject({ status: 404 });
-    // Operator mode is Claude only.
+    // A Claude definition cannot be selected as the Codex source.
     await expect(api.setCodexProviderSource(OP)).rejects.toMatchObject({ status: 404 });
     await expect(api.setClaudeProviderSource(OP)).resolves.toEqual({ claude_provider_id: OP });
     expect((await api.adminListSharedProviders()).providers.find((p) => p.id === OP)!.selected_user_count).toBe(1);

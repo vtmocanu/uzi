@@ -378,7 +378,8 @@ Your **Codex source** decides which credential your Codex runs use. It is separa
 Claude source: each engine has its own selection. Unset (the default), Codex runs use your Codex
 login or OpenAI key exactly as before. Set to a provider, they use that gateway and key only. No
 Codex subscription login (`codex_auth`) and no OpenAI vendor key is forwarded, and a run never
-falls back to one.
+falls back to one. In #5028 M1, you can select personal and per-user-key shared Codex
+providers. [Organization-funded Codex definitions](#organization-key) are staged for admin Test.
 
 ```sh
 uzi provider create --engine codex --name code-gw \
@@ -594,7 +595,7 @@ results.
 
 In the web app, **Admin → Shared providers** (admin only). Create a definition (engine, name, one of
 the allowed base URLs, auth style, model map; a per-user-key definition has no key, and an
-[organization-funded](#organization-key) Claude definition gets its key afterwards), edit its name and model map, retire it,
+[organization-funded](#organization-key) definition gets its key afterwards), edit its name and model map, retire it,
 or delete it. **The engine is chosen at creation**: Claude is the default and Codex the alternative.
 A Codex definition uses `openai_responses` with Bearer auth and needs a `default` model slot. When a
 create request omits the protocol, it defaults to `anthropic_messages` for Claude and
@@ -608,8 +609,8 @@ definitions can exist, retired ones included. Every change writes a structured `
 line with the actor and provider ids (never a key). All writes are browser-only (cookie and CSRF), and
 a `uza_` token returns 401 on them.
 
-**Codex redirect exposure.** The admin controls the base URL of a shared Codex definition, and that URL
-receives every recipient's key as a Bearer token on every request. The pinned Codex runtime follows
+**Per-user-key Codex redirect exposure.** The admin controls the base URL of the shared
+definition. That URL receives each user's key as a Bearer token on their requests. The pinned Codex runtime follows
 redirects and can forward request bodies and the Bearer header beyond the approved URL, and the
 allowlist is admission control, not confinement to that host (see the Codex warning at the top of
 this page). Share only a gateway you trust not to redirect; the create form says so. A mistake here
@@ -617,26 +618,30 @@ exposes every recipient who attached a key, not one user.
 
 ### Organization key
 
-A **Claude** shared definition can instead be **organization-funded**: its one credential is a key
-the admin sets, not a key each user attaches. Only the users an admin explicitly grants can use it,
-and by default nobody can: a new definition has no recipients. A recipient's runs receive the
-organization key in the same way a personal key reaches a run, and never a vendor Anthropic token or
-a personal key. The key is also spent by the admin's own Test. Nothing here changes how per-user-key
-definitions work. This is Claude only; a Codex definition is always per-user-key.
+An admin can stage an **organization-funded** shared definition for either Claude or Codex. The
+admin sets one key for the definition and can verify it with admin **Test**. New definitions start
+with no recipients. For Claude, an explicit grant lets a user select the definition as their
+Claude source and run with the organization key as their sole model credential. In #5028 M1,
+Codex is admin-only: users cannot see it, select it, bind work to it or receive its key, even
+if a grant is present in the database. Recipient use on Codex runs, judges and cross-checks is
+planned for M2, and Codex evals for M3. See [PRD #5028](../prds/5028-codex-organization-funded-provider-keys.md).
 
-- **Create.** In **Admin → Shared providers**, choose the organization-key option when creating a
-  Claude definition (the option is not offered for Codex; the API refuses it with a 400). The
-  create form shows a recipient-trust warning and the **Create shared provider** button stays disabled until you acknowledge it
-  (`acknowledge_recipient_trust: true` in the API; a request without it is refused with a 400).
-  The warning says that:
-  - recipients who are later granted the key can copy it, so rotating it at the gateway is the only
-    revocation;
-  - a redirecting gateway can forward request bodies and the key, with differences by auth style
-    (Bearer is recommended);
-  - product-token jobs can spend the key;
-  - a shared gateway identity can expose recipients' work to one another;
-  - rotating `UZI_SECRET_KEY` invalidates the stored key, which must then be set again;
-  - use is limited to authorized users.
+- **Create.** In **Admin → Shared providers**, choose the engine and organization-key mode.
+  Codex requires the OpenAI Responses protocol (`openai_responses`), Bearer auth and a
+  `default` model slot. Creation requires the recipient-trust acknowledgment
+  (`credential_mode: "operator_key"` and `acknowledge_recipient_trust: true` on
+  `POST /api/admin/providers`; a missing or false acknowledgment returns 400).
+  Granting runtime access lets recipients and code in their runs copy the key. Rotate it
+  at the gateway to invalidate copies. A shared gateway identity can expose recipients'
+  work to each other. Limit use to authorized users and set the key again after rotating
+  `UZI_SECRET_KEY`.
+  - **Claude.** A redirecting gateway can forward request bodies and the key, with
+    differences by auth style. Bearer is recommended. Product-token jobs can spend the key
+    as the granted user.
+  - **Codex.** The pinned Codex runtime can forward request bodies and may forward the
+    Bearer key beyond the allowlisted gateway when it follows redirects. The allowlist
+    controls where requests start. Admin **Test** refuses redirects. The runtime risk applies
+    to future Codex recipient use ([D2 and D3](../prds/5028-codex-organization-funded-provider-keys.md#owner-decisions-and-residuals)).
 - **The mode is fixed.** `credential_mode` (`per_user_key`, the default, or `operator_key`) cannot be
   changed afterwards: a PATCH naming it is refused. To switch, create a new definition.
 - **The key.** It is sealed with the instance key (`UZI_SECRET_KEY`) with the definition's id bound
@@ -652,10 +657,11 @@ definitions work. This is Claude only; a Codex definition is always per-user-key
   | Delete | `DELETE /api/admin/providers/{id}/key` | Removes the key and its Test result. |
 
   A key route on a per-user-key definition returns 409; on a personal or unknown id it returns 404.
-- **Test.** **Test** (`POST /api/admin/providers/{id}/test`) decrypts the key and sends one probe to
-  the definition's allowlisted gateway. It refuses before any outbound request (409) when the
-  definition is retired, has no key or has a disabled key, and refuses a base URL that is no longer on
-  the allowlist. The probe follows no redirects. Just before dialling it re-checks that the
+- **Test.** **Test** (`POST /api/admin/providers/{id}/test`) decrypts the key and probes the
+  definition's allowlisted gateway. For Codex it sends Responses requests to
+  `<base_url>/responses` with Bearer auth and the `default` model. It refuses before any outbound
+  request (409) when the definition is retired, has no key or has a disabled key, and refuses a base
+  URL that is no longer on the allowlist. The probe follows no redirects. Just before dialling it re-checks that the
   definition, its model map and its key have not changed, and refuses with 409 if they have. The
   result (auth and tool outcome, time) is stored for the current definition and key only, so editing
   the model map, replacing, disabling, enabling or deleting the key, or retiring the definition
@@ -688,7 +694,7 @@ definitions work. This is Claude only; a Codex definition is always per-user-key
 
 #### Recipients (admin)
 
-In **Admin → Shared providers**, an organization-funded row has a recipients panel: an **All users**
+For **Claude**, the recipients panel in **Admin → Shared providers** has an **All users**
 switch, a list of named users with a **Remove** button each, a user picker (**Grant access to a user**)
 and **Revoke all recipients**. A new definition has no recipients, so nobody can use it until you
 grant access. Access is the union of the two groups: a user can use the definition if all users is on
@@ -707,7 +713,13 @@ A recipient route on a per-user-key definition returns 409 `provider_not_operato
 unknown definition 404. Writes stay allowed on a retired definition, so access can still be removed
 after a retire. Bodies with unknown fields are refused.
 
+For **Codex**, the M1 admin API returns 409 `codex_operator_grants_unavailable` for **Grant** and for
+turning **All users** on. Listing recipients, removing a named grant, turning **All users**
+off and revoking all recipients remain available for cleanup.
+
 #### What a recipient sees
+
+These steps apply to Claude.
 
 - **The definition.** A granted user sees it in Settings under **Custom providers** with an
   **Organization key** badge (and a `credential_mode` of `operator_key` in `uzi provider list --json`), selects
@@ -739,8 +751,9 @@ after a retire. Bodies with unknown fields are refused.
 
 #### Revocation and holds
 
-A revoke or rotation takes effect at a run's **next claim**. A claim already delivered keeps its
-authority until the run ends: cancel a run for an immediate stop. A claim decides twice, once before
+For a run bound to a Claude organization key, a revoke or rotation takes effect at its **next claim**.
+A claim already delivered keeps its authority until the run ends. Cancel a run for an immediate
+stop. A claim decides twice, once before
 it opens the key (a denial there opens nothing) and again after the open and before delivery (a revoke
 or key change committed in between delivers nothing), so a recipient never receives a key the
 decision refused. A change committed after the final decision applies to the next claim. The checks run in
@@ -786,6 +799,9 @@ this order: the frozen key or revision changed (`provider_binding_stale`), then 
 
 #### Stop access in an incident
 
+The runtime effects below apply to Claude. For a staged Codex definition, disabling or deleting
+its key stops subsequent admin Tests with that key.
+
 | Goal | Do | Effect |
 |---|---|---|
 | Stop everyone | Disable or delete the organization key | Takes effect at each run's next claim; bound runs that have not claimed go `provider_binding_stale`. Available after a retire. |
@@ -799,26 +815,30 @@ Each admin control is labelled with its effect.
 
 These are accepted by the deploying organization; they are not promises of per-user isolation.
 
-- **Recipients can copy the key.** A granted user, and code in their runs, receives the key. Revoking,
-  disabling or deleting in uzi stops it reaching later claims and cannot take a copy back. Rotate the
-  key at the gateway and set per-key spend limits there. Keeping the key off workers would need a
-  future proxy that is not part of this feature.
-- **Redirects.** A redirecting gateway can resend a selecting user's request body to the redirect
-  destination, can send the key to another path on the same host, and under `x_api_key` can send it to
-  another host. Bearer auth is recommended, not required. The allowlist controls where requests start,
-  not where redirects go; the admin Test refuses redirects.
-- **Product-token jobs** may spend the key as the granted user (see above).
+- **Recipients can copy the key.** A granted user and code in their runs can copy a key delivered
+  to a worker. This applies to Claude now and to future Codex recipient use. Revoking, disabling
+  or deleting in uzi stops delivery to later claims. Rotate the key at the gateway to invalidate
+  copies and set per-key spend limits there.
+- **Claude runtime redirects.** A redirecting gateway can resend a selecting user's request body
+  to the redirect destination and send the key to another path on the same host. With `x_api_key`
+  it can also send the key to another host. Bearer auth is recommended.
+- **Codex runtime redirects.** For future recipient use, the pinned runtime can forward the request
+  body and may forward the Bearer key beyond the allowlisted gateway. Admin **Test** refuses
+  redirects on both engines.
+- **Claude product-token jobs** may spend the key as the granted user (see above).
 - **A shared identity at the gateway.** One key serves every recipient, so stored requests, logs or batches at
   the gateway may expose one recipient's work to another.
 - **Instance custody.** The key is sealed under `UZI_SECRET_KEY`; rotating that invalidates it.
-- **Revocation is at the next claim**, not instant. A delivered claim keeps its key until it ends.
+- **Claude revocation is at the next claim.** A delivered claim keeps its key until it ends.
 - **No spend budget in uzi.** Use gateway-side limits.
 
 - **Authorized users only.** Use of the key is restricted to the deploying organization's authorized users.
 - **Boundaries.** The key is sealed under the instance key, not a user vault, so anyone who holds
   `UZI_SECRET_KEY` and database access can decrypt it ([vault threat model](./vault-threat-model.md)).
-  Rotating `UZI_SECRET_KEY` makes it unreadable; set it again after a rotation. An image-only rollback
-  to a release from before organization-funded definitions (before PR #4783) hides these definitions
+  Rotating `UZI_SECRET_KEY` makes it unreadable. Set it again after a rotation. For Codex M1, follow
+  [Before rolling back an image (staged Codex organization keys)](#before-rolling-back-an-image-staged-codex-organization-keys).
+  For Claude, an image-only rollback to a release from before organization-funded definitions
+  (before PR #4783) hides these definitions
   from that release's checks, so its 50-definition count can let the combined catalogue exceed 50. A
   later release lists and counts them. Their names also stay reserved: a pre-#4783 release refuses
   a new or renamed shared provider that reuses one (409 `provider_name_taken`) although its list does
@@ -834,6 +854,41 @@ are the read-only terminal view and need an admin-read token; they show each def
 whether an organization key is set, never key material, and `get` also shows whether all users is on and the
 number of named grants. Design and the lock and rollback
 details: [ADR-4324](../adr/4324-admin-shared-providers.md).
+
+#### Before rolling back an image (staged Codex organization keys)
+
+Before rolling back to a release that predates #5028 M1, require zero Codex
+organization-funded definitions. The chart's singleton API uses `Recreate` to
+avoid overlap between old and new API versions. Keep the API stopped throughout
+the check and image replacement.
+
+1. **Drain or cancel affected work** while the staged API is still running.
+2. **Stop the API.** On Kubernetes, set `api.replicaCount: 0` in the authoritative
+   GitOps source, sync it and wait until there are zero API pods. On Compose,
+   stop the `api` service and confirm it is stopped.
+3. **Run this read-only check** with `psql` against the API's primary database.
+   Proceed only if the query succeeds and returns zero rows.
+
+   ```sql
+   BEGIN READ ONLY;
+   SELECT id FROM model_providers WHERE engine = 'codex' AND credential_mode = 'operator_key';
+   ROLLBACK;
+   ```
+
+4. **If the check returns rows,** bring back the staged API and delete each
+   listed definition through the admin deletion route (`DELETE /api/admin/providers/{id}`).
+   Clear any source selection that blocks deletion. Retirement leaves the
+   definition row in place. Drain or cancel any affected work, stop the API
+   again and repeat the check.
+5. **With zero rows,** keep the API stopped for any schema downgrade and image
+   replacement. In GitOps, pin the older chart version and API image and apply
+   them with `api.replicaCount: 0`. On Compose, pin the older API image and
+   prepare the replacement without starting the service. Confirm the API is
+   still stopped before image replacement and again before restoring replicas
+   or starting the service. If the API came back during the procedure, stop it and start
+   again from step 2, including the database check. Restore replicas or start
+   the service only after the older version is pinned and the stopped-API
+   check is clean.
 
 #### Before rolling back an image (organization-funded evals)
 
