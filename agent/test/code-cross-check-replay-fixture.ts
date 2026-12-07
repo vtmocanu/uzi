@@ -8,6 +8,7 @@ import {
   CORPUS_DIR, CREDENTIAL_MODE, READER_IMPLEMENTATION, REPLAY_DIFF_ARGS, replayGit, replayIdentityEnv,
 } from "../src/code-cross-check-replay.js";
 import { REPLAY_PROFILES } from "../src/code-cross-check-replay-profiles.js";
+import { makeScratchRoot } from "./fixture-repo.js";
 
 export interface TempCorpus {
   root: string;
@@ -36,9 +37,12 @@ const baseFiles = {
 const prefixClient = "// feature: batching\n" + baseFiles["src/client.ts"];
 const squashClient = prefixClient.replace("const limit = 10;", "const limit = items.length;");
 
-/** `symlinks` maps a tracked path to its link target; the links exist in the base tree and so in every case. */
-export async function buildTempCorpus(opts: { symlinks?: Record<string, string> } = {}): Promise<TempCorpus> {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "replay-fixture-"));
+/** `symlinks` maps a tracked path to its link target; the links exist in the base tree and so in every case.
+ * `parent` (default os.tmpdir()) holds the root. The root is a private, own-uid/gid 0700 scratch root,
+ * so a setgid TMPDIR (e.g. under .uzi/scratch) never lends descendants its group or setgid bit and the
+ * exact-mode assertions downstream see the modes production creates. */
+export async function buildTempCorpus(opts: { symlinks?: Record<string, string>; parent?: string } = {}): Promise<TempCorpus> {
+  const root = makeScratchRoot("replay-fixture-", opts.parent ?? os.tmpdir());
   const checkout = path.join(root, "checkout");
   await fs.mkdir(checkout);
   await replayGit(["init", "-q"], { cwd: checkout });
