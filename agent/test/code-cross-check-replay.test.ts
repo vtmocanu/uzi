@@ -683,6 +683,9 @@ test("the fixture root under a setgid parent is a private 0700 own-gid root, so 
   const setgid = await fs.mkdtemp(path.join(tc.root, "setgid-parent-"));
   let tc2: TempCorpus | undefined;
   try {
+    // With a supplementary group available, give the parent a foreign group so the own-gid assertion
+    // below proves the fixture root was re-owned rather than merely inheriting the process gid.
+    if (splitGid !== process.getgid!()) await fs.chown(setgid, -1, splitGid);
     await fs.chmod(setgid, 0o2770);
     const probe = await fs.mkdtemp(path.join(setgid, "probe-"));
     if ((await modeOf(setgid) & 0o2000) === 0 || (await modeOf(probe) & 0o2000) === 0) {
