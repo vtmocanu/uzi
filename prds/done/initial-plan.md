@@ -4,7 +4,7 @@ This project will be an AI dark factory.
 
 We want best practice level of implementation. Some stuff we can defer for later.
 
-for agents lets see how coder is able to do docker and kind in k8s pods - maybe we replicate or steal ideas, look also at the k8s/coder gitlab repo
+for agents let's see how coder is able to do docker and kind in k8s pods - maybe we replicate or steal ideas, look also at the k8s/coder gitlab repo
 
 the initial MVP will be local laptop demo, docker-compose.
 it will have a psql DB si persistent storage
@@ -66,7 +66,7 @@ scan for command not found and report them somewhere so we can see what tools we
 - cli to interact with running sessions, see them + chat with them
 - maybe have a label in glab and agents auto start working on issues? how would it work? by using the agent from the user which created the label?
 - dark/light theme with autodetect
-- have AI agent - u can chat with UZI - it can see its code and create issues for itself (local webui agent uses each user oauth token)
+- have AI agent - u can chat with UZI - it can see its code and create issues for itself (local webui agent uses each user's oauth token)
 - we should be able to create a PRD with the AI agent from web so it should create an issue/prd we should be able to spin up agents to review prd before submission - all from webui
 - gitlab integration - with later forgejo support
 - enable/disable registration for users
