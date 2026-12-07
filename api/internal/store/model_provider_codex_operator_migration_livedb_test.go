@@ -1,9 +1,11 @@
 package store_test
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -21,6 +23,23 @@ func TestCodexOperatorMigrationRoundTripLiveDB(t *testing.T) {
 		t.Helper()
 		return scalar[bool](ctx, t, pool, `SELECT EXISTS (SELECT 1 FROM pg_constraint
 			WHERE conrelid = 'model_providers'::regclass AND conname = $1 AND convalidated)`, constraint)
+	}
+	rollbackBlockers := func() []uuid.UUID {
+		t.Helper()
+		tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		rows, err := tx.Query(ctx, `SELECT id FROM model_providers WHERE engine = 'codex' AND credential_mode = 'operator_key'`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids
 	}
 	up := func() {
 		t.Helper()
@@ -40,11 +59,18 @@ func TestCodexOperatorMigrationRoundTripLiveDB(t *testing.T) {
 	if head := appliedVersion(ctx, t, pool); head != m.version {
 		t.Errorf("refused Down left head %d, want %d", head, m.version)
 	}
-	if n := scalar[int](ctx, t, pool, `SELECT count(*) FROM model_providers WHERE id = $1 AND engine = 'codex' AND credential_mode = 'operator_key'`, codex); n != 1 {
-		t.Errorf("refused Down left %d Codex operator definitions, want 1", n)
+	if scalar[bool](ctx, t, pool, `SELECT EXISTS (SELECT 1 FROM pg_constraint
+		WHERE conrelid = 'model_providers'::regclass AND conname = $1)`, constraint) {
+		t.Error("refused Down restored the operator engine constraint")
+	}
+	if ids := rollbackBlockers(); !slices.Equal(ids, []uuid.UUID{codex}) {
+		t.Errorf("rollback query after refused Down = %v, want only %v", ids, codex)
 	}
 
 	mustExec(ctx, t, pool, `DELETE FROM model_providers WHERE id = $1`, codex)
+	if ids := rollbackBlockers(); len(ids) != 0 {
+		t.Errorf("rollback query after deleting the Codex definition = %v, want no rows", ids)
+	}
 	if err := store.MigrateDownTo(ctx, dsn, m.predecessor); err != nil {
 		t.Fatal(err)
 	}
