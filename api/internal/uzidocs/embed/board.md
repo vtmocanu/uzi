@@ -385,11 +385,11 @@ don't want to wait.
 ### First import after enabling a repo
 
 Turning a repo on (the web **Enable** button, `PUT /api/repos/<id>`, or
-`uzi server setup`) returns as soon as the enable is saved. The guardrail
+`/server setup`) returns as soon as the enable is saved. The guardrail
 checks and the creation of the column labels still run before it returns, and
 a failure there refuses the enable. The first import of the repo's issues does
 not: uzi's background poller runs it right after a web or API enable (after
-`uzi server setup`, on the poller's next pass), so a large repo no longer
+`/server setup`, on the poller's next pass), so a large repo no longer
 holds the request open. Until it finishes, the board shows a banner and keeps
 showing any cards it already has:
 

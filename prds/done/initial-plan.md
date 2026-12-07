@@ -1,4 +1,4 @@
-This project will be a AI dark factory.
+This project will be an AI dark factory.
 
 1. <https://github.com/coder/coder> - for agents/VM to see how they provision
 
@@ -22,7 +22,7 @@ Each user will have its own client, first it will be a container/pod then probab
 Each user will have to create its own Gitlab UZI bot user - create a procedure with glab ? / script?
 Each user must add its bot to the gitlab projects he/she wishes to.
 We should display only issues with PRD label and also sanity check that they include a link to the PRD, as our agents will work on those PRDs.
-Each users agent will need an anthropic oauth token - do a doc on how this can be obtained. Each user can store it's secret in the webui and we store it in DB. We should be able to encrypt it in DB.
+Each user's agent will need an anthropic oauth token - do a doc on how this can be obtained. Each user can store its secret in the webui and we store it in DB. We should be able to encrypt it in DB.
 
 Connection server/agent should be encrypted.
 Admin users should be able to see all agents status, if they are connected to server or not. Each user can see its own agent if it is connected or not.
@@ -44,11 +44,11 @@ always verify that our agents only have the rights to create MR, nothing else in
 for encryption - maybe/can we store/encrypt each users/agents secrets with the password of its user? so nobody can decode them?
 a real trade-off worth discussing before it lands in a PRD (agents can't decrypt secrets while you're logged out — breaks background agents). - to be discussed
 
-can uzi verify the glpat does not have more permissions than needed for a MR? for each repo? when we save it? and afterwards?
+can uzi verify the glpat does not have more permissions than needed for an MR? for each repo? when we save it? and afterwards?
 
 adaptive/responsive width so it works on mobile and larger screens
 
-integration with gitlab to check and display CI status, if it is broken spin up an agent to review what happened and if it can fix it - if the code was bad => uzi verifies it's work
+integration with gitlab to check and display CI status, if it is broken spin up an agent to review what happened and if it can fix it - if the code was bad => uzi verifies its work
 
 we should allow registration only from @example.com email addresses - configurable
 can we use agent teams? in sdk? (regardless we should keep a reviewer step/stage)
@@ -62,11 +62,11 @@ scan for command not found and report them somewhere so we can see what tools we
 ## later stuff
 
 - loop/hang detection - if something is taking too long flag it ( in ui and on slack ) or if it seems stuck for too long
-- self improvement - we should have a general token for AI and that is used for a configurable (2day default) scheduled job, that can be enabled from admin settings, every run should spin up a team to identify an improvement (either bug or new feature) and create a MR for it, if a selfimprovement already exists then it should reuse the existing one so everything is tested together
+- self improvement - we should have a general token for AI and that is used for a configurable (2day default) scheduled job, that can be enabled from admin settings, every run should spin up a team to identify an improvement (either bug or new feature) and create an MR for it, if a selfimprovement already exists then it should reuse the existing one so everything is tested together
 - cli to interact with running sessions, see them + chat with them
 - maybe have a label in glab and agents auto start working on issues? how would it work? by using the agent from the user which created the label?
 - dark/light theme with autodetect
-- have AI agent - u can chat with UZI - it can see it's code and create issues for itself (local webui agent uses each user aouth token)
+- have AI agent - u can chat with UZI - it can see its code and create issues for itself (local webui agent uses each user oauth token)
 - we should be able to create a PRD with the AI agent from web so it should create an issue/prd we should be able to spin up agents to review prd before submission - all from webui
 - gitlab integration - with later forgejo support
 - enable/disable registration for users
@@ -76,14 +76,14 @@ scan for command not found and report them somewhere so we can see what tools we
 - ios client
 - slack notifications - if an agent needs human input / when issues transition from one state to other.
 - have a catalog for agents (each user builds/defines its own agent with the tools needed by him/she - one might need node tools, other might need java tools, etc)
-- agents should be able to injects secrets - to connect to other resources, like prometheus for example, maybe a kubeconfig/etc, those secrets should sit encrypted in db
+- agents should be able to inject secrets - to connect to other resources, like prometheus for example, maybe a kubeconfig/etc, those secrets should sit encrypted in db
 - remove vlad seed user from env + remove all seeds
 - CICD + deploy to k8s + regen vmocanu bot token!! and create a dedicated one for tests!!!
 - report on token used per issues - in webui and in PRD file and gitlab issue
 - debug mode with verbose logs
 - lanfuse integration
 - for CICD code generation uzi should plug to qdrant KB? how do we say this? we tell agents? skills better? maybe only skills?
-- have a way to analyze sessions (like a LLM judge) - that checks if tools/permissions are missing and does some recommendations (maybe have a message inbox - both for user and admins, admins should see all notifications)
+- have a way to analyze sessions (like an LLM judge) - that checks if tools/permissions are missing and does some recommendations (maybe have a message inbox - both for user and admins, admins should see all notifications)
 - agents/skills maybe should sit in dedicated git repos? and be cloned to uzi? u should be able to add one or more repos? maybe users can bring their own repos?
 
 ## later - later
