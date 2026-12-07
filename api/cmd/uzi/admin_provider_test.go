@@ -455,6 +455,32 @@ func TestAdminProviderRendersOrganizationKeyState(t *testing.T) {
 	}
 }
 
+func TestAdminProviderCodexOrganizationProbeEvidence(t *testing.T) {
+	probedAt := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	d := operatorAdminFixture(sharedTestID, "codex-org", &apitypes.AdminOperatorKeyDTO{
+		Present: true, Enabled: true,
+		Probe: &apitypes.ProviderProbeDTO{AuthResult: "ok", ToolResult: "passed", ProbedAt: probedAt},
+	})
+	d.Engine = "codex"
+	d.Protocol = "openai_responses"
+	rows := getRows(t, d)
+	if rows["engine"] != "codex" || rows["protocol"] != "openai_responses" ||
+		rows["credential_mode"] != "operator_key" || rows["org_key"] != "enabled" ||
+		rows["org_key_test"] != "ok/passed at 2026-12-07T09:00:00Z" {
+		t.Errorf("Codex organization provider detail rows = %v", rows)
+	}
+	fc := &uzicli.FakeClient{SharedProviders: []apitypes.AdminSharedProviderDTO{d}}
+	out, errOut, code := runCLI(t, fakeEnv(fc), "admin", "provider", "list")
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if code != uzicli.ExitOK || len(lines) != 2 {
+		t.Fatalf("list = exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+	fields := strings.Fields(lines[1])
+	if len(fields) != 10 || fields[2] != "operator_key" || fields[9] != "enabled" || !strings.Contains(lines[1], "codex") {
+		t.Errorf("Codex organization provider list row = %q", lines[1])
+	}
+}
+
 // The probe cells go through cellText like every other server string.
 func TestAdminProviderOrganizationKeyCellsAreInert(t *testing.T) {
 	d := operatorAdminFixture(sharedTestID, "hostile", &apitypes.AdminOperatorKeyDTO{

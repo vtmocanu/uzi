@@ -159,9 +159,14 @@ const operatorClaimGrantRead = "(p.operator_all_users OR EXISTS (SELECT 1 FROM m
 // id the one caller-id expression of that statement: the per-user-key predicate, OR an organization-funded
 // definition the caller is granted (all-users, or an exact named grant for that same id). It is a
 // literal so a widening, a dropped grant term or a grant compared to another id cannot pass.
-func grantAwarePredicate(id string) string {
+func grantAwarePredicate(e visEntry) string {
+	id := e.id
+	engine := ""
+	if e.codexFrom == "" {
+		engine = "p.engine = 'claude' AND "
+	}
 	return "(p.owner_user_id = " + id + " OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key') OR " +
-		"(p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users OR " +
+		"(p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND " + engine + "(p.operator_all_users OR " +
 		"EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = " + id + "))))"
 }
 
@@ -252,7 +257,7 @@ var visibilityTable = map[string]visEntry{
 	"InsertSharedModelProvider": {class: classShared, caller: adminCreate, exact: exactSQL["InsertSharedModelProvider"], must: []string{
 		"VALUES (NULL, @name, @engine, 1, 'per_user_key', " + nilScopeSQL + ")"}, callers: []string{"handler/providers_admin.go"}},
 	"InsertSharedOperatorModelProvider": {class: classShared, caller: adminCreate, exact: exactSQL["InsertSharedOperatorModelProvider"], must: []string{
-		"VALUES (NULL, @name, 'claude', 1, 'operator_key', " + nilScopeSQL + ")"}, callers: []string{handlerAdmin}},
+		"VALUES (NULL, @name, @engine, 1, 'operator_key', " + nilScopeSQL + ")"}, callers: []string{handlerAdmin}},
 	// The edit lock is the first statement of every definition write: the edit, retire and key routes.
 	"LockSharedModelProviderForEdit":    {class: classShared, caller: adminEdit, exact: exactSQL["LockSharedModelProviderForEdit"], callers: []string{handlerAdmin, handlerKey, handlerGrants}},
 	"BumpSharedModelProviderRevision":   {class: classShared, caller: adminEdit, exact: exactSQL["BumpSharedModelProviderRevision"], callers: []string{"handler/providers_admin.go"}},
@@ -460,7 +465,7 @@ func visibilityViolations(sqlText string, table map[string]visEntry) []string {
 				out = append(out, name+": owner-only query tests credential_mode (it must not see shared rows)")
 			}
 		case classVIS:
-			pred := grantAwarePredicate(e.id)
+			pred := grantAwarePredicate(e)
 			if e.grantAware && e.codexFrom == "" {
 				// A whole-statement grant-aware reader or lock: the exact R5 (a) predicate, once, with no OR
 				// attached to the owner arm beyond it.
@@ -495,7 +500,7 @@ func visibilityViolations(sqlText string, table map[string]visEntry) []string {
 				}{{"claude", stmt[:i], e.claudeMust}, {"codex", stmt[i:], e.codexMust}} {
 					if e.grantAware && arm.label == "claude" {
 						// The Claude part carries the grant-aware predicate; the Codex part below keeps the
-						// per-user-key rule (operator mode is Claude-only).
+						// per-user-key rule (Codex operator definitions are admin-only).
 						if strings.Count(arm.part, pred) != 1 {
 							out = append(out, name+": claude part lacks the exact R5 (a) predicate for "+e.id)
 						}
@@ -510,7 +515,7 @@ func visibilityViolations(sqlText string, table map[string]visEntry) []string {
 						continue
 					}
 					if arm.label == "codex" && (strings.Contains(arm.part, "'operator_key'") || strings.Contains(arm.part, "model_provider_grants")) {
-						out = append(out, name+": codex part names the operator mode or the grants table (operator mode is Claude-only)")
+						out = append(out, name+": codex part names the operator mode or the grants table (Codex operator definitions are admin-only)")
 					}
 					ams := visRE.FindAllStringSubmatch(arm.part, -1)
 					if len(ams) == 0 {
@@ -580,7 +585,7 @@ func visibilityViolations(sqlText string, table map[string]visEntry) []string {
 			rest := strings.ReplaceAll(stmt, grantCountSubquery, "")
 			if e.grantAware {
 				// (a): only through the exact predicate, never a projected or compared user id of another shape.
-				rest = strings.ReplaceAll(rest, grantAwarePredicate(e.id), "")
+				rest = strings.ReplaceAll(rest, grantAwarePredicate(e), "")
 			}
 			switch {
 			case e.grantAware:
@@ -769,9 +774,9 @@ func TestModelProviderVisibilityPinFiresOnItsCanaries(t *testing.T) {
 		{"admin count missing the codex arm",
 			adminCountCodexArmMissingSQL,
 			map[string]visEntry{"C": {class: classShared, caller: "x", must: adminCountMust}}, "C: lacks required text codex_provider_scope_id"},
-		{"InsertSharedOperatorModelProvider with a Codex engine",
+		{"InsertSharedOperatorModelProvider hardcoding the engine",
 			"-- name: I :one\nINSERT INTO model_providers VALUES (NULL, @name, 'codex', 1, 'operator_key', " + nilScopeSQL + ");",
-			map[string]visEntry{"I": {class: classShared, caller: "x", must: []string{"VALUES (NULL, @name, 'claude', 1, 'operator_key', " + nilScopeSQL + ")"}}}, "I: lacks required text VALUES (NULL, @name, 'claude'"},
+			map[string]visEntry{"I": {class: classShared, caller: "x", must: []string{"VALUES (NULL, @name, @engine, 1, 'operator_key', " + nilScopeSQL + ")"}}}, "I: lacks required text VALUES (NULL, @name, @engine"},
 		{"InsertSharedModelProvider hardcoding the engine",
 			"-- name: I :one\nINSERT INTO model_providers VALUES (NULL, @name, 'claude', 1, 'per_user_key', " + nilScopeSQL + ");",
 			map[string]visEntry{"I": {class: classShared, caller: "x", must: []string{"VALUES (NULL, @name, @engine, 1, 'per_user_key', " + nilScopeSQL + ")"}}}, "I: lacks required text VALUES (NULL, @name, @engine"},

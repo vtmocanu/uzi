@@ -45,7 +45,6 @@ func TestOperatorCreateAndPatchLiveDB(t *testing.T) {
 		{"unknown mode", withMode(`"credential_mode":"shared_key",`), "credential_mode must be per_user_key or operator_key"},
 		{"missing acknowledgment", withMode(`"credential_mode":"operator_key",`), "acknowledge_recipient_trust must be true to create an organization-key provider"},
 		{"acknowledgment false", withMode(`"credential_mode":"operator_key","acknowledge_recipient_trust":false,`), "acknowledge_recipient_trust must be true"},
-		{"codex with operator mode", withMode(`"credential_mode":"operator_key","acknowledge_recipient_trust":true,"engine":"codex",`), "an organization key supports the claude engine only"},
 		{"a key in the body", withMode(operatorFields + `"key":"x",`), "a provider is saved without its key"},
 	} {
 		code, body := post(c.body)

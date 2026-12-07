@@ -81,7 +81,7 @@ func (h *Handler) operatorProbeStore(q *store.Queries) operatorProbeStore {
 // destination, the same key row at the same key_rev, still enabled and not retired. A rename is not part
 // of it.
 func sameProbeTuple(a, b store.GetOperatorProviderForTestRow) bool {
-	return a.CurrentRevision == b.CurrentRevision && a.BaseUrl == b.BaseUrl && a.AuthStyle == b.AuthStyle &&
+	return a.Engine == b.Engine && a.CurrentRevision == b.CurrentRevision && a.BaseUrl == b.BaseUrl && a.AuthStyle == b.AuthStyle &&
 		a.Protocol == b.Protocol && bytes.Equal(a.ModelMap, b.ModelMap) &&
 		a.KeyID == b.KeyID && a.KeyRev == b.KeyRev &&
 		a.KeyDisabledAt.Valid == b.KeyDisabledAt.Valid && a.RetiredAt.Valid == b.RetiredAt.Valid
@@ -136,11 +136,11 @@ func (h *Handler) AdminTestSharedProvider(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var models providers.ModelMap
-	if json.Unmarshal(snap.ModelMap, &models) != nil || providers.ValidateProfile(providers.EngineClaude, snap.Protocol, snap.AuthStyle, models) != nil {
+	if json.Unmarshal(snap.ModelMap, &models) != nil || providers.ValidateProfile(snap.Engine, snap.Protocol, snap.AuthStyle, models) != nil {
 		httpx.Error(w, http.StatusConflict, "the provider profile is invalid")
 		return
 	}
-	model := providerHaikuModel(snap.ModelMap)
+	model := providerProbeModel(snap.Engine, models)
 	if model == "" {
 		httpx.Error(w, http.StatusConflict, "the provider has no probe model")
 		return
