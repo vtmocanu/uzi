@@ -51,6 +51,7 @@ another observation. Expiry retains evidence for a later bounded attempt.
 | workersvc/service.go SetState BranchMoved | SupersedeRunByWorker for mr_rework/ci_fix; N/T/U; no stale-claim grant | recovery-inventory.test.ts kind matrix; runner-stopped-source.test.ts fencing |
 | workersvc/forgepark.go parkForgeUnreachable; providerpark.go parkProviderOutage; diskpark.go parkDataVolumeFull; codex_account_runpark.go parkRunningCodexAccountTx | Locked stop takes precedence over park through CancelRunByWorker; N/T/U | runner-unadopted-guarded-settle.test.ts terminal ACK/probe and stale controls; runner-codex-sinks-vault-recovery.test.ts |
 | workersvc/submit.go cancelPendingOutcomeRun | Row-locked CancelRunServerSideWithPendingOutcome after explicit confirmation; N/T/U; discard bit selects pending outcome, not source | runner-terminal-journal.test.ts first winner; runner-owner-cancel-v2.test.ts source preservation |
+| `api/internal/handler/runs_lifecycle.go` CreateRunInput or `api/internal/handler/chat.go` CancelChatRun owner cancel of an eval_trial whose eval was deleted; workersvc/submit.go cancelOrphanedEvalTrial | SubmitInput cancel, always server-side on the holdless eval lane: one CancelOrphanedEvalTrialRun statement proves the eval_trials link is absent inside the write and stamps cancelled, stop_kind and claim_released_at, then serverSideTerminalFanOut; a claimed worker's later report is fenced as stale_claim; a nonterminal trial that still has its link refuses eval_input_not_allowed and an already terminal run refuses with ErrRunTerminal, and nothing is written; H | Server side: handler eval_orphan_trial_cancel_livedb_test.go TestOrphanedEvalTrialOwnerCancelLiveDB. Worker side: runner-stale-claim.test.ts covers the shared stale_claim ACK stop with no terminal report; the eval lane's own failure branch (agent/src/runner.ts dispatchFailure returning on StaleClaimError) has no dedicated test |
 | Plan/code cross-check expiration, supersession and lead-exit triggers | Checker cancellation; H, parent source follows its own route | cross-check-runner.test.ts; isolated-runner.test.ts cancel/lost claim; recovery-inventory.test.ts holdless kinds |
 
 ### Current named SQL cancellation writers
@@ -68,6 +69,7 @@ Installed triggers are enumerated separately below.
 | runtime.sql | SupersedeRunByWorker |
 | runtime.sql | ExpirePlanCrossCheck |
 | runtime.sql | SupersedeExitedPlanCrossChecks |
+| runtime.sql | CancelOrphanedEvalTrialRun |
 | code_cross_check.sql | ExpireCodeCrossCheck |
 
 Migration writers (all copies, including superseded definitions and Down):

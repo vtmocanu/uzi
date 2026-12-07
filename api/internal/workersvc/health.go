@@ -1605,6 +1605,11 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 		if r.Kind == runkind.EvalGrade {
 			protocol, unavailable = capability.EvalGradeV1, "no worker that supports eval grading is online"
 		}
+		// Issue #4900: an organization-funded trial, or one already claimed once, is only offered to a worker
+		// that accepts a reclaim, so the reason names that capability instead of the base protocol.
+		if r.Kind == runkind.EvalTrial && evalTrialNeedsReclaim(r.ModelProviderKeyMode, r.ClaimGeneration >= 1) {
+			protocol, unavailable = capability.EvalTrialReclaimV1, reasonNoEvalTrialReclaimWorker
+		}
 		workers, err := s.q.ListWorkersByUser(ctx, r.UserID)
 		if err != nil {
 			slog.Error("health: list eval workers", "run_id", r.ID, "error", err)

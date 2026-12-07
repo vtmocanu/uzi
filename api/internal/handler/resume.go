@@ -57,6 +57,12 @@ func (h *Handler) ResumeRunNow(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusNotFound, "run not found")
 		return
 	}
+	// Issue #4900: an eval-controlled run (trial or holdout) is resumed or stopped only through its
+	// eval; the owner's one direct write is the cancel of an orphaned trial.
+	if workersvc.EvalControlsRun(run.Kind) {
+		httpx.ErrorReason(w, http.StatusConflict, workersvc.ErrEvalInputNotAllowed.Error(), "eval_input_not_allowed")
+		return
+	}
 
 	raw, err := io.ReadAll(io.LimitReader(r.Body, policyResumeBodyLimit+1))
 	if err != nil || int64(len(raw)) > policyResumeBodyLimit {

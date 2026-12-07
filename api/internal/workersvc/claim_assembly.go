@@ -206,6 +206,12 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	if evalTrial && !slices.Contains(wkr.ProtocolCapabilities, capability.EvalTrialV1) {
 		return nil, errors.New(reasonNoEvalTrialCapableWorker)
 	}
+	// Issue #4900: an organization-funded trial may be released and claimed again, and a reclaim is
+	// generation >= 2: only a worker that accepts claim_generation != 1 may hold either.
+	if evalTrial && evalTrialNeedsReclaim(run.ModelProviderKeyMode, run.ClaimGeneration >= 2) &&
+		!slices.Contains(wkr.ProtocolCapabilities, capability.EvalTrialReclaimV1) {
+		return nil, errors.New(reasonNoEvalTrialReclaimWorker)
+	}
 	if evalTrial && !providerBoundRun(run) {
 		q, ok := s.q.(evalVendorClaimReader)
 		if !ok {

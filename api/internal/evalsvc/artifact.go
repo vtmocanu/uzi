@@ -148,7 +148,7 @@ func (s *Service) IngestArtifact(ctx context.Context, worker store.Worker, runID
 		(current.Ephemeral && current.EphemeralRunID != pgconv.UUID(runID)) {
 		return ArtifactReceipt{}, ErrNotFound
 	}
-	if run.ClaimGeneration != req.ClaimGeneration || run.ClaimGeneration != 1 {
+	if run.ClaimGeneration != req.ClaimGeneration || run.ClaimGeneration < 1 {
 		return ArtifactReceipt{}, ErrStaleClaim
 	}
 	if trial.ArtifactReceiptID.Valid {

@@ -174,6 +174,16 @@ func TestFilterProtocolKeepsEvalTrialV1(t *testing.T) {
 	}
 }
 
+func TestFilterProtocolKeepsEvalTrialReclaimV1(t *testing.T) {
+	got := FilterProtocol([]string{EvalTrialReclaimV1, EvalTrialV1})
+	if want := []string{EvalTrialV1, EvalTrialReclaimV1}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("FilterProtocol(eval trial, reclaim) = %v, want %v in protocolOrder", got, want)
+	}
+	if got := Filter([]string{EvalTrialReclaimV1}); len(got) != 0 {
+		t.Fatalf("eval trial reclaim protocol leaked into scheduler capabilities: %v", got)
+	}
+}
+
 func TestFilterProtocol_SeparateFromSchedulerVocabulary(t *testing.T) {
 	if got := FilterProtocol(Vocabulary()); len(got) != 0 {
 		t.Errorf("FilterProtocol(scheduler vocabulary) = %v, want empty (vocabularies must not overlap)", got)

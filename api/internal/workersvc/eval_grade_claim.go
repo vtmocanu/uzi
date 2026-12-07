@@ -270,14 +270,20 @@ func (s *Service) fenceGradeProviderDelivery(ctx context.Context, worker store.W
 
 func (s *Service) gradeProviderBinding(ctx context.Context, worker store.Worker, run store.Run, row store.GetClaimedEvalGradeRow) (*ClaimProviderBinding, error) {
 	var pin struct {
-		KeyID  *uuid.UUID `json:"provider_key_secret_id"`
-		KeyRev *int64     `json:"provider_key_rev"`
+		KeyID   *uuid.UUID `json:"provider_key_secret_id"`
+		KeyRev  *int64     `json:"provider_key_rev"`
+		KeyMode string     `json:"provider_key_mode"`
 	}
 	if err := json.Unmarshal(row.GradeConfig, &pin); err != nil {
 		return nil, err
 	}
+	// A new pin records its mode; only a legacy per-user-key pin, frozen before the organization mode existed, has none.
+	if pin.KeyMode == "" {
+		pin.KeyMode = providerKeyModeUser
+	}
 	if pin.KeyID == nil || pin.KeyRev == nil || run.ModelProviderKeySecretID != pgconv.UUID(*pin.KeyID) ||
-		!run.ModelProviderKeyRev.Valid || run.ModelProviderKeyRev.Int64 != *pin.KeyRev {
+		!run.ModelProviderKeyRev.Valid || run.ModelProviderKeyRev.Int64 != *pin.KeyRev ||
+		run.ModelProviderKeyMode.String != pin.KeyMode {
 		return nil, ErrProviderBindingStale
 	}
 	binding, err := s.assembleProviderBinding(ctx, worker, run)

@@ -32,19 +32,32 @@ WITH next_trial AS (
                 )
             )))
       )
-      AND (c.provider_id IS NULL OR EXISTS (
-          SELECT 1
-          FROM model_providers p
-          JOIN model_provider_revisions r
-            ON r.provider_id = p.id AND r.revision = c.provider_revision
-          JOIN user_secrets k ON k.id = c.provider_key_secret_id
-          WHERE p.id = c.provider_id AND p.engine = c.harness AND p.retired_at IS NULL
-            AND (p.owner_user_id = e.owner_user_id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
-            AND c.provider_key_mode = 'user_key'
-            AND k.user_id = e.owner_user_id AND k.provider_id = p.id
-            AND k.kind = CASE c.harness WHEN 'claude' THEN 'anthropic_compatible_key' WHEN 'codex' THEN 'openai_compatible_key' END
-            AND k.disabled_at IS NULL AND k.enablement_rev = c.provider_key_rev
-      ))
+      -- Dispatch on the frozen mode with CASE, which evaluates only the selected branch, so the
+      -- user_secrets lookup never runs for an operator_key candidate (an AND/OR may be reordered).
+      AND (c.provider_id IS NULL OR CASE c.provider_key_mode
+          WHEN 'user_key' THEN EXISTS (
+              SELECT 1
+              FROM model_providers p
+              JOIN model_provider_revisions r
+                ON r.provider_id = p.id AND r.revision = c.provider_revision
+              JOIN user_secrets k ON k.id = c.provider_key_secret_id
+              WHERE p.id = c.provider_id AND p.engine = c.harness AND p.retired_at IS NULL
+                AND (p.owner_user_id = e.owner_user_id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+                AND c.provider_key_mode = 'user_key'
+                AND k.user_id = e.owner_user_id AND k.provider_id = p.id
+                AND k.kind = CASE c.harness WHEN 'claude' THEN 'anthropic_compatible_key' WHEN 'codex' THEN 'openai_compatible_key' END
+                AND k.disabled_at IS NULL AND k.enablement_rev = c.provider_key_rev
+          )
+          WHEN 'operator_key' THEN (c.harness = 'claude' AND EXISTS (
+              SELECT 1
+              FROM model_providers p
+              JOIN model_provider_revisions r
+                ON r.provider_id = p.id AND r.revision = c.provider_revision
+              WHERE p.id = c.provider_id AND p.engine = c.harness AND p.retired_at IS NULL
+                AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
+          ))
+          ELSE false
+      END)
     FOR UPDATE OF t
 ), new_run AS (
     INSERT INTO runs (
@@ -73,6 +86,10 @@ type AdmitEvalTrialParams struct {
 // Hold the eval row lock, owner's shared secret-mutation lock and frozen provider
 // share lock in the caller's admission transaction. For a vendor candidate,
 // bind its frozen alias to the new run before committing. Check spend there too.
+// For an operator_key candidate this statement checks only the definition and
+// the frozen revision: the caller must hold the definition FOR SHARE and must
+// have checked the custody identity, key generation and grant in this same
+// transaction (validateFrozenCredential).
 func (q *Queries) AdmitEvalTrial(ctx context.Context, arg AdmitEvalTrialParams) (EvalTrial, error) {
 	row := q.db.QueryRow(ctx, admitEvalTrial,
 		arg.TrialID,
@@ -1143,6 +1160,48 @@ func (q *Queries) NextPendingEvalTrial(ctx context.Context, evalID uuid.UUID) (E
 		&i.PublicationScannedAt,
 	)
 	return i, err
+}
+
+const releaseUndeliveredEvalTrialClaim = `-- name: ReleaseUndeliveredEvalTrialClaim :execrows
+UPDATE runs SET status = 'queued', status_since = now(), updated_at = now(),
+    health = 'ok', health_reason = NULL, health_since = NULL,
+    codex_cap_hash = NULL, codex_claim_epoch = runs.codex_claim_epoch + 1
+WHERE runs.id = $1 AND runs.kind = 'eval_trial' AND runs.status = 'claimed'
+  AND runs.claim_generation = $2 AND runs.worker_id = $3
+  AND runs.first_started_at IS NULL AND runs.claim_released_at IS NULL AND runs.stop_kind IS NULL
+  AND runs.codex_claim_epoch = $4
+  AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+`
+
+type ReleaseUndeliveredEvalTrialClaimParams struct {
+	ID              uuid.UUID   `json:"id"`
+	ClaimGeneration int64       `json:"claim_generation"`
+	WorkerID        pgtype.UUID `json:"worker_id"`
+	ExpectedEpoch   int64       `json:"expected_epoch"`
+}
+
+// Issue #4900: give an eval trial claim whose finish could not take the operator definition fence back to
+// the queue, so a reclaim at the next generation delivers it. The caller holds the worker, the eval locks
+// and the run row. status, status_since and updated_at move; worker_id and claim_generation are kept (the
+// reclaim takes the next generation; ClaimRun's affinity clause pins the queued run to that worker while it
+// is live, and another reclaim-capable worker takes it only once that worker's row is gone, it is stale and
+// not draining, or the affinity ceiling passes) and
+// claim_released_at, released_worker_* and hold_reason stay unset (the claim was never delivered, so
+// nothing is released or held). The claim's Codex capability is revoked and health returns to ok exactly as
+// RequeueClaimAssemblyExact does. Self-fenced to the exact never-started, unreleased, unstopped claim at the
+// caller's Codex claim epoch. An eval_trial never has a run_fresh_resumes row; the literal is the registry's
+// guard for a writer of these columns.
+func (q *Queries) ReleaseUndeliveredEvalTrialClaim(ctx context.Context, arg ReleaseUndeliveredEvalTrialClaimParams) (int64, error) {
+	result, err := q.db.Exec(ctx, releaseUndeliveredEvalTrialClaim,
+		arg.ID,
+		arg.ClaimGeneration,
+		arg.WorkerID,
+		arg.ExpectedEpoch,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const stampEvalTrialDeadline = `-- name: StampEvalTrialDeadline :one

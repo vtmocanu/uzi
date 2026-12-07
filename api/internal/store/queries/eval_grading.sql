@@ -39,7 +39,7 @@ WITH pair AS (
     )
     SELECT e.owner_user_id, e.repo_id, 'eval_grade', 'Eval grade', '', true, @harness, @model, @effort, false, false,
         sqlc.narg(provider_id)::uuid, sqlc.narg(provider_revision)::int,
-        CASE WHEN sqlc.narg(provider_id)::uuid IS NOT NULL THEN 'user_key' END,
+        CASE WHEN sqlc.narg(provider_id)::uuid IS NOT NULL THEN sqlc.narg(provider_key_mode)::text END,
         sqlc.narg(provider_key_secret_id)::uuid, sqlc.narg(provider_key_rev)::bigint
     FROM evals e JOIN eval_trials t ON t.eval_id = e.id
     WHERE e.id = @eval_id AND t.id = @trial_id::uuid AND e.status IN ('running', 'grading')

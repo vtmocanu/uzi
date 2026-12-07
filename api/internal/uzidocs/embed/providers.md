@@ -719,8 +719,14 @@ after a retire. Bodies with unknown fields are refused.
   organization has no key for this provider yet. Ask an admin to add one", or that the key is disabled
   or the provider retired) and the server refuses with `provider_source_unusable`. The key's state
   shows as **No organization key** or **Organization key disabled**, never a "Set a key" prompt.
+- **Evals.** A granted user can also use it in an [eval](./evals.md#use-an-organization-funded-provider):
+  for a Claude candidate (as the selected Claude source, or by provider id) and for a Claude lead or
+  cross reviewer (named explicitly). A Codex candidate or reviewer cannot use one.
 - **Not granted.** A user who is not granted gets the same 404 or empty result as for an unknown id:
   the definition cannot be listed, read, selected or probed, and its name and URL are not disclosed.
+  One exception: an eval you created while granted keeps showing you its frozen consent summary (the
+  reviewer endpoint and provider ids) after a revoke, because you are its owner. It holds no key
+  material, and a user who was never granted cannot obtain it.
 - **Key routes.** For a granted user, Test, key set, key delete and key enable or disable are refused with a
   409 `provider_key_managed_by_organization` ("Your organization manages this provider's key"), before
   any key is read; an ungranted or revoked user gets the unknown-id 404.
@@ -756,6 +762,18 @@ this order: the frozen key or revision changed (`provider_binding_stale`), then 
   final re-check. A job a
   granted user starts with a product job token spends the key as that user's delegated authority; it is
   refused once the user is not granted.
+- **Evals end.** An [eval](./evals.md#use-an-organization-funded-provider) trial bound to the key is not
+  parked: at its next claim it fails with a reason that begins with the typed reason
+  (`provider_not_granted`, `provider_binding_stale` or `provider_destination_not_allowed`; a detail can
+  follow after a colon), and a retired definition fails a granted owner's not-yet-claimed trial as
+  `configuration_invalidated`. A trial claim refused for these causes fails the whole eval with reason
+  `configuration_invalidated`, so its remaining trials never start, and so does a trial admission refused
+  for the same causes. A grade whose reviewer lost the grant, whose key changed or whose
+  URL was removed before its grader input is delivered is refused before any model call and settles `reviewer_unavailable`, as is a grade whose
+  definition was retired before the grade was admitted; retiring the
+  definition after the grade was admitted does not stop it. An admin write
+  that holds the definition past a short retry budget can also settle an in-flight grade
+  `reviewer_unavailable`.
 - **Inherited runs refuse.** A run that inherits its binding (MR rework, chat continuation, task
   review or then-fix) checks the same things before it is created, in the order identity, grant,
   destination, and answers 409 `provider_not_granted` when the user is no longer granted. Review and
@@ -808,13 +826,89 @@ These are accepted by the deploying organization; they are not promises of per-u
   before rolling back: an older image treats such a binding as stale, parking an issue, task or chat run as
   `provider_binding_stale` (a hold that survives a re-upgrade) and failing a judge or job. A schema
   rollback is refused once any operator-bound run exists, finished ones included; see
-  [ADR-4324](../adr/4324-admin-shared-providers.md#amended-for-4540-m2-2026-11-29).
+  [ADR-4324](../adr/4324-admin-shared-providers.md#amended-for-4540-m2-2026-11-29). For evals, also follow
+  [Before rolling back an image (organization-funded evals)](#before-rolling-back-an-image-organization-funded-evals).
 
 `uzi admin provider list` and `uzi admin provider get <id|name>`
 are the read-only terminal view and need an admin-read token; they show each definition's mode and
 whether an organization key is set, never key material, and `get` also shows whether all users is on and the
 number of named grants. Design and the lock and rollback
 details: [ADR-4324](../adr/4324-admin-shared-providers.md).
+
+#### Before rolling back an image (organization-funded evals)
+
+An eval's Claude candidate or Claude reviewer can be bound to an organization key. An older image does
+not know that a reviewer is organization-funded: it reads the reviewer as using a per-user key. And on an
+older image, a grade run of a live eval still bound to an organization key can be claimed and handed the
+key; only the older grader-input check stops the model call. So before rolling the image back past the release that
+added organization-funded evals:
+
+1. **Drain, with the current image running.** Every eval route is owner-scoped, so each eval's owner does
+   this for their own evals. For every eval that carries organization-funded work, let it finish or cancel
+   it (`uzi eval cancel`), and wait until its trial and grade runs have ended. Save anything you need
+   (`uzi eval get`, `uzi eval report`, `uzi eval patch`): deleting an eval removes its trials, patches,
+   grades, eval usage and holdout storage. Then delete it (`uzi eval delete`); a 409 "holdout cleanup is
+   pending" means retry later. Never edit or delete `evals` or `eval_candidates` rows (`grade_config`
+   included) with hand-written SQL: a delete bypasses the holdout teardown, and an edit can rewrite a
+   frozen key mode. While an owner has not drained, the rollback stays blocked.
+2. **Stop the API and keep it stopped.** While the API serves, a new organization-funded eval, admission or
+   claim can appear after a clean check. Under GitOps with automated self-heal, set `api.replicaCount: 0`
+   in the GitOps source (the sturdier option: a paused child Application can be re-synced by a parent
+   app-of-apps), or first pause auto-sync and self-heal for the uzi Application; otherwise self-heal
+   recreates the current API pod. Then scale the api Deployment to 0 and wait until its pod is
+   gone. On compose, stop the `api` service. Confirm zero API replicas right before step 3 and again
+   before step 4.
+3. **Run the check below** with `psql` against the primary database, inside `BEGIN READ ONLY;` and
+   `ROLLBACK;`. It needs `SELECT` on `eval_candidates`, `evals` and `runs`, and lists each blocker with its
+   owner. Optionally, in the same session, `SELECT count(*) FROM pg_stat_activity WHERE datname =
+   current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()` must return 0. Run
+   that probe as a superuser, the API's database role or a member of `pg_read_all_stats`: for other roles'
+   sessions PostgreSQL hides `backend_type`, so the count would miss them. Run that way, another client,
+   a monitor say, can only block the rollback here, never unblock it.
+4. **Zero rows:** run any schema downgrade now, while the API is still stopped. Confirm zero API replicas
+   again right before deploying the older image: under the pause-self-heal option of step 2, a parent
+   app-of-apps can re-sync the paused Application, and a current image that restarts between the downgrade
+   and that deploy re-applies the migrations on boot and could write a new organization-funded pin
+   unchecked. If the current image came back, start over from step 2 and run the check again. Then deploy
+   the older image, pinning the older chart version (a `0.*` target revision re-resolves to the newest
+   chart), and restore `api.replicaCount` or self-heal. **Any rows:** start the current image again and
+   find the rows with the step 3 check, which lists `blocker`, `owner_user_id`, `eval_id` and `run_id`; the
+   run rows leave `eval_id` empty. Have the listed owners resolve them: for an `operator_candidate` or
+   `operator_reviewer_pin` row, as in step 1; for a `nonterminal_operator_eval_trial` row, the owner runs
+   `uzi run cancel <run-id>`, which ends the run if its eval was deleted. If that is refused with
+   `eval_input_not_allowed`, the trial's eval still exists: find it with `uzi eval list` and `uzi eval get <eval-id> --json`, whose trials name their `run_id`. If the eval is still
+   running, stop it with `uzi eval cancel <eval-id>`. If it has already finished, delete it with
+   `uzi eval delete <eval-id>` and then run `uzi run cancel <run-id>` again. For a
+   `nonterminal_operator_eval_grade` row, the owner runs `uzi run cancel <run-id>`. After the listed rows
+   clear, repeat from step 2, including running the check again.
+
+```sql
+SELECT DISTINCT 'operator_candidate' AS blocker, e.owner_user_id AS owner_user_id, c.eval_id AS eval_id, NULL::uuid AS run_id
+  FROM eval_candidates c
+  JOIN evals e ON e.id = c.eval_id
+ WHERE c.provider_key_mode = 'operator_key'
+UNION ALL
+SELECT 'operator_reviewer_pin', e.owner_user_id, e.id, NULL::uuid
+  FROM evals e
+ WHERE e.grade_config ->> 'provider_key_mode' = 'operator_key'
+    OR e.grade_config -> 'cross_binding' ->> 'provider_key_mode' = 'operator_key'
+UNION ALL
+SELECT 'nonterminal_operator_' || r.kind, r.user_id, NULL::uuid, r.id
+  FROM runs r
+ WHERE r.model_provider_id IS NOT NULL
+   AND r.kind IN ('eval_trial', 'eval_grade')
+   AND r.model_provider_key_mode = 'operator_key'
+   AND r.status NOT IN ('completed', 'failed', 'cancelled')
+ ORDER BY 1, 2, 3, 4;
+```
+
+The run rows are a fail-closed backstop: a run of an eval that still exists is also listed by the
+candidate or reviewer rows, and an eval delete leaves its runs behind, although their claims are refused
+because the eval is gone. Only `completed`, `failed` and `cancelled` runs are finished; any other status,
+`paused` or `recovery_wait` included, can still be claimed or resumed. Zero rows covers evals only:
+every other organization-funded run, of any kind, follows the drain guidance above. The schema
+downgrade itself refuses while an organization-funded candidate or reviewer exists, but it cannot see
+runs or a newer image still running, which is why the API stays stopped and this check comes first.
 
 ## Gateways behind a private CA
 
