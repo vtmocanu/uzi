@@ -118,7 +118,7 @@ type providerSource struct {
 	KeyRev      int64
 	// Operator is set for an organization-funded run source (currently Claude only): its key is the
 	// custody row (OperatorKeyID, OperatorKeyRev), KeySecretID and KeyRev stay zero, and there is no personal
-	// key. Run binding still refuses it until the freeze and claim learn the mode.
+	// key.
 	Operator       bool
 	OperatorKeyID  uuid.UUID
 	OperatorKeyRev int64

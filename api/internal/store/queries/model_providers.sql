@@ -96,8 +96,8 @@ FOR SHARE OF p;
 -- revoker's and the editor's FOR NO KEY UPDATE. It reads by IDENTITY, with no grant term: the caller's
 -- selected provider id and scope pair for the frozen engine (Claude: claude_provider_id and
 -- claude_provider_scope_id; Codex: codex_provider_id and codex_provider_scope_id), the engine checked, each
--- matched to id and scope_owner_id. The Codex part keeps the per-user-key admit set, since operator mode is
--- Claude only. A locking statement's own predicate is evaluated on its pre-wait snapshot, so the grant and
+-- matched to id and scope_owner_id. The Codex part admits per-user keys only; Codex operator definitions are
+-- staged for admins only. A locking statement's own predicate is evaluated on its pre-wait snapshot, so the grant and
 -- key facts are NOT decided here: the caller re-reads them in a SEPARATE statement once the lock is held
 -- (GetUserProviderSource, which reads not_granted for a denied operator selection). Locking by identity
 -- is what lets a revoke that committed before this statement still take the lock and then be refused
