@@ -549,6 +549,15 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **A Claude run reclaimed at an unapproved cross-check human gate no longer loops waiting for an approval it cannot receive when nothing else is pending ([#4158](https://github.com/vtmocanu/uzi/pull/4158), [#4934](https://github.com/vtmocanu/uzi/pull/4934)).**
   The worker re-presents the same gate at the same revision, waits for a durably applied approve and only then reports running; a queued revise is not served (each later reclaim stops again before re-presenting; these stops are expected, not yet proven by a test, to end in a park), a token switch, uncertain receipt, pause or shutdown is a custody stop, and semantic-planning, no-session, witness and restore-route shapes, revise preparation and switch serving at the handoff are not covered, so #4158 stays open.
 
+- **A quiet-hours summary whose start was recorded but not confirmed is given back unsent instead of dropped ([#5029](https://github.com/vtmocanu/uzi/pull/5029), [#5049](https://github.com/vtmocanu/uzi/pull/5049)).**
+  When marking the summary as started succeeded but its answer was lost, uzi now releases the slot unsent; once that release succeeds, the held lines are summarized on the next flush rather than treated as already sent.
+
+- **An eval trial whose wall deadline expires while waiting for the repository cache lock reports wall_exceeded ([#5059](https://github.com/vtmocanu/uzi/pull/5059), [#5060](https://github.com/vtmocanu/uzi/pull/5060)).**
+  It no longer intermittently reports eval_trial_failed when the clone wait's own deadline timer fires first.
+
+- **A completed run's recovery archive can expire early again when its worker keeps the local records ([#5053](https://github.com/vtmocanu/uzi/pull/5053), [#5056](https://github.com/vtmocanu/uzi/pull/5056)).**
+  The worker's recovery re-drive now sends the published-redundancy claim for a retained completion whose records predate certified publication, at most once an hour per archive.
+
 ### Added
 
 - **A preview of the new Overview at /overview/next, decisions first ([#3878](https://github.com/vtmocanu/uzi/pull/3878), [#3952](https://github.com/vtmocanu/uzi/pull/3952)).**
@@ -938,6 +947,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Get one Slack digest a day, and hold automation notices for it with Digest only ([#4850](https://github.com/vtmocanu/uzi/pull/4850), [#5011](https://github.com/vtmocanu/uzi/pull/5011)).**
   Set a digest time in Settings → Notifications → Daily digest or with `uzi settings slack set --digest 08:30` (`--digest off` turns it off), read in your Slack time zone (UTC when Slack reports none); the DM lists what waits on you, what finished and what your schedules did since the previous digest, with a 7-day usage line, and is skipped when there is nothing to report (usage alone does not count). After downtime it still starts sending if it is less than 3 hours late and is skipped for that day after that, quiet hours do not hold it, and at most one digest per day is accepted, so a send with an unknown result is never repeated. Automation can now be set to Digest only (`--automation digest-only`), which posts no DM and lists the notice in the next digest instead; it needs a digest time, and a notice that waits more than 7 days is dropped from the digest. Finished runs are read up to 5 minutes before the digest is built, so a run that finished in the last few minutes appears in the next digest.
 
+- **Issue runs post a feed notice when new commit messages carry a closing keyword for the source issue ([#5042](https://github.com/vtmocanu/uzi/pull/5042), [#5051](https://github.com/vtmocanu/uzi/pull/5051)).**
+  The worker reads the new commit messages before tick, iteration and milestone checkpoint publishes and posts one deduped line; it never holds the publish, and the publication-time guard still refuses a non-closing delivery whose history contains a closing directive.
+
 ### Changed
 
 - **Routine dependency updates ([#5024](https://github.com/vtmocanu/uzi/pull/5024)).**
@@ -1249,6 +1261,15 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Updated Module Federation for web modules ([#5006](https://github.com/vtmocanu/uzi/pull/5006), [#5027](https://github.com/vtmocanu/uzi/pull/5027)).**
   The host runtime and example module build now share the same SDK pin for the CSP transform.
 
+- **The "Run review ready" Slack DM names the reviewed run ([#5021](https://github.com/vtmocanu/uzi/pull/5021), [#5057](https://github.com/vtmocanu/uzi/pull/5057)).**
+  When the reviewed run came from an issue and its details can be read, the DM shows the repository, issue number and title; otherwise it reads as before.
+
+- **Codex workers use runtime 0.172.0 ([#5014](https://github.com/vtmocanu/uzi/pull/5014), [#5048](https://github.com/vtmocanu/uzi/pull/5048)).**
+  Both worker images ship the matching app-server and code-mode host.
+
+- **The Slack run card shows the time budget in hours and days ([#5020](https://github.com/vtmocanu/uzi/pull/5020), [#5061](https://github.com/vtmocanu/uzi/pull/5061)).**
+  The budget line now uses the web budget vocabulary, e.g. `10h 28m of 1d budget used`, instead of raw minutes.
+
 ### Security
 
 - **A run can no longer rewrite the repo agents its later claims use ([#3913](https://github.com/vtmocanu/uzi/pull/3913), [#3940](https://github.com/vtmocanu/uzi/pull/3940)).**
@@ -1283,6 +1304,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **Update the Go toolchain to 1.27.4 ([#4176](https://github.com/vtmocanu/uzi/pull/4176), [#4823](https://github.com/vtmocanu/uzi/pull/4823)).**
   API, controller, and worker builds use the Go release that fixes GO-2026-6859 (CVE-2026-97054).
+
+- **Strengthened worker Git integrity checks (6fafad2a2).**
+  Verify repository history before retaining recovery references.
 
 ### Removed
 
