@@ -1231,10 +1231,12 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
     const claude = operator();
     let codex = codexOperator({ named_grant_count: 2, operator_all_users: true });
     const oldPage = deferred<AdminProviderGrants>();
+    const newPage = deferred<AdminProviderGrants>();
     const revoke = deferred<{ named_grants_removed: number }>();
     const reload = deferred<{ providers: AdminSharedProvider[] }>();
     mockApi.adminListProviderGrants.mockImplementation(async (id, opts) => {
-      if (id !== codex.id || codex.named_grant_count === 0) return grantsPage([]);
+      if (id !== codex.id) return grantsPage([]);
+      if (codex.named_grant_count === 0) return newPage.promise;
       return opts?.cursor ? oldPage.promise : grantsPage(["u-ana"], { named_grant_count: 2, next_cursor: "u-ana" });
     });
     mockApi.adminRevokeProviderRecipients.mockReturnValueOnce(revoke.promise);
@@ -1255,10 +1257,15 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
     expect(await screen.findByText(/Cleared recipient records for codex-org/)).toBeTruthy();
     await act(async () => oldPage.resolve(grantsPage(["u-bo"])));
     expect(staged.getByTestId("named-count-c1").textContent).toBe("Named users: 2");
+    expect(mockApi.adminListProviderGrants).toHaveBeenLastCalledWith("c1", { cursor: undefined, limit: 50 });
+    expect(staged.getByText("Loading recipients…")).toBeTruthy();
+    expect(staged.queryByRole("button", { name: /show more recipients|loading/i })).toBeNull();
+    expect(staged.queryByRole("button", { name: "Remove u-ana from codex-org" })).toBeNull();
     expect(staged.queryByRole("button", { name: "Remove u-bo from codex-org" })).toBeNull();
 
     await act(async () => reload.resolve({ providers: [claude, codex] }));
     await waitFor(() => expect(staged.getByTestId("named-count-c1").textContent).toBe("Named users: 0"));
+    await act(async () => newPage.resolve(grantsPage([])));
     const liveForm = within(screen.getByRole("form", { name: "Edit org-gateway" }));
     expect((liveForm.getByLabelText("Provider name") as HTMLInputElement).value).toBe("claude-draft");
     expect(staged.queryByRole("button", { name: "Remove u-bo from codex-org" })).toBeNull();
