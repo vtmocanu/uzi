@@ -40,8 +40,17 @@ export function EvalStatusBadge({ status }: { status: EvalStatus }) {
   return <StatusBadge entry={EVAL_STATUS[status]} raw={status} />;
 }
 
-export function TrialStatusBadge({ status }: { status: EvalTrial["status"] }) {
-  return <StatusBadge entry={TRIAL_STATUS[status]} raw={status} />;
+/**
+ * A trial's status. A trial that never started but carries a reason (the server leaves unstarted
+ * trials of a cancelled eval not_started with failure_reason "cancelled") says why, so it does not
+ * read as waiting for its turn.
+ */
+export function TrialStatusBadge({ status, reason }: { status: EvalTrial["status"]; reason?: string }) {
+  const entry = TRIAL_STATUS[status];
+  if (status === "not_started" && reason && entry) {
+    return <StatusBadge entry={{ ...entry, label: `${entry.label} (${humanReason(reason).toLowerCase()})` }} raw={status} />;
+  }
+  return <StatusBadge entry={entry} raw={status} />;
 }
 
 /** A reason code as a phrase: `configuration_invalidated` reads "Configuration invalidated". */

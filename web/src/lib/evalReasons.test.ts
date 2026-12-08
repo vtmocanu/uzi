@@ -95,4 +95,17 @@ describe("evalReasonText", () => {
     expect(evalReasonText(new Error("boom")).message).toBe("The request could not be completed.");
     expect(evalReasonText(undefined).message).toBe("The request could not be completed.");
   });
+
+  it("looks a reason up by own key only, so a prototype name falls back to the server text", () => {
+    for (const reason of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+      expect(evalReasonText(refusal(409, reason, "server says no"))).toEqual({ message: "server says no", reason });
+    }
+  });
+
+  it("says a state conflict already shows the current status, without asking for a reload", () => {
+    const text = evalReasonText(refusal(409, "eval_state_conflict"));
+    expect(text.message).toBe("The eval's state changed before this action applied.");
+    expect(text.nextStep).toBe("Its current status is shown below.");
+    expect(`${text.message} ${text.nextStep}`).not.toMatch(/reload/i);
+  });
 });

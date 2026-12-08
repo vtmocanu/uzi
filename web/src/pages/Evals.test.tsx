@@ -4,7 +4,7 @@
 // UUID fallback, issue links, status as text, and server paging through next_cursor.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { Evals } from "./Evals";
 import { api, type Repo } from "../lib/api";
 import { ApiError } from "../lib/apiError";
@@ -23,12 +23,17 @@ vi.mock("../lib/api", async (original) => ({
 
 const mocked = vi.mocked(api);
 
+function RouterState() {
+  return <output data-testid="router-state">{JSON.stringify(useLocation().state)}</output>;
+}
+
 function renderList(state?: unknown) {
   return render(
     <MemoryRouter initialEntries={[{ pathname: "/evals", state }]}>
       <Routes>
         <Route path="/evals" element={<Evals />} />
       </Routes>
+      <RouterState />
     </MemoryRouter>,
   );
 }
@@ -117,11 +122,25 @@ describe("Evals list", () => {
     expect(await screen.findByRole("alert")).toBeTruthy();
     expect(screen.getByRole("alert").textContent).toBe("too many requests");
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    // The button leaves with the error; focus lands on the page heading, not <body>.
+    expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1, name: "Evals" }));
     await table();
+    expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1, name: "Evals" }));
   });
 
-  it("confirms a delete the detail page reported", async () => {
+  it("puts the table in a keyboard-reachable scroll region", async () => {
+    renderList();
+    const t = await table();
+    const scroller = screen.getByRole("region", { name: "Eval list" });
+    expect(scroller.getAttribute("tabindex")).toBe("0");
+    expect(scroller.contains(t)).toBe(true);
+  });
+
+  it("confirms a delete the detail page reported, then clears the router state so it does not repeat", async () => {
     renderList({ evalDeleted: true });
     expect(await screen.findByText("Eval deleted.")).toBeTruthy();
+    await waitFor(() => expect(screen.getByTestId("router-state").textContent).toBe("null"));
+    // The notice stays for this visit.
+    expect(screen.getByText("Eval deleted.")).toBeTruthy();
   });
 });

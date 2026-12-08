@@ -176,14 +176,13 @@ describe("useEvalSnapshot", () => {
     const { fetcher, calls } = controlledFetcher();
     const { result, unmount } = renderHook(() => useEvalSnapshot("e1", { fetcher, idOf: (v) => v.id, isSettled: settled }));
     const signal = calls[0].signal;
-    const seen = result.current;
+    expect(result.current.view).toBeNull();
     unmount();
     expect(signal.aborted).toBe(true);
     await flush();
+    // No retry and no backoff tick: the AbortError scheduled nothing.
     await advance(120_000);
     expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(seen.reconnecting).toBe(false);
-    expect(seen.error).toBeNull();
   });
 
   it("does not count an AbortError as a failure while mounted", async () => {
@@ -260,7 +259,13 @@ describe("useEvalSnapshot", () => {
   });
 
   it("drops a late response for a previous id after the id changes", async () => {
-    const { fetcher, calls } = controlledFetcher();
+    // This fetcher ignores the abort signal, and the late view carries the OLD id it was asked
+    // for, so neither the AbortError path nor the idOf check can drop it: only the hook's
+    // stale-id guard does.
+    const calls: { id: string; signal: AbortSignal; resolve: (v: View) => void }[] = [];
+    const fetcher = vi.fn(
+      (id: string, signal: AbortSignal) => new Promise<View>((resolve) => calls.push({ id, signal, resolve })),
+    );
     const { result, rerender } = renderHook(
       ({ id }) => useEvalSnapshot(id, { fetcher, idOf: (v) => v.id, isSettled: settled }),
       { initialProps: { id: "e1" } },
@@ -268,10 +273,54 @@ describe("useEvalSnapshot", () => {
     rerender({ id: "e2" });
     expect(calls[0].signal.aborted).toBe(true);
     expect(calls[1].id).toBe("e2");
+    // e1's read lands late, while e2's first polling read is still in flight.
     await act(async () => calls[0].resolve(running(1, "e1")));
     expect(result.current.view).toBeNull();
+    expect(result.current.renderedSeq).toBe(0);
+    // The late e1 read is dropped whole: it neither renders nor counts as the end of the polling
+    // read, so no tick starts a second read while e2's is still in flight.
+    await advance(20_000);
+    expect(fetcher).toHaveBeenCalledTimes(2);
     await act(async () => calls[1].resolve(running(2, "e2")));
-    expect(result.current.view?.id).toBe("e2");
+    expect(result.current.view).toEqual(running(2, "e2"));
+    expect(result.current.renderedSeq).toBe(2);
+    await advance(5_000);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(calls[2].id).toBe("e2");
+  });
+
+  it("retries a refresh that failed while polling was stopped, then stops again once a read succeeds", async () => {
+    const fail = new ApiError(503, "unavailable", { error: "unavailable" });
+    const fetcher = scriptedFetcher((n) => (n === 2 || n === 3 ? fail : { id: "e1", status: "draft", n }));
+    const { result } = renderHook(() => useEvalSnapshot("e1", { fetcher, idOf: (v) => v.id, isSettled: settled }));
+    await flush();
+    expect(result.current.view?.status).toBe("draft");
+    await advance(60_000);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    // A settled (draft) view: refresh() fails while nothing is polling.
+    act(() => {
+      result.current.refresh();
+    });
+    await flush();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(result.current.reconnecting).toBe(true);
+    expect(result.current.error).toBe(fail);
+    // It retries under the same backoff as polling: 10 s after one failure, 20 s after two.
+    await advance(9_999);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await advance(1); // read 3 fails again
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(result.current.reconnecting).toBe(true);
+    await advance(19_999);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    await advance(1); // read 4 succeeds
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(result.current.reconnecting).toBe(false);
+    expect(result.current.error).toBeNull();
+    expect(result.current.view?.n).toBe(4);
+    // The view is still settled, so polling stops again.
+    await advance(120_000);
+    expect(fetcher).toHaveBeenCalledTimes(4);
   });
 
   it("applyView renders a mutation's view under a fresh seq and stops polling when it is terminal", async () => {

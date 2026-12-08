@@ -6,7 +6,7 @@
 // "from another client") and count the page's reads.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigationType } from "react-router-dom";
 import { EvalView } from "./EvalView";
 import { ProtectedRoute } from "../components/RouteGuards";
 import { api, type Repo } from "../lib/api";
@@ -40,7 +40,13 @@ function signedIn(user: { id: string } | null = { id: "owner" }) {
 }
 
 function Where() {
-  return <output data-testid="where">{useLocation().pathname}</output>;
+  return (
+    <>
+      <output data-testid="where">{useLocation().pathname}</output>
+      <output data-testid="nav-type">{useNavigationType()}</output>
+      <output data-testid="router-state">{JSON.stringify(useLocation().state)}</output>
+    </>
+  );
 }
 
 // The protected route exactly as App.tsx wraps it, plus the list and login targets it can leave for.
@@ -67,6 +73,8 @@ function renderAt(path: string) {
 // The page heading once the first read settled ("Eval" is the loading placeholder's title).
 const heading = () => screen.findByRole("heading", { level: 1, name: (name) => name !== "Eval" });
 const dialog = () => screen.getByRole("dialog");
+// The focused notice: a tabIndex=-1 wrapper around the Alert.
+const focusedText = () => (document.activeElement as HTMLElement | null)?.textContent ?? "";
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -153,6 +161,9 @@ describe("EvalView", () => {
     expect(within(dialog()).getByRole("heading", { name: "Cancel this eval?" })).toBeTruthy();
     fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel eval" }));
     await screen.findByText("Eval cancelled.");
+    // The Cancel button is gone; focus moves to the notice rather than falling to <body>.
+    await waitFor(() => expect(focusedText()).toBe("Eval cancelled."));
+    expect(document.activeElement?.getAttribute("tabindex")).toBe("-1");
     expect(mocked.cancelEval).toHaveBeenCalledTimes(1);
     expect(mocked.cancelEval).toHaveBeenCalledWith("eval-running");
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -173,8 +184,8 @@ describe("EvalView", () => {
   it("explains a cancel conflict and refetches the eval's current state", async () => {
     renderAt("/evals/eval-running");
     await heading();
-    // Another client cancels first, so the page's cancel answers 409 eval_state_conflict.
-    await evalsApi.cancelEval("eval-running");
+    // The server's rare conflict (an unknown status or exhausted claim retries): 409 eval_state_conflict.
+    ctl.failNextCancelWithConflict();
     const readsBefore = mocked.getEval.mock.calls.length;
     fireEvent.click(screen.getByRole("button", { name: "Cancel eval" }));
     fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel eval" }));
@@ -185,10 +196,58 @@ describe("EvalView", () => {
     expect((err as ApiError).status).toBe(409);
     const text = evalReasonText(err);
     expect(text.reason).toBe("eval_state_conflict");
-    await screen.findByText(`${text.message} ${text.nextStep}`);
+    const line = `${text.message} ${text.nextStep}`;
+    await screen.findByText(line);
+    expect(line).not.toMatch(/reload/i);
+    await waitFor(() => expect(focusedText()).toBe(line));
     await waitFor(() => expect(mocked.getEval.mock.calls.length).toBeGreaterThan(readsBefore));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Cancel eval" })).toBeNull());
-    expect(screen.getAllByText("Cancelled").length).toBeGreaterThan(0);
+    // The refetched eval is still running, so Cancel stays on offer.
+    expect(screen.getByRole("button", { name: "Cancel eval" })).toBeTruthy();
+    expect(screen.queryByText("Eval cancelled.")).toBeNull();
+  });
+
+  it("does not claim a cancel when the eval had already finished (cancel answers 200 with the current view)", async () => {
+    renderAt("/evals/eval-running");
+    await heading();
+    // The eval finishes before the page's cancel reaches the server; the page has not polled yet.
+    for (const [candidate, ordinal] of [["a", 1], ["b", 1], ["a", 2], ["b", 2]] as const) {
+      if (candidate !== "a" || ordinal !== 1) ctl.tick("eval-running");
+      ctl.finishTrialRun("eval-running", candidate, ordinal);
+      ctl.finalizeUsage("eval-running", candidate, ordinal);
+    }
+    ctl.tick("eval-running");
+    expect((await evalsApi.getEval("eval-running")).status).toBe("completed");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel eval" }));
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel eval" }));
+    const notice = "This eval had already finished; its current status is shown below.";
+    await screen.findByText(notice);
+    expect(await mocked.cancelEval.mock.results[0].value).toMatchObject({ status: "completed" });
+    expect(screen.queryByText("Eval cancelled.")).toBeNull();
+    expect(screen.getByText(notice).getAttribute("role")).toBe("status");
+    await waitFor(() => expect(focusedText()).toBe(notice));
+    expect(screen.getAllByText("Completed").length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: "Cancel eval" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Delete eval" })).toBeTruthy();
+  });
+
+  it("says a settled eval's runless trials have no run, and names why an unstarted trial never started", async () => {
+    renderAt("/evals/eval-cancelled");
+    await heading();
+    const table = within(screen.getByRole("region", { name: "Trial table" })).getByRole("table");
+    const [a1, b1] = within(table).getAllByRole("row").slice(1);
+    expect(within(a1).getByRole("link", { name: "Open the run for trial A1" })).toBeTruthy();
+    expect(within(b1).getByText("Not started (cancelled)")).toBeTruthy();
+    expect(within(b1).getByText("No run")).toBeTruthy();
+    expect(within(table).queryByText("No run yet")).toBeNull();
+  });
+
+  it("says No run for a trial that failed without one", async () => {
+    renderAt("/evals/eval-failed");
+    await heading();
+    const table = within(screen.getByRole("region", { name: "Trial table" })).getByRole("table");
+    expect(within(table).getAllByText("No run")).toHaveLength(2);
+    expect(within(table).getAllByText("Failed")).toHaveLength(2);
+    expect(within(table).queryByText("No run yet")).toBeNull();
   });
 
   it("renders the same generic unavailable state for a foreign id and a missing id", async () => {
@@ -234,6 +293,9 @@ describe("EvalView", () => {
     fireEvent.click(within(dialog()).getByRole("button", { name: "Delete eval" }));
     await screen.findByText("Eval list page");
     expect(screen.getByTestId("where").textContent).toBe("/evals");
+    // Replace, so Back does not return to the deleted eval; the list reads the flag from state.
+    expect(screen.getByTestId("nav-type").textContent).toBe("REPLACE");
+    expect(screen.getByTestId("router-state").textContent).toBe(JSON.stringify({ evalDeleted: true }));
     expect(mocked.deleteEval).toHaveBeenCalledWith("eval-completed");
   });
 
@@ -264,9 +326,10 @@ describe("EvalView", () => {
     await heading();
     fireEvent.click(screen.getByRole("button", { name: "Delete eval" }));
     fireEvent.click(within(dialog()).getByRole("button", { name: "Delete eval" }));
-    const text = evalReasonText(new ApiError(409, "holdout cleanup is pending", { reason: "holdout_teardown_pending" }));
-    await screen.findByText(`${text.message} ${text.nextStep}`);
-    expect(text.message).toBe("Holdout cleanup is still pending.");
+    const line = "Holdout cleanup is still pending. Retry deletion after cleanup finishes.";
+    await screen.findByText(line);
+    expect(document.body.textContent).not.toMatch(/controller|A draft being deleted/);
+    await waitFor(() => expect(focusedText()).toBe(line));
     expect(screen.getByTestId("where").textContent).toBe("/evals/eval-completed");
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.getByRole("button", { name: "Delete eval" })).toBeTruthy();

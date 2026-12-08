@@ -18,6 +18,9 @@
 //    id answers exactly like a missing one): polling stops and the caller renders one generic state.
 //  - Polling stops once `isSettled(view)` says so (terminal or draft for the frozen view). A later
 //    view that is no longer settled (a confirmed draft) starts it again.
+//  - A transient failure of a read made while polling is stopped (a refresh() of a settled view)
+//    restarts polling under the same backoff, so `reconnecting` never sticks: the first read that
+//    succeeds renders the settled view and stops polling again.
 //
 // The fetcher and the stop predicate are parameters: M3 will poll GET /api/evals/{id}/report after
 // the view turns terminal, until the report shows no pending evidence. That report polling is
@@ -129,10 +132,16 @@ export function useEvalSnapshot<T>(id: string, options: Options<T>): Snapshot<T>
     [intervalMs],
   );
 
+  // The wait before the next polling read: the interval, doubled per consecutive failure, capped.
+  const nextDelay = useCallback(() => {
+    const failures = failuresRef.current;
+    return failures === 0 ? intervalMs : Math.min(intervalMs * 2 ** failures, maxBackoffMs);
+  }, [intervalMs, maxBackoffMs]);
+
   // Polling resumes after a view that still needs it, unless a polling read or a tick is pending.
-  const resumeIfNeeded = useCallback(() => {
-    if (!stoppedRef.current && !pollingRef.current && timerRef.current === null) schedule(intervalMs);
-  }, [intervalMs, schedule]);
+  const resumeIfNeeded = useCallback((delay: number) => {
+    if (!stoppedRef.current && !pollingRef.current && timerRef.current === null) schedule(delay);
+  }, [schedule]);
 
   const render = useCallback(
     (view: T, seq: number, forId: string) => {
@@ -173,6 +182,12 @@ export function useEvalSnapshot<T>(id: string, options: Options<T>): Snapshot<T>
             if (kind === "poll") failuresRef.current += 1;
             // A failure older than the rendered view says nothing about the eval now.
             if (seq <= renderedRef.current) return;
+            if (stoppedRef.current) {
+              // Nothing is polling to clear `reconnecting`: retry under the backoff until a read
+              // succeeds, which renders the settled view and stops polling again.
+              stoppedRef.current = false;
+              failuresRef.current += 1;
+            }
             setState((s) => ({ ...(s.forId === forId ? s : initial<T>(forId)), reconnecting: true, error: err }));
           },
         )
@@ -180,15 +195,14 @@ export function useEvalSnapshot<T>(id: string, options: Options<T>): Snapshot<T>
           if (stale()) return;
           if (kind === "poll") {
             pollingRef.current = false;
-            const failures = failuresRef.current;
-            schedule(failures === 0 ? intervalMs : Math.min(intervalMs * 2 ** failures, maxBackoffMs));
+            schedule(nextDelay());
           } else {
-            resumeIfNeeded();
+            resumeIfNeeded(nextDelay());
           }
         });
       return seq;
     },
-    [intervalMs, maxBackoffMs, render, resumeIfNeeded, schedule],
+    [nextDelay, render, resumeIfNeeded, schedule],
   );
 
   useEffect(() => {
@@ -222,10 +236,10 @@ export function useEvalSnapshot<T>(id: string, options: Options<T>): Snapshot<T>
     (view: T) => {
       const seq = ++seqRef.current;
       render(view, seq, idRef.current);
-      resumeIfNeeded();
+      resumeIfNeeded(intervalMs);
       return seq;
     },
-    [render, resumeIfNeeded],
+    [intervalMs, render, resumeIfNeeded],
   );
 
   const current = state.forId === id ? state : initial<T>(id);

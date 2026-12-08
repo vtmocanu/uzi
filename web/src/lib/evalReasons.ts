@@ -49,8 +49,8 @@ const BY_REASON: Record<string, Entry> = {
     nextStep: "Reload the draft and review the refreshed summary before confirming.",
   },
   eval_state_conflict: {
-    message: "The eval's current state does not allow that action.",
-    nextStep: "Reload the eval to see its status.",
+    message: "The eval's state changed before this action applied.",
+    nextStep: "Its current status is shown below.",
   },
   no_credential_for_harness: {
     message: "No usable credential for the selected harness.",
@@ -169,7 +169,8 @@ export function evalReasonText(err: unknown): EvalReasonText {
       reason,
     };
   }
-  const entry = reason ? BY_REASON[reason] : undefined;
+  // An own-key lookup: a reason named "constructor" or "__proto__" must not hit the prototype.
+  const entry = reason && Object.prototype.hasOwnProperty.call(BY_REASON, reason) ? BY_REASON[reason] : undefined;
   if (entry) return { ...entry, reason };
   if (error) return { message: error, ...(reason ? { reason } : {}) };
   return { ...GENERIC, ...(reason ? { reason } : {}) };

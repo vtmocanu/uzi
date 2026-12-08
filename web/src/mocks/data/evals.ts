@@ -190,7 +190,8 @@ export const mockEvalSeeds: MockEvalSeed[] = [
     summary: mockEvalSummary({ repoId: "repo-uzi", candidates: mockEvalCandidates(1, 1), publication: "draft_pr", cross: true }),
     trials: [
       settled("a", 1, { model_verdict: "pass", joined_verdict: "pass", disagree: false }),
-      settled("b", 1, { model_verdict: "pass", joined_verdict: "fail", disagree: true, failure_reason: "eval_trial_failed" }),
+      // The worker pairs eval_trial_failed with a failed trial, never a completed one.
+      settled("b", 1, { status: "failed", model_verdict: "pass", joined_verdict: "fail", disagree: true, failure_reason: "eval_trial_failed" }),
     ],
   },
   {
@@ -206,7 +207,8 @@ export const mockEvalSeeds: MockEvalSeed[] = [
     summary: mockEvalSummary({ repoId: "repo-atlas", candidates: mockEvalCandidates(1, 1), publication: "local", spend: null }),
     trials: [
       settled("a", 1, { status: "cancelled", runTerminal: true, failure_reason: "cancelled" }),
-      { candidate: "b", ordinal: 1, status: "cancelled", failure_reason: "cancelled" },
+      // What a real cancel leaves on a trial that never started: not_started, reason cancelled, no run.
+      { candidate: "b", ordinal: 1, status: "not_started", failure_reason: "cancelled" },
     ],
   },
   {

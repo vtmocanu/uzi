@@ -123,6 +123,7 @@ let instanceGen = 0;
 let holdoutsEnabled = false;
 let hostingEnabled = true;
 let closedIssues = new Set<string>();
+let cancelConflictNext = false;
 let counter = 0;
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
@@ -262,6 +263,7 @@ function loadFixtures(seed: "fixtures" | "empty") {
   holdoutsEnabled = false;
   hostingEnabled = true;
   closedIssues = new Set();
+  cancelConflictNext = false;
 }
 loadFixtures("fixtures");
 
@@ -586,8 +588,9 @@ function refreshPublication(e: MockEval): EvalView | null {
 }
 
 function confirm(id: string, body: EvalConfirmRequest): EvalView {
-  const e = findEval(id);
+  // Service.Confirm refuses a non-positive revision before it looks the eval up.
   if (!Number.isInteger(body.revision) || body.revision <= 0) throw invalid();
+  const e = findEval(id);
   if (e.revision !== body.revision) throw revisionConflict();
   if (e.status === "draft") {
     if (e.teardownPending) throw teardownPending();
@@ -660,9 +663,17 @@ function list(cursor: string | undefined): EvalListPage {
   return out;
 }
 
+// control.go cancel(): a terminal eval is a success that returns the current view unchanged (it
+// only revokes publication authority, which the mock does not model). The 409 eval_state_conflict
+// arises only from an unknown status or exhausted claim retries; failNextCancelWithConflict stands
+// in for that rare case.
 function cancel(id: string): EvalView {
   const e = findEval(id);
-  if (isTerminal(e.status)) throw stateConflict();
+  if (cancelConflictNext) {
+    cancelConflictNext = false;
+    throw stateConflict();
+  }
+  if (isTerminal(e.status)) return viewOf(e);
   revokeOpenAttempts(e);
   e.status = "cancelled";
   e.finishedAt = nowIso();
@@ -883,6 +894,11 @@ export const evalMockControls = {
     const key = `${repoId}#${issueIid}`;
     if (closed) closedIssues.add(key);
     else closedIssues.delete(key);
+  },
+
+  /** The next cancel of an owned eval answers 409 eval_state_conflict (the server's exhausted-retry case). */
+  failNextCancelWithConflict: () => {
+    cancelConflictNext = true;
   },
 
   setTeardownPending: (evalId: string, pending = true) => {

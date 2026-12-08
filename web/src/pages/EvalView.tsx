@@ -9,7 +9,7 @@
 // Reading order follows the PRD's layout reference: identity and status, the two candidates side
 // by side, the trial table, then the limits, reviewers and publication the owner agreed to.
 
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { api } from "../lib/api";
 import type {
@@ -39,17 +39,27 @@ const MAX_TRIAL_ROWS = 6;
 
 const CANCELLABLE = new Set(["draft", "running", "grading"]);
 const DELETABLE = new Set(["draft", "completed", "cancelled", "failed"]);
+const TERMINAL = new Set(["completed", "cancelled", "failed"]);
 
 export function EvalView() {
   const { id = "" } = useParams();
   return <EvalViewPage key={id} id={id} />;
 }
 
-type Notice = { tone: "success" | "danger"; text: string };
+type Notice = { tone: "success" | "info" | "danger"; text: string };
 
 function reasonLine(err: unknown): string {
   const text = evalReasonText(err);
   return text.nextStep ? `${text.message} ${text.nextStep}` : text.message;
+}
+
+// Delete is refused while holdout cleanup is pending. The shared reason text follows the draft
+// confirmation table; on this page the action to repeat is the deletion itself.
+function deleteRefusalLine(err: unknown): string {
+  if (evalReasonText(err).reason === "holdout_teardown_pending") {
+    return "Holdout cleanup is still pending. Retry deletion after cleanup finishes.";
+  }
+  return reasonLine(err);
 }
 
 function EvalViewPage({ id }: { id: string }) {
@@ -63,6 +73,12 @@ function EvalViewPage({ id }: { id: string }) {
   const [confirm, setConfirm] = useState<"cancel" | "delete" | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
+  // Each new notice takes focus: the button that opened the dialog may be gone (a cancelled eval
+  // offers no Cancel), and focus must not fall to <body>.
+  const noticeRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (notice) noticeRef.current?.focus();
+  }, [notice]);
 
   if (snap.unavailable) return <Unavailable />;
 
@@ -85,13 +101,19 @@ function EvalViewPage({ id }: { id: string }) {
     api.cancelEval(view.id).then(
       (next) => {
         snap.applyView(next);
-        setNotice({ tone: "success", text: "Eval cancelled." });
+        // Cancel answers 200 for an eval that already finished (control.go treats a terminal eval
+        // as success), so the returned status, not the 200, says what happened.
+        setNotice(
+          next.status === "cancelled"
+            ? { tone: "success", text: "Eval cancelled." }
+            : { tone: "info", text: "This eval had already finished; its current status is shown below." },
+        );
         setBusy(false);
         setConfirm(null);
       },
       (err: unknown) => {
-        // A 409 eval_state_conflict means the eval moved on (it finished, or another client
-        // cancelled it): say so, then show its current state.
+        // A 409 eval_state_conflict means the eval's state changed under the cancel: say so, then
+        // show its current state.
         setNotice({ tone: "danger", text: reasonLine(err) });
         snap.refresh();
         setBusy(false);
@@ -103,10 +125,10 @@ function EvalViewPage({ id }: { id: string }) {
   const remove = () => {
     setBusy(true);
     api.deleteEval(view.id).then(
-      () => navigate("/evals", { state: { evalDeleted: true } }),
+      () => navigate("/evals", { replace: true, state: { evalDeleted: true } }),
       (err: unknown) => {
         // holdout_teardown_pending: the eval stays until cleanup is confirmed.
-        setNotice({ tone: "danger", text: reasonLine(err) });
+        setNotice({ tone: "danger", text: deleteRefusalLine(err) });
         snap.refresh();
         setBusy(false);
         setConfirm(null);
@@ -154,7 +176,11 @@ function EvalViewPage({ id }: { id: string }) {
         }
       />
 
-      {notice && <Alert tone={notice.tone} message={notice.text} />}
+      {notice && (
+        <div ref={noticeRef} tabIndex={-1} className="outline-hidden">
+          <Alert tone={notice.tone} message={notice.text} />
+        </div>
+      )}
       {view.failure_reason && (
         <p className="text-sm text-danger">This eval failed: {humanReason(view.failure_reason)}.</p>
       )}
@@ -163,7 +189,7 @@ function EvalViewPage({ id }: { id: string }) {
 
       <FrozenIdentity view={view} repo={repo} />
       <Candidates candidates={summary.candidates ?? (summary.candidate ? [summary.candidate] : [])} />
-      <Trials trials={view.trials ?? []} />
+      <Trials trials={view.trials ?? []} settled={TERMINAL.has(view.status)} />
 
       <div className="grid gap-4 lg:grid-cols-2">
         <LimitsAndSpend summary={summary} />
@@ -328,7 +354,14 @@ function Candidates({ candidates }: { candidates: EvalAdmissionCandidate[] }) {
   );
 }
 
-function Trials({ trials }: { trials: EvalTrial[] }) {
+// The pinned trial column. Its divider is an inset shadow, not a border: under border-collapse a
+// sticky cell's border belongs to the table grid and stays behind when the column scrolls, so the
+// scrolled cells would slide under a borderless edge.
+const STICKY_CELL =
+  "sticky left-0 z-10 w-px whitespace-nowrap bg-surface px-4 py-3 shadow-[inset_-1px_0_0_0_rgb(var(--edge))]";
+
+// settled: the eval is terminal, so a trial without a run will never get one.
+function Trials({ trials, settled }: { trials: EvalTrial[]; settled: boolean }) {
   const rows = trials.slice(0, MAX_TRIAL_ROWS);
   return (
     <section aria-labelledby="trials-heading" className="space-y-3">
@@ -348,7 +381,7 @@ function Trials({ trials }: { trials: EvalTrial[] }) {
           <table className="w-full min-w-[34rem] text-left text-sm">
             <thead>
               <tr className="border-b border-edge text-[12.5px] text-muted">
-                <th scope="col" className="sticky left-0 z-10 w-px whitespace-nowrap border-r border-edge bg-surface px-4 py-3 font-medium">
+                <th scope="col" className={`${STICKY_CELL} font-medium`}>
                   Trial
                 </th>
                 <th scope="col" className="px-4 py-3 font-medium">Status</th>
@@ -363,7 +396,7 @@ function Trials({ trials }: { trials: EvalTrial[] }) {
                   <tr key={t.id}>
                     <th
                       scope="row"
-                      className="sticky left-0 z-10 w-px whitespace-nowrap border-r border-edge bg-surface px-4 py-3 font-semibold text-fg"
+                      className={`${STICKY_CELL} font-semibold text-fg`}
                     >
                       <span className="inline-flex items-center gap-2">
                         <CandidateMark label={t.candidate} />
@@ -371,7 +404,7 @@ function Trials({ trials }: { trials: EvalTrial[] }) {
                       </span>
                     </th>
                     <td className="px-4 py-3">
-                      <TrialStatusBadge status={t.status} />
+                      <TrialStatusBadge status={t.status} reason={t.failure_reason} />
                     </td>
                     <td className="px-4 py-3 text-muted">{t.failure_reason ? humanReason(t.failure_reason) : ""}</td>
                     <td className="px-4 py-3">
@@ -384,7 +417,7 @@ function Trials({ trials }: { trials: EvalTrial[] }) {
                           Open run
                         </Link>
                       ) : (
-                        <span className="text-faint">No run yet</span>
+                        <span className="text-faint">{settled || t.failure_reason ? "No run" : "No run yet"}</span>
                       )}
                     </td>
                   </tr>

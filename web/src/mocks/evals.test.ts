@@ -66,6 +66,21 @@ describe("seeded fixtures", () => {
     expect(page.next_cursor).toBeUndefined();
   });
 
+  it("seeds trial rows the way the server leaves them", async () => {
+    const completed = await mockApi.getEval("eval-completed");
+    // The worker pairs eval_trial_failed with a failed trial only.
+    for (const t of completed.trials ?? []) {
+      if (t.failure_reason === "eval_trial_failed") expect(t.status).toBe("failed");
+    }
+    // A cancel leaves a trial that never started not_started, with reason cancelled and no run.
+    const cancelled = await mockApi.getEval("eval-cancelled");
+    expect(cancelled.trials?.find((t) => t.candidate === "b" && t.ordinal === 1)).toMatchObject({
+      status: "not_started",
+      failure_reason: "cancelled",
+    });
+    expect(cancelled.trials?.find((t) => t.candidate === "b" && t.ordinal === 1)?.run_id).toBeUndefined();
+  });
+
   it("leaves room under the two-active cap, so the mock build can create a draft", async () => {
     const created = await draft();
     expect(created.status).toBe("draft");
@@ -292,6 +307,12 @@ describe("confirm", () => {
     expect(after.trials?.every((t) => t.run_id === undefined && t.status === "not_started")).toBe(true);
   });
 
+  it("refuses a non-positive revision before it looks the eval up", async () => {
+    for (const id of ["eval-foreign", "00000000-0000-4000-8000-00000000dead", "eval-running"]) {
+      await expectReason(mockApi.confirmEval(id, { revision: 0, ...ALL_CONSENT }), 400, "invalid_eval_request");
+    }
+  });
+
   it("checks teardown, then the issue, before consent", async () => {
     const view = await draft();
     ctl.setTeardownPending(view.id);
@@ -431,19 +452,30 @@ describe("serial trial admission", () => {
 describe("cancel and delete", () => {
   beforeEach(() => ctl.reset("fixtures"));
 
-  it("cancels a draft and a running eval, and refuses a terminal one", async () => {
+  it("cancels a draft and a running eval, and returns a terminal one's view unchanged", async () => {
     const created = await draft();
     for (const id of [created.id, "eval-running"]) {
       const view = await mockApi.cancelEval(id);
       expect(view.status).toBe("cancelled");
       expect(view.finished_at).toBeTruthy();
     }
+    // control.go treats completed, failed and cancelled as success: 200 with the current view.
     for (const id of ["eval-completed", "eval-cancelled", "eval-failed"]) {
-      await expectReason(mockApi.cancelEval(id), 409, "eval_state_conflict");
+      const before = await mockApi.getEval(id);
+      await expect(mockApi.cancelEval(id)).resolves.toEqual(before);
+      expect(await mockApi.getEval(id)).toEqual(before);
     }
     const running = await mockApi.getEval("eval-running");
     expect(running.trials?.find((t) => t.run_id)?.status).toBe("cancelled");
     expect(running.trials?.filter((t) => t.status === "not_started").every((t) => t.failure_reason === "cancelled")).toBe(true);
+  });
+
+  it("answers an injected cancel conflict once with 409 eval_state_conflict, after the owner lookup", async () => {
+    ctl.failNextCancelWithConflict();
+    await expectReason(mockApi.cancelEval("eval-foreign"), 404, "eval_resource_not_found");
+    await expectReason(mockApi.cancelEval("eval-running"), 409, "eval_state_conflict");
+    expect((await mockApi.getEval("eval-running")).status).toBe("running");
+    await expect(mockApi.cancelEval("eval-running")).resolves.toMatchObject({ status: "cancelled" });
   });
 
   it("deletes a draft or a terminal eval and refuses an active one", async () => {

@@ -4,7 +4,7 @@
 // as fallback.
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useLocation } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
 import type { EvalListItem } from "../lib/apiTypes";
 import { evalReasonText } from "../lib/evalReasons";
@@ -25,8 +25,17 @@ const TD = "px-4 py-3 align-top";
 
 export function Evals() {
   const repoLabel = useRepoLabels();
-  // The detail page navigates here after a delete and says so through router state.
-  const deleted = (useLocation().state as { evalDeleted?: boolean } | null)?.evalDeleted === true;
+  const navigate = useNavigate();
+  const location = useLocation();
+  // The detail page navigates here after a delete and says so through router state. The notice is
+  // read once, then the state is cleared so a reload or a back-and-forward does not repeat it.
+  const hasDeletedState = (location.state as { evalDeleted?: boolean } | null)?.evalDeleted === true;
+  const [deleted] = useState(hasDeletedState);
+  useEffect(() => {
+    if (hasDeletedState) navigate(".", { replace: true, state: null });
+  }, [hasDeletedState, navigate]);
+  // "Try again" disappears once clicked; focus moves to the page heading rather than <body>.
+  const headingRef = useRef<HTMLHeadingElement>(null);
   const [rows, setRows] = useState<EvalListItem[]>([]);
   const [cursor, setCursor] = useState<string | undefined>(undefined);
   const [loaded, setLoaded] = useState(false);
@@ -66,7 +75,11 @@ export function Evals() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Evals"
+        titleNode={
+          <h1 ref={headingRef} tabIndex={-1} className="text-xl font-semibold tracking-tight outline-hidden">
+            Evals
+          </h1>
+        }
         description="Run one issue against two candidate configurations, then compare how their trials did."
         actions={<CreateEvalLink />}
       />
@@ -76,7 +89,14 @@ export function Evals() {
         <div className="space-y-2">
           <Alert message={error} />
           {!loaded && (
-            <Button variant="secondary" size="sm" onClick={() => loadPage()}>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                headingRef.current?.focus();
+                loadPage();
+              }}
+            >
               Try again
             </Button>
           )}
@@ -94,54 +114,64 @@ export function Evals() {
         />
       ) : (
         <>
-          <Card flush className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <caption className="sr-only">Your evals, newest first</caption>
-              <thead>
-                <tr className="border-b border-edge text-[12.5px] text-muted">
-                  <th scope="col" className={TH}>Repo</th>
-                  <th scope="col" className={TH}>Issue</th>
-                  <th scope="col" className={TH}>Status</th>
-                  <th scope="col" className={TH}>Revision</th>
-                  <th scope="col" className={TH}>Created</th>
-                  <th scope="col" className={TH}>Reason</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-edge">
-                {rows.map((row) => {
-                  const repo = repoLabel(row.repo_id);
-                  return (
-                    <tr key={row.id} className="hover:bg-raised/40">
-                      <td className={TD}>
-                        <Link
-                          to={`/evals/${encodeURIComponent(row.id)}`}
-                          aria-label={`Open eval: ${repo}, issue #${row.issue_iid}`}
-                          className="break-all font-medium text-fg underline-offset-2 hover:underline"
-                        >
-                          {repo}
-                        </Link>
-                      </td>
-                      <td className={TD}>
-                        <Link
-                          to={`/repos/${encodeURIComponent(row.repo_id)}/issues/${row.issue_iid}`}
-                          className="whitespace-nowrap text-muted underline-offset-2 hover:text-fg hover:underline"
-                        >
-                          #{row.issue_iid}
-                        </Link>
-                      </td>
-                      <td className={TD}>
-                        <EvalStatusBadge status={row.status} />
-                      </td>
-                      <td className={`${TD} tabular-nums text-muted`}>{row.revision}</td>
-                      <td className={`${TD} whitespace-nowrap text-muted`}>
-                        <LocalTime iso={row.created_at} />
-                      </td>
-                      <td className={`${TD} text-muted`}>{row.failure_reason ? humanReason(row.failure_reason) : ""}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+          <Card flush>
+            {/* Scrolls sideways on a narrow screen; focusable so a keyboard user can reach the
+                columns past the edge. */}
+            <div
+              role="region"
+              aria-label="Eval list"
+              tabIndex={0}
+              data-testid="eval-list-scroller"
+              className="overflow-x-auto rounded-xl"
+            >
+              <table className="w-full text-left text-sm">
+                <caption className="sr-only">Your evals, newest first</caption>
+                <thead>
+                  <tr className="border-b border-edge text-[12.5px] text-muted">
+                    <th scope="col" className={TH}>Repo</th>
+                    <th scope="col" className={TH}>Issue</th>
+                    <th scope="col" className={TH}>Status</th>
+                    <th scope="col" className={TH}>Revision</th>
+                    <th scope="col" className={TH}>Created</th>
+                    <th scope="col" className={TH}>Reason</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-edge">
+                  {rows.map((row) => {
+                    const repo = repoLabel(row.repo_id);
+                    return (
+                      <tr key={row.id} className="hover:bg-raised/40">
+                        <td className={`${TD} min-w-40`}>
+                          <Link
+                            to={`/evals/${encodeURIComponent(row.id)}`}
+                            aria-label={`Open eval: ${repo}, issue #${row.issue_iid}`}
+                            className="break-words font-medium text-fg underline-offset-2 hover:underline"
+                          >
+                            {repo}
+                          </Link>
+                        </td>
+                        <td className={TD}>
+                          <Link
+                            to={`/repos/${encodeURIComponent(row.repo_id)}/issues/${row.issue_iid}`}
+                            className="whitespace-nowrap text-muted underline-offset-2 hover:text-fg hover:underline"
+                          >
+                            #{row.issue_iid}
+                          </Link>
+                        </td>
+                        <td className={TD}>
+                          <EvalStatusBadge status={row.status} />
+                        </td>
+                        <td className={`${TD} tabular-nums text-muted`}>{row.revision}</td>
+                        <td className={`${TD} whitespace-nowrap text-muted`}>
+                          <LocalTime iso={row.created_at} />
+                        </td>
+                        <td className={`${TD} text-muted`}>{row.failure_reason ? humanReason(row.failure_reason) : ""}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </Card>
           <div className="flex flex-wrap items-center gap-3 text-sm text-muted">
             <span role="status">

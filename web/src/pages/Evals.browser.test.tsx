@@ -4,6 +4,7 @@ import { page, userEvent } from "vitest/browser";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { EvalView } from "./EvalView";
+import { Evals } from "./Evals";
 import { api, type Repo } from "../lib/api";
 import type { EvalView as EvalViewData } from "../lib/apiTypes";
 import { evalMockControls as ctl, evalsApi } from "../mocks/mockApi/evals";
@@ -21,7 +22,7 @@ vi.mock("../mocks/mockApi/shared", async (original) => ({
 
 vi.mock("../lib/api", async (original) => ({
   ...(await original<typeof import("../lib/api")>()),
-  api: { getEval: vi.fn(), cancelEval: vi.fn(), deleteEval: vi.fn(), listRepos: vi.fn() },
+  api: { getEval: vi.fn(), cancelEval: vi.fn(), deleteEval: vi.fn(), listRepos: vi.fn(), listEvals: vi.fn() },
 }));
 
 const WIDTH = 390;
@@ -111,6 +112,13 @@ describe.each(["dawn", "ember"])("eval detail at %s, 390px", (theme) => {
     expect(within(table).getAllByRole("columnheader").map((th) => th.textContent)).toEqual(["Trial", "Status", "Reason", "Run"]);
     // The pinned cell paints an opaque background, so scrolled cells never show through it.
     expect(getComputedStyle(rowHeaders[0]).backgroundColor).not.toMatch(/rgba\(0, 0, 0, 0\)|transparent/);
+    // Its right divider is painted by the cell itself (an inset shadow), so it travels with the
+    // pinned column instead of staying behind in the collapsed table grid.
+    for (const th of [within(table).getByRole("columnheader", { name: "Trial" }), ...rowHeaders]) {
+      const shadow = getComputedStyle(th).boxShadow;
+      expect(shadow, `${th.textContent} divider`).toMatch(/inset/);
+      expect(shadow).toMatch(/-1px 0px 0px 0px/);
+    }
 
     // Tab walks every focus stop in document order, each with the visible ring.
     const stops = Array.from(
@@ -126,5 +134,52 @@ describe.each(["dawn", "ember"])("eval detail at %s, 390px", (theme) => {
       const style = getComputedStyle(stop);
       expect(style.boxShadow, `${stop.tagName} ring`).not.toBe("none");
     }
+  });
+});
+
+describe.each(["dawn", "ember"])("eval list at %s, 390px", (theme) => {
+  it("keeps the repo label readable and lets the keyboard reach the columns past the edge", async () => {
+    await page.viewport(WIDTH, 844);
+    document.documentElement.setAttribute("data-theme", theme);
+    ctl.reset("fixtures");
+    vi.mocked(api.listEvals).mockImplementation(evalsApi.listEvals);
+    vi.mocked(api.listRepos).mockResolvedValue({
+      repos: [
+        { id: "repo-uzi", path_with_namespace: "vtmocanu/uzi" },
+        { id: "repo-atlas", path_with_namespace: "vtmocanu/atlas-api" },
+      ] as Repo[],
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/evals"]}>
+        <main className="min-w-0 px-4 py-4">
+          <Routes>
+            <Route path="/evals" element={<Evals />} />
+          </Routes>
+        </main>
+      </MemoryRouter>,
+    );
+    const scroller = await screen.findByRole("region", { name: "Eval list" });
+    const atlas = await screen.findByRole("link", { name: "Open eval: vtmocanu/atlas-api, issue #290" });
+
+    // The list scrolls inside its own region, which Tab reaches with the visible ring.
+    expect(scroller.tabIndex).toBe(0);
+    expect(scroller.scrollWidth).toBeGreaterThan(scroller.clientWidth);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(WIDTH);
+    (document.activeElement as HTMLElement | null)?.blur();
+    let reached = false;
+    for (let i = 0; i < 10 && !reached; i++) {
+      await userEvent.tab();
+      reached = document.activeElement === scroller;
+    }
+    expect(reached).toBe(true);
+    expect(scroller.matches(":focus-visible")).toBe(true);
+    expect(getComputedStyle(scroller).boxShadow).not.toBe("none");
+
+    // The repo label keeps whole words on a line instead of one character per line.
+    const cell = atlas.closest("td") as HTMLElement;
+    expect(cell.getBoundingClientRect().width).toBeGreaterThanOrEqual(150);
+    const lineHeight = parseFloat(getComputedStyle(atlas).lineHeight);
+    expect(atlas.getBoundingClientRect().height).toBeLessThanOrEqual(lineHeight * 2 + 1);
   });
 });
