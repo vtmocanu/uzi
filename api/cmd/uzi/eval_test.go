@@ -608,3 +608,126 @@ func TestEvalPublicationReportRendering(t *testing.T) {
 		}
 	}
 }
+
+const evalTestIssueIID = 4814
+
+func TestEvalListShowsRepoAndIssueColumns(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		reply   string
+		present bool
+	}{
+		{"fields present", `{"evals":[{"id":"` + evalTestID + `","repo_id":"` + evalTestRepo + `","issue_iid":4814,"status":"completed"}]}`, true},
+		{"older server omits fields", `{"evals":[{"id":"` + evalTestID + `","status":"completed"}]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, tc.reply)
+			}, false, "list")
+			if code != uzicli.ExitOK || stderr != "" {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+			}
+			lines := strings.Split(strings.TrimSpace(out), "\n")
+			if len(lines) != 2 {
+				t.Fatalf("expected a header and one row: %q", out)
+			}
+			header, row := strings.Fields(lines[0]), strings.Fields(lines[1])
+			if strings.Join(header[:3], " ") != "Eval Repo Issue" {
+				t.Fatalf("header is missing the Repo and Issue columns: %q", lines[0])
+			}
+			if tc.present {
+				if len(row) < 4 || row[0] != evalTestID || row[1] != evalTestRepo || row[2] != fmt.Sprint(evalTestIssueIID) || row[3] != "completed" {
+					t.Fatalf("row does not carry the repo and issue: %q", lines[1])
+				}
+			} else if len(row) != 2 || row[0] != evalTestID || row[1] != "completed" {
+				t.Fatalf("an older server must leave the Repo and Issue cells empty: %q", lines[1])
+			}
+		})
+	}
+}
+
+func TestEvalGetShowsRepoAndIssueRowsWhenPresent(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra string
+		repo  bool
+		issue bool
+	}{
+		{"both", `,"repo_id":"` + evalTestRepo + `","issue_iid":4814`, true, true},
+		{"older server", ``, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, `{"id":"`+evalTestID+`","status":"draft","revision":1`+tc.extra+`}`)
+			}, false, "get", evalTestID)
+			if code != uzicli.ExitOK || stderr != "" {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+			}
+			if got := evalHasRow(out, "Repo", evalTestRepo); got != tc.repo {
+				t.Errorf("Repo row present=%v, want %v in %q", got, tc.repo, out)
+			}
+			if got := evalHasRow(out, "Issue", fmt.Sprint(evalTestIssueIID)); got != tc.issue {
+				t.Errorf("Issue row present=%v, want %v in %q", got, tc.issue, out)
+			}
+			if !evalHasRow(out, "Eval", evalTestID) || !evalHasRow(out, "Status", "draft") {
+				t.Errorf("get lost its base rows: %q", out)
+			}
+		})
+	}
+}
+
+func TestEvalGetJSONIsAPassThroughWithRepoAndIssue(t *testing.T) {
+	const body = `{"id":"` + evalTestID + `","repo_id":"` + evalTestRepo + `","issue_iid":4814,"status":"draft","revision":1}`
+	code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}, false, "get", evalTestID, "--json")
+	if code != uzicli.ExitOK || stderr != "" {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	var got, want any
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("stdout is not JSON: %q", out)
+	}
+	_ = json.Unmarshal([]byte(body), &want)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("--json changed the server body: %q", out)
+	}
+}
+
+func TestEvalSharedHumanOutputDoesNotGainRepoOrIssueRows(t *testing.T) {
+	const reply = `{"id":"` + evalTestID + `","repo_id":"` + evalTestRepo + `","issue_iid":4814,"status":"draft","revision":1}`
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"report", []string{"report", evalTestID}},
+		{"cancel", []string{"cancel", evalTestID}},
+		{"confirm", []string{"confirm", evalTestID, "--revision", "1"}},
+		{"create", []string{"create", "--repo", evalTestRepo, "--issue", "4814", "--candidate", "a=claude:sonnet", "--candidate", "b=codex:gpt-5", "--lead-reviewer", "claude:opus"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, reply)
+			}, false, tc.args...)
+			if code != uzicli.ExitOK {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+			}
+			if !evalHasRow(out, "Eval", evalTestID) {
+				t.Fatalf("expected the shared eval table in %q", out)
+			}
+			if evalHasRow(out, "Repo", evalTestRepo) || evalHasRow(out, "Issue", "4814") {
+				t.Errorf("%s human output gained Repo or Issue rows: %q", tc.name, out)
+			}
+		})
+	}
+}
+
+// evalHasRow reports whether the two-column human table has a row whose label and value match.
+func evalHasRow(out, label, value string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		if fields := strings.Fields(line); len(fields) == 2 && fields[0] == label && fields[1] == value {
+			return true
+		}
+	}
+	return false
+}

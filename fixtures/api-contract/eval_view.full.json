@@ -1,0 +1,116 @@
+{
+  "finished_at": "2020-01-02T03:04:05Z",
+  "trials": [
+    {
+      "holdout": {
+        "verdict": "x",
+        "reason": "x",
+        "elapsed_ms": 1,
+        "artifact_digest": "x",
+        "tree_sha": "x"
+      },
+      "model_verdict": "x",
+      "joined_verdict": "x",
+      "disagree": true,
+      "id": "01000000-0000-0000-0000-000000000000",
+      "candidate": "x",
+      "ordinal": 1,
+      "run_id": "01000000-0000-0000-0000-000000000000",
+      "status": "x",
+      "failure_reason": "x",
+      "queue_ms": 1,
+      "active_ms": 1,
+      "elapsed_ms": 1,
+      "limit_wait_count": 1,
+      "cost_status": "x",
+      "cost_usd": 1.5,
+      "patch_size": 1
+    }
+  ],
+  "id": "01000000-0000-0000-0000-000000000000",
+  "repo_id": "01000000-0000-0000-0000-000000000000",
+  "issue_iid": 1,
+  "revision": 1,
+  "status": "x",
+  "failure_reason": "x",
+  "admission_summary": {
+    "publication": {
+      "mode": "x",
+      "reason": "x",
+      "repo_id": "01000000-0000-0000-0000-000000000000",
+      "repository": "x",
+      "policy_revision": 1,
+      "audience": "x",
+      "target_ref": "x",
+      "implicit_base": true,
+      "base_sha": "x",
+      "max_drafts": 1,
+      "automation_notice": "x",
+      "review_lifetime_seconds": 1,
+      "expected_check_pairs": [
+        {
+          "app_id": 1,
+          "name": "x"
+        }
+      ]
+    },
+    "max_iterations": 1,
+    "plan_max_revisions": 1,
+    "repo_devbox_opt_in": true,
+    "tool_packages": [
+      "x"
+    ],
+    "issue_digest": "x",
+    "base_sha": "x",
+    "max_trials": 1,
+    "trial_wall_seconds": 1,
+    "estimated_spend_usd": 1.5,
+    "spend_threshold_usd": 1.5,
+    "capacity_notice": "x",
+    "spend_notice": "x",
+    "has_repo_env": true,
+    "provider_revision": 1,
+    "candidate": {
+      "label": "x",
+      "harness": "x",
+      "model": "x",
+      "effort": "x",
+      "provider_id": "01000000-0000-0000-0000-000000000000",
+      "trials": 1
+    },
+    "candidates": [
+      {
+        "label": "x",
+        "harness": "x",
+        "model": "x",
+        "effort": "x",
+        "provider_id": "01000000-0000-0000-0000-000000000000",
+        "trials": 1,
+        "provider_revision": 1
+      }
+    ],
+    "grading": {
+      "lead_reviewer": {
+        "harness": "x",
+        "model": "x",
+        "effort": "x",
+        "provider": "01000000-0000-0000-0000-000000000000"
+      },
+      "endpoint": "x",
+      "lead_provider_revision": 1,
+      "cross_reviewer": {
+        "harness": "x",
+        "model": "x",
+        "effort": "x",
+        "provider": "01000000-0000-0000-0000-000000000000"
+      },
+      "cross_endpoint": "x",
+      "cross_provider_revision": 1,
+      "rubric_version": 1,
+      "admission_notice": "x",
+      "max_pairwise_runs": 1,
+      "max_runs": 1
+    }
+  },
+  "trial_id": "01000000-0000-0000-0000-000000000000"
+}

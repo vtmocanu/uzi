@@ -1,0 +1,17 @@
+{
+  "id": "00000000-0000-0000-0000-000000000000",
+  "repo_id": "00000000-0000-0000-0000-000000000000",
+  "issue_iid": 0,
+  "revision": 0,
+  "status": "",
+  "admission_summary": {
+    "issue_digest": "",
+    "base_sha": "",
+    "max_trials": 0,
+    "trial_wall_seconds": 0,
+    "estimated_spend_usd": null,
+    "capacity_notice": "",
+    "spend_notice": "",
+    "has_repo_env": false
+  }
+}

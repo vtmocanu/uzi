@@ -79,6 +79,12 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	expect(bearerReqBody(router, http.MethodPut, path, ownerToken, manifest), http.StatusConflict, "holdout_image_not_allowed")
 	expect(cookieReq(t, router, http.MethodPut, images+"/"+digest, adminJWT, ""), http.StatusNoContent, "")
 	expect(bearerReq(router, http.MethodGet, images, adminToken), http.StatusOK, digest)
+	// A non-admin session must not read the admin holdout-image allowlist, and the
+	// refusal must not echo the digest the admin just added.
+	nonAdminList := cookieReq(t, router, http.MethodGet, images, ownerJWT, "")
+	if nonAdminList.Code != http.StatusForbidden || strings.Contains(nonAdminList.Body.String(), digest) {
+		t.Fatalf("non-admin cookie GET %s = %d %s, want 403 without the seeded digest", images, nonAdminList.Code, nonAdminList.Body.String())
+	}
 	expect(bearerReqBody(router, http.MethodPut, path, adminToken, manifest), http.StatusForbidden, "read-only")
 	expect(bearerReq(router, http.MethodPost, path+"/verify", adminToken), http.StatusForbidden, "read-only")
 	foreignToken := cliMintToken(t, pool, cliSeedUser(t, pool, false), "user")

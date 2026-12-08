@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -131,6 +132,29 @@ type evalLookupMiss struct{}
 
 func (evalLookupMiss) Scan(...any) error { return pgx.ErrNoRows }
 
+// assertFrozenFields checks, non-fatally, that the marshaled view carries the eval's frozen
+// repo_id and issue_iid under their wire keys. It reads the raw JSON so it needs no typed
+// field for them.
+func assertFrozenFields(t *testing.T, label string, view View, repo uuid.UUID, iid int64) {
+	t.Helper()
+	raw, err := json.Marshal(view)
+	if err != nil {
+		t.Errorf("frozen-fields[%s]: marshal view: %v", label, err)
+		return
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Errorf("frozen-fields[%s]: view is not a JSON object: %v", label, err)
+		return
+	}
+	if got, want := string(fields["repo_id"]), fmt.Sprintf("%q", repo.String()); got != want {
+		t.Errorf("frozen-fields[%s]: repo_id = %s, want %s", label, got, want)
+	}
+	if got, want := string(fields["issue_iid"]), fmt.Sprint(iid); got != want {
+		t.Errorf("frozen-fields[%s]: issue_iid = %s, want %s", label, got, want)
+	}
+}
+
 func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 	dsn := os.Getenv("UZI_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -208,6 +232,7 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 		draft.AdmissionSummary.Publication.Reason != "draft_unsupported" {
 		t.Fatalf("draft = %+v, %v", draft, err)
 	}
+	assertFrozenFields(t, "create", draft, repo, 9)
 	consent := draft.AdmissionSummary.Grading
 	if consent == nil || consent.MaxRuns != 2 || consent.MaxPairwiseRuns != 2 || consent.Endpoint != "https://api.anthropic.com" ||
 		consent.RubricVersion != 1 || consent.LeadReviewer.Model != "opus" || consent.LeadReviewer.Effort != "high" {
@@ -267,6 +292,7 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 	if err != nil || replayed.ID != draft.ID || replayed.AdmissionSummary.BaseSHA != draft.AdmissionSummary.BaseSHA {
 		t.Fatalf("create replay = %+v, %v", replayed, err)
 	}
+	assertFrozenFields(t, "replay", replayed, repo, 9)
 	changed := req
 	changed.LeadReviewer = &ReviewerRequest{Harness: "claude", Model: "sonnet"}
 	if _, err := svc.Create(ctx, owner, changed); !errors.Is(err, ErrIdempotencyConflict) {
@@ -298,6 +324,7 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 	if err != nil || running.Status != "running" || len(running.Trials) != 2 {
 		t.Fatalf("confirm = %+v, %v", running, err)
 	}
+	assertFrozenFields(t, "draft-confirm", running, repo, 9)
 	// A confirmed eval keeps returning its result even after the issue closes.
 	src.issue.State = "closed"
 	again, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision, true, false, true)
