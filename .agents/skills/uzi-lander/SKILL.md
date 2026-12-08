@@ -489,15 +489,12 @@ For a queued sweep issue without a run ID, use the watcher's `watch-issue.sh` at
    S/merge.sh OWNER/REPO PR --expect-head <sha you watched> --expect-closes <N,...|none>   # squash + delete-branch + admin
    ```
 
-   For `vtmocanu/uzi` main, exit 12 means main changed changelog-policy files since the PR's merge-base: rebase or merge main, wait for fresh exact-head CI, re-run `merge.sh`; merges outside it bypass this guard.
-   That check uses the helper's own checkout and an exact GitHub origin URL allowlist for `vtmocanu/uzi`.
-   Exit 13 (`MIGRATION_COLLISION`): an added/renamed/copied migration is at or below the live base head: renumber with `land-prep.sh`, then get fresh exact-head CI and review. Unreadable PR files or base migrations: exit 2. The check shares takeover's parser; a base move outside the lander lock after the snapshot remains a race.
-   Exit 14 (`ACTIVE_HELPER`): wait or cancel with terminal/custody verification. Exit 4: ownership unreadable. Neither permits out-of-band merge.
-   Exit 15 (`CHANGELOG_FRAGMENTS_UNCITED`): 2+ added fragments, no headline cites the PR or a same-repo issue this merge closes; add `#PR` to one.
+   Exits 12-15 (changelog policy, migration collision, active helper, uncited fragments): see `references/merge-mechanics.md`.
+   **Merge lane (`vtmocanu/uzi` main):** run `merge.sh` with no `MERGE?` first; on `LANE=self_serve` send the tower `MERGED #N <sha>`; on exit 17 (`LANE=ask_tower`) send `MERGE?`, then `--tower-go` after its GO only. Details: `references/self-serve.md`.
    It refuses on a moved head, an active helper, red, pending or no passing required checks, a
    git conflict, or (exit 5) any unresolved thread, open code-scanning alert or
    unacknowledged comment, or (exit 10) a `chore(release):` commit's CI that a merge would still supersede on
-   `main`: a pending run, or a running one in a workflow that still cancels (a running `ci.yml`/`kind-smoke.yml` run finishes since #4107 and is allowed when the PR leaves that file alone; also allowed when its tag is already on origin and `release-ci-coverage.py` reports it covered without that run: the line names the rule), takes the repo-wide merge lock (exit 7 = another lander is merging; wait
+   `main`: a pending run, or a running one in a workflow that still cancels (exceptions: `references/merge-mechanics.md`), takes the repo-wide merge lock (exit 7 = another lander is merging; wait
    for its `main` run to appear), confirms `MERGED`, prints `MERGE_SHA`, writes the trail
    line and releases the claim. A classifier block prints the exact command for the
    user's `!` line; after they run it, reconcile the evidence the out-of-band merge skipped
@@ -781,7 +778,7 @@ unattributed process. Tell dependent peers which obligation remains.
 - `references/review-signals.md` every pollable surface per bot; `references/ci-red.md` attributing a red CI test locally; `references/coderabbit-triage.md`
   verifying and deciding findings; `references/mr-rework.md` coordinating with uzi's own
   rework; `references/merge-mechanics.md` ruleset, red `main`, post-merge CI;
-  `references/batch.md` landing the whole open-PR set in order; `references/renovate.md`
+  `references/batch.md` landing the whole open-PR set in order; `references/self-serve.md` the merge-lane gate; `references/renovate.md`
   Renovate, devbox and other dependency PRs; `references/advisory.md` landing and
   publishing a private GHSA fix; `references/orphans.md` + `scripts/orphans.sh` unclaimed run PRs.
 

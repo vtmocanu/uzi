@@ -81,6 +81,12 @@ if [ "\${1:-}" = pr ] && [ "\${2:-}" = view ]; then
       [ "\$c" -ge 2 ] || oid= ;;
   esac
   if [ "\${CONFIRM_AFTER_MERGE:-0}" = 1 ] && [ -s "$WORK/merge.log" ]; then st=MERGED; oid='$MSHA'; fi
+  # merge.sh's non-merge check after a failed gh pr merge. VIEW_AUTOMERGE=fail|pending.
+  case "\$*" in *autoMergeRequest*)
+    [ "\${VIEW_AUTOMERGE:-none}" != fail ] || exit 1
+    am=null; [ "\${VIEW_AUTOMERGE:-none}" != pending ] || am='{"enabledAt":"2026-01-01T00:00:00Z"}'
+    printf '{"state":"%s","headRefOid":"%s","autoMergeRequest":%s}\n' "\$st" '$HEAD' "\$am"; exit 0 ;;
+  esac
   case "\$*" in
     *closingIssuesReferences*)
       [ "\${CLOSES_FAIL:-0}" = 1 ] && exit 1
@@ -144,7 +150,26 @@ if [ "\${1:-}" = api ]; then
       exit 0 ;;
     *'/issues/42/comments'*) if [ -n "\${COMMENTS_FILE:-}" ]; then cat "\$COMMENTS_FILE"; else echo '[]'; fi; exit 0 ;;
     *'/pulls/42/reviews'*) echo '[]'; exit 0 ;;
-    *'/git/ref/tags/'*) [ -n "\${TAG_REF_JSON:-}" ] || { echo 'HTTP 404' >&2; exit 1; }; printf '%s\n' "\$TAG_REF_JSON"; exit 0 ;;
+    # The lane gate's per-workflow run listings, served only under the merge lock. A value of
+    # FAIL is an unreadable read. LANE_RELAUTO_JSON defaults to no runs; the CI ones to none.
+    *'/actions/workflows/'*)
+      [ -f "\$UZI_LANDER_STATE_DIR/locks/merge/uuid" ] || { echo 'lane read outside merge lock' >&2; exit 99; }
+      case "\$*" in
+        # LANE_RELAUTO_ACTIVE=<status> reports one run for that status query only.
+        *release-auto.yml*)
+          v='{"total_count":0,"workflow_runs":[]}'
+          case "\$*" in *"status=\${LANE_RELAUTO_ACTIVE:-none}&"*) v='{"total_count":1,"workflow_runs":[{"status":"x","id":1}]}' ;; esac
+          v=\${LANE_RELAUTO_JSON-\$v} ;;
+        *kind-smoke.yml*) v=\${LANE_KIND_JSON-'{"total_count":0,"workflow_runs":[]}'} ;;
+        *ci.yml*) v=\${LANE_CI_JSON-'{"total_count":0,"workflow_runs":[]}'} ;;
+        *) exit 1 ;;
+      esac
+      [ "\$v" != FAIL ] || exit 1
+      printf '%s\n' "\$v"; exit 0 ;;
+    # TAG_REF_DIR/<tag> serves one tag ref each (no file = 404), overriding TAG_REF_JSON.
+    *'/git/ref/tags/'*) if [ -n "\${TAG_REF_DIR:-}" ]; then t="\$*"; t=\${t##*/git/ref/tags/}; t=\${t%% *}
+        [ -f "\$TAG_REF_DIR/\$t" ] || { echo 'HTTP 404' >&2; exit 1; }; cat "\$TAG_REF_DIR/\$t"; exit 0; fi
+      [ -n "\${TAG_REF_JSON:-}" ] || { echo 'HTTP 404' >&2; exit 1; }; printf '%s\n' "\$TAG_REF_JSON"; exit 0 ;;
     *'/git/tags/'*) [ -n "\${TAG_OBJ_JSON:-}" ] || { echo 'HTTP 404' >&2; exit 1; }; printf '%s\n' "\$TAG_OBJ_JSON"; exit 0 ;;
   esac
   case "\$*" in *'/rules/branches/main'*)
@@ -194,10 +219,38 @@ fi
 # Open PRs stacked on the head branch: STACKED_JSON (default none), STACKED_FAIL=1 = unreadable.
 if [ "\${1:-}" = pr ] && [ "\${2:-}" = list ]; then
   echo "\$*" >> "$WORK/list.log"
+  # LOCK_STEAL=1: another lander breaks this holder's lock (TTL) during the run.
+  [ "\${LOCK_STEAL:-0}" != 1 ] || printf successor > "\$UZI_LANDER_STATE_DIR/locks/merge/token"
   [ "\${STACKED_FAIL:-0}" != 1 ] || exit 1
   printf '%s\n' "\${STACKED_JSON:-[]}"; exit 0
 fi
-if [ "\${1:-}" = pr ] && [ "\${2:-}" = merge ]; then echo "\$*" >> "$WORK/merge.log"; exit 0; fi
+if [ "\${1:-}" = pr ] && [ "\${2:-}" = merge ]; then
+  # CONTEND=1: while the holder sits in this forge call, its lock is made older than the old
+  # TTL and a second invocation (with --tower-go) tries to take it.
+  if [ "\${CONTEND:-0}" = 1 ]; then
+    L="\$UZI_LANDER_STATE_DIR/locks/merge"
+    cat "\$L/token" > "$WORK/contend.before"; touch -t 200001010000 "\$L"
+    crc=0; CONTEND=0 bash "\$CONTEND_SCRIPT" test/repo 42 --no-rework-check --tower-go > "$WORK/contend.out" 2>&1 || crc=\$?
+    echo "\$crc" > "$WORK/contend.rc"
+    cat "\$L/token" > "$WORK/contend.after" 2>/dev/null || true
+  fi
+  # The merge runs as the child whose pid is recorded in the lock.
+  [ "\$(cat "\$UZI_LANDER_STATE_DIR/locks/merge/forge.pid" 2>/dev/null)" = "\$\$" ] \
+    || { echo 'gh pr merge ran without its pid recorded in the merge lock' >&2; exit 98; }
+  # TERM_HOLDER=1: SIGTERM the holder while this forge child is alive, then probe the lock.
+  if [ "\${TERM_HOLDER:-0}" = 1 ]; then
+    L="\$UZI_LANDER_STATE_DIR/locks/merge"
+    kill -TERM "\$(cat "\$L/pid")"; /bin/sleep 1
+    if [ -d "\$L" ]; then echo kept > "$WORK/term.lock"; else echo gone > "$WORK/term.lock"; fi
+    crc=0; TERM_HOLDER=0 bash "\$CONTEND_SCRIPT" test/repo 42 --no-rework-check > "$WORK/term.contend.out" 2>&1 || crc=\$?
+    echo "\$crc" > "$WORK/term.contend.rc"
+    exit 0
+  fi
+  # MERGE_RC=<n>: gh pr merge fails with that exit code and MERGE_ERR on stderr (no merge recorded).
+  [ "\${MERGE_RC:-0}" = 0 ] || { [ -z "\${MERGE_ERR:-}" ] || printf '%s\n' "\$MERGE_ERR" >&2; exit "\$MERGE_RC"; }
+  echo "\$*" >> "$WORK/merge.log"
+  exit 0
+fi
 echo "unexpected gh call: \$*" >&2
 exit 1
 STUB
@@ -224,6 +277,8 @@ export UZI_LANDER_STATE_DIR="$WORK/state"
 
 CL="$WORK/state/claims"; TR="$WORK/state/trail"
 mkdir -p "$CL" "$TR"
+L="$WORK/state/locks/merge"
+seed_lock() { mkdir -p "$L"; printf '%s' "$1" > "$L/uuid"; printf '%s' "$2" > "$L/pid"; printf other-token > "$L/token"; printf same > "$L/name"; }
 seed_state() {  # a live claim + a pre-merge trail for #42, so the terminal side effects are observable
   printf '{"key":"#42","repo":"test/repo","pr":42,"owner":"tester","owner_uuid":"unknown-test","state":"pushed"}\n' > "$CL/#42.json"
   printf 'pr opened\nci green\n' > "$TR/#42.trail"
@@ -357,6 +412,10 @@ grep -q 'not MERGED' "$WORK/open.out" || fail "--confirm-only OPEN did not repor
 MERGE_STATE=OPEN; export MERGE_STATE
 merge_run() { # label -> rc, output in $WORK/m.<label>
   rm -f "$WORK/merge.log" "$WORK/runs-calls.log"
+  # A run that ends without a confirmed outcome (exit 9 here, since this stub only reaches
+  # MERGED with CONFIRM_AFTER_MERGE) keeps its lock by design; clear that one before the next
+  # case. Seeded locks name another PR or none.
+  [ "$(cat "$WORK/state/locks/merge/pr" 2>/dev/null)" != 'test/repo#42' ] || rm -rf "$WORK/state/locks/merge"
   set +e
   bash "$SCRIPT" test/repo 42 --no-rework-check ${MERGE_ARGS[@]+"${MERGE_ARGS[@]}"} > "$WORK/m.$1" 2>&1
   rc=$?
@@ -387,6 +446,122 @@ grep -qF 'MERGE_LOCK_HELD_BY=other (uuid-other' "$WORK/m.lock_held" || fail "loc
 [ ! -e "$WORK/merge.log" ] || fail "a held merge lock reached the merge"
 [ "$(wc -l < "$WORK/reg.log" | tr -d ' ')" -eq 1 ] || fail "merge-lock contention fetched the registry $(wc -l < "$WORK/reg.log" | tr -d ' ') times, want 1"
 rm -rf "$WORK/state/locks/merge" "$WORK/peers.py"
+# Per-invocation lock ownership. Same session, other invocation still running: wait (7).
+(
+  export SESSION_PEERS_NAME=same SESSION_PEERS_UUID=uuid-same SESSION_PEERS_KIND=codex
+  seed_lock uuid-same "$$"
+  merge_run lock_same_live; echo "$rc" > "$WORK/lock.rc"
+)
+[ "$(cat "$WORK/lock.rc")" -eq 7 ] || fail "same-session live invocation rc=$(cat "$WORK/lock.rc"), want 7: $(cat "$WORK/m.lock_same_live")"
+[ ! -e "$WORK/merge.log" ] || fail 'a second same-session invocation reached the merge'
+[ "$(cat "$L/token")" = other-token ] || fail 'a refused invocation removed or replaced the holder lock'
+# Same session, recorded invocation gone: break it and merge; the exit removes our own lock.
+true & dead_pid=$!; wait "$dead_pid"
+(
+  export SESSION_PEERS_NAME=same SESSION_PEERS_UUID=uuid-same SESSION_PEERS_KIND=codex
+  rm -rf "$L"; seed_lock uuid-same "$dead_pid"
+  merge_run lock_same_dead; echo "$rc" > "$WORK/lock.rc"
+)
+[ "$(cat "$WORK/lock.rc")" -eq 0 ] && [ -s "$WORK/merge.log" ] || fail "dead same-session lock not broken: $(cat "$WORK/m.lock_same_dead")"
+[ ! -e "$L" ] || fail 'a finished invocation left its own lock behind'
+# TTL steal: another lander takes the lock mid-run. The old holder must not merge and must
+# not remove its successor's lock on exit.
+export LOCK_STEAL=1
+merge_run lock_stolen
+unset LOCK_STEAL
+[ "$rc" -eq 7 ] || fail "stolen lock rc=$rc, want 7: $(cat "$WORK/m.lock_stolen")"
+grep -qF 'MERGE_LOCK_LOST' "$WORK/m.lock_stolen" || fail "lost lock not named: $(cat "$WORK/m.lock_stolen")"
+[ ! -e "$WORK/merge.log" ] || fail 'a holder that lost its lock still merged'
+[ "$(cat "$L/token" 2>/dev/null)" = successor ] || fail "the old holder's exit removed its successor's lock"
+rm -rf "$L"
+# A pid-less lock (older merge.sh) is broken only after the old TTL; a fresh one waits.
+mkdir -p "$L"; printf legacy > "$L/uuid"; printf legacy > "$L/name"
+merge_run lock_legacy_fresh
+[ "$rc" -eq 7 ] && [ ! -e "$WORK/merge.log" ] || fail "fresh pid-less lock was broken: $(cat "$WORK/m.lock_legacy_fresh")"
+touch -t 200001010000 "$L"
+merge_run lock_legacy_old
+[ "$rc" -eq 0 ] && [ -s "$WORK/merge.log" ] || fail "stale pid-less lock was not broken: $(cat "$WORK/m.lock_legacy_old")"
+rm -rf "$L"
+# The holder died while its gh pr merge child still runs: the lock stays live.
+REAL_SLEEP=$(PATH=${PATH#"$WORK/bin:"} command -v sleep)
+"$REAL_SLEEP" 60 & forge_live=$!
+true & holder_dead=$!; wait "$holder_dead"
+seed_lock uuid-gone "$holder_dead"; printf '%s' "$forge_live" > "$L/forge.pid"; printf test/repo#41 > "$L/pr"
+merge_run lock_forge_live
+kill "$forge_live" 2>/dev/null; wait "$forge_live" 2>/dev/null || true
+[ "$rc" -eq 7 ] && grep -qF 'MERGE_LOCK_HELD_BY=' "$WORK/m.lock_forge_live" || fail "live forge child lock taken over: $(cat "$WORK/m.lock_forge_live")"
+[ ! -e "$WORK/merge.log" ] && [ "$(cat "$L/token")" = other-token ] || fail 'a live forge child lost its lock'
+# Both gone with forge.pid present: the merge outcome is unknown, never reclaimed.
+merge_run lock_forge_abandoned
+[ "$rc" -eq 7 ] || fail "abandoned forge lock rc=$rc, want 7: $(cat "$WORK/m.lock_forge_abandoned")"
+grep -qF 'MERGE_LOCK_ABANDONED_IN_FORGE: test/repo#41' "$WORK/m.lock_forge_abandoned" || fail "abandoned lock not named: $(cat "$WORK/m.lock_forge_abandoned")"
+[ ! -e "$WORK/merge.log" ] && [ "$(cat "$L/token")" = other-token ] || fail 'an abandoned forge lock was reclaimed'
+rm -rf "$L"
+# Contention during the forge merge call: the holder's lock is past the old TTL, its pid is
+# alive, and a --tower-go contender must neither take nor delete it.
+export CONTEND=1 CONTEND_SCRIPT="$SCRIPT"; rm -f "$WORK"/contend.*
+merge_run lock_contend
+unset CONTEND CONTEND_SCRIPT
+[ "$rc" -eq 0 ] || fail "holder under contention rc=$rc: $(cat "$WORK/m.lock_contend")"
+[ "$(cat "$WORK/contend.rc")" -eq 7 ] || fail "contender during the merge call rc=$(cat "$WORK/contend.rc"), want 7: $(cat "$WORK/contend.out")"
+grep -qF 'MERGE_LOCK_HELD_BY=' "$WORK/contend.out" || fail "contender did not name the holder: $(cat "$WORK/contend.out")"
+[ -s "$WORK/contend.before" ] && cmp -s "$WORK/contend.before" "$WORK/contend.after" \
+  || fail 'a contender during the merge call replaced or deleted the live holder lock'
+[ ! -e "$L" ] || fail 'the holder did not release its own lock after merging'
+for t in "$WORK"/state/locks/merge.tomb.*; do [ ! -e "$t" ] || fail "a lock tomb was left behind: $t"; done
+# SIGTERM to the holder while gh pr merge still runs: the outcome is unknown, so the lock
+# survives the holder's exit trap and every contender refuses.
+export TERM_HOLDER=1 CONTEND_SCRIPT="$SCRIPT"; rm -f "$WORK"/term.*
+merge_run lock_term
+unset TERM_HOLDER
+# The killed holder returns at once; the orphaned forge child finishes on its own.
+for _ in $(seq 1 150); do [ -s "$WORK/term.contend.rc" ] && break; /bin/sleep 0.1; done
+[ "$(cat "$WORK/term.lock")" = kept ] || fail "the holder's exit trap deleted the lock while gh pr merge ran: $(cat "$WORK/m.lock_term")"
+[ "$(cat "$WORK/term.contend.rc")" -eq 7 ] || fail "contender during the orphaned merge rc=$(cat "$WORK/term.contend.rc"): $(cat "$WORK/term.contend.out")"
+[ -d "$L" ] || fail 'the lock did not survive a holder killed during gh pr merge'
+crc=0; bash "$SCRIPT" test/repo 42 --no-rework-check > "$WORK/term.after.out" 2>&1 || crc=$?
+[ "$crc" -eq 7 ] && grep -qF 'MERGE_LOCK_ABANDONED_IN_FORGE: test/repo#42' "$WORK/term.after.out" \
+  || fail "contender after the orphaned merge rc=$crc: $(cat "$WORK/term.after.out")"
+rm -rf "$L"; unset CONTEND_SCRIPT
+# gh pr merge fails: only gh's own pre-check refusal for this exact repo#PR, plus a read
+# showing OPEN at the same head with no auto-merge, releases the lock. Everything else keeps
+# it even while the PR reads OPEN: transport and 5xx failures, a pre-check naming another
+# repo or PR, and refusal-looking text from a step after the merge (e.g. --delete-branch).
+export MERGE_RC=1
+for refusal in 'X Pull request test/repo#42 is not mergeable: the merge commit cannot be cleanly created.' \
+               'Pull request test/repo#42 is not mergeable: the base branch policy prohibits the merge.'; do
+  export MERGE_ERR="$refusal"
+  merge_run forge_fail_refused
+  [ "$rc" -eq 3 ] && [ ! -e "$L" ] || fail "gh pre-check refusal kept the lock (rc=$rc): $refusal: $(cat "$WORK/m.forge_fail_refused")"
+  grep -qF "$refusal" "$WORK/m.forge_fail_refused" || fail "gh's stderr was not shown: $(cat "$WORK/m.forge_fail_refused")"
+done
+for ambiguous in 'X Pull request test/repo#43 is not mergeable: the merge commit cannot be cleanly created.' \
+                 'X Pull request test/repo#420 is not mergeable: the merge commit cannot be cleanly created.' \
+                 'X Pull request other/repo#42 is not mergeable: the merge commit cannot be cleanly created.' \
+                 'HTTP 422: Reference does not exist (https://api.github.com/repos/test/repo/git/refs/heads/agent/issue-42)' \
+                 'GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)' \
+                 'HTTP 502: Bad Gateway (https://api.github.com/graphql)' \
+                 'Post "https://api.github.com/graphql": read tcp: connection reset by peer' \
+                 'an unrecognised failure'; do
+  export MERGE_ERR="$ambiguous"
+  merge_run forge_fail_ambiguous
+  [ "$rc" -eq 3 ] && [ -d "$L" ] || fail "ambiguous failure released the lock (rc=$rc): $ambiguous: $(cat "$WORK/m.forge_fail_ambiguous")"
+  grep -qF 'MERGE_LOCK_ABANDONED_IN_FORGE: test/repo#42' "$WORK/m.forge_fail_ambiguous" || fail "abandoned line missing: $ambiguous"
+  rm -rf "$L"
+done
+export MERGE_ERR='X Pull request test/repo#42 is not mergeable: the merge commit cannot be cleanly created.'
+for v in fail pending; do
+  export VIEW_AUTOMERGE=$v
+  merge_run "forge_fail_$v"
+  [ "$rc" -eq 3 ] && [ -d "$L" ] || fail "gh pr merge failed with PR state $v: rc=$rc, lock must stay: $(cat "$WORK/m.forge_fail_$v")"
+  grep -qF 'MERGE_LOCK_ABANDONED_IN_FORGE: test/repo#42' "$WORK/m.forge_fail_$v" || fail "abandoned line missing ($v): $(cat "$WORK/m.forge_fail_$v")"
+  rm -rf "$L"
+done
+unset MERGE_RC MERGE_ERR VIEW_AUTOMERGE
+# gh returned 0 but the PR never reads MERGED (exit 9): outcome unknown, lock kept.
+( unset CONFIRM_AFTER_MERGE; merge_run forge_unconfirmed; echo "$rc" > "$WORK/unconfirmed.rc" )
+[ "$(cat "$WORK/unconfirmed.rc")" -eq 9 ] && [ -d "$L" ] || fail "unconfirmed merge released the lock: $(cat "$WORK/m.forge_unconfirmed")"
+rm -rf "$L"
 MERGE_ARGS=(--expect-head abcdef0)
 merge_run short_mismatch
 [ "$rc" -eq 8 ] || fail "short mismatch rc=$rc, want 8"
@@ -1122,15 +1297,19 @@ chmod +x "$WORK/policy-bin/git" "$WORK/policy-bin/gh" "$WORK/policy-bin/grep"
 export PATH="$WORK/policy-bin:$PATH" CONFIRM_AFTER_MERGE=1 MERGE_STATE=OPEN
 export CHECKS_JSON='[{"name":"ci","bucket":"pass"}]' CHECKS_RC=0
 export RULES_JSON='[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"ci"}]}}]'
+# The policy cases are not about the lane gate: they merge on a tower GO unless a lane
+# case empties POLICY_LANE.
+POLICY_LANE=(--tower-go)
 policy_run() {
   local repo=${1:-vtmocanu/uzi}
   if [ "$#" -gt 0 ]; then shift; fi
   rm -f "$WORK/merge.log"
+  [ "$(cat "$WORK/state/locks/merge/pr" 2>/dev/null)" != 'vtmocanu/uzi#42' ] || rm -rf "$WORK/state/locks/merge"
   set +e
   if [ "${POLICY_REWORK:-0}" = 1 ]; then
-    bash "$SCRIPT" "$repo" 42 --expect-head "$POLICY_HEAD" "$@" > "$WORK/policy.out" 2>&1
+    bash "$SCRIPT" "$repo" 42 --expect-head "$POLICY_HEAD" ${POLICY_LANE[@]+"${POLICY_LANE[@]}"} "$@" > "$WORK/policy.out" 2>&1
   else
-    bash "$SCRIPT" "$repo" 42 --expect-head "$POLICY_HEAD" --no-rework-check "$@" > "$WORK/policy.out" 2>&1
+    bash "$SCRIPT" "$repo" 42 --expect-head "$POLICY_HEAD" --no-rework-check ${POLICY_LANE[@]+"${POLICY_LANE[@]}"} "$@" > "$WORK/policy.out" 2>&1
   fi
   rc=$?
   set -e
@@ -1234,14 +1413,19 @@ chmod +x "$WORK/policy-bin/mkdir"
 POLICY_FRESH_HEAD=$POLICY_HEAD
 export POLICY_LOCK_STATE_FAIL=1
 rm -f "$POLICY_STATE_CALLS"
+# Every merge needs a real lock, --tower-go (policy_run's default here) included: refuse
+# before any forge write.
+rm -f "$POLICY_GH_LOG"
 policy_run
-[ "$rc" -eq 0 ] || fail "policy-no-lock-fresh: $(cat "$WORK/policy.out")"
-[ -s "$WORK/merge.log" ] || fail 'fresh policy was refused when the lock state directory was unavailable'
+[ "$rc" -eq 7 ] || fail "policy-no-lock-fresh: want 7: $(cat "$WORK/policy.out")"
+grep -qF 'MERGE_LOCK_UNAVAILABLE reason=no_merge_lock' "$WORK/policy.out" || fail "no-lock refusal not named: $(cat "$WORK/policy.out")"
+[ ! -e "$WORK/merge.log" ] || fail 'merged without a merge lock'
+grep -q '^pr merge' "$POLICY_GH_LOG" && fail 'a gh pr merge call was attempted without a merge lock'
 POLICY_HEAD=$POLICY_STALE_HEAD; export POLICY_HEAD
 rm -f "$POLICY_STATE_CALLS"
 policy_run
-[ "$rc" -eq 12 ] || fail "policy-no-lock-stale: $(cat "$WORK/policy.out")"
-[ ! -e "$WORK/merge.log" ] || fail 'missing lock skipped stale-policy protection'
+[ "$rc" -eq 7 ] || fail "policy-no-lock-stale: want 7: $(cat "$WORK/policy.out")"
+[ ! -e "$WORK/merge.log" ] || fail 'merged without a merge lock (stale head)'
 unset POLICY_LOCK_STATE_FAIL
 POLICY_HEAD=$POLICY_FRESH_HEAD; export POLICY_HEAD
 fetches_before=$(wc -l < "$POLICY_GIT_LOG")
@@ -1486,6 +1670,211 @@ pol_want 'main CI gate refuses a pending writer at the final recheck' 14 0
 [ "$(cat "$WRITERS_CALLS")" = 2 ] || fail 'main CI gate skipped the final writer read'
 unset POLICY_REWORK HELPER_REPO ADMIN_RW HELPER_CALLS WRITERS_CALLS WRITERS_ARGS WRITERS_OUT PR_FILES_JSON
 echo 'PASS main-ci-gate: exact-head waiver does not bypass migration, trust, agent/** or guard paths, known red or writer refusal'
+
+
+# Lane gate (vtmocanu/uzi into main): self-serve only when the lane is clear, re-checked under
+# the merge lock as the last forge reads before `gh pr merge`; --tower-go skips it.
+POLICY_LANE=()
+pol_reset; pol_pr lane-1
+lrun() { jq -nc --arg s "$1" --arg st "$2" --arg c "$3" --argjson id "$4" --argjson a "${5:-1}" \
+  '{head_sha:$s,status:$st,conclusion:(if $c == "" then null else $c end),id:$id,run_attempt:$a}'; }
+lruns() { jq -sc '{total_count:length,workflow_runs:.}'; }
+lane_tip() { TIP=$(git -C "$POLICY_REMOTE" rev-parse main); PARENT=$(git -C "$POLICY_REMOTE" rev-parse main~1); }
+lane_green() { lane_tip; LANE_CI_JSON=$(lrun "$TIP" completed success 10 | lruns); LANE_KIND_JSON=$LANE_CI_JSON; export LANE_CI_JSON LANE_KIND_JSON; }
+lane_run() { rm -f "$POLICY_GH_LOG" "$WORK/lane.log"; policy_run vtmocanu/uzi "$@"; }
+lane_refused() { # label reason-line-prefix
+  [ "$rc" -eq 17 ] || fail "lane $1: want rc 17, got $rc: $(cat "$WORK/policy.out")"
+  [ ! -e "$WORK/merge.log" ] || fail "lane $1: reached the forge merge"
+  [ "$(grep -c '^LANE=' "$WORK/policy.out")" -eq 1 ] || fail "lane $1: want exactly one LANE= line: $(cat "$WORK/policy.out")"
+  grep -qx -- "LANE=ask_tower reason=$2" "$WORK/policy.out" || fail "lane $1: want 'LANE=ask_tower reason=$2': $(cat "$WORK/policy.out")"
+  [ ! -s "$WORK/lane.log" ] || fail "lane $1: a refusal wrote the lane log"
+}
+export UZI_LANE_LOG="$WORK/lane.log"
+grep -qs '^LANE=' "$WORK/m.short_head" && fail 'the lane gate ran for a repository other than vtmocanu/uzi'
+
+# Pass: main green on the tip, no release in flight, no lane paths.
+lane_green; lane_run
+[ "$rc" -eq 0 ] || fail "lane pass: $(cat "$WORK/policy.out")"
+[ -s "$WORK/merge.log" ] || fail 'lane pass did not merge'
+grep -qx 'LANE=self_serve' "$WORK/policy.out" || fail "lane pass did not print LANE=self_serve: $(cat "$WORK/policy.out")"
+grep -qE "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z MERGED #42 $MSHA lane=self_serve by=policy-fixture\$" "$WORK/lane.log" \
+  || fail "lane pass log line: $(cat "$WORK/lane.log" 2>/dev/null)"
+[ "$(wc -l < "$WORK/lane.log" | tr -d ' ')" -eq 1 ] || fail 'lane pass wrote more than one log line'
+# Ordering: the gate's reads follow every other guard read and immediately precede the merge.
+awk '/^api repos\/vtmocanu\/uzi\/(actions\/workflows|git\/ref\/tags)\//{print "L"; next} /^pr merge /{print "M"; next} {print "O"}' "$POLICY_GH_LOG" \
+  | tr -d '\n' | grep -qE '^O+L{7}MO*$' || fail "lane reads are not the last before the merge: $(cat "$POLICY_GH_LOG")"
+awk '/^pr merge /{print prev; exit} {prev=$0}' "$POLICY_GH_LOG" | grep -qF 'actions/workflows/kind-smoke.yml/runs' \
+  || fail 'the merge did not directly follow the last lane read'
+# Without UZI_LANE_LOG nothing is written and the merge still self-serves.
+( unset UZI_LANE_LOG; lane_run; echo "$rc" > "$WORK/lane-nolog.rc" )
+[ "$(cat "$WORK/lane-nolog.rc")" -eq 0 ] && [ ! -e "$WORK/lane.log" ] || fail 'unset UZI_LANE_LOG wrote a log or refused'
+
+# Main still running on the tip with a green ancestor passes; a cancelled tip is superseded.
+lane_tip
+LANE_CI_JSON=$( { lrun "$TIP" in_progress '' 12; lrun "$PARENT" completed success 11; } | lruns); export LANE_CI_JSON
+lane_run; [ "$rc" -eq 0 ] || fail "lane pending tip over a green parent refused: $(cat "$WORK/policy.out")"
+LANE_CI_JSON=$( { lrun "$TIP" completed cancelled 12; lrun "$PARENT" completed success 11; } | lruns); export LANE_CI_JSON
+lane_run; [ "$rc" -eq 0 ] || fail "lane cancelled tip over a green parent refused: $(cat "$WORK/policy.out")"
+# The nearest decisive ancestor decides: red there refuses even while the tip still runs.
+LANE_CI_JSON=$( { lrun "$TIP" in_progress '' 12; lrun "$PARENT" completed failure 11; } | lruns); export LANE_CI_JSON
+lane_run; lane_refused red_parent "main_ci_red detail=ci.yml@${PARENT:0:8}"
+# A rerun on the same commit supersedes the older attempt run (highest run id wins).
+LANE_CI_JSON=$( { lrun "$TIP" completed failure 12; lrun "$TIP" completed success 13; } | lruns); export LANE_CI_JSON
+lane_run; [ "$rc" -eq 0 ] || fail "lane newer green run on the tip refused: $(cat "$WORK/policy.out")"
+lane_green; LANE_KIND_JSON=$(lrun "$TIP" completed timed_out 20 | lruns); export LANE_KIND_JSON
+lane_run; lane_refused red_kind "main_ci_red detail=kind-smoke.yml@${TIP:0:8}"
+lane_green; export LANE_CI_JSON='{"total_count":0,"workflow_runs":[]}'
+lane_run; lane_refused unknown 'main_ci_unknown detail=ci.yml'
+lane_green; LANE_CI_JSON=FAIL; export LANE_CI_JSON
+lane_run; lane_refused ci_unreadable 'main_ci_unreadable detail=ci.yml'
+lane_green; export LANE_KIND_JSON='{"workflow_runs":[{"status":"completed"}]}'
+lane_run; lane_refused kind_malformed 'main_ci_unreadable detail=kind-smoke.yml'
+
+# Release automation: each active status is queried directly, however old the run.
+lane_green
+for st in queued in_progress waiting requested pending; do
+  export LANE_RELAUTO_ACTIVE=$st
+  lane_run; lane_refused "release_auto_$st" "release_auto_active detail=$st"
+  grep -qF "release-auto.yml/runs?status=$st&" "$POLICY_GH_LOG" || fail "release automation $st not queried directly"
+done
+unset LANE_RELAUTO_ACTIVE
+LANE_RELAUTO_JSON=FAIL; export LANE_RELAUTO_JSON
+lane_run; lane_refused release_auto_unreadable 'release_auto_unreadable detail=queued'
+export LANE_RELAUTO_JSON='{"total_count":0,"workflow_runs":[{"status":"queued","id":1}]}'
+lane_run; lane_refused release_auto_inconsistent 'release_auto_unreadable detail=queued'
+unset LANE_RELAUTO_JSON
+
+# --main-ci-gate is a tower grant: self-serve refuses it.
+POLICY_REWORK=1 HELPER_REPO=vtmocanu/uzi ADMIN_RW=1 HELPER_CALLS="$WORK/helper.calls" WRITERS_CALLS="$WORK/writers.calls" \
+  WRITERS_ARGS="$WORK/writers.args" WRITERS_OUT='{"writers":[],"complete":true}' \
+  PR_FILES_JSON='[{"filename":"docs/cli.md","status":"modified"}]' lane_run --main-ci-gate
+lane_refused main_ci_gate main_ci_gate_needs_tower
+
+# Main CI conclusions: a completed run without one is unreadable; a rerun of a red under the
+# same run id (attempt 2, running again) keeps refusing until it completes.
+lane_green; LANE_CI_JSON=$( { lrun "$TIP" completed '' 10; } | lruns); export LANE_CI_JSON
+lane_run; lane_refused no_conclusion "main_ci_unreadable detail=ci.yml@${TIP:0:8}"
+LANE_CI_JSON=$( { lrun "$TIP" completed failure 10; lrun "$PARENT" completed success 9; } | lruns); export LANE_CI_JSON
+lane_run; lane_refused rerun_before "main_ci_red detail=ci.yml@${TIP:0:8}"
+LANE_CI_JSON=$( { lrun "$TIP" in_progress '' 10 2; lrun "$PARENT" completed success 9; } | lruns); export LANE_CI_JSON
+lane_run; lane_refused rerun_running "main_ci_rerun detail=ci.yml@${TIP:0:8}"
+LANE_CI_JSON=$( { lrun "$TIP" completed success 10 2; lrun "$PARENT" completed success 9; } | lruns); export LANE_CI_JSON
+lane_run; [ "$rc" -eq 0 ] || fail "lane rerun completed green refused: $(cat "$WORK/policy.out")"
+# Attempt 1 failed, attempt 2 cancelled: the red is hidden, never fall back to the green parent.
+for c in cancelled skipped neutral; do
+  LANE_CI_JSON=$( { lrun "$TIP" completed "$c" 10 2; lrun "$PARENT" completed success 9; } | lruns); export LANE_CI_JSON
+  lane_run; lane_refused "rerun_$c" "main_ci_rerun detail=ci.yml@${TIP:0:8}"
+done
+# A green descendant covers an unresolved rerun on an older commit.
+LANE_CI_JSON=$( { lrun "$TIP" completed success 10; lrun "$PARENT" completed cancelled 9 2; } | lruns); export LANE_CI_JSON
+lane_run; [ "$rc" -eq 0 ] || fail "lane green tip over an older cancelled rerun refused: $(cat "$WORK/policy.out")"
+
+# Migration and workflow paths (new or previous name) stay tower-coordinated.
+lane_files=('[{"filename":"api/internal/store/migrations/00001_base.sql","status":"modified"}]'
+  '[{"filename":"docs/ci.md","status":"renamed","previous_filename":".github/workflows/ci.yml"}]'
+  '[{"filename":".github/workflows/ci.yml","status":"modified"}]')
+for files in "${lane_files[@]}"; do
+  export PR_FILES_JSON="$files"
+  lane_run; lane_refused "paths $files" lane_paths
+done
+export PR_FILES_JSON='[{"filename":"docs/x.md","status":"modified"},{"filename":".github/CODEOWNERS","status":"modified"}]'
+lane_run; [ "$rc" -eq 0 ] || fail "lane refused a path outside migrations and workflows: $(cat "$WORK/policy.out")"
+unset PR_FILES_JSON
+
+# No merge lock: refuse before any lane read or forge write, self-serve or --tower-go.
+for lane_args in '' --tower-go; do
+  export POLICY_LOCK_STATE_FAIL=1; rm -f "$POLICY_STATE_CALLS"
+  # shellcheck disable=SC2086
+  lane_run $lane_args
+  [ "$rc" -eq 7 ] && grep -qF 'MERGE_LOCK_UNAVAILABLE reason=no_merge_lock' "$WORK/policy.out" \
+    || fail "no lock ($lane_args): want 7 no_merge_lock: $(cat "$WORK/policy.out")"
+  [ ! -e "$WORK/merge.log" ] || fail "no lock ($lane_args) merged"
+  grep -qE 'actions/workflows|^pr merge' "$POLICY_GH_LOG" && fail "no lock ($lane_args) read the lane or called gh pr merge"
+  unset POLICY_LOCK_STATE_FAIL
+done
+
+# --tower-go skips the gate on a red main and logs that it was used.
+lane_green; LANE_CI_JSON=$(lrun "$TIP" completed failure 10 | lruns); export LANE_CI_JSON
+lane_run --tower-go
+[ "$rc" -eq 0 ] && [ -s "$WORK/merge.log" ] || fail "lane --tower-go did not merge: $(cat "$WORK/policy.out")"
+grep -q '^LANE=tower_go' "$WORK/policy.out" || fail 'lane --tower-go not announced'
+grep -qF 'actions/workflows' "$POLICY_GH_LOG" && fail 'lane --tower-go still ran the gate'
+grep -qE "MERGED #42 $MSHA lane=tower_go by=policy-fixture\$" "$WORK/lane.log" || fail "lane --tower-go log line: $(cat "$WORK/lane.log" 2>/dev/null)"
+
+# A release commit on main whose tag is not on origin yet refuses; once tagged it passes.
+git -C "$POLICY_ROOT" checkout -q main
+printf 'release\n' >> "$POLICY_ROOT/README.md"
+git -C "$POLICY_ROOT" commit -qam 'chore(release): v0.1.0-rc.1'
+printf 'after\n' >> "$POLICY_ROOT/README.md"
+git -C "$POLICY_ROOT" commit -qam 'fix: an ordinary merge after the cut'
+git -C "$POLICY_ROOT" push -q origin main
+git -C "$POLICY_ROOT" checkout -q lane-1
+lane_green; unset TAG_REF_JSON
+lane_run; lane_refused tag_pending 'release_tag_pending detail=v0.1.0-rc.1'
+TAG_REF_JSON=$(jq -nc --arg s "$TIP" '{object:{type:"commit",sha:$s}}'); export TAG_REF_JSON
+lane_run; lane_refused tag_mismatch 'release_tag_mismatch detail=v0.1.0-rc.1'
+TAG_REF_JSON=$(jq -nc --arg s "$PARENT" '{object:{type:"commit",sha:$s}}'); export TAG_REF_JSON
+lane_run; [ "$rc" -eq 0 ] || fail "lane tagged release commit refused: $(cat "$WORK/policy.out")"
+grep -qF 'git/ref/tags/v0.1.0-rc.1' "$POLICY_GH_LOG" || fail 'lane gate did not look the release tag up'
+unset TAG_REF_JSON
+# A newer tagged cut does not hide an older untagged one.
+git -C "$POLICY_ROOT" checkout -q main
+printf 'release 2\n' >> "$POLICY_ROOT/README.md"
+git -C "$POLICY_ROOT" commit -qam 'chore(release): v0.1.0-rc.2'
+git -C "$POLICY_ROOT" push -q origin main
+git -C "$POLICY_ROOT" checkout -q lane-1
+lane_green
+export TAG_REF_DIR="$WORK/tagrefs"; rm -rf "$TAG_REF_DIR"; mkdir -p "$TAG_REF_DIR"
+jq -nc --arg s "$TIP" '{object:{type:"commit",sha:$s}}' > "$TAG_REF_DIR/v0.1.0-rc.2"
+lane_run; lane_refused older_untagged 'release_tag_pending detail=v0.1.0-rc.1'
+jq -nc --arg s "$(git -C "$POLICY_REMOTE" rev-parse main~2)" '{object:{type:"commit",sha:$s}}' > "$TAG_REF_DIR/v0.1.0-rc.1"
+lane_run; [ "$rc" -eq 0 ] || fail "lane both cuts tagged refused: $(cat "$WORK/policy.out")"
+
+# Base overlap, rechecked against main under the lock (the tower GO rule).
+ov_commit() { git -C "$POLICY_ROOT" commit -qam "$1"; }
+ov_line() { # file line text: replace one line in place
+  awk -v n="$2" -v t="$3" 'NR == n { $0 = t } { print }' "$POLICY_ROOT/$1" > "$WORK/ov.tmp" && mv "$WORK/ov.tmp" "$POLICY_ROOT/$1"; }
+ov_head() { POLICY_HEAD=$(git -C "$POLICY_ROOT" rev-parse HEAD); export POLICY_HEAD; pol_commits; }
+ov_tag_all() { local c t; rm -f "$TAG_REF_DIR"/*
+  git -C "$POLICY_REMOTE" log --first-parent --format='%H%x09%s' main | while IFS=$'\t' read -r c t; do
+    case "$t" in 'chore(release): '*) jq -nc --arg s "$c" '{object:{type:"commit",sha:$s}}' > "$TAG_REF_DIR/${t#chore(release): }" ;; esac
+  done; }
+git -C "$POLICY_ROOT" checkout -q main
+mkdir -p "$POLICY_ROOT/docs" "$POLICY_ROOT/specs"
+seq 1 10 > "$POLICY_ROOT/docs/multi.md"; seq 1 10 > "$POLICY_ROOT/specs/human.md"
+git -C "$POLICY_ROOT" add docs specs; ov_commit 'docs: overlap fixtures'
+git -C "$POLICY_ROOT" push -q origin main
+git -C "$POLICY_ROOT" checkout -q -B ov-pr main; ov_line docs/multi.md 1 pr; ov_commit 'docs: pr line 1'; ov_head
+lane_green; ov_tag_all
+lane_run; [ "$rc" -eq 0 ] || fail "lane PR containing main refused: $(cat "$WORK/policy.out")"
+git -C "$POLICY_ROOT" checkout -q main; ov_line docs/multi.md 10 main; ov_commit 'docs: main line 10'
+git -C "$POLICY_ROOT" push -q origin main; git -C "$POLICY_ROOT" checkout -q ov-pr
+lane_green
+lane_run; lane_refused overlap_clean 'base_overlap detail=docs/multi.md'
+git -C "$POLICY_ROOT" checkout -q -B ov-conflict main~1; ov_line docs/multi.md 10 pr; ov_commit 'docs: pr line 10'; ov_head
+lane_run; lane_refused overlap_conflict 'base_overlap detail=conflict'
+git -C "$POLICY_ROOT" checkout -q -B ov-specs main; ov_line specs/human.md 1 pr; ov_commit 'specs: pr line 1'; ov_head
+git -C "$POLICY_ROOT" checkout -q main; ov_line specs/human.md 10 main; ov_commit 'specs: main line 10'
+git -C "$POLICY_ROOT" push -q origin main; git -C "$POLICY_ROOT" checkout -q ov-specs
+lane_green
+# A clean specs/human.md-only overlap still needs the buddy's approval: the tower routes it.
+lane_run; lane_refused specs_clean 'base_overlap detail=specs_needs_buddy'
+# --tower-go waives lane policy, never the lock: a live holder or a lost lock still refuses.
+seed_lock uuid-tower "$$"
+lane_run --tower-go
+[ "$rc" -eq 7 ] && [ ! -e "$WORK/merge.log" ] || fail "--tower-go took a live holder's lock: $(cat "$WORK/policy.out")"
+[ "$(cat "$L/token")" = other-token ] || fail '--tower-go removed a live holder lock'
+rm -rf "$L"
+LOCK_STEAL=1 lane_run --tower-go
+[ "$rc" -eq 7 ] && grep -qF MERGE_LOCK_LOST "$WORK/policy.out" && [ ! -e "$WORK/merge.log" ] \
+  || fail "--tower-go merged without the lock: $(cat "$WORK/policy.out")"
+rm -rf "$L"
+lane_run --tower-go; [ "$rc" -eq 0 ] || fail "lane --tower-go on a specs-only overlap refused: $(cat "$WORK/policy.out")"
+git -C "$POLICY_ROOT" checkout -q -B ov-specs-conflict main~1; ov_line specs/human.md 10 pr; ov_commit 'specs: pr line 10'; ov_head
+lane_run; lane_refused specs_conflict 'base_overlap detail=conflict'
+unset TAG_REF_DIR LANE_CI_JSON LANE_KIND_JSON UZI_LANE_LOG
+POLICY_LANE=(--tower-go)
+echo 'PASS lane-gate: self-serve under the merge lock as the last reads before the merge; red/unknown/unreadable main CI, active release automation, an untagged release commit, migration or workflow paths and a missing lock refuse with exit 17; pending or cancelled tips defer to the nearest decisive ancestor; reruns, missing conclusions, older untagged or mistagged cuts, active release automation of any status, base overlap (clean specs/human.md excepted) and --main-ci-gate refuse; --tower-go skips and logs'
 
 echo 'PASS merge-policy: six changes/admin modes/repo spellings refuse stale policy; rebase/unrelated-main/own-policy-edit/remote-head accept; Git errors refuse; optional lock still checks; confirm-only skips; fragment guard refuses uncited multi-fragment PRs (15) and incomplete metadata (2), counting only added <uuid>.md fragments'
 if [ "${UZI_MERGE_POLICY_ONLY:-0}" = 1 ]; then exit 0; fi
