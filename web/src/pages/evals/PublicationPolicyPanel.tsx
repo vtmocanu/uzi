@@ -4,8 +4,11 @@
 // create form. GET/PUT /api/evals/publication/{repo}; the PUT carries the revision it was edited
 // from, and a 409 eval_publication_policy_conflict means someone saved first: the panel says so and
 // reloads the current policy.
+//
+// The panel is its own <form>, rendered outside the create form: Enter in one of its fields saves
+// the policy (when there is a change to save) and never submits the eval draft.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { api } from "../../lib/api";
 import type { EvalExpectedCheck, EvalPublicationPolicy } from "../../lib/apiTypes";
 import { evalReasonText } from "../../lib/evalReasons";
@@ -81,6 +84,12 @@ export function PublicationPolicyPanel({ repoLabel, state }: { repoLabel: string
   // The notice outlives the editor, which remounts for every policy revision it edits.
   const [notice, setNotice] = useState<Notice | null>(null);
   const { policy } = state;
+  // A save's answer takes focus: the Save button disables itself while saving and the editor
+  // remounts on the saved revision, so focus must not fall to <body>.
+  const noticeRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (notice) noticeRef.current?.focus();
+  }, [notice]);
   return (
     <div className="space-y-4">
       {state.loading && <p className="text-sm text-muted">Loading the repository's publication policy…</p>}
@@ -94,7 +103,11 @@ export function PublicationPolicyPanel({ repoLabel, state }: { repoLabel: string
           onNotice={setNotice}
         />
       )}
-      {notice && <Alert tone={notice.tone} message={notice.text} />}
+      {notice && (
+        <div ref={noticeRef} tabIndex={-1} data-testid="policy-status" className="outline-hidden">
+          <Alert tone={notice.tone} message={notice.text} />
+        </div>
+      )}
     </div>
   );
 }
@@ -124,7 +137,9 @@ function PolicyEditor({
     onNotice(null);
   };
 
-  const save = () => {
+  const save = (e: FormEvent) => {
+    e.preventDefault();
+    if (!dirty || saving) return;
     const checks: EvalExpectedCheck[] = [];
     for (const r of rows) {
       const appId = Number(r.appId.trim());
@@ -160,7 +175,7 @@ function PolicyEditor({
 
   const errorId = "policy-checks-error";
   return (
-    <div className="space-y-4">
+    <form noValidate onSubmit={save} aria-label="Repository publication policy" className="space-y-4">
       <p className="max-w-prose text-sm text-muted">
         These settings belong to {repoLabel} and apply to every eval on it. Policy revision {policy.revision}.
       </p>
@@ -168,6 +183,7 @@ function PolicyEditor({
         <input
           type="checkbox"
           className="mt-0.5 h-4 w-4 shrink-0 accent-brand"
+          aria-describedby="policy-draft-pr-help"
           checked={draftPr}
           onChange={(e) => {
             setDraftPr(e.target.checked);
@@ -176,15 +192,26 @@ function PolicyEditor({
         />
         <span>Open draft pull requests for evals by default</span>
       </label>
+      <p id="policy-draft-pr-help" className="-mt-3 pl-7 text-sm text-muted">
+        Turning this off also stops draft pull requests for evals already confirmed on this repository.
+      </p>
 
       <fieldset className="space-y-2" aria-describedby={rowError ? errorId : undefined}>
         <legend className="text-sm font-medium text-muted">Expected checks on each draft pull request</legend>
-        {rows.length === 0 && <p className="text-sm text-faint">No expected checks.</p>}
+        {rows.length === 0 ? (
+          <p className="text-sm text-faint">No expected checks.</p>
+        ) : (
+          // Visible column labels; each input's own name repeats its column and row.
+          <div aria-hidden="true" className="grid grid-cols-[7rem_1fr_auto] gap-2 text-xs font-medium text-muted">
+            <span>GitHub App ID</span>
+            <span>Check name</span>
+          </div>
+        )}
         <ul className="space-y-2">
           {rows.map((r, i) => (
             <li key={r.key} className="grid grid-cols-[7rem_1fr_auto] items-center gap-2">
               <Input
-                aria-label={`App ID for expected check ${i + 1}`}
+                aria-label={`GitHub App ID for expected check ${i + 1}`}
                 inputMode="numeric"
                 value={r.appId}
                 aria-invalid={rowError ? true : undefined}
@@ -225,9 +252,9 @@ function PolicyEditor({
         {rows.length >= MAX_CHECKS && <p className="text-xs text-faint">A repository can expect at most {MAX_CHECKS} checks.</p>}
       </fieldset>
 
-      <Button type="button" variant="secondary" disabled={!dirty || saving} onClick={save}>
+      <Button type="submit" variant="secondary" disabled={!dirty || saving}>
         {saving ? "Saving…" : "Save policy"}
       </Button>
-    </div>
+    </form>
   );
 }

@@ -51,7 +51,9 @@ describe("evalReasonText", () => {
     expect(evalReasonText(refusal(409, "holdout_image_not_allowed")).nextStep).toMatch(/approved image/);
     expect(evalReasonText(refusal(409, "holdout_verification_required")).nextStep).toMatch(/Verify red/);
     expect(evalReasonText(refusal(409, "holdout_teardown_pending")).nextStep).toMatch(/Wait for the controller/);
-    expect(evalReasonText(refusal(503, "holdouts_disabled")).nextStep).toMatch(/administrator has disabled holdouts/);
+    expect(evalReasonText(refusal(503, "holdouts_disabled")).nextStep).toBe(
+      "A draft with a holdout attached cannot be confirmed until an administrator turns them on.",
+    );
   });
 
   it("explains the two-active-evals refusal with the stale-draft next step", () => {

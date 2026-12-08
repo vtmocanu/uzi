@@ -78,8 +78,12 @@ export interface DraftReview {
   holdoutNotice: ReviewNotice | null;
   /** The red receipt shown no longer counts (a confirm refused it, or the holdout policy changed since). */
   receiptStale: boolean;
-  /** The bundle must be uploaded again: the draft's base moved, or the server said so. */
-  needsReupload: boolean;
+  /**
+   * Why the bundle must be uploaded again, or null: the draft's base moved away from the bundle's
+   * pinned base, or the server answered holdout_reupload_required for the version shown (a moved
+   * base or an expired stored bundle, which the page cannot tell apart).
+   */
+  needsReupload: "base_moved" | "required" | null;
   /** Remount key for the file input, so it is empty after every upload. */
   fileInputKey: number;
   upload: (file: File) => void;
@@ -119,6 +123,10 @@ const pending = (meta: EvalHoldoutMetadata | undefined) =>
 const CONFIRM_NOT_FOUND =
   "The repository, issue or provider this draft needs is no longer available to you. Create a new draft once it is.";
 
+// holdouts_disabled on a draft with nothing attached blocks nothing: the draft confirms without one.
+const HOLDOUTS_OFF_UNATTACHED =
+  "Holdouts are turned off on this instance. You can confirm this draft without one, or ask an administrator to turn them on.";
+
 export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, onConfirmed }: Options): DraftReview {
   // The gate state is read synchronously by several async callbacks between renders, so it lives in
   // a ref and a counter re-renders after each change.
@@ -152,7 +160,13 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
   // The attempt whose red receipt the server no longer accepts. Keyed by attempt, so a later
   // attempt's red is never mistaken for it.
   const [staleAttempt, setStaleAttempt] = useState<string | null>(null);
-  const [reuploadFlag, setReuploadFlag] = useState(false);
+  // The holdout version the server said must be uploaded again. Keyed by version, like the stale
+  // receipt by attempt: a newer version (uploaded here or by another client) is not covered by it.
+  const [reuploadVersion, setReuploadVersion] = useState<number | null>(null);
+  const flagReupload = useCallback(() => {
+    const h = holdoutRef.current;
+    setReuploadVersion(h.kind === "attached" ? h.meta.version : null);
+  }, []);
   const [fileInputKey, setFileInputKey] = useState(0);
   const [confirming, setConfirming] = useState(false);
   const [confirmNotice, setConfirmNotice] = useState<ReviewNotice | null>(null);
@@ -309,7 +323,7 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
           plainSeqRef.current += 1; // an older plain read in flight must not overwrite this answer
           setHoldout({ kind: "attached", meta });
           setAttempt(null);
-          setReuploadFlag(false);
+          setReuploadVersion(null);
           setHoldoutNotice({
             tone: "success",
             text: `Holdout version ${meta.version} attached. The draft is now revision ${meta.revision}; review it and consent again before confirming.`,
@@ -318,8 +332,13 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
         },
         (err: unknown) => {
           if (!liveRef.current) return;
-          setPolicy("put", { ok: false, reason: reasonOf(err) });
-          setHoldoutNotice({ tone: "danger", text: line(err) });
+          const reason = reasonOf(err);
+          setPolicy("put", { ok: false, reason });
+          setHoldoutNotice(
+            reason === "holdouts_disabled" && holdoutRef.current.kind === "none"
+              ? { tone: "warning", text: HOLDOUTS_OFF_UNATTACHED }
+              : { tone: "danger", text: line(err) },
+          );
         },
       ).finally(() => {
         busyRef.current = false;
@@ -348,14 +367,14 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
         if (!liveRef.current) return;
         const reason = reasonOf(err);
         setPolicy("verify", { ok: false, reason });
-        if (reason === "holdout_reupload_required") setReuploadFlag(true);
+        if (reason === "holdout_reupload_required") flagReupload();
         setHoldoutNotice({ tone: "danger", text: line(err) });
       },
     ).finally(() => {
       busyRef.current = false;
       if (liveRef.current) setHoldoutBusy(null);
     });
-  }, [evalId, setPolicy]);
+  }, [evalId, flagReupload, setPolicy]);
 
   const required = requiredConsents(view.admission_summary.grading);
   const status = gateStatus(gatesRef.current, { evalId: view.id, seq: renderedSeq, revision: view.revision }, required);
@@ -405,7 +424,7 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
           if (err instanceof ApiError && err.status === 409) {
             setPolicy("confirm", { ok: false, reason });
             if (reason === "holdout_verification_required") markReceiptStale();
-            if (reason === "holdout_reupload_required") setReuploadFlag(true);
+            if (reason === "holdout_reupload_required") flagReupload();
             setConfirmNotice({ tone: "danger", text: line(err) });
             evidenceRef.current(undefined, true);
             return;
@@ -429,8 +448,14 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
   const meta = holdout.kind === "attached" ? holdout.meta : undefined;
   const shown = shownReceipt();
   const receiptStale = staleAttempt !== null && shown?.attempt_id === staleAttempt;
-  const needsReupload =
-    meta !== undefined && (reuploadFlag || (Boolean(view.admission_summary.base_sha) && meta.base_sha !== view.admission_summary.base_sha));
+  const needsReupload: DraftReview["needsReupload"] =
+    meta === undefined
+      ? null
+      : Boolean(view.admission_summary.base_sha) && meta.base_sha !== view.admission_summary.base_sha
+        ? "base_moved"
+        : reuploadVersion === meta.version
+          ? "required"
+          : null;
 
   return {
     status,

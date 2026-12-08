@@ -338,6 +338,25 @@ describe("EvalView", () => {
     expect(screen.getByRole("button", { name: "Delete eval" })).toBeTruthy();
   });
 
+  it("explains a delete state conflict with the same sentence as a cancel conflict", async () => {
+    mocked.deleteEval.mockRejectedValueOnce(
+      new ApiError(409, "eval operation conflicts with its current state", {
+        error: "eval operation conflicts with its current state",
+        reason: "eval_state_conflict",
+      }),
+    );
+    renderAt("/evals/eval-completed");
+    await heading();
+    const readsBefore = mocked.getEval.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Delete eval" }));
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Delete eval" }));
+    const line = "The eval's state changed before this action applied. Its current status is shown below.";
+    await screen.findByText(line);
+    await waitFor(() => expect(focusedText()).toBe(line));
+    await waitFor(() => expect(mocked.getEval.mock.calls.length).toBeGreaterThan(readsBefore));
+    expect(screen.getByTestId("where").textContent).toBe("/evals/eval-completed");
+  });
+
   it("renders a grading eval (constructed view) with cancel available and the repo env notice", async () => {
     const base = await evalsApi.getEval("eval-completed");
     const grading: EvalViewData = {

@@ -75,8 +75,14 @@ function NoticeLine({ notice }: { notice: ReviewNotice | null }) {
 type Receipt = { tone: "ok" | "warn" | "muted"; text: string };
 
 function receiptOf(meta: EvalHoldoutMetadata, review: Review): Receipt {
-  if (review.needsReupload) {
+  if (review.needsReupload === "base_moved") {
     return { tone: "warn", text: "The pinned base moved, so this bundle must be uploaded again and verified." };
+  }
+  if (review.needsReupload === "required") {
+    return {
+      tone: "warn",
+      text: "Upload the manifest again (the pinned base changed or the stored bundle expired) and verify the new revision.",
+    };
   }
   // The followed attempt is the freshest word on the version it belongs to.
   const shown =
@@ -197,7 +203,7 @@ function HoldoutPanel({ review }: { review: Review }) {
             <Button
               variant="secondary"
               onClick={review.verify}
-              disabled={busy || attemptPending || review.needsReupload}
+              disabled={busy || attemptPending || review.needsReupload !== null}
             >
               {review.holdoutBusy === "verify" ? "Starting verification…" : "Verify holdout"}
             </Button>
@@ -216,7 +222,11 @@ function endpointsOf(g: EvalGradingConsent): string {
   return g.cross_endpoint ? `${g.endpoint} (lead) and ${g.cross_endpoint} (cross)` : g.endpoint;
 }
 
-/** The exposure statements, in the CLI's words (api/cmd/uzi/eval.go previewEvalGrading). */
+/**
+ * The exposure statements. Grading and pairwise follow the CLI's words (api/cmd/uzi/eval.go
+ * previewEvalGrading); the separate cross statement is the web's own, since the CLI folds the cross
+ * endpoint into its grading line while the API asks for a separate cross consent.
+ */
 function statements(g: EvalGradingConsent, revision: number): Record<ConsentFlag, string> {
   const endpoints = endpointsOf(g);
   return {

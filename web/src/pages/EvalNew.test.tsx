@@ -49,7 +49,13 @@ const CARDS = [
 ] as BoardCard[];
 
 function Where() {
-  return <output data-testid="where">{useLocation().pathname}</output>;
+  const location = useLocation();
+  return (
+    <>
+      <output data-testid="where">{location.pathname}</output>
+      <output data-testid="router-state">{JSON.stringify(location.state ?? null)}</output>
+    </>
+  );
 }
 
 function renderForm() {
@@ -118,6 +124,17 @@ describe("EvalNew", () => {
     expect(screen.queryByRole("option", { name: "vtmocanu/disabled" })).toBeNull();
   });
 
+  it("strips bidirectional and zero-width characters from the board's issue titles", async () => {
+    mocked.getBoard.mockResolvedValue({
+      board: { cards: [{ iid: 9, title: "Fix \u202Etxt.exe\u202C the \u200Blogin", state: "opened" }] },
+    } as Awaited<ReturnType<typeof api.getBoard>>);
+    renderForm();
+    await fillValid("repo-uzi", "");
+    const option = await screen.findByRole("option", { name: /^#9 / });
+    expect(option.textContent).toBe("#9 Fix txt.exe the login");
+    expect(option.textContent).not.toContain("\u202E");
+  });
+
   it("picks an open issue from the board into the number field", async () => {
     renderForm();
     await fillValid("repo-uzi", "");
@@ -148,6 +165,8 @@ describe("EvalNew", () => {
     expect(body.idempotency_key).toMatch(/^[0-9a-f-]{36}$/);
     const created = (await mocked.createEval.mock.results[0].value) as EvalViewData;
     expect(screen.getByTestId("where").textContent).toBe(`/evals/${created.id}`);
+    // The draft page focuses its heading on arrival when told it came from here.
+    expect(screen.getByTestId("router-state").textContent).toBe(JSON.stringify({ evalCreated: true }));
     expect(created.admission_summary.publication?.mode).toBe("draft_pr");
   });
 
@@ -198,12 +217,12 @@ describe("EvalNew", () => {
     await fillValid("repo-atlas");
     fireEvent.click(screen.getByText("Repository publication policy"));
     await screen.findByText(/Policy revision 2/);
-    expect((screen.getByLabelText("App ID for expected check 1") as HTMLInputElement).value).toBe("15368");
+    expect((screen.getByLabelText("GitHub App ID for expected check 1") as HTMLInputElement).value).toBe("15368");
     expect((screen.getByLabelText("Check name for expected check 1") as HTMLInputElement).value).toBe("build");
 
     // Add a check and save: the PUT carries the revision it was edited from and the full list.
     fireEvent.click(screen.getByRole("button", { name: /Add expected check/ }));
-    fireEvent.change(screen.getByLabelText("App ID for expected check 2"), { target: { value: "42" } });
+    fireEvent.change(screen.getByLabelText("GitHub App ID for expected check 2"), { target: { value: "42" } });
     fireEvent.change(screen.getByLabelText("Check name for expected check 2"), { target: { value: "lint" } });
     fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
     await screen.findByText("Publication policy saved.");
@@ -237,6 +256,67 @@ describe("EvalNew", () => {
     await waitFor(() => expect(mocked.getEvalPublicationPolicy.mock.calls.length).toBe(reads + 1));
     await screen.findByText(/Policy revision 5/);
     expect(screen.getByText("No expected checks.")).toBeTruthy();
+  });
+
+  it("keeps the policy panel out of the create form: Enter in a check field saves the policy, never creates a draft", async () => {
+    renderForm();
+    await fillValid("repo-atlas");
+    fireEvent.click(screen.getByText("Repository publication policy"));
+    await screen.findByText(/Policy revision 2/);
+    // Visible column labels name the two fields of each row.
+    expect(screen.getByText("GitHub App ID")).toBeTruthy();
+    expect(screen.getByText("Check name")).toBeTruthy();
+    const createForm = screen.getByRole("form", { name: "Create eval" });
+    const name = screen.getByLabelText("Check name for expected check 1") as HTMLInputElement;
+    expect(createForm.contains(name)).toBe(false);
+    fireEvent.change(name, { target: { value: "build-and-test" } });
+    // Enter in a text field submits the form that owns it (implicit submission): the policy's own.
+    const owner = name.form;
+    expect(owner).toBe(screen.getByRole("form", { name: "Repository publication policy" }));
+    fireEvent.submit(owner as HTMLFormElement);
+    await screen.findByText("Publication policy saved.");
+    expect(mocked.createEval).not.toHaveBeenCalled();
+    expect(mocked.putEvalPublicationPolicy).toHaveBeenCalledTimes(1);
+    expect(mocked.putEvalPublicationPolicy).toHaveBeenLastCalledWith("repo-atlas", {
+      revision: 2,
+      draft_pr_enabled: false,
+      expected_checks: [{ app_id: 15368, name: "build-and-test" }],
+    });
+    // The saved answer takes focus: the Save button disabled itself and its editor remounted.
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("policy-status")));
+    // With nothing left to save, Enter does nothing.
+    fireEvent.submit(screen.getByRole("form", { name: "Repository publication policy" }));
+    expect(mocked.putEvalPublicationPolicy).toHaveBeenCalledTimes(1);
+    expect(mocked.createEval).not.toHaveBeenCalled();
+    expect(screen.getByTestId("where").textContent).toBe("/evals/new");
+  });
+
+  it("says what turning off the draft pull request default does to evals already confirmed", async () => {
+    renderForm();
+    await fillValid("repo-uzi");
+    fireEvent.click(screen.getByText("Repository publication policy"));
+    const toggle = await screen.findByRole("checkbox", { name: "Open draft pull requests for evals by default" });
+    expect(document.getElementById(toggle.getAttribute("aria-describedby") ?? "")?.textContent).toBe(
+      "Turning this off also stops draft pull requests for evals already confirmed on this repository.",
+    );
+  });
+
+  it("describes the spend threshold as a stop on new admissions, and the allowing default without over-promising", async () => {
+    renderForm();
+    await fillValid("repo-uzi");
+    const hint = document.getElementById("eval-spend-hint")?.textContent ?? "";
+    expect(hint).toMatch(/no new trial, review or trial holdout starts/);
+    expect(hint).toMatch(/Work already started can still finish above it/);
+    expect(hint).toMatch(/Subscription and unreported usage do not count/);
+    expect(hint).not.toMatch(/warning level|hard ceiling/);
+    await waitFor(() =>
+      expect(screen.getByTestId("publish-preview").textContent).toBe(
+        "This repository allows draft pull requests, so each trial opens one unless the connection cannot open draft pull requests; the draft review shows the resolved mode.",
+      ),
+    );
+    // A reviewer's empty effort is the server's cross-check default, not the runtime's.
+    const leadEffort = within(group("Lead reviewer")).getByLabelText("Effort") as HTMLSelectElement;
+    expect(leadEffort.options[0].text).toBe("Server default");
   });
 
   it("retries an interrupted create with the same idempotency key and lands on the draft the server made", async () => {

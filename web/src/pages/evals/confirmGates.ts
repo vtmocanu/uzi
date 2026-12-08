@@ -129,7 +129,7 @@ export type HoldoutOperation = "put" | "verify" | "confirm";
 /**
  * The holdout policy block after an owner operation. `holdouts_disabled` (a 503 from upload and
  * verify, a 409 from confirm, keyed by reason) sets it, but only on a draft that has a holdout
- * attached: an unattached draft confirms normally. Only evidence that holdouts are allowed again
+ * attached (a confirm answering it proves one): an unattached draft confirms normally. Only evidence that holdouts are allowed again
  * clears it: a successful upload, an accepted verify, a verify refused for the IMAGE (the policy
  * check that comes after the instance switch), or a successful confirm. Every other refusal,
  * including a confirm refused at an earlier stage, keeps it as it was.
@@ -141,7 +141,9 @@ export function nextPolicyBlock(
   attached: boolean,
 ): boolean {
   if (outcome.ok) return false;
-  if (outcome.reason === "holdouts_disabled") return attached ? true : blocked;
+  // Confirm checks the holdout policy only for a draft with a holdout attached, so its
+  // holdouts_disabled proves an attachment even before the plain holdout read has loaded.
+  if (outcome.reason === "holdouts_disabled") return attached || op === "confirm" ? true : blocked;
   if (op === "verify" && outcome.reason === "holdout_image_not_allowed") return false;
   return blocked;
 }

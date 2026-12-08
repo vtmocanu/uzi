@@ -14,6 +14,7 @@ import type { Card as BoardCard, Harness, ProviderDTO } from "../lib/apiTypes";
 import { evalReasonText } from "../lib/evalReasons";
 import { useDemoMode } from "../lib/demoMode";
 import { maskRepoPath } from "../lib/demoMask";
+import { stripUnsafeChars } from "../lib/safeText";
 import { Alert, Button, Card, Input, PageHeader, Select, cx } from "../components/ui";
 import { EffortSelect } from "../components/EffortSelect";
 import { CandidateMark, SectionHeading } from "./evals/evalParts";
@@ -129,8 +130,9 @@ export function EvalNew() {
     setSubmitting(true);
     setRefusal("");
     api.createEval({ ...body, idempotency_key: keyRef.current.key }).then(
-      // A replay of an earlier submit answers the eval it created, whatever its status now.
-      (view) => navigate(`/evals/${encodeURIComponent(view.id)}`),
+      // A replay of an earlier submit answers the eval it created, whatever its status now. The
+      // draft page takes focus on arrival (EvalView reads evalCreated).
+      (view) => navigate(`/evals/${encodeURIComponent(view.id)}`, { state: { evalCreated: true } }),
       (err: unknown) => {
         inFlightRef.current = false;
         setSubmitting(false);
@@ -194,7 +196,7 @@ export function EvalNew() {
                   <option value="">{form.repoId && cards.length === 0 ? "No open issues on the board" : "Choose from the board"}</option>
                   {cards.map((c) => (
                     <option key={c.iid} value={String(c.iid)}>
-                      #{c.iid} {c.title}
+                      #{c.iid} {stripUnsafeChars(c.title)}
                     </option>
                   ))}
                 </Select>
@@ -251,7 +253,7 @@ export function EvalNew() {
                 <FieldRow label="Effort" id="eval-lead-effort">
                   <EffortSelect
                     id="eval-lead-effort"
-                    defaultLabel="Runtime default"
+                    defaultLabel="Server default"
                     value={form.lead.effort}
                     onChange={(effort) => update({ lead: { ...form.lead, effort } })}
                   />
@@ -299,7 +301,7 @@ export function EvalNew() {
                     <FieldRow label="Effort" id="eval-cross-effort">
                       <EffortSelect
                         id="eval-cross-effort"
-                        defaultLabel="Runtime default"
+                        defaultLabel="Server default"
                         value={form.cross.effort}
                         onChange={(effort) => update({ cross: { ...form.cross, effort } })}
                       />
@@ -325,7 +327,7 @@ export function EvalNew() {
                 label="Spend threshold (USD)"
                 id="eval-spend"
                 error={errors.spend}
-                hint="Optional. A warning level, not a hard ceiling."
+                hint="Optional. Once finalized metered costs reach it, no new trial, review or trial holdout starts. Work already started can still finish above it. Subscription and unreported usage do not count; their cost is unknown."
               >
                 <Input
                   id="eval-spend"
@@ -361,7 +363,7 @@ export function EvalNew() {
         </Card>
 
         <Card>
-          <div className="space-y-5">
+          <div>
             <fieldset className="space-y-3" aria-describedby="eval-publish-preview">
               <legend className="mb-1 text-sm font-semibold text-fg">Publication</legend>
               <div className="grid gap-2 sm:grid-cols-3">
@@ -392,17 +394,6 @@ export function EvalNew() {
                 {publishPreview}
               </p>
             </fieldset>
-
-            {form.repoId && (
-              <details className="rounded-lg border border-edge px-4 py-3">
-                <summary className="cursor-pointer select-none rounded text-sm font-medium text-muted outline-hidden hover:text-fg focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-ink">
-                  Repository publication policy
-                </summary>
-                <div className="mt-3">
-                  <PublicationPolicyPanel key={form.repoId} repoLabel={repoLabel(form.repoId)} state={policy} />
-                </div>
-              </details>
-            )}
           </div>
         </Card>
 
@@ -418,6 +409,19 @@ export function EvalNew() {
           <p className="text-sm text-muted">You review the draft and confirm it before any trial starts.</p>
         </div>
       </form>
+
+      {/* The repository's policy saves on its own, so it sits outside the create form: Enter in one
+          of its fields saves the policy, never creates a draft. */}
+      {form.repoId && (
+        <details className="max-w-4xl rounded-xl border border-edge bg-surface px-5 py-4">
+          <summary className="cursor-pointer select-none rounded text-sm font-medium text-muted outline-hidden hover:text-fg focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-ink">
+            Repository publication policy
+          </summary>
+          <div className="mt-3">
+            <PublicationPolicyPanel key={form.repoId} repoLabel={repoLabel(form.repoId)} state={policy} />
+          </div>
+        </details>
+      )}
     </div>
   );
 }
@@ -437,7 +441,7 @@ function previewPublication(choice: PublishChoice, repoAllowsDrafts: boolean | u
   }
   if (repoAllowsDrafts === undefined) return "The repository's publication policy decides.";
   return repoAllowsDrafts
-    ? "This repository allows draft pull requests, so each trial opens one."
+    ? "This repository allows draft pull requests, so each trial opens one unless the connection cannot open draft pull requests; the draft review shows the resolved mode."
     : "This repository opted out of draft pull requests, so trials stay local.";
 }
 

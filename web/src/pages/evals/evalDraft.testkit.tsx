@@ -43,10 +43,10 @@ function Where() {
   return <output data-testid="where">{useLocation().pathname}</output>;
 }
 
-/** The detail route, plus links to hop between evals the way a user would. */
-export function renderEval(id: string, others: string[] = []) {
+/** The detail route, plus links to hop between evals the way a user would. `state` is the arriving navigation's. */
+export function renderEval(id: string, others: string[] = [], state?: unknown) {
   return render(
-    <MemoryRouter initialEntries={[`/evals/${id}`]}>
+    <MemoryRouter initialEntries={[{ pathname: `/evals/${id}`, state }]}>
       <nav>
         {[id, ...others].map((x) => (
           <Link key={x} to={`/evals/${x}`}>

@@ -94,10 +94,12 @@ describe("holdout policy block", () => {
   const disabled = { ok: false as const, reason: "holdouts_disabled" };
 
   it("is set by holdouts_disabled from an upload, a verify or a confirm, on an attached draft only", () => {
-    for (const op of ["put", "verify", "confirm"] as const) {
-      expect(nextPolicyBlock(false, op, disabled, true)).toBe(true);
-      expect(nextPolicyBlock(false, op, disabled, false)).toBe(false);
-    }
+    for (const op of ["put", "verify", "confirm"] as const) expect(nextPolicyBlock(false, op, disabled, true)).toBe(true);
+    for (const op of ["put", "verify"] as const) expect(nextPolicyBlock(false, op, disabled, false)).toBe(false);
+  });
+
+  it("is set by a confirm's holdouts_disabled before the plain holdout read has loaded (the reason proves an attachment)", () => {
+    expect(nextPolicyBlock(false, "confirm", disabled, false)).toBe(true);
   });
 
   it("is cleared by a successful upload, an accepted verify, a successful confirm or a verify refused for the image", () => {

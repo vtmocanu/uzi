@@ -6,6 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { api, type Repo } from "../lib/api";
+import { ApiError } from "../lib/apiError";
 import type { EvalHoldoutMetadata } from "../lib/apiTypes";
 import { evalMockControls as ctl, evalsApi } from "../mocks/mockApi/evals";
 import {
@@ -58,6 +59,11 @@ const consentCleared = () => consentBoxes().every((b) => !(b as HTMLInputElement
 // The consents sit in a fieldset that is disabled while a refresh is pending: the :disabled state, not the attribute.
 const consentLocked = () => consentBoxes().every((b) => b.matches(":disabled"));
 const BLOCKED = "Holdouts are disabled by the administrator; this draft cannot be confirmed while a holdout is attached.";
+const OFF_UNATTACHED =
+  "Holdouts are turned off on this instance. You can confirm this draft without one, or ask an administrator to turn them on.";
+const REUPLOAD_RECEIPT =
+  "Upload the manifest again (the pinned base changed or the stored bundle expired) and verify the new revision.";
+const refusal = (status: number, reason: string, error = reason) => new ApiError(status, error, { error, reason });
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -330,7 +336,11 @@ describe("holdouts disabled (the instance default)", () => {
     await openDraft(draft.id);
     await screen.findByText("No holdout is attached to this draft.");
     chooseFile(manifestFile());
-    await screen.findByText(/Holdouts are disabled\. The administrator has disabled holdouts/);
+    // Nothing is attached, so nothing is blocked: a warning that says what the owner can do, not an error.
+    const notice = await screen.findByText(OFF_UNATTACHED);
+    expect(notice.getAttribute("role")).toBe("status");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/attached cannot be confirmed/)).toBeNull();
     expect(screen.queryByText(BLOCKED)).toBeNull();
     consentAll();
     expect(confirmDisabled()).toBe(false);
@@ -387,6 +397,55 @@ describe("holdouts disabled (the instance default)", () => {
     await screen.findByText(/Revision 2 confirmed/);
   });
 
+  it("keeps the block through an earlier-stage confirm refusal that lands after a verify set it", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const draft = await createDraft();
+    await openDraft(draft.id);
+    await attachFromPage(2);
+    consentAll();
+    // The confirm is in flight while the owner presses Verify.
+    let refuseConfirm: () => void = () => {};
+    mocked.confirmEval.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          refuseConfirm = () => reject(refusal(409, "eval_revision_conflict", "eval revision no longer matches"));
+        }),
+    );
+    fireEvent.click(confirmButton());
+    expect(confirmButton().textContent).toBe("Confirming…");
+    ctl.setHoldoutsEnabled(false);
+    fireEvent.click(verifyButton());
+    await screen.findByText(BLOCKED);
+
+    // The confirm is refused before the server reached the holdout policy: that says nothing about it.
+    await act(async () => {
+      refuseConfirm();
+    });
+    await screen.findByText(/The draft changed since you loaded it/);
+    expect(screen.getByText(BLOCKED)).toBeTruthy();
+    await waitFor(() => expect(consentLocked()).toBe(false));
+    consentAll();
+    expect(confirmDisabled()).toBe(true);
+    expect(screen.getByText("Confirm is unavailable while holdouts are disabled for this attached draft.")).toBeTruthy();
+  });
+
+  it("blocks on a confirm's holdouts_disabled even before the plain holdout read has loaded", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const draft = await createDraft();
+    ctl.putHoldoutFromAnotherClient(draft.id);
+    ctl.setHoldoutsEnabled(false);
+    // The plain holdout read never answers: the page does not know a holdout is attached.
+    mocked.getEvalHoldout.mockImplementation(() => new Promise(() => {}));
+    await openDraft(draft.id);
+    expect(screen.getByText("Checking for an attached holdout…")).toBeTruthy();
+    consentAll();
+    fireEvent.click(confirmButton());
+    await screen.findByText(BLOCKED);
+    await waitFor(() => expect(consentLocked()).toBe(false));
+    consentAll();
+    expect(confirmDisabled()).toBe(true);
+  });
+
   it("clears the block with a successful upload once holdouts are back", async () => {
     ctl.setHoldoutsEnabled(true);
     const draft = await createDraft();
@@ -430,6 +489,106 @@ describe("holdouts disabled (the instance default)", () => {
     fireEvent.click(confirmButton());
     await screen.findByText(/The holdout has not been verified red against the pinned base/);
     expect((await evalsApi.getEval(draft.id)).status).toBe("draft");
+  });
+});
+
+describe("a re-upload the server asks for", () => {
+  it("applies only to the version it was raised for: another client's new version re-enables Verify", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const draft = await createDraft();
+    await openDraft(draft.id);
+    await attachFromPage(2);
+    // The stored bundle expired (or the base changed): the server refuses the verify.
+    mocked.verifyEvalHoldout.mockRejectedValueOnce(refusal(409, "holdout_reupload_required", "upload the holdout manifest again"));
+    fireEvent.click(verifyButton());
+    await screen.findByText("The holdout bundle must be uploaded again. Upload the manifest again and verify the new revision.");
+    await waitFor(() => expect(receipt()).toBe(REUPLOAD_RECEIPT));
+    expect(receipt()).not.toMatch(/base moved/);
+    expect(verifyButton().disabled).toBe(true);
+
+    // Another client uploads a new version on the same base; the owner returns to the tab.
+    ctl.putHoldoutFromAnotherClient(draft.id);
+    await visible();
+    await waitFor(() => expect(screen.getByText("Version").nextElementSibling?.textContent).toBe("2"));
+    await waitFor(() => expect(receipt()).toMatch(/Not verified yet/));
+    expect(screen.queryByText(REUPLOAD_RECEIPT)).toBeNull();
+    expect(verifyButton().disabled).toBe(false);
+  });
+});
+
+describe("revisions only a draft read reports", () => {
+  it("a dropped older read with a higher revision still closes Confirm, and re-reads the plain holdout metadata", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const draft = await createDraft();
+    await openDraft(draft.id);
+    await screen.findByText("No holdout is attached to this draft.");
+    consentAll();
+    expect(confirmDisabled()).toBe(false);
+    // Draft reads the server answers only when the test releases them, as if each request reached
+    // the server late: an older read can then report a newer revision than a later one.
+    const late: (() => Promise<void>)[] = [];
+    mocked.getEval.mockImplementation(
+      (id: string) =>
+        new Promise((resolve, reject) => {
+          late.push(async () => {
+            await evalsApi.getEval(id).then(resolve, reject);
+          });
+        }),
+    );
+    await visible(); // read A
+    await visible(); // read B
+    expect(late.length).toBe(2);
+    await act(async () => {
+      await late[1](); // B answers revision 1 and is rendered
+    });
+    expect(renderedRevision()).toBe(1);
+
+    ctl.putHoldoutFromAnotherClient(draft.id); // the server moves to revision 2
+    const plainBefore = mocked.getEvalHoldout.mock.calls.length;
+    await act(async () => {
+      await late[0](); // A answers revision 2 but is older than B, so it is not rendered
+    });
+    expect(renderedRevision()).toBe(1);
+    // Its revision still raises the floor: the consent for revision 1 is gone and Confirm waits.
+    expect(consentCleared()).toBe(true);
+    expect(confirmDisabled()).toBe(true);
+    expect(screen.getByText(/Loading the latest revision of this draft/)).toBeTruthy();
+    // The raise re-reads the plain holdout metadata, which now shows the other client's bundle.
+    const plainAfter = mocked.getEvalHoldout.mock.calls.slice(plainBefore);
+    expect(plainAfter.some(([, attempt]) => attempt === undefined)).toBe(true);
+    await waitFor(() => expect(screen.getByText("Version").nextElementSibling?.textContent).toBe("1"));
+    // A fresh read started after the raise renders revision 2 and reopens consent.
+    expect(late.length).toBe(3);
+    await act(async () => {
+      await late[2]();
+    });
+    await waitFor(() => expect(renderedRevision()).toBe(2));
+    await waitFor(() => expect(consentLocked()).toBe(false));
+    consentAll();
+    expect(confirmDisabled()).toBe(false);
+  });
+});
+
+describe("a refreshed-draft confirm 409", () => {
+  it("renders the refreshed draft at once but keeps consent closed until a read started after the refusal", async () => {
+    const draft = await createDraft({ publish: "draft-pr" });
+    await openDraft(draft.id);
+    ctl.changeDraftPrTarget(draft.id, { baseSha: "f".repeat(40) });
+    consentAll();
+    const held = holdReads(mocked.getEval as Mock);
+    fireEvent.click(confirmButton());
+    await screen.findByText(/The draft was refreshed to revision 2 because its publication admission changed/);
+    expect(renderedRevision()).toBe(2);
+    expect(held.length).toBe(1);
+    expect(consentLocked()).toBe(true);
+    expect(confirmDisabled()).toBe(true);
+    expect(screen.getByText(/Loading the latest revision of this draft/)).toBeTruthy();
+
+    await release(held[0]);
+    await waitFor(() => expect(consentLocked()).toBe(false));
+    expect(renderedRevision()).toBe(2);
+    consentAll();
+    expect(confirmDisabled()).toBe(false);
   });
 });
 

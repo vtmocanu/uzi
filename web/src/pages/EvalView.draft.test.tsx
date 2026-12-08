@@ -114,6 +114,19 @@ describe("draft review: exposure and consent", () => {
     expect((confirmButton() as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it("focuses the draft's heading on arrival from the create form, and only then", async () => {
+    const draft = await createDraft();
+    const first = renderEval(draft.id, [], { evalCreated: true });
+    const h1 = await heading();
+    await waitFor(() => expect(document.activeElement).toBe(h1));
+    first.unmount();
+
+    renderEval(draft.id);
+    const plain = await heading();
+    await waitFor(() => expect(consentBoxes().length).toBeGreaterThan(0));
+    expect(document.activeElement).not.toBe(plain);
+  });
+
   it("names both endpoints with a cross reviewer, and asks for the cross and pairwise consents separately", async () => {
     const draft = await createDraft({ cross: true, trials: [2, 2] });
     renderEval(draft.id);

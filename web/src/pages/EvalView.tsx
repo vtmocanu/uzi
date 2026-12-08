@@ -10,7 +10,7 @@
 // by side, the trial table, then the limits, reviewers and publication the owner agreed to.
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { api } from "../lib/api";
 import type {
   EvalAdmissionCandidate,
@@ -58,8 +58,8 @@ function reasonLine(err: unknown): string {
 }
 
 // The shared reason table's next step for a state conflict is page-neutral; on this page the
-// refetched status is right there.
-function cancelRefusalLine(err: unknown): string {
+// refetched status is right there. A refused cancel and a refused delete say it the same way.
+function stateRefusalLine(err: unknown): string {
   const text = evalReasonText(err);
   if (text.reason === "eval_state_conflict") return `${text.message} Its current status is shown below.`;
   return reasonLine(err);
@@ -71,11 +71,12 @@ function deleteRefusalLine(err: unknown): string {
   if (evalReasonText(err).reason === "holdout_teardown_pending") {
     return "Holdout cleanup is still pending. Retry deletion after cleanup finishes.";
   }
-  return reasonLine(err);
+  return stateRefusalLine(err);
 }
 
 function EvalViewPage({ id }: { id: string }) {
   const navigate = useNavigate();
+  const location = useLocation();
   const repoLabel = useRepoLabels();
   // Every draft read reports its revision to the draft review (M2), rendered or not: the
   // confirmation gates track the highest revision any response showed.
@@ -98,6 +99,17 @@ function EvalViewPage({ id }: { id: string }) {
   useEffect(() => {
     if (notice) noticeRef.current?.focus();
   }, [notice]);
+  // Arriving from the create form, the new draft's heading takes focus once it is shown, so focus
+  // does not stay on <body> after the form's button went away.
+  const arrivedFromCreate = (location.state as { evalCreated?: unknown } | null)?.evalCreated === true;
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const arrivalFocusedRef = useRef(false);
+  const shown = snap.view !== null;
+  useEffect(() => {
+    if (!arrivedFromCreate || !shown || arrivalFocusedRef.current) return;
+    arrivalFocusedRef.current = true;
+    headingRef.current?.focus();
+  }, [arrivedFromCreate, shown]);
 
   if (snap.unavailable) return <Unavailable />;
 
@@ -133,7 +145,7 @@ function EvalViewPage({ id }: { id: string }) {
       (err: unknown) => {
         // A 409 eval_state_conflict means the eval's state changed under the cancel: say so, then
         // show its current state, which the refetch below renders on this page.
-        setNotice({ tone: "danger", text: cancelRefusalLine(err) });
+        setNotice({ tone: "danger", text: stateRefusalLine(err) });
         snap.refresh();
         setBusy(false);
         setConfirm(null);
@@ -163,7 +175,7 @@ function EvalViewPage({ id }: { id: string }) {
       <PageHeader
         titleNode={
           <div className="space-y-2">
-            <h1 className="text-xl font-semibold tracking-tight break-words">
+            <h1 ref={headingRef} tabIndex={-1} className="text-xl font-semibold tracking-tight break-words outline-hidden">
               <Link to="/evals" className="text-muted underline-offset-2 hover:text-fg hover:underline">
                 Evals
               </Link>

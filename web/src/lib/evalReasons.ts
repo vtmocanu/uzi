@@ -65,8 +65,8 @@ const BY_REASON: Record<string, Entry> = {
     nextStep: "Reload the policy and apply your change again.",
   },
   holdouts_disabled: {
-    message: "Holdouts are disabled.",
-    nextStep: "The administrator has disabled holdouts. Attached drafts remain blocked until they are enabled.",
+    message: "Holdouts are turned off on this instance.",
+    nextStep: "A draft with a holdout attached cannot be confirmed until an administrator turns them on.",
   },
   holdout_image_not_allowed: {
     message: "The holdout image is not approved.",
