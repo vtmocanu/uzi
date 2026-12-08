@@ -53,6 +53,12 @@ when required, subject to the classification and auto-approved-run rules below;
 a slice proposal does not authorize deferral of approved scope. Do not create
 issues automatically, silently drop requirements, or pad milestone counts.
 Capped milestone scaling does not remove execution or plan-revision limits.
+Size each milestone to finish and commit well inside the run's remaining time
+budget. Split long-running work (benchmarks, multi-pass measurement, data
+loads) at phases with independently verifiable outputs that can each be
+committed within that budget, so a time-limit park leaves earlier phases
+complete. Do not split integrated acceptance or owner decision points. A split
+at a real phase boundary is not padding.
 
 Source issue closing directives must never go in commit messages; the worker
 controls issue closing via the PR body. In a new, unfrozen plan, checks that
