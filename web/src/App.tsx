@@ -30,6 +30,7 @@ import { ToolAllowlist } from "./pages/ToolAllowlist";
 import { AdminBlockedRepos } from "./pages/AdminBlockedRepos";
 import { AdminEgressProfiles } from "./pages/AdminEgressProfiles";
 import { AdminSharedProviders } from "./pages/AdminSharedProviders";
+import { AdminHoldoutImages } from "./pages/AdminHoldoutImages";
 import { ForgeSettings } from "./pages/ForgeSettings";
 import { IssueTrackerSettings } from "./pages/IssueTrackerSettings";
 import { Repos } from "./pages/Repos";
@@ -173,6 +174,8 @@ export const APP_ROUTES: AppRoute[] = [
   { path: "/admin/rate-limits", element: <AdminRateLimits />, guard: "admin" },
   { path: "/admin/settings", element: <AdminSettings />, guard: "admin" },
   { path: "/admin/workers", element: <AdminWorkers />, guard: "admin" },
+  // PRD #4814 M2: the eval holdout image digest allowlist (owners cannot list it).
+  { path: "/admin/holdout-images", element: <AdminHoldoutImages />, guard: "admin" },
   { path: "/admin/branding", element: <AdminBranding />, guard: "admin" },
   { path: "/admin/tool-allowlist", element: <ToolAllowlist />, guard: "admin" },
   { path: "/admin/blocked-repos", element: <AdminBlockedRepos />, guard: "admin" },
