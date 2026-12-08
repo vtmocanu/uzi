@@ -930,7 +930,10 @@ wins if it arrives. If the expiry is refused for good, its outcome is
 uncertain or that bound passes, the worker stops its flight without a terminal
 report and keeps custody: a run still at the gate is re-presented by a later
 claim with a fresh deadline, and a run whose expiry did commit is already
-cancelled. The
+cancelled. A run still at the gate whose automatic requeue budget
+(`RUN_MAX_REQUEUES`) is spent is not re-presented automatically: like any lost
+execution it parks at owner-only `recovery_wait` (resume it to re-present the
+gate) or, with no recorded recovery evidence or custody, fails `worker_lost`. The
 retained same-gate handoff deadline is unchanged: a custody stop that keeps the
 hold and work. Against an api without `plan_approval_expiry_v1`, on a claim without input
 receipts, or on a witnessed (recovery) gate, the timeout still fails the run. See [Plan approval

@@ -3261,6 +3261,26 @@ describe("SteeringChannel.quiesce / resume (issue #5068)", () => {
     await ch.stop();
   });
 
+  it("a quiesce after the poll loop exited on a terminal lifecycle abort resolves at once (PR #5079 review)", async () => {
+    let gets = 0;
+    let releaseGet!: () => void;
+    const getGate = new Promise<void>((resolve) => { releaseGet = resolve; });
+    const client = {
+      getInputs: async () => { gets++; await getGate; return { receipts: true, inputs: [] as UserInput[] }; },
+    } as unknown as WorkerClient;
+    const ch = new SteeringChannel(client, "run-1", 1, nullLogger(), new AbortController());
+    ch.start();
+    await until(() => gets > 0);
+    // A permanent message-transport failure aborts the terminal lifecycle without stop(): the in-flight GET then
+    // breaks the loop, which exits for good while the channel is neither stopped nor flight-ended.
+    ch.abortLifecycle();
+    releaseGet();
+    await (ch as unknown as { loop: Promise<void> }).loop;
+    const outcome = await Promise.race([ch.quiesce().then(() => "resolved"), tick(200).then(() => "hung")]);
+    assert.equal(outcome, "resolved", "quiesce on an exited loop must not wait for a park that never comes");
+    await ch.stop();
+  });
+
   it("stop() ends a quiesced loop, and a quiesce on a stopped channel resolves at once", async () => {
     const client = { getInputs: async () => ({ receipts: true, inputs: [] as UserInput[] }) } as unknown as WorkerClient;
     const ch = new SteeringChannel(client, "run-1", 1, nullLogger(), new AbortController());

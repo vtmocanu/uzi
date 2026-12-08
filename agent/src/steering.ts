@@ -488,6 +488,8 @@ export class SteeringChannel {
   private parkedNow = false;
   private parkWake: (() => void) | undefined;
   private readonly quiesceWaiters: (() => void)[] = [];
+  /** Set once pollLoop() has exited for good (a terminal lifecycle abort or shutdown breaks it without stop()). */
+  private loopEnded = false;
   private readonly followUps: { id: number; body: string }[] = [];
   /** Issue #1660: the run's operator constraints, oldest first: the follow-ups earlier claims
    *  consumed (seedOperatorConstraints, from GET /follow-ups, before start), then every
@@ -2232,7 +2234,7 @@ export class SteeringChannel {
   /** Start the poll loop (idempotent). Runs until stop(). */
   start(): void {
     if (this.loop) return;
-    this.loop = this.pollLoop().finally(() => this.releaseQuiesce());
+    this.loop = this.pollLoop().finally(() => { this.loopEnded = true; this.releaseQuiesce(); });
   }
 
   /**
@@ -2245,7 +2247,7 @@ export class SteeringChannel {
    */
   async quiesce(): Promise<void> {
     if (this.flightEnded) throw this.flightEnded;
-    if (!this.loop || this.stopped) return;
+    if (!this.loop || this.stopped || this.loopEnded) return;
     this.quiesceRequested = true;
     if (!this.parkedNow) await new Promise<void>((resolve) => { this.quiesceWaiters.push(resolve); });
     if (this.flightEnded) throw this.flightEnded;
