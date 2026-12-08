@@ -131,11 +131,6 @@ func TestSlackAnchorFencesLiveDB(t *testing.T) {
 				GateTs: saTxt("g1"), GateState: saTxt("open"), GateGeneration: pgtype.Int4{Int32: 1, Valid: true}})
 			return err
 		}},
-		{"SetSlackRunGateIf", `UPDATE slack_run_messages SET gate_ts = 'g1', gate_state = 'open' WHERE run_id = $1`, func(id uuid.UUID, ch, root string) error {
-			_, err := fx.q.SetSlackRunGateIf(fx.ctx, store.SetSlackRunGateIfParams{RunID: id, ChannelID: ch, RootTs: root,
-				GateTs: saTxt("g1"), GateState: saTxt("revise_pending"), ExpectedGateTs: saTxt("g1"), ExpectedGateState: saTxt("open")})
-			return err
-		}},
 		{"SetSlackRunMilestoneNotified", ``, func(id uuid.UUID, ch, root string) error {
 			_, err := fx.q.SetSlackRunMilestoneNotified(fx.ctx, store.SetSlackRunMilestoneNotifiedParams{RunID: id, ChannelID: ch, RootTs: root,
 				Count: pgtype.Int4{Int32: 1, Valid: true}})
@@ -231,26 +226,6 @@ func TestSlackAnchorFencesLiveDB(t *testing.T) {
 		if row.GateClosePending {
 			t.Fatal("a fresh gate card must clear gate_close_pending")
 		}
-	})
-
-	t.Run("guards/gate CAS", func(t *testing.T) {
-		id, ch, root, _ := saAnchor(fx)
-		mustExec(fx.ctx, t, fx.pool, `UPDATE slack_run_messages SET gate_ts = 'g1', gate_state = 'open', gate_generation = 4 WHERE run_id = $1`, id)
-		cas := func(ts, state string) (store.SlackRunMessage, error) {
-			return fx.q.SetSlackRunGateIf(fx.ctx, store.SetSlackRunGateIfParams{RunID: id, ChannelID: ch, RootTs: root,
-				GateTs: saTxt("g1"), GateState: saTxt("reject_pending"), ExpectedGateTs: saTxt(ts), ExpectedGateState: saTxt(state)})
-		}
-		_, err := cas("other", "open")
-		saNoRows(t, "wrong expected gate_ts", err)
-		_, err = cas("g1", "reject_pending")
-		saNoRows(t, "wrong expected gate_state", err)
-		row, err := cas("g1", "open")
-		saOK(t, "matching CAS", err)
-		if row.GateState.String != "reject_pending" || row.GateGeneration.Int32 != 4 {
-			t.Fatalf("CAS must set the state and preserve the generation: %+v", row)
-		}
-		_, err = cas("g1", "open")
-		saNoRows(t, "second CAS (state moved)", err)
 	})
 
 	t.Run("guards/milestone count monotonic", func(t *testing.T) {
@@ -473,7 +448,7 @@ func TestListSlackCardRunsForUserLiveDB(t *testing.T) {
 	fx.run(wpRun{status: "completed"})
 	fx.run(wpRun{status: "failed"})
 	fx.run(wpRun{status: "cancelled"})
-	fx.run(wpRun{status: "running", kind: "self_improve"})
+	selfImprove := fx.run(wpRun{status: "running", kind: "self_improve"})
 
 	// Another user's live run on the same repo is never listed.
 	other := saUser(fx, true)
@@ -495,8 +470,20 @@ func TestListSlackCardRunsForUserLiveDB(t *testing.T) {
 
 	// The exclusion list is the caller's: without self_improve in it the run is listed.
 	ids, err = fx.q.ListSlackCardRunsForUser(fx.ctx, store.ListSlackCardRunsForUserParams{UserID: fx.userID, ExcludedKinds: []string{"chat"}})
-	if err != nil || len(ids) != 4 {
-		t.Fatalf("a kind the caller does not exclude must be listed: %v err=%v", ids, err)
+	if err != nil {
+		t.Fatalf("ListSlackCardRunsForUser: %v", err)
+	}
+	got = map[uuid.UUID]bool{}
+	for _, id := range ids {
+		got[id] = true
+	}
+	if len(ids) != 4 {
+		t.Fatalf("want exactly the four non-terminal runs of the user, got %v", ids)
+	}
+	for name, id := range map[string]uuid.UUID{"live": live, "waiting": waiting, "queued": queued, "self_improve": selfImprove} {
+		if !got[id] {
+			t.Fatalf("a kind the caller does not exclude must be listed: %s run %s is missing from %v", name, id, ids)
+		}
 	}
 
 	// Paged by run id, 200 per page: every run is returned exactly once across the pages, however
@@ -519,11 +506,13 @@ func TestListSlackCardRunsForUserLiveDB(t *testing.T) {
 		if len(ids) > 200 {
 			t.Fatalf("a page is bounded to 200, got %d", len(ids))
 		}
+		prev := after
 		for _, id := range ids {
-			if seen[id] || bytes.Compare(id[:], after[:]) <= 0 {
-				t.Fatalf("run %s repeated or out of order after %s", id, after)
+			if seen[id] || bytes.Compare(id[:], prev[:]) <= 0 {
+				t.Fatalf("run %s repeated or out of order after %s", id, prev)
 			}
 			seen[id] = true
+			prev = id
 		}
 		after = ids[len(ids)-1]
 		pages++
@@ -758,11 +747,17 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 	t.Run("the excluded kinds are the caller's list", func(t *testing.T) {
 		fx := swFixture(t)
 		id := swRun(fx, "running", "issue")
-		rows, err := fx.q.ClaimSlackCardSweep(fx.ctx, []string{"issue"})
-		if err != nil || len(rows) != 0 {
-			t.Fatalf("a kind in the caller's list is excluded: %v err=%v", rows, err)
+		q := swTx(fx)
+		rows, err := q.ClaimSlackCardSweep(fx.ctx, []string{"issue"})
+		if err != nil {
+			t.Fatalf("ClaimSlackCardSweep: %v", err)
 		}
-		swWant(t, swClaim(fx), id, true, false, false)
+		for _, r := range rows {
+			if r.RunID == id {
+				t.Fatalf("a kind in the caller's list is excluded, but run %s was claimed", id)
+			}
+		}
+		swWant(t, swClaimWith(fx, q), id, true, false, false)
 	})
 
 	t.Run("a legacy row of a non-terminal run is selected, a terminal one is not", func(t *testing.T) {

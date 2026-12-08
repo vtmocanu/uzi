@@ -2,7 +2,6 @@ package slacksvc
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -50,112 +49,28 @@ func TestApproveOnInvalidatedAnchorSameDMIsRefused(t *testing.T) {
 	}
 }
 
-// rejectPendingReply arms a legacy reject-pending gate (seeded, as an older deploy left it) on a
-// live run and returns the reply that carries its reason, with a replier over the same store.
-func rejectPendingReply(t *testing.T, e *liveEnv, sub *fakeSubmitter) (*Replier, MessageReply) {
-	t.Helper()
+// The gatekeeper's gate edit goes only to the anchor's own DM: an owner whose verified DM moved on
+// between the verdict's write and its settle (a relink with no state event) gets neither the old
+// card edited nor the new DM written, only the end text as an ephemeral on the press's channel.
+// The verdict is still recorded and settled.
+func TestGatekeeperGateEditNotSentWhenVerifiedDMIsNoLongerTheAnchors(t *testing.T) {
+	e := newLiveEnv(t, "awaiting_approval")
 	e.withPlan()
 	e.state("awaiting_approval")
-	e.ls.row.GateState = txt(gateStateRejectPending)
-	r := NewReplier(e.ls, sub, e.fp, nil)
-	return r, MessageReply{SlackUserID: "U1", ChannelID: "D1", ThreadTS: e.ls.row.RootTs, MessageTS: "9999.1", Text: "not this plan"}
-}
+	old := *e.ls.row
+	sub := liveGateSub(e)
+	e.n.SetGateClaimer(sub.cl)
+	g := NewGatekeeper(e.ls, sub, e.fp, nil)
 
-// The replier's settle is bound to the claim that resolved the gate: a newer card cannot be
-// stamped while the claim is held (the production re-card is refused), and one stamped after the
-// claim was restored survives the old claim's late settle and clear.
-func TestReplierResolveClearIsBoundToTheResolvedGate(t *testing.T) {
-	recard := func(e *liveEnv) {
-		e.ls.rc.GateRevision, e.ls.planCount = 4, 2
-		e.state("awaiting_approval")
+	sub.cl.afterSubmit = func(*fakeClaimer, GateSubmitRequest) {
+		sub.cl.afterSubmit = nil
+		e.relink("U2") // the verdict committed; the settle and the card edit are still to come
 	}
-
-	t.Run("same gate settles", func(t *testing.T) {
-		e := newLiveEnv(t, "awaiting_approval")
-		sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID), cl: newLiveClaimer(e.ls)}
-		r, reply := rejectPendingReply(t, e, sub)
-		r.HandleMessage(context.Background(), reply)
-
-		if len(sub.cl.submits) != 1 || sub.cl.submits[0].Kind != GateClaimReject || sub.cl.settled != 1 {
-			t.Fatalf("the reasoned reject must be claimed, submitted and settled: %+v settled %d", sub.cl.submits, sub.cl.settled)
-		}
-		if e.ls.row.GateTs.Valid || e.ls.row.GateDecidedRevision.Int64 != 3 {
-			t.Fatalf("the resolved gate must be cleared with revision 3 decided: %+v", e.ls.row)
-		}
-	})
-
-	t.Run("a re-card during submission is refused while the claim is held", func(t *testing.T) {
-		e := newLiveEnv(t, "awaiting_approval")
-		sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID), cl: newLiveClaimer(e.ls)}
-		r, reply := rejectPendingReply(t, e, sub)
-		e.n.SetGateClaimer(sub.cl)
-		ts := e.ls.row.GateTs.String
-		var duringTs, duringState string
-		var duringPosts int
-		sub.onSubmit = func() {
-			m := e.mark()
-			recard(e)
-			duringPosts, duringTs, duringState = len(e.fp.blocks)-m.blocks, e.ls.row.GateTs.String, e.ls.row.GateState.String
-		}
-		r.HandleMessage(context.Background(), reply)
-
-		if duringPosts != 0 || duringTs != ts || duringState != gateStateSubmitting {
-			t.Fatalf("the re-card must post and stamp nothing while claimed: posts %d ts %q state %q", duringPosts, duringTs, duringState)
-		}
-		if len(sub.cl.submits) != 1 || e.ls.row.GateTs.Valid {
-			t.Fatalf("the claim's verdict must land and settle the gate: %+v / %+v", sub.cl.submits, e.ls.row)
-		}
-		recard(e)
-		if e.ls.row.GateRevision.Int64 != 4 || e.ls.row.GateState.String != gateStateOpen {
-			t.Fatalf("control: the newer revision is carded once settled: %+v", e.ls.row)
-		}
-	})
-
-	t.Run("a newer gate stamped after the claim was restored survives the old claim", func(t *testing.T) {
-		e := newLiveEnv(t, "awaiting_approval")
-		sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID), cl: newLiveClaimer(e.ls)}
-		r, reply := rejectPendingReply(t, e, sub)
-		e.n.SetGateClaimer(sub.cl)
-		ts := e.ls.row.GateTs.String
-		sub.cl.submitErr = notWritten(errors.New("transient"))
-		r.HandleMessage(context.Background(), reply)
-		if sub.cl.restored != 1 || e.ls.row.GateTs.String != ts || e.ls.row.GateState.String != gateStateRejectPending {
-			t.Fatalf("the failed write must restore the legacy pending state: restored %d row %+v", sub.cl.restored, e.ls.row)
-		}
-		claimID := sub.cl.claims[0].ClaimID
-
-		recard(e)
-		newer := *e.ls.row
-		if newer.GateTs.String == ts || newer.GateRevision.Int64 != 4 {
-			t.Fatalf("the restored gate must be re-carded by the newer revision: %+v", newer)
-		}
-		// These exercise the fake claimer's claim-id fence; the real SQL fence is proven by the store
-		// LiveDB test TestOldClaimCannotTouchANewerGateLiveDB.
-		if _, wrote, _ := sub.cl.SettleGateClaim(context.Background(), e.rc.ID, claimID); wrote {
-			t.Fatal("the old claim's settle wrote")
-		}
-		if _, wrote, _ := sub.cl.ClearGateClaim(context.Background(), e.rc.ID, claimID); wrote {
-			t.Fatal("the old claim's clear wrote")
-		}
-		if *e.ls.row != newer || e.ls.row.GateDecidedRevision.Valid {
-			t.Fatalf("the newer gate must be intact with nothing decided: %+v", e.ls.row)
-		}
-	})
-}
-
-// The replier's gate edit goes only to the anchor's own DM: an owner whose verified DM moved on
-// gets neither the old card edited nor the new DM written, only the ephemeral. The verdict is
-// still recorded.
-func TestReplierGateEditNotSentWhenVerifiedDMIsNoLongerTheAnchors(t *testing.T) {
-	e := newLiveEnv(t, "awaiting_approval")
-	sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID), cl: newLiveClaimer(e.ls)}
-	r, reply := rejectPendingReply(t, e, sub)
 	m := e.mark()
-	e.relink("U2")
-	r.HandleMessage(context.Background(), reply)
+	g.HandleBlockAction(context.Background(), pressOn(old.GateTs.String, ActionGateApprove, e.rc.ID))
 
-	if len(sub.cl.submits) != 1 || sub.cl.submits[0].Kind != GateClaimReject || sub.cl.settled != 1 {
-		t.Fatalf("the reject must still be recorded: %+v settled %d", sub.cl.submits, sub.cl.settled)
+	if len(sub.cl.submits) != 1 || sub.cl.submits[0].Kind != GateClaimApprove || sub.cl.settled != 1 {
+		t.Fatalf("the approve must still be recorded and settled once: %+v settled %d", sub.cl.submits, sub.cl.settled)
 	}
 	if got := e.fp.updateBlocks[m.updates:]; len(got) != 0 {
 		t.Fatalf("no gate edit may go to either DM: %+v", got)
@@ -163,7 +78,13 @@ func TestReplierGateEditNotSentWhenVerifiedDMIsNoLongerTheAnchors(t *testing.T) 
 	if got := e.fp.blocks[m.blocks:]; len(got) != 0 {
 		t.Fatalf("nothing may be posted to either DM: %+v", got)
 	}
-	if last := e.fp.ephemerals[len(e.fp.ephemerals)-1]; !strings.Contains(last.text, "Plan rejected") || last.channel != "D1" {
+	if got := e.fp.posts[m.posts:]; len(got) != 0 {
+		t.Fatalf("no plain post may go to either DM: %+v", got)
+	}
+	if len(e.fp.ephemerals) == 0 {
+		t.Fatal("the ephemeral fallback is missing: no ephemeral was sent")
+	}
+	if last := e.fp.ephemerals[len(e.fp.ephemerals)-1]; !strings.Contains(last.text, "Plan approved") || last.channel != "D1" {
 		t.Fatalf("the ephemeral fallback is missing: %+v", e.fp.ephemerals)
 	}
 }

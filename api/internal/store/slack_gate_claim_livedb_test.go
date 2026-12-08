@@ -87,45 +87,36 @@ func TestClaimSlackRunGateRaceLiveDB(t *testing.T) {
 }
 
 func TestClaimSlackRunGateAllowedStatesLiveDB(t *testing.T) {
-	cases := []struct {
-		name    string
-		state   string
-		allowed []string
-		ok      bool
-	}{
-		{"open in {open}", "open", []string{"open"}, true},
-		{"reject_pending not in {open}", "reject_pending", []string{"open"}, false},
-		{"revise_pending not in {open}", "revise_pending", []string{"open"}, false},
-		{"open in {open,reject_pending}", "open", []string{"open", "reject_pending"}, true},
-		{"reject_pending in {open,reject_pending}", "reject_pending", []string{"open", "reject_pending"}, true},
-		{"revise_pending not in {open,reject_pending}", "revise_pending", []string{"open", "reject_pending"}, false},
-		{"revise_pending in {revise_pending}", "revise_pending", []string{"revise_pending"}, true},
-		{"open not in {revise_pending}", "open", []string{"revise_pending"}, false},
-		{"reject_pending in {reject_pending}", "reject_pending", []string{"reject_pending"}, true},
-		{"open not in {reject_pending}", "open", []string{"reject_pending"}, false},
-	}
 	fx := newWPFixture(t)
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			id := sgrAnchor(t, fx, 1)
-			if _, err := sgrWrite(fx, id, "g1", 1, 1); err != nil {
-				t.Fatal(err)
-			}
-			mustExec(fx.ctx, t, fx.pool, `UPDATE slack_run_messages SET gate_state = $2 WHERE run_id = $1`, id, tc.state)
-			_, claim, err := sgcClaim(fx, id, "g1", 1, "reject", tc.allowed...)
-			if tc.ok {
-				if err != nil {
-					t.Fatalf("claim: %v", err)
-				}
-				sgcWantClaimed(t, fx, id, claim, "reject", tc.state)
-				return
-			}
-			sgrWantRefused(t, err, "a claim from a state outside the allowed set")
-			if got := sgrStored(t, fx, id).GateState.String; got != tc.state {
-				t.Fatalf("refused claim changed gate_state to %q", got)
-			}
-		})
-	}
+
+	t.Run("open in {open}", func(t *testing.T) {
+		id := sgrAnchor(t, fx, 1)
+		if _, err := sgrWrite(fx, id, "g1", 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		_, claim, err := sgcClaim(fx, id, "g1", 1, "reject", "open")
+		if err != nil {
+			t.Fatalf("claim: %v", err)
+		}
+		sgcWantClaimed(t, fx, id, claim, "reject", "open")
+	})
+
+	// A card whose gate_ts is live but whose gate_state was never set is outside every allowed set:
+	// the claim moves gate_state only from a state it was told to accept, and NULL is none of them.
+	t.Run("a NULL gate_state is not in {open}", func(t *testing.T) {
+		id := sgrAnchor(t, fx, 1)
+		if _, err := sgrWrite(fx, id, "g1", 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		mustExec(fx.ctx, t, fx.pool, `UPDATE slack_run_messages SET gate_state = NULL WHERE run_id = $1`, id)
+		_, _, err := sgcClaim(fx, id, "g1", 1, "reject", "open")
+		sgrWantRefused(t, err, "a claim on a NULL gate_state")
+		m := sgrStored(t, fx, id)
+		if m.GateState.Valid || m.GateTs.String != "g1" {
+			t.Fatalf("refused claim changed the anchor: %+v", m)
+		}
+		sgcWantNoClaimColumns(t, m)
+	})
 
 	t.Run("a submitting anchor is never claimable", func(t *testing.T) {
 		id := sgrAnchor(t, fx, 1)
@@ -135,7 +126,7 @@ func TestClaimSlackRunGateAllowedStatesLiveDB(t *testing.T) {
 		if _, _, err := sgcClaim(fx, id, "g1", 1, "approve", "open"); err != nil {
 			t.Fatal(err)
 		}
-		_, _, err := sgcClaim(fx, id, "g1", 1, "approve", "open", "reject_pending", "revise_pending")
+		_, _, err := sgcClaim(fx, id, "g1", 1, "approve", "open")
 		sgrWantRefused(t, err, "a second claim on a submitting anchor")
 	})
 }
@@ -262,12 +253,15 @@ func TestSlackGateClaimTransitionsAreFencedLiveDB(t *testing.T) {
 	})
 
 	t.Run("restore returns the prior state and drops the claim", func(t *testing.T) {
-		id, claim := seed(t, "reject_pending")
+		// Current code claims only from open (#4880), so this seeds open; restoring a claim an older
+		// server took from a legacy pending state (still allowed by the 00566 CHECK) is not covered
+		// here.
+		id, claim := seed(t, "open")
 		m, err := fx.q.RestoreSlackRunGateClaim(fx.ctx, store.RestoreSlackRunGateClaimParams{RunID: id, ClaimID: claim})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if m.GateState.String != "reject_pending" || m.GateTs.String != "g1" || sgcDecided(m) != -1 {
+		if m.GateState.String != "open" || m.GateTs.String != "g1" || sgcDecided(m) != -1 {
 			t.Fatalf("restored anchor = %+v", m)
 		}
 		sgcWantNoClaimColumns(t, m)

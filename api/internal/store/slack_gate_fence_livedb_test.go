@@ -107,7 +107,7 @@ func TestClaimSlackRunGateAndClosePendingExcludeEachOtherLiveDB(t *testing.T) {
 }
 
 // (c) The swap refuses a held claim; once settled the decided revision survives it, the answer
-// receipt table is untouched, and the legacy pending states are reset.
+// receipt table is untouched, and an open gate and a pending close are reset.
 func TestSwapSlackRunAnchorClaimAndDecidedRevisionLiveDB(t *testing.T) {
 	fx := newWPFixture(t)
 
@@ -146,23 +146,21 @@ func TestSwapSlackRunAnchorClaimAndDecidedRevisionLiveDB(t *testing.T) {
 		}
 	})
 
-	t.Run("the legacy pending states and a pending close are reset", func(t *testing.T) {
-		for _, state := range []string{"revise_pending", "reject_pending", "open"} {
-			id := sgrAnchor(t, fx, 1)
-			if _, err := sgrWrite(fx, id, "g1", 1, 1); err != nil {
-				t.Fatal(err)
-			}
-			mustExec(fx.ctx, t, fx.pool, `UPDATE slack_run_messages SET gate_state = $2, gate_close_pending = true, gate_decided_revision = 0 WHERE run_id = $1`, id, state)
-			sgfInvalidate(t, fx, id)
-			row, err := sgfSwap(fx, id)
-			if err != nil {
-				t.Fatalf("%s: swap: %v", state, err)
-			}
-			if row.GateState.Valid || row.GateClosePending || row.GateTs.Valid || row.GateRevision.Valid || row.GateGeneration.Valid || sgcDecided(row) != 0 {
-				t.Fatalf("%s: swapped anchor = %+v, want the gate reset and decided revision 0 kept", state, row)
-			}
-			sgcWantNoClaimColumns(t, row)
+	t.Run("an open gate and a pending close are reset", func(t *testing.T) {
+		id := sgrAnchor(t, fx, 1)
+		if _, err := sgrWrite(fx, id, "g1", 1, 1); err != nil {
+			t.Fatal(err)
 		}
+		mustExec(fx.ctx, t, fx.pool, `UPDATE slack_run_messages SET gate_state = 'open', gate_close_pending = true, gate_decided_revision = 0 WHERE run_id = $1`, id)
+		sgfInvalidate(t, fx, id)
+		row, err := sgfSwap(fx, id)
+		if err != nil {
+			t.Fatalf("swap: %v", err)
+		}
+		if row.GateState.Valid || row.GateClosePending || row.GateTs.Valid || row.GateRevision.Valid || row.GateGeneration.Valid || sgcDecided(row) != 0 {
+			t.Fatalf("swapped anchor = %+v, want the gate reset and decided revision 0 kept", row)
+		}
+		sgcWantNoClaimColumns(t, row)
 	})
 }
 

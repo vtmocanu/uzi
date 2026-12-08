@@ -2,7 +2,7 @@
 
 **Issue**: #4847
 **Umbrella**: #4844
-**Status**: Implemented on branch agent/issue-4847 (pending landing; live Slack acceptance tracked in #4844)
+**Status**: Done (2026-11-29, PR #4866). The maintainer closed live acceptance in #4851 and accepted deferral of all modal and option-button checks.
 **Priority**: Medium
 **Blocked by**: none (lands before or after #4845; see "Landing with #4845")
 **Design mock**: `prds/mockups/4845-slack-live-run-card.html` (tabs "Live run card" thread pane and "Modals"; yellow notes name each element's block and data source).

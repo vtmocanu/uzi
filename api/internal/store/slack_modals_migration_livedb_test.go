@@ -56,7 +56,7 @@ func TestSlackGateClaimChecksLiveDB(t *testing.T) {
 	}
 	// A fully claimed submitting row is accepted, and the client_ref correlation resolves.
 	claim := uuid.New()
-	slackSubmitting(t, fx, id, claim, "reject_pending", 1)
+	slackSubmitting(t, fx, id, claim, "open", 1)
 	mustExec(fx.ctx, t, fx.pool, `INSERT INTO run_user_inputs (run_id, kind, client_ref) VALUES ($1, 'reject_plan', $2)`, id, claim)
 	if _, err := fx.pool.Exec(fx.ctx, `INSERT INTO run_user_inputs (run_id, kind, client_ref) VALUES ($1, 'reject_plan', $2)`, id, claim); err == nil {
 		t.Fatal("a second input with the same client_ref must violate the unique index")

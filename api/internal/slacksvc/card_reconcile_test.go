@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/slack-go/slack"
 
@@ -248,8 +249,13 @@ func TestCardMissingDecisionSelection(t *testing.T) {
 		}
 		return a
 	}
+	// A held claim: a decision (here a revise) is in flight on the current card.
 	revising := gate(1, 1)
-	revising.GateState = txt(gateStateRevisePending)
+	revising.GateState = txt(gateStateSubmitting)
+	revising.GateClaimID = pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	revising.GateClaimKind = txt(GateClaimRevise)
+	revising.GateClaimPriorState = txt(gateStateOpen)
+	revising.GateClaimedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
 	q1 := runquestion.Payload{QuestionID: "q-1", Questions: []runquestion.Item{questionItem()}}
 	q1Digest := runquestion.Digest(q1)
 	q1Raw, err := json.Marshal(q1)

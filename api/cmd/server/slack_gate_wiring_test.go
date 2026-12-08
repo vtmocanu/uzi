@@ -7,9 +7,9 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/slacksvc"
 )
 
-// The gateSubmitter adapter must satisfy everything the gate handlers take: the gatekeeper,
-// the replier and the modal handler through PlanGateSubmitter (which embeds the claim seam), and
-// the notifier's reconciliation through GateClaimer.
+// The gateSubmitter adapter must satisfy everything the Slack handlers take: the gatekeeper, the
+// modal handler and the replier through PlanGateSubmitter (which embeds the claim seam), and the
+// notifier's reconciliation through GateClaimer.
 var (
 	_ slacksvc.PlanGateSubmitter = gateSubmitter{}
 	_ slacksvc.GateClaimer       = gateSubmitter{}

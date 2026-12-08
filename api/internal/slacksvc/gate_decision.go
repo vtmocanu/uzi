@@ -17,12 +17,11 @@ import (
 )
 
 // The one flow every Slack plan-gate decision runs through (PRD #4847 module 3): the Approve
-// buttons, Reject without reason, the Request-changes and Reject modals and the legacy thread
-// reply. They all compete for ONE claim on the anchor (GateClaimer.ClaimGate); only the winner
-// writes the verdict (SubmitClaimedGate), so two handlers that are both past their initial reads
-// can never produce two inputs. Each handler verifies its own actor, owner and bindings first
-// and presents the result in its own surface; the claim, the write, the settle or restore and
-// the card edit are here.
+// buttons and the Request-changes and Reject modals. They all compete for ONE claim on the
+// anchor (GateClaimer.ClaimGate); only the winner writes the verdict (SubmitClaimedGate), so two
+// handlers that are both past their initial reads can never produce two inputs. Each handler
+// verifies its own actor, owner and bindings first and presents the result in its own surface;
+// the claim, the write, the settle or restore and the card edit are here.
 
 // gateStateSubmitting is gate_state while a claim holds the anchor.
 const gateStateSubmitting = "submitting"
@@ -354,10 +353,6 @@ func (d *gateDecider) loserText(ctx context.Context, runID uuid.UUID, gateTS str
 		return gateSendingText
 	case anchor.GateTs.Valid && anchor.GateClosePending:
 		return gateNoLongerOpenText
-	case anchor.GateTs.Valid && anchor.GateState.String == gateStateRejectPending:
-		return gateRejectReplyText
-	case anchor.GateTs.Valid && anchor.GateState.String == gateStateRevisePending:
-		return gateReviseReplyText
 	case decided:
 		return gateDecidedText
 	}

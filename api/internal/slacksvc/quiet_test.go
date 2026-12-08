@@ -37,6 +37,9 @@ type fakeQuiet struct {
 	ctxErr   error
 	ctxReads int
 	ctxCtxs  []context.Context // the ctx of every GetSlackNotifyContext call, in order
+	// onCtxRead, when set, runs inside every GetSlackNotifyContext call right after the read is
+	// recorded: the hook for changing the world while a preference read is in flight.
+	onCtxRead func()
 
 	deferCalls int
 	deferErr   error
@@ -56,6 +59,9 @@ type fakeQuiet struct {
 func (f *fakeQuiet) GetSlackNotifyContext(ctx context.Context, _ uuid.UUID) (store.GetSlackNotifyContextRow, error) {
 	f.ctxReads++
 	f.ctxCtxs = append(f.ctxCtxs, ctx)
+	if f.onCtxRead != nil {
+		f.onCtxRead()
+	}
 	switch {
 	case f.ctxErr != nil:
 		return store.GetSlackNotifyContextRow{}, f.ctxErr
@@ -1134,6 +1140,30 @@ func TestQuietNotifications(t *testing.T) {
 	})
 }
 
+// The production preference read is GetSlackNotifyContext (a QuietStore). An owner who unlinks while it
+// runs is caught by the destination check that follows it: nothing posts or defers, and the durable
+// row is settled once as delivered, as for any owner with no link.
+func TestQuietNotificationUnlinkedDuringTheContextRead(t *testing.T) {
+	q := newQuietRun(t, parityCard, quietContext(false), quietMidday) // outside the window, so it would post
+	q.fq.onCtxRead = func() { q.ls.slackID = "" }
+	id := uuid.New()
+
+	q.n.handleNotify(context.Background(), notifyEvent{userID: parityUser, title: "CI auto-fix stopped", kind: "ci_autofix_halted", notificationID: id, deliveryID: id})
+
+	if len(q.fp.blocks) != 0 {
+		t.Fatalf("an owner who unlinked during the read was posted to: %+v", q.fp.blocks)
+	}
+	if len(q.ls.marked) != 1 || q.ls.marked[0] != id || len(q.ls.pruned) != 1 {
+		t.Fatalf("marked %v pruned %d, want the durable row settled once and one prune", q.ls.marked, len(q.ls.pruned))
+	}
+	if q.fq.ctxReads != 1 {
+		t.Fatalf("context reads = %d, want 1", q.fq.ctxReads)
+	}
+	if q.fq.deferCalls != 0 || len(q.fq.durable) != 0 || len(q.fq.live) != 0 || len(q.fq.suppressed) != 0 {
+		t.Fatalf("deferrals %d/%d rows %v suppressed %v, want nothing deferred or suppressed", q.fq.deferCalls, len(q.fq.durable), liveKeys(q.fq), q.fq.suppressed)
+	}
+}
+
 // --- decisions
 
 func TestQuietDecisionsWaitOnlyWithTheOptIn(t *testing.T) {
@@ -1452,9 +1482,7 @@ func TestQuietIsOffWithoutAQuietStore(t *testing.T) {
 	parityMR(r.parityRun)
 	r.fire("completed")
 	r.wantPosts(1, "completion on a store with no quiet window")
-	if len(r.pf.reads) != 1 {
-		t.Fatalf("prefs reads = %d, want 1", len(r.pf.reads))
-	}
+	wantReads(t, r.pf, "completion on a store with no quiet window", r.rc.UserID)
 }
 
 // The key strings are a contract with the SQL (MarkSlackDecisionAnchored builds the gate and question

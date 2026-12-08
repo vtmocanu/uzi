@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,8 +31,9 @@ import (
 
 // --- fakes
 
-// fakePrefs is a NotifyPrefsStore over a liveStore's anchor (when live is set). Reads are counted;
-// a read can fail; the park stamp can fail before it commits or after (a lost acknowledgement).
+// fakePrefs is a NotifyPrefsStore over a liveStore's anchor (when live is set). Reads are recorded
+// by owner id (see wantReads); a read can fail; the park stamp can fail before it commits or after
+// (a lost acknowledgement).
 type fakePrefs struct {
 	live *liveStore
 
@@ -37,6 +41,9 @@ type fakePrefs struct {
 	row    *store.SlackNotifyPref
 	getErr error
 	reads  []uuid.UUID
+	// onRead, when set, runs inside every GetSlackNotifyPrefs call right after the read is recorded:
+	// the hook for changing the world while a preference read is in flight.
+	onRead func()
 
 	suppressed     []store.MarkNotificationSlackSuppressedParams
 	suppressedCtxs []context.Context // the ctx of every MarkNotificationSlackSuppressed call, in order
@@ -63,6 +70,9 @@ func pingPrefsRow() *store.SlackNotifyPref {
 
 func (f *fakePrefs) GetSlackNotifyPrefs(_ context.Context, id uuid.UUID) (store.SlackNotifyPref, error) {
 	f.reads = append(f.reads, id)
+	if f.onRead != nil {
+		f.onRead()
+	}
 	if f.getErr != nil {
 		return store.SlackNotifyPref{}, f.getErr
 	}
@@ -94,6 +104,18 @@ func (f *fakePrefs) SetSlackRunLimitPauseSuppressed(_ context.Context, a store.S
 		return store.SlackRunMessage{}, f.parkErr
 	}
 	return *r, nil
+}
+
+// wantReads fails unless pf was read for exactly want's owners, in order. A want holding uuid.Nil
+// fails first: a fixture whose owner is unset would otherwise let a read keyed on uuid.Nil pass.
+func wantReads(t *testing.T, pf *fakePrefs, what string, want ...uuid.UUID) {
+	t.Helper()
+	if slices.Contains(want, uuid.Nil) {
+		t.Fatalf("%s: want %v holds uuid.Nil, so the fixture's owner is unset", what, want)
+	}
+	if !slices.Equal(pf.reads, want) {
+		t.Fatalf("%s: preferences read for owners %v, want %v", what, pf.reads, want)
+	}
 }
 
 // liveOf is the liveStore under a parity notifier's store.
@@ -202,37 +224,77 @@ var (
 )
 
 // threadTSRE matches the fake poster's generated message timestamps. Removing a post renumbers the
-// timestamps of every later message, so the flip comparisons below compare a thread that is a
-// generated timestamp by its shape (a root keeps its name).
+// timestamps of every later message, so the flip comparisons below cannot compare a generated
+// thread by its number. They compare it by its creator instead: the post that made the thread, named
+// by its step and by which post of that step it is (see normaliseThreads).
 var threadTSRE = regexp.MustCompile(`^ts\d+$`)
 
-func normaliseThreads(recs []postRecord) []postRecord {
+// normaliseThreads returns a copy of recs in which every generated thread "tsN" is replaced by the
+// identity of the post that created it, "<step>#<occurrence>": the creator's step and its 1-based
+// position among the posts of that step in recs. A thread that is not a generated timestamp (a root's
+// own name, or "") is left alone. An identity contains "#", so it never matches threadTSRE and
+// normalising an already normalised list changes nothing.
+//
+// The numbering rule is that post i (0-based) of a list produced by one runParityScript call is the
+// post that created thread "ts<i+1>": its parityPoster records every post that advances the fake
+// poster's counter, in order, and uses one fresh poster per script. So a thread must be spelled
+// exactly "ts<N>" and name a post before the one that threads under it; anything else is an error
+// that names the post. The rule holds only for such a list, or for one that without produced from
+// it. A list filtered any other way would map "tsN" to the wrong creator.
+func normaliseThreads(recs []postRecord) ([]postRecord, error) {
+	// occurrence[i] is how many posts of recs[i]'s step come at or before post i.
+	occurrence := make([]int, len(recs))
+	perStep := make(map[string]int)
+	for i, r := range recs {
+		perStep[r.Step]++
+		occurrence[i] = perStep[r.Step]
+	}
 	out := make([]postRecord, len(recs))
 	for i, r := range recs {
 		if threadTSRE.MatchString(r.ThreadTS) {
-			r.ThreadTS = "ts"
+			n, err := strconv.Atoi(strings.TrimPrefix(r.ThreadTS, "ts"))
+			if err != nil || r.ThreadTS != fmt.Sprintf("ts%d", n) || n < 1 || n-1 >= i {
+				return nil, fmt.Errorf("post %d (%s) threads under %s, which no earlier post created", i, r.Step, r.ThreadTS)
+			}
+			r.ThreadTS = fmt.Sprintf("%s#%d", recs[n-1].Step, occurrence[n-1])
 		}
 		out[i] = r
 	}
-	return out
+	return out, nil
 }
 
-// sameRecords is firstParityMismatch over records whose generated timestamps are normalised.
+// sameRecords is firstParityMismatch over records whose generated threads are named by their
+// creator. A list whose threads cannot be resolved is a mismatch, reported with the list's side.
 func sameRecords(got, want []postRecord) string {
-	return firstParityMismatch(normaliseThreads(got), normaliseThreads(want))
+	g, err := normaliseThreads(got)
+	if err != nil {
+		return "got: " + err.Error()
+	}
+	w, err := normaliseThreads(want)
+	if err != nil {
+		return "want: " + err.Error()
+	}
+	return firstParityMismatch(g, w)
 }
 
 // without is the golden minus every post recorded under one of steps; each step must exist in the
-// golden, so a stale list cannot pass for a removal that never happened.
+// golden, so a stale list cannot pass for a removal that never happened. The golden's threads are
+// resolved to their creators before anything is dropped, because dropping a post renumbers the
+// timestamps after it. Every filtered list handed to sameRecords must come from here: a list
+// filtered any other way would map "tsN" to the wrong creator.
 func without(t *testing.T, golden []postRecord, steps ...string) []postRecord {
 	t.Helper()
+	resolved, err := normaliseThreads(golden)
+	if err != nil {
+		t.Fatalf("the golden's threads do not resolve: %v", err)
+	}
 	drop := make(map[string]bool, len(steps))
 	for _, s := range steps {
 		drop[s] = true
 	}
 	seen := make(map[string]bool)
 	var out []postRecord
-	for _, r := range golden {
+	for _, r := range resolved {
 		if drop[r.Step] {
 			seen[r.Step] = true
 			continue
@@ -245,6 +307,92 @@ func without(t *testing.T, golden []postRecord, steps ...string) []postRecord {
 		}
 	}
 	return out
+}
+
+// sameRecords has to tell two generated threads apart: a reply moved to another generated thread, or
+// under a thread no earlier post created, is a difference, and only renumbering after a removal is not.
+func TestSameRecordsTellsGeneratedThreadsApart(t *testing.T) {
+	// rec is a post of the given step under thread ("" = a root post).
+	rec := func(step, thread string) postRecord {
+		return postRecord{Step: step, Channel: "C1", ThreadTS: thread, Fallback: step, Blocks: json.RawMessage("null")}
+	}
+
+	t.Run("a reply moved to another step's generated thread", func(t *testing.T) {
+		list := func(replyThread string) []postRecord {
+			return []postRecord{rec("a/start", ""), rec("b/start", ""), rec("a/reply", replyThread)}
+		}
+		if msg := sameRecords(list("ts1"), list("ts1")); msg != "" {
+			t.Fatalf("the same list compared unequal: %s", msg)
+		}
+		if msg := sameRecords(list("ts2"), list("ts1")); msg == "" {
+			t.Fatal("a reply under b/start's thread compared equal to a reply under a/start's")
+		}
+	})
+
+	t.Run("a reply moved between two posts of the same step", func(t *testing.T) {
+		list := func(replyThread string) []postRecord {
+			return []postRecord{rec("g/plan-and-gate", ""), rec("g/plan-and-gate", ""), rec("g/nudge", replyThread)}
+		}
+		if msg := sameRecords(list("ts2"), list("ts2")); msg != "" {
+			t.Fatalf("the same list compared unequal: %s", msg)
+		}
+		if msg := sameRecords(list("ts1"), list("ts2")); msg == "" {
+			t.Fatal("a reply under the first g/plan-and-gate compared equal to one under the second")
+		}
+	})
+
+	t.Run("a reply under a thread no earlier post created", func(t *testing.T) {
+		list := func(replyThread string) []postRecord {
+			return []postRecord{rec("a/start", ""), rec("a/reply", replyThread), rec("b/start", "")}
+		}
+		valid := list("ts1")
+		for _, token := range []string{"ts9", "ts3", "ts2", "ts0"} {
+			bad := list(token)
+			for name, msg := range map[string]string{
+				"got bad":      sameRecords(bad, valid),
+				"want bad":     sameRecords(valid, bad),
+				"both the bad": sameRecords(bad, list(token)),
+			} {
+				if msg == "" {
+					t.Errorf("%s: a reply at post 1 under %s compared equal", name, token)
+				} else if !strings.Contains(msg, "a/reply") || !strings.Contains(msg, token) {
+					t.Errorf("%s: the mismatch for %s does not name the step and the token: %s", name, token, msg)
+				}
+			}
+		}
+	})
+
+	t.Run("renumbering after an earlier post is removed is not a difference", func(t *testing.T) {
+		golden := []postRecord{rec("x/removed", ""), rec("a/start", ""), rec("a/reply", "ts2")}
+		got := []postRecord{rec("a/start", ""), rec("a/reply", "ts1")}
+		if msg := sameRecords(got, without(t, golden, "x/removed")); msg != "" {
+			t.Fatalf("renumbered thread compared unequal: %s", msg)
+		}
+	})
+
+	t.Run("distinct fixed thread names", func(t *testing.T) {
+		list := func(replyThread string) []postRecord {
+			return []postRecord{rec("a/reply", replyThread)}
+		}
+		if msg := sameRecords(list("root-a"), list("root-a")); msg != "" {
+			t.Fatalf("the same list compared unequal: %s", msg)
+		}
+		if msg := sameRecords(list("root-a"), list("root-b")); msg == "" {
+			t.Fatal("replies under root-a and root-b compared equal")
+		}
+	})
+
+	t.Run("a non-canonical generated timestamp", func(t *testing.T) {
+		list := func(replyThread string) []postRecord {
+			return []postRecord{rec("a/start", ""), rec("a/reply", replyThread)}
+		}
+		if msg := sameRecords(list("ts1"), list("ts1")); msg != "" {
+			t.Fatalf("the same list compared unequal: %s", msg)
+		}
+		if msg := sameRecords(list("ts01"), list("ts1")); msg == "" {
+			t.Fatal("a reply under ts01 compared equal to a reply under ts1")
+		}
+	})
 }
 
 // Flipping one class away from Ping me, in card mode, changes the result and removes exactly the
@@ -936,6 +1084,62 @@ func TestPrefsAutomationOffKeepsTodaysSettlementPrecedence(t *testing.T) {
 	}
 }
 
+// The owner's destination changes while the preference read runs: unlinking, a failing delivery read
+// and relinking to another Slack account. The destination is resolved again after that read, so the
+// change decides the outcome: an owner with no link settles a durable notification as delivered
+// (before Off is consulted), a failed read leaves it pending, and a relinked owner is posted to the
+// new DM.
+func TestPrefsAutomationDestinationChangedDuringThePreferenceRead(t *testing.T) {
+	// handleNotify runs one automation notification for a fresh owner; change fires inside the one
+	// preference read.
+	run := func(t *testing.T, row *store.SlackNotifyPref, durable bool, change func(*notifyEnv)) (*notifyEnv, uuid.UUID) {
+		t.Helper()
+		e := newNotifyEnv(t, row)
+		e.fp.dmFor = map[string]string{"U1": "D1", "U2": "D2"}
+		e.pf.onRead = func() { change(e) }
+		user, id := uuid.New(), uuid.New()
+		ev := notifyEvent{userID: user, title: "CI auto-fix stopped", kind: "ci_autofix_halted"}
+		if durable {
+			ev.deliveryID = id
+		}
+		e.n.handleNotify(context.Background(), ev)
+		wantReads(t, e.pf, "one preference read", user)
+		return e, id
+	}
+	unlink := func(e *notifyEnv) { e.fs.delivery = pgtype.Text{} }
+
+	t.Run("unlinked, Ping me, durable: settled as delivered, nothing posts", func(t *testing.T) {
+		e, id := run(t, pingPrefsRow(), true, unlink)
+		if len(e.fp.blocks) != 0 || len(e.pf.suppressed) != 0 || !slices.Equal(e.fs.marked, []uuid.UUID{id}) || len(e.fs.pruned) != 1 {
+			t.Fatalf("posts=%d suppressed=%v marked=%v pruned=%d, want no post, nothing suppressed, one settle and one prune", len(e.fp.blocks), e.pf.suppressed, e.fs.marked, len(e.fs.pruned))
+		}
+	})
+	t.Run("unlinked, Off, durable: settled as delivered, not suppressed", func(t *testing.T) {
+		e, id := run(t, offAutomationRow(), true, unlink)
+		if len(e.fp.blocks) != 0 || len(e.pf.suppressed) != 0 || !slices.Equal(e.fs.marked, []uuid.UUID{id}) || len(e.fs.pruned) != 1 {
+			t.Fatalf("posts=%d suppressed=%v marked=%v pruned=%d, want no post, nothing suppressed, one settle and one prune", len(e.fp.blocks), e.pf.suppressed, e.fs.marked, len(e.fs.pruned))
+		}
+	})
+	t.Run("unlinked, Ping me, non-durable: nothing posts and nothing is written", func(t *testing.T) {
+		e, _ := run(t, pingPrefsRow(), false, unlink)
+		if len(e.fp.blocks) != 0 || len(e.pf.suppressed) != 0 || len(e.fs.marked) != 0 || len(e.fs.pruned) != 0 {
+			t.Fatalf("posts=%d suppressed=%v marked=%v pruned=%d, want nothing", len(e.fp.blocks), e.pf.suppressed, e.fs.marked, len(e.fs.pruned))
+		}
+	})
+	t.Run("a failing delivery read, durable: nothing posts and the row stays pending", func(t *testing.T) {
+		e, _ := run(t, pingPrefsRow(), true, func(e *notifyEnv) { e.fs.deliveryErr = errors.New("database unavailable") })
+		if len(e.fp.blocks) != 0 || len(e.pf.suppressed) != 0 || len(e.fs.marked) != 0 || len(e.fs.pruned) != 0 {
+			t.Fatalf("posts=%d suppressed=%v marked=%v pruned=%d, want a pending row and nothing else", len(e.fp.blocks), e.pf.suppressed, e.fs.marked, len(e.fs.pruned))
+		}
+	})
+	t.Run("relinked to another Slack user, durable: the post goes to the new DM", func(t *testing.T) {
+		e, id := run(t, pingPrefsRow(), true, func(e *notifyEnv) { e.fs.delivery = linked("U2") })
+		if len(e.fp.blocks) != 1 || e.fp.blocks[0].channel != "D2" || len(e.pf.suppressed) != 0 || !slices.Equal(e.fs.marked, []uuid.UUID{id}) {
+			t.Fatalf("posts=%+v suppressed=%v marked=%v, want one post to D2 and one delivered stamp", e.fp.blocks, e.pf.suppressed, e.fs.marked)
+		}
+	})
+}
+
 func TestPrefsAutomationReadErrorPosts(t *testing.T) {
 	e := newNotifyEnv(t, offAutomationRow())
 	e.pf.getErr = errors.New("database unavailable")
@@ -982,19 +1186,17 @@ func TestPrefsAutomationPingPostsEveryAutomationKind(t *testing.T) {
 
 // --- one preferences read per event
 
+// Each read is asserted by the owner it was made for, not just counted: a read keyed on another
+// owner's id (or on the zero id) must fail.
 func TestPrefsOneReadPerDrainedEvent(t *testing.T) {
 	t.Run("a state event", func(t *testing.T) {
 		r := newPrefsRun(t, parityCard, quietPrefsRow(), parityRunSpec{})
 		milestoneEdit(r)
 		r.fire("running")
-		if got := len(r.pf.reads); got != 1 {
-			t.Fatalf("reads = %d, want 1", got)
-		}
+		wantReads(t, r.pf, "after the first event", r.rc.UserID)
 		parkEdit("five_hour", 3*time.Hour, 1)(r.parityRun)
 		r.fire("limit_wait")
-		if got := len(r.pf.reads); got != 2 {
-			t.Fatalf("reads = %d after the second event, want 2", got)
-		}
+		wantReads(t, r.pf, "after the second event", r.rc.UserID, r.rc.UserID)
 	})
 
 	t.Run("a state event re-driven after an anchor swap", func(t *testing.T) {
@@ -1007,9 +1209,7 @@ func TestPrefsOneReadPerDrainedEvent(t *testing.T) {
 		if len(e.moved) != 1 {
 			t.Fatalf("the anchor must have been replaced (the event was re-driven): %d swaps", len(e.moved))
 		}
-		if got := len(pf.reads); got != 2 {
-			t.Fatalf("reads = %d, want 1 per event (2), re-driven pass included", got)
-		}
+		wantReads(t, pf, "1 per event, re-driven pass included", e.rc.UserID, e.rc.UserID)
 	})
 
 	t.Run("a health nudge, and its replay after a relink", func(t *testing.T) {
@@ -1019,17 +1219,14 @@ func TestPrefsOneReadPerDrainedEvent(t *testing.T) {
 		WithNotifyPrefs(pf)(e.n)
 		e.rc().Health = "stalled"
 		e.cl.slackID = "U2"
+		owner := e.rc().UserID
 		e.n.handleHealth(context.Background(), healthEvent{runID: e.id, health: "stalled", reason: "quiet", nudge: true})
-		if got := len(pf.reads); got != 1 {
-			t.Fatalf("reads = %d after the held nudge, want 1", got)
-		}
+		wantReads(t, pf, "after the held nudge", owner)
 		e.settle() // the replacement root's reconcile re-drives the held nudge
 		if got := e.threadPostsUnder(e.row().RootTs); got != 1 {
 			t.Fatalf("the replayed nudge must post once, got %d", got)
 		}
-		if got := len(pf.reads); got != 2 {
-			t.Fatalf("reads = %d after the replay, want 2 (one per handleHealth)", got)
-		}
+		wantReads(t, pf, "after the replay, one per handleHealth", owner, owner)
 	})
 
 	t.Run("a health event that is not a nudge reads nothing", func(t *testing.T) {
@@ -1046,10 +1243,9 @@ func TestPrefsOneReadPerDrainedEvent(t *testing.T) {
 
 	t.Run("a notification", func(t *testing.T) {
 		e := newNotifyEnv(t, pingPrefsRow())
-		e.n.handleNotify(context.Background(), notifyEvent{userID: uuid.New(), title: "t", kind: "judge_review"})
-		if got := len(e.pf.reads); got != 1 {
-			t.Fatalf("reads = %d, want 1", got)
-		}
+		user := uuid.New()
+		e.n.handleNotify(context.Background(), notifyEvent{userID: user, title: "t", kind: "judge_review"})
+		wantReads(t, e.pf, "after the notification", user)
 	})
 
 	t.Run("an undeliverable owner reads nothing", func(t *testing.T) {

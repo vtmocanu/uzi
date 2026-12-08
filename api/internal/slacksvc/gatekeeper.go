@@ -104,15 +104,15 @@ type PlanGateSubmitter interface {
 	SteerRunFromCard(ctx context.Context, userID, runID uuid.UUID, message string) error
 }
 
-// Gatekeeper handles the Slack approval-gate buttons (PRD #25 M4): Approve, Reject,
-// Request changes and Reject-without-reason. It is an InboundHandler wired into the Manager
+// Gatekeeper handles the Slack approval-gate buttons (PRD #25 M4): Approve, Reject and
+// Request changes. It is an InboundHandler wired into the Manager
 // alongside the Linker (via InboundMux); it ignores non-gate actions. It is best-effort on the
 // Slack side (edits/ephemerals are logged, not fatal) but the run-affecting submit rides the
 // ownership-checked claim flow (gate_decision.go), so no button can act on a run whose owner
 // isn't the confirmed-linked presser.
 //
-// Approve and Reject-without-reason claim the gate and submit. Request changes and Reject open
-// a modal (gate_modals.go) and change no anchor state; the modal's submission claims the gate.
+// Approve claims the gate and submits. Request changes and Reject open a modal
+// (gate_modals.go) and change no anchor state; the modal's submission claims the gate.
 type Gatekeeper struct {
 	store   GateStore
 	svc     PlanGateSubmitter
@@ -172,8 +172,8 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 	}
 	opensModal := a.ActionID == ActionGateReject || a.ActionID == ActionGateRequestChanges
 	// The shared flood limiter runs first for the presses that open a form; over the window
-	// the press is dropped silently. Approve and Reject-without-reason are single decisions
-	// the claim already makes idempotent.
+	// the press is dropped silently. Approve is a single decision the claim already makes
+	// idempotent.
 	if opensModal && g.limiter != nil && !g.limiter.Allow(slackID) {
 		return
 	}
@@ -248,9 +248,6 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 		g.decide(ctx, a, slackID, user.ID, anchor, gateDecision{Kind: GateClaimApprove, Source: "own", Allowed: []string{gateStateOpen}})
 	case ActionGateApproveRepo:
 		g.decide(ctx, a, slackID, user.ID, anchor, gateDecision{Kind: GateClaimApprove, Source: "repo", Allowed: []string{gateStateOpen}})
-	case ActionGateRejectNoReason:
-		// Also valid on a legacy reject_pending card, whose only button this is.
-		g.decide(ctx, a, slackID, user.ID, anchor, gateDecision{Kind: GateClaimReject, Allowed: []string{gateStateOpen, gateStateRejectPending}})
 	case ActionGateReject, ActionGateRequestChanges:
 		g.openGateModal(ctx, a, run, anchor)
 	}
