@@ -924,12 +924,16 @@ A run parked at the plan-approval gate holds its slot for the whole wait, up to
 unapproved one pins a slot until it times out. On timeout an unanswered
 ordinary plan gate ends the run **cancelled** with reason `plan approval timed
 out` (not failed); an approve or revise committed first wins, and an owner
-reject or cancel already recorded keeps its own outcome. If the server refuses
-the expiry or its outcome is uncertain, the worker stops its flight and keeps
-custody, and the next claim re-presents the gate with a fresh deadline. The
+reject or cancel already recorded keeps its own outcome. A pending verdict is
+waited for (the expiry is re-sent every 2 minutes, for up to 30 minutes) and
+wins if it arrives. If the expiry is refused for good, its outcome is
+uncertain or that bound passes, the worker stops its flight without a terminal
+report and keeps custody: a run still at the gate is re-presented by a later
+claim with a fresh deadline, and a run whose expiry did commit is already
+cancelled. The
 retained same-gate handoff deadline is unchanged: a custody stop that keeps the
-hold and work. Against an api without `plan_approval_expiry_v1`, the timeout
-still fails the run. See [Plan approval
+hold and work. Against an api without `plan_approval_expiry_v1`, on a claim without input
+receipts, or on a witnessed (recovery) gate, the timeout still fails the run. See [Plan approval
 gate](./run-activity.md#plan-approval-gate). At the default cap of 1 that's
 already today's behavior. A run parked on a clarifying question holds its slot
 the same way, up to `QUESTION_TIMEOUT_SECONDS` (default 24h) — see [Answering a

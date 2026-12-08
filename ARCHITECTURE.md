@@ -1885,10 +1885,14 @@ chain in the diagram above, with no intervening `running`.
   run **cancelled** (`plan approval timed out`) in one transaction
   (`workersvc/plan_approval_expiry.go`, migration 00606): an earlier approve or
   revise wins, a recorded owner reject or cancel keeps its outcome, and a later
-  verdict is refused 409 `plan_expired` by a trigger (`UZ417`) that also holds
-  against older api pods. A refused or uncertain expiry makes the worker stop
-  its flight and keep custody for the next claim; an api without the feature
-  still fails the run. **The gate is a round-aware loop, not a
+  approve, revise or reject is refused 409 `plan_expired` (a late cancel gets
+  "run has already finished"), and the `UZ417` insert trigger also blocks the
+  write from older api pods. A pending verdict is re-waited (re-sent every 2
+  min, 30 min bound); a final refusal, an uncertain outcome or the bound makes
+  the worker stop its flight without a terminal report and keep custody (a run
+  still at the gate is re-presented by a later claim; a committed expiry is
+  already cancelled). An api without the feature, a claim without input
+  receipts, or a witnessed gate still fails the run. **The gate is a round-aware loop, not a
   single step (PRD #41).** The user can also **request changes**: the worker
   resumes the *same* SDK session with the feedback, the lead revises, and the run
   re-parks with plan v2, no new status (the loop is entirely worker-internal,

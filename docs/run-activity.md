@@ -47,9 +47,11 @@ round — three rounds do not buy three separate 24h windows, see [Worker
 setup](./worker-setup.md#concurrent-runs). An approve or reject sent while
 a revision is in flight is discarded rather than silently applied to a
 plan you never saw: only a decision made against the plan actually on
-screen ever takes effect. If nobody answers before the approval timeout, the run ends **cancelled**
-with reason `plan approval timed out` (shown in web, CLI and Slack; not
-judged, counted as cancelled in analytics), not failed. A verdict sent after
+screen ever takes effect. If nobody answers before the approval timeout, an ordinary gate on a
+current api and worker ends the run **cancelled**, not failed: web, CLI and
+Slack show it as cancelled, and the web and `uzi run get` show the reason
+`plan approval timed out`. It is not judged and counts as cancelled in
+analytics. A verdict sent after
 the expiry committed is refused with 409 `plan_expired` in the web and
 `uzi run approve`/`reject`/`revise`; a late cancel gets the ordinary "run has
 already finished" 409. An approve or revise committed before the expiry wins,
