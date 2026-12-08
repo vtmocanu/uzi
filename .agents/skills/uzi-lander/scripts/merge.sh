@@ -49,7 +49,7 @@
 # not merged). --tower-go waives lane policy only, never the lock.
 #
 # Lane gate (vtmocanu/uzi into main only): re-checked under the merge lock, as the last step
-# before `gh pr merge`. Self-serve (LANE=self_serve) needs all of: the merge lock held; no
+# before `gh pr merge`. Self-serve (LANE=self_serve) needs all of: no
 # --main-ci-gate (a tower grant); no migration or .github/workflows path in the PR; no
 # release-auto.yml run queued, in progress, waiting, requested or pending; the PR contains
 # current main, or merges cleanly (git merge-tree) with no file it touches changed on main
@@ -89,8 +89,10 @@
 #      as sanitized UNTRUSTED rows). Resolve, fix or dismiss, ack-comments.sh
 #      (--show ID, then ID@DIGEST); re-run.
 #      A lookup behind this check that cannot be read refuses with exit 2 instead.
-#   7  the merge lock is held by another live invocation (owner printed), or was lost
-#      before the merge call (MERGE_LOCK_LOST) — wait, re-run
+#   7  the merge lock is held by another live invocation (owner printed), was lost before
+#      the merge call (MERGE_LOCK_LOST), is unavailable (MERGE_LOCK_UNAVAILABLE
+#      reason=no_merge_lock: no state dir), or was abandoned inside gh pr merge
+#      (MERGE_LOCK_ABANDONED_IN_FORGE: reconcile by hand) — no forge write
 #   8  head mismatch vs --expect-head
 #   9  the merge command returned but the PR is not MERGED (auto-merge deferred / async
 #      mergeability lag) — poll `gh pr view --json state` yourself before the CI watch
@@ -129,7 +131,7 @@
 #      --no-delete-branch skips the check only when the repository's automatic head-branch
 #      deletion (delete_branch_on_merge) reads false; on or unreadable, it still runs.
 #  17  LANE=ask_tower reason=<reason>: the lane gate refused self-serve. Send the tower
-#      MERGE?, then re-run with --tower-go after its GO. Reasons: no_merge_lock,
+#      MERGE?, then re-run with --tower-go after its GO. Reasons:
 #      main_ci_gate_needs_tower, lane_paths, release_auto_active, base_overlap,
 #      release_tag_pending, release_tag_mismatch, main_ci_red, main_ci_rerun,
 #      main_ci_unknown, or <check>_unreadable (fail closed).
@@ -601,6 +603,9 @@ fi
 # only when its holder pid no longer runs (every lander shares this host and its state dir,
 # so a pid check is meaningful): a live holder keeps it however long its merge takes. A
 # pid-less lock (written by an older merge.sh) is broken only after the old 10-min TTL.
+# `gh pr merge` runs as a child that records its own pid (forge.pid) under the guard before it
+# execs gh: the lock stays live while either pid runs, and when both are gone with a forge.pid
+# present the outcome is unknown, so it is never reclaimed (MERGE_LOCK_ABANDONED_IN_FORGE).
 SD=$(state_dir) || SD=""
 LOCK=""; LOCK_TOKEN=""
 LOCK_PY='
@@ -630,7 +635,14 @@ if op == "release":
     if read("token") == token:
         bury()
     sys.exit(0)
-pid, uuid, name = sys.argv[4:7]
+if op == "forge":
+    # Record the forge child (which then execs gh pr merge) only while we still own the lock.
+    if read("token") != token:
+        sys.exit(75)
+    with open(os.path.join(lock, "forge.pid"), "w") as h:
+        h.write(sys.argv[4])
+    sys.exit(0)
+pid, uuid, name, pr = sys.argv[4:8]
 try:
     os.mkdir(lock)
 except FileExistsError:
@@ -639,36 +651,47 @@ except FileExistsError:
         age = int(time.time() - os.stat(lock).st_mtime)
     except OSError:
         age = 0
+    fpid = read("forge.pid")
+    forge_live = fpid.isdigit() and int(fpid) > 0 and alive(int(fpid))
     dead = (not alive(int(opid))) if opid.isdigit() and int(opid) > 0 else age > 600
-    if not dead:
+    if forge_live or not dead:
         print("held\t%s\t%s\t%s\t%d" % (read("name") or "?", read("uuid"), opid or "?", age))
+        sys.exit(0)
+    if fpid:
+        # Holder and its gh pr merge child are both gone: the merge outcome is unknown.
+        print("abandoned\t%s\t%s\t%s" % (read("pr") or "?", read("name") or "?", read("uuid")))
         sys.exit(0)
     bury()
     os.mkdir(lock)
-for f, v in (("pid", pid), ("uuid", uuid), ("name", name), ("token", token)):
+for f, v in (("pid", pid), ("uuid", uuid), ("name", name), ("pr", pr), ("token", token)):
     with open(os.path.join(lock, f), "w") as h:
         h.write(v)
 print("ok")
 '
-# True when there is no lock (state dir unavailable) or the lock still carries our token.
-lock_owned() { [ -z "$LOCK" ] || [ "$(cat "$LOCK/token" 2>/dev/null)" = "$LOCK_TOKEN" ]; }
+# True only when the lock exists and still carries our token.
+lock_owned() { [ -n "$LOCK" ] && [ "$(cat "$LOCK/token" 2>/dev/null)" = "$LOCK_TOKEN" ]; }
 lock_release() { [ -z "$LOCK" ] || python3 -I -c "$LOCK_PY" release "$LOCK" "$LOCK_TOKEN" 2>/dev/null || true; }
-if [ -n "$SD" ]; then
+# Every merge, self-serve or --tower-go, needs a real lock.
+[ -n "$SD" ] || { echo "MERGE_LOCK_UNAVAILABLE reason=no_merge_lock: the lander state dir is unavailable; not merging"; exit 7; }
+{
   LOCK="$SD/locks/merge"
   peers_warm_identity
   me=$(self_identity) || { echo "cannot verify merge-lock owner" >&2; exit 3; }
   my_uuid=$(printf '%s' "$me" | cut -f2); my_name=$(printf '%s' "$me" | cut -f1)
   LOCK_TOKEN="$$.$(date +%s).$RANDOM$RANDOM"
-  lock_out=$(python3 -I -c "$LOCK_PY" acquire "$LOCK" "$LOCK_TOKEN" "$$" "$my_uuid" "$my_name" 2>/dev/null) \
+  lock_out=$(python3 -I -c "$LOCK_PY" acquire "$LOCK" "$LOCK_TOKEN" "$$" "$my_uuid" "$my_name" "$REPO#$PR" 2>/dev/null) \
     || { echo "cannot take the merge lock" >&2; exit 3; }
   case "$lock_out" in
     ok) trap 'lock_release' EXIT ;;
     held$'\t'*)
       IFS=$'\t' read -r _ o_name o_uuid o_pid age <<< "$lock_out"
       echo "MERGE_LOCK_HELD_BY=$o_name ($o_uuid, pid $o_pid, ${age}s) — another lander is merging; wait for its main CI run to appear, then re-run"; exit 7 ;;
+    abandoned$'\t'*)
+      IFS=$'\t' read -r _ o_pr o_name o_uuid <<< "$lock_out"
+      echo "MERGE_LOCK_ABANDONED_IN_FORGE: $o_pr ($o_name, $o_uuid) died inside gh pr merge; check whether $o_pr merged (merge.sh --confirm-only if so), then remove $LOCK by hand (references/self-serve.md); not merging"; exit 7 ;;
     *) echo "cannot take the merge lock" >&2; exit 3 ;;
   esac
-fi
+}
 
 # Changelog policy freshness for this repository's main branch (#3550). Compare
 # main's policy delta, not the PR's own edits, and never execute the PR's gate code.
@@ -896,7 +919,6 @@ LANE_WINDOW=50
 lane_refuse() { echo "LANE=ask_tower reason=$1"; exit 17; }
 lane_gate() {
   local runs verdict log tag tsha csha subj wf st n shas main_now mb mt_rc pr_paths main_paths overlap
-  [ -n "$LOCK" ] || lane_refuse no_merge_lock
   # The no-PR-CI fast path is a tower grant, never self-serve.
   [ "$MAIN_CI_GATE" -eq 0 ] || lane_refuse main_ci_gate_needs_tower
   # Migration renumbering and workflow edits stay tower-coordinated (old and new names).
@@ -1004,7 +1026,17 @@ cmd=(gh pr merge "$PR" --repo "$REPO" "--$METHOD" --match-head-commit "$head")
 [ "$DELETE" -eq 1 ] && cmd+=(--delete-branch)
 [ "$ADMIN" -eq 1 ] && cmd+=(--admin)
 echo "+ ${cmd[*]}"
-if ! "${cmd[@]}"; then
+# The child records its pid in the lock (only while we still own it), then execs gh with
+# that same pid, so a contender sees the lock live for as long as the merge request runs.
+# shellcheck disable=SC2016
+sh -c 'python3 -I -c "$1" forge "$2" "$3" "$$" || exit 75; shift 3; exec "$@"' sh \
+  "$LOCK_PY" "$LOCK" "$LOCK_TOKEN" "${cmd[@]}" &
+forge_pid=$!
+merge_rc=0; wait "$forge_pid" || merge_rc=$?
+if [ "$merge_rc" -eq 75 ]; then
+  echo "MERGE_LOCK_LOST: this invocation no longer holds the merge lock; not merging, re-run"; exit 7
+fi
+if [ "$merge_rc" -ne 0 ]; then
   echo "merge command refused. If this is the harness classifier, hand the user:  ! ${cmd[*]}"
   exit 3
 fi

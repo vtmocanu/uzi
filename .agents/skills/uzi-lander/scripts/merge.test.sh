@@ -228,6 +228,9 @@ if [ "\${1:-}" = pr ] && [ "\${2:-}" = merge ]; then
     echo "\$crc" > "$WORK/contend.rc"
     cat "\$L/token" > "$WORK/contend.after" 2>/dev/null || true
   fi
+  # The merge runs as the child whose pid is recorded in the lock.
+  [ "\$(cat "\$UZI_LANDER_STATE_DIR/locks/merge/forge.pid" 2>/dev/null)" = "\$\$" ] \
+    || { echo 'gh pr merge ran without its pid recorded in the merge lock' >&2; exit 98; }
   echo "\$*" >> "$WORK/merge.log"
   exit 0
 fi
@@ -457,6 +460,21 @@ merge_run lock_legacy_fresh
 touch -t 200001010000 "$L"
 merge_run lock_legacy_old
 [ "$rc" -eq 0 ] && [ -s "$WORK/merge.log" ] || fail "stale pid-less lock was not broken: $(cat "$WORK/m.lock_legacy_old")"
+rm -rf "$L"
+# The holder died while its gh pr merge child still runs: the lock stays live.
+REAL_SLEEP=$(PATH=${PATH#"$WORK/bin:"} command -v sleep)
+"$REAL_SLEEP" 60 & forge_live=$!
+true & holder_dead=$!; wait "$holder_dead"
+seed_lock uuid-gone "$holder_dead"; printf '%s' "$forge_live" > "$L/forge.pid"; printf test/repo#41 > "$L/pr"
+merge_run lock_forge_live
+kill "$forge_live" 2>/dev/null; wait "$forge_live" 2>/dev/null || true
+[ "$rc" -eq 7 ] && grep -qF 'MERGE_LOCK_HELD_BY=' "$WORK/m.lock_forge_live" || fail "live forge child lock taken over: $(cat "$WORK/m.lock_forge_live")"
+[ ! -e "$WORK/merge.log" ] && [ "$(cat "$L/token")" = other-token ] || fail 'a live forge child lost its lock'
+# Both gone with forge.pid present: the merge outcome is unknown, never reclaimed.
+merge_run lock_forge_abandoned
+[ "$rc" -eq 7 ] || fail "abandoned forge lock rc=$rc, want 7: $(cat "$WORK/m.lock_forge_abandoned")"
+grep -qF 'MERGE_LOCK_ABANDONED_IN_FORGE: test/repo#41' "$WORK/m.lock_forge_abandoned" || fail "abandoned lock not named: $(cat "$WORK/m.lock_forge_abandoned")"
+[ ! -e "$WORK/merge.log" ] && [ "$(cat "$L/token")" = other-token ] || fail 'an abandoned forge lock was reclaimed'
 rm -rf "$L"
 # Contention during the forge merge call: the holder's lock is past the old TTL, its pid is
 # alive, and a --tower-go contender must neither take nor delete it.
@@ -1320,14 +1338,19 @@ chmod +x "$WORK/policy-bin/mkdir"
 POLICY_FRESH_HEAD=$POLICY_HEAD
 export POLICY_LOCK_STATE_FAIL=1
 rm -f "$POLICY_STATE_CALLS"
+# Every merge needs a real lock, --tower-go (policy_run's default here) included: refuse
+# before any forge write.
+rm -f "$POLICY_GH_LOG"
 policy_run
-[ "$rc" -eq 0 ] || fail "policy-no-lock-fresh: $(cat "$WORK/policy.out")"
-[ -s "$WORK/merge.log" ] || fail 'fresh policy was refused when the lock state directory was unavailable'
+[ "$rc" -eq 7 ] || fail "policy-no-lock-fresh: want 7: $(cat "$WORK/policy.out")"
+grep -qF 'MERGE_LOCK_UNAVAILABLE reason=no_merge_lock' "$WORK/policy.out" || fail "no-lock refusal not named: $(cat "$WORK/policy.out")"
+[ ! -e "$WORK/merge.log" ] || fail 'merged without a merge lock'
+grep -q '^pr merge' "$POLICY_GH_LOG" && fail 'a gh pr merge call was attempted without a merge lock'
 POLICY_HEAD=$POLICY_STALE_HEAD; export POLICY_HEAD
 rm -f "$POLICY_STATE_CALLS"
 policy_run
-[ "$rc" -eq 12 ] || fail "policy-no-lock-stale: $(cat "$WORK/policy.out")"
-[ ! -e "$WORK/merge.log" ] || fail 'missing lock skipped stale-policy protection'
+[ "$rc" -eq 7 ] || fail "policy-no-lock-stale: want 7: $(cat "$WORK/policy.out")"
+[ ! -e "$WORK/merge.log" ] || fail 'merged without a merge lock (stale head)'
 unset POLICY_LOCK_STATE_FAIL
 POLICY_HEAD=$POLICY_FRESH_HEAD; export POLICY_HEAD
 fetches_before=$(wc -l < "$POLICY_GIT_LOG")
@@ -1683,11 +1706,17 @@ export PR_FILES_JSON='[{"filename":"docs/x.md","status":"modified"},{"filename":
 lane_run; [ "$rc" -eq 0 ] || fail "lane refused a path outside migrations and workflows: $(cat "$WORK/policy.out")"
 unset PR_FILES_JSON
 
-# No merge lock: nothing to serialise the re-check under, so ask the tower.
-export POLICY_LOCK_STATE_FAIL=1; rm -f "$POLICY_STATE_CALLS"
-lane_run; lane_refused no_lock no_merge_lock
-grep -qF 'actions/workflows' "$POLICY_GH_LOG" && fail 'lane gate read the forge without the merge lock'
-unset POLICY_LOCK_STATE_FAIL
+# No merge lock: refuse before any lane read or forge write, self-serve or --tower-go.
+for lane_args in '' --tower-go; do
+  export POLICY_LOCK_STATE_FAIL=1; rm -f "$POLICY_STATE_CALLS"
+  # shellcheck disable=SC2086
+  lane_run $lane_args
+  [ "$rc" -eq 7 ] && grep -qF 'MERGE_LOCK_UNAVAILABLE reason=no_merge_lock' "$WORK/policy.out" \
+    || fail "no lock ($lane_args): want 7 no_merge_lock: $(cat "$WORK/policy.out")"
+  [ ! -e "$WORK/merge.log" ] || fail "no lock ($lane_args) merged"
+  grep -qE 'actions/workflows|^pr merge' "$POLICY_GH_LOG" && fail "no lock ($lane_args) read the lane or called gh pr merge"
+  unset POLICY_LOCK_STATE_FAIL
+done
 
 # --tower-go skips the gate on a red main and logs that it was used.
 lane_green; LANE_CI_JSON=$(lrun "$TIP" completed failure 10 | lruns); export LANE_CI_JSON

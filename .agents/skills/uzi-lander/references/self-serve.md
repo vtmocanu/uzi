@@ -9,8 +9,14 @@ the authoritative list; this is the procedure.
   `references/batch.md` (*Order*). After its GO, re-run with `--tower-go` (prints
   `LANE=tower_go`; every other guard still runs). Never pass `--tower-go` without that GO.
 - **Exit 7** (`MERGE_LOCK_HELD_BY` or `MERGE_LOCK_LOST`): another invocation holds the lock;
-  wait and re-run. The lock is broken only when its holder pid is gone, never by age, and
-  `--tower-go` never bypasses it.
+  wait and re-run. The lock is broken only when both its holder pid and its `gh pr merge`
+  child (`forge.pid`) are gone, never by age. `--tower-go` never bypasses it, and no merge
+  runs without it (`MERGE_LOCK_UNAVAILABLE reason=no_merge_lock`: fix the state dir).
+- **Exit 7 `MERGE_LOCK_ABANDONED_IN_FORGE: OWNER/REPO#N`**: the holder died inside
+  `gh pr merge`, so the outcome is unknown. Tell the tower, then reconcile by hand:
+  `gh pr view N --repo OWNER/REPO --json state,mergeCommit`; if `MERGED`, run
+  `merge.sh OWNER/REPO N --confirm-only` and start the post-merge CI watch. Then remove the
+  lock directory the line names (`<state dir>/locks/merge`) and re-run the waiting merge.
 - `--main-ci-gate`, batch grants and the trials in `references/batch.md` stay tower grants:
   the gate refuses `--main-ci-gate` without `--tower-go`.
 - Set `UZI_LANE_LOG=<file>` (machine-local, outside the checkout) to append one line per
@@ -23,7 +29,6 @@ It runs under the repo-wide merge lock, after every other guard, as the last rea
 
 | reason | condition |
 |---|---|
-| `no_merge_lock` | the lock could not be taken (state dir unavailable) |
 | `main_ci_gate_needs_tower` | `--main-ci-gate` without `--tower-go` |
 | `lane_paths` | a migration or `.github/workflows/` path (old or new name) |
 | `release_auto_active` | a `release-auto.yml` run queued, in progress, waiting, requested or pending |
