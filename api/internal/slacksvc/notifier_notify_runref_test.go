@@ -153,6 +153,31 @@ func TestRunRefDestinationChangedDuringTheLookup(t *testing.T) {
 	})
 }
 
+// The fresh preference read after the lookup is itself a store round trip, so an owner who unlinks
+// while it runs is caught by the destination check that follows it: nothing posts and the durable row
+// is settled once as delivered, not suppressed.
+func TestRunRefDestinationChangedDuringTheFreshPreferenceRead(t *testing.T) {
+	e := newNotifyEnv(t, pingPrefsRow())
+	e.fs.rc, e.fs.rcID = runRefRow("org/repo", "Fix the thing"), runRefRun
+	e.pf.onRead = func() {
+		if len(e.pf.reads) == 2 { // the fresh read; the first one is before the lookup
+			e.fs.delivery = pgtype.Text{}
+		}
+	}
+	ev := runRefEvent()
+	ev.deliveryID = uuid.New()
+
+	e.n.handleNotify(context.Background(), ev)
+
+	if len(e.fp.blocks) != 0 || len(e.pf.suppressed) != 0 || len(e.fs.marked) != 1 || e.fs.marked[0] != ev.deliveryID {
+		t.Fatalf("posts %d suppressed %v marked %v, want no post, nothing suppressed and one settle", len(e.fp.blocks), e.pf.suppressed, e.fs.marked)
+	}
+	wantReads(t, e.pf, "the first read and the fresh one", ev.userID, ev.userID)
+	if len(e.fs.rcAsked) != 1 {
+		t.Fatalf("lookups = %d, want 1", len(e.fs.rcAsked))
+	}
+}
+
 // A judge review is an automation notification, so a preference or window changed while the lookup
 // ran must still hold the post back.
 func TestRunRefRoutingChangedDuringTheLookup(t *testing.T) {

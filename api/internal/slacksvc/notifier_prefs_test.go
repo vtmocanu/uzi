@@ -41,6 +41,9 @@ type fakePrefs struct {
 	row    *store.SlackNotifyPref
 	getErr error
 	reads  []uuid.UUID
+	// onRead, when set, runs inside every GetSlackNotifyPrefs call right after the read is recorded:
+	// the hook for changing the world while a preference read is in flight.
+	onRead func()
 
 	suppressed     []store.MarkNotificationSlackSuppressedParams
 	suppressedCtxs []context.Context // the ctx of every MarkNotificationSlackSuppressed call, in order
@@ -67,6 +70,9 @@ func pingPrefsRow() *store.SlackNotifyPref {
 
 func (f *fakePrefs) GetSlackNotifyPrefs(_ context.Context, id uuid.UUID) (store.SlackNotifyPref, error) {
 	f.reads = append(f.reads, id)
+	if f.onRead != nil {
+		f.onRead()
+	}
 	if f.getErr != nil {
 		return store.SlackNotifyPref{}, f.getErr
 	}
@@ -1076,6 +1082,62 @@ func TestPrefsAutomationOffKeepsTodaysSettlementPrecedence(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The owner's destination changes while the preference read runs: unlinking, a failing delivery read
+// and relinking to another Slack account. The destination is resolved again after that read, so the
+// change decides the outcome: an owner with no link settles a durable notification as delivered
+// (before Off is consulted), a failed read leaves it pending, and a relinked owner is posted to the
+// new DM.
+func TestPrefsAutomationDestinationChangedDuringThePreferenceRead(t *testing.T) {
+	// handleNotify runs one automation notification for a fresh owner; change fires inside the one
+	// preference read.
+	run := func(t *testing.T, row *store.SlackNotifyPref, durable bool, change func(*notifyEnv)) (*notifyEnv, uuid.UUID) {
+		t.Helper()
+		e := newNotifyEnv(t, row)
+		e.fp.dmFor = map[string]string{"U1": "D1", "U2": "D2"}
+		e.pf.onRead = func() { change(e) }
+		user, id := uuid.New(), uuid.New()
+		ev := notifyEvent{userID: user, title: "CI auto-fix stopped", kind: "ci_autofix_halted"}
+		if durable {
+			ev.deliveryID = id
+		}
+		e.n.handleNotify(context.Background(), ev)
+		wantReads(t, e.pf, "one preference read", user)
+		return e, id
+	}
+	unlink := func(e *notifyEnv) { e.fs.delivery = pgtype.Text{} }
+
+	t.Run("unlinked, Ping me, durable: settled as delivered, nothing posts", func(t *testing.T) {
+		e, id := run(t, pingPrefsRow(), true, unlink)
+		if len(e.fp.blocks) != 0 || len(e.pf.suppressed) != 0 || !slices.Equal(e.fs.marked, []uuid.UUID{id}) || len(e.fs.pruned) != 1 {
+			t.Fatalf("posts=%d suppressed=%v marked=%v pruned=%d, want no post, nothing suppressed, one settle and one prune", len(e.fp.blocks), e.pf.suppressed, e.fs.marked, len(e.fs.pruned))
+		}
+	})
+	t.Run("unlinked, Off, durable: settled as delivered, not suppressed", func(t *testing.T) {
+		e, id := run(t, offAutomationRow(), true, unlink)
+		if len(e.fp.blocks) != 0 || len(e.pf.suppressed) != 0 || !slices.Equal(e.fs.marked, []uuid.UUID{id}) || len(e.fs.pruned) != 1 {
+			t.Fatalf("posts=%d suppressed=%v marked=%v pruned=%d, want no post, nothing suppressed, one settle and one prune", len(e.fp.blocks), e.pf.suppressed, e.fs.marked, len(e.fs.pruned))
+		}
+	})
+	t.Run("unlinked, Ping me, non-durable: nothing posts and nothing is written", func(t *testing.T) {
+		e, _ := run(t, pingPrefsRow(), false, unlink)
+		if len(e.fp.blocks) != 0 || len(e.pf.suppressed) != 0 || len(e.fs.marked) != 0 || len(e.fs.pruned) != 0 {
+			t.Fatalf("posts=%d suppressed=%v marked=%v pruned=%d, want nothing", len(e.fp.blocks), e.pf.suppressed, e.fs.marked, len(e.fs.pruned))
+		}
+	})
+	t.Run("a failing delivery read, durable: nothing posts and the row stays pending", func(t *testing.T) {
+		e, _ := run(t, pingPrefsRow(), true, func(e *notifyEnv) { e.fs.deliveryErr = errors.New("database unavailable") })
+		if len(e.fp.blocks) != 0 || len(e.pf.suppressed) != 0 || len(e.fs.marked) != 0 || len(e.fs.pruned) != 0 {
+			t.Fatalf("posts=%d suppressed=%v marked=%v pruned=%d, want a pending row and nothing else", len(e.fp.blocks), e.pf.suppressed, e.fs.marked, len(e.fs.pruned))
+		}
+	})
+	t.Run("relinked to another Slack user, durable: the post goes to the new DM", func(t *testing.T) {
+		e, id := run(t, pingPrefsRow(), true, func(e *notifyEnv) { e.fs.delivery = linked("U2") })
+		if len(e.fp.blocks) != 1 || e.fp.blocks[0].channel != "D2" || len(e.pf.suppressed) != 0 || !slices.Equal(e.fs.marked, []uuid.UUID{id}) {
+			t.Fatalf("posts=%+v suppressed=%v marked=%v, want one post to D2 and one delivered stamp", e.fp.blocks, e.pf.suppressed, e.fs.marked)
+		}
+	})
 }
 
 func TestPrefsAutomationReadErrorPosts(t *testing.T) {

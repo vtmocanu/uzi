@@ -125,7 +125,7 @@ func (v notifyView) defers(c notifyClass, now time.Time) (bool, time.Time) {
 // is a fresh read. Each of the drain entry points handle, handleHealth, reconcileThread and handleNotify
 // builds one and passes it down, so a re-driven pass, a replayed nudge or a second gate decision of
 // the event never reads again. The one exception among those four is handleNotify's judge_review lookup
-// path, which takes a deliberate second, fresh read after the run lookup and the destination re-check.
+// path, which takes a deliberate second, fresh read after the run lookup and before the destination re-check.
 // (The flush and digest paths re-read on purpose too: flushSummary and digestStillOwed.)
 type viewFn func() notifyView
 

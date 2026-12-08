@@ -28,22 +28,42 @@ import (
 // unconfirmed users drop silently; every failure logs redacted and returns (a Slack problem never
 // affects the caller — the notification row is already persisted).
 //
+// An automation notification's preferences are read before the final VerifiedDM, and the Off
+// decision is applied after that check's verdict (an owner with no link settles a durable
+// notification as delivered whatever Off says). A revocation (unlink, opt-out, deactivation) that
+// commits before the final check's query starts stops the DM; one that commits later, including
+// while that query runs, does not: the fences and the post still follow it.
+//
 // A durable notification (ev.deliveryID set, issue #1675) is marked delivered after the
 // DM posts, and also on the terminal no-link outcomes (the user has no confirmed Slack
 // link, so redelivery could never succeed). Every other failure (resolve, open DM, post,
 // credential fence) leaves it pending for the Redeliverer's next claim.
 func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
-	// The first resolve (which may open the DM) settles an undeliverable owner before any fence read.
+	// The first resolve (which may open the DM) settles an undeliverable owner before any preference
+	// or fence read.
 	if !n.verifiedForNotify(ctx, ev) {
 		return
 	}
 
+	// Only automation kinds read the preferences: every other kind is account, which no preference or
+	// quiet window holds back. The read is a store round trip, so it is forced here, ahead of the
+	// final destination check below, instead of running lazily after it: an owner who unlinks while it
+	// runs is seen by that check. The view is memoized, so the Off and deferral decisions below reuse
+	// this one read.
+	class := classOfKind(ev.kind)
+	view := n.viewFor(ctx, ev.userID)
+	if class == classAutomation {
+		_ = view()
+	}
+
 	blocks, fallback := notificationBlocks(ev)
-	// The DM is resolved again, and that resolve can itself be a Slack round trip (a relinked owner's
-	// DM is opened), so the fences run after it: authority revoked while it was in flight must still
-	// stop the post (PRD #4845). An owner who opted out or was deactivated since the first resolve
-	// gets nothing; no link settles a durable notification, as above, and a transient failure
-	// leaves it pending for the Redeliverer.
+	// The DM is resolved again, after the preference read, and that resolve can itself be a Slack
+	// round trip (a relinked owner's DM is opened), so the fences run after it: authority revoked
+	// while it was in flight must still stop the post (PRD #4845). An owner whose revocation (unlink,
+	// opt-out, deactivation) committed before this query started gets nothing: no link settles a
+	// durable notification, as above, and a transient failure leaves it pending for the Redeliverer. A
+	// revocation that commits later, including while this query runs, is not seen by it; the fences
+	// and the post below still follow it.
 	channel, _, verdict := n.verifier.VerifiedDM(ctx, ev.userID)
 	if verdict != VerdictMatch {
 		if verdict == VerdictUndeliverable {
@@ -51,12 +71,10 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 		}
 		return
 	}
-	// An automation notification the owner turned Off posts nothing. This sits after the verdict
-	// check so an owner with no Slack link or no opt-in settles exactly as before, and before the
-	// fences, which only guard a post that is about to go out. Only automation kinds read the
-	// preferences: every other kind is account, which no preference or quiet window holds back.
-	class := classOfKind(ev.kind)
-	view := n.viewFor(ctx, ev.userID)
+	// An automation notification the owner turned Off posts nothing. The preference was read before
+	// the verdict above but is applied after it, so an owner with no Slack link or no opt-in settles
+	// exactly as before (a durable notification as delivered, never as suppressed), and before the
+	// fences, which only guard a post that is about to go out.
 	if class == classAutomation && view().prefs.holdsBack(classAutomation, false) {
 		n.settleSuppressed(ctx, ev)
 		return
@@ -72,11 +90,16 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 	}
 	// A judge review names the run it reviewed. The lookup is a store round trip bounded by
 	// judgeLabelTimeout, so everything it could have outlived is decided again after it: the
-	// destination (a relink or unlink while it ran), and the routing, from a deliberate second
-	// (fresh) read of the owner's view instead of the memoized one above. judge_review carries no
-	// codex or credential fence, so no fence pass is re-run. The post, settle and prune below use the
-	// drain's ctx, never the lookup's.
+	// routing, from a deliberate second (fresh) read of the owner's view instead of the memoized one
+	// above, and then the destination (a relink or unlink while the lookup or that read ran), which is
+	// re-checked after the read, not before it. A revocation that committed before the re-check's
+	// query started stops the post; one that commits later, including while that query runs, does
+	// not. judge_review carries no codex or credential fence, so no fence pass is re-run. The post,
+	// settle and prune below use the drain's ctx, never the lookup's.
 	if label, looked := n.judgeRunLabel(ctx, ev); looked {
+		// judge_review is an automation kind, so the fresh read is forced here, ahead of the re-check.
+		fresh := n.viewFor(ctx, ev.userID)
+		_ = fresh()
 		ch, _, v := n.verifier.VerifiedDM(ctx, ev.userID)
 		if v != VerdictMatch {
 			if v == VerdictUndeliverable {
@@ -85,7 +108,6 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 			return
 		}
 		channel = ch
-		fresh := n.viewFor(ctx, ev.userID)
 		if class == classAutomation && fresh().prefs.holdsBack(classAutomation, false) {
 			n.settleSuppressed(ctx, ev)
 			return
