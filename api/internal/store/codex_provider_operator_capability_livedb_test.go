@@ -294,6 +294,20 @@ func TestCodexProviderOperatorCapabilityPlacementLiveDB(t *testing.T) {
 				t.Fatalf("operator_key Codex %s %s listed as saturation although an upgraded worker has a free slot", k.name, operator)
 			}
 		})
+		// The first copy (the "a capable worker exists" half): with only old workers online, free or full, the
+		// run is the gap trigger's, never saturation, since no old worker counts as a capable-but-full one.
+		t.Run(k.name+"/saturation trigger: old workers alone are never saturation", func(t *testing.T) {
+			fx := setup(t)
+			operator := asOperator(fx, k.seed(fx, time.Hour))
+			fx.jobWorker("old-free", capOf(1), false, cpoOldCaps...)
+			if listedSaturation(fx, 1000, iv)[operator] {
+				t.Fatalf("operator_key Codex %s %s listed as saturation although only a free old worker is online", k.name, operator)
+			}
+			fx.holdActive(fx.jobWorker("old-full", capOf(1), false, cpoOldCaps...), 1)
+			if listedSaturation(fx, 1000, iv)[operator] {
+				t.Fatalf("operator_key Codex %s %s listed as saturation although only old workers are online", k.name, operator)
+			}
+		})
 	}
 	t.Run("a Claude operator_key run is placeable on a worker without the Codex capability", func(t *testing.T) {
 		fx := setup(t)
