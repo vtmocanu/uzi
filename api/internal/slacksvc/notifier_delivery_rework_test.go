@@ -78,6 +78,9 @@ func TestGatekeeperGateEditNotSentWhenVerifiedDMIsNoLongerTheAnchors(t *testing.
 	if got := e.fp.blocks[m.blocks:]; len(got) != 0 {
 		t.Fatalf("nothing may be posted to either DM: %+v", got)
 	}
+	if got := e.fp.posts[m.posts:]; len(got) != 0 {
+		t.Fatalf("no plain post may go to either DM: %+v", got)
+	}
 	if len(e.fp.ephemerals) == 0 {
 		t.Fatal("the ephemeral fallback is missing: no ephemeral was sent")
 	}

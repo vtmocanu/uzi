@@ -2146,7 +2146,7 @@ func (g gateSubmitter) SubmitApproval(ctx context.Context, userID, runID uuid.UU
 	return translateGateSubmitErr(err)
 }
 
-// translateGateSubmitErr maps the plan-gate sentinels the Slack gatekeeper and replier branch
+// translateGateSubmitErr maps the plan-gate sentinels the Slack gatekeeper and gate modals branch
 // on to their slacksvc translations, keeping slacksvc free of a workersvc import:
 // ErrReviseCapReached (PRD #41, the "revision limit reached" ephemeral), ErrInvalidSelection
 // (PRD #37 M7, the gate stays open) and *GateRevisionMismatchError (PRD #1795 M5, the card's

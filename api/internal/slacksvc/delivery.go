@@ -64,7 +64,8 @@ type DeliveryVerifier struct {
 	gen   uint64               // bumped by Reset; an OpenDM started under an older gen is discarded
 }
 
-// NewDeliveryVerifier builds the verifier shared by the notifier, gatekeeper and replier.
+// NewDeliveryVerifier builds the verifier shared by the notifier and the interactive gate,
+// card and modal handlers.
 func NewDeliveryVerifier(s DeliveryStore, p DeliveryPoster, logger *slog.Logger) *DeliveryVerifier {
 	if logger == nil {
 		logger = slog.Default()

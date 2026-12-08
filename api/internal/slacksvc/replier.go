@@ -297,7 +297,7 @@ func (r *Replier) HandleMessage(ctx context.Context, m MessageReply) {
 
 	switch {
 	case run.Status == "awaiting_approval" && anchor.GateState.Valid && anchor.GateState.String == gateStateSubmitting:
-		// A decision holds the gate (a press, a modal or another reply): a bare reply is not
+		// A decision holds the gate (a press or a modal submission): a bare reply is not
 		// another verdict, and the open-gate nudge would misdescribe the gate.
 		r.coalescedEphemeral(ctx, m, "gate-sending", gateSendingText)
 

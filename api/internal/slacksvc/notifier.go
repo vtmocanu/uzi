@@ -320,8 +320,8 @@ func WithExtensionCap(fn func(context.Context) (int, error)) NotifierOption {
 	return func(n *Notifier) { n.extensionCap = fn }
 }
 
-// WithDeliveryVerifier injects the verifier shared with the gatekeeper and replier, so all
-// three use one DM cache. Without it the notifier builds one from its own store and poster.
+// WithDeliveryVerifier injects the verifier shared with the interactive handlers, so they all
+// use one DM cache. Without it the notifier builds one from its own store and poster.
 func WithDeliveryVerifier(v *DeliveryVerifier) NotifierOption {
 	return func(n *Notifier) { n.verifier = v }
 }
