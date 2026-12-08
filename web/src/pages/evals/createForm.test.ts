@@ -62,12 +62,15 @@ describe("create form", () => {
   it("reuses the key for the same request and mints a new one for any change", () => {
     let n = 0;
     const mint = () => `key-${++n}`;
-    const first = keyForSubmit(null, fingerprint(buildCreateBody(filled())), mint);
+    const keys = new Map<string, string>();
+    const original = fingerprint(buildCreateBody(filled()));
+    const first = keyForSubmit(keys, original, mint);
     // Key order does not matter to the fingerprint.
     expect(fingerprint({ b: 1, a: { d: 2, c: 3 } })).toBe(fingerprint({ a: { c: 3, d: 2 }, b: 1 }));
-    expect(keyForSubmit(first, fingerprint(buildCreateBody(filled())), mint)).toBe(first);
-    const changed = keyForSubmit(first, fingerprint(buildCreateBody({ ...filled(), issue: "43" })), mint);
-    expect(changed.key).toBe("key-2");
+    expect(keyForSubmit(keys, original, mint)).toBe(first);
+    const changed = keyForSubmit(keys, fingerprint(buildCreateBody({ ...filled(), issue: "43" })), mint);
+    expect(changed).toBe("key-2");
+    expect(keyForSubmit(keys, original, mint)).toBe(first);
   });
 
   it("warns in eval words, never checker words, for a model of the other family and for inherit", () => {

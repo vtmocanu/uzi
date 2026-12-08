@@ -150,6 +150,35 @@ describe("EvalNew", () => {
     expect(mocked.getBoard).toHaveBeenCalledWith("repo-uzi");
   });
 
+  it("requires a fresh issue choice after switching repositories", async () => {
+    let finishBoard!: (value: Awaited<ReturnType<typeof api.getBoard>>) => void;
+    mocked.getBoard.mockImplementation((repo) => repo === "repo-atlas"
+      ? new Promise((resolve) => { finishBoard = resolve; })
+      : Promise.resolve({ board: { cards: CARDS } } as Awaited<ReturnType<typeof api.getBoard>>));
+    renderForm();
+    await fillValid("repo-uzi", "");
+    await screen.findByRole("option", { name: "#42 Fix the flaky login" });
+    const picker = screen.getByLabelText("Or pick an open issue");
+    const issue = screen.getByLabelText<HTMLInputElement>("Issue number");
+    fireEvent.change(picker, { target: { value: "42" } });
+    expect(issue.value).toBe("42");
+
+    fireEvent.change(screen.getByLabelText("Repository"), { target: { value: "repo-atlas" } });
+    expect(issue.value).toBe("");
+    expect(screen.queryByRole("option", { name: "#42 Fix the flaky login" })).toBeNull();
+    expect(picker.matches(":disabled")).toBe(true);
+    fireEvent.click(submitButton());
+    expect(mocked.createEval).not.toHaveBeenCalled();
+
+    const atlasCards = [{ iid: 42, title: "Atlas issue 42", state: "opened" }];
+    await act(async () => finishBoard({ board: { cards: atlasCards } } as Awaited<ReturnType<typeof api.getBoard>>));
+    await screen.findByRole("option", { name: "#42 Atlas issue 42" });
+    fireEvent.change(picker, { target: { value: "42" } });
+    fireEvent.click(submitButton());
+    await screen.findByText("Eval detail page");
+    expect(sentBodies()).toEqual([expect.objectContaining({ repo_id: "repo-atlas", issue_iid: 42 })]);
+  });
+
   it("omits publish for the repository default, then navigates to the new draft", async () => {
     renderForm();
     await fillValid();
@@ -268,7 +297,7 @@ describe("EvalNew", () => {
     expect((await evalsApi.getEvalPublicationPolicy("repo-atlas")).revision).toBe(3);
   });
 
-  it("keeps a fresh policy read when a save from a previous visit to the same repository answers", async () => {
+  it("keeps the newest server policy when a save from a previous visit to the same repository answers", async () => {
     renderForm();
     await fillValid("repo-atlas");
     fireEvent.click(screen.getByText("Repository publication policy"));
@@ -282,11 +311,37 @@ describe("EvalNew", () => {
     let finishRead!: (policy: Awaited<ReturnType<typeof api.getEvalPublicationPolicy>>) => void;
     mocked.getEvalPublicationPolicy.mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve; }));
     fireEvent.change(screen.getByLabelText("Repository"), { target: { value: "repo-atlas" } });
-    await act(async () => finishSave({ repo_id: "repo-atlas", revision: 3, draft_pr_enabled: true, expected_checks: [] }));
+    const saved = await evalsApi.putEvalPublicationPolicy("repo-atlas", { revision: 2, draft_pr_enabled: false });
+    const newer = await evalsApi.putEvalPublicationPolicy("repo-atlas", { revision: 3, draft_pr_enabled: true });
+    await act(async () => finishSave(saved));
     expect(screen.queryByText(/Policy revision 3/)).toBeNull();
-    await act(async () => finishRead({ repo_id: "repo-atlas", revision: 4, draft_pr_enabled: false, expected_checks: [] }));
     expect(await screen.findByText(/Policy revision 4/)).toBeTruthy();
+    await act(async () => finishRead(saved));
+    expect(screen.getByText(`Policy revision ${newer.revision}.`, { exact: false })).toBeTruthy();
     expect(screen.queryByText(/Loading the repository/)).toBeNull();
+  });
+
+  it("reloads the selected repository if its earlier save commits after the return read", async () => {
+    renderForm();
+    await fillValid("repo-atlas");
+    fireEvent.click(screen.getByText("Repository publication policy"));
+    await screen.findByText(/Policy revision 2/);
+    let releaseSave!: () => Promise<void>;
+    mocked.putEvalPublicationPolicy.mockImplementationOnce((repo, body) => new Promise((resolve, reject) => {
+      releaseSave = async () => { await evalsApi.putEvalPublicationPolicy(repo, body).then(resolve, reject); };
+    }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Open draft pull requests for evals by default" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
+    fireEvent.change(screen.getByLabelText("Repository"), { target: { value: "repo-uzi" } });
+    await screen.findByText(/These settings belong to vtmocanu\/uzi .* Policy revision 0\./);
+    fireEvent.change(screen.getByLabelText("Repository"), { target: { value: "repo-atlas" } });
+    await screen.findByText(/These settings belong to vtmocanu\/atlas-api .* Policy revision 2\./);
+    const readsBeforeSave = mocked.getEvalPublicationPolicy.mock.calls.length;
+
+    await act(async () => { await releaseSave(); });
+    expect(mocked.getEvalPublicationPolicy).toHaveBeenCalledTimes(readsBeforeSave + 1);
+    expect(mocked.getEvalPublicationPolicy).toHaveBeenLastCalledWith("repo-atlas");
+    expect(await screen.findByText(/Policy revision 3/)).toBeTruthy();
   });
 
   it("disables policy edits while saving and restores them on failure", async () => {
@@ -490,6 +545,34 @@ describe("EvalNew", () => {
     const [first, second] = sentBodies();
     expect(second.idempotency_key).toBe(first.idempotency_key);
     // The replay answered the draft the first request created: one draft, not two.
+    expect((await evalsApi.listEvals()).evals).toHaveLength(1);
+  });
+
+  it("replays an interrupted create after a different payload fails", async () => {
+    let original!: EvalViewData;
+    mocked.createEval
+      .mockImplementationOnce(async (body) => {
+        original = await evalsApi.createEval(body);
+        throw new TypeError("Failed to fetch");
+      })
+      .mockRejectedValueOnce(new ApiError(503, "service unavailable", { error: "service unavailable" }));
+    renderForm();
+    await fillValid();
+    fireEvent.click(submitButton());
+    await screen.findByText(/The request could not be completed/);
+
+    const trials = within(group("Candidate A")).getByLabelText("Trials");
+    fireEvent.change(trials, { target: { value: "2" } });
+    fireEvent.click(submitButton());
+    await screen.findByText("service unavailable");
+    fireEvent.change(trials, { target: { value: "1" } });
+    fireEvent.click(submitButton());
+    await screen.findByText("Eval detail page");
+
+    const [first, different, restored] = sentBodies();
+    expect(different.idempotency_key).not.toBe(first.idempotency_key);
+    expect(restored).toEqual(first);
+    expect(screen.getByTestId("where").textContent).toBe(`/evals/${original.id}`);
     expect((await evalsApi.listEvals()).evals).toHaveLength(1);
   });
 

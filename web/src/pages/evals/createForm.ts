@@ -164,16 +164,15 @@ export function fingerprint(value: unknown): string {
   );
 }
 
-export interface IdempotencyKey {
-  fingerprint: string;
-  key: string;
-}
-
 /**
  * The key for a submit: a retry of the same request (after a network error or a 5xx) reuses the
  * key it was first sent with, so the server answers the draft it already created rather than a
- * second one; a request that differs in any field gets a fresh key.
+ * second one. Retain each submitted body's key for the life of the form, even after edits.
  */
-export function keyForSubmit(previous: IdempotencyKey | null, print: string, mint: () => string): IdempotencyKey {
-  return previous && previous.fingerprint === print ? previous : { fingerprint: print, key: mint() };
+export function keyForSubmit(keys: Map<string, string>, print: string, mint: () => string): string {
+  const previous = keys.get(print);
+  if (previous !== undefined) return previous;
+  const key = mint();
+  keys.set(print, key);
+  return key;
 }

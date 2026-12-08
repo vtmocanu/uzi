@@ -31,7 +31,6 @@ import {
   type CandidateDraft,
   type CreateForm,
   type FieldErrors,
-  type IdempotencyKey,
   type PublishChoice,
 } from "./evals/createForm";
 import { PublicationPolicyPanel, usePublicationPolicy } from "./evals/PublicationPolicyPanel";
@@ -54,11 +53,11 @@ export function EvalNew() {
   const [repos, setRepos] = useState<Repo[] | null>(null);
   const [reposError, setReposError] = useState(false);
   const [providers, setProviders] = useState<ProviderDTO[]>([]);
-  const [cards, setCards] = useState<BoardCard[]>([]);
+  const [board, setBoard] = useState<{ repoId: string; cards: BoardCard[] } | null>(null);
   const [errors, setErrors] = useState<FieldErrors>({});
   const [submitting, setSubmitting] = useState(false);
   const [refusal, setRefusal] = useState("");
-  const keyRef = useRef<IdempotencyKey | null>(null);
+  const keysRef = useRef(new Map<string, string>());
   const inFlightRef = useRef(false);
   const refusalRef = useRef<HTMLDivElement>(null);
   const policy = usePublicationPolicy(form.repoId);
@@ -87,11 +86,12 @@ export function EvalNew() {
 
   // The selected repository's open issues, as a picker beside the number field.
   useEffect(() => {
-    setCards([]);
-    if (!form.repoId) return;
+    setBoard(null);
+    const repoId = form.repoId;
+    if (!repoId) return;
     let live = true;
-    api.getBoard(form.repoId).then(
-      (res) => live && setCards(res.board.cards.filter((c) => c.state !== "closed")),
+    api.getBoard(repoId).then(
+      (res) => live && setBoard({ repoId, cards: res.board.cards.filter((c) => c.state !== "closed") }),
       () => {
         // The number field still works without the picker.
       },
@@ -125,11 +125,11 @@ export function EvalNew() {
       return;
     }
     const body = buildCreateBody(form);
-    keyRef.current = keyForSubmit(keyRef.current, fingerprint(body), () => crypto.randomUUID());
+    const key = keyForSubmit(keysRef.current, fingerprint(body), () => crypto.randomUUID());
     inFlightRef.current = true;
     setSubmitting(true);
     setRefusal("");
-    api.createEval({ ...body, idempotency_key: keyRef.current.key }).then(
+    api.createEval({ ...body, idempotency_key: key }).then(
       // A replay of an earlier submit answers the eval it created, whatever its status now. The
       // draft page takes focus on arrival (EvalView reads evalCreated).
       (view) => navigate(`/evals/${encodeURIComponent(view.id)}`, { state: { evalCreated: true } }),
@@ -142,6 +142,7 @@ export function EvalNew() {
   };
 
   const publishPreview = previewPublication(form.publish, policy.policy?.draft_pr_enabled);
+  const cards = board?.repoId === form.repoId ? board.cards : [];
 
   return (
     <div className="space-y-6">
@@ -162,7 +163,7 @@ export function EvalNew() {
                 value={form.repoId}
                 aria-invalid={errors.repo ? true : undefined}
                 aria-describedby={errors.repo ? "eval-repo-error" : undefined}
-                onChange={(e) => update({ repoId: e.target.value })}
+                onChange={(e) => update({ repoId: e.target.value, issue: "" })}
               >
                 <option value="">{repos === null ? "Loading repositories…" : "Choose a repository"}</option>
                 {(repos ?? []).map((r) => (

@@ -49,8 +49,9 @@ two added fields).
 - `POST /api/evals` creates the draft (`repo_id`, `issue_iid`, optional `base_sha`,
   `idempotency_key`, `publish`, `spend_threshold_usd`, `candidates`,
   `lead_reviewer` (required on new drafts), `cross_reviewer` (the opposite
-  harness)). There is no draft edit route: a changed form creates a new draft
-  with a new idempotency key; a retried submit reuses the key. `POST /api/evals/{id}/confirm` takes the
+  harness)). There is no draft edit route. While the form is open, each distinct
+  request body gets its own idempotency key and retries reuse that body's key.
+  `POST /api/evals/{id}/confirm` takes the
   revision and the grading consents (`confirm_grading`, `confirm_cross_grading`,
   `confirm_pairwise_grading`); a changed publication admission answers 409 with
   the refreshed draft view in the body, and stale revisions, policy revisions and admission changes answer 409 with a

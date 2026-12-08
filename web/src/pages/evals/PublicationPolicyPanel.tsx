@@ -178,7 +178,12 @@ function PolicyEditor({
       })
       .then(
         (saved) => {
-          if (!isCurrent()) return;
+          if (!isCurrent()) {
+            // A read on a return visit can precede this commit. Reload checks the current
+            // selection and reads the server instead of applying an older visit's response.
+            state.reload();
+            return;
+          }
           setSaving(false);
           onNotice({ tone: "success", text: "Publication policy saved." });
           state.setPolicy(saved);
