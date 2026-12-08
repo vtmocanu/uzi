@@ -60,11 +60,11 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 
 	blocks, fallback := notificationBlocks(ev)
 	// The DM is resolved again, after the preference read, and that resolve can itself be a Slack
-	// round trip (a relinked owner's DM is opened), so the fences run after it: authority revoked
-	// while it was in flight must still stop the post (PRD #4845). An owner whose revocation (unlink,
-	// opt-out, deactivation) committed before this query started gets nothing: no link settles a
-	// durable notification, as above, and a transient failure leaves it pending for the Redeliverer. A
-	// revocation that commits later is seen only if it commits before this query's snapshot is taken;
+	// round trip (a relinked owner's DM is opened). The codex and credential fences after it (PRD
+	// #4845) re-check the event's run authority, not the owner's Slack link. An owner whose
+	// revocation (unlink, opt-out, deactivation) committed before this query started gets nothing:
+	// no link settles a durable notification, as above, and a transient failure leaves it pending
+	// for the Redeliverer. A revocation that commits later is seen only if it commits before this query's snapshot is taken;
 	// for a judge_review with a run the re-check below can still see it, otherwise nothing before the
 	// post re-reads the link.
 	channel, _, verdict := n.verifier.VerifiedDM(ctx, ev.userID)
