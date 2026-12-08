@@ -31,8 +31,9 @@ import (
 // An automation notification's preferences are read before the final VerifiedDM, and the Off
 // decision is applied after that check's verdict (an owner with no link settles a durable
 // notification as delivered whatever Off says). A revocation (unlink, opt-out, deactivation) that
-// commits before the final check's query starts stops the DM; one that commits later, including
-// while that query runs, does not: the fences and the post still follow it.
+// commits before the query of the last VerifiedDM ahead of the post starts (the judge re-check, for
+// a judge_review with a run; otherwise the final VerifiedDM) stops the DM; one that commits later,
+// including while that query runs, does not: the fences and the post still follow it.
 //
 // A durable notification (ev.deliveryID set, issue #1675) is marked delivered after the
 // DM posts, and also on the terminal no-link outcomes (the user has no confirmed Slack

@@ -1,4 +1,4 @@
 ### Fixed
 
 - **Automation DMs re-check the Slack link after reading notification preferences (#4909).**
-  An owner who unlinks Slack while their notification preferences are being read no longer gets the automation DM; the durable notice is settled instead.
+  The final delivery check now runs after the preference read, so an unlink saved while uzi reads an owner's preferences stops the automation DM and a durable notice is settled instead; an owner whose unlink is saved after that check starts can still receive it.
