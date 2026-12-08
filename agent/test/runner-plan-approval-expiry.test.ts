@@ -297,6 +297,53 @@ describe("RunRunner — plan approval expiry (issue #5068)", () => {
     assert.equal(api.planExpiryOutcomes.has(claim.run_id), false);
   });
 
+  it("sends no expiry once a retry wait used up the bound: the flight takes the fenced stop (PR #5079 review)", async () => {
+    await arm();
+    const bound_run_id = randomUUID();
+    // The second report would apply: sending it after the bound must not happen.
+    api.scriptPlanExpiry(bound_run_id, { refuse: "verdict_pending" }, "apply");
+    const { gitlab, calls } = fakeGitlab();
+    const claim = gitlabClaim(5131, { claim_generation: GEN, run_id: bound_run_id });
+    const seen: PlanVerdict[] = [];
+    // retry == bound: the first retry wait runs to the bound exactly.
+    const r = runner(gateExecutor(seen), gitlab, undefined, { planApprovalTimeoutMs: 100, planExpiryRetryMs: 300, planExpiryBoundMs: 300 });
+    const view = spy(r);
+    await r.execute(claim);
+
+    assert.equal(expiryRequests(claim.run_id).length, 1, "no expiry is sent at or after the bound");
+    assert.equal(api.planExpiryOutcomes.has(claim.run_id), false);
+    assert.deepEqual(seen, []);
+    assert.deepEqual(failed(claim.run_id), []);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(view.stops.map((s) => s.reason), ["plan_expiry_stopped"]);
+  });
+
+  it("honours a verdict routed in the final quiesce after the last retry wait reached the bound (PR #5079 review)", async () => {
+    await arm();
+    simulateCommittedWork();
+    const last_run_id = randomUUID();
+    api.scriptPlanExpiry(last_run_id, { refuse: "verdict_pending" }, "apply");
+    const { gitlab, calls } = fakeGitlab();
+    const claim = gitlabClaim(5132, { claim_generation: GEN, run_id: last_run_id });
+    const seen: PlanVerdict[] = [];
+    const r = runner(gateExecutor(seen), gitlab, undefined, { planApprovalTimeoutMs: 100, planExpiryRetryMs: 400, planExpiryBoundMs: 400 });
+    const done = r.execute(claim);
+    await until(() => expiryRequests(claim.run_id).length >= 1, "first expiry report");
+    // Hold the next poll across the end of the last wait: the approve is read, ACKed and routed only after the bound.
+    const hold = api.holdNextInputGet(claim.run_id, api.inputGets.get(claim.run_id) ?? 0);
+    await hold.entered;
+    await sleep(550);
+    api.setInputs(claim.run_id, [input("approve_plan")]);
+    hold.release();
+    await done;
+
+    assert.deepEqual(seen.map((v) => v.kind), ["approve"]);
+    assert.equal(expiryRequests(claim.run_id).length, 1, "no expiry after the bound");
+    assert.ok(api.states.some((s) => s.runId === claim.run_id && s.body.status === "completed"));
+    assert.equal(calls.length, 1);
+    assert.equal(api.planExpiryOutcomes.has(claim.run_id), false);
+  });
+
   it("owner_verdict then an owner cancel: the run takes the owner-cancel path as today", async () => {
     await arm();
     const owner_run_id = randomUUID();

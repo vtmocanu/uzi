@@ -35936,6 +35936,7 @@ export class RunRunner {
       return settle(timeoutVerdict);
     const gateRevision = presented;
     const startedAt = Date.now();
+    let lastRetryReason: string | undefined;
     for (;;) {
       // Park the poll loop between ticks (leaving its lanes alive) so a verdict routed in the final cycle is buffered,
       // then look for one before asking the server to cancel the run. `settle` is not used for the expiry request:
@@ -35945,6 +35946,12 @@ export class RunRunner {
       if (late) {
         steering.resume();
         return settle(late);
+      }
+      // The bound is checked again here, after any verdict the last wait delivered was honoured: a retry wait can use up
+      // the remaining budget, and no expiry is sent once the bound has passed.
+      if (lastRetryReason !== undefined && Date.now() - startedAt >= expiry.boundMs) {
+        steering.resume();
+        throw new PlanExpiryStoppedError(`${lastRetryReason} for ${Date.now() - startedAt} ms`);
       }
       let answer: PlanExpiryAnswer;
       try {
@@ -35969,6 +35976,7 @@ export class RunRunner {
         throw new PlanExpiryStoppedError(`${answer.reason} for ${elapsed} ms`);
       }
       // Pending or an owner verdict that has not reached this worker yet: rearm polling and wait for it, then ask again.
+      lastRetryReason = answer.reason;
       steering.resume();
       const verdict = await waitForVerdict(Math.min(expiry.retryMs, expiry.boundMs - elapsed));
       if (verdict) return settle(verdict);
