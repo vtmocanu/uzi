@@ -1,7 +1,7 @@
 // Small pieces the Evals list and detail pages share (PRD #4814). Everything here renders
 // server values as React text nodes; nothing reaches dangerouslySetInnerHTML.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { api } from "../../lib/api";
 import type { EvalStatus, EvalTrial, EvalView } from "../../lib/apiTypes";
 import { maskRepoPath } from "../../lib/demoMask";
@@ -127,3 +127,29 @@ export function useRepoLabels(): (repoId: string) => string {
 // The primary-button look on a router link (a "Create eval" destination is navigation, not an action).
 export const LINK_BUTTON_CLASS =
   "inline-flex h-9 shrink-0 select-none items-center justify-center gap-1.5 rounded-lg bg-brand px-4 text-sm font-medium text-on-brand transition-colors hover:bg-brand-hover";
+
+export function SectionHeading({ id, children }: { id: string; children: ReactNode }) {
+  return (
+    <h2 id={id} className="text-sm font-semibold text-fg">
+      {children}
+    </h2>
+  );
+}
+
+// A label/value grid. dt and dd stay siblings so a screen reader pairs them.
+export function Facts({ rows }: { rows: [string, ReactNode][] }) {
+  return (
+    <dl className="grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-[max-content_1fr]">
+      {rows.map(([label, value]) => (
+        <div key={label} className="contents">
+          <dt className="text-muted">{label}</dt>
+          <dd className="-mt-2.5 min-w-0 break-words text-fg sm:mt-0">{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+export function Mono({ children }: { children: ReactNode }) {
+  return <code className="break-all font-mono text-[12.5px] text-fg">{children}</code>;
+}

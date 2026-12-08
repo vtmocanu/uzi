@@ -50,7 +50,7 @@ const BY_REASON: Record<string, Entry> = {
   },
   eval_state_conflict: {
     message: "The eval's state changed before this action applied.",
-    nextStep: "Its current status is shown below.",
+    nextStep: "Check its current status before trying again.",
   },
   no_credential_for_harness: {
     message: "No usable credential for the selected harness.",

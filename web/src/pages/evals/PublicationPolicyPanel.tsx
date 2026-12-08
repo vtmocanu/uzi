@@ -1,0 +1,233 @@
+// A repository's eval publication policy (PRD #4814 M2): whether evals on it open draft pull
+// requests by default, and which checks a draft pull request is expected to report. It is the
+// repository's setting, shared by every eval on it, so it saves on its own rather than with the
+// create form. GET/PUT /api/evals/publication/{repo}; the PUT carries the revision it was edited
+// from, and a 409 eval_publication_policy_conflict means someone saved first: the panel says so and
+// reloads the current policy.
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api } from "../../lib/api";
+import type { EvalExpectedCheck, EvalPublicationPolicy } from "../../lib/apiTypes";
+import { evalReasonText } from "../../lib/evalReasons";
+import { Alert, Button, Input } from "../../components/ui";
+import { PlusIcon, TrashIcon } from "../../components/icons";
+
+const MAX_CHECKS = 16;
+
+type CheckRow = { key: number; appId: string; name: string };
+
+export interface PolicyState {
+  policy: EvalPublicationPolicy | null;
+  loading: boolean;
+  error: string;
+  reload: () => void;
+  setPolicy: (policy: EvalPublicationPolicy) => void;
+}
+
+/** The selected repository's policy, reloaded when the repository changes. Late answers for another repository are dropped. */
+export function usePublicationPolicy(repoId: string): PolicyState {
+  const [policy, setPolicyState] = useState<EvalPublicationPolicy | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const seqRef = useRef(0);
+
+  const reload = useCallback(() => {
+    const seq = ++seqRef.current;
+    setPolicyState(null);
+    setError("");
+    if (!repoId) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    api.getEvalPublicationPolicy(repoId).then(
+      (p) => {
+        if (seq !== seqRef.current) return;
+        setPolicyState(p);
+        setLoading(false);
+      },
+      (err: unknown) => {
+        if (seq !== seqRef.current) return;
+        const text = evalReasonText(err);
+        setError(text.nextStep ? `${text.message} ${text.nextStep}` : text.message);
+        setLoading(false);
+      },
+    );
+  }, [repoId]);
+
+  useEffect(() => {
+    reload();
+  }, [reload]);
+
+  const setPolicy = useCallback(
+    (p: EvalPublicationPolicy) => {
+      if (p.repo_id !== repoId) return;
+      seqRef.current += 1;
+      setPolicyState(p);
+    },
+    [repoId],
+  );
+
+  return { policy, loading, error, reload, setPolicy };
+}
+
+let rowKey = 0;
+const rowsOf = (checks: EvalExpectedCheck[]): CheckRow[] =>
+  checks.map((c) => ({ key: ++rowKey, appId: String(c.app_id), name: c.name }));
+
+type Notice = { tone: "success" | "danger"; text: string };
+
+export function PublicationPolicyPanel({ repoLabel, state }: { repoLabel: string; state: PolicyState }) {
+  // The notice outlives the editor, which remounts for every policy revision it edits.
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const { policy } = state;
+  return (
+    <div className="space-y-4">
+      {state.loading && <p className="text-sm text-muted">Loading the repository's publication policy…</p>}
+      {state.error && <Alert tone="danger" message={state.error} />}
+      {policy && (
+        <PolicyEditor
+          key={`${policy.repo_id}:${policy.revision}`}
+          policy={policy}
+          repoLabel={repoLabel}
+          state={state}
+          onNotice={setNotice}
+        />
+      )}
+      {notice && <Alert tone={notice.tone} message={notice.text} />}
+    </div>
+  );
+}
+
+// Edits start from the policy as the server last reported it (the editor is keyed by its revision).
+function PolicyEditor({
+  policy,
+  repoLabel,
+  state,
+  onNotice,
+}: {
+  policy: EvalPublicationPolicy;
+  repoLabel: string;
+  state: PolicyState;
+  onNotice: (notice: Notice | null) => void;
+}) {
+  const [draftPr, setDraftPr] = useState(policy.draft_pr_enabled);
+  const [rows, setRows] = useState<CheckRow[]>(() => rowsOf(policy.expected_checks));
+  const [checksDirty, setChecksDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [rowError, setRowError] = useState("");
+
+  const dirty = checksDirty || draftPr !== policy.draft_pr_enabled;
+  const editRows = (next: CheckRow[]) => {
+    setRows(next);
+    setChecksDirty(true);
+    onNotice(null);
+  };
+
+  const save = () => {
+    const checks: EvalExpectedCheck[] = [];
+    for (const r of rows) {
+      const appId = Number(r.appId.trim());
+      if (!/^\d+$/.test(r.appId.trim()) || !Number.isSafeInteger(appId) || appId <= 0 || !r.name.trim()) {
+        setRowError("Each expected check needs a positive app ID and a check name.");
+        return;
+      }
+      checks.push({ app_id: appId, name: r.name.trim() });
+    }
+    setRowError("");
+    setSaving(true);
+    onNotice(null);
+    api
+      .putEvalPublicationPolicy(policy.repo_id, {
+        revision: policy.revision,
+        draft_pr_enabled: draftPr,
+        // Omitted keeps the stored checks; an empty list clears them.
+        ...(checksDirty ? { expected_checks: checks } : {}),
+      })
+      .then(
+        (saved) => {
+          onNotice({ tone: "success", text: "Publication policy saved." });
+          state.setPolicy(saved);
+        },
+        (err: unknown) => {
+          const text = evalReasonText(err);
+          onNotice({ tone: "danger", text: text.nextStep ? `${text.message} ${text.nextStep}` : text.message });
+          setSaving(false);
+          if (text.reason === "eval_publication_policy_conflict") state.reload();
+        },
+      );
+  };
+
+  const errorId = "policy-checks-error";
+  return (
+    <div className="space-y-4">
+      <p className="max-w-prose text-sm text-muted">
+        These settings belong to {repoLabel} and apply to every eval on it. Policy revision {policy.revision}.
+      </p>
+      <label className="flex items-start gap-3 text-sm text-fg">
+        <input
+          type="checkbox"
+          className="mt-0.5 h-4 w-4 shrink-0 accent-brand"
+          checked={draftPr}
+          onChange={(e) => {
+            setDraftPr(e.target.checked);
+            onNotice(null);
+          }}
+        />
+        <span>Open draft pull requests for evals by default</span>
+      </label>
+
+      <fieldset className="space-y-2" aria-describedby={rowError ? errorId : undefined}>
+        <legend className="text-sm font-medium text-muted">Expected checks on each draft pull request</legend>
+        {rows.length === 0 && <p className="text-sm text-faint">No expected checks.</p>}
+        <ul className="space-y-2">
+          {rows.map((r, i) => (
+            <li key={r.key} className="grid grid-cols-[7rem_1fr_auto] items-center gap-2">
+              <Input
+                aria-label={`App ID for expected check ${i + 1}`}
+                inputMode="numeric"
+                value={r.appId}
+                aria-invalid={rowError ? true : undefined}
+                onChange={(e) => editRows(rows.map((x) => (x.key === r.key ? { ...x, appId: e.target.value } : x)))}
+              />
+              <Input
+                aria-label={`Check name for expected check ${i + 1}`}
+                value={r.name}
+                aria-invalid={rowError ? true : undefined}
+                onChange={(e) => editRows(rows.map((x) => (x.key === r.key ? { ...x, name: e.target.value } : x)))}
+              />
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-label={`Remove expected check ${i + 1}`}
+                onClick={() => editRows(rows.filter((x) => x.key !== r.key))}
+              >
+                <TrashIcon />
+              </Button>
+            </li>
+          ))}
+        </ul>
+        {rowError && (
+          <p id={errorId} className="text-sm text-danger">
+            {rowError}
+          </p>
+        )}
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={rows.length >= MAX_CHECKS}
+          onClick={() => editRows([...rows, { key: ++rowKey, appId: "", name: "" }])}
+        >
+          <PlusIcon /> Add expected check
+        </Button>
+        {rows.length >= MAX_CHECKS && <p className="text-xs text-faint">A repository can expect at most {MAX_CHECKS} checks.</p>}
+      </fieldset>
+
+      <Button type="button" variant="secondary" disabled={!dirty || saving} onClick={save}>
+        {saving ? "Saving…" : "Save policy"}
+      </Button>
+    </div>
+  );
+}

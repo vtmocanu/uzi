@@ -26,12 +26,16 @@ import { Modal } from "../components/Modal";
 import {
   CandidateMark,
   EvalStatusBadge,
+  Facts,
   humanReason,
   isEvalSettled,
+  Mono,
+  SectionHeading,
   trialLabel,
   TrialStatusBadge,
   useRepoLabels,
 } from "./evals/evalParts";
+import { DraftBanner, DraftReview } from "./evals/DraftReview";
 import { useEvalSnapshot } from "./evals/useEvalSnapshot";
 
 /** The frozen view shows at most six trial rows (two candidates, up to three trials each). */
@@ -53,6 +57,14 @@ function reasonLine(err: unknown): string {
   return text.nextStep ? `${text.message} ${text.nextStep}` : text.message;
 }
 
+// The shared reason table's next step for a state conflict is page-neutral; on this page the
+// refetched status is right there.
+function cancelRefusalLine(err: unknown): string {
+  const text = evalReasonText(err);
+  if (text.reason === "eval_state_conflict") return `${text.message} Its current status is shown below.`;
+  return reasonLine(err);
+}
+
 // Delete is refused while holdout cleanup is pending. The shared reason text follows the draft
 // confirmation table; on this page the action to repeat is the deletion itself.
 function deleteRefusalLine(err: unknown): string {
@@ -65,8 +77,15 @@ function deleteRefusalLine(err: unknown): string {
 function EvalViewPage({ id }: { id: string }) {
   const navigate = useNavigate();
   const repoLabel = useRepoLabels();
+  // Every draft read reports its revision to the draft review (M2), rendered or not: the
+  // confirmation gates track the highest revision any response showed.
+  const observeRef = useRef<(view: EvalViewData) => void>(() => {});
   const snap = useEvalSnapshot<EvalViewData>(id, {
-    fetcher: (evalId, signal) => api.getEval(evalId, signal),
+    fetcher: (evalId, signal) =>
+      api.getEval(evalId, signal).then((view) => {
+        observeRef.current(view);
+        return view;
+      }),
     idOf: (view) => view.id,
     isSettled: isEvalSettled,
   });
@@ -113,8 +132,8 @@ function EvalViewPage({ id }: { id: string }) {
       },
       (err: unknown) => {
         // A 409 eval_state_conflict means the eval's state changed under the cancel: say so, then
-        // show its current state.
-        setNotice({ tone: "danger", text: reasonLine(err) });
+        // show its current state, which the refetch below renders on this page.
+        setNotice({ tone: "danger", text: cancelRefusalLine(err) });
         snap.refresh();
         setBusy(false);
         setConfirm(null);
@@ -185,7 +204,7 @@ function EvalViewPage({ id }: { id: string }) {
         <p className="text-sm text-danger">This eval failed: {humanReason(view.failure_reason)}.</p>
       )}
 
-      {view.status === "draft" && <DraftReview />}
+      {view.status === "draft" && <DraftBanner revision={view.revision} />}
 
       <FrozenIdentity view={view} repo={repo} />
       <Candidates candidates={summary.candidates ?? (summary.candidate ? [summary.candidate] : [])} />
@@ -194,8 +213,26 @@ function EvalViewPage({ id }: { id: string }) {
       <div className="grid gap-4 lg:grid-cols-2">
         <LimitsAndSpend summary={summary} />
         <Reviewers summary={summary} />
-        {summary.publication && <Publication disclosure={summary.publication} />}
+        {summary.publication && <Publication disclosure={summary.publication} draft={view.status === "draft"} />}
       </div>
+
+      {view.status === "draft" && (
+        <DraftReview
+          evalId={id}
+          view={view}
+          renderedSeq={snap.renderedSeq}
+          refresh={snap.refresh}
+          applyView={snap.applyView}
+          observeRef={observeRef}
+          onConfirmed={(next, revision) => {
+            snap.applyView(next);
+            setNotice({
+              tone: "success",
+              text: `Revision ${revision} confirmed. The first trial has started; the others follow one at a time.`,
+            });
+          }}
+        />
+      )}
 
       {confirm === "cancel" && (
         <ConfirmDialog
@@ -246,49 +283,6 @@ function ReconnectStatus({ reconnecting, inline = false }: { reconnecting: boole
       {reconnecting ? "Reconnecting…" : ""}
     </span>
   );
-}
-
-// Extension point for M2: the review-and-confirm controls for a draft mount here (consents,
-// the canonical admission summary at its current revision, confirm). M1 shows the frozen summary
-// below and points to the CLI for now.
-function DraftReview() {
-  return (
-    <section aria-labelledby="draft-review-heading" className="rounded-xl border border-brand/40 bg-brand/5 p-5">
-      <h2 id="draft-review-heading" className="text-sm font-semibold text-fg">
-        Waiting for your confirmation
-      </h2>
-      <p className="mt-1 max-w-prose text-sm text-muted">
-        No trial starts until you confirm this draft. Review the frozen configuration below. Confirming from the web
-        arrives with the create flow; until then, run <code className="font-mono text-fg">uzi eval confirm</code>.
-      </p>
-    </section>
-  );
-}
-
-function SectionHeading({ id, children }: { id: string; children: ReactNode }) {
-  return (
-    <h2 id={id} className="text-sm font-semibold text-fg">
-      {children}
-    </h2>
-  );
-}
-
-// A label/value grid. dt and dd stay siblings so a screen reader pairs them.
-function Facts({ rows }: { rows: [string, ReactNode][] }) {
-  return (
-    <dl className="grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-[max-content_1fr]">
-      {rows.map(([label, value]) => (
-        <div key={label} className="contents">
-          <dt className="text-muted">{label}</dt>
-          <dd className="-mt-2.5 min-w-0 break-words text-fg sm:mt-0">{value}</dd>
-        </div>
-      ))}
-    </dl>
-  );
-}
-
-function Mono({ children }: { children: ReactNode }) {
-  return <code className="break-all font-mono text-[12.5px] text-fg">{children}</code>;
 }
 
 function FrozenIdentity({ view, repo }: { view: EvalViewData; repo: string }) {
@@ -540,32 +534,46 @@ const LOCAL_REASON: Record<string, string> = {
   local_requested: "Local publication was requested.",
 };
 
-function Publication({ disclosure: d }: { disclosure: EvalPublicationDisclosure }) {
+// pending: the eval is an unconfirmed draft, so the disclosure is part of what the owner is about
+// to agree to and the exposure notice shows in full rather than behind a disclosure.
+function Publication({ disclosure: d, draft: pending }: { disclosure: EvalPublicationDisclosure; draft: boolean }) {
   const draft = d.mode === "draft_pr";
   const checks = d.expected_check_pairs ?? [];
+  const rows: [string, ReactNode][] = [["Mode", draft ? "Draft pull requests" : "Local only"]];
+  if (d.reason) rows.push(["Why", LOCAL_REASON[d.reason] ?? humanReason(d.reason)]);
+  if (d.repository) rows.push(["Repository", d.repository]);
+  if (draft && d.target_ref) rows.push(["Target", <Mono key="target">{d.target_ref}</Mono>]);
+  if (draft) rows.push(["Max draft pull requests", String(d.max_drafts)]);
+  if (draft && d.audience) rows.push(["Audience", humanReason(d.audience)]);
+  if (draft) {
+    rows.push([
+      "Expected checks",
+      checks.length === 0 ? (
+        "None"
+      ) : (
+        <ul key="checks" className="space-y-0.5">
+          {checks.map((c) => (
+            <li key={`${c.app_id}:${c.name}`}>
+              {c.name} <span className="text-muted">(app {c.app_id})</span>
+            </li>
+          ))}
+        </ul>
+      ),
+    ]);
+  }
   return (
     <Card>
       <section aria-labelledby="publication-heading" className="space-y-4">
         <SectionHeading id="publication-heading">Publication</SectionHeading>
-        <Facts
-          rows={[
-            ["Mode", draft ? "Draft pull requests" : "Local only"],
-            ...(d.reason
-              ? ([["Why", LOCAL_REASON[d.reason] ?? humanReason(d.reason)]] as [string, ReactNode][])
-              : []),
-            ...(d.repository ? ([["Repository", d.repository]] as [string, ReactNode][]) : []),
-            ...(draft && d.target_ref ? ([["Target", <Mono key="target">{d.target_ref}</Mono>]] as [string, ReactNode][]) : []),
-            ...(draft ? ([["Max draft pull requests", String(d.max_drafts)]] as [string, ReactNode][]) : []),
-            ...(draft
-              ? ([["Expected checks", checks.length === 0 ? "None" : checks.map((c) => c.name).join(", ")]] as [string, ReactNode][])
-              : []),
-          ]}
-        />
-        {d.automation_notice && (
-          <More summary="What draft pull requests expose">
-            <p>{d.automation_notice}</p>
-          </More>
-        )}
+        <Facts rows={rows} />
+        {d.automation_notice &&
+          (pending ? (
+            <p className="text-sm text-warn">{d.automation_notice}</p>
+          ) : (
+            <More summary="What draft pull requests expose">
+              <p>{d.automation_notice}</p>
+            </More>
+          ))}
       </section>
     </Card>
   );

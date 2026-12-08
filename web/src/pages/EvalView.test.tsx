@@ -24,7 +24,8 @@ vi.mock("../mocks/mockApi/shared", async (original) => ({
 
 vi.mock("../lib/api", async (original) => ({
   ...(await original<typeof import("../lib/api")>()),
-  api: { getEval: vi.fn(), cancelEval: vi.fn(), deleteEval: vi.fn(), listRepos: vi.fn() },
+  // A draft also reads its holdout metadata (M2's review panel, covered in EvalView.draft.test.tsx).
+  api: { getEval: vi.fn(), cancelEval: vi.fn(), deleteEval: vi.fn(), listRepos: vi.fn(), getEvalHoldout: vi.fn() },
 }));
 
 vi.mock("../auth/AuthContext", () => ({ useAuth: vi.fn() }));
@@ -84,6 +85,7 @@ beforeEach(() => {
   mocked.cancelEval.mockImplementation(evalsApi.cancelEval);
   mocked.deleteEval.mockImplementation(evalsApi.deleteEval);
   mocked.listRepos.mockResolvedValue({ repos: REPOS });
+  mocked.getEvalHoldout.mockImplementation(evalsApi.getEvalHoldout);
 });
 
 afterEach(() => {
@@ -196,7 +198,8 @@ describe("EvalView", () => {
     expect((err as ApiError).status).toBe(409);
     const text = evalReasonText(err);
     expect(text.reason).toBe("eval_state_conflict");
-    const line = `${text.message} ${text.nextStep}`;
+    // The shared table's next step is page-neutral; this page says where the refetched status is.
+    const line = `${text.message} Its current status is shown below.`;
     await screen.findByText(line);
     expect(line).not.toMatch(/reload/i);
     await waitFor(() => expect(focusedText()).toBe(line));

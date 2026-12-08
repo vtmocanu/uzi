@@ -102,10 +102,12 @@ describe("evalReasonText", () => {
     }
   });
 
-  it("says a state conflict already shows the current status, without asking for a reload", () => {
+  it("gives a state conflict a page-neutral next step, without asking for a reload", () => {
     const text = evalReasonText(refusal(409, "eval_state_conflict"));
     expect(text.message).toBe("The eval's state changed before this action applied.");
-    expect(text.nextStep).toBe("Its current status is shown below.");
+    expect(text.nextStep).toBe("Check its current status before trying again.");
+    // Where the status is shown is the page's to say (EvalView's cancel notice), not the shared table's.
+    expect(text.nextStep).not.toMatch(/below|above/i);
     expect(`${text.message} ${text.nextStep}`).not.toMatch(/reload/i);
   });
 });
