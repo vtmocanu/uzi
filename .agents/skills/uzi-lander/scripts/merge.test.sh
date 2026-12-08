@@ -218,7 +218,19 @@ if [ "\${1:-}" = pr ] && [ "\${2:-}" = list ]; then
   [ "\${STACKED_FAIL:-0}" != 1 ] || exit 1
   printf '%s\n' "\${STACKED_JSON:-[]}"; exit 0
 fi
-if [ "\${1:-}" = pr ] && [ "\${2:-}" = merge ]; then echo "\$*" >> "$WORK/merge.log"; exit 0; fi
+if [ "\${1:-}" = pr ] && [ "\${2:-}" = merge ]; then
+  # CONTEND=1: while the holder sits in this forge call, its lock is made older than the old
+  # TTL and a second invocation (with --tower-go) tries to take it.
+  if [ "\${CONTEND:-0}" = 1 ]; then
+    L="\$UZI_LANDER_STATE_DIR/locks/merge"
+    cat "\$L/token" > "$WORK/contend.before"; touch -t 200001010000 "\$L"
+    crc=0; CONTEND=0 bash "\$CONTEND_SCRIPT" test/repo 42 --no-rework-check --tower-go > "$WORK/contend.out" 2>&1 || crc=\$?
+    echo "\$crc" > "$WORK/contend.rc"
+    cat "\$L/token" > "$WORK/contend.after" 2>/dev/null || true
+  fi
+  echo "\$*" >> "$WORK/merge.log"
+  exit 0
+fi
 echo "unexpected gh call: \$*" >&2
 exit 1
 STUB
@@ -245,6 +257,8 @@ export UZI_LANDER_STATE_DIR="$WORK/state"
 
 CL="$WORK/state/claims"; TR="$WORK/state/trail"
 mkdir -p "$CL" "$TR"
+L="$WORK/state/locks/merge"
+seed_lock() { mkdir -p "$L"; printf '%s' "$1" > "$L/uuid"; printf '%s' "$2" > "$L/pid"; printf other-token > "$L/token"; printf same > "$L/name"; }
 seed_state() {  # a live claim + a pre-merge trail for #42, so the terminal side effects are observable
   printf '{"key":"#42","repo":"test/repo","pr":42,"owner":"tester","owner_uuid":"unknown-test","state":"pushed"}\n' > "$CL/#42.json"
   printf 'pr opened\nci green\n' > "$TR/#42.trail"
@@ -409,8 +423,6 @@ grep -qF 'MERGE_LOCK_HELD_BY=other (uuid-other' "$WORK/m.lock_held" || fail "loc
 [ "$(wc -l < "$WORK/reg.log" | tr -d ' ')" -eq 1 ] || fail "merge-lock contention fetched the registry $(wc -l < "$WORK/reg.log" | tr -d ' ') times, want 1"
 rm -rf "$WORK/state/locks/merge" "$WORK/peers.py"
 # Per-invocation lock ownership. Same session, other invocation still running: wait (7).
-L="$WORK/state/locks/merge"
-seed_lock() { mkdir -p "$L"; printf '%s' "$1" > "$L/uuid"; printf '%s' "$2" > "$L/pid"; printf other-token > "$L/token"; printf same > "$L/name"; }
 (
   export SESSION_PEERS_NAME=same SESSION_PEERS_UUID=uuid-same SESSION_PEERS_KIND=codex
   seed_lock uuid-same "$$"
@@ -438,6 +450,26 @@ grep -qF 'MERGE_LOCK_LOST' "$WORK/m.lock_stolen" || fail "lost lock not named: $
 [ ! -e "$WORK/merge.log" ] || fail 'a holder that lost its lock still merged'
 [ "$(cat "$L/token" 2>/dev/null)" = successor ] || fail "the old holder's exit removed its successor's lock"
 rm -rf "$L"
+# A pid-less lock (older merge.sh) is broken only after the old TTL; a fresh one waits.
+mkdir -p "$L"; printf legacy > "$L/uuid"; printf legacy > "$L/name"
+merge_run lock_legacy_fresh
+[ "$rc" -eq 7 ] && [ ! -e "$WORK/merge.log" ] || fail "fresh pid-less lock was broken: $(cat "$WORK/m.lock_legacy_fresh")"
+touch -t 200001010000 "$L"
+merge_run lock_legacy_old
+[ "$rc" -eq 0 ] && [ -s "$WORK/merge.log" ] || fail "stale pid-less lock was not broken: $(cat "$WORK/m.lock_legacy_old")"
+rm -rf "$L"
+# Contention during the forge merge call: the holder's lock is past the old TTL, its pid is
+# alive, and a --tower-go contender must neither take nor delete it.
+export CONTEND=1 CONTEND_SCRIPT="$SCRIPT"; rm -f "$WORK"/contend.*
+merge_run lock_contend
+unset CONTEND CONTEND_SCRIPT
+[ "$rc" -eq 0 ] || fail "holder under contention rc=$rc: $(cat "$WORK/m.lock_contend")"
+[ "$(cat "$WORK/contend.rc")" -eq 7 ] || fail "contender during the merge call rc=$(cat "$WORK/contend.rc"), want 7: $(cat "$WORK/contend.out")"
+grep -qF 'MERGE_LOCK_HELD_BY=' "$WORK/contend.out" || fail "contender did not name the holder: $(cat "$WORK/contend.out")"
+[ -s "$WORK/contend.before" ] && cmp -s "$WORK/contend.before" "$WORK/contend.after" \
+  || fail 'a contender during the merge call replaced or deleted the live holder lock'
+[ ! -e "$L" ] || fail 'the holder did not release its own lock after merging'
+for t in "$WORK"/state/locks/merge.tomb.*; do [ ! -e "$t" ] || fail "a lock tomb was left behind: $t"; done
 MERGE_ARGS=(--expect-head abcdef0)
 merge_run short_mismatch
 [ "$rc" -eq 8 ] || fail "short mismatch rc=$rc, want 8"
@@ -1630,6 +1662,14 @@ LANE_CI_JSON=$( { lrun "$TIP" in_progress '' 10 2; lrun "$PARENT" completed succ
 lane_run; lane_refused rerun_running "main_ci_rerun detail=ci.yml@${TIP:0:8}"
 LANE_CI_JSON=$( { lrun "$TIP" completed success 10 2; lrun "$PARENT" completed success 9; } | lruns); export LANE_CI_JSON
 lane_run; [ "$rc" -eq 0 ] || fail "lane rerun completed green refused: $(cat "$WORK/policy.out")"
+# Attempt 1 failed, attempt 2 cancelled: the red is hidden, never fall back to the green parent.
+for c in cancelled skipped neutral; do
+  LANE_CI_JSON=$( { lrun "$TIP" completed "$c" 10 2; lrun "$PARENT" completed success 9; } | lruns); export LANE_CI_JSON
+  lane_run; lane_refused "rerun_$c" "main_ci_rerun detail=ci.yml@${TIP:0:8}"
+done
+# A green descendant covers an unresolved rerun on an older commit.
+LANE_CI_JSON=$( { lrun "$TIP" completed success 10; lrun "$PARENT" completed cancelled 9 2; } | lruns); export LANE_CI_JSON
+lane_run; [ "$rc" -eq 0 ] || fail "lane green tip over an older cancelled rerun refused: $(cat "$WORK/policy.out")"
 
 # Migration and workflow paths (new or previous name) stay tower-coordinated.
 lane_files=('[{"filename":"api/internal/store/migrations/00001_base.sql","status":"modified"}]'
@@ -1713,7 +1753,19 @@ git -C "$POLICY_ROOT" checkout -q -B ov-specs main; ov_line specs/human.md 1 pr;
 git -C "$POLICY_ROOT" checkout -q main; ov_line specs/human.md 10 main; ov_commit 'specs: main line 10'
 git -C "$POLICY_ROOT" push -q origin main; git -C "$POLICY_ROOT" checkout -q ov-specs
 lane_green
-lane_run; [ "$rc" -eq 0 ] || fail "lane clean specs/human.md-only overlap refused: $(cat "$WORK/policy.out")"
+# A clean specs/human.md-only overlap still needs the buddy's approval: the tower routes it.
+lane_run; lane_refused specs_clean 'base_overlap detail=specs_needs_buddy'
+# --tower-go waives lane policy, never the lock: a live holder or a lost lock still refuses.
+seed_lock uuid-tower "$$"
+lane_run --tower-go
+[ "$rc" -eq 7 ] && [ ! -e "$WORK/merge.log" ] || fail "--tower-go took a live holder's lock: $(cat "$WORK/policy.out")"
+[ "$(cat "$L/token")" = other-token ] || fail '--tower-go removed a live holder lock'
+rm -rf "$L"
+LOCK_STEAL=1 lane_run --tower-go
+[ "$rc" -eq 7 ] && grep -qF MERGE_LOCK_LOST "$WORK/policy.out" && [ ! -e "$WORK/merge.log" ] \
+  || fail "--tower-go merged without the lock: $(cat "$WORK/policy.out")"
+rm -rf "$L"
+lane_run --tower-go; [ "$rc" -eq 0 ] || fail "lane --tower-go on a specs-only overlap refused: $(cat "$WORK/policy.out")"
 git -C "$POLICY_ROOT" checkout -q -B ov-specs-conflict main~1; ov_line specs/human.md 10 pr; ov_commit 'specs: pr line 10'; ov_head
 lane_run; lane_refused specs_conflict 'base_overlap detail=conflict'
 unset TAG_REF_DIR LANE_CI_JSON LANE_KIND_JSON UZI_LANE_LOG
