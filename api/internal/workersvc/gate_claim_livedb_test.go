@@ -422,6 +422,8 @@ func TestReconcileSlackGateClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("not found, old, same revision: restored to the prior state", func(t *testing.T) {
+		// Every claim the code takes starts from open (#4880), so open is the only prior state
+		// this can seed; a claim an older server took from a legacy state is not covered here.
 		run, claim := setup(t, "reject", "open")
 		f.gcBackdate(run)
 		r := reconcile(t, run, claim)

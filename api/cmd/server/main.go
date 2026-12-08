@@ -2146,13 +2146,13 @@ func (g gateSubmitter) SubmitApproval(ctx context.Context, userID, runID uuid.UU
 	return translateGateSubmitErr(err)
 }
 
-// translateGateSubmitErr maps the plan-gate sentinels the Slack gatekeeper and gate modals branch
-// on to their slacksvc translations, keeping slacksvc free of a workersvc import:
-// ErrReviseCapReached (PRD #41, the "revision limit reached" ephemeral), ErrInvalidSelection
-// (PRD #37 M7, the gate stays open) and *GateRevisionMismatchError (PRD #1795 M5, the card's
-// revision is no longer the run's gate: the superseded notice), plus ErrApprovalMilestonesMoved (#2680,
-// mapped to the same superseded notice), and ErrPlanRevisionPending (#3080, the gate stays
-// open with feedback guidance). Any other error passes through.
+// translateGateSubmitErr maps the run service's errors on the unclaimed submit path (SubmitInput,
+// which carries the replier's follow_up, and SubmitApproval) to their slacksvc translations,
+// keeping slacksvc free of a workersvc import; claimed gate verdicts use translateClaimedGateErr.
+// It maps ErrReviseCapReached (PRD #41), ErrInvalidSelection (PRD #37 M7) and
+// *GateRevisionMismatchError (PRD #1795 M5, the superseded notice), plus ErrApprovalMilestonesMoved
+// (#2680, mapped to the same superseded notice), ErrPlanRevisionPending (#3080), and the follow_up
+// refusals ErrFollowUpFinalizing (#4479) and ErrEvalInputNotAllowed. Any other error passes through.
 func translateGateSubmitErr(err error) error {
 	var mismatch *workersvc.GateRevisionMismatchError
 	switch {

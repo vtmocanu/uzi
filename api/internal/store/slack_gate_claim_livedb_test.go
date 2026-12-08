@@ -253,6 +253,8 @@ func TestSlackGateClaimTransitionsAreFencedLiveDB(t *testing.T) {
 	})
 
 	t.Run("restore returns the prior state and drops the claim", func(t *testing.T) {
+		// Every claim the code takes starts from open (#4880), so open is the only prior state
+		// this can seed; a claim an older server took from a legacy state is not covered here.
 		id, claim := seed(t, "open")
 		m, err := fx.q.RestoreSlackRunGateClaim(fx.ctx, store.RestoreSlackRunGateClaimParams{RunID: id, ClaimID: claim})
 		if err != nil {
