@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -215,37 +218,77 @@ var (
 )
 
 // threadTSRE matches the fake poster's generated message timestamps. Removing a post renumbers the
-// timestamps of every later message, so the flip comparisons below compare a thread that is a
-// generated timestamp by its shape (a root keeps its name).
+// timestamps of every later message, so the flip comparisons below cannot compare a generated
+// thread by its number. They compare it by its creator instead: the post that made the thread, named
+// by its step and by which post of that step it is (see normaliseThreads).
 var threadTSRE = regexp.MustCompile(`^ts\d+$`)
 
-func normaliseThreads(recs []postRecord) []postRecord {
+// normaliseThreads returns a copy of recs in which every generated thread "tsN" is replaced by the
+// identity of the post that created it, "<step>#<occurrence>": the creator's step and its 1-based
+// position among the posts of that step in recs. A thread that is not a generated timestamp (a root's
+// own name, or "") is left alone. An identity contains "#", so it never matches threadTSRE and
+// normalising an already normalised list changes nothing.
+//
+// The numbering rule is that post i (0-based) of a list produced by one runParityScript call is the
+// post that created thread "ts<i+1>": its parityPoster records every post that advances the fake
+// poster's counter, in order, and uses one fresh poster per script. So a thread must be spelled
+// exactly "ts<N>" and name a post before the one that threads under it; anything else is an error
+// that names the post. The rule holds only for such a list, or for one that without produced from
+// it. A list filtered any other way would map "tsN" to the wrong creator.
+func normaliseThreads(recs []postRecord) ([]postRecord, error) {
+	// occurrence[i] is how many posts of recs[i]'s step come at or before post i.
+	occurrence := make([]int, len(recs))
+	perStep := make(map[string]int)
+	for i, r := range recs {
+		perStep[r.Step]++
+		occurrence[i] = perStep[r.Step]
+	}
 	out := make([]postRecord, len(recs))
 	for i, r := range recs {
 		if threadTSRE.MatchString(r.ThreadTS) {
-			r.ThreadTS = "ts"
+			n, err := strconv.Atoi(strings.TrimPrefix(r.ThreadTS, "ts"))
+			if err != nil || r.ThreadTS != fmt.Sprintf("ts%d", n) || n < 1 || n-1 >= i {
+				return nil, fmt.Errorf("post %d (%s) threads under %s, which no earlier post created", i, r.Step, r.ThreadTS)
+			}
+			r.ThreadTS = fmt.Sprintf("%s#%d", recs[n-1].Step, occurrence[n-1])
 		}
 		out[i] = r
 	}
-	return out
+	return out, nil
 }
 
-// sameRecords is firstParityMismatch over records whose generated timestamps are normalised.
+// sameRecords is firstParityMismatch over records whose generated threads are named by their
+// creator. A list whose threads cannot be resolved is a mismatch, reported with the list's side.
 func sameRecords(got, want []postRecord) string {
-	return firstParityMismatch(normaliseThreads(got), normaliseThreads(want))
+	g, err := normaliseThreads(got)
+	if err != nil {
+		return "got: " + err.Error()
+	}
+	w, err := normaliseThreads(want)
+	if err != nil {
+		return "want: " + err.Error()
+	}
+	return firstParityMismatch(g, w)
 }
 
 // without is the golden minus every post recorded under one of steps; each step must exist in the
-// golden, so a stale list cannot pass for a removal that never happened.
+// golden, so a stale list cannot pass for a removal that never happened. The golden's threads are
+// resolved to their creators before anything is dropped, because dropping a post renumbers the
+// timestamps after it. Every filtered list handed to sameRecords must come from here: a list
+// filtered any other way would map "tsN" to the wrong creator.
 func without(t *testing.T, golden []postRecord, steps ...string) []postRecord {
 	t.Helper()
+	resolved, err := normaliseThreads(golden)
+	if err != nil {
+		t.Fatalf("the golden's threads do not resolve: %v", err)
+	}
 	drop := make(map[string]bool, len(steps))
 	for _, s := range steps {
 		drop[s] = true
 	}
 	seen := make(map[string]bool)
 	var out []postRecord
-	for _, r := range golden {
+	for _, r := range resolved {
 		if drop[r.Step] {
 			seen[r.Step] = true
 			continue
@@ -258,6 +301,92 @@ func without(t *testing.T, golden []postRecord, steps ...string) []postRecord {
 		}
 	}
 	return out
+}
+
+// sameRecords has to tell two generated threads apart: a reply moved to another generated thread, or
+// under a thread no earlier post created, is a difference, and only renumbering after a removal is not.
+func TestSameRecordsTellsGeneratedThreadsApart(t *testing.T) {
+	// rec is a post of the given step under thread ("" = a root post).
+	rec := func(step, thread string) postRecord {
+		return postRecord{Step: step, Channel: "C1", ThreadTS: thread, Fallback: step, Blocks: json.RawMessage("null")}
+	}
+
+	t.Run("a reply moved to another step's generated thread", func(t *testing.T) {
+		list := func(replyThread string) []postRecord {
+			return []postRecord{rec("a/start", ""), rec("b/start", ""), rec("a/reply", replyThread)}
+		}
+		if msg := sameRecords(list("ts1"), list("ts1")); msg != "" {
+			t.Fatalf("the same list compared unequal: %s", msg)
+		}
+		if msg := sameRecords(list("ts2"), list("ts1")); msg == "" {
+			t.Fatal("a reply under b/start's thread compared equal to a reply under a/start's")
+		}
+	})
+
+	t.Run("a reply moved between two posts of the same step", func(t *testing.T) {
+		list := func(replyThread string) []postRecord {
+			return []postRecord{rec("g/plan-and-gate", ""), rec("g/plan-and-gate", ""), rec("g/nudge", replyThread)}
+		}
+		if msg := sameRecords(list("ts2"), list("ts2")); msg != "" {
+			t.Fatalf("the same list compared unequal: %s", msg)
+		}
+		if msg := sameRecords(list("ts1"), list("ts2")); msg == "" {
+			t.Fatal("a reply under the first g/plan-and-gate compared equal to one under the second")
+		}
+	})
+
+	t.Run("a reply under a thread no earlier post created", func(t *testing.T) {
+		list := func(replyThread string) []postRecord {
+			return []postRecord{rec("a/start", ""), rec("a/reply", replyThread), rec("b/start", "")}
+		}
+		valid := list("ts1")
+		for _, token := range []string{"ts9", "ts3", "ts2", "ts0"} {
+			bad := list(token)
+			for name, msg := range map[string]string{
+				"got bad":      sameRecords(bad, valid),
+				"want bad":     sameRecords(valid, bad),
+				"both the bad": sameRecords(bad, list(token)),
+			} {
+				if msg == "" {
+					t.Errorf("%s: a reply at post 1 under %s compared equal", name, token)
+				} else if !strings.Contains(msg, "a/reply") || !strings.Contains(msg, token) {
+					t.Errorf("%s: the mismatch for %s does not name the step and the token: %s", name, token, msg)
+				}
+			}
+		}
+	})
+
+	t.Run("renumbering after an earlier post is removed is not a difference", func(t *testing.T) {
+		golden := []postRecord{rec("x/removed", ""), rec("a/start", ""), rec("a/reply", "ts2")}
+		got := []postRecord{rec("a/start", ""), rec("a/reply", "ts1")}
+		if msg := sameRecords(got, without(t, golden, "x/removed")); msg != "" {
+			t.Fatalf("renumbered thread compared unequal: %s", msg)
+		}
+	})
+
+	t.Run("distinct fixed thread names", func(t *testing.T) {
+		list := func(replyThread string) []postRecord {
+			return []postRecord{rec("a/reply", replyThread)}
+		}
+		if msg := sameRecords(list("root-a"), list("root-a")); msg != "" {
+			t.Fatalf("the same list compared unequal: %s", msg)
+		}
+		if msg := sameRecords(list("root-a"), list("root-b")); msg == "" {
+			t.Fatal("replies under root-a and root-b compared equal")
+		}
+	})
+
+	t.Run("a non-canonical generated timestamp", func(t *testing.T) {
+		list := func(replyThread string) []postRecord {
+			return []postRecord{rec("a/start", ""), rec("a/reply", replyThread)}
+		}
+		if msg := sameRecords(list("ts1"), list("ts1")); msg != "" {
+			t.Fatalf("the same list compared unequal: %s", msg)
+		}
+		if msg := sameRecords(list("ts01"), list("ts1")); msg == "" {
+			t.Fatal("a reply under ts01 compared equal to a reply under ts1")
+		}
+	})
 }
 
 // Flipping one class away from Ping me, in card mode, changes the result and removes exactly the
