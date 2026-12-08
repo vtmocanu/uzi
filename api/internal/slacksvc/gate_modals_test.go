@@ -222,6 +222,28 @@ func TestGateModalRejectReasonBlankIsValid(t *testing.T) {
 	assertNoLegacyGateVerdict(t, e.sub)
 }
 
+// A reasoned rejection reaches the worker only: the card closes as rejected without the reason,
+// and no notice echoes it back to Slack.
+func TestGateModalRejectReasonIsNotEchoedOnTheCard(t *testing.T) {
+	e := newModalEnv(t, openGateAnchor)
+	const reason = "wrong approach, use pgx"
+	resp := e.submit(CallbackReject, e.open(t), rejectValues(reason))
+	if !resp.isEmpty() || len(e.cl.submits) != 1 || e.cl.submits[0].Kind != GateClaimReject || e.cl.submits[0].Body != reason {
+		t.Fatalf("the reasoned reject must be submitted with its reason: resp=%+v submits=%+v", resp, e.cl.submits)
+	}
+	if len(e.fp.updateBlocks) != 1 || !strings.Contains(e.fp.updateBlocks[0].sectionText, "rejected") {
+		t.Fatalf("the card closes as rejected: %+v", e.fp.updateBlocks)
+	}
+	if c := e.fp.updateBlocks[0]; strings.Contains(c.sectionText+c.fallback, "wrong approach") {
+		t.Fatalf("the rejection reason must NOT be echoed on the card: %+v", c)
+	}
+	for _, n := range e.fp.ephemerals {
+		if strings.Contains(n.text, "wrong approach") {
+			t.Fatalf("the rejection reason must NOT be echoed in a notice: %+v", e.fp.ephemerals)
+		}
+	}
+}
+
 func TestGateModalReasonIsScrubbed(t *testing.T) {
 	e := newModalEnv(t, openGateAnchor)
 	token := "ghp_" + strings.Repeat("B", 36)
