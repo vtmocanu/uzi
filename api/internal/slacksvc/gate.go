@@ -116,13 +116,13 @@ var ErrReviseCapReached = errors.New("slack: plan revision limit reached")
 // free of a workersvc import.
 var ErrGateRevisionMismatch = errors.New("slack: plan gate revision changed")
 
-// ErrPlanExpired is the gatekeeper- and replier-facing translation of workersvc's ErrPlanExpired
+// ErrPlanExpired is the gate buttons' and modals' translation of workersvc's ErrPlanExpired
 // (issue #5068): the plan approval expired and the run was cancelled before this verdict was
 // written, so nothing was written. Surfaced as the plan-expired notice, never as success. The
 // adapter in main translates it, keeping slacksvc free of a workersvc import.
 var ErrPlanExpired = errors.New("slack: plan approval expired")
 
-// planExpiredText answers a click, modal submission or reply on a gate card whose plan approval
+// planExpiredText answers a click or modal submission on a gate card whose plan approval
 // expired: the run was cancelled and the decision was not applied.
 const planExpiredText = "The plan approval expired and the run was cancelled; your decision was not applied."
 
