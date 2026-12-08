@@ -537,8 +537,11 @@ RETURNING id`
 				t.Fatalf("old %s statement behind the expiry = %v, want SQLSTATE UZ417", kind, err)
 			}
 			f.peAssertNothingWritten(id, 0)
-			if err := f.pool.QueryRow(f.ctx, `SELECT plan_expired_at FROM runs WHERE id = $1`, id).Scan(&expiredAt); err != nil || expiredAt.IsZero() {
-				t.Fatalf("plan_expired_at = (%v, %v), want set and unchanged", expiredAt, err)
+			// The expiry stamps plan_expired_at and finished_at from the same statement's now(), so
+			// equality proves the blocked old statement left the expiry's stamp unchanged.
+			var finishedAt time.Time
+			if err := f.pool.QueryRow(f.ctx, `SELECT plan_expired_at, finished_at FROM runs WHERE id = $1`, id).Scan(&expiredAt, &finishedAt); err != nil || expiredAt.IsZero() || !expiredAt.Equal(finishedAt) {
+				t.Fatalf("plan_expired_at = %v, finished_at = %v (%v), want the expiry's own stamp, unchanged", expiredAt, finishedAt, err)
 			}
 		})
 	}
