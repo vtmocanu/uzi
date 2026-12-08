@@ -1452,9 +1452,7 @@ func TestQuietIsOffWithoutAQuietStore(t *testing.T) {
 	parityMR(r.parityRun)
 	r.fire("completed")
 	r.wantPosts(1, "completion on a store with no quiet window")
-	if len(r.pf.reads) != 1 {
-		t.Fatalf("prefs reads = %d, want 1", len(r.pf.reads))
-	}
+	wantReads(t, r.pf, "completion on a store with no quiet window", r.rc.UserID)
 }
 
 // The key strings are a contract with the SQL (MarkSlackDecisionAnchored builds the gate and question

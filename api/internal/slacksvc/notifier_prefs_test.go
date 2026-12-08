@@ -28,8 +28,9 @@ import (
 
 // --- fakes
 
-// fakePrefs is a NotifyPrefsStore over a liveStore's anchor (when live is set). Reads are counted;
-// a read can fail; the park stamp can fail before it commits or after (a lost acknowledgement).
+// fakePrefs is a NotifyPrefsStore over a liveStore's anchor (when live is set). Reads are recorded
+// by owner id (see wantReads); a read can fail; the park stamp can fail before it commits or after
+// (a lost acknowledgement).
 type fakePrefs struct {
 	live *liveStore
 
@@ -94,6 +95,18 @@ func (f *fakePrefs) SetSlackRunLimitPauseSuppressed(_ context.Context, a store.S
 		return store.SlackRunMessage{}, f.parkErr
 	}
 	return *r, nil
+}
+
+// wantReads fails unless pf was read for exactly want's owners, in order. A want holding uuid.Nil
+// fails first: a fixture whose owner is unset would otherwise let a read keyed on uuid.Nil pass.
+func wantReads(t *testing.T, pf *fakePrefs, what string, want ...uuid.UUID) {
+	t.Helper()
+	if slices.Contains(want, uuid.Nil) {
+		t.Fatalf("%s: want %v holds uuid.Nil, so the fixture's owner is unset", what, want)
+	}
+	if !slices.Equal(pf.reads, want) {
+		t.Fatalf("%s: preferences read for owners %v, want %v", what, pf.reads, want)
+	}
 }
 
 // liveOf is the liveStore under a parity notifier's store.
@@ -982,19 +995,17 @@ func TestPrefsAutomationPingPostsEveryAutomationKind(t *testing.T) {
 
 // --- one preferences read per event
 
+// Each read is asserted by the owner it was made for, not just counted: a read keyed on another
+// owner's id (or on the zero id) must fail.
 func TestPrefsOneReadPerDrainedEvent(t *testing.T) {
 	t.Run("a state event", func(t *testing.T) {
 		r := newPrefsRun(t, parityCard, quietPrefsRow(), parityRunSpec{})
 		milestoneEdit(r)
 		r.fire("running")
-		if got := len(r.pf.reads); got != 1 {
-			t.Fatalf("reads = %d, want 1", got)
-		}
+		wantReads(t, r.pf, "after the first event", r.rc.UserID)
 		parkEdit("five_hour", 3*time.Hour, 1)(r.parityRun)
 		r.fire("limit_wait")
-		if got := len(r.pf.reads); got != 2 {
-			t.Fatalf("reads = %d after the second event, want 2", got)
-		}
+		wantReads(t, r.pf, "after the second event", r.rc.UserID, r.rc.UserID)
 	})
 
 	t.Run("a state event re-driven after an anchor swap", func(t *testing.T) {
@@ -1007,9 +1018,7 @@ func TestPrefsOneReadPerDrainedEvent(t *testing.T) {
 		if len(e.moved) != 1 {
 			t.Fatalf("the anchor must have been replaced (the event was re-driven): %d swaps", len(e.moved))
 		}
-		if got := len(pf.reads); got != 2 {
-			t.Fatalf("reads = %d, want 1 per event (2), re-driven pass included", got)
-		}
+		wantReads(t, pf, "1 per event, re-driven pass included", e.rc.UserID, e.rc.UserID)
 	})
 
 	t.Run("a health nudge, and its replay after a relink", func(t *testing.T) {
@@ -1019,17 +1028,14 @@ func TestPrefsOneReadPerDrainedEvent(t *testing.T) {
 		WithNotifyPrefs(pf)(e.n)
 		e.rc().Health = "stalled"
 		e.cl.slackID = "U2"
+		owner := e.rc().UserID
 		e.n.handleHealth(context.Background(), healthEvent{runID: e.id, health: "stalled", reason: "quiet", nudge: true})
-		if got := len(pf.reads); got != 1 {
-			t.Fatalf("reads = %d after the held nudge, want 1", got)
-		}
+		wantReads(t, pf, "after the held nudge", owner)
 		e.settle() // the replacement root's reconcile re-drives the held nudge
 		if got := e.threadPostsUnder(e.row().RootTs); got != 1 {
 			t.Fatalf("the replayed nudge must post once, got %d", got)
 		}
-		if got := len(pf.reads); got != 2 {
-			t.Fatalf("reads = %d after the replay, want 2 (one per handleHealth)", got)
-		}
+		wantReads(t, pf, "after the replay, one per handleHealth", owner, owner)
 	})
 
 	t.Run("a health event that is not a nudge reads nothing", func(t *testing.T) {
@@ -1046,10 +1052,9 @@ func TestPrefsOneReadPerDrainedEvent(t *testing.T) {
 
 	t.Run("a notification", func(t *testing.T) {
 		e := newNotifyEnv(t, pingPrefsRow())
-		e.n.handleNotify(context.Background(), notifyEvent{userID: uuid.New(), title: "t", kind: "judge_review"})
-		if got := len(e.pf.reads); got != 1 {
-			t.Fatalf("reads = %d, want 1", got)
-		}
+		user := uuid.New()
+		e.n.handleNotify(context.Background(), notifyEvent{userID: user, title: "t", kind: "judge_review"})
+		wantReads(t, e.pf, "after the notification", user)
 	})
 
 	t.Run("an undeliverable owner reads nothing", func(t *testing.T) {
