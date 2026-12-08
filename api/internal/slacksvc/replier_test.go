@@ -380,6 +380,7 @@ func TestReplierReplyDuringHeldClaimIsToldSending(t *testing.T) {
 	t.Run("run moved on under a stale claim", func(t *testing.T) {
 		e := newReplierEnv(t, heldClaimAnchor(time.Now().Add(-2*gateClaimStaleAfter)))
 		e.sub.run = liveRun(e.runID, e.user.ID, "running")
+		stale := e.cl.Anchor()
 		e.say("carry on with the tests")
 
 		if len(e.sub.submitted) != 1 || e.sub.submitted[0].kind != "follow_up" || e.sub.submitted[0].body != "carry on with the tests" {
@@ -391,6 +392,10 @@ func TestReplierReplyDuringHeldClaimIsToldSending(t *testing.T) {
 		if len(e.fp.ephemerals) != 0 || len(e.cl.claims) != 0 || len(e.cl.submits) != 0 {
 			t.Fatalf("no notice and no gate write for a follow_up: eph=%+v claims=%+v submits=%+v",
 				e.fp.ephemerals, e.cl.claims, e.cl.submits)
+		}
+		if got := e.cl.Anchor(); got.GateState.String != gateStateSubmitting || got.GateClaimID != stale.GateClaimID ||
+			e.cl.settled != 0 || e.cl.restored != 0 || e.cl.cleared != 0 {
+			t.Fatalf("a follow_up must leave the stale claim for reconciliation, untouched: %+v", got)
 		}
 	})
 }
