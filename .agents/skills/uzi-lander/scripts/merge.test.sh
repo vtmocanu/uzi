@@ -81,6 +81,12 @@ if [ "\${1:-}" = pr ] && [ "\${2:-}" = view ]; then
       [ "\$c" -ge 2 ] || oid= ;;
   esac
   if [ "\${CONFIRM_AFTER_MERGE:-0}" = 1 ] && [ -s "$WORK/merge.log" ]; then st=MERGED; oid='$MSHA'; fi
+  # merge.sh's non-merge check after a failed gh pr merge. VIEW_AUTOMERGE=fail|pending.
+  case "\$*" in *autoMergeRequest*)
+    [ "\${VIEW_AUTOMERGE:-none}" != fail ] || exit 1
+    am=null; [ "\${VIEW_AUTOMERGE:-none}" != pending ] || am='{"enabledAt":"2026-01-01T00:00:00Z"}'
+    printf '{"state":"%s","headRefOid":"%s","autoMergeRequest":%s}\n' "\$st" '$HEAD' "\$am"; exit 0 ;;
+  esac
   case "\$*" in
     *closingIssuesReferences*)
       [ "\${CLOSES_FAIL:-0}" = 1 ] && exit 1
@@ -231,6 +237,17 @@ if [ "\${1:-}" = pr ] && [ "\${2:-}" = merge ]; then
   # The merge runs as the child whose pid is recorded in the lock.
   [ "\$(cat "\$UZI_LANDER_STATE_DIR/locks/merge/forge.pid" 2>/dev/null)" = "\$\$" ] \
     || { echo 'gh pr merge ran without its pid recorded in the merge lock' >&2; exit 98; }
+  # TERM_HOLDER=1: SIGTERM the holder while this forge child is alive, then probe the lock.
+  if [ "\${TERM_HOLDER:-0}" = 1 ]; then
+    L="\$UZI_LANDER_STATE_DIR/locks/merge"
+    kill -TERM "\$(cat "\$L/pid")"; /bin/sleep 1
+    if [ -d "\$L" ]; then echo kept > "$WORK/term.lock"; else echo gone > "$WORK/term.lock"; fi
+    crc=0; TERM_HOLDER=0 bash "\$CONTEND_SCRIPT" test/repo 42 --no-rework-check > "$WORK/term.contend.out" 2>&1 || crc=\$?
+    echo "\$crc" > "$WORK/term.contend.rc"
+    exit 0
+  fi
+  # MERGE_RC=<n>: gh pr merge fails with that exit code (no merge recorded).
+  [ "\${MERGE_RC:-0}" = 0 ] || exit "\$MERGE_RC"
   echo "\$*" >> "$WORK/merge.log"
   exit 0
 fi
@@ -395,6 +412,10 @@ grep -q 'not MERGED' "$WORK/open.out" || fail "--confirm-only OPEN did not repor
 MERGE_STATE=OPEN; export MERGE_STATE
 merge_run() { # label -> rc, output in $WORK/m.<label>
   rm -f "$WORK/merge.log" "$WORK/runs-calls.log"
+  # A run that ends without a confirmed outcome (exit 9 here, since this stub only reaches
+  # MERGED with CONFIRM_AFTER_MERGE) keeps its lock by design; clear that one before the next
+  # case. Seeded locks name another PR or none.
+  [ "$(cat "$WORK/state/locks/merge/pr" 2>/dev/null)" != 'test/repo#42' ] || rm -rf "$WORK/state/locks/merge"
   set +e
   bash "$SCRIPT" test/repo 42 --no-rework-check ${MERGE_ARGS[@]+"${MERGE_ARGS[@]}"} > "$WORK/m.$1" 2>&1
   rc=$?
@@ -488,6 +509,37 @@ grep -qF 'MERGE_LOCK_HELD_BY=' "$WORK/contend.out" || fail "contender did not na
   || fail 'a contender during the merge call replaced or deleted the live holder lock'
 [ ! -e "$L" ] || fail 'the holder did not release its own lock after merging'
 for t in "$WORK"/state/locks/merge.tomb.*; do [ ! -e "$t" ] || fail "a lock tomb was left behind: $t"; done
+# SIGTERM to the holder while gh pr merge still runs: the outcome is unknown, so the lock
+# survives the holder's exit trap and every contender refuses.
+export TERM_HOLDER=1 CONTEND_SCRIPT="$SCRIPT"; rm -f "$WORK"/term.*
+merge_run lock_term
+unset TERM_HOLDER
+# The killed holder returns at once; the orphaned forge child finishes on its own.
+for _ in $(seq 1 150); do [ -s "$WORK/term.contend.rc" ] && break; /bin/sleep 0.1; done
+[ "$(cat "$WORK/term.lock")" = kept ] || fail "the holder's exit trap deleted the lock while gh pr merge ran: $(cat "$WORK/m.lock_term")"
+[ "$(cat "$WORK/term.contend.rc")" -eq 7 ] || fail "contender during the orphaned merge rc=$(cat "$WORK/term.contend.rc"): $(cat "$WORK/term.contend.out")"
+[ -d "$L" ] || fail 'the lock did not survive a holder killed during gh pr merge'
+crc=0; bash "$SCRIPT" test/repo 42 --no-rework-check > "$WORK/term.after.out" 2>&1 || crc=$?
+[ "$crc" -eq 7 ] && grep -qF 'MERGE_LOCK_ABANDONED_IN_FORGE: test/repo#42' "$WORK/term.after.out" \
+  || fail "contender after the orphaned merge rc=$crc: $(cat "$WORK/term.after.out")"
+rm -rf "$L"; unset CONTEND_SCRIPT
+# gh pr merge fails: a verified non-merge (OPEN, same head, no auto-merge) releases the lock;
+# an unreadable PR state or a pending auto-merge keeps it.
+export MERGE_RC=1
+merge_run forge_fail_verified
+[ "$rc" -eq 3 ] && [ ! -e "$L" ] || fail "verified non-merge rc=$rc or lock kept: $(cat "$WORK/m.forge_fail_verified")"
+for v in fail pending; do
+  export VIEW_AUTOMERGE=$v
+  merge_run "forge_fail_$v"
+  [ "$rc" -eq 3 ] && [ -d "$L" ] || fail "gh pr merge failed with PR state $v: rc=$rc, lock must stay: $(cat "$WORK/m.forge_fail_$v")"
+  grep -qF 'MERGE_LOCK_ABANDONED_IN_FORGE: test/repo#42' "$WORK/m.forge_fail_$v" || fail "abandoned line missing ($v): $(cat "$WORK/m.forge_fail_$v")"
+  rm -rf "$L"
+done
+unset MERGE_RC VIEW_AUTOMERGE
+# gh returned 0 but the PR never reads MERGED (exit 9): outcome unknown, lock kept.
+( unset CONFIRM_AFTER_MERGE; merge_run forge_unconfirmed; echo "$rc" > "$WORK/unconfirmed.rc" )
+[ "$(cat "$WORK/unconfirmed.rc")" -eq 9 ] && [ -d "$L" ] || fail "unconfirmed merge released the lock: $(cat "$WORK/m.forge_unconfirmed")"
+rm -rf "$L"
 MERGE_ARGS=(--expect-head abcdef0)
 merge_run short_mismatch
 [ "$rc" -eq 8 ] || fail "short mismatch rc=$rc, want 8"
@@ -1230,6 +1282,7 @@ policy_run() {
   local repo=${1:-vtmocanu/uzi}
   if [ "$#" -gt 0 ]; then shift; fi
   rm -f "$WORK/merge.log"
+  [ "$(cat "$WORK/state/locks/merge/pr" 2>/dev/null)" != 'vtmocanu/uzi#42' ] || rm -rf "$WORK/state/locks/merge"
   set +e
   if [ "${POLICY_REWORK:-0}" = 1 ]; then
     bash "$SCRIPT" "$repo" 42 --expect-head "$POLICY_HEAD" ${POLICY_LANE[@]+"${POLICY_LANE[@]}"} "$@" > "$WORK/policy.out" 2>&1

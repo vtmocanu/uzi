@@ -45,8 +45,10 @@
 # The lock is owned per invocation (pid + token in the lock dir) and broken only when its
 # holder pid is gone (landers share this host), never by age alone; any other invocation,
 # same session included, waits (exit 7). The exit trap removes only a lock still carrying
-# this invocation's token; ownership is re-verified right before `gh pr merge` (exit 7,
-# not merged). --tower-go waives lane policy only, never the lock.
+# this invocation's token and, once `gh pr merge` has started, only after a confirmed outcome
+# (merged and confirmed, or still OPEN at the same head with no auto-merge pending); a signal
+# or an unknown outcome keeps it (MERGE_LOCK_ABANDONED_IN_FORGE). Ownership is re-verified
+# right before `gh pr merge` (exit 7, not merged). --tower-go waives lane policy only.
 #
 # Lane gate (vtmocanu/uzi into main only): re-checked under the merge lock, as the last step
 # before `gh pr merge`. Self-serve (LANE=self_serve) needs all of: no
@@ -670,7 +672,18 @@ print("ok")
 '
 # True only when the lock exists and still carries our token.
 lock_owned() { [ -n "$LOCK" ] && [ "$(cat "$LOCK/token" 2>/dev/null)" = "$LOCK_TOKEN" ]; }
-lock_release() { [ -z "$LOCK" ] || python3 -I -c "$LOCK_PY" release "$LOCK" "$LOCK_TOKEN" 2>/dev/null || true; }
+# Once the forge child is registered (FORGE_STARTED), the lock is released only after a
+# confirmed outcome (FORGE_SETTLED): merged and confirmed, or a verified non-merge. A signal,
+# an unknown result or an unreadable PR keeps it for reconciliation.
+FORGE_STARTED=0; FORGE_SETTLED=0
+lock_release() {
+  [ -n "$LOCK" ] || return 0
+  if [ "$FORGE_STARTED" -eq 1 ] && [ "$FORGE_SETTLED" -ne 1 ]; then
+    lock_owned && echo "MERGE_LOCK_ABANDONED_IN_FORGE: $REPO#$PR merge outcome unknown; lock kept at $LOCK for reconciliation (references/self-serve.md)"
+    return 0
+  fi
+  python3 -I -c "$LOCK_PY" release "$LOCK" "$LOCK_TOKEN" 2>/dev/null || true
+}
 # Every merge, self-serve or --tower-go, needs a real lock.
 [ -n "$SD" ] || { echo "MERGE_LOCK_UNAVAILABLE reason=no_merge_lock: the lander state dir is unavailable; not merging"; exit 7; }
 {
@@ -1029,14 +1042,23 @@ echo "+ ${cmd[*]}"
 # The child records its pid in the lock (only while we still own it), then execs gh with
 # that same pid, so a contender sees the lock live for as long as the merge request runs.
 # shellcheck disable=SC2016
+FORGE_STARTED=1
 sh -c 'python3 -I -c "$1" forge "$2" "$3" "$$" || exit 75; shift 3; exec "$@"' sh \
   "$LOCK_PY" "$LOCK" "$LOCK_TOKEN" "${cmd[@]}" &
 forge_pid=$!
 merge_rc=0; wait "$forge_pid" || merge_rc=$?
 if [ "$merge_rc" -eq 75 ]; then
+  # gh never ran, and the lock is not ours: nothing to reconcile.
+  FORGE_SETTLED=1
   echo "MERGE_LOCK_LOST: this invocation no longer holds the merge lock; not merging, re-run"; exit 7
 fi
 if [ "$merge_rc" -ne 0 ]; then
+  # A definite non-merge: still OPEN at the same head with no auto-merge request pending.
+  if pv=$(gh pr view "$PR" --repo "$REPO" --json state,headRefOid,autoMergeRequest 2>/dev/null) &&
+     printf '%s' "$pv" | jq -e --arg h "$head" \
+       '.state == "OPEN" and .headRefOid == $h and has("autoMergeRequest") and .autoMergeRequest == null' >/dev/null 2>&1; then
+    FORGE_SETTLED=1
+  fi
   echo "merge command refused. If this is the harness classifier, hand the user:  ! ${cmd[*]}"
   exit 3
 fi
@@ -1047,7 +1069,7 @@ for _ in 1 2 3 4 5 6; do
   if [ "$(printf '%s' "$mj" | jq -r .state 2>/dev/null)" = "MERGED" ]; then
     # report_merged writes nothing and returns 1 while the merge commit is not populated yet
     # (state MERGED can lead mergeCommit); keep polling rather than emit empty evidence.
-    if report_merged "$(printf '%s' "$mj" | jq -r '.mergeCommit.oid // empty')"; then exit 0; fi
+    if report_merged "$(printf '%s' "$mj" | jq -r '.mergeCommit.oid // empty')"; then FORGE_SETTLED=1; exit 0; fi
   fi
   sleep 10
 done

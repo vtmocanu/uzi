@@ -12,11 +12,14 @@ the authoritative list; this is the procedure.
   wait and re-run. The lock is broken only when both its holder pid and its `gh pr merge`
   child (`forge.pid`) are gone, never by age. `--tower-go` never bypasses it, and no merge
   runs without it (`MERGE_LOCK_UNAVAILABLE reason=no_merge_lock`: fix the state dir).
-- **Exit 7 `MERGE_LOCK_ABANDONED_IN_FORGE: OWNER/REPO#N`**: the holder died inside
-  `gh pr merge`, so the outcome is unknown. Tell the tower, then reconcile by hand:
-  `gh pr view N --repo OWNER/REPO --json state,mergeCommit`; if `MERGED`, run
-  `merge.sh OWNER/REPO N --confirm-only` and start the post-merge CI watch. Then remove the
-  lock directory the line names (`<state dir>/locks/merge`) and re-run the waiting merge.
+- **`MERGE_LOCK_ABANDONED_IN_FORGE: OWNER/REPO#N`**: the merge outcome is unknown (the
+  holder was killed during `gh pr merge`, or gh returned without a confirmed merge or a
+  verified non-merge), so the lock is kept and contenders get exit 7. Tell the tower, then
+  reconcile by hand: `gh pr view N --repo OWNER/REPO --json state,autoMergeRequest,mergeCommit`.
+  `MERGED`: run `merge.sh OWNER/REPO N --confirm-only` and start the post-merge CI watch. A
+  pending `autoMergeRequest`: wait for it to merge, or disable it (`gh pr merge N --disable-auto`).
+  Only once the PR is merged, or `OPEN` with no auto-merge pending, remove the lock directory
+  the line names (`<state dir>/locks/merge`) and re-run the waiting merge.
 - `--main-ci-gate`, batch grants and the trials in `references/batch.md` stay tower grants:
   the gate refuses `--main-ci-gate` without `--tower-go`.
 - Set `UZI_LANE_LOG=<file>` (machine-local, outside the checkout) to append one line per
