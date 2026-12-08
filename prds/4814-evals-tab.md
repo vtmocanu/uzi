@@ -1,6 +1,6 @@
 # PRD #4814: Evals tab
 
-**Status**: In progress (M1 and M2 delivered; M3 and M4 pending)  
+**Status**: In progress (M1 and M2 implemented, pending PR CI; M3 and M4 pending)  
 **Priority**: Normal  
 **Umbrella**: #4808  
 **Prerequisites merged**: #4809, #4810, #4811, #4812 (M1 and M2), #4813. Holdouts
@@ -196,7 +196,7 @@ Acceptance: an owner opens an active eval from a direct link, reconnects after
 a transient error, and cancels it. A foreign ID gets the same unavailable state
 as a missing eval.
 
-Delivered (2026-12-08): the API, CLI and web now carry the frozen `repo_id` and
+Implemented on the first delivery branch (2026-12-08): the API, CLI and web now carry the frozen `repo_id` and
 `issue_iid` (`uzi eval list` and `uzi eval get` show them). The protected Evals tab
 lists evals 50 per page and shows the frozen detail with trial links, refreshing
 every 5 seconds while the eval runs, with Cancel and Delete.
@@ -219,9 +219,9 @@ follows the exact verification attempt the POST returned. With `eval_holdouts_en
 holdout controls show the `holdouts_disabled` reason, and a draft that already has
 a holdout attached shows it as blocked.
 
-Delivered (2026-12-08): `/evals/new` creates drafts and edits the repository's
+Implemented on the first delivery branch (2026-12-08): `/evals/new` creates drafts and edits the repository's
 publication policy; the draft page renders the admission summary, publication
-disclosure and per-destination consents, with Confirm enabled only for the latest
+disclosure and one consent per disclosed exposure (grading, cross reviewer, pairwise), with Confirm enabled only for the latest
 rendered revision. Holdout attach and verify work on the draft, and Admin → Holdout
 images lists, approves and removes approved digests.
 
