@@ -10,6 +10,7 @@ import { cliTokensApi } from "./cliTokens";
 import { oauthApi } from "./oauth";
 import { productTokensApi } from "./productTokens";
 import { egressProfilesApi } from "./egressProfiles";
+import { evalsApi } from "./evals";
 import { forgeApi } from "./forge";
 import { issueTrackersApi } from "./issueTrackers";
 import { judgeApi } from "./judge";
@@ -91,6 +92,9 @@ export const mockApi = {
   ...memoryApi,
 
   ...schedulesApi,
+
+  // ── Evals (PRD #4814) ────────────────────────────────────────────────────────
+  ...evalsApi,
 };
 
 // A run patch helper other mock surfaces can use (kept for symmetry/tests).

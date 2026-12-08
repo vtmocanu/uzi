@@ -186,7 +186,7 @@ describe("MODULE_MOTION_ICONS (issue #4777)", () => {
 describe("SIDEBAR_MOTION_ICONS", () => {
   it("has exactly one glyph per NAV_SECTIONS key, each tagged with its key", () => {
     expect(Object.keys(SIDEBAR_MOTION_ICONS).sort()).toEqual([...KEYS].sort());
-    expect(KEYS).toHaveLength(13);
+    expect(KEYS).toHaveLength(14);
     for (const key of KEYS) {
       const { container, unmount } = render(<>{SIDEBAR_MOTION_ICONS[key]()}</>);
       const svg = container.querySelector("svg");

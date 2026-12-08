@@ -8240,3 +8240,221 @@ export interface AnalyticsFlowRunEndToMergeDTO {
   no_run_end: number;
   time_sources: AnalyticsPRTimeSourcesDTO;
 }
+
+// ── Evals (PRD #4814): the owner-scoped eval API ─────────────────────────────
+// Mirrors api/internal/evalsvc (report.go, service.go, grading.go, holdout.go,
+// publication_policy.go) and api/internal/handler/{evals,eval_holdout}.go. A field the
+// Go struct marks omitempty is optional here; a pointer without omitempty is `T | null`.
+
+/** An eval's lifecycle. completed, cancelled and failed are terminal. */
+export type EvalStatus = "draft" | "running" | "grading" | "completed" | "cancelled" | "failed";
+
+/** GET /api/evals row. repo_id and issue_iid are the frozen source (no issue title is carried). */
+export interface EvalListItem {
+  id: string;
+  repo_id: string;
+  issue_iid: number;
+  created_at: string;
+  status: EvalStatus;
+  revision: number;
+  failure_reason?: string;
+}
+
+/** GET /api/evals: 50 rows per page, newest first; next_cursor is opaque and absent on the last page. */
+export interface EvalListPage {
+  evals: EvalListItem[];
+  next_cursor?: string;
+}
+
+/** The holdout outcome a trial row carries once its holdout settled. */
+export interface EvalTrialHoldout {
+  verdict: string;
+  reason?: string;
+  elapsed_ms?: number;
+  artifact_digest?: string;
+  tree_sha?: string;
+}
+
+/** One trial row. A draft lists every row as not_started with no run_id. */
+export interface EvalTrial {
+  holdout?: EvalTrialHoldout;
+  model_verdict?: string;
+  joined_verdict?: string;
+  disagree?: boolean;
+  id: string;
+  /** The candidate label, "a" or "b". */
+  candidate: string;
+  ordinal: number;
+  run_id?: string;
+  status: "not_started" | "running" | "completed" | "failed" | "infra_failure" | "cancelled";
+  failure_reason?: string;
+  queue_ms?: number;
+  active_ms?: number;
+  elapsed_ms?: number;
+  limit_wait_count?: number;
+  cost_status?: string;
+  cost_usd?: number;
+  patch_size?: number;
+}
+
+/** A candidate as the owner requests it. provider_id names an organization-funded provider. */
+export interface EvalCandidate {
+  label: string;
+  harness: string;
+  model: string;
+  effort?: string;
+  provider_id?: string;
+  trials: number;
+}
+
+export interface EvalAdmissionCandidate extends EvalCandidate {
+  provider_revision?: number;
+}
+
+/** A reviewer request. The provider key is `provider`, not `provider_id`. */
+export interface EvalReviewer {
+  harness: string;
+  model: string;
+  effort?: string;
+  provider?: string;
+}
+
+/** The grading consent the draft discloses; each endpoint needs its own confirmation. */
+export interface EvalGradingConsent {
+  lead_reviewer: EvalReviewer;
+  endpoint: string;
+  lead_provider_revision?: number;
+  cross_reviewer?: EvalReviewer;
+  cross_endpoint?: string;
+  cross_provider_revision?: number;
+  rubric_version: number;
+  admission_notice: string;
+  max_pairwise_runs?: number;
+  max_runs: number;
+}
+
+/** A required publication check; app_id is the forge app that reports it. */
+export interface EvalExpectedCheck {
+  app_id: number;
+  name: string;
+}
+
+/** The resolved publication mode the draft discloses. The pairs ride `expected_check_pairs`. */
+export interface EvalPublicationDisclosure {
+  mode: "local" | "draft_pr";
+  reason?: string;
+  repo_id: string;
+  repository?: string;
+  policy_revision: number;
+  audience?: string;
+  target_ref?: string;
+  implicit_base?: boolean;
+  base_sha?: string;
+  max_drafts: number;
+  automation_notice?: string;
+  review_lifetime_seconds?: number;
+  expected_check_pairs?: EvalExpectedCheck[];
+}
+
+/** The canonical admission summary the owner reviews before confirming. */
+export interface EvalAdmissionSummary {
+  publication?: EvalPublicationDisclosure;
+  max_iterations?: number;
+  plan_max_revisions?: number;
+  repo_devbox_opt_in?: boolean;
+  tool_packages?: string[];
+  issue_digest: string;
+  base_sha: string;
+  max_trials: number;
+  trial_wall_seconds: number;
+  /** Null when any candidate has no cost history; never zero. */
+  estimated_spend_usd: number | null;
+  spend_threshold_usd?: number;
+  capacity_notice: string;
+  spend_notice: string;
+  has_repo_env: boolean;
+  provider_revision?: number;
+  candidate?: EvalCandidate;
+  candidates?: EvalAdmissionCandidate[];
+  grading?: EvalGradingConsent;
+}
+
+/** GET /api/evals/{id} and the body of create, confirm (when it answers 200) and cancel. */
+export interface EvalView {
+  finished_at?: string;
+  trials?: EvalTrial[];
+  id: string;
+  repo_id: string;
+  issue_iid: number;
+  revision: number;
+  status: EvalStatus;
+  failure_reason?: string;
+  admission_summary: EvalAdmissionSummary;
+  trial_id?: string;
+}
+
+/** POST /api/evals. A changed form needs a new idempotency_key; a retried submit reuses it. */
+export interface EvalCreateRequest {
+  /** "local" or "draft-pr"; omitted lets the repository's publication policy decide. */
+  publish?: "local" | "draft-pr";
+  repo_id: string;
+  issue_iid: number;
+  base_sha?: string;
+  idempotency_key: string;
+  spend_threshold_usd?: number;
+  candidates: EvalCandidate[];
+  lead_reviewer?: EvalReviewer;
+  cross_reviewer?: EvalReviewer;
+}
+
+/** POST /api/evals/{id}/confirm. */
+export interface EvalConfirmRequest {
+  revision: number;
+  confirm_grading: boolean;
+  confirm_cross_grading: boolean;
+  confirm_pairwise_grading?: boolean;
+}
+
+/** The verification state of the latest holdout bundle version. */
+export type EvalHoldoutVerification =
+  | "unverified"
+  | "pending"
+  | "active"
+  | "revoked"
+  | "red"
+  | "green"
+  | "ungradable";
+
+/** The holdout metadata every holdout route returns (never the bundle itself). */
+export interface EvalHoldoutMetadata {
+  attempt_id?: string;
+  version: number;
+  /** The eval revision after the call (an upload bumps it; a verify request does not). */
+  revision: number;
+  bundle_digest: string;
+  image_digest: string;
+  base_sha: string;
+  verification: EvalHoldoutVerification;
+  reason?: string;
+  elapsed_ms?: number;
+}
+
+/** GET/PUT /api/evals/publication/{repo}. omitted expected_checks on a PUT keeps them; [] clears. */
+export interface EvalPublicationPolicy {
+  repo_id: string;
+  revision: number;
+  draft_pr_enabled: boolean;
+  expected_checks: EvalExpectedCheck[];
+}
+
+/** PUT /api/evals/publication/{repo}. */
+export interface EvalPublicationPolicyInput {
+  revision: number;
+  draft_pr_enabled: boolean;
+  expected_checks?: EvalExpectedCheck[];
+}
+
+/** GET /api/admin/holdout-images: the approved suite image digests, sorted. */
+export interface HoldoutImageList {
+  digests: string[];
+}

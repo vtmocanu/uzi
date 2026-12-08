@@ -112,6 +112,11 @@ import analyticsQualityZero from "../../../fixtures/api-contract/analytics_quali
 import analyticsFlowFull from "../../../fixtures/api-contract/analytics_flow.full.json";
 import analyticsFlowZero from "../../../fixtures/api-contract/analytics_flow.zero.json";
 import type { CrossCheckHistoryDTO, CrossCheckHistoryAvailabilityDTO, FileFindingRequest, FindingGroupFileRequest } from "./apiTypes";
+import type { EvalListItem, EvalView } from "./apiTypes";
+import evalListItemFull from "../../../fixtures/api-contract/eval_list_item.full.json";
+import evalListItemZero from "../../../fixtures/api-contract/eval_list_item.zero.json";
+import evalViewFull from "../../../fixtures/api-contract/eval_view.full.json";
+import evalViewZero from "../../../fixtures/api-contract/eval_view.zero.json";
 import crossHistoryFull from "../../../fixtures/api-contract/cross_check_history.full.json";
 import crossHistoryZero from "../../../fixtures/api-contract/cross_check_history.zero.json";
 import crossAvailabilityFull from "../../../fixtures/api-contract/cross_check_history_availability.full.json";
@@ -2258,6 +2263,10 @@ const dtos: { stem: string; nullable: boolean }[] = [
   { stem: "reset_link_preview", nullable: false },
   { stem: "reset_link_preview_request", nullable: false },
   { stem: "reset_link_redeem_request", nullable: false },
+  // PRD #4814: the eval list row is all-scalar (failure_reason is omitempty); the frozen view's
+  // estimated_spend_usd is a present-as-null pointer in zero.json.
+  { stem: "eval_list_item", nullable: false },
+  { stem: "eval_view", nullable: true },
 ];
 
 describe("account reset link contract (PRD #3989)", () => {
@@ -3395,4 +3404,47 @@ it("issue keys are optional on every payload that names an issue and ride the ru
   expect(runSummaryItemFull.issue_key).toBe("x");
   expect(scheduleFull.issue_key).toBe("x");
   expect(findingFull.filed_issue_key).toBe("x");
+});
+
+// ── Evals (PRD #4814): the owner list row and the frozen view ──
+// `Widen` ignores enum narrowing (status is a union in TS and a bare string on the wire) and keeps
+// nullability, optionality and kind. The two key-set checks fail on a field the TS type lacks or
+// invents; the zero/full assignments fail on a nullability or kind mismatch.
+describe("eval contract (PRD #4814)", () => {
+  const _listMissing: never = null as unknown as Exclude<keyof EvalListItem, keyof typeof evalListItemFull>;
+  const _listExtra: never = null as unknown as Exclude<keyof typeof evalListItemFull, keyof EvalListItem>;
+  const _listZero: ZeroOf<EvalListItem> = evalListItemZero;
+  const _listFull: Widen<EvalListItem> = evalListItemFull;
+  const _viewMissing: never = null as unknown as Exclude<keyof EvalView, keyof typeof evalViewFull>;
+  const _viewExtra: never = null as unknown as Exclude<keyof typeof evalViewFull, keyof EvalView>;
+  const _viewZero: ZeroOf<EvalView> = evalViewZero;
+  const _viewFull: Widen<EvalView> = evalViewFull;
+  void [_listMissing, _listExtra, _listZero, _listFull, _viewMissing, _viewExtra, _viewZero, _viewFull];
+
+  it("carries the frozen repo_id and issue_iid on both shapes", () => {
+    for (const fixture of [evalListItemFull, evalListItemZero, evalViewFull, evalViewZero]) {
+      expect(fixture).toHaveProperty("repo_id");
+      expect(fixture).toHaveProperty("issue_iid");
+    }
+  });
+
+  it("pins the nested key sets the pages read", () => {
+    expect(Object.keys(evalViewFull.trials[0]).sort()).toEqual(
+      [
+        "holdout", "model_verdict", "joined_verdict", "disagree", "id", "candidate", "ordinal", "run_id", "status",
+        "failure_reason", "queue_ms", "active_ms", "elapsed_ms", "limit_wait_count", "cost_status", "cost_usd",
+        "patch_size",
+      ].sort(),
+    );
+    // The expected checks of a disclosure ride expected_check_pairs, not expected_checks.
+    expect(evalViewFull.admission_summary.publication.expected_check_pairs).toEqual([{ app_id: 1, name: "x" }]);
+    expect(evalViewFull.admission_summary.publication).not.toHaveProperty("expected_checks");
+    // A reviewer names its provider `provider`; a candidate names it `provider_id`.
+    expect(evalViewFull.admission_summary.grading.lead_reviewer).toHaveProperty("provider");
+    expect(evalViewFull.admission_summary.candidates[0]).toHaveProperty("provider_id");
+    // An unknown estimate is a present null, and an omitted failure_reason stays absent.
+    expect(evalViewZero.admission_summary.estimated_spend_usd).toBeNull();
+    expect(evalViewZero).not.toHaveProperty("trials");
+    expect(evalListItemZero).not.toHaveProperty("failure_reason");
+  });
 });

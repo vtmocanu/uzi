@@ -1,0 +1,811 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import type { EvalCreateRequest, EvalView } from "../lib/apiTypes";
+import { ApiError } from "../lib/apiError";
+import { mockApi } from "./mockApi";
+import { evalMockControls as ctl } from "./mockApi/evals";
+import { state } from "./store";
+
+// Behaviour of the in-memory eval server (PRD #4814) through its public surface, the same methods
+// the pages call. Every refusal is asserted by its reason code, the contract the pages key on.
+
+const IMAGE_A = `sha256:${"a".repeat(64)}`;
+const IMAGE_UNLISTED = `sha256:${"c".repeat(64)}`;
+const ALL_CONSENT = { confirm_grading: true, confirm_cross_grading: true, confirm_pairwise_grading: true };
+
+let key = 0;
+function createBody(over: Partial<EvalCreateRequest> = {}): EvalCreateRequest {
+  key += 1;
+  return {
+    repo_id: "repo-uzi",
+    issue_iid: 100 + key,
+    idempotency_key: `key-${key}`,
+    candidates: [
+      { label: "a", harness: "claude", model: "claude-opus-4-7", trials: 2 },
+      { label: "b", harness: "codex", model: "gpt-5.5", trials: 2 },
+    ],
+    lead_reviewer: { harness: "claude", model: "claude-opus-4-7" },
+    ...over,
+  };
+}
+
+async function refusal(promise: Promise<unknown>): Promise<ApiError> {
+  const err = await promise.then(
+    () => null,
+    (e: unknown) => e,
+  );
+  expect(err).toBeInstanceOf(ApiError);
+  return err as ApiError;
+}
+
+async function expectReason(promise: Promise<unknown>, status: number, reason: string): Promise<ApiError> {
+  const err = await refusal(promise);
+  expect({ status: err.status, reason: (err.body as { reason?: string } | null)?.reason }).toEqual({ status, reason });
+  return err;
+}
+
+const manifest = (image = IMAGE_A, extra: Record<string, unknown> = {}) =>
+  new File([JSON.stringify({ version: 1, image_digest: image, ...extra })], "holdout.json", { type: "application/json" });
+
+async function draft(over: Partial<EvalCreateRequest> = {}): Promise<EvalView> {
+  return mockApi.createEval(createBody(over));
+}
+
+const confirmAt = (v: EvalView, over = {}) => mockApi.confirmEval(v.id, { revision: v.revision, ...ALL_CONSENT, ...over });
+
+beforeEach(() => {
+  ctl.reset("fixtures");
+});
+
+describe("seeded fixtures", () => {
+  it("seeds one active eval plus every terminal status, and hides the foreign eval from the list", async () => {
+    const page = await mockApi.listEvals();
+    expect(page.evals.map((e) => e.status).sort()).toEqual(["cancelled", "completed", "failed", "running"]);
+    expect(page.evals.map((e) => e.id)).not.toContain("eval-foreign");
+    expect(page.evals.map((e) => e.id)).toContain("eval-running");
+    expect(page.evals.every((e) => ["repo-uzi", "repo-atlas"].includes(e.repo_id) && e.issue_iid > 0)).toBe(true);
+    expect(page.next_cursor).toBeUndefined();
+  });
+
+  it("leaves room under the two-active cap, so the mock build can create a draft", async () => {
+    const created = await draft();
+    expect(created.status).toBe("draft");
+  });
+
+  it("answers a foreign id exactly like an unknown id on every owner route", async () => {
+    const calls: [string, (id: string) => Promise<unknown>][] = [
+      ["get", (id) => mockApi.getEval(id)],
+      ["confirm", (id) => mockApi.confirmEval(id, { revision: 2, ...ALL_CONSENT })],
+      ["cancel", (id) => mockApi.cancelEval(id)],
+      ["delete", (id) => mockApi.deleteEval(id)],
+      ["holdout get", (id) => mockApi.getEvalHoldout(id)],
+      ["holdout put", (id) => mockApi.putEvalHoldout(id, manifest())],
+      ["holdout verify", (id) => mockApi.verifyEvalHoldout(id)],
+    ];
+    ctl.setHoldoutsEnabled(true);
+    for (const [name, call] of calls) {
+      const foreign = await refusal(call("eval-foreign"));
+      const unknown = await refusal(call("00000000-0000-4000-8000-00000000dead"));
+      expect([name, foreign.status, foreign.message, foreign.body]).toEqual([name, 404, unknown.message, unknown.body]);
+      expect(foreign.body).toEqual({ error: "eval resource not found", reason: "eval_resource_not_found" });
+    }
+  });
+
+  it("requires a session", async () => {
+    const session = state.session;
+    state.session = null;
+    try {
+      await expect(mockApi.listEvals()).rejects.toMatchObject({ status: 401 });
+    } finally {
+      state.session = session;
+    }
+  });
+
+  it("honours an aborted signal on reads", async () => {
+    const ctrl = new AbortController();
+    ctrl.abort();
+    await expect(mockApi.listEvals(undefined, ctrl.signal)).rejects.toMatchObject({ name: "AbortError" });
+    await expect(mockApi.getEval("eval-running", ctrl.signal)).rejects.toMatchObject({ name: "AbortError" });
+    const mid = new AbortController();
+    const pending = mockApi.getEval("eval-running", mid.signal);
+    mid.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  });
+});
+
+describe("list", () => {
+  it("pages 50 at a time, newest first, with an opaque cursor", async () => {
+    ctl.reset("empty");
+    ctl.seedCompleted(120);
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    const sizes: number[] = [];
+    do {
+      const page = await mockApi.listEvals(cursor);
+      sizes.push(page.evals.length);
+      seen.push(...page.evals.map((e) => e.id));
+      const stamps = page.evals.map((e) => e.created_at);
+      expect([...stamps].sort().reverse()).toEqual(stamps);
+      cursor = page.next_cursor;
+    } while (cursor);
+    expect(sizes).toEqual([50, 50, 20]);
+    expect(new Set(seen).size).toBe(120);
+  });
+
+  it("refuses a malformed cursor", async () => {
+    await expectReason(mockApi.listEvals("not a cursor!"), 400, "invalid_eval_request");
+  });
+});
+
+describe("create", () => {
+  beforeEach(() => ctl.reset("empty"));
+
+  it("inserts every trial row as not_started with no run, at revision 1", async () => {
+    const view = await draft();
+    expect(view).toMatchObject({ status: "draft", revision: 1, repo_id: "repo-uzi" });
+    expect(view.trials?.map((t) => `${t.candidate}${t.ordinal}`)).toEqual(["a1", "b1", "a2", "b2"]);
+    expect(view.trials?.every((t) => t.status === "not_started" && t.run_id === undefined)).toBe(true);
+    expect(view.admission_summary).toMatchObject({
+      max_trials: 4,
+      trial_wall_seconds: 3600,
+      has_repo_env: false,
+      grading: { endpoint: "https://api.anthropic.com", max_runs: 4, max_pairwise_runs: 4, rubric_version: 1 },
+    });
+    expect(view.admission_summary.issue_digest).toMatch(/^[0-9a-f]{64}$/);
+    expect(view.admission_summary.base_sha).toMatch(/^[0-9a-f]{40}$/);
+    expect(view.admission_summary.grading?.cross_endpoint).toBeUndefined();
+    // The draft is readable and listed.
+    expect(await mockApi.getEval(view.id)).toEqual(view);
+    expect((await mockApi.listEvals()).evals.map((e) => e.id)).toEqual([view.id]);
+  });
+
+  it("discloses both grading endpoints and doubles the runs with a cross reviewer", async () => {
+    const view = await draft({ cross_reviewer: { harness: "", model: "gpt-5.5" } });
+    expect(view.admission_summary.grading).toMatchObject({
+      endpoint: "https://api.anthropic.com",
+      cross_endpoint: "https://api.openai.com",
+      cross_reviewer: { harness: "codex", model: "gpt-5.5" },
+      max_runs: 8,
+      max_pairwise_runs: 8,
+    });
+  });
+
+  it("reports an unknown estimate as null for an organization-funded provider", async () => {
+    const view = await draft({
+      candidates: [
+        { label: "a", harness: "claude", model: "claude-opus-4-7", trials: 1, provider_id: "prov-1" },
+        { label: "b", harness: "codex", model: "gpt-5.5", trials: 1 },
+      ],
+    });
+    expect(view.admission_summary.estimated_spend_usd).toBeNull();
+    expect((await draft()).admission_summary.estimated_spend_usd).toEqual(expect.any(Number));
+  });
+
+  it.each([
+    ["a missing lead reviewer", { lead_reviewer: undefined }],
+    ["one candidate", { candidates: [{ label: "a", harness: "claude", model: "m", trials: 2 }] }],
+    ["a trial count of 0", { candidates: [{ label: "a", harness: "claude", model: "m", trials: 0 }, { label: "b", harness: "codex", model: "m", trials: 1 }] }],
+    ["a trial count of 4", { candidates: [{ label: "a", harness: "claude", model: "m", trials: 4 }, { label: "b", harness: "codex", model: "m", trials: 1 }] }],
+    ["duplicate labels", { candidates: [{ label: "a", harness: "claude", model: "m", trials: 1 }, { label: "a", harness: "codex", model: "m", trials: 1 }] }],
+    ["an unknown label", { candidates: [{ label: "c", harness: "claude", model: "m", trials: 1 }, { label: "b", harness: "codex", model: "m", trials: 1 }] }],
+    ["an inherit reviewer model", { lead_reviewer: { harness: "claude", model: "inherit" } }],
+    ["a cross reviewer on the lead's harness", { cross_reviewer: { harness: "claude", model: "m" } }],
+    ["a bad publish value", { publish: "remote" as never }],
+    ["a short base sha", { base_sha: "abc123" }],
+    ["a blank idempotency key", { idempotency_key: "  " }],
+    ["a negative spend threshold", { spend_threshold_usd: -1 }],
+  ])("refuses %s as invalid_eval_request", async (_name, over) => {
+    await expectReason(mockApi.createEval(createBody(over as Partial<EvalCreateRequest>)), 400, "invalid_eval_request");
+  });
+
+  it("answers an unknown repo 404 and a closed issue 409", async () => {
+    await expectReason(mockApi.createEval(createBody({ repo_id: "repo-nope" })), 404, "eval_resource_not_found");
+    ctl.setIssueClosed("repo-uzi", 777);
+    await expectReason(mockApi.createEval(createBody({ issue_iid: 777 })), 409, "issue_not_open");
+  });
+
+  it("replays the same key and body to the same eval, even once it is no longer a draft", async () => {
+    const body = createBody();
+    const first = await mockApi.createEval(body);
+    expect((await mockApi.createEval({ ...body })).id).toBe(first.id);
+    await confirmAt(first);
+    const replay = await mockApi.createEval({ ...body });
+    expect(replay.id).toBe(first.id);
+    expect(replay.status).toBe("running");
+    expect(await mockApi.listEvals().then((p) => p.evals.length)).toBe(1);
+  });
+
+  it("refuses the same key with a different body", async () => {
+    const body = createBody();
+    await mockApi.createEval(body);
+    await expectReason(mockApi.createEval({ ...body, issue_iid: body.issue_iid + 1 }), 409, "eval_idempotency_conflict");
+    await expectReason(
+      mockApi.createEval({ ...body, candidates: [{ ...body.candidates[0], trials: 3 }, body.candidates[1]] }),
+      409,
+      "eval_idempotency_conflict",
+    );
+  });
+
+  it("refuses a third non-terminal eval until one finishes", async () => {
+    const one = await draft();
+    await draft();
+    const err = await expectReason(mockApi.createEval(createBody()), 400, "invalid_eval_request");
+    expect(err.message).toBe("invalid_eval_request: owner already has two non-terminal evals");
+    await mockApi.cancelEval(one.id);
+    await expect(draft()).resolves.toMatchObject({ status: "draft" });
+  });
+});
+
+describe("publication resolution", () => {
+  beforeEach(() => ctl.reset("empty"));
+
+  it("lets the repository policy decide when publish is omitted", async () => {
+    const open = await draft({ repo_id: "repo-uzi" });
+    expect(open.admission_summary.publication).toMatchObject({
+      mode: "draft_pr",
+      repository: "vtmocanu/uzi",
+      max_drafts: 4,
+      target_ref: "refs/heads/main",
+      implicit_base: true,
+      policy_revision: 0,
+    });
+    expect(open.admission_summary.publication?.reason).toBeUndefined();
+    const optedOut = await draft({ repo_id: "repo-atlas" });
+    expect(optedOut.admission_summary.publication).toMatchObject({
+      mode: "local",
+      reason: "repository_opted_out",
+      policy_revision: 2,
+      max_drafts: 0,
+    });
+  });
+
+  it("honours an explicit local request, and an explicit draft-pr over an opted-out repo", async () => {
+    const local = await draft({ repo_id: "repo-uzi", publish: "local" });
+    expect(local.admission_summary.publication).toMatchObject({ mode: "local", reason: "local_requested" });
+    const forced = await draft({ repo_id: "repo-atlas", publish: "draft-pr", base_sha: "b".repeat(40) });
+    expect(forced.admission_summary.publication).toMatchObject({
+      mode: "draft_pr",
+      base_sha: "b".repeat(40),
+      implicit_base: false,
+      expected_check_pairs: [{ app_id: 15368, name: "build" }],
+    });
+    expect(forced.admission_summary.base_sha).toBe("b".repeat(40));
+  });
+});
+
+describe("confirm", () => {
+  beforeEach(() => ctl.reset("empty"));
+
+  it("refuses a stale revision first: nothing is admitted and the draft stays a draft", async () => {
+    const view = await draft();
+    // Everything else is also wrong: no consent, a closed issue and a pending teardown.
+    ctl.setIssueClosed(view.repo_id, view.issue_iid);
+    ctl.setTeardownPending(view.id);
+    const err = await expectReason(
+      mockApi.confirmEval(view.id, { revision: view.revision + 1, confirm_grading: false, confirm_cross_grading: false }),
+      409,
+      "eval_revision_conflict",
+    );
+    expect(err.body).toEqual({ error: "eval revision no longer matches", reason: "eval_revision_conflict" });
+    const after = await mockApi.getEval(view.id);
+    expect(after.status).toBe("draft");
+    expect(after.revision).toBe(view.revision);
+    expect(after.trials?.every((t) => t.run_id === undefined && t.status === "not_started")).toBe(true);
+  });
+
+  it("checks teardown, then the issue, before consent", async () => {
+    const view = await draft();
+    ctl.setTeardownPending(view.id);
+    ctl.setIssueClosed(view.repo_id, view.issue_iid);
+    const noConsent = { revision: view.revision, confirm_grading: false, confirm_cross_grading: false };
+    await expectReason(mockApi.confirmEval(view.id, noConsent), 409, "holdout_teardown_pending");
+    ctl.setTeardownPending(view.id, false);
+    await expectReason(mockApi.confirmEval(view.id, noConsent), 409, "issue_not_open");
+    ctl.setIssueClosed(view.repo_id, view.issue_iid, false);
+    await expectReason(mockApi.confirmEval(view.id, noConsent), 400, "invalid_eval_request");
+  });
+
+  it("requires each grading consent the draft discloses", async () => {
+    const view = await draft({ cross_reviewer: { harness: "codex", model: "gpt-5.5" } });
+    const at = (consent: object) => mockApi.confirmEval(view.id, { revision: view.revision, ...consent } as never);
+    const missing = await expectReason(
+      at({ confirm_grading: false, confirm_cross_grading: true, confirm_pairwise_grading: true }),
+      400,
+      "invalid_eval_request",
+    );
+    expect(missing.message).toContain("confirm_grading is required");
+    expect((await refusal(at({ confirm_grading: true, confirm_cross_grading: false, confirm_pairwise_grading: true }))).message).toContain(
+      "confirm_cross_grading is required",
+    );
+    expect((await refusal(at({ confirm_grading: true, confirm_cross_grading: true, confirm_pairwise_grading: false }))).message).toContain(
+      "confirm_pairwise_grading is required",
+    );
+    expect((await mockApi.getEval(view.id)).status).toBe("draft");
+    await expect(at({ confirm_grading: true, confirm_cross_grading: true, confirm_pairwise_grading: true })).resolves.toMatchObject({
+      status: "running",
+    });
+  });
+
+  it("starts the eval and admits exactly one trial: the first by ordinal then label", async () => {
+    const view = await draft();
+    const running = await confirmAt(view);
+    expect(running.status).toBe("running");
+    expect(running.revision).toBe(view.revision);
+    const started = running.trials?.filter((t) => t.run_id !== undefined) ?? [];
+    expect(started.map((t) => `${t.candidate}${t.ordinal}`)).toEqual(["a1"]);
+    expect(started[0].status).toBe("running");
+    expect(running.trials?.filter((t) => t.status === "not_started")).toHaveLength(3);
+  });
+
+  it("returns an already-confirmed eval unchanged", async () => {
+    const view = await draft();
+    const running = await confirmAt(view);
+    expect(await confirmAt(running)).toEqual(running);
+  });
+
+  it("answers 409 with the refreshed draft when the draft-PR base moved, then confirms at the new revision", async () => {
+    const view = await draft();
+    ctl.changeDraftPrTarget(view.id, { baseSha: "d".repeat(40) });
+    const err = await refusal(confirmAt(view));
+    expect(err.status).toBe(409);
+    const body = err.body as EvalView & { error: string; reason?: string };
+    expect(body.error).toMatch(/publication admission changed/);
+    expect(body.reason).toBeUndefined();
+    expect(body).toMatchObject({ id: view.id, status: "draft", revision: view.revision + 1 });
+    expect(body.admission_summary.base_sha).toBe("d".repeat(40));
+    expect(body.admission_summary.publication?.base_sha).toBe("d".repeat(40));
+    expect(body.trials?.every((t) => t.run_id === undefined)).toBe(true);
+    expect((await mockApi.getEval(view.id)).revision).toBe(view.revision + 1);
+    // The old revision is now stale; the refreshed one confirms.
+    await expectReason(confirmAt(view), 409, "eval_revision_conflict");
+    await expect(confirmAt(body)).resolves.toMatchObject({ status: "running" });
+  });
+
+  it("refreshes for a moved target ref without touching the base", async () => {
+    const view = await draft();
+    ctl.changeDraftPrTarget(view.id, { targetRef: "refs/heads/release" });
+    const err = await refusal(confirmAt(view));
+    const body = err.body as EvalView;
+    expect(body.revision).toBe(view.revision + 1);
+    expect(body.admission_summary.publication?.target_ref).toBe("refs/heads/release");
+    expect(body.admission_summary.base_sha).toBe(view.admission_summary.base_sha);
+  });
+
+  it("refreshes when the repository's publication policy changed after the draft", async () => {
+    const view = await draft({ repo_id: "repo-uzi" });
+    const policy = await mockApi.getEvalPublicationPolicy("repo-uzi");
+    await mockApi.putEvalPublicationPolicy("repo-uzi", { revision: policy.revision, draft_pr_enabled: false });
+    const err = await refusal(confirmAt(view));
+    const body = err.body as EvalView;
+    expect(err.status).toBe(409);
+    expect(body.admission_summary.publication).toMatchObject({ mode: "local", reason: "repository_opted_out", policy_revision: 1 });
+  });
+});
+
+describe("serial trial admission", () => {
+  beforeEach(() => ctl.reset("empty"));
+
+  it("admits the next trial only once the previous run finished and its usage settled", async () => {
+    const view = await draft();
+    await confirmAt(view);
+    const admitted = async () =>
+      ((await mockApi.getEval(view.id)).trials ?? []).filter((t) => t.run_id !== undefined).map((t) => `${t.candidate}${t.ordinal}`);
+
+    ctl.tick(view.id);
+    expect(await admitted()).toEqual(["a1"]);
+
+    ctl.finishTrialRun(view.id, "a", 1);
+    ctl.tick(view.id);
+    expect(await admitted()).toEqual(["a1"]); // run is terminal but its usage is not final
+
+    ctl.finalizeUsage(view.id, "a", 1);
+    ctl.tick(view.id);
+    expect(await admitted()).toEqual(["a1", "b1"]);
+
+    // The failed trial's run is terminal too; its usage still gates the next admission.
+    ctl.finishTrialRun(view.id, "b", 1, "failed");
+    ctl.tick(view.id);
+    expect(await admitted()).toEqual(["a1", "b1"]);
+    ctl.finalizeUsage(view.id, "b", 1, { costUsd: 0.5 });
+    for (const [label, ordinal] of [["a", 2], ["b", 2]] as const) {
+      ctl.tick(view.id);
+      ctl.finishTrialRun(view.id, label, ordinal);
+      ctl.finalizeUsage(view.id, label, ordinal);
+    }
+    expect(await admitted()).toEqual(["a1", "b1", "a2", "b2"]);
+    expect((await mockApi.getEval(view.id)).status).toBe("running");
+    ctl.tick(view.id);
+    const done = await mockApi.getEval(view.id);
+    expect(done.status).toBe("completed");
+    expect(done.finished_at).toBeTruthy();
+    const b1 = done.trials?.find((t) => t.candidate === "b" && t.ordinal === 1);
+    expect(b1).toMatchObject({ status: "failed", failure_reason: "eval_trial_failed", cost_usd: 0.5 });
+  });
+
+  it("does nothing for an eval that is not running", async () => {
+    const view = await draft();
+    ctl.tick(view.id);
+    expect((await mockApi.getEval(view.id)).trials?.some((t) => t.run_id !== undefined)).toBe(false);
+  });
+});
+
+describe("cancel and delete", () => {
+  beforeEach(() => ctl.reset("fixtures"));
+
+  it("cancels a draft and a running eval, and refuses a terminal one", async () => {
+    const created = await draft();
+    for (const id of [created.id, "eval-running"]) {
+      const view = await mockApi.cancelEval(id);
+      expect(view.status).toBe("cancelled");
+      expect(view.finished_at).toBeTruthy();
+    }
+    for (const id of ["eval-completed", "eval-cancelled", "eval-failed"]) {
+      await expectReason(mockApi.cancelEval(id), 409, "eval_state_conflict");
+    }
+    const running = await mockApi.getEval("eval-running");
+    expect(running.trials?.find((t) => t.run_id)?.status).toBe("cancelled");
+    expect(running.trials?.filter((t) => t.status === "not_started").every((t) => t.failure_reason === "cancelled")).toBe(true);
+  });
+
+  it("deletes a draft or a terminal eval and refuses an active one", async () => {
+    await expectReason(mockApi.deleteEval("eval-running"), 409, "eval_state_conflict");
+    const created = await draft();
+    for (const id of [created.id, "eval-completed", "eval-cancelled", "eval-failed"]) {
+      await expect(mockApi.deleteEval(id)).resolves.toBeUndefined();
+      await expectReason(mockApi.getEval(id), 404, "eval_resource_not_found");
+    }
+  });
+
+  it("refuses deletion while holdout teardown is pending, then allows it", async () => {
+    const { id } = await draft();
+    ctl.setTeardownPending(id);
+    await expectReason(mockApi.deleteEval(id), 409, "holdout_teardown_pending");
+    expect((await mockApi.getEval(id)).status).toBe("draft");
+    ctl.setTeardownPending(id, false);
+    await expect(mockApi.deleteEval(id)).resolves.toBeUndefined();
+  });
+});
+
+describe("holdout", () => {
+  beforeEach(() => ctl.reset("empty"));
+
+  it("refuses upload, verify and confirm of an attached holdout while holdouts are disabled", async () => {
+    const view = await draft();
+    await expectReason(mockApi.putEvalHoldout(view.id, manifest()), 503, "holdouts_disabled");
+    await expectReason(mockApi.verifyEvalHoldout(view.id), 503, "holdouts_disabled");
+    await expectReason(mockApi.getEvalHoldout(view.id), 404, "eval_resource_not_found");
+    // An unattached draft confirms normally while holdouts are disabled.
+    await expect(confirmAt(view)).resolves.toMatchObject({ status: "running" });
+  });
+
+  it("blocks a draft that already has a holdout when holdouts are then disabled", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const view = await draft();
+    const put = await mockApi.putEvalHoldout(view.id, manifest());
+    ctl.setHoldoutsEnabled(false);
+    // Existing evidence stays readable.
+    await expect(mockApi.getEvalHoldout(view.id)).resolves.toMatchObject({ verification: "unverified", version: 1 });
+    await expectReason(confirmAt({ ...view, revision: put.revision }), 409, "holdouts_disabled");
+  });
+
+  it("attaches a bundle: new version, revision bump, unverified metadata, never the bundle", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const view = await draft();
+    const put = await mockApi.putEvalHoldout(view.id, manifest(IMAGE_A, { assertion: "pkg.Test" }));
+    expect(put).toMatchObject({
+      version: 1,
+      revision: view.revision + 1,
+      image_digest: IMAGE_A,
+      base_sha: view.admission_summary.base_sha,
+      verification: "unverified",
+    });
+    expect(put.bundle_digest).toMatch(/^[0-9a-f]{64}$/);
+    expect(put.attempt_id).toBeUndefined();
+    expect(JSON.stringify(put)).not.toContain("assertion");
+    expect(await mockApi.getEvalHoldout(view.id)).toEqual(put);
+    expect((await mockApi.getEval(view.id)).revision).toBe(put.revision);
+
+    const replaced = await mockApi.putEvalHoldout(view.id, manifest(IMAGE_A, { assertion: "pkg.Other" }));
+    expect(replaced).toMatchObject({ version: 2, revision: put.revision + 1 });
+    expect(replaced.bundle_digest).not.toBe(put.bundle_digest);
+  });
+
+  it("refuses a bad manifest, an oversize file and an image that is not approved", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const view = await draft();
+    await expectReason(mockApi.putEvalHoldout(view.id, new File(["{nope"], "h.json")), 400, "holdout_invalid_json");
+    await expectReason(mockApi.putEvalHoldout(view.id, manifest("sha256:short")), 400, "holdout_invalid_image_digest");
+    await expectReason(
+      mockApi.putEvalHoldout(view.id, new File([new Uint8Array(2 * 1024 * 1024 + 1)], "big.json")),
+      413,
+      "holdout_too_large",
+    );
+    await expectReason(mockApi.putEvalHoldout(view.id, manifest(IMAGE_UNLISTED)), 409, "holdout_image_not_allowed");
+    expect((await mockApi.getEval(view.id)).revision).toBe(view.revision);
+  });
+
+  it("allows holdout writes only on a draft", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const view = await draft();
+    await confirmAt(view);
+    await expectReason(mockApi.putEvalHoldout(view.id, manifest()), 409, "eval_state_conflict");
+    await expectReason(mockApi.verifyEvalHoldout(view.id), 409, "eval_state_conflict");
+    ctl.setTeardownPending(view.id);
+  });
+
+  it("refuses verification when hosting is off, before the holdout is looked up", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const view = await draft();
+    await mockApi.putEvalHoldout(view.id, manifest());
+    ctl.setHostingEnabled(false);
+    await expectReason(mockApi.verifyEvalHoldout(view.id), 503, "holdout_verifier_unavailable");
+    ctl.setHostingEnabled(true);
+    await expect(mockApi.verifyEvalHoldout(view.id)).resolves.toMatchObject({ verification: "pending" });
+  });
+
+  it("starts a pending attempt without a revision bump, reuses it, and follows it by id", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const view = await draft();
+    const put = await mockApi.putEvalHoldout(view.id, manifest());
+    const verify = await mockApi.verifyEvalHoldout(view.id);
+    expect(verify).toMatchObject({ verification: "pending", revision: put.revision, version: 1 });
+    expect(verify.attempt_id).toMatch(/^[0-9a-f-]{36}$/);
+    expect((await mockApi.getEval(view.id)).revision).toBe(put.revision);
+    expect(await mockApi.verifyEvalHoldout(view.id)).toEqual(verify);
+
+    expect(await mockApi.getEvalHoldout(view.id)).toMatchObject({ attempt_id: verify.attempt_id, verification: "pending" });
+    expect(await mockApi.getEvalHoldout(view.id, verify.attempt_id)).toEqual(await mockApi.getEvalHoldout(view.id));
+
+    ctl.completeVerification(view.id, "red", "x");
+    expect(await mockApi.getEvalHoldout(view.id, verify.attempt_id)).toMatchObject({
+      verification: "red",
+      reason: "x",
+      elapsed_ms: 12000,
+      revision: put.revision,
+    });
+  });
+
+  it("answers ?attempt= 404 for an unknown, malformed, pruned or superseded attempt", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const view = await draft();
+    await mockApi.putEvalHoldout(view.id, manifest());
+    const verify = await mockApi.verifyEvalHoldout(view.id);
+    const attempt = verify.attempt_id as string;
+
+    await expectReason(mockApi.getEvalHoldout(view.id, "00000000-0000-4000-8000-000000000bad"), 404, "eval_resource_not_found");
+    const malformed = await refusal(mockApi.getEvalHoldout(view.id, "not-a-uuid"));
+    expect(malformed.status).toBe(400);
+
+    // SYNTHETIC: the attempt row vanishes with no revision change; the plain read falls back to unverified.
+    const revision = (await mockApi.getEval(view.id)).revision;
+    ctl.pruneAttemptSynthetic(view.id, attempt);
+    await expectReason(mockApi.getEvalHoldout(view.id, attempt), 404, "eval_resource_not_found");
+    expect((await mockApi.getEval(view.id)).revision).toBe(revision);
+    expect(await mockApi.getEvalHoldout(view.id)).toMatchObject({ verification: "unverified", version: 1 });
+
+    // A real supersession: a new bundle version makes the old version's attempts unreachable.
+    const second = await mockApi.verifyEvalHoldout(view.id);
+    await mockApi.putEvalHoldout(view.id, manifest(IMAGE_A, { n: 2 }));
+    await expectReason(mockApi.getEvalHoldout(view.id, second.attempt_id), 404, "eval_resource_not_found");
+  });
+
+  it("caps verification attempts per bundle version at three", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const view = await draft();
+    await mockApi.putEvalHoldout(view.id, manifest());
+    for (let i = 0; i < 3; i++) {
+      await mockApi.verifyEvalHoldout(view.id);
+      ctl.completeVerification(view.id, "green");
+    }
+    await expectReason(mockApi.verifyEvalHoldout(view.id), 409, "holdout_verification_attempts_exhausted");
+    // A replacement bundle starts a fresh count.
+    await mockApi.putEvalHoldout(view.id, manifest(IMAGE_A, { n: 2 }));
+    await expect(mockApi.verifyEvalHoldout(view.id)).resolves.toMatchObject({ verification: "pending" });
+  });
+
+  it("confirms only after a red receipt: pending and green do not authorize a start", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const view = await draft();
+    const put = await mockApi.putEvalHoldout(view.id, manifest());
+    const at = { ...view, revision: put.revision };
+    await expectReason(confirmAt(at), 409, "holdout_verification_required");
+
+    await mockApi.verifyEvalHoldout(view.id);
+    const err = await expectReason(confirmAt(at), 409, "holdout_verification_required");
+    expect(err.message).toMatch(/verify that the attached holdout fails/);
+    // The failed confirm and the verify request changed nothing.
+    expect((await mockApi.getEval(view.id)).revision).toBe(put.revision);
+
+    ctl.completeVerification(view.id, "green");
+    await expectReason(confirmAt(at), 409, "holdout_verification_required");
+    await mockApi.verifyEvalHoldout(view.id);
+    ctl.completeVerification(view.id, "ungradable", "timeout");
+    await expectReason(confirmAt(at), 409, "holdout_verification_required");
+
+    await mockApi.verifyEvalHoldout(view.id);
+    ctl.completeVerification(view.id, "red");
+    const running = await confirmAt(at);
+    expect(running.status).toBe("running");
+    expect(running.trials?.filter((t) => t.run_id !== undefined)).toHaveLength(1);
+  });
+
+  it("voids a red receipt when holdouts are toggled, and when the image is removed or re-added", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const view = await draft();
+    const put = await mockApi.putEvalHoldout(view.id, manifest());
+    const at = { ...view, revision: put.revision };
+    const verifyRed = async () => {
+      await mockApi.verifyEvalHoldout(view.id);
+      ctl.completeVerification(view.id, "red");
+    };
+
+    await verifyRed();
+    ctl.setHoldoutsEnabled(false);
+    await expectReason(confirmAt(at), 409, "holdouts_disabled");
+    ctl.setHoldoutsEnabled(true);
+    await expectReason(confirmAt(at), 409, "holdout_verification_required");
+
+    await verifyRed();
+    await mockApi.adminDeleteHoldoutImage(IMAGE_A);
+    await expectReason(confirmAt(at), 409, "holdout_image_not_allowed");
+    await mockApi.adminPutHoldoutImage(IMAGE_A);
+    await expectReason(confirmAt(at), 409, "holdout_verification_required");
+
+    await verifyRed();
+    await expect(confirmAt(at)).resolves.toMatchObject({ status: "running" });
+  });
+
+  it("voids the receipt and drops the bundle when the draft-PR base moves", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const view = await draft();
+    const put = await mockApi.putEvalHoldout(view.id, manifest());
+    await mockApi.verifyEvalHoldout(view.id);
+    ctl.completeVerification(view.id, "red");
+
+    ctl.changeDraftPrTarget(view.id, { baseSha: "e".repeat(40) });
+    const refreshed = (await refusal(confirmAt({ ...view, revision: put.revision }))).body as EvalView;
+    expect(refreshed.revision).toBe(put.revision + 1);
+
+    await expectReason(confirmAt(refreshed), 409, "holdout_reupload_required");
+    await expectReason(mockApi.verifyEvalHoldout(view.id), 409, "holdout_reupload_required");
+    // Uploading again binds the new base and bumps the revision once more.
+    const again = await mockApi.putEvalHoldout(view.id, manifest(IMAGE_A, { n: 2 }));
+    expect(again).toMatchObject({ base_sha: "e".repeat(40), revision: refreshed.revision + 1 });
+    await mockApi.verifyEvalHoldout(view.id);
+    ctl.completeVerification(view.id, "red");
+    await expect(mockApi.confirmEval(view.id, { revision: again.revision, ...ALL_CONSENT })).resolves.toMatchObject({ status: "running" });
+  });
+
+  it("moves the revision when another client uploads, so a confirm at the old revision conflicts", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const view = await draft();
+    ctl.putHoldoutFromAnotherClient(view.id);
+    expect((await mockApi.getEval(view.id)).revision).toBe(view.revision + 1);
+    await expectReason(confirmAt(view), 409, "eval_revision_conflict");
+    expect(await mockApi.getEvalHoldout(view.id)).toMatchObject({ version: 1, revision: view.revision + 1 });
+  });
+
+  it("refuses upload, verify and confirm while teardown is pending", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const view = await draft();
+    ctl.setTeardownPending(view.id);
+    await expectReason(mockApi.putEvalHoldout(view.id, manifest()), 409, "holdout_teardown_pending");
+    await expectReason(mockApi.verifyEvalHoldout(view.id), 409, "holdout_teardown_pending");
+    await expectReason(confirmAt(view), 409, "holdout_teardown_pending");
+  });
+});
+
+describe("publication policy", () => {
+  beforeEach(() => ctl.reset("fixtures"));
+
+  it("reads a default for a repo with no policy and 404s an unknown repo", async () => {
+    expect(await mockApi.getEvalPublicationPolicy("repo-uzi")).toEqual({
+      repo_id: "repo-uzi",
+      revision: 0,
+      draft_pr_enabled: true,
+      expected_checks: [],
+    });
+    expect(await mockApi.getEvalPublicationPolicy("repo-atlas")).toMatchObject({ revision: 2, draft_pr_enabled: false });
+    await expectReason(mockApi.getEvalPublicationPolicy("repo-nope"), 404, "eval_resource_not_found");
+  });
+
+  it("requires the matching revision, bumps it, and keeps, replaces or clears the checks", async () => {
+    const first = await mockApi.putEvalPublicationPolicy("repo-uzi", {
+      revision: 0,
+      draft_pr_enabled: false,
+      expected_checks: [{ app_id: 9, name: "z" }, { app_id: 2, name: "build" }],
+    });
+    expect(first).toEqual({
+      repo_id: "repo-uzi",
+      revision: 1,
+      draft_pr_enabled: false,
+      expected_checks: [{ app_id: 2, name: "build" }, { app_id: 9, name: "z" }],
+    });
+    await expectReason(
+      mockApi.putEvalPublicationPolicy("repo-uzi", { revision: 0, draft_pr_enabled: true }),
+      409,
+      "eval_publication_policy_conflict",
+    );
+    // Omitted checks are kept.
+    const kept = await mockApi.putEvalPublicationPolicy("repo-uzi", { revision: 1, draft_pr_enabled: true });
+    expect(kept).toMatchObject({ revision: 2, draft_pr_enabled: true, expected_checks: first.expected_checks });
+    // An empty list clears them.
+    const cleared = await mockApi.putEvalPublicationPolicy("repo-uzi", { revision: 2, draft_pr_enabled: true, expected_checks: [] });
+    expect(cleared).toMatchObject({ revision: 3, expected_checks: [] });
+    expect(await mockApi.getEvalPublicationPolicy("repo-uzi")).toEqual(cleared);
+  });
+
+  it("refuses more than 16 checks, duplicates and malformed checks", async () => {
+    const many = Array.from({ length: 17 }, (_, i) => ({ app_id: i + 1, name: "c" }));
+    await expectReason(mockApi.putEvalPublicationPolicy("repo-uzi", { revision: 0, draft_pr_enabled: true, expected_checks: many }), 400, "invalid_eval_request");
+    await expectReason(
+      mockApi.putEvalPublicationPolicy("repo-uzi", { revision: 0, draft_pr_enabled: true, expected_checks: [{ app_id: 1, name: "x" }, { app_id: 1, name: "x" }] }),
+      400,
+      "invalid_eval_request",
+    );
+    await expectReason(
+      mockApi.putEvalPublicationPolicy("repo-uzi", { revision: 0, draft_pr_enabled: true, expected_checks: [{ app_id: 0, name: "x" }] }),
+      400,
+      "invalid_eval_request",
+    );
+    await expectReason(
+      mockApi.putEvalPublicationPolicy("repo-uzi", { revision: 0, draft_pr_enabled: true, expected_checks: [{ app_id: 1, name: "  " }] }),
+      400,
+      "invalid_eval_request",
+    );
+    // Exactly 16 is allowed.
+    await expect(
+      mockApi.putEvalPublicationPolicy("repo-uzi", { revision: 0, draft_pr_enabled: true, expected_checks: many.slice(0, 16) }),
+    ).resolves.toMatchObject({ revision: 1 });
+  });
+
+  it("requires the revision and the enabled flag", async () => {
+    await expectReason(mockApi.putEvalPublicationPolicy("repo-uzi", {} as never), 400, "invalid_eval_request");
+  });
+});
+
+describe("admin holdout images", () => {
+  beforeEach(() => ctl.reset("fixtures"));
+
+  it("lists, adds and removes approved digests, idempotently", async () => {
+    const before = (await mockApi.adminListHoldoutImages()).digests;
+    expect(before.length).toBeGreaterThan(0);
+    expect([...before].sort()).toEqual(before);
+    expect(before).toContain(IMAGE_A);
+
+    await mockApi.adminPutHoldoutImage(IMAGE_UNLISTED);
+    await mockApi.adminPutHoldoutImage(IMAGE_UNLISTED);
+    expect((await mockApi.adminListHoldoutImages()).digests).toEqual([...before, IMAGE_UNLISTED].sort());
+
+    await mockApi.adminDeleteHoldoutImage(IMAGE_UNLISTED);
+    await mockApi.adminDeleteHoldoutImage(IMAGE_UNLISTED);
+    expect((await mockApi.adminListHoldoutImages()).digests).toEqual(before);
+  });
+
+  it("makes an owner's upload of a newly approved image succeed", async () => {
+    ctl.reset("empty");
+    ctl.setHoldoutsEnabled(true);
+    const view = await draft();
+    await expectReason(mockApi.putEvalHoldout(view.id, manifest(IMAGE_UNLISTED)), 409, "holdout_image_not_allowed");
+    await mockApi.adminPutHoldoutImage(IMAGE_UNLISTED);
+    await expect(mockApi.putEvalHoldout(view.id, manifest(IMAGE_UNLISTED))).resolves.toMatchObject({ image_digest: IMAGE_UNLISTED });
+  });
+
+  it("refuses a malformed digest", async () => {
+    await expectReason(mockApi.adminPutHoldoutImage("sha256:short"), 400, "invalid_eval_request");
+    await expectReason(mockApi.adminDeleteHoldoutImage("nope"), 400, "invalid_eval_request");
+  });
+
+  it("is admin-only", async () => {
+    const session = state.session;
+    try {
+      state.session = { ...session!, is_admin: false };
+      await expect(mockApi.adminListHoldoutImages()).rejects.toMatchObject({ status: 403 });
+      await expect(mockApi.adminPutHoldoutImage(IMAGE_UNLISTED)).rejects.toMatchObject({ status: 403 });
+      await expect(mockApi.adminDeleteHoldoutImage(IMAGE_A)).rejects.toMatchObject({ status: 403 });
+      state.session = null;
+      await expect(mockApi.adminListHoldoutImages()).rejects.toMatchObject({ status: 401 });
+    } finally {
+      state.session = session;
+    }
+  });
+});

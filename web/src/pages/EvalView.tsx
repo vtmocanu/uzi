@@ -1,0 +1,576 @@
+// /evals/:id (PRD #4814 M1): one eval's frozen configuration and its trials, polled while it runs.
+//
+// The route element remounts the page per id (EvalView keys EvalViewPage by it), so no state,
+// read or confirm dialog can carry over from one eval to the next. Every value is the server's
+// frozen admission summary rendered as text; nothing here recomputes it. A missing eval and
+// another owner's eval both answer 404 and render one generic "Eval unavailable" state that
+// echoes no server detail.
+//
+// Reading order follows the PRD's layout reference: identity and status, the two candidates side
+// by side, the trial table, then the limits, reviewers and publication the owner agreed to.
+
+import { useState, type ReactNode } from "react";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import { api } from "../lib/api";
+import type {
+  EvalAdmissionCandidate,
+  EvalAdmissionSummary,
+  EvalPublicationDisclosure,
+  EvalReviewer,
+  EvalTrial,
+  EvalView as EvalViewData,
+} from "../lib/apiTypes";
+import { evalReasonText } from "../lib/evalReasons";
+import { Alert, Button, Card, ListSkeleton, PageHeader } from "../components/ui";
+import { Modal } from "../components/Modal";
+import {
+  CandidateMark,
+  EvalStatusBadge,
+  humanReason,
+  isEvalSettled,
+  trialLabel,
+  TrialStatusBadge,
+  useRepoLabels,
+} from "./evals/evalParts";
+import { useEvalSnapshot } from "./evals/useEvalSnapshot";
+
+/** The frozen view shows at most six trial rows (two candidates, up to three trials each). */
+const MAX_TRIAL_ROWS = 6;
+
+const CANCELLABLE = new Set(["draft", "running", "grading"]);
+const DELETABLE = new Set(["draft", "completed", "cancelled", "failed"]);
+
+export function EvalView() {
+  const { id = "" } = useParams();
+  return <EvalViewPage key={id} id={id} />;
+}
+
+type Notice = { tone: "success" | "danger"; text: string };
+
+function reasonLine(err: unknown): string {
+  const text = evalReasonText(err);
+  return text.nextStep ? `${text.message} ${text.nextStep}` : text.message;
+}
+
+function EvalViewPage({ id }: { id: string }) {
+  const navigate = useNavigate();
+  const repoLabel = useRepoLabels();
+  const snap = useEvalSnapshot<EvalViewData>(id, {
+    fetcher: (evalId, signal) => api.getEval(evalId, signal),
+    idOf: (view) => view.id,
+    isSettled: isEvalSettled,
+  });
+  const [confirm, setConfirm] = useState<"cancel" | "delete" | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<Notice | null>(null);
+
+  if (snap.unavailable) return <Unavailable />;
+
+  const view = snap.view;
+  if (!view) {
+    return (
+      <div className="space-y-6">
+        <PageHeader title="Eval" backTo="/evals" backLabel="Evals" />
+        <ReconnectStatus reconnecting={snap.reconnecting} />
+        <ListSkeleton rows={4} />
+      </div>
+    );
+  }
+
+  const repo = repoLabel(view.repo_id);
+  const summary = view.admission_summary;
+
+  const cancel = () => {
+    setBusy(true);
+    api.cancelEval(view.id).then(
+      (next) => {
+        snap.applyView(next);
+        setNotice({ tone: "success", text: "Eval cancelled." });
+        setBusy(false);
+        setConfirm(null);
+      },
+      (err: unknown) => {
+        // A 409 eval_state_conflict means the eval moved on (it finished, or another client
+        // cancelled it): say so, then show its current state.
+        setNotice({ tone: "danger", text: reasonLine(err) });
+        snap.refresh();
+        setBusy(false);
+        setConfirm(null);
+      },
+    );
+  };
+
+  const remove = () => {
+    setBusy(true);
+    api.deleteEval(view.id).then(
+      () => navigate("/evals", { state: { evalDeleted: true } }),
+      (err: unknown) => {
+        // holdout_teardown_pending: the eval stays until cleanup is confirmed.
+        setNotice({ tone: "danger", text: reasonLine(err) });
+        snap.refresh();
+        setBusy(false);
+        setConfirm(null);
+      },
+    );
+  };
+
+  const canCancel = CANCELLABLE.has(view.status);
+  const canDelete = DELETABLE.has(view.status);
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        titleNode={
+          <div className="space-y-2">
+            <h1 className="text-xl font-semibold tracking-tight break-words">
+              <Link to="/evals" className="text-muted underline-offset-2 hover:text-fg hover:underline">
+                Evals
+              </Link>
+              <span className="text-faint">{" / "}</span>
+              {repo} · Issue #{view.issue_iid}
+            </h1>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted">
+              <EvalStatusBadge status={view.status} />
+              <span>Revision {view.revision}</span>
+              <ReconnectStatus reconnecting={snap.reconnecting} inline />
+            </div>
+          </div>
+        }
+        actions={
+          (canCancel || canDelete) && (
+            <>
+              {canCancel && (
+                <Button variant="secondary" onClick={() => { setNotice(null); setConfirm("cancel"); }}>
+                  Cancel eval
+                </Button>
+              )}
+              {canDelete && (
+                <Button variant="danger" onClick={() => { setNotice(null); setConfirm("delete"); }}>
+                  Delete eval
+                </Button>
+              )}
+            </>
+          )
+        }
+      />
+
+      {notice && <Alert tone={notice.tone} message={notice.text} />}
+      {view.failure_reason && (
+        <p className="text-sm text-danger">This eval failed: {humanReason(view.failure_reason)}.</p>
+      )}
+
+      {view.status === "draft" && <DraftReview />}
+
+      <FrozenIdentity view={view} repo={repo} />
+      <Candidates candidates={summary.candidates ?? (summary.candidate ? [summary.candidate] : [])} />
+      <Trials trials={view.trials ?? []} />
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <LimitsAndSpend summary={summary} />
+        <Reviewers summary={summary} />
+        {summary.publication && <Publication disclosure={summary.publication} />}
+      </div>
+
+      {confirm === "cancel" && (
+        <ConfirmDialog
+          title="Cancel this eval?"
+          body="Trials that are running stop, and no further trials start. A cancelled eval cannot be resumed."
+          keepLabel="Keep the eval"
+          actLabel={busy ? "Cancelling…" : "Cancel eval"}
+          busy={busy}
+          onKeep={() => setConfirm(null)}
+          onAct={cancel}
+        />
+      )}
+      {confirm === "delete" && (
+        <ConfirmDialog
+          title="Delete this eval?"
+          body="The eval, its frozen configuration and its trial rows leave your eval list. Runs it started stay in Runs. This cannot be undone."
+          keepLabel="Keep the eval"
+          actLabel={busy ? "Deleting…" : "Delete eval"}
+          busy={busy}
+          onKeep={() => setConfirm(null)}
+          onAct={remove}
+        />
+      )}
+    </div>
+  );
+}
+
+// One generic state for a missing id, a foreign id and a malformed id: it names no reason and
+// echoes nothing the server said.
+function Unavailable() {
+  return (
+    <div className="space-y-6">
+      <PageHeader title="Eval unavailable" backTo="/evals" backLabel="Evals" />
+      <div className="max-w-prose space-y-3 rounded-xl border border-dashed border-edge p-6 text-sm text-muted">
+        <p>This eval does not exist, or it is not yours to view.</p>
+        <Link to="/evals" className="inline-block font-medium text-brand underline-offset-2 hover:underline">
+          Back to Evals
+        </Link>
+      </div>
+    </div>
+  );
+}
+
+// The polite live region is always mounted, so the word is announced when it appears.
+function ReconnectStatus({ reconnecting, inline = false }: { reconnecting: boolean; inline?: boolean }) {
+  return (
+    <span role="status" aria-live="polite" className={inline ? "text-warn" : "block text-sm text-warn"}>
+      {reconnecting ? "Reconnecting…" : ""}
+    </span>
+  );
+}
+
+// Extension point for M2: the review-and-confirm controls for a draft mount here (consents,
+// the canonical admission summary at its current revision, confirm). M1 shows the frozen summary
+// below and points to the CLI for now.
+function DraftReview() {
+  return (
+    <section aria-labelledby="draft-review-heading" className="rounded-xl border border-brand/40 bg-brand/5 p-5">
+      <h2 id="draft-review-heading" className="text-sm font-semibold text-fg">
+        Waiting for your confirmation
+      </h2>
+      <p className="mt-1 max-w-prose text-sm text-muted">
+        No trial starts until you confirm this draft. Review the frozen configuration below. Confirming from the web
+        arrives with the create flow; until then, run <code className="font-mono text-fg">uzi eval confirm</code>.
+      </p>
+    </section>
+  );
+}
+
+function SectionHeading({ id, children }: { id: string; children: ReactNode }) {
+  return (
+    <h2 id={id} className="text-sm font-semibold text-fg">
+      {children}
+    </h2>
+  );
+}
+
+// A label/value grid. dt and dd stay siblings so a screen reader pairs them.
+function Facts({ rows }: { rows: [string, ReactNode][] }) {
+  return (
+    <dl className="grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-[max-content_1fr]">
+      {rows.map(([label, value]) => (
+        <div key={label} className="contents">
+          <dt className="text-muted">{label}</dt>
+          <dd className="-mt-2.5 min-w-0 break-words text-fg sm:mt-0">{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function Mono({ children }: { children: ReactNode }) {
+  return <code className="break-all font-mono text-[12.5px] text-fg">{children}</code>;
+}
+
+function FrozenIdentity({ view, repo }: { view: EvalViewData; repo: string }) {
+  const s = view.admission_summary;
+  return (
+    <Card>
+      <section aria-labelledby="frozen-heading" className="space-y-4">
+        <SectionHeading id="frozen-heading">Frozen source</SectionHeading>
+        <Facts
+          rows={[
+            ["Repository", repo],
+            [
+              "Issue",
+              <Link
+                key="issue"
+                to={`/repos/${encodeURIComponent(view.repo_id)}/issues/${view.issue_iid}`}
+                className="font-medium text-brand underline-offset-2 hover:underline"
+              >
+                #{view.issue_iid}
+              </Link>,
+            ],
+            ["Issue digest", <Mono key="digest">{s.issue_digest}</Mono>],
+            ["Base commit", <Mono key="base">{s.base_sha}</Mono>],
+            ["Status", <EvalStatusBadge key="status" status={view.status} />],
+            ["Revision", String(view.revision)],
+          ]}
+        />
+      </section>
+    </Card>
+  );
+}
+
+const HARNESS: Record<string, string> = { claude: "Claude", codex: "Codex" };
+const harnessName = (harness: string) => HARNESS[harness] ?? harness;
+
+function Candidates({ candidates }: { candidates: EvalAdmissionCandidate[] }) {
+  if (candidates.length === 0) return null;
+  return (
+    <section aria-labelledby="candidates-heading" className="space-y-3">
+      <SectionHeading id="candidates-heading">Candidates</SectionHeading>
+      <ul className="grid gap-4 sm:grid-cols-2">
+        {candidates.map((c) => (
+          <li key={c.label} className="rounded-xl border border-edge bg-surface p-5">
+            <div className="mb-4 flex items-center gap-3">
+              <CandidateMark label={c.label} size="lg" />
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-fg">Candidate {c.label.toUpperCase()}</h3>
+                <p className="text-xs text-muted">{c.trials === 1 ? "1 trial" : `${c.trials} trials`}</p>
+              </div>
+            </div>
+            <Facts
+              rows={[
+                ["Harness", harnessName(c.harness)],
+                ["Model", <Mono key="model">{c.model}</Mono>],
+                ["Effort", c.effort ?? "Default"],
+                ...(c.provider_id ? ([["Provider", <Mono key="provider">{c.provider_id}</Mono>]] as [string, ReactNode][]) : []),
+              ]}
+            />
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function Trials({ trials }: { trials: EvalTrial[] }) {
+  const rows = trials.slice(0, MAX_TRIAL_ROWS);
+  return (
+    <section aria-labelledby="trials-heading" className="space-y-3">
+      <SectionHeading id="trials-heading">Trials</SectionHeading>
+      {rows.length === 0 ? (
+        <p className="text-sm text-muted">No trial rows yet.</p>
+      ) : (
+        // Scrolls sideways on a narrow screen; the trial label column stays pinned so every row
+        // keeps its name. Focusable so a keyboard user can scroll it.
+        <div
+          role="region"
+          aria-label="Trial table"
+          tabIndex={0}
+          data-testid="trial-scroller"
+          className="overflow-x-auto rounded-xl border border-edge bg-surface"
+        >
+          <table className="w-full min-w-[34rem] text-left text-sm">
+            <thead>
+              <tr className="border-b border-edge text-[12.5px] text-muted">
+                <th scope="col" className="sticky left-0 z-10 w-px whitespace-nowrap border-r border-edge bg-surface px-4 py-3 font-medium">
+                  Trial
+                </th>
+                <th scope="col" className="px-4 py-3 font-medium">Status</th>
+                <th scope="col" className="px-4 py-3 font-medium">Reason</th>
+                <th scope="col" className="px-4 py-3 font-medium">Run</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-edge">
+              {rows.map((t) => {
+                const label = trialLabel(t);
+                return (
+                  <tr key={t.id}>
+                    <th
+                      scope="row"
+                      className="sticky left-0 z-10 w-px whitespace-nowrap border-r border-edge bg-surface px-4 py-3 font-semibold text-fg"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <CandidateMark label={t.candidate} />
+                        {label}
+                      </span>
+                    </th>
+                    <td className="px-4 py-3">
+                      <TrialStatusBadge status={t.status} />
+                    </td>
+                    <td className="px-4 py-3 text-muted">{t.failure_reason ? humanReason(t.failure_reason) : ""}</td>
+                    <td className="px-4 py-3">
+                      {t.run_id ? (
+                        <Link
+                          to={`/runs/${encodeURIComponent(t.run_id)}`}
+                          aria-label={`Open the run for trial ${label}`}
+                          className="font-medium text-brand underline-offset-2 hover:underline"
+                        >
+                          Open run
+                        </Link>
+                      ) : (
+                        <span className="text-faint">No run yet</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function formatWall(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "Not set";
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.round((seconds % 3600) / 60);
+  if (hours === 0) return minutes === 1 ? "1 minute" : `${minutes} minutes`;
+  const h = hours === 1 ? "1 hour" : `${hours} hours`;
+  if (minutes === 0) return h;
+  return `${h} ${minutes === 1 ? "1 minute" : `${minutes} minutes`}`;
+}
+
+const usd = (amount: number) =>
+  amount.toLocaleString(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+// null means a candidate has no cost history: the estimate is unknown, never zero.
+function spendText(amount: number | null): string {
+  return amount === null || !Number.isFinite(amount) ? "No estimate" : `≈ ${usd(amount)} (estimate)`;
+}
+
+function More({ summary, children }: { summary: string; children: ReactNode }) {
+  return (
+    <details className="group text-sm">
+      {/* The global focus ring (index.css) does not cover <summary>; this gives it the same one. */}
+      <summary className="cursor-pointer select-none rounded font-medium text-muted outline-hidden hover:text-fg focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-ink">
+        {summary}
+      </summary>
+      <div className="mt-2 space-y-2 break-words text-muted">{children}</div>
+    </details>
+  );
+}
+
+function LimitsAndSpend({ summary }: { summary: EvalAdmissionSummary }) {
+  return (
+    <Card>
+      <section aria-labelledby="limits-heading" className="space-y-4">
+        <SectionHeading id="limits-heading">Limits and spend</SectionHeading>
+        <Facts
+          rows={[
+            ["Max trials", String(summary.max_trials)],
+            ["Trial wall time", formatWall(summary.trial_wall_seconds)],
+            ["Estimated spend", spendText(summary.estimated_spend_usd)],
+            ...(summary.spend_threshold_usd !== undefined
+              ? ([["Spend threshold", usd(summary.spend_threshold_usd)]] as [string, ReactNode][])
+              : []),
+          ]}
+        />
+        <p className="text-sm text-fg">In-run cross-check: off for trials</p>
+        {summary.has_repo_env && (
+          <p className="text-sm text-warn">This repository has environment variables. Eval trials run without them.</p>
+        )}
+        <More summary="Spend and capacity notices">
+          <p>{summary.spend_notice}</p>
+          <p>{summary.capacity_notice}</p>
+        </More>
+      </section>
+    </Card>
+  );
+}
+
+function reviewerText(r: EvalReviewer): string {
+  const parts = [harnessName(r.harness), r.model];
+  if (r.effort) parts.push(`${r.effort} effort`);
+  if (r.provider) parts.push(`provider ${r.provider}`);
+  return parts.join(", ");
+}
+
+function Reviewers({ summary }: { summary: EvalAdmissionSummary }) {
+  const g = summary.grading;
+  return (
+    <Card>
+      <section aria-labelledby="reviewers-heading" className="space-y-4">
+        <SectionHeading id="reviewers-heading">Reviewers</SectionHeading>
+        {!g ? (
+          <p className="text-sm text-muted">This eval has no model grading.</p>
+        ) : (
+          <>
+            <Facts
+              rows={[
+                ["Lead reviewer", reviewerText(g.lead_reviewer)],
+                ["Cross reviewer", g.cross_reviewer ? reviewerText(g.cross_reviewer) : "None"],
+                ["Rubric version", String(g.rubric_version)],
+                ["Max grading runs", String(g.max_runs)],
+                ...(g.max_pairwise_runs
+                  ? ([["Max pairwise runs", String(g.max_pairwise_runs)]] as [string, ReactNode][])
+                  : []),
+              ]}
+            />
+            <More summary="Grading endpoints and notice">
+              <p>
+                Lead reviewer endpoint: <Mono>{g.endpoint}</Mono>
+              </p>
+              {g.cross_endpoint && (
+                <p>
+                  Cross reviewer endpoint: <Mono>{g.cross_endpoint}</Mono>
+                </p>
+              )}
+              <p>{g.admission_notice}</p>
+            </More>
+          </>
+        )}
+      </section>
+    </Card>
+  );
+}
+
+const LOCAL_REASON: Record<string, string> = {
+  repository_opted_out: "The repository opted out of draft pull requests.",
+  local_requested: "Local publication was requested.",
+};
+
+function Publication({ disclosure: d }: { disclosure: EvalPublicationDisclosure }) {
+  const draft = d.mode === "draft_pr";
+  const checks = d.expected_check_pairs ?? [];
+  return (
+    <Card>
+      <section aria-labelledby="publication-heading" className="space-y-4">
+        <SectionHeading id="publication-heading">Publication</SectionHeading>
+        <Facts
+          rows={[
+            ["Mode", draft ? "Draft pull requests" : "Local only"],
+            ...(d.reason
+              ? ([["Why", LOCAL_REASON[d.reason] ?? humanReason(d.reason)]] as [string, ReactNode][])
+              : []),
+            ...(d.repository ? ([["Repository", d.repository]] as [string, ReactNode][]) : []),
+            ...(draft && d.target_ref ? ([["Target", <Mono key="target">{d.target_ref}</Mono>]] as [string, ReactNode][]) : []),
+            ...(draft ? ([["Max draft pull requests", String(d.max_drafts)]] as [string, ReactNode][]) : []),
+            ...(draft
+              ? ([["Expected checks", checks.length === 0 ? "None" : checks.map((c) => c.name).join(", ")]] as [string, ReactNode][])
+              : []),
+          ]}
+        />
+        {d.automation_notice && (
+          <More summary="What draft pull requests expose">
+            <p>{d.automation_notice}</p>
+          </More>
+        )}
+      </section>
+    </Card>
+  );
+}
+
+function ConfirmDialog({
+  title,
+  body,
+  keepLabel,
+  actLabel,
+  busy,
+  onKeep,
+  onAct,
+}: {
+  title: string;
+  body: string;
+  keepLabel: string;
+  actLabel: string;
+  busy: boolean;
+  onKeep: () => void;
+  onAct: () => void;
+}) {
+  return (
+    <Modal label={title} onClose={() => !busy && onKeep()} closeOnBackdrop={!busy}>
+      <div className="my-8 w-full max-w-md overflow-hidden rounded-2xl border border-edge-strong bg-surface shadow-2xl">
+        <div className="border-b border-edge px-5 py-4">
+          <h2 className="text-base font-semibold">{title}</h2>
+        </div>
+        <p className="px-5 py-5 text-sm text-muted">{body}</p>
+        <div className="inset-panel flex items-center justify-end gap-2 border-t border-edge bg-ink/40 px-5 py-3.5">
+          <Button variant="ghost" size="sm" disabled={busy} onClick={onKeep}>
+            {keepLabel}
+          </Button>
+          <Button variant="dangerSolid" size="sm" disabled={busy} onClick={onAct}>
+            {actLabel}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}

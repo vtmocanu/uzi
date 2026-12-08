@@ -264,6 +264,16 @@ export const ChartLineIcon = (p: SVGProps<SVGSVGElement>) => (
   </Icon>
 );
 
+// EvalsIcon: lucide's conical flask, the Evals entry (PRD #4814): one issue run as an
+// experiment across candidate configurations. Neck and body, the rim, then the liquid line.
+export const EvalsIcon = (p: SVGProps<SVGSVGElement>) => (
+  <Icon {...p}>
+    <path d="M10 2v7.527a2 2 0 0 1-.211.896L4.72 20.55a1 1 0 0 0 .9 1.45h12.76a1 1 0 0 0 .9-1.45l-5.069-10.127A2 2 0 0 1 14 9.527V2" />
+    <path d="M8.5 2h7" />
+    <path d="M7 16h10" />
+  </Icon>
+);
+
 export const TerminalIcon = (p: SVGProps<SVGSVGElement>) => (
   <Icon {...p}>
     <path d="m4 17 6-6-6-6M12 19h8" />

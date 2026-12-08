@@ -1,0 +1,309 @@
+// @vitest-environment jsdom
+//
+// The eval detail page (PRD #4814 M1) against the in-memory eval server (mocks/mockApi/evals.ts),
+// which keeps the real API's owner scoping, refusal order and reason codes. The page's api methods
+// are spies that delegate to it, so a test can both drive the server (evalMockControls, or a call
+// "from another client") and count the page's reads.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { EvalView } from "./EvalView";
+import { ProtectedRoute } from "../components/RouteGuards";
+import { api, type Repo } from "../lib/api";
+import { ApiError } from "../lib/apiError";
+import type { EvalView as EvalViewData } from "../lib/apiTypes";
+import { evalReasonText } from "../lib/evalReasons";
+import { useAuth } from "../auth/AuthContext";
+import { evalMockControls as ctl, evalsApi } from "../mocks/mockApi/evals";
+
+vi.mock("../mocks/mockApi/shared", async (original) => ({
+  ...(await original<typeof import("../mocks/mockApi/shared")>()),
+  requireSession: () => ({ id: "owner" }),
+  delay: <T,>(value: T) => Promise.resolve(value),
+}));
+
+vi.mock("../lib/api", async (original) => ({
+  ...(await original<typeof import("../lib/api")>()),
+  api: { getEval: vi.fn(), cancelEval: vi.fn(), deleteEval: vi.fn(), listRepos: vi.fn() },
+}));
+
+vi.mock("../auth/AuthContext", () => ({ useAuth: vi.fn() }));
+
+const mocked = vi.mocked(api);
+const REPOS = [
+  { id: "repo-uzi", path_with_namespace: "vtmocanu/uzi" },
+  { id: "repo-atlas", path_with_namespace: "vtmocanu/atlas-api" },
+] as Repo[];
+
+function signedIn(user: { id: string } | null = { id: "owner" }) {
+  vi.mocked(useAuth).mockReturnValue({ user, loading: false, serverUnreachable: false } as ReturnType<typeof useAuth>);
+}
+
+function Where() {
+  return <output data-testid="where">{useLocation().pathname}</output>;
+}
+
+// The protected route exactly as App.tsx wraps it, plus the list and login targets it can leave for.
+function renderAt(path: string) {
+  return render(
+    <MemoryRouter initialEntries={[path]}>
+      <Routes>
+        <Route path="/evals" element={<p>Eval list page</p>} />
+        <Route
+          path="/evals/:id"
+          element={
+            <ProtectedRoute>
+              <EvalView />
+            </ProtectedRoute>
+          }
+        />
+        <Route path="/login" element={<p>Login page</p>} />
+      </Routes>
+      <Where />
+    </MemoryRouter>,
+  );
+}
+
+// The page heading once the first read settled ("Eval" is the loading placeholder's title).
+const heading = () => screen.findByRole("heading", { level: 1, name: (name) => name !== "Eval" });
+const dialog = () => screen.getByRole("dialog");
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  ctl.reset("fixtures");
+  signedIn();
+  mocked.getEval.mockImplementation(evalsApi.getEval);
+  mocked.cancelEval.mockImplementation(evalsApi.cancelEval);
+  mocked.deleteEval.mockImplementation(evalsApi.deleteEval);
+  mocked.listRepos.mockResolvedValue({ repos: REPOS });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe("EvalView", () => {
+  it("loads an active eval from a direct link: frozen header, candidates and trials with run links", async () => {
+    renderAt("/evals/eval-running");
+    expect((await heading()).textContent).toBe("Evals / vtmocanu/uzi · Issue #4810");
+    expect(mocked.getEval).toHaveBeenCalledWith("eval-running", expect.any(AbortSignal));
+    expect(screen.getAllByText("Running").length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: "Cancel eval" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Delete eval" })).toBeNull();
+    expect(screen.getByRole("link", { name: "#4810" }).getAttribute("href")).toBe("/repos/repo-uzi/issues/4810");
+    expect(screen.getByText("In-run cross-check: off for trials")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Candidate A" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Candidate B" })).toBeTruthy();
+
+    const table = within(screen.getByRole("region", { name: "Trial table" })).getByRole("table");
+    expect(within(table).getAllByRole("columnheader").map((th) => th.textContent)).toEqual(["Trial", "Status", "Reason", "Run"]);
+    const rowHeaders = within(table).getAllByRole("rowheader");
+    expect(rowHeaders.map((th) => th.textContent)).toEqual(["AA1", "BB1", "AA2", "BB2"]);
+    expect(rowHeaders.every((th) => th.getAttribute("scope") === "row")).toBe(true);
+    // Only the admitted trial has a run.
+    const runLink = within(table).getByRole("link", { name: "Open the run for trial A1" });
+    expect(runLink.getAttribute("href")).toBe("/runs/run-eval-a1");
+    expect(within(table).getAllByText("No run yet")).toHaveLength(3);
+    // No cost or timing columns in M1.
+    expect(within(table).queryByText(/cost|active|elapsed/i)).toBeNull();
+  });
+
+  it("shows Reconnecting after a transient error, keeps polling, and recovers", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    mocked.getEval.mockRejectedValueOnce(new ApiError(503, "service unavailable", { error: "service unavailable" }));
+    renderAt("/evals/eval-running");
+    await waitFor(() => expect(screen.getByText("Reconnecting…")).toBeTruthy());
+    expect(screen.queryByRole("heading", { name: /Issue #4810/ })).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect((await heading()).textContent).toContain("Issue #4810");
+    expect(screen.queryByText("Reconnecting…")).toBeNull();
+    expect(mocked.getEval).toHaveBeenCalledTimes(2);
+  });
+
+  it("polls a running eval through to its terminal status, then stops", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    renderAt("/evals/eval-running");
+    await heading();
+    // The controller finishes every trial while the page watches.
+    for (const [candidate, ordinal] of [["a", 1], ["b", 1], ["a", 2], ["b", 2]] as const) {
+      if (candidate !== "a" || ordinal !== 1) ctl.tick("eval-running");
+      ctl.finishTrialRun("eval-running", candidate, ordinal);
+      ctl.finalizeUsage("eval-running", candidate, ordinal);
+    }
+    ctl.tick("eval-running");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Delete eval" })).toBeTruthy());
+    expect(screen.getAllByText("Completed").length).toBeGreaterThan(0);
+    const reads = mocked.getEval.mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(mocked.getEval.mock.calls.length).toBe(reads);
+  });
+
+  it("cancels after a confirmation and renders the returned view", async () => {
+    renderAt("/evals/eval-running");
+    await heading();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel eval" }));
+    expect(within(dialog()).getByRole("heading", { name: "Cancel this eval?" })).toBeTruthy();
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel eval" }));
+    await screen.findByText("Eval cancelled.");
+    expect(mocked.cancelEval).toHaveBeenCalledTimes(1);
+    expect(mocked.cancelEval).toHaveBeenCalledWith("eval-running");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel eval" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Delete eval" })).toBeTruthy();
+    expect(screen.getAllByText("Cancelled").length).toBeGreaterThan(0);
+  });
+
+  it("keeps the eval when the confirmation is dismissed", async () => {
+    renderAt("/evals/eval-running");
+    await heading();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel eval" }));
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Keep the eval" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(mocked.cancelEval).not.toHaveBeenCalled();
+  });
+
+  it("explains a cancel conflict and refetches the eval's current state", async () => {
+    renderAt("/evals/eval-running");
+    await heading();
+    // Another client cancels first, so the page's cancel answers 409 eval_state_conflict.
+    await evalsApi.cancelEval("eval-running");
+    const readsBefore = mocked.getEval.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Cancel eval" }));
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel eval" }));
+    const err = await mocked.cancelEval.mock.results[0].value.then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect((err as ApiError).status).toBe(409);
+    const text = evalReasonText(err);
+    expect(text.reason).toBe("eval_state_conflict");
+    await screen.findByText(`${text.message} ${text.nextStep}`);
+    await waitFor(() => expect(mocked.getEval.mock.calls.length).toBeGreaterThan(readsBefore));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Cancel eval" })).toBeNull());
+    expect(screen.getAllByText("Cancelled").length).toBeGreaterThan(0);
+  });
+
+  it("renders the same generic unavailable state for a foreign id and a missing id", async () => {
+    const seen: string[] = [];
+    for (const id of ["eval-foreign", "00000000-0000-4000-8000-00000000dead"]) {
+      const { container, unmount } = renderAt(`/evals/${id}`);
+      expect((await heading()).textContent).toBe("Eval unavailable");
+      expect(screen.getByTestId("where").textContent).toBe(`/evals/${id}`);
+      const text = container.textContent ?? "";
+      expect(text).not.toMatch(/eval resource not found|eval_resource_not_found|404/i);
+      seen.push(text.replace(id, "<id>"));
+      unmount();
+    }
+    expect(mocked.getEval).toHaveBeenCalledWith("eval-foreign", expect.any(AbortSignal));
+    expect(seen[0]).toBe(seen[1]);
+  });
+
+  it("treats a 400 for a malformed id as the same unavailable state", async () => {
+    mocked.getEval.mockRejectedValue(new ApiError(400, "invalid eval id", { error: "invalid eval id", reason: "invalid_eval_request" }));
+    const { container } = renderAt("/evals/not-a-uuid");
+    expect((await heading()).textContent).toBe("Eval unavailable");
+    expect(container.textContent).not.toMatch(/invalid eval id/);
+  });
+
+  it("shows a numeric spend estimate as an estimate, and a null one as No estimate, never $0", async () => {
+    const first = renderAt("/evals/eval-running");
+    await heading();
+    expect(screen.getByText("≈ $12.40 (estimate)")).toBeTruthy();
+    first.unmount();
+
+    const { container } = renderAt("/evals/eval-cancelled");
+    expect((await heading()).textContent).toContain("vtmocanu/atlas-api");
+    expect(screen.getByText("No estimate")).toBeTruthy();
+    expect(container.textContent).not.toMatch(/\$0(\.00)?\b/);
+    expect(container.textContent).not.toMatch(/estimate\)/);
+  });
+
+  it("deletes a terminal eval and returns to the list", async () => {
+    renderAt("/evals/eval-completed");
+    await heading();
+    expect(screen.queryByRole("button", { name: "Cancel eval" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Delete eval" }));
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Delete eval" }));
+    await screen.findByText("Eval list page");
+    expect(screen.getByTestId("where").textContent).toBe("/evals");
+    expect(mocked.deleteEval).toHaveBeenCalledWith("eval-completed");
+  });
+
+  it("deletes a draft (offering cancel too) and returns to the list", async () => {
+    const draft = await evalsApi.createEval({
+      repo_id: "repo-uzi",
+      issue_iid: 77,
+      idempotency_key: "page-draft",
+      candidates: [
+        { label: "a", harness: "claude", model: "claude-opus-4-7", trials: 1 },
+        { label: "b", harness: "codex", model: "gpt-5.5", trials: 1 },
+      ],
+      lead_reviewer: { harness: "claude", model: "claude-opus-4-7" },
+    });
+    renderAt(`/evals/${draft.id}`);
+    await heading();
+    expect(screen.getByRole("heading", { name: "Waiting for your confirmation" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Cancel eval" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Delete eval" }));
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Delete eval" }));
+    await screen.findByText("Eval list page");
+    expect(mocked.deleteEval).toHaveBeenCalledWith(draft.id);
+  });
+
+  it("stays on the eval and explains a pending holdout cleanup when delete answers 409", async () => {
+    ctl.setTeardownPending("eval-completed");
+    renderAt("/evals/eval-completed");
+    await heading();
+    fireEvent.click(screen.getByRole("button", { name: "Delete eval" }));
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Delete eval" }));
+    const text = evalReasonText(new ApiError(409, "holdout cleanup is pending", { reason: "holdout_teardown_pending" }));
+    await screen.findByText(`${text.message} ${text.nextStep}`);
+    expect(text.message).toBe("Holdout cleanup is still pending.");
+    expect(screen.getByTestId("where").textContent).toBe("/evals/eval-completed");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("button", { name: "Delete eval" })).toBeTruthy();
+  });
+
+  it("renders a grading eval (constructed view) with cancel available and the repo env notice", async () => {
+    const base = await evalsApi.getEval("eval-completed");
+    const grading: EvalViewData = {
+      ...base,
+      status: "grading",
+      finished_at: undefined,
+      admission_summary: { ...base.admission_summary, has_repo_env: true },
+    };
+    mocked.getEval.mockResolvedValue(grading);
+    renderAt("/evals/eval-completed");
+    await heading();
+    expect(screen.getAllByText("Grading").length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: "Cancel eval" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Delete eval" })).toBeNull();
+    expect(screen.getByText("This repository has environment variables. Eval trials run without them.")).toBeTruthy();
+    // Reviewer and publication summaries come from the frozen admission summary.
+    expect(screen.getByText("Claude, claude-opus-4-7, high effort")).toBeTruthy();
+    expect(screen.getByText("Codex, gpt-5.5, high effort")).toBeTruthy();
+    expect(screen.getByText("Draft pull requests")).toBeTruthy();
+  });
+
+  it("falls back to the repo UUID when the repo is not in the owner's collection", async () => {
+    mocked.listRepos.mockResolvedValue({ repos: [] });
+    renderAt("/evals/eval-running");
+    expect((await heading()).textContent).toBe("Evals / repo-uzi · Issue #4810");
+  });
+
+  it("sends a signed-out visitor to /login without reading the eval", async () => {
+    signedIn(null);
+    renderAt("/evals/eval-running");
+    await screen.findByText("Login page");
+    expect(screen.getByTestId("where").textContent).toBe("/login");
+    expect(mocked.getEval).not.toHaveBeenCalled();
+  });
+});

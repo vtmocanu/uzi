@@ -816,6 +816,7 @@ describe("AppShell sidebar destination sequence (characterization)", () => {
     { label: "Findings", href: "/findings", section: 1, heading: "Work" },
     { label: "Schedules", href: "/schedules", section: 1, heading: "Work" },
     { label: "Chat", href: "/chat", section: 1, heading: "Work" },
+    { label: "Evals", href: "/evals", section: 1, heading: "Work" },
     { label: "Agents", href: "/agents", section: 2, heading: "Factory" },
     { label: "Skills", href: "/skills", section: 2, heading: "Factory" },
     { label: "Workers", href: "/workers", section: 2, heading: "Factory" },
@@ -824,9 +825,9 @@ describe("AppShell sidebar destination sequence (characterization)", () => {
     { label: "Docs", href: "/docs", section: 3, heading: "" },
   ];
   const adminExpanded = [
-    ...memberExpanded.slice(0, 13),
+    ...memberExpanded.slice(0, 14),
     { label: "Admin", href: "/admin", section: 3, heading: "" },
-    memberExpanded[13],
+    memberExpanded[14],
   ];
   const collapsedOf = (rows: typeof memberExpanded) =>
     rows.filter((r) => !r.href?.endsWith("/board")).map((r) => ({ ...r, heading: "" }));

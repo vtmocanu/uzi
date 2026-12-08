@@ -513,7 +513,7 @@ html[data-pinned-block] {
 }
 
 /* Sidebar icon motion (issue #4510): opt-in, one-shot SVG part animations for the sidebar's
-   13 top-level destinations plus runtime module entries (issue #4777: each module vocabulary
+   14 top-level destinations plus runtime module entries (issue #4777: each module vocabulary
    icon has a `module-<icon>` twin; 13 share their built-in's rules through :is() and 8 have
    their own blocks at the end). sidebarMotion.tsx supplies the glyphs and toggles `nm-play` on a
    row's svg on click, including Enter on a focused row). This section is deliberately UNLAYERED so
@@ -538,6 +538,7 @@ html[data-pinned-block] {
   :root[data-motion="on"] svg[data-nav-motion].nm-play:is([data-nav-motion="runs"], [data-nav-motion="module-activity"]) { --nm-d: 1700ms; }
   :root[data-motion="on"] svg[data-nav-motion].nm-play:is([data-nav-motion="schedules"], [data-nav-motion="module-clock"]) { --nm-d: 1800ms; }
   :root[data-motion="on"] svg[data-nav-motion].nm-play:is([data-nav-motion="chat"], [data-nav-motion="module-chat"]) { --nm-d: 700ms; }
+  :root[data-motion="on"] svg[data-nav-motion].nm-play[data-nav-motion="evals"] { --nm-d: 1300ms; }
   :root[data-motion="on"] svg[data-nav-motion].nm-play:is([data-nav-motion="agents"], [data-nav-motion="module-bot"]) { --nm-d: 800ms; }
   :root[data-motion="on"] svg[data-nav-motion].nm-play:is([data-nav-motion="skills"], [data-nav-motion="module-skill"]) { --nm-d: 900ms; }
   :root[data-motion="on"] svg[data-nav-motion].nm-play:is([data-nav-motion="workers"], [data-nav-motion="module-server"]) { --nm-d: 1660ms; }
@@ -587,6 +588,26 @@ html[data-pinned-block] {
   /* Chat 700ms spring: the bubble pops and tilts from its tail corner. */
   :root[data-motion="on"] svg[data-nav-motion].nm-play:is([data-nav-motion="chat"], [data-nav-motion="module-chat"]) .nm-bubble { transform-box: view-box; transform-origin: 3px 21px; animation: nm-pop var(--nm-d) cubic-bezier(.34, 1.56, .64, 1); }
   @keyframes nm-pop { 0%, 100% { transform: none; } 45% { transform: scale(1.12) rotate(-6deg); } }
+
+  /* Evals 1300ms: the liquid line sloshes about its centre while two accent bubbles rise
+     through the neck and pop, the second 200ms behind the first (its delay is in its keyframes,
+     so both run the full duration). The flask outline never moves. */
+  :root[data-motion="on"] svg[data-nav-motion].nm-play[data-nav-motion="evals"] .nm-liquid { transform-box: view-box; transform-origin: 12px 16px; animation: nm-slosh var(--nm-d) cubic-bezier(.2, .8, .2, 1); }
+  :root[data-motion="on"] svg[data-nav-motion].nm-play[data-nav-motion="evals"] .nm-fizz { stroke: rgb(var(--brand)); animation: nm-fizz1 var(--nm-d) ease-out; }
+  :root[data-motion="on"] svg[data-nav-motion].nm-play[data-nav-motion="evals"] .nm-fizz2 { animation-name: nm-fizz2; }
+  @keyframes nm-slosh { 20% { transform: rotate(-7deg); } 50% { transform: rotate(5deg); } 78% { transform: rotate(-2deg); } }
+  @keyframes nm-fizz1 {
+    0% { opacity: 0; transform: translateY(0); }
+    12% { opacity: 1; transform: translateY(0); }
+    62% { opacity: 1; transform: translateY(-9px); }
+    72%, 100% { opacity: 0; transform: translateY(-10px); }
+  }
+  @keyframes nm-fizz2 {
+    0%, 15% { opacity: 0; transform: translateY(0); }
+    27% { opacity: 1; transform: translateY(0); }
+    77% { opacity: 1; transform: translateY(-8px); }
+    87%, 100% { opacity: 0; transform: translateY(-9px); }
+  }
 
   /* Agents 800ms spring: the antenna bobs, both eyes blink. */
   :root[data-motion="on"] svg[data-nav-motion].nm-play:is([data-nav-motion="agents"], [data-nav-motion="module-bot"]) .nm-antenna { animation: nm-bob var(--nm-d) cubic-bezier(.34, 1.56, .64, 1); }

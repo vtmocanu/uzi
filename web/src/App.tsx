@@ -40,6 +40,9 @@ import { RunView } from "./pages/RunView";
 import { Schedules } from "./pages/Schedules";
 import { Judge } from "./pages/Judge";
 import { Findings } from "./pages/Findings";
+import { Evals } from "./pages/Evals";
+import { EvalNew } from "./pages/EvalNew";
+import { EvalView } from "./pages/EvalView";
 import { ChatList, ChatConversation } from "./pages/Chat";
 import { WorkersSettings } from "./pages/WorkersSettings";
 import { Docs } from "./pages/Docs";
@@ -143,6 +146,10 @@ export const APP_ROUTES: AppRoute[] = [
   // PRD #333: the per-repo incidental-findings backlog. ?run= is the finding
   // notification deep-link anchor; ?repo= / ?bucket= drive the scope + segmented control.
   { path: "/findings", element: <Findings />, guard: "protected" },
+  // PRD #4814: evals. /evals/new is a static segment, so it out-ranks /evals/:id.
+  { path: "/evals", element: <Evals />, guard: "protected" },
+  { path: "/evals/new", element: <EvalNew />, guard: "protected" },
+  { path: "/evals/:id", element: <EvalView />, guard: "protected", sample: "/evals/eval-running" },
   { path: "/chat", element: <ChatList />, guard: "protected" },
   { path: "/chat/:id", element: <ChatConversation />, guard: "protected", sample: "/chat/chat-uzi-1" },
   { path: "/agents", element: <Agents />, guard: "protected" },

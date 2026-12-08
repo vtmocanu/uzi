@@ -14,6 +14,7 @@ import {
   BugIcon,
   ChatIcon,
   ClockIcon,
+  EvalsIcon,
   GearIcon,
   HomeIcon,
   ScaleIcon,
@@ -76,6 +77,9 @@ export const NAV_SECTIONS: NavSection[] = [
       // count unless any schedule is parked (PRD #1650 D6); the sidebar resolves which.
       { key: "schedules", label: "Schedules", to: "/schedules", icon: <ClockIcon />, badge: "schedules" },
       { key: "chat", label: "Chat", to: "/chat", icon: <ChatIcon /> },
+      // Evals (PRD #4814): one issue run across candidate configurations. Last in Work: it
+      // is an occasional comparison surface built from runs, not a daily lane.
+      { key: "evals", label: "Evals", to: "/evals", icon: <EvalsIcon /> },
     ],
   },
   {
