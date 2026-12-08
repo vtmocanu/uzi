@@ -574,6 +574,9 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   under the same cooldown; it is distinct from the owner-level custody DM (one coalesced
   direct message per owner blocked episode, sent when the owner reaches the custody hold
   limit; see [Run recovery](./run-recovery.md)).
+  For that cause the root's context flag reads `⚠️ at its own custody hold limit`
+  instead of `⚠️ waiting for a worker`; every other waiting-for-a-worker cause keeps
+  the generic flag.
   When the run recovers, the `⚠️ <flag>` context element drops off on its own
   and nudging stops — no action needed.
   A cross-check run is never nudged (see above).

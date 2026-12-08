@@ -215,9 +215,13 @@ RETURNING *;
 -- run row and its owner (run_id, user_id), riding idx_recovery_captures_run_owner. The inner alias
 -- c is the subquery's recovery_captures, distinct from the outer forge_connections c below (the
 -- same shadowing runtime.sql relies on).
+--
+-- health_reason (issue #4224) is selected FROM THE RUNS ROW so the root context label can name a
+-- queued run at its own custody hold bound (apitypes.ReasonCustodyRunHoldBound) instead of the
+-- generic waiting-for-a-worker word; the label compares it to that shared const only.
 SELECT r.id, r.user_id, r.status, r.issue_iid, r.issue_title,
        r.mr_iid, r.mr_web_url, r.branch, r.failure_reason, r.stop_kind, r.kind,
-       r.health, r.health_since, r.plan_md,
+       r.health, r.health_reason, r.health_since, r.plan_md,
        r.rate_limit_type, r.retry_not_before, r.limit_wait_count, r.status_since,
        r.recovery_wait_cause, r.recovery_retry_not_before,
        r.provider_park_count, r.provider_park_streak_started_at,
