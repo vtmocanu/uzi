@@ -971,7 +971,7 @@ func (q *Queries) GetSlackDeliveryForUser(ctx context.Context, id uuid.UUID) (pg
 const getSlackRunContext = `-- name: GetSlackRunContext :one
 SELECT r.id, r.user_id, r.status, r.issue_iid, r.issue_title,
        r.mr_iid, r.mr_web_url, r.branch, r.failure_reason, r.stop_kind, r.kind,
-       r.health, r.health_since, r.plan_md,
+       r.health, r.health_reason, r.health_since, r.plan_md,
        r.rate_limit_type, r.retry_not_before, r.limit_wait_count, r.status_since,
        r.recovery_wait_cause, r.recovery_retry_not_before,
        r.provider_park_count, r.provider_park_streak_started_at,
@@ -1042,6 +1042,7 @@ type GetSlackRunContextRow struct {
 	StopKind                    pgtype.Text        `json:"stop_kind"`
 	Kind                        string             `json:"kind"`
 	Health                      string             `json:"health"`
+	HealthReason                pgtype.Text        `json:"health_reason"`
 	HealthSince                 pgtype.Timestamptz `json:"health_since"`
 	PlanMd                      pgtype.Text        `json:"plan_md"`
 	RateLimitType               pgtype.Text        `json:"rate_limit_type"`
@@ -1150,6 +1151,10 @@ type GetSlackRunContextRow struct {
 // run row and its owner (run_id, user_id), riding idx_recovery_captures_run_owner. The inner alias
 // c is the subquery's recovery_captures, distinct from the outer forge_connections c below (the
 // same shadowing runtime.sql relies on).
+//
+// health_reason (issue #4224) is selected FROM THE RUNS ROW so the root context label can name a
+// queued run at its own custody hold bound (apitypes.ReasonCustodyRunHoldBound) instead of the
+// generic waiting-for-a-worker word; the label compares it to that shared const only.
 func (q *Queries) GetSlackRunContext(ctx context.Context, id uuid.UUID) (GetSlackRunContextRow, error) {
 	row := q.db.QueryRow(ctx, getSlackRunContext, id)
 	var i GetSlackRunContextRow
@@ -1166,6 +1171,7 @@ func (q *Queries) GetSlackRunContext(ctx context.Context, id uuid.UUID) (GetSlac
 		&i.StopKind,
 		&i.Kind,
 		&i.Health,
+		&i.HealthReason,
 		&i.HealthSince,
 		&i.PlanMd,
 		&i.RateLimitType,

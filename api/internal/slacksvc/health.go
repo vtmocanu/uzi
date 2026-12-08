@@ -14,6 +14,8 @@ import (
 // framing off the enum WITHOUT importing workersvc's detector constants — the
 // detector owns the reason TEXT (it travels in the PublishHealth event and the
 // health_reason column); slacksvc owns the Slack-facing wording keyed off the enum.
+// The run-context row also carries health_reason (issue #4224), read by healthContextLabel
+// for the one root-label exception documented there.
 //
 // THREE EXCEPTIONS, spelled out here rather than only at their sites below, because
 // this is the paragraph a reader hits first. All are the SAME shape: an enum that
@@ -27,6 +29,10 @@ import (
 //
 // Everything else still keys off the enum, and each exception degrades to its
 // enum-keyed wording if the reason ever drifts.
+//
+// Issue #4224 reflects the third meaning (and only it) in the root context label too, via
+// healthContextLabel. That is the same #4162 meaning on the same shared const, not a new
+// arm of this shape, so the rule below is unaffected.
 //
 // The third arm is acceptable without a new enum (issue #4162) because it compares
 // against the exported shared const apitypes.ReasonCustodyRunHoldBound (no mirrored
@@ -123,9 +129,21 @@ func healthRootLabel(health string) string {
 // M2, formerly the ⚠ label-suffix healthSuffix). Empty unless the run is flagged AND
 // still in a flaggable status, so a healthy or terminal run's root carries no flag.
 // The caller (rootBlocks) prefixes the ⚠️ glyph and scrubs/escapes the word.
+//
+// The word is keyed off the enum (healthRootLabel) with ONE reason-keyed exception, issue
+// #4224: a waiting_worker run whose reason is exactly apitypes.ReasonCustodyRunHoldBound
+// names its own custody hold limit, because "waiting for a worker" is false of it (no worker
+// can claim it until its own holds are settled or discarded, or an admin raises
+// custody_hold_limit). It compares the shared const directly (no mirrored literal), sits
+// after the guard above so a healthy or terminal root still shows no badge, and any other
+// reason keeps the generic word.
 func healthContextLabel(rc store.GetSlackRunContextRow) string {
 	if rc.Health == "" || rc.Health == "ok" || !isHealthFlaggableStatus(rc.Status) {
 		return ""
+	}
+	if rc.Health == healthWaitingWorker && rc.HealthReason.Valid &&
+		rc.HealthReason.String == apitypes.ReasonCustodyRunHoldBound {
+		return "at its own custody hold limit"
 	}
 	return healthRootLabel(rc.Health)
 }
@@ -140,6 +158,11 @@ func healthContextLabel(rc store.GetSlackRunContextRow) string {
 // the root suffix is a short badge word with no reason argument, so both causes of an
 // enum share it. A head is a SENTENCE and can be false; a one-word label is only ever
 // imprecise.
+//
+// One exception (issue #4224): the per-run custody hold bound is reflected in the root
+// context label by healthContextLabel (not healthRootLabel), because "waiting for a worker"
+// is not merely imprecise for that cause but misleading. Every other cause, including
+// reasonVerdictUndelivered, still shares its enum's root word.
 func healthNudgeHead(health, reason string) string {
 	switch health {
 	case healthStalled:
