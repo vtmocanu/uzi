@@ -36,15 +36,24 @@ func TestGatekeeperPlanExpiredIsNeverSuccess(t *testing.T) {
 	}
 }
 
-func TestReplierRevisePlanExpiredIsNeverAcked(t *testing.T) {
-	e := newReplierEnv(t, pendingAnchor(gateStateRevisePending))
+// The revise modal (the only revise path since the thread-reply states were removed): an
+// expired plan answers the submission with the plan-expired field error, never the "Revising"
+// end text, and releases the claim.
+func TestGateModalRevisePlanExpiredIsNeverSuccess(t *testing.T) {
+	e := newModalEnv(t, openGateAnchor)
 	e.cl.submitErr = notWritten(ErrPlanExpired)
-	e.say("one more change please")
+	resp := e.submit(CallbackRevise, e.open(t), reviseValues("one more change please", ""))
 
-	if len(e.fp.reactions) != 0 {
-		t.Fatalf("an expired-plan revise must NOT be acked: %+v", e.fp.reactions)
+	wantFieldError(t, resp, "feedback", planExpiredText)
+	if len(e.cl.submits) != 1 {
+		t.Fatalf("the revise was not attempted: %+v", e.cl.submits)
 	}
-	if len(e.fp.ephemerals) != 1 || e.fp.ephemerals[0].text != planExpiredText {
-		t.Fatalf("an expired-plan revise must tell the user the plan expired: %+v", e.fp.ephemerals)
+	for _, b := range e.fp.updateBlocks {
+		if strings.Contains(b.sectionText, gateRevisingText) {
+			t.Fatalf("the card was edited to %q after a plan expiry", b.sectionText)
+		}
+	}
+	if a := e.cl.Anchor(); a.GateClaimID.Valid {
+		t.Fatalf("the claim must be released after a refused verdict: %+v", a)
 	}
 }
