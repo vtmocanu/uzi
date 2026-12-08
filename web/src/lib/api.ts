@@ -390,6 +390,18 @@ export function gateRevisionMismatchCurrent(err: unknown): number | null {
   return typeof body.current_gate_revision === "number" ? body.current_gate_revision : 0;
 }
 
+// isPlanExpiredRefusal reports the 409 a plan-gate verdict (approve, revise or reject) gets
+// when the run's plan approval already expired and the run was cancelled (issue #5068). The
+// typed body is {error, reason: "plan_expired"}; nothing was applied. A late cancel gets the
+// plain "run has already finished" 409 instead, which this does not match.
+export function isPlanExpiredRefusal(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    err.status === 409 &&
+    (err.body as { reason?: string } | null)?.reason === "plan_expired"
+  );
+}
+
 // egressProfileProblems returns the per-field problems of a 422 `invalid_egress_profile`
 // (PRD #1906 M1), or null when the error is anything else, so the site-list editor can pin
 // each problem to its field or host entry and surface every other failure as a banner.

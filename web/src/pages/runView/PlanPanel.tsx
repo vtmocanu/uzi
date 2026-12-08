@@ -196,6 +196,11 @@ function RevisionThread({ feedback, working = false }: { feedback: string | null
   );
 }
 
+// PLAN_EXPIRED_MESSAGE words a verdict refused with 409 plan_expired (issue #5068): the
+// approval window ran out, the run was cancelled, and the decision changed nothing.
+export const PLAN_EXPIRED_MESSAGE =
+  "The plan approval expired and the run was cancelled; your decision was not applied.";
+
 // GateMismatch is one 409 gate_revision_mismatch refusal (PRD #1795 D5): the run's revision
 // when the server refused (`current`) and the revision the verdict named (`expected`, absent
 // when none was sent).

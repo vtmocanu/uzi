@@ -1697,6 +1697,7 @@ Tracked as GitHub issue vtmocanu/uzi#1783; decision record `adr/1783-run-quiesce
 Tracked as GitHub issue vtmocanu/uzi#1795; decision record `adr/1795-gate-revision-bound-verdicts.md`.
 
 - A plan-gate approve, reject or request-changes applies only to the plan revision it was sent against; a client that shows a plan (web, CLI, Slack) sends back the revision it displayed, and a stale one is refused rather than applied to a different plan. (AI-synced 2026-09-27)
+- An ordinary plan gate left unanswered until the plan-approval timeout (including forced cross-check and semantic human gates) ends the run cancelled with reason "plan approval timed out", not failed; owner verdicts and other expiries are unchanged, and failed rows are not backfilled. (AI-synced 2026-12-08, #5068)
 
 ## Feature #1798 — Plain-English PR descriptions
 

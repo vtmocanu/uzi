@@ -7681,6 +7681,28 @@ describe("RunView — plan-gate verdicts bound to the gate revision (PRD #1795 M
     expect(screen.queryByText(/the plan gate changed: this verdict was sent/)).toBeNull();
   });
 
+  it("a verdict refused with 409 plan_expired shows the expiry notice and refetches the run", async () => {
+    const submit = vi.fn(async () => {
+      throw new ApiError(409, "The plan approval expired and the run was cancelled; this decision was not applied.", {
+        error: "The plan approval expired and the run was cancelled; this decision was not applied.",
+        reason: "plan_expired",
+      });
+    });
+    const refreshRun = vi.fn().mockResolvedValue(undefined);
+    renderGate(submit, refreshRun);
+
+    const approve = await screen.findByRole("button", { name: /Approve plan/ });
+    await act(async () => {
+      fireEvent.click(approve);
+    });
+
+    await screen.findByText("The plan approval expired and the run was cancelled; your decision was not applied.");
+    expect(refreshRun).toHaveBeenCalled();
+    // Not the revision-mismatch retry notice, and not the server's raw "this decision" wording.
+    expect(screen.queryByText(/decide again/)).toBeNull();
+    expect(screen.queryByText(/this decision was not applied/)).toBeNull();
+  });
+
   it("any other verdict error still surfaces on the page banner with no revision notice", async () => {
     const submit = vi.fn(async () => {
       throw new ApiError(409, "run has already finished");

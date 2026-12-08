@@ -10,6 +10,7 @@ import {
   api,
   ApiError,
   gateRevisionMismatchCurrent,
+  isPlanExpiredRefusal,
   isOutcomePendingConfirmation,
   preferForgeUrl,
   isTerminalRun,
@@ -122,7 +123,7 @@ import { Alert, Badge, Button, Card, PageHeader, StatusPill, cx, type BadgeTone 
 import { Modal } from "../components/Modal";
 import { summaryCollapse } from "../lib/prefs";
 import { ExternalLinkIcon } from "../components/icons";
-import { gateMismatchMessage, PlanPanel, SeededPlanPanel, type GateMismatch } from "./runView/PlanPanel";
+import { gateMismatchMessage, PLAN_EXPIRED_MESSAGE, PlanPanel, SeededPlanPanel, type GateMismatch } from "./runView/PlanPanel";
 import { CapabilitySources } from "./runView/CapabilitySources";
 import { InjectedEnvSection } from "./runView/InjectedEnvSection";
 import { RemediationEvidence } from "./runView/RemediationEvidence";
@@ -2540,6 +2541,15 @@ export function RunView() {
           setActionErr(refusalReason === "milestone_reconciliation_not_ready"
             ? "Request a plan revision so the worker can attempt a fresh published checkpoint. If revisions are exhausted, cancel and start a new run. Approval was not retried."
             : "The milestone reset requires a fresh review. Review the refreshed run before opening a new confirmation. Approval was not retried.");
+          await settleWithin(refreshRun(), GATE_REFETCH_WAIT_MS);
+          return;
+        }
+        if (isPlanExpiredRefusal(e)) {
+          // Issue #5068: the approval window expired and the run was cancelled; the decision
+          // was not applied. Say so on the page banner (the gate panel unmounts once the
+          // refetch shows the cancelled run) and refetch. No retry is offered.
+          if (!isCurrent()) return;
+          setActionErr(PLAN_EXPIRED_MESSAGE);
           await settleWithin(refreshRun(), GATE_REFETCH_WAIT_MS);
           return;
         }

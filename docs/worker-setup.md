@@ -921,7 +921,16 @@ legacy plan checkers on the run lane; dedicated checkers have their own cap.
 
 A run parked at the plan-approval gate holds its slot for the whole wait, up to
 `WORKER_PLAN_APPROVAL_TIMEOUT` (default 24h) — approve your plans, since an
-unapproved one pins a slot until it times out. At the default cap of 1 that's
+unapproved one pins a slot until it times out. On timeout an unanswered
+ordinary plan gate ends the run **cancelled** with reason `plan approval timed
+out` (not failed); an approve or revise committed first wins, and an owner
+reject or cancel already recorded keeps its own outcome. If the server refuses
+the expiry or its outcome is uncertain, the worker stops its flight and keeps
+custody, and the next claim re-presents the gate with a fresh deadline. The
+retained same-gate handoff deadline is unchanged: a custody stop that keeps the
+hold and work. Against an api without `plan_approval_expiry_v1`, the timeout
+still fails the run. See [Plan approval
+gate](./run-activity.md#plan-approval-gate). At the default cap of 1 that's
 already today's behavior. A run parked on a clarifying question holds its slot
 the same way, up to `QUESTION_TIMEOUT_SECONDS` (default 24h) — see [Answering a
 question](./run-activity.md#answering-a-question).
