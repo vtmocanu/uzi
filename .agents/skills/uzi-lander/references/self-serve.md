@@ -12,10 +12,16 @@ the authoritative list; this is the procedure.
   wait and re-run. The lock is broken only when both its holder pid and its `gh pr merge`
   child (`forge.pid`) are gone, never by age. `--tower-go` never bypasses it, and no merge
   runs without it (`MERGE_LOCK_UNAVAILABLE reason=no_merge_lock`: fix the state dir).
-- **`MERGE_LOCK_ABANDONED_IN_FORGE: OWNER/REPO#N`**: the merge outcome is unknown (the
-  holder was killed during `gh pr merge`, or gh returned without a confirmed merge or a
-  verified non-merge), so the lock is kept and contenders get exit 7. Tell the tower, then
-  reconcile by hand: `gh pr view N --repo OWNER/REPO --json state,autoMergeRequest,mergeCommit`.
+- **`MERGE_LOCK_ABANDONED_IN_FORGE: OWNER/REPO#N`**: the merge outcome is unknown, so the
+  lock is kept and contenders get exit 7. Causes: the holder was killed during
+  `gh pr merge`; gh returned 0 without the PR reading `MERGED`; or gh failed without a
+  definite refusal (a 5xx, timeout, network error or unrecognised message: GitHub may still
+  be merging, even while the PR reads `OPEN`). Only a recognised refusal (gh's "is not
+  mergeable" pre-check, a GitHub refusal such as "Head branch was modified", or HTTP
+  405/409/422) plus an `OPEN`, same-head, no-auto-merge read releases the lock itself.
+  Tell the tower, then reconcile by hand. After an ambiguous failure, wait and re-check
+  `gh pr view N --repo OWNER/REPO --json state,autoMergeRequest,mergeCommit` until the
+  outcome is known.
   `MERGED`: run `merge.sh OWNER/REPO N --confirm-only` and start the post-merge CI watch. A
   pending `autoMergeRequest`: wait for it to merge, or disable it (`gh pr merge N --disable-auto`).
   Only once the PR is merged, or `OPEN` with no auto-merge pending, remove the lock directory

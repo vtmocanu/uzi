@@ -1042,19 +1042,34 @@ echo "+ ${cmd[*]}"
 # The child records its pid in the lock (only while we still own it), then execs gh with
 # that same pid, so a contender sees the lock live for as long as the merge request runs.
 # shellcheck disable=SC2016
+# gh's stderr is captured to classify a failure, then shown.
+forge_err=$(mktemp "${TMPDIR:-/tmp}/uzi-merge-forge.XXXXXX") || { echo "cannot create a temp file; not merging"; exit 3; }
 FORGE_STARTED=1
 sh -c 'python3 -I -c "$1" forge "$2" "$3" "$$" || exit 75; shift 3; exec "$@"' sh \
-  "$LOCK_PY" "$LOCK" "$LOCK_TOKEN" "${cmd[@]}" &
+  "$LOCK_PY" "$LOCK" "$LOCK_TOKEN" "${cmd[@]}" 2>"$forge_err" &
 forge_pid=$!
 merge_rc=0; wait "$forge_pid" || merge_rc=$?
+forge_stderr=$(cat "$forge_err" 2>/dev/null) || forge_stderr=""
+rm -f "$forge_err"
+[ -z "$forge_stderr" ] || printf '%s\n' "$forge_stderr" >&2
 if [ "$merge_rc" -eq 75 ]; then
   # gh never ran, and the lock is not ours: nothing to reconcile.
   FORGE_SETTLED=1
   echo "MERGE_LOCK_LOST: this invocation no longer holds the merge lock; not merging, re-run"; exit 7
 fi
+# A definite refusal: GitHub (or gh's own pre-check, which sends nothing) did not accept the
+# request. Transport and server failures can leave GitHub still merging, so they, and any
+# message not recognised here, never count. gh prints server errors as "GraphQL: <msg> (path)"
+# or "HTTP <code>: <msg>"; the pre-check line is gh's pkg/cmd/pr/merge "is not mergeable: ".
+forge_refused() {
+  [ -n "$forge_stderr" ] || return 1
+  printf '%s\n' "$forge_stderr" | grep -qiE 'HTTP 5[0-9][0-9]|time[d]? ?out|deadline exceeded|connection (reset|refused)|EOF|Something went wrong|TLS|dial tcp' && return 1
+  printf '%s\n' "$forge_stderr" | grep -qE 'Pull request [[:graph:]]+#[0-9]+ is not mergeable: |^GraphQL: .*(Head branch was modified|Base branch was modified|Pull Request is not mergeable|merge conflict|Required status check|approving review|Repository rule violations)|^HTTP (405|409|422): '
+}
 if [ "$merge_rc" -ne 0 ]; then
-  # A definite non-merge: still OPEN at the same head with no auto-merge request pending.
-  if pv=$(gh pr view "$PR" --repo "$REPO" --json state,headRefOid,autoMergeRequest 2>/dev/null) &&
+  # Released only on a definite refusal AND a read showing it still OPEN at the same head
+  # with no auto-merge request pending.
+  if forge_refused && pv=$(gh pr view "$PR" --repo "$REPO" --json state,headRefOid,autoMergeRequest 2>/dev/null) &&
      printf '%s' "$pv" | jq -e --arg h "$head" \
        '.state == "OPEN" and .headRefOid == $h and has("autoMergeRequest") and .autoMergeRequest == null' >/dev/null 2>&1; then
     FORGE_SETTLED=1

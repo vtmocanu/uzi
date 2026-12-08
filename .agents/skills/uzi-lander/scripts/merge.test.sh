@@ -246,8 +246,8 @@ if [ "\${1:-}" = pr ] && [ "\${2:-}" = merge ]; then
     echo "\$crc" > "$WORK/term.contend.rc"
     exit 0
   fi
-  # MERGE_RC=<n>: gh pr merge fails with that exit code (no merge recorded).
-  [ "\${MERGE_RC:-0}" = 0 ] || exit "\$MERGE_RC"
+  # MERGE_RC=<n>: gh pr merge fails with that exit code and MERGE_ERR on stderr (no merge recorded).
+  [ "\${MERGE_RC:-0}" = 0 ] || { [ -z "\${MERGE_ERR:-}" ] || printf '%s\n' "\$MERGE_ERR" >&2; exit "\$MERGE_RC"; }
   echo "\$*" >> "$WORK/merge.log"
   exit 0
 fi
@@ -523,11 +523,29 @@ crc=0; bash "$SCRIPT" test/repo 42 --no-rework-check > "$WORK/term.after.out" 2>
 [ "$crc" -eq 7 ] && grep -qF 'MERGE_LOCK_ABANDONED_IN_FORGE: test/repo#42' "$WORK/term.after.out" \
   || fail "contender after the orphaned merge rc=$crc: $(cat "$WORK/term.after.out")"
 rm -rf "$L"; unset CONTEND_SCRIPT
-# gh pr merge fails: a verified non-merge (OPEN, same head, no auto-merge) releases the lock;
-# an unreadable PR state or a pending auto-merge keeps it.
+# gh pr merge fails: only a definite refusal (gh's pre-check, a known GitHub refusal, HTTP
+# 405/409/422) plus a read showing OPEN at the same head with no auto-merge releases the lock.
+# Transport, 5xx and unrecognised failures keep it even while the PR reads OPEN.
 export MERGE_RC=1
-merge_run forge_fail_verified
-[ "$rc" -eq 3 ] && [ ! -e "$L" ] || fail "verified non-merge rc=$rc or lock kept: $(cat "$WORK/m.forge_fail_verified")"
+for refusal in 'GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)' \
+               'HTTP 422: Unprocessable Entity (https://api.github.com/repos/test/repo/pulls/42/merge)' \
+               'X Pull request test/repo#42 is not mergeable: the merge commit cannot be cleanly created.'; do
+  export MERGE_ERR="$refusal"
+  merge_run forge_fail_refused
+  [ "$rc" -eq 3 ] && [ ! -e "$L" ] || fail "definite refusal kept the lock (rc=$rc): $refusal: $(cat "$WORK/m.forge_fail_refused")"
+  grep -qF "$refusal" "$WORK/m.forge_fail_refused" || fail "gh's stderr was not shown: $(cat "$WORK/m.forge_fail_refused")"
+done
+for ambiguous in 'HTTP 502: Bad Gateway (https://api.github.com/graphql)' \
+                 'Post "https://api.github.com/graphql": read tcp: connection reset by peer' \
+                 'GraphQL: Something went wrong while executing your query. This may be the result of a timeout (mergePullRequest)' \
+                 'an unrecognised failure'; do
+  export MERGE_ERR="$ambiguous"
+  merge_run forge_fail_ambiguous
+  [ "$rc" -eq 3 ] && [ -d "$L" ] || fail "ambiguous failure released the lock (rc=$rc): $ambiguous: $(cat "$WORK/m.forge_fail_ambiguous")"
+  grep -qF 'MERGE_LOCK_ABANDONED_IN_FORGE: test/repo#42' "$WORK/m.forge_fail_ambiguous" || fail "abandoned line missing: $ambiguous"
+  rm -rf "$L"
+done
+export MERGE_ERR='GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)'
 for v in fail pending; do
   export VIEW_AUTOMERGE=$v
   merge_run "forge_fail_$v"
@@ -535,7 +553,7 @@ for v in fail pending; do
   grep -qF 'MERGE_LOCK_ABANDONED_IN_FORGE: test/repo#42' "$WORK/m.forge_fail_$v" || fail "abandoned line missing ($v): $(cat "$WORK/m.forge_fail_$v")"
   rm -rf "$L"
 done
-unset MERGE_RC VIEW_AUTOMERGE
+unset MERGE_RC MERGE_ERR VIEW_AUTOMERGE
 # gh returned 0 but the PR never reads MERGED (exit 9): outcome unknown, lock kept.
 ( unset CONFIRM_AFTER_MERGE; merge_run forge_unconfirmed; echo "$rc" > "$WORK/unconfirmed.rc" )
 [ "$(cat "$WORK/unconfirmed.rc")" -eq 9 ] && [ -d "$L" ] || fail "unconfirmed merge released the lock: $(cat "$WORK/m.forge_unconfirmed")"
