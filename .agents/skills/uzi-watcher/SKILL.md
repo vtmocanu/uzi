@@ -98,8 +98,9 @@ Plan steering is done with the buddy bound by `session-peers` (`buddy: @NAME`);
    ```
 
    **Choose the effort per issue** (table and examples: `.agents/skills/uzi-watcher/effort.md`).
-   An explicit user effort wins verbatim. Otherwise urgent or trust-boundary → `--effort
-   xhigh`; PRD-sized (by scope) or `priority::high` → `--effort high`; else omit `--effort`
+   An explicit user effort wins verbatim. Otherwise urgent or security-change → `--effort
+   xhigh`; trust-boundary-adjacent, PRD-sized (by scope) or `priority::high` → `--effort
+   high`; else omit `--effort`
    (Default: the server applies the owner's Settings, never write `--effort medium`). The
    stronger level wins on overlap. State the effort and a one-line issue-specific reason
    before creating. The script's retries reuse the same flags. The effort never authorizes
