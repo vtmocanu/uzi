@@ -24,6 +24,7 @@ export interface PolicyState {
   loading: boolean;
   error: string;
   reload: () => void;
+  trackSave: () => () => boolean;
   setPolicy: (policy: EvalPublicationPolicy) => void;
 }
 
@@ -70,6 +71,11 @@ export function usePublicationPolicy(repoId: string): PolicyState {
     reload();
   }, [reload]);
 
+  const trackSave = useCallback(() => {
+    const seq = seqRef.current;
+    return () => repoId === currentRef.current && seq === seqRef.current;
+  }, [repoId]);
+
   const setPolicy = useCallback(
     (p: EvalPublicationPolicy) => {
       if (p.repo_id !== repoId || repoId !== currentRef.current) return;
@@ -79,7 +85,7 @@ export function usePublicationPolicy(repoId: string): PolicyState {
     [repoId],
   );
 
-  return { policy: policy?.repo_id === repoId ? policy : null, loading, error, reload, setPolicy };
+  return { policy: policy?.repo_id === repoId ? policy : null, loading, error, reload, trackSave, setPolicy };
 }
 
 let rowKey = 0;
@@ -162,6 +168,7 @@ function PolicyEditor({
     setRowError("");
     setSaving(true);
     onNotice(null);
+    const isCurrent = state.trackSave();
     api
       .putEvalPublicationPolicy(policy.repo_id, {
         revision: policy.revision,
@@ -171,10 +178,13 @@ function PolicyEditor({
       })
       .then(
         (saved) => {
+          if (!isCurrent()) return;
+          setSaving(false);
           onNotice({ tone: "success", text: "Publication policy saved." });
           state.setPolicy(saved);
         },
         (err: unknown) => {
+          if (!isCurrent()) return;
           const text = evalReasonText(err);
           onNotice({ tone: "danger", text: text.nextStep ? `${text.message} ${text.nextStep}` : text.message });
           setSaving(false);
@@ -195,6 +205,7 @@ function PolicyEditor({
           className="mt-0.5 h-4 w-4 shrink-0 accent-brand"
           aria-describedby="policy-draft-pr-help"
           checked={draftPr}
+          disabled={saving}
           onChange={(e) => {
             setDraftPr(e.target.checked);
             onNotice(null);
@@ -206,7 +217,7 @@ function PolicyEditor({
         Turning this off also stops draft pull requests for evals already confirmed on this repository.
       </p>
 
-      <fieldset className="space-y-2" aria-describedby={rowError ? errorId : undefined}>
+      <fieldset className="space-y-2" disabled={saving} aria-describedby={rowError ? errorId : undefined}>
         <legend className="text-sm font-medium text-muted">Expected checks on each draft pull request</legend>
         {rows.length === 0 ? (
           <p className="text-sm text-faint">No expected checks.</p>

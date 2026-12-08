@@ -30,6 +30,7 @@ import type {
   EvalView,
   EvalExpectedCheck,
   HoldoutImageList,
+  ProviderDTO,
 } from "../../lib/apiTypes";
 import { ApiError } from "../../lib/apiError";
 import {
@@ -42,6 +43,7 @@ import {
   type MockTrialSeed,
 } from "../data/evals";
 import { repos } from "./forge";
+import { providersApi } from "./providers";
 import { delay, requireAdmin, requireSession } from "./shared";
 
 // ── Model ─────────────────────────────────────────────────────────────────────
@@ -385,7 +387,7 @@ function estimateSpend(req: EvalCreateRequest): number | null {
   return Math.round(total * 100) / 100;
 }
 
-function create(body: EvalCreateRequest): EvalView {
+function create(body: EvalCreateRequest, providers: ProviderDTO[]): EvalView {
   const req = normalizeCreate(body);
   const digest = stable(req);
   const replay = evals.find((e) => e.owned && e.idempotencyKey === req.idempotency_key);
@@ -407,6 +409,13 @@ function create(body: EvalCreateRequest): EvalView {
     throw invalid("owner already has two non-terminal evals");
   }
   repoOrNotFound(req.repo_id);
+  for (const candidate of req.candidates) {
+    const provider = providers.find((option) => option.id === candidate.provider_id);
+    if (provider && provider.engine !== candidate.harness) {
+      if (provider.credential_mode === "operator_key") throw notFound();
+      throw invalid("provider and candidate harness differ");
+    }
+  }
 
   const maxTrials = req.candidates.reduce((n, c) => n + c.trials, 0);
   const baseSha = req.base_sha ?? MOCK_EVAL_DEFAULT_BASE;
@@ -641,12 +650,7 @@ function confirm(id: string, body: EvalConfirmRequest): EvalView {
   // server confirms but admits no trial. Every unstarted trial records spend_threshold; a graded
   // eval moves to grading (stopGradedEvalAtSpendThreshold), any other completes (StopEvalAdmission).
   if (spendThresholdReached(e)) {
-    for (const t of e.trials) {
-      if (t.status === "not_started" && !t.failure_reason && t.run_id === undefined) t.failure_reason = "spend_threshold";
-    }
-    const graded = (e.summary.grading?.max_pairwise_runs ?? 0) > 0 || latestVersion(e) !== undefined;
-    e.status = graded ? "grading" : "completed";
-    if (!graded) e.finishedAt = nowIso();
+    stopTrialAdmission(e);
     return viewOf(e);
   }
   const first = nextPendingTrial(e);
@@ -660,6 +664,18 @@ function spendThresholdReached(e: MockEval): boolean {
   if (threshold === undefined) return false;
   const spent = e.trials.reduce((sum, t) => sum + (t.usageFinalized ? (t.cost_usd ?? 0) : 0), 0);
   return spent >= threshold;
+}
+
+function stopTrialAdmission(e: MockEval): void {
+  for (const trial of e.trials) {
+    if (trial.status === "not_started" && !trial.failure_reason && trial.run_id === undefined) {
+      trial.failure_reason = "spend_threshold";
+    }
+  }
+  if (e.trials.some((trial) => trial.run_id !== undefined && (!trial.runTerminal || !trial.usageFinalized))) return;
+  const graded = e.summary.grading !== undefined || latestVersion(e) !== undefined;
+  e.status = graded ? "grading" : "completed";
+  if (!graded) e.finishedAt = nowIso();
 }
 
 // ── Public surface ────────────────────────────────────────────────────────────
@@ -765,7 +781,10 @@ export const evalsApi = {
 
   createEval: async (body: EvalCreateRequest): Promise<EvalView> => {
     requireSession();
-    return delay(create(body), 20);
+    const providers = Array.isArray(body.candidates) && body.candidates.some((candidate) => candidate?.provider_id)
+      ? (await providersApi.listProviders()).providers
+      : [];
+    return delay(create(body, providers), 20);
   },
 
   confirmEval: async (id: string, body: EvalConfirmRequest): Promise<EvalView> => {
@@ -983,6 +1002,10 @@ export const evalMockControls = {
   tick: (evalId: string) => {
     const e = ownedOrThrow(evalId);
     if (e.status !== "running") return;
+    if (spendThresholdReached(e)) {
+      stopTrialAdmission(e);
+      return;
+    }
     const next = nextPendingTrial(e);
     if (next) {
       admitTrial(next);

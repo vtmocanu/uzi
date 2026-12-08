@@ -74,7 +74,7 @@ export interface DraftReview {
   required: ConsentFlags;
   floor: number;
   policyBlocked: boolean;
-  setConsent: (flag: ConsentFlag, checked: boolean) => void;
+  setConsent: (flag: ConsentFlag, checked: boolean, revision: number) => void;
   confirm: () => void;
   confirming: boolean;
   confirmNotice: ReviewNotice | null;
@@ -393,8 +393,8 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
   const status = gateStatus(gatesRef.current, { evalId: view.id, seq: renderedSeq, revision: view.revision }, required);
 
   const setConsent = useCallback(
-    (flag: ConsentFlag, checked: boolean) => {
-      dispatch({ type: "consent", revision: renderedRef.current.revision, flag, checked });
+    (flag: ConsentFlag, checked: boolean, revision: number) => {
+      dispatch({ type: "consent", revision, flag, checked });
     },
     [dispatch],
   );

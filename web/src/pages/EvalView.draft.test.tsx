@@ -5,11 +5,12 @@
 // The page's api methods are spies that delegate to it, so a test can drive the server through
 // evalMockControls (another client, the controller, the forge) and still count the page's calls.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { api, type Repo } from "../lib/api";
 import { ApiError } from "../lib/apiError";
 import type { EvalView as EvalViewData } from "../lib/apiTypes";
 import { evalMockControls as ctl, evalsApi } from "../mocks/mockApi/evals";
+import { useDraftReview } from "./evals/useDraftReview";
 import {
   CROSS_ENDPOINT,
   LEAD_ENDPOINT,
@@ -89,6 +90,23 @@ async function attachAndVerifyRed(id: string) {
 }
 
 describe("draft review: exposure and consent", () => {
+  it("binds a consent event to the revision of the disclosure that emitted it", async () => {
+    const draft = await createDraft();
+    const { result, rerender } = renderHook(
+      (revision) => useDraftReview({
+        evalId: draft.id, view: { ...draft, revision }, renderedSeq: revision,
+        refresh: () => 3, applyView: () => 3, onConfirmed: vi.fn(),
+      }),
+      { initialProps: 1 },
+    );
+    const setConsent: (flag: "grading", checked: boolean, revision: number) => void = result.current.setConsent;
+    rerender(2);
+    act(() => setConsent("grading", true, 1));
+    expect(result.current.status.consent.grading).toBe(false);
+    act(() => setConsent("grading", true, 2));
+    expect(result.current.status.consent.grading).toBe(true);
+  });
+
   it("states a lead-only exposure in the CLI's words and enables Confirm once it is ticked", async () => {
     const draft = await createDraft();
     // The mock always discloses pairwise runs; a lead-only draft without them is a constructed view.

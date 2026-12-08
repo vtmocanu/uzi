@@ -331,9 +331,7 @@ export function EvalNew() {
               >
                 <Input
                   id="eval-spend"
-                  type="number"
-                  min={0}
-                  step="0.01"
+                  type="text"
                   inputMode="decimal"
                   value={form.spend}
                   aria-invalid={errors.spend ? true : undefined}
@@ -551,17 +549,19 @@ function ProviderField({
   id,
   providers,
   value,
+  defaultLabel = "None (your own credential)",
   onChange,
 }: {
   id: string;
   providers: ProviderDTO[];
   value: string;
+  defaultLabel?: string;
   onChange: (providerId: string) => void;
 }) {
   return (
     <FieldRow label="Provider" id={id}>
       <Select id={id} value={value} onChange={(e) => onChange(e.target.value)}>
-        <option value="">None (your own credential)</option>
+        <option value="">{defaultLabel}</option>
         {providers.map((p) => (
           <option key={p.id} value={p.id}>
             {p.name} ({HARNESS_NAME[p.engine]})
@@ -639,6 +639,7 @@ function CandidateFields({
           id={idFor("provider")}
           providers={providers}
           value={value.providerId}
+          defaultLabel="Use your selected source for this harness"
           onChange={(providerId) => onChange({ ...value, providerId })}
         />
       </fieldset>

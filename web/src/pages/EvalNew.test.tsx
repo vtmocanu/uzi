@@ -12,6 +12,7 @@ import { ApiError } from "../lib/apiError";
 import type { Card as BoardCard, EvalCreateRequest, EvalView as EvalViewData, ProviderDTO } from "../lib/apiTypes";
 import { CODEX_CURATED_MODELS } from "../lib/codexModels";
 import { evalMockControls as ctl, evalsApi } from "../mocks/mockApi/evals";
+import { providersApi } from "../mocks/mockApi/providers";
 import { expectNoStorageWrites, storageSnapshot } from "./evals/evalDraft.testkit";
 
 vi.mock("../mocks/mockApi/shared", async (original) => ({
@@ -88,13 +89,17 @@ beforeEach(() => {
   ctl.reset("empty");
   mocked.listRepos.mockResolvedValue({ repos: REPOS });
   mocked.listProviders.mockResolvedValue({ enabled: true, allowed_base_urls: [], providers: PROVIDERS });
+  vi.spyOn(providersApi, "listProviders").mockImplementation(mocked.listProviders);
   mocked.getBoard.mockResolvedValue({ board: { cards: CARDS } } as Awaited<ReturnType<typeof api.getBoard>>);
   mocked.createEval.mockImplementation(evalsApi.createEval);
   mocked.getEvalPublicationPolicy.mockImplementation(evalsApi.getEvalPublicationPolicy);
   mocked.putEvalPublicationPolicy.mockImplementation(evalsApi.putEvalPublicationPolicy);
 });
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe("EvalNew", () => {
   it("orders the form: repository and issue, candidates, lead reviewer, limits, publication", async () => {
@@ -261,6 +266,52 @@ describe("EvalNew", () => {
     await screen.findByText(/Policy revision 1\./);
     expect(mocked.putEvalPublicationPolicy).toHaveBeenLastCalledWith("repo-uzi", { revision: 0, draft_pr_enabled: false });
     expect((await evalsApi.getEvalPublicationPolicy("repo-atlas")).revision).toBe(3);
+  });
+
+  it("keeps a fresh policy read when a save from a previous visit to the same repository answers", async () => {
+    renderForm();
+    await fillValid("repo-atlas");
+    fireEvent.click(screen.getByText("Repository publication policy"));
+    await screen.findByText(/Policy revision 2/);
+    let finishSave!: (policy: Awaited<ReturnType<typeof api.putEvalPublicationPolicy>>) => void;
+    mocked.putEvalPublicationPolicy.mockImplementationOnce(() => new Promise((resolve) => { finishSave = resolve; }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Open draft pull requests for evals by default" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
+    fireEvent.change(screen.getByLabelText("Repository"), { target: { value: "repo-uzi" } });
+    await screen.findByText(/These settings belong to vtmocanu\/uzi .* Policy revision 0\./);
+    let finishRead!: (policy: Awaited<ReturnType<typeof api.getEvalPublicationPolicy>>) => void;
+    mocked.getEvalPublicationPolicy.mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve; }));
+    fireEvent.change(screen.getByLabelText("Repository"), { target: { value: "repo-atlas" } });
+    await act(async () => finishSave({ repo_id: "repo-atlas", revision: 3, draft_pr_enabled: true, expected_checks: [] }));
+    expect(screen.queryByText(/Policy revision 3/)).toBeNull();
+    await act(async () => finishRead({ repo_id: "repo-atlas", revision: 4, draft_pr_enabled: false, expected_checks: [] }));
+    expect(await screen.findByText(/Policy revision 4/)).toBeTruthy();
+    expect(screen.queryByText(/Loading the repository/)).toBeNull();
+  });
+
+  it("disables policy edits while saving and restores them on failure", async () => {
+    await evalsApi.putEvalPublicationPolicy("repo-uzi", {
+      revision: 0, draft_pr_enabled: true, expected_checks: [{ app_id: 7, name: "lint" }],
+    });
+    renderForm();
+    await fillValid();
+    fireEvent.click(screen.getByText("Repository publication policy"));
+    const toggle = await screen.findByRole("checkbox", { name: "Open draft pull requests for evals by default" });
+    const controls = [
+      toggle,
+      screen.getByLabelText("GitHub App ID for expected check 1"),
+      screen.getByLabelText("Check name for expected check 1"),
+      screen.getByRole("button", { name: "Remove expected check 1" }),
+      screen.getByRole("button", { name: "Add expected check" }),
+    ];
+    let failSave!: (err: Error) => void;
+    mocked.putEvalPublicationPolicy.mockImplementationOnce(() => new Promise((_, reject) => { failSave = reject; }));
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
+    expect(controls.map((control) => control.matches(":disabled"))).toEqual([true, true, true, true, true]);
+    await act(async () => failSave(new Error("network unavailable")));
+    expect(controls.every((control) => !control.matches(":disabled"))).toBe(true);
+    expect(screen.getByRole("button", { name: "Save policy" }).matches(":disabled")).toBe(false);
   });
 
   it("does not reload the previous repository's policy when its save conflict answers after the switch", async () => {
@@ -583,23 +634,67 @@ describe("EvalNew", () => {
     expect(sentBodies()[0].cross_reviewer).toEqual({ model: "haiku", provider: "prov-claude" });
   });
 
-  it("offers every live provider by name and engine whatever the harness, and sends only its id", async () => {
+  it("distinguishes candidate and reviewer provider defaults", async () => {
+    renderForm();
+    await fillValid();
+    const candidate = within(group("Candidate A")).getByLabelText("Provider");
+    const reviewer = within(group("Lead reviewer")).getByLabelText("Provider");
+    expect(within(candidate).getByRole("option", { name: "Use your selected source for this harness" })).toBeTruthy();
+    expect(within(reviewer).getByRole("option", { name: "None (your own credential)" })).toBeTruthy();
+  });
+
+  it("offers every live provider by name and engine and sends only the ids of matching providers", async () => {
     renderForm();
     await fillValid();
     const select = within(group("Candidate A")).getByLabelText("Provider");
-    expect(within(select).getAllByRole("option").map((o) => o.textContent)).toEqual([
-      "None (your own credential)",
+    expect(within(select).getAllByRole("option").slice(1).map((o) => o.textContent)).toEqual([
       "Team Anthropic (Claude)",
       "Team OpenAI (Codex)",
     ]);
-    fireEvent.change(select, { target: { value: "prov-codex" } });
+    fireEvent.change(select, { target: { value: "prov-claude" } });
     fireEvent.change(within(group("Lead reviewer")).getByLabelText("Provider"), { target: { value: "prov-claude" } });
     fireEvent.click(submitButton());
     await screen.findByText("Eval detail page");
     const body = sentBodies()[0];
-    expect(body.candidates[0].provider_id).toBe("prov-codex");
+    expect(body.candidates[0].provider_id).toBe("prov-claude");
     expect(body.lead_reviewer?.provider).toBe("prov-claude");
     expect(JSON.stringify(body)).not.toMatch(/Team|secret|token|key_/i);
+  });
+
+  it("keeps the form open when the mock refuses a candidate provider from the opposite harness", async () => {
+    renderForm();
+    await fillValid();
+    fireEvent.change(within(group("Candidate A")).getByLabelText("Provider"), { target: { value: "prov-codex" } });
+    fireEvent.click(submitButton());
+    await screen.findByText(/provider and candidate harness differ/i);
+    await expect(mocked.createEval.mock.results[0].value).rejects.toMatchObject({
+      status: 400,
+      body: {
+        reason: "invalid_eval_request",
+        error: "invalid_eval_request: provider and candidate harness differ",
+      },
+    });
+    expect(screen.getByTestId("where").textContent).toBe("/evals/new");
+    expect((await evalsApi.listEvals()).evals).toEqual([]);
+  });
+
+  it("refuses an incomplete spend amount without creating a draft", async () => {
+    renderForm();
+    await fillValid();
+    fireEvent.change(screen.getByLabelText("Spend threshold (USD)"), { target: { value: "1e" } });
+    fireEvent.click(submitButton());
+    expect(screen.queryByText("Enter an amount of zero or more, or leave it empty.")).toBeTruthy();
+    expect(mocked.createEval).not.toHaveBeenCalled();
+  });
+
+  it.each([["", undefined], ["0", 0]])("sends the optional spend threshold for %j", async (input, expected) => {
+    renderForm();
+    await fillValid();
+    fireEvent.change(screen.getByLabelText("Spend threshold (USD)"), { target: { value: input } });
+    fireEvent.click(submitButton());
+    await screen.findByText("Eval detail page");
+    expect(sentBodies()[0].spend_threshold_usd).toBe(expected);
+    expect("spend_threshold_usd" in sentBodies()[0]).toBe(expected !== undefined);
   });
 
   it("writes nothing to browser storage", async () => {

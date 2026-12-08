@@ -438,6 +438,22 @@ describe("confirm", () => {
 describe("serial trial admission", () => {
   beforeEach(() => ctl.reset("empty"));
 
+  it("stops new admissions when finalized usage exactly reaches the spend threshold", async () => {
+    const view = await draft({ spend_threshold_usd: 2 });
+    await confirmAt(view);
+    ctl.finishTrialRun(view.id, "a", 1);
+    ctl.tick(view.id);
+    expect((await mockApi.getEval(view.id)).status).toBe("running");
+    ctl.finalizeUsage(view.id, "a", 1, { costUsd: 2 });
+    ctl.tick(view.id);
+    const stopped = await mockApi.getEval(view.id);
+    expect(stopped.status).toBe("grading");
+    expect(stopped.trials?.filter((trial) => trial.run_id)).toHaveLength(1);
+    expect(stopped.trials?.filter((trial) => !trial.run_id)).toHaveLength(3);
+    expect(stopped.trials?.filter((trial) => !trial.run_id).map((trial) => trial.failure_reason))
+      .toEqual(["spend_threshold", "spend_threshold", "spend_threshold"]);
+  });
+
   it("admits the next trial only once the previous run finished and its usage settled", async () => {
     const view = await draft();
     await confirmAt(view);

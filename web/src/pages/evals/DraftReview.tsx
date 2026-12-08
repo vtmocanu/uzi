@@ -282,7 +282,7 @@ function ConfirmPanel({ review, view }: { review: Review; view: EvalView }) {
                   type="checkbox"
                   className="mt-0.5 h-4 w-4 shrink-0 accent-brand"
                   checked={status.consent[flag]}
-                  onChange={(e) => review.setConsent(flag, e.target.checked)}
+                  onChange={(e) => review.setConsent(flag, e.target.checked, revision)}
                 />
                 <span className="min-w-0 break-words">{text[flag]}</span>
               </label>
