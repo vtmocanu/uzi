@@ -361,10 +361,7 @@ with the bot, so the sender is already `uzi`. Glyph legend:
 - **Replying in the thread on a plan gate**: a bare thread reply on an open
   gate is not a verdict. It gets a nudge — **The plan gate takes Approve,
   Request changes, or Reject — a bare reply isn't a verdict. Press Request
-  changes or Reject to open a form, or open the run in uzi.** Cards posted
-  before this upgrade that were already waiting for a threaded reason or
-  feedback (with a **Reject without reason** button for the reject case) still
-  accept that reply.
+  changes or Reject to open a form, or open the run in uzi.**
 - **Choosing agents from Slack**: when the worker detects a repo roster in
   `.claude/agents/` or `.codex/agents/`, the gate shows **two** approve buttons —
   **Approve · repo agents (N)** and **Approve · my templates** — and lists the
@@ -478,10 +475,9 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   button presses and the question, feedback and reject forms (opening and
   submitting them) share one limit of 20 per minute per Slack user. Only
   presses that open a form, question buttons, run-card button presses and form
-  submissions count; **Approve** and the legacy **Reject without reason**
-  button do not. Over the limit, a press or a thread reply is ignored without a
-  reply, and a form submission shows **Too many requests, try again in a
-  minute** on the form; nothing is sent.
+  submissions count; **Approve** does not. Over the limit, a press or a thread
+  reply is ignored without a reply, and a form submission shows **Too many
+  requests, try again in a minute** on the form; nothing is sent.
 - **Usage-limit pause & resume**: when a run parks on an Anthropic usage
   limit, its root status line edits to `⏸️ Paused · usage limit` and a
   matching reply is threaded under it; the first time the run is working
