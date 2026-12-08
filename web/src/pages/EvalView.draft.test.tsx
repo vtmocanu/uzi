@@ -121,6 +121,9 @@ describe("draft review: exposure and consent", () => {
     await waitFor(() => expect(document.activeElement).toBe(h1));
     // The one-shot flag is cleared from history, so a reload or Back does not refocus.
     await waitFor(() => expect(screen.getByTestId("where").getAttribute("data-state")).toBe("null"));
+    // Clearing the flag must not remount the page or drop focus.
+    expect(document.activeElement).toBe(h1);
+    expect(h1.isConnected).toBe(true);
     first.unmount();
 
     renderEval(draft.id);

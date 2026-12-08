@@ -81,12 +81,11 @@ export function AdminHoldoutImages() {
     setFieldError("");
     // Always send the PUT: the server is idempotent, and the loaded list may be stale (another
     // admin may have removed the digest since), so it cannot prove the digest is still approved.
-    const listed = digests.includes(digest);
     setAdding(true);
     try {
       await api.adminPutHoldoutImage(digest);
       setDraft("");
-      setStatus(listed ? `Already approved ${digest}` : `Approved ${digest}`);
+      setStatus(`Approved ${digest}`);
       await reload();
     } catch (err) {
       setAddError(errorMessage(err, "Failed to approve the image"));

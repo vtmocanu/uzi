@@ -111,7 +111,7 @@ describe("AdminHoldoutImages", () => {
     expect(document.activeElement).toBe(field());
   });
 
-  it("still sends the idempotent PUT for a digest the loaded list shows, and says it was already approved", async () => {
+  it("still sends the idempotent PUT for a digest the loaded list shows (the list may be stale)", async () => {
     mockApi.adminListHoldoutImages.mockResolvedValue({ digests: [DIGEST_A] });
     renderPage();
     await screen.findByRole("button", { name: `Remove ${DIGEST_A}` });
@@ -119,7 +119,7 @@ describe("AdminHoldoutImages", () => {
     typeDigest(DIGEST_A);
     fireEvent.click(screen.getByRole("button", { name: /approve image/i }));
 
-    await waitFor(() => expect(screen.getByRole("status").textContent).toBe(`Already approved ${DIGEST_A}`));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe(`Approved ${DIGEST_A}`));
     // The loaded list may be stale (another admin may have removed it), so the PUT is always sent.
     expect(mockApi.adminPutHoldoutImage).toHaveBeenCalledWith(DIGEST_A);
     expect(document.activeElement).toBe(field());
