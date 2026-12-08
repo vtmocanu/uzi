@@ -189,6 +189,15 @@ green `main` badge can be a subset. *(A future improvement: derive the EXPECTED 
 from the last known-good `main` commit's runs and fail closed until each expected workflow
 has a completed run for the target SHA.)*
 
+**merge.sh refusals (exit 10 exceptions, exits 12-15).**
+
+- Exit 10 exceptions: a running `ci.yml`/`kind-smoke.yml` run finishes since #4107 and is allowed when the PR leaves that file alone; also allowed when its tag is already on origin and `release-ci-coverage.py` reports it covered without that run: the line names the rule.
+- For `vtmocanu/uzi` main, exit 12 means main changed changelog-policy files since the PR's merge-base: rebase or merge main, wait for fresh exact-head CI, re-run `merge.sh`; merges outside it bypass this guard.
+- That check uses the helper's own checkout and an exact GitHub origin URL allowlist for `vtmocanu/uzi`.
+- Exit 13 (`MIGRATION_COLLISION`): an added/renamed/copied migration is at or below the live base head: renumber with `land-prep.sh`, then get fresh exact-head CI and review. Unreadable PR files or base migrations: exit 2. The check shares takeover's parser; a base move outside the lander lock after the snapshot remains a race.
+- Exit 14 (`ACTIVE_HELPER`): wait or cancel with terminal/custody verification. Exit 4: ownership unreadable. Neither permits out-of-band merge.
+- Exit 15 (`CHANGELOG_FRAGMENTS_UNCITED`): 2+ added fragments, no headline cites the PR or a same-repo issue this merge closes; add `#PR` to one.
+
 **merge.sh's release-guard read (#4670).** Before merging, `merge.sh` lists main's
 non-completed runs per status to look for a `chore(release):` commit's CI. A `total_count` that
 disagrees between pages, or with the records fetched, can be a listing that changed mid-read, so

@@ -42,14 +42,24 @@
 # by concurrency; on MERGED the PR's claim is released so the shared list only shows live work,
 # while its trail survives until the post-merge CI result is appended and printed.
 #
+# The lock is owned per invocation (a token in the lock dir): a second invocation from the
+# same session waits (exit 7) unless the first one's pid is gone; the exit trap removes only
+# a lock still carrying this invocation's token; ownership is re-verified right before
+# `gh pr merge` (lost to a TTL break: exit 7, not merged).
+#
 # Lane gate (vtmocanu/uzi into main only): re-checked under the merge lock, as the last step
 # before `gh pr merge`. Self-serve (LANE=self_serve) needs all of: the merge lock held; no
-# release-auto.yml run that is not completed; no `chore(release):` commit among main's last
-# 50 first-parent commits whose tag is missing on origin; the newest decisive (not cancelled,
-# skipped, stale or neutral) push run of ci.yml and kind-smoke.yml on main's tip, or its
-# nearest first-parent ancestor with one, did not fail (main still running is fine); no
-# migration or .github/workflows path in the PR. CI slots (ci-lane.sh) schedule PR CI and
-# are not checked. UZI_LANE_LOG=<file> appends one line per merge:
+# --main-ci-gate (a tower grant); no migration or .github/workflows path in the PR; no
+# release-auto.yml run queued, in progress, waiting, requested or pending; the PR contains
+# current main, or merges cleanly (git merge-tree) with no file it touches changed on main
+# since their merge-base (specs/human.md overlap allowed when clean); every
+# `chore(release):` commit among main's last 50 first-parent commits tagged on origin at
+# that commit; per ci.yml and kind-smoke.yml, walking main from the tip, the first commit
+# with a rerun in flight (refuse) or a decisive (not cancelled, skipped, stale or neutral)
+# completed push run is green (main still running defers to the parent). A completed run
+# with no conclusion is unreadable. CI slots (ci-lane.sh) schedule PR CI and are not
+# checked. A push to main outside merge.sh can still land between the gate and the merge.
+# UZI_LANE_LOG=<file> appends one line per merge:
 #   <UTC time> MERGED #<PR> <merge sha> lane=self_serve|tower_go by=<session>
 #
 # Exit codes:
@@ -78,7 +88,8 @@
 #      as sanitized UNTRUSTED rows). Resolve, fix or dismiss, ack-comments.sh
 #      (--show ID, then ID@DIGEST); re-run.
 #      A lookup behind this check that cannot be read refuses with exit 2 instead.
-#   7  the merge lock is held by another live session (owner printed) — wait, re-run
+#   7  the merge lock is held by another live session or invocation (owner printed), or
+#      was lost before the merge call (MERGE_LOCK_LOST) — wait, re-run
 #   8  head mismatch vs --expect-head
 #   9  the merge command returned but the PR is not MERGED (auto-merge deferred / async
 #      mergeability lag) — poll `gh pr view --json state` yourself before the CI watch
@@ -118,8 +129,9 @@
 #      deletion (delete_branch_on_merge) reads false; on or unreadable, it still runs.
 #  17  LANE=ask_tower reason=<reason>: the lane gate refused self-serve. Send the tower
 #      MERGE?, then re-run with --tower-go after its GO. Reasons: no_merge_lock,
-#      release_auto_active, release_tag_pending, main_ci_red, main_ci_unknown,
-#      lane_paths, or <check>_unreadable (fail closed).
+#      main_ci_gate_needs_tower, lane_paths, release_auto_active, base_overlap,
+#      release_tag_pending, release_tag_mismatch, main_ci_red, main_ci_rerun,
+#      main_ci_unknown, or <check>_unreadable (fail closed).
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -459,18 +471,33 @@ release_tag_of() {
   printf '%s' "$1" | sed -nE 's/^chore\(release\): (v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?)([^0-9A-Za-z.-].*)?$/\1/p'
 }
 
+# The commit an origin tag peels to (lightweight or annotated), printed on success.
+# rc 1 = tag absent or unreadable, 2 = annotated tag object unreadable, 3 = not a commit.
+tag_commit() {  # $1 = tag
+  local ref typ osha
+  ref=$(gh api "repos/$REPO/git/ref/tags/$1" 2>/dev/null) || return 1
+  typ=$(printf '%s' "$ref" | jq -r '.object.type // empty' 2>/dev/null); osha=$(printf '%s' "$ref" | jq -r '.object.sha // empty' 2>/dev/null)
+  if [ "$typ" = tag ] && [ -n "$osha" ]; then
+    ref=$(gh api "repos/$REPO/git/tags/$osha" 2>/dev/null) || return 2
+    typ=$(printf '%s' "$ref" | jq -r '.object.type // empty' 2>/dev/null); osha=$(printf '%s' "$ref" | jq -r '.object.sha // empty' 2>/dev/null)
+  fi
+  [ "$typ" = commit ] && [ -n "$osha" ] || return 3
+  printf '%s' "$osha"
+}
+
 release_run_unneeded() {  # $1 = run head sha, $2 = run title
-  local sha=$1 title=$2 tag ref typ osha root out
+  local sha=$1 title=$2 tag tsha trc root out
   [ -n "$sha" ] || { echo "run has no head sha"; return 1; }
   tag=$(release_tag_of "$title")
   [ -n "$tag" ] || { echo "title names no release tag"; return 1; }
-  ref=$(gh api "repos/$REPO/git/ref/tags/$tag" 2>/dev/null) || { echo "tag $tag is not on origin (a cut still awaiting its CI) or unreadable"; return 1; }
-  typ=$(printf '%s' "$ref" | jq -r '.object.type // empty' 2>/dev/null); osha=$(printf '%s' "$ref" | jq -r '.object.sha // empty' 2>/dev/null)
-  if [ "$typ" = tag ] && [ -n "$osha" ]; then
-    ref=$(gh api "repos/$REPO/git/tags/$osha" 2>/dev/null) || { echo "annotated tag $tag object unreadable"; return 1; }
-    typ=$(printf '%s' "$ref" | jq -r '.object.type // empty' 2>/dev/null); osha=$(printf '%s' "$ref" | jq -r '.object.sha // empty' 2>/dev/null)
-  fi
-  [ "$typ" = commit ] && [ "$osha" = "$sha" ] || { echo "tag $tag does not point at this run's commit"; return 1; }
+  trc=0; tsha=$(tag_commit "$tag") || trc=$?
+  case "$trc" in
+    0) ;;
+    1) echo "tag $tag is not on origin (a cut still awaiting its CI) or unreadable"; return 1 ;;
+    2) echo "annotated tag $tag object unreadable"; return 1 ;;
+    *) tsha="" ;;
+  esac
+  [ "$tsha" = "$sha" ] || { echo "tag $tag does not point at this run's commit"; return 1; }
   root=$(git -C "$HERE" rev-parse --show-toplevel 2>/dev/null) && [ -f "$root/scripts/release-ci-coverage.py" ] \
     || { echo "release-ci-coverage.py not found next to this checkout"; return 1; }
   git -C "$root" cat-file -e "$sha^{commit}" 2>/dev/null || git -C "$root" fetch -q origin "$sha" 2>/dev/null \
@@ -567,27 +594,39 @@ fi
 
 # ---- merge lock (repo-wide, 10-min TTL) ----------------------------------------------------
 SD=$(state_dir) || SD=""
-LOCK=""
+LOCK=""; LOCK_TOKEN=""
+# True when there is no lock (state dir unavailable) or the lock still carries our token.
+lock_owned() { [ -z "$LOCK" ] || [ "$(cat "$LOCK/token" 2>/dev/null)" = "$LOCK_TOKEN" ]; }
 if [ -n "$SD" ]; then
   LOCK="$SD/locks/merge"
   peers_warm_identity
   me=$(self_identity) || { echo "cannot verify merge-lock owner" >&2; exit 3; }
   my_uuid=$(printf '%s' "$me" | cut -f2); my_name=$(printf '%s' "$me" | cut -f1)
+  # Each invocation owns the lock through its own token: two invocations from one session
+  # exclude each other, and an invocation only ever removes the lock its token is in.
+  LOCK_TOKEN="$$.$(date +%s).$RANDOM$RANDOM"
   if ! atomic_mkdir "$LOCK" 2>/dev/null; then
     o_uuid=$(cat "$LOCK/uuid" 2>/dev/null || echo ""); o_name=$(cat "$LOCK/name" 2>/dev/null || echo "?")
+    o_pid=$(cat "$LOCK/pid" 2>/dev/null || echo "")
     age=$(( $(date +%s) - $(stat -c %Y "$LOCK" 2>/dev/null || stat -f %m "$LOCK" 2>/dev/null || date +%s) ))
-    # Break the lock when it is ours, older than the TTL, or its owner is provably dead
-    # (is_live rc 1; rc 2 = registry unknown keeps it, the TTL covers that case).
+    # Break the lock when it is older than the TTL or its owner is provably gone: another
+    # session dead in the registry (is_live rc 1; rc 2 = unknown keeps it, the TTL covers
+    # that), or this session's own invocation whose recorded pid no longer runs.
     dead=0
-    if [ -n "$o_uuid" ]; then is_live "$o_uuid"; [ $? -eq 1 ] && dead=1; fi
-    if [ "$o_uuid" = "$my_uuid" ] || [ "$age" -gt 600 ] || [ "$dead" -eq 1 ]; then
+    if [ "$o_uuid" = "$my_uuid" ]; then
+      [[ "$o_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$o_pid" 2>/dev/null && dead=1
+    elif [ -n "$o_uuid" ]; then
+      is_live "$o_uuid"; [ $? -eq 1 ] && dead=1
+    fi
+    if [ "$age" -gt 600 ] || [ "$dead" -eq 1 ]; then
       rm -rf "$LOCK"; atomic_mkdir "$LOCK" 2>/dev/null || { echo "cannot take the merge lock" >&2; exit 3; }
     else
-      echo "MERGE_LOCK_HELD_BY=$o_name ($o_uuid, ${age}s) — another lander is merging; wait for its main CI run to appear, then re-run"; exit 7
+      echo "MERGE_LOCK_HELD_BY=$o_name ($o_uuid, pid ${o_pid:-?}, ${age}s) — another lander is merging; wait for its main CI run to appear, then re-run"; exit 7
     fi
   fi
+  printf '%s' "$LOCK_TOKEN" > "$LOCK/token"; printf '%s' "$$" > "$LOCK/pid"
   printf '%s' "$my_uuid" > "$LOCK/uuid"; printf '%s' "$my_name" > "$LOCK/name"
-  trap 'rm -rf "$LOCK"' EXIT
+  trap 'lock_owned && rm -rf "$LOCK"' EXIT
 fi
 
 # Changelog policy freshness for this repository's main branch (#3550). Compare
@@ -808,42 +847,68 @@ fi
 # ---- lane gate (vtmocanu/uzi into main): the last check before the merge -------------------
 # Runs under the merge lock, after every other guard, so a preflight result never stands in
 # for it. Any refusal or unreadable input prints one LANE=ask_tower line and exits 17.
+# Remaining race: a push to main that does not go through merge.sh (another tool, a direct
+# push) can land between this read and the merge; --match-head-commit pins only the head.
 LANE_PATHS_RE='^(api/internal/store/migrations/|\.github/workflows/)'
 LANE_WORKFLOWS=(ci.yml kind-smoke.yml)
 LANE_WINDOW=50
 lane_refuse() { echo "LANE=ask_tower reason=$1"; exit 17; }
 lane_gate() {
-  local runs verdict log tag subj wf shas
+  local runs verdict log tag tsha csha subj wf st n shas main_now mb mt_rc pr_paths main_paths overlap
   [ -n "$LOCK" ] || lane_refuse no_merge_lock
+  # The no-PR-CI fast path is a tower grant, never self-serve.
+  [ "$MAIN_CI_GATE" -eq 0 ] || lane_refuse main_ci_gate_needs_tower
   # Migration renumbering and workflow edits stay tower-coordinated (old and new names).
   verdict=$(printf '%s' "$migration_files" | jq -r --arg re "$LANE_PATHS_RE" '
     if type != "array" or any(.[]; (.filename|type) != "string") then error("files") else . end
     | if any(.[] | .filename, (.previous_filename // ""); test($re)) then "hit" else "clear" end' 2>/dev/null) \
     || lane_refuse lane_paths_unreadable
   [ "$verdict" = clear ] || lane_refuse lane_paths
-  # Release automation: any run of the newest page not completed (queued, running, waiting).
-  runs=$(gh api "repos/$REPO/actions/workflows/release-auto.yml/runs?per_page=50" 2>/dev/null) \
-    || lane_refuse release_auto_unreadable
-  verdict=$(printf '%s' "$runs" | jq -r '
-    if (.workflow_runs|type) != "array" or any(.workflow_runs[]; (.status|type) != "string") then error("runs") else . end
-    | if any(.workflow_runs[]; .status != "completed") then "active" else "idle" end' 2>/dev/null) \
-    || lane_refuse release_auto_unreadable
-  [ "$verdict" = idle ] || lane_refuse release_auto_active
-  # A release commit on main whose tag is not on origin yet: the cut still awaits CI and tagging.
+  # Release automation: every active status queried directly; total_count is the whole set.
+  for st in queued in_progress waiting requested pending; do
+    runs=$(gh api "repos/$REPO/actions/workflows/release-auto.yml/runs?status=$st&per_page=1" 2>/dev/null) \
+      || lane_refuse "release_auto_unreadable detail=$st"
+    n=$(printf '%s' "$runs" | jq -r '
+      if (.workflow_runs|type) != "array" or (.total_count|type) != "number"
+         or (.total_count == 0 and (.workflow_runs|length) > 0) then error("runs") else .total_count end' 2>/dev/null) \
+      && [[ "$n" =~ ^[0-9]+$ ]] || lane_refuse "release_auto_unreadable detail=$st"
+    [ "$n" -eq 0 ] || lane_refuse "release_auto_active detail=$st"
+  done
+  # Base overlap and release cuts against main as it is now.
   git -C "$policy_root" fetch -q --no-tags origin +refs/heads/main:refs/remotes/origin/main 2>/dev/null \
     || lane_refuse main_unreadable
-  log=$(git -C "$policy_root" log --first-parent -n "$LANE_WINDOW" --format='%H%x09%s' refs/remotes/origin/main 2>/dev/null) \
-    && [ -n "$log" ] || lane_refuse main_unreadable
-  tag=""
-  while IFS=$'\t' read -r _ subj; do
-    tag=$(release_tag_of "$subj"); [ -z "$tag" ] || break
-  done <<< "$log"
-  if [ -n "$tag" ]; then
-    gh api "repos/$REPO/git/ref/tags/$tag" 2>/dev/null | jq -r '.object.sha // empty' 2>/dev/null | grep -qE '^[0-9a-f]{40}$' \
-      || lane_refuse "release_tag_pending detail=$tag"
+  main_now=$(git -C "$policy_root" rev-parse --verify 'refs/remotes/origin/main^{commit}' 2>/dev/null) \
+    || lane_refuse main_unreadable
+  # Self-serve when the PR already contains main, or when it merges cleanly and main changed
+  # no file the PR touches since their merge-base (specs/human.md overlap is allowed when clean).
+  mb=$(git -C "$policy_root" merge-base "$head" "$main_now" 2>/dev/null) || lane_refuse base_overlap_unreadable
+  if [ "$mb" != "$main_now" ]; then
+    mt_rc=0; git -C "$policy_root" merge-tree --write-tree --no-messages "$main_now" "$head" >/dev/null 2>&1 || mt_rc=$?
+    case "$mt_rc" in
+      0) ;;
+      1) lane_refuse "base_overlap detail=conflict" ;;
+      *) lane_refuse base_overlap_unreadable ;;
+    esac
+    pr_paths=$(git -C "$policy_root" diff --no-ext-diff --no-textconv --no-renames --name-only "$mb" "$head") \
+      || lane_refuse base_overlap_unreadable
+    main_paths=$(git -C "$policy_root" diff --no-ext-diff --no-textconv --no-renames --name-only "$mb" "$main_now") \
+      || lane_refuse base_overlap_unreadable
+    overlap=$(LC_ALL=C comm -12 <(printf '%s\n' "$pr_paths" | LC_ALL=C sort -u) <(printf '%s\n' "$main_paths" | LC_ALL=C sort -u) \
+      | awk 'NF && $0 != "specs/human.md"') || lane_refuse base_overlap_unreadable
+    [ -z "$overlap" ] || lane_refuse "base_overlap detail=$(printf '%s' "$overlap" | head -1 | tr -c '[:alnum:]._/\n-' '_')"
   fi
-  # Main CI: per workflow, the newest decisive push run on the tip or its nearest first-parent
-  # ancestor that has one. Cancelled, skipped, stale and neutral are superseded, not red.
+  # Every release cut in main's window must be tagged on origin at exactly its own commit.
+  log=$(git -C "$policy_root" log --first-parent -n "$LANE_WINDOW" --format='%H%x09%s' "$main_now" 2>/dev/null) \
+    && [ -n "$log" ] || lane_refuse main_unreadable
+  while IFS=$'\t' read -r csha subj; do
+    tag=$(release_tag_of "$subj"); [ -n "$tag" ] || continue
+    tsha=$(tag_commit "$tag") || lane_refuse "release_tag_pending detail=$tag"
+    [ "$tsha" = "$csha" ] || lane_refuse "release_tag_mismatch detail=$tag"
+  done <<< "$log"
+  # Main CI, per workflow: walking main's first parents from the tip, the first commit with a
+  # rerun in flight (attempt > 1, which can hide a known red) or a decisive run decides; a
+  # completed run without a conclusion is unreadable. Cancelled, skipped, stale and neutral
+  # are superseded, and a commit whose runs are all still running defers to its parent.
   shas=$(printf '%s\n' "$log" | cut -f1 | jq -Rsc 'split("\n") | map(select(length > 0))') \
     || lane_refuse main_unreadable
   for wf in "${LANE_WORKFLOWS[@]}"; do
@@ -851,16 +916,26 @@ lane_gate() {
       || lane_refuse "main_ci_unreadable detail=$wf"
     verdict=$(printf '%s' "$runs" | jq -r --argjson shas "$shas" '
       if (.workflow_runs|type) != "array" or any(.workflow_runs[]; (.head_sha|type) != "string"
-           or (.status|type) != "string" or (.id|type) != "number") then error("runs") else . end
-      | [.workflow_runs[] | select(.status == "completed"
-           and ((.conclusion // "") | IN("cancelled", "skipped", "stale", "neutral", "") | not))] as $d
-      | (first($shas[] as $s | [$d[] | select(.head_sha == $s)] | select(length > 0) | max_by(.id)) // null)
-      | if . == null then "unknown" elif .conclusion == "success" then "green" else "red \(.head_sha[0:8])" end' 2>/dev/null) \
+           or (.status|type) != "string" or (.id|type) != "number" or (.run_attempt|type) != "number")
+      then error("runs") else . end
+      | .workflow_runs as $r
+      | (first($shas[] as $s | [$r[] | select(.head_sha == $s)] as $on
+          | if any($on[]; .status != "completed" and .run_attempt > 1) then "rerun \($s[0:8])"
+            elif any($on[]; .status == "completed" and ((.conclusion|type) != "string" or .conclusion == ""))
+              then "unreadable \($s[0:8])"
+            else [$on[] | select(.status == "completed"
+                    and (.conclusion | IN("cancelled", "skipped", "stale", "neutral") | not))] as $d
+              | if ($d|length) == 0 then empty
+                elif ($d | max_by(.id) | .conclusion) == "success" then "green"
+                else "red \($s[0:8])" end
+            end) // "unknown")' 2>/dev/null) \
       || lane_refuse "main_ci_unreadable detail=$wf"
     case "$verdict" in
       green) ;;
       unknown) lane_refuse "main_ci_unknown detail=$wf" ;;
       red\ *) lane_refuse "main_ci_red detail=$wf@${verdict#red }" ;;
+      rerun\ *) lane_refuse "main_ci_rerun detail=$wf@${verdict#rerun }" ;;
+      unreadable\ *) lane_refuse "main_ci_unreadable detail=$wf@${verdict#unreadable }" ;;
       *) lane_refuse "main_ci_unreadable detail=$wf" ;;
     esac
   done
@@ -878,6 +953,8 @@ if [ "$REPO" = vtmocanu/uzi ] && [ "$base" = main ]; then
     lane_gate; LANE_MODE=self_serve; echo "LANE=self_serve"
   fi
 fi
+# A holder past the TTL can lose the lock to another lander: never merge without it.
+lock_owned || { echo "MERGE_LOCK_LOST: another lander took the merge lock (TTL or broken lock); not merging, re-run"; exit 7; }
 cmd=(gh pr merge "$PR" --repo "$REPO" "--$METHOD" --match-head-commit "$head")
 [ "$DELETE" -eq 1 ] && cmd+=(--delete-branch)
 [ "$ADMIN" -eq 1 ] && cmd+=(--admin)

@@ -186,7 +186,7 @@ current `main` with one `main` CI per batch, fixing forward. Releases still gate
   that unblock other PRs or runs (most dependents first), then large or conflict-prone
   PRs, then the rest. Use non-infra changes first as a tie-breaker. Give a large PR at
   most one separable small companion so a red stays attributable. A single merge that
-  passes `merge.sh`'s lane gate needs no `MERGE?` (SKILL.md step 6, *Merge lane*); batch
+  passes `merge.sh`'s lane gate needs no `MERGE?` (`references/self-serve.md`); batch
   grants and the trials above stay with the tower. Include this line in every `MERGE?` or
   slot request:
   `size: <files/+lines>; blocks: <PRs/runs/issues waiting on this merge>; obligation: <exact-head CI yes/no>`.
