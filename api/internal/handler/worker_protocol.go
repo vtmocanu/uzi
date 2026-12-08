@@ -1840,11 +1840,6 @@ func (h *Handler) WorkerRunState(w http.ResponseWriter, r *http.Request) {
 			ack["applied"] = false
 			ack["reason"] = workersvc.FollowupFinalizeReasonRefused
 		}
-		if req.State == "plan_approval_expired" {
-			// Issue #5068: defensive; the service answers every refusal with a typed error.
-			ack["applied"] = false
-			ack["reason"] = workersvc.PlanExpiryReasonRefused
-		}
 		if req.RequireRunning {
 			ack["applied"] = false
 			if run.Status == "running" && run.PauseMode.String == "wall" {

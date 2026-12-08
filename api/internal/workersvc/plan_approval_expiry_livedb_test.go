@@ -520,7 +520,9 @@ SELECT stamped.run_id, $1, $2,
        $3::uuid
 FROM stamped
 RETURNING id`
-	for _, kind := range []string{"cancel", "reject_plan", "stop"} {
+	// Each kind stamps its own stop_kind, so an overwrite would show in stop_kind as well as stop_reason.
+	for _, tc := range []struct{ kind, stopKind string }{{"cancel", "cancelled"}, {"reject_plan", "plan_rejected"}, {"stop", "stopped"}} {
+		kind := tc.kind
 		t.Run(kind, func(t *testing.T) {
 			f := newGateFix(t, 3)
 			id := f.peGated()
@@ -528,7 +530,7 @@ RETURNING id`
 			blocked := f.peBeginExpiry(id, 1, 1)
 			err := blocked.run(func() error {
 				var inserted int64
-				return f.pool.QueryRow(f.ctx, oldCreateStopVerdictInput, kind, "old pod", nil, "cancelled", "owner said so", id, nil).Scan(&inserted)
+				return f.pool.QueryRow(f.ctx, oldCreateStopVerdictInput, kind, "old pod", nil, tc.stopKind, "owner said so", id, nil).Scan(&inserted)
 			})
 			var pgErr *pgconn.PgError
 			if !errors.As(err, &pgErr) || pgErr.Code != "UZ417" || !store.IsPlanExpired(err) {

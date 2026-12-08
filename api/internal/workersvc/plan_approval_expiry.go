@@ -76,7 +76,8 @@ var (
 	// before the expiry statement's snapshot and is still undelivered or unapplied.
 	ErrPlanExpiryVerdictPending = errors.New("an approve or revise for this gate is pending")
 
-	// ErrPlanExpired answers a late owner verdict (approve, revise, reject or cancel) that lost the
+	// ErrPlanExpired answers a late owner plan verdict (approve, revise or reject; a late cancel answers
+	// ErrRunTerminal instead) that lost the
 	// race to the plan-approval expiry terminal: nothing was written. The handler maps it to 409
 	// plan_expired.
 	ErrPlanExpired = errors.New("The plan approval expired and the run was cancelled; this decision was not applied.") //nolint:staticcheck // ST1005: the user-facing sentence is the specified message

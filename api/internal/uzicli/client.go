@@ -1265,7 +1265,7 @@ const ReasonOutcomePendingConfirmationRequired = "outcome_pending_confirmation_r
 const ReasonGateRevisionMismatch = "gate_revision_mismatch"
 
 // ReasonPlanExpired is the server's typed-409 reason code (issue #5068) for a plan-gate verdict
-// (approve, revise, reject or cancel) that lost the race to the plan-approval expiry: the run was
+// (approve, revise or reject; a late cancel gets the plain run-finished 409) that lost the race to the plan-approval expiry: the run was
 // cancelled with stop_reason "plan approval timed out" and the decision was not applied. Unlike
 // ReasonGateRevisionMismatch there is nothing to refetch and retry: the run is finished.
 const ReasonPlanExpired = "plan_expired"
