@@ -119,6 +119,12 @@ func TestCardSamePriorityMarkMidWriteKeepsTheAdmissionTime(t *testing.T) {
 	if _, found, _ := e.n.cards.pick(e.clk.now()); found {
 		t.Fatal("a same-priority mark mid-write must not skip the budget's admission time")
 	}
+	// Past the telemetry floor (the denied attempt stamped the last write) but before the admission
+	// time: only the admission time can still hold the run here.
+	e.clk.advance(cardTelemetryFloor + time.Second)
+	if _, found, _ := e.n.cards.pick(e.clk.now()); found {
+		t.Fatal("due once the telemetry floor passed, before the admission time")
+	}
 	e.clk.advance(10*time.Minute + time.Second)
 	if _, found, _ := e.n.cards.pick(e.clk.now()); !found {
 		t.Fatal("the run must be due once the admission time has passed")
