@@ -299,8 +299,8 @@ func gateBlocks(runID uuid.UUID, base string, repoAgentNames []string, repoAgent
 	}
 
 	// Request changes (PRD #41): the default-styled sibling of Reject — parks the run
-	// for a revision instead of ending it. No confirm dialog: the threaded reply IS
-	// the deliberate step, and the revision is capped server-side.
+	// for a revision instead of ending it. No confirm dialog on the button: it opens
+	// a modal, and submitting that modal is the deliberate step; the revision is capped server-side.
 	requestChanges := slack.NewButtonBlockElement(ActionGateRequestChanges, runID.String(),
 		slack.NewTextBlockObject(slack.PlainTextType, "Request changes", false, false))
 

@@ -11,7 +11,7 @@ import (
 
 // Slack plan-gate claim seam (PRD #4847 m4): the types and interface the server adapter in
 // cmd/server implements over workersvc and the store, so slacksvc stays free of a workersvc
-// import. The handlers that use it (gatekeeper, replier, notifier, modals) build on this file.
+// import. The handlers that use it (gatekeeper, notifier, modals) build on this file.
 
 var (
 	// ErrGateNotWritten marks a SubmitClaimedGate failure raised BEFORE COMMIT was issued: no

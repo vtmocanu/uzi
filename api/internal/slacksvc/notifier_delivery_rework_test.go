@@ -49,6 +49,43 @@ func TestApproveOnInvalidatedAnchorSameDMIsRefused(t *testing.T) {
 	}
 }
 
+// The gatekeeper's gate edit goes only to the anchor's own DM: an owner whose verified DM moved on
+// between the verdict's write and its settle (a relink with no state event) gets neither the old
+// card edited nor the new DM written, only the end text as an ephemeral on the press's channel.
+// The verdict is still recorded and settled.
+func TestGatekeeperGateEditNotSentWhenVerifiedDMIsNoLongerTheAnchors(t *testing.T) {
+	e := newLiveEnv(t, "awaiting_approval")
+	e.withPlan()
+	e.state("awaiting_approval")
+	old := *e.ls.row
+	sub := liveGateSub(e)
+	e.n.SetGateClaimer(sub.cl)
+	g := NewGatekeeper(e.ls, sub, e.fp, nil)
+
+	sub.cl.afterSubmit = func(*fakeClaimer, GateSubmitRequest) {
+		sub.cl.afterSubmit = nil
+		e.relink("U2") // the verdict committed; the settle and the card edit are still to come
+	}
+	m := e.mark()
+	g.HandleBlockAction(context.Background(), pressOn(old.GateTs.String, ActionGateApprove, e.rc.ID))
+
+	if len(sub.cl.submits) != 1 || sub.cl.submits[0].Kind != GateClaimApprove || sub.cl.settled != 1 {
+		t.Fatalf("the approve must still be recorded and settled once: %+v settled %d", sub.cl.submits, sub.cl.settled)
+	}
+	if got := e.fp.updateBlocks[m.updates:]; len(got) != 0 {
+		t.Fatalf("no gate edit may go to either DM: %+v", got)
+	}
+	if got := e.fp.blocks[m.blocks:]; len(got) != 0 {
+		t.Fatalf("nothing may be posted to either DM: %+v", got)
+	}
+	if len(e.fp.ephemerals) == 0 {
+		t.Fatal("the ephemeral fallback is missing: no ephemeral was sent")
+	}
+	if last := e.fp.ephemerals[len(e.fp.ephemerals)-1]; !strings.Contains(last.text, "Plan approved") || last.channel != "D1" {
+		t.Fatalf("the ephemeral fallback is missing: %+v", e.fp.ephemerals)
+	}
+}
+
 // hookPoster runs onUpdate before an UpdateBlocks at a given ts, to model another writer acting
 // while the notifier's edit is in flight.
 type hookPoster struct {
