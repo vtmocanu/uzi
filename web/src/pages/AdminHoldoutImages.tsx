@@ -1,8 +1,8 @@
 // Admin → Holdout images (PRD #4814): the allowlist of container image digests an eval
 // holdout manifest may name. Admin-only (AdminRoute + the admin-only API); owners cannot
 // list it, so this page is the one place the set is visible. Holdout verification also
-// needs the administrator setting `eval_holdouts_enabled` (default off), which lives on
-// Admin → Instance, not here.
+// needs holdouts enabled for the instance (default off; the administrator setting lives on
+// Admin → Instance, not here, and the Evals guide documents it).
 
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
@@ -44,11 +44,28 @@ export function AdminHoldoutImages() {
   const [removeBusy, setRemoveBusy] = useState(false);
   const [removeError, setRemoveError] = useState("");
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  // Remove buttons by digest, and where focus goes once the confirmation closes after a
+  // successful removal: a digest (its Remove button) or "input".
+  const removeButtons = useRef(new Map<string, HTMLButtonElement>());
+  const focusAfterRemove = useRef<string | null>(null);
+
+  // Polite status line for the last completed action (a live region, so it is announced).
+  const [status, setStatus] = useState("");
 
   // Modal moves focus to the dialog container on open; land it on the safe choice instead.
-  // This page effect runs after the Modal's own mount effect, so it wins.
+  // This page effect runs after the Modal's own mount effect, so it wins. On close after a
+  // removal it likewise runs after the Modal's focus restore (the removed row's button),
+  // so focus lands on a row that stays, or on the input when none remain.
   useEffect(() => {
-    if (removing) cancelRef.current?.focus();
+    if (removing) {
+      cancelRef.current?.focus();
+      return;
+    }
+    const target = focusAfterRemove.current;
+    focusAfterRemove.current = null;
+    if (target === null) return;
+    (target === "input" ? inputRef.current : removeButtons.current.get(target))?.focus();
   }, [removing]);
 
   const submitAdd = async (e: FormEvent) => {
@@ -56,20 +73,29 @@ export function AdminHoldoutImages() {
     if (adding) return;
     const digest = draft.trim();
     setAddError("");
+    setStatus("");
     if (!DIGEST_RE.test(digest)) {
       setFieldError(DIGEST_INVALID);
       return;
     }
     setFieldError("");
+    if (digests.includes(digest)) {
+      setDraft("");
+      setStatus(`Already approved ${digest}`);
+      inputRef.current?.focus();
+      return;
+    }
     setAdding(true);
     try {
       await api.adminPutHoldoutImage(digest);
       setDraft("");
+      setStatus(`Approved ${digest}`);
       await reload();
     } catch (err) {
       setAddError(errorMessage(err, "Failed to approve the image"));
     } finally {
       setAdding(false);
+      inputRef.current?.focus();
     }
   };
 
@@ -92,6 +118,9 @@ export function AdminHoldoutImages() {
     setRemoveBusy(true);
     try {
       await api.adminDeleteHoldoutImage(removing);
+      const i = digests.indexOf(removing);
+      focusAfterRemove.current = digests[i + 1] ?? digests[i - 1] ?? "input";
+      setStatus(`Removed ${removing}`);
       setRemoving(null);
       await reload();
     } catch (err) {
@@ -104,7 +133,7 @@ export function AdminHoldoutImages() {
   const invalid = fieldError !== "";
 
   return (
-    <AdminShell description="Approved container image digests that eval holdout manifests may name. Owners cannot list this allowlist. Holdout verification also requires the administrator setting eval_holdouts_enabled, which is off by default.">
+    <AdminShell description="Approved container image digests that eval holdout manifests may name. Owners cannot list this allowlist. Holdout verification also requires holdouts to be enabled for this instance (off by default; see the Evals guide).">
       {loadError && <Alert message={loadError} />}
 
       <Card className="space-y-3">
@@ -114,8 +143,10 @@ export function AdminHoldoutImages() {
             <Input
               id="holdout-image-digest"
               className="font-mono"
+              ref={inputRef}
               value={draft}
-              disabled={adding}
+              readOnly={adding}
+              aria-busy={adding || undefined}
               placeholder="sha256:…"
               autoComplete="off"
               spellCheck={false}
@@ -140,6 +171,9 @@ export function AdminHoldoutImages() {
             {adding ? "Approving…" : "Approve image"}
           </Button>
         </form>
+        <p role="status" aria-live="polite" className="break-all text-xs text-muted">
+          {status}
+        </p>
       </Card>
 
       {loading ? (
@@ -156,7 +190,16 @@ export function AdminHoldoutImages() {
             {digests.map((d) => (
               <li key={d} className="flex items-center justify-between gap-3 px-5 py-3">
                 <code className="min-w-0 break-all font-mono text-xs text-fg">{d}</code>
-                <Button variant="ghost" size="sm" aria-label={`Remove ${d}`} onClick={() => openRemove(d)}>
+                <Button
+                  ref={(el) => {
+                    if (el) removeButtons.current.set(d, el);
+                    else removeButtons.current.delete(d);
+                  }}
+                  variant="ghost"
+                  size="sm"
+                  aria-label={`Remove ${d}`}
+                  onClick={() => openRemove(d)}
+                >
                   Remove
                 </Button>
               </li>

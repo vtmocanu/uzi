@@ -60,11 +60,12 @@ describe("AdminHoldoutImages", () => {
     expect(within(list).getByRole("button", { name: `Remove ${DIGEST_A}` })).toBeTruthy();
   });
 
-  it("explains the allowlist and the eval_holdouts_enabled requirement", async () => {
+  it("explains the allowlist and the holdouts-enabled requirement without the raw setting name", async () => {
     renderPage();
     await screen.findByText(/no approved holdout images/i);
     expect(screen.getByText(/owners cannot list this allowlist/i)).toBeTruthy();
-    expect(screen.getByText(/eval_holdouts_enabled/)).toBeTruthy();
+    expect(screen.getByText(/enabled for this instance \(off by default; see the evals guide\)/i)).toBeTruthy();
+    expect(screen.queryByText(/eval_holdouts_enabled/)).toBeNull();
   });
 
   it("shows an empty state when nothing is approved", async () => {
@@ -86,6 +87,41 @@ describe("AdminHoldoutImages", () => {
     await waitFor(() => expect(mockApi.adminListHoldoutImages).toHaveBeenCalledTimes(2));
     expect(await screen.findByRole("button", { name: `Remove ${DIGEST_A}` })).toBeTruthy();
     expect(field().value).toBe("");
+  });
+
+  it("keeps the field enabled while approving, announces the result and returns focus to it", async () => {
+    let finish: () => void = () => {};
+    mockApi.adminPutHoldoutImage.mockReturnValue(new Promise<void>((resolve) => (finish = resolve)));
+    renderPage();
+    await screen.findByText(/no approved holdout images/i);
+    mockApi.adminListHoldoutImages.mockResolvedValue({ digests: [DIGEST_A] });
+
+    typeDigest(DIGEST_A);
+    field().focus();
+    fireEvent.click(screen.getByRole("button", { name: /approve image/i }));
+
+    await screen.findByRole("button", { name: /approving/i });
+    expect(field().disabled).toBe(false);
+    expect(field().readOnly).toBe(true);
+    expect(field().getAttribute("aria-busy")).toBe("true");
+
+    finish();
+    expect((await screen.findByRole("status")).textContent).toBe(`Approved ${DIGEST_A}`);
+    await waitFor(() => expect(field().readOnly).toBe(false));
+    expect(document.activeElement).toBe(field());
+  });
+
+  it("says when the digest is already approved without calling the API", async () => {
+    mockApi.adminListHoldoutImages.mockResolvedValue({ digests: [DIGEST_A] });
+    renderPage();
+    await screen.findByRole("button", { name: `Remove ${DIGEST_A}` });
+
+    typeDigest(DIGEST_A);
+    fireEvent.click(screen.getByRole("button", { name: /approve image/i }));
+
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe(`Already approved ${DIGEST_A}`));
+    expect(mockApi.adminPutHoldoutImage).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(field());
   });
 
   it.each([
@@ -138,6 +174,44 @@ describe("AdminHoldoutImages", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await waitFor(() => expect(screen.queryByRole("button", { name: `Remove ${DIGEST_A}` })).toBeNull());
     expect(screen.getByRole("button", { name: `Remove ${DIGEST_B}` })).toBeTruthy();
+  });
+
+  it("focuses Cancel when the confirmation opens", async () => {
+    mockApi.adminListHoldoutImages.mockResolvedValue({ digests: [DIGEST_A] });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: `Remove ${DIGEST_A}` }));
+    const dialog = await screen.findByRole("dialog");
+    expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: /cancel/i }));
+  });
+
+  it("announces a removal and moves focus to the next row's Remove button", async () => {
+    mockApi.adminListHoldoutImages.mockResolvedValue({ digests: [DIGEST_A, DIGEST_B] });
+    mockApi.adminDeleteHoldoutImage.mockResolvedValue(undefined);
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: `Remove ${DIGEST_A}` }));
+    const dialog = await screen.findByRole("dialog");
+
+    mockApi.adminListHoldoutImages.mockResolvedValue({ digests: [DIGEST_B] });
+    fireEvent.click(within(dialog).getByRole("button", { name: /^remove image$/i }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("button", { name: `Remove ${DIGEST_A}` })).toBeNull());
+    expect(screen.getByRole("status").textContent).toBe(`Removed ${DIGEST_A}`);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: `Remove ${DIGEST_B}` }));
+  });
+
+  it("moves focus to the field when the last approved image is removed", async () => {
+    mockApi.adminListHoldoutImages.mockResolvedValue({ digests: [DIGEST_A] });
+    mockApi.adminDeleteHoldoutImage.mockResolvedValue(undefined);
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: `Remove ${DIGEST_A}` }));
+    const dialog = await screen.findByRole("dialog");
+
+    mockApi.adminListHoldoutImages.mockResolvedValue({ digests: [] });
+    fireEvent.click(within(dialog).getByRole("button", { name: /^remove image$/i }));
+
+    await screen.findByText(/no approved holdout images/i);
+    expect(document.activeElement).toBe(field());
   });
 
   it("cancelling the confirmation leaves the digest approved", async () => {
