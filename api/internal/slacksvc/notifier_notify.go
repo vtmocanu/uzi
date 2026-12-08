@@ -32,9 +32,9 @@ import (
 // decision is applied after that check's verdict (an owner with no link settles a durable
 // notification as delivered whatever Off says). A revocation (unlink, opt-out, deactivation) that
 // commits before the query of the last VerifiedDM ahead of the post starts (the judge re-check, for
-// a judge_review with a run; otherwise the final VerifiedDM) stops the DM; one that commits later,
-// including while that query runs, does not: nothing between that query and the post re-reads the
-// link.
+// a judge_review with a run; otherwise the final VerifiedDM) is seen by that query, so the DM is not
+// posted. One that commits later is seen only if it commits before that query's snapshot is taken;
+// nothing between that query and the post re-reads the link.
 //
 // A durable notification (ev.deliveryID set, issue #1675) is marked delivered after the
 // DM posts, and also on the terminal no-link outcomes (the user has no confirmed Slack
@@ -64,8 +64,9 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 	// while it was in flight must still stop the post (PRD #4845). An owner whose revocation (unlink,
 	// opt-out, deactivation) committed before this query started gets nothing: no link settles a
 	// durable notification, as above, and a transient failure leaves it pending for the Redeliverer. A
-	// revocation that commits later, including while this query runs, is not seen by it; the fences
-	// and the post below still follow it.
+	// revocation that commits later is seen only if it commits before this query's snapshot is taken;
+	// for a judge_review with a run the re-check below can still see it, otherwise nothing before the
+	// post re-reads the link.
 	channel, _, verdict := n.verifier.VerifiedDM(ctx, ev.userID)
 	if verdict != VerdictMatch {
 		if verdict == VerdictUndeliverable {
@@ -95,8 +96,8 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 	// routing, from a deliberate second (fresh) read of the owner's view instead of the memoized one
 	// above, and then the destination (a relink or unlink while the lookup or that read ran), which is
 	// re-checked after the read, not before it. A revocation that committed before the re-check's
-	// query started stops the post; one that commits later, including while that query runs, does
-	// not. judge_review carries no codex or credential fence, so no fence pass is re-run. The post,
+	// query started stops the post; one that commits later is seen only if it commits before that
+	// query's snapshot is taken. judge_review carries no codex or credential fence, so no fence pass is re-run. The post,
 	// settle and prune below use the drain's ctx, never the lookup's.
 	if label, looked := n.judgeRunLabel(ctx, ev); looked {
 		// judge_review is an automation kind, so the fresh read is forced here, ahead of the re-check.
