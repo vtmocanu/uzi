@@ -111,7 +111,7 @@ describe("AdminHoldoutImages", () => {
     expect(document.activeElement).toBe(field());
   });
 
-  it("says when the digest is already approved without calling the API", async () => {
+  it("still sends the idempotent PUT for a digest the loaded list shows, and says it was already approved", async () => {
     mockApi.adminListHoldoutImages.mockResolvedValue({ digests: [DIGEST_A] });
     renderPage();
     await screen.findByRole("button", { name: `Remove ${DIGEST_A}` });
@@ -120,7 +120,8 @@ describe("AdminHoldoutImages", () => {
     fireEvent.click(screen.getByRole("button", { name: /approve image/i }));
 
     await waitFor(() => expect(screen.getByRole("status").textContent).toBe(`Already approved ${DIGEST_A}`));
-    expect(mockApi.adminPutHoldoutImage).not.toHaveBeenCalled();
+    // The loaded list may be stale (another admin may have removed it), so the PUT is always sent.
+    expect(mockApi.adminPutHoldoutImage).toHaveBeenCalledWith(DIGEST_A);
     expect(document.activeElement).toBe(field());
   });
 

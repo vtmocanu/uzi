@@ -40,7 +40,12 @@ export async function createDraft(
 }
 
 function Where() {
-  return <output data-testid="where">{useLocation().pathname}</output>;
+  const location = useLocation();
+  return (
+    <output data-testid="where" data-state={JSON.stringify(location.state ?? null)}>
+      {location.pathname}
+    </output>
+  );
 }
 
 /** The detail route, plus links to hop between evals the way a user would. `state` is the arriving navigation's. */

@@ -441,7 +441,7 @@ function previewPublication(choice: PublishChoice, repoAllowsDrafts: boolean | u
   }
   if (repoAllowsDrafts === undefined) return "The repository's publication policy decides.";
   return repoAllowsDrafts
-    ? "This repository allows draft pull requests, so each trial opens one unless the connection cannot open draft pull requests; the draft review shows the resolved mode."
+    ? "This repository allows draft pull requests, so trials can open draft pull requests; the draft review shows the resolved mode."
     : "This repository opted out of draft pull requests, so trials stay local.";
 }
 

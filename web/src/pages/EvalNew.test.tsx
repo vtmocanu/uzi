@@ -311,7 +311,7 @@ describe("EvalNew", () => {
     expect(hint).not.toMatch(/warning level|hard ceiling/);
     await waitFor(() =>
       expect(screen.getByTestId("publish-preview").textContent).toBe(
-        "This repository allows draft pull requests, so each trial opens one unless the connection cannot open draft pull requests; the draft review shows the resolved mode.",
+        "This repository allows draft pull requests, so trials can open draft pull requests; the draft review shows the resolved mode.",
       ),
     );
     // A reviewer's empty effort is the server's cross-check default, not the runtime's.

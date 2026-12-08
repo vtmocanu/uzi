@@ -109,7 +109,9 @@ function EvalViewPage({ id }: { id: string }) {
     if (!arrivedFromCreate || !shown || arrivalFocusedRef.current) return;
     arrivalFocusedRef.current = true;
     headingRef.current?.focus();
-  }, [arrivedFromCreate, shown]);
+    // Clear the one-shot flag from history so a reload or Back does not move focus again.
+    navigate({ pathname: location.pathname, search: location.search, hash: location.hash }, { replace: true, state: null });
+  }, [arrivedFromCreate, shown, navigate, location.pathname, location.search, location.hash]);
 
   if (snap.unavailable) return <Unavailable />;
 

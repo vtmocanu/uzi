@@ -119,6 +119,8 @@ describe("draft review: exposure and consent", () => {
     const first = renderEval(draft.id, [], { evalCreated: true });
     const h1 = await heading();
     await waitFor(() => expect(document.activeElement).toBe(h1));
+    // The one-shot flag is cleared from history, so a reload or Back does not refocus.
+    await waitFor(() => expect(screen.getByTestId("where").getAttribute("data-state")).toBe("null"));
     first.unmount();
 
     renderEval(draft.id);
