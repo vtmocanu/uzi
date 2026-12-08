@@ -32,7 +32,7 @@ SELECT * FROM cross_checks WHERE checker_run_id = @child_id;
 -- name: CreateCodeCrossCheckChild :one
 -- Preserve the lead's frozen inference policy; declared requirements keep their repo-hint source.
 -- The five model_provider_* columns (PRD #4574 M2) are stamped from sqlc.narg parameters: all NULL is a vendor checker, all set is a provider-bound checker. createRunAtomic decides the lane under the shared secret-mutation lock (checkerLaneDecision) and verifyRunBinding asserts the inserted row equals the resolution, so an unstamped provider decision fails closed (errProviderBindingMismatch).
--- Code stage only: the child runs on the lead's worker, so a provider-bound stamp additionally requires that worker to carry its engine's provider capabilities (the SQL twin of workerSupportsProvider for kind cross_check): the Codex provider capabilities and codex_provider_checker_v1 for a Codex child, claude_provider_v1 and claude_provider_checker_v1 for a Claude child (PRD #4322 M2), and nothing else is admitted; a vendor stamp (model_provider_id NULL) is unaffected.
+-- Code stage only: the child runs on the lead's worker, so a provider-bound stamp additionally requires that worker to carry its engine's provider capabilities (the SQL twin of workerSupportsProvider for kind cross_check): the Codex provider capabilities and codex_provider_checker_v1 for a Codex child (plus codex_provider_operator_v1 when the stamped mode is operator_key, PRD #5028 D4), claude_provider_v1 and claude_provider_checker_v1 for a Claude child (PRD #4322 M2), and nothing else is admitted; a vendor stamp (model_provider_id NULL) is unaffected.
 INSERT INTO runs (id, user_id, repo_id, kind, target_run_id, harness, priority,
  report_only, budget_wall_seconds, dispatched_at, auto_approve, issue_title,
  issue_description, required_capabilities, hinted_capabilities, ignored_inferred_capabilities, trigger_source, worker_id, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
@@ -53,7 +53,8 @@ WHERE lead.id = @lead_run_id AND lead.user_id = @user_id AND lead.worker_id = @w
        WHEN 'codex' THEN
         ('codex_provider_v1' = ANY(w.protocol_capabilities) AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
          AND 'codex_runtime_v2' = ANY(w.protocol_capabilities) AND 'codex_runtime_v3' = ANY(w.protocol_capabilities)
-         AND 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))
+         AND 'codex_provider_checker_v1' = ANY(w.protocol_capabilities)
+         AND (sqlc.narg('model_provider_key_mode')::text IS DISTINCT FROM 'operator_key' OR 'codex_provider_operator_v1' = ANY(w.protocol_capabilities)))
        WHEN 'claude' THEN
         ('claude_provider_v1' = ANY(w.protocol_capabilities) AND 'claude_provider_checker_v1' = ANY(w.protocol_capabilities))
        ELSE false

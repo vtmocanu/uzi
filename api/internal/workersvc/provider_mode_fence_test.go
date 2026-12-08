@@ -59,10 +59,12 @@ func TestUnusableBindingShapesAreStaleAtEveryClaimFence(t *testing.T) {
 	}{
 		{"unknown mode", func(r *store.Run) { r.ModelProviderKeyMode = pgtype.Text{String: "bogus_mode", Valid: true} },
 			[]string{capability.ClaudeProviderV1}},
+		// The worker carries codex_provider_operator_v1 (PRD #5028 D4) so the worker-capability backstop in front
+		// of the mode dispatch passes and this case still pins the stale refusal of frozenOperatorKey.
 		{"operator_key on the Codex engine (operator mode is Claude only)", func(r *store.Run) {
 			r.Harness = "codex"
 			r.ModelProviderKeyMode = pgtype.Text{String: "operator_key", Valid: true}
-		}, []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3}},
+		}, []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexProviderOperatorV1}},
 		{"operator_key without a revision (partial shape)", func(r *store.Run) {
 			r.ModelProviderKeyMode = pgtype.Text{String: "operator_key", Valid: true}
 			r.ModelProviderRevision = pgtype.Int4{}

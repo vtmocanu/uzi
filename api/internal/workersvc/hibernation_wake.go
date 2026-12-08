@@ -146,7 +146,7 @@ func (s *Service) DemandWake(ctx context.Context, runID, workerID uuid.UUID) (De
 		return DemandWakeNone, nil
 	}
 
-	if providerBoundRun(run) && !workerSupportsProvider(w, run.Harness, run.Kind, run.EgressProfileID.Valid) {
+	if providerBoundRun(run) && !workerSupportsRunProvider(w, run, run.EgressProfileID.Valid) {
 		return DemandWakeNone, nil
 	}
 
@@ -236,7 +236,7 @@ func (s *Service) ReleaseStaleWake(ctx context.Context, runID uuid.UUID) (bool, 
 		if rerr != nil {
 			return false, rerr
 		}
-		stale = providerBoundRun(run) && !workerSupportsProvider(w, run.Harness, run.Kind, run.EgressProfileID.Valid)
+		stale = providerBoundRun(run) && !workerSupportsRunProvider(w, run, run.EgressProfileID.Valid)
 	}
 	if !stale {
 		return false, nil

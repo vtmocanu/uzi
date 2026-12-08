@@ -296,7 +296,7 @@ func TestWorkerSupportsProviderCodexJudge(t *testing.T) {
 		{"no capabilities, judge", nil, runkind.Judge, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := workerSupportsProvider(store.Worker{ProtocolCapabilities: tc.caps}, harnessCodex, tc.kind, false); got != tc.want {
+			if got := workerSupportsProvider(store.Worker{ProtocolCapabilities: tc.caps}, harnessCodex, tc.kind, providerKeyModeUser, false); got != tc.want {
 				t.Fatalf("workerSupportsProvider(codex, %s) = %t, want %t", tc.kind, got, tc.want)
 			}
 		})

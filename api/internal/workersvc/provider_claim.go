@@ -303,7 +303,8 @@ func (s *Service) lockedUserKeyRefusal(ctx context.Context, q any, locked store.
 // openWithAutoRetry, recordRunCredential or SetRunAnthropicSecret, so runs.anthropic_secret_id and
 // anthropic_rejected_at stay untouched, and the claiming worker's anthropic_bind_mode is ignored.
 //
-// The claiming worker must advertise its engine provider capability (checked before any read); a
+// The claiming worker must advertise its engine provider capability (checked before any read, with the
+// frozen key mode: an organization-funded Codex run also needs codex_provider_operator_v1, PRD #5028 D4); a
 // profile-bound job also needs claude_provider_isolated_v1 (PRD #4322 M3), and its provider host must still
 // be an operator-listed isolated provider host on port 443, judged after the destination and before the open.
 //
@@ -312,7 +313,7 @@ func (s *Service) lockedUserKeyRefusal(ctx context.Context, q any, locked store.
 // and the possibly re-keyed payload is never delivered.
 func (s *Service) assembleProviderBinding(ctx context.Context, wkr store.Worker, run store.Run) (*ClaimProviderBinding, error) {
 	// Require the complete engine protocol before any binding read or vault open.
-	if !workerSupportsProvider(wkr, run.Harness, run.Kind, run.EgressProfileID.Valid) {
+	if !workerSupportsRunProvider(wkr, run, run.EgressProfileID.Valid) {
 		return nil, errProviderLaneClaimRefused
 	}
 	// PRD #4540 R8: dispatch on the frozen key mode before any lookup. No arm falls back to the other
@@ -636,7 +637,14 @@ func (s *Service) lockedOperatorRefusal(ctx context.Context, q any, locked store
 // M3), mirroring the SQL clause on r.egress_profile_id. A caller deciding for a run passes whether its row has an
 // egress_profile_id; the term applies to kind job only, so a caller deciding for another kind passes false (the
 // code cross-check fast-fail does, for runkind.CrossCheck, though it has a run in hand).
-func workerSupportsProvider(w store.Worker, engine, kind string, isolated bool) bool {
+//
+// mode is the run's frozen key mode (providerKeyModeUser, providerKeyModeOperator, or "" for a caller with
+// no frozen mode). A Codex run bound to an organization-funded key (providerKeyModeOperator) additionally
+// needs codex_provider_operator_v1 on every lane (PRD #5028 D4): a worker that predates the provider-key
+// screening of issue #4947 must never receive an organization key. The term is Codex-only and
+// mode-conditional, mirroring the SQL term inside each Codex provider arm, so a Codex user_key run and every
+// Claude run keep their predicate.
+func workerSupportsProvider(w store.Worker, engine, kind, mode string, isolated bool) bool {
 	if kind == runkind.EvalGrade && (!slices.Contains(w.ProtocolCapabilities, capability.EvalGradeV1) ||
 		!slices.Contains(w.ProtocolCapabilities, capability.EvalGradeProviderV1)) {
 		return false
@@ -654,10 +662,23 @@ func workerSupportsProvider(w store.Worker, engine, kind string, isolated bool) 
 			slices.Contains(w.ProtocolCapabilities, capability.CodexRuntimeV2) &&
 			slices.Contains(w.ProtocolCapabilities, capability.CodexRuntimeV3) &&
 			(kind != runkind.Judge || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderJudgeV1)) &&
-			((kind != runkind.CrossCheck && kind != runkind.EvalGrade) || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderCheckerV1))
+			((kind != runkind.CrossCheck && kind != runkind.EvalGrade) || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderCheckerV1)) &&
+			(mode != providerKeyModeOperator || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderOperatorV1))
 	default:
 		return false
 	}
+}
+
+// workerSupportsRunProvider is workerSupportsProvider for a caller holding the run row: the engine, the
+// kind and the frozen key mode come from the run, so no call site can forget to pass the mode. The mode is
+// the raw column (not frozenBindingMode), the same literal the SQL terms compare, so a partial or unknown
+// shape is never read as "not organization-funded" here when the SQL would read it as organization-funded.
+func workerSupportsRunProvider(w store.Worker, run store.Run, isolated bool) bool {
+	mode := ""
+	if run.ModelProviderKeyMode.Valid {
+		mode = run.ModelProviderKeyMode.String
+	}
+	return workerSupportsProvider(w, run.Harness, run.Kind, mode, isolated)
 }
 
 // promotionRunBinding is the run-shaped view of the frozen provider binding the promoter's locked

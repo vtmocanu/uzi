@@ -102,7 +102,7 @@ func TestWorkerSupportsProviderIsolatedJob(t *testing.T) {
 		{"an unknown engine", withIso, "gemini", runkind.Job, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := workerSupportsProvider(store.Worker{ProtocolCapabilities: tc.caps}, tc.engine, tc.kind, tc.isolated); got != tc.want {
+			if got := workerSupportsProvider(store.Worker{ProtocolCapabilities: tc.caps}, tc.engine, tc.kind, providerKeyModeUser, tc.isolated); got != tc.want {
 				t.Fatalf("workerSupportsProvider(%s, %s, isolated=%t) with %v = %t, want %t", tc.engine, tc.kind, tc.isolated, tc.caps, got, tc.want)
 			}
 		})

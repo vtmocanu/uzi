@@ -52,7 +52,8 @@ WHERE lead.id = $9 AND lead.user_id = $10 AND lead.worker_id = $11
        WHEN 'codex' THEN
         ('codex_provider_v1' = ANY(w.protocol_capabilities) AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
          AND 'codex_runtime_v2' = ANY(w.protocol_capabilities) AND 'codex_runtime_v3' = ANY(w.protocol_capabilities)
-         AND 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))
+         AND 'codex_provider_checker_v1' = ANY(w.protocol_capabilities)
+         AND ($6::text IS DISTINCT FROM 'operator_key' OR 'codex_provider_operator_v1' = ANY(w.protocol_capabilities)))
        WHEN 'claude' THEN
         ('claude_provider_v1' = ANY(w.protocol_capabilities) AND 'claude_provider_checker_v1' = ANY(w.protocol_capabilities))
        ELSE false
@@ -79,7 +80,7 @@ type CreateCodeCrossCheckChildParams struct {
 
 // Preserve the lead's frozen inference policy; declared requirements keep their repo-hint source.
 // The five model_provider_* columns (PRD #4574 M2) are stamped from sqlc.narg parameters: all NULL is a vendor checker, all set is a provider-bound checker. createRunAtomic decides the lane under the shared secret-mutation lock (checkerLaneDecision) and verifyRunBinding asserts the inserted row equals the resolution, so an unstamped provider decision fails closed (errProviderBindingMismatch).
-// Code stage only: the child runs on the lead's worker, so a provider-bound stamp additionally requires that worker to carry its engine's provider capabilities (the SQL twin of workerSupportsProvider for kind cross_check): the Codex provider capabilities and codex_provider_checker_v1 for a Codex child, claude_provider_v1 and claude_provider_checker_v1 for a Claude child (PRD #4322 M2), and nothing else is admitted; a vendor stamp (model_provider_id NULL) is unaffected.
+// Code stage only: the child runs on the lead's worker, so a provider-bound stamp additionally requires that worker to carry its engine's provider capabilities (the SQL twin of workerSupportsProvider for kind cross_check): the Codex provider capabilities and codex_provider_checker_v1 for a Codex child (plus codex_provider_operator_v1 when the stamped mode is operator_key, PRD #5028 D4), claude_provider_v1 and claude_provider_checker_v1 for a Claude child (PRD #4322 M2), and nothing else is admitted; a vendor stamp (model_provider_id NULL) is unaffected.
 func (q *Queries) CreateCodeCrossCheckChild(ctx context.Context, arg CreateCodeCrossCheckChildParams) (Run, error) {
 	row := q.db.QueryRow(ctx, createCodeCrossCheckChild,
 		arg.ChildID,

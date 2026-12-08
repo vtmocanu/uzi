@@ -58,6 +58,14 @@ export const CODEX_PROVIDER_JUDGE_CAPABILITY = "codex_provider_judge_v1";
  *  advertising it, and client.ts requireProviderCapability refuses one on a registration that did not. */
 export const CODEX_PROVIDER_CHECKER_CAPABILITY = "codex_provider_checker_v1";
 
+/** The protocol capability that marks a build carrying the provider-key screening (issue #4947: the
+ *  fail-closed key screening and key-shape refusal on every transcript, log and finding sink), which is
+ *  what makes a worker safe to hold an organization-funded key (PRD #5028 D4). Advertised under the Codex
+ *  harness gate next to CODEX_PROVIDER_CAPABILITY, not in the cross-check slots block. The api requires it
+ *  (mode-conditionally) for a Codex run bound to an organization-funded provider, on every lane; the
+ *  worker never sees the key mode, and the claim shape is unchanged, so nothing in this image reads it. */
+export const CODEX_PROVIDER_OPERATOR_CAPABILITY = "codex_provider_operator_v1";
+
 /** The additional protocol capability a worker must advertise (at register) to accept a Claude
  *  provider-bound CROSS-CHECK claim (PRD #4322 M2): this image runs the provider checker path
  *  (cross-check-runner.ts provider branch with the final provider-key sinks). Advertised with a

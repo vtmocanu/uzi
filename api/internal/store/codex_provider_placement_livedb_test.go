@@ -148,7 +148,8 @@ func TestCodexProviderPlacementMatrixLiveDB(t *testing.T) {
 func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	ctx, dsn := standIsolatedDB(t, "codex_placement_")
 	// The fixtures need the head schema (model_providers columns added after 00523), so the database
-	// is migrated to the head; the test then steps the placement function back: the Claude checker
+	// is migrated to the head; the test then steps the placement function back: the Codex operator
+	// Down (PRD #5028 D4) lands on the Claude checker migration's definition, the Claude checker
 	// Down lands on the user-scope migration's definition, the user-scope Down on the Codex checker
 	// migration's, the Codex checker Down on 00545's definition, the 00545 Down on 00544's, the 00544
 	// Down on 00534's, then the 00523 Down lands on 00521's definition (00534's own Down is not
@@ -172,15 +173,35 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	const definition = `SELECT pg_get_functiondef('fn_placement_admitting_workers(runs,text,timestamptz,timestamptz,interval,boolean,text[])'::regprocedure)`
-	// liveHead is the live definition, read before any Down is applied. It is the Claude checker
-	// migration's definition (the Claude checker clause on the user-scope definition). The Claude
-	// checker Down lands on userScopeHead, the user-scope definition with the run_env_v2 clause over
+	// operatorHead is the live definition, read before any Down is applied. It is the Codex operator
+	// migration's definition (PRD #5028 D4: the operator term at the end of the Codex provider arm on the
+	// Claude checker definition). The operator Down lands on liveHead, the Claude checker migration's
+	// definition (the Claude checker clause on the user-scope definition); the Claude checker Down lands
+	// on userScopeHead, the user-scope definition with the run_env_v2 clause over
 	// fn_run_env_capability_ok; the user-scope Down then lands on the Codex checker migration's
-	// definition, which is the head the rest of the chain steps back from. Both migrations are looked
+	// definition, which is the head the rest of the chain steps back from. All migrations are looked
 	// up by name, so a renumber on landing does not break the test.
-	var liveHead string
-	if err := tx.QueryRow(ctx, definition).Scan(&liveHead); err != nil {
+	var operatorHead string
+	if err := tx.QueryRow(ctx, definition).Scan(&operatorHead); err != nil {
 		t.Fatal(err)
+	}
+	const codexOperatorClause = " AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'codex_provider_operator_v1' = ANY(w.protocol_capabilities))"
+	liveHead := strings.Replace(operatorHead, codexOperatorClause, "", 1)
+	if liveHead == operatorHead {
+		t.Fatal("live head definition carries no codex_provider_operator_v1 clause")
+	}
+	operatorMigration := migrationFileBySuffix(t, "_placement_codex_provider_operator_capability.sql")
+	for _, stmt := range migrationDownStatements(t, operatorMigration) {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var afterOperatorDown string
+	if err := tx.QueryRow(ctx, definition).Scan(&afterOperatorDown); err != nil {
+		t.Fatal(err)
+	}
+	if afterOperatorDown != liveHead {
+		t.Fatal("Codex operator Down did not restore exactly the Claude checker definition")
 	}
 	const claudeCheckerClause = " AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities))"
 	userScopeHead := strings.Replace(liveHead, claudeCheckerClause, "", 1)
@@ -418,7 +439,18 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	if restored != liveHead {
-		t.Fatal("Claude checker Up did not restore the exact live head definition")
+		t.Fatal("Claude checker Up did not restore the exact Claude checker definition")
+	}
+	for _, stmt := range migrationUpStatements(t, operatorMigration) {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.QueryRow(ctx, definition).Scan(&restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored != operatorHead {
+		t.Fatal("Codex operator Up did not restore the exact live head definition")
 	}
 }
 

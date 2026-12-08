@@ -66,7 +66,27 @@ func testCodexOperatorFreezeAndClaim(t *testing.T, allUsers bool) {
 		[]string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3})
 	runID := f.issue(t)
 	f.env.exec(`UPDATE runs SET harness = 'codex' WHERE id = $1`, runID)
+
+	// PRD #5028 D4, the worker floor: a Codex operator_key run is claimable only by a worker advertising
+	// codex_provider_operator_v1. The worker above carries every other Codex provider capability (the
+	// rc.29 to rc.33 shape), so the claim returns nothing: the run stays queued (not parked, not stale),
+	// and no sealed key is read.
 	payload, err := f.claim(t)
+	if payload != nil || err != nil {
+		t.Errorf("claim on a worker without codex_provider_operator_v1 = delivered %t, error %v, want nothing claimed", payload != nil, err)
+	}
+	if r := mustRun(t, f.env, runID); r.Status != "queued" || r.HoldReason.Valid || r.ClaimGeneration != 0 {
+		t.Errorf("run after the refused claim: status=%s hold=%v claim_generation=%d, want queued, no hold, generation 0", r.Status, r.HoldReason, r.ClaimGeneration)
+	}
+	if n := sinkReads(trace); n != 0 {
+		t.Errorf("claim on a worker without codex_provider_operator_v1 read %d sealed keys, want zero", n)
+	}
+
+	// With the capability the claim reaches the M1 frozenOperatorKey fence (operator mode is Claude only
+	// until M2 opens the Codex recipient path) and parks the run stale.
+	f.env.exec(`UPDATE workers SET protocol_capabilities = protocol_capabilities || $2 WHERE id = $1`, f.workerID,
+		[]string{capability.CodexProviderOperatorV1})
+	payload, err = f.claim(t)
 	if payload != nil || err != nil {
 		t.Errorf("claim = delivered %t, error %v, want no delivered claim", payload != nil, err)
 	}

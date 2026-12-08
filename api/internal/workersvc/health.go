@@ -279,6 +279,13 @@ const (
 	// Codex JUDGE needs codex_provider_judge_v1 on top of the Codex provider trio and
 	// codex_provider_v1, so a fleet supporting only ordinary Codex provider runs leaves it queued.
 	reasonNoCodexProviderJudgeCapableWorker = "no worker that supports Codex provider judges (codex_provider_judge_v1) is online"
+	// reasonNoCodexProviderOperatorCapableWorker (PRD #5028 D4) names the one missing capability of an
+	// organization-funded (operator_key) Codex run on any lane: the owner has a worker that satisfies the
+	// run's ordinary Codex provider protocol (including the judge or checker clause for those kinds) but
+	// none advertising codex_provider_operator_v1, the mark of a build carrying the provider-key screening of
+	// issue #4947. It is emitted only after a re-count with the mode unset finds such a worker, so a fleet
+	// that is missing more than this capability keeps today's judge, job or generic reason.
+	reasonNoCodexProviderOperatorCapableWorker = "no worker that supports organization-funded Codex providers (codex_provider_operator_v1) is online"
 	// reasonNoProviderJobCapableWorker (PRD #4322 M1b) is the job counterpart: a provider-bound JOB
 	// needs claude_provider_job_v1 (and claude_provider_v1) on a non-Docker job runner, so a fleet that
 	// only supports ordinary provider runs or vendor jobs still leaves it queued, and this names why.
@@ -1618,7 +1625,7 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 				slices.Contains(w.ProtocolCapabilities, protocol) &&
 				(!r.EvalGradePairwise || slices.Contains(w.ProtocolCapabilities, capability.EvalGradePairwiseV1)) &&
 				(r.Kind != runkind.EvalGrade || !r.ModelProviderKeyMode.Valid ||
-					workerSupportsProvider(store.Worker{ProtocolCapabilities: w.ProtocolCapabilities}, r.Harness, r.Kind, r.EgressProfileID.Valid))
+					workerSupportsProvider(store.Worker{ProtocolCapabilities: w.ProtocolCapabilities}, r.Harness, r.Kind, r.ModelProviderKeyMode.String, r.EgressProfileID.Valid))
 		}) {
 			return unavailable
 		}
@@ -1789,7 +1796,9 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 	// provider protocol intersection. Keep this ahead of the priority re-label.
 	// Read errors fall through, as with the other capability rungs.
 	if r.ModelProviderKeyMode.Valid {
-		params := store.CountOnlineWorkersSatisfyingProviderParams{UserID: r.UserID, Engine: r.Harness, Kind: r.Kind}
+		// ModelProviderKeyMode drives the Codex operator term of the count (PRD #5028 D4); a Claude run and a
+		// Codex user_key run ignore it.
+		params := store.CountOnlineWorkersSatisfyingProviderParams{UserID: r.UserID, Engine: r.Harness, Kind: r.Kind, ModelProviderKeyMode: r.ModelProviderKeyMode}
 		if r.EvalGradePairwise {
 			params.EvalGradeRunID = pgconv.UUID(r.ID)
 		}
@@ -1797,6 +1806,19 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 		if cerr != nil {
 			slog.Error("health: count online workers satisfying provider", "run_id", r.ID, "error", cerr)
 		} else if c == 0 {
+			// Tell a fleet missing only codex_provider_operator_v1 from one missing more: the second count
+			// drops only the operator requirement (mode unset), the same base-count idiom as the job runner
+			// below. A failed re-count falls through to today's reasons.
+			if r.Harness == harnessCodex && r.ModelProviderKeyMode.String == providerKeyModeOperator {
+				base := params
+				base.ModelProviderKeyMode = pgtype.Text{}
+				n, berr := s.q.CountOnlineWorkersSatisfyingProvider(ctx, base)
+				if berr != nil {
+					slog.Error("health: count online workers satisfying provider (without operator mode)", "run_id", r.ID, "error", berr)
+				} else if n > 0 {
+					return reasonNoCodexProviderOperatorCapableWorker
+				}
+			}
 			if r.Kind == runkind.Judge && r.Harness == harnessClaude {
 				return reasonNoProviderJudgeCapableWorker
 			}
