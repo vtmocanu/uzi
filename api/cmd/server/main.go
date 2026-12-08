@@ -527,9 +527,9 @@ func run() error {
 	// Request-changes buttons. It rides workersvc's ownership-checked claimed-gate
 	// write (via the gateSubmitter adapter, which keeps slacksvc free of a
 	// workersvc import) and reads run status itself for stale-click handling.
-	// One delivery verifier (PRD #4845) shared by the notifier and the interactive handlers wired
-	// below: every outbound run call re-resolves the owner's DM right before it is made, through
-	// one cache.
+	// One delivery verifier (PRD #4845) shared by the notifier, the gatekeeper, the gate modals, the
+	// card actions and the Home publisher wired below: every outbound run call re-resolves the
+	// owner's DM right before it is made, through one cache.
 	slackDelivery := slacksvc.NewDeliveryVerifier(q, slackPoster, slog.Default())
 	slackGate := slacksvc.NewGatekeeper(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
 	slackGate.SetDeliveryVerifier(slackDelivery)
@@ -2147,8 +2147,9 @@ func (g gateSubmitter) SubmitApproval(ctx context.Context, userID, runID uuid.UU
 }
 
 // translateGateSubmitErr maps the run service's errors on the unclaimed submit path (SubmitInput,
-// which carries the replier's follow_up, and SubmitApproval) to their slacksvc translations,
-// keeping slacksvc free of a workersvc import; claimed gate verdicts use translateClaimedGateErr.
+// which carries the replier's follow_up, and SubmitApproval, which has no Slack caller left) to
+// their slacksvc translations, keeping slacksvc free of a workersvc import; claimed gate verdicts
+// use translateClaimedGateErr.
 // It maps ErrReviseCapReached (PRD #41), ErrInvalidSelection (PRD #37 M7) and
 // *GateRevisionMismatchError (PRD #1795 M5, the superseded notice), plus ErrApprovalMilestonesMoved
 // (#2680, mapped to the same superseded notice), ErrPlanRevisionPending (#3080), and the follow_up

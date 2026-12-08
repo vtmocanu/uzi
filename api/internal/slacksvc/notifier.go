@@ -321,7 +321,8 @@ func WithExtensionCap(fn func(context.Context) (int, error)) NotifierOption {
 }
 
 // WithDeliveryVerifier injects the verifier shared with the gatekeeper, the gate modals, the card
-// actions and the Home publisher, so they all use one DM cache. Without it the notifier builds one from its own store and poster.
+// actions and the Home publisher, so they all use one DM cache. Without it the notifier builds
+// one from its own store and poster.
 func WithDeliveryVerifier(v *DeliveryVerifier) NotifierOption {
 	return func(n *Notifier) { n.verifier = v }
 }
