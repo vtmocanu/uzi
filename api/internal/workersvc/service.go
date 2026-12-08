@@ -1129,6 +1129,10 @@ type Store interface {
 	// still-unapplied cancel inputs in the same statement (issue #3860). Only SetState's
 	// stop_kind='cancelled' arm uses it; the count is transitioned runs (0 or 1).
 	CancelRunByWorkerSettlingCancel(ctx context.Context, arg store.CancelRunByWorkerSettlingCancelParams) (int64, error)
+	// CancelRunByWorkerPlanExpiry (issue #5068) is the plan-approval expiry terminal: CancelRunByWorker
+	// plus the claim generation, gate revision, no-stop_kind and no-pending-verdict guards, stamping
+	// stop_kind 'cancelled', stop_reason 'plan approval timed out' and plan_expired_at.
+	CancelRunByWorkerPlanExpiry(ctx context.Context, arg store.CancelRunByWorkerPlanExpiryParams) (int64, error)
 	// SupersedeRunByWorker is the live-worker terminal transition for an mr_rework or
 	// ci_fix run superseded by a concurrent branch advance: status 'cancelled',
 	// stop_kind='branch_moved', NULL failure fields, a server-composed stop_reason. Like
@@ -4496,8 +4500,11 @@ type StateRequest struct {
 	// worker's content-free report that checkpoint publication is withheld by a secret-scan
 	// restriction, or that it cleared. Valid only on `running`; recorded AFTER the status write as a
 	// fenced, server-ordered fact and never able to fail it.
-	CheckpointPublication      *CheckpointPublicationReport    `json:"checkpoint_publication,omitempty"`
-	SourcePublication          *SourcePublicationReport        `json:"source_publication,omitempty"`
+	CheckpointPublication *CheckpointPublicationReport `json:"checkpoint_publication,omitempty"`
+	SourcePublication     *SourcePublicationReport     `json:"source_publication,omitempty"`
+	// PlanApprovalExpiry (issue #5068, feature plan_approval_expiry_v1) is the gate revision a
+	// plan_approval_expired report names. Valid only on that status, which requires it.
+	PlanApprovalExpiry         *PlanApprovalExpiry             `json:"plan_approval_expiry,omitempty"`
 	RegisterNonce              string                          `json:"register_nonce,omitempty"`
 	MemoryEpisode              *int64                          `json:"memory_episode,omitempty"`
 	GateCheckpointWitness      *apitypes.GateCheckpointWitness `json:"gate_checkpoint_witness,omitempty"`
@@ -4519,7 +4526,7 @@ type StateRequest struct {
 	RequireClaimedSource bool `json:"require_claimed_source,omitempty"`
 	// CompletionFinalHead is the durably delivered final SHA, negotiated separately from permits.
 	CompletionFinalHead *string `json:"completion_final_head,omitempty"`
-	State               string  `json:"status"` // running|awaiting_approval|awaiting_input|awaiting_followup|limit_wait|recovery_wait|paused|pause_failed|credential_switch|credential_switch_failed|credential_switch_held|credential_switch_hold_settled|credential_switch_uncertain|codex_switch_stopped|clarification_settled|completed|failed
+	State               string  `json:"status"` // running|awaiting_approval|awaiting_input|awaiting_followup|limit_wait|recovery_wait|paused|pause_failed|credential_switch|credential_switch_failed|credential_switch_held|credential_switch_hold_settled|credential_switch_uncertain|codex_switch_stopped|clarification_settled|followup_finalize|plan_approval_expired|completed|failed
 	// OpID is the credential-switch operation id (issue #4201, feature credential_switch_apply_v1)
 	// the credential_switch_failed, credential_switch_held and credential_switch_uncertain reports
 	// are fenced to. Optional on the first two (absent keeps the pre-#4201 unfenced behaviour),
@@ -4990,6 +4997,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	if err := validateFollowupFinalizeShape(req); err != nil {
 		return store.Run{}, false, err
 	}
+	if err := validatePlanApprovalExpiryShape(req); err != nil {
+		return store.Run{}, false, err
+	}
 	if req.RequireRunning && (req.State != "awaiting_input" || req.ClaimGeneration == nil || *req.ClaimGeneration <= 0) {
 		return store.Run{}, false, fmt.Errorf("%w: require_running requires awaiting_input and positive claim_generation", ErrInvalidState)
 	}
@@ -5070,6 +5080,12 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		return s.setEvalTrialState(ctx, wkr, owned, req)
 	}
 
+	// Issue #5068: the plan-approval expiry terminal takes its own claim transaction (worker row,
+	// then run row) and decides every precedence itself, so it dispatches before the generic
+	// no-op exits below, which would otherwise answer a replay or a refusal without a reason.
+	if req.State == statePlanApprovalExpired {
+		return s.expirePlanApproval(ctx, wkr, runID, req)
+	}
 	if (req.RecoveryDetail == nil || *req.RecoveryDetail != RecoveryDetailSourceEndDeclined) && ownerHoldRefusesReport(owned, req) {
 		if req.ClaimGeneration != nil && (owned.ClaimGeneration != *req.ClaimGeneration || owned.ClaimReleasedAt.Valid) {
 			return owned, false, ErrStaleClaim
@@ -6832,8 +6848,12 @@ type TerminalCancelledSignal struct {
 // ConsumeInputsResult carries steering inputs or consume-nothing control for an owned run.
 type ConsumeInputsResult struct {
 	TerminalCancelled *TerminalCancelledSignal
-	Inputs            []InputDTO
-	CredentialSwitch  *CredentialSwitchSignal
+	// TerminalOutcome (issue #5068) accompanies TerminalCancelled: plan_expiry when the plan-approval
+	// expiry terminal cancelled the run (runs.plan_expired_at is set), owner_cancel otherwise. It is a
+	// sibling of the stop-only signal, which stays exactly {run_id, generation}.
+	TerminalOutcome  string
+	Inputs           []InputDTO
+	CredentialSwitch *CredentialSwitchSignal
 	// Receipts marks a read-only replay a receipt-capable worker must ACK and apply (issue
 	// #1673). Absent, the reply was consumed on read: an older api pod mid-roll, or a legacy
 	// worker, and the worker routes it with no receipts.
@@ -6913,7 +6933,7 @@ func (s *Service) consumeInputsLocked(ctx context.Context, wkr store.Worker, run
 	if run.Status == "cancelled" && run.ClaimGeneration > 0 && run.Kind != "chat" {
 		return ConsumeInputsResult{TerminalCancelled: &TerminalCancelledSignal{
 			RunID: run.ID, Generation: run.ClaimGeneration,
-		}}, nil
+		}, TerminalOutcome: TerminalOutcomeFor(run)}, nil
 	}
 	sig := PendingCredentialSwitchSignal(run)
 	if sig != nil && !inPlaceSwitchDrains(wkr, run.Harness) {
@@ -7181,6 +7201,9 @@ type RunOwnershipInfo struct {
 	ClaimReleased          bool
 	GateRevision           int64
 	CancellationRequested  bool
+	// PlanExpired (issue #5068) is true when the plan-approval expiry terminal cancelled the run
+	// (runs.plan_expired_at is set); the worker reads it to tell a plan expiry from an owner cancel.
+	PlanExpired bool
 	// Issue #4838: the park cause and phase, the side row's active hold reason, and the
 	// same-generation auth-hold fence, so a worker that lost the ACK of a
 	// publication_forge_auth_rejected park can reconcile it. Nil when absent.
@@ -7213,6 +7236,7 @@ func (s *Service) RunOwnership(ctx context.Context, wkr store.Worker, runID uuid
 		ClaimReleased:         run.ClaimReleasedAt.Valid,
 		GateRevision:          run.GateRevision,
 		CancellationRequested: row.CancellationRequested,
+		PlanExpired:           run.PlanExpiredAt.Valid,
 	}
 	if run.RecoveryRetryNotBefore.Valid {
 		t := run.RecoveryRetryNotBefore.Time

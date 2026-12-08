@@ -211,6 +211,11 @@ func (s *Service) submitInputForRun(ctx context.Context, userID, runID uuid.UUID
 	// 409, the capability gate, the roster check). This read is not the guard: every verdict
 	// write below re-checks the same predicate atomically in SQL, under the run-row lock, and a
 	// 0-row result is answered as a mismatch too (verdictNotWritten / reviseNotWritten).
+	// Issue #5068: a plan verdict for a run whose plan approval expired is answered plan_expired,
+	// ahead of the expected-revision and terminal answers (a cancel keeps ErrRunTerminal below).
+	if gateVerdictKind(kind) && run.PlanExpiredAt.Valid {
+		return SubmitInputResult{}, ErrPlanExpired
+	}
 	if opts.ExpectedGateRevision != nil {
 		if !gateVerdictKind(kind) {
 			return SubmitInputResult{}, ErrExpectedGateRevisionNotApplicable
@@ -496,7 +501,14 @@ func (s *Service) submitInputForRun(ctx context.Context, userID, runID uuid.UUID
 		if _, err := s.q.CreateStopVerdictInput(ctx, store.CreateStopVerdictInputParams{
 			RunID: runID, Kind: kind, Body: pgconv.TextOrNull(cleanBody), StopKind: pgconv.TextOrNull(stopKindFor(kind)), StopReason: stopReasonParam(body),
 		}); err != nil {
-			return SubmitInputResult{}, err
+			if errors.Is(err, pgx.ErrNoRows) {
+				// Issue #5068: the row-local plan_expired_at guard matched nothing; a run whose plan
+				// approval expired is answered as such, every other 0-row result keeps the raw error.
+				if perr := s.stopVerdictPlanExpired(ctx, userID, runID, kind); perr != nil {
+					return SubmitInputResult{}, perr
+				}
+			}
+			return SubmitInputResult{}, mapPlanExpired(err)
 		}
 		return SubmitInputResult{ServerSide: false}, nil
 	}
@@ -616,7 +628,15 @@ func (s *Service) submitInputForRun(ctx context.Context, userID, runID uuid.UUID
 			ClientRef:            opts.clientRefParam(),
 		}); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
+				// Issue #5068: a cancel blocked behind the expiry finds the run terminal; a reject
+				// is told the plan expired. Both before the generic not-written answer.
+				if perr := s.stopVerdictPlanExpired(ctx, userID, runID, kind); perr != nil {
+					return SubmitInputResult{}, perr
+				}
 				return SubmitInputResult{}, s.verdictNotWritten(ctx, userID, runID, opts.ExpectedGateRevision, ErrRunNotFound)
+			}
+			if store.IsPlanExpired(err) {
+				return SubmitInputResult{}, planExpiredFor(kind)
 			}
 			return SubmitInputResult{}, err
 		}
@@ -672,7 +692,7 @@ func (s *Service) submitInputForRun(ctx context.Context, userID, runID uuid.UUID
 			return SubmitInputResult{}, s.reviseNotWritten(ctx, userID, runID, opts.ExpectedGateRevision)
 		}
 		if err != nil {
-			return SubmitInputResult{}, err
+			return SubmitInputResult{}, mapPlanExpired(err)
 		}
 		return SubmitInputResult{ServerSide: false, ID: row.ID, CreatedAt: row.CreatedAt.Time}, nil
 	}
@@ -725,7 +745,7 @@ func (s *Service) enqueueGateApproval(ctx context.Context, run store.Run, body s
 		RunID: run.ID, Body: pgconv.TextOrNull(cleanBody), ExpectedGateRevision: pgconv.Int8Ptr(expected), ClientRef: clientRef,
 	})
 	if err != nil {
-		return SubmitInputResult{}, store.RunUserInput{}, err
+		return SubmitInputResult{}, store.RunUserInput{}, mapPlanExpired(err)
 	}
 	return SubmitInputResult{ServerSide: false, ID: row.ID, CreatedAt: row.CreatedAt.Time}, row, nil
 }
@@ -968,7 +988,7 @@ func (s *Service) submitApproval(ctx context.Context, userID uuid.UUID, run stor
 		})
 		if err != nil {
 			if !errors.Is(err, pgx.ErrNoRows) || expected != nil || !refusable {
-				return SubmitInputResult{}, store.RunUserInput{}, err
+				return SubmitInputResult{}, store.RunUserInput{}, mapPlanExpired(err)
 			}
 			// An unbound refusal on a refusable attempt is the #2680 source predicate (the
 			// unbound path has no other refusal besides a vanished run, which the re-read below
@@ -977,6 +997,9 @@ func (s *Service) submitApproval(ctx context.Context, userID uuid.UUID, run stor
 			refreshed, gerr := s.GetRun(ctx, userID, run.ID)
 			if gerr != nil {
 				return SubmitInputResult{}, store.RunUserInput{}, gerr // ErrRunNotFound stays a 404
+			}
+			if refreshed.PlanExpiredAt.Valid {
+				return SubmitInputResult{}, store.RunUserInput{}, ErrPlanExpired
 			}
 			if terminalStatuses[refreshed.Status] {
 				return SubmitInputResult{}, store.RunUserInput{}, ErrRunTerminal

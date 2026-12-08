@@ -413,7 +413,7 @@ func (s *Service) submitSemanticApproval(ctx context.Context, tx pgx.Tx, run sto
 		RunMaxIterations: int32(iterations), RunTimeoutSeconds: int32(s.p.RunTimeout.Seconds()), MilestoneBudgetCap: milestoneBudgetCap, SizeBudgetFactorL: sizeBudgetFactorL, BudgetWallCeilingSeconds: budgetDurationSeconds(s.p.RunWallCeiling),
 	})
 	if err != nil {
-		return SubmitInputResult{}, err
+		return SubmitInputResult{}, mapPlanExpired(err)
 	}
 	if opts.OverrideCapabilities {
 		if err = s.OverrideRunRequiredCapabilities(ctx, run.UserID, run.ID, run.GateRevision); err != nil {

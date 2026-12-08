@@ -68,12 +68,19 @@ func checkExpectedGateRevision(run store.Run, expected int64) error {
 // the cap is actually spent. A matching run whose cap is NOT spent lost a race with a
 // re-presentation at the same revision (the write did not happen), so it is a mismatch too.
 func (s *Service) reviseNotWritten(ctx context.Context, userID, runID uuid.UUID, expected *int64) error {
-	if expected == nil {
-		return ErrReviseCapReached
-	}
 	run, err := s.GetRun(ctx, userID, runID)
 	if err != nil {
+		if expected == nil {
+			return ErrReviseCapReached
+		}
 		return err
+	}
+	// Issue #5068: a revise that lost the race to the plan-approval expiry is told so first.
+	if run.PlanExpiredAt.Valid {
+		return ErrPlanExpired
+	}
+	if expected == nil {
+		return ErrReviseCapReached
 	}
 	if err := checkExpectedGateRevision(run, *expected); err != nil {
 		return err
@@ -105,6 +112,11 @@ func (s *Service) verdictNotWritten(ctx context.Context, userID, runID uuid.UUID
 	if err != nil {
 		return err
 	}
+	// Issue #5068: a verdict that lost the race to the plan-approval expiry is told so, before any
+	// gate-revision answer: the run is cancelled, the client must not refetch and retry.
+	if run.PlanExpiredAt.Valid {
+		return ErrPlanExpired
+	}
 	if expected == nil {
 		return fallback
 	}
@@ -127,4 +139,16 @@ func approveClearRevision(row store.RunUserInput) (int64, bool) {
 	default:
 		return 0, true
 	}
+}
+
+// stopVerdictPlanExpired answers a CreateStopVerdictInput 0-row result for a run whose plan
+// approval expired (issue #5068): the row-local runs.plan_expired_at guard matched nothing. A
+// cancel finds the run terminal (ErrRunTerminal); a reject or stop is ErrPlanExpired. It returns
+// nil for every other run (including an unreadable one), so the caller keeps its existing answer.
+func (s *Service) stopVerdictPlanExpired(ctx context.Context, userID, runID uuid.UUID, kind string) error {
+	run, err := s.GetRun(ctx, userID, runID)
+	if err != nil || !run.PlanExpiredAt.Valid {
+		return nil //nolint:nilerr // an unreadable run keeps the caller's own answer
+	}
+	return planExpiredFor(kind)
 }

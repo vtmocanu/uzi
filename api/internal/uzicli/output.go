@@ -56,7 +56,8 @@ type ExitError struct {
 	// ({"error", "reason"}), empty when the body carried no `reason` (today's plain
 	// {"error"} shape). It lets a command branch on the exact server condition instead of
 	// string-matching the human message — PRD #1391 Run B M3d's cancel reads it for
-	// "outcome_pending_confirmation_required". Advisory: the exit code is unaffected.
+	// "outcome_pending_confirmation_required", and issue #5068's "plan_expired" (ReasonPlanExpired:
+	// a verdict that lost the race to the plan-approval expiry). Advisory: the exit code is unaffected.
 	Reason string
 	// CurrentGateRevision is the run's plan-gate revision from a 409 gate_revision_mismatch
 	// body (PRD #1795 D5; Reason == ReasonGateRevisionMismatch), so the CLI can name the

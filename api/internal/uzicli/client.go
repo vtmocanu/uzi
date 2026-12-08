@@ -1264,6 +1264,12 @@ const ReasonOutcomePendingConfirmationRequired = "outcome_pending_confirmation_r
 // carried on *ExitError.CurrentGateRevision.
 const ReasonGateRevisionMismatch = "gate_revision_mismatch"
 
+// ReasonPlanExpired is the server's typed-409 reason code (issue #5068) for a plan-gate verdict
+// (approve, revise or reject; a late cancel gets the plain run-finished 409) that lost the race to the plan-approval expiry: the run was
+// cancelled with stop_reason "plan approval timed out" and the decision was not applied. Unlike
+// ReasonGateRevisionMismatch there is nothing to refetch and retry: the run is finished.
+const ReasonPlanExpired = "plan_expired"
+
 // ReasonCodexPoolUnavailable is the typed 422 reason (issue #3719) beside the stable
 // no_credential_for_harness code when a run start or MR rework is refused because the user's
 // Codex account mode is auto and no pooled account can be bound. The CLI names it in the
@@ -1303,6 +1309,8 @@ func statusError(status int, body []byte, retryAfter string) *ExitError {
 	e := buildStatusError(status, msg, reason, retryAfter)
 	e.Reason = reason
 	switch reason {
+	case ReasonPlanExpired:
+		e = Exitf(ExitConflict, "the plan approval expired and the run was cancelled; this decision was not applied")
 	case ReasonMilestoneReconciliationRequired:
 		e = Exitf(ExitConflict, "milestone contract changed; review uzi run get, then explicitly approve with --reset-milestones --reason --expected-gate-revision --expected-reset-state-digest --expected-completion-revision (positive revision or null)")
 	case ReasonMilestoneReconciliationConflict:

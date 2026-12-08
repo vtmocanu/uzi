@@ -303,7 +303,7 @@ func newRunApproveCmd(env Env, gf *globalFlags) *cobra.Command {
 			// stale can arrive after the switch already landed. The switch is not rolled back;
 			// say so, so the owner re-runs the approve without repeating it.
 			var ee *uzicli.ExitError
-			if tokenSwitched && errors.As(err, &ee) && ee.Reason == uzicli.ReasonGateRevisionMismatch {
+			if tokenSwitched && errors.As(err, &ee) && (ee.Reason == uzicli.ReasonGateRevisionMismatch || ee.Reason == uzicli.ReasonPlanExpired) {
 				return &uzicli.ExitError{
 					Code: ee.Code,
 					Err: fmt.Errorf("%w; the --token switch WAS applied to run %s, so re-run the approve without --token",

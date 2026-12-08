@@ -259,6 +259,11 @@ export type RunState =
    *  Carries `claim_generation` and `followup_park_seq` (echoed from the park ACK); requires the
    *  `followup_finalize_admission_v1` feature. */
   | "followup_finalize"
+  /** Issue #5068: an ordinary plan gate's approval timer expired. Carries `claim_generation`,
+   *  `messages_through_seq` and `plan_approval_expiry`; requires the `plan_approval_expiry_v1`
+   *  feature. The server ends the run `cancelled` (terminal_outcome `plan_expiry`) unless an owner
+   *  verdict won the race. */
+  | "plan_approval_expired"
   | "completed"
   | "failed";
 
@@ -3206,7 +3211,26 @@ export type CheckpointPublicationInput = Pick<CheckpointPublicationReport, "stat
 
 export type CheckpointPublicationAck = "recorded" | "cleared" | "refused" | "unrecorded";
 
+/** Issue #5068: why the server refused a `plan_approval_expired` report. */
+export type PlanApprovalExpiryRefusal = "verdict_pending" | "owner_verdict" | "gate_changed" | "expiry_refused";
+
+/** Issue #5068: the typed reply to a `plan_approval_expired` report. A thrown transport error is not a
+ *  result: callers read it as uncertain. `fence_miss` is the terminal message fence's own answer
+ *  (`messages_pending` or `gap_unrecoverable`). */
+export type PlanApprovalExpiryResult =
+  | { kind: "applied" }
+  | { kind: "refused"; reason: PlanApprovalExpiryRefusal }
+  | { kind: "fence_miss"; reason: "messages_pending" | "gap_unrecoverable" }
+  | { kind: "stale_claim" }
+  | { kind: "unconfirmed" };
+
+/** Issue #5068: the provenance of a cancelled run, on a terminal ACK and on the /inputs reply. */
+export type TerminalOutcome = "plan_expiry" | "owner_cancel";
+
 export interface StateRequest {
+  /** Issue #5068: the gate revision the expired approval timer was armed against; present only on a
+   *  `plan_approval_expired` report. */
+  plan_approval_expiry?: { gate_revision: number };
   /** Issue #4257: set by the client alone (from the caller's `checkpointPublication` option),
    *  never read from a caller-supplied body. Content-free. */
   checkpoint_publication?: CheckpointPublicationReport;
@@ -3867,6 +3891,13 @@ export interface StateAck {
    *  status `running`; `refused` needs a 409 with `applied: false` and a known reason; a
    *  `stale_claim` disposition keeps its own result; any other answer is `unconfirmed`. */
   followupFinalize?: FollowupFinalizeResult;
+  /** Issue #5068: the folded reply to a `plan_approval_expired` report, set on that report's ACK only.
+   *  `applied` needs a 200 with `applied: true`, the `plan_approval_expired` disposition, run status
+   *  `cancelled` and terminal_outcome `plan_expiry`; any other answer is typed or `unconfirmed`. */
+  planApprovalExpiry?: PlanApprovalExpiryResult;
+  /** Issue #5068: the TOP-LEVEL `terminal_outcome` of an ACK whose run is `cancelled`. Absent from an
+   *  older api, which means unknown and is never read as plan_expiry. */
+  terminalOutcome?: TerminalOutcome;
   /** PRD #1795 M1 (decision 5): the TOP-LEVEL `gate_revision` of an `awaiting_approval` ACK — the
    *  revision the report was answered with, allocated or returned inside the report's transaction.
    *  The gate confirms THIS revision for bound-verdict matching. A positive integer only; absent
@@ -3904,6 +3935,8 @@ export interface InputsResponse {
   inputs: UserInput[];
   /** Already cancelled server-side: stop this exact flight without another terminal report. */
   terminal_cancelled?: { run_id: string; generation: number };
+  /** Issue #5068: the provenance of `terminal_cancelled`, a sibling of it. Absent means owner cancel. */
+  terminal_outcome?: TerminalOutcome;
   /** PRD #1247 M5b: the held-state credential-switch signal, surfaced on EVERY inputs response —
    *  including an empty-inputs poll (the idle gate/question/follow-up waiters poll this route
    *  continuously) — so the worker holding the current claim learns a switch was requested. Present
@@ -3923,6 +3956,9 @@ export interface InputsResponse {
  *  status of a run this worker owns. A 404 (not owned / reclaimed) is signalled by a
  *  thrown RequestError, not by this shape. */
 export interface RunOwnershipResponse {
+  /** Issue #5068: true only when the run was cancelled by the plan-approval expiry terminal. Absent
+   *  or false (an older api) is never read as plan_expiry. */
+  plan_expired?: boolean;
   /** Same-row gate identity; unknown ownership never authorizes a provider start. */
   gate_revision?: number;
   /** Same-row park classification; omission cannot prove an ordinary owner pause. PRD #1733: the

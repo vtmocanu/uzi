@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
@@ -279,4 +280,16 @@ func TestSubmitRunInputWireShape(t *testing.T) {
 			t.Errorf("got code=%d reason=%q current=%d, want %d/%q/4", ee.Code, ee.Reason, ee.CurrentGateRevision, ExitConflict, ReasonGateRevisionMismatch)
 		}
 	})
+}
+
+// Issue #5068: a verdict that lost the race to the plan-approval expiry is a typed 409 plan_expired,
+// an ExitConflict with its own reason (no current_gate_revision to refetch) and a plain sentence.
+func TestStatusErrorPlanExpired(t *testing.T) {
+	e := statusError(http.StatusConflict, []byte(`{"error":"The plan approval expired and the run was cancelled; this decision was not applied.","reason":"plan_expired"}`), "")
+	if e.Code != ExitConflict || e.Reason != ReasonPlanExpired || e.CurrentGateRevision != 0 {
+		t.Fatalf("got code=%d reason=%q current=%d, want %d/%q/0", e.Code, e.Reason, e.CurrentGateRevision, ExitConflict, ReasonPlanExpired)
+	}
+	if msg := e.Error(); !strings.Contains(msg, "plan approval expired") || !strings.Contains(msg, "not applied") {
+		t.Fatalf("message %q does not say the plan expired and the decision was not applied", msg)
+	}
 }

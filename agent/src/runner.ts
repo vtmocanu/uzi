@@ -43,7 +43,7 @@ import { PhaseSwitchUnverifiedError, type PhaseSettings, type PhaseSwitchCause }
 import type { BaseAttestationHoldOutcome, PhaseSwitchHoldOutcome, MemoryIncarnation, MemoryParkReference, WorkerMemoryPressureResult } from "./protocol.js";
 import { BASE_ATTESTATION_HOLD_REASON, PHASE_SWITCH_HOLD_REASON, CAPABILITY_INFERENCE_EVIDENCE_FEATURE, CHECKPOINT_PUBLICATION_WITHHELD_FEATURE, PLAN_AGENT_SOURCE_FEATURE, REPO_AGENT_SOURCE_FEATURE, REPO_AGENT_SOURCE_HOLD_REASON } from "./protocol.js";
 import { PublicationContextLatch, publicationContextReason } from "./publication-context.js";
-import { RetainedHandoffSendError, RequestError, ReportPreconditionError, SpendLimitParkUnsupportedError, StateReportUnappliedError, isRunOwnershipLost, isTransient, isTransientStatus, HELD_PUBLICATION_FEATURE, CHECKPOINT_PUBLISH_TIMEOUT_MS, CREDENTIAL_SWITCH_HOLD_FEATURE, CLARIFICATION_REVISION_SETTLEMENT_FEATURE, FOLLOWUP_FINALIZE_ADMISSION_FEATURE, isFollowupFinalizeUnsupported } from "./client.js";
+import { RetainedHandoffSendError, RequestError, ReportPreconditionError, SpendLimitParkUnsupportedError, StateReportUnappliedError, isRunOwnershipLost, isTransient, isTransientStatus, HELD_PUBLICATION_FEATURE, CHECKPOINT_PUBLISH_TIMEOUT_MS, CREDENTIAL_SWITCH_HOLD_FEATURE, CLARIFICATION_REVISION_SETTLEMENT_FEATURE, FOLLOWUP_FINALIZE_ADMISSION_FEATURE, PLAN_APPROVAL_EXPIRY_FEATURE, isFollowupFinalizeUnsupported } from "./client.js";
 import type { ClarificationSettlement, PlanCrossCheckReconciliation } from "./protocol.js";
 import { RecoveryClosureLimitError, recoveryClosureLimitDetail, formatRecoveryDecodedLimit } from "./recovery-closure.js";
 import { MaintenanceBudget, RetainedSwitchSettlement } from "./maintenance-budget.js";
@@ -747,6 +747,7 @@ function canonicalRecoveryInterruption(value: unknown): boolean {
     || value instanceof DataVolumeFullError || value instanceof DataVolumeWaitShutdown
     || value instanceof StaleClaimError || value instanceof PlanRevisionRecoveryStoppedError || value instanceof ServerWallParkedError
     || value instanceof RunningAckTerminalError || value instanceof RunResidueBlockedError
+    || value instanceof PlanExpiryStoppedError
     || value instanceof GateInputDeliveryError || value instanceof PlanRejectedError
     || value instanceof PushSecretBlockedSignal || value instanceof ScratchPublicationError
     || value instanceof HistoryRewrittenError || codexDeferralOf(value) !== undefined
@@ -1283,6 +1284,7 @@ function isCheckedLifecycleControl(error: unknown): boolean {
     error instanceof DataVolumeFullError || error instanceof DataVolumeWaitShutdown ||
     error instanceof ServerWallParkedError || error instanceof StaleClaimError ||
     error instanceof PlanRevisionRecoveryStoppedError || error instanceof PlanRejectedError ||
+    error instanceof PlanExpiryStoppedError ||
     error instanceof RunningAckTerminalError || error instanceof CredentialSwitchRetainedStop ||
     error instanceof CredentialSwitchSignal || error instanceof E2EDropExecutionError ||
     error instanceof RunResidueBlockedError || error instanceof SpendLimitHoldError ||
@@ -1923,6 +1925,44 @@ class RunningAckTerminalError extends Error {
   constructor(readonly runStatus: string, site = "first running report") {
     super(`${site} refused with a terminal status (${runStatus})`);
     this.name = "RunningAckTerminalError";
+  }
+}
+
+/** Issue #5068: after how long a refused plan-approval expiry (verdict_pending, owner_verdict, a clean 400) is waited on
+ *  again before it is re-sent, and the total it keeps retrying before the flight stops. Test-overridable
+ *  (`planExpiryRetryMs`, `planExpiryBoundMs`). */
+const PLAN_EXPIRY_RETRY_MS = 2 * 60_000;
+const PLAN_EXPIRY_BOUND_MS = 30 * 60_000;
+
+/** Issue #5068: what the plan gate's expiry path asks of the runner, bound to one flight by the call site. */
+interface PlanExpiryHooks {
+  /** The typed path may be used: the api advertised plan_approval_expiry_v1, this claim negotiated input receipts, the
+   *  claim carries a generation, and the gate is an ordinary one. The gate adds its own revision and witness checks. */
+  eligible(): boolean;
+  /** Flush the feed so `messages_through_seq` is final, send the expiry for `gateRevision` and classify the answer. An
+   *  applied answer has already marked the flight (see the reportState closure). A stale claim, a lifecycle abort
+   *  or a shutdown propagates as its own error. */
+  send(gateRevision: number): Promise<PlanExpiryAnswer>;
+  retryMs: number;
+  boundMs: number;
+}
+
+/** `retry`: the server did not apply it but may later (a pending verdict, an owner verdict, a clean 400). `stop`: it will
+ *  not, or cannot be known (gate_changed, expiry_refused, a message-fence miss, an uncertain outcome). */
+type PlanExpiryAnswer = { kind: "applied" } | { kind: "retry"; reason: string } | { kind: "stop"; reason: string };
+
+/**
+ * Issue #5068: the plan-approval expiry could not be settled with the server: it refused it for good
+ * (gate_changed, expiry_refused), the terminal message fence missed, the outcome stayed uncertain after the
+ * client's retries, or a refusal that is only retried (verdict_pending, owner_verdict, a clean 400) outlived
+ * its bound. The run's server state is unknown or belongs to someone else, so the flight STOPS: no terminal
+ * report, no failure, no journal; the source and custody are kept (retainStoppedSource) and the slot is freed.
+ * Thrown by the plan gate, routed in executeClaim's catch chain before any terminal dispatch.
+ */
+export class PlanExpiryStoppedError extends Error {
+  constructor(readonly why: string) {
+    super(`plan approval expiry stopped (${why})`);
+    this.name = "PlanExpiryStoppedError";
   }
 }
 
@@ -3206,6 +3246,14 @@ interface RunFlight {
   /** The terminal status ACKed at the report choke point. V2 exact-custody observation
    *  revalidates terminal eligibility before publication. */
   heldTerminal?: { status: "failed" | "cancelled" | "completed"; fail_origin?: string };
+  /** Issue #5068: the server ended this run `cancelled` with terminal_outcome plan_expiry: its own expiry
+   *  report applied, or a terminal ACK, an ownership read or an /inputs reply said so. Sticky. While set,
+   *  observing the cancellation is inert for custody: it does not mark the steering cancelled and sets no
+   *  owner-cancel flag. */
+  serverPlanExpiry?: boolean;
+  /** Issue #5068: THIS flight's expiry report applied and the flight is unwinding on its own gate. The
+   *  failure path then sends no terminal report (the terminal state is already persisted). */
+  planExpiryTerminated?: boolean;
   /** Issue #2545: the held FINAL was ACKed; the generation is released and cleaned up. */
   heldAcked?: boolean;
   /** True once the latest {@link prepareTerminalInventory} proved this run's clone quiescent. The
@@ -3859,6 +3907,12 @@ export interface RunnerOptions {
   onSourceRetained?: () => void;
   /** Plan-approval gate cap; 0 disables (default 24h). */
   planApprovalTimeoutMs?: number;
+  /** Issue #5068: after the server refuses a plan-approval expiry as pending (verdict_pending, owner_verdict, a clean
+   *  400), the gate is waited on again and the expiry re-sent this often (default 2 minutes). */
+  planExpiryRetryMs?: number;
+  /** Issue #5068: the total time a refused plan-approval expiry keeps retrying before the flight takes a fenced
+   *  stop (default 30 minutes). */
+  planExpiryBoundMs?: number;
   /** Fixed live-flight provider policy injection, tests only; no operator setting. */
   planRevisionRetryPolicy?: PlanRevisionRetryPolicy;
   /** PRD #88: fallback answer deadline in ms. The claim's question_timeout_seconds
@@ -4081,6 +4135,8 @@ export class RunRunner {
   private readonly cancellationBudgetFactory: () => MaintenanceBudget;
   private readonly pollMs: number;
   private readonly planApprovalTimeoutMs: number;
+  private readonly planExpiryRetryMs: number;
+  private readonly planExpiryBoundMs: number;
   private readonly planRevisionRetryPolicy?: PlanRevisionRetryPolicy;
   /** PRD #88 fallback answer deadline, used when the claim carries none (an older
    *  server). The claim value wins when present — see questionTimeoutMs. */
@@ -4362,6 +4418,8 @@ export class RunRunner {
     this.onSourceRetained = opts.onSourceRetained;
     this.attemptPaths = !!opts.dockerHost;
     this.planApprovalTimeoutMs = opts.planApprovalTimeoutMs ?? 24 * 60 * 60_000;
+    this.planExpiryRetryMs = opts.planExpiryRetryMs ?? PLAN_EXPIRY_RETRY_MS;
+    this.planExpiryBoundMs = opts.planExpiryBoundMs ?? PLAN_EXPIRY_BOUND_MS;
     this.planRevisionRetryPolicy = opts.planRevisionRetryPolicy;
     this.questionTimeoutMs = opts.questionTimeoutMs ?? 24 * 60 * 60_000;
     this.gitlab = opts.gitlab ?? new GitLabClient();
@@ -7684,6 +7742,15 @@ export class RunRunner {
         const stopped = await this.retainStoppedSource(flight, executor, "plan_revision_recovery_stopped", { memo: false, stale: true, record: "none" });
         runLog.info("plan revision recovery stopped without overwriting server state", { reason: err.message, status: err.status, stopped_source: stopped });
         await batcher.close().catch(() => undefined);
+      } else if (err instanceof PlanExpiryStoppedError) {
+        // Issue #5068: the plan-approval expiry could not be settled with the server. Its state is unknown or
+        // another actor's, so report NO terminal state and journal nothing (a `failed` here could overwrite
+        // an owner verdict or fight an expiry that landed). The source and custody are kept, the slot is freed.
+        flight.preserveSession = true;
+        flight.recoveryRetentionCause = err.message;
+        const stopped = await this.retainStoppedSource(flight, executor, "plan_expiry_stopped", { memo: false, stale: true, record: "none" });
+        runLog.warn("plan approval expiry stopped without a terminal report; source and custody kept", { reason: err.why, stopped_source: stopped });
+        await batcher.close().catch(() => undefined);
       } else if (err instanceof StaleClaimError) {
         // PRD #1247 M5b: a /state report came back with the stale_claim disposition — a held-state
         // credential switch RELEASED this claim, or a reclaim SUPERSEDED it. Another claim owns the
@@ -9682,7 +9749,11 @@ export class RunRunner {
         : err instanceof TerminalReportError || (err instanceof CodexTurnFailedError && err.failOrigin !== undefined)
         ? err.failOrigin
         : failOriginForReason(rawReason);
-    runLog.error("run failed", {
+    // Issue #5068: this flight's own plan-approval expiry already persisted the terminal state (`cancelled`): the unwind
+    // below reports nothing, emits no feed line, and settles custody exactly as a reject would.
+    const planExpired = flight.planExpiryTerminated === true;
+    if (planExpired) runLog.info("run ended by plan approval expiry (cancelled server-side)", { reason });
+    else runLog.error("run failed", {
       error: reason,
       ...(err instanceof ProviderPolicyRefusal ? { policyRefusal: err.policyRefusal } : {}),
     });
@@ -9707,8 +9778,8 @@ export class RunRunner {
     // Still close the batcher and settle
     // recovery custody (clone cleanup is independent of the report).
     if (
-      flight.terminalResolved || flight.completionSendAttempted ||
-      (this.outbox && this.outbox.hasPendingTerminal(flight.runId, flight.claimGeneration))
+      !planExpired && (flight.terminalResolved || flight.completionSendAttempted ||
+      (this.outbox && this.outbox.hasPendingTerminal(flight.runId, flight.claimGeneration)))
     ) {
       runLog.info("run outcome already selected; not reporting a second failed", {
         run_id: flight.runId,
@@ -9733,7 +9804,7 @@ export class RunRunner {
       await this.reapThenSettleRecoveryGeneration(claim, flight, runLog, "terminal");
       return;
     }
-    this.emitWorkerDiagnostic(flight, "error", reason);
+    if (!planExpired) this.emitWorkerDiagnostic(flight, "error", reason);
     // Close BEFORE the reap: a permanent message failure surfaces at close and trips the
     // permanent-failure hook (abort, reap, one terminal report), which the reap decision below
     // must observe. This close sets owedFeedClosed (the wrapped batcher.close), so the
@@ -9763,14 +9834,16 @@ export class RunRunner {
         : flight.permanentFailureReap !== undefined
           ? this.permanentFailureReapValid(flight)
           : await this.reapRecoveryProviderForSettle(claim, flight, runLog, "terminal", undefined,
-            this.terminalPreservationEnabled() ? { fail_origin: failOrigin, failure_reason: reason } : undefined);
+            this.terminalPreservationEnabled() && !planExpired ? { fail_origin: failOrigin, failure_reason: reason } : undefined);
     if (flight.sourceNormalFailure && reaped && !opts.keepCustody)
       flight.sourceNormalFailure.providerReaped = true;
     if (reaped && (!opts.keepCustody || flight.completedRetainedSuccessor)) {
       // Issue #2545: the failed terminal sent below is known here, so a held-eligible failure can
       // defer its archive capture. A quarantine-stopped run never reports a held-eligible origin.
+      // Issue #5068: a plan-expired run's terminal is the `cancelled` the server already persisted.
       await flight.prepareTerminalInventory(
-        err instanceof ResidueQuarantinedError ? undefined : { status: "failed", fail_origin: failOrigin });
+        planExpired ? { status: "cancelled" }
+          : err instanceof ResidueQuarantinedError ? undefined : { status: "failed", fail_origin: failOrigin });
     }
     await batcher.close().catch(() => undefined);
     // issue #2213: a run that failed because the worker is quarantined keeps a verified local copy of
@@ -9794,7 +9867,9 @@ export class RunRunner {
     const requiresRevisionSourceFence = flight.planRevisionRetryNegotiated === true && err instanceof PlanRejectedError && err.sourceGateRevision !== undefined;
     let staleRevisionRejection = false;
     let revisionRejectionConfirmed = false;
-    await this.journalAndSendTerminal(
+    // Issue #5068: a plan-expired flight sends and journals NO terminal report: the server's expiry transition
+    // already persisted `cancelled`, and a `failed` here would be refused or, worse, overwrite it.
+    if (!planExpired) await this.journalAndSendTerminal(
       flight,
       TERMINAL_JOURNAL_PHASE,
       {
@@ -9820,7 +9895,7 @@ export class RunRunner {
         error: errMessage(e),
       }),
     );
-    if (requiresRevisionSourceFence && !revisionRejectionConfirmed) {
+    if (!planExpired && requiresRevisionSourceFence && !revisionRejectionConfirmed) {
       flight.preserveSession = true;
       flight.recoveryRetentionCause = staleRevisionRejection
         ? "recovered rejection refused because its source gate changed"
@@ -14811,6 +14886,9 @@ export class RunRunner {
         // PRD #1247 M5b: the claim's generation, so the poll loop acts on a credential_switch
         // signal ONLY when it targets THIS claim (a signal for a superseded claim is ignored).
         onCancel: () => { this.observeCancellation(flight); },
+        // Issue #5068: an /inputs terminal_cancelled whose terminal_outcome is plan_expiry is the server's own
+        // expiry terminal, not an owner cancel: record the provenance without observing a cancellation.
+        onPlanExpiry: () => { this.observeCancellation(flight, true); },
         claimGeneration,
         now: this.steeringNow,
         ...(this.steeringReceiptDeadlineMs === undefined ? {} : { receiptDeadlineMs: this.steeringReceiptDeadlineMs }),
@@ -15043,7 +15121,10 @@ export class RunRunner {
         // an admitted ACK, and never moves the snapshot phase before that.
         const finalizing = body.status === "followup_finalize";
         const finalizeToken = finalizing ? memory?.phaseToken : undefined;
-        if (memory && body.status !== undefined && body.status !== "running" && !continuing && !settling && !finalizing) {
+        // Issue #5068: a plan-approval expiry that the server refuses leaves the gate parked, so it retires nothing
+        // before the send; an applied (cancelled) ACK retires the memory context below like any terminal status.
+        const expiring = body.status === "plan_approval_expired";
+        if (memory && body.status !== undefined && body.status !== "running" && !continuing && !settling && !finalizing && !expiring) {
           memory.running = false;
           memory.resumeReady = false;
           memory.epochReady = false;
@@ -15194,7 +15275,7 @@ export class RunRunner {
             (isFreshPreSeedAck(ack) || ack.applied === false)) {
           throw await this.freshPreReceiptRefused(flight, isFreshPreSeedAck(ack) ? "fresh_resume_pre_seed" : "report_not_applied");
         }
-        if (ack.status === "cancelled") this.observeCancellation(flight);
+        if (ack.status === "cancelled") this.observeCancellation(flight, ack.terminalOutcome === "plan_expiry");
         // Issue #4158: the handoff's phase changes ride the applied ACK alone. awaiting_approval only at the gate
         // revision the claim re-presented, with the flight's newest ordinal; running only for an applied running ACK.
         if (handoffReport && ack.applied === true) {
@@ -15298,6 +15379,15 @@ export class RunRunner {
           flight.heldTerminal = { status: ack.status, ...(body.fail_origin ? { fail_origin: body.fail_origin } : {}) };
           if (this.isCredentialFreeOwnerCancel(claim, flight) && flight.heldDeferredCapture !== undefined)
             await this.settleHeldDeferred(claim, flight, signal);
+        }
+        // Issue #5068: an applied plan-approval expiry is this flight's terminal outcome: the run is `cancelled` with
+        // terminal_outcome plan_expiry. The flight unwinds on its own gate (no terminal report follows), so mark the
+        // latch that stops a second `failed`, the provenance, and (like a failed or completed report) the held terminal.
+        if (expiring && ack.planApprovalExpiry?.kind === "applied") {
+          flight.serverPlanExpiry = true;
+          flight.planExpiryTerminated = true;
+          flight.terminalResolved = true;
+          if (this.client.hasHeldPublicationV2()) flight.heldTerminal = { status: "cancelled" };
         }
         return ack;
       },
@@ -18560,7 +18650,7 @@ export class RunRunner {
             { signal, deadline: Date.now() + remaining() }));
           if (own.cancellation_requested) { this.observeCancellation(flight); guard(); }
           const inputs = await effect(() => this.client.getInputs(runId, generation, signal, 1024 * 1024));
-          if (inputs.terminalCancelled) { this.observeCancellation(flight); guard(); }
+          if (inputs.terminalCancelled) { this.observeCancellation(flight, inputs.terminalOutcome === "plan_expiry"); guard(); }
           if (inputs.staleObservation) retain();
           const p = inputs.credentialSwitch;
           let pending: CodexSwitchOperation | undefined;
@@ -19520,6 +19610,15 @@ export class RunRunner {
           // Sent here, never through this closure's `reportState` argument: the checked and semantic routes take other client paths.
           !effectiveAutoApprove && (claim.plan_cross_check_gated || claim.plan_cross_check_required) && !isCodexBoundClaim(claim)
             ? (proof) => this.confirmApprovedRunning(flight, "settle", proof) : undefined,
+          // Issue #5068: every non-witnessed gate (ordinary, forced cross-check and semantic human) ends its expired approval as `cancelled` through the typed path; witnessed gates and the retained handoff keep the untyped path.
+          {
+            eligible: () => this.client.hasFeature(PLAN_APPROVAL_EXPIRY_FEATURE) &&
+              steering.sawReceiptInputs() && !steering.sawLegacyInputs() &&
+              Number.isSafeInteger(flight.claimGeneration) && flight.claimGeneration > 0,
+            send: (gateRevision) => this.sendPlanApprovalExpiry(flight, gateRevision),
+            retryMs: this.planExpiryRetryMs,
+            boundMs: this.planExpiryBoundMs,
+          },
         ).catch((error) => {
           if (checkedHuman || checkedApproval) {
             if (error instanceof CredentialSwitchSignal) {
@@ -20067,7 +20166,7 @@ export class RunRunner {
               throw new RetainedRecoveryStop();
             }
             checkAck(requested);
-            if (requested.status === "cancelled") { this.observeCancellation(flight); return { kind: "cancel" }; }
+            if (requested.status === "cancelled") { this.observeCancellation(flight, requested.terminalOutcome === "plan_expiry"); return { kind: "cancel" }; }
             if (requested.status === "awaiting_input") throw new RetainedRecoveryStop();
             if (requested.status !== "running" && requested.status !== "paused")
               throw new TrustedExecutionRefusal("park run request refused");
@@ -20102,7 +20201,7 @@ export class RunRunner {
             if (ownership.claim_released === true ||
                 (ownership.claim_generation !== undefined && ownership.claim_generation !== flight.claimGeneration))
               throw new StaleClaimError();
-            if (ownership.status === "cancelled") { this.observeCancellation(flight); return { kind: "cancel" }; }
+            if (ownership.status === "cancelled") { this.observeCancellation(flight, ownership.plan_expired === true); return { kind: "cancel" }; }
             if (ownership.claim_generation !== flight.claimGeneration || ownership.claim_released !== false)
               throw new RetainedRecoveryStop();
             if (ownership.status === "paused" && ownership.hold_reason === null) return retainPause();
@@ -20604,8 +20703,55 @@ export class RunRunner {
    * any other platform (a developer's unit-test host) it is skipped, never faked quiescent.
    * Exposed for M2/M3's `seed`/`capture` sweeps, which pass their own `targetPaths`.
    */
+  /**
+   * Issue #5068: send the plan-approval expiry of the gate at `gateRevision` and classify the server's answer. The feed is
+   * flushed first so `messages_through_seq` is the run's durable tail. The report goes through the flight's
+   * `reportState` choke point (generation stamp, receipt settlement, stale-claim throw) but NEVER through the terminal
+   * journal: the expiry is not a `failed` report, and a timeout of this very request must not leave a journaled `failed`
+   * for a later resolve to overwrite an owner's verdict. A stale claim and every lifecycle control propagate as their own
+   * error; anything else the client threw is an outcome we cannot know (stop), except a clean 400, which an old api pod
+   * answers an advertised-but-unknown state with (retry: nothing was applied).
+   */
+  private async sendPlanApprovalExpiry(flight: RunFlight, gateRevision: number): Promise<PlanExpiryAnswer> {
+    await flight.batcher.flush().catch(() => undefined);
+    let ack: StateAck;
+    try {
+      ack = await flight.reportState({
+        status: "plan_approval_expired",
+        messages_through_seq: flight.batcher.currentSeq(),
+        plan_approval_expiry: { gate_revision: gateRevision },
+      }, flight.steering.lifecycleSignal());
+    } catch (error) {
+      if (isReportControlOutcome(error) || error instanceof CredentialSwitchSignal) throw error;
+      if (isRunOwnershipLost(error, flight.runId)) throw new StaleClaimError();
+      if (flight.steering.lifecycleSignal().aborted || this.shutdownSignal.signal.aborted) throw error;
+      // A rollback 400 after an earlier ambiguous attempt arrives wrapped by the client as "outcome uncertain", so a bare
+      // RequestError 400 here is a definite answer to a first attempt: the api does not know the report.
+      if (error instanceof RequestError && error.status === 400) return { kind: "retry", reason: "api_400" };
+      return { kind: "stop", reason: "uncertain_outcome" };
+    }
+    const result = ack.planApprovalExpiry;
+    switch (result?.kind) {
+      case "applied": return { kind: "applied" };
+      case "stale_claim": throw new StaleClaimError();
+      case "refused":
+        return result.reason === "verdict_pending" || result.reason === "owner_verdict"
+          ? { kind: "retry", reason: result.reason } : { kind: "stop", reason: result.reason };
+      case "fence_miss": return { kind: "stop", reason: result.reason };
+      default: return { kind: "stop", reason: "unconfirmed_answer" };
+    }
+  }
+
   /** Cancellation observation changes metadata and stops the model, never grants custody authority. */
-  private observeCancellation(flight: RunFlight): MaintenanceBudget {
+  private observeCancellation(flight: RunFlight, serverPlanExpiry = false): MaintenanceBudget {
+    // Issue #5068: a cancellation the SERVER attributes to the plan-approval expiry (the expiry ACK, a terminal ACK
+    // whose terminal_outcome is plan_expiry, an ownership read with plan_expired, an /inputs reply with that
+    // outcome) is inert for custody: this flight is not owner-cancelled, so the steering is not marked cancelled,
+    // no cancel abort fires and no maintenance budget is attached. The provenance is sticky on the flight, so a
+    // later observation of the same terminal (which carries no provenance of its own) stays inert too. Every
+    // other cancelled outcome (owner_cancel, or no provenance at all) takes the unchanged path below.
+    if (serverPlanExpiry) flight.serverPlanExpiry = true;
+    if (flight.serverPlanExpiry) return MaintenanceBudget.current() ?? this.cancellationBudgetFactory();
     const reason = new DOMException("run cancelled", "AbortError");
     try {
       const budget = flight.cancellationBudget ??= MaintenanceBudget.current() ?? this.cancellationBudgetFactory();
@@ -20769,7 +20915,8 @@ export class RunRunner {
         flight.preserveRecoveryClone = true;
         flight.preserveSession = true;
       }
-      this.observeCancellation(flight);
+      // Issue #5068: plan_expired says the server's own expiry terminal cancelled the run (not an owner).
+      this.observeCancellation(flight, own.plan_expired === true);
     }
     return own;
   }
@@ -20825,7 +20972,7 @@ export class RunRunner {
     // issue #3644 plan 3.4 (a): until the restore's seed returns, P's processes, clone and HOME belong to the other incarnation.
     // Refuse before any kill, settle, scan or reap; every caller reads a blocked proof as "not quiescent" and keeps what it holds.
     // Callers reachable while the guard is armed (restorePredecessor is set from route selection to the seed's success):
-    //   covered here   retainStoppedSource (claim_fence, stale_claim, plan_revision_recovery_stopped, input_receipt_unconfirmed, the
+    //   covered here   retainStoppedSource (claim_fence, stale_claim, plan_revision_recovery_stopped, plan_expiry_stopped, input_receipt_unconfirmed, the
     //                  deferred terminal release) -> quiesceRun, so the claimFence and StaleClaimError arms stay effect-free;
     //                  reportGenericFailure's terminal_retire and custody settles; the finally's terminal_retire; settleRetainedSwitch's
     //                  quiesceRun.
@@ -26055,6 +26202,35 @@ export class RunRunner {
       this.assertHeldAuthenticatedCapture(flight, held);
       await this.quiesceOrBlockSink(flight, flight.executor, "recovery_provider_settle");
       return true;
+    }
+    // Issue #5068: a Codex flight whose own plan-approval expiry already ended the run `cancelled`. The boundary reap below
+    // would run the credentialed per-sink reconcile (refreshCodex/releaseCodex), which the api refuses for a terminal run
+    // (codexActivelyClaimedStatuses excludes `cancelled`), so it would fail closed and leak the hold. The provider is idle
+    // at the gate, so the credential-free proof of the #3181 retained-switch settlement is enough: the executor settles
+    // credential-free, and the clone is proven quiescent. Neither enters withBoundary or calls the credential api.
+    if (flight.planExpiryTerminated === true && flight.executor.safety) {
+      try {
+        const settle = await this.settleForCredentialCapture(flight.executor, this.codexBoundaryDeadlineMs, "capture", "credential-free");
+        if (settle.kind !== "observed_empty") {
+          flight.preserveRecoveryClone = true;
+          runLog.warn("recovery: plan-expiry credential-free settle incomplete; retaining the generation hold",
+            { run_id: claim.run_id, errors: settle.errors.map((e) => e.message).join("; ") });
+          return false;
+        }
+        const proof = await this.quiesceRun(flight, flight.executor, { mode: "own", site: "plan_expiry_terminal" });
+        if (proof.blocked) {
+          flight.preserveRecoveryClone = true;
+          runLog.warn("recovery: plan-expiry clone not provably quiescent; retaining the generation hold",
+            { run_id: claim.run_id, detail: proof.outcome.process?.detail ?? "not quiescent" });
+          return false;
+        }
+        return true;
+      } catch (err) {
+        flight.preserveRecoveryClone = true;
+        runLog.warn("recovery: plan-expiry credential-free proof failed; retaining the generation hold",
+          { run_id: claim.run_id, error: errMessage(err) });
+        return false;
+      }
     }
     try {
       // issue #1783: the flight rides along, so the reap also PROVES the clone quiescent (process
@@ -33693,7 +33869,7 @@ export class RunRunner {
           return marked(new StaleClaimError());
         }
         if (ack.status === "cancelled") {
-          this.observeCancellation(flight);
+          this.observeCancellation(flight, ack.terminalOutcome === "plan_expiry");
           return marked(new RetainedRecoveryCancelled());
         }
         if (ack.status === "paused") {
@@ -35364,6 +35540,9 @@ export class RunRunner {
     // Issue #4939: set only for a human gate on a Claude cross-checked claim. An approve verdict hands the presented gate's proof
     // to it, and it confirms `running` (or defers the confirmation behind a credential switch) before the verdict is returned.
     confirmApprovedRunning?: (proof: PresentedGateProof) => Promise<"confirmed" | "deferred">,
+    // Issue #5068: the typed plan-approval expiry. Absent, or not eligible at expiry, the timer takes today's untyped
+    // path: a `reject` with PLAN_APPROVAL_TIMEOUT_REASON that the failure path reports `failed`.
+    expiry?: PlanExpiryHooks,
   ): Promise<PlanVerdict> {
     // PRD #1795 (decision 6): nothing is confirmed until THIS gate's own applied awaiting_approval
     // ACK says which revision it published, so a verdict bound to an earlier gate cannot act on
@@ -35719,25 +35898,88 @@ export class RunRunner {
       this.gateDeadlines.set(runId, deadlineAt);
     }
     const remaining = Math.max(0, deadlineAt - Date.now());
-    let timer: NodeJS.Timeout | undefined;
-    // The timeout can win Promise.race while the gate waiter is still parked.
-    // End that losing wait as well, without aborting the runner's shutdown signal.
-    const gateWaitAbort = new AbortController();
-    const gateWaitSignal = AbortSignal.any([ownerSignal?.() ?? this.shutdownSignal.signal, this.shutdownSignal.signal, gateWaitAbort.signal]);
-    const timeout = new Promise<PlanVerdict>((resolve) => {
-      timer = setTimeout(
-        () => resolve({ kind: "reject", reason: PLAN_APPROVAL_TIMEOUT_REASON }),
-        remaining,
-      );
-      timer.unref?.();
-    });
-    try {
-      return settle(
-        await Promise.race([steering.awaitGateEvent(epoch!, gateWaitSignal), timeout]),
-      );
-    } finally {
-      if (timer) clearTimeout(timer);
-      gateWaitAbort.abort(new Error("gate wait settled"));
+    const lifecycleSignal = (): AbortSignal => AbortSignal.any([ownerSignal?.() ?? this.shutdownSignal.signal, this.shutdownSignal.signal]);
+    // One gate wait bounded by `ms`: the verdict, or undefined once the timer fired and the wait was DISARMED. The wait
+    // promise is kept: when the timer wins, its parked waiter is ended (without aborting the runner's shutdown signal)
+    // and its settlement awaited, so a verdict that was taken in the same instant is honoured, never lost. A rejection
+    // that is not our own disarm (a credential switch, a claim fence, shutdown) propagates.
+    const waitForVerdict = async (ms: number): Promise<PlanVerdict | undefined> => {
+      const gateWaitAbort = new AbortController();
+      const disarmed = new Error("gate wait settled");
+      const waiting = steering.awaitGateEvent(epoch!, AbortSignal.any([lifecycleSignal(), gateWaitAbort.signal]));
+      let timer: NodeJS.Timeout | undefined;
+      const timedOut = new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), ms);
+        timer.unref?.();
+      });
+      try {
+        const first = await Promise.race([waiting, timedOut]);
+        if (first !== "timeout") return first;
+        gateWaitAbort.abort(disarmed);
+        try { return await waiting; }
+        catch (error) { if (error === disarmed) return undefined; throw error; }
+      } finally {
+        if (timer) clearTimeout(timer);
+        gateWaitAbort.abort(disarmed);
+      }
+    };
+    const timeoutVerdict: PlanVerdict = { kind: "reject", reason: PLAN_APPROVAL_TIMEOUT_REASON };
+    const awaited = await waitForVerdict(remaining);
+    if (awaited) return settle(awaited);
+    // The typed path needs all of: the api's feature and this claim's negotiated receipts (the call site's `eligible`),
+    // a witness-free gate (a witnessed gate is a recovery gate, unchanged), and a presented gate revision. Checked
+    // (cross-check) and semantic human gates are ordinary approval waits and take it too: their reservation and
+    // receipts were released at the applied presentation, and `settle` ends them as it ends any reject. Anything else is
+    // today's untyped reject, reported `failed`.
+    const presented = presentedProof?.gateRevision;
+    if (!expiry || !expiry.eligible() || witness || presented === undefined || !(presented > 0))
+      return settle(timeoutVerdict);
+    const gateRevision = presented;
+    const startedAt = Date.now();
+    let lastRetryReason: string | undefined;
+    for (;;) {
+      // Park the poll loop between ticks (leaving its lanes alive) so a verdict routed in the final cycle is buffered,
+      // then look for one before asking the server to cancel the run. `settle` is not used for the expiry request:
+      // it closes the gate, which disposes buffered verdicts.
+      await steering.quiesce();
+      const late = steering.takeBufferedGateEvent(epoch!);
+      if (late) {
+        steering.resume();
+        return settle(late);
+      }
+      // The bound is checked again here, after any verdict the last wait delivered was honoured: a retry wait can use up
+      // the remaining budget, and no expiry is sent once the bound has passed.
+      if (lastRetryReason !== undefined && Date.now() - startedAt >= expiry.boundMs) {
+        steering.resume();
+        throw new PlanExpiryStoppedError(`${lastRetryReason} for ${Date.now() - startedAt} ms`);
+      }
+      let answer: PlanExpiryAnswer;
+      try {
+        lifecycleSignal().throwIfAborted();
+        answer = await expiry.send(gateRevision);
+      } catch (error) {
+        steering.resume();
+        throw error;
+      }
+      if (answer.kind === "applied") {
+        // The run is `cancelled` server-side and the flight is marked (reportState closure). Steering stays quiesced:
+        // nothing may poll or route for a terminal run. The reject unwinds the flight; the failure path reports nothing.
+        return settle({ kind: "reject", reason: PLAN_APPROVAL_TIMEOUT_REASON, expiry: { gateRevision } });
+      }
+      if (answer.kind === "stop") {
+        steering.resume();
+        throw new PlanExpiryStoppedError(answer.reason);
+      }
+      const elapsed = Date.now() - startedAt;
+      if (elapsed >= expiry.boundMs) {
+        steering.resume();
+        throw new PlanExpiryStoppedError(`${answer.reason} for ${elapsed} ms`);
+      }
+      // Pending or an owner verdict that has not reached this worker yet: rearm polling and wait for it, then ask again.
+      lastRetryReason = answer.reason;
+      steering.resume();
+      const verdict = await waitForVerdict(Math.min(expiry.retryMs, expiry.boundMs - elapsed));
+      if (verdict) return settle(verdict);
     }
     };
     // Issue #3854: single-flight. A re-entry (continueWait) while this gate is still presenting or

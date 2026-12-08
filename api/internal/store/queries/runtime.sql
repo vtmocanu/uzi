@@ -6803,6 +6803,103 @@ WHERE runs.id = @id AND runs.worker_id = @worker_id AND (runs.kind <> 'cross_che
   AND runs.status NOT IN ('completed', 'failed', 'cancelled')
   AND runs.id IN (SELECT run_id FROM eligible_candidates);
 
+-- name: CancelRunByWorkerPlanExpiry :execrows
+-- Issue #5068: the plan-approval expiry terminal. When the worker's plan-approval timer expires on
+-- an unanswered ordinary plan gate, SetState's plan_approval_expired arm runs this statement: it is
+-- CancelRunByWorker (the `cancelled` transition, fail_origin NULL, so the run is never judged)
+-- plus fixed additions appended LAST to both the candidates WHERE and the final UPDATE WHERE (the
+-- exact claim generation, the exact awaiting_approval gate revision, no stop_kind, and no pending
+-- approve/revise verdict for that gate), and the SETs stop_kind = 'cancelled', stop_reason =
+-- 'plan approval timed out' and plan_expired_at = now() immediately before updated_at.
+-- plan_expired_at is written ONLY here. The parity test pins this text to CancelRunByWorker.
+--
+-- Why the NOT EXISTS over run_user_inputs is sound HERE although CreateRunReviseInputIfUnderCap's
+-- comment warns that a subquery in an UPDATE qual reintroduces issue #106: that hazard exists only
+-- when the lock wait happens INSIDE the evaluating statement, because the subquery then runs under
+-- the statement's pre-wait snapshot. This statement is a SEPARATE statement that runs after the
+-- caller took the worker and run row locks (GetRunOwnedByWorkerForUpdate), so it never waits for the
+-- run row and its snapshot is taken after every verdict that committed before that lock. Every
+-- verdict insert (CreateGateVerdictInput, CreateApprovePlanInput, CreateRunReviseInputIfUnderCap,
+-- CreateStopVerdictInput) holds the run row lock until commit through its own CTE, and
+-- run_user_inputs_plan_expired_trg takes the same lock for any other writer, so a verdict either
+-- committed before this statement's snapshot (seen here: 0 rows, verdict_pending) or waits for the
+-- caller's commit and is then refused (UZ417 / the plan_expired_at IS NULL guard).
+WITH candidates AS MATERIALIZED (
+    SELECT runs.id, runs.kind FROM runs
+    WHERE runs.id = @id AND runs.worker_id = @worker_id AND (runs.kind <> 'cross_check' OR runs.claim_generation > 0)
+  AND NOT (runs.status = 'paused' AND COALESCE(runs.hold_reason = 'iteration_budget_exhausted', FALSE))
+  AND runs.claim_released_at IS NULL
+  AND runs.status NOT IN ('completed', 'failed', 'cancelled')
+  AND runs.claim_generation = @claim_generation
+  AND runs.status = 'awaiting_approval'
+  AND runs.gate_revision = @gate_revision
+  AND runs.stop_kind IS NULL
+  AND NOT EXISTS (SELECT 1 FROM run_user_inputs i
+                  WHERE i.run_id = runs.id AND i.applied_at IS NULL
+                    AND i.disposition IS DISTINCT FROM 'superseded'
+                    AND i.kind IN ('approve_plan', 'revise_plan')
+                    AND (i.gate_revision = @gate_revision OR i.gate_binding IS NULL
+                         OR (i.gate_binding = 'unbound' AND i.kind = 'revise_plan')))
+), parent_mapping AS MATERIALIZED (
+    SELECT candidates.id AS run_id, parent.id AS parent_id
+    FROM candidates
+    LEFT JOIN cross_checks cc ON candidates.kind = 'cross_check'
+        AND cc.checker_run_id = candidates.id
+    LEFT JOIN runs parent ON parent.id = CASE WHEN candidates.kind = 'cross_check'
+        THEN cc.lead_run_id ELSE candidates.id END
+        AND parent.kind <> 'cross_check'
+), locked_parents AS MATERIALIZED (
+    SELECT lead.* FROM runs lead
+    WHERE lead.id IN (SELECT parent_id FROM parent_mapping)
+      AND lead.kind <> 'cross_check'
+    ORDER BY lead.id
+    FOR UPDATE OF lead
+), parent_lock_set AS MATERIALIZED (
+    -- Consume every selected parent lock before taking a checker lock.
+    SELECT array_agg(id) AS ids FROM locked_parents
+), eligible_candidates AS MATERIALIZED (
+    SELECT DISTINCT mapping.run_id
+    FROM parent_mapping mapping CROSS JOIN parent_lock_set locks
+    WHERE (mapping.parent_id IS NULL OR mapping.parent_id = ANY(locks.ids))
+)
+UPDATE runs SET
+    plan_cross_check_gate_reason = NULL,
+    status             = 'cancelled',
+    status_since       = now(),
+    fail_origin        = NULL,
+    move_pending_since = CASE WHEN runs.issue_iid IS NOT NULL THEN now() END,
+    finished_at        = now(),
+    -- PRD #265 D4: "in progress" is meaningless on a terminal run; clear the snapshot.
+    milestones_in_progress = NULL,
+    milestones_agents = NULL,
+    -- PRD #1190 M1: a terminal run carries no pending pause (root-cause clear; see SetRunCompleted).
+    pause_requested_at = NULL, pause_mode = NULL, pause_after_count = NULL,
+    credential_switch_requested_at = NULL, credential_switch_generation = NULL, -- PRD #1247 D11 fix round: a terminal run settles a pending held switch (PRD #1190 pause-clear pattern) so the DTO never sticks at credential_switch:"requested" and PendingCredentialSwitchSignal (status-agnostic) can never signal a dead run
+    -- Exit contract (PRD #47 Decision 3): a terminal run carries no health flag.
+    health = 'ok', health_reason = NULL, health_since = NULL,
+    -- #3607 M2a: a terminal run carries no required-recovery identity.
+    policy_required_head = NULL, policy_recovery_verified_generation = NULL, policy_recovery_verified_head = NULL,
+    stop_kind          = 'cancelled',
+    stop_reason        = 'plan approval timed out',
+    plan_expired_at    = now(),
+    updated_at         = now()
+WHERE runs.id = @id AND runs.worker_id = @worker_id AND (runs.kind <> 'cross_check' OR runs.claim_generation > 0)
+  AND NOT (runs.status = 'paused' AND COALESCE(runs.hold_reason = 'iteration_budget_exhausted', FALSE))
+  AND runs.claim_released_at IS NULL
+  AND runs.status NOT IN ('completed', 'failed', 'cancelled')
+  AND runs.id IN (SELECT run_id FROM eligible_candidates)
+  AND runs.claim_generation = @claim_generation
+  AND runs.status = 'awaiting_approval'
+  AND runs.gate_revision = @gate_revision
+  AND runs.stop_kind IS NULL
+  AND NOT EXISTS (SELECT 1 FROM run_user_inputs i
+                  WHERE i.run_id = runs.id AND i.applied_at IS NULL
+                    AND i.disposition IS DISTINCT FROM 'superseded'
+                    AND i.kind IN ('approve_plan', 'revise_plan')
+                    AND (i.gate_revision = @gate_revision OR i.gate_binding IS NULL
+                         OR (i.gate_binding = 'unbound' AND i.kind = 'revise_plan')));
+
+
 -- name: CancelRunByWorkerSettlingCancel :one
 -- Issue #3860: CancelRunByWorker plus the settlement of the run's still-unapplied cancel
 -- inputs in the SAME statement, for SetState's stop_kind='cancelled' arm only. A held-seam
@@ -11402,6 +11499,11 @@ WHERE id = $1;
 WITH stamped AS (
     UPDATE runs SET stop_kind = @stop_kind, stop_reason = @stop_reason, updated_at = now()
     WHERE runs.id = @run_id
+      -- Issue #5068: a cancel, stop, reject or auto-stop that was blocked behind the plan-approval
+      -- expiry terminal matches 0 rows on the re-evaluated row, so it neither re-stamps the
+      -- expired run's stop_reason nor inserts an input. Row-local, so it is safe under the #106
+      -- re-evaluation rule above. An old pod without this guard hits the UZ417 insert trigger.
+      AND runs.plan_expired_at IS NULL
       AND (sqlc.narg('expected_gate_revision')::bigint IS NULL
            OR (runs.status = 'awaiting_approval' AND runs.gate_revision = sqlc.narg('expected_gate_revision')::bigint))
     RETURNING runs.id AS run_id, runs.status AS run_status, runs.gate_revision AS run_gate_revision, runs.kind AS run_kind

@@ -279,6 +279,11 @@ func (d *gateDecider) decide(ctx context.Context, dec gateDecision) gateResult {
 		// The card's delivery was invalidated under the claim (PRD #4845): nothing was written and
 		// the claim is restored above, so the decision can be made on the replacement card.
 		return gateResult{Outcome: gateRefused, Notice: gatePlanReplacedText}
+	case errors.Is(err, ErrPlanExpired):
+		// Issue #5068: the run was cancelled by the plan-approval expiry; the decision was not
+		// applied. The claim is released above (the gate is dead; a later press reads the run as
+		// cancelled), and the person is told, never shown success.
+		return gateResult{Outcome: gateRefused, Notice: planExpiredText}
 	case errors.Is(err, ErrReviseCapReached):
 		if wrote {
 			d.editCard(ctx, dec.UserID, editStillOpen, anchor, uuid.Nil, gateCapCardText)

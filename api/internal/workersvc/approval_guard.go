@@ -84,6 +84,12 @@ func (s *Service) admitApproval(ctx context.Context, owner, runID uuid.UUID, bod
 	if EvalControlsRun(run.Kind) {
 		return SubmitInputResult{}, ErrEvalInputNotAllowed
 	}
+	// Issue #5068: an approve that reaches the locked run after the plan-approval expiry terminal
+	// committed (or that arrives after it) is told the plan expired, ahead of the expected-revision
+	// and terminal answers: the run is cancelled and the owner must not refetch and retry.
+	if run.PlanExpiredAt.Valid {
+		return SubmitInputResult{}, ErrPlanExpired
+	}
 	// Preserve expected-revision and terminal refusal precedence.
 	if opts.ExpectedGateRevision != nil {
 		if err := checkExpectedGateRevision(run, *opts.ExpectedGateRevision); err != nil {

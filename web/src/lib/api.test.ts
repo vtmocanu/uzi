@@ -5,6 +5,7 @@ import {
   egressProfileProblems,
   gateRevisionMismatchCurrent,
   isOutcomePendingConfirmation,
+  isPlanExpiredRefusal,
   MOCK_MODE,
   setUnauthorizedHandler,
 } from "./api";
@@ -528,6 +529,20 @@ describe("gateRevisionMismatchCurrent (PRD #1795 M4)", () => {
       gateRevisionMismatchCurrent(new ApiError(400, "x", { reason: "gate_revision_mismatch", current_gate_revision: 2 })),
     ).toBeNull();
     expect(gateRevisionMismatchCurrent(new Error("boom"))).toBeNull();
+  });
+});
+
+describe("isPlanExpiredRefusal (issue #5068)", () => {
+  it("is true for the typed plan_expired 409", () => {
+    const err = new ApiError(409, "expired", { error: "expired", reason: "plan_expired" });
+    expect(isPlanExpiredRefusal(err)).toBe(true);
+  });
+
+  it("is false for the plain late-cancel 409, another reason, another status, or a non-ApiError", () => {
+    expect(isPlanExpiredRefusal(new ApiError(409, "run has already finished"))).toBe(false);
+    expect(isPlanExpiredRefusal(new ApiError(409, "x", { reason: "gate_revision_mismatch" }))).toBe(false);
+    expect(isPlanExpiredRefusal(new ApiError(400, "x", { reason: "plan_expired" }))).toBe(false);
+    expect(isPlanExpiredRefusal(new Error("boom"))).toBe(false);
   });
 });
 

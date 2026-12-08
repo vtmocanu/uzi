@@ -1879,7 +1879,20 @@ chain in the diagram above, with no intervening `running`.
 - **running → awaiting_approval → running** — the lead produces a plan; the
   worker reports it (`POST /api/worker/runs/:id/state`) and the run parks at the
   gate until the user approves or rejects it, or `WORKER_PLAN_APPROVAL_TIMEOUT`
-  (worker-side, default 24h) elapses. **The gate is a round-aware loop, not a
+  (worker-side, default 24h) elapses. On expiry of an unanswered ordinary gate
+  the worker sends a typed `plan_approval_expired` report (feature
+  `plan_approval_expiry_v1`, `sendPlanApprovalExpiry`) and the server ends the
+  run **cancelled** (`plan approval timed out`) in one transaction
+  (`workersvc/plan_approval_expiry.go`, migration 00606): an earlier approve or
+  revise wins, a recorded owner reject or cancel keeps its outcome, and a later
+  approve, revise or reject is refused 409 `plan_expired` (a late cancel gets
+  "run has already finished"), and the `UZ417` insert trigger also blocks the
+  write from older api pods. A pending verdict is re-waited (re-sent every 2
+  min, 30 min bound); a final refusal, an uncertain outcome or the bound makes
+  the worker stop its flight without a terminal report and keep custody (a run
+  still at the gate is re-presented by a later claim; a committed expiry is
+  already cancelled). An api without the feature, a claim without input
+  receipts, or a witnessed gate still fails the run. **The gate is a round-aware loop, not a
   single step (PRD #41).** The user can also **request changes**: the worker
   resumes the *same* SDK session with the feedback, the lead revises, and the run
   re-parks with plan v2, no new status (the loop is entirely worker-internal,
@@ -1887,7 +1900,8 @@ chain in the diagram above, with no intervening `running`.
   `PLAN_MAX_REVISIONS` (default 3, enforced server- and worker-side; the server
   half is a run-row counter, for the concurrency reason in
   [ADR-106](adr/0106-revise-cap-atomicity.md)), the whole loop shares **one
-  absolute `WORKER_PLAN_APPROVAL_TIMEOUT` deadline** from first gate entry, and
+  absolute `WORKER_PLAN_APPROVAL_TIMEOUT` deadline** from first gate entry (the
+  retained same-gate handoff deadline stays a custody stop), and
   every verdict is tied to the exact plan it was sent against by a
   server-allocated **gate revision** (issue #1795): the api mints a new
   revision each time a gate publishes, stamps every verdict row with it

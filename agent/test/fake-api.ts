@@ -469,6 +469,15 @@ export class FakeApi {
   private wallParkLoseFirstReply = false;
   private wallParkCommitted = false;
   readonly ownershipRequests: string[] = [];
+  // Issue #5068: the model of the `plan_approval_expired` report (feature plan_approval_expiry_v1). Every report is recorded in
+  // `planExpiryRequests`; the answers are scripted per run (`scriptPlanExpiry`, the last repeats, none applies). An applied
+  // one persists `cancelled` with the expiry's stop reason and provenance (`planExpiryOutcomes`), makes the ownership probe
+  // answer `status: cancelled, plan_expired: true`, and makes GET /inputs answer `terminal_cancelled` with
+  // `terminal_outcome: plan_expiry`, as the api's terminal does.
+  readonly planExpiryRequests: { runId: string; body: StateRequest }[] = [];
+  readonly planExpiryOutcomes = new Map<string, { status: "cancelled"; stopReason: string; terminalOutcome: "plan_expiry" }>();
+  private readonly planExpiryScripts = new Map<string, PlanExpiryScript[]>();
+  private readonly terminalCancelledInputs = new Map<string, { generation: number; outcome: string | undefined }>();
   // Issue #1600: the budget_total_seconds / budget_used_seconds the wall-park RunDTO carries.
   private wallParkBudget: { total?: number; used?: number; completionAttempts?: number } | undefined;
   // PRD #1226 M4 (D5): the completion-permit endpoint. Records each request (run + body) and answers
@@ -1516,6 +1525,56 @@ export class FakeApi {
     this.registerProtocolFeatures = features;
   }
 
+  /** Issue #5068: script the answers to this run's `plan_approval_expired` reports, in order; the last one repeats. */
+  scriptPlanExpiry(runId: string, ...answers: PlanExpiryScript[]): void {
+    this.planExpiryScripts.set(runId, [...answers]);
+  }
+
+  /** Issue #5068: make GET /inputs answer `terminal_cancelled` for this run's claim generation, with the given
+   *  `terminal_outcome` (omitted when undefined, as an older api's owner-cancel reply is). */
+  armTerminalCancelledInputs(runId: string, generation: number, outcome?: string): void {
+    this.terminalCancelledInputs.set(runId, { generation, outcome });
+  }
+
+  /** Issue #5068: whether the run's plan approval expired (the ownership probe's `plan_expired`). */
+  planExpired(runId: string): boolean {
+    return this.planExpiryOutcomes.has(runId);
+  }
+
+  private nextPlanExpiryScript(runId: string): PlanExpiryScript {
+    const script = this.planExpiryScripts.get(runId);
+    if (!script || script.length === 0) return "apply";
+    return script.length > 1 ? script.shift()! : script[0]!;
+  }
+
+  private planApprovalExpiredState(runId: string, body: StateRequest, res: http.ServerResponse): void {
+    this.planExpiryRequests.push({ runId, body: structuredClone(body) });
+    this.requestLog.push("state:plan_approval_expired");
+    const answer = this.nextPlanExpiryScript(runId);
+    const awaiting = { id: runId, worker_id: this.registeredWorkerId, status: "awaiting_approval" };
+    if (answer === "drop") { res.destroy(); return; }
+    if (answer === "stale") return send(res, 409, { run: { ...awaiting, status: "running" }, disposition: "stale_claim" });
+    if (answer === "bad_request") return send(res, 400, { error: "state must be one of running, awaiting_approval, awaiting_input, awaiting_followup, limit_wait, recovery_wait, paused, pause_failed, credential_switch, credential_switch_failed, credential_switch_held, credential_switch_hold_settled, credential_switch_uncertain, clarification_settled, followup_finalize, completed, failed" });
+    if (typeof answer === "object" && "refuse" in answer)
+      return send(res, 409, { run: awaiting, applied: false, reason: answer.refuse });
+    if (typeof answer === "object" && "fence" in answer) return send(res, 409, { run: awaiting, reason: answer.fence });
+    // Applied (or replayed): the run ends cancelled with the expiry's stop reason and provenance.
+    this.planExpiryOutcomes.set(runId, { status: "cancelled", stopReason: "plan approval timed out", terminalOutcome: "plan_expiry" });
+    this.states.push({ runId, body });
+    this.lastRecordedStatus.set(runId, "cancelled");
+    this.rowStatusByRun.set(runId, "cancelled");
+    this.timeline.push({ type: "state", runId, status: "cancelled" });
+    const owned = this.ownershipByRun.get(runId);
+    if (owned?.httpStatus === 200) this.ownershipByRun.set(runId, { ...owned, status: "cancelled" });
+    if (body.claim_generation !== undefined) this.terminalCancelledInputs.set(runId, { generation: body.claim_generation, outcome: "plan_expiry" });
+    return send(res, 200, {
+      run: { id: runId, worker_id: this.registeredWorkerId, status: "cancelled" },
+      applied: true,
+      disposition: "plan_approval_expired",
+      terminal_outcome: "plan_expiry",
+    });
+  }
+
   /** PRD #1226 M4 (D6): set the {run:{status}} the completion-hold endpoint answers, and the HTTP
    *  status it answers with (default 200; 409 models a refusal the client must NOT throw on). */
   setCompletionHoldResponse(status: string, httpStatus = 200): void {
@@ -1999,6 +2058,12 @@ export class FakeApi {
           raw.times--;
           return sendInputs(200, raw.body);
         }
+        // Issue #5068: a cancelled run's /inputs reply names the terminal and (beside it) its provenance.
+        const terminal = this.terminalCancelledInputs.get(runId);
+        if (terminal) return sendInputs(200, {
+          inputs: [], receipts: true, terminal_cancelled: { run_id: runId, generation: terminal.generation },
+          ...(terminal.outcome !== undefined ? { terminal_outcome: terminal.outcome } : {}),
+        });
         const rows = this.inputsByRun.get(runId) ?? [];
         const applied = this.appliedByRun.get(runId) ?? new Set<number>();
         const switchPending = this.switchPendingRuns.has(runId);
@@ -2110,14 +2175,17 @@ export class FakeApi {
           // The server names the claim the answer is about; a probe only trusts a positive one.
           claim_generation: o?.generation ?? this.receiptGeneration.get(runId), claim_released: false,
         } : {};
+      // Issue #5068: the ownership probe's `plan_expired`, true once an expiry applied.
+      const pe = this.planExpiryOutcomes.has(runId) ? { plan_expired: true } : {};
       if (this.planRevisionRetries && (!o || o.httpStatus === 200)) return send(res, 200, {
         status: o?.status ?? this.lastRecordedStatus.get(runId) ?? "running",
         claim_generation: o?.generation ?? this.receiptGeneration.get(runId),
         gate_revision: this.gateByRun.get(runId)?.revision ?? 0,
         claim_released: false,
         ...cr,
+        ...pe,
       });
-      if (!o) return send(res, 200, { status: "running", ...cr });
+      if (!o) return send(res, 200, { status: this.planExpiryOutcomes.has(runId) ? "cancelled" : "running", ...cr, ...pe });
       if (o.httpStatus !== 200)
         return send(res, o.httpStatus, { error: "run not found for this worker" });
       // PRD #1391 Run B M4: claim_generation is additive on the probe body; include it only when the
@@ -2135,7 +2203,7 @@ export class FakeApi {
           ...this.handoffOwnership.get(runId),
         });
       }
-      Object.assign(body, cr);
+      Object.assign(body, cr, pe);
       return send(res, 200, body);
     }
 
@@ -2495,6 +2563,7 @@ export class FakeApi {
     if (body.plan_md !== undefined) body.plan_md = body.plan_md.replaceAll("\u0000", "");
     if ((body.status as string) === "credential_switch_uncertain")
       return this.credentialSwitchUncertainState(runId, body, res);
+    if (body.status === "plan_approval_expired") return this.planApprovalExpiredState(runId, body, res);
     // Mirrors the api (issue #4201 m3a): a registration that negotiated in-place apply never releases a
     // claim for a switch, and an op-less credential_switch_held is refused too. Nothing is recorded.
     if (this.currentRegistrationNegotiatedApply() &&
@@ -2877,6 +2946,15 @@ export class FakeApi {
     return { credential_switch: { generation: armed.generation } };
   }
 }
+
+/** Issue #5068: one scripted answer of a `plan_approval_expired` report. `apply` ends the run cancelled; `{refuse}` is the
+ *  409 `{applied:false, reason}`; `{fence}` the terminal message fence's own 409 (`messages_pending`, `gap_unrecoverable`);
+ *  `stale` the stale_claim disposition; `bad_request` the generic 400 of an api pod that does not know the state;
+ *  `drop` loses the connection (the worker cannot tell it from a failure). */
+export type PlanExpiryScript =
+  | "apply" | "stale" | "bad_request" | "drop"
+  | { refuse: "verdict_pending" | "owner_verdict" | "gate_changed" | "expiry_refused" }
+  | { fence: "messages_pending" | "gap_unrecoverable" };
 
 /** Issue #4201: one scripted answer of POST /runs/{id}/credential-switch/apply. `replyLost` applies the
  *  op server-side and then drops the connection (the worker cannot tell it from a failure). */

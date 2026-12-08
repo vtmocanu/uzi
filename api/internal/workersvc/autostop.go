@@ -385,6 +385,11 @@ func (s *Service) evaluateAutoStopLocked(ctx context.Context, now time.Time, c p
 			// identity is stop_kind='auto_stopped'.
 			StopReason: pgtype.Text{},
 		}); err != nil {
+			if store.IsPlanExpired(err) || (errors.Is(err, pgx.ErrNoRows) && s.runPlanExpired(ctx, c.runID)) {
+				// Issue #5068: the plan-approval expiry terminal won the run row lock; the run is
+				// already cancelled, so there is nothing to stop. A no-op, not an error.
+				return false
+			}
 			slog.Error("workersvc: auto-stop could not enqueue the stop verdict", "run_id", c.runID.String(), "error", err)
 			return false
 		}

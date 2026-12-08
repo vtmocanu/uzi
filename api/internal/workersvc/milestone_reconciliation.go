@@ -593,7 +593,7 @@ func (s *Service) reconcileMilestoneApproval(ctx context.Context, owner uuid.UUI
 	err = tx.QueryRow(ctx, `INSERT INTO run_user_inputs(run_id,kind,body,gate_binding,gate_revision,consumed_at,applied_at,disposition)
  VALUES($1,'approve_plan',$2,'bound',$3,now(),now(),'applied') RETURNING id,created_at`, run.ID, cleanBody, run.GateRevision).Scan(&inputID, &created)
 	if err != nil {
-		return SubmitInputResult{}, err
+		return SubmitInputResult{}, mapPlanExpired(err)
 	}
 	_, err = tx.Exec(ctx, `UPDATE runs SET milestones_frozen=$2, milestones_completed='[]', milestones_in_progress='[]', milestones_agents='[]',
  completion_contract=$3, contract_revision=CASE WHEN completion_contract_version IS NOT NULL THEN COALESCE(contract_revision,0)+1 ELSE NULL END,

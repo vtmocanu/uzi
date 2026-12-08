@@ -2893,7 +2893,11 @@ export class SdkExecutor implements Executor {
           if ("released" in g0) return { branch: ctx.branch, switchReleased: true };
           verdict = g0.value;
           // Issue #1604 (D5): a verdict that settles a RE-PRESENTED gate gets one line naming it.
-          if (resumeAtGate && (verdict.kind === "approve" || verdict.kind === "reject"))
+          if (resumeAtGate && verdict.kind === "reject" && verdict.expiry !== undefined) {
+            // Issue #5068: the server already ended the run `cancelled`; the feed takes nothing after a terminal
+            // transition, so this line goes to the log only.
+            this.log.info("the re-presented plan timed out waiting for approval — cancelling the run", { gate_revision: verdict.expiry.gateRevision });
+          } else if (resumeAtGate && (verdict.kind === "approve" || verdict.kind === "reject"))
             ctx.emit({
               kind: "status",
               agent: "worker",
