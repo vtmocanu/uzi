@@ -33,7 +33,8 @@ import (
 // notification as delivered whatever Off says). A revocation (unlink, opt-out, deactivation) that
 // commits before the query of the last VerifiedDM ahead of the post starts (the judge re-check, for
 // a judge_review with a run; otherwise the final VerifiedDM) stops the DM; one that commits later,
-// including while that query runs, does not: the fences and the post still follow it.
+// including while that query runs, does not: nothing between that query and the post re-reads the
+// link.
 //
 // A durable notification (ev.deliveryID set, issue #1675) is marked delivered after the
 // DM posts, and also on the terminal no-link outcomes (the user has no confirmed Slack
