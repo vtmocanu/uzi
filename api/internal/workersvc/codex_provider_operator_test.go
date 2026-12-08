@@ -3,6 +3,7 @@ package workersvc
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -132,10 +133,11 @@ func TestAssembleClaimCodexOperatorWorkerFloor(t *testing.T) {
 			}
 			switch kind {
 			case runkind.Judge:
-				// The judge lane assembles its binding before the claim body: with the capability it reaches
-				// the M1 stale refusal of an organization key on the Codex engine (no recipient path yet).
-				if refusal, ok := isProviderClaimRefusal(err); !ok || refusal.Reason != holdProviderBindingStale {
-					t.Fatalf("operator_key Codex judge with the capability err = %v, want the stale binding refusal", err)
+				// The judge lane assembles its binding before the claim body: with the capability it reaches the
+				// organization-key arm (PRD #5028 M2 admits a Codex operator_key shape). The sentinel store models
+				// no organization reads, so the arm fails closed on its reader check before any read.
+				if !errors.Is(err, errCredentialUnavailable) || !strings.Contains(err.Error(), "organization provider bindings") {
+					t.Fatalf("operator_key Codex judge with the capability err = %v, want the organization-key arm (credential unavailable)", err)
 				}
 			default:
 				if !errors.Is(err, errClaimBodyReached) {
@@ -176,7 +178,8 @@ func providerBoundRowOn(harness string) store.Run {
 // assembleProviderBinding carries its own worker-capability backstop (the issue run's claim body and the
 // wake path both reach it), checked before any binding read, so it is pinned independently of
 // assembleClaim: the old set is refused with the lane refusal and nothing is read; with the capability the
-// binding dispatch runs and the M1 shape fence refuses the Codex organization key as stale.
+// binding dispatch runs and the Codex organization key reaches the organization-key arm (PRD #5028 M2), which
+// this fake store, modelling no organization reads, fails closed on before any read.
 func TestAssembleProviderBindingCodexOperatorWorkerFloor(t *testing.T) {
 	run := codexOperatorRunRow(runkind.Issue, harnessCodex)
 	fs := &fakeStore{}
@@ -196,8 +199,11 @@ func TestAssembleProviderBindingCodexOperatorWorkerFloor(t *testing.T) {
 	if errors.Is(err, errProviderLaneClaimRefused) {
 		t.Fatalf("upgraded worker was refused by the capability backstop: %v", err)
 	}
-	if refusal, ok := isProviderClaimRefusal(err); !ok || refusal.Reason != holdProviderBindingStale {
-		t.Fatalf("upgraded worker err = %v, want the M1 stale refusal of a Codex organization key", err)
+	if !errors.Is(err, errCredentialUnavailable) || !strings.Contains(err.Error(), "organization provider bindings") {
+		t.Fatalf("upgraded worker err = %v, want the organization-key arm (credential unavailable on a store without organization reads)", err)
+	}
+	if ms.revisionLookups != 0 || ms.keyLookups != 0 || len(fs.byIDLookups) != 0 {
+		t.Fatalf("the organization-key arm read the per-user tables: revision=%d key=%d keyOpens=%d, want all 0", ms.revisionLookups, ms.keyLookups, len(fs.byIDLookups))
 	}
 
 	// Control: a Codex user_key binding on the old set passes the backstop (it then reaches the user-key arm).

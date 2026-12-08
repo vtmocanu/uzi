@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
@@ -13,11 +14,12 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// #4540 M2: the claim fences dispatch on the frozen key mode before any lookup. An unknown or unset mode,
-// an operator_key binding on the Codex engine (operator mode is Claude only) and a partial operator_key
-// shape are refused as stale by the final decision and the assembly, before any revision lookup, key
-// lookup or key open. A fully set operator_key binding on Claude takes the organization-key arm instead
-// (operator_provider_claim_livedb_test.go).
+// #4540 M2: the claim fences dispatch on the frozen key mode before any lookup. An unknown or unset mode
+// and a partial operator_key shape are refused as stale by the final decision and the assembly, before any
+// revision lookup, key lookup or key open. A fully set operator_key binding on Claude or Codex (PRD #5028
+// M2) takes the organization-key arm instead (operator_provider_claim_livedb_test.go,
+// codex_operator_fence_livedb_test.go). An operator_key shape on any other harness is stale too
+// (TestFrozenOperatorKeyAdmitsClaudeAndCodexOnly).
 
 // modeFenceStore counts the binding reads an assembleProviderBinding call makes. Every read answers
 // "no rows", so a fence that wrongly proceeded would still end in a refusal; the counters (and the
@@ -59,12 +61,6 @@ func TestUnusableBindingShapesAreStaleAtEveryClaimFence(t *testing.T) {
 	}{
 		{"unknown mode", func(r *store.Run) { r.ModelProviderKeyMode = pgtype.Text{String: "bogus_mode", Valid: true} },
 			[]string{capability.ClaudeProviderV1}},
-		// The worker carries codex_provider_operator_v1 (PRD #5028 D4) so the worker-capability backstop in front
-		// of the mode dispatch passes and this case still pins the stale refusal of frozenOperatorKey.
-		{"operator_key on the Codex engine (operator mode is Claude only)", func(r *store.Run) {
-			r.Harness = "codex"
-			r.ModelProviderKeyMode = pgtype.Text{String: "operator_key", Valid: true}
-		}, []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexProviderOperatorV1}},
 		{"operator_key without a revision (partial shape)", func(r *store.Run) {
 			r.ModelProviderKeyMode = pgtype.Text{String: "operator_key", Valid: true}
 			r.ModelProviderRevision = pgtype.Int4{}
@@ -118,5 +114,86 @@ func TestUnusableBindingShapesAreStaleAtEveryClaimFence(t *testing.T) {
 				t.Errorf("lookups: revision=%d key=%d keyOpens=%d, want all 0", ms.revisionLookups, ms.keyLookups, len(fs.byIDLookups))
 			}
 		})
+	}
+}
+
+// PRD #5028 M2: frozenOperatorKey admits a fully set operator_key binding on a Claude or a Codex run and no
+// other harness, so a binding stamped on any other engine is stale at every fence that reads it and the
+// store is not read. The engine equality with the definition is operatorIdentityStale's job, pinned below.
+func TestFrozenOperatorKeyAdmitsClaudeAndCodexOnly(t *testing.T) {
+	for _, c := range []struct {
+		harness string
+		ok      bool
+	}{
+		{harnessClaude, true},
+		{harnessCodex, true},
+		{"gemini", false},
+		{"CODEX", false},
+		{"", false},
+	} {
+		run := providerBoundRow(runkind.Issue)
+		run.Harness = c.harness
+		run.ModelProviderKeyMode = pgtype.Text{String: "operator_key", Valid: true}
+		id, rev, ok := frozenOperatorKey(run)
+		if ok != c.ok {
+			t.Errorf("frozenOperatorKey(harness %q) ok = %v, want %v", c.harness, ok, c.ok)
+			continue
+		}
+		if ok && (id.String() != uuid.UUID(run.ModelProviderKeySecretID.Bytes).String() || rev != run.ModelProviderKeyRev.Int64) {
+			t.Errorf("frozenOperatorKey(harness %q) = (%v, %d), want the frozen custody id and key_rev", c.harness, id, rev)
+		}
+		if !ok && (id != uuid.Nil || rev != 0) {
+			t.Errorf("frozenOperatorKey(harness %q) refused but returned (%v, %d)", c.harness, id, rev)
+		}
+	}
+}
+
+// An operator_key binding on an unknown harness reads nothing at the shape fences: the locked decision and the
+// promoter's decision answer stale before any lock or read (the queries are nil and the locker counts calls).
+func TestOperatorKeyOnAnUnknownHarnessIsStaleBeforeAnyRead(t *testing.T) {
+	run := providerBoundRow(runkind.Issue)
+	run.Harness = "gemini"
+	run.ModelProviderKeyMode = pgtype.Text{String: "operator_key", Valid: true}
+	svc := New(&fakeStore{}, newBox(t), testParams())
+	svc.p.ProviderAllowedBaseURLs = []string{pvBase}
+	locker := &modeFenceLocker{}
+	if reason, err := svc.lockedProviderRefusal(context.Background(), locker, run, payloadBindingOf(run)); err != nil || reason != holdProviderBindingStale {
+		t.Errorf("lockedProviderRefusal = (%q, %v), want (%q, nil)", reason, err, holdProviderBindingStale)
+	}
+	if locker.calls != 0 {
+		t.Errorf("locked re-check made %d lock reads, want 0", locker.calls)
+	}
+	if got, err := svc.providerHoldRefusal(context.Background(), nil, run); err != nil || got != holdProviderBindingStale {
+		t.Errorf("providerHoldRefusal = (%q, %v), want (%q, nil)", got, err, holdProviderBindingStale)
+	}
+}
+
+// The definition's engine must equal the run's harness: a Codex run whose frozen revision belongs to a Claude
+// definition (or the reverse) is stale by identity, so a Claude organization key is never delivered to a Codex
+// run and a Codex one never to a Claude run, whatever else matches.
+func TestOperatorIdentityIsStaleOnAnEngineMismatch(t *testing.T) {
+	for _, c := range []struct {
+		harness, defEngine, protocol, auth, models string
+		stale                                      bool
+	}{
+		{harnessCodex, "codex", "openai_responses", "bearer", `{"default":{"model":"m"}}`, false},
+		{harnessClaude, "claude", "anthropic_messages", "bearer", `{"haiku":{"model":"h"}}`, false},
+		{harnessCodex, "claude", "anthropic_messages", "bearer", `{"haiku":{"model":"h"}}`, true},
+		{harnessClaude, "codex", "openai_responses", "bearer", `{"default":{"model":"m"}}`, true},
+		// A Codex run over a Codex-engine row that is not a valid Codex profile is stale too.
+		{harnessCodex, "codex", "anthropic_messages", "bearer", `{"default":{"model":"m"}}`, true},
+		{harnessCodex, "codex", "openai_responses", "bearer", `{"haiku":{"model":"h"}}`, true},
+	} {
+		run := providerBoundRow(runkind.Issue)
+		run.Harness = c.harness
+		run.ModelProviderKeyMode = pgtype.Text{String: "operator_key", Valid: true}
+		rev := &store.GetOperatorBindingRevisionRow{
+			ProviderID: uuid.UUID(run.ModelProviderID.Bytes), Revision: run.ModelProviderRevision.Int32,
+			Protocol: c.protocol, AuthStyle: c.auth, ModelMap: []byte(c.models), Engine: c.defEngine,
+		}
+		cust := &store.GetOperatorProviderKeyIdentityRow{ID: uuid.UUID(run.ModelProviderKeySecretID.Bytes), KeyRev: run.ModelProviderKeyRev.Int64}
+		if got := operatorIdentityStale(run, rev, cust); got != c.stale {
+			t.Errorf("operatorIdentityStale(run %s, definition %s %s/%s %s) = %v, want %v", c.harness, c.defEngine, c.protocol, c.auth, c.models, got, c.stale)
+		}
 	}
 }

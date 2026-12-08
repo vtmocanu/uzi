@@ -97,11 +97,119 @@ func TestEvaluateProviderSourceOperatorMode(t *testing.T) {
 			}
 		})
 	}
-	// Operator mode is Claude-only: a Codex evaluation of an operator row is invalid, never usable.
+	// A Claude-shaped operator row evaluated for the Codex engine is the wrong engine, never usable (the
+	// organization-funded mode is judged per engine, PRD #5028 M2).
 	row := operatorRow(pid)
-	row.Engine = pgtype.Text{String: "codex", Valid: true}
 	if got := EvaluateProviderSource(providers.EngineCodex, row, allow); got.State != ProviderSourceUnusable || got.Reason != SourceUnusableInvalid {
-		t.Fatalf("codex evaluation of an operator row = %+v, want unusable provider_invalid", got)
+		t.Fatalf("codex evaluation of a claude operator row = %+v, want unusable provider_invalid", got)
+	}
+}
+
+// codexOperatorRow is a granted organization-funded Codex definition with an enabled custody key: the Codex
+// profile (openai_responses, bearer auth, a model map that defines "default") and the custody identity, and no
+// personal key.
+func codexOperatorRow(pid uuid.UUID) store.GetUserProviderSourceRow {
+	r := operatorRow(pid)
+	r.Engine = pgtype.Text{String: providers.EngineCodex, Valid: true}
+	r.Protocol = pgtype.Text{String: providers.ProtocolResponses, Valid: true}
+	r.AuthStyle = pgtype.Text{String: providers.AuthBearer, Valid: true}
+	r.ModelMap = []byte(`{"default":{"model":"m"}}`)
+	return r
+}
+
+// PRD #5028 M2: a Codex organization-funded source is judged by the Codex profile rules and the allowlist like
+// any Codex source, then by the custody checks every organization-funded source takes. The order is the Claude
+// one: denied, missing, retired, engine and shape, allowlist, custody, then the profile.
+func TestEvaluateProviderSourceCodexOperatorMode(t *testing.T) {
+	pid := uuid.New()
+	allow := allowOnly("https://gw.example.com/a")
+	cases := []struct {
+		name   string
+		mut    func(r *store.GetUserProviderSourceRow)
+		allow  ProviderAllowFunc
+		state  ProviderSourceState
+		reason string
+	}{
+		{"granted and usable", func(*store.GetUserProviderSourceRow) {}, allow, ProviderSourceUsable, ""},
+		{"keyless", func(r *store.GetUserProviderSourceRow) { r.OperatorKeyID = pgtype.UUID{} }, allow, ProviderSourceUnusable, SourceUnusableKeyMissing},
+		{"key revision missing", func(r *store.GetUserProviderSourceRow) { r.OperatorKeyRev = pgtype.Int8{} }, allow, ProviderSourceUnusable, SourceUnusableKeyMissing},
+		{"key disabled", func(r *store.GetUserProviderSourceRow) {
+			r.OperatorKeyDisabledAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+		}, allow, ProviderSourceUnusable, SourceUnusableKeyDisabled},
+		// Retired and granted: the row is visible (a grant row exists), so it reads retired, not not_granted.
+		{"retired", func(r *store.GetUserProviderSourceRow) {
+			r.RetiredAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+		}, allow, ProviderSourceUnusable, SourceUnusableRetired},
+		{"destination off the allowlist", func(*store.GetUserProviderSourceRow) {}, allowOnly("https://other.example.com/"), ProviderSourceUnusable, SourceUnusableBaseURL},
+		{"no allowlist", func(*store.GetUserProviderSourceRow) {}, nil, ProviderSourceUnusable, SourceUnusableBaseURL},
+		{"anthropic protocol on a codex definition", func(r *store.GetUserProviderSourceRow) {
+			r.Protocol = pgtype.Text{String: providers.ProtocolAnth, Valid: true}
+		}, allow, ProviderSourceUnusable, SourceUnusableInvalid},
+		{"x_api_key auth on a codex definition", func(r *store.GetUserProviderSourceRow) {
+			r.AuthStyle = pgtype.Text{String: providers.AuthXAPIKey, Valid: true}
+		}, allow, ProviderSourceUnusable, SourceUnusableInvalid},
+		{"model map without default", func(r *store.GetUserProviderSourceRow) {
+			r.ModelMap = []byte(`{"gpt-6-sol":{"model":"m"}}`)
+		}, allow, ProviderSourceUnusable, SourceUnusableInvalid},
+		{"model map with a claude alias", func(r *store.GetUserProviderSourceRow) {
+			r.ModelMap = []byte(`{"default":{"model":"m"},"haiku":{"model":"h"}}`)
+		}, allow, ProviderSourceUnusable, SourceUnusableInvalid},
+		{"an unreadable model map", func(r *store.GetUserProviderSourceRow) { r.ModelMap = []byte(`not json`) }, allow, ProviderSourceUnusable, SourceUnusableInvalid},
+		{"the definition is a claude one", func(r *store.GetUserProviderSourceRow) {
+			r.Engine = pgtype.Text{String: providers.EngineClaude, Valid: true}
+		}, allow, ProviderSourceUnusable, SourceUnusableInvalid},
+		{"a personal key never stands in for the organization key", func(r *store.GetUserProviderSourceRow) {
+			r.OperatorKeyID = pgtype.UUID{}
+			r.KeySecretID = pgtype.UUID{Bytes: uuid.New(), Valid: true}
+			r.KeyKind = pgtype.Text{String: store.KindOpenAICompatibleKey, Valid: true}
+			r.KeyProviderID = pgtype.UUID{Bytes: pid, Valid: true}
+			r.KeyEnablementRev = pgtype.Int8{Int64: 1, Valid: true}
+		}, allow, ProviderSourceUnusable, SourceUnusableKeyMissing},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			row := codexOperatorRow(pid)
+			c.mut(&row)
+			got := EvaluateProviderSource(providers.EngineCodex, row, c.allow)
+			if got.State != c.state || got.Reason != c.reason {
+				t.Fatalf("state/reason = %v/%q, want %v/%q", got.State, got.Reason, c.state, c.reason)
+			}
+			if c.state != ProviderSourceUsable {
+				if got.Source.Operator || got.Source.OperatorKeyID != uuid.Nil || got.Source.BaseURL != "" {
+					t.Fatalf("an unusable result carries source facts: %+v", got.Source)
+				}
+				return
+			}
+			src := got.Source
+			if src.Engine != providers.EngineCodex || !src.Operator || src.OperatorKeyRev != 41 || src.OperatorKeyID == uuid.Nil ||
+				src.KeySecretID != uuid.Nil || src.KeyRev != 0 || src.ProviderID != pid || src.Revision != 3 ||
+				src.BaseURL != "https://gw.example.com/a" || src.AuthStyle != providers.AuthBearer {
+				t.Fatalf("codex operator source = %+v, want the codex custody identity and no personal key fields", src)
+			}
+			if m, ok := src.ModelMap["default"]; !ok || m.Model != "m" {
+				t.Fatalf("codex operator source model map = %+v, want the default entry", src.ModelMap)
+			}
+		})
+	}
+	// A denied Codex organization-funded selection (the SQL NULLed every column) is not_granted, whatever the
+	// allowlist says, and carries no source facts.
+	for _, a := range []ProviderAllowFunc{allow, nil} {
+		got := EvaluateProviderSource(providers.EngineCodex, deniedRow(pid), a)
+		if got.State != ProviderSourceUnusable || got.Reason != SourceUnusableNotGranted || got.ProviderID != pid {
+			t.Fatalf("denied codex row = %+v, want unusable not_granted for %s", got, pid)
+		}
+		if got.Source.Operator || got.Source.BaseURL != "" || len(got.Source.ModelMap) != 0 {
+			t.Fatalf("a denied codex result carries source facts: %+v", got.Source)
+		}
+	}
+	// Control: the personal-key Codex form is unchanged and never carries the organization marker.
+	user := usableRow(pid)
+	user.Engine = pgtype.Text{String: providers.EngineCodex, Valid: true}
+	user.Protocol = pgtype.Text{String: providers.ProtocolResponses, Valid: true}
+	user.ModelMap = []byte(`{"default":{"model":"m"}}`)
+	user.KeyKind = pgtype.Text{String: store.KindOpenAICompatibleKey, Valid: true}
+	if got := EvaluateProviderSource(providers.EngineCodex, user, allow); got.State != ProviderSourceUsable || got.Source.Operator || got.Source.KeySecretID == uuid.Nil {
+		t.Fatalf("codex personal-key source = %+v, want usable and not organization-funded", got)
 	}
 }
 

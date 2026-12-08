@@ -410,10 +410,12 @@ func frozenBindingMode(run store.Run) string {
 }
 
 // frozenOperatorKey returns the custody row id and key_rev an organization-funded run froze, or false when
-// the binding is not the fully set operator_key shape on a Claude run (only Claude may use an organization key at claim; a
-// partial or wrong-engine shape is stale, never delivered).
+// the binding is not the fully set operator_key shape on a Claude or Codex run (PRD #5028 M2: the two
+// engines that take a custom provider; any other harness, and a partial shape, is stale, never delivered).
+// It does not compare the run's harness with the definition's engine: operatorIdentityStale does, by
+// rev.Engine against run.Harness, and judges the definition's profile for that engine.
 func frozenOperatorKey(run store.Run) (uuid.UUID, int64, bool) {
-	if run.Harness != harnessClaude || !run.ModelProviderID.Valid || !run.ModelProviderRevision.Valid ||
+	if (run.Harness != harnessClaude && run.Harness != harnessCodex) || !run.ModelProviderID.Valid || !run.ModelProviderRevision.Valid ||
 		!run.ModelProviderKeySecretID.Valid || !run.ModelProviderKeyRev.Valid ||
 		!run.ModelProviderKeyMode.Valid || run.ModelProviderKeyMode.String != providerKeyModeOperator {
 		return uuid.Nil, 0, false
@@ -468,7 +470,7 @@ func operatorIdentityStale(run store.Run, rev *store.GetOperatorBindingRevisionR
 func (s *Service) assembleOperatorBinding(ctx context.Context, run store.Run) (*ClaimProviderBinding, error) {
 	custodyID, keyRev, ok := frozenOperatorKey(run)
 	if !ok {
-		return nil, staleProviderRefusal("the run's organization binding is incomplete or not a Claude binding")
+		return nil, staleProviderRefusal("the run's organization binding is incomplete or not a Claude or Codex binding")
 	}
 	rd, ok := s.q.(operatorClaimReader)
 	if !ok {
@@ -745,7 +747,7 @@ func (s *Service) providerHoldRefusal(ctx context.Context, q *store.Queries, run
 // operatorHoldRefusal is the operator_key arm of providerHoldRefusal.
 func (s *Service) operatorHoldRefusal(ctx context.Context, q *store.Queries, run store.Run) (string, error) {
 	// The shape fence comes before any read, as at the claim's assembly and final decision: a partial or
-	// non-Claude operator_key binding is stale and reads nothing.
+	// non-Claude, non-Codex or incomplete operator_key binding is stale and reads nothing.
 	if _, _, ok := frozenOperatorKey(run); !ok {
 		return holdProviderBindingStale, nil
 	}
