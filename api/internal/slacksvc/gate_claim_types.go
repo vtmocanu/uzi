@@ -51,8 +51,7 @@ type GateClaimRequest struct {
 	ChannelID string
 	RootTS    string
 	Kind      string
-	// Allowed lists the gate_state values the claim may start from: {open}, or {open,
-	// reject_pending}, {revise_pending}, {reject_pending} for the legacy reply paths.
+	// Allowed lists the gate_state values the claim may start from: {open}.
 	Allowed []string
 	ClaimID uuid.UUID
 }

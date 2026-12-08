@@ -46,8 +46,6 @@ type liveStore struct {
 	writes    []fencedWrite // every fenced write attempted, with the coordinates it carried
 	forceMiss string        // a fenced write of this name matches no row
 	gens      int           // SetSlackRunGateGenUnclaimed calls that landed
-
-	gateSetIf []store.SetSlackRunGateIfParams
 }
 
 func (l *liveStore) GetSlackDeliveryForUser(_ context.Context, user uuid.UUID) (pgtype.Text, error) {
@@ -204,19 +202,6 @@ func (l *liveStore) ClearSlackRunGateObserved(_ context.Context, a store.ClearSl
 	}
 	r.GateTs, r.GateState, r.GateClosePending = pgtype.Text{}, pgtype.Text{}, false
 	l.gateSet = append(l.gateSet, gateClearRec{RunID: a.RunID, ChannelID: a.ChannelID, RootTs: a.RootTs})
-	return *r, nil
-}
-
-func (l *liveStore) SetSlackRunGateIf(_ context.Context, a store.SetSlackRunGateIfParams) (store.SlackRunMessage, error) {
-	l.gateSetIf = append(l.gateSetIf, a)
-	if !l.fenced("SetSlackRunGateIf", a.ChannelID, a.RootTs) {
-		return store.SlackRunMessage{}, pgx.ErrNoRows
-	}
-	r := l.row
-	if r.GateTs != a.ExpectedGateTs || r.GateState != a.ExpectedGateState {
-		return store.SlackRunMessage{}, pgx.ErrNoRows
-	}
-	r.GateTs, r.GateState = a.GateTs, a.GateState
 	return *r, nil
 }
 
@@ -495,68 +480,6 @@ func TestRelinkWhileAwaitingInputRepostsQuestionInNewThread(t *testing.T) {
 	if !found {
 		t.Fatalf("question card not re-posted under the new root: %+v", e.fp.blocks[m.blocks:])
 	}
-}
-
-// A stale Approve on a gate left pending by a legacy Reject or Request-changes press (the card
-// still shows its buttons): the shared claim loses, the press writes nothing and is refused with
-// the pending state's own instruction, and the gate stays pending. Fresh presses no longer write
-// these states (they open modals), so the pending states are seeded as an older deploy left them.
-func TestStaleApproveAfterFailedRejectPendingEditIsRefusedWithInstruction(t *testing.T) {
-	for _, tc := range []struct{ name, state, instruction string }{
-		{"legacy reject pending", gateStateRejectPending, gateRejectReplyText},
-		{"legacy revise pending", gateStateRevisePending, gateReviseReplyText},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e := newLiveEnv(t, "awaiting_approval")
-			e.withPlan()
-			e.state("awaiting_approval")
-			gateTs := e.ls.row.GateTs.String
-			e.ls.row.GateState = txt(tc.state)
-			sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID), cl: newLiveClaimer(e.ls)}
-			g := NewGatekeeper(e.ls, sub, e.fp, nil)
-			edits := len(e.fp.updateBlocks)
-
-			app := gateAction(ActionGateApprove, e.rc.ID)
-			app.MessageTS = gateTs
-			g.HandleBlockAction(context.Background(), app)
-
-			assertNoLegacyGateVerdict(t, sub)
-			if len(sub.cl.submits) != 0 || len(sub.cl.landed) != 0 {
-				t.Fatalf("a stale Approve on a %s gate must write nothing: %+v", tc.state, sub.cl.submits)
-			}
-			if len(sub.cl.claims) != 1 || sub.cl.claims[0].Kind != GateClaimApprove {
-				t.Fatalf("the Approve must have competed for the claim and lost: %+v", sub.cl.claims)
-			}
-			if len(e.fp.ephemerals) != 1 || !strings.Contains(e.fp.ephemerals[0].text, tc.instruction) {
-				t.Fatalf("refusal must carry the instruction %q: %+v", tc.instruction, e.fp.ephemerals)
-			}
-			if e.ls.row.GateState.String != tc.state || e.ls.row.GateClaimID.Valid || len(e.fp.updateBlocks) != edits {
-				t.Fatalf("the refused press must leave the gate %s and its card alone: %+v", tc.state, e.ls.row)
-			}
-		})
-	}
-
-	// A legacy reject reply whose card edit fails still lands the rejection: the reasoned reject
-	// is claimed from reject_pending, submitted and settled, and the author gets the end text as an
-	// ephemeral instead of the edit.
-	t.Run("legacy reject reply with a failing edit lands and tells the author", func(t *testing.T) {
-		e := newLiveEnv(t, "awaiting_approval")
-		sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID), cl: newLiveClaimer(e.ls)}
-		r, reply := rejectPendingReply(t, e, sub)
-		e.fp.updateErr = errors.New("slack down")
-		r.HandleMessage(context.Background(), reply)
-
-		if len(sub.cl.submits) != 1 || sub.cl.submits[0].Kind != GateClaimReject || sub.cl.submits[0].Body != "not this plan" || sub.cl.settled != 1 {
-			t.Fatalf("the reasoned reject must land and settle: submits %+v settled %d", sub.cl.submits, sub.cl.settled)
-		}
-		assertNoLegacyGateVerdict(t, sub)
-		if last := e.fp.ephemerals[len(e.fp.ephemerals)-1]; !strings.Contains(last.text, "Plan rejected") || last.channel != "D1" {
-			t.Fatalf("a failed card edit must fall back to an ephemeral: %+v", e.fp.ephemerals)
-		}
-		if e.ls.row.GateTs.Valid || e.ls.row.GateDecidedRevision.Int64 != 3 {
-			t.Fatalf("the gate must be settled with revision 3 decided: %+v", e.ls.row)
-		}
-	})
 }
 
 // ---- Behaviour.

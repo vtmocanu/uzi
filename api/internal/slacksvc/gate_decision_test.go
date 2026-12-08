@@ -51,9 +51,6 @@ func TestGateDecisionLoserTexts(t *testing.T) {
 			a.GateTs, a.GateState = pgtype.Text{}, pgtype.Text{}
 			a.GateDecidedRevision = pgtype.Int8{Int64: gateRev7, Valid: true}
 		}, gateDecidedText},
-		// A legacy pending gate names the reply the person owes it, not a bare "Already handled".
-		{"state not allowed: legacy reject pending", func(a *store.SlackRunMessage) { a.GateState = pgtype.Text{String: gateStateRejectPending, Valid: true} }, gateRejectReplyText},
-		{"state not allowed: legacy revise pending", func(a *store.SlackRunMessage) { a.GateState = pgtype.Text{String: gateStateRevisePending, Valid: true} }, gateReviseReplyText},
 		{"a gate close is pending", func(a *store.SlackRunMessage) { a.GateClosePending = true }, gateNoLongerOpenText},
 		{"the card's delivery was invalidated", func(a *store.SlackRunMessage) {
 			a.DeliveryInvalidatedAt = pgtype.Timestamptz{Valid: true}
@@ -171,7 +168,14 @@ func TestGateDecisionReconcilesOnlyStaleClaims(t *testing.T) {
 func TestGateDecisionLoserWithNoAnchor(t *testing.T) {
 	e := newDecisionEnv(openGateAnchor)
 	stale := e.cl.Anchor()
-	e.cl.mutate(func(a *store.SlackRunMessage) { a.GateState = pgtype.Text{String: gateStateRejectPending, Valid: true} })
+	// The claim is lost to a decision in flight (state submitting, with its claim columns).
+	e.cl.mutate(func(a *store.SlackRunMessage) {
+		a.GateState = pgtype.Text{String: gateStateSubmitting, Valid: true}
+		a.GateClaimKind = pgtype.Text{String: GateClaimReject, Valid: true}
+		a.GateClaimPriorState = pgtype.Text{String: gateStateOpen, Valid: true}
+		a.GateClaimID = pgtype.UUID{Bytes: uuid.New(), Valid: true}
+		a.GateClaimedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+	})
 	e.d.anchors = errAnchors{pgx.ErrNoRows}
 	if res := e.decide(stale, GateClaimApprove, gateStateOpen); res.Notice != gateHandledText {
 		t.Fatalf("%+v", res)

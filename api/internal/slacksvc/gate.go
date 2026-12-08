@@ -74,16 +74,14 @@ func (n *Notifier) gatedCrossCheckLine(ctx context.Context, run store.Run) strin
 // server (strictly stronger than the web JSON-body path). `slack_gate_approve` is
 // the legacy/no-roster id and maps to "own".
 const (
-	ActionGateApprove        = "slack_gate_approve"      // legacy + no-roster → "own"
-	ActionGateApproveRepo    = "slack_gate_approve_repo" // picker → "repo"
-	ActionGateApproveOwn     = "slack_gate_approve_own"  // picker → "own"
-	ActionGateReject         = "slack_gate_reject"
-	ActionGateRejectNoReason = "slack_gate_reject_noreason"
+	ActionGateApprove     = "slack_gate_approve"      // legacy + no-roster → "own"
+	ActionGateApproveRepo = "slack_gate_approve_repo" // picker → "repo"
+	ActionGateApproveOwn  = "slack_gate_approve_own"  // picker → "own"
+	ActionGateReject      = "slack_gate_reject"
 	// ActionGateRequestChanges opens the Request-changes modal (PRD #4847 module 3), whose
 	// submission claims the gate and sends the revise_plan feedback the worker runs a fresh plan
-	// turn on. It no longer enters revise_pending (PRD #41); the legacy state and its threaded
-	// reply survive only for anchors already in it. Sibling of Reject, but the run stays
-	// awaiting_approval and re-gates with the next plan version.
+	// turn on. Sibling of Reject, but the run stays awaiting_approval and re-gates with the next
+	// plan version.
 	ActionGateRequestChanges = "slack_gate_request_changes"
 	// ActionGateOpen is the Open-in-uzi URL button. It carries a url (Slack opens
 	// it) and is a no-op for the inbound handler.
@@ -102,14 +100,15 @@ var ErrSelectionRejected = errors.New("slack: agent selection rejected by the se
 // open; the server adapter translates the service error without a workersvc import.
 var ErrPlanRevisionPending = errors.New("slack: plan revision is pending")
 
-// ErrReviseCapReached is the replier-facing translation of workersvc's
+// ErrReviseCapReached is the gate-modal-facing translation of workersvc's
 // ErrReviseCapReached (PRD #41): the run already hit PLAN_MAX_REVISIONS persisted
 // revisions, so a further revise_plan is refused server-side. Surfaced to the user
-// as an ephemeral (the gate stays parked, no ack) rather than a silent drop. The
-// adapter in main translates it, keeping slacksvc free of a workersvc import.
+// as a field error on the Request-changes modal (the gate stays parked) rather than a
+// silent drop. The adapter in main translates it, keeping slacksvc free of a workersvc
+// import.
 var ErrReviseCapReached = errors.New("slack: plan revision limit reached")
 
-// ErrGateRevisionMismatch is the gatekeeper- and replier-facing translation of workersvc's
+// ErrGateRevisionMismatch is the gatekeeper- and gate-modal-facing translation of workersvc's
 // *GateRevisionMismatchError (PRD #1795 M5): the verdict carried the revision of the card it
 // came from, and the run is no longer awaiting approval at that revision (a newer plan was
 // presented, or the gate was resolved elsewhere). The server wrote nothing. Surfaced as the
@@ -145,15 +144,6 @@ const gateRecardSupersededText = "Superseded by the gate card below."
 // revision (PRD #1795 M5). The refusal cannot tell a newer plan from a run that left the gate,
 // so the copy claims neither: it only says this card is closed and where to look instead.
 const gateNoLongerOpenText = "This plan gate is no longer open. Check the latest message in this thread, or open the run in uzi."
-
-// gateRejectReplyText and gateReviseReplyText are the instructions a reject-pending and a
-// revise-pending gate card show. The gatekeeper and replier also send them as an ephemeral when
-// the card edit could not be delivered, or when a stale button is pressed while the gate waits
-// for its reply, so the presser still learns what the pending gate expects.
-const (
-	gateRejectReplyText = "Reply in this thread with the rejection reason"
-	gateReviseReplyText = "Reply in this thread with what should change"
-)
 
 // ErrAnswerStale and ErrNotAwaitingInput are the replier-facing translations of
 // workersvc's ErrStaleAnswer / ErrRunNotAwaitingInput (PRD #88 M3). Both mean the run
@@ -231,14 +221,7 @@ const maxGateAgentNames = 10
 
 // gateState values recorded on slack_run_messages.gate_state.
 const (
-	gateStateOpen          = "open"
-	gateStateRejectPending = "reject_pending"
-	// gateStateRevisePending and gateStateRejectPending are LEGACY states: a gate carded before
-	// PRD #4847 module 3 parked here after Request changes or Reject was pressed, and the
-	// owner's threaded reply became the feedback or reason. New presses open a modal instead and
-	// never write them; an anchor already in one keeps accepting the reply, through the shared
-	// claim.
-	gateStateRevisePending = "revise_pending"
+	gateStateOpen = "open"
 )
 
 // maxSlackSectionRunes bounds a Block Kit section's text to Slack's 3000-char limit
@@ -444,7 +427,7 @@ func gateResolvedBlocks(text string) []slack.Block {
 func isGateAction(actionID string) bool {
 	switch actionID {
 	case ActionGateApprove, ActionGateApproveRepo, ActionGateApproveOwn,
-		ActionGateReject, ActionGateRejectNoReason, ActionGateRequestChanges:
+		ActionGateReject, ActionGateRequestChanges:
 		return true
 	default:
 		return false

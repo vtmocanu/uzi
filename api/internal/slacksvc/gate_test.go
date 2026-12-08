@@ -416,7 +416,6 @@ func TestGateActionIDsArePinned(t *testing.T) {
 		ActionGateApproveRepo:    "slack_gate_approve_repo",
 		ActionGateApproveOwn:     "slack_gate_approve_own",
 		ActionGateReject:         "slack_gate_reject",
-		ActionGateRejectNoReason: "slack_gate_reject_noreason",
 		ActionGateRequestChanges: "slack_gate_request_changes",
 		ActionGateOpen:           "slack_gate_open",
 	} {

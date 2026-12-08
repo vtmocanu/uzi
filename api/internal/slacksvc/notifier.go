@@ -132,8 +132,8 @@ type Poster interface {
 	// (#5022).
 	PostThreadBroadcast(ctx context.Context, channelID, threadTS, fallbackText string, blocks []slack.Block) (string, error)
 	// UpdateBlocks edits a message in place to a new Block Kit body (fallbackText is
-	// the plain-text fallback). The gate flow swaps its buttons for a reject-pending
-	// or resolved state, which a text-only Update could not do.
+	// the plain-text fallback). The gate flow swaps its buttons for a resolved or
+	// superseded state, which a text-only Update could not do.
 	UpdateBlocks(ctx context.Context, channelID, ts, fallbackText string, blocks []slack.Block) error
 	// PostEphemeral sends a message only the given user sees in the channel (a
 	// stale-click or unlinked-user notice), so those transient replies don't persist

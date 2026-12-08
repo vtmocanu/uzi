@@ -423,7 +423,7 @@ func TestHandleInteractiveNonLanedActionsStayInline(t *testing.T) {
 func TestIsLanedAction(t *testing.T) {
 	laned := []string{
 		ActionGateApprove, ActionGateApproveRepo, ActionGateApproveOwn, ActionGateReject,
-		ActionGateRejectNoReason, ActionGateRequestChanges, ActionQuestionAnswer,
+		ActionGateRequestChanges, ActionQuestionAnswer,
 		ActionCardCancel, ActionCardExtend,
 	}
 	for i := 0; i < 5; i++ {
@@ -451,7 +451,7 @@ func TestHandleInteractiveNoActionDeliveredTwice(t *testing.T) {
 		counts[a.ActionID]++
 		mu.Unlock()
 	}))
-	ids := []string{ActionGateApprove, ActionLinkConfirm, "slack_q_option_2", ActionGateOpen, ActionQuestionAnswer, ActionGateRejectNoReason}
+	ids := []string{ActionGateApprove, ActionLinkConfirm, "slack_q_option_2", ActionGateOpen, ActionQuestionAnswer, ActionGateApproveRepo}
 	handleInteractive(context.Background(), &fakeAcker{}, d, req("e1"), pressCB("U1", ids...))
 	eventually(t, "lane drained", func() bool { return lanesIdle(d) })
 	mu.Lock()
@@ -694,8 +694,8 @@ func TestOverLimitSubmissionGetsOneErrorsAck(t *testing.T) {
 	}
 }
 
-// Over-limit block actions are not newly limited by the transport (Approve and
-// Reject-without-reason stay unlimited): even with the budget spent they run.
+// Over-limit block actions are not newly limited by the transport (Approve stays unlimited):
+// even with the budget spent they run.
 func TestGateButtonsAreNotNewlyLimited(t *testing.T) {
 	lim := NewLimiter()
 	for n := 0; n < inboundMax+5; n++ {

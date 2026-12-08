@@ -524,21 +524,21 @@ func run() error {
 	wsvc.SetCIArtifactLimits(cfg.CIArtifactMaxFiles, cfg.CIArtifactMaxBytes)
 
 	// Plan-approval gatekeeper (PRD #25 M4): handles the Slack Approve / Reject /
-	// Reject-without-reason buttons. It rides workersvc's ownership-checked
-	// SubmitInput (via the gateSubmitter adapter, which keeps slacksvc free of a
+	// Request-changes buttons. It rides workersvc's ownership-checked claimed-gate
+	// write (via the gateSubmitter adapter, which keeps slacksvc free of a
 	// workersvc import) and reads run status itself for stale-click handling.
-	// One delivery verifier (PRD #4845) shared by the notifier, gatekeeper and replier: every
-	// outbound run call re-resolves the owner's DM right before it is made, through one cache.
+	// One delivery verifier (PRD #4845) shared by the notifier and the interactive handlers wired
+	// below: every outbound run call re-resolves the owner's DM right before it is made, through
+	// one cache.
 	slackDelivery := slacksvc.NewDeliveryVerifier(q, slackPoster, slog.Default())
 	slackGate := slacksvc.NewGatekeeper(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
 	slackGate.SetDeliveryVerifier(slackDelivery)
 
 	// Reply-from-Slack handler (PRD #25 M5): inbound message.im thread replies →
-	// reasoned reject during a reject-pending gate, follow_up on a live run, a nudge
-	// during an open gate, or a coalesced ephemeral otherwise. Same ownership-checked
+	// an answer to a parked question, a follow_up on a live run, a nudge during an
+	// open gate, or a coalesced ephemeral otherwise. Same ownership-checked
 	// submitter as the gatekeeper.
 	slackReplier := slacksvc.NewReplier(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
-	slackReplier.SetDeliveryVerifier(slackDelivery)
 	slackReplier.SetBaseURL(settingsCache.PublicBaseURL)
 
 	// ONE per-Slack-user flood window shared by thread replies and the interactive path
