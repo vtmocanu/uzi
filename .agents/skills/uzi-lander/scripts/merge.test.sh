@@ -523,21 +523,25 @@ crc=0; bash "$SCRIPT" test/repo 42 --no-rework-check > "$WORK/term.after.out" 2>
 [ "$crc" -eq 7 ] && grep -qF 'MERGE_LOCK_ABANDONED_IN_FORGE: test/repo#42' "$WORK/term.after.out" \
   || fail "contender after the orphaned merge rc=$crc: $(cat "$WORK/term.after.out")"
 rm -rf "$L"; unset CONTEND_SCRIPT
-# gh pr merge fails: only a definite refusal (gh's pre-check, a known GitHub refusal, HTTP
-# 405/409/422) plus a read showing OPEN at the same head with no auto-merge releases the lock.
-# Transport, 5xx and unrecognised failures keep it even while the PR reads OPEN.
+# gh pr merge fails: only gh's own pre-check refusal for this exact repo#PR, plus a read
+# showing OPEN at the same head with no auto-merge, releases the lock. Everything else keeps
+# it even while the PR reads OPEN: transport and 5xx failures, a pre-check naming another
+# repo or PR, and refusal-looking text from a step after the merge (e.g. --delete-branch).
 export MERGE_RC=1
-for refusal in 'GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)' \
-               'HTTP 422: Unprocessable Entity (https://api.github.com/repos/test/repo/pulls/42/merge)' \
-               'X Pull request test/repo#42 is not mergeable: the merge commit cannot be cleanly created.'; do
+for refusal in 'X Pull request test/repo#42 is not mergeable: the merge commit cannot be cleanly created.' \
+               'Pull request test/repo#42 is not mergeable: the base branch policy prohibits the merge.'; do
   export MERGE_ERR="$refusal"
   merge_run forge_fail_refused
-  [ "$rc" -eq 3 ] && [ ! -e "$L" ] || fail "definite refusal kept the lock (rc=$rc): $refusal: $(cat "$WORK/m.forge_fail_refused")"
+  [ "$rc" -eq 3 ] && [ ! -e "$L" ] || fail "gh pre-check refusal kept the lock (rc=$rc): $refusal: $(cat "$WORK/m.forge_fail_refused")"
   grep -qF "$refusal" "$WORK/m.forge_fail_refused" || fail "gh's stderr was not shown: $(cat "$WORK/m.forge_fail_refused")"
 done
-for ambiguous in 'HTTP 502: Bad Gateway (https://api.github.com/graphql)' \
+for ambiguous in 'X Pull request test/repo#43 is not mergeable: the merge commit cannot be cleanly created.' \
+                 'X Pull request test/repo#420 is not mergeable: the merge commit cannot be cleanly created.' \
+                 'X Pull request other/repo#42 is not mergeable: the merge commit cannot be cleanly created.' \
+                 'HTTP 422: Reference does not exist (https://api.github.com/repos/test/repo/git/refs/heads/agent/issue-42)' \
+                 'GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)' \
+                 'HTTP 502: Bad Gateway (https://api.github.com/graphql)' \
                  'Post "https://api.github.com/graphql": read tcp: connection reset by peer' \
-                 'GraphQL: Something went wrong while executing your query. This may be the result of a timeout (mergePullRequest)' \
                  'an unrecognised failure'; do
   export MERGE_ERR="$ambiguous"
   merge_run forge_fail_ambiguous
@@ -545,7 +549,7 @@ for ambiguous in 'HTTP 502: Bad Gateway (https://api.github.com/graphql)' \
   grep -qF 'MERGE_LOCK_ABANDONED_IN_FORGE: test/repo#42' "$WORK/m.forge_fail_ambiguous" || fail "abandoned line missing: $ambiguous"
   rm -rf "$L"
 done
-export MERGE_ERR='GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)'
+export MERGE_ERR='X Pull request test/repo#42 is not mergeable: the merge commit cannot be cleanly created.'
 for v in fail pending; do
   export VIEW_AUTOMERGE=$v
   merge_run "forge_fail_$v"

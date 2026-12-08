@@ -1057,18 +1057,23 @@ if [ "$merge_rc" -eq 75 ]; then
   FORGE_SETTLED=1
   echo "MERGE_LOCK_LOST: this invocation no longer holds the merge lock; not merging, re-run"; exit 7
 fi
-# A definite refusal: GitHub (or gh's own pre-check, which sends nothing) did not accept the
-# request. Transport and server failures can leave GitHub still merging, so they, and any
-# message not recognised here, never count. gh prints server errors as "GraphQL: <msg> (path)"
-# or "HTTP <code>: <msg>"; the pre-check line is gh's pkg/cmd/pr/merge "is not mergeable: ".
+# The only failure that proves no merge happened: gh's own pre-check refusal for this exact
+# repo#PR (cli/cli pkg/cmd/pr/merge: "<icon> Pull request OWNER/REPO#N is not mergeable: ..."),
+# printed before gh sends the merge mutation. Any other message, refusal-looking or not, may
+# come from a step after a successful merge (the --delete-branch cleanup runs after it), so
+# it never releases the lock.
 forge_refused() {
   [ -n "$forge_stderr" ] || return 1
-  printf '%s\n' "$forge_stderr" | grep -qiE 'HTTP 5[0-9][0-9]|time[d]? ?out|deadline exceeded|connection (reset|refused)|EOF|Something went wrong|TLS|dial tcp' && return 1
-  printf '%s\n' "$forge_stderr" | grep -qE 'Pull request [[:graph:]]+#[0-9]+ is not mergeable: |^GraphQL: .*(Head branch was modified|Base branch was modified|Pull Request is not mergeable|merge conflict|Required status check|approving review|Repository rule violations)|^HTTP (405|409|422): '
+  printf '%s\n' "$forge_stderr" | awk -v want="pull request $REPO#$PR is not mergeable: " '
+    { line = tolower($0)
+      if (index(line, want) == 1) found = 1
+      p = index(line, " ")
+      if (p > 1 && p <= 5 && index(substr(line, p + 1), want) == 1) found = 1 }
+    END { exit found ? 0 : 1 }'
 }
 if [ "$merge_rc" -ne 0 ]; then
-  # Released only on a definite refusal AND a read showing it still OPEN at the same head
-  # with no auto-merge request pending.
+  # Released only on gh's pre-check refusal AND a read showing it still OPEN at the same
+  # head with no auto-merge request pending.
   if forge_refused && pv=$(gh pr view "$PR" --repo "$REPO" --json state,headRefOid,autoMergeRequest 2>/dev/null) &&
      printf '%s' "$pv" | jq -e --arg h "$head" \
        '.state == "OPEN" and .headRefOid == $h and has("autoMergeRequest") and .autoMergeRequest == null' >/dev/null 2>&1; then

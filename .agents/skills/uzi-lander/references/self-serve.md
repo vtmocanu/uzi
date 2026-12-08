@@ -15,10 +15,11 @@ the authoritative list; this is the procedure.
 - **`MERGE_LOCK_ABANDONED_IN_FORGE: OWNER/REPO#N`**: the merge outcome is unknown, so the
   lock is kept and contenders get exit 7. Causes: the holder was killed during
   `gh pr merge`; gh returned 0 without the PR reading `MERGED`; or gh failed without a
-  definite refusal (a 5xx, timeout, network error or unrecognised message: GitHub may still
-  be merging, even while the PR reads `OPEN`). Only a recognised refusal (gh's "is not
-  mergeable" pre-check, a GitHub refusal such as "Head branch was modified", or HTTP
-  405/409/422) plus an `OPEN`, same-head, no-auto-merge read releases the lock itself.
+  definite refusal (GitHub may still be merging, or have merged, even while the PR reads
+  `OPEN`; a refusal-looking message can come from a later step such as `--delete-branch`).
+  Only gh's own pre-check line for this exact PR (`Pull request OWNER/REPO#N is not
+  mergeable: ...`, printed before gh sends the merge) plus an `OPEN`, same-head,
+  no-auto-merge read releases the lock itself.
   Tell the tower, then reconcile by hand. After an ambiguous failure, wait and re-check
   `gh pr view N --repo OWNER/REPO --json state,autoMergeRequest,mergeCommit` until the
   outcome is known.
