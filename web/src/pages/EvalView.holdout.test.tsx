@@ -302,6 +302,70 @@ describe("following the exact verification attempt", () => {
     await waitFor(() => expect(screen.getByText("Version").nextElementSibling?.textContent).toBe("2"));
   });
 
+  it("hands the receipt to the plain read once another client starts a newer attempt on the same version", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    ctl.setHoldoutsEnabled(true);
+    const draft = await createDraft();
+    await openDraft(draft.id);
+    await attachFromPage(2);
+    const attempt = await startVerify();
+    ctl.completeVerification(draft.id, "red");
+    await advance(3000);
+    await waitFor(() => expect(receipt()).toMatch(/Ready to confirm/));
+
+    // Another client verifies the same bundle version again: its attempt is newer and still pending.
+    const newer = await evalsApi.verifyEvalHoldout(draft.id);
+    expect(newer).toMatchObject({ version: 1, verification: "pending" });
+    expect(newer.attempt_id).not.toBe(attempt.attempt_id);
+    await visible(); // the owner returns to the tab; the plain read names the newer attempt
+    await waitFor(() => expect(receipt()).toMatch(/Verifying that the holdout fails on the pinned base/));
+    expect(receipt()).not.toMatch(/Ready to confirm/);
+    // The server agrees: the earlier red does not admit while the newer attempt is open.
+    await waitFor(() => expect(consentLocked()).toBe(false));
+    consentAll();
+    fireEvent.click(confirmButton());
+    await screen.findByText(/The holdout has not been verified red against the pinned base/);
+    expect((await evalsApi.getEval(draft.id)).trials?.every((t) => !t.run_id)).toBe(true);
+  });
+
+  it("shows what the plain read reports after an upload, not the upload's own answer", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const draft = await createDraft();
+    await openDraft(draft.id);
+    await screen.findByText("No holdout is attached to this draft.");
+    // Another client replaces the bundle right after this page's upload reached the server.
+    mocked.putEvalHoldout.mockImplementationOnce(async (id, file) => {
+      const meta = await evalsApi.putEvalHoldout(id, file);
+      ctl.putHoldoutFromAnotherClient(id);
+      return meta;
+    });
+    // Plain reads answer only when the test releases them.
+    const heldPlain: (() => Promise<void>)[] = [];
+    mocked.getEvalHoldout.mockImplementation((id, attempt, signal) =>
+      attempt
+        ? evalsApi.getEvalHoldout(id, attempt, signal)
+        : new Promise((resolve, reject) => {
+            heldPlain.push(async () => {
+              await evalsApi.getEvalHoldout(id, attempt, signal).then(resolve, reject);
+            });
+          }),
+    );
+    chooseFile(manifestFile());
+    await screen.findByText(/Uploaded holdout version 1; refreshing. The draft is now revision 2/);
+    // The upload's answer does not decide what is attached: nothing claims version 1.
+    expect(screen.queryByText("Version")).toBeNull();
+    expect(screen.getByText("Checking for an attached holdout…")).toBeTruthy();
+    expect(heldPlain.length).toBeGreaterThan(0);
+
+    mocked.getEvalHoldout.mockImplementation(evalsApi.getEvalHoldout);
+    await act(async () => {
+      for (const release of heldPlain) await release();
+    });
+    await waitFor(() => expect(screen.getByText("Version").nextElementSibling?.textContent).toBe("2"));
+    expect(receipt()).toMatch(/Not verified yet/);
+    await waitFor(() => expect(renderedRevision()).toBe(3));
+  });
+
   it("SYNTHETIC: an attempt 404 at the same revision gates confirm until a read started after it", async () => {
     // pruneAttemptSynthetic has no server equivalent (a retired attempt stays readable); it checks
     // the client's defensive handling of an exact-attempt 404 that does not move the revision.
@@ -573,7 +637,7 @@ describe("a refreshed-draft confirm 409", () => {
   it("renders the refreshed draft at once but keeps consent closed until a read started after the refusal", async () => {
     const draft = await createDraft({ publish: "draft-pr" });
     await openDraft(draft.id);
-    ctl.changeDraftPrTarget(draft.id, { baseSha: "f".repeat(40) });
+    ctl.changeDraftPrTarget(draft.id, { targetRef: "refs/heads/release", headSha: "f".repeat(40) });
     consentAll();
     const held = holdReads(mocked.getEval as Mock);
     fireEvent.click(confirmButton());
@@ -593,6 +657,17 @@ describe("a refreshed-draft confirm 409", () => {
 });
 
 describe("holdouts enabled", () => {
+  it("describes a holdout result as evidence about the fix, not proof that the issue is fixed", async () => {
+    const draft = await createDraft();
+    await openDraft(draft.id);
+    const panel = screen.getByRole("region", { name: "Holdout" });
+    const text = panel.textContent ?? "";
+    expect(text).toMatch(/verification must show it fails on the pinned base/);
+    expect(text).toMatch(/reports whether the suite passes on that trial's patch/);
+    expect(text).toMatch(/evidence about the fix, not proof that the issue is fixed/);
+    expect(text).not.toMatch(/only by fixing the issue/);
+  });
+
   it("names an unapproved image and its next step", async () => {
     ctl.setHoldoutsEnabled(true);
     const draft = await createDraft();

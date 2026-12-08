@@ -248,6 +248,41 @@ describe("useEvalSnapshot", () => {
     expect(result.current.view?.n).toBe(2);
   });
 
+  it("keeps the 5 s interval when a polling read fails after a newer refresh already rendered", async () => {
+    const { fetcher, calls } = controlledFetcher();
+    const { result } = renderHook(() => useEvalSnapshot("e1", { fetcher, idOf: (v) => v.id, isSettled: settled }));
+    // Poll (seq 1) is in flight; a refresh (seq 2) starts and renders first.
+    act(() => {
+      result.current.refresh();
+    });
+    await act(async () => calls[1].resolve(running(2)));
+    expect(result.current.renderedSeq).toBe(2);
+    // The stale poll then fails: no backoff, no reconnecting.
+    await act(async () => calls[0].reject(new ApiError(503, "unavailable", null)));
+    expect(result.current.reconnecting).toBe(false);
+    await advance(4_999);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await advance(1);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not reset the backoff on a success that is not rendered (another eval's view)", async () => {
+    const { fetcher, calls } = controlledFetcher();
+    renderHook(() => useEvalSnapshot("e1", { fetcher, idOf: (v) => v.id, isSettled: settled }));
+    await act(async () => calls[0].resolve(running(1)));
+    // Poll 2 fails: the next poll waits 10 s.
+    await advance(5_000);
+    await act(async () => calls[1].reject(new ApiError(503, "unavailable", null)));
+    await advance(10_000);
+    expect(calls).toHaveLength(3);
+    // Poll 3 answers with another eval's view: dropped, and the backoff still stands.
+    await act(async () => calls[2].resolve(running(3, "someone-else")));
+    await advance(9_999);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    await advance(1);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+  });
+
   it("drops a response whose eval id does not match the one asked for", async () => {
     const fetcher = scriptedFetcher((n) => (n === 1 ? running(1, "someone-else") : running(n)));
     const { result } = renderHook(() => useEvalSnapshot("e1", { fetcher, idOf: (v) => v.id, isSettled: settled }));

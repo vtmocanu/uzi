@@ -14,6 +14,7 @@ import { ApiError } from "../lib/apiError";
 import type { EvalView as EvalViewData } from "../lib/apiTypes";
 import { evalReasonText } from "../lib/evalReasons";
 import { useAuth } from "../auth/AuthContext";
+import { setDemoMode } from "../lib/demoMode";
 import { evalMockControls as ctl, evalsApi } from "../mocks/mockApi/evals";
 
 vi.mock("../mocks/mockApi/shared", async (original) => ({
@@ -376,6 +377,40 @@ describe("EvalView", () => {
     expect(screen.getByText("Claude, claude-opus-4-7, high effort")).toBeTruthy();
     expect(screen.getByText("Codex, gpt-5.5, high effort")).toBeTruthy();
     expect(screen.getByText("Draft pull requests")).toBeTruthy();
+  });
+
+  it("shows the frozen iteration and plan revision limits only when the summary has them", async () => {
+    const valueOf = (label: string) => screen.queryByText(label)?.nextElementSibling?.textContent;
+    const first = renderAt("/evals/eval-running");
+    await heading();
+    const limits = within(screen.getByRole("region", { name: "Limits and spend" }));
+    expect(limits.getByText("Max iterations per trial")).toBeTruthy();
+    expect(valueOf("Max iterations per trial")).toBe("40");
+    expect(valueOf("Max plan revisions per trial")).toBe("3");
+    first.unmount();
+
+    const base = await evalsApi.getEval("eval-running");
+    const summary = { ...base.admission_summary };
+    delete summary.max_iterations;
+    delete summary.plan_max_revisions;
+    mocked.getEval.mockResolvedValue({ ...base, admission_summary: summary });
+    renderAt("/evals/eval-running");
+    await heading();
+    expect(screen.queryByText("Max iterations per trial")).toBeNull();
+    expect(screen.queryByText("Max plan revisions per trial")).toBeNull();
+  });
+
+  it("masks the publication repository in demo mode, as the heading and frozen source are", async () => {
+    setDemoMode(true);
+    try {
+      const { container } = renderAt("/evals/eval-running");
+      expect((await heading()).textContent).toBe("Evals / demo/uzi · Issue #4810");
+      const publication = within(screen.getByRole("region", { name: "Publication" }));
+      expect(publication.getByText("Repository").nextElementSibling?.textContent).toBe("demo/uzi");
+      expect(container.textContent).not.toContain("vtmocanu");
+    } finally {
+      setDemoMode(false);
+    }
   });
 
   it("falls back to the repo UUID when the repo is not in the owner's collection", async () => {

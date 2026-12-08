@@ -165,9 +165,10 @@ export function useEvalSnapshot<T>(id: string, options: Options<T>): Snapshot<T>
         .fetcher(forId, ctrl.signal)
         .then(
           (view) => {
-            if (stale()) return;
+            // Backoff follows the reads that render: a late or foreign answer resets nothing.
+            if (stale() || seq <= renderedRef.current || optsRef.current.idOf(view) !== forId) return;
             failuresRef.current = 0;
-            if (seq > renderedRef.current && optsRef.current.idOf(view) === forId) render(view, seq, forId);
+            render(view, seq, forId);
           },
           (err: unknown) => {
             if (stale() || isAbort(err)) return;
@@ -179,9 +180,10 @@ export function useEvalSnapshot<T>(id: string, options: Options<T>): Snapshot<T>
               setState((s) => ({ ...(s.forId === forId ? s : initial<T>(forId)), unavailable: true, reconnecting: false }));
               return;
             }
-            if (kind === "poll") failuresRef.current += 1;
-            // A failure older than the rendered view says nothing about the eval now.
+            // A failure older than the rendered view says nothing about the eval now, nor about the
+            // connection: a read that started after it already succeeded. It leaves the backoff alone.
             if (seq <= renderedRef.current) return;
+            if (kind === "poll") failuresRef.current += 1;
             if (stoppedRef.current) {
               // Nothing is polling to clear `reconnecting`: retry under the backoff until a read
               // succeeds, which renders the settled view and stops polling again.

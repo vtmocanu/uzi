@@ -363,9 +363,9 @@ describe("confirm", () => {
     expect(await confirmAt(running)).toEqual(running);
   });
 
-  it("answers 409 with the refreshed draft when the draft-PR base moved, then confirms at the new revision", async () => {
+  it("answers 409 with the refreshed draft when the draft-PR target moved, at the new target's head", async () => {
     const view = await draft();
-    ctl.changeDraftPrTarget(view.id, { baseSha: "d".repeat(40) });
+    ctl.changeDraftPrTarget(view.id, { targetRef: "refs/heads/release", headSha: "d".repeat(40) });
     const err = await refusal(confirmAt(view));
     expect(err.status).toBe(409);
     const body = err.body as EvalView & { error: string; reason?: string };
@@ -379,6 +379,39 @@ describe("confirm", () => {
     // The old revision is now stale; the refreshed one confirms.
     await expectReason(confirmAt(view), 409, "eval_revision_conflict");
     await expect(confirmAt(body)).resolves.toMatchObject({ status: "running" });
+  });
+
+  it("does not refresh or move the base when the same target's head advances", async () => {
+    const view = await draft();
+    ctl.changeDraftPrTarget(view.id, { headSha: "d".repeat(40) });
+    const running = await confirmAt(view);
+    expect(running).toMatchObject({ status: "running", revision: view.revision });
+    expect(running.admission_summary.base_sha).toBe(view.admission_summary.base_sha);
+    expect(running.admission_summary.publication?.base_sha).toBe(view.admission_summary.base_sha);
+  });
+
+  it("moves the base when the repository path changes, and not for an explicit base", async () => {
+    const implicit = await draft();
+    ctl.changeDraftPrTarget(implicit.id, { repository: "vtmocanu/uzi-renamed", headSha: "d".repeat(40) });
+    const body = (await refusal(confirmAt(implicit))).body as EvalView;
+    expect(body.admission_summary.publication?.repository).toBe("vtmocanu/uzi-renamed");
+    expect(body.admission_summary.base_sha).toBe("d".repeat(40));
+
+    const pinned = await draft({ base_sha: "9".repeat(40) });
+    ctl.changeDraftPrTarget(pinned.id, { targetRef: "refs/heads/release", headSha: "d".repeat(40) });
+    const refreshed = (await refusal(confirmAt(pinned))).body as EvalView;
+    expect(refreshed.admission_summary.publication?.target_ref).toBe("refs/heads/release");
+    expect(refreshed.admission_summary.base_sha).toBe("9".repeat(40));
+  });
+
+  it("confirms with a zero spend threshold but admits no trial: every trial records spend_threshold", async () => {
+    const view = await draft({ spend_threshold_usd: 0 });
+    const confirmed = await confirmAt(view);
+    expect(confirmed.status).toBe("grading");
+    expect(confirmed.trials?.every((t) => t.run_id === undefined && t.failure_reason === "spend_threshold")).toBe(true);
+    // A positive threshold no finalized cost has reached yet admits the first trial as usual.
+    const funded = await confirmAt(await draft({ spend_threshold_usd: 5 }));
+    expect(funded.trials?.filter((t) => t.run_id !== undefined)).toHaveLength(1);
   });
 
   it("refreshes for a moved target ref without touching the base", async () => {
@@ -660,6 +693,25 @@ describe("holdout", () => {
     expect(running.trials?.filter((t) => t.run_id !== undefined)).toHaveLength(1);
   });
 
+  it("counts only the latest attempt: an earlier red does not admit while a newer attempt is open", async () => {
+    ctl.setHoldoutsEnabled(true);
+    const view = await draft();
+    const put = await mockApi.putEvalHoldout(view.id, manifest());
+    const at = { ...view, revision: put.revision };
+    await mockApi.verifyEvalHoldout(view.id);
+    ctl.completeVerification(view.id, "red");
+    // Another client verifies again: the newer attempt is pending on the same bundle version.
+    const newer = await mockApi.verifyEvalHoldout(view.id);
+    expect(newer.verification).toBe("pending");
+    await expectReason(confirmAt(at), 409, "holdout_verification_required");
+    const after = await mockApi.getEval(view.id);
+    expect(after.status).toBe("draft");
+    expect(after.trials?.every((t) => t.run_id === undefined)).toBe(true);
+    // A newer attempt that finishes green does not fall back to the earlier red either.
+    ctl.completeVerification(view.id, "green");
+    await expectReason(confirmAt(at), 409, "holdout_verification_required");
+  });
+
   it("voids a red receipt when holdouts are toggled, and when the image is removed or re-added", async () => {
     ctl.setHoldoutsEnabled(true);
     const view = await draft();
@@ -693,7 +745,7 @@ describe("holdout", () => {
     await mockApi.verifyEvalHoldout(view.id);
     ctl.completeVerification(view.id, "red");
 
-    ctl.changeDraftPrTarget(view.id, { baseSha: "e".repeat(40) });
+    ctl.changeDraftPrTarget(view.id, { targetRef: "refs/heads/release", headSha: "e".repeat(40) });
     const refreshed = (await refusal(confirmAt({ ...view, revision: put.revision }))).body as EvalView;
     expect(refreshed.revision).toBe(put.revision + 1);
 

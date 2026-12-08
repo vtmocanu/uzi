@@ -27,14 +27,22 @@ export interface PolicyState {
   setPolicy: (policy: EvalPublicationPolicy) => void;
 }
 
-/** The selected repository's policy, reloaded when the repository changes. Late answers for another repository are dropped. */
+/**
+ * The selected repository's policy, reloaded when the repository changes. Late answers for another
+ * repository are dropped: a read, and a save's or a conflict's callback, made for a repository that
+ * is no longer selected changes nothing, and a policy is only ever reported for the selected one.
+ */
 export function usePublicationPolicy(repoId: string): PolicyState {
   const [policy, setPolicyState] = useState<EvalPublicationPolicy | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const seqRef = useRef(0);
+  // The selection as of the latest render: callbacks created for an earlier one compare against it.
+  const currentRef = useRef(repoId);
+  currentRef.current = repoId;
 
   const reload = useCallback(() => {
+    if (repoId !== currentRef.current) return;
     const seq = ++seqRef.current;
     setPolicyState(null);
     setError("");
@@ -64,14 +72,14 @@ export function usePublicationPolicy(repoId: string): PolicyState {
 
   const setPolicy = useCallback(
     (p: EvalPublicationPolicy) => {
-      if (p.repo_id !== repoId) return;
+      if (p.repo_id !== repoId || repoId !== currentRef.current) return;
       seqRef.current += 1;
       setPolicyState(p);
     },
     [repoId],
   );
 
-  return { policy, loading, error, reload, setPolicy };
+  return { policy: policy?.repo_id === repoId ? policy : null, loading, error, reload, setPolicy };
 }
 
 let rowKey = 0;
@@ -143,11 +151,13 @@ function PolicyEditor({
     const checks: EvalExpectedCheck[] = [];
     for (const r of rows) {
       const appId = Number(r.appId.trim());
+      // Trimming only finds a blank name. The server keeps a check name exactly as sent, so every
+      // name goes out as the row holds it: an untouched row keeps its stored name, spaces included.
       if (!/^\d+$/.test(r.appId.trim()) || !Number.isSafeInteger(appId) || appId <= 0 || !r.name.trim()) {
         setRowError("Each expected check needs a positive app ID and a check name.");
         return;
       }
-      checks.push({ app_id: appId, name: r.name.trim() });
+      checks.push({ app_id: appId, name: r.name });
     }
     setRowError("");
     setSaving(true);

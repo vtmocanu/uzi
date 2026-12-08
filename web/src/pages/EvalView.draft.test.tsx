@@ -77,7 +77,7 @@ async function advance(ms: number) {
 
 async function attachAndVerifyRed(id: string) {
   chooseFile(manifestFile());
-  await screen.findByText(/Holdout version 1 attached/);
+  await screen.findByText(/Uploaded holdout version 1; refreshing/);
   await waitFor(() => expect(renderedRevision()).toBe(2));
   fireEvent.click(screen.getByRole("button", { name: "Verify holdout" }));
   await screen.findByText(/Verification started/);
@@ -184,6 +184,40 @@ describe("draft review: exposure and consent", () => {
     expect(consentBoxes().every((b) => !(b as HTMLInputElement).checked)).toBe(true);
   });
 
+  it("does not promise a start before confirming, and says no trial started when the confirm admitted none", async () => {
+    // A zero spend threshold is already reached at confirm: the server confirms but admits no trial.
+    const draft = await createDraft({ issue_iid: 51, spend_threshold_usd: 0 });
+    renderEval(draft.id);
+    await heading();
+    await waitFor(() => expect(consentBoxes().length).toBeGreaterThan(0));
+    consentAll();
+    const status = screen.getByText(/^Once confirmed, trials are admitted one at a time\./);
+    expect(status.textContent).toMatch(/None starts if the spend threshold is already reached\./);
+    expect(screen.queryByText(/starts the first trial now/)).toBeNull();
+    fireEvent.click(confirmButton());
+    await screen.findByText("Revision 1 confirmed, but no trial started: the spend threshold was already reached.");
+    expect(screen.queryByText(/The first trial has started/)).toBeNull();
+    const table = within(screen.getByRole("region", { name: "Trial table" }));
+    expect(table.queryAllByRole("link", { name: /Open the run for trial/ })).toHaveLength(0);
+    const confirmed = (await mocked.confirmEval.mock.results[0].value) as EvalViewData;
+    expect(confirmed.trials?.every((t) => !t.run_id && t.failure_reason === "spend_threshold")).toBe(true);
+  });
+
+  it("says no trial has started when a confirmed view carries no run and no reason", async () => {
+    const draft = await createDraft({ issue_iid: 52 });
+    mocked.confirmEval.mockImplementationOnce(async (id, body) => {
+      const next = await evalsApi.confirmEval(id, body);
+      return { ...next, trials: next.trials?.map((t) => ({ ...t, run_id: undefined, status: "not_started" as const })) };
+    });
+    renderEval(draft.id);
+    await heading();
+    await waitFor(() => expect(consentBoxes().length).toBeGreaterThan(0));
+    consentAll();
+    fireEvent.click(confirmButton());
+    await screen.findByText("Revision 1 confirmed. No trial has started yet; the trial table shows when one does.");
+    expect(screen.queryByText(/The first trial has started/)).toBeNull();
+  });
+
   it("ignores a late confirm answer for the eval the page has left", async () => {
     const one = await createDraft({ issue_iid: 21 });
     const two = await createDraft({ issue_iid: 22 });
@@ -239,7 +273,7 @@ describe("draft review: the draft changes under the owner", () => {
     expect(receipt()).toMatch(/Not verified yet/);
   });
 
-  it("applies a refreshed-draft 409 after a base move, needs a re-upload and a fresh red receipt before confirming", async () => {
+  it("applies a refreshed-draft 409 after a retarget, needs a re-upload and a fresh red receipt before confirming", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     ctl.setHoldoutsEnabled(true);
     const draft = await createDraft({ publish: "draft-pr" });
@@ -248,9 +282,10 @@ describe("draft review: the draft changes under the owner", () => {
     await screen.findByText("No holdout is attached to this draft.");
     await attachAndVerifyRed(draft.id);
 
-    // The forge reports a new default branch head: the next confirm refreshes the draft.
+    // The repository now publishes to another target branch: the next confirm refreshes the draft,
+    // and its implicit base moves to that branch's head.
     const moved = "f".repeat(40);
-    ctl.changeDraftPrTarget(draft.id, { baseSha: moved });
+    ctl.changeDraftPrTarget(draft.id, { targetRef: "refs/heads/release", headSha: moved });
     consentAll();
     fireEvent.click(confirmButton());
     await screen.findByText(/The draft was refreshed to revision 3 because its publication admission changed/);
@@ -269,7 +304,7 @@ describe("draft review: the draft changes under the owner", () => {
 
     // Re-upload, verify red again, consent to the new revision, confirm.
     chooseFile(manifestFile(undefined, "suite-2"));
-    await screen.findByText(/Holdout version 2 attached. The draft is now revision 4/);
+    await screen.findByText(/Uploaded holdout version 2; refreshing. The draft is now revision 4/);
     await waitFor(() => expect(renderedRevision()).toBe(4));
     fireEvent.click(screen.getByRole("button", { name: "Verify holdout" }));
     await screen.findByText(/Verification started/);
@@ -280,6 +315,26 @@ describe("draft review: the draft changes under the owner", () => {
     fireEvent.click(confirmButton());
     await screen.findByText(/Revision 4 confirmed/);
     expect((await evalsApi.getEval(draft.id)).status).toBe("running");
+  });
+
+  it("confirms normally when only the target branch's head advanced: no refresh, no base move", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    ctl.setHoldoutsEnabled(true);
+    const draft = await createDraft({ publish: "draft-pr" });
+    renderEval(draft.id);
+    await heading();
+    await screen.findByText("No holdout is attached to this draft.");
+    await attachAndVerifyRed(draft.id);
+
+    ctl.changeDraftPrTarget(draft.id, { headSha: "f".repeat(40) });
+    consentAll();
+    fireEvent.click(confirmButton());
+    await screen.findByText(/Revision 2 confirmed/);
+    expect(screen.queryByText(/The draft was refreshed/)).toBeNull();
+    const view = await evalsApi.getEval(draft.id);
+    expect(view).toMatchObject({ status: "running", revision: 2 });
+    expect(view.admission_summary.base_sha).toBe(draft.admission_summary.base_sha);
+    expect(screen.queryByText("f".repeat(40))).toBeNull();
   });
 });
 

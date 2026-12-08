@@ -5,10 +5,13 @@
 // Reads it starts:
 //  - the draft itself, through the page snapshot's refresh() (one readSeq space for every read);
 //  - the PLAIN holdout metadata (GET …/holdout), the only read that says whether a holdout is
-//    attached (404 = none). It is refetched on every invalidation and every floor raise, and only
+//    attached (404 = none) and which version it is: an upload's own answer only reports the
+//    revision it moved to. It is refetched on every invalidation and every floor raise, and only
 //    the newest plain read is shown;
 //  - the EXACT verification attempt a verify request returned (GET …/holdout?attempt=<id>), every
 //    few seconds while it is pending or active. Never a different attempt, never the latest one.
+//    Its answer is the receipt shown until a plain read started after the verify names a newer
+//    attempt on the same version (another client verified again); from then on the plain read is.
 //
 // Bundle bytes travel only in the upload request: the File is handed straight to the API and the
 // input that held it is remounted empty afterwards. Nothing here touches browser storage.
@@ -42,12 +45,15 @@ const ATTEMPT_POLL_MS = 3000;
 export type HoldoutState =
   | { kind: "loading" }
   | { kind: "none" }
-  | { kind: "attached"; meta: EvalHoldoutMetadata }
+  /** seq: the plain read that reported it, to order it against the followed attempt. */
+  | { kind: "attached"; meta: EvalHoldoutMetadata; seq: number }
   | { kind: "error" };
 
 export interface FollowedAttempt {
   id: string;
   meta: EvalHoldoutMetadata;
+  /** The last plain read started before the verify answered; only a later one can name a newer attempt. */
+  since: number;
 }
 
 export type ReviewNotice = { tone: "success" | "info" | "warning" | "danger"; text: string };
@@ -74,6 +80,8 @@ export interface DraftReview {
   confirmNotice: ReviewNotice | null;
   holdout: HoldoutState;
   attempt: FollowedAttempt | null;
+  /** The verification receipt the panel shows for the attached version, if one is attached. */
+  receipt: EvalHoldoutMetadata | undefined;
   holdoutBusy: "upload" | "verify" | null;
   holdoutNotice: ReviewNotice | null;
   /** The red receipt shown no longer counts (a confirm refused it, or the holdout policy changed since). */
@@ -197,7 +205,7 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
         if (!liveRef.current) return;
         evidenceRef.current(meta.revision, false);
         if (seq !== plainSeqRef.current) return;
-        setHoldout({ kind: "attached", meta });
+        setHoldout({ kind: "attached", meta, seq });
       },
       (err: unknown) => {
         if (!liveRef.current || isAbort(err) || seq !== plainSeqRef.current) return;
@@ -234,12 +242,16 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
   }, [evalId]);
 
   // The receipt the panel shows: the followed attempt's answer for the current version, else the
-  // plain read's latest attempt.
+  // plain read's latest attempt. A plain read started after the verify answered that names another
+  // attempt on the same version means a newer attempt superseded the followed one (the server
+  // reuses an open attempt, so that one was started after ours finished): the plain read decides.
   const shownReceipt = (): EvalHoldoutMetadata | undefined => {
     const h = holdoutRef.current;
     if (h.kind !== "attached") return undefined;
     const a = attemptRef.current;
-    return a && a.meta.version === h.meta.version ? a.meta : h.meta;
+    if (!a || a.meta.version !== h.meta.version) return h.meta;
+    const superseded = h.seq > a.since && h.meta.attempt_id !== a.id;
+    return superseded ? h.meta : a.meta;
   };
   const shownReceiptRef = useRef(shownReceipt);
   shownReceiptRef.current = shownReceipt;
@@ -286,7 +298,7 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
         (meta) => {
           if (!liveRef.current || attemptRef.current?.id !== followed) return;
           evidenceRef.current(meta.revision, false);
-          setAttempt({ id: followed, meta });
+          setAttempt((a) => (a && a.id === followed ? { ...a, meta } : a));
           if (!pending(meta)) refetchPlain();
         },
         (err: unknown) => {
@@ -320,13 +332,14 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
         (meta) => {
           if (!liveRef.current) return;
           setPolicy("put", { ok: true });
-          plainSeqRef.current += 1; // an older plain read in flight must not overwrite this answer
-          setHoldout({ kind: "attached", meta });
+          // The answer moves the revision and says what was uploaded; what is attached now comes from
+          // the plain read this invalidation starts (another client may already have replaced it).
+          setHoldout({ kind: "loading" });
           setAttempt(null);
           setReuploadVersion(null);
           setHoldoutNotice({
             tone: "success",
-            text: `Holdout version ${meta.version} attached. The draft is now revision ${meta.revision}; review it and consent again before confirming.`,
+            text: `Uploaded holdout version ${meta.version}; refreshing. The draft is now revision ${meta.revision}; review it and consent again before confirming.`,
           });
           evidenceRef.current(meta.revision, true);
         },
@@ -359,7 +372,7 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
       (meta) => {
         if (!liveRef.current) return;
         setPolicy("verify", { ok: true });
-        if (meta.attempt_id) setAttempt({ id: meta.attempt_id, meta });
+        if (meta.attempt_id) setAttempt({ id: meta.attempt_id, meta, since: plainSeqRef.current });
         setHoldoutNotice({ tone: "info", text: "Verification started. This page follows that attempt until it finishes." });
         evidenceRef.current(meta.revision, false);
       },
@@ -468,6 +481,7 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
     confirmNotice,
     holdout,
     attempt,
+    receipt: shown,
     holdoutBusy,
     holdoutNotice,
     receiptStale,

@@ -91,8 +91,10 @@ interface MockEval {
   requestDigest?: string;
   requestedPublication: string;
   /** What the forge would report for the draft-PR target now; differs from the frozen value after a control moved it. */
-  liveBaseSha?: string;
   liveTargetRef?: string;
+  liveRepository?: string;
+  /** The head of the target branch the forge reports; the server reads it only after a retarget. */
+  liveTargetHead?: string;
   teardownPending: boolean;
   versions: MockVersion[];
   attempts: MockAttempt[];
@@ -269,8 +271,13 @@ loadFixtures("fixtures");
 
 // ── Publication resolution (publication_policy.go: observePublication / resolvePublication) ──
 
-function resolvePublication(e: MockEval, requested: string, baseSha: string, targetRef: string): EvalPublicationDisclosure {
-  const repo = repoOrNotFound(e.repoId);
+function resolvePublication(
+  e: MockEval,
+  requested: string,
+  baseSha: string,
+  targetRef: string,
+  repository = repoOrNotFound(e.repoId).path_with_namespace,
+): EvalPublicationDisclosure {
   const policy = policyOf(e.repoId);
   const reason =
     requested === "local" ? "local_requested" : requested === "" && !policy.draft_pr_enabled ? "repository_opted_out" : "";
@@ -279,7 +286,7 @@ function resolvePublication(e: MockEval, requested: string, baseSha: string, tar
       mode: "local",
       reason,
       repo_id: e.repoId,
-      repository: repo.path_with_namespace,
+      repository,
       policy_revision: policy.revision,
       implicit_base: e.implicitBase,
       max_drafts: 0,
@@ -288,7 +295,7 @@ function resolvePublication(e: MockEval, requested: string, baseSha: string, tar
   return {
     mode: "draft_pr",
     repo_id: e.repoId,
-    repository: repo.path_with_namespace,
+    repository,
     policy_revision: policy.revision,
     audience: "private",
     target_ref: targetRef,
@@ -557,9 +564,16 @@ function holdoutAdmission(e: MockEval) {
   if (!holdoutsEnabled) throw refuse(409, "holdouts_disabled", "holdout policy prevents confirmation");
   if (!images.has(v.imageDigest)) throw refuse(409, "holdout_image_not_allowed", "holdout policy prevents confirmation");
   if (!v.hasBundle || v.baseSha !== e.baseSha) throw reuploadRequired();
-  const finished = attemptsOf(e, v.version).filter((a) => a.state === "finished");
-  const latest = finished[finished.length - 1];
-  if (!latest || latest.verdict !== "red" || latest.instanceGen !== instanceGen || latest.imageGen !== imageGenOf(v.imageDigest)) {
+  // The eval_holdout_admission view reads only the attempt at the version's current verification
+  // ordinal (its latest). An earlier red does not count while a newer attempt is open or not red.
+  const latest = attemptsOf(e, v.version).find((a) => a.ordinal === v.verificationAttempts);
+  if (
+    !latest ||
+    latest.state !== "finished" ||
+    latest.verdict !== "red" ||
+    latest.instanceGen !== instanceGen ||
+    latest.imageGen !== imageGenOf(v.imageDigest)
+  ) {
     throw refuse(409, "holdout_verification_required", "verify that the attached holdout fails on the pinned base before confirming");
   }
 }
@@ -570,10 +584,18 @@ function holdoutAdmission(e: MockEval) {
 function refreshPublication(e: MockEval): EvalView | null {
   const old = e.summary.publication;
   if (!old) return null;
-  const moved = old.mode === "draft_pr" && e.implicitBase && e.liveBaseSha !== undefined && e.liveBaseSha !== e.baseSha;
-  const baseSha = moved ? (e.liveBaseSha as string) : e.baseSha;
   const targetRef = e.liveTargetRef ?? old.target_ref ?? MOCK_EVAL_TARGET_REF;
-  const next = resolvePublication(e, e.requestedPublication, baseSha, targetRef);
+  const repository = e.liveRepository ?? repoOrNotFound(e.repoId).path_with_namespace;
+  let next = resolvePublication(e, e.requestedPublication, e.baseSha, targetRef, repository);
+  // admission.go reads the target head only for an implicit-base draft whose target ref or
+  // repository path changed; a head advance on the same target leaves the frozen base alone.
+  const retargeted = old.target_ref !== targetRef || old.repository !== repository;
+  const head = e.liveTargetHead;
+  if (next.mode === "draft_pr" && e.implicitBase && retargeted && head !== undefined && head !== e.baseSha) {
+    next = resolvePublication(e, e.requestedPublication, head, targetRef, repository);
+  }
+  const moved = next.mode === "draft_pr" && next.base_sha !== e.baseSha;
+  const baseSha = moved ? (next.base_sha as string) : e.baseSha;
   if (stable(next) === stable(old)) return null;
   e.summary.publication = next;
   e.revision += 1;
@@ -615,9 +637,29 @@ function confirm(id: string, body: EvalConfirmRequest): EvalView {
   }
   holdoutAdmission(e);
   e.status = "running";
+  // admission.go: with the spend threshold already reached (a zero threshold at confirm), the
+  // server confirms but admits no trial. Every unstarted trial records spend_threshold; a graded
+  // eval moves to grading (stopGradedEvalAtSpendThreshold), any other completes (StopEvalAdmission).
+  if (spendThresholdReached(e)) {
+    for (const t of e.trials) {
+      if (t.status === "not_started" && !t.failure_reason && t.run_id === undefined) t.failure_reason = "spend_threshold";
+    }
+    const graded = (e.summary.grading?.max_pairwise_runs ?? 0) > 0 || latestVersion(e) !== undefined;
+    e.status = graded ? "grading" : "completed";
+    if (!graded) e.finishedAt = nowIso();
+    return viewOf(e);
+  }
   const first = nextPendingTrial(e);
   if (first) admitTrial(first);
   return viewOf(e);
+}
+
+// EvalSpendThresholdReached: finalized trial costs (the mock has no grading costs) at or above the threshold.
+function spendThresholdReached(e: MockEval): boolean {
+  const threshold = e.summary.spend_threshold_usd;
+  if (threshold === undefined) return false;
+  const spent = e.trials.reduce((sum, t) => sum + (t.usageFinalized ? (t.cost_usd ?? 0) : 0), 0);
+  return spent >= threshold;
 }
 
 // ── Public surface ────────────────────────────────────────────────────────────
@@ -905,11 +947,17 @@ export const evalMockControls = {
     ownedOrThrow(evalId).teardownPending = pending;
   },
 
-  /** Moves what the forge reports for a draft-PR eval; the next confirm refreshes the draft (409 + new revision). */
-  changeDraftPrTarget: (evalId: string, change: { baseSha?: string; targetRef?: string }) => {
+  /**
+   * Moves what the forge reports for a draft-PR eval. A new target ref or repository path makes the
+   * next confirm refresh the draft (409 + new revision); for an implicit-base draft that refresh also
+   * moves the base to `headSha`. A `headSha` alone is the target branch advancing in place, which
+   * the server does not read: the confirm proceeds on the frozen base.
+   */
+  changeDraftPrTarget: (evalId: string, change: { targetRef?: string; repository?: string; headSha?: string }) => {
     const e = ownedOrThrow(evalId);
-    if (change.baseSha !== undefined) e.liveBaseSha = change.baseSha;
     if (change.targetRef !== undefined) e.liveTargetRef = change.targetRef;
+    if (change.repository !== undefined) e.liveRepository = change.repository;
+    if (change.headSha !== undefined) e.liveTargetHead = change.headSha;
   },
 
   /** A run reached a terminal state (the trial is done; its usage may still be unsettled). */

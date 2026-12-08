@@ -201,15 +201,119 @@ describe("EvalNew", () => {
     await fillValid("repo-atlas");
     await waitFor(() => expect(screen.getByTestId("publish-preview").textContent).toMatch(/opted out/));
     fireEvent.click(screen.getByRole("radio", { name: /^Draft PR/ }));
+    // Draft PR is a request: the preview names it as one and says where the resolved mode shows.
     expect(screen.getByTestId("publish-preview").textContent).toBe(
-      "Each trial opens a draft pull request. This overrides the repository's opt-out for this eval only.",
+      "Requests draft pull requests for this eval only, overriding the repository's opt-out. uzi may still keep trials local, for example when the forge connection cannot open them, and caps how many open. The draft review shows the mode that applies.",
     );
+    expect(screen.getByTestId("publish-preview").textContent).not.toMatch(/Each trial opens/);
     fireEvent.click(submitButton());
     await screen.findByText("Eval detail page");
     const created = (await mocked.createEval.mock.results[0].value) as EvalViewData;
     expect(created.admission_summary.publication).toMatchObject({ mode: "draft_pr" });
     expect(created.admission_summary.publication?.reason).toBeUndefined();
     expect(created.admission_summary.publication?.expected_check_pairs).toEqual([{ app_id: 15368, name: "build" }]);
+  });
+
+  it("describes an explicit Draft PR on a repository that allows drafts as a request, not a promise", async () => {
+    renderForm();
+    await fillValid("repo-uzi");
+    await waitFor(() => expect(screen.getByTestId("publish-preview").textContent).toMatch(/allows draft pull requests/));
+    const radio = screen.getByRole("radio", { name: /^Draft PR/ });
+    expect(radio.closest("label")?.textContent).toMatch(/Ask for a draft pull request per trial\./);
+    fireEvent.click(radio);
+    const preview = screen.getByTestId("publish-preview").textContent ?? "";
+    expect(preview).toMatch(/^Requests draft pull requests, which run CI and installed apps on the repository\./);
+    expect(preview).toMatch(/may still keep trials local/);
+    expect(preview).toMatch(/caps how many open/);
+    expect(preview).toMatch(/The draft review shows the mode that applies\./);
+    expect(preview).not.toMatch(/Each trial opens/);
+  });
+
+  it("ignores a save that answers after the repository changed: the editor stays on the new repository", async () => {
+    renderForm();
+    await fillValid("repo-atlas");
+    fireEvent.click(screen.getByText("Repository publication policy"));
+    await screen.findByText(/Policy revision 2/);
+    // repo-atlas's save is held until the owner has moved on to repo-uzi.
+    let releaseSave: () => Promise<void> = async () => {};
+    mocked.putEvalPublicationPolicy.mockImplementationOnce(
+      (repo, body) =>
+        new Promise((resolve, reject) => {
+          releaseSave = async () => {
+            await evalsApi.putEvalPublicationPolicy(repo, body).then(resolve, reject);
+          };
+        }),
+    );
+    fireEvent.click(screen.getByRole("checkbox", { name: "Open draft pull requests for evals by default" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
+    fireEvent.change(screen.getByLabelText("Repository"), { target: { value: "repo-uzi" } });
+    await screen.findByText(/These settings belong to vtmocanu\/uzi .* Policy revision 0\./);
+    await act(async () => {
+      await releaseSave();
+    });
+    // The late answer for repo-atlas neither replaces nor relabels repo-uzi's policy.
+    expect(screen.getByText(/These settings belong to vtmocanu\/uzi .* Policy revision 0\./)).toBeTruthy();
+    expect(screen.queryByText(/Policy revision 3/)).toBeNull();
+    expect(screen.getByTestId("publish-preview").textContent).toMatch(/allows draft pull requests/);
+    // The next save goes to the repository the editor names.
+    fireEvent.click(screen.getByRole("checkbox", { name: "Open draft pull requests for evals by default" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
+    await screen.findByText(/Policy revision 1\./);
+    expect(mocked.putEvalPublicationPolicy).toHaveBeenLastCalledWith("repo-uzi", { revision: 0, draft_pr_enabled: false });
+    expect((await evalsApi.getEvalPublicationPolicy("repo-atlas")).revision).toBe(3);
+  });
+
+  it("does not reload the previous repository's policy when its save conflict answers after the switch", async () => {
+    renderForm();
+    await fillValid("repo-atlas");
+    fireEvent.click(screen.getByText("Repository publication policy"));
+    await screen.findByText(/Policy revision 2/);
+    // Another client saves repo-atlas first; this page's save is held, then refused.
+    await evalsApi.putEvalPublicationPolicy("repo-atlas", { revision: 2, draft_pr_enabled: false });
+    let releaseSave: () => Promise<void> = async () => {};
+    mocked.putEvalPublicationPolicy.mockImplementationOnce(
+      (repo, body) =>
+        new Promise((resolve, reject) => {
+          releaseSave = async () => {
+            await evalsApi.putEvalPublicationPolicy(repo, body).then(resolve, reject);
+          };
+        }),
+    );
+    fireEvent.click(screen.getByRole("checkbox", { name: "Open draft pull requests for evals by default" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
+    fireEvent.change(screen.getByLabelText("Repository"), { target: { value: "repo-uzi" } });
+    await screen.findByText(/These settings belong to vtmocanu\/uzi .* Policy revision 0\./);
+    const reads = mocked.getEvalPublicationPolicy.mock.calls.map(([repo]) => repo);
+    await act(async () => {
+      await releaseSave();
+    });
+    expect(mocked.getEvalPublicationPolicy.mock.calls.map(([repo]) => repo)).toEqual(reads);
+    expect(screen.getByText(/These settings belong to vtmocanu\/uzi .* Policy revision 0\./)).toBeTruthy();
+  });
+
+  it("keeps an untouched check's stored name, spaces included, when another check is edited", async () => {
+    await evalsApi.putEvalPublicationPolicy("repo-uzi", {
+      revision: 0,
+      draft_pr_enabled: true,
+      expected_checks: [{ app_id: 7, name: " lint " }, { app_id: 9, name: "build" }],
+    });
+    renderForm();
+    await fillValid("repo-uzi");
+    fireEvent.click(screen.getByText("Repository publication policy"));
+    await screen.findByText(/Policy revision 1/);
+    expect((screen.getByLabelText("Check name for expected check 1") as HTMLInputElement).value).toBe(" lint ");
+    fireEvent.change(screen.getByLabelText("Check name for expected check 2"), { target: { value: "build-and-test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
+    await screen.findByText("Publication policy saved.");
+    expect(mocked.putEvalPublicationPolicy).toHaveBeenLastCalledWith("repo-uzi", {
+      revision: 1,
+      draft_pr_enabled: true,
+      expected_checks: [
+        { app_id: 7, name: " lint " },
+        { app_id: 9, name: "build-and-test" },
+      ],
+    });
+    expect((await evalsApi.getEvalPublicationPolicy("repo-uzi")).expected_checks).toContainEqual({ app_id: 7, name: " lint " });
   });
 
   it("edits the repository's expected checks, keeps them on a toggle-only save, and reloads after a policy conflict", async () => {

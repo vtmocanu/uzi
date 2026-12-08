@@ -21,6 +21,8 @@ import type {
   EvalView as EvalViewData,
 } from "../lib/apiTypes";
 import { evalReasonText } from "../lib/evalReasons";
+import { maskRepoPath } from "../lib/demoMask";
+import { useDemoMode } from "../lib/demoMode";
 import { Alert, Button, Card, ListSkeleton, PageHeader } from "../components/ui";
 import { Modal } from "../components/Modal";
 import {
@@ -240,10 +242,7 @@ function EvalViewPage({ id }: { id: string }) {
           observeRef={observeRef}
           onConfirmed={(next, revision) => {
             snap.applyView(next);
-            setNotice({
-              tone: "success",
-              text: `Revision ${revision} confirmed. The first trial has started; the others follow one at a time.`,
-            });
+            setNotice(confirmedNotice(next, revision));
           }}
         />
       )}
@@ -272,6 +271,26 @@ function EvalViewPage({ id }: { id: string }) {
       )}
     </div>
   );
+}
+
+// A confirm can succeed without starting anything (a spend threshold already reached admits no
+// trial), so the notice says what the returned view shows rather than what usually happens.
+function confirmedNotice(next: EvalViewData, revision: number): Notice {
+  const trials = next.trials ?? [];
+  if (trials.some((t) => t.run_id)) {
+    return { tone: "success", text: `Revision ${revision} confirmed. The first trial has started; the others follow one at a time.` };
+  }
+  const reasons = [...new Set(trials.map((t) => t.failure_reason).filter((r): r is string => Boolean(r)))];
+  if (reasons.includes("spend_threshold")) {
+    return {
+      tone: "info",
+      text: `Revision ${revision} confirmed, but no trial started: the spend threshold was already reached.`,
+    };
+  }
+  if (reasons.length === 1) {
+    return { tone: "info", text: `Revision ${revision} confirmed, but no trial started: ${humanReason(reasons[0]).toLowerCase()}.` };
+  }
+  return { tone: "info", text: `Revision ${revision} confirmed. No trial has started yet; the trial table shows when one does.` };
 }
 
 // One generic state for a missing id, a foreign id and a malformed id: it names no reason and
@@ -482,6 +501,12 @@ function LimitsAndSpend({ summary }: { summary: EvalAdmissionSummary }) {
             ...(summary.spend_threshold_usd !== undefined
               ? ([["Spend threshold", usd(summary.spend_threshold_usd)]] as [string, ReactNode][])
               : []),
+            ...(summary.max_iterations !== undefined
+              ? ([["Max iterations per trial", String(summary.max_iterations)]] as [string, ReactNode][])
+              : []),
+            ...(summary.plan_max_revisions !== undefined
+              ? ([["Max plan revisions per trial", String(summary.plan_max_revisions)]] as [string, ReactNode][])
+              : []),
           ]}
         />
         <p className="text-sm text-fg">In-run cross-check: off for trials</p>
@@ -551,11 +576,13 @@ const LOCAL_REASON: Record<string, string> = {
 // pending: the eval is an unconfirmed draft, so the disclosure is part of what the owner is about
 // to agree to and the exposure notice shows in full rather than behind a disclosure.
 function Publication({ disclosure: d, draft: pending }: { disclosure: EvalPublicationDisclosure; draft: boolean }) {
+  // The repository path is a display value: demo mode masks it like the heading and frozen source.
+  const demo = useDemoMode();
   const draft = d.mode === "draft_pr";
   const checks = d.expected_check_pairs ?? [];
   const rows: [string, ReactNode][] = [["Mode", draft ? "Draft pull requests" : "Local only"]];
   if (d.reason) rows.push(["Why", LOCAL_REASON[d.reason] ?? humanReason(d.reason)]);
-  if (d.repository) rows.push(["Repository", d.repository]);
+  if (d.repository) rows.push(["Repository", maskRepoPath(d.repository, demo)]);
   if (draft && d.target_ref) rows.push(["Target", <Mono key="target">{d.target_ref}</Mono>]);
   if (draft) rows.push(["Max draft pull requests", String(d.max_drafts)]);
   if (draft && d.audience) rows.push(["Audience", humanReason(d.audience)]);

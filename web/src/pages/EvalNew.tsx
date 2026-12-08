@@ -429,15 +429,19 @@ export function EvalNew() {
 const PUBLISH_OPTIONS: { value: PublishChoice; label: string; hint: string }[] = [
   { value: "default", label: "Repository default", hint: "Follow this repository's policy." },
   { value: "local", label: "Local only", hint: "Keep trial changes in uzi." },
-  { value: "draft-pr", label: "Draft PR", hint: "Open a draft pull request per trial." },
+  { value: "draft-pr", label: "Draft PR", hint: "Ask for a draft pull request per trial." },
 ];
 
 function previewPublication(choice: PublishChoice, repoAllowsDrafts: boolean | undefined): string {
   if (choice === "local") return "Trials stay local. No pull request is opened.";
+  // Draft PR is a request: the server can still resolve it to local (a forge without draft pull
+  // request support, an unverified connection, an unavailable target) and caps how many drafts open.
   if (choice === "draft-pr") {
+    const outcome =
+      "uzi may still keep trials local, for example when the forge connection cannot open them, and caps how many open. The draft review shows the mode that applies.";
     return repoAllowsDrafts === false
-      ? "Each trial opens a draft pull request. This overrides the repository's opt-out for this eval only."
-      : "Each trial opens a draft pull request, which runs CI and installed apps on the repository.";
+      ? `Requests draft pull requests for this eval only, overriding the repository's opt-out. ${outcome}`
+      : `Requests draft pull requests, which run CI and installed apps on the repository. ${outcome}`;
   }
   if (repoAllowsDrafts === undefined) return "The repository's publication policy decides.";
   return repoAllowsDrafts

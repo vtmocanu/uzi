@@ -19,7 +19,7 @@ let keys = 0;
 
 /** A draft created through the in-memory server, as the create form would. */
 export async function createDraft(
-  overrides: Partial<Pick<EvalCreateRequest, "publish" | "issue_iid" | "repo_id">> & {
+  overrides: Partial<Pick<EvalCreateRequest, "publish" | "issue_iid" | "repo_id" | "spend_threshold_usd">> & {
     trials?: [number, number];
     cross?: boolean;
   } = {},
@@ -30,6 +30,7 @@ export async function createDraft(
     issue_iid: overrides.issue_iid ?? 42,
     idempotency_key: `draft-${++keys}`,
     ...(overrides.publish ? { publish: overrides.publish } : {}),
+    ...(overrides.spend_threshold_usd !== undefined ? { spend_threshold_usd: overrides.spend_threshold_usd } : {}),
     candidates: [
       { label: "a", harness: "claude", model: "claude-opus-4-7", trials: ta },
       { label: "b", harness: "codex", model: "gpt-5.5", trials: tb },

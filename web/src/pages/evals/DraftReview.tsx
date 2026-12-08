@@ -84,9 +84,8 @@ function receiptOf(meta: EvalHoldoutMetadata, review: Review): Receipt {
       text: "Upload the manifest again (the pinned base changed or the stored bundle expired) and verify the new revision.",
     };
   }
-  // The followed attempt is the freshest word on the version it belongs to.
-  const shown =
-    review.attempt && review.attempt.meta.version === meta.version ? review.attempt.meta : meta;
+  // The hook picks the receipt: the followed attempt, unless a newer attempt superseded it.
+  const shown = review.receipt ?? meta;
   switch (shown.verification) {
     case "pending":
     case "active":
@@ -130,8 +129,9 @@ function HoldoutPanel({ review }: { review: Review }) {
         <div className="space-y-1">
           <SectionHeading id="holdout-heading">Holdout</SectionHeading>
           <p className="max-w-prose text-sm text-muted">
-            Optional. A holdout is a test suite the trials never see. It must fail on the pinned base before you confirm,
-            so a trial passes it only by fixing the issue.
+            Optional. A holdout is a test suite the trials never see. Before you confirm, verification must show it fails
+            on the pinned base. Each trial's holdout result then reports whether the suite passes on that trial's patch:
+            evidence about the fix, not proof that the issue is fixed.
           </p>
         </div>
 
@@ -324,7 +324,7 @@ function blockerText(review: Review, revision: number): string {
     case "consent":
       return `Tick every statement above to confirm revision ${revision}.`;
     default:
-      return "Confirming starts the first trial now. The others start one at a time after it.";
+      return "Once confirmed, trials are admitted one at a time. None starts if the spend threshold is already reached.";
   }
 }
 
