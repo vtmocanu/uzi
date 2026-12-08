@@ -473,7 +473,7 @@ func TestListSlackCardRunsForUserLiveDB(t *testing.T) {
 	fx.run(wpRun{status: "completed"})
 	fx.run(wpRun{status: "failed"})
 	fx.run(wpRun{status: "cancelled"})
-	fx.run(wpRun{status: "running", kind: "self_improve"})
+	selfImprove := fx.run(wpRun{status: "running", kind: "self_improve"})
 
 	// Another user's live run on the same repo is never listed.
 	other := saUser(fx, true)
@@ -495,8 +495,20 @@ func TestListSlackCardRunsForUserLiveDB(t *testing.T) {
 
 	// The exclusion list is the caller's: without self_improve in it the run is listed.
 	ids, err = fx.q.ListSlackCardRunsForUser(fx.ctx, store.ListSlackCardRunsForUserParams{UserID: fx.userID, ExcludedKinds: []string{"chat"}})
-	if err != nil || len(ids) != 4 {
-		t.Fatalf("a kind the caller does not exclude must be listed: %v err=%v", ids, err)
+	if err != nil {
+		t.Fatalf("ListSlackCardRunsForUser: %v", err)
+	}
+	got = map[uuid.UUID]bool{}
+	for _, id := range ids {
+		got[id] = true
+	}
+	if len(ids) != 4 {
+		t.Fatalf("want exactly the four non-terminal runs of the user, got %v", ids)
+	}
+	for name, id := range map[string]uuid.UUID{"live": live, "waiting": waiting, "queued": queued, "self_improve": selfImprove} {
+		if !got[id] {
+			t.Fatalf("a kind the caller does not exclude must be listed: %s run %s is missing from %v", name, id, ids)
+		}
 	}
 
 	// Paged by run id, 200 per page: every run is returned exactly once across the pages, however
@@ -519,11 +531,13 @@ func TestListSlackCardRunsForUserLiveDB(t *testing.T) {
 		if len(ids) > 200 {
 			t.Fatalf("a page is bounded to 200, got %d", len(ids))
 		}
+		prev := after
 		for _, id := range ids {
-			if seen[id] || bytes.Compare(id[:], after[:]) <= 0 {
-				t.Fatalf("run %s repeated or out of order after %s", id, after)
+			if seen[id] || bytes.Compare(id[:], prev[:]) <= 0 {
+				t.Fatalf("run %s repeated or out of order after %s", id, prev)
 			}
 			seen[id] = true
+			prev = id
 		}
 		after = ids[len(ids)-1]
 		pages++
@@ -758,11 +772,17 @@ func TestClaimSlackCardSweepLiveDB(t *testing.T) {
 	t.Run("the excluded kinds are the caller's list", func(t *testing.T) {
 		fx := swFixture(t)
 		id := swRun(fx, "running", "issue")
-		rows, err := fx.q.ClaimSlackCardSweep(fx.ctx, []string{"issue"})
-		if err != nil || len(rows) != 0 {
-			t.Fatalf("a kind in the caller's list is excluded: %v err=%v", rows, err)
+		q := swTx(fx)
+		rows, err := q.ClaimSlackCardSweep(fx.ctx, []string{"issue"})
+		if err != nil {
+			t.Fatalf("ClaimSlackCardSweep: %v", err)
 		}
-		swWant(t, swClaim(fx), id, true, false, false)
+		for _, r := range rows {
+			if r.RunID == id {
+				t.Fatalf("a kind in the caller's list is excluded, but run %s was claimed", id)
+			}
+		}
+		swWant(t, swClaimWith(fx, q), id, true, false, false)
 	})
 
 	t.Run("a legacy row of a non-terminal run is selected, a terminal one is not", func(t *testing.T) {

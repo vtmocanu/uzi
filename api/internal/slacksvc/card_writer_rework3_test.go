@@ -64,6 +64,16 @@ func TestCardMemoHitRetriesEveryLiveRunOfTheOwner(t *testing.T) {
 	if e.rootPosts() != 2 {
 		t.Fatalf("both live runs must get their card after one backoff: %d posts", e.rootPosts())
 	}
+	r1, r2 := st.rows[e.id], st.rows[second]
+	if r1 == nil || r2 == nil {
+		t.Fatalf("each live run must own an anchor row: first=%v second=%v", r1, r2)
+	}
+	if r1.RunID != e.id || r2.RunID != second {
+		t.Fatalf("each row must belong to its own run: %v/%v and %v/%v", r1.RunID, e.id, r2.RunID, second)
+	}
+	if r1.RootTs == "" || r2.RootTs == "" || r1.RootTs == r2.RootTs {
+		t.Fatalf("the two cards must have distinct nonempty root timestamps: %q vs %q", r1.RootTs, r2.RootTs)
+	}
 }
 
 // Accepted deviation: a terminal run of an undeliverable owner is dropped, with no dirty entry left.
