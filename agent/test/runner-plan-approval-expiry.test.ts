@@ -14,6 +14,7 @@ import { semanticServer } from "./semantic-server-fixture.js";
 import { codexRig, FakeCodexExecutor, commitInTree, enabledRecovery, installRecoveryRootCleanup, spyCustodySettle } from "./runner-codex-sinks-fixture.js";
 import { makeRecoveryCoordinator, FakeRecoveryClient, FakeRecoveryGit } from "./codex-reap-fixture.js";
 import { PlanExpiryStoppedError, RunRunner } from "../src/runner.js";
+import { SteeringChannel } from "../src/steering.js";
 import type { PlanVerdict } from "../src/steering.js";
 import type { PlanExpiryScript } from "./fake-api.js";
 import {
@@ -270,6 +271,32 @@ describe("RunRunner — plan approval expiry (issue #5068)", () => {
     assert.deepEqual(failed(claim.run_id), []);
   });
 
+  it("honours a verdict the gate waiter took in the same tick the timer fired: no expiry is sent", async () => {
+    await arm();
+    simulateCommittedWork();
+    const { gitlab } = fakeGitlab();
+    const claim = gitlabClaim(5130, { claim_generation: GEN });
+    const seen: PlanVerdict[] = [];
+    // The gate wait whose parked waiter was serviced in the instant the timer won: ending it (the abort the runner asks for
+    // once the timer fires) resolves it with the approve it had already taken, instead of rejecting.
+    const proto = SteeringChannel.prototype as unknown as { awaitGateEvent(epoch: number, signal?: AbortSignal): Promise<PlanVerdict> };
+    const real = proto.awaitGateEvent;
+    let calls = 0;
+    proto.awaitGateEvent = function (this: SteeringChannel, epoch: number, signal?: AbortSignal): Promise<PlanVerdict> {
+      if (++calls > 1) return real.call(this, epoch, signal);
+      return new Promise((resolve) => {
+        signal?.addEventListener("abort", () => resolve({ kind: "approve", selection: { status: "absent" } }), { once: true });
+      });
+    };
+    try {
+      await runner(gateExecutor(seen), gitlab, undefined, { planApprovalTimeoutMs: 100 }).execute(claim);
+    } finally { proto.awaitGateEvent = real; }
+    assert.deepEqual(seen.map((v) => v.kind), ["approve"]);
+    assert.equal(expiryRequests(claim.run_id).length, 0, "the taken verdict wins over the expiry");
+    assert.deepEqual(failed(claim.run_id), []);
+    assert.equal(api.planExpiryOutcomes.has(claim.run_id), false);
+  });
+
   it("owner_verdict then an owner cancel: the run takes the owner-cancel path as today", async () => {
     await arm();
     const owner_run_id = randomUUID();
@@ -421,6 +448,19 @@ describe("RunRunner — plan approval expiry (issue #5068)", () => {
       assert.equal(marked(), 1);
       assert.equal(aborts(), 1);
       assert.equal(flight.serverPlanExpiry, undefined);
+    });
+
+    it("the provenance is sticky: a later bare observation after a server-confirmed plan_expiry stays inert", async () => {
+      await arm();
+      const { flight, marked, aborts } = standIn(randomUUID());
+      const r = runner(gateExecutor([]), fakeGitlab().gitlab) as unknown as { observeCancellation(f: unknown, planExpiry?: boolean): unknown };
+      r.observeCancellation(flight, true);
+      r.observeCancellation(flight);
+      assert.equal(flight.serverPlanExpiry, true);
+      assert.equal(marked(), 0, "no markCancelled");
+      assert.equal(aborts(), 0, "no lifecycle abort");
+      assert.equal((flight.cancel as AbortController).signal.aborted, false, "no cancel abort");
+      assert.equal(flight.cancellationBudget, undefined, "no maintenance budget attached");
     });
 
     it("the client reads terminal_outcome off /inputs and plan_expired off the ownership probe, and ignores an unknown outcome", async () => {

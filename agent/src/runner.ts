@@ -19610,7 +19610,7 @@ export class RunRunner {
           // Sent here, never through this closure's `reportState` argument: the checked and semantic routes take other client paths.
           !effectiveAutoApprove && (claim.plan_cross_check_gated || claim.plan_cross_check_required) && !isCodexBoundClaim(claim)
             ? (proof) => this.confirmApprovedRunning(flight, "settle", proof) : undefined,
-          // Issue #5068: an ordinary human gate (no checked or semantic gate) may end its expired approval as `cancelled`.
+          // Issue #5068: every non-witnessed gate (ordinary, forced cross-check and semantic human) ends its expired approval as `cancelled` through the typed path; witnessed gates and the retained handoff keep the untyped path.
           {
             eligible: () => this.client.hasFeature(PLAN_APPROVAL_EXPIRY_FEATURE) &&
               steering.sawReceiptInputs() && !steering.sawLegacyInputs() &&
