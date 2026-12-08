@@ -321,20 +321,6 @@ WHERE run_id = @run_id AND (milestones_notified_completed IS NULL OR milestones_
   AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
 RETURNING *;
 
--- name: SetSlackRunGateIf :one
--- Compare-and-swap gate-anchor write (PRD #41 Decision 10c): update ONLY when the
--- anchor still shows the expected gate_ts + gate_state the caller read. Exactly one
--- concurrent caller wins (RETURNING a row); losers match nothing and get no row, so
--- they back off. gate_generation is preserved (as by ClearSlackRunGateIf). Used by the
--- replier to make a revise-feedback reply a single-winner accept even though the run
--- stays awaiting_approval (so a plain status guard cannot dedupe two replies).
--- FENCED (PRD #4845): the CAS additionally requires the caller's anchor and a live delivery.
-UPDATE slack_run_messages
-SET gate_ts = @gate_ts, gate_state = @gate_state, updated_at = now()
-WHERE run_id = @run_id AND gate_ts = @expected_gate_ts AND gate_state = @expected_gate_state
-  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
-RETURNING *;
-
 -- name: SetSlackRunLimitPause :one
 -- Stamp the pending park's start on the run's anchor (PRD #1116, generalised by PRD #1190):
 -- @at is the run's own status_since captured at the park (for a publication-phase forge park,
@@ -517,9 +503,9 @@ RETURNING *;
 -- milestones_notified_completed, limit_paused_at, park_kind, park_suppressed_at (PRD #4849) and status_ts,
 -- and gate_decided_revision (a decision already recorded for a gate revision must survive the move, so the replacement
 -- anchor never re-opens it). answer_submission_receipts is a separate table keyed by run and
--- question and is never touched. gate_state is reset whatever it held (open, the legacy
--- revise_pending and reject_pending); a held claim ('submitting') REFUSES the swap (no row): the
--- caller reconciles the claim first so a committed verdict is settled, not discarded.
+-- question and is never touched. gate_state is reset whatever it held; a held claim
+-- ('submitting') REFUSES the swap (no row): the caller reconciles the claim first so a
+-- committed verdict is settled, not discarded.
 UPDATE slack_run_messages
 SET channel_id = @new_channel_id, root_ts = @new_root_ts,
     card_fingerprint = sqlc.narg('card_fingerprint'), card_seq = sqlc.narg('card_seq'),
@@ -700,8 +686,8 @@ RETURNING m.run_id, p.status, COALESCE(p.invalidated, false)::boolean AS invalid
          COALESCE(p.status_changed, false)::boolean AS status_changed;
 
 -- name: ClaimSlackRunGate :one
--- PRD #4847 m4: the ONE atomic claim every Slack gate decision (approve, direct reject, the
--- Request-changes and Reject modals, the legacy reply) competes for. A compare-and-set on the
+-- PRD #4847 m4: the ONE atomic claim every Slack gate decision (approve and the
+-- Request-changes and Reject modals) competes for. A compare-and-set on the
 -- anchor: gate_state moves from one of @allowed to 'submitting', fenced on the exact gate_ts and
 -- gate revision (a legacy NULL gate_revision reads as 0), and refused while a decision for this
 -- revision (or a lower one) is already recorded (gate_decided_revision). It records what was

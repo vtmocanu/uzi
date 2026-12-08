@@ -199,6 +199,13 @@ func gateAction(actionID string, runID uuid.UUID) BlockAction {
 	return BlockAction{SlackUserID: "Uauth", ActionID: actionID, Value: runID.String(), ChannelID: "D1", MessageTS: "gts"}
 }
 
+// pressOn is a gate button press on the card at ts.
+func pressOn(ts, actionID string, runID uuid.UUID) BlockAction {
+	a := gateAction(actionID, runID)
+	a.MessageTS = ts
+	return a
+}
+
 func awaitingRun(runID, userID uuid.UUID) store.Run {
 	return store.Run{ID: runID, UserID: userID, Status: "awaiting_approval"}
 }
@@ -391,8 +398,8 @@ func TestGatekeeperRequestChangesModalMilestones(t *testing.T) {
 	}
 }
 
-// When views.open fails the presser is told how to recover, and the anchor is untouched: a fresh
-// Reject or Request-changes press never writes reject_pending or revise_pending, whatever happens
+// When views.open fails the presser is told how to recover, and the anchor is untouched: a
+// Reject or Request-changes press never claims the gate or changes the anchor, whatever happens
 // to the modal.
 func TestGatekeeperModalOpenFailureFallsBack(t *testing.T) {
 	for _, action := range []string{ActionGateReject, ActionGateRequestChanges} {
@@ -456,38 +463,28 @@ func TestGatekeeperModalPressNeedsTheAnchorDM(t *testing.T) {
 	}
 }
 
-func TestGatekeeperRejectNoReasonSubmitsAndResolves(t *testing.T) {
+// A press of the retired no-reason reject button id (an old card still on screen after a
+// deploy) is not a gate action at all: nothing is claimed, submitted, sent or edited, and the
+// anchor is untouched. The id is a literal on purpose: no constant names it any more.
+func TestGatekeeperIgnoresRetiredRejectNoReasonAction(t *testing.T) {
+	const retired = "slack_gate_reject_noreason"
 	e := newGateEnv(t, openGateAnchor)
-	e.press(ActionGateRejectNoReason)
+	before := e.cl.Anchor()
+	e.g.HandleBlockAction(context.Background(), gateAction(retired, e.runID))
 
-	if len(e.cl.claims) != 1 || e.cl.claims[0].Kind != GateClaimReject ||
-		strings.Join(e.cl.claims[0].Allowed, ",") != gateStateOpen+","+gateStateRejectPending {
-		t.Fatalf("reject-without-reason must claim a reject from {open, reject_pending}: %+v", e.cl.claims)
+	if len(e.cl.claims) != 0 || len(e.cl.submits) != 0 || len(e.sub.submitted) != 0 || len(e.sub.approvals) != 0 {
+		t.Fatalf("a retired action must not claim or submit: claims=%+v submits=%+v inputs=%+v approvals=%+v",
+			e.cl.claims, e.cl.submits, e.sub.submitted, e.sub.approvals)
 	}
-	if len(e.cl.submits) != 1 || e.cl.submits[0].Kind != GateClaimReject || e.cl.submits[0].Body != "" {
-		t.Fatalf("reject-without-reason must submit a reject with an empty body: %+v", e.cl.submits)
+	if len(e.fp.ephemerals) != 0 || len(e.fp.updateBlocks) != 0 || len(e.fp.reactions) != 0 || len(e.opener.views) != 0 {
+		t.Fatalf("a retired action must send and edit nothing: eph=%+v edits=%+v acks=%+v views=%d",
+			e.fp.ephemerals, e.fp.updateBlocks, e.fp.reactions, len(e.opener.views))
 	}
-	assertNoLegacyGateVerdict(t, e.sub)
-	if a := e.cl.Anchor(); a.GateTs.Valid || a.GateClaimID.Valid {
-		t.Fatalf("reject-without-reason must settle and clear the gate anchor: %+v", a)
+	if got := e.cl.Anchor(); got != before {
+		t.Fatalf("a retired action must leave the anchor untouched: before=%+v after=%+v", before, got)
 	}
-	if len(e.fp.updateBlocks) != 1 || len(e.fp.updateBlocks[0].actionIDs) != 0 ||
-		!strings.Contains(strings.ToLower(e.fp.updateBlocks[0].sectionText), "rejected") {
-		t.Fatalf("gate message must be edited button-free to a rejected state: %+v", e.fp.updateBlocks)
-	}
-}
-
-// The legacy reject-pending card still carries "Reject without reason"; its press claims from
-// reject_pending.
-func TestGatekeeperRejectNoReasonOnLegacyRejectPendingCard(t *testing.T) {
-	e := newGateEnv(t, func(id uuid.UUID) store.SlackRunMessage {
-		a := openGateAnchor(id)
-		a.GateState = pgtype.Text{String: gateStateRejectPending, Valid: true}
-		return a
-	})
-	e.press(ActionGateRejectNoReason)
-	if len(e.cl.submits) != 1 || len(e.fp.ephemerals) != 0 || e.cl.Anchor().GateTs.Valid {
-		t.Fatalf("the legacy card's button must still reject: submits=%v eph=%v", e.cl.submits, e.fp.ephemerals)
+	if isLanedAction(retired) {
+		t.Fatalf("%q must not be routed to a user lane", retired)
 	}
 }
 
@@ -537,7 +534,7 @@ func TestGatekeeperPressAfterSettleRefused(t *testing.T) {
 	e := newGateEnv(t, func(id uuid.UUID) store.SlackRunMessage { return withRevision(openGateAnchor(id), gateRev7) })
 	e.press(ActionGateApprove)
 	e.fp.ephemerals = nil
-	e.press(ActionGateRejectNoReason)
+	e.press(ActionGateApprove)
 	if len(e.cl.submits) != 1 || len(e.fp.ephemerals) != 1 || e.fp.ephemerals[0].text != gateSupersededText {
 		t.Fatalf("a press after the settle must be refused: submits=%v eph=%v", e.cl.submits, e.fp.ephemerals)
 	}
@@ -631,9 +628,9 @@ func TestGatekeeperPressReconcilesStuckClaim(t *testing.T) {
 		}
 	})
 	t.Run("settled", func(t *testing.T) {
-		e := newGateEnv(t, func(id uuid.UUID) store.SlackRunMessage { return withRevision(openGateAnchor(id), gateRev7) })
+		e := newModalEnv(t, func(id uuid.UUID) store.SlackRunMessage { return withRevision(openGateAnchor(id), gateRev7) })
 		e.cl.submitErr, e.cl.landedAfterErr = ErrGateCommitUncertain, true // the commit landed; the reply was lost
-		e.press(ActionGateRejectNoReason)
+		e.submit(CallbackReject, e.open(t), rejectValues(""))
 		e.fp.ephemerals = nil
 		e.g.decider.now = func() time.Time { return time.Now().Add(gateClaimStaleAfter + time.Second) }
 		e.cl.mutate(func(a *store.SlackRunMessage) {
@@ -801,7 +798,7 @@ func revisionAnchor(runID uuid.UUID, rev int64) store.SlackRunMessage {
 // every verdict the click itself submits: the claim is fenced on it and the write carries it as
 // the expected revision (fixture revision 7).
 func TestGatekeeperClickPassesCardRevision(t *testing.T) {
-	for _, actionID := range []string{ActionGateApprove, ActionGateApproveOwn, ActionGateApproveRepo, ActionGateRejectNoReason} {
+	for _, actionID := range []string{ActionGateApprove, ActionGateApproveOwn, ActionGateApproveRepo} {
 		t.Run(actionID, func(t *testing.T) {
 			e := newGateEnv(t, func(id uuid.UUID) store.SlackRunMessage { return revisionAnchor(id, gateRev7) })
 			e.sub.currentGateRevision = gateRev7
@@ -824,7 +821,7 @@ func TestGatekeeperClickPassesCardRevision(t *testing.T) {
 // A legacy card (anchor gate_revision NULL: posted before revisions existed) sends NO expected
 // revision (a nil pointer) and claims at revision 0, keeping the pre-#1795 unbound verdict.
 func TestGatekeeperLegacyCardSendsNoRevision(t *testing.T) {
-	for _, actionID := range []string{ActionGateApproveRepo, ActionGateRejectNoReason} {
+	for _, actionID := range []string{ActionGateApproveRepo} {
 		t.Run(actionID, func(t *testing.T) {
 			e := newGateEnv(t, openGateAnchor)
 			e.press(actionID)
@@ -840,7 +837,7 @@ func TestGatekeeperLegacyCardSendsNoRevision(t *testing.T) {
 // (the gate is superseded: reconciliation clears it once the gate has moved on), the card is not
 // edited and no success is shown.
 func TestGatekeeperRevisionMismatchAnswersSuperseded(t *testing.T) {
-	for _, actionID := range []string{ActionGateApproveOwn, ActionGateRejectNoReason} {
+	for _, actionID := range []string{ActionGateApproveOwn} {
 		t.Run(actionID, func(t *testing.T) {
 			e := newGateEnv(t, func(id uuid.UUID) store.SlackRunMessage { return revisionAnchor(id, 3) })
 			e.sub.currentGateRevision = 4 // the server is at revision 4; the card shows 3

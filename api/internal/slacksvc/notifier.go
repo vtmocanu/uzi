@@ -132,8 +132,8 @@ type Poster interface {
 	// (#5022).
 	PostThreadBroadcast(ctx context.Context, channelID, threadTS, fallbackText string, blocks []slack.Block) (string, error)
 	// UpdateBlocks edits a message in place to a new Block Kit body (fallbackText is
-	// the plain-text fallback). The gate flow swaps its buttons for a reject-pending
-	// or resolved state, which a text-only Update could not do.
+	// the plain-text fallback). The gate flow swaps its buttons for a resolved or
+	// superseded state, which a text-only Update could not do.
 	UpdateBlocks(ctx context.Context, channelID, ts, fallbackText string, blocks []slack.Block) error
 	// PostEphemeral sends a message only the given user sees in the channel (a
 	// stale-click or unlinked-user notice), so those transient replies don't persist
@@ -320,8 +320,9 @@ func WithExtensionCap(fn func(context.Context) (int, error)) NotifierOption {
 	return func(n *Notifier) { n.extensionCap = fn }
 }
 
-// WithDeliveryVerifier injects the verifier shared with the gatekeeper and replier, so all
-// three use one DM cache. Without it the notifier builds one from its own store and poster.
+// WithDeliveryVerifier injects the verifier shared with the gatekeeper, the gate modals, the card
+// actions and the Home publisher, so they all use one DM cache. Without it the notifier builds
+// one from its own store and poster.
 func WithDeliveryVerifier(v *DeliveryVerifier) NotifierOption {
 	return func(n *Notifier) { n.verifier = v }
 }

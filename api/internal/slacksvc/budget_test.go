@@ -12,10 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/slack-go/slack"
-
-	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
 // methodUnregisteredForTest is a Slack method the budget has no registration for, neither a token
@@ -484,8 +481,8 @@ func assertDecisionAttempts(t *testing.T, bp *budgetEditPoster, ts string) {
 	}
 }
 
-// The gatekeeper's and replier's ephemeral fallbacks, driven by ErrSlackBudgetDenied from a really
-// exhausted budget rather than an injected error.
+// The gatekeeper's ephemeral fallback, driven by ErrSlackBudgetDenied from a really exhausted
+// budget rather than an injected error.
 func TestGatekeeperEphemeralFallbackOnExhaustedBudget(t *testing.T) {
 	e := newLiveEnv(t, "awaiting_approval")
 	e.withPlan()
@@ -541,27 +538,6 @@ func TestGatekeeperDecisionEditIsAdmittedWhileTelemetryIsDenied(t *testing.T) {
 				t.Fatalf("a delivered edit sends no fallback: %+v", bp.ephemerals)
 			}
 		})
-	}
-}
-
-func TestReplierEphemeralFallbackOnExhaustedBudget(t *testing.T) {
-	runID, user := uuid.New(), store.User{ID: uuid.New()}
-	fs := &fakeReplierStore{user: user, anchor: anchorRow(runID, gateStateRejectPending)}
-	sub := &fakeSubmitter{run: awaitingRun(runID, user.ID)}
-	cl := fs.wireClaims(sub)
-	bp, calls := exhaustedBudgetPoster(t)
-	r := NewReplier(fs, sub, bp, nil)
-	r.HandleMessage(context.Background(), reply("wrong approach"))
-	if len(cl.submits) != 1 || cl.submits[0].Kind != GateClaimReject || cl.settled != 1 {
-		t.Fatalf("the rejection must still be claimed, submitted and settled: submits %+v settled %d", cl.submits, cl.settled)
-	}
-	assertNoLegacyGateVerdict(t, sub)
-	assertDecisionAttempts(t, bp, "gate1")
-	if calls.Load() != 0 || len(bp.updateBlocks) != 0 {
-		t.Fatal("the denied edit reached Slack")
-	}
-	if len(bp.ephemerals) == 0 || !strings.Contains(bp.ephemerals[len(bp.ephemerals)-1].text, "Plan rejected") {
-		t.Fatalf("an edit denied by the real budget must fall back to the ephemeral: %+v", bp.ephemerals)
 	}
 }
 

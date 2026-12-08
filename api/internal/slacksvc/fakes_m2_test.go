@@ -17,10 +17,6 @@ func (f *fakeGateStore) GetSlackDeliveryForUser(context.Context, uuid.UUID) (pgt
 	return pgtype.Text{String: "Uauth", Valid: true}, nil
 }
 
-func (f *fakeReplierStore) GetSlackDeliveryForUser(context.Context, uuid.UUID) (pgtype.Text, error) {
-	return pgtype.Text{String: "Uauth", Valid: true}, nil
-}
-
 // cardLive serves the two new close-repair queries like the SQL does: fenced to the anchor and
 // bound to the closed gate, ClearSlackGateClosePendingIf touching only the flag and
 // ResetSlackGateForRepost resetting the gate columns and never the decided revision.

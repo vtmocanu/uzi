@@ -524,21 +524,20 @@ func run() error {
 	wsvc.SetCIArtifactLimits(cfg.CIArtifactMaxFiles, cfg.CIArtifactMaxBytes)
 
 	// Plan-approval gatekeeper (PRD #25 M4): handles the Slack Approve / Reject /
-	// Reject-without-reason buttons. It rides workersvc's ownership-checked
-	// SubmitInput (via the gateSubmitter adapter, which keeps slacksvc free of a
+	// Request-changes buttons. It rides workersvc's ownership-checked claimed-gate
+	// write (via the gateSubmitter adapter, which keeps slacksvc free of a
 	// workersvc import) and reads run status itself for stale-click handling.
-	// One delivery verifier (PRD #4845) shared by the notifier, gatekeeper and replier: every
-	// outbound run call re-resolves the owner's DM right before it is made, through one cache.
+	// One delivery verifier (PRD #4845), shared by the notifier, the gatekeeper, the gate modals, the
+	// card actions and the Home publisher wired below.
 	slackDelivery := slacksvc.NewDeliveryVerifier(q, slackPoster, slog.Default())
 	slackGate := slacksvc.NewGatekeeper(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
 	slackGate.SetDeliveryVerifier(slackDelivery)
 
 	// Reply-from-Slack handler (PRD #25 M5): inbound message.im thread replies →
-	// reasoned reject during a reject-pending gate, follow_up on a live run, a nudge
-	// during an open gate, or a coalesced ephemeral otherwise. Same ownership-checked
+	// an answer to a parked question, a follow_up on a live run, a nudge during an
+	// open gate, or a coalesced ephemeral otherwise. Same ownership-checked
 	// submitter as the gatekeeper.
 	slackReplier := slacksvc.NewReplier(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
-	slackReplier.SetDeliveryVerifier(slackDelivery)
 	slackReplier.SetBaseURL(settingsCache.PublicBaseURL)
 
 	// ONE per-Slack-user flood window shared by thread replies and the interactive path
@@ -2146,13 +2145,14 @@ func (g gateSubmitter) SubmitApproval(ctx context.Context, userID, runID uuid.UU
 	return translateGateSubmitErr(err)
 }
 
-// translateGateSubmitErr maps the plan-gate sentinels the Slack gatekeeper and replier branch
-// on to their slacksvc translations, keeping slacksvc free of a workersvc import:
-// ErrReviseCapReached (PRD #41, the "revision limit reached" ephemeral), ErrInvalidSelection
-// (PRD #37 M7, the gate stays open) and *GateRevisionMismatchError (PRD #1795 M5, the card's
-// revision is no longer the run's gate: the superseded notice), plus ErrApprovalMilestonesMoved (#2680,
-// mapped to the same superseded notice), and ErrPlanRevisionPending (#3080, the gate stays
-// open with feedback guidance). Any other error passes through.
+// translateGateSubmitErr maps the run service's errors on the unclaimed submit path (SubmitInput,
+// which carries the replier's follow_up, and SubmitApproval, which has no Slack caller left) to
+// their slacksvc translations, keeping slacksvc free of a workersvc import; claimed gate verdicts
+// use translateClaimedGateErr.
+// It maps ErrReviseCapReached (PRD #41), ErrInvalidSelection (PRD #37 M7) and
+// *GateRevisionMismatchError (PRD #1795 M5, the superseded notice), plus ErrApprovalMilestonesMoved
+// (#2680, mapped to the same superseded notice), ErrPlanRevisionPending (#3080), and the follow_up
+// refusals ErrFollowUpFinalizing (#4479) and ErrEvalInputNotAllowed. Any other error passes through.
 func translateGateSubmitErr(err error) error {
 	var mismatch *workersvc.GateRevisionMismatchError
 	switch {

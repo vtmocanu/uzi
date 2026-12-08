@@ -412,7 +412,7 @@ func TestReconcileSlackGateClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("not found and young: pending, anchor untouched", func(t *testing.T) {
-		run, claim := setup(t, "reject", "reject_pending")
+		run, claim := setup(t, "reject", "open")
 		if r := reconcile(t, run, claim); r.Outcome != GateReconcilePending {
 			t.Fatalf("reconcile = %+v", r)
 		}
@@ -422,14 +422,17 @@ func TestReconcileSlackGateClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("not found, old, same revision: restored to the prior state", func(t *testing.T) {
-		run, claim := setup(t, "reject", "reject_pending")
+		// Current code claims only from open (#4880), so this seeds open; restoring a claim an older
+		// server took from a legacy pending state (still allowed by the 00566 CHECK) is not covered
+		// here.
+		run, claim := setup(t, "reject", "open")
 		f.gcBackdate(run)
 		r := reconcile(t, run, claim)
 		if r.Outcome != GateReconcileRestored {
 			t.Fatalf("reconcile = %+v", r)
 		}
 		m := f.gcAnchorRow(run)
-		if m.GateState.String != "reject_pending" || m.GateTs.String != "g1" || m.GateClaimID.Valid || m.GateDecidedRevision.Valid {
+		if m.GateState.String != "open" || m.GateTs.String != "g1" || m.GateClaimID.Valid || m.GateDecidedRevision.Valid {
 			t.Fatalf("anchor = %+v", m)
 		}
 		// The late writer is now refused with no input written.

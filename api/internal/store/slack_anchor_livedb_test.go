@@ -131,11 +131,6 @@ func TestSlackAnchorFencesLiveDB(t *testing.T) {
 				GateTs: saTxt("g1"), GateState: saTxt("open"), GateGeneration: pgtype.Int4{Int32: 1, Valid: true}})
 			return err
 		}},
-		{"SetSlackRunGateIf", `UPDATE slack_run_messages SET gate_ts = 'g1', gate_state = 'open' WHERE run_id = $1`, func(id uuid.UUID, ch, root string) error {
-			_, err := fx.q.SetSlackRunGateIf(fx.ctx, store.SetSlackRunGateIfParams{RunID: id, ChannelID: ch, RootTs: root,
-				GateTs: saTxt("g1"), GateState: saTxt("revise_pending"), ExpectedGateTs: saTxt("g1"), ExpectedGateState: saTxt("open")})
-			return err
-		}},
 		{"SetSlackRunMilestoneNotified", ``, func(id uuid.UUID, ch, root string) error {
 			_, err := fx.q.SetSlackRunMilestoneNotified(fx.ctx, store.SetSlackRunMilestoneNotifiedParams{RunID: id, ChannelID: ch, RootTs: root,
 				Count: pgtype.Int4{Int32: 1, Valid: true}})
@@ -231,26 +226,6 @@ func TestSlackAnchorFencesLiveDB(t *testing.T) {
 		if row.GateClosePending {
 			t.Fatal("a fresh gate card must clear gate_close_pending")
 		}
-	})
-
-	t.Run("guards/gate CAS", func(t *testing.T) {
-		id, ch, root, _ := saAnchor(fx)
-		mustExec(fx.ctx, t, fx.pool, `UPDATE slack_run_messages SET gate_ts = 'g1', gate_state = 'open', gate_generation = 4 WHERE run_id = $1`, id)
-		cas := func(ts, state string) (store.SlackRunMessage, error) {
-			return fx.q.SetSlackRunGateIf(fx.ctx, store.SetSlackRunGateIfParams{RunID: id, ChannelID: ch, RootTs: root,
-				GateTs: saTxt("g1"), GateState: saTxt("reject_pending"), ExpectedGateTs: saTxt(ts), ExpectedGateState: saTxt(state)})
-		}
-		_, err := cas("other", "open")
-		saNoRows(t, "wrong expected gate_ts", err)
-		_, err = cas("g1", "reject_pending")
-		saNoRows(t, "wrong expected gate_state", err)
-		row, err := cas("g1", "open")
-		saOK(t, "matching CAS", err)
-		if row.GateState.String != "reject_pending" || row.GateGeneration.Int32 != 4 {
-			t.Fatalf("CAS must set the state and preserve the generation: %+v", row)
-		}
-		_, err = cas("g1", "open")
-		saNoRows(t, "second CAS (state moved)", err)
 	})
 
 	t.Run("guards/milestone count monotonic", func(t *testing.T) {

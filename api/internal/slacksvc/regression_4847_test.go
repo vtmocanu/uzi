@@ -124,9 +124,9 @@ func TestGatekeeperPressFromOtherChannelIsSuperseded(t *testing.T) {
 	}
 }
 
-// The own-DM rule covers the approve and reject-without-reason presses, not only the modals.
+// The own-DM rule covers the approve presses, not only the modals.
 func TestGatekeeperDecisionPressNeedsTheAnchorDM(t *testing.T) {
-	for _, id := range []string{ActionGateApprove, ActionGateApproveOwn, ActionGateApproveRepo, ActionGateRejectNoReason} {
+	for _, id := range []string{ActionGateApprove, ActionGateApproveOwn, ActionGateApproveRepo} {
 		t.Run(id, func(t *testing.T) {
 			e := newGateEnv(t, openGateAnchor)
 			e.fp.dmChannel = "D2"

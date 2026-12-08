@@ -41,20 +41,6 @@ func TestGatekeeperPressSendsNoNoticeWhenTheCardEditIsDelivered(t *testing.T) {
 	}
 }
 
-// A legacy thread reply: the author gets the end text as an ephemeral, and the ack still lands.
-func TestReplierLegacyReplyTellsTheAuthorWhenTheCardEditIsDenied(t *testing.T) {
-	e := newReplierEnv(t, pendingAnchor(gateStateRejectPending))
-	e.fp.updateErr = fmt.Errorf("edit: %w", ErrSlackBudgetDenied)
-	e.say("wrong approach")
-
-	if len(e.cl.submits) != 1 || len(e.fp.reactions) != 1 {
-		t.Fatalf("the verdict lands and is acked: submits %d reactions %+v", len(e.cl.submits), e.fp.reactions)
-	}
-	if len(e.fp.ephemerals) != 1 || !strings.Contains(e.fp.ephemerals[0].text, "Plan rejected") {
-		t.Fatalf("the author must get the end text: %+v", e.fp.ephemerals)
-	}
-}
-
 // A landed modal verdict whose edit missed sends its notice only after the ACK, once, through the
 // async worker's offer, and re-verifies the person (postVerifiedNotice) when it runs.
 func TestGateModalLandedVerdictNoticeWaitsForTheACK(t *testing.T) {

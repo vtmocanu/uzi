@@ -196,8 +196,8 @@ type ClaimSlackRunGateParams struct {
 	Allowed      []string  `json:"allowed"`
 }
 
-// PRD #4847 m4: the ONE atomic claim every Slack gate decision (approve, direct reject, the
-// Request-changes and Reject modals, the legacy reply) competes for. A compare-and-set on the
+// PRD #4847 m4: the ONE atomic claim every Slack gate decision (approve and the
+// Request-changes and Reject modals) competes for. A compare-and-set on the
 // anchor: gate_state moves from one of @allowed to 'submitting', fenced on the exact gate_ts and
 // gate revision (a legacy NULL gate_revision reads as 0), and refused while a decision for this
 // revision (or a lower one) is already recorded (gate_decided_revision). It records what was
@@ -2109,75 +2109,6 @@ func (q *Queries) SetSlackRunGateGenUnclaimed(ctx context.Context, arg SetSlackR
 	return i, err
 }
 
-const setSlackRunGateIf = `-- name: SetSlackRunGateIf :one
-UPDATE slack_run_messages
-SET gate_ts = $1, gate_state = $2, updated_at = now()
-WHERE run_id = $3 AND gate_ts = $4 AND gate_state = $5
-  AND channel_id = $6 AND root_ts = $7 AND delivery_invalidated_at IS NULL
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, park_suppressed_at, question_digest
-`
-
-type SetSlackRunGateIfParams struct {
-	GateTs            pgtype.Text `json:"gate_ts"`
-	GateState         pgtype.Text `json:"gate_state"`
-	RunID             uuid.UUID   `json:"run_id"`
-	ExpectedGateTs    pgtype.Text `json:"expected_gate_ts"`
-	ExpectedGateState pgtype.Text `json:"expected_gate_state"`
-	ChannelID         string      `json:"channel_id"`
-	RootTs            string      `json:"root_ts"`
-}
-
-// Compare-and-swap gate-anchor write (PRD #41 Decision 10c): update ONLY when the
-// anchor still shows the expected gate_ts + gate_state the caller read. Exactly one
-// concurrent caller wins (RETURNING a row); losers match nothing and get no row, so
-// they back off. gate_generation is preserved (as by ClearSlackRunGateIf). Used by the
-// replier to make a revise-feedback reply a single-winner accept even though the run
-// stays awaiting_approval (so a plain status guard cannot dedupe two replies).
-// FENCED (PRD #4845): the CAS additionally requires the caller's anchor and a live delivery.
-func (q *Queries) SetSlackRunGateIf(ctx context.Context, arg SetSlackRunGateIfParams) (SlackRunMessage, error) {
-	row := q.db.QueryRow(ctx, setSlackRunGateIf,
-		arg.GateTs,
-		arg.GateState,
-		arg.RunID,
-		arg.ExpectedGateTs,
-		arg.ExpectedGateState,
-		arg.ChannelID,
-		arg.RootTs,
-	)
-	var i SlackRunMessage
-	err := row.Scan(
-		&i.RunID,
-		&i.ChannelID,
-		&i.RootTs,
-		&i.GateTs,
-		&i.GateState,
-		&i.UpdatedAt,
-		&i.GateGeneration,
-		&i.QuestionID,
-		&i.QuestionTs,
-		&i.MilestonesNotifiedCompleted,
-		&i.StatusTs,
-		&i.LimitPausedAt,
-		&i.ParkKind,
-		&i.GateRevision,
-		&i.GateClaimKind,
-		&i.GateClaimPriorState,
-		&i.GateClaimedAt,
-		&i.GateClaimID,
-		&i.GateDecidedRevision,
-		&i.CardFingerprint,
-		&i.CardSeq,
-		&i.CardRenderedStatus,
-		&i.CardCheckedAt,
-		&i.CardFinalAt,
-		&i.DeliveryInvalidatedAt,
-		&i.GateClosePending,
-		&i.ParkSuppressedAt,
-		&i.QuestionDigest,
-	)
-	return i, err
-}
-
 const setSlackRunLimitPause = `-- name: SetSlackRunLimitPause :one
 UPDATE slack_run_messages
 SET limit_paused_at = $1, park_kind = $2, updated_at = now()
@@ -2666,9 +2597,9 @@ type SwapSlackRunAnchorParams struct {
 // milestones_notified_completed, limit_paused_at, park_kind, park_suppressed_at (PRD #4849) and status_ts,
 // and gate_decided_revision (a decision already recorded for a gate revision must survive the move, so the replacement
 // anchor never re-opens it). answer_submission_receipts is a separate table keyed by run and
-// question and is never touched. gate_state is reset whatever it held (open, the legacy
-// revise_pending and reject_pending); a held claim ('submitting') REFUSES the swap (no row): the
-// caller reconciles the claim first so a committed verdict is settled, not discarded.
+// question and is never touched. gate_state is reset whatever it held; a held claim
+// ('submitting') REFUSES the swap (no row): the caller reconciles the claim first so a
+// committed verdict is settled, not discarded.
 func (q *Queries) SwapSlackRunAnchor(ctx context.Context, arg SwapSlackRunAnchorParams) (SlackRunMessage, error) {
 	row := q.db.QueryRow(ctx, swapSlackRunAnchor,
 		arg.NewChannelID,

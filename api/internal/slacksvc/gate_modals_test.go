@@ -222,6 +222,28 @@ func TestGateModalRejectReasonBlankIsValid(t *testing.T) {
 	assertNoLegacyGateVerdict(t, e.sub)
 }
 
+// A reasoned rejection reaches the worker only: the card closes as rejected without the reason,
+// and no notice echoes it back to Slack.
+func TestGateModalRejectReasonIsNotEchoedOnTheCard(t *testing.T) {
+	e := newModalEnv(t, openGateAnchor)
+	const reason = "wrong approach, use pgx"
+	resp := e.submit(CallbackReject, e.open(t), rejectValues(reason))
+	if !resp.isEmpty() || len(e.cl.submits) != 1 || e.cl.submits[0].Kind != GateClaimReject || e.cl.submits[0].Body != reason {
+		t.Fatalf("the reasoned reject must be submitted with its reason: resp=%+v submits=%+v", resp, e.cl.submits)
+	}
+	if len(e.fp.updateBlocks) != 1 || !strings.Contains(e.fp.updateBlocks[0].sectionText, "rejected") {
+		t.Fatalf("the card closes as rejected: %+v", e.fp.updateBlocks)
+	}
+	if c := e.fp.updateBlocks[0]; strings.Contains(c.sectionText+c.fallback, "wrong approach") {
+		t.Fatalf("the rejection reason must NOT be echoed on the card: %+v", c)
+	}
+	for _, n := range e.fp.ephemerals {
+		if strings.Contains(n.text, "wrong approach") {
+			t.Fatalf("the rejection reason must NOT be echoed in a notice: %+v", e.fp.ephemerals)
+		}
+	}
+}
+
 func TestGateModalReasonIsScrubbed(t *testing.T) {
 	e := newModalEnv(t, openGateAnchor)
 	token := "ghp_" + strings.Repeat("B", 36)
@@ -318,44 +340,6 @@ func TestGateModalVersusApprove(t *testing.T) {
 	})
 }
 
-// Direct Reject versus the Reject modal: one reject only.
-func TestGateModalVersusDirectReject(t *testing.T) {
-	e := newModalEnv(t, openGateAnchor)
-	meta := e.open(t)
-	e.cl.beforeSubmit = func(*fakeClaimer, GateSubmitRequest) {
-		e.cl.beforeSubmit = nil
-		e.press(ActionGateRejectNoReason)
-	}
-	resp := e.submit(CallbackReject, meta, rejectValues("because"))
-	if !resp.isEmpty() || len(e.cl.submits) != 1 || e.cl.submits[0].Body != "because" {
-		t.Fatalf("exactly one reject: resp=%+v submits=%+v", resp, e.cl.submits)
-	}
-}
-
-// Legacy reply versus modal: the legacy reply's claim fences the modal on a legacy-pending card
-// and the modal (claiming from {open}) cannot take a pending gate at all.
-func TestGateModalVersusLegacyReply(t *testing.T) {
-	e := newModalEnv(t, pendingAnchorAt("gts", gateStateRevisePending))
-	rs := &fakeReplierStore{user: e.user, cl: e.cl}
-	r := NewReplier(rs, e.sub, e.fp, nil)
-	// A modal opened before the deploy flipped the card, then submitted against a legacy
-	// revise_pending anchor: claims {open} only.
-	resp := e.submit(CallbackRevise, e.open(t), reviseValues("modal feedback", ""))
-	wantFieldError(t, resp, "feedback", gateReviseReplyText)
-	r.HandleMessage(context.Background(), reply("reply feedback"))
-	if len(e.cl.submits) != 1 || e.cl.submits[0].Body != "reply feedback" {
-		t.Fatalf("only the legacy reply lands: %+v", e.cl.submits)
-	}
-}
-
-func pendingAnchorAt(ts, state string) func(uuid.UUID) store.SlackRunMessage {
-	return func(id uuid.UUID) store.SlackRunMessage {
-		a := anchorRow(id, state)
-		a.GateTs = pgtype.Text{String: ts, Valid: true}
-		return a
-	}
-}
-
 // The revision cap releases the claim and edits the card with the exact existing copy; the
 // modal shows the limit as the field error.
 func TestGateModalCapReached(t *testing.T) {
@@ -368,6 +352,37 @@ func TestGateModalCapReached(t *testing.T) {
 	}
 	if len(e.fp.updateBlocks) != 1 || e.fp.updateBlocks[0].sectionText != "🔁 Revision limit reached — approve or reject this plan in uzi." {
 		t.Fatalf("the card carries the exact cap copy: %+v", e.fp.updateBlocks)
+	}
+}
+
+// The cap refusal's restore found the claim already gone (reconciliation restored it, or another
+// actor did, before this writer's own restore ran), so the restore wrote nothing. The card is
+// then edited by nobody here: a writer whose restore did not write must not touch a card another
+// actor now owns, even when the fresh anchor would still pass the still-open edit check. The
+// field error is the same one a restore that wrote shows.
+func TestGateModalCapRestoreNotWrittenMakesNoEdit(t *testing.T) {
+	e := newModalEnv(t, openGateAnchor)
+	e.cl.submitErr = notWritten(ErrReviseCapReached)
+	e.cl.afterSubmit = func(c *fakeClaimer, _ GateSubmitRequest) {
+		// Before this writer reached its own restore, the claim was released by someone else:
+		// the anchor is back at the same gate, open and holding no claim. c.mutate leaves the
+		// restore counter alone, so a restore that writes can only be this writer's.
+		c.mutate(func(a *store.SlackRunMessage) {
+			a.GateState = pgtype.Text{String: gateStateOpen, Valid: true}
+			a.GateClaimKind, a.GateClaimPriorState = pgtype.Text{}, pgtype.Text{}
+			a.GateClaimedAt, a.GateClaimID = pgtype.Timestamptz{}, pgtype.UUID{}
+		})
+	}
+	resp := e.submit(CallbackRevise, e.open(t), reviseValues("once more", ""))
+	wantFieldError(t, resp, "feedback", "You've hit the plan-revision limit for this run — approve or reject the current plan instead.")
+	if e.cl.restored != 0 {
+		t.Fatalf("the writer's restore must not have written (the claim was already gone): restored=%d", e.cl.restored)
+	}
+	if a := e.cl.Anchor(); a.GateTs.String != "gts" || a.GateState.String != gateStateOpen || a.GateClaimID.Valid {
+		t.Fatalf("the anchor must be left open and unclaimed at the same gate: %+v", a)
+	}
+	if len(e.fp.updateBlocks) != 0 {
+		t.Fatalf("a restore that did not write must edit nothing: %+v", e.fp.updateBlocks)
 	}
 }
 
@@ -499,33 +514,16 @@ func TestGateModalLegacyRevisionZeroLeadsToClaimableNextCard(t *testing.T) {
 	}
 }
 
-// A legacy press and a laned press race: the legacy revise reply holds the claim while a press on
-// the same card sees "A decision is being sent".
-func TestLegacyReviseReplyVersusPress(t *testing.T) {
-	e := newModalEnv(t, pendingAnchorAt("gts", gateStateRevisePending))
-	rs := &fakeReplierStore{user: e.user, cl: e.cl}
-	r := NewReplier(rs, e.sub, e.fp, nil)
-	e.cl.beforeSubmit = func(*fakeClaimer, GateSubmitRequest) {
-		e.cl.beforeSubmit = nil
-		e.press(ActionGateRejectNoReason)
-	}
-	r.HandleMessage(context.Background(), reply("fb"))
-	if len(e.cl.submits) != 1 || len(e.fp.ephemerals) != 1 || e.fp.ephemerals[0].text != gateSendingText {
-		t.Fatalf("the press must see a decision being sent: submits=%d eph=%+v", len(e.cl.submits), e.fp.ephemerals)
-	}
-}
-
 // The unified-path check: every Slack gate verdict reaches the service through SubmitClaimedGate
 // with a non-zero claim id, and none through SubmitInput or SubmitApproval.
 func TestEveryGateVerdictUsesClaimedWrite(t *testing.T) {
 	type step func(e *modalEnv, meta string)
 	steps := map[string]step{
-		"approve":         func(e *modalEnv, _ string) { e.press(ActionGateApprove) },
-		"approve repo":    func(e *modalEnv, _ string) { e.press(ActionGateApproveRepo) },
-		"approve own":     func(e *modalEnv, _ string) { e.press(ActionGateApproveOwn) },
-		"reject noreason": func(e *modalEnv, _ string) { e.press(ActionGateRejectNoReason) },
-		"revise modal":    func(e *modalEnv, meta string) { e.submit(CallbackRevise, meta, reviseValues("x", "")) },
-		"reject modal":    func(e *modalEnv, meta string) { e.submit(CallbackReject, meta, rejectValues("x")) },
+		"approve":      func(e *modalEnv, _ string) { e.press(ActionGateApprove) },
+		"approve repo": func(e *modalEnv, _ string) { e.press(ActionGateApproveRepo) },
+		"approve own":  func(e *modalEnv, _ string) { e.press(ActionGateApproveOwn) },
+		"revise modal": func(e *modalEnv, meta string) { e.submit(CallbackRevise, meta, reviseValues("x", "")) },
+		"reject modal": func(e *modalEnv, meta string) { e.submit(CallbackReject, meta, rejectValues("x")) },
 	}
 	for name, run := range steps {
 		t.Run(name, func(t *testing.T) {
@@ -533,16 +531,6 @@ func TestEveryGateVerdictUsesClaimedWrite(t *testing.T) {
 			run(e, e.open(t))
 			if len(e.cl.submits) != 1 || e.cl.submits[0].ClaimID == uuid.Nil {
 				t.Fatalf("exactly one claimed write with a claim id: %+v", e.cl.submits)
-			}
-			assertNoLegacyGateVerdict(t, e.sub)
-		})
-	}
-	for _, state := range []string{gateStateRevisePending, gateStateRejectPending} {
-		t.Run("legacy reply "+state, func(t *testing.T) {
-			e := newReplierEnv(t, pendingAnchor(state))
-			e.say("x")
-			if len(e.cl.submits) != 1 || e.cl.submits[0].ClaimID == uuid.Nil {
-				t.Fatalf("exactly one claimed write: %+v", e.cl.submits)
 			}
 			assertNoLegacyGateVerdict(t, e.sub)
 		})
