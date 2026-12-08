@@ -360,7 +360,9 @@ type rootRecord struct {
 	ambiguous     bool
 }
 
-// gateCloseWakePrefix keys the WakeAt that retries a gate close; its wake marks at decision priority.
+// gateCloseWakePrefix keys the WakeAt that retries a gate close; its wake marks at decision priority
+// and also offers the run's reconcile directly (promoteWakes), so the close does not wait on a card
+// pass whose root edit fails.
 const gateCloseWakePrefix = "gate-close@"
 
 type wakeKey struct {
@@ -428,6 +430,10 @@ type cardWriter struct {
 	// sweepAt is when the next reconcile sweep is due (zero: at once). Touched only by run.
 	sweepAt time.Time
 
+	// signalHook, when non-nil, is called at the start of signal. Test-only (nil in production); a
+	// test sets it only while no other goroutine calls signal.
+	signalHook func()
+
 	wake       chan struct{}
 	noPlan     atomic.Bool
 	noPlanOnce sync.Once
@@ -456,6 +462,9 @@ func newCardWriter(n *Notifier) *cardWriter {
 }
 
 func (w *cardWriter) signal() {
+	if w.signalHook != nil {
+		w.signalHook()
+	}
 	select {
 	case w.wake <- struct{}{}:
 	default: // a full channel is fine: the dirty set holds the mark
@@ -520,13 +529,19 @@ func (w *cardWriter) markForcedLocked(runID uuid.UUID, prio Priority) bool {
 
 // markNow is mark that also makes an existing entry due at once: a retry waiting out the
 // undeliverable memo must not outlast the link confirmation that lifted it.
+//
+// The mark and the clearing of the backoff share one critical section, so the writer the signal
+// wakes never sees the entry still backed off.
 func (w *cardWriter) markNow(runID uuid.UUID, prio Priority) {
-	w.mark(runID, prio)
 	w.mu.Lock()
-	if e := w.dirty[runID]; e != nil {
+	e := w.markLocked(runID, prio)
+	if e != nil {
 		e.notBefore, e.fails = time.Time{}, 0
 	}
 	w.mu.Unlock()
+	if e != nil {
+		w.signal()
+	}
 }
 
 // hold marks a run dirty at prio and keeps it from being served before at, even when it already
@@ -651,11 +666,19 @@ func (w *cardWriter) promoteWakes(now time.Time) (next time.Time) {
 	w.wakes = keep
 	w.mu.Unlock()
 	for _, k := range due {
-		prio := PriorityStatus
 		if strings.HasPrefix(k.key, gateCloseWakePrefix) {
-			prio = PriorityDecision // the close is a decision-priority edit: a status-starved budget must not strand it
+			// The close is a decision-priority edit: a status-starved budget must not strand it.
+			w.mark(k.run, PriorityDecision)
+			// A card pass whose root edit fails returns before the thread work that closes the gate,
+			// so the due wake also offers the reconcile directly. offerReconcile, not
+			// enqueueReconcile: a full queue must not fall back to a held mark, which would delay
+			// the Decision pass just marked.
+			if w.n != nil {
+				w.n.offerReconcile(k.run)
+			}
+			continue
 		}
-		w.mark(k.run, prio)
+		w.mark(k.run, PriorityStatus)
 	}
 	return next
 }
@@ -903,16 +926,20 @@ func (w *cardWriter) forgetLastWrite(runID uuid.UUID) {
 }
 
 // cardResult is how one run's pass ended: done, or retry at a time (zero with backoff: the
-// failure backoff). recorded is true only when the pass left the store's render record equal to
+// failure backoff). admission is set only when the retry time is the budget's next admission for
+// admitPrio, the priority the denied write was made at: finish drops that time when a stronger mark
+// landed mid-write. recorded is true only when the pass left the store's render record equal to
 // what Slack was just told or provably already shows: a successful RecordSlackCardRender (after an
 // edit, or after a proven skip of it) or a first root or replacement root recorded with its anchor.
 // A pass that only checked an unchanged fingerprint (RecordSlackCardCheck) records nothing, because
 // the stored fingerprint it matched may differ from what Slack shows.
 type cardResult struct {
-	retry    bool
-	at       time.Time
-	backoff  bool
-	recorded bool
+	retry     bool
+	at        time.Time
+	backoff   bool
+	recorded  bool
+	admission bool
+	admitPrio Priority
 }
 
 func cardFail() cardResult { return cardResult{retry: true, backoff: true} }
@@ -935,6 +962,8 @@ type cardPick struct {
 	seq   uint64
 }
 
+// BenchmarkCardWriterPick measures this scan's cost at live-run scales.
+//
 // pick selects the next due entry: highest priority, then the oldest last write. next is the
 // earliest time an entry not yet due becomes due. A pick advances pickSeq, so a refusal request made
 // while the pass runs carries a seq the pass's own seq does not exceed.
@@ -990,7 +1019,9 @@ func (w *cardWriter) pick(now time.Time) (p cardPick, found bool, next time.Time
 // that landed mid-write keeps the entry at its own strength, never at the served force's. Only a
 // retry exit keeps force as it was, so a permanently rejected edit keeps its force and retries at
 // the failure backoff, like any edit error. A non-retry exit drops the entry unless a mark landed
-// mid-write.
+// mid-write. A retry exit applies the result's time, except that an admission time (the budget
+// denied the pass at admitPrio) is dropped when a mark above admitPrio landed mid-write: the entry
+// then keeps the not-before markLocked left, which that priority raise cleared.
 func (w *cardWriter) finish(p cardPick, res cardResult, now time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -1016,9 +1047,16 @@ func (w *cardWriter) finish(p cardPick, res cardResult, now time.Time) {
 		}
 		return
 	}
+	// An admission time computed for the priority the pass served is stale once a stronger mark landed
+	// mid-write (pend above admitPrio): that mark cleared notBefore in markLocked, and re-applying the
+	// old time would push a pass the stronger priority may be admitted for out to it.
+	promoted := res.admission && e.pend > res.admitPrio
 	e.prio = max(e.prio, e.pend)
 	e.pend = 0
 	at := res.at
+	if promoted {
+		return
+	}
 	if res.backoff {
 		e.fails++
 		at = now.Add(backoffFor(e.fails))
@@ -1467,7 +1505,7 @@ func (n *Notifier) cardEditFailed(err error, prio Priority) cardResult {
 		return cardResult{retry: true, at: at}
 	case errors.Is(err, ErrSlackBudgetDenied):
 		if at := n.nextAdmission(prio); at.After(now) {
-			return cardResult{retry: true, at: at}
+			return cardResult{retry: true, at: at, admission: true, admitPrio: prio}
 		}
 		return cardFail()
 	}
@@ -1667,15 +1705,27 @@ func (n *Notifier) questionDigestStale(ctx context.Context, runID uuid.UUID, anc
 // enqueueReconcile queues a threadReconcile event for the drain without blocking, one per run
 // until the drain takes it.
 func (n *Notifier) enqueueReconcile(runID uuid.UUID) {
-	if _, queued := n.reconcileQueued.LoadOrStore(runID, struct{}{}); queued {
+	if n.offerReconcile(runID) {
 		return
+	}
+	n.logger.Warn("slack notifier: queue full, dropping a thread reconcile; the run is re-marked", "run", runID.String())
+	n.markCardAfter(runID, PriorityStatus, n.cards.now().Add(cardQueueRetry))
+}
+
+// offerReconcile queues a threadReconcile event for the drain without blocking, one per run until
+// the drain takes it. It reports whether the run's reconcile is queued: true when this call queued
+// it or one was already queued, false when the queue was full (the marker is then removed and
+// nothing else is done; enqueueReconcile adds a held re-mark).
+func (n *Notifier) offerReconcile(runID uuid.UUID) bool {
+	if _, queued := n.reconcileQueued.LoadOrStore(runID, struct{}{}); queued {
+		return true
 	}
 	select {
 	case n.ch <- stateEvent{runID: runID, reconcile: true}:
+		return true
 	default:
 		n.reconcileQueued.Delete(runID)
-		n.logger.Warn("slack notifier: queue full, dropping a thread reconcile; the run is re-marked", "run", runID.String())
-		n.markCardAfter(runID, PriorityStatus, n.cards.now().Add(cardQueueRetry))
+		return false
 	}
 }
 
