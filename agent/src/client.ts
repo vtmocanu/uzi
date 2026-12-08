@@ -163,6 +163,8 @@ import {
   type PhaseSwitchHoldOutcome,
   PHASE_SWITCH_HOLD_REASON,
   type FollowupFinalizeResult,
+  type PlanApprovalExpiryResult,
+  type TerminalOutcome,
   BASE_ATTESTATION_HOLD_REASON,
   REPO_AGENT_SOURCE_HOLD_REASON,
 } from "./protocol.js";
@@ -638,6 +640,26 @@ function foldFollowupFinalize(status: number, fields: {
   if (status === 409 && fields.applied === false &&
       (fields.reason === "followup_pending" || fields.reason === "cancel_pending" || fields.reason === "followup_finalize_refused"))
     return { kind: "refused", reason: fields.reason };
+  return { kind: "unconfirmed" };
+}
+
+/** Issue #5068: fold one `plan_approval_expired` reply into its typed result. Anything this does not
+ *  positively recognise is unconfirmed, never a guess in either direction. The terminal message
+ *  fence's own 409s (`messages_pending`, `gap_unrecoverable`) keep their reasons. */
+function foldPlanApprovalExpiry(status: number, fields: {
+  runId?: unknown; applied?: boolean; status?: string; reason?: string; staleClaim?: boolean;
+  planApprovalExpired?: boolean; terminalOutcome?: TerminalOutcome;
+}, runId: string): PlanApprovalExpiryResult {
+  if (fields.staleClaim === true) return { kind: "stale_claim" };
+  if (status === 200 && fields.runId === runId && fields.applied === true && fields.planApprovalExpired === true &&
+      fields.status === "cancelled" && fields.terminalOutcome === "plan_expiry")
+    return { kind: "applied" };
+  if (status === 409 && fields.applied === false &&
+      (fields.reason === "verdict_pending" || fields.reason === "owner_verdict" ||
+       fields.reason === "gate_changed" || fields.reason === "expiry_refused"))
+    return { kind: "refused", reason: fields.reason };
+  if (status === 409 && (fields.reason === "messages_pending" || fields.reason === "gap_unrecoverable"))
+    return { kind: "fence_miss", reason: fields.reason };
   return { kind: "unconfirmed" };
 }
 
@@ -1578,6 +1600,8 @@ const APPLY_REASON_MAX = 128;
 export const CLARIFICATION_REVISION_SETTLEMENT_FEATURE = "clarification_revision_settlement_v1";
 /** Issue #4479: the server accepts `followup_finalize` and echoes `followup_park_seq` on the park ACK. */
 export const FOLLOWUP_FINALIZE_ADMISSION_FEATURE = "followup_finalize_admission_v1";
+/** Issue #5068: the server accepts `plan_approval_expired` and answers cancelled runs with `terminal_outcome`. */
+export const PLAN_APPROVAL_EXPIRY_FEATURE = "plan_approval_expiry_v1";
 
 /** Issue #1324: the api accepts NEW publication intents and the typed publication-phase park. */
 const PUBLICATION_RESUME_FEATURE = "publication_resume_v1";
@@ -3577,6 +3601,29 @@ export class WorkerClient {
         throw error;
       }
     }
+    if (body.status === "plan_approval_expired") {
+      // Issue #5068: sent whole or not at all, like followup_finalize. Never stripped, downgraded or
+      // re-sent as another status; transport retries inside reportStateOnce reuse this exact body. An
+      // api that does not know it answers the generic 400, which propagates as a RequestError.
+      if (!this.hasFeature(PLAN_APPROVAL_EXPIRY_FEATURE) ||
+          !Number.isSafeInteger(body.claim_generation) || (body.claim_generation ?? 0) <= 0 ||
+          !Number.isSafeInteger(body.plan_approval_expiry?.gate_revision) || (body.plan_approval_expiry?.gate_revision ?? 0) <= 0 ||
+          !Number.isSafeInteger(body.messages_through_seq) || (body.messages_through_seq ?? -1) < 0)
+        throw new ReportPreconditionError("plan approval expiry requires the plan_approval_expiry_v1 feature, a positive claim_generation, a positive gate_revision and messages_through_seq");
+      const outbound: PlanCrossCheckStateRequest = Object.freeze(structuredClone(body));
+      // An earlier transport attempt inside this call may have reached the server and applied the
+      // expiry before its ACK was lost. A later attempt's definite answer (a rollback 400 from an old
+      // pod, any other HTTP refusal) then proves nothing about that earlier attempt, so it is rethrown
+      // as an uncertain outcome, which the runner stops on rather than reads as "nothing applied".
+      const evidence: StateAttemptEvidence = { ambiguous: false, refusals: 0 };
+      try {
+        return await this.reportStateOnce(runId, path, outbound, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+      } catch (error) {
+        if (evidence.refusedAfterAmbiguity || evidence.definiteAfterAmbiguity)
+          throw new Error("plan approval expiry outcome uncertain", { cause: error });
+        throw error;
+      }
+    }
     // Once a source fence is negotiated, never retry its write without that fence
     // on a rolled-back strict decoder. Initial older-API calls retain compatibility.
     if (hasRevisionSourceFields(body))
@@ -4098,6 +4145,9 @@ export class WorkerClient {
           if (body.status === "awaiting_followup" && res.status === 200 && fields.status === "awaiting_followup" &&
               fields.followupParkSeq !== undefined) ack.followupParkSeq = fields.followupParkSeq;
           if (body.status === "followup_finalize") ack.followupFinalize = foldFollowupFinalize(res.status, fields, runId);
+          // Issue #5068: the provenance of a cancelled run rides any ACK; the folded expiry reply only that report's.
+          if (fields.terminalOutcome !== undefined) ack.terminalOutcome = fields.terminalOutcome;
+          if (body.status === "plan_approval_expired") ack.planApprovalExpiry = foldPlanApprovalExpiry(res.status, fields, runId);
           // PRD #1795 M1 (decision 5): the revision an awaiting_approval report was answered with,
           // read like contractRevision off the same single-use body (top-level, beside `run`).
           if (fields.gateRevision !== undefined) ack.gateRevision = fields.gateRevision;
@@ -5043,7 +5093,7 @@ export class WorkerClient {
     )) as RecoverySettleResponse;
   }
 
-  async getInputs(runId: string, claimGeneration?: number, signal?: AbortSignal, maxResponseBytes?: number): Promise<{ inputs: UserInput[]; staleObservation?: true; terminalCancelled?: { run_id: string; generation: number }; credentialSwitch?: { generation: number; op_id?: string; target_secret_id?: string }; receipts?: boolean; nowSummary?: boolean }> {
+  async getInputs(runId: string, claimGeneration?: number, signal?: AbortSignal, maxResponseBytes?: number): Promise<{ inputs: UserInput[]; staleObservation?: true; terminalCancelled?: { run_id: string; generation: number }; terminalOutcome?: TerminalOutcome; credentialSwitch?: { generation: number; op_id?: string; target_secret_id?: string }; receipts?: boolean; nowSummary?: boolean }> {
     const query = claimGeneration !== undefined && claimGeneration > 0
       ? `?claim_generation=${encodeURIComponent(claimGeneration)}` : "";
     const epoch = this.inputObservationEpoch;
@@ -5063,7 +5113,10 @@ export class WorkerClient {
     // (steering.maybeTripCredentialSwitch); a legacy caller that reads only `.inputs` is unaffected.
     // Issue #1673: `receipts` is the server's per-reply declaration of receipt mode.
     // PRD #2603: `now_summary` is the run's effective Now-summary setting; absent ⇒ off.
-    return { inputs: res.inputs ?? [], ...(terminalCancelled ? { terminalCancelled } : {}), credentialSwitch: res.credential_switch ? credentialSwitchSignal(res.credential_switch) : undefined, receipts: res.receipts === true, nowSummary: res.now_summary === true };
+    // Issue #5068: the provenance of the control, only ever read beside a valid terminal_cancelled.
+    const terminalOutcome = terminalCancelled && (res.terminal_outcome === "plan_expiry" || res.terminal_outcome === "owner_cancel")
+      ? res.terminal_outcome : undefined;
+    return { inputs: res.inputs ?? [], ...(terminalCancelled ? { terminalCancelled } : {}), ...(terminalOutcome ? { terminalOutcome } : {}), credentialSwitch: res.credential_switch ? credentialSwitchSignal(res.credential_switch) : undefined, receipts: res.receipts === true, nowSummary: res.now_summary === true };
   }
 
   async ackInputs(runId: string, ids: number[], claimGeneration: number): Promise<InputReceipt> {
@@ -6973,6 +7026,8 @@ async function readBoundedBytes(res: Response, maxBytes: number, rejectOverflow 
 function parseOwnershipPublicationHold(raw: RunOwnershipResponse): RunOwnershipResponse {
   if (!isRecord(raw)) return raw;
   const out: RunOwnershipResponse = { ...raw };
+  // Issue #5068: only a literal true is plan_expiry evidence; any other shape is absent.
+  if (raw.plan_expired !== true) delete out.plan_expired;
   const text = (v: unknown): string | null | undefined =>
     v === null ? null : typeof v === "string" && v.length <= 256 ? v : undefined;
   for (const key of ["recovery_wait_cause", "recovery_wait_phase", "publication_hold_reason"] as const) {
@@ -7046,6 +7101,8 @@ export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
   clarificationSettled?: boolean;
   followupParkSeq?: number;
   followupFinalizeAdmitted?: boolean;
+  planApprovalExpired?: boolean;
+  terminalOutcome?: TerminalOutcome;
   gateRevision?: number;
   revisionInputId?: number;
   supersededRevisionInputIds?: number[];
@@ -7153,6 +7210,8 @@ export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
       clarificationSettled?: boolean;
       followupParkSeq?: number;
       followupFinalizeAdmitted?: boolean;
+      planApprovalExpired?: boolean;
+      terminalOutcome?: TerminalOutcome;
       gateRevision?: number;
       revisionInputId?: number;
       supersededRevisionInputIds?: number[];
@@ -7301,6 +7360,11 @@ export async function readRunAck(res: Response, maxAckBytes?: number): Promise<{
     // Issue #4479: the follow-up finalize admission disposition, and the park sequence echoed on an
     // awaiting_followup ACK. A positive safe integer only; anything else leaves it absent.
     if (parsed?.disposition === "followup_finalize_admitted") out.followupFinalizeAdmitted = true;
+    // Issue #5068: the plan-approval expiry disposition and the provenance of a cancelled run, both
+    // top-level beside `run`. An unrecognised provenance leaves the field absent (never plan_expiry).
+    if (parsed?.disposition === "plan_approval_expired") out.planApprovalExpired = true;
+    const outcome = (parsed as { terminal_outcome?: unknown } | null)?.terminal_outcome;
+    if (outcome === "plan_expiry" || outcome === "owner_cancel") out.terminalOutcome = outcome;
     const parkSeq = (parsed as { followup_park_seq?: unknown } | null)?.followup_park_seq;
     if (typeof parkSeq === "number" && Number.isSafeInteger(parkSeq) && parkSeq > 0) out.followupParkSeq = parkSeq;
     // PRD #1795 M1 (decision 5): the gate revision an awaiting_approval report was answered with. A

@@ -3193,3 +3193,101 @@ describe("SteeringChannel — in-place credential switch ops (#4201)", { timeout
     assert.equal(ch.checkpointAuthoritySignal().aborted, false);
   });
 });
+
+// Issue #5068: the reversible park the plan-approval expiry uses before it asks the server to cancel the run.
+describe("SteeringChannel.quiesce / resume (issue #5068)", () => {
+  const until = async (ready: () => boolean): Promise<void> => {
+    for (let i = 0; i < 200 && !ready(); i++) await tick(2);
+    assert.ok(ready(), "condition reached");
+  };
+
+  it("parks between ticks (no further GET) and resume rearms the loop", async () => {
+    let gets = 0;
+    const client = { getInputs: async () => { gets++; return { receipts: true, inputs: [] as UserInput[] }; } } as unknown as WorkerClient;
+    const ch = new SteeringChannel(client, "run-1", 1, nullLogger(), new AbortController());
+    ch.start();
+    await until(() => gets > 0);
+    await ch.quiesce();
+    const parkedAt = gets;
+    await tick(40);
+    assert.equal(gets, parkedAt, "no poll while parked");
+    ch.resume();
+    await until(() => gets > parkedAt);
+    await ch.stop();
+  });
+
+  it("waits for a held batch to finish its ACK, route and applied receipt before it resolves", async () => {
+    const row: UserInput = { id: 7, kind: "follow_up", body: "seven" };
+    let gets = 0;
+    let applied = 0;
+    let releaseAck!: () => void;
+    const ackGate = new Promise<void>((resolve) => { releaseAck = resolve; });
+    const client = {
+      getInputs: async () => { gets++; return { receipts: true, inputs: gets === 1 ? [row] : [] }; },
+      ackInputs: async () => { await ackGate; return { inputs: [row], active: true }; },
+      applyInputs: async () => { applied++; return { inputs: [row], active: true }; },
+    } as unknown as WorkerClient;
+    const ch = new SteeringChannel(client, "run-1", 1, nullLogger(), new AbortController());
+    ch.start();
+    await until(() => gets > 0);
+    let quiesced = false;
+    const parked = ch.quiesce().then(() => { quiesced = true; });
+    await tick(30);
+    assert.equal(quiesced, false, "the in-flight batch has not been ACKed yet");
+    releaseAck();
+    await parked;
+    assert.equal(applied, 1, "the applied receipt went out before the park");
+    assert.equal(ch.pullFollowUp()?.body, "seven", "the row was routed before the park");
+    await ch.stop();
+  });
+
+  it("a verdict routed during the final cycle is buffered, and takeBufferedGateEvent returns it", async () => {
+    const approve: UserInput = { id: 11, kind: "approve_plan", body: null };
+    let gets = 0;
+    let releaseGet!: () => void;
+    const getGate = new Promise<void>((resolve) => { releaseGet = resolve; });
+    const client = withReceipts({
+      getInputs: async () => { gets++; if (gets === 1) await getGate; return { inputs: gets === 1 ? [approve] : [] }; },
+    } as unknown as WorkerClient);
+    const ch = new SteeringChannel(client, "run-1", 1, nullLogger(), new AbortController());
+    ch.start();
+    await until(() => gets > 0);
+    const parked = ch.quiesce(); // requested while the GET that carries the approve is still in flight
+    releaseGet();
+    await parked;
+    const verdict = ch.takeBufferedGateEvent(ch.currentEpoch());
+    assert.equal(verdict?.kind, "approve");
+    ch.resume();
+    await ch.stop();
+  });
+
+  it("stop() ends a quiesced loop, and a quiesce on a stopped channel resolves at once", async () => {
+    const client = { getInputs: async () => ({ receipts: true, inputs: [] as UserInput[] }) } as unknown as WorkerClient;
+    const ch = new SteeringChannel(client, "run-1", 1, nullLogger(), new AbortController());
+    ch.start();
+    await ch.quiesce();
+    await ch.stop();
+    await ch.quiesce();
+  });
+
+  it("terminal_cancelled with terminal_outcome plan_expiry fences the flight without an owner-cancel observation", async () => {
+    for (const [outcome, expectCancel] of [["plan_expiry", false], ["owner_cancel", true], [undefined, true]] as const) {
+      let cancels = 0;
+      let expiries = 0;
+      const client = {
+        getInputs: async () => ({ receipts: true, inputs: [] as UserInput[],
+          terminalCancelled: { run_id: "run-1", generation: 5 }, ...(outcome === undefined ? {} : { terminalOutcome: outcome }) }),
+      } as unknown as WorkerClient;
+      const ch = new SteeringChannel(client, "run-1", 1, nullLogger(), new AbortController(), {
+        claimGeneration: 5, onCancel: () => { cancels++; }, onPlanExpiry: () => { expiries++; },
+      });
+      ch.start();
+      await until(() => ch.claimFence() !== undefined);
+      assert.equal(ch.claimFence(), "terminal_cancelled");
+      assert.equal(ch.isCancelled(), false, "a fence never marks the channel cancelled by itself");
+      assert.equal(cancels, expectCancel ? 1 : 0, `${String(outcome)}: owner-cancel observation`);
+      assert.equal(expiries, expectCancel ? 0 : 1, `${String(outcome)}: plan-expiry observation`);
+      await ch.stop();
+    }
+  });
+});

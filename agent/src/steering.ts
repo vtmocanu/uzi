@@ -79,7 +79,12 @@ export type PlanVerdict =
        * Consumers must adopt plan and milestones together; no local candidate fallback. */
       canonical: CanonicalPlanApproval;
     }
-  | { kind: "reject"; reason: string; sourceGateRevision?: number }
+  | { kind: "reject"; reason: string; sourceGateRevision?: number;
+      /** Issue #5068: set only by the worker's own plan-approval expiry once the server ended the run
+       *  `cancelled` (terminal_outcome plan_expiry). The reject is then a local unwind: the run's
+       *  terminal state is already persisted, so no terminal report follows. `gateRevision` is the
+       *  gate the expiry was applied against. */
+      expiry?: { gateRevision: number } }
   | { kind: "cancel" }
   | { kind: "revise"; automatic?: false; feedback: string; inputId?: number; sourceGateRevision?: number }
   | { kind: "revise"; automatic: true; feedback: string; round: number;
@@ -93,6 +98,10 @@ export type AnswerVerdict =
 export interface SteeringOptions {
   /** Observe authenticated cancellation before synchronous model/lifecycle abort listeners. */
   onCancel?: () => void;
+  /** Issue #5068: the server answered /inputs with terminal_cancelled whose terminal_outcome is
+   *  plan_expiry. Called instead of `onCancel`, so the runner records the server-driven provenance
+   *  without observing an owner cancellation. */
+  onPlanExpiry?: () => void;
   /** Injectable sleep so tests can drive the poll loop deterministically. */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** PRD #41: emit a short feed notice (as a worker `status` message) when a verdict
@@ -473,6 +482,12 @@ export type PriorOwnerHistory =
 export class SteeringChannel {
   private stopped = false;
   private loop: Promise<void> | undefined;
+  /** Issue #5068: quiesce() asks the poll loop to park between ticks. `parkedNow` is true while it is parked;
+   *  `parkWake` releases it (resume() or stop()); `quiesceWaiters` are the callers waiting for the park. */
+  private quiesceRequested = false;
+  private parkedNow = false;
+  private parkWake: (() => void) | undefined;
+  private readonly quiesceWaiters: (() => void)[] = [];
   private readonly followUps: { id: number; body: string }[] = [];
   /** Issue #1660: the run's operator constraints, oldest first: the follow-ups earlier claims
    *  consumed (seedOperatorConstraints, from GET /follow-ups, before start), then every
@@ -674,6 +689,13 @@ export class SteeringChannel {
     return this.legacyInputsSeen;
   }
 
+  /** Issue #5068: set once an inputs poll of this flight answered WITH the receipts marker. Together with
+   *  `!sawLegacyInputs()` it is the positive evidence that this claim negotiated input receipts. */
+  private receiptsSeen = false;
+  sawReceiptInputs(): boolean {
+    return this.receiptsSeen;
+  }
+
   /** Why this flight was fenced by a receipt (released | stale), or undefined. */
   claimFence(): string | undefined {
     return this.fence;
@@ -777,6 +799,7 @@ export class SteeringChannel {
     this.held = undefined;
     this.ready = undefined;
     this.stopped = true;
+    this.releaseQuiesce();
     this.abortLifecycle(err);
     for (const w of this.receiptWaiters.splice(0)) w.reject(err);
     this.rejectParkedWaiters(err);
@@ -784,8 +807,8 @@ export class SteeringChannel {
 
   /** End a fenced flight and route nothing more. Receipt waiters are released; runner state
    *  reports check the local fence on entry and again after receipt settlement. */
-  private endFencedFlight(reason: string): void {
-    this.log.warn("steering: input receipt claim is fenced; ending this flight", { run_id: this.runId, reason });
+  private endFencedFlight(reason: string, planExpiry = false): void {
+    this.log.warn("steering: input receipt claim is fenced; ending this flight", { run_id: this.runId, reason, ...(planExpiry ? { terminal_outcome: "plan_expiry" } : {}) });
     const signal = new ClaimFencedSignal(reason);
     this.fence = reason;
     this.revokeStop("fence", signal);
@@ -795,10 +818,13 @@ export class SteeringChannel {
     // A fenced flight owes nothing more: an APPLIED still in flight is let go with the rest.
     for (const w of this.receiptWaiters.splice(0)) w.resolve();
     this.stopped = true;
+    this.releaseQuiesce();
     try {
       // This exact server cancellation starts the same maintenance clock as an input cancel.
       // Install the fence first: observing cancellation grants no report or custody authority.
-      if (reason === "terminal_cancelled") this.onCancel?.();
+      // Issue #5068: a plan-expiry terminal is server-driven, not an owner cancel: the runner only
+      // records its provenance, and nothing here marks this channel cancelled.
+      if (reason === "terminal_cancelled") { if (planExpiry) this.onPlanExpiry?.(); else this.onCancel?.(); }
     } finally {
       try { this.abortCancel(signal); }
       finally {
@@ -1743,6 +1769,7 @@ export class SteeringChannel {
   private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly notify: ((text: string) => void) | undefined;
   private readonly onCancel: (() => void) | undefined;
+  private readonly onPlanExpiry: (() => void) | undefined;
   /** PRD #517 M3: clock the follow-up park's idle window measures against. */
   private readonly now: () => number;
   /** PRD #1247 M5b: the claim-lane generation this channel guards a credential switch against. */
@@ -1763,6 +1790,7 @@ export class SteeringChannel {
     this.sleepFn = opts.sleep ?? sleep;
     this.notify = opts.notify;
     this.onCancel = opts.onCancel;
+    this.onPlanExpiry = opts.onPlanExpiry;
     this.now = opts.now ?? Date.now;
     this.claimGeneration = opts.claimGeneration ?? 0;
     this.inclusions = new InclusionReporter(client, runId, this.claimGeneration, log);
@@ -2204,13 +2232,64 @@ export class SteeringChannel {
   /** Start the poll loop (idempotent). Runs until stop(). */
   start(): void {
     if (this.loop) return;
-    this.loop = this.pollLoop();
+    this.loop = this.pollLoop().finally(() => this.releaseQuiesce());
+  }
+
+  /**
+   * Issue #5068: park the poll loop between ticks and resolve once it is parked, i.e. once any in-flight held
+   * batch has finished its GET, ACK, route and applied receipt. It parks only with no batch held, so a verdict
+   * routed during the final cycle is buffered (takeBufferedGateEvent) when this resolves. Unlike stop() it is
+   * reversible: probeStop, the ready and discard lanes and the inclusion reporter stay alive, and resume()
+   * rearms the loop. Resolves at once for a channel whose loop is not running; throws the error that ended the
+   * flight (a claim fence or a given-up receipt), so the caller takes the existing stop route.
+   */
+  async quiesce(): Promise<void> {
+    if (this.flightEnded) throw this.flightEnded;
+    if (!this.loop || this.stopped) return;
+    this.quiesceRequested = true;
+    if (!this.parkedNow) await new Promise<void>((resolve) => { this.quiesceWaiters.push(resolve); });
+    if (this.flightEnded) throw this.flightEnded;
+  }
+
+  /** Issue #5068: rearm a loop parked by quiesce(). A no-op for a loop that is not parked or requested. */
+  resume(): void {
+    this.quiesceRequested = false;
+    const wake = this.parkWake;
+    this.parkWake = undefined;
+    wake?.();
+  }
+
+  /** Release every quiesce() caller and a parked loop: the loop is exiting or the channel is stopping. */
+  private releaseQuiesce(): void {
+    this.quiesceRequested = false;
+    const wake = this.parkWake;
+    this.parkWake = undefined;
+    wake?.();
+    for (const resolve of this.quiesceWaiters.splice(0)) resolve();
+  }
+
+  /** The loop's park point: only with no batch held, so a request waits out a held batch's receipts. */
+  private async parkIfQuiesced(): Promise<void> {
+    this.parkedNow = true;
+    try {
+      for (const resolve of this.quiesceWaiters.splice(0)) resolve();
+      await new Promise<void>((resolve) => { this.parkWake = resolve; });
+    } finally {
+      this.parkedNow = false;
+    }
+  }
+
+  /** Issue #5068: the gate event already buffered for `epoch`, taken exactly as a parked waiter would take it
+   *  (a sticky cancel, a revise, then an approve or reject), or undefined. Used once a quiesce settled. */
+  takeBufferedGateEvent(epoch: number): PlanVerdict | undefined {
+    return this.takeGateEvent(epoch);
   }
 
   /** Stop polling and await the loop's exit. */
   async stop(): Promise<void> {
     this.stopped = true;
     this.probeStop.abort();
+    this.releaseQuiesce();
     if (this.loop) await this.loop;
     // Issue #1604: a ready gate input gets its bounded stop attempts too; one still awaiting its
     // result (state i) stays unapplied for the next claim.
@@ -3244,6 +3323,9 @@ export class SteeringChannel {
 
   private async pollLoop(): Promise<void> {
     while (!this.stopped || this.held) {
+      // Issue #5068: the park point of quiesce(), between ticks and with no batch held.
+      // Not awaited unless a park was asked for, so an ordinary tick keeps its synchronous start.
+      if (this.quiesceRequested && !this.held && !this.stopped) { await this.parkIfQuiesced(); continue; }
       if (this.stopped && this.held) {
         // Stopping: an unrouted batch is simply left for the next claim; a routed one gets a
         // bounded number of applied attempts, never an unbounded wait on a failing API.
@@ -3269,17 +3351,18 @@ export class SteeringChannel {
           // Leave pending receipt settlement on its existing path above.
           if (this.shutdownCheckpoint) break;
           this.requestStage = "get";
-          const { inputs: read, staleObservation, terminalCancelled, credentialSwitch, receipts, nowSummary } = await this.client.getInputs(this.runId, this.claimGeneration);
+          const { inputs: read, staleObservation, terminalCancelled, terminalOutcome, credentialSwitch, receipts, nowSummary } = await this.client.getInputs(this.runId, this.claimGeneration);
           if (this.fence !== undefined || this.terminalLifecycle.signal.aborted) break;
           if (staleObservation) { await this.sleepFn(this.pollMs); continue; }
           if (terminalCancelled?.run_id === this.runId && Number.isSafeInteger(this.claimGeneration) && this.claimGeneration > 0 &&
             terminalCancelled.generation === this.claimGeneration) {
-            this.endFencedFlight("terminal_cancelled");
+            this.endFencedFlight("terminal_cancelled", terminalOutcome === "plan_expiry");
             break;
           }
           if (!validBatch(read)) throw new InvalidInputResponse("invalid input GET response");
           // PRD #2603: the newest poll's Now-summary setting; absent ⇒ off.
           this.nowSummary = nowSummary === true;
+          if (receipts) this.receiptsSeen = true;
           // Issue #1604: a plan-gate input awaiting its result stays unapplied, so every GET
           // returns it again; it is neither re-ACKed nor re-routed.
           const inputs = receipts ? read.filter((input) => !this.isGateReceiptId(input.id)) : read;
