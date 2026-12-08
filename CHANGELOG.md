@@ -950,6 +950,12 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Issue runs post a feed notice when new commit messages carry a closing keyword for the source issue ([#5042](https://github.com/vtmocanu/uzi/pull/5042), [#5051](https://github.com/vtmocanu/uzi/pull/5051)).**
   The worker reads the new commit messages before tick, iteration and milestone checkpoint publishes and posts one deduped line; it never holds the publish, and the publication-time guard still refuses a non-closing delivery whose history contains a closing directive.
 
+- **Evals can now spend an organization-funded Claude provider, for candidates and reviewers ([#4900](https://github.com/vtmocanu/uzi/pull/4900), [#5050](https://github.com/vtmocanu/uzi/pull/5050)).**
+  A granted user can name one as a Claude candidate's provider (or select it as their Claude source) and as a lead or cross reviewer's provider; access is checked again at confirm (which then refuses to start the eval), at each trial admission and claim, and before each grade, so a revoked grant, changed key or removed destination later fails the whole eval (reason `configuration_invalidated`) or skips the grade as `reviewer_unavailable`, without falling back to a vendor or personal key, and Codex evals cannot use an organization key. An image rollback needs the new drain-and-check procedure in docs/providers.md (the schema downgrade refuses while an organization-funded candidate or reviewer pin exists). Delivery contention with an admin write returns an organization-funded trial's claim to the queue; a later claim generation delivers the key at most once, under the original wall deadline and the usual access checks, and continued contention can release the claim again until the wall, so workers must advertise `eval_trial_reclaim_v1` as well as `eval_trial_v1` to claim one (until then such trials wait queued). An owner can end a trial run orphaned by an eval delete with `uzi run cancel <run-id>`. Re-registering a worker now closes orphaned eval trial claims in `claimed`, `running` or `limit_wait` as failed with `worker_lost` instead of refusing the registration.
+
+- **Admins can stage and test organization-funded Codex provider keys ([#5028](https://github.com/vtmocanu/uzi/pull/5028), [#5066](https://github.com/vtmocanu/uzi/pull/5066)).**
+  The admin Test uses OpenAI Responses with Bearer auth and refuses redirects. Codex recipient access stays closed during staging.
+
 ### Changed
 
 - **Routine dependency updates ([#5024](https://github.com/vtmocanu/uzi/pull/5024)).**
