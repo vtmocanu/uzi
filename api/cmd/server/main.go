@@ -527,10 +527,8 @@ func run() error {
 	// Request-changes buttons. It rides workersvc's ownership-checked claimed-gate
 	// write (via the gateSubmitter adapter, which keeps slacksvc free of a
 	// workersvc import) and reads run status itself for stale-click handling.
-	// One delivery verifier (PRD #4845) shared by the notifier, the gatekeeper, the gate modals, the
-	// card actions and the Home publisher wired below: every post and card edit aimed at the owner's
-	// run DM re-resolves that DM right before it is made, through one cache. An ephemeral reply to
-	// an interaction goes to the channel the interaction came from.
+	// One delivery verifier (PRD #4845), shared by the notifier, the gatekeeper, the gate modals, the
+	// card actions and the Home publisher wired below.
 	slackDelivery := slacksvc.NewDeliveryVerifier(q, slackPoster, slog.Default())
 	slackGate := slacksvc.NewGatekeeper(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
 	slackGate.SetDeliveryVerifier(slackDelivery)
