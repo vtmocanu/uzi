@@ -107,7 +107,7 @@ func TestWorkerRunInputsTerminalCancelled(t *testing.T) {
 						t.Fatal(err)
 					}
 					if state == "cancelled" {
-						if string(body["inputs"]) != "[]" || len(body) != 2 {
+						if string(body["inputs"]) != "[]" || len(body) != 3 || string(body["terminal_outcome"]) != `"owner_cancel"` {
 							t.Fatalf("body=%s", rec.Body.String())
 						}
 						var control map[string]json.RawMessage

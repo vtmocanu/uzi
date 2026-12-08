@@ -1186,6 +1186,11 @@ func (h *Handler) CreateRunInput(w http.ResponseWriter, r *http.Request) {
 				"reason":                "gate_revision_mismatch",
 				"current_gate_revision": mismatch.Current,
 			})
+		case errors.Is(err, workersvc.ErrPlanExpired), store.IsPlanExpired(err):
+			// Issue #5068: the plan approval expired and the run was cancelled before this verdict
+			// was written (the worker's plan_approval_expired terminal won the run row lock). Nothing
+			// was written; distinct from gate_revision_mismatch, which the client could refetch past.
+			httpx.ErrorReason(w, http.StatusConflict, workersvc.ErrPlanExpired.Error(), "plan_expired")
 		case errors.Is(err, workersvc.ErrApprovalMilestonesMoved):
 			// Issue #2680: an unbound approve kept racing a republished milestone list (or the run
 			// left the plan gate while it retried). Nothing was written; distinct from

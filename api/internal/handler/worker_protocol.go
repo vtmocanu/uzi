@@ -538,6 +538,17 @@ func protocolFeatures(activeSnapshotEnabled, heldPublicationEnabled, publication
 		// sends the report ONLY after seeing this token, because an older api 400s the unknown state
 		// and field.
 		{"followup_finalize_admission_v1"},
+		// Issue #5068: this api accepts {status:"plan_approval_expired", claim_generation,
+		// messages_through_seq, plan_approval_expiry:{gate_revision}} and decides the run's outcome
+		// in one typed transaction: applied (200, terminal_outcome "plan_expiry", the run ends
+		// 'cancelled' with stop_reason 'plan approval timed out') or a 409 {applied:false, reason}
+		// with reason gate_changed, owner_verdict, expiry_refused or verdict_pending (a stale claim
+		// keeps the stale_claim disposition). It also carries terminal_outcome (plan_expiry or
+		// owner_cancel) on the ACK of a report whose run ended cancelled and on the /inputs
+		// terminal_cancelled reply, and plan_expired on the ownership probe. Advertised
+		// UNCONDITIONALLY: a worker sends the report ONLY after seeing this token, because an older
+		// api 400s the unknown state and field.
+		{workersvc.PlanApprovalExpiryFeature},
 		// Issue #3607: this api accepts the compact provider policy hold report and the owner
 		// policy Resume. Advertised UNCONDITIONALLY; a worker negotiates the protocol by
 		// registering the same capability, and the claim SQL fences policy-held runs to workers
@@ -1664,6 +1675,21 @@ func (h *Handler) WorkerRunState(w http.ResponseWriter, r *http.Request) {
 			httpx.JSON(w, http.StatusConflict, ack)
 			return
 		}
+		// Issue #5068: a refused plan_approval_expired is a 409 {run, applied:false, reason}; the
+		// worker dispatches on the reason. A stale claim is not here: it keeps the stale_claim
+		// disposition below, and a messages_pending / gap_unrecoverable fence miss keeps its own
+		// answer.
+		if reason, ok := workersvc.PlanApprovalExpiryRefusalReason(err); ok {
+			ack, ackErr := h.workerStateAck(w, r, run)
+			if ackErr != nil {
+				httpx.Error(w, http.StatusInternalServerError, "semantic completion authority unavailable")
+				return
+			}
+			ack["applied"] = false
+			ack["reason"] = reason
+			httpx.JSON(w, http.StatusConflict, ack)
+			return
+		}
 		switch {
 		case errors.Is(err, workersvc.ErrMessagesPending):
 			// PRD #1391 Run B M3c (D3): the terminal fence refused a completed/failed report whose
@@ -1750,7 +1776,7 @@ func (h *Handler) WorkerRunState(w http.ResponseWriter, r *http.Request) {
 			// The service error text already reads "invalid run state: a job run never parks (<state>)".
 			httpx.Error(w, http.StatusBadRequest, err.Error())
 		case errors.Is(err, workersvc.ErrInvalidState):
-			httpx.Error(w, http.StatusBadRequest, "state must be one of running, awaiting_approval, awaiting_input, awaiting_followup, limit_wait, recovery_wait, paused, pause_failed, credential_switch, credential_switch_failed, credential_switch_held, credential_switch_hold_settled, credential_switch_uncertain, codex_switch_stopped, clarification_settled, followup_finalize, completed, failed")
+			httpx.Error(w, http.StatusBadRequest, "state must be one of running, awaiting_approval, awaiting_input, awaiting_followup, limit_wait, recovery_wait, paused, pause_failed, credential_switch, credential_switch_failed, credential_switch_held, credential_switch_hold_settled, credential_switch_uncertain, codex_switch_stopped, clarification_settled, followup_finalize, plan_approval_expired, completed, failed")
 		default:
 			slog.Error("worker run state", "error", err)
 			httpx.Error(w, http.StatusInternalServerError, "internal error")
@@ -1813,6 +1839,11 @@ func (h *Handler) WorkerRunState(w http.ResponseWriter, r *http.Request) {
 			// 409 as unconfirmed and retry forever.
 			ack["applied"] = false
 			ack["reason"] = workersvc.FollowupFinalizeReasonRefused
+		}
+		if req.State == "plan_approval_expired" {
+			// Issue #5068: defensive; the service answers every refusal with a typed error.
+			ack["applied"] = false
+			ack["reason"] = workersvc.PlanExpiryReasonRefused
 		}
 		if req.RequireRunning {
 			ack["applied"] = false
@@ -1890,6 +1921,11 @@ func (h *Handler) WorkerRunState(w http.ResponseWriter, r *http.Request) {
 		// worker's finalize and will not re-park on this claim. The worker keys on this.
 		ack["applied"] = true
 		ack["disposition"] = "followup_finalize_admitted"
+	case "plan_approval_expired":
+		// Issue #5068: the expiry applied (or replayed): the run is cancelled with
+		// terminal_outcome plan_expiry (set by workerStateAck from the run's plan_expired_at).
+		ack["applied"] = true
+		ack["disposition"] = "plan_approval_expired"
 	case "awaiting_followup":
 		// Issue #4479: the park sequence the worker echoes in its followup_finalize report. Only an
 		// applied park that left the run awaiting_followup carries it.
@@ -2016,6 +2052,11 @@ func (h *Handler) workerStateAck(w http.ResponseWriter, r *http.Request, run sto
 	dto := h.workerRunDTO(r.Context(), run)
 	dto.CompletionPending = pending
 	ack := map[string]any{"run": dto}
+	// Issue #5068: the provenance of a cancelled run, so a worker can tell the plan-approval expiry
+	// terminal from an owner cancel.
+	if outcome := workersvc.TerminalOutcomeFor(run); outcome != "" {
+		ack["terminal_outcome"] = outcome
+	}
 	if sig := workersvc.PendingCredentialSwitchSignal(run); sig != nil {
 		ack["credential_switch"] = sig
 	}
@@ -2064,6 +2105,8 @@ func (h *Handler) WorkerRunInputs(w http.ResponseWriter, r *http.Request) {
 	body := map[string]any{"inputs": inputs}
 	if res.TerminalCancelled != nil {
 		body["terminal_cancelled"] = res.TerminalCancelled
+		// Issue #5068: plan_expiry vs owner_cancel, beside (not inside) the stop-only signal.
+		body["terminal_outcome"] = res.TerminalOutcome
 	}
 	// PRD #1247 M5 (D3/D4, step 2): surface the held-state switch signal on EVERY inputs
 	// response — including an empty-inputs poll (the idle gate/question/follow-up waiters poll
@@ -2239,7 +2282,7 @@ func (h *Handler) WorkerRunOwnership(w http.ResponseWriter, r *http.Request) {
 	// cancel input; it carries no generation or status filter of its own, so the worker acts
 	// on it only with a claimed/running status, its own claim_generation and
 	// claim_released=false from this same body. Always present, false when unknown.
-	body := map[string]any{"status": own.Status, "claim_generation": own.ClaimGeneration, "inventory_guarded": guarded, "hold_reason": own.HoldReason, "claim_released": own.ClaimReleased, "gate_revision": own.GateRevision, "cancellation_requested": own.CancellationRequested}
+	body := map[string]any{"status": own.Status, "claim_generation": own.ClaimGeneration, "inventory_guarded": guarded, "hold_reason": own.HoldReason, "claim_released": own.ClaimReleased, "gate_revision": own.GateRevision, "cancellation_requested": own.CancellationRequested, "plan_expired": own.PlanExpired}
 	if own.RecoveryRetryNotBefore != nil || own.Status == "recovery_wait" {
 		body["recovery_retry_not_before"] = own.RecoveryRetryNotBefore
 	}

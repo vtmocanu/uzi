@@ -64,6 +64,7 @@ var freshResumeAllowlist = map[string]string{
 	"CancelRunServerSideWithPendingOutcome": "Cancel",
 	"CancelRunByWorker":                     "Cancel",
 	"CancelRunByWorkerSettlingCancel":       "Cancel",
+	"CancelRunByWorkerPlanExpiry":           "Cancel",
 	"CancelRunServerSideForTerminalTarget":  "Cancel",
 }
 

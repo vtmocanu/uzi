@@ -43,6 +43,7 @@ type stateRequestMinusGateRevision struct {
 	RegistrationEvidence        *workersvc.RegistrationEvidence        `json:"registration_evidence,omitempty"`
 	CheckpointPublication       *workersvc.CheckpointPublicationReport `json:"checkpoint_publication,omitempty"`
 	SourcePublication           *workersvc.SourcePublicationReport     `json:"source_publication,omitempty"`
+	PlanApprovalExpiry          *workersvc.PlanApprovalExpiry          `json:"plan_approval_expiry,omitempty"`
 	RegisterNonce               string                                 `json:"register_nonce,omitempty"`
 	MemoryEpisode               *int64                                 `json:"memory_episode,omitempty"`
 	GateCheckpointWitness       *apitypes.GateCheckpointWitness        `json:"gate_checkpoint_witness,omitempty"`

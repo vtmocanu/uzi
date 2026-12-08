@@ -2164,6 +2164,9 @@ func translateGateSubmitErr(err error) error {
 		// Issue #2680: the plan's milestones moved under the approve, so the card no longer shows
 		// the plan on screen: the same superseded notice as a revision mismatch.
 		return slacksvc.ErrGateRevisionMismatch
+	case errors.Is(err, workersvc.ErrPlanExpired):
+		// Issue #5068: the plan approval expired and the run was cancelled.
+		return slacksvc.ErrPlanExpired
 	case errors.Is(err, workersvc.ErrPlanRevisionPending):
 		return slacksvc.ErrPlanRevisionPending
 	case errors.Is(err, workersvc.ErrReviseCapReached):
@@ -2316,6 +2319,8 @@ func translateClaimedGateErr(err error) error {
 		return notWritten(slacksvc.ErrGateDeliveryInvalidated)
 	case errors.Is(err, workersvc.ErrPlanRevisionPending):
 		return notWritten(slacksvc.ErrPlanRevisionPending)
+	case errors.Is(err, workersvc.ErrPlanExpired):
+		return notWritten(slacksvc.ErrPlanExpired)
 	case errors.Is(err, workersvc.ErrReviseCapReached):
 		return notWritten(slacksvc.ErrReviseCapReached)
 	case errors.Is(err, workersvc.ErrInvalidSelection):
