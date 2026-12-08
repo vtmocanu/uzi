@@ -101,6 +101,30 @@ func TestCardDecisionMarkMidWriteBeatsTheTelemetryAdmissionTime(t *testing.T) {
 	}
 }
 
+// Boundary: only a strictly higher mark drops the admission time. A telemetry mark that lands while
+// a telemetry pass is denied by the budget leaves the run waiting for the telemetry admission time.
+func TestCardSamePriorityMarkMidWriteKeepsTheAdmissionTime(t *testing.T) {
+	e := newWriterCardEnv(t, "running")
+	e.steady("running")
+	p := &admissionRacePoster{cardPoster: e.fp, clk: e.clk, root: e.row().RootTs, err: ErrSlackBudgetDenied}
+	p.during = func() { e.n.cards.mark(e.id, PriorityTelemetry) }
+	e.n.poster = p
+	e.bumpNote("changed so the root needs an edit")
+	e.telemetry()
+	e.clk.advance(cardTelemetryFloor + time.Second)
+
+	if processed, _ := e.n.cards.pass(context.Background()); !processed {
+		t.Fatal("the telemetry pass must have been served")
+	}
+	if _, found, _ := e.n.cards.pick(e.clk.now()); found {
+		t.Fatal("a same-priority mark mid-write must not skip the budget's admission time")
+	}
+	e.clk.advance(10*time.Minute + time.Second)
+	if _, found, _ := e.n.cards.pick(e.clk.now()); !found {
+		t.Fatal("the run must be due once the admission time has passed")
+	}
+}
+
 // Control: a 429 defers every edit, a decision mark mid-write included.
 func TestCardRateLimitStillDefersADecisionMarkedMidWrite(t *testing.T) {
 	e := newWriterCardEnv(t, "running")

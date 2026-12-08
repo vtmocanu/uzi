@@ -962,11 +962,10 @@ type cardPick struct {
 	seq   uint64
 }
 
-// BenchmarkCardWriterPick measures this scan's cost at live-run scales.
-//
 // pick selects the next due entry: highest priority, then the oldest last write. next is the
 // earliest time an entry not yet due becomes due. A pick advances pickSeq, so a refusal request made
-// while the pass runs carries a seq the pass's own seq does not exceed.
+// while the pass runs carries a seq the pass's own seq does not exceed. The scan covers the whole
+// dirty set; BenchmarkCardWriterPick measures its cost at live-run scales.
 func (w *cardWriter) pick(now time.Time) (p cardPick, found bool, next time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()

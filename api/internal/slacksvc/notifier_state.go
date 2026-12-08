@@ -906,8 +906,9 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 // first recorded as gate_close_pending, fenced to this gate, then the edit is made at decision
 // priority and the gate cleared only after it landed. A denied, failed or rate-limited edit keeps
 // gate_ts and the pending flag, and the writer's thread check enqueues a threadReconcile event
-// that runs this again (a mark is also armed, and the due wake offers the reconcile directly, so a quiet run is retried too). Without the card
-// the gate is cleared first and the card edited only when the clear wrote (closeGateUncarded).
+// that runs this again (a mark is also armed, and the due wake offers the reconcile directly, so
+// a quiet run is retried too). Without the card the gate is cleared first and the card edited only
+// when the clear wrote (closeGateUncarded).
 //
 // The clear is bound to the gate this call closes (ts and generation), so a newer card stamped
 // meanwhile survives it. Both the pending mark and the clear are refused while a Slack gate claim
