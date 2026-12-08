@@ -3,7 +3,7 @@
 # admin-merge past the ruleset, then CONFIRM it merged and print the merge SHA for the
 # post-merge watch. The decision to merge is the caller's; this is only the mechanics.
 #
-# Usage: merge.sh OWNER/REPO PR [--expect-head SHA] [--expect-closes N[,N...]|none] [--method squash|merge] [--no-admin] [--no-delete-branch] [--no-rework-check] [--main-ci-gate] [--confirm-only]
+# Usage: merge.sh OWNER/REPO PR [--expect-head SHA] [--expect-closes N[,N...]|none] [--method squash|merge] [--no-admin] [--no-delete-branch] [--no-rework-check] [--main-ci-gate] [--tower-go] [--confirm-only]
 # OWNER/REPO also accepts a github.com/ or https://github.com/ prefix.
 #   --expect-head   reviewed full SHA or unique hex prefix (7+); resolve prefixes on the forge
 #                   before comparing; a different current head refuses (exit 8)
@@ -24,6 +24,8 @@
 #                   PR CI and gate the batch on main CI. Refuse known failed checks,
 #                   migration files, and recognized trust-boundary or exact-head CI markers.
 #                   The caller must verify eligibility. Every other merge guard still runs.
+#   --tower-go      the merge-lane owner (tower) explicitly granted GO for this merge: skip
+#                   the lane gate (exit 17) and print LANE=tower_go. Every other guard runs.
 #   --confirm-only  do NOT merge: the PR was already merged OUT OF BAND (e.g. the harness
 #                   classifier refused the in-script `gh pr merge --admin` and the user ran it
 #                   via a `!` line, so merge.sh's own confirm/trail block never executed).
@@ -39,6 +41,16 @@
 # landers so two admin merges do not land seconds apart and cancel each other's `main` CI
 # by concurrency; on MERGED the PR's claim is released so the shared list only shows live work,
 # while its trail survives until the post-merge CI result is appended and printed.
+#
+# Lane gate (vtmocanu/uzi into main only): re-checked under the merge lock, as the last step
+# before `gh pr merge`. Self-serve (LANE=self_serve) needs all of: the merge lock held; no
+# release-auto.yml run that is not completed; no `chore(release):` commit among main's last
+# 50 first-parent commits whose tag is missing on origin; the newest decisive (not cancelled,
+# skipped, stale or neutral) push run of ci.yml and kind-smoke.yml on main's tip, or its
+# nearest first-parent ancestor with one, did not fail (main still running is fine); no
+# migration or .github/workflows path in the PR. CI slots (ci-lane.sh) schedule PR CI and
+# are not checked. UZI_LANE_LOG=<file> appends one line per merge:
+#   <UTC time> MERGED #<PR> <merge sha> lane=self_serve|tower_go by=<session>
 #
 # Exit codes:
 #   0  merged — prints MERGE_SHA=<sha>; next: watch-run-ci.sh --repo <repo> --sha <sha> --follow ...
@@ -104,6 +116,10 @@
 #      first (`gh pr edit N --base main`). An unreadable PR list also refuses (exit 2).
 #      --no-delete-branch skips the check only when the repository's automatic head-branch
 #      deletion (delete_branch_on_merge) reads false; on or unreadable, it still runs.
+#  17  LANE=ask_tower reason=<reason>: the lane gate refused self-serve. Send the tower
+#      MERGE?, then re-run with --tower-go after its GO. Reasons: no_merge_lock,
+#      release_auto_active, release_tag_pending, main_ci_red, main_ci_unknown,
+#      lane_paths, or <check>_unreadable (fail closed).
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -120,7 +136,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/ci-fix.sh
 . "$HERE/lib/ci-fix.sh"
 
-REPO=""; PR=""; EXPECT=""; EXPECT_CLOSES=""; METHOD="squash"; ADMIN=1; DELETE=1; REWORK_CHECK=1; CONFIRM_ONLY=0; MAIN_CI_GATE=0
+REPO=""; PR=""; EXPECT=""; EXPECT_CLOSES=""; METHOD="squash"; ADMIN=1; DELETE=1; REWORK_CHECK=1; CONFIRM_ONLY=0; MAIN_CI_GATE=0; TOWER_GO=0; LANE_MODE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --expect-head) EXPECT="${2:?}"; shift 2;;
@@ -131,6 +147,7 @@ while [ $# -gt 0 ]; do
     --no-delete-branch) DELETE=0; shift;;
     --no-rework-check) REWORK_CHECK=0; shift;;
     --main-ci-gate) MAIN_CI_GATE=1; shift;;
+    --tower-go) TOWER_GO=1; shift;;
     --confirm-only) CONFIRM_ONLY=1; shift;;
     -h|--help) awk 'NR>1 && /^# Coordination:/ {exit} NR>1' "$0"; exit 2;;
     -*) echo "unknown flag: $1" >&2; exit 2;;
@@ -175,6 +192,10 @@ report_merged() {  # $1 = merge commit sha; return 1 (write NOTHING) when the sh
   echo "MERGED #$PR"; echo "MERGE_SHA=$sha"
   "$HERE/trail.sh" "#$PR" "admin-merged ${sha:0:8}" 2>/dev/null || true
   "$HERE/claims.sh" release "#$PR" 2>/dev/null || true
+  if [ -n "$LANE_MODE" ] && [ -n "${UZI_LANE_LOG:-}" ]; then
+    printf '%s MERGED #%s %s lane=%s by=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$PR" "$sha" "$LANE_MODE" "${my_name:-?}" \
+      >> "$UZI_LANE_LOG" 2>/dev/null || echo "warning: cannot append to UZI_LANE_LOG=$UZI_LANE_LOG"
+  fi
   echo "next: watch-run-ci.sh --repo $REPO --sha $sha --follow --interval 60 --max-ticks 200"
 }
 
@@ -433,10 +454,15 @@ running_run_finishes() {  # $1 = run status, $2 = run workflow path
   return 0
 }
 
+# The release tag a `chore(release): vX.Y.Z[-rc.N]` subject or run title names; empty otherwise.
+release_tag_of() {
+  printf '%s' "$1" | sed -nE 's/^chore\(release\): (v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?)([^0-9A-Za-z.-].*)?$/\1/p'
+}
+
 release_run_unneeded() {  # $1 = run head sha, $2 = run title
   local sha=$1 title=$2 tag ref typ osha root out
   [ -n "$sha" ] || { echo "run has no head sha"; return 1; }
-  tag=$(printf '%s' "$title" | sed -nE 's/^chore\(release\): (v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?)([^0-9A-Za-z.-].*)?$/\1/p')
+  tag=$(release_tag_of "$title")
   [ -n "$tag" ] || { echo "title names no release tag"; return 1; }
   ref=$(gh api "repos/$REPO/git/ref/tags/$tag" 2>/dev/null) || { echo "tag $tag is not on origin (a cut still awaiting its CI) or unreadable"; return 1; }
   typ=$(printf '%s' "$ref" | jq -r '.object.type // empty' 2>/dev/null); osha=$(printf '%s' "$ref" | jq -r '.object.sha // empty' 2>/dev/null)
@@ -779,11 +805,78 @@ if [ "$guard_stacked" -eq 1 ]; then
     exit 16
   fi
 fi
+# ---- lane gate (vtmocanu/uzi into main): the last check before the merge -------------------
+# Runs under the merge lock, after every other guard, so a preflight result never stands in
+# for it. Any refusal or unreadable input prints one LANE=ask_tower line and exits 17.
+LANE_PATHS_RE='^(api/internal/store/migrations/|\.github/workflows/)'
+LANE_WORKFLOWS=(ci.yml kind-smoke.yml)
+LANE_WINDOW=50
+lane_refuse() { echo "LANE=ask_tower reason=$1"; exit 17; }
+lane_gate() {
+  local runs verdict log tag subj wf shas
+  [ -n "$LOCK" ] || lane_refuse no_merge_lock
+  # Migration renumbering and workflow edits stay tower-coordinated (old and new names).
+  verdict=$(printf '%s' "$migration_files" | jq -r --arg re "$LANE_PATHS_RE" '
+    if type != "array" or any(.[]; (.filename|type) != "string") then error("files") else . end
+    | if any(.[] | .filename, (.previous_filename // ""); test($re)) then "hit" else "clear" end' 2>/dev/null) \
+    || lane_refuse lane_paths_unreadable
+  [ "$verdict" = clear ] || lane_refuse lane_paths
+  # Release automation: any run of the newest page not completed (queued, running, waiting).
+  runs=$(gh api "repos/$REPO/actions/workflows/release-auto.yml/runs?per_page=50" 2>/dev/null) \
+    || lane_refuse release_auto_unreadable
+  verdict=$(printf '%s' "$runs" | jq -r '
+    if (.workflow_runs|type) != "array" or any(.workflow_runs[]; (.status|type) != "string") then error("runs") else . end
+    | if any(.workflow_runs[]; .status != "completed") then "active" else "idle" end' 2>/dev/null) \
+    || lane_refuse release_auto_unreadable
+  [ "$verdict" = idle ] || lane_refuse release_auto_active
+  # A release commit on main whose tag is not on origin yet: the cut still awaits CI and tagging.
+  git -C "$policy_root" fetch -q --no-tags origin +refs/heads/main:refs/remotes/origin/main 2>/dev/null \
+    || lane_refuse main_unreadable
+  log=$(git -C "$policy_root" log --first-parent -n "$LANE_WINDOW" --format='%H%x09%s' refs/remotes/origin/main 2>/dev/null) \
+    && [ -n "$log" ] || lane_refuse main_unreadable
+  tag=""
+  while IFS=$'\t' read -r _ subj; do
+    tag=$(release_tag_of "$subj"); [ -z "$tag" ] || break
+  done <<< "$log"
+  if [ -n "$tag" ]; then
+    gh api "repos/$REPO/git/ref/tags/$tag" 2>/dev/null | jq -r '.object.sha // empty' 2>/dev/null | grep -qE '^[0-9a-f]{40}$' \
+      || lane_refuse "release_tag_pending detail=$tag"
+  fi
+  # Main CI: per workflow, the newest decisive push run on the tip or its nearest first-parent
+  # ancestor that has one. Cancelled, skipped, stale and neutral are superseded, not red.
+  shas=$(printf '%s\n' "$log" | cut -f1 | jq -Rsc 'split("\n") | map(select(length > 0))') \
+    || lane_refuse main_unreadable
+  for wf in "${LANE_WORKFLOWS[@]}"; do
+    runs=$(gh api "repos/$REPO/actions/workflows/$wf/runs?branch=main&event=push&per_page=100" 2>/dev/null) \
+      || lane_refuse "main_ci_unreadable detail=$wf"
+    verdict=$(printf '%s' "$runs" | jq -r --argjson shas "$shas" '
+      if (.workflow_runs|type) != "array" or any(.workflow_runs[]; (.head_sha|type) != "string"
+           or (.status|type) != "string" or (.id|type) != "number") then error("runs") else . end
+      | [.workflow_runs[] | select(.status == "completed"
+           and ((.conclusion // "") | IN("cancelled", "skipped", "stale", "neutral", "") | not))] as $d
+      | (first($shas[] as $s | [$d[] | select(.head_sha == $s)] | select(length > 0) | max_by(.id)) // null)
+      | if . == null then "unknown" elif .conclusion == "success" then "green" else "red \(.head_sha[0:8])" end' 2>/dev/null) \
+      || lane_refuse "main_ci_unreadable detail=$wf"
+    case "$verdict" in
+      green) ;;
+      unknown) lane_refuse "main_ci_unknown detail=$wf" ;;
+      red\ *) lane_refuse "main_ci_red detail=$wf@${verdict#red }" ;;
+      *) lane_refuse "main_ci_unreadable detail=$wf" ;;
+    esac
+  done
+}
 # --match-head-commit makes GitHub itself refuse a push after preflight. Keep the writer
 # recheck last so the optional eligibility reads add no delay between it and the merge.
 helper_guard || exit "$?"
 if [ "$MAIN_CI_GATE" -eq 1 ]; then
   printf 'MAIN_CI_GATE: PR #%s at %s will use batch main CI; PR CI wait waived by user approval\n' "$PR" "$head"
+fi
+if [ "$REPO" = vtmocanu/uzi ] && [ "$base" = main ]; then
+  if [ "$TOWER_GO" -eq 1 ]; then
+    LANE_MODE=tower_go; echo "LANE=tower_go (lane gate skipped on the merge-lane owner's GO)"
+  else
+    lane_gate; LANE_MODE=self_serve; echo "LANE=self_serve"
+  fi
 fi
 cmd=(gh pr merge "$PR" --repo "$REPO" "--$METHOD" --match-head-commit "$head")
 [ "$DELETE" -eq 1 ] && cmd+=(--delete-branch)

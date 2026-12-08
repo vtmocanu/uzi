@@ -494,6 +494,10 @@ For a queued sweep issue without a run ID, use the watcher's `watch-issue.sh` at
    Exit 13 (`MIGRATION_COLLISION`): an added/renamed/copied migration is at or below the live base head: renumber with `land-prep.sh`, then get fresh exact-head CI and review. Unreadable PR files or base migrations: exit 2. The check shares takeover's parser; a base move outside the lander lock after the snapshot remains a race.
    Exit 14 (`ACTIVE_HELPER`): wait or cancel with terminal/custody verification. Exit 4: ownership unreadable. Neither permits out-of-band merge.
    Exit 15 (`CHANGELOG_FRAGMENTS_UNCITED`): 2+ added fragments, no headline cites the PR or a same-repo issue this merge closes; add `#PR` to one.
+   **Merge lane (`vtmocanu/uzi` main).** Do not send `MERGE?` first: run `merge.sh`. Its lane gate re-checks the lane under the merge lock, right before `gh pr merge`. On `LANE=self_serve` it merges; then send the merge-lane owner (tower) one line: `MERGED #N <merge sha>`.
+   Exit 17 (`LANE=ask_tower reason=<reason>`): send the tower `MERGE?` as before; after its GO, re-run with `--tower-go` (prints `LANE=tower_go`; every other guard still runs). Never pass `--tower-go` without that GO.
+   The gate refuses on: no merge lock, a `release-auto.yml` run not completed, a `chore(release):` commit on main whose tag is not on origin, a failed newest decisive `ci.yml`/`kind-smoke.yml` push run on main's tip or nearest ancestor with one (running is fine, cancelled is superseded), any migration or `.github/workflows/` path, or an unreadable input. CI slots are not checked.
+   Set `UZI_LANE_LOG=<file>` (machine-local, outside the checkout) to append one line per merge for the tower: `<UTC> MERGED #N <sha> lane=self_serve|tower_go by=<session>`.
    It refuses on a moved head, an active helper, red, pending or no passing required checks, a
    git conflict, or (exit 5) any unresolved thread, open code-scanning alert or
    unacknowledged comment, or (exit 10) a `chore(release):` commit's CI that a merge would still supersede on
