@@ -72,30 +72,31 @@ INSERT INTO agent_template_allocations (template_id, user_id, enabled)
 SELECT id, NULL, true FROM agent_templates WHERE name = @name AND scope <> 'user'
 ON CONFLICT DO NOTHING;
 
--- name: HasUnmappedClaimAgentTemplate :one
--- Same visibility, allocation, and shared-name precedence as ListClaimAgentTemplates.
--- A preview needs only the existence of a template whose model would fail the map.
--- Read one extra active, independently model-pinned template to detect overflow.
--- A preview only certifies a candidate when it considered the complete applicable roster.
-WITH chosen AS MATERIALIZED (
-    SELECT m.model FROM agent_templates t
+-- name: CheckPreviewProviderTemplates :many
+-- Bound the caller-visible template inputs before checking allocation and provider models.
+-- Overflow withholds preview eligibility; the actual claim reads the complete roster.
+WITH visible AS MATERIALIZED (
+    SELECT v.id, v.scope, v.name, v.model FROM agent_templates v
+    WHERE v.scope IN ('builtin', 'global') OR (v.scope = 'user' AND v.user_id = sqlc.arg(user_id))
+    LIMIT 257
+), allocated AS MATERIALIZED (
+    SELECT btrim(t.model, sqlc.arg(whitespace)::text) AS model
+    FROM visible t
     LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = sqlc.arg(user_id)
     LEFT JOIN agent_template_allocations g ON g.template_id = t.id AND g.user_id IS NULL
-    CROSS JOIN LATERAL (SELECT btrim(t.model, sqlc.arg(whitespace)::text) AS model) m
-    WHERE (t.scope IN ('builtin', 'global') OR (t.scope = 'user' AND t.user_id = sqlc.arg(user_id)))
-      AND CASE WHEN uo.template_id IS NOT NULL THEN uo.enabled ELSE COALESCE(g.enabled, false) END
+    WHERE CASE WHEN uo.template_id IS NOT NULL THEN uo.enabled ELSE COALESCE(g.enabled, false) END
       AND NOT (t.scope = 'user' AND EXISTS (
-          SELECT 1 FROM agent_templates s WHERE s.scope <> 'user' AND s.name = t.name
+          SELECT 1 FROM visible s WHERE s.scope <> 'user' AND s.name = t.name
       ))
-      AND m.model <> ''
-    LIMIT 257
 )
-SELECT
-    (SELECT count(*) > 256 FROM chosen)::boolean AS roster_overflow,
+SELECT candidate.id::uuid AS provider_id,
+    (SELECT count(*) > 256 FROM visible)::boolean AS roster_overflow,
     EXISTS (
-        SELECT 1 FROM chosen
-        WHERE NOT CASE WHEN model = ANY(sqlc.arg(aliases)::text[])
-            THEN model = ANY(sqlc.arg(mapped_aliases)::text[])
-            ELSE model = ANY(sqlc.arg(mapped_targets)::text[])
-        END
-    )::boolean AS unmapped;
+        SELECT 1 FROM allocated a
+        WHERE a.model <> ''
+          AND NOT CASE WHEN a.model = ANY(sqlc.arg(aliases)::text[])
+              THEN candidate.models ? a.model
+              ELSE EXISTS (SELECT 1 FROM jsonb_each(candidate.models) e WHERE e.value->>'model' = a.model)
+          END
+    )::boolean AS unmapped
+FROM jsonb_to_recordset(sqlc.arg(candidates)::jsonb) AS candidate(id uuid, models jsonb);

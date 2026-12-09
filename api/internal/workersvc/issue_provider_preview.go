@@ -2,6 +2,7 @@ package workersvc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -67,32 +68,57 @@ func (s *Service) PreviewIssueProviders(ctx context.Context, userID, repoID uuid
 		}
 	}
 	out.VendorOnly = choice.vendorOnly()
-	if choice.named() {
-		out.Refusal = s.checkIssueProviderCandidate(ctx, q, userID, choice.snapshot, model)
-		if out.Refusal != nil && !issueProviderPreviewRefused(out.Refusal) {
-			return out, out.Refusal
-		}
-		if out.Refusal == nil {
-			selected := issueProviderCandidate(choice.snapshot)
-			out.Selected = &selected
-		}
-	}
 	rows, err := q.ListVisibleProviders(ctx, userID)
 	if err != nil {
 		return out, err
 	}
+	profiles := make([]store.GetVisibleProviderForUseRow, 0, len(rows))
+	if choice.named() {
+		profiles = append(profiles, choice.snapshot)
+	}
 	for _, row := range rows {
+		if choice.named() && row.ID == choice.snapshot.ID {
+			continue // Use the same observed definition for selection and eligibility.
+		}
 		profile := store.GetVisibleProviderForUseRow(row)
-		if err := checkNamedIssueProvider(profile, explicit, capture, repo.ForgeProjectID, iid, tokenOverride); err != nil {
+		if checkNamedIssueProvider(profile, explicit, capture, repo.ForgeProjectID, iid, tokenOverride) == nil {
+			profiles = append(profiles, profile)
+		}
+	}
+	maps := make([]previewProviderMap, 0, len(profiles))
+	eligible := profiles[:0]
+	for _, profile := range profiles {
+		src, err := s.checkIssueProviderCandidate(ctx, q, userID, profile, model)
+		if err != nil {
+			if !issueProviderPreviewRefused(err) {
+				return out, err
+			}
+			if choice.named() && choice.snapshot.ID == profile.ID {
+				out.Refusal = err
+			}
 			continue
 		}
-		if err := s.checkIssueProviderCandidate(ctx, q, userID, profile, model); err != nil {
-			if issueProviderPreviewRefused(err) {
-				continue
-			}
-			return out, err
+		eligible = append(eligible, profile)
+		if src.Engine == string(HarnessClaude) {
+			maps = append(maps, previewProviderMap{ID: profile.ID, Models: src.ModelMap})
 		}
-		out.Candidates = append(out.Candidates, issueProviderCandidate(profile))
+	}
+	refusals, err := previewTemplateRefusals(ctx, q, userID, maps)
+	if err != nil {
+		return out, err
+	}
+	for _, profile := range eligible {
+		if err := refusals[profile.ID]; err != nil {
+			if choice.named() && choice.snapshot.ID == profile.ID {
+				out.Refusal = err
+			}
+			continue
+		}
+		candidate := issueProviderCandidate(profile)
+		if choice.named() && choice.snapshot.ID == profile.ID {
+			out.Selected = &candidate
+		}
+		out.Candidates = append(out.Candidates, candidate)
 	}
 	return out, nil
 }
@@ -131,43 +157,50 @@ func issueProviderPreviewRefused(err error) bool {
 		errors.Is(err, ErrProviderModelUnmapped) || errors.Is(err, ErrIssueProviderPreviewRosterTooLarge) || errors.As(err, &incompatible)
 }
 
-func (s *Service) checkIssueProviderCandidate(ctx context.Context, q *store.Queries, userID uuid.UUID, row store.GetVisibleProviderForUseRow, model *string) error {
+func (s *Service) checkIssueProviderCandidate(ctx context.Context, q *store.Queries, userID uuid.UUID, row store.GetVisibleProviderForUseRow, model *string) (providerSource, error) {
 	result := s.evaluateNamedIssueProvider(row)
 	if err := result.Err(); err != nil {
-		return err
+		return providerSource{}, err
 	}
 	engine := Harness(row.Engine)
 	if model != nil && !runOverrideModelHonorable(engine, *model) {
-		return &ModelIncompatibleError{Model: *model, Harness: engine}
+		return providerSource{}, &ModelIncompatibleError{Model: *model, Harness: engine}
 	}
 	run := store.Run{
 		UserID: userID, Kind: runkind.Issue, Model: pgconv.TextPtr(model),
 		ModelSource: pgconv.TextOrNull(string(runOverrideSource(model))),
 	}
-	return s.checkProviderModelsWithTemplates(ctx, q, run, result.Source, true)
+	return result.Source, s.checkProviderModelsWithTemplates(ctx, q, run, result.Source, true)
 }
 
-func hasUnmappedPreviewTemplate(ctx context.Context, q *store.Queries, userID uuid.UUID, models providers.ModelMap) error {
-	aliases := make([]string, 0, len(models))
-	targets := make([]string, 0, len(models))
-	for alias, entry := range models {
-		aliases = append(aliases, alias)
-		targets = append(targets, entry.Model)
+type previewProviderMap struct {
+	ID     uuid.UUID          `json:"id"`
+	Models providers.ModelMap `json:"models"`
+}
+
+func previewTemplateRefusals(ctx context.Context, q *store.Queries, userID uuid.UUID, candidates []previewProviderMap) (map[uuid.UUID]error, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(candidates)
+	if err != nil {
+		return nil, fmt.Errorf("provider model preview: maps: %w", err)
 	}
 	// Match the Unicode whitespace trimmed by strings.TrimSpace in modelMapped.
 	const whitespace = " \t\n\v\f\r\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
-	check, err := q.HasUnmappedClaimAgentTemplate(ctx, store.HasUnmappedClaimAgentTemplateParams{
-		UserID: pgconv.UUID(userID), Aliases: providers.ModelAliases, MappedAliases: aliases,
-		MappedTargets: targets, Whitespace: whitespace,
+	checks, err := q.CheckPreviewProviderTemplates(ctx, store.CheckPreviewProviderTemplatesParams{
+		UserID: pgconv.UUID(userID), Aliases: providers.ModelAliases, Candidates: encoded, Whitespace: whitespace,
 	})
 	if err != nil {
-		return fmt.Errorf("provider model preview: templates: %w", err)
+		return nil, fmt.Errorf("provider model preview: templates: %w", err)
 	}
-	if check.RosterOverflow {
-		return ErrIssueProviderPreviewRosterTooLarge
+	refusals := make(map[uuid.UUID]error)
+	for _, check := range checks {
+		if check.RosterOverflow {
+			refusals[check.ProviderID] = ErrIssueProviderPreviewRosterTooLarge
+		} else if check.Unmapped {
+			refusals[check.ProviderID] = ErrProviderModelUnmapped
+		}
 	}
-	if check.Unmapped {
-		return ErrProviderModelUnmapped
-	}
-	return nil
+	return refusals, nil
 }

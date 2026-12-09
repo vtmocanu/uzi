@@ -350,7 +350,7 @@ func (s *Service) PredictLead(ctx context.Context, userID uuid.UUID, harness Har
 	return s.predictLead(ctx, userID, harness, leadRunChoice{model: frozenModel}, overrideSubagent, review)
 }
 
-// PredictRunOverrideLead is PredictLead for a manual start that carries a start-time model and/or
+// PredictRunOverrideLead predicts the lead only for a manual start with a start-time model and/or
 // effort (PRD #3250): both are frozen onto the run with source run_override, so resolveLeadSettings
 // decides them exactly as a claim of that run would. A model the harness cannot run is not replaced:
 // the result carries Unhonorable. A nil argument is simply absent.
@@ -452,6 +452,10 @@ func (s *Service) predictLead(ctx context.Context, userID uuid.UUID, harness Har
 		out.Model, out.ModelSource = out.DefaultModel, out.DefaultModelSource
 	}
 
+	if choice.runOverride {
+		// The start preview does not display subagents or need their template bodies.
+		return out, nil
+	}
 	subs, err := s.predictSubagents(ctx, q, userID, harness, out.Model, overrideSubagent)
 	if err != nil {
 		return LeadPrediction{}, err

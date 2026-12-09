@@ -181,11 +181,18 @@ func TestIssueProviderPreviewRejectsOversizeRosterLiveDB(t *testing.T) {
 		}
 		return out
 	}
-	seed(1, 256)
+	var visible int
+	if err := fx.env.pool.QueryRow(fx.env.ctx, `SELECT count(*) FROM agent_templates
+		WHERE scope IN ('builtin','global') OR (scope='user' AND user_id=$1)`, fx.userID).Scan(&visible); err != nil {
+		t.Fatal(err)
+	}
+	seed(1, 256-visible)
 	if out := preview(); len(out.Candidates) != 1 || out.Selected == nil || out.Refusal != nil {
 		t.Fatalf("supported roster gave %+v", out)
 	}
-	seed(257, 257)
+	// Even an unallocated, unpinned template counts against the preview input bound.
+	fx.env.exec(`INSERT INTO agent_templates(name,description,prompt_body,scope,user_id)
+		VALUES ('provider-preview-overflow', 'd', 'body', 'user', $1)`, fx.userID)
 	if out := preview(); len(out.Candidates) != 0 || out.Selected != nil || !errors.Is(out.Refusal, ErrIssueProviderPreviewRosterTooLarge) {
 		t.Fatalf("oversize roster gave %+v", out)
 	}

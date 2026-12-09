@@ -12,6 +12,74 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const checkPreviewProviderTemplates = `-- name: CheckPreviewProviderTemplates :many
+WITH visible AS MATERIALIZED (
+    SELECT v.id, v.scope, v.name, v.model FROM agent_templates v
+    WHERE v.scope IN ('builtin', 'global') OR (v.scope = 'user' AND v.user_id = $3)
+    LIMIT 257
+), allocated AS MATERIALIZED (
+    SELECT btrim(t.model, $4::text) AS model
+    FROM visible t
+    LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = $3
+    LEFT JOIN agent_template_allocations g ON g.template_id = t.id AND g.user_id IS NULL
+    WHERE CASE WHEN uo.template_id IS NOT NULL THEN uo.enabled ELSE COALESCE(g.enabled, false) END
+      AND NOT (t.scope = 'user' AND EXISTS (
+          SELECT 1 FROM visible s WHERE s.scope <> 'user' AND s.name = t.name
+      ))
+)
+SELECT candidate.id::uuid AS provider_id,
+    (SELECT count(*) > 256 FROM visible)::boolean AS roster_overflow,
+    EXISTS (
+        SELECT 1 FROM allocated a
+        WHERE a.model <> ''
+          AND NOT CASE WHEN a.model = ANY($1::text[])
+              THEN candidate.models ? a.model
+              ELSE EXISTS (SELECT 1 FROM jsonb_each(candidate.models) e WHERE e.value->>'model' = a.model)
+          END
+    )::boolean AS unmapped
+FROM jsonb_to_recordset($2::jsonb) AS candidate(id uuid, models jsonb)
+`
+
+type CheckPreviewProviderTemplatesParams struct {
+	Aliases    []string    `json:"aliases"`
+	Candidates []byte      `json:"candidates"`
+	UserID     pgtype.UUID `json:"user_id"`
+	Whitespace string      `json:"whitespace"`
+}
+
+type CheckPreviewProviderTemplatesRow struct {
+	ProviderID     uuid.UUID `json:"provider_id"`
+	RosterOverflow bool      `json:"roster_overflow"`
+	Unmapped       bool      `json:"unmapped"`
+}
+
+// Bound the caller-visible template inputs before checking allocation and provider models.
+// Overflow withholds preview eligibility; the actual claim reads the complete roster.
+func (q *Queries) CheckPreviewProviderTemplates(ctx context.Context, arg CheckPreviewProviderTemplatesParams) ([]CheckPreviewProviderTemplatesRow, error) {
+	rows, err := q.db.Query(ctx, checkPreviewProviderTemplates,
+		arg.Aliases,
+		arg.Candidates,
+		arg.UserID,
+		arg.Whitespace,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CheckPreviewProviderTemplatesRow{}
+	for rows.Next() {
+		var i CheckPreviewProviderTemplatesRow
+		if err := rows.Scan(&i.ProviderID, &i.RosterOverflow, &i.Unmapped); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const deleteSharedTemplateAllocations = `-- name: DeleteSharedTemplateAllocations :exec
 DELETE FROM agent_template_allocations WHERE user_id IS NULL
 `
@@ -30,61 +98,6 @@ DELETE FROM agent_template_allocations WHERE user_id = $1
 func (q *Queries) DeleteUserTemplateAllocations(ctx context.Context, userID pgtype.UUID) error {
 	_, err := q.db.Exec(ctx, deleteUserTemplateAllocations, userID)
 	return err
-}
-
-const hasUnmappedClaimAgentTemplate = `-- name: HasUnmappedClaimAgentTemplate :one
-WITH chosen AS MATERIALIZED (
-    SELECT m.model FROM agent_templates t
-    LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = $4
-    LEFT JOIN agent_template_allocations g ON g.template_id = t.id AND g.user_id IS NULL
-    CROSS JOIN LATERAL (SELECT btrim(t.model, $5::text) AS model) m
-    WHERE (t.scope IN ('builtin', 'global') OR (t.scope = 'user' AND t.user_id = $4))
-      AND CASE WHEN uo.template_id IS NOT NULL THEN uo.enabled ELSE COALESCE(g.enabled, false) END
-      AND NOT (t.scope = 'user' AND EXISTS (
-          SELECT 1 FROM agent_templates s WHERE s.scope <> 'user' AND s.name = t.name
-      ))
-      AND m.model <> ''
-    LIMIT 257
-)
-SELECT
-    (SELECT count(*) > 256 FROM chosen)::boolean AS roster_overflow,
-    EXISTS (
-        SELECT 1 FROM chosen
-        WHERE NOT CASE WHEN model = ANY($1::text[])
-            THEN model = ANY($2::text[])
-            ELSE model = ANY($3::text[])
-        END
-    )::boolean AS unmapped
-`
-
-type HasUnmappedClaimAgentTemplateParams struct {
-	Aliases       []string    `json:"aliases"`
-	MappedAliases []string    `json:"mapped_aliases"`
-	MappedTargets []string    `json:"mapped_targets"`
-	UserID        pgtype.UUID `json:"user_id"`
-	Whitespace    string      `json:"whitespace"`
-}
-
-type HasUnmappedClaimAgentTemplateRow struct {
-	RosterOverflow bool `json:"roster_overflow"`
-	Unmapped       bool `json:"unmapped"`
-}
-
-// Same visibility, allocation, and shared-name precedence as ListClaimAgentTemplates.
-// A preview needs only the existence of a template whose model would fail the map.
-// Read one extra active, independently model-pinned template to detect overflow.
-// A preview only certifies a candidate when it considered the complete applicable roster.
-func (q *Queries) HasUnmappedClaimAgentTemplate(ctx context.Context, arg HasUnmappedClaimAgentTemplateParams) (HasUnmappedClaimAgentTemplateRow, error) {
-	row := q.db.QueryRow(ctx, hasUnmappedClaimAgentTemplate,
-		arg.Aliases,
-		arg.MappedAliases,
-		arg.MappedTargets,
-		arg.UserID,
-		arg.Whitespace,
-	)
-	var i HasUnmappedClaimAgentTemplateRow
-	err := row.Scan(&i.RosterOverflow, &i.Unmapped)
-	return i, err
 }
 
 const insertSharedTemplateAllocation = `-- name: InsertSharedTemplateAllocation :exec

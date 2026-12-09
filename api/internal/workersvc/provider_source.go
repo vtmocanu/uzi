@@ -620,7 +620,7 @@ func (s *Service) checkProviderModelsWithTemplates(ctx context.Context, q *store
 		return nil // a chat claim carries no agent templates
 	}
 	if preview {
-		return hasUnmappedPreviewTemplate(ctx, q, run.UserID, src.ModelMap)
+		return nil // Preview checks templates against all candidate maps in one bounded snapshot.
 	}
 	tmpls, err := q.ListClaimAgentTemplates(ctx, pgconv.UUID(run.UserID))
 	if err != nil {
