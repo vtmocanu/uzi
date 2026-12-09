@@ -128,6 +128,7 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 
 type Confirm = { kind: "retire" | "delete"; id: string } | null;
 type RecipientDirectory = { users: User[] | null | undefined; reload: () => Promise<void> };
+type AppliedProbe = { provider: AdminSharedProvider; result: ProviderProbe };
 
 // How a recipient write on one card finishes. A Claude card runs the page completion, which also
 // closes any open form. A Codex card (PRD #5028) keeps its M1 completion: it only shows the notice
@@ -159,12 +160,15 @@ export function AdminSharedProviders() {
     [],
     { fallback: "Failed to load the shared providers" },
   );
-  // Authoritative server answers to key writes, shown over the loaded list until a list load
-  // succeeds (a new `data`), so a failed refresh never leaves the pre-write state on screen.
-  const [applied, setApplied] = useState<Record<string, AdminSharedProvider>>({});
+  // Key writes return a full provider. Test returns only a probe, which belongs to the
+  // provider snapshot that was tested and must not replace its recipient fields.
+  const [applied, setApplied] = useState<Record<string, { provider?: AdminSharedProvider; probe?: AppliedProbe }>>({});
   useEffect(() => { setApplied({}); }, [data]);
-  const providers = (data?.providers ?? []).map((p) => applied[p.id] ?? p);
-  const apply = (p: AdminSharedProvider) => setApplied((prev) => ({ ...prev, [p.id]: p }));
+  const providers = (data?.providers ?? []).map((p) => applied[p.id]?.provider ?? p);
+  const apply = (provider: AdminSharedProvider) =>
+    setApplied((prev) => ({ ...prev, [provider.id]: { provider } }));
+  const applyProbe = (provider: AdminSharedProvider, result: ProviderProbe) =>
+    setApplied((prev) => ({ ...prev, [provider.id]: { ...prev[provider.id], probe: { provider, result } } }));
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<Confirm>(null);
@@ -275,6 +279,8 @@ export function AdminSharedProviders() {
                     ? { onDone: notifyAndReload, refreshFirstPage: true }
                     : { onDone: done, refreshFirstPage: false }}
                   onApply={apply}
+                  appliedProbe={applied[p.id]?.probe}
+                  onApplyProbe={applyProbe}
                   onStale={reload}
                   {...(usesRecipientDirectory(p) ? { directory: { users, reload: loadUsers } } : {})}
                 />
@@ -330,6 +336,8 @@ function ProviderCard({
   onDone,
   recipientWrites,
   onApply,
+  appliedProbe,
+  onApplyProbe,
   onStale,
   directory,
 }: {
@@ -342,6 +350,8 @@ function ProviderCard({
   onDone: (message: string) => Promise<void>;
   recipientWrites: RecipientWrites;
   onApply: (p: AdminSharedProvider) => void;
+  appliedProbe: AppliedProbe | undefined;
+  onApplyProbe: (p: AdminSharedProvider, probe: ProviderProbe) => void;
   onStale: () => Promise<void>;
 }) {
   const name = sanitizeLabel(p.name);
@@ -426,7 +436,15 @@ function ProviderCard({
 
       {p.credential_mode === "operator_key" && (
         <>
-          <OperatorKeyPanel provider={p} name={name} onDone={onDone} onApply={onApply} onStale={onStale} />
+          <OperatorKeyPanel
+            provider={p}
+            name={name}
+            onDone={onDone}
+            onApply={onApply}
+            probe={appliedProbe?.provider === p ? appliedProbe.result : undefined}
+            onApplyProbe={(result) => onApplyProbe(p, result)}
+            onStale={onStale}
+          />
           <RecipientsPanel provider={p} name={name} writes={recipientWrites} onStale={onStale} {...(directory && { directory })} />
         </>
       )}
@@ -527,12 +545,16 @@ function OperatorKeyPanel({
   name,
   onDone,
   onApply,
+  probe,
+  onApplyProbe,
   onStale,
 }: {
   provider: AdminSharedProvider;
   name: string;
   onDone: (message: string) => Promise<void>;
   onApply: (p: AdminSharedProvider) => void;
+  probe: ProviderProbe | undefined;
+  onApplyProbe: (probe: ProviderProbe) => void;
   onStale: () => Promise<void>;
 }) {
   const key = p.operator_key ?? { present: false, enabled: false };
@@ -547,9 +569,8 @@ function OperatorKeyPanel({
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const confirmRef = useRef<HTMLDivElement>(null);
   const inputId = useId();
-  // Only the server's result is ever shown: a Test reloads the list, and the server hides the
-  // stored result after a key write, a model-map edit or a retire.
-  const shownProbe = key.probe ?? null;
+  // A Test shows its server result until a key write or list reload supplies a newer provider.
+  const shownProbe = probe ?? key.probe ?? null;
   const testable = key.present && key.enabled && !p.retired;
 
   // Clicking Edit swaps this card for the edit form, which unmounts the panel while a key action
@@ -710,7 +731,7 @@ function OperatorKeyPanel({
                     const res = await api.adminTestOperatorKey(p.id);
                     warnFrom(res.key_shape_warning);
                     const probe = res.probe;
-                    if (mounted.current && probe) onApply({ ...p, operator_key: { ...key, probe } });
+                    if (mounted.current && probe) onApplyProbe(probe);
                     await onStale();
                   }, "Failed to test the organization key");
                 } finally {

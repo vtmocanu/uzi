@@ -1272,6 +1272,20 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
     expect(mockApi.adminSetProviderAllUsers).toHaveBeenCalledExactlyOnceWith("c1", true);
     expect(mockApi.adminListProviderGrants).toHaveBeenCalledTimes(2);
 
+    const probe = { auth_result: "ok" as const, tool_result: "passed" as const, probed_at: "2026-11-21T00:00:00Z" };
+    mockApi.adminTestOperatorKey.mockResolvedValueOnce({ probe });
+    mockApi.adminListSharedProviders.mockRejectedValueOnce(new Error("Provider list reload after Test failed"));
+    const testKey = screen.getByRole<HTMLButtonElement>("button", { name: "Test organization key for codex-org" });
+    fireEvent.click(testKey);
+    await waitFor(() => {
+      expect(testKey.disabled).toBe(false);
+      expect(screen.getByTestId("probe-results-c1").textContent).toMatch(/Authentication worked/);
+      expect(mockApi.adminListSharedProviders).toHaveBeenCalledTimes(3);
+    });
+    expect(screen.getByText("Failed to load the shared providers")).toBeTruthy();
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(cx.getByTestId("recipient-summary-c1").textContent).toMatch(/^All users have access\. 1 named grant is kept/);
+
     // The later successful list reload has the same counts as the initial list.
     // It still supersedes the write's summary and any older reply in flight.
     const pendingPage = deferred<AdminProviderGrants>();
