@@ -43,7 +43,8 @@ export type EvalBaseRefusalKind =
 /**
  * Why a base cannot be staged. `value` is what was measured and `limit` the bound it crossed
  * (0 for the entry kinds, where any occurrence refuses). `lowerBound` marks a value that stopped
- * at the bound because the producer was cut off, so the true size is at least `value`. `stream`
+ * at the bound because the producer was cut off, or, for `unsupported_entry`, attribute output that
+ * stopped decoding at its first invalid field, so the true value is at least `value`. `stream`
  * names the output stream that overflowed for `attribute_bytes`.
  */
 export type EvalBaseRefusal = {
@@ -58,7 +59,7 @@ export type EvalBaseRefusal = {
  * The run-feed status line for a refused base. It is built from the closed kind, the closed stream
  * name and two integers only, so no path, object name or other repository text can enter it. A
  * refusal measured as a lower bound reads "at least"; the entry kinds (limit 0) read the same way,
- * their value being the number of refused entries.
+ * their value being the number of refused entries (at least 1 for undecodable attribute output).
  */
 export function evalBaseRefusalText(refusal: EvalBaseRefusal): string {
   const integer = (n: number) => String(Number.isSafeInteger(n) ? n : 0);

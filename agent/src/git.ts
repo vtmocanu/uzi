@@ -10328,11 +10328,12 @@ export class GitCache {
    *
    * A refusal is decided in a fixed order: listing bytes, then entries (a gitlink before any other
    * unsupported entry, so a submodule is named as such; a `160000 commit` row is a gitlink whatever
-   * its path bytes are), leaf count, per-path blob bytes, the largest single blob, and last the
-   * check-attr output size. An overflow whose stream is not identified, or any Git failure, throws
-   * instead of refusing. The attribute probe reads `.gitattributes` from the working tree, so its
-   * result is only meaningful on a clean checkout of the base, which is the state at the runner's
-   * call site.
+   * its path bytes are), leaf count, per-path blob bytes, the largest single blob, the check-attr
+   * output size, and last that output's strict UTF-8 decoding (an `unsupported_entry` of at least 1).
+   * An overflow whose stream is not identified, or any Git failure, throws instead of refusing. The
+   * attribute probe reads `.gitattributes` from the working tree, with the base read into a temporary
+   * index as the capture's is, so its result is only meaningful on a clean checkout of the base, which
+   * is the state at the runner's call site.
    */
   async evalBaseSupported(clonePath: string, base: string): Promise<EvalBaseVerdict> {
     if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
@@ -10385,9 +10386,13 @@ export class GitCache {
       // The same bound the capture applies, from the same listing, so an admitted base cannot overflow it there.
       const limit = evalAttributeLimit(listing.stdout.length);
       const conversionRepo = path.join(clonePath, ".git", `uzi-eval-probe-${randomUUID()}`);
+      const probeIndex = conversionRepo + ".index";
       try {
-        const conversion = await this.evalConversionSetup(clonePath, conversionRepo,
-          { GIT_NO_REPLACE_OBJECTS: "1", GIT_ALLOW_PROTOCOL: "" });
+        // The capture asks check-attr with the base read into a temporary index, and Git falls back to the
+        // index copy of a `.gitattributes` it will not read from the working tree (a symlink). Ask with the same.
+        const probeEnv = { GIT_INDEX_FILE: probeIndex, GIT_NO_REPLACE_OBJECTS: "1", GIT_ALLOW_PROTOCOL: "" };
+        await this.evalRead(clonePath, ["read-tree", base], probeEnv);
+        const conversion = await this.evalConversionSetup(clonePath, conversionRepo, probeEnv);
         const attributes = await this.evalCheckAttributes(clonePath, conversion, entries.map(entry => entry.name), limit);
         if (attributes.exceeded) {
           if (attributes.stream === undefined) throw new Error("eval base attribute probe failed");
@@ -10403,6 +10408,8 @@ export class GitCache {
         }
       } finally {
         await fs.rm(conversionRepo, { recursive: true, force: true });
+        await fs.rm(probeIndex, { force: true });
+        await fs.rm(probeIndex + ".lock", { force: true });
       }
     }
     return { supported: true, admission: {

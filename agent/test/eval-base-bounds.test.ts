@@ -436,6 +436,30 @@ test("a base whose own attribute values are not UTF-8 is refused in preflight, n
   assert.match(artifact.patch.toString(), /\+# changed/);
 });
 
+test("a symlinked .gitattributes is read from the base's index in preflight, as the capture reads it", async t => {
+  const r = newRepo(t);
+  // Git will not follow a symlinked .gitattributes in the working tree and falls back to the index copy,
+  // the link's target text, which the capture's index holds. The probe must see the same attributes.
+  const invalid = Buffer.concat([Buffer.from("* filter=x"), Buffer.from([0xff, 0xfe]), Buffer.from("\n")]);
+  const base = importCommit(r, [readmeEntry(), { path: ".gitattributes", data: invalid, mode: "120000" }, { path: "a.dat", data: "a\n" }]);
+  checkout(r, base);
+  assert.ok(fs.lstatSync(path.join(r.repo, ".gitattributes")).isSymbolicLink());
+  assert.deepEqual(await r.cache().evalBaseSupported(r.repo, base),
+    { supported: false, kind: "unsupported_entry", value: 1, limit: 0, lowerBound: true });
+  assert.deepEqual(fs.readdirSync(path.join(r.repo, ".git")).filter(name => name.startsWith("uzi-eval-probe-")), [],
+    "the probe's conversion repository and index are removed");
+
+  // The control: the same link with a UTF-8 target is admitted, and the capture of an edit reads it.
+  const valid = importCommit(r, [readmeEntry(), { path: ".gitattributes", data: "* filter=xé\n", mode: "120000" }, { path: "a.dat", data: "a\n" }]);
+  checkout(r, valid);
+  const cache = r.cache();
+  const admission = await admit(cache, r.repo, valid);
+  fs.writeFileSync(path.join(r.repo, "README.md"), "# changed\n");
+  const artifact = await cache.captureEvalArtifact(r.repo, valid, admission, []);
+  assert.ok("patch" in artifact);
+  assert.match(artifact.patch.toString(), /\+# changed/);
+});
+
 test("the probe and the capture ask check-attr the same question of an unchanged candidate", async t => {
   const r = newRepo(t);
   const base = importCommit(r, [
