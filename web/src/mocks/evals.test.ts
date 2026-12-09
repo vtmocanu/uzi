@@ -1015,10 +1015,11 @@ describe("eval trial runs in the mock runs store", () => {
         status: "running",
         status_since: T2.toISOString(),
       });
-      expect(a.issue_title).toBeTruthy();
-      expect(b.issue_title).toBe(a.issue_title);
-      expect(b.issue_description).toBe(a.issue_description);
-      expect(b.issue_description).toBeTruthy();
+      // The draft has no board card for its issue, so create froze the fallback title.
+      expect(state.boards.get(view.repo_id)?.cards.some((c) => c.iid === view.issue_iid)).toBe(false);
+      const frozen = { issue_title: `Issue #${view.issue_iid}`, issue_description: "The issue description frozen when this eval was created." };
+      expect(a).toMatchObject(frozen);
+      expect(b).toMatchObject(frozen);
     } finally {
       vi.useRealTimers();
     }
@@ -1135,13 +1136,15 @@ describe("eval trial runs in the mock runs store", () => {
 describe("holdout manifest checks", () => {
   const put = (id: string, over: Record<string, unknown>) => mockApi.putEvalHoldout(id, manifest(IMAGE_A, over));
 
-  it("refuses the shapes the server's manifest validation refuses", async () => {
+  it.each([
+    ["a missing assertion", { assertion: undefined }, "holdout_invalid_assertion"],
+    ["version 2", { version: 2 }, "holdout_unsupported_version"],
+    ["an empty test_argv", { test_argv: [] }, "holdout_invalid_argv"],
+    ["a test_argv without the report-path placeholder", { test_argv: ["pytest"] }, "holdout_invalid_argv"],
+  ] as const)("refuses %s like the server's manifest validation", async (_name, over, reason) => {
     ctl.setHoldoutsEnabled(true);
     const view = await draft();
-    await expectReason(put(view.id, { assertion: undefined }), 400, "holdout_invalid_assertion");
-    await expectReason(put(view.id, { version: 2 }), 400, "holdout_unsupported_version");
-    await expectReason(put(view.id, { test_argv: [] }), 400, "holdout_invalid_argv");
-    await expectReason(put(view.id, { test_argv: ["pytest"] }), 400, "holdout_invalid_argv");
+    await expectReason(put(view.id, over), 400, reason);
   });
 });
 

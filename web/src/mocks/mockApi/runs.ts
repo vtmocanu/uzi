@@ -932,7 +932,10 @@ export const runsApi = {
     // (a no-op for the default/unknown scenario, and for a run switched this session).
     // PRD #1429 M4a: layered with the harness overlay, so a "codex-only" run also
     // reads harness=codex on the detail page.
-    const decorated = withWeeklyMargin({ ...harnessOverlay(credentialOverlay(id in mockOtherRunOwners ? foreignCooldownRun(run) : run)) });
+    // An eval trial runs on its eval's frozen candidate harness, so the codex-only overlay
+    // never rewrites it (the model would no longer match the harness).
+    const base = credentialOverlay(id in mockOtherRunOwners ? foreignCooldownRun(run) : run);
+    const decorated = withWeeklyMargin({ ...(run.kind === "eval_trial" ? base : harnessOverlay(base)) });
     if (id in mockOtherRunOwners) {
       delete decorated.account_cooldown_class;
       delete decorated.account_cooldown_eligible_at;
