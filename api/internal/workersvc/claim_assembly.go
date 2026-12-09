@@ -21,7 +21,6 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/capability"
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/forgecred"
-	"github.com/vtmocanu/uzi/api/internal/issueinput"
 	"github.com/vtmocanu/uzi/api/internal/issuetracker"
 	"github.com/vtmocanu/uzi/api/internal/leadcfg"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
@@ -764,50 +763,8 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	}
 
 	// PRD #381: replay the structured issue-comments snapshot captured at run
-	// creation. A malformed column degrades to nil-and-log rather than failing the
-	// claim, matching the milestone decode above — the column is data a prior write
-	// left, not an invariant of this claim.
-	var issueComments *IssueCommentsSnapshot
-	if len(run.IssueComments) > 0 {
-		var snap IssueCommentsSnapshot
-		if err := json.Unmarshal(run.IssueComments, &snap); err != nil {
-			slog.Error("workersvc: decode run issue comments", "run_id", run.ID, "error", err)
-		} else {
-			// Legacy snapshots have no permission classification. Never refetch or
-			// unlock their bodies during claim/resume.
-			if snap.Version != issueinput.SnapshotVersion {
-				snap.Unknown = true
-				for i := range snap.Comments {
-					snap.Comments[i].Body = issueinput.Placeholder
-					snap.Comments[i].Reason = issueinput.Unknown
-				}
-			}
-			if len(snap.Comments) > maxIssueCommentsCount {
-				snap.Comments = snap.Comments[len(snap.Comments)-maxIssueCommentsCount:]
-				snap.Truncated = true
-			}
-			total := 0
-			start := len(snap.Comments)
-			for i := len(snap.Comments) - 1; i >= 0; i-- {
-				if total+len(snap.Comments[i].Body) > maxIssueCommentsBytes {
-					if start == len(snap.Comments) {
-						snap.Comments[i].Body = truncateCommentBody(snap.Comments[i].Body)
-						start = i
-					}
-					snap.Truncated = true
-					break
-				}
-				total += len(snap.Comments[i].Body)
-				start = i
-			}
-			snap.Comments = snap.Comments[start:]
-			for i := range snap.Comments {
-				snap.Comments[i].AuthorUsername = issueinput.AuthorName(snap.Comments[i].AuthorUsername)
-			}
-			snap.Version = issueinput.SnapshotVersion
-			issueComments = &snap
-		}
-	}
+	// creation (see replayIssueComments).
+	issueComments := replayIssueComments(run.ID, run.IssueComments)
 
 	// PRD #700 M2: replay the structured MR review-comments snapshot captured at
 	// mr_rework run creation. A malformed column degrades to nil-and-log rather than
