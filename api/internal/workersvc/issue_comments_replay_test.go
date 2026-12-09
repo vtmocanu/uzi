@@ -68,17 +68,21 @@ func TestReplayIssueCommentsCountCap(t *testing.T) {
 }
 
 func TestReplayIssueCommentsByteCap(t *testing.T) {
-	big := strings.Repeat("x", maxIssueCommentsBytes/2+1)
+	// Distinct bodies, so keeping the older large comment cannot pass for the newest.
+	older := "older:" + strings.Repeat("x", maxIssueCommentsBytes/2+1)
+	newest := "newest:" + strings.Repeat("z", maxIssueCommentsBytes/2+1)
 	raw, _ := json.Marshal(IssueCommentsSnapshot{Version: issueinput.SnapshotVersion, Comments: []IssueCommentSnapshot{
-		{Body: "old"}, {Body: big}, {Body: big}}})
+		{Body: "old"}, {Body: older}, {Body: newest}}})
 	got := replayIssueComments(uuid.New(), raw)
-	if got == nil || !got.Truncated || len(got.Comments) != 1 || len(got.Comments[0].Body) != len(big) {
-		t.Fatalf("byte cap: %+v", got)
+	if got == nil || !got.Truncated || len(got.Comments) != 1 || got.Comments[0].Body != newest {
+		t.Fatalf("byte cap: want only the newest comment intact, got %+v", got)
 	}
-	huge := strings.Repeat("y", maxIssueCommentsBytes+10)
+	// Nonuniform over-cap body: the retained text must be its PREFIX, not its tail.
+	head := strings.Repeat("h", maxIssueCommentsBytes)
+	huge := head + strings.Repeat("t", 10)
 	raw, _ = json.Marshal(IssueCommentsSnapshot{Version: issueinput.SnapshotVersion, Comments: []IssueCommentSnapshot{{Body: huge}}})
 	got = replayIssueComments(uuid.New(), raw)
-	if got == nil || !got.Truncated || len(got.Comments) != 1 || len(got.Comments[0].Body) != maxIssueCommentsBytes {
-		t.Fatalf("single over-cap body: %+v", got)
+	if got == nil || !got.Truncated || len(got.Comments) != 1 || got.Comments[0].Body != head {
+		t.Fatalf("single over-cap body: want the %d-byte prefix, got %+v", maxIssueCommentsBytes, got)
 	}
 }
