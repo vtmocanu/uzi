@@ -548,6 +548,23 @@ test("a base whose own listing is over 2 MiB is graded with a small patch: the a
   assert.equal(await fs.readFile(path.join(checkout, "README.md"), "utf8"), "Changed\n");
   assert.equal(await fs.readFile(path.join(checkout, "added"), "utf8"), "new\n");
   assert.equal(await fs.readFile(path.join(checkout, ...name.split("/")), "utf8"), "deep\n");
+  // The upper side: a second deep path puts the graded listing just over the base's plus 2 MiB, yet under
+  // twice the base's listing, so an allowance that grew with the base would admit it.
+  gitInput(`100644 ${blob}\t${"e/".repeat(1450) + "f"}\n`, "update-index", "--add", "--index-info");
+  const overTree = git("write-tree").toString().trim();
+  const overPatch = git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha);
+  // Plain git applies the patch to the base and lands on the same tree: only the listing can refuse.
+  const probe = { ...gitEnv(), GIT_INDEX_FILE: path.join(fixture.originPath, ".git", "probe-index") };
+  execFileSync("git", ["-C", fixture.originPath, "read-tree", baseSha], { env: probe });
+  execFileSync("git", ["-C", fixture.originPath, "apply", "--cached", "--binary", "-"], { env: probe, input: overPatch });
+  assert.equal(execFileSync("git", ["-C", fixture.originPath, "write-tree"], { env: probe }).toString().trim(), overTree);
+  const over = listingBytes(overTree);
+  assert.ok(over > base + LISTING_ALLOWANCE, `the second graded listing must exceed the allowance, got ${over}`);
+  assert.ok(over <= 2 * base, `it must stay under twice the base's listing, got ${over}`);
+  const overDirectory = await fs.mkdtemp(path.join(fixture.dataDir, "grade-"));
+  await assertRefused(reconstructEvalGradeTree(cache, { repoUrl: fixture.originPath, baseSha, treeSha: overTree,
+    patch: overPatch }, overDirectory, Date.now() + 60_000, new AbortController().signal),
+  /tree listing exceeds byte limit/, overDirectory);
 });
 
 test("a symlink target over 4096 bytes is refused before the export starts, one near it is exported", async t => {
