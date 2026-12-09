@@ -38,7 +38,7 @@ Before any model call, the worker checks the trial's base commit and refuses it 
 | Kind | The base |
 |---|---|
 | `gitlink` | contains a Git submodule |
-| `unsupported_entry` | contains an entry the capture cannot stage: a path that is not UTF-8, a path with an empty, `.`, `..` or `.git` component (`.git` in any letter case), a path at or under `.uzi/scratch`, or an unsupported entry type |
+| `unsupported_entry` | contains an entry the capture cannot stage: a path that is not UTF-8, a path with an empty, `.`, `..` or `.git` component (`.git` in any letter case), an unsupported entry type, or attribute values from the base's own `.gitattributes` that are not UTF-8 (reported as at least 1) |
 | `leaf_count` | has more than 65,536 entries (files and symlinks) |
 | `listing_bytes` | has a tree listing (`git ls-tree -r -t -z`, directory records included) over 4 MiB |
 | `tree_bytes` | has more than 512 MiB of file content, counted per path (content stored at two paths counts twice) |
@@ -46,6 +46,8 @@ Before any model call, the worker checks the trial's base commit and refuses it 
 | `attribute_bytes` | has `.gitattributes` whose attribute output for the base's own paths exceeds the capture's attribute allowance (see [Capture allowances](#capture-allowances)) |
 
 `failure_reason` stays `unsupported_base` for every kind. The trial run's log carries a worker status line naming the kind, the measured value and the limit. The value reads "at least" when the measurement stopped at the limit.
+
+A base that tracks a path at or under `.uzi/scratch` is refused earlier, when the worker prepares the trial's clone. That trial ends with `failure_reason` `eval_trial_failed`, without the status line.
 
 At ordinary path lengths the listing limit is reached before the file count: each file takes its path plus 54 bytes, and each directory adds a record of the same shape. At about 100 bytes per file, directory records included, 4 MiB holds roughly 40,000 files.
 
@@ -102,6 +104,8 @@ These limits are fixed and do not grow with the base:
 
 - Symlink targets shorter than 4,096 bytes.
 - 120 seconds for each reconstruction and export.
+
+Before the rebuild, the patch also goes through a binary-patch expansion check with a 128 MiB limit. A patch that check refuses closes the grade `artifact_mismatch` instead of `reviewer_unavailable`.
 
 A pairwise comparison applies the same limits to the tree of each proposal. The export writes up to the base's file content plus 128 MiB into the worker's data volume at a time: a pairwise comparison rebuilds its two trees one after the other and removes the first before it rebuilds the second.
 
