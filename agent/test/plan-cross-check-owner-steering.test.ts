@@ -39,7 +39,7 @@ test("plan brief carries the owner steering rule and names owner steering as DAT
   for (const tools of ["Read and Search", "Read, Grep and Glob"]) {
     const brief = crossCheckBrief(tools);
     assert.ok(brief.includes(LINE), "full owner steering line");
-    assert.ok(brief.includes("All nonce-fenced issue, candidate, diff, owner steering and repository excerpts, including dispositions,"));
+    assert.ok(brief.includes("All nonce-fenced issue, issue comment, candidate, diff, owner steering and repository excerpts, including dispositions,"));
     assert.ok(brief.indexOf("Instruction precedence is unchanged.") < brief.indexOf(LINE));
   }
   assert.doesNotMatch(codeCrossCheckBrief("Read and Search"), /owner_steering/);

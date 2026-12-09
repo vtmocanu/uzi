@@ -235,6 +235,8 @@ func (s *Service) assemblePlanCrossCheckInput(ctx context.Context, worker store.
 			}
 		}
 		input.PlanRepoInstructionsEnabled = &consent
+		// The lead's frozen issue-comment snapshot rides the plan checker claim only.
+		payload.IssueComments = replayIssueComments(lead.ID, lead.IssueComments)
 		// Issue #3841: a round frozen with owner steering delivers those exact bytes. No row is a
 		// legacy round and carries no field; a row that fails its size, UTF-8 or digest check
 		// refuses the claim rather than deliver corrupted steering. The digest is an integrity
@@ -255,6 +257,7 @@ func (s *Service) assemblePlanCrossCheckInput(ctx context.Context, worker store.
 	if _, err := MarshalCrossCheckClaim(payload); err != nil {
 		payload.CrossCheck = nil
 		payload.CrossCheckOwnerSteering = nil
+		payload.IssueComments = nil
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {

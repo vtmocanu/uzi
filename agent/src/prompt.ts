@@ -56,13 +56,13 @@ export function buildIssueContext(title: string, description: string, iid?: numb
   ].join("\n");
 }
 
-function issueHeader(value: string): string {
+export function issueHeader(value: string): string {
   return Array.from(stripVTControlCharacters(value)
     .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " "))
     .slice(0, 200).join("");
 }
 
-function withheldIssueCopy(reason: string): string {
+export function withheldIssueCopy(reason: string): string {
   switch (reason) {
     case "author_not_eligible": return "[Issue content withheld] Author not eligible (author_not_eligible).";
     case "permission_unknown": return "[Issue content withheld] Author permission unknown (permission_unknown).";

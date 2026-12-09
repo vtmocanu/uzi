@@ -77,6 +77,9 @@ func ValidateCrossCheckClaim(payload *ClaimPayload) error {
 		input.GuidanceDigest != "" || input.RepoInstructionsDigest != "" || input.RepoInstructionsText != "" {
 		return ErrCrossCheckRefused
 	}
+	if payload.IssueComments != nil && input.Stage != "plan" {
+		return ErrCrossCheckRefused
+	}
 	if payload.CrossCheckOwnerSteering != nil {
 		if input.Stage != "plan" || verifyOwnerSteering(payload.CrossCheckOwnerSteering) != nil {
 			return ErrCrossCheckRefused
@@ -111,15 +114,19 @@ func MarshalCrossCheckClaim(payload *ClaimPayload) ([]byte, error) {
 	if err := ValidateCrossCheckClaim(payload); err != nil {
 		return nil, err
 	}
-	// The envelope limit is evaluated on the payload WITHOUT the steering field, so a claim's
-	// accept/refuse decision never depends on whether steering rides along. The field's own
-	// growth is bounded separately by ownerSteeringWireMaxBytes.
+	// For a checker claim the envelope limit is evaluated on the payload WITHOUT the steering
+	// field or the issue comments, so a claim's accept/refuse decision never depends on whether they ride along.
+	// Steering growth is bounded separately by ownerSteeringWireMaxBytes; comments are kept only
+	// when the result still fits under the limit. A shallow copy keeps the caller's payload intact.
+	cp := *payload
 	steering := payload.CrossCheckOwnerSteering
-	if steering != nil {
-		payload.CrossCheckOwnerSteering = nil
+	comments := payload.IssueComments
+	cp.CrossCheckOwnerSteering = nil
+	if payload.Kind == runkind.CrossCheck {
+		// Only a checker claim decides whether its comments fit; ordinary claims keep them as before.
+		cp.IssueComments = nil
 	}
-	raw, err := json.Marshal(payload)
-	payload.CrossCheckOwnerSteering = steering
+	raw, err := json.Marshal(&cp)
 	if err != nil {
 		if payload.Kind == runkind.CrossCheck {
 			return nil, ErrCrossCheckRefused
@@ -135,8 +142,20 @@ func MarshalCrossCheckClaim(payload *ClaimPayload) ([]byte, error) {
 		if len(raw) >= limit {
 			return nil, ErrCrossCheckRefused
 		}
+		withComments := false
+		if comments != nil {
+			cp.IssueComments = comments
+			if wc, err := json.Marshal(&cp); err == nil && len(wc) < limit {
+				raw, withComments = wc, true
+			}
+			cp.IssueComments = nil
+		}
 		if steering != nil {
-			with, err := json.Marshal(payload)
+			cp.CrossCheckOwnerSteering = steering
+			if withComments {
+				cp.IssueComments = comments
+			}
+			with, err := json.Marshal(&cp)
 			if err != nil || len(with)-len(raw) > ownerSteeringWireMaxBytes {
 				return nil, ErrCrossCheckRefused
 			}

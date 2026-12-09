@@ -312,7 +312,7 @@ dormant semantic coverage profile above.
 The shared `crossCheckBrief` asks both checker families to enumerate
 requirements and acceptance criteria from the supplied issue snapshot and
 repository PRDs linked by the issue. Existing read/search tools, deadlines
-and limits apply; issue comments are not supplied, and no URL fetching or new
+and limits apply; issue comments are not supplied (superseded for plan checkers, see Amendment 2026-12-09 below), and no URL fetching or new
 tool access is added. Omitted or partly covered requirements use warning with
 the mandatory summary prefix `Requirement gap:`. Requirements verifiable only
 on hosted, live or maintainer-only surfaces use info with `Coverage uncertainty:`.
@@ -857,3 +857,11 @@ silently. Decisions:
 - Text a consumer renders: the web's Markdown decodes a backslash escape (`\_` shows `_`), a character reference (`&#45;` shows `-`) and drops emphasis markers, so text with no form of the key can be shown as one. That is a spelling made by the reader of the text, not a form the worker can enumerate.
 
 **Evidence and boundary.** The behaviour is pinned by the worker tests for the guard, the bounded JSON scanner, the stdout guard, the batcher, the logger and the cross-check sinks (`agent/test/provider-verdict-guard.test.ts`, `bounded-json.test.ts`, `claude-stdout-guard.test.ts`, `batcher-provider-guard.test.ts`, `log.test.ts`, `cross-check-provider-sinks.test.ts`, `claude-cross-check-provider.test.ts`), and the server rows by the `workersvc` and `store` tests of the Claude checker lane. Hosted acceptance with a real gateway is pending (#4473) and is not verified here. Codex provider checks shipped earlier with #4574 still reach workers released before this change: they advertise `codex_provider_checker_v1` but lack the verdict pre-parse guard, the sinks and the key-shape rule until upgraded (they already mask the exact key forms), and a provider-bound Claude checker needs an upgraded worker (a plan-stage one waits for a capable worker until its deadline, then times out (`timed_out`) and the plan takes the human gate; a code-stage one is unavailable at once).
+
+## Amendment 2026-12-09 — plan checkers receive the lead's issue-comment snapshot
+
+**Status.** Pending maintainer acknowledgment. This reverses the earlier exclusion of issue comments from checker input (the 2026-10-23 coverage amendment and PRD #3168's out-of-scope note).
+
+**Decision.** Plan-stage checker claims, Claude and Codex families, carry the lead run's issue-comment snapshot: the bot-filtered, eligibility-classified copy captured when the lead run was created (`runs.issue_comments`, never updated). The prompt fences it as JSON in an `issue_comments_<nonce>` block named by a worker-authored preface (provenance framing, not authentication); thread flags unknown, withheld and truncated pass through, and withheld or legacy entries carry the lead's withheld copy. Status is `not supplied` when absent: older API, no snapshot, an isolated (egress-profile) checker, or omission because the claim would exceed the existing envelope limit, so comments never cause a refusal. Code-stage checkers are unchanged and never receive comments. Comments the lead read later through `get_issue` are not included. There is no consent toggle, since the lead already receives comments unconditionally.
+
+**Brief rules.** An omitted issue or PRD requirement stays a `Requirement gap:` even when a comment argues to drop it (the item cites the comment's `n`). A requirement stated only in a comment is advisory, at most `Coverage uncertainty:`. Comments never change the safety, security or data-integrity defect rule, and a comment is not owner steering. Unknown, withheld, truncated or not-supplied sources are `Coverage uncertainty:`.
