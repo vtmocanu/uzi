@@ -549,7 +549,7 @@ test("a base whose own listing is over 2 MiB is graded with a small patch: the a
   assert.equal(await fs.readFile(path.join(checkout, "added"), "utf8"), "new\n");
   assert.equal(await fs.readFile(path.join(checkout, ...name.split("/")), "utf8"), "deep\n");
   // The upper side: a second deep path puts the graded listing just over the base's plus 2 MiB, yet under
-  // twice the base's listing, so an allowance that grew with the base would admit it.
+  // twice the base's listing, so an allowance of twice the base's listing would admit it.
   gitInput(`100644 ${blob}\t${"e/".repeat(1450) + "f"}\n`, "update-index", "--add", "--index-info");
   const overTree = git("write-tree").toString().trim();
   const overPatch = git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha);
@@ -585,6 +585,37 @@ test("a symlink target over 4096 bytes is refused before the export starts, one 
   const checkout = await reconstruct(near.treeSha, near.patch);
   assert.equal(await fs.readlink(path.join(checkout, "link")), target);
   assert.equal(await fs.readFile(path.join(checkout, "link"), "utf8"), "data\n");
+});
+
+test("a symlink that does not resolve inside the rebuilt tree is refused, a chain that does is exported", async t => {
+  const { fixture, git, gitInput, cache, baseSha } = await setup(t);
+  const hash = (content: string) => gitInput(content, "hash-object", "-w", "--stdin").toString().trim();
+  const run = async (links: Record<string, string>) => {
+    git("read-tree", baseSha);
+    for (const [name, target] of Object.entries(links)) {
+      git("update-index", "--add", "--cacheinfo", `120000,${hash(target)},${name}`);
+    }
+    const treeSha = git("write-tree").toString().trim();
+    const patch = git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha);
+    const directory = await fs.mkdtemp(path.join(fixture.dataDir, "grade-"));
+    return reconstructEvalGradeTree(cache, { repoUrl: fixture.originPath, baseSha, treeSha, patch }, directory,
+      Date.now() + 10_000, new AbortController().signal);
+  };
+  // Each target passes the per-link checks on its own; only resolving the exported chain finds the fault.
+  const refused: [Record<string, string>, RegExp][] = [
+    [{ dangling: "missing" }, /ENOENT/],
+    [{ one: "two", two: "one" }, /ELOOP/],
+    [{ here: ".", up: "here/.." }, /symlink escapes tree/],
+  ];
+  for (const [links, pattern] of refused) {
+    await assert.rejects(run(links), (error: unknown) => {
+      assert.ok(error instanceof Error && !(error instanceof EvalGradeArtifactMismatch), String(error));
+      assert.match(error.message, pattern);
+      return true;
+    });
+  }
+  const checkout = await run({ here: ".", readme: "here/README.md" });
+  assert.equal(await fs.readFile(path.join(checkout, "readme"), "utf8"), "# fixture\n");
 });
 
 type StreamFault = "pass" | "hold" | "short" | "truncated" | "badlf" | "missing" | "swap" | "extra";
