@@ -493,6 +493,9 @@ export interface StartPreviewCredentialOverride {
 
 /** POST /api/me/effective-settings/start-preview body. */
 export interface StartPreviewRequest {
+  repo_id?: string | null;
+  issue_iid?: number | null;
+  provider?: string | null;
   harness: string | null;
   credential_override: StartPreviewCredentialOverride | null;
   /** PRD #3250: the start-time model, shape-checked like run create (no trim). A model opts the
@@ -522,7 +525,15 @@ export interface StartPreviewAlternative {
  *  the same reason. A credential refusal leaves `credential` null; `model_incompatible_with_harness`
  *  keeps it whenever the credential resolves, and is null only when, on a request that named the
  *  harness, it superseded a credential refusal (create checks that model first). */
+export interface StartPreviewProvider {
+  id: string;
+  name: string;
+  engine: string;
+}
+
 export interface StartPreview {
+  provider_candidates?: StartPreviewProvider[];
+  provider?: StartPreviewProvider;
   version: number;
   harness: HarnessValue | null;
   refusal: EffectiveRefusal | null;
@@ -4412,6 +4423,8 @@ export interface Run {
   /** The provider's name for display. null for a vendor run OR when the provider has since been
    *  deleted (provider_id is then still set). UNTRUSTED user text: render as escaped plain text. */
   provider_name?: string | null;
+  /** Explicit provider or vendor-only choice. Omitted for inherited selection. */
+  provider_choice?: "named" | "none";
   /** Repo display path on detail reads; absent on older servers, empty when unavailable. */
   repo_path?: string;
   /** Frozen repo inference policy; explicit requirements take precedence. */
