@@ -1254,6 +1254,41 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
     );
   });
 
+  it("uses the refreshed Codex grant summary when the provider list fails to reload", async () => {
+    mockApi.adminSetProviderAllUsers.mockResolvedValue(null);
+    await renderPage([codexOperator()]);
+    const cx = within(screen.getByTestId("recipients-c1"));
+    const toggle = cx.getByRole<HTMLButtonElement>("switch", { name: "All users can use codex-org" });
+    await waitFor(() => expect(mockApi.adminListProviderGrants).toHaveBeenCalledTimes(1));
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+
+    mockApi.adminListSharedProviders.mockRejectedValueOnce(new Error("Provider list reload failed"));
+    mockApi.adminListProviderGrants.mockResolvedValueOnce(grantsPage(["u-ana"], { operator_all_users: true }));
+    fireEvent.click(toggle);
+
+    expect(await screen.findByText("Failed to load the shared providers")).toBeTruthy();
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+    expect(cx.getByTestId("recipient-summary-c1").textContent).toMatch(/^All users have access\. 1 named grant is kept/);
+    expect(mockApi.adminSetProviderAllUsers).toHaveBeenCalledExactlyOnceWith("c1", true);
+    expect(mockApi.adminListProviderGrants).toHaveBeenCalledTimes(2);
+
+    // The later successful list reload has the same counts as the initial list.
+    // It still supersedes the write's summary and any older reply in flight.
+    const pendingPage = deferred<AdminProviderGrants>();
+    mockApi.adminListProviderGrants.mockReturnValueOnce(pendingPage.promise);
+    mockApi.adminListSharedProviders.mockResolvedValueOnce({ providers: [codexOperator()] });
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    fireEvent.click(toggle);
+
+    await waitFor(() => expect(mockApi.adminSetProviderAllUsers).toHaveBeenLastCalledWith("c1", false));
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
+    expect(cx.getByTestId("recipient-summary-c1").textContent).toBe("No recipients yet.");
+    await act(async () => pendingPage.resolve(grantsPage([], { operator_all_users: true })));
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(cx.getByTestId("recipient-summary-c1").textContent).toBe("No recipients yet.");
+    expect(mockApi.adminListProviderGrants).toHaveBeenCalledTimes(3);
+  });
+
   it("loads one user directory for both engines and manages Codex grants by name", async () => {
     const claude = operator();
     let codex = codexOperator({ named_grant_count: 2, operator_all_users: true });
@@ -1396,9 +1431,8 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
     expect(cx.queryByRole("button", { name: "Remove Ana Pop from codex-org" })).toBeNull();
     expect(cx.queryAllByRole("button", { name: /^Remove / })).toHaveLength(0);
 
-    // A named grant (PUT) on the Codex card completes the same way: notice and reload, draft kept,
-    // and the first grant page refetched at once. The page reload is held, so the card still shows
-    // the old count: the new row can only come from that immediate refetch.
+    // A named grant (PUT) keeps the draft and refreshes the first grant page at once.
+    // The row and count must both come from that page while the list reload is still pending.
     const reloadAfterGrant = deferred<{ providers: AdminSharedProvider[] }>();
     mockApi.adminListSharedProviders.mockReturnValueOnce(reloadAfterGrant.promise);
     fireEvent.change(cx.getByLabelText("Grant access to a user"), { target: { value: "u-cy" } });
@@ -1411,7 +1445,7 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
     expect(mockApi.adminListProviderGrants.mock.calls.length).toBeGreaterThan(pagesBeforeGrant);
     expect(mockApi.adminListProviderGrants).toHaveBeenLastCalledWith("c1", { cursor: undefined, limit: 50 });
     expect(await cx.findByRole("button", { name: "Remove Cy Ion from codex-org" })).toBeTruthy();
-    expect(cx.getByTestId("named-count-c1").textContent).toBe("Named users: 0");
+    expect(cx.getByTestId("named-count-c1").textContent).toBe("Named users: 1");
     await act(async () => reloadAfterGrant.resolve({ providers: [claude, codex] }));
     await waitFor(() => expect(cx.getByTestId("named-count-c1").textContent).toBe("Named users: 1"));
     const afterGrant = within(screen.getByRole("form", { name: "Edit org-gateway" }));

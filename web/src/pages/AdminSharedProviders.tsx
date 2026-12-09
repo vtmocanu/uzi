@@ -824,15 +824,22 @@ function RecipientsPanel({
   const allUsersHelpId = useId();
   const mounted = useMounted();
   const { users } = directory ?? {};
-  const allUsers = p.operator_all_users;
-  const named = p.named_grant_count;
+  const [writeSummary, setWriteSummary] = useState<{
+    provider: AdminSharedProvider;
+    allUsers: boolean;
+    named: number;
+  } | null>(null);
+  // A successful list reload replaces the provider object, even if its counts did not change.
+  const currentSummary = writeSummary?.provider === p ? writeSummary : null;
+  const allUsers = currentSummary?.allUsers ?? p.operator_all_users;
+  const named = currentSummary?.named ?? p.named_grant_count;
   const canGrant = !p.retired;
   const key = p.operator_key;
   const keyUsable = key?.present === true && key.enabled;
   const byId = new Map((users ?? []).map((u) => [u.id, u]));
 
   const latestPage = useRef(0);
-  const loadPage = useCallback(async (cursor?: string) => {
+  const loadPage = useCallback(async (cursor?: string, summaryFor?: AdminSharedProvider) => {
     const request = ++latestPage.current;
     setLoadingGrants(true);
     setGrantsError("");
@@ -842,6 +849,9 @@ function RecipientsPanel({
       const ids = page.grants.map((g) => g.user_id);
       setGrants((prev) => (cursor ? [...prev, ...ids] : ids));
       setNext(page.next_cursor);
+      if (!cursor && summaryFor) {
+        setWriteSummary({ provider: summaryFor, allUsers: page.operator_all_users, named: page.named_grant_count });
+      }
     } catch (err) {
       if (request === latestPage.current && mounted.current) {
         setGrantsError(sharedError(err, "Failed to load the recipients", p.engine));
@@ -851,9 +861,8 @@ function RecipientsPanel({
     }
   }, [mounted, p.id, p.engine]);
 
-  // The first page again whenever the definition's recipient counts change (a write here, or a
-  // reload that saw another admin's).
-  useEffect(() => { void loadPage(); }, [loadPage, named, allUsers]);
+  // Refresh for changed list counts, without another fetch when the write's page updates its own summary.
+  useEffect(() => { void loadPage(); }, [loadPage, p.named_grant_count, p.operator_all_users]);
 
   useEffect(() => {
     if (confirmingRevoke) confirmRef.current?.querySelector<HTMLButtonElement>("button[data-confirm-cancel]")?.focus();
@@ -887,9 +896,10 @@ function RecipientsPanel({
     }
     if (writes.refreshFirstPage) {
       // Refresh immediately so an outstanding pagination reply cannot restore removed IDs.
+      // Keep the first page's summary as a fallback if the provider list fails to reload.
       setGrants([]);
       setNext(null);
-      void loadPage();
+      void loadPage(undefined, p);
     }
     await writes.onDone(message);
   };
