@@ -101,9 +101,11 @@ FOR SHARE OF p;
 -- users_codex_provider_scope_check (migration 00538, validated in 00541) limits codex_provider_scope_id to
 -- the user's own id or the nil UUID, users_codex_provider_fkey (re-created in 00538, validated in 00541)
 -- maps (codex_provider_scope_id, codex_provider_id) to model_providers (scope_owner_id, id), and
--- scope_owner_id is COALESCE(owner_user_id, nil UUID) (00524), so the pair can only name the user's own
+-- scope_owner_id is COALESCE(owner_user_id, nil UUID) (model_providers_scope_owner_check, 00524, validated in
+-- 00525), so the pair can only name the user's own
 -- definition or a shared one with no owner (a per-user-key or an organization-funded definition). Claude has
--- the same chain through users_claude_provider_scope_check (00528). A locking statement's own predicate is
+-- the same chain through users_claude_provider_scope_check and users_claude_provider_fkey (00528, validated in
+-- 00530). A locking statement's own predicate is
 -- evaluated on its pre-wait snapshot, and whether the caller may USE a shared or organization-funded
 -- definition is a grant and key fact, so neither is decided here: the caller re-reads them in a SEPARATE
 -- statement once the lock is held
@@ -417,7 +419,9 @@ SELECT judge_anthropic_bind_mode, judge_anthropic_secret_id, claude_provider_id,
 -- per-user-key one or a granted organization-funded one; Codex joined the organization-funded term in
 -- PRD #5028 M2). A definition of the other engine is
 -- refused (no row). The composite foreign keys (users_claude_provider_fkey,
--- users_codex_provider_fkey) independently reject a definition the caller may not use. Usability is
+-- users_codex_provider_fkey) only limit a selection to the caller's own definition or an unowned shared one;
+-- they cannot see a grant, so this statement's grant term is the only write-time check that refuses an
+-- ungranted organization-funded definition (and the freeze re-reads the grant). Usability is
 -- checked by the caller, which holds the user's secret-mutation lock.
 UPDATE users u
 SET claude_provider_id = CASE WHEN @engine::text = 'claude' THEN sqlc.narg('provider_id')::uuid ELSE claude_provider_id END,

@@ -12,7 +12,7 @@ package store
 // the grant-aware organization-funded term is no longer Claude-only (the readers and the lock lose their
 // engine term, and the Codex arms of GetUserProviderSource and SetUserProviderSource take the same predicate and
 // the same custody and denial joins as the Claude arms). The identity-only freeze lock
-// (LockSelectedProviderForFreeze) is pinned here too, so its engine-blind, ownership-free text is reviewed.
+// (LockSelectedProviderForFreeze) is pinned here too, so its engine-checked, ownership-free text is reviewed.
 // Do not regenerate a recipient entry to make a failing test pass.
 var exactSQL = map[string]string{
 	// recipient reads and the recipient write path (unchanged by PRD #4540 except the six named above)
