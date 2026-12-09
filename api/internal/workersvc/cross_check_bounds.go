@@ -114,8 +114,8 @@ func MarshalCrossCheckClaim(payload *ClaimPayload) ([]byte, error) {
 	if err := ValidateCrossCheckClaim(payload); err != nil {
 		return nil, err
 	}
-	// The envelope limit is evaluated on the payload WITHOUT the steering field or the issue
-	// comments, so a claim's accept/refuse decision never depends on whether they ride along.
+	// For a checker claim the envelope limit is evaluated on the payload WITHOUT the steering
+	// field or the issue comments, so a claim's accept/refuse decision never depends on whether they ride along.
 	// Steering growth is bounded separately by ownerSteeringWireMaxBytes; comments are kept only
 	// when the result still fits under the limit. A shallow copy keeps the caller's payload intact.
 	cp := *payload

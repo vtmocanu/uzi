@@ -20,7 +20,8 @@ function assertPrefacedFence(prompt: string): void {
   const open = `<issue_comments_${m[1]}>`;
   const at = prompt.indexOf(open);
   assert.ok(at >= 0, "the preface's named fence is missing");
-  assert.ok(prompt.indexOf(`</issue_comments_${m[1]}>`, at) > prompt.indexOf(MARKER, at), "the comment is not inside the named fence");
+  const mk = prompt.indexOf(MARKER, at);
+  assert.ok(mk > at && mk < prompt.indexOf(`</issue_comments_${m[1]}>`, at), "the comment is not inside the named fence");
 }
 
 const APPROVE = JSON.stringify({ verdict: "approve", summary: "Anchors checked", items: [] });
