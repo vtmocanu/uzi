@@ -932,7 +932,10 @@ export const runsApi = {
     // (a no-op for the default/unknown scenario, and for a run switched this session).
     // PRD #1429 M4a: layered with the harness overlay, so a "codex-only" run also
     // reads harness=codex on the detail page.
-    const decorated = withWeeklyMargin({ ...harnessOverlay(credentialOverlay(id in mockOtherRunOwners ? foreignCooldownRun(run) : run)) });
+    // An eval trial runs on its eval's frozen candidate harness, so the codex-only overlay
+    // never rewrites it (the model would no longer match the harness).
+    const base = credentialOverlay(id in mockOtherRunOwners ? foreignCooldownRun(run) : run);
+    const decorated = withWeeklyMargin({ ...(run.kind === "eval_trial" ? base : harnessOverlay(base)) });
     if (id in mockOtherRunOwners) {
       delete decorated.account_cooldown_class;
       delete decorated.account_cooldown_eligible_at;
@@ -1358,7 +1361,12 @@ export const runsApi = {
   getRunArchives: async (id: string) => {
     const r = getRun(id);
     if (!r) throw new ApiError(404, "run not found");
-    const capId = `00000000-0000-0000-0000-${([...state.runs.keys()].indexOf(id) + 1).toString(16).padStart(12, "0")}`;
+    // An ordinary run's capture id is its position among the ordinary runs, so registering or dropping
+    // eval trial runs never moves it; a trial run's is derived from its own id.
+    const capId =
+      r.kind === "eval_trial"
+        ? `00000000-0000-0000-0001-${r.id.slice(-12)}`
+        : `00000000-0000-0000-0000-${([...state.runs.values()].filter((x) => x.kind !== "eval_trial").map((x) => x.id).indexOf(id) + 1).toString(16).padStart(12, "0")}`;
     if (r.status === "failed" && !discardedCaptures.has(capId)) {
       return delay(
         {
@@ -1476,6 +1484,12 @@ export const runsApi = {
       throw new ApiError(404, "run not found");
     const current = getRun(id);
     if (!current) throw new ApiError(404, "run not found");
+    // An eval's trial run is controlled through its eval: no owner input reaches it.
+    if (current.kind === "eval_trial") {
+      if (kind === "cancel" && isTerminalRun(current.status)) throw new ApiError(409, "run has already finished");
+      const message = "this run is controlled through its eval; to stop it, cancel the eval";
+      throw new ApiError(409, message, { error: message, reason: "eval_input_not_allowed" });
+    }
     // The real endpoint also accepts Stop from CLI clients, outside the web input union.
     if ((kind as string) === "stop" && current.status === "paused" && current.hold_reason === "iteration_budget_exhausted")
       throw new ApiError(409, "Stop is unavailable for an iteration hold; Resume to keep working, or Cancel the run");

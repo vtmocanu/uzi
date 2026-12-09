@@ -79,9 +79,20 @@ export function consentAll() {
 }
 
 export function manifestFile(imageDigest = APPROVED_IMAGE, extra = "suite"): File {
-  return new File([JSON.stringify({ version: 1, image_digest: imageDigest, suite: extra })], "holdout.json", {
-    type: "application/json",
-  });
+  return new File(
+    [
+      JSON.stringify({
+        version: 1,
+        image_digest: imageDigest,
+        assertion: `pkg.Test_${extra}`,
+        build_argv: ["make"],
+        test_argv: ["pytest", "--junitxml={UZI_JUNIT_PATH}"],
+        files: [],
+      }),
+    ],
+    "holdout.json",
+    { type: "application/json" },
+  );
 }
 
 export const fileInput = () => document.getElementById("holdout-file") as HTMLInputElement;

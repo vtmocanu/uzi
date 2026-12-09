@@ -527,6 +527,9 @@ describe("EvalNew", () => {
     // A reviewer's empty effort is the server's cross-check default, not the runtime's.
     const leadEffort = within(group("Lead reviewer")).getByLabelText("Effort") as HTMLSelectElement;
     expect(leadEffort.options[0].text).toBe("Server default");
+    // A blank candidate effort uses the owner's effort setting for that harness.
+    const candidateEffort = within(group("Candidate A")).getByLabelText("Effort") as HTMLSelectElement;
+    expect(candidateEffort.options[0].text).toBe("Use your effort setting for this harness");
   });
 
   it("retries an interrupted create with the same idempotency key and lands on the draft the server made", async () => {

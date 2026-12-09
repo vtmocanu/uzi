@@ -114,7 +114,7 @@ describe("EvalView", () => {
     expect(rowHeaders.every((th) => th.getAttribute("scope") === "row")).toBe(true);
     // Only the admitted trial has a run.
     const runLink = within(table).getByRole("link", { name: "Open the run for trial A1" });
-    expect(runLink.getAttribute("href")).toBe("/runs/run-eval-a1");
+    expect(runLink.getAttribute("href")).toBe("/runs/e7a1000a-0000-4000-8000-000000000001");
     expect(within(table).getAllByText("No run yet")).toHaveLength(3);
     // No cost or timing columns in M1.
     expect(within(table).queryByText(/cost|active|elapsed/i)).toBeNull();

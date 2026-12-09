@@ -70,6 +70,14 @@ describe("the default scenario is unaffected by the codex-only overlay (negative
 });
 
 describe("?mock=codex-only makes Codex the account's active harness (PRD #1429 M4a)", () => {
+  it("leaves an eval trial run on its frozen candidate harness (issue #5084)", async () => {
+    setScenario("codex-only");
+    const trial = (await mockApi.getEval("eval-running")).trials?.find((t) => t.candidate === "a" && t.ordinal === 1);
+    expect(trial?.run_id).toBeDefined();
+    const { run } = await mockApi.getRun(trial!.run_id!);
+    expect(run).toMatchObject({ kind: "eval_trial", harness: "claude", model: "claude-opus-4-7" });
+  });
+
   it("listSecrets carries a usable Codex credential and NO Anthropic token", async () => {
     setScenario("codex-only");
     const { secrets } = await mockApi.listSecrets();

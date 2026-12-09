@@ -1,9 +1,13 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { EvalCreateRequest, EvalView } from "../lib/apiTypes";
 import { ApiError } from "../lib/apiError";
 import { mockApi } from "./mockApi";
 import { evalMockControls as ctl } from "./mockApi/evals";
-import { state } from "./store";
+import { state, subscribe } from "./store";
+import { mockRuns } from "./data";
+import { mockEvalSeeds } from "./data/evals";
+import { recoveryExportCommand } from "../lib/recovery";
+import type { WsEvent } from "../lib/apiTypes";
 
 // Behaviour of the in-memory eval server (PRD #4814) through its public surface, the same methods
 // the pages call. Every refusal is asserted by its reason code, the contract the pages key on.
@@ -44,7 +48,21 @@ async function expectReason(promise: Promise<unknown>, status: number, reason: s
 }
 
 const manifest = (image = IMAGE_A, extra: Record<string, unknown> = {}) =>
-  new File([JSON.stringify({ version: 1, image_digest: image, ...extra })], "holdout.json", { type: "application/json" });
+  new File(
+    [
+      JSON.stringify({
+        version: 1,
+        image_digest: image,
+        assertion: "pkg.Test",
+        build_argv: ["make"],
+        test_argv: ["pytest", "--junitxml={UZI_JUNIT_PATH}"],
+        files: [],
+        ...extra,
+      }),
+    ],
+    "holdout.json",
+    { type: "application/json" },
+  );
 
 async function draft(over: Partial<EvalCreateRequest> = {}): Promise<EvalView> {
   return mockApi.createEval(createBody(over));
@@ -581,8 +599,11 @@ describe("holdout", () => {
     });
     expect(put.bundle_digest).toMatch(/^[0-9a-f]{64}$/);
     expect(put.attempt_id).toBeUndefined();
-    expect(JSON.stringify(put)).not.toContain("assertion");
-    expect(await mockApi.getEvalHoldout(view.id)).toEqual(put);
+    expect(JSON.stringify(put)).not.toContain("pkg.Test");
+    const got = await mockApi.getEvalHoldout(view.id);
+    expect(JSON.stringify(got)).not.toContain("pkg.Test");
+    expect(Object.keys(put).sort()).toEqual(["base_sha", "bundle_digest", "image_digest", "revision", "verification", "version"]);
+    expect(got).toEqual(put);
     expect((await mockApi.getEval(view.id)).revision).toBe(put.revision);
 
     const replaced = await mockApi.putEvalHoldout(view.id, manifest(IMAGE_A, { assertion: "pkg.Other" }));
@@ -665,7 +686,7 @@ describe("holdout", () => {
 
     // A real supersession: a new bundle version makes the old version's attempts unreachable.
     const second = await mockApi.verifyEvalHoldout(view.id);
-    await mockApi.putEvalHoldout(view.id, manifest(IMAGE_A, { n: 2 }));
+    await mockApi.putEvalHoldout(view.id, manifest(IMAGE_A, { assertion: "pkg.Second" }));
     await expectReason(mockApi.getEvalHoldout(view.id, second.attempt_id), 404, "eval_resource_not_found");
   });
 
@@ -679,7 +700,7 @@ describe("holdout", () => {
     }
     await expectReason(mockApi.verifyEvalHoldout(view.id), 409, "holdout_verification_attempts_exhausted");
     // A replacement bundle starts a fresh count.
-    await mockApi.putEvalHoldout(view.id, manifest(IMAGE_A, { n: 2 }));
+    await mockApi.putEvalHoldout(view.id, manifest(IMAGE_A, { assertion: "pkg.Second" }));
     await expect(mockApi.verifyEvalHoldout(view.id)).resolves.toMatchObject({ verification: "pending" });
   });
 
@@ -768,7 +789,7 @@ describe("holdout", () => {
     await expectReason(confirmAt(refreshed), 409, "holdout_reupload_required");
     await expectReason(mockApi.verifyEvalHoldout(view.id), 409, "holdout_reupload_required");
     // Uploading again binds the new base and bumps the revision once more.
-    const again = await mockApi.putEvalHoldout(view.id, manifest(IMAGE_A, { n: 2 }));
+    const again = await mockApi.putEvalHoldout(view.id, manifest(IMAGE_A, { assertion: "pkg.Second" }));
     expect(again).toMatchObject({ base_sha: "e".repeat(40), revision: refreshed.revision + 1 });
     await mockApi.verifyEvalHoldout(view.id);
     ctl.completeVerification(view.id, "red");
@@ -907,5 +928,230 @@ describe("admin holdout images", () => {
     } finally {
       state.session = session;
     }
+  });
+});
+
+describe("eval trial runs in the mock runs store", () => {
+  const seedOf = (id: string) => mockEvalSeeds.find((s) => s.id === id)!;
+  const runIdOf = async (evalId: string, candidate: string, ordinal: number) => {
+    const t = ((await mockApi.getEval(evalId)).trials ?? []).find((x) => x.candidate === candidate && x.ordinal === ordinal);
+    expect(t?.run_id).toBeDefined();
+    return t!.run_id as string;
+  };
+
+  it("resolves a seeded owned trial's run with the eval's frozen issue text and candidate settings", async () => {
+    const view = await mockApi.getEval("eval-running");
+    const id = view.trials?.find((t) => t.run_id !== undefined)?.run_id;
+    expect(id).toBeDefined();
+    const { run } = await mockApi.getRun(id!);
+    expect(run).toMatchObject({
+      kind: "eval_trial",
+      repo_id: "repo-uzi",
+      status: "running",
+      issue_iid: null,
+      issue_web_url: null,
+      issue_title: seedOf("eval-running").issue_title,
+      issue_description: seedOf("eval-running").issue_body,
+      harness: "claude",
+      model: "claude-opus-4-7",
+      effort: "high",
+      model_source: null,
+      report_only: true,
+      auto_approve: true,
+      wait_on_limit: true,
+    });
+    expect(seedOf("eval-running").issue_title).not.toBe("");
+    await expect(mockApi.getRunMessages(id!)).resolves.toBeDefined();
+    expect(view.issue_iid).toBe(4810);
+  });
+
+  it("registers an admitted Codex trial and walks its run through the lifecycle", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const T0 = new Date("2031-03-04T05:06:07.000Z");
+      const T1 = new Date("2031-03-04T05:16:07.000Z");
+      const T2 = new Date("2031-03-04T05:26:07.000Z");
+      vi.setSystemTime(T0);
+      const view = await draft({
+        candidates: [
+          { label: "a", harness: "claude", model: "claude-opus-4-7", trials: 2 },
+          { label: "b", harness: "codex", model: "gpt-5.5", effort: "xhigh", trials: 2 },
+        ],
+      });
+      await confirmAt(view);
+      const aId = await runIdOf(view.id, "a", 1);
+      const a = (await mockApi.getRun(aId)).run;
+      expect(a).toMatchObject({ kind: "eval_trial", status: "running", effort: "high" });
+      expect(a.created_at).toBe(T0.toISOString());
+      expect(a.status_since).toBe(T0.toISOString());
+
+      const frames: WsEvent[] = [];
+      const off = subscribe(aId, (f) => frames.push(f));
+      vi.setSystemTime(T1);
+      ctl.finishTrialRun(view.id, "a", 1);
+      off();
+      const done = (await mockApi.getRun(aId)).run;
+      expect(done.status).toBe("completed");
+      expect(done.status_since).toBe(T1.toISOString());
+      expect(done.finished_at).toBe(T1.toISOString());
+      expect(done.created_at).toBe(T0.toISOString());
+      expect(frames.filter((f) => f.type === "state")).toHaveLength(1);
+
+      ctl.finalizeUsage(view.id, "a", 1);
+      vi.setSystemTime(T2);
+      ctl.tick(view.id);
+      const bId = await runIdOf(view.id, "b", 1);
+      const b = (await mockApi.getRun(bId)).run;
+      expect(b).toMatchObject({
+        kind: "eval_trial",
+        issue_iid: null,
+        issue_web_url: null,
+        harness: "codex",
+        model: "gpt-5.5",
+        effort: "xhigh",
+        report_only: true,
+        auto_approve: true,
+        wait_on_limit: true,
+        status: "running",
+        status_since: T2.toISOString(),
+      });
+      // The draft has no board card for its issue, so create froze the fallback title.
+      expect(state.boards.get(view.repo_id)?.cards.some((c) => c.iid === view.issue_iid)).toBe(false);
+      const frozen = { issue_title: `Issue #${view.issue_iid}`, issue_description: "The issue description frozen when this eval was created." };
+      expect(a).toMatchObject(frozen);
+      expect(b).toMatchObject(frozen);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancelling the eval cancels its trial run and notifies subscribers", async () => {
+    const id = await runIdOf("eval-running", "a", 1);
+    const frames: WsEvent[] = [];
+    const off = subscribe(id, (f) => frames.push(f));
+    await mockApi.cancelEval("eval-running");
+    off();
+    expect((await mockApi.getRun(id)).run.status).toBe("cancelled");
+    expect(frames.some((f) => f.type === "state")).toBe(true);
+  });
+
+  it("gives a failed trial run a recovery export command, seeded or driven", async () => {
+    const seeded = (await mockApi.getRun(await runIdOf("eval-completed", "b", 1))).run;
+    expect(seeded.status).toBe("failed");
+    const cap = (await mockApi.getRunArchives(seeded.id)).archives[0];
+    expect(recoveryExportCommand(seeded.id, cap.id)).not.toBeNull();
+
+    ctl.finishTrialRun("eval-running", "a", 1, "failed");
+    const driven = (await mockApi.getRun(await runIdOf("eval-running", "a", 1))).run;
+    expect(driven.status).toBe("failed");
+    const cap2 = (await mockApi.getRunArchives(driven.id)).archives[0];
+    expect(recoveryExportCommand(driven.id, cap2.id)).not.toBeNull();
+  });
+
+  it("registers the run of a seeded clone", async () => {
+    ctl.reset("empty");
+    ctl.seedCompleted(2);
+    const page = await mockApi.listEvals();
+    const clone = await mockApi.getEval(page.evals[0].id);
+    const ids = (clone.trials ?? []).map((t) => t.run_id).filter((x): x is string => x !== undefined);
+    expect(ids.length).toBeGreaterThan(0);
+    for (const id of ids) await expect(mockApi.getRun(id)).resolves.toBeDefined();
+  });
+
+  it("drops registered runs when the fixtures reset", async () => {
+    const view = await draft();
+    await confirmAt(view);
+    const id = await runIdOf(view.id, "a", 1);
+    await expect(mockApi.getRun(id)).resolves.toBeDefined();
+    ctl.reset("empty");
+    await expect(mockApi.getRun(id)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("keeps the foreign eval's run unregistered", async () => {
+    await expect(mockApi.getRun("run-eval-foreign-a1")).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("keeps capture ids of ordinary runs stable across a reset and a discard", async () => {
+    state.runs.set("run-ord-cap", { ...mockRuns[0], id: "run-ord-cap", kind: "issue", status: "failed" });
+    try {
+      const first = (await mockApi.getRunArchives("run-ord-cap")).archives[0].id;
+      ctl.reset("empty");
+      const second = (await mockApi.getRunArchives("run-ord-cap")).archives[0].id;
+      expect(second).toBe(first);
+      await mockApi.discardRunArchive("run-ord-cap", first);
+      ctl.reset("fixtures");
+      expect((await mockApi.getRunArchives("run-ord-cap")).archives).toHaveLength(0);
+    } finally {
+      state.runs.delete("run-ord-cap");
+    }
+  });
+
+  it("refuses owner inputs on a trial run; stopping goes through the eval", async () => {
+    const id = await runIdOf("eval-running", "a", 1);
+    const err = await expectReason(mockApi.submitRunInput(id, "cancel"), 409, "eval_input_not_allowed");
+    expect(err.message).toContain("cancel the eval");
+    expect((await mockApi.getRun(id)).run.status).toBe("running");
+    expect((await mockApi.getEval("eval-running")).trials?.find((t) => t.run_id === id)?.status).toBe("running");
+    await mockApi.cancelEval("eval-running");
+    expect((await mockApi.getRun(id)).run.status).toBe("cancelled");
+    expect((await mockApi.getEval("eval-running")).trials?.find((t) => t.run_id === id)?.status).toBe("cancelled");
+  });
+
+  it("answers a cancel of a finished trial run 'already finished' and writes nothing", async () => {
+    const id = await runIdOf("eval-completed", "a", 1);
+    const before = (await mockApi.getRun(id)).run.status;
+    const messages = (await mockApi.getRunMessages(id)).messages.length;
+    const err = await refusal(mockApi.submitRunInput(id, "cancel"));
+    expect(err.status).toBe(409);
+    expect(err.message).toBe("run has already finished");
+    expect((await mockApi.getRun(id)).run.status).toBe(before);
+    expect((await mockApi.getRunMessages(id)).messages.length).toBe(messages);
+    await expectReason(mockApi.submitRunInput(id, "follow_up", "x"), 409, "eval_input_not_allowed");
+  });
+
+  it("gives each trial run its own archive identity across discards and resets", async () => {
+    const seededId = await runIdOf("eval-completed", "b", 1);
+    const seededCap = (await mockApi.getRunArchives(seededId)).archives[0].id;
+    await mockApi.discardRunArchive(seededId, seededCap);
+
+    const view = await draft();
+    await confirmAt(view);
+    ctl.finishTrialRun(view.id, "a", 1, "failed");
+    const genId = await runIdOf(view.id, "a", 1);
+    const gen = (await mockApi.getRunArchives(genId)).archives;
+    expect(gen).toHaveLength(1);
+    expect(gen[0].id).not.toBe(seededCap);
+
+    await mockApi.discardRunArchive(genId, gen[0].id);
+    ctl.reset("fixtures");
+    const next = await draft();
+    await confirmAt(next);
+    ctl.finishTrialRun(next.id, "a", 1, "failed");
+    const nextId = await runIdOf(next.id, "a", 1);
+    expect(nextId).not.toBe(genId);
+    expect((await mockApi.getRunArchives(nextId)).archives).toHaveLength(1);
+  });
+});
+
+describe("holdout manifest checks", () => {
+  const put = (id: string, over: Record<string, unknown>) => mockApi.putEvalHoldout(id, manifest(IMAGE_A, over));
+
+  it.each([
+    ["a missing assertion", { assertion: undefined }, "holdout_invalid_assertion"],
+    ["version 2", { version: 2 }, "holdout_unsupported_version"],
+    ["an empty test_argv", { test_argv: [] }, "holdout_invalid_argv"],
+    ["a test_argv without the report-path placeholder", { test_argv: ["pytest"] }, "holdout_invalid_argv"],
+  ] as const)("refuses %s like the server's manifest validation", async (_name, over, reason) => {
+    ctl.setHoldoutsEnabled(true);
+    const view = await draft();
+    await expectReason(put(view.id, over), 400, reason);
+  });
+});
+
+describe("confirming a cancelled draft", () => {
+  it("answers a revision conflict, while a confirmed eval replays its view", async () => {
+    const view = await draft();
+    await mockApi.cancelEval(view.id);
+    await expectReason(confirmAt(view), 409, "eval_revision_conflict");
   });
 });
