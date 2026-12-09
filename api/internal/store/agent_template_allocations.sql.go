@@ -13,22 +13,19 @@ import (
 )
 
 const checkPreviewProviderTemplates = `-- name: CheckPreviewProviderTemplates :many
-WITH visible AS MATERIALIZED (
-    SELECT v.id, v.scope, v.name, v.model FROM agent_templates v
-    WHERE v.scope IN ('builtin', 'global') OR (v.scope = 'user' AND v.user_id = $3)
-    LIMIT 257
-), allocated AS MATERIALIZED (
-    SELECT btrim(t.model, $4::text) AS model
-    FROM visible t
-    LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = $3
+WITH allocated AS MATERIALIZED (
+    SELECT DISTINCT btrim(t.model, $3::text) AS model
+    FROM agent_templates t
+    LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = $4
     LEFT JOIN agent_template_allocations g ON g.template_id = t.id AND g.user_id IS NULL
-    WHERE CASE WHEN uo.template_id IS NOT NULL THEN uo.enabled ELSE COALESCE(g.enabled, false) END
+    WHERE (t.scope IN ('builtin', 'global') OR (t.scope = 'user' AND t.user_id = $4))
+      AND t.model IS NOT NULL AND t.model <> ''
+      AND CASE WHEN uo.template_id IS NOT NULL THEN uo.enabled ELSE COALESCE(g.enabled, false) END
       AND NOT (t.scope = 'user' AND EXISTS (
-          SELECT 1 FROM visible s WHERE s.scope <> 'user' AND s.name = t.name
+          SELECT 1 FROM agent_templates s WHERE s.scope <> 'user' AND s.name = t.name
       ))
 )
 SELECT candidate.id::uuid AS provider_id,
-    (SELECT count(*) > 256 FROM visible)::boolean AS roster_overflow,
     EXISTS (
         SELECT 1 FROM allocated a
         WHERE a.model <> ''
@@ -43,24 +40,23 @@ FROM jsonb_to_recordset($2::jsonb) AS candidate(id uuid, models jsonb)
 type CheckPreviewProviderTemplatesParams struct {
 	Aliases    []string    `json:"aliases"`
 	Candidates []byte      `json:"candidates"`
-	UserID     pgtype.UUID `json:"user_id"`
 	Whitespace string      `json:"whitespace"`
+	UserID     pgtype.UUID `json:"user_id"`
 }
 
 type CheckPreviewProviderTemplatesRow struct {
-	ProviderID     uuid.UUID `json:"provider_id"`
-	RosterOverflow bool      `json:"roster_overflow"`
-	Unmapped       bool      `json:"unmapped"`
+	ProviderID uuid.UUID `json:"provider_id"`
+	Unmapped   bool      `json:"unmapped"`
 }
 
-// Bound the caller-visible template inputs before checking allocation and provider models.
-// Overflow withholds preview eligibility; the actual claim reads the complete roster.
+// Check the complete allocated roster in PostgreSQL and return one fact per
+// candidate. Share the distinct role models across candidates without selecting prompts.
 func (q *Queries) CheckPreviewProviderTemplates(ctx context.Context, arg CheckPreviewProviderTemplatesParams) ([]CheckPreviewProviderTemplatesRow, error) {
 	rows, err := q.db.Query(ctx, checkPreviewProviderTemplates,
 		arg.Aliases,
 		arg.Candidates,
-		arg.UserID,
 		arg.Whitespace,
+		arg.UserID,
 	)
 	if err != nil {
 		return nil, err
@@ -69,7 +65,7 @@ func (q *Queries) CheckPreviewProviderTemplates(ctx context.Context, arg CheckPr
 	items := []CheckPreviewProviderTemplatesRow{}
 	for rows.Next() {
 		var i CheckPreviewProviderTemplatesRow
-		if err := rows.Scan(&i.ProviderID, &i.RosterOverflow, &i.Unmapped); err != nil {
+		if err := rows.Scan(&i.ProviderID, &i.Unmapped); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

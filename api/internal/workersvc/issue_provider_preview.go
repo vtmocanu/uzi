@@ -17,8 +17,6 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-var ErrIssueProviderPreviewRosterTooLarge = errors.New("provider_preview_roster_too_large")
-
 type IssueProviderCandidate struct {
 	ID     uuid.UUID
 	Name   string
@@ -154,7 +152,7 @@ func issueProviderPreviewRefused(err error) bool {
 		errors.Is(err, ErrIssueProviderModeUnsupported) || errors.Is(err, ErrIssueProviderHarnessConflict) ||
 		errors.Is(err, ErrHarnessLabelInvalid) || errors.Is(err, ErrHarnessLabelConflict) ||
 		errors.Is(err, ErrCredentialOverrideProviderSource) || errors.Is(err, ErrProviderSourceUnusable) ||
-		errors.Is(err, ErrProviderModelUnmapped) || errors.Is(err, ErrIssueProviderPreviewRosterTooLarge) || errors.As(err, &incompatible)
+		errors.Is(err, ErrProviderModelUnmapped) || errors.As(err, &incompatible)
 }
 
 func (s *Service) checkIssueProviderCandidate(ctx context.Context, q *store.Queries, userID uuid.UUID, row store.GetVisibleProviderForUseRow, model *string) (providerSource, error) {
@@ -196,9 +194,7 @@ func previewTemplateRefusals(ctx context.Context, q *store.Queries, userID uuid.
 	}
 	refusals := make(map[uuid.UUID]error)
 	for _, check := range checks {
-		if check.RosterOverflow {
-			refusals[check.ProviderID] = ErrIssueProviderPreviewRosterTooLarge
-		} else if check.Unmapped {
+		if check.Unmapped {
 			refusals[check.ProviderID] = ErrProviderModelUnmapped
 		}
 	}

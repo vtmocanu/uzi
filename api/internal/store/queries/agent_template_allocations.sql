@@ -73,24 +73,21 @@ SELECT id, NULL, true FROM agent_templates WHERE name = @name AND scope <> 'user
 ON CONFLICT DO NOTHING;
 
 -- name: CheckPreviewProviderTemplates :many
--- Bound the caller-visible template inputs before checking allocation and provider models.
--- Overflow withholds preview eligibility; the actual claim reads the complete roster.
-WITH visible AS MATERIALIZED (
-    SELECT v.id, v.scope, v.name, v.model FROM agent_templates v
-    WHERE v.scope IN ('builtin', 'global') OR (v.scope = 'user' AND v.user_id = sqlc.arg(user_id))
-    LIMIT 257
-), allocated AS MATERIALIZED (
-    SELECT btrim(t.model, sqlc.arg(whitespace)::text) AS model
-    FROM visible t
+-- Check the complete allocated roster in PostgreSQL and return one fact per
+-- candidate. Share the distinct role models across candidates without selecting prompts.
+WITH allocated AS MATERIALIZED (
+    SELECT DISTINCT btrim(t.model, sqlc.arg(whitespace)::text) AS model
+    FROM agent_templates t
     LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = sqlc.arg(user_id)
     LEFT JOIN agent_template_allocations g ON g.template_id = t.id AND g.user_id IS NULL
-    WHERE CASE WHEN uo.template_id IS NOT NULL THEN uo.enabled ELSE COALESCE(g.enabled, false) END
+    WHERE (t.scope IN ('builtin', 'global') OR (t.scope = 'user' AND t.user_id = sqlc.arg(user_id)))
+      AND t.model IS NOT NULL AND t.model <> ''
+      AND CASE WHEN uo.template_id IS NOT NULL THEN uo.enabled ELSE COALESCE(g.enabled, false) END
       AND NOT (t.scope = 'user' AND EXISTS (
-          SELECT 1 FROM visible s WHERE s.scope <> 'user' AND s.name = t.name
+          SELECT 1 FROM agent_templates s WHERE s.scope <> 'user' AND s.name = t.name
       ))
 )
 SELECT candidate.id::uuid AS provider_id,
-    (SELECT count(*) > 256 FROM visible)::boolean AS roster_overflow,
     EXISTS (
         SELECT 1 FROM allocated a
         WHERE a.model <> ''

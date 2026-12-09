@@ -159,7 +159,7 @@ func TestNamedSharedCodexIssueProviderLiveDB(t *testing.T) {
 	}
 }
 
-func TestIssueProviderPreviewRejectsOversizeRosterLiveDB(t *testing.T) {
+func TestIssueProviderPreviewChecksFullAllocatedRosterLiveDB(t *testing.T) {
 	fx := newProvFix(t)
 	fx.addProvider(pvDefaultMap, false)
 	fx.iid++
@@ -181,19 +181,13 @@ func TestIssueProviderPreviewRejectsOversizeRosterLiveDB(t *testing.T) {
 		}
 		return out
 	}
-	var visible int
-	if err := fx.env.pool.QueryRow(fx.env.ctx, `SELECT count(*) FROM agent_templates
-		WHERE scope IN ('builtin','global') OR (scope='user' AND user_id=$1)`, fx.userID).Scan(&visible); err != nil {
-		t.Fatal(err)
-	}
-	seed(1, 256-visible)
+	seed(1, 300)
 	if out := preview(); len(out.Candidates) != 1 || out.Selected == nil || out.Refusal != nil {
-		t.Fatalf("supported roster gave %+v", out)
+		t.Fatalf("mapped roster gave %+v", out)
 	}
-	// Even an unallocated, unpinned template counts against the preview input bound.
-	fx.env.exec(`INSERT INTO agent_templates(name,description,prompt_body,scope,user_id)
-		VALUES ('provider-preview-overflow', 'd', 'body', 'user', $1)`, fx.userID)
-	if out := preview(); len(out.Candidates) != 0 || out.Selected != nil || !errors.Is(out.Refusal, ErrIssueProviderPreviewRosterTooLarge) {
-		t.Fatalf("oversize roster gave %+v", out)
+	fx.env.exec(`UPDATE agent_templates SET model='unmapped-model' WHERE scope='user' AND user_id=$1
+		AND name='provider-preview-bound-300'`, fx.userID)
+	if out := preview(); len(out.Candidates) != 0 || out.Selected != nil || !errors.Is(out.Refusal, ErrProviderModelUnmapped) {
+		t.Fatalf("unmapped lead role in large roster gave %+v", out)
 	}
 }
