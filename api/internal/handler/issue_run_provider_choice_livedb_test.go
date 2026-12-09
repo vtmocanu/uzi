@@ -206,3 +206,62 @@ func TestIssueProviderPreviewListsOnlyUsableChoicesLiveDB(t *testing.T) {
 		t.Fatalf("preview inserted %d runs", len(rows))
 	}
 }
+
+func TestNamedIssueProviderSurvivesResumeAndRecoveryLiveDB(t *testing.T) {
+	ctx := context.Background()
+	f := newRunStartFixture(ctx, t)
+	newSvc := func() *workersvc.Service {
+		svc := workersvc.New(f.h.q, f.h.box, workersvc.Params{
+			CustodyHoldLimit: defaultCustodyLimit(), ProviderAllowedBaseURLs: []string{effProviderBase},
+		})
+		svc.SetTxBeginner(f.pool)
+		svc.SetForges(f.h.svc)
+		return svc
+	}
+	f.h.wsvc = newSvc()
+	chosen := f.seedRunChoiceProvider(t, "original")
+	other := f.seedRunChoiceProvider(t, "new-source")
+	token := cliMintToken(t, f.pool, f.owner, clitoken.ScopeUser)
+	repo, path := f.seedIssue(ctx, t, 7)
+	created := bearerReqBody(f.router, http.MethodPost, path, token, fmt.Sprintf(`{"issue_iid":7,"provider":%q}`, chosen.String()))
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create = %d: %s", created.Code, created.Body.String())
+	}
+	var id uuid.UUID
+	if err := f.pool.QueryRow(ctx, "SELECT id FROM runs WHERE repo_id=$1", repo).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() string {
+		t.Helper()
+		var value string
+		err := f.pool.QueryRow(ctx, `SELECT jsonb_build_array(provider_choice, model_provider_id,
+			model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)::text
+			FROM runs WHERE id=$1`, id).Scan(&value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	bound := snapshot()
+	cliMustExec(t, f.pool, `UPDATE users SET claude_provider_id=$2, claude_provider_scope_id=id WHERE id=$1`, f.owner, other)
+	f.h.wsvc = newSvc() // Discard the original service's state before resuming the committed row.
+	for _, hold := range []struct {
+		name  string
+		setup string
+	}{
+		{"owner pause", `UPDATE runs SET status='paused', started_at=now(), budget_wall_seconds=86400 WHERE id=$1`},
+		{"recovery hold", `UPDATE runs SET status='recovery_wait', recovery_wait_cause='data_volume_full',
+			recovery_retry_not_before=NULL, budget_wall_seconds=86400, disk_park_count=1 WHERE id=$1`},
+	} {
+		t.Run(hold.name, func(t *testing.T) {
+			cliMustExec(t, f.pool, hold.setup, id)
+			res := bearerReqBody(f.router, http.MethodPost, "/api/runs/"+id.String()+"/resume-now", token, "")
+			if res.Code != http.StatusOK {
+				t.Fatalf("resume = %d: %s", res.Code, res.Body.String())
+			}
+			if got := snapshot(); got != bound {
+				t.Fatalf("resumed binding = %s, want %s", got, bound)
+			}
+		})
+	}
+}

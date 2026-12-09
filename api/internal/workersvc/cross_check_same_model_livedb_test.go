@@ -659,3 +659,46 @@ func TestSameModelGuardCVXVClaudeSourceSelectedReadsNothingLiveDB(t *testing.T) 
 		})
 	}
 }
+
+func TestNamedIssueLeadSameTargetRefusesBothCheckerStagesLiveDB(t *testing.T) {
+	for _, stage := range []string{"plan", "code"} {
+		t.Run(stage, func(t *testing.T) {
+			s := newSMLiveSubmitted(t, stage, func(s *smLive) {
+				oldLead := mustRun(t, s.env, s.lead)
+				repoID := uuid.UUID(oldLead.RepoID.Bytes)
+				provider, _ := seedProviderFor(t, s.env, s.userID, `{"sonnet":{"model":"gpt-6-custom-preview"},"opus":{"model":"gw-opus"},"haiku":{"model":"gw-haiku"}}`)
+				s.svc.SetForges(originDriftForges{f: &originDriftForge{}})
+				const iid = 617
+				seedEligibleIssue(t, s.env, repoID, iid)
+				name := provider.String()
+				lead, err := s.svc.CreateRun(s.env.ctx, s.userID, repoID, iid, "named lead", nil, nil, false, nil, nil, nil, nil, nil, nil, &name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if lead.ProviderChoice.String != "named" || uuid.UUID(lead.ModelProviderID.Bytes) != provider {
+					t.Fatalf("created lead binding = %+v", bindingOfRun(lead))
+				}
+				s.env.exec(`UPDATE runs r SET status=old.status, worker_id=old.worker_id, claim_generation=old.claim_generation,
+					auto_approve=old.auto_approve, plan_cross_check_required=old.plan_cross_check_required,
+					code_cross_check_required=old.code_cross_check_required FROM runs old
+					WHERE r.id=$1 AND old.id=$2`, lead.ID, s.lead)
+				s.env.exec(`DELETE FROM runs WHERE id=$1`, s.lead)
+				s.lead = lead.ID
+				s.leadRow(1, s.phase(), smStr("sonnet"), nil)
+			})
+			assembled := false
+			s.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, run store.Run, _ *ClaimPayload, err error) {
+				if run.ID == s.child {
+					assembled = true
+					if !errors.Is(err, errCheckerSameModel) {
+						t.Errorf("assembly error = %v, want same-model refusal", err)
+					}
+				}
+			}}
+			s.wantDecidedUnavailable(t, s.claim(t))
+			if !assembled {
+				t.Fatal("named lead never reached the claim-time same-target guard")
+			}
+		})
+	}
+}
