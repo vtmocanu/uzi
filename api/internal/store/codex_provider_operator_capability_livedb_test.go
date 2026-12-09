@@ -249,7 +249,7 @@ func TestCodexProviderOperatorCapabilityCountsLiveDB(t *testing.T) {
 	})
 }
 
-// Placement: the capability-gap trigger (fn_placement_admitting_workers, its 00606 definition) and the
+// Placement: the capability-gap trigger (fn_placement_admitting_workers, its 00607 definition) and the
 // saturation trigger (ListSaturationQueuedRunsForEphemeral's two copies).
 func TestCodexProviderOperatorCapabilityPlacementLiveDB(t *testing.T) {
 	setup := func(t *testing.T) *fleetFixture {

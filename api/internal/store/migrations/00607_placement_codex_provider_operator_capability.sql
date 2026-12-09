@@ -13,7 +13,7 @@ SET LOCAL lock_timeout = '5s';
 -- clause and every check); the only change is the operator term at the end of the Codex provider arm.
 -- Down restores the exact 00594 Up placement function and drops nothing.
 -- Rollback: run Down only with the API stopped or the older image serving: the current image re-applies
--- 00606 at boot, and its claim and count queries still require the capability for such a run, which the
+-- 00607 at boot, and its claim and count queries still require the capability for such a run, which the
 -- restored placement function no longer does.
 -- +goose StatementBegin
 CREATE OR REPLACE FUNCTION fn_placement_admitting_workers(
