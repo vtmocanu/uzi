@@ -604,17 +604,17 @@ func TestOnceFireQueriesLiveDB(t *testing.T) {
 		return got, history
 	}
 	// Guarded writers write nothing for a stale epoch or a non-active row.
-	stale := store.RecordOnceFirePartialParams{ID: l.sched.ID, FireEpoch: 7, LastFire: []byte(`{"matched":1}`)}
+	stale := store.RecordOnceFirePartialParams{ID: l.sched.ID, ExpectedNextFireAt: l.sched.NextFireAt, FireEpoch: 7, LastFire: []byte(`{"matched":1}`)}
 	if n, err := f.q.RecordOnceFirePartial(f.ctx, stale); err != nil || n != 0 {
 		t.Fatalf("partial with a stale epoch wrote %d rows (%v)", n, err)
 	}
-	if n, err := f.q.RecordOnceFirePartial(f.ctx, store.RecordOnceFirePartialParams{ID: l.sched.ID, FireEpoch: 0, LastFire: []byte(`{"matched":3}`)}); err != nil || n != 1 {
+	if n, err := f.q.RecordOnceFirePartial(f.ctx, store.RecordOnceFirePartialParams{ID: l.sched.ID, ExpectedNextFireAt: l.sched.NextFireAt, FireEpoch: 0, LastFire: []byte(`{"matched":3}`)}); err != nil || n != 1 {
 		t.Fatalf("partial wrote %d rows (%v)", n, err)
 	}
 	if _, history := readHistory(); !reflect.DeepEqual(history, []map[string]any{previous}) {
 		t.Fatalf("the partial write must preserve recent_fires, got %+v", history)
 	}
-	adv := store.AdvanceOnceScheduleGuardedParams{ID: l.sched.ID, FireEpoch: 7, Status: "fired", LastFire: []byte(`{"matched":3}`), LastFiredAt: pgtype.Timestamptz{Time: time.Now(), Valid: true}}
+	adv := store.AdvanceOnceScheduleGuardedParams{ID: l.sched.ID, ExpectedNextFireAt: l.sched.NextFireAt, FireEpoch: 7, Status: "fired", LastFire: []byte(`{"matched":3}`), LastFiredAt: pgtype.Timestamptz{Time: time.Now(), Valid: true}}
 	if n, err := f.q.AdvanceOnceScheduleGuarded(f.ctx, adv); err != nil || n != 0 {
 		t.Fatalf("advance with a stale epoch wrote %d rows (%v)", n, err)
 	}
@@ -629,27 +629,27 @@ func TestOnceFireQueriesLiveDB(t *testing.T) {
 	if n, err := f.q.AdvanceOnceScheduleGuarded(f.ctx, adv); err != nil || n != 0 {
 		t.Fatalf("advance on a fired row wrote %d rows (%v)", n, err)
 	}
-	if n, err := f.q.RecordOnceFirePartial(f.ctx, store.RecordOnceFirePartialParams{ID: l.sched.ID, FireEpoch: 0, LastFire: []byte(`{}`)}); err != nil || n != 0 {
+	if n, err := f.q.RecordOnceFirePartial(f.ctx, store.RecordOnceFirePartialParams{ID: l.sched.ID, ExpectedNextFireAt: l.sched.NextFireAt, FireEpoch: 0, LastFire: []byte(`{}`)}); err != nil || n != 0 {
 		t.Fatalf("partial on a fired row wrote %d rows (%v)", n, err)
 	}
-	if n, err := f.q.ParkScheduleGuarded(f.ctx, store.ParkScheduleGuardedParams{ID: l.sched.ID, FireEpoch: 0}); err != nil || n != 0 {
+	if n, err := f.q.ParkScheduleGuarded(f.ctx, store.ParkScheduleGuardedParams{ID: l.sched.ID, ExpectedNextFireAt: l.sched.NextFireAt, FireEpoch: 0}); err != nil || n != 0 {
 		t.Fatalf("park on a fired row wrote %d rows (%v)", n, err)
 	}
 
 	// Park: stale epoch writes nothing, the claimed one parks (any timing).
 	for _, mk := range []func(*testing.T, string) store.RunSchedule{f.onceSweep, f.recurringSweep} {
 		s := mk(t, "active")
-		if n, err := f.q.ParkScheduleGuarded(f.ctx, store.ParkScheduleGuardedParams{ID: s.ID, FireEpoch: 3}); err != nil || n != 0 {
+		if n, err := f.q.ParkScheduleGuarded(f.ctx, store.ParkScheduleGuardedParams{ID: s.ID, ExpectedNextFireAt: s.NextFireAt, FireEpoch: 3}); err != nil || n != 0 {
 			t.Fatalf("park with a stale epoch wrote %d rows (%v)", n, err)
 		}
-		if n, err := f.q.ParkScheduleGuarded(f.ctx, store.ParkScheduleGuardedParams{ID: s.ID, FireEpoch: 0}); err != nil || n != 1 {
+		if n, err := f.q.ParkScheduleGuarded(f.ctx, store.ParkScheduleGuardedParams{ID: s.ID, ExpectedNextFireAt: s.NextFireAt, FireEpoch: 0}); err != nil || n != 1 {
 			t.Fatalf("park wrote %d rows (%v)", n, err)
 		}
 	}
 
 	// The recurring guarded advance keeps the cadence for epoch 0 and refuses another epoch.
 	rec := f.recurringSweep(t, "active")
-	radv := store.AdvanceScheduleGuardedParams{ID: rec.ID, FireEpoch: 4, Status: "active", LastFire: []byte(`{"matched":0}`),
+	radv := store.AdvanceScheduleGuardedParams{ID: rec.ID, ExpectedNextFireAt: rec.NextFireAt, FireEpoch: 4, Status: "active", LastFire: []byte(`{"matched":0}`),
 		LastFiredAt: pgtype.Timestamptz{Time: time.Now(), Valid: true}, NextFireAt: futureTS()}
 	if n, err := f.q.AdvanceScheduleGuarded(f.ctx, radv); err != nil || n != 0 {
 		t.Fatalf("recurring advance with a stale epoch wrote %d rows (%v)", n, err)
@@ -661,10 +661,10 @@ func TestOnceFireQueriesLiveDB(t *testing.T) {
 
 	// RecordScheduleHeldFire now carries the epoch guard.
 	hold := f.onceSweep(t, "active")
-	if n, err := f.q.RecordScheduleHeldFire(f.ctx, store.RecordScheduleHeldFireParams{ID: hold.ID, LastFire: []byte(`{"matched":0}`), FireEpoch: 2}); err != nil || n != 0 {
+	if n, err := f.q.RecordScheduleHeldFire(f.ctx, store.RecordScheduleHeldFireParams{ID: hold.ID, ExpectedNextFireAt: hold.NextFireAt, LastFire: []byte(`{"matched":0}`), FireEpoch: 2}); err != nil || n != 0 {
 		t.Fatalf("held write with a stale epoch wrote %d rows (%v)", n, err)
 	}
-	if n, err := f.q.RecordScheduleHeldFire(f.ctx, store.RecordScheduleHeldFireParams{ID: hold.ID, LastFire: []byte(`{"matched":0}`), FireEpoch: 0}); err != nil || n != 1 {
+	if n, err := f.q.RecordScheduleHeldFire(f.ctx, store.RecordScheduleHeldFireParams{ID: hold.ID, ExpectedNextFireAt: hold.NextFireAt, LastFire: []byte(`{"matched":0}`), FireEpoch: 0}); err != nil || n != 1 {
 		t.Fatalf("held write wrote %d rows (%v)", n, err)
 	}
 }
@@ -701,5 +701,42 @@ func TestOnceFireMigrationDownUpLiveDB(t *testing.T) {
 	}
 	if count(objects) != 3 || count(epochObjects) != 3 {
 		t.Fatal("objects missing after the re-Up")
+	}
+}
+
+func TestScheduleProviderDispatchRevisionLiveDB(t *testing.T) {
+	f := newOnceFireFx(t)
+	l := f.ledger(t)
+	observed := l.sched
+	choice := pgtype.Text{String: "vendor_only", Valid: true}
+	save := store.UpdateScheduleProviderChoiceParams{ID: observed.ID, UserID: f.user, ProviderChoiceMode: choice}
+	changed, err := f.q.UpdateScheduleProviderChoice(f.ctx, save)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed.DispatchRevision != observed.DispatchRevision+1 || changed.FireEpoch != observed.FireEpoch ||
+		!changed.NextFireAt.Time.Equal(observed.NextFireAt.Time) || changed.ProviderChoiceMode != choice {
+		t.Fatalf("provider-only edit changed occurrence or failed to fence config: revision %d, epoch %d, due %v, mode %v",
+			changed.DispatchRevision, changed.FireEpoch, changed.NextFireAt, changed.ProviderChoiceMode)
+	}
+	stored, err := f.q.GetOnceFireCap(f.ctx, store.GetOnceFireCapParams{ScheduleID: observed.ID, FireEpoch: observed.FireEpoch})
+	if err != nil || !stored.Valid || stored.Int32 != 2 {
+		t.Fatalf("repair changed ledger cap: %v, %v", stored, err)
+	}
+
+	write := store.RecordOnceFirePartialParams{ID: observed.ID, FireEpoch: observed.FireEpoch,
+		DispatchRevision: observed.DispatchRevision, ExpectedNextFireAt: observed.NextFireAt, LastFire: []byte(`{"matched":1}`)}
+	if n, err := f.q.RecordOnceFirePartial(f.ctx, write); err != nil || n != 0 {
+		t.Fatalf("stale config stamped a summary: %d, %v", n, err)
+	}
+	write.DispatchRevision = changed.DispatchRevision
+	if n, err := f.q.RecordOnceFirePartial(f.ctx, write); err != nil || n != 1 {
+		t.Fatalf("current config could not stamp a summary: %d, %v", n, err)
+	}
+	if _, err := f.pool.Exec(f.ctx, `UPDATE run_schedules SET next_fire_at = next_fire_at + interval '1 minute' WHERE id=$1`, observed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.q.RecordOnceFirePartial(f.ctx, write); err != nil || n != 0 {
+		t.Fatalf("stale due slot stamped a summary: %d, %v", n, err)
 	}
 }

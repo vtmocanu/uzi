@@ -26,7 +26,7 @@ SET last_fired_at = $1,
       ELSE recent_fires END,
     updated_at    = now()
 WHERE id = $5
-RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch
+RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch, provider_choice_mode, provider_choice_id, dispatch_revision
 `
 
 type AdvanceScheduleParams struct {
@@ -100,12 +100,15 @@ func (q *Queries) AdvanceSchedule(ctx context.Context, arg AdvanceScheduleParams
 		&i.CiWorkflows,
 		&i.CiArtifacts,
 		&i.FireEpoch,
+		&i.ProviderChoiceMode,
+		&i.ProviderChoiceID,
+		&i.DispatchRevision,
 	)
 	return i, err
 }
 
 const claimDueSchedules = `-- name: ClaimDueSchedules :many
-SELECT id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch FROM run_schedules
+SELECT id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch, provider_choice_mode, provider_choice_id, dispatch_revision FROM run_schedules
 WHERE enabled AND status = 'active'
   AND next_fire_at IS NOT NULL AND next_fire_at <= now()
 ORDER BY next_fire_at
@@ -169,6 +172,9 @@ func (q *Queries) ClaimDueSchedules(ctx context.Context) ([]RunSchedule, error) 
 			&i.CiWorkflows,
 			&i.CiArtifacts,
 			&i.FireEpoch,
+			&i.ProviderChoiceMode,
+			&i.ProviderChoiceID,
+			&i.DispatchRevision,
 		); err != nil {
 			return nil, err
 		}
@@ -317,7 +323,7 @@ INSERT INTO run_schedules (
     $10, $11, $12, true, $13, $14, $15, $16, $17, $18
 )
 ON CONFLICT (user_id, repo_id, catalog_slug) WHERE origin = 'default' DO NOTHING
-RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch
+RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch, provider_choice_mode, provider_choice_id, dispatch_revision
 `
 
 type CreateDefaultScheduleParams struct {
@@ -416,6 +422,9 @@ func (q *Queries) CreateDefaultSchedule(ctx context.Context, arg CreateDefaultSc
 		&i.CiWorkflows,
 		&i.CiArtifacts,
 		&i.FireEpoch,
+		&i.ProviderChoiceMode,
+		&i.ProviderChoiceID,
+		&i.DispatchRevision,
 	)
 	return i, err
 }
@@ -783,14 +792,16 @@ INSERT INTO run_schedules (
     user_id, repo_id, target, issue_iid, labels, prompt, ci_workflows, ci_artifacts,
     timing, cron_expr, run_at, timezone, next_fire_at,
     auto_approve, wait_on_limit, mr_rework_enabled, enabled, max_issues, guidance, model, output_mode, override_subagent_model,
-    remove_label_on_dispatch, capacity_limit, capacity_room_needed, sibling_group_id, harness, credential_override_mode, credential_override_secret_id
+    remove_label_on_dispatch, capacity_limit, capacity_room_needed, sibling_group_id, harness, credential_override_mode, credential_override_secret_id,
+    provider_choice_mode, provider_choice_id
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8,
     $9, $10, $11, $12, $13,
     $14, $15, $16, $17, $18, $19, $20, $21, $22,
-    $23, $24, $25, $26, $27, $28, $29
+    $23, $24, $25, $26, $27, $28, $29,
+    $30, $31
 )
-RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch
+RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch, provider_choice_mode, provider_choice_id, dispatch_revision
 `
 
 type CreateRunScheduleParams struct {
@@ -823,6 +834,8 @@ type CreateRunScheduleParams struct {
 	Harness                    pgtype.Text        `json:"harness"`
 	CredentialOverrideMode     pgtype.Text        `json:"credential_override_mode"`
 	CredentialOverrideSecretID pgtype.UUID        `json:"credential_override_secret_id"`
+	ProviderChoiceMode         pgtype.Text        `json:"provider_choice_mode"`
+	ProviderChoiceID           pgtype.UUID        `json:"provider_choice_id"`
 }
 
 // Scheduled runs (PRD #241). run_schedules is the durable, time-driven origin of a
@@ -872,6 +885,8 @@ func (q *Queries) CreateRunSchedule(ctx context.Context, arg CreateRunSchedulePa
 		arg.Harness,
 		arg.CredentialOverrideMode,
 		arg.CredentialOverrideSecretID,
+		arg.ProviderChoiceMode,
+		arg.ProviderChoiceID,
 	)
 	var i RunSchedule
 	err := row.Scan(
@@ -915,6 +930,9 @@ func (q *Queries) CreateRunSchedule(ctx context.Context, arg CreateRunSchedulePa
 		&i.CiWorkflows,
 		&i.CiArtifacts,
 		&i.FireEpoch,
+		&i.ProviderChoiceMode,
+		&i.ProviderChoiceID,
+		&i.DispatchRevision,
 	)
 	return i, err
 }
@@ -938,7 +956,7 @@ func (q *Queries) DeleteRunSchedule(ctx context.Context, arg DeleteRunSchedulePa
 }
 
 const getDefaultScheduleForRepoSlug = `-- name: GetDefaultScheduleForRepoSlug :one
-SELECT id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch FROM run_schedules
+SELECT id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch, provider_choice_mode, provider_choice_id, dispatch_revision FROM run_schedules
 WHERE user_id = $1 AND repo_id = $2 AND catalog_slug = $3
   AND origin = 'default'
 `
@@ -996,12 +1014,15 @@ func (q *Queries) GetDefaultScheduleForRepoSlug(ctx context.Context, arg GetDefa
 		&i.CiWorkflows,
 		&i.CiArtifacts,
 		&i.FireEpoch,
+		&i.ProviderChoiceMode,
+		&i.ProviderChoiceID,
+		&i.DispatchRevision,
 	)
 	return i, err
 }
 
 const getRunSchedule = `-- name: GetRunSchedule :one
-SELECT id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch FROM run_schedules WHERE id = $1
+SELECT id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch, provider_choice_mode, provider_choice_id, dispatch_revision FROM run_schedules WHERE id = $1
 `
 
 // Unscoped fetch by id (server-internal: the claimer/firing path already holds a
@@ -1050,12 +1071,15 @@ func (q *Queries) GetRunSchedule(ctx context.Context, id uuid.UUID) (RunSchedule
 		&i.CiWorkflows,
 		&i.CiArtifacts,
 		&i.FireEpoch,
+		&i.ProviderChoiceMode,
+		&i.ProviderChoiceID,
+		&i.DispatchRevision,
 	)
 	return i, err
 }
 
 const getRunScheduleForUser = `-- name: GetRunScheduleForUser :one
-SELECT id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch FROM run_schedules WHERE id = $1 AND user_id = $2
+SELECT id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch, provider_choice_mode, provider_choice_id, dispatch_revision FROM run_schedules WHERE id = $1 AND user_id = $2
 `
 
 type GetRunScheduleForUserParams struct {
@@ -1109,6 +1133,9 @@ func (q *Queries) GetRunScheduleForUser(ctx context.Context, arg GetRunScheduleF
 		&i.CiWorkflows,
 		&i.CiArtifacts,
 		&i.FireEpoch,
+		&i.ProviderChoiceMode,
+		&i.ProviderChoiceID,
+		&i.DispatchRevision,
 	)
 	return i, err
 }
@@ -1172,7 +1199,7 @@ func (q *Queries) ListEnabledDefaultsForUser(ctx context.Context, userID uuid.UU
 }
 
 const listRunSchedulesForUser = `-- name: ListRunSchedulesForUser :many
-SELECT id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch FROM run_schedules WHERE user_id = $1 ORDER BY created_at DESC
+SELECT id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch, provider_choice_mode, provider_choice_id, dispatch_revision FROM run_schedules WHERE user_id = $1 ORDER BY created_at DESC
 `
 
 // The owner's schedules, newest first.
@@ -1226,6 +1253,9 @@ func (q *Queries) ListRunSchedulesForUser(ctx context.Context, userID uuid.UUID)
 			&i.CiWorkflows,
 			&i.CiArtifacts,
 			&i.FireEpoch,
+			&i.ProviderChoiceMode,
+			&i.ProviderChoiceID,
+			&i.DispatchRevision,
 		); err != nil {
 			return nil, err
 		}
@@ -1351,12 +1381,14 @@ SET ci_workflows = $1, ci_artifacts = $2,
     harness       = NULL,
     credential_override_mode = NULL,
     credential_override_secret_id = NULL,
+    provider_choice_mode = NULL,
+    provider_choice_id = NULL,
     next_fire_at  = $14,
     customized    = false,
     status        = 'active',
     updated_at    = now()
 WHERE id = $15 AND user_id = $16 AND origin = 'default'
-RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch
+RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch, provider_choice_mode, provider_choice_id, dispatch_revision
 `
 
 type ResetDefaultScheduleParams struct {
@@ -1459,6 +1491,9 @@ func (q *Queries) ResetDefaultSchedule(ctx context.Context, arg ResetDefaultSche
 		&i.CiWorkflows,
 		&i.CiArtifacts,
 		&i.FireEpoch,
+		&i.ProviderChoiceMode,
+		&i.ProviderChoiceID,
+		&i.DispatchRevision,
 	)
 	return i, err
 }
@@ -1467,7 +1502,7 @@ const resumeRecurringSchedule = `-- name: ResumeRecurringSchedule :one
 UPDATE run_schedules
 SET enabled = $1, next_fire_at = $2, updated_at = now()
 WHERE id = $3 AND user_id = $4
-RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch
+RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch, provider_choice_mode, provider_choice_id, dispatch_revision
 `
 
 type ResumeRecurringScheduleParams struct {
@@ -1531,6 +1566,9 @@ func (q *Queries) ResumeRecurringSchedule(ctx context.Context, arg ResumeRecurri
 		&i.CiWorkflows,
 		&i.CiArtifacts,
 		&i.FireEpoch,
+		&i.ProviderChoiceMode,
+		&i.ProviderChoiceID,
+		&i.DispatchRevision,
 	)
 	return i, err
 }
@@ -1539,7 +1577,7 @@ const setRunScheduleEnabled = `-- name: SetRunScheduleEnabled :one
 UPDATE run_schedules
 SET enabled = $1, updated_at = now()
 WHERE id = $2 AND user_id = $3
-RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch
+RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch, provider_choice_mode, provider_choice_id, dispatch_revision
 `
 
 type SetRunScheduleEnabledParams struct {
@@ -1593,6 +1631,9 @@ func (q *Queries) SetRunScheduleEnabled(ctx context.Context, arg SetRunScheduleE
 		&i.CiWorkflows,
 		&i.CiArtifacts,
 		&i.FireEpoch,
+		&i.ProviderChoiceMode,
+		&i.ProviderChoiceID,
+		&i.DispatchRevision,
 	)
 	return i, err
 }
@@ -1601,7 +1642,7 @@ const setRunScheduleStatus = `-- name: SetRunScheduleStatus :one
 UPDATE run_schedules
 SET status = $1, updated_at = now()
 WHERE id = $2
-RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch
+RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch, provider_choice_mode, provider_choice_id, dispatch_revision
 `
 
 type SetRunScheduleStatusParams struct {
@@ -1655,6 +1696,9 @@ func (q *Queries) SetRunScheduleStatus(ctx context.Context, arg SetRunScheduleSt
 		&i.CiWorkflows,
 		&i.CiArtifacts,
 		&i.FireEpoch,
+		&i.ProviderChoiceMode,
+		&i.ProviderChoiceID,
+		&i.DispatchRevision,
 	)
 	return i, err
 }
@@ -1686,11 +1730,13 @@ SET ci_workflows = $1, ci_artifacts = $2,
     harness       = $24,
     credential_override_mode = $25,
     credential_override_secret_id = $26,
-    customized    = $27,
-    status        = 'active',
+    provider_choice_mode = $27,
+    provider_choice_id = $28,
+    customized    = $29,
+    status        = CASE WHEN $30::boolean THEN status ELSE 'active' END,
     updated_at    = now()
-WHERE id = $28 AND user_id = $29
-RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch
+WHERE id = $31 AND user_id = $32
+RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch, provider_choice_mode, provider_choice_id, dispatch_revision
 `
 
 type UpdateRunScheduleParams struct {
@@ -1720,7 +1766,10 @@ type UpdateRunScheduleParams struct {
 	Harness                    pgtype.Text        `json:"harness"`
 	CredentialOverrideMode     pgtype.Text        `json:"credential_override_mode"`
 	CredentialOverrideSecretID pgtype.UUID        `json:"credential_override_secret_id"`
+	ProviderChoiceMode         pgtype.Text        `json:"provider_choice_mode"`
+	ProviderChoiceID           pgtype.UUID        `json:"provider_choice_id"`
 	Customized                 bool               `json:"customized"`
+	PreserveStatus             bool               `json:"preserve_status"`
 	ID                         uuid.UUID          `json:"id"`
 	UserID                     uuid.UUID          `json:"user_id"`
 }
@@ -1763,7 +1812,10 @@ func (q *Queries) UpdateRunSchedule(ctx context.Context, arg UpdateRunSchedulePa
 		arg.Harness,
 		arg.CredentialOverrideMode,
 		arg.CredentialOverrideSecretID,
+		arg.ProviderChoiceMode,
+		arg.ProviderChoiceID,
 		arg.Customized,
+		arg.PreserveStatus,
 		arg.ID,
 		arg.UserID,
 	)
@@ -1809,6 +1861,83 @@ func (q *Queries) UpdateRunSchedule(ctx context.Context, arg UpdateRunSchedulePa
 		&i.CiWorkflows,
 		&i.CiArtifacts,
 		&i.FireEpoch,
+		&i.ProviderChoiceMode,
+		&i.ProviderChoiceID,
+		&i.DispatchRevision,
+	)
+	return i, err
+}
+
+const updateScheduleProviderChoice = `-- name: UpdateScheduleProviderChoice :one
+UPDATE run_schedules
+SET provider_choice_mode = $1,
+    provider_choice_id = $2,
+    customized = customized OR (origin = 'default' AND $1::text IS NOT NULL),
+    updated_at = now()
+WHERE id = $3 AND user_id = $4
+RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch, provider_choice_mode, provider_choice_id, dispatch_revision
+`
+
+type UpdateScheduleProviderChoiceParams struct {
+	ProviderChoiceMode pgtype.Text `json:"provider_choice_mode"`
+	ProviderChoiceID   pgtype.UUID `json:"provider_choice_id"`
+	ID                 uuid.UUID   `json:"id"`
+	UserID             uuid.UUID   `json:"user_id"`
+}
+
+// Repair a choice without altering the next due slot or the occurrence ledger.
+func (q *Queries) UpdateScheduleProviderChoice(ctx context.Context, arg UpdateScheduleProviderChoiceParams) (RunSchedule, error) {
+	row := q.db.QueryRow(ctx, updateScheduleProviderChoice,
+		arg.ProviderChoiceMode,
+		arg.ProviderChoiceID,
+		arg.ID,
+		arg.UserID,
+	)
+	var i RunSchedule
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.RepoID,
+		&i.Target,
+		&i.IssueIid,
+		&i.Labels,
+		&i.Prompt,
+		&i.Timing,
+		&i.CronExpr,
+		&i.RunAt,
+		&i.Timezone,
+		&i.NextFireAt,
+		&i.LastFiredAt,
+		&i.AutoApprove,
+		&i.WaitOnLimit,
+		&i.Enabled,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.MaxIssues,
+		&i.Guidance,
+		&i.Model,
+		&i.OverrideSubagentModel,
+		&i.LastFire,
+		&i.Origin,
+		&i.CatalogSlug,
+		&i.Customized,
+		&i.SiblingGroupID,
+		&i.MrReworkEnabled,
+		&i.OutputMode,
+		&i.Harness,
+		&i.CredentialOverrideMode,
+		&i.CredentialOverrideSecretID,
+		&i.CapacityLimit,
+		&i.CapacityRoomNeeded,
+		&i.RemoveLabelOnDispatch,
+		&i.RecentFires,
+		&i.CiWorkflows,
+		&i.CiArtifacts,
+		&i.FireEpoch,
+		&i.ProviderChoiceMode,
+		&i.ProviderChoiceID,
+		&i.DispatchRevision,
 	)
 	return i, err
 }

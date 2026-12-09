@@ -836,13 +836,16 @@ SET last_fire = $1,
       THEN jsonb_path_query_array(jsonb_build_array($1::jsonb) || recent_fires, '$[0 to 9]')
       ELSE recent_fires END,
     updated_at = now()
-WHERE id = $2 AND timing = 'once' AND status = 'active' AND fire_epoch = $3
+WHERE id = $2 AND timing = 'once' AND status = 'active' AND fire_epoch = $3 AND dispatch_revision = $4
+  AND next_fire_at = $5 AND enabled AND status = 'active'
 `
 
 type RecordScheduleHeldFireParams struct {
-	LastFire  []byte    `json:"last_fire"`
-	ID        uuid.UUID `json:"id"`
-	FireEpoch int64     `json:"fire_epoch"`
+	LastFire           []byte             `json:"last_fire"`
+	ID                 uuid.UUID          `json:"id"`
+	FireEpoch          int64              `json:"fire_epoch"`
+	DispatchRevision   int64              `json:"dispatch_revision"`
+	ExpectedNextFireAt pgtype.Timestamptz `json:"expected_next_fire_at"`
 }
 
 // A one-time schedule held on credential_disabled (PRD #1732 D2) records why it waits: only
@@ -851,7 +854,13 @@ type RecordScheduleHeldFireParams struct {
 // concurrent edit, disable or fire is never overwritten with a stale hold; fire_epoch (issue #4512)
 // additionally refuses a hold from an occurrence a re-arm has since replaced.
 func (q *Queries) RecordScheduleHeldFire(ctx context.Context, arg RecordScheduleHeldFireParams) (int64, error) {
-	result, err := q.db.Exec(ctx, recordScheduleHeldFire, arg.LastFire, arg.ID, arg.FireEpoch)
+	result, err := q.db.Exec(ctx, recordScheduleHeldFire,
+		arg.LastFire,
+		arg.ID,
+		arg.FireEpoch,
+		arg.DispatchRevision,
+		arg.ExpectedNextFireAt,
+	)
 	if err != nil {
 		return 0, err
 	}

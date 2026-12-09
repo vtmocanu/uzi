@@ -20,12 +20,14 @@ INSERT INTO run_schedules (
     user_id, repo_id, target, issue_iid, labels, prompt, ci_workflows, ci_artifacts,
     timing, cron_expr, run_at, timezone, next_fire_at,
     auto_approve, wait_on_limit, mr_rework_enabled, enabled, max_issues, guidance, model, output_mode, override_subagent_model,
-    remove_label_on_dispatch, capacity_limit, capacity_room_needed, sibling_group_id, harness, credential_override_mode, credential_override_secret_id
+    remove_label_on_dispatch, capacity_limit, capacity_room_needed, sibling_group_id, harness, credential_override_mode, credential_override_secret_id,
+    provider_choice_mode, provider_choice_id
 ) VALUES (
     @user_id, @repo_id, @target, sqlc.narg('issue_iid'), sqlc.narg('labels'), sqlc.narg('prompt'), sqlc.narg('ci_workflows'), sqlc.narg('ci_artifacts'),
     @timing, sqlc.narg('cron_expr'), sqlc.narg('run_at'), @timezone, sqlc.narg('next_fire_at'),
     @auto_approve, @wait_on_limit, sqlc.narg('mr_rework_enabled'), @enabled, sqlc.narg('max_issues'), sqlc.narg('guidance'), sqlc.narg('model'), sqlc.narg('output_mode'), @override_subagent_model,
-    @remove_label_on_dispatch, sqlc.narg('capacity_limit'), sqlc.narg('capacity_room_needed'), sqlc.narg('sibling_group_id'), sqlc.narg('harness'), sqlc.narg('credential_override_mode'), sqlc.narg('credential_override_secret_id')
+    @remove_label_on_dispatch, sqlc.narg('capacity_limit'), sqlc.narg('capacity_room_needed'), sqlc.narg('sibling_group_id'), sqlc.narg('harness'), sqlc.narg('credential_override_mode'), sqlc.narg('credential_override_secret_id'),
+    sqlc.narg('provider_choice_mode'), sqlc.narg('provider_choice_id')
 )
 RETURNING *;
 
@@ -103,6 +105,8 @@ SET ci_workflows = sqlc.narg('ci_workflows'), ci_artifacts = sqlc.narg('ci_artif
     harness       = NULL,
     credential_override_mode = NULL,
     credential_override_secret_id = NULL,
+    provider_choice_mode = NULL,
+    provider_choice_id = NULL,
     next_fire_at  = @next_fire_at,
     customized    = false,
     status        = 'active',
@@ -168,9 +172,21 @@ SET ci_workflows = sqlc.narg('ci_workflows'), ci_artifacts = sqlc.narg('ci_artif
     harness       = sqlc.narg('harness'),
     credential_override_mode = sqlc.narg('credential_override_mode'),
     credential_override_secret_id = sqlc.narg('credential_override_secret_id'),
+    provider_choice_mode = sqlc.narg('provider_choice_mode'),
+    provider_choice_id = sqlc.narg('provider_choice_id'),
     customized    = @customized,
-    status        = 'active',
+    status        = CASE WHEN @preserve_status::boolean THEN status ELSE 'active' END,
     updated_at    = now()
+WHERE id = @id AND user_id = @user_id
+RETURNING *;
+
+-- name: UpdateScheduleProviderChoice :one
+-- Repair a choice without altering the next due slot or the occurrence ledger.
+UPDATE run_schedules
+SET provider_choice_mode = sqlc.narg('provider_choice_mode'),
+    provider_choice_id = sqlc.narg('provider_choice_id'),
+    customized = customized OR (origin = 'default' AND sqlc.narg('provider_choice_mode')::text IS NOT NULL),
+    updated_at = now()
 WHERE id = @id AND user_id = @user_id
 RETURNING *;
 

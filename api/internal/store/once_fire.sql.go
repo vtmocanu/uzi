@@ -23,16 +23,19 @@ SET last_fired_at = $1,
       THEN jsonb_path_query_array(jsonb_build_array($4::jsonb) || recent_fires, '$[0 to 9]')
       ELSE recent_fires END,
     updated_at    = now()
-WHERE id = $5 AND fire_epoch = $6 AND status = 'active'
+WHERE id = $5 AND fire_epoch = $6 AND dispatch_revision = $7
+  AND next_fire_at = $8 AND enabled AND status = 'active'
 `
 
 type AdvanceOnceScheduleGuardedParams struct {
-	LastFiredAt pgtype.Timestamptz `json:"last_fired_at"`
-	NextFireAt  pgtype.Timestamptz `json:"next_fire_at"`
-	Status      string             `json:"status"`
-	LastFire    []byte             `json:"last_fire"`
-	ID          uuid.UUID          `json:"id"`
-	FireEpoch   int64              `json:"fire_epoch"`
+	LastFiredAt        pgtype.Timestamptz `json:"last_fired_at"`
+	NextFireAt         pgtype.Timestamptz `json:"next_fire_at"`
+	Status             string             `json:"status"`
+	LastFire           []byte             `json:"last_fire"`
+	ID                 uuid.UUID          `json:"id"`
+	FireEpoch          int64              `json:"fire_epoch"`
+	DispatchRevision   int64              `json:"dispatch_revision"`
+	ExpectedNextFireAt pgtype.Timestamptz `json:"expected_next_fire_at"`
 }
 
 // AdvanceSchedule for a once fire, guarded to the claimed occurrence and a still-active row:
@@ -45,6 +48,8 @@ func (q *Queries) AdvanceOnceScheduleGuarded(ctx context.Context, arg AdvanceOnc
 		arg.LastFire,
 		arg.ID,
 		arg.FireEpoch,
+		arg.DispatchRevision,
+		arg.ExpectedNextFireAt,
 	)
 	if err != nil {
 		return 0, err
@@ -63,20 +68,22 @@ SET last_fired_at = $1,
       THEN jsonb_path_query_array(jsonb_build_array($4::jsonb) || recent_fires, '$[0 to 9]')
       ELSE recent_fires END,
     updated_at    = now()
-WHERE id = $5 AND fire_epoch = $6
+WHERE id = $5 AND fire_epoch = $6 AND dispatch_revision = $7
+  AND next_fire_at = $8 AND enabled AND status = 'active'
 `
 
 type AdvanceScheduleGuardedParams struct {
-	LastFiredAt pgtype.Timestamptz `json:"last_fired_at"`
-	NextFireAt  pgtype.Timestamptz `json:"next_fire_at"`
-	Status      string             `json:"status"`
-	LastFire    []byte             `json:"last_fire"`
-	ID          uuid.UUID          `json:"id"`
-	FireEpoch   int64              `json:"fire_epoch"`
+	LastFiredAt        pgtype.Timestamptz `json:"last_fired_at"`
+	NextFireAt         pgtype.Timestamptz `json:"next_fire_at"`
+	Status             string             `json:"status"`
+	LastFire           []byte             `json:"last_fire"`
+	ID                 uuid.UUID          `json:"id"`
+	FireEpoch          int64              `json:"fire_epoch"`
+	DispatchRevision   int64              `json:"dispatch_revision"`
+	ExpectedNextFireAt pgtype.Timestamptz `json:"expected_next_fire_at"`
 }
 
-// AdvanceSchedule for a recurring fire, guarded to the claimed fire_epoch: a recurring row's
-// epoch never moves, so this only refuses a row converted to once mid-fire.
+// AdvanceSchedule for a recurring fire, guarded to the config and due slot claimed.
 func (q *Queries) AdvanceScheduleGuarded(ctx context.Context, arg AdvanceScheduleGuardedParams) (int64, error) {
 	result, err := q.db.Exec(ctx, advanceScheduleGuarded,
 		arg.LastFiredAt,
@@ -85,6 +92,8 @@ func (q *Queries) AdvanceScheduleGuarded(ctx context.Context, arg AdvanceSchedul
 		arg.LastFire,
 		arg.ID,
 		arg.FireEpoch,
+		arg.DispatchRevision,
+		arg.ExpectedNextFireAt,
 	)
 	if err != nil {
 		return 0, err
@@ -248,18 +257,26 @@ func (q *Queries) OnceFireRunExists(ctx context.Context, arg OnceFireRunExistsPa
 const parkScheduleGuarded = `-- name: ParkScheduleGuarded :execrows
 UPDATE run_schedules
 SET status = 'error', updated_at = now()
-WHERE id = $1 AND fire_epoch = $2 AND status = 'active'
+WHERE id = $1 AND fire_epoch = $2 AND dispatch_revision = $3
+  AND next_fire_at = $4 AND enabled AND status = 'active'
 `
 
 type ParkScheduleGuardedParams struct {
-	ID        uuid.UUID `json:"id"`
-	FireEpoch int64     `json:"fire_epoch"`
+	ID                 uuid.UUID          `json:"id"`
+	FireEpoch          int64              `json:"fire_epoch"`
+	DispatchRevision   int64              `json:"dispatch_revision"`
+	ExpectedNextFireAt pgtype.Timestamptz `json:"expected_next_fire_at"`
 }
 
 // Parks a schedule at status='error' (a permanent fire error), for every timing, guarded to
 // the claimed occurrence and a still-active row. Zero rows means the fire is stale.
 func (q *Queries) ParkScheduleGuarded(ctx context.Context, arg ParkScheduleGuardedParams) (int64, error) {
-	result, err := q.db.Exec(ctx, parkScheduleGuarded, arg.ID, arg.FireEpoch)
+	result, err := q.db.Exec(ctx, parkScheduleGuarded,
+		arg.ID,
+		arg.FireEpoch,
+		arg.DispatchRevision,
+		arg.ExpectedNextFireAt,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -269,19 +286,28 @@ func (q *Queries) ParkScheduleGuarded(ctx context.Context, arg ParkScheduleGuard
 const recordOnceFirePartial = `-- name: RecordOnceFirePartial :execrows
 UPDATE run_schedules
 SET last_fire = $1, updated_at = now()
-WHERE id = $2 AND fire_epoch = $3 AND status = 'active' AND timing = 'once'
+WHERE id = $2 AND fire_epoch = $3 AND dispatch_revision = $4
+  AND next_fire_at = $5 AND enabled AND status = 'active' AND timing = 'once'
 `
 
 type RecordOnceFirePartialParams struct {
-	LastFire  []byte    `json:"last_fire"`
-	ID        uuid.UUID `json:"id"`
-	FireEpoch int64     `json:"fire_epoch"`
+	LastFire           []byte             `json:"last_fire"`
+	ID                 uuid.UUID          `json:"id"`
+	FireEpoch          int64              `json:"fire_epoch"`
+	DispatchRevision   int64              `json:"dispatch_revision"`
+	ExpectedNextFireAt pgtype.Timestamptz `json:"expected_next_fire_at"`
 }
 
 // The partial / held summary of a still-active once schedule's fire: last_fire only, never
 // recent_fires, guarded to the claimed occurrence so a stale fire writes nothing.
 func (q *Queries) RecordOnceFirePartial(ctx context.Context, arg RecordOnceFirePartialParams) (int64, error) {
-	result, err := q.db.Exec(ctx, recordOnceFirePartial, arg.LastFire, arg.ID, arg.FireEpoch)
+	result, err := q.db.Exec(ctx, recordOnceFirePartial,
+		arg.LastFire,
+		arg.ID,
+		arg.FireEpoch,
+		arg.DispatchRevision,
+		arg.ExpectedNextFireAt,
+	)
 	if err != nil {
 		return 0, err
 	}
