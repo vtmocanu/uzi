@@ -148,6 +148,9 @@ func (s *Service) createRunResolved(ctx context.Context, userID uuid.UUID, expli
 		}, origins...)
 		return run, err
 	}
+	if len(origins) > 0 && origins[0].ProviderChoice.mode != "" {
+		return store.Run{}, errProviderCreateRequiresTx
+	}
 	if len(origins) > 0 && origins[0].CheckerLane {
 		if explicit == nil {
 			return store.Run{}, ErrProviderLaneUnsupported

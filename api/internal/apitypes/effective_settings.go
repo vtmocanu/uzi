@@ -138,6 +138,9 @@ type PreviewCredentialOverrideRequest struct {
 // exactly as create does and never trimmed. A model choice opts the run out of automatic harness
 // selection, as it does at create.
 type StartPreviewRequest struct {
+	RepoID             *string                           `json:"repo_id,omitempty"`
+	IssueIID           *int64                            `json:"issue_iid,omitempty"`
+	Provider           *string                           `json:"provider,omitempty"`
 	Harness            *string                           `json:"harness"`
 	CredentialOverride *PreviewCredentialOverrideRequest `json:"credential_override"`
 	Model              *string                           `json:"model,omitempty"`
@@ -172,16 +175,25 @@ type StartPreviewAlternativeDTO struct {
 // PlanPhase (PRD #3252) is present only when the harness is decided and the owner's planning
 // model or effort applies; a start-time model or effort the request carries is frozen into both
 // phases, so that setting stays out of the planning lane. It is omitted on every other response.
+// StartPreviewProviderDTO identifies a visible provider which can serve the proposed run.
+type StartPreviewProviderDTO struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Engine string `json:"engine"`
+}
+
 type StartPreviewDTO struct {
-	Version       int                          `json:"version"`
-	Harness       *HarnessValueDTO             `json:"harness"`
-	Refusal       *string                      `json:"refusal"`
-	RefusalDetail *string                      `json:"refusal_detail"`
-	Credential    *CredentialDTO               `json:"credential"`
-	WorkerModel   *ModelSettingCellDTO         `json:"worker_model,omitempty"`
-	WorkerEffort  *EffortSettingCellDTO        `json:"worker_effort,omitempty"`
-	PlanPhase     *EffectivePlanPhaseDTO       `json:"plan_phase,omitempty"`
-	Alternatives  []StartPreviewAlternativeDTO `json:"alternatives,omitempty"`
+	ProviderCandidates *[]StartPreviewProviderDTO   `json:"provider_candidates,omitempty"`
+	Provider           *StartPreviewProviderDTO     `json:"provider,omitempty"`
+	Version            int                          `json:"version"`
+	Harness            *HarnessValueDTO             `json:"harness"`
+	Refusal            *string                      `json:"refusal"`
+	RefusalDetail      *string                      `json:"refusal_detail"`
+	Credential         *CredentialDTO               `json:"credential"`
+	WorkerModel        *ModelSettingCellDTO         `json:"worker_model,omitempty"`
+	WorkerEffort       *EffortSettingCellDTO        `json:"worker_effort,omitempty"`
+	PlanPhase          *EffectivePlanPhaseDTO       `json:"plan_phase,omitempty"`
+	Alternatives       []StartPreviewAlternativeDTO `json:"alternatives,omitempty"`
 }
 
 // OptionalText distinguishes an omitted string field from an explicit null and a value, like

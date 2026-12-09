@@ -44,6 +44,8 @@ func providerSourceReasonText(reason string) string {
 		return "it has no key"
 	case workersvc.SourceUnusableKeyDisabled:
 		return "its key is disabled"
+	case workersvc.SourceUnusableBindingChanged:
+		return "the provider revision or key binding changed; retry the request"
 	case workersvc.SourceUnusableProviderMissing:
 		return "the provider no longer exists"
 	case workersvc.SourceUnusableNotGranted:
@@ -63,8 +65,16 @@ func writeProviderCreateRefusal(w http.ResponseWriter, err error) bool {
 	var unmapped *workersvc.ProviderModelUnmappedError
 	switch {
 	case errors.As(err, &unusable):
-		httpx.ErrorReason(w, http.StatusConflict,
-			providerSourceUnusableRunMessagePrefix+providerSourceReasonText(unusable.Reason), reasonProviderSourceUnusable)
+		message := providerSourceUnusableRunMessagePrefix + providerSourceReasonText(unusable.Reason)
+		if unusable.Named {
+			httpx.JSON(w, http.StatusConflict, map[string]string{
+				"error":  "the chosen provider cannot serve this run: " + providerSourceReasonText(unusable.Reason),
+				"reason": reasonProviderSourceUnusable,
+				"detail": unusable.Reason,
+			})
+		} else {
+			httpx.ErrorReason(w, http.StatusConflict, message, reasonProviderSourceUnusable)
+		}
 	case errors.Is(err, workersvc.ErrProviderSourceUnusable):
 		httpx.ErrorReason(w, http.StatusConflict, "your source is a model provider that cannot serve a run", reasonProviderSourceUnusable)
 	case errors.Is(err, workersvc.ErrProviderLaneUnsupported):

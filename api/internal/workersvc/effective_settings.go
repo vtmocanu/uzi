@@ -66,6 +66,7 @@ type PredictOrigin struct {
 	TriggerSource     string
 	Model             *string
 	AnthropicOverride bool
+	VendorOnly        bool
 }
 
 // IssueStartOrigin is the origin of a manual issue start with no model and no override: what the
@@ -128,7 +129,7 @@ func (s *Service) PredictHarness(ctx context.Context, userID uuid.UUID, explicit
 	if !ok {
 		return HarnessPrediction{}, errHarnessStoreUnavailable
 	}
-	res, err := s.resolveRunHarnessQ(ctx, userID, explicit, q)
+	res, err := s.resolveRunHarnessMode(ctx, userID, explicit, q, o.VendorOnly)
 	if err != nil {
 		return HarnessPrediction{}, err
 	}
@@ -155,7 +156,7 @@ func (s *Service) PredictHarness(ctx context.Context, userID uuid.UUID, explicit
 			// D13), exactly as evaluateCreationOverflow does.
 			// The pure D11 answer stands: no policy can move the harness.
 		default:
-			applies, aerr := s.overflowApplies(ctx, q, userID, res)
+			applies, aerr := s.overflowApplies(ctx, q, userID, res, o.VendorOnly)
 			if aerr != nil {
 				return HarnessPrediction{}, aerr
 			}
@@ -185,7 +186,7 @@ func predictRule(r harnessRule) string {
 // for res: the other harness must be usable (else the decision is excluded), and a Claude-preferred
 // creation excludes overflow when the default Codex subscription is structurally unavailable (the
 // Claude run must not fail on an unavailable destination). It reads no limit evidence.
-func (s *Service) overflowApplies(ctx context.Context, q predictStore, userID uuid.UUID, res resolvedHarness) (bool, error) {
+func (s *Service) overflowApplies(ctx context.Context, q predictStore, userID uuid.UUID, res resolvedHarness, vendorOnly bool) (bool, error) {
 	if res.ClaudeSourceSet || res.CodexSourceSet {
 		return false, nil // mirrors evaluateCreationOverflow's exclusion for a set provider source
 	}
@@ -193,7 +194,7 @@ func (s *Service) overflowApplies(ctx context.Context, q predictStore, userID uu
 	if res.Harness == HarnessClaude {
 		otherHarness = HarnessCodex
 	}
-	other, err := s.resolveRunHarnessQ(ctx, userID, &otherHarness, q)
+	other, err := s.resolveRunHarnessMode(ctx, userID, &otherHarness, q, vendorOnly)
 	if err != nil {
 		if errors.Is(err, errNoCredentialForHarness) || errors.Is(err, errNoUsableCredential) || errors.Is(err, errCodexPoolUnavailable) {
 			return false, nil

@@ -32,6 +32,48 @@ func (q *Queries) DeleteUserTemplateAllocations(ctx context.Context, userID pgty
 	return err
 }
 
+const hasUnmappedClaimAgentTemplate = `-- name: HasUnmappedClaimAgentTemplate :one
+SELECT EXISTS (
+    SELECT 1 FROM agent_templates t
+    LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = $1
+    LEFT JOIN agent_template_allocations g ON g.template_id = t.id AND g.user_id IS NULL
+    CROSS JOIN LATERAL (SELECT btrim(t.model, $2::text) AS model) m
+    WHERE (t.scope IN ('builtin', 'global') OR (t.scope = 'user' AND t.user_id = $1))
+      AND CASE WHEN uo.template_id IS NOT NULL THEN uo.enabled ELSE COALESCE(g.enabled, false) END
+      AND NOT (t.scope = 'user' AND EXISTS (
+          SELECT 1 FROM agent_templates s WHERE s.scope <> 'user' AND s.name = t.name
+      ))
+      AND m.model <> ''
+      AND NOT CASE WHEN m.model = ANY($3::text[])
+          THEN m.model = ANY($4::text[])
+          ELSE m.model = ANY($5::text[])
+      END
+)::boolean
+`
+
+type HasUnmappedClaimAgentTemplateParams struct {
+	UserID        pgtype.UUID `json:"user_id"`
+	Whitespace    string      `json:"whitespace"`
+	Aliases       []string    `json:"aliases"`
+	MappedAliases []string    `json:"mapped_aliases"`
+	MappedTargets []string    `json:"mapped_targets"`
+}
+
+// Same visibility, allocation, and shared-name precedence as ListClaimAgentTemplates.
+// A preview needs only the existence of a template whose model would fail the map.
+func (q *Queries) HasUnmappedClaimAgentTemplate(ctx context.Context, arg HasUnmappedClaimAgentTemplateParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasUnmappedClaimAgentTemplate,
+		arg.UserID,
+		arg.Whitespace,
+		arg.Aliases,
+		arg.MappedAliases,
+		arg.MappedTargets,
+	)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const insertSharedTemplateAllocation = `-- name: InsertSharedTemplateAllocation :exec
 INSERT INTO agent_template_allocations (template_id, user_id, enabled)
 VALUES ($1, NULL, true)

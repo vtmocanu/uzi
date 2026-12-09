@@ -123,7 +123,11 @@ var ErrCredentialDisabled = errors.New("credential is disabled; enable it in Set
 // credential_disabled skip) for a disabled pin, and nil otherwise; a pin whose credential was
 // deleted keeps today's behaviour (the FK nulled it, so it inherits).
 func checkStoredOverrideEnabled(ctx context.Context, q credentialSecretMetaReader, userID uuid.UUID, o *CredentialOverride) error {
-	if o != nil {
+	return checkStoredOverride(ctx, q, userID, o, true)
+}
+
+func checkStoredOverride(ctx context.Context, q credentialSecretMetaReader, userID uuid.UUID, o *CredentialOverride, refuseProvider bool) error {
+	if refuseProvider && o != nil {
 		// PRD #4320 D8: a stored override (a schedule's) never rides a provider-sourced owner's run.
 		if err := refuseOverrideForProviderOwner(ctx, q, userID); err != nil {
 			return err
@@ -210,6 +214,11 @@ func (s *Service) ResolveCredentialOverrideOn(ctx context.Context, q *store.Quer
 // a pinned request, the only mode that names a credential.
 func (s *Service) validateCredentialOverride(ctx context.Context, userID uuid.UUID, kind, harness, mode string, secretID *uuid.UUID) (*CredentialOverride, error) {
 	return validateCredentialOverrideOn(ctx, s.q, userID, kind, harness, mode, secretID)
+}
+
+// ResolveVendorIssueCredentialOverride validates a vendor-only issue preview's override.
+func (s *Service) ResolveVendorIssueCredentialOverride(ctx context.Context, userID uuid.UUID, harness Harness, mode string, secretID *uuid.UUID) (*CredentialOverride, error) {
+	return validateCredentialOverrideCore(ctx, s.q, userID, runkind.Issue, string(harness), mode, secretID, false)
 }
 
 // validateRunSwitchOverride is the live-switch validation of SetRunCredential: the same validator

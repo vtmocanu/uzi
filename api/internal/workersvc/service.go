@@ -1577,6 +1577,8 @@ type Store interface {
 
 // Params are the runtime knobs the service needs, mirrored from config.
 type Params struct {
+	// BeforeNamedProviderLock is a test barrier after the visible snapshot and before the secret lock.
+	BeforeNamedProviderLock func(context.Context)
 	// ProviderAllowedBaseURLs and ProviderAllowLoopback (PRD #4320) mirror config's operator
 	// allowlist of model-provider base URLs. The api is the destination authority: run creation
 	// re-checks a provider source (and an inherited binding) against them. Empty = feature off,
@@ -8453,7 +8455,7 @@ func (s *Service) deleteWorkerGuarded(ctx context.Context, userID, workerID uuid
 // PRD #1429 M2: explicit is the manual request's optional harness (D2), nil ⇒ implicit D11;
 // rawOverride is the raw #1247 credential override validated against the resolved harness inside
 // the create transaction (D5). The old pre-transaction createRunEffectiveHarness guesser is gone.
-func (s *Service) CreateRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, description string, waitOnLimit *bool, mrReworkEnabled *bool, force bool, seed *SeededPlan, requested *AgentSelection, explicit *Harness, rawOverride *RawCredentialOverride, model, effort *string) (store.Run, error) {
+func (s *Service) CreateRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, description string, waitOnLimit *bool, mrReworkEnabled *bool, force bool, seed *SeededPlan, requested *AgentSelection, explicit *Harness, rawOverride *RawCredentialOverride, model, effort *string, provider ...*string) (store.Run, error) {
 	// waitOnLimit nil ⇒ inherit the owner's default. It is a *bool rather than a bool
 	// because "the caller said false" and "the caller said nothing" are different
 	// requests, and collapsing them would make every API client that omits the field
@@ -8476,7 +8478,7 @@ func (s *Service) CreateRun(ctx context.Context, userID, repoID uuid.UUID, issue
 	// credOverride nil ⇒ inherit the worker binding (PRD #1247 M1); the create-time
 	// user choice is wired in M2. Threaded through the signature now so M2 does not
 	// reopen this seam (the freeze).
-	return s.createRun(ctx, userID, repoID, issueIID, "manual", description, false, waitOnLimit, mrReworkEnabled, model, runOverrideSource(model), effort, false, force, seed, requested, nil /*credOverride: manual uses rawOverride*/, explicit, rawOverride, nil /*progress*/)
+	return s.createRun(ctx, userID, repoID, issueIID, "manual", description, false, waitOnLimit, mrReworkEnabled, model, runOverrideSource(model), effort, false, force, seed, requested, nil /*credOverride: manual uses rawOverride*/, explicit, rawOverride, nil /*progress*/, provider...)
 }
 
 // CreateScheduledRun queues a NON-auto-approve scheduled issue run (PRD #241: a timer
@@ -8568,7 +8570,7 @@ type SeededPlan struct {
 // inferred from triggerSource: run_override from a manual request's model, schedule_pin from a
 // schedule's, none otherwise. A run_override model is checked against the resolved harness inside
 // the create transaction; effort, when present, is stamped with effort_source run_override.
-func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, triggerSource string, description string, autoApprove bool, waitOnLimit *bool, mrReworkEnabled *bool, model *string, modelSrc modelSource, effort *string, overrideSubagentModel bool, force bool, seed *SeededPlan, requested *AgentSelection, credOverride *CredentialOverride, explicit *Harness, rawOverride *RawCredentialOverride, progress *OnceFireProgress) (store.Run, error) {
+func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, triggerSource string, description string, autoApprove bool, waitOnLimit *bool, mrReworkEnabled *bool, model *string, modelSrc modelSource, effort *string, overrideSubagentModel bool, force bool, seed *SeededPlan, requested *AgentSelection, credOverride *CredentialOverride, explicit *Harness, rawOverride *RawCredentialOverride, progress *OnceFireProgress, provider ...*string) (store.Run, error) {
 	// Issue #4512: a non-nil progress is a scheduled once-sweep admission. It fails closed (nothing
 	// read, locked or written) without a transaction, or when its context disagrees with the create
 	// arguments; nil is today's behaviour exactly.
@@ -8874,6 +8876,18 @@ func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issue
 	if len(description) > MaxIssueDescriptionBytes {
 		return store.Run{}, ErrDescriptionTooLarge
 	}
+	var choice issueProviderChoice
+	if len(provider) != 0 && provider[0] != nil {
+		choice, err = s.resolveIssueProviderChoice(ctx, userID, *provider[0], explicit, capture, row.ForgeProjectID, issueIID,
+			credOverride != nil || (rawOverride != nil && rawOverride.Mode != CredentialOverrideModeInherit))
+		if err != nil {
+			return store.Run{}, err
+		}
+		if choice.named() {
+			engine := Harness(choice.snapshot.Engine)
+			explicit = &engine
+		}
+	}
 	// PRD #1226 M1 (D1), #1626: stamp the run as INTERLOCKED before its first claim when the
 	// completion-interlock switch is on (default ON; an explicit "false" row is the
 	// admin kill-switch). completionInterlockOn returns false for a nil reader or any read
@@ -8926,7 +8940,7 @@ func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issue
 		// no second connection is taken while this closure holds the run-branch lock.
 		effOverride := credOverride
 		requestOverride := rawOverride
-		if requestOverride != nil && requestOverride.Mode == CredentialOverrideModeInherit && clearsInheritOverride(resolved) {
+		if requestOverride != nil && requestOverride.Mode == CredentialOverrideModeInherit && (choice.named() || clearsInheritOverride(resolved)) {
 			// Inherit carries no Anthropic assignment. Normalize it only for
 			// a creation-time overflow or an automatic decision that chose Codex;
 			// the shared validator retains its existing Codex refusal for
@@ -8934,12 +8948,12 @@ func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issue
 			requestOverride = nil
 		}
 		if requestOverride != nil {
-			ov, verr := validateCredentialOverrideOn(ctx, q, userID, runkind.Issue, string(resolved.Harness), requestOverride.Mode, requestOverride.SecretID)
+			ov, verr := validateCredentialOverrideCore(ctx, q, userID, runkind.Issue, string(resolved.Harness), requestOverride.Mode, requestOverride.SecretID, !choice.vendorOnly())
 			if verr != nil {
 				return store.Run{}, verr
 			}
 			effOverride = ov
-		} else if err := checkStoredOverrideEnabled(ctx, q, userID, credOverride); err != nil {
+		} else if err := checkStoredOverride(ctx, q, userID, credOverride, !choice.vendorOnly()); err != nil {
 			// PRD #1732 D2: a schedule's stored pin that has since been disabled starts no
 			// run on it; the scheduler records the credential_disabled skip.
 			return store.Run{}, err
@@ -9068,6 +9082,7 @@ func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issue
 			ModelProviderKeyMode:     bindingOf(resolved).KeyMode,
 			ModelProviderKeySecretID: bindingOf(resolved).KeySecret,
 			ModelProviderKeyRev:      bindingOf(resolved).KeyRev,
+			ProviderChoice:           resolved.ProviderChoice,
 			CapturedPlanCrossCheck:   capturedCreationFlag(resolved.CreationPolicy, true),
 			CapturedCodeCrossCheck:   capturedCreationFlag(resolved.CreationPolicy, false),
 			// PRD #1247 / #1429 M2: the per-run credential override columns, from the effective override
@@ -9088,7 +9103,7 @@ func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issue
 		}
 		return created, nil
 	}, harnessCreationOrigin{
-		Kind: "issue", TriggerSource: triggerSource, Explicit: explicit, Model: model,
+		Kind: "issue", TriggerSource: triggerSource, Explicit: explicit, Model: model, ProviderChoice: choice,
 		AnthropicOverride: credOverride != nil || (rawOverride != nil && rawOverride.Mode != CredentialOverrideModeInherit),
 		ConsumerGateRepo:  gateRepoOf(repoID),
 	})

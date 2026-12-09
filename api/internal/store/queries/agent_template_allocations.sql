@@ -71,3 +71,23 @@ ON CONFLICT DO NOTHING;
 INSERT INTO agent_template_allocations (template_id, user_id, enabled)
 SELECT id, NULL, true FROM agent_templates WHERE name = @name AND scope <> 'user'
 ON CONFLICT DO NOTHING;
+
+-- name: HasUnmappedClaimAgentTemplate :one
+-- Same visibility, allocation, and shared-name precedence as ListClaimAgentTemplates.
+-- A preview needs only the existence of a template whose model would fail the map.
+SELECT EXISTS (
+    SELECT 1 FROM agent_templates t
+    LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = sqlc.arg(user_id)
+    LEFT JOIN agent_template_allocations g ON g.template_id = t.id AND g.user_id IS NULL
+    CROSS JOIN LATERAL (SELECT btrim(t.model, sqlc.arg(whitespace)::text) AS model) m
+    WHERE (t.scope IN ('builtin', 'global') OR (t.scope = 'user' AND t.user_id = sqlc.arg(user_id)))
+      AND CASE WHEN uo.template_id IS NOT NULL THEN uo.enabled ELSE COALESCE(g.enabled, false) END
+      AND NOT (t.scope = 'user' AND EXISTS (
+          SELECT 1 FROM agent_templates s WHERE s.scope <> 'user' AND s.name = t.name
+      ))
+      AND m.model <> ''
+      AND NOT CASE WHEN m.model = ANY(sqlc.arg(aliases)::text[])
+          THEN m.model = ANY(sqlc.arg(mapped_aliases)::text[])
+          ELSE m.model = ANY(sqlc.arg(mapped_targets)::text[])
+      END
+)::boolean;

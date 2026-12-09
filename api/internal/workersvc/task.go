@@ -313,6 +313,7 @@ func (s *Service) CreateTaskReviewRun(ctx context.Context, userID, repoID, targe
 			ModelProviderKeyMode:     bindingOf(resolved).KeyMode,
 			ModelProviderKeySecretID: bindingOf(resolved).KeySecret,
 			ModelProviderKeyRev:      bindingOf(resolved).KeyRev,
+			ProviderChoice:           resolved.ProviderChoice,
 		})
 	}, origin)
 	if err != nil {
@@ -396,6 +397,7 @@ func (s *Service) CreateThenFixRun(ctx context.Context, userID, repoID, original
 			ModelProviderKeyMode:     bindingOf(resolved).KeyMode,
 			ModelProviderKeySecretID: bindingOf(resolved).KeySecret,
 			ModelProviderKeyRev:      bindingOf(resolved).KeyRev,
+			ProviderChoice:           resolved.ProviderChoice,
 			BudgetWallSeconds:        budgetWall,
 			BudgetMaxIterations:      budgetIters,
 			// PRD #35: stamp the owner's usage-limit-parking default, same as CreateTaskRun —

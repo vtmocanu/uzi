@@ -1899,6 +1899,7 @@ type Run struct {
 	CheckpointTipGenerationTip        pgtype.Text        `json:"checkpoint_tip_generation_tip"`
 	PublicationAuthHoldGeneration     pgtype.Int8        `json:"publication_auth_hold_generation"`
 	PlanExpiredAt                     pgtype.Timestamptz `json:"plan_expired_at"`
+	ProviderChoice                    pgtype.Text        `json:"provider_choice"`
 }
 
 type RunCompletionAttempt struct {

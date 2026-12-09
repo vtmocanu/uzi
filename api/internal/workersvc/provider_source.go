@@ -74,6 +74,7 @@ const (
 	SourceUnusableKeyMissing      = "key_missing"
 	SourceUnusableKeyDisabled     = "key_disabled"
 	SourceUnusableInvalid         = "provider_invalid"
+	SourceUnusableBindingChanged  = "binding_changed"
 	// SourceUnusableNotGranted: the selected definition is organization-funded and the owner is not (or no
 	// longer) granted it (PRD #4540 D11, D15). The resolver reads nothing else about it.
 	SourceUnusableNotGranted = "not_granted"
@@ -83,6 +84,7 @@ const (
 type ProviderSourceUnusableError struct {
 	ProviderID uuid.UUID
 	Reason     string
+	Named      bool
 }
 
 func (e *ProviderSourceUnusableError) Error() string {
@@ -182,6 +184,10 @@ func ResolveProviderSource(ctx context.Context, q engineProviderSourceReader, us
 }
 
 func EvaluateProviderSource(engine string, row store.GetUserProviderSourceRow, allow ProviderAllowFunc) ProviderSourceResult {
+	return evaluateProviderSource(engine, row, allow, false)
+}
+
+func evaluateProviderSource(engine string, row store.GetUserProviderSourceRow, allow ProviderAllowFunc, keyFirst bool) ProviderSourceResult {
 	if engine != providers.EngineClaude && engine != providers.EngineCodex {
 		return ProviderSourceResult{State: ProviderSourceUnusable, Reason: SourceUnusableInvalid}
 	}
@@ -206,12 +212,14 @@ func EvaluateProviderSource(engine string, row store.GetUserProviderSourceRow, a
 	if !row.Engine.Valid || row.Engine.String != engine || !row.BaseUrl.Valid || !row.AuthStyle.Valid {
 		return unusable(SourceUnusableInvalid)
 	}
-	entry, ok := "", false
-	if allow != nil {
-		entry, ok = allow(row.BaseUrl.String)
-	}
-	if !ok {
-		return unusable(SourceUnusableBaseURL)
+	entry, allowed := "", false
+	if !keyFirst {
+		if allow != nil {
+			entry, allowed = allow(row.BaseUrl.String)
+		}
+		if !allowed {
+			return unusable(SourceUnusableBaseURL)
+		}
 	}
 	operator := row.CredentialMode.Valid && row.CredentialMode.String == providerKeyModeOperator
 	if operator {
@@ -227,6 +235,14 @@ func EvaluateProviderSource(engine string, row store.GetUserProviderSourceRow, a
 	}
 	if !operator && row.KeyDisabledAt.Valid {
 		return unusable(SourceUnusableKeyDisabled)
+	}
+	if keyFirst {
+		if allow != nil {
+			entry, allowed = allow(row.BaseUrl.String)
+		}
+		if !allowed {
+			return unusable(SourceUnusableBaseURL)
+		}
 	}
 	if providers.ValidateAuthStyle(row.AuthStyle.String) != nil {
 		return unusable(SourceUnusableInvalid)
@@ -260,6 +276,7 @@ func (s *Service) providerAllow(candidate string) (string, bool) {
 // bindingParams are the five binding columns an insert closure passes; the zero value is a vendor
 // run (all NULL).
 type bindingParams struct {
+	Choice     pgtype.Text
 	ProviderID pgtype.UUID
 	Revision   pgtype.Int4
 	KeyMode    pgtype.Text
@@ -282,10 +299,11 @@ const (
 // the run row as errProviderBindingMismatch, so nothing is inserted bound to the wrong authority.
 func bindingOf(res resolvedHarness) bindingParams {
 	if res.ProviderSource == nil {
-		return bindingParams{}
+		return bindingParams{Choice: res.ProviderChoice}
 	}
 	src := res.ProviderSource
 	b := bindingParams{
+		Choice:     res.ProviderChoice,
 		ProviderID: pgconv.UUID(src.ProviderID),
 		Revision:   pgtype.Int4{Int32: src.Revision, Valid: true},
 	}
@@ -307,6 +325,7 @@ func bindingOf(res resolvedHarness) bindingParams {
 // bindingOfRun is the binding columns of an existing run row, copied verbatim (inherited mode).
 func bindingOfRun(r store.Run) bindingParams {
 	return bindingParams{
+		Choice:     r.ProviderChoice,
 		ProviderID: r.ModelProviderID,
 		Revision:   r.ModelProviderRevision,
 		KeyMode:    r.ModelProviderKeyMode,
@@ -348,7 +367,8 @@ func (s *Service) freezeProviderSource(ctx context.Context, tx store.DBTX, q *st
 	}
 	// The freeze lock reads by the selection's identity with no grant term (PRD #4540 R6): a revoke that
 	// committed before this statement still locks the row, and the re-read below refuses it as not_granted.
-	if _, err := q.LockSelectedProviderForFreeze(ctx, store.LockSelectedProviderForFreezeParams{UserID: userID, Engine: engine}); err != nil {
+	locked, err := q.LockSelectedProviderForFreeze(ctx, store.LockSelectedProviderForFreezeParams{UserID: userID, Engine: engine})
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return providerSource{}, &ProviderSourceUnusableError{ProviderID: uuid.UUID(pre.ProviderID.Bytes), Reason: SourceUnusableProviderMissing}
 		}
@@ -362,11 +382,11 @@ func (s *Service) freezeProviderSource(ctx context.Context, tx store.DBTX, q *st
 	if err != nil {
 		return providerSource{}, fmt.Errorf("provider freeze: re-read source: %w", err)
 	}
+	if !row.ProviderID.Valid || uuid.UUID(row.ProviderID.Bytes) != locked.ID {
+		return providerSource{}, &ProviderSourceUnusableError{Reason: SourceUnusableProviderMissing}
+	}
 	res := EvaluateProviderSource(engine, row, s.providerAllow)
 	if res.State != ProviderSourceUsable {
-		if res.State == ProviderSourceNone {
-			return providerSource{}, &ProviderSourceUnusableError{Reason: SourceUnusableProviderMissing}
-		}
 		return providerSource{}, res.Err()
 	}
 	return res.Source, nil
@@ -542,6 +562,10 @@ func modelMapped(m providers.ModelMap, model string) bool {
 // worker detects the repo roster, and models that only exist at spawn (summary, classifier, advice,
 // later agent selection) are checked at their spawn (PRD module 7; worker-side, not here).
 func (s *Service) checkProviderModels(ctx context.Context, q *store.Queries, run store.Run, src providerSource) error {
+	return s.checkProviderModelsWithTemplates(ctx, q, run, src, false)
+}
+
+func (s *Service) checkProviderModelsWithTemplates(ctx context.Context, q *store.Queries, run store.Run, src providerSource, preview bool) error {
 	if src.Engine == providers.EngineCodex {
 		if providers.ValidateModelMapForEngine(src.Engine, src.ModelMap) != nil {
 			return errProviderBindingMismatch
@@ -594,6 +618,9 @@ func (s *Service) checkProviderModels(ctx context.Context, q *store.Queries, run
 	}
 	if run.Kind == runkind.Chat {
 		return nil // a chat claim carries no agent templates
+	}
+	if preview {
+		return hasUnmappedPreviewTemplate(ctx, q, run.UserID, src.ModelMap)
 	}
 	tmpls, err := q.ListClaimAgentTemplates(ctx, pgconv.UUID(run.UserID))
 	if err != nil {
