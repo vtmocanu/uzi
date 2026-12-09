@@ -135,6 +135,8 @@ type View struct {
 	FinishedAt       *time.Time       `json:"finished_at,omitempty"`
 	Trials           []TrialView      `json:"trials,omitempty"`
 	ID               uuid.UUID        `json:"id"`
+	RepoID           uuid.UUID        `json:"repo_id"`
+	IssueIID         int64            `json:"issue_iid"`
 	Revision         int32            `json:"revision"`
 	Status           string           `json:"status"`
 	FailureReason    string           `json:"failure_reason,omitempty"`

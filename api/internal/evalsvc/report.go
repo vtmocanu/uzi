@@ -88,6 +88,8 @@ func publicTrialFailureReason(reason string) string {
 
 type EvalListItem struct {
 	ID            uuid.UUID `json:"id"`
+	RepoID        uuid.UUID `json:"repo_id"`
+	IssueIID      int64     `json:"issue_iid"`
 	CreatedAt     time.Time `json:"created_at"`
 	Status        string    `json:"status"`
 	Revision      int32     `json:"revision"`
@@ -116,7 +118,7 @@ func (s *Service) List(ctx context.Context, owner uuid.UUID, cursor string) (Eva
 		}
 	}
 	const limit = 50
-	const query = `SELECT id,created_at,status,revision,failure_reason FROM evals
+	const query = `SELECT id,created_at,status,revision,failure_reason,repo_id,issue_iid FROM evals
 		WHERE owner_user_id=$1 AND (created_at,id)<($2,$3)
 		ORDER BY created_at DESC,id DESC LIMIT $4`
 	rows, err := s.db.Query(ctx, query, owner, last.At, last.ID, limit+1)
@@ -125,7 +127,7 @@ func (s *Service) List(ctx context.Context, owner uuid.UUID, cursor string) (Eva
 	}
 	items, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (EvalListItem, error) {
 		var item EvalListItem
-		err := r.Scan(&item.ID, &item.CreatedAt, &item.Status, &item.Revision, &item.FailureReason)
+		err := r.Scan(&item.ID, &item.CreatedAt, &item.Status, &item.Revision, &item.FailureReason, &item.RepoID, &item.IssueIID)
 		return item, err
 	})
 	if err != nil {

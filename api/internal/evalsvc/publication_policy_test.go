@@ -115,6 +115,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 		changed.AdmissionSummary.BaseSHA != src.base || changed.AdmissionSummary.Publication.BaseSHA != src.base {
 		t.Fatalf("repository and target drift: %+v, %v", changed, err)
 	}
+	assertFrozenFields(t, "refreshed-1", changed, repo, 9)
 	var updatedTrials int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM eval_trials WHERE eval_id=$1 AND base_sha=$2 AND run_id IS NULL`,
 		draft.ID, src.base).Scan(&updatedTrials); err != nil || updatedTrials != 2 {
@@ -131,6 +132,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 		refreshed.AdmissionSummary.Publication.PolicyRevision != 1 {
 		t.Fatalf("policy drift: %+v, %v", refreshed, err)
 	}
+	assertFrozenFields(t, "refreshed-2", refreshed, repo, 9)
 	for _, trial := range refreshed.Trials {
 		if trial.RunID != nil {
 			t.Fatalf("refresh admitted trial %s", trial.ID)

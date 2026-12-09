@@ -102,6 +102,16 @@ const BUILTIN_PARTS = {
       className="nm-bubble"
       d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8z"
     />,
+  // EvalsIcon: the flask and rim never move; the liquid line (already its own path) sloshes,
+  // and two rest-invisible bubbles rise through the neck and pop.
+  evals: (): ReactNode =>
+    <>
+      <path d="M10 2v7.527a2 2 0 0 1-.211.896L4.72 20.55a1 1 0 0 0 .9 1.45h12.76a1 1 0 0 0 .9-1.45l-5.069-10.127A2 2 0 0 1 14 9.527V2" />
+      <path d="M8.5 2h7" />
+      <path className="nm-liquid" d="M7 16h10" />
+      <path className="nm-fizz nm-fizz1" d="M11 14h.01" opacity="0" />
+      <path className="nm-fizz nm-fizz2" d="M13 13h.01" opacity="0" />
+    </>,
   // BotIcon: the antenna and the two eye dots are already separate elements.
   agents: (): ReactNode =>
     <>

@@ -43,6 +43,7 @@ const ADMIN_TABS: SectionDef[] = [
   { label: "Blocked repos", to: "/admin/blocked-repos", keywords: ["block", "deny", "repositories"] },
   { label: "Settings", to: "/admin/settings", keywords: ["instance", "configuration", "config"] },
   { label: "Workers", to: "/admin/workers", keywords: ["fleet", "hosted", "docker", "ephemeral", "hibernation", "capability", "scheduling"] },
+  { label: "Holdout images", to: "/admin/holdout-images", keywords: ["holdout", "eval", "image", "digest", "allowlist"] },
   { label: "Branding", to: "/admin/branding", keywords: ["logo", "company", "brand"] },
   { label: "Site lists", to: "/admin/egress-profiles", keywords: ["egress", "profiles", "domains", "network"] },
   { label: "Shared providers", to: "/admin/shared-providers", keywords: ["provider", "gateway", "claude", "shared", "keys"] },

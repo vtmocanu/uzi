@@ -373,7 +373,13 @@ func newEvalGetCmd(env Env, gf *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return requestEval(cmd, env, gf, http.MethodGet, evalPath+"/"+id, nil)
+			body, err := evalRequest(cmd.Context(), env, gf, http.MethodGet, evalPath+"/"+id, nil, false)
+			if err != nil {
+				return err
+			}
+			// Only get shows the eval's repository and issue; the shared create, confirm,
+			// report and cancel renderers keep their existing human output.
+			return renderEvalResponseWith(env, gf, body, renderEvalOptions{repoAndIssue: true})
 		},
 	}
 }
@@ -427,6 +433,8 @@ func newEvalListCmd(env Env, gf *globalFlags) *cobra.Command {
 		var page struct {
 			Evals []struct {
 				ID            string `json:"id"`
+				RepoID        string `json:"repo_id"`
+				IssueIID      *int64 `json:"issue_iid"`
 				Status        string `json:"status"`
 				FailureReason string `json:"failure_reason"`
 				CreatedAt     string `json:"created_at"`
@@ -442,9 +450,14 @@ func newEvalListCmd(env Env, gf *globalFlags) *cobra.Command {
 		}
 		rows := make([][]string, 0, len(page.Evals))
 		for _, item := range page.Evals {
-			rows = append(rows, []string{item.ID, item.Status, item.FailureReason, item.CreatedAt})
+			// An older server omits repo_id and issue_iid: leave those cells empty.
+			issue := ""
+			if item.IssueIID != nil {
+				issue = fmt.Sprint(*item.IssueIID)
+			}
+			rows = append(rows, []string{item.ID, item.RepoID, issue, item.Status, item.FailureReason, item.CreatedAt})
 		}
-		if err := p.Table([]string{"Eval", "Status", "Reason", "Created"}, rows); err != nil {
+		if err := p.Table([]string{"Eval", "Repo", "Issue", "Status", "Reason", "Created"}, rows); err != nil {
 			return err
 		}
 		if page.NextCursor != "" {
@@ -490,6 +503,17 @@ func requestEval(cmd *cobra.Command, env Env, gf *globalFlags, method, path stri
 }
 
 func renderEvalResponse(env Env, gf *globalFlags, body []byte) error {
+	return renderEvalResponseWith(env, gf, body, renderEvalOptions{})
+}
+
+// renderEvalOptions are opt-in additions to the shared human eval rendering. The zero
+// value is the output create, confirm, report and cancel have always printed.
+type renderEvalOptions struct {
+	// repoAndIssue adds Repo and Issue rows when the server sent repo_id and issue_iid.
+	repoAndIssue bool
+}
+
+func renderEvalResponseWith(env Env, gf *globalFlags, body []byte, opts renderEvalOptions) error {
 	if !json.Valid(body) {
 		return uzicli.Exitf(uzicli.ExitGeneric, "malformed eval JSON response")
 	}
@@ -497,12 +521,14 @@ func renderEvalResponse(env Env, gf *globalFlags, body []byte) error {
 	if gf.json {
 		return p.JSON(json.RawMessage(body))
 	}
-	return renderEval(p, body)
+	return renderEval(p, body, opts)
 }
 
-func renderEval(p *uzicli.Printer, body []byte) error {
+func renderEval(p *uzicli.Printer, body []byte, opts renderEvalOptions) error {
 	var eval struct {
 		ID                  string          `json:"id"`
+		RepoID              string          `json:"repo_id"`
+		IssueIID            *int64          `json:"issue_iid"`
 		Status              string          `json:"status"`
 		Revision            int64           `json:"revision"`
 		Admission           json.RawMessage `json:"admission_summary"`
@@ -524,6 +550,14 @@ func renderEval(p *uzicli.Printer, body []byte) error {
 	}
 
 	rows := [][]string{{"Eval", eval.ID}, {"Status", eval.Status}, {"Revision", fmt.Sprint(eval.Revision)}}
+	if opts.repoAndIssue {
+		if eval.RepoID != "" {
+			rows = append(rows, []string{"Repo", eval.RepoID})
+		}
+		if eval.IssueIID != nil {
+			rows = append(rows, []string{"Issue", fmt.Sprint(*eval.IssueIID)})
+		}
+	}
 	if eval.FailureReason != "" {
 		rows = append(rows, []string{"Reason", eval.FailureReason})
 	}

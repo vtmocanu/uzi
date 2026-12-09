@@ -306,6 +306,8 @@ const paramResolvers: Record<
   "/agents/:id": async (params) =>
     mockApi.getAgentTemplate(params.id).catch(() => mockApi.getBuiltinAgentTemplate(params.id)),
   "/repos/:id/board": async (params) => mockApi.getBoard(params.id),
+  // EvalView reads getEval; an unknown (or foreign) id rejects with the same 404.
+  "/evals/:id": async (params) => mockApi.getEval(params.id),
   "/repos/:repoId/issues/:iid": async (params) =>
     mockApi.getIssue(params.repoId, Number(params.iid)),
   // /docs/:slug resolves via lib/docs.getDoc (SYNC, returns Doc|undefined, does NOT

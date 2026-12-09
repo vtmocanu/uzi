@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes/apitypestest"
+	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/vault"
 )
 
@@ -81,7 +82,26 @@ func contractCases() []contractCase {
 		newContractCase[brandingResponse]("branding"),
 		newContractCase[chatListDTO]("chat"),
 		newContractCase[agentTemplateDTO]("agent_template"),
+		// PRD #4814: the Evals list row and the eval view share repo_id/issue_iid, the
+		// fields the web Evals tab filters and links by.
+		newContractCase[evalsvc.EvalListItem]("eval_list_item"),
+		newEvalViewContractCase(),
 	}
+}
+
+// newEvalViewContractCase is newContractCase[evalsvc.View] with one adjustment: every
+// Trials[i].CostUSD is a *json.Number, which Populate fills with the string "x", and
+// json.Number("x") does not marshal. The populated cost is set to a valid number
+// instead (the same kind of exception as provider_test_result in the apitypes half).
+func newEvalViewContractCase() contractCase {
+	c := newContractCase[evalsvc.View]("eval_view")
+	full := c.full.(evalsvc.View)
+	for i := range full.Trials {
+		cost := json.Number("1.5")
+		full.Trials[i].CostUSD = &cost
+	}
+	c.full = full
+	return c
 }
 
 // readContractFixture is fatal on any failure, never a skip. A skipped contract

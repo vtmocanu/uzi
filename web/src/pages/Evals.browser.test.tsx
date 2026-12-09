@@ -1,0 +1,185 @@
+import "../index.css";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { page, userEvent } from "vitest/browser";
+import { cleanup, render, screen, within } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { EvalView } from "./EvalView";
+import { Evals } from "./Evals";
+import { api, type Repo } from "../lib/api";
+import type { EvalView as EvalViewData } from "../lib/apiTypes";
+import { evalMockControls as ctl, evalsApi } from "../mocks/mockApi/evals";
+
+// PRD #4814 M1: the eval detail page at phone width, in a light and a dark theme. The trial table
+// scrolls sideways inside its own wrapper while the trial label column stays pinned, nothing pushes
+// the page wider than the viewport, and Tab walks every control in document order with the
+// design system's visible ring.
+
+vi.mock("../mocks/mockApi/shared", async (original) => ({
+  ...(await original<typeof import("../mocks/mockApi/shared")>()),
+  requireSession: () => ({ id: "browser-owner" }),
+  delay: <T,>(value: T) => Promise.resolve(value),
+}));
+
+vi.mock("../lib/api", async (original) => ({
+  ...(await original<typeof import("../lib/api")>()),
+  api: { getEval: vi.fn(), cancelEval: vi.fn(), deleteEval: vi.fn(), listRepos: vi.fn(), listEvals: vi.fn() },
+}));
+
+const WIDTH = 390;
+
+// A running eval with all six trial rows (three per candidate): two admitted, one failed.
+async function sixTrialEval(): Promise<EvalViewData> {
+  const draft = await evalsApi.createEval({
+    repo_id: "repo-uzi",
+    issue_iid: 4814,
+    idempotency_key: "browser-six",
+    candidates: [
+      { label: "a", harness: "claude", model: "claude-opus-4-7", trials: 3 },
+      { label: "b", harness: "codex", model: "gpt-5.5", trials: 3 },
+    ],
+    lead_reviewer: { harness: "claude", model: "claude-opus-4-7" },
+    cross_reviewer: { harness: "codex", model: "gpt-5.5" },
+    publish: "draft-pr",
+  });
+  const trials = (draft.trials ?? []).map((t, i) =>
+    i === 0
+      ? { ...t, status: "completed" as const, run_id: "run-eval-a1" }
+      : i === 1
+        ? { ...t, status: "failed" as const, run_id: "run-eval-b1", failure_reason: "eval_trial_failed" }
+        : i === 2
+          ? { ...t, status: "running" as const, run_id: "run-eval-a2" }
+          : t,
+  );
+  return { ...draft, status: "running", revision: 2, trials };
+}
+
+const originalTheme = document.documentElement.getAttribute("data-theme");
+
+beforeEach(() => {
+  ctl.reset("empty");
+});
+
+afterEach(() => {
+  cleanup();
+  vi.resetAllMocks();
+  if (originalTheme === null) document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", originalTheme);
+});
+
+describe.each(["dawn", "ember"])("eval detail at %s, 390px", (theme) => {
+  it("pins the trial labels while the table scrolls, keeps the page inside the viewport, and rings each focus stop", async () => {
+    await page.viewport(WIDTH, 844);
+    document.documentElement.setAttribute("data-theme", theme);
+    const view = await sixTrialEval();
+    vi.mocked(api.getEval).mockResolvedValue(view);
+    vi.mocked(api.listRepos).mockResolvedValue({ repos: [{ id: "repo-uzi", path_with_namespace: "vtmocanu/uzi" }] as Repo[] });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={[`/evals/${view.id}`]}>
+        <main className="min-w-0 px-4 py-4">
+          <Routes>
+            <Route path="/evals/:id" element={<EvalView />} />
+          </Routes>
+        </main>
+      </MemoryRouter>,
+    );
+    await screen.findByRole("heading", { level: 1, name: /Issue #4814/ });
+
+    // The scroller, not the page, takes the overflow.
+    const scroller = screen.getByTestId("trial-scroller");
+    expect(scroller.scrollWidth).toBeGreaterThan(scroller.clientWidth);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(WIDTH);
+
+    const table = within(scroller).getByRole("table");
+    const rowHeaders = within(table).getAllByRole("rowheader");
+    expect(rowHeaders.map((th) => th.textContent)).toEqual(["AA1", "BB1", "AA2", "BB2", "AA3", "BB3"]);
+    // Status cells carry the status as text, not colour alone.
+    for (const row of within(table).getAllByRole("row").slice(1)) {
+      expect((row.querySelectorAll("td")[0].textContent ?? "").trim().length).toBeGreaterThan(0);
+    }
+
+    scroller.scrollLeft = scroller.scrollWidth;
+    await new Promise((r) => requestAnimationFrame(() => r(null)));
+    expect(scroller.scrollLeft).toBeGreaterThan(0);
+    const box = scroller.getBoundingClientRect();
+    for (const th of [within(table).getByRole("columnheader", { name: "Trial" }), ...rowHeaders]) {
+      const r = th.getBoundingClientRect();
+      expect(r.left, `${th.textContent} pinned left`).toBeGreaterThanOrEqual(box.left - 1);
+      expect(r.right).toBeLessThanOrEqual(WIDTH);
+      expect(getComputedStyle(th).position).toBe("sticky");
+    }
+    // The header meanings are all still there after the scroll.
+    expect(within(table).getAllByRole("columnheader").map((th) => th.textContent)).toEqual(["Trial", "Status", "Reason", "Run"]);
+    // The pinned cell paints an opaque background, so scrolled cells never show through it.
+    expect(getComputedStyle(rowHeaders[0]).backgroundColor).not.toMatch(/rgba\(0, 0, 0, 0\)|transparent/);
+    // Its right divider is painted by the cell itself (an inset shadow), so it travels with the
+    // pinned column instead of staying behind in the collapsed table grid.
+    for (const th of [within(table).getByRole("columnheader", { name: "Trial" }), ...rowHeaders]) {
+      const shadow = getComputedStyle(th).boxShadow;
+      expect(shadow, `${th.textContent} divider`).toMatch(/inset/);
+      expect(shadow).toMatch(/-1px 0px 0px 0px/);
+    }
+
+    // Tab walks every focus stop in document order, each with the visible ring.
+    const stops = Array.from(
+      container.querySelectorAll<HTMLElement>('a[href], button:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'),
+    );
+    expect(stops.length).toBeGreaterThan(6);
+    expect(stops).toContain(scroller);
+    (document.activeElement as HTMLElement | null)?.blur();
+    for (const stop of stops) {
+      await userEvent.tab();
+      expect(document.activeElement, stop.outerHTML.slice(0, 80)).toBe(stop);
+      expect(stop.matches(":focus-visible")).toBe(true);
+      const style = getComputedStyle(stop);
+      expect(style.boxShadow, `${stop.tagName} ring`).not.toBe("none");
+    }
+  });
+});
+
+describe.each(["dawn", "ember"])("eval list at %s, 390px", (theme) => {
+  it("keeps the repo label readable and lets the keyboard reach the columns past the edge", async () => {
+    await page.viewport(WIDTH, 844);
+    document.documentElement.setAttribute("data-theme", theme);
+    ctl.reset("fixtures");
+    vi.mocked(api.listEvals).mockImplementation(evalsApi.listEvals);
+    vi.mocked(api.listRepos).mockResolvedValue({
+      repos: [
+        { id: "repo-uzi", path_with_namespace: "vtmocanu/uzi" },
+        { id: "repo-atlas", path_with_namespace: "vtmocanu/atlas-api" },
+      ] as Repo[],
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/evals"]}>
+        <main className="min-w-0 px-4 py-4">
+          <Routes>
+            <Route path="/evals" element={<Evals />} />
+          </Routes>
+        </main>
+      </MemoryRouter>,
+    );
+    const scroller = await screen.findByRole("region", { name: "Eval list" });
+    const atlas = await screen.findByRole("link", { name: "Open eval: vtmocanu/atlas-api, issue #290" });
+
+    // The list scrolls inside its own region, which Tab reaches with the visible ring.
+    expect(scroller.tabIndex).toBe(0);
+    expect(scroller.scrollWidth).toBeGreaterThan(scroller.clientWidth);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(WIDTH);
+    (document.activeElement as HTMLElement | null)?.blur();
+    let reached = false;
+    for (let i = 0; i < 10 && !reached; i++) {
+      await userEvent.tab();
+      reached = document.activeElement === scroller;
+    }
+    expect(reached).toBe(true);
+    expect(scroller.matches(":focus-visible")).toBe(true);
+    expect(getComputedStyle(scroller).boxShadow).not.toBe("none");
+
+    // The repo label keeps whole words on a line instead of one character per line.
+    const cell = atlas.closest("td") as HTMLElement;
+    expect(cell.getBoundingClientRect().width).toBeGreaterThanOrEqual(150);
+    const lineHeight = parseFloat(getComputedStyle(atlas).lineHeight);
+    expect(atlas.getBoundingClientRect().height).toBeLessThanOrEqual(lineHeight * 2 + 1);
+  });
+});

@@ -35,6 +35,12 @@ The one exception to "`full.json` is the populated value as is" is `provider_tes
 outside, so the Go test sets it to `"structural_character"` after `populate`
 (`newContractCaseWith`).
 
+`eval_view` (PRD #4814, `evalsvc.View`) is the second exception: every `Trials[i].cost_usd`
+is a `*json.Number`, which the populator fills with the string `"x"` and `json.Number("x")`
+does not marshal, so the handler-package test (`newEvalViewContractCase`) sets each populated
+cost to `1.5` after `populate`. `eval_list_item` (`evalsvc.EvalListItem`) is the populated
+value as is. Both carry `repo_id` and `issue_iid`.
+
 It must NOT import `apitypes`: the apitypes contract test is an in-package test
 (`package apitypes`), so a back-import would be a compile cycle. That is why the
 populator is a separate leaf package.

@@ -135,12 +135,17 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 			}
 		}
 	}
-	for _, rec := range []*httptest.ResponseRecorder{
-		cookieReq(t, router, http.MethodGet, evalPath, ownerJWT, ""),
-		cookieReq(t, router, http.MethodPost, confirmPath, ownerJWT, confirmBody),
-		bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, confirmBody),
+	for _, step := range []struct {
+		label string
+		rec   *httptest.ResponseRecorder
+	}{
+		{"cookie-get", cookieReq(t, router, http.MethodGet, evalPath, ownerJWT, "")},
+		{"confirm-cookie", cookieReq(t, router, http.MethodPost, confirmPath, ownerJWT, confirmBody)},
+		{"confirm-bearer", bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, confirmBody)},
 	} {
+		rec := step.rec
 		assertStatus(t, rec, http.StatusOK)
+		assertFrozenFields(t, step.label, rec.Body.Bytes(), repo, 42)
 		var view evalsvc.View
 		if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || view.ID != evalID || view.Revision != 2 ||
 			view.TrialID == nil || *view.TrialID != trialID || view.AdmissionSummary.Publication != nil {
@@ -160,6 +165,7 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &settled); err != nil || settled.Status != "completed" {
 		t.Fatalf("settled cancel: %s (%v)", rec.Body.String(), err)
 	}
+	assertFrozenFields(t, "cancel", rec.Body.Bytes(), repo, 42)
 	rec = bearerReq(router, http.MethodGet, patchPath, ownerToken)
 	assertStatus(t, rec, http.StatusOK)
 	if got := rec.Body.String(); got != patch {
@@ -169,11 +175,34 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 		t.Errorf("Content-Disposition = %q", got)
 	}
 	assertStatus(t, bearerReq(router, http.MethodGet, evalPath+"/report", foreignToken), http.StatusNotFound)
-	assertStatus(t, bearerReq(router, http.MethodGet, evalPath+"/report", ownerToken), http.StatusOK)
+	report := bearerReq(router, http.MethodGet, evalPath+"/report", ownerToken)
+	assertStatus(t, report, http.StatusOK)
+	assertFrozenFields(t, "report", report.Body.Bytes(), repo, 42)
 	list := bearerReq(router, http.MethodGet, "/api/evals", foreignToken)
 	assertStatus(t, list, http.StatusOK)
 	if strings.Contains(list.Body.String(), evalID.String()) {
 		t.Fatal("foreign list includes owner eval")
+	}
+	ownerList := bearerReq(router, http.MethodGet, "/api/evals", ownerToken)
+	assertStatus(t, ownerList, http.StatusOK)
+	var listed struct {
+		Evals []json.RawMessage `json:"evals"`
+	}
+	if err := json.Unmarshal(ownerList.Body.Bytes(), &listed); err != nil {
+		t.Fatalf("owner list: %s (%v)", ownerList.Body.String(), err)
+	}
+	foundListed := false
+	for _, raw := range listed.Evals {
+		var item struct {
+			ID uuid.UUID `json:"id"`
+		}
+		if json.Unmarshal(raw, &item) == nil && item.ID == evalID {
+			foundListed = true
+			assertFrozenFields(t, "owner-list", raw, repo, 42)
+		}
+	}
+	if !foundListed {
+		t.Errorf("frozen-fields[owner-list]: eval %s is missing from the owner list: %s", evalID, ownerList.Body.String())
 	}
 	cliMustExec(t, pool, `UPDATE evals SET finished_at=now()-interval '31 days' WHERE id=$1`, evalID)
 	assertStatus(t, bearerReq(router, http.MethodGet, patchPath, ownerToken), http.StatusNotFound)
@@ -189,6 +218,24 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 	assertStatus(t, bearerReq(router, http.MethodDelete, evalPath, ownerToken), http.StatusNoContent)
 	assertStatus(t, bearerReq(router, http.MethodGet, evalPath, ownerToken), http.StatusNotFound)
 
+}
+
+// assertFrozenFields checks, non-fatally, that an eval JSON object (a view, report or list
+// item) carries the eval's frozen repo_id and issue_iid under their wire keys. It reads the
+// raw JSON so it needs no typed field for them.
+func assertFrozenFields(t *testing.T, label string, body []byte, repo uuid.UUID, iid int64) {
+	t.Helper()
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		t.Errorf("frozen-fields[%s]: body is not a JSON object: %v: %s", label, err, body)
+		return
+	}
+	if got, want := string(fields["repo_id"]), fmt.Sprintf("%q", repo.String()); got != want {
+		t.Errorf("frozen-fields[%s]: repo_id = %s, want %s", label, got, want)
+	}
+	if got, want := string(fields["issue_iid"]), fmt.Sprint(iid); got != want {
+		t.Errorf("frozen-fields[%s]: issue_iid = %s, want %s", label, got, want)
+	}
 }
 
 func TestEvalRetentionCapOnCancelLiveDB(t *testing.T) {

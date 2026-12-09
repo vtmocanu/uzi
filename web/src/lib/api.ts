@@ -201,6 +201,14 @@ import type {
   ProviderModelMap,
   ProvidersList,
   ProviderTestResult,
+  EvalConfirmRequest,
+  EvalCreateRequest,
+  EvalHoldoutMetadata,
+  EvalListPage,
+  EvalPublicationPolicy,
+  EvalPublicationPolicyInput,
+  EvalView,
+  HoldoutImageList,
 } from "./apiTypes";
 export type * from "./apiTypes";
 export { DEFAULT_AUTOPILOT_LABEL, RATE_LIMIT_SOURCES } from "./apiTypes";
@@ -462,6 +470,8 @@ async function request<T>(
   // banner's background read (a background read's 401 must not sign out a possibly
   // different, newer session; any other request still catches a real expiry, #4817).
   notifyUnauthorized = true,
+  // Forwarded to fetch so a polling view can abort its in-flight read on a route change.
+  signal?: AbortSignal,
 ): Promise<T> {
   const headers: Record<string, string> = {};
   if (body !== undefined) {
@@ -479,6 +489,7 @@ async function request<T>(
     headers,
     credentials: "same-origin",
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   });
 
   let payload: unknown = null;
@@ -578,6 +589,66 @@ async function uploadBrandingLogo(slot: string, file: File): Promise<void> {
       `request failed (${res.status})`;
     throw new ApiError(res.status, message, payload);
   }
+}
+
+// The holdout bundle cap the server enforces (evalholdout.MaxBundleBytes). putEvalHoldout
+// refuses a larger file before any bytes leave the page.
+const EVAL_HOLDOUT_MAX_BYTES = 2 * 1024 * 1024;
+
+// putEvalHoldout PUTs the holdout manifest as a RAW body (PRD #4814), the same shape as
+// uploadBrandingLogo: request() would JSON-stringify the File. The body is always sent as
+// application/json whatever the File's own type says, because the server parses the bytes as
+// the JSON manifest. A file over the cap fails here as a 413 with the server's own reason code
+// (holdout_too_large) and no fetch. Any non-ok answer becomes an ApiError carrying the parsed
+// payload, and a 401 reaches the unauthorized handler, as request() does.
+async function putEvalHoldout(id: string, file: File): Promise<EvalHoldoutMetadata> {
+  if (file.size > EVAL_HOLDOUT_MAX_BYTES) {
+    throw new ApiError(413, "holdout manifest is too large", {
+      error: "holdout manifest is too large",
+      reason: "holdout_too_large",
+    });
+  }
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const csrf = readCookie("uzi_csrf");
+  if (csrf) headers["X-CSRF-Token"] = csrf;
+  if (typeof document !== "undefined" && document.hidden) headers["X-Uzi-Passive"] = "1";
+  const res = await fetch(`/api/evals/${encodeURIComponent(id)}/holdout`, {
+    method: "PUT",
+    headers,
+    credentials: "same-origin",
+    body: file,
+  });
+  let payload: unknown = null;
+  const text = await res.text();
+  if (text) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      payload = null;
+    }
+  }
+  if (!res.ok) {
+    if (res.status === 401) unauthorizedHandler?.();
+    const message = (payload as { error?: string } | null)?.error ?? `request failed (${res.status})`;
+    throw new ApiError(res.status, message, payload);
+  }
+  return payload as EvalHoldoutMetadata;
+}
+
+// An approved holdout image is a sha256 digest. The admin routes carry it in the path and chi
+// matches the RAW path, so the colon must NOT be percent-encoded (`%3A` would miss the server's
+// pattern). The strict pattern makes that safe: nothing in a valid digest needs escaping, and
+// anything else is refused here with the server's own 400 reason, without a fetch.
+const HOLDOUT_IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
+
+function holdoutImagePath(digest: string): string {
+  if (!HOLDOUT_IMAGE_DIGEST.test(digest)) {
+    throw new ApiError(400, "invalid holdout image digest", {
+      error: "invalid holdout image digest",
+      reason: "invalid_digest",
+    });
+  }
+  return `/admin/holdout-images/${digest}`;
 }
 
 // GET /api/runs. `view: "summary"` asks for the compact projection (RunSummaryItem:
@@ -2624,6 +2695,52 @@ const realApi = {
   // Sweep-label CONFIRM: create the given labels on the repo's forge (idempotent by name).
   ensureRepoLabels: (repoId: string, labels: string[]) =>
     request<{ ensured: string[] }>("POST", `/repos/${repoId}/labels/ensure`, { labels }),
+
+  // ── Evals (PRD #4814) — owner-scoped; a foreign id answers the same 404 as a missing one ──
+  // Every read takes an optional AbortSignal so a polling view can cancel on a route change.
+  listEvals: (cursor?: string, signal?: AbortSignal) =>
+    request<EvalListPage>(
+      "GET",
+      cursor ? `/evals?cursor=${encodeURIComponent(cursor)}` : "/evals",
+      undefined,
+      undefined,
+      true,
+      signal,
+    ),
+  getEval: (id: string, signal?: AbortSignal) =>
+    request<EvalView>("GET", `/evals/${encodeURIComponent(id)}`, undefined, undefined, true, signal),
+  // A changed form needs a new idempotency_key; a retried submit reuses the same one.
+  createEval: (body: EvalCreateRequest) => request<EvalView>("POST", "/evals", body),
+  // A 409 that carries a refreshed draft (publication admission changed) arrives as an ApiError
+  // whose body is the full EvalView plus `error`; every other refusal carries {error, reason}.
+  confirmEval: (id: string, body: EvalConfirmRequest) =>
+    request<EvalView>("POST", `/evals/${encodeURIComponent(id)}/confirm`, body),
+  cancelEval: (id: string) => request<EvalView>("POST", `/evals/${encodeURIComponent(id)}/cancel`),
+  deleteEval: (id: string) => request<void>("DELETE", `/evals/${encodeURIComponent(id)}`),
+  // attempt follows the exact verification attempt a verify POST returned.
+  getEvalHoldout: (id: string, attempt?: string, signal?: AbortSignal) =>
+    request<EvalHoldoutMetadata>(
+      "GET",
+      `/evals/${encodeURIComponent(id)}/holdout${attempt ? `?attempt=${encodeURIComponent(attempt)}` : ""}`,
+      undefined,
+      undefined,
+      true,
+      signal,
+    ),
+  // Raw-body upload; see putEvalHoldout for why it bypasses request().
+  putEvalHoldout: (id: string, file: File) => putEvalHoldout(id, file),
+  // Answers 202 with the metadata that names the attempt to poll.
+  verifyEvalHoldout: (id: string) =>
+    request<EvalHoldoutMetadata>("POST", `/evals/${encodeURIComponent(id)}/holdout/verify`),
+  getEvalPublicationPolicy: (repoId: string) =>
+    request<EvalPublicationPolicy>("GET", `/evals/publication/${encodeURIComponent(repoId)}`),
+  putEvalPublicationPolicy: (repoId: string, body: EvalPublicationPolicyInput) =>
+    request<EvalPublicationPolicy>("PUT", `/evals/publication/${encodeURIComponent(repoId)}`, body),
+  // Admin-only approved holdout image digests (an owner cannot list them).
+  adminListHoldoutImages: () => request<HoldoutImageList>("GET", "/admin/holdout-images"),
+  // async so a bad digest rejects (no fetch) instead of throwing synchronously at the call.
+  adminPutHoldoutImage: async (digest: string) => request<void>("PUT", holdoutImagePath(digest)),
+  adminDeleteHoldoutImage: async (digest: string) => request<void>("DELETE", holdoutImagePath(digest)),
 };
 
 // The one client the app talks to. The mock Test method is defined alongside
