@@ -1862,8 +1862,9 @@ type RunSummaryItemDTO struct {
 	// a client must not read null-name-with-id as "deleted". The name is USER-AUTHORED text:
 	// render it as plain text (the CLI through cellText/renderer.Plain, the web escaped).
 	// Owner-or-admin scoped like the Anthropic label above; never added to the shared board DTO.
-	ProviderID   *string `json:"provider_id"`
-	ProviderName *string `json:"provider_name"`
+	ProviderID     *string `json:"provider_id"`
+	ProviderName   *string `json:"provider_name"`
+	ProviderChoice *string `json:"provider_choice,omitempty"`
 	// AnthropicSelectReason is the MODE that named that credential, and it is why
 	// the label alone was never enough (PRD #111 M5, D20). An auto pick and a default
 	// fallback can name the SAME token, so "which account paid" and "why that account"
@@ -2352,6 +2353,7 @@ func RunSummaryOf(item RunListItemDTO) RunSummaryItemDTO {
 		AnthropicSecretLabel:          item.AnthropicSecretLabel,
 		ProviderID:                    item.ProviderID,
 		ProviderName:                  item.ProviderName,
+		ProviderChoice:                item.ProviderChoice,
 		AnthropicSelectReason:         item.AnthropicSelectReason,
 		AnthropicHeadroomPct:          item.AnthropicHeadroomPct,
 		Usage:                         item.Usage,
@@ -2551,6 +2553,7 @@ func (s RunSummaryItemDTO) ListItem() RunListItemDTO {
 			AnthropicSecretLabel:          s.AnthropicSecretLabel,
 			ProviderID:                    s.ProviderID,
 			ProviderName:                  s.ProviderName,
+			ProviderChoice:                s.ProviderChoice,
 			AnthropicSelectReason:         s.AnthropicSelectReason,
 			AnthropicHeadroomPct:          s.AnthropicHeadroomPct,
 			Usage:                         s.Usage,
