@@ -38,8 +38,8 @@ Before any model call, the worker checks the trial's base commit and refuses it 
 | Kind | The base |
 |---|---|
 | `gitlink` | contains a Git submodule |
-| `unsupported_entry` | contains an entry the capture cannot stage: a path that is not UTF-8, a `.git` path component, a `.uzi/scratch` path, or an unsupported entry type |
-| `leaf_count` | has more than 65,536 files |
+| `unsupported_entry` | contains an entry the capture cannot stage: a path that is not UTF-8, a path with an empty, `.`, `..` or `.git` component (`.git` in any letter case), a path at or under `.uzi/scratch`, or an unsupported entry type |
+| `leaf_count` | has more than 65,536 entries (files and symlinks) |
 | `listing_bytes` | has a tree listing (`git ls-tree -r -t -z`, directory records included) over 6 MiB |
 | `tree_bytes` | has more than 1 GiB of file content, counted per path (content stored at two paths counts twice) |
 | `file_bytes` | has a single file over 128 MiB; this is conservative, so it also refuses files the capture could stream |
@@ -82,7 +82,7 @@ The patch and its pack are 2 MiB each. Over either, the trial records only the s
 
 The publication scan is optional. The worker attaches the scan inputs only when all of these hold:
 
-- There are at most 16,384 changed entries.
+- There are at most 16,384 changed file versions, counted on both sides of the diff between the base and the result: a modified file counts twice, an added or deleted file once.
 - The scan text and the snapshot are within 8 MiB each.
 - The patch has no binary hunk.
 
