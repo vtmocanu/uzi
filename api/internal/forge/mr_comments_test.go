@@ -595,6 +595,7 @@ func TestForgejoListMergeRequestComments(t *testing.T) {
 			})
 		},
 		"/repos/acme/widgets/pulls/13/reviews": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-Total-Count", "1")
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": 6001, "body": "overall nit", "commit_id": "fjhead", "submitted_at": "2026-07-04T09:30:00Z",
 					"user": map[string]any{"id": 43, "login": "coderabbit"}},

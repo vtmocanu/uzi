@@ -5,7 +5,9 @@ package forge
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,6 +65,41 @@ func forgejoMRState(pr *gitea.PullRequest) string {
 	}
 }
 
+// forgejoMRCommentsBudgetBytes is the aggregate response-body budget of ONE
+// ListMergeRequestComments call (every request it makes: repo lookup, issue
+// notes, review pages, the settings probe and each per-review comment fetch). It
+// reuses the responseLedger mechanism, so an exhausted budget is refused by the
+// transport before the next request. A package var so tests can lower it.
+var forgejoMRCommentsBudgetBytes int64 = 128 << 20
+
+// forgejoReviewsMaxPages bounds the review-list scan: 20 pages is 1000 reviews at
+// the default page size, which also bounds the per-review comment fan-out that
+// follows. A PR needing more fails closed instead of returning a partial list. A
+// package var so tests can lower it.
+var forgejoReviewsMaxPages = 20
+
+// forgejoReviewTotalRE is the only X-Total-Count shape the review loop trusts:
+// one to eighteen ASCII digits (fits int64, no sign, no whitespace).
+var forgejoReviewTotalRE = regexp.MustCompile(`^[0-9]{1,18}$`)
+
+// forgejoReviewTotal reads X-Total-Count from a list response. It is known only
+// for exactly one header value of the strict digit shape; anything else is
+// unknown for that page. The raw value is never returned or put in an error.
+func forgejoReviewTotal(resp *gitea.Response) (int64, bool) {
+	if resp == nil || resp.Response == nil {
+		return 0, false
+	}
+	vals := resp.Header.Values("X-Total-Count")
+	if len(vals) != 1 || !forgejoReviewTotalRE.MatchString(vals[0]) {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(vals[0], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
 // ListMergeRequestComments returns a PR's human + review-bot comments oldest-first
 // (PRD #700). Forgejo/Gitea splits MR feedback across two surfaces, so the driver
 // reads both (mirroring the existing ListIssueComments / pull-review calls):
@@ -80,12 +117,74 @@ func forgejoMRState(pr *gitea.PullRequest) string {
 // Each surface gets its own id namespace (CommentNSIssueComment, CommentNSReview,
 // CommentNSReviewComment). Separate namespaces are safe even where the server
 // shares a table: a split never merges sequences, so no id can be misordered.
+//
+// The review list is read by count, not by Link header. Forgejo v16 and v17
+// paginate GET /pulls/{n}/reviews (page, limit) and set X-Total-Count, but never
+// send a Link header, so the SDK's resp.NextPage is always 0 there and trusting it
+// would return only the oldest page of reviews. The loop ignores NextPage and
+// ends on the first of: the count is 0; the pages requested so far cover the
+// count (page*eff >= X-Total-Count, where eff is the server's effective page size
+// min(forgejoPerPage, max_response_items from GET /settings/api)). Anything
+// else (no usable count, count above forgejoReviewsMaxPages*eff, an
+// inconsistent page, or the page cap reached before the read ended) is an error
+// with no list: completeness that cannot be shown is never reported as a result.
+//
+// The server drops other users' PENDING reviews AFTER slicing a page, while
+// X-Total-Count counts the unfiltered rows. A page can therefore be short or
+// empty while later pages still hold reviews, so a short page never ends the read.
+//
+// Trust model. Body, count and settings come from the PAT-authenticated forge,
+// the source of truth. An OVERSTATED effective page size (max_response_items
+// larger than the server actually serves per page) can end the scan early and
+// silently drop reviews. That is not detectable in-band, because short pages are
+// legitimate. Causes are a misreporting forge or a settings change mid-read; both
+// are accepted residuals. An understated X-Total-Count likewise ends the scan
+// early. An UNDERSTATED page size never ends the scan early: it only delays
+// termination or hits the cap and errors, and a server serving more rows than eff
+// trips the len(page) > eff error. Honest-forge race residual: a delete plus a
+// create between pages leaves the count unchanged and can skip a row, which the
+// advance-only per-namespace watermark (ADR-1199) may then pass permanently. Same
+// class as #5000.
+//
+// The whole call shares one 128 MiB response budget (forgejoMRCommentsBudgetBytes)
+// through the responseLedger transport path; an overflow returns a
+// ResponseTooLargeError and never a partial list. This is the only budgeted
+// MR-comment reader (the GitLab driver uses plain paginate).
 func (f *forgejo) ListMergeRequestComments(ctx context.Context, projectID, mrIID int64) ([]MRComment, error) {
-	c, err := f.newClient(ctx)
+	const op = "list merge request comments"
+	// The call must stay serial: ledger.remaining is not atomic.
+	ledger := &responseLedger{remaining: forgejoMRCommentsBudgetBytes}
+	state := ledger.state(forgejoMaxResponseBytes)
+	c, err := f.newClient(withResponseLimit(ctx, state))
 	if err != nil {
 		return nil, err
 	}
+	// flagErr reports a budget overflow or forced content encoding recorded by the
+	// transport. It runs after every SDK call and before the call's own error is
+	// looked at: the SDK can discard or fold the read error of an overflowed body.
+	flagErr := func() error {
+		if state.overflow.Load() {
+			return f.wrapErr(op, mrOverflowError(state.err()))
+		}
+		if state.unsupportedEncoding.Load() {
+			return f.wrapErr(op, &bodyReadError{category: "unsupported content encoding"})
+		}
+		return nil
+	}
+	// fail is flagErr, then the call's own error.
+	fail := func(err error) error {
+		if e := flagErr(); e != nil {
+			return e
+		}
+		if err != nil {
+			return f.wrapErr(op, err)
+		}
+		return nil
+	}
 	slug, err := f.repoSlugFor(c, projectID)
+	if e := flagErr(); e != nil {
+		return nil, e
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -97,9 +196,10 @@ func (f *forgejo) ListMergeRequestComments(ctx context.Context, projectID, mrIID
 	for page := 0; ; {
 		page++
 		comments, resp, err := c.ListIssueComments(slug.owner, slug.repo, mrIID, icOpt)
-		if err != nil {
-			return nil, f.wrapErr("list merge request comments", err)
+		if e := fail(err); e != nil {
+			return nil, e
 		}
+		var batch []MRComment
 		for _, cm := range comments {
 			if cm == nil {
 				continue
@@ -109,85 +209,151 @@ func (f *forgejo) ListMergeRequestComments(ctx context.Context, projectID, mrIID
 				mc.AuthorForgeUserID = cm.Poster.ID
 				mc.AuthorUsername = cm.Poster.UserName
 			}
-			out = append(out, mc)
+			batch = append(batch, mc)
 		}
-		if len(out) > maxForgeItems {
-			return nil, f.wrapErr("list merge request comments", forgePaginationCapErr("item", maxForgeItems))
+		if len(out)+len(batch) > maxForgeItems {
+			return nil, f.wrapErr(op, forgePaginationCapErr("item", maxForgeItems))
 		}
+		out = append(out, batch...)
 		if resp.NextPage == 0 {
 			break
 		}
 		if page >= maxForgePages {
-			return nil, f.wrapErr("list merge request comments", forgePaginationCapErr("page", maxForgePages))
+			return nil, f.wrapErr(op, forgePaginationCapErr("page", maxForgePages))
 		}
 		icOpt.Page = resp.NextPage
 	}
 
-	// Pull reviews: a non-empty Body is a review-summary comment; each review's
-	// inline comments carry the diff anchor and the reply id.
-	revOpt := gitea.ListPullReviewsOptions{ListOptions: gitea.ListOptions{Page: 1, PageSize: forgejoPerPage}}
-	for page := 0; ; {
-		page++
-		reviews, resp, err := c.ListPullReviews(slug.owner, slug.repo, mrIID, revOpt)
-		if err != nil {
-			return nil, f.wrapErr("list merge request comments", err)
+	// Phase 1: collect every review. The loop ends on X-Total-Count, never on
+	// resp.NextPage (see the doc comment: no Link header on Forgejo v16/v17).
+	// eff is the server's effective page size; it is fetched lazily, at most once,
+	// and only after a page reports a count above zero. It stays unknown when the
+	// settings call fails, returns null, or reports a value below 1; that is not an
+	// error by itself, it only removes the early exit (the page cap then errors).
+	var (
+		reviews   []*gitea.PullReview
+		eff       = forgejoPerPage
+		effKnown  bool
+		effTried  bool
+		maxTotal  int64 // largest count seen on an earlier page
+		readEnded bool
+	)
+	for p := 1; p <= forgejoReviewsMaxPages; p++ {
+		revOpt := gitea.ListPullReviewsOptions{ListOptions: gitea.ListOptions{Page: p, PageSize: forgejoPerPage}}
+		pageReviews, resp, err := c.ListPullReviews(slug.owner, slug.repo, mrIID, revOpt)
+		if e := fail(err); e != nil {
+			return nil, e
 		}
-		for _, r := range reviews {
-			if r == nil {
-				continue
-			}
-			if r.Body != "" {
-				mc := MRComment{ID: r.ID, IDNamespace: CommentNSReview, Body: r.Body, CreatedAt: r.Submitted, HeadSHA: r.CommitID, ReviewState: ReviewCommentSummary}
-				if r.Reviewer != nil {
-					mc.AuthorForgeUserID = r.Reviewer.ID
-					mc.AuthorUsername = r.Reviewer.UserName
-				}
-				out = append(out, mc)
-			}
-			reviewComments, _, err := c.ListPullReviewComments(slug.owner, slug.repo, mrIID, r.ID)
-			if err != nil {
-				return nil, f.wrapErr("list merge request comments", err)
-			}
-			for _, rc := range reviewComments {
-				if rc == nil {
-					continue
-				}
-				mc := MRComment{
-					ID:          rc.ID,
-					IDNamespace: CommentNSReviewComment,
-					Body:        rc.Body,
-					CreatedAt:   rc.Created,
-					HeadSHA:     rc.CommitID,
-					ReplyID:     strconv.FormatInt(rc.ID, 10),
-					ReviewState: ReviewCommentInline,
-				}
-				if rc.Reviewer != nil {
-					mc.AuthorForgeUserID = rc.Reviewer.ID
-					mc.AuthorUsername = rc.Reviewer.UserName
-				}
-				if rc.Path != "" {
-					path := rc.Path
-					mc.Path = &path
-				}
-				if rc.LineNum != 0 {
-					line := int(rc.LineNum) //nolint:gosec // G115: a review-comment line number from the forge; cannot realistically exceed int range
-					mc.Line = &line
-				}
-				out = append(out, mc)
+		total, totalKnown := forgejoReviewTotal(resp)
+		if totalKnown && total < maxTotal {
+			return nil, f.wrapErr(op, errors.New("review count decreased during pagination"))
+		}
+		if totalKnown {
+			maxTotal = total
+		}
+		// A page larger than the effective size cannot be a real page; with eff
+		// unknown the requested size is the only bound.
+		if len(pageReviews) > eff {
+			return nil, f.wrapErr(op, errors.New("review page larger than the effective page size"))
+		}
+		var kept []*gitea.PullReview
+		for _, r := range pageReviews {
+			if r != nil {
+				kept = append(kept, r)
 			}
 		}
-		if len(out) > maxForgeItems {
-			return nil, f.wrapErr("list merge request comments", forgePaginationCapErr("item", maxForgeItems))
+		if len(out)+len(reviews)+len(kept) > maxForgeItems {
+			return nil, f.wrapErr(op, forgePaginationCapErr("item", maxForgeItems))
 		}
-		if resp.NextPage == 0 {
+		reviews = append(reviews, kept...)
+		if !totalKnown {
+			continue
+		}
+		if total == 0 {
+			readEnded = true
 			break
 		}
-		if page >= maxForgePages {
-			return nil, f.wrapErr("list merge request comments", forgePaginationCapErr("page", maxForgePages))
+		if !effTried {
+			effTried = true
+			settings, _, serr := c.GetGlobalAPISettings()
+			if e := flagErr(); e != nil {
+				return nil, e
+			}
+			if serr == nil && settings != nil && settings.MaxResponseItems >= 1 {
+				eff = min(forgejoPerPage, settings.MaxResponseItems)
+				effKnown = true
+			}
+			// eff just became known: the page already read must fit it too.
+			if effKnown && len(pageReviews) > eff {
+				return nil, f.wrapErr(op, errors.New("review page larger than the effective page size"))
+			}
 		}
-		revOpt.Page = resp.NextPage
+		if effKnown {
+			if total > int64(forgejoReviewsMaxPages)*int64(eff) {
+				return nil, f.wrapErr(op, errors.New("review count exceeds the bounded review page limit"))
+			}
+			if int64(p)*int64(eff) >= total {
+				readEnded = true
+				break
+			}
+		}
+	}
+	if !readEnded {
+		return nil, f.wrapErr(op, fmt.Errorf("review pagination did not complete within %d pages", forgejoReviewsMaxPages))
 	}
 
+	// Phase 2: a non-empty review Body is a review-summary comment; each review's
+	// inline comments carry the diff anchor and the reply id.
+	for _, r := range reviews {
+		var batch []MRComment
+		if r.Body != "" {
+			mc := MRComment{ID: r.ID, IDNamespace: CommentNSReview, Body: r.Body, CreatedAt: r.Submitted, HeadSHA: r.CommitID, ReviewState: ReviewCommentSummary}
+			if r.Reviewer != nil {
+				mc.AuthorForgeUserID = r.Reviewer.ID
+				mc.AuthorUsername = r.Reviewer.UserName
+			}
+			batch = append(batch, mc)
+		}
+		reviewComments, _, err := c.ListPullReviewComments(slug.owner, slug.repo, mrIID, r.ID)
+		if e := fail(err); e != nil {
+			return nil, e
+		}
+		for _, rc := range reviewComments {
+			if rc == nil {
+				continue
+			}
+			mc := MRComment{
+				ID:          rc.ID,
+				IDNamespace: CommentNSReviewComment,
+				Body:        rc.Body,
+				CreatedAt:   rc.Created,
+				HeadSHA:     rc.CommitID,
+				ReplyID:     strconv.FormatInt(rc.ID, 10),
+				ReviewState: ReviewCommentInline,
+			}
+			if rc.Reviewer != nil {
+				mc.AuthorForgeUserID = rc.Reviewer.ID
+				mc.AuthorUsername = rc.Reviewer.UserName
+			}
+			if rc.Path != "" {
+				path := rc.Path
+				mc.Path = &path
+			}
+			if rc.LineNum != 0 {
+				line := int(rc.LineNum) //nolint:gosec // G115: a review-comment line number from the forge; cannot realistically exceed int range
+				mc.Line = &line
+			}
+			batch = append(batch, mc)
+		}
+		if len(out)+len(batch) > maxForgeItems {
+			return nil, f.wrapErr(op, forgePaginationCapErr("item", maxForgeItems))
+		}
+		out = append(out, batch...)
+	}
+
+	if e := flagErr(); e != nil {
+		return nil, e
+	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out, nil
 }
