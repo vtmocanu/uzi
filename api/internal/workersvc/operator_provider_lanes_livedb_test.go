@@ -391,7 +391,13 @@ func (d *opDef) retire() {
 // current custody row: u1 is granted by name only, u2 through all-users only (no named grant).
 func opIncident(t *testing.T) (f1, f2 *opClaim, r1, r2 uuid.UUID) {
 	t.Helper()
-	f1, f2 = newOpClaim(t), newOpClaim(t)
+	return opIncidentFor(t, harnessClaude)
+}
+
+// opIncidentFor is opIncident for either engine's definition: f1's, bound by name and through all-users.
+func opIncidentFor(t *testing.T, engine string) (f1, f2 *opClaim, r1, r2 uuid.UUID) {
+	t.Helper()
+	f1, f2 = newOpClaimFor(t, engine), newOpClaimFor(t, engine)
 	d2 := *f1.d
 	d2.userID = f2.userID
 	f1.d.grant()

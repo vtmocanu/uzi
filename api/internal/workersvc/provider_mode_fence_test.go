@@ -180,6 +180,11 @@ func TestOperatorIdentityIsStaleOnAnEngineMismatch(t *testing.T) {
 		{harnessClaude, "claude", "anthropic_messages", "bearer", `{"haiku":{"model":"h"}}`, false},
 		{harnessCodex, "claude", "anthropic_messages", "bearer", `{"haiku":{"model":"h"}}`, true},
 		{harnessClaude, "codex", "openai_responses", "bearer", `{"default":{"model":"m"}}`, true},
+		// The two cases above are also refused by providers.ValidateProfile(run.Harness, ...), because the
+		// definition's profile is the other engine's. These two carry a profile that is VALID for the run's
+		// own engine under the other engine's label, so only the engine comparison makes them stale.
+		{harnessCodex, "claude", "openai_responses", "bearer", `{"default":{"model":"m"}}`, true},
+		{harnessClaude, "codex", "anthropic_messages", "bearer", `{"haiku":{"model":"h"}}`, true},
 		// A Codex run over a Codex-engine row that is not a valid Codex profile is stale too.
 		{harnessCodex, "codex", "anthropic_messages", "bearer", `{"default":{"model":"m"}}`, true},
 		{harnessCodex, "codex", "openai_responses", "bearer", `{"haiku":{"model":"h"}}`, true},

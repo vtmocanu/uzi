@@ -10,7 +10,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/capability"
-	"github.com/vtmocanu/uzi/api/internal/operatorkey"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -33,36 +32,11 @@ var codexOperatorFloorCaps = []string{
 }
 
 // seedCodexOperatorDefinition creates an organization-funded Codex definition with one revision (the Codex
-// profile at pvBase) and a sealed key, and registers its cleanup (Codex selections cleared first, since a
-// selected definition cannot be deleted). The Codex twin of seedOperatorDefinition.
+// profile at pvBase) and a sealed key, and registers its cleanup. The Codex twin of seedOperatorDefinition:
+// both are seedOperatorDefinitionFor for their engine.
 func seedCodexOperatorDefinition(t *testing.T, env codexTestEnv) uuid.UUID {
 	t.Helper()
-	p, err := env.q.InsertSharedOperatorModelProvider(env.ctx, store.InsertSharedOperatorModelProviderParams{Name: "codex-operator-" + uuid.NewString()[:8], Engine: harnessCodex})
-	if err != nil {
-		t.Fatalf("insert codex operator definition: %v", err)
-	}
-	t.Cleanup(func() {
-		ctx := context.Background()
-		if _, err := env.pool.Exec(ctx, `UPDATE users SET codex_provider_id = NULL, codex_provider_scope_id = NULL WHERE codex_provider_id = $1`, p.ID); err != nil {
-			t.Errorf("clear forced Codex selections in cleanup: %v", err)
-		}
-		if _, err := env.pool.Exec(ctx, `DELETE FROM model_providers WHERE id = $1`, p.ID); err != nil {
-			t.Errorf("delete codex operator definition in cleanup: %v", err)
-		}
-	})
-	if err := env.q.InsertModelProviderRevision(env.ctx, store.InsertModelProviderRevisionParams{
-		ProviderID: p.ID, Revision: 1, Protocol: "openai_responses", BaseUrl: pvBase, AuthStyle: "bearer", ModelMap: []byte(codexOperatorModelMap),
-	}); err != nil {
-		t.Fatalf("insert codex operator revision: %v", err)
-	}
-	sealed, err := operatorkey.Seal(env.box, p.ID, []byte("org-gw-key-"+uuid.NewString()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := env.q.InsertOperatorProviderKey(env.ctx, store.InsertOperatorProviderKeyParams{ProviderID: p.ID, Ciphertext: sealed, SetBy: uuid.New()}); err != nil {
-		t.Fatalf("insert codex operator custody row: %v", err)
-	}
-	return p.ID
+	return seedOperatorDefinitionFor(t, env, harnessCodex)
 }
 
 // selectCodexSource points the user's Codex source at a shared definition by direct SQL (the select route is
@@ -84,8 +58,7 @@ func selectCodexSource(t *testing.T, env codexTestEnv, userID, provider uuid.UUI
 func newCodexOpClaim(t *testing.T) *opClaim {
 	t.Helper()
 	pf := newPCFix(t)
-	d := &opDef{t: t, env: pf.env, userID: pf.userID, op: seedCodexOperatorDefinition(t, pf.env)}
-	d.replaceKey()
+	d := newOpDefFor(t, pf.env, pf.userID, harnessCodex)
 	selectCodexSource(t, pf.env, pf.userID, d.op)
 	pf.env.exec(`UPDATE workers SET protocol_capabilities = $2 WHERE id = $1`, pf.workerID, codexOperatorFloorCaps)
 	vendor := pf.env.seedStaticAPIKey(t, pf.userID, "native-control-"+pf.userID.String(), "inert-native-control")

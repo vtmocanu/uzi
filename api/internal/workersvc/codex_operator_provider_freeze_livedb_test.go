@@ -50,6 +50,38 @@ func (f *codexOpGrantFix) holdRevoke(t *testing.T) (finish func()) {
 	return finish
 }
 
+// holdAllUsersOff is an admin's all-users switch-off in flight: the definition row is taken FOR NO KEY UPDATE
+// (LockSharedModelProviderForEdit) and then UPDATEd (SetOperatorAllUsers false), the transaction held
+// uncommitted, so unlike the named-grant revoke of holdRevoke the writer changes the definition row itself.
+// finish commits it; it is safe to call twice and also runs at cleanup, for the reason holdRevoke gives.
+func (f *codexOpGrantFix) holdAllUsersOff(t *testing.T) (finish func()) {
+	t.Helper()
+	tx, err := f.env.pool.Begin(f.env.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := store.New(tx)
+	if _, err := q.LockSharedModelProviderForEdit(f.env.ctx, f.op); err != nil {
+		_ = tx.Rollback(f.env.ctx)
+		t.Fatalf("lock the definition for edit: %v", err)
+	}
+	if n, err := q.SetOperatorAllUsers(f.env.ctx, store.SetOperatorAllUsersParams{ID: f.op, Enabled: false}); err != nil || n != 1 {
+		_ = tx.Rollback(f.env.ctx)
+		t.Fatalf("switch all-users off: n=%d err=%v", n, err)
+	}
+	var once sync.Once
+	finish = func() {
+		once.Do(func() {
+			defer func() { _ = tx.Rollback(f.env.ctx) }()
+			if err := tx.Commit(f.env.ctx); err != nil {
+				t.Errorf("commit the all-users switch-off: %v", err)
+			}
+		})
+	}
+	t.Cleanup(finish)
+	return finish
+}
+
 func (f *codexOpGrantFix) createTask(label string) (store.Run, error) {
 	return f.svc.CreateTaskRun(f.env.ctx, f.userID, f.repoID, label, "main", false, false, false, false, nil)
 }
@@ -125,6 +157,53 @@ func TestCodexOperatorFreezeFenceBothOrdersLiveDB(t *testing.T) {
 		if fx.runCount() != before {
 			t.Fatal("the refused freeze inserted a run")
 		}
+		wantFreezeTookTheRowThenRefused(t, trace)
+	})
+
+	// The revoke here UPDATEs the definition row (the all-users switch), where the named-grant revokes above
+	// only lock it and delete a grant row. The owner is admitted through all-users alone, so the switch-off is
+	// the whole of the authority, and the freeze's lock (which reads the selection by identity, no grant term)
+	// must wait for that row write and still end SELECT 1, never as a missing definition.
+	t.Run("task: an all-users switch-off that UPDATEs the definition row holds the lock, the freeze waits, then refuses", func(t *testing.T) {
+		fx := newCodexOpGrantFix(t)
+		fx.env.exec(`UPDATE model_providers SET operator_all_users = true WHERE id = $1`, fx.op)
+		if fx.grantCount() != 0 {
+			t.Fatal("the owner holds a named grant: the authority is not all-users alone")
+		}
+		control, err := fx.createTask("control task through all-users")
+		if err != nil {
+			t.Fatalf("control: the freeze of an all-users recipient: %v", err)
+		}
+		fx.wantCodexBound(mustRun(t, fx.env, control.ID))
+		// Under a repeatable-read default: the re-read after the wait must see the committed switch-off. Only
+		// the refused freeze is traced.
+		trace := traceService(t, fx.env, fx.svc, true, nil)
+		before := fx.runCount()
+		finish := fx.holdAllUsersOff(t) // the row is updated, the switch-off is not committed yet
+		done := make(chan error, 1)
+		go func() {
+			_, err := fx.createTask("task behind an all-users switch-off")
+			done <- err
+		}()
+		waitOpBlocked(t, fx.env, "LockSelectedProviderForFreeze")
+		select {
+		case err := <-done:
+			t.Fatalf("the freeze finished (%v) while the switch-off held the definition row", err)
+		default:
+		}
+		finish()
+		select {
+		case err := <-done:
+			if !isUnusable(err, SourceUnusableNotGranted) {
+				t.Fatalf("the freeze that waited for the switch-off err = %v, want not_granted", err)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("the freeze never finished after the switch-off committed")
+		}
+		if fx.runCount() != before {
+			t.Fatal("the refused freeze inserted a run")
+		}
+		// The refused freeze took the row (SELECT 1) and the refusal is the in-lock re-read's.
 		wantFreezeTookTheRowThenRefused(t, trace)
 	})
 
