@@ -617,7 +617,7 @@ function CandidateFields({
           <FieldRow label="Effort" id={idFor("effort")}>
             <EffortSelect
               id={idFor("effort")}
-              defaultLabel="Runtime default"
+              defaultLabel="Use your effort setting for this harness"
               value={value.effort}
               onChange={(effort) => onChange({ ...value, effort })}
             />

@@ -32,6 +32,7 @@ import type {
   HoldoutImageList,
   ProviderDTO,
 } from "../../lib/apiTypes";
+import type { Harness, Run, RunStatus } from "../../lib/api";
 import { ApiError } from "../../lib/apiError";
 import {
   MOCK_EVAL_DEFAULT_BASE,
@@ -42,6 +43,9 @@ import {
   type MockEvalSeed,
   type MockTrialSeed,
 } from "../data/evals";
+import { mockRuns } from "../data";
+import { deriveMockProgress } from "../runProgress";
+import { patchRun, state } from "../store";
 import { repos } from "./forge";
 import { providersApi } from "./providers";
 import { delay, requireAdmin, requireSession } from "./shared";
@@ -80,6 +84,11 @@ interface MockEval {
   owned: boolean;
   repoId: string;
   issueIid: number;
+  /** The issue text the eval froze at create; every trial run shows it. */
+  issueTitle: string;
+  issueBody: string;
+  /** false until a confirm admitted the draft: a cancelled draft is not a confirmed eval. */
+  confirmed: boolean;
   createdAt: string;
   status: EvalStatus;
   revision: number;
@@ -241,6 +250,9 @@ function toRecord(seed: MockEvalSeed): MockEval {
     owned: seed.owned,
     repoId: seed.repo_id,
     issueIid: seed.issue_iid,
+    issueTitle: seed.issue_title,
+    issueBody: seed.issue_body,
+    confirmed: seed.status !== "draft",
     createdAt: seed.created_at,
     status: seed.status,
     revision: seed.revision,
@@ -257,9 +269,71 @@ function toRecord(seed: MockEvalSeed): MockEval {
   };
 }
 
+// ── Trial runs in the mock runs store ─────────────────────────────────────────
+
+// Run ids of trials admitted or cloned after load. Seeded owned trials use fixed suffixes 1..4 (data/evals.ts);
+// this counter starts above them and is never reset, so a run id is never reused after a fixtures reset
+// (a discarded recovery archive is keyed by run id).
+let runIdSeq = 0x100;
+const nextTrialRunId = () => `e7a1000a-0000-4000-8000-${(++runIdSeq).toString(16).padStart(12, "0")}`;
+// The run ids this module put into the shared runs store, so a reset removes exactly those.
+const registeredRunIds = new Set<string>();
+
+// Mirrors an owned eval's trial into the shared runs store as an `eval_trial` run, so the run page and the
+// recovery section resolve it. Reads `state.runs` on every call: a test may reassign the Map.
+function syncTrialRun(e: MockEval, t: MockTrial, seededAt?: string) {
+  if (!e.owned || !t.run_id) return;
+  const cand = e.summary.candidates?.find((c) => c.label === t.candidate);
+  if (!cand) return;
+  const id = t.run_id;
+  // A trial that is not terminal is running; a terminal one is completed or cancelled, anything else failed.
+  const status: RunStatus = !t.runTerminal ? "running" : t.status === "completed" || t.status === "cancelled" ? t.status : "failed";
+  const terminal = status !== "running";
+  const existing = state.runs.get(id);
+  if (!existing) {
+    const at = seededAt ?? nowIso();
+    const row: Run = {
+      ...mockRuns[0],
+      id,
+      kind: "eval_trial",
+      repo_id: e.repoId,
+      status,
+      issue_iid: null,
+      issue_web_url: null,
+      issue_title: e.issueTitle,
+      issue_description: e.issueBody,
+      report_only: true,
+      auto_approve: true,
+      wait_on_limit: true,
+      harness: cand.harness as Harness,
+      model: cand.model,
+      effort: cand.effort ?? null,
+      model_source: null,
+      title: null,
+      created_at: at,
+      updated_at: at,
+      status_since: at,
+      ...(terminal ? { finished_at: at } : {}),
+    };
+    state.runs.set(id, { ...row, progress: deriveMockProgress(row) });
+    if (!state.messages.has(id)) state.messages.set(id, []);
+    registeredRunIds.add(id);
+    return;
+  }
+  if (existing.status !== status) {
+    patchRun(id, { status, ...(terminal ? { finished_at: nowIso() } : {}) });
+  }
+}
+
 function loadFixtures(seed: "fixtures" | "empty") {
   counter = 0;
+  for (const id of registeredRunIds) {
+    state.runs.delete(id);
+    state.messages.delete(id);
+  }
+  registeredRunIds.clear();
   evals = mockEvalSeeds.filter((s) => seed === "fixtures" || !s.owned).map(toRecord);
+  for (const e of evals) for (const t of e.trials) syncTrialRun(e, t, e.createdAt);
   policies = new Map(Object.entries(mockEvalPolicySeeds).map(([repo, p]) => [repo, clone(p)]));
   images = new Set(mockHoldoutImageSeeds);
   imageGen = new Map();
@@ -429,6 +503,10 @@ function create(body: EvalCreateRequest, providers: ProviderDTO[]): EvalView {
     owned: true,
     repoId: req.repo_id,
     issueIid: req.issue_iid,
+    issueTitle:
+      state.boards.get(req.repo_id)?.cards.find((c) => c.iid === req.issue_iid)?.title ?? `Issue #${req.issue_iid}`,
+    issueBody: "The issue description frozen when this eval was created.",
+    confirmed: false,
     createdAt: nowIso(),
     status: "draft",
     revision: 1,
@@ -558,13 +636,14 @@ function nextPendingTrial(e: MockEval): MockTrial | undefined {
   return orderTrials(e.trials).find((t) => t.status === "not_started" && !t.failure_reason && t.run_id === undefined);
 }
 
-function admitTrial(trial: MockTrial) {
-  trial.run_id = mockUuid(0xa);
+function admitTrial(e: MockEval, trial: MockTrial) {
+  trial.run_id = nextTrialRunId();
   trial.status = "running";
   trial.runTerminal = false;
   trial.usageFinalized = false;
   trial.queue_ms = 2_000;
   trial.limit_wait_count = 0;
+  syncTrialRun(e, trial);
 }
 
 function holdoutAdmission(e: MockEval) {
@@ -637,7 +716,10 @@ function confirm(id: string, body: EvalConfirmRequest): EvalView {
       throw invalid("confirm_pairwise_grading is required for this revision; use an updated CLI to review the pairwise run maximum");
     }
   }
-  if (e.status !== "draft") return viewOf(e);
+  if (e.status !== "draft") {
+    if (e.confirmed) return viewOf(e);
+    throw revisionConflict();
+  }
 
   const refreshed = refreshPublication(e);
   if (refreshed) {
@@ -646,6 +728,7 @@ function confirm(id: string, body: EvalConfirmRequest): EvalView {
   }
   holdoutAdmission(e);
   e.status = "running";
+  e.confirmed = true;
   // admission.go: with the spend threshold already reached (a zero threshold at confirm), the
   // server confirms but admits no trial. Every unstarted trial records spend_threshold; a graded
   // eval moves to grading (stopGradedEvalAtSpendThreshold), any other completes (StopEvalAdmission).
@@ -654,7 +737,7 @@ function confirm(id: string, body: EvalConfirmRequest): EvalView {
     return viewOf(e);
   }
   const first = nextPendingTrial(e);
-  if (first) admitTrial(first);
+  if (first) admitTrial(e, first);
   return viewOf(e);
 }
 
@@ -742,6 +825,7 @@ function cancel(id: string): EvalView {
       t.failure_reason = "cancelled";
       t.runTerminal = true;
     }
+    syncTrialRun(e, t);
   }
   return viewOf(e);
 }
@@ -824,8 +908,11 @@ export const evalsApi = {
     if (file.size > MAX_BUNDLE_BYTES) {
       throw refuse(413, "holdout_too_large", "holdout manifest is too large");
     }
-    // The server parses the manifest before it looks the eval up. This model checks only what the
-    // owner's flow depends on: valid JSON that names an approved-shaped image digest.
+    // The server parses the manifest before it looks the eval up. These checks mirror
+    // `manifestInput.validate` (api/internal/evalholdout/manifest.go) in order. Server-only, not
+    // modelled here: exact/duplicate-key decoding, JSON type and UTF-8 strictness
+    // (holdout_invalid_json), identifier safety, argument counts and UTF-8 byte sizes, per-file path
+    // and size checks, and the decoded total budget.
     const text = await readFileText(file);
     let manifest: unknown;
     try {
@@ -833,10 +920,22 @@ export const evalsApi = {
     } catch {
       throw refuse(400, "holdout_invalid_json", "invalid holdout manifest");
     }
-    const imageDigest = (manifest as { image_digest?: unknown } | null)?.image_digest;
+    const m = (manifest ?? {}) as Record<string, unknown>;
+    const bad = (code: string) => refuse(400, code, "invalid holdout manifest");
+    if (m.version !== 1) throw bad("holdout_unsupported_version");
+    const imageDigest = m.image_digest;
     if (typeof imageDigest !== "string" || !IMAGE_DIGEST.test(imageDigest)) {
       throw refuse(400, "holdout_invalid_image_digest", "invalid holdout manifest");
     }
+    const assertion = typeof m.assertion === "string" ? m.assertion.trim() : "";
+    if (assertion.length < 3 || !assertion.slice(1, -1).includes(".")) throw bad("holdout_invalid_assertion");
+    const argvOk = (v: unknown): v is string[] =>
+      Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string") && (v[0] as string).trim() !== "";
+    if (!argvOk(m.build_argv) || !argvOk(m.test_argv)) throw bad("holdout_invalid_argv");
+    const placeholder = "{UZI_JUNIT_PATH}";
+    const junitCount = m.test_argv.slice(1).reduce((n, a) => n + a.split(placeholder).length - 1, 0);
+    if (m.test_argv[0].includes(placeholder) || junitCount !== 1) throw bad("holdout_invalid_argv");
+    if (!Array.isArray(m.files)) throw bad("holdout_invalid_files");
     const e = holdoutDraft(id);
     if (!images.has(imageDigest)) throw imageDenied409();
     const v = attachBundle(e, text, imageDigest);
@@ -981,13 +1080,15 @@ export const evalMockControls = {
 
   /** A run reached a terminal state (the trial is done; its usage may still be unsettled). */
   finishTrialRun: (evalId: string, candidate: string, ordinal: number, outcome: "completed" | "failed" = "completed") => {
-    const t = trialOf(ownedOrThrow(evalId), candidate, ordinal);
+    const e = ownedOrThrow(evalId);
+    const t = trialOf(e, candidate, ordinal);
     t.runTerminal = true;
     t.status = outcome;
     t.elapsed_ms = 262_000;
     t.active_ms = 240_000;
     if (outcome === "completed") t.patch_size = 1_800;
     else t.failure_reason = "eval_trial_failed";
+    syncTrialRun(e, t);
   },
 
   /** The trial's usage settled, which is what lets the next trial be admitted. */
@@ -1008,7 +1109,7 @@ export const evalMockControls = {
     }
     const next = nextPendingTrial(e);
     if (next) {
-      admitTrial(next);
+      admitTrial(e, next);
       return;
     }
     const pending = e.trials.some((t) => t.status === "not_started" && !t.failure_reason);
@@ -1035,7 +1136,18 @@ export const evalMockControls = {
   putHoldoutFromAnotherClient: (evalId: string, imageDigest?: string) => {
     const e = ownedOrThrow(evalId);
     const digest = imageDigest ?? mockHoldoutImageSeeds[0];
-    attachBundle(e, JSON.stringify({ version: 1, image_digest: digest, from: "another-client", at: counter }), digest);
+    attachBundle(
+      e,
+      JSON.stringify({
+        version: 1,
+        image_digest: digest,
+        assertion: `pkg.Other_${counter}`,
+        build_argv: ["make"],
+        test_argv: ["pytest", "--junitxml={UZI_JUNIT_PATH}"],
+        files: [],
+      }),
+      digest,
+    );
   },
 
   /**
@@ -1054,6 +1166,11 @@ export const evalMockControls = {
       const record = toRecord(mockEvalSeeds.find((s) => s.id === "eval-completed") as MockEvalSeed);
       record.id = mockUuid(0xc);
       record.createdAt = new Date(Date.UTC(2020, 0, 1) + i * 60_000).toISOString();
+      for (const t of record.trials) {
+        if (!t.run_id) continue;
+        t.run_id = nextTrialRunId();
+        syncTrialRun(record, t);
+      }
       evals.push(record);
     }
   },

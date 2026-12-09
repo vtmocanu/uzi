@@ -125,6 +125,9 @@ export interface MockEvalSeed {
   owned: boolean;
   repo_id: string;
   issue_iid: number;
+  /** The issue text the eval froze; every trial run of the eval shows it. */
+  issue_title: string;
+  issue_body: string;
   created_at: string;
   status: EvalStatus;
   revision: number;
@@ -140,11 +143,14 @@ const notStarted = (candidate: string, ordinal: number): MockTrialSeed => ({
   status: "not_started",
 });
 
-const settled = (candidate: string, ordinal: number, extra: Partial<MockTrialSeed> = {}): MockTrialSeed => ({
+/** The run id of the seeded owned trials that have a run: `e7a1000a-0000-4000-8000-<suffix>`. */
+const trialRunId = (suffix: number) => `e7a1000a-0000-4000-8000-${suffix.toString(16).padStart(12, "0")}`;
+
+const settled = (candidate: string, ordinal: number, runId: string, extra: Partial<MockTrialSeed> = {}): MockTrialSeed => ({
   candidate,
   ordinal,
   status: "completed",
-  run_id: `run-eval-${candidate}${ordinal}`,
+  run_id: runId,
   runTerminal: true,
   usageFinalized: true,
   queue_ms: 4_000,
@@ -167,12 +173,14 @@ export const mockEvalSeeds: MockEvalSeed[] = [
     owned: true,
     repo_id: "repo-uzi",
     issue_iid: 4810,
+    issue_title: "Show eval trial runs on the run detail page",
+    issue_body: "Trial runs of an eval should resolve like any run, so the run page can open them.",
     created_at: minsAgo(22),
     status: "running",
     revision: 2,
     summary: mockEvalSummary({ repoId: "repo-uzi", candidates: mockEvalCandidates(2, 2), publication: "local" }),
     trials: [
-      { candidate: "a", ordinal: 1, status: "running", run_id: "run-eval-a1", queue_ms: 3_000, limit_wait_count: 0 },
+      { candidate: "a", ordinal: 1, status: "running", run_id: trialRunId(1), queue_ms: 3_000, limit_wait_count: 0 },
       notStarted("b", 1),
       notStarted("a", 2),
       notStarted("b", 2),
@@ -183,15 +191,17 @@ export const mockEvalSeeds: MockEvalSeed[] = [
     owned: true,
     repo_id: "repo-uzi",
     issue_iid: 4801,
+    issue_title: "Retry failed webhook deliveries with backoff",
+    issue_body: "Failed webhook deliveries are retried at a fixed interval. Use exponential backoff with jitter.",
     created_at: minsAgo(60 * 5),
     status: "completed",
     revision: 3,
     finished_at: minsAgo(60 * 4),
     summary: mockEvalSummary({ repoId: "repo-uzi", candidates: mockEvalCandidates(1, 1), publication: "draft_pr", cross: true }),
     trials: [
-      settled("a", 1, { model_verdict: "pass", joined_verdict: "pass", disagree: false }),
+      settled("a", 1, trialRunId(2), { model_verdict: "pass", joined_verdict: "pass", disagree: false }),
       // The worker pairs eval_trial_failed with a failed trial, never a completed one.
-      settled("b", 1, { status: "failed", model_verdict: "pass", joined_verdict: "fail", disagree: true, failure_reason: "eval_trial_failed" }),
+      settled("b", 1, trialRunId(3), { status: "failed", model_verdict: "pass", joined_verdict: "fail", disagree: true, failure_reason: "eval_trial_failed" }),
     ],
   },
   {
@@ -199,6 +209,8 @@ export const mockEvalSeeds: MockEvalSeed[] = [
     owned: true,
     repo_id: "repo-atlas",
     issue_iid: 290,
+    issue_title: "Pagination cursor skips rows on equal timestamps",
+    issue_body: "The list cursor drops rows that share a created_at value. Break ties on the id.",
     created_at: minsAgo(60 * 26),
     status: "cancelled",
     revision: 2,
@@ -206,7 +218,7 @@ export const mockEvalSeeds: MockEvalSeed[] = [
     // No cost history for a candidate: the estimate is unknown (null), never zero.
     summary: mockEvalSummary({ repoId: "repo-atlas", candidates: mockEvalCandidates(1, 1), publication: "local", spend: null }),
     trials: [
-      settled("a", 1, { status: "cancelled", runTerminal: true, failure_reason: "cancelled" }),
+      settled("a", 1, trialRunId(4), { status: "cancelled", runTerminal: true, failure_reason: "cancelled" }),
       // What a real cancel leaves on a trial that never started: not_started, reason cancelled, no run.
       { candidate: "b", ordinal: 1, status: "not_started", failure_reason: "cancelled" },
     ],
@@ -216,6 +228,8 @@ export const mockEvalSeeds: MockEvalSeed[] = [
     owned: true,
     repo_id: "repo-uzi",
     issue_iid: 4777,
+    issue_title: "Config reload crashes an in-flight request",
+    issue_body: "Reloading the config while a request is running panics. Swap the config atomically.",
     created_at: minsAgo(60 * 50),
     status: "failed",
     revision: 2,
@@ -232,6 +246,8 @@ export const mockEvalSeeds: MockEvalSeed[] = [
     owned: false,
     repo_id: "repo-uzi",
     issue_iid: 4001,
+    issue_title: "Evaluation issue owned by someone else",
+    issue_body: "The issue text of an eval owned by another user.",
     created_at: minsAgo(40),
     status: "running",
     revision: 2,

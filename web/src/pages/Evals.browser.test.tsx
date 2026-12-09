@@ -4,10 +4,12 @@ import { page, userEvent } from "vitest/browser";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { EvalView } from "./EvalView";
+import { EvalNew } from "./EvalNew";
 import { Evals } from "./Evals";
 import { api, type Repo } from "../lib/api";
 import type { EvalView as EvalViewData } from "../lib/apiTypes";
 import { evalMockControls as ctl, evalsApi } from "../mocks/mockApi/evals";
+import { providersApi } from "../mocks/mockApi/providers";
 
 // PRD #4814 M1: the eval detail page at phone width, in a light and a dark theme. The trial table
 // scrolls sideways inside its own wrapper while the trial label column stays pinned, nothing pushes
@@ -22,7 +24,18 @@ vi.mock("../mocks/mockApi/shared", async (original) => ({
 
 vi.mock("../lib/api", async (original) => ({
   ...(await original<typeof import("../lib/api")>()),
-  api: { getEval: vi.fn(), cancelEval: vi.fn(), deleteEval: vi.fn(), listRepos: vi.fn(), listEvals: vi.fn() },
+  api: {
+    getEval: vi.fn(),
+    cancelEval: vi.fn(),
+    deleteEval: vi.fn(),
+    listRepos: vi.fn(),
+    listEvals: vi.fn(),
+    listProviders: vi.fn(),
+    getBoard: vi.fn(),
+    createEval: vi.fn(),
+    getEvalPublicationPolicy: vi.fn(),
+    putEvalPublicationPolicy: vi.fn(),
+  },
 }));
 
 const WIDTH = 390;
@@ -181,5 +194,35 @@ describe.each(["dawn", "ember"])("eval list at %s, 390px", (theme) => {
     expect(cell.getBoundingClientRect().width).toBeGreaterThanOrEqual(150);
     const lineHeight = parseFloat(getComputedStyle(atlas).lineHeight);
     expect(atlas.getBoundingClientRect().height).toBeLessThanOrEqual(lineHeight * 2 + 1);
+  });
+});
+
+describe.each(["dawn", "ember"])("eval create form at %s, 390px", (theme) => {
+  it("shows the candidate effort select with the setting-based default label", async () => {
+    await page.viewport(WIDTH, 844);
+    document.documentElement.setAttribute("data-theme", theme);
+    vi.mocked(api.listRepos).mockResolvedValue({
+      repos: [{ id: "repo-uzi", path_with_namespace: "vtmocanu/uzi", enabled: true }] as Repo[],
+    });
+    vi.mocked(api.listProviders).mockResolvedValue({ enabled: true, allowed_base_urls: [], providers: [] });
+    vi.spyOn(providersApi, "listProviders").mockImplementation(vi.mocked(api.listProviders));
+    vi.mocked(api.getBoard).mockResolvedValue({ board: { cards: [] } } as unknown as Awaited<ReturnType<typeof api.getBoard>>);
+    vi.mocked(api.getEvalPublicationPolicy).mockImplementation(evalsApi.getEvalPublicationPolicy);
+    vi.mocked(api.putEvalPublicationPolicy).mockImplementation(evalsApi.putEvalPublicationPolicy);
+    vi.mocked(api.createEval).mockImplementation(evalsApi.createEval);
+
+    render(
+      <MemoryRouter initialEntries={["/evals/new"]}>
+        <main className="min-w-0 px-4 py-4">
+          <Routes>
+            <Route path="/evals/new" element={<EvalNew />} />
+          </Routes>
+        </main>
+      </MemoryRouter>,
+    );
+    const candidate = await screen.findByRole("group", { name: /Candidate A/ });
+    const effort = within(candidate).getByLabelText("Effort") as HTMLSelectElement;
+    await expect.element(effort).toBeVisible();
+    expect(effort.options[0].text).toBe("Use your effort setting for this harness");
   });
 });
