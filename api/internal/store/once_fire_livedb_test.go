@@ -234,14 +234,14 @@ func TestOnceFireEpochTriggerMatrixLiveDB(t *testing.T) {
 			f.exec(t, `UPDATE run_schedules SET sibling_group_id = NULL WHERE id=$1`, s.ID)
 		}},
 		{"held write", never, func(t *testing.T, s store.RunSchedule) {
-			n, err := f.q.RecordScheduleHeldFire(f.ctx, store.RecordScheduleHeldFireParams{ID: s.ID, LastFire: []byte(`{"matched":0}`), FireEpoch: 0})
+			n, err := f.q.RecordScheduleHeldFire(f.ctx, store.RecordScheduleHeldFireParams{ID: s.ID, ExpectedNextFireAt: s.NextFireAt, DispatchRevision: s.DispatchRevision, LastFire: []byte(`{"matched":0}`), FireEpoch: 0})
 			if err != nil {
 				t.Fatal(err)
 			}
 			wantGuardedRows(t, "RecordScheduleHeldFire", s, n)
 		}},
 		{"partial write", never, func(t *testing.T, s store.RunSchedule) {
-			n, err := f.q.RecordOnceFirePartial(f.ctx, store.RecordOnceFirePartialParams{ID: s.ID, LastFire: []byte(`{"matched":1}`), FireEpoch: 0})
+			n, err := f.q.RecordOnceFirePartial(f.ctx, store.RecordOnceFirePartialParams{ID: s.ID, ExpectedNextFireAt: s.NextFireAt, DispatchRevision: s.DispatchRevision, LastFire: []byte(`{"matched":1}`), FireEpoch: 0})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -249,7 +249,7 @@ func TestOnceFireEpochTriggerMatrixLiveDB(t *testing.T) {
 		}},
 		{"guarded advance", never, func(t *testing.T, s store.RunSchedule) {
 			n, err := f.q.AdvanceOnceScheduleGuarded(f.ctx, store.AdvanceOnceScheduleGuardedParams{
-				ID: s.ID, FireEpoch: 0, Status: "fired", LastFire: []byte(`{"matched":1}`),
+				ID: s.ID, ExpectedNextFireAt: s.NextFireAt, DispatchRevision: s.DispatchRevision, FireEpoch: 0, Status: "fired", LastFire: []byte(`{"matched":1}`),
 				LastFiredAt: pgtype.Timestamptz{Time: time.Now(), Valid: true}})
 			if err != nil {
 				t.Fatal(err)
@@ -257,7 +257,7 @@ func TestOnceFireEpochTriggerMatrixLiveDB(t *testing.T) {
 			wantGuardedRows(t, "AdvanceOnceScheduleGuarded", s, n)
 		}},
 		{"guarded park", never, func(t *testing.T, s store.RunSchedule) {
-			n, err := f.q.ParkScheduleGuarded(f.ctx, store.ParkScheduleGuardedParams{ID: s.ID, FireEpoch: 0})
+			n, err := f.q.ParkScheduleGuarded(f.ctx, store.ParkScheduleGuardedParams{ID: s.ID, ExpectedNextFireAt: s.NextFireAt, DispatchRevision: s.DispatchRevision, FireEpoch: 0})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -708,6 +708,15 @@ func TestScheduleProviderDispatchRevisionLiveDB(t *testing.T) {
 	f := newOnceFireFx(t)
 	l := f.ledger(t)
 	observed := l.sched
+	badID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	if _, err := f.q.UpdateScheduleProviderChoice(f.ctx, store.UpdateScheduleProviderChoiceParams{ID: observed.ID, UserID: f.user, ProviderChoiceID: badID}); err == nil {
+		t.Fatal("a NULL choice mode accepted an explicit provider ID")
+	} else {
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != "run_schedules_provider_choice_check" {
+			t.Fatalf("malformed provider pair = %v", err)
+		}
+	}
 	choice := pgtype.Text{String: "vendor_only", Valid: true}
 	save := store.UpdateScheduleProviderChoiceParams{ID: observed.ID, UserID: f.user, ProviderChoiceMode: choice}
 	changed, err := f.q.UpdateScheduleProviderChoice(f.ctx, save)
@@ -735,6 +744,10 @@ func TestScheduleProviderDispatchRevisionLiveDB(t *testing.T) {
 	}
 	if _, err := f.pool.Exec(f.ctx, `UPDATE run_schedules SET next_fire_at = next_fire_at + interval '1 minute' WHERE id=$1`, observed.ID); err != nil {
 		t.Fatal(err)
+	}
+	shifted, err := f.q.GetRunSchedule(f.ctx, observed.ID)
+	if err != nil || shifted.DispatchRevision != changed.DispatchRevision || shifted.FireEpoch != changed.FireEpoch {
+		t.Fatalf("advancing the due slot changed the config or occurrence: %d / %d, %v", shifted.DispatchRevision, shifted.FireEpoch, err)
 	}
 	if n, err := f.q.RecordOnceFirePartial(f.ctx, write); err != nil || n != 0 {
 		t.Fatalf("stale due slot stamped a summary: %d, %v", n, err)
