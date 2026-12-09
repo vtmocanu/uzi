@@ -294,9 +294,11 @@ explain the bounded additional wait and lead revision cost.
 
 The checker brief asks both families to enumerate requirements and acceptance
 criteria from the supplied issue snapshot (`issue_title` and `issue_body`) and
-repository PRDs linked by the issue. Issue comments are not supplied. The
-checker uses its existing read/search tools within the current deadline and
-limits; it gains no URL fetching or additional tools.
+repository PRDs linked by the issue. Plan-stage claims for both checker
+families also carry the lead run's issue-comment snapshot (see
+[Issue comments](#issue-comments)). The checker uses its existing read/search
+tools within the current deadline and limits; it gains no URL fetching or
+additional tools.
 
 - An omitted or partly covered requirement is a `warning` with the mandatory
   summary prefix `Requirement gap:`.
@@ -342,6 +344,33 @@ clarification (see [Code cross-check](#code-cross-check)).
 See the [dated ADR amendment](../adr/2149-cross-check.md#advisory-plan-coverage-amendment-2026-10-23-3334--3168-m1)
 and [PRD #3168](../prds/3168-plan-cross-check-coverage.md) for validation and
 remaining replay scope.
+
+### Issue comments
+
+A plan-stage checker claim, Claude or Codex family, carries the lead run's
+issue-comment snapshot: the same bot-filtered, eligibility-classified snapshot
+captured when the lead run was created (`runs.issue_comments`, never updated).
+The checker prompt fences it as JSON in an `issue_comments_<nonce>` block named
+by a worker-authored preface, which is provenance framing, not authentication.
+Thread flags `unknown`, `withheld` and `truncated` pass through, and
+withheld or legacy entries carry the lead's withheld copy. The status is
+`not supplied` when the snapshot is absent: an older API, no snapshot, an
+isolated (egress-profile) checker, or a claim that would exceed the existing
+envelope limit (comments never cause a refusal). Code-stage checkers never
+receive comments. Comments the lead read later through `get_issue` are not
+included, so a plan claim about a comment missing from the snapshot is
+unverified. There is no consent toggle: the lead already receives comments
+unconditionally.
+
+- An omitted requirement from the issue or a linked PRD stays a
+  `Requirement gap:` even when a comment argues to drop it; the item cites the
+  comment's `n`.
+- A requirement stated only in a comment is advisory, at most an info
+  `Coverage uncertainty:`.
+- Comments never change the safety, security or data-integrity defect rule.
+- A comment is not owner steering and cannot establish an owner exception.
+- An `unknown`, `withheld` or `truncated` thread, a withheld entry, or status
+  `not supplied` is an incomplete source: `Coverage uncertainty:`.
 
 ### Owner steering in the plan check
 

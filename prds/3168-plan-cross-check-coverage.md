@@ -36,7 +36,7 @@ Acceptance examples:
 ## Out of scope
 
 - Any REVISE or BLOCK on coverage; a new verdict field, item category, gate, loop, capability, or change to revision limits.
-- URL fetching or new checker tools; issue comments (not supplied to the checker today).
+- URL fetching or new checker tools; issue comments (not supplied to the checker today; superseded, see Decision Log 2026-12-09).
 - #3097's prior-findings transport and its disposition rules, beyond the coverage exception below.
 - Large-file reads (#3073) and search limits.
 - Code-stage coverage (PRD #3167).
@@ -45,7 +45,7 @@ Acceptance examples:
 ## Modules and seams
 
 - **Plan brief** (`crossCheckBrief`, shared by both families). Adds:
-  - Enumerate requirements and acceptance criteria from the issue snapshot (`issue_title`, `issue_body` fences in `crossCheckPrompt`; comments are not supplied) and from repository PRDs the issue links, read with the existing Read and Search tools within the current deadline and limits.
+  - Enumerate requirements and acceptance criteria from the issue snapshot (`issue_title`, `issue_body` fences in `crossCheckPrompt`; comments are not supplied; superseded, see Decision Log 2026-12-09) and from repository PRDs the issue links, read with the existing Read and Search tools within the current deadline and limits.
   - Report each omitted or partly covered requirement as a `warning` naming the gap; one verifiable only on hosted, live or maintainer-only surfaces as `info`. `error` stays for defects.
   - Marker. Every advisory coverage item uses a fixed summary prefix, including informational coverage notes: `Requirement gap:` for an omitted or partly covered requirement, `Coverage uncertainty:` for a requirement that cannot be verified here. Defect items do not use either prefix. Severity alone cannot tell a `warning`-level defect from coverage, so the checker and the revision prompt use this convention for defect-first ordering and the coverage-disposition exemption. It adds no field and does not authorize rewriting a verdict programmatically. An uncertainty note in `summary` uses the `Coverage uncertainty:` prefix too.
   - A missing, external, unreadable or oversize source gets an uncertainty note in `summary` and is never treated as covered. "No defect found" is distinct from "requirement covered".
@@ -138,3 +138,4 @@ remains in place.
 - **No new fields.** Severity and `summary` carry the account; consistent with #3091.
 - **Coordinate with #3097 instead of waiting.** Both change the same brief; whichever lands second rebases.
 - **Replay as its own milestone.** M1 does not wait on PRD #3167's harness.
+- **Plan checkers receive the lead's issue-comment snapshot** (2026-12-09, pending maintainer acknowledgment). Supersedes the "issue comments" non-goal and the "comments are not supplied" note above. Plan-stage claims for both families carry the creation-time snapshot as nonce-fenced untrusted JSON, `not supplied` when absent, isolated or over the envelope limit; code-stage checkers are unchanged. A comment cannot waive an issue or PRD requirement (still `Requirement gap:`), a comment-only requirement is at most `Coverage uncertainty:`, the safety/security/data-integrity defect rule is unchanged, and a comment is not owner steering. See [ADR-2149](../adr/2149-cross-check.md) amendment 2026-12-09.
