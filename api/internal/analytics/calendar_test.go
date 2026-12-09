@@ -155,12 +155,17 @@ func TestAllTimeLongHistoryTerminates(t *testing.T) {
 		now    time.Time
 		dates  []Date // dates whose dayStart must take fallback steps (7d, 90d)
 		window Window
+		// probe and defectEnd identify the ZoneBounds defect that forces the
+		// fallback path; on a Go without it the step assertions are skipped.
+		probe, defectEnd time.Time
 	}
 	var cases []lhCase
 	for _, w := range []Window{WindowAll, Window7d, Window90d} {
 		cases = append(cases,
-			lhCase{"America/New_York", utc(2041, 1, 3, 12, 0), []Date{{2040, 12, 31}, {2041, 1, 1}}, w},
-			lhCase{"Europe/Bucharest", utc(2045, 1, 3, 12, 0), []Date{{2045, 1, 1}}, w},
+			lhCase{"America/New_York", utc(2041, 1, 3, 12, 0), []Date{{2040, 12, 31}, {2041, 1, 1}}, w,
+				utc(2040, 12, 31, 12, 0), utc(2040, 12, 31, 0, 0)},
+			lhCase{"Europe/Bucharest", utc(2045, 1, 3, 12, 0), []Date{{2045, 1, 1}}, w,
+				utc(2044, 12, 31, 12, 0), utc(2044, 12, 31, 0, 0)},
 		)
 	}
 	for _, c := range cases {
@@ -183,8 +188,9 @@ func TestAllTimeLongHistoryTerminates(t *testing.T) {
 			}
 			checkTiling(t, b, loc)
 			// The all window only evaluates week starts, so the defect dates
-			// need not be hit there; the day windows must hit them.
-			if c.window != WindowAll {
+			// need not be hit there; the day windows must hit them when the
+			// running Go still has the defect.
+			if c.window != WindowAll && zoneBoundsDefect(t, loc, c.probe, c.defectEnd) {
 				for _, d := range c.dates {
 					if steps[d] == 0 {
 						t.Errorf("dayStart(%s) took no fallback steps: fallback path not exercised", d)
