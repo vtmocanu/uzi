@@ -558,6 +558,12 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **A completed run's recovery archive can expire early again when its worker keeps the local records ([#5053](https://github.com/vtmocanu/uzi/pull/5053), [#5056](https://github.com/vtmocanu/uzi/pull/5056)).**
   The worker's recovery re-drive now sends the published-redundancy claim for a retained completion whose records predate certified publication, at most once an hour per archive.
 
+- **Slack live run cards no longer wait out stale delays after a relink, a priority bump or a failed gate close ([#4896](https://github.com/vtmocanu/uzi/pull/4896), [#5073](https://github.com/vtmocanu/uzi/pull/5073)).**
+  A link confirmation now clears a waiting card's stale backoff before it wakes the writer (explicit holds and Slack rate limits still apply), a strictly higher-priority mark landing during a lower-priority budget denial is no longer held to the lower priority's admission time, and a due gate-close retry now also offers the thread reconcile directly, so a failed card edit no longer holds the close back (if the reconcile queue is full, the next successful card pass or the sweep still recovers it).
+
+- **Automation DMs re-check the Slack link after reading notification preferences ([#4909](https://github.com/vtmocanu/uzi/pull/4909), [#5074](https://github.com/vtmocanu/uzi/pull/5074)).**
+  The final delivery check now runs after the preference read, so an unlink saved while uzi reads an owner's preferences is seen by that check: the automation DM is not posted, and a durable notice is handled as for any owner without a Slack link. An owner whose unlink is saved after that check starts may still receive it.
+
 ### Added
 
 - **A preview of the new Overview at /overview/next, decisions first ([#3878](https://github.com/vtmocanu/uzi/pull/3878), [#3952](https://github.com/vtmocanu/uzi/pull/3952)).**
@@ -956,7 +962,13 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Admins can stage and test organization-funded Codex provider keys ([#5028](https://github.com/vtmocanu/uzi/pull/5028), [#5066](https://github.com/vtmocanu/uzi/pull/5066)).**
   The admin Test uses OpenAI Responses with Bearer auth and refuses redirects. Codex recipient access stays closed during staging.
 
+- **Evals tab in the web app ([#4814](https://github.com/vtmocanu/uzi/pull/4814), [#5080](https://github.com/vtmocanu/uzi/pull/5080)).**
+  Owners can list, create, confirm, watch, cancel and delete evals in the browser, and admins can manage approved holdout images; the eval API, `uzi eval list` (new Repo and Issue columns) and `uzi eval get` now show each eval's repository and issue; report and compare views follow later.
+
 ### Changed
+
+- **Routine dependency updates ([#5067](https://github.com/vtmocanu/uzi/pull/5067)).**
+  Dependency manifest and image bumps that carry no entry of their own.
 
 - **Routine dependency updates ([#5024](https://github.com/vtmocanu/uzi/pull/5024)).**
   Dependency manifest and image bumps that carry no entry of their own.
@@ -1276,6 +1288,15 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **The Slack run card shows the time budget in hours and days ([#5020](https://github.com/vtmocanu/uzi/pull/5020), [#5061](https://github.com/vtmocanu/uzi/pull/5061)).**
   The budget line now uses the web budget vocabulary, e.g. `10h 28m of 1d budget used`, instead of raw minutes.
 
+- **An unanswered plan gate that times out now ends the run cancelled, not failed ([#5068](https://github.com/vtmocanu/uzi/pull/5068), [#5079](https://github.com/vtmocanu/uzi/pull/5079)).**
+  The server decides the outcome from a typed expiry report; earlier verdicts win and a late verdict gets 409 `plan_expired`. Older api or workers still fail it.
+
+- **Lead plans size milestones so a time-limit park leaves earlier phases complete ([#5077](https://github.com/vtmocanu/uzi/pull/5077), [#5081](https://github.com/vtmocanu/uzi/pull/5081)).**
+  The lead prompt now asks for each milestone to finish and commit well inside the remaining time budget, splitting long-running benchmarks, measurement and data loads at independently verifiable phases, while integrated acceptance and owner decision points stay whole.
+
+- **Slack names a run held at its own custody hold limit ([#4224](https://github.com/vtmocanu/uzi/pull/4224), [#5072](https://github.com/vtmocanu/uzi/pull/5072)).**
+  A queued run blocked by its own custody hold limit now shows "at its own custody hold limit" on its Slack root instead of "waiting for a worker".
+
 ### Security
 
 - **A run can no longer rewrite the repo agents its later claims use ([#3913](https://github.com/vtmocanu/uzi/pull/3913), [#3940](https://github.com/vtmocanu/uzi/pull/3940)).**
@@ -1318,6 +1339,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **The old Overview is retired ([#3877](https://github.com/vtmocanu/uzi/pull/3877), [#4553](https://github.com/vtmocanu/uzi/pull/4553)).**
   `/overview/classic` now redirects to the Overview at `/dashboard`, keeping the query string and hash, and the "Back to the old Overview" link is gone.
+
+- **Slack plan gates no longer accept the legacy threaded reason or feedback, and the Reject without reason button is gone ([#4880](https://github.com/vtmocanu/uzi/pull/4880), [#5075](https://github.com/vtmocanu/uzi/pull/5075)).**
+  The legacy threaded-reply gate states and the Reject without reason button are removed; before upgrading, resolve any remaining legacy Slack gates on your current build, stop every replica of that build, then verify in one read-only query that both legacy-state predicates (gate state and claim prior state) are zero.
 
 ## [0.86.1] - 2026-11-05
 
