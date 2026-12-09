@@ -350,12 +350,12 @@ test("the base ceilings default to the production values and a test override may
   try {
     const production = new GitCache(dataDir, nullLogger());
     assert.deepEqual({ ...production.evalBaseCeilings },
-      { leaves: 65_536, listingBytes: 6 * MIB, blobBytes: 512 * MIB, fileBufferBytes: 128 * MIB });
+      { leaves: 65_536, listingBytes: 4 * MIB, blobBytes: 512 * MIB, fileBufferBytes: 128 * MIB });
     const lowered = new GitCache(dataDir, nullLogger(), undefined, { evalBaseBounds: { leaves: 1, listingBytes: 2 } });
     assert.deepEqual({ ...lowered.evalBaseCeilings },
       { leaves: 1, listingBytes: 2, blobBytes: 512 * MIB, fileBufferBytes: 128 * MIB });
     for (const bounds of [
-      { leaves: 0 }, { leaves: 65_537 }, { listingBytes: 6 * MIB + 1 }, { blobBytes: 512 * MIB + 1 }, { fileBufferBytes: 128 * MIB + 1 },
+      { leaves: 0 }, { leaves: 65_537 }, { listingBytes: 4 * MIB + 1 }, { blobBytes: 512 * MIB + 1 }, { fileBufferBytes: 128 * MIB + 1 },
       { leaves: 1.5 }, { blobBytes: -1 }, { fileBufferBytes: Number.NaN },
     ]) {
       assert.throws(() => new GitCache(dataDir, nullLogger(), undefined, { evalBaseBounds: bounds }), /invalid eval base bound/);

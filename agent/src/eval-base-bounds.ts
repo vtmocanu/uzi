@@ -6,8 +6,12 @@
 export const EVAL_BASE_CEILINGS = {
   /** Leaf entries (files and symlinks) in the base tree. */
   leaves: 65_536,
-  /** Bytes of the `ls-tree -r -t -z` listing, directory records included. */
-  listingBytes: 6 * 1024 * 1024,
+  /**
+   * Bytes of the `ls-tree -r -t -z` listing, directory records included. It also sizes the capture's check-attr
+   * cap, 6 x (listing + 2 MiB) per stream. Measured (#5090): with both streams near that cap inside a capture at
+   * the leaf and blob ceilings, Node grew by up to 638 MiB at a 6 MiB listing and 489 MiB at 4 MiB (budget 512 MiB).
+   */
+  listingBytes: 4 * 1024 * 1024,
   /**
    * Sum over base leaf paths of the blob size behind each path (a blob shared by two paths counts twice).
    * Measured (#5090): a cold grade of a tree at the leaf and listing ceilings took about 25 s at 512 MiB and

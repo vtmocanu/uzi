@@ -40,12 +40,14 @@ Before any model call, the worker checks the trial's base commit and refuses it 
 | `gitlink` | contains a Git submodule |
 | `unsupported_entry` | contains an entry the capture cannot stage: a path that is not UTF-8, a path with an empty, `.`, `..` or `.git` component (`.git` in any letter case), a path at or under `.uzi/scratch`, or an unsupported entry type |
 | `leaf_count` | has more than 65,536 entries (files and symlinks) |
-| `listing_bytes` | has a tree listing (`git ls-tree -r -t -z`, directory records included) over 6 MiB |
+| `listing_bytes` | has a tree listing (`git ls-tree -r -t -z`, directory records included) over 4 MiB |
 | `tree_bytes` | has more than 512 MiB of file content, counted per path (content stored at two paths counts twice) |
 | `file_bytes` | has a single file over 128 MiB; this is conservative, so it also refuses files the capture could stream |
 | `attribute_bytes` | has `.gitattributes` whose attribute output for the base's own paths exceeds the capture's attribute allowance (see [Capture allowances](#capture-allowances)) |
 
 `failure_reason` stays `unsupported_base` for every kind. The trial run's log carries a worker status line naming the kind, the measured value and the limit. The value reads "at least" when the measurement stopped at the limit.
+
+At ordinary path lengths the listing limit is reached before the file count: each file takes its path plus 54 bytes, and each directory adds a record of the same shape. At about 100 bytes per file, directory records included, 4 MiB holds roughly 40,000 files.
 
 The check covers the base tree itself: its entries, files, listing, file content, largest file and the base's own attribute output. It does not cover what the candidate changes.
 
@@ -90,7 +92,7 @@ The scanner also stops at 16,384 path components. Otherwise the scan is skipped 
 
 ### Grading limits
 
-Before a reviewer reads the proposed tree (see [Grading](#grading)), the worker rebuilds it from the pinned base and the patch and exports a bounded copy. It refuses the grade, and the grade closes `reviewer_unavailable`, when the base or the rebuilt tree has a submodule or an entry the export cannot write (an unsupported entry type, or a path that is not UTF-8 or has an empty, `.`, `..` or `.git` component, `.git` in any letter case), when the rebuilt tree has a symlink whose target is empty, absolute or not UTF-8, contains a NUL byte, has a `.git` component in any letter case, leads outside the tree when read as a plain path from the link's directory, or does not resolve to an existing path inside the tree (a dangling link or a link loop, for example), or when the base exceeds the file count, listing and content limits of a trial's [base commit check](#base-commit-check): 65,536 files and symlinks, a 6 MiB tree listing with directory records counted, or 512 MiB of file content counted per path. Grading does not apply that check's per-file, attribute or `.uzi/scratch` checks. It also refuses the grade when the rebuilt tree exceeds the allowances below. These are relative to the base:
+Before a reviewer reads the proposed tree (see [Grading](#grading)), the worker rebuilds it from the pinned base and the patch and exports a bounded copy. It refuses the grade, and the grade closes `reviewer_unavailable`, when the base or the rebuilt tree has a submodule or an entry the export cannot write (an unsupported entry type, or a path that is not UTF-8 or has an empty, `.`, `..` or `.git` component, `.git` in any letter case), when the rebuilt tree has a symlink whose target is empty, absolute or not UTF-8, contains a NUL byte, has a `.git` component in any letter case, leads outside the tree when read as a plain path from the link's directory, or does not resolve to an existing path inside the tree (a dangling link or a link loop, for example), or when the base exceeds the file count, listing and content limits of a trial's [base commit check](#base-commit-check): 65,536 files and symlinks, a 4 MiB tree listing with directory records counted, or 512 MiB of file content counted per path. Grading does not apply that check's per-file, attribute or `.uzi/scratch` checks. It also refuses the grade when the rebuilt tree exceeds the allowances below. These are relative to the base:
 
 - Up to 8,192 paths that are not in the base.
 - A listing up to the base's listing plus 2 MiB, directory records included.
