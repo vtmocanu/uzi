@@ -38,7 +38,7 @@ Before any model call, the worker checks the trial's base commit and refuses it 
 | Kind | The base |
 |---|---|
 | `gitlink` | contains a Git submodule |
-| `unsupported_entry` | contains an entry the capture cannot stage: a path that is not UTF-8, a path with an empty, `.`, `..` or `.git` component (`.git` in any letter case), or an unsupported entry type; or has attribute output for its own paths (the `text`, `crlf`, `eol`, `ident`, `working-tree-encoding` and `filter` values) that is not UTF-8, reported as at least 1 |
+| `unsupported_entry` | contains an entry the capture cannot stage: a path that is not UTF-8, a path with an empty, `.`, `..` or `.git` component (`.git` in any letter case), a `.gitattributes` that is a symlink, or an unsupported entry type; or has attribute output for its own paths (the `text`, `crlf`, `eol`, `ident`, `working-tree-encoding` and `filter` values) that is not UTF-8, reported as at least 1 |
 | `leaf_count` | has more than 65,536 entries (files and symlinks) |
 | `listing_bytes` | has a tree listing (`git ls-tree -r -t -z`, directory records included) over 4 MiB |
 | `tree_bytes` | has more than 512 MiB of file content, counted per path (content stored at two paths counts twice) |
