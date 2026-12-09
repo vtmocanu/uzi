@@ -5,6 +5,7 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { describe, test, type TestContext } from "node:test";
 import { WorkerClient } from "../src/client.js";
+import { evalBaseRefusalText, type EvalBaseRefusal } from "../src/eval-base-bounds.js";
 import { EVAL_ARTIFACT_LIMIT, EvalTrialError, evalPublicationScanProof, validateEvalClaim } from "../src/eval-trial.js";
 import { LeadConfigReporter } from "../src/lead-config-report.js";
 import { LimitReachedError } from "../src/limit.js";
@@ -403,6 +404,23 @@ test("eval artifact upload retries identical bytes and sends size-only oversize"
   assert.equal(overflow!.body, null);
 });
 
+test("the base refusal status line holds the kind, the stream and two integers and nothing else", () => {
+  const line = (rest: string) => `eval base refused before any model call (unsupported_base): ${rest}`;
+  assert.equal(evalBaseRefusalText({ kind: "leaf_count", value: 70_000, limit: 65_536, lowerBound: false }),
+    line("leaf_count 70000 exceeds limit 65536"));
+  assert.equal(evalBaseRefusalText({ kind: "listing_bytes", value: 6_291_457, limit: 6_291_456, lowerBound: true }),
+    line("listing_bytes at least 6291457 exceeds limit 6291456"));
+  assert.equal(evalBaseRefusalText({ kind: "attribute_bytes", value: 12_583_699, limit: 12_583_698, lowerBound: true, stream: "stderr" }),
+    line("attribute_bytes (stderr) at least 12583699 exceeds limit 12583698"));
+  assert.equal(evalBaseRefusalText({ kind: "attribute_bytes", value: 9, limit: 8, lowerBound: true, stream: "stdout" }),
+    line("attribute_bytes (stdout) at least 9 exceeds limit 8"));
+  assert.equal(evalBaseRefusalText({ kind: "gitlink", value: 2, limit: 0, lowerBound: false }), line("gitlink 2 exceeds limit 0"));
+  // Anything else an object carries (a path, an object name, a stream outside the closed pair) never reaches the line.
+  const carrying = { kind: "unsupported_entry", value: 1, limit: 0, lowerBound: false, stream: "../x",
+    path: "secret/\u202edir", oid: "a".repeat(40) } as unknown as EvalBaseRefusal;
+  assert.equal(evalBaseRefusalText(carrying), line("unsupported_entry 1 exceeds limit 0"));
+});
+
 describe("eval worker delivery", () => {
   const requests: Request[] = [];
   let refuseMessages = false;
@@ -437,6 +455,37 @@ describe("eval worker delivery", () => {
   });
   const inspectGit = (dir: string, ...args: string[]) =>
     execFileSync("git", ["-C", dir, ...args], { env: gitEnv(), encoding: "utf8" }).trim();
+  const originGit = (args: string[], input?: string | Buffer) =>
+    execFileSync("git", ["-C", fx.originPath, ...args], { env: gitEnv(), encoding: "utf8", input }).trim();
+  /** A commit of `tree` on top of the origin's HEAD, made the origin's `main` so the pinned fetch can reach it. */
+  const commitBase = (tree: string) => {
+    const base = originGit(["commit-tree", tree, "-p", originGit(["rev-parse", "HEAD"]), "-m", "Eval base"]);
+    originGit(["update-ref", "refs/heads/main", base]);
+    return base;
+  };
+  /** A base holding exactly the flat `files` (name to content). */
+  const flatBase = (files: Record<string, string>) => commitBase(originGit(["mktree"],
+    Object.entries(files).map(([name, content]) => `100644 blob ${originGit(["hash-object", "-w", "--stdin"], content)}\t${name}\n`).join("")));
+  /** One refused trial: no executor, `unsupported_base`, and the single worker status line `expected`, delivered before the failed report. */
+  const assertRefusedTrial = async (t: TestContext, base: string, expected: string) => {
+    requests.length = 0;
+    const execute = t.mock.fn(async (ctx: { branch: string }) => ({ branch: ctx.branch }));
+    const claim = trialClaim(base);
+    await runner({ run: execute }, fakeGitlab().gitlab).execute(claim);
+    assert.equal(execute.mock.callCount(), 0);
+    const states = api.states.filter(state => state.runId === claim.run_id);
+    assert.equal(states.at(-1)?.body.failure_reason, "unsupported_base");
+    const refusals = api.messages(claim.run_id)
+      .filter(message => message.kind === "status" && message.agent === "worker")
+      .map(message => (message.payload as { text?: unknown }).text)
+      .filter(text => typeof text === "string" && text.startsWith("eval base refused"));
+    assert.deepEqual(refusals, [expected]);
+    // The line reaches the run feed before the failed report that ends the run.
+    const wire = await Promise.all(requests.map(async call => ({ path: new URL(call.url).pathname, body: await call.clone().text() })));
+    const statusAt = wire.findIndex(entry => entry.path.endsWith("/messages") && entry.body.includes(JSON.stringify(expected).slice(1, -1)));
+    const failedAt = wire.findIndex(entry => entry.path.endsWith("/state") && entry.body.includes('"status":"failed"'));
+    assert.ok(statusAt >= 0 && failedAt > statusAt, `status line at ${statusAt}, failed report at ${failedAt}`);
+  };
 
   const traceGit = async (run: () => Promise<void>): Promise<string[][]> => {
     const trace = path.join(fx.dataDir, "eval-git-trace.jsonl");
@@ -518,13 +567,57 @@ describe("eval worker delivery", () => {
     }).trim();
     const base = inspectGit(fx.originPath, "commit-tree", tree, "-p", gitlink, "-m", "Base with a gitlink");
     inspectGit(fx.originPath, "update-ref", "refs/heads/main", base);
-    const execute = t.mock.fn(async (ctx: { branch: string }) => ({ branch: ctx.branch }));
-    const claim = trialClaim(base);
-    await runner({ run: execute }, fakeGitlab().gitlab).execute(claim);
-    assert.equal(execute.mock.callCount(), 0);
-    const states = api.states.filter(state => state.runId === claim.run_id);
-    assert.equal(states.at(-1)?.body.failure_reason, "unsupported_base");
+    await assertRefusedTrial(t, base,
+      "eval base refused before any model call (unsupported_base): gitlink 1 exceeds limit 0");
     assert.equal((await git.evalBaseSupported(fx.originPath, gitlink)).supported, true);
+  });
+
+  test("eval trial refuses a base holding a path that is not UTF-8 and names no path in the run feed", async t => {
+    const blob = originGit(["hash-object", "-w", "--stdin"], "content\n");
+    const entry = (mode: string, name: Buffer, oid: string) =>
+      Buffer.concat([Buffer.from(`${mode} `), name, Buffer.from([0]), Buffer.from(oid, "hex")]);
+    // README.md sorts before the odd name; the raw tree is written as is, as `git mktree` would refuse the name.
+    const tree = execFileSync("git", ["-C", fx.originPath, "hash-object", "-t", "tree", "-w", "--stdin", "--literally"], {
+      env: gitEnv(), encoding: "utf8",
+      input: Buffer.concat([entry("100644", Buffer.from("README.md"), blob), entry("100644", Buffer.from([0x66, 0xff, 0xfe, 0x2e, 0x74]), blob)]),
+    }).trim();
+    await assertRefusedTrial(t, commitBase(tree),
+      "eval base refused before any model call (unsupported_base): unsupported_entry 1 exceeds limit 0");
+  });
+
+  test("eval trial refuses a base over the leaf ceiling", async t => {
+    restartGitCache({ evalBaseBounds: { leaves: 3 } });
+    await assertRefusedTrial(t, flatBase({ "README.md": "# fixture\n", "a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n" }),
+      "eval base refused before any model call (unsupported_base): leaf_count 4 exceeds limit 3");
+  });
+
+  test("eval trial refuses a base whose listing passes the listing ceiling, as a lower bound", async t => {
+    restartGitCache({ evalBaseBounds: { listingBytes: 16 } });
+    await assertRefusedTrial(t, flatBase({ "README.md": "# fixture\n", "a.txt": "a\n" }),
+      "eval base refused before any model call (unsupported_base): listing_bytes at least 17 exceeds limit 16");
+  });
+
+  test("eval trial refuses a base over the tree byte ceiling", async t => {
+    restartGitCache({ evalBaseBounds: { blobBytes: 15 } });
+    // 10 + 6 bytes behind the two paths.
+    await assertRefusedTrial(t, flatBase({ "README.md": "# fixture\n", "a.txt": "alpha\n" }),
+      "eval base refused before any model call (unsupported_base): tree_bytes 16 exceeds limit 15");
+  });
+
+  test("eval trial refuses a base holding a file over the file buffer ceiling", async t => {
+    restartGitCache({ evalBaseBounds: { fileBufferBytes: 20 } });
+    // The second file is 21 bytes.
+    await assertRefusedTrial(t, flatBase({ "README.md": "# fixture\n", "big.txt": "twenty bytes of data\n" }),
+      "eval base refused before any model call (unsupported_base): file_bytes 21 exceeds limit 20");
+  });
+
+  test("eval trial refuses a base whose attribute probe overflows stderr, naming the stream", async t => {
+    // Every `!x` line makes Git warn on stderr; the checkout of the base writes this file into the runner clone.
+    const base = flatBase({ "README.md": "# fixture\n", ".gitattributes": "!x\n".repeat(260_000) });
+    // 63 + 68 bytes of `ls-tree -r -t -z` listing: the probe's bound is 6 x (131 + 2 MiB) = 12,583,698.
+    assert.equal(execFileSync("git", ["-C", fx.originPath, "ls-tree", "-r", "-t", "-z", base], { env: gitEnv() }).length, 131);
+    await assertRefusedTrial(t, base,
+      "eval base refused before any model call (unsupported_base): attribute_bytes (stderr) at least 12583699 exceeds limit 12583698");
   });
 
   test("eval wall deadline expires while waiting for the bare cache lock", async t => {
@@ -557,24 +650,29 @@ describe("eval worker delivery", () => {
     });
   });
 
-  /** Issue #5059: route the eval clone operation (the only withRecoveryOperation call whose deadline is the claim's
-   *  wall) through a trigger that aborts its scope with RecoveryDeadlineExhaustedError on demand, as its own deadline
-   *  timer would. Every other call, nested ones included, passes through unchanged. */
+  /** Issue #5059 and #5090: route the eval operations bound to the claim's wall deadline through triggers that abort
+   *  their scope with RecoveryDeadlineExhaustedError on demand, as the operation's own deadline timer would. Three
+   *  withRecoveryOperation calls carry that deadline, in this order: the clone (`trigger`, `seen`), the base preflight
+   *  (`preflight.trigger`, `preflight.seen`) and the artifact capture, which passes through unchanged. Every other
+   *  call, nested ones included, passes through unchanged too. */
   const evalCloneScope = (t: TestContext, claim: ClaimResponse) => {
     const wall = Date.parse(claim.eval_trial!.wall_deadline_at);
-    const trigger = new AbortController();
-    const seen: { signal?: AbortSignal; scope?: AbortSignal } = {};
+    type Stage = { trigger: AbortController; seen: { signal?: AbortSignal; scope?: AbortSignal } };
+    const clone: Stage = { trigger: new AbortController(), seen: {} };
+    const preflight: Stage = { trigger: new AbortController(), seen: {} };
+    let bound = 0;
     const original = git.withRecoveryOperation as (...args: unknown[]) => Promise<unknown>;
     t.mock.method(git, "withRecoveryOperation", function (this: GitCache, signal: AbortSignal, deadline: number,
       action: (scope: AbortSignal) => Promise<unknown>, ...rest: unknown[]) {
-      if (deadline !== wall) return original.call(this, signal, deadline, action, ...rest);
-      seen.signal = signal;
-      return original.call(this, AbortSignal.any([signal, trigger.signal]), deadline, (scope: AbortSignal) => {
-        seen.scope = scope;
+      const stage = deadline === wall ? [clone, preflight][bound++] : undefined;
+      if (!stage) return original.call(this, signal, deadline, action, ...rest);
+      stage.seen.signal = signal;
+      return original.call(this, AbortSignal.any([signal, stage.trigger.signal]), deadline, (scope: AbortSignal) => {
+        stage.seen.scope = scope;
         return action(scope);
       }, ...rest);
     } as never);
-    return { trigger, seen, wall };
+    return { trigger: clone.trigger, seen: clone.seen, wall, preflight };
   };
   const settledBefore = (run: Promise<unknown>, barrier: string) =>
     run.then(() => { throw new Error(`execute settled before ${barrier}`); });
@@ -691,6 +789,151 @@ describe("eval worker delivery", () => {
     const states = api.states.filter(state => state.runId === claim.run_id);
     assert.equal(states.some(state => state.body.status === "failed"), false,
       `reports: ${JSON.stringify(states.map(state => state.body.status))}`);
+  });
+
+  /** Put a Git shim ahead of the real one on the runner's PATH that holds the base preflight's listing
+   *  (`ls-tree -r -t -z <base>`) open: it records its pid and becomes a long sleep, so the preflight's Git
+   *  child stays alive until something stops it. Every other Git call passes through. */
+  const blockPreflightListing = (t: TestContext, base: string) => {
+    const dir = fs.mkdtempSync(path.join(fx.dataDir, "preflight-shim-"));
+    const pidFile = path.join(dir, "pid");
+    const realGit = execFileSync("sh", ["-c", "command -v git"]).toString().trim();
+    fs.writeFileSync(path.join(dir, "git"), [
+      "#!/bin/sh",
+      'case "$*" in',
+      `  *"ls-tree -r -t -z ${base}"*)`,
+      `    echo $$ > '${pidFile}.tmp' && mv '${pidFile}.tmp' '${pidFile}'`,
+      "    exec sleep 600 ;;",
+      "esac",
+      `exec '${realGit}' "$@"`, "",
+    ].join("\n"), { mode: 0o755 });
+    const previous = process.env.UZI_RUNNER_PATH;
+    process.env.UZI_RUNNER_PATH = `${dir}:${process.env.PATH}`;
+    const recordedPid = () => fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf8").trim()) : undefined;
+    /** Stop the held sleeper if it is still the one the shim started. */
+    const release = () => {
+      const pid = recordedPid();
+      if (pid === undefined) return;
+      try {
+        if (!fs.readFileSync(`/proc/${pid}/cmdline`, "latin1").startsWith("sleep\0")) return;
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    };
+    t.after(() => {
+      release();
+      if (previous === undefined) delete process.env.UZI_RUNNER_PATH;
+      else process.env.UZI_RUNNER_PATH = previous;
+    });
+    return {
+      release,
+      /** The pid of the held Git child, once the shim answered the preflight listing. */
+      async started(): Promise<number> {
+        for (const deadline = Date.now() + 20_000; Date.now() < deadline; await new Promise(resolve => setTimeout(resolve, 10))) {
+          const pid = recordedPid();
+          if (pid !== undefined && Number.isInteger(pid)) return pid;
+        }
+        throw new Error("the preflight listing was never held");
+      },
+    };
+  };
+  /** Fail fast instead of hanging when `run` does not settle: the held Git child would otherwise outlast the test. */
+  const settlesWithin = async (run: Promise<unknown>, ms: number, what: string) => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([run, new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${what}: execute did not settle within ${ms} ms`)), ms);
+      })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const gone = (pid: number) => assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, `pid ${pid} is still alive`);
+
+  test("eval base preflight's own deadline reports wall_exceeded, stops its Git child and starts no executor", { skip: process.env.UZI_UID_SPLIT === "1" }, async t => {
+    const base = inspectGit(fx.originPath, "rev-parse", "HEAD");
+    const execute = t.mock.fn(async (ctx: { branch: string }) => ({ branch: ctx.branch }));
+    const claim = trialClaim(base);
+    const { seen, preflight, wall } = evalCloneScope(t, claim);
+    const block = blockPreflightListing(t, base);
+    const run = runner({ run: execute }, fakeGitlab().gitlab).execute(claim);
+    let atBarrier: { cloneScopeSeen: boolean; preflightScopeSeen: boolean; cloneScopeAborted?: boolean;
+      preflightSignalAborted?: boolean; executed: number; beforeWall: boolean } | undefined;
+    let pid: number | undefined;
+    try {
+      pid = await Promise.race([block.started(), settledBefore(run, "the preflight listing was held")]);
+      atBarrier = {
+        cloneScopeSeen: seen.scope !== undefined, preflightScopeSeen: preflight.seen.scope !== undefined,
+        cloneScopeAborted: seen.scope?.aborted, preflightSignalAborted: preflight.seen.signal?.aborted,
+        executed: execute.mock.callCount(), beforeWall: Date.now() < wall,
+      };
+      preflight.trigger.abort(new RecoveryDeadlineExhaustedError());
+      await settlesWithin(run, 10_000, "the preflight's own deadline");
+    } finally {
+      block.release();
+      await run;
+    }
+    assert.deepEqual(atBarrier, { cloneScopeSeen: true, preflightScopeSeen: true, cloneScopeAborted: false,
+      preflightSignalAborted: false, executed: 0, beforeWall: true });
+    assert.ok(preflight.seen.scope?.reason instanceof RecoveryDeadlineExhaustedError);
+    assert.equal(execute.mock.callCount(), 0);
+    const states = api.states.filter(state => state.runId === claim.run_id);
+    assert.equal(states.at(-1)?.body.failure_reason, "wall_exceeded");
+    gone(pid!);
+    assert.deepEqual(api.messages(claim.run_id).filter(message => JSON.stringify(message.payload).includes("eval base refused")), []);
+  });
+
+  test("a nested recovery deadline inside the eval base preflight still reports eval_trial_failed (control)", async t => {
+    const base = inspectGit(fx.originPath, "rev-parse", "HEAD");
+    const execute = t.mock.fn(async (ctx: { branch: string }) => ({ branch: ctx.branch }));
+    const claim = trialClaim(base);
+    const { preflight } = evalCloneScope(t, claim);
+    let nestedError: unknown;
+    let outerAbortedAtNested: boolean | undefined;
+    t.mock.method(git, "evalBaseSupported", async () => {
+      try {
+        await git.withRecoveryOperation(new AbortController().signal, Date.now(), async () => undefined);
+      } catch (error) {
+        nestedError = error;
+        outerAbortedAtNested = preflight.seen.scope?.aborted;
+        throw error;
+      }
+      throw new Error("the nested operation did not reject");
+    });
+    await runner({ run: execute }, fakeGitlab().gitlab).execute(claim);
+    assert.ok(nestedError instanceof RecoveryDeadlineExhaustedError, `nested rejection: ${String(nestedError)}`);
+    assert.equal(outerAbortedAtNested, false);
+    assert.equal(execute.mock.callCount(), 0);
+    const states = api.states.filter(state => state.runId === claim.run_id);
+    assert.equal(states.at(-1)?.body.failure_reason, "eval_trial_failed");
+  });
+
+  test("cancelling a run while the eval base preflight runs stops its Git child and starts no executor", { skip: process.env.UZI_UID_SPLIT === "1" }, async t => {
+    const base = inspectGit(fx.originPath, "rev-parse", "HEAD");
+    const execute = t.mock.fn(async (ctx: { branch: string }) => ({ branch: ctx.branch }));
+    const claim = trialClaim(base);
+    const { preflight } = evalCloneScope(t, claim);
+    const block = blockPreflightListing(t, base);
+    const run = runner({ run: execute }, fakeGitlab().gitlab).execute(claim);
+    let pid: number | undefined;
+    let heldInPreflight = false;
+    try {
+      pid = await Promise.race([block.started(), settledBefore(run, "the preflight listing was held")]);
+      heldInPreflight = preflight.seen.scope !== undefined;
+      // The owner's cancel reaches the run through its steering poll, which aborts the run's cancel signal.
+      api.appendInputs(claim.run_id, [{ id: 1, kind: "cancel", body: null }]);
+      await settlesWithin(run, 10_000, "the cancel");
+    } finally {
+      block.release();
+      await run;
+    }
+    assert.equal(heldInPreflight, true, "the held Git child belongs to the preflight operation");
+    assert.equal(execute.mock.callCount(), 0);
+    gone(pid!);
+    const states = api.states.filter(state => state.runId === claim.run_id);
+    assert.equal(states.at(-1)?.body.failure_reason, "run cancelled");
+    assert.deepEqual(api.messages(claim.run_id).filter(message => JSON.stringify(message.payload).includes("eval base refused")), []);
   });
 
   for (const [alias, resolved, evidence] of [

@@ -1,5 +1,5 @@
 import { EvalTrialError, evalPublicationScanProof, validateEvalClaim, type EvalArtifact, type EvalPublicationScanInputs } from "./eval-trial.js";
-import type { EvalBaseAdmission } from "./eval-base-bounds.js";
+import { evalBaseRefusalText, type EvalBaseAdmission } from "./eval-base-bounds.js";
 import { RUN_ENV_FORM_CHARS_MAX, RUN_ENV_FORMS_OVER_BUDGET, multiLineSecretVariables, runEnvClaimForms, type RunEnvClaimForms, type ScanNeedle } from "./run-env-forms.js";
 import { redactPorcelainLine, hitVariableNames, resolveScanNeedles, scanCoversCandidate, scanRunEnvRange, FORMS_OVER_BUDGET, patchScanVerdict, type NeedleResolution, type RunEnvScanVerdict } from "./run-env-scan.js";
 import { runEnvContextField } from "./run-env-lane.js";
@@ -7003,6 +7003,28 @@ export class RunRunner {
     const evalTimer = evalDeadline === undefined ? undefined :
       setTimeout(() => cancel.abort(evalWallError), Math.max(0, evalDeadline - Date.now()));
     evalTimer?.unref();
+    // An eval trial's wall-bounded Git work (the clone and the base preflight) runs through this one helper:
+    // under the claim's wall deadline, the run's cancel signal and the worker's shutdown signal, with one
+    // mapping of the operation's own deadline expiry to the eval wall.
+    const evalWallOperation = async <T,>(action: () => Promise<T>): Promise<T> => {
+      if (Date.now() >= evalDeadline!) throw evalWallError;
+      let scope: AbortSignal | undefined;
+      try {
+        return await this.git.withRecoveryOperation(AbortSignal.any([cancel.signal, this.shutdownSignal.signal]),
+          evalDeadline!, operationScope => { scope = operationScope; return action(); });
+      } catch (error) {
+        // Typed report stops (a stale or terminal running ACK, other report-control outcomes) keep their
+        // own handling, including dispatchFailure's no-report guard.
+        if (isReportControlOutcome(error) || error instanceof RunningAckTerminalError) throw error;
+        // Issue #5059: this operation's own deadline is the eval wall, but its timer can fire before
+        // evalTimer aborts `cancel` (and before Date.now() reaches evalDeadline). Only the outer scope
+        // aborting with RecoveryDeadlineExhaustedError while cancel has not qualifies: a nested operation's
+        // earlier deadline throws the same class without aborting this scope and is left as is.
+        if (scope?.aborted === true && scope.reason instanceof RecoveryDeadlineExhaustedError &&
+          !cancel.signal.aborted) throw evalWallError;
+        throw error;
+      }
+    };
     const recoveryDisposition = async (action: () => Promise<boolean>): Promise<boolean> => {
       const shuttingDownAtEntry = flight.active?.shuttingDown === true;
       try { return await action(); }
@@ -8088,25 +8110,7 @@ export class RunRunner {
       if (evalTrial && claim.auto_approve !== true) throw new EvalTrialError("needs_human: approval_blocked");
       if (!evalTrial) this.bindWorkerMemory(claim, flight);
       if (evalDeadline === undefined) await this.phaseClone(claim, flight);
-      else {
-        if (Date.now() >= evalDeadline) throw evalWallError;
-        let cloneScope: AbortSignal | undefined;
-        try {
-          await this.git.withRecoveryOperation(AbortSignal.any([cancel.signal, this.shutdownSignal.signal]),
-            evalDeadline, scope => { cloneScope = scope; return this.phaseClone(claim, flight); });
-        } catch (error) {
-          // Typed report stops (a stale or terminal running ACK, other report-control outcomes) keep their
-          // own handling, including dispatchFailure's no-report guard.
-          if (isReportControlOutcome(error) || error instanceof RunningAckTerminalError) throw error;
-          // Issue #5059: this operation's own deadline is the eval wall, but its timer can fire before
-          // evalTimer aborts `cancel` (and before Date.now() reaches evalDeadline). Only the outer scope
-          // aborting with RecoveryDeadlineExhaustedError while cancel has not qualifies: a nested operation's
-          // earlier deadline throws the same class without aborting this scope and is left as is.
-          if (cloneScope?.aborted === true && cloneScope.reason instanceof RecoveryDeadlineExhaustedError &&
-            !cancel.signal.aborted) throw evalWallError;
-          throw error;
-        }
-      }
+      else await evalWallOperation(() => this.phaseClone(claim, flight));
       executor = flight.executor;
       flight.cacheTarget?.refreshExecutor(executor);
       if (flight.policyAdmission && !await this.reconcilePolicyAdmission(claim, flight)) return;
@@ -8119,10 +8123,18 @@ export class RunRunner {
         cancel.signal.throwIfAborted();
         // A base the artifact capture can never stage (a submodule gitlink, an over-budget
         // tree) is refused here, before the executor starts and spends model budget. The
-        // admission it returns is the measured base the capture later proves it stages.
-        const verdict = flight.worktreePath
-          ? await this.git.evalBaseSupported(flight.worktreePath, evalTrial.base_sha) : undefined;
-        if (!verdict?.supported) throw new EvalTrialError("unsupported_base");
+        // admission it returns is the measured base the capture later proves it stages. The
+        // preflight runs under the same wall deadline and cancel/shutdown signals as the clone.
+        const worktreePath = flight.worktreePath;
+        const verdict = worktreePath
+          ? await evalWallOperation(() => this.git.evalBaseSupported(worktreePath, evalTrial.base_sha)) : undefined;
+        if (!verdict) throw new EvalTrialError("unsupported_base");
+        if (!verdict.supported) {
+          // The run feed names the bound the base crossed; the failure reason stays `unsupported_base`. The
+          // flight's batcher is drained by dispatchFailure before the failed report.
+          batcher.emit({ kind: "status", agent: "worker", payload: { text: evalBaseRefusalText(verdict) } });
+          throw new EvalTrialError("unsupported_base");
+        }
         await this.phasePreflightHandoff(claim, flight, undefined, executionRejection);
         cancel.signal.throwIfAborted();
         await this.finishEvalTrial(flight, evalTrial.base_sha, verdict.admission, evalDeadline!,

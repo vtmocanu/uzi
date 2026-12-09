@@ -47,6 +47,19 @@ export type EvalBaseRefusal = {
 };
 
 /**
+ * The run-feed status line for a refused base. It is built from the closed kind, the closed stream
+ * name and two integers only, so no path, object name or other repository text can enter it. A
+ * refusal measured as a lower bound reads "at least"; the entry kinds (limit 0) read the same way,
+ * their value being the number of refused entries.
+ */
+export function evalBaseRefusalText(refusal: EvalBaseRefusal): string {
+  const integer = (n: number) => String(Number.isSafeInteger(n) ? n : 0);
+  const stream = refusal.stream === "stdout" || refusal.stream === "stderr" ? ` (${refusal.stream})` : "";
+  const measured = `${refusal.lowerBound === true ? "at least " : ""}${integer(refusal.value)}`;
+  return `eval base refused before any model call (unsupported_base): ${refusal.kind}${stream} ${measured} exceeds limit ${integer(refusal.limit)}`;
+}
+
+/**
  * What the preflight measured, carried to the capture so it can size its own limits from the same
  * base and prove the base listing it stages is the one that was admitted (`listingDigest` is the
  * sha256 hex of the exact listing bytes).
