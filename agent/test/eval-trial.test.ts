@@ -419,6 +419,11 @@ test("the base refusal status line holds the kind, the stream and two integers a
   const carrying = { kind: "unsupported_entry", value: 1, limit: 0, lowerBound: false, stream: "../x",
     path: "secret/\u202edir", oid: "a".repeat(40) } as unknown as EvalBaseRefusal;
   assert.equal(evalBaseRefusalText(carrying), line("unsupported_entry 1 exceeds limit 0"));
+  // A number that is not a safe integer (NaN, a fraction, an infinity, one past 2^53 - 1) prints as 0, never as itself.
+  assert.equal(evalBaseRefusalText({ kind: "leaf_count", value: NaN, limit: 1.5, lowerBound: false }),
+    line("leaf_count 0 exceeds limit 0"));
+  assert.equal(evalBaseRefusalText({ kind: "listing_bytes", value: Infinity, limit: 2 ** 53, lowerBound: true }),
+    line("listing_bytes at least 0 exceeds limit 0"));
 });
 
 describe("eval worker delivery", () => {
@@ -870,6 +875,8 @@ describe("eval worker delivery", () => {
       };
       preflight.trigger.abort(new RecoveryDeadlineExhaustedError());
       await settlesWithin(run, 10_000, "the preflight's own deadline");
+      // Checked before the finally block's release(), which would otherwise hide a leaked child.
+      gone(pid);
     } finally {
       block.release();
       await run;
@@ -880,7 +887,6 @@ describe("eval worker delivery", () => {
     assert.equal(execute.mock.callCount(), 0);
     const states = api.states.filter(state => state.runId === claim.run_id);
     assert.equal(states.at(-1)?.body.failure_reason, "wall_exceeded");
-    gone(pid!);
     assert.deepEqual(api.messages(claim.run_id).filter(message => JSON.stringify(message.payload).includes("eval base refused")), []);
   });
 
@@ -924,16 +930,62 @@ describe("eval worker delivery", () => {
       // The owner's cancel reaches the run through its steering poll, which aborts the run's cancel signal.
       api.appendInputs(claim.run_id, [{ id: 1, kind: "cancel", body: null }]);
       await settlesWithin(run, 10_000, "the cancel");
+      // Checked before the finally block's release(), which would otherwise hide a leaked child.
+      gone(pid);
     } finally {
       block.release();
       await run;
     }
     assert.equal(heldInPreflight, true, "the held Git child belongs to the preflight operation");
     assert.equal(execute.mock.callCount(), 0);
-    gone(pid!);
     const states = api.states.filter(state => state.runId === claim.run_id);
     assert.equal(states.at(-1)?.body.failure_reason, "run cancelled");
     assert.deepEqual(api.messages(claim.run_id).filter(message => JSON.stringify(message.payload).includes("eval base refused")), []);
+  });
+
+  test("worker shutdown while the eval base preflight runs stops its Git child, starts no executor and reports worker_lost", { skip: process.env.UZI_UID_SPLIT === "1" }, async t => {
+    const base = inspectGit(fx.originPath, "rev-parse", "HEAD");
+    const execute = t.mock.fn(async (ctx: { branch: string }) => ({ branch: ctx.branch }));
+    const claim = trialClaim(base);
+    const { preflight } = evalCloneScope(t, claim);
+    const block = blockPreflightListing(t, base);
+    const trialRunner = runner({ run: execute }, fakeGitlab().gitlab);
+    const run = trialRunner.execute(claim);
+    let pid: number | undefined;
+    let heldInPreflight = false;
+    try {
+      pid = await Promise.race([block.started(), settledBefore(run, "the preflight listing was held")]);
+      heldInPreflight = preflight.seen.scope !== undefined;
+      trialRunner.shutdown();
+      await settlesWithin(run, 10_000, "the worker shutdown");
+      // Checked before the finally block's release(), which would otherwise hide a leaked child.
+      gone(pid);
+    } finally {
+      block.release();
+      await run;
+    }
+    assert.equal(heldInPreflight, true, "the held Git child belongs to the preflight operation");
+    assert.equal(execute.mock.callCount(), 0);
+    const states = api.states.filter(state => state.runId === claim.run_id);
+    assert.equal(states.at(-1)?.body.failure_reason, "infra_failure: worker_lost");
+    assert.deepEqual(api.messages(claim.run_id).filter(message => JSON.stringify(message.payload).includes("eval base refused")), []);
+  });
+
+  // The worker's shutdown signal is already aborted when the claim arrives: the eval wall operation must refuse to
+  // start the clone under it (no `running` report), not begin it and stop it afterwards.
+  test("a claim arriving after worker shutdown starts neither the eval clone nor the executor", async t => {
+    const base = inspectGit(fx.originPath, "rev-parse", "HEAD");
+    const execute = t.mock.fn(async (ctx: { branch: string }) => ({ branch: ctx.branch }));
+    const claim = trialClaim(base);
+    const { seen } = evalCloneScope(t, claim);
+    const trialRunner = runner({ run: execute }, fakeGitlab().gitlab);
+    trialRunner.shutdown();
+    await settlesWithin(trialRunner.execute(claim), 10_000, "the claim after shutdown");
+    assert.equal(seen.scope !== undefined, false, "the clone operation never started");
+    assert.equal(execute.mock.callCount(), 0);
+    const states = api.states.filter(state => state.runId === claim.run_id).map(state => state.body);
+    assert.equal(states.some(state => state.status === "running"), false,
+      `reports: ${JSON.stringify(states.map(state => state.status))}`);
   });
 
   for (const [alias, resolved, evidence] of [
