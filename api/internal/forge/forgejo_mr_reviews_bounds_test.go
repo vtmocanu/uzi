@@ -6,12 +6,16 @@ package forge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	gitea "code.gitea.io/sdk/gitea"
 )
 
 // swapVar sets *p to v for the test and restores it on cleanup.
@@ -380,7 +384,7 @@ func TestForgejoMRCommentsLaterPageFailureReturnsNothing(t *testing.T) {
 func TestForgejoMRCommentsItemCapAcrossPerReviewResponses(t *testing.T) {
 	swapVar(t, &maxForgeItems, 3)
 	f := newFJReviewsFake(t)
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 3; i++ {
 		f.add(fjReview{Comments: []map[string]any{fjInline(int64(9100+i*2), ""), fjInline(int64(9101+i*2), "")}})
 	}
 	comments, err := f.list(t)
@@ -389,6 +393,84 @@ func TestForgejoMRCommentsItemCapAcrossPerReviewResponses(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "item backstop of 3") {
 		t.Errorf("error %q is not the item-cap error", err)
+	}
+	// The second review's response crosses the cap; the third is never requested.
+	if f.count("comments/2") != 1 || f.count("comments/3") != 0 {
+		t.Errorf("requests = %v, want comments/2 fetched and comments/3 never requested", f.requests())
+	}
+}
+
+// An earlier, larger page must be re-checked once the effective page size is
+// learned from a later page.
+func TestForgejoMRCommentsEarlierPageLargerThanLearnedPageSize(t *testing.T) {
+	const base = "/repos/acme/widgets/pulls/13/reviews"
+	review := func(id int) map[string]any {
+		return map[string]any{
+			"id": id, "body": fmt.Sprintf("r%d", id), "state": "COMMENT", "commit_id": "fjhead",
+			"submitted_at": fjTime(int64(id)).Format(time.RFC3339),
+			"user":         map[string]any{"id": 43, "login": "bot"},
+		}
+	}
+	m := newMockForgejo(t, map[string]http.HandlerFunc{
+		"/repositories/7": func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": 7, "name": "widgets", "full_name": "acme/widgets",
+				"owner": map[string]any{"id": 1, "login": "acme"},
+			})
+		},
+		"/repos/acme/widgets/issues/13/comments": func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("[]"))
+		},
+		base: func(w http.ResponseWriter, r *http.Request) {
+			lo, hi := 1, 50 // page 1: 50 reviews, no X-Total-Count
+			if r.URL.Query().Get("page") == "2" {
+				lo, hi = 31, 60
+				w.Header().Set("X-Total-Count", "60")
+			}
+			out := []map[string]any{}
+			for id := lo; id <= hi; id++ {
+				out = append(out, review(id))
+			}
+			_ = json.NewEncoder(w).Encode(out)
+		},
+		// Per-review comments succeed, so only the page-size check can fail the read.
+		base + "/": func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("[]")) },
+		"/settings/api": func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"max_response_items":30,"default_paging_num":30}`))
+		},
+	})
+	d := newForgejoDriver(t, m, "forgejo-abcdefabcdef")
+	comments, err := d.ListMergeRequestComments(context.Background(), 7, 13)
+	if err == nil || comments != nil {
+		t.Fatalf("err=%v comments=%d, want an error and nil comments", err, len(comments))
+	}
+	if !strings.Contains(err.Error(), "larger than the effective page size") {
+		t.Errorf("error %q is not the page-size error", err)
+	}
+}
+
+func TestForgejoReviewTotalRejectsUnwireableValues(t *testing.T) {
+	mk := func(vs ...string) *gitea.Response {
+		return &gitea.Response{Response: &http.Response{Header: http.Header{"X-Total-Count": vs}}}
+	}
+	for _, v := range []string{" 5", "5 ", "12\x1b[2J", "-5", "+5", "", "1234567890123456789"} {
+		if n, ok := forgejoReviewTotal(mk(v)); ok {
+			t.Errorf("value %q accepted as %d", v, n)
+		}
+	}
+	if n, ok := forgejoReviewTotal(mk("5", "6")); ok {
+		t.Errorf("two values accepted as %d", n)
+	}
+	for _, v := range []string{"5", "0"} {
+		if _, ok := forgejoReviewTotal(mk(v)); !ok {
+			t.Errorf("value %q rejected", v)
+		}
+	}
+	if _, ok := forgejoReviewTotal(nil); ok {
+		t.Error("nil response accepted")
+	}
+	if _, ok := forgejoReviewTotal(&gitea.Response{}); ok {
+		t.Error("empty response accepted")
 	}
 }
 

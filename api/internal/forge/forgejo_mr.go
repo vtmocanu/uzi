@@ -141,7 +141,7 @@ func forgejoReviewTotal(resp *gitea.Response) (int64, bool) {
 // are accepted residuals. An understated X-Total-Count likewise ends the scan
 // early. An UNDERSTATED page size never ends the scan early: it only delays
 // termination or hits the cap and errors, and a server serving more rows than eff
-// trips the len(page) > eff error. Honest-forge race residual: a delete plus a
+// on any page read so far trips the page-larger-than-eff error. Honest-forge race residual: a delete plus a
 // create between pages leaves the count unchanged and can skip a row, which the
 // advance-only per-namespace watermark (ADR-1199) may then pass permanently. Same
 // class as #5000.
@@ -231,12 +231,13 @@ func (f *forgejo) ListMergeRequestComments(ctx context.Context, projectID, mrIID
 	// settings call fails, returns null, or reports a value below 1; that is not an
 	// error by itself, it only removes the early exit (the page cap then errors).
 	var (
-		reviews   []*gitea.PullReview
-		eff       = forgejoPerPage
-		effKnown  bool
-		effTried  bool
-		maxTotal  int64 // largest count seen on an earlier page
-		readEnded bool
+		reviews    []*gitea.PullReview
+		eff        = forgejoPerPage
+		effKnown   bool
+		effTried   bool
+		maxTotal   int64 // largest count seen on an earlier page
+		maxPageLen int   // largest raw page length seen so far
+		readEnded  bool
 	)
 	for p := 1; p <= forgejoReviewsMaxPages; p++ {
 		revOpt := gitea.ListPullReviewsOptions{ListOptions: gitea.ListOptions{Page: p, PageSize: forgejoPerPage}}
@@ -253,6 +254,7 @@ func (f *forgejo) ListMergeRequestComments(ctx context.Context, projectID, mrIID
 		}
 		// A page larger than the effective size cannot be a real page; with eff
 		// unknown the requested size is the only bound.
+		maxPageLen = max(maxPageLen, len(pageReviews))
 		if len(pageReviews) > eff {
 			return nil, f.wrapErr(op, errors.New("review page larger than the effective page size"))
 		}
@@ -283,8 +285,8 @@ func (f *forgejo) ListMergeRequestComments(ctx context.Context, projectID, mrIID
 				eff = min(forgejoPerPage, settings.MaxResponseItems)
 				effKnown = true
 			}
-			// eff just became known: the page already read must fit it too.
-			if effKnown && len(pageReviews) > eff {
+			// eff just became known: every page already read must fit it too.
+			if effKnown && maxPageLen > eff {
 				return nil, f.wrapErr(op, errors.New("review page larger than the effective page size"))
 			}
 		}
