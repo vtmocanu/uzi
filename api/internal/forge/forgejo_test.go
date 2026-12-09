@@ -40,6 +40,11 @@ func newMockForgejo(t *testing.T, routes map[string]http.HandlerFunc) *mockForge
 			})
 		})
 	}
+	if _, ok := routes["/settings/api"]; !ok {
+		mux.HandleFunc("/api/v1/settings/api", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"max_response_items":50,"default_paging_num":30}`))
+		})
+	}
 	for pattern, h := range routes {
 		mux.HandleFunc("/api/v1"+pattern, h)
 	}

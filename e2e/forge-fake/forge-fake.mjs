@@ -1441,7 +1441,13 @@ const server = https.createServer(
       const fjPrReviews = rest.match(/^\/pulls\/(\d+)\/reviews$/);
       if (method === "GET" && fjPrReviews) {
         const mr = state.mrs.find((m) => m.project_id === project.id && m.iid === Number(fjPrReviews[1]));
-        return mr ? sendPage(req, res, url, [], "limit", 50) : send(res, 404, { message: "pull request does not exist" });
+        if (!mr) return send(res, 404, { message: "pull request does not exist" });
+        // Released Forgejo paginates reviews and sets X-Total-Count but never sends
+        // a Link header; the driver's review loop ends on the count, so the fake
+        // must emit the count and no Link.
+        const items = [];
+        res.setHeader("X-Total-Count", String(items.length));
+        return sendPage(req, res, url, items, "limit", 50, false);
       }
       const fjPrGet = rest.match(/^\/pulls\/(\d+)$/);
       if (method === "GET" && fjPrGet) {

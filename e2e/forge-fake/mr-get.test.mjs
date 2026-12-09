@@ -114,7 +114,7 @@ test("shared fake serves a single MR/PR by iid in all three dialects", { timeout
           res.on("data", (chunk) => { data += chunk; });
           res.on("error", reject);
           res.on("end", () => {
-            try { resolve({ status: res.statusCode, body: JSON.parse(data) }); } catch (error) { reject(error); }
+            try { resolve({ status: res.statusCode, body: JSON.parse(data), headers: res.headers }); } catch (error) { reject(error); }
           });
         });
         req.setTimeout(3000, () => req.destroy(new Error("HTTP request timed out")));
@@ -204,4 +204,14 @@ test("shared fake serves a single MR/PR by iid in all three dialects", { timeout
       assert.equal(missing.body.message, notFound);
     });
   }
+
+  await t.test("Forgejo /pulls/:n/reviews paginates with X-Total-Count and no Link header", async () => {
+    // Released Forgejo sets X-Total-Count and never a Link header; the driver's
+    // review loop ends on the count, so the fake must reproduce that shape.
+    const res = await get("/api/v1/repos/group/repo/pulls/1/reviews?page=1&limit=50");
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, []);
+    assert.equal(res.headers["x-total-count"], "0");
+    assert.equal(res.headers.link, undefined);
+  });
 });
