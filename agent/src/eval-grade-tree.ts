@@ -16,7 +16,7 @@ const MAX_FILES = 8192;
 const MAX_EXPORT_BYTES = 128 * 1024 * 1024;
 /** Listing bytes the graded tree may hold beyond the base's own. */
 const MAX_LIST_BYTES = 2 * 1024 * 1024;
-/** What a binary patch may expand to (advertised blob sizes plus delta targets); independent of the export budget. */
+/** Expansion limit for the binary hunks checkBinaryExpansion reads (their advertised sizes plus delta targets); independent of the export budget. */
 const MAX_PATCH_EXPANSION_BYTES = 128 * 1024 * 1024;
 const MAX_SYMLINK_BYTES = 4096;
 /** The longest `<oid> blob <size>` header line the batch reader accepts. */

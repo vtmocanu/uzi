@@ -534,16 +534,19 @@ test("a base whose own listing is over 2 MiB is graded with a small patch: the a
   assert.ok(base > LISTING_ALLOWANCE, `the base listing alone must exceed the fixed 2 MiB allowance, got ${base}`);
   assert.ok(base < cache.evalBaseCeilings.listingBytes, `the base must stay under its own listing ceiling, got ${base}`);
   await fs.writeFile(path.join(fixture.originPath, "README.md"), "Changed\n");
-  git("add", "README.md");
+  // One added path puts the graded listing above the base's own, so a cap of max(base, 2 MiB) would refuse it.
+  await fs.writeFile(path.join(fixture.originPath, "added"), "new\n");
+  git("add", "README.md", "added");
   const treeSha = git("write-tree").toString().trim();
   const patch = git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha);
-  assert.ok(patch.length < 16 * 1024, "the patch of one edited file is small");
+  assert.ok(patch.length < 16 * 1024, "the patch of one edited and one added file is small");
   const graded = listingBytes(treeSha);
-  assert.ok(graded > LISTING_ALLOWANCE, `the graded listing must exceed 2 MiB on its own, got ${graded}`);
+  assert.ok(graded > Math.max(base, LISTING_ALLOWANCE), `the graded listing must exceed both the base's and 2 MiB, got ${graded}`);
   assert.ok(graded <= base + LISTING_ALLOWANCE, "the graded listing sits inside the base's listing plus the allowance");
   const checkout = await reconstructEvalGradeTree(cache, { repoUrl: fixture.originPath, baseSha, treeSha, patch },
     directory, Date.now() + 60_000, new AbortController().signal);
   assert.equal(await fs.readFile(path.join(checkout, "README.md"), "utf8"), "Changed\n");
+  assert.equal(await fs.readFile(path.join(checkout, "added"), "utf8"), "new\n");
   assert.equal(await fs.readFile(path.join(checkout, ...name.split("/")), "utf8"), "deep\n");
 });
 
