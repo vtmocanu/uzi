@@ -29,7 +29,7 @@ Use `uzi eval patch --json` to receive the patch in the `patch_base64` field. Fo
 
 ## Repository size limits
 
-The worker measures a trial's base commit against fixed limits before any model call, then sizes the capture of the trial's result from the base it admitted. This section covers a trial's base commit, its captured changes and its artifact.
+The worker measures a trial's base commit against fixed limits before any model call, then sizes the capture of the trial's result from the base it admitted. This section covers a trial's base commit, its captured changes and its artifact. [Grading limits](#grading-limits) and [Holdout limits](#holdout-limits) cover the limits that grading and holdouts apply to the same repository.
 
 ### Base commit check
 
@@ -88,6 +88,33 @@ The publication scan is optional. The worker attaches the scan inputs only when 
 
 The scanner also stops at 16,384 path components. Otherwise the scan is skipped and the artifact carries no publication-scan proof. The trial is not refused; draft publication requires a clean scan, as described in [Review trials in GitHub drafts](#review-trials-in-github-drafts).
 
+### Grading limits
+
+Before a reviewer reads the proposed tree (see [Grading](#grading)), the worker rebuilds it from the pinned base and the patch and exports a bounded copy. It refuses the grade, and the grade closes `reviewer_unavailable`, when the base exceeds the same limits as a trial's [base commit check](#base-commit-check): 65,536 files and symlinks, a 6 MiB tree listing with directory records counted, or 1 GiB of file content counted per path. It also refuses the grade when the rebuilt tree exceeds the allowances below. These are relative to the base:
+
+- Up to 8,192 paths that are not in the base.
+- A listing up to the base's listing plus 2 MiB, directory records included.
+- File content up to the base's file content plus 128 MiB.
+
+These limits are fixed and do not grow with the base:
+
+- Symlink targets of up to 4,096 bytes.
+- Binary patch content that expands to up to 128 MiB. Over that, the grade closes `artifact_mismatch` instead.
+- 120 seconds for each reconstruction and export.
+
+A pairwise comparison applies the same limits to the tree of each proposal. The export writes up to the base's file content plus 128 MiB into the worker's data volume for each grade.
+
+### Holdout limits
+
+The repository size limits above do not change the limits for staging a holdout's tree: the pinned base when you verify a holdout, or the trial's reconstructed tree when a trial is checked. Staging is bounded by:
+
+- 20,000 entries, directories included.
+- 256 MiB of staged content, overlay files included.
+- 272 MiB of Git objects read: file content plus tree and commit objects.
+- Up to 180 seconds to stage the tree.
+
+Staging also refuses a tree with a symlink or a submodule. A tree over a limit, or with either entry, cannot run holdouts even when trials and grading accept it. A trial's holdout is then `ungradable` (`setup_failed`), and verification returns `base_setup_failed`.
+
 ## Use the Evals tab
 
 **Evals** under Work in the web app lists your evals, shows a running eval and creates and confirms drafts. The tab uses the same owner API as the CLI. The report view (grades, reviewer disagreement, per-arm counts, pairwise preferences, PR and CI evidence, holdout results, cost and timing, cleanup verification), the compare and weights view, and trial patch download are not in the tab yet. Use `uzi eval report`, `uzi eval compare`, `uzi eval weights set` and `uzi eval patch` for those.
@@ -105,7 +132,7 @@ New eval drafts require `--lead-reviewer <harness:model>`. The admission summary
 
 Use `--cross-reviewer <model>` to add a reviewer from the opposite harness. The cross reviewer is off by default, which you can also request with `--no-cross-reviewer`. Set the reviewer efforts with `--lead-reviewer-effort` and `--cross-reviewer-effort`. Use `--lead-reviewer-provider` or `--cross-reviewer-provider` to select an owner provider by name or ID. A Claude reviewer can also name an organization-funded provider you are granted; see [Use an organization-funded provider](#use-an-organization-funded-provider). The reviewer configuration and any provider revision are frozen when the draft is created.
 
-Each reviewer receives the same frozen task, rubric and patch after the trial ends and can read a bounded copy of the proposed tree. The report shows each reviewer's result separately and flags disagreement when verdicts differ or a scored criterion differs by at least two points. A shared resolved model is flagged where its identity can be established. The report shows rubric scores and evidence, pass counts, and grading spend separately. Infrastructure failures and completed trials without a conclusive verdict are excluded from the pass denominator. A pending grade remains pending while the eval runs. For an eval with a holdout, the per-eval pass counts use the joined rule below.
+Each reviewer receives the same frozen task, rubric and patch after the trial ends and can read a bounded copy of the proposed tree (see [Grading limits](#grading-limits)). The report shows each reviewer's result separately and flags disagreement when verdicts differ or a scored criterion differs by at least two points. A shared resolved model is flagged where its identity can be established. The report shows rubric scores and evidence, pass counts, and grading spend separately. Infrastructure failures and completed trials without a conclusive verdict are excluded from the pass denominator. A pending grade remains pending while the eval runs. For an eval with a holdout, the per-eval pass counts use the joined rule below.
 
 After single grades settle, each reviewer compares trials with the same ordinal in both orders. Pairwise eligibility and preferences use model grading evidence alone. The reviewer sees the frozen task and both diffs as proposals X and Y, with no repository tools or earlier grades. The report preserves each order's answer and folds the two answers into a candidate preference, tie, inconsistent result, or unknown. It reports `one_sided` with a reason when a trial is missing, the implementation failed, or a required model grade is unavailable. The requested pair count uses the larger candidate trial count. A 3-vs-1 eval therefore reports three requested pairs, two of them missing a trial. Pairwise reviewer spend contributes to the threshold.
 
@@ -212,7 +239,7 @@ The controller reads `evidence.json` from the `evidence-<pod-name>` ConfigMap in
 
 **Owner acceptance in #4815 is pending and unverified.** On the real hosted profile, the owner must verify effective CPU, memory, process and scratch limits, network and mount isolation, and teardown of the pod, volumes and join material after completion, cancellation and worker loss. Verify that a stale pod cannot fetch the bundle or submit a result, that a pre-seeded conventional JUnit path is ignored, and that mismatched XML and exit status yield `inconsistent_result`. The same Pod UID can survive a daemon restart. Force a daemon exit in the same Pod and verify how the producer supersedes the prior observation and how the controller proves process stop and volume removal before releasing custody.
 
-The staged tree is mounted read-only. The sandbox runs without network access, credentials or a Docker socket. The Kubernetes node, kernel, runtime, dedicated worker and daemon are trusted. The controller needs current evidence for the exact pod UID and digest, including the enforced outer cgroup envelope of at most one CPU, 2 GiB of memory and 128 processes. Shared overhead within that envelope counts toward the limits. A run has up to 180 seconds inside the sandbox, a 512 MiB scratch tmpfs and a 256 MiB staged tree.
+The staged tree is mounted read-only. The sandbox runs without network access, credentials or a Docker socket. The Kubernetes node, kernel, runtime, dedicated worker and daemon are trusted. The controller needs current evidence for the exact pod UID and digest, including the enforced outer cgroup envelope of at most one CPU, 2 GiB of memory and 128 processes. Shared overhead within that envelope counts toward the limits. A run has up to 180 seconds inside the sandbox, a 512 MiB scratch tmpfs and a 256 MiB staged tree (see [Holdout limits](#holdout-limits)).
 
 To roll back after enabling, disable `eval_holdouts_enabled` first. Keep the compatible V2 API, background consumers, controller, profile pins, cleanup permissions, evidence access and NetworkPolicy in place. Drain every pinned eval and holdout provision before downgrading any of those binaries. Let pinned evals settle or cancel them, reconcile outstanding creates and verify pod stop, volume removal and join-material teardown. The database downgrade also requires clearing retained pinned eval records, trial attempts and outcomes. An attached draft remains blocked after disablement. The chart retains the workload and evidence namespaces, cleanup permissions and isolation policy through Helm removal and Argo CD pruning. Remove retained objects explicitly after confirming the drain.
 
