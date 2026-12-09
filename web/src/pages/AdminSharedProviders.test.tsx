@@ -452,16 +452,22 @@ describe("AdminSharedProviders — organization key create", () => {
     expect(checkbox().checked).toBe(false);
   });
 
-  it("shows the Codex trust terms and creates a staged Responses definition only after acknowledgment", async () => {
+  it("shows the Codex trust terms and creates an organization-funded Responses definition only after acknowledgment", async () => {
     const form = await openOperatorForm();
     fireEvent.change(form.getByLabelText("Engine"), { target: { value: "codex" } });
     fireEvent.change(form.getByLabelText("Credential source"), { target: { value: "operator_key" } });
     const group = within(form.getByRole("group", { name: "Organization key disclosures" }));
-    expect(group.getByTestId("access-notice-new").textContent).toMatch(/staged.*no user can see or use/i);
-    expect(group.getByTestId("disclosure-redirect").textContent).toMatch(
-      /Codex runtime may forward request bodies and, depending on redirect handling, the Bearer key beyond the allowlisted gateway.*Admin Test refuses redirects/,
+    expect(group.getByTestId("access-notice-new").textContent).toBe(
+      "No user can see or use this definition until you grant access; granted users' runs receive the organization key. These terms apply to every user you grant access to.",
     );
-    expect(group.getByTestId("disclosure-product-token").textContent).toMatch(/Delegated Codex jobs cannot use this key/);
+    expect(group.getByTestId("disclosure-redirect").textContent).toMatch(
+      /^Granted users' Codex runs hold the key, and the Codex runtime may forward request bodies and, depending on redirect handling, the Bearer key beyond the allowlisted gateway\. Admin Test refuses redirects\./,
+    );
+    expect(group.getByTestId("disclosure-product-token").textContent).toBe("Delegated Codex jobs cannot use this key.");
+    expect(form.getByTestId("auth-advice").textContent).toBe(
+      "Granted users' Codex runs send the organization key as a Bearer token. Use only a gateway you trust not to redirect: allowlist admission is not confinement to that host.",
+    );
+    expect(group.getByRole("checkbox", { name: "I acknowledge these terms for every user I grant this key to." })).toBeTruthy();
     expect(group.getByTestId("disclosure-copy").textContent).toMatch(/copy it.*per-key spend limits/i);
     expect(group.getByTestId("disclosure-shared-identity").textContent).toMatch(/shared identity.*expose recipients' work/i);
     expect(group.getByTestId("disclosure-authorized-users").textContent).toMatch(/organization's authorized users/i);
@@ -479,7 +485,7 @@ describe("AdminSharedProviders — organization key create", () => {
     expect(mockApi.adminCreateSharedProvider).not.toHaveBeenCalled();
     fireEvent.click(group.getByRole("checkbox", { name: /acknowledge/i }));
     fireEvent.click(save);
-    expect(await screen.findByText(/codex-org created for staging\. Set its organization key and test it/)).toBeTruthy();
+    expect(await screen.findByText("Shared provider codex-org created. Set its organization key and grant access next: no user can see or use it until you do.")).toBeTruthy();
     expect(mockApi.adminCreateSharedProvider).toHaveBeenCalledWith({
       engine: "codex",
       name: "codex-org",
@@ -492,7 +498,9 @@ describe("AdminSharedProviders — organization key create", () => {
     const keyPanel = within(await screen.findByTestId("operator-key-c1"));
     expect(keyPanel.getByRole("button", { name: "Set organization key for codex-org" })).toBeTruthy();
     expect((keyPanel.getByRole("button", { name: "Test organization key for codex-org" }) as HTMLButtonElement).disabled).toBe(true);
-    expect(mockApi.listUsers).not.toHaveBeenCalled();
+    // The new card loads the admin user list for its grant picker, like a Claude one.
+    expect(await within(screen.getByTestId("recipients-c1")).findByLabelText("Grant access to a user")).toBeTruthy();
+    expect(mockApi.listUsers).toHaveBeenCalledTimes(1);
   });
 
   it("shows no disclosures for per-user keys", async () => {
@@ -921,6 +929,61 @@ describe("AdminSharedProviders — organization key card", () => {
     expect(form.getByTestId("disclosure-copy").textContent).toMatch(/rotate at the gateway.*per-key spend limits/i);
   });
 
+  // PRD #5028 M2 retired the M1 staged Codex copy. These mirror the two Claude checks above for a
+  // Codex definition: each pairs the default-deny wording (positive) with a guard on the same element
+  // against any of the retired staged phrases.
+  const CODEX_OLD =
+    /staged|for staging|recipient access (is unavailable|cannot be granted)|unavailable while staged|recorded for cleanup|all-users flag|when runtime access becomes available|future recipient access/i;
+
+  it("says on create that nobody can use a Codex organization-key definition until access is granted", async () => {
+    mockApi.adminCreateSharedProvider.mockResolvedValue({ provider: codexOperator() });
+    mockApi.adminListSharedProviders.mockResolvedValue({ providers: [codexOperator()] });
+    const form = await openOperatorForm();
+    fireEvent.change(form.getByLabelText("Engine"), { target: { value: "codex" } });
+    fireEvent.change(form.getByLabelText("Credential source"), { target: { value: "operator_key" } });
+    fireEvent.change(form.getByLabelText("Provider name"), { target: { value: "codex-org" } });
+    fireEvent.change(form.getByLabelText("Base URL"), { target: { value: URL_B } });
+    fireEvent.change(form.getByLabelText("Default model (required)"), { target: { value: "gw-code" } });
+    fireEvent.click(form.getByRole("checkbox", { name: /acknowledge/i }));
+    fireEvent.click(form.getByRole("button", { name: "Create shared provider" }));
+    const notice = await screen.findByText(/Shared provider codex-org created/);
+    expect(notice.textContent).toMatch(/Set its organization key and grant access next: no user can see or use it until you do/);
+    expect(notice.textContent).not.toMatch(/attach their own key/);
+    expect(notice.textContent).not.toMatch(CODEX_OLD);
+  });
+
+  it("states default-deny on a Codex card and in the Codex create form, with no staged copy left", async () => {
+    await renderPage([codexOperator()]);
+    const card = screen.getByTestId("access-notice-c1");
+    expect(card.textContent).toMatch(DENY);
+    expect(card.textContent).not.toMatch(CODEX_OLD);
+    const recipientsSection = screen.getByTestId("recipients-c1");
+    expect(recipientsSection.textContent).not.toMatch(CODEX_OLD);
+    const keyPanel = screen.getByTestId("operator-key-c1");
+    expect(keyPanel.textContent).toMatch(/Copies recipients already obtained keep working until the old key is rotated at the gateway/);
+    expect(keyPanel.textContent).not.toMatch(CODEX_OLD);
+    cleanup();
+    const form = await openOperatorForm();
+    fireEvent.change(form.getByLabelText("Engine"), { target: { value: "codex" } });
+    fireEvent.change(form.getByLabelText("Credential source"), { target: { value: "operator_key" } });
+    const formNotice = form.getByTestId("access-notice-new");
+    expect(formNotice.textContent).toMatch(DENY);
+    expect(formNotice.textContent).toMatch(/These terms apply to every user you grant access to\./);
+    expect(formNotice.textContent).not.toMatch(CODEX_OLD);
+    const intro = form.getByText(/You set one organization key after creating it\./);
+    expect(intro.textContent).toMatch(/until you grant access; granted users' runs receive the organization key/);
+    expect(intro.textContent).not.toMatch(CODEX_OLD);
+    // The Codex redirect disclosure states the forwarding residual in the present tense.
+    const redirect = form.getByTestId("disclosure-redirect").textContent ?? "";
+    expect(redirect).toMatch(/Granted users' Codex runs hold the key/);
+    expect(redirect).not.toMatch(CODEX_OLD);
+    const group = form.getByRole("group", { name: "Organization key disclosures" });
+    expect(group.textContent).toContain("No user can see or use this definition until you grant access");
+    expect(group.textContent).not.toMatch(CODEX_OLD);
+    expect(form.getByTestId("auth-advice").textContent).toMatch(/^Granted users' Codex runs send the organization key as a Bearer token\./);
+    expect(form.getByTestId("auth-advice").textContent).not.toMatch(CODEX_OLD);
+  });
+
   it("keeps the key controls on a retired definition but not Test", async () => {
     await renderPage([operator({ retired: true })]);
     expect(screen.getByRole("button", { name: "Replace organization key for org-gateway" })).toBeTruthy();
@@ -1103,6 +1166,21 @@ describe("AdminSharedProviders — cross-check key-shape advisory (PRD #4322 D38
     },
   ];
 
+  // PRD #5028 M2: a Codex organization key reaches Codex runs and the judge, never jobs or chat, so a
+  // Codex card's advisory names only those.
+  it.each(VALUES)("shows the Codex wording for %s on a Codex card after a key save", async (value) => {
+    mockApi.adminPutOperatorKey.mockResolvedValue({ provider: codexOperator(), key_shape_warning: value });
+    await renderPage([codexOperator()]);
+    fireEvent.change(screen.getByLabelText("Organization key"), { target: { value: "next-key" } });
+    fireEvent.click(screen.getByRole("button", { name: "Replace organization key for codex-org" }));
+    const shown = await within(screen.getByTestId("operator-key-c1")).findByTestId("key-shape-warning-c1");
+    expect(shown.textContent).toBe(
+      TEXT[value].replace("org-gateway", "codex-org").replace("Runs, the judge, jobs and chat still use it.", "Codex runs and the judge still use it."),
+    );
+    expect(shown.textContent).toMatch(/Codex runs and the judge still use it\./);
+    expect(shown.textContent).not.toMatch(/jobs and chat/);
+  });
+
   it.each(LATER_ACTIONS)("clears the advisory after $name", async ({ act: later }) => {
     mockApi.adminPutOperatorKey.mockResolvedValue({ provider: operator(), key_shape_warning: "structural_character" });
     await renderPage([operator()]);
@@ -1134,27 +1212,49 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
     expect(mockApi.adminListProviderGrants).not.toHaveBeenCalled();
   });
 
-  it("keeps Codex key controls and reads only paged grant IDs on a Codex-only list", async () => {
+  // PRD #5028 M2: a Codex organization-key card has the Claude recipient features: names from the
+  // admin user list, the grant picker and a working all-users switch. Its key panel keeps the
+  // Codex-only Test line.
+  it("gives a Codex-only list the user directory, the grant picker and a working all-users switch", async () => {
     mockApi.adminListProviderGrants.mockResolvedValue(grantsPage(["u-ana"]));
+    mockApi.adminSetProviderAllUsers.mockResolvedValue(null);
     await renderPage([codexOperator({ named_grant_count: 1 })]);
-    const staged = within(screen.getByTestId("recipients-c1"));
-    expect(await staged.findByRole("button", { name: "Remove u-ana from codex-org" })).toBeTruthy();
-    expect(staged.getByTestId("access-notice-c1").textContent).toMatch(/staged.*no user can see or use/i);
-    expect(staged.queryByLabelText("Grant access to a user")).toBeNull();
-    const toggle = staged.getByRole("switch", { name: "All-users flag for codex-org" }) as HTMLButtonElement;
-    expect(toggle.disabled).toBe(true);
+    const cx = within(screen.getByTestId("recipients-c1"));
+    expect(await cx.findByRole("button", { name: "Remove Ana Pop from codex-org" })).toBeTruthy();
+    expect(within(cx.getByRole("list", { name: "Users granted codex-org" })).getByText("ana@example.com")).toBeTruthy();
+    expect(cx.getByTestId("access-notice-c1").textContent).toBe(
+      "No user can see or use this definition until you grant access; granted users' runs receive the organization key.",
+    );
+    expect(cx.getByTestId("recipient-summary-c1").textContent).toBe("1 named user has access.");
+    const picker = (await cx.findByLabelText("Grant access to a user")) as HTMLSelectElement;
+    expect([...picker.options].map((o) => o.value)).toEqual(["", "u-bo", "u-cy"]);
+    expect(cx.getByTestId("revoke-effect-c1").textContent).toMatch(/^\s*Turns all users off and removes every named grant\. Takes effect at the next claim/);
+    expect(cx.getByTestId("stop-scope-c1").textContent).toMatch(/Retire stops fresh use only/);
+    expect(cx.getByTestId("all-users-effect-c1").textContent).toMatch(/only the named users below have access/);
+    const toggle = cx.getByRole("switch", { name: "All users can use codex-org" }) as HTMLButtonElement;
+    expect(toggle.getAttribute("aria-describedby")).toBe(cx.getByTestId("all-users-effect-c1").id);
+    expect(toggle.disabled).toBe(false);
+    mockApi.adminListSharedProviders.mockResolvedValue({ providers: [codexOperator({ named_grant_count: 1, operator_all_users: true })] });
     fireEvent.click(toggle);
-    expect(mockApi.adminSetProviderAllUsers).not.toHaveBeenCalled();
+    await waitFor(() => expect(mockApi.adminSetProviderAllUsers).toHaveBeenCalledExactlyOnceWith("c1", true));
+    expect(await screen.findByText("Every user can now use codex-org.")).toBeTruthy();
+    await waitFor(() => expect(cx.getByTestId("recipient-summary-c1").textContent).toMatch(/^All users have access\. 1 named grant is kept/));
     expect(mockApi.adminListProviderGrants).toHaveBeenCalledWith("c1", { cursor: undefined, limit: 50 });
-    expect(mockApi.listUsers).not.toHaveBeenCalled();
+    expect(mockApi.listUsers).toHaveBeenCalledTimes(1);
 
     const keyPanel = within(screen.getByTestId("operator-key-c1"));
     expect(keyPanel.getByRole("button", { name: "Replace organization key for codex-org" })).toBeTruthy();
     expect((keyPanel.getByRole("button", { name: "Test organization key for codex-org" }) as HTMLButtonElement).disabled).toBe(false);
-    expect(keyPanel.getByTestId("test-effect-c1").textContent).toMatch(/refuses redirects/i);
+    expect(keyPanel.getByTestId("test-effect-c1").textContent).toMatch(/single-tool check\. Admin Test refuses redirects\.$/);
+    expect(keyPanel.getByTestId("disable-effect-c1").textContent).toMatch(/^Stops everyone at the next claim/);
+    expect(keyPanel.getByTestId("delete-key-effect-c1").textContent).toMatch(/^\s*Stops everyone at the next claim/);
+    fireEvent.click(screen.getByRole("button", { name: "Retire codex-org" }));
+    expect(screen.getByTestId("retire-effect-c1").textContent).toMatch(
+      /^Retire stops fresh use only: runs already created, and the MR rework, task review and then-fix runs that continue them, keep the organization key/,
+    );
   });
 
-  it("loads the directory for Claude only and cleans up Codex grants by paged ID", async () => {
+  it("loads one user directory for both engines and manages Codex grants by name", async () => {
     const claude = operator();
     let codex = codexOperator({ named_grant_count: 2, operator_all_users: true });
     mockApi.adminListProviderGrants.mockImplementation(async (id, opts) => {
@@ -1165,52 +1265,66 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
     });
     await renderPage([claude, codex]);
     mockApi.adminListSharedProviders.mockImplementation(async () => ({ providers: [claude, codex] }));
-    const staged = within(screen.getByTestId("recipients-c1"));
+    const cx = within(screen.getByTestId("recipients-c1"));
     expect(await recipients().findByLabelText("Grant access to a user")).toBeTruthy();
-    expect(staged.queryByLabelText("Grant access to a user")).toBeNull();
-    expect(await staged.findByRole("button", { name: "Remove u-ana from codex-org" })).toBeTruthy();
-    fireEvent.click(staged.getByRole("button", { name: "Show more recipients" }));
-    const remove = await staged.findByRole("button", { name: "Remove u-bo from codex-org" });
+    expect(await cx.findByLabelText("Grant access to a user")).toBeTruthy();
+    expect(mockApi.listUsers).toHaveBeenCalledTimes(1);
+    expect(await cx.findByRole("button", { name: "Remove Ana Pop from codex-org" })).toBeTruthy();
+    fireEvent.click(cx.getByRole("button", { name: "Show more recipients" }));
+    const remove = await cx.findByRole("button", { name: "Remove bo@example.com from codex-org" });
     expect(mockApi.adminListProviderGrants).toHaveBeenCalledWith("c1", { cursor: "u-ana", limit: 50 });
-    expect(staged.queryByText("bo@example.com")).toBeNull();
+    // The redirect line is keyed to the engine: Codex cards only.
+    expect(screen.getByTestId("test-effect-c1").textContent).toMatch(/Admin Test refuses redirects/);
+    expect(screen.getByTestId("test-effect-o1").textContent).not.toMatch(/refuses redirects/);
 
-    // A concurrent deletion can fail a cleanup without refreshing the directory for the Codex card.
-    mockApi.adminDeleteProviderGrant.mockRejectedValueOnce(new ApiError(404, "user not found", { reason: "user_not_found" }));
-    fireEvent.click(remove);
-    await staged.findByRole("alert");
+    // A grant to a user deleted meanwhile refreshes the one directory, as on a Claude card.
+    mockApi.adminPutProviderGrant.mockRejectedValueOnce(new ApiError(404, "user not found", { error: "user not found", reason: "user_not_found" }));
+    fireEvent.change(cx.getByLabelText("Grant access to a user"), { target: { value: "u-cy" } });
+    fireEvent.click(cx.getByRole("button", { name: "Grant codex-org to the chosen user" }));
+    expect((await cx.findByRole("alert")).textContent).toBe(
+      "That user no longer exists, so access was not granted. The user list has been refreshed; pick another.",
+    );
+    await waitFor(() => expect(mockApi.listUsers).toHaveBeenCalledTimes(2));
+    expect((cx.getByLabelText("Grant access to a user") as HTMLSelectElement).value).toBe("");
     await waitFor(() => expect((remove as HTMLButtonElement).disabled).toBe(false));
+
     mockApi.adminDeleteProviderGrant.mockImplementation(async () => {
       codex = { ...codex, named_grant_count: 1 };
       return null;
     });
     fireEvent.click(remove);
-    expect(await screen.findByText(/Removed named grant for u-bo from codex-org/)).toBeTruthy();
+    expect(
+      await screen.findByText("Removed bo@example.com's named grant on codex-org. bo@example.com still has access because codex-org is shared with all users."),
+    ).toBeTruthy();
     expect(mockApi.adminDeleteProviderGrant).toHaveBeenLastCalledWith("c1", "u-bo");
 
     mockApi.adminSetProviderAllUsers.mockImplementation(async (_id, enabled) => {
       codex = { ...codex, operator_all_users: enabled };
       return null;
     });
-    const toggle = staged.getByRole("switch", { name: "All-users flag for codex-org" }) as HTMLButtonElement;
+    const toggle = cx.getByRole("switch", { name: "All users can use codex-org" }) as HTMLButtonElement;
     expect(toggle.getAttribute("aria-checked")).toBe("true");
     fireEvent.click(toggle);
+    expect(await screen.findByText("All users turned off for codex-org; named grants still apply.")).toBeTruthy();
     await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
-    expect(toggle.disabled).toBe(true);
+    // Unlike the retired M1 flag, the switch stays usable: all users can be turned back on.
+    await waitFor(() => expect(toggle.disabled).toBe(false));
     expect(mockApi.adminSetProviderAllUsers).toHaveBeenCalledExactlyOnceWith("c1", false);
 
     mockApi.adminRevokeProviderRecipients.mockImplementation(async () => {
       codex = { ...codex, named_grant_count: 0 };
       return { named_grants_removed: 1 };
     });
-    fireEvent.click(staged.getByRole("button", { name: "Revoke all recipients of codex-org" }));
-    const confirm = within(staged.getByRole("group", { name: "Confirm revoking all recipients of codex-org" }));
+    fireEvent.click(cx.getByRole("button", { name: "Revoke all recipients of codex-org" }));
+    const confirm = within(cx.getByRole("group", { name: "Confirm revoking all recipients of codex-org" }));
+    expect(confirm.getByText(/Nobody can start a run on it from the next claim\./)).toBeTruthy();
     fireEvent.click(confirm.getByRole("button", { name: "Revoke all recipients" }));
-    expect(await screen.findByText(/Cleared recipient records for codex-org/)).toBeTruthy();
+    expect(
+      await screen.findByText(/^Revoked every recipient of codex-org: all users turned off and 1 named grant removed\. Runs stop receiving the key at their next claim/),
+    ).toBeTruthy();
     expect(mockApi.adminRevokeProviderRecipients).toHaveBeenCalledExactlyOnceWith("c1");
-    expect(mockApi.listUsers).toHaveBeenCalledTimes(1);
-    expect(mockApi.adminPutProviderGrant).not.toHaveBeenCalled();
+    expect(mockApi.adminPutProviderGrant).toHaveBeenCalledExactlyOnceWith("c1", "u-cy");
   });
-
 
   it("keeps the first Claude directory load pending across opening and canceling Edit", async () => {
     const directory = deferred<{ users: User[] }>();
@@ -1227,26 +1341,35 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
     expect(await recipients().findByLabelText("Grant access to a user")).toBeTruthy();
   });
 
-  it("preserves a Claude draft and discards an old grant page when Codex cleanup finishes", async () => {
+  // A Codex recipient write completes without the page reset (RecipientWrites): another card's open
+  // draft survives, and the first grant page is refetched at once, so a "Show more" reply still in
+  // flight cannot bring back grants the write removed.
+  it("preserves a Claude draft and discards an old grant page when a Codex recipient change finishes", async () => {
     const claude = operator();
     let codex = codexOperator({ named_grant_count: 2, operator_all_users: true });
     const oldPage = deferred<AdminProviderGrants>();
     const newPage = deferred<AdminProviderGrants>();
     const revoke = deferred<{ named_grants_removed: number }>();
     const reload = deferred<{ providers: AdminSharedProvider[] }>();
+    const grant = deferred<null>();
     mockApi.adminListProviderGrants.mockImplementation(async (id, opts) => {
       if (id !== codex.id) return grantsPage([]);
       if (codex.named_grant_count === 0) return newPage.promise;
+      if (codex.named_grant_count === 1) return grantsPage(["u-cy"]);
       return opts?.cursor ? oldPage.promise : grantsPage(["u-ana"], { named_grant_count: 2, next_cursor: "u-ana" });
     });
     mockApi.adminRevokeProviderRecipients.mockReturnValueOnce(revoke.promise);
+    mockApi.adminPutProviderGrant.mockReturnValueOnce(grant.promise);
     await renderPage([claude, codex]);
+    mockApi.adminListSharedProviders.mockImplementation(async () => ({ providers: [claude, codex] }));
     mockApi.adminListSharedProviders.mockReturnValueOnce(reload.promise);
 
-    const staged = within(screen.getByTestId("recipients-c1"));
-    fireEvent.click(await staged.findByRole("button", { name: "Show more recipients" }));
-    fireEvent.click(staged.getByRole("button", { name: "Revoke all recipients of codex-org" }));
-    const confirm = within(staged.getByRole("group", { name: "Confirm revoking all recipients of codex-org" }));
+    const cx = within(screen.getByTestId("recipients-c1"));
+    // The directory names the first page's grant, so the label negatives below cannot pass vacuously.
+    expect(await cx.findByRole("button", { name: "Remove Ana Pop from codex-org" })).toBeTruthy();
+    fireEvent.click(cx.getByRole("button", { name: "Show more recipients" }));
+    fireEvent.click(cx.getByRole("button", { name: "Revoke all recipients of codex-org" }));
+    const confirm = within(cx.getByRole("group", { name: "Confirm revoking all recipients of codex-org" }));
     fireEvent.click(confirm.getByRole("button", { name: "Revoke all recipients" }));
     fireEvent.click(screen.getByRole("button", { name: "Edit org-gateway" }));
     const form = within(screen.getByRole("form", { name: "Edit org-gateway" }));
@@ -1254,22 +1377,45 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
 
     codex = { ...codex, named_grant_count: 0, operator_all_users: false };
     await act(async () => revoke.resolve({ named_grants_removed: 2 }));
-    expect(await screen.findByText(/Cleared recipient records for codex-org/)).toBeTruthy();
+    expect(await screen.findByText(/^Revoked every recipient of codex-org: all users turned off and 2 named grants removed\./)).toBeTruthy();
     await act(async () => oldPage.resolve(grantsPage(["u-bo"])));
-    expect(staged.getByTestId("named-count-c1").textContent).toBe("Named users: 2");
+    expect(cx.getByTestId("named-count-c1").textContent).toBe("Named users: 2");
     expect(mockApi.adminListProviderGrants).toHaveBeenLastCalledWith("c1", { cursor: undefined, limit: 50 });
-    expect(staged.getByText("Loading recipients…")).toBeTruthy();
-    expect(staged.queryByRole("button", { name: /show more recipients|loading/i })).toBeNull();
-    expect(staged.queryByRole("button", { name: "Remove u-ana from codex-org" })).toBeNull();
-    expect(staged.queryByRole("button", { name: "Remove u-bo from codex-org" })).toBeNull();
+    expect(cx.getByText("Loading recipients…")).toBeTruthy();
+    expect(cx.queryByRole("button", { name: /show more recipients|loading/i })).toBeNull();
+    expect(cx.queryByRole("button", { name: "Remove Ana Pop from codex-org" })).toBeNull();
+    expect(cx.queryByRole("button", { name: "Remove bo@example.com from codex-org" })).toBeNull();
+    expect(cx.queryAllByRole("button", { name: /^Remove / })).toHaveLength(0);
 
     await act(async () => reload.resolve({ providers: [claude, codex] }));
-    await waitFor(() => expect(staged.getByTestId("named-count-c1").textContent).toBe("Named users: 0"));
+    await waitFor(() => expect(cx.getByTestId("named-count-c1").textContent).toBe("Named users: 0"));
     await act(async () => newPage.resolve(grantsPage([])));
     const liveForm = within(screen.getByRole("form", { name: "Edit org-gateway" }));
     expect((liveForm.getByLabelText("Provider name") as HTMLInputElement).value).toBe("claude-draft");
-    expect(staged.queryByRole("button", { name: "Remove u-bo from codex-org" })).toBeNull();
-    expect(staged.queryByRole("button", { name: "Remove u-ana from codex-org" })).toBeNull();
+    expect(cx.queryByRole("button", { name: "Remove bo@example.com from codex-org" })).toBeNull();
+    expect(cx.queryByRole("button", { name: "Remove Ana Pop from codex-org" })).toBeNull();
+    expect(cx.queryAllByRole("button", { name: /^Remove / })).toHaveLength(0);
+
+    // A named grant (PUT) on the Codex card completes the same way: notice and reload, draft kept,
+    // and the first grant page refetched at once. The page reload is held, so the card still shows
+    // the old count: the new row can only come from that immediate refetch.
+    const reloadAfterGrant = deferred<{ providers: AdminSharedProvider[] }>();
+    mockApi.adminListSharedProviders.mockReturnValueOnce(reloadAfterGrant.promise);
+    fireEvent.change(cx.getByLabelText("Grant access to a user"), { target: { value: "u-cy" } });
+    fireEvent.click(cx.getByRole("button", { name: "Grant codex-org to the chosen user" }));
+    codex = { ...codex, named_grant_count: 1 };
+    const pagesBeforeGrant = mockApi.adminListProviderGrants.mock.calls.length;
+    await act(async () => grant.resolve(null));
+    expect(await screen.findByText("Cy Ion can now use codex-org; their runs receive the organization key.")).toBeTruthy();
+    expect(mockApi.adminPutProviderGrant).toHaveBeenCalledExactlyOnceWith("c1", "u-cy");
+    expect(mockApi.adminListProviderGrants.mock.calls.length).toBeGreaterThan(pagesBeforeGrant);
+    expect(mockApi.adminListProviderGrants).toHaveBeenLastCalledWith("c1", { cursor: undefined, limit: 50 });
+    expect(await cx.findByRole("button", { name: "Remove Cy Ion from codex-org" })).toBeTruthy();
+    expect(cx.getByTestId("named-count-c1").textContent).toBe("Named users: 0");
+    await act(async () => reloadAfterGrant.resolve({ providers: [claude, codex] }));
+    await waitFor(() => expect(cx.getByTestId("named-count-c1").textContent).toBe("Named users: 1"));
+    const afterGrant = within(screen.getByRole("form", { name: "Edit org-gateway" }));
+    expect((afterGrant.getByLabelText("Provider name") as HTMLInputElement).value).toBe("claude-draft");
   });
 
   it("shows the named-grant count and the granted users joined to their names", async () => {
@@ -1413,6 +1559,98 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
   it("warns that recipients cannot run while the key is missing or disabled", async () => {
     await renderPage([operator({ named_grant_count: 1, operator_key: { present: true, enabled: false } })]);
     expect(recipients().getByTestId("recipients-blocked-o1").textContent).toMatch(/cannot run on it until its key is set and enabled/);
+  });
+});
+
+// PRD #5028 M2: the Claude recipient checks above, mirrored on a Codex organization-key card.
+describe("AdminSharedProviders — Codex recipients (PRD #5028 M2)", () => {
+  const cx = () => within(screen.getByTestId("recipients-c1"));
+
+  it("says nobody has access yet on a fresh Codex definition, with the all-users switch off and usable", async () => {
+    await renderPage([codexOperator()]);
+    expect(cx().getByTestId("recipient-summary-c1").textContent).toBe("No recipients yet.");
+    const sw = cx().getByRole("switch", { name: "All users can use codex-org" }) as HTMLButtonElement;
+    expect(sw.getAttribute("aria-checked")).toBe("false");
+    expect(sw.disabled).toBe(false);
+  });
+
+  it("removes a granted Codex user through DELETE and says their runs stop at the next claim", async () => {
+    mockApi.adminListProviderGrants.mockResolvedValue(grantsPage(["u-ana"]));
+    mockApi.adminDeleteProviderGrant.mockResolvedValue(null);
+    await renderPage([codexOperator({ named_grant_count: 1 })]);
+    fireEvent.click(await cx().findByRole("button", { name: "Remove Ana Pop from codex-org" }));
+    await waitFor(() => expect(mockApi.adminDeleteProviderGrant).toHaveBeenCalledWith("c1", "u-ana"));
+    expect(await screen.findByText("Removed Ana Pop's named grant on codex-org. Their runs stop receiving the key at the next claim.")).toBeTruthy();
+  });
+
+  it("explains a Codex grant refused at the cap", async () => {
+    mockApi.adminPutProviderGrant.mockRejectedValue(conflict("provider_grant_cap_reached"));
+    await renderPage([codexOperator()]);
+    fireEvent.change(await cx().findByLabelText("Grant access to a user"), { target: { value: "u-bo" } });
+    fireEvent.click(cx().getByRole("button", { name: "Grant codex-org to the chosen user" }));
+    expect((await cx().findByRole("alert")).textContent).toMatch(/already has 10,000 named recipients, the limit\. Remove one first, or give access to all users/);
+    expect(mockApi.adminPutProviderGrant).toHaveBeenCalledExactlyOnceWith("c1", "u-bo");
+  });
+
+  it("keeps removal but no new grant on a retired Codex definition", async () => {
+    mockApi.adminListProviderGrants.mockResolvedValue(grantsPage(["u-ana"]));
+    await renderPage([codexOperator({ retired: true, named_grant_count: 1 })]);
+    expect(await cx().findByRole("button", { name: "Remove Ana Pop from codex-org" })).toBeTruthy();
+    expect(cx().getByRole("button", { name: "Revoke all recipients of codex-org" })).toBeTruthy();
+    expect(cx().getByText("Retired: no new grants. You can still remove recipients.")).toBeTruthy();
+    expect(cx().queryByLabelText("Grant access to a user")).toBeNull();
+    expect((cx().getByRole("switch", { name: "All users can use codex-org" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("warns that Codex recipients cannot run while the key is missing or disabled", async () => {
+    await renderPage([codexOperator({ named_grant_count: 1, operator_key: { present: true, enabled: false } })]);
+    expect(cx().getByTestId("recipients-blocked-c1").textContent).toBe(
+      "Recipients can see this definition but cannot run on it until its key is set and enabled.",
+    );
+  });
+
+  // Retire on a Codex organization key, in the server's terms: no new run, CI fix, judge or
+  // cross-check; runs already created and their inherited successors keep the key. The Claude card
+  // on the same page keeps its own wording, so the Codex copy is keyed to the engine.
+  it("explains a Codex organization-key retire in the server's terms, next to an unchanged Claude card", async () => {
+    mockApi.adminRetireSharedProvider.mockResolvedValue({ provider: codexOperator({ retired: true }) });
+    await renderPage([operator(), codexOperator({ selected_user_count: 2 })]);
+    const keeps = "runs already created, and the MR rework, task review and then-fix runs that continue them, keep the organization key";
+    expect(cx().getByTestId("stop-scope-c1").textContent).toBe(
+      `Disabling or deleting the key stops everyone at the next claim. Retire stops fresh use only: ${keeps}.`,
+    );
+    expect(screen.getByTestId("stop-scope-o1").textContent).toBe(
+      "Disabling or deleting the key stops everyone at the next claim. Retire stops fresh use only: runs already started keep the key.",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Retire codex-org" }));
+    const box = within(screen.getByRole("group", { name: "Confirm retiring codex-org" }));
+    expect(box.getByText(/^Retire codex-org\?/).textContent).toBe(
+      "Retire codex-org? No new run, CI fix, judge or cross-check can start on it, and nobody can newly select it. " +
+        "2 users keep it selected but cannot use it until they choose another source. This cannot be undone.",
+    );
+    expect(box.getByTestId("retire-effect-c1").textContent).toBe(
+      `Retire stops fresh use only: ${keeps} while their owner stays granted, the key stays unchanged and enabled, and the endpoint stays allowed. To stop everyone, disable or delete the key.`,
+    );
+    expect(box.queryByText(/staged|can no longer be edited or tested/)).toBeNull();
+    expect(document.activeElement).toBe(box.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(box.getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Retire org-gateway" }));
+    const claudeBox = within(screen.getByRole("group", { name: "Confirm retiring org-gateway" }));
+    expect(claudeBox.getByText(/^Retire org-gateway\?/).textContent).toBe(
+      "Retire org-gateway? No new run can start on it and nobody can newly select it. 0 users keep it selected but cannot use it " +
+        "until they choose another source; runs already started keep their binding. This cannot be undone.",
+    );
+    expect(claudeBox.getByTestId("retire-effect-o1").textContent).toBe(
+      "Retire stops fresh use only: runs already started keep the organization key. To stop everyone, disable or delete the key.",
+    );
+    fireEvent.click(claudeBox.getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Retire codex-org" }));
+    fireEvent.click(within(screen.getByRole("group", { name: "Confirm retiring codex-org" })).getByRole("button", { name: "Retire definition" }));
+    await waitFor(() => expect(mockApi.adminRetireSharedProvider).toHaveBeenCalledExactlyOnceWith("c1"));
+    expect(await screen.findByText("codex-org retired.")).toBeTruthy();
   });
 });
 

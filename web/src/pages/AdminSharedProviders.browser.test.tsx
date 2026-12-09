@@ -119,17 +119,18 @@ it("keeps the Codex edit form's focus order: name, then each Codex slot's model 
 
 // Issue #4540: an operator_key card (key controls, recipients with a long granted name, the
 // incident stop) and the organization-key create form (six disclosures, acknowledgment gate) at
-// phone width.
+// phone width. PRD #5028 M2: a Codex card carries the same recipient controls (picker, all-users
+// switch) as a Claude one.
 it.each(["claude", "codex"] as const)("keeps a %s organization-key card and its recipients inside 390px", async (engine) => {
   await page.viewport(390, 844);
   const mock = vi.mocked(api);
   const url = "https://gateway.example.com/a/very/long/path/that/must/wrap/inside/the/card/anthropic/v1";
-  const staged = engine === "codex";
+  const codex = engine === "codex";
   const userId = "a41e5331-dfb4-4948-afad-d283945fc229";
   const row: AdminSharedProvider = {
     id: "o1", name: "organization-gateway-with-a-rather-long-name", engine, retired: false, current_revision: 1,
-    protocol: staged ? "openai_responses" : "anthropic_messages", base_url: url, auth_style: "bearer",
-    model_map: staged ? { default: { model: "org-code" } } : { haiku: { model: "org-small" } },
+    protocol: codex ? "openai_responses" : "anthropic_messages", base_url: url, auth_style: "bearer",
+    model_map: codex ? { default: { model: "org-code" } } : { haiku: { model: "org-small" } },
     credential_mode: "operator_key", selected_user_count: 0, attached_key_count: 0, operator_all_users: false, named_grant_count: 1,
     operator_key: { present: true, enabled: true, set_at: "2026-11-20T10:00:00Z" },
   };
@@ -142,14 +143,13 @@ it.each(["claude", "codex"] as const)("keeps a %s organization-key card and its 
   const panel = await screen.findByTestId("operator-key-o1");
   const recipients = screen.getByTestId("recipients-o1");
   const access = within(recipients).getByTestId("access-notice-o1").textContent;
-  expect(access).toMatch(staged ? /staged for admin setup and Test/ : /No user can see or use this definition until you grant access/);
-  await within(recipients).findByRole("button", { name: `Remove ${staged ? userId : displayName} from ${row.name}` });
-  if (staged) {
-    expect(mock.listUsers).not.toHaveBeenCalled();
-    expect(within(recipients).queryByLabelText("Grant access to a user")).toBeNull();
-    expect((within(recipients).getByRole("switch", { name: `All-users flag for ${row.name}` }) as HTMLButtonElement).disabled).toBe(true);
-  } else {
-    expect(within(recipients).getByLabelText("Grant access to a user")).toBeTruthy();
+  expect(access).toMatch(/No user can see or use this definition until you grant access/);
+  await within(recipients).findByRole("button", { name: `Remove ${displayName} from ${row.name}` });
+  expect(within(recipients).getByLabelText("Grant access to a user")).toBeTruthy();
+  if (codex) {
+    expect(mock.listUsers).toHaveBeenCalledTimes(1);
+    expect((within(recipients).getByRole("switch", { name: `All users can use ${row.name}` }) as HTMLButtonElement).disabled).toBe(false);
+    expect(within(panel).getByTestId("test-effect-o1").textContent).toMatch(/Admin Test refuses redirects\.$/);
   }
   expect(within(recipients).getByRole("button", { name: `Revoke all recipients of ${row.name}` })).toBeTruthy();
   expect(recipients.scrollWidth).toBeLessThanOrEqual(recipients.clientWidth + 1);
@@ -195,7 +195,7 @@ it.each(["claude", "codex"] as const)("shows the %s organization-key shape advis
   expect(within(panel).getByTestId("key-shape-warning-o2").contains(status)).toBe(true);
   expect(status.textContent).toBe(
     engine === "codex"
-      ? `Cross-check key-shape warning for ${row.name}. This organization key contains a quote, backslash, comma, colon, bracket or brace. Replace it on this page with a key without those characters.`
+      ? `Up-to-date workers refuse cross-checks on ${row.name} with this organization key: it contains a quote, backslash, comma, colon, bracket or brace. Codex runs and the judge still use it. To use it for cross-check, replace the organization key on this page.`
       : `Up-to-date workers refuse cross-checks on ${row.name} with this organization key: it contains a quote, backslash, comma, colon, bracket or brace. Runs, the judge, jobs and chat still use it. To use it for cross-check, replace the organization key on this page.`,
   );
   expect(status.getBoundingClientRect().height).toBeGreaterThan(0);
@@ -220,7 +220,10 @@ it.each(["claude", "codex"] as const)("shows the six %s disclosures at 390px and
   const group = form.getByRole("group", { name: "Organization key disclosures" });
   expect(group.querySelectorAll("li").length).toBe(6);
   if (engine === "codex") {
-    expect(within(group).getByTestId("disclosure-redirect").textContent).toMatch(/beyond the allowlisted gateway.*Admin Test refuses redirects/);
+    expect(within(group).getByTestId("disclosure-redirect").textContent).toMatch(/^Granted users' Codex runs hold the key.*beyond the allowlisted gateway.*Admin Test refuses redirects/);
+    expect(within(group).getByTestId("disclosure-product-token").textContent).toBe("Delegated Codex jobs cannot use this key.");
+    expect(within(group).getByTestId("access-notice-new").textContent).toMatch(/^No user can see or use this definition until you grant access/);
+    expect(form.getByTestId("auth-advice").textContent).toMatch(/^Granted users' Codex runs send the organization key as a Bearer token\./);
   }
   expect(group.scrollWidth).toBeLessThanOrEqual(group.clientWidth + 1);
   const create = form.getByRole("button", { name: "Create shared provider" }) as HTMLButtonElement;

@@ -5,30 +5,25 @@
 //
 // The caller passes `name` already sanitized (sanitizeLabel): it is an untrusted provider name.
 // "user" is the Settings provider row; "organization" is the admin organization-key panel, whose
-// remedy is to replace the key on that same page. "staged-organization" describes the key shape
-// for a staged Codex definition whose Test can report the advisory before any recipient can use it.
+// remedy is to replace the key on that same page. The organization wording names what still uses
+// the key, which depends on the definition's engine: a Codex organization key (PRD #5028) reaches
+// Codex runs and the judge, never jobs or chat. `engine` only selects that wording; omitted, it is
+// the Claude one.
+
+import type { ProviderDTO } from "./apiTypes";
 
 export function keyShapeWarningText(
   value: unknown,
-  opts: { name: string; scope: "user" | "organization" | "staged-organization" },
+  opts: { name: string; scope: "user" | "organization"; engine?: ProviderDTO["engine"] },
 ): string | null {
   const { name } = opts;
-  if (opts.scope === "staged-organization") {
-    switch (value) {
-      case "structural_character":
-        return `Cross-check key-shape warning for ${name}. This organization key contains a quote, backslash, comma, colon, bracket or brace. Replace it on this page with a key without those characters.`;
-      case "number_only":
-        return `Cross-check key-shape warning for ${name}. This organization key is made only of number characters (digits, ., e, E, + or -). Replace it on this page with a key that also has other characters.`;
-      default:
-        return null;
-    }
-  }
   if (opts.scope === "organization") {
+    const uses = opts.engine === "codex" ? "Codex runs and the judge still use it." : "Runs, the judge, jobs and chat still use it.";
     switch (value) {
       case "structural_character":
-        return `Up-to-date workers refuse cross-checks on ${name} with this organization key: it contains a quote, backslash, comma, colon, bracket or brace. Runs, the judge, jobs and chat still use it. To use it for cross-check, replace the organization key on this page.`;
+        return `Up-to-date workers refuse cross-checks on ${name} with this organization key: it contains a quote, backslash, comma, colon, bracket or brace. ${uses} To use it for cross-check, replace the organization key on this page.`;
       case "number_only":
-        return `Up-to-date workers refuse cross-checks on ${name} with this organization key: it is made only of number characters (digits, ., e, E, + or -). Runs, the judge, jobs and chat still use it. To use it for cross-check, replace the organization key on this page.`;
+        return `Up-to-date workers refuse cross-checks on ${name} with this organization key: it is made only of number characters (digits, ., e, E, + or -). ${uses} To use it for cross-check, replace the organization key on this page.`;
       default:
         return null;
     }

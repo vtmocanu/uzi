@@ -13,8 +13,8 @@
 // Codex source (the definition's own engine) first show SharedProviderDisclosure: who
 // controls what, and where the key goes.
 //
-// Granted Claude organization-funded definitions (PRD #4540 R7, credential_mode "operator_key")
-// appear here. Staged Codex organization keys remain admin-only (PRD #5028 M1).
+// Granted organization-funded definitions (credential_mode "operator_key") of either engine appear
+// here (Claude: PRD #4540 R7; Codex: PRD #5028 M2), and select as their own engine's source.
 // The organization provides the key, so a recipient row has no
 // key action and no Test (the server answers 409 provider_key_managed_by_organization there); its
 // has_key / key_enabled describe the organization key, so a visible row can still be unusable, and

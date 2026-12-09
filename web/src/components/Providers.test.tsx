@@ -988,6 +988,37 @@ describe("Providers — organization-funded definitions (PRD #4540 R7)", () => {
     expect(cx.queryByText("Organization key")).toBeNull();
   });
 
+  // PRD #5028 M2: a granted Codex organization-funded definition is a recipient row like a Claude
+  // one, selected directly as the Codex source and never as the Claude source.
+  it("shows a granted Codex organization-funded row and selects it as the Codex source, with no key editing", async () => {
+    const codexOrg = org({ engine: "codex", protocol: "openai_responses", model_map: { default: { model: "org-code" } } });
+    mockApi.getMySettings.mockResolvedValue({ settings: { claude_provider_id: null, codex_provider_id: null } } as never);
+    mockApi.setCodexProviderSource.mockReset().mockResolvedValue({ codex_provider_id: "o1" });
+    await renderCard(list({ providers: [codexOrg] }));
+    const row = within(await screen.findByTestId("provider-o1"));
+    expect(row.getByText("Codex")).toBeTruthy();
+    expect(row.getByText("Organization key")).toBeTruthy();
+    expect(row.getByText("OpenAI Responses")).toBeTruthy();
+    expect(row.getByTestId("operator-note-o1").textContent).toBe("Managed by your admin; your organization provides the key.");
+    for (const name of KEY_AND_OWNER_ACTIONS) expect(row.queryByRole("button", { name })).toBeNull();
+    expect(row.queryByLabelText("Provider key")).toBeNull();
+    expect(row.queryByText("Latest test")).toBeNull();
+    expect(row.queryByText("Key enabled")).toBeNull();
+    expect(row.queryByRole("button", USE)).toBeNull();
+    const use = row.getByRole("button", { name: "Use as Codex source" }) as HTMLButtonElement;
+    expect(use.disabled).toBe(false);
+    mockApi.getMySettings.mockResolvedValue({ settings: { claude_provider_id: null, codex_provider_id: "o1" } } as never);
+    fireEvent.click(use);
+    expect(row.queryByRole("region", { name: "Before you use this provider" })).toBeNull();
+    await waitFor(() => expect(mockApi.setCodexProviderSource).toHaveBeenCalledWith("o1"));
+    expect(mockApi.setClaudeProviderSource).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByTestId("codex-source").textContent).toMatch(/Current Codex source: org-gateway \(organization key\)/));
+    expect(screen.getByTestId("claude-source").textContent).toMatch(/Current Claude source: Anthropic/);
+    expect(row.getByText("Codex source")).toBeTruthy();
+    expect(row.getByRole("button", { name: "Stop using Codex source" })).toBeTruthy();
+    for (const name of KEY_AND_OWNER_ACTIONS) expect(row.queryByRole("button", { name })).toBeNull();
+  });
+
   it("mentions organization-funded providers in the intro", async () => {
     await renderCard();
     expect(screen.getByText(/Some providers are funded by your organization, which provides the key, so you can use them without one\./)).toBeTruthy();
