@@ -8,8 +8,12 @@ export const EVAL_BASE_CEILINGS = {
   leaves: 65_536,
   /** Bytes of the `ls-tree -r -t -z` listing, directory records included. */
   listingBytes: 6 * 1024 * 1024,
-  /** Sum over base leaf paths of the blob size behind each path (a blob shared by two paths counts twice). */
-  blobBytes: 1024 * 1024 * 1024,
+  /**
+   * Sum over base leaf paths of the blob size behind each path (a blob shared by two paths counts twice).
+   * Measured (#5090): a cold grade of a tree at the leaf and listing ceilings took about 25 s at 512 MiB and
+   * about 34 s at 1 GiB, against a 30 s local budget for the 120 s reconstruction limit on a one-CPU worker.
+   */
+  blobBytes: 512 * 1024 * 1024,
 } as const;
 
 /** Largest single file the staging reader will hold in one Buffer. */
