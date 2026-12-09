@@ -606,6 +606,8 @@ test("a symlink that does not resolve inside the rebuilt tree is refused, a chai
     [{ dangling: "missing" }, /ENOENT/],
     [{ one: "two", two: "one" }, /ELOOP/],
     [{ here: ".", up: "here/.." }, /symlink escapes tree/],
+    // Resolves three levels above the tree root, not just to its parent.
+    [{ "a/b/d": "../..", "a/b/e": "d/../../.." }, /symlink escapes tree/],
   ];
   for (const [links, pattern] of refused) {
     await assert.rejects(run(links), (error: unknown) => {
