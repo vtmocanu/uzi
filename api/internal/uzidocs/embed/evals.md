@@ -99,7 +99,6 @@ Before a reviewer reads the proposed tree (see [Grading](#grading)), the worker 
 These limits are fixed and do not grow with the base:
 
 - Symlink targets shorter than 4,096 bytes.
-- Binary patch content: a binary-patch expansion check with a 128 MiB limit runs on the patch before the rebuild. A patch that check refuses closes the grade `artifact_mismatch` instead.
 - 120 seconds for each reconstruction and export.
 
 A pairwise comparison applies the same limits to the tree of each proposal. The export writes up to the base's file content plus 128 MiB into the worker's data volume at a time: a pairwise comparison rebuilds its two trees one after the other and removes the first before it rebuilds the second.
