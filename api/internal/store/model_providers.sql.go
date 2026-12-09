@@ -2486,10 +2486,12 @@ type SetUserProviderSourceRow struct {
 // that the caller may use, by the same R5 (a) predicate on both engines (the caller's own, a shared
 // per-user-key one or a granted organization-funded one; Codex joined the organization-funded term in
 // PRD #5028 M2). A definition of the other engine is
-// refused (no row). The composite foreign keys (users_claude_provider_fkey,
-// users_codex_provider_fkey) only limit a selection to the caller's own definition or an unowned shared one;
-// they cannot see a grant, so this statement's grant term is the only write-time check that refuses an
-// ungranted organization-funded definition (and the freeze re-reads the grant). Usability is
+// refused (no row). The scope checks and composite foreign keys together (users_claude_provider_scope_check
+// and users_claude_provider_fkey, users_codex_provider_scope_check and users_codex_provider_fkey, with
+// model_providers_scope_owner_check) only limit a selection to the caller's own definition or an unowned
+// shared one; no constraint can see a grant, so this statement's grant term is the only grant check inside
+// the write (the handler's GetVisibleProviderForUse pre-read is the primary refusal, and the freeze
+// re-reads the grant). Usability is
 // checked by the caller, which holds the user's secret-mutation lock.
 func (q *Queries) SetUserProviderSource(ctx context.Context, arg SetUserProviderSourceParams) (SetUserProviderSourceRow, error) {
 	row := q.db.QueryRow(ctx, setUserProviderSource, arg.Engine, arg.ProviderID, arg.ID)
