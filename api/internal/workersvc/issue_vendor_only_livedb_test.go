@@ -2,9 +2,11 @@ package workersvc
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -64,6 +66,18 @@ func TestNamedIssueProviderCommitAndAutoReworkLiveDB(t *testing.T) {
 		var count int
 		if err := fx.env.pool.QueryRow(fx.env.ctx, `SELECT count(*) FROM runs WHERE id=$1`, run.ID).Scan(&count); err != nil || count != 0 {
 			t.Fatalf("uncommitted run count=%d error=%v", count, err)
+		}
+		var writerLock bool
+		err := fx.env.pool.QueryRow(fx.env.ctx, `SELECT pg_try_advisory_xact_lock($1, $2)`,
+			store.SecretMutationLockClass, store.SecretMutationLockObjID(fx.userID)).Scan(&writerLock)
+		if err != nil || writerLock {
+			t.Fatalf("key writer lock acquired=%t error=%v while freeze was in flight", writerLock, err)
+		}
+		var lockedID uuid.UUID
+		err = fx.env.pool.QueryRow(fx.env.ctx, `SELECT id FROM model_providers WHERE id=$1 FOR NO KEY UPDATE NOWAIT`, fx.provider).Scan(&lockedID)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+			t.Fatalf("definition writer did not conflict with the freeze: %v", err)
 		}
 		fx.wantBound(run, 1, fx.keyRev())
 	}

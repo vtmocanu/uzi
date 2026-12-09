@@ -33,45 +33,58 @@ func (q *Queries) DeleteUserTemplateAllocations(ctx context.Context, userID pgty
 }
 
 const hasUnmappedClaimAgentTemplate = `-- name: HasUnmappedClaimAgentTemplate :one
-SELECT EXISTS (
-    SELECT 1 FROM agent_templates t
-    LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = $1
+WITH chosen AS MATERIALIZED (
+    SELECT m.model FROM agent_templates t
+    LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = $4
     LEFT JOIN agent_template_allocations g ON g.template_id = t.id AND g.user_id IS NULL
-    CROSS JOIN LATERAL (SELECT btrim(t.model, $2::text) AS model) m
-    WHERE (t.scope IN ('builtin', 'global') OR (t.scope = 'user' AND t.user_id = $1))
+    CROSS JOIN LATERAL (SELECT btrim(t.model, $5::text) AS model) m
+    WHERE (t.scope IN ('builtin', 'global') OR (t.scope = 'user' AND t.user_id = $4))
       AND CASE WHEN uo.template_id IS NOT NULL THEN uo.enabled ELSE COALESCE(g.enabled, false) END
       AND NOT (t.scope = 'user' AND EXISTS (
           SELECT 1 FROM agent_templates s WHERE s.scope <> 'user' AND s.name = t.name
       ))
       AND m.model <> ''
-      AND NOT CASE WHEN m.model = ANY($3::text[])
-          THEN m.model = ANY($4::text[])
-          ELSE m.model = ANY($5::text[])
-      END
-)::boolean
+    LIMIT 257
+)
+SELECT
+    (SELECT count(*) > 256 FROM chosen)::boolean AS roster_overflow,
+    EXISTS (
+        SELECT 1 FROM chosen
+        WHERE NOT CASE WHEN model = ANY($1::text[])
+            THEN model = ANY($2::text[])
+            ELSE model = ANY($3::text[])
+        END
+    )::boolean AS unmapped
 `
 
 type HasUnmappedClaimAgentTemplateParams struct {
-	UserID        pgtype.UUID `json:"user_id"`
-	Whitespace    string      `json:"whitespace"`
 	Aliases       []string    `json:"aliases"`
 	MappedAliases []string    `json:"mapped_aliases"`
 	MappedTargets []string    `json:"mapped_targets"`
+	UserID        pgtype.UUID `json:"user_id"`
+	Whitespace    string      `json:"whitespace"`
+}
+
+type HasUnmappedClaimAgentTemplateRow struct {
+	RosterOverflow bool `json:"roster_overflow"`
+	Unmapped       bool `json:"unmapped"`
 }
 
 // Same visibility, allocation, and shared-name precedence as ListClaimAgentTemplates.
 // A preview needs only the existence of a template whose model would fail the map.
-func (q *Queries) HasUnmappedClaimAgentTemplate(ctx context.Context, arg HasUnmappedClaimAgentTemplateParams) (bool, error) {
+// Read one extra active, independently model-pinned template to detect overflow.
+// A preview only certifies a candidate when it considered the complete applicable roster.
+func (q *Queries) HasUnmappedClaimAgentTemplate(ctx context.Context, arg HasUnmappedClaimAgentTemplateParams) (HasUnmappedClaimAgentTemplateRow, error) {
 	row := q.db.QueryRow(ctx, hasUnmappedClaimAgentTemplate,
-		arg.UserID,
-		arg.Whitespace,
 		arg.Aliases,
 		arg.MappedAliases,
 		arg.MappedTargets,
+		arg.UserID,
+		arg.Whitespace,
 	)
-	var column_1 bool
-	err := row.Scan(&column_1)
-	return column_1, err
+	var i HasUnmappedClaimAgentTemplateRow
+	err := row.Scan(&i.RosterOverflow, &i.Unmapped)
+	return i, err
 }
 
 const insertSharedTemplateAllocation = `-- name: InsertSharedTemplateAllocation :exec

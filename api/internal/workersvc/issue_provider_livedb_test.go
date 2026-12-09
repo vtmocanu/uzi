@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
+
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -99,5 +102,91 @@ func TestIssueProviderPreviewRejectsUnmappedAllocatedTemplateLiveDB(t *testing.T
 	fx.template("unmapped-provider-preview", "fable", "")
 	if out := preview(); len(out.Candidates) != 0 {
 		t.Fatalf("unmapped template: candidates = %+v", out.Candidates)
+	}
+}
+
+func TestNamedSharedCodexIssueProviderLiveDB(t *testing.T) {
+	fx := newProvFix(t)
+	ctx := fx.env.ctx
+	q := fx.env.q
+	name := "named-shared-" + uuid.NewString()
+	provider, err := q.InsertSharedModelProvider(ctx, store.InsertSharedModelProviderParams{Name: name, Engine: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = q.InsertModelProviderRevision(ctx, store.InsertModelProviderRevisionParams{
+		ProviderID: provider.ID, Revision: 1, Protocol: "openai_responses",
+		BaseUrl: pvBase, AuthStyle: "bearer", ModelMap: []byte(`{"default":{"model":"gateway"}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := q.InsertProviderKeySecret(ctx, store.InsertProviderKeySecretParams{
+		UserID: fx.userID, ProviderID: pgtype.UUID{Bytes: provider.ID, Valid: true},
+		Label: name, Ciphertext: []byte("synthetic"), SealedWith: "master",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.provider, fx.key = provider.ID, key.ID
+	t.Cleanup(func() {
+		fx.env.exec(`DELETE FROM model_providers WHERE id=$1`, provider.ID)
+	})
+	private, err := q.InsertModelProvider(ctx, store.InsertModelProviderParams{OwnerUserID: fx.userID, Name: name, Engine: "claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.InsertModelProviderRevision(ctx, store.InsertModelProviderRevisionParams{
+		ProviderID: private.ID, Revision: 1, Protocol: "anthropic_messages",
+		BaseUrl: pvBase, AuthStyle: "bearer", ModelMap: []byte(pvDefaultMap),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	create := func(choice string) (store.Run, error) {
+		fx.iid++
+		seedEligibleIssue(t, fx.env, fx.repoID, fx.iid)
+		return fx.svc.CreateRun(ctx, fx.userID, fx.repoID, fx.iid, "shared codex issue", nil, nil, false, nil, nil, nil, nil, nil, nil, &choice)
+	}
+	if _, err := create(name); !errors.Is(err, ErrIssueProviderAmbiguous) || fx.runCount() != 0 {
+		t.Fatalf("ambiguous create: %v, runs=%d", err, fx.runCount())
+	}
+	run, err := create(provider.ID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Harness != "codex" || run.ProviderChoice.String != "named" || !run.ModelProviderKeySecretID.Valid || uuid.UUID(run.ModelProviderKeySecretID.Bytes) != key.ID {
+		t.Fatalf("wrong shared Codex binding: harness=%s binding=%+v", run.Harness, bindingOfRun(run))
+	}
+}
+
+func TestIssueProviderPreviewRejectsOversizeRosterLiveDB(t *testing.T) {
+	fx := newProvFix(t)
+	fx.addProvider(pvDefaultMap, false)
+	fx.iid++
+	seedEligibleIssue(t, fx.env, fx.repoID, fx.iid)
+	seed := func(start, end int) {
+		fx.env.exec(`WITH made AS (
+			INSERT INTO agent_templates(name,description,prompt_body,scope,user_id,model)
+			SELECT 'provider-preview-bound-' || n, 'd', 'body', 'user', $1,'opus'
+			FROM generate_series($2::integer,$3::integer) n RETURNING id
+		) INSERT INTO agent_template_allocations(template_id,user_id,enabled)
+		SELECT id,$1,true FROM made`, fx.userID, start, end)
+	}
+	choice := fx.provider.String()
+	preview := func() IssueProviderPreview {
+		t.Helper()
+		out, err := fx.svc.PreviewIssueProviders(fx.env.ctx, fx.userID, fx.repoID, fx.iid, nil, &choice, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	seed(1, 256)
+	if out := preview(); len(out.Candidates) != 1 || out.Selected == nil || out.Refusal != nil {
+		t.Fatalf("supported roster gave %+v", out)
+	}
+	seed(257, 257)
+	if out := preview(); len(out.Candidates) != 0 || out.Selected != nil || !errors.Is(out.Refusal, ErrIssueProviderPreviewRosterTooLarge) {
+		t.Fatalf("oversize roster gave %+v", out)
 	}
 }

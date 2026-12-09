@@ -145,6 +145,9 @@ func TestNeverEnabledRepoRefusedBeforeForgeCallLiveDB(t *testing.T) {
 		call func(w http.ResponseWriter)
 	}{
 		{"GetBoard", func(w http.ResponseWriter) { f.h.GetBoard(w, f.request(http.MethodGet, nil, repoParam)) }},
+		{"StartPreview", func(w http.ResponseWriter) {
+			f.h.PreviewStartSettings(w, f.request(http.MethodPost, map[string]any{"repo_id": f.repoID, "issue_iid": 5}, nil))
+		}},
 		{"SyncRepo", func(w http.ResponseWriter) { f.h.SyncRepo(w, f.request(http.MethodPost, nil, repoParam)) }},
 		{"CreateIssue", func(w http.ResponseWriter) {
 			f.h.CreateIssue(w, f.request(http.MethodPost, map[string]string{"title": "t", "description": "d"}, repoParam))

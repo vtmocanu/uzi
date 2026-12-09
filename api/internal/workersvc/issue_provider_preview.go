@@ -16,6 +16,8 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
+var ErrIssueProviderPreviewRosterTooLarge = errors.New("provider_preview_roster_too_large")
+
 type IssueProviderCandidate struct {
 	ID     uuid.UUID
 	Name   string
@@ -42,6 +44,9 @@ func (s *Service) PreviewIssueProviders(ctx context.Context, userID, repoID uuid
 		return out, ErrRepoNotFound
 	}
 	if err != nil {
+		return out, err
+	}
+	if err := store.RefuseNeverEnabled(repo.AwaitingFirstEnable, repo.IssueSourceLocked); err != nil {
 		return out, err
 	}
 	if _, err := q.GetIssueByIID(ctx, store.GetIssueByIIDParams{RepoID: repoID, ForgeIssueIid: iid}); err != nil {
@@ -123,7 +128,7 @@ func issueProviderPreviewRefused(err error) bool {
 		errors.Is(err, ErrIssueProviderModeUnsupported) || errors.Is(err, ErrIssueProviderHarnessConflict) ||
 		errors.Is(err, ErrHarnessLabelInvalid) || errors.Is(err, ErrHarnessLabelConflict) ||
 		errors.Is(err, ErrCredentialOverrideProviderSource) || errors.Is(err, ErrProviderSourceUnusable) ||
-		errors.Is(err, ErrProviderModelUnmapped) || errors.As(err, &incompatible)
+		errors.Is(err, ErrProviderModelUnmapped) || errors.Is(err, ErrIssueProviderPreviewRosterTooLarge) || errors.As(err, &incompatible)
 }
 
 func (s *Service) checkIssueProviderCandidate(ctx context.Context, q *store.Queries, userID uuid.UUID, row store.GetVisibleProviderForUseRow, model *string) error {
@@ -151,14 +156,17 @@ func hasUnmappedPreviewTemplate(ctx context.Context, q *store.Queries, userID uu
 	}
 	// Match the Unicode whitespace trimmed by strings.TrimSpace in modelMapped.
 	const whitespace = " \t\n\v\f\r\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
-	unmapped, err := q.HasUnmappedClaimAgentTemplate(ctx, store.HasUnmappedClaimAgentTemplateParams{
+	check, err := q.HasUnmappedClaimAgentTemplate(ctx, store.HasUnmappedClaimAgentTemplateParams{
 		UserID: pgconv.UUID(userID), Aliases: providers.ModelAliases, MappedAliases: aliases,
 		MappedTargets: targets, Whitespace: whitespace,
 	})
 	if err != nil {
 		return fmt.Errorf("provider model preview: templates: %w", err)
 	}
-	if unmapped {
+	if check.RosterOverflow {
+		return ErrIssueProviderPreviewRosterTooLarge
+	}
+	if check.Unmapped {
 		return ErrProviderModelUnmapped
 	}
 	return nil

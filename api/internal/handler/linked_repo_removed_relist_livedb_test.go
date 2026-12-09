@@ -62,6 +62,7 @@ func TestRemovedLinkedRepoStaysSourceLockedAfterRelistLiveDB(t *testing.T) {
 		body any
 	}{
 		{"issue detail", f.h.GetIssueDetail, nil},
+		{"start preview", f.h.PreviewStartSettings, map[string]any{"repo_id": f.repo, "issue_iid": 5}},
 		{"board", f.h.GetBoard, nil},
 		{"sync", f.h.SyncRepo, nil},
 		{"configure columns", f.h.ConfigureColumns, map[string]any{"columns": []map[string]string{{"label_name": "x"}}}},

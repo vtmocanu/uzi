@@ -75,8 +75,10 @@ ON CONFLICT DO NOTHING;
 -- name: HasUnmappedClaimAgentTemplate :one
 -- Same visibility, allocation, and shared-name precedence as ListClaimAgentTemplates.
 -- A preview needs only the existence of a template whose model would fail the map.
-SELECT EXISTS (
-    SELECT 1 FROM agent_templates t
+-- Read one extra active, independently model-pinned template to detect overflow.
+-- A preview only certifies a candidate when it considered the complete applicable roster.
+WITH chosen AS MATERIALIZED (
+    SELECT m.model FROM agent_templates t
     LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = sqlc.arg(user_id)
     LEFT JOIN agent_template_allocations g ON g.template_id = t.id AND g.user_id IS NULL
     CROSS JOIN LATERAL (SELECT btrim(t.model, sqlc.arg(whitespace)::text) AS model) m
@@ -86,8 +88,14 @@ SELECT EXISTS (
           SELECT 1 FROM agent_templates s WHERE s.scope <> 'user' AND s.name = t.name
       ))
       AND m.model <> ''
-      AND NOT CASE WHEN m.model = ANY(sqlc.arg(aliases)::text[])
-          THEN m.model = ANY(sqlc.arg(mapped_aliases)::text[])
-          ELSE m.model = ANY(sqlc.arg(mapped_targets)::text[])
-      END
-)::boolean;
+    LIMIT 257
+)
+SELECT
+    (SELECT count(*) > 256 FROM chosen)::boolean AS roster_overflow,
+    EXISTS (
+        SELECT 1 FROM chosen
+        WHERE NOT CASE WHEN model = ANY(sqlc.arg(aliases)::text[])
+            THEN model = ANY(sqlc.arg(mapped_aliases)::text[])
+            ELSE model = ANY(sqlc.arg(mapped_targets)::text[])
+        END
+    )::boolean AS unmapped;

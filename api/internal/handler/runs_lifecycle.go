@@ -412,7 +412,7 @@ func (h *Handler) writeStartRunError(w http.ResponseWriter, r *http.Request, err
 	case errors.Is(err, workersvc.ErrIssueProviderModeUnsupported):
 		httpx.ErrorReason(w, http.StatusConflict, "this provider uses an operator key", err.Error())
 	case errors.Is(err, workersvc.ErrIssueProviderTokenConflict):
-		httpx.ErrorReason(w, http.StatusUnprocessableEntity, "a vendor token cannot be used with a chosen provider", "credential_override_provider_source")
+		httpx.ErrorReason(w, http.StatusConflict, "a vendor token cannot be used with a chosen provider", "credential_override_provider_source")
 	case errors.Is(err, workersvc.ErrIssueProviderHarnessConflict):
 		httpx.ErrorReason(w, http.StatusConflict, "the provider engine conflicts with the requested harness", err.Error())
 	case errors.Is(err, workersvc.ErrHarnessLabelInvalid):

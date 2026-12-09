@@ -50,7 +50,7 @@ func TestIssueProviderOpaqueAndSpecificRefusalsLiveDB(t *testing.T) {
 		}
 	}
 	assertRefusal(`,"harness":"codex"`, "provider_harness_conflict", http.StatusConflict)
-	assertRefusal(`,"credential_override":{"mode":"default"}`, "credential_override_provider_source", http.StatusUnprocessableEntity)
+	assertRefusal(`,"credential_override":{"mode":"default"}`, "credential_override_provider_source", http.StatusConflict)
 	cliMustExec(t, f.pool, `UPDATE model_providers SET retired_at=now() WHERE id=$1`, chosen)
 	assertRefusal("", "provider_source_unusable", http.StatusConflict)
 	if rows := f.runRows(ctx, t, repo); len(rows) != 0 {
