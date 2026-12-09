@@ -243,7 +243,7 @@ func (s *Service) fenceGradeProviderDelivery(ctx context.Context, worker store.W
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(current.ProtocolCapabilities, capability.EvalGradeV1) || !workerSupportsProvider(current, run.Harness, run.Kind, run.EgressProfileID.Valid) {
+	if !slices.Contains(current.ProtocolCapabilities, capability.EvalGradeV1) || !workerSupportsRunProvider(current, run, run.EgressProfileID.Valid) {
 		return ErrProviderLaneUnsupported
 	}
 	locked, err := q.GetRunByIDForUpdate(ctx, run.ID)

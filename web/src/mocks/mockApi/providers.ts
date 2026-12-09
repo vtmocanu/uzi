@@ -16,15 +16,16 @@
 // named grants. The admin routes mirror the server: default-deny (no recipients), idempotent grant
 // PUT and DELETE (a PUT of an existing grant is accepted even at the cap), a 404 user_not_found for
 // a user not on the roster, a 409 provider_grant_cap_reached for a new grant at the cap, a 409
-// provider_not_operator_key for a per-user definition. Staged Codex definitions allow cleanup
-// but refuse named grant PUT and all-users enablement (PRD #5028 M1).
+// provider_not_operator_key for a per-user definition. Both engines take grants alike (Codex: PRD
+// #5028 M2).
 //
-// Recipient side (PRD #4540 R7): the demo user's list also carries every Claude operator definition
-// they are granted (all users, or a named grant), retired or keyless included, with has_key / key_enabled
-// projecting the organization key and probe null. The four user key and Test routes answer 409
-// provider_key_managed_by_organization for a granted definition and the unknown-id 404 otherwise.
-// Selecting one as the Claude source applies the usual usability check; an ungranted one is a 404.
-// A revocation keeps the stored selection, which then drops out of the list like a deleted one.
+// Recipient side (PRD #4540 R7, Codex in PRD #5028 M2): the demo user's list also carries every
+// operator definition of either engine they are granted (all users, or a named grant), retired or
+// keyless included, with has_key / key_enabled projecting the organization key and probe null. The
+// four user key and Test routes answer 409 provider_key_managed_by_organization for a granted
+// definition and the unknown-id 404 otherwise. Selecting one as the source of its own engine applies
+// the usual usability check; an ungranted one, or one of the other engine, is a 404. A revocation
+// keeps the stored selection, which then drops out of the list like a deleted one.
 
 import type {
   AdminSharedProvider,
@@ -109,8 +110,6 @@ function failPlain(status: number, message: string): never {
 }
 
 function granted(o: MockOperatorProvider): boolean {
-  // A staged Codex definition stays opaque even if its grant state was seeded.
-  if (o.def.engine !== "claude") return false;
   const r = recipientsOf(o.def.id);
   return r.allUsers || r.grants.has(requireSession().id);
 }
@@ -195,12 +194,6 @@ function operatorFor(id: string): MockOperatorProvider {
   if (o) return o;
   shared(id);
   return fail(409, "provider_not_operator_key", "the definition is not organization-funded: recipients attach their own key to it");
-}
-
-function refuseStagedRecipients(o: MockOperatorProvider): void {
-  if (o.def.engine === "codex") {
-    fail(409, "codex_operator_grants_unavailable", "organization-funded Codex providers cannot grant recipient access yet");
-  }
 }
 
 function operatorView(o: MockOperatorProvider): AdminSharedProvider {
@@ -393,9 +386,9 @@ export const providersApi = {
       codexProviderId = null;
       return delay({ codex_provider_id: null });
     }
-    // Staged organization-funded definitions cannot be selected as a Codex source.
-    if (findOperator(providerId)) notFound();
-    const p = find(providerId);
+    const op = findOperator(providerId);
+    // An organization-funded definition is selectable only by a recipient (else the unknown-id 404).
+    const p = op ? (granted(op) ? recipientView(op) : notFound()) : find(providerId);
     if (p.engine !== "codex") fail(404, "provider_not_found", "provider not found");
     const why = p.retired
       ? "the provider is retired"
@@ -604,7 +597,7 @@ export const providersApi = {
   },
   adminPutProviderGrant: async (id: string, userId: string) => {
     requireAdmin();
-    refuseStagedRecipients(operatorFor(id));
+    operatorFor(id);
     if (!users.some((u) => u.id === userId)) fail(404, "user_not_found", "user not found");
     const r = recipientsOf(id);
     if (!r.grants.has(userId)) {
@@ -624,8 +617,7 @@ export const providersApi = {
   },
   adminSetProviderAllUsers: async (id: string, enabled: boolean) => {
     requireAdmin();
-    const o = operatorFor(id);
-    if (enabled) refuseStagedRecipients(o);
+    operatorFor(id);
     recipientsOf(id).allUsers = enabled;
     return delay(null);
   },

@@ -96,9 +96,19 @@ FOR SHARE OF p;
 -- revoker's and the editor's FOR NO KEY UPDATE. It reads by IDENTITY, with no grant term: the caller's
 -- selected provider id and scope pair for the frozen engine (Claude: claude_provider_id and
 -- claude_provider_scope_id; Codex: codex_provider_id and codex_provider_scope_id), the engine checked, each
--- matched to id and scope_owner_id. The Codex part admits per-user keys only; Codex operator definitions are
--- staged for admins only. A locking statement's own predicate is evaluated on its pre-wait snapshot, so the grant and
--- key facts are NOT decided here: the caller re-reads them in a SEPARATE statement once the lock is held
+-- matched to id and scope_owner_id. It is identity-only for BOTH engines (PRD #5028 M2): there is no
+-- ownership or mode term, because the selection's scope pair already bounds what it can name. For Codex,
+-- users_codex_provider_scope_check (migration 00538, validated in 00541) limits codex_provider_scope_id to
+-- the user's own id or the nil UUID, users_codex_provider_fkey (re-created in 00538, validated in 00541)
+-- maps (codex_provider_scope_id, codex_provider_id) to model_providers (scope_owner_id, id), and
+-- scope_owner_id is COALESCE(owner_user_id, nil UUID) (model_providers_scope_owner_check, 00524, validated in
+-- 00525), so the pair can only name the user's own
+-- definition or a shared one with no owner (a per-user-key or an organization-funded definition). Claude has
+-- the same chain through users_claude_provider_scope_check and users_claude_provider_fkey (00528, validated in
+-- 00530). A locking statement's own predicate is
+-- evaluated on its pre-wait snapshot, and whether the caller may USE a shared or organization-funded
+-- definition is a grant and key fact, so neither is decided here: the caller re-reads them in a SEPARATE
+-- statement once the lock is held
 -- (GetUserProviderSource, which reads not_granted for a denied operator selection). Locking by identity
 -- is what lets a revoke that committed before this statement still take the lock and then be refused
 -- as not_granted, instead of reading as a missing definition. The eval candidate's organization-funded
@@ -108,7 +118,6 @@ FROM users u
 JOIN model_providers p ON p.engine = @engine
  AND p.id = CASE @engine::text WHEN 'claude' THEN u.claude_provider_id WHEN 'codex' THEN u.codex_provider_id END
  AND p.scope_owner_id = CASE @engine::text WHEN 'claude' THEN u.claude_provider_scope_id WHEN 'codex' THEN u.codex_provider_scope_id END
- AND (@engine::text = 'claude' OR p.owner_user_id = u.id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
 WHERE u.id = @user_id::uuid
 FOR SHARE OF p;
 
@@ -164,7 +173,7 @@ SELECT r.id AS run_id, p.name
 FROM runs r
 JOIN model_providers p ON p.id = r.model_provider_id
  AND (p.owner_user_id = r.user_id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
-       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND p.engine = 'claude' AND (p.operator_all_users
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
            OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = r.user_id))))
 WHERE r.id = ANY(@run_ids::uuid[]);
 
@@ -332,16 +341,17 @@ WHERE p.id = @provider_id AND p.owner_user_id IS NULL AND p.credential_mode = 'o
 
 -- name: GetUserProviderSource :one
 -- The caller's selected source for one engine with everything run creation needs to judge it usable
--- in ONE read: the setting, the provider, its CURRENT revision and the key. The Claude arm resolves the
+-- in ONE read: the setting, the provider, its CURRENT revision and the key. Each arm resolves the
 -- caller's own definition, a shared per-user-key one, or an organization-funded one the caller is
--- currently granted (PRD #4540 D15; the same R5 (a) predicate, a Claude-only mode) of that engine
--- (p.engine = @engine). For an organization-funded definition the key facts come from the custody row
--- (identity, revision and enablement only, never the ciphertext) and the caller's user_secrets join is
--- empty. When the selected definition is organization-funded and the caller is NOT granted, p is NULL,
--- so every metadata and key column is NULL, and not_granted is true (the second join d reads no
+-- currently granted (PRD #4540 D15; the same R5 (a) predicate) of that engine (p.engine = @engine). The
+-- Claude arm reads claude_provider_id and claude_provider_scope_id, the Codex arm codex_provider_id and
+-- codex_provider_scope_id (PRD #5028 M2), and the two are otherwise identical. For an organization-funded
+-- definition the key facts come from the custody row (identity, revision and enablement only, never the
+-- ciphertext) and the caller's user_secrets join is empty, so an organization definition never resolves a
+-- personal key. When the selected definition is organization-funded and the caller is NOT granted, p is
+-- NULL, so every metadata and key column is NULL, and not_granted is true (the second join d reads no
 -- column of the definition). provider_id is always the users row's own setting, so a denied selection
--- still reads as selected. The Codex arm keeps the per-user-key rule and projects NULL for the
--- organization-funded columns. The per-user key join is always the caller's own (k.user_id = u.id), so a
+-- still reads as selected. The per-user key join is always the caller's own (k.user_id = u.id), so a
 -- shared definition never resolves another user's key. A NULL setting returns a row whose provider columns
 -- are all NULL (no rows only for an unknown user). Plain read: the freeze takes LockSecretMutationShared
 -- and then LockSelectedProviderForFreeze around its own re-read. Each arm also binds the selection's scope pair
@@ -373,14 +383,20 @@ SELECT u.codex_provider_id AS provider_id,
        r.base_url, r.auth_style, r.model_map,
        k.id AS key_secret_id, k.kind AS key_kind, k.provider_id AS key_provider_id,
        k.disabled_at AS key_disabled_at, k.enablement_rev AS key_enablement_rev,
-       NULL::text AS credential_mode,
-       false AS not_granted,
-       NULL::uuid AS operator_key_id, NULL::bigint AS operator_key_rev, NULL::timestamptz AS operator_key_disabled_at
+       p.credential_mode AS credential_mode,
+       (d.id IS NOT NULL)::boolean AS not_granted,
+       cust.id AS operator_key_id, cust.key_rev AS operator_key_rev, cust.disabled_at AS operator_key_disabled_at
 FROM users u
 LEFT JOIN model_providers p ON p.id = u.codex_provider_id AND p.scope_owner_id = u.codex_provider_scope_id
- AND (p.owner_user_id = u.id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')) AND p.engine = @engine
+ AND (p.owner_user_id = u.id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
+           OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = u.id)))) AND p.engine = @engine
+LEFT JOIN model_providers d ON d.id = u.codex_provider_id AND d.scope_owner_id = u.codex_provider_scope_id AND p.id IS NULL
+ AND d.owner_user_id IS NULL AND d.credential_mode = 'operator_key' AND d.engine = @engine
 LEFT JOIN model_provider_revisions r ON r.provider_id = p.id AND r.revision = p.current_revision
-LEFT JOIN user_secrets k ON k.user_id = u.id AND k.provider_id = p.id AND k.kind = CASE p.engine WHEN 'claude' THEN 'anthropic_compatible_key' WHEN 'codex' THEN 'openai_compatible_key' END
+LEFT JOIN user_secrets k ON k.user_id = u.id AND k.provider_id = p.id AND p.credential_mode IS DISTINCT FROM 'operator_key'
+ AND k.kind = CASE p.engine WHEN 'claude' THEN 'anthropic_compatible_key' WHEN 'codex' THEN 'openai_compatible_key' END
+LEFT JOIN model_provider_operator_keys cust ON cust.provider_id = p.id AND p.credential_mode = 'operator_key'
 WHERE u.id = @id AND @engine::text = 'codex';
 
 
@@ -399,11 +415,15 @@ SELECT judge_anthropic_bind_mode, judge_anthropic_secret_id, claude_provider_id,
 -- a shared per-user-key one, or an organization-funded one the caller is granted: PRD #4540 R5 (a)) and writes claude_provider_scope_id from that definition in the same
 -- statement (NULL when clearing); the Codex branch likewise writes codex_provider_scope_id from the
 -- definition and never touches the Claude scope. Each branch accepts a definition of its own engine
--- that the caller may use: the Claude branch the caller's own, a shared per-user-key one or a granted
--- organization-funded one (the R5 (a) predicate above), the Codex branch only the caller's own or a shared
--- per-user-key one (Codex operator definitions are admin-only in PRD #5028 M1). A definition of the other engine is
--- refused (no row). The composite foreign keys (users_claude_provider_fkey,
--- users_codex_provider_fkey) independently reject a definition the caller may not use. Usability is
+-- that the caller may use, by the same R5 (a) predicate on both engines (the caller's own, a shared
+-- per-user-key one or a granted organization-funded one; Codex joined the organization-funded term in
+-- PRD #5028 M2). A definition of the other engine is
+-- refused (no row). The scope checks and composite foreign keys together (users_claude_provider_scope_check
+-- and users_claude_provider_fkey, users_codex_provider_scope_check and users_codex_provider_fkey, with
+-- model_providers_scope_owner_check) only limit a selection to the caller's own definition or an unowned
+-- shared one; no constraint can see a grant, so this statement's grant term is the only grant check inside
+-- the write (the handler's GetVisibleProviderForUse pre-read is the primary refusal, and the freeze
+-- re-reads the grant). Usability is
 -- checked by the caller, which holds the user's secret-mutation lock.
 UPDATE users u
 SET claude_provider_id = CASE WHEN @engine::text = 'claude' THEN sqlc.narg('provider_id')::uuid ELSE claude_provider_id END,
@@ -424,7 +444,9 @@ WHERE u.id = @id AND @engine::text IN ('claude', 'codex')
               AND p.engine = 'claude'))
        OR (@engine::text = 'codex' AND EXISTS (
             SELECT 1 FROM model_providers p WHERE p.id = sqlc.narg('provider_id')::uuid
-              AND (p.owner_user_id = u.id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+              AND (p.owner_user_id = u.id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
+           OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = u.id))))
               AND p.engine = 'codex')))
 RETURNING claude_provider_id, codex_provider_id;
 
@@ -452,7 +474,7 @@ LEFT JOIN user_secrets k ON k.user_id = @user_id::uuid AND k.provider_id = p.id 
 LEFT JOIN model_provider_key_test_results t ON t.provider_id = p.id AND t.user_id = @user_id::uuid
      AND t.revision = p.current_revision AND t.key_secret_id = k.id AND t.key_enablement_rev = k.enablement_rev
 WHERE (p.owner_user_id = @user_id::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
-       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND p.engine = 'claude' AND (p.operator_all_users
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
            OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid))))
 ORDER BY lower(p.name), p.id;
 
@@ -476,7 +498,7 @@ LEFT JOIN model_provider_key_test_results t ON t.provider_id = p.id AND t.user_i
      AND t.revision = p.current_revision AND t.key_secret_id = k.id AND t.key_enablement_rev = k.enablement_rev
 WHERE p.id = @id
   AND (p.owner_user_id = @user_id::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
-       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND p.engine = 'claude' AND (p.operator_all_users
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
            OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid))));
 
 -- name: LockProviderForSelect :one
@@ -490,7 +512,7 @@ WHERE p.id = @id
 SELECT p.id, p.current_revision, p.retired_at FROM model_providers p
 WHERE p.id = @id
   AND (p.owner_user_id = @user_id::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
-       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND p.engine = 'claude' AND (p.operator_all_users
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
            OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid))))
 FOR SHARE OF p;
 

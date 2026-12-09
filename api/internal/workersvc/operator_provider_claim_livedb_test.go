@@ -39,22 +39,48 @@ type opClaim struct {
 
 func newOpClaim(t *testing.T) *opClaim {
 	t.Helper()
+	return newOpClaimFor(t, harnessClaude)
+}
+
+// newOpClaimFor is newOpClaim for either engine. A Codex fixture is newCodexOpClaim (the owner selects the
+// organization-funded Codex definition, a native credential a vendor fallback could use is present) whose
+// worker also advertises codex_provider_operator_v1, so a claim of an organization-funded Codex run can be
+// delivered; the capability-less worker is what newCodexOpClaim alone gives.
+func newOpClaimFor(t *testing.T, engine string) *opClaim {
+	t.Helper()
+	if engine == harnessCodex {
+		f := newCodexOpClaim(t)
+		f.withOperatorCapability()
+		return f
+	}
 	pf := newPCFix(t)
 	f := &opClaim{pcFix: pf, d: newOpDef(t, pf.env, pf.userID)}
 	f.trace = traceService(t, pf.env, pf.svc, false, nil)
 	return f
 }
 
+// harness is the engine of the fixture's organization-funded definition, the harness its runs freeze.
+func (f *opClaim) harness() string {
+	if f.d.engine == harnessCodex {
+		return harnessCodex
+	}
+	return harnessClaude
+}
+
 // issue seeds a queued organization-bound issue run frozen at the definition's CURRENT custody row.
-func (f *opClaim) issue(t *testing.T) uuid.UUID {
+func (f *opClaim) issue(t *testing.T) uuid.UUID { return f.issueOf(t, f.harness(), f.d) }
+
+// issueOf seeds a queued issue run of the given harness frozen at d's CURRENT custody row, whatever d's
+// engine: the cross-engine shapes (a Codex run over a Claude definition and the reverse) are made with it.
+func (f *opClaim) issueOf(t *testing.T, harness string, d *opDef) uuid.UUID {
 	t.Helper()
 	id := uuid.New()
 	f.env.exec(`INSERT INTO runs (id, user_id, repo_id, kind, issue_iid, issue_title, issue_description,
 	    status, status_since, worker_id, started_at, budget_wall_seconds, session_id, harness,
 	    model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
-	    VALUES ($1, $2, $3, 'issue', $4, 't', 'd', 'queued', now(), $5, now() - interval '15 minutes', 3600, 'sess-op', 'claude',
+	    VALUES ($1, $2, $3, 'issue', $4, 't', 'd', 'queued', now(), $5, now() - interval '15 minutes', 3600, 'sess-op', $9,
 	            $6, 1, 'operator_key', $7, $8)`,
-		id, f.userID, f.repoID, int64(binary.BigEndian.Uint32(id[:4])), f.workerID, f.d.op, f.d.custody, f.d.custRev)
+		id, f.userID, f.repoID, int64(binary.BigEndian.Uint32(id[:4])), f.workerID, d.op, d.custody, d.custRev, harness)
 	return id
 }
 
@@ -94,16 +120,21 @@ func (f *opClaim) afterAssembly(fn func()) {
 }
 
 // wantOrgBinding asserts a delivered organization claim: a provider object with the org key, no vendor token.
+// The engine, protocol and model map expected are the definition's own (d.engine: Claude unless Codex).
 func wantOrgBinding(t *testing.T, b *ClaimProviderBinding, token string, d *opDef) {
 	t.Helper()
 	if b == nil || token != "" {
 		t.Fatalf("secrets = (binding present %t, token present %t), want a provider binding and no Anthropic token", b != nil, token != "")
 	}
+	engine, protocol, alias, model := harnessClaude, "anthropic_messages", "haiku", "corp-haiku"
+	if d.engine == harnessCodex {
+		engine, protocol, alias, model = harnessCodex, "openai_responses", "default", "gateway-default"
+	}
 	// Failure messages name only non-secret fields: the credential never reaches test output.
-	if b.ProviderID != d.op.String() || b.Revision != 1 || b.Engine != "claude" || b.Protocol != "anthropic_messages" ||
-		b.BaseURL != pvBase || b.AuthStyle != "bearer" || b.Credential != d.plain || b.ModelMap["haiku"].Model != "corp-haiku" {
-		t.Fatalf("binding = provider %s revision %d engine %q protocol %q base %q auth %q (credential matches %t), want the organization key of %s",
-			b.ProviderID, b.Revision, b.Engine, b.Protocol, b.BaseURL, b.AuthStyle, b.Credential == d.plain, d.op)
+	if b.ProviderID != d.op.String() || b.Revision != 1 || b.Engine != engine || b.Protocol != protocol ||
+		b.BaseURL != pvBase || b.AuthStyle != "bearer" || b.Credential != d.plain || b.ModelMap[alias].Model != model {
+		t.Fatalf("binding = provider %s revision %d engine %q protocol %q base %q auth %q (credential matches %t), want the %s organization key of %s",
+			b.ProviderID, b.Revision, b.Engine, b.Protocol, b.BaseURL, b.AuthStyle, b.Credential == d.plain, engine, d.op)
 	}
 }
 

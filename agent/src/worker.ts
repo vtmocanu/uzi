@@ -4,7 +4,7 @@ import { freshResumeCapabilities } from "./fresh-resume.js";
 import { TASK_CHECKPOINT_COORDINATES_CAPABILITY } from "./checkpoint-coordinates.js";
 import type { WorkerClient } from "./client.js";
 import { RequestError } from "./client.js";
-import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_ISOLATED_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "./provider-binding.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_ISOLATED_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_OPERATOR_CAPABILITY } from "./provider-binding.js";
 import { RUN_ENV_CAPABILITY, RUN_ENV_V2_CAPABILITY } from "./run-env-claim.js";
 import { TerminalRejectionCoordinator } from "./terminal-rejections.js";
 import { replaySegment } from "./batcher.js";
@@ -1174,6 +1174,11 @@ export class Worker {
           // Issue #4574: this build runs a Codex provider-bound JUDGE (judge-runner.ts
           // judgeCodexProvider), so it advertises codex_provider_judge_v1 under the same gate.
           protocolCapabilities.push(CODEX_PROVIDER_JUDGE_CAPABILITY);
+          // PRD #5028 D4: this build carries the provider-key screening of issue #4947, so it advertises
+          // codex_provider_operator_v1 under the same gate, which the api requires for an organization-funded
+          // Codex claim on every lane. Deliberately NOT in the crossCheckSlots block below: a slot-less worker
+          // still takes organization-funded runs and judges.
+          protocolCapabilities.push(CODEX_PROVIDER_OPERATOR_CAPABILITY);
         }
         // issue #3639: the settlement capability rides only with the pressure capability (the same guard), so a worker
         // that cannot park for memory never offers to deliver a settlement receipt.

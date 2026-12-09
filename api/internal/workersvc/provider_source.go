@@ -116,7 +116,7 @@ type providerSource struct {
 	ModelMap    providers.ModelMap
 	KeySecretID uuid.UUID
 	KeyRev      int64
-	// Operator is set for an organization-funded run source (currently Claude only): its key is the
+	// Operator is set for an organization-funded run source (either engine): its key is the
 	// custody row (OperatorKeyID, OperatorKeyRev), KeySecretID and KeyRev stay zero, and there is no personal
 	// key.
 	Operator       bool
@@ -215,9 +215,6 @@ func EvaluateProviderSource(engine string, row store.GetUserProviderSourceRow, a
 	}
 	operator := row.CredentialMode.Valid && row.CredentialMode.String == providerKeyModeOperator
 	if operator {
-		if engine != providers.EngineClaude {
-			return unusable(SourceUnusableInvalid)
-		}
 		if !row.OperatorKeyID.Valid || !row.OperatorKeyRev.Valid {
 			return unusable(SourceUnusableKeyMissing)
 		}
@@ -448,7 +445,7 @@ func (s *Service) inheritUserKeyBinding(ctx context.Context, tx store.DBTX, q *s
 func (s *Service) inheritOperatorBinding(ctx context.Context, tx store.DBTX, q *store.Queries, src store.Run) (providerSource, error) {
 	custodyID, keyRev, ok := frozenOperatorKey(src)
 	if !ok {
-		return providerSource{}, fmt.Errorf("%w: the run's organization binding is incomplete or not a Claude binding", ErrProviderBindingStale)
+		return providerSource{}, fmt.Errorf("%w: the run's organization binding is incomplete or not a Claude or Codex binding", ErrProviderBindingStale)
 	}
 	if err := store.LockSecretMutationShared(ctx, tx, src.UserID); err != nil {
 		return providerSource{}, fmt.Errorf("provider inherit: secret lock: %w", err)

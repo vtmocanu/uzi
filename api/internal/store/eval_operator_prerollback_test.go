@@ -20,19 +20,19 @@ const operatorPreRollbackHeading = "#### Before rolling back an image (organizat
 
 // extractPreRollbackSQL returns the first ```sql block after the one heading line, before the next
 // heading, as a single statement.
-func extractPreRollbackSQL(markdown string) (string, error) {
+func extractPreRollbackSQL(markdown, heading string) (string, error) {
 	lines := strings.Split(markdown, "\n")
 	at := -1
 	for i, line := range lines {
-		if strings.TrimRight(line, " \t\r") == operatorPreRollbackHeading {
+		if strings.TrimRight(line, " \t\r") == heading {
 			if at >= 0 {
-				return "", fmt.Errorf("the heading %q appears more than once (lines %d and %d)", operatorPreRollbackHeading, at+1, i+1)
+				return "", fmt.Errorf("the heading %q appears more than once (lines %d and %d)", heading, at+1, i+1)
 			}
 			at = i
 		}
 	}
 	if at < 0 {
-		return "", fmt.Errorf("the heading %q is missing", operatorPreRollbackHeading)
+		return "", fmt.Errorf("the heading %q is missing", heading)
 	}
 	for i := at + 1; i < len(lines); i++ {
 		trimmed := strings.TrimSpace(lines[i])
@@ -72,11 +72,16 @@ func extractPreRollbackSQL(markdown string) (string, error) {
 // preRollbackSQL returns the documented check, failing the test when it cannot be extracted.
 func preRollbackSQL(t *testing.T) string {
 	t.Helper()
+	return documentedPreRollbackSQL(t, operatorPreRollbackHeading)
+}
+
+func documentedPreRollbackSQL(t *testing.T, heading string) string {
+	t.Helper()
 	doc, ok := uzidocs.Get("providers")
 	if !ok {
 		t.Fatal("the providers doc is not in the embedded docs corpus")
 	}
-	sql, err := extractPreRollbackSQL(doc.Body)
+	sql, err := extractPreRollbackSQL(doc.Body, heading)
 	if err != nil {
 		t.Fatalf("docs/providers.md: %v", err)
 	}
@@ -171,7 +176,7 @@ func TestEvalOperatorPreRollbackCheckDocBlock(t *testing.T) {
 		{"no terminating semicolon", operatorPreRollbackHeading + "\n```sql\nSELECT 1\n```\n", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := extractPreRollbackSQL(c.doc)
+			got, err := extractPreRollbackSQL(c.doc, operatorPreRollbackHeading)
 			switch {
 			case c.wantSQL == "" && err == nil:
 				t.Errorf("extracted %q from a doc that must be refused", got)

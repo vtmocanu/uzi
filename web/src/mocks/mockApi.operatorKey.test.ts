@@ -5,7 +5,8 @@
 // Recipient side (M2, R7): the demo user's list carries only the definitions they are granted
 // (all users or a named grant), projecting the organization key; the user key and Test routes
 // answer 409 provider_key_managed_by_organization when granted and 404 otherwise; and a revoked
-// selection stays stored but leaves the list.
+// selection stays stored but leaves the list. PRD #5028 M2: the same holds for a Codex
+// organization-funded definition, selected only as the Codex source.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -88,7 +89,7 @@ describe("mock organization-funded definitions", () => {
     await expect(api.adminCreateSharedProvider({ ...base, engine: "claude" })).rejects.toMatchObject({ status: 409, body: { reason: "provider_name_taken" } });
   });
 
-  it("stages and tests a Codex organization key with Responses, Bearer and acknowledgment", async () => {
+  it("creates and tests a Codex organization key with Responses, Bearer and acknowledgment, granted to nobody yet", async () => {
     const api = await load();
     for (const invalid of [
       { ...CODEX_ORG, acknowledge_recipient_trust: undefined },
@@ -191,7 +192,9 @@ describe("mock recipient grants", () => {
     expect(perUser).toMatchObject({ operator_all_users: false, named_grant_count: 0 });
   });
 
-  it("refuses Codex grant writes with the fixed reason and allows cleanup", async () => {
+  // PRD #5028 M2: the M1 grant-writer block is gone, so a seeded Codex definition takes grants like a
+  // Claude one, and its named recipient sees and selects it as their Codex source.
+  it("grants a seeded Codex definition like a Claude one and lets its recipient select it as the Codex source", async () => {
     vi.doMock("./data", async (importOriginal) => {
       const actual = await importOriginal<typeof import("./data")>();
       const seed = actual.mockOperatorProviders.find((o) => o.def.id === OP)!;
@@ -201,36 +204,27 @@ describe("mock recipient grants", () => {
       };
     });
     const api = await load();
-    const page = await api.adminListProviderGrants(OP);
-    expect(page.grants).toEqual([{ user_id: "u-mira" }]);
-    const refusal = { status: 409, body: { reason: "codex_operator_grants_unavailable" } };
-    await expect(api.adminPutProviderGrant(OP, "u-admin")).rejects.toMatchObject(refusal);
-    await expect(api.adminPutProviderGrant(OP, "u-mira")).rejects.toMatchObject(refusal);
-    await expect(api.adminSetProviderAllUsers(OP, true)).rejects.toMatchObject(refusal);
-    await expect(api.adminListProviderGrants(OP)).resolves.toEqual(page);
+    expect((await api.adminListProviderGrants(OP)).grants).toEqual([{ user_id: "u-mira" }]);
+    await expect(api.adminPutProviderGrant(OP, "u-mira")).resolves.toBeNull();
+    expect((await api.adminListProviderGrants(OP)).named_grant_count).toBe(1);
 
     const { state } = await import("./store");
     const { mockUsers } = await import("./data");
     const admin = state.session;
     state.session = { ...mockUsers.find((u) => u.id === "u-mira")! };
-    expect((await api.listProviders()).providers.map((p) => p.id)).not.toContain(OP);
-    for (const call of [
-      (id: string) => api.putProviderKey(id, "unused-key"),
-      (id: string) => api.setProviderKeyEnabled(id, false),
-      (id: string) => api.deleteProviderKey(id),
-      (id: string) => api.testProvider(id),
-      (id: string) => api.setClaudeProviderSource(id),
-      (id: string) => api.setCodexProviderSource(id),
-    ]) {
-      const unknown = await call("unknown-provider").catch((err) => err);
-      expect(unknown).toMatchObject({ status: 404, body: { error: "provider not found" } });
-      await expect(call(OP)).rejects.toMatchObject({ status: unknown.status, body: unknown.body });
-    }
+    expect((await api.listProviders()).providers.find((p) => p.id === OP)).toMatchObject({
+      engine: "codex", credential_mode: "operator_key", has_key: true, key_enabled: true, probe: null,
+    });
+    await expect(api.setClaudeProviderSource(OP)).rejects.toMatchObject({ status: 404 });
+    await expect(api.setCodexProviderSource(OP)).resolves.toEqual({ codex_provider_id: OP });
 
     state.session = admin;
-    await expect(api.adminSetProviderAllUsers(OP, false)).resolves.toBeNull();
-    await expect(api.adminRevokeProviderRecipients(OP)).resolves.toEqual({ named_grants_removed: 1 });
-    await expect(api.adminDeleteProviderGrant(OP, "u-mira")).resolves.toBeNull();
+    await expect(api.adminPutProviderGrant(OP, "u-admin")).resolves.toBeNull();
+    await expect(api.adminSetProviderAllUsers(OP, true)).resolves.toBeNull();
+    expect((await api.adminListSharedProviders()).providers.find((p) => p.id === OP)).toMatchObject({
+      engine: "codex", operator_all_users: true, named_grant_count: 2,
+    });
+    await expect(api.adminRevokeProviderRecipients(OP)).resolves.toEqual({ named_grants_removed: 2 });
     await expect(api.adminListProviderGrants(OP)).resolves.toEqual({ operator_all_users: false, named_grant_count: 0, grants: [], next_cursor: null });
   });
 
@@ -357,5 +351,99 @@ describe("mock recipient view", () => {
     await expect(api.adminDeleteSharedProvider(OP)).rejects.toMatchObject({ status: 409, body: { reason: "provider_in_use_as_source" } });
     await expect(api.setClaudeProviderSource(null)).resolves.toEqual({ claude_provider_id: null });
     await expect(api.adminDeleteSharedProvider(OP)).resolves.toEqual({ deleted: true, deleted_key_count: 0 });
+  });
+});
+
+// PRD #5028 M2 mock fidelity, recipient side, for a Codex organization-funded definition: the
+// mirror of the Claude checks above. The demo session (u-admin) is the recipient under test.
+describe("mock recipient view, Codex", () => {
+  const ME = "u-admin";
+  type Api = Awaited<ReturnType<typeof load>>;
+  // A fresh Codex organization-funded definition with its key set: default-deny, no recipients.
+  async function codexOrg(api: Api): Promise<string> {
+    const { provider } = await api.adminCreateSharedProvider(CODEX_ORG);
+    await api.adminPutOperatorKey(provider.id, "k".repeat(24));
+    return provider.id;
+  }
+  const keyRoutes = (api: Api, id: string) => [
+    () => api.putProviderKey(id, "k".repeat(24)),
+    () => api.deleteProviderKey(id),
+    () => api.setProviderKeyEnabled(id, false),
+    () => api.testProvider(id),
+  ];
+  const mine = async (api: Api, id: string) => (await api.listProviders()).providers.find((p) => p.id === id);
+
+  // All users off and a named grant to someone else only: the ungranted caller gets exactly the
+  // unknown-id answer on every route, so the definition's existence does not leak.
+  it("answers the unknown-id 404 on the key, Test and select routes while only another user is named", async () => {
+    const api = await load();
+    const id = await codexOrg(api);
+    await api.adminPutProviderGrant(id, "u-mira");
+    expect((await api.adminListProviderGrants(id))).toMatchObject({ operator_all_users: false, named_grant_count: 1 });
+    expect(await mine(api, id)).toBeUndefined();
+    for (const call of [
+      ...keyRoutes(api, id),
+      () => api.setCodexProviderSource(id),
+      () => api.setClaudeProviderSource(id),
+    ]) {
+      const err = await call().catch((e) => e);
+      expect(err).toMatchObject({ status: 404 });
+      expect(err.body.reason).toBeUndefined();
+    }
+    const unknown = await api.setCodexProviderSource("unknown-provider").catch((e) => e);
+    await expect(api.setCodexProviderSource(id)).rejects.toMatchObject({ status: unknown.status, body: unknown.body });
+  });
+
+  it.each([
+    ["a named grant", (api: Api, id: string) => api.adminPutProviderGrant(id, ME)],
+    ["all users", (api: Api, id: string) => api.adminSetProviderAllUsers(id, true)],
+  ])("lists a Codex definition for %s, refuses the key and Test routes with 409, and selects it only as the Codex source", async (_n, grant) => {
+    const api = await load();
+    const id = await codexOrg(api);
+    await grant(api, id);
+    const row = await mine(api, id);
+    expect(row).toMatchObject({ credential_mode: "operator_key", engine: "codex", protocol: "openai_responses", has_key: true, key_enabled: true, probe: null });
+    expect(JSON.stringify(row)).not.toMatch(/"key"|key_rev|operator_key":\{/);
+    for (const call of keyRoutes(api, id)) {
+      await expect(call()).rejects.toMatchObject({ status: 409, body: { reason: "provider_key_managed_by_organization" } });
+    }
+    await expect(api.patchProvider(id, { name: "x" })).rejects.toMatchObject({ status: 404 });
+    await expect(api.deleteProvider(id)).rejects.toMatchObject({ status: 404 });
+    // A Codex definition cannot be selected as the Claude source.
+    await expect(api.setClaudeProviderSource(id)).rejects.toMatchObject({ status: 404 });
+    await expect(api.setCodexProviderSource(id)).resolves.toEqual({ codex_provider_id: id });
+    expect((await api.getMySettings()).settings.codex_provider_id).toBe(id);
+    expect((await api.adminListSharedProviders()).providers.find((p) => p.id === id)!.selected_user_count).toBe(1);
+  });
+
+  it("keeps a keyless, disabled or retired Codex definition visible but refuses to select it", async () => {
+    const api = await load();
+    const id = await codexOrg(api);
+    await api.adminPutProviderGrant(id, ME);
+    await api.adminSetOperatorKeyEnabled(id, false);
+    expect(await mine(api, id)).toMatchObject({ has_key: true, key_enabled: false });
+    await expect(api.setCodexProviderSource(id)).rejects.toMatchObject({ status: 409, body: { reason: "provider_source_unusable" } });
+    await api.adminDeleteOperatorKey(id);
+    expect(await mine(api, id)).toMatchObject({ has_key: false, key_enabled: false });
+    await expect(api.setCodexProviderSource(id)).rejects.toMatchObject({ status: 409, body: { reason: "provider_source_unusable" } });
+    await api.adminPutOperatorKey(id, "k".repeat(24));
+    await api.adminRetireSharedProvider(id);
+    expect(await mine(api, id)).toMatchObject({ retired: true, has_key: true, key_enabled: true });
+    await expect(api.setCodexProviderSource(id)).rejects.toMatchObject({ status: 409, body: { reason: "provider_source_unusable" } });
+  });
+
+  it("keeps a revoked Codex selection stored but drops it from the list", async () => {
+    const api = await load();
+    const id = await codexOrg(api);
+    await api.adminSetProviderAllUsers(id, true);
+    await api.setCodexProviderSource(id);
+    await api.adminRevokeProviderRecipients(id);
+    expect(await mine(api, id)).toBeUndefined();
+    expect((await api.getMySettings()).settings.codex_provider_id).toBe(id);
+    for (const call of keyRoutes(api, id)) await expect(call()).rejects.toMatchObject({ status: 404 });
+    await expect(api.setCodexProviderSource(id)).rejects.toMatchObject({ status: 404 });
+    await expect(api.adminDeleteSharedProvider(id)).rejects.toMatchObject({ status: 409, body: { reason: "provider_in_use_as_source" } });
+    await expect(api.setCodexProviderSource(null)).resolves.toEqual({ codex_provider_id: null });
+    await expect(api.adminDeleteSharedProvider(id)).resolves.toEqual({ deleted: true, deleted_key_count: 0 });
   });
 });

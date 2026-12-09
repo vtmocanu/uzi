@@ -98,74 +98,94 @@ func wantUserKeyWireShape(t *testing.T, b *ClaimProviderBinding, custody uuid.UU
 // ride on ClaimProviderBinding as json:"-" fields the finisher reads and the worker never sees, so a
 // released worker needs no change. Checked on every payload shape that carries the binding (the run lane
 // and the chat lane) with the full encoded payload, not the binding alone.
+//
+// PRD #5028 M2 runs it for both engines: an organization-funded Codex binding (openai_responses, a
+// "default" model-map slot) is the per-user-key Codex shape too, with no mode, custody id or key_rev on the
+// wire. Only the Claude engine has a chat lane (a Codex chat is never claimed, TestCodexOperatorChatIsNeverClaimedLiveDB),
+// so the Codex case encodes the run lane alone; the Claude case is the original assertions unchanged.
 func TestOperatorClaimWireShapeIsTheUserKeyShape(t *testing.T) {
-	custody := uuid.New()
-	mk := func(operator bool) *ClaimProviderBinding {
-		b := &ClaimProviderBinding{
-			ProviderID: "11111111-1111-4111-8111-111111111111", Revision: 3, Engine: "claude", Protocol: "anthropic_messages",
-			BaseURL: "https://gw.example.com/anthropic", AuthStyle: "bearer", Credential: "gw-" + "wire-shape-credential",
-			ModelMap: providers.ModelMap{"haiku": {Model: "corp-haiku"}},
-		}
-		if operator {
-			b.KeyMode, b.CustodyID, b.KeyRev = providerKeyModeOperator, custody, 7
-		}
-		return b
-	}
-	run := func(b *ClaimProviderBinding) []byte {
-		raw, err := json.Marshal(ClaimPayload{RunID: "r1", Secrets: ClaimSecrets{ForgeUsername: "bot", ForgePAT: "p", Provider: b}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw
-	}
-	chat := func(b *ClaimProviderBinding) []byte {
-		raw, err := json.Marshal(ChatClaimPayload{RunID: "c1", Secrets: ChatClaimSecrets{Provider: b}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw
-	}
-	for name, enc := range map[string]func(*ClaimProviderBinding) []byte{"run lane": run, "chat lane": chat} {
-		user, org := enc(mk(false)), enc(mk(true))
-		if string(user) != string(org) {
-			t.Errorf("%s: the operator-bound payload differs from the per-user-key payload:\n user %s\n org  %s", name, user, org)
-		}
-		if !strings.Contains(string(org), `"credential":"gw-wire-shape-credential"`) {
-			t.Errorf("%s: the organization credential is not delivered under `credential`", name)
-		}
-		for _, internal := range []string{"custody_id", "key_rev", "key_mode", custody.String()} {
-			if strings.Contains(string(org), internal) {
-				t.Errorf("%s: %q reached the wire of an operator-bound payload", name, internal)
+	for _, eng := range []struct {
+		name, engine, protocol, alias, model string
+		chat                                 bool
+	}{
+		{"claude", "claude", "anthropic_messages", "haiku", "corp-haiku", true},
+		{"codex", "codex", "openai_responses", "default", "gateway-default", false},
+	} {
+		t.Run(eng.name, func(t *testing.T) {
+			custody := uuid.New()
+			mk := func(operator bool) *ClaimProviderBinding {
+				b := &ClaimProviderBinding{
+					ProviderID: "11111111-1111-4111-8111-111111111111", Revision: 3, Engine: eng.engine, Protocol: eng.protocol,
+					BaseURL: "https://gw.example.com/anthropic", AuthStyle: "bearer", Credential: "gw-" + "wire-shape-credential",
+					ModelMap: providers.ModelMap{eng.alias: {Model: eng.model}},
+				}
+				if operator {
+					b.KeyMode, b.CustodyID, b.KeyRev = providerKeyModeOperator, custody, 7
+				}
+				return b
 			}
-		}
-	}
-	wantUserKeyWireShape(t, mk(true), custody)
-	wantUserKeyWireShape(t, mk(false), uuid.Nil)
-	// Zero vendor release: the operator-bound payload's secrets object carries no vendor credential. The
-	// Anthropic token is the empty string and there is no codex or run_env key, so the secrets key set is
-	// exactly the forge pair (run lane only), the empty token and the provider object.
-	wantSecretKeys := map[string][]string{
-		"run lane":  {"anthropic_oauth_token", "forge_pat", "forge_username", "provider"},
-		"chat lane": {"anthropic_oauth_token", "provider"},
-	}
-	for name, enc := range map[string]func(*ClaimProviderBinding) []byte{"run lane": run, "chat lane": chat} {
-		var payload struct {
-			Secrets map[string]json.RawMessage `json:"secrets"`
-		}
-		if err := json.Unmarshal(enc(mk(true)), &payload); err != nil {
-			t.Fatal(err)
-		}
-		got := make([]string, 0, len(payload.Secrets))
-		for k := range payload.Secrets {
-			got = append(got, k)
-		}
-		sort.Strings(got)
-		if strings.Join(got, ",") != strings.Join(wantSecretKeys[name], ",") {
-			t.Errorf("%s: operator-bound secrets keys = %v, want %v", name, got, wantSecretKeys[name])
-		}
-		if tok := string(payload.Secrets["anthropic_oauth_token"]); tok != `""` {
-			t.Errorf("%s: anthropic_oauth_token = %s, want the empty string (no vendor release)", name, tok)
-		}
+			run := func(b *ClaimProviderBinding) []byte {
+				raw, err := json.Marshal(ClaimPayload{RunID: "r1", Secrets: ClaimSecrets{ForgeUsername: "bot", ForgePAT: "p", Provider: b}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return raw
+			}
+			chat := func(b *ClaimProviderBinding) []byte {
+				raw, err := json.Marshal(ChatClaimPayload{RunID: "c1", Secrets: ChatClaimSecrets{Provider: b}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return raw
+			}
+			lanes := map[string]func(*ClaimProviderBinding) []byte{"run lane": run}
+			wantSecretKeys := map[string][]string{"run lane": {"anthropic_oauth_token", "forge_pat", "forge_username", "provider"}}
+			if eng.chat {
+				lanes["chat lane"] = chat
+				wantSecretKeys["chat lane"] = []string{"anthropic_oauth_token", "provider"}
+			}
+			for name, enc := range lanes {
+				user, org := enc(mk(false)), enc(mk(true))
+				if string(user) != string(org) {
+					t.Errorf("%s: the operator-bound payload differs from the per-user-key payload:\n user %s\n org  %s", name, user, org)
+				}
+				if !strings.Contains(string(org), `"credential":"gw-wire-shape-credential"`) {
+					t.Errorf("%s: the organization credential is not delivered under `credential`", name)
+				}
+				if !strings.Contains(string(org), `"engine":"`+eng.engine+`"`) || !strings.Contains(string(org), `"protocol":"`+eng.protocol+`"`) {
+					t.Errorf("%s: the %s binding does not carry its own engine and protocol: %s", name, eng.engine, org)
+				}
+				for _, internal := range []string{"custody_id", "key_rev", "key_mode", custody.String()} {
+					if strings.Contains(string(org), internal) {
+						t.Errorf("%s: %q reached the wire of an operator-bound payload", name, internal)
+					}
+				}
+			}
+			wantUserKeyWireShape(t, mk(true), custody)
+			wantUserKeyWireShape(t, mk(false), uuid.Nil)
+			// Zero vendor release: the operator-bound payload's secrets object carries no vendor credential. The
+			// Anthropic token is the empty string and there is no codex or run_env key, so the secrets key set is
+			// exactly the forge pair (run lane only), the empty token and the provider object.
+			for name, enc := range lanes {
+				var payload struct {
+					Secrets map[string]json.RawMessage `json:"secrets"`
+				}
+				if err := json.Unmarshal(enc(mk(true)), &payload); err != nil {
+					t.Fatal(err)
+				}
+				got := make([]string, 0, len(payload.Secrets))
+				for k := range payload.Secrets {
+					got = append(got, k)
+				}
+				sort.Strings(got)
+				if strings.Join(got, ",") != strings.Join(wantSecretKeys[name], ",") {
+					t.Errorf("%s: operator-bound secrets keys = %v, want %v", name, got, wantSecretKeys[name])
+				}
+				if tok := string(payload.Secrets["anthropic_oauth_token"]); tok != `""` {
+					t.Errorf("%s: anthropic_oauth_token = %s, want the empty string (no vendor release)", name, tok)
+				}
+			}
+		})
 	}
 }
 
@@ -296,7 +316,7 @@ func TestWorkerSupportsProviderCodexJudge(t *testing.T) {
 		{"no capabilities, judge", nil, runkind.Judge, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := workerSupportsProvider(store.Worker{ProtocolCapabilities: tc.caps}, harnessCodex, tc.kind, false); got != tc.want {
+			if got := workerSupportsProvider(store.Worker{ProtocolCapabilities: tc.caps}, harnessCodex, tc.kind, providerKeyModeUser, false); got != tc.want {
 				t.Fatalf("workerSupportsProvider(codex, %s) = %t, want %t", tc.kind, got, tc.want)
 			}
 		})

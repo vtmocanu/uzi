@@ -616,7 +616,9 @@ vendor, and a selected but unusable source refuses (`provider_source_unusable`; 
 engine's source: a Codex checker (CV/XV and CP/XV, #4762; the guard sees one provider side for CP/XV, host
 compared only when both sides are provider-bound) and a Claude checker (XP/CV, a vendor Claude checker
 beside a provider-bound Codex lead). XV/CP and XP/CP run the Claude checker on the owner's Claude source,
-an organization-funded one included (it freezes the operator binding). (AI-synced 2026-12-02, #4322 M2)
+an organization-funded one included (it freezes the operator binding). A Codex checker can also
+freeze an organization-funded Codex source, gated by `codex_provider_operator_v1` in addition to
+its provider-checker capability. (AI-synced 2026-12-09, #4322 M2, #5028 M2)
 A checker claim needs a custody of exactly one credential source of its own family and none of the other
 (`singleFamilyCheckerCustody`): one Codex source (the vendor block or one Codex provider binding), or one
 Claude source (the vendor Anthropic token or one Claude-engine provider binding) and no Codex credential. A
@@ -663,23 +665,24 @@ key a run is refused, never sent on the vendor credential.
 Design record, lock orders and migration failure model:
 [adr/4324-admin-shared-providers.md](adr/4324-admin-shared-providers.md).
 
-**Organization-funded keys (PRDs #4540 and #5028 M1).** An admin can stage a shared
+**Organization-funded keys (PRDs #4540 and #5028).** An admin can create and Test a shared
 `credential_mode = 'operator_key'` definition on either engine after acknowledging recipient trust.
 One key is sealed with `UZI_SECRET_KEY` and bound to the provider id by AAD in
 `model_provider_operator_keys`, with no reveal route. Admin Test uses the definition's engine
-and refuses redirects.
-Codex uses OpenAI Responses with Bearer auth. In M1 a Codex organization-funded definition
-stays out of recipient reads, source selection, freeze and claims even with a grant in the
-database. Named grant creation and turning on all-users access return 409
-`codex_operator_grants_unavailable`. Removing a grant, turning all-users access off and revoking
-all recipients remain available. Codex recipient use is planned for M2 and Codex evals for M3.
-See [ADR-4324's #5028 M1 amendment](adr/4324-admin-shared-providers.md#amended-for-5028-m1-2026-12-07).
+and refuses redirects. Codex uses OpenAI Responses with Bearer auth.
 
-**Claude organization-key use.** Access is explicit and default-deny via
+A granted user can select the definition as their source for its engine. Codex supports the usual
+provider run lanes, judges and cross-checks. Codex chat and jobs cannot use a provider, and
+organization-funded Codex evals wait for M3. Codex organization claims require
+`codex_provider_operator_v1` at claim, placement, health counts, hibernation wake and reaping.
+The worker receives the ordinary Codex provider payload. Key mode, custody id and key revision stay
+server-side. See [ADR-4324's #5028 M2 amendment](adr/4324-admin-shared-providers.md#amended-for-5028-m2-2026-12-09).
+
+Access is explicit and default-deny via
 `model_providers.operator_all_users` and named rows in `model_provider_grants`
 (admin API `/api/admin/providers/{id}/grants`, `/all-users`, `/revoke-recipients`). Recipient readers
 (`ListVisibleProviders`, `GetVisibleProviderForUse`, the select lock, `ListRunProviderNames` and the
-Claude part of source select) admit an operator definition only for a granted user, so an ungranted
+engine-specific source selects) admit an operator definition only for a granted user, so an ungranted
 caller gets the unknown-id 404; the key and user Test routes answer a granted caller 409
 `provider_key_managed_by_organization`. A run freezes `model_provider_key_mode = 'operator_key'`
 with the custody row id and `key_rev`; the claim paths dispatch on the frozen mode before any lookup, so
@@ -692,7 +695,7 @@ authority. Those transactions begin READ COMMITTED explicitly, because a named-g
 definition row without updating it. Refusal is `provider_not_granted`; the selection-based paths
 (preview, create, freeze) report it as `provider_source_unusable` with the cause `not_granted` (the previews
 return it as `refusal_detail`; a create or freeze 409 carries the reason, with the cause named in its message).
-Evals (issue #4900) bind it too: a Claude eval candidate (selected source or explicit id) and a Claude
+Claude evals (issue #4900) bind it too: a Claude eval candidate (selected source or explicit id) and a Claude
 reviewer (explicit id) freeze the same operator binding, and an ungranted caller gets the unknown-id 404.
 The frozen binding is re-checked at Confirm and at trial and grade admission under the definition row
 `FOR SHARE` (blocking), at a trial or grade claim under `FOR SHARE NOWAIT`, and at a grade's grader input

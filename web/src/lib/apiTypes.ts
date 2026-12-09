@@ -210,9 +210,9 @@ export interface AdminSharedProvider {
   credential_mode: "per_user_key" | "operator_key";
   selected_user_count: number;
   attached_key_count: number;
-  /** Stored recipient settings. For Claude organization keys, true grants access to all users and
-   *  `named_grant_count` counts individually granted users. Staged Codex definitions expose these
-   *  fields for cleanup only. Always present; false and 0 for per_user_key. */
+  /** Recipient settings of an organization-funded definition on either engine (Claude: PRD #4540;
+   *  Codex: PRD #5028 M2): true grants access to all users and `named_grant_count` counts
+   *  individually granted users. Always present; false and 0 for per_user_key. */
   operator_all_users: boolean;
   named_grant_count: number;
   /** Present only for an organization-funded definition (credential_mode "operator_key", PRD #4540):
@@ -254,7 +254,8 @@ export interface AdminSharedProviderCreateInput {
   auth_style: ProviderAuthStyle;
   model_map: ProviderModelMap;
   /** Omitted means "per_user_key". "operator_key" lets the admin set and test one organization
-   *  key on either engine. Recipient grants are available for Claude; Codex is staged in #5028 M1. */
+   *  key on either engine and grant it to named users or all users (Claude: PRD #4540; Codex:
+   *  PRD #5028 M2). */
   credential_mode?: "per_user_key" | "operator_key";
   /** Required true for an operator_key definition: the admin accepts the recipient-trust disclosures. */
   acknowledge_recipient_trust?: boolean;

@@ -29,17 +29,25 @@ type opDef struct {
 	t       *testing.T
 	env     codexTestEnv
 	userID  uuid.UUID
+	engine  string // the definition's engine: harnessClaude or harnessCodex (PRD #5028 M2)
 	op      uuid.UUID
 	custody uuid.UUID
 	custRev int64
 	plain   string
 }
 
-// newOpDef seeds the definition (the existing seeder, which also registers its cleanup) and replaces its
-// key with one whose plaintext the test knows. The owner is NOT granted.
+// newOpDef is newOpDefFor a Claude definition.
 func newOpDef(t *testing.T, env codexTestEnv, userID uuid.UUID) *opDef {
 	t.Helper()
-	d := &opDef{t: t, env: env, userID: userID, op: seedOperatorDefinition(t, env)}
+	return newOpDefFor(t, env, userID, harnessClaude)
+}
+
+// newOpDefFor seeds the definition for the engine (the engine-aware seeder, which also registers its
+// cleanup) and replaces its key with one whose plaintext the test knows. The owner is NOT granted and does
+// not select it.
+func newOpDefFor(t *testing.T, env codexTestEnv, userID uuid.UUID, engine string) *opDef {
+	t.Helper()
+	d := &opDef{t: t, env: env, userID: userID, engine: engine, op: seedOperatorDefinitionFor(t, env, engine)}
 	d.replaceKey()
 	return d
 }

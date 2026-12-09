@@ -34,7 +34,7 @@ func TestWorkerSupportsProviderCodexChecker(t *testing.T) {
 		{"trio with only the judge capability, judge", withJudge, runkind.Judge, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := workerSupportsProvider(store.Worker{ProtocolCapabilities: tc.caps}, harnessCodex, tc.kind, false); got != tc.want {
+			if got := workerSupportsProvider(store.Worker{ProtocolCapabilities: tc.caps}, harnessCodex, tc.kind, providerKeyModeUser, false); got != tc.want {
 				t.Fatalf("workerSupportsProvider(codex, %s) = %t, want %t", tc.kind, got, tc.want)
 			}
 		})
@@ -68,7 +68,7 @@ func TestWorkerSupportsProviderClaudeChecker(t *testing.T) {
 		{"job capability, job", []string{capability.ClaudeProviderV1, capability.ClaudeProviderJobV1}, runkind.Job, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := workerSupportsProvider(store.Worker{ProtocolCapabilities: tc.caps}, harnessClaude, tc.kind, false); got != tc.want {
+			if got := workerSupportsProvider(store.Worker{ProtocolCapabilities: tc.caps}, harnessClaude, tc.kind, providerKeyModeUser, false); got != tc.want {
 				t.Fatalf("workerSupportsProvider(claude, %s) = %t, want %t", tc.kind, got, tc.want)
 			}
 		})
@@ -76,10 +76,10 @@ func TestWorkerSupportsProviderClaudeChecker(t *testing.T) {
 	// Eval grading needs its own pair and the judge capability: the checker capability is neither
 	// required nor sufficient.
 	grade := []string{capability.EvalGradeV1, capability.EvalGradeProviderV1, capability.ClaudeProviderV1}
-	if workerSupportsProvider(store.Worker{ProtocolCapabilities: append(append([]string{}, grade...), capability.ClaudeProviderCheckerV1)}, harnessClaude, runkind.EvalGrade, false) {
+	if workerSupportsProvider(store.Worker{ProtocolCapabilities: append(append([]string{}, grade...), capability.ClaudeProviderCheckerV1)}, harnessClaude, runkind.EvalGrade, providerKeyModeUser, false) {
 		t.Error("the Claude checker capability admitted an eval_grade run without the judge capability")
 	}
-	if !workerSupportsProvider(store.Worker{ProtocolCapabilities: append(append([]string{}, grade...), capability.ClaudeProviderJudgeV1)}, harnessClaude, runkind.EvalGrade, false) {
+	if !workerSupportsProvider(store.Worker{ProtocolCapabilities: append(append([]string{}, grade...), capability.ClaudeProviderJudgeV1)}, harnessClaude, runkind.EvalGrade, providerKeyModeUser, false) {
 		t.Error("the Claude judge capability must admit eval_grade without the checker capability")
 	}
 }

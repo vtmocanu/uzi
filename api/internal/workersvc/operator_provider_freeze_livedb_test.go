@@ -153,25 +153,45 @@ func (q *queryTrace) mentionsOutside(needle, exceptPrefix string) bool {
 	return false
 }
 
-// seedOperatorDefinition creates an organization-funded definition with one revision and a sealed key,
-// and registers its cleanup (selections cleared first, since a selected definition cannot be deleted).
+// seedOperatorDefinition creates an organization-funded Claude definition with one revision and a sealed
+// key, and registers its cleanup (selections cleared first, since a selected definition cannot be deleted).
 func seedOperatorDefinition(t *testing.T, env codexTestEnv) uuid.UUID {
 	t.Helper()
-	p, err := env.q.InsertSharedOperatorModelProvider(env.ctx, store.InsertSharedOperatorModelProviderParams{Name: "operator-" + uuid.NewString()[:8], Engine: "claude"})
+	return seedOperatorDefinitionFor(t, env, harnessClaude)
+}
+
+// seedOperatorDefinitionFor is seedOperatorDefinition for either engine (PRD #5028 M2): a Claude definition
+// carries the Claude profile (anthropic_messages, the three-alias map), a Codex one the Codex profile
+// (openai_responses, the default-slot map). The cleanup clears BOTH engines' selections of the definition,
+// whichever engine it is, before deleting it.
+func seedOperatorDefinitionFor(t *testing.T, env codexTestEnv, engine string) uuid.UUID {
+	t.Helper()
+	name, protocol, modelMap := "operator-", "anthropic_messages", pvDefaultMap
+	switch engine {
+	case harnessClaude:
+	case harnessCodex:
+		name, protocol, modelMap = "codex-operator-", "openai_responses", codexOperatorModelMap
+	default:
+		t.Fatalf("seedOperatorDefinitionFor: unknown engine %q", engine)
+	}
+	p, err := env.q.InsertSharedOperatorModelProvider(env.ctx, store.InsertSharedOperatorModelProviderParams{Name: name + uuid.NewString()[:8], Engine: engine})
 	if err != nil {
 		t.Fatalf("insert operator definition: %v", err)
 	}
 	t.Cleanup(func() {
 		ctx := context.Background()
 		if _, err := env.pool.Exec(ctx, `UPDATE users SET claude_provider_id = NULL, claude_provider_scope_id = NULL WHERE claude_provider_id = $1`, p.ID); err != nil {
-			t.Errorf("clear forced selections in cleanup: %v", err)
+			t.Errorf("clear forced Claude selections in cleanup: %v", err)
+		}
+		if _, err := env.pool.Exec(ctx, `UPDATE users SET codex_provider_id = NULL, codex_provider_scope_id = NULL WHERE codex_provider_id = $1`, p.ID); err != nil {
+			t.Errorf("clear forced Codex selections in cleanup: %v", err)
 		}
 		if _, err := env.pool.Exec(ctx, `DELETE FROM model_providers WHERE id = $1`, p.ID); err != nil {
 			t.Errorf("delete operator definition in cleanup: %v", err)
 		}
 	})
 	if err := env.q.InsertModelProviderRevision(env.ctx, store.InsertModelProviderRevisionParams{
-		ProviderID: p.ID, Revision: 1, Protocol: "anthropic_messages", BaseUrl: pvBase, AuthStyle: "bearer", ModelMap: []byte(pvDefaultMap),
+		ProviderID: p.ID, Revision: 1, Protocol: protocol, BaseUrl: pvBase, AuthStyle: "bearer", ModelMap: []byte(modelMap),
 	}); err != nil {
 		t.Fatalf("insert operator revision: %v", err)
 	}

@@ -136,9 +136,18 @@ func (s *Service) SubmitCodeCrossCheck(ctx context.Context, worker store.Worker,
 			return store.Run{}, ErrCrossCheckUnavailable
 		}
 		// Fast-fail for a Provider decision only (the code checker runs on the lead's worker, so that
-		// worker must advertise the provider checker capabilities); a vendor checker is unaffected.
-		if resolved.ProviderSource != nil && !workerSupportsProvider(worker, string(harness), runkind.CrossCheck, false) {
-			return store.Run{}, ErrCrossCheckUnavailable
+		// worker must advertise the provider checker capabilities); a vendor checker is unaffected. An
+		// organization-funded source (ProviderSource.Operator) additionally needs codex_provider_operator_v1
+		// for a Codex checker (PRD #5028 D4): CreateCodeCrossCheckChild applies the same term to the child's
+		// stamped mode, so this check only fails earlier than the insert would.
+		if resolved.ProviderSource != nil {
+			mode := providerKeyModeUser
+			if resolved.ProviderSource.Operator {
+				mode = providerKeyModeOperator
+			}
+			if !workerSupportsProvider(worker, string(harness), runkind.CrossCheck, mode, false) {
+				return store.Run{}, ErrCrossCheckUnavailable
+			}
 		}
 		contextBytes, e := json.Marshal(map[string]any{"issue_title": locked.IssueTitle, "issue_description": locked.IssueDescription})
 		if e != nil {

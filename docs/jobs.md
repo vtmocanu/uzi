@@ -171,7 +171,7 @@ A store failure while checking the token answers 503 `auth_unavailable` with no 
 | 409 | `job_terminal` | Cancel of a finished job |
 | 409 | `provider_source_unusable` | Your Claude source is a model provider that cannot serve the job: its key is missing or disabled, the provider is retired or gone, or its base URL is no longer on the operator allowlist. No job is created and it never falls back to your Anthropic token |
 | 409 | `provider_model_unmapped` | Your Claude source is a model provider whose model map does not map the job's model (see [Jobs on a model provider](#jobs-on-a-model-provider)) |
-| 409 | `provider_host_not_admitted_isolated` | The job names a site list in `egress_profile` while your Claude source is a model provider whose host is not one the operator listed for the isolated lane, or whose base URL is not `https` on port 443 (see [Jobs on a model provider](#jobs-on-a-model-provider)). No job is created. A Codex source does not affect jobs |
+| 409 | `provider_host_not_admitted_isolated` | The job names a site list in `egress_profile` while your Claude source is a model provider whose host is not one the operator listed for the isolated lane, or whose base URL is not `https` on port 443 (see [Jobs on a model provider](#jobs-on-a-model-provider)). No job is created |
 | 413 | `payload_too_large` | The create body is over 4 MiB |
 | 403 | `egress_profile_not_allowed` | A product token named a site list its product is not allowed to use |
 | 404 | `unknown_egress_profile` | `egress_profile` names no existing site list |
@@ -206,6 +206,10 @@ When your Claude source is a [custom model provider](./providers.md#use-a-provid
 - **Cost reads as unknown.** The model names are the gateway's, so the vendor price table does not apply; token counts are still recorded.
 - **The key is scrubbed from what the job publishes.** The bound key's forms are removed from messages, result fields and diagnostics, and a result `status` that contains a key form is rejected. An output file whose path contains a key form, or whose file name contains an upper- or mixed-case spelling of an all-lowercase key, is withheld. Its whole path is redacted first and the display name is then derived and capped, so it is reported under that scrubbed name, or as `withheld-output-<n>` when the scrubbed path still carries a case variant of the key. Every output file is also copied to a private capture and scanned for the key's bytes; a hit withholds that file as a `worker_unreadable` refusal while the job still completes with its other files. The scanner matches these forms of the key: raw, JSON-escaped, JSON with `\/`, `\u` escapes of `<`, `>` and `&` (`\u003c` and so on, both hex cases) and of U+2028 and U+2029 (`\u2028`, `\u2029`), and percent-encoded (both hex cases, and `+` for a space). Any other encoding or transformation, such as base64, is not detected. This protects against accidental publication only. The job's agent can read its own environment, so it is not a defence against a malicious or prompt-injected job, which can see the key ([ADR-4320 D5](../adr/4320-custom-model-providers.md)).
 - **Inputs go to your gateway.** The prompt, input files and everything the job reads are sent to your provider's gateway, and through any redirect it issues (see the redirect warning in [Model providers](./providers.md)). For a job with a site list that includes the pages the fetch tool saved. This holds for a job created with a product (`uzp_`) token too: it routes the product's inputs to the owner's gateway.
+
+The job API uses Claude. Codex providers, including organization-funded definitions, cannot run
+jobs through this API. The run resolver also refuses an explicit vendor Codex job request if either
+provider source is selected.
 
 ### Site-list jobs on a provider
 
