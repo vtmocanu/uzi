@@ -436,28 +436,32 @@ test("a base whose own attribute values are not UTF-8 is refused in preflight, n
   assert.match(artifact.patch.toString(), /\+# changed/);
 });
 
-test("a symlinked .gitattributes is read from the base's index in preflight, as the capture reads it", async t => {
+test("a symlinked .gitattributes at any depth is an unsupported entry; a regular one and a link to one are not", async t => {
   const r = newRepo(t);
-  // Git will not follow a symlinked .gitattributes in the working tree and falls back to the index copy,
-  // the link's target text, which the capture's index holds. The probe must see the same attributes.
-  const invalid = Buffer.concat([Buffer.from("* filter=x"), Buffer.from([0xff, 0xfe]), Buffer.from("\n")]);
-  const base = importCommit(r, [readmeEntry(), { path: ".gitattributes", data: invalid, mode: "120000" }, { path: "a.dat", data: "a\n" }]);
+  // Git reads a symlinked .gitattributes only from the index: the capture's check-attr would apply the link
+  // target's rules while its clean conversion (hash-object --path) would not, so the unchanged base would
+  // not round-trip. The preflight refuses it before any model call.
+  const base = importCommit(r, [
+    readmeEntry(),
+    { path: ".gitattributes", data: "*.txt text eol=crlf\n", mode: "120000" },
+    { path: "sub/.gitattributes", data: "* ident\n", mode: "120000" },
+    { path: "notes.txt", data: "a\nb\n" }, { path: "sub/a.txt", data: "a\n" },
+  ]);
   checkout(r, base);
-  assert.ok(fs.lstatSync(path.join(r.repo, ".gitattributes")).isSymbolicLink());
+  assert.ok(fs.lstatSync(path.join(r.repo, "sub/.gitattributes")).isSymbolicLink());
   assert.deepEqual(await r.cache().evalBaseSupported(r.repo, base),
-    { supported: false, kind: "unsupported_entry", value: 1, limit: 0, lowerBound: true });
-  assert.deepEqual(fs.readdirSync(path.join(r.repo, ".git")).filter(name => name.startsWith("uzi-eval-probe-")), [],
-    "the probe's conversion repository and index are removed");
+    { supported: false, kind: "unsupported_entry", value: 2, limit: 0, lowerBound: false });
 
-  // The control: the same link with a UTF-8 target is admitted, and the capture of an edit reads it.
-  const valid = importCommit(r, [readmeEntry(), { path: ".gitattributes", data: "* filter=xé\n", mode: "120000" }, { path: "a.dat", data: "a\n" }]);
-  checkout(r, valid);
-  const cache = r.cache();
-  const admission = await admit(cache, r.repo, valid);
-  fs.writeFileSync(path.join(r.repo, "README.md"), "# changed\n");
-  const artifact = await cache.captureEvalArtifact(r.repo, valid, admission, []);
-  assert.ok("patch" in artifact);
-  assert.match(artifact.patch.toString(), /\+# changed/);
+  // The control: a regular .gitattributes, a file merely named like one and a symlink pointing at one are admitted.
+  const control = importCommit(r, [
+    readmeEntry(),
+    { path: ".gitattributes", data: "*.txt text eol=lf\n" },
+    { path: "docs/x.gitattributes", data: "* text\n", mode: "120000" },
+    { path: "attributes-link", data: ".gitattributes", mode: "120000" },
+    { path: "notes.txt", data: "a\nb\n" },
+  ]);
+  checkout(r, control);
+  assert.equal((await admit(r.cache(), r.repo, control)).leaves, 5);
 });
 
 test("the probe and the capture ask check-attr the same question of an unchanged candidate", async t => {

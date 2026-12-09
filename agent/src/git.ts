@@ -4900,6 +4900,11 @@ function evalPathRefused(name: string): boolean {
     name === ".uzi/scratch" || name.startsWith(".uzi/scratch/");
 }
 
+/** Whether a path names a `.gitattributes` file, at any depth. */
+function evalAttributesFile(name: string): boolean {
+  return name === ".gitattributes" || name.endsWith("/.gitattributes");
+}
+
 const EVAL_TREE_ROW = /^040000 tree [0-9a-f]{40}\t/;
 /** A submodule row, matched on the ASCII bytes before the path so any path bytes (valid UTF-8 or not) leave it a gitlink. */
 const EVAL_GITLINK_ROW = /^160000 commit [0-9a-f]{40}\t/;
@@ -10331,9 +10336,10 @@ export class GitCache {
    * its path bytes are), leaf count, per-path blob bytes, the largest single blob, the check-attr
    * output size, and last that output's strict UTF-8 decoding (an `unsupported_entry` of at least 1).
    * An overflow whose stream is not identified, or any Git failure, throws instead of refusing. The
-   * attribute probe reads `.gitattributes` from the working tree, with the base read into a temporary
-   * index as the capture's is, so its result is only meaningful on a clean checkout of the base, which
-   * is the state at the runner's call site.
+   * attribute probe reads `.gitattributes` from the working tree, so its result is only meaningful on a
+   * clean checkout of the base, which is the state at the runner's call site. A symlinked
+   * `.gitattributes` is an unsupported entry: Git reads such a file only from the index, which the
+   * capture's check-attr consults and its clean conversion (`hash-object --path`) does not.
    */
   async evalBaseSupported(clonePath: string, base: string): Promise<EvalBaseVerdict> {
     if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
@@ -10358,7 +10364,10 @@ export class GitCache {
       try { row = decodeEvalField(field); } catch { unsupported++; continue; }
       if (EVAL_TREE_ROW.test(row)) continue;
       const match = EVAL_LEAF_ROW.exec(row);
-      if (!match || evalPathRefused(match[3]!)) { unsupported++; continue; }
+      if (!match || evalPathRefused(match[3]!) || (match[1] === "120000" && evalAttributesFile(match[3]!))) {
+        unsupported++;
+        continue;
+      }
       entries.push({ oid: match[2]!, name: match[3]! });
     }
     if (gitlinks > 0) return { supported: false, kind: "gitlink", value: gitlinks, limit: 0, lowerBound: false };
@@ -10386,13 +10395,9 @@ export class GitCache {
       // The same bound the capture applies, from the same listing, so an admitted base cannot overflow it there.
       const limit = evalAttributeLimit(listing.stdout.length);
       const conversionRepo = path.join(clonePath, ".git", `uzi-eval-probe-${randomUUID()}`);
-      const probeIndex = conversionRepo + ".index";
       try {
-        // The capture asks check-attr with the base read into a temporary index, and Git falls back to the
-        // index copy of a `.gitattributes` it will not read from the working tree (a symlink). Ask with the same.
-        const probeEnv = { GIT_INDEX_FILE: probeIndex, GIT_NO_REPLACE_OBJECTS: "1", GIT_ALLOW_PROTOCOL: "" };
-        await this.evalRead(clonePath, ["read-tree", base], probeEnv);
-        const conversion = await this.evalConversionSetup(clonePath, conversionRepo, probeEnv);
+        const conversion = await this.evalConversionSetup(clonePath, conversionRepo,
+          { GIT_NO_REPLACE_OBJECTS: "1", GIT_ALLOW_PROTOCOL: "" });
         const attributes = await this.evalCheckAttributes(clonePath, conversion, entries.map(entry => entry.name), limit);
         if (attributes.exceeded) {
           if (attributes.stream === undefined) throw new Error("eval base attribute probe failed");
@@ -10408,8 +10413,6 @@ export class GitCache {
         }
       } finally {
         await fs.rm(conversionRepo, { recursive: true, force: true });
-        await fs.rm(probeIndex, { force: true });
-        await fs.rm(probeIndex + ".lock", { force: true });
       }
     }
     return { supported: true, admission: {
