@@ -23,9 +23,70 @@ Use `--effort a=high` or `--provider-id b=<provider-id>` for a candidate-specifi
 
 Use `uzi eval list` to find evals and `uzi eval get <eval-id>` to see the draft and current trials. Both show the eval's repository and issue (the CLI still works against an older server that omits them). `list --cursor <cursor>` continues a page. `get`, `list` and `report` support `--json`. `uzi eval cancel <eval-id>` stops admission, cancels active trial and grading work, and revokes holdout custody for teardown. Eval trial and holdout runs belong to their eval: inputs sent to them through `POST /api/runs/{id}/inputs` (cancel, follow-up, plan decisions, pause, extend and the other input kinds) or through the chat steer route, or the chat cancel route (except for an orphaned trial, below), are refused with HTTP 409 and reason `eval_input_not_allowed`. To stop one, use `uzi eval cancel <eval-id>`; a holdout run finishes once its teardown is confirmed. One exception: deleting an eval removes its trial links but can leave a nonterminal trial run behind. You can end that orphaned run with `uzi run cancel <run-id>` (`POST /api/runs/{id}/inputs` with kind `cancel`, or the chat cancel route, which submits the same input), which succeeds only once the run's eval trial link no longer exists. A trial of an existing eval is still refused with "this run is controlled through its eval; to stop it, cancel the eval", every other input on any eval trial is still refused, and so is resume-now. `uzi eval delete <eval-id>` removes a draft or a finished eval and its artifacts.
 
-The report distinguishes trials that never started, worker loss, and other failures. For older evals with neither a reviewer nor a holdout, a completed trial with a nonempty patch counts as a pass. Infrastructure failures are reported separately. Queue time ends at first start. Active time excludes budget pauses and includes usage-limit waits. A custom provider's response time contributes to trial duration. A base commit that contains a Git submodule cannot be captured, so its trials fail with `unsupported_base` before any model call.
+The report distinguishes trials that never started, worker loss, and other failures. For older evals with neither a reviewer nor a holdout, a completed trial with a nonempty patch counts as a pass. Infrastructure failures are reported separately. Queue time ends at first start. Active time excludes budget pauses and includes usage-limit waits. A custom provider's response time contributes to trial duration. A trial whose base commit the capture cannot stage fails with `unsupported_base` before any model call; see [Repository size limits](#repository-size-limits).
 
 Use `uzi eval patch --json` to receive the patch in the `patch_base64` field. For finished evals, patch bytes are retained for up to 30 days and subject to a 200 MiB patch-and-pack cap per owner. Size and outcome summaries remain after artifact removal. Ordinary trials have no hard sandbox disk quota on a cold fetch or checkout.
+
+## Repository size limits
+
+The worker measures a trial's base commit against fixed limits before any model call, then sizes the capture of the trial's result from the base it admitted. This section covers a trial's base commit, its captured changes and its artifact.
+
+### Base commit check
+
+Before any model call, the worker checks the trial's base commit and refuses it with `failure_reason` `unsupported_base` when the base:
+
+| Kind | The base |
+|---|---|
+| `gitlink` | contains a Git submodule |
+| `unsupported_entry` | contains an entry the capture cannot stage: a path that is not UTF-8, a `.git` path component, a `.uzi/scratch` path, or an unsupported entry type |
+| `leaf_count` | has more than 65,536 files |
+| `listing_bytes` | has a tree listing (`git ls-tree -r -t -z`, directory records included) over 6 MiB |
+| `tree_bytes` | has more than 1 GiB of file content, counted per path (content stored at two paths counts twice) |
+| `file_bytes` | has a single file over 128 MiB; this is conservative, so it also refuses files the capture could stream |
+| `attribute_bytes` | has `.gitattributes` whose attribute output for the base's own paths exceeds the capture's attribute allowance (see [Capture allowances](#capture-allowances)) |
+
+`failure_reason` stays `unsupported_base` for every kind. The trial run's log carries a worker status line naming the kind, the measured value and the limit. The value reads "at least" when the measurement stopped at the limit.
+
+The check covers the base tree itself: its entries, files, listing, file content, largest file and the base's own attribute output. It does not cover what the candidate changes.
+
+### Capture allowances
+
+The capture takes its allowances from the base the check admitted. Exceeding one ends the trial with `artifact_capture`. These allowances are relative to the base:
+
+- Up to 8,192 paths that are not in the base.
+- A listing up to the base's listing plus 2 MiB, directory records included.
+- Worktree reads up to the base's file content plus 64 MiB.
+- Attribute output, stdout and stderr each, up to 6 × (the base's listing plus 2 MiB).
+
+These limits are fixed and do not grow with the base:
+
+- 64 MiB of changed content.
+- 2 MiB of diff metadata.
+- 2 MiB each for the untracked-file listing, `.git/info/attributes` and filter configuration.
+- 128 MiB per file that Git converts (eol, encoding).
+- The credential scan, at 16,384 objects and 66 MiB.
+
+### After model work
+
+The check above runs before any model call, but capture can still fail afterward with `artifact_capture` in three cases:
+
+- Checkout expansion from eol or encoding conversions.
+- A converted file over the 128 MiB buffer.
+- Candidate output over its allowances, including attributes the candidate adds and content it commits at several paths beyond the base's file content plus 64 MiB.
+
+### Artifact limits
+
+The patch and its pack are 2 MiB each. Over either, the trial records only the size (`diff_too_large`).
+
+### Publication scan
+
+The publication scan is optional. The worker attaches the scan inputs only when all of these hold:
+
+- There are at most 16,384 changed entries.
+- The scan text and the snapshot are within 8 MiB each.
+- The patch has no binary hunk.
+
+The scanner also stops at 16,384 path components. Otherwise the scan is skipped and the artifact carries no publication-scan proof. The trial is not refused; draft publication requires a clean scan, as described in [Review trials in GitHub drafts](#review-trials-in-github-drafts).
 
 ## Use the Evals tab
 
