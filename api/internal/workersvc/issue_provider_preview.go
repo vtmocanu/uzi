@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -101,7 +102,7 @@ func (s *Service) PreviewIssueProviders(ctx context.Context, userID, repoID uuid
 			maps = append(maps, previewProviderMap{ID: profile.ID, Models: src.ModelMap})
 		}
 	}
-	refusals, err := previewTemplateRefusals(ctx, q, userID, maps)
+	refusals, err := s.previewTemplateRefusals(ctx, userID, maps)
 	if err != nil {
 		return out, err
 	}
@@ -176,7 +177,7 @@ type previewProviderMap struct {
 	Models providers.ModelMap `json:"models"`
 }
 
-func previewTemplateRefusals(ctx context.Context, q *store.Queries, userID uuid.UUID, candidates []previewProviderMap) (map[uuid.UUID]error, error) {
+func (s *Service) previewTemplateRefusals(ctx context.Context, userID uuid.UUID, candidates []previewProviderMap) (map[uuid.UUID]error, error) {
 	if len(candidates) == 0 {
 		return nil, nil
 	}
@@ -186,7 +187,29 @@ func previewTemplateRefusals(ctx context.Context, q *store.Queries, userID uuid.
 	}
 	// Match the Unicode whitespace trimmed by strings.TrimSpace in modelMapped.
 	const whitespace = " \t\n\v\f\r\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
-	checks, err := q.CheckPreviewProviderTemplates(ctx, store.CheckPreviewProviderTemplatesParams{
+	// The check covers the entire roster in one statement. Limit its database
+	// time without accepting a partial result or loading a page into Go.
+	if s.txBeginner == nil {
+		return nil, errHarnessStoreUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	tx, err := s.txBeginner.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("provider model preview: begin: %w", err)
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 250*time.Millisecond)
+		defer cancel()
+		_ = tx.Rollback(cleanup)
+	}()
+	if _, err := tx.Exec(ctx, "SET TRANSACTION READ ONLY"); err != nil {
+		return nil, fmt.Errorf("provider model preview: read only: %w", err)
+	}
+	if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = '2s'"); err != nil {
+		return nil, fmt.Errorf("provider model preview: deadline: %w", err)
+	}
+	checks, err := store.New(tx).CheckPreviewProviderTemplates(ctx, store.CheckPreviewProviderTemplatesParams{
 		UserID: pgconv.UUID(userID), Aliases: providers.ModelAliases, Candidates: encoded, Whitespace: whitespace,
 	})
 	if err != nil {

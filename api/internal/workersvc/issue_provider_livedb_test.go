@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/providers"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -189,5 +191,31 @@ func TestIssueProviderPreviewChecksFullAllocatedRosterLiveDB(t *testing.T) {
 		AND name='provider-preview-bound-300'`, fx.userID)
 	if out := preview(); len(out.Candidates) != 0 || out.Selected != nil || !errors.Is(out.Refusal, ErrProviderModelUnmapped) {
 		t.Fatalf("unmapped lead role in large roster gave %+v", out)
+	}
+}
+
+func TestIssueProviderPreviewRosterStatementTimeoutLiveDB(t *testing.T) {
+	fx := newProvFix(t)
+	ctx := fx.env.ctx
+	tx, err := fx.env.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "LOCK TABLE agent_templates IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	candidate := previewProviderMap{ID: uuid.New(), Models: providers.ModelMap{}}
+	refusals, err := fx.svc.previewTemplateRefusals(ctx, fx.userID, []previewProviderMap{candidate})
+	var pgErr *pgconn.PgError
+	if refusals != nil || !errors.As(err, &pgErr) || pgErr.Code != "57014" {
+		t.Fatalf("blocked roster check = %v, %v; want PostgreSQL statement timeout and no result", refusals, err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	refusals, err = fx.svc.previewTemplateRefusals(ctx, fx.userID, []previewProviderMap{candidate})
+	if err != nil || len(refusals) != 0 {
+		t.Fatalf("roster check after contention = %v, %v", refusals, err)
 	}
 }
