@@ -1006,7 +1006,7 @@ requires its worker to advertise
 
 The shared checker brief asks both families to enumerate requirements from the
 issue snapshot and linked repository PRDs with existing tools, deadlines and
-read/search limits; plan-stage claims carry the lead's creation-time issue-comment snapshot as fenced untrusted data (absent for isolated checkers or when over the envelope limit) and URLs are not fetched.
+read/search limits; plan-stage claims carry the lead's creation-time issue-comment snapshot as fenced untrusted data (absent, shown as `not supplied`, when there is no snapshot, the API is older, the checker is isolated, or it would exceed the envelope limit) and URLs are not fetched.
 Omitted/partly covered requirements use warning `Requirement gap:`; hosted,
 live or maintainer-only verification uses info `Coverage uncertainty:`.
 Every coverage item uses one of these prefixes; defects never use either.

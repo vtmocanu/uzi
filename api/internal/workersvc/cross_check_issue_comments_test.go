@@ -25,6 +25,20 @@ func TestMarshalCrossCheckClaimIssueComments(t *testing.T) {
 		}
 	})
 
+	t.Run("fitting comments ride with owner steering", func(t *testing.T) {
+		p := boundedCheckerFixture(t)
+		p.IssueComments = issueCommentsFixture()
+		p.CrossCheckOwnerSteering = steeringFor("{}")
+		raw, err := MarshalCrossCheckClaim(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(raw)
+		if !strings.Contains(s, `"issue_comments"`) || !strings.Contains(s, "cross_check_owner_steering") {
+			t.Fatal("steered claim must carry both fitting comments and steering")
+		}
+	})
+
 	t.Run("near-limit candidate drops comments without refusing", func(t *testing.T) {
 		p := boundedCheckerFixture(t)
 		p.Branch = strPtr("")
