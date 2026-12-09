@@ -512,6 +512,10 @@ unavailable with no verdict (`provider_source_unusable` internally; no new publi
 
 ### Operators: rollout and keys
 
+- **Scheduled provider choices.** When upgrading from an image that predates per-schedule
+  provider choices, stop the old API and scheduler and drain in-flight work, including
+  **Run Now** requests, before allowing provider-choice writes on the upgraded API. For a
+  downgrade, follow [Rolling back the API image](./scheduling.md#rolling-back-the-api-image).
 - **Organization-funded claims.** Workers also need `codex_provider_operator_v1` for organization-funded
   Codex runs, judges and checkers. This gates credential delivery to workers with provider-key screening.
   If otherwise eligible workers lack it, queued runs report “no worker that supports organization-funded

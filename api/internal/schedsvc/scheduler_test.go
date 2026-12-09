@@ -437,6 +437,22 @@ func (f *fakeRuns) TransitionCIWatchEpisode(_ context.Context, tr workersvc.CIWa
 	return f.ciTransitionErr
 }
 
+func (f *fakeRuns) PreflightScheduleProvider(context.Context, store.RunSchedule, *workersvc.Harness, *string, bool) (workersvc.ScheduleProviderSelection, error) {
+	return workersvc.ScheduleProviderSelection{}, nil
+}
+
+func (f *fakeRuns) ResolveVendorHarnessForUser(ctx context.Context, userID uuid.UUID, h *workersvc.Harness) (workersvc.Harness, error) {
+	return f.ResolveHarnessForUser(ctx, userID, h)
+}
+
+func (f *fakeRuns) ScheduleCredentialDisabledForChoice(ctx context.Context, userID uuid.UUID, o *workersvc.CredentialOverride, h *workersvc.Harness, _ bool) error {
+	return f.ScheduleCredentialDisabled(ctx, userID, o, h)
+}
+
+func (f *fakeRuns) CheckStoredScheduleCredentialOverride(ctx context.Context, userID uuid.UUID, o *workersvc.CredentialOverride, _ bool) error {
+	return f.CheckStoredCredentialOverrideEnabled(ctx, userID, o)
+}
+
 func (f *fakeRuns) CheckStoredCredentialOverrideEnabled(context.Context, uuid.UUID, *workersvc.CredentialOverride) error {
 	return f.credDisabledErr
 }
@@ -483,7 +499,7 @@ func (f *fakeRuns) CreateRun(_ context.Context, userID, repoID uuid.UUID, issueI
 	f.runs = append(f.runs, runCall{userID, repoID, issueIID, waitOnLimit, mrReworkEnabled, false, nil, false, force, credOverride, nil})
 	return store.Run{ID: uuid.New()}, nil
 }
-func (f *fakeRuns) CreateScheduledRun(_ context.Context, userID, repoID uuid.UUID, issueIID int64, _ string, waitOnLimit *bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, _ *workersvc.SeededPlan, credOverride *workersvc.CredentialOverride, explicit *workersvc.Harness, progress *workersvc.OnceFireProgress) (store.Run, error) {
+func (f *fakeRuns) CreateScheduledRun(_ context.Context, userID, repoID uuid.UUID, issueIID int64, _ string, waitOnLimit *bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, _ *workersvc.SeededPlan, credOverride *workersvc.CredentialOverride, explicit *workersvc.Harness, progress *workersvc.OnceFireProgress, _ ...workersvc.ScheduleDispatch) (store.Run, error) {
 	// The non-auto-approve scheduled path: recorded in the same `runs` bucket as
 	// CreateRun so the existing wait-on-limit / path-selection count assertions still
 	// observe it, but tagged scheduled=true so a test can prove the scheduler routed
@@ -512,7 +528,7 @@ func (f *fakeRuns) CreateAutopilotRun(_ context.Context, userID, repoID uuid.UUI
 	f.autopilot = append(f.autopilot, autopilotCall{userID, repoID, issueIID, description, nil, nil, nil, false, nil, explicit})
 	return store.Run{ID: uuid.New()}, nil
 }
-func (f *fakeRuns) CreateScheduledAutopilotRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, description string, waitOnLimit *bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, credOverride *workersvc.CredentialOverride, explicit *workersvc.Harness, progress *workersvc.OnceFireProgress) (store.Run, error) {
+func (f *fakeRuns) CreateScheduledAutopilotRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, description string, waitOnLimit *bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, credOverride *workersvc.CredentialOverride, explicit *workersvc.Harness, progress *workersvc.OnceFireProgress, _ ...workersvc.ScheduleDispatch) (store.Run, error) {
 	// The auto-approve scheduled path (PRD #274 Decision 1a): recorded in the same
 	// `autopilot` bucket as CreateAutopilotRun so the existing count assertions still
 	// observe it, but it CAPTURES waitOnLimit (which CreateAutopilotRun drops), the
@@ -1999,7 +2015,7 @@ func TestFireSweepCapped(t *testing.T) {
 		h := newHarness()
 		h.st.sweepRows = []store.ListSweepCandidateIssuesRow{{ForgeIssueIid: 96}}
 		h.st.sweepCount = 9
-		out, err := h.sched.fireSweep(context.Background(), h.assignedSweepSchedule(pgtype.Int4{}), false)
+		out, err := h.sched.fireSweep(context.Background(), h.assignedSweepSchedule(pgtype.Int4{}), false, workersvc.ScheduleDispatch{})
 		if err != nil {
 			t.Fatalf("fireSweep: %v", err)
 		}
@@ -2039,7 +2055,7 @@ func TestFireSweepCapped(t *testing.T) {
 		h.st.sweepRows = []store.ListSweepCandidateIssuesRow{{ForgeIssueIid: 96}}
 		h.st.sweepCount = 4
 		h.st.sweepMatched = ptrI64(10)
-		out, err := h.sched.fireSweep(context.Background(), h.assignedSweepSchedule(pgtype.Int4{Int32: 1, Valid: true}), false)
+		out, err := h.sched.fireSweep(context.Background(), h.assignedSweepSchedule(pgtype.Int4{Int32: 1, Valid: true}), false, workersvc.ScheduleDispatch{})
 		if err != nil {
 			t.Fatalf("fireSweep: %v", err)
 		}
@@ -3487,7 +3503,7 @@ func TestFireSweepDefaultResolvesFromCatalog(t *testing.T) {
 		Enabled:     true,
 	}
 
-	out, err := h.sched.fireSweep(context.Background(), sched, false)
+	out, err := h.sched.fireSweep(context.Background(), sched, false, workersvc.ScheduleDispatch{})
 	if err != nil {
 		t.Fatalf("fireSweep: %v", err)
 	}
@@ -3559,7 +3575,7 @@ func TestFireSweepAssignedDefaultThreadsSelectorAndBotID(t *testing.T) {
 		Enabled:     true,
 	}
 
-	out, err := h.sched.fireSweep(context.Background(), sched, false)
+	out, err := h.sched.fireSweep(context.Background(), sched, false, workersvc.ScheduleDispatch{})
 	if err != nil {
 		t.Fatalf("fireSweep: %v", err)
 	}
@@ -3630,7 +3646,7 @@ func TestFireSweepLabelSweepThreadsUziLabel(t *testing.T) {
 			h := newHarness()
 			h.set.uziLabel = c.setting
 			h.st.sweepRows = []store.ListSweepCandidateIssuesRow{{ForgeIssueIid: 7}}
-			if _, err := h.sched.fireSweep(context.Background(), h.sweepSchedule(pgtype.Int4{}), false); err != nil {
+			if _, err := h.sched.fireSweep(context.Background(), h.sweepSchedule(pgtype.Int4{}), false, workersvc.ScheduleDispatch{}); err != nil {
 				t.Fatalf("fireSweep: %v", err)
 			}
 			if h.st.sweepUziLabelParam != c.want {
@@ -3653,7 +3669,7 @@ func TestFireSweepLabelSweepThreadsLabelSelector(t *testing.T) {
 	s := h.sweepSchedule(pgtype.Int4{}) // user-origin, Labels ["PRD"]
 	h.st.sweepRows = []store.ListSweepCandidateIssuesRow{{ForgeIssueIid: 7}}
 
-	out, err := h.sched.fireSweep(context.Background(), s, false)
+	out, err := h.sched.fireSweep(context.Background(), s, false, workersvc.ScheduleDispatch{})
 	if err != nil {
 		t.Fatalf("fireSweep: %v", err)
 	}
@@ -3692,7 +3708,7 @@ func TestFireSweepDefaultUnknownSlugParks(t *testing.T) {
 		Status:      "active",
 		Enabled:     true,
 	}
-	_, err := h.sched.fireSweep(context.Background(), sched, false)
+	_, err := h.sched.fireSweep(context.Background(), sched, false, workersvc.ScheduleDispatch{})
 	if !errors.Is(err, ErrBadConfig) {
 		t.Fatalf("unknown slug error = %v, want ErrBadConfig", err)
 	}
@@ -3852,7 +3868,7 @@ func TestFireSweepDefaultComposesBakedAndOverlay(t *testing.T) {
 	}
 	h.st.sweepRows = []store.ListSweepCandidateIssuesRow{{ForgeIssueIid: 7}}
 
-	if _, err := h.sched.fireSweep(context.Background(), newSweepDefault(h, overlay), false); err != nil {
+	if _, err := h.sched.fireSweep(context.Background(), newSweepDefault(h, overlay), false, workersvc.ScheduleDispatch{}); err != nil {
 		t.Fatalf("fireSweep: %v", err)
 	}
 	if len(h.runs.autopilot) != 1 {
@@ -3884,7 +3900,7 @@ func TestFireSweepDefaultEmptyOverlayEqualsBakedOnly(t *testing.T) {
 	}
 	h.st.sweepRows = []store.ListSweepCandidateIssuesRow{{ForgeIssueIid: 7}}
 
-	if _, err := h.sched.fireSweep(context.Background(), newSweepDefault(h, ""), false); err != nil {
+	if _, err := h.sched.fireSweep(context.Background(), newSweepDefault(h, ""), false, workersvc.ScheduleDispatch{}); err != nil {
 		t.Fatalf("fireSweep: %v", err)
 	}
 	if len(h.runs.autopilot) != 1 {
@@ -3921,7 +3937,7 @@ func TestFireSweepUserRowUsesColumnVerbatim(t *testing.T) {
 		Enabled:     true,
 	}
 
-	if _, err := h.sched.fireSweep(context.Background(), sched, false); err != nil {
+	if _, err := h.sched.fireSweep(context.Background(), sched, false, workersvc.ScheduleDispatch{}); err != nil {
 		t.Fatalf("fireSweep: %v", err)
 	}
 	if len(h.runs.autopilot) != 1 {

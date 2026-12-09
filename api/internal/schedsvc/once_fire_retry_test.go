@@ -276,8 +276,8 @@ type cancelAfterRuns struct {
 	cancel context.CancelFunc
 }
 
-func (r *cancelAfterRuns) CreateScheduledAutopilotRun(ctx context.Context, user, repo uuid.UUID, iid int64, description string, wait *bool, rework *bool, model *string, subagent bool, credential *workersvc.CredentialOverride, harness *workersvc.Harness, progress *workersvc.OnceFireProgress) (store.Run, error) {
-	run, err := r.fakeRuns.CreateScheduledAutopilotRun(ctx, user, repo, iid, description, wait, rework, model, subagent, credential, harness, progress)
+func (r *cancelAfterRuns) CreateScheduledAutopilotRun(ctx context.Context, user, repo uuid.UUID, iid int64, description string, wait *bool, rework *bool, model *string, subagent bool, credential *workersvc.CredentialOverride, harness *workersvc.Harness, progress *workersvc.OnceFireProgress, dispatch ...workersvc.ScheduleDispatch) (store.Run, error) {
+	run, err := r.fakeRuns.CreateScheduledAutopilotRun(ctx, user, repo, iid, description, wait, rework, model, subagent, credential, harness, progress, dispatch...)
 	if iid == 96 {
 		r.cancel()
 	}

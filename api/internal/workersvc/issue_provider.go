@@ -37,11 +37,15 @@ func (c issueProviderChoice) named() bool      { return c.mode == issueProviderN
 func (c issueProviderChoice) vendorOnly() bool { return c.mode == issueProviderNone }
 
 func (s *Service) resolveIssueProviderChoice(ctx context.Context, userID uuid.UUID, value string, explicit *Harness, capture *issueinput.Capture, projectID, issueIID int64, tokenOverride bool) (issueProviderChoice, error) {
+	q, _ := s.q.(*store.Queries)
+	return resolveIssueProviderChoiceOn(ctx, q, userID, value, explicit, capture, projectID, issueIID, tokenOverride)
+}
+
+func resolveIssueProviderChoiceOn(ctx context.Context, q *store.Queries, userID uuid.UUID, value string, explicit *Harness, capture *issueinput.Capture, projectID, issueIID int64, tokenOverride bool) (issueProviderChoice, error) {
 	if value == issueProviderNone {
 		return issueProviderChoice{mode: issueProviderNone}, nil
 	}
-	q, ok := s.q.(*store.Queries)
-	if !ok {
+	if q == nil {
 		return issueProviderChoice{}, errHarnessStoreUnavailable
 	}
 	row, err := findIssueProvider(ctx, q, userID, strings.TrimSpace(value))
@@ -87,8 +91,10 @@ func checkNamedIssueProvider(row store.GetVisibleProviderForUseRow, explicit *Ha
 		return ErrIssueProviderModeUnsupported
 	}
 	engine := Harness(row.Engine)
-	if _, err := ResolveIssueHarness(capture, projectID, issueIID, &engine); err != nil {
-		return err
+	if capture != nil || issueIID != 0 {
+		if _, err := ResolveIssueHarness(capture, projectID, issueIID, &engine); err != nil {
+			return err
+		}
 	}
 	if explicit != nil && *explicit != engine {
 		return ErrIssueProviderHarnessConflict

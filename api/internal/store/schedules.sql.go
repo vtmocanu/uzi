@@ -1778,7 +1778,8 @@ type UpdateRunScheduleParams struct {
 // none, so the handler cannot edit another user's schedule. next_fire_at is recomputed
 // in Go from the new timing and passed here.
 //
-// A config edit also REVIVES the schedule to status='active'. Without this, a terminal
+// A config edit revives the schedule to status='active' unless preserve_status is set
+// for a once edit keeping its existing due slot. Without revival, a terminal
 // 'fired' once-schedule or a 'error'-parked schedule (repo was disconnected) could be
 // edited to a valid future config that is stored but never claimed — ClaimDueSchedules
 // gates on status='active' — a silently dead reschedule. Editing the config is the

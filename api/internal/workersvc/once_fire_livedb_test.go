@@ -3,6 +3,7 @@ package workersvc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -792,5 +793,70 @@ func TestOnceFireLedgerPkeyConflictMapsToRecordedLiveDB(t *testing.T) {
 	}
 	if n := f.runs(t); n != 0 {
 		t.Fatalf("%d run row(s) survived the conflicted admission, want 0", n)
+	}
+}
+
+func TestScheduleProviderEditFencesAdmissionAndSummaryLiveDB(t *testing.T) {
+	for _, initialVendor := range []bool{false, true} {
+		for _, tick := range []bool{false, true} {
+			t.Run(fmt.Sprintf("initial_vendor_%t_tick_%t", initialVendor, tick), func(t *testing.T) {
+				f := newOnceFx(t)
+				ctx := f.env.ctx
+				mode := pgtype.Text{String: "vendor_only", Valid: true}
+				observed := f.sched
+				if initialVendor {
+					var err error
+					observed, err = f.env.q.UpdateScheduleProviderChoice(ctx, store.UpdateScheduleProviderChoiceParams{ID: observed.ID, UserID: f.user, ProviderChoiceMode: mode})
+					if err != nil {
+						t.Fatal(err)
+					}
+					mode = pgtype.Text{}
+				}
+				selection, err := f.svc.PreflightScheduleProvider(ctx, observed, nil, nil, false)
+				if err != nil || selection.VendorOnly() != initialVendor {
+					t.Fatalf("preflight = %v, %v", selection.VendorOnly(), err)
+				}
+				iid := f.issue(t)
+				edit, err := f.env.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = edit.Rollback(ctx) }()
+				edited, err := store.New(edit).UpdateScheduleProviderChoice(ctx, store.UpdateScheduleProviderChoiceParams{ID: observed.ID, UserID: f.user, ProviderChoiceMode: mode})
+				if err != nil {
+					t.Fatal(err)
+				}
+				started := make(chan error, 1)
+				go func() {
+					_, err := f.svc.CreateScheduledRun(ctx, f.user, f.repo, iid, "desc", nil, nil, nil, false, nil, nil, nil, nil, ScheduleDispatch{Schedule: observed, Tick: tick, Provider: selection})
+					started <- err
+				}()
+				waitBlocked(t, f.env, "%FROM run_schedules WHERE id%FOR UPDATE%")
+				finished := make(chan error, 1)
+				go func() {
+					res, err := f.svc.WriteOnceFireSummary(ctx, observed.ID, f.user, observed.FireEpoch, func(OnceFireSnapshot) (OnceFireWrite, error) {
+						return OnceFireWrite{}, errors.New("stale dispatch composed a summary")
+					}, observed)
+					if err == nil && (!res.Stale || res.Wrote) {
+						err = fmt.Errorf("stale summary result = %+v", res)
+					}
+					finished <- err
+				}()
+				if err := edit.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-started; !errors.Is(err, ErrOnceFireStale) {
+					t.Fatalf("admission with stale config = %v", err)
+				}
+				if err := <-finished; err != nil {
+					t.Fatal(err)
+				}
+				f.assertNothing(t, "refused stale dispatch")
+				current, err := f.env.q.GetRunSchedule(ctx, observed.ID)
+				if err != nil || current.DispatchRevision != edited.DispatchRevision || len(current.LastFire) != 0 || !current.NextFireAt.Time.Equal(observed.NextFireAt.Time) {
+					t.Fatalf("stale outcomes mutated the schedule: %v, %v", current.DispatchRevision, err)
+				}
+			})
+		}
 	}
 }

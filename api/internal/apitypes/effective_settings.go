@@ -275,6 +275,9 @@ func (o OptionalPreviewCredentialOverride) IsZero() bool { return !o.Present }
 // that replace the stored ones (an absent field means as stored). harness, model and
 // credential_override keep presence: omitted is as stored, null clears.
 type ScheduleSettingsPreviewRequest struct {
+	Provider              OptionalText                      `json:"provider,omitzero"`
+	RepoID                *string                           `json:"repo_id,omitempty"`
+	IssueIID              *int64                            `json:"issue_iid,omitempty"`
 	ScheduleID            *string                           `json:"schedule_id,omitempty"`
 	Target                *string                           `json:"target,omitempty"`
 	Harness               OptionalHarness                   `json:"harness,omitzero"`
@@ -325,16 +328,18 @@ type ScheduleAlternativeDTO struct {
 // harness.value is null, the four harness-dependent fields are null and Alternatives lists
 // Claude then Codex, neither marked as chosen.
 type ScheduleSettingsPreviewDTO struct {
-	Version       int                      `json:"version"`
-	Harness       *HarnessValueDTO         `json:"harness"`
-	Refusal       *string                  `json:"refusal"`
-	RefusalDetail *string                  `json:"refusal_detail"`
-	WorkerModel   *EffectiveModelCellDTO   `json:"worker_model"`
-	WorkerEffort  *EffectiveEffortCellDTO  `json:"worker_effort"`
-	Credential    *CredentialDTO           `json:"credential"`
-	Subagents     *EffectiveSubagentsDTO   `json:"subagents"`
-	Notes         []string                 `json:"notes"`
-	Alternatives  []ScheduleAlternativeDTO `json:"alternatives,omitempty"`
+	Provider           *StartPreviewProviderDTO   `json:"provider,omitempty"`
+	ProviderCandidates *[]StartPreviewProviderDTO `json:"provider_candidates,omitempty"`
+	Version            int                        `json:"version"`
+	Harness            *HarnessValueDTO           `json:"harness"`
+	Refusal            *string                    `json:"refusal"`
+	RefusalDetail      *string                    `json:"refusal_detail"`
+	WorkerModel        *EffectiveModelCellDTO     `json:"worker_model"`
+	WorkerEffort       *EffectiveEffortCellDTO    `json:"worker_effort"`
+	Credential         *CredentialDTO             `json:"credential"`
+	Subagents          *EffectiveSubagentsDTO     `json:"subagents"`
+	Notes              []string                   `json:"notes"`
+	Alternatives       []ScheduleAlternativeDTO   `json:"alternatives,omitempty"`
 	// PlanPhase (PRD #3252) is the plan-phase pair of a fire on Claude: present only when the
 	// owner's harness-specific planning model or effort applies (a schedule's model pin is frozen into both
 	// phases, so the planning model then yields to it), omitted otherwise. With the harness chosen

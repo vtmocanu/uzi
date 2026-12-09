@@ -557,30 +557,43 @@ func modelMapped(m providers.ModelMap, model string) bool {
 // claim assembly resolves for a Claude run, through the same resolveLeadSettings the claim calls: a
 // compatible frozen model (run override or schedule pin) wins, else the owner's Claude lane default
 // (a Codex role token there, or an incompatible frozen model, is dropped exactly as at the claim),
-// else the CLI default (the sonnet alias). Templates with no model inherit the lead's, and a template
-// the run's agent exclusions drop is not checked. Repo-sourced agents are only known after the
+// else the allocated lead template, then the CLI default (the sonnet alias). Templates with
+// no model inherit the lead's, as do subagents whose model is overridden by the lead's.
+// A template the run's agent exclusions drop is not checked. Repo-sourced agents are only known after the
 // worker detects the repo roster, and models that only exist at spawn (summary, classifier, advice,
 // later agent selection) are checked at their spawn (PRD module 7; worker-side, not here).
 func (s *Service) checkProviderModels(ctx context.Context, q *store.Queries, run store.Run, src providerSource) error {
-	return s.checkProviderModelsWithTemplates(ctx, q, run, src, false)
+	_, err := s.checkProviderModelsWithTemplates(ctx, q, run, src, false)
+	return err
 }
 
-func (s *Service) checkProviderModelsWithTemplates(ctx context.Context, q *store.Queries, run store.Run, src providerSource, preview bool) error {
+func (s *Service) checkProviderModelsWithTemplates(ctx context.Context, q *store.Queries, run store.Run, src providerSource, preview bool) (bool, error) {
+	needsTemplates, err := checkProviderLeadModels(ctx, q, run, src)
+	if err != nil || !needsTemplates || preview {
+		// The picker checks the remaining templates against all candidate maps in one statement.
+		return needsTemplates, err
+	}
+	return false, checkProviderTemplateModels(ctx, q, run, src)
+}
+
+// checkProviderLeadModels checks the phase models and reports whether any phase
+// still uses the allocated subagents' own model pins.
+func checkProviderLeadModels(ctx context.Context, q *store.Queries, run store.Run, src providerSource) (bool, error) {
 	if src.Engine == providers.EngineCodex {
 		if providers.ValidateModelMapForEngine(src.Engine, src.ModelMap) != nil {
-			return errProviderBindingMismatch
+			return false, errProviderBindingMismatch
 		}
 		if run.Model.Valid && (!run.ModelSource.Valid || run.ModelSource.String == string(leadcfg.ModelSourceRunOverride) || run.ModelSource.String == string(leadcfg.ModelSourceSchedulePin)) {
 			if _, ok := src.ModelMap[run.Model.String]; !ok {
-				return &ProviderModelUnmappedError{Model: run.Model.String, Source: "run"}
+				return false, &ProviderModelUnmappedError{Model: run.Model.String, Source: "run"}
 			}
 		}
-		return nil
+		return false, nil // Unmapped Codex role models and unpinned lead models use the default slot.
 	}
 
 	lanes, err := q.GetUserHarnessModelDefaults(ctx, run.UserID)
 	if err != nil {
-		return fmt.Errorf("provider model check: user defaults: %w", err)
+		return false, fmt.Errorf("provider model check: user defaults: %w", err)
 	}
 	in := LeadSettingsInput{
 		Harness:        HarnessClaude,
@@ -589,15 +602,27 @@ func (s *Service) checkProviderModelsWithTemplates(ctx context.Context, q *store
 		LaneModel:      lanes.DefaultClaudeModel,
 	}
 	// PRD #3252: a lead-lane claim also ships the owner's planning model, which must map too.
-	if leadcfg.LeadLane(run.Kind, run.ReviewTargetRunID.Valid, run.EgressProfileID.Valid) {
+	leadLane := leadcfg.LeadLane(run.Kind, run.ReviewTargetRunID.Valid, run.EgressProfileID.Valid)
+	if leadLane {
 		planning, perr := q.GetUserPlanningClaude(ctx, run.UserID)
 		if perr != nil {
-			return fmt.Errorf("provider model check: planning defaults: %w", perr)
+			return false, fmt.Errorf("provider model check: planning defaults: %w", perr)
 		}
 		in.PlanningModel, in.PlanningEffort = planning.PlanningClaudeModel, planning.PlanningClaudeEffort
 	}
 	settings := resolveLeadSettings(in)
 	lead, leadFrom := settings.Model.String, "user default"
+	if leadLane && settings.Unhonorable == nil && lead == "" {
+		// The worker falls back to the first allocated lead template when the claim
+		// ships no model. Use the existing lead-pin query to avoid loading prompts.
+		pins, err := q.ListUserCrossCheckPins(ctx, run.UserID)
+		if err != nil {
+			return false, fmt.Errorf("provider model check: lead template: %w", err)
+		}
+		if len(pins) != 0 && pins[0].TemplateModel.Valid {
+			lead, leadFrom = pins[0].TemplateModel.String, "lead template"
+		}
+	}
 	switch settings.ModelSource {
 	case leadcfg.ModelSourceRunOverride, leadcfg.ModelSourceSchedulePin:
 		leadFrom = "run"
@@ -610,18 +635,18 @@ func (s *Service) checkProviderModelsWithTemplates(ctx context.Context, q *store
 			name = providerDefaultModelAlias
 			leadFrom = "default model"
 		}
-		return &ProviderModelUnmappedError{Model: name, Source: leadFrom}
+		return false, &ProviderModelUnmappedError{Model: name, Source: leadFrom}
 	}
 	if plan := settings.Plan; settings.Unhonorable == nil && plan != nil && plan.Model != nil &&
 		plan.ModelSource == string(leadcfg.ModelSourceUserPlanningDefault) && !modelMapped(src.ModelMap, *plan.Model) {
-		return &ProviderModelUnmappedError{Model: *plan.Model, Source: "planning default"}
+		return false, &ProviderModelUnmappedError{Model: *plan.Model, Source: "planning default"}
 	}
-	if run.Kind == runkind.Chat {
-		return nil // a chat claim carries no agent templates
-	}
-	if preview {
-		return nil // Preview checks templates against all candidate maps in one bounded snapshot.
-	}
+	// The worker only overrides subagents when the phase has a lead model.
+	// An implementation model also supplies planning's fallback when unset.
+	return run.Kind != runkind.Chat && !(run.OverrideSubagentModel && lead != ""), nil
+}
+
+func checkProviderTemplateModels(ctx context.Context, q *store.Queries, run store.Run, src providerSource) error {
 	tmpls, err := q.ListClaimAgentTemplates(ctx, pgconv.UUID(run.UserID))
 	if err != nil {
 		return fmt.Errorf("provider model check: templates: %w", err)

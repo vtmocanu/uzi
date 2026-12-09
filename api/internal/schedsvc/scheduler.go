@@ -139,13 +139,13 @@ type RunCreator interface {
 	// CreateScheduledRun is the non-auto-approve scheduled path: like the manual create but the
 	// plan gate still requires a human (see workersvc.CreateScheduledRun). Eligibility is
 	// the single uzi_label gate (PRD #764 M1); a PRD link is no longer required.
-	CreateScheduledRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, description string, waitOnLimit *bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, seed *workersvc.SeededPlan, credOverride *workersvc.CredentialOverride, explicit *workersvc.Harness, progress *workersvc.OnceFireProgress) (store.Run, error)
+	CreateScheduledRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, description string, waitOnLimit *bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, seed *workersvc.SeededPlan, credOverride *workersvc.CredentialOverride, explicit *workersvc.Harness, progress *workersvc.OnceFireProgress, dispatch ...workersvc.ScheduleDispatch) (store.Run, error)
 	CreateAutopilotRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, description string, explicit *workersvc.Harness) (store.Run, error)
 	// CreateScheduledAutopilotRun is the auto-approve scheduled path (PRD #274 Decision
 	// 1a): like CreateAutopilotRun but it HONOURS the schedule's persisted wait_on_limit
 	// instead of the owner default. It is a distinct method so the poller's
 	// CreateAutopilotRun inherits owner defaults (see workersvc.CreateScheduledAutopilotRun).
-	CreateScheduledAutopilotRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, description string, waitOnLimit *bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, credOverride *workersvc.CredentialOverride, explicit *workersvc.Harness, progress *workersvc.OnceFireProgress) (store.Run, error)
+	CreateScheduledAutopilotRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, description string, waitOnLimit *bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, credOverride *workersvc.CredentialOverride, explicit *workersvc.Harness, progress *workersvc.OnceFireProgress, dispatch ...workersvc.ScheduleDispatch) (store.Run, error)
 	CreatePromptRun(ctx context.Context, userID, repoID, scheduleID uuid.UUID, title, prompt string, autoApprove, waitOnLimit bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, credOverride *workersvc.CredentialOverride, explicit *workersvc.Harness) (store.Run, error)
 	// CreateCIRepairRun is the ci_watch fire's guarded prompt-run insert (PRD #2865): the repo,
 	// schedule and episode locks, the configuration and episode rechecks, the run INSERT and the
@@ -171,6 +171,10 @@ type RunCreator interface {
 	// workersvc.ErrHarnessCredentialDisabled when one is disabled, workersvc.ErrCodexPoolUnavailable when an auto-mode Codex pool has no bindable alias, else nil (a lookup error is nil
 	// too; the fire's own checks decide it). process() runs it for a one-time row before any forge
 	// call, so a held row spends no forge call per tick.
+	PreflightScheduleProvider(context.Context, store.RunSchedule, *workersvc.Harness, *string, bool) (workersvc.ScheduleProviderSelection, error)
+	ResolveVendorHarnessForUser(context.Context, uuid.UUID, *workersvc.Harness) (workersvc.Harness, error)
+	ScheduleCredentialDisabledForChoice(context.Context, uuid.UUID, *workersvc.CredentialOverride, *workersvc.Harness, bool) error
+	CheckStoredScheduleCredentialOverride(context.Context, uuid.UUID, *workersvc.CredentialOverride, bool) error
 	ScheduleCredentialDisabled(ctx context.Context, userID uuid.UUID, credOverride *workersvc.CredentialOverride, explicit *workersvc.Harness) error
 	// CheckStoredCredentialOverrideEnabled preserves errors from the late stored-pin lookup.
 	CheckStoredCredentialOverrideEnabled(ctx context.Context, userID uuid.UUID, credOverride *workersvc.CredentialOverride) error
@@ -178,7 +182,7 @@ type RunCreator interface {
 	// ADR-4007 T3a): a short transaction under the same schedule row lock each admission holds,
 	// composing the summary from the durable ledger. It lives on the run-creation seam because
 	// the transaction does, and fails closed without one. *workersvc.Service satisfies it.
-	WriteOnceFireSummary(ctx context.Context, scheduleID, userID uuid.UUID, fireEpoch int64, compose func(workersvc.OnceFireSnapshot) (workersvc.OnceFireWrite, error)) (workersvc.OnceFireSummaryResult, error)
+	WriteOnceFireSummary(ctx context.Context, scheduleID, userID uuid.UUID, fireEpoch int64, compose func(workersvc.OnceFireSnapshot) (workersvc.OnceFireWrite, error), observed ...store.RunSchedule) (workersvc.OnceFireSummaryResult, error)
 }
 
 // storedOverrideLookupError identifies a late lookup failure rather than a credential refusal.
@@ -428,8 +432,14 @@ func (e *Scheduler) process(ctx context.Context, sched store.RunSchedule, pc *pa
 	// PRD #1732 D2: a one-time row whose stored pin or pinned harness is disabled waits. The
 	// pre-check runs before fireOne, so a held row makes no forge call; the in-fire refusal
 	// (a disable landing after the pre-check) is held the same way below.
-	if sched.Timing == "once" {
-		if err := e.runs.ScheduleCredentialDisabled(ctx, sched.UserID, fireCredentialOverride(sched), scheduleHarness(sched)); holdsOnceCredentialDisabled(sched, err) {
+	if sched.Timing == "once" && !namedProvider(sched) {
+		resolve := e.runs.ScheduleCredentialDisabled
+		if vendorOnly(sched) {
+			resolve = func(ctx context.Context, userID uuid.UUID, pin *workersvc.CredentialOverride, harness *workersvc.Harness) error {
+				return e.runs.ScheduleCredentialDisabledForChoice(ctx, userID, pin, harness, true)
+			}
+		}
+		if err := resolve(ctx, sched.UserID, fireCredentialOverride(sched), scheduleHarness(sched)); holdsOnceCredentialDisabled(sched, err) {
 			e.holdOnceCredentialDisabled(ctx, sched, heldSkipReason(err))
 			return
 		}
@@ -448,6 +458,10 @@ func (e *Scheduler) process(ctx context.Context, sched store.RunSchedule, pc *pa
 	// last_fire on the success/benign path (PRD #308 M2). RunNow does NOT reach here, so
 	// a manual fire never persists a last_fire (Decision 3).
 	out, fireErr := e.fireOne(ctx, sched, true)
+	if errors.Is(fireErr, errOnceProviderHeld) {
+		e.recordOnceHold(ctx, sched, out)
+		return
+	}
 	if holdsOnceCredentialDisabled(sched, fireErr) {
 		e.holdOnceCredentialDisabled(ctx, sched, heldSkipReason(fireErr))
 		return
@@ -478,7 +492,10 @@ func (e *Scheduler) process(ctx context.Context, sched store.RunSchedule, pc *pa
 // skip, so a long hold does not rewrite the row every tick.
 func (e *Scheduler) holdOnceCredentialDisabled(ctx context.Context, sched store.RunSchedule, reason SkipReason) {
 	e.logger.Debug("scheduler: credential disabled, holding once schedule", "schedule", sched.ID.String())
-	out := credentialDisabledHoldOutcome(sched, reason)
+	e.recordOnceHold(ctx, sched, credentialDisabledHoldOutcome(sched, reason))
+}
+
+func (e *Scheduler) recordOnceHold(ctx context.Context, sched store.RunSchedule, out FireOutcome) {
 	if sched.Target == "sweep" {
 		// Issue #4512: a one-time sweep's hold is written under the schedule row lock, keeping
 		// the admitted starts of a partially admitted fire in the summary.
@@ -493,7 +510,7 @@ func (e *Scheduler) holdOnceCredentialDisabled(ctx context.Context, sched store.
 		e.logger.Error("scheduler: marshal held last_fire", "schedule", sched.ID.String(), "error", err)
 		return
 	}
-	if _, err := e.store.RecordScheduleHeldFire(ctx, store.RecordScheduleHeldFireParams{ID: sched.ID, LastFire: lastFireJSON, FireEpoch: sched.FireEpoch}); err != nil {
+	if _, err := e.store.RecordScheduleHeldFire(ctx, store.RecordScheduleHeldFireParams{ID: sched.ID, LastFire: lastFireJSON, FireEpoch: sched.FireEpoch, DispatchRevision: sched.DispatchRevision, ExpectedNextFireAt: sched.NextFireAt}); err != nil {
 		e.logger.Error("scheduler: record held last_fire", "schedule", sched.ID.String(), "error", err)
 	}
 }
@@ -532,7 +549,7 @@ func lastFireIsHold(stored []byte, hold FireOutcome) bool {
 		return false
 	}
 	got, want := rec.Skips[0], hold.Skips[0]
-	if got.Reason != string(want.Reason) || (got.IssueIID == nil) != (want.IssueIID == nil) {
+	if got.Reason != string(want.Reason) || got.Detail != want.Detail || (got.IssueIID == nil) != (want.IssueIID == nil) {
 		return false
 	}
 	return got.IssueIID == nil || *got.IssueIID == *want.IssueIID
@@ -602,11 +619,26 @@ func (e *Scheduler) fireOne(ctx context.Context, sched store.RunSchedule, schedu
 	if sched.RemoveLabelOnDispatch && (sched.Target != "sweep" || sched.Timing != "recurring") {
 		return FireOutcome{Matched: 1, Skips: []Skip{{Reason: SkipConfigNotSupported}}}, nil
 	}
+	if providerTarget(sched) {
+		var choice workersvc.ScheduleProviderSelection
+		if sched.ProviderChoiceMode.Valid {
+			var err error
+			choice, err = e.runs.PreflightScheduleProvider(ctx, sched, scheduleHarness(sched), scheduleModel(sched), scheduleCredentialOverride(sched) != nil)
+			if err != nil {
+				return finalizeProviderFire(sched, scheduled, FireOutcome{}, err)
+			}
+		}
+		dispatch := workersvc.ScheduleDispatch{Schedule: sched, Tick: scheduled, Provider: choice}
+		var out FireOutcome
+		var err error
+		if sched.Target == "issue" {
+			out, err = e.fireIssue(ctx, sched, dispatch)
+		} else {
+			out, err = e.fireSweep(ctx, sched, scheduled, dispatch)
+		}
+		return finalizeProviderFire(sched, scheduled, out, err)
+	}
 	switch sched.Target {
-	case "issue":
-		return e.fireIssue(ctx, sched)
-	case "sweep":
-		return e.fireSweep(ctx, sched, scheduled)
 	case "prompt":
 		return e.firePrompt(ctx, sched)
 	case "self_improve":
@@ -624,7 +656,7 @@ func (e *Scheduler) fireOne(ctx context.Context, sched store.RunSchedule, schedu
 // start uses. Eligibility is the single uzi_label gate that seam applies (PRD #764 M1),
 // read from the cached issue labels; the fresh GetIssue snapshot here supplies the run's
 // title/description/web URL, not an eligibility decision.
-func (e *Scheduler) fireIssue(ctx context.Context, sched store.RunSchedule) (FireOutcome, error) {
+func (e *Scheduler) fireIssue(ctx context.Context, sched store.RunSchedule, dispatch workersvc.ScheduleDispatch) (FireOutcome, error) {
 	repo, f, err := e.resolveRepoForge(ctx, sched)
 	if err != nil {
 		return FireOutcome{}, err
@@ -664,7 +696,7 @@ func (e *Scheduler) fireIssue(ctx context.Context, sched store.RunSchedule) (Fir
 		return FireOutcome{}, fmt.Errorf("get issue %d: %w", iid, err) // transient forge error
 	}
 	issue := capture.Issue
-	return e.createIssueRun(issueinput.WithCapture(ctx, capture), sched, repo.ID, iid, issue.Title, issue.Description, issue.WebURL, capture, repo.ForgeProjectID, nil)
+	return e.createIssueRun(issueinput.WithCapture(ctx, capture), sched, repo.ID, iid, issue.Title, issue.Description, issue.WebURL, capture, repo.ForgeProjectID, nil, dispatch)
 }
 
 // fireSweep resolves the label selector (an empty/NULL selector defaults to the PRD
@@ -694,7 +726,7 @@ func (e *Scheduler) fireIssue(ctx context.Context, sched store.RunSchedule) (Fir
 // recomputed one) bounds the fire, recorded candidates are never started or skipped again, and
 // each admission records itself in its run-create transaction. RunNow and recurring sweeps pass
 // no progress and keep today's behaviour exactly.
-func (e *Scheduler) fireSweep(ctx context.Context, sched store.RunSchedule, scheduled bool) (FireOutcome, error) {
+func (e *Scheduler) fireSweep(ctx context.Context, sched store.RunSchedule, scheduled bool, dispatch workersvc.ScheduleDispatch) (FireOutcome, error) {
 	// Catalog overlay (PRD #589 M2, Decision 2): a default-origin sweep row stores NULL
 	// labels/guidance and carries them in the builtin catalog, resolved HERE by catalog_slug
 	// so a shipped selector/guidance change reaches every enabled default automatically. The
@@ -956,7 +988,7 @@ func (e *Scheduler) fireSweep(ctx context.Context, sched store.RunSchedule, sche
 			continue
 		}
 		issue := capture.Issue
-		res, err := e.createIssueRun(issueinput.WithCapture(ctx, capture), sched, repo.ID, iid, issue.Title, issue.Description, issue.WebURL, capture, repo.ForgeProjectID, progressTpl)
+		res, err := e.createIssueRun(issueinput.WithCapture(ctx, capture), sched, repo.ID, iid, issue.Title, issue.Description, issue.WebURL, capture, repo.ForgeProjectID, progressTpl, dispatch)
 		// This attempt's own starts: the ledger-folded prior starts must not steer the arms below.
 		newStarts := len(out.Started) - len(prior)
 		if errors.Is(err, workersvc.ErrOnceFireStale) {
@@ -971,6 +1003,17 @@ func (e *Scheduler) fireSweep(ctx context.Context, sched store.RunSchedule, sche
 		}
 		if errors.Is(err, workersvc.ErrOnceFireCandidateRecorded) {
 			continue // this slot is already spent: no run, no skip
+		}
+		// A chosen provider failure applies to the whole dispatch. Preserve
+		// starts already admitted, including durable starts from prior attempts.
+		if namedProvider(sched) {
+			if _, ok := namedProviderSkip(err); ok {
+				return out, err
+			}
+		}
+		var chosenLookupErr *storedOverrideLookupError
+		if vendorOnly(sched) && errors.As(err, &chosenLookupErr) {
+			return out, err
 		}
 		if holdsOnceCredentialDisabled(sched, err) {
 			// PRD #1732 D2: the schedule-wide pin is disabled, so every candidate would be
@@ -1023,6 +1066,9 @@ func (e *Scheduler) fireSweep(ctx context.Context, sched store.RunSchedule, sche
 			e.logger.Info("scheduler: sweep stopped, terminal consumer gate busy", "schedule", sched.ID.String(), "issue", iid)
 			out.Skips = append(out.Skips, Skip{IssueIID: &iidCopy, Title: issue.Title, Reason: SkipConsumerGateBusy, WebURL: issue.WebURL})
 			break
+		}
+		if err != nil && namedProvider(sched) {
+			return out, err
 		}
 		if err != nil {
 			// A permanent/transient repo error mid-sweep is unexpected (the repo just
@@ -1219,7 +1265,7 @@ func (e *Scheduler) firePrompt(ctx context.Context, sched store.RunSchedule) (Fi
 // MaxIssueDescriptionBytes, so guidance never turns a runnable issue into a silent
 // ErrDescriptionTooLarge skip. It is purely additive: the eligibility gate reads the
 // cached issue's uzi_label (PRD #764 M1) and never sees the composed text.
-func (e *Scheduler) createIssueRun(ctx context.Context, sched store.RunSchedule, repoID uuid.UUID, iid int64, title, description string, webURL string, capture *issueinput.Capture, projectID int64, progressTpl *workersvc.OnceFireProgress) (FireOutcome, error) {
+func (e *Scheduler) createIssueRun(ctx context.Context, sched store.RunSchedule, repoID uuid.UUID, iid int64, title, description string, webURL string, capture *issueinput.Capture, projectID int64, progressTpl *workersvc.OnceFireProgress, dispatch workersvc.ScheduleDispatch) (FireOutcome, error) {
 	iidCopy := iid
 	// Issue #4512: a scheduled one-time sweep admits each run in the create transaction together
 	// with its ledger row; progressTpl carries the fire's identity and cap (nil for every other
@@ -1230,7 +1276,12 @@ func (e *Scheduler) createIssueRun(ctx context.Context, sched store.RunSchedule,
 		p.RepoID, p.IssueIID, p.Title, p.WebURL = repoID, iid, title, webURL
 		progress = &p
 	}
-	selection, err := workersvc.ResolveIssueHarness(capture, projectID, iid, scheduleHarness(sched))
+	pin := scheduleHarness(sched)
+	if namedProvider(sched) {
+		engine := dispatch.Provider.Engine()
+		pin = &engine
+	}
+	selection, err := workersvc.ResolveIssueHarness(capture, projectID, iid, pin)
 	if err != nil {
 		var reason SkipReason
 		switch {
@@ -1265,7 +1316,7 @@ func (e *Scheduler) createIssueRun(ctx context.Context, sched store.RunSchedule,
 		// (nil ⇒ inherit the owner default live).
 		// PRD #1247 M6: the schedule's stored credential override is threaded here
 		// (nil ⇒ inherit the worker binding).
-		run, err = e.runs.CreateScheduledAutopilotRun(ctx, sched.UserID, repoID, iid, desc, &waitOnLimit, scheduleMrRework(sched), scheduleModel(sched), scheduleOverrideSubagentModel(sched), scheduleCredentialOverride(sched), selection.Explicit, progress)
+		run, err = e.runs.CreateScheduledAutopilotRun(ctx, sched.UserID, repoID, iid, desc, &waitOnLimit, scheduleMrRework(sched), scheduleModel(sched), scheduleOverrideSubagentModel(sched), scheduleCredentialOverride(sched), selection.Explicit, progress, dispatch)
 	} else {
 		// CreateScheduledRun is the non-auto-approve scheduled seam. Post-PRD #764 M1 it
 		// and the interactive CreateRun apply the SAME single uzi_label eligibility gate —
@@ -1277,12 +1328,18 @@ func (e *Scheduler) createIssueRun(ctx context.Context, sched store.RunSchedule,
 		// (nil ⇒ inherit the owner default live).
 		// trailing seed=nil (no seeded plan for a scheduled issue run); PRD #1247 M6 threads
 		// the schedule's stored credential override (nil ⇒ inherit the worker binding).
-		run, err = e.runs.CreateScheduledRun(ctx, sched.UserID, repoID, iid, desc, &waitOnLimit, scheduleMrRework(sched), scheduleModel(sched), scheduleOverrideSubagentModel(sched), nil, scheduleCredentialOverride(sched), selection.Explicit, progress)
+		run, err = e.runs.CreateScheduledRun(ctx, sched.UserID, repoID, iid, desc, &waitOnLimit, scheduleMrRework(sched), scheduleModel(sched), scheduleOverrideSubagentModel(sched), nil, scheduleCredentialOverride(sched), selection.Explicit, progress, dispatch)
 	}
 
 	if err == nil {
 		return FireOutcome{Matched: 1, Started: []Started{{IssueIID: &iidCopy, RunID: run.ID, Title: title, WebURL: webURL}}}, nil
 	}
+	if namedProvider(sched) {
+		if _, ok := namedProviderSkip(err); ok {
+			return FireOutcome{}, err
+		}
+	}
+
 	// Benign per-fire seam sentinel → a typed Skip; the schedule still advances (no
 	// tick-storm). skipReasonForErr maps the benign sentinels a scheduled fire can still
 	// return (ErrActiveRunExists → already_running, ErrNotPRDIssue → not_eligible,
@@ -1314,7 +1371,13 @@ func (e *Scheduler) createIssueRun(ctx context.Context, sched store.RunSchedule,
 		// Resolution can refuse before the insert closure checks a stored override.
 		// Reclassify that refusal if the stored token was disabled after preflight;
 		// it remains schedule-wide even when it was the label's only usable token.
-		if checkErr := e.runs.CheckStoredCredentialOverrideEnabled(ctx, sched.UserID, scheduleCredentialOverride(sched)); checkErr != nil {
+		check := e.runs.CheckStoredCredentialOverrideEnabled
+		if vendorOnly(sched) {
+			check = func(ctx context.Context, userID uuid.UUID, pin *workersvc.CredentialOverride) error {
+				return e.runs.CheckStoredScheduleCredentialOverride(ctx, userID, pin, true)
+			}
+		}
+		if checkErr := check(ctx, sched.UserID, scheduleCredentialOverride(sched)); checkErr != nil {
 			if !errors.Is(checkErr, workersvc.ErrCredentialDisabled) {
 				return FireOutcome{}, &storedOverrideLookupError{cause: checkErr}
 			}
@@ -1337,6 +1400,13 @@ func (e *Scheduler) createIssueRun(ctx context.Context, sched store.RunSchedule,
 	}
 	if holdsOnceCredentialDisabled(sched, err) {
 		return FireOutcome{}, err
+	}
+	if errors.Is(err, workersvc.ErrHarnessLabelConflict) || errors.Is(err, workersvc.ErrHarnessLabelInvalid) {
+		reason := SkipHarnessLabelConflict
+		if errors.Is(err, workersvc.ErrHarnessLabelInvalid) {
+			reason = SkipHarnessLabelInvalid
+		}
+		return FireOutcome{Matched: 1, Skips: []Skip{{IssueIID: &iidCopy, Title: title, Reason: reason, WebURL: webURL}}}, nil
 	}
 	if reason, ok := skipReasonForErr(err); ok {
 		e.logger.Info("scheduler: issue fire skipped", "schedule", sched.ID.String(), "issue", iid, "reason", err)
@@ -1453,12 +1523,14 @@ func (e *Scheduler) advance(ctx context.Context, sched store.RunSchedule, out Fi
 			return
 		}
 		n, err := e.store.AdvanceScheduleGuarded(ctx, store.AdvanceScheduleGuardedParams{
-			LastFiredAt: pgconv.Time(now),
-			NextFireAt:  pgconv.Time(next),
-			Status:      "active",
-			LastFire:    lastFireJSON,
-			ID:          sched.ID,
-			FireEpoch:   sched.FireEpoch,
+			LastFiredAt:        pgconv.Time(now),
+			NextFireAt:         pgconv.Time(next),
+			Status:             "active",
+			LastFire:           lastFireJSON,
+			ID:                 sched.ID,
+			FireEpoch:          sched.FireEpoch,
+			DispatchRevision:   sched.DispatchRevision,
+			ExpectedNextFireAt: sched.NextFireAt,
 		})
 		switch {
 		case err != nil:
@@ -1470,12 +1542,14 @@ func (e *Scheduler) advance(ctx context.Context, sched store.RunSchedule, out Fi
 		// A one-time issue (or prompt) fire: guarded to the claimed occurrence and a still-active
 		// row, so a fire a re-arm has replaced can never overwrite the new occurrence.
 		n, err := e.store.AdvanceOnceScheduleGuarded(ctx, store.AdvanceOnceScheduleGuardedParams{
-			LastFiredAt: pgconv.Time(now),
-			NextFireAt:  pgtype.Timestamptz{}, // NULL: a once schedule never fires again
-			Status:      "fired",
-			LastFire:    lastFireJSON,
-			ID:          sched.ID,
-			FireEpoch:   sched.FireEpoch,
+			LastFiredAt:        pgconv.Time(now),
+			NextFireAt:         pgtype.Timestamptz{}, // NULL: a once schedule never fires again
+			Status:             "fired",
+			LastFire:           lastFireJSON,
+			ID:                 sched.ID,
+			FireEpoch:          sched.FireEpoch,
+			DispatchRevision:   sched.DispatchRevision,
+			ExpectedNextFireAt: sched.NextFireAt,
 		})
 		switch {
 		case err != nil:
@@ -1498,7 +1572,7 @@ func (e *Scheduler) park(ctx context.Context, sched store.RunSchedule, reason st
 	// Issue #4512: guarded to the claimed occurrence and a still-active row, for every timing.
 	// Zero rows is a stale fire (a re-arm, a conversion or a deletion replaced it): the new
 	// occurrence is left alone and the owner is not told it was paused.
-	n, err := e.store.ParkScheduleGuarded(ctx, store.ParkScheduleGuardedParams{ID: sched.ID, FireEpoch: sched.FireEpoch})
+	n, err := e.store.ParkScheduleGuarded(ctx, store.ParkScheduleGuardedParams{ID: sched.ID, FireEpoch: sched.FireEpoch, DispatchRevision: sched.DispatchRevision, ExpectedNextFireAt: sched.NextFireAt})
 	if err != nil {
 		e.logger.Error("scheduler: park schedule", "schedule", sched.ID.String(), "error", err)
 		return
@@ -1839,7 +1913,11 @@ func (e *Scheduler) codexOverrideConflict(ctx context.Context, sched store.RunSc
 	if scheduleHarness(sched) != nil || scheduleCredentialOverride(sched) == nil {
 		return false, nil
 	}
-	h, err := e.runs.ResolveHarnessForUser(ctx, sched.UserID, nil)
+	resolve := e.runs.ResolveHarnessForUser
+	if vendorOnly(sched) {
+		resolve = e.runs.ResolveVendorHarnessForUser
+	}
+	h, err := resolve(ctx, sched.UserID, nil)
 	if err != nil {
 		// Neither harness usable / read error: the fire would fail anyway, but that is not this
 		// gate's concern. Only a resolved Codex is a conflict; surface other errors as transient.

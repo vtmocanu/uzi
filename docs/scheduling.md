@@ -1677,6 +1677,51 @@ A user-level [pause all](#pausing-everything-at-once) leaves a one-time
 schedule overdue in the same way a restart does: it fires once, on the
 first tick after the pause ends.
 
+## Rolling back the API image
+
+An API image from before per-schedule provider choices ignores `named` and
+`vendor_only` on pinned-issue and sweep schedules. It uses its usual
+inherited provider and credential settings. A named choice can therefore
+fire with a different credential, and a vendor-only choice can fire
+through a provider. The older API's **Run Now** can fire a disabled
+schedule. Disabled schedules and schedules with no next fire date still
+block rollback if they carry either choice. Roll forward with a compatible
+image if you need to preserve the choices.
+
+1. **Clear or delete the choices on the compatible API.** Use the read-only
+   query below to identify affected schedules. Have each owner disable their
+   schedule and keep it disabled through the rollback. While it's disabled,
+   send `PATCH /api/schedules/{id}` with `{"provider":null}` to clear the
+   choice and restore inheritance, or delete the schedule through the API.
+   Disabling a schedule leaves its saved choice in place.
+2. **Stop the compatible API and scheduler.** On Kubernetes, set
+   `api.replicaCount: 0` in the authoritative GitOps source and sync it so
+   self-heal keeps the API stopped. On Compose, stop the `api` service.
+   Drain all in-flight API requests and scheduler work, including any
+   **Run Now** requests. The API's graceful HTTP drain has a deadline, and
+   the scheduler runs inside the API process. Confirm that in-flight work
+   has stopped, there are zero running API or scheduler instances, and any
+   terminating API pods are gone before checking the database.
+3. **Repeat the same query on the primary database.** Proceed only if it
+   succeeds and returns zero rows with the API and scheduler stopped. If
+   rows remain, start the compatible image to resolve them as in step 1,
+   then stop, drain, and check again.
+4. **Replace the image while the system is still stopped.** Keep zero API
+   replicas in GitOps while pinning the older chart and API image. On
+   Compose, pin the older image while the `api` service is stopped.
+   Confirm zero running instances before replacing the image and again
+   before restoring replicas or starting the service. If the API or
+   scheduler restarts before cutover, repeat the stop, drain, and primary
+   database check before starting the older image.
+
+```sql
+SELECT id, user_id, repo_id, target, enabled, provider_choice_mode, provider_choice_id
+FROM run_schedules
+WHERE target IN ('issue', 'sweep')
+  AND provider_choice_mode IN ('named', 'vendor_only')
+ORDER BY user_id, repo_id, id;
+```
+
 ## Auto-provisioning a worker for an unmet capability
 
 This is a different kind of automatic than the rest of this page — it isn't

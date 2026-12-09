@@ -225,6 +225,26 @@ func (s *Service) ResolveHarnessForUserOn(ctx context.Context, q *store.Queries,
 	return res.Harness, nil
 }
 
+// ResolveVendorHarnessForUser is the scheduler's implicit vendor-only read.
+func (s *Service) ResolveVendorHarnessForUser(ctx context.Context, userID uuid.UUID, explicit *Harness) (Harness, error) {
+	q, ok := s.q.(harnessResolverStore)
+	if !ok {
+		return "", errHarnessStoreUnavailable
+	}
+	resolved, err := s.resolveRunHarnessMode(ctx, userID, explicit, q, true)
+	return resolved.Harness, err
+}
+
+// ResolveVendorHarnessForUserOn uses the caller's queries to resolve the
+// vendor-only harness without consulting account provider sources.
+func (s *Service) ResolveVendorHarnessForUserOn(ctx context.Context, q *store.Queries, userID uuid.UUID, explicit *Harness) (Harness, error) {
+	res, err := s.resolveRunHarnessMode(ctx, userID, explicit, q, true)
+	if err != nil {
+		return "", err
+	}
+	return res.Harness, nil
+}
+
 // harnessModelFallbackKind is the run_messages.kind of the server-authored, nonsecret status note
 // recorded when a run's stored model is incompatible with its resolved harness (PRD #1429 D6). The
 // kind column is bare text so this needs no migration and no new query; it is NOT 'status'/'error',

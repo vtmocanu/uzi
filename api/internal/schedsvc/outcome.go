@@ -22,6 +22,7 @@ type Started struct {
 // be empty when the candidate's title was not fetched (a pre-check skip does not pay for
 // an extra forge call just to label a skip).
 type Skip struct {
+	Detail   string // optional machine-readable reason detail
 	IssueIID *int64
 	Title    string
 	Reason   SkipReason

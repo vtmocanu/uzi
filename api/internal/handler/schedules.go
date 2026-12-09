@@ -66,6 +66,10 @@ func (h *Handler) CreateSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	applyCreateDefaults(&req)
+	if req.Provider.Present && !providerScheduleTarget(req.Target) {
+		writeUnsupportedScheduleProvider(w)
+		return
+	}
 
 	m, status, msg := validateScheduleConfig(req, h.clock(), false)
 	if status != 0 {
@@ -102,11 +106,21 @@ func (h *Handler) CreateSchedule(w http.ResponseWriter, r *http.Request) {
 	// this request's pin if one was just resolved, else the user's default_harness else claude),
 	// then persist the resolved columns. A self_improve schedule with an explicit override 409s
 	// here (scheduleLaneKind → SelfImprove).
-	credCols, ok := h.resolveScheduleCredentialOverride(w, r.Context(), h.q, user.ID, scheduleWithHarness(store.RunSchedule{UserID: user.ID}, harnessCols), m.Target, req)
+	issueIID, labels, prompt, cronExpr, runAt := scheduleColumns(m)
+	draft := scheduleWithHarness(store.RunSchedule{UserID: user.ID, RepoID: repo.ID, Target: m.Target,
+		IssueIid: issueIID, Model: modelColumn(m), OverrideSubagentModel: overrideSubagentModelColumn(m)}, harnessCols)
+	provider, ok := h.resolveScheduleProvider(w, r, h.q, draft, req, false)
 	if !ok {
 		return
 	}
-	issueIID, labels, prompt, cronExpr, runAt := scheduleColumns(m)
+	draft = applyScheduleProvider(draft, provider)
+	if provider.engine != "" {
+		draft.Harness = pgtype.Text{String: string(provider.engine), Valid: true}
+	}
+	credCols, ok := h.resolveScheduleCredentialOverride(w, r.Context(), h.q, user.ID, draft, m.Target, req)
+	if !ok {
+		return
+	}
 	s, err := h.q.CreateRunSchedule(r.Context(), store.CreateRunScheduleParams{
 		UserID:                     user.ID,
 		RepoID:                     repo.ID,
@@ -135,6 +149,8 @@ func (h *Handler) CreateSchedule(w http.ResponseWriter, r *http.Request) {
 		OverrideSubagentModel:      overrideSubagentModelColumn(m),
 		SiblingGroupID:             siblingGroup,
 		Harness:                    harnessCols.value,
+		ProviderChoiceMode:         provider.mode,
+		ProviderChoiceID:           provider.id,
 		CredentialOverrideMode:     credCols.mode,
 		CredentialOverrideSecretID: credCols.secretID,
 	})
@@ -207,37 +223,58 @@ func (h *Handler) PatchSchedule(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var req apitypes.ScheduleRequest
-	if err := httpx.DecodeJSONLimited(w, r, &req); err != nil {
+	var patch schedulePatch
+	if err := httpx.DecodeJSONLimited(w, r, &patch); err != nil {
 		httpx.RespondDecodeError(w, err, "invalid request body")
 		return
 	}
+	req := patch.ScheduleRequest
 	cur, err := h.q.GetRunScheduleForUser(r.Context(), store.GetRunScheduleForUserParams{ID: id, UserID: user.ID})
 	if err != nil {
 		httpx.Error(w, http.StatusNotFound, "schedule not found")
 		return
 	}
 
+	// Repoint must hold both repo rows before the schedule. The locked schedule
+	// must still belong to the source repo named by the pre-read.
+	dest := cur.RepoID
+	if req.RepoID != "" && cur.Origin != "default" {
+		var err error
+		dest, err = uuid.Parse(strings.TrimSpace(req.RepoID))
+		if err != nil {
+			httpx.Error(w, http.StatusBadRequest, "invalid repo id")
+			return
+		}
+	}
+	var repos []uuid.UUID
+	if dest != cur.RepoID {
+		repos = []uuid.UUID{cur.RepoID, dest}
+	}
+	lock, locked, ok := h.lockScheduleForConfig(w, r.Context(), user.ID, id, repos...)
+	if !ok {
+		return
+	}
+	defer lock.rollback()
+	if len(repos) > 0 && locked.RepoID != cur.RepoID {
+		httpx.Error(w, http.StatusConflict, "the schedule's repository changed; reload and retry")
+		return
+	}
+	qw, cur := lock.q, locked
 	final := cur
-	// Every config-changing PATCH that touches a ci_watch schedule (it is one, or the
-	// request converts it into one) runs in ONE transaction that first takes the
-	// schedule row lock every fire transition takes (PRD #2865), so a fire's start,
-	// halt or reset is fully ordered before or after this edit. The locked row replaces
-	// the unlocked pre-read so the merge below sees the state the fire left. A non-
-	// ci_watch edit keeps the plain pool path.
-	qw := h.q
-	var lock *scheduleConfigLock
-	if !onlyEnabled(req) && (cur.Target == "ci_watch" || req.Target == "ci_watch") {
-		var locked store.RunSchedule
-		var ok bool
-		lock, locked, ok = h.lockScheduleForConfig(w, r.Context(), user.ID, id)
+	if patch.providerOnly(cur) {
+		provider, ok := h.resolveScheduleProvider(w, r, qw, cur, req, false)
 		if !ok {
 			return
 		}
-		defer lock.rollback()
-		qw, cur, final = lock.q, locked, locked
-	}
-	if cur.Origin == "default" && !onlyEnabled(req) {
+		final, err = qw.UpdateScheduleProviderChoice(r.Context(), store.UpdateScheduleProviderChoiceParams{
+			ID: id, UserID: user.ID, ProviderChoiceMode: provider.mode, ProviderChoiceID: provider.id,
+		})
+		if err != nil {
+			slog.Error("update schedule provider choice", "error", err)
+			httpx.Error(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+	} else if cur.Origin == "default" && !onlyEnabled(req) {
 		// A default-origin row (PRD #589 M2) is editable ONLY in its catalog-inherited
 		// editable fields; its prompt/labels/guidance/target/repo/timing are catalog-owned.
 		// A distinct branch keeps the user-row path below byte-for-byte unchanged.
@@ -248,6 +285,10 @@ func (h *Handler) PatchSchedule(w http.ResponseWriter, r *http.Request) {
 		final = updated
 	} else if !onlyEnabled(req) {
 		merged := mergeSchedule(cur, req)
+		if !providerScheduleTarget(merged.Target) && (req.Provider.Present || cur.ProviderChoiceMode.Valid) {
+			writeUnsupportedScheduleProvider(w)
+			return
+		}
 		repoID, repoint, status, msg := scheduleRepoChange(cur, merged)
 		if status != 0 {
 			httpx.Error(w, status, msg)
@@ -279,19 +320,23 @@ func (h *Handler) PatchSchedule(w http.ResponseWriter, r *http.Request) {
 		// CONVERT an issue/sweep/prompt row into one — that would be a create-by-patch the
 		// direct POST path deliberately blocks. So allow the self_improve arm only when the row
 		// is already self_improve (PRD #590 follow-up, item 1).
-		m, status, msg := validateScheduleConfig(merged, h.clock(), cur.Target == "self_improve")
+		keepRunAt := merged.Timing == "once" && sameScheduleRunAt(cur, merged.RunAt)
+		m, status, msg := validateScheduleConfig(merged, h.clock(), cur.Target == "self_improve", keepRunAt)
 		if status != 0 {
 			httpx.Error(w, status, msg)
 			return
 		}
-		if status, msg := h.validateScheduleRemoval(r.Context(), m, schedtmpl.SelectorLabel); status != 0 {
+		if status, msg := h.validateScheduleRemovalOn(r.Context(), qw, m, schedtmpl.SelectorLabel); status != 0 {
 			httpx.Error(w, status, msg)
 			return
 		}
-		nextFire, err := nextFireFor(m, h.clock())
-		if err != nil {
-			httpx.Error(w, http.StatusBadRequest, "could not compute the next fire time")
-			return
+		nextFire := cur.NextFireAt
+		if !keepRunAt {
+			nextFire, err = nextFireFor(m, h.clock())
+			if err != nil {
+				httpx.Error(w, http.StatusBadRequest, "could not compute the next fire time")
+				return
+			}
 		}
 		// PRD #1429 M4a: presence-aware harness pin on a config PATCH. OMITTED ⇒ seed-and-keep
 		// the row's current pin; PRESENT ⇒ enum-validated and written. Resolved BEFORE the
@@ -311,9 +356,23 @@ func (h *Handler) PatchSchedule(w http.ResponseWriter, r *http.Request) {
 		// blind-replace the OutputMode-style fields take); PRESENT ⇒ validate against the
 		// merged target's lane + the row's effective harness (post this edit's pin, if any) and
 		// write the resolved columns.
+		issueIID, labels, prompt, cronExpr, runAt := scheduleColumns(m)
+		draft := scheduleWithHarness(cur, harnessCols)
+		draft.Target, draft.RepoID, draft.IssueIid = m.Target, repoID, issueIID
+		draft.Model, draft.OverrideSubagentModel = modelColumn(m), overrideSubagentModelColumn(m)
+		checkStored := harness != cur.Harness || req.CredentialOverride.Present || (req.Model != nil && draft.Model != cur.Model) ||
+			(req.OverrideSubagentModel != nil && draft.OverrideSubagentModel != cur.OverrideSubagentModel) || draft.IssueIid != cur.IssueIid
+		provider, ok := h.resolveScheduleProvider(w, r, qw, draft, req, checkStored)
+		if !ok {
+			return
+		}
+		draft = applyScheduleProvider(draft, provider)
+		if provider.engine != "" {
+			draft.Harness = pgtype.Text{String: string(provider.engine), Valid: true}
+		}
 		credMode := cur.CredentialOverrideMode
 		credSecret := cur.CredentialOverrideSecretID
-		credCols, ok := h.resolveScheduleCredentialOverride(w, r.Context(), qw, user.ID, scheduleWithHarness(cur, harnessCols), m.Target, req)
+		credCols, ok := h.resolveScheduleCredentialOverride(w, r.Context(), qw, user.ID, draft, m.Target, req)
 		if !ok {
 			return
 		}
@@ -321,7 +380,6 @@ func (h *Handler) PatchSchedule(w http.ResponseWriter, r *http.Request) {
 			credMode = credCols.mode
 			credSecret = credCols.secretID
 		}
-		issueIID, labels, prompt, cronExpr, runAt := scheduleColumns(m)
 		final, err = qw.UpdateRunSchedule(r.Context(), store.UpdateRunScheduleParams{
 			Target:                     m.Target,
 			RepoID:                     repoID,
@@ -347,13 +405,16 @@ func (h *Handler) PatchSchedule(w http.ResponseWriter, r *http.Request) {
 			RemoveLabelOnDispatch:      m.RemoveLabelOnDispatch != nil && *m.RemoveLabelOnDispatch,
 			OverrideSubagentModel:      overrideSubagentModelColumn(m),
 			Harness:                    harness,
+			ProviderChoiceMode:         provider.mode,
+			ProviderChoiceID:           provider.id,
 			CredentialOverrideMode:     credMode,
 			CredentialOverrideSecretID: credSecret,
 			// A user-origin row is never customized (that flag is default-only); preserve
 			// the stored value (always false here) so this write never sets it.
-			Customized: cur.Customized,
-			ID:         id,
-			UserID:     user.ID,
+			PreserveStatus: keepRunAt,
+			Customized:     cur.Customized,
+			ID:             id,
+			UserID:         user.ID,
 		})
 		if err != nil {
 			if isUniqueViolation(err) {
@@ -367,14 +428,6 @@ func (h *Handler) PatchSchedule(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			slog.Error("update run schedule", "error", err)
-			httpx.Error(w, http.StatusInternalServerError, "internal error")
-			return
-		}
-	}
-
-	if lock != nil {
-		if err := lock.commit(r.Context()); err != nil {
-			slog.Error("commit schedule config patch", "schedule", id.String(), "error", err)
 			httpx.Error(w, http.StatusInternalServerError, "internal error")
 			return
 		}
@@ -395,7 +448,7 @@ func (h *Handler) PatchSchedule(w http.ResponseWriter, r *http.Request) {
 				// fall through to the plain enabled flip so the resume still succeeds.
 				slog.Error("resume recompute next fire", "error", nfErr)
 			} else {
-				final, err = h.q.ResumeRecurringSchedule(r.Context(), store.ResumeRecurringScheduleParams{
+				final, err = qw.ResumeRecurringSchedule(r.Context(), store.ResumeRecurringScheduleParams{
 					Enabled:    true,
 					NextFireAt: pgtype.Timestamptz{Time: next, Valid: true},
 					ID:         id,
@@ -410,7 +463,7 @@ func (h *Handler) PatchSchedule(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !rearmed {
-			final, err = h.q.SetRunScheduleEnabled(r.Context(), store.SetRunScheduleEnabledParams{Enabled: *req.Enabled, ID: id, UserID: user.ID})
+			final, err = qw.SetRunScheduleEnabled(r.Context(), store.SetRunScheduleEnabledParams{Enabled: *req.Enabled, ID: id, UserID: user.ID})
 			if err != nil {
 				slog.Error("set run schedule enabled", "error", err)
 				httpx.Error(w, http.StatusInternalServerError, "internal error")
@@ -418,6 +471,12 @@ func (h *Handler) PatchSchedule(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if err := lock.commit(r.Context()); err != nil {
+		slog.Error("commit schedule config patch", "schedule", id.String(), "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
 	httpx.JSON(w, http.StatusOK, h.scheduleDTOWithLabel(r.Context(), final, h.repoPathFor(r.Context(), final)))
 }
 
@@ -519,6 +578,8 @@ func runNowResponse(out schedsvc.FireOutcome) apitypes.RunNowResponse {
 			IssueIID: s.IssueIID,
 			Title:    s.Title,
 			Reason:   string(s.Reason),
+			Detail:   s.Detail,
+			WebURL:   s.WebURL,
 		})
 	}
 	var capacity *apitypes.CapacityCheck
@@ -652,7 +713,11 @@ func (h *Handler) scheduleEffectiveHarness(ctx context.Context, q *store.Queries
 		}
 		return string(workersvc.HarnessClaude), nil
 	}
-	harness, err := h.wsvc.ResolveHarnessForUserOn(ctx, q, sched.UserID, nil)
+	resolve := h.wsvc.ResolveHarnessForUserOn
+	if sched.ProviderChoiceMode.String == "vendor_only" {
+		resolve = h.wsvc.ResolveVendorHarnessForUserOn
+	}
+	harness, err := resolve(ctx, q, sched.UserID, nil)
 	if err != nil {
 		if errors.Is(err, workersvc.ErrNoUsableCredential) {
 			return string(workersvc.HarnessClaude), nil
@@ -700,13 +765,20 @@ func (h *Handler) resolveScheduleCredentialOverride(w http.ResponseWriter, ctx c
 			secretID = &id
 		}
 	}
+	if sched.ProviderChoiceMode.String == "named" && mode == workersvc.CredentialOverrideModeInherit {
+		return scheduleCredentialColumns{}, true
+	}
 	harness, herr := h.scheduleEffectiveHarness(ctx, q, sched)
 	if herr != nil {
 		slog.Error("resolve schedule harness", "error", herr)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return scheduleCredentialColumns{}, false
 	}
-	resolved, verr := h.wsvc.ResolveCredentialOverrideOn(ctx, q, userID, scheduleLaneKind(target), harness, mode, secretID)
+	resolve := h.wsvc.ResolveCredentialOverrideOn
+	if sched.ProviderChoiceMode.String == "vendor_only" {
+		resolve = h.wsvc.ResolveVendorScheduleCredentialOverrideOn
+	}
+	resolved, verr := resolve(ctx, q, userID, scheduleLaneKind(target), harness, mode, secretID)
 	if verr != nil {
 		h.writeCredentialOverrideError(w, verr)
 		return scheduleCredentialColumns{}, false
@@ -785,6 +857,8 @@ func writeRunScheduleNowError(w http.ResponseWriter, scheduleID uuid.UUID, err e
 		httpx.Error(w, http.StatusNotFound, "the schedule's repo is disconnected or no longer owned by you")
 	case errors.Is(store.MapNeverEnabled(err), store.ErrRepoNeverEnabled):
 		writeNeverEnabled(w, err)
+	case errors.Is(err, workersvc.ErrOnceFireStale):
+		httpx.ErrorReason(w, http.StatusConflict, "the schedule changed before dispatch; reload and retry", "schedule_dispatch_stale")
 	case errors.Is(err, schedsvc.ErrBadConfig):
 		httpx.Error(w, http.StatusBadRequest, "the schedule's configuration is invalid")
 	default:

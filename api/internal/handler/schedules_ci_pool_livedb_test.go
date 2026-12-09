@@ -92,3 +92,42 @@ func TestCIWatchConfigEditSingleConnectionLiveDB(t *testing.T) {
 		})
 	}
 }
+
+func TestNamedScheduleConfigEditSingleConnectionLiveDB(t *testing.T) {
+	ctx := context.Background()
+	f := newScheduleFixture(ctx, t)
+	provider := f.seedScheduleProvider(t, "single-pool-gateway")
+	schedule, status := f.createSchedule(t, f.owner.ID, f.repoID, `{"target":"sweep","labels":["ready"],"timing":"recurring","cron_expr":"0 2 * * *"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create: %d", status)
+	}
+	cfg, err := pgxpool.ParseConfig(os.Getenv("UZI_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConns, cfg.MinConns = 1, 0
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	f.h.pool, f.h.q = pool, store.New(pool)
+	f.h.wsvc = workersvc.New(f.h.q, f.h.box, workersvc.Params{
+		CustodyHoldLimit: defaultCustodyLimit(), ProviderAllowedBaseURLs: []string{effProviderBase},
+	})
+	req := userReq(http.MethodPatch, "/api/schedules/"+schedule.ID, `{"provider":"single-pool-gateway","model":"sonnet"}`, f.owner.ID, map[string]string{"id": schedule.ID})
+	requestCtx, cancel := context.WithTimeout(req.Context(), 2*time.Second)
+	defer cancel()
+	rec := httptest.NewRecorder()
+	f.h.PatchSchedule(rec, req.WithContext(requestCtx))
+	if rec.Code != http.StatusOK || requestCtx.Err() != nil {
+		t.Fatalf("named provider PATCH with one connection: status=%d err=%v body=%s", rec.Code, requestCtx.Err(), rec.Body.String())
+	}
+	var dto apitypes.ScheduleDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &dto); err != nil {
+		t.Fatal(err)
+	}
+	if dto.Provider == nil || *dto.Provider != provider.String() || dto.ProviderName == nil || *dto.ProviderName != "single-pool-gateway" {
+		t.Fatal("wanted the named provider UUID and visible name")
+	}
+}

@@ -345,7 +345,7 @@ func (h *Handler) patchDefaultScheduleConfig(w http.ResponseWriter, r *http.Requ
 	if job, ok := schedtmpl.BySlug(cur.CatalogSlug.String); ok {
 		removalReq.Labels = job.Labels
 	}
-	if status, msg := h.validateScheduleRemoval(r.Context(), removalReq, selector); status != 0 {
+	if status, msg := h.validateScheduleRemovalOn(r.Context(), qw, removalReq, selector); status != 0 {
 		httpx.Error(w, status, msg)
 		return store.RunSchedule{}, false
 	}
@@ -468,6 +468,21 @@ func (h *Handler) patchDefaultScheduleConfig(w http.ResponseWriter, r *http.Requ
 	if !harnessCols.keep {
 		harness = harnessCols.value
 	}
+	draft := scheduleWithHarness(cur, harnessCols)
+	draft.Model = model
+	if req.OverrideSubagentModel != nil {
+		draft.OverrideSubagentModel = *req.OverrideSubagentModel
+	}
+	checkStored := harness != cur.Harness || (req.Model != nil && model != cur.Model) ||
+		req.CredentialOverride.Present || draft.OverrideSubagentModel != cur.OverrideSubagentModel
+	provider, providerOK := h.resolveScheduleProvider(w, r, qw, draft, req, checkStored)
+	if !providerOK {
+		return store.RunSchedule{}, false
+	}
+	draft = applyScheduleProvider(draft, provider)
+	if provider.engine != "" {
+		draft.Harness = pgtype.Text{String: string(provider.engine), Valid: true}
+	}
 	// PRD #1247 M6: presence-aware credential override on a DEFAULT-origin config PATCH, the
 	// SAME validate/persist as the user path — OMITTED seeds-and-keeps the row's columns (an
 	// unrelated retime/model edit must not clear the override), PRESENT validates against the
@@ -476,7 +491,7 @@ func (h *Handler) patchDefaultScheduleConfig(w http.ResponseWriter, r *http.Requ
 	// the catalog-owned reject block above.
 	credMode := cur.CredentialOverrideMode
 	credSecret := cur.CredentialOverrideSecretID
-	credCols, credOK := h.resolveScheduleCredentialOverride(w, r.Context(), qw, user.ID, scheduleWithHarness(cur, harnessCols), cur.Target, req)
+	credCols, credOK := h.resolveScheduleCredentialOverride(w, r.Context(), qw, user.ID, draft, cur.Target, req)
 	if !credOK {
 		return store.RunSchedule{}, false
 	}
@@ -536,7 +551,7 @@ func (h *Handler) patchDefaultScheduleConfig(w http.ResponseWriter, r *http.Requ
 	// harness (PRD #1429 M4a) is likewise a run option, not a catalog field: its catalog
 	// baseline is no pin (NULL), so any stored pin diverges = customized. A cleared pin does
 	// not, so an exact-restore un-customizes. Mirrors credential_override's precedent above.
-	customized = customized || harness.Valid
+	customized = customized || harness.Valid || provider.mode.Valid
 	// ci_workflows (PRD #2865): the catalog baseline is "watch every workflow" (NULL), so any
 	// stored selector list diverges; clearing it un-customizes.
 	customized = customized || len(ciWorkflowsFromColumn(ciWorkflows)) > 0 || len(ciArtifactsFromColumn(ciArtifacts)) > 0
@@ -566,6 +581,8 @@ func (h *Handler) patchDefaultScheduleConfig(w http.ResponseWriter, r *http.Requ
 		OutputMode:                 outputMode,
 		OverrideSubagentModel:      ov,
 		Harness:                    harness,
+		ProviderChoiceMode:         provider.mode,
+		ProviderChoiceID:           provider.id,
 		CredentialOverrideMode:     credMode,
 		CredentialOverrideSecretID: credSecret,
 		Customized:                 customized,

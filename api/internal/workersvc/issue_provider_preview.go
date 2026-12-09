@@ -34,7 +34,23 @@ type IssueProviderPreview struct {
 // PreviewIssueProviders uses a fresh label snapshot for the authorized issue and includes only
 // providers that can serve the proposed run.
 func (s *Service) PreviewIssueProviders(ctx context.Context, userID, repoID uuid.UUID, iid int64, explicit *Harness, value, model *string, tokenOverride bool) (IssueProviderPreview, error) {
+	run := store.Run{
+		UserID: userID, Kind: runkind.Issue, Model: pgconv.TextPtr(model),
+		ModelSource: pgconv.TextOrNull(string(runOverrideSource(model))),
+	}
+	return s.previewProviders(ctx, repoID, iid, explicit, value, tokenOverride, run, false)
+}
+
+// PreviewScheduleProviders returns eligible providers for a schedule that targets
+// an issue. When iid is zero, the picker checks repository access and defers
+// label compatibility until the sweep encounters each issue.
+func (s *Service) PreviewScheduleProviders(ctx context.Context, userID, repoID uuid.UUID, iid int64, explicit *Harness, value, model *string, tokenOverride, overrideSubagentModel bool) (IssueProviderPreview, error) {
+	return s.previewProviders(ctx, repoID, iid, explicit, value, tokenOverride, scheduleProviderModelRun(userID, model, overrideSubagentModel), iid == 0)
+}
+
+func (s *Service) previewProviders(ctx context.Context, repoID uuid.UUID, iid int64, explicit *Harness, value *string, tokenOverride bool, run store.Run, sweep bool) (IssueProviderPreview, error) {
 	out := IssueProviderPreview{Candidates: []IssueProviderCandidate{}}
+	userID := run.UserID
 	q, ok := s.q.(*store.Queries)
 	if !ok {
 		return out, errHarnessStoreUnavailable
@@ -49,19 +65,22 @@ func (s *Service) PreviewIssueProviders(ctx context.Context, userID, repoID uuid
 	if err := store.RefuseNeverEnabled(repo.AwaitingFirstEnable, repo.IssueSourceLocked); err != nil {
 		return out, err
 	}
-	if _, err := q.GetIssueByIID(ctx, store.GetIssueByIIDParams{RepoID: repoID, ForgeIssueIid: iid}); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return out, ErrIssueNotFound
+	var capture *issueinput.Capture
+	if !sweep {
+		if _, err := q.GetIssueByIID(ctx, store.GetIssueByIIDParams{RepoID: repoID, ForgeIssueIid: iid}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return out, ErrIssueNotFound
+			}
+			return out, err
 		}
-		return out, err
-	}
-	capture, err := s.previewIssueLabels(ctx, userID, repo, iid)
-	if err != nil {
-		return out, err
+		capture, err = s.previewIssueLabels(ctx, userID, repo, iid)
+		if err != nil {
+			return out, err
+		}
 	}
 	choice := issueProviderChoice{}
 	if value != nil {
-		choice, out.Refusal = s.resolveIssueProviderChoice(ctx, userID, *value, explicit, capture, repo.ForgeProjectID, iid, tokenOverride)
+		choice, out.Refusal = resolveIssueProviderChoiceOn(ctx, q, userID, *value, explicit, capture, repo.ForgeProjectID, iid, tokenOverride)
 		if out.Refusal != nil && !issueProviderPreviewRefused(out.Refusal) {
 			return out, out.Refusal
 		}
@@ -87,7 +106,7 @@ func (s *Service) PreviewIssueProviders(ctx context.Context, userID, repoID uuid
 	maps := make([]previewProviderMap, 0, len(profiles))
 	eligible := profiles[:0]
 	for _, profile := range profiles {
-		src, err := s.checkIssueProviderCandidate(ctx, q, userID, profile, model)
+		models, err := s.checkNamedProviderModels(ctx, q, run, profile, true)
 		if err != nil {
 			if !issueProviderPreviewRefused(err) {
 				return out, err
@@ -98,8 +117,8 @@ func (s *Service) PreviewIssueProviders(ctx context.Context, userID, repoID uuid
 			continue
 		}
 		eligible = append(eligible, profile)
-		if src.Engine == string(HarnessClaude) {
-			maps = append(maps, previewProviderMap{ID: profile.ID, Models: src.ModelMap})
+		if models != nil {
+			maps = append(maps, previewProviderMap{ID: profile.ID, Models: models})
 		}
 	}
 	refusals, err := s.previewTemplateRefusals(ctx, userID, maps)
@@ -156,20 +175,22 @@ func issueProviderPreviewRefused(err error) bool {
 		errors.Is(err, ErrProviderModelUnmapped) || errors.As(err, &incompatible)
 }
 
-func (s *Service) checkIssueProviderCandidate(ctx context.Context, q *store.Queries, userID uuid.UUID, row store.GetVisibleProviderForUseRow, model *string) (providerSource, error) {
+// checkNamedProviderModels returns the model map for the batched template check
+// when a preview still needs to validate the template models.
+func (s *Service) checkNamedProviderModels(ctx context.Context, q *store.Queries, run store.Run, row store.GetVisibleProviderForUseRow, preview bool) (providers.ModelMap, error) {
 	result := s.evaluateNamedIssueProvider(row)
-	if err := result.Err(); err != nil {
-		return providerSource{}, err
+	if result.State != ProviderSourceUsable {
+		return nil, &ProviderSourceUnusableError{ProviderID: row.ID, Reason: result.Reason, Named: true}
 	}
 	engine := Harness(row.Engine)
-	if model != nil && !runOverrideModelHonorable(engine, *model) {
-		return providerSource{}, &ModelIncompatibleError{Model: *model, Harness: engine}
+	if run.ModelSource.String == string(modelSourceRunOverride) && !runOverrideModelHonorable(engine, run.Model.String) {
+		return nil, &ModelIncompatibleError{Model: run.Model.String, Harness: engine}
 	}
-	run := store.Run{
-		UserID: userID, Kind: runkind.Issue, Model: pgconv.TextPtr(model),
-		ModelSource: pgconv.TextOrNull(string(runOverrideSource(model))),
+	needsTemplates, err := s.checkProviderModelsWithTemplates(ctx, q, run, result.Source, preview)
+	if err != nil || !needsTemplates {
+		return nil, err
 	}
-	return result.Source, s.checkProviderModelsWithTemplates(ctx, q, run, result.Source, true)
+	return result.Source.ModelMap, nil
 }
 
 type previewProviderMap struct {

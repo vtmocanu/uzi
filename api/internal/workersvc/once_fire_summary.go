@@ -68,7 +68,7 @@ type OnceFireSummaryResult struct {
 // ledger it could not read. A lock wait past 5s (55P03) or any other database error is returned
 // as is; the scheduler treats it as transient. Without a transaction beginner and a live
 // *store.Queries it fails closed.
-func (s *Service) WriteOnceFireSummary(ctx context.Context, scheduleID, userID uuid.UUID, fireEpoch int64, compose func(OnceFireSnapshot) (OnceFireWrite, error)) (OnceFireSummaryResult, error) {
+func (s *Service) WriteOnceFireSummary(ctx context.Context, scheduleID, userID uuid.UUID, fireEpoch int64, compose func(OnceFireSnapshot) (OnceFireWrite, error), observed ...store.RunSchedule) (OnceFireSummaryResult, error) {
 	if !s.onceFireTxReady() {
 		return OnceFireSummaryResult{}, errOnceFireRequiresTx
 	}
@@ -98,6 +98,9 @@ func (s *Service) WriteOnceFireSummary(ctx context.Context, scheduleID, userID u
 	if sched.Timing != "once" || sched.Target != "sweep" || sched.Status != "active" || sched.FireEpoch != fireEpoch {
 		return OnceFireSummaryResult{Stale: true}, nil
 	}
+	if len(observed) > 0 && !ScheduleDispatchMatches(observed[0], sched, true) {
+		return OnceFireSummaryResult{Stale: true}, nil
+	}
 	rows, err := q.ListOnceFireProgress(ctx, store.ListOnceFireProgressParams{ScheduleID: scheduleID, FireEpoch: fireEpoch})
 	if err != nil {
 		return OnceFireSummaryResult{}, err
@@ -114,13 +117,13 @@ func (s *Service) WriteOnceFireSummary(ctx context.Context, scheduleID, userID u
 	case OnceFireWriteNone:
 		return OnceFireSummaryResult{}, nil
 	case OnceFireWritePartial:
-		n, err = q.RecordOnceFirePartial(ctx, store.RecordOnceFirePartialParams{LastFire: w.LastFire, ID: scheduleID, FireEpoch: fireEpoch})
+		n, err = q.RecordOnceFirePartial(ctx, store.RecordOnceFirePartialParams{LastFire: w.LastFire, ID: scheduleID, FireEpoch: fireEpoch, DispatchRevision: sched.DispatchRevision, ExpectedNextFireAt: sched.NextFireAt})
 	case OnceFireWriteHeld:
-		n, err = q.RecordScheduleHeldFire(ctx, store.RecordScheduleHeldFireParams{LastFire: w.LastFire, ID: scheduleID, FireEpoch: fireEpoch})
+		n, err = q.RecordScheduleHeldFire(ctx, store.RecordScheduleHeldFireParams{LastFire: w.LastFire, ID: scheduleID, FireEpoch: fireEpoch, DispatchRevision: sched.DispatchRevision, ExpectedNextFireAt: sched.NextFireAt})
 	case OnceFireWriteAdvance:
 		n, err = q.AdvanceOnceScheduleGuarded(ctx, store.AdvanceOnceScheduleGuardedParams{
 			LastFiredAt: w.LastFiredAt, NextFireAt: w.NextFireAt, Status: w.Status, LastFire: w.LastFire,
-			ID: scheduleID, FireEpoch: fireEpoch,
+			ID: scheduleID, FireEpoch: fireEpoch, DispatchRevision: sched.DispatchRevision, ExpectedNextFireAt: sched.NextFireAt,
 		})
 	default:
 		return OnceFireSummaryResult{}, errors.New("once fire summary: unknown write kind")

@@ -65,11 +65,11 @@ func (r *onceRetryRuns) ack(iid int64) error {
 	return r.lostAck[iid]
 }
 
-func (r *onceRetryRuns) CreateScheduledAutopilotRun(ctx context.Context, user, repo uuid.UUID, iid int64, desc string, wait *bool, rework *bool, model *string, sub bool, cred *workersvc.CredentialOverride, h *workersvc.Harness, p *workersvc.OnceFireProgress) (store.Run, error) {
+func (r *onceRetryRuns) CreateScheduledAutopilotRun(ctx context.Context, user, repo uuid.UUID, iid int64, desc string, wait *bool, rework *bool, model *string, sub bool, cred *workersvc.CredentialOverride, h *workersvc.Harness, p *workersvc.OnceFireProgress, dispatch ...workersvc.ScheduleDispatch) (store.Run, error) {
 	if err := r.gate(iid, p); err != nil {
 		return store.Run{}, err
 	}
-	run, err := r.Service.CreateScheduledAutopilotRun(ctx, user, repo, iid, desc, wait, rework, model, sub, cred, h, p)
+	run, err := r.Service.CreateScheduledAutopilotRun(ctx, user, repo, iid, desc, wait, rework, model, sub, cred, h, p, dispatch...)
 	if err == nil {
 		if lost := r.ack(iid); lost != nil {
 			return store.Run{}, lost
@@ -456,7 +456,13 @@ func TestOnceFireRetry_E_RearmIsNewOccurrenceStaleWriterRefusedLiveDB(t *testing
 			t.Fatalf("a non-re-arm edit moved the epoch: %d -> %d", snap.FireEpoch, after.FireEpoch)
 		}
 		delete(fx.runs.busy, 97)
+		before := fx.row()
 		fx.fire(snap)
+		after := fx.row()
+		if fx.totalRuns() != 1 || string(after.LastFire) != string(before.LastFire) || after.DispatchRevision == snap.DispatchRevision {
+			t.Fatal("an old config snapshot started work or wrote an outcome after the edit")
+		}
+		fx.fire(after)
 		if fx.totalRuns() != 2 {
 			t.Fatalf("runs = %d, want 2: the edit must not restart the fire", fx.totalRuns())
 		}

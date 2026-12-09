@@ -120,7 +120,7 @@ func (f *fakeRuns) finishOnce(p *workersvc.OnceFireProgress, iid int64, run stor
 
 // WriteOnceFireSummary is the in-memory summary transaction: the snapshot is the due row and the
 // ledger, and the chosen write lands in the fakeStore's usual buckets.
-func (f *fakeRuns) WriteOnceFireSummary(ctx context.Context, scheduleID, userID uuid.UUID, fireEpoch int64, compose func(workersvc.OnceFireSnapshot) (workersvc.OnceFireWrite, error)) (workersvc.OnceFireSummaryResult, error) {
+func (f *fakeRuns) WriteOnceFireSummary(ctx context.Context, scheduleID, userID uuid.UUID, fireEpoch int64, compose func(workersvc.OnceFireSnapshot) (workersvc.OnceFireWrite, error), _ ...store.RunSchedule) (workersvc.OnceFireSummaryResult, error) {
 	f.summaryCalls++
 	if f.summaryErr != nil {
 		return workersvc.OnceFireSummaryResult{}, f.summaryErr

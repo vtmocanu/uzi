@@ -350,6 +350,12 @@ func (s *Service) PredictLead(ctx context.Context, userID uuid.UUID, harness Har
 	return s.predictLead(ctx, userID, harness, leadRunChoice{model: frozenModel}, overrideSubagent, review)
 }
 
+// PredictScheduleProviderLead presents the schedule pin without loading
+// subagent templates. The provider chooser checks their models in PostgreSQL.
+func (s *Service) PredictScheduleProviderLead(ctx context.Context, userID uuid.UUID, harness Harness, model *string) (LeadPrediction, error) {
+	return s.predictLead(ctx, userID, harness, leadRunChoice{model: model, leadOnly: true}, false, false)
+}
+
 // PredictRunOverrideLead predicts the lead only for a manual start with a start-time model and/or
 // effort (PRD #3250): both are frozen onto the run with source run_override, so resolveLeadSettings
 // decides them exactly as a claim of that run would. A model the harness cannot run is not replaced:
@@ -363,6 +369,7 @@ func (s *Service) PredictRunOverrideLead(ctx context.Context, userID uuid.UUID, 
 type leadRunChoice struct {
 	model, effort *string
 	runOverride   bool
+	leadOnly      bool
 }
 
 func (c leadRunChoice) apply(in *LeadSettingsInput) {
@@ -452,7 +459,7 @@ func (s *Service) predictLead(ctx context.Context, userID uuid.UUID, harness Har
 		out.Model, out.ModelSource = out.DefaultModel, out.DefaultModelSource
 	}
 
-	if choice.runOverride {
+	if choice.runOverride || choice.leadOnly {
 		// The start preview does not display subagents or need their template bodies.
 		return out, nil
 	}

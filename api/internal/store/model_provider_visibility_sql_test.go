@@ -239,7 +239,7 @@ var visibilityTable = map[string]visEntry{
 	// administrator's in-flight edit. The freeze takes nothing else from that row; every fact it keeps is read
 	// after the definition lock.
 	"GetVisibleProviderForUse": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["GetVisibleProviderForUse"],
-		grantAware: true, callers: []string{evalFreezeFile, "handler/providers.go", "handler/providers_probe.go", "handler/providers_source.go", "workersvc/issue_provider.go"}},
+		grantAware: true, callers: []string{evalFreezeFile, "handler/providers.go", "handler/providers_probe.go", "handler/providers_source.go", "handler/schedules_dto.go", "workersvc/issue_provider.go"}},
 	// The select lock (R6): FOR SHARE, the same predicate; the grant and usability are re-read by a separate
 	// statement after it (a locking statement's own predicate sees its pre-wait snapshot).
 	"LockProviderForSelect": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["LockProviderForSelect"],

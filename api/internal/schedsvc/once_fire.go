@@ -129,7 +129,7 @@ func (e *Scheduler) writeOnceSweepSummary(ctx context.Context, sched store.RunSc
 			return workersvc.OnceFireWrite{}, nil
 		}
 		return workersvc.OnceFireWrite{Kind: workersvc.OnceFireWritePartial, LastFire: lastFire}, nil
-	})
+	}, sched)
 	switch {
 	case err != nil && mode == onceSummaryComplete:
 		e.logger.Error("scheduler: advance once sweep (not advanced, will retry)", "schedule", sched.ID.String(), "error", err)

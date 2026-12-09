@@ -3,6 +3,7 @@ package schedsvc
 import (
 	"context"
 	"errors"
+	"github.com/vtmocanu/uzi/api/internal/workersvc"
 	"strings"
 	"testing"
 
@@ -231,7 +232,7 @@ func TestLinkedFireSweepWithNoStoredTagIsABadConfigNotAForgeLabel(t *testing.T) 
 	h.st.repoRow.EligibilityTagName = pgtype.Text{}
 	sched := h.sweepSchedule(pgtype.Int4{})
 	sched.Labels = nil
-	if _, err := h.sched.fireSweep(context.Background(), sched, false); !errors.Is(err, errBadConfig) {
+	if _, err := h.sched.fireSweep(context.Background(), sched, false, workersvc.ScheduleDispatch{}); !errors.Is(err, errBadConfig) {
 		t.Fatalf("err = %v, want errBadConfig", err)
 	}
 }

@@ -54,6 +54,7 @@ type scheduleDraft struct {
 	model            *string
 	overrideSubagent bool
 	override         *workersvc.CredentialOverride
+	provider         workersvc.IssueProviderPreview
 	// once is set for a saved one-time schedule. The request carries no timing, so a draft without
 	// schedule_id is never once.
 	once bool
@@ -106,6 +107,13 @@ func (h *Handler) PreviewScheduleSettings(w http.ResponseWriter, r *http.Request
 		slog.Error("schedule preview", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
+	}
+	if candidates := out.draft.provider.Candidates; candidates != nil {
+		picks := make([]apitypes.StartPreviewProviderDTO, 0, len(candidates))
+		for _, candidate := range candidates {
+			picks = append(picks, previewProviderDTO(candidate))
+		}
+		dto.ProviderCandidates = &picks
 	}
 	httpx.JSON(w, http.StatusOK, dto)
 }
@@ -228,24 +236,76 @@ func (h *Handler) scheduleDraftFromRequest(ctx context.Context, userID uuid.UUID
 		d.overrideSubagent = sched.OverrideSubagentModel
 	}
 
-	// Save step: a supplied override goes through the one validator against the schedule's lane and
-	// effective harness, an explicit null as inherit. Omitted means the stored one, which a fire
-	// threads as stored.
-	switch {
-	case req.CredentialOverride.Present:
-		parsed, ok := parsePreviewOverride(req.CredentialOverride.Value)
+	var parsed *workersvc.CredentialOverride
+	if req.CredentialOverride.Present {
+		preview, ok := parsePreviewOverride(req.CredentialOverride.Value)
 		if !ok {
 			return badDraft(http.StatusBadRequest, "credential_override must have a mode of inherit, auto, default or pinned and a valid secret_id"), nil
 		}
+		if preview != nil {
+			parsed = &workersvc.CredentialOverride{Mode: preview.Mode, SecretID: preview.SecretID}
+		}
+	} else if sched != nil {
+		parsed = storedScheduleOverride(*sched)
+	}
+
+	value := req.Provider.Value
+	if !req.Provider.Present && sched != nil {
+		value = scheduleProviderValue(*sched)
+	}
+	if !providerScheduleTarget(d.target) && (req.Provider.Present || value != nil) {
+		return badDraft(http.StatusBadRequest, "provider is only valid for issue and sweep schedules"), nil
+	}
+	if providerScheduleTarget(d.target) && (req.RepoID != nil || req.Provider.Present || value != nil) {
+		var repoID uuid.UUID
+		var issueIID int64
+		if sched != nil {
+			repoID, issueIID = sched.RepoID, sched.IssueIid.Int64
+		}
+		if req.RepoID != nil {
+			var err error
+			repoID, err = uuid.Parse(strings.TrimSpace(*req.RepoID))
+			if err != nil {
+				return badDraft(http.StatusBadRequest, "repo_id must be a valid uuid"), nil
+			}
+		}
+		if req.IssueIID != nil {
+			issueIID = *req.IssueIID
+		}
+		if d.target == "sweep" {
+			issueIID = 0
+		}
+		if repoID == uuid.Nil || (d.target == "issue" && issueIID <= 0) {
+			return badDraft(http.StatusBadRequest, "repo_id and the issue number are required to preview an issue provider"), nil
+		}
+		var err error
+		d.provider, err = h.wsvc.PreviewScheduleProviders(ctx, userID, repoID, issueIID, d.pin, value, d.model, parsed != nil, d.overrideSubagent)
+		if errors.Is(err, workersvc.ErrRepoNotFound) || errors.Is(err, workersvc.ErrIssueNotFound) {
+			return badDraft(http.StatusNotFound, "repo or issue not found"), nil
+		}
+		if err != nil {
+			return draftOutcome{}, err
+		}
+	}
+
+	// An explicit token is validated using the draft's provider mode.
+	switch {
+	case req.CredentialOverride.Present && d.provider.Refusal == nil && d.provider.Selected == nil:
 		mode, secretID := workersvc.CredentialOverrideModeInherit, (*uuid.UUID)(nil)
 		if parsed != nil {
 			mode, secretID = parsed.Mode, parsed.SecretID
 		}
-		effective, err := h.scheduleEffectiveHarness(ctx, h.q, store.RunSchedule{UserID: userID, Harness: harnessCol})
+		effectiveSchedule := store.RunSchedule{UserID: userID, Harness: harnessCol}
+		resolve := h.wsvc.ResolveCredentialOverrideOn
+		if d.provider.VendorOnly {
+			effectiveSchedule.ProviderChoiceMode = pgtype.Text{String: "vendor_only", Valid: true}
+			resolve = h.wsvc.ResolveVendorScheduleCredentialOverrideOn
+		}
+		effective, err := h.scheduleEffectiveHarness(ctx, h.q, effectiveSchedule)
 		if err != nil {
 			return draftOutcome{}, fmt.Errorf("schedule effective harness: %w", err)
 		}
-		resolved, err := h.wsvc.ResolveCredentialOverride(ctx, userID, scheduleLaneKind(d.target), effective, mode, secretID)
+		resolved, err := resolve(ctx, h.q, userID, scheduleLaneKind(d.target), effective, mode, secretID)
 		if err != nil {
 			if ref, ok := scheduleSaveRefusal(err); ok {
 				return draftOutcome{draft: d, refused: ref}, nil
@@ -253,8 +313,8 @@ func (h *Handler) scheduleDraftFromRequest(ctx context.Context, userID uuid.UUID
 			return draftOutcome{}, fmt.Errorf("validate credential override: %w", err)
 		}
 		d.override = resolved
-	case sched != nil:
-		d.override = storedScheduleOverride(*sched)
+	case !req.CredentialOverride.Present:
+		d.override = parsed
 	}
 	if d.target == "self_improve" {
 		// A self_improve run follows its own ladder and never carries one. A supplied override
@@ -278,7 +338,7 @@ func scheduleTargetNotes(target string) []string {
 // (the creation-time policies read the trigger, the frozen model and a threaded override), every
 // other target creates a run kind no policy applies to.
 func (d scheduleDraft) fireOrigin() workersvc.PredictOrigin {
-	o := workersvc.PredictOrigin{Kind: runkind.Issue, TriggerSource: "schedule", Model: d.model, AnthropicOverride: d.override != nil}
+	o := workersvc.PredictOrigin{Kind: runkind.Issue, TriggerSource: "schedule", Model: d.model, AnthropicOverride: d.override != nil, VendorOnly: d.provider.VendorOnly}
 	switch d.target {
 	case "prompt":
 		o.Kind = runkind.Prompt
@@ -345,7 +405,7 @@ func (h *Handler) scheduleOverrideRefusal(ctx context.Context, d scheduleDraft, 
 	if onCodex && d.pin == nil && !d.once {
 		return conflict, nil
 	}
-	if err := h.wsvc.CheckStoredCredentialOverrideEnabled(ctx, d.userID, d.override); err != nil {
+	if err := h.wsvc.CheckStoredScheduleCredentialOverride(ctx, d.userID, d.override, d.provider.VendorOnly); err != nil {
 		if r, ok := scheduleFireRefusal(err); ok {
 			return r, nil
 		}
@@ -364,7 +424,7 @@ func (h *Handler) onceDisabledHold(ctx context.Context, d scheduleDraft) refusal
 	if !d.once {
 		return refusal{}
 	}
-	if err := h.wsvc.ScheduleCredentialDisabled(ctx, d.userID, d.override, d.pin); err != nil {
+	if err := h.wsvc.ScheduleCredentialDisabledForChoice(ctx, d.userID, d.override, d.pin, d.provider.VendorOnly); err != nil {
 		if r, ok := scheduleFireRefusal(err); ok {
 			return r
 		}
@@ -400,7 +460,12 @@ func (h *Handler) scheduleBranch(ctx context.Context, d scheduleDraft, hn worker
 		b.refused = ref
 		return b, nil
 	}
-	lead, err := h.wsvc.PredictLead(ctx, d.userID, hn, d.model, d.overrideSubagent, false)
+	var lead workersvc.LeadPrediction
+	if d.provider.Candidates != nil {
+		lead, err = h.wsvc.PredictScheduleProviderLead(ctx, d.userID, hn, d.model)
+	} else {
+		lead, err = h.wsvc.PredictLead(ctx, d.userID, hn, d.model, d.overrideSubagent, false)
+	}
 	if err != nil {
 		return b, fmt.Errorf("predict lead %s: %w", hn, err)
 	}
@@ -479,6 +544,19 @@ func scheduleAlternatives(branches []scheduleBranch) ([]apitypes.ScheduleAlterna
 // harness-dependent fields; a chosen-at-create harness answers per branch.
 func (h *Handler) buildScheduleSettingsPreview(ctx context.Context, d scheduleDraft) (apitypes.ScheduleSettingsPreviewDTO, error) {
 	dto := apitypes.ScheduleSettingsPreviewDTO{Version: apitypes.EffectiveSettingsVersion, Notes: scheduleTargetNotes(d.target)}
+	if d.provider.Refusal != nil {
+		dto.Refusal, dto.RefusalDetail = issueProviderPreviewRefusal(d.provider.Refusal).ptrs()
+		return dto, nil
+	}
+	if selected := d.provider.Selected; selected != nil {
+		provider := previewProviderDTO(*selected)
+		dto.Provider = &provider
+		dto.Harness = harnessValue(workersvc.HarnessPrediction{Harness: selected.Engine, Rule: workersvc.PredictRuleExplicit}, harnessSourceSchedulePin)
+		branch, err := h.scheduleBranch(ctx, d, selected.Engine, nil)
+		dto.WorkerModel, dto.WorkerEffort, dto.PlanPhase, dto.Subagents = branch.model, branch.effort, branch.plan, branch.subagents
+		return dto, err
+	}
+
 	// A one-time schedule's tick runs the disabled-credential hold before it fires, so it outranks
 	// any harness refusal. The harness is still reported when it resolves.
 	hold := h.onceDisabledHold(ctx, d)

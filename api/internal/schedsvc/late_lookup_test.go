@@ -145,3 +145,32 @@ func TestLateStoredOverrideLookupFailure(t *testing.T) {
 		}
 	}
 }
+
+func (r *lateLookupRuns) CheckStoredScheduleCredentialOverride(ctx context.Context, userID uuid.UUID, override *workersvc.CredentialOverride, vendorOnly bool) error {
+	if !vendorOnly {
+		return r.fakeRuns.CheckStoredScheduleCredentialOverride(ctx, userID, override, vendorOnly)
+	}
+	r.checks++
+	return r.lookupErr
+}
+
+func TestVendorOnlyLateOverrideLookupFailureKeepsPartialFireDue(t *testing.T) {
+	h := newHarness()
+	h.st.sweepRows = []store.ListSweepCandidateIssuesRow{{ForgeIssueIid: 1}, {ForgeIssueIid: 2}, {ForgeIssueIid: 3}}
+	h.fb.f.issue.Labels = []string{"harness::claude"}
+	s := onceOf(h.sweepSchedule(pgtype.Int4{Int32: 2, Valid: true}))
+	s.ProviderChoiceMode = pgtype.Text{String: "vendor_only", Valid: true}
+	s.CredentialOverrideMode = pgtype.Text{String: "pinned", Valid: true}
+	s.CredentialOverrideSecretID = pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	h.runs.errByIssue = map[int64]error{2: workersvc.ErrNoCredentialForHarness}
+	runs := &lateLookupRuns{fakeRuns: h.runs, lookupErr: errors.New("late credential metadata read failed")}
+	h.sched.runs = runs
+	h.st.due = []store.RunSchedule{s}
+	h.sched.tick(context.Background())
+	if runs.checks != 1 || len(h.runs.autopilot) != 1 {
+		t.Fatalf("want one admission followed by a failed lookup, got %d approvals and %d lookups", len(h.runs.autopilot), runs.checks)
+	}
+	if len(h.st.advanceCalls) != 0 || len(h.st.heldFireCalls) != 0 {
+		t.Fatal("late transient lookup consumed the occurrence or reported credentials disabled")
+	}
+}

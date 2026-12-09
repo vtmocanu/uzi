@@ -57,6 +57,16 @@ func (h *Handler) scheduleDTOWithLabel(ctx context.Context, s store.RunSchedule,
 			dto.CredentialOverride.Label = &label
 		}
 	}
+	if s.ProviderChoiceID.Valid {
+		provider, err := h.q.GetVisibleProviderForUse(ctx, store.GetVisibleProviderForUseParams{
+			ID: uuid.UUID(s.ProviderChoiceID.Bytes), UserID: s.UserID,
+		})
+		if err == nil {
+			dto.ProviderName = &provider.Name
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			slog.Error("resolve schedule provider name", "error", err, "schedule", s.ID.String())
+		}
+	}
 	return dto
 }
 
@@ -65,6 +75,7 @@ func (h *Handler) scheduleDTOWithLabel(ctx context.Context, s store.RunSchedule,
 func (h *Handler) scheduleDTO(s store.RunSchedule, repoPath string) apitypes.ScheduleDTO {
 	dto := apitypes.ScheduleDTO{
 		ID:              s.ID.String(),
+		Provider:        scheduleProviderValue(s),
 		RepoID:          s.RepoID.String(),
 		RepoPath:        repoPath,
 		Target:          s.Target,
