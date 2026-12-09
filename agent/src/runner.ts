@@ -1,4 +1,5 @@
 import { EvalTrialError, evalPublicationScanProof, validateEvalClaim, type EvalArtifact, type EvalPublicationScanInputs } from "./eval-trial.js";
+import type { EvalBaseAdmission } from "./eval-base-bounds.js";
 import { RUN_ENV_FORM_CHARS_MAX, RUN_ENV_FORMS_OVER_BUDGET, multiLineSecretVariables, runEnvClaimForms, type RunEnvClaimForms, type ScanNeedle } from "./run-env-forms.js";
 import { redactPorcelainLine, hitVariableNames, resolveScanNeedles, scanCoversCandidate, scanRunEnvRange, FORMS_OVER_BUDGET, patchScanVerdict, type NeedleResolution, type RunEnvScanVerdict } from "./run-env-scan.js";
 import { runEnvContextField } from "./run-env-lane.js";
@@ -8117,13 +8118,15 @@ export class RunRunner {
       if (evalTrial) {
         cancel.signal.throwIfAborted();
         // A base the artifact capture can never stage (a submodule gitlink, an over-budget
-        // tree) is refused here, before the executor starts and spends model budget.
-        if (!flight.worktreePath || !await this.git.evalBaseSupported(flight.worktreePath, evalTrial.base_sha)) {
-          throw new EvalTrialError("unsupported_base");
-        }
+        // tree) is refused here, before the executor starts and spends model budget. The
+        // admission it returns is the measured base the capture later proves it stages.
+        const verdict = flight.worktreePath
+          ? await this.git.evalBaseSupported(flight.worktreePath, evalTrial.base_sha) : undefined;
+        if (!verdict?.supported) throw new EvalTrialError("unsupported_base");
         await this.phasePreflightHandoff(claim, flight, undefined, executionRejection);
         cancel.signal.throwIfAborted();
-        await this.finishEvalTrial(flight, evalTrial.base_sha, evalDeadline!, [...fetchSecrets, ...runScopedSecrets, this.joinToken ?? ""]);
+        await this.finishEvalTrial(flight, evalTrial.base_sha, verdict.admission, evalDeadline!,
+          [...fetchSecrets, ...runScopedSecrets, this.joinToken ?? ""]);
         return;
       }
       const sessionId = publicationOnly ? undefined : await this.phaseResume(claim, flight);
@@ -11465,7 +11468,9 @@ export class RunRunner {
     throw err;
   }
 
-  private async finishEvalTrial(flight: RunFlight, base: string, deadline: number, credentials: readonly string[]): Promise<void> {
+  private async finishEvalTrial(
+    flight: RunFlight, base: string, admission: EvalBaseAdmission, deadline: number, credentials: readonly string[],
+  ): Promise<void> {
     const { executor, result, worktreePath } = flight;
     if (result?.walled) throw new EvalTrialError("wall_exceeded");
     if (!result || !worktreePath || result.pausedAt || result.iterationParked || result.completionHeld ||
@@ -11480,7 +11485,7 @@ export class RunRunner {
         const boundSignal = permit ? AbortSignal.any([signal, permit.signal]) : signal;
         artifact = await this.git.withRecoveryOperation(boundSignal, deadline, async () => {
           await this.quiesceOrBlockSink(flight, executor, "eval_artifact", { deadlineAt: deadline, stop: { signal: boundSignal } });
-          return this.git.captureEvalArtifact(worktreePath, base, credentials, inputs => { scanInputs = inputs; });
+          return this.git.captureEvalArtifact(worktreePath, base, admission, credentials, inputs => { scanInputs = inputs; });
         });
       });
       if (!artifact) throw new EvalTrialError("artifact_capture");

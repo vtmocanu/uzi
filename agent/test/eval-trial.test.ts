@@ -19,6 +19,12 @@ const runId = "b7659d3e-4f0b-4bd7-b0f3-d881ccf82d3b";
 const hasGitleaks = fs.existsSync("/usr/local/bin/gitleaks");
 const scannerFixtureToken = () => "ghp_" + "8aD2fG4jK6mN8pQ2rS4tU6vW8xY2zA4bC6dE";
 
+/** The preflight's admission for `base`, which a capture must be handed for that same base. */
+async function admit(cache: GitCache, repo: string, base: string) {
+  const verdict = await cache.evalBaseSupported(repo, base);
+  assert.ok(verdict.supported, `base refused: ${JSON.stringify(verdict)}`);
+  return verdict.admission;
+}
 
 test("eval claim validation fails closed before ordinary delivery can use eval credentials", () => {
   const claim = {
@@ -71,7 +77,8 @@ test("eval clone pins the requested commit and captures pending binary work with
   fs.writeFileSync(path.join(scratch, "worker-private"), "ignore this");
   fs.writeFileSync(path.join(clone.path, "binary"), Buffer.from([0, 255, 200, 0]));
   let inputs: Parameters<GitCache["scanEvalPublication"]>[0] | undefined;
-  const artifact = await cache.captureEvalArtifact(clone.path, base, [pat], captured => { inputs = captured; });
+  const admission = await admit(cache, clone.path, base);
+  const artifact = await cache.captureEvalArtifact(clone.path, base, admission, [pat], captured => { inputs = captured; });
   assert.equal(inputs, undefined, "binary patch has no publication scan inputs");
   assert.ok("patch" in artifact);
   assert.match(artifact.patch.toString(), /GIT binary patch/);
@@ -83,13 +90,13 @@ test("eval clone pins the requested commit and captures pending binary work with
   assert.equal(git(originPath, ["for-each-ref", "--format=%(refname)"]), "refs/heads/main");
 
   fs.writeFileSync(path.join(clone.path, "binary"), randomBytes(EVAL_ARTIFACT_LIMIT + 65536));
-  const oversized = await cache.captureEvalArtifact(clone.path, base, [pat]);
+  const oversized = await cache.captureEvalArtifact(clone.path, base, admission, [pat]);
   assert.ok("patchSize" in oversized);
   assert.ok(oversized.patchSize > EVAL_ARTIFACT_LIMIT);
 
   fs.truncateSync(path.join(clone.path, "binary"), 65 * 1024 * 1024);
   const objectsBefore = git(clone.path, ["count-objects"]);
-  await assert.rejects(cache.captureEvalArtifact(clone.path, base, [pat]), /staging input budget/);
+  await assert.rejects(cache.captureEvalArtifact(clone.path, base, admission, [pat]), /staging input budget/);
   assert.equal(git(clone.path, ["count-objects"]), objectsBefore);
   assert.ok(!fs.readdirSync(path.join(clone.path, ".git")).some(name => name.startsWith("uzi-eval-index-")));
 });
@@ -109,14 +116,15 @@ test("eval artifact captures Git clean bytes and leaves a CRLF checkout unchange
   assert.equal(fs.readFileSync(file, "utf8"), "first\r\n\r\n");
   const base = git(["rev-parse", "HEAD"]).trim();
   const cache = new GitCache(fixture.dataDir, nullLogger());
+  const admission = await admit(cache, repo, base);
 
-  const unchanged = await cache.captureEvalArtifact(repo, base, []);
+  const unchanged = await cache.captureEvalArtifact(repo, base, admission, []);
   assert.ok("patch" in unchanged);
   assert.equal(unchanged.tree, git(["rev-parse", "HEAD^{tree}"]).trim());
   assert.equal(unchanged.patch.length, 0);
   git(["config", "diff.suppressBlankEmpty", "true"]);
   fs.appendFileSync(file, "second\r\n");
-  const changed = await cache.captureEvalArtifact(repo, base, []);
+  const changed = await cache.captureEvalArtifact(repo, base, admission, []);
   assert.ok("patch" in changed);
   assert.match(changed.patch.toString(), /\n \n\+second\n/);
   assert.equal(git(["config", "diff.suppressBlankEmpty"]).trim(), "true");
@@ -125,13 +133,13 @@ test("eval artifact captures Git clean bytes and leaves a CRLF checkout unchange
 
   fs.appendFileSync(path.join(repo, ".gitattributes"), "*.txt filter=fixture\n");
   git(["config", "filter.fixture.smudge", "false"]);
-  const unconfigured = await cache.captureEvalArtifact(repo, base, []);
+  const unconfigured = await cache.captureEvalArtifact(repo, base, admission, []);
   assert.ok("patch" in unconfigured);
   assert.equal(git(["show", `${unconfigured.tree}:converted.txt`]), "first\n\nsecond\n");
 
   for (const [key, value] of [["clean", "false"], ["process", "false"], ["required", "true"]] as const) {
     git(["config", `filter.fixture.${key}`, value]);
-    await assert.rejects(cache.captureEvalArtifact(repo, base, []), /unsupported eval clean filter/);
+    await assert.rejects(cache.captureEvalArtifact(repo, base, admission, []), /unsupported eval clean filter/);
     git(["config", "--unset", `filter.fixture.${key}`]);
   }
 });
@@ -151,7 +159,9 @@ test("eval artifact honors info attributes and escapes bidi in the conversion pa
     if (Array.isArray(fields?.args)) loggedArgs.push(...fields.args);
   };
   const cache = new GitCache(fixture.dataDir, logger);
-  const artifact = await cache.captureEvalArtifact(repo, git(["rev-parse", "HEAD"]), []);
+  const base = git(["rev-parse", "HEAD"]);
+  const admission = await admit(cache, repo, base);
+  const artifact = await cache.captureEvalArtifact(repo, base, admission, []);
   assert.ok("patch" in artifact);
   assert.equal(execFileSync("git", ["-C", repo, "show", `${artifact.tree}:${name}`], { env: gitEnv() }).toString(), "first\n");
   assert.ok(loggedArgs.includes("--path=converted-\\u202e.txt"));
@@ -167,11 +177,11 @@ test("eval artifact honors info attributes and escapes bidi in the conversion pa
     }
     return execute(command, args, ...rest);
   });
-  await assert.rejects(cache.captureEvalArtifact(repo, git(["rev-parse", "HEAD"]), []), error =>
+  await assert.rejects(cache.captureEvalArtifact(repo, base, admission, []), error =>
     error instanceof Error && error.message.includes("\\u202e") && !error.message.includes("\u202e"));
 });
 
-test("eval artifact charges large unchanged blobs to a shared verification budget", async t => {
+test("eval artifact verifies large unchanged blobs within a budget sized from the admitted base", async t => {
   const fixture = makeFixture();
   t.after(() => fixture.cleanup());
   const repo = fixture.originPath;
@@ -183,8 +193,9 @@ test("eval artifact charges large unchanged blobs to a shared verification budge
   git(["commit", "-qm", "Track large blob"]);
   const base = git(["rev-parse", "HEAD"]);
   const cache = new GitCache(fixture.dataDir, nullLogger());
+  const admission = await admit(cache, repo, base);
   fs.writeFileSync(path.join(repo, "small"), "candidate change\n");
-  const artifact = await cache.captureEvalArtifact(repo, base, []);
+  const artifact = await cache.captureEvalArtifact(repo, base, admission, []);
   assert.ok("patch" in artifact);
   assert.match(artifact.patch.toString(), /candidate change/);
   assert.doesNotMatch(artifact.patch.toString(), /a\/large/);
@@ -193,7 +204,7 @@ test("eval artifact charges large unchanged blobs to a shared verification budge
   try { fs.writeSync(fd, Buffer.from("x"), 0, 1, 0); }
   finally { fs.closeSync(fd); }
   const objects = git(["count-objects"]);
-  await assert.rejects(cache.captureEvalArtifact(repo, base, []), /staging input budget/);
+  await assert.rejects(cache.captureEvalArtifact(repo, base, admission, []), /staging input budget/);
   assert.equal(git(["count-objects"]), objects);
 
   const restored = fs.openSync(large, "r+");
@@ -204,10 +215,15 @@ test("eval artifact charges large unchanged blobs to a shared verification budge
   fs.truncateSync(second, 64 * 1024 * 1024);
   git(["add", "second"]);
   git(["commit", "-qm", "Track a second large blob"]);
+  // The new base is a different base: it needs its own admission. Its 129 MiB of unchanged blobs
+  // exceed the old fixed 128 MiB verification allowance, and the budget now follows the base.
   const nextBase = git(["rev-parse", "HEAD"]);
-  await assert.rejects(cache.captureEvalArtifact(repo, nextBase, []), /verification budget/);
-  fs.writeFileSync(path.join(repo, ".git/info/attributes"), "second ident\n");
-  await assert.rejects(cache.captureEvalArtifact(repo, nextBase, []), /verification budget/);
+  const nextAdmission = await admit(cache, repo, nextBase);
+  assert.ok(nextAdmission.blobBytes > 128 * 1024 * 1024);
+  const next = await cache.captureEvalArtifact(repo, nextBase, nextAdmission, []);
+  assert.ok("patch" in next);
+  assert.match(next.patch.toString(), /candidate change/);
+  assert.doesNotMatch(next.patch.toString(), /a\/(large|second)/);
 });
 
 test("eval artifact rejects an oversized parent path set before opening a staging index", async t => {
@@ -216,18 +232,23 @@ test("eval artifact rejects an oversized parent path set before opening a stagin
   const repo = fixture.originPath;
   const git = (args: string[], input?: string) => execFileSync("git", ["-C", repo, ...args],
     { env: gitEnv(), input }).toString().trim();
+  const base = git(["rev-parse", "HEAD"]);
+  const readme = git(["rev-parse", "HEAD:README.md"]);
   const blob = git(["hash-object", "-w", "--stdin"], "fixture\n");
-  const entries = Array.from({ length: 8193 }, (_, i) => `100644 blob ${blob}\tfile-${i}\n`).join("");
+  // The parent holds every base leaf plus more paths than the base does not: only the latter spend the budget.
+  const entries = `100644 blob ${readme}\tREADME.md\n` +
+    Array.from({ length: 8193 }, (_, i) => `100644 blob ${blob}\tfile-${i}\n`).join("");
   const tree = git(["mktree"], entries);
-  const base = git(["commit-tree", tree, "-m", "Oversized parent"]);
-  git(["update-ref", "HEAD", base]);
+  const parent = git(["commit-tree", tree, "-p", base, "-m", "Oversized parent"]);
+  git(["update-ref", "HEAD", parent]);
   const commands: string[][] = [];
   const logger = nullLogger();
   logger.debug = (_message, fields) => {
     if (Array.isArray(fields?.args)) commands.push(fields.args);
   };
   const cache = new GitCache(fixture.dataDir, logger);
-  await assert.rejects(cache.captureEvalArtifact(repo, base, []), /staging path budget/);
+  const admission = await admit(cache, repo, base);
+  await assert.rejects(cache.captureEvalArtifact(repo, base, admission, []), /staging path budget/);
   assert.ok(commands.some(args => args.includes("ls-tree")));
   assert.ok(commands.every(args => !args.includes("read-tree")));
 });
@@ -238,10 +259,11 @@ test("publication scanner uses verified artifact bytes after the checkout change
   const repo = fixture.originPath;
   const base = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { env: gitEnv(), encoding: "utf8" }).trim();
   const cache = new GitCache(fixture.dataDir, nullLogger());
+  const admission = await admit(cache, repo, base);
   const file = path.join(repo, "candidate.txt");
   const capture = async () => {
     let inputs: Parameters<GitCache["scanEvalPublication"]>[0] | undefined;
-    const artifact = await cache.captureEvalArtifact(repo, base, [], captured => { inputs = captured; });
+    const artifact = await cache.captureEvalArtifact(repo, base, admission, [], captured => { inputs = captured; });
     assert.ok("patch" in artifact && inputs);
     return inputs;
   };
@@ -263,7 +285,9 @@ test("publication scanner checks changed blobs at their captured paths on both s
   const cache = new GitCache(fixture.dataDir, nullLogger());
   const capture = async () => {
     let inputs: Parameters<GitCache["scanEvalPublication"]>[0] | undefined;
-    const artifact = await cache.captureEvalArtifact(repo, git(["rev-parse", "HEAD"]), [], captured => { inputs = captured; });
+    // The commit below moves the base, so every capture is admitted for the base it uses.
+    const base = git(["rev-parse", "HEAD"]);
+    const artifact = await cache.captureEvalArtifact(repo, base, await admit(cache, repo, base), [], captured => { inputs = captured; });
     assert.ok("patch" in artifact && inputs);
     return inputs;
   };
@@ -500,7 +524,7 @@ describe("eval worker delivery", () => {
     assert.equal(execute.mock.callCount(), 0);
     const states = api.states.filter(state => state.runId === claim.run_id);
     assert.equal(states.at(-1)?.body.failure_reason, "unsupported_base");
-    assert.equal(await git.evalBaseSupported(fx.originPath, gitlink), true);
+    assert.equal((await git.evalBaseSupported(fx.originPath, gitlink)).supported, true);
   });
 
   test("eval wall deadline expires while waiting for the bare cache lock", async t => {
