@@ -13,6 +13,16 @@ import type { Logger } from "../src/log.js";
 import { nullLogger } from "./helpers.js";
 
 const MARKER = "MARKER-4471";
+// The worker-authored preface must name the very fence that carries the comments.
+function assertPrefacedFence(prompt: string): void {
+  const m = /Issue comments for this check are only the block fenced issue_comments_([a-f0-9]{32});/.exec(prompt);
+  assert.ok(m, "worker-authored issue_comments preface missing");
+  const open = `<issue_comments_${m[1]}>`;
+  const at = prompt.indexOf(open);
+  assert.ok(at >= 0, "the preface's named fence is missing");
+  assert.ok(prompt.indexOf(`</issue_comments_${m[1]}>`, at) > prompt.indexOf(MARKER, at), "the comment is not inside the named fence");
+}
+
 const APPROVE = JSON.stringify({ verdict: "approve", summary: "Anchors checked", items: [] });
 
 function planClaim(engine: "codex" | "claude"): ClaimResponse {
@@ -81,7 +91,7 @@ describe("plan checkers receive the issue comments snapshot", () => {
     const prompt = String(turns[0]!.params!.input[0].text);
     assert.ok(prompt.length > 0);
     assert.match(prompt, new RegExp(MARKER));
-    assert.match(prompt, /issue_comments_[a-f0-9]{32}/);
+    assertPrefacedFence(prompt);
   });
 
   it("Claude checker: the streamed prompt carries the fenced comments", async () => {
@@ -101,6 +111,6 @@ describe("plan checkers receive the issue comments snapshot", () => {
     assert.ok(calls >= 1, "the model call was reached");
     assert.ok(prompt.length > 0);
     assert.match(prompt, new RegExp(MARKER));
-    assert.match(prompt, /issue_comments_[a-f0-9]{32}/);
+    assertPrefacedFence(prompt);
   });
 });

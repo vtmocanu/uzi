@@ -122,7 +122,10 @@ func MarshalCrossCheckClaim(payload *ClaimPayload) ([]byte, error) {
 	steering := payload.CrossCheckOwnerSteering
 	comments := payload.IssueComments
 	cp.CrossCheckOwnerSteering = nil
-	cp.IssueComments = nil
+	if payload.Kind == runkind.CrossCheck {
+		// Only a checker claim decides whether its comments fit; ordinary claims keep them as before.
+		cp.IssueComments = nil
+	}
 	raw, err := json.Marshal(&cp)
 	if err != nil {
 		if payload.Kind == runkind.CrossCheck {

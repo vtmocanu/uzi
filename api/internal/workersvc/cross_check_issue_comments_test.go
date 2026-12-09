@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/vtmocanu/uzi/api/internal/issueinput"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 )
 
 func issueCommentsFixture() *IssueCommentsSnapshot {
@@ -22,6 +23,14 @@ func TestMarshalCrossCheckClaimIssueComments(t *testing.T) {
 		raw, err := MarshalCrossCheckClaim(p)
 		if err != nil || !strings.Contains(string(raw), `"issue_comments"`) {
 			t.Fatalf("comments missing: %v", err)
+		}
+	})
+
+	t.Run("ordinary claim keeps its comments", func(t *testing.T) {
+		p := &ClaimPayload{Kind: runkind.Issue, IssueComments: issueCommentsFixture()}
+		raw, err := MarshalCrossCheckClaim(p)
+		if err != nil || !strings.Contains(string(raw), `"issue_comments"`) {
+			t.Fatalf("ordinary claim lost its comments: %v", err)
 		}
 	})
 
@@ -74,7 +83,7 @@ func TestMarshalCrossCheckClaimIssueComments(t *testing.T) {
 		if !strings.Contains(s, "cross_check_owner_steering") || strings.Contains(s, "issue_comments") {
 			t.Fatal("expected steering without comments")
 		}
-		if len(raw) > crossCheckEnvelopeBytes+ownerSteeringWireMaxBytes+1 {
+		if len(raw) > crossCheckEnvelopeBytes+ownerSteeringWireMaxBytes {
 			t.Fatalf("len %d beyond bound", len(raw))
 		}
 	})
