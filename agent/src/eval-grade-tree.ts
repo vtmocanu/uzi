@@ -240,6 +240,7 @@ class RecordWriter {
 
   private async accept(bytes: Buffer): Promise<void> {
     this.budget -= bytes.length;
+    // A backstop behind the header pin to the listed size and the sum admitGraded already bounded.
     if (this.budget < 0) throw new GradeByteLimitError();
     if (this.handle) await this.handle.writeFile(bytes);
     else this.target.push(Buffer.from(bytes));

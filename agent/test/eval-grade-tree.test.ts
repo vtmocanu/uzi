@@ -521,6 +521,32 @@ test("the graded listing may grow by 2 MiB over the base's, directory rows inclu
   assert.equal(await fs.readFile(path.join(checkout, ...shallow.name.split("/")), "utf8"), "deep\n");
 });
 
+test("a base whose own listing is over 2 MiB is graded with a small patch: the allowance is the base's listing plus 2 MiB", async t => {
+  const { fixture, git, gitInput, cache, directory } = await setup(t);
+  const listingBytes = (tree: string) => git("ls-tree", "-r", "-t", "-z", tree).length;
+  // One path 1,500 directories deep: its directory rows alone put the base's listing over 2 MiB.
+  const name = "d/".repeat(1500) + "f";
+  const blob = gitInput("deep\n", "hash-object", "-w", "--stdin").toString().trim();
+  gitInput(`100644 ${blob}\t${name}\n`, "update-index", "--add", "--index-info");
+  git("commit", "-m", "Deep base");
+  const baseSha = git("rev-parse", "HEAD").toString().trim();
+  const base = listingBytes(baseSha);
+  assert.ok(base > LISTING_ALLOWANCE, `the base listing alone must exceed the fixed 2 MiB allowance, got ${base}`);
+  assert.ok(base < cache.evalBaseCeilings.listingBytes, `the base must stay under its own listing ceiling, got ${base}`);
+  await fs.writeFile(path.join(fixture.originPath, "README.md"), "Changed\n");
+  git("add", "README.md");
+  const treeSha = git("write-tree").toString().trim();
+  const patch = git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha);
+  assert.ok(patch.length < 16 * 1024, "the patch of one edited file is small");
+  const graded = listingBytes(treeSha);
+  assert.ok(graded > LISTING_ALLOWANCE, `the graded listing must exceed 2 MiB on its own, got ${graded}`);
+  assert.ok(graded <= base + LISTING_ALLOWANCE, "the graded listing sits inside the base's listing plus the allowance");
+  const checkout = await reconstructEvalGradeTree(cache, { repoUrl: fixture.originPath, baseSha, treeSha, patch },
+    directory, Date.now() + 60_000, new AbortController().signal);
+  assert.equal(await fs.readFile(path.join(checkout, "README.md"), "utf8"), "Changed\n");
+  assert.equal(await fs.readFile(path.join(checkout, ...name.split("/")), "utf8"), "deep\n");
+});
+
 test("a symlink target over 4096 bytes is refused before the export starts, one near it is exported", async t => {
   const { git, gitInput, baseSha, directory, reconstruct } = await setup(t);
   const hash = (content: string) => gitInput(content, "hash-object", "-w", "--stdin").toString().trim();
