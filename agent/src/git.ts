@@ -10393,6 +10393,14 @@ export class GitCache {
           if (attributes.stream === undefined) throw new Error("eval base attribute probe failed");
           return { supported: false, kind: "attribute_bytes", value: limit + 1, limit, lowerBound: true, stream: attributes.stream };
         }
+        // The capture decodes every attribute value as strict UTF-8, so decode them here too (one at a time,
+        // nothing kept): a base whose own attributes it could not read is refused before any model call.
+        try {
+          for (let triple = attributes.triples.next(); !triple.done; triple = attributes.triples.next()) { /* decoded */ }
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== "invalid eval path listing") throw error;
+          return { supported: false, kind: "unsupported_entry", value: 1, limit: 0, lowerBound: true };
+        }
       } finally {
         await fs.rm(conversionRepo, { recursive: true, force: true });
       }

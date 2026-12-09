@@ -415,6 +415,27 @@ test("a base with ordinary attributes is admitted", async t => {
   assert.equal(admission.leaves, 6);
 });
 
+test("a base whose own attribute values are not UTF-8 is refused in preflight, not in capture after model work", async t => {
+  const r = newRepo(t);
+  // A driver name nothing configures, so nothing is filtered; check-attr still prints its raw bytes,
+  // which the capture decodes as strict UTF-8.
+  const invalid = Buffer.concat([Buffer.from("*.dat filter=x"), Buffer.from([0xff, 0xfe]), Buffer.from("\n")]);
+  const base = importCommit(r, [readmeEntry(), { path: ".gitattributes", data: invalid }, { path: "a.dat", data: "a\n" }]);
+  checkout(r, base);
+  assert.deepEqual(await r.cache().evalBaseSupported(r.repo, base),
+    { supported: false, kind: "unsupported_entry", value: 1, limit: 0, lowerBound: true });
+
+  // The control: the same rule with a UTF-8 driver name is admitted, and the capture reads it.
+  const valid = importCommit(r, [readmeEntry(), { path: ".gitattributes", data: "*.dat filter=xé\n" }, { path: "a.dat", data: "a\n" }]);
+  checkout(r, valid);
+  const cache = r.cache();
+  const admission = await admit(cache, r.repo, valid);
+  fs.writeFileSync(path.join(r.repo, "README.md"), "# changed\n");
+  const artifact = await cache.captureEvalArtifact(r.repo, valid, admission, []);
+  assert.ok("patch" in artifact);
+  assert.match(artifact.patch.toString(), /\+# changed/);
+});
+
 test("the probe and the capture ask check-attr the same question of an unchanged candidate", async t => {
   const r = newRepo(t);
   const base = importCommit(r, [
@@ -1002,9 +1023,11 @@ test("a base whose listing is over 2 MiB is admitted and a one-file change is ca
   const listings = calls.filter(call => call.args.includes("ls-tree"));
   assert.equal(listings.length, 1);
   assert.ok(listings[0]!.args.includes(base) && listings[0]!.stdout.length === listing.length && !listings[0]!.exceeded);
+  assert.equal(listings[0]!.maxBuffer, Math.max(admission.listingBytes, 2 * MIB), "the re-listing cap");
   const staged = calls.filter(call => call.args.includes("ls-files") && call.args.includes("--stage"));
   assert.equal(staged.length, 1);
   assert.ok(staged[0]!.stdout.length > 2 * MIB && !staged[0]!.exceeded);
+  assert.equal(staged[0]!.maxBuffer, admission.listingBytes + 2 * MIB, "the index listing cap");
 });
 
 test("a base whose listing is over 2 MiB is captured when HEAD is a child of the base (parent listing)", async t => {
@@ -1027,6 +1050,10 @@ test("a base whose listing is over 2 MiB is captured when HEAD is a child of the
   const parentListing = calls.filter(call => call.args.includes("ls-tree") && call.args.includes(parent));
   assert.equal(parentListing.length, 1);
   assert.ok(parentListing[0]!.stdout.length > 2 * MIB && !parentListing[0]!.exceeded);
+  assert.equal(parentListing[0]!.maxBuffer, admission.listingBytes + 2 * MIB, "the parent listing cap");
+  const staged = calls.filter(call => call.args.includes("ls-files") && call.args.includes("--stage"));
+  assert.equal(staged.length, 1);
+  assert.equal(staged[0]!.maxBuffer, admission.listingBytes + 2 * MIB, "the index listing cap");
 });
 
 // ---------------------------------------------------------------------------------------------
