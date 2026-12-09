@@ -90,7 +90,7 @@ The scanner also stops at 16,384 path components. Otherwise the scan is skipped 
 
 ### Grading limits
 
-Before a reviewer reads the proposed tree (see [Grading](#grading)), the worker rebuilds it from the pinned base and the patch and exports a bounded copy. It refuses the grade, and the grade closes `reviewer_unavailable`, when the base or the rebuilt tree has a submodule or an entry the export cannot write (an unsupported entry type, or a path that is not UTF-8 or has an empty, `.`, `..` or `.git` component), or when the base exceeds the file count, listing and content limits of a trial's [base commit check](#base-commit-check): 65,536 files and symlinks, a 6 MiB tree listing with directory records counted, or 1 GiB of file content counted per path. Grading does not apply that check's per-file, attribute or `.uzi/scratch` checks. It also refuses the grade when the rebuilt tree exceeds the allowances below. These are relative to the base:
+Before a reviewer reads the proposed tree (see [Grading](#grading)), the worker rebuilds it from the pinned base and the patch and exports a bounded copy. It refuses the grade, and the grade closes `reviewer_unavailable`, when the base or the rebuilt tree has a submodule or an entry the export cannot write (an unsupported entry type; a path that is not UTF-8 or has an empty, `.`, `..` or `.git` component, `.git` in any letter case; or a symlink whose target is empty, absolute, has a `.git` component or points outside the tree), or when the base exceeds the file count, listing and content limits of a trial's [base commit check](#base-commit-check): 65,536 files and symlinks, a 6 MiB tree listing with directory records counted, or 1 GiB of file content counted per path. Grading does not apply that check's per-file, attribute or `.uzi/scratch` checks. It also refuses the grade when the rebuilt tree exceeds the allowances below. These are relative to the base:
 
 - Up to 8,192 paths that are not in the base.
 - A listing up to the base's listing plus 2 MiB, directory records included.
@@ -99,7 +99,7 @@ Before a reviewer reads the proposed tree (see [Grading](#grading)), the worker 
 These limits are fixed and do not grow with the base:
 
 - Symlink targets shorter than 4,096 bytes.
-- Binary patch content: before it rebuilds the tree, the worker refuses a patch whose Git binary hunks (`literal` and `delta` headers in Git's standard form) declare more than 128 MiB of expanded content in total. The grade closes `artifact_mismatch` instead.
+- Binary patch content: before it rebuilds the tree, the worker checks the patch's Git binary hunks against a 128 MiB expansion limit. A patch that fails this check closes the grade `artifact_mismatch` instead.
 - 120 seconds for each reconstruction and export.
 
 A pairwise comparison applies the same limits to the tree of each proposal. The export writes up to the base's file content plus 128 MiB into the worker's data volume at a time: a pairwise comparison rebuilds its two trees one after the other and removes the first before it rebuilds the second.
@@ -113,7 +113,7 @@ The repository size limits above do not change the limits for staging a holdout'
 - 272 MiB of Git objects read: file content plus tree and commit objects.
 - Staging must finish within the holdout's 120-second preparation time, which fetching the objects and the bundle also use.
 
-Staging also refuses a tree with a symlink or a submodule. Fetching the objects before staging has its own limits, separate from the staging limits above: a 128 MiB pack, 192 MiB of fetch response, 256 MiB for any one object, 272 MiB inflated in total and 20,000 entries. A tree over a limit, or with either entry, cannot run holdouts even when trials and grading accept it. A trial's holdout is then `ungradable` (`setup_failed`), and verification returns `base_setup_failed`.
+Staging also refuses a tree with a symlink or a submodule. Fetching the objects before staging has its own limits, separate from the staging limits above: a 128 MiB pack, 192 MiB of fetch response, 256 MiB for any one object, 272 MiB inflated in total and 20,000 pack objects. A tree over a limit, or with either entry, cannot run holdouts even when trials and grading accept it. A trial's holdout is then `ungradable` (`setup_failed`), and verification returns `base_setup_failed`.
 
 ## Use the Evals tab
 
