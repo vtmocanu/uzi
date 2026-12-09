@@ -14,8 +14,8 @@ export const EVAL_BASE_CEILINGS = {
   listingBytes: 4 * 1024 * 1024,
   /**
    * Sum over base leaf paths of the blob size behind each path (a blob shared by two paths counts twice).
-   * Measured (#5090): a cold grade of a tree at the leaf and listing ceilings took about 25 s at 512 MiB and
-   * about 34 s at 1 GiB, against a 30 s local budget for the 120 s reconstruction limit on a one-CPU worker.
+   * Measured (#5090) on a 4-CPU host: a cold grade of a 65,536-leaf tree with a 6 MiB listing took about 25 s at
+   * 512 MiB and about 34 s at 1 GiB, against a 30 s local budget (the reconstruction limit is 120 s).
    */
   blobBytes: 512 * 1024 * 1024,
 } as const;
