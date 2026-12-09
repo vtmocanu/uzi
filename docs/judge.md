@@ -180,8 +180,8 @@ Anthropic token.
 - **The provider key is redacted** from the judge's output, review, usage and failure text.
 - **Codex.** A Codex judge for an owner who has only a Claude source runs on its usual Codex credential
   and ignores the Claude source. Neither harness ever falls back to the other. A Codex judge for an owner
-  whose **Codex source** is a model provider (their own, or an admin-shared Codex definition with their own
-  key) runs on that provider the same way, see [A Codex judge on a model provider](#a-codex-judge-on-a-model-provider).
+  whose **Codex source** is a personal provider, a shared definition with their own key, or a granted
+  organization-funded definition uses that source. See [A Codex judge on a model provider](#a-codex-judge-on-a-model-provider).
 
 When the judge cannot be created on your provider, the automatic judge is [skipped](#a-skipped-judge) and
 **Run judge** is refused, with the same reasons (see [A skipped judge](#a-skipped-judge)); nothing falls
@@ -190,7 +190,8 @@ back to an Anthropic token.
 ### A Codex judge on a model provider
 
 A Codex judge for an owner whose **Codex source** is a model provider runs on that provider, with your
-provider key and no vendor Codex credential. The provider and its revision are frozen onto the judge when it
+provider key (your key or the organization key) as its sole model credential. An organization-funded
+Codex judge also requires `codex_provider_operator_v1`. The provider and its revision are frozen onto the judge when it
 is created; a later change to your source affects new judges only. If your source changes between the
 decision and the freeze (both inside creation), nothing is created: a source that was cleared or became
 unusable fails with `provider_source_unusable`, and a source switched to another usable provider fails
@@ -207,8 +208,9 @@ with `judge_policy_changed` (retry-safe). It never falls back to a vendor Codex 
   409 of the same type. It is never `provider_model_unmapped`, and never a vendor fallback.
 - **Gateway limits fail the judge.** A gateway 429 or overloaded (529) answer ends the judge as failed with
   `rate_limit_type` `provider_gateway_limit`, no review and no vendor cooldown. It never parks.
-- **A revoked binding fails the judge.** If the key was revoked, rotated or disabled by the time the judge is
-  claimed, it ends failed with `credential_unavailable`, never parked.
+- **A revoked binding fails the judge.** At the next claim, a revoked grant, rotated or disabled key,
+  or removed destination fails the judge instead of parking it. The failure origin is
+  `credential_unavailable` and the reason identifies the provider refusal.
 - **Other failures.** A timeout, an abort, a failure while the advice harness shuts down its session
   (closing the app-server transport or its auth admission), or an error the worker cannot classify fails
   the judge with no review. A failed disposal of the judge's temporary home is only logged and does not

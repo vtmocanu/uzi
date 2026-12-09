@@ -324,6 +324,13 @@ wake and the old-image reap of an ephemeral worker. Consequences to plan for:
   workers that run the Codex harness. Without one the judge stays queued and health reads "no worker that
   supports Codex provider judges (codex_provider_judge_v1) is online"; the same gates (claim, placement, wake, reap) and rollout notes apply, and
   [A Codex judge on a model provider](./judge.md#a-codex-judge-on-a-model-provider) covers the rolling-deploy caveat.
+- **Organization-funded Codex providers (#5028 M2).** A Codex issue run, successor, judge or
+  checker bound to an organization key requires `codex_provider_operator_v1` in addition to its
+  other provider and lane capabilities. When otherwise eligible workers lack it, queued health
+  reads “no worker that supports organization-funded Codex providers (codex_provider_operator_v1)
+  is online”. Roll the API and worker images together. An upgraded worker can refresh its
+  capabilities on heartbeat after the API upgrade. Old ephemeral worker images can be
+  provisioned and reaped repeatedly until the image is upgraded.
 - **Codex provider cross-check checkers (#4574).** A plan or code cross-check whose Codex checker runs on the
   owner's Codex source needs the worker capability `codex_provider_checker_v1` on top of the Codex provider
   capabilities, advertised by workers that run the Codex harness with cross-check slots. It gates claim and

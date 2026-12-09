@@ -728,10 +728,12 @@ consequence to know:
   model that is not a key of the Codex provider's model map makes the check unavailable. The Claude
   cell does not affect this guard for a Codex checker.
 
-A staged [Codex organization key](./providers.md#organization-key) is available
-for admin Test in #5028 M1. Codex leads and checkers can use personal providers
-and shared definitions with their own keys. Organization-funded Codex leads
-and checkers are planned for M2.
+A granted user can select a [Codex organization key](./providers.md#organization-key) for a
+Codex lead or checker. A Codex checker that freezes it requires `codex_provider_operator_v1` in
+addition to the Codex provider and checker capabilities. Without it on the lead worker a code
+check is unavailable. A plan check waits until its deadline, then takes the human gate. A
+revoked grant makes the check unavailable without vendor fallback. The same-model guard also
+applies to a Codex organization-funded lead beside a Claude checker.
 
 ### The same-model guard
 

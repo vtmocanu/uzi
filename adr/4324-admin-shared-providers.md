@@ -1,6 +1,6 @@
 # ADR-4324: Admin-shared provider definitions with per-user keys (Claude and Codex engines)
 
-**Status**: Accepted (PRD #4324, issue #4324). Delivered 2026-11-23 for the Claude engine with `per_user_key` custody only; amended for #4633 (2026-11-25) to admit the Codex engine, see [the amendment](#amended-for-4633-2026-11-25). Hosted acceptance of the Codex amendment is likewise owner acceptance, not verified here. Hosted acceptance is a separate maintainer-owned issue, not verified by this delivery. Amended for #4540 M1 (2026-11-27, staged organization keys) and M2 (2026-11-29, explicit recipients and next-claim revocation), see [the M2 amendment](#amended-for-4540-m2-2026-11-29); hosted acceptance of both is owner acceptance (#4770), not verified here. Amended for #4900 (2026-12-05, organization-funded Claude providers for evals), see [the #4900 amendment](#amended-for-4900-2026-12-05); #4900 needs no hosted acceptance beyond exact-head CI. Amended for [#5028 M1](#amended-for-5028-m1-2026-12-07) to stage Codex organization keys.
+**Status**: Accepted (PRD #4324, issue #4324). Delivered 2026-11-23 for the Claude engine with `per_user_key` custody only; amended for #4633 (2026-11-25) to admit the Codex engine, see [the amendment](#amended-for-4633-2026-11-25). Hosted acceptance of the Codex amendment is likewise owner acceptance, not verified here. Hosted acceptance is a separate maintainer-owned issue, not verified by this delivery. Amended for #4540 M1 (2026-11-27, staged organization keys) and M2 (2026-11-29, explicit recipients and next-claim revocation), see [the M2 amendment](#amended-for-4540-m2-2026-11-29); hosted acceptance of both is owner acceptance (#4770), not verified here. Amended for #4900 (2026-12-05, organization-funded Claude providers for evals), see [the #4900 amendment](#amended-for-4900-2026-12-05); #4900 needs no hosted acceptance beyond exact-head CI. Amended for [#5028 M1](#amended-for-5028-m1-2026-12-07) to stage Codex organization keys. Amended for [#5028 M2](#amended-for-5028-m2-2026-12-09) to enable granted Codex recipients.
 **Date**: 2026-11-23
 **Deciders**: the maintainer + agent team; the owner decisions of 2026-11-20 (the per-user-key split, the accepted redirect residual) and 2026-11-23 (the image-only rollback stance, deleting the owner-only Claude source twins) are in the PRD Decision Log.
 **Related**: [PRD #4324](../prds/done/4324-admin-shared-providers.md) (Decision Log D1-D11 and the delivery entries), [ADR-4320](4320-custom-model-providers.md) (the provider core, the owner-only model this extends), umbrella #4319.
@@ -540,3 +540,36 @@ the check and image replacement.
    again from step 2, including the database check. Restore replicas or start
    the service only after the older version is pinned and the stopped-API
    check is clean.
+
+
+## Amended for #5028 M2 (2026-12-09)
+
+Granted recipients can use organization-funded Codex definitions on supported Codex runs and
+successors, judges and cross-checks. The M1 reader and grant-writer staging fences are lifted.
+Codex chat, jobs and organization-funded evals stay outside this milestone.
+
+Source selection uses the same named-grant or all-users predicate for both engines. The freeze
+locks only the selected definition's engine and identity, with scope proven by the selection scope
+checks and composite foreign keys. A separate READ COMMITTED statement under the lock rechecks
+grant and custody. The claim checks the frozen identity, grant and destination before opening
+the key and again before delivery, using the existing organization-key path. Retiring the
+definition stops fresh freezes. Existing bindings and inheriting successors keep their authority
+while the grant, key and destination pass. Switching sources leaves those bindings intact.
+
+The mode-specific `codex_provider_operator_v1` capability gates delivery to workers with provider-key
+screening. Claim, placement, count, wake and reap predicates agree. A worker upgraded first can
+refresh its capability on heartbeat after the API rolls. An old ephemeral image can cause repeated
+provisioning and reaping while a run waits. Worker image rollout ends that cycle. The Codex wire
+shape is unchanged.
+
+D2 accepts the risk that the Codex runtime may forward request bodies and the Bearer key beyond
+the allowlisted gateway on redirect. D3 accepts that recipients and code in their runs can copy a
+delivered key. Admin Test refuses redirects. Rotate the key at the gateway to invalidate copies.
+
+Hosted verification is owner acceptance. Under #4540 D31, keep named grants empty and **All users**
+off on hosted until #4770 M1 passes or the owner revises D31. Admin create and Test may proceed.
+M2 removes the server-side Codex grant refusal, so administrators enforce this restriction.
+
+See [the stopped-API rollback procedure](../docs/providers.md#before-rolling-back-an-image-codex-organization-keys)
+for the per-target blockers. The placement migration's Down restores the previous worker-admission
+function.
