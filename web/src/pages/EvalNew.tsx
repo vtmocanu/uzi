@@ -237,11 +237,28 @@ export function EvalNew() {
                   <Select
                     id="eval-lead-harness"
                     value={form.lead.harness}
-                    onChange={(e) => update({ lead: { ...form.lead, harness: e.target.value as Harness } })}
+                    onChange={(e) => {
+                      const harness = e.target.value as Harness;
+                      // The cross reviewer follows the opposite family, so its provider is rechecked too.
+                      update({
+                        lead: { ...form.lead, harness, provider: matchingProvider(providers, form.lead.provider, harness) },
+                        cross: {
+                          ...form.cross,
+                          provider: matchingProvider(providers, form.cross.provider, oppositeHarness(harness)),
+                        },
+                      });
+                    }}
                   >
                     <HarnessOptions />
                   </Select>
                 </FieldRow>
+                <ProviderField
+                  id="eval-lead-provider"
+                  providers={providers}
+                  harness={form.lead.harness}
+                  value={form.lead.provider}
+                  onChange={(provider) => update({ lead: { ...form.lead, provider } })}
+                />
                 <ModelField
                   id="eval-leadModel"
                   label="Model"
@@ -259,12 +276,6 @@ export function EvalNew() {
                     onChange={(effort) => update({ lead: { ...form.lead, effort } })}
                   />
                 </FieldRow>
-                <ProviderField
-                  id="eval-lead-provider"
-                  providers={providers}
-                  value={form.lead.provider}
-                  onChange={(provider) => update({ lead: { ...form.lead, provider } })}
-                />
               </div>
             </fieldset>
 
@@ -290,6 +301,13 @@ export function EvalNew() {
                     Cross reviewer ({HARNESS_NAME[oppositeHarness(form.lead.harness)]})
                   </legend>
                   <div className="grid gap-4 sm:grid-cols-2">
+                    <ProviderField
+                      id="eval-cross-provider"
+                      providers={providers}
+                      harness={oppositeHarness(form.lead.harness)}
+                      value={form.cross.provider}
+                      onChange={(provider) => update({ cross: { ...form.cross, provider } })}
+                    />
                     <ModelField
                       id="eval-crossModel"
                       label="Model"
@@ -307,12 +325,6 @@ export function EvalNew() {
                         onChange={(effort) => update({ cross: { ...form.cross, effort } })}
                       />
                     </FieldRow>
-                    <ProviderField
-                      id="eval-cross-provider"
-                      providers={providers}
-                      value={form.cross.provider}
-                      onChange={(provider) => update({ cross: { ...form.cross, provider } })}
-                    />
                   </div>
                 </fieldset>
               )}
@@ -546,15 +558,23 @@ function ModelField({
   );
 }
 
+// A selected provider survives a harness change only while its engine still matches the harness;
+// otherwise the field falls back to its default (the server refuses a cross-family provider).
+function matchingProvider(providers: ProviderDTO[], id: string, harness: Harness): string {
+  return providers.some((p) => p.id === id && p.engine === harness) ? id : "";
+}
+
 function ProviderField({
   id,
   providers,
+  harness,
   value,
   defaultLabel = "None (your own credential)",
   onChange,
 }: {
   id: string;
   providers: ProviderDTO[];
+  harness: Harness;
   value: string;
   defaultLabel?: string;
   onChange: (providerId: string) => void;
@@ -563,7 +583,7 @@ function ProviderField({
     <FieldRow label="Provider" id={id}>
       <Select id={id} value={value} onChange={(e) => onChange(e.target.value)}>
         <option value="">{defaultLabel}</option>
-        {providers.map((p) => (
+        {providers.filter((p) => p.engine === harness).map((p) => (
           <option key={p.id} value={p.id}>
             {p.name} ({HARNESS_NAME[p.engine]})
           </option>
@@ -599,11 +619,22 @@ function CandidateFields({
           <Select
             id={idFor("harness")}
             value={value.harness}
-            onChange={(e) => onChange({ ...value, harness: e.target.value as Harness })}
+            onChange={(e) => {
+              const harness = e.target.value as Harness;
+              onChange({ ...value, harness, providerId: matchingProvider(providers, value.providerId, harness) });
+            }}
           >
             <HarnessOptions />
           </Select>
         </FieldRow>
+        <ProviderField
+          id={idFor("provider")}
+          providers={providers}
+          harness={value.harness}
+          value={value.providerId}
+          defaultLabel="Use your selected source for this harness"
+          onChange={(providerId) => onChange({ ...value, providerId })}
+        />
         <ModelField
           id={`eval-${label}Model`}
           label="Model"
@@ -636,13 +667,6 @@ function CandidateFields({
             </Select>
           </FieldRow>
         </div>
-        <ProviderField
-          id={idFor("provider")}
-          providers={providers}
-          value={value.providerId}
-          defaultLabel="Use your selected source for this harness"
-          onChange={(providerId) => onChange({ ...value, providerId })}
-        />
       </fieldset>
     </div>
   );

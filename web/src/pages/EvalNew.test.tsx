@@ -124,7 +124,7 @@ describe("EvalNew", () => {
     const labelOf = (el: Element) =>
       (el as HTMLInputElement).labels?.[0]?.textContent?.trim().split("\n")[0] ?? el.getAttribute("aria-label");
     const first = [...form.querySelectorAll("input, select")].slice(0, 8).map(labelOf);
-    expect(first).toEqual(["Repository", "Issue number", "Or pick an open issue", "Harness", "Model", "Effort", "Trials", "Provider"]);
+    expect(first).toEqual(["Repository", "Issue number", "Or pick an open issue", "Harness", "Provider", "Model", "Effort", "Trials"]);
     // Only enabled repositories are offered.
     expect(screen.queryByRole("option", { name: "vtmocanu/disabled" })).toBeNull();
   });
@@ -729,14 +729,11 @@ describe("EvalNew", () => {
     expect(within(reviewer).getByRole("option", { name: "None (your own credential)" })).toBeTruthy();
   });
 
-  it("offers every live provider by name and engine and sends only the ids of matching providers", async () => {
+  it("offers the live providers of the candidate's harness by name and engine and sends only their ids", async () => {
     renderForm();
     await fillValid();
     const select = within(group("Candidate A")).getByLabelText("Provider");
-    expect(within(select).getAllByRole("option").slice(1).map((o) => o.textContent)).toEqual([
-      "Team Anthropic (Claude)",
-      "Team OpenAI (Codex)",
-    ]);
+    expect(within(select).getAllByRole("option").slice(1).map((o) => o.textContent)).toEqual(["Team Anthropic (Claude)"]);
     fireEvent.change(select, { target: { value: "prov-claude" } });
     fireEvent.change(within(group("Lead reviewer")).getByLabelText("Provider"), { target: { value: "prov-claude" } });
     fireEvent.click(submitButton());
@@ -747,21 +744,70 @@ describe("EvalNew", () => {
     expect(JSON.stringify(body)).not.toMatch(/Team|secret|token|key_/i);
   });
 
-  it("keeps the form open when the mock refuses a candidate provider from the opposite harness", async () => {
+  it("lists only the providers whose engine matches each field's harness", async () => {
     renderForm();
     await fillValid();
-    fireEvent.change(within(group("Candidate A")).getByLabelText("Provider"), { target: { value: "prov-codex" } });
+    const offered = (scope: string) =>
+      within(within(group(scope)).getByLabelText("Provider"))
+        .getAllByRole("option")
+        .slice(1)
+        .map((o) => o.textContent);
+    expect(offered("Candidate A")).toEqual(["Team Anthropic (Claude)"]);
+    expect(offered("Candidate B")).toEqual(["Team OpenAI (Codex)"]);
+    fireEvent.change(within(group("Candidate A")).getByLabelText("Harness"), { target: { value: "codex" } });
+    expect(offered("Candidate A")).toEqual(["Team OpenAI (Codex)"]);
+    expect(offered("Lead reviewer")).toEqual(["Team Anthropic (Claude)"]);
+    fireEvent.click(screen.getByRole("checkbox", { name: /Add a cross reviewer/ }));
+    expect(offered("Cross reviewer (Codex)")).toEqual(["Team OpenAI (Codex)"]);
+    fireEvent.change(within(group("Lead reviewer")).getByLabelText("Harness"), { target: { value: "codex" } });
+    expect(offered("Lead reviewer")).toEqual(["Team OpenAI (Codex)"]);
+    expect(offered("Cross reviewer (Claude)")).toEqual(["Team Anthropic (Claude)"]);
+  });
+
+  it("clears a candidate's provider when its harness changes, leaving the other candidate's", async () => {
+    renderForm();
+    await fillValid();
+    const a = within(group("Candidate A"));
+    const b = within(group("Candidate B"));
+    fireEvent.change(b.getByLabelText("Harness"), { target: { value: "claude" } });
+    fireEvent.change(b.getByLabelText("Model"), { target: { value: "sonnet" } });
+    fireEvent.change(a.getByLabelText("Provider"), { target: { value: "prov-claude" } });
+    fireEvent.change(b.getByLabelText("Provider"), { target: { value: "prov-claude" } });
+    expect((a.getByLabelText("Provider") as HTMLSelectElement).value).toBe("prov-claude");
+    expect((b.getByLabelText("Provider") as HTMLSelectElement).value).toBe("prov-claude");
+    fireEvent.change(a.getByLabelText("Harness"), { target: { value: "codex" } });
+    fireEvent.change(a.getByLabelText("Model"), { target: { value: "gpt-6-sol" } });
+    expect((a.getByLabelText("Provider") as HTMLSelectElement).value).toBe("");
+    expect((b.getByLabelText("Provider") as HTMLSelectElement).value).toBe("prov-claude");
     fireEvent.click(submitButton());
-    await screen.findByText(/provider and candidate harness differ/i);
-    await expect(mocked.createEval.mock.results[0].value).rejects.toMatchObject({
-      status: 400,
-      body: {
-        reason: "invalid_eval_request",
-        error: "invalid_eval_request: provider and candidate harness differ",
-      },
-    });
-    expect(screen.getByTestId("where").textContent).toBe("/evals/new");
-    expect((await evalsApi.listEvals()).evals).toEqual([]);
+    await screen.findByText("Eval detail page");
+    const [candA, candB] = sentBodies()[0].candidates;
+    expect("provider_id" in candA).toBe(false);
+    expect(candB.provider_id).toBe("prov-claude");
+  });
+
+  it("clears the lead and cross reviewer providers when the lead harness changes", async () => {
+    renderForm();
+    await fillValid();
+    fireEvent.click(screen.getByRole("checkbox", { name: /Add a cross reviewer/ }));
+    const lead = within(group("Lead reviewer"));
+    fireEvent.change(lead.getByLabelText("Provider"), { target: { value: "prov-claude" } });
+    fireEvent.change(within(group("Cross reviewer (Codex)")).getByLabelText("Provider"), { target: { value: "prov-codex" } });
+    expect((lead.getByLabelText("Provider") as HTMLSelectElement).value).toBe("prov-claude");
+    expect((within(group("Cross reviewer (Codex)")).getByLabelText("Provider") as HTMLSelectElement).value).toBe("prov-codex");
+    fireEvent.change(lead.getByLabelText("Harness"), { target: { value: "codex" } });
+    const cross = within(group("Cross reviewer (Claude)"));
+    expect((lead.getByLabelText("Provider") as HTMLSelectElement).value).toBe("");
+    expect((cross.getByLabelText("Provider") as HTMLSelectElement).value).toBe("");
+    fireEvent.change(lead.getByLabelText("Model"), { target: { value: "gpt-6-sol" } });
+    fireEvent.change(cross.getByLabelText("Model"), { target: { value: "haiku" } });
+    fireEvent.click(submitButton());
+    await screen.findByText("Eval detail page");
+    const body = sentBodies()[0];
+    expect(body.lead_reviewer).toBeDefined();
+    expect(body.cross_reviewer).toBeDefined();
+    expect("provider" in (body.lead_reviewer ?? {})).toBe(false);
+    expect("provider" in (body.cross_reviewer ?? {})).toBe(false);
   });
 
   it("refuses an incomplete spend amount without creating a draft", async () => {

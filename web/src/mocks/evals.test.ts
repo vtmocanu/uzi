@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { EvalCreateRequest, EvalView } from "../lib/apiTypes";
+import type { EvalCreateRequest, EvalView, ProviderDTO } from "../lib/apiTypes";
 import { ApiError } from "../lib/apiError";
 import { mockApi } from "./mockApi";
 import { evalMockControls as ctl } from "./mockApi/evals";
+import { providersApi } from "./mockApi/providers";
 import { state, subscribe } from "./store";
 import { mockRuns } from "./data";
 import { mockEvalSeeds } from "./data/evals";
@@ -211,6 +212,35 @@ describe("create", () => {
     });
     expect(view.admission_summary.estimated_spend_usd).toBeNull();
     expect((await draft()).admission_summary.estimated_spend_usd).toEqual(expect.any(Number));
+  });
+
+  it("refuses a candidate provider from the opposite harness and creates no draft", async () => {
+    const spy = vi.spyOn(providersApi, "listProviders").mockResolvedValue({
+      enabled: true,
+      allowed_base_urls: [],
+      providers: [
+        { id: "prov-claude", name: "Team Anthropic", engine: "claude", retired: false },
+        { id: "prov-codex", name: "Team OpenAI", engine: "codex", retired: false },
+      ] as ProviderDTO[],
+    });
+    try {
+      const err = await expectReason(
+        mockApi.createEval(
+          createBody({
+            candidates: [
+              { label: "a", harness: "claude", model: "claude-opus-4-7", trials: 1, provider_id: "prov-codex" },
+              { label: "b", harness: "codex", model: "gpt-5.5", trials: 1 },
+            ],
+          }),
+        ),
+        400,
+        "invalid_eval_request",
+      );
+      expect(err.message).toBe("invalid_eval_request: provider and candidate harness differ");
+      expect((await mockApi.listEvals()).evals).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it.each([
