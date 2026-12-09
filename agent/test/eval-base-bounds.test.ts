@@ -317,6 +317,34 @@ test("each lowered base ceiling refuses with its kind, the measured value and it
   assert.equal((await r.cache({ fileBufferBytes: 1 }).evalBaseSupported(r.repo, base) as { kind: string }).kind, "file_bytes");
 });
 
+test("a submodule at a path that is not UTF-8 is still named a gitlink, ahead of every other unsupported entry", async t => {
+  const r = newRepo(t);
+  const blob = r.git(["hash-object", "-w", "--stdin"], "content\n");
+  const file = (name: string | Buffer): RawEntry => ({ mode: "100644", name, oid: blob });
+  const commit = r.git(["rev-parse", "HEAD"]);
+  const gitlink = (name: string | Buffer): RawEntry => ({ mode: "160000", name, oid: commit });
+  const baseOf = (entries: RawEntry[]) => r.git(["commit-tree", rawTree(r, entries), "-m", "base"]);
+  const cache = r.cache();
+  const refusal = async (entries: RawEntry[]) => cache.evalBaseSupported(r.repo, baseOf(entries));
+  const gitlinks = (value: number) => ({ supported: false, kind: "gitlink", value, limit: 0, lowerBound: false });
+  const notUtf8 = (name: string) => Buffer.concat([Buffer.from(name), Buffer.from([0xff])]);
+
+  // The listing row is `160000 commit <oid>\t<path>`: the path bytes are not UTF-8, the row is still a submodule.
+  const listing = r.bytes(["ls-tree", "-r", "-t", "-z", baseOf([file("README.md"), gitlink(notUtf8("sub"))])]);
+  assert.ok(listing.includes(Buffer.from([0xff, 0x00])), "the fixture's gitlink path must reach the listing as raw non-UTF-8 bytes");
+  assert.deepEqual(await refusal([file("README.md"), gitlink(notUtf8("sub"))]), gitlinks(1));
+  // Not the entry kind of its path: a gitlink beside other unsupported entries is still reported as one, and only gitlinks are counted.
+  assert.deepEqual(await refusal([file(".git"), file("README.md"), gitlink(notUtf8("sub"))]), gitlinks(1));
+  assert.deepEqual(await refusal([file("README.md"), file(notUtf8("odd")), gitlink(notUtf8("sub"))]), gitlinks(1));
+  // Gitlinks with and without a UTF-8 path add up, and so does one below a directory.
+  assert.deepEqual(await refusal([file("README.md"), gitlink("sub"), gitlink(notUtf8("sub"))]), gitlinks(2));
+  const nested: RawEntry = { mode: "40000", name: "d", oid: rawTree(r, [gitlink(notUtf8("inner"))]) };
+  assert.deepEqual(await refusal([file("README.md"), nested]), gitlinks(1));
+  // Control: the same path bytes on a file are an unsupported entry, not a gitlink.
+  assert.deepEqual(await refusal([file("README.md"), file(notUtf8("sub"))]),
+    { supported: false, kind: "unsupported_entry", value: 1, limit: 0, lowerBound: false });
+});
+
 test("the base ceilings default to the production values and a test override may only lower them", () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "eval-bounds-"));
   try {
@@ -925,4 +953,236 @@ test("on a large base, check-attr output is bounded by 6 x (listing + 2 MiB): ac
   calls.length = 0;
   await assert.rejects(cache.captureEvalArtifact(r.repo, base, admission, []), /eval staging attribute listing exceeded/);
   assert.deepEqual(calls.filter(isCheckAttr).map(call => [call.exceeded, call.stream, call.maxBuffer]), [[true, "stderr", limit]]);
+});
+
+// ---------------------------------------------------------------------------------------------
+// 12. A base whose own listing is over 2 MiB
+// ---------------------------------------------------------------------------------------------
+
+const LONG_DIRECTORY = "L".repeat(250);
+
+/**
+ * A checked-out base of 4,600 small files at 501-byte nested paths (and a README): its `ls-tree -r -t -z` listing
+ * and the index listing of its checkout are each about 2.5 MB, over the fixed 2 MiB metadata limit, and well
+ * under the 8,192 path budget.
+ */
+function longListingBase(r: Repo): string {
+  const files = Array.from({ length: 4600 }, (_, index) =>
+    ({ path: `${LONG_DIRECTORY}/${String(index).padStart(5, "0")}${"n".repeat(245)}`, data: "x\n" }));
+  const base = importCommit(r, [readmeEntry(), ...files]);
+  checkout(r, base);
+  assert.ok(r.bytes(["ls-tree", "-r", "-t", "-z", base]).length > 2 * MIB, "the base listing must be over 2 MiB");
+  assert.ok(r.bytes(["ls-files", "--stage", "-z"]).length > 2 * MIB, "the index listing must be over 2 MiB");
+  return base;
+}
+
+// The capture reads three listings of the candidate's repository, each sized from the admission and not
+// from the fixed 2 MiB metadata limit: the re-listing of the base (the cap max(listingBytes, 2 MiB)), the
+// listing of HEAD's tree when HEAD is not the base, and `ls-files --stage` (each admission.listingBytes + 2 MiB).
+// The first test below pins the re-listing and the index listing, the second also pins the parent listing.
+
+test("a base whose listing is over 2 MiB is admitted and a one-file change is captured (re-listing and index listing)", async t => {
+  const r = newRepo(t);
+  const base = longListingBase(r);
+  const listing = r.bytes(["ls-tree", "-r", "-t", "-z", base]);
+  const cache = r.cache();
+  const calls = spyRunnerBytes(t, cache);
+  const admission = await admit(cache, r.repo, base);
+  assert.equal(admission.listingBytes, listing.length);
+  assert.equal(admission.leaves, 4601);
+
+  fs.writeFileSync(path.join(r.repo, "README.md"), "# changed\n");
+  calls.length = 0;
+  const artifact = await cache.captureEvalArtifact(r.repo, base, admission, []);
+  assert.ok("patch" in artifact);
+  assert.equal(artifact.patch.toString().match(/^diff --git /gm)?.length, 1);
+  assert.match(artifact.patch.toString(), /\+# changed/);
+
+  // The two listings above 2 MiB were read whole, with HEAD being the base so no third one was needed.
+  const listings = calls.filter(call => call.args.includes("ls-tree"));
+  assert.equal(listings.length, 1);
+  assert.ok(listings[0]!.args.includes(base) && listings[0]!.stdout.length === listing.length && !listings[0]!.exceeded);
+  const staged = calls.filter(call => call.args.includes("ls-files") && call.args.includes("--stage"));
+  assert.equal(staged.length, 1);
+  assert.ok(staged[0]!.stdout.length > 2 * MIB && !staged[0]!.exceeded);
+});
+
+test("a base whose listing is over 2 MiB is captured when HEAD is a child of the base (parent listing)", async t => {
+  const r = newRepo(t);
+  const base = longListingBase(r);
+  const parent = importCommit(r, [{ path: "extra.txt", data: "extra\n" }], base);
+  checkout(r, parent);
+  const cache = r.cache();
+  const calls = spyRunnerBytes(t, cache);
+  const admission = await admit(cache, r.repo, base);
+
+  fs.writeFileSync(path.join(r.repo, "README.md"), "# changed\n");
+  calls.length = 0;
+  const artifact = await cache.captureEvalArtifact(r.repo, base, admission, []);
+  assert.ok("patch" in artifact);
+  assert.equal(artifact.patch.toString().match(/^diff --git /gm)?.length, 2, "the child's addition and the edit");
+  assert.equal(artifact.tree === r.git(["rev-parse", `${base}^{tree}`]), false);
+
+  // HEAD's own tree was listed, and it is over 2 MiB too.
+  const parentListing = calls.filter(call => call.args.includes("ls-tree") && call.args.includes(parent));
+  assert.equal(parentListing.length, 1);
+  assert.ok(parentListing[0]!.stdout.length > 2 * MIB && !parentListing[0]!.exceeded);
+});
+
+// ---------------------------------------------------------------------------------------------
+// 13. The listing digest
+// ---------------------------------------------------------------------------------------------
+
+for (const variant of ["a blob oid swapped for another", "an entry renamed to a name of the same length"] as const) {
+  test(`a same-length forgery of a loose base subtree (${variant}) is refused by the listing digest`, async t => {
+    const r = newRepo(t);
+    const alpha = r.git(["hash-object", "-w", "--stdin"], "alpha\n");
+    const beta = r.git(["hash-object", "-w", "--stdin"], "beta\n");
+    const readme = r.git(["hash-object", "-w", "--stdin"], "# fixture\n");
+    const sub = r.git(["mktree"], `100644 blob ${alpha}\ta\n100644 blob ${beta}\tb\n`);
+    const root = r.git(["mktree"], `100644 blob ${readme}\tREADME.md\n040000 tree ${sub}\tsub\n`);
+    const base = r.git(["commit-tree", root, "-m", "base"]);
+    checkout(r, base);
+    const looseFile = path.join(r.repo, ".git/objects", sub.slice(0, 2), sub.slice(2));
+    assert.ok(fs.existsSync(looseFile), "the base subtree must be a loose object");
+    const cache = r.cache();
+    const admission = await admit(cache, r.repo, base);
+    const genuine = r.bytes(["ls-tree", "-r", "-t", "-z", base]);
+    assert.equal(admission.listingBytes, genuine.length);
+
+    // Overwrite the subtree in place: either `a` names beta's blob, or `b` is called `c`.
+    const entries = variant === "a blob oid swapped for another"
+      ? [["a", beta], ["b", beta]] : [["a", alpha], ["c", beta]];
+    const body = Buffer.concat(entries.map(([name, oid]) =>
+      Buffer.concat([Buffer.from(`100644 ${name}`), Buffer.from([0]), Buffer.from(oid!, "hex")])));
+    fs.chmodSync(looseFile, 0o644);
+    fs.writeFileSync(looseFile, deflateSync(Buffer.concat([Buffer.from(`tree ${body.length}\0`), body])));
+
+    // The forgery is what Git reads, and the length check cannot tell: only the bytes differ.
+    const forged = r.bytes(["ls-tree", "-r", "-t", "-z", base]);
+    assert.equal(forged.length, genuine.length);
+    assert.ok(!forged.equals(genuine), "the forged listing must differ from the admitted one");
+    await assert.rejects(cache.captureEvalArtifact(r.repo, base, admission, []), /eval base listing changed/);
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// 14. The preflight ignores replace refs
+// ---------------------------------------------------------------------------------------------
+
+test("a replace ref present before the preflight does not change what it admits", async t => {
+  const r = newRepo(t);
+  const blob = r.git(["hash-object", "-w", "--stdin"], "shared\n");
+  const readme = r.git(["hash-object", "-w", "--stdin"], "# fixture\n");
+  const real = r.git(["mktree"], `100644 blob ${blob}\ta\n`);
+  const larger = r.git(["mktree"], `100644 blob ${blob}\ta\n100644 blob ${blob}\tforged-1\n100644 blob ${blob}\tforged-2\n`);
+  const base = r.git(["commit-tree", r.git(["mktree"], `100644 blob ${readme}\tREADME.md\n040000 tree ${real}\tsub\n`), "-m", "base"]);
+  checkout(r, base);
+  const cache = r.cache();
+  const genuine = await admit(cache, r.repo, base);
+  assert.equal(genuine.leaves, 2, "the real base has README.md and sub/a");
+
+  // A seeded clone can already carry a replace ref when the preflight runs.
+  r.git(["replace", real, larger]);
+  assert.equal(r.git(["ls-tree", "-r", base]).split("\n").length, 4, "the replacement must be live for ordinary Git");
+  const replaced = await admit(cache, r.repo, base);
+  assert.deepEqual(replaced, genuine);
+
+  // The admission is the real base's, so the capture's own re-listing agrees with it.
+  fs.writeFileSync(path.join(r.repo, "README.md"), "# changed\n");
+  const artifact = await cache.captureEvalArtifact(r.repo, base, replaced, []);
+  assert.ok("patch" in artifact);
+  assert.equal(artifact.patch.toString().match(/^diff --git /gm)?.length, 1);
+});
+
+// ---------------------------------------------------------------------------------------------
+// 15. The admission belongs to one base
+// ---------------------------------------------------------------------------------------------
+
+test("a capture handed the admission of another base refuses it and stages nothing", async t => {
+  const r = newRepo(t);
+  const base = importCommit(r, [readmeEntry(), { path: "a.txt", data: "a\n" }]);
+  const other = importCommit(r, [readmeEntry(), { path: "b.txt", data: "b\n" }]);
+  checkout(r, base);
+  const cache = r.cache();
+  const admission = await admit(cache, r.repo, base);
+  const otherAdmission = await admit(cache, r.repo, other);
+  fs.writeFileSync(path.join(r.repo, "README.md"), "# changed\n");
+
+  r.commands.length = 0;
+  // The admission of a different base, and the admission of this listing relabelled with another base's id.
+  for (const mismatched of [otherAdmission, { ...admission, base: other }]) {
+    await assert.rejects(cache.captureEvalArtifact(r.repo, base, mismatched, []), /eval base admission mismatch/);
+  }
+  assert.equal(r.commands.length, 0, "the mismatch is decided before any Git command runs, so no index is read or written");
+
+  // The matching admission captures the same candidate, and the command log does record a capture.
+  const artifact = await cache.captureEvalArtifact(r.repo, base, admission, []);
+  assert.ok("patch" in artifact);
+  assert.ok(r.commands.some(args => args.includes("read-tree")));
+});
+
+// ---------------------------------------------------------------------------------------------
+// 16. The preflight's attribute probe leaves nothing behind
+// ---------------------------------------------------------------------------------------------
+
+/** The attribute probe's throwaway conversion repositories in the clone's .git. */
+const probeRepositories = (r: Repo) => fs.readdirSync(path.join(r.repo, ".git")).filter(name => name.startsWith("uzi-eval-probe-"));
+
+/**
+ * The probe repositories present each time the cache starts check-attr (after the probe built its repository),
+ * with that call made to fail when `failWith` is given.
+ */
+function probeDuringCheckAttr(t: TestContext, r: Repo, cache: GitCache, failWith?: string): string[][] {
+  const internals = cache as unknown as { runGitAsRunnerBytes: RunnerBytes };
+  const original = internals.runGitAsRunnerBytes.bind(internals);
+  const during: string[][] = [];
+  t.mock.method(internals, "runGitAsRunnerBytes", async (cwd: string, args: string[], opts?: Parameters<RunnerBytes>[2]) => {
+    if (args.includes("check-attr")) {
+      during.push(probeRepositories(r));
+      if (failWith) throw new Error(failWith);
+    }
+    return original(cwd, args, opts);
+  });
+  return during;
+}
+
+test("the attribute probe's repository is removed after an admitted preflight", async t => {
+  const r = newRepo(t);
+  const base = importCommit(r, [readmeEntry(), { path: "a.txt", data: "a\n" }]);
+  checkout(r, base);
+  const cache = r.cache();
+  const during = probeDuringCheckAttr(t, r, cache);
+  await admit(cache, r.repo, base);
+  assert.equal(during.length, 1);
+  assert.equal(during[0]!.length, 1, "the probe repository must exist while check-attr runs");
+  assert.deepEqual(probeRepositories(r), []);
+});
+
+test("the attribute probe's repository is removed after a preflight it refused", async t => {
+  const r = newRepo(t);
+  // One 2 KB value per attribute on every one of 1,150 paths: about 13.9 MB of check-attr output against a bound of about 13.0 MB.
+  const attributes = ATTRIBUTES.map(name => `*.dat ${name}=${"v".repeat(2000)}\n`).join("");
+  const dat = Array.from({ length: 1150 }, (_, index) => ({ path: `f${String(index).padStart(4, "0")}.dat`, data: "x\n" }));
+  const base = importCommit(r, [readmeEntry(), { path: ".gitattributes", data: attributes }, ...dat]);
+  fs.writeFileSync(path.join(r.repo, ".gitattributes"), attributes);
+  const cache = r.cache();
+  const during = probeDuringCheckAttr(t, r, cache);
+  const verdict = await cache.evalBaseSupported(r.repo, base);
+  assert.ok(!verdict.supported && verdict.kind === "attribute_bytes", JSON.stringify(verdict));
+  assert.equal(during.length, 1);
+  assert.equal(during[0]!.length, 1, "the probe repository must exist while check-attr runs");
+  assert.deepEqual(probeRepositories(r), []);
+});
+
+test("the attribute probe's repository is removed after a preflight whose probe threw", async t => {
+  const r = newRepo(t);
+  const base = importCommit(r, [readmeEntry(), { path: "a.txt", data: "a\n" }]);
+  checkout(r, base);
+  const cache = r.cache();
+  const during = probeDuringCheckAttr(t, r, cache, "induced probe failure");
+  await assert.rejects(cache.evalBaseSupported(r.repo, base), /induced probe failure/);
+  assert.equal(during.length, 1);
+  assert.equal(during[0]!.length, 1, "the probe repository must exist when the probe fails");
+  assert.deepEqual(probeRepositories(r), []);
 });

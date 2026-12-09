@@ -4901,6 +4901,9 @@ function evalPathRefused(name: string): boolean {
 }
 
 const EVAL_TREE_ROW = /^040000 tree [0-9a-f]{40}\t/;
+/** A submodule row, matched on the ASCII bytes before the path so any path bytes (valid UTF-8 or not) leave it a gitlink. */
+const EVAL_GITLINK_ROW = /^160000 commit [0-9a-f]{40}\t/;
+const EVAL_GITLINK_PREFIX_LENGTH = "160000 commit ".length + 40 + 1;
 const EVAL_LEAF_ROW = /^(100644|100755|120000) blob ([0-9a-f]{40})\t(.+)$/s;
 
 type EvalLeaf = { mode: string; oid: string };
@@ -10324,9 +10327,12 @@ export class GitCache {
    * prove it stages the same listing.
    *
    * A refusal is decided in a fixed order: listing bytes, then entries (a gitlink before any other
-   * unsupported entry, so a submodule is named as such), leaf count, per-path blob bytes, the
-   * largest single blob, and last the check-attr output size. An overflow whose stream is not
-   * identified, or any Git failure, throws instead of refusing.
+   * unsupported entry, so a submodule is named as such; a `160000 commit` row is a gitlink whatever
+   * its path bytes are), leaf count, per-path blob bytes, the largest single blob, and last the
+   * check-attr output size. An overflow whose stream is not identified, or any Git failure, throws
+   * instead of refusing. The attribute probe reads `.gitattributes` from the working tree, so its
+   * result is only meaningful on a clean checkout of the base, which is the state at the runner's
+   * call site.
    */
   async evalBaseSupported(clonePath: string, base: string): Promise<EvalBaseVerdict> {
     if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
@@ -10345,10 +10351,11 @@ export class GitCache {
     let gitlinks = 0;
     let unsupported = 0;
     for (const field of evalListingFields(listing.stdout)) {
+      // The kind is read from the ASCII prefix before the path is decoded: a gitlink at a path that is not UTF-8 is still a gitlink.
+      if (EVAL_GITLINK_ROW.test(field.toString("latin1", 0, EVAL_GITLINK_PREFIX_LENGTH))) { gitlinks++; continue; }
       let row: string;
       try { row = decodeEvalField(field); } catch { unsupported++; continue; }
       if (EVAL_TREE_ROW.test(row)) continue;
-      if (/^160000 commit [0-9a-f]{40}\t/.test(row)) { gitlinks++; continue; }
       const match = EVAL_LEAF_ROW.exec(row);
       if (!match || evalPathRefused(match[3]!)) { unsupported++; continue; }
       entries.push({ oid: match[2]!, name: match[3]! });
