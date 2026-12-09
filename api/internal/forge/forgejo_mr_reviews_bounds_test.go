@@ -195,6 +195,20 @@ func TestForgejoMRCommentsEffectivePageSize(t *testing.T) {
 			if f.count("reviews?") != tc.wantPages || len(comments) != tc.wantComments {
 				t.Errorf("pages=%d comments=%d, want pages=%d comments=%d", f.count("reviews?"), len(comments), tc.wantPages, tc.wantComments)
 			}
+			// Identity, not just length: exactly the review bodies r1..r<wantComments>,
+			// each once (the overstated case keeps the first 60, the covered prefix).
+			seen := make(map[string]int, len(comments))
+			for _, c := range comments {
+				seen[c.Body]++
+			}
+			for i := 1; i <= tc.wantComments; i++ {
+				if b := fmt.Sprintf("r%d", i); seen[b] != 1 {
+					t.Errorf("review body %q returned %d times, want once", b, seen[b])
+				}
+			}
+			if len(seen) != tc.wantComments {
+				t.Errorf("distinct bodies = %d, want %d: %v", len(seen), tc.wantComments, seen)
+			}
 		})
 	}
 }
