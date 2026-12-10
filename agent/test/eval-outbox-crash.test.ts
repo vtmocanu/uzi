@@ -96,7 +96,11 @@ if (process.argv[2] === "eval-outbox-child") {
     test(`Codex eval outbox after process death for ${scenario}`, async t => {
       const root = await fs.mkdtemp(path.join(os.tmpdir(), "eval-spool-crash-"));
       t.after(() => fs.rm(root, { force: true, recursive: true }));
-      const child = fork(fileURLToPath(import.meta.url), ["eval-outbox-child", root, scenario], {
+      const outboxRoot = path.join(root, "outbox");
+      // SIGKILL bypasses the child's hermetic-proc exit cleanup.
+      // Keep its scratch under the parent-owned fixture directory.
+      const child = fork(fileURLToPath(import.meta.url), ["eval-outbox-child", outboxRoot, scenario], {
+        env: { ...process.env, TMPDIR: root, TMP: root, TEMP: root },
         execArgv: ["--import", "tsx"], stdio: ["ignore", "ignore", "inherit", "ipc"],
       });
       const exited = once(child, "exit");
@@ -112,7 +116,7 @@ if (process.argv[2] === "eval-outbox-child") {
         assert.equal(code, null);
         assert.equal(signal, "SIGKILL");
       }
-      const restarted = openOutbox(root);
+      const restarted = openOutbox(outboxRoot);
       await restarted.init();
       const attempted: number[] = [];
       const result = await restarted.drainRun(runId, async (messages, replayGeneration) => {
