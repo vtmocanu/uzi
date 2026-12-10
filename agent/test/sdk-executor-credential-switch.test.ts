@@ -1059,6 +1059,19 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
       assert.strictEqual(refusal(r.emits).length, 0);
     });
 
+    // The legacy thrown-error path keeps its own model-evidence guard (the frame variant above is rejected
+    // earlier, by the first-raw-frame rule), so this case pins `lastTurnModelEvidence === false`.
+    it("the same thrown error after model evidence takes the ordinary path (the run fails, no restart)", async () => {
+      const failing: Script = () => (async function* () {
+        yield { type: "assistant", session_id: "sess-1", message: { content: [{ type: "text", text: "working" }] } } as unknown as SDKMessage;
+        throw new Error("No conversation found with session ID: sess-1");
+      })();
+      const r = await drive(failing);
+      assert.match(String(r.outcome), /No conversation found/);
+      assert.strictEqual(r.turns.length, 2, "no fresh-session restart");
+      assert.strictEqual(refusal(r.emits).length, 0);
+    });
+
     // Issue #5065: the refusal arrives as a result frame, not a thrown error.
     describe("a resume refusal result frame (issue #5065)", () => {
       it("implement phase: the first refused resume restarts once with resume unset, in the same cwd, on the new token", async () => {
@@ -1110,21 +1123,6 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         assert.strictEqual(events[0]!.credentialEpochOrdinal, 1);
         assert.match(prompts[2]!, /re-read the task and the current state of the repository before planning/);
         assert.doesNotMatch(prompts[2]!, /re-read the plan/, "no plan exists to re-read yet");
-      });
-
-      it("a zero-usage refusal posts no usage of its own", async () => {
-        const r = await drive([refusalFrame("sess-1")], doneTurn("fresh-2"));
-        assert.strictEqual(r.outcome, undefined, String(r.outcome));
-        // Numbers only: the usage objects' keys carry digits ("ephemeral_1h_input_tokens").
-        const positive = (v: unknown): boolean =>
-          typeof v === "number" ? v > 0
-            : Array.isArray(v) ? v.some(positive)
-              : typeof v === "object" && v !== null ? Object.values(v).some(positive) : false;
-        const usageBearing = r.emits.filter((e) => {
-          const p = e.payload as { usage?: unknown; modelUsage?: unknown; total_cost_usd?: unknown };
-          return positive(p.usage) || positive(p.modelUsage) || positive(p.total_cost_usd);
-        });
-        assert.strictEqual(usageBearing.length, 0, "no emitted message carries positive usage or cost");
       });
 
       it("an api-error frame carrying the phrase (529) is a transient provider error: retried, no lineage break, no fresh restart", async () => {

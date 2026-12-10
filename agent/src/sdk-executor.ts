@@ -5942,8 +5942,11 @@ export class SdkExecutor implements Executor {
           //
           // Issue #5065: the CLI answers a resume it cannot resolve with a RESULT FRAME, not a thrown error.
           // driveTurn types that frame (its shape judged on the raw frame, first and only frame of the
-          // query, in `isResumeRefusalResultFrame`) as ResumeTranscriptRefusedError; it qualifies unless the
-          // terminal reported usage. A failure that came from a failed terminal otherwise (an api-error frame
+          // query, in `isResumeRefusalResultFrame`) as ResumeTranscriptRefusedError. The `positiveUsage` veto
+          // is defence in depth: that shape check already requires zero usage, so through the real harness it
+          // never fires; it stays so retry authority holds here even if the shape check is ever widened. The
+          // `!limitFacts` and typed-error exclusions are likewise belts no real refusal frame reaches.
+          // A failure that came from a failed terminal otherwise (an api-error frame
           // that merely carries the phrase, a transient or spend-limit throw) never qualifies by its text;
           // only a thrown error does, as before.
           if (!resumeRefusalSpent && state.lastTurnPostSwitch === true && state.lastTurnModelEvidence === false &&

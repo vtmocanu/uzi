@@ -122,6 +122,10 @@ import type { Logger } from "./log.js";
  *  session id we can look up, and is never joined onto a path. */
 const SESSION_ID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
+/** Issue #5065: the CLI's local refusal to resume a transcript it cannot resolve, verified against the
+ *  pinned SDK's bundled CLI (`No conversation found with session ID: <id>`, before any model call). */
+const RESUME_REFUSAL_PREFIX = "No conversation found with session ID";
+
 /**
  * Issue #4201: the allowlist of turn failures that say the CLI could not resolve the transcript it was
  * asked to resume (a transcript-incompatibility), as opposed to a provider, auth, billing, policy or
@@ -130,9 +134,8 @@ const SESSION_ID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]
  * turn, is safe to answer with one fresh session in the same cwd (nothing processed the prompt).
  * Each entry is a verified CLI message (see the header: the local pre-network resolution failure).
  * Extend it only with a message that is observed from the CLI before any model call.
+ * Issue #5065: built from {@link RESUME_REFUSAL_PREFIX}, the one place the refusal text is spelled.
  */
-const RESUME_REFUSAL_PREFIX = "No conversation found with session ID";
-
 const TRANSCRIPT_INCOMPATIBLE: readonly RegExp[] = [
   new RegExp(RESUME_REFUSAL_PREFIX, "i"),
 ];
