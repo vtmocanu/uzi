@@ -15,7 +15,7 @@ import (
 )
 
 // operator_provider_trial_livedb_test.go is issue #4900's eval freeze and trial admission of an
-// organization-funded (operator_key) Claude candidate against a real Postgres, through Create, Confirm and
+// organization-funded (operator_key) candidate against a real Postgres, through Create, Confirm and
 // Advance. The oracles are the stored candidate and run rows, the statement trace (its arguments included), a
 // second connection's view of uncommitted work, and pg_stat_activity for a call that waits on a lock. Run it
 // via ./e2e/run-store-it.sh.
@@ -114,6 +114,10 @@ func wantLockTimeout(t *testing.T, err error) {
 
 func TestEvalOperatorProviderTrialLiveDB(t *testing.T) {
 	env := newOpEnv(t)
+
+	t.Run("Codex", func(t *testing.T) {
+		testCodexOperatorTrial(t, env)
+	})
 
 	t.Run("granted", func(t *testing.T) {
 		t.Run("explicit id with a named grant", func(t *testing.T) {
@@ -729,4 +733,111 @@ func TestEvalOperatorProviderTrialLiveDB(t *testing.T) {
 			}
 		}
 	})
+}
+
+func testCodexOperatorTrial(t *testing.T, env *opEnv) {
+	for _, source := range []string{"explicit", "selected"} {
+		t.Run(source, func(t *testing.T) {
+			t.Run("granted", func(t *testing.T) {
+				s := env.newScenarioFor(t, "codex", "")
+				candidate := s.explicit
+				if source == "selected" {
+					s.def.revoke(s.owner)
+					s.def.allowAllUsers()
+					s.selectOperator()
+					candidate = s.selected
+				}
+				draft, err := s.create(t.Context(), candidate("a"), candidate("b"))
+				if err != nil {
+					t.Fatalf("create a granted Codex draft: %v", err)
+				}
+				s.wantFrozenOperator(t, draft.ID, 1)
+				disclosed := draft.AdmissionSummary.Candidates
+				if len(disclosed) != 2 {
+					t.Fatalf("draft disclosed %d candidates, want two", len(disclosed))
+				}
+				for _, c := range disclosed {
+					if c.Harness != "codex" || c.Model != opCodexModel || c.ProviderID == nil || *c.ProviderID != s.def.id ||
+						c.ProviderRevision == nil || *c.ProviderRevision != 1 {
+						t.Fatalf("draft candidate disclosure = %+v, want the frozen Codex provider, revision and model", c)
+					}
+				}
+				view, err := s.confirm(t.Context(), s.svc, draft)
+				if err != nil || view.Status != "running" || len(view.Trials) != 2 || view.Trials[0].RunID == nil || view.Trials[1].RunID != nil {
+					t.Fatalf("confirm: status=%q trials=%+v err=%v, want only the first trial admitted", view.Status, view.Trials, err)
+				}
+				s.wantOperatorRun(t, view.Trials[0].ID)
+				s.completeTrial(t, view.Trials[0].ID)
+				if err := s.svc.Advance(t.Context(), s.owner, view.ID); err != nil {
+					t.Fatalf("advance with the grant intact: %v", err)
+				}
+				s.wantOperatorRun(t, view.Trials[1].ID)
+			})
+			t.Run("ungranted", func(t *testing.T) {
+				s := env.newScenarioFor(t, "codex", "")
+				candidate := s.explicit
+				if source == "selected" {
+					s.selectOperator()
+					candidate = s.selected
+				}
+				s.def.revoke(s.owner)
+				s.def.wantGranted(s.other, true)
+				if _, err := s.create(t.Context(), candidate("a"), candidate("b")); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("create after revocation = %v, want ErrNotFound", err)
+				}
+				if got := s.evalCount(t); got != 0 {
+					t.Fatalf("ungranted create left %d evals, want zero", got)
+				}
+			})
+		})
+	}
+
+	cases := []struct {
+		name        string
+		apply       func(*opScenario)
+		wantConfirm error
+	}{
+		{"revoked", func(s *opScenario) { s.def.revoke(s.owner) }, ErrAdmissionChanged},
+		{"key_rotated", func(s *opScenario) { s.def.rotateKey() }, ErrAdmissionChanged},
+		{"destination_removed", func(s *opScenario) { s.resolver.allowed = "" }, ErrCredentialUnavailable},
+		{"retired", func(s *opScenario) { s.def.retire() }, ErrAdmissionChanged},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("before_confirm", func(t *testing.T) {
+				s := env.newScenarioFor(t, "codex", "")
+				draft := s.draft(t)
+				tc.apply(s)
+				if _, err := s.confirm(t.Context(), s.svc, draft); !errors.Is(err, tc.wantConfirm) {
+					t.Fatalf("confirm = %v, want %v", err, tc.wantConfirm)
+				}
+				s.wantDraftUntouched(t, draft)
+			})
+			t.Run("during_progression", func(t *testing.T) {
+				s := env.newScenarioFor(t, "codex", "")
+				view := s.running(t)
+				s.completeTrial(t, view.Trials[0].ID)
+				tc.apply(s)
+				if err := s.svc.Advance(t.Context(), s.owner, view.ID); err != nil {
+					t.Fatalf("advance after %s: %v", tc.name, err)
+				}
+				got, err := s.svc.Get(t.Context(), s.owner, view.ID)
+				const invalidated = workersvc.EvalConfigurationInvalidated
+				if err != nil || got.Status != "failed" || got.FailureReason != invalidated || len(got.Trials) != 2 {
+					t.Fatalf("eval = %q/%q with %d trials, err=%v, want failed/%s with two trials",
+						got.Status, got.FailureReason, len(got.Trials), err, invalidated)
+				}
+				first, second := got.Trials[0], got.Trials[1]
+				if first.Status != "completed" || first.RunID == nil || *first.RunID != *view.Trials[0].RunID || first.FailureReason != nil {
+					t.Fatalf("the settled first trial changed: %+v", first)
+				}
+				if second.Status != "not_started" || second.RunID != nil || second.FailureReason == nil || *second.FailureReason != invalidated {
+					t.Fatalf("second trial = %+v, want not_started/%s without a run", second, invalidated)
+				}
+				if n := s.runCount(t); n != 1 {
+					t.Fatalf("runs = %d, want only the original trial run", n)
+				}
+			})
+		})
+	}
 }

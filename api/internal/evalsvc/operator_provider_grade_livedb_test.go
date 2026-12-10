@@ -99,12 +99,12 @@ type opGrade struct {
 
 func (e *opEnv) newGrade(t *testing.T, o opGradeOpts) *opGrade {
 	t.Helper()
-	g := &opGrade{t: t, opts: o, pool: e.pool, opScenario: e.newScenario(t, "")}
-	s := g.opScenario
+	engine := "claude"
 	if o.codexOperator {
-		s.def = e.newOperatorDefFor(t, "codex", "")
-		s.def.grant(s.owner)
+		engine = "codex"
 	}
+	s := e.newScenarioFor(t, engine, "")
+	g := &opGrade{t: t, opts: o, pool: e.pool, opScenario: s}
 	if o.traced {
 		g.tr = &opTracer{}
 		g.pool = e.newPool(t, store.WithQueryTracer(g.tr))
@@ -1771,4 +1771,95 @@ func TestCodexOrganizationReviewerInputLiveDB(t *testing.T) {
 			g.wantRefusedInput(run, input, err)
 		})
 	}
+}
+
+func TestCodexOrganizationReviewerFencesLiveDB(t *testing.T) {
+	env := newOpEnv(t)
+
+	t.Run("before_grade_admission", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			apply func(*opGrade)
+		}{
+			{"revoked", func(g *opGrade) { g.def.revoke(g.owner) }},
+			{"key_rotated", func(g *opGrade) { g.def.rotateKey() }},
+			{"destination_removed", func(g *opGrade) { g.resolver.allowed = "" }},
+			{"retired", func(g *opGrade) { g.def.retire() }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				g := env.newGrade(t, opGradeOpts{codexOperator: true})
+				g.start()
+				g.finishTrial(0)
+				tc.apply(g)
+				g.advance()
+				g.wantSkipped(g.view.Trials[0].ID, "lead", opRefused)
+				g.wantGradeRuns(0)
+				g.wantTrialAdmitted(1)
+			})
+		}
+		t.Run("cross_revoked", func(t *testing.T) {
+			g := env.newGrade(t, opGradeOpts{codexOperator: true, cross: true})
+			g.start()
+			g.finishTrial(0)
+			g.advance()
+			g.settleSingle(g.openGrade())
+
+			g.def.revoke(g.owner)
+			g.advance()
+			g.wantSkipped(g.view.Trials[0].ID, "cross", opRefused)
+			g.wantGradeRuns(1)
+			g.wantTrialAdmitted(1)
+		})
+	})
+
+	t.Run("before_grader_input", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			apply func(*opGrade)
+		}{
+			{"key_rotated", func(g *opGrade) { g.def.rotateKey() }},
+			{"destination_removed", func(g *opGrade) { g.resolver.allowed = "" }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				g := env.newGrade(t, opGradeOpts{codexOperator: true})
+				run := g.admitted()
+				payload, err := g.claim()
+				g.wantDelivered(payload, err, run)
+				tc.apply(g)
+				input, err := g.read(run)
+				g.wantRefusedInput(run, input, err)
+			})
+		}
+		t.Run("pairwise_revoked", func(t *testing.T) {
+			g := env.newGrade(t, opGradeOpts{codexOperator: true})
+			g.toPairwise()
+			g.advance()
+			run := g.openGrade()
+			payload, err := g.claim()
+			g.wantDelivered(payload, err, run)
+			if payload.EvalGrade.Mode != "pairwise" {
+				t.Fatalf("claimed grade mode = %q, want pairwise", payload.EvalGrade.Mode)
+			}
+			g.def.revoke(g.owner)
+			input, err := g.read(run)
+			g.wantRefusedInput(run, input, err)
+		})
+	})
+
+	t.Run("retired_after_admission", func(t *testing.T) {
+		g := env.newGrade(t, opGradeOpts{codexOperator: true})
+		run := g.admitted()
+		g.def.retire()
+		payload, err := g.claim()
+		g.wantDelivered(payload, err, run)
+		input, err := g.read(run)
+		if err != nil || len(input.Patch) == 0 || !strings.Contains(input.Prompt, string(input.Patch)) {
+			t.Fatalf("input after retirement: patch available=%t, err=%v, want the admitted grade's input", len(input.Patch) != 0, err)
+		}
+		g.ingest(run, gradeTestResult("5"))
+		finished, reason, status, _ := g.gradeClosure(run)
+		if !finished || reason != "" || status != "completed" {
+			t.Fatalf("grade after retirement: finished=%t reason=%q status=%q, want a completed grade", finished, reason, status)
+		}
+	})
 }

@@ -35,6 +35,7 @@ const (
 	opModelMap = `{"opus":{"model":"corp-opus"},"sonnet":{"model":"corp-sonnet"},"haiku":{"model":"corp-haiku"}}`
 	// opHaikuOnlyMap maps only the required alias, so a candidate that names sonnet names an unmapped model.
 	opHaikuOnlyMap = `{"haiku":{"model":"corp-haiku"}}`
+	opCodexModel   = "gpt-6-sol"
 
 	opAdmitStmt        = "-- name: AdmitEvalTrial"
 	opDefLockStmt      = "-- name: LockOperatorBindingDefinitionForInherit"
@@ -222,14 +223,10 @@ func (e *opEnv) waitLockWait(t *testing.T, prefix string) {
 type operatorDef struct {
 	t       *testing.T
 	env     *opEnv
+	engine  string
 	id      uuid.UUID
 	custody uuid.UUID
 	keyRev  int64
-}
-
-func (e *opEnv) newOperatorDef(t *testing.T, modelMap string) *operatorDef {
-	t.Helper()
-	return e.newOperatorDefFor(t, "claude", modelMap)
 }
 
 func (e *opEnv) newOperatorDefFor(t *testing.T, engine, modelMap string) *operatorDef {
@@ -240,7 +237,7 @@ func (e *opEnv) newOperatorDefFor(t *testing.T, engine, modelMap string) *operat
 	}
 	if engine == "codex" {
 		protocol = "openai_responses"
-		modelMap = `{"default":{"model":"gateway-default"},"gpt-6-sol":{"model":"gateway-codex"}}`
+		modelMap = `{"default":{"model":"gateway-default"},"` + opCodexModel + `":{"model":"gateway-codex"}}`
 	}
 	ctx := t.Context()
 	p, err := e.q.InsertSharedOperatorModelProvider(ctx, store.InsertSharedOperatorModelProviderParams{Name: "operator-" + uuid.NewString()[:8], Engine: engine})
@@ -249,7 +246,11 @@ func (e *opEnv) newOperatorDefFor(t *testing.T, engine, modelMap string) *operat
 	}
 	t.Cleanup(func() {
 		bg := context.Background()
-		if _, err := e.pool.Exec(bg, `UPDATE users SET claude_provider_id = NULL, claude_provider_scope_id = NULL WHERE claude_provider_id = $1`, p.ID); err != nil {
+		clearSelection := `UPDATE users SET claude_provider_id = NULL, claude_provider_scope_id = NULL WHERE claude_provider_id = $1`
+		if engine == "codex" {
+			clearSelection = `UPDATE users SET codex_provider_id = NULL, codex_provider_scope_id = NULL WHERE codex_provider_id = $1`
+		}
+		if _, err := e.pool.Exec(bg, clearSelection, p.ID); err != nil {
 			t.Errorf("clear the selections of the definition: %v", err)
 		}
 		if _, err := e.pool.Exec(bg, `DELETE FROM model_providers WHERE id = $1`, p.ID); err != nil {
@@ -266,7 +267,7 @@ func (e *opEnv) newOperatorDefFor(t *testing.T, engine, modelMap string) *operat
 	}); err != nil {
 		t.Fatalf("insert the custody row: %v", err)
 	}
-	d := &operatorDef{t: t, env: e, id: p.ID}
+	d := &operatorDef{t: t, env: e, engine: engine, id: p.ID}
 	d.refresh()
 	return d
 }
@@ -498,6 +499,10 @@ func (d *operatorDef) hasRevision(revision int32) bool {
 // selectFor makes the definition the user's selected Claude source. A shared definition's scope is the nil UUID.
 func (d *operatorDef) selectFor(user uuid.UUID) {
 	d.t.Helper()
+	if d.engine == "codex" {
+		d.env.exec(d.t, `UPDATE users SET codex_provider_id = $2, codex_provider_scope_id = $3 WHERE id = $1`, user, d.id, uuid.Nil)
+		return
+	}
 	d.env.exec(d.t, `UPDATE users SET claude_provider_id = $2, claude_provider_scope_id = $3 WHERE id = $1`, user, d.id, uuid.Nil)
 }
 
@@ -525,9 +530,14 @@ type opScenario struct {
 
 func (e *opEnv) newScenario(t *testing.T, modelMap string) *opScenario {
 	t.Helper()
+	return e.newScenarioFor(t, "claude", modelMap)
+}
+
+func (e *opEnv) newScenarioFor(t *testing.T, engine, modelMap string) *opScenario {
+	t.Helper()
 	owner, repo := e.newOwner(t)
 	other := e.newUser(t)
-	def := e.newOperatorDef(t, modelMap)
+	def := e.newOperatorDefFor(t, engine, modelMap)
 	def.grant(owner)
 	def.grant(other)
 	src := &sourceFixture{base: strings.Repeat("a", 40), issue: forge.Issue{IID: 9, State: "opened"}}
@@ -538,15 +548,27 @@ func (e *opEnv) newScenario(t *testing.T, modelMap string) *opScenario {
 // serviceOn is the scenario's service over another pool (a traced or lock-limited one).
 func (s *opScenario) serviceOn(pool *pgxpool.Pool) *Service { return New(pool, s.src, s.resolver) }
 
+func (s *opScenario) operatorModel() string {
+	if s.def.engine == "codex" {
+		return opCodexModel
+	}
+	return "sonnet"
+}
+
 // explicit names the organization-funded definition by id.
 func (s *opScenario) explicit(label string) Candidate {
 	id := s.def.id
-	return Candidate{Label: label, Harness: "claude", Model: "sonnet", ProviderID: &id, Trials: 1}
+	return Candidate{Label: label, Harness: s.def.engine, Model: s.operatorModel(), ProviderID: &id, Trials: 1}
 }
 
-// selected names no provider: the owner's selected Claude source applies.
+// selected names no provider so the owner's selected source for this harness applies.
 func (s *opScenario) selected(label string) Candidate {
-	return Candidate{Label: label, Harness: "claude", Model: "inherit", Trials: 1}
+	c := s.explicit(label)
+	c.ProviderID = nil
+	if c.Harness == "claude" {
+		c.Model = "inherit"
+	}
+	return c
 }
 
 // vendor names no provider and has no selection: the owner's default Anthropic alias applies.
@@ -582,7 +604,7 @@ func (s *opScenario) running(t *testing.T) View {
 	t.Helper()
 	draft := s.draft(t)
 	view, err := s.confirm(t.Context(), s.svc, draft)
-	if err != nil || view.Status != "running" || len(view.Trials) != 2 || view.Trials[0].RunID == nil {
+	if err != nil || view.Status != "running" || len(view.Trials) != 2 || view.Trials[0].RunID == nil || view.Trials[1].RunID != nil {
 		t.Fatalf("confirm the draft: status=%q trials=%d err=%v", view.Status, len(view.Trials), err)
 	}
 	return view
@@ -671,9 +693,9 @@ func (s *opScenario) wantFrozenOperator(t *testing.T, evalID uuid.UUID, revision
 				c.Label, c.ProviderID, c.ProviderRevision, c.ProviderKeyMode.String, c.ProviderKeySecretID, c.ProviderKeyRev,
 				s.def.id, revision, s.def.custody, s.def.keyRev)
 		}
-		if c.VendorSecretID.Valid || c.VendorAuthMode.Valid || c.VendorEnablementRev.Valid || c.Model != "sonnet" {
-			t.Fatalf("candidate %s froze vendor columns %v/%v/%v and model %q, want none and sonnet",
-				c.Label, c.VendorSecretID, c.VendorAuthMode, c.VendorEnablementRev, c.Model)
+		if c.VendorSecretID.Valid || c.VendorAuthMode.Valid || c.VendorEnablementRev.Valid || c.Harness != s.def.engine || c.Model != s.operatorModel() {
+			t.Fatalf("candidate %s froze vendor columns %v/%v/%v and harness/model %s/%s, want no vendor binding and %s/%s",
+				c.Label, c.VendorSecretID, c.VendorAuthMode, c.VendorEnablementRev, c.Harness, c.Model, s.def.engine, s.operatorModel())
 		}
 	}
 }
@@ -683,6 +705,9 @@ func (s *opScenario) wantFrozenOperator(t *testing.T, evalID uuid.UUID, revision
 func (s *opScenario) wantOperatorRun(t *testing.T, trialID uuid.UUID) store.Run {
 	t.Helper()
 	run := s.run(t, trialID)
+	if run.Harness != s.def.engine || run.Model.String != s.operatorModel() {
+		t.Fatalf("trial run harness/model = %s/%s, want %s/%s", run.Harness, run.Model.String, s.def.engine, s.operatorModel())
+	}
 	if run.Kind != "eval_trial" || !run.ModelProviderID.Valid || uuid.UUID(run.ModelProviderID.Bytes) != s.def.id ||
 		run.ModelProviderRevision.Int32 != 1 || run.ModelProviderKeyMode.String != "operator_key" ||
 		!run.ModelProviderKeySecretID.Valid || uuid.UUID(run.ModelProviderKeySecretID.Bytes) != s.def.custody ||
