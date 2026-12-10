@@ -615,6 +615,8 @@ until #4770 M1 passes or the owner revises D31. Admin create and Test can procee
 The widen migration replaces the candidate mode check with a check admitting `operator_key`
 on Claude and Codex, then a separate migration validates it. The widen migration adds mode-aware
 grading protocol function overloads and keeps the existing signatures available to older images.
+Serve a single API version during the upgrade. The API deployment uses `Recreate` so M2 stops
+serving before M3 can admit a Codex organization-funded eval.
 Both Downs lock `evals` before `eval_candidates` and refuse while a Codex operator candidate,
 lead reviewer pin or cross reviewer pin exists. The widen Down restores the Claude-only check
 and drops the added function signatures. The validation Down leaves the validated check in place

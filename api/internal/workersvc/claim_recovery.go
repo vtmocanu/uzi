@@ -611,24 +611,22 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	if locked.CodexClaimEpoch != epoch || !bytes.Equal(locked.CodexCapHash, hash) {
 		return nil, "", nil // superseded mint; never settle a newer claim's custody
 	}
-	if payload != nil && !validOrganizationEvalClaim(locked, payload) {
-		if locked.Kind == runkind.EvalTrial {
-			return s.invalidateEvalClaim(ctx, q.(pgxClaimFinishTx), evalClaim, EvalConfigurationInvalidated, "credential_unavailable")
-		}
+	if locked.Kind != runkind.EvalTrial && payload != nil && !validOrganizationEvalClaim(locked, payload) {
 		return nil, "", errCredentialUnavailable
 	}
 	if run.Kind == runkind.EvalTrial {
 		live := q.(pgxClaimFinishTx)
-		if payload != nil && requiresOrganizationEvalOutputGuard(locked) &&
-			!workerSupportsRunProvider(evalClaim.worker, locked, locked.EgressProfileID.Valid) {
-			return s.invalidateEvalClaim(ctx, live, evalClaim, EvalConfigurationInvalidated, "credential_unavailable")
-		}
 		expired, err := evalTrialExpired(ctx, live.tx, evalClaim.trial)
 		if err != nil {
 			return nil, "", err
 		}
 		if expired {
 			return s.finishEvalClaimRefusal(ctx, live, evalClaim, evalWallExceeded, "agent_failure")
+		}
+		if payload != nil && (!validOrganizationEvalClaim(locked, payload) ||
+			(requiresOrganizationEvalOutputGuard(locked) &&
+				!workerSupportsRunProvider(evalClaim.worker, locked, locked.EgressProfileID.Valid))) {
+			return s.invalidateEvalClaim(ctx, live, evalClaim, EvalConfigurationInvalidated, "credential_unavailable")
 		}
 		frozen, _, err := evalSettingsForClaim(ctx, live.Queries, locked)
 		if errors.Is(err, ErrEvalConfigurationInvalidated) || errors.Is(assemblyErr, ErrEvalConfigurationInvalidated) ||

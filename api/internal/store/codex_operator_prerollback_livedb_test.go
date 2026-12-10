@@ -73,6 +73,18 @@ func TestCodexOperatorPreRollbackCheckLiveDB(t *testing.T) {
 		mustExec(db.ctx, t, db.pool, "UPDATE runs SET status = $2, status_since = now(), finished_at = now() WHERE id = $1", run, status)
 		check(status+" run", definition)
 	}
+	for _, kind := range []string{"eval_trial", "eval_grade"} {
+		orphan := uuid.New()
+		// No eval row can be used to find this surviving run.
+		mustExec(db.ctx, t, db.pool, `INSERT INTO runs (id, user_id, repo_id, kind, issue_title, issue_description, report_only,
+			harness, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
+			VALUES ($1, $2, $3, $6, 'Rollback check', '', true, 'codex', $4, 1, 'operator_key', $5, 1)`,
+			orphan, db.owner, db.repo, provider.ID, uuid.New(), kind)
+		check("orphaned "+kind, definition, blocker{Label: "nonterminal_codex_operator_" + kind,
+			UserID: pgUUID(db.owner), ProviderID: provider.ID, RunID: pgUUID(orphan)})
+		mustExec(db.ctx, t, db.pool, "UPDATE runs SET status = 'cancelled', finished_at = now() WHERE id = $1", orphan)
+		check("settled "+kind, definition)
+	}
 	candidate := db.eval("draft", "")
 	db.mustCandidate(candidate, evalCand{label: "a", harness: "codex", provider: provider.ID, revision: 1,
 		mode: "operator_key", custody: uuid.New(), keyRev: 1})

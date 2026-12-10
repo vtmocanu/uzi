@@ -656,6 +656,15 @@ func workerSupportsProvider(w store.Worker, engine, kind, mode string, isolated 
 		!slices.Contains(w.ProtocolCapabilities, capability.EvalGradeProviderV1)) {
 		return false
 	}
+	if organizationCodexEval(engine, kind, mode) {
+		if !slices.Contains(w.ProtocolCapabilities, capability.CodexProviderOperatorEvalV1) {
+			return false
+		}
+		if kind == runkind.EvalTrial && (!slices.Contains(w.ProtocolCapabilities, capability.EvalTrialV1) ||
+			!slices.Contains(w.ProtocolCapabilities, capability.EvalTrialReclaimV1)) {
+			return false
+		}
+	}
 	switch engine {
 	case harnessClaude:
 		return slices.Contains(w.ProtocolCapabilities, capability.ClaudeProviderV1) &&
@@ -670,8 +679,7 @@ func workerSupportsProvider(w store.Worker, engine, kind, mode string, isolated 
 			slices.Contains(w.ProtocolCapabilities, capability.CodexRuntimeV3) &&
 			(kind != runkind.Judge || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderJudgeV1)) &&
 			((kind != runkind.CrossCheck && kind != runkind.EvalGrade) || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderCheckerV1)) &&
-			(mode != providerKeyModeOperator || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderOperatorV1)) &&
-			(!organizationCodexEval(engine, kind, mode) || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderOperatorEvalV1))
+			(mode != providerKeyModeOperator || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderOperatorV1))
 	default:
 		return false
 	}

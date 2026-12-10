@@ -74,17 +74,52 @@ func TestCodexOrganizationEvalTrialClaimLiveDB(t *testing.T) {
 			t.Fatalf("safe frame was not persisted after refusal: %v", err)
 		}
 	})
-	t.Run("capability lost before delivery", func(t *testing.T) {
-		f := newOpEvalClaimFor(t, harnessCodex)
-		f.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, _ store.Run, p *ClaimPayload, err error) {
-			if err != nil || p == nil || !p.OrganizationOutputGuardRequired {
-				t.Fatalf("expected a fully assembled marked claim: %v", err)
+	for _, tc := range []struct {
+		name, missing string
+		expired       bool
+	}{
+		{name: "lost screening", missing: capability.CodexProviderOperatorEvalV1},
+		{name: "lost trial protocol", missing: capability.EvalTrialV1},
+		{name: "lost reclaim protocol", missing: capability.EvalTrialReclaimV1},
+		{name: "wall expired with lost screening", missing: capability.CodexProviderOperatorEvalV1, expired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOpEvalClaimFor(t, harnessCodex)
+			if tc.expired {
+				f.env.exec("UPDATE evals SET trial_wall_seconds = 2 WHERE id = $1", f.trial.EvalID)
 			}
-			removeOrganizationEvalCapability(f.pcFix)
-		}}
-		p, err := f.claim(t)
-		f.wantRefused(t, p, err, EvalConfigurationInvalidated)
-	})
+			f.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, _ store.Run, p *ClaimPayload, err error) {
+				if err != nil || p == nil || !p.OrganizationOutputGuardRequired {
+					t.Fatalf("expected a fully assembled marked claim: %v", err)
+				}
+				f.env.exec(`UPDATE workers SET protocol_capabilities = array_remove(protocol_capabilities, $2) WHERE id = $1`,
+					f.workerID, tc.missing)
+				if tc.expired {
+					ctx, cancel := context.WithTimeout(f.env.ctx, 5*time.Second)
+					defer cancel()
+					if _, err := f.env.pool.Exec(ctx, "SELECT pg_sleep_until($1)", p.EvalTrial.WallDeadlineAt); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}}
+			p, err := f.claim(t)
+			if !tc.expired {
+				f.wantRefused(t, p, err, EvalConfigurationInvalidated)
+				return
+			}
+			if p != nil || err != nil {
+				t.Fatalf("expired claim: delivered=%t error=%v", p != nil, err)
+			}
+			run := mustRun(t, f.env, f.runID())
+			if run.Status != "failed" || run.FailureReason.String != evalWallExceeded || !run.ClaimReleasedAt.Valid {
+				t.Fatalf("expired claim = %s/%s released=%t", run.Status, run.FailureReason.String, run.ClaimReleasedAt.Valid)
+			}
+			eval, err := f.env.q.GetEvalForOwner(f.env.ctx, store.GetEvalForOwnerParams{ID: f.trial.EvalID, OwnerUserID: f.userID})
+			if err != nil || eval.Status != "running" {
+				t.Fatalf("wall expiry changed the eval admission: %s (%v)", eval.Status, err)
+			}
+		})
+	}
 	t.Run("missing signal at delivery", func(t *testing.T) {
 		f := newOpEvalClaimFor(t, harnessCodex)
 		f.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, _ store.Run, p *ClaimPayload, err error) {
@@ -125,22 +160,22 @@ func TestCodexOrganizationEvalQueueHealthLiveDB(t *testing.T) {
 		capability.EvalTrialV1, capability.EvalTrialReclaimV1, capability.EvalGradeV1,
 		capability.EvalGradeProviderV1, capability.EvalGradePairwiseV1}, codexOperatorFloorCaps...)
 	for _, tc := range []struct {
-		name, missing string
-		pairwise      bool
-		wantScreen    bool
+		name, missing, want string
+		pairwise            bool
 	}{
-		{name: "trial needs only screening", wantScreen: true},
-		{name: "trial also needs M2 operator", missing: capability.CodexProviderOperatorV1},
-		{name: "trial also needs reclaim", missing: capability.EvalTrialReclaimV1},
-		{name: "pairwise grade needs only screening", pairwise: true, wantScreen: true},
-		{name: "grade also needs pairwise", missing: capability.EvalGradePairwiseV1, pairwise: true},
+		{name: "trial needs only screening", want: reasonNoOrganizationEvalOutputGuardWorker},
+		{name: "trial also needs M2 operator", missing: capability.CodexProviderOperatorV1, want: reasonNoCodexProviderOperatorCapableWorker},
+		{name: "trial also needs reclaim", missing: capability.EvalTrialReclaimV1, want: reasonNoEvalTrialReclaimWorker},
+		{name: "pairwise grade needs only screening", pairwise: true, want: reasonNoOrganizationEvalOutputGuardWorker},
+		{name: "grade also needs pairwise", missing: capability.EvalGradePairwiseV1, pairwise: true,
+			want: "no worker that supports eval grading is online"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f.env.exec(`UPDATE workers SET protocol_capabilities = array_remove($2::text[], $3) WHERE id = $1`,
 				f.workerID, caps, tc.missing)
 			got := f.svc.queuedReasonAfterPrerequisites(f.env.ctx, now, makeRow(tc.pairwise), nil, false)
-			if got == "" || (got == reasonNoOrganizationEvalOutputGuardWorker) != tc.wantScreen {
-				t.Fatalf("health reason = %q, want screen-specific reason: %t", got, tc.wantScreen)
+			if got != tc.want {
+				t.Fatalf("health reason = %q, want %q", got, tc.want)
 			}
 		})
 	}

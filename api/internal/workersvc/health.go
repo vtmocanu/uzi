@@ -1619,10 +1619,13 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 			protocol, unavailable = capability.EvalTrialReclaimV1, reasonNoEvalTrialReclaimWorker
 		}
 		orgEval := r.ModelProviderKeyMode.Valid && organizationCodexEval(r.Harness, r.Kind, r.ModelProviderKeyMode.String)
+		evalProtocol := func(w store.ListWorkersByUserRow) bool {
+			return w.Status == "online" && !w.IsolatedLane && slices.Contains(w.ProtocolCapabilities, protocol) &&
+				(!r.EvalGradePairwise || slices.Contains(w.ProtocolCapabilities, capability.EvalGradePairwiseV1)) &&
+				(!orgEval || r.Kind != runkind.EvalTrial || slices.Contains(w.ProtocolCapabilities, capability.EvalTrialV1))
+		}
 		matches := func(w store.ListWorkersByUserRow, ignoreOutputScreen bool) bool {
-			if w.Status != "online" || w.IsolatedLane || !slices.Contains(w.ProtocolCapabilities, protocol) ||
-				(r.EvalGradePairwise && !slices.Contains(w.ProtocolCapabilities, capability.EvalGradePairwiseV1)) ||
-				(orgEval && r.Kind == runkind.EvalTrial && !slices.Contains(w.ProtocolCapabilities, capability.EvalTrialV1)) {
+			if !evalProtocol(w) {
 				return false
 			}
 			if !orgEval && (r.Kind != runkind.EvalGrade || !r.ModelProviderKeyMode.Valid) {
@@ -1641,7 +1644,11 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 			if orgEval && slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool { return matches(w, true) }) {
 				return reasonNoOrganizationEvalOutputGuardWorker
 			}
-			return unavailable
+			if !orgEval || !slices.ContainsFunc(workers, evalProtocol) {
+				return unavailable
+			}
+			// A worker with the eval protocol can still lack the underlying
+			// provider runtime or operator capability. Use their diagnostics below.
 		}
 	}
 	n, err := s.q.CountOnlineWorkersForUser(ctx, r.UserID)

@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
@@ -91,6 +93,81 @@ func TestEvalQueuedReleaseWallSweepLiveDB(t *testing.T) {
 			t.Fatalf("run = %s released=%t (%v), want untouched queued", run.Status, run.ClaimReleasedAt.Valid, err)
 		}
 	})
+}
+
+func TestCodexOrganizationEvalTrialCommittedPrefixLiveDB(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, reason string
+		age                  int32
+	}{
+		{name: "wall", status: "failed", reason: "wall_exceeded", age: trialWallSeconds - 3},
+		{name: "worker loss", status: "infra_failure", reason: "worker_lost"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newArtifactFixture(t, testArtifact(t).BaseSHA, tc.age)
+			// Start at the post-delivery boundary. These are server-side frozen
+			// binding fields, not part of a worker's usage request.
+			provider, custody := uuid.New(), uuid.New()
+			if _, err := f.pool.Exec(ctx, `UPDATE runs SET harness='codex', model_provider_id=$2,
+				model_provider_revision=1, model_provider_key_mode='operator_key', model_provider_key_secret_id=$3,
+				model_provider_key_rev=1 WHERE id=$1`, f.runID, provider, custody); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.pool.Exec(ctx, `UPDATE eval_candidates SET harness='codex', provider_id=$2,
+				provider_revision=1, provider_key_mode='operator_key', provider_key_secret_id=$3, provider_key_rev=1
+				WHERE eval_id=$1`, f.evalID, provider, custody); err != nil {
+				t.Fatal(err)
+			}
+			runs := workersvc.New(f.q, nil, workersvc.Params{WorkerHeartbeatStale: time.Minute})
+			runs.SetTxBeginner(f.pool)
+			runs.SetEvalTrialSettler(f.svc.SettleWorkerTrial)
+			generation := int64(1)
+			appendFrame := func(seq int32, payload string) error {
+				return runs.AppendMessagesForClaim(ctx, f.worker, f.runID, []workersvc.IncomingMessage{
+					{Seq: seq, Kind: "status", Agent: "worker", Payload: []byte(payload)},
+				}, &generation)
+			}
+			if err := appendFrame(1, `{"text":"acknowledged prefix"}`); err != nil {
+				t.Fatal(err)
+			}
+			if tc.age > 0 {
+				trial, err := f.q.GetEvalTrialByRun(ctx, pgconv.UUID(f.runID))
+				if err != nil || !trial.WallDeadlineAt.Valid {
+					t.Fatalf("read claim-stamped trial wall: %v", err)
+				}
+				if _, err := f.pool.Exec(ctx, "SELECT pg_sleep_until($1)", trial.WallDeadlineAt.Time); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := f.pool.Exec(ctx, `UPDATE workers SET last_heartbeat_at = now() - interval '1 hour' WHERE id = $1`, f.worker.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := runs.Sweep(ctx); err != nil {
+				t.Fatal(err)
+			}
+			run, err := f.q.GetRunByID(ctx, f.runID)
+			if err != nil || run.Status != "failed" || run.FailureReason.String != tc.reason ||
+				run.ClaimGeneration != generation || !run.ClaimReleasedAt.Valid {
+				t.Fatalf("swept run: %s/%s generation=%d released=%t err=%v",
+					run.Status, run.FailureReason.String, run.ClaimGeneration, run.ClaimReleasedAt.Valid, err)
+			}
+			trial, err := f.q.GetEvalTrialByRun(ctx, pgconv.UUID(f.runID))
+			if err != nil || trial.Status != tc.status || trial.FailureReason.String != tc.reason ||
+				!trial.UsageFinalizedAt.Valid || trial.ArtifactReceiptID.Valid {
+				t.Fatalf("swept trial: %s/%s finalized=%t artifact=%t err=%v",
+					trial.Status, trial.FailureReason.String, trial.UsageFinalizedAt.Valid, trial.ArtifactReceiptID.Valid, err)
+			}
+			if err := appendFrame(2, `{"text":"old generation tail"}`); !errors.Is(err, workersvc.ErrStaleClaim) {
+				t.Fatalf("append after the claim closed: %v", err)
+			}
+			var intact bool
+			if err := f.pool.QueryRow(ctx, `SELECT count(*) = 1 AND bool_and(seq=1 AND payload->>'text'='acknowledged prefix')
+				FROM run_messages WHERE run_id=$1`, f.runID).Scan(&intact); err != nil || !intact {
+				t.Fatalf("settlement did not preserve the committed prefix: %v", err)
+			}
+		})
+	}
 }
 
 func TestEvalCancelQueuedReleaseLiveDB(t *testing.T) {

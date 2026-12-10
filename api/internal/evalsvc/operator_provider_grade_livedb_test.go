@@ -1649,6 +1649,59 @@ func TestCodexOrganizationGradeReportEncodingLiveDB(t *testing.T) {
 	}
 }
 
+func TestCodexOrganizationPairwiseGradeLiveDB(t *testing.T) {
+	g := newOpEnv(t).newGrade(t, opGradeOpts{codexOperator: true})
+	g.toPairwise()
+	ctx := t.Context()
+	setCaps := func(caps []string) {
+		t.Helper()
+		g.env.exec(t, "UPDATE workers SET protocol_capabilities = $2 WHERE id = $1", g.worker.ID, caps)
+		worker, err := g.env.q.GetWorkerForUpdate(ctx, g.worker.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g.worker = worker
+	}
+	allCaps := g.protocolCaps()
+	for i := range 2 {
+		g.advance()
+		run := g.openGrade()
+		g.wantOperatorGradeRun(run)
+		if i == 0 {
+			missingPairwise := make([]string, 0, len(allCaps))
+			for _, cap := range allCaps {
+				if cap != "eval_grade_pairwise_v1" {
+					missingPairwise = append(missingPairwise, cap)
+				}
+			}
+			setCaps(missingPairwise)
+			claim, err := g.claim()
+			queued, readErr := g.env.q.GetRunByID(ctx, run)
+			if err != nil || readErr != nil || claim != nil || queued.Status != "queued" || queued.ClaimGeneration != 0 {
+				t.Fatalf("worker without pairwise capability: delivered=%t status=%s error=%v read error=%v",
+					claim != nil, queued.Status, err, readErr)
+			}
+			setCaps(allCaps)
+		}
+		claim, err := g.claim()
+		g.wantDelivered(claim, err, run)
+		if !claim.OrganizationOutputGuardRequired || claim.EvalGrade.Mode != "pairwise" {
+			t.Fatal("wanted a marked Codex organization pairwise grade")
+		}
+		input, err := g.read(run)
+		if err != nil || input.Mode != "pairwise" || len(input.Artifacts) != 2 ||
+			len(input.Artifacts[0].Patch) == 0 || len(input.Artifacts[1].Patch) == 0 {
+			t.Fatalf("read pairwise input: mode=%q artifact count=%d, error=%v", input.Mode, len(input.Artifacts), err)
+		}
+		g.ingest(run, []byte(opPairwisePref))
+	}
+	g.advance()
+	report, err := g.svc.Report(ctx, g.owner, g.view.ID)
+	if err != nil || len(report.Preferences) != 1 {
+		t.Fatalf("expected one report preference after both ordered grades: count=%d error=%v", len(report.Preferences), err)
+	}
+}
+
 func TestCodexOrganizationReviewerInputLiveDB(t *testing.T) {
 	env := newOpEnv(t)
 	for _, tc := range []struct {
