@@ -964,7 +964,9 @@ uzi version
   the same claim, attempting session resume; a confirmed refusal restarts once in a fresh
   session with a lineage notice only when the prompt can be rebuilt (session
   born in this execution, empty owner follow-up history, no other earlier owner
-  or worker text other than the same text riding the refused turn again, and no
+  or worker text other than the same text riding the refused turn again (never a
+  park answer, an owner-answered completion rework, a planning clarification
+  answer or plan-missing guidance), and no
   interrupted-work note that reached an earlier turn or is missing from the
   refused turn); on a planning-model run the fresh
   session passes the planning settings check first. Otherwise

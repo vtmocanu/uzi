@@ -872,9 +872,10 @@ resuming the same session (if the CLI cannot find its saved transcript, for
 example because the switch landed before it was written, one fresh session in the
 same directory, with a notice, only when its prompt can be rebuilt: the session
 was born in this execution, the owner follow-up history was read and is empty,
-and no other owner or worker text was delivered earlier other than the same
-text riding the refused turn again, or an interrupted-work note that reached an
-earlier turn or is missing from the refused turn; on a planning-model run the fresh session first passes the planning
+no other owner or worker text was delivered earlier (only the same text riding
+the refused turn again is allowed; see `docs/worker-model.md` for the
+exceptions), and no interrupted-work note reached an earlier turn or is missing
+from the refused turn; on a planning-model run the fresh session first passes the planning
 settings check. Otherwise the original failure or the planning-model hold, with
 no fresh query). A legacy Claude worker without the capability still crosses an actual claim
 boundary: it releases the claim (`claim_released_at` fence) and the next claim

@@ -308,7 +308,7 @@ rebuilt without the lost session (the session started in this execution of the
 run, the run's earlier owner follow-up history was read successfully and is
 empty, no other owner or worker text was delivered earlier in the run's current
 execution: a follow-up, an answer to the agent's question other than a park answer, steering, a
-completion rework or revision feedback may ride the refused turn again, but a
+completion rework not answered by the owner, or revision feedback may ride the refused turn again, but a
 planning clarification answer or plan-missing guidance given in this execution
 always prevents the restart, and no interrupted-work note from a previous attempt, the
 interrupted-snapshot or interrupted-calls note, reached an earlier turn or is

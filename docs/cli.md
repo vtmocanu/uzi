@@ -4755,7 +4755,7 @@ A run's raw `status` (in `run get --json`, `run list --json` and
   follow-up history was read successfully and is empty, no other follow-up,
   answer or guidance was delivered earlier in this run's current execution
   other than a follow-up, answer to the agent's question (not a park answer), steering, completion
-  rework or revision feedback riding the refused turn again (a planning
+  rework not answered by the owner, or revision feedback riding the refused turn again (a planning
   clarification answer or plan-missing guidance given in this execution always
   prevents the restart), and no interrupted-work note from a previous attempt reached an earlier turn or is
   missing from the refused turn);

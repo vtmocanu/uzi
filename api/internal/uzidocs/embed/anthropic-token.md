@@ -363,7 +363,7 @@ regardless of the worker.
   earlier owner follow-up history was read successfully and is empty, no other
   follow-up, answer or guidance was delivered earlier in this run's current
   execution (a follow-up, an answer to the agent's question other than a park answer, steering, a
-  completion rework or revision feedback may ride the refused turn again; a
+  completion rework not answered by the owner, or revision feedback may ride the refused turn again; a
   planning clarification answer or plan-missing guidance given in this
   execution always prevents the restart), and no
   note about interrupted work from a previous attempt (the
