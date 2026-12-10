@@ -11,7 +11,7 @@ A user can set an optional Claude **planning model** and **planning effort**. Fo
 - **Switch only at plan approval.** The pair is bound to the executor phase, not to a latch: a re-plan on a later claim uses the planning pair again with no special case (PRD D2).
 - **The pair is fixed per claim.** Both pairs resolve when a worker claims the run and nothing is re-read at approval; a new claim re-resolves (D4). A model chosen at run start or pinned by a schedule, and an effort chosen at run start, independently win in both phases (D5).
 - **Same-conversation evidence (D1).** Q-spike showed that resuming the plan session with another model and effort works on the pinned SDK/CLI: switch, reclaim and switch back all completed with the history intact. This is provider and runtime compatibility evidence. It does not establish that a switch took effect.
-- **Never implement on the planning pair.** An unverifiable switch holds the run; it does not continue on the planning model, fall back to a fresh conversation, or substitute a value (D8, D9).
+- **Never implement on the planning pair.** An unverifiable switch holds the run; it does not continue on the planning model, fall back to a fresh conversation, or substitute a value (D8, D9). One narrow exception, approved 2026-12-10 (#5065): a confirmed refusal of an unsaved session after an in-place credential switch is no verdict, and its one fresh session must itself pass this barrier; see the amendment below.
 - **A settings barrier guards the switch (D18).** Before the first turn after approval the worker withholds the prompt and reads the runtime's applied model and effort (`getSettings`). The prompt is released only on a match with an expectation uzi derives itself.
 
 The original Claude decisions below remain in force; the Codex integration is
@@ -74,7 +74,7 @@ Deploy the API before relying on the capability. A worker deployed first against
 
 Approved by the owner, 2026-12-10, #5065. This records one narrow exception to the hold and nothing else.
 
-An in-place credential switch ([ADR-4201](4201-in-place-credential-switch.md)) restarts the run's session with `--resume`. If the switch lands before the CLI has saved that session's transcript, the CLI refuses the resume locally and the resumed plan turn's pre-prompt `getSettings` check is rejected, which used to park the run on `phase_switch_unavailable`. On the first resumed turn after an applied switch, the worker now treats a confirmed refusal as no verdict instead of an unverified switch:
+An in-place credential switch ([ADR-4201](4201-in-place-credential-switch.md)) restarts the run's session with `--resume`. If the switch lands before the CLI has saved that session's transcript, the CLI refuses the resume locally and the resumed turn's pre-prompt `getSettings` check is rejected (in practice the plan turn's; the first implement turn after a switch is covered the same way), which used to park the run on `phase_switch_unavailable`. On the first resumed turn after an applied switch, the worker now treats a confirmed refusal as no verdict instead of an unverified switch:
 
 - **C1.** The refused query never receives a prompt. With the prompt still withheld, the worker reads the query's first frame, bounded at 5 s and abort-safe.
 - **C2.** The run gets exactly one fresh session, and that session's model and effort are verified independently, by the same barrier, before its prompt is released.

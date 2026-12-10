@@ -298,10 +298,10 @@ the run." **Resume** retries on a new claim, which verifies again; **Cancel**
 ends the run. See [Pausing and resuming a run](./run-pause.md#held-when-the-planning-to-implementation-switch-cannot-be-verified)
 and [the CLI reference](./cli.md#waiting-for-a-state-uzi-run-wait).
 
-One narrow exception: if an in-place token switch lands before the run's
+One narrow Claude exception: if an in-place token switch lands before the run's
 session was saved, the resumed turn is refused before any model call
 (see [Where you can pick it](./anthropic-token.md#where-you-can-pick-it)). When uzi confirms that
-refusal, the refused turn never gets your prompt, the run starts exactly one
+refusal, the refused turn never gets the agent's prompt, the run starts exactly one
 fresh session, and that session's model and effort are verified the same way
 before it gets the prompt. If the refusal cannot be confirmed, or the fresh
 session fails verification, the run holds as above.
