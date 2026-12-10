@@ -361,7 +361,9 @@ regardless of the worker.
   when the prompt can be rebuilt without the lost session: the session started
   in this execution of the run (not inherited from an earlier claim) and no
   follow-up, answer or guidance was delivered earlier in this run's current
-  execution. With a separate planning
+  execution, and no note about interrupted work from a previous attempt (the
+  interrupted-snapshot or interrupted-calls note) was delivered on an earlier
+  turn of this execution. With a separate planning
   model, that fresh session must first pass the planning settings check. When
   the prompt cannot be rebuilt, no fresh session starts: the run is held if
   the refusal hit the planning settings check

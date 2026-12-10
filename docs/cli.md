@@ -4752,7 +4752,9 @@ A run's raw `status` (in `run get --json`, `run list --json` and
   in a fresh session in the same directory with a `resume_lineage_break` notice,
   reason `credential_switch_resume_refused`, when its prompt can be rebuilt
   (the session started in this execution of the run and no earlier follow-up,
-  answer or guidance was delivered earlier in this run's current execution);
+  answer or guidance was delivered earlier in this run's current execution, and
+  no interrupted-work note from a previous attempt was delivered on an earlier
+  turn of it);
   with a separate planning model, that fresh
   session must pass the planning settings check first. Otherwise no fresh
   session starts: the run is held when the refusal hit the planning settings
