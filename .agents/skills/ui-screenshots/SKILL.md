@@ -83,8 +83,8 @@ page, arrange the panel (scroll/expand) *after* the theme is applied, per theme.
 
 ## Hiding, blurring, anchors
 
-- `hide` (manifest): exact heading texts whose own card is removed before capture (the plan-gate shot hides `Plan cross-check`). The page DOM is saved beside the PNG as `<slug>-<theme>.dom.html` to fix a wrong hide offline.
-- `--blur a,b` blurs only the matched text; `--blur-item a,b` blurs the whole li/tr/article. Blurred text is exempt from the leak scan. Values go on the command line, never in `shots.json` (it is public).
+- `hide` (manifest): exact heading texts whose own card is removed before capture (the plan-gate shot hides `Plan cross-check`). `UZI_SHOTS_DUMP_DOM=1` saves the redacted page as an owner-only `<slug>-<theme>.dom.html.private` to fix a wrong hide offline; never publish it.
+- `--blur a,b` overwrites only the matched text with dots, then blurs it; `--blur-item a,b` does that to the whole li/tr/article. The text leaves the DOM, so the leak scan needs no exemption, and a scan that cannot read the page skips the shot. Values go on the command line, never in `shots.json` (it is public).
 - Demo mode does not mask repo names, and admin pages show other users' runs and working-dir paths (`github.com+<owner>+…`): read every shot and `--blur` what is not public.
 - A `panel` anchor that finds a huge card means the UI moved: re-point it (milestones now anchors on `reported complete`).
 - `plan-gate-fixture.sh` creates a billed run, cancels it, and discards its own recovery hold (a cancelled run's hold counts against the worker's capacity). `GATE_WAIT` (default 900 s) bounds the wait for the gate.

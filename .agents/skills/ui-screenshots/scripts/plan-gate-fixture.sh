@@ -77,12 +77,20 @@ cleanup() {
   # A cancelled run leaves a recovery hold that counts against the worker's capacity.
   # This fixture never commits (plan-only, sleep milestones), so its OWN run's holds
   # hold nothing worth keeping: wait for them to appear, then discard each by exact id.
+  # Every step here is guarded with `|| true` / `if`, so a failed read cannot abort the
+  # trap under `set -e` before the issue is closed and the lock released.
   if [ -n "$RUN_ID" ]; then
+    HOLDS=""; READ_OK=0
     for _ in $(seq 1 24); do
-      HOLDS="$(uzi run recovery "$RUN_ID" 2>/dev/null | awk '$1 ~ /^[0-9a-f-]{36}$/ && / open / {print $1}')"
-      [ -n "$HOLDS" ] && break
+      if JSON="$(uzi run recovery "$RUN_ID" --json 2>/dev/null)" &&
+         HOLDS="$(jq -r --arg r "$RUN_ID" '.[] | select(.run_id == $r and .state == "open") | .id
+                   | select(test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"))' <<<"$JSON" 2>/dev/null)"; then
+        READ_OK=1
+        [ -n "$HOLDS" ] && break
+      fi
       sleep 5
     done
+    [ "$READ_OK" = 1 ] || echo "could not read recovery holds for $RUN_ID: check \`uzi run recovery $RUN_ID\` by hand" >&2
     for h in $HOLDS; do
       uzi run discard "$RUN_ID" --hold "$h" --yes >/dev/null 2>&1 && echo "discarded fixture hold $h" || echo "could not discard hold $h on $RUN_ID: discard it by hand" >&2
     done

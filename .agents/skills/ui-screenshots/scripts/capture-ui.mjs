@@ -25,8 +25,10 @@
 //                      in place before the shot (just the matched text)
 //     --blur-item <list>  like --blur, but blurs the whole list item
 //                      (li/tr/article, else parent) holding the match.
-//                      Blurred text is excluded from the leak scan. Keep blur
-//                      values on the command line, never in shots.json
+//                      Matched text is overwritten with dots in the page
+//                      before the shot, so the leak scan never needs an
+//                      exemption. Keep blur values on the command line,
+//                      never in shots.json
 //     --port <n>       CDP port (default 9222)
 //     --no-branding    skip the branding vanilla-flip/restore
 //     --keep-open      leave the CDP connection open at the end
@@ -140,17 +142,6 @@ function leakScan(slug, theme, text) {
   return hits;
 }
 
-// Text the shot shows legibly: rendered text nodes outside [data-uzi-blur].
-const visibleText = (root) => root.evaluate((r) => {
-  const out = []; const tw = document.createTreeWalker(r, NodeFilter.SHOW_TEXT); let t;
-  while ((t = tw.nextNode())) {
-    const e = t.parentElement;
-    if (!e || e.closest("[data-uzi-blur]") || !e.checkVisibility()) continue;
-    out.push(t.data);
-  }
-  return out.join(" ");
-});
-
 const flags = [];
 async function shoot(shot, theme) {
   const vp = M.viewports[shot.viewport];
@@ -190,6 +181,10 @@ async function shoot(shot, theme) {
         if (!t.parentElement || t.parentElement.closest("[data-uzi-blur]")) continue;
         if (items.some((k) => d.includes(k))) {
           const el = t.parentElement.closest("li, tr, article") || t.parentElement;
+          // Redact, not just blur: every text node in the item becomes dots, so the
+          // value is gone from the DOM the leak scan reads, not merely painted over.
+          const iw = document.createTreeWalker(el, NodeFilter.SHOW_TEXT); let x;
+          while ((x = iw.nextNode())) x.data = x.data.replace(/\S/g, "•");
           el.setAttribute("data-uzi-blur", ""); el.style.filter = "blur(7px)"; n++; continue;
         }
         // wrap each token occurrence in a blurred span (split the text node in place)
@@ -202,6 +197,7 @@ async function shoot(shot, theme) {
           const mid = node.splitText(at); const rest = mid.splitText(len);
           const span = document.createElement("span");
           span.setAttribute("data-uzi-blur", ""); span.style.filter = "blur(5px)"; span.style.display = "inline-block";
+          mid.data = "•".repeat(len); // redact, then blur for looks
           mid.parentNode.replaceChild(span, mid); span.appendChild(mid); n++;
           node = rest;
         }
@@ -223,10 +219,6 @@ async function shoot(shot, theme) {
 
   // manifest "hide": headings whose nearest card is removed from the shot (e.g. a
   // cross-check card that would dominate the plan-gate panel). Missing = no-op.
-  if (shot.hide?.length) {
-    // Kept beside the PNG so a wrong hide can be fixed offline, without re-creating the state.
-    writeFileSync(join(STAGE, `${shot.slug}-${theme}.dom.html`), await page.content());
-  }
   for (const h of shot.hide || []) {
     const n = await page.evaluate(({ h, panel }) => {
       // Hide the heading's own card: its nearest rounded/bordered ancestor (else its parent),
@@ -245,6 +237,13 @@ async function shoot(shot, theme) {
       return n;
     }, { h, panel: shot.panel || "" });
     console.log(`  hid ${n} '${h}' card(s) on ${shot.slug}-${theme}`);
+  }
+  if (process.env.UZI_SHOTS_DUMP_DOM === "1") {
+    // Opt-in diagnostic for fixing a wrong hide offline. Written after blur/hide, owner-only:
+    // it is the whole authenticated page and must never be published.
+    const dom = join(STAGE, `${shot.slug}-${theme}.dom.html.private`);
+    writeFileSync(dom, await page.content(), { mode: 0o600 });
+    console.log(`  DOM dump (private, do not publish): ${dom}`);
   }
 
   const file = join(STAGE, `${shot.slug}-${theme}.png`);
@@ -277,7 +276,14 @@ async function shoot(shot, theme) {
     const card = anchor.locator('xpath=ancestor-or-self::div[contains(@class,"rounded-xl") and (contains(@class,"border-edge") or contains(@class,"border-warn"))][1]');
     await card.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
     await page.waitForTimeout(400);
-    const cardText = await visibleText(card).catch(() => "");
+    let cardText;
+    try { cardText = await card.innerText({ timeout: 4000 }); }
+    catch (e) {
+      // Fail closed: no scan, no capture.
+      console.log(`  ⚠ ${shot.slug}-${theme}: leak scan could not read panel '${shot.panel}' (${e.message.split("\n")[0]}) — skip`);
+      flags.push(`${shot.slug}-${theme}: leak scan unreadable`);
+      return;
+    }
     const hits = leakScan(shot.slug, theme, cardText);
     const buf = await card.screenshot({ type: "png" }).catch(() => null);
     if (!buf) {
@@ -291,7 +297,7 @@ async function shoot(shot, theme) {
     return;
   }
 
-  const pageText = await visibleText(page.locator("body"));
+  const pageText = await page.evaluate(() => document.body.innerText); // throws = no capture
   const hits = leakScan(shot.slug, theme, pageText);
   const shotData = await cdp.send("Page.captureScreenshot", { format: "png", clip: { x: 0, y: 0, width: vp.width, height: vp.height, scale: 1 }, captureBeyondViewport: false });
   writeFileSync(file, Buffer.from(shotData.data, "base64"));

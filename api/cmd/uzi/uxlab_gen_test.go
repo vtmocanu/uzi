@@ -1131,7 +1131,7 @@ func crewAutofoldMsgs(now time.Time) []apitypes.MessageDTO {
 		msgDTO(8, "tool_use", "reviewer", "toolu_rev01gggg", "Review the backoff diff", "`Read`", now.Add(-90*time.Second)),
 		msgDTO(9, "tool_use", "auditor", "toolu_aud01hhhh", "Audit the trust boundary", "`Grep`", now.Add(-80*time.Second)),
 		msgDTO(10, "tool_use", "documenter", "toolu_doc01iiii", "Update the scheduler docs", "`Edit`", now.Add(-30*time.Second)),
-		// A lead usage frame so the crew rail's inline context-window meter (#565) shows on the
+		// A lead text frame carrying a context reading so the crew rail's inline context-window meter (#565) shows on the
 		// lead lane, matching detail-running. Placed last: addFrame appends in ascending seq.
 		leadTextCtxMsg(11, "Crew dispatched; waiting on the regression sweep.", 124000, 200000, 62, now.Add(-20*time.Second)),
 	}

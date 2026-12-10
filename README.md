@@ -131,7 +131,7 @@ Nothing about a run is a black box. A per-agent activity feed shows what each ro
   <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/readme/activity-dark.png">
       <img src=".github/readme/activity-light.png" width="760"
-           alt="The run activity feed grouped by agent: lead, worker, reviewer, coder, and tester, each with its current step and milestone">
+           alt="The run activity feed grouped by agent (lead, worker, reviewer, coder, and tester) with each agent's recent activity">
     </picture>
 </p>
 
