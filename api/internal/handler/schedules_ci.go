@@ -1,11 +1,13 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"unicode/utf8"
 
@@ -29,7 +31,7 @@ const (
 	ciEpisodeCursorMaxBytes = 200
 )
 
-// scheduleConfigLock is the transaction a ci_watch config edit runs in. q is bound to
+// scheduleConfigLock is the transaction that serializes schedule configuration edits. q is bound to
 // the transaction; the schedule row lock is held from lockScheduleForConfig until
 // commit or rollback.
 type scheduleConfigLock struct {
@@ -50,11 +52,11 @@ func (l *scheduleConfigLock) commit(ctx context.Context) error {
 	return l.tx.Commit(ctx)
 }
 
-// lockScheduleForConfig opens a transaction and takes LockRunScheduleForUser, the same
-// owner-scoped row lock every ci_watch fire transition takes, as its FIRST statement.
+// lockScheduleForConfig takes any affected repository locks first, then the
+// owner-scoped schedule row lock shared with dispatch.
 // It returns the locked row. On failure it has written the HTTP error (404 for an
 // absent or foreign schedule) and returns ok=false.
-func (h *Handler) lockScheduleForConfig(w http.ResponseWriter, ctx context.Context, userID, id uuid.UUID) (*scheduleConfigLock, store.RunSchedule, bool) {
+func (h *Handler) lockScheduleForConfig(w http.ResponseWriter, ctx context.Context, userID, id uuid.UUID, repos ...uuid.UUID) (*scheduleConfigLock, store.RunSchedule, bool) {
 	if h.pool == nil {
 		slog.Error("lock schedule for config: no pool", "schedule", id.String())
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
@@ -67,6 +69,38 @@ func (h *Handler) lockScheduleForConfig(w http.ResponseWriter, ctx context.Conte
 		return nil, store.RunSchedule{}, false
 	}
 	lock := &scheduleConfigLock{tx: tx, q: h.q.WithTx(tx)}
+	// Token deletion locks the secret first and can cascade to its schedules.
+	// Take the shared owner mutation fence before locking repos or schedules
+	// that might be updated or copied with the stored credential foreign key.
+	if err := store.LockSecretMutationShared(ctx, tx, userID); err != nil {
+		lock.rollback()
+		slog.Error("lock schedule for config: credential fence", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal error")
+		return nil, store.RunSchedule{}, false
+	}
+	slices.SortFunc(repos, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
+	for _, repoID := range slices.Compact(repos) {
+		if _, err := lock.q.GetRepoForUser(ctx, store.GetRepoForUserParams{ID: repoID, UserID: userID}); err != nil {
+			lock.rollback()
+			if errors.Is(err, pgx.ErrNoRows) {
+				httpx.Error(w, http.StatusNotFound, "repo not found")
+			} else {
+				slog.Error("lock schedule for config: repository ownership", "error", err)
+				httpx.Error(w, http.StatusInternalServerError, "internal error")
+			}
+			return nil, store.RunSchedule{}, false
+		}
+		if _, err := lock.q.LockRepoForCIWatch(ctx, repoID); err != nil {
+			lock.rollback()
+			if errors.Is(err, pgx.ErrNoRows) {
+				httpx.Error(w, http.StatusNotFound, "repo not found")
+			} else {
+				slog.Error("lock schedule for config: repository lock", "error", err)
+				httpx.Error(w, http.StatusInternalServerError, "internal error")
+			}
+			return nil, store.RunSchedule{}, false
+		}
+	}
 	row, err := lock.q.LockRunScheduleForUser(ctx, store.LockRunScheduleForUserParams{ID: id, UserID: userID})
 	if err != nil {
 		lock.rollback()

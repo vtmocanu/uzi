@@ -38,6 +38,29 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
+it("previews contextual candidates and records a named provider on the created issue run", async () => {
+  const api = await load();
+  const { repos } = await api.listRepos();
+  const { board } = await api.getBoard(repos[0].id);
+  const issue = board.cards.find((card) => !card.closed && !card.latest_run);
+  expect(issue).toBeDefined();
+  const request = { repo_id: board.repo_id, issue_iid: issue!.iid, harness: null, credential_override: null };
+  const gateway = { id: "prov-gateway", name: "team-gateway", engine: "claude" };
+  expect((await api.previewStartSettings(request)).provider_candidates).toEqual([gateway]);
+  const start = { provider: gateway.id, model: "sonnet" };
+  await expect(api.previewStartSettings({ ...request, ...start })).resolves.toMatchObject({
+    provider: gateway, refusal: null, worker_model: { resolved_model: "sonnet" },
+  });
+  const { run } = await api.createRun(request.repo_id, request.issue_iid, start);
+  expect(run).toMatchObject({
+    harness: "claude", provider_choice: "named", provider_id: gateway.id, provider_name: gateway.name,
+  });
+  await api.setProviderKeyEnabled(gateway.id, false);
+  await expect(api.previewStartSettings({ ...request, ...start })).resolves.toMatchObject({
+    provider_candidates: [], refusal: "provider_not_found",
+  });
+});
+
 describe("mock claude provider source", () => {
   it("starts on Anthropic, selects a usable provider and reflects it in settings", async () => {
     const api = await load();

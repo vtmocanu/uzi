@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -65,11 +66,11 @@ func (r *onceRetryRuns) ack(iid int64) error {
 	return r.lostAck[iid]
 }
 
-func (r *onceRetryRuns) CreateScheduledAutopilotRun(ctx context.Context, user, repo uuid.UUID, iid int64, desc string, wait *bool, rework *bool, model *string, sub bool, cred *workersvc.CredentialOverride, h *workersvc.Harness, p *workersvc.OnceFireProgress) (store.Run, error) {
+func (r *onceRetryRuns) CreateScheduledAutopilotRun(ctx context.Context, user, repo uuid.UUID, iid int64, desc string, wait *bool, rework *bool, model *string, sub bool, cred *workersvc.CredentialOverride, h *workersvc.Harness, p *workersvc.OnceFireProgress, dispatch ...workersvc.ScheduleDispatch) (store.Run, error) {
 	if err := r.gate(iid, p); err != nil {
 		return store.Run{}, err
 	}
-	run, err := r.Service.CreateScheduledAutopilotRun(ctx, user, repo, iid, desc, wait, rework, model, sub, cred, h, p)
+	run, err := r.Service.CreateScheduledAutopilotRun(ctx, user, repo, iid, desc, wait, rework, model, sub, cred, h, p, dispatch...)
 	if err == nil {
 		if lost := r.ack(iid); lost != nil {
 			return store.Run{}, lost
@@ -456,7 +457,13 @@ func TestOnceFireRetry_E_RearmIsNewOccurrenceStaleWriterRefusedLiveDB(t *testing
 			t.Fatalf("a non-re-arm edit moved the epoch: %d -> %d", snap.FireEpoch, after.FireEpoch)
 		}
 		delete(fx.runs.busy, 97)
+		before := fx.row()
 		fx.fire(snap)
+		after := fx.row()
+		if fx.totalRuns() != 1 || string(after.LastFire) != string(before.LastFire) || after.DispatchRevision == snap.DispatchRevision {
+			t.Fatal("an old config snapshot started work or wrote an outcome after the edit")
+		}
+		fx.fire(after)
 		if fx.totalRuns() != 2 {
 			t.Fatalf("runs = %d, want 2: the edit must not restart the fire", fx.totalRuns())
 		}
@@ -479,9 +486,9 @@ func TestOnceFireRetry_E_RearmIsNewOccurrenceStaleWriterRefusedLiveDB(t *testing
 		if stale.Status != "active" || stale.LastFiredAt.Valid || string(stale.LastFire) != string(before.LastFire) || fx.totalRuns() != 1 {
 			t.Fatalf("stale fire changed the new occurrence: status=%q last_fire=%s runs=%d", stale.Status, stale.LastFire, fx.totalRuns())
 		}
-		fx.sched.writeOnceSweepSummary(fx.ctx, old, FireOutcome{Matched: 1, Skips: []Skip{{Reason: SkipCredentialDisabled}}}, onceSummaryComplete)
-		fx.sched.writeOnceSweepSummary(fx.ctx, old, FireOutcome{Matched: 1, Skips: []Skip{{Reason: SkipCredentialDisabled}}}, onceSummaryHeld)
-		fx.sched.writeOnceSweepSummary(fx.ctx, old, FireOutcome{Matched: 1, Skips: []Skip{{Reason: SkipConsumerGateBusy}}}, onceSummaryPartial)
+		fx.sched.writeOnceSummary(fx.ctx, old, FireOutcome{Matched: 1, Skips: []Skip{{Reason: SkipCredentialDisabled}}}, onceSummaryComplete)
+		fx.sched.writeOnceSummary(fx.ctx, old, FireOutcome{Matched: 1, Skips: []Skip{{Reason: SkipCredentialDisabled}}}, onceSummaryHeld)
+		fx.sched.writeOnceSummary(fx.ctx, old, FireOutcome{Matched: 1, Skips: []Skip{{Reason: SkipConsumerGateBusy}}}, onceSummaryPartial)
 		if again := fx.row(); again.Status != "active" || again.LastFiredAt.Valid || string(again.LastFire) != string(before.LastFire) {
 			t.Fatalf("a stale summary writer changed the row: status=%q last_fire=%s", again.Status, again.LastFire)
 		}
@@ -601,9 +608,13 @@ func TestOnceFireRetry_K_PartialVisibleNoRecentFiresDuplicationLiveDB(t *testing
 func TestOnceFireRetry_L_LostAckStartedOnceLiveDB(t *testing.T) {
 	fx := newOnceRetryFx(t, 2)
 	fx.issues(96, 97, 98)
-	fx.runs.lostAck[96] = errors.New("connection reset after commit")
+	fx.runs.lostAck[96] = fmt.Errorf("%w: connection reset after commit", workersvc.ErrScheduleAdmissionUncertain)
 	snap := fx.snapshot()
 	fx.fire(snap)
+	if fx.totalRuns() != 1 || fx.row().Status != "active" {
+		t.Fatal("an uncertain admission must leave the once sweep due for ledger recovery")
+	}
+	fx.fire(fx.row())
 	done := fx.row()
 	fx.wantFired(done)
 	rec := fx.lastFire(done)
@@ -624,11 +635,11 @@ func TestOnceFireRetry_N_StaleViewWriterKeepsLedgerStartsLiveDB(t *testing.T) {
 	fx.fire(snap) // 96 and 97 start, 98 busy: partial summary lists both
 	staleView := FireOutcome{Matched: 2, Started: []Started{{IssueIID: ptrI64(96), RunID: uuid.New(), Title: "candidate"}}, Skips: []Skip{{IssueIID: ptrI64(98), Reason: SkipConsumerGateBusy}}}
 	for _, mode := range []onceSummaryMode{onceSummaryPartial, onceSummaryHeld} {
-		fx.sched.writeOnceSweepSummary(fx.ctx, snap, staleView, mode)
+		fx.sched.writeOnceSummary(fx.ctx, snap, staleView, mode)
 		fx.wantStarted(fx.lastFire(fx.row()), 96, 97)
 	}
 	// The completion likewise: it lists 96 and 97 (with their ledger run ids), not the stale view.
-	fx.sched.writeOnceSweepSummary(fx.ctx, snap, staleView, onceSummaryComplete)
+	fx.sched.writeOnceSummary(fx.ctx, snap, staleView, onceSummaryComplete)
 	done := fx.row()
 	fx.wantFired(done)
 	fx.wantStarted(fx.lastFire(done), 96, 97)

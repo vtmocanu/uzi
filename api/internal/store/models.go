@@ -1899,6 +1899,7 @@ type Run struct {
 	CheckpointTipGenerationTip        pgtype.Text        `json:"checkpoint_tip_generation_tip"`
 	PublicationAuthHoldGeneration     pgtype.Int8        `json:"publication_auth_hold_generation"`
 	PlanExpiredAt                     pgtype.Timestamptz `json:"plan_expired_at"`
+	ProviderChoice                    pgtype.Text        `json:"provider_choice"`
 }
 
 type RunCompletionAttempt struct {
@@ -2287,6 +2288,9 @@ type RunSchedule struct {
 	CiWorkflows                []byte             `json:"ci_workflows"`
 	CiArtifacts                []byte             `json:"ci_artifacts"`
 	FireEpoch                  int64              `json:"fire_epoch"`
+	ProviderChoiceMode         pgtype.Text        `json:"provider_choice_mode"`
+	ProviderChoiceID           pgtype.UUID        `json:"provider_choice_id"`
+	DispatchRevision           int64              `json:"dispatch_revision"`
 }
 
 type RunTerminalContribution struct {

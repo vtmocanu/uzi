@@ -77,6 +77,13 @@ func (h *Handler) CloneSchedule(w http.ResponseWriter, r *http.Request) {
 		targetRepo = rid
 	}
 
+	lock, locked, ok := h.lockScheduleClone(w, r, user.ID, cur, targetRepo)
+	if !ok {
+		return
+	}
+	defer lock.rollback()
+	cur = locked
+
 	// The target/prompt columns: copied straight from the source for a user row, or lifted
 	// from the builtin catalog for a default row (the lock-lift described above).
 	issueIID := cur.IssueIid
@@ -122,7 +129,7 @@ func (h *Handler) CloneSchedule(w http.ResponseWriter, r *http.Request) {
 			cloneLabels = marshalLabels(job.Labels)
 		}
 	}
-	if status, msg := h.validateScheduleRemoval(r.Context(), apitypes.ScheduleRequest{Target: cur.Target, Timing: cur.Timing, Labels: scheduleLabelsToSlice(cloneLabels), RemoveLabelOnDispatch: &cur.RemoveLabelOnDispatch}, selector); status != 0 {
+	if status, msg := h.validateScheduleRemovalOn(r.Context(), lock.q, apitypes.ScheduleRequest{Target: cur.Target, Timing: cur.Timing, Labels: scheduleLabelsToSlice(cloneLabels), RemoveLabelOnDispatch: &cur.RemoveLabelOnDispatch}, selector); status != 0 {
 		httpx.Error(w, status, msg)
 		return
 	}
@@ -132,7 +139,7 @@ func (h *Handler) CloneSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s, err := h.q.CreateRunSchedule(r.Context(), store.CreateRunScheduleParams{
+	s, err := lock.q.CreateRunSchedule(r.Context(), store.CreateRunScheduleParams{
 		UserID:                user.ID,
 		RepoID:                targetRepo,
 		Target:                cur.Target,
@@ -160,7 +167,9 @@ func (h *Handler) CloneSchedule(w http.ResponseWriter, r *http.Request) {
 		// PRD #1429 M4a: carry the source row's harness pin onto the clone, mirroring the
 		// credential override below exactly — a default clone lifts prompt/labels/guidance
 		// from the catalog, but the harness pin is an owner run option, not catalog-owned.
-		Harness: cur.Harness,
+		Harness:            cur.Harness,
+		ProviderChoiceMode: cur.ProviderChoiceMode,
+		ProviderChoiceID:   cur.ProviderChoiceID,
 		// PRD #1247 M6: carry the source row's per-run credential override onto the clone
 		// (both a custom and a default clone), so a clone never silently drops a pinned/auto/
 		// default override the owner set. A default clone lifts prompt/labels/guidance from the
@@ -176,6 +185,12 @@ func (h *Handler) CloneSchedule(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	if err := lock.commit(r.Context()); err != nil {
+		slog.Error("clone run schedule: commit", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
 	httpx.JSON(w, http.StatusCreated, h.scheduleDTOWithLabel(r.Context(), s, h.repoPathFor(r.Context(), s)))
 }
 
@@ -200,19 +215,6 @@ func (h *Handler) AddScheduleRepo(w http.ResponseWriter, r *http.Request) {
 	cur, err := h.q.GetRunScheduleForUser(ctx, store.GetRunScheduleForUserParams{ID: id, UserID: user.ID})
 	if err != nil {
 		httpx.Error(w, http.StatusNotFound, "schedule not found")
-		return
-	}
-	if cur.Origin != "user" {
-		// A default-origin row's config is catalog-owned; clone it first to get an editable
-		// user row (mirrors ResetSchedule's 409 for an origin mismatch).
-		httpx.Error(w, http.StatusConflict, "only a custom schedule can add a repo; clone a default schedule first")
-		return
-	}
-	if cur.Target == "issue" {
-		// issue_iid is repo-relative, so copying it onto a sibling repo points at a
-		// different, unrelated issue (mirrors scheduleRepoChange's repoint rejection).
-		httpx.Error(w, http.StatusUnprocessableEntity,
-			"adding a repo to an issue-target schedule is not supported; issue numbers are repo-relative, so delete and recreate it against the new repo")
 		return
 	}
 
@@ -241,7 +243,27 @@ func (h *Handler) AddScheduleRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if status, msg := h.validateScheduleRemoval(r.Context(), apitypes.ScheduleRequest{Target: cur.Target, Timing: cur.Timing, Labels: scheduleLabelsToSlice(cur.Labels), RemoveLabelOnDispatch: &cur.RemoveLabelOnDispatch}, schedtmpl.SelectorLabel); status != 0 {
+	lock, locked, ok := h.lockScheduleClone(w, r, user.ID, cur, targetRepo)
+	if !ok {
+		return
+	}
+	defer lock.rollback()
+	cur = locked
+	if cur.Origin != "user" {
+		// A default-origin row's config is catalog-owned; clone it first to get an editable
+		// user row (mirrors ResetSchedule's 409 for an origin mismatch).
+		httpx.Error(w, http.StatusConflict, "only a custom schedule can add a repo; clone a default schedule first")
+		return
+	}
+	if cur.Target == "issue" {
+		// issue_iid is repo-relative, so copying it onto a sibling repo points at a
+		// different, unrelated issue (mirrors scheduleRepoChange's repoint rejection).
+		httpx.Error(w, http.StatusUnprocessableEntity,
+			"adding a repo to an issue-target schedule is not supported; issue numbers are repo-relative, so delete and recreate it against the new repo")
+		return
+	}
+
+	if status, msg := h.validateScheduleRemovalOn(r.Context(), lock.q, apitypes.ScheduleRequest{Target: cur.Target, Timing: cur.Timing, Labels: scheduleLabelsToSlice(cur.Labels), RemoveLabelOnDispatch: &cur.RemoveLabelOnDispatch}, schedtmpl.SelectorLabel); status != 0 {
 		httpx.Error(w, status, msg)
 		return
 	}
@@ -251,14 +273,7 @@ func (h *Handler) AddScheduleRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tx, err := h.pool.Begin(ctx)
-	if err != nil {
-		slog.Error("add schedule repo: begin", "error", err)
-		httpx.Error(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck // no-op after a successful Commit
-	qtx := h.q.WithTx(tx)
+	qtx := lock.q
 
 	// (a) Ensure the source carries a group id, race-safely (COALESCE under the row lock).
 	newGroup := pgtype.UUID{Bytes: uuid.New(), Valid: true}
@@ -307,7 +322,9 @@ func (h *Handler) AddScheduleRepo(w http.ResponseWriter, r *http.Request) {
 		SiblingGroupID:        group,
 		// PRD #1429 M4a: replicate the source's harness pin onto the new sibling, mirroring
 		// the credential override below (mirrors the clone above too).
-		Harness: cur.Harness,
+		Harness:            cur.Harness,
+		ProviderChoiceMode: cur.ProviderChoiceMode,
+		ProviderChoiceID:   cur.ProviderChoiceID,
 		// PRD #1247 M6: replicate the source's per-run credential override onto the new
 		// sibling, so add-repo never drops the override (mirrors the clone above).
 		CredentialOverrideMode:     cur.CredentialOverrideMode,
@@ -328,12 +345,27 @@ func (h *Handler) AddScheduleRepo(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := lock.commit(ctx); err != nil {
 		slog.Error("add schedule repo: commit", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
 	httpx.JSON(w, http.StatusCreated, h.scheduleDTOWithLabel(ctx, s, h.repoPathFor(ctx, s)))
+}
+
+// A clone or sibling copies one locked source snapshot. Take repo share
+// locks before the source schedule so repo deletion cannot deadlock the insert.
+func (h *Handler) lockScheduleClone(w http.ResponseWriter, r *http.Request, userID uuid.UUID, seen store.RunSchedule, targetRepo uuid.UUID) (*scheduleConfigLock, store.RunSchedule, bool) {
+	lock, locked, ok := h.lockScheduleForConfig(w, r.Context(), userID, seen.ID, seen.RepoID, targetRepo)
+	if !ok {
+		return nil, store.RunSchedule{}, false
+	}
+	if seen.RepoID != locked.RepoID {
+		lock.rollback()
+		httpx.Error(w, http.StatusConflict, "the schedule's repository changed; reload and retry")
+		return nil, store.RunSchedule{}, false
+	}
+	return lock, locked, true
 }
 
 // cloneNextFire recomputes the durable next_fire_at for a clone from the source's copied

@@ -148,6 +148,9 @@ func (s *Service) createRunResolved(ctx context.Context, userID uuid.UUID, expli
 		}, origins...)
 		return run, err
 	}
+	if len(origins) > 0 && origins[0].ProviderChoice.mode != "" {
+		return store.Run{}, errProviderCreateRequiresTx
+	}
 	if len(origins) > 0 && origins[0].CheckerLane {
 		if explicit == nil {
 			return store.Run{}, ErrProviderLaneUnsupported
@@ -216,6 +219,26 @@ func (s *Service) ResolveHarnessForUser(ctx context.Context, userID uuid.UUID, e
 // reads. Schedule edits holding a transaction must not acquire another pool connection.
 func (s *Service) ResolveHarnessForUserOn(ctx context.Context, q *store.Queries, userID uuid.UUID, explicit *Harness) (Harness, error) {
 	res, err := s.resolveRunHarnessQ(ctx, userID, explicit, q)
+	if err != nil {
+		return "", err
+	}
+	return res.Harness, nil
+}
+
+// ResolveVendorHarnessForUser is the scheduler's implicit vendor-only read.
+func (s *Service) ResolveVendorHarnessForUser(ctx context.Context, userID uuid.UUID, explicit *Harness) (Harness, error) {
+	q, ok := s.q.(harnessResolverStore)
+	if !ok {
+		return "", errHarnessStoreUnavailable
+	}
+	resolved, err := s.resolveRunHarnessMode(ctx, userID, explicit, q, true)
+	return resolved.Harness, err
+}
+
+// ResolveVendorHarnessForUserOn uses the caller's queries to resolve the
+// vendor-only harness without consulting account provider sources.
+func (s *Service) ResolveVendorHarnessForUserOn(ctx context.Context, q *store.Queries, userID uuid.UUID, explicit *Harness) (Harness, error) {
+	res, err := s.resolveRunHarnessMode(ctx, userID, explicit, q, true)
 	if err != nil {
 		return "", err
 	}

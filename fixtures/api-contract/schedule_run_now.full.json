@@ -26,6 +26,7 @@
   ],
   "skips": [
     {
+      "detail": "x",
       "issue_iid": 1,
       "title": "x",
       "reason": "x",

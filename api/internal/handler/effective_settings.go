@@ -592,13 +592,60 @@ func (h *Handler) PreviewStartSettings(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	dto, err := h.buildStartPreview(r.Context(), user.ID, explicit, override, req.Model, req.Effort)
+	var provider workersvc.IssueProviderPreview
+	if req.RepoID != nil || req.IssueIID != nil || req.Provider != nil {
+		if req.RepoID == nil || req.IssueIID == nil || *req.IssueIID <= 0 {
+			httpx.Error(w, http.StatusBadRequest, "repo_id and a positive issue_iid are required for an issue preview")
+			return
+		}
+		repoID, err := uuid.Parse(*req.RepoID)
+		if err != nil {
+			httpx.Error(w, http.StatusBadRequest, "repo_id must be a valid uuid")
+			return
+		}
+		provider, err = h.wsvc.PreviewIssueProviders(r.Context(), user.ID, repoID, *req.IssueIID, explicit, req.Provider, req.Model,
+			override != nil && override.Mode != workersvc.CredentialOverrideModeInherit)
+		if err != nil {
+			h.writeStartRunError(w, r, err)
+			return
+		}
+	}
+	dto, err := h.buildStartPreview(r.Context(), user.ID, explicit, override, req.Model, req.Effort, provider)
 	if err != nil {
 		slog.Error("start preview", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	if provider.Candidates != nil {
+		candidates := make([]apitypes.StartPreviewProviderDTO, 0, len(provider.Candidates))
+		for _, candidate := range provider.Candidates {
+			candidates = append(candidates, previewProviderDTO(candidate))
+		}
+		dto.ProviderCandidates = &candidates
+	}
 	httpx.JSON(w, http.StatusOK, dto)
+}
+
+func previewProviderDTO(p workersvc.IssueProviderCandidate) apitypes.StartPreviewProviderDTO {
+	return apitypes.StartPreviewProviderDTO{ID: p.ID.String(), Name: p.Name, Engine: string(p.Engine)}
+}
+
+func issueProviderPreviewRefusal(err error) refusal {
+	var unusable *workersvc.ProviderSourceUnusableError
+	var incompatible *workersvc.ModelIncompatibleError
+	switch {
+	case errors.As(err, &unusable):
+		return refusal{Token: refusalProviderSourceUnusable, Detail: unusable.Reason}
+	case errors.Is(err, workersvc.ErrProviderModelUnmapped):
+		return refusal{Token: reasonProviderModelUnmapped}
+	case errors.As(err, &incompatible):
+		return refusal{Token: refusalModelIncompatible}
+	case errors.Is(err, workersvc.ErrCredentialOverrideProviderSource):
+		return refusal{Token: refusalOverrideProviderSource}
+	default:
+		// The service returns only known, public refusal sentinels in this field.
+		return refusal{Token: err.Error()}
+	}
 }
 
 // buildStartPreview predicts the harness with the override in the creation context (any non-inherit
@@ -614,9 +661,22 @@ func (h *Handler) PreviewStartSettings(w http.ResponseWriter, r *http.Request) {
 // before any credential refusal (create fast-fails it before the credential checks); with a harness
 // the server decides, the credential refusals come first (create's in-transaction model check runs
 // after them).
-func (h *Handler) buildStartPreview(ctx context.Context, userID uuid.UUID, explicit *workersvc.Harness, ov *previewOverride, model, effort *string) (apitypes.StartPreviewDTO, error) {
+func (h *Handler) buildStartPreview(ctx context.Context, userID uuid.UUID, explicit *workersvc.Harness, ov *previewOverride, model, effort *string, provider workersvc.IssueProviderPreview) (apitypes.StartPreviewDTO, error) {
 	dto := apitypes.StartPreviewDTO{Version: apitypes.EffectiveSettingsVersion}
+	if provider.Refusal != nil {
+		dto.Refusal, dto.RefusalDetail = issueProviderPreviewRefusal(provider.Refusal).ptrs()
+		return dto, nil
+	}
+	if selected := provider.Selected; selected != nil {
+		dto.Harness = harnessValue(workersvc.HarnessPrediction{Harness: selected.Engine, Rule: workersvc.PredictRuleExplicit}, harnessSourceRunOverride)
+		p := previewProviderDTO(*selected)
+		dto.Provider = &p
+		cells, err := h.runOverrideCells(ctx, userID, selected.Engine, model, effort)
+		dto.WorkerModel, dto.WorkerEffort, dto.PlanPhase = cells.model, cells.effort, cells.plan
+		return dto, err
+	}
 	origin := workersvc.IssueStartOrigin()
+	origin.VendorOnly = provider.VendorOnly
 	origin.AnthropicOverride = ov != nil && ov.Mode != workersvc.CredentialOverrideModeInherit
 	origin.Model = model
 	modelFirst := explicit != nil && model != nil && !workersvc.RunOverrideModelHonorable(*explicit, *model)
@@ -641,7 +701,7 @@ func (h *Handler) buildStartPreview(ctx context.Context, userID uuid.UUID, expli
 	pred := out.pred
 	dto.Harness = harnessValue(pred, harnessSourceRunOverride)
 	if !pred.ChosenAtCreate {
-		cred, ref, err := h.previewCredential(ctx, userID, pred.Harness, pred.Credential, ov)
+		cred, ref, err := h.previewCredential(ctx, userID, pred.Harness, pred.Credential, ov, origin.VendorOnly)
 		if err != nil {
 			return dto, err
 		}
@@ -687,7 +747,7 @@ func (h *Handler) buildStartPreview(ctx context.Context, userID uuid.UUID, expli
 				(pred.Policy == workersvc.PredictPolicyOverflow && pred.Preferred == workersvc.HarnessClaude)) {
 			effective = nil
 		}
-		cred, ref, err := h.previewCredential(ctx, userID, hn, branch.pred.Credential, effective)
+		cred, ref, err := h.previewCredential(ctx, userID, hn, branch.pred.Credential, effective, origin.VendorOnly)
 		if err != nil {
 			return dto, err
 		}
@@ -788,11 +848,17 @@ func commonRefusal(rs []refusal) refusal {
 // run on the resolved harness) and returns the credential the run would use: the base credential
 // when no override applies, otherwise the one the override selects. A validator refusal is a
 // refusal; any other error fails the request.
-func (h *Handler) previewCredential(ctx context.Context, userID uuid.UUID, hn workersvc.Harness, base *workersvc.CredentialPrediction, ov *previewOverride) (*apitypes.CredentialDTO, refusal, error) {
+func (h *Handler) previewCredential(ctx context.Context, userID uuid.UUID, hn workersvc.Harness, base *workersvc.CredentialPrediction, ov *previewOverride, vendorOnly bool) (*apitypes.CredentialDTO, refusal, error) {
 	if ov == nil {
 		return credentialDTO(base), refusal{}, nil
 	}
-	resolved, err := h.wsvc.ResolveCredentialOverride(ctx, userID, runkind.Issue, string(hn), ov.Mode, ov.SecretID)
+	var resolved *workersvc.CredentialOverride
+	var err error
+	if vendorOnly {
+		resolved, err = h.wsvc.ResolveVendorIssueCredentialOverride(ctx, userID, hn, ov.Mode, ov.SecretID)
+	} else {
+		resolved, err = h.wsvc.ResolveCredentialOverride(ctx, userID, runkind.Issue, string(hn), ov.Mode, ov.SecretID)
+	}
 	if err != nil {
 		if r, ok := startRefusal(err); ok {
 			return nil, r, nil

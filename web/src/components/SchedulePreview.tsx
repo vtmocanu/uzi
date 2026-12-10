@@ -1,7 +1,6 @@
 // SchedulePreview (issue #3260): the read-only "if fired and claimed now" block of the schedule
-// modal. It only DISPLAYS what the server predicts (lib/useSchedulePreview.ts fetches,
-// lib/schedulePreview.ts builds the rows); it applies no precedence and never touches the save
-// button, so a loading or failed preview can never gate or break Save.
+// modal. The panel displays the server prediction independently of the provider picker's
+// eligibility checks.
 
 import { useId } from "react";
 import type { ScheduleSettingsPreviewRequest } from "../lib/apiTypes";
@@ -12,7 +11,7 @@ import type {
   SubagentsView,
   ValueRow,
 } from "../lib/schedulePreview";
-import { useSchedulePreview } from "../lib/useSchedulePreview";
+import { useSchedulePreview, type SchedulePreviewResult } from "../lib/useSchedulePreview";
 import { Alert } from "./ui";
 
 // The previewed harness, model and effort are all chosen in Settings → Models (PRD #3263).
@@ -140,6 +139,7 @@ function Rows({ view }: { view: SchedulePreviewView }) {
   const firstWithEffort = view.effort ? null : view.alternatives.find((b) => b.effort);
   return (
     <>
+      {view.provider && <Row label="Provider" value={view.provider} />}
       {h && (
         <Row label="Harness" value={h.chosenAtCreate ? "chosen when it fires" : h.value}>
           {[h.source, h.timing, notes].filter(Boolean).join(" · ")}
@@ -166,6 +166,13 @@ export function SchedulePreview({
   debounceMs?: number;
 }) {
   const result = useSchedulePreview(request, { debounceMs: debounceMs ?? DEFAULT_DEBOUNCE_MS });
+  return <SchedulePreviewPanel result={result} bothUsable={bothUsable} />;
+}
+
+export function SchedulePreviewPanel({ result, bothUsable }: {
+  result: SchedulePreviewResult;
+  bothUsable: boolean;
+}) {
   const headingId = useId();
   if (result.status === "idle") return null;
   const view = result.status === "ready" ? result.view : null;

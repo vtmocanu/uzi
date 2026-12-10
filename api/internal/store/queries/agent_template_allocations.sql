@@ -71,3 +71,29 @@ ON CONFLICT DO NOTHING;
 INSERT INTO agent_template_allocations (template_id, user_id, enabled)
 SELECT id, NULL, true FROM agent_templates WHERE name = @name AND scope <> 'user'
 ON CONFLICT DO NOTHING;
+
+-- name: CheckPreviewProviderTemplates :many
+-- Check the complete allocated roster in PostgreSQL and return one fact per
+-- candidate. Share the distinct role models across candidates without selecting prompts.
+WITH allocated AS MATERIALIZED (
+    SELECT DISTINCT btrim(t.model, sqlc.arg(whitespace)::text) AS model
+    FROM agent_templates t
+    LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = sqlc.arg(user_id)
+    LEFT JOIN agent_template_allocations g ON g.template_id = t.id AND g.user_id IS NULL
+    WHERE (t.scope IN ('builtin', 'global') OR (t.scope = 'user' AND t.user_id = sqlc.arg(user_id)))
+      AND t.model IS NOT NULL AND t.model <> ''
+      AND CASE WHEN uo.template_id IS NOT NULL THEN uo.enabled ELSE COALESCE(g.enabled, false) END
+      AND NOT (t.scope = 'user' AND EXISTS (
+          SELECT 1 FROM agent_templates s WHERE s.scope <> 'user' AND s.name = t.name
+      ))
+)
+SELECT candidate.id::uuid AS provider_id,
+    EXISTS (
+        SELECT 1 FROM allocated a
+        WHERE a.model <> ''
+          AND NOT CASE WHEN a.model = ANY(sqlc.arg(aliases)::text[])
+              THEN candidate.models ? a.model
+              ELSE EXISTS (SELECT 1 FROM jsonb_each(candidate.models) e WHERE e.value->>'model' = a.model)
+          END
+    )::boolean AS unmapped
+FROM jsonb_to_recordset(sqlc.arg(candidates)::jsonb) AS candidate(id uuid, models jsonb);

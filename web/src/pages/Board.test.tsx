@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { Board, IssueCard } from "./Board";
-import { api, ApiError, type Board as BoardData, type Card, type LatestRun } from "../lib/api";
+import { api, ApiError, type Board as BoardData, type Card, type LatestRun, type Run } from "../lib/api";
 import { useAuth } from "../auth/AuthContext";
 import type { StartPreview, StartPreviewRequest } from "../lib/apiTypes";
 import { RECORDED_EFFECTIVE_SCENARIOS } from "../mocks/data/effectiveSettings";
@@ -3376,7 +3376,7 @@ describe("Board — Run options dialog (PRD #3250 M2)", () => {
     expect(screen.queryByLabelText(/Anthropic token for #/)).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
 
-    fireEvent.click(screen.getAllByRole("button", { name: "Start run" })[0]);
+    fireEvent.click((await screen.findAllByRole("button", { name: "Start run" }))[0]);
     await waitFor(() => expect(mockApi.createRun).toHaveBeenCalled());
     // The object form, empty: runStartBody's defaults (the wire pin is startRun.wire.test.ts).
     expect(mockApi.createRun.mock.calls).toEqual([["repo-1", 1, {}]]);
@@ -3421,7 +3421,8 @@ describe("Board — Run options dialog (PRD #3250 M2)", () => {
     const effort = within(dialog).getByLabelText("Reasoning effort") as HTMLSelectElement;
     effort.focus();
     fireEvent.change(effort, { target: { value: "high" } });
-    const start = within(dialog).getByRole("button", { name: "Start run" });
+    const start = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Start run" });
+    await waitFor(() => expect(start.disabled).toBe(false));
     start.focus();
     expect(document.activeElement).toBe(start);
     fireEvent.click(start);
@@ -3446,7 +3447,9 @@ describe("Board — Run options dialog (PRD #3250 M2)", () => {
     renderBoard();
     const { dialog } = await openOptions();
     fireEvent.change(within(dialog).getByLabelText("Model"), { target: { value: "opus" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Start run" }));
+    const start = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Start run" });
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.click(start);
     await waitFor(() => expect(within(dialog).getByRole("alert").textContent).toBe(text));
     expect(screen.getByRole("dialog", { name: "Run options for #1" })).toBe(dialog);
     expect((within(dialog).getByLabelText("Model") as HTMLSelectElement).value).toBe("opus");
@@ -3613,16 +3616,17 @@ describe("Board — run-start preview (#3261)", () => {
   const posts = () => mockApi.previewStartSettings.mock.calls.length;
   const disclosures = () => screen.findAllByRole("button", { name: /If started now: Claude · opus · medium/ });
 
-  it("sends exactly one GET and one default POST on load, however many cards", async () => {
+  it("shares one GET and one default POST across eligible cards", async () => {
     renderBoard();
     expect(await disclosures()).toHaveLength(3);
     expect(gets()).toBe(1);
-    expect(posts()).toBe(1);
-    expect(mockApi.previewStartSettings.mock.calls[0][0]).toEqual({ harness: null, credential_override: null });
+    expect(mockApi.previewStartSettings.mock.calls.map(([request]) => request)).toEqual(
+      [{ harness: null, credential_override: null }],
+    );
     for (const b of await disclosures()) expect(b.getAttribute("aria-expanded")).toBe("false");
   });
 
-  it("each successful poll tick of the prerequisites sends one more GET and one more POST, never one per card", async () => {
+  it("each successful poll refreshes the shared settings and default preview once", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       renderBoard();
@@ -3652,21 +3656,25 @@ describe("Board — run-start preview (#3261)", () => {
   it("a response from before a refresh never renders once a newer generation applied", async () => {
     const first = deferred<StartPreview>();
     mockApi.previewStartSettings.mockReturnValueOnce(first.promise);
-    mockApi.createRun.mockRejectedValueOnce(new ApiError(500, "boom"));
-    renderBoard();
-    await screen.findByText("issue A");
-    await waitFor(() => expect(posts()).toBe(1));
-    expect((await screen.findAllByText("Resolving…")).length).toBeGreaterThan(0);
-    // The first generation is still pending when the prerequisites refresh again (a start settles).
-    fireEvent.click(screen.getAllByRole("button", { name: "Start run" })[0]);
-    await disclosures();
-    // The late first-generation answer (Codex) must not replace the current one.
-    await act(async () => {
-      first.resolve(named(0, "codex"));
-      await Promise.resolve();
-    });
-    expect(screen.queryByText(/If started now: Codex/)).toBeNull();
-    expect((await disclosures()).length).toBe(3);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      renderBoard();
+      await waitFor(() => expect(posts()).toBe(1));
+      const gated = screen.getAllByRole<HTMLButtonElement>("button", { name: "Start run (gated)" });
+      expect(gated).toHaveLength(3);
+      for (const button of gated) {
+        expect(button.disabled).toBe(true);
+        expect(button.title).toBe("Checking this start…");
+      }
+      await act(async () => vi.advanceTimersByTimeAsync(10_500));
+      await waitFor(() => expect([gets(), posts()]).toEqual([2, 2]));
+      await waitFor(() => expect(screen.getAllByRole("button", { name: /If started now: Claude/ })).toHaveLength(3));
+      await act(async () => first.resolve(named(0, "codex")));
+      expect(screen.queryByText(/If started now: Codex/)).toBeNull();
+      expect(screen.getAllByRole("button", { name: /If started now: Claude/ })).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("an account change drops the previous user's value and a late answer for them", async () => {
@@ -3730,7 +3738,7 @@ describe("Board — run-start preview (#3261)", () => {
         await vi.advanceTimersByTimeAsync(10_500);
       });
       await waitFor(() => expect(gets()).toBe(2));
-      await waitFor(() => expect(modelRow(panel).textContent).toBe("sonnet · built-in"));
+      await screen.findAllByRole("button", { name: /If started now: Claude · sonnet/ });
       panel = await openFirstPanel();
       expect(panel.textContent).not.toContain("opus");
       expect(modelRow(panel).textContent).toBe("sonnet · built-in");
@@ -3757,6 +3765,83 @@ describe("Board — run-start preview (#3261)", () => {
     expect(modelRow(panel).textContent).not.toContain("your choice");
   });
 
+  it("offers a candidate without vendor credentials and ignores a late preview for the previous draft", async () => {
+    const gateway = { id: "codex-gateway", name: "Team Gateway", engine: "codex" };
+    const refusal: StartPreview = {
+      version: 1, harness: null, credential: null, refusal: "no_usable_credential", refusal_detail: null,
+    };
+    const confirmed: StartPreview = {
+      ...named(0, "codex"), credential: null, provider: gateway, provider_candidates: [gateway],
+    };
+    const oldDraft = deferred<StartPreview>();
+    mockApi.listSecrets.mockResolvedValue({ secrets: [] });
+    mockApi.previewStartSettings.mockImplementation(async (request) => {
+      if (request.issue_iid !== 1) return { ...refusal, provider_candidates: [] };
+      if (!request.provider) return { ...refusal, provider_candidates: [gateway] };
+      if (!request.model) return oldDraft.promise;
+      return { ...refusal, refusal: "provider_model_unmapped", provider_candidates: [] };
+    });
+    renderBoard();
+
+    const options = await screen.findByRole<HTMLButtonElement>("button", { name: "Run options for #1" });
+    expect(options.disabled).toBe(false);
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "Start run (gated)" })).toHaveLength(3));
+    fireEvent.click(options);
+    const dialog = within(screen.getByRole("dialog"));
+    const provider = await dialog.findByLabelText<HTMLSelectElement>("Provider");
+    expect(Array.from(provider.options, (option) => option.value)).toEqual(["", "none", gateway.id]);
+    fireEvent.change(provider, { target: { value: gateway.id } });
+    expect(dialog.queryByLabelText("Harness")).toBeNull();
+    expect(dialog.queryByLabelText("Anthropic token")).toBeNull();
+    const model = dialog.getByLabelText<HTMLSelectElement>("Model");
+    expect(Array.from(model.options, (option) => option.value)).toContain("gpt-6-sol");
+    const start = dialog.getByRole<HTMLButtonElement>("button", { name: "Start run" });
+    expect(start.disabled).toBe(true);
+    await waitFor(() => expect(mockApi.previewStartSettings).toHaveBeenCalledWith({
+      repo_id: "repo-1", issue_iid: 1, harness: null, credential_override: null, provider: gateway.id,
+    }));
+    fireEvent.change(model, { target: { value: "gpt-6-sol" } });
+    await waitFor(() => expect(mockApi.previewStartSettings).toHaveBeenCalledWith({
+      repo_id: "repo-1", issue_iid: 1, harness: null, credential_override: null,
+      provider: gateway.id, model: "gpt-6-sol",
+    }));
+    await dialog.findAllByText("The model provider has no mapping for this model");
+    await act(async () => oldDraft.resolve(confirmed));
+    expect(start.disabled).toBe(true);
+    expect(start.getAttribute("aria-describedby")).toBeTruthy();
+    expect(dialog.getAllByText("The model provider has no mapping for this model").length).toBeGreaterThan(0);
+    fireEvent.click(start);
+    expect(mockApi.createRun).not.toHaveBeenCalled();
+
+    fireEvent.change(model, { target: { value: "inherit" } });
+    await waitFor(() => expect(start.disabled).toBe(false));
+    mockApi.createRun.mockResolvedValueOnce({ run: { id: "run-provider" } as Run });
+    fireEvent.click(start);
+    expect(mockApi.createRun).toHaveBeenCalledWith("repo-1", 1, { provider: gateway.id });
+  });
+
+  it("uses the current issue roster when a previous issue preview arrives late", async () => {
+    const claude = { id: "claude-gateway", name: "Claude Gateway", engine: "claude" };
+    const codex = { id: "codex-gateway", name: "Codex Gateway", engine: "codex" };
+    const previous = deferred<StartPreview>();
+    mockApi.previewStartSettings.mockImplementation(async ({ issue_iid }) => {
+      if (issue_iid === 1) return previous.promise;
+      if (issue_iid === 2) return { ...named(0, "claude"), provider_candidates: [codex] };
+      return named(0, "claude");
+    });
+    renderBoard();
+    fireEvent.click(await screen.findByRole("button", { name: "Run options for #1" }));
+    await waitFor(() => expect(mockApi.previewStartSettings).toHaveBeenCalledWith(
+      { repo_id: "repo-1", issue_iid: 1, harness: null, credential_override: null },
+    ));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Close" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Run options for #2" }));
+    const provider = await within(screen.getByRole("dialog")).findByLabelText<HTMLSelectElement>("Provider");
+    expect(Array.from(provider.options, (option) => option.value)).toEqual(["", "none", codex.id]);
+    await act(async () => previous.resolve({ ...named(0, "claude"), provider_candidates: [claude] }));
+    expect(Array.from(provider.options, (option) => option.value)).toEqual(["", "none", codex.id]);
+  });
+
   it("the Options dialog sends one deduplicated POST per distinct choice", async () => {
     renderBoard();
     await screen.findByText("issue A");
@@ -3777,7 +3862,7 @@ describe("Board — run-start preview (#3261)", () => {
     const text = "This repo has no PRD for issue 1.";
     mockApi.createRun.mockRejectedValueOnce(new ApiError(422, text));
     renderBoard();
-    expect((await screen.findAllByText("Preview unavailable; Start will validate your choices.")).length).toBe(3);
+    await waitFor(() => expect(screen.getAllByText("Preview unavailable; Start will validate your choices.")).toHaveLength(3));
     const start = screen.getAllByRole("button", { name: "Start run" })[0] as HTMLButtonElement;
     expect(start.disabled).toBe(false);
     fireEvent.click(start);

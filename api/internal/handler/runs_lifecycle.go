@@ -105,7 +105,8 @@ func (h *Handler) CreateRun(w http.ResponseWriter, r *http.Request) {
 		// PRD #1429 M2 (D2): the optional public harness selection, values claude|codex; absent ⇒
 		// implicit D11 resolution. An invalid enum is a 400. The web start dialog picker is M4a and
 		// the `uzi run create --harness` flag is M5; this handler accepts the field now.
-		Harness string `json:"harness"`
+		Harness  string  `json:"harness"`
+		Provider *string `json:"provider"`
 		// PRD #3250: the optional start-time model and reasoning effort. POINTERS so an absent
 		// key stays distinct from a present one; unlike every other surface the values are NOT
 		// trimmed (see validateRunStartOptions). Only this handler can produce a run_override.
@@ -197,7 +198,7 @@ func (h *Handler) CreateRun(w http.ResponseWriter, r *http.Request) {
 	// The forge GetIssue snapshot, the uzi-label eligibility gate and the description
 	// cap all live inside StartRunForUser (PRD #191 M1), shared with the Slack/web chat
 	// start-run card.
-	run, err := h.wsvc.StartRunForUser(r.Context(), user.ID, repo.ID, req.IssueIID, req.WaitOnLimit, req.MrReworkEnabled, req.Force, seed, requested, explicit, rawOverride, req.Model, req.Effort)
+	run, err := h.wsvc.StartRunForUser(r.Context(), user.ID, repo.ID, req.IssueIID, req.WaitOnLimit, req.MrReworkEnabled, req.Force, seed, requested, explicit, rawOverride, req.Model, req.Effort, req.Provider)
 	if err != nil {
 		h.writeStartRunError(w, r, err)
 		return
@@ -404,6 +405,20 @@ func (h *Handler) writeStartRunError(w http.ResponseWriter, r *http.Request, err
 		return // issue #4488: 503 + Retry-After (busy, retryable) or 409 (target run identity)
 	}
 	switch {
+	case errors.Is(err, workersvc.ErrIssueProviderNotFound):
+		httpx.ErrorReason(w, http.StatusNotFound, "provider not found", err.Error())
+	case errors.Is(err, workersvc.ErrIssueProviderAmbiguous):
+		httpx.ErrorReason(w, http.StatusConflict, "multiple visible providers have that name; use the provider UUID", err.Error())
+	case errors.Is(err, workersvc.ErrIssueProviderModeUnsupported):
+		httpx.ErrorReason(w, http.StatusConflict, "this provider uses an operator key", err.Error())
+	case errors.Is(err, workersvc.ErrIssueProviderTokenConflict):
+		httpx.ErrorReason(w, http.StatusConflict, "a vendor token cannot be used with a chosen provider", "credential_override_provider_source")
+	case errors.Is(err, workersvc.ErrIssueProviderHarnessConflict):
+		httpx.ErrorReason(w, http.StatusConflict, "the provider engine conflicts with the requested harness", err.Error())
+	case errors.Is(err, workersvc.ErrHarnessLabelInvalid):
+		httpx.ErrorReason(w, http.StatusConflict, "the issue has invalid or conflicting harness labels", err.Error())
+	case errors.Is(err, workersvc.ErrHarnessLabelConflict):
+		httpx.ErrorReason(w, http.StatusConflict, "the issue harness label conflicts with the provider engine", err.Error())
 	case errors.Is(err, workersvc.ErrContinuedIssueNotFound):
 		httpx.Error(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, workersvc.ErrContinuedIssueInvalid):

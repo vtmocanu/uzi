@@ -1430,6 +1430,49 @@ func (q *Queries) ListRunProviderNames(ctx context.Context, runIds []uuid.UUID) 
 	return items, nil
 }
 
+const listScheduleProviderNames = `-- name: ListScheduleProviderNames :many
+SELECT p.id, p.name
+FROM model_providers p
+WHERE p.credential_mode IS DISTINCT FROM 'operator_key'
+  AND (p.owner_user_id = $1::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+  AND EXISTS (
+      SELECT 1 FROM run_schedules s
+      WHERE s.user_id = $1::uuid AND s.provider_choice_id = p.id AND s.provider_choice_mode = 'named'
+        AND ($2::uuid IS NULL OR s.id = $2::uuid)
+  )
+`
+
+type ListScheduleProviderNamesParams struct {
+	UserID     uuid.UUID   `json:"user_id"`
+	ScheduleID pgtype.UUID `json:"schedule_id"`
+}
+
+type ListScheduleProviderNamesRow struct {
+	ID   uuid.UUID `json:"id"`
+	Name string    `json:"name"`
+}
+
+// Resolve names for the caller's saved selections without collecting deleted provider IDs.
+func (q *Queries) ListScheduleProviderNames(ctx context.Context, arg ListScheduleProviderNamesParams) ([]ListScheduleProviderNamesRow, error) {
+	rows, err := q.db.Query(ctx, listScheduleProviderNames, arg.UserID, arg.ScheduleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListScheduleProviderNamesRow{}
+	for rows.Next() {
+		var i ListScheduleProviderNamesRow
+		if err := rows.Scan(&i.ID, &i.Name); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSharedModelProvidersAdmin = `-- name: ListSharedModelProvidersAdmin :many
 SELECT p.id, p.name, p.engine, p.current_revision, p.retired_at, p.created_at,
        p.credential_mode, p.operator_all_users,

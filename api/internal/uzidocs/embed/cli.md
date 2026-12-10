@@ -148,7 +148,7 @@ uzi run wait <id> [--until <status,...>] [--interval <dur>] [--timeout <dur>] [-
 uzi run create --repo <id> --issue <iid> [--plan-file <path>]
                 [--agent-source own|repo] [--exclude-agents a,b]
                 [--planned-commit <sha>] [--require-base] [--force]
-                [--harness claude|codex]
+                [--harness claude|codex] [--provider <name|uuid>|none]
                 [--model <id>] [--effort low|medium|high|xhigh|max]
 uzi run approve <id> [--agent-source own|repo] [--exclude-agents a,b]
                 [--override-capabilities]
@@ -187,7 +187,7 @@ uzi schedule create --repo <id> [--repo <id> ...] (--issue <iid> | --sweep [--la
                     [--max-issues <n>] [--guidance <text>]
                     [--output mr|issues]
                     [--model <alias|id>] [--apply-model-to-agents[=false]]
-                    [--harness claude|codex]
+                    [--harness claude|codex] [--provider <name|uuid>|none]
 uzi schedule list | get <id> [--episodes-cursor <c>] | pause <id> | resume <id> | run-now <id> | delete <id>
 uzi schedule pause-all --until <when> | resume-all | pause-status
 uzi schedule edit <id> [--cron <expr> | --at <rfc3339>] [--tz <iana>]
@@ -197,7 +197,7 @@ uzi schedule edit <id> [--cron <expr> | --at <rfc3339>] [--tz <iana>]
                    [--max-issues <n> | --clear-max-issues]
                    [--output mr|issues|""]
                    [--model <alias|id>] [--apply-model-to-agents[=false]] [--repo <id>]
-                   [--harness claude|codex|""]
+                   [--harness claude|codex|""] [--provider <name|uuid>|none|""]
                    [--workflow <key|name> ... | --clear-workflows]   # ci_watch only
                    [--artifact <name|glob> ... | --clear-artifacts]  # ci_watch only
 uzi schedule catalog list
@@ -410,6 +410,20 @@ A few worth knowing:
   `POST /api/repos/{id}/runs`. `run get` shows the choice with the source
   "this run" (`--json`: `model_source` / `effort_source` `run_override`,
   `effort`).
+- **`run create --provider <name|uuid>|none` chooses the credential path for
+  one issue start.** Omit it for normal account source resolution. A named
+  gateway picks its engine and requires your own enabled key. It cannot
+  be combined with a vendor token override or a conflicting harness. Use
+  `none` to resolve vendor credentials even when an account provider source
+  is set. Both choices leave the account sources untouched. Inspect
+  `uzi run get <id> --json` for `provider_choice` (`named` or `none` for an
+  explicit choice) and the frozen `provider_id`, if bound. See
+  [Model providers](./providers.md#choose-a-provider-for-one-issue-run).
+
+  ```sh
+  uzi run create --repo "$REPO_ID" --issue 42 --provider code-gw
+  uzi run create --repo "$REPO_ID" --issue 43 --harness codex --provider none
+  ```
 - **`run create --force` re-runs an issue that already has an open MR.** By
   default, creating a run for an issue whose last completed run still owns an
   open MR is refused (a 409, exit 5) — re-running would spend budget building
@@ -760,6 +774,19 @@ A few worth knowing:
   is standalone (no group). An **`--issue` target cannot span repos** (the issue
   number is repo-relative), so `--repo A --repo B ... --issue N` is a usage error
   (exit 2) before any create; `--sweep` and `--prompt` targets group freely.
+  **`--provider <name|uuid>|none`** is available for `--issue` and `--sweep`.
+  Omit it on create to inherit your account sources, or on edit to keep the
+  saved choice. On edit, `--provider ""` restores account inheritance, while
+  `--provider none` saves vendor-only mode. `schedule get` shows the saved
+  choice on its `PROVIDER` row. See
+  [Choosing a provider for a schedule](./scheduling.md#choosing-a-provider-for-a-schedule).
+
+  ```sh
+  uzi schedule create --repo "$REPO_ID" --sweep --label uzi --cron '0 2 * * *' --provider code-gw
+  uzi schedule edit "$SCHEDULE_ID" --provider none
+  uzi schedule edit "$SCHEDULE_ID" --provider ""
+  ```
+
   **`--ci-watch`** is a fourth target, default-branch CI repair: it watches the repo's
   workflows (repeat `--workflow <key|name>` to select some; none watches every
   workflow in the listed window, the newest 100 executions, 50 on Forgejo) and `--prompt`
@@ -868,10 +895,11 @@ A few worth knowing:
   enable`: it `WARNING`s (to stderr) on any newly-set label missing on the
   schedule's repo, or creates it first with `--create-missing-labels`, and never
   blocks the edit (an edit that does not touch `--label` runs no guardrail). Any field you omit keeps its
-  stored value, and editing config revives a terminal schedule (its status
-  returns to active — a recurring one resumes, a fired one-shot needs a fresh
-  future `--at`) but does not un-pause a paused schedule, while `pause`/`resume`
-  flip firing without
+  stored value. A provider-only edit preserves the schedule's status and pending
+  fire time. Other edits can revive a terminal schedule. A recurring schedule
+  resumes at its next fire, and a fired one-shot needs a future `--at`. A paused
+  schedule stays paused after editing. The `pause` and `resume` commands change
+  whether it fires without
   deleting, `run-now` fires one immediately without disturbing its cadence,
   and `delete` removes it (run history is preserved). Once a schedule has fired,
   `schedule get` also prints a **Last fire** block below the config: a summary

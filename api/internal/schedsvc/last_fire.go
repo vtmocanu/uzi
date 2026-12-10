@@ -29,6 +29,7 @@ type lastFireStarted struct {
 // lastFireSkip is one candidate a fire considered but started nothing for, with its
 // typed reason (a SkipReason string, never free text).
 type lastFireSkip struct {
+	Detail   string `json:"detail,omitempty"`
 	IssueIID *int64 `json:"issue_iid"`
 	Title    string `json:"title"`
 	Reason   string `json:"reason"`  // a SkipReason string
@@ -81,6 +82,7 @@ func marshalLastFire(out FireOutcome, firedAt time.Time) ([]byte, error) {
 			IssueIID: s.IssueIID,
 			Title:    s.Title,
 			Reason:   string(s.Reason),
+			Detail:   s.Detail,
 			WebURL:   s.WebURL,
 		})
 	}

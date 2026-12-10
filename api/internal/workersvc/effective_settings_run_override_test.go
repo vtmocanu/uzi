@@ -2,9 +2,11 @@ package workersvc
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -65,5 +67,19 @@ func TestPredictRunOverrideLead(t *testing.T) {
 	pin := predictLead(t, &predictFake{poolFakeStore: &poolFakeStore{}, pins: pinRow(lanes)}, HarnessClaude, strp("sonnet"), false, false)
 	if pin.ModelSource != "schedule_pin" {
 		t.Errorf("PredictLead frozen model source = %q, want schedule_pin", pin.ModelSource)
+	}
+}
+
+type runOverrideLeadReadStore struct{ *predictFake }
+
+func (*runOverrideLeadReadStore) ListClaimAgentTemplates(context.Context, pgtype.UUID) ([]store.AgentTemplate, error) {
+	return nil, errors.New("lead-only preview must not read the subagent roster")
+}
+
+func TestPredictRunOverrideLeadSkipsRoster(t *testing.T) {
+	s := &Service{q: &runOverrideLeadReadStore{predictFake: &predictFake{poolFakeStore: &poolFakeStore{}}}}
+	got, err := s.PredictRunOverrideLead(context.Background(), uuid.New(), HarnessClaude, strp("sonnet"), nil)
+	if err != nil || got.Model != "sonnet" {
+		t.Fatalf("lead-only prediction = %+v, %v", got, err)
 	}
 }

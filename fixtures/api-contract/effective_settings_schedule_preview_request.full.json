@@ -1,4 +1,7 @@
 {
+  "provider": "x",
+  "repo_id": "x",
+  "issue_iid": 1,
   "schedule_id": "x",
   "target": "x",
   "harness": "x",

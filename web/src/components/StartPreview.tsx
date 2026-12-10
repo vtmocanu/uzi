@@ -1,8 +1,7 @@
 // StartPreview (issue #3261): the read-only "if started now" line shared by the board card,
 // the issue page, the Run options dialog and the chat start card. It only DISPLAYS what the
 // server predicts (lib/startPreviewStore.tsx fetches, lib/startPreview.ts builds the view);
-// it never applies precedence and never touches a Start button's state, so a loading or
-// failed preview can never gate or break Start.
+// issue start controls read the same prediction to decide whether to offer Start.
 //
 // Variants: `compact` (a quiet one-line disclosure, closed by default), `open` (the same
 // disclosure, open by default, headed "If it started now"), and `static` (no disclosure:
@@ -115,6 +114,7 @@ function Panel({
             <ValueRow label="Effort" v={view.effort} />
           </>
         )}
+        {view.provider && <Row label="Provider">{view.provider}</Row>}
         {view.credential && <Row label="Token">{view.credential}</Row>}
         {view.alternatives.map((b) => (
           <Row key={b.harness} label={capitalize(b.harness)}>
@@ -180,7 +180,9 @@ export function StartPreview({
   );
 
   if (result.status === "loading") return wrap(<p>{LOADING_TEXT}</p>);
-  if (result.status === "error" || !result.view) return wrap(<p>{ERROR_TEXT}</p>);
+  if (result.status === "error" || !result.view) {
+    return wrap(<p>{request?.provider != null ? "Preview unavailable." : ERROR_TEXT}</p>);
+  }
   const view = result.view;
 
   if (variant === "static") {

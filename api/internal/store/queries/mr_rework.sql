@@ -242,7 +242,7 @@ WHERE ledger.repo_id = @repo_id::uuid
 INSERT INTO runs (
     user_id, repo_id, kind, issue_title, issue_description,
     pipeline_ref, mr_iid, target_run_id, review_comments, auto_approve, wait_on_limit, required_capabilities, hinted_capabilities, ignored_inferred_capabilities, trigger_source, harness, plan_cross_check_required
-, code_cross_check_required, ci_config_guard, ci_config_paths, repo_agent_source_required, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
+, code_cross_check_required, ci_config_guard, ci_config_paths, repo_agent_source_required, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev, provider_choice)
 SELECT
     @user_id, @repo_id::uuid, 'mr_rework', @issue_title, @issue_description,
     @pipeline_ref, @mr_iid, @target_run_id, sqlc.narg('review_comments')::jsonb, true, @wait_on_limit,
@@ -258,7 +258,7 @@ SELECT
     (SELECT array_agg(DISTINCT x.p ORDER BY x.p) FROM (
         SELECT unnest(g.ci_config_paths) AS p FROM runs g WHERE g.repo_id = @repo_id::uuid AND g.ci_config_guard
           AND (g.id = @target_run_id OR g.branch = @pipeline_ref OR 'uzi/prompt-' || g.id::text = @pipeline_ref)
-    ) x), true, sqlc.narg('model_provider_id')::uuid, sqlc.narg('model_provider_revision')::int, sqlc.narg('model_provider_key_mode')::text, sqlc.narg('model_provider_key_secret_id')::uuid, sqlc.narg('model_provider_key_rev')::bigint
+    ) x), true, sqlc.narg('model_provider_id')::uuid, sqlc.narg('model_provider_revision')::int, sqlc.narg('model_provider_key_mode')::text, sqlc.narg('model_provider_key_secret_id')::uuid, sqlc.narg('model_provider_key_rev')::bigint, sqlc.narg('provider_choice')::text
 WHERE NOT EXISTS (
     SELECT 1 FROM runs
     WHERE repo_id = @repo_id::uuid
@@ -314,7 +314,7 @@ WITH led AS (
 INSERT INTO runs (
     user_id, repo_id, kind, issue_title, issue_description,
     pipeline_ref, mr_iid, target_run_id, review_comments, auto_approve, wait_on_limit, required_capabilities, hinted_capabilities, ignored_inferred_capabilities, trigger_source, harness, plan_cross_check_required
-, code_cross_check_required, ci_config_guard, ci_config_paths, repo_agent_source_required, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
+, code_cross_check_required, ci_config_guard, ci_config_paths, repo_agent_source_required, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev, provider_choice)
 SELECT
     @user_id, @repo_id::uuid, 'mr_rework', @issue_title, @issue_description,
     @pipeline_ref, @mr_iid, @target_run_id, sqlc.narg('review_comments')::jsonb, true, @wait_on_limit,
@@ -332,7 +332,7 @@ SELECT
     (SELECT array_agg(DISTINCT x.p ORDER BY x.p) FROM (
         SELECT unnest(g.ci_config_paths) AS p FROM runs g WHERE g.repo_id = @repo_id::uuid AND g.ci_config_guard
           AND (g.id = @target_run_id OR g.branch = @pipeline_ref OR 'uzi/prompt-' || g.id::text = @pipeline_ref)
-    ) x), true, sqlc.narg('model_provider_id')::uuid, sqlc.narg('model_provider_revision')::int, sqlc.narg('model_provider_key_mode')::text, sqlc.narg('model_provider_key_secret_id')::uuid, sqlc.narg('model_provider_key_rev')::bigint
+    ) x), true, sqlc.narg('model_provider_id')::uuid, sqlc.narg('model_provider_revision')::int, sqlc.narg('model_provider_key_mode')::text, sqlc.narg('model_provider_key_secret_id')::uuid, sqlc.narg('model_provider_key_rev')::bigint, sqlc.narg('provider_choice')::text
 WHERE NOT EXISTS (
     SELECT 1 FROM runs
     WHERE repo_id = @repo_id::uuid

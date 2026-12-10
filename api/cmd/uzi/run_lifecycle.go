@@ -20,7 +20,7 @@ func newRunCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	create := &cobra.Command{
 		Use:   "create",
 		Short: "Start a run on a repo's PRD issue",
-		Args:  cobra.NoArgs,
+		Args:  validateCreateProviderArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			repoID, _ := cmd.Flags().GetString("repo")
 			issue, _ := cmd.Flags().GetInt64("issue")
@@ -53,7 +53,13 @@ func newRunCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 				return err
 			}
 			force, _ := cmd.Flags().GetBool("force")
-			run, err := c.CreateRun(cmd.Context(), repoID, issue, waitOnLimitFlag(cmd), mrReworkFlag(cmd), force, seed, agentSource, credOverride, harness, model, effort)
+			waitOnLimit, rework := waitOnLimitFlag(cmd), mrReworkFlag(cmd)
+			var run uzicli.CreatedRunResult
+			if provider := modelProviderFlag(cmd); provider != nil {
+				run, err = c.CreateRunWithProvider(cmd.Context(), repoID, issue, waitOnLimit, rework, force, seed, agentSource, credOverride, harness, model, effort, provider)
+			} else {
+				run, err = c.CreateRun(cmd.Context(), repoID, issue, waitOnLimit, rework, force, seed, agentSource, credOverride, harness, model, effort)
+			}
 			if err != nil {
 				return err
 			}
@@ -102,6 +108,7 @@ func newRunCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	create.Flags().String("harness", "",
 		"which harness this run uses: claude or codex; omit to let the server resolve it "+
 			"(your effective default, D11)")
+	create.Flags().String("provider", "", "model provider name or UUID, or 'none' for vendor credentials only; omit to use the account selection")
 	// PRD #3250: the model and reasoning effort chosen for this run, frozen at create. Only
 	// sent when the flag was passed, verbatim; the server checks the model against the
 	// run's harness and refuses an incompatible pair.
@@ -112,6 +119,26 @@ func newRunCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 		"the reasoning effort this run uses: low, medium, high, xhigh or max; omit to use "+
 			"your Settings default")
 	return create
+}
+
+// validateCreateProviderArgs runs before the root hook can probe the server version.
+func validateCreateProviderArgs(cmd *cobra.Command, args []string) error {
+	if err := cobra.NoArgs(cmd, args); err != nil {
+		return err
+	}
+	if provider := modelProviderFlag(cmd); provider != nil && strings.TrimSpace(*provider) == "" {
+		return uzicli.Exitf(uzicli.ExitUsage, "--provider must be a non-blank provider name or UUID, or 'none'")
+	}
+	return nil
+}
+
+// modelProviderFlag leaves name and UUID resolution to the API.
+func modelProviderFlag(cmd *cobra.Command) *string {
+	if !cmd.Flags().Changed("provider") {
+		return nil
+	}
+	value, _ := cmd.Flags().GetString("provider")
+	return &value
 }
 
 // runStartEfforts is the closed --effort set, the same levels the server accepts at create.

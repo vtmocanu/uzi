@@ -59,6 +59,24 @@ describe("one-click Start run wire body", () => {
     expect(fetchMock.mock.calls.map(([, init]) => init?.body)).toEqual(['{"issue_iid":7}', '{"issue_iid":7,"force":true}']);
   });
 
+  it.each(["named", "none"] as const)("sends the %s provider choice again on the force retry", async (mode) => {
+    const fetchMock = stubFetch(
+      response(409, { error: "open MR", code: "issue_has_open_mr", mr_iid: 57 }),
+      response(201, { run: { id: "run-3" } }),
+    );
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const provider = mode === "named" ? { id: "gateway-id", name: "Gateway", engine: "codex" as const } : "none";
+    const model = mode === "named" ? "gpt-6-sol" : "opus";
+    const h = handlers();
+    await startRunWithOptions("repo-1", 7, { ...DEFAULT_RUN_START_OPTIONS, provider, model }, FACTS[0], h);
+    const wireProvider = mode === "named" ? "gateway-id" : "none";
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(init?.body as string))).toEqual([
+      { issue_iid: 7, model, provider: wireProvider },
+      { issue_iid: 7, force: true, model, provider: wireProvider },
+    ]);
+    expect(h.onCreated).toHaveBeenCalledWith("run-3");
+  });
+
   it("an effort-only dialog choice adds only effort (example 3), and the retry keeps it", async () => {
     const fetchMock = stubFetch(
       response(409, { error: "open MR", code: "issue_has_open_mr", mr_iid: 57 }),

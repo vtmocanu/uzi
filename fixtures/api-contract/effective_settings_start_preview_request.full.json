@@ -1,4 +1,7 @@
 {
+  "repo_id": "x",
+  "issue_iid": 1,
+  "provider": "x",
   "harness": "x",
   "credential_override": {
     "mode": "x",

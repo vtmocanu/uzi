@@ -7,9 +7,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/codexselect"
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/providers"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -195,6 +197,7 @@ const codexAccountModeAuto = "auto"
 // resolvedHarness is the full result of resolveRunHarness: the chosen harness and, when
 // that harness uses vendor Codex, the selected credential. Provider runs leave Codex nil.
 type resolvedHarness struct {
+	ProviderChoice pgtype.Text
 	Harness        Harness
 	Codex          *codexCredentialChoice
 	CreationPolicy *store.GetHarnessCreationPolicyRow
@@ -815,7 +818,7 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 	if s.txBeginner == nil {
 		// No transaction available. Resolve via the ambient queries to learn the harness:
 		// Codex fails closed (it needs the atomic freeze); Claude keeps the cheap path.
-		if inheritedProvider {
+		if inheritedProvider || origin.ProviderChoice.mode != "" || (inherit != nil && inherit.ProviderChoice.Valid) {
 			// A provider binding's re-check and insert need one transaction: fail closed.
 			return store.Run{}, resolvedHarness{}, errProviderCreateRequiresTx
 		}
@@ -870,7 +873,7 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 		}
 		if origin.ConsumerGateRepo.Valid {
 			// Test-only path: a gated create still takes the gate, in a transaction of its own.
-			run, err := s.insertGatedNoBeginner(ctx, q, origin.ConsumerGateRepo.Bytes, res, insert)
+			run, err := s.insertGatedNoBeginner(ctx, q, origin, res, insert)
 			if err != nil {
 				return store.Run{}, resolvedHarness{}, err
 			}
@@ -894,8 +897,8 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 		// would have returned, rather than a raw driver error.
 		return store.Run{}, resolvedHarness{}, consumerGateIsolationErr(err)
 	}
-	// A no-op after a successful Commit; on any early return it rolls back the run INSERT and
-	// any Codex freeze, so a create that does not fully succeed commits nothing.
+	// An early return before Commit rolls back the run INSERT and any Codex freeze.
+	// Rollback is a no-op after Commit has closed the transaction.
 	defer func() { _ = tx.Rollback(ctx) }()
 	qtx := store.New(tx)
 
@@ -1003,7 +1006,7 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 		if err := s.beforeCommit(run); err != nil {
 			return store.Run{}, resolvedHarness{}, err
 		}
-		if err := tx.Commit(ctx); err != nil {
+		if err := commitRunAdmission(ctx, tx, origin.ScheduledIssue); err != nil {
 			return store.Run{}, resolvedHarness{}, err
 		}
 		return run, res, nil
@@ -1021,7 +1024,7 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 	// checker (a checker under a selected source for its own engine: Codex PRD #4574 M2, Claude PRD #4322 M2) are the guarded lanes that
 	// consult the source: each resolves it (usable, or typed ErrProviderSourceUnusable) and freezes it
 	// below, while a vendor job or a Vendor checker is vendorOnly.
-	vendorOnly := inherit != nil || origin.JudgeLane || (origin.JobLane && !jobProvider) || (origin.CheckerLane && !checkerProvider)
+	vendorOnly := origin.ProviderChoice.vendorOnly() || inherit != nil || origin.JudgeLane || (origin.JobLane && !jobProvider) || (origin.CheckerLane && !checkerProvider)
 	resolve := func() (resolvedHarness, error) {
 		return s.resolveRunHarnessMode(ctx, userID, explicit, qtx, vendorOnly)
 	}
@@ -1040,6 +1043,12 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 		} else {
 			res = resolvedHarness{Harness: HarnessClaude, ClaudeSourceSet: true, ProviderSource: &frozen}
 		}
+	} else if origin.ProviderChoice.named() {
+		frozen, ferr := s.freezeNamedIssueProvider(ctx, tx, qtx, userID, origin.ProviderChoice.snapshot)
+		if ferr != nil {
+			return store.Run{}, resolvedHarness{}, ferr
+		}
+		res = namedProviderResolution(frozen)
 	} else {
 		res, err = resolve()
 		if err != nil {
@@ -1112,7 +1121,7 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 		pick = *decisionPick
 	}
 
-	if res.ProviderSource != nil && !providerJudge {
+	if res.ProviderSource != nil && !providerJudge && !origin.ProviderChoice.named() {
 		// Freeze: secret-mutation lock (shared) THEN the provider row's share lock, then re-read and
 		// re-validate, so a rotation, edit, retire or URL change commits either before this read or
 		// after this transaction. Replaces the pre-lock source with what is committed now.
@@ -1121,6 +1130,10 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 			return store.Run{}, resolvedHarness{}, ferr
 		}
 		res.ProviderSource = &frozen
+	}
+	res.ProviderChoice = pgconv.TextOrNull(origin.ProviderChoice.mode)
+	if inherit != nil {
+		res.ProviderChoice = inherit.ProviderChoice
 	}
 	run, err := insert(qtx, res)
 	if err != nil {
@@ -1224,10 +1237,32 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 	if err := s.beforeCommit(run); err != nil {
 		return store.Run{}, resolvedHarness{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := commitRunAdmission(ctx, tx, origin.ScheduledIssue); err != nil {
 		return store.Run{}, resolvedHarness{}, err
 	}
 	return run, res, nil
+}
+
+// ErrScheduleAdmissionUncertain means a scheduled issue admission's COMMIT
+// may have succeeded. The cause is preserved for diagnosis.
+var ErrScheduleAdmissionUncertain = errors.New("schedule: run admission commit outcome is uncertain")
+
+// commitRunAdmission classifies only scheduled issue admissions. The scheduler
+// can backfill after a definitive rejection, but a lost reply may hide a run.
+func commitRunAdmission(ctx context.Context, tx pgx.Tx, scheduledIssue bool) error {
+	err := tx.Commit(ctx)
+	if err == nil || !scheduledIssue || pgconn.SafeToRetry(err) ||
+		errors.Is(err, pgx.ErrTxCommitRollback) || errors.Is(err, pgx.ErrTxClosed) {
+		return err
+	}
+	// The SQLSTATEs for unknown statement completion and transaction resolution
+	// leave the outcome ambiguous even in a server error response.
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.SeverityUnlocalized == "ERROR" &&
+		pgErr.Code != "40003" && pgErr.Code != "08007" {
+		return err // PostgreSQL rejected COMMIT; connection-level failures may have lost the reply.
+	}
+	return fmt.Errorf("%w: %w", ErrScheduleAdmissionUncertain, err)
 }
 
 // codexDefaultMeta resolves the user's default secret of one codex kind to its (id,
@@ -1573,7 +1608,7 @@ func (s *Service) createInheritedProviderRun(ctx context.Context, tx store.DBTX,
 	if err != nil {
 		return store.Run{}, resolvedHarness{}, err
 	}
-	res := resolvedHarness{Harness: Harness(src.Harness), ClaudeSourceSet: src.Harness == string(HarnessClaude), CodexSourceSet: src.Harness == string(HarnessCodex), ProviderSource: &bound}
+	res := resolvedHarness{Harness: Harness(src.Harness), ClaudeSourceSet: src.Harness == string(HarnessClaude), CodexSourceSet: src.Harness == string(HarnessCodex), ProviderSource: &bound, ProviderChoice: src.ProviderChoice}
 	if bindingOf(res) != bindingOfRun(src) {
 		return store.Run{}, resolvedHarness{}, errProviderBindingMismatch
 	}

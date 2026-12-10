@@ -1,4 +1,16 @@
 {
+  "provider": {
+    "id": "x",
+    "name": "x",
+    "engine": "x"
+  },
+  "provider_candidates": [
+    {
+      "id": "x",
+      "name": "x",
+      "engine": "x"
+    }
+  ],
   "version": 1,
   "harness": {
     "value": "x",
