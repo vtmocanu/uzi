@@ -875,7 +875,7 @@ func TestEvalOperatorProviderOpacityLiveDB(t *testing.T) {
 		VALUES ($1, $2, 'codex', 1, 'operator_key', $3)`, codex, "staged-"+codex.String()[:8], uuid.Nil)
 	if err := fixture.q.InsertModelProviderRevision(ctx, store.InsertModelProviderRevisionParams{
 		ProviderID: codex, Revision: 1, Protocol: "openai_responses", BaseUrl: reviewerEndpoint, AuthStyle: "bearer",
-		ModelMap: []byte(`{"default":{"model":"gateway-default"}}`),
+		ModelMap: []byte(`{"default":{"model":"gateway-default"},"gpt-6-sol":{"model":"gateway-default"}}`),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -889,10 +889,10 @@ func TestEvalOperatorProviderOpacityLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	codexCandidate := func(id string) string {
-		return fmt.Sprintf(`{"label":"a","harness":"codex","model":"gpt-5.3-codex","trials":1,"provider_id":%q}`, id)
+		return fmt.Sprintf(`{"label":"a","harness":"codex","model":"gpt-6-sol","trials":1,"provider_id":%q}`, id)
 	}
 	codexReviewer := func(id string) string {
-		return fmt.Sprintf(`{"harness":"codex","model":"gpt-5.3-codex","provider":%q}`, id)
+		return fmt.Sprintf(`{"harness":"codex","model":"gpt-6-sol","provider":%q}`, id)
 	}
 	for _, mode := range []string{"namedGrant", "allUsers"} {
 		t.Run(mode, func(t *testing.T) {
@@ -902,17 +902,15 @@ func TestEvalOperatorProviderOpacityLiveDB(t *testing.T) {
 				cliMustExec(t, pool, `DELETE FROM model_provider_grants WHERE provider_id=$1`, codex)
 				cliMustExec(t, pool, `UPDATE model_providers SET operator_all_users=true WHERE id=$1`, codex)
 			}
+			created("Codex organization candidate", post(codexCandidate(codex.String()), candidate("b", ""), lead("")))
+			created("Codex organization reviewer", post(candidate("a", ""), candidate("b", ""), codexReviewer(codex.String())))
+			cliMustExec(t, pool, `DELETE FROM model_provider_grants WHERE provider_id=$1`, codex)
+			cliMustExec(t, pool, `UPDATE model_providers SET operator_all_users=false WHERE id=$1`, codex)
 			missing := uuid.NewString()
-			for _, check := range []struct {
-				name      string
-				want, got *httptest.ResponseRecorder
-			}{
-				{"candidate", post(codexCandidate(missing), candidate("b", ""), lead("")), post(codexCandidate(codex.String()), candidate("b", ""), lead(""))},
-				{"reviewer", post(candidate("a", ""), candidate("b", ""), codexReviewer(missing)), post(candidate("a", ""), candidate("b", ""), codexReviewer(codex.String()))},
-			} {
-				if check.want.Code != http.StatusNotFound || check.got.Code != check.want.Code || check.got.Body.String() != check.want.Body.String() {
-					t.Errorf("staged Codex %s = %d %s, unknown = %d %s", check.name, check.got.Code, check.got.Body, check.want.Code, check.want.Body)
-				}
+			unknown := notFound("unknown Codex reviewer", post(candidate("a", ""), candidate("b", ""), codexReviewer(missing)))
+			got := notFound("revoked Codex reviewer", post(candidate("a", ""), candidate("b", ""), codexReviewer(codex.String())))
+			if got != unknown {
+				t.Fatal("revoked and unknown reviewer responses differ")
 			}
 		})
 	}

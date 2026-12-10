@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/vtmocanu/uzi/api/internal/evalsvc/evalsvctest"
 	"github.com/vtmocanu/uzi/api/internal/forgecred"
+	"github.com/vtmocanu/uzi/api/internal/httpx"
 	"github.com/vtmocanu/uzi/api/internal/secretbox"
 	"github.com/vtmocanu/uzi/api/internal/settings/settingstest"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -70,9 +73,11 @@ const (
 )
 
 type opGradeOpts struct {
-	lead   opLead
-	cross  bool // a Codex lead on a personal provider, and the organization-funded Claude definition as the cross reviewer
-	traced bool // every statement of the service and of the claim path goes through opGrade.tr
+	lead               opLead
+	codexOperator      bool
+	codexLeadWithCross bool
+	cross              bool // a Codex lead on a personal provider, and the organization-funded Claude definition as the cross reviewer
+	traced             bool // every statement of the service and of the claim path goes through opGrade.tr
 }
 
 // opGrade is one eval owner with an organization-funded reviewer: the scenario of the trial tests (owner U1, a
@@ -96,6 +101,10 @@ func (e *opEnv) newGrade(t *testing.T, o opGradeOpts) *opGrade {
 	t.Helper()
 	g := &opGrade{t: t, opts: o, pool: e.pool, opScenario: e.newScenario(t, "")}
 	s := g.opScenario
+	if o.codexOperator {
+		s.def = e.newOperatorDefFor(t, "codex", "")
+		s.def.grant(s.owner)
+	}
 	if o.traced {
 		g.tr = &opTracer{}
 		g.pool = e.newPool(t, store.WithQueryTracer(g.tr))
@@ -122,7 +131,7 @@ func (e *opEnv) newGrade(t *testing.T, o opGradeOpts) *opGrade {
 	if o.lead == opLeadPersonal {
 		g.personal, _ = e.newPersonalProvider(t, s.owner)
 	}
-	if o.cross {
+	if o.cross && !o.codexOperator {
 		g.codex, _ = e.newPersonalCodexProvider(t, s.owner)
 	}
 	g.registerWorker()
@@ -134,12 +143,19 @@ func (g *opGrade) registerWorker() {
 	id := uuid.New()
 	g.env.exec(g.t, `INSERT INTO workers (id, user_id, name, token_hash, status) VALUES ($1, $2, 'grade worker', $3, 'online')`, id, g.owner, id[:])
 	g.env.exec(g.t, `UPDATE workers SET protocol_capabilities = $2, snapshot_register_nonce = $3, last_heartbeat_at = now(), online_since = now()
-		WHERE id = $1`, id, opGradeCaps, "grade-registration-"+id.String())
+		WHERE id = $1`, id, g.protocolCaps(), "grade-registration-"+id.String())
 	w, err := g.env.q.GetWorkerForUpdate(g.t.Context(), id)
 	if err != nil {
 		g.t.Fatalf("read the worker: %v", err)
 	}
 	g.worker = w
+}
+
+func (g *opGrade) protocolCaps() []string {
+	if g.opts.codexOperator {
+		return append(append([]string{}, opGradeCaps...), "codex_provider_operator_v1", "codex_provider_operator_eval_v1", "codex_custom_model_v1")
+	}
+	return opGradeCaps
 }
 
 // tracedService is a second service over a traced pool of its own (with grade admission on), so a test can pause,
@@ -160,6 +176,16 @@ func (g *opGrade) request(key string) CreateRequest {
 	var cross *ReviewerRequest
 	opID := g.def.id
 	switch {
+	case g.opts.codexOperator:
+		codex := &ReviewerRequest{Harness: "codex", Model: "gpt-6-sol", ProviderID: &opID}
+		switch {
+		case g.opts.codexLeadWithCross:
+			cross, lead = lead, codex
+		case g.opts.cross:
+			cross = codex
+		default:
+			lead = codex
+		}
 	case g.opts.cross:
 		codex := g.codex
 		lead = &ReviewerRequest{Harness: "codex", Model: "gpt-6-sol", Effort: "medium", ProviderID: &codex}
@@ -371,7 +397,11 @@ func (g *opGrade) wantOperatorGradeRun(runID uuid.UUID) store.Run {
 	if err != nil {
 		g.t.Fatal(err)
 	}
-	if run.Kind != "eval_grade" || run.Harness != "claude" || run.Model.String != "opus" || !run.ModelProviderID.Valid ||
+	engine, model := "claude", "opus"
+	if g.opts.codexOperator {
+		engine, model = "codex", "gpt-6-sol"
+	}
+	if run.Kind != "eval_grade" || run.Harness != engine || run.Model.String != model || !run.ModelProviderID.Valid ||
 		uuid.UUID(run.ModelProviderID.Bytes) != g.def.id || run.ModelProviderRevision.Int32 != 1 || run.ModelProviderKeyMode.String != "operator_key" ||
 		!run.ModelProviderKeySecretID.Valid || uuid.UUID(run.ModelProviderKeySecretID.Bytes) != g.def.custody || run.ModelProviderKeyRev.Int64 != g.def.keyRev {
 		g.t.Fatalf("grade run %s kind=%q harness=%q model=%q provider=%v revision=%v mode=%q custody=%v key_rev=%v, want an eval_grade bound to %s revision 1 operator_key custody %s key_rev %d",
@@ -1541,4 +1571,121 @@ func mustBox(t *testing.T, id uuid.UUID) *secretbox.Box {
 		t.Fatal(err)
 	}
 	return box
+}
+
+func TestCodexOrganizationGradeReportEncodingLiveDB(t *testing.T) {
+	env := newOpEnv(t)
+	const syntheticKey = "u0026grade-output-" + "fixture"
+	for _, tc := range []struct {
+		name, expected string
+		wrap           bool
+		malformed      bool
+	}{
+		{name: "bare", expected: `\u0026safe-evidence`},
+		{name: "model wrapped", expected: `\u0026safe-evidence`, wrap: true},
+		{name: "malformed", expected: "malformed_result", malformed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			g := env.newGrade(t, opGradeOpts{codexOperator: true})
+			g.start()
+			g.finishTrial(0)
+			g.advance()
+			run := g.openGrade()
+			claim, err := g.claim()
+			g.wantDelivered(claim, err, run)
+			if !claim.OrganizationOutputGuardRequired {
+				t.Fatal("expected a marked organization-funded grade")
+			}
+			encodeInput := func(evidence string) []byte {
+				raw := strings.Replace(string(gradeTestResult("5")), `"e"`, `"`+evidence+`"`, 1)
+				if tc.wrap {
+					raw = `{"resolved_model":"reviewer-fixture-model","result":` + raw + "}"
+				}
+				return []byte(raw)
+			}
+			// This body is withheld by the worker transport test. Prove the
+			// projection covers a real typed-result encoding on the API side.
+			withheld := encodeInput("&grade-output-fixture")
+			decoded, _ := decodeGradeForMode("single", withheld)
+			canonical, err := json.Marshal(decoded)
+			if err != nil || strings.Contains(string(withheld), syntheticKey) || !strings.Contains(string(canonical), syntheticKey) {
+				t.Fatal("expected the synthetic match to appear only after typed HTML-escaped encoding")
+			}
+
+			raw := encodeInput("&safe-evidence")
+			if tc.malformed {
+				raw = []byte(`{"unexpected":"&grade-output-fixture"}`)
+			}
+			g.ingest(run, raw)
+			var stored, usage []byte
+			var resolved pgtype.Text
+			if err := g.pool.QueryRow(ctx, `SELECT result, usage_snapshot, resolved_model FROM eval_gradings WHERE run_id=$1`,
+				run).Scan(&stored, &usage, &resolved); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(stored), "grade-output-fixture") ||
+				!json.Valid(stored) || !json.Valid(usage) || strings.Contains(string(usage), "grade-output-fixture") {
+				t.Fatal("stored result or usage differs from the accepted safe shape")
+			}
+			report, err := g.svc.Report(ctx, g.owner, g.view.ID)
+			if err != nil || len(report.Grades) != 1 {
+				t.Fatalf("report returned %d grades: %v", len(report.Grades), err)
+			}
+			response := httptest.NewRecorder()
+			httpx.JSON(response, http.StatusOK, report)
+			body := response.Body.String()
+			if response.Code != http.StatusOK || strings.Contains(body, syntheticKey) || !strings.Contains(body, tc.expected) {
+				t.Fatal("the report encoder did not publish the expected safe result")
+			}
+			if tc.wrap && (!resolved.Valid || resolved.String != "reviewer-fixture-model") {
+				t.Fatal("the accepted wrapper lost its resolved model identity")
+			}
+			closed, err := g.env.q.GetRunByID(ctx, run)
+			if err != nil || closed.Status != "completed" || !closed.ClaimReleasedAt.Valid {
+				t.Fatalf("grade claim was not released: %v", err)
+			}
+		})
+	}
+}
+
+func TestCodexOrganizationReviewerInputLiveDB(t *testing.T) {
+	env := newOpEnv(t)
+	for _, tc := range []struct {
+		name      string
+		mixed     bool
+		codexLead bool
+	}{
+		{"Codex lead", false, true},
+		{"Codex lead and Claude cross reviewer", true, true},
+		{"Claude lead and Codex cross reviewer", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := env.newGrade(t, opGradeOpts{codexOperator: true, cross: tc.mixed, codexLeadWithCross: tc.mixed && tc.codexLead})
+			g.start()
+			g.wantPin(g.view.ID, !tc.codexLead, true)
+			g.finishTrial(0)
+			g.advance()
+			if !tc.codexLead {
+				lead := g.openGrade()
+				g.claimSQL(lead)
+				g.ingest(lead, gradeTestResult("5"))
+				g.advance()
+			}
+			run := g.openGrade()
+			g.wantOperatorGradeRun(run)
+			claim, err := g.claim()
+			g.wantDelivered(claim, err, run)
+			if !claim.OrganizationOutputGuardRequired {
+				t.Fatal("Codex organization grader did not receive the initial signal")
+			}
+			input, err := g.read(run)
+			if err != nil || len(input.Patch) == 0 || !strings.Contains(input.Prompt, string(input.Patch)) {
+				t.Fatalf("read input: patch available=%t, err=%v", len(input.Patch) != 0, err)
+			}
+			g.def.revoke(g.owner)
+			input, err = g.read(run)
+			g.wantRefusedInput(run, input, err)
+		})
+	}
 }

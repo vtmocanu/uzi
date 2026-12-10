@@ -400,10 +400,11 @@ func TestEvalCreateCrossReviewerProviders(t *testing.T) {
 // carries ids and nothing else about the definition.
 func TestEvalCreateOrganizationFundedProviders(t *testing.T) {
 	const (
-		orgID    = "44444444-4444-4444-8444-444444444444"
-		sharedID = "55555555-5555-4555-8555-555555555555"
-		orgName  = "Org Claude"
-		orgURL   = "https://gateway.org-claude.example.test"
+		orgID      = "44444444-4444-4444-8444-444444444444"
+		sharedID   = "55555555-5555-4555-8555-555555555555"
+		orgName    = "Org Claude"
+		codexOrgID = "66666666-6666-4666-8666-666666666666"
+		orgURL     = "https://gateway.org-claude.example.test"
 	)
 	listing := `{"enabled":true,"allowed_base_urls":[],"providers":[` +
 		`{"id":"` + sharedID + `","name":"Team Claude","engine":"claude","credential_mode":"per_user_key","base_url":"https://gateway.team-claude.example.test","has_key":true,"key_enabled":true},` +
@@ -414,6 +415,11 @@ func TestEvalCreateOrganizationFundedProviders(t *testing.T) {
 			a["provider_id"] = aProvider
 		}
 		return []any{a, map[string]any{"label": "b", "harness": "codex", "model": "gpt-6-sol", "trials": float64(1)}}
+	}
+	codexCandidates := func() []any {
+		out := candidates("")
+		out[1].(map[string]any)["provider_id"] = codexOrgID
+		return out
 	}
 	base := []string{"create", "--repo", evalTestRepo, "--issue", "7", "--candidate", "a=claude:sonnet", "--candidate", "b=codex:gpt-6-sol"}
 	for _, tc := range []struct {
@@ -441,6 +447,23 @@ func TestEvalCreateOrganizationFundedProviders(t *testing.T) {
 				"cross_reviewer": map[string]any{"model": "sonnet", "provider": orgID},
 			},
 			listCalls: 1,
+		},
+		{
+			name: "Codex organization candidate and lead by id",
+			args: []string{"--lead-reviewer", "codex:gpt-6-sol", "--lead-reviewer-provider", codexOrgID, "--provider-id", "b=" + codexOrgID},
+			want: map[string]any{
+				"candidates":    codexCandidates(),
+				"lead_reviewer": map[string]any{"harness": "codex", "model": "gpt-6-sol", "provider": codexOrgID},
+			},
+		},
+		{
+			name: "Codex organization cross reviewer by id",
+			args: []string{"--lead-reviewer", "claude:sonnet", "--cross-reviewer", "gpt-6-sol", "--cross-reviewer-provider", codexOrgID},
+			want: map[string]any{
+				"candidates":     candidates(""),
+				"lead_reviewer":  map[string]any{"harness": "claude", "model": "sonnet"},
+				"cross_reviewer": map[string]any{"model": "gpt-6-sol", "provider": codexOrgID},
+			},
 		},
 		{
 			name: "ids pass through without reading the provider list",

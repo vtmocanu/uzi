@@ -672,11 +672,11 @@ One key is sealed with `UZI_SECRET_KEY` and bound to the provider id by AAD in
 and refuses redirects. Codex uses OpenAI Responses with Bearer auth.
 
 A granted user can select the definition as their source for its engine. Codex supports the usual
-provider run lanes, judges and cross-checks. Codex chat and jobs cannot use a provider, and
-organization-funded Codex evals wait for M3. Codex organization claims require
-`codex_provider_operator_v1` at claim, placement, health counts, hibernation wake and reaping.
-The worker receives the ordinary Codex provider payload. Key mode, custody id and key revision stay
-server-side. See [ADR-4324's #5028 M2 amendment](adr/4324-admin-shared-providers.md#amended-for-5028-m2-2026-12-09).
+provider run lanes, judges, cross-checks and evals. Codex chat and jobs cannot use a provider.
+Codex organization claims require `codex_provider_operator_v1` at claim, placement, health counts,
+hibernation wake and reaping. The worker receives the ordinary Codex provider payload. Key mode,
+custody id and key revision stay server-side. Hosted recipient access remains held under #4540 D31.
+See [ADR-4324's #5028 M2 amendment](adr/4324-admin-shared-providers.md#amended-for-5028-m2-2026-12-09).
 
 Access is explicit and default-deny via
 `model_providers.operator_all_users` and named rows in `model_provider_grants`
@@ -695,15 +695,28 @@ authority. Those transactions begin READ COMMITTED explicitly, because a named-g
 definition row without updating it. Refusal is `provider_not_granted`; the selection-based paths
 (preview, create, freeze) report it as `provider_source_unusable` with the cause `not_granted` (the previews
 return it as `refusal_detail`; a create or freeze 409 carries the reason, with the cause named in its message).
-Claude evals (issue #4900) bind it too: a Claude eval candidate (selected source or explicit id) and a Claude
-reviewer (explicit id) freeze the same operator binding, and an ungranted caller gets the unknown-id 404.
-The frozen binding is re-checked at Confirm and at trial and grade admission under the definition row
-`FOR SHARE` (blocking), at a trial or grade claim under `FOR SHARE NOWAIT`, and at a grade's grader input
-under `FOR SHARE NOWAIT` (a trial has no grader input). A trial claim refused for a provider cause, or a refused trial admission, fails
-the whole eval as `configuration_invalidated`; a refused grade settles `reviewer_unavailable` before any model call. Lock orders,
-migrations and the M2 and #4900 rollbacks: [adr/4324-admin-shared-providers.md](adr/4324-admin-shared-providers.md);
-rationale: [PRD #4540](prds/4540-organization-funded-provider-keys.md); user and incident docs:
-[docs/providers.md](docs/providers.md#organization-key).
+Organization-funded evals on either engine (#4900, #5028 M3) freeze the operator binding for
+candidates (selected source or explicit provider ID) and either reviewer role (explicit provider).
+An ungranted caller gets the unknown-ID 404. The frozen binding is rechecked at Confirm and trial
+and grade admission under the definition row `FOR SHARE` (blocking), at claim under
+`FOR SHARE NOWAIT`, and again at grader input under `FOR SHARE NOWAIT`. A trial claim refused for
+a provider cause, or a refused trial admission, fails the eval as `configuration_invalidated`.
+A refused grade settles `reviewer_unavailable` before any model call.
+
+Organization-funded Codex trial and grade claims require both `codex_provider_operator_v1` and
+`codex_provider_operator_eval_v1` on top of the standard eval and provider capabilities. The claim
+fence excludes numeric-only keys and keys with JSON structural characters (D38) from these claims.
+Saving and admin Test remain available. Such a claim carries the optional
+`organization_output_guard_required: true` bit. The worker installs the guard before using the
+credential or producing claim output. The bit is omitted on other claims, including per-user evals.
+The guard screens outbound payloads and worker logs for supported key forms. Marked trial output is
+memory-only on the worker, with no disk spill or terminal replay. Any prefix committed by the API
+survives a later refusal or transport failure. An unsettled trial still held by a worker fails
+`wall_exceeded` at the wall or settles as infrastructure failure `worker_lost` if its worker goes
+stale or re-registers before the wall.
+See [ADR-4324's #5028 M3 amendment](adr/4324-admin-shared-providers.md#amended-for-5028-m3-2026-12-10),
+[PRD #5028](prds/5028-codex-organization-funded-provider-keys.md) and
+[the provider runbook](docs/providers.md#organization-key).
 
 ## Claude rate-limit visibility (PRD #53)
 
@@ -1536,7 +1549,7 @@ chain in the diagram above, with no intervening `running`.
 - **claimed → paused (`provider_not_granted`)** (PRD #4540 M2): a run bound to an
   organization-funded key whose owner is no longer granted it is refused at its next claim (an issue,
   task or chat run parks; a judge or job fails with the typed reason, and never parks; an eval trial fails with the typed reason
-  and fails its eval as `configuration_invalidated`, and an eval grade run fails `reviewer_unavailable`, issue #4900). Unlike
+  and fails its eval as `configuration_invalidated`, and an eval grade run fails `reviewer_unavailable`, #4900 and #5028 M3). Unlike
   `provider_destination_not_allowed` it is not auto-promoted (it is outside the promoter's
   worklist), and unlike `provider_binding_stale` an owner **Resume** is admitted: the next claim decides
   again and re-parks, opening nothing, while the grant is missing. When the promoter sees a

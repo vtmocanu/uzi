@@ -433,6 +433,11 @@ func (s *Service) appendMessagesLocked(ctx context.Context, wkr store.Worker, ru
 		// a permanently-unstorable insert): an unbounded kind is an unbounded log
 		// write, not only an unbounded column. Capped after the strip so the cap
 		// counts runes the row will actually hold; `agent` is capped further down.
+		if requiresOrganizationEvalOutputGuard(run) && (c.any() ||
+			m.Kind == KindProgressNote || m.Kind == KindSummaryUsage) {
+			// These transformations can join string fragments after worker screening.
+			return obs, ErrInvalidMessage
+		}
 		m.Kind = truncateRunes(m.Kind, maxKindRunes)
 		// PRD #2603: a progress_note payload is rebuilt from only its allowed keys (text stripped
 		// of control and format runes and capped, milestone_id, model_usage) AFTER the byte

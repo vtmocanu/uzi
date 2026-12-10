@@ -226,7 +226,10 @@ func (s *Service) recordEvalRunning(ctx context.Context, q *store.Queries, run s
 		return run, false, ErrStaleClaim
 	}
 	if req.PlanMd != nil {
-		plan, _ := stripNUL(*req.PlanMd)
+		plan, removed := stripNUL(*req.PlanMd)
+		if removed != 0 && requiresOrganizationEvalOutputGuard(run) {
+			return run, false, ErrInvalidState
+		}
 		if strings.TrimSpace(plan) == "" {
 			return run, false, ErrInvalidState
 		}
@@ -245,6 +248,11 @@ func (s *Service) recordEvalRunning(ctx context.Context, q *store.Queries, run s
 	params.WorkerID = pgconv.UUID(worker.ID)
 	params.FreshConfirmGeneration = pgconv.Int8Ptr(req.ClaimGeneration)
 	params.IterationCount = req.IterationCount
+	if req.SessionID != nil && requiresOrganizationEvalOutputGuard(run) {
+		if _, removed := stripNUL(*req.SessionID); removed != 0 {
+			return run, false, ErrInvalidState
+		}
+	}
 	params.SessionID = stripNULParam(req.SessionID)
 	params.RunMaxIterations = int32(s.p.RunMaxIterations) //nolint:gosec // RunMaxIterations is bounded by configuration.
 	params.RunTimeoutSeconds = int32(s.p.RunTimeout.Seconds())

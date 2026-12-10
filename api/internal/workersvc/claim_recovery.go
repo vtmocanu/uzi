@@ -58,8 +58,9 @@ func (e *codexMintedClaimError) Error() string { return e.cause.Error() }
 func (e *codexMintedClaimError) Unwrap() error { return e.cause }
 
 type claimRecoveryIdentity struct {
-	workerID        uuid.UUID
-	recoveryCapable bool
+	workerID           uuid.UUID
+	workerRegistration pgtype.Text
+	recoveryCapable    bool
 	// freshID is the claimed fresh resume transfer this claim took (issue #4628); uuid.Nil for every
 	// other claim. While it is set, no assembly arm may write the run: each refuses the transfer.
 	freshID uuid.UUID
@@ -217,7 +218,7 @@ func (s *Service) assembleAndFinishRunClaimRef(ctx context.Context, wkr store.Wo
 	if h := s.claimHooks; h != nil && h.afterAssembly != nil {
 		h.afterAssembly(ctx, run, payload, err)
 	}
-	identity := claimRecoveryIdentity{workerID: wkr.ID, recoveryCapable: recoveryCapable}
+	identity := claimRecoveryIdentity{workerID: wkr.ID, workerRegistration: wkr.SnapshotRegisterNonce, recoveryCapable: recoveryCapable}
 	if fresh != nil {
 		identity.freshID = fresh.ID
 	}
@@ -508,7 +509,8 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		if err != nil {
 			return nil, "", err
 		}
-		if !evalClaim.active() || evalClaim.run.Status != "claimed" {
+		if !evalClaim.active() || evalClaim.run.Status != "claimed" ||
+			(requiresOrganizationEvalOutputGuard(evalClaim.run) && worker.SnapshotRegisterNonce != identity.workerRegistration) {
 			return nil, "", nil
 		}
 	}
@@ -609,8 +611,18 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	if locked.CodexClaimEpoch != epoch || !bytes.Equal(locked.CodexCapHash, hash) {
 		return nil, "", nil // superseded mint; never settle a newer claim's custody
 	}
+	if payload != nil && !validOrganizationEvalClaim(locked, payload) {
+		if locked.Kind == runkind.EvalTrial {
+			return s.invalidateEvalClaim(ctx, q.(pgxClaimFinishTx), evalClaim, EvalConfigurationInvalidated, "credential_unavailable")
+		}
+		return nil, "", errCredentialUnavailable
+	}
 	if run.Kind == runkind.EvalTrial {
 		live := q.(pgxClaimFinishTx)
+		if payload != nil && requiresOrganizationEvalOutputGuard(locked) &&
+			!workerSupportsRunProvider(evalClaim.worker, locked, locked.EgressProfileID.Valid) {
+			return s.invalidateEvalClaim(ctx, live, evalClaim, EvalConfigurationInvalidated, "credential_unavailable")
+		}
 		expired, err := evalTrialExpired(ctx, live.tx, evalClaim.trial)
 		if err != nil {
 			return nil, "", err

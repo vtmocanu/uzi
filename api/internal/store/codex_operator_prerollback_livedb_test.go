@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 
@@ -27,6 +28,7 @@ func TestCodexOperatorPreRollbackCheckLiveDB(t *testing.T) {
 		UserID     pgtype.UUID
 		ProviderID uuid.UUID
 		RunID      pgtype.UUID
+		EvalID     pgtype.UUID
 	}
 	check := func(stage string, want ...blocker) {
 		t.Helper()
@@ -71,6 +73,29 @@ func TestCodexOperatorPreRollbackCheckLiveDB(t *testing.T) {
 		mustExec(db.ctx, t, db.pool, "UPDATE runs SET status = $2, status_since = now(), finished_at = now() WHERE id = $1", run, status)
 		check(status+" run", definition)
 	}
+	candidate := db.eval("draft", "")
+	db.mustCandidate(candidate, evalCand{label: "a", harness: "codex", provider: provider.ID, revision: 1,
+		mode: "operator_key", custody: uuid.New(), keyRev: 1})
+	check("Codex organization candidate", definition,
+		blocker{Label: "codex_operator_eval_candidate", UserID: pgUUID(db.owner), ProviderID: provider.ID, EvalID: pgUUID(candidate)})
+	db.deleteEval(candidate)
+
+	lead := db.eval("draft", fmt.Sprintf(`{"lead_reviewer":{"harness":"codex","provider":%q},"provider_key_mode":"operator_key"}`, provider.ID))
+	check("Codex organization lead", definition,
+		blocker{Label: "codex_operator_eval_lead_reviewer", UserID: pgUUID(db.owner), ProviderID: provider.ID, EvalID: pgUUID(lead)})
+	db.deleteEval(lead)
+
+	cross := db.eval("draft", fmt.Sprintf(`{"lead_reviewer":{"harness":"claude"},
+		"cross_reviewer":{"harness":"codex","provider":%q},"cross_binding":{"provider_key_mode":"operator_key"}}`, provider.ID))
+	check("Codex organization cross", definition,
+		blocker{Label: "codex_operator_eval_cross_reviewer", UserID: pgUUID(db.owner), ProviderID: provider.ID, EvalID: pgUUID(cross)})
+	db.deleteEval(cross)
+
+	mixed := db.eval("draft", fmt.Sprintf(`{"lead_reviewer":{"harness":"codex","provider":%q},
+		"provider_key_mode":"user_key","cross_reviewer":{"harness":"claude"},"cross_binding":{"provider_key_mode":"operator_key"}}`, provider.ID))
+	check("Codex user-key lead with Claude organization cross", definition)
+	db.deleteEval(mixed)
+
 	mustExec(db.ctx, t, db.pool, "DELETE FROM model_providers WHERE id = $1", provider.ID)
 	check("definition deleted")
 }

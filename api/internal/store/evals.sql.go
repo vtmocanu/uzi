@@ -48,14 +48,14 @@ WITH next_trial AS (
                 AND k.kind = CASE c.harness WHEN 'claude' THEN 'anthropic_compatible_key' WHEN 'codex' THEN 'openai_compatible_key' END
                 AND k.disabled_at IS NULL AND k.enablement_rev = c.provider_key_rev
           )
-          WHEN 'operator_key' THEN (c.harness = 'claude' AND EXISTS (
+          WHEN 'operator_key' THEN EXISTS (
               SELECT 1
               FROM model_providers p
               JOIN model_provider_revisions r
                 ON r.provider_id = p.id AND r.revision = c.provider_revision
               WHERE p.id = c.provider_id AND p.engine = c.harness AND p.retired_at IS NULL
                 AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
-          ))
+          )
           ELSE false
       END)
     FOR UPDATE OF t
@@ -1185,7 +1185,7 @@ type ReleaseUndeliveredEvalTrialClaimParams struct {
 // and the run row. status, status_since and updated_at move; worker_id and claim_generation are kept (the
 // reclaim takes the next generation; ClaimRun's affinity clause pins the queued run to that worker while it
 // is live, and another reclaim-capable worker takes it only once that worker's row is gone, it is stale and
-// not draining, or the affinity ceiling passes) and
+// not draining, or the affinity ceiling passes, subject to the Codex claim-provenance fence) and
 // claim_released_at, released_worker_* and hold_reason stay unset (the claim was never delivered, so
 // nothing is released or held). The claim's Codex capability is revoked and health returns to ok exactly as
 // RequeueClaimAssemblyExact does. Self-fenced to the exact never-started, unreleased, unstopped claim at the

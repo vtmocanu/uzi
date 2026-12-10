@@ -229,11 +229,21 @@ type operatorDef struct {
 
 func (e *opEnv) newOperatorDef(t *testing.T, modelMap string) *operatorDef {
 	t.Helper()
+	return e.newOperatorDefFor(t, "claude", modelMap)
+}
+
+func (e *opEnv) newOperatorDefFor(t *testing.T, engine, modelMap string) *operatorDef {
+	t.Helper()
+	protocol := "anthropic_messages"
 	if modelMap == "" {
 		modelMap = opModelMap
 	}
+	if engine == "codex" {
+		protocol = "openai_responses"
+		modelMap = `{"default":{"model":"gateway-default"},"gpt-6-sol":{"model":"gateway-codex"}}`
+	}
 	ctx := t.Context()
-	p, err := e.q.InsertSharedOperatorModelProvider(ctx, store.InsertSharedOperatorModelProviderParams{Name: "operator-" + uuid.NewString()[:8], Engine: "claude"})
+	p, err := e.q.InsertSharedOperatorModelProvider(ctx, store.InsertSharedOperatorModelProviderParams{Name: "operator-" + uuid.NewString()[:8], Engine: engine})
 	if err != nil {
 		t.Fatalf("insert the operator definition: %v", err)
 	}
@@ -247,7 +257,7 @@ func (e *opEnv) newOperatorDef(t *testing.T, modelMap string) *operatorDef {
 		}
 	})
 	if err := e.q.InsertModelProviderRevision(ctx, store.InsertModelProviderRevisionParams{
-		ProviderID: p.ID, Revision: 1, Protocol: "anthropic_messages", BaseUrl: opBase, AuthStyle: "bearer", ModelMap: []byte(modelMap),
+		ProviderID: p.ID, Revision: 1, Protocol: protocol, BaseUrl: opBase, AuthStyle: "bearer", ModelMap: []byte(modelMap),
 	}); err != nil {
 		t.Fatalf("insert revision 1: %v", err)
 	}

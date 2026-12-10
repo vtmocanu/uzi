@@ -199,12 +199,12 @@ func TestEvalOperatorProviderTrialLiveDB(t *testing.T) {
 				})
 			}
 		}
-		t.Run("a Codex candidate with an operator id", func(t *testing.T) {
+		t.Run("a Codex candidate with a Claude operator id", func(t *testing.T) {
 			s := env.newScenario(t, "")
 			id := s.def.id
 			codex := Candidate{Label: "a", Harness: "codex", Model: "gpt-6-sol", ProviderID: &id, Trials: 1}
-			if _, err := s.create(t.Context(), codex, s.explicit("b")); !errors.Is(err, ErrNotFound) {
-				t.Fatalf("create = %v, want ErrNotFound: organization-funded definitions are Claude-only", err)
+			if _, err := s.create(t.Context(), codex, s.explicit("b")); !errors.Is(err, ErrInvalidRequest) {
+				t.Fatalf("create = %v, want a harness mismatch", err)
 			}
 		})
 	})

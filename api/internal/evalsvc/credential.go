@@ -66,7 +66,7 @@ func (s *Service) freezeCandidate(ctx context.Context, q *store.Queries, ownerID
 	_, err := q.LockModelProviderForShare(ctx, store.LockModelProviderForShareParams{
 		ID: uuid.UUID(id.Bytes), OwnerUserID: ownerID,
 	})
-	if errors.Is(err, pgx.ErrNoRows) && c.Harness == providers.EngineClaude {
+	if errors.Is(err, pgx.ErrNoRows) && (c.Harness == providers.EngineClaude || c.Harness == providers.EngineCodex) {
 		if c.ProviderID == nil {
 			return s.freezeSelectedOperatorCandidate(ctx, q, ownerID, c, uuid.UUID(id.Bytes))
 		}
@@ -102,7 +102,7 @@ func (s *Service) freezeCandidate(ctx context.Context, q *store.Queries, ownerID
 	return frozen, nil
 }
 
-// freezeSelectedOperatorCandidate freezes the owner's selected Claude source when it is an organization-funded
+// freezeSelectedOperatorCandidate freezes the owner's selected source when it is an organization-funded
 // definition. Like the run freeze, the lock reads by the selection's identity with no grant term, and the grant,
 // key and destination facts the candidate keeps come from the separate re-read after it. Unlike the run freeze,
 // which answers every unusable reason with a 409 provider_source_unusable carrying the reason, an eval reads not
@@ -110,10 +110,10 @@ func (s *Service) freezeCandidate(ctx context.Context, q *store.Queries, ownerID
 // credential.
 func (s *Service) freezeSelectedOperatorCandidate(ctx context.Context, q *store.Queries, ownerID uuid.UUID, c Candidate, id uuid.UUID) (store.CreateEvalCandidateParams, error) {
 	frozen := candidateParams(c)
-	if _, err := q.LockSelectedProviderForFreeze(ctx, store.LockSelectedProviderForFreezeParams{UserID: ownerID, Engine: providers.EngineClaude}); err != nil {
+	if _, err := q.LockSelectedProviderForFreeze(ctx, store.LockSelectedProviderForFreezeParams{UserID: ownerID, Engine: c.Harness}); err != nil {
 		return frozen, mapNotFound(err)
 	}
-	row, err := q.GetUserProviderSource(ctx, store.GetUserProviderSourceParams{ID: ownerID, Engine: providers.EngineClaude})
+	row, err := q.GetUserProviderSource(ctx, store.GetUserProviderSourceParams{ID: ownerID, Engine: c.Harness})
 	if err != nil {
 		return frozen, mapNotFound(err)
 	}
@@ -121,7 +121,7 @@ func (s *Service) freezeSelectedOperatorCandidate(ctx context.Context, q *store.
 	if !ok {
 		return frozen, ErrCredentialBinding
 	}
-	res := workersvc.EvaluateProviderSource(providers.EngineClaude, row, func(candidate string) (string, bool) {
+	res := workersvc.EvaluateProviderSource(c.Harness, row, func(candidate string) (string, bool) {
 		return candidate, checker.EvalProviderBaseURLAllowed(candidate)
 	})
 	switch res.State {
@@ -136,7 +136,7 @@ func (s *Service) freezeSelectedOperatorCandidate(ctx context.Context, q *store.
 	if !res.Source.Operator || res.Source.ProviderID != id {
 		return frozen, ErrCredentialBinding
 	}
-	if c.Model == "inherit" {
+	if c.Harness == providers.EngineClaude && c.Model == "inherit" {
 		frozen.Model = "sonnet"
 	}
 	if err := s.validateProviderProfile(c.Harness, frozen.Model, row.Protocol.String, row.AuthStyle.String, row.BaseUrl.String, row.ModelMap); err != nil {
@@ -202,7 +202,7 @@ func (s *Service) freezeOperatorCandidate(ctx context.Context, q *store.Queries,
 	if rev.Engine != c.Harness {
 		return frozen, fmt.Errorf("%w: provider and candidate harness differ", ErrInvalidRequest)
 	}
-	if c.Model == "inherit" {
+	if c.Harness == providers.EngineClaude && c.Model == "inherit" {
 		frozen.Model = "sonnet"
 	}
 	if err := s.validateProviderProfile(c.Harness, frozen.Model, rev.Protocol, rev.AuthStyle, rev.BaseUrl, rev.ModelMap); err != nil {
@@ -279,7 +279,7 @@ func (s *Service) validateFrozenCredential(ctx context.Context, q *store.Queries
 // any in-flight revoke, edit or key write, so the plain reads after it see what that writer committed. Every fact
 // that no longer matches what the draft froze is ErrAdmissionChanged; a failed query is returned as it is.
 func (s *Service) validateFrozenOperatorCredential(ctx context.Context, q *store.Queries, ownerID uuid.UUID, c store.EvalCandidate) error {
-	if c.Harness != providers.EngineClaude {
+	if c.Harness != providers.EngineClaude && c.Harness != providers.EngineCodex {
 		return ErrAdmissionChanged
 	}
 	id := uuid.UUID(c.ProviderID.Bytes)

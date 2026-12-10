@@ -286,6 +286,7 @@ const (
 	// issue #4947. It is emitted only after a re-count with the mode unset finds such a worker, so a fleet
 	// that is missing more than this capability keeps today's judge, job or generic reason.
 	reasonNoCodexProviderOperatorCapableWorker = "no worker that supports organization-funded Codex providers (codex_provider_operator_v1) is online"
+	reasonNoOrganizationEvalOutputGuardWorker  = "no worker that screens organization-funded Codex eval output (codex_provider_operator_eval_v1) is online"
 	// reasonNoProviderJobCapableWorker (PRD #4322 M1b) is the job counterpart: a provider-bound JOB
 	// needs claude_provider_job_v1 (and claude_provider_v1) on a non-Docker job runner, so a fleet that
 	// only supports ordinary provider runs or vendor jobs still leaves it queued, and this names why.
@@ -1617,16 +1618,29 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 		if r.Kind == runkind.EvalTrial && evalTrialNeedsReclaim(r.ModelProviderKeyMode, r.ClaimGeneration >= 1) {
 			protocol, unavailable = capability.EvalTrialReclaimV1, reasonNoEvalTrialReclaimWorker
 		}
+		orgEval := r.ModelProviderKeyMode.Valid && organizationCodexEval(r.Harness, r.Kind, r.ModelProviderKeyMode.String)
+		matches := func(w store.ListWorkersByUserRow, ignoreOutputScreen bool) bool {
+			if w.Status != "online" || w.IsolatedLane || !slices.Contains(w.ProtocolCapabilities, protocol) ||
+				(r.EvalGradePairwise && !slices.Contains(w.ProtocolCapabilities, capability.EvalGradePairwiseV1)) ||
+				(orgEval && r.Kind == runkind.EvalTrial && !slices.Contains(w.ProtocolCapabilities, capability.EvalTrialV1)) {
+				return false
+			}
+			if !orgEval && (r.Kind != runkind.EvalGrade || !r.ModelProviderKeyMode.Valid) {
+				return true
+			}
+			caps := w.ProtocolCapabilities
+			if ignoreOutputScreen && !slices.Contains(caps, capability.CodexProviderOperatorEvalV1) {
+				caps = append(slices.Clone(caps), capability.CodexProviderOperatorEvalV1)
+			}
+			return workerSupportsProvider(store.Worker{ProtocolCapabilities: caps}, r.Harness, r.Kind, r.ModelProviderKeyMode.String, r.EgressProfileID.Valid)
+		}
 		workers, err := s.q.ListWorkersByUser(ctx, r.UserID)
 		if err != nil {
 			slog.Error("health: list eval workers", "run_id", r.ID, "error", err)
-		} else if !slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
-			return w.Status == "online" && !w.IsolatedLane &&
-				slices.Contains(w.ProtocolCapabilities, protocol) &&
-				(!r.EvalGradePairwise || slices.Contains(w.ProtocolCapabilities, capability.EvalGradePairwiseV1)) &&
-				(r.Kind != runkind.EvalGrade || !r.ModelProviderKeyMode.Valid ||
-					workerSupportsProvider(store.Worker{ProtocolCapabilities: w.ProtocolCapabilities}, r.Harness, r.Kind, r.ModelProviderKeyMode.String, r.EgressProfileID.Valid))
-		}) {
+		} else if !slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool { return matches(w, false) }) {
+			if orgEval && slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool { return matches(w, true) }) {
+				return reasonNoOrganizationEvalOutputGuardWorker
+			}
 			return unavailable
 		}
 	}

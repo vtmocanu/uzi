@@ -1,6 +1,6 @@
 # ADR-4324: Admin-shared provider definitions with per-user keys (Claude and Codex engines)
 
-**Status**: Accepted (PRD #4324, issue #4324). Delivered 2026-11-23 for the Claude engine with `per_user_key` custody only; amended for #4633 (2026-11-25) to admit the Codex engine, see [the amendment](#amended-for-4633-2026-11-25). Hosted acceptance of the Codex amendment is likewise owner acceptance, not verified here. Hosted acceptance is a separate maintainer-owned issue, not verified by this delivery. Amended for #4540 M1 (2026-11-27, staged organization keys) and M2 (2026-11-29, explicit recipients and next-claim revocation), see [the M2 amendment](#amended-for-4540-m2-2026-11-29); hosted acceptance of both is owner acceptance (#4770), not verified here. Amended for #4900 (2026-12-05, organization-funded Claude providers for evals), see [the #4900 amendment](#amended-for-4900-2026-12-05); #4900 needs no hosted acceptance beyond exact-head CI. Amended for [#5028 M1](#amended-for-5028-m1-2026-12-07) to stage Codex organization keys. Amended for [#5028 M2](#amended-for-5028-m2-2026-12-09) to enable granted Codex recipients.
+**Status**: Accepted (PRD #4324, issue #4324). Delivered 2026-11-23 for the Claude engine with `per_user_key` custody only; amended for #4633 (2026-11-25) to admit the Codex engine, see [the amendment](#amended-for-4633-2026-11-25). Hosted acceptance of the Codex amendment is likewise owner acceptance, not verified here. Hosted acceptance is a separate maintainer-owned issue, not verified by this delivery. Amended for #4540 M1 (2026-11-27, staged organization keys) and M2 (2026-11-29, explicit recipients and next-claim revocation), see [the M2 amendment](#amended-for-4540-m2-2026-11-29); hosted acceptance of both is owner acceptance (#4770), not verified here. Amended for #4900 (2026-12-05, organization-funded Claude providers for evals), see [the #4900 amendment](#amended-for-4900-2026-12-05); #4900 needs no hosted acceptance beyond exact-head CI. Amended for [#5028 M1](#amended-for-5028-m1-2026-12-07) to stage Codex organization keys. Amended for [#5028 M2](#amended-for-5028-m2-2026-12-09) to enable granted Codex recipients. Amended for [#5028 M3](#amended-for-5028-m3-2026-12-10) to cover evals.
 **Date**: 2026-11-23
 **Deciders**: the maintainer + agent team; the owner decisions of 2026-11-20 (the per-user-key split, the accepted redirect residual) and 2026-11-23 (the image-only rollback stance, deleting the owner-only Claude source twins) are in the PRD Decision Log.
 **Related**: [PRD #4324](../prds/done/4324-admin-shared-providers.md) (Decision Log D1-D11 and the delivery entries), [ADR-4320](4320-custom-model-providers.md) (the provider core, the owner-only model this extends), umbrella #4319.
@@ -354,7 +354,7 @@ Organization-funded (`operator_key`) **Claude** providers for evals, as an eval 
 
 ### Behaviour
 
-- **Who and where.** A granted user creates an eval whose Claude candidate uses an organization-funded provider, either as their selected Claude source or by explicit provider id (`--provider-id label=<id>`, API candidate `provider_id`), and whose Claude lead or cross reviewer names one explicitly (`--lead-reviewer-provider` or `--cross-reviewer-provider`, by name or id; API reviewer object `provider` UUID). The draft freezes the organization key binding (the custody row id, `key_rev` and the provider revision); the key itself is never shown or stored per user. A reviewer with no named provider does not take the selected source (`freezeReviewer` reads a source only for an explicit provider id). A Codex candidate or reviewer cannot use one and gets the same 404 as an unknown id.
+- **Who and where.** A granted user creates an eval whose Claude candidate uses an organization-funded provider, either as their selected Claude source or by explicit provider id (`--provider-id label=<id>`, API candidate `provider_id`), and whose Claude lead or cross reviewer names one explicitly (`--lead-reviewer-provider` or `--cross-reviewer-provider`, by name or id; API reviewer object `provider` UUID). The draft freezes the organization key binding (the custody row id, `key_rev` and the provider revision); the key itself is never shown or stored per user. A reviewer with no named provider does not take the selected source (`freezeReviewer` reads a source only for an explicit provider id). At #4900, a Codex candidate or reviewer could not use one and got the same 404 as an unknown id.
 - **Create.** A user who is not granted (never granted, or revoked) gets the same 404 as for an unknown id, whatever else is true of the definition, and also when the definition is their selected source. Unlike run create, which answers `provider_source_unusable` with the cause `not_granted`, an eval reads a not-granted or missing selected source as an unknown definition. A granted user whose definition is unusable (retired, no key, key disabled, or its URL no longer allowed) gets 422 with reason `no_credential_for_harness` (credential unavailable).
 - **Confirm.** Confirm re-checks the grant, the key (the same key and generation, still enabled), retirement, the frozen revision and, for the frozen profile, the destination allowlist. A change in the grant, key, retirement or revision since the draft is refused with 409 and reason `eval_admission_changed`, and nothing starts. A destination removed from the allowlist since the draft, or a profile that became invalid, is refused with 422 and reason `no_credential_for_harness`, not 409 (`validateFrozenOperatorCredential` ends in `validateProviderProfile`, which returns `ErrCredentialUnavailable`, and `writeEvalError` answers that 422), and nothing starts. A trial admission refused for one of these reasons after the eval started is a permanent admission error: it fails the whole eval as `configuration_invalidated` (`StopEvalAdmission` with status `failed`), so its remaining trials never start; an operational error such as a lock timeout propagates and never stops the eval. An admin edit of the definition does not refuse anything: trials and grades keep the frozen revision.
 - **Trial claim.** Revocation, key rotation, disabling and removal of the destination take effect at the trial's next claim, as on the other run lanes: the trial fails with a reason that begins with the typed reason (`provider_not_granted`, `provider_binding_stale` or `provider_destination_not_allowed`; the stale-binding refusal can carry a detail, as in `provider_binding_stale: <detail>`). A claim already delivered keeps its key until the run ends. A retired definition fails a granted owner's not-yet-claimed trial as `configuration_invalidated`; retirement is never disclosed to an owner who lost the grant. A trial claim refused for these causes does not park the trial: `invalidateEvalClaim` runs `StopEvalAdmission` with status `failed` and reason `configuration_invalidated`, so the whole eval fails and its remaining trials never start, as for a refused trial admission.
@@ -573,3 +573,57 @@ M2 removes the server-side Codex grant refusal, so administrators enforce this r
 See [the stopped-API rollback procedure](../docs/providers.md#before-rolling-back-an-image-codex-organization-keys)
 for the per-target blockers. The placement migration's Down restores the previous worker-admission
 function.
+
+## Amended for #5028 M3 (2026-12-10)
+
+Organization-funded Codex evals reuse the #4900 freeze, admission, claim, grader-input and
+settlement fences. A candidate uses the selected Codex source or an explicit provider ID.
+A lead or cross reviewer names a provider for its own engine. This covers single and pairwise
+grades, including mixed Codex and Claude reviewer roles. An ungranted caller gets the unknown-ID
+404. A frozen binding has no credential fallback. The Claude behavior and accepted residuals above
+still apply. Codex retains the owner's D2 runtime redirect and D3 recipient-copy acceptances,
+including for eval traffic. Hosted grants stay empty and **All users** stays off under #4540 D31
+until #4770 M1 passes or the owner revises D31. Admin create and Test can proceed.
+
+### Claim and output boundaries
+
+- **Worker admission.** An organization-funded Codex trial or grade needs
+  `codex_provider_operator_v1` and `codex_provider_operator_eval_v1` on the same worker, in addition
+  to the applicable provider and eval capabilities. This includes `eval_trial_v1` and
+  `eval_trial_reclaim_v1` for trials, `eval_grade_v1` and `eval_grade_provider_v1` for provider
+  grades, and `eval_grade_pairwise_v1` for pairwise grades. Claim, placement, counts, wake and reap
+  use the same capability floor.
+- **Claim and wire.** The API applies D38's numeric-only and JSON structural key-shape refusal
+  before delivering an organization-funded Codex eval claim. Admin saving and Test remain
+  available. The claim adds the optional top-level `organization_output_guard_required` bit,
+  sent as `true` for these claims. The provider payload stays unchanged. Mode, custody ID and key
+  revision stay server-side. The worker validates the marker and installs the run- and
+  generation-scoped guard before using the credential, including before grader input.
+- **Output and settlement.** The worker screens serialized trial messages, usage, state and lead
+  configuration, grade results and worker logs for supported key forms. It refuses payloads it
+  cannot establish as safe. Marked trials keep their output buffer in memory and use no message
+  spill or terminal journal. If the worker stops after a refusal or a delivery failure, the
+  API retains its committed prefix, including writes whose reply was lost. Uncommitted output
+  can be lost. An ambiguous artifact upload is left to API reconciliation. If a trial remains
+  claimed, the wall settles it as `wall_exceeded`, or a stale heartbeat or worker re-registration
+  before the wall settles it as infrastructure failure `worker_lost`. A pre-delivery claim
+  released to the queue under contention still follows #4900 reclaim and its original wall.
+  Per-user eval behavior is unchanged.
+
+### Migration and rollback
+
+The widen migration replaces the candidate mode check with a check admitting `operator_key`
+on Claude and Codex, then a separate migration validates it. The widen migration adds mode-aware
+grading protocol function overloads and keeps the existing signatures available to older images.
+Both Downs lock `evals` before `eval_candidates` and refuse while a Codex operator candidate,
+lead reviewer pin or cross reviewer pin exists. The widen Down restores the Claude-only check
+and drops the added function signatures. The validation Down leaves the validated check in place
+after applying its guard.
+
+The stopped-API image check also catches nonterminal Codex organization-funded trial and grade
+runs, including orphaned runs that the schema guard cannot see. Its three eval binding rows carry
+the eval UUID as the fifth column, `eval_id`, with NULL `run_id`. Rolling back past M3 clears these
+eval blockers. Rolling back past M2 also clears Codex selections and remaining nonterminal Codex
+organization-funded runs. Rolling back past M1 additionally requires deleting the Codex organization
+definitions. See [the stopped-API rollback procedure](../docs/providers.md#before-rolling-back-an-image-codex-organization-keys)
+and [the owner decisions in PRD #5028](../prds/5028-codex-organization-funded-provider-keys.md#decision-log).

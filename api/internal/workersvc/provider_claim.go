@@ -540,10 +540,15 @@ func (s *Service) assembleOperatorBinding(ctx context.Context, run store.Run) (*
 	if err != nil {
 		return nil, fmt.Errorf("%w: the organization key could not be decrypted", errCredentialUnavailable)
 	}
-	credential := string(plain)
-	for i := range plain {
-		plain[i] = 0
+	if requiresOrganizationEvalOutputGuard(run) && providers.CrossCheckKeyShape(plain) != "" {
+		clear(plain)
+		if run.Kind == runkind.EvalTrial {
+			return nil, &providerClaimRefusal{Reason: EvalConfigurationInvalidated}
+		}
+		return nil, errCredentialUnavailable
 	}
+	credential := string(plain)
+	clear(plain)
 	return &ClaimProviderBinding{
 		ProviderID: pid.String(),
 		Revision:   rev.Revision,
@@ -665,10 +670,34 @@ func workerSupportsProvider(w store.Worker, engine, kind, mode string, isolated 
 			slices.Contains(w.ProtocolCapabilities, capability.CodexRuntimeV3) &&
 			(kind != runkind.Judge || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderJudgeV1)) &&
 			((kind != runkind.CrossCheck && kind != runkind.EvalGrade) || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderCheckerV1)) &&
-			(mode != providerKeyModeOperator || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderOperatorV1))
+			(mode != providerKeyModeOperator || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderOperatorV1)) &&
+			(!organizationCodexEval(engine, kind, mode) || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderOperatorEvalV1))
 	default:
 		return false
 	}
+}
+
+func organizationCodexEval(engine, kind, mode string) bool {
+	return engine == harnessCodex && mode == providerKeyModeOperator &&
+		(kind == runkind.EvalTrial || kind == runkind.EvalGrade)
+}
+
+func requiresOrganizationEvalOutputGuard(run store.Run) bool {
+	return run.ModelProviderKeyMode.Valid && organizationCodexEval(run.Harness, run.Kind, run.ModelProviderKeyMode.String)
+}
+
+func validOrganizationEvalClaim(run store.Run, payload *ClaimPayload) bool {
+	required := requiresOrganizationEvalOutputGuard(run)
+	if payload == nil || payload.OrganizationOutputGuardRequired != required {
+		return false
+	}
+	if !required {
+		return true
+	}
+	binding := payload.Secrets.Provider
+	return payload.Kind == run.Kind && payload.RunID == run.ID.String() &&
+		payload.ClaimGeneration == run.ClaimGeneration && binding != nil && binding.Engine == harnessCodex &&
+		binding.KeyMode == providerKeyModeOperator
 }
 
 // workerSupportsRunProvider is workerSupportsProvider for a caller holding the run row: the engine, the

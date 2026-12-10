@@ -111,19 +111,23 @@ provider's base URL or auth style, and deleting a provider, are web-only for the
 **Cross-check is stricter about the key's shape.** A provider-bound plan or code cross-check
 (Claude or Codex checker) refuses to run when the key is made only of number characters (digits,
 `.`, `e`, `E`, `+`, `-`) or holds any of `"` `\` `,` `:` `[` `]` `{` `}`. It does so before any
-model or gateway request: the check is unavailable, with the diagnostic `provider_key_shape` on
-the checker run. A key like that could be written across several JSON tokens, or be re-encoded
-after the worker checks it (stored JSON reordered, a number expanded), so the worker could not
-show that it stayed out of the results. Settings still saves such a key, and your runs, judge,
-jobs and chat accept it; only cross-check refuses. If you use cross-check on a provider, generate
-a key without those characters and replace the old one. See
-[Cross-check on a Claude provider](#cross-check-on-a-claude-provider).
+model or gateway request. The check is unavailable, with the diagnostic `provider_key_shape` on
+the checker run. A key like that could be written across several JSON tokens or re-encoded
+when JSON is stored, so the worker could not show that it stayed out of the results.
+See [Cross-check on a Claude provider](#cross-check-on-a-claude-provider).
+
+**Organization-funded Codex eval claims apply the same shape rule (D38).** A key with either
+shape is excluded from a Codex organization-funded trial or grade claim before credential delivery.
+Admins can still save and Test it. The eval restriction applies at claim and leaves per-user eval
+keys and Claude evals under their existing rules. Replace the organization key with one that
+passes the shape rule before using it for a Codex eval. See
+[Use an organization-funded provider](./evals.md#use-an-organization-funded-provider).
 
 **Settings and `uzi provider test` warn about that shape.** Saving a key (Settings) or testing it
 (Settings, `uzi provider test`) shows a warning with a fixed reason when up-to-date workers would
 refuse cross-check with it: the key holds one of those characters (`structural_character`) or is
-made only of number characters (`number_only`). The key is still saved and keeps working for runs,
-the judge, jobs and chat. Nothing is stored, so a later list or GET does not show the warning, and
+made only of number characters (`number_only`). Saving and testing stay available. Ordinary runs, judges, and supported jobs and chat still accept
+these shapes. The warning is not stored, so a later list or GET does not show it, and
 no part of the key is ever shown. The warning describes the rule up-to-date workers apply: Codex
 checker workers released before this rule do not enforce it until they are upgraded, and a
 provider-bound Claude checker already needs an upgraded worker (both under **Worker capability and
@@ -519,6 +523,10 @@ unavailable with no verdict (`provider_source_unusable` internally; no new publi
   lead worker. Plan checks wait for a capable worker until their deadline, then take the human gate.
   Update the API and worker images together. An upgraded worker that registered with the older API
   can advertise the capability through its first protocol-refresh heartbeat after the API upgrade.
+- **Organization-funded eval claims.** Codex trials and grades also need
+  `codex_provider_operator_eval_v1`, alongside `codex_provider_operator_v1` and the standard
+  trial or grade requirements. Queued work waits for a worker with both capabilities. See
+  [Use an organization-funded provider](./evals.md#use-an-organization-funded-provider).
 - **Capability.** Workers advertise `codex_provider_v1` together with the Codex harness
   capabilities. The api admits a Codex provider claim only to a worker advertising
   `codex_provider_v1`, `codex_harness_v1`, `codex_runtime_v2` and `codex_runtime_v3` on the same
@@ -629,7 +637,7 @@ An admin can create an **organization-funded** shared definition for either Clau
 for the definition, and verify it with admin **Test**. New definitions start with no recipients. A grant
 lets a user select it as their source for its engine and use the organization key as their sole model
 credential. Codex supports issue, task, prompt and self-improve runs, CI fixes, MR rework and other
-supported successors, judges and cross-checks. Codex chat, jobs and evals cannot use the organization key.
+supported successors, judges, cross-checks and evals. Codex chat and jobs cannot use the organization key.
 See [PRD #5028](../prds/5028-codex-organization-funded-provider-keys.md).
 
 - **Create.** In **Admin → Shared providers**, choose the engine and organization-key mode.
@@ -736,9 +744,9 @@ The API accepts grant writes in M2, so the administrator enforces this rollout r
   organization has no key for this provider yet. Ask an admin to add one", or that the key is disabled
   or the provider retired) and the server refuses with `provider_source_unusable`. The key's state
   shows as **No organization key** or **Organization key disabled**, never a "Set a key" prompt.
-- **Evals.** A granted user can also use it in an [eval](./evals.md#use-an-organization-funded-provider):
-  for a Claude candidate (as the selected Claude source, or by provider id) and for a Claude lead or
-  cross reviewer (named explicitly). A Codex candidate or reviewer cannot use one.
+- **Evals.** A granted user can use it for a candidate on either engine (as that engine's selected
+  source or by explicit provider ID) or for a lead or cross reviewer (by explicit provider). See
+  [Use an organization-funded provider](./evals.md#use-an-organization-funded-provider).
 - **Not granted.** A user who is not granted gets the same 404 or empty result as for an unknown id:
   the definition cannot be listed, read, selected or probed, and its name and URL are not disclosed.
   One exception: an eval you created while granted keeps showing you its frozen consent summary (the
@@ -756,7 +764,7 @@ The API accepts grant writes in M2, so the administrator enforces this rollout r
 
 #### Revocation and holds
 
-For a run bound to a Claude organization key, a revoke or rotation takes effect at its **next claim**.
+For a run bound to an organization key, a revoke or rotation takes effect at its **next claim**.
 A claim already delivered keeps its authority until the run ends. Cancel a run for an immediate
 stop. A claim decides twice, once before
 it opens the key (a denial there opens nothing) and again after the open and before delivery (a revoke
@@ -866,45 +874,76 @@ details: [ADR-4324](../adr/4324-admin-shared-providers.md).
 
 #### Before rolling back an image (Codex organization keys)
 
-An image that predates #5028 M2 cannot use a Codex organization-funded source or run binding. A rollback
-to M1 can keep definitions staged for admins, but must clear selections and drain nonterminal runs
-first. An image or schema from before M1 also requires deleting the definitions. Retirement leaves the
-definition row in place.
+An image that predates #5028 M3 cannot use a Codex organization-funded eval binding. An image
+that predates M2 also cannot use a Codex organization-funded source or run binding. Rolling back
+past M1 also requires deleting the definitions. Retirement leaves the definition row in place.
 
-1. **Drain or cancel affected work** and clear affected Codex selections while the current API is
-   running. Use `uzi provider use --none --engine codex` as the user who selected the source.
+1. **Drain or cancel affected work while the current API is running.** To roll back past M3, each
+   eval owner drains or cancels the affected eval, waits for its trials and grades to end, saves any
+   needed artifacts and deletes the eval with `uzi eval delete <eval-id>`. Follow step 1 of
+   [Before rolling back an image (organization-funded evals)](#before-rolling-back-an-image-organization-funded-evals)
+   for artifact export and holdout cleanup. To roll back past M2, also clear affected Codex selections
+   with `uzi provider use --none --engine codex` as each selecting user and drain or cancel the
+   remaining affected Codex runs.
 2. **Stop the API and keep it stopped.** On Kubernetes, set `api.replicaCount: 0` in the authoritative
    GitOps source, sync it and wait until there are zero API pods. On Compose, stop the `api` service.
 3. **Run the check** with `psql` against the API's primary database, inside `BEGIN READ ONLY;` and
-   `ROLLBACK;`. Proceed only if the query succeeds and reports no blocker for the rollback target.
+   `ROLLBACK;`. It returns `blocker`, `user_id`, `provider_id`, `run_id` and `eval_id` in that
+   order. Proceed only if the query succeeds and reports no blocker for the rollback target.
 
    ```sql
-   SELECT 'codex_operator_definition' AS blocker, NULL::uuid AS user_id, p.id AS provider_id, NULL::uuid AS run_id
+   SELECT 'codex_operator_definition' AS blocker, NULL::uuid AS user_id, p.id AS provider_id,
+          NULL::uuid AS run_id, NULL::uuid AS eval_id
      FROM model_providers p WHERE p.engine = 'codex' AND p.credential_mode = 'operator_key'
    UNION ALL
-   SELECT 'codex_operator_selection', u.id, u.codex_provider_id, NULL::uuid
+   SELECT 'codex_operator_selection', u.id, u.codex_provider_id, NULL::uuid, NULL::uuid
      FROM users u JOIN model_providers p ON p.id = u.codex_provider_id
     WHERE p.engine = 'codex' AND p.credential_mode = 'operator_key'
    UNION ALL
-   SELECT 'nonterminal_codex_operator_' || r.kind, r.user_id, r.model_provider_id, r.id
+   SELECT 'nonterminal_codex_operator_' || r.kind, r.user_id, r.model_provider_id, r.id, NULL::uuid
      FROM runs r
     WHERE r.model_provider_id IS NOT NULL AND r.harness = 'codex'
       AND r.model_provider_key_mode = 'operator_key'
       AND r.status NOT IN ('completed', 'failed', 'cancelled')
-    ORDER BY 1, 2, 3, 4;
+   UNION ALL
+   SELECT DISTINCT 'codex_operator_eval_candidate', e.owner_user_id, c.provider_id, NULL::uuid, e.id
+     FROM eval_candidates c JOIN evals e ON e.id = c.eval_id
+    WHERE c.harness = 'codex' AND c.provider_key_mode = 'operator_key'
+   UNION ALL
+   SELECT 'codex_operator_eval_lead_reviewer', e.owner_user_id,
+          (e.grade_config -> 'lead_reviewer' ->> 'provider')::uuid, NULL::uuid, e.id
+     FROM evals e
+    WHERE e.grade_config -> 'lead_reviewer' ->> 'harness' = 'codex'
+      AND e.grade_config ->> 'provider_key_mode' = 'operator_key'
+   UNION ALL
+   SELECT 'codex_operator_eval_cross_reviewer', e.owner_user_id,
+          (e.grade_config -> 'cross_reviewer' ->> 'provider')::uuid, NULL::uuid, e.id
+     FROM evals e
+    WHERE e.grade_config -> 'cross_reviewer' ->> 'harness' = 'codex'
+      AND e.grade_config -> 'cross_binding' ->> 'provider_key_mode' = 'operator_key'
+    ORDER BY 1, 2, 3, 4, 5;
    ```
 
-4. **Resolve blockers on the current API, then stop it and repeat the check.** A
-   `codex_operator_selection` or `nonterminal_codex_operator_*` blocks rolling back past M2. Clear the
-   selection or drain or cancel the listed run as its owner. A `codex_operator_definition` blocks rolling
-   back past M1. Clear any selection that prevents deletion, then delete it through the admin
-   `DELETE /api/admin/providers/{id}` route. The M1 migration Down also refuses while one exists.
+4. **Resolve blockers on the current API, then stop it and repeat the check.**
+   - **Past M3:** `codex_operator_eval_candidate`, `codex_operator_eval_lead_reviewer` and
+     `codex_operator_eval_cross_reviewer` identify the eval by UUID in `eval_id`, with `run_id`
+     NULL. The listed owner drains and deletes it as in step 1, including drafts and finished evals
+     that still have a frozen binding. `nonterminal_codex_operator_eval_trial` and
+     `nonterminal_codex_operator_eval_grade` also block this rollback, including runs left behind by
+     a deleted eval. Use the run ID and the cancellation procedure in step 4 of
+     [Before rolling back an image (organization-funded evals)](#before-rolling-back-an-image-organization-funded-evals).
+     The M3 schema Down also refuses while any of the three Codex eval binding cases exists.
+   - **Past M2:** `codex_operator_selection` and every `nonterminal_codex_operator_*` row block
+     rollback. The listed user clears the selection or drains or cancels the listed run.
+   - **Past M1:** `codex_operator_definition` also blocks rollback. Clear any selection that
+     prevents deletion, then delete the definition through the admin
+     `DELETE /api/admin/providers/{id}` route. The M1 migration Down also refuses while one exists.
 5. **Replace the image while the API is still stopped.** Pin the older chart and API image with
-   `api.replicaCount: 0` in GitOps, or pin the older image before starting the Compose service. The M2
-   placement migration's Down is optional when rolling back to M1. Run it only with the API stopped
-   or the older image serving, since the current image can reapply it at boot. Confirm the API is
-   still stopped before image replacement and before restoring replicas or starting the service.
-   If the current API restarted during the procedure, stop it and repeat from step 2.
+   `api.replicaCount: 0` in GitOps, or pin the older image before starting the Compose service.
+   Run any schema downgrade while the API is stopped. The M2 placement migration's Down is optional
+   when rolling back to M1. Confirm the API is still stopped before image replacement and before
+   restoring replicas or starting the service. If the current API restarted during the procedure,
+   stop it and repeat from step 2.
 
 #### Before rolling back an image (organization-funded evals)
 

@@ -132,12 +132,22 @@ type opEvalClaim struct {
 
 func newOpEvalClaim(t *testing.T) *opEvalClaim {
 	t.Helper()
+	return newOpEvalClaimFor(t, harnessClaude)
+}
+
+func newOpEvalClaimFor(t *testing.T, engine string) *opEvalClaim {
+	t.Helper()
 	pf := newPCFix(t)
 	enableEvalClaim(pf)
 	// An organization-funded trial is claimable only by a worker that accepts a reclaim (issue #4900).
 	pf.env.exec(`UPDATE workers SET protocol_capabilities = array_append(protocol_capabilities, $2) WHERE id = $1`,
 		pf.workerID, capability.EvalTrialReclaimV1)
-	d := newOpDef(t, pf.env, pf.userID)
+	d := newOpDefFor(t, pf.env, pf.userID, engine)
+	model, decoyKind := "haiku", "anthropic_compatible_key"
+	if engine == harnessCodex {
+		model, decoyKind = "default", "openai_compatible_key"
+		addOrganizationEvalCaps(pf)
+	}
 	gw := newEvalGateway(t)
 	pf.env.exec(`UPDATE model_provider_revisions SET base_url = $2 WHERE provider_id = $1 AND revision = 1`, d.op, gw.base)
 	pf.svc.p.ProviderAllowedBaseURLs = []string{gw.base}
@@ -146,11 +156,11 @@ func newOpEvalClaim(t *testing.T) *opEvalClaim {
 	// The decoy is the fallback a wrong code path would find: the owner's own Claude provider key, filed
 	// under the SAME id as the organization custody row and for the same definition.
 	pf.env.exec(`INSERT INTO user_secrets (id, user_id, kind, label, is_default, auto_eligible, ciphertext, sealed_with, provider_id, provider_scope_id)
-	    VALUES ($1, $2, 'anthropic_compatible_key', $3, false, false, decode('01','hex'), 'master', $4, '00000000-0000-0000-0000-000000000000'::uuid)`,
-		d.custody, pf.userID, "decoy-"+uuid.NewString(), d.op)
+	    VALUES ($1, $2, $5, $3, false, false, decode('01','hex'), 'master', $4, '00000000-0000-0000-0000-000000000000'::uuid)`,
+		d.custody, pf.userID, "decoy-"+uuid.NewString(), d.op, decoyKind)
 	d.grant()
 	f.trial = admitEvalCandidateForClaim(t, pf.cdFix, store.CreateEvalCandidateParams{
-		Label: "a", Harness: "claude", Model: "haiku", Effort: "medium", Trials: 1,
+		Label: "a", Harness: engine, Model: model, Effort: "medium", Trials: 1,
 		ProviderID: pgconv.UUID(d.op), ProviderRevision: pgtype.Int4{Int32: 1, Valid: true},
 		ProviderKeyMode: pgconv.TextOrNull(providerKeyModeOperator), ProviderKeySecretID: pgconv.UUID(d.custody),
 		ProviderKeyRev: pgtype.Int8{Int64: d.custRev, Valid: true},

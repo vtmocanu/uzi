@@ -41,10 +41,20 @@ type opGradeClaim struct {
 // stored, so a test can make the pin disagree with the run.
 func newOpGradeClaim(t *testing.T, mutate ...func(pin map[string]any)) *opGradeClaim {
 	t.Helper()
+	return newOpGradeClaimFor(t, harnessClaude, mutate...)
+}
+
+func newOpGradeClaimFor(t *testing.T, engine string, mutate ...func(pin map[string]any)) *opGradeClaim {
+	t.Helper()
 	pf := newPCFix(t)
 	pf.env.exec(`UPDATE workers SET protocol_capabilities = protocol_capabilities || $2::text[] WHERE id = $1`, pf.workerID,
 		[]string{capability.EvalGradeV1, capability.EvalGradeProviderV1, capability.ClaudeProviderJudgeV1})
-	d := newOpDef(t, pf.env, pf.userID)
+	d := newOpDefFor(t, pf.env, pf.userID, engine)
+	model, decoyKind := "haiku", "anthropic_compatible_key"
+	if engine == harnessCodex {
+		model, decoyKind = "default", "openai_compatible_key"
+		addOrganizationEvalCaps(pf)
+	}
 	gw := newEvalGateway(t)
 	pf.env.exec(`UPDATE model_provider_revisions SET base_url = $2 WHERE provider_id = $1 AND revision = 1`, d.op, gw.base)
 	pf.svc.p.ProviderAllowedBaseURLs = []string{gw.base}
@@ -53,16 +63,16 @@ func newOpGradeClaim(t *testing.T, mutate ...func(pin map[string]any)) *opGradeC
 	// The decoy is the fallback a wrong code path would find: the owner's own Claude provider key, filed under
 	// the SAME id as the organization custody row and for the same definition.
 	pf.env.exec(`INSERT INTO user_secrets (id, user_id, kind, label, is_default, auto_eligible, ciphertext, sealed_with, provider_id, provider_scope_id)
-	    VALUES ($1, $2, 'anthropic_compatible_key', $3, false, false, decode('01','hex'), 'master', $4, '00000000-0000-0000-0000-000000000000'::uuid)`,
-		d.custody, pf.userID, "decoy-"+uuid.NewString(), d.op)
+	    VALUES ($1, $2, $5, $3, false, false, decode('01','hex'), 'master', $4, '00000000-0000-0000-0000-000000000000'::uuid)`,
+		d.custody, pf.userID, "decoy-"+uuid.NewString(), d.op, decoyKind)
 	d.grant()
 	pf.env.exec(`INSERT INTO runs (id, user_id, repo_id, kind, issue_title, issue_description, status, report_only, harness, model, effort,
 	    model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
-	    VALUES ($1, $2, $3, 'eval_grade', 'Grade fixture', '', 'queued', true, 'claude', 'haiku', 'medium', $4, 1, 'operator_key', $5, $6)`,
-		f.run, pf.userID, pf.repoID, d.op, d.custody, d.custRev)
+	    VALUES ($1, $2, $3, 'eval_grade', 'Grade fixture', '', 'queued', true, $7, $8, 'medium', $4, 1, 'operator_key', $5, $6)`,
+		f.run, pf.userID, pf.repoID, d.op, d.custody, d.custRev, engine, model)
 	seedNativeGradeLedger(t, pf.env, pf.userID, pf.repoID, f.run, gradeVendorPin{})
 	pin := map[string]any{
-		"lead_reviewer":          map[string]any{"harness": "claude", "model": "haiku", "provider": d.op.String()},
+		"lead_reviewer":          map[string]any{"harness": engine, "model": model, "provider": d.op.String()},
 		"lead_provider_revision": 1,
 		"endpoint":               gw.base,
 		"rubric_version":         1,

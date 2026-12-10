@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -113,22 +114,6 @@ func (s *Service) DemandWake(ctx context.Context, runID, workerID uuid.UUID) (De
 		return DemandWakeNone, nil
 	}
 
-	if cur, gerr := q.GetHibernationWake(ctx, runID); gerr == nil {
-		rw, held := locked[cur.WorkerID]
-		if !held || (rw.HibernationState != "hibernated" && rw.HibernationState != "preparing") {
-			// Waking: reuse. Settled awake: the run already woke once, and no sibling is woken.
-			return DemandWakeNone, nil
-		}
-		// The row's worker went back to sleep while the run was still queued (a recovery path:
-		// HibernateWorker refuses this while the run is queued). The wake can no longer serve the
-		// run, so the row is dropped and the run is fresh demand.
-		if _, derr := q.DeleteHibernationWake(ctx, store.DeleteHibernationWakeParams{RunID: runID, WorkerID: cur.WorkerID}); derr != nil {
-			return DemandWakeNone, derr
-		}
-	} else if !errors.Is(gerr, pgx.ErrNoRows) {
-		return DemandWakeNone, gerr
-	}
-
 	run, err := q.GetRunByID(ctx, runID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return DemandWakeNone, nil
@@ -136,6 +121,34 @@ func (s *Service) DemandWake(ctx context.Context, runID, workerID uuid.UUID) (De
 	if err != nil {
 		return DemandWakeNone, err
 	}
+	if cur, gerr := q.GetHibernationWake(ctx, runID); gerr == nil {
+		rw, held := locked[cur.WorkerID]
+		if !held {
+			return DemandWakeNone, nil
+		}
+		if rw.HibernationState != "hibernated" && rw.HibernationState != "preparing" {
+			// Recheck a recorded worker under the same locks used for the candidate.
+			if run.Kind != runkind.EvalTrial || !requiresOrganizationEvalOutputGuard(run) {
+				return DemandWakeNone, nil
+			}
+			recordedAdmitted, err := q.HibernationWakeProvenanceAdmits(ctx, store.HibernationWakeProvenanceAdmitsParams{
+				RunID: runID, WorkerID: rw.ID,
+			})
+			if err != nil {
+				return DemandWakeNone, err
+			}
+			if recordedAdmitted && workerSupportsRunProvider(rw, run, run.EgressProfileID.Valid) {
+				return DemandWakeNone, nil
+			}
+		}
+		// A worker that slept again or lost eligibility can no longer serve this wake.
+		if _, derr := q.DeleteHibernationWake(ctx, store.DeleteHibernationWakeParams{RunID: runID, WorkerID: cur.WorkerID}); derr != nil {
+			return DemandWakeNone, derr
+		}
+	} else if !errors.Is(gerr, pgx.ErrNoRows) {
+		return DemandWakeNone, gerr
+	}
+
 	if run.UserID != w.UserID || w.Kind != "hosted" || w.Ephemeral {
 		return DemandWakeNone, nil
 	}
