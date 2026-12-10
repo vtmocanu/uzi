@@ -316,6 +316,8 @@ for (const [budget, observations, expected] of [["phase entry", 0, 9], ["observa
     assert.equal(rows.at(-1)?.truncated, true);
     assert.equal(rows.at(-1)?.seq, 32);
     assert.equal(rows.at(-1)?.phase_entry, 8);
+    assert.equal(rows.at(-1)?.observed_model, observations ? "test-model-2" : null);
+    assert.equal(rows.at(-1)?.observed_model_evidence, observations ? "codex_thread_response" : null);
     assert.ok(rows.every(row => row.observed_model !== "test-model-3"));
   });
 }
