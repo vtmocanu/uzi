@@ -10,6 +10,7 @@ import type { EvalListItem } from "../lib/apiTypes";
 import { evalReasonText } from "../lib/evalReasons";
 import { Alert, Button, Card, EmptyState, ListSkeleton, PageHeader } from "../components/ui";
 import { EvalsIcon, PlusIcon } from "../components/icons";
+import { useOptionalAuth } from "../auth/AuthContext";
 import { EvalComparisonPanel } from "./evals/EvalComparisonPanel";
 import { EvalStatusBadge, humanReason, LINK_BUTTON_CLASS, LocalTime, useRepoLabels } from "./evals/evalParts";
 
@@ -26,6 +27,11 @@ const TD = "px-4 py-3 align-top";
 const MAX_SELECTED = 50;
 
 export function Evals() {
+  const ownerID = useOptionalAuth()?.user?.id;
+  return <OwnerEvals key={ownerID} ownerID={ownerID} />;
+}
+
+function OwnerEvals({ ownerID }: { ownerID?: string }) {
   const repoLabel = useRepoLabels();
   const navigate = useNavigate();
   const location = useLocation();
@@ -136,7 +142,7 @@ export function Evals() {
         />
       ) : (
         <>
-          <EvalComparisonPanel selected={selected} rows={rows} repoLabel={repoLabel} />
+          <EvalComparisonPanel ownerID={ownerID} selected={selected} rows={rows} repoLabel={repoLabel} />
           <Card flush>
             {/* Scrolls sideways on a narrow screen; focusable so a keyboard user can reach the
                 columns past the edge. */}

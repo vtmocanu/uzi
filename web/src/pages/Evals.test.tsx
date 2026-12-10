@@ -30,15 +30,19 @@ function RouterState() {
   return <output data-testid="router-state">{JSON.stringify(useLocation().state)}</output>;
 }
 
-function renderList(state?: unknown) {
-  return render(
+function listRoute(state?: unknown) {
+  return (
     <MemoryRouter initialEntries={[{ pathname: "/evals", state }]}>
       <Routes>
         <Route path="/evals" element={<Evals />} />
       </Routes>
       <RouterState />
-    </MemoryRouter>,
+    </MemoryRouter>
   );
+}
+
+function renderList(state?: unknown) {
+  return render(listRoute(state));
 }
 
 const table = async () => screen.findByRole("table", { name: "Your evals, newest first" });
@@ -367,10 +371,10 @@ describe("Evals comparison", () => {
     compare();
     fireEvent.submit((await screen.findByRole("button", { name: "Save weights" })).closest("form")!);
 
-    first.unmount();
     authOwnerID = "different-owner";
-    renderList();
+    first.rerender(listRoute());
     await table();
+    expect(screen.queryByRole("button", { name: "Save weights" })).toBeNull();
     choose(4772);
     compare();
     const button = await screen.findByRole("button", { name: "Save weights" });
@@ -382,18 +386,43 @@ describe("Evals comparison", () => {
     expect(mocked.compareEvals).toHaveBeenCalledTimes(2);
   });
 
-  it("refreshes a changed saved weight without clearing drafts in other fields", async () => {
+  it("discards the previous owner's in-flight comparison on a session change", async () => {
+    const read = deferred<Awaited<ReturnType<typeof api.compareEvals>>>();
+    mocked.compareEvals.mockReturnValueOnce(read.promise);
+    const list = renderList();
+    await table();
+    choose(4801);
+    compare();
+    expect(screen.getByText("Loading comparison…")).toBeTruthy();
+
+    authOwnerID = "different-owner";
+    list.rerender(listRoute());
+    await table();
+    expect(mocked.compareEvals.mock.calls[0][1]?.aborted).toBe(true);
+    expect(screen.queryByText("Loading comparison…")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Refresh comparison" })).toBeNull();
+
+    const expired = await evalsApi.compareEvals({ ids: ["eval-completed"] });
+    await act(async () => read.resolve(expired));
+    expect(screen.queryByRole("button", { name: "Save weights" })).toBeNull();
+    choose(4772);
+    compare();
+    await screen.findByRole("button", { name: "Save weights" });
+  });
+
+  it("refreshes changed saved weights without clearing unsaved edits", async () => {
     renderList();
     await table();
     choose(4801);
     compare();
     const quality = await screen.findByRole<HTMLInputElement>("spinbutton", { name: "Quality weight" });
     fireEvent.change(quality, { target: { value: "65" } });
-    await evalsApi.putEvalWeights({ quality: 100, cost: 50, active_time: 100 });
+    await evalsApi.putEvalWeights({ quality: 80, cost: 50, active_time: 100 });
     fireEvent.click(screen.getByRole("button", { name: "Refresh comparison" }));
     await screen.findByRole("columnheader", { name: "Saved weights" });
     const cost = screen.getByRole<HTMLInputElement>("spinbutton", { name: "Cost weight" });
     expect(cost.value).toBe("50");
+    expect(within(screen.getByRole("table", { name: "Composite weights" })).getByText("80")).toBeTruthy();
     expect(screen.getByRole("spinbutton", { name: "Quality weight" })).toBe(quality);
     expect(quality.value).toBe("65");
   });

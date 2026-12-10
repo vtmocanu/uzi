@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { api } from "../../lib/api";
-import { useOptionalAuth } from "../../auth/AuthContext";
 import { ApiError } from "../../lib/apiError";
 import type { EvalComparison, EvalComparisonSelector, EvalListItem, EvalWeights } from "../../lib/apiTypes";
 import { evalReasonText } from "../../lib/evalReasons";
@@ -40,7 +39,8 @@ function failureText(err: unknown) {
   return `${message}${status}${nextStep ? ` ${nextStep}` : ""}`;
 }
 
-export function EvalComparisonPanel({ selected, rows, repoLabel }: {
+export function EvalComparisonPanel({ ownerID, selected, rows, repoLabel }: {
+  ownerID: OwnerID;
   selected: readonly string[];
   rows: EvalListItem[];
   repoLabel: (id: string) => string;
@@ -49,7 +49,6 @@ export function EvalComparisonPanel({ selected, rows, repoLabel }: {
   const [explicit, setExplicit] = useState<EvalComparisonSelector>();
   const [writeState, setWriteState] = useState<WriteState>();
   const active = useRef<{ selector: EvalComparisonSelector; controller: AbortController }>(null);
-  const ownerID = useOptionalAuth()?.user?.id;
   const saving = useSyncExternalStore(subscribeToWeightSaves, () => pendingWeightSaves.has(ownerID));
   const mounted = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -136,7 +135,8 @@ export function EvalComparisonPanel({ selected, rows, repoLabel }: {
     if (!previous || !serverWeights) return;
     for (const [name] of comparisonWeightFields) {
       const field = weightsForm.current?.elements.namedItem(name);
-      if (serverWeights[name] !== previous[name] && field instanceof HTMLInputElement) {
+      if (serverWeights[name] === previous[name] || !(field instanceof HTMLInputElement)) continue;
+      if (field.value !== "" && Number(field.value) === previous[name]) {
         field.value = String(serverWeights[name]);
       }
     }
