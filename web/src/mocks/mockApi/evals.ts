@@ -150,7 +150,7 @@ let hostingEnabled = true;
 let closedIssues = new Set<string>();
 let cancelConflictNext = false;
 let counter = 0;
-let savedWeights: EvalWeights | undefined;
+const savedWeightsByOwner = new Map<string, EvalWeights>();
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 // Key-order-independent JSON, so two disclosures compare by content.
@@ -380,7 +380,7 @@ function syncTrialRun(e: MockEval, t: MockTrial, seededAt?: string) {
 
 function loadFixtures(seed: "fixtures" | "empty") {
   counter = 0;
-  savedWeights = undefined;
+  savedWeightsByOwner.clear();
   for (const id of registeredRunIds) {
     state.runs.delete(id);
     state.messages.delete(id);
@@ -912,7 +912,7 @@ export const evalsApi = {
   },
 
   compareEvals: async (selector: EvalComparisonSelector, signal?: AbortSignal): Promise<EvalComparison> => {
-    requireSession();
+    const owner = requireSession();
     throwIfAborted(signal);
     const invalidSelector = () => {
       const error = "provide up to 50 eval IDs or one SHA-256 fingerprint";
@@ -943,18 +943,18 @@ export const evalsApi = {
       included.map((e) => e.id),
       excluded,
       new Set(included.map((e) => `${e.repoId}/${e.issueIid}`)).size,
-      savedWeights,
+      savedWeightsByOwner.get(owner.id),
     ), signal);
   },
 
   putEvalWeights: async (weights: EvalWeights): Promise<void> => {
-    requireSession();
+    const owner = requireSession();
     const keys = ["quality", "cost", "active_time"] as const;
     if (Object.keys(weights).length !== keys.length || keys.some((key) => {
       const value = weights[key];
       return !Number.isFinite(value) || value < 0 || value > 100 || value !== Number(value.toFixed(2));
     }) || keys.every((key) => weights[key] === 0)) throw invalid();
-    savedWeights = clone(weights);
+    savedWeightsByOwner.set(owner.id, clone(weights));
     await respond(undefined);
   },
 

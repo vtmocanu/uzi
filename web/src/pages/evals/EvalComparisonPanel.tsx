@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { api } from "../../lib/api";
 import { ApiError } from "../../lib/apiError";
 import type { EvalComparison, EvalComparisonSelector, EvalListItem, EvalWeights } from "../../lib/apiTypes";
@@ -13,7 +13,24 @@ interface ReadState {
   error?: string;
 }
 
-type WriteState = { status: "saving" | "saved" } | { status: "failed"; error: string };
+type WriteState = { status: "saved" } | { status: "failed"; error: string };
+
+// A save may finish after navigation. Keep the write lock for this tab until
+// the response arrives, and notify the currently mounted comparison on success.
+let weightSavePending = false;
+const weightSaveListeners = new Set<(saved: boolean) => void>();
+
+function subscribeToWeightSaves(listener: (saved: boolean) => void) {
+  weightSaveListeners.add(listener);
+  return () => { weightSaveListeners.delete(listener); };
+}
+
+function updateWeightSave(pending: boolean, saved = false) {
+  weightSavePending = pending;
+  for (const listener of weightSaveListeners) listener(saved);
+}
+
+const isWeightSavePending = () => weightSavePending;
 
 function failureText(err: unknown) {
   const { message, nextStep } = evalReasonText(err);
@@ -30,19 +47,12 @@ export function EvalComparisonPanel({ selected, rows, repoLabel }: {
   const [explicit, setExplicit] = useState<EvalComparisonSelector>();
   const [writeState, setWriteState] = useState<WriteState>();
   const active = useRef<{ selector: EvalComparisonSelector; controller: AbortController }>(null);
-  const writing = useRef(false);
+  const saving = useSyncExternalStore(subscribeToWeightSaves, isWeightSavePending);
   const mounted = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
+  const weightsForm = useRef<HTMLFormElement>(null);
 
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      active.current?.controller.abort();
-    };
-  }, []);
-
-  function read(selector: EvalComparisonSelector) {
+  const read = useCallback((selector: EvalComparisonSelector) => {
     active.current?.controller.abort();
     const controller = new AbortController();
     active.current = { controller, selector };
@@ -59,7 +69,19 @@ export function EvalComparisonPanel({ selected, rows, repoLabel }: {
         if (!controller.signal.aborted) setReadState({ selector, loading: false, error: failureText(err) });
       },
     );
-  }
+  }, []);
+
+  useEffect(() => {
+    mounted.current = true;
+    const unsubscribe = subscribeToWeightSaves((saved) => {
+      if (saved && active.current) read(active.current.selector);
+    });
+    return () => {
+      unsubscribe();
+      mounted.current = false;
+      active.current?.controller.abort();
+    };
+  }, [read]);
 
   function activate(selector: EvalComparisonSelector) {
     heading.current?.focus();
@@ -68,7 +90,7 @@ export function EvalComparisonPanel({ selected, rows, repoLabel }: {
 
   async function saveWeights(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (writing.current || !readState?.result || readState.loading) return;
+    if (weightSavePending || !readState?.result || readState.loading) return;
     const form = event.currentTarget;
     const values = new FormData(form);
     const weights: EvalWeights = {
@@ -80,26 +102,28 @@ export function EvalComparisonPanel({ selected, rows, repoLabel }: {
       setWriteState({ status: "failed", error: "Enter a weight greater than zero for at least one term." });
       return;
     }
-    writing.current = true;
-    setWriteState({ status: "saving" });
+    updateWeightSave(true);
+    setWriteState(undefined);
+    let saved = false;
     try {
       await api.putEvalWeights(weights);
-      if (mounted.current) {
-        setWriteState({ status: "saved" });
-        // The PUT is owner-wide. The selector may have changed while it was pending.
-        if (active.current) read(active.current.selector);
-      }
+      saved = true;
+      if (mounted.current) setWriteState({ status: "saved" });
     } catch (err) {
       if (mounted.current) setWriteState({ status: "failed", error: failureText(err) });
     } finally {
-      writing.current = false;
+      updateWeightSave(false, saved);
     }
   }
 
   const result = readState?.result;
   const fingerprint = readState?.selector.fingerprint;
   const explicitIDs = readState?.selector.ids;
-  const weightsBusy = writeState?.status === "saving" || !!readState?.loading;
+  const weightsBusy = saving || !!readState?.loading;
+  const { quality, cost, active_time: activeTime } = result?.composite.weights ?? {};
+  useEffect(() => {
+    weightsForm.current?.reset();
+  }, [quality, cost, activeTime]);
 
   return (
     <section aria-labelledby="eval-comparison-title" className="space-y-4">
@@ -142,7 +166,13 @@ export function EvalComparisonPanel({ selected, rows, repoLabel }: {
                   Return to explicit IDs
                 </Button>
               )}
-              <Button variant="secondary" size="sm" disabled={readState.loading} onClick={() => read(readState.selector)}>
+              <Button
+                variant="secondary"
+                size="sm"
+                className="aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+                aria-disabled={readState.loading}
+                onClick={() => { if (!readState.loading) read(readState.selector); }}
+              >
                 Refresh comparison
               </Button>
             </div>
@@ -159,15 +189,15 @@ export function EvalComparisonPanel({ selected, rows, repoLabel }: {
           <EvalComparisonResults result={result} rows={rows} repoLabel={repoLabel} />
         </div>
       )}
-      {(result || writeState) && (
+      {(result || writeState || saving) && (
         <Card>
           <h3 className="font-semibold">Owner-wide comparison weights</h3>
           <p role="status" className="mt-1 text-sm">
-            {writeState?.status === "saving" ? "Saving weights…" : writeState?.status === "saved" ? "Weights saved." : ""}
+            {saving ? "Saving weights…" : writeState?.status === "saved" ? "Weights saved." : ""}
           </p>
           {writeState?.status === "failed" && <Alert message={`Could not save weights. ${writeState.error}`} />}
           {result && (
-            <form onSubmit={saveWeights} className="mt-2 space-y-3">
+            <form ref={weightsForm} onSubmit={saveWeights} className="mt-2 space-y-3">
               <p className="text-sm text-muted" id="eval-weight-range">Enter weights from 0 to 100 in steps of 0.01. Saved weights apply to all your eval comparisons.</p>
               <fieldset aria-describedby="eval-weight-range">
                 <legend className="sr-only">Edit comparison weights</legend>
@@ -176,7 +206,6 @@ export function EvalComparisonPanel({ selected, rows, repoLabel }: {
                     <label className="space-y-1 text-sm" key={name}>
                       <span className="block">{label} weight</span>
                       <input
-                        key={result.composite.weights[name]}
                         className="w-full rounded-md border border-edge bg-surface px-2 py-1.5 text-fg"
                         type="number"
                         readOnly={weightsBusy}

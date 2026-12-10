@@ -64,7 +64,7 @@ function CandidateEvidence({ candidate, name, unknownCost }: {
   );
 }
 
-function TrialExclusions({ candidate, name }: { candidate: EvalComparisonCandidate; name: string }) {
+function TrialNotes({ candidate, name }: { candidate: EvalComparisonCandidate; name: string }) {
   const infrastructure = candidate.infrastructure_failures ?? [];
   const stopped = candidate.stopped_trials ?? [];
   const missingQuality = candidate.quality_excluded_trials ?? [];
@@ -163,9 +163,10 @@ export function EvalComparisonResults({ result, rows, repoLabel }: {
             {result.excluded_evals.map(({ eval_id, reason }) => <li key={eval_id}>{evalLink(eval_id)} · {humanReason(reason)}</li>)}
           </ul>
         ) : <p>None</p>}
-        <h4 className="font-medium">Trial exclusions</h4>
+        <h4 className="font-medium">Trial exclusions and stops</h4>
+        <p className="text-sm text-muted">Stopped trials can count as failures in the pass rate.</p>
         <div className="grid gap-3 sm:grid-cols-2">
-          {candidates.map((candidate, i) => <TrialExclusions key={i} candidate={candidate} name={candidateName(candidate, i)} />)}
+          {candidates.map((candidate, i) => <TrialNotes key={i} candidate={candidate} name={candidateName(candidate, i)} />)}
         </div>
       </section>
 

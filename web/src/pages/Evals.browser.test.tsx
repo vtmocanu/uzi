@@ -303,7 +303,7 @@ describe.each(["dawn", "ember"])("eval comparison at %s, 390px", (theme) => {
     await userEvent.keyboard("{Enter}");
     await screen.findByText("Pass-rate difference: Insufficient data");
     expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Compare evals" }));
-    expect(screen.getByText("20.655% to 100%")).toBeTruthy();
+    expect(screen.getAllByText("9.453% to 90.547%")).toHaveLength(2);
     expect(screen.getByText("Active selector: Explicit IDs · 1 selected")).toBeTruthy();
 
     await userEvent.tab();
@@ -345,6 +345,20 @@ describe.each(["dawn", "ember"])("eval comparison at %s, 390px", (theme) => {
     expect(comparisonCalls).toHaveLength(3);
     expect(comparisonCalls[2][0]).toEqual(comparisonCalls[1][0]);
     expect(document.activeElement).toBe(save);
+
+    const refresh = screen.getByRole("button", { name: "Refresh comparison" });
+    refresh.focus();
+    await userEvent.keyboard("{Enter}");
+    await screen.findByRole("columnheader", { name: "Saved weights" });
+    await expect.poll(() => refresh.getAttribute("aria-disabled")).toBe("false");
+    expect(document.activeElement).toBe(refresh);
+
+    await page.getByRole("spinbutton", { name: "Quality weight" }).fill("60");
+    await userEvent.keyboard("{Enter}");
+    await expect.poll(() => vi.mocked(api.putEvalWeights).mock.calls.length).toBe(2);
+    await expect.poll(() => save.getAttribute("aria-disabled")).toBe("false");
+    expect(document.activeElement).toBe(quality);
+    expect((quality as HTMLInputElement).value).toBe("60");
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(WIDTH);
   });
 });

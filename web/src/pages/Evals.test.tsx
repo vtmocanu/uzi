@@ -228,9 +228,9 @@ describe("Evals comparison", () => {
     compare();
 
     const pass = await screen.findByRole("region", { name: "Model-review pass rates" });
-    expect(within(pass).getByText("20.655% to 100%")).toBeTruthy();
-    expect(within(pass).getAllByText("Sample size (n)")[0].nextElementSibling?.textContent).toBe("1");
-    expect(within(pass).getAllByText("Ungraded")[0].nextElementSibling?.textContent).toBe("1");
+    expect(within(pass).getAllByText("9.453% to 90.547%")).toHaveLength(2);
+    expect(within(pass).getAllByText("Sample size (n)")[0].nextElementSibling?.textContent).toBe("2");
+    expect(within(pass).getAllByText("Ungraded")[0].nextElementSibling?.textContent).toBe("0");
     expect(within(pass).getByText("Pass-rate difference: Insufficient data")).toBeTruthy();
     const paired = screen.getByRole("table", { name: "Paired issue differences" });
     const cost = within(paired).getByRole("rowheader", { name: "Cost (USD)" }).closest("tr")!;
@@ -244,6 +244,7 @@ describe("Evals comparison", () => {
     const evidence = screen.getByRole("region", { name: "Eligible evals and exclusions" });
     expect(within(evidence).getByRole("heading", { name: "Eligible evals (1)" })).toBeTruthy();
     expect(within(evidence).getByText(/Fingerprint mismatch/)).toBeTruthy();
+    expect(within(evidence).getByText("Stopped trials can count as failures in the pass rate.")).toBeTruthy();
     for (const reason of ["Infrastructure failure · trial-infra", "Stopped trial · Cancelled · trial-stopped", "Excluded from quality · trial-incomplete-rubric"]) {
       expect(within(evidence).getByText(reason)).toBeTruthy();
     }
@@ -305,6 +306,43 @@ describe("Evals comparison", () => {
     expect(within(composite).getByText("0.75")).toBeTruthy();
     expect(within(composite).getByText("75.01")).toBeTruthy();
     expect(within(composite).getByText("100%")).toBeTruthy();
+  });
+
+  it("keeps a weight save single flight after reopening Evals during the PUT", async () => {
+    const save = deferred<void>();
+    mocked.putEvalWeights.mockImplementationOnce(async (weights) => {
+      await save.promise;
+      return evalsApi.putEvalWeights(weights);
+    });
+    const first = renderList();
+    await table();
+    choose(4801);
+    compare();
+    await screen.findByRole("spinbutton", { name: "Quality weight" });
+    editQualityOnly();
+    fireEvent.submit(screen.getByRole("button", { name: "Save weights" }).closest("form")!);
+    expect(mocked.putEvalWeights).toHaveBeenCalledTimes(1);
+
+    first.unmount();
+    renderList();
+    await table();
+    choose(4772);
+    compare();
+    const button = await screen.findByRole("button", { name: "Save weights" });
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.submit(button.closest("form")!);
+    expect(mocked.putEvalWeights).toHaveBeenCalledTimes(1);
+
+    await act(async () => save.resolve(undefined));
+    await screen.findByRole("columnheader", { name: "Saved weights" });
+    expect(mocked.compareEvals.mock.calls.map(([selector]) => selector)).toEqual([
+      { ids: ["eval-completed"] },
+      { ids: ["eval-completed-cursor"] },
+      { ids: ["eval-completed-cursor"] },
+    ]);
+    const quality = screen.getByRole<HTMLInputElement>("spinbutton", { name: "Quality weight" });
+    expect(quality.value).toBe("75.01");
+    expect(button.getAttribute("aria-disabled")).toBe("false");
   });
 
   it("ignores an older response even when the client resolves it after abort", async () => {

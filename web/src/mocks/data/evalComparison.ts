@@ -27,9 +27,9 @@ const candidate = (label: string, fingerprint: string): EvalComparisonCandidate 
 // Recorded examples for the demo's repeated configuration. Reusing the examples
 // keeps the mock independent of the server's Wilson, bootstrap and grading rules.
 const cohorts = [
-  { n: 1, intervalA: { lower: 0.20655, upper: 1 }, intervalB: { lower: 0.09453, upper: 0.90547 } },
-  { n: 2, intervalA: { lower: 0.34238, upper: 1 }, intervalB: { lower: 0.15004, upper: 0.84996 } },
-  { n: 3, intervalA: { lower: 0.4385, upper: 1 }, intervalB: { lower: 0.18762, upper: 0.81238 } },
+  { n: 1, interval: { lower: 0.09453, upper: 0.90547 } },
+  { n: 2, interval: { lower: 0.15004, upper: 0.84996 } },
+  { n: 3, interval: { lower: 0.18762, upper: 0.81238 } },
 ];
 
 export function mockComparison(
@@ -63,18 +63,18 @@ export function mockComparison(
   };
   if (!distinctIssues) return result;
 
-  const { n, intervalA, intervalB } = cohorts[Math.min(distinctIssues, cohorts.length) - 1];
+  const { n, interval } = cohorts[Math.min(distinctIssues, cohorts.length) - 1];
   result.fingerprint = mockComparisonFingerprint;
   result.pass_rate_difference_status = n === 3 ? "not assessed" : "insufficient data";
   result.candidates = [
     {
       ...candidate("a", "1a".repeat(32)),
-      passes: n, n, ungraded: n, pass_rate: 1, pass_interval: intervalA,
+      passes: n, n: n * 2, pass_rate: 0.5, pass_interval: interval,
       estimates: { quality: { value: 4.5, n }, cost_usd: { value: null, n: 0 }, active_ms: { value: 360_000, n } },
     },
     {
       ...candidate("b", "2b".repeat(32)),
-      passes: n, n: n * 2, pass_rate: 0.5, pass_interval: intervalB,
+      passes: n, n: n * 2, pass_rate: 0.5, pass_interval: interval,
       estimates: { quality: { value: 4, n }, cost_usd: { value: 1.84, n }, active_ms: { value: 180_000, n } },
     },
   ];

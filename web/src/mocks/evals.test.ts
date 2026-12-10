@@ -186,7 +186,7 @@ describe("comparison", () => {
       cost_usd: { n: 0, mean: null, interval: null },
       composite: { weight_source: "default", scores: [0.6875, 0.875] },
     });
-    expect(one.candidates[0]).toMatchObject({ pass_rate: 1, pass_interval: { lower: 0.20655, upper: 1 }, n: 1, ungraded: 1 });
+    expect(one.candidates[0]).toMatchObject({ pass_rate: 0.5, pass_interval: { lower: 0.09453, upper: 0.90547 }, n: 2, ungraded: 0 });
     const discovered = await mockApi.compareEvals({ fingerprint: one.fingerprint });
     expect(discovered.eval_ids).toEqual(expect.arrayContaining(completed.map((e) => e.id)));
     expect(discovered).toMatchObject({
@@ -204,6 +204,21 @@ describe("comparison", () => {
       dropped_terms: ["cost"],
       scores: [0.875, 0.75],
     });
+  });
+
+  it("keeps saved weights separate for each mock owner", async () => {
+    const owner = state.session!;
+    const selector = { ids: ["eval-completed"] };
+    await mockApi.putEvalWeights({ quality: 60, cost: 0, active_time: 40 });
+    try {
+      state.session = { ...owner, id: "another-demo-owner" };
+      const other = await mockApi.compareEvals(selector);
+      expect(other.composite.weight_source).toBe("default");
+    } finally {
+      state.session = owner;
+    }
+    const original = await mockApi.compareEvals(selector);
+    expect(original.composite.weights).toEqual({ quality: 60, cost: 0, active_time: 40 });
   });
 
   it("refuses a 51st explicit ID and a fingerprint that spans 51 owner rows", async () => {
