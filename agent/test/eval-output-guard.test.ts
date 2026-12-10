@@ -295,7 +295,7 @@ test("marked eval scope screens helper log records and fixes outer execution dia
 
 for (const [budget, observations, expected] of [["phase entry", 0, 9], ["observation and sequence", 4, 32]] as const) {
   test(`strict lead config drains admitted reports after the ${budget} budget`, async () => {
-    const request = { modelSource: "builtin", effortMode: "runtime_default", effortSource: "builtin" } as const;
+    const request = { model: "gpt-6-sol", modelSource: "builtin", effortMode: "runtime_default", effortSource: "builtin" } as const;
     const rows: LeadConfigReportBody[] = [];
     const reporter = new LeadConfigReporter({
       client: { async recordLeadConfig(_id, row) { rows.push(row); return { kind: "ok" }; } },
@@ -306,7 +306,7 @@ for (const [budget, observations, expected] of [["phase entry", 0, 9], ["observa
       const entry = await reporter.enterPhase("implement", request);
       for (let observation = 0; observation < observations; observation++) {
         reporter.observe(entry, {
-          model: `test-model-${observation}`, modelEvidence: null, effort: null, effortEvidence: null,
+          model: `test-model-${observation}`, modelEvidence: "codex_thread_response", effort: null, effortEvidence: null,
         });
       }
       await new Promise<void>(resolve => setImmediate(resolve));
@@ -314,6 +314,8 @@ for (const [budget, observations, expected] of [["phase entry", 0, 9], ["observa
     await reporter.awaitPending(signal);
     assert.equal(rows.length, expected);
     assert.equal(rows.at(-1)?.truncated, true);
+    assert.equal(rows.at(-1)?.seq, 32);
+    assert.equal(rows.at(-1)?.phase_entry, 8);
     assert.ok(rows.every(row => row.observed_model !== "test-model-3"));
   });
 }
