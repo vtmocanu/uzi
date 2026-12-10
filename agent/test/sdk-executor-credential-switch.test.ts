@@ -1587,6 +1587,24 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         declined(r, 3);
       });
 
+      // Mutation A1: the delivered entries are bare texts. A worker safety steer an earlier turn delivered has a
+      // different authority from an owner follow-up whose body happens to equal it.
+      it("A1: an earlier safety steer whose text equals an owner follow-up riding the refused turn fails closed", async () => {
+        let steers = 0;
+        let pulls = 0;
+        const r = await driveWith({
+          before: [work()],
+          ctx: {
+            config: { max_iterations: 5 },
+            pullSafetySteer: () => (steers++ === 0 ? "SAME-BODY-TOKEN" : undefined),
+            pullFollowUps: () => (pulls++ === 1 ? [{ id: 3, body: "SAME-BODY-TOKEN" }] : []),
+          },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.match(r.prompts[1]!, /SAME-BODY-TOKEN/, "the earlier turn delivered it as a steer");
+        assert.match(r.prompts[2]!, /SAME-BODY-TOKEN/, "the refused turn carries it as an owner follow-up");
+        declined(r, 3);
+      });
+
       it("C2: a text that rides both the earlier turn and the refused turn again does not block the restart", async () => {
         const r = await driveWith({
           plan: `# Plan\n${PLAN_TOKEN}`,
@@ -1688,7 +1706,8 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
 
         /** The plan turn submits DRAFT; a switch lands at the first gate wait and applies; the re-run gate asks to
          *  revise; the revision turn is the first after the switch, resumes sess-1 and is refused. */
-        async function driveRevision(first: PlanVerdict, extra: Partial<RunContext>, ...scripts: Script[]) {
+        async function driveRevision(first: PlanVerdict | Array<PlanVerdict | "switch">, extra: Partial<RunContext>, ...scripts: Script[]) {
+          const steps = Array.isArray(first) ? first : ["switch" as const, first];
           const { queryFn, turns, prompts } = recordingWithPrompts([
             [initFrame("sess-1"), submitPlan(`# Plan ${DRAFT}`), resultSuccess()], ...scripts,
           ]);
@@ -1699,8 +1718,9 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
             deferCredentialSwitch: async (fn) => fn(),
             gatePlan: async () => {
               gates++;
-              if (gates === 1) throw new CredentialSwitchSignal();
-              return (gates === 2 ? first : { kind: "approve", selection: { status: "absent" } }) as PlanVerdict;
+              const step = steps[gates - 1];
+              if (step === "switch") throw new CredentialSwitchSignal();
+              return (step ?? { kind: "approve", selection: { status: "absent" } }) as PlanVerdict;
             },
           });
           const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 0 }).run(ctx).then(() => undefined, (e: unknown) => e);
@@ -1735,11 +1755,123 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
           const r = await driveRevision(humanRevise, { ownerHistoryEmpty: false }, [refusalFrame("sess-1")], revised, doneTurn("fresh-2"));
           declined(r, 2);
         });
+
+        // A resumed revision turn that succeeds; the switch lands before the SECOND revision, which is the refused one.
+        const revisedResumed: Script = [initFrame("sess-1"), submitPlan("# Plan v2", "sess-1"), resultSuccess("sess-1")];
+
+        // Mutation F: `recordDeliveredTexts(state, [revisionEntry])` -> `[]`. The owner history is positively empty, so
+        // only the delivered-entry check can reject: the first revision's feedback is absent from the second's.
+        it("R10: a refused second human revision fails closed when the first revision's feedback does not ride it", async () => {
+          const second = { kind: "revise", feedback: "FEEDBACK-TWO-TOKEN" } as PlanVerdict;
+          const r = await driveRevision([{ kind: "revise", feedback: "FEEDBACK-ONE-TOKEN" } as PlanVerdict, "switch", second], {},
+            revisedResumed, [refusalFrame("sess-1")], revised, doneTurn("fresh-2"));
+          assert.match(r.prompts[1]!, /FEEDBACK-ONE-TOKEN/, "the first revision delivered its feedback");
+          assert.match(r.prompts[2]!, /FEEDBACK-TWO-TOKEN/, "the refused turn carried the second");
+          declined(r, 3);
+        });
+
+        // Mutation A2: the revision entry drops `JSON.stringify(revisionItems)`. Same summary, different items.
+        it("A2: a refused second automatic revision with the same summary but different items fails closed", async () => {
+          const withItems = {
+            ...autoRevise,
+            round: 2,
+            items: [{ file: "a.ts", severity: "error", summary: "ITEM-S", rationale: "ITEM-R" }],
+          } as PlanVerdict;
+          const r = await driveRevision([autoRevise, "switch", withItems], {}, revisedResumed, [refusalFrame("sess-1")], revised, doneTurn("fresh-2"));
+          assert.match(r.prompts[2]!, /ITEM-S/, "the refused turn carried the new items");
+          declined(r, 3);
+        });
+
+        it("A2 control: an identical second automatic revision restarts on the rebuilt prompt", async () => {
+          const r = await driveRevision([autoRevise, "switch", { ...autoRevise, round: 2 } as PlanVerdict], {}, revisedResumed, [refusalFrame("sess-1")], revised, doneTurn("fresh-2"));
+          assert.strictEqual(r.outcome, undefined, String(r.outcome));
+          assert.strictEqual(r.turns[3]!.resume, undefined, "the restart runs without resume");
+        });
       });
 
       it("R12: an inherited session fails closed even with an empty owner history", async () => {
         const r = await driveWith({ ctx: { sessionId: "sess-1" } }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
         declined(r, 2);
+      });
+
+      // Mutation B: the replay gate `replay && interruptedNoteDelivered !== "" && turnInterruptedNote === ""` is
+      // dropped. The first implement dispatch appended the note, the switch interrupted it before any model evidence,
+      // and the replay's hook (calls getter invalidated by the re-arm) appended nothing.
+      it("B: a first-turn in-place replay that lost the interrupted-calls note fails a refused resume closed", async () => {
+        const cancel = new AbortController();
+        let switched = false;
+        const interrupt: Script = (signal) => { switched = true; cancel.abort(new CredentialSwitchSignal()); return hangUntilAbort(signal); };
+        const r = await driveWith({
+          before: [interrupt],
+          ctx: {
+            config: { max_iterations: 5 },
+            signal: cancel.signal,
+            getInterruptedCalls: () => (switched ? undefined : m3Calls()),
+            reportIteration: async () => undefined,
+          },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.match(r.prompts[1]!, /interrupted_calls_/, "the original dispatch carried the note");
+        assert.doesNotMatch(r.prompts[2]!, /interrupted_calls_/, "the replay did not");
+        declined(r, 3);
+      });
+
+      // D(i): an owner clarification answered on an earlier implement turn (ask_user), then a later refusal.
+      it("D1: an implement clarification answer on an earlier turn fails a later refused resume closed", async () => {
+        const ask: Script = [{
+          type: "assistant", session_id: "sess-1",
+          message: { content: [{ type: "tool_use", id: "ta", name: "mcp__uzi__ask_user", input: { questions: [{ question: "Which db?" }] } }] },
+        } as unknown as SDKMessage, resultSuccess()];
+        // The answered turn reuses iteration 1, so the switch trips at the next iteration (2).
+        const cancel = new AbortController();
+        const r = await driveWith({
+          before: [ask, work()],
+          ctx: {
+            config: { max_iterations: 8 },
+            signal: cancel.signal,
+            askUser: async () => ({ kind: "answer", answers: ["ANSWER-D1-TOKEN"] }),
+            reportIteration: async (n) => { if (n === 2) cancel.abort(new CredentialSwitchSignal()); return undefined; },
+          },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.ok(r.prompts.some((p) => /ANSWER-D1-TOKEN/.test(p)), "the answer reached an earlier turn");
+        declined(r, 4);
+      });
+
+      // R7 (implement park): the switch lands while the lead's park_run question waits (question_reentry). The park turn
+      // delivered no owner text, and the re-asked answer rides the refused turn itself, so nothing is lost beyond the
+      // transcript every later turn's rebuild already forgoes (see C2 and L): the rebuild is allowed.
+      it("R7b: a refused resume of the turn after an implement park re-entry restarts on the rebuilt prompt", async () => {
+        let n = 0;
+        const r = await driveWith({
+          ctx: {
+            config: { max_iterations: 5 },
+            parkRunSupported: true,
+            requestParkRun: async () => {
+              if (++n === 1) throw new CredentialSwitchSignal();
+              return { kind: "answer", answers: ["PARK-ANSWER-TOKEN"] };
+            },
+            reportIteration: async () => undefined,
+          },
+          before: [[parkRunTurn(), resultSuccess()]],
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.strictEqual(r.outcome, undefined, String(r.outcome));
+        assert.strictEqual(r.turns.length, 4, "plan, park turn, the refused re-entry turn and its one restart");
+        assert.strictEqual(r.turns[3]!.resume, undefined, "the restart runs without resume");
+        assert.strictEqual(r.prompts[3]!.split("PARK-ANSWER-TOKEN").length - 1, 1, "the answer rides the rebuilt restart once");
+        assert.match(r.prompts[3]!, /could not be resumed after a credential switch/);
+      });
+
+      // R12 (preapproved): an ordinary, non-seeded preapproved run that inherited a session from an earlier claim.
+      it("R12b: an inherited session on a non-seeded preapproved run fails a refused implement resume closed", async () => {
+        const { queryFn, turns } = recordingWithPrompts([[refusalFrame("sess-1")], doneTurn("fresh-2")]);
+        const cancel = new AbortController();
+        const hook = applying();
+        const { ctx, emits } = makeCtx({
+          ...hook.overrides, ownerHistoryEmpty: true, signal: cancel.signal,
+          planApproved: true, approvedPlan: "# Approved plan", sessionId: "sess-1", seeded: false,
+          reportIteration: async (n) => { if (n === 1) cancel.abort(new CredentialSwitchSignal()); return undefined; },
+        });
+        const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 0 }).run(ctx).then(() => undefined, (e: unknown) => e);
+        declined({ outcome, turns, emits }, 1);
       });
 
       // Mutation N1: the builder keeps rebuilding a later turn without the interrupted-owner context.
@@ -1819,6 +1951,32 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
         assert.match(r.prompts[1]!, /CANON-TOKEN/, "the first implement turn repeated the checked contract");
         declined(r, 3);
+      });
+
+      // D(ii): the owner's guidance on an answered completion rework reached an EARLIER turn of a contract that is
+      // not repeated (no cross-check), and the refusal lands on the turn after it.
+      it("D2: an answered completion rework on an earlier turn fails a later refused resume closed", async () => {
+        const milestones = [{ id: "m2", title: "M2-TITLE" }];
+        const cancel = new AbortController();
+        const askDone: Script = [{
+          type: "assistant", session_id: "sess-1",
+          message: { content: [{ type: "tool_use", id: "d", name: "mcp__uzi__signal_done", input: { owner_decision_requested: { reason: "Need scope decision" } } }] },
+        } as unknown as SDKMessage, resultSuccess()];
+        let attempts = 0;
+        const r = await driveWith({
+          before: [askDone, work()],
+          ctx: {
+            kind: "issue", completionInterlock: true, frozenMilestones: milestones,
+            config: { max_iterations: 8 },
+            signal: cancel.signal,
+            recordCompletionAttempt: async () => ({ unmet: ["m2"], attemptCount: ++attempts }),
+            askCompletionQuestion: async () => ({ outcome: "continue", guidance: "OWNER-GUIDANCE-D2" }),
+            // Iteration 2 is the answered rework turn; the switch trips at the one after it.
+            reportIteration: async (n) => { if (n === 3) cancel.abort(new CredentialSwitchSignal()); return undefined; },
+          },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.ok(r.prompts.some((p) => /OWNER-GUIDANCE-D2/.test(p)), "the guidance reached an earlier turn");
+        declined(r, 4);
       });
 
       // Mutation H: `recordDeliveredTexts(state, [feedback])` -> `[]`.

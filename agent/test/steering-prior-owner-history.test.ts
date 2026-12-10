@@ -3,7 +3,7 @@
 // the channel is never started).
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { SteeringChannel, MAX_FOLLOW_UP_BATCH_RUNES, MAX_PRIOR_OWNER_HISTORY_ENTRIES } from "../src/steering.js";
+import { SteeringChannel, MAX_FOLLOW_UP_BATCH_RUNES, MAX_PRIOR_OWNER_HISTORY_ENTRIES, ownerHistoryProvenEmpty } from "../src/steering.js";
 import type { WorkerClient } from "../src/client.js";
 import type { UserInput } from "../src/protocol.js";
 import { nullLogger } from "./helpers.js";
@@ -107,5 +107,14 @@ describe("SteeringChannel prior owner history (issue #3149)", () => {
     const first = ch.priorOwnerHistory();
     if (first.status === "complete") first.entries[0]!.body = "tampered";
     assert.deepEqual(ch.priorOwnerHistory(), { status: "complete", entries: [{ id: 1, body: "kept" }] });
+  });
+});
+
+describe("ownerHistoryProvenEmpty (issue #5065)", () => {
+  it("is true only for a complete, empty history", () => {
+    assert.equal(ownerHistoryProvenEmpty({ status: "complete", entries: [] }), true);
+    assert.equal(ownerHistoryProvenEmpty({ status: "complete", entries: [{ id: 1, body: "x" }] }), false);
+    assert.equal(ownerHistoryProvenEmpty({ status: "over_bound" }), false);
+    assert.equal(ownerHistoryProvenEmpty({ status: "unavailable" }), false);
   });
 });

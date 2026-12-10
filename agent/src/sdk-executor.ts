@@ -724,11 +724,17 @@ function sessionlessRebuildAllowed(
   return true;
 }
 
-/** Issue #5065: snapshot the delivered texts, then record the ones this dispatch carries. */
-function recordDeliveredTexts(state: RunDrive, texts: readonly (string | undefined)[]): ReadonlySet<string> {
+/** Issue #5065: a delivered-text entry tagged with its source kind, so the same body from a different authority
+ *  (a worker safety steer vs an owner follow-up) never counts as re-carried. */
+function deliveredEntry(kind: string, ...parts: readonly string[]): string {
+  return [kind, ...parts].join("\u0000");
+}
+
+/** Issue #5065: snapshot the delivered entries, then record the ones this dispatch carries. */
+function recordDeliveredTexts(state: RunDrive, entries: readonly (string | undefined)[]): ReadonlySet<string> {
   const delivered = (state.deliveredTexts ??= new Set<string>());
   const earlier: ReadonlySet<string> = new Set(delivered);
-  for (const text of texts) if (text) delivered.add(text);
+  for (const entry of entries) if (entry) delivered.add(entry);
   return earlier;
 }
 
@@ -3065,9 +3071,12 @@ export class SdkExecutor implements Executor {
           // draft is captured by value now: approvedPlan is replaced when the revised plan arrives.
           const draftBeingRevised = approvedPlan;
           const revisionItems = verdict.automatic === true ? verdict.items ?? [] : [];
-          const revisionEarlier = recordDeliveredTexts(state, [feedback]);
+          // The entry carries the structured items of an automatic revision, so a later revision with the same summary but
+          // different items is not mistaken for a re-carry.
+          const revisionEntry = deliveredEntry("revision", feedback, JSON.stringify(revisionItems));
+          const revisionEarlier = recordDeliveredTexts(state, [revisionEntry]);
           const revisionSessionless = (): string | undefined => {
-            if (!sessionlessRebuildAllowed(ctx, state, revisionEarlier, [feedback])) return undefined;
+            if (!sessionlessRebuildAllowed(ctx, state, revisionEarlier, [revisionEntry])) return undefined;
             const advice = automatic
               ? buildAutomaticRevisionPrompt("plan", { summary: feedback, items: revisionItems }, draftBeingRevised)
               : buildRevisePlanPrompt(feedback, draftBeingRevised);
@@ -3546,6 +3555,9 @@ export class SdkExecutor implements Executor {
       // carries an interrupted snapshot. The calls getter is invalidated by the lifecycle re-arm of every applied
       // switch, so the post-switch rebuild gate reads this latch instead of re-querying it.
       let interruptedContextDelivered = false;
+      // Issue #5065: the interrupted-calls note the ORIGINAL dispatch appended ("" when none). An in-place replay
+      // re-runs the hook after the lifecycle re-arm invalidated the calls getter, so it can append less.
+      let interruptedNoteDelivered = "";
       // Issue #3174: in-place restart carry-over of an aborted implement turn (see prepareInPlaceRestart).
       let replayFirstTurn = false;
       let carriedSafetySteer: string | undefined;
@@ -3968,7 +3980,14 @@ export class SdkExecutor implements Executor {
         const implementPrefix = reworkForTurn?.answered || drive.approvedContractSuperseded ? "" : checkedContext;
         // Issue #5065: the texts this dispatch carries, recorded for the later gate (the set is snapshotted first,
         // so a text delivered by an EARLIER dispatch that does not ride this turn again fails the rebuild closed).
-        const turnTexts = [followUp, reworkForTurn?.text, safetySteer, ...(ownerRides?.map((f) => f.body) ?? [])];
+        const turnTexts = [
+          followUp ? deliveredEntry("followUp", followUp) : undefined,
+          reworkForTurn?.text ? deliveredEntry("rework", reworkForTurn.text) : undefined,
+          safetySteer ? deliveredEntry("steer", safetySteer) : undefined,
+          ...(ownerRides?.map((f) => deliveredEntry("owner", f.body)) ?? []),
+        ];
+        // Issue #5065: the interrupted-calls note this turn's hook appended (set at dispatch, read by the rebuild).
+        let turnInterruptedNote = "";
         const earlierTexts = recordDeliveredTexts(state, turnTexts);
         // Issue #5065: the session-less prompt of this turn, for the one fresh restart after a refused post-switch
         // resume. The restarted session has no plan and no transcript, so the turn is rebuilt as the first turn a
@@ -3977,6 +3996,10 @@ export class SdkExecutor implements Executor {
           if (!sessionlessRebuildAllowed(ctx, state, earlierTexts, turnTexts.filter((t): t is string => !!t))) return undefined;
           if (reworkForTurn?.answered || hasClaimedOwnerCompletionScope(ctx) || drive.approvedContractSuperseded) return undefined;
           if (interruptedContextEarlier) return undefined;
+          // An in-place replay that carries no note although the original dispatch delivered one (the calls getter
+          // was invalidated by the re-arm) cannot restate what the lost session was told. Compared by presence:
+          // each rendering fences its note with a fresh nonce.
+          if (replay && interruptedNoteDelivered !== "" && turnInterruptedNote === "") return undefined;
           const gateWithoutSession = state.gateAdopted === true && !drive.checkedPlan;
           const prefix = repeatingContract ? checkedContext : "";
           const body = embedSeededPlan({
@@ -4021,6 +4044,8 @@ export class SdkExecutor implements Executor {
           firstOrdinaryOwner ? (prompt) => {
             if (interruptedOwnerDispatched && !replay) return prompt;
             const note = interruptedCallsNote(ctx.getInterruptedCalls?.());
+            turnInterruptedNote = note ?? "";
+            if (!replay) interruptedNoteDelivered = turnInterruptedNote;
             interruptedOwnerDispatched = true;
             interruptedContextDelivered ||= !!note || !!ctx.interruptedSnapshot;
             return note ? `${prompt}\n\n${note}` : prompt;

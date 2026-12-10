@@ -479,6 +479,12 @@ export type PriorOwnerHistory =
   | { status: "unavailable" }
   | { status: "over_bound" };
 
+/** Issue #5065: whether the history POSITIVELY shows that no earlier owner follow-up was ever consumed. An
+ *  unavailable or over-bound history, or a non-empty one, is false (fail closed). */
+export function ownerHistoryProvenEmpty(history: PriorOwnerHistory): boolean {
+  return history.status === "complete" && history.entries.length === 0;
+}
+
 export class SteeringChannel {
   private stopped = false;
   private loop: Promise<void> | undefined;
