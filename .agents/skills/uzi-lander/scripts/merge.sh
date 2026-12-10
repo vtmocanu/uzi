@@ -831,7 +831,7 @@ if [ "$MAIN_CI_GATE" -eq 1 ]; then
   # waived on the user's word); the rest are CI, merge, test-harness or build guards.
   if ! jq -e '
     all(.[] | .filename, (.previous_filename // "");
-      test("^(agent/(?!test/)|e2e/|scripts/[^/]+\\.test\\.sh$|\\.github/|\\.agents/skills/uzi-lander/|Taskfile\\.yml$|web/scripts/vite-mf-no-new-function\\.mjs$)") | not)
+      test("^(agent/(?!test/)|e2e/|scripts/[^/]+\\.test\\.sh$|\\.github/(?!readme/[^/]+\\.png$)|\\.agents/skills/uzi-lander/|Taskfile\\.yml$|web/scripts/vite-mf-no-new-function\\.mjs$)") | not)
     ' <<< "$migration_files" >/dev/null; then
     echo 'MAIN_CI_GATE_REFUSED: agent/** outside agent/test/, or a CI, merge, harness or build guard path; not merging'
     exit 2

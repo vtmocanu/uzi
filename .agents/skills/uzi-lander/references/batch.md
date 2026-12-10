@@ -165,7 +165,7 @@ current `main` with one `main` CI per batch, fixing forward. Releases still gate
 - **No-PR-CI trial** (user OK 2026-12-05; bounded, the tower owns the record): reviewed final
   heads merge with `--main-ci-gate` and no PR CI. Eligible: `MERGEABLE`; no migration,
   `agent/**` outside `agent/test/**` (test-only agent diffs allowed, one per batch),
-  `.github/**`, `e2e/**`, `scripts/*.test.sh`, merge guard or lander script, script or build
+  `.github/**` except `.github/readme/*.png` screenshots, `e2e/**`, `scripts/*.test.sh`, merge guard or lander script, script or build
   guard enforcing a required check, trust-boundary path or label, other exact-head CI
   obligation, or release fix. `merge.sh` refuses only the paths it names; the tower screens
   the remaining required-check guards by hand.
