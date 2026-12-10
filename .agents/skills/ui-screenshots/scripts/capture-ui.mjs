@@ -64,7 +64,7 @@ const BLUR = list("blur");
 const BLUR_ITEM = list("blur-item");
 // A present flag with no usable operand would capture unredacted: refuse instead.
 for (const [n, v] of [["blur", BLUR], ["blur-item", BLUR_ITEM]]) {
-  if (has(n) && !v.length) { console.error(`--${n} needs a comma-separated list of terms`); process.exit(2); }
+  if (has(n) && (!v.length || String(opt(n)).startsWith("--"))) { console.error(`--${n} needs a comma-separated list of terms`); process.exit(2); }
 }
 const FORCE_THIN = has("force-thin"); // capture even when the downgrade guard says a shot is thin
 mkdirSync(STAGE, { recursive: true });
@@ -150,6 +150,23 @@ function blurGuard(slug, theme, text) {
   flags.push(`${slug}-${theme}: unredacted blur token`);
   return false;
 }
+// Stable-capture check: armed after the last redaction, read after the screenshot.
+// Any DOM change in between (text added, removed or shown) means the PNG may hold
+// something neither text read saw, so the buffer is discarded and the attempt retried.
+const CAPTURE_TRIES = 4;
+const armMutations = (page) => page.evaluate(() => {
+  window.__uziObs?.disconnect();
+  window.__uziMut = false;
+  window.__uziObs = new MutationObserver(() => { window.__uziMut = true; });
+  window.__uziObs.observe(document.body, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "hidden", "open", "value"] });
+});
+const mutatedSince = (page) => page.evaluate(() => { const m = window.__uziMut !== false; window.__uziObs?.disconnect(); return m; }).catch(() => true);
+function unstable(slug, theme, attempt) {
+  if (attempt < CAPTURE_TRIES) { console.log(`  ${slug}-${theme}: DOM changed during capture, retry ${attempt + 1}/${CAPTURE_TRIES}`); return false; }
+  console.log(`  ⚠ SKIP ${slug}-${theme}: DOM kept changing during capture — not written`);
+  flags.push(`${slug}-${theme}: unstable during capture`);
+  return true;
+}
 function leakScan(slug, theme, text) {
   const t = (text || "").toLowerCase();
   const hits = DENY.filter((d) => t.includes(d));
@@ -184,7 +201,9 @@ async function shoot(shot, theme) {
   }
 
   // --blur: blur just the matched text; --blur-item: blur its whole list item.
-  if (BLUR.length || BLUR_ITEM.length) {
+  // Re-run before every capture attempt: text added since the last pass is unredacted.
+  const redact = async () => {
+    if (!BLUR.length && !BLUR_ITEM.length) return;
     const n = await page.evaluate(({ toks, items }) => {
       let n = 0; const hits = []; const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); let t;
       while ((t = tw.nextNode())) {
@@ -205,8 +224,16 @@ async function shoot(shot, theme) {
         // Every match interval on the original text, overlaps merged (tokens sharing a
         // prefix or overlapping must not leave a tail visible), applied right to left so
         // earlier offsets stay valid while the node is split.
-        const low = d; const iv = [];
-        for (const k of toks) for (let i = low.indexOf(k); i !== -1; i = low.indexOf(k, i + 1)) iv.push([i, i + k.length]);
+        // Lowercase per code point with a map back to original offsets: lowercasing can
+        // change length (e.g. "İ" becomes two code units), and splitText needs DOM offsets.
+        let low = ""; const map = [];
+        for (let i = 0; i < t.data.length;) {
+          const ch = String.fromCodePoint(t.data.codePointAt(i)); const l = ch.toLowerCase();
+          for (let j = 0; j < l.length; j++) map.push([i, i + ch.length]);
+          low += l; i += ch.length;
+        }
+        const iv = [];
+        for (const k of toks) for (let i = low.indexOf(k); i !== -1; i = low.indexOf(k, i + 1)) iv.push([map[i][0], map[i + k.length - 1][1]]);
         iv.sort((a, b) => a[0] - b[0]);
         const merged = [];
         for (const [a, b] of iv) { const last = merged[merged.length - 1]; if (last && a <= last[1]) last[1] = Math.max(last[1], b); else merged.push([a, b]); }
@@ -222,7 +249,8 @@ async function shoot(shot, theme) {
       return n;
     }, { toks: BLUR, items: BLUR_ITEM });
     if (n) console.log(`  blurred ${n} match(es) on ${shot.slug}-${theme}`);
-  }
+  };
+  await redact();
 
   // downgrade guard 2: DOM richness (e.g. board must have enough cards).
   if (shot.richness && !FORCE_THIN) {
@@ -295,35 +323,46 @@ async function shoot(shot, theme) {
     const card = anchor.locator('xpath=ancestor-or-self::div[contains(@class,"rounded-xl") and (contains(@class,"border-edge") or contains(@class,"border-warn"))][1]');
     await card.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
     await page.waitForTimeout(400);
-    let cardText;
-    try { cardText = await card.innerText({ timeout: 4000 }); }
-    catch (e) {
-      // Fail closed: no scan, no capture.
-      console.log(`  ⚠ ${shot.slug}-${theme}: leak scan could not read panel '${shot.panel}' (${e.message.split("\n")[0]}) — skip`);
-      flags.push(`${shot.slug}-${theme}: leak scan unreadable`);
+    for (let attempt = 1; ; attempt++) {
+      await redact();
+      await armMutations(page);
+      let cardText;
+      try { cardText = await card.innerText({ timeout: 4000 }); }
+      catch (e) {
+        // Fail closed: no scan, no capture.
+        console.log(`  ⚠ ${shot.slug}-${theme}: leak scan could not read panel '${shot.panel}' (${e.message.split("\n")[0]}) — skip`);
+        flags.push(`${shot.slug}-${theme}: leak scan unreadable`);
+        return;
+      }
+      const hits = leakScan(shot.slug, theme, cardText);
+      const buf = await card.screenshot({ type: "png" }).catch(() => null);
+      if (!buf) {
+        console.log(`  ⚠ ${shot.slug}-${theme}: panel '${shot.panel}' not found — skip`);
+        flags.push(`${shot.slug}: panel '${shot.panel}' not found`);
+        return;
+      }
+      if (await mutatedSince(page)) { if (unstable(shot.slug, theme, attempt)) return; continue; }
+      if (!blurGuard(shot.slug, theme, await card.innerText({ timeout: 4000 }).catch(() => null))) return;
+      writeFileSync(file, buf);
+      console.log(`  captured ${shot.slug}-${theme}.png (panel)${hits.length ? "  ⚠" : ""}`);
+      if (hits.length) flags.push(`${shot.slug}-${theme}: ${hits.join(", ")}`);
       return;
     }
-    const hits = leakScan(shot.slug, theme, cardText);
-    const buf = await card.screenshot({ type: "png" }).catch(() => null);
-    if (!buf) {
-      console.log(`  ⚠ ${shot.slug}-${theme}: panel '${shot.panel}' not found — skip`);
-      flags.push(`${shot.slug}: panel '${shot.panel}' not found`);
-      return;
-    }
-    if (!blurGuard(shot.slug, theme, await card.innerText({ timeout: 4000 }).catch(() => null))) return;
-    writeFileSync(file, buf);
-    console.log(`  captured ${shot.slug}-${theme}.png (panel)${hits.length ? "  ⚠" : ""}`);
+  }
+
+  for (let attempt = 1; ; attempt++) {
+    await redact();
+    await armMutations(page);
+    const pageText = await page.evaluate(() => document.body.innerText); // throws = no capture
+    const hits = leakScan(shot.slug, theme, pageText);
+    const shotData = await cdp.send("Page.captureScreenshot", { format: "png", clip: { x: 0, y: 0, width: vp.width, height: vp.height, scale: 1 }, captureBeyondViewport: false });
+    if (await mutatedSince(page)) { if (unstable(shot.slug, theme, attempt)) return; continue; }
+    if (!blurGuard(shot.slug, theme, await page.evaluate(() => document.body.innerText).catch(() => null))) return;
+    writeFileSync(file, Buffer.from(shotData.data, "base64"));
+    console.log(`  captured ${shot.slug}-${theme}.png${hits.length ? "  ⚠" : ""}`);
     if (hits.length) flags.push(`${shot.slug}-${theme}: ${hits.join(", ")}`);
     return;
   }
-
-  const pageText = await page.evaluate(() => document.body.innerText); // throws = no capture
-  const hits = leakScan(shot.slug, theme, pageText);
-  const shotData = await cdp.send("Page.captureScreenshot", { format: "png", clip: { x: 0, y: 0, width: vp.width, height: vp.height, scale: 1 }, captureBeyondViewport: false });
-  if (!blurGuard(shot.slug, theme, await page.evaluate(() => document.body.innerText).catch(() => null))) return;
-  writeFileSync(file, Buffer.from(shotData.data, "base64"));
-  console.log(`  captured ${shot.slug}-${theme}.png${hits.length ? "  ⚠" : ""}`);
-  if (hits.length) flags.push(`${shot.slug}-${theme}: ${hits.join(", ")}`);
 }
 
 // select shots: --only wins; else every auto shot + any repo-board/run-detail with an id supplied.
