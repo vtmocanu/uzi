@@ -5442,6 +5442,8 @@ export class SdkExecutor implements Executor {
     let initSessionId: string | undefined;
     let turnSessionId: string | undefined;
     let freshInit = false;
+    // Issue #5065: this turn's settings verdict passed while a fresh replacement's verification was forced.
+    let forcedVerdict = false;
     // The session a retry/resume of THIS turn should continue: the one the turn ran; with none
     // seen, the requested one, but only when no init reported a different (fresh) session.
     // Shared by the signal-death and provider-transient throw paths (issue #1666).
@@ -5522,8 +5524,11 @@ export class SdkExecutor implements Executor {
       // PRD #3252 D8: with a claim `plan_phase`, the first implement turn and the first plan turn that
       // resumes an existing session withhold the prompt until the runtime's applied settings match.
       // Issue #5065: a fresh restart after a refused post-switch resume (forceVerifyPhase) is verified too.
-      const verifyPhase = ctx.config?.plan_phase !== undefined && !state.phaseVerified?.has(phase) &&
-        (phase === "implement" || resumeId !== undefined || state.forceVerifyPhase === phase);
+      // The force outranks an earlier verdict: the replacement is a new query and needs its own verdict, held
+      // until that query has also established a session (cleared in the finally below), so an event-free
+      // re-drive of the replacement verifies again too.
+      const verifyPhase = ctx.config?.plan_phase !== undefined && (state.forceVerifyPhase === phase ||
+        (!state.phaseVerified?.has(phase) && (phase === "implement" || resumeId !== undefined)));
       state.lastTurnVerifyRequired = verifyPhase;
       const request: RunTurnRequest = {
         semanticPlanning: ctx.semanticPlanning,
@@ -5550,7 +5555,7 @@ export class SdkExecutor implements Executor {
               },
               onPhaseVerified: () => {
                 (state.phaseVerified ??= new Set()).add(phase);
-                if (state.forceVerifyPhase === phase) state.forceVerifyPhase = undefined;
+                if (state.forceVerifyPhase === phase) forcedVerdict = true;
               },
               // Issue #5065: the first post-switch resume may read the CLI's refusal frame when the barrier's
               // `getSettings` is rejected (never releasing the prompt); every other turn holds as before.
@@ -5727,6 +5732,9 @@ export class SdkExecutor implements Executor {
     } finally {
       // Issue #3174: every exit, trips included, records the session this attempt ran.
       const ranSession = resumableSessionId();
+      // Issue #5065: the forced verification of a fresh replacement ends only once that query both passed its
+      // own settings verdict and established a session.
+      if (forcedVerdict && ranSession !== undefined && state.forceVerifyPhase === phase) state.forceVerifyPhase = undefined;
       state.lastTurnSessionId = ranSession;
       state.lastTurnModelEvidence = sawModelEvidence;
       if (sawModelEvidence && ranSession !== undefined) state.turnEvidencedSessions.add(ranSession);

@@ -1326,6 +1326,40 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         assert.strictEqual(refusal(r.emits).length, 1, "the one restart was spent");
       });
 
+      it("a refused resume whose barrier had already passed still makes the fresh restart verify its own settings", async () => {
+        // The resumed query answers getSettings (verdict recorded), gets the prompt, then yields the refusal frame.
+        const r = await drivePlan([
+          { script: [refusalFrame("S")] },
+          { script: freshPlan },
+          { script: doneTurn("S2") },
+        ]);
+        assert.strictEqual(r.outcome, undefined, String(r.outcome));
+        const [, refused, fresh] = r.turns;
+        assert.strictEqual(refused!.resume, "S");
+        assert.ok(refused!.settingsAt !== undefined, "the resumed query passed its own barrier");
+        assert.strictEqual(fresh!.resume, undefined, "one restart without resume");
+        assert.ok(fresh!.settingsAt !== undefined, "an earlier query's verdict does not excuse the fresh restart");
+        assert.ok(fresh!.settingsAt! < fresh!.promptAt!, "verified before its prompt");
+        assert.strictEqual(r.gates(), 1);
+      });
+
+      it("a verified fresh restart that ends with no events is re-driven verified again", async () => {
+        const r = await drivePlan([
+          { refusalOf: "S" },
+          { script: [] },
+          { script: freshPlan },
+          { script: doneTurn("S2") },
+        ]);
+        assert.strictEqual(r.outcome, undefined, String(r.outcome));
+        const [, , emptyFresh, redrive] = r.turns;
+        assert.strictEqual(emptyFresh!.resume, undefined);
+        assert.ok(emptyFresh!.settingsAt !== undefined && emptyFresh!.settingsAt < emptyFresh!.promptAt!, "the fresh restart was verified");
+        assert.strictEqual(redrive!.resume, undefined, "the event-free re-drive is another fresh query");
+        assert.ok(redrive!.settingsAt !== undefined, "a verdict without an established session does not end the forced verification");
+        assert.ok(redrive!.settingsAt! < redrive!.promptAt!, "verified before its prompt");
+        assert.strictEqual(r.gates(), 1);
+      });
+
       it("a resume that no switch armed keeps today's hold: the rejected barrier is never read past", async () => {
         const { queryFn, turns } = barrierQueries([{ refusalOf: "sess-1" }, { script: freshPlan }]);
         const { ctx } = makeCtx({ config: PHASE_CONFIG, sessionId: "sess-1" });
