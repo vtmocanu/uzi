@@ -146,6 +146,10 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	}
 	settings, err := freezer.FreezeEvalTrialSettings(ctx, q, ownerID, repo.ID, trialWallSeconds, frozen)
 	if err != nil {
+		var missingDefault *workersvc.EvalModelDefaultRequiredError
+		if errors.As(err, &missingDefault) {
+			return View{}, fmt.Errorf("%w: %v; specify an explicit model or save a default for that harness", ErrModelDefaultRequired, missingDefault)
+		}
 		if errors.Is(err, workersvc.ErrEvalConfigurationInvalidated) {
 			return View{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 		}
