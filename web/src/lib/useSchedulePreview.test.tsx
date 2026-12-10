@@ -74,7 +74,7 @@ describe("useSchedulePreview", () => {
     expect(result.current.preview).toBe(respA);
     expect(result.current.view?.harness?.chosenAtCreate).toBe(true);
     expect(previewScheduleSettings).toHaveBeenCalledTimes(1);
-    expect(previewScheduleSettings).toHaveBeenCalledWith(reqA);
+    expect(previewScheduleSettings).toHaveBeenCalledWith(reqA, expect.any(AbortSignal));
   });
 
   it("hides stale rosters when repo selection changes and intersects the current results", async () => {
@@ -96,12 +96,75 @@ describe("useSchedulePreview", () => {
     previewScheduleSettings.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...respA, provider_candidates: [shared] });
     rerender({ req, otherRepoIds: ["repo-c"] });
     await flush();
-    expect(previewScheduleSettings).toHaveBeenLastCalledWith({ ...req, repo_id: "repo-c" });
+    expect(previewScheduleSettings).toHaveBeenLastCalledWith({ ...req, repo_id: "repo-c" }, expect.any(AbortSignal));
     expect(result.current.preview).toBe(first);
     expect(result.current.providerCandidates).toEqual([shared]);
     obsolete.resolve({ ...respA, provider_candidates: [local] });
     await act(async () => {});
     expect(result.current.providerCandidates).toEqual([shared]);
+  });
+
+  it("checks all repos in batches of at most three and waits for the last roster", async () => {
+    const shared = { id: "shared", name: "Shared Gateway", engine: "codex" };
+    const missingFromLast = { id: "local", name: "Local Gateway", engine: "claude" };
+    const repoIds = ["repo-a", "repo-b", "repo-c", "repo-d", "repo-e", "repo-f", "repo-g"];
+    const replies = new Map(repoIds.map((id) => [id, deferred<ScheduleSettingsPreview>()]));
+    previewScheduleSettings.mockImplementation((req: ScheduleSettingsPreviewRequest) => replies.get(req.repo_id!)!.promise);
+    const requestedRepos = () => previewScheduleSettings.mock.calls.map(([req]) => req.repo_id);
+    const { result } = setup({ req: { ...reqA, repo_id: "repo-a" }, otherRepoIds: repoIds.slice(1) });
+    await flush();
+    expect(requestedRepos()).toEqual(["repo-a", "repo-b", "repo-c"]);
+
+    const roster = { ...respA, provider_candidates: [shared, missingFromLast] };
+    for (const id of ["repo-a", "repo-b"]) replies.get(id)!.resolve(roster);
+    await flush();
+    expect(requestedRepos()).toEqual(["repo-a", "repo-b", "repo-c"]);
+    replies.get("repo-c")!.resolve(roster);
+    await flush();
+    expect(requestedRepos()).toEqual(repoIds.slice(0, 6));
+    for (const id of ["repo-d", "repo-e", "repo-f"]) replies.get(id)!.resolve(roster);
+    await flush();
+    expect(requestedRepos()).toEqual(repoIds);
+    expect(result.current.status).toBe("loading");
+    expect(result.current.providerCandidates).toBeUndefined();
+
+    replies.get("repo-g")!.resolve({ ...respA, provider_candidates: [shared] });
+    await flush();
+    expect(result.current.status).toBe("ready");
+    expect(result.current.preview).toBe(roster);
+    expect(result.current.providerCandidates).toEqual([shared]);
+  });
+
+  it("aborts a superseded batch and stops dispatching its queued repos", async () => {
+    const previous = deferred<ScheduleSettingsPreview>();
+    const latest = deferred<ScheduleSettingsPreview>();
+    previewScheduleSettings.mockImplementation((req: ScheduleSettingsPreviewRequest) =>
+      req.repo_id === "repo-new" ? latest.promise : previous.promise,
+    );
+    const { result, rerender, unmount } = setup({
+      req: { ...reqA, repo_id: "repo-a" },
+      otherRepoIds: ["repo-b", "repo-c", "repo-d"],
+    });
+    await flush();
+    const signals = previewScheduleSettings.mock.calls.slice(0, 3).map(([, signal]) => signal);
+    expect(signals).toHaveLength(3);
+    for (const signal of signals) {
+      expect(signal).toBeInstanceOf(AbortSignal);
+      expect(signal.aborted).toBe(false);
+    }
+    rerender({ req: { ...reqA, repo_id: "repo-new" } });
+    for (const signal of signals) expect(signal.aborted).toBe(true);
+    previous.resolve(respA);
+    await flush();
+    expect(previewScheduleSettings.mock.calls.map(([req]) => req.repo_id)).toEqual([
+      "repo-a", "repo-b", "repo-c", "repo-new",
+    ]);
+    expect(result.current.status).toBe("loading");
+
+    const latestSignal = previewScheduleSettings.mock.lastCall?.[1];
+    expect(latestSignal.aborted).toBe(false);
+    unmount();
+    expect(latestSignal.aborted).toBe(true);
   });
 
   it("rejection is error", async () => {
@@ -133,7 +196,7 @@ describe("useSchedulePreview", () => {
     expect(previewScheduleSettings).not.toHaveBeenCalled();
     await flush(60);
     expect(previewScheduleSettings).toHaveBeenCalledTimes(1);
-    expect(previewScheduleSettings).toHaveBeenCalledWith(reqB);
+    expect(previewScheduleSettings).toHaveBeenCalledWith(reqB, expect.any(AbortSignal));
     expect(result.current.status).toBe("ready");
   });
 

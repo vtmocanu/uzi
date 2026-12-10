@@ -17,6 +17,7 @@ import { CODEX_CURATED_MODELS, CODEX_ROLE_MODELS } from "../lib/codexModels";
 import { runStartBody, type RunStartFacts, type RunStartOptions } from "../lib/startRun";
 import type { SecretMeta } from "../lib/api";
 import type { StartRunGate } from "../lib/runStream";
+import { deferred } from "../test-helpers";
 
 vi.mock("../lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/api")>();
@@ -384,6 +385,35 @@ describe("RunOptionsDialog start preview", () => {
   }
 
   const requests = () => mockApi.previewStartSettings.mock.calls.map((c) => c[0] as StartPreviewRequest);
+
+  it("distinguishes duplicate provider captions and shows the chosen provider as checking", async () => {
+    const first = { id: "cb527013-a6ea-48b3-a5fa-7edfad8c26e2", engine: "claude", name: "Team Gateway" };
+    const second = { ...first, id: "fe61690d-fc22-445a-a5ae-e1c154cc0923", name: "Team\u202e Gateway" };
+    const response = { ...resp("claude"), provider_candidates: [first, second] };
+    const pending = deferred<StartPreview>();
+    mockApi.getEffectiveSettings.mockResolvedValue(SCENARIO.get);
+    mockApi.previewStartSettings.mockImplementation((req) => req.provider ? pending.promise : Promise.resolve(response));
+    render(
+      <MemoryRouter>
+        <StartPreviewProvider generation={1}>
+          <RunOptionsDialog repoId="repo-1" issueIid={42} facts={BOTH} gate={() => OPEN} eligibility={OPEN}
+            tokens={[]} onStart={vi.fn()} onClose={vi.fn()} />
+        </StartPreviewProvider>
+      </MemoryRouter>,
+    );
+
+    const picker = await screen.findByRole<HTMLSelectElement>("combobox", { name: "Provider" });
+    for (const { id } of [first, second]) {
+      expect(within(picker).getByRole<HTMLOptionElement>("option", { name: `Team Gateway · Claude · ${id}` }).value).toBe(id);
+    }
+    fireEvent.change(picker, { target: { value: second.id } });
+    expect(picker.selectedOptions[0].textContent).toMatch(/checking…/);
+    await waitFor(() => expect(requests().some((req) => req.provider === second.id)).toBe(true));
+
+    pending.resolve({ ...response, provider: second });
+    await within(picker).findByRole("option", { name: `Team Gateway · Claude · ${second.id}` });
+    expect(picker.selectedOptions[0].value).toBe(second.id);
+  });
 
   it("shows the open preview and a defaults hint that no longer claims 'your Settings'", async () => {
     serve(resp("claude"));

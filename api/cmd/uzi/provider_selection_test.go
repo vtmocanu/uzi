@@ -176,6 +176,24 @@ func TestScheduleEditProviderWire(t *testing.T) {
 	}
 }
 
+func TestScheduleProviderEditPrintsOneLine(t *testing.T) {
+	env := providerHTTPEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			_, _ = io.WriteString(w, `{"id":"s1","origin":"user","target":"sweep","timing":"recurring"}`)
+		case http.MethodPatch:
+			_, _ = fmt.Fprintf(w, `{"id":"s1","provider":%q,"provider_name":"Team\nGateway"}`, selectionProviderID)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	})
+	out, stderr, code := runCLI(t, env, "schedule", "edit", "s1", "--provider", selectionProviderID)
+	if code != 0 || !strings.Contains(out, "Team Gateway") || strings.Count(out, "\n") != 1 {
+		t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out, stderr)
+	}
+}
+
 func TestProviderCLIPropagatesTypedErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name, reason, message string

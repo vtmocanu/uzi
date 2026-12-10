@@ -30,6 +30,7 @@ import {
 } from "../lib/startRun";
 import { stripUnsafeChars } from "../lib/safeText";
 import { DEFAULT_START_PREVIEW_REQUEST, defaultChoiceLabels, issueStartGate, startPreviewRequest } from "../lib/startPreview";
+import { providerOptionLabel } from "../lib/providerOptionLabel";
 import { sanitizeLabel } from "../lib/sanitizeLabel";
 import { useStartPreview } from "../lib/startPreviewStore";
 import { StartPreview } from "./StartPreview";
@@ -254,11 +255,13 @@ export function RunOptionsDialog({
                 <option value="none">Vendor only</option>
                 {candidates?.map((provider) => (
                   <option key={provider.id} value={provider.id}>
-                    {sanitizeLabel(provider.name)} · {provider.engine === "codex" ? "Codex" : "Claude"}
+                    {providerOptionLabel(provider, candidates)}
                   </option>
                 ))}
                 {chosen && !candidates?.some((provider) => provider.id === chosen.id) && (
-                  <option value={chosen.id} disabled>{sanitizeLabel(chosen.name)} · unavailable</option>
+                  <option value={chosen.id} disabled>
+                    {sanitizeLabel(chosen.name)} · {selected?.status === "loading" ? "checking…" : "unavailable"}
+                  </option>
                 )}
               </Select>
             </Field>

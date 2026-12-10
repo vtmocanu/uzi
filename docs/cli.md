@@ -895,10 +895,11 @@ A few worth knowing:
   enable`: it `WARNING`s (to stderr) on any newly-set label missing on the
   schedule's repo, or creates it first with `--create-missing-labels`, and never
   blocks the edit (an edit that does not touch `--label` runs no guardrail). Any field you omit keeps its
-  stored value, and editing config revives a terminal schedule (its status
-  returns to active — a recurring one resumes, a fired one-shot needs a fresh
-  future `--at`) but does not un-pause a paused schedule, while `pause`/`resume`
-  flip firing without
+  stored value. A provider-only edit preserves the schedule's status and pending
+  fire time. Other edits can revive a terminal schedule. A recurring schedule
+  resumes at its next fire, and a fired one-shot needs a future `--at`. A paused
+  schedule stays paused after editing. The `pause` and `resume` commands change
+  whether it fires without
   deleting, `run-now` fires one immediately without disturbing its cadence,
   and `delete` removes it (run history is preserved). Once a schedule has fired,
   `schedule get` also prints a **Last fire** block below the config: a summary

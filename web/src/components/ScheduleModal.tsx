@@ -68,6 +68,7 @@ import type { StartPreviewProvider } from "../lib/apiTypes";
 import { schedulePreviewRequest, scheduleProviderLabel } from "../lib/schedulePreview";
 import { supportsScheduleProvider } from "../lib/scheduleProvider";
 import { useSchedulePreview } from "../lib/useSchedulePreview";
+import { providerOptionLabel } from "../lib/providerOptionLabel";
 import { modelFieldWarning } from "../lib/agentTemplates";
 import { browserTimezone } from "../lib/timezone";
 import {
@@ -267,7 +268,11 @@ export function ScheduleModal({
     presetFromCron(initialCron || cronFromPreset(DEFAULT_PRESET_STATE)),
   );
 
-  const [runAtLocal, setRunAtLocal] = useState<string>(toLocalInput(editing?.run_at ?? null));
+  const initialRunAtLocal = toLocalInput(editing?.run_at ?? null);
+  const [runAtLocal, setRunAtLocal] = useState(initialRunAtLocal);
+  // The minute-resolution picker cannot represent seconds in the stored instant.
+  const keepRunAt = editing?.timing === "once" && runAtLocal === initialRunAtLocal;
+  const runAtISO = keepRunAt ? editing.run_at : fromLocalInput(runAtLocal);
   const [timezone, setTimezone] = useState<string>(
     editing?.timezone ?? browserTimezone(),
   );
@@ -510,11 +515,9 @@ export function ScheduleModal({
 
   const issueNumber = Number(issueIid);
   const validIssueNumber = Number.isSafeInteger(issueNumber) && issueNumber > 0;
-  // Issue-target edits always stay on the stored repo, even if a different repo was
-  // picked before the target changed to Issue. Build the preview for that same repo.
-  const contextRepoIds = editing
-    ? [target === "issue" ? editing.repo_id : repoId]
-    : selectedRepoIds;
+  // Issue-target edits stay on the stored repo, even after a repoint on another target.
+  const effectiveRepoId = editing && target === "issue" ? editing.repo_id : repoId;
+  const contextRepoIds = editing ? [effectiveRepoId] : selectedRepoIds;
   const hasProviderContext = providerSupported && !!contextRepoIds[0] &&
     (target !== "issue" || validIssueNumber);
   const previewRequest = mustClearProviderFirst || (!hasProviderContext && providerSupported && provider !== null)
@@ -549,18 +552,6 @@ export function ScheduleModal({
     setProvider(choice || null);
     setPickedProvider(picked);
   };
-
-  // Compare only the draft controls. The fetched catalog can expose capacity/removal
-  // fields and the token list can resolve a saved label to an ID without an edit.
-  const otherFields = JSON.stringify([
-    target, timing, repoId, issueIid, labels, labelInput.trim(), prompt, guidance,
-    timing === "recurring" ? cron.trim() : runAtLocal, timezone,
-    autoApprove, waitOnLimit, mrRework, maxIssues, String(capacityLimit), String(capacityRoom),
-    removeLabel, model.trim(), outputMode, overrideSubagentModel, ciWorkflowsText, ciArtifactsText,
-    harnessPatch(), credentialOverridePatch(),
-  ]);
-  const [initialOtherFields] = useState(otherFields);
-  const providerOnlyEdit = isEdit && providerPatch !== undefined && otherFields === initialOtherFields;
 
   const [fires, setFires] = useState<string[]>(editing?.next_fires ?? []);
   const [previewError, setPreviewError] = useState(false);
@@ -672,7 +663,6 @@ export function ScheduleModal({
   const debounceRef = useRef<number | undefined>(undefined);
   useEffect(() => {
     window.clearTimeout(debounceRef.current);
-    const runAtISO = fromLocalInput(runAtLocal);
     // Nothing to preview until the timing's key field is present.
     if (timing === "recurring" && cron.trim() === "") {
       setFires([]);
@@ -703,7 +693,7 @@ export function ScheduleModal({
         });
     }, 400);
     return () => window.clearTimeout(debounceRef.current);
-  }, [timing, cron, runAtLocal, timezone]);
+  }, [timing, cron, runAtISO, timezone]);
 
   // Display-only (header line + SweepLabelWarn's repoPath, both pure display), so mask
   // here; no consumer uses it as a key/value/selection/dirty-check input.
@@ -741,7 +731,7 @@ export function ScheduleModal({
       capacityRoom !== null && capacityLimit !== null && capacityRoom >= 1 &&
       capacityRoom <= capacityLimit && capacityLimit <= 50)) return false;
     // Edit repoints one repo; create fans out over the multi-select (≥1 required).
-    if (isEdit ? !repoId : selectedRepoIds.length === 0) return false;
+    if (isEdit ? !effectiveRepoId : selectedRepoIds.length === 0) return false;
     // A catalog default is always recurring: only its cron and model gate submit; the
     // catalog-owned target fields are read-only and always valid.
     if (target === "ci_watch" && (ciWorkflows.error !== "" || ciArtifacts.error !== "")) return false;
@@ -761,7 +751,7 @@ export function ScheduleModal({
     if (target === "sweep" && maxIssues != null && !(Number.isInteger(maxIssues) && maxIssues > 0 && maxIssues <= 10000))
       return false;
     if (timing === "recurring" && cron.trim() === "") return false;
-    if (timing === "once" && !fromLocalInput(runAtLocal)) return false;
+    if (timing === "once" && !runAtISO) return false;
     // An injection-suspect custom model ID blocks the form (mirrors ValidateModel).
     if (modelWarning !== "") return false;
     return true;
@@ -848,7 +838,7 @@ export function ScheduleModal({
     ci_artifacts: artifactsPatch(),
     timing,
     cron_expr: timing === "recurring" ? cron.trim() : undefined,
-    run_at: timing === "once" ? fromLocalInput(runAtLocal) : undefined,
+    ...(timing === "once" && !keepRunAt ? { run_at: runAtISO } : {}),
     timezone,
     // A self_improve run is always auto-approved (the server forces auto_approve=true on
     // every path), so omit it here rather than send a client-chosen value the server ignores.
@@ -885,6 +875,19 @@ export function ScheduleModal({
     repo_id: isEdit && target !== "issue" ? repoId : undefined,
   });
 
+  const configInput = isDefault ? buildDefaultInput() : buildInput();
+  // Compare the fields this target would send. On default sweeps the catalog loads
+  // asynchronously, so compare the removal and capacity controls independently of
+  // whether the catalog has enabled their fields in the payload yet.
+  const otherFields = JSON.stringify(isDefault && target === "sweep" ? {
+    ...configInput,
+    remove_label_on_dispatch: removeLabel,
+    capacity_limit: capacityLimit,
+    capacity_room_needed: capacityRoom,
+  } : configInput);
+  const [initialOtherFields] = useState(otherFields);
+  const providerOnlyEdit = isEdit && providerPatch !== undefined && otherFields === initialOtherFields;
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canSubmit()) return;
@@ -895,7 +898,7 @@ export function ScheduleModal({
         const input = providerOnlyEdit
           ? { provider: providerPatch }
           : {
-            ...(isDefault ? buildDefaultInput() : buildInput()),
+            ...configInput,
             ...(providerPatch !== undefined ? { provider: providerPatch } : {}),
           };
         await api.updateSchedule(editing.id, input);
@@ -920,7 +923,7 @@ export function ScheduleModal({
   const createFanOut = async () => {
     const repoIds = selectedRepoIds;
     const base = {
-      ...buildInput(),
+      ...configInput,
       ...(providerPatch !== undefined ? { provider: providerPatch } : {}),
     };
     if (repoIds.length === 1) {
@@ -1125,13 +1128,13 @@ export function ScheduleModal({
                 <Field label="Repo" htmlFor="sched-repo">
                   <Select
                     id="sched-repo"
-                    value={repoId}
+                    value={effectiveRepoId}
                     onChange={(e) => setRepoId(e.target.value)}
                     disabled={target === "issue"}
                   >
-                    {repos.length === 0 && !repoId && <option value="">No repos available</option>}
-                    {repoId && !repos.some((r) => r.id === repoId) && (
-                      <option value={repoId}>{editing?.repo_path ? maskRepoPath(editing.repo_path, demo) : repoId}</option>
+                    {repos.length === 0 && !effectiveRepoId && <option value="">No repos available</option>}
+                    {effectiveRepoId && !repos.some((r) => r.id === effectiveRepoId) && (
+                      <option value={effectiveRepoId}>{editing?.repo_path ? maskRepoPath(editing.repo_path, demo) : effectiveRepoId}</option>
                     )}
                     {repos.map((r) => (
                       <option key={r.id} value={r.id}>
@@ -1518,9 +1521,9 @@ export function ScheduleModal({
                 >
                   <option value="">Account default</option>
                   <option value="none">{scheduleProviderLabel("none")}</option>
-                  {candidates?.map(({ id, name, engine }) => (
-                    <option key={id} value={id}>
-                      {scheduleProviderLabel(id, name)} · {engine === "codex" ? "Codex" : "Claude"}
+                  {candidates?.map((provider) => (
+                    <option key={provider.id} value={provider.id}>
+                      {providerOptionLabel(provider, candidates)}
                     </option>
                   ))}
                   {namedProvider && providerUnavailable && (

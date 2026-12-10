@@ -80,7 +80,7 @@ it("selects a contextual named provider and saves its UUID from the issue dialog
   await within(picker).findByRole("option", { name: "Team Gateway · Codex" });
   expect(api.previewScheduleSettings).toHaveBeenCalledExactlyOnceWith({
     target: "issue", repo_id: "repo-test", issue_iid: 142, model: null, override_subagent_model: false,
-  });
+  }, expect.any(AbortSignal));
   await userEvent.selectOptions(picker, gateway.id);
   const model = screen.getByLabelText("Model (optional)");
   expect(within(model).getAllByRole("option").some((option) => option.textContent?.includes("gpt-"))).toBe(true);

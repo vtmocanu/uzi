@@ -204,7 +204,7 @@ explicit choices. Inherited starts omit that field. A provider-bound run also
 records its binding, including the provider UUID, revision and key identity.
 Run details mark a named provider as **selected for this run** and show
 **Vendor only** for an explicit vendor choice. The display uses the current
-provider name when it can resolve it. The recorded UUID survives deletion.
+provider name when it can resolve it. The UUID is stored in the frozen binding.
 Changing your account source or schedule choice affects future starts.
 A resume or a successor that inherits the run keeps its original binding
 and choice. See [CLI examples](./cli.md#commands).

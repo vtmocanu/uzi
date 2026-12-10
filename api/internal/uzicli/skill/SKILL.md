@@ -1391,9 +1391,10 @@ nothing a manual start cannot.
   each started entry.
 - `uzi schedule edit <schedule-id>` — change a schedule's mutable config in place, keeping
   its id and run history (unlike delete-and-recreate). Any flag you omit keeps its stored
-  value; editing config revives a terminal schedule (status returns to active — a recurring
-  one resumes, a fired one-shot needs a fresh future `--at`), but does NOT un-pause a paused
-  (enabled=false) schedule, which stays off until `resume`. Retime with `--cron` or `--at`
+  value. A provider-only edit preserves the schedule status and pending fire time.
+  Other edits can revive a terminal schedule. A recurring schedule resumes at its next
+  fire, and a fired one-shot needs a future `--at`. A paused schedule stays off until
+  `resume`. Retime with `--cron` or `--at`
   (switching timing accordingly), adjust `--tz`, and — scoped to the target — `--prompt`,
   `--label`, `--guidance`/`--clear-guidance`, `--max-issues`/`--clear-max-issues`,
   `--auto-approve`, `--wait-on-limit`, `--mr-rework` (set whether fired runs' MR review

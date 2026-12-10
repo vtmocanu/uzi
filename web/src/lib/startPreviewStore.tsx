@@ -125,7 +125,7 @@ export function useStartPreview(request: StartPreviewRequest | null, requireFres
     [visible],
   );
   if (!store) return null;
-  if (key === null || (contextual && userId === null)) return { status: "idle", view: null, preview: null, effective: null };
+  if (key === null || userId === null) return { status: "idle", view: null, preview: null, effective: null };
   if (!visible) return { status: "loading", view: null, preview: null, effective: null };
   if (!visible.preview) return { status: "error", view: null, preview: null, effective: visible.effective };
   return { status: "ready", view, preview: visible.preview, effective: visible.effective };

@@ -427,7 +427,9 @@ describe("schedule providers", () => {
     fireEvent.click(create);
     await waitFor(() => expect(mockApi.createSchedule).toHaveBeenCalledTimes(1));
     expect(mockApi.createSchedule.mock.calls[0][1]).not.toHaveProperty("provider");
-    await waitFor(() => expect(mockApi.previewScheduleSettings).toHaveBeenCalledWith(expect.objectContaining({ target: "prompt" })));
+    await waitFor(() => expect(mockApi.previewScheduleSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ target: "prompt" }), expect.any(AbortSignal),
+    ));
     expect(mockApi.previewScheduleSettings.mock.lastCall?.[0]).not.toHaveProperty("provider");
   });
 
@@ -460,6 +462,73 @@ describe("schedule providers", () => {
     expect(mockApi.createSchedule.mock.calls.map(([repo, body]) => [repo, body.provider])).toEqual([
       ["repo-uzi", gateway.id], ["repo-other", gateway.id],
     ]);
+  });
+
+  it.each(["2020-01-01T04:30:25Z", "2099-01-01T04:30:25Z"])(
+    "preserves the stored once instant %s when saving provider and guidance",
+    async (runAt) => {
+      const saved = schedFixture({ target: "issue", issue_iid: 142, timing: "once", run_at: runAt });
+      mockApi.updateSchedule.mockResolvedValue(saved);
+      openEdit(saved);
+      chooseProvider("none");
+      fireEvent.change(screen.getByLabelText("Guidance (optional)"), { target: { value: "Use regression tests" } });
+      fireEvent.click(saveButton());
+
+      await waitFor(() => expect(mockApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(
+        saved.id, expect.objectContaining({ provider: "none", guidance: "Use regression tests" }),
+      ));
+      const submitted = JSON.parse(JSON.stringify(mockApi.updateSchedule.mock.calls[0][1]));
+      expect(submitted).not.toHaveProperty("run_at");
+    },
+  );
+
+  it("sends a changed once time alongside the provider", async () => {
+    const saved = schedFixture({ target: "issue", issue_iid: 142, timing: "once", run_at: "2099-01-01T04:30:25Z" });
+    mockApi.updateSchedule.mockResolvedValue(saved);
+    openEdit(saved);
+    chooseProvider("none");
+    const newTime = "2099-02-01T12:15";
+    fireEvent.change(screen.getByLabelText("Fire at"), { target: { value: newTime } });
+    fireEvent.click(saveButton());
+
+    await waitFor(() => expect(mockApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(
+      saved.id, expect.objectContaining({ provider: "none", run_at: new Date(newTime).toISOString() }),
+    ));
+  });
+
+  it("keeps an issue edit on its stored repo and ignores discarded sweep controls", async () => {
+    const saved = schedFixture({ target: "issue", issue_iid: 142, labels: [] });
+    setRepos();
+    mockApi.updateSchedule.mockResolvedValue(saved);
+    openEdit(saved);
+    const repo = screen.getByRole<HTMLSelectElement>("combobox", { name: "Repo" });
+    await within(repo).findByRole("option", { name: "vtmocanu/other" });
+    fireEvent.click(screen.getByRole("radio", { name: /Label sweep/ }));
+    fireEvent.change(repo, { target: { value: "repo-other" } });
+    expect(repo.selectedOptions[0].textContent).toBe("vtmocanu/other");
+    const label = screen.getByPlaceholderText("add label…");
+    fireEvent.change(label, { target: { value: "draft-sweep-label" } });
+    fireEvent.keyDown(label, { key: "Enter" });
+    expect(screen.getByRole("button", { name: "Remove draft-sweep-label" })).toBeTruthy();
+    fireEvent.change(label, { target: { value: "uncommitted-label" } });
+    fireEvent.click(screen.getByRole("radio", { name: "IssuePin one issue" }));
+
+    expect(repo.disabled).toBe(true);
+    expect(repo.selectedOptions[0].textContent).toBe("vtmocanu/uzi");
+    chooseProvider("none");
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(mockApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(saved.id, { provider: "none" }));
+  });
+
+  it("distinguishes providers with the same displayed name and engine", async () => {
+    const duplicate = { ...gateway, id: alternate.id, name: "Team\u202e Gateway" };
+    mockApi.previewScheduleSettings.mockResolvedValue({ ...preview, provider_candidates: [gateway, duplicate] });
+    openEdit(schedFixture());
+
+    for (const { id } of [gateway, duplicate]) {
+      const option = await within(providerPicker()).findByRole<HTMLOptionElement>("option", { name: `Team Gateway · Codex · ${id}` });
+      expect(option.value).toBe(id);
+    }
   });
 
   it("saves an explicit vendor choice alongside a changed flag", async () => {

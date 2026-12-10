@@ -391,10 +391,10 @@ func newScheduleEditCmd(env Env, gf *globalFlags) *cobra.Command {
 		Short: "Edit a schedule's mutable config in place",
 		Long: "Edit the mutable configuration of an existing schedule WITHOUT churning its id\n" +
 			"or run history (unlike a delete-and-recreate). Any field you do not pass keeps its\n" +
-			"stored value, so you can change one thing without restating the rest. Editing config\n" +
-			"REVIVES a terminal schedule (status returns to active) — a recurring one resumes on\n" +
-			"its next fire, while a fired one-shot needs a fresh `--at` in the future. It does NOT\n" +
-			"un-pause: a paused schedule (enabled=false) stays paused after an edit; turning a\n" +
+			"stored value. An edit that only sets or clears --provider keeps the schedule status\n" +
+			"and pending fire time. Other edits can revive a terminal schedule. A recurring\n" +
+			"schedule resumes at its next fire, and a fired one-shot needs a future --at. A\n" +
+			"paused schedule (enabled=false) stays paused after an edit. Turning a\n" +
 			"schedule off or back on is `schedule pause`/`resume`, which this verb never touches.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -446,7 +446,7 @@ func newScheduleEditCmd(env Env, gf *globalFlags) *cobra.Command {
 			if !gf.quiet {
 				provider := ""
 				if req.Provider.Present {
-					provider = " · provider " + scheduleProviderCell(updated)
+					provider = " · provider " + uzicli.CellText(scheduleProviderCell(updated))
 				}
 				p.Printf("updated %s · %s · next %s%s\n", updated.ID, scheduleWhen(updated), scheduleNext(updated, time.Now()), provider)
 			}
