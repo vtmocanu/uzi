@@ -141,7 +141,7 @@ import type {
 } from "./harness.js";
 import { evidencesModelProcessing } from "./harness.js";
 import { RESUME_LINEAGE_BREAK_EVENT } from "./harness-messages.js";
-import { isResumeTranscriptIncompatible } from "./sdk-session.js";
+import { isResumeTranscriptIncompatible, ResumeTranscriptRefusedError } from "./sdk-session.js";
 import { PlanRejectedError, PlanRevisionReplacedError, SecretRemediationStoppedError, stampPrSummaryHead } from "./executor.js";
 import { emitPlanMissingNotice, isProseOnlyPlanTurn, PLAN_MISSING_NUDGE, REASON_PLAN_MISSING, resolvePlanMissing } from "./plan-missing.js";
 import { errMessage } from "./util.js";
@@ -342,6 +342,11 @@ const RESUME_REFUSED_PROMPT_NOTE =
   "Note: your earlier session could not be resumed after a credential switch, so this is a fresh session " +
   "in the same working directory. Your work so far is in the tree and the branch; re-read the plan and " +
   "the current state before continuing.\n\n";
+/** Issue #5065: the planning-phase variant; a plan turn has no plan to re-read yet. */
+const RESUME_REFUSED_PLAN_PROMPT_NOTE =
+  "Note: your earlier session could not be resumed after a credential switch, so this is a fresh session " +
+  "in the same working directory. Your work so far is in the tree; re-read the task and the current state " +
+  "of the repository before planning.\n\n";
 // issue #1656: how long, and how often, to poll for a dead CLI's process group to be gone
 // after the group SIGKILL, before a resume. Past the deadline the run fails closed.
 const CLI_GROUP_REAP_CONFIRM_MS = 1_000;
@@ -474,6 +479,17 @@ function isProviderTransient(t: HarnessTerminal): boolean {
       ? isTransientStatus(t.apiErrorStatus) || isCloudflareEdgeBlock(t)
       : t.terminalReason === "api_error")
   );
+}
+
+/** Issue #5065: any positive number anywhere in the terminal's result usage wire (`usage`, `modelUsage`). */
+function terminalReportsUsage(t: HarnessTerminal): boolean {
+  const positive = (value: unknown): boolean => {
+    if (typeof value === "number") return value > 0;
+    if (Array.isArray(value)) return value.some(positive);
+    if (typeof value === "object" && value !== null) return Object.values(value).some(positive);
+    return false;
+  };
+  return positive(t.usage?.wire?.usage) || positive(t.usage?.wire?.modelUsage);
 }
 
 /**
@@ -895,6 +911,9 @@ interface RunDrive {
    *  whether it showed model evidence. Read by driveTurnWithEmptyRecovery's refusal arm. */
   lastTurnPostSwitch?: boolean;
   lastTurnModelEvidence?: boolean;
+  /** Issue #5065: whether the most recent driveTurn's failure came from its failed terminal (set before any
+   *  throw from that block). The refusal arm's legacy text match does not apply to such a failure. */
+  lastTurnFailedTerminal?: boolean;
   /** PRD #3252 D8: phases whose settings barrier returned a passing verdict this claim. Set only by that
    *  verdict, so an in-place restart or an event-free retry before a verdict verifies again. */
   phaseVerified?: Set<"plan" | "implement">;
@@ -5361,6 +5380,7 @@ export class SdkExecutor implements Executor {
     const postSwitchResume = armed && resumeId !== undefined;
     state.lastTurnPostSwitch = postSwitchResume;
     state.lastTurnModelEvidence = false;
+    state.lastTurnFailedTerminal = false;
     // A trip may already be pending (e.g. a cancel that landed during the gate).
     if (state.tripReason) throw this.tripError(state);
 
@@ -5608,6 +5628,10 @@ export class SdkExecutor implements Executor {
       // into today's typed exception; a clean EOF returns the accumulated result.
       if (state.tripReason) throw this.tripError(state);
       if (sawTerminal && terminal && terminal.outcome === "failed") {
+        // Issue #5065: every throw from this block (and a malformed-value throw inside it) comes from the
+        // failed terminal itself, so the #4201 refusal arm can tell a terminal-classified failure from a
+        // thrown transcript error.
+        state.lastTurnFailedTerminal = true;
         // PRD #35: classify at the completion point with Date.now() (not earlier in
         // the stream). A usage-limit death materializes as the TYPED LimitReachedError
         // carrying the normalized reset; a genuine (non-transient) failure materializes
@@ -5656,6 +5680,14 @@ export class SdkExecutor implements Executor {
         const thrown = terminal.failure
           ? terminal.failure.materialize(limitFacts)
           : { original: new Error("agent run failed: unknown") };
+        // Issue #5065: the CLI's local refusal to resume a transcript it never saved arrives as this
+        // result frame, as the query's very first raw frame, not as a thrown error. Typed here so the
+        // post-switch arm in driveTurnWithEmptyRecovery can act on the frame's shape, not its text; that
+        // arm unwraps it, so it never leaves driveTurnWithEmptyRecovery.
+        if (!limitFacts && terminal.resumeRefusalShape === true && terminal.rawFramesBefore === 0 &&
+            thrown.original instanceof Error) {
+          throw new ResumeTranscriptRefusedError(thrown.original, terminalReportsUsage(terminal), terminal.barrierHold);
+        }
         throw thrown.original;
       }
       const end: TurnStreamEnd =
@@ -5907,17 +5939,31 @@ export class SdkExecutor implements Executor {
           // allowlisted transcript-incompatibility and NO model evidence (nothing processed the prompt):
           // restart ONCE with the resume unset, in the same cwd. Any other failure (auth, billing, policy,
           // transport, partial) takes the ordinary path below, unchanged.
+          //
+          // Issue #5065: the CLI answers a resume it cannot resolve with a RESULT FRAME, not a thrown error.
+          // driveTurn types that frame (its shape judged on the raw frame, first and only frame of the
+          // query, in `isResumeRefusalResultFrame`) as ResumeTranscriptRefusedError; it qualifies unless the
+          // terminal reported usage. A failure that came from a failed terminal otherwise (an api-error frame
+          // that merely carries the phrase, a transient or spend-limit throw) never qualifies by its text;
+          // only a thrown error does, as before.
           if (!resumeRefusalSpent && state.lastTurnPostSwitch === true && state.lastTurnModelEvidence === false &&
-              resumeId !== undefined && isResumeTranscriptIncompatible(err)) {
+              resumeId !== undefined &&
+              ((err instanceof ResumeTranscriptRefusedError && !err.positiveUsage) ||
+                (state.lastTurnFailedTerminal !== true &&
+                  !(err instanceof ProviderTransientError) && !(err instanceof SpendLimitHoldError) &&
+                  !(err instanceof LimitReachedError) && isResumeTranscriptIncompatible(err)))) {
             resumeRefusalSpent = true;
             resumeId = undefined;
             // The refused attempt may have consumed beforeDispatch's once-only suffix (the interrupted-calls
             // note, issue #3179): the restart re-sends exactly what that dispatch appended.
             replayAfterEventFree = hookConsulted;
-            prompt = RESUME_REFUSED_PROMPT_NOTE + prompt;
+            prompt = (phase === "plan" ? RESUME_REFUSED_PLAN_PROMPT_NOTE : RESUME_REFUSED_PROMPT_NOTE) + prompt;
             this.emitCredentialResumeRefused(ctx, state, ctx.credential?.().ordinal ?? 0);
             continue;
           }
+          // A refusal frame the arm did not recover leaves as the plain Error it always was
+          // (runner.ts untypedExecutionFailure checks the prototype), never as the typed wrapper.
+          if (err instanceof ResumeTranscriptRefusedError) throw err.heldUnverified ?? err.original;
           // Any genuine (non-transient) failure fails the run, exactly as before.
           if (!(err instanceof ProviderTransientError)) throw err;
           // A transient provider error: retry it like an empty turn, and preserve the

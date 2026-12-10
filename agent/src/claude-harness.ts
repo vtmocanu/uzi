@@ -54,7 +54,7 @@ import {
   RateLimitObserver,
   type RateLimitObservation,
 } from "./limit.js";
-import { sessionTranscriptResolvable } from "./sdk-session.js";
+import { isResumeRefusalResultFrame, sessionTranscriptResolvable } from "./sdk-session.js";
 import { expectedAppliedModel, expectedOmittedEffort } from "./claude-canonical-models.js";
 import { PhaseSwitchUnverifiedError, type PhaseSettings, type PhaseSwitchCause } from "./phase-switch-unverified.js";
 import type { UsageLeg, UsageSink } from "./usage-recorder.js";
@@ -422,7 +422,11 @@ export class ClaudeHarness implements RunHarness {
       msg: unknown,
       latest: RateLimitObservation | undefined,
       leg: UsageLeg | undefined,
-    ): HarnessEvent | undefined => this.decode(msg, latest, leg, request.ownerDecisionRequested === true, request.semanticPlanning, request.redactText);
+      rawFramesBefore: number,
+    ): HarnessEvent | undefined => this.decode(msg, latest, leg, request.ownerDecisionRequested === true, request.semanticPlanning, request.redactText, {
+      rawFramesBefore,
+      ...(request.resumeSessionId ? { resumeSessionId: request.resumeSessionId } : {}),
+    });
     const setReader = (qi: SdkQueryInstance): void => {
       this.ctxReader = () => readLeadContext(qi, deps.contextUsageTimeoutMs);
     };
@@ -470,7 +474,11 @@ export class ClaudeHarness implements RunHarness {
             }
           }
         }
+        // Issue #5065: every raw message this query yields, including the `stream_event` partials that are
+        // consumed and never yielded and the init/system frames, so a result's position in the stream is known.
+        let rawFrames = 0;
         for await (const msg of queryInstance) {
+          const rawFramesBefore = rawFrames++;
           if (admitted !== undefined && isLeadInitFrame(msg)) {
             const contradiction = initContradiction(asRecord(msg)!, admitted, verify!);
             if (contradiction) {
@@ -486,7 +494,7 @@ export class ClaudeHarness implements RunHarness {
           // Feed the observer before decode: a rate_limit_event maps to an activity
           // event, so any later placement would never see one (as today).
           rateLimits.observe(msg);
-          const event = decode(msg, rateLimits.latest, leg);
+          const event = decode(msg, rateLimits.latest, leg, rawFramesBefore);
           // A stream_event (partial message) is consumed by the usage recorder and never yielded.
           if (event !== undefined) yield event;
         }
@@ -521,6 +529,7 @@ export class ClaudeHarness implements RunHarness {
     ownerDecisionRequested: boolean,
     semanticPlanning?: RunTurnRequest["semanticPlanning"],
     redactText?: RunTurnRequest["redactText"],
+    resume?: { rawFramesBefore: number; resumeSessionId?: string },
   ): HarnessEvent | undefined {
     const rec = asRecord(msg);
     if (rec?.["type"] === "stream_event") {
@@ -599,7 +608,7 @@ export class ClaudeHarness implements RunHarness {
     if (type === "result") {
       return {
         kind: "turn_finished",
-        terminal: buildTerminal(rec, latest, redactText),
+        terminal: buildTerminal(rec, latest, redactText, resume),
         ...(leg ? { usageStamp: { legId: leg.legId, usageThrough: leg.maxOrdinal } } : {}),
         sessionId,
         orphanInstanceFrameKind,
@@ -783,6 +792,7 @@ function buildTerminal(
   msg: Record<string, unknown>,
   latest: RateLimitObservation | undefined,
   redactText?: RunTurnRequest["redactText"],
+  resume?: { rawFramesBefore: number; resumeSessionId?: string },
 ): HarnessTerminal {
   const decoded = decodeResult(msg);
   // Mirror the pre-extraction driveTurn's raw errorSubtype EXACTLY: the cast is
@@ -817,6 +827,12 @@ function buildTerminal(
     resultText: decoded.resultText,
     terminalReason: decoded.terminalReason,
     isError: decoded.isError,
+    // Issue #5065: where the result sat in the raw stream and whether its shape is the CLI's local resume
+    // refusal for the id this query asked to resume.
+    ...(resume !== undefined ? { rawFramesBefore: resume.rawFramesBefore } : {}),
+    ...(resume?.resumeSessionId !== undefined && isResumeRefusalResultFrame(msg, resume.resumeSessionId)
+      ? { resumeRefusalShape: true as const }
+      : {}),
     usage: {
       basis: "session",
       tokens: {},

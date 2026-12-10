@@ -227,6 +227,17 @@ export interface HarnessTerminal {
   // Deferred compatibility construction, independent of display subtype.
   // Invoke only at the lane's existing terminal-classification point.
   failure?: HarnessTerminalFailure;
+  // Issue #5065 (Claude lane only): the raw result frame is the CLI's local refusal to resume a
+  // session whose transcript it never saved (`isResumeRefusalResultFrame` against the requested
+  // resume id). Shape evidence only; the executor still requires `rawFramesBefore === 0`.
+  resumeRefusalShape?: true;
+  // Issue #5065 (Claude lane only): how many raw SDK messages this query yielded before the result
+  // frame, counting partial `stream_event` frames that are consumed without being decoded into an
+  // event and init/system frames. 0 means the result was the query's very first frame.
+  rawFramesBefore?: number;
+  // Issue #5065: set only by the Claude barrier probe, which holds a resume-refusal verdict it could
+  // not verify; the executor threads it into the refusal error so an unrecovered refusal rethrows it.
+  barrierHold?: Error;
   usage?: HarnessUsage;
   metrics: HarnessMetrics;
   limitEvidence?: HarnessLimitEvidence;

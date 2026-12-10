@@ -855,10 +855,84 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
     const refusal = (emits: EmittedMessage[]) =>
       emits.filter((e) => e.kind === "status" && (e.payload as { event?: string }).event === "resume_lineage_break");
 
+    /** Issue #5065: the CLI's local refusal to resume a session whose transcript it never saved, as the
+     *  pinned SDK yields it (probed offline): a RESULT frame, the first and only frame of the query, with no
+     *  `api_error_status` and no `terminal_reason` key. `overrides` perturb one field per negative case. */
+    const refusalFrame = (requestedId: string, overrides: Record<string, unknown> = {}): SDKMessage => ({
+      type: "result",
+      subtype: "error_during_execution",
+      duration_ms: 0,
+      duration_api_ms: 0,
+      is_error: true,
+      num_turns: 0,
+      stop_reason: null,
+      session_id: requestedId,
+      total_cost_usd: 0,
+      usage: {
+        output_tokens_details: { thinking_tokens: 0 },
+        input_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+        output_tokens: 0,
+        server_tool_use: { web_search_requests: 0, web_fetch_requests: 0 },
+        service_tier: "standard",
+        cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 0 },
+        inference_geo: "",
+        iterations: [],
+        speed: "standard",
+        fallback_credit: null,
+      },
+      modelUsage: {},
+      permission_denials: [],
+      uuid: "refusal-frame-fixture",
+      errors: [`No conversation found with session ID: ${requestedId}`],
+      result_index: 0,
+      ...overrides,
+    }) as unknown as SDKMessage;
+    const textTurn = (session = "sess-1"): SDKMessage =>
+      ({ type: "assistant", session_id: session, message: { content: [{ type: "text", text: "working" }] } }) as unknown as SDKMessage;
+    const REFUSED_MESSAGE = "agent run failed: error_during_execution";
+    /** A failure that left as the plain Error it always was (runner.ts untypedExecutionFailure checks this). */
+    const assertPlainRefusal = (outcome: unknown): void => {
+      assert.ok(outcome instanceof Error, String(outcome));
+      assert.strictEqual(Object.getPrototypeOf(outcome), Error.prototype, "never the typed wrapper");
+      assert.strictEqual(outcome.message, REFUSED_MESSAGE);
+    };
+
+    /** A turn script that records the prompt text its attempt was dispatched with. */
+    function withPrompts(scripts: Script[], prompts: string[]): SdkQueryFn {
+      let i = 0;
+      return (params) => {
+        const script = scripts[Math.min(i, scripts.length - 1)]!;
+        i++;
+        return (async function* () {
+          let text = "";
+          for await (const m of params.prompt) text += JSON.stringify(m);
+          prompts.push(text);
+          const out = typeof script === "function" ? script(params.options.abortController!.signal) : script;
+          if (Array.isArray(out)) for (const m of out) yield m;
+          else yield* out as AsyncIterable<SDKMessage>;
+        })();
+      };
+    }
+
+    /** `withPrompts` that also records each query's token, resume and cwd, like `recordingTurns`. */
+    function recordingWithPrompts(scripts: Script[]) {
+      const prompts: string[] = [];
+      const turns: Array<{ token: string | undefined; resume: string | undefined; cwd: string | undefined }> = [];
+      const inner = withPrompts(scripts, prompts);
+      const queryFn: SdkQueryFn = (params) => {
+        const env = params.options.env as Record<string, string | undefined>;
+        turns.push({ token: env.CLAUDE_CODE_OAUTH_TOKEN, resume: params.options.resume, cwd: params.options.cwd });
+        return inner(params);
+      };
+      return { queryFn, turns, prompts };
+    }
+
     /** Plan turn, then the switch trips the first implement turn (reportIteration), the hook applies, and
-     *  `restart` scripts the turn the restart runs. */
-    async function drive(restart: Script) {
-      const { queryFn, turns } = recordingTurns([[initFrame("sess-1"), submitPlan("# Plan"), resultSuccess()], restart]);
+     *  `restart` scripts the turn the restart runs; `after` scripts the turns that follow it. */
+    async function drive(restart: Script, ...after: Script[]) {
+      const { queryFn, turns, prompts } = recordingWithPrompts([[initFrame("sess-1"), submitPlan("# Plan"), resultSuccess()], restart, ...after]);
       const cancel = new AbortController();
       const hook = applying();
       const { ctx, emits } = makeCtx({
@@ -866,8 +940,8 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         signal: cancel.signal,
         reportIteration: async (n) => { if (n === 1) cancel.abort(new CredentialSwitchSignal()); return undefined; },
       });
-      const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx).then(() => undefined, (e: unknown) => e);
-      return { turns, emits, outcome };
+      const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 0 }).run(ctx).then(() => undefined, (e: unknown) => e);
+      return { turns, emits, outcome, prompts };
     }
 
     it("(a) an init session that is not the resumed one emits one lineage break and continues in the same cwd", async () => {
@@ -907,23 +981,6 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
       assert.strictEqual(refusal(r.emits).length, 1);
       assert.strictEqual((refusal(r.emits)[0]!.payload as { reason?: string }).reason, "credential_switch_resume_refused");
     });
-
-    /** A turn script that records the prompt text its attempt was dispatched with. */
-    function withPrompts(scripts: Script[], prompts: string[]): SdkQueryFn {
-      let i = 0;
-      return (params) => {
-        const script = scripts[Math.min(i, scripts.length - 1)]!;
-        i++;
-        return (async function* () {
-          let text = "";
-          for await (const m of params.prompt) text += JSON.stringify(m);
-          prompts.push(text);
-          const out = typeof script === "function" ? script(params.options.abortController!.signal) : script;
-          if (Array.isArray(out)) for (const m of out) yield m;
-          else yield* out as AsyncIterable<SDKMessage>;
-        })();
-      };
-    }
 
     /** A seeded resume parked at the plan gate whose first implement dispatch carries the interrupted-calls note.
      *  The switch trips at the resumed gate and the hook applies, so the implement turn that follows is a new
@@ -996,14 +1053,130 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
     });
 
     it("the same error after model evidence takes the ordinary path (the run fails, no restart)", async () => {
-      const failing: Script = () => (async function* () {
-        yield { type: "assistant", session_id: "sess-1", message: { content: [{ type: "text", text: "working" }] } } as unknown as SDKMessage;
-        throw new Error("No conversation found with session ID: sess-1");
-      })();
-      const r = await drive(failing);
-      assert.match(String(r.outcome), /No conversation found/);
+      const r = await drive([textTurn(), refusalFrame("sess-1")]);
+      assertPlainRefusal(r.outcome);
       assert.strictEqual(r.turns.length, 2, "no fresh-session restart");
       assert.strictEqual(refusal(r.emits).length, 0);
+    });
+
+    // Issue #5065: the refusal arrives as a result frame, not a thrown error.
+    describe("a resume refusal result frame (issue #5065)", () => {
+      it("implement phase: the first refused resume restarts once with resume unset, in the same cwd, on the new token", async () => {
+        const r = await drive([refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.strictEqual(r.outcome, undefined, String(r.outcome));
+        assert.strictEqual(r.turns.length, 3, "plan, the refused resume, one fresh restart");
+        assert.strictEqual(r.turns[1]!.resume, "sess-1", "the restart asked to resume the switch's session");
+        assert.strictEqual(r.turns[2]!.resume, undefined, "the one restart runs with resume unset");
+        assert.strictEqual(r.turns[1]!.token, NEW_OAUTH);
+        assert.strictEqual(r.turns[2]!.token, NEW_OAUTH);
+        assert.strictEqual(new Set(r.turns.map((t) => t.cwd)).size, 1, "same cwd");
+        const events = refusal(r.emits);
+        assert.strictEqual(events.length, 1, "exactly one lineage break");
+        assert.strictEqual((events[0]!.payload as { reason?: string }).reason, "credential_switch_resume_refused");
+        assert.strictEqual(events[0]!.credentialEpochOrdinal, 1);
+        assert.match(r.prompts[2]!, /could not be resumed after a credential switch/);
+        assert.match(r.prompts[2]!, /re-read the plan/, "the implement wording");
+        assert.doesNotMatch(r.prompts[2]!, /before planning/);
+        assert.doesNotMatch(r.prompts[1]!, /could not be resumed/, "only the restart carries the note");
+      });
+
+      it("plan phase: a switch before any model frame, then a refused resume, restarts fresh with the planning wording", async () => {
+        const cancel = new AbortController();
+        const hook = applying();
+        const planTrip: Script = (signal) => (async function* () {
+          yield initFrame("S");
+          cancel.abort(new CredentialSwitchSignal());
+          yield* hangUntilAbort(signal) as AsyncIterable<SDKMessage>;
+        })();
+        const { queryFn, turns, prompts } = recordingWithPrompts([
+          planTrip,
+          [refusalFrame("S")],
+          [initFrame("S2"), submitPlan("# Plan", "S2"), resultSuccess("S2")],
+          doneTurn("S2"),
+        ]);
+        const { ctx, emits } = makeCtx({ ...hook.overrides, signal: cancel.signal });
+        const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 0 }).run(ctx).then(() => undefined, (e: unknown) => e);
+        assert.strictEqual(outcome, undefined, String(outcome));
+        assert.deepEqual(hook.calls, [{ site: "plan_turn", laneSettled: true }]);
+        assert.strictEqual(turns.length, 4, "the tripped plan turn, the refused resume, one fresh plan restart, implement");
+        assert.strictEqual(turns[0]!.resume, undefined);
+        assert.strictEqual(turns[1]!.resume, "S", "the restarted plan turn resumes the session it had started");
+        assert.strictEqual(turns[2]!.resume, undefined, "exactly one restart without resume");
+        assert.strictEqual(turns[1]!.token, NEW_OAUTH);
+        assert.strictEqual(turns[2]!.token, NEW_OAUTH);
+        assert.strictEqual(new Set(turns.map((t) => t.cwd)).size, 1, "same cwd");
+        const events = refusal(emits);
+        assert.strictEqual(events.length, 1, "exactly one lineage break");
+        assert.strictEqual(events[0]!.credentialEpochOrdinal, 1);
+        assert.match(prompts[2]!, /re-read the task and the current state of the repository before planning/);
+        assert.doesNotMatch(prompts[2]!, /re-read the plan/, "no plan exists to re-read yet");
+      });
+
+      it("a zero-usage refusal posts no usage of its own", async () => {
+        const r = await drive([refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.strictEqual(r.outcome, undefined, String(r.outcome));
+        // Numbers only: the usage objects' keys carry digits ("ephemeral_1h_input_tokens").
+        const positive = (v: unknown): boolean =>
+          typeof v === "number" ? v > 0
+            : Array.isArray(v) ? v.some(positive)
+              : typeof v === "object" && v !== null ? Object.values(v).some(positive) : false;
+        const usageBearing = r.emits.filter((e) => {
+          const p = e.payload as { usage?: unknown; modelUsage?: unknown; total_cost_usd?: unknown };
+          return positive(p.usage) || positive(p.modelUsage) || positive(p.total_cost_usd);
+        });
+        assert.strictEqual(usageBearing.length, 0, "no emitted message carries positive usage or cost");
+      });
+
+      it("an api-error frame carrying the phrase (529) is a transient provider error: retried, no lineage break, no fresh restart", async () => {
+        const apiError = (status: number): SDKMessage => ({
+          type: "result", subtype: "success", is_error: true, api_error_status: status, terminal_reason: "api_error",
+          result: "No conversation found with session ID: sess-1", errors: [], num_turns: 0, session_id: "sess-1",
+        }) as unknown as SDKMessage;
+        const r = await drive([apiError(529)], doneTurn("sess-1"));
+        assert.strictEqual(r.outcome, undefined, String(r.outcome));
+        assert.strictEqual(r.turns.length, 3, "plan, the 529 attempt, its transient retry");
+        assert.strictEqual(r.turns[2]!.resume, "sess-1", "the retry keeps the session lineage");
+        assert.strictEqual(refusal(r.emits).length, 0, "no resume_lineage_break");
+        assert.ok(r.emits.some((e) => e.kind === "status" && /transient error \(529\)/.test(String((e.payload as { text?: string }).text))));
+        const fail = await drive([apiError(400)], doneTurn("sess-1"));
+        assert.match(String(fail.outcome), /^Error: provider error: 400 No conversation found/, "a permanent api error fails as before");
+        assert.strictEqual(fail.turns.length, 2, "no restart");
+        assert.strictEqual(refusal(fail.emits).length, 0);
+      });
+
+      it("a second refusal (the restart has no resume) fails the run as the plain Error, with no fourth query", async () => {
+        const r = await drive([refusalFrame("sess-1")], [refusalFrame("sess-9")]);
+        assert.strictEqual(r.turns.length, 3, "plan, the refused resume, the fresh restart: no fourth");
+        assertPlainRefusal(r.outcome);
+        assert.strictEqual(refusal(r.emits).length, 1, "only the first refusal spends the restart");
+      });
+
+      // Each of these is NOT the refusal shape: the run fails exactly as it did before, as a plain Error.
+      const notRefusals: Array<[string, Script]> = [
+        ["after model activity (an assistant frame first)", [textTurn(), refusalFrame("sess-1")]],
+        ["after a stream_event partial", [{ type: "stream_event", session_id: "sess-1", event: { type: "message_start" } } as unknown as SDKMessage, refusalFrame("sess-1")]],
+        ["after an init frame", [initFrame("sess-1"), refusalFrame("sess-1")]],
+        ["with num_turns 1", [refusalFrame("sess-1", { num_turns: 1 })]],
+        ["with mixed errors", [refusalFrame("sess-1", { errors: ["No conversation found with session ID: sess-1", "something else"] })]],
+        ["naming a different session id", [refusalFrame("sess-1", { errors: ["No conversation found with session ID: other-sess"] })]],
+        ["with positive usage", [refusalFrame("sess-1", { usage: { input_tokens: 3, output_tokens: 0 } })]],
+      ];
+      for (const [name, script] of notRefusals) {
+        it(`a refusal-looking frame ${name} takes the ordinary path`, async () => {
+          const r = await drive(script, doneTurn("fresh-2"));
+          assertPlainRefusal(r.outcome);
+          assert.strictEqual(r.turns.length, 2, "no fresh-session restart");
+          assert.strictEqual(refusal(r.emits).length, 0);
+        });
+      }
+
+      it("the frame on a turn that is not the first after the switch takes the ordinary path", async () => {
+        const r = await drive([initFrame("sess-1"), textTurn(), resultSuccess("sess-1")], [refusalFrame("sess-1")]);
+        assertPlainRefusal(r.outcome);
+        assert.strictEqual(r.turns.length, 3, "plan, the first post-switch turn, the refused later turn");
+        assert.strictEqual(r.turns[2]!.resume, "sess-1");
+        assert.strictEqual(refusal(r.emits).length, 0);
+      });
     });
 
     it("another failure with no model evidence (auth) is not a refusal", async () => {
