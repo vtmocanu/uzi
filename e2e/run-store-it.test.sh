@@ -217,6 +217,18 @@ case " $* " in
     esac
     printf 'ok\t%s\t0.01s\n' "$root"
     exit 0 ;;
+  *" ^TestCodexOrganizationGradePublicationTransportE2E$ "*)
+    name=TestCodexOrganizationGradePublicationTransportE2E
+    echo "=== RUN   $name"
+    echo "--- PASS: $name (0.01s)"
+    for outcome in refused bare wrapped; do
+      if [ "$SCENARIO" != focus-publication-missing ] || [ "$outcome" != refused ]; then
+        echo "=== RUN   $name/$outcome"
+        echo "    --- PASS: $name/$outcome (0.01s)"
+      fi
+    done
+    printf 'ok\t%s\t0.01s\n' "$root"
+    exit 0 ;;
   *" ^Test(Codex(RefreshLostReply|RetainedStop|OrganizationGradePublicationTransport)|PrerequisiteClosureRelease|RecoveryRestoreWorkerClientSmall|FreshResumeSeparateWorker)E2E$ "*)
     if [ "$SCENARIO" = retained-go-fail ]; then echo "retained process failed"; exit 9; fi
     for name in TestCodexRefreshLostReplyE2E TestCodexRetainedStopE2E TestPrerequisiteClosureReleaseE2E TestRecoveryRestoreWorkerClientSmallE2E TestFreshResumeSeparateWorkerE2E TestCodexOrganizationGradePublicationTransportE2E; do
@@ -367,7 +379,7 @@ for scenario in success optional retained-missing-run retained-missing-closure-r
           ;;
         retained-missing-run|retained-missing-closure-run|retained-missing-pass|retained-missing-fresh-subtest-run|retained-missing-fresh-subtest-pass|retained-missing-publication-case|retained-top-skip|retained-sub-skip)
           assert_case "retained proof guard reports missing evidence or skip" \
-            grep -qE 'combined recovery proof (skipped|did not run and pass)' "$case_dir/output"
+            grep -qE 'combined recovery proof (skipped|did not run and pass)|Codex eval publication proof did not run and pass' "$case_dir/output"
           ;;
         go-fail)
           assert_case "Go's nonzero exit survives tee" test "$rc" -eq 7
@@ -599,6 +611,21 @@ for scenario in focus-store focus-store-run focus-subtests; do
     awk '/^run / { for (i=1; i<NF; i++) if ($i=="--name") name=$(i+1) }
          /^rm / { if ($0 == "rm -f -v " name && name != "") found=1 }
          END { exit !found }' "$case_dir/docker.log"
+done
+
+for scenario in focus-publication focus-publication-missing; do
+  case_dir="$TMP/$scenario"
+  mkdir -p "$case_dir"
+  rc=0
+  focus_env "$scenario" UZI_STORE_IT_PKG=handler \
+    'UZI_STORE_IT_RUN=^TestCodexOrganizationGradePublicationTransportE2E$' > "$case_dir/output" 2>&1 || rc=$?
+  if [ "$scenario" = focus-publication ]; then
+    assert_case "focused publication proof succeeds with every outcome" test "$rc" -eq 0
+  else
+    assert_case "focused publication proof rejects an absent outcome" test "$rc" -ne 0
+    assert_case "focused publication proof names the missing outcome" \
+      grep -qF 'publication proof did not run and pass: TestCodexOrganizationGradePublicationTransportE2E/refused' "$case_dir/output"
+  fi
 done
 
 for scenario in focus-nonlivedb focus-mixed focus-no-tests focus-skip; do

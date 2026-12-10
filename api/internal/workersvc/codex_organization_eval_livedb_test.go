@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/vtmocanu/uzi/api/internal/capability"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
@@ -245,12 +246,59 @@ func TestCodexOrganizationPairwiseGradeHealthLiveDB(t *testing.T) {
 	if got := reason(); got != "waiting for eval grade settlement" {
 		t.Fatalf("expired pairwise grade: %q", got)
 	}
+	// A draining worker with the full capability set cannot make an expired grade runnable.
+	addOrganizationEvalCaps(f.pcFix)
+	f.env.exec(`UPDATE workers SET draining_since=clock_timestamp() WHERE id=$1`, f.workerID)
+	if got := reason(); got != "waiting for eval grade settlement" {
+		t.Fatalf("expired pairwise grade with a draining worker: %q", got)
+	}
+
 	f.env.exec(`UPDATE eval_gradings SET deadline_at=clock_timestamp()+interval '1 hour' WHERE run_id=$1`, f.run)
-	f.env.exec(`UPDATE workers SET protocol_capabilities=array_remove(protocol_capabilities, $2) WHERE id=$1`,
+	f.env.exec(`UPDATE workers SET draining_since=NULL, protocol_capabilities=array_remove(protocol_capabilities, $2) WHERE id=$1`,
 		f.workerID, capability.EvalGradePairwiseV1)
 	if got := reason(); got != "no worker that supports eval grading is online" {
 		t.Fatalf("pairwise grade missing its protocol: %q", got)
 	}
+
+	counts := 0
+	f.svc.q = store.New(&evalHealthCountDB{
+		DBTX: f.env.pool,
+		afterCount: func() {
+			counts++
+			if counts == 1 {
+				f.env.exec(`UPDATE eval_gradings SET deadline_at=clock_timestamp()-interval '1 second' WHERE run_id=$1`, f.run)
+			}
+		},
+	})
+	if got := reason(); got != "waiting for eval grade settlement" || counts != 2 {
+		t.Fatalf("pairwise grade expiring between the exact and relaxed reads: reason=%q, reads=%d", got, counts)
+	}
+}
+
+type evalHealthCountDB struct {
+	store.DBTX
+	afterCount func()
+}
+
+func (db *evalHealthCountDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	row := db.DBTX.QueryRow(ctx, sql, args...)
+	if strings.HasPrefix(sql, "-- name: CountOnlineWorkersClaimableForRun :one\n") {
+		return evalHealthCountRow{Row: row, afterCount: db.afterCount}
+	}
+	return row
+}
+
+type evalHealthCountRow struct {
+	pgx.Row
+	afterCount func()
+}
+
+func (r evalHealthCountRow) Scan(dest ...any) error {
+	if err := r.Row.Scan(dest...); err != nil {
+		return err
+	}
+	r.afterCount()
+	return nil
 }
 
 func TestCodexOrganizationEvalGradeClaimLiveDB(t *testing.T) {

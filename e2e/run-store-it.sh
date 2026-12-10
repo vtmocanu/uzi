@@ -361,13 +361,28 @@ for p in "${PKGS[@]}"; do
     exit 1
   fi
 done
+CODEX_EVAL_PUBLICATION_TEST=TestCodexOrganizationGradePublicationTransportE2E
+require_codex_eval_publication_evidence() {
+  local log="$1" outcome proof
+  for outcome in '' /refused /bare /wrapped; do
+    proof="$CODEX_EVAL_PUBLICATION_TEST$outcome"
+    if ! grep -Fxq "=== RUN   $proof" "$log" ||
+      ! grep -Eq "^[[:space:]]*--- PASS: $proof \(" "$log"; then
+      echo "Codex eval publication proof did not run and pass: $proof ($log)" >&2
+      return 1
+    fi
+  done
+}
+
 if [ -n "$FOCUS" ]; then
   focus_bad=()
   for focus_name in "${FOCUS_NAMES[@]}"; do
     case "$focus_name" in
       *LiveDB) ;;
-      TestCodexOrganizationGradePublicationTransportE2E)
-        if [ "$FOCUS_PKG" != handler ] || [ "$RUN_RE" != "^$focus_name\$" ]; then
+      "$CODEX_EVAL_PUBLICATION_TEST")
+        if [ "$FOCUS_PKG" = handler ] && [ "$RUN_RE" = "^$focus_name\$" ]; then
+          require_codex_eval_publication_evidence "$LOG"
+        else
           focus_bad+=("$focus_name")
         fi ;;
       *) focus_bad+=("$focus_name") ;;
@@ -437,7 +452,7 @@ if [ -n "${UZI_CODEX_REFRESH_LOSTREPLY_E2E:-}" ]; then
     echo "combined recovery proof skipped: $E2E_LOG" >&2
     exit 1
   fi
-  for proof in TestCodexRefreshLostReplyE2E TestCodexRetainedStopE2E TestPrerequisiteClosureReleaseE2E TestRecoveryRestoreWorkerClientSmallE2E TestFreshResumeSeparateWorkerE2E TestCodexOrganizationGradePublicationTransportE2E; do
+  for proof in TestCodexRefreshLostReplyE2E TestCodexRetainedStopE2E TestPrerequisiteClosureReleaseE2E TestRecoveryRestoreWorkerClientSmallE2E TestFreshResumeSeparateWorkerE2E; do
     if ! grep -Fxq "=== RUN   $proof" "$E2E_LOG" ||
       ! grep -q "^--- PASS: $proof " "$E2E_LOG"; then
       echo "combined recovery proof did not run and pass: $proof ($E2E_LOG)" >&2
@@ -471,14 +486,7 @@ if [ -n "${UZI_CODEX_REFRESH_LOSTREPLY_E2E:-}" ]; then
       exit 1
     fi
   done
-  for outcome in refused bare wrapped; do
-    proof="TestCodexOrganizationGradePublicationTransportE2E/$outcome"
-    if ! grep -Fxq "=== RUN   $proof" "$E2E_LOG" ||
-      ! grep -Eq "^[[:space:]]*--- PASS: $proof \(" "$E2E_LOG"; then
-      echo "combined recovery proof did not run and pass: $proof ($E2E_LOG)" >&2
-      exit 1
-    fi
-  done
+  require_codex_eval_publication_evidence "$E2E_LOG"
   rm -f "$E2E_LOG"
 fi
 

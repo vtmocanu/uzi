@@ -1606,16 +1606,17 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 			return reasonPlanCrossCheckWaiting
 		}
 	}
+	orgEval := r.ModelProviderKeyMode.Valid && organizationCodexEval(r.Harness, r.Kind, r.ModelProviderKeyMode.String)
+	orgGrade := orgEval && r.Kind == runkind.EvalGrade
+	const waitingForGradeSettlement = "waiting for eval grade settlement"
 	if eligibilityErr != nil {
 		slog.Error("health: read current worker eligibility", "run_id", r.ID, "error", eligibilityErr)
+	} else if orgGrade && !eligibility.EvalGradeAdmissible {
+		return waitingForGradeSettlement
 	} else if reason := rollWaitReason(now, eligibility); reason != "" {
 		return reason
 	} else if DrainOnlyEligibleForHealth(eligibility) {
 		return ReasonWorkersUpgrading
-	}
-	orgEval := r.ModelProviderKeyMode.Valid && organizationCodexEval(r.Harness, r.Kind, r.ModelProviderKeyMode.String)
-	if orgEval && r.Kind == runkind.EvalGrade && eligibilityErr == nil && !eligibility.EvalGradeAdmissible {
-		return "waiting for eval grade settlement"
 	}
 	// The full per-run projection also knows about eligible ephemeral leases.
 	orgEvalEligible := orgEval && eligibilityErr == nil && eligibility.IntakeEligible > 0
@@ -1625,6 +1626,9 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 		relaxed, err := s.workerEligibilityForHealthAssumingEvalScreen(ctx, now, r.ID, capAware, true)
 		if err != nil {
 			slog.Error("health: read eval eligibility with screening assumed", "run_id", r.ID, "error", err)
+		} else if orgGrade && !relaxed.EvalGradeAdmissible {
+			// A grade can expire or settle between the exact and relaxed reads.
+			return waitingForGradeSettlement
 		} else if relaxed.IntakeEligible > 0 {
 			return reasonNoOrganizationEvalOutputGuardWorker
 		}
