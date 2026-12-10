@@ -165,7 +165,7 @@ func TestScheduleProviderOverdueEditLiveDB(t *testing.T) {
 	p := f.seedScheduleProvider(t, "once-gateway")
 	for _, repeat := range []bool{false, true} {
 		future := time.Now().UTC().Truncate(time.Second).Add(time.Hour)
-		dto, status := f.createSchedule(t, f.owner.ID, f.repoID, fmt.Sprintf(`{"target":"sweep","labels":["ready"],"timing":"once","run_at":%q,"max_issues":3,"model":"sonnet"}`, future.Format(time.RFC3339)))
+		dto, status := f.createSchedule(t, f.owner.ID, f.repoID, fmt.Sprintf(`{"target":"sweep","labels":["ready","reviewed"],"timing":"once","run_at":%q,"max_issues":3,"model":"sonnet"}`, future.Format(time.RFC3339)))
 		if status != http.StatusCreated {
 			t.Fatalf("create: %d", status)
 		}
@@ -177,6 +177,13 @@ func TestScheduleProviderOverdueEditLiveDB(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := f.h.q.InsertOnceFireHeader(ctx, store.InsertOnceFireHeaderParams{ScheduleID: id, FireEpoch: before.FireEpoch, EffectiveCap: pgtype.Int4{Int32: 2, Valid: true}}); err != nil {
+			t.Fatal(err)
+		}
+		runID := uuid.New()
+		if err := f.h.q.InsertOnceFireRun(ctx, store.InsertOnceFireRunParams{
+			ScheduleID: id, FireEpoch: before.FireEpoch, RepoID: f.repoID, IssueIid: 7,
+			IssueTitle: "accepted candidate", RunUuid: runID,
+		}); err != nil {
 			t.Fatal(err)
 		}
 		body := fmt.Sprintf(`{"provider":%q}`, p.String())
@@ -196,6 +203,24 @@ func TestScheduleProviderOverdueEditLiveDB(t *testing.T) {
 		cap, err := f.h.q.GetOnceFireCap(ctx, store.GetOnceFireCapParams{ScheduleID: id, FireEpoch: after.FireEpoch})
 		if err != nil || !cap.Valid || cap.Int32 != 2 {
 			t.Fatalf("stored fire cap = %v, %v", cap, err)
+		}
+		changed := f.patchScheduleProviderTest(t, dto.ID, `{"provider":"none","labels":["different"]}`)
+		if changed.Code != http.StatusUnprocessableEntity || !strings.Contains(changed.Body.String(), "run_at must be in the future") {
+			t.Fatalf("overdue selector edit: %d %s", changed.Code, changed.Body.String())
+		}
+		reordered := f.patchScheduleProviderTest(t, dto.ID, `{"provider":null,"labels":["reviewed","ready"]}`)
+		if reordered.Code != http.StatusOK {
+			t.Fatalf("equivalent selector repair: %d %s", reordered.Code, reordered.Body.String())
+		}
+		repaired, err := f.h.q.GetRunSchedule(ctx, id)
+		if err != nil || repaired.FireEpoch != after.FireEpoch || repaired.Status != after.Status ||
+			!repaired.NextFireAt.Time.Equal(after.NextFireAt.Time) || repaired.ProviderChoiceMode.Valid || repaired.ProviderChoiceID.Valid {
+			t.Fatalf("equivalent selector repair changed the occurrence: epoch=%d status=%s due=%v mode=%v error=%v",
+				repaired.FireEpoch, repaired.Status, repaired.NextFireAt, repaired.ProviderChoiceMode, err)
+		}
+		starts, err := f.h.q.ListOnceFireProgress(ctx, store.ListOnceFireProgressParams{ScheduleID: id, FireEpoch: repaired.FireEpoch})
+		if err != nil || len(starts) != 1 || starts[0].IssueIid != 7 || starts[0].RunUuid != runID {
+			t.Fatalf("equivalent selector repair lost the ledger start: %v, %v", starts, err)
 		}
 	}
 }
