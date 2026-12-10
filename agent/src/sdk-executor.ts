@@ -3542,6 +3542,10 @@ export class SdkExecutor implements Executor {
       // Execution lifetime, independent of iteration resets and system/rework turns.
       // Consumed at harness dispatch after refreshCodeCrossCheckTools has settled.
       let interruptedOwnerDispatched = false;
+      // Issue #5065: latched when the first-owner hook dispatched a non-empty interrupted-calls note or the run
+      // carries an interrupted snapshot. The calls getter is invalidated by the lifecycle re-arm of every applied
+      // switch, so the post-switch rebuild gate reads this latch instead of re-querying it.
+      let interruptedContextDelivered = false;
       // Issue #3174: in-place restart carry-over of an aborted implement turn (see prepareInPlaceRestart).
       let replayFirstTurn = false;
       let carriedSafetySteer: string | undefined;
@@ -3821,7 +3825,7 @@ export class SdkExecutor implements Executor {
         const firstOrdinaryOwner = (!interruptedOwnerDispatched || replay) && followUp === undefined && !reworkForTurn;
         // Issue #5065: the interrupted-owner context (snapshot note, interrupted-calls note) went to the model on an
         // EARLIER turn and does not ride this one, so a session-less rebuild of this turn cannot restate it.
-        const interruptedContextEarlier = interruptedOwnerDispatched && !replay;
+        const interruptedContextEarlier = interruptedContextDelivered && !replay;
         const priorDecisionsMemo =
           firstImplementTurn &&
           !ctx.sessionId &&
@@ -3972,7 +3976,7 @@ export class SdkExecutor implements Executor {
         const sessionlessPrompt = (): string | undefined => {
           if (!sessionlessRebuildAllowed(ctx, state, earlierTexts, turnTexts.filter((t): t is string => !!t))) return undefined;
           if (reworkForTurn?.answered || hasClaimedOwnerCompletionScope(ctx) || drive.approvedContractSuperseded) return undefined;
-          if (interruptedContextEarlier && (ctx.interruptedSnapshot || interruptedCallsNote(ctx.getInterruptedCalls?.()))) return undefined;
+          if (interruptedContextEarlier) return undefined;
           const gateWithoutSession = state.gateAdopted === true && !drive.checkedPlan;
           const prefix = repeatingContract ? checkedContext : "";
           const body = embedSeededPlan({
@@ -4018,6 +4022,7 @@ export class SdkExecutor implements Executor {
             if (interruptedOwnerDispatched && !replay) return prompt;
             const note = interruptedCallsNote(ctx.getInterruptedCalls?.());
             interruptedOwnerDispatched = true;
+            interruptedContextDelivered ||= !!note || !!ctx.interruptedSnapshot;
             return note ? `${prompt}\n\n${note}` : prompt;
           } : undefined,
           sessionlessPrompt,

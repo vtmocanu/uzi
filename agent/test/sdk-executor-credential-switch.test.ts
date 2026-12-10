@@ -1756,6 +1756,27 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         declined(r, 3);
       });
 
+      // Mutation N1b: the builder re-queries the calls getter, which the lifecycle re-arm of an applied switch
+      // invalidates (it returns undefined afterwards), so a note delivered before the switch is no longer seen.
+      it("N1b: an interrupted-calls note delivered before the switch fails the rebuild closed after the getter is invalidated", async () => {
+        const cancel = new AbortController();
+        let switched = false;
+        const r = await driveWith({
+          before: [work()],
+          ctx: {
+            config: { max_iterations: 5 },
+            signal: cancel.signal,
+            getInterruptedCalls: () => (switched ? undefined : m3Calls()),
+            reportIteration: async (n) => {
+              if (n === 2) { switched = true; cancel.abort(new CredentialSwitchSignal()); }
+              return undefined;
+            },
+          },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.match(r.prompts[1]!, /interrupted_calls_/, "the earlier turn carried the note");
+        declined(r, 3);
+      });
+
       // Mutation F: dropping `reworkForTurn?.answered` from the builder's fail-closed line. The answered rework's
       // text rides the refused turn itself, so only that line stops the rebuild restating the superseded contract.
       // (`drive.approvedContractSuperseded` alone is unreachable here: a later turn is stopped by the earlier-text
