@@ -6,12 +6,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
+	mw "github.com/vtmocanu/uzi/api/internal/middleware"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -268,6 +272,173 @@ func TestCIWatchPatchWaitsForScheduleLockLiveDB(t *testing.T) {
 	}
 	if got, _ := f.getSchedule(t, f.owner.ID, dto.ID); got.RepoID != f.repoID.String() {
 		t.Fatalf("repo changed to %s despite the 409", got.RepoID)
+	}
+}
+
+func beginScheduleConfigTestTx(ctx context.Context, t *testing.T, f scheduleFixture) pgx.Tx {
+	t.Helper()
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	return tx
+}
+
+func startScheduleConfigRequest(ctx context.Context, f scheduleFixture, handler http.HandlerFunc, method, path, id, body string) <-chan *httptest.ResponseRecorder {
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", id)
+	ctx = mw.ContextWithUser(ctx, f.owner)
+	req := httptest.NewRequestWithContext(context.WithValue(ctx, chi.RouteCtxKey, rctx), method, path, strings.NewReader(body))
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		done <- rec
+	}()
+	return done
+}
+
+func waitForScheduleConfigLock(ctx context.Context, t *testing.T, f scheduleFixture, holder pgx.Tx, query string, done <-chan *httptest.ResponseRecorder) int {
+	t.Helper()
+	holderPID := int(holder.Conn().PgConn().PID())
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		var waiterPID int
+		if err := f.pool.QueryRow(ctx, `SELECT COALESCE((
+			SELECT a.pid FROM pg_stat_activity a
+			WHERE strpos(a.query, $2) > 0 AND $1 = ANY(pg_blocking_pids(a.pid))
+			  AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND NOT l.granted)
+			LIMIT 1
+		), 0)`, holderPID, query).Scan(&waiterPID); err != nil {
+			t.Fatalf("observe %s blocked by backend %d: %v", query, holderPID, err)
+		}
+		if waiterPID != 0 {
+			return waiterPID
+		}
+		select {
+		case rec := <-done:
+			t.Fatalf("request returned before waiting on %s: %d %s", query, rec.Code, rec.Body.String())
+		case <-ctx.Done():
+			t.Fatalf("request never waited on %s behind backend %d: %v", query, holderPID, ctx.Err())
+		case <-tick.C:
+		}
+	}
+}
+
+func finishScheduleConfigRequest(ctx context.Context, t *testing.T, done <-chan *httptest.ResponseRecorder) *httptest.ResponseRecorder {
+	t.Helper()
+	select {
+	case rec := <-done:
+		return rec
+	case <-ctx.Done():
+		t.Fatalf("request did not finish after releasing locks: %v", ctx.Err())
+		return nil
+	}
+}
+
+func TestScheduleConfigAndCloneWaitForSecretFenceLiveDB(t *testing.T) {
+	f := newScheduleFixture(context.Background(), t)
+	dest := f.insertRepo(context.Background(), t, f.owner, 2, "g/fenced-destination")
+	for _, tc := range []struct {
+		name, method, suffix string
+		handler              http.HandlerFunc
+		status               int
+	}{
+		{"config repoint", http.MethodPatch, "", f.h.PatchSchedule, http.StatusOK},
+		{"clone", http.MethodPost, "/clone", f.h.CloneSchedule, http.StatusCreated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dto := f.createCIWatch(t, "")
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			tx := beginScheduleConfigTestTx(ctx, t, f)
+			if err := store.LockSecretMutation(ctx, tx, f.owner.ID); err != nil {
+				t.Fatal(err)
+			}
+			done := startScheduleConfigRequest(ctx, f, tc.handler, tc.method,
+				"/api/schedules/"+dto.ID+tc.suffix, dto.ID, fmt.Sprintf(`{"repo_id":%q}`, dest.String()))
+			waitForScheduleConfigLock(ctx, t, f, tx, "pg_advisory_xact_lock_shared", done)
+
+			// These NOWAIT locks would fail even on a shared repo lock if the
+			// waiting request had taken any of them before the fence.
+			for _, repo := range []uuid.UUID{f.repoID, dest} {
+				var got uuid.UUID
+				if err := tx.QueryRow(ctx, `SELECT id FROM repos WHERE id=$1 FOR UPDATE NOWAIT`, repo).Scan(&got); err != nil {
+					t.Fatalf("repo %s was unavailable while request waited at the fence: %v", repo, err)
+				}
+			}
+			var got uuid.UUID
+			if err := tx.QueryRow(ctx, `SELECT id FROM run_schedules WHERE id=$1 FOR UPDATE NOWAIT`, dto.ID).Scan(&got); err != nil {
+				t.Fatalf("schedule was unavailable while request waited at the fence: %v", err)
+			}
+			const newCron = "15 9 * * *"
+			if tag, err := tx.Exec(ctx, `UPDATE run_schedules SET cron_expr=$2 WHERE id=$1`, dto.ID, newCron); err != nil || tag.RowsAffected() != 1 {
+				t.Fatalf("update source while holding the fence: %v, %v", tag, err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			rec := finishScheduleConfigRequest(ctx, t, done)
+			if rec.Code != tc.status {
+				t.Fatalf("request after fence: %d %s", rec.Code, rec.Body.String())
+			}
+			var result apitypes.ScheduleDTO
+			if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			if result.RepoID != dest.String() || result.CronExpr != newCron ||
+				(result.ID == dto.ID) != (tc.method == http.MethodPatch) {
+				t.Fatalf("request used stale source or wrong destination: %s", rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestScheduleRepointRejectsStaleSourceAfterRepoAndScheduleLocksLiveDB(t *testing.T) {
+	f := newScheduleFixture(context.Background(), t)
+	dto := f.createCIWatch(t, "")
+	dest := f.insertRepo(context.Background(), t, f.owner, 2, "g/request-destination")
+	winner := f.insertRepo(context.Background(), t, f.owner, 3, "g/concurrent-destination")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repoTx := beginScheduleConfigTestTx(ctx, t, f)
+	var got uuid.UUID
+	if err := repoTx.QueryRow(ctx, `SELECT id FROM repos WHERE id=$1 FOR UPDATE`, f.repoID).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	done := startScheduleConfigRequest(ctx, f, f.h.PatchSchedule, http.MethodPatch,
+		"/api/schedules/"+dto.ID, dto.ID, fmt.Sprintf(`{"repo_id":%q}`, dest.String()))
+	waiter := waitForScheduleConfigLock(ctx, t, f, repoTx, "name: LockRepoForCIWatch", done)
+
+	// The request has read the source and is waiting for its repo row. A
+	// competing repoint can still lock the schedule. Pass the waiting handler
+	// from the repo blocker to this schedule blocker before committing the move.
+	schedTx := beginScheduleConfigTestTx(ctx, t, f)
+	if err := schedTx.QueryRow(ctx, `SELECT id FROM run_schedules WHERE id=$1 FOR UPDATE NOWAIT`, dto.ID).Scan(&got); err != nil {
+		t.Fatalf("schedule already locked while repoint waited on the source repo: %v", err)
+	}
+	if err := repoTx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pid := waitForScheduleConfigLock(ctx, t, f, schedTx, "name: LockRunScheduleForUser", done); pid != waiter {
+		t.Fatalf("schedule waiter PID = %d, want the same repoint backend %d", pid, waiter)
+	}
+	if tag, err := schedTx.Exec(ctx, `UPDATE run_schedules SET repo_id=$3 WHERE id=$1 AND repo_id=$2`,
+		dto.ID, f.repoID, winner); err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("move the schedule from the original repo under its row lock: %v, %v", tag, err)
+	}
+	if err := schedTx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec := finishScheduleConfigRequest(ctx, t, done)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "the schedule's repository changed; reload and retry") {
+		t.Fatalf("stale repoint: %d %s", rec.Code, rec.Body.String())
+	}
+	if row, status := f.getSchedule(t, f.owner.ID, dto.ID); status != http.StatusOK || row.RepoID != winner.String() {
+		t.Fatalf("stale repoint overwrote the committed move: status=%d repo=%s", status, row.RepoID)
 	}
 }
 

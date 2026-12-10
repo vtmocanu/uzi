@@ -46,6 +46,7 @@ import { delay, mockScenario, requireSession } from "./shared";
 import { LEAD_NAME_RE, templates } from "./agents";
 import { appSettings, mockVaultRateFields, mockWeeklyWarningMarginPts } from "./settings";
 import { visibleCodexAccounts, visibleTokenMeters } from "./secrets";
+import { mockIssueProviderCandidates } from "./providers";
 
 // Fixed at module load so refreshing usage does not reset the demo's elapsed clock.
 const recencyDemoNow = Date.now();
@@ -548,8 +549,14 @@ export const runsApi = {
     // The pre-forge shape step answers before any issue lookup, like the handler.
     const shapeError = runStartShapeError(start);
     if (shapeError) throw new ApiError(400, shapeError);
-    const { credential_override: credentialOverride, harness: explicitHarness, model, effort } = start;
-    const harness: Harness = explicitHarness ?? (mockScenario() === "codex-only" ? "codex" : "claude");
+    const { credential_override: credentialOverride, harness: explicitHarness, model, effort, provider } = start;
+    const named = provider !== undefined && provider !== "none";
+    const gateway = named
+      ? mockIssueProviderCandidates(explicitHarness, model, credentialOverride != null && credentialOverride.mode !== "inherit")
+        .find((candidate) => candidate.id === provider)
+      : undefined;
+    if (named && !gateway) throw new ApiError(409, "The chosen provider is unavailable for this run");
+    const harness: Harness = gateway?.engine ?? explicitHarness ?? (mockScenario() === "codex-only" ? "codex" : "claude");
     if (model !== undefined && !runOverrideModelHonorable(harness, model)) {
       throw new ApiError(422, runStartModelRefusal(harness, model), { code: "model_incompatible_with_harness", harness });
     }
@@ -593,6 +600,8 @@ export const runsApi = {
       issue_title: card.title,
       issue_description: "See the linked PRD.",
       harness,
+      ...(gateway ? { provider_choice: "named", provider_id: gateway.id, provider_name: gateway.name } : {}),
+      ...(provider === "none" ? { provider_choice: "none" } : {}),
       title: null,
       resume_of_run_id: null,
       status: "queued",

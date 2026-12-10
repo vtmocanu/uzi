@@ -26,6 +26,7 @@ import (
 
 var (
 	ErrInvalidRequest        = errors.New("invalid_eval_request")
+	ErrModelDefaultRequired  = errors.New("model_default_required")
 	ErrNotFound              = errors.New("eval_resource_not_found")
 	ErrIssueNotOpen          = errors.New("issue_not_open")
 	ErrIssueTooLarge         = errors.New("issue_too_large")

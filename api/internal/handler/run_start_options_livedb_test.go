@@ -108,7 +108,7 @@ type runStartFixture struct {
 // newRunStartFixture wires a real workersvc with the atomic transaction seam (a Codex resolution
 // freezes its binding in the create transaction) and gives the owner a usable credential for BOTH
 // harnesses, so an explicit claude or codex request resolves rather than refusing for credentials.
-func newRunStartFixture(ctx context.Context, t *testing.T) *runStartFixture {
+func newRunStartFixture(ctx context.Context, t *testing.T, forgeHarnessLabels ...string) *runStartFixture {
 	t.Helper()
 	dsn := os.Getenv("UZI_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -124,13 +124,14 @@ func newRunStartFixture(ctx context.Context, t *testing.T) *runStartFixture {
 	t.Cleanup(pool.Close)
 
 	reads := &atomic.Int64{}
+	forgeLabels := append([]string{"uzi"}, forgeHarnessLabels...)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/issues/") {
 			reads.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id": 9301, "iid": 7, "title": "run start issue", "description": "do the thing",
-				"state": "opened", "labels": []string{"uzi"}, "web_url": "https://x",
+				"state": "opened", "labels": forgeLabels, "web_url": "https://x",
 			})
 			return
 		}

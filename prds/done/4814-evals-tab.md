@@ -1,6 +1,6 @@
 # PRD #4814: Evals tab
 
-**Status**: In progress (M1 and M2 implemented, pending PR CI; M3 and M4 pending)  
+**Status**: Complete on the delivery branch (2026-12-10). M1 and M2 shipped in #5080, with follow-ups in #5086.
 **Priority**: Normal  
 **Umbrella**: #4808  
 **Prerequisites merged**: #4809, #4810, #4811, #4812 (M1 and M2), #4813. Holdouts
@@ -236,6 +236,13 @@ ungraded, failed, and unavailable values visually distinct.
 Acceptance: example 2. Check narrow and keyboard navigation, a skipped CI check,
 an unavailable cost and an active-time value that includes wait time.
 
+The second delivery branch adds the owner report to finished evals. It keeps trial
+and reviewer spend separate, shows rubric and pairwise evidence, distinguishes
+the holdout verdict from the joined verdict, and renders live-target CI and
+rename cleanup. The report refreshes during visible automatic publication work,
+on return to the tab, and on request. The trial patch can be downloaded on demand
+while it is retained.
+
 ### M4. Render statistics and trade-offs
 
 **Blocked by** M3.
@@ -246,6 +253,13 @@ for the complete web flow (see Landing obligations).
 Acceptance: example 3. Select two or more compatible evals into one comparison and
 show the exclusions returned by F. Switching weights displays the updated composite and the weight labels.
 The existing in-app Evals guide describes the web flow after sync.
+
+The protected list supports comparison by selected IDs across pages and can
+discover matching evals using the returned fingerprint. The comparison shows
+the server's model-review evidence, intervals, exclusions and descriptive scores.
+Saving shared weights refreshes the active selector. Focused web cases exercise
+the 50-selection cap, discovery refusal, compatible results and exclusions, and
+switching selectors during a weight save. The Evals guide describes this flow.
 
 ## Landing obligations
 
@@ -285,3 +299,13 @@ The existing in-app Evals guide describes the web flow after sync.
   flag, so an attached draft shows as blocked once an owner operation (upload,
   verify or confirm) returns `holdouts_disabled`. The server still refuses
   confirmation; verify is never used as a probe.
+- 2026-12-10 dispatch scope (owner decision): the second run delivers M3 and M4
+  on the Codex harness, building on the shipped M1 and M2 code
+  (`web/src/pages/evals/`, `useEvalSnapshot.ts`). The deferred draft-review timing
+  races (#5083) stay out of scope. If M4 completes, the PR may close #4814;
+  otherwise it references #4814 without closing it.
+- 2026-12-10: the terminal report polls while the payload identifies pending
+  work. An empty publication section without a retry reason, or ungraded CI
+  before the first matching observation, can look settled. The page reads
+  again on visibility return or explicit refresh. #5100 tracks exposing these
+  pending states through the report.

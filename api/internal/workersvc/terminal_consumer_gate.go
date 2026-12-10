@@ -79,13 +79,13 @@ func (s *Service) takeConsumerGate(ctx context.Context, tx pgx.Tx, repo uuid.UUI
 // insertGatedNoBeginner is createRunAtomic's test-only fallback for a service with no transaction
 // beginner and a gated origin: the insert runs in a transaction of its own (isolation, gate, insert,
 // commit). A handle that cannot begin a transaction fails closed with the BeginTx error.
-func (s *Service) insertGatedNoBeginner(ctx context.Context, q *store.Queries, repo uuid.UUID, res resolvedHarness, insert func(q *store.Queries, resolved resolvedHarness) (store.Run, error)) (store.Run, error) {
+func (s *Service) insertGatedNoBeginner(ctx context.Context, q *store.Queries, origin harnessCreationOrigin, res resolvedHarness, insert func(q *store.Queries, resolved resolvedHarness) (store.Run, error)) (store.Run, error) {
 	tx, err := q.BeginTx(ctx)
 	if err != nil {
 		return store.Run{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := s.takeConsumerGate(ctx, tx, repo); err != nil {
+	if err := s.takeConsumerGate(ctx, tx, origin.ConsumerGateRepo.Bytes); err != nil {
 		return store.Run{}, err
 	}
 	run, err := insert(store.New(tx), res)
@@ -95,7 +95,7 @@ func (s *Service) insertGatedNoBeginner(ctx context.Context, q *store.Queries, r
 	if err := s.beforeCommit(run); err != nil {
 		return store.Run{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := commitRunAdmission(ctx, tx, origin.ScheduledIssue); err != nil {
 		return store.Run{}, err
 	}
 	return run, nil

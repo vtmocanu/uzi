@@ -219,6 +219,7 @@ type CIEpisodePage struct {
 // inherit the owner default (NULL in the DB). Validated later via agenttmpl.ValidateModel;
 // it carries the same "present, even to clear" replace-semantics on PATCH (see mergeSchedule).
 type ScheduleRequest struct {
+	Provider              OptionalText        `json:"provider,omitzero"`
 	CIArtifacts           OptionalCIArtifacts `json:"ci_artifacts,omitzero"`
 	CIWorkflows           OptionalCIWorkflows `json:"ci_workflows,omitzero"`
 	RemoveLabelOnDispatch *bool               `json:"remove_label_on_dispatch,omitempty"`
@@ -299,6 +300,9 @@ type ScheduleRequest struct {
 // best-effort display value and may be "" when the repo can no longer be resolved
 // (disconnected or no longer owned).
 type ScheduleDTO struct {
+	// Provider is the saved UUID, "none" for vendor-only, or absent for account inheritance.
+	Provider     *string `json:"provider,omitempty"`
+	ProviderName *string `json:"provider_name,omitempty"`
 	// CIWorkflows nil/empty means all; CIEpisodes is populated only on CI detail.
 	CIArtifacts           []string       `json:"ci_artifacts,omitempty"`
 	CIWorkflows           []string       `json:"ci_workflows,omitempty"`
@@ -427,6 +431,7 @@ type LastFireStarted struct {
 // its typed reason (a SkipReason string, never free text). Tags mirror schedsvc's
 // lastFireSkip exactly.
 type LastFireSkip struct {
+	Detail   string `json:"detail,omitempty"`
 	IssueIID *int64 `json:"issue_iid"`
 	Title    string `json:"title"`
 	Reason   string `json:"reason"`

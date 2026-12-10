@@ -12,7 +12,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// Issue #4512 (ADR-4007 T3a), summary writes. Every once-sweep summary (the partial write, the
+// Issue #4512 (ADR-4007 T3a), summary writes. Every one-time issue or sweep summary (the partial write, the
 // held write and the completing advance) goes through WriteOnceFireSummary: one short
 // transaction, no forge I/O, that takes the SAME schedule row lock an admission holds from its
 // step 7 to its commit, so the ledger it composes from is complete for every admission that
@@ -55,7 +55,7 @@ type OnceFireWrite struct {
 }
 
 // OnceFireSummaryResult reports what WriteOnceFireSummary did. Stale: the schedule is gone, no
-// longer an active once sweep, or its occurrence moved on (nothing was written; the caller must
+// longer an active one-time issue or sweep, or its occurrence moved on (nothing was written; the caller must
 // not notify or advance). Wrote: a row was updated.
 type OnceFireSummaryResult struct {
 	Stale bool
@@ -68,7 +68,7 @@ type OnceFireSummaryResult struct {
 // ledger it could not read. A lock wait past 5s (55P03) or any other database error is returned
 // as is; the scheduler treats it as transient. Without a transaction beginner and a live
 // *store.Queries it fails closed.
-func (s *Service) WriteOnceFireSummary(ctx context.Context, scheduleID, userID uuid.UUID, fireEpoch int64, compose func(OnceFireSnapshot) (OnceFireWrite, error)) (OnceFireSummaryResult, error) {
+func (s *Service) WriteOnceFireSummary(ctx context.Context, scheduleID, userID uuid.UUID, fireEpoch int64, compose func(OnceFireSnapshot) (OnceFireWrite, error), observed ...store.RunSchedule) (OnceFireSummaryResult, error) {
 	if !s.onceFireTxReady() {
 		return OnceFireSummaryResult{}, errOnceFireRequiresTx
 	}
@@ -95,7 +95,10 @@ func (s *Service) WriteOnceFireSummary(ctx context.Context, scheduleID, userID u
 		}
 		return OnceFireSummaryResult{}, err
 	}
-	if sched.Timing != "once" || sched.Target != "sweep" || sched.Status != "active" || sched.FireEpoch != fireEpoch {
+	if sched.Timing != "once" || (sched.Target != "sweep" && sched.Target != "issue") || sched.Status != "active" || sched.FireEpoch != fireEpoch {
+		return OnceFireSummaryResult{Stale: true}, nil
+	}
+	if len(observed) > 0 && !ScheduleDispatchMatches(observed[0], sched, true) {
 		return OnceFireSummaryResult{Stale: true}, nil
 	}
 	rows, err := q.ListOnceFireProgress(ctx, store.ListOnceFireProgressParams{ScheduleID: scheduleID, FireEpoch: fireEpoch})
@@ -114,13 +117,13 @@ func (s *Service) WriteOnceFireSummary(ctx context.Context, scheduleID, userID u
 	case OnceFireWriteNone:
 		return OnceFireSummaryResult{}, nil
 	case OnceFireWritePartial:
-		n, err = q.RecordOnceFirePartial(ctx, store.RecordOnceFirePartialParams{LastFire: w.LastFire, ID: scheduleID, FireEpoch: fireEpoch})
+		n, err = q.RecordOnceFirePartial(ctx, store.RecordOnceFirePartialParams{LastFire: w.LastFire, ID: scheduleID, FireEpoch: fireEpoch, DispatchRevision: sched.DispatchRevision, ExpectedNextFireAt: sched.NextFireAt})
 	case OnceFireWriteHeld:
-		n, err = q.RecordScheduleHeldFire(ctx, store.RecordScheduleHeldFireParams{LastFire: w.LastFire, ID: scheduleID, FireEpoch: fireEpoch})
+		n, err = q.RecordScheduleHeldFire(ctx, store.RecordScheduleHeldFireParams{LastFire: w.LastFire, ID: scheduleID, FireEpoch: fireEpoch, DispatchRevision: sched.DispatchRevision, ExpectedNextFireAt: sched.NextFireAt})
 	case OnceFireWriteAdvance:
 		n, err = q.AdvanceOnceScheduleGuarded(ctx, store.AdvanceOnceScheduleGuardedParams{
 			LastFiredAt: w.LastFiredAt, NextFireAt: w.NextFireAt, Status: w.Status, LastFire: w.LastFire,
-			ID: scheduleID, FireEpoch: fireEpoch,
+			ID: scheduleID, FireEpoch: fireEpoch, DispatchRevision: sched.DispatchRevision, ExpectedNextFireAt: sched.NextFireAt,
 		})
 	default:
 		return OnceFireSummaryResult{}, errors.New("once fire summary: unknown write kind")

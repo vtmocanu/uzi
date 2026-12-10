@@ -407,9 +407,11 @@ not the cached candidate. This applies to recurring and one-time issue
 schedules, schedule run-now, and every issue selector (`bug`, `Planned`,
 `on-deck`, assigned and custom sweeps), as well as
 [autopilot](./autopilot.md#which-harness-autopilot-uses). Manual web/CLI run
-creation and chat `start_run` keep their existing selection; prompt and
-self-improve schedules do not consume issue harness labels.
+creation checks label compatibility when you name a provider. Chat `start_run`
+keeps its existing selection. Prompt and self-improve schedules do not consume
+issue harness labels.
 
+For the harness comparison, a named provider's engine acts as the pin.
 The precedence inside an issue fire is:
 
 | Fresh issue labels | Schedule harness pin | Result |
@@ -460,6 +462,59 @@ persisting cadence, last-fire or recent-fire changes. Each started run
 records its actual harness. See [Fire outcomes](#fire-outcomes) for the
 labels and repair hints shown in web and CLI.
 
+### Choosing a provider for a schedule
+
+For a pinned issue or an issue sweep, use the provider choice in the
+schedule editor. Leaving it on account inheritance lets each fire use your
+account sources at that time. A named gateway uses its own engine and your
+key for that gateway, including your own key on an admin-shared definition.
+An organization-funded gateway is available through account inheritance
+when it is your authorized source. Vendor only bypasses both account
+provider sources and uses the ordinary vendor harness and credential rules.
+Saving a choice leaves the account sources untouched.
+
+A named choice must agree with an explicit schedule harness and cannot be
+combined with a vendor token override. The fire checks fresh issue harness
+labels against the provider's engine. Invalid or conflicting labels skip
+that issue, so a sweep can continue to other candidates. Vendor only keeps
+the ordinary schedule harness, issue label and token override rules. The
+provider and key used by each started run are frozen at admission, as
+described in [Model providers](./providers.md#choose-a-provider-for-one-issue-run).
+
+For example, to create a daily sweep on `code-gw`, send this body to
+`POST /api/repos/{id}/schedules`:
+
+```json
+{"target":"sweep","labels":["uzi"],"timing":"recurring","cron_expr":"0 2 * * *","timezone":"UTC","provider":"code-gw"}
+```
+
+On `PATCH /api/schedules/{id}`, omit `provider` to keep the stored choice.
+Send `{"provider":null}` to clear it and return to account inheritance, or
+`{"provider":"none"}` to save vendor-only mode. A named choice is saved as
+the provider UUID, so renaming it leaves the choice intact. The schedule
+response carries that UUID or `"none"` in `provider` and omits the field for
+inheritance. Prompt, self-improvement and CI-watch schedules accept no
+`provider` field, including an explicit `null`.
+
+If a named choice becomes unusable, its UUID stays saved. Fires report
+`provider_source_unusable` with details such as `key_disabled` for a disabled
+key, `key_missing` for a removed key, `retired` for a retired definition or
+`provider_missing` for a deleted definition. A disallowed URL also blocks
+use. The scheduler checks the choice before a sweep looks for candidates.
+A one-time scheduled fire stays due on a schedule-wide named-provider refusal.
+Re-enable the key or edit the provider choice to let the same occurrence
+finish. A due sweep keeps the runs it already started and fills only its
+remaining slots after a provider-only repair. A recurring fire records the skip and advances to the
+next cadence without a fallback credential.
+
+**Run Now** uses the saved choice, even on a disabled schedule, and returns
+the skip in its response if that choice is unusable. If a sweep already
+started runs before a late refusal, the response includes those starts.
+Run Now leaves the next fire time, one-time progress and fire history alone.
+
+For an upgrade from an older API, see the
+[rollout and drain instructions](./providers.md#operators-rollout-and-keys).
+
 ### Settings preview
 
 The settings preview answers "if this schedule fired now and a worker
@@ -486,12 +541,13 @@ A strict JSON body of at most 2 KiB; unknown fields are rejected.
 | `model` | A model pin; `null` or blank means inherit. |
 | `override_subagent_model` | Whether the lead's model replaces subagent pins. |
 | `credential_override` | `{"mode": "inherit"\|"auto"\|"default"\|"pinned", "secret_id": "<uuid>"}`; `null` means inherit. |
+| `provider` | For issue and sweep schedules, a name or UUID, `"none"` for vendor only, or `null` to preview account inheritance. Omit to use the saved choice when previewing a schedule by id. |
+| `repo_id`, `issue_iid` | For a draft that previews provider choices, send the repo UUID and, for an issue target, the issue number. A saved schedule supplies these when omitted. |
 
 With a `schedule_id`, every field you supply **replaces** the stored one and
 an omitted field is as stored, so you can ask "what if I changed only the
-model?" without saving. `harness`, `model` and `credential_override` tell
-omitted from `null`: omitted keeps the stored value, an explicit `null`
-clears it. An explicit `"credential_override": null` is inherit and is
+model?" without saving. For `harness`, `model`, `credential_override` and
+`provider`, omission keeps the stored value and an explicit `null` clears it. An explicit `"credential_override": null` is inherit and is
 validated as a save would validate it; omitted means not set, so a fire
 threads the stored override as stored. A `self_improve` schedule ignores a
 stored override (it follows its own credential ladder) and refuses any
@@ -514,7 +570,14 @@ top-level `refusal` with a null `harness` and nothing else predicted. A
 refusal on a known harness keeps `harness` and nulls the harness-dependent
 fields (`worker_model`, `worker_effort`, `credential`, `subagents`).
 
-Refusals are closed tokens, with an optional `refusal_detail`:
+Provider previews return eligible `provider_candidates` as `{id, name, engine}`
+objects and a `provider` object when a named choice resolves. An invalid provider
+choice can return `provider_not_found`, `provider_ambiguous`,
+`provider_mode_unsupported`, `provider_harness_conflict`, a harness-label refusal,
+or a provider key, token or model refusal.
+
+Credential and harness resolution also use typed refusals with an optional
+`refusal_detail`.
 
 | Step | Tokens |
 |---|---|
@@ -559,7 +622,7 @@ refusal is recorded as a `no_usable_credential` skip.
 
 | Target | Behaviour |
 |---|---|
-| `issue`, `sweep` | A fire creates an issue run, so the creation-time harness policies (automatic, overflow) apply. The notes carry `issue_labels_may_select_harness`: the labels of the issue picked at fire time can choose a harness the preview cannot see. |
+| `issue`, `sweep` | A named provider fixes the engine. Without a harness pin or named choice, automatic choice and overflow can apply. The notes carry `issue_labels_may_select_harness` because the labels at fire time can select a harness or invalidate a pinned choice. |
 | `prompt`, `ci_watch` | The fire creates a run kind no creation-time policy applies to, so the harness is exact. |
 | `self_improve` | As above, and a Claude run spends the credential of your Judge binding, not a worker's and not a per-schedule override. The credential source is `token_override` for a pinned Judge token, `auto_selection` for an automatic Judge binding (an empty pool falls back to your default, shown as `owner_default`), and `owner_default` for the default binding. The notes carry `token_fixed` unless the binding is automatic. No token id or label is shown. |
 
@@ -855,6 +918,9 @@ exceed `max_issues` once backfill walks past a skip), which ones
   last fire, until the pool is fixed. On an unpinned label-selected sweep it
   is a per-candidate skip and scanning continues. An unpinned schedule whose
   harness resolves implicitly starts on Claude instead and records nothing.
+- For a saved named provider, see
+  [Choosing a provider for a schedule](#choosing-a-provider-for-a-schedule)
+  for schedule-wide refusals and repairs.
 - `provider_source_unusable`, `provider_lane_unsupported`,
   `provider_model_unmapped`, `provider_binding_stale`,
   `provider_destination_not_allowed`, `provider_not_granted` and `credential_override_provider_source`
@@ -963,11 +1029,12 @@ Two records are kept, and both hold only *scheduled* fires:
 a **parked** schedule (bad repo or config) or a fire that hit a
 transient error (retried next tick, see `fetch_failed` above) leaves
 `last_fire` untouched — it shows whatever fired before, or nothing. The
-one exception is a one-time schedule held on a disabled credential (see
-`credential_disabled` or `codex_pool_unavailable` above, including a
-label-selected single issue, but not a per-candidate unpinned sweep skip): it records that skip as its
-last fire without advancing, so it can show a `last_fire` while still due. A
-`run-now` fire reports its own outcome in the response without
+exceptions include a one-time schedule held on a disabled credential or an
+unusable provider. These holds record the skip as the last fire while the
+schedule stays due. A disabled vendor credential on one candidate in an
+unpinned sweep is a candidate skip. See
+[Choosing a provider for a schedule](#choosing-a-provider-for-a-schedule)
+for named choices. A `run-now` fire reports its own outcome in the response without
 touching `last_fire` at all, since a manual fire must not disturb the
 cadence. A schedule that has never fired and was never held that way
 reads `last_fire: null`. A scheduled one-time sweep held partway (a busy
@@ -1676,6 +1743,51 @@ once, the same way, then goes terminal.
 A user-level [pause all](#pausing-everything-at-once) leaves a one-time
 schedule overdue in the same way a restart does: it fires once, on the
 first tick after the pause ends.
+
+## Rolling back the API image
+
+An API image from before per-schedule provider choices ignores `named` and
+`vendor_only` on pinned-issue and sweep schedules. It uses its usual
+inherited provider and credential settings. A named choice can therefore
+fire with a different credential, and a vendor-only choice can fire
+through a provider. The older API's **Run Now** can fire a disabled
+schedule. Disabled schedules and schedules with no next fire date still
+block rollback if they carry either choice. Roll forward with a compatible
+image if you need to preserve the choices.
+
+1. **Clear or delete the choices on the compatible API.** Use the read-only
+   query below to identify affected schedules. Have each owner disable their
+   schedule and keep it disabled through the rollback. While it's disabled,
+   send `PATCH /api/schedules/{id}` with `{"provider":null}` to clear the
+   choice and restore inheritance, or delete the schedule through the API.
+   Disabling a schedule leaves its saved choice in place.
+2. **Stop the compatible API and scheduler.** On Kubernetes, set
+   `api.replicaCount: 0` in the authoritative GitOps source and sync it so
+   self-heal keeps the API stopped. On Compose, stop the `api` service.
+   Drain all in-flight API requests and scheduler work, including any
+   **Run Now** requests. The API's graceful HTTP drain has a deadline, and
+   the scheduler runs inside the API process. Confirm that in-flight work
+   has stopped, there are zero running API or scheduler instances, and any
+   terminating API pods are gone before checking the database.
+3. **Repeat the same query on the primary database.** Proceed only if it
+   succeeds and returns zero rows with the API and scheduler stopped. If
+   rows remain, start the compatible image to resolve them as in step 1,
+   then stop, drain, and check again.
+4. **Replace the image while the system is still stopped.** Keep zero API
+   replicas in GitOps while pinning the older chart and API image. On
+   Compose, pin the older image while the `api` service is stopped.
+   Confirm zero running instances before replacing the image and again
+   before restoring replicas or starting the service. If the API or
+   scheduler restarts before cutover, repeat the stop, drain, and primary
+   database check before starting the older image.
+
+```sql
+SELECT id, user_id, repo_id, target, enabled, provider_choice_mode, provider_choice_id
+FROM run_schedules
+WHERE target IN ('issue', 'sweep')
+  AND provider_choice_mode IN ('named', 'vendor_only')
+ORDER BY user_id, repo_id, id;
+```
 
 ## Auto-provisioning a worker for an unmet capability
 

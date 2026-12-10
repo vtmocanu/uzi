@@ -157,6 +157,7 @@ func TestSweepFiresOnlyUziLabelledCandidateLiveDB(t *testing.T) {
 	// it. The scheduler supplies the forge for issue capture; guardDefaultBranch is
 	// inert without a repo guard.
 	wsvc := workersvc.New(q, box, workersvc.Params{CustodyHoldLimit: defaultCustodyLimit()})
+	wsvc.SetTxBeginner(pool) // Scheduled admission locks and rechecks the schedule in this transaction.
 	sched := schedsvc.New(q, wsvc, sweepGateBuilder{f: &sweepGateForge{}}, sweepGateSettings{}, nil, nil, time.Minute, nil)
 
 	tickAt := time.Now()

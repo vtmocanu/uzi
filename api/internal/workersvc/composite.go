@@ -222,7 +222,7 @@ func (s *Service) DismissProposalForUser(ctx context.Context, userID, runID, pro
 // sentinels unchanged (ErrNotPRDIssue, ErrActiveRunExists, …) plus the forge
 // sentinels above. model and effort (PRD #3250) are the manual request's optional start-time
 // choice, passed straight to CreateRun; the chat start card passes none.
-func (s *Service) StartRunForUser(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, waitOnLimit, mrReworkEnabled *bool, force bool, seed *SeededPlan, requested *AgentSelection, explicit *Harness, rawOverride *RawCredentialOverride, model, effort *string) (store.Run, error) {
+func (s *Service) StartRunForUser(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, waitOnLimit, mrReworkEnabled *bool, force bool, seed *SeededPlan, requested *AgentSelection, explicit *Harness, rawOverride *RawCredentialOverride, model, effort *string, provider ...*string) (store.Run, error) {
 	if s.forges == nil {
 		return store.Run{}, ErrForgesUnavailable
 	}
@@ -260,7 +260,7 @@ func (s *Service) StartRunForUser(ctx context.Context, userID, repoID uuid.UUID,
 	// credential override (D5). Both are threaded straight into CreateRun, which resolves D11 and
 	// validates the override INSIDE the create transaction against the resolved harness — the old
 	// pre-transaction effective-harness guess is gone. The web board / chat start card pass nil/nil.
-	return s.CreateRun(issueinput.WithCapture(ctx, capture), userID, repo.ID, issueIID, capture.Issue.Description, waitOnLimit, mrReworkEnabled, force, seed, requested, explicit, rawOverride, model, effort)
+	return s.CreateRun(issueinput.WithCapture(ctx, capture), userID, repo.ID, issueIID, capture.Issue.Description, waitOnLimit, mrReworkEnabled, force, seed, requested, explicit, rawOverride, model, effort, provider...)
 }
 
 // StartRunForUserByPath is StartRunForUser keyed by the human repo PATH the chat

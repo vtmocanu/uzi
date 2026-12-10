@@ -1,4 +1,6 @@
 {
+  "provider": "x",
+  "provider_name": "x",
   "ci_artifacts": [
     "x"
   ],
@@ -85,6 +87,7 @@
     ],
     "skips": [
       {
+        "detail": "x",
         "issue_iid": 1,
         "title": "x",
         "reason": "x",
@@ -118,6 +121,7 @@
       ],
       "skips": [
         {
+          "detail": "x",
           "issue_iid": 1,
           "title": "x",
           "reason": "x",

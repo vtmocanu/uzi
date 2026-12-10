@@ -4,14 +4,14 @@ import { api, isHttpsUrl, preferForgeUrl, type IssueDetail, type RunSummaryItem,
 import { errorMessage } from "../lib/apiError";
 import { useAsyncData } from "../lib/useAsyncData";
 import { hasAnthropicToken, hasAnyCodexCredential, isCodexUsable } from "../lib/hasToken";
-import { startRunGate } from "../lib/runStream";
+import { startOptionsGate, startRunGate, type StartRunGate } from "../lib/runStream";
 import { firstStartIso } from "../lib/runDuration";
 import { DEFAULT_RUN_START_OPTIONS, startRunWithOptions, type RunStartOptions } from "../lib/startRun";
 import type { HarnessSelection } from "../lib/harnessSelection";
 import { RunOptionsDialog, type RunOptionsStartCallbacks } from "../components/RunOptionsDialog";
 import { StartPreview } from "../components/StartPreview";
-import { StartPreviewProvider } from "../lib/startPreviewStore";
-import { DEFAULT_START_PREVIEW_REQUEST } from "../lib/startPreview";
+import { StartPreviewProvider, useStartPreview } from "../lib/startPreviewStore";
+import { DEFAULT_START_PREVIEW_REQUEST, issueStartGate } from "../lib/startPreview";
 import { activeRunInHistory, effectiveRunStatus, historyShowsParkLabel, parkLabel, sourceEndDeclinedCopy, isStoppedRun, isRejectedRun, mrChipState, runStatusTone } from "../lib/runBadge";
 import { mergeRequestUrl, projectWebUrlFromIssue } from "../lib/forgeUrls";
 import { chipLabels } from "../lib/labelChips";
@@ -45,6 +45,48 @@ function runDuration(run: RunSummaryItem): string | null {
   const start = firstStartIso(run);
   if (!start || !run.finished_at) return null;
   return formatDuration(new Date(run.finished_at).getTime() - new Date(start).getTime());
+}
+
+function IssueStartActions({
+  repoId, issueIid, issueRef, eligibility, fallback, starting, onStart, onOptions,
+}: {
+  repoId: string;
+  issueIid: number;
+  issueRef: string;
+  eligibility: StartRunGate;
+  fallback: StartRunGate;
+  starting: boolean;
+  onStart: () => void;
+  onOptions: () => void;
+}) {
+  const request = { repo_id: repoId, issue_iid: issueIid, ...DEFAULT_START_PREVIEW_REQUEST };
+  const preview = useStartPreview(request);
+  const gate = issueStartGate(eligibility, fallback, preview);
+  return (
+    <div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          variant={gate.enabled ? "primary" : "ghost"}
+          disabled={!gate.enabled || starting}
+          title={gate.enabled ? "Queue an agent run for this issue" : gate.reason}
+          onClick={onStart}
+        >
+          {starting ? "Starting…" : "Start run"}
+        </Button>
+        <Button
+          variant="secondary"
+          disabled={!eligibility.enabled || starting}
+          aria-label={`Run options for ${issueRef}`}
+          title={eligibility.enabled ? "Choose the provider, harness, token, model or effort for this run" : eligibility.reason}
+          onClick={onOptions}
+        >
+          Options
+        </Button>
+      </div>
+      {!gate.enabled && <p className="mt-1 text-xs text-faint">{gate.reason}</p>}
+      <StartPreview variant="open" request={request} className="mt-2" />
+    </div>
+  );
 }
 
 export function IssueView() {
@@ -248,19 +290,20 @@ export function IssueView() {
     }
   };
 
+  const preconditions = { closed: issue?.closed ?? true, hasWorker, activeRunExists: activeRunInHistory(runs) };
+  const eligibility = startOptionsGate({ ...preconditions, eligible: isEligible });
   const gateFor = (harness: HarnessSelection) =>
     issue
       ? startRunGate({
-          closed: issue.closed,
-          hasWorker,
+          ...preconditions,
           claudeUsable: hasToken,
           codexUsable,
           hasCodexCredential,
           harness,
-          activeRunExists: activeRunInHistory(runs),
         })
       : null;
   const gate = gateFor("inherit");
+  const issueMatchesRoute = issue?.iid === iidNum && routeKeyRef.current === `${repoId}/${iidNum}`;
 
   return (
     <StartPreviewProvider generation={previewGeneration}>
@@ -438,46 +481,33 @@ export function IssueView() {
               so a disabled button explaining a rule the user can resolve in place would
               be noise. Keyed on eligibility (PRD #196 M4), so a runnable `bug` issue
               DOES show Start run. */}
-          {!issue.closed && isEligible && gate && (
-            // PRD #3250 M2 (user decision P1): Start run stays one click with defaults; the
-            // secondary Options button opens the Run options dialog under the same gate.
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  variant={gate.enabled ? "primary" : "ghost"}
-                  disabled={!gate.enabled || starting}
-                  title={gate.enabled ? "Queue an agent run for this issue" : gate.reason}
-                  onClick={() => startRun()}
-                >
-                  {starting ? "Starting…" : "Start run"}
-                </Button>
-                <Button
-                  variant="secondary"
-                  disabled={!gate.enabled || starting}
-                  aria-label={`Run options for ${ref}`}
-                  title={gate.enabled ? "Choose the harness, token, model or effort for this run" : gate.reason}
-                  onClick={() => setOptionsOpen(true)}
-                >
-                  Options
-                </Button>
-              </div>
-              {!gate.enabled && <p className="mt-1 text-xs text-faint">{gate.reason}</p>}
-              <StartPreview variant="open" request={DEFAULT_START_PREVIEW_REQUEST} className="mt-2" />
-            </div>
+          {issueMatchesRoute && !issue.closed && isEligible && gate && (
+            <IssueStartActions
+              repoId={repoId}
+              issueIid={issue.iid}
+              issueRef={ref}
+              eligibility={eligibility}
+              fallback={gate}
+              starting={starting}
+              onStart={() => startRun()}
+              onOptions={() => setOptionsOpen(true)}
+            />
           )}
           {/* Mounted on the open flag alone (Board's rule), not on closed/eligible: the
-              Options button above is offered only under the start gate, but a refused
+              Options button above requires issue eligibility, but a refused
               Start reloads the issue, and if it came back closed or ineligible a stricter
               mount would unmount the dialog with the refusal unseen. The dialog's own gate
               and the server refusal explain the reason inside it, choices kept. */}
-          {optionsOpen && issue && (
+          {optionsOpen && issueMatchesRoute && issue && (
             <RunOptionsDialog
-              key={issue.iid}
+              key={`${repoId}/${issue.iid}`}
+              repoId={repoId}
               issueIid={issue.iid}
               issueKey={issue.issue_key}
               issueTitle={issue.title}
               facts={startFacts}
               gate={(harness) => gateFor(harness) ?? { enabled: false, reason: "" }}
+              eligibility={eligibility}
               tokens={tokens}
               onStart={(options, ui) => startRun(options, ui)}
               onClose={() => setOptionsOpen(false)}

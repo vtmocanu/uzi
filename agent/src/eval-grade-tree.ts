@@ -8,9 +8,21 @@ import { assertResidueQuarantineOpen } from "./residue-quarantine.js";
 import { EVAL_ARTIFACT_LIMIT } from "./eval-trial.js";
 
 const SHA = /^[0-9a-f]{40}$/;
+// The base tree is bounded by GitCache.evalBaseCeilings (the trial preflight's ceilings). The graded
+// tree is base + patch, so it is bounded relative to the base it was measured against:
+/** Leaf paths the graded tree may hold that the base does not. */
 const MAX_FILES = 8192;
+/** Blob bytes the graded tree may hold beyond the base's own per-path total. */
 const MAX_EXPORT_BYTES = 128 * 1024 * 1024;
+/** Listing bytes the graded tree may hold beyond the base's own. */
 const MAX_LIST_BYTES = 2 * 1024 * 1024;
+/** Expansion limit for the binary hunks checkBinaryExpansion reads (their advertised sizes plus delta targets); independent of the export budget. */
+const MAX_PATCH_EXPANSION_BYTES = 128 * 1024 * 1024;
+const MAX_SYMLINK_BYTES = 4096;
+/** The longest `<oid> blob <size>` header line the batch reader accepts. */
+const MAX_RECORD_HEADER_BYTES = 128;
+/** What one `cat-file` record adds to its blob: the header line and the closing line feed (at most 59 bytes). */
+const RECORD_OVERHEAD_BYTES = 64;
 const MAX_RECONSTRUCTION_MS = 120_000;
 
 export class EvalGradeArtifactMismatch extends Error {
@@ -19,6 +31,10 @@ export class EvalGradeArtifactMismatch extends Error {
 
 class GradeGitError extends Error {
   constructor() { super("eval grade git command failed"); }
+}
+
+class GradeByteLimitError extends Error {
+  constructor() { super("eval grade export exceeds byte limit"); }
 }
 
 async function gitStream(cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal,
@@ -38,7 +54,7 @@ async function gitStream(cwd: string, env: NodeJS.ProcessEnv, signal: AbortSigna
   try {
     for await (const chunk of proc.stdout as AsyncIterable<Buffer>) {
       size += chunk.length;
-      if (size > maxBytes) throw new Error("eval grade export exceeds byte limit");
+      if (size > maxBytes) throw new GradeByteLimitError();
       if (write) await write(chunk);
       else chunks.push(chunk);
     }
@@ -56,65 +72,219 @@ type GradeGit = (args: string[], maxBytes: number, input?: Buffer,
 
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-async function listTree(tree: string, git: GradeGit) {
-  const listing = await git(["ls-tree", "-rlz", tree], MAX_LIST_BYTES);
-  const entries = decoder.decode(listing).split("\0");
-  if (entries.pop() !== "" || entries.length > MAX_FILES) throw new Error("eval grade tree exceeds path limit");
-  let bytes = 0;
-  return entries.map(entry => {
-    const fields = /^(100644|100755|120000) blob ([a-f0-9]{40}) +([0-9]+)\t([\s\S]+)$/.exec(entry);
+type Entry = { mode: string; object: string; name: string };
+type Leaf = Entry & { size: number };
+
+// A directory row counts toward the listing bytes and is not an entry.
+const TREE_ROW = /^040000 tree [0-9a-f]{40}\t/;
+const LEAF_ROW = /^(100644|100755|120000) blob ([0-9a-f]{40})\t([\s\S]+)$/;
+const BLOB_SIZE_LINE = /^([0-9a-f]{40}) blob ([0-9]+)$/;
+
+/**
+ * The leaves of `ls-tree -r -t -z`, with the length of that listing (directory rows included).
+ * `overflow` is the error for a listing longer than `maxBytes`. A gitlink, any other entry kind
+ * or an unexportable path is refused.
+ */
+async function listLeaves(tree: string, git: GradeGit, maxBytes: number, overflow: string) {
+  let listing: Buffer;
+  try {
+    listing = await git(["ls-tree", "-r", "-t", "-z", tree], maxBytes);
+  } catch (error) {
+    throw error instanceof GradeByteLimitError ? new Error(overflow) : error;
+  }
+  const entries: Entry[] = [];
+  for (let start = 0; start < listing.length;) {
+    const end = listing.indexOf(0, start);
+    if (end < 0) throw new Error("invalid eval grade tree listing");
+    const row = decoder.decode(listing.subarray(start, end));
+    start = end + 1;
+    if (TREE_ROW.test(row)) continue;
+    const fields = LEAF_ROW.exec(row);
     if (!fields) throw new Error("unsupported eval grade tree entry");
-    const mode = fields[1]!;
-    const object = fields[2]!;
-    const name = fields[4]!;
-    bytes += Number(fields[3]);
-    if (bytes > MAX_EXPORT_BYTES) throw new Error("eval grade tree exceeds byte limit");
+    const name = fields[3]!;
     if (name.split("/").some(part => !part || part === "." || part === ".." || part.toLowerCase() === ".git")) {
       throw new Error("invalid eval grade tree path");
     }
-    return { mode, object, name };
+    entries.push({ mode: fields[1]!, object: fields[2]!, name });
+  }
+  return { entries, listingBytes: listing.length };
+}
+
+/** Each entry's blob size, in order, from one `cat-file --batch-check`. A missing or non-blob object is refused. */
+async function measureLeaves(entries: readonly Entry[], git: GradeGit): Promise<Leaf[]> {
+  if (entries.length === 0) return [];
+  const answer = await git(["cat-file", "--batch-check"], RECORD_OVERHEAD_BYTES * entries.length,
+    Buffer.from(entries.map(entry => entry.object + "\n").join("")));
+  const lines = answer.toString("latin1").split("\n");
+  if (lines.pop() !== "" || lines.length !== entries.length) throw new Error("unreadable eval grade blob sizes");
+  return entries.map((entry, index) => {
+    const fields = BLOB_SIZE_LINE.exec(lines[index]!);
+    const size = fields ? Number(fields[2]) : NaN;
+    if (!fields || fields[1] !== entry.object || !Number.isSafeInteger(size)) throw new Error("unreadable eval grade blob size");
+    return { ...entry, size };
   });
 }
 
-async function exportTree(tree: string, root: string, git: GradeGit): Promise<void> {
-  const entries = await listTree(tree, git);
-  // Materialize regular files first. A symlink can never become a write destination or parent.
-  const links: Array<{ file: string; object: string }> = [];
-  let remaining = MAX_EXPORT_BYTES;
-  for (const { mode, object, name } of entries) {
-    const file = path.join(root, name);
-    if (mode === "120000") {
-      links.push({ file, object });
-      continue;
-    }
-    await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o755 });
-    const handle = await fs.open(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-      mode === "100755" ? 0o755 : 0o644);
-    try {
-      await git(["cat-file", "blob", object], remaining, undefined, async chunk => {
-        remaining -= chunk.length;
-        await handle.writeFile(chunk);
-      });
-    } finally {
-      await handle.close();
+function blobBytes(leaves: readonly Leaf[]): number {
+  let total = 0;
+  for (const { size } of leaves) total += size;
+  return total;
+}
+
+type BaseTree = { names: Set<string>; listingBytes: number; blobBytes: number };
+
+/** Measure the base against the trial preflight's ceilings (the same listing metric, leaf count and per-path blob total). */
+async function admitBase(commit: string, git: GradeGit, ceilings: GitCache["evalBaseCeilings"]): Promise<BaseTree> {
+  const base = await listLeaves(commit, git, ceilings.listingBytes, "eval grade base listing exceeds byte limit");
+  if (base.entries.length > ceilings.leaves) throw new Error("eval grade base exceeds leaf limit");
+  const total = blobBytes(await measureLeaves(base.entries, git));
+  if (total > ceilings.blobBytes) throw new Error("eval grade base exceeds blob byte limit");
+  return { names: new Set(base.entries.map(entry => entry.name)), listingBytes: base.listingBytes, blobBytes: total };
+}
+
+/**
+ * The graded tree is rechecked on its own, against what it adds to the base: new paths, listing
+ * bytes and blob bytes. Everything is decided before the export starts. `budget` is the blob bytes
+ * the export may write.
+ */
+async function admitGraded(tree: string, base: BaseTree, git: GradeGit): Promise<{ leaves: Leaf[]; budget: number }> {
+  const graded = await listLeaves(tree, git, base.listingBytes + MAX_LIST_BYTES, "eval grade tree listing exceeds byte limit");
+  let added = 0;
+  for (const { name } of graded.entries) {
+    if (!base.names.has(name) && ++added > MAX_FILES) throw new Error("eval grade tree exceeds path limit");
+  }
+  const leaves = await measureLeaves(graded.entries, git);
+  const budget = base.blobBytes + MAX_EXPORT_BYTES;
+  if (blobBytes(leaves) > budget) throw new Error("eval grade tree exceeds byte limit");
+  if (leaves.some(leaf => leaf.mode === "120000" && leaf.size > MAX_SYMLINK_BYTES)) {
+    throw new Error("eval grade symlink target exceeds length limit");
+  }
+  return { leaves, budget };
+}
+
+/**
+ * Writes the records of one `git cat-file --batch` stream into `root`, one entry per record and in
+ * the order of `entries`. A record is `<oid> blob <size>\n`, exactly `size` content bytes, then
+ * `\n`; its header must equal the one the listing predicts, so a missing, reordered, short or
+ * extra record is refused. The caller puts every regular file before the first symlink: a symlink
+ * is created only when its own record completes, so it can never be a write destination or parent.
+ * Chunks may split a record anywhere; the stream's backpressure is the awaited `write`.
+ */
+class RecordWriter {
+  private index = 0;
+  private phase: "header" | "content" | "terminator" = "header";
+  private header: Buffer[] = [];
+  private headerLength = 0;
+  private remaining = 0;
+  private handle: fs.FileHandle | undefined;
+  private target: Buffer[] = [];
+
+  constructor(private readonly entries: readonly Leaf[], private readonly root: string, private budget: number) {}
+
+  async write(chunk: Buffer): Promise<void> {
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (this.phase === "header") {
+        if (this.index >= this.entries.length) throw new Error("eval grade export has trailing bytes");
+        const lineFeed = chunk.indexOf(10, offset);
+        const stop = lineFeed < 0 ? chunk.length : lineFeed;
+        this.headerLength += stop - offset;
+        if (this.headerLength > MAX_RECORD_HEADER_BYTES) throw new Error("eval grade export record header is too long");
+        this.header.push(chunk.subarray(offset, stop));
+        offset = lineFeed < 0 ? chunk.length : lineFeed + 1;
+        if (lineFeed >= 0) await this.begin();
+      } else if (this.phase === "content") {
+        const take = Math.min(this.remaining, chunk.length - offset);
+        await this.accept(chunk.subarray(offset, offset + take));
+        offset += take;
+        this.remaining -= take;
+        if (this.remaining === 0) this.phase = "terminator";
+      } else {
+        if (chunk[offset++] !== 10) throw new Error("eval grade export record is not terminated");
+        await this.complete();
+      }
     }
   }
-  for (const { file, object } of links) {
-    const bytes = await git(["cat-file", "blob", object], Math.min(4096, remaining));
-    remaining -= bytes.length;
-    const target = decoder.decode(bytes);
-    // Relative targets may use .. inside the tree. Verify the full chain after all links exist.
+
+  /** The stream ended: it must have ended on a record boundary having delivered every entry. */
+  finish(): void {
+    if (this.phase !== "header" || this.headerLength !== 0 || this.index !== this.entries.length) {
+      throw new Error("eval grade export is incomplete");
+    }
+  }
+
+  /** Close the open file, if any. The caller runs this on every exit. */
+  async close(): Promise<void> {
+    const handle = this.handle;
+    this.handle = undefined;
+    await handle?.close();
+  }
+
+  private async begin(): Promise<void> {
+    const entry = this.entries[this.index]!;
+    const header = Buffer.concat(this.header).toString("latin1");
+    this.header = [];
+    this.headerLength = 0;
+    if (header !== `${entry.object} blob ${entry.size}`) throw new Error("eval grade export record does not match its listing");
+    this.remaining = entry.size;
+    this.phase = entry.size === 0 ? "terminator" : "content";
+    if (entry.mode === "120000") {
+      this.target = [];
+      return;
+    }
+    const file = path.join(this.root, entry.name);
+    await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o755 });
+    this.handle = await fs.open(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      entry.mode === "100755" ? 0o755 : 0o644);
+  }
+
+  private async accept(bytes: Buffer): Promise<void> {
+    this.budget -= bytes.length;
+    // A backstop behind the header pin to the listed size and the sum admitGraded already bounded.
+    if (this.budget < 0) throw new GradeByteLimitError();
+    if (this.handle) await this.handle.writeFile(bytes);
+    else this.target.push(Buffer.from(bytes));
+  }
+
+  private async complete(): Promise<void> {
+    if (this.handle) await this.close();
+    else await this.link(this.entries[this.index]!);
+    this.index++;
+    this.phase = "header";
+  }
+
+  private async link(entry: Leaf): Promise<void> {
+    const target = decoder.decode(Buffer.concat(this.target));
+    this.target = [];
+    const file = path.join(this.root, entry.name);
+    // Relative targets may use .. inside the tree. The whole chain is verified after every link exists.
     if (!target || path.isAbsolute(target) || target.includes("\0") ||
       target.split("/").some(part => part.toLowerCase() === ".git")) {
       throw new Error("invalid eval grade symlink");
     }
-    const relative = path.relative(root, path.resolve(path.dirname(file), target));
+    const relative = path.relative(this.root, path.resolve(path.dirname(file), target));
     if (relative === ".." || relative.startsWith("../")) throw new Error("eval grade symlink escapes tree");
     await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o755 });
     await fs.symlink(target, file);
   }
-  for (const { file } of links) {
-    const relative = path.relative(root, await fs.realpath(file));
+}
+
+async function exportTree(leaves: readonly Leaf[], root: string, git: GradeGit, budget: number): Promise<void> {
+  // Regular files first. A symlink can never become a write destination or parent.
+  const links = leaves.filter(leaf => leaf.mode === "120000");
+  const ordered = [...leaves.filter(leaf => leaf.mode !== "120000"), ...links];
+  if (ordered.length === 0) return;
+  const writer = new RecordWriter(ordered, root, budget);
+  try {
+    await git(["cat-file", "--batch"], budget + RECORD_OVERHEAD_BYTES * ordered.length,
+      Buffer.from(ordered.map(leaf => leaf.object + "\n").join("")), chunk => writer.write(chunk));
+    writer.finish();
+  } finally {
+    // Only a failed export has a file open here, and its own error is the one to report.
+    await writer.close().catch(() => undefined);
+  }
+  for (const { name } of links) {
+    const relative = path.relative(root, await fs.realpath(path.join(root, name)));
     if (relative === ".." || relative.startsWith("../")) throw new Error("eval grade symlink escapes tree");
   }
 }
@@ -141,11 +311,11 @@ function decodeBinaryPatchLine(line: string): Buffer {
 
 function deltaHeaderSize(instructions: Buffer, offset: number): { bytes: number; end: number } {
   let bytes = 0;
-  for (let factor = 1; factor <= MAX_EXPORT_BYTES; factor *= 128) {
+  for (let factor = 1; factor <= MAX_PATCH_EXPANSION_BYTES; factor *= 128) {
     const next = instructions[offset++];
     if (next === undefined) break;
     bytes += (next & 127) * factor;
-    if (bytes > MAX_EXPORT_BYTES) break;
+    if (bytes > MAX_PATCH_EXPANSION_BYTES) break;
     if ((next & 128) === 0) return { bytes, end: offset };
   }
   throw new EvalGradeArtifactMismatch();
@@ -163,7 +333,7 @@ function checkBinaryExpansion(patch: Buffer): void {
       if (!header) break;
       const size = Number(header[2]);
       total += size;
-      if (total > MAX_EXPORT_BYTES) throw new EvalGradeArtifactMismatch();
+      if (total > MAX_PATCH_EXPANSION_BYTES) throw new EvalGradeArtifactMismatch();
       const compressed: Buffer[] = [];
       while (lines[++i]) compressed.push(decodeBinaryPatchLine(lines[i]!));
       if (compressed.length === 0) throw new EvalGradeArtifactMismatch();
@@ -173,7 +343,7 @@ function checkBinaryExpansion(patch: Buffer): void {
       const source = deltaHeaderSize(instructions, 0);
       const target = deltaHeaderSize(instructions, source.end);
       total += target.bytes;
-      if (total > MAX_EXPORT_BYTES) throw new EvalGradeArtifactMismatch();
+      if (total > MAX_PATCH_EXPANSION_BYTES) throw new EvalGradeArtifactMismatch();
     }
     i--;
   }
@@ -207,7 +377,7 @@ export async function reconstructEvalGradeTree(cache: GitCache, input: {
         await fs.writeFile(path.join(privateGit, "objects", "info", "alternates"), objects + "\n", { flag: "wx" });
         const git = (args: string[], maxBytes: number, stdin?: Buffer, write?: (chunk: Buffer) => Promise<void>) =>
           gitStream(privateGit, env, bounded, args, maxBytes, stdin, write);
-        await listTree(input.baseSha, git);
+        const base = await admitBase(input.baseSha, git, cache.evalBaseCeilings);
         await git(["read-tree", input.baseSha], 4096);
         try {
           await git(["apply", "--cached", "--check", "--binary", "--whitespace=nowarn", "-"], 4096, input.patch);
@@ -218,9 +388,10 @@ export async function reconstructEvalGradeTree(cache: GitCache, input: {
         }
         const exact = await git(["write-tree"], 4096);
         if (exact.toString("ascii") !== input.treeSha + "\n") throw new EvalGradeArtifactMismatch();
+        const graded = await admitGraded(input.treeSha, base, git);
         const checkout = path.join(await fs.realpath(directory), "tree");
         await fs.mkdir(checkout, { mode: 0o755 });
-        await exportTree(input.treeSha, checkout, git);
+        await exportTree(graded.leaves, checkout, git, graded.budget);
         bounded.throwIfAborted();
         assertResidueQuarantineOpen("git");
         return checkout;

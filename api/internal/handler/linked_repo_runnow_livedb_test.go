@@ -21,6 +21,8 @@ import (
 // fix the answer was 502 (issuesource.ErrNotWired inside issueSide).
 func TestLinkedRepoRunNowResolvesTheIssueTrackerLiveDB(t *testing.T) {
 	f := newLinkedHandlerFixture(t, true)
+	// Run Now fences the schedule revision in the run creation transaction.
+	f.h.wsvc.SetTxBeginner(f.pool)
 	real := New(f.pool, f.h.q, f.h.cfg, f.h.box, f.h.svc, f.h.wsvc, nil, nil, f.h.settings)
 
 	sweep, issue := uuid.New(), uuid.New()

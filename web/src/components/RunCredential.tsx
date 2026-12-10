@@ -47,6 +47,7 @@ export function RunCredential({
     | "codex_select_reason"
     | "provider_id"
     | "provider_name"
+    | "provider_choice"
   >;
   // variant "compact" (PRD #295) is the Runs-list rendering: label + a tone dot
   // (non-neutral only) + `(deleted)`, with mode/hint moved into the title so the
@@ -61,12 +62,13 @@ export function RunCredential({
   // label and rendered as escaped JSX. A null name with an id only means the name was not
   // resolved for this response (deleted, failed lookup, or a mutation response), so it is
   // never presented as a deletion.
-  if (run.provider_id) {
+  if (run.provider_id || run.provider_choice === "named") {
     const name = run.provider_name ? sanitizeLabel(run.provider_name) : null;
     const unresolved = name === null;
-    const title = unresolved
-      ? "This run used a custom model provider; its name is not available here."
-      : `This run used the custom model provider “${name}”, not an Anthropic token.`;
+    const named = run.provider_choice === "named";
+    const description = name ? `Provider “${name}”` : "A provider";
+    const source = named ? "was selected for this run" : "was used for this run";
+    const title = `${description} ${source}.${unresolved ? " Its name is unavailable." : ""}`;
     return variant === "compact" ? (
       <Badge tone="info" title={title}>
         <span className="max-w-[12rem] truncate">{unresolved ? "provider" : name}</span>
@@ -76,12 +78,16 @@ export function RunCredential({
       <Badge tone="info" wrap title={title}>
         provider {!unresolved && <>“<span className="font-semibold">{name}</span>”</>}
         {unresolved && "(name unavailable)"}
+        {named && " — selected for this run"}
       </Badge>
     );
   }
+  const vendorOnly = run.provider_choice === "none"
+    ? <Badge tone="info" title="Vendor credentials were selected for this run.">Vendor only</Badge>
+    : null;
   const codex = run.harness === "codex";
   const label = codex ? run.codex_secret_label : run.anthropic_secret_label;
-  if (!label) return null;
+  if (!label) return vendorOnly;
   // The label is user-authored and reaches a renderer without necessarily having
   // passed the server validator — see lib/sanitizeLabel for the three routes. React
   // escaping does not touch a bidi override.
@@ -186,11 +192,12 @@ export function RunCredential({
   //
   // The USER'S OWN settings page, deliberately not /admin/rate-limits: that route is
   // admin-only and would 403 for exactly the person reading their own run.
-  return variant === "full" && linked ? (
+  const credential = variant === "full" && linked ? (
     <Link to="/settings" className="no-underline">
       {chip}
     </Link>
   ) : (
     chip
   );
+  return vendorOnly ? <>{credential}{vendorOnly}</> : credential;
 }

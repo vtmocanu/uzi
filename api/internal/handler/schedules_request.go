@@ -49,7 +49,7 @@ const (
 // already self_improve (cur.Target == "self_improve"), so editing an existing self_improve
 // row is allowed but CONVERTING an issue/sweep/prompt row into one via PATCH stays a 400 —
 // a create-by-patch the direct POST path also blocks.
-func validateScheduleConfig(req apitypes.ScheduleRequest, now time.Time, allowSelfImprove bool) (apitypes.ScheduleRequest, int, string) {
+func validateScheduleConfig(req apitypes.ScheduleRequest, now time.Time, allowSelfImprove bool, keepRunAt ...bool) (apitypes.ScheduleRequest, int, string) {
 	n := req
 	if status, msg := validateScheduleCapacity(n, schedtmpl.SelectorLabel); status != 0 {
 		return n, status, msg
@@ -250,8 +250,10 @@ func validateScheduleConfig(req apitypes.ScheduleRequest, now time.Time, allowSe
 		if n.RunAt == nil {
 			return n, http.StatusBadRequest, "run_at is required for a one-time schedule"
 		}
-		if _, err := schedsvc.OnceFire(*n.RunAt, now); err != nil {
-			return n, http.StatusUnprocessableEntity, "run_at must be in the future"
+		if len(keepRunAt) == 0 || !keepRunAt[0] {
+			if _, err := schedsvc.OnceFire(*n.RunAt, now); err != nil {
+				return n, http.StatusUnprocessableEntity, "run_at must be in the future"
+			}
 		}
 	default:
 		return n, http.StatusBadRequest, "timing must be one of: once, recurring"
@@ -293,7 +295,7 @@ func applyCreateDefaults(req *apitypes.ScheduleRequest) {
 // onlyEnabled reports whether a PATCH body carries ONLY the enabled flag, so the
 // handler can flip pause/resume without re-validating (and re-writing) the whole config.
 func onlyEnabled(req apitypes.ScheduleRequest) bool {
-	return req.Enabled != nil &&
+	return req.Enabled != nil && !req.Provider.Present &&
 		req.Target == "" && req.Timing == "" &&
 		req.RepoID == "" &&
 		req.IssueIID == nil && req.Labels == nil && req.Prompt == "" &&

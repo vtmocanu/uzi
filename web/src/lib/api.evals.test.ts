@@ -56,6 +56,38 @@ describe("abort signal", () => {
   });
 });
 
+describe("comparison transport", () => {
+  it("sends one encoded selector per abortable GET and keeps explicit IDs ordered", async () => {
+    vi.stubGlobal("document", { cookie: "", hidden: false });
+    const fetch = stubFetch();
+    const { signal } = new AbortController();
+    const fingerprint = "ab".repeat(32);
+    await api.compareEvals({ ids: ["second/id", "first+id"] }, signal);
+    await api.compareEvals({ fingerprint }, signal);
+    const calls = callsOf(fetch);
+    expect(calls.map(([url]) => url)).toEqual([
+      "/api/evals/compare?ids=second%2Fid%2Cfirst%2Bid",
+      `/api/evals/compare?fingerprint=${fingerprint}`,
+    ]);
+    for (const [, init] of calls) expect(init).toMatchObject({ method: "GET", signal, credentials: "same-origin" });
+  });
+
+  it("PUTs numeric owner-wide weights with CSRF and accepts the empty 204", async () => {
+    vi.stubGlobal("document", { cookie: "uzi_csrf=tok", hidden: false });
+    const fetch = stubFetch(() => new Response(null, { status: 204 }));
+    const weights = { quality: 23.45, cost: 0, active_time: 100 };
+    await api.putEvalWeights(weights);
+    const [[url, init]] = callsOf(fetch);
+    expect(url).toBe("/api/evals/weights");
+    expect(init).toMatchObject({
+      method: "PUT",
+      body: JSON.stringify(weights),
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": "tok" },
+      credentials: "same-origin",
+    });
+  });
+});
+
 describe("eval writes", () => {
   it("send JSON with the CSRF echo and reach the documented routes", async () => {
     vi.stubGlobal("document", { cookie: "uzi_csrf=tok", hidden: false });
@@ -173,5 +205,64 @@ describe("admin holdout images", () => {
       expect((err as ApiError).body).toMatchObject({ reason: "invalid_digest" });
     }
     expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("owner eval report", () => {
+  it("uses the owner session and forwards the signal on report, cleanup and binary patch routes", async () => {
+    vi.stubGlobal("document", { cookie: "uzi_csrf=tok", hidden: true });
+    const bytes = new Uint8Array([0, 10, 255]);
+    const fetch = stubFetch((url) => new Response(
+      url.endsWith("/patch") ? bytes : '{"publication_id":"p/1","stage":"released"}',
+    ));
+    const { signal } = new AbortController();
+    await api.getEvalReport("e/1", signal);
+    await expect(api.verifyEvalPublicationCleanup("p/1", signal)).resolves.toEqual({ publication_id: "p/1", stage: "released" });
+    const patch = await api.getEvalPatch("e/1", "t/1", signal);
+    expect(patch).toBeInstanceOf(Blob);
+    expect(new Uint8Array(await patch.arrayBuffer())).toEqual(bytes);
+    const calls = callsOf(fetch);
+    expect(calls.map(([url, init]) => `${init.method} ${url}`)).toEqual([
+      "GET /api/evals/e%2F1/report",
+      "POST /api/evals/publication/verify-cleanup/p%2F1",
+      "GET /api/evals/e%2F1/trials/t%2F1/patch",
+    ]);
+    for (const [, init] of calls) {
+      expect(init).toMatchObject({
+        credentials: "same-origin", signal,
+        headers: { "X-CSRF-Token": "tok", "X-Uzi-Passive": "1" },
+      });
+      expect(init.body).toBeUndefined();
+    }
+  });
+
+  it("preserves distinct int64 app IDs in live-target CI evidence", async () => {
+    const name = 'unit example "app_id":9007199254740993, evidence';
+    stubFetch(() => new Response(
+      '{"admission_summary":{"publication":{"expected_check_pairs":[{"app_id":9007199254740992,"name":"unit"}]}},"publications":[{"ci_on_live_target":{"checks":[' +
+      `{"app_id":9007199254740992,"name":${JSON.stringify(name)}},{"app_id":9007199254740993,"name":"unit"},{"app_id":4,"name":"unit"}` +
+      ']}}]}',
+    ));
+    const report = await api.getEvalReport("e1");
+    expect(report.publications?.[0]?.ci_on_live_target?.checks.map((check) => check.app_id))
+      .toEqual(["9007199254740992", "9007199254740993", 4]);
+    expect(report.publications?.[0]?.ci_on_live_target?.checks[0].name).toBe(name);
+    expect(report.admission_summary.publication?.expected_check_pairs?.[0].app_id).toBe(9007199254740992);
+  });
+
+  it("parses a patch refusal as an ApiError and aborts an in-flight download", async () => {
+    vi.stubGlobal("document", { cookie: "", hidden: false });
+    stubFetch(() => new Response('{"error":"eval not found"}', { status: 404 }));
+    await expect(api.getEvalPatch("e1", "t1")).rejects.toMatchObject({
+      status: 404, body: { error: "eval not found" },
+    });
+
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    })));
+    const controller = new AbortController();
+    const pending = api.getEvalPatch("e1", "t1", controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
   });
 });

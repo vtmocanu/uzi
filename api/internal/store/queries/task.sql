@@ -70,7 +70,7 @@ INSERT INTO runs (
     auto_approve, open_mr, review_requested, then_fix_requested, wait_on_limit,
     issue_title, issue_description, required_capabilities, hinted_capabilities, ignored_inferred_capabilities,
     budget_wall_seconds, budget_max_iterations, trigger_source, harness
-, code_cross_check_required, repo_agent_source_required, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
+, code_cross_check_required, repo_agent_source_required, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev, provider_choice)
 VALUES (
     @run_id, @user_id, @repo_id::uuid, (SELECT source.continued_issue_iid FROM runs source WHERE source.id = @then_fix_of_run_id AND source.user_id = @user_id AND source.repo_id = @repo_id::uuid), 'task', @branch, sqlc.narg('base_branch'),
     @then_fix_of_run_id, NULL, now(),
@@ -78,7 +78,7 @@ VALUES (
     @issue_title, @issue_description,
     COALESCE((SELECT rp.required_capabilities FROM repos rp WHERE rp.id = @repo_id::uuid), '{}'), COALESCE((SELECT rp.required_capabilities FROM repos rp WHERE rp.id = @repo_id::uuid), '{}'), COALESCE((SELECT rp.ignored_inferred_capabilities FROM repos rp WHERE rp.id = @repo_id::uuid), '{}'),
     sqlc.narg('budget_wall_seconds'), sqlc.narg('budget_max_iterations'), 'then_fix', @harness
-, (SELECT u.code_cross_check_enabled FROM users u WHERE u.id = @user_id), true, sqlc.narg('model_provider_id')::uuid, sqlc.narg('model_provider_revision')::int, sqlc.narg('model_provider_key_mode')::text, sqlc.narg('model_provider_key_secret_id')::uuid, sqlc.narg('model_provider_key_rev')::bigint)
+, (SELECT u.code_cross_check_enabled FROM users u WHERE u.id = @user_id), true, sqlc.narg('model_provider_id')::uuid, sqlc.narg('model_provider_revision')::int, sqlc.narg('model_provider_key_mode')::text, sqlc.narg('model_provider_key_secret_id')::uuid, sqlc.narg('model_provider_key_rev')::bigint, sqlc.narg('provider_choice')::text)
 RETURNING *;
 
 -- name: CreateTaskReviewRun :one
@@ -102,13 +102,13 @@ INSERT INTO runs (
     id, user_id, repo_id, continued_issue_iid, kind, branch, base_branch,
     review_target_run_id, dispatched_at, auto_approve, open_mr, review_requested,
     issue_title, issue_description, required_capabilities, hinted_capabilities, ignored_inferred_capabilities, trigger_source, harness
-, code_cross_check_required, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
+, code_cross_check_required, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev, provider_choice)
 VALUES (
     @run_id, @user_id, @repo_id::uuid, (SELECT source.continued_issue_iid FROM runs source WHERE source.id = @target_run_id AND source.user_id = @user_id AND source.repo_id = @repo_id::uuid), 'task', @branch, sqlc.narg('base_branch'),
     @target_run_id, now(), true, false, false,
     @issue_title, '',
     COALESCE((SELECT rp.required_capabilities FROM repos rp WHERE rp.id = @repo_id::uuid), '{}'), COALESCE((SELECT rp.required_capabilities FROM repos rp WHERE rp.id = @repo_id::uuid), '{}'), COALESCE((SELECT rp.ignored_inferred_capabilities FROM repos rp WHERE rp.id = @repo_id::uuid), '{}'), 'task_review', @harness
-, (SELECT u.code_cross_check_enabled FROM users u WHERE u.id = @user_id), sqlc.narg('model_provider_id')::uuid, sqlc.narg('model_provider_revision')::int, sqlc.narg('model_provider_key_mode')::text, sqlc.narg('model_provider_key_secret_id')::uuid, sqlc.narg('model_provider_key_rev')::bigint)
+, (SELECT u.code_cross_check_enabled FROM users u WHERE u.id = @user_id), sqlc.narg('model_provider_id')::uuid, sqlc.narg('model_provider_revision')::int, sqlc.narg('model_provider_key_mode')::text, sqlc.narg('model_provider_key_secret_id')::uuid, sqlc.narg('model_provider_key_rev')::bigint, sqlc.narg('provider_choice')::text)
 RETURNING *;
 
 -- name: UpsertTaskReviewWithFindings :one

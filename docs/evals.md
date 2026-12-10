@@ -19,24 +19,139 @@ uzi eval patch <eval-id> <trial-id> > trial.patch
 
 Use `--effort a=high` or `--provider-id b=<provider-id>` for a candidate-specific override. `--base <sha>` pins an explicit reachable commit. Save `--idempotency-key <key>` to retry draft creation if the response is lost. Trials wait until you confirm the draft. If the draft shows `has_repo_env: true`, the repository has environment variables that eval trials will omit. Review the settings, estimated spend and capacity notice before confirming the draft revision.
 
+On a vendor credential, a candidate model of `inherit` uses your saved default model for that harness. If you have no saved default for that harness, specify an explicit model for the candidate.
+
 `--spend-threshold <usd>` prevents admission of new trials, reviews and trial holdouts once finalized metered trial and reviewer costs reach the threshold. Subscription and unreported usage have unknown amounts. Already admitted trials and reviews can finish and can take the total above the threshold. A holdout with a committed launch reservation can finish. Other holdouts settle ungradable when the threshold is reached. Holdouts use no model credential and add no model spend. An estimate is available only when recent comparable runs have metered costs.
 
 Use `uzi eval list` to find evals and `uzi eval get <eval-id>` to see the draft and current trials. Both show the eval's repository and issue (the CLI still works against an older server that omits them). `list --cursor <cursor>` continues a page. `get`, `list` and `report` support `--json`. `uzi eval cancel <eval-id>` stops admission, cancels active trial and grading work, and revokes holdout custody for teardown. Eval trial and holdout runs belong to their eval: inputs sent to them through `POST /api/runs/{id}/inputs` (cancel, follow-up, plan decisions, pause, extend and the other input kinds) or through the chat steer route, or the chat cancel route (except for an orphaned trial, below), are refused with HTTP 409 and reason `eval_input_not_allowed`. To stop one, use `uzi eval cancel <eval-id>`; a holdout run finishes once its teardown is confirmed. One exception: deleting an eval removes its trial links but can leave a nonterminal trial run behind. You can end that orphaned run with `uzi run cancel <run-id>` (`POST /api/runs/{id}/inputs` with kind `cancel`, or the chat cancel route, which submits the same input), which succeeds only once the run's eval trial link no longer exists. A trial of an existing eval is still refused with "this run is controlled through its eval; to stop it, cancel the eval", every other input on any eval trial is still refused, and so is resume-now. `uzi eval delete <eval-id>` removes a draft or a finished eval and its artifacts.
 
-The report distinguishes trials that never started, worker loss, and other failures. For older evals with neither a reviewer nor a holdout, a completed trial with a nonempty patch counts as a pass. Infrastructure failures are reported separately. Queue time ends at first start. Active time excludes budget pauses and includes usage-limit waits. A custom provider's response time contributes to trial duration. A base commit that contains a Git submodule cannot be captured, so its trials fail with `unsupported_base` before any model call.
+The report distinguishes trials that never started, worker loss, and other failures. For older evals with neither a reviewer nor a holdout, a completed trial with a nonempty patch counts as a pass. Infrastructure failures are reported separately. Queue time ends at first start. Active time excludes budget pauses and includes usage-limit waits. A base refused by preflight fails with `unsupported_base` before any model call. Worktree expansion that exceeds a capture allowance fails with `artifact_capture` after model work. See [Repository size limits](#repository-size-limits).
 
 Use `uzi eval patch --json` to receive the patch in the `patch_base64` field. For finished evals, patch bytes are retained for up to 30 days and subject to a 200 MiB patch-and-pack cap per owner. Size and outcome summaries remain after artifact removal. Ordinary trials have no hard sandbox disk quota on a cold fetch or checkout.
 
+## Repository size limits
+
+The worker measures a trial's base commit against fixed limits before any model call, then sizes the capture of the trial's result from the base it admitted. This section covers a trial's base commit, its captured changes and its artifact. [Grading limits](#grading-limits) and [Holdout limits](#holdout-limits) cover the limits that grading and holdouts apply to the same repository.
+
+### Base commit check
+
+After preparing the trial clone and before any model call, the worker checks the base commit and refuses it with `failure_reason` `unsupported_base` when the base:
+
+| Kind | The base |
+|---|---|
+| `gitlink` | contains a Git submodule |
+| `unsupported_entry` | contains an entry the capture cannot stage: a path that is not UTF-8, a path with an empty, `.`, `..` or `.git` component (`.git` in any letter case), a `.gitattributes` that is a symlink, or an unsupported entry type; or has attribute output for its own paths (the `text`, `crlf`, `eol`, `ident`, `working-tree-encoding` and `filter` values) that is not UTF-8, reported as at least 1 |
+| `leaf_count` | has more than 65,536 entries (files and symlinks) |
+| `listing_bytes` | has a tree listing (`git ls-tree -r -t -z`, directory records included) over 4 MiB |
+| `tree_bytes` | has more than 512 MiB of file content, counted per path (content stored at two paths counts twice) |
+| `file_bytes` | has a single file over 128 MiB; this is conservative, so it also refuses files the capture could stream |
+| `attribute_bytes` | has `.gitattributes` whose attribute output for the base's own paths exceeds the capture's attribute allowance (see [Capture allowances](#capture-allowances)) |
+
+`failure_reason` stays `unsupported_base` for every kind. The trial run's log carries a worker status line naming the kind, the measured value and the limit. The value reads "at least" when the measurement stopped at the limit.
+
+A base that tracks a path at or under `.uzi/scratch`, tracks `.uzi` as a file or symlink, or has ignore rules that un-ignore `.uzi/scratch/` is refused earlier, when the worker prepares the trial's clone. An entry Git itself refuses at checkout, such as a literal `.` path component, also fails during clone preparation. These trials end with `failure_reason` `eval_trial_failed`, without the preflight status line.
+
+At ordinary path lengths the listing limit is reached before the file count: each file takes its path plus 54 bytes, and each directory adds a record of the same shape. At about 100 bytes per file, directory records included, 4 MiB holds roughly 40,000 files.
+
+The check covers the base tree itself: its entries, files, listing, file content, largest file and the base's own attribute output. It does not cover what the candidate changes.
+
+### Capture allowances
+
+The capture takes its allowances from the base the check admitted. Exceeding one ends the trial with `artifact_capture`. These allowances are relative to the base:
+
+- Up to 8,192 paths that are not in the base.
+- A listing up to the base's listing plus 2 MiB, with directory records counted when listing trees. This includes the final staged tree.
+- Worktree reads up to the base's file content plus 64 MiB.
+- Attribute output, stdout and stderr each, up to 6 × (the base's listing plus 2 MiB).
+
+These limits are fixed and do not grow with the base:
+
+- 64 MiB of changed content.
+- 2 MiB of diff metadata.
+- 2 MiB each for the untracked-file listing, `.git/info/attributes` and filter configuration.
+- 128 MiB per file that Git converts (eol, encoding).
+- The credential scan, at 16,384 objects and 66 MiB.
+
+### After model work
+
+The check above runs before any model call, but capture can still fail afterward with `artifact_capture` in three cases:
+
+- Checkout expansion from eol or encoding conversions.
+- A converted file over the 128 MiB buffer.
+- Candidate output over its allowances, including attributes the candidate adds and content it commits at several paths beyond the base's file content plus 64 MiB.
+
+### Artifact limits
+
+The patch and its pack are 2 MiB each. Over either, the trial records only the size (`diff_too_large`).
+
+### Publication scan
+
+The optional publication scan is eligible only when all of these hold:
+
+- There are at most 16,384 changed file versions, counted on both sides of the diff between the base and the result: a modified file counts twice, an added or deleted file once.
+- The scan text and the snapshot are within 8 MiB each.
+- The patch has no binary hunk.
+
+The worker skips an eligible scan if capture leaves 15 seconds or less before the trial deadline. A started scan also yields no proof if it exceeds 16,384 path components, times out, or is aborted. An artifact uploaded without proof remains available locally. Draft publication is refused for it with `publication_scan_unverified`. See [Review trials in GitHub drafts](#review-trials-in-github-drafts).
+
+### Grading limits
+
+Before a reviewer reads the proposed tree (see [Grading](#grading)), the worker rebuilds it from the pinned base and the patch and exports a bounded copy. It refuses the grade, and the grade closes `reviewer_unavailable`, when the base or the rebuilt tree has a submodule or an entry the export cannot write (an unsupported entry type, or a path that is not UTF-8 or has an empty, `.`, `..` or `.git` component, `.git` in any letter case), when the rebuilt tree has a symlink whose target is empty, absolute or not UTF-8, contains a NUL byte, has a `.git` component in any letter case, leads outside the tree when read as a plain path from the link's directory, or does not resolve to an existing path inside the tree (a dangling link or a link loop, for example), or when the base exceeds the file count, listing and content limits of a trial's [base commit check](#base-commit-check): 65,536 files and symlinks, a 4 MiB tree listing with directory records counted, or 512 MiB of file content counted per path. Grading does not apply that check's per-file, attribute or `.uzi/scratch` checks. It also refuses the grade when the rebuilt tree exceeds the allowances below. These are relative to the base:
+
+- Up to 8,192 paths that are not in the base.
+- A listing up to the base's listing plus 2 MiB, directory records included.
+- File content up to the base's file content plus 128 MiB.
+
+These limits are fixed and do not grow with the base:
+
+- Up to 4,096 bytes per symlink target, subject to the filesystem's limit.
+- A deadline of up to 120 seconds for each reconstruction and export. The binary-patch expansion check runs before this deadline is set. Symlink validation and cleanup can continue after it expires. The worker checks for expiry after symlink validation before returning the checkout for grading.
+
+Before the rebuild, the patch also goes through a binary-patch expansion check with a 128 MiB limit. A patch that check refuses closes the grade `artifact_mismatch` instead of `reviewer_unavailable`.
+
+A pairwise comparison applies the same limits to the tree of each proposal. The export writes up to the base's file content plus 128 MiB into the worker's data volume at a time: a pairwise comparison rebuilds its two trees one after the other and removes the first before it rebuilds the second.
+
+### Holdout limits
+
+The repository size limits above do not change the limits for staging a holdout's tree: the pinned base when you verify a holdout, or the trial's reconstructed tree when a trial is checked. Staging is bounded by:
+
+- 20,000 entries, directories included.
+- 256 MiB of staged content, overlay files included.
+- 272 MiB of Git objects read: file content plus tree and commit objects.
+- Staging must finish within the holdout's 120-second preparation time, which fetching the objects and the bundle also use.
+
+Staging also refuses a tree with a symlink or a submodule. Fetching the objects before staging has its own limits, separate from the staging limits above: a 128 MiB pack, 192 MiB of fetch response, 256 MiB for any one object, 272 MiB inflated in total and 20,000 pack objects. A tree over a limit, or with either entry, cannot run holdouts even when trials and grading accept it. A trial's holdout is then `ungradable` (`setup_failed`), and verification returns `base_setup_failed`.
+
 ## Use the Evals tab
 
-**Evals** under Work in the web app lists your evals, shows a running eval and creates and confirms drafts. The tab uses the same owner API as the CLI. The report view (grades, reviewer disagreement, per-arm counts, pairwise preferences, PR and CI evidence, holdout results, cost and timing, cleanup verification), the compare and weights view, and trial patch download are not in the tab yet. Use `uzi eval report`, `uzi eval compare`, `uzi eval weights set` and `uzi eval patch` for those.
+**Evals** under Work in the web app lists your evals, creates and confirms drafts, and shows progress and the finished report. The tab uses the same owner API as the CLI. Start a comparison and save shared weights from the list. [Compare from the web list](#compare-from-the-web-list)
 
-- **List and watch.** `/evals` shows repository, issue, status, revision, created time and any failure reason, 50 per page. `/evals/<id>` shows the frozen configuration (issue digest, base commit, candidates, reviewers, limits, estimated spend or "No estimate", publication, and "In-run cross-check: off for trials") and the trial rows with links to their runs. It refreshes every 5 seconds while the eval runs and stops when it finishes.
+- **List and watch.** `/evals` shows repository, issue, status, revision, created time and any failure reason, 50 per page. `/evals/<id>` shows the frozen configuration (issue digest, base commit, candidates, reviewers, limits, estimated spend or "No estimate", publication, and "In-run cross-check: off for trials") and the trial rows with links to their runs. The page checks for updates every 5 seconds while the eval runs.
 - **Cancel and delete.** Cancel a draft or an eval that is still running or grading. Delete a draft or a finished eval; deletion can be refused while holdout cleanup is pending.
 - **Create.** `/evals/new` creates a draft: repository and issue, candidates A and B (harness, model, effort, provider, trials), a required lead reviewer and an optional cross reviewer, a spend threshold, a base commit, and publication (Repository default, Local only or Draft PR). The same page edits the repository's publication policy: draft PRs on or off, and up to 16 expected checks. Turning draft PRs off also stops draft PRs for evals already confirmed on that repository.
 - **Review and confirm.** The draft page shows the server's admission summary, the publication disclosure and one consent per disclosed exposure (grading, the cross reviewer and pairwise grading, where they apply); the grading and pairwise statements use the CLI's wording. **Confirm revision N** is enabled only once the latest summary is shown and every consent is ticked for that revision. After a conflict (409) or a not-found answer, it waits for a fresh read of the draft before Confirm is enabled again.
 - **Holdouts.** On the draft, upload the manifest to attach a holdout, then verify it; verification follows the exact attempt. With holdouts disabled the controls show the reason. Owners cannot read the instance setting, so an attached draft shows as blocked once an operation (upload, verify or confirm) returns `holdouts_disabled`. An unattached draft confirms normally.
 - **Admin.** **Admin → Holdout images** (after Workers) lists, approves and removes approved holdout image digests (`sha256:` plus 64 lowercase hex digits). See [Hosted prerequisites](#hosted-prerequisites).
+
+### Read the web report
+
+Open a finished eval from **Work → Evals**. The detail page switches to the report when the eval completes, fails or is cancelled. Automatic refresh continues while publication, live-target CI checks or automatic publication cleanup are pending. Polling stops when the evidence settles or the remaining work requires owner action. The report refreshes when you return to the tab. Use **Refresh report** to check manually. If a request fails temporarily, the page keeps the last report visible while it retries.
+
+- **Grades and counts.** Read the lead grade and, when configured, the cross grade for each trial, including verdicts and reviewer disagreement. Open **Rubric and reviewer** for scores and evidence. Each candidate's summary uses the server's pass count and denominator and shows failed, pending, ungraded and excluded infrastructure trials separately. **All trials passed** appears when the report can assess every trial. [Grading](#grading)
+- **Pairwise preferences.** Read each reviewer's comparisons between trials with the same ordinal. The report shows preferences, ties, conflicting answers between the two orders and unavailable or one-sided pairs. Use the compared and requested counts to see how much pairwise evidence each reviewer returned. Pairwise results use model evidence. [Grading](#grading)
+- **Holdouts.** Read the private holdout outcome and reason alongside the model verdict and the joined verdict. For an eval with a holdout, the candidate counts use the joined verdict. [Read trial holdout results](#read-trial-holdout-results)
+- **Costs and timing.** Implementation and grading costs are shown separately. Read the cost label to distinguish recorded or API-equivalent amounts from unknown or unavailable costs. Compare queue, active and elapsed time separately. Active time includes usage-limit waits, and the report shows the wait count when available. Custom provider response time contributes to trial duration and depends on the endpoint's hardware.
+- **Publication and CI.** Check each trial's publication stage and reason. Where available, **CI on live target** shows the expected check's status and the evidence coordinates, including the published head and the target base at publication and at evidence collection. Skipped checks are ungraded, and CI evidence is separate from the trial verdict. The report omits draft PR links. [CI on live target](#ci-on-live-target)
+- **Cleanup.** If the report shows rename-cleanup coordinates, keep the forge connection and use those coordinates to clean up the exact ref in the original repository. Then choose **Verify cleanup**. Uzi reads the forge to confirm cleanup and clears the hold on success. [Verify draft cleanup](#verify-draft-cleanup)
+- **Patch download.** Choose **Download patch** in the trial row to fetch the patch on demand. The patch is available for up to 30 days after the eval finishes, subject to the 200 MiB patch-and-pack cap per owner. If the bytes have expired or been removed, the download reports that the patch is no longer available and the recorded size remains visible.
+
+### Compare from the web list
+
+1. Open **Work → Evals** and check the rows in the **Select** column. Use **Load more** to select across pages. The list keeps your selection as you load more, up to 50 evals.
+2. Choose **Compare selected evals** to compare the current selection by explicit ID. Expand **Selected eval IDs** to see what the request used. Under **Eligible evals and exclusions**, check which evals the server included and read its reasons for exclusions, such as a configuration mismatch or a superseded snapshot.
+3. Choose **Discover evals by fingerprint** when the comparison returns a configuration fingerprint. This searches for matching configurations across your evals, including pages you haven't loaded. If discovery exceeds its time budget or matches more than 50 evals, choose **Return to explicit IDs** to rerun your last explicit comparison. Use **Compare selected evals** whenever you want to run a new comparison with the currently checked rows.
+4. In **Model-review pass rates**, read each candidate's rate with its pass count, sample size and 95% Wilson interval. The individual report shows holdout and joined verdicts. Check the pending and ungraded counts, infrastructure failures, stopped trials and quality exclusions alongside the rates. In **Paired issue differences**, read the paired issue count, mean difference, 95% bootstrap interval and assessment for quality, metered cost and active time. An **Insufficient data** assessment can still show estimates. [Compare across evals](#compare-across-evals)
+5. Read **Descriptive trade-offs** and **Descriptive composite** alongside the candidate estimates. **Unknown cost** includes subscription or unreported usage. Under **Owner-wide comparison weights**, enter quality, cost and active time values and choose **Save weights**. The weights apply to all of your comparisons, including in the CLI. Saving refreshes the active comparison, whether it uses explicit IDs or a fingerprint. Use **Refresh comparison** to fetch it again. In the composite, compare **Saved weights** or **Default weights** with **Effective weights**, and check **Dropped terms** for inputs omitted because a candidate lacked a value. [Compare trade-offs and save weights](#compare-trade-offs-and-save-weights)
 
 ## Grading
 
@@ -44,7 +159,7 @@ New eval drafts require `--lead-reviewer <harness:model>`. The admission summary
 
 Use `--cross-reviewer <model>` to add a reviewer from the opposite harness. The cross reviewer is off by default, which you can also request with `--no-cross-reviewer`. Set the reviewer efforts with `--lead-reviewer-effort` and `--cross-reviewer-effort`. Use `--lead-reviewer-provider` or `--cross-reviewer-provider` to select an owner provider by name or ID. A reviewer on either engine can name an organization-funded provider you are granted. The reviewer configuration and any provider revision are frozen when the draft is created. See [Use an organization-funded provider](#use-an-organization-funded-provider).
 
-Each reviewer receives the same frozen task, rubric and patch after the trial ends and can read a bounded copy of the proposed tree. The report shows each reviewer's result separately and flags disagreement when verdicts differ or a scored criterion differs by at least two points. A shared resolved model is flagged where its identity can be established. The report shows rubric scores and evidence, pass counts, and grading spend separately. Infrastructure failures and completed trials without a conclusive verdict are excluded from the pass denominator. A pending grade remains pending while the eval runs. For an eval with a holdout, the per-eval pass counts use the joined rule below.
+Each reviewer receives the same frozen task, rubric and patch after the trial ends and can read a bounded copy of the proposed tree (see [Grading limits](#grading-limits)). The report shows each reviewer's result separately and flags disagreement when verdicts differ or a scored criterion differs by at least two points. A shared resolved model is flagged where its identity can be established. The report shows rubric scores and evidence, pass counts, and grading spend separately. Infrastructure failures and completed trials without a conclusive verdict are excluded from the pass denominator. A pending grade remains pending while the eval runs. For an eval with a holdout, the per-eval pass counts use the joined rule below.
 
 After single grades settle, each reviewer compares trials with the same ordinal in both orders. Pairwise eligibility and preferences use model grading evidence alone. The reviewer sees the frozen task and both diffs as proposals X and Y, with no repository tools or earlier grades. The report preserves each order's answer and folds the two answers into a candidate preference, tie, inconsistent result, or unknown. It reports `one_sided` with a reason when a trial is missing, the implementation failed, or a required model grade is unavailable. The requested pair count uses the larger candidate trial count. A 3-vs-1 eval therefore reports three requested pairs, two of them missing a trial. Pairwise reviewer spend contributes to the threshold.
 
@@ -153,7 +268,7 @@ The controller reads `evidence.json` from the `evidence-<pod-name>` ConfigMap in
 
 **Owner acceptance in #4815 is pending and unverified.** On the real hosted profile, the owner must verify effective CPU, memory, process and scratch limits, network and mount isolation, and teardown of the pod, volumes and join material after completion, cancellation and worker loss. Verify that a stale pod cannot fetch the bundle or submit a result, that a pre-seeded conventional JUnit path is ignored, and that mismatched XML and exit status yield `inconsistent_result`. The same Pod UID can survive a daemon restart. Force a daemon exit in the same Pod and verify how the producer supersedes the prior observation and how the controller proves process stop and volume removal before releasing custody.
 
-The staged tree is mounted read-only. The sandbox runs without network access, credentials or a Docker socket. The Kubernetes node, kernel, runtime, dedicated worker and daemon are trusted. The controller needs current evidence for the exact pod UID and digest, including the enforced outer cgroup envelope of at most one CPU, 2 GiB of memory and 128 processes. Shared overhead within that envelope counts toward the limits. A run has up to 180 seconds inside the sandbox, a 512 MiB scratch tmpfs and a 256 MiB staged tree.
+The staged tree is mounted read-only. The sandbox runs without network access, credentials or a Docker socket. The Kubernetes node, kernel, runtime, dedicated worker and daemon are trusted. The controller needs current evidence for the exact pod UID and digest, including the enforced outer cgroup envelope of at most one CPU, 2 GiB of memory and 128 processes. Shared overhead within that envelope counts toward the limits. A run has up to 180 seconds inside the sandbox, a 512 MiB scratch tmpfs and a 256 MiB staged tree (see [Holdout limits](#holdout-limits)).
 
 To roll back after enabling, disable `eval_holdouts_enabled` first. Keep the compatible V2 API, background consumers, controller, profile pins, cleanup permissions, evidence access and NetworkPolicy in place. Drain every pinned eval and holdout provision before downgrading any of those binaries. Let pinned evals settle or cancel them, reconcile outstanding creates and verify pod stop, volume removal and join-material teardown. The database downgrade also requires clearing retained pinned eval records, trial attempts and outcomes. An attached draft remains blocked after disablement. The chart retains the workload and evidence namespaces, cleanup permissions and isolation policy through Helm removal and Argo CD pruning. Remove retained objects explicitly after confirming the drain.
 
@@ -164,15 +279,15 @@ uzi eval compare <eval-id> <eval-id>
 uzi eval compare --fingerprint <fingerprint> --json
 ```
 
-The API accepts `GET /api/evals/compare?ids=<id>,<id>` or `GET /api/evals/compare?fingerprint=<fingerprint>`. Use one selector and compare up to 50 of your own evals. Comparison metrics use model grades and trial measurements. Holdout and joined verdicts are available in the individual eval report. The response includes the fingerprint and the reason for each excluded eval. If fingerprint discovery exceeds its time budget or finds more than 50 matches, choose explicit IDs.
+The API accepts `GET /api/evals/compare?ids=<id>,<id>` or `GET /api/evals/compare?fingerprint=<fingerprint>`. Use one selector. Supply 1–50 of your own eval IDs or reuse the 64-digit hexadecimal SHA-256 fingerprint returned by a comparison. The eval list has no fingerprint field. Comparison metrics use model grades and trial measurements. Holdout and joined verdicts are available in the individual eval report. Read `eval_ids` for the included evals and `excluded_evals` for each excluded ID and its reason. If fingerprint discovery exceeds its time budget or finds more than 50 matches, choose explicit IDs.
 
 The fingerprint matches configurations even when their candidate labels are swapped. It includes each candidate's frozen harness, provider ID and revision, effective model and effort, and native authentication mode. It also includes the frozen lead and cross reviewer configurations, provider revisions, effective endpoints and rubric version. The response exposes hashes for matching. Evals with two identical candidate fingerprints are excluded because the two sides cannot be matched by configuration.
 
 Repeated evals on the same repository and issue contribute one paired observation per metric. Trials from the same frozen issue digest and base commit are pooled. When several snapshots exist, the most recent snapshot with graded trials on both sides contributes to the comparison.
 
-A **95% Wilson interval** shows the uncertainty in each candidate's model-review pass rate, even with very few trials. Read it alongside the denominator and ungraded count. Infrastructure failures are listed separately. The individual pass-rate intervals are descriptive. The pass-rate difference shows `insufficient data` when fewer than three issues have evaluable trials on both sides. With more paired issues it shows `not assessed` because the comparison does not run a pass-rate difference test.
+A **95% Wilson interval** shows the uncertainty in each candidate's model-review pass rate, even with very few trials. Read it alongside the denominator and ungraded count. Infrastructure failures are listed separately. The individual pass-rate intervals are descriptive. The pass-rate difference shows `insufficient data` when fewer than three issues have evaluable trials on both sides. At three or more paired issues it shows `not assessed`.
 
-A **95% bootstrap interval** shows the uncertainty in a paired difference in lead-reviewer quality, metered cost, or active time. A cost pair excludes issues where either candidate has subscription or unreported cost among its eligible trials. Infrastructure failures are excluded from the cost calculation. The comparison repeatedly resamples whole issues so each draw keeps the two candidates together. The random seed is fixed by the selected eval IDs. A metric shows `insufficient data` when fewer than three issues pair or its interval includes zero. A single eval with two passes out of three versus three out of three shows both rates and `insufficient data` for the difference.
+A **95% bootstrap interval** shows the uncertainty in a paired difference in lead-reviewer quality, metered cost, or active time. The mean difference subtracts the second candidate in the response from the first. A cost pair excludes issues where either candidate has subscription or unreported cost among its eligible trials. Infrastructure failures are excluded from the cost calculation. The comparison repeatedly resamples whole issues so each draw keeps the two candidates together. The random seed is fixed by the included eval IDs. A metric shows `insufficient data` when fewer than three issues pair or its interval includes zero. If the interval excludes zero, the metric has status `separated` and names the `better_candidate` for that metric. A single eval with two passes out of three versus three out of three shows both rates and `insufficient data` for the difference. The API can return `null` for unavailable rates, means, intervals and estimates.
 
 ## Compare trade-offs and save weights
 
@@ -183,9 +298,9 @@ uzi eval weights set --quality 60 --cost 25 --active-time 15
 uzi eval compare <eval-id> --json
 ```
 
-The three weights are shared across your comparisons and default to equal. Use values from 0 through 100 in increments of 0.01 and give at least one term positive weight. The API accepts `PUT /api/evals/weights` with JSON such as `{"quality":60,"cost":25,"active_time":15}`. Saving requires a user-scoped CLI token or a browser session with CSRF protection. The comparison response includes the saved or default weights and the weights actually applied.
+The three weights are shared across your comparisons and default to 100 each. Use values from 0 through 100 in increments of 0.01 and give at least one term positive weight. The API accepts `PUT /api/evals/weights` with JSON such as `{"quality":60,"cost":25,"active_time":15}`. Saving requires a user-scoped CLI token or a browser session with CSRF protection. The save returns HTTP 204 with no body. Read the comparison again to see `composite.weight_source` (`default` or `saved`), `weights`, `effective_weights` (fractions applied to this comparison) and `dropped_terms`.
 
-The composite maps quality from its 1–5 rubric to 0–1 as `(score - 1) / 4`. Cost and active time use `best / value`. A genuine best value of zero gives zero-valued candidates 1 and positive-valued candidates 0 on that term. If either candidate lacks a value, the comparison names the omitted term and redistributes its weight among available terms in proportion to their saved weights. The composite is unavailable when no positive weight remains.
+The composite maps quality from its 1–5 rubric to 0–1 as `(score - 1) / 4`. Cost and active time use `best / value`. A genuine best value of zero gives zero-valued candidates 1 and positive-valued candidates 0 on that term. If either candidate lacks a value, the comparison names the omitted term and redistributes its weight among available terms in proportion to their configured weights. The composite is unavailable when no positive weight remains.
 
 ## Review trials in GitHub drafts
 

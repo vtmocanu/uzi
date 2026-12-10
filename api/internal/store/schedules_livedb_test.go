@@ -916,7 +916,13 @@ func recentFireWriters() []recentFireWriter {
 				return sc.ID
 			},
 			write: func(ctx context.Context, q *store.Queries, id uuid.UUID, lastFire []byte) error {
-				n, err := q.RecordScheduleHeldFire(ctx, store.RecordScheduleHeldFireParams{ID: id, LastFire: lastFire})
+				sched, err := q.GetRunSchedule(ctx, id)
+				if err != nil {
+					return err
+				}
+				n, err := q.RecordScheduleHeldFire(ctx, store.RecordScheduleHeldFireParams{
+					ID: id, LastFire: lastFire, FireEpoch: sched.FireEpoch, DispatchRevision: sched.DispatchRevision, ExpectedNextFireAt: sched.NextFireAt,
+				})
 				if err == nil && n != 1 {
 					return fmt.Errorf("RecordScheduleHeldFire affected %d rows, want 1", n)
 				}

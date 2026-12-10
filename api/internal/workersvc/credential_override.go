@@ -123,7 +123,11 @@ var ErrCredentialDisabled = errors.New("credential is disabled; enable it in Set
 // credential_disabled skip) for a disabled pin, and nil otherwise; a pin whose credential was
 // deleted keeps today's behaviour (the FK nulled it, so it inherits).
 func checkStoredOverrideEnabled(ctx context.Context, q credentialSecretMetaReader, userID uuid.UUID, o *CredentialOverride) error {
-	if o != nil {
+	return checkStoredOverride(ctx, q, userID, o, true)
+}
+
+func checkStoredOverride(ctx context.Context, q credentialSecretMetaReader, userID uuid.UUID, o *CredentialOverride, refuseProvider bool) error {
+	if refuseProvider && o != nil {
 		// PRD #4320 D8: a stored override (a schedule's) never rides a provider-sourced owner's run.
 		if err := refuseOverrideForProviderOwner(ctx, q, userID); err != nil {
 			return err
@@ -149,7 +153,14 @@ func checkStoredOverrideEnabled(ctx context.Context, q credentialSecretMetaReade
 // CheckStoredCredentialOverrideEnabled strictly checks a stored schedule override,
 // preserving lookup errors so the scheduler can retry an unreadable pin.
 func (s *Service) CheckStoredCredentialOverrideEnabled(ctx context.Context, userID uuid.UUID, o *CredentialOverride) error {
-	return checkStoredOverrideEnabled(ctx, s.q, userID, o)
+	return s.CheckStoredScheduleCredentialOverride(ctx, userID, o, false)
+}
+
+// CheckStoredScheduleCredentialOverride preserves lookup errors when checking a
+// stored pin. Vendor-only schedules use the vendor ladder even for owners who
+// selected an account-level model provider.
+func (s *Service) CheckStoredScheduleCredentialOverride(ctx context.Context, userID uuid.UUID, o *CredentialOverride, vendorOnly bool) error {
+	return checkStoredOverride(ctx, s.q, userID, o, !vendorOnly)
 }
 
 // ScheduleCredentialDisabled is the scheduler's read-only pre-fire check of a schedule's stored
@@ -159,13 +170,20 @@ func (s *Service) CheckStoredCredentialOverrideEnabled(ctx context.Context, user
 // error, or any other harness refusal, also answers nil: the fire's own in-transaction checks
 // still decide those, so this check never refuses on a fact it could not read.
 func (s *Service) ScheduleCredentialDisabled(ctx context.Context, userID uuid.UUID, o *CredentialOverride, explicit *Harness) error {
-	if err := checkStoredOverrideEnabled(ctx, s.q, userID, o); errors.Is(err, ErrCredentialDisabled) {
+	return s.ScheduleCredentialDisabledForChoice(ctx, userID, o, explicit, false)
+}
+
+// ScheduleCredentialDisabledForChoice checks for a disabled stored credential
+// before fire, using vendor-only harness resolution for a vendor-only schedule.
+func (s *Service) ScheduleCredentialDisabledForChoice(ctx context.Context, userID uuid.UUID, o *CredentialOverride, explicit *Harness, vendorOnly bool) error {
+	if err := s.CheckStoredScheduleCredentialOverride(ctx, userID, o, vendorOnly); errors.Is(err, ErrCredentialDisabled) {
 		return err
 	}
-	if explicit == nil {
+	q, ok := s.harnessStore()
+	if explicit == nil || !ok {
 		return nil
 	}
-	if _, err := s.resolveRunHarness(ctx, userID, explicit); errors.Is(err, errHarnessCredentialDisabled) || errors.Is(err, errCodexPoolUnavailable) {
+	if _, err := s.resolveRunHarnessMode(ctx, userID, explicit, q, vendorOnly); errors.Is(err, errHarnessCredentialDisabled) || errors.Is(err, errCodexPoolUnavailable) {
 		return err
 	}
 	return nil
@@ -191,6 +209,12 @@ func (s *Service) ResolveCredentialOverrideOn(ctx context.Context, q *store.Quer
 	return validateCredentialOverrideOn(ctx, q, userID, kind, harness, mode, secretID)
 }
 
+// ResolveVendorScheduleCredentialOverrideOn validates a schedule override on q
+// while bypassing the account provider source for a vendor-only choice.
+func (s *Service) ResolveVendorScheduleCredentialOverrideOn(ctx context.Context, q *store.Queries, userID uuid.UUID, kind, harness, mode string, secretID *uuid.UUID) (*CredentialOverride, error) {
+	return validateCredentialOverrideCore(ctx, q, userID, kind, harness, mode, secretID, false)
+}
+
 // validateCredentialOverride is the pool-bound entry to the validator every Anthropic override
 // write runs through, validateCredentialOverrideOn (PRD #1247 M1) — at run create (which
 // calls validateCredentialOverrideOn directly on its transaction, issue #1626), run approve
@@ -210,6 +234,11 @@ func (s *Service) ResolveCredentialOverrideOn(ctx context.Context, q *store.Quer
 // a pinned request, the only mode that names a credential.
 func (s *Service) validateCredentialOverride(ctx context.Context, userID uuid.UUID, kind, harness, mode string, secretID *uuid.UUID) (*CredentialOverride, error) {
 	return validateCredentialOverrideOn(ctx, s.q, userID, kind, harness, mode, secretID)
+}
+
+// ResolveVendorIssueCredentialOverride validates a vendor-only issue preview's override.
+func (s *Service) ResolveVendorIssueCredentialOverride(ctx context.Context, userID uuid.UUID, harness Harness, mode string, secretID *uuid.UUID) (*CredentialOverride, error) {
+	return validateCredentialOverrideCore(ctx, s.q, userID, runkind.Issue, string(harness), mode, secretID, false)
 }
 
 // validateRunSwitchOverride is the live-switch validation of SetRunCredential: the same validator

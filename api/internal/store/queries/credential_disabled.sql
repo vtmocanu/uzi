@@ -574,4 +574,5 @@ SET last_fire = @last_fire,
       THEN jsonb_path_query_array(jsonb_build_array(@last_fire::jsonb) || recent_fires, '$[0 to 9]')
       ELSE recent_fires END,
     updated_at = now()
-WHERE id = @id AND timing = 'once' AND status = 'active' AND fire_epoch = @fire_epoch;
+WHERE id = @id AND timing = 'once' AND status = 'active' AND fire_epoch = @fire_epoch AND dispatch_revision = @dispatch_revision
+  AND next_fire_at = sqlc.narg('expected_next_fire_at') AND enabled AND status = 'active';

@@ -29,6 +29,8 @@ type harnessCreationOrigin struct {
 	Explicit          *Harness
 	Model             *string
 	AnthropicOverride bool
+	ScheduledIssue    bool
+	ProviderChoice    issueProviderChoice
 	// InheritFrom is the source run of a SUCCESSOR (mr_rework, task child, chat continuation; PRD
 	// #4320). A provider-bound source gives a provider-bound successor with the binding copied
 	// verbatim and the owner's current source never read; a vendor source gives a vendor successor
@@ -280,7 +282,7 @@ func (s *Service) evaluateCreationOverflow(ctx context.Context, q *store.Queries
 	res.Decision = d
 	if automaticHarnessEligible(res, explicit, origin, p) {
 		// The overflow toggle is irrelevant here: an unset default has no preferred harness.
-		return s.evaluateAutomaticHarness(ctx, q, userID, res)
+		return s.evaluateAutomaticHarness(ctx, q, userID, res, origin.ProviderChoice.vendorOnly())
 	}
 	if res.ClaudeSourceSet || res.CodexSourceSet {
 		// A set provider source (usable or not, PRD #4320 D13): unknown provider usage is
@@ -302,7 +304,7 @@ func (s *Service) evaluateCreationOverflow(ctx context.Context, q *store.Queries
 	if res.Harness == HarnessClaude {
 		otherHarness = HarnessCodex
 	}
-	other, err := s.resolveRunHarnessQ(ctx, userID, &otherHarness, q)
+	other, err := s.resolveRunHarnessMode(ctx, userID, &otherHarness, q, origin.ProviderChoice.vendorOnly())
 	if err != nil {
 		if errors.Is(err, errNoCredentialForHarness) || errors.Is(err, errNoUsableCredential) || errors.Is(err, errCodexPoolUnavailable) {
 			d.Reason = harnessReasonExcluded

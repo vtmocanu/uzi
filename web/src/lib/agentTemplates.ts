@@ -162,8 +162,8 @@ export const MAX_MODEL_LEN = 100;
 // fields, which the server does not reject Cf on. The value is trimmed first,
 // exactly as the server does, so a stray trailing space does not warn on
 // something the server would accept. "" means clean.
-export function modelFieldWarning(model: string): string {
-  const m = model.trim();
+export function modelFieldWarning(model: string, trimModel = (value: string) => value.trim()): string {
+  const m = trimModel(model);
   if (m === "") return "";
   if (m.length > MAX_MODEL_LEN) {
     return `Model is too long (max ${MAX_MODEL_LEN} characters); use a shorter alias or model ID.`;

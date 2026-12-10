@@ -263,6 +263,13 @@ function validate(engine: ProviderDTO["engine"], auth: ProviderDTO["auth_style"]
   }
 }
 
+export function mockIssueProviderCandidates(harness?: string | null, model?: string | null, tokenOverride = false) {
+  if (tokenOverride) return [];
+  return providers.filter((p) => !p.retired && p.has_key && p.key_enabled &&
+    (!harness || harness === p.engine) &&
+    (!model || Object.prototype.hasOwnProperty.call(p.model_map, model) || (p.engine === "codex" && Boolean(p.model_map.default))));
+}
+
 export const providersApi = {
   listProviders: async () => {
     requireSession();

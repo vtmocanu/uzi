@@ -63,9 +63,14 @@ import { maskRepoPath } from "../lib/demoMask";
 import { LockIcon } from "./icons";
 import { XIcon, TrashIcon, CopyIcon } from "./icons";
 import { ModelSelect } from "./ModelSelect";
-import { SchedulePreview } from "./SchedulePreview";
-import { schedulePreviewRequest } from "../lib/schedulePreview";
+import { SchedulePreviewPanel } from "./SchedulePreview";
+import type { StartPreviewProvider } from "../lib/apiTypes";
+import { schedulePreviewRequest, scheduleProviderLabel } from "../lib/schedulePreview";
+import { supportsScheduleProvider } from "../lib/scheduleProvider";
+import { useSchedulePreview } from "../lib/useSchedulePreview";
+import { providerOptionLabel } from "../lib/providerOptionLabel";
 import { modelFieldWarning } from "../lib/agentTemplates";
+import { trimProductText } from "../lib/productText";
 import { browserTimezone } from "../lib/timezone";
 import {
   cronFromPreset,
@@ -237,9 +242,13 @@ export function ScheduleModal({
     pinned?.repoId ? [pinned.repoId] : [],
   );
 
-  const [target, setTarget] = useState<ScheduleTarget>(
-    editing?.target ?? (pinned ? "issue" : "issue"),
-  );
+  const [target, setTarget] = useState<ScheduleTarget>(editing?.target ?? "issue");
+  const savedProvider = editing?.provider ?? null;
+  const [provider, setProvider] = useState(savedProvider);
+  const [pickedProvider, setPickedProvider] = useState<StartPreviewProvider>();
+  const providerSupported = supportsScheduleProvider(target);
+  const providerPatch = providerSupported && provider !== savedProvider ? provider : undefined;
+  const mustClearProviderFirst = !providerSupported && savedProvider !== null;
   const [issueIid, setIssueIid] = useState<string>(
     editing?.issue_iid != null
       ? String(editing.issue_iid)
@@ -260,7 +269,11 @@ export function ScheduleModal({
     presetFromCron(initialCron || cronFromPreset(DEFAULT_PRESET_STATE)),
   );
 
-  const [runAtLocal, setRunAtLocal] = useState<string>(toLocalInput(editing?.run_at ?? null));
+  const initialRunAtLocal = toLocalInput(editing?.run_at ?? null);
+  const [runAtLocal, setRunAtLocal] = useState(initialRunAtLocal);
+  // The minute-resolution picker cannot represent seconds in the stored instant.
+  const keepRunAt = editing?.timing === "once" && runAtLocal === initialRunAtLocal;
+  const runAtISO = keepRunAt ? editing.run_at : fromLocalInput(runAtLocal);
   const [timezone, setTimezone] = useState<string>(
     editing?.timezone ?? browserTimezone(),
   );
@@ -361,7 +374,8 @@ export function ScheduleModal({
   // Applies to ALL targets (unlike guidance). Injection-suspect custom IDs are gated
   // below (modelWarning) mirroring the server's ValidateModel reject.
   const [model, setModel] = useState<string>(editing?.model ?? "");
-  const modelWarning = modelFieldWarning(model);
+  const modelWarning = modelFieldWarning(model, trimProductText);
+  const modelPin = trimProductText(model) || null;
   // PRD #1247 M6/M7: per-schedule Anthropic credential override. Seeded from the stored
   // read-side override ({mode,label}); a pinned label is resolved to an id once the token
   // list loads. `credentialTouched` gates the omit-vs-send decision: an UNTOUCHED picker
@@ -452,11 +466,11 @@ export function ScheduleModal({
     setHarnessSel(sel);
   }, []);
   const harnessPatch = () => scheduleHarnessPatch(harnessSel, harnessTouched);
-  // D2: the picker appears only when the caller has a usable credential for BOTH
-  // harnesses — a single-harness user never sees a redundant picker.
+  // A saved harness pin stays editable so it can be cleared if it limits provider choices.
   const claudeUsableForHarness = hasAnthropicToken(allSecrets);
   const codexUsableForHarness = isCodexUsable(allSecrets, ownerCodexMode);
-  const showHarnessPicker = bothHarnessesUsable(claudeUsableForHarness, codexUsableForHarness);
+  const showHarnessPicker = bothHarnessesUsable(claudeUsableForHarness, codexUsableForHarness) ||
+    (providerSupported && editing?.harness != null);
   // Fix 2 (M4a review): gate the Anthropic TokenPicker on the EFFECTIVE harness, not the
   // raw `harnessSel` — a Codex-only owner never sees the harness picker above
   // (showHarnessPicker is false), so `harnessSel` stays "inherit" even though every run
@@ -472,7 +486,7 @@ export function ScheduleModal({
   );
   // The harness the model picker's vocabulary and Default label follow; undefined when
   // the effective harness is not resolvable at edit time (inherit, resolved at fire time).
-  const scheduleModelHarness: Harness | undefined = scheduleStartsOnCodex
+  const inheritedModelHarness: Harness | undefined = scheduleStartsOnCodex
     ? "codex"
     : harnessSel === "inherit"
       ? undefined
@@ -500,6 +514,46 @@ export function ScheduleModal({
   const [overrideSubagentModel, setOverrideSubagentModel] = useState<boolean>(
     editing?.override_subagent_model ?? false,
   );
+
+  const issueNumber = Number(issueIid);
+  const validIssueNumber = Number.isSafeInteger(issueNumber) && issueNumber > 0;
+  // Issue-target edits stay on the stored repo, even after a repoint on another target.
+  const effectiveRepoId = editing && target === "issue" ? editing.repo_id : repoId;
+  const contextRepoIds = editing ? [effectiveRepoId] : selectedRepoIds;
+  const hasProviderContext = providerSupported && !!contextRepoIds[0] &&
+    (target !== "issue" || validIssueNumber);
+  const previewRequest = mustClearProviderFirst || (!hasProviderContext && providerSupported && provider !== null)
+    ? null
+    : schedulePreviewRequest({
+      scheduleId: editing?.id,
+      target,
+      repoId: hasProviderContext ? contextRepoIds[0] : undefined,
+      issueIid: hasProviderContext && target === "issue" ? issueNumber : undefined,
+      providerPatch,
+      harnessPatch: harnessPatch(),
+      credentialPatch: credentialOverridePatch(),
+      model,
+      overrideSubagentModel,
+    });
+  const executionPreview = useSchedulePreview(previewRequest, {
+    debounceMs: 250,
+    otherRepoIds: hasProviderContext ? contextRepoIds.slice(1) : undefined,
+  });
+  const candidates = hasProviderContext
+    ? executionPreview.providerCandidates?.filter(({ engine }) => engine === "claude" || engine === "codex")
+    : undefined;
+  const namedProvider = providerSupported && provider !== null && provider !== "none" ? provider : null;
+  const candidate = candidates?.find(({ id }) => id === namedProvider);
+  const namedEngine = candidate?.engine ?? (pickedProvider?.id === namedProvider ? pickedProvider.engine : undefined);
+  const scheduleModelHarness = namedEngine === "claude" || namedEngine === "codex" ? namedEngine : inheritedModelHarness;
+  const providerUnavailable = namedProvider !== null && !candidate;
+  const checkingProviders = hasProviderContext && executionPreview.status === "loading";
+  const changeProvider = (choice: string) => {
+    const picked = candidates?.find(({ id }) => id === choice);
+    if (choice && choice !== "none" && !picked) return;
+    setProvider(choice || null);
+    setPickedProvider(picked);
+  };
 
   const [fires, setFires] = useState<string[]>(editing?.next_fires ?? []);
   const [previewError, setPreviewError] = useState(false);
@@ -611,7 +665,6 @@ export function ScheduleModal({
   const debounceRef = useRef<number | undefined>(undefined);
   useEffect(() => {
     window.clearTimeout(debounceRef.current);
-    const runAtISO = fromLocalInput(runAtLocal);
     // Nothing to preview until the timing's key field is present.
     if (timing === "recurring" && cron.trim() === "") {
       setFires([]);
@@ -642,7 +695,7 @@ export function ScheduleModal({
         });
     }, 400);
     return () => window.clearTimeout(debounceRef.current);
-  }, [timing, cron, runAtLocal, timezone]);
+  }, [timing, cron, runAtISO, timezone]);
 
   // Display-only (header line + SweepLabelWarn's repoPath, both pure display), so mask
   // here; no consumer uses it as a key/value/selection/dirty-check input.
@@ -672,12 +725,15 @@ export function ScheduleModal({
   );
 
   const canSubmit = (): boolean => {
+    if (mustClearProviderFirst) return false;
+    if (providerPatch !== undefined && providerUnavailable) return false;
+    if (providerOnlyEdit) return true;
     if (isDefault && target === "sweep" && catalogEntry === null) return false;
     if (capacityOn && !(Number.isInteger(capacityLimit) && Number.isInteger(capacityRoom) &&
       capacityRoom !== null && capacityLimit !== null && capacityRoom >= 1 &&
       capacityRoom <= capacityLimit && capacityLimit <= 50)) return false;
     // Edit repoints one repo; create fans out over the multi-select (≥1 required).
-    if (isEdit ? !repoId : selectedRepoIds.length === 0) return false;
+    if (isEdit ? !effectiveRepoId : selectedRepoIds.length === 0) return false;
     // A catalog default is always recurring: only its cron and model gate submit; the
     // catalog-owned target fields are read-only and always valid.
     if (target === "ci_watch" && (ciWorkflows.error !== "" || ciArtifacts.error !== "")) return false;
@@ -688,7 +744,7 @@ export function ScheduleModal({
         return false;
       return true;
     }
-    if (target === "issue" && !(Number(issueIid) > 0)) return false;
+    if (target === "issue" && !validIssueNumber) return false;
     if (target === "prompt" && prompt.trim() === "") return false;
     // ci_watch's prompt is optional (the server defaults it); its workflow list was
     // checked above.
@@ -697,7 +753,7 @@ export function ScheduleModal({
     if (target === "sweep" && maxIssues != null && !(Number.isInteger(maxIssues) && maxIssues > 0 && maxIssues <= 10000))
       return false;
     if (timing === "recurring" && cron.trim() === "") return false;
-    if (timing === "once" && !fromLocalInput(runAtLocal)) return false;
+    if (timing === "once" && !runAtISO) return false;
     // An injection-suspect custom model ID blocks the form (mirrors ValidateModel).
     if (modelWarning !== "") return false;
     return true;
@@ -731,7 +787,8 @@ export function ScheduleModal({
     remove_label_on_dispatch: removalPatch(),
     capacity_limit: capacityOn ? capacityLimit : null,
     capacity_room_needed: capacityOn ? capacityRoom : null,
-    model: model.trim() === "" ? null : model,
+    // Catalog PATCH treats null as omission. An empty string clears an existing pin.
+    model: modelPin ?? (editing?.model ? "" : null),
     // PRD #929 M1: output mode on the prompt target only; explicit null clears to the
     // catalog default. Omitted (undefined) on non-prompt so the server never sees a stray field.
     output_mode:
@@ -784,7 +841,7 @@ export function ScheduleModal({
     ci_artifacts: artifactsPatch(),
     timing,
     cron_expr: timing === "recurring" ? cron.trim() : undefined,
-    run_at: timing === "once" ? fromLocalInput(runAtLocal) : undefined,
+    ...(timing === "once" && !keepRunAt ? { run_at: runAtISO } : {}),
     timezone,
     // A self_improve run is always auto-approved (the server forces auto_approve=true on
     // every path), so omit it here rather than send a client-chosen value the server ignores.
@@ -795,7 +852,7 @@ export function ScheduleModal({
     mr_rework_enabled: mrRework,
     // Model override on EVERY target (all-targets field, unlike guidance); an empty
     // control sends explicit null to clear-to-inherit (replace-semantics).
-    model: model.trim() === "" ? null : model,
+    model: modelPin,
     // PRD #929 M1: output mode on the prompt target only; explicit null clears to the
     // catalog default. Omitted (undefined) on non-prompt so the server never sees a stray field.
     output_mode:
@@ -821,6 +878,19 @@ export function ScheduleModal({
     repo_id: isEdit && target !== "issue" ? repoId : undefined,
   });
 
+  const configInput = isDefault ? buildDefaultInput() : buildInput();
+  // Compare the fields this target would send. On default sweeps the catalog loads
+  // asynchronously, so compare the removal and capacity controls independently of
+  // whether the catalog has enabled their fields in the payload yet.
+  const otherFields = JSON.stringify(isDefault && target === "sweep" ? {
+    ...configInput,
+    remove_label_on_dispatch: removeLabel,
+    capacity_limit: capacityLimit,
+    capacity_room_needed: capacityRoom,
+  } : configInput);
+  const [initialOtherFields] = useState(otherFields);
+  const providerOnlyEdit = isEdit && providerPatch !== undefined && otherFields === initialOtherFields;
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canSubmit()) return;
@@ -828,7 +898,13 @@ export function ScheduleModal({
     setSaving(true);
     try {
       if (editing) {
-        await api.updateSchedule(editing.id, isDefault ? buildDefaultInput() : buildInput());
+        const input = providerOnlyEdit
+          ? { provider: providerPatch }
+          : {
+            ...configInput,
+            ...(providerPatch !== undefined ? { provider: providerPatch } : {}),
+          };
+        await api.updateSchedule(editing.id, input);
         onSaved();
       } else {
         await createFanOut();
@@ -849,7 +925,10 @@ export function ScheduleModal({
   // the modal stays open with a "created N of M, K failed" message.
   const createFanOut = async () => {
     const repoIds = selectedRepoIds;
-    const base = buildInput();
+    const base = {
+      ...configInput,
+      ...(providerPatch !== undefined ? { provider: providerPatch } : {}),
+    };
     if (repoIds.length === 1) {
       await api.createSchedule(repoIds[0], base);
       onSaved();
@@ -1028,6 +1107,9 @@ export function ScheduleModal({
         {/* Body */}
         <div className="max-h-[70vh] space-y-5 overflow-y-auto px-5 py-5">
           {error && <Alert message={error} />}
+          {mustClearProviderFirst && (
+            <Alert tone="warning" message="Switch back to Issue or Label sweep, select Account default for Provider, and save before changing to this target." />
+          )}
 
           {/* Repo picker (non-pinned). Edit mode is a single repoint <Select> (PRD #344),
               except for an issue target which is repo-relative and cannot move. Create mode
@@ -1049,13 +1131,13 @@ export function ScheduleModal({
                 <Field label="Repo" htmlFor="sched-repo">
                   <Select
                     id="sched-repo"
-                    value={repoId}
+                    value={effectiveRepoId}
                     onChange={(e) => setRepoId(e.target.value)}
                     disabled={target === "issue"}
                   >
-                    {repos.length === 0 && !repoId && <option value="">No repos available</option>}
-                    {repoId && !repos.some((r) => r.id === repoId) && (
-                      <option value={repoId}>{editing?.repo_path ? maskRepoPath(editing.repo_path, demo) : repoId}</option>
+                    {repos.length === 0 && !effectiveRepoId && <option value="">No repos available</option>}
+                    {effectiveRepoId && !repos.some((r) => r.id === effectiveRepoId) && (
+                      <option value={effectiveRepoId}>{editing?.repo_path ? maskRepoPath(editing.repo_path, demo) : effectiveRepoId}</option>
                     )}
                     {repos.map((r) => (
                       <option key={r.id} value={r.id}>
@@ -1424,8 +1506,7 @@ export function ScheduleModal({
             </div>
           </details>
 
-          {/* Where it runs: harness, model and token read as one group so the Default
-              options and their help can be read together. Payloads are unchanged. */}
+          {/* Keep provider, harness, model and token together so their defaults can be read in context. */}
           <fieldset className="space-y-3 rounded-xl border border-edge p-4">
             <legend className="px-1.5 text-[13px] font-semibold">Where it runs: harness, model &amp; token</legend>
             <p className="text-[11px] text-faint">
@@ -1433,12 +1514,42 @@ export function ScheduleModal({
               A model pin is fixed when it fires; Default is read when a worker picks the run up.
             </p>
 
-            {/* PRD #1429 M4a: per-schedule harness pin, shown ONLY when the caller has a
-                usable credential for BOTH harnesses (D2) — a single-harness user never
-                sees a redundant picker. Placed ahead of Model: the model vocabulary below
-                is scoped to whichever harness is picked here. Allowed on every target
-                including self_improve — a pin is a selection, not a per-run credential
-                override. */}
+            {providerSupported && (
+              <Field label="Provider" htmlFor="sched-provider">
+                <Select
+                  id="sched-provider"
+                  value={provider ?? ""}
+                  aria-describedby="sched-provider-help"
+                  onChange={(e) => changeProvider(e.target.value)}
+                >
+                  <option value="">Account default</option>
+                  <option value="none">{scheduleProviderLabel("none")}</option>
+                  {candidates?.map((provider) => (
+                    <option key={provider.id} value={provider.id}>
+                      {providerOptionLabel(provider, candidates)}
+                    </option>
+                  ))}
+                  {namedProvider && providerUnavailable && (
+                    <option value={namedProvider} disabled>
+                      {scheduleProviderLabel(namedProvider, namedProvider === savedProvider ? editing?.provider_name : pickedProvider?.name)}
+                      {checkingProviders ? " (checking…)" : " (unavailable)"}
+                    </option>
+                  )}
+                </Select>
+                <p id="sched-provider-help" className="mt-1 text-[11px] text-faint">
+                  {target === "sweep" && "Harness labels are checked on each issue when the sweep fires. "}
+                  {!hasProviderContext
+                    ? target === "issue" ? "Choose a repo and enter an issue number to find named providers." : "Choose a repo to find named providers."
+                    : checkingProviders
+                      ? "Checking available providers…"
+                      : candidates === undefined
+                        ? "Could not check named providers."
+                        : candidates.length === 0 && "No named providers are available for this draft."}
+                </p>
+              </Field>
+            )}
+
+            {/* The harness picker also lets an editor clear any stored pin. */}
             {showHarnessPicker && (
               <Field label="Harness (optional)" htmlFor="sched-harness">
                 <HarnessPicker
@@ -1462,7 +1573,7 @@ export function ScheduleModal({
                 value={model}
                 onChange={setModel}
                 harness={scheduleModelHarness}
-                defaultLabel={modelDefaultLabel(execLabels)}
+                defaultLabel={namedProvider ? "Default" : modelDefaultLabel(execLabels)}
               />
               <p className="mt-1 text-[11px] text-faint">
                 A pin is fixed when the schedule fires; Default is read when a worker picks the run up.
@@ -1485,7 +1596,9 @@ export function ScheduleModal({
                 Run defaults → Token the judge spends) and your Codex credential on Codex. No
                 per-schedule override.
               </p>
-            ) : scheduleStartsOnCodex ? (
+            ) : namedProvider && credentialSel.mode === "inherit" ? (
+              <p className="text-[11px] text-faint">A named provider uses its own key.</p>
+            ) : scheduleStartsOnCodex && !(providerSupported && credentialSel.mode !== "inherit") ? (
               <p className="text-[11px] text-faint">
                 This schedule fires on Codex — it spends a Codex credential, not an Anthropic
                 token.
@@ -1525,20 +1638,7 @@ export function ScheduleModal({
               </span>
             </div>
 
-            {/* Issue #3260: read-only prediction of what a fire would resolve to. The request is
-                rebuilt every render (it reads the modal's closures); useSchedulePreview dedups by
-                key. It never feeds submit or canSubmit. */}
-            <SchedulePreview
-              request={schedulePreviewRequest({
-                scheduleId: editing?.id,
-                target,
-                harnessPatch: harnessPatch(),
-                credentialPatch: credentialOverridePatch(),
-                model,
-                overrideSubagentModel,
-              })}
-              bothUsable={showHarnessPicker}
-            />
+            <SchedulePreviewPanel result={executionPreview} bothUsable={showHarnessPicker} />
           </fieldset>
 
           {/* Options */}

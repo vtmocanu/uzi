@@ -276,6 +276,7 @@ func (s *Service) createMRReworkRun(ctx context.Context, userID, repoID uuid.UUI
 				ModelProviderKeyMode:     bindingOf(resolved).KeyMode,
 				ModelProviderKeySecretID: bindingOf(resolved).KeySecret,
 				ModelProviderKeyRev:      bindingOf(resolved).KeyRev,
+				ProviderChoice:           resolved.ProviderChoice,
 			})
 			if err != nil || advance == nil {
 				return run, err
@@ -328,6 +329,7 @@ func (s *Service) createMRReworkRun(ctx context.Context, userID, repoID uuid.UUI
 			ModelProviderKeyMode:     bindingOf(resolved).KeyMode,
 			ModelProviderKeySecretID: bindingOf(resolved).KeySecret,
 			ModelProviderKeyRev:      bindingOf(resolved).KeyRev,
+			ProviderChoice:           resolved.ProviderChoice,
 		})
 	}, harnessCreationOrigin{InheritFrom: &sourceRun, ConsumerGateRepo: gate})
 	if err != nil {

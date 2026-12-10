@@ -1,4 +1,7 @@
 import { EVAL_ARTIFACT_LIMIT, type EvalArtifact, type EvalPublicationScanInputs } from "./eval-trial.js";
+import {
+  EVAL_BASE_CEILINGS, EVAL_FILE_BUFFER_LIMIT, type EvalBaseAdmission, type EvalBaseCeilings, type EvalBaseVerdict,
+} from "./eval-base-bounds.js";
 import type { PodEpochReclaimScope } from "../templates/pod-epoch-init.cjs";
 import { countPartialCause, mergePartialCauses, type PartialCause, type PartialCauses } from "./pod-epoch-partial-causes.js";
 import { TrustedExecutionRefusal } from "./trusted-execution-refusal.js";
@@ -1293,6 +1296,10 @@ export interface GitCacheOptions {
    *  {@link CHECKPOINT_CHAIN_MAX_DIFF_BYTES} so the bound-exhaustion refusals are cheap to exercise.
    *  Production never passes it. */
   checkpointChainBounds?: { maxWrappers?: number; maxDiffBytes?: number };
+  /** Test-only overrides of the eval base ceilings ({@link EVAL_BASE_CEILINGS}, {@link EVAL_FILE_BUFFER_LIMIT}) so
+   *  the refusals are cheap to exercise. Each value must be a positive safe integer no larger than its
+   *  production value; the constructor throws otherwise. Production never passes it. */
+  evalBaseBounds?: { leaves?: number; listingBytes?: number; blobBytes?: number; fileBufferBytes?: number };
   /** Test-only stand-in for runner-clone scratch provisioning, for the non-Linux dev loop.
    *  Production never passes it, so the real provisioner runs and fails closed off Linux. */
   scratchProvisioner?: (clonePath: string) => Promise<void>;
@@ -4824,9 +4831,121 @@ interface GatheredBare {
   ledger: Map<string, AttemptLedgerEntry & { branch: string }>;
 }
 
-// Eval capture bounds, shared by the pre-model base preflight and the artifact capture.
+// Eval capture bounds for CHANGED content and small metadata reads. They are fixed and never
+// derived from the base tree: the base is bounded separately by EVAL_BASE_CEILINGS.
+/** Staged paths absent from the admitted base (and the changed-path scan gate, doubled). */
 const EVAL_PATH_LIMIT = 8192;
 const EVAL_METADATA_LIMIT = 2 * 1024 * 1024;
+/** Changed-blob budget and the staging allowance for bytes that differ from the parent. */
+const EVAL_CHANGED_LIMIT = 64 * 1024 * 1024;
+/** check-attr prints six attributes per path, each repeating the path: its output bound scales with the listing. */
+const EVAL_ATTRIBUTE_FACTOR = 6;
+const EVAL_ATTRIBUTES = ["text", "crlf", "eol", "ident", "working-tree-encoding", "filter"] as const;
+const evalPathDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** Resolve the test-only {@link GitCacheOptions.evalBaseBounds} over the production ceilings. */
+function resolveEvalBaseCeilings(overrides: GitCacheOptions["evalBaseBounds"]): EvalBaseCeilings {
+  const resolve = (name: string, production: number, value: number | undefined): number => {
+    if (value === undefined) return production;
+    if (!Number.isSafeInteger(value) || value < 1 || value > production) {
+      throw new Error(`invalid eval base bound ${name}`);
+    }
+    return value;
+  };
+  return {
+    leaves: resolve("leaves", EVAL_BASE_CEILINGS.leaves, overrides?.leaves),
+    listingBytes: resolve("listingBytes", EVAL_BASE_CEILINGS.listingBytes, overrides?.listingBytes),
+    blobBytes: resolve("blobBytes", EVAL_BASE_CEILINGS.blobBytes, overrides?.blobBytes),
+    fileBufferBytes: resolve("fileBufferBytes", EVAL_FILE_BUFFER_LIMIT, overrides?.fileBufferBytes),
+  };
+}
+
+/** The check-attr output bound for a base whose listing is `listingBytes` long. */
+function evalAttributeLimit(listingBytes: number): number {
+  return EVAL_ATTRIBUTE_FACTOR * (listingBytes + EVAL_METADATA_LIMIT);
+}
+
+/**
+ * Lazily split NUL-terminated Git output into its fields as views of `bytes` (no copy, no array).
+ * Empty output has no fields; anything else must end in a NUL.
+ */
+function* evalListingFields(bytes: Buffer): Generator<Buffer> {
+  if (bytes.length === 0) return;
+  if (bytes[bytes.length - 1] !== 0) throw new Error("invalid eval path listing");
+  let start = 0;
+  while (start < bytes.length) {
+    const end = bytes.indexOf(0, start);
+    yield bytes.subarray(start, end);
+    start = end + 1;
+  }
+}
+
+/** Decode one listing field as strict UTF-8. */
+function decodeEvalField(field: Buffer): string {
+  try {
+    return evalPathDecoder.decode(field);
+  } catch {
+    throw new Error("invalid eval path listing");
+  }
+}
+
+/** The decoded rows of NUL-terminated Git output; invalid UTF-8 or a missing final NUL throws. */
+function* evalListingRows(bytes: Buffer): Generator<string> {
+  for (const field of evalListingFields(bytes)) yield decodeEvalField(field);
+}
+
+/** Whether a path cannot be staged: an empty, `.`, `..` or `.git` component, or the worker scratch directory. */
+function evalPathRefused(name: string): boolean {
+  return name.split("/").some(piece => !piece || piece === "." || piece === ".." || piece.toLowerCase() === ".git") ||
+    name === ".uzi/scratch" || name.startsWith(".uzi/scratch/");
+}
+
+/** Whether a path names a `.gitattributes` file, at any depth. */
+function evalAttributesFile(name: string): boolean {
+  return name === ".gitattributes" || name.endsWith("/.gitattributes");
+}
+
+const EVAL_TREE_ROW = /^040000 tree [0-9a-f]{40}\t/;
+/** A submodule row, matched on the ASCII bytes before the path so any path bytes (valid UTF-8 or not) leave it a gitlink. */
+const EVAL_GITLINK_ROW = /^160000 commit [0-9a-f]{40}\t/;
+const EVAL_GITLINK_PREFIX_LENGTH = "160000 commit ".length + 40 + 1;
+const EVAL_LEAF_ROW = /^(100644|100755|120000) blob ([0-9a-f]{40})\t(.+)$/s;
+
+type EvalLeaf = { mode: string; oid: string };
+/** The conversion repository pins shared by the base attribute probe and the staging reader. */
+type EvalConversion = { config: string[]; cleanEnv: NodeJS.ProcessEnv; autoCrlf: boolean };
+
+/** The leaves of an `ls-tree -r -t -z` listing by path; a gitlink or any other entry kind, or an unstageable path, throws. */
+function evalLeafMap(listing: Buffer): Map<string, EvalLeaf> {
+  const leaves = new Map<string, EvalLeaf>();
+  for (const row of evalListingRows(listing)) {
+    if (EVAL_TREE_ROW.test(row)) continue;
+    const match = EVAL_LEAF_ROW.exec(row);
+    if (!match) throw new Error("unsupported eval index entry");
+    if (evalPathRefused(match[3]!)) throw new Error("unsupported eval path");
+    leaves.set(match[3]!, { mode: match[1]!, oid: match[2]! });
+  }
+  return leaves;
+}
+
+/** The `check-attr -z` triples for `names` in order, one per attribute, each checked against what was asked. */
+function* evalAttributeTriples(output: Buffer, names: readonly string[]): Generator<{ file: string; attr: string; value: string }> {
+  const fields = evalListingRows(output);
+  const next = (): string | undefined => {
+    const item = fields.next();
+    return item.done ? undefined : item.value;
+  };
+  for (const name of names) {
+    for (const attr of EVAL_ATTRIBUTES) {
+      const file = next();
+      const key = next();
+      const value = next();
+      if (file !== name || key !== attr || value === undefined) throw new Error("invalid eval attribute listing");
+      yield { file, attr: key, value };
+    }
+  }
+  if (next() !== undefined) throw new Error("invalid eval attribute listing");
+}
 
 export class GitCache {
   // Credentialed preparation proof, scoped to an exact authorized task destination.
@@ -6524,6 +6643,8 @@ export class GitCache {
   /** issue #2733: the checkpoint-chain verifier bounds (see {@link GitCacheOptions.checkpointChainBounds}). */
   private readonly chainMaxWrappers: number;
   private readonly chainMaxDiffBytes: number;
+  /** The eval base ceilings this cache enforces (see {@link GitCacheOptions.evalBaseBounds}); public for the grade-tree reconstruction. */
+  readonly evalBaseCeilings: EvalBaseCeilings;
   /** See {@link GitCacheOptions.scratchProvisioner}; undefined in production. */
   private readonly scratchProvisioner: ((clonePath: string) => Promise<void>) | undefined;
   /** See {@link GitCacheOptions.retentionDelete}; undefined in production. */
@@ -6596,6 +6717,7 @@ export class GitCache {
     this.processNonce = opts.processNonce ?? WORKER_PROCESS_NONCE;
     this.chainMaxWrappers = opts.checkpointChainBounds?.maxWrappers ?? CHECKPOINT_CHAIN_MAX_WRAPPERS;
     this.chainMaxDiffBytes = opts.checkpointChainBounds?.maxDiffBytes ?? CHECKPOINT_CHAIN_MAX_DIFF_BYTES;
+    this.evalBaseCeilings = resolveEvalBaseCeilings(opts.evalBaseBounds);
     this.scratchProvisioner = opts.scratchProvisioner;
     this.retentionDeleteSeam = opts.retentionDelete;
     this.retireBindingStepSeam = opts.retireBindingStep;
@@ -10203,34 +10325,113 @@ export class GitCache {
     return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
   }
 
-  /** Snapshot the run's worktree and verify the binary patch in a separate index. */
   /**
-   * Preflight for an eval trial, before any model call: reports whether the base tree is one
-   * captureEvalArtifact can ever stage. A base holding a gitlink (submodule) or another
-   * unsupported entry, or over the path or listing budget, makes every capture fail, so the
-   * trial is refused before it spends model budget. The capture keeps its own checks.
+   * Preflight for an eval trial, before any model call: measures the base tree and either admits it
+   * or names the first bound it crosses, so the trial is refused before it spends model budget. An
+   * admitted base returns the measurements captureEvalArtifact needs to size its own limits and to
+   * prove it stages the same listing.
+   *
+   * A refusal is decided in a fixed order: listing bytes, then entries (a gitlink before any other
+   * unsupported entry, so a submodule is named as such; a `160000 commit` row is a gitlink whatever
+   * its path bytes are), leaf count, per-path blob bytes, the largest single blob, the check-attr
+   * output size, and last that output's strict UTF-8 decoding (an `unsupported_entry` of at least 1).
+   * An overflow whose stream is not identified, or any Git failure, throws instead of refusing. The
+   * attribute probe reads `.gitattributes` from the working tree, so its result is only meaningful on a
+   * clean checkout of the base, which is the state at the runner's call site. A symlinked
+   * `.gitattributes` is an unsupported entry: Git reads such a file only from the index, which the
+   * capture's check-attr consults and its clean conversion (`hash-object --path`) does not.
    */
-  async evalBaseSupported(clonePath: string, base: string): Promise<boolean> {
+  async evalBaseSupported(clonePath: string, base: string): Promise<EvalBaseVerdict> {
     if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
-    const result = await this.runGitAsRunnerBytes(clonePath, [
+    const ceilings = this.evalBaseCeilings;
+    const listing = await this.runGitAsRunnerBytes(clonePath, [
       "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "ls-tree", "-r", "-t", "-z", base,
-    ], { maxBuffer: EVAL_METADATA_LIMIT });
-    if (result.exceeded) return false;
-    if (result.code !== 0) throw new Error("eval base listing failed");
-    let leaves = 0;
-    for (const row of result.stdout.toString().split("\0")) {
-      if (!row || /^040000 tree [0-9a-f]{40}\t/.test(row)) continue;
-      if (!/^(100644|100755|120000) blob [0-9a-f]{40}\t/.test(row)) return false;
-      if (++leaves > EVAL_PATH_LIMIT) return false;
+    ], { env: NO_REPLACE_ENV, maxBuffer: ceilings.listingBytes });
+    if (listing.exceeded) {
+      if (listing.exceededStream !== "stdout") throw new Error("eval base listing failed");
+      return { supported: false, kind: "listing_bytes", value: ceilings.listingBytes + 1, limit: ceilings.listingBytes, lowerBound: true };
     }
-    return true;
+    if (listing.code !== 0) throw new Error("eval base listing failed");
+
+    // Directory records count toward the listing bytes above but are not entries.
+    const entries: { oid: string; name: string }[] = [];
+    let gitlinks = 0;
+    let unsupported = 0;
+    for (const field of evalListingFields(listing.stdout)) {
+      // The kind is read from the ASCII prefix before the path is decoded: a gitlink at a path that is not UTF-8 is still a gitlink.
+      if (EVAL_GITLINK_ROW.test(field.toString("latin1", 0, EVAL_GITLINK_PREFIX_LENGTH))) { gitlinks++; continue; }
+      let row: string;
+      try { row = decodeEvalField(field); } catch { unsupported++; continue; }
+      if (EVAL_TREE_ROW.test(row)) continue;
+      const match = EVAL_LEAF_ROW.exec(row);
+      if (!match || evalPathRefused(match[3]!) || (match[1] === "120000" && evalAttributesFile(match[3]!))) {
+        unsupported++;
+        continue;
+      }
+      entries.push({ oid: match[2]!, name: match[3]! });
+    }
+    if (gitlinks > 0) return { supported: false, kind: "gitlink", value: gitlinks, limit: 0, lowerBound: false };
+    if (unsupported > 0) return { supported: false, kind: "unsupported_entry", value: unsupported, limit: 0, lowerBound: false };
+    if (entries.length > ceilings.leaves) {
+      return { supported: false, kind: "leaf_count", value: entries.length, limit: ceilings.leaves, lowerBound: false };
+    }
+
+    const sizes = await this.wipBlobSizes(clonePath, entries.map(entry => entry.oid));
+    let blobBytes = 0;
+    let largest = 0;
+    for (const { oid } of entries) {
+      const size = sizes.get(oid)!;
+      blobBytes += size;
+      largest = Math.max(largest, size);
+    }
+    if (blobBytes > ceilings.blobBytes) {
+      return { supported: false, kind: "tree_bytes", value: blobBytes, limit: ceilings.blobBytes, lowerBound: false };
+    }
+    if (largest > ceilings.fileBufferBytes) {
+      return { supported: false, kind: "file_bytes", value: largest, limit: ceilings.fileBufferBytes, lowerBound: false };
+    }
+
+    if (entries.length > 0) {
+      // The same bound the capture applies, from the same listing, so an admitted base cannot overflow it there.
+      const limit = evalAttributeLimit(listing.stdout.length);
+      const conversionRepo = path.join(clonePath, ".git", `uzi-eval-probe-${randomUUID()}`);
+      try {
+        const conversion = await this.evalConversionSetup(clonePath, conversionRepo,
+          { GIT_NO_REPLACE_OBJECTS: "1", GIT_ALLOW_PROTOCOL: "" });
+        const attributes = await this.evalCheckAttributes(clonePath, conversion, entries.map(entry => entry.name), limit);
+        if (attributes.exceeded) {
+          if (attributes.stream === undefined) throw new Error("eval base attribute probe failed");
+          return { supported: false, kind: "attribute_bytes", value: limit + 1, limit, lowerBound: true, stream: attributes.stream };
+        }
+        // The capture decodes every attribute value as strict UTF-8, so decode them here too (one at a time,
+        // nothing kept): a base whose own attributes it could not read is refused before any model call.
+        try {
+          for (let triple = attributes.triples.next(); !triple.done; triple = attributes.triples.next()) { /* decoded */ }
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== "invalid eval path listing") throw error;
+          return { supported: false, kind: "unsupported_entry", value: 1, limit: 0, lowerBound: true };
+        }
+      } finally {
+        await fs.rm(conversionRepo, { recursive: true, force: true });
+      }
+    }
+    return { supported: true, admission: {
+      base, leaves: entries.length, listingBytes: listing.stdout.length, blobBytes,
+      listingDigest: createHash("sha256").update(listing.stdout).digest("hex"),
+    } };
   }
 
+  /**
+   * Snapshot the run's worktree and verify the binary patch in a separate index. `admission` is the
+   * preflight's verdict for this same base: the base listing is re-read and must match it byte for
+   * byte before it is trusted, and the base-sized limits below derive from it.
+   */
   async captureEvalArtifact(
-    clonePath: string, base: string, credentials: readonly string[],
+    clonePath: string, base: string, admission: EvalBaseAdmission, credentials: readonly string[],
     onScanInputs?: (inputs: EvalPublicationScanInputs) => void,
   ): Promise<EvalArtifact> {
     if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
+    if (admission.base !== base) throw new Error("eval base admission mismatch");
     const index = path.join(clonePath, ".git", `uzi-eval-index-${randomUUID()}`);
     const conversionRepo = index + ".conversion";
     const identity = {
@@ -10241,10 +10442,8 @@ export class GitCache {
       GIT_AUTHOR_EMAIL: "eval@uzi.invalid",
       GIT_COMMITTER_EMAIL: "eval@uzi.invalid",
     };
-    // These bounds apply before staging any candidate bytes and before diff/pack decode.
-    const sourceLimit = 64 * 1024 * 1024;
-    const pathLimit = EVAL_PATH_LIMIT;
-    const metadataLimit = EVAL_METADATA_LIMIT;
+    // The changed-content limits (EVAL_CHANGED_LIMIT, EVAL_PATH_LIMIT, EVAL_METADATA_LIMIT) apply
+    // before staging any candidate bytes and before diff/pack decode.
     const env = { GIT_INDEX_FILE: index, GIT_NO_REPLACE_OBJECTS: "1", GIT_ALLOW_PROTOCOL: "" };
     const git = (args: string[], input?: Buffer, extraEnv?: NodeJS.ProcessEnv) => this.runGitAsRunner(
       clonePath, ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false", ...args],
@@ -10253,16 +10452,33 @@ export class GitCache {
     const bytes = (args: string[], input?: Buffer) => this.runGitAsRunnerBytes(clonePath, args, {
       env, input, maxBuffer: EVAL_ARTIFACT_LIMIT + 1,
     });
+    const listTree = (object: string, maxBuffer: number) => this.runGitAsRunnerBytes(clonePath, [
+      "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "ls-tree", "-r", "-t", "-z", object,
+    ], { env, maxBuffer });
     try {
       const parent = (await git(["rev-parse", "--verify", "HEAD^{commit}"])).trim();
-      const tree = await this.stageEvalTree(clonePath, parent, base, conversionRepo, env, sourceLimit, pathLimit, metadataLimit);
+      // Prove the base is the listing the preflight measured before any limit derived from it is used.
+      const baseListing = await listTree(base, Math.max(admission.listingBytes, EVAL_METADATA_LIMIT));
+      if (baseListing.exceeded) throw new Error("eval base listing changed");
+      if (baseListing.code !== 0) throw new Error("eval staging Git command failed");
+      if (baseListing.stdout.length !== admission.listingBytes ||
+          createHash("sha256").update(baseListing.stdout).digest("hex") !== admission.listingDigest) {
+        throw new Error("eval base listing changed");
+      }
+      const tree = await this.stageEvalTree(clonePath, parent, base, evalLeafMap(baseListing.stdout), admission, conversionRepo, env);
+      // The input index lists leaves only. Apply grading's directory-inclusive limit to the result.
+      const stagedListing = await listTree(tree, admission.listingBytes + EVAL_METADATA_LIMIT);
+      if (stagedListing.exceeded && stagedListing.exceededStream === "stdout") {
+        throw new Error("eval staged tree listing exceeds byte limit");
+      }
+      if (stagedListing.exceeded || stagedListing.code !== 0) throw new Error("eval staging Git command failed");
       if (await git(["ls-tree", tree, "--", ".uzi/scratch"])) throw new Error("tracked eval scratch");
       // The binary diff and patch round trip can inflate both sides before emitting
       // any output. Size the exact changed blobs first, including deletions.
       const diffBlobs = async (from: string, to: string) => {
         const raw = await this.runGitAsRunnerBytes(clonePath, [
           "diff-tree", "-r", "--raw", "-z", "--no-abbrev", "--no-renames", from, to, "--",
-        ], { env, maxBuffer: metadataLimit });
+        ], { env, maxBuffer: EVAL_METADATA_LIMIT });
         if (raw.exceeded || raw.code !== 0) throw new Error("eval diff metadata unavailable");
         return this.parseRawDiffZ(raw.stdout.toString("latin1"));
       };
@@ -10272,7 +10488,7 @@ export class GitCache {
       let changedBytes = 0;
       for (const size of sizes.values()) {
         changedBytes += size;
-        if (changedBytes > sourceLimit) throw new Error("eval changed blob budget exceeded");
+        if (changedBytes > EVAL_CHANGED_LIMIT) throw new Error("eval changed blob budget exceeded");
       }
       const message = Buffer.from("Eval artifact\n");
       const head = (await git(["commit-tree", tree, "-p", parent], message, identity)).trim();
@@ -10296,7 +10512,7 @@ export class GitCache {
         names.reduce((total, name) => total + name.length + 1, 0);
       const snapshotBytes = changed.reduce((total, entry) => total + entry.path.length + 1 + sizes.get(entry.oid)!, 0);
       const scanText = onScanInputs && scanBytes <= EVAL_PUBLICATION_SCAN_MAX_BYTES &&
-        snapshotBytes <= EVAL_PUBLICATION_SCAN_MAX_BYTES && changed.length <= pathLimit * 2 &&
+        snapshotBytes <= EVAL_PUBLICATION_SCAN_MAX_BYTES && changed.length <= EVAL_PATH_LIMIT * 2 &&
         !patch.stdout.includes("\nGIT binary patch\n")
         ? [patch.stdout, ...names.map(name => Buffer.from(name, "latin1"))]
         : undefined;
@@ -10331,7 +10547,7 @@ export class GitCache {
       }
       const scan = await this.scanObjectsForRunEnv(clonePath, { tip: neutral, excludes: [base] },
         [{ name: "eval_credentials", forms: credentials }],
-        { caps: { maxObjects: pathLimit * 2, maxTotalBytes: sourceLimit + metadataLimit } });
+        { caps: { maxObjects: EVAL_PATH_LIMIT * 2, maxTotalBytes: EVAL_CHANGED_LIMIT + EVAL_METADATA_LIMIT } });
       if (!scan.trusted || scan.findings.length > 0 ||
           containsCredential(patch.stdout)) {
         throw new Error("eval artifact credential scan refused");
@@ -10442,92 +10658,118 @@ export class GitCache {
     }
   }
 
-  private async stageEvalTree(
-    clonePath: string, parent: string, base: string, conversionRepo: string,
-    env: NodeJS.ProcessEnv, sourceLimit: number, pathLimit: number, metadataLimit: number,
-  ): Promise<string> {
-    const read = async (args: string[], selectedEnv = env, input?: Buffer, maxBuffer = metadataLimit,
-      noConfigMatch = false): Promise<Buffer> => {
-      const result = await this.runGitAsRunnerBytes(clonePath, [
-        "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args,
-      ], { env: selectedEnv, input, maxBuffer });
-      if (noConfigMatch && result.code === 1 && result.stderr.length === 0) return result.stdout;
-      if (result.exceeded || result.code !== 0) throw new Error("eval staging Git command failed");
-      return result.stdout;
-    };
-    const rows = (bytes: Buffer) => {
-      const decoded = bytes.toString();
-      if (!Buffer.from(decoded).equals(bytes) || (decoded && !decoded.endsWith("\0"))) {
-        throw new Error("invalid eval path listing");
-      }
-      return decoded ? decoded.slice(0, -1).split("\0") : [];
-    };
-    const tracked = new Map<string, { mode: string; oid: string }>();
-    const paths = new Set<string>();
-    const addPath = (names: Set<string>, name: string) => {
-      if (name.split("/").some(piece => !piece || piece === "." || piece === ".." || piece.toLowerCase() === ".git") ||
-          name === ".uzi/scratch" || name.startsWith(".uzi/scratch/")) throw new Error("unsupported eval path");
-      names.add(name);
-      if (names.size > pathLimit) throw new Error("eval staging path budget exceeded");
-    };
-    // Bound both trees before read-tree can materialize either index. Include
-    // directory records in the byte bound, even when the tree has no leaves.
-    for (const commit of new Set([parent, base])) {
-      const names = commit === parent ? paths : new Set<string>();
-      for (const row of rows(await read(["ls-tree", "-r", "-t", "-z", commit]))) {
-        if (/^040000 tree [0-9a-f]{40}\t/.test(row)) continue;
-        const match = /^(100644|100755|120000) blob ([0-9a-f]{40})\t(.+)$/s.exec(row);
-        if (!match) throw new Error("unsupported eval index entry");
-        const [, mode, oid, name] = match;
-        addPath(names, name!);
-        if (commit === parent) tracked.set(name!, { mode: mode!, oid: oid! });
-      }
-    }
-    const worktreeEnv = { ...env, GIT_INDEX_FILE: undefined };
-    for (const row of rows(await read(["ls-files", "--stage", "-z"], worktreeEnv))) {
-      const match = /^(100644|100755|120000) [0-9a-f]{40} 0\t(.+)$/s.exec(row);
-      if (!match) throw new Error("unsupported eval index entry");
-      addPath(paths, match[2]!);
-    }
-    for (const name of rows(await read(["ls-files", "-z", "--others", "--exclude-standard",
-      "--", ":(exclude,top).uzi/scratch"], worktreeEnv))) addPath(paths, name);
+  /**
+   * One bounded Git read for the eval staging and the base attribute probe. Any overflow or
+   * non-zero exit throws; `noConfigMatch` accepts `config --get-regexp`'s exit 1 with no stderr.
+   */
+  private async evalRead(clonePath: string, args: string[], env: NodeJS.ProcessEnv, input?: Buffer,
+    maxBuffer = EVAL_METADATA_LIMIT, noConfigMatch = false): Promise<Buffer> {
+    const result = await this.runGitAsRunnerBytes(clonePath, [
+      "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args,
+    ], { env, input, maxBuffer });
+    if (noConfigMatch && result.code === 1 && result.stderr.length === 0) return result.stdout;
+    if (result.exceeded || result.code !== 0) throw new Error("eval staging Git command failed");
+    return result.stdout;
+  }
 
-    await read(["read-tree", parent]);
-    const sizes = await this.wipBlobSizes(clonePath, [...tracked.values()].map(entry => entry.oid));
+  /**
+   * A fresh bare conversion repository at `conversionRepo` plus the pins that make check-attr and
+   * hash-object convert as a checkout of `clonePath` would. Only built-in clean conversions are
+   * used: this repository has no candidate-supplied filter drivers. The caller removes the repository.
+   */
+  private async evalConversionSetup(clonePath: string, conversionRepo: string, env: NodeJS.ProcessEnv): Promise<EvalConversion> {
     const config = [`--git-dir=${conversionRepo}`, `--work-tree=${clonePath}`, "-c", "core.attributesFile=/dev/null"];
     const conversionEnv = { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_ATTR_NOSYSTEM: "1" };
     const cleanEnv = { ...conversionEnv, GIT_OBJECT_DIRECTORY: path.join(clonePath, ".git/objects") };
-    const attrs = ["text", "crlf", "eol", "ident", "working-tree-encoding", "filter"];
+    let autoCrlf = false;
+    await this.evalRead(clonePath, ["init", "--bare", "--template=", "--object-format=sha1", conversionRepo], conversionEnv);
+    for (const [key, fallback] of [["core.autocrlf", "false"], ["core.eol", "native"], ["core.safecrlf", "false"],
+      ["core.checkRoundtripEncoding", "SHIFT-JIS"]] as const) {
+      const value = (await this.evalRead(clonePath, ["config", "--default", fallback, "--get", key], env)).toString().trim();
+      if (key === "core.autocrlf") autoCrlf = !["", "false", "no", "off", "0"].includes(value.toLowerCase());
+      config.push("-c", `${key}=${value}`);
+    }
+    const infoDir = path.join(clonePath, ".git/info");
+    const attrFile = await fs.lstat(infoDir).then(async stat => {
+      if (!stat.isDirectory()) throw new Error("unsupported eval Git info directory");
+      return readSmallRegularFile(path.join(infoDir, "attributes"), EVAL_METADATA_LIMIT);
+    }).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (attrFile) {
+      const conversionInfo = path.join(conversionRepo, "info");
+      await fs.mkdir(conversionInfo, { recursive: true });
+      await fs.writeFile(path.join(conversionInfo, "attributes"), attrFile.bytes, { mode: 0o644 });
+    }
+    return { config, cleanEnv, autoCrlf };
+  }
+
+  /**
+   * `check-attr` over `names` in the conversion repository, bounded at `maxBuffer` output bytes. An
+   * overflow is returned with the stream that overflowed (undefined: unattributed), never thrown,
+   * so the preflight can refuse on it; the capture treats it as a failure. The triples are parsed
+   * lazily and validated against `names` in order.
+   */
+  private async evalCheckAttributes(clonePath: string, conversion: EvalConversion, names: readonly string[],
+    maxBuffer: number): Promise<{ exceeded: true; stream?: "stdout" | "stderr" } |
+    { exceeded?: undefined; triples: Generator<{ file: string; attr: string; value: string }> }> {
+    const result = await this.runGitAsRunnerBytes(clonePath, [
+      "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+      ...conversion.config, "check-attr", "-z", "--stdin", ...EVAL_ATTRIBUTES,
+    ], { env: conversion.cleanEnv, input: Buffer.from(names.join("\0") + "\0"), maxBuffer });
+    if (result.exceeded) return { exceeded: true, ...(result.exceededStream ? { stream: result.exceededStream } : {}) };
+    if (result.code !== 0) throw new Error("eval staging Git command failed");
+    return { triples: evalAttributeTriples(result.stdout, names) };
+  }
+
+  private async stageEvalTree(
+    clonePath: string, parent: string, base: string, baseLeaves: ReadonlyMap<string, EvalLeaf>,
+    admission: EvalBaseAdmission, conversionRepo: string, env: NodeJS.ProcessEnv,
+  ): Promise<string> {
+    const read = (args: string[], selectedEnv = env, input?: Buffer, maxBuffer?: number, noConfigMatch = false) =>
+      this.evalRead(clonePath, args, selectedEnv, input, maxBuffer, noConfigMatch);
+    // The base listing is proven by the admission, so these may exceed the fixed metadata limit by
+    // exactly the listing the base needs.
+    const listingLimit = admission.listingBytes + EVAL_METADATA_LIMIT;
+    const paths = new Set<string>();
+    // Only paths the admitted base does not hold spend the path budget.
+    let outsideBase = 0;
+    const addPath = (name: string) => {
+      if (evalPathRefused(name)) throw new Error("unsupported eval path");
+      if (paths.has(name)) return;
+      paths.add(name);
+      if (!baseLeaves.has(name) && ++outsideBase > EVAL_PATH_LIMIT) throw new Error("eval staging path budget exceeded");
+    };
+    // Bound the parent tree before read-tree can materialize its index. Include directory
+    // records in the byte bound, even when the tree has no leaves.
+    const tracked: ReadonlyMap<string, EvalLeaf> = parent === base ? baseLeaves
+      : evalLeafMap(await read(["ls-tree", "-r", "-t", "-z", parent], env, undefined, listingLimit));
+    for (const name of tracked.keys()) addPath(name);
+    const worktreeEnv = { ...env, GIT_INDEX_FILE: undefined };
+    for (const row of evalListingRows(await read(["ls-files", "--stage", "-z"], worktreeEnv, undefined, listingLimit))) {
+      const match = /^(100644|100755|120000) [0-9a-f]{40} 0\t(.+)$/s.exec(row);
+      if (!match) throw new Error("unsupported eval index entry");
+      addPath(match[2]!);
+    }
+    for (const name of evalListingRows(await read(["ls-files", "-z", "--others", "--exclude-standard",
+      "--", ":(exclude,top).uzi/scratch"], worktreeEnv))) addPath(name);
+
+    await read(["read-tree", parent]);
+    const sizes = await this.wipBlobSizes(clonePath, [...tracked.values()].map(entry => entry.oid));
     const converted = new Set<string>();
     const filtered = new Set<string>();
+    let conversion: EvalConversion | undefined;
     let autoCrlf = false;
     if (paths.size > 0) {
       // Use only built-in clean conversions. The capture runs after quiescence
       // and this fresh repository has no candidate-supplied filter drivers.
-      await read(["init", "--bare", "--template=", "--object-format=sha1", conversionRepo], conversionEnv);
-      for (const [key, fallback] of [["core.autocrlf", "false"], ["core.eol", "native"], ["core.safecrlf", "false"],
-        ["core.checkRoundtripEncoding", "SHIFT-JIS"]] as const) {
-        const value = (await read(["config", "--default", fallback, "--get", key])).toString().trim();
-        if (key === "core.autocrlf") autoCrlf = !["", "false", "no", "off", "0"].includes(value.toLowerCase());
-        config.push("-c", `${key}=${value}`);
-      }
-      const infoDir = path.join(clonePath, ".git/info");
-      const attrFile = await fs.lstat(infoDir).then(async stat => {
-        if (!stat.isDirectory()) throw new Error("unsupported eval Git info directory");
-        return readSmallRegularFile(path.join(infoDir, "attributes"), metadataLimit);
-      }).catch(error => {
-        if (error.code !== "ENOENT") throw error;
-        return undefined;
-      });
-      if (attrFile) {
-        const conversionInfo = path.join(conversionRepo, "info");
-        await fs.mkdir(conversionInfo, { recursive: true });
-        await fs.writeFile(path.join(conversionInfo, "attributes"), attrFile.bytes, { mode: 0o644 });
-      }
+      conversion = await this.evalConversionSetup(clonePath, conversionRepo, env);
+      autoCrlf = conversion.autoCrlf;
       // Read driver config as data. Never copy it into the conversion repository.
       const filterConfig = new Map<string, string | undefined>();
-      for (const row of rows(await read(["config", "--null", "--get-regexp",
-        "^filter\\..*\\.(clean|process|required)$"], env, undefined, metadataLimit, true))) {
+      for (const row of evalListingRows(await read(["config", "--null", "--get-regexp",
+        "^filter\\..*\\.(clean|process|required)$"], env, undefined, undefined, true))) {
         const separator = row.indexOf("\n");
         if (separator < 0) filterConfig.set(row, undefined);
         else filterConfig.set(row.slice(0, separator), row.slice(separator + 1));
@@ -10538,29 +10780,25 @@ export class GitCache {
         return [prefix + "clean", prefix + "process"].some(key => filterConfig.has(key) && filterConfig.get(key) !== "") ||
           (filterConfig.has(required) && !/^(?:false|no|off|[+-]?0+[kmg]?)?$/i.test(filterConfig.get(required) ?? "true"));
       };
-      const values = rows(await read([...config, "check-attr", "-z", "--stdin", ...attrs], cleanEnv,
-        Buffer.from([...paths].join("\0") + "\0"), metadataLimit * attrs.length));
-      let offset = 0;
-      for (const name of paths) {
-        for (const attr of attrs) {
-          const [file, key, value] = values.slice(offset, offset + 3);
-          offset += 3;
-          if (file !== name || key !== attr || value === undefined) throw new Error("invalid eval attribute listing");
-          // check-attr renders literal driver names such as "set" the same as
-          // attribute states. Refuse an ambiguous match to a configured driver.
-          if (attr === "filter") {
-            if (hasCleanFilter(value)) filtered.add(name);
-          } else if (value !== "unspecified" && value !== "unset") {
-            converted.add(name);
-          }
+      const attributes = await this.evalCheckAttributes(clonePath, conversion, [...paths],
+        evalAttributeLimit(admission.listingBytes));
+      if (attributes.exceeded) throw new Error("eval staging attribute listing exceeded");
+      for (const { file, attr, value } of attributes.triples) {
+        // check-attr renders literal driver names such as "set" the same as
+        // attribute states. Refuse an ambiguous match to a configured driver.
+        if (attr === "filter") {
+          if (hasCleanFilter(value)) filtered.add(file);
+        } else if (value !== "unspecified" && value !== "unset") {
+          converted.add(file);
         }
       }
-      if (offset !== values.length) throw new Error("invalid eval attribute listing");
     }
-    let remaining = sourceLimit;
-    // Allow expanded checkouts and large unchanged blobs, with one allowance
-    // for all worktree payload reads, regardless of the equality verdict.
-    let verificationRemaining = sourceLimit * 2;
+    const hashConfig = conversion?.config ?? [];
+    const cleanEnv = conversion?.cleanEnv ?? env;
+    let remaining = EVAL_CHANGED_LIMIT;
+    // Allow expanded checkouts and the unchanged base, with one allowance for all
+    // worktree payload reads, regardless of the equality verdict.
+    let verificationRemaining = admission.blobBytes + EVAL_CHANGED_LIMIT;
     const chargeVerification = (size: number) => {
       if (size > verificationRemaining) throw new Error("eval staging verification budget exceeded");
       verificationRemaining -= size;
@@ -10627,6 +10865,7 @@ export class GitCache {
             if (hash.digest("hex") === prior?.oid) continue;
             throw new Error("eval staging input budget exceeded");
           }
+          if (opened.size > this.evalBaseCeilings.fileBufferBytes) throw new Error("eval staging file buffer limit exceeded");
           data = Buffer.alloc(opened.size);
           let offset = 0;
           while (offset < data.length) {
@@ -10640,7 +10879,7 @@ export class GitCache {
           }
         } finally { await handle.close(); }
       }
-      const hashArgs = convert ? [...config, "hash-object", `--path=${name}`] : ["hash-object"];
+      const hashArgs = convert ? [...hashConfig, "hash-object", `--path=${name}`] : ["hash-object"];
       const hashEnv = convert ? cleanEnv : env;
       let oid: string;
       if (convert) {
@@ -31015,11 +31254,12 @@ try {
    * identity, env, worker-mark rules and wrapping (both build them through {@link runnerGitInvocation}), but
    * stdin, stdout and stderr are Buffers, no path is decoded to a JS string, and a non-zero exit is a RESULT
    * (`code`), not a throw, so the caller classifies it. `exceeded` is set (with code -1 and empty output) when
-   * output passed `maxBuffer`. An abort, a timeout or a spawn failure still throws.
+   * output passed `maxBuffer`, and `exceededStream` then names the overflowing stream when the failure
+   * identifies it (undefined: unattributed). An abort, a timeout or a spawn failure still throws.
    */
   private async runGitAsRunnerBytes(cwd: string, args: string[],
     opts: { input?: Buffer; timeoutMs?: number; env?: NodeJS.ProcessEnv; maxBuffer?: number } = {},
-  ): Promise<{ code: number; stdout: Buffer; stderr: Buffer; exceeded?: true }> {
+  ): Promise<{ code: number; stdout: Buffer; stderr: Buffer; exceeded?: true; exceededStream?: "stdout" | "stderr" }> {
     const { env, wrapped } = this.runnerGitInvocation(cwd, args, opts.env);
     const escapeBidi = (value: string) => value.replace(/\p{Bidi_Control}/gu,
       char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
@@ -31037,9 +31277,18 @@ try {
     } catch (err) {
       const abort = this.boundaryAbortError(err);
       if (abort) throw abort;
-      const e = err as { code?: unknown; outputExceeded?: unknown; stderr?: unknown };
-      if (e.outputExceeded === true || e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
-        return { code: -1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exceeded: true };
+      const e = err as { code?: unknown; outputExceeded?: unknown; outputStream?: unknown; message?: unknown; stderr?: unknown };
+      if (e.outputExceeded === true || e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+        // The metered, boundary and epoch collectors name the stream on the error. Node's plain path does
+        // not, but its message is exactly `<stream> maxBuffer length exceeded`; trust that text only together
+        // with the matching error code, so no other failure's message can claim a stream.
+        const plain = e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" && typeof e.message === "string"
+          ? /^(stdout|stderr) maxBuffer length exceeded$/.exec(e.message)?.[1] : undefined;
+        const stream = e.outputStream === "stdout" || e.outputStream === "stderr" ? e.outputStream
+          : plain === "stdout" || plain === "stderr" ? plain : undefined;
+        return { code: -1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exceeded: true,
+          ...(stream ? { exceededStream: stream } : {}) };
+      }
       if (typeof e.code === "number" && e.code !== 0)
         return { code: e.code, stdout: Buffer.alloc(0), stderr: Buffer.isBuffer(e.stderr) ? e.stderr : Buffer.from(typeof e.stderr === "string" ? e.stderr : "") };
       const failure = this.runnerGitFailure(err, loggedArgs);

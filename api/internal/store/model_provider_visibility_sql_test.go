@@ -225,13 +225,15 @@ var visibilityTable = map[string]visEntry{
 		claudeMust: []string{"p.engine = 'claude'"},
 		codexMust:  []string{"p.engine = 'codex'"},
 		grantAware: true, callers: []string{"handler/providers_source.go"}},
-	"LockModelProviderForShare":                    {class: classVIS, id: "@owner_user_id::uuid", exact: exactSQL["LockModelProviderForShare"]},
+	"LockModelProviderForShare":                    {class: classVIS, id: "@owner_user_id::uuid", exact: exactSQL["LockModelProviderForShare"], callers: []string{evalFreezeFile, "handler/providers.go", "workersvc/issue_provider.go"}},
 	"GetModelProviderRevisionForOwner":             {class: classVIS, id: "@owner_user_id::uuid", exact: exactSQL["GetModelProviderRevisionForOwner"]},
 	"LockProviderBindingRevisionForKeyShareNowait": {class: classVIS, id: "@owner_user_id::uuid", exact: exactSQL["LockProviderBindingRevisionForKeyShareNowait"]},
 	"ListRunProviderNames": {class: classVIS, id: "r.user_id", exact: exactSQL["ListRunProviderNames"],
 		grantAware: true, callers: []string{"workersvc/run_provider_names.go"}},
+	"ListScheduleProviderNames": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["ListScheduleProviderNames"],
+		callers: []string{"handler/schedules_dto.go"}},
 	"ListVisibleProviders": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["ListVisibleProviders"],
-		grantAware: true, callers: []string{"handler/providers.go"}},
+		grantAware: true, callers: []string{"handler/providers.go", "workersvc/issue_provider.go", "workersvc/issue_provider_preview.go"}},
 	// evalsvc/credential.go (eval candidate freeze) reads a per-user-key or owned definition through this
 	// grant-aware read after LockModelProviderForShare, which admits no operator_key definition. For an explicit
 	// organization-funded id (freezeOperatorCandidate) it is the gate that runs BEFORE the definition lock: a caller who is not
@@ -239,7 +241,7 @@ var visibilityTable = map[string]visEntry{
 	// administrator's in-flight edit. The freeze takes nothing else from that row; every fact it keeps is read
 	// after the definition lock.
 	"GetVisibleProviderForUse": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["GetVisibleProviderForUse"],
-		grantAware: true, callers: []string{evalFreezeFile, "handler/providers.go", "handler/providers_probe.go", "handler/providers_source.go"}},
+		grantAware: true, callers: []string{evalFreezeFile, "handler/providers.go", "handler/providers_probe.go", "handler/providers_source.go", "workersvc/issue_provider.go"}},
 	// The select lock (R6): FOR SHARE, the same predicate; the grant and usability are re-read by a separate
 	// statement after it (a locking statement's own predicate sees its pre-wait snapshot).
 	"LockProviderForSelect": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["LockProviderForSelect"],

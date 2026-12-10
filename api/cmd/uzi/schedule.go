@@ -210,7 +210,7 @@ func newScheduleCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 			"--prompt optionally overrides its instruction) — and exactly one TIMING — --at <RFC3339> (fires once) or --cron\n" +
 			"<expr> (recurring, interpreted in --tz). Repeat --repo to create the same schedule\n" +
 			"on N repos at once: a CLIENT-SIDE fan-out of one independent create per --repo.",
-		Args: cobra.NoArgs,
+		Args: validateCreateProviderArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			// The client is built first (PRD #1247 M6): buildScheduleRequest resolves an
 			// optional --token label through it (auto|default|inherit need no round-trip).
@@ -278,6 +278,7 @@ func newScheduleCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	create.Flags().Int("capacity-limit", 0, "unfinished runs limit (1..50; requires --room-needed)")
 	create.Flags().Int("room-needed", 0, "room required before sending issues (requires --capacity-limit)")
 	create.Flags().String("guidance", "", "optional owner guidance injected into the run instruction (--issue/--sweep only)")
+	create.Flags().String("provider", "", "model provider name or UUID, or 'none' for vendor credentials only (issue and sweep schedules); omit to inherit the account selection")
 	create.Flags().String("model", "", "model alias (opus/sonnet/haiku/fable) or a custom model ID for runs this schedule fires; empty uses your worker model for the schedule's harness (valid on all targets)")
 	create.Flags().String("output", "", "output mode for a prompt schedule: mr (default) | issues; empty inherits the job/catalog default")
 	create.Flags().Bool("apply-model-to-agents", false, "also apply the schedule's model to every subagent (overrides each agent's own model pin); default off keeps per-agent pins")
@@ -390,10 +391,10 @@ func newScheduleEditCmd(env Env, gf *globalFlags) *cobra.Command {
 		Short: "Edit a schedule's mutable config in place",
 		Long: "Edit the mutable configuration of an existing schedule WITHOUT churning its id\n" +
 			"or run history (unlike a delete-and-recreate). Any field you do not pass keeps its\n" +
-			"stored value, so you can change one thing without restating the rest. Editing config\n" +
-			"REVIVES a terminal schedule (status returns to active) — a recurring one resumes on\n" +
-			"its next fire, while a fired one-shot needs a fresh `--at` in the future. It does NOT\n" +
-			"un-pause: a paused schedule (enabled=false) stays paused after an edit; turning a\n" +
+			"stored value. An edit that only sets or clears --provider keeps the schedule status\n" +
+			"and pending fire time. Other edits can revive a terminal schedule. A recurring\n" +
+			"schedule resumes at its next fire, and a fired one-shot needs a future --at. A\n" +
+			"paused schedule (enabled=false) stays paused after an edit. Turning a\n" +
 			"schedule off or back on is `schedule pause`/`resume`, which this verb never touches.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -429,7 +430,12 @@ func newScheduleEditCmd(env Env, gf *globalFlags) *cobra.Command {
 				}
 				runSweepLabelGuardrail(cmd, env, gf, c, []string{targetRepo}, newLabels, createMissing)
 			}
-			updated, err := c.PatchSchedule(cmd.Context(), id, req)
+			var updated apitypes.ScheduleDTO
+			if req.providerOnly {
+				updated, err = c.PatchScheduleProvider(cmd.Context(), id, req.Provider)
+			} else {
+				updated, err = c.PatchSchedule(cmd.Context(), id, req.ScheduleRequest)
+			}
 			if err != nil {
 				return err
 			}
@@ -438,7 +444,11 @@ func newScheduleEditCmd(env Env, gf *globalFlags) *cobra.Command {
 				return p.JSON(updated)
 			}
 			if !gf.quiet {
-				p.Printf("updated %s · %s · next %s\n", updated.ID, scheduleWhen(updated), scheduleNext(updated, time.Now()))
+				provider := ""
+				if req.Provider.Present {
+					provider = " · provider " + uzicli.CellText(scheduleProviderCell(updated))
+				}
+				p.Printf("updated %s · %s · next %s%s\n", uzicli.CellText(updated.ID), uzicli.CellText(scheduleWhen(updated)), scheduleNext(updated, time.Now()), provider)
 			}
 			return nil
 		},
@@ -469,6 +479,7 @@ func newScheduleEditCmd(env Env, gf *globalFlags) *cobra.Command {
 	edit.Flags().Bool("clear-max-issues", false, "clear the sweep cap back to unlimited (sweep target only)")
 	edit.Flags().Bool("clear-mr-rework", false, "clear the stored MR-rework override back to inherit (the account default)")
 	edit.Flags().Bool("apply-model-to-agents", false, "set whether the schedule's model also overrides every subagent's model pin")
+	edit.Flags().String("provider", "", "change the model provider (issue and sweep schedules): name or UUID, 'none' for vendor credentials only, or an empty string to inherit the account selection")
 	edit.Flags().String("model", "", "change the model alias (opus/sonnet/haiku/fable) or custom model ID for runs this schedule fires; empty string clears it back to your worker model for the schedule's harness (valid on every target)")
 	edit.Flags().String("output", "", "change the output mode for a prompt schedule: mr | issues; empty string clears it back to the job/catalog default (prompt-target schedules only)")
 	edit.Flags().String("repo", "", "repoint the schedule to another repo by id (sweep/prompt targets; an issue-target schedule cannot be repointed)")

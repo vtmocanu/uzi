@@ -106,21 +106,20 @@ func (f *fakeRuns) admitOnce(p *workersvc.OnceFireProgress) error {
 	return f.ledger.admit(p)
 }
 
-// finishOnce commits the ledger row with the run (same transaction) and then, for a scripted
-// lost ack, fails the call.
+// finishOnce records the ledger row when applicable, then fails the call on a scripted lost ack.
 func (f *fakeRuns) finishOnce(p *workersvc.OnceFireProgress, iid int64, run store.Run) (store.Run, error) {
 	if p != nil && f.ledger != nil {
 		f.ledger.record(p, run.ID)
-		if err := f.lostAck[iid]; err != nil {
-			return store.Run{}, err
-		}
+	}
+	if err := f.lostAck[iid]; err != nil {
+		return store.Run{}, err
 	}
 	return run, nil
 }
 
 // WriteOnceFireSummary is the in-memory summary transaction: the snapshot is the due row and the
 // ledger, and the chosen write lands in the fakeStore's usual buckets.
-func (f *fakeRuns) WriteOnceFireSummary(ctx context.Context, scheduleID, userID uuid.UUID, fireEpoch int64, compose func(workersvc.OnceFireSnapshot) (workersvc.OnceFireWrite, error)) (workersvc.OnceFireSummaryResult, error) {
+func (f *fakeRuns) WriteOnceFireSummary(ctx context.Context, scheduleID, userID uuid.UUID, fireEpoch int64, compose func(workersvc.OnceFireSnapshot) (workersvc.OnceFireWrite, error), _ ...store.RunSchedule) (workersvc.OnceFireSummaryResult, error) {
 	f.summaryCalls++
 	if f.summaryErr != nil {
 		return workersvc.OnceFireSummaryResult{}, f.summaryErr

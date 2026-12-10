@@ -26,10 +26,14 @@ vi.mock("../lib/api", async (original) => ({
   ...(await original<typeof import("../lib/api")>()),
   api: {
     getEval: vi.fn(),
+    getEvalReport: vi.fn(),
+    getEvalPatch: vi.fn(),
     cancelEval: vi.fn(),
     deleteEval: vi.fn(),
     listRepos: vi.fn(),
     listEvals: vi.fn(),
+    compareEvals: vi.fn(),
+    putEvalWeights: vi.fn(),
     listProviders: vi.fn(),
     getBoard: vi.fn(),
     createEval: vi.fn(),
@@ -148,6 +152,69 @@ describe.each(["dawn", "ember"])("eval detail at %s, 390px", (theme) => {
       expect(style.boxShadow, `${stop.tagName} ring`).not.toBe("none");
     }
   });
+  it("keeps the settled evidence readable and reachable by keyboard", async () => {
+    await page.viewport(WIDTH, 844);
+    document.documentElement.setAttribute("data-theme", theme);
+    ctl.reset("fixtures");
+    vi.mocked(api.getEval).mockImplementation(evalsApi.getEval);
+    vi.mocked(api.getEvalReport).mockImplementation(evalsApi.getEvalReport);
+    vi.mocked(api.listRepos).mockResolvedValue({ repos: [{ id: "repo-uzi", path_with_namespace: "vtmocanu/uzi" }] as Repo[] });
+
+    render(
+      <MemoryRouter initialEntries={["/evals/eval-completed"]}>
+        <main className="min-w-0 px-4 py-4">
+          <Routes><Route path="/evals/:id" element={<EvalView />} /></Routes>
+        </main>
+      </MemoryRouter>,
+    );
+    await screen.findByRole("columnheader", { name: "Cross grade" });
+    const scroller = screen.getByRole("region", { name: "Trial table" });
+    const rows = within(scroller).getAllByRole("rowheader");
+    expect(rows.map((th) => th.textContent)).toEqual(["AA1", "BB1", "AA2", "BB2"]);
+    const a1 = within(rows[0].closest("tr")!);
+    expect(a1.getByText("Limit waits").nextElementSibling?.textContent).toBe("1");
+    const a2 = within(rows[2].closest("tr")!);
+    expect(a2.getByText("Reviewers disagree")).toBeTruthy();
+    expect(a2.getByText("Ungradable")).toBeTruthy();
+    const cost = a2.getByText("Trial cost").nextElementSibling;
+    expect(cost?.textContent).toBe("Unavailable");
+    const publication = screen.getByRole("region", { name: "Publication evidence" });
+    expect(within(publication).getByText(/optional browser tests.*app 15368/, { selector: "li" }).textContent).toContain("Ungraded");
+    expect(screen.getByText("Active time includes any usage-limit waits.")).toBeTruthy();
+
+    scroller.focus();
+    await userEvent.tab();
+    expect(document.activeElement).toBe(a1.getByRole("link", { name: "Open the run for trial A1" }));
+    await userEvent.tab();
+    const lead = a1.getAllByText("Rubric and reviewer")[0];
+    expect(document.activeElement).toBe(lead);
+    expect(lead.matches(":focus-visible")).toBe(true);
+    expect(getComputedStyle(lead).boxShadow).not.toBe("none");
+    await userEvent.keyboard("{Enter}");
+    expect(lead.closest("details")?.open).toBe(true);
+    expect(a1.getByText("Same model as trial")).toBeTruthy();
+    expect(a1.getAllByText("Score 5 of 5").length).toBeGreaterThan(0);
+    await userEvent.tab();
+    await userEvent.tab();
+    expect(document.activeElement).toBe(a1.getByText("Holdout evidence"));
+    await userEvent.tab();
+    const download = a1.getByRole("button", { name: "Download patch for trial A1" });
+    expect(document.activeElement).toBe(download);
+    const buttonBounds = download.getBoundingClientRect();
+    expect(buttonBounds.left).toBeGreaterThan(rows[0].getBoundingClientRect().right);
+    expect(buttonBounds.right).toBeLessThan(scroller.getBoundingClientRect().right);
+    expect(api.getEvalPatch).not.toHaveBeenCalled();
+
+    scroller.scrollLeft = scroller.scrollWidth;
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    const box = scroller.getBoundingClientRect();
+    expect(scroller.scrollLeft).toBeGreaterThan(0);
+    for (const cell of rows) {
+      expect(getComputedStyle(cell).position).toBe("sticky");
+      expect(Math.abs(cell.getBoundingClientRect().left - box.left)).toBeLessThan(2);
+    }
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(WIDTH);
+  });
 });
 
 describe.each(["dawn", "ember"])("eval list at %s, 390px", (theme) => {
@@ -194,6 +261,117 @@ describe.each(["dawn", "ember"])("eval list at %s, 390px", (theme) => {
     expect(cell.getBoundingClientRect().width).toBeGreaterThanOrEqual(150);
     const lineHeight = parseFloat(getComputedStyle(atlas).lineHeight);
     expect(atlas.getBoundingClientRect().height).toBeLessThanOrEqual(lineHeight * 2 + 1);
+  });
+});
+
+describe.each(["dawn", "ember"])("eval comparison at %s, 390px", (theme) => {
+  it("supports keyboard selection and discovery with readable stats and owner weights", async () => {
+    await page.viewport(WIDTH, 844);
+    document.documentElement.setAttribute("data-theme", theme);
+    ctl.reset("fixtures");
+    vi.mocked(api.listEvals).mockImplementation(evalsApi.listEvals);
+    vi.mocked(api.compareEvals).mockImplementation(evalsApi.compareEvals);
+    vi.mocked(api.putEvalWeights).mockImplementation(evalsApi.putEvalWeights);
+    vi.mocked(api.listRepos).mockResolvedValue({
+      repos: [{ id: "repo-uzi", path_with_namespace: "vtmocanu/uzi" }] as Repo[],
+    });
+    render(
+      <MemoryRouter initialEntries={["/evals"]}>
+        <main className="min-w-0 px-4 py-4">
+          <Routes><Route path="/evals" element={<Evals />} /></Routes>
+        </main>
+      </MemoryRouter>,
+    );
+
+    const list = await screen.findByRole("region", { name: "Eval list" });
+    const checkbox = within(list).getByRole<HTMLInputElement>("checkbox", { name: /issue #4801,/ });
+    within(list).getByRole("link", { name: "#4810" }).focus();
+    await userEvent.tab();
+    expect(document.activeElement).toBe(checkbox);
+    expect(checkbox.matches(":focus-visible")).toBe(true);
+    expect(getComputedStyle(checkbox).boxShadow).not.toBe("none");
+    const box = checkbox.getBoundingClientRect();
+    expect(box.left).toBeGreaterThanOrEqual(list.getBoundingClientRect().left);
+    expect(box.right).toBeLessThanOrEqual(WIDTH);
+    await userEvent.keyboard(" ");
+    expect(checkbox.checked).toBe(true);
+
+    const submit = screen.getByRole("button", { name: "Compare selected evals" });
+    list.focus();
+    await userEvent.tab({ shift: true });
+    expect(document.activeElement).toBe(submit);
+    await userEvent.keyboard("{Enter}");
+    await screen.findByText("Pass-rate difference: Insufficient data");
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Compare evals" }));
+    const passTable = screen.getByRole("table", { name: "Model-review pass rates" });
+    expect(within(passTable).getAllByRole("cell", { name: "9.453% to 90.547%" })).toHaveLength(2);
+    expect(screen.getByText("Active selector: Explicit IDs · 1 selected")).toBeTruthy();
+
+    await userEvent.tab();
+    await userEvent.tab();
+    await userEvent.tab();
+    const discover = screen.getByRole("button", { name: "Discover evals by fingerprint" });
+    expect(document.activeElement).toBe(discover);
+    expect(discover.matches(":focus-visible")).toBe(true);
+    await userEvent.keyboard("{Enter}");
+    await screen.findByText("Pass-rate difference: not assessed");
+    expect(screen.getByRole("heading", { name: "Eligible evals (3)" })).toBeTruthy();
+
+    const refresh = screen.getByRole("button", { name: "Refresh comparison" });
+    const passRates = screen.getByRole("region", { name: "Pass rates table" });
+    refresh.focus();
+    await userEvent.tab();
+    expect(document.activeElement).toBe(passRates);
+    expect(passRates.matches(":focus-visible")).toBe(true);
+    expect(passRates.scrollWidth).toBeGreaterThan(passRates.clientWidth);
+    await userEvent.keyboard("{ArrowRight}");
+    await expect.poll(() => passRates.scrollLeft).toBeGreaterThan(0);
+
+    const paired = screen.getByRole("region", { name: "Paired differences table" });
+    expect(paired.tabIndex).toBe(0);
+    expect(paired.scrollWidth).toBeGreaterThan(paired.clientWidth);
+    const pairedTable = within(paired).getByRole("table", { name: "Paired issue differences" });
+    expect(within(pairedTable).getByRole("cell", { name: "0.25 to 0.75" })).toBeTruthy();
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(WIDTH);
+
+    const quality = screen.getByRole("spinbutton", { name: "Quality weight" });
+    const cost = screen.getByRole("spinbutton", { name: "Cost weight" });
+    const activeTime = screen.getByRole("spinbutton", { name: "Active time weight" });
+    await page.getByRole("spinbutton", { name: "Quality weight" }).fill("75.01");
+    expect(document.activeElement).toBe(quality);
+    await userEvent.tab();
+    expect(document.activeElement).toBe(cost);
+    await userEvent.tab();
+    expect(document.activeElement).toBe(activeTime);
+    expect(getComputedStyle(activeTime).boxShadow).not.toBe("none");
+    await page.getByRole("spinbutton", { name: "Active time weight" }).fill("0");
+    await userEvent.tab();
+    const save = screen.getByRole("button", { name: "Save weights" });
+    expect(document.activeElement).toBe(save);
+    await userEvent.keyboard("{Enter}");
+    await screen.findByRole("columnheader", { name: "Saved weights" });
+    expect(screen.getByText("Weights saved.")).toBeTruthy();
+    expect(api.putEvalWeights).toHaveBeenCalledTimes(1);
+    const comparisonCalls = vi.mocked(api.compareEvals).mock.calls;
+    expect(comparisonCalls).toHaveLength(3);
+    expect(comparisonCalls[2][0]).toEqual(comparisonCalls[1][0]);
+    expect(document.activeElement).toBe(save);
+
+    refresh.focus();
+    await userEvent.keyboard("{Enter}");
+    await screen.findByRole("columnheader", { name: "Saved weights" });
+    await expect.poll(() => refresh.getAttribute("aria-disabled")).toBe("false");
+    expect(document.activeElement).toBe(refresh);
+    expect(comparisonCalls).toHaveLength(4);
+    expect(comparisonCalls[3][0]).toEqual(comparisonCalls[2][0]);
+
+    await page.getByRole("spinbutton", { name: "Quality weight" }).fill("60");
+    await userEvent.keyboard("{Enter}");
+    await expect.poll(() => vi.mocked(api.putEvalWeights).mock.calls.length).toBe(2);
+    await expect.poll(() => save.getAttribute("aria-disabled")).toBe("false");
+    expect(document.activeElement).toBe(quality);
+    expect((quality as HTMLInputElement).value).toBe("60");
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(WIDTH);
   });
 });
 

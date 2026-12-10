@@ -66,6 +66,17 @@ describe("startPreviewKey", () => {
     );
   });
 
+  it("separates repo, issue, named provider, and vendor-only requests", () => {
+    const defaults = { harness: null, credential_override: null };
+    const issue = { ...defaults, repo_id: "repo-a", issue_iid: 7 };
+    const keys = [
+      defaults, issue, { ...issue, repo_id: "repo-b" }, { ...issue, issue_iid: 8 },
+      { ...issue, provider: "gateway-id" }, { ...issue, provider: "other-gateway-id" }, { ...issue, provider: "none" },
+    ].map(startPreviewKey);
+    expect(new Set(keys).size).toBe(7);
+    expect(startPreviewKey({ ...issue, provider: null })).toBe(startPreviewKey(issue));
+  });
+
   it("separates choices including the secret id", () => {
     const a = startPreviewKey({ harness: null, credential_override: { mode: "pinned", secret_id: "a" } });
     const b = startPreviewKey({ harness: null, credential_override: { mode: "pinned", secret_id: "b" } });

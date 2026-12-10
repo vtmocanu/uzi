@@ -8,11 +8,16 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/schedtmpl"
 	"github.com/vtmocanu/uzi/api/internal/settings"
+	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
 // validateScheduleRemoval uses the effective selector and live eligibility label.
 // False and omitted flags permit the existing schedule configurations unchanged.
 func (h *Handler) validateScheduleRemoval(ctx context.Context, req apitypes.ScheduleRequest, selector string) (int, string) {
+	return h.validateScheduleRemovalOn(ctx, h.q, req, selector)
+}
+
+func (h *Handler) validateScheduleRemovalOn(ctx context.Context, q *store.Queries, req apitypes.ScheduleRequest, selector string) (int, string) {
 	if req.RemoveLabelOnDispatch == nil || !*req.RemoveLabelOnDispatch {
 		return 0, ""
 	}
@@ -33,7 +38,13 @@ func (h *Handler) validateScheduleRemoval(ctx context.Context, req apitypes.Sche
 	}
 	uzi := settings.DefaultUziLabel
 	if h.settings != nil {
-		live, err := h.settings.UziLabel(ctx)
+		reader := h.settings
+		if q != h.q {
+			// A locked schedule edit cannot acquire a second connection on cache
+			// refresh. UziLabel is database-backed with a compiled default.
+			reader = settings.New(q, 0)
+		}
+		live, err := reader.UziLabel(ctx)
 		if err != nil {
 			// Fail closed: with the configured label unknown, the default would let a
 			// custom eligibility label be removed on dispatch.

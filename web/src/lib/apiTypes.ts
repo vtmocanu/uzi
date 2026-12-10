@@ -394,10 +394,13 @@ type EffectiveRefusal =
   | "credential_override_harness_unsupported" | "credential_override_invalid"
   | "model_incompatible_with_harness" | "provider_source_unusable"
   | "provider_lane_unsupported" | "provider_model_unmapped" | "provider_binding_stale"
-  | "provider_destination_not_allowed" | "credential_override_provider_source" | "provider_not_granted";
+  | "provider_destination_not_allowed" | "credential_override_provider_source" | "provider_not_granted"
+  | "provider_not_found" | "provider_ambiguous" | "provider_mode_unsupported" | "provider_harness_conflict"
+  | "harness_label_invalid" | "harness_label_conflict";
 /** PRD #4540 R7: `not_granted` comes with `provider_source_unusable` when the selected
  *  organization-funded provider is no longer shared with the caller. */
-type EffectiveRefusalDetail = "credential_disabled" | "codex_pool_unavailable" | "not_granted";
+type EffectiveRefusalDetail = "credential_disabled" | "codex_pool_unavailable" | "not_granted"
+  | "provider_missing" | "retired" | "base_url_not_allowed" | "key_missing" | "key_disabled" | "provider_invalid" | "binding_changed";
 type EffectiveModelSetting = "worker_model" | "planning_model" | "judge_model" | "summary_model" | "task_review_model" | "cross_check_plan" | "cross_check_code";
 type EffectiveEffortSetting = "worker_effort" | "planning_effort" | "task_review_effort" | "cross_check_plan" | "cross_check_code";
 
@@ -493,6 +496,9 @@ export interface StartPreviewCredentialOverride {
 
 /** POST /api/me/effective-settings/start-preview body. */
 export interface StartPreviewRequest {
+  repo_id?: string | null;
+  issue_iid?: number | null;
+  provider?: string | null;
   harness: string | null;
   credential_override: StartPreviewCredentialOverride | null;
   /** PRD #3250: the start-time model, shape-checked like run create (no trim). A model opts the
@@ -522,7 +528,15 @@ export interface StartPreviewAlternative {
  *  the same reason. A credential refusal leaves `credential` null; `model_incompatible_with_harness`
  *  keeps it whenever the credential resolves, and is null only when, on a request that named the
  *  harness, it superseded a credential refusal (create checks that model first). */
+export interface StartPreviewProvider {
+  id: string;
+  name: string;
+  engine: string;
+}
+
 export interface StartPreview {
+  provider_candidates?: StartPreviewProvider[];
+  provider?: StartPreviewProvider;
   version: number;
   harness: HarnessValue | null;
   refusal: EffectiveRefusal | null;
@@ -554,6 +568,9 @@ type ScheduleRefusal =
  *  `target` is required; with it, supplied fields replace the stored ones. `harness`, `model` and
  *  `credential_override` distinguish omitted (as stored) from null (clear). */
 export interface ScheduleSettingsPreviewRequest {
+  provider?: string | null;
+  repo_id?: string;
+  issue_iid?: number;
   schedule_id?: string;
   target?: string;
   harness?: string | null;
@@ -600,6 +617,8 @@ export interface ScheduleAlternative {
  *  save-step failure, a failure before the harness is decided, a fire-rule refusal on a known
  *  harness, or when every alternative is refused for the same reason. */
 export interface ScheduleSettingsPreview {
+  provider_candidates?: StartPreviewProvider[];
+  provider?: StartPreviewProvider;
   version: number;
   harness: HarnessValue | null;
   refusal: ScheduleRefusal | null;
@@ -3015,6 +3034,7 @@ export type ScheduleSkipReason =
   | "provider_binding_stale"
   | "provider_destination_not_allowed"
   | "provider_not_granted"
+  | "schedule_dispatch_stale"
   | "credential_override_provider_source"
   | "ci_green"
   | "ci_already_handled"
@@ -3044,6 +3064,7 @@ export interface LastFireStarted {
 // One candidate a persisted fire considered but started nothing for, with its typed
 // reason (never free text).
 export interface LastFireSkip {
+  detail?: string;
   issue_iid: number | null;
   title: string;
   reason: ScheduleSkipReason;
@@ -3110,6 +3131,9 @@ export interface CIEpisodePage {
 }
 
 export interface Schedule {
+  /** A saved UUID or "none". Omitted means account inheritance. */
+  provider?: string;
+  provider_name?: string;
   ci_artifacts?: string[];
   ci_workflows?: string[];
   ci_episodes?: CIEpisodePage;
@@ -3297,6 +3321,8 @@ export interface ScheduleCatalog {
 // wait_on_limit=true, enabled=true). On PATCH a field present is applied and an
 // absent one is left unchanged, so a per-row enable toggle sends just { enabled }.
 export interface ScheduleInput {
+  /** A name or ID, "none" for vendor credentials, or null to restore inheritance. */
+  provider?: string | null;
   // Omitted preserves PATCH selectors; null or [] fetches no artifacts.
   ci_artifacts?: string[] | null;
   // Omitted preserves PATCH selectors; null or [] watches all workflows.
@@ -4412,6 +4438,8 @@ export interface Run {
   /** The provider's name for display. null for a vendor run OR when the provider has since been
    *  deleted (provider_id is then still set). UNTRUSTED user text: render as escaped plain text. */
   provider_name?: string | null;
+  /** Explicit provider or vendor-only choice. Omitted for inherited selection. */
+  provider_choice?: "named" | "none";
   /** Repo display path on detail reads; absent on older servers, empty when unavailable. */
   repo_path?: string;
   /** Frozen repo inference policy; explicit requirements take precedence. */
@@ -5309,6 +5337,8 @@ export interface RunStartBody {
   harness?: Harness;
   model?: string;
   effort?: string;
+  /** Omit to use the account source. A provider ID selects a gateway; "none" uses vendor credentials. */
+  provider?: string;
 }
 
 /** CredentialEpoch is one claim's credential attribution (PRD #1247 M1, D7): the
@@ -8267,6 +8297,74 @@ export interface EvalListPage {
   next_cursor?: string;
 }
 
+/** GET /api/evals/compare accepts exactly one selector. IDs retain their request order. */
+export type EvalComparisonSelector = { ids: readonly string[]; fingerprint?: never } | { fingerprint: string; ids?: never };
+
+export interface EvalComparison {
+  pass_rate_difference_status: string;
+  fingerprint: string;
+  eval_ids: string[];
+  excluded_evals: { eval_id: string; reason: string }[];
+  candidates: [EvalComparisonCandidate, EvalComparisonCandidate];
+  quality: EvalComparisonMetric;
+  cost_usd: EvalComparisonMetric;
+  active_ms: EvalComparisonMetric;
+  trade_off: {
+    descriptive: boolean;
+    non_dominated: string[];
+    unknown_cost: string[];
+    unavailable_quality: string[];
+  };
+  composite: {
+    descriptive: boolean;
+    status: string;
+    weight_source: string;
+    weights: EvalWeights;
+    effective_weights: EvalWeights;
+    dropped_terms: string[];
+    scores: [number | null, number | null];
+  };
+}
+
+export interface EvalComparisonCandidate {
+  label: string;
+  fingerprint: string;
+  passes: number;
+  n: number;
+  ungraded: number;
+  pending: number;
+  pass_rate: number | null;
+  pass_interval: EvalInterval | null;
+  infrastructure_failures: string[] | null;
+  stopped_trials: { id: string; reason: string }[] | null;
+  quality_excluded_trials: string[] | null;
+  estimates: Record<"quality" | "cost_usd" | "active_ms", EvalEstimate>;
+}
+
+export interface EvalComparisonMetric {
+  n: number;
+  mean: number | null;
+  interval: EvalInterval | null;
+  status: string;
+  better_candidate?: string;
+}
+
+export interface EvalInterval {
+  lower: number;
+  upper: number;
+}
+
+export interface EvalWeights {
+  quality: number;
+  cost: number;
+  active_time: number;
+}
+
+interface EvalEstimate {
+  value: number | null;
+  n: number;
+}
+
 /** The holdout outcome a trial row carries once its holdout settled. */
 export interface EvalTrialHoldout {
   verdict: string;
@@ -8392,6 +8490,106 @@ export interface EvalView {
   failure_reason?: string;
   admission_summary: EvalAdmissionSummary;
   trial_id?: string;
+}
+
+/** GET /api/evals/{id}/report embeds the frozen view and owner-visible evidence. */
+export interface EvalReport extends EvalView {
+  publications?: EvalReportPublication[];
+  publication_reason?: string;
+  publication_ci_notice?: string;
+  preferences?: EvalReportPreference[];
+  preference_tallies?: EvalReportPreferenceTally[];
+  grades?: EvalReportGrade[];
+  candidate_counts: EvalReportCandidate[] | null;
+  cost_notice: string;
+  timing_notice: string;
+}
+
+export interface EvalReportCandidate {
+  label: string;
+  passes: number;
+  denominator: number;
+  infrastructure_failures: number;
+  ungraded?: number;
+  pending?: number;
+  all_trials_passed?: "yes" | "no" | "unavailable";
+  timing_notice?: string;
+}
+
+export interface EvalReportPublication {
+  trial_id: string;
+  stage: string;
+  reason?: string;
+  rename_cleanup?: {
+    publication_id: string;
+    source_ref: string;
+    repository_id: string;
+    forge_origin: string;
+  };
+  ci_on_live_target?: {
+    pr_id: number | string;
+    pr_number: number | string;
+    repository_id: number | string;
+    source_ref?: string;
+    target_ref?: string;
+    head_sha?: string;
+    published_base_sha?: string;
+    checks: {
+      app_id: number | string;
+      name: string;
+      status: string;
+      check_run_id?: number | string;
+      observed_at?: string;
+      observed_base_sha?: string;
+    }[];
+  };
+}
+
+export interface EvalPublicationCleanupVerification {
+  publication_id: string;
+  stage: "released";
+}
+
+export type EvalReportUsage = Partial<Omit<RunUsage, "cost_usd">>;
+
+export interface EvalReportGrade {
+  trial_id: string;
+  reviewer: string;
+  reviewer_shares_model?: boolean;
+  reviewer_model_identity?: string;
+  usage: EvalReportUsage | null;
+  cost_usd?: number;
+  result?: {
+    rubric_version: number;
+    verdict: "pass" | "fail" | "unknown";
+    criteria?: Record<string, { score: number | null; evidence: string }>;
+    findings?: string[];
+    reason?: string;
+  };
+}
+
+export interface EvalReportPreference {
+  ordinal: number;
+  reviewer: string;
+  outcome: string;
+  reason?: string;
+  orders: {
+    order: number;
+    x_trial_id?: string;
+    y_trial_id?: string;
+    run_id?: string;
+    skip_reason?: string;
+    result?: { rubric_version: number; preference: "X" | "Y" | "tie" | "unknown"; reason?: string };
+    usage?: EvalReportUsage | null;
+    cost_usd?: number;
+  }[];
+}
+
+export interface EvalReportPreferenceTally {
+  reviewer: string;
+  compared: number;
+  requested: number;
+  outcomes: Record<string, number>;
 }
 
 /** POST /api/evals. A changed form needs a new idempotency_key; a retried submit reuses it. */

@@ -11,7 +11,7 @@ Shared names, invariants and decisions for the child PRDs indexed by umbrella #4
 | D (#4811) | prds/done/4811-evals-draft-prs.md | Default-on (per-repo opt-out) draft-PR publication of frozen trials + CI evidence on the live target, shown beside grades and never changing the pass classification (CLI/API) | A |
 | E (#4812) | prds/4812-evals-hidden-tests.md | Owner-curated hidden test bundle per eval, verified red on base, run after freeze in a credential-free sandbox; results join the pass rule (CLI/API) | A, B |
 | F (#4813) | prds/done/4813-evals-statistics.md | Uncertainty and trade-off computation: intervals, insufficient-data rule, Pareto set, owner-weighted composite (CLI/API) | A, B |
-| C (#4814) | prds/4814-evals-tab.md | LAST: web Evals tab rendering everything (create with consent, watch, trials, both reviewer scores, PR/CI evidence, holdout results, statistics) | A, B, D, E, F |
+| C (#4814) | prds/done/4814-evals-tab.md | LAST: web Evals tab rendering everything (create with consent, watch, trials, both reviewer scores, PR/CI evidence, holdout results, statistics) | A, B, D, E, F |
 
 Maintainer decisions (2026-11-28):
 

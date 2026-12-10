@@ -18,12 +18,12 @@ type partialGateCancelRuns struct {
 	cancel context.CancelFunc
 }
 
-func (r *partialGateCancelRuns) CreateScheduledAutopilotRun(ctx context.Context, user, repo uuid.UUID, iid int64, description string, wait *bool, rework *bool, model *string, subagent bool, credential *workersvc.CredentialOverride, harness *workersvc.Harness, progress *workersvc.OnceFireProgress) (store.Run, error) {
+func (r *partialGateCancelRuns) CreateScheduledAutopilotRun(ctx context.Context, user, repo uuid.UUID, iid int64, description string, wait *bool, rework *bool, model *string, subagent bool, credential *workersvc.CredentialOverride, harness *workersvc.Harness, progress *workersvc.OnceFireProgress, dispatch ...workersvc.ScheduleDispatch) (store.Run, error) {
 	if iid == 97 {
 		r.cancel()
 		return store.Run{}, workersvc.ErrTerminalConsumerGateBusy
 	}
-	return r.fakeRuns.CreateScheduledAutopilotRun(ctx, user, repo, iid, description, wait, rework, model, subagent, credential, harness, progress)
+	return r.fakeRuns.CreateScheduledAutopilotRun(ctx, user, repo, iid, description, wait, rework, model, subagent, credential, harness, progress, dispatch...)
 }
 
 // partialGateAdvanceStore records whether a recurring advance ran under a bounded, detached
