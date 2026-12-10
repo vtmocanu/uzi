@@ -304,3 +304,8 @@ switching selectors during a weight save. The Evals guide describes this flow.
   (`web/src/pages/evals/`, `useEvalSnapshot.ts`). The deferred draft-review timing
   races (#5083) stay out of scope. If M4 completes, the PR may close #4814;
   otherwise it references #4814 without closing it.
+- 2026-12-10: the terminal report polls while the payload identifies pending
+  work. An empty publication section without a retry reason, or ungraded CI
+  before the first matching observation, can look settled. The page reads
+  again on visibility return or explicit refresh. #5100 tracks exposing these
+  pending states through the report.

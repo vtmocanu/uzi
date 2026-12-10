@@ -1,7 +1,7 @@
 // /evals/:id (PRD #4814 M1): one eval's frozen configuration and its trials, polled while it runs.
 //
-// The route element remounts the page per id (EvalView keys EvalViewPage by it), so no state,
-// read or confirm dialog can carry over from one eval to the next. Every value is the server's
+// The route element remounts the page per owner and eval, so no state, read or confirm dialog can
+// carry over when either changes. Every value is the server's
 // frozen admission summary rendered as text; nothing here recomputes it. A missing eval and
 // another owner's eval both answer 404 and render one generic "Eval unavailable" state that
 // echoes no server detail.
@@ -11,6 +11,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
+import { useOptionalAuth } from "../auth/AuthContext";
 import { api } from "../lib/api";
 import type {
   EvalAdmissionCandidate,
@@ -52,7 +53,8 @@ const TERMINAL = new Set(["completed", "cancelled", "failed"]);
 
 export function EvalView() {
   const { id = "" } = useParams();
-  return <EvalViewPage key={id} id={id} />;
+  const ownerID = useOptionalAuth()?.user?.id;
+  return <EvalViewPage key={`${ownerID ?? ""}:${id}`} id={id} />;
 }
 
 type Notice = { tone: "success" | "info" | "danger"; text: string };
@@ -104,7 +106,9 @@ function EvalViewPage({ id }: { id: string }) {
     idOf: (report) => report.id,
     isSettled: reportIsSettled,
   });
-  const refresh = reportPhase ? reportSnap.refresh : snap.refresh;
+  const reportPhaseRef = useRef(reportPhase);
+  reportPhaseRef.current = reportPhase;
+  const refresh = () => reportPhaseRef.current ? reportSnap.refresh() : snap.refresh();
   const [confirm, setConfirm] = useState<"cancel" | "delete" | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
@@ -149,7 +153,10 @@ function EvalViewPage({ id }: { id: string }) {
     setBusy(true);
     api.cancelEval(view.id).then(
       (next) => {
-        snap.applyView(next);
+        // Polling can hand off while Cancel is outstanding. Refresh the current report so it
+        // sees any publication authority revoked by the mutation.
+        if (reportPhaseRef.current) reportSnap.refresh();
+        else snap.applyView(next);
         // Cancel answers 200 for an eval that already finished (control.go treats a terminal eval
         // as success), so the returned status, not the 200, says what happened.
         setNotice(

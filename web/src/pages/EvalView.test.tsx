@@ -13,7 +13,7 @@ import { api, type Repo } from "../lib/api";
 import { ApiError } from "../lib/apiError";
 import type { EvalReport, EvalView as EvalViewData } from "../lib/apiTypes";
 import { evalReasonText } from "../lib/evalReasons";
-import { useAuth } from "../auth/AuthContext";
+import { useAuth, useOptionalAuth } from "../auth/AuthContext";
 import { setDemoMode } from "../lib/demoMode";
 import { evalMockControls as ctl, evalsApi } from "../mocks/mockApi/evals";
 
@@ -32,7 +32,7 @@ vi.mock("../lib/api", async (original) => ({
   },
 }));
 
-vi.mock("../auth/AuthContext", () => ({ useAuth: vi.fn() }));
+vi.mock("../auth/AuthContext", () => ({ useAuth: vi.fn(), useOptionalAuth: vi.fn() }));
 
 const mocked = vi.mocked(api);
 const REPOS = [
@@ -41,7 +41,9 @@ const REPOS = [
 ] as Repo[];
 
 function signedIn(user: { id: string } | null = { id: "owner" }) {
-  vi.mocked(useAuth).mockReturnValue({ user, loading: false, serverUnreachable: false } as ReturnType<typeof useAuth>);
+  const session = { user, loading: false, serverUnreachable: false } as ReturnType<typeof useAuth>;
+  vi.mocked(useAuth).mockReturnValue(session);
+  vi.mocked(useOptionalAuth).mockReturnValue(session);
 }
 
 function Where() {
@@ -55,8 +57,8 @@ function Where() {
 }
 
 // The protected route exactly as App.tsx wraps it, plus the list and login targets it can leave for.
-function renderAt(path: string) {
-  return render(
+function evalRoute(path: string) {
+  return (
     <MemoryRouter initialEntries={[path]}>
       <Routes>
         <Route path="/evals" element={<p>Eval list page</p>} />
@@ -71,8 +73,12 @@ function renderAt(path: string) {
         <Route path="/login" element={<p>Login page</p>} />
       </Routes>
       <Where />
-    </MemoryRouter>,
+    </MemoryRouter>
   );
+}
+
+function renderAt(path: string) {
+  return render(evalRoute(path));
 }
 
 // The page heading once the first read settled ("Eval" is the loading placeholder's title).
@@ -214,6 +220,34 @@ describe("EvalView", () => {
     expect(mocked.getEvalReport).toHaveBeenCalledTimes(1);
     expect(mocked.getEval).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("button", { name: "Cancel eval" })).toBeNull();
+  });
+
+  it("refreshes a settled report when Cancel succeeds after the polling handoff", async () => {
+    const running = await evalsApi.getEval("eval-running");
+    const terminal: EvalViewData = { ...running, status: "completed" };
+    const report: EvalReport = {
+      ...await evalsApi.getEvalReport("eval-completed"),
+      id: running.id, publications: [], publication_reason: undefined,
+    };
+    mocked.getEval.mockResolvedValueOnce(running).mockResolvedValueOnce(terminal);
+    mocked.getEvalReport.mockResolvedValueOnce(report)
+      .mockResolvedValueOnce({ ...report, publication_reason: "authority_revoked" });
+    let finishCancel!: (view: EvalViewData) => void;
+    mocked.cancelEval.mockImplementationOnce(() => new Promise(resolve => { finishCancel = resolve; }));
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+
+    renderAt("/evals/eval-running");
+    await heading();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel eval" }));
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel eval" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    await screen.findByRole("columnheader", { name: "Lead grade" });
+    expect(mocked.getEvalReport).toHaveBeenCalledTimes(1);
+
+    await act(async () => finishCancel(terminal));
+    expect(mocked.getEvalReport).toHaveBeenCalledTimes(2);
+    expect(mocked.getEval).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText(/authority revoked/i)).toBeTruthy();
   });
 
   it("keeps the eval when the confirmation is dismissed", async () => {
@@ -509,6 +543,27 @@ describe("terminal eval evidence", () => {
     await screen.findByText("Patch no longer available. The recorded size is retained.");
     expect(size.isConnected).toBe(true);
     expect(mocked.getEvalPatch).toHaveBeenCalledWith("eval-completed", trial?.id, expect.any(AbortSignal));
+  });
+
+  it("clears the settled report on an owner change and drops the former owner's outstanding read", async () => {
+    const path = "/evals/eval-completed";
+    const oldReport = await evalsApi.getEvalReport("eval-completed");
+    const page = renderAt(path);
+    await screen.findByRole("columnheader", { name: "Cross grade" });
+    let finishRead!: (value: EvalReport) => void;
+    mocked.getEvalReport.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh report" }));
+    const oldSignal = mocked.getEvalReport.mock.calls[1][1]!;
+    expect(oldSignal.aborted).toBe(false);
+
+    signedIn({ id: "other-owner" });
+    mocked.getEval.mockRejectedValueOnce(new ApiError(404, "not found"));
+    page.rerender(evalRoute(path));
+    expect(oldSignal.aborted).toBe(true);
+    expect(screen.queryByRole("columnheader", { name: "Cross grade" })).toBeNull();
+    await act(async () => finishRead(oldReport));
+    await screen.findByRole("heading", { name: "Eval unavailable" });
+    expect(screen.queryByRole("columnheader", { name: "Cross grade" })).toBeNull();
   });
 
   it("keeps incomplete arm counts and distinguishes metered zero from missing and provider costs", async () => {
