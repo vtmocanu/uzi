@@ -5960,7 +5960,9 @@ export class SdkExecutor implements Executor {
           // query, in `isResumeRefusalResultFrame`) as ResumeTranscriptRefusedError. The `positiveUsage` veto
           // is defence in depth: that shape check already requires zero usage, so through the real harness it
           // never fires; it stays so retry authority holds here even if the shape check is ever widened. The
-          // `!limitFacts` and typed-error exclusions are likewise belts no real refusal frame reaches.
+          // `!limitFacts` and typed-error exclusions are likewise belts no real refusal frame reaches. So is
+          // the `heldUnverified` unwrap below: a barrier-probed refusal only arises on the first resumed turn
+          // after a switch, where this arm always fires; it stays so a declined refusal keeps the phase hold.
           // A failure that came from a failed terminal otherwise (an api-error frame
           // that merely carries the phrase, a transient or spend-limit throw) never qualifies by its text;
           // only a thrown error does, as before.

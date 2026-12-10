@@ -155,7 +155,7 @@ const PHASE_BARRIER_TIMEOUT_MS = 30_000;
 
 /** Issue #5065: bound of the single read of the query's first frame after the barrier's `getSettings` was
  *  rejected on a post-switch resume (see {@link refusalEvidence}). */
-export const RESUME_REFUSAL_EVIDENCE_MS = 5_000;
+const RESUME_REFUSAL_EVIDENCE_MS = 5_000;
 
 export interface SettingsProbeTimers {
   setTimeout(fn: () => void, ms: number): unknown;
@@ -678,7 +678,9 @@ export class ClaudeHarness implements RunHarness {
  * Every other outcome throws a {@link PhaseSwitchUnverifiedError}, so the caller aborts the query before
  * the withheld prompt is ever released. An unknown expectation or a malformed answer is a failure, never
  * a pass. Returns undefined, throwing nothing, when the turn itself was already aborted: the owner's
- * trip then decides the outcome.
+ * trip then decides the outcome. Issue #5065 exception: with `rejectionProbe`, a `getSettings` REJECTION
+ * throws its marked hold even on an aborted turn, so the caller's refusal probe sees the abort and returns
+ * without reading a frame (the trip still decides).
  */
 async function verifyAppliedSettings(
   qi: SdkQueryInstance,
