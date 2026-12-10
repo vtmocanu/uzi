@@ -301,14 +301,21 @@ and [the CLI reference](./cli.md#waiting-for-a-state-uzi-run-wait).
 One narrow Claude exception: if an in-place token switch lands before the run's
 session was saved, the resumed turn is refused before any model call
 (see [Where you can pick it](./anthropic-token.md#where-you-can-pick-it)). When uzi confirms that
-refusal, the refused turn never gets the agent's prompt. If the prompt can be
+refusal at the settings check, the refused turn never gets the agent's prompt;
+a resume whose phase was already verified does send its prompt, and the CLI
+refuses it before any model call. If the prompt can be
 rebuilt without the lost session (the session started in this execution of the
-run, no earlier follow-up, answer or guidance was delivered earlier in the
-run's current execution, and no interrupted-work note from a previous attempt,
-the interrupted-snapshot or interrupted-calls note, was delivered on an earlier
-turn of it), the run starts
-exactly one fresh session, and that session's model and effort are verified the
-same way before it gets the prompt. If the refusal cannot be confirmed, or the
+run, the run's earlier owner follow-up history was read successfully and is
+empty, no other owner or worker text (follow-up, answer, steering, completion
+rework, revision feedback, clarification or plan-missing guidance) was delivered
+earlier in the run's current execution except the same text riding the refused
+turn again, and no interrupted-work note from a previous attempt, the
+interrupted-snapshot or interrupted-calls note, reached an earlier turn or is
+missing from the refused turn), the run starts
+exactly one fresh session in the same directory with a `resume_lineage_break`
+notice (reason `credential_switch_resume_refused`), and that session's model and
+effort are verified the same way before it gets the prompt. If the refusal
+cannot be confirmed, or the
 fresh session fails verification, the run holds as above. If the prompt cannot
 be rebuilt (for example a session inherited from an earlier claim, or any other
 missing context), no fresh

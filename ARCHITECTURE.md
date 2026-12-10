@@ -870,8 +870,12 @@ and returns the token only after COMMIT. The worker, claim generation and
 working directory stay the same and the SDK restarts on the new token,
 resuming the same session (if the CLI cannot find its saved transcript, for
 example because the switch landed before it was written, one fresh session in the
-same directory, with a notice, only when its prompt can be rebuilt; otherwise
-the original failure or the planning-model hold, with no fresh query). A legacy Claude worker without the capability still crosses an actual claim
+same directory, with a notice, only when its prompt can be rebuilt: the session
+was born in this execution, the owner follow-up history was read and is empty,
+and no other owner or worker text or interrupted-work note was delivered
+earlier; on a planning-model run the fresh session first passes the planning
+settings check. Otherwise the original failure or the planning-model hold, with
+no fresh query). A legacy Claude worker without the capability still crosses an actual claim
 boundary: it releases the claim (`claim_released_at` fence) and the next claim
 delivers the token. Where quiescence cannot be proven the run is held `paused`
 for the owner (`credential_switch_settling`, then `credential_switch_unsettled`)

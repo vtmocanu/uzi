@@ -962,9 +962,12 @@ uzi version
   advertises the `credential_switch` capability** — the switch is only **requested**, not
   yet applied: a negotiated in-place worker proves quiescence and switches in
   the same claim, attempting session resume; a confirmed refusal restarts once in a fresh
-  session with a lineage notice only when the prompt can be rebuilt (otherwise
+  session with a lineage notice only when the prompt can be rebuilt (session
+  born in this execution, empty owner follow-up history, no other earlier owner
+  or worker text or interrupted-work note); on a planning-model run the fresh
+  session passes the planning settings check first. Otherwise
   the run fails with the original error, or holds when the planning settings
-  check hit it). Unproven teardown holds custody; an uncertain
+  check hit it. Unproven teardown holds custody; an uncertain
   apply pauses for the owner without executing either token. An older Claude
   worker finishes quiescing and **releases** its claim (banking the elapsed time like a pause) before the switch is
   **applied** at the next reclaim, so a live turn loses at most its in-flight step. It is
