@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/vtmocanu/uzi/api/internal/capability"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
@@ -165,6 +168,7 @@ func TestCodexOrganizationEvalQueueHealthLiveDB(t *testing.T) {
 	}{
 		{name: "trial needs only screening", want: reasonNoOrganizationEvalOutputGuardWorker},
 		{name: "trial also needs M2 operator", missing: capability.CodexProviderOperatorV1, want: reasonNoCodexProviderOperatorCapableWorker},
+		{name: "trial also needs base eval", missing: capability.EvalTrialV1, want: reasonNoEvalTrialCapableWorker},
 		{name: "trial also needs reclaim", missing: capability.EvalTrialReclaimV1, want: reasonNoEvalTrialReclaimWorker},
 		{name: "pairwise grade needs only screening", pairwise: true, want: reasonNoOrganizationEvalOutputGuardWorker},
 		{name: "grade also needs pairwise", missing: capability.EvalGradePairwiseV1, pairwise: true,
@@ -179,6 +183,20 @@ func TestCodexOrganizationEvalQueueHealthLiveDB(t *testing.T) {
 			}
 		})
 	}
+	t.Run("protocol cannot be split across workers", func(t *testing.T) {
+		f.env.exec("UPDATE workers SET protocol_capabilities = $2 WHERE id = $1", f.workerID,
+			[]string{capability.EvalTrialV1, capability.EvalTrialReclaimV1})
+		other := uuid.New()
+		providerCaps := slices.DeleteFunc(slices.Clone(caps), func(cap string) bool {
+			return cap == capability.EvalTrialV1 || cap == capability.EvalTrialReclaimV1
+		})
+		providerCaps = append(providerCaps, capability.CodexProviderOperatorEvalV1)
+		f.env.exec(`INSERT INTO workers (id, user_id, name, token_hash, status, last_heartbeat_at, protocol_capabilities)
+			VALUES ($1, $2, 'provider-only', $3, 'online', now(), $4)`, other, f.userID, other[:], providerCaps)
+		if got := f.svc.queuedReasonAfterPrerequisites(f.env.ctx, now, row, nil, false); got != reasonNoProviderCapableWorker {
+			t.Fatalf("health reason with split capabilities = %q, want %q", got, reasonNoProviderCapableWorker)
+		}
+	})
 }
 
 func TestCodexOrganizationEvalGradeClaimLiveDB(t *testing.T) {

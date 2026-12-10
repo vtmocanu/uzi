@@ -1619,12 +1619,15 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 			protocol, unavailable = capability.EvalTrialReclaimV1, reasonNoEvalTrialReclaimWorker
 		}
 		orgEval := r.ModelProviderKeyMode.Valid && organizationCodexEval(r.Harness, r.Kind, r.ModelProviderKeyMode.String)
+		online := func(w store.ListWorkersByUserRow) bool {
+			return w.Status == "online" && !w.IsolatedLane
+		}
 		evalProtocol := func(w store.ListWorkersByUserRow) bool {
-			return w.Status == "online" && !w.IsolatedLane && slices.Contains(w.ProtocolCapabilities, protocol) &&
+			return online(w) && slices.Contains(w.ProtocolCapabilities, protocol) &&
 				(!r.EvalGradePairwise || slices.Contains(w.ProtocolCapabilities, capability.EvalGradePairwiseV1)) &&
 				(!orgEval || r.Kind != runkind.EvalTrial || slices.Contains(w.ProtocolCapabilities, capability.EvalTrialV1))
 		}
-		matches := func(w store.ListWorkersByUserRow, ignoreOutputScreen bool) bool {
+		matches := func(w store.ListWorkersByUserRow, assumed ...string) bool {
 			if !evalProtocol(w) {
 				return false
 			}
@@ -1632,23 +1635,39 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 				return true
 			}
 			caps := w.ProtocolCapabilities
-			if ignoreOutputScreen && !slices.Contains(caps, capability.CodexProviderOperatorEvalV1) {
-				caps = append(slices.Clone(caps), capability.CodexProviderOperatorEvalV1)
+			if len(assumed) > 0 {
+				caps = append(slices.Clone(caps), assumed...)
 			}
 			return workerSupportsProvider(store.Worker{ProtocolCapabilities: caps}, r.Harness, r.Kind, r.ModelProviderKeyMode.String, r.EgressProfileID.Valid)
 		}
 		workers, err := s.q.ListWorkersByUser(ctx, r.UserID)
 		if err != nil {
 			slog.Error("health: list eval workers", "run_id", r.ID, "error", err)
-		} else if !slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool { return matches(w, false) }) {
-			if orgEval && slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool { return matches(w, true) }) {
-				return reasonNoOrganizationEvalOutputGuardWorker
-			}
-			if !orgEval || !slices.ContainsFunc(workers, evalProtocol) {
+		} else if !slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool { return matches(w) }) {
+			if !orgEval {
 				return unavailable
 			}
-			// A worker with the eval protocol can still lack the underlying
-			// provider runtime or operator capability. Use their diagnostics below.
+			if r.Kind == runkind.EvalTrial && !slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
+				return online(w) && slices.Contains(w.ProtocolCapabilities, capability.EvalTrialV1)
+			}) {
+				return reasonNoEvalTrialCapableWorker
+			}
+			if !slices.ContainsFunc(workers, evalProtocol) {
+				return unavailable
+			}
+			// Only relax capabilities on an otherwise eligible individual worker.
+			// Separate provider and eval counts would let different workers mask a gap.
+			if slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
+				return matches(w, capability.CodexProviderOperatorEvalV1)
+			}) {
+				return reasonNoOrganizationEvalOutputGuardWorker
+			}
+			if slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
+				return matches(w, capability.CodexProviderOperatorEvalV1, capability.CodexProviderOperatorV1)
+			}) {
+				return reasonNoCodexProviderOperatorCapableWorker
+			}
+			return reasonNoProviderCapableWorker
 		}
 	}
 	n, err := s.q.CountOnlineWorkersForUser(ctx, r.UserID)

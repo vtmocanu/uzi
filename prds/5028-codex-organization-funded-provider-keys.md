@@ -143,10 +143,15 @@ stopped-API check must report each case and surviving nonterminal eval runs.
 claim-marker and D38 refusals, both mixed reviewer assignments, revocation before grader input,
 and grade report encoding. Both downgrade guards refused after a concurrent reviewer-pin write
 committed, and the documented rollback query identified the expected blockers. The affected Go
-packages passed with the race detector. On the pre-M3 base, the new admission regression returned
-404 for a granted Codex definition. The M4 validation attempt failed in the same Docker
-prerequisite layer on the implementation and the base. Remaining in-run validation, exact-head
-PR CI and hosted owner acceptance are pending.
+packages passed with the race detector. The focused cases also exercised same-worker capability checks,
+pairwise results in both orders, and preservation of the accepted message prefix after wall expiry
+or worker loss. A child process stopped during a delivery outage left no replayable segment on the
+guarded lane. The three per-user key-shape controls retained their segments and attempted replay.
+On the pre-M3 base, the new admission regression returned 404 for a granted Codex definition.
+Removing the marker, D38 refusal or SQL capability gate in isolated exports failed the
+corresponding claim and eligibility assertions. The M4 validation attempt failed in the same
+Docker prerequisite layer on the implementation and the base. Remaining in-run validation,
+exact-head PR CI and hosted owner acceptance are pending.
 
 ### Owner acceptance (outside the milestones)
 Hosted, on a real gateway fronting a local model: an admin creates and tests a Codex organization key; a granted user runs a Codex issue run, a Codex judge and a Codex checker on it; a revoke stops the next claim; an ungranted user sees nothing; restricted worker egress still reaches the gateway; after M3, a Codex organization-funded eval trial and grade, with a revoke before grader input refused at the input fence (`evalsvc/grade_result.go`).

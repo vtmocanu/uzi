@@ -1,6 +1,7 @@
 package evalsvc
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -136,7 +137,9 @@ func TestCodexOrganizationEvalTrialCommittedPrefixLiveDB(t *testing.T) {
 				if err != nil || !trial.WallDeadlineAt.Valid {
 					t.Fatalf("read claim-stamped trial wall: %v", err)
 				}
-				if _, err := f.pool.Exec(ctx, "SELECT pg_sleep_until($1)", trial.WallDeadlineAt.Time); err != nil {
+				wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				if _, err := f.pool.Exec(wait, "SELECT pg_sleep_until($1)", trial.WallDeadlineAt.Time); err != nil {
 					t.Fatal(err)
 				}
 			} else if _, err := f.pool.Exec(ctx, `UPDATE workers SET last_heartbeat_at = now() - interval '1 hour' WHERE id = $1`, f.worker.ID); err != nil {
@@ -162,8 +165,8 @@ func TestCodexOrganizationEvalTrialCommittedPrefixLiveDB(t *testing.T) {
 				t.Fatalf("append after the claim closed: %v", err)
 			}
 			var intact bool
-			if err := f.pool.QueryRow(ctx, `SELECT count(*) = 1 AND bool_and(seq=1 AND payload->>'text'='acknowledged prefix')
-				FROM run_messages WHERE run_id=$1`, f.runID).Scan(&intact); err != nil || !intact {
+			if err := f.pool.QueryRow(ctx, `SELECT count(*) = 1 AND bool_and(seq=1 AND claim_generation=$2 AND payload->>'text'='acknowledged prefix')
+				FROM run_messages WHERE run_id=$1`, f.runID, generation).Scan(&intact); err != nil || !intact {
 				t.Fatalf("settlement did not preserve the committed prefix: %v", err)
 			}
 		})

@@ -287,7 +287,11 @@ func (d *operatorDef) sealedKey() []byte { return []byte("org-gw-key-" + uuid.Ne
 // writes of this fixture store an opaque value no claim could open.
 func (d *operatorDef) seal(box *secretbox.Box) string {
 	d.t.Helper()
-	plain := "org-gw-key-" + uuid.NewString()
+	return d.sealPlain(box, "org-gw-key-"+uuid.NewString())
+}
+
+func (d *operatorDef) sealPlain(box *secretbox.Box, plain string) string {
+	d.t.Helper()
 	sealed, err := operatorkey.Seal(box, d.id, []byte(plain))
 	if err != nil {
 		d.t.Fatalf("seal the key: %v", err)

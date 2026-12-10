@@ -1588,6 +1588,7 @@ func TestCodexOrganizationGradeReportEncodingLiveDB(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			g := env.newGrade(t, opGradeOpts{codexOperator: true})
+			g.plain = g.def.sealPlain(mustBox(t, g.owner), syntheticKey)
 			g.start()
 			g.finishTrial(0)
 			g.advance()
@@ -1613,6 +1614,18 @@ func TestCodexOrganizationGradeReportEncodingLiveDB(t *testing.T) {
 				t.Fatal("expected the synthetic match to appear only after typed HTML-escaped encoding")
 			}
 
+			var withheldFromStorage bool
+			if err := g.pool.QueryRow(ctx, `SELECT result IS NULL AND (SELECT count(*) FROM run_messages WHERE run_id=$1) = 0
+				FROM eval_gradings WHERE run_id=$1`, run).Scan(&withheldFromStorage); err != nil || !withheldFromStorage {
+				t.Fatalf("the grade already held a result or usage before accepted output: %v", err)
+			}
+			generation := claim.ClaimGeneration
+			if err := g.wsvc.AppendMessagesForClaim(ctx, g.worker, run, []workersvc.IncomingMessage{{
+				Seq: 1, Kind: "status", Agent: "eval-grader",
+				Payload: []byte(`{"event":"result","modelUsage":{"gpt-6-sol":{"inputTokens":7,"outputTokens":2}}}`),
+			}}, &generation); err != nil {
+				t.Fatal(err)
+			}
 			raw := encodeInput("&safe-evidence")
 			if tc.malformed {
 				raw = []byte(`{"unexpected":"&grade-output-fixture"}`)
@@ -1635,8 +1648,9 @@ func TestCodexOrganizationGradeReportEncodingLiveDB(t *testing.T) {
 			response := httptest.NewRecorder()
 			httpx.JSON(response, http.StatusOK, report)
 			body := response.Body.String()
-			if response.Code != http.StatusOK || strings.Contains(body, syntheticKey) || !strings.Contains(body, tc.expected) {
-				t.Fatal("the report encoder did not publish the expected safe result")
+			if response.Code != http.StatusOK || strings.Contains(body, syntheticKey) || !strings.Contains(body, tc.expected) ||
+				!strings.Contains(strings.ReplaceAll(body, " ", ""), `"input_tokens":7`) {
+				t.Fatal("the report encoder did not publish the expected safe result and usage")
 			}
 			if tc.wrap && (!resolved.Valid || resolved.String != "reviewer-fixture-model") {
 				t.Fatal("the accepted wrapper lost its resolved model identity")
@@ -1663,9 +1677,11 @@ func TestCodexOrganizationPairwiseGradeLiveDB(t *testing.T) {
 		g.worker = worker
 	}
 	allCaps := g.protocolCaps()
+	var runIDs [2]uuid.UUID
 	for i := range 2 {
 		g.advance()
 		run := g.openGrade()
+		runIDs[i] = run
 		g.wantOperatorGradeRun(run)
 		if i == 0 {
 			missingPairwise := make([]string, 0, len(allCaps))
@@ -1699,6 +1715,20 @@ func TestCodexOrganizationPairwiseGradeLiveDB(t *testing.T) {
 	report, err := g.svc.Report(ctx, g.owner, g.view.ID)
 	if err != nil || len(report.Preferences) != 1 {
 		t.Fatalf("expected one report preference after both ordered grades: count=%d error=%v", len(report.Preferences), err)
+	}
+	pair := report.Preferences[0]
+	if pair.Outcome != "inconsistent" || len(pair.Orders) != 2 {
+		t.Fatalf("report preference = %q with %d orders, want inconsistent with two", pair.Outcome, len(pair.Orders))
+	}
+	for i, order := range pair.Orders {
+		if order.Order != int32(i+1) || order.RunID == nil || *order.RunID != runIDs[i] ||
+			order.Result == nil || order.Result.Preference != "X" || order.XTrialID == nil || order.YTrialID == nil {
+			t.Fatalf("report did not retain the run, trial IDs and result for order %d", i+1)
+		}
+	}
+	first, second := pair.Orders[0], pair.Orders[1]
+	if *first.XTrialID == *first.YTrialID || *first.XTrialID != *second.YTrialID || *first.YTrialID != *second.XTrialID {
+		t.Fatal("the report did not preserve the swapped trial assignments")
 	}
 }
 
