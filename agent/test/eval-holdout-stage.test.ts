@@ -288,7 +288,14 @@ test("bounds read bytes, base and overlay entries, and staged bytes and cleans p
   const replacement = { commit, files: [{ path: "b-big", content: "x" }] };
   await assert.rejects(f.stager({ readBytes: 1_024 })(replacement), budgetError);
   assert.deepEqual(await readdir(f.stagePath), []);
-  await assert.rejects(f.stager({ timeoutMs: 1 })(input), budgetError);
+  // Advance one millisecond per clock read so the first deadline check expires.
+  let now = 0;
+  const clock = t.mock.method(performance, "now", () => now++);
+  try {
+    await assert.rejects(f.stager({ timeoutMs: 1 })(input), budgetError);
+  } finally {
+    clock.mock.restore();
+  }
   assert.deepEqual(await readdir(f.stagePath), []);
   await f.stager({ stageBytes: 3 })(replacement);
   assert.equal(await readFile(path.join(f.stagePath, "b-big"), "utf8"), "x");
