@@ -298,6 +298,25 @@ the run." **Resume** retries on a new claim, which verifies again; **Cancel**
 ends the run. See [Pausing and resuming a run](./run-pause.md#held-when-the-planning-to-implementation-switch-cannot-be-verified)
 and [the CLI reference](./cli.md#waiting-for-a-state-uzi-run-wait).
 
+One narrow Claude exception: if an in-place token switch lands before the run's
+session was saved, the resumed turn is refused before any model call
+(see [Where you can pick it](./anthropic-token.md#where-you-can-pick-it)). When uzi confirms that
+refusal at the settings check, the refused turn never gets the agent's prompt;
+a resume whose phase was already verified does send its prompt, and the CLI
+refuses it before any model call. If the prompt can be
+rebuilt without the lost session, the run starts
+exactly one fresh session in the same directory with a `resume_lineage_break`
+notice (reason `credential_switch_resume_refused`), and that session's model and
+effort are verified the same way before it gets the prompt. If the refusal
+cannot be confirmed, or the
+fresh session fails verification, the run holds as above. If the prompt cannot
+be rebuilt (for example a session inherited from an earlier claim, earlier owner
+follow-ups, answers or guidance the lost session carried, an owner-approved
+completion scope or a superseded approved contract;
+[ADR-4201](../adr/4201-in-place-credential-switch.md) lists every condition), no fresh
+session starts: the run holds when the refusal hit the settings check, else it
+fails with the original error.
+
 ## Claude model guard and recovery
 
 Saving the Claude worker lane (`default_claude_model`, or legacy

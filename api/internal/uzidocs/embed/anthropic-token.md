@@ -352,10 +352,23 @@ regardless of the worker.
   that supports **in-place switching** (and an api that serves it), the run
   keeps its worker, claim and working directory: the worker proves its own
   processes stopped, gets the new token from one fenced step, and restarts
-  the agent on it, resuming the same session where the provider allows. If the
-  provider refuses that session, the run continues in a fresh session in the
-  same directory and the feed notes the break (`resume_lineage_break`, reason
-  `credential_switch_resume_refused`). An older worker releases its claim at
+  the agent on it, resuming the same session. The agent CLI looks for that
+  session's saved transcript in the run's own home directory, whatever the
+  account. When it confirms the transcript is missing (for example the switch
+  landed before the session was saved), the run restarts once in a fresh
+  session in the same directory and the feed notes the break
+  (`resume_lineage_break`, reason `credential_switch_resume_refused`), but only
+  when the prompt can be rebuilt without the lost session. It cannot be, for
+  example, when the session was inherited from an earlier claim, when the run
+  has earlier owner follow-ups, answers or guidance that the lost session
+  carried, or when an owner-approved completion scope or a superseded approved
+  contract applies; [ADR-4201](../adr/4201-in-place-credential-switch.md) lists
+  every condition. With a separate planning
+  model, that fresh session must first pass the planning settings check. When
+  the prompt cannot be rebuilt, no fresh session starts: the run is held if
+  the refusal hit the planning settings check
+  ([planning model](worker-model.md)), otherwise it fails with the original
+  error. An older worker releases its claim at
   the next opportunity instead, losing at most the step in flight (the run
   page says so before you confirm); the next claim then carries the token. Switching to a token that looks tight can warn instead of refuse
   — see [Claude rate limits](rate-limits.md).

@@ -21,7 +21,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { sessionTranscriptResolvable, isResumeTranscriptIncompatible } from "../src/sdk-session.js";
+import {
+  sessionTranscriptResolvable,
+  isResumeTranscriptIncompatible,
+  isResumeRefusalResultFrame,
+  ResumeTranscriptRefusedError,
+} from "../src/sdk-session.js";
 
 const SID = "11111111-2222-3333-4444-555555555555";
 
@@ -122,5 +127,131 @@ describe("isResumeTranscriptIncompatible (issue #4201)", () => {
       assert.equal(isResumeTranscriptIncompatible(new Error(message)), false, message);
     assert.equal(isResumeTranscriptIncompatible("No conversation found with session ID: x"), false, "only Error instances");
     assert.equal(isResumeTranscriptIncompatible(undefined), false);
+  });
+});
+
+// Issue #5065: the refusal arrives as a RESULT FRAME, judged on the raw frame. The shape below is the exact
+// frame the pinned SDK yielded in an offline probe (first and only frame, no api_error_status/terminal_reason).
+describe("isResumeRefusalResultFrame (issue #5065)", () => {
+  const ID = "sess-1";
+  const observed = (): Record<string, unknown> => ({
+    type: "result",
+    subtype: "error_during_execution",
+    duration_ms: 0,
+    duration_api_ms: 0,
+    is_error: true,
+    num_turns: 0,
+    stop_reason: null,
+    session_id: ID,
+    total_cost_usd: 0,
+    usage: {
+      output_tokens_details: { thinking_tokens: 0 },
+      input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 0,
+      output_tokens: 0,
+      server_tool_use: { web_search_requests: 0, web_fetch_requests: 0 },
+      service_tier: "standard",
+      cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 0 },
+      inference_geo: "",
+      iterations: [],
+      speed: "standard",
+      fallback_credit: null,
+    },
+    modelUsage: {},
+    permission_denials: [],
+    uuid: "refusal-frame-fixture",
+    errors: [`No conversation found with session ID: ${ID}`],
+    result_index: 0,
+  });
+  const mutate = (fn: (f: Record<string, unknown>) => void): Record<string, unknown> => {
+    const f = observed();
+    fn(f);
+    return f;
+  };
+  const usageOf = (f: Record<string, unknown>): Record<string, unknown> => f["usage"] as Record<string, unknown>;
+
+  it("accepts the observed frame", () => {
+    assert.equal(isResumeRefusalResultFrame(observed(), ID), true);
+  });
+  it("accepts an absent usage, an absent session_id, and absent cost and api duration", () => {
+    assert.equal(isResumeRefusalResultFrame(mutate((f) => { delete f["usage"]; }), ID), true);
+    assert.equal(isResumeRefusalResultFrame(mutate((f) => { delete f["session_id"]; }), ID), true);
+    assert.equal(isResumeRefusalResultFrame(mutate((f) => { delete f["duration_api_ms"]; delete f["total_cost_usd"]; }), ID), true);
+    assert.equal(isResumeRefusalResultFrame(mutate((f) => { delete f["modelUsage"]; }), ID), true);
+  });
+  it("accepts repeated identical error entries", () => {
+    const entry = `No conversation found with session ID: ${ID}`;
+    assert.equal(isResumeRefusalResultFrame(mutate((f) => { f["errors"] = [entry, entry]; }), ID), true);
+  });
+
+  const negatives: Array<[string, (f: Record<string, unknown>) => void]> = [
+    ["a different id in the error string", (f) => { f["errors"] = ["No conversation found with session ID: other"]; }],
+    ["a missing id", (f) => { f["errors"] = ["No conversation found with session ID"]; }],
+    ["a truncated message", (f) => { f["errors"] = ["No conversation found with"]; }],
+    ["extra text after the id", (f) => { f["errors"] = [`No conversation found with session ID: ${ID} (see logs)`]; }],
+    ["extra text before the phrase", (f) => { f["errors"] = [`agent run failed: No conversation found with session ID: ${ID}`]; }],
+    ["a different prefix case", (f) => { f["errors"] = [`no conversation found with session ID: ${ID}`]; }],
+    ["a non-string entry", (f) => { f["errors"] = [42]; }],
+    ["a mixed entry", (f) => { f["errors"] = [`No conversation found with session ID: ${ID}`, "something else"]; }],
+    ["empty errors", (f) => { f["errors"] = []; }],
+    ["missing errors", (f) => { delete f["errors"]; }],
+    ["errors that is not an array", (f) => { f["errors"] = `No conversation found with session ID: ${ID}`; }],
+    ["an api_error_status of null", (f) => { f["api_error_status"] = null; }],
+    ["an api_error_status of 529", (f) => { f["api_error_status"] = 529; }],
+    ["an api_error_status of a string", (f) => { f["api_error_status"] = "x"; }],
+    ["a terminal_reason key", (f) => { f["terminal_reason"] = "api_error"; }],
+    ["a missing num_turns", (f) => { delete f["num_turns"]; }],
+    ["a num_turns of \"0\"", (f) => { f["num_turns"] = "0"; }],
+    ["a num_turns of 1", (f) => { f["num_turns"] = 1; }],
+    ["a duration_api_ms of 5", (f) => { f["duration_api_ms"] = 5; }],
+    ["a duration_api_ms of \"0\"", (f) => { f["duration_api_ms"] = "0"; }],
+    ["a total_cost_usd of 0.01", (f) => { f["total_cost_usd"] = 0.01; }],
+    ["a usage.input_tokens of 3", (f) => { usageOf(f)["input_tokens"] = 3; }],
+    ["a usage.output_tokens of \"0\"", (f) => { usageOf(f)["output_tokens"] = "0"; }],
+    ["a usage.cache_read_input_tokens of null", (f) => { usageOf(f)["cache_read_input_tokens"] = null; }],
+    ["a positive nested usage number", (f) => { (usageOf(f)["server_tool_use"] as Record<string, unknown>)["web_search_requests"] = 1; }],
+    ["a nested thinking_tokens of \"0\"", (f) => { (usageOf(f)["output_tokens_details"] as Record<string, unknown>)["thinking_tokens"] = "0"; }],
+    ["a nested ephemeral_1h_input_tokens of null", (f) => { (usageOf(f)["cache_creation"] as Record<string, unknown>)["ephemeral_1h_input_tokens"] = null; }],
+    ["a nested web_fetch_requests that is an object", (f) => { (usageOf(f)["server_tool_use"] as Record<string, unknown>)["web_fetch_requests"] = {}; }],
+    ["a non-empty usage.iterations", (f) => { usageOf(f)["iterations"] = [{ input_tokens: 0 }]; }],
+    ["a usage that is not an object", (f) => { f["usage"] = null; }],
+    ["a non-empty modelUsage", (f) => { f["modelUsage"] = { m: { inputTokens: 0 } }; }],
+    ["a modelUsage that is not an object", (f) => { f["modelUsage"] = []; }],
+    ["is_error false", (f) => { f["is_error"] = false; }],
+    ["a missing is_error", (f) => { delete f["is_error"]; }],
+    ["another subtype", (f) => { f["subtype"] = "success"; }],
+    ["another type", (f) => { f["type"] = "assistant"; }],
+    ["a mismatched session_id", (f) => { f["session_id"] = "other"; }],
+  ];
+  for (const [name, change] of negatives) {
+    it(`rejects ${name}`, () => {
+      assert.equal(isResumeRefusalResultFrame(mutate(change), ID), false);
+    });
+  }
+  it("rejects non-object inputs", () => {
+    for (const value of [undefined, null, "result", 0, [], [observed()]]) assert.equal(isResumeRefusalResultFrame(value, ID), false);
+  });
+  it("judges against the requested id, not the one in the frame", () => {
+    assert.equal(isResumeRefusalResultFrame(observed(), "other"), false);
+  });
+});
+
+describe("ResumeTranscriptRefusedError (issue #5065)", () => {
+  it("passes the original message through, with its own name and no extra text", () => {
+    const original = new Error("agent run failed: error_during_execution");
+    const err = new ResumeTranscriptRefusedError(original, false);
+    assert.equal(err.name, "ResumeTranscriptRefusedError");
+    assert.equal(err.message, "agent run failed: error_during_execution");
+    assert.ok(err instanceof Error);
+    assert.equal(err.original, original);
+    assert.equal(err.positiveUsage, false);
+    assert.equal(err.heldUnverified, undefined);
+  });
+  it("carries the barrier's held error when given one", () => {
+    const held = new Error("held");
+    const err = new ResumeTranscriptRefusedError(new Error("x"), true, held);
+    assert.equal(err.positiveUsage, true);
+    assert.equal(err.heldUnverified, held);
   });
 });

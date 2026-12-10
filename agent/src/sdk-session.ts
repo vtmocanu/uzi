@@ -122,6 +122,10 @@ import type { Logger } from "./log.js";
  *  session id we can look up, and is never joined onto a path. */
 const SESSION_ID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
+/** Issue #5065: the CLI's local refusal to resume a transcript it cannot resolve, verified against the
+ *  pinned SDK's bundled CLI (`No conversation found with session ID: <id>`, before any model call). */
+const RESUME_REFUSAL_PREFIX = "No conversation found with session ID";
+
 /**
  * Issue #4201: the allowlist of turn failures that say the CLI could not resolve the transcript it was
  * asked to resume (a transcript-incompatibility), as opposed to a provider, auth, billing, policy or
@@ -130,10 +134,91 @@ const SESSION_ID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]
  * turn, is safe to answer with one fresh session in the same cwd (nothing processed the prompt).
  * Each entry is a verified CLI message (see the header: the local pre-network resolution failure).
  * Extend it only with a message that is observed from the CLI before any model call.
+ * Issue #5065: built from {@link RESUME_REFUSAL_PREFIX}, the one place the refusal text is spelled.
  */
 const TRANSCRIPT_INCOMPATIBLE: readonly RegExp[] = [
-  /No conversation found with session ID/i,
+  new RegExp(RESUME_REFUSAL_PREFIX, "i"),
 ];
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Whether `value` is the number 0 (a string "0", null or NaN are not). */
+function isZero(value: unknown): boolean {
+  return typeof value === "number" && value === 0;
+}
+
+/** A usage counter key at any depth (`input_tokens`, `thinking_tokens`, `web_search_requests`, ...): its value
+ *  must be the number 0, never a string, null or another shape. */
+const USAGE_COUNTER_KEY_RE = /(?:_tokens|_requests)$/;
+
+/** Every number anywhere in `value` (recursively, through arrays and objects) is 0, and every usage counter
+ *  key holds exactly the number 0. */
+function allNumbersZero(value: unknown): boolean {
+  if (typeof value === "number") return value === 0;
+  if (Array.isArray(value)) return value.every(allNumbersZero);
+  if (isPlainObject(value)) {
+    return Object.entries(value).every(([key, v]) => (USAGE_COUNTER_KEY_RE.test(key) ? v === 0 : allNumbersZero(v)));
+  }
+  return true;
+}
+
+/**
+ * Whether the raw SDK result frame is the CLI's local refusal to resume a session whose transcript it
+ * never saved: a result frame, NOT a thrown error. Observed against the pinned SDK (probe, offline): it is
+ * the first and only frame the query yields, `subtype: "error_during_execution"`, zero turns, zero cost,
+ * zero usage, one `errors` entry `No conversation found with session ID: <requested id>`, and no
+ * `api_error_status` or `terminal_reason` key. Judged on the RAW frame so a message the SDK normalised
+ * into an Error cannot match; every guard below is a way a provider, auth, billing or partial-turn
+ * failure that merely carries the phrase differs from it, so the match stays closed.
+ */
+export function isResumeRefusalResultFrame(raw: unknown, requestedId: string): boolean {
+  if (!isPlainObject(raw)) return false;
+  if (raw.type !== "result" || raw.subtype !== "error_during_execution" || raw.is_error !== true) return false;
+  if ("api_error_status" in raw || "terminal_reason" in raw) return false;
+  const errors = raw.errors;
+  const expected = `${RESUME_REFUSAL_PREFIX}: ${requestedId}`;
+  if (!Array.isArray(errors) || errors.length === 0 || !errors.every((e) => e === expected)) return false;
+  if (raw.session_id !== undefined && raw.session_id !== requestedId) return false;
+  if (raw.num_turns !== 0) return false;
+  for (const key of ["duration_api_ms", "total_cost_usd"] as const) {
+    if (key in raw && !isZero(raw[key])) return false;
+  }
+  if ("usage" in raw) {
+    const usage = raw.usage;
+    if (!isPlainObject(usage) || !allNumbersZero(usage)) return false;
+    for (const key of ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"] as const) {
+      if (key in usage && typeof usage[key] !== "number") return false;
+    }
+    if ("iterations" in usage && !(Array.isArray(usage.iterations) && usage.iterations.length === 0)) return false;
+  }
+  if ("modelUsage" in raw) {
+    const modelUsage = raw.modelUsage;
+    if (!isPlainObject(modelUsage) || Object.keys(modelUsage).length !== 0) return false;
+  }
+  return true;
+}
+
+/**
+ * Thrown by `driveTurn` for a failed terminal that is a resume refusal result frame (see
+ * `isResumeRefusalResultFrame`), so the post-switch fresh-session arm in `driveTurnWithEmptyRecovery` can
+ * act on the frame's shape rather than the error text. It never leaves that function: the arm either
+ * recovers or rethrows `heldUnverified ?? original`, a plain Error with the same message as before. The
+ * message is `original.message` verbatim and carries no raw SDK text.
+ */
+export class ResumeTranscriptRefusedError extends Error {
+  constructor(
+    readonly original: Error,
+    /** Whether the terminal reported any positive usage; the arm refuses to recover when it did. */
+    readonly positiveUsage: boolean,
+    /** The barrier probe's own error, when it held the verdict unverified (rethrown instead of `original`). */
+    readonly heldUnverified?: Error,
+  ) {
+    super(original.message);
+    this.name = "ResumeTranscriptRefusedError";
+  }
+}
 
 /** Whether `error` (or a cause up to a small depth) is an allowlisted transcript-incompatibility failure. */
 export function isResumeTranscriptIncompatible(error: unknown): boolean {

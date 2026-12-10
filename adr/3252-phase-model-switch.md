@@ -11,7 +11,7 @@ A user can set an optional Claude **planning model** and **planning effort**. Fo
 - **Switch only at plan approval.** The pair is bound to the executor phase, not to a latch: a re-plan on a later claim uses the planning pair again with no special case (PRD D2).
 - **The pair is fixed per claim.** Both pairs resolve when a worker claims the run and nothing is re-read at approval; a new claim re-resolves (D4). A model chosen at run start or pinned by a schedule, and an effort chosen at run start, independently win in both phases (D5).
 - **Same-conversation evidence (D1).** Q-spike showed that resuming the plan session with another model and effort works on the pinned SDK/CLI: switch, reclaim and switch back all completed with the history intact. This is provider and runtime compatibility evidence. It does not establish that a switch took effect.
-- **Never implement on the planning pair.** An unverifiable switch holds the run; it does not continue on the planning model, fall back to a fresh conversation, or substitute a value (D8, D9).
+- **Never implement on the planning pair.** An unverifiable switch holds the run; it does not continue on the planning model, fall back to a fresh conversation, or substitute a value (D8, D9). One narrow exception, approved 2026-12-10 (#5065): a confirmed refusal of an unsaved session after an in-place credential switch is no verdict, and its one fresh session, started only when its prompt can be rebuilt without the lost session, must itself pass this barrier; see the amendment below.
 - **A settings barrier guards the switch (D18).** Before the first turn after approval the worker withholds the prompt and reads the runtime's applied model and effort (`getSettings`). The prompt is released only on a match with an expectation uzi derives itself.
 
 The original Claude decisions below remain in force; the Codex integration is
@@ -69,6 +69,20 @@ Presentation is added to the shared hold-reason set (web texts, CLI renderers, a
 Two nullable user columns store the pair; the settings API stays tri-state and the PUT remains cookie-only (D15: no CLI setter in this change). Planning effort accepts the five levels and no runtime token. The migration head moved while this was built, so the migration numbers are renumbered at landing. The vocabulary golden is untouched.
 
 Deploy the API before relying on the capability. A worker deployed first against an older API keeps legacy behavior because the API never sends it a planning pair.
+
+## Amendment 2026-12-10 (#5065): a confirmed post-switch resume refusal is no verdict
+
+Approved by the owner, 2026-12-10, #5065. This records one narrow exception to the hold and nothing else.
+
+An in-place credential switch ([ADR-4201](4201-in-place-credential-switch.md)) restarts the run's session with `--resume`. If the switch lands before the CLI has saved that session's transcript, the CLI refuses the resume locally and the resumed turn's pre-prompt `getSettings` check is rejected (in practice the plan turn's; the first implement turn after a switch is covered the same way), which used to park the run on `phase_switch_unavailable`. On the first resumed turn after an applied switch, the worker now treats a confirmed refusal as no verdict instead of an unverified switch:
+
+- **C1.** The refused query never receives a prompt. With the prompt still withheld, the worker reads the query's first frame, bounded at 5 s and abort-safe.
+- **C2.** The run gets exactly one fresh session only when its prompt can be rebuilt without the lost session (the session was started in this execution of the run, the earlier owner follow-up history is proven empty, and no earlier distinct owner text, answer or guidance was delivered earlier in this run's current execution; see [ADR-4201](4201-in-place-credential-switch.md)). That session's model and effort are verified independently, by the same barrier, before its prompt is released. When the prompt cannot be rebuilt, no replacement query starts: the original failure applies, or the existing hold when the barrier probed the refusal.
+- **C3.** Missing or ambiguous refusal evidence (the first frame is not the exact refusal, the read times out or fails), a failed verification of the fresh session, or a refusal whose prompt cannot be rebuilt (including a session inherited from an earlier claim) keeps the existing `phase_switch_unavailable` hold when the barrier probed the refusal; otherwise the original error applies (as in C2).
+
+**Unchanged.** The general rule: a missing method, a timeout or a malformed answer holds, and an unverified switch never continues on the planning pair. The Rejected list above (abort-on-init, an unverified switch, and a fresh-conversation fallback while the barrier holds) stands; this exception does not run a fresh conversation while the barrier is unverified, because the fresh session must itself pass the barrier before it receives a prompt.
+
+**Decision record, 2026-12-10.** The owner (maintainer) approved that a confirmed resume refusal on a session inherited from an earlier claim no longer restarts fresh. It returns the original failure, or keeps the phase-settings hold when the barrier probed it. This removes the earlier automatic recovery for that case on purpose; ordinary resumes that succeed are unaffected.
 
 ## Consequences and residual risks
 

@@ -54,7 +54,7 @@ import {
   RateLimitObserver,
   type RateLimitObservation,
 } from "./limit.js";
-import { sessionTranscriptResolvable } from "./sdk-session.js";
+import { isResumeRefusalResultFrame, sessionTranscriptResolvable } from "./sdk-session.js";
 import { expectedAppliedModel, expectedOmittedEffort } from "./claude-canonical-models.js";
 import { PhaseSwitchUnverifiedError, type PhaseSettings, type PhaseSwitchCause } from "./phase-switch-unverified.js";
 import type { UsageLeg, UsageSink } from "./usage-recorder.js";
@@ -152,6 +152,10 @@ const SETTINGS_PROBE_TIMEOUT_MS = 2000;
 
 /** PRD #3252 D8: bound of the pre-prompt settings barrier (one `getSettings` while the prompt is withheld). */
 const PHASE_BARRIER_TIMEOUT_MS = 30_000;
+
+/** Issue #5065: bound of the single read of the query's first frame after the barrier's `getSettings` was
+ *  rejected on a post-switch resume (see {@link refusalEvidence}). */
+const RESUME_REFUSAL_EVIDENCE_MS = 5_000;
 
 export interface SettingsProbeTimers {
   setTimeout(fn: () => void, ms: number): unknown;
@@ -292,7 +296,7 @@ export interface ClaudeHarnessDeps {
   /** Per-run SDK HOME, for session inspection. */
   homeDir: string;
   /** PRD #3244 M2: bound and timers of the single settings probe (tests inject the timers). */
-  settingsProbe?: { timeoutMs?: number; barrierTimeoutMs?: number; timers?: SettingsProbeTimers };
+  settingsProbe?: { timeoutMs?: number; barrierTimeoutMs?: number; refusalEvidenceTimeoutMs?: number; timers?: SettingsProbeTimers };
 }
 
 export class ClaudeHarness implements RunHarness {
@@ -422,7 +426,11 @@ export class ClaudeHarness implements RunHarness {
       msg: unknown,
       latest: RateLimitObservation | undefined,
       leg: UsageLeg | undefined,
-    ): HarnessEvent | undefined => this.decode(msg, latest, leg, request.ownerDecisionRequested === true, request.semanticPlanning, request.redactText);
+      rawFramesBefore: number,
+    ): HarnessEvent | undefined => this.decode(msg, latest, leg, request.ownerDecisionRequested === true, request.semanticPlanning, request.redactText, {
+      rawFramesBefore,
+      ...(request.resumeSessionId ? { resumeSessionId: request.resumeSessionId } : {}),
+    });
     const setReader = (qi: SdkQueryInstance): void => {
       this.ctxReader = () => readLeadContext(qi, deps.contextUsageTimeoutMs);
     };
@@ -447,6 +455,10 @@ export class ClaudeHarness implements RunHarness {
       const leg = sink?.startLeg();
       let runtimeConfigPending = request.onRuntimeConfig;
       let admitted: PhaseSettings | undefined;
+      const resumeProbeId =
+        request.resumeRefusalProbe === true && typeof request.resumeSessionId === "string" && request.resumeSessionId !== ""
+          ? request.resumeSessionId
+          : undefined;
       try {
         if (verify) {
           try {
@@ -456,8 +468,28 @@ export class ClaudeHarness implements RunHarness {
               deps.settingsProbe?.barrierTimeoutMs ?? PHASE_BARRIER_TIMEOUT_MS,
               deps.settingsProbe?.timers ?? realProbeTimers,
               sdkAbort.signal,
+              resumeProbeId !== undefined,
             );
           } catch (err) {
+            // Issue #5065: a REJECTED `getSettings` on a post-switch resume may be the CLI refusing a
+            // transcript it never saved. Read the query's first frame, bounded and without ever releasing
+            // the prompt; the manual path releases the query itself, so nothing here aborts first.
+            if (resumeProbeId !== undefined && err instanceof PhaseSwitchUnverifiedError && rejectionHolds.has(err)) {
+              yield* refusalEvidence({
+                qi: queryInstance,
+                hold: err,
+                requestedId: resumeProbeId,
+                timeoutMs: deps.settingsProbe?.refusalEvidenceTimeoutMs ?? RESUME_REFUSAL_EVIDENCE_MS,
+                timers: deps.settingsProbe?.timers ?? realProbeTimers,
+                abort: sdkAbort,
+                // The same decode path as the main loop: the first raw frame has no frames before it.
+                decodeFirst: (frame) => {
+                  rateLimits.observe(frame);
+                  return decode(frame, rateLimits.latest, leg, 0);
+                },
+              });
+              return;
+            }
             sdkAbort.abort();
             throw err;
           }
@@ -470,7 +502,11 @@ export class ClaudeHarness implements RunHarness {
             }
           }
         }
+        // Issue #5065: every raw message this query yields, including the `stream_event` partials that are
+        // consumed and never yielded and the init/system frames, so a result's position in the stream is known.
+        let rawFrames = 0;
         for await (const msg of queryInstance) {
+          const rawFramesBefore = rawFrames++;
           if (admitted !== undefined && isLeadInitFrame(msg)) {
             const contradiction = initContradiction(asRecord(msg)!, admitted, verify!);
             if (contradiction) {
@@ -486,7 +522,7 @@ export class ClaudeHarness implements RunHarness {
           // Feed the observer before decode: a rate_limit_event maps to an activity
           // event, so any later placement would never see one (as today).
           rateLimits.observe(msg);
-          const event = decode(msg, rateLimits.latest, leg);
+          const event = decode(msg, rateLimits.latest, leg, rawFramesBefore);
           // A stream_event (partial message) is consumed by the usage recorder and never yielded.
           if (event !== undefined) yield event;
         }
@@ -521,6 +557,7 @@ export class ClaudeHarness implements RunHarness {
     ownerDecisionRequested: boolean,
     semanticPlanning?: RunTurnRequest["semanticPlanning"],
     redactText?: RunTurnRequest["redactText"],
+    resume?: { rawFramesBefore: number; resumeSessionId?: string },
   ): HarnessEvent | undefined {
     const rec = asRecord(msg);
     if (rec?.["type"] === "stream_event") {
@@ -599,7 +636,7 @@ export class ClaudeHarness implements RunHarness {
     if (type === "result") {
       return {
         kind: "turn_finished",
-        terminal: buildTerminal(rec, latest, redactText),
+        terminal: buildTerminal(rec, latest, redactText, resume),
         ...(leg ? { usageStamp: { legId: leg.legId, usageThrough: leg.maxOrdinal } } : {}),
         sessionId,
         orphanInstanceFrameKind,
@@ -641,7 +678,9 @@ export class ClaudeHarness implements RunHarness {
  * Every other outcome throws a {@link PhaseSwitchUnverifiedError}, so the caller aborts the query before
  * the withheld prompt is ever released. An unknown expectation or a malformed answer is a failure, never
  * a pass. Returns undefined, throwing nothing, when the turn itself was already aborted: the owner's
- * trip then decides the outcome.
+ * trip then decides the outcome. Issue #5065 exception: with `rejectionProbe`, a `getSettings` REJECTION
+ * throws its marked hold even on an aborted turn, so the caller's refusal probe sees the abort and returns
+ * without reading a frame (the trip still decides).
  */
 async function verifyAppliedSettings(
   qi: SdkQueryInstance,
@@ -649,6 +688,7 @@ async function verifyAppliedSettings(
   timeoutMs: number,
   timers: SettingsProbeTimers,
   signal: AbortSignal,
+  rejectionProbe = false,
 ): Promise<PhaseSettings | undefined> {
   const fail = (cause: PhaseSwitchCause, observed: PhaseSettings = {}): never => {
     throw new PhaseSwitchUnverifiedError(cause, requested, observed);
@@ -671,8 +711,16 @@ async function verifyAppliedSettings(
       }),
     ]);
   } catch (err) {
-    if (signal.aborted) return undefined;
-    return fail(err instanceof TimeoutMarker ? "timeout" : "malformed");
+    // Issue #5065: `getSettings` itself rejected (neither the deadline nor the turn abort). The hold keeps
+    // the existing "malformed" cause and is only marked, so a caller that asked for the refusal probe can
+    // tell it from a timeout or a malformed answer. With the probe requested the hold is thrown even when
+    // the turn is already aborted, so the probe sees the abort and ends the turn without reading a frame.
+    const rejected = !(err instanceof TimeoutMarker) && !(err instanceof TurnAbortedMarker);
+    if (signal.aborted && !(rejected && rejectionProbe)) return undefined;
+    if (err instanceof TimeoutMarker) return fail("timeout");
+    const hold = new PhaseSwitchUnverifiedError("malformed", requested, {});
+    if (rejected) rejectionHolds.add(hold);
+    throw hold;
   } finally {
     if (handle !== undefined) timers.clearTimeout(handle);
     if (onAbort) signal.removeEventListener("abort", onAbort);
@@ -702,6 +750,124 @@ async function verifyAppliedSettings(
 
 class TimeoutMarker extends Error {}
 class TurnAbortedMarker extends Error {}
+
+/** Issue #5065: the barrier holds whose cause was a `getSettings` REJECTION (module-private; the public
+ *  shape of PhaseSwitchUnverifiedError and the PhaseSwitchCause vocabulary are unchanged). */
+const rejectionHolds = new WeakSet<PhaseSwitchUnverifiedError>();
+
+/**
+ * Issue #5065: the bounded, read-only evidence read behind a rejected barrier `getSettings` on a post-switch
+ * resume. The pinned SDK's CLI rejects `getSettings` when it refuses to resume a transcript it never saved
+ * and queues that refusal as the query's first result frame. This reads that one frame, never releases the
+ * withheld prompt, and either yields the refusal as a failed `turn_finished` carrying `barrierHold` (the
+ * executor decides whether it may restart fresh) or throws `hold`, the barrier's own error, so missing or
+ * ambiguous evidence keeps today's phase-switch hold.
+ *
+ * Exactly one `next()` is ever started, and the read is bounded by the deadline and the abort. The
+ * `finally` is the release step: it aborts the query (ending the gated prompt reader without a message)
+ * and fires the iterator's `return()` without awaiting it, at most once. The raw rejection text is never
+ * logged or rethrown.
+ */
+async function* refusalEvidence(p: {
+  qi: SdkQueryInstance;
+  hold: PhaseSwitchUnverifiedError;
+  requestedId: string;
+  timeoutMs: number;
+  timers: SettingsProbeTimers;
+  abort: AbortController;
+  decodeFirst: (frame: unknown) => HarnessEvent | undefined;
+}): AsyncGenerator<HarnessEvent> {
+  const { hold, abort } = p;
+  // `abort` links the owner's signal (onOwnerAbort) and requestStop, so it reflects an owner trip.
+  const signal = abort.signal;
+  let handle: unknown;
+  let onAbort: (() => void) | undefined;
+  let pendingRead: Promise<unknown> | undefined;
+  let iterator: AsyncIterator<SDKMessage> | undefined;
+  let cleaned = false;
+  let released = false;
+  // Clears the deadline, removes the abort listener and swallows a late read result. Idempotent and never
+  // awaits; every exit runs it.
+  const cleanup = (): void => {
+    if (cleaned) return;
+    cleaned = true;
+    if (handle !== undefined) p.timers.clearTimeout(handle);
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+    pendingRead?.catch(() => {});
+  };
+  // The release step: kill the query and drop the iterator, fire-and-forget, at most once.
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    abort.abort();
+    try {
+      const returned = iterator?.return?.();
+      if (returned) void Promise.resolve(returned).catch(() => {});
+    } catch {
+      // best effort: the query is already aborted
+    }
+  };
+  try {
+    const deadline = new Promise<"deadline">((resolve) => {
+      handle = p.timers.setTimeout(() => resolve("deadline"), p.timeoutMs);
+    });
+    // Listener first, then the synchronous check, so no abort is lost between them.
+    const aborted = new Promise<"aborted">((resolve) => {
+      if (signal.aborted) resolve("aborted");
+      else {
+        onAbort = () => resolve("aborted");
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+    if (signal.aborted) {
+      // The owner's trip decides: no iterator is acquired and nothing is thrown.
+      cleanup();
+      return;
+    }
+    let read: Promise<IteratorResult<SDKMessage>>;
+    try {
+      iterator = p.qi[Symbol.asyncIterator]();
+      read = iterator.next();
+      pendingRead = read;
+    } catch {
+      cleanup();
+      if (signal.aborted) return;
+      throw hold;
+    }
+    const outcome = await Promise.race([
+      read.then(
+        (r) => ({ kind: "read" as const, r }),
+        () => ({ kind: "rejected" as const }),
+      ),
+      deadline,
+      aborted,
+    ]);
+    cleanup();
+    if (outcome === "aborted") return;
+    if (outcome === "deadline") throw hold;
+    if (outcome.kind === "rejected") {
+      if (signal.aborted) return;
+      throw hold;
+    }
+    const { r } = outcome;
+    if (r.done !== true && isResumeRefusalResultFrame(r.value, p.requestedId)) {
+      let event: HarnessEvent | undefined;
+      try {
+        event = p.decodeFirst(r.value);
+      } catch {
+        event = undefined;
+      }
+      if (event?.kind === "turn_finished" && event.terminal.outcome === "failed" && event.terminal.resumeRefusalShape === true) {
+        yield { ...event, terminal: { ...event.terminal, barrierHold: hold } };
+        return;
+      }
+    }
+    throw hold;
+  } finally {
+    cleanup();
+    release();
+  }
+}
 
 /** After release: an init frame that names a model or effort other than the admitted pair stops the turn.
  *  A missing optional init field is not a contradiction. */
@@ -783,6 +949,7 @@ function buildTerminal(
   msg: Record<string, unknown>,
   latest: RateLimitObservation | undefined,
   redactText?: RunTurnRequest["redactText"],
+  resume?: { rawFramesBefore: number; resumeSessionId?: string },
 ): HarnessTerminal {
   const decoded = decodeResult(msg);
   // Mirror the pre-extraction driveTurn's raw errorSubtype EXACTLY: the cast is
@@ -817,6 +984,12 @@ function buildTerminal(
     resultText: decoded.resultText,
     terminalReason: decoded.terminalReason,
     isError: decoded.isError,
+    // Issue #5065: where the result sat in the raw stream and whether its shape is the CLI's local resume
+    // refusal for the id this query asked to resume.
+    ...(resume !== undefined ? { rawFramesBefore: resume.rawFramesBefore } : {}),
+    ...(resume?.resumeSessionId !== undefined && isResumeRefusalResultFrame(msg, resume.resumeSessionId)
+      ? { resumeRefusalShape: true as const }
+      : {}),
     usage: {
       basis: "session",
       tokens: {},

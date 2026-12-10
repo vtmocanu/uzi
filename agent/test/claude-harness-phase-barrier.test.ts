@@ -223,3 +223,318 @@ test("an owner abort during the barrier ends the turn without a hold or a prompt
   assert.equal(error instanceof PhaseSwitchUnverifiedError, false);
   assert.equal(r.messages, 0);
 });
+
+// Issue #5065: the bounded, read-only evidence read behind a REJECTED barrier `getSettings` on a post-switch
+// resume. The pinned SDK's CLI rejects `getSettings` when it refuses to resume a transcript it never saved,
+// then queues the refusal as the query's first result frame (probed offline). The fake below yields frames
+// independently of prompt consumption, reads the prompt eagerly, and counts every iterator interaction.
+
+const RESUME_ID = "S-old";
+const REFUSAL_REJECTION = `Claude Code returned an error result: No conversation found with session ID: ${RESUME_ID}`;
+const refusalResult = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+  type: "result", subtype: "error_during_execution", duration_ms: 0, duration_api_ms: 0, is_error: true, num_turns: 0,
+  stop_reason: null, session_id: RESUME_ID, total_cost_usd: 0,
+  // The usage object exactly as the pinned SDK's CLI reports it on this refusal (issue #5065 probe).
+  usage: {
+    output_tokens_details: { thinking_tokens: 0 }, input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0,
+    output_tokens: 0, server_tool_use: { web_search_requests: 0, web_fetch_requests: 0 }, service_tier: "standard",
+    cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 0 }, inference_geo: "", iterations: [],
+    speed: "standard", fallback_credit: null,
+  },
+  modelUsage: {}, permission_denials: [], uuid: "refusal-fixture", errors: [`No conversation found with session ID: ${RESUME_ID}`],
+  result_index: 0,
+  ...overrides,
+});
+
+interface ProbeRig {
+  prompts: unknown[];
+  acquisitions: number;
+  nexts: number;
+  returns: number;
+  settingsCalls: number;
+  verified: number;
+  liveListenersAtAbort: number | undefined;
+  aborted: () => boolean;
+  drive(mode?: "drain" | "break"): Promise<{ events: Array<Record<string, unknown>>; error?: unknown }>;
+}
+
+function probeRig(opts: {
+  next?: "frame" | "hang" | "throw";
+  frame?: Record<string, unknown>;
+  getSettings?: (r: ProbeRig) => Promise<unknown>;
+  timers?: SettingsProbeTimers;
+  signal?: AbortSignal;
+  probe?: boolean;
+  resumeId?: string | null;
+}): ProbeRig {
+  const r = {
+    prompts: [], acquisitions: 0, nexts: 0, returns: 0, settingsCalls: 0, verified: 0, liveListenersAtAbort: undefined,
+  } as unknown as ProbeRig;
+  let abort: AbortController | undefined;
+  const live = new Set<unknown>();
+  const queryFn = ((params: { prompt: AsyncIterable<unknown>; options: { abortController?: AbortController } }) => {
+    abort = params.options.abortController!;
+    const signal = abort.signal;
+    const addEventListener = signal.addEventListener.bind(signal) as (t: string, l: unknown, o?: unknown) => void;
+    const removeEventListener = signal.removeEventListener.bind(signal) as (t: string, l: unknown) => void;
+    (signal as unknown as Record<string, unknown>)["addEventListener"] = (t: string, l: unknown, o?: unknown) => {
+      if (t === "abort") live.add(l);
+      addEventListener(t, l, o);
+    };
+    (signal as unknown as Record<string, unknown>)["removeEventListener"] = (t: string, l: unknown) => {
+      if (t === "abort") live.delete(l);
+      removeEventListener(t, l);
+    };
+    const originalAbort = abort.abort.bind(abort);
+    abort.abort = (reason?: unknown) => {
+      if (r.liveListenersAtAbort === undefined) r.liveListenersAtAbort = live.size;
+      originalAbort(reason);
+    };
+    // The "CLI" reads the prompt eagerly, as the pinned SDK does; a released prompt would be recorded.
+    void (async () => {
+      const it = params.prompt[Symbol.asyncIterator]();
+      const first = await it.next();
+      if (!first.done) r.prompts.push(first.value);
+    })();
+    const iterator = {
+      next: (): Promise<IteratorResult<unknown>> => {
+        r.nexts++;
+        if (opts.next === "hang") return new Promise(() => {});
+        if (opts.next === "throw") return Promise.reject(new Error("next failed"));
+        if (r.nexts === 1) return Promise.resolve({ done: false, value: opts.frame ?? refusalResult() });
+        return Promise.reject(new Error("trailing throw after the refusal frame"));
+      },
+      return: (): Promise<IteratorResult<unknown>> => {
+        r.returns++;
+        return Promise.resolve({ done: true, value: undefined });
+      },
+    };
+    return {
+      [Symbol.asyncIterator]() {
+        r.acquisitions++;
+        return iterator;
+      },
+      getSettings: () => {
+        r.settingsCalls++;
+        return opts.getSettings ? opts.getSettings(r) : Promise.reject(new Error(REFUSAL_REJECTION));
+      },
+    };
+  }) as unknown as SdkQueryFn;
+  const harness = new ClaudeHarness({
+    queryFn, spawn: () => ({ pid: undefined }), kill: () => true, log: nullLogger(),
+    contextUsageTimeoutMs: 2000, spawnedPids: new Set<number>(),
+    homeDir: path.join(os.tmpdir(), "uzi-pb-home-does-not-exist"),
+    settingsProbe: opts.timers ? { timers: opts.timers } : undefined,
+  });
+  harness.prepareTurn(config, { pid: undefined });
+  r.aborted = () => abort?.signal.aborted === true;
+  r.drive = async (mode = "drain") => {
+    const events: Array<Record<string, unknown>> = [];
+    const request: RunTurnRequest = {
+      prompt: "p", systemPrompt: "sys", signal: opts.signal ?? new AbortController().signal,
+      phase: "plan", agents: {}, leadSkills: [],
+      verifyApplied: { model: "opus", effort: "high" },
+      onPhaseVerified: () => { r.verified++; },
+      ...(opts.resumeId === null ? {} : { resumeSessionId: opts.resumeId ?? RESUME_ID }),
+      ...(opts.probe === false ? {} : { resumeRefusalProbe: true as const }),
+    };
+    try {
+      const turn = harness.startTurn(request);
+      for await (const event of turn.events) {
+        events.push(event as unknown as Record<string, unknown>);
+        if (mode === "break" && event.kind === "turn_finished") {
+          turn.requestStop("terminal");
+          break;
+        }
+      }
+      return { events };
+    } catch (error) {
+      return { events, error };
+    }
+  };
+  return r;
+}
+
+function assertHoldNoPrompt(r: ProbeRig, error: unknown, cause: PhaseSwitchCause = "malformed"): void {
+  assert.ok(error instanceof PhaseSwitchUnverifiedError, `expected PhaseSwitchUnverifiedError, got ${String(error)}`);
+  assert.equal(error.cause, cause);
+  assert.deepEqual(r.prompts, [], "no prompt was ever consumed");
+  assert.equal(r.verified, 0);
+  assert.equal(r.aborted(), true, "the query was released");
+}
+
+test("an eligible refusal frame is yielded exactly once as a failed turn_finished carrying the held barrier error, and no prompt is sent", async () => {
+  const r = probeRig({});
+  const { events, error } = await r.drive("break");
+  await tick();
+  assert.equal(error, undefined);
+  assert.equal(events.length, 1);
+  const event = events[0] as { kind: string; terminal: Record<string, unknown> };
+  assert.equal(event.kind, "turn_finished");
+  assert.equal(event.terminal["outcome"], "failed");
+  assert.equal(event.terminal["resumeRefusalShape"], true);
+  assert.equal(event.terminal["rawFramesBefore"], 0);
+  const hold = event.terminal["barrierHold"];
+  assert.ok(hold instanceof PhaseSwitchUnverifiedError);
+  assert.equal((hold as PhaseSwitchUnverifiedError).cause, "malformed");
+  assert.equal(r.settingsCalls, 1);
+  assert.equal(r.acquisitions, 1);
+  assert.equal(r.nexts, 1, "exactly one read after the rejection");
+  assert.equal(r.returns, 1, "the iterator is returned once, after the consumer stopped");
+  assert.deepEqual(r.prompts, [], "the refused query never receives a prompt");
+  assert.equal(r.verified, 0, "no verdict was passed");
+  assert.equal(r.aborted(), true);
+});
+
+test("a consumer that drains the stream sees the one event, no trailing throw, and one return()", async () => {
+  const r = probeRig({});
+  const { events, error } = await r.drive("drain");
+  await tick();
+  assert.equal(error, undefined, "the fake's trailing throw is never observed");
+  assert.equal(events.length, 1);
+  assert.equal(events[0]!["kind"], "turn_finished");
+  assert.equal(r.nexts, 1);
+  assert.equal(r.returns, 1);
+  assert.deepEqual(r.prompts, []);
+});
+
+test("the evidence read starts only after the rejection, and the deadline then holds without a prompt", async () => {
+  const t = manualTimers();
+  let reject!: (e: unknown) => void;
+  const r = probeRig({
+    next: "hang", timers: t.timers,
+    getSettings: () => new Promise((_, rej) => { reject = rej; }),
+  });
+  const done = r.drive();
+  await tick();
+  assert.equal(r.settingsCalls, 1);
+  assert.equal(r.nexts, 0, "no read before getSettings settles");
+  assert.equal(r.acquisitions, 0);
+  assert.equal(t.pending.size, 1, "only the barrier deadline is armed");
+  reject(new Error(REFUSAL_REJECTION));
+  await tick();
+  assert.equal(r.nexts, 1, "one read, started after the rejection");
+  assert.equal(t.pending.size, 1, "the evidence deadline is armed");
+  let settled = false;
+  void done.then(() => { settled = true; });
+  await tick();
+  assert.equal(settled, false, "no hold before the deadline fires");
+  t.fire();
+  const { events, error } = await done;
+  await tick();
+  assert.equal(events.length, 0);
+  assertHoldNoPrompt(r, error);
+  assert.equal(t.pending.size, 0, "the deadline timer is cleared");
+  assert.equal(r.liveListenersAtAbort, 1, "only the gated prompt reader still listened when the query was released");
+  assert.equal(r.nexts, 1);
+  assert.equal(r.returns, 1);
+});
+
+test("a rejecting read holds and clears the timer and the listener", async () => {
+  const t = manualTimers();
+  const r = probeRig({ next: "throw", timers: t.timers });
+  const { events, error } = await r.drive();
+  await tick();
+  assert.equal(events.length, 0);
+  assertHoldNoPrompt(r, error);
+  assert.equal(t.pending.size, 0);
+  assert.equal(r.liveListenersAtAbort, 1, "the evidence abort listener was removed before the query was released");
+  assert.equal(r.nexts, 1);
+  assert.equal(r.returns, 1);
+});
+
+test("an owner abort that lands before the probe starts reads nothing, holds nothing and sends no prompt", async () => {
+  const owner = new AbortController();
+  const t = manualTimers();
+  const r = probeRig({
+    timers: t.timers, signal: owner.signal,
+    getSettings: () => { owner.abort(); return Promise.reject(new Error(REFUSAL_REJECTION)); },
+  });
+  const { events, error } = await r.drive();
+  await tick();
+  assert.equal(error, undefined, "the owner's trip decides, not a hold");
+  assert.equal(events.length, 0);
+  assert.equal(r.acquisitions, 0, "no iterator acquired");
+  assert.equal(r.nexts, 0, "no next() after the rejection");
+  assert.deepEqual(r.prompts, []);
+  assert.equal(t.pending.size, 0);
+});
+
+test("an owner abort during a demonstrably pending read ends the turn without a hold", async () => {
+  const owner = new AbortController();
+  const t = manualTimers();
+  const r = probeRig({ next: "hang", timers: t.timers, signal: owner.signal });
+  const done = r.drive();
+  await tick();
+  assert.equal(r.nexts, 1, "the read is pending");
+  assert.equal(t.pending.size, 1);
+  owner.abort();
+  const { events, error } = await done;
+  await tick();
+  assert.equal(error, undefined);
+  assert.equal(events.length, 0);
+  assert.deepEqual(r.prompts, []);
+  assert.equal(r.returns, 1);
+  assert.equal(r.nexts, 1);
+  assert.equal(t.pending.size, 0);
+  assert.equal(r.aborted(), true);
+});
+
+const ambiguousEvidence: Array<[string, Record<string, unknown>]> = [
+  ["a refusal naming a different session id", refusalResult({ errors: ["No conversation found with session ID: other-session"] })],
+  ["a truncated message", refusalResult({ errors: [`No conversation found with session ID: ${RESUME_ID.slice(0, 2)}`] })],
+  ["a positive duration_api_ms", refusalResult({ duration_api_ms: 12 })],
+  ["a positive total_cost_usd", refusalResult({ total_cost_usd: 0.01 })],
+  ["a non-result first frame", init()],
+];
+for (const [name, frame] of ambiguousEvidence) {
+  test(`${name} keeps the phase-switch hold and sends no prompt`, async () => {
+    const r = probeRig({ frame });
+    const { events, error } = await r.drive();
+    await tick();
+    assert.equal(events.length, 0, "nothing is yielded");
+    assertHoldNoPrompt(r, error);
+    assert.equal(r.nexts, 1);
+    assert.equal(r.returns, 1);
+  });
+}
+
+test("without the refusal probe a rejected getSettings holds at once, reading nothing", async () => {
+  const r = probeRig({ probe: false });
+  const { events, error } = await r.drive();
+  await tick();
+  assert.equal(events.length, 0);
+  assertHoldNoPrompt(r, error);
+  assert.equal(r.nexts, 0);
+  assert.equal(r.acquisitions, 0);
+});
+
+test("with the probe but no resume id a rejected getSettings holds at once, reading nothing", async () => {
+  const r = probeRig({ resumeId: null });
+  const { error } = await r.drive();
+  await tick();
+  assertHoldNoPrompt(r, error);
+  assert.equal(r.nexts, 0);
+});
+
+test("a getSettings timeout holds at once even with the probe, reading nothing", async () => {
+  const t = manualTimers();
+  const r = probeRig({ timers: t.timers, getSettings: () => new Promise(() => {}) });
+  const done = r.drive();
+  await tick();
+  t.fire();
+  const { error } = await done;
+  await tick();
+  assertHoldNoPrompt(r, error, "timeout");
+  assert.equal(r.nexts, 0);
+  assert.equal(r.acquisitions, 0);
+});
+
+test("a malformed getSettings answer holds at once even with the probe, reading nothing", async () => {
+  const r = probeRig({ getSettings: async () => ({}) });
+  const { error } = await r.drive();
+  await tick();
+  assertHoldNoPrompt(r, error);
+  assert.equal(r.nexts, 0);
+  assert.equal(r.acquisitions, 0);
+});

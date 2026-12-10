@@ -4774,9 +4774,20 @@ A run's raw `status` (in `run get --json`, `run list --json` and
   the only change between them is `settling` to `unsettled`, when the worker acknowledges.
   On a worker with in-place switching, `run set-token` on a live Claude run
   switches the token without releasing the claim (same worker, same working
-  directory; it resumes the same session where the provider allows, otherwise
-  a fresh session in the same directory with a `resume_lineage_break` notice,
-  reason `credential_switch_resume_refused`).
+  directory; it resumes the same session, or, when the agent CLI confirms the
+  session's saved transcript is missing from the run's home directory (for
+  example the switch landed before it was saved, on any account), restarts once
+  in a fresh session in the same directory with a `resume_lineage_break` notice,
+  reason `credential_switch_resume_refused`, when its prompt can be rebuilt
+  without the lost session (it cannot be, for example, for a session inherited
+  from an earlier claim, earlier owner follow-ups, answers or guidance the lost
+  session carried, an owner-approved completion scope or a superseded approved
+  contract; [ADR-4201](../adr/4201-in-place-credential-switch.md) lists every
+  condition);
+  with a separate planning model, that fresh
+  session must pass the planning settings check first. Otherwise no fresh
+  session starts: the run is held when the refusal hit the planning settings
+  check, else it fails with the original error).
   If the worker cannot prove whether that switch took effect, the run is
   `paused` with no hold reason and a `credential_switch_uncertain` message in
   the run feed (posted by the worker):
