@@ -76,6 +76,10 @@ func (f *FakeClient) PatchSchedule(_ context.Context, id string, req apitypes.Sc
 	return f.PatchedSchedule, nil
 }
 
+func (f *FakeClient) PatchScheduleProvider(ctx context.Context, id string, provider apitypes.OptionalText) (apitypes.ScheduleDTO, error) {
+	return f.PatchSchedule(ctx, id, apitypes.ScheduleRequest{Provider: provider})
+}
+
 func (f *FakeClient) DeleteSchedule(_ context.Context, id string) error {
 	f.LastDeletedSchedID = id
 	return f.Err

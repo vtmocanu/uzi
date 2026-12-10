@@ -23,6 +23,15 @@ const EvalConfigurationInvalidated = "configuration_invalidated"
 
 var ErrEvalConfigurationInvalidated = errors.New(EvalConfigurationInvalidated)
 
+// EvalModelDefaultRequiredError identifies a vendor candidate whose inherited model could not be resolved.
+type EvalModelDefaultRequiredError struct {
+	Label string
+}
+
+func (e *EvalModelDefaultRequiredError) Error() string {
+	return fmt.Sprintf("candidate %q has no saved default model for its harness", e.Label)
+}
+
 // EvalTrialSettings is the versioned, credential-free settings shared by an eval's trials.
 // It stores the effective worker inputs so subsequent claims do not resolve mutable preferences.
 type EvalTrialSettings struct {
@@ -120,12 +129,19 @@ func (s *Service) FreezeEvalTrialSettings(ctx context.Context, q *store.Queries,
 			return out, err
 		}
 		model := pgconv.Text(c.Model)
-		if c.Model == "inherit" && !c.ProviderID.Valid {
+		inheritsVendorModel := c.Model == "inherit" && !c.ProviderID.Valid
+		if inheritsVendorModel {
 			model = resolveLeadSettings(LeadSettingsInput{Harness: harness, LaneModel: lane}).Model
 		}
 		effort, _, bad := leadEffortFor(harness, pgconv.TextOrNull(c.Effort),
 			pgconv.Text(string(leadcfg.EffortSourceRunOverride)), ownerEffort)
-		if bad || !model.Valid || model.String == "" || model.String == "inherit" {
+		if bad {
+			return out, ErrEvalConfigurationInvalidated
+		}
+		if !model.Valid || model.String == "" || model.String == "inherit" {
+			if inheritsVendorModel {
+				return out, &EvalModelDefaultRequiredError{Label: c.Label}
+			}
 			return out, ErrEvalConfigurationInvalidated
 		}
 		out.Candidates[c.Label] = EvalCandidateSettings{

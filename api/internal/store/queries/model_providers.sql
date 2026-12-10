@@ -478,6 +478,18 @@ WHERE (p.owner_user_id = @user_id::uuid OR (p.owner_user_id IS NULL AND p.creden
            OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = @user_id::uuid))))
 ORDER BY lower(p.name), p.id;
 
+-- name: ListScheduleProviderNames :many
+-- Resolve names for the caller's saved selections without collecting deleted provider IDs.
+SELECT p.id, p.name
+FROM model_providers p
+WHERE p.credential_mode IS DISTINCT FROM 'operator_key'
+  AND (p.owner_user_id = @user_id::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+  AND EXISTS (
+      SELECT 1 FROM run_schedules s
+      WHERE s.user_id = @user_id::uuid AND s.provider_choice_id = p.id AND s.provider_choice_mode = 'named'
+        AND (sqlc.narg('schedule_id')::uuid IS NULL OR s.id = sqlc.narg('schedule_id')::uuid)
+  );
+
 -- name: GetVisibleProviderForUse :one
 -- One definition visible to the CALLER, with the same columns and caller-bound key and evidence joins
 -- as ListVisibleProviders. A private definition of another user, or an organization-funded one the caller

@@ -67,6 +67,17 @@ describe("RunCredential provider branch (PRD #4320 M7)", () => {
     expect(container.textContent).not.toContain("‮");
   });
 
+  it("attributes a named choice to the run", () => {
+    render(<RunCredential run={{ ...provider("prov-1", "team-gateway"), provider_choice: "named" }} />);
+    expect(screen.getByTitle("Provider “team-gateway” was selected for this run.").textContent)
+      .toContain("selected for this run");
+  });
+
+  it("marks vendor-only before a credential is recorded", () => {
+    render(<RunCredential run={{ ...cred({ label: null }), provider_choice: "none" }} variant="compact" />);
+    expect(screen.getByText("Vendor only")).toBeTruthy();
+  });
+
   it("a vendor run (provider_id null) still renders the token label", () => {
     render(<RunCredential run={provider(null, null)} />);
     expect(screen.getByText(/console-key/)).toBeTruthy();

@@ -8,7 +8,9 @@
 // startRunWithOptions through `onStart`), so the open-MR confirm and force retry are the
 // same code one-click Start runs.
 //
-// Rows, in order: Harness (only when both harnesses are usable), Anthropic token (hidden
+// Issue previews supply the provider roster. A named provider supplies the harness and
+// credential, so both vendor controls are hidden for that choice.
+// Vendor rows: Harness (only when both harnesses are usable), Anthropic token (hidden
 // when the run will start on Codex), Model (curated per effective harness; custom entry
 // for Claude only), Reasoning effort. A user harness change resets Model to Default and
 // keeps effort; a precondition refresh (the board's 10 s poll) re-evaluates visibility
@@ -27,7 +29,9 @@ import {
   type RunStartOptions,
 } from "../lib/startRun";
 import { stripUnsafeChars } from "../lib/safeText";
-import { DEFAULT_START_PREVIEW_REQUEST, defaultChoiceLabels, startPreviewRequest } from "../lib/startPreview";
+import { DEFAULT_START_PREVIEW_REQUEST, defaultChoiceLabels, issueStartGate, startPreviewRequest } from "../lib/startPreview";
+import { providerOptionLabel } from "../lib/providerOptionLabel";
+import { sanitizeLabel } from "../lib/sanitizeLabel";
 import { useStartPreview } from "../lib/startPreviewStore";
 import { StartPreview } from "./StartPreview";
 import { EffortSelect } from "./EffortSelect";
@@ -37,7 +41,7 @@ import { Modal } from "./Modal";
 import { TokenPicker } from "./TokenPicker";
 import { XIcon } from "./icons";
 import { issueRef } from "../lib/issueRef";
-import { Button, Field } from "./ui";
+import { Button, Field, Select } from "./ui";
 
 // The Default options name where each value really comes from (defaultChoiceLabels, from the
 // server's own source tokens); U+00B7 is the agreed separator.
@@ -77,15 +81,18 @@ export interface RunOptionsStartCallbacks {
 }
 
 export function RunOptionsDialog({
+  repoId,
   issueIid,
   issueKey,
   issueTitle,
   facts,
   gate,
+  eligibility,
   tokens,
   onStart,
   onClose,
 }: {
+  repoId?: string;
   issueIid: number;
   // The issue tracker key of a linked repo's issue (PRD 4173 M6), named in place of "#iid".
   issueKey?: string;
@@ -95,6 +102,7 @@ export function RunOptionsDialog({
   facts: RunStartFacts;
   // The page's start gate for the harness the dialog would start on.
   gate: (harness: HarnessSelection) => StartRunGate;
+  eligibility?: StartRunGate;
   // The caller's Anthropic tokens, already loaded by the page.
   tokens: SecretMeta[];
   onStart: (options: RunStartOptions, callbacks: RunOptionsStartCallbacks) => void | Promise<void>;
@@ -125,9 +133,7 @@ export function RunOptionsDialog({
   }, [submitting, startId]);
 
   const rows = startRunRows(options, facts);
-  const startGate = gate(rows.harness);
   const modelError = modelProblem(options.model, modelCustom, rows.effectiveHarness, rows.showHarness);
-  const canStart = startGate.enabled && modelError === "" && !submitting;
 
   // Issue #3261: the read-only preview. A custom ("Other") model entry reaches the request
   // only after a ~400 ms pause in typing (one-shot input debounce, no polling); a curated
@@ -143,10 +149,29 @@ export function RunOptionsDialog({
     return () => clearTimeout(t);
   }, [options.model, modelCustom]);
   const previewModel = modelCustom ? typedModel : options.model;
+  const debouncing = previewModel !== options.model;
   const previewModelProblem = modelProblem(previewModel, modelCustom, rows.effectiveHarness, rows.showHarness);
-  const previewRequest = modelError || previewModelProblem ? null : startPreviewRequest({ ...options, model: previewModel }, facts);
+  const issueContext = repoId ? { repo_id: repoId, issue_iid: issueIid } : undefined;
+  const previewRequest = modelError || previewModelProblem || (issueContext && debouncing)
+    ? null
+    : startPreviewRequest({ ...options, model: previewModel }, facts, issueContext);
   const selected = useStartPreview(previewRequest);
-  const defaultChoice = useStartPreview(DEFAULT_START_PREVIEW_REQUEST);
+  const defaultChoice = useStartPreview({ ...issueContext, ...DEFAULT_START_PREVIEW_REQUEST });
+  // Use only the roster for the current model, harness and credential draft.
+  const candidates = selected?.preview?.provider_candidates?.filter(
+    (provider) => provider.engine === "claude" || provider.engine === "codex",
+  );
+  const chosen = options.provider === "none" ? undefined : options.provider;
+  const fallback = gate(rows.harness);
+  const startGate = eligibility && issueContext
+    ? issueStartGate(eligibility, fallback, selected, options.provider)
+    : fallback;
+  const canStart = startGate.enabled && modelError === "" && !submitting && (!issueContext || !debouncing);
+  let gateReason = startGate.reason;
+  if (issueContext && eligibility?.enabled) {
+    if (modelError) gateReason = "";
+    else if (debouncing) gateReason = "Checking this start…";
+  }
   const labels = defaultChoiceLabels(
     selected?.effective ?? defaultChoice?.effective ?? null,
     defaultChoice?.preview ?? null,
@@ -160,7 +185,18 @@ export function RunOptionsDialog({
     // to Default; the effort levels are shared and stay.
     setOptions((prev) => ({ ...prev, harness, model: "" }));
     setModelCustom(false);
+    setTypedModel("");
     setModelKey((k) => k + 1);
+  };
+
+  const onProviderChange = (id: string) => {
+    const candidate = candidates?.find((provider) => provider.id === id);
+    let provider: RunStartOptions["provider"];
+    if (id === "none") provider = "none";
+    else if (candidate?.engine === "claude" || candidate?.engine === "codex") {
+      provider = { ...candidate, engine: candidate.engine };
+    } else if (id !== "") return;
+    setOptions((prev) => ({ ...prev, provider }));
   };
 
   const start = async () => {
@@ -176,7 +212,7 @@ export function RunOptionsDialog({
   // While a start is in flight neither Escape, the close button nor a backdrop click can
   // dismiss the dialog, so its outcome always lands somewhere visible.
   const close = submitting ? () => {} : onClose;
-  const describedBy = [!startGate.enabled ? gateId : "", modelError ? modelErrorId : ""].filter(Boolean).join(" ");
+  const describedBy = [gateReason ? gateId : "", modelError ? modelErrorId : ""].filter(Boolean).join(" ");
 
   return (
     <Modal label={`Run options for ${issueRef(issueIid, issueKey)}`} onClose={close} closeOnBackdrop={!submitting}>
@@ -207,6 +243,29 @@ export function RunOptionsDialog({
             void start();
           }}
         >
+          {(candidates || options.provider) && (
+            <Field label="Provider" htmlFor={`${ids}-provider`}>
+              <Select
+                id={`${ids}-provider`}
+                value={options.provider === "none" ? "none" : chosen?.id ?? ""}
+                onChange={(event) => onProviderChange(event.target.value)}
+                disabled={submitting}
+              >
+                <option value="">Account source</option>
+                <option value="none">Vendor only</option>
+                {candidates?.map((provider) => (
+                  <option key={provider.id} value={provider.id}>
+                    {providerOptionLabel(provider, candidates)}
+                  </option>
+                ))}
+                {chosen && !candidates?.some((provider) => provider.id === chosen.id) && (
+                  <option value={chosen.id} disabled>
+                    {sanitizeLabel(chosen.name)} · {(debouncing || selected?.status === "loading") ? "checking…" : "unavailable"}
+                  </option>
+                )}
+              </Select>
+            </Field>
+          )}
           {rows.showHarness && (
             <Field label="Harness" htmlFor={`${ids}-harness`}>
               <HarnessPicker
@@ -272,9 +331,9 @@ export function RunOptionsDialog({
           </div>
 
           <div className="flex flex-wrap items-center justify-end gap-2 border-t border-edge pt-4">
-            {!startGate.enabled && (
+            {gateReason && (
               <p id={gateId} className="mr-auto text-xs text-faint">
-                {startGate.reason}
+                {gateReason}
               </p>
             )}
             <Button type="button" variant="ghost" onClick={close} disabled={submitting}>

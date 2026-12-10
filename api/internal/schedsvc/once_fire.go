@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/jackc/pgx/v5"
 	"reflect"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -23,7 +24,7 @@ import (
 // failure nor advances the row.
 var errOnceFireHeld = errors.New("once sweep continuation held: no capacity room")
 
-// onceSummaryMode says which summary writeOnceSweepSummary composes.
+// onceSummaryMode says which summary writeOnceSummary composes.
 type onceSummaryMode int
 
 const (
@@ -94,12 +95,26 @@ func summaryEquivalent(stored []byte, next []byte) bool {
 	return reflect.DeepEqual(a, b)
 }
 
-// writeOnceSweepSummary persists a one-time sweep's summary (partial, held or completing)
+// onceOccurrenceSpent handles recovery after admissions committed but
+// the completing outcome did not. The locked writer rechecks this occurrence.
+func (e *Scheduler) onceOccurrenceSpent(ctx context.Context, sched store.RunSchedule) (bool, error) {
+	cap, err := e.store.GetOnceFireCap(ctx, store.GetOnceFireCapParams{ScheduleID: sched.ID, FireEpoch: sched.FireEpoch})
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !cap.Valid) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	rows, err := e.store.ListOnceFireProgress(ctx, store.ListOnceFireProgressParams{ScheduleID: sched.ID, FireEpoch: sched.FireEpoch})
+	return len(rows) >= int(cap.Int32), err
+}
+
+// writeOnceSummary persists a one-time sweep's summary (partial, held or completing)
 // through the workersvc helper: one short transaction under the schedule row lock, composed from
 // the ledger. It never blocks the retry: a failed partial or held write is logged and dropped,
 // and a failed completing write leaves the row un-advanced so the next tick retries (a ledger
 // that could not be read never advances). A stale occurrence writes nothing.
-func (e *Scheduler) writeOnceSweepSummary(ctx context.Context, sched store.RunSchedule, out FireOutcome, mode onceSummaryMode) {
+func (e *Scheduler) writeOnceSummary(ctx context.Context, sched store.RunSchedule, out FireOutcome, mode onceSummaryMode) {
 	now := e.now()
 	res, err := e.runs.WriteOnceFireSummary(ctx, sched.ID, sched.UserID, sched.FireEpoch, func(snap workersvc.OnceFireSnapshot) (workersvc.OnceFireWrite, error) {
 		composed := composeOnceSummary(out, snap.Progress)
@@ -129,7 +144,7 @@ func (e *Scheduler) writeOnceSweepSummary(ctx context.Context, sched store.RunSc
 			return workersvc.OnceFireWrite{}, nil
 		}
 		return workersvc.OnceFireWrite{Kind: workersvc.OnceFireWritePartial, LastFire: lastFire}, nil
-	})
+	}, sched)
 	switch {
 	case err != nil && mode == onceSummaryComplete:
 		e.logger.Error("scheduler: advance once sweep (not advanced, will retry)", "schedule", sched.ID.String(), "error", err)

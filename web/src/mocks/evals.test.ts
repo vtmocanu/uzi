@@ -78,7 +78,7 @@ beforeEach(() => {
 describe("seeded fixtures", () => {
   it("seeds one active eval plus every terminal status, and hides the foreign eval from the list", async () => {
     const page = await mockApi.listEvals();
-    expect(page.evals.map((e) => e.status).sort()).toEqual(["cancelled", "completed", "failed", "running"]);
+    expect(page.evals.map((e) => e.status).sort()).toEqual(["cancelled", "completed", "completed", "completed", "failed", "running"]);
     expect(page.evals.map((e) => e.id)).not.toContain("eval-foreign");
     expect(page.evals.map((e) => e.id)).toContain("eval-running");
     expect(page.evals.every((e) => ["repo-uzi", "repo-atlas"].includes(e.repo_id) && e.issue_iid > 0)).toBe(true);
@@ -108,6 +108,7 @@ describe("seeded fixtures", () => {
   it("answers a foreign id exactly like an unknown id on every owner route", async () => {
     const calls: [string, (id: string) => Promise<unknown>][] = [
       ["get", (id) => mockApi.getEval(id)],
+      ["compare", (id) => mockApi.compareEvals({ ids: [id] })],
       ["confirm", (id) => mockApi.confirmEval(id, { revision: 2, ...ALL_CONSENT })],
       ["cancel", (id) => mockApi.cancelEval(id)],
       ["delete", (id) => mockApi.deleteEval(id)],
@@ -129,6 +130,8 @@ describe("seeded fixtures", () => {
     state.session = null;
     try {
       await expect(mockApi.listEvals()).rejects.toMatchObject({ status: 401 });
+      await expect(mockApi.compareEvals({ ids: ["eval-completed"] })).rejects.toMatchObject({ status: 401 });
+      await expect(mockApi.putEvalWeights({ quality: 100, cost: 0, active_time: 0 })).rejects.toMatchObject({ status: 401 });
     } finally {
       state.session = session;
     }
@@ -139,6 +142,7 @@ describe("seeded fixtures", () => {
     ctrl.abort();
     await expect(mockApi.listEvals(undefined, ctrl.signal)).rejects.toMatchObject({ name: "AbortError" });
     await expect(mockApi.getEval("eval-running", ctrl.signal)).rejects.toMatchObject({ name: "AbortError" });
+    await expect(mockApi.compareEvals({ ids: ["eval-completed"] }, ctrl.signal)).rejects.toMatchObject({ name: "AbortError" });
     const mid = new AbortController();
     const pending = mockApi.getEval("eval-running", mid.signal);
     mid.abort();
@@ -167,6 +171,70 @@ describe("list", () => {
 
   it("refuses a malformed cursor", async () => {
     await expectReason(mockApi.listEvals("not a cursor!"), 400, "invalid_eval_request");
+  });
+});
+
+describe("comparison", () => {
+  it("offers a usable demo on three different issues and remembers owner weights across selectors", async () => {
+    const { evals } = await mockApi.listEvals();
+    const completed = evals.filter((e) => e.status === "completed");
+    expect(new Set(completed.map((e) => e.issue_iid)).size).toBe(3);
+    const one = await mockApi.compareEvals({ ids: [completed[0].id] });
+    expect(one).toMatchObject({
+      eval_ids: [completed[0].id],
+      quality: { n: 1, interval: null },
+      cost_usd: { n: 0, mean: null, interval: null },
+      composite: { weight_source: "default", scores: [0.6875, 0.875] },
+    });
+    expect(one.candidates[0]).toMatchObject({ pass_rate: 0.5, pass_interval: { lower: 0.09453, upper: 0.90547 }, n: 2, ungraded: 0 });
+    const discovered = await mockApi.compareEvals({ fingerprint: one.fingerprint });
+    expect(discovered.eval_ids).toEqual(expect.arrayContaining(completed.map((e) => e.id)));
+    expect(discovered).toMatchObject({
+      pass_rate_difference_status: "not assessed",
+      quality: { n: 3, mean: 0.5, interval: { lower: 0.25, upper: 0.75 } },
+    });
+    await expectReason(mockApi.putEvalWeights({ quality: 0, cost: 0, active_time: 0 }), 400, "invalid_eval_request");
+    await expectReason(mockApi.putEvalWeights({ quality: 1.001, cost: 0, active_time: 0 }), 400, "invalid_eval_request");
+    await mockApi.putEvalWeights({ quality: 75.01, cost: 20, active_time: 0 });
+    const saved = await mockApi.compareEvals({ fingerprint: one.fingerprint });
+    expect(saved.composite).toMatchObject({
+      weight_source: "saved",
+      weights: { quality: 75.01, cost: 20, active_time: 0 },
+      effective_weights: { quality: 1, cost: 0, active_time: 0 },
+      dropped_terms: ["cost"],
+      scores: [0.875, 0.75],
+    });
+  });
+
+  it("keeps saved weights separate for each mock owner", async () => {
+    const owner = state.session!;
+    const selector = { ids: ["eval-completed"] };
+    await mockApi.putEvalWeights({ quality: 60, cost: 0, active_time: 40 });
+    try {
+      state.session = { ...owner, id: "another-demo-owner" };
+      const other = await mockApi.compareEvals(selector);
+      expect(other.composite.weight_source).toBe("default");
+    } finally {
+      state.session = owner;
+    }
+    const original = await mockApi.compareEvals(selector);
+    expect(original.composite.weights).toEqual({ quality: 60, cost: 0, active_time: 40 });
+  });
+
+  it("refuses a 51st explicit ID and a fingerprint that spans 51 owner rows", async () => {
+    ctl.reset("empty");
+    ctl.seedCompleted(51);
+    const first = await mockApi.listEvals();
+    const last = await mockApi.listEvals(first.next_cursor);
+    expect([first.evals.length, last.evals.length]).toEqual([50, 1]);
+    const ids = [...first.evals, ...last.evals].map((e) => e.id);
+    await expect(mockApi.compareEvals({ ids })).rejects.toMatchObject({ status: 400, message: "provide up to 50 eval IDs or one SHA-256 fingerprint" });
+    const subset = await mockApi.compareEvals({ ids: ids.slice(1) });
+    expect(subset.eval_ids).toHaveLength(50);
+    await expect(mockApi.compareEvals({ fingerprint: subset.fingerprint })).rejects.toMatchObject({
+      status: 400,
+      message: expect.stringContaining("fingerprint matches more than 50 evals, use explicit eval IDs"),
+    });
   });
 });
 
@@ -1183,5 +1251,49 @@ describe("confirming a cancelled draft", () => {
     const view = await draft();
     await mockApi.cancelEval(view.id);
     await expectReason(confirmAt(view), 409, "eval_revision_conflict");
+  });
+});
+
+describe("owner eval report and patch", () => {
+  it("seeds four trials with both reviewers, held cleanup, and downloadable patch bytes", async () => {
+    const report = await mockApi.getEvalReport("eval-completed");
+    expect(report.trials).toHaveLength(4);
+    expect(new Set(report.grades?.map((grade) => grade.reviewer))).toEqual(new Set(["lead", "cross"]));
+    expect(report.trials?.[2]).toMatchObject({
+      disagree: true, holdout: { verdict: "ungradable" }, joined_verdict: "ungraded", cost_status: "unreported",
+    });
+    const trial = report.trials![0];
+    expect(trial.limit_wait_count).toBe(1);
+    const patch = await mockApi.getEvalPatch(report.id, trial.id);
+    expect(patch).toBeInstanceOf(Blob);
+    expect(patch.size).toBe(trial.patch_size);
+    expect(await patch.text()).toContain("diff --git a/retry.txt b/retry.txt");
+    await expect(mockApi.getEvalPatch(report.id, report.trials![1].id)).rejects.toMatchObject({ status: 404 });
+    await expect(mockApi.getEvalPatch("eval-foreign", trial.id)).rejects.toMatchObject({ status: 404 });
+    await expect(mockApi.getEvalReport("eval-foreign")).rejects.toMatchObject({ status: 404 });
+
+    const publicationId = report.publications![1].rename_cleanup!.publication_id;
+    await expect(mockApi.verifyEvalPublicationCleanup(publicationId)).resolves.toEqual({ publication_id: publicationId, stage: "released" });
+    const refreshed = await mockApi.getEvalReport(report.id);
+    await expect(mockApi.verifyEvalPublicationCleanup(publicationId)).resolves.toEqual({ publication_id: publicationId, stage: "released" });
+    expect(refreshed.publications![1]).toMatchObject({ stage: "released", reason: "cleanup_verified" });
+    expect(refreshed.publications![1].rename_cleanup).toBeUndefined();
+  });
+
+  it("retains patch size after the patch expires and honors aborted owner reads", async () => {
+    const report = await mockApi.getEvalReport("eval-completed");
+    const trial = report.trials![0];
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(Date.now() + 31 * 24 * 60 * 60 * 1000));
+      await expect(mockApi.getEvalPatch(report.id, trial.id)).rejects.toMatchObject({ status: 404 });
+      expect((await mockApi.getEvalReport(report.id)).trials![0].patch_size).toBe(trial.patch_size);
+      const controller = new AbortController();
+      controller.abort();
+      await expect(mockApi.getEvalReport(report.id, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+      await expect(mockApi.getEvalPatch(report.id, trial.id, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

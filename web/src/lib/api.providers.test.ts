@@ -2,6 +2,20 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { api, MOCK_MODE } from "./api";
 afterEach(() => vi.unstubAllGlobals());
+
+it("forwards the schedule preview abort signal to fetch", async () => {
+  expect(MOCK_MODE).toBe(false);
+  const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response("{}", { status: 200 }));
+  vi.stubGlobal("fetch", fetchMock);
+  const { signal } = new AbortController();
+  const body = { target: "sweep", repo_id: "repo-1" };
+
+  await api.previewScheduleSettings(body, signal);
+
+  expect(fetchMock).toHaveBeenCalledExactlyOnceWith("/api/me/effective-settings/schedule-preview", expect.objectContaining({
+    method: "POST", body: JSON.stringify(body), signal,
+  }));
+});
 it("sends Codex engine, Responses protocol and all mappings over the real transport", async () => {
   expect(MOCK_MODE).toBe(false);
   const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify({ provider: {} }), { status: 200 }));

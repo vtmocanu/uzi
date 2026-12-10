@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"testing"
 
@@ -44,9 +46,9 @@ func lastWritten(t *testing.T, raw []byte) lastFireRecord {
 	return rec
 }
 
-// The discriminator: only a scheduled tick on a one-time sweep loads progress and passes a
-// progress context; RunNow, recurring sweeps and the issue target never do.
-func TestOnceFireRetry_ProgressOnlyForScheduledOnceSweep(t *testing.T) {
+// Scheduled one-time issue and sweep fires record admissions. Run Now and
+// recurring fires do not reserve slots in the occurrence ledger.
+func TestOnceFireRetry_ProgressOnlyForScheduledOnce(t *testing.T) {
 	t.Run("scheduled once sweep threads the claimed epoch, identity and cap", func(t *testing.T) {
 		h := newHarness()
 		h.st.sweepRows = sweepRows(96, 97)
@@ -86,13 +88,13 @@ func TestOnceFireRetry_ProgressOnlyForScheduledOnceSweep(t *testing.T) {
 			t.Fatalf("recurring advance epoch = %d", h.st.writeEpochs[0])
 		}
 	})
-	t.Run("once issue target advances through the guarded once advance", func(t *testing.T) {
+	t.Run("one-time issue records a single ledger slot", func(t *testing.T) {
 		h := newHarness()
 		s := h.issueSchedule()
 		s.Timing, s.CronExpr, s.FireEpoch = "once", pgtype.Text{}, 5
 		h.st.due = []store.RunSchedule{s}
 		h.sched.Boot(context.Background())
-		if len(h.runs.progressSeen) != 0 || h.runs.summaryCalls != 0 || len(h.st.advanceCalls) != 1 || h.st.advanceCalls[0].Status != "fired" || h.st.writeEpochs[0] != 5 {
+		if len(h.runs.progressSeen) != 1 || h.runs.summaryCalls != 1 || len(h.st.advanceCalls) != 1 || h.st.advanceCalls[0].Status != "fired" || h.st.writeEpochs[0] != 5 {
 			t.Fatalf("once issue fire: progress=%d summary=%d advances=%+v epochs=%v", len(h.runs.progressSeen), h.runs.summaryCalls, h.st.advanceCalls, h.st.writeEpochs)
 		}
 	})
@@ -276,8 +278,8 @@ type cancelAfterRuns struct {
 	cancel context.CancelFunc
 }
 
-func (r *cancelAfterRuns) CreateScheduledAutopilotRun(ctx context.Context, user, repo uuid.UUID, iid int64, description string, wait *bool, rework *bool, model *string, subagent bool, credential *workersvc.CredentialOverride, harness *workersvc.Harness, progress *workersvc.OnceFireProgress) (store.Run, error) {
-	run, err := r.fakeRuns.CreateScheduledAutopilotRun(ctx, user, repo, iid, description, wait, rework, model, subagent, credential, harness, progress)
+func (r *cancelAfterRuns) CreateScheduledAutopilotRun(ctx context.Context, user, repo uuid.UUID, iid int64, description string, wait *bool, rework *bool, model *string, subagent bool, credential *workersvc.CredentialOverride, harness *workersvc.Harness, progress *workersvc.OnceFireProgress, dispatch ...workersvc.ScheduleDispatch) (store.Run, error) {
+	run, err := r.fakeRuns.CreateScheduledAutopilotRun(ctx, user, repo, iid, description, wait, rework, model, subagent, credential, harness, progress, dispatch...)
 	if iid == 96 {
 		r.cancel()
 	}
@@ -361,8 +363,12 @@ func TestOnceFireRetry_CancelDuringLastCandidateDoesNotConsumePartialFire(t *tes
 func TestOnceFireRetry_L_LostAckStartedOnce(t *testing.T) {
 	h := newHarness()
 	h.st.sweepRows = sweepRows(96, 97, 98)
-	h.runs.lostAck = map[int64]error{96: errors.New("connection reset")}
+	h.runs.lostAck = map[int64]error{96: fmt.Errorf("%w: %w", workersvc.ErrScheduleAdmissionUncertain, io.ErrUnexpectedEOF)}
 	h.st.due = []store.RunSchedule{onceSweep(h, 2)}
+	h.sched.Boot(context.Background())
+	if len(h.st.advanceCalls) != 0 || !eqInt64s(h.fb.f.getIID, []int64{96}) {
+		t.Fatalf("uncertain admission consumed the occurrence or kept scanning: advances=%d fetched=%v", len(h.st.advanceCalls), h.fb.f.getIID)
+	}
 	h.sched.Boot(context.Background())
 	if len(h.st.advanceCalls) != 1 {
 		t.Fatalf("advances = %d", len(h.st.advanceCalls))
@@ -370,6 +376,80 @@ func TestOnceFireRetry_L_LostAckStartedOnce(t *testing.T) {
 	rec := lastWritten(t, h.st.advanceCalls[0].LastFire)
 	if len(rec.Started) != 2 || len(rec.Skips) != 0 || rec.Matched != 2 || *rec.Started[0].IssueIID != 96 || *rec.Started[1].IssueIID != 97 {
 		t.Fatalf("summary = %+v, want 96 once (from the ledger) and 97, no fetch_failed skip", rec)
+	}
+}
+
+func TestSweepAdmissionCommitOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		lostAck   bool
+		runNow    bool
+		cancel    bool
+		failedIID int64
+		wantRuns  []int64
+		wantStart []int64
+	}{
+		{name: "recurring partial lost ack", lostAck: true, cancel: true, failedIID: 97, wantRuns: []int64{96, 97}, wantStart: []int64{96}},
+		{name: "recurring first lost ack", lostAck: true, cancel: true, failedIID: 96, wantRuns: []int64{96}},
+		{name: "run now partial lost ack", lostAck: true, runNow: true, failedIID: 97, wantRuns: []int64{96, 97}, wantStart: []int64{96}},
+		{name: "recurring pre-insert failure", failedIID: 97, wantRuns: []int64{96, 98}, wantStart: []int64{96, 98}},
+		{name: "run now pre-insert failure", runNow: true, failedIID: 97, wantRuns: []int64{96, 98}, wantStart: []int64{96, 98}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness()
+			h.st.sweepRows = sweepRows(96, 97, 98)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.lostAck {
+				h.runs.lostAck = map[int64]error{tc.failedIID: fmt.Errorf("%w: %w", workersvc.ErrScheduleAdmissionUncertain, io.ErrUnexpectedEOF)}
+			} else {
+				h.runs.errByIssue = map[int64]error{tc.failedIID: errors.New("admission failed before insert")}
+			}
+			st := &partialGateAdvanceStore{fakeStore: h.st}
+			if tc.cancel {
+				h.sched.store = st
+				h.runs.inspectM2 = func(_ context.Context, iid int64, _ string) {
+					if iid == tc.failedIID {
+						cancel()
+					}
+				}
+			}
+			s := h.sweepSchedule(pgtype.Int4{Int32: 2, Valid: true})
+			if tc.runNow {
+				// Even a once row's Run Now is a separate dispatch without a ledger.
+				s.Timing, s.CronExpr = "once", pgtype.Text{}
+				out, err := h.sched.RunNow(ctx, s)
+				if err != nil || !eqInt64s(startedIIDs(out), tc.wantStart) || out.Matched != len(tc.wantStart)+1 ||
+					len(out.Skips) != 1 || out.Skips[0].Reason != SkipFetchFailed || out.Skips[0].IssueIID == nil ||
+					*out.Skips[0].IssueIID != tc.failedIID || len(h.st.advanceCalls) != 0 {
+					t.Fatalf("Run Now outcome = %+v, %v; advances=%+v", out, err, h.st.advanceCalls)
+				}
+			} else {
+				h.st.due = []store.RunSchedule{s}
+				h.sched.Boot(ctx)
+				if len(h.st.advanceCalls) != 1 || (tc.cancel && (ctx.Err() == nil || !st.bounded)) {
+					t.Fatalf("recurring advance = %+v, fire=%v, bounded=%v", h.st.advanceCalls, ctx.Err(), st.bounded)
+				}
+				advance := h.st.advanceCalls[0]
+				rec := lastWritten(t, advance.LastFire)
+				if advance.Status != "active" || !advance.NextFireAt.Valid ||
+					!eqInt64s(onceStartedIIDs(rec), tc.wantStart) || rec.Matched != len(tc.wantStart)+1 ||
+					len(rec.Skips) != 1 || rec.Skips[0].Reason != string(SkipFetchFailed) || rec.Skips[0].IssueIID == nil ||
+					*rec.Skips[0].IssueIID != tc.failedIID {
+					t.Fatalf("recurring outcome = %+v; advance=%+v", rec, advance)
+				}
+			}
+			var committed []int64
+			for _, run := range h.runs.autopilot {
+				committed = append(committed, run.issueIID)
+			}
+			if !eqInt64s(committed, tc.wantRuns) || len(h.runs.progressSeen) != 0 {
+				t.Fatalf("committed issues = %v, want %v; progress = %+v", committed, tc.wantRuns, h.runs.progressSeen)
+			}
+			if tc.lostAck && h.fb.f.getIID[len(h.fb.f.getIID)-1] != tc.failedIID {
+				t.Fatalf("fetched %v after an uncertain admission for %d", h.fb.f.getIID, tc.failedIID)
+			}
+		})
 	}
 }
 

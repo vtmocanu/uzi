@@ -20,7 +20,7 @@ import {
 } from "../lib/api";
 import { errorMessage } from "../lib/apiError";
 import { hasAnthropicToken, hasAnyCodexCredential, isCodexUsable } from "../lib/hasToken";
-import { startRunGate } from "../lib/runStream";
+import { startOptionsGate, startRunGate } from "../lib/runStream";
 import { DEFAULT_RUN_START_OPTIONS, startRunWithOptions, type RunStartOptions } from "../lib/startRun";
 import type { HarnessSelection } from "../lib/harnessSelection";
 import {
@@ -676,15 +676,18 @@ export function Board() {
   // The board's harness-availability facts, shared by one-click Start run and the Run
   // options dialog (the precondition poll keeps them live while the dialog is open).
   const startFacts = { claudeUsable: hasToken, codexUsable, defaultHarness };
+  const cardEligibility = (card: CardData) => ({
+    closed: card.closed,
+    hasWorker,
+    activeRunExists: hasActiveRun(card.latest_run),
+  });
   const cardGate = (card: CardData, harness: HarnessSelection) =>
     startRunGate({
-      closed: card.closed,
-      hasWorker,
+      ...cardEligibility(card),
       claudeUsable: hasToken,
       codexUsable,
       hasCodexCredential,
       harness,
-      activeRunExists: hasActiveRun(card.latest_run),
     });
 
   // startRun creates a run for the card through the shared helper, which builds the body
@@ -715,7 +718,8 @@ export function Board() {
       },
     });
   };
-  const optionsCard = optionsIid == null ? undefined : board?.cards.find((c) => c.iid === optionsIid);
+  const boardMatchesRoute = board?.repo_id === repoId;
+  const optionsCard = optionsIid == null || !boardMatchesRoute ? undefined : board.cards.find((c) => c.iid === optionsIid);
 
   // Fix CI (PRD #6): queue a plan-gated ci_fix run for a failed pipeline's ref.
   // The server enforces the "no active fix / branch free" preconditions and returns
@@ -1620,6 +1624,8 @@ export function Board() {
                         : undefined
                     }
                     gate={cardGate(card, "inherit")}
+                    optionsGate={startOptionsGate({ ...cardEligibility(card), eligible: isEligible })}
+                    previewEnabled={boardMatchesRoute}
                     starting={starting === card.iid}
                     onStart={() => startRun(card)}
                     onOptions={() => setOptionsIid(card.iid)}
@@ -1726,12 +1732,17 @@ export function Board() {
           opens on defaults. It closes on its own if the card leaves the board. */}
       {optionsCard && (
         <RunOptionsDialog
-          key={optionsCard.iid}
+          key={`${repoId}/${optionsCard.iid}`}
+          repoId={repoId}
           issueIid={optionsCard.iid}
           issueKey={optionsCard.issue_key}
           issueTitle={optionsCard.title}
           facts={startFacts}
           gate={(harness) => cardGate(optionsCard, harness)}
+          eligibility={startOptionsGate({
+            ...cardEligibility(optionsCard),
+            eligible: isUziCard(optionsCard, uziLabel, botForgeUserID, eligibilityLabel),
+          })}
           tokens={tokens}
           onStart={(options, ui) => startRun(optionsCard, options, ui)}
           onClose={() => setOptionsIid(null)}

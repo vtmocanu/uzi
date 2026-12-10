@@ -65,7 +65,7 @@ non-`auto`) `needs` + `state`. Add a row and it flows to both consumers. `kind`:
 - **auto** — deterministic route, captured with no extra input (dashboard, schedules, mobile-*).
 - **repo-board** — needs `--repo <id>` (`/repos/<id>/board`).
 - **run-detail** — needs `--run <id>` **and a live run in the right state**; several also need scrolling to a panel or expanding a transcript (the `arrange` field). These are operator judgment (see below).
-- **terminal** — `uzi tui`, captured by hand; not a web shot, not theme-swapped.
+- **terminal** — `uzi tui`, rendered offline by uxlab (`cd api/cmd/uzi/uxlab && devbox run build`) over the `--demo` fixtures; the row's `scene` names the `png/<scene>-{light,dark}.png` pair to copy into both image dirs by hand. Never screenshot a live TUI: it shows real runs.
 
 Themes are `light: dawn` / `dark: ember`. `denylist` drives the leak scan (the
 instance host is added automatically); extend per-run with `--deny a,b,c`.
@@ -80,6 +80,15 @@ well, pass `--run <id>` (and `--repo <id>` for the board), and **compare each ne
 shot against the current published image — keep the better one** (a board with
 several populated columns beats one with two). Because a theme switch reloads the
 page, arrange the panel (scroll/expand) *after* the theme is applied, per theme.
+
+## Hiding, blurring, anchors
+
+- **Before shooting, leave exactly one enabled model account per harness** (one Claude, one Codex): the sidebar meters show every enabled account. Disable the extras in Settings, then re-enable them after.
+- `hide` (manifest): exact heading texts whose own card is removed before capture (the plan-gate shot hides `Plan cross-check`). `UZI_SHOTS_DUMP_DOM=1` saves the redacted page as an owner-only `<slug>-<theme>.dom.html.private` to fix a wrong hide offline; never publish it.
+- `--blur a,b` overwrites only the matched text with dots, then blurs it; `--blur-item a,b` does that to the whole li/tr/article. The text leaves the DOM, so the leak scan needs no exemption, and a scan that cannot read the page skips the shot. Values go on the command line, never in `shots.json` (it is public).
+- Demo mode does not mask repo names, and admin pages show other users' runs and working-dir paths (`github.com+<owner>+…`): read every shot and `--blur` what is not public.
+- A `panel` anchor that finds a huge card means the UI moved: re-point it (milestones now anchors on `reported complete`).
+- `plan-gate-fixture.sh` creates a billed run, cancels it, and discards its own recovery hold (a cancelled run's hold counts against the worker's capacity). `GATE_WAIT` (default 900 s) bounds the wait for the gate.
 
 ## Themes on the two consumers
 

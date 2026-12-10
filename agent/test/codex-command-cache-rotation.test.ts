@@ -26,8 +26,9 @@ import {
 } from "../src/codex/launcher.js";
 
 // Issue #3675 m2: rotation of a run's command cache, driven at the HeldRunCommandCache seam with
-// fake holders, controllable close promises and a scripted measurement. Nothing sleeps: every
-// ordering is a gate (a deferred promise) and `flush` only yields the event loop.
+// fake holders, controllable close promises and a scripted measurement. Deferred promises
+// control ordering. Settle waits use real `WAITS` timers, and `until` yields the event loop
+// while polling for a condition, bounded by a monotonic deadline.
 
 const BUDGET = 1000;
 const WAITS = { releaseMs: 25, removeMs: 25 };
@@ -45,9 +46,10 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-/** Yield the event loop until `cond` holds (bounded by iterations, not by wall time). */
+/** Yield the event loop until `cond` holds or the deadline passes. */
 async function until(cond: () => boolean, label: string): Promise<void> {
-  for (let i = 0; i < 20_000 && !cond(); i++) await flush();
+  const deadline = performance.now() + 5_000;
+  while (!cond() && performance.now() < deadline) await flush();
   assert.ok(cond(), `timed out waiting for ${label}`);
 }
 

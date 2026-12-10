@@ -1,7 +1,7 @@
 // /evals/:id (PRD #4814 M1): one eval's frozen configuration and its trials, polled while it runs.
 //
-// The route element remounts the page per id (EvalView keys EvalViewPage by it), so no state,
-// read or confirm dialog can carry over from one eval to the next. Every value is the server's
+// The route element remounts the page per owner and eval, so no state, read or confirm dialog can
+// carry over when either changes. Every value is the server's
 // frozen admission summary rendered as text; nothing here recomputes it. A missing eval and
 // another owner's eval both answer 404 and render one generic "Eval unavailable" state that
 // echoes no server detail.
@@ -11,11 +11,14 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
+import { useOptionalAuth } from "../auth/AuthContext";
 import { api } from "../lib/api";
 import type {
   EvalAdmissionCandidate,
   EvalAdmissionSummary,
   EvalPublicationDisclosure,
+  EvalReport,
+  EvalReportCandidate,
   EvalReviewer,
   EvalTrial,
   EvalView as EvalViewData,
@@ -39,6 +42,7 @@ import {
 } from "./evals/evalParts";
 import { DraftBanner, DraftReview } from "./evals/DraftReview";
 import { useEvalSnapshot } from "./evals/useEvalSnapshot";
+import { CandidateEvidence, ReportEvidence, TrialReportCells, reportIsSettled } from "./evals/EvalReportEvidence";
 
 /** The frozen view shows at most six trial rows (two candidates, up to three trials each). */
 const MAX_TRIAL_ROWS = 6;
@@ -49,7 +53,8 @@ const TERMINAL = new Set(["completed", "cancelled", "failed"]);
 
 export function EvalView() {
   const { id = "" } = useParams();
-  return <EvalViewPage key={id} id={id} />;
+  const ownerID = useOptionalAuth()?.user?.id;
+  return <EvalViewPage key={`${ownerID ?? ""}:${id}`} id={id} />;
 }
 
 type Notice = { tone: "success" | "info" | "danger"; text: string };
@@ -86,12 +91,24 @@ function EvalViewPage({ id }: { id: string }) {
   const snap = useEvalSnapshot<EvalViewData>(id, {
     fetcher: (evalId, signal) =>
       api.getEval(evalId, signal).then((view) => {
-        observeRef.current(view);
+        if (!signal.aborted) observeRef.current(view);
         return view;
       }),
     idOf: (view) => view.id,
     isSettled: isEvalSettled,
+    handoffWhen: (view) => TERMINAL.has(view.status),
   });
+  const reportPhase = snap.view !== null && TERMINAL.has(snap.view.status);
+  const reportSnap = useEvalSnapshot<EvalReport>(id, {
+    enabled: reportPhase,
+    report: true,
+    fetcher: (evalId, signal) => api.getEvalReport(evalId, signal),
+    idOf: (report) => report.id,
+    isSettled: reportIsSettled,
+  });
+  const reportPhaseRef = useRef(reportPhase);
+  reportPhaseRef.current = reportPhase;
+  const refresh = () => reportPhaseRef.current ? reportSnap.refresh() : snap.refresh();
   const [confirm, setConfirm] = useState<"cancel" | "delete" | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
@@ -115,9 +132,10 @@ function EvalViewPage({ id }: { id: string }) {
     navigate({ pathname: location.pathname, search: location.search, hash: location.hash }, { replace: true, state: null });
   }, [arrivedFromCreate, shown, navigate, location.pathname, location.search, location.hash]);
 
-  if (snap.unavailable) return <Unavailable />;
+  if (snap.unavailable || reportSnap.unavailable) return <Unavailable />;
 
-  const view = snap.view;
+  const report = reportSnap.view;
+  const view = report ?? snap.view;
   if (!view) {
     return (
       <div className="space-y-6">
@@ -135,7 +153,10 @@ function EvalViewPage({ id }: { id: string }) {
     setBusy(true);
     api.cancelEval(view.id).then(
       (next) => {
-        snap.applyView(next);
+        // Polling can hand off while Cancel is outstanding. Refresh the current report so it
+        // sees any publication authority revoked by the mutation.
+        if (reportPhaseRef.current) reportSnap.refresh();
+        else snap.applyView(next);
         // Cancel answers 200 for an eval that already finished (control.go treats a terminal eval
         // as success), so the returned status, not the 200, says what happened.
         setNotice(
@@ -150,7 +171,7 @@ function EvalViewPage({ id }: { id: string }) {
         // A 409 eval_state_conflict means the eval's state changed under the cancel: say so, then
         // show its current state, which the refetch below renders on this page.
         setNotice({ tone: "danger", text: stateRefusalLine(err) });
-        snap.refresh();
+        refresh();
         setBusy(false);
         setConfirm(null);
       },
@@ -164,7 +185,7 @@ function EvalViewPage({ id }: { id: string }) {
       (err: unknown) => {
         // holdout_teardown_pending: the eval stays until cleanup is confirmed.
         setNotice({ tone: "danger", text: deleteRefusalLine(err) });
-        snap.refresh();
+        refresh();
         setBusy(false);
         setConfirm(null);
       },
@@ -189,13 +210,16 @@ function EvalViewPage({ id }: { id: string }) {
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted">
               <EvalStatusBadge status={view.status} />
               <span>Revision {view.revision}</span>
-              <ReconnectStatus reconnecting={snap.reconnecting} inline />
+              <ReconnectStatus reconnecting={reportPhase ? reportSnap.reconnecting : snap.reconnecting} inline />
             </div>
           </div>
         }
         actions={
-          (canCancel || canDelete) && (
+          (reportPhase || canCancel || canDelete) && (
             <>
+              {reportPhase && (
+                <Button variant="secondary" onClick={refresh}>Refresh report</Button>
+              )}
               {canCancel && (
                 <Button variant="secondary" onClick={() => { setNotice(null); setConfirm("cancel"); }}>
                   Cancel eval
@@ -223,8 +247,10 @@ function EvalViewPage({ id }: { id: string }) {
       {view.status === "draft" && <DraftBanner revision={view.revision} />}
 
       <FrozenIdentity view={view} repo={repo} />
-      <Candidates candidates={summary.candidates ?? (summary.candidate ? [summary.candidate] : [])} />
-      <Trials trials={view.trials ?? []} settled={TERMINAL.has(view.status)} />
+      <Candidates candidates={summary.candidates ?? (summary.candidate ? [summary.candidate] : [])} counts={report?.candidate_counts} />
+      {reportPhase && !report && !reportSnap.reconnecting && <p role="status" className="text-sm text-muted">Loading report…</p>}
+      <Trials trials={view.trials ?? []} settled={reportPhase} report={report} />
+      {report && <ReportEvidence report={report} refresh={reportSnap.refresh} />}
 
       <div className="grid gap-4 lg:grid-cols-2">
         <LimitsAndSpend summary={summary} />
@@ -351,7 +377,7 @@ function FrozenIdentity({ view, repo }: { view: EvalViewData; repo: string }) {
 const HARNESS: Record<string, string> = { claude: "Claude", codex: "Codex" };
 const harnessName = (harness: string) => HARNESS[harness] ?? harness;
 
-function Candidates({ candidates }: { candidates: EvalAdmissionCandidate[] }) {
+function Candidates({ candidates, counts }: { candidates: EvalAdmissionCandidate[]; counts?: EvalReportCandidate[] | null }) {
   if (candidates.length === 0) return null;
   return (
     <section aria-labelledby="candidates-heading" className="space-y-3">
@@ -374,6 +400,7 @@ function Candidates({ candidates }: { candidates: EvalAdmissionCandidate[] }) {
                 ...(c.provider_id ? ([["Provider", <Mono key="provider">{c.provider_id}</Mono>]] as [string, ReactNode][]) : []),
               ]}
             />
+            <CandidateEvidence count={counts?.find((count) => count.label === c.label)} />
           </li>
         ))}
       </ul>
@@ -388,8 +415,12 @@ const STICKY_CELL =
   "sticky left-0 z-10 w-px whitespace-nowrap bg-surface px-4 py-3 shadow-[inset_-1px_0_0_0_rgb(var(--edge))]";
 
 // settled: the eval is terminal, so a trial without a run will never get one.
-function Trials({ trials, settled }: { trials: EvalTrial[]; settled: boolean }) {
+function Trials({ trials, settled, report }: { trials: EvalTrial[]; settled: boolean; report: EvalReport | null }) {
   const rows = trials.slice(0, MAX_TRIAL_ROWS);
+  // The server adds these fields only to a report with a holdout.
+  const showHoldout = report?.trials?.some((trial) =>
+    trial.holdout !== undefined || trial.model_verdict !== undefined || trial.joined_verdict !== undefined,
+  ) ?? false;
   return (
     <section aria-labelledby="trials-heading" className="space-y-3">
       <SectionHeading id="trials-heading">Trials</SectionHeading>
@@ -403,7 +434,12 @@ function Trials({ trials, settled }: { trials: EvalTrial[]; settled: boolean }) 
           aria-label="Trial table"
           tabIndex={0}
           data-testid="trial-scroller"
-          className="overflow-x-auto rounded-xl border border-edge bg-surface"
+          onFocus={(event) => {
+            if (event.target !== event.currentTarget && event.target instanceof HTMLElement) {
+              event.target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+            }
+          }}
+          className="overflow-x-auto scroll-pl-24 scroll-pr-2 rounded-xl border border-edge bg-surface"
         >
           <table className="w-full min-w-[34rem] text-left text-sm">
             <thead>
@@ -414,6 +450,9 @@ function Trials({ trials, settled }: { trials: EvalTrial[]; settled: boolean }) 
                 <th scope="col" className="px-4 py-3 font-medium">Status</th>
                 <th scope="col" className="px-4 py-3 font-medium">Reason</th>
                 <th scope="col" className="px-4 py-3 font-medium">Run</th>
+                {report && ["Implementation", "Lead grade", ...(report.admission_summary.grading?.cross_reviewer ? ["Cross grade"] : []), ...(showHoldout ? ["Holdout and joined verdict"] : []), "Patch"].map((header) => (
+                  <th key={header} scope="col" className="px-4 py-3 font-medium">{header}</th>
+                ))}
               </tr>
             </thead>
             <tbody className="divide-y divide-edge">
@@ -447,6 +486,7 @@ function Trials({ trials, settled }: { trials: EvalTrial[]; settled: boolean }) 
                         <span className="text-faint">{settled || t.failure_reason ? "No run" : "No run yet"}</span>
                       )}
                     </td>
+                    {report && <TrialReportCells report={report} trial={t} showHoldout={showHoldout} />}
                   </tr>
                 );
               })}

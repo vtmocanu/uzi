@@ -16,7 +16,8 @@ import { boundedChips } from "../../lib/labelChips";
 import { highlightSegments } from "../../lib/boardCards";
 import { Badge, Button, cx } from "../../components/ui";
 import { StartPreview } from "../../components/StartPreview";
-import { DEFAULT_START_PREVIEW_REQUEST } from "../../lib/startPreview";
+import { DEFAULT_START_PREVIEW_REQUEST, issueStartGate } from "../../lib/startPreview";
+import { useStartPreview } from "../../lib/startPreviewStore";
 import { FixCiButton, PipelineBadge } from "../../components/PipelineBadge";
 import { MrChip } from "../../components/MrChip";
 import { forgePlatform } from "../../lib/forgeNoun";
@@ -95,7 +96,9 @@ export function IssueCard({
   onCardDragOver,
   onCardDragLeave,
   onCardDrop,
-  gate,
+  gate: fallbackGate,
+  optionsGate = fallbackGate,
+  previewEnabled = true,
   starting,
   onStart,
   onOptions,
@@ -153,6 +156,8 @@ export function IssueCard({
   onCardDragLeave?: () => void;
   onCardDrop?: (e: React.DragEvent<HTMLDivElement>) => void;
   gate: StartRunGate;
+  optionsGate?: StartRunGate;
+  previewEnabled?: boolean;
   starting: boolean;
   onStart: () => void;
   // PRD #3250 M2: opens the board's ONE Run options dialog for this card (harness, token,
@@ -176,6 +181,12 @@ export function IssueCard({
   onDragEnd: () => void;
   dimmed: boolean;
 }) {
+  // Default starts share an account preview. Only Options needs issue-scoped provider advice.
+  const startPreview = useStartPreview(
+    previewEnabled && !promotable && !card.closed && isEligible ? DEFAULT_START_PREVIEW_REQUEST : null,
+    true,
+  );
+  const gate = issueStartGate(optionsGate, fallbackGate, startPreview);
   // Chips are bounded (PRD #102 M4): a lane is a fixed w-72, so an issue wearing a
   // dozen labels would push the card several rows taller than its neighbours and
   // bury the run badges. The remainder is not dropped — it rides the "+N" title.
@@ -544,12 +555,12 @@ export function IssueCard({
         isEligible && (
           // PRD #3250 M2 (user decision P1): Start run stays one click with defaults; the
           // per-run choices moved from inline pickers into the board-level Run options
-          // dialog, opened by the secondary Options button under the same gate.
+          // dialog, opened by the secondary Options button when the issue is eligible.
           <div className="mt-2.5 flex gap-1.5">
             <Button
               variant={gate.enabled ? "primary" : "secondary"}
               size="sm"
-              disabled={!gate.enabled || starting}
+              disabled={!previewEnabled || !gate.enabled || starting}
               title={gate.enabled ? "Queue an agent run for this issue" : gate.reason}
               onClick={onStart}
               className="min-w-0 flex-1"
@@ -560,9 +571,9 @@ export function IssueCard({
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={!gate.enabled || starting}
+                disabled={!previewEnabled || !optionsGate.enabled || starting}
                 aria-label={`Run options for ${ref}`}
-                title={gate.enabled ? "Choose the harness, token, model or effort for this run" : gate.reason}
+                title={optionsGate.enabled ? "Choose the provider, harness, token, model or effort for this run" : optionsGate.reason}
                 onClick={onOptions}
               >
                 Options
@@ -573,7 +584,7 @@ export function IssueCard({
       )}
       {/* Issue #3261: the gate reason as visible text (the tooltips above stay), and the
           read-only "if started now" prediction. The preview renders at full contrast even
-          when gated and never changes what Start does. The disclosure is a plain button, so
+          when Start is gated. The disclosure is a plain button, so
           a click on it is not a drag. */}
       {!promotable && !card.closed && isEligible && (
         <>

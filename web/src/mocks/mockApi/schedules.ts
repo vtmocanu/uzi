@@ -16,8 +16,11 @@ import { mockOtherRunOwners, mockRepos, mockSecrets } from "../data";
 import { minsAgo } from "../data/time";
 import { nextRunId, state } from "../store";
 import { delay, requireSession } from "./shared";
-import { appSettings } from "./settings";
+import { appSettings, previewRecordedScheduleSettings } from "./settings";
 import { repos } from "./forge";
+import { mockIssueProviderCandidates } from "./providers";
+import type { ScheduleSettingsPreviewRequest } from "../../lib/apiTypes";
+import { supportsScheduleProvider } from "../../lib/scheduleProvider";
 
 // ── Scheduled runs (PRD #241) demo fixtures + helpers ──────────────────────
 // The ci-repair catalog body (PRD #2865), verbatim: the server's ci_watch default prompt
@@ -862,7 +865,92 @@ function normalizedPause(): SchedulePauseDTO {
   return { paused: true, until: pauseState.until };
 }
 
+function assertProviderTarget(target: Schedule["target"], choice: string | null | undefined) {
+  if (!supportsScheduleProvider(target) && choice !== undefined) {
+    throw new ApiError(400, "provider is only valid for issue and sweep schedules", {
+      reason: "provider_schedule_target_unsupported",
+    });
+  }
+}
+
+function scheduleProviderCandidates(
+  repoId: string,
+  issueIid: number | null,
+  harness: string | null | undefined,
+  model: string | null | undefined,
+  override: Pick<CredentialOverride, "mode"> | null | undefined,
+) {
+  const card = issueIid === null ? undefined : state.boards.get(repoId)?.cards.find(({ iid }) => iid === issueIid);
+  const pins = [...new Set(card?.labels.filter((label) => label.startsWith("harness::")))];
+  return mockIssueProviderCandidates(harness, model, override != null && override.mode !== "inherit")
+    .filter(({ engine }) => pins.length === 0 || (pins.length === 1 && pins[0] === `harness::${engine}`))
+    .map(({ id, name, engine }) => ({ id, name, engine }));
+}
+
+function applyScheduleProvider(s: Schedule, choice?: string | null) {
+  assertProviderTarget(s.target, choice !== undefined ? choice : s.provider);
+  if (choice === undefined) return;
+  if (choice === null) {
+    delete s.provider;
+    delete s.provider_name;
+    return;
+  }
+  if (choice === "none") {
+    s.provider = choice;
+    delete s.provider_name;
+    return;
+  }
+  const picked = scheduleProviderCandidates(s.repo_id, s.issue_iid, s.harness, s.model, s.credential_override)
+    .find(({ id, name }) => id === choice || name === choice);
+  if (!picked) throw new ApiError(409, "The chosen provider is unavailable for this schedule", { reason: "provider_source_unusable" });
+  s.provider = picked.id;
+  s.provider_name = picked.name;
+}
+
 export const schedulesApi = {
+  previewScheduleSettings: async (body: ScheduleSettingsPreviewRequest) => {
+    const saved = schedules.find(({ id }) => id === body.schedule_id);
+    const target = body.target ?? saved?.target;
+    const provider = body.provider === undefined ? saved?.provider : body.provider;
+    const base = await previewRecordedScheduleSettings({ ...body, target });
+    if (!target || !supportsScheduleProvider(target)) {
+      if (provider !== undefined) throw new ApiError(400, "provider is only valid for issue and sweep schedules");
+      return base;
+    }
+    const repoId = body.repo_id ?? saved?.repo_id;
+    if (!repoId || (body.repo_id === undefined && provider === undefined)) return base;
+    const issueIid = target === "issue" ? body.issue_iid ?? saved?.issue_iid : null;
+    if (issueIid === undefined) throw new ApiError(400, "repo_id and the issue number are required to preview an issue provider");
+    if (issueIid !== null && !state.boards.get(repoId)?.cards.some(({ iid }) => iid === issueIid)) {
+      throw new ApiError(404, "repo or issue not found");
+    }
+    const candidates = scheduleProviderCandidates(
+      repoId,
+      issueIid,
+      body.harness === undefined ? saved?.harness : body.harness,
+      body.model === undefined ? saved?.model : body.model,
+      body.credential_override === undefined ? saved?.credential_override : body.credential_override,
+    );
+    base.provider_candidates = candidates;
+    if (!provider || provider === "none") return base;
+    const picked = candidates.find(({ id }) => id === provider);
+    if (!picked) return { ...base, refusal: "provider_source_unusable" as const, refusal_detail: null };
+    const branch = base.harness?.value === picked.engine
+      ? base
+      : base.alternatives?.find(({ harness }) => harness === picked.engine);
+    return {
+      ...base,
+      provider: picked,
+      harness: { value: picked.engine, source: "schedule_pin" as const, fixed_at: "create", notes: [] },
+      refusal: null,
+      refusal_detail: null,
+      credential: null,
+      worker_model: branch?.worker_model ?? null,
+      worker_effort: branch?.worker_effort ?? null,
+      subagents: branch?.subagents ?? null,
+      alternatives: undefined,
+    };
+  },
   // ── Scheduled runs (PRD #241) ──────────────────────────────────────────────
   listSchedules: async () => {
     requireSession();
@@ -874,6 +962,7 @@ export const schedulesApi = {
     if (!repo) throw new ApiError(404, "repo not found");
     assertGuidanceWithinCap(input.guidance);
     const target = input.target ?? "issue";
+    assertProviderTarget(target, input.provider);
     const timing = input.timing ?? "recurring";
     const now = new Date().toISOString();
     // PRD #2865: mirror the ci_watch validator arm: no issue, labels, cap, output mode or
@@ -937,6 +1026,7 @@ export const schedulesApi = {
       baked_guidance: null,
       // Model applies to ALL targets (unlike guidance); null = inherit.
       model: input.model ?? null,
+      harness: input.harness ?? null,
       // PRD #929 M1: output mode is prompt-only; null = inherit the job default.
       output_mode: target === "prompt" ? (input.output_mode ?? null) : null,
       // PRD #305: omitted ≡ false (replace-semantics), default off.
@@ -955,6 +1045,7 @@ export const schedulesApi = {
       updated_at: now,
       next_fires: [],
     };
+    applyScheduleProvider(s, input.provider);
     applyCapacity(s, input);
     applyRemoval(s, input);
     schedules = [s, ...schedules];
@@ -1019,6 +1110,7 @@ export const schedulesApi = {
     }
     assertGuidanceWithinCap(input.guidance);
     const m: Schedule = { ...cur };
+    assertProviderTarget(input.target ?? cur.target, input.provider !== undefined ? input.provider : cur.provider);
     // PRD #1247: production validates with allowSelfImprove = (cur.target === "self_improve")
     // (schedules.go), so converting a non-self_improve schedule TO self_improve is rejected
     // 400 by validateScheduleConfig BEFORE any credential-override handling — regardless of
@@ -1065,6 +1157,7 @@ export const schedulesApi = {
     if (input.guidance !== undefined) m.guidance = input.guidance;
     // Model applies to all targets, so it is not re-nulled per target below.
     if (input.model !== undefined) m.model = input.model;
+    if (input.harness !== undefined) m.harness = input.harness;
     // PRD #929 M1: output mode replace-semantics; re-nulled per target below (prompt-only).
     if (input.output_mode !== undefined) m.output_mode = input.output_mode;
     // PRD #305: replace-semantics, applied when the key is present.
@@ -1106,6 +1199,7 @@ export const schedulesApi = {
     m.output_mode = m.target === "prompt" ? m.output_mode : null;
     m.cron_expr = m.timing === "recurring" ? m.cron_expr : "";
     m.run_at = m.timing === "once" ? m.run_at : null;
+    applyScheduleProvider(m, input.provider);
     // A default row that edits an editable field away from its catalog values reads as
     // "customized" (PRD #589 M2), which lights the indicator and Reset. Only the enable
     // pause-flip leaves it untouched (a bare { enabled } PATCH changes nothing else).
@@ -1113,6 +1207,7 @@ export const schedulesApi = {
       const entry = catalogBySlug(m.catalog_slug);
       if (entry) {
         m.customized =
+          m.provider !== undefined || m.harness != null || m.credential_override != null ||
           m.remove_label_on_dispatch !== entry.remove_label_on_dispatch ||
           m.capacity_limit !== entry.capacity_limit || m.capacity_room_needed !== entry.capacity_room_needed ||
           m.cron_expr !== entry.cron ||

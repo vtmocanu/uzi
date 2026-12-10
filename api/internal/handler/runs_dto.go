@@ -468,6 +468,9 @@ func runToDTO(r store.Run, priorityClass string, globalTimeout time.Duration, ex
 	// PRD #4320: the bound model provider's id. The name is a read-time overlay
 	// (overlayProviderNames); runToDTO stays pure.
 	dto.ProviderID = uuidPtrValue(r.ModelProviderID)
+	if r.ProviderChoice.Valid {
+		dto.ProviderChoice = strPtr(r.ProviderChoice.String)
+	}
 	if r.CodexSecretID.Valid {
 		s := uuid.UUID(r.CodexSecretID.Bytes).String()
 		dto.CodexSecretID = &s

@@ -13,8 +13,8 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// Issue #4512 (ADR-4007 T3a): durable per-fire progress for one-time sweeps. A scheduled
-// once-sweep fire passes an OnceFireProgress to CreateScheduledRun / CreateScheduledAutopilotRun,
+// Issue #4512 (ADR-4007 T3a): durable progress for one-time fires. A scheduled
+// issue or sweep passes OnceFireProgress to CreateScheduledRun or CreateScheduledAutopilotRun,
 // and the run, the fire header and the ledger row commit in the SAME transaction.
 
 var (
@@ -37,9 +37,8 @@ var (
 // it is a lost race for the same issue, not an active-run conflict.
 const onceFireRunsPkey = "schedule_once_fire_runs_pkey"
 
-// OnceFireProgress is the scheduler's per-admission context for a scheduled one-time sweep
-// fire. Nil (every other caller: RunNow, recurring sweeps, the issue target) is exactly
-// today's behaviour.
+// OnceFireProgress carries a scheduled one-time admission's occurrence and candidate.
+// Run Now and recurring schedules leave it nil.
 type OnceFireProgress struct {
 	ScheduleID uuid.UUID
 	UserID     uuid.UUID
@@ -82,26 +81,84 @@ func isOnceFireLedgerConflict(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == onceFireRunsPkey
 }
 
-// admitOnceFire is steps 6-9 of the create transaction's lock order (after the pinned secret
-// share lock, before CreateRun): the repo row FOR SHARE (repo deletion locks the repo and then
-// cascades to its schedules, so the schedule must come second), the schedule row FOR UPDATE, the
-// recheck of the locked row, then the header, the stored cap and the spent-slot checks. Any
-// refusal returns before anything is created.
-func admitOnceFire(ctx context.Context, q *store.Queries, p *OnceFireProgress, userID, repoID uuid.UUID) error {
+// ScheduleDispatch carries the schedule snapshot used by an issue or sweep
+// dispatch independently of a once-sweep progress ledger.
+type ScheduleDispatch struct {
+	Schedule store.RunSchedule
+	Tick     bool
+	Provider ScheduleProviderSelection
+}
+
+func firstScheduleDispatch(ds []ScheduleDispatch) *ScheduleDispatch {
+	if len(ds) == 0 {
+		return nil
+	}
+	return &ds[0]
+}
+
+func (d ScheduleDispatch) checkArgs(userID, repoID uuid.UUID, iid int64, p *OnceFireProgress) error {
+	s := d.Schedule
+	if s.ID == uuid.Nil || s.UserID != userID || s.RepoID != repoID ||
+		(s.Target != "issue" && s.Target != "sweep") ||
+		(s.Target == "issue" && (!s.IssueIid.Valid || s.IssueIid.Int64 != iid)) {
+		return ErrOnceFireIdentity
+	}
+	switch s.ProviderChoiceMode.String {
+	case "":
+		if d.Provider.choice.mode != "" {
+			return ErrOnceFireIdentity
+		}
+	case "named":
+		if !s.ProviderChoiceID.Valid || !d.Provider.choice.named() || d.Provider.ID() != uuid.UUID(s.ProviderChoiceID.Bytes) {
+			return ErrOnceFireIdentity
+		}
+	case "vendor_only":
+		if !d.Provider.VendorOnly() {
+			return ErrOnceFireIdentity
+		}
+	default:
+		return ErrOnceFireIdentity
+	}
+	if p != nil && (!d.Tick || s.Timing != "once" || p.ScheduleID != s.ID || p.FireEpoch != s.FireEpoch) {
+		return ErrOnceFireIdentity
+	}
+	return nil
+}
+
+// ScheduleDispatchMatches compares the caller's claimed occurrence and config
+// revision against the owner-scoped locked row. A tick also needs the same
+// active due slot. Run Now may run a disabled schedule without a due time.
+func ScheduleDispatchMatches(claimed, current store.RunSchedule, tick bool) bool {
+	return claimed.ID == current.ID && claimed.UserID == current.UserID &&
+		claimed.RepoID == current.RepoID && claimed.FireEpoch == current.FireEpoch &&
+		claimed.DispatchRevision == current.DispatchRevision &&
+		(!tick || (current.Enabled && current.Status == "active" &&
+			current.NextFireAt.Valid && claimed.NextFireAt.Valid &&
+			current.NextFireAt.Time.Equal(claimed.NextFireAt.Time)))
+}
+
+// lockScheduleForAdmission holds the repo before the schedule, because repo
+// deletion locks the repo first and then cascades. The caller has already
+// acquired credential fences and holds these locks through the run commit.
+func lockScheduleForAdmission(ctx context.Context, q *store.Queries, scheduleID, userID, repoID uuid.UUID) (store.RunSchedule, error) {
 	if _, err := q.LockRepoForCIWatch(ctx, repoID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrOnceFireStale // the repo (and with it the schedule) is gone
+			return store.RunSchedule{}, ErrOnceFireStale
 		}
-		return err
+		return store.RunSchedule{}, err
 	}
-	sched, err := q.LockRunScheduleForUser(ctx, store.LockRunScheduleForUserParams{ID: p.ScheduleID, UserID: userID})
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrOnceFireStale // deleted, or no longer this owner's
-		}
-		return err
+	sched, err := q.LockRunScheduleForUser(ctx, store.LockRunScheduleForUserParams{ID: scheduleID, UserID: userID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.RunSchedule{}, ErrOnceFireStale
 	}
-	if sched.Timing != "once" || sched.Target != "sweep" || sched.Status != "active" || sched.FireEpoch != p.FireEpoch {
+	return sched, err
+}
+
+// admitOnceFire applies the existing ledger identity and cap checks after the
+// schedule row has been locked and its dispatch snapshot checked.
+func admitOnceFire(ctx context.Context, q *store.Queries, p *OnceFireProgress, sched store.RunSchedule, repoID uuid.UUID) error {
+	if sched.Timing != "once" || sched.Status != "active" || sched.FireEpoch != p.FireEpoch ||
+		(sched.Target != "sweep" && (sched.Target != "issue" || !sched.IssueIid.Valid || sched.IssueIid.Int64 != p.IssueIID)) {
 		return ErrOnceFireStale
 	}
 	if sched.RepoID != repoID {

@@ -34,6 +34,7 @@ vi.mock("../lib/api", async (original) => ({
   ...(await original<typeof import("../lib/api")>()),
   api: {
     getEval: vi.fn(),
+    getEvalReport: vi.fn(),
     cancelEval: vi.fn(),
     deleteEval: vi.fn(),
     listRepos: vi.fn(),
@@ -55,6 +56,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   ctl.reset("empty");
   mocked.getEval.mockImplementation(evalsApi.getEval);
+  mocked.getEvalReport.mockImplementation(evalsApi.getEvalReport);
   mocked.cancelEval.mockImplementation(evalsApi.cancelEval);
   mocked.deleteEval.mockImplementation(evalsApi.deleteEval);
   mocked.confirmEval.mockImplementation(evalsApi.confirmEval);
@@ -105,6 +107,16 @@ describe("draft review: exposure and consent", () => {
     expect(result.current.status.consent.grading).toBe(false);
     act(() => setConsent("grading", true, 2));
     expect(result.current.status.consent.grading).toBe(true);
+  });
+
+  it("never fetches a terminal report while the draft is displayed", async () => {
+    const draft = await createDraft();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    renderEval(draft.id);
+    await heading();
+    await advance(60_000);
+    expect(screen.getByRole("heading", { name: "Waiting for your confirmation" })).toBeTruthy();
+    expect(mocked.getEvalReport).not.toHaveBeenCalled();
   });
 
   it("states a lead-only exposure in the CLI's words and enables Confirm once it is ticked", async () => {

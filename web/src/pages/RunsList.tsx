@@ -586,7 +586,7 @@ export function RunRow({
               {/* Which account this run used. Gated by
                   the caller (personal list: viewer holds >1 credential) and self-hiding
                   on a run with no recorded label. */}
-              {(showCredential || !!run.provider_id) && <RunCredential run={run} variant="compact" displayLabel={listCredentialDisplayLabel(run, credentialCount)} />}
+              {(showCredential || !!run.provider_id || !!run.provider_choice) && <RunCredential run={run} variant="compact" displayLabel={listCredentialDisplayLabel(run, credentialCount)} />}
             </>
           )}
         </div>

@@ -12,6 +12,70 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const checkPreviewProviderTemplates = `-- name: CheckPreviewProviderTemplates :many
+WITH allocated AS MATERIALIZED (
+    SELECT DISTINCT btrim(t.model, $3::text) AS model
+    FROM agent_templates t
+    LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = $4
+    LEFT JOIN agent_template_allocations g ON g.template_id = t.id AND g.user_id IS NULL
+    WHERE (t.scope IN ('builtin', 'global') OR (t.scope = 'user' AND t.user_id = $4))
+      AND t.model IS NOT NULL AND t.model <> ''
+      AND CASE WHEN uo.template_id IS NOT NULL THEN uo.enabled ELSE COALESCE(g.enabled, false) END
+      AND NOT (t.scope = 'user' AND EXISTS (
+          SELECT 1 FROM agent_templates s WHERE s.scope <> 'user' AND s.name = t.name
+      ))
+)
+SELECT candidate.id::uuid AS provider_id,
+    EXISTS (
+        SELECT 1 FROM allocated a
+        WHERE a.model <> ''
+          AND NOT CASE WHEN a.model = ANY($1::text[])
+              THEN candidate.models ? a.model
+              ELSE EXISTS (SELECT 1 FROM jsonb_each(candidate.models) e WHERE e.value->>'model' = a.model)
+          END
+    )::boolean AS unmapped
+FROM jsonb_to_recordset($2::jsonb) AS candidate(id uuid, models jsonb)
+`
+
+type CheckPreviewProviderTemplatesParams struct {
+	Aliases    []string    `json:"aliases"`
+	Candidates []byte      `json:"candidates"`
+	Whitespace string      `json:"whitespace"`
+	UserID     pgtype.UUID `json:"user_id"`
+}
+
+type CheckPreviewProviderTemplatesRow struct {
+	ProviderID uuid.UUID `json:"provider_id"`
+	Unmapped   bool      `json:"unmapped"`
+}
+
+// Check the complete allocated roster in PostgreSQL and return one fact per
+// candidate. Share the distinct role models across candidates without selecting prompts.
+func (q *Queries) CheckPreviewProviderTemplates(ctx context.Context, arg CheckPreviewProviderTemplatesParams) ([]CheckPreviewProviderTemplatesRow, error) {
+	rows, err := q.db.Query(ctx, checkPreviewProviderTemplates,
+		arg.Aliases,
+		arg.Candidates,
+		arg.Whitespace,
+		arg.UserID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CheckPreviewProviderTemplatesRow{}
+	for rows.Next() {
+		var i CheckPreviewProviderTemplatesRow
+		if err := rows.Scan(&i.ProviderID, &i.Unmapped); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const deleteSharedTemplateAllocations = `-- name: DeleteSharedTemplateAllocations :exec
 DELETE FROM agent_template_allocations WHERE user_id IS NULL
 `

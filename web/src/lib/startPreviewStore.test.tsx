@@ -97,20 +97,20 @@ describe("StartPreviewProvider / useStartPreview", () => {
     expect(m.result.result.current?.view?.harness).toBe("claude");
   });
 
-  it("fetches nothing without a user, and logout clears the published value", async () => {
+  it("stays idle without a user for context-free previews, and returns to idle on logout", async () => {
     const none = mount({ userId: null, generation: 1, request: REQ_CLAUDE });
     await act(async () => {
       await Promise.resolve();
     });
     expect(getCalls() + postCalls()).toBe(0);
-    expect(none.result.result.current?.status).toBe("loading");
+    expect(none.result.result.current?.status).toBe("idle");
     cleanup();
 
     const m = mount({ userId: "u1", generation: 1, request: REQ_CLAUDE });
     await waitFor(() => expect(m.result.result.current?.status).toBe("ready"));
     const before = getCalls() + postCalls();
     m.update({ userId: null });
-    expect(m.result.result.current?.status).toBe("loading");
+    expect(m.result.result.current?.status).toBe("idle");
     await act(async () => {
       await Promise.resolve();
     });

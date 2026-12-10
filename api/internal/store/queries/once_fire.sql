@@ -42,7 +42,8 @@ ORDER BY issue_iid;
 -- recent_fires, guarded to the claimed occurrence so a stale fire writes nothing.
 UPDATE run_schedules
 SET last_fire = @last_fire, updated_at = now()
-WHERE id = @id AND fire_epoch = @fire_epoch AND status = 'active' AND timing = 'once';
+WHERE id = @id AND fire_epoch = @fire_epoch AND dispatch_revision = @dispatch_revision
+  AND next_fire_at = sqlc.narg('expected_next_fire_at') AND enabled AND status = 'active' AND timing = 'once';
 
 -- name: AdvanceOnceScheduleGuarded :execrows
 -- AdvanceSchedule for a once fire, guarded to the claimed occurrence and a still-active row:
@@ -57,11 +58,11 @@ SET last_fired_at = @last_fired_at,
       THEN jsonb_path_query_array(jsonb_build_array(@last_fire::jsonb) || recent_fires, '$[0 to 9]')
       ELSE recent_fires END,
     updated_at    = now()
-WHERE id = @id AND fire_epoch = @fire_epoch AND status = 'active';
+WHERE id = @id AND fire_epoch = @fire_epoch AND dispatch_revision = @dispatch_revision
+  AND next_fire_at = sqlc.narg('expected_next_fire_at') AND enabled AND status = 'active';
 
 -- name: AdvanceScheduleGuarded :execrows
--- AdvanceSchedule for a recurring fire, guarded to the claimed fire_epoch: a recurring row's
--- epoch never moves, so this only refuses a row converted to once mid-fire.
+-- AdvanceSchedule for a recurring fire, guarded to the config and due slot claimed.
 UPDATE run_schedules
 SET last_fired_at = @last_fired_at,
     next_fire_at  = sqlc.narg('next_fire_at'),
@@ -72,11 +73,13 @@ SET last_fired_at = @last_fired_at,
       THEN jsonb_path_query_array(jsonb_build_array(@last_fire::jsonb) || recent_fires, '$[0 to 9]')
       ELSE recent_fires END,
     updated_at    = now()
-WHERE id = @id AND fire_epoch = @fire_epoch;
+WHERE id = @id AND fire_epoch = @fire_epoch AND dispatch_revision = @dispatch_revision
+  AND next_fire_at = sqlc.narg('expected_next_fire_at') AND enabled AND status = 'active';
 
 -- name: ParkScheduleGuarded :execrows
 -- Parks a schedule at status='error' (a permanent fire error), for every timing, guarded to
 -- the claimed occurrence and a still-active row. Zero rows means the fire is stale.
 UPDATE run_schedules
 SET status = 'error', updated_at = now()
-WHERE id = @id AND fire_epoch = @fire_epoch AND status = 'active';
+WHERE id = @id AND fire_epoch = @fire_epoch AND dispatch_revision = @dispatch_revision
+  AND next_fire_at = sqlc.narg('expected_next_fire_at') AND enabled AND status = 'active';

@@ -265,10 +265,10 @@ type codexAutoEval struct {
 // codexAutoSideDB evaluates Codex from the same source overflow uses: the pool selector in
 // 'auto' mode with a pool, else the default subscription account. Expected absences (no
 // credential, no pool, no row, a non-structural or API-key default) are unknown with no pick.
-func (s *Service) codexAutoSideDB(ctx context.Context, q *store.Queries, userID uuid.UUID) (codexAutoEval, error) {
+func (s *Service) codexAutoSideDB(ctx context.Context, q *store.Queries, userID uuid.UUID, vendorOnly bool) (codexAutoEval, error) {
 	unknown := codexAutoEval{side: autoSide{State: autoUnknown}}
 	codexH := HarnessCodex
-	other, err := s.resolveRunHarnessQ(ctx, userID, &codexH, q)
+	other, err := s.resolveRunHarnessMode(ctx, userID, &codexH, q, vendorOnly)
 	if err != nil {
 		if errors.Is(err, errNoCredentialForHarness) || errors.Is(err, errNoUsableCredential) ||
 			errors.Is(err, errCodexPoolUnavailable) || errors.Is(err, errHarnessCredentialDisabled) {
@@ -328,9 +328,9 @@ func codexChoiceReadsUsage(choice codexCredentialChoice) bool {
 
 // evaluateAutomaticHarness decides an automatic creation. It returns the Codex pick it made
 // (even when Claude wins) so the creation fence can re-check it before the INSERT commits.
-func (s *Service) evaluateAutomaticHarness(ctx context.Context, q *store.Queries, userID uuid.UUID, res resolvedHarness) (resolvedHarness, *codexPoolPick, error) {
+func (s *Service) evaluateAutomaticHarness(ctx context.Context, q *store.Queries, userID uuid.UUID, res resolvedHarness, vendorOnly bool) (resolvedHarness, *codexPoolPick, error) {
 	now := s.selectionNow()
-	ce, err := s.codexAutoSideDB(ctx, q, userID)
+	ce, err := s.codexAutoSideDB(ctx, q, userID, vendorOnly)
 	if err != nil {
 		return res, nil, err
 	}

@@ -143,7 +143,9 @@ const (
 	SkipProviderBindingStale             SkipReason = "provider_binding_stale"
 	SkipProviderDestinationNotAllowed    SkipReason = "provider_destination_not_allowed"
 	SkipCredentialOverrideProviderSource SkipReason = "credential_override_provider_source" //nolint:gosec // G101: a skip-reason VOCABULARY value, not a credential.
-	SkipProviderNotGranted               SkipReason = "provider_not_granted"
+	// Run Now already admitted at least one candidate when config changed.
+	SkipScheduleDispatchStale SkipReason = "schedule_dispatch_stale"
+	SkipProviderNotGranted    SkipReason = "provider_not_granted"
 
 	// The ci_watch fire path (PRD #2865). Each is benign: the schedule advances and the
 	// next cadence tries again. ci_green: every watched workflow's newest completed
@@ -200,6 +202,7 @@ var AllSkipReasons = []SkipReason{
 	SkipProviderBindingStale,
 	SkipProviderDestinationNotAllowed,
 	SkipProviderNotGranted,
+	SkipScheduleDispatchStale,
 	SkipCredentialOverrideProviderSource,
 	SkipCIGreen,
 	SkipCIAlreadyHandled,
