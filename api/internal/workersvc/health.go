@@ -42,6 +42,10 @@ func (s *Service) WorkerEligibilityForHealth(ctx context.Context, now time.Time,
 }
 
 func (s *Service) workerEligibilityForHealth(ctx context.Context, now time.Time, runID uuid.UUID, capAware bool) (store.CountOnlineWorkersClaimableForRunRow, error) {
+	return s.workerEligibilityForHealthAssumingEvalScreen(ctx, now, runID, capAware, false)
+}
+
+func (s *Service) workerEligibilityForHealthAssumingEvalScreen(ctx context.Context, now time.Time, runID uuid.UUID, capAware, assumeScreen bool) (store.CountOnlineWorkersClaimableForRunRow, error) {
 	allowlist := []uuid.UUID{}
 	if s.dockerAllowlist != nil {
 		var err error
@@ -60,6 +64,7 @@ func (s *Service) workerEligibilityForHealth(ctx context.Context, now time.Time,
 	}
 	return s.q.CountOnlineWorkersClaimableForRun(ctx, store.CountOnlineWorkersClaimableForRunParams{
 		RunID:                    runID,
+		AssumeOrgEvalScreen:      assumeScreen,
 		HeartbeatCutoff:          pgconv.Time(now.Add(-s.p.WorkerHeartbeatStale)),
 		AffinityCutoff:           pgconv.Time(now.Add(-s.p.WorkerAffinityCeiling)),
 		StaleRequeueCutoff:       StaleRequeueCutoff(now, s.p.WorkerStaleRequeueGrace),
@@ -286,6 +291,7 @@ const (
 	// issue #4947. It is emitted only after a re-count with the mode unset finds such a worker, so a fleet
 	// that is missing more than this capability keeps today's judge, job or generic reason.
 	reasonNoCodexProviderOperatorCapableWorker = "no worker that supports organization-funded Codex providers (codex_provider_operator_v1) is online"
+	reasonNoOrganizationEvalOutputGuardWorker  = "no worker that screens organization-funded Codex eval output (codex_provider_operator_eval_v1) is online"
 	// reasonNoProviderJobCapableWorker (PRD #4322 M1b) is the job counterpart: a provider-bound JOB
 	// needs claude_provider_job_v1 (and claude_provider_v1) on a non-Docker job runner, so a fleet that
 	// only supports ordinary provider runs or vendor jobs still leaves it queued, and this names why.
@@ -1600,14 +1606,34 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 			return reasonPlanCrossCheckWaiting
 		}
 	}
+	orgEval := r.ModelProviderKeyMode.Valid && organizationCodexEval(r.Harness, r.Kind, r.ModelProviderKeyMode.String)
+	orgGrade := orgEval && r.Kind == runkind.EvalGrade
+	const waitingForGradeSettlement = "waiting for eval grade settlement"
 	if eligibilityErr != nil {
 		slog.Error("health: read current worker eligibility", "run_id", r.ID, "error", eligibilityErr)
+	} else if orgGrade && !eligibility.EvalGradeAdmissible {
+		return waitingForGradeSettlement
 	} else if reason := rollWaitReason(now, eligibility); reason != "" {
 		return reason
 	} else if DrainOnlyEligibleForHealth(eligibility) {
 		return ReasonWorkersUpgrading
 	}
-	if r.Kind == runkind.EvalTrial || r.Kind == runkind.EvalGrade {
+	// The full per-run projection also knows about eligible ephemeral leases.
+	orgEvalEligible := orgEval && eligibilityErr == nil && eligibility.IntakeEligible > 0
+	if orgEval && eligibilityErr == nil && !orgEvalEligible {
+		// Compare the full per-run predicate before the fleet-level fallback.
+		// Only the new screening capability is assumed by this query.
+		relaxed, err := s.workerEligibilityForHealthAssumingEvalScreen(ctx, now, r.ID, capAware, true)
+		if err != nil {
+			slog.Error("health: read eval eligibility with screening assumed", "run_id", r.ID, "error", err)
+		} else if orgGrade && !relaxed.EvalGradeAdmissible {
+			// A grade can expire or settle between the exact and relaxed reads.
+			return waitingForGradeSettlement
+		} else if relaxed.IntakeEligible > 0 {
+			return reasonNoOrganizationEvalOutputGuardWorker
+		}
+	}
+	if (r.Kind == runkind.EvalTrial || r.Kind == runkind.EvalGrade) && !orgEvalEligible {
 		protocol, unavailable := capability.EvalTrialV1, reasonNoEvalTrialCapableWorker
 		if r.Kind == runkind.EvalGrade {
 			protocol, unavailable = capability.EvalGradeV1, "no worker that supports eval grading is online"
@@ -1617,17 +1643,71 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 		if r.Kind == runkind.EvalTrial && evalTrialNeedsReclaim(r.ModelProviderKeyMode, r.ClaimGeneration >= 1) {
 			protocol, unavailable = capability.EvalTrialReclaimV1, reasonNoEvalTrialReclaimWorker
 		}
+		online := func(w store.ListWorkersByUserRow) bool {
+			if w.Status != "online" || w.IsolatedLane {
+				return false
+			}
+			if !orgEval {
+				return true
+			}
+			if !w.LastHeartbeatAt.Valid || w.LastHeartbeatAt.Time.Before(now.Add(-s.p.WorkerHeartbeatStale)) {
+				return false
+			}
+			if w.Ephemeral && w.EphemeralRunID != pgconv.UUID(r.ID) {
+				return false
+			}
+			return store.WorkerAcceptsNewIntake(store.Worker{
+				ManualCordonedAt: w.ManualCordonedAt, DrainingSince: w.DrainingSince,
+				MaintenanceFenced: w.MaintenanceFenced, MaintenancePhase: w.MaintenancePhase,
+				HibernationState: w.HibernationState,
+			})
+		}
+		evalProtocol := func(w store.ListWorkersByUserRow) bool {
+			return online(w) && slices.Contains(w.ProtocolCapabilities, protocol) &&
+				(!r.EvalGradePairwise || slices.Contains(w.ProtocolCapabilities, capability.EvalGradePairwiseV1)) &&
+				(!orgEval || r.Kind != runkind.EvalTrial || slices.Contains(w.ProtocolCapabilities, capability.EvalTrialV1))
+		}
+		matches := func(w store.ListWorkersByUserRow, assumed ...string) bool {
+			if !evalProtocol(w) {
+				return false
+			}
+			if !orgEval && (r.Kind != runkind.EvalGrade || !r.ModelProviderKeyMode.Valid) {
+				return true
+			}
+			caps := w.ProtocolCapabilities
+			if len(assumed) > 0 {
+				caps = append(slices.Clone(caps), assumed...)
+			}
+			return workerSupportsProvider(store.Worker{ProtocolCapabilities: caps}, r.Harness, r.Kind, r.ModelProviderKeyMode.String, r.EgressProfileID.Valid)
+		}
 		workers, err := s.q.ListWorkersByUser(ctx, r.UserID)
 		if err != nil {
 			slog.Error("health: list eval workers", "run_id", r.ID, "error", err)
-		} else if !slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
-			return w.Status == "online" && !w.IsolatedLane &&
-				slices.Contains(w.ProtocolCapabilities, protocol) &&
-				(!r.EvalGradePairwise || slices.Contains(w.ProtocolCapabilities, capability.EvalGradePairwiseV1)) &&
-				(r.Kind != runkind.EvalGrade || !r.ModelProviderKeyMode.Valid ||
-					workerSupportsProvider(store.Worker{ProtocolCapabilities: w.ProtocolCapabilities}, r.Harness, r.Kind, r.ModelProviderKeyMode.String, r.EgressProfileID.Valid))
-		}) {
-			return unavailable
+		} else if !slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool { return matches(w) }) {
+			if !orgEval {
+				return unavailable
+			}
+			if r.Kind == runkind.EvalTrial && !slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
+				return online(w) && slices.Contains(w.ProtocolCapabilities, capability.EvalTrialV1)
+			}) {
+				return reasonNoEvalTrialCapableWorker
+			}
+			if !slices.ContainsFunc(workers, evalProtocol) {
+				return unavailable
+			}
+			if slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
+				return !slices.Contains(w.ProtocolCapabilities, capability.CodexProviderOperatorV1) &&
+					matches(w, capability.CodexProviderOperatorEvalV1, capability.CodexProviderOperatorV1)
+			}) {
+				return reasonNoCodexProviderOperatorCapableWorker
+			}
+			if slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
+				return !slices.Contains(w.ProtocolCapabilities, capability.CodexRuntimeV3) &&
+					matches(w, capability.CodexRuntimeV3, capability.CodexProviderOperatorEvalV1)
+			}) {
+				return reasonNoCurrentCodexRuntime
+			}
+			return reasonNoProviderCapableWorker
 		}
 	}
 	n, err := s.q.CountOnlineWorkersForUser(ctx, r.UserID)
@@ -1778,7 +1858,7 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 	// fail-closed all-three check (harness OR either M1 sentinel), so the pill and the claim can
 	// never disagree. In M5A only internal Codex rows exist, so this fires for them alone.
 	// Aged runs and the gated early Docker probe reach this lookup; read errors fall through.
-	if r.Harness == harnessCodex || r.CodexMaterialRevision.Valid || r.CodexSecretID.Valid {
+	if !orgEvalEligible && (r.Harness == harnessCodex || r.CodexMaterialRevision.Valid || r.CodexSecretID.Valid) {
 		c, cerr := s.q.CountOnlineWorkersSatisfyingCodexHarness(ctx, r.UserID)
 		if cerr != nil {
 			slog.Error("health: count online workers satisfying codex harness", "run_id", r.ID, "error", cerr)
@@ -1795,7 +1875,7 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 	// Provider-bound runs need one worker satisfying their frozen engine's full
 	// provider protocol intersection. Keep this ahead of the priority re-label.
 	// Read errors fall through, as with the other capability rungs.
-	if r.ModelProviderKeyMode.Valid {
+	if r.ModelProviderKeyMode.Valid && !orgEvalEligible {
 		// ModelProviderKeyMode drives the Codex operator term of the count (PRD #5028 D4); a Claude run and a
 		// Codex user_key run ignore it.
 		params := store.CountOnlineWorkersSatisfyingProviderParams{UserID: r.UserID, Engine: r.Harness, Kind: r.Kind, ModelProviderKeyMode: r.ModelProviderKeyMode}
@@ -1843,7 +1923,7 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 	// the priority-class re-label, for the same reason those rungs are: an actionable "provision a
 	// capable worker" block must not be hidden behind a yield/restored message.
 	// Aged runs and the gated early Docker probe reach this lookup; read errors fall through.
-	if r.CodexCustomRoot {
+	if r.CodexCustomRoot && !orgEvalEligible {
 		c, cerr := s.q.CountOnlineWorkersSatisfyingCustomCodex(ctx, store.CountOnlineWorkersSatisfyingCustomCodexParams{UserID: r.UserID, PhaseModelsRequired: r.PhaseModelsRequired})
 		if cerr != nil {
 			slog.Error("health: count online workers satisfying custom codex", "run_id", r.ID, "error", cerr)

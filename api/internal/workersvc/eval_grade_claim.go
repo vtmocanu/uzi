@@ -105,6 +105,11 @@ func (s *Service) assembleGradeClaim(ctx context.Context, worker store.Worker, r
 		return nil, err
 	}
 	if markErr := s.failUnavailableGradeClaim(ctx, worker, run); markErr != nil {
+		if requiresOrganizationEvalOutputGuard(run) && errors.Is(markErr, pgx.ErrNoRows) {
+			// A capability or claim change can make the exact grade ineligible
+			// for immediate settlement. Its deadline reconciliation still owns it.
+			return nil, nil
+		}
 		return nil, markErr
 	}
 	return nil, nil
@@ -167,10 +172,11 @@ func (s *Service) readGradePayload(ctx context.Context, worker store.Worker, run
 	}
 	payload := &ClaimPayload{
 		RunID: run.ID.String(), Kind: runkind.EvalGrade, Status: run.Status, ClaimGeneration: run.ClaimGeneration,
-		EvalGrade: &ClaimEvalGrade{Mode: row.Mode, Harness: run.Harness, WallDeadlineAt: row.DeadlineAt.Time.UTC()},
-		Repo:      ClaimRepo{ID: uuid.UUID(run.RepoID.Bytes).String(), CloneURL: rc.RepoWebUrl + ".git"},
-		Secrets:   ClaimSecrets{ForgeFetchPAT: string(botPAT), ForgeUsername: rc.BotUsername},
-		Config:    ClaimConfig{DefaultModel: textPtr(run.Model), DefaultEffort: textPtr(run.Effort)},
+		OrganizationOutputGuardRequired: requiresOrganizationEvalOutputGuard(run),
+		EvalGrade:                       &ClaimEvalGrade{Mode: row.Mode, Harness: run.Harness, WallDeadlineAt: row.DeadlineAt.Time.UTC()},
+		Repo:                            ClaimRepo{ID: uuid.UUID(run.RepoID.Bytes).String(), CloneURL: rc.RepoWebUrl + ".git"},
+		Secrets:                         ClaimSecrets{ForgeFetchPAT: string(botPAT), ForgeUsername: rc.BotUsername},
+		Config:                          ClaimConfig{DefaultModel: textPtr(run.Model), DefaultEffort: textPtr(run.Effort)},
 	}
 	if providerBoundRun(run) {
 		binding, err := s.gradeProviderBinding(ctx, worker, run, row)
@@ -181,10 +187,13 @@ func (s *Service) readGradePayload(ctx context.Context, worker store.Worker, run
 	} else if err := s.bindGradeVendor(ctx, worker, run, row, payload); err != nil {
 		return nil, err
 	}
+	if h := s.claimHooks; h != nil && h.afterAssembly != nil {
+		h.afterAssembly(ctx, run, payload, nil)
+	}
 	switch {
 	case payload.Secrets.Provider != nil:
 		if err := RetryEvalGradeProviderFence(ctx, func() error {
-			return s.fenceGradeProviderDelivery(ctx, worker, run, payload.Secrets.Provider)
+			return s.fenceGradeProviderDelivery(ctx, worker, run, payload)
 		}); err != nil {
 			return nil, err
 		}
@@ -196,6 +205,9 @@ func (s *Service) readGradePayload(ctx context.Context, worker store.Worker, run
 		if _, err := readGradeClaim(ctx, s.q, worker, run.ID); err != nil {
 			return nil, err
 		}
+	}
+	if !validOrganizationEvalClaim(run, payload) {
+		return nil, errCredentialUnavailable
 	}
 	return payload, nil
 }
@@ -229,7 +241,7 @@ func (s *Service) fenceGradeClaudeDelivery(ctx context.Context, worker store.Wor
 
 // Recheck after opening the key. Provider mutations that won the race must
 // prevent delivery, and a new registration cannot inherit the old claim.
-func (s *Service) fenceGradeProviderDelivery(ctx context.Context, worker store.Worker, run store.Run, binding *ClaimProviderBinding) error {
+func (s *Service) fenceGradeProviderDelivery(ctx context.Context, worker store.Worker, run store.Run, payload *ClaimPayload) error {
 	if s.txBeginner == nil {
 		return errClaimRecoveryNoTx
 	}
@@ -255,7 +267,10 @@ func (s *Service) fenceGradeProviderDelivery(ctx context.Context, worker store.W
 		locked.ModelProviderKeySecretID != run.ModelProviderKeySecretID || locked.ModelProviderKeyRev != run.ModelProviderKeyRev {
 		return ErrProviderBindingStale
 	}
-	reason, err := s.lockedProviderRefusal(ctx, q, locked, binding)
+	if !validOrganizationEvalClaim(locked, payload) {
+		return errCredentialUnavailable
+	}
+	reason, err := s.lockedProviderRefusal(ctx, q, locked, payload.Secrets.Provider)
 	if err != nil {
 		return err
 	}

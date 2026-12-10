@@ -116,7 +116,7 @@ WHERE r.id = @run_id AND r.kind = 'eval_grade' AND r.user_id = @owner_id AND e.o
   AND r.pause_requested_at IS NULL AND r.credential_switch_requested_at IS NULL
   AND r.status IN ('claimed', 'running') AND e.status IN ('running', 'grading')
   AND g.finished_at IS NULL AND g.deadline_at > clock_timestamp()
-  AND fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
+  AND fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.model_provider_key_mode, r.id)
   AND (r.model_provider_id IS NULL OR (
       CASE WHEN g.reviewer = 'cross' THEN e.grade_config -> 'cross_reviewer' ->> 'provider'
            ELSE e.grade_config -> 'lead_reviewer' ->> 'provider' END = r.model_provider_id::text

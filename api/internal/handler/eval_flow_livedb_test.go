@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"reflect"
 	"slices"
 	"strconv"
@@ -74,15 +75,47 @@ func TestEvalGradeWorkerFlowLiveDB(t *testing.T) {
 	})
 }
 
+func TestCodexOrganizationGradePublicationTransportE2E(t *testing.T) {
+	for _, outcome := range []string{"refused", "bare", "wrapped"} {
+		t.Run(outcome, func(t *testing.T) {
+			testEvalWorkerFlow(t, "grade_provider_operator_codex_"+outcome, "completed", "")
+		})
+	}
+}
+
+func runCodexEvalPublicationDriver(t *testing.T, router http.Handler, token string, claim json.RawMessage, outcome string) {
+	t.Helper()
+	server := httptest.NewServer(router)
+	defer server.Close()
+	input := struct {
+		URL     string          `json:"url"`
+		Token   string          `json:"token"`
+		Claim   json.RawMessage `json:"claim"`
+		Outcome string          `json:"outcome"`
+	}{server.URL, token, claim, outcome}
+	body, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "node", "--import", "tsx", "test/fixtures/codex-eval-publication.ts")
+	cmd.Dir = "../../../agent"
+	cmd.Stdin = bytes.NewReader(body)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("the guarded publication fixture failed for %s: %v\n%s", outcome, err, out)
+	}
+}
+
 func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason string) {
 	t.Helper()
 	fixture, _, pool := cliLiveDB(t)
 	ctx := t.Context()
 	providerGrade := strings.HasPrefix(scenario, "grade_provider_")
-	// An organization-funded reviewer is a Claude definition the administrator owns, funded by a sealed custody key
-	// and granted to the owner by name; the others are the owner's own definitions with the owner's own key.
+	// Organization reviewers use an administrator's definition and a named grant.
 	operatorGrade := strings.HasPrefix(scenario, "grade_provider_operator")
-	claudeProvider := scenario == "grade_provider_claude" || operatorGrade
+	publicationOutcome, codexOperator := strings.CutPrefix(scenario, "grade_provider_operator_codex_")
+	claudeProvider := scenario == "grade_provider_claude" || (operatorGrade && !codexOperator)
 	pairwise := scenario == "grade_pairwise"
 	grading := providerGrade || pairwise || scenario == "grade_claim" || scenario == "grade_cancel"
 	const reviewerEndpoint = "https://reviewer.example.test"
@@ -186,7 +219,7 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 		}
 		var providerID uuid.UUID
 		if operatorGrade {
-			shared, err := fixture.q.InsertSharedOperatorModelProvider(ctx, store.InsertSharedOperatorModelProviderParams{Name: "eval-operator-reviewer-" + uuid.NewString()[:8], Engine: "claude"})
+			shared, err := fixture.q.InsertSharedOperatorModelProvider(ctx, store.InsertSharedOperatorModelProviderParams{Name: "eval-operator-reviewer-" + uuid.NewString()[:8], Engine: engine})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -214,6 +247,9 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 		}
 		if operatorGrade {
 			operatorKey = "org-gw-key-" + uuid.NewString()
+			if codexOperator {
+				operatorKey = "u0026grade-output-" + "fixture"
+			}
 			sealed, err := operatorkey.Seal(fixture.box, providerID, []byte(operatorKey))
 			if err != nil {
 				t.Fatal(err)
@@ -471,6 +507,12 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 			}
 			gradeCaps += `,"eval_grade_pairwise_v1"`
 		}
+		if codexOperator {
+			gradeCaps += `,"codex_provider_operator_v1"`
+			register(gradeCaps + "]")
+			workerPost("/runs/claim", "", http.StatusNoContent)
+			gradeCaps += `,"codex_provider_operator_eval_v1"`
+		}
 		register(gradeCaps + "]")
 		claimed := workerPost("/runs/claim", "", http.StatusOK)
 		var grade workersvc.ClaimPayload
@@ -483,6 +525,10 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 			grade.Secrets.Provider.Revision != 1 || grade.Secrets.Provider.BaseURL != reviewerEndpoint ||
 			grade.Secrets.AnthropicOAuthToken != "" || grade.Secrets.Codex != nil || grade.EvalGrade.CodexCapability != "") {
 			t.Fatal("provider grade claim omitted or mixed its frozen authority")
+		}
+		if grade.OrganizationOutputGuardRequired != codexOperator ||
+			bytes.Contains(claimed.Body.Bytes(), []byte(`"organization_output_guard_required"`)) != codexOperator {
+			t.Fatal("the grade claim marker did not match its engine and funding")
 		}
 		if operatorGrade && grade.Secrets.Provider.Credential != operatorKey {
 			t.Fatal("the grade claim did not deliver the organization key sealed on the definition's custody row")
@@ -551,6 +597,38 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 			t.Fatalf("grade input did not carry the frozen artifact: %v", err)
 		}
 		makeRequest(http.MethodPost, "/publish", "{}", 1, http.StatusForbidden)
+		if codexOperator {
+			runCodexEvalPublicationDriver(t, router, token, claimed.Body.Bytes(), publicationOutcome)
+			report := readReport()
+			if len(report.Grades) != 1 {
+				t.Fatalf("wanted one reported grade, got %d", len(report.Grades))
+			}
+			entry := report.Grades[0]
+			wire, err := json.Marshal(entry)
+			if err != nil || bytes.Contains(wire, []byte(operatorKey)) || bytes.Contains(wire, []byte("grade-output-fixture")) {
+				t.Fatal("the public grade report contained the refused fixture output")
+			}
+			if publicationOutcome == "refused" {
+				var withheld bool
+				if err := pool.QueryRow(ctx, `SELECT result IS NULL AND usage_snapshot = '{"cost_status":"unreported"}'::jsonb
+					AND NOT EXISTS (SELECT 1 FROM run_messages WHERE run_id=$1 AND agent='eval-grader')
+					FROM eval_gradings WHERE run_id=$1`, uuid.MustParse(grade.RunID)).Scan(&withheld); err != nil ||
+					!withheld || len(entry.Result) != 0 {
+					t.Fatalf("the refused body reached storage or publication: %v", err)
+				}
+				return
+			}
+			var usage struct {
+				Input  int `json:"input_tokens"`
+				Output int `json:"output_tokens"`
+			}
+			if err := json.Unmarshal(entry.Usage, &usage); report.Status != "completed" ||
+				!bytes.Contains(entry.Result, []byte("safe-evidence")) || err != nil || usage.Input != 7 || usage.Output != 2 {
+				t.Fatalf("the accepted result and usage did not reach the public report: status=%q usage=%+v err=%v",
+					report.Status, usage, err)
+			}
+			return
+		}
 		if providerGrade {
 			makeRequest(http.MethodPost, "/codex/refresh", "{}", 1, http.StatusForbidden)
 			makeRequest(http.MethodPost, "/eval-grade-result", "{", 1, http.StatusNoContent)
@@ -875,7 +953,7 @@ func TestEvalOperatorProviderOpacityLiveDB(t *testing.T) {
 		VALUES ($1, $2, 'codex', 1, 'operator_key', $3)`, codex, "staged-"+codex.String()[:8], uuid.Nil)
 	if err := fixture.q.InsertModelProviderRevision(ctx, store.InsertModelProviderRevisionParams{
 		ProviderID: codex, Revision: 1, Protocol: "openai_responses", BaseUrl: reviewerEndpoint, AuthStyle: "bearer",
-		ModelMap: []byte(`{"default":{"model":"gateway-default"}}`),
+		ModelMap: []byte(`{"default":{"model":"gateway-default"},"gpt-6-sol":{"model":"gateway-default"}}`),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -889,10 +967,10 @@ func TestEvalOperatorProviderOpacityLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	codexCandidate := func(id string) string {
-		return fmt.Sprintf(`{"label":"a","harness":"codex","model":"gpt-5.3-codex","trials":1,"provider_id":%q}`, id)
+		return fmt.Sprintf(`{"label":"a","harness":"codex","model":"gpt-6-sol","trials":1,"provider_id":%q}`, id)
 	}
 	codexReviewer := func(id string) string {
-		return fmt.Sprintf(`{"harness":"codex","model":"gpt-5.3-codex","provider":%q}`, id)
+		return fmt.Sprintf(`{"harness":"codex","model":"gpt-6-sol","provider":%q}`, id)
 	}
 	for _, mode := range []string{"namedGrant", "allUsers"} {
 		t.Run(mode, func(t *testing.T) {
@@ -902,17 +980,15 @@ func TestEvalOperatorProviderOpacityLiveDB(t *testing.T) {
 				cliMustExec(t, pool, `DELETE FROM model_provider_grants WHERE provider_id=$1`, codex)
 				cliMustExec(t, pool, `UPDATE model_providers SET operator_all_users=true WHERE id=$1`, codex)
 			}
+			created("Codex organization candidate", post(codexCandidate(codex.String()), candidate("b", ""), lead("")))
+			created("Codex organization reviewer", post(candidate("a", ""), candidate("b", ""), codexReviewer(codex.String())))
+			cliMustExec(t, pool, `DELETE FROM model_provider_grants WHERE provider_id=$1`, codex)
+			cliMustExec(t, pool, `UPDATE model_providers SET operator_all_users=false WHERE id=$1`, codex)
 			missing := uuid.NewString()
-			for _, check := range []struct {
-				name      string
-				want, got *httptest.ResponseRecorder
-			}{
-				{"candidate", post(codexCandidate(missing), candidate("b", ""), lead("")), post(codexCandidate(codex.String()), candidate("b", ""), lead(""))},
-				{"reviewer", post(candidate("a", ""), candidate("b", ""), codexReviewer(missing)), post(candidate("a", ""), candidate("b", ""), codexReviewer(codex.String()))},
-			} {
-				if check.want.Code != http.StatusNotFound || check.got.Code != check.want.Code || check.got.Body.String() != check.want.Body.String() {
-					t.Errorf("staged Codex %s = %d %s, unknown = %d %s", check.name, check.got.Code, check.got.Body, check.want.Code, check.want.Body)
-				}
+			unknown := notFound("unknown Codex reviewer", post(candidate("a", ""), candidate("b", ""), codexReviewer(missing)))
+			got := notFound("revoked Codex reviewer", post(candidate("a", ""), candidate("b", ""), codexReviewer(codex.String())))
+			if got != unknown {
+				t.Fatal("revoked and unknown reviewer responses differ")
 			}
 		})
 	}

@@ -20,6 +20,7 @@ import { GitCache, readRetireScratchOutcomesActivation, readRetireScratchReclaim
 import { StubExecutor, waitForStubOutboxCut } from "./executor.js";
 import { SdkExecutor } from "./sdk-executor.js";
 import { createCodexProviderExecutionAuthority, selectCodexBinding, CodexSelectionError } from "./codex/select.js";
+import { currentEvalOutputGuard } from "./eval-output-guard.js";
 import { CodexExecutor, FailClosedExecutor, CODEX_PRODUCTION_PROVIDER, makeProductionCodexAdviceHarnessFactory } from "./codex/codex-executor.js";
 import { ChatExecutor, type ChatExecutorLike } from "./chat-executor.js";
 import { StubChatExecutor } from "./chat-executor-stub.js";
@@ -1249,6 +1250,7 @@ async function mainBody(): Promise<void> {
       pairwise: { queryFn: defaultQueryFn, buildCodex: codexAdviceHarnessFactory },
       deadline: Date.parse(claim.eval_grade?.wall_deadline_at ?? ""), signal,
       postUsage(payload) {
+        currentEvalOutputGuard(claim.run_id)?.check();
         const frame = { kind: "status" as const, agent: "eval-grader", seq: ++seq, payload };
         tail = tail.then(() => client.postMessages(claim.run_id, [frame], claim.claim_generation, signal));
         return tail;

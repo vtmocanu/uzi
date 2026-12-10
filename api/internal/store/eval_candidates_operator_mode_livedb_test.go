@@ -1028,22 +1028,33 @@ func TestAdmitEvalTrialOperatorArmLiveDB(t *testing.T) {
 		})
 	}
 
-	t.Run("refuses a Codex operator_key candidate", func(t *testing.T) {
+	t.Run("requires the candidate and operator definition engines to match", func(t *testing.T) {
 		d := newEvalOpDB(t, "evop_admit_codex_", 0)
-		def := newOperatorProvider(d.ctx, t, d.q, "org-"+uuid.NewString()[:8])
-		codex := evalCand{label: "a", harness: "codex", provider: def.ID, revision: 1, mode: "operator_key", custody: uuid.New(), keyRev: admissionKeyRev}
-		// The CHECK keeps operator_key Claude-only, so such a candidate cannot be stored.
-		_, err := d.candidate(d.eval("running", ""), codex)
-		wantViolation(t, "a Codex operator_key candidate", err, "23514", evalCandidatesModeCheck)
-
-		// An operator definition can only be a Claude one, so the engine never matches a Codex candidate.
-		// Defence in depth: with the CHECK removed from this isolated database, the statement still
-		// refuses the row the CHECK exists to keep out.
-		mustExec(d.ctx, t, d.pool, `ALTER TABLE eval_candidates DROP CONSTRAINT `+evalCandidatesModeCheck)
-		eval := d.eval("running", "")
-		cand := d.mustCandidate(eval, codex)
-		a := evalAdmission{eval: eval, candidate: cand, trial: d.trial(eval, cand, 1), def: def.ID, custody: codex.custody, keyRev: admissionKeyRev}
-		d.wantNotAdmitted("a Codex operator_key candidate with no CHECK", d.owner, a)
+		claude := newOperatorProvider(d.ctx, t, d.q, "claude-"+uuid.NewString()[:8])
+		codex, err := d.q.InsertSharedOperatorModelProvider(d.ctx, store.InsertSharedOperatorModelProviderParams{
+			Name: "codex-" + uuid.NewString()[:8], Engine: "codex",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.q.InsertModelProviderRevision(d.ctx, store.InsertModelProviderRevisionParams{
+			ProviderID: codex.ID, Revision: 1, Protocol: "openai_responses",
+			BaseUrl: "https://gw.example.com/v1", AuthStyle: "bearer",
+			ModelMap: []byte(`{"default":{"model":"gateway"}}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a := evalAdmission{eval: d.eval("running", ""), def: claude.ID, custody: uuid.New(), keyRev: admissionKeyRev}
+		a.candidate = d.mustCandidate(a.eval, evalCand{label: "a", harness: "codex", provider: a.def,
+			revision: 1, mode: "operator_key", custody: a.custody, keyRev: a.keyRev})
+		a.trial = d.trial(a.eval, a.candidate, 1)
+		d.wantNotAdmitted("a Codex candidate with a Claude operator definition", d.owner, a)
+		a.def = codex.ID
+		mustExec(d.ctx, t, d.pool, `UPDATE eval_candidates SET provider_id = $1 WHERE id = $2`, a.def, a.candidate)
+		_, run := d.wantAdmitted("a Codex candidate with a Codex operator definition", a)
+		if got := scalar[string](d.ctx, t, d.pool, `SELECT harness FROM runs WHERE id = $1`, run); got != "codex" {
+			t.Errorf("admitted run harness = %q, want codex", got)
+		}
 	})
 
 	t.Run("the operator arm never reaches user_secrets", func(t *testing.T) {

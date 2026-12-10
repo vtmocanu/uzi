@@ -6,9 +6,10 @@
 // from the final serialized line, so an accidental `log.info("...", { url })`
 // that embedded a token cannot leak it.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { types } from "node:util";
 import { PAYLOAD_WALK_LIMITS, scanJsonText } from "./bounded-json.js";
-import { goHtmlEscaped, makeProviderKeyCheck, makeProviderRawCheck } from "./provider-verdict-guard.js";
+import { goHtmlEscaped, makeProviderKeyCheck, makeProviderRawCheck, makeProviderSerializationCheck } from "./provider-verdict-guard.js";
 import { LiteralIndex, PER_SECRET_MAX, REDACTION_WITHHELD, replaceSpans, runWithinBudget, spansOfEach } from "./redact.js";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
@@ -198,7 +199,7 @@ class SecretRegistry {
  * Copy only bounded, inert data into a guarded record. Reading descriptors avoids evaluating getters.
  * The copy has no prototypes or callable members, so serialization cannot run caller code or reread it.
  */
-export function snapshotLogRecord(...sources: Record<string, unknown>[]): Record<string, unknown> | undefined {
+function snapshotLogRecord(...sources: Record<string, unknown>[]): Record<string, unknown> | undefined {
   const { maxDepth, maxNodes, maxStringUnits } = PAYLOAD_WALK_LIMITS;
   const refused = Symbol("log snapshot refused");
   const ancestors = new WeakSet<object>();
@@ -306,6 +307,50 @@ export function snapshotLogRecord(...sources: Record<string, unknown>[]): Record
   }
 }
 
+/**
+ * The logger of one provider-bound claim: `base.guarded` when it has one (the real logger checks every record it writes, after its own
+ * scrub), else a wrapper that does the same over the fields it is handed. A logger that cannot guard is never used bare.
+ */
+export function guardedClaimLog(base: Logger, guard: LogGuard): Logger {
+  return base.guarded?.(guard) ?? fieldGuardedLogger(base, guard, {}, base);
+}
+
+/**
+ * The guard for a logger with no `guarded` of its own. Check inert snapshots of the call and child
+ * fields, and give the base logger the same data. The fixed refusal goes through the root logger
+ * without any child fields. This wrapper cannot check the base logger's own later transformations.
+ */
+function fieldGuardedLogger(base: Logger, guard: LogGuard, bound: Record<string, unknown> | null, root: Logger): Logger {
+  const hit = makeProviderSerializationCheck(guard.forms);
+  const write = (level: "debug" | "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>): void => {
+    const snapshot = fields === undefined ? undefined : snapshotLogRecord(fields);
+    const record = bound === null || (fields !== undefined && snapshot === undefined)
+      ? undefined : snapshotLogRecord({ msg }, bound, snapshot ?? {});
+    if (record !== undefined && !hit(record)) base[level](msg, snapshot);
+    else { guard.onRefusal(); root[level](LOG_KEY_WITHHELD_MSG); }
+  };
+  return {
+    debug: (msg, fields) => { write("debug", msg, fields); },
+    info: (msg, fields) => { write("info", msg, fields); },
+    warn: (msg, fields) => { write("warn", msg, fields); },
+    error: (msg, fields) => { write("error", msg, fields); },
+    addSecret: (secret) => { base.addSecret(secret); },
+    removeSecret: (secret) => { base.removeSecret(secret); },
+    child: (fields) => {
+      const snapshot = snapshotLogRecord(fields);
+      const combined = bound === null || snapshot === undefined ? undefined : snapshotLogRecord(bound, snapshot);
+      return fieldGuardedLogger(base.child(snapshot ?? {}), guard, combined ?? null, root);
+    },
+    guarded: (extra) => fieldGuardedLogger(base, { forms: [...guard.forms, ...extra.forms], onRefusal: () => { guard.onRefusal(); extra.onRefusal(); } }, bound, root),
+  };
+}
+
+const scopedLogGuard = new AsyncLocalStorage<GuardState>();
+
+export function withLogGuard<T>(guard: LogGuard, action: () => T): T {
+  return scopedLogGuard.run(guardState(guard), action);
+}
+
 class ConsoleLogger implements Logger {
   constructor(
     private readonly minLevel: number,
@@ -330,9 +375,12 @@ class ConsoleLogger implements Logger {
     // values, and the guard is told. A record either scrub withheld for the work budget is the fixed line above, which goes
     // through the same checks. When only the second scrub runs over budget, the line the first scrub left is still checked, and a key
     // there writes the key-withheld line, not the budget line.
-    const line = this.guard === undefined
+    const scoped = scopedLogGuard.getStore();
+    const guard = this.guard ?? scoped;
+    const extra = this.guard && scoped?.guard.forms !== this.guard.guard.forms ? scoped : undefined;
+    const line = guard === undefined
       ? this.registry.scrub(JSON.stringify({ ts, level, msg, ...this.base, ...fields })) ?? redactionWithheldLine(ts, level)
-      : this.guardedLine(this.guard, this.base && snapshotLogRecord({ ts, level, msg }, this.base, fields ?? {}), ts, level);
+      : this.guardedLine(guard, this.base && snapshotLogRecord({ ts, level, msg }, this.base, fields ?? {}), ts, level, extra);
     // stderr for warn/error, stdout otherwise — keeps machine-readable logs
     // greppable and lets a supervisor split streams.
     if (level === "warn" || level === "error") process.stderr.write(line + "\n");
@@ -340,15 +388,16 @@ class ConsoleLogger implements Logger {
   }
 
   /** The line to write for `record` under `state`; the withheld lines carry the logger's own `ts` and `level`, never the record's. */
-  private guardedLine(state: GuardState, record: object | undefined, ts: string, level: LogLevel): string {
+  private guardedLine(state: GuardState, record: object | undefined, ts: string, level: LogLevel, extra?: GuardState): string {
     const lines = record === undefined ? undefined : this.scrubbedAsciiLines(record, ts, level);
     // The raw characters (as written, and with Go's HTML escapes written out) and the decoded string tokens are all checked: the
     // registry's scrub and the raw check read the serialization, in which a control character inside a key is an escape sequence (a
     // backslash-u-0000), so a split key reads as no key at all; the tokens are decoded first.
-    if (lines !== undefined && !lineCarriesKey(lines.once, state) && (lines.twice === lines.once || !lineCarriesKey(lines.twice, state))) {
-      return lines.twice;
-    }
+    const safe = (guard: GuardState) => lines !== undefined && !lineCarriesKey(lines.once, guard) &&
+      (lines.twice === lines.once || !lineCarriesKey(lines.twice, guard));
+    if (lines !== undefined && safe(state) && (!extra || safe(extra))) return lines.twice;
     state.guard.onRefusal();
+    extra?.guard.onRefusal();
     return JSON.stringify({ ts, level, msg: LOG_KEY_WITHHELD_MSG });
   }
 

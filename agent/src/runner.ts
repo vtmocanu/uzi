@@ -1,4 +1,5 @@
-import { EvalTrialError, evalPublicationScanProof, validateEvalClaim, type EvalArtifact, type EvalPublicationScanInputs } from "./eval-trial.js";
+import { currentEvalOutputGuard, EvalOutputGuardError, validateEvalOutputGuard, withEvalOutputGuard } from "./eval-output-guard.js";
+import { EvalArtifactUploadUnknownError, EvalTrialError, evalPublicationScanProof, validateEvalClaim, type EvalArtifact, type EvalPublicationScanInputs } from "./eval-trial.js";
 import { evalBaseRefusalText, type EvalBaseAdmission } from "./eval-base-bounds.js";
 import { RUN_ENV_FORM_CHARS_MAX, RUN_ENV_FORMS_OVER_BUDGET, multiLineSecretVariables, runEnvClaimForms, type RunEnvClaimForms, type ScanNeedle } from "./run-env-forms.js";
 import { redactPorcelainLine, hitVariableNames, resolveScanNeedles, scanCoversCandidate, scanRunEnvRange, FORMS_OVER_BUDGET, patchScanVerdict, type NeedleResolution, type RunEnvScanVerdict } from "./run-env-scan.js";
@@ -155,7 +156,7 @@ import { skillsPluginDir } from "./skills-plugin.js";
 import { captureFailureOf, EpochCleanupUnprovenError, type CodexExecutionSafety } from "./harness.js";
 import { CodexTurnFailedError } from "./codex/terminal-normalize.js";
 import { describeLimit, LimitReachedError, SpendLimitHoldError } from "./limit.js";
-import type { Logger } from "./log.js";
+import { guardedClaimLog, type Logger } from "./log.js";
 import { LeadConfigReporter, leadConfigActive } from "./lead-config-report.js";
 import { CodexCatalogReporter, codexCatalogReportActive } from "./codex/catalog-report.js";
 import type {
@@ -6446,6 +6447,22 @@ export class RunRunner {
   }
 
   async execute(claim: ClaimResponse): Promise<void> {
+    const provider = validateEvalOutputGuard(claim);
+    if (provider === undefined) return this.executeOwned(claim);
+    if (claim.kind !== "eval_trial") throw new EvalOutputGuardError("eval_output_guard_claim");
+    claim = { ...claim, secrets: { ...claim.secrets, provider } };
+    return withEvalOutputGuard(claim, provider.credential, async () => {
+      try {
+        await this.executeOwned(claim);
+      } catch (error) {
+        currentEvalOutputGuard(claim.run_id)?.check();
+        if (error instanceof EvalOutputGuardError || error instanceof EvalArtifactUploadUnknownError) throw error;
+        throw new Error("eval_trial_stopped");
+      }
+    });
+  }
+
+  private async executeOwned(claim: ClaimResponse): Promise<void> {
     if (claim.kind === "eval_holdout") throw new Error("eval_holdout requires a dedicated claim lane");
     validateEvalClaim(claim);
     validateCIRepairClaim({ ...claim, config: claim.config ?? undefined }, claim.claim_generation);
@@ -7049,7 +7066,11 @@ export class RunRunner {
     };
     const dispatchFailure = async (failure: unknown, allowDiskDeferral = false): Promise<void> => {
       if (evalTrial) {
+        const guard = currentEvalOutputGuard(runId);
+        if (guard) flight.evalLeadConfig?.stop();
         await batcher.close().catch(() => undefined);
+        if (failure instanceof EvalOutputGuardError || failure instanceof EvalArtifactUploadUnknownError) throw failure;
+        guard?.check();
         if (failure instanceof StaleClaimError || failure instanceof RunningAckTerminalError ||
             steering.claimFence() !== undefined) return;
         const reason = steering.isCancelled() ? "run cancelled"
@@ -11489,6 +11510,8 @@ export class RunRunner {
     if (!result || !worktreePath || result.pausedAt || result.iterationParked || result.completionHeld ||
         result.phaseSwitchHeld || result.switchReleased) throw new EvalTrialError("eval_trial_failed");
     const signal = AbortSignal.any([flight.cancel.signal, flight.steering.terminalLifecycleSignal(), this.shutdownSignal.signal]);
+    const guard = currentEvalOutputGuard(flight.runId);
+    let artifactAcknowledged = false;
     try {
       const remaining = () => Math.max(0, deadline - Date.now());
       if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
@@ -11513,22 +11536,35 @@ export class RunRunner {
       signal.throwIfAborted();
       await this.withCodexBoundaryOnly(executor, { boundary: "finalize", deadlineMs: remaining() }, async permit => {
         const boundSignal = AbortSignal.any([signal, AbortSignal.timeout(remaining()), ...(permit ? [permit.signal] : [])]);
-        if (!await flight.batcher.flushOwnedMessages(boundSignal)) {
-          throw new EvalTrialError(remaining() === 0 ? "wall_exceeded" : "eval_usage_unacknowledged");
-        }
+        const flushed = guard ? await flight.batcher.flushOwned(boundSignal) : await flight.batcher.flushOwnedMessages(boundSignal);
+        if (!flushed) throw new EvalTrialError(remaining() === 0 ? "wall_exceeded" : "eval_usage_unacknowledged");
         await this.quiesceOrBlockSink(flight, executor, "eval_artifact", {
           processOnly: true, deadlineAt: deadline, stop: { signal: boundSignal },
         });
+        if (guard) await flight.batcher.close(boundSignal);
         if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
         await flight.evalLeadConfig?.awaitPending(AbortSignal.any([
           boundSignal, AbortSignal.timeout(Math.min(remaining(), 5_000)),
         ]));
         if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
         boundSignal.throwIfAborted();
+        guard?.check();
         await this.client.uploadEvalArtifact(flight.runId, flight.claimGeneration, captured, boundSignal, scanProof);
+        artifactAcknowledged = true;
       });
     } catch (error) {
-      if (error instanceof EvalTrialError) throw error;
+      if (guard && artifactAcknowledged) {
+        flight.runLog.warn("eval artifact acknowledged before finalization cleanup failed");
+        return;
+      }
+      if (guard && isCodexBoundaryError(error)) {
+        const { actionError } = error as { actionError?: unknown };
+        if (actionError instanceof EvalArtifactUploadUnknownError || actionError instanceof EvalOutputGuardError) {
+          throw actionError;
+        }
+      }
+      if (error instanceof EvalTrialError || error instanceof EvalOutputGuardError ||
+          error instanceof EvalArtifactUploadUnknownError) throw error;
       flight.runLog.warn("eval artifact capture or upload failed", { error: flight.redactText(errMessage(error)) });
       throw new EvalTrialError("artifact_capture");
     }
@@ -14821,7 +14857,9 @@ export class RunRunner {
     runScopedSecrets: string[],
     runEnvForms: RunEnvClaimForms,
   ): RunFlight {
-    const runLog = this.log.child({
+    const guard = currentEvalOutputGuard(runId);
+    const baseLog = guard ? guardedClaimLog(this.log, { forms: guard.forms, onRefusal: () => { guard.markRefused(); } }) : this.log;
+    const runLog = baseLog.child({
       run_id: runId,
       issue_iid: claim.issue_iid,
     });
@@ -14869,7 +14907,7 @@ export class RunRunner {
         // of tripping. Segments carry the claim generation (default 0 when absent) so
         // replay can ride it under #1247's fence (D11). transientTripMs/spillBufferBytes
         // fall back to the batcher's own defaults when unset.
-        ...(this.outbox ? { outbox: this.outbox } : {}),
+        ...(this.outbox && !guard ? { outbox: this.outbox } : {}),
         generation: claim.claim_generation ?? 0,
         // Issue #4201: a frame's credential epoch ordinal reaches the wire only on an api that
         // negotiated the apply feature (an older api strict-decodes unknown fields).
@@ -15529,7 +15567,13 @@ export class RunRunner {
       }
       return closing;
     };
-    batcher.onPermanentFailureReport(({ reason }) => this.handlePermanentFailure(claim, flight, reason));
+    if (guard) {
+      // The eval flight owns failure dispatch and never journals a replacement
+      // terminal state from the message breaker.
+      batcher.onPermanentFailureReport(() => { flight.cancel.abort(new EvalTrialError("eval_usage_unacknowledged")); });
+    } else {
+      batcher.onPermanentFailureReport(({ reason }) => this.handlePermanentFailure(claim, flight, reason));
+    }
 
     return flight;
   }
@@ -18315,6 +18359,7 @@ export class RunRunner {
       claimGeneration: claim.claim_generation ?? 0,
       active: leadConfigActive(claim.config),
       logger: runLog,
+      strictDrain: currentEvalOutputGuard(runId) !== undefined,
     });
     if (claim.kind === "eval_trial") flight.evalLeadConfig = leadConfig;
     const ctx: RunContext = {

@@ -3,7 +3,7 @@
 **Issue**: #5028
 **Umbrella**: #4319
 **Priority / area**: High / security
-**Status**: M1 merged in #5066. M2 implemented and awaiting PR CI and hosted owner acceptance. M3 is pending. The dual architecture review is folded below.
+**Status**: M1 merged in #5066. M2 merged in #5085. M3 is approved, with validation pending. The required `task test:codex-m4` check failed at the Docker image prerequisite. Hosted owner acceptance remains pending.
 **Entry prerequisites**: #4540 M1 and M2 merged (organization-funded Claude keys, PR #4888). Owner order (2026-12-05): no milestone is dispatched before both #4322 M3 and #4900 (organization-funded Claude evals) have merged; each milestone re-anchors on `main` at dispatch.
 **Disposition**: one milestone per gated run, no on-deck enrollment. Each PR is `non_closing` (`Refs #5028`). The issue closes when the owner acceptance rows pass.
 
@@ -11,7 +11,7 @@
 
 #4540 lets an admin fund one gateway key for explicitly granted users, but only on the Claude engine (#4540 "Out of scope": Codex operator keys; R7 "operator mode is Claude only"). The owner wants the same for Codex: organization-funded providers will mostly front local models, so the key carries no per-request vendor cost for the organization.
 
-This PRD adds `operator_key` for Codex definitions, reusing #4540's custody, grants, frozen binding, claim fences and revocation unchanged. It adds no new secrets table, credential mode, grant model or worker wire field, and one worker capability (D4).
+This PRD adds `operator_key` for Codex definitions, reusing #4540's custody, grants, frozen binding, claim fences and revocation unchanged. The secrets tables, credential modes and grant model are reused. M2 adds the organization-provider capability. M3 adds the eval output-guard capability and its optional claim bit. See the [Decision Log](#decision-log).
 
 Examples:
 
@@ -25,10 +25,10 @@ Examples:
 - **D1 (owner, 2026-12-05): scope.** Add organization funding where Codex already takes custom providers, so an organization-funded Codex source reaches exactly the run kinds a personal Codex provider reaches today, minus chat and jobs: `issue`, `task`, `prompt`, `self_improve`, `ci_fix`, `mr_rework` and other successors (generic freeze and inheritance, `harness_resolver.go`), `judge` (`freezeProviderJudge`), `cross_check` (as checker via `checkerLaneDecision`, and a Codex lead beside a Claude checker), and in M3 `eval_trial` and `eval_grade`. `eval_holdout` never carries a credential. Codex chat and Codex jobs (including isolated site-list jobs) stay unsupported for every key type, as today: provider-bound Codex chat and jobs are refused at claim (`claim_assembly.go` `errProviderLaneClaimRefused`), Codex jobs are refused at create while any provider source is selected (`harness_resolver.go`), while Claude organization-funded chat is supported (`chat.go`). As today, selecting any Codex source also blocks the user's vendor Codex jobs; recipients will meet that rule, so the docs state it. Full parity (custom providers in Codex chat and jobs for all three key types) is a separate, later design.
 - **D2 (owner, 2026-12-05): the redirect and forwarding residual is accepted for Codex organization keys.** The API probes refuse redirects and the exact-base-URL allowlist fixes where requests start, but the pinned Codex runtime may forward request bodies, and depending on redirect handling the Bearer key, beyond the allowlisted gateway. The earlier acceptance for personal and shared Codex keys (`prds/done/4323-codex-compatible-providers.md`) and #4540 D6 (Claude organization keys) did not cover an organization key on Codex; this decision does, for every lane in D1 including eval datasets and judge traces. #4496 would remove the residual; it stays parked.
 - **D3: #4540 D4 and D9 carry over.** Recipients and code in their runs can copy the key; revocation does not take a copy back (rotate at the gateway, per-key spend limits). D9 (delegated job authority) has no Codex consumer here, since Codex jobs stay out of scope.
-- **D4: no new wire field; one worker capability for organization-funded Codex claims.** Mode, custody id and key generation stay server-only (`ClaimProviderBinding` `json:"-"`, `provider_claim.go`); the worker sees the existing Codex provider shape and managed-auth launch. But "no new capability" is unsafe: `codex_provider_checker_v1` shipped (#4785, first tag `v0.87.0-rc.29`) before the fail-closed key screening and key-shape refusal (#4947, first tag `v0.87.0-rc.34`; `docs/providers.md`, `docs/cross-check.md`), and code-stage checker findings are published to the merge request, so an older worker could leak a reconstructed organization key to repo readers who are not recipients. #4540 had no such gap because `claude_provider_checker_v1` landed with the screening. So M2 adds one capability (draft name `codex_provider_operator_v1`), advertised only by workers carrying the #4947 screening, and requires it, **mode-conditionally**, for every claim of a Codex run whose binding is `operator_key`, on every lane (runs, judge, checker; M3 eval trial and grade): in the ClaimRun SQL, the placement clauses and `workerSupportsProvider` (`provider_claim.go`). Personal and shared per-user Codex keys are unchanged. Without such a worker a plan-stage operator checker times out to the human gate and a code-stage one is unavailable, as for a missing checker capability today; other lanes wait in the queue. The term is Codex-specific and written so per-user-key and Claude paths keep today's predicate: it lives inside each site's Codex branch (`engine = 'codex' AND (model_provider_key_mode IS DISTINCT FROM 'operator_key' OR '<cap>' = ANY(caps))`, and the Go equivalent). M2 pins a Claude organization-funded control: Claude operator claims stay eligible on workers without the new capability. Sites (anchors at `b7004dac5`, re-verify at dispatch):
+- **D4: M2 leaves the wire shape unchanged and adds one worker capability for organization-funded Codex claims.** Mode, custody id and key generation stay server-only (`ClaimProviderBinding` `json:"-"`, `provider_claim.go`); the worker sees the existing Codex provider shape and managed-auth launch. But "no new capability" is unsafe: `codex_provider_checker_v1` shipped (#4785, first tag `v0.87.0-rc.29`) before the fail-closed key screening and key-shape refusal (#4947, first tag `v0.87.0-rc.34`; `docs/providers.md`, `docs/cross-check.md`), and code-stage checker findings are published to the merge request, so an older worker could leak a reconstructed organization key to repo readers who are not recipients. #4540 had no such gap because `claude_provider_checker_v1` landed with the screening. So M2 adds `codex_provider_operator_v1`, advertised only by workers carrying the #4947 screening, and requires it, **mode-conditionally**, for every claim of a Codex run whose binding is `operator_key`, on every lane (runs, judge, checker; M3 eval trial and grade): in the ClaimRun SQL, the placement clauses and `workerSupportsProvider` (`provider_claim.go`). Personal and shared per-user Codex keys are unchanged. Without such a worker a plan-stage operator checker times out to the human gate and a code-stage one is unavailable, as for a missing checker capability today; other lanes wait in the queue. The term is Codex-specific and written so per-user-key and Claude paths keep today's predicate: it lives inside each site's Codex branch (`engine = 'codex' AND (model_provider_key_mode IS DISTINCT FROM 'operator_key' OR '<cap>' = ANY(caps))`, and the Go equivalent). M2 pins a Claude organization-funded control: Claude operator claims stay eligible on workers without the new capability. Sites (anchors at `b7004dac5`, re-verify at dispatch):
   - **Required, safety fences** (without the term an organization key reaches an unscreened worker): `runtime.sql` `ClaimRun`, both arms; `code_cross_check.sql` `CreateCodeCrossCheckChild` (checks the lead's worker; reads the child's mode parameter); `workerSupportsProvider` (`provider_claim.go`) gains a mode argument, and all its callers pass it: `claim_assembly.go`, `provider_claim.go`, `code_cross_check.go` (creation time: the mode comes from `resolved.ProviderSource.Operator`), `eval_grade_claim.go`, `hibernation_wake.go` (two sites), `health.go`.
   - **Required, placement:** `fn_placement_admitting_workers` (latest body in `00594_placement_claude_provider_checker_capability.sql`; called from `hibernation.sql` and `runtime.sql`) via a new M2 migration (`CREATE OR REPLACE FUNCTION` of its one signature; Down restores the 00594 body).
-  - **Required, M3:** `fn_eval_grade_protocol_admits(caps, engine, provider_bound)` (00571), wrapped by `fn_eval_grade_run_protocol_admits` (00572), receives only `model_provider_key_mode IS NOT NULL`; an M3 migration adds a mode argument, and the mode is passed through its full caller census: `eval_grading.sql` `GetClaimedEvalGrade`, `hibernation.sql` (7 sites), `hosted_workers.sql` (2 sites), and the `runtime.sql` claim (`ClaimRun`), count (`CountOnlineWorkersClaimableForRun`, `CountOnlineWorkersSatisfyingProvider`), placement-demand and saturation sites.
+  - **Required, M3:** M3 adds mode-aware overloads of `fn_eval_grade_protocol_admits` (00571) and `fn_eval_grade_run_protocol_admits` (00572). The overloads add the organization Codex eval capability rule while retaining the existing signatures for older API images. Pass the frozen mode in: `eval_grading.sql` `GetClaimedEvalGrade`, `hibernation.sql` (7 sites), `hosted_workers.sql` (2 sites), and the `runtime.sql` claim (`ClaimRun`), count (`CountOnlineWorkersClaimableForRun`, `CountOnlineWorkersSatisfyingProvider`), placement-demand and saturation sites.
   - **Kept consistent with the claim fence** (otherwise runs strand or workers leak): `CountOnlineWorkersClaimableForRun` and `ListSaturationQueuedRunsForEphemeral` (`runtime.sql`), `LockReapableEphemeralWorkers` and `DeleteLockedEphemeralWorkers` (`hosted_workers.sql`), `ListStaleHibernationWakes` (`hibernation.sql`), and `CountOnlineWorkersSatisfyingProvider` (`runtime.sql`), which provider-bound queued health calls (`health.go`) and which needs the mode so health names the missing capability.
 - **Advertising and rollout.** The worker advertises the capability under the Codex harness gate next to `codex_provider_v1` (`agent/src/worker.ts`), not in the `crossCheckSlots > 0` block where `codex_provider_checker_v1` sits, so slot-less workers still take organization-funded runs and judges. The API's capability vocabulary and order (`api/internal/capability/capability.go`) gain the constant, since `FilterProtocol` drops unknown names. API first: organization-funded Codex work waits until the worker pin rolls, and run health names the missing capability. Worker first: the capability is filtered until the API knows it, and takes effect when the upgraded worker refreshes its capability report on heartbeat after the API upgrade.
 - **Admin warning.** The existing `acknowledge_recipient_trust` warning is extended to Codex definitions and names D2's Codex-specific forwarding residual.
@@ -79,20 +79,23 @@ Unchanged and reused: custody (`00553`), grants (`00577`), the runs mode CHECK (
 
 ### R3. Codex evals (M3, after #4900)
 
-Reuse #4900's mode-aware design (candidate and reviewer freeze, trial admission in the admitting transaction, mode-aware `checkEvalProviderClaim`, reviewer pin mode, grader-input fence, rollback boundary) and widen its Claude-only terms to Codex: the candidate CHECK (new migration, NOT VALID then validate, Down guarded as #4900's), the Codex arms of `freezeCandidate` / `freezeReviewer` / `validateFrozenCredential`, `AdmitEvalTrial`'s operator arm engine term, and the Codex grade claim and input fence. Re-anchor every site after #4900 merges; no Codex-only twins of #4900 queries.
+Reuse #4900's mode-aware design for candidate and reviewer freeze, trial admission in the admitting transaction, `checkEvalProviderClaim`, reviewer pin mode and the grader-input fence. Admit Codex in the candidate CHECK (`NOT VALID`, followed by validation), in `freezeCandidate`, `freezeReviewer`, `validateFrozenCredential` and `AdmitEvalTrial`, and at the grade claim and input fence. A mixed-engine eval can bind a Codex organization provider independently as candidate, lead reviewer or cross reviewer.
+
+Require both `codex_provider_operator_v1` and `codex_provider_operator_eval_v1` on a worker claiming a Codex organization-funded trial or grade, in addition to the applicable provider and eval requirements. Before delivery the API rejects D38 numeric-only or JSON-structural keys for these claims. Admin save and Test stay available. Send `organization_output_guard_required: true` only for these trial and grade claims. The worker installs the guard before using the credential. Mode, custody ID and key revision stay server-only. See the [owner decisions](#decision-log).
 
 ### R4. Redaction, audit, docs
 
-- The custody id never leaves the server. Key material: the existing mode-blind protections apply unchanged (redaction of the supported key forms in run logs, usage, judge advice, checker verdicts and eval artifacts; the forge publication key scan before push). Tests pin key absence in those Codex lane outputs. The documented residual stays: content echoing the key into a private recovery archive is not scanned (`docs/providers.md`), and with an organization key its blast radius is the organization's spend authority; the forge publication scan is a separate protection, not a cover for it.
+- The custody ID stays on the server. The existing mode-blind protections apply to supported key forms in logs, usage, judge advice, checker verdicts and eval artifacts. The forge publication key scan remains in place. M3 adds a fail-closed output guard for organization-funded Codex eval claims, including worker logs and the API JSON sinks. Marked trial output stays in memory on the worker, with no spill or terminal replay. The documented residual stays: content echoing the key into a private recovery archive is not scanned (`docs/providers.md`), and with an organization key its blast radius is the organization's spend authority; the forge publication scan is a separate protection, not a cover for it.
 - `docs/providers.md`: organization-funded keys on both engines, the D1 lane list, D2 and D3, the D4 worker floor, admin steps. Stale "Claude only" wording is corrected in `ARCHITECTURE.md`, `docs/cross-check.md`, `web/src/components/Providers.tsx`, `web/src/lib/apiTypes.ts`, and the comments in `provider_source.go`, `provider_claim.go` (`frozenOperatorKey`) and `model_providers.sql`; the mock Codex source refusal (`web/src/mocks/mockApi/providers.ts`) moves in M2. ADR-4324 amended (or a new ADR if a seam changes). `specs/human.md` AI-synced. `task docs:sync`.
 
 ### R5. Migrations and rollback
 
 Each migration is additive with a guarded Down, and each milestone documents a stopped-API image-rollback procedure with exact read-only SQL, as #4900 does:
-- M1: drain or cancel affected work, stop the API, check the primary for Codex organization-funded definitions, and pin the older chart and image before restoring replicas. See the [stopped-API rollback procedure](../docs/providers.md#before-rolling-back-an-image-codex-organization-keys). M2 adds the placement-function migration and M3 the eval-grade protocol-function migration, each with a Down restoring the previous function bodies.
-- the check covers Codex operator definitions (M1 Down guard), nonterminal Codex runs with `model_provider_key_mode = 'operator_key'` and users whose Codex source selects a Codex operator definition (M2; on the older image they read `provider_missing`, fail-closed but confusing), and for M3 Codex `operator_key` eval candidates plus lead and `cross_binding` reviewer pins in `evals.grade_config`;
-- M3's Down locks `evals` then `eval_candidates` and refuses on a Codex operator candidate or a Codex operator reviewer pin, so a grader-only eval is caught.
-Draft numbers renumber at landing.
+- M1: drain or cancel affected work, stop the API, check the primary for Codex organization-funded definitions, and pin the older chart and image before restoring replicas. See the [stopped-API rollback procedure](../docs/providers.md#before-rolling-back-an-image-codex-organization-keys). M2 adds the placement-function migration with a Down restoring the previous body. M3 adds mode-aware grading protocol overloads, with a Down removing them and retaining the older signatures.
+- Past M3, the check blocks on a Codex `operator_key` eval candidate, lead reviewer or cross reviewer pin, and on nonterminal Codex organization-funded `eval_trial` and `eval_grade` runs. The three eval pin rows return the eval UUID in the appended fifth column, `eval_id`, and NULL in `run_id`. Both M3 Downs lock `evals` then `eval_candidates` and refuse on any of the three exact role matches. The stopped-API check also sees orphaned runs.
+- Past M2, the check also blocks on Codex organization-funded selections and the remaining nonterminal Codex organization-funded runs. Past M1, it also blocks on Codex organization-funded definitions, as does the M1 Down.
+
+Draft migration numbers renumber at landing.
 
 ## Out of scope
 
@@ -125,11 +128,44 @@ and red results on the planned guard mutations, including independent removal of
 recipient read fences. The recovered commits include tests for the claim and lane behavior, wire
 shape and web recipient controls. The local finish added the runtime documentation and exercised
 the documented rollback query on LiveDB. The intact query reported all expected blockers, and
-changing its run predicate to Claude failed the queued Codex run assertion. Full race and LiveDB
-sweeps are pending exact-head CI. Hosted owner acceptance is pending.
+changing its run predicate to Claude failed the queued Codex run assertion. M2 merged in #5085. Exact-head full race and LiveDB sweep results remain unverified in this record.
+Hosted owner acceptance is pending.
 
 ### M3: Codex evals on organization-funded providers
-R3. Acceptance: the D4 capability required for organization-funded Codex trial and grade claims; #4900's acceptance list with a Codex candidate and a Codex reviewer, plus the Codex/Claude mixed reviewer cases; the M3 Down refuses on a grader-only Codex operator eval (lead pin and `cross_binding` pin, separately); the documented rollback check reports each blocking case.
+R3. Acceptance includes both capabilities on organization-funded Codex trial and grade claims,
+D38 refusal with admin save and Test still available, the optional wire bit and its guarded sinks,
+and the memory-only marked trial path with committed-prefix settlement. Exercise #4900's acceptance
+list with a Codex candidate and Codex reviewers, including both mixed-engine reviewer orders. The
+M3 Downs must refuse on each exact match for a candidate, lead pin or cross pin, and the documented
+stopped-API check must report each case and surviving nonterminal eval runs.
+
+**M3 evidence (2026-12-10).** Focused PostgreSQL checks exercised the capability pair,
+claim-marker and D38 refusals, both mixed reviewer assignments, revocation before grader input,
+and grade report encoding. Both downgrade guards refused after a concurrent reviewer-pin write
+committed, and the documented rollback query identified the expected blockers. The affected Go
+packages passed with the race detector. The health comparison uses the same per-run eligibility
+query with only the eval screening capability supplied. Focused cases exercised both pairwise
+orders and preservation of the committed message prefix after wall expiry or worker loss,
+including a write whose HTTP reply was lost. A Node worker used an actual claim to exercise
+the result and usage fences through the PostgreSQL-backed API. The unsafe fixture reached
+neither route. Accepted bare and wrapped grades appeared in the public report with usage.
+The joined proof runs in the existing Node-enabled CI lane. Removing either final output fence
+in an isolated export failed the refusal assertion. A child process stopped during a delivery
+outage left no replayable segment on the guarded lane. The three per-user key-shape controls
+retained their segments and attempted replay.
+On the pre-M3 base, the new admission regression returned 404 for a granted Codex definition.
+Removing the marker, D38 refusal or SQL capability gate in isolated exports failed the
+corresponding claim and eligibility assertions. The required `task test:codex-m4` check failed in the same
+Docker prerequisite layer on the implementation and the base. Remaining in-run validation,
+exact-head PR CI and hosted owner acceptance are pending.
+
+The repair pass exercised the Codex trial and grader authority fences on PostgreSQL, including
+admission, progression, claim delivery and grader input. The contended trial reclaimed on the
+original worker at its original wall, with a separate started-trial refusal. The actual HTTP
+trial claim emitted the marker only for a Codex organization binding. Pairwise grade claims
+refused both D38 key shapes and admitted an eligible control. The lead-config reporter tests
+used a stub transport to check budget drops, truncation rows, drain completion and delivery
+failures. The separate worker client tests exercised screening of serialized lead-config bodies.
 
 ### Owner acceptance (outside the milestones)
 Hosted, on a real gateway fronting a local model: an admin creates and tests a Codex organization key; a granted user runs a Codex issue run, a Codex judge and a Codex checker on it; a revoke stops the next claim; an ungranted user sees nothing; restricted worker egress still reaches the gateway; after M3, a Codex organization-funded eval trial and grade, with a revoke before grader input refused at the input fence (`evalsvc/grade_result.go`).
@@ -163,3 +199,30 @@ Per CLAUDE.md "Run economy": API/web focused checks and LiveDB focused runs in-r
   distinguishes definitions that block rollback past M1 from selections and nonterminal runs that
   block rollback past M2. Hosted recipient access follows #4540 D31 even though M2 lifts the
   server-side grant-writer fence.
+
+- **M3 owner decisions (2026-12-10).**
+  - **Scope and worker floor.** Widen #4900's behavior to Codex candidates and both named reviewer
+    roles, including single and pairwise grades and mixed-engine reviewer pairs. Require
+    `codex_provider_operator_v1` and `codex_provider_operator_eval_v1` on the same worker in addition
+    to the standard eval and provider capabilities. Apply the same rule to claim, placement,
+    health, wake and reap. Per-user eval and Claude behavior stay in place.
+  - **Key shape and wire contract.** Apply the D38 numeric-only and JSON structural exclusions
+    at the organization-funded Codex eval claim boundary. Saving and admin Test remain available.
+    The optional top-level `organization_output_guard_required` bit is set to `true` for these
+    claims and omitted elsewhere. The worker installs the guard before using the credential.
+    The claim carries the existing provider payload, with key mode, custody ID and key revision
+    kept on the API side.
+  - **Failure and durability.** Screen the actual outbound payload and refuse output that
+    cannot be screened safely. Marked trials use memory-only buffering, with no message spill or
+    terminal journal. For a refusal or transport failure, retain the API's committed prefix,
+    including an accepted write with a lost reply. Unsaved output can be lost. Leave an ambiguous
+    artifact upload to API reconciliation. A trial that remains claimed settles as `wall_exceeded`
+    at expiry, or as infrastructure failure `worker_lost` if its worker goes stale or re-registers
+    before expiry. A trial released before delivery under the existing reclaim rule keeps the
+    original wall and is unaffected by its former worker's loss or re-registration.
+  - **Rollback and accepted boundaries.** In the stopped-API procedure, retain the existing
+    four columns and blocker names, and append UUID `eval_id` for the separate Codex candidate,
+    lead reviewer and cross reviewer cases. The older rows carry NULL `eval_id`, and the three
+    eval pin rows carry NULL `run_id`. Apply each milestone's rollback boundary to its own target.
+    The accepted Claude boundaries and Codex D2 and D3 risks stand. The hosted grant hold under
+    #4540 D31 stays in effect, including for Codex evals.

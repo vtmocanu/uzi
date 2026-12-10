@@ -26,17 +26,10 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
-// PRD #5028 M2 leaves eval creation closed for an organization-funded Codex definition: the readers a granted
-// recipient uses (GetVisibleProviderForUse, ListVisibleProviders) no longer carry a Claude-only engine term, but
-// Codex evals are a later milestone. These tests drive the real POST /api/evals through the real router and pin
-// the two seams M2 opened in evalsvc.freezeCandidate:
-//
-//   - a Codex candidate (explicit provider id, or the owner's selected Codex source) never reaches the
-//     organization arms, so a granted Codex organization definition answers the same opaque 404 as an unknown id
-//     and nothing is frozen;
-//   - a Claude candidate that names a granted Codex organization definition now reaches the organization arm
-//     (the base readers answered 404 there) and is refused 400 "provider and candidate harness differ" before
-//     anything is written.
+// PRD #5028 M3 exercises the real eval creation route. A Codex candidate can
+// freeze a granted organization definition by explicit ID or selected source.
+// Unknown and revoked IDs receive the same opaque 404. A granted definition
+// named by the other harness receives a mismatch before any binding is written.
 
 // codexEvalEndpoint is the one gateway destination the fixture's provider allowlist admits.
 const codexEvalEndpoint = "https://reviewer.example.test"
@@ -151,6 +144,8 @@ func newCodexEvalFx(t *testing.T) *codexEvalFx {
 		owner: owner, ownerToken: cliMintToken(t, pool, owner, "user"), repo: repo}
 }
 
+const codexEvalProviderRevision = 1
+
 // seedOrgDefinition inserts an organization-funded definition of engine with revision 1 at the fixture's
 // destination and an enabled sealed custody key, straight through SQL and the store, so no admin writer is under
 // test. It is removed with the test (selections first: a selected definition cannot be deleted).
@@ -160,7 +155,7 @@ func (fx *codexEvalFx) seedOrgDefinition(engine string) uuid.UUID {
 	ctx := context.Background()
 	id := uuid.New()
 	cliMustExec(t, fx.pool, `INSERT INTO model_providers (id, name, engine, current_revision, credential_mode, scope_owner_id)
-		VALUES ($1, $2, $3, 1, 'operator_key', $4)`, id, "eval-"+engine+"-org-"+id.String()[:8], engine, uuid.Nil)
+		VALUES ($1, $2, $3, $4, 'operator_key', $5)`, id, "eval-"+engine+"-org-"+id.String()[:8], engine, codexEvalProviderRevision, uuid.Nil)
 	t.Cleanup(func() {
 		bg := context.Background()
 		_, _ = fx.pool.Exec(bg, `UPDATE users SET claude_provider_id=NULL, claude_provider_scope_id=NULL WHERE claude_provider_id=$1`, id)
@@ -171,10 +166,10 @@ func (fx *codexEvalFx) seedOrgDefinition(engine string) uuid.UUID {
 	})
 	protocol, models := "anthropic_messages", `{"sonnet":{"model":"gateway-sonnet"},"haiku":{"model":"gateway-haiku"},"opus":{"model":"gateway-opus"}}`
 	if engine == "codex" {
-		protocol, models = "openai_responses", `{"default":{"model":"gateway-default"}}`
+		protocol, models = "openai_responses", `{"default":{"model":"gateway-default"},"gpt-6-sol":{"model":"gateway-default"}}`
 	}
 	if err := fx.q.InsertModelProviderRevision(ctx, store.InsertModelProviderRevisionParams{
-		ProviderID: id, Revision: 1, Protocol: protocol, BaseUrl: codexEvalEndpoint, AuthStyle: "bearer", ModelMap: []byte(models),
+		ProviderID: id, Revision: codexEvalProviderRevision, Protocol: protocol, BaseUrl: codexEvalEndpoint, AuthStyle: "bearer", ModelMap: []byte(models),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -241,9 +236,9 @@ func claudeProviderCand(label string, provider uuid.UUID) string {
 
 func codexCand(label, provider string) string {
 	if provider == "" {
-		return fmt.Sprintf(`{"label":%q,"harness":"codex","model":"gpt-5.3-codex","trials":1}`, label)
+		return fmt.Sprintf(`{"label":%q,"harness":"codex","model":"gpt-6-sol","trials":1}`, label)
 	}
-	return fmt.Sprintf(`{"label":%q,"harness":"codex","model":"gpt-5.3-codex","trials":1,"provider_id":%q}`, label, provider)
+	return fmt.Sprintf(`{"label":%q,"harness":"codex","model":"gpt-6-sol","trials":1,"provider_id":%q}`, label, provider)
 }
 
 const claudeEvalLead = `{"harness":"claude","model":"opus"}`
@@ -303,55 +298,67 @@ func (fx *codexEvalFx) assertNothingFrozen(name string, mark int) {
 	}
 }
 
-// TestCodexOperatorEvalCandidateStaysClosedLiveDB: a Codex eval candidate that is, or resolves to, a granted
-// Codex organization definition is refused with the 404 of an unknown id, byte for byte, whether it names the
-// definition or takes the owner's selected Codex source, for a named grant and for all-users. Nothing is frozen:
-// no eval and no candidate row, no insert statement, and no vendor credential taken instead, although the owner
-// has a usable Codex API key of their own. Two controls make the refusal mean something: the Claude lane is
-// admitted while the Codex selection names the definition, and the very same Codex candidate is admitted on the
-// owner's own key once the selection is cleared.
-func TestCodexOperatorEvalCandidateStaysClosedLiveDB(t *testing.T) {
+// A granted organization binding takes precedence over an otherwise usable
+// vendor key. Revoking the grant preserves the unknown-provider response.
+func TestCodexOperatorEvalCandidateLiveDB(t *testing.T) {
 	for _, mode := range []string{"namedGrant", "allUsers"} {
 		t.Run(mode, func(t *testing.T) {
 			fx := newCodexEvalFx(t)
 			definition := fx.seedOrgDefinition("codex")
+			ctx := context.Background()
+			key, err := fx.q.GetOperatorProviderKeyIdentity(ctx, definition)
+			if err != nil {
+				t.Fatalf("read seeded organization key identity: %v", err)
+			}
 			fx.grant(definition, mode)
 			fallback := fx.seedCodexVendorFallback()
-			mark := fx.trace.mark()
-
-			unknown := expectEvalNotFound(t, "a random Codex provider id", fx.post(codexCand("a", uuid.NewString()), claudeCand("b")))
-			if got := expectEvalNotFound(t, "the granted Codex definition named explicitly", fx.post(codexCand("a", definition.String()), claudeCand("b"))); got != unknown {
-				t.Errorf("the explicit granted Codex definition answered %q, want the body of an unknown id %q", got, unknown)
-			}
-
 			fx.selectCodexSource(definition)
-			if got := expectEvalNotFound(t, "the selected granted Codex definition", fx.post(codexCand("a", ""), claudeCand("b"))); got != unknown {
-				t.Errorf("the selected granted Codex definition answered %q, want the body of an unknown id %q", got, unknown)
-			}
-			// The same candidate in the second slot: the first (Claude) candidate is frozen, then the Codex one is refused,
-			// and the whole request is rolled back with it.
-			if got := expectEvalNotFound(t, "the selected granted Codex definition in slot b", fx.post(claudeCand("a"), codexCand("b", ""))); got != unknown {
-				t.Errorf("the selected granted Codex definition in slot b answered %q, want the body of an unknown id %q", got, unknown)
-			}
-			fx.assertNothingFrozen("after the refused Codex requests", mark)
 
-			// Control 1: the Codex selection does not touch the Claude lane.
-			claudeMark := fx.trace.mark()
-			claudeOnly := fx.admitted("two Claude candidates beside a Codex selection", fx.post(claudeCand("a"), claudeCand("b")))
-			if fx.trace.named(claudeMark, "CreateEval") != 1 {
-				t.Errorf("the admitted Claude request did not issue CreateEval once: the trace cannot see an eval insert")
+			for _, tc := range []struct {
+				name, a, b, label string
+			}{
+				{"explicit", codexCand("a", definition.String()), claudeCand("b"), "a"},
+				{"selected", codexCand("a", ""), claudeCand("b"), "a"},
+				{"selected in slot b", claudeCand("a"), codexCand("b", ""), "b"},
+			} {
+				draft := fx.admitted(tc.name, fx.post(tc.a, tc.b))
+				var keyID uuid.UUID
+				var keyRev int64
+				var revision int32
+				err := fx.pool.QueryRow(ctx, `SELECT provider_key_secret_id, provider_key_rev, provider_revision
+					FROM eval_candidates WHERE eval_id=$1 AND label=$2 AND harness='codex' AND provider_id=$3
+					  AND provider_key_mode='operator_key' AND vendor_secret_id IS NULL`,
+					draft, tc.label, definition).Scan(&keyID, &keyRev, &revision)
+				if err != nil {
+					t.Fatalf("%s: read frozen organization binding: %v", tc.name, err)
+				}
+				if keyID != key.ID || keyRev != key.KeyRev || revision != codexEvalProviderRevision {
+					t.Fatalf("%s: frozen binding = (%s, %d, %d), want (%s, %d, %d)",
+						tc.name, keyID, keyRev, revision, key.ID, key.KeyRev, codexEvalProviderRevision)
+				}
+				fx.deleteDraft(tc.name, draft)
 			}
+			claudeOnly := fx.admitted("Claude beside a Codex selection", fx.post(claudeCand("a"), claudeCand("b")))
 			fx.deleteDraft("Claude", claudeOnly)
 
-			// Control 2: with the selection cleared the same Codex candidate takes the owner's own key, so the 404 above
-			// was the organization definition's, not a missing credential.
-			fx.clearCodexSource()
-			codexDraft := fx.admitted("the Codex candidate on the owner's own key", fx.post(codexCand("a", ""), claudeCand("b")))
-			if n := countRowsPool(t, fx.pool, `SELECT count(*) FROM eval_candidates
-				WHERE eval_id=$1 AND label='a' AND harness='codex' AND provider_id IS NULL AND vendor_secret_id=$2`, codexDraft, fallback); n != 1 {
-				t.Errorf("the Codex candidate row is not frozen on the owner's own key: %d matching row(s)", n)
+			cliMustExec(t, fx.pool, `DELETE FROM model_provider_grants WHERE provider_id=$1`, definition)
+			cliMustExec(t, fx.pool, `UPDATE model_providers SET operator_all_users=false WHERE id=$1`, definition)
+			mark := fx.trace.mark()
+			unknown := expectEvalNotFound(t, "unknown Codex provider", fx.post(codexCand("a", uuid.NewString()), claudeCand("b")))
+			for _, source := range []string{definition.String(), ""} {
+				if got := expectEvalNotFound(t, "revoked Codex provider", fx.post(codexCand("a", source), claudeCand("b"))); got != unknown {
+					t.Fatal("revoked and unknown provider responses differ")
+				}
 			}
-			fx.deleteDraft("Codex", codexDraft)
+			fx.assertNothingFrozen("after revoked Codex requests", mark)
+
+			fx.clearCodexSource()
+			draft := fx.admitted("Codex on vendor key", fx.post(codexCand("a", ""), claudeCand("b")))
+			if n := countRowsPool(t, fx.pool, `SELECT count(*) FROM eval_candidates
+				WHERE eval_id=$1 AND label='a' AND harness='codex' AND provider_id IS NULL AND vendor_secret_id=$2`, draft, fallback); n != 1 {
+				t.Fatalf("vendor bindings = %d, want 1", n)
+			}
+			fx.deleteDraft("Codex", draft)
 		})
 	}
 }

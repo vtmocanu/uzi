@@ -19,8 +19,8 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// eval_operator_trial_claim_livedb_test.go is issue #4900's eval TRIAL claim of an organization-funded
-// (operator_key) Claude candidate against a real Postgres, through the actual claim path (Claim, assembly,
+// eval_operator_trial_claim_livedb_test.go is issue #4900's eval trial claim of an organization-funded
+// (operator_key) candidate, exercised on Claude and Codex against a real Postgres, through the actual claim path (Claim, assembly,
 // finisher, checkEvalProviderClaim). The oracles: the statement trace of the sealed-key read (one read per
 // open), the settlements the finisher hands the eval trial settler, and a loopback gateway stub that counts
 // the requests a worker could make with the delivered key (the test emulates the worker: a delivered payload
@@ -132,25 +132,35 @@ type opEvalClaim struct {
 
 func newOpEvalClaim(t *testing.T) *opEvalClaim {
 	t.Helper()
+	return newOpEvalClaimFor(t, harnessClaude)
+}
+
+func newOpEvalClaimFor(t *testing.T, engine string) *opEvalClaim {
+	t.Helper()
 	pf := newPCFix(t)
 	enableEvalClaim(pf)
 	// An organization-funded trial is claimable only by a worker that accepts a reclaim (issue #4900).
 	pf.env.exec(`UPDATE workers SET protocol_capabilities = array_append(protocol_capabilities, $2) WHERE id = $1`,
 		pf.workerID, capability.EvalTrialReclaimV1)
-	d := newOpDef(t, pf.env, pf.userID)
+	d := newOpDefFor(t, pf.env, pf.userID, engine)
+	model, decoyKind := "haiku", "anthropic_compatible_key"
+	if engine == harnessCodex {
+		model, decoyKind = "default", "openai_compatible_key"
+		addOrganizationEvalCaps(pf)
+	}
 	gw := newEvalGateway(t)
 	pf.env.exec(`UPDATE model_provider_revisions SET base_url = $2 WHERE provider_id = $1 AND revision = 1`, d.op, gw.base)
 	pf.svc.p.ProviderAllowedBaseURLs = []string{gw.base}
 	pf.svc.p.ProviderAllowLoopback = true
 	f := &opEvalClaim{pcFix: pf, d: d, gw: gw}
-	// The decoy is the fallback a wrong code path would find: the owner's own Claude provider key, filed
+	// The decoy is the fallback a wrong code path would find: the owner's own provider key, filed
 	// under the SAME id as the organization custody row and for the same definition.
 	pf.env.exec(`INSERT INTO user_secrets (id, user_id, kind, label, is_default, auto_eligible, ciphertext, sealed_with, provider_id, provider_scope_id)
-	    VALUES ($1, $2, 'anthropic_compatible_key', $3, false, false, decode('01','hex'), 'master', $4, '00000000-0000-0000-0000-000000000000'::uuid)`,
-		d.custody, pf.userID, "decoy-"+uuid.NewString(), d.op)
+	    VALUES ($1, $2, $5, $3, false, false, decode('01','hex'), 'master', $4, '00000000-0000-0000-0000-000000000000'::uuid)`,
+		d.custody, pf.userID, "decoy-"+uuid.NewString(), d.op, decoyKind)
 	d.grant()
 	f.trial = admitEvalCandidateForClaim(t, pf.cdFix, store.CreateEvalCandidateParams{
-		Label: "a", Harness: "claude", Model: "haiku", Effort: "medium", Trials: 1,
+		Label: "a", Harness: engine, Model: model, Effort: "medium", Trials: 1,
 		ProviderID: pgconv.UUID(d.op), ProviderRevision: pgtype.Int4{Int32: 1, Valid: true},
 		ProviderKeyMode: pgconv.TextOrNull(providerKeyModeOperator), ProviderKeySecretID: pgconv.UUID(d.custody),
 		ProviderKeyRev: pgtype.Int8{Int64: d.custRev, Valid: true},
@@ -288,8 +298,17 @@ func sinkOpens(trace *queryTrace) int {
 }
 
 func TestEvalOperatorTrialClaimLiveDB(t *testing.T) {
+	testEvalOperatorTrialClaim(t, harnessClaude)
+}
+
+func TestCodexOrganizationEvalTrialFencesLiveDB(t *testing.T) {
+	testEvalOperatorTrialClaim(t, harnessCodex)
+}
+
+func testEvalOperatorTrialClaim(t *testing.T, engine string) {
+	t.Helper()
 	t.Run("granted", func(t *testing.T) {
-		f := newOpEvalClaim(t)
+		f := newOpEvalClaimFor(t, engine)
 		payload, err := f.claim(t)
 		f.wantDelivered(t, payload, err)
 		if n := sinkReads(f.trace); n != 1 || sinkOpens(f.trace) != 1 {
@@ -309,7 +328,7 @@ func TestEvalOperatorTrialClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("revoked before the claim", func(t *testing.T) {
-		f := newOpEvalClaim(t)
+		f := newOpEvalClaimFor(t, engine)
 		other := f.otherGrantee(t)
 		f.d.revoke()
 		f.wantStillGranted(t, other)
@@ -325,9 +344,9 @@ func TestEvalOperatorTrialClaimLiveDB(t *testing.T) {
 	// opened (the hook asserts it holds the known plaintext), so the finisher's final fence is the only check left
 	// between the open and the delivery. A revoke at the end of the sealed-key statement would land before
 	// operatorkey.Open and prove nothing about that fence. The hook lives on the Service the claim uses (f.svc);
-	// the statement trace f.trace was bound to it by newOpEvalClaim.
+	// the statement trace f.trace was bound to it by newOpEvalClaimFor.
 	t.Run("revoked after the open", func(t *testing.T) {
-		f := newOpEvalClaim(t)
+		f := newOpEvalClaimFor(t, engine)
 		other := f.otherGrantee(t)
 		revoked := 0
 		f.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, _ store.Run, assembled *ClaimPayload, assemblyErr error) {
@@ -354,7 +373,7 @@ func TestEvalOperatorTrialClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("key rotated between the identity check and the custody read", func(t *testing.T) {
-		f := newOpEvalClaim(t)
+		f := newOpEvalClaimFor(t, engine)
 		rotated := 0
 		f.svc.operatorGrantCheckHook = func(context.Context) { rotated++; f.d.replaceKey() }
 		payload, err := f.claim(t)
@@ -370,7 +389,7 @@ func TestEvalOperatorTrialClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("key rotated before the claim", func(t *testing.T) {
-		f := newOpEvalClaim(t)
+		f := newOpEvalClaimFor(t, engine)
 		f.d.replaceKey()
 		payload, err := f.claim(t)
 		f.wantRefused(t, payload, err, "provider_binding_stale")
@@ -381,7 +400,7 @@ func TestEvalOperatorTrialClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("destination removed from the allowlist", func(t *testing.T) {
-		f := newOpEvalClaim(t)
+		f := newOpEvalClaimFor(t, engine)
 		f.svc.p.ProviderAllowedBaseURLs = []string{pvBase}
 		payload, err := f.claim(t)
 		f.wantRefused(t, payload, err, "provider_destination_not_allowed")
@@ -392,7 +411,7 @@ func TestEvalOperatorTrialClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("retired and granted", func(t *testing.T) {
-		f := newOpEvalClaim(t)
+		f := newOpEvalClaimFor(t, engine)
 		f.retire()
 		payload, err := f.claim(t)
 		f.wantRefused(t, payload, err, EvalConfigurationInvalidated)
@@ -404,7 +423,7 @@ func TestEvalOperatorTrialClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("revoked and retired", func(t *testing.T) {
-		f := newOpEvalClaim(t)
+		f := newOpEvalClaimFor(t, engine)
 		other := f.otherGrantee(t)
 		f.d.revoke()
 		f.retire()
@@ -419,7 +438,7 @@ func TestEvalOperatorTrialClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("edit held briefly", func(t *testing.T) {
-		f := newOpEvalClaim(t)
+		f := newOpEvalClaimFor(t, engine)
 		release := f.d.holdEdit()
 		defer release()
 		refused := 0
@@ -461,7 +480,7 @@ func TestEvalOperatorTrialClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("edit held past the budget", func(t *testing.T) {
-		f := newOpEvalClaim(t)
+		f := newOpEvalClaimFor(t, engine)
 		release := f.d.holdEdit()
 		defer release()
 		defer func(d time.Duration) { finishRunClaimRetryDelay = d }(finishRunClaimRetryDelay)

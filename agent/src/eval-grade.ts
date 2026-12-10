@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { currentEvalOutputGuard, EvalOutputGuardError, validateEvalOutputGuard, withEvalOutputGuard } from "./eval-output-guard.js";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import type { WorkerClient } from "./client.js";
@@ -11,7 +13,7 @@ import { resolveCodexProviderModelSlot } from "./provider-binding.js";
 import type { SdkQueryFn } from "./sdk-executor.js";
 import { makeTextRedactor, redactStrings } from "./redact.js";
 import type { GitCache } from "./git.js";
-import type { Logger } from "./log.js";
+import { guardedClaimLog, type Logger } from "./log.js";
 import { EVAL_GRADE_RESULT_LIMIT, EVAL_PAIRWISE_BRIEF, InvalidEvalGradeResult, validatePairwiseResult, type EvalGradeClaim } from "./eval-grade-contract.js";
 import { EvalGradeArtifactMismatch, reconstructEvalGradeTree } from "./eval-grade-tree.js";
 import { RunResidueBlockedError, assertResidueQuarantineOpen, latchResidueQuarantine } from "./residue-quarantine.js";
@@ -53,6 +55,32 @@ interface EvalGradeOptions {
 
 /** Execute one grade and post one generation-fenced result. Dispatch and terminal state belong to the caller. */
 export async function runEvalGrade(claim: EvalGradeClaim, options: EvalGradeOptions): Promise<void> {
+  const provider = validateEvalOutputGuard(claim);
+  if (provider === undefined) return executeGrade(claim, options);
+  claim = { ...claim, secrets: { ...claim.secrets, provider } };
+  return withEvalOutputGuard(claim, provider.credential, async () => {
+    const guard = currentEvalOutputGuard(claim.run_id)!;
+    let log: Logger;
+    try {
+      log = guardedClaimLog(options.log, { forms: guard.forms, onRefusal: () => { guard.markRefused(); } });
+    } catch {
+      throw new EvalOutputGuardError("eval_output_guard_setup");
+    }
+    try {
+      const codex: EvalGradeOptions["codex"] = {
+        runGrade: (claim, prompt, checkout, home, signal, postUsage, cleanup, observeModel) =>
+          options.codex.runGrade(claim, prompt, checkout, home, signal, postUsage, cleanup, observeModel, log),
+      };
+      await executeGrade(claim, { ...options, codex, log, postUsage: AsyncLocalStorage.bind(options.postUsage) });
+    } catch (error) {
+      guard.check();
+      if (error instanceof EvalOutputGuardError) throw error;
+      throw new Error("eval_grade_stopped");
+    }
+  });
+}
+
+async function executeGrade(claim: EvalGradeClaim, options: EvalGradeOptions): Promise<void> {
   const generation = claim.claim_generation;
   const repoUrl = claim.repo?.clone_url;
   const mode = claim.eval_grade?.mode;
@@ -198,7 +226,9 @@ async function compareVerifiedPair(claim: EvalGradeClaim, options: EvalGradeOpti
     const capability = grade.codex_capability;
     const authMode = grade.codex_auth_mode;
     let binding;
-    let buildHarness = buildCodex;
+    let buildHarness = currentEvalOutputGuard(claim.run_id)
+      ? (params: Parameters<CodexAdviceHarnessFactory>[0]) => buildCodex({ ...params, log: options.log })
+      : buildCodex;
     if (provider?.engine === "codex") {
       if (capability || authMode) throw new Error("mixed eval grade authority");
       binding = createCodexProviderExecutionAuthority(provider);

@@ -268,7 +268,7 @@ func rereadClaimedGrade(ctx context.Context, q *store.Queries, params store.GetC
 // included, is returned unchanged for the caller's bounded whole-transaction retry.
 func (s *Service) recheckOperatorGradeProviderInput(ctx context.Context, q *store.Queries, params store.GetClaimedEvalGradeParams,
 	grade store.GetClaimedEvalGradeRow, run store.Run, frozenCustodyID uuid.UUID, frozenKeyRev int64) error {
-	if run.Harness != providers.EngineClaude || !run.ModelProviderID.Valid || !run.ModelProviderRevision.Valid {
+	if (run.Harness != providers.EngineClaude && run.Harness != providers.EngineCodex) || !run.ModelProviderID.Valid || !run.ModelProviderRevision.Valid {
 		return ErrCredentialUnavailable
 	}
 	providerID := uuid.UUID(run.ModelProviderID.Bytes)

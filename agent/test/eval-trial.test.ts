@@ -1,20 +1,25 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { describe, test, type TestContext } from "node:test";
 import { WorkerClient } from "../src/client.js";
+import { CodexBoundaryError } from "../src/codex/safety.js";
+import { runEvalGrade } from "../src/eval-grade.js";
 import { evalBaseRefusalText, type EvalBaseRefusal } from "../src/eval-base-bounds.js";
-import { EVAL_ARTIFACT_LIMIT, EvalTrialError, evalPublicationScanProof, validateEvalClaim } from "../src/eval-trial.js";
+import { EVAL_ARTIFACT_LIMIT, EvalArtifactUploadUnknownError, EvalTrialError, evalPublicationScanProof, validateEvalClaim } from "../src/eval-trial.js";
+import { Outbox } from "../src/outbox.js";
 import { LeadConfigReporter } from "../src/lead-config-report.js";
 import { LimitReachedError } from "../src/limit.js";
 import { GitCache, RecoveryDeadlineExhaustedError, gitBasicCredential, gitEnv } from "../src/git.js";
-import type { ClaimResponse } from "../src/protocol.js";
+import type { ClaimResponse, LeadConfigReportBody } from "../src/protocol.js";
 import { deriveCloneKey } from "../src/run-kind.js";
 import { makeFixture } from "./fixture-repo.js";
 import { noProofReseed, nullLogger } from "./helpers.js";
-import { api, fakeGitlab, fx, git, gitlabClaim, installHarness, restartGitCache, runner } from "./runner-harness.js";
+import { codexRig, FakeCodexExecutor } from "./runner-codex-sinks-fixture.js";
+import { api, client, fakeGitlab, fx, git, gitlabClaim, installHarness, restartGitCache, runner, runnerWith } from "./runner-harness.js";
 
 const runId = "b7659d3e-4f0b-4bd7-b0f3-d881ccf82d3b";
 const hasGitleaks = fs.existsSync("/usr/local/bin/gitleaks");
@@ -431,7 +436,9 @@ describe("eval worker delivery", () => {
   let refuseMessages = false;
   let observeArtifactUpload: (() => void) | undefined;
   let onArtifactRequest: (() => void) | undefined;
+  let artifactResponse: (() => Response | Promise<Response>) | undefined;
   let leadConfigResponse: ((call: Request) => Promise<Response>) | undefined;
+  let usageResponse: ((call: Request) => Promise<Response>) | undefined;
   let stateGate: ((call: Request) => Promise<void>) | undefined;
   installHarness({
     fetch: async (url, init) => {
@@ -439,14 +446,20 @@ describe("eval worker delivery", () => {
       requests.push(call);
       const path = new URL(call.url).pathname;
       if (path.endsWith("/lead-config") && leadConfigResponse) return leadConfigResponse(call);
+      if (path.endsWith("/usage") && usageResponse) return usageResponse(call);
       if (path.endsWith("/eval-artifact")) {
         onArtifactRequest?.();
         observeArtifactUpload?.();
-        return new Response(null, { status: 204 });
+        return artifactResponse?.() ?? new Response(null, { status: 204 });
       }
       if (refuseMessages && path.endsWith("/messages")) return new Response(null, { status: 503 });
       if (stateGate && path.endsWith("/state")) await stateGate(call.clone());
-      return fetch(url, init);
+      const reply = await fetch(url, init);
+      if (path.endsWith("/messages") && reply.status === 200) {
+        await reply.body?.cancel();
+        return new Response(null, { status: 204 });
+      }
+      return reply;
     },
   });
   const trialClaim = (base: string, deadlineMs = 45_000) => gitlabClaim(1, {
@@ -491,6 +504,279 @@ describe("eval worker delivery", () => {
     const failedAt = wire.findIndex(entry => entry.path.endsWith("/state") && entry.body.includes('"status":"failed"'));
     assert.ok(statusAt >= 0 && failedAt > statusAt, `status line at ${statusAt}, failed report at ${failedAt}`);
   };
+
+  const markedTrial = (base: string, credential: string): ClaimResponse => {
+    const claim = trialClaim(base);
+    return { ...claim, organization_output_guard_required: true,
+      secrets: { ...claim.secrets, provider: { engine: "codex", provider_id: "fixture", revision: 1,
+        base_url: "https://gateway.invalid", protocol: "openai_responses", auth_style: "bearer",
+        credential, model_map: { default: { model: "fixture-model" } } } } };
+  };
+
+  test("marked trial refuses D38 before executor construction or state reporting", async () => {
+    const before = requests.length;
+    const claim = markedTrial(inspectGit(fx.originPath, "rev-parse", "HEAD"), "d38-refuses:shape");
+    const trial = runnerWith(() => assert.fail("unexpected executor construction"), fakeGitlab().gitlab);
+    await assert.rejects(trial.execute(claim), /eval_output_guard_key_shape/);
+    assert.equal(requests.length, before);
+  });
+
+  test("marked eval guard installation failure stops both entry points before any claim output or model use", async t => {
+    const key = "guard-installation-fixture";
+    const claim = markedTrial(inspectGit(fx.originPath, "rev-parse", "HEAD"), key);
+    const start = requests.length;
+    const run = AsyncLocalStorage.prototype.run;
+    t.mock.method(AsyncLocalStorage.prototype, "run", function (this: AsyncLocalStorage<unknown>,
+      value: unknown, action: (...args: unknown[]) => unknown, ...args: unknown[]) {
+      if (value?.constructor.name === "EvalOutputGuard") throw new Error(key);
+      return run.call(this, value, action, ...args);
+    });
+    const unexpected = () => assert.fail("claim proceeded after guard setup failed");
+    await assert.rejects(runnerWith(unexpected, fakeGitlab().gitlab).execute(claim), { message: "eval_output_guard_setup" });
+    await assert.rejects(runEvalGrade({
+      ...claim, kind: "eval_grade", eval_trial: undefined,
+      eval_grade: { harness: "codex", mode: "single", wall_deadline_at: claim.eval_trial!.wall_deadline_at },
+    }, {
+      client: { fetchEvalGradeInput: unexpected, postEvalGradeResult: unexpected },
+      git, log: nullLogger(), homeRoot: fx.dataDir, deadline: Date.now() + 10_000,
+      signal: new AbortController().signal, claude: { runGrade: unexpected }, codex: { runGrade: unexpected },
+      postUsage: unexpected,
+    }), { message: "eval_output_guard_setup" });
+    assert.equal(requests.length, start);
+  });
+
+  test("marked trial withholds running and failure state when the key is fixed protocol text", async () => {
+    const start = requests.length;
+    const claim = markedTrial(inspectGit(fx.originPath, "rev-parse", "HEAD"), "claim_generation");
+    let turns = 0;
+    const trial = runner({ async run(ctx) {
+      turns++;
+      return { branch: ctx.branch };
+    } }, fakeGitlab().gitlab);
+    await assert.rejects(trial.execute(claim), { message: "eval_output_guard_refused" });
+    assert.equal(turns, 0);
+    assert.ok(requests.slice(start).every(call => !call.url.endsWith("/state") && !call.url.endsWith("/eval-artifact")));
+  });
+
+  test("marked trial withholds a Go-reconstructed key in the plan state", async () => {
+    requests.length = 0;
+    const claim = markedTrial(inspectGit(fx.originPath, "rev-parse", "HEAD"), "u0026plan-fixture-suffix");
+    let turns = 0;
+    const trial = runner({ async run(ctx) {
+      turns++;
+      await ctx.gatePlan!("Plan with &plan-fixture-suffix evidence", [], async () => {});
+      return { branch: ctx.branch };
+    } }, fakeGitlab().gitlab);
+    await assert.rejects(trial.execute(claim), /eval_output_guard_refused/);
+    assert.equal(turns, 1);
+    const states = await Promise.all(requests.filter(call => call.url.endsWith("/state")).map(async call => await call.json() as { status?: string; plan_md?: string }));
+    assert.ok(states.some(state => state.status === "running"));
+    assert.ok(states.every(state => state.plan_md === undefined && state.status !== "failed"));
+    assert.ok(requests.every(call => !call.url.endsWith("/eval-artifact")));
+  });
+
+  test("marked trial never spills buffered messages or a terminal state during an outage", async t => {
+    requests.length = 0;
+    refuseMessages = true;
+    t.after(() => { refuseMessages = false; });
+    const claim = markedTrial(inspectGit(fx.originPath, "rev-parse", "HEAD"), "outbox-trial-fixture");
+    const outbox = new Outbox({
+      root: path.join(fx.dataDir, "outbox"), log: nullLogger(), runMaxBytes: 64 * 1024 * 1024,
+      maxBytes: 512 * 1024 * 1024, retentionMs: 86_400_000,
+    });
+    await outbox.init();
+    const spill = t.mock.method(outbox, "markSpillUnclean");
+    const trial = runner({ async run(ctx) {
+      ctx.emit({ kind: "status", agent: "lead", payload: { text: "buffered frame" } });
+      fs.writeFileSync(path.join(ctx.worktreePath, "eval-changed.txt"), "trial work\n");
+      return { branch: ctx.branch };
+    } }, fakeGitlab().gitlab, undefined, { outbox, transientTripMs: 0 });
+    await trial.execute(claim);
+    assert.ok(requests.some(call => call.url.endsWith("/messages")));
+    assert.ok(requests.every(call => !call.url.endsWith("/eval-artifact")));
+    assert.equal(spill.mock.callCount(), 0);
+    assert.equal(outbox.hasUndrainedMessages(claim.run_id), false);
+    assert.equal(outbox.hasPendingTerminal(claim.run_id, 1), false);
+  });
+
+  for (const guardRefusal of [false, true]) test(`marked trial leaves an unknown artifact upload outcome to reconciliation (guard refusal: ${guardRefusal})`, async t => {
+    requests.length = 0;
+    const claim = markedTrial(inspectGit(fx.originPath, "rev-parse", "HEAD"), "u0026artifact-upload-fixture");
+    let attempts = 0;
+    artifactResponse = async () => {
+      if (++attempts === 1) {
+        if (guardRefusal) await assert.rejects(client.postUsage(claim.run_id, {
+          messages: [], legs: [{ leg_id: "&artifact-upload-fixture" }],
+        }, 1), /eval_output_guard_refused/);
+        throw new Error("fixture response lost");
+      }
+      return new Response(null, { status: 409 });
+    };
+    t.after(() => { artifactResponse = undefined; });
+    const trial = runner({ async run(ctx) {
+      fs.writeFileSync(path.join(ctx.worktreePath, "eval-changed.txt"), "trial work\n");
+      return { branch: ctx.branch };
+    } }, fakeGitlab().gitlab);
+    await assert.rejects(trial.execute(claim), guardRefusal ? /eval_output_guard_refused/ : /eval_artifact_upload_unknown/);
+    assert.equal(attempts, guardRefusal ? 1 : 2);
+    assert.ok(requests.every(call => !call.url.endsWith("/usage")));
+    const states = await Promise.all(requests.filter(call => call.url.endsWith("/state")).map(async call => await call.json() as { status?: string; plan_md?: string }));
+    assert.ok(states.some(state => state.status === "running"));
+    assert.ok(states.every(state => state.status !== "failed"));
+  });
+
+  for (const acknowledged of [false, true]) test(`marked trial never replaces the upload outcome after boundary cleanup (acknowledged: ${acknowledged})`, async t => {
+    requests.length = 0;
+    const claim = markedTrial(inspectGit(fx.originPath, "rev-parse", "HEAD"), "wrapped-upload-fixture");
+    const provider = claim.secrets.provider;
+    assert.equal(provider?.engine, "codex");
+    const rig = codexRig({ provider });
+    const withBoundary = rig.safety.withBoundary.bind(rig.safety);
+    let wrapped: unknown;
+    t.mock.method(rig.safety, "withBoundary", async (...args: Parameters<typeof withBoundary>) => {
+      try {
+        return await withBoundary(...args);
+      } catch (error) {
+        wrapped = error;
+        throw error;
+      }
+    });
+    let attempts = 0;
+    let statesBeforeUpload = 0;
+    const stateRequests = () => requests.filter(call => new URL(call.url).pathname.endsWith("/state"));
+    artifactResponse = () => {
+      if (++attempts === 1) {
+        statesBeforeUpload = stateRequests().length;
+        if (!acknowledged) throw new Error("fixture response lost");
+      }
+      rig.registry.poison({ category: "unknown", message: "fixture cleanup could not be verified" });
+      return new Response(null, { status: acknowledged ? 200 : 409 });
+    };
+    t.after(() => { artifactResponse = undefined; });
+    const executor = new FakeCodexExecutor(rig.safety, async ctx => {
+      fs.writeFileSync(path.join(ctx.worktreePath, "eval-changed.txt"), "trial work\n");
+      return { branch: ctx.branch };
+    }, rig.settle, rig.capture);
+    const error = await runner(executor, fakeGitlab().gitlab).execute(claim).catch((error: unknown) => error);
+    assert.equal(attempts, acknowledged ? 1 : 2);
+    assert.ok(wrapped instanceof CodexBoundaryError);
+    assert.ok(statesBeforeUpload > 0, "positive control: the worker reported running");
+    assert.equal(stateRequests().length, statesBeforeUpload, "no replacement state after upload");
+    if (acknowledged) {
+      assert.equal(wrapped.actionError, undefined);
+      assert.equal(error, undefined);
+    } else {
+      assert.equal(wrapped.stage, "action");
+      assert.ok(wrapped.actionError instanceof EvalArtifactUploadUnknownError);
+      assert.equal(error, wrapped.actionError);
+    }
+  });
+
+  for (const delayed of ["lead-config", "usage", "lead-config 409"] as const) {
+    test(`marked trial gates upload on implement lead-config and usage ACKs (held ${delayed})`, async t => {
+      requests.length = 0;
+      const claim = markedTrial(inspectGit(fx.originPath, "rev-parse", "HEAD"), "lead-config-trial-fixture");
+      claim.config = { ...claim.config, default_effort_source: "run_override", default_model: "gpt-6-sol" };
+      const events: string[] = [];
+      const rows: LeadConfigReportBody[] = [];
+      const refusal = delayed === "lead-config 409";
+      const provider = claim.secrets.provider;
+      assert.equal(provider?.engine, "codex");
+      const rig = refusal ? codexRig({ provider }) : undefined;
+      let atFinalDrain = Promise.resolve();
+      if (rig) {
+        let entered!: () => void;
+        atFinalDrain = new Promise<void>(resolve => { entered = resolve; });
+        const awaitPending = LeadConfigReporter.prototype.awaitPending;
+        t.mock.method(LeadConfigReporter.prototype, "awaitPending", async function (this: LeadConfigReporter, signal: AbortSignal) {
+          entered();
+          return awaitPending.call(this, signal);
+        });
+      }
+      let received!: () => void;
+      const atHold = new Promise<void>(resolve => { received = resolve; });
+      let otherAccepted!: () => void;
+      const otherAck = new Promise<void>(resolve => { otherAccepted = resolve; });
+      let release!: () => void;
+      const hold = new Promise<void>(resolve => { release = resolve; });
+      leadConfigResponse = async call => {
+        const row = await call.json() as LeadConfigReportBody;
+        rows.push(row);
+        if (row.phase === "plan") return Response.json({ reason: "claim_not_current" }, { status: 409 });
+        if (row.observed_model === null) {
+          events.push("implement request ACK");
+          return new Response(null, { status: 204 });
+        }
+        if (delayed !== "usage") {
+          received();
+          await hold;
+        }
+        events.push(refusal ? "implement observation 409" : "implement observation ACK");
+        rig?.registry.poison({ category: "unknown", message: "fixture cleanup could not be verified" });
+        if (delayed === "usage") otherAccepted();
+        return refusal ? Response.json({ reason: "claim_not_current" }, { status: 409 }) : new Response(null, { status: 204 });
+      };
+      usageResponse = async call => {
+        const body = await call.json() as { messages: Array<{ message_id: string }> };
+        assert.deepEqual(body.messages.map(message => message.message_id), ["fixture-usage"]);
+        if (delayed === "usage") {
+          received();
+          await hold;
+        }
+        events.push("usage ACK");
+        if (delayed !== "usage") otherAccepted();
+        return new Response(null, { status: 204 });
+      };
+      onArtifactRequest = () => { events.push("artifact upload"); };
+      t.after(() => { leadConfigResponse = undefined; usageResponse = undefined; onArtifactRequest = undefined; });
+      const execute: FakeCodexExecutor["run"] = async ctx => {
+        const request = {
+          model: "gpt-6-sol", modelSource: "run_override", effortMode: "runtime_default", effortSource: "builtin",
+        } as const;
+        const plan = await ctx.leadConfig!.enterPhase("plan", request);
+        ctx.leadConfig!.observe(plan, {
+          model: "fixture-plan-model", modelEvidence: "codex_thread_response", effort: null, effortEvidence: null,
+        });
+        const implement = await ctx.leadConfig!.enterPhase("implement", request);
+        ctx.leadConfig!.observe(implement, {
+          model: "fixture-implement-model", modelEvidence: "codex_thread_response", effort: null, effortEvidence: null,
+        });
+        const leg = ctx.usage!.startLeg();
+        leg.observeAssistant({ message: { id: "fixture-usage", model: "fixture-implement-model", usage: { input_tokens: 3 } } });
+        leg.close();
+        fs.writeFileSync(path.join(ctx.worktreePath, "eval-changed.txt"), "trial work\n");
+        return { branch: ctx.branch };
+      };
+      const executor = rig ? new FakeCodexExecutor(rig.safety, execute, rig.settle, rig.capture) : { run: execute };
+      const run = runner(executor, fakeGitlab().gitlab).execute(claim).catch((error: unknown) => error);
+      let result: unknown;
+      try {
+        await Promise.race([
+          Promise.all([atHold, otherAck, atFinalDrain]),
+          run.then(() => assert.fail(`trial settled before the ACK gates (rows: ${rows.map(row => row.phase).join(", ")})`)),
+        ]);
+        assert.ok(!events.includes("artifact upload"), "no upload while either ACK is held");
+      } finally {
+        release();
+        result = await run;
+      }
+      assert.deepEqual(rows.map(row => [row.phase, row.claim_generation, row.observed_model]), [
+        ["implement", 1, null], ["implement", 1, "fixture-implement-model"],
+      ]);
+      if (refusal) {
+        assert.match(String(result), /eval_output_guard_lead_config/);
+        assert.deepEqual(events, ["implement request ACK", "usage ACK", "implement observation 409"]);
+      } else {
+        assert.equal(result, undefined);
+        assert.deepEqual(events, delayed === "usage"
+          ? ["implement request ACK", "implement observation ACK", "usage ACK", "artifact upload"]
+          : ["implement request ACK", "usage ACK", "implement observation ACK", "artifact upload"]);
+      }
+      const states = api.states.filter(state => state.runId === claim.run_id).map(state => state.body.status);
+      assert.ok(states.includes("running"));
+      assert.ok(states.every(status => status === undefined || status === "running"));
+    });
+  }
 
   const traceGit = async (run: () => Promise<void>): Promise<string[][]> => {
     const trace = path.join(fx.dataDir, "eval-git-trace.jsonl");

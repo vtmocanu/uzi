@@ -293,6 +293,8 @@ WHERE w.ephemeral
 --       Issue #4900: the same holds for a registered worker missing eval_trial_reclaim_v1 whose
 --       queued eval trial is organization-funded (operator_key) and either never claimed or
 --       an undelivered release (generation >= 1, claim not released, never started).
+--       PRD #5028 M3 applies the same reap rule to a Codex organization-funded trial whose
+--       worker lacks the Codex provider and operator eval capability set.
 --       The busy guard makes the generation >= 1 sub-arm unreachable for the releasing worker (its
 --       released run keeps it bound and busy), so the wall sweep owns that case; the arm stays.
 --       The busy and custody guards still apply, and unregistered workers keep
@@ -370,10 +372,11 @@ WHERE w.ephemeral
                       AND r.status = 'queued'
                       AND r.claim_generation = 0))
       OR (w.last_heartbeat_at IS NOT NULL
-          AND NOT ('eval_trial_reclaim_v1' = ANY(w.protocol_capabilities))
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
                       AND r.kind = 'eval_trial'
                       AND r.model_provider_key_mode = 'operator_key'
+                      AND (NOT ('eval_trial_reclaim_v1' = ANY(w.protocol_capabilities))
+                           OR NOT fn_codex_operator_eval_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode))
                       AND r.status = 'queued'
                       AND (r.claim_generation = 0
                            OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL
@@ -381,7 +384,7 @@ WHERE w.ephemeral
       OR (w.last_heartbeat_at IS NOT NULL
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
                       AND r.kind = 'eval_grade'
-                      AND NOT fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
+                      AND NOT fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.model_provider_key_mode, r.id)
                       AND r.status = 'queued'
                       AND r.claim_generation = 0))
       OR (w.online_since IS NOT NULL
@@ -463,10 +466,11 @@ WHERE w.id = ANY(@ids::uuid[])
                       AND r.status = 'queued'
                       AND r.claim_generation = 0))
       OR (w.last_heartbeat_at IS NOT NULL
-          AND NOT ('eval_trial_reclaim_v1' = ANY(w.protocol_capabilities))
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
                       AND r.kind = 'eval_trial'
                       AND r.model_provider_key_mode = 'operator_key'
+                      AND (NOT ('eval_trial_reclaim_v1' = ANY(w.protocol_capabilities))
+                           OR NOT fn_codex_operator_eval_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode))
                       AND r.status = 'queued'
                       AND (r.claim_generation = 0
                            OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL
@@ -474,7 +478,7 @@ WHERE w.id = ANY(@ids::uuid[])
       OR (w.last_heartbeat_at IS NOT NULL
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
                       AND r.kind = 'eval_grade'
-                      AND NOT fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
+                      AND NOT fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.model_provider_key_mode, r.id)
                       AND r.status = 'queued'
                       AND r.claim_generation = 0))
       OR (w.online_since IS NOT NULL

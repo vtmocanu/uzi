@@ -1794,9 +1794,11 @@ WITH checker_template_pins AS MATERIALIZED (
       )
       -- Eval trials require a worker that implements forge-silent delivery.
       -- This protocol fence is independent of the ordinary capability override.
-      AND (r.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY($29::text[]) AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY($29::text[])) AND (r.claim_generation = 0 OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL AND r.first_started_at IS NULL AND r.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY($29::text[])))))
+      AND (r.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY($29::text[])
+           AND fn_codex_operator_eval_protocol_admits($29::text[], r.harness, r.model_provider_key_mode)
+           AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY($29::text[])) AND (r.claim_generation = 0 OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL AND r.first_started_at IS NULL AND r.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY($29::text[])))))
       AND (r.kind <> 'eval_grade' OR (
-          r.claim_generation = 0 AND fn_eval_grade_run_protocol_admits($29::text[], r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
+          r.claim_generation = 0 AND fn_eval_grade_run_protocol_admits($29::text[], r.harness, r.model_provider_key_mode IS NOT NULL, r.model_provider_key_mode, r.id)
           AND EXISTS (SELECT 1 FROM eval_gradings eg WHERE eg.run_id = r.id
                       AND eg.finished_at IS NULL AND eg.deadline_at > clock_timestamp())
       ))
@@ -2053,8 +2055,10 @@ WITH checker_template_pins AS MATERIALIZED (
            OR 'cross_check_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(p.protocol_capabilities))
-      AND (r.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY(p.protocol_capabilities) AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY(p.protocol_capabilities)) AND (r.claim_generation = 0 OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL AND r.first_started_at IS NULL AND r.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY(p.protocol_capabilities)))))
-      AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(p.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
+      AND (r.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY(p.protocol_capabilities)
+           AND fn_codex_operator_eval_protocol_admits(p.protocol_capabilities, r.harness, r.model_provider_key_mode)
+           AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY(p.protocol_capabilities)) AND (r.claim_generation = 0 OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL AND r.first_started_at IS NULL AND r.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY(p.protocol_capabilities)))))
+      AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(p.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.model_provider_key_mode, r.id))
       AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
            OR 'cross_check_semantic_plan_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -3352,8 +3356,14 @@ WITH checker_template_pins AS MATERIALIZED (
         SELECT r.user_id FROM runs r
         WHERE r.id = $1 AND r.kind = 'cross_check' AND r.harness = 'codex'
     ) owners
+), admissible_eval_grade AS MATERIALIZED (
+    SELECT r.id FROM runs r
+    JOIN eval_gradings eg ON eg.run_id = r.id
+    WHERE r.id = $1 AND r.kind = 'eval_grade' AND r.claim_generation = 0
+      AND eg.finished_at IS NULL AND eg.deadline_at > clock_timestamp()
 ), candidates AS (
 SELECT w.id,
+       (run.kind <> 'eval_grade' OR EXISTS (SELECT 1 FROM admissible_eval_grade)) AS eval_grade_admissible,
        fn_forge_origin_eligible(w,run,$2::timestamptz)::boolean AS forge_eligible,
        EXISTS (SELECT 1 FROM authorized_forge_origins a JOIN forge_origin_cooldowns c
                ON c.user_id = a.user_id AND c.origin IN (a.origin, a.api_origin) AND c.worker_id = w.id
@@ -3429,6 +3439,14 @@ JOIN users owner ON owner.id = run.user_id
 JOIN workers w ON w.user_id = run.user_id
 LEFT JOIN worker_upgrade_reports rh ON rh.worker_id = w.id
 CROSS JOIN LATERAL (
+    SELECT CASE WHEN $10::boolean
+                         AND run.kind IN ('eval_trial', 'eval_grade')
+                         AND run.harness = 'codex' AND run.model_provider_key_mode = 'operator_key'
+        THEN array_append(w.protocol_capabilities, 'codex_provider_operator_eval_v1')
+        ELSE w.protocol_capabilities
+    END AS capabilities
+) eval_health
+CROSS JOIN LATERAL (
     SELECT count(*) AS active FROM runs pr
     WHERE pr.worker_id = w.id
       AND pr.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
@@ -3446,7 +3464,7 @@ WHERE run.id = $1
         run.kind,
         COALESCE(w.capabilities, '{}')::text[],
         run.required_capabilities,
-        $10::boolean)
+        $11::boolean)
   AND (NOT EXISTS (SELECT 1 FROM run_milestone_reconciliations audit WHERE audit.run_id = run.id)
        OR 'milestone_reconciliation_claim_v1' = ANY(w.protocol_capabilities))
       AND (run.checkpoint_coordinates IS NULL OR 'task_checkpoint_coordinates_v1' = ANY(w.protocol_capabilities))
@@ -3492,8 +3510,10 @@ WHERE run.id = $1
            OR 'cross_check_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.kind = 'cross_check' AND run.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
-      AND (run.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY(w.protocol_capabilities) AND (run.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)) AND (run.claim_generation = 0 OR (run.claim_generation >= 1 AND run.claim_released_at IS NULL AND run.first_started_at IS NULL AND run.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)))))
-      AND (run.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, run.harness, run.model_provider_key_mode IS NOT NULL, run.id))
+      AND (run.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY(w.protocol_capabilities)
+           AND fn_codex_operator_eval_protocol_admits(eval_health.capabilities, run.harness, run.model_provider_key_mode)
+           AND (run.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)) AND (run.claim_generation = 0 OR (run.claim_generation >= 1 AND run.claim_released_at IS NULL AND run.first_started_at IS NULL AND run.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)))))
+      AND (run.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(eval_health.capabilities, run.harness, run.model_provider_key_mode IS NOT NULL, run.model_provider_key_mode, run.id))
       AND (NOT (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = run.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
            OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
@@ -3525,16 +3545,16 @@ WHERE run.id = $1
           AND run.review_target_run_id IS NULL
           AND (COALESCE(
               NOT ((CASE WHEN run.kind = 'cross_check' THEN COALESCE((SELECT pin.model FROM user_cross_check_pins pin JOIN cross_checks cc ON cc.checker_run_id = run.id WHERE pin.user_id = run.user_id AND pin.stage = cc.stage AND pin.harness = cc.checker_harness), (SELECT u.default_codex_model FROM users u WHERE u.id = run.user_id),
-                  (SELECT template.codex_model FROM checker_template_pins template WHERE template.user_id = run.user_id)) WHEN run.model = ANY($11::text[]) THEN run.model
+                  (SELECT template.codex_model FROM checker_template_pins template WHERE template.user_id = run.user_id)) WHEN run.model = ANY($12::text[]) THEN run.model
                          ELSE (SELECT u.default_codex_model FROM users u WHERE u.id = run.user_id) END)
-                   = ANY($11::text[])),
+                   = ANY($12::text[])),
               false)
                   OR (run.kind IN ('issue', 'ci_fix', 'self_improve', 'prompt', 'mr_rework', 'task')
                       AND run.egress_profile_id IS NULL
-                      AND NOT COALESCE(run.model = ANY($11::text[]), false)
+                      AND NOT COALESCE(run.model = ANY($12::text[]), false)
                       AND EXISTS (SELECT 1 FROM users pu WHERE pu.id = run.user_id
                           AND pu.planning_codex_model IS NOT NULL
-                          AND NOT (pu.planning_codex_model = ANY($11::text[])))))
+                          AND NOT (pu.planning_codex_model = ANY($12::text[])))))
       )
       OR 'codex_custom_model_v1' = ANY(w.protocol_capabilities)
   )
@@ -3572,8 +3592,11 @@ WHERE run.id = $1
        OR run.released_worker_id <> w.id
        OR run.released_worker_nonce IS DISTINCT FROM w.snapshot_register_nonce)
 )
-SELECT COALESCE(bool_or(own_worker AND automatic_hold), false)::boolean AS automatic_owner_hold,
+SELECT EXISTS (SELECT 1 FROM admissible_eval_grade)::boolean AS eval_grade_admissible,
+       COALESCE(bool_or(own_worker AND automatic_hold), false)::boolean AS automatic_owner_hold,
        count(*) FILTER (WHERE admission_eligible AND forge_eligible AND strict_candidate AND heartbeat_recent AND online AND affinity AND strict_binding)::bigint AS strict_eligible,
+       count(*) FILTER (WHERE admission_eligible AND forge_eligible AND strict_candidate AND heartbeat_recent AND online AND affinity AND strict_binding
+                             AND eval_grade_admissible AND NOT hard_fenced AND (accepts_intake OR own_worker))::bigint AS intake_eligible,
        count(*) FILTER (WHERE admission_eligible AND NOT forge_eligible AND has_cooldown AND strict_candidate AND heartbeat_recent AND online
                              AND NOT hard_fenced AND (accepts_intake OR own_worker) AND affinity AND strict_binding AND capacity_free)::bigint AS forge_blocked,
        -- Legacy advisory availability deliberately ignores status and affinity.
@@ -3610,13 +3633,16 @@ type CountOnlineWorkersClaimableForRunParams struct {
 	DockerRepoAllowlist      []uuid.UUID        `json:"docker_repo_allowlist"`
 	StaleRequeueCutoff       pgtype.Timestamptz `json:"stale_requeue_cutoff"`
 	AffinityCutoff           pgtype.Timestamptz `json:"affinity_cutoff"`
+	AssumeOrgEvalScreen      bool               `json:"assume_org_eval_screen"`
 	CapabilityAware          bool               `json:"capability_aware"`
 	CodexCuratedModels       []string           `json:"codex_curated_models"`
 }
 
 type CountOnlineWorkersClaimableForRunRow struct {
+	EvalGradeAdmissible         bool               `json:"eval_grade_admissible"`
 	AutomaticOwnerHold          bool               `json:"automatic_owner_hold"`
 	StrictEligible              int64              `json:"strict_eligible"`
+	IntakeEligible              int64              `json:"intake_eligible"`
 	ForgeBlocked                int64              `json:"forge_blocked"`
 	Claimable                   int64              `json:"claimable"`
 	AssignedClaimable           int64              `json:"assigned_claimable"`
@@ -3662,6 +3688,8 @@ type CountOnlineWorkersClaimableForRunRow struct {
 // any worker's availability, and the health resolver reports it through its own queued-run reason
 // (ListActiveRunsForHealth.reserve_hold_reason, read by healthTargetFor), so folding it in here
 // would turn "weekly reserve" into a bogus "no worker can claim" reading.
+// For queued health only, compare the same worker/run criteria with the
+// eval-specific screening capability supplied. This query cannot claim work.
 func (q *Queries) CountOnlineWorkersClaimableForRun(ctx context.Context, arg CountOnlineWorkersClaimableForRunParams) (CountOnlineWorkersClaimableForRunRow, error) {
 	row := q.db.QueryRow(ctx, countOnlineWorkersClaimableForRun,
 		arg.RunID,
@@ -3673,13 +3701,16 @@ func (q *Queries) CountOnlineWorkersClaimableForRun(ctx context.Context, arg Cou
 		arg.DockerRepoAllowlist,
 		arg.StaleRequeueCutoff,
 		arg.AffinityCutoff,
+		arg.AssumeOrgEvalScreen,
 		arg.CapabilityAware,
 		arg.CodexCuratedModels,
 	)
 	var i CountOnlineWorkersClaimableForRunRow
 	err := row.Scan(
+		&i.EvalGradeAdmissible,
 		&i.AutomaticOwnerHold,
 		&i.StrictEligible,
+		&i.IntakeEligible,
 		&i.ForgeBlocked,
 		&i.Claimable,
 		&i.AssignedClaimable,
@@ -4085,7 +4116,8 @@ WHERE w.user_id = $1
         AND ($4::text IS DISTINCT FROM 'operator_key' OR 'codex_provider_operator_v1' = ANY(w.protocol_capabilities)))
   )
   AND $3::text <> 'eval_holdout'
-  AND ($3::text <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, $2::text, true, $5::uuid))
+  AND ($3::text <> 'eval_trial' OR fn_codex_operator_eval_protocol_admits(w.protocol_capabilities, $2::text, $4::text))
+  AND ($3::text <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, $2::text, true, $4::text, $5::uuid))
 `
 
 type CountOnlineWorkersSatisfyingProviderParams struct {
@@ -17433,8 +17465,10 @@ WHERE r.status = 'queued'
              OR 'cross_check_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
-        AND (r.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY(w.protocol_capabilities) AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)) AND (r.claim_generation = 0 OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL AND r.first_started_at IS NULL AND r.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)))))
-        AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
+        AND (r.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY(w.protocol_capabilities)
+             AND fn_codex_operator_eval_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode)
+             AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)) AND (r.claim_generation = 0 OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL AND r.first_started_at IS NULL AND r.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)))))
+        AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.model_provider_key_mode, r.id))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -17560,8 +17594,10 @@ WHERE r.status = 'queued'
              OR 'cross_check_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
-        AND (r.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY(w.protocol_capabilities) AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)) AND (r.claim_generation = 0 OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL AND r.first_started_at IS NULL AND r.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)))))
-        AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
+        AND (r.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY(w.protocol_capabilities)
+             AND fn_codex_operator_eval_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode)
+             AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)) AND (r.claim_generation = 0 OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL AND r.first_started_at IS NULL AND r.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)))))
+        AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.model_provider_key_mode, r.id))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -17877,8 +17913,10 @@ WHERE r.status = 'queued'
       WHERE w.status = 'online'
         AND NOT w.maintenance_fenced
         AND w.hibernation_state = 'none'
-        AND (r.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY(w.protocol_capabilities) AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)) AND (r.claim_generation = 0 OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL AND r.first_started_at IS NULL AND r.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)))))
-        AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
+        AND (r.kind <> 'eval_trial' OR ('eval_trial_v1' = ANY(w.protocol_capabilities)
+             AND fn_codex_operator_eval_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode)
+             AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)) AND (r.claim_generation = 0 OR (r.claim_generation >= 1 AND r.claim_released_at IS NULL AND r.first_started_at IS NULL AND r.stop_kind IS NULL AND 'eval_trial_reclaim_v1' = ANY(w.protocol_capabilities)))))
+        AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.model_provider_key_mode, r.id))
         AND ((fn_worker_accepts_new_intake(w))
              OR (r.kind = 'cross_check' AND r.worker_id = w.id))
   )

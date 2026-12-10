@@ -33,7 +33,10 @@
 # with any opt-in proof env var below. RUN's regex syntax is NOT pre-validated: Go
 # rejects a malformed pattern after the database has started.
 # The regex can match a non-LiveDB test, so the "every top-level test ends in LiveDB"
-# check runs AFTER the tests and fails the proof then. The focused log is retained
+# check runs AFTER the tests and fails the proof then. The Node-backed Codex eval
+# publication proof is also available with UZI_STORE_IT_PKG=handler and
+# UZI_STORE_IT_RUN='^TestCodexOrganizationGradePublicationTransportE2E$'.
+# The focused log is retained
 # on success and failure; its path is printed when it is created (and again as `Log:`
 # on success). A focused pass is never the required sweep: CI's groups are.
 # Scratch setup keeping temp files in the worktree:
@@ -358,11 +361,30 @@ for p in "${PKGS[@]}"; do
     exit 1
   fi
 done
+CODEX_EVAL_PUBLICATION_TEST=TestCodexOrganizationGradePublicationTransportE2E
+require_codex_eval_publication_evidence() {
+  local log="$1" outcome proof
+  for outcome in '' /refused /bare /wrapped; do
+    proof="$CODEX_EVAL_PUBLICATION_TEST$outcome"
+    if ! grep -Fxq "=== RUN   $proof" "$log" ||
+      ! grep -Eq "^[[:space:]]*--- PASS: $proof \(" "$log"; then
+      echo "Codex eval publication proof did not run and pass: $proof ($log)" >&2
+      return 1
+    fi
+  done
+}
+
 if [ -n "$FOCUS" ]; then
   focus_bad=()
   for focus_name in "${FOCUS_NAMES[@]}"; do
     case "$focus_name" in
       *LiveDB) ;;
+      "$CODEX_EVAL_PUBLICATION_TEST")
+        if [ "$FOCUS_PKG" = handler ] && [ "$RUN_RE" = "^$focus_name\$" ]; then
+          require_codex_eval_publication_evidence "$LOG"
+        else
+          focus_bad+=("$focus_name")
+        fi ;;
       *) focus_bad+=("$focus_name") ;;
     esac
   done
@@ -424,7 +446,7 @@ fi
 if [ -n "${UZI_CODEX_REFRESH_LOSTREPLY_E2E:-}" ]; then
   E2E_LOG="$(mktemp "${TMPDIR:-/tmp}/codex-recovery-log.XXXXXX")"
   UZI_TEST_DATABASE_URL="$DSN" go test -buildvcs=false -count=1 -v -race -p 1 -timeout 30m \
-    -run '^Test(Codex(RefreshLostReply|RetainedStop)|PrerequisiteClosureRelease|RecoveryRestoreWorkerClientSmall|FreshResumeSeparateWorker)E2E$' ./internal/handler/... 2>&1 | tee "$E2E_LOG"
+    -run '^Test(Codex(RefreshLostReply|RetainedStop|OrganizationGradePublicationTransport)|PrerequisiteClosureRelease|RecoveryRestoreWorkerClientSmall|FreshResumeSeparateWorker)E2E$' ./internal/handler/... 2>&1 | tee "$E2E_LOG"
   # A named RUN and PASS are mandatory; inspect all indentation levels for skips.
   if grep -q -- '--- SKIP:' "$E2E_LOG"; then
     echo "combined recovery proof skipped: $E2E_LOG" >&2
@@ -464,6 +486,7 @@ if [ -n "${UZI_CODEX_REFRESH_LOSTREPLY_E2E:-}" ]; then
       exit 1
     fi
   done
+  require_codex_eval_publication_evidence "$E2E_LOG"
   rm -f "$E2E_LOG"
 fi
 
