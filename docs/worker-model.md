@@ -301,10 +301,15 @@ and [the CLI reference](./cli.md#waiting-for-a-state-uzi-run-wait).
 One narrow Claude exception: if an in-place token switch lands before the run's
 session was saved, the resumed turn is refused before any model call
 (see [Where you can pick it](./anthropic-token.md#where-you-can-pick-it)). When uzi confirms that
-refusal, the refused turn never gets the agent's prompt, the run starts exactly one
-fresh session, and that session's model and effort are verified the same way
-before it gets the prompt. If the refusal cannot be confirmed, or the fresh
-session fails verification, the run holds as above.
+refusal, the refused turn never gets the agent's prompt. If the prompt can be
+rebuilt without the lost session (the session started in this execution of the
+run, and no earlier follow-up, answer or guidance reached it), the run starts
+exactly one fresh session, and that session's model and effort are verified the
+same way before it gets the prompt. If the refusal cannot be confirmed, or the
+fresh session fails verification, the run holds as above. If the prompt cannot
+be rebuilt (for example a session inherited from an earlier claim), no fresh
+session starts: the run holds when the refusal hit the settings check, else it
+fails with the original error.
 
 ## Claude model guard and recovery
 

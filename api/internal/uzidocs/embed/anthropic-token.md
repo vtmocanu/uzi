@@ -355,13 +355,17 @@ regardless of the worker.
   the agent on it, resuming the same session. The agent CLI looks for that
   session's saved transcript in the run's own home directory, whatever the
   account. When it confirms the transcript is missing (for example the switch
-  landed before the session was saved), the run continues once in a fresh
+  landed before the session was saved), the run restarts once in a fresh
   session in the same directory and the feed notes the break
-  (`resume_lineage_break`, reason `credential_switch_resume_refused`). With a
-  separate planning model, that fresh session must first pass the planning
-  settings check; if the refusal cannot be confirmed or the check fails, the
-  run is held instead
-  ([planning model](worker-model.md)). An older worker releases its claim at
+  (`resume_lineage_break`, reason `credential_switch_resume_refused`), but only
+  when the prompt can be rebuilt without the lost session: the session started
+  in this execution of the run (not inherited from an earlier claim) and no
+  follow-up, answer or guidance reached it earlier. With a separate planning
+  model, that fresh session must first pass the planning settings check. When
+  the prompt cannot be rebuilt, no fresh session starts: the run is held if
+  the refusal hit the planning settings check
+  ([planning model](worker-model.md)), otherwise it fails with the original
+  error. An older worker releases its claim at
   the next opportunity instead, losing at most the step in flight (the run
   page says so before you confirm); the next claim then carries the token. Switching to a token that looks tight can warn instead of refuse
   — see [Claude rate limits](rate-limits.md).
