@@ -310,8 +310,8 @@ turn of it), the run starts
 exactly one fresh session, and that session's model and effort are verified the
 same way before it gets the prompt. If the refusal cannot be confirmed, or the
 fresh session fails verification, the run holds as above. If the prompt cannot
-be rebuilt (any condition above fails, for example a session inherited from an
-earlier claim), no fresh
+be rebuilt (for example a session inherited from an earlier claim, or any other
+missing context), no fresh
 session starts: the run holds when the refusal hit the settings check, else it
 fails with the original error.
 

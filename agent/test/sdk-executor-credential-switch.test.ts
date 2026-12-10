@@ -1777,6 +1777,20 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         declined(r, 3);
       });
 
+      // Mutation N1c: the latch records only the calls note, so interrupted-work context delivered through the
+      // snapshot alone (no calls getter at all) is forgotten and a later turn's rebuild restarts.
+      it("N1c: an interrupted snapshot delivered without a calls note fails a later turn's rebuild closed", async () => {
+        const r = await driveWith({
+          before: [work()],
+          ctx: {
+            interruptedSnapshot: { base: "interrupted", interruptedEdits: false, commits: 0 },
+            config: { max_iterations: 5 },
+          },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.doesNotMatch(r.prompts[1]!, /interrupted_calls_/, "no calls note rode the earlier turn");
+        declined(r, 3);
+      });
+
       // Mutation F: dropping `reworkForTurn?.answered` from the builder's fail-closed line. The answered rework's
       // text rides the refused turn itself, so only that line stops the rebuild restating the superseded contract.
       // (`drive.approvedContractSuperseded` alone is unreachable here: a later turn is stopped by the earlier-text
