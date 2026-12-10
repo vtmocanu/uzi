@@ -20,7 +20,7 @@ func newRunCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	create := &cobra.Command{
 		Use:   "create",
 		Short: "Start a run on a repo's PRD issue",
-		Args:  cobra.NoArgs,
+		Args:  validateCreateProviderArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			repoID, _ := cmd.Flags().GetString("repo")
 			issue, _ := cmd.Flags().GetInt64("issue")
@@ -119,6 +119,17 @@ func newRunCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 		"the reasoning effort this run uses: low, medium, high, xhigh or max; omit to use "+
 			"your Settings default")
 	return create
+}
+
+// validateCreateProviderArgs runs before the root hook can probe the server version.
+func validateCreateProviderArgs(cmd *cobra.Command, args []string) error {
+	if err := cobra.NoArgs(cmd, args); err != nil {
+		return err
+	}
+	if provider := modelProviderFlag(cmd); provider != nil && strings.TrimSpace(*provider) == "" {
+		return uzicli.Exitf(uzicli.ExitUsage, "--provider must be a non-blank provider name or UUID, or 'none'")
+	}
+	return nil
 }
 
 // modelProviderFlag leaves name and UUID resolution to the API.

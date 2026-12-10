@@ -194,7 +194,9 @@ send a provider name or UUID to choose a gateway, or send `"provider":"none"`
 for vendor only.
 For example, `{"issue_iid":42,"provider":"code-gw"}` starts issue 42 on the
 Codex gateway `code-gw`, assuming the issue and the gateway are eligible. Use
-a UUID for an ambiguous name or a provider named `none`. A disabled or missing
+a UUID for an ambiguous name or a provider whose name is a case variant of
+`none`. The keyword is recognized regardless of case or surrounding whitespace.
+A disabled or missing
 key, retired definition, or disallowed URL stops the start with
 `provider_source_unusable`. A deleted definition returns `provider_not_found`.
 Repair the gateway or choose an available credential before retrying.

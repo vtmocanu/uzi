@@ -41,8 +41,13 @@ func (s *Service) resolveIssueProviderChoice(ctx context.Context, userID uuid.UU
 	return resolveIssueProviderChoiceOn(ctx, q, userID, value, explicit, capture, projectID, issueIID, tokenOverride)
 }
 
+// IsVendorOnlyProviderChoice recognizes the reserved provider keyword before name lookup.
+func IsVendorOnlyProviderChoice(value string) bool {
+	return strings.EqualFold(strings.TrimSpace(value), issueProviderNone)
+}
+
 func resolveIssueProviderChoiceOn(ctx context.Context, q *store.Queries, userID uuid.UUID, value string, explicit *Harness, capture *issueinput.Capture, projectID, issueIID int64, tokenOverride bool) (issueProviderChoice, error) {
-	if value == issueProviderNone {
+	if IsVendorOnlyProviderChoice(value) {
 		return issueProviderChoice{mode: issueProviderNone}, nil
 	}
 	if q == nil {

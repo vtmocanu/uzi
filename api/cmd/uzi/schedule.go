@@ -210,7 +210,7 @@ func newScheduleCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 			"--prompt optionally overrides its instruction) — and exactly one TIMING — --at <RFC3339> (fires once) or --cron\n" +
 			"<expr> (recurring, interpreted in --tz). Repeat --repo to create the same schedule\n" +
 			"on N repos at once: a CLIENT-SIDE fan-out of one independent create per --repo.",
-		Args: cobra.NoArgs,
+		Args: validateCreateProviderArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			// The client is built first (PRD #1247 M6): buildScheduleRequest resolves an
 			// optional --token label through it (auto|default|inherit need no round-trip).

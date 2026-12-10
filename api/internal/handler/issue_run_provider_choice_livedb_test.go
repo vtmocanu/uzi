@@ -19,7 +19,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
-func (f *runStartFixture) seedRunChoiceProvider(t *testing.T, name string) uuid.UUID {
+func (f *runStartFixture) seedRunChoiceProviderDefinition(t *testing.T, name string) uuid.UUID {
 	t.Helper()
 	ctx := context.Background()
 	p, err := f.h.q.InsertModelProvider(ctx, store.InsertModelProviderParams{
@@ -35,13 +35,20 @@ func (f *runStartFixture) seedRunChoiceProvider(t *testing.T, name string) uuid.
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = f.h.q.InsertProviderKeySecret(ctx, store.InsertProviderKeySecretParams{
-		UserID: f.owner, Label: name, Ciphertext: mustSealT(ctx, t, f.h.box, []byte(runChoiceKey(name))), SealedWith: "master", ProviderID: pgtype.UUID{Bytes: p.ID, Valid: true},
+	return p.ID
+}
+
+func (f *runStartFixture) seedRunChoiceProvider(t *testing.T, name string) uuid.UUID {
+	t.Helper()
+	ctx := context.Background()
+	providerID := f.seedRunChoiceProviderDefinition(t, name)
+	_, err := f.h.q.InsertProviderKeySecret(ctx, store.InsertProviderKeySecretParams{
+		UserID: f.owner, Label: name, Ciphertext: mustSealT(ctx, t, f.h.box, []byte(runChoiceKey(name))), SealedWith: "master", ProviderID: pgtype.UUID{Bytes: providerID, Valid: true},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return p.ID
+	return providerID
 }
 
 func runChoiceKey(name string) string { return "synthetic-gateway-material-" + name }

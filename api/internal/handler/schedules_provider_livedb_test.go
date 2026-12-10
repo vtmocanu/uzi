@@ -340,7 +340,7 @@ func TestScheduleProviderChoicePatchLiveDB(t *testing.T) {
 	}
 	for _, tc := range []struct{ body, want string }{
 		{`{"cron_expr":"0 3 * * *"}`, provider.String()},
-		{`{"provider":"none"}`, "none"},
+		{`{"provider":" NoNe "}`, "none"},
 		{`{"provider":null}`, ""},
 	} {
 		res := f.patchScheduleProviderTest(t, sweep.ID, tc.body)

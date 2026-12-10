@@ -75,6 +75,44 @@ func TestProviderCreateWire(t *testing.T) {
 	}
 }
 
+func TestProviderCreateRejectsBlankBeforeAnyRequest(t *testing.T) {
+	withVersion(t, "v1.2.3")
+	t.Setenv("UZI_VERSION_CHECK", "1")
+	t.Setenv("UZI_CONTEXT", "")
+
+	for _, cmd := range []struct {
+		name string
+		args []string
+	}{
+		{"run", []string{"run", "create", "--repo", "repo1", "--issue", "42"}},
+		{"schedule", []string{"schedule", "create", "--repo", "repo1", "--issue", "42", "--cron", "0 9 * * *"}},
+	} {
+		for _, tc := range []struct {
+			name, value string
+		}{
+			{"empty", ""},
+			{"whitespace", " \t\u00a0"},
+		} {
+			t.Run(cmd.name+"/"+tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+				}))
+				t.Cleanup(srv.Close)
+				// A cold version cache and a named token would each trigger a GET.
+				env := skewEnv(t, uzicli.NewHTTPClient(uzicli.Settings{URL: srv.URL, Token: "test"}))
+				args := append(append([]string{}, cmd.args...), "--url", srv.URL, "--token", "team-token", "--provider", tc.value)
+				out, stderr, code := runCLI(t, env, args...)
+				const want = "uzi: --provider must be a non-blank provider name or UUID, or 'none'\n"
+				if code != uzicli.ExitUsage || out != "" || stderr != want {
+					t.Errorf("exit = %d, stdout = %q, stderr = %q; want exit %d, empty stdout, and stderr %q",
+						code, out, stderr, uzicli.ExitUsage, want)
+				}
+			})
+		}
+	}
+}
+
 func TestRunCreateProviderRetainedOnRetry(t *testing.T) {
 	var posts atomic.Int32
 	env := providerHTTPEnv(t, func(w http.ResponseWriter, r *http.Request) {

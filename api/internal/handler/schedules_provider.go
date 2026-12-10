@@ -156,7 +156,7 @@ func (h *Handler) resolveScheduleProvider(w http.ResponseWriter, r *http.Request
 	if value == nil {
 		return scheduleProviderColumns{}, true
 	}
-	if *value == "none" {
+	if workersvc.IsVendorOnlyProviderChoice(*value) {
 		return scheduleProviderColumns{mode: pgtype.Text{String: "vendor_only", Valid: true}}, true
 	}
 	ctx := r.Context()

@@ -106,6 +106,22 @@ func TestScheduleProviderPickerLiveDB(t *testing.T) {
 	}
 }
 
+func TestScheduleProviderPreviewAllowsUncachedIssueLiveDB(t *testing.T) {
+	fx := newProvFix(t)
+	fx.addProvider(pvDefaultMap, false)
+	// Schedules may refer to a positive issue IID before the first sync.
+	iid := fx.iid + 1
+	named := fx.provider.String()
+	out, err := fx.svc.PreviewScheduleProviders(fx.env.ctx, fx.userID, fx.repoID, iid, nil, &named, nil, false, false)
+	if err != nil || out.Refusal != nil || out.Selected == nil || out.Selected.ID != fx.provider ||
+		len(out.Candidates) != 1 || out.Candidates[0].ID != fx.provider {
+		t.Fatalf("uncached schedule issue should retain provider eligibility: %+v, %v", out, err)
+	}
+	if _, err := fx.svc.PreviewIssueProviders(fx.env.ctx, fx.userID, fx.repoID, iid, nil, &named, nil, false); !errors.Is(err, ErrIssueNotFound) {
+		t.Fatalf("manual start preview for an uncached issue: %v", err)
+	}
+}
+
 func TestManualVendorPreviewDoesNotApplyScheduleLabelsLiveDB(t *testing.T) {
 	fx := newProvFix(t)
 	fx.iid++

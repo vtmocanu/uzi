@@ -15,6 +15,15 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
+func TestVendorOnlyProviderKeywordVariants(t *testing.T) {
+	for _, value := range []string{"none", " None ", "NONE", "\tnone\n"} {
+		choice, err := resolveIssueProviderChoiceOn(t.Context(), nil, uuid.Nil, value, nil, nil, 0, 0, false)
+		if err != nil || !choice.vendorOnly() {
+			t.Errorf("provider %q = %+v, %v; want vendor-only", value, choice, err)
+		}
+	}
+}
+
 func TestExplicitIssueProviderBindingLiveDB(t *testing.T) {
 	fx := newProvFix(t)
 	fx.addProvider(pvDefaultMap, false)

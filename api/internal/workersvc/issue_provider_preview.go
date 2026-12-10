@@ -67,21 +67,27 @@ func (s *Service) previewProviders(ctx context.Context, repoID uuid.UUID, iid in
 		return out, err
 	}
 	var capture *issueinput.Capture
+	labelIID := iid
 	if !scheduled || iid > 0 {
-		if _, err := q.GetIssueByIID(ctx, store.GetIssueByIIDParams{RepoID: repoID, ForgeIssueIid: iid}); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return out, ErrIssueNotFound
+		_, err := q.GetIssueByIID(ctx, store.GetIssueByIIDParams{RepoID: repoID, ForgeIssueIid: iid})
+		switch {
+		case errors.Is(err, pgx.ErrNoRows) && scheduled:
+			// A schedule can be saved before issue sync. Dispatch checks fresh labels.
+			labelIID = 0
+		case errors.Is(err, pgx.ErrNoRows):
+			return out, ErrIssueNotFound
+		case err != nil:
+			return out, err
+		default:
+			capture, err = s.previewIssueLabels(ctx, userID, repo, iid)
+			if err != nil {
+				return out, err
 			}
-			return out, err
-		}
-		capture, err = s.previewIssueLabels(ctx, userID, repo, iid)
-		if err != nil {
-			return out, err
 		}
 	}
 	choice := issueProviderChoice{}
 	if value != nil {
-		choice, out.Refusal = resolveIssueProviderChoiceOn(ctx, q, userID, *value, explicit, capture, repo.ForgeProjectID, iid, tokenOverride)
+		choice, out.Refusal = resolveIssueProviderChoiceOn(ctx, q, userID, *value, explicit, capture, repo.ForgeProjectID, labelIID, tokenOverride)
 		if out.Refusal != nil && !issueProviderPreviewRefused(out.Refusal) {
 			return out, out.Refusal
 		}
@@ -105,7 +111,7 @@ func (s *Service) previewProviders(ctx context.Context, repoID uuid.UUID, iid in
 			continue // Use the same observed definition for selection and eligibility.
 		}
 		profile := store.GetVisibleProviderForUseRow(row)
-		if checkNamedIssueProvider(profile, explicit, capture, repo.ForgeProjectID, iid, tokenOverride) == nil {
+		if checkNamedIssueProvider(profile, explicit, capture, repo.ForgeProjectID, labelIID, tokenOverride) == nil {
 			profiles = append(profiles, profile)
 		}
 	}
