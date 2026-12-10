@@ -1,6 +1,6 @@
 # PRD #4814: Evals tab
 
-**Status**: In progress (M1 and M2 shipped in #5080, with mock and test follow-ups in #5086; M3 implemented on the second delivery branch; M4 pending)
+**Status**: Complete on the delivery branch (2026-12-10). M1 and M2 shipped in #5080, with follow-ups in #5086.
 **Priority**: Normal  
 **Umbrella**: #4808  
 **Prerequisites merged**: #4809, #4810, #4811, #4812 (M1 and M2), #4813. Holdouts
@@ -253,6 +253,13 @@ for the complete web flow (see Landing obligations).
 Acceptance: example 3. Select two or more compatible evals into one comparison and
 show the exclusions returned by F. Switching weights displays the updated composite and the weight labels.
 The existing in-app Evals guide describes the web flow after sync.
+
+The protected list supports comparison by selected IDs across pages and can
+discover matching evals using the returned fingerprint. The comparison shows
+the server's model-review evidence, intervals, exclusions and descriptive scores.
+Saving shared weights refreshes the active selector. Focused web cases exercise
+the 50-selection cap, discovery refusal, compatible results and exclusions, and
+switching selectors during a weight save. The Evals guide describes this flow.
 
 ## Landing obligations
 

@@ -8267,6 +8267,74 @@ export interface EvalListPage {
   next_cursor?: string;
 }
 
+/** GET /api/evals/compare accepts exactly one selector. IDs retain their request order. */
+export type EvalComparisonSelector = { ids: readonly string[]; fingerprint?: never } | { fingerprint: string; ids?: never };
+
+export interface EvalComparison {
+  pass_rate_difference_status: string;
+  fingerprint: string;
+  eval_ids: string[];
+  excluded_evals: { eval_id: string; reason: string }[];
+  candidates: [EvalComparisonCandidate, EvalComparisonCandidate];
+  quality: EvalComparisonMetric;
+  cost_usd: EvalComparisonMetric;
+  active_ms: EvalComparisonMetric;
+  trade_off: {
+    descriptive: boolean;
+    non_dominated: string[];
+    unknown_cost: string[];
+    unavailable_quality: string[];
+  };
+  composite: {
+    descriptive: boolean;
+    status: string;
+    weight_source: string;
+    weights: EvalWeights;
+    effective_weights: EvalWeights;
+    dropped_terms: string[];
+    scores: [number | null, number | null];
+  };
+}
+
+export interface EvalComparisonCandidate {
+  label: string;
+  fingerprint: string;
+  passes: number;
+  n: number;
+  ungraded: number;
+  pending: number;
+  pass_rate: number | null;
+  pass_interval: EvalInterval | null;
+  infrastructure_failures: string[] | null;
+  stopped_trials: { id: string; reason: string }[] | null;
+  quality_excluded_trials: string[] | null;
+  estimates: Record<"quality" | "cost_usd" | "active_ms", EvalEstimate>;
+}
+
+export interface EvalComparisonMetric {
+  n: number;
+  mean: number | null;
+  interval: EvalInterval | null;
+  status: string;
+  better_candidate?: string;
+}
+
+export interface EvalInterval {
+  lower: number;
+  upper: number;
+}
+
+export interface EvalWeights {
+  quality: number;
+  cost: number;
+  active_time: number;
+}
+
+interface EvalEstimate {
+  value: number | null;
+  n: number;
+}
+
 /** The holdout outcome a trial row carries once its holdout settled. */
 export interface EvalTrialHoldout {
   verdict: string;

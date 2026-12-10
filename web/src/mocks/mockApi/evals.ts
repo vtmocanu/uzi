@@ -17,6 +17,9 @@
 import type {
   EvalAdmissionSummary,
   EvalConfirmRequest,
+  EvalComparison,
+  EvalComparisonSelector,
+  EvalWeights,
   EvalCreateRequest,
   EvalHoldoutMetadata,
   EvalListItem,
@@ -49,6 +52,7 @@ import {
   type MockTrialSeed,
 } from "../data/evals";
 import { mockRuns } from "../data";
+import { mockComparison, mockComparisonFingerprint } from "../data/evalComparison";
 import { deriveMockProgress } from "../runProgress";
 import { patchRun, state } from "../store";
 import { repos } from "./forge";
@@ -89,6 +93,7 @@ interface MockEval {
   owned: boolean;
   repoId: string;
   issueIid: number;
+  comparisonFixture?: boolean;
   /** The issue text the eval froze at create; every trial run shows it. */
   issueTitle: string;
   issueBody: string;
@@ -145,6 +150,7 @@ let hostingEnabled = true;
 let closedIssues = new Set<string>();
 let cancelConflictNext = false;
 let counter = 0;
+let savedWeights: EvalWeights | undefined;
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 // Key-order-independent JSON, so two disclosures compare by content.
@@ -300,7 +306,8 @@ function toRecord(seed: MockEvalSeed): MockEval {
     finishedAt: seed.finished_at,
     summary,
     trials,
-    ...(seed.id === "eval-completed" ? { evidence: mockCompletedEvalEvidence(trials.map(trialView), mockUuid(0xb)) } : {}),
+    comparisonFixture: seed.comparison_fixture,
+    ...(seed.comparison_fixture ? { evidence: mockCompletedEvalEvidence(seed.id, trials.map(trialView), mockUuid(0xb)) } : {}),
     baseSha: summary.base_sha,
     implicitBase: summary.publication?.implicit_base ?? true,
     requestedPublication: summary.publication?.reason === "local_requested" ? "local" : "",
@@ -373,6 +380,7 @@ function syncTrialRun(e: MockEval, t: MockTrial, seededAt?: string) {
 
 function loadFixtures(seed: "fixtures" | "empty") {
   counter = 0;
+  savedWeights = undefined;
   for (const id of registeredRunIds) {
     state.runs.delete(id);
     state.messages.delete(id);
@@ -903,6 +911,53 @@ export const evalsApi = {
     return respond(list(cursor), signal);
   },
 
+  compareEvals: async (selector: EvalComparisonSelector, signal?: AbortSignal): Promise<EvalComparison> => {
+    requireSession();
+    throwIfAborted(signal);
+    const invalidSelector = () => {
+      const error = "provide up to 50 eval IDs or one SHA-256 fingerprint";
+      return new ApiError(400, error, { error });
+    };
+    if (selector.ids !== undefined && selector.fingerprint !== undefined) throw invalidSelector();
+    let selected: MockEval[];
+    if (selector.ids) {
+      const ids = selector.ids.map((id) => id.toLowerCase());
+      if (!ids.length || ids.length > PAGE_SIZE || ids.some((id) =>
+        id === "00000000-0000-0000-0000-000000000000" ||
+        (!UUID.test(id) && !mockEvalSeeds.some((seed) => seed.id === id)),
+      )) throw invalidSelector();
+      selected = Array.from(new Set(ids), findEval);
+    } else {
+      if (!/^[\da-f]{64}$/i.test(selector.fingerprint)) throw invalidSelector();
+      if (selector.fingerprint.toLowerCase() !== mockComparisonFingerprint) throw notFound();
+      selected = evals.filter((e) => e.owned && e.comparisonFixture);
+      if (selected.length > PAGE_SIZE) throw invalid("fingerprint matches more than 50 evals, use explicit eval IDs");
+      if (!selected.length) throw notFound();
+    }
+    const included = selected.filter((e) => e.comparisonFixture);
+    const excluded = selected.filter((e) => !e.comparisonFixture).map((e) => ({
+      eval_id: e.id,
+      reason: e.confirmed && included.length ? "fingerprint_mismatch" : "grading_unavailable",
+    }));
+    return respond(mockComparison(
+      included.map((e) => e.id),
+      excluded,
+      new Set(included.map((e) => `${e.repoId}/${e.issueIid}`)).size,
+      savedWeights,
+    ), signal);
+  },
+
+  putEvalWeights: async (weights: EvalWeights): Promise<void> => {
+    requireSession();
+    const keys = ["quality", "cost", "active_time"] as const;
+    if (Object.keys(weights).length !== keys.length || keys.some((key) => {
+      const value = weights[key];
+      return !Number.isFinite(value) || value < 0 || value > 100 || value !== Number(value.toFixed(2));
+    }) || keys.every((key) => weights[key] === 0)) throw invalid();
+    savedWeights = clone(weights);
+    await respond(undefined);
+  },
+
   getEval: async (id: string, signal?: AbortSignal): Promise<EvalView> => {
     requireSession();
     throwIfAborted(signal);
@@ -1244,7 +1299,9 @@ export const evalMockControls = {
       const record = toRecord(mockEvalSeeds.find((s) => s.id === "eval-completed") as MockEvalSeed);
       record.id = mockUuid(0xc);
       record.evidence = undefined;
+      record.issueIid += i % 3;
       record.createdAt = new Date(Date.UTC(2020, 0, 1) + i * 60_000).toISOString();
+      record.finishedAt = new Date(Date.parse(record.createdAt) + 60_000).toISOString();
       for (const t of record.trials) {
         if (!t.run_id) continue;
         t.run_id = nextTrialRunId();

@@ -78,7 +78,7 @@ beforeEach(() => {
 describe("seeded fixtures", () => {
   it("seeds one active eval plus every terminal status, and hides the foreign eval from the list", async () => {
     const page = await mockApi.listEvals();
-    expect(page.evals.map((e) => e.status).sort()).toEqual(["cancelled", "completed", "failed", "running"]);
+    expect(page.evals.map((e) => e.status).sort()).toEqual(["cancelled", "completed", "completed", "completed", "failed", "running"]);
     expect(page.evals.map((e) => e.id)).not.toContain("eval-foreign");
     expect(page.evals.map((e) => e.id)).toContain("eval-running");
     expect(page.evals.every((e) => ["repo-uzi", "repo-atlas"].includes(e.repo_id) && e.issue_iid > 0)).toBe(true);
@@ -108,6 +108,7 @@ describe("seeded fixtures", () => {
   it("answers a foreign id exactly like an unknown id on every owner route", async () => {
     const calls: [string, (id: string) => Promise<unknown>][] = [
       ["get", (id) => mockApi.getEval(id)],
+      ["compare", (id) => mockApi.compareEvals({ ids: [id] })],
       ["confirm", (id) => mockApi.confirmEval(id, { revision: 2, ...ALL_CONSENT })],
       ["cancel", (id) => mockApi.cancelEval(id)],
       ["delete", (id) => mockApi.deleteEval(id)],
@@ -129,6 +130,8 @@ describe("seeded fixtures", () => {
     state.session = null;
     try {
       await expect(mockApi.listEvals()).rejects.toMatchObject({ status: 401 });
+      await expect(mockApi.compareEvals({ ids: ["eval-completed"] })).rejects.toMatchObject({ status: 401 });
+      await expect(mockApi.putEvalWeights({ quality: 100, cost: 0, active_time: 0 })).rejects.toMatchObject({ status: 401 });
     } finally {
       state.session = session;
     }
@@ -139,6 +142,7 @@ describe("seeded fixtures", () => {
     ctrl.abort();
     await expect(mockApi.listEvals(undefined, ctrl.signal)).rejects.toMatchObject({ name: "AbortError" });
     await expect(mockApi.getEval("eval-running", ctrl.signal)).rejects.toMatchObject({ name: "AbortError" });
+    await expect(mockApi.compareEvals({ ids: ["eval-completed"] }, ctrl.signal)).rejects.toMatchObject({ name: "AbortError" });
     const mid = new AbortController();
     const pending = mockApi.getEval("eval-running", mid.signal);
     mid.abort();
@@ -167,6 +171,55 @@ describe("list", () => {
 
   it("refuses a malformed cursor", async () => {
     await expectReason(mockApi.listEvals("not a cursor!"), 400, "invalid_eval_request");
+  });
+});
+
+describe("comparison", () => {
+  it("offers a usable demo on three different issues and remembers owner weights across selectors", async () => {
+    const { evals } = await mockApi.listEvals();
+    const completed = evals.filter((e) => e.status === "completed");
+    expect(new Set(completed.map((e) => e.issue_iid)).size).toBe(3);
+    const one = await mockApi.compareEvals({ ids: [completed[0].id] });
+    expect(one).toMatchObject({
+      eval_ids: [completed[0].id],
+      quality: { n: 1, interval: null },
+      cost_usd: { n: 0, mean: null, interval: null },
+      composite: { weight_source: "default", scores: [0.6875, 0.875] },
+    });
+    expect(one.candidates[0]).toMatchObject({ pass_rate: 1, pass_interval: { lower: 0.20655, upper: 1 }, n: 1, ungraded: 1 });
+    const discovered = await mockApi.compareEvals({ fingerprint: one.fingerprint });
+    expect(discovered.eval_ids).toEqual(expect.arrayContaining(completed.map((e) => e.id)));
+    expect(discovered).toMatchObject({
+      pass_rate_difference_status: "not assessed",
+      quality: { n: 3, mean: 0.5, interval: { lower: 0.25, upper: 0.75 } },
+    });
+    await expectReason(mockApi.putEvalWeights({ quality: 0, cost: 0, active_time: 0 }), 400, "invalid_eval_request");
+    await expectReason(mockApi.putEvalWeights({ quality: 1.001, cost: 0, active_time: 0 }), 400, "invalid_eval_request");
+    await mockApi.putEvalWeights({ quality: 75.01, cost: 20, active_time: 0 });
+    const saved = await mockApi.compareEvals({ fingerprint: one.fingerprint });
+    expect(saved.composite).toMatchObject({
+      weight_source: "saved",
+      weights: { quality: 75.01, cost: 20, active_time: 0 },
+      effective_weights: { quality: 1, cost: 0, active_time: 0 },
+      dropped_terms: ["cost"],
+      scores: [0.875, 0.75],
+    });
+  });
+
+  it("refuses a 51st explicit ID and a fingerprint that spans 51 owner rows", async () => {
+    ctl.reset("empty");
+    ctl.seedCompleted(51);
+    const first = await mockApi.listEvals();
+    const last = await mockApi.listEvals(first.next_cursor);
+    expect([first.evals.length, last.evals.length]).toEqual([50, 1]);
+    const ids = [...first.evals, ...last.evals].map((e) => e.id);
+    await expect(mockApi.compareEvals({ ids })).rejects.toMatchObject({ status: 400, message: "provide up to 50 eval IDs or one SHA-256 fingerprint" });
+    const subset = await mockApi.compareEvals({ ids: ids.slice(1) });
+    expect(subset.eval_ids).toHaveLength(50);
+    await expect(mockApi.compareEvals({ fingerprint: subset.fingerprint })).rejects.toMatchObject({
+      status: 400,
+      message: expect.stringContaining("fingerprint matches more than 50 evals, use explicit eval IDs"),
+    });
   });
 });
 

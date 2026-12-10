@@ -135,6 +135,7 @@ export interface MockEvalSeed {
   id: string;
   /** false: another user's eval. Every owner route answers it 404, like an unknown id. */
   owned: boolean;
+  comparison_fixture?: boolean;
   repo_id: string;
   issue_iid: number;
   /** The issue text the eval froze; every trial run of the eval shows it. */
@@ -201,6 +202,7 @@ export const mockEvalSeeds: MockEvalSeed[] = [
   {
     id: "eval-completed",
     owned: true,
+    comparison_fixture: true,
     repo_id: "repo-uzi",
     issue_iid: 4801,
     issue_title: "Retry failed webhook deliveries with backoff",
@@ -255,6 +257,46 @@ export const mockEvalSeeds: MockEvalSeed[] = [
     ],
   },
   {
+    id: "eval-completed-cursor",
+    owned: true,
+    comparison_fixture: true,
+    repo_id: "repo-uzi",
+    issue_iid: 4772,
+    issue_title: "Resume pagination after a timeout",
+    issue_body: "Preserve the last saved cursor when the next page fails.",
+    created_at: minsAgo(60 * 55),
+    status: "completed",
+    revision: 3,
+    finished_at: minsAgo(60 * 54),
+    summary: mockEvalSummary({ repoId: "repo-uzi", candidates: mockEvalCandidates(2, 2), publication: "draft_pr", cross: true }),
+    trials: [
+      settled("a", 1, trialRunId(7), { active_ms: 360_000, elapsed_ms: 385_000 }),
+      settled("b", 1, trialRunId(8), { status: "failed", patch_size: undefined, failure_reason: "eval_trial_failed", active_ms: 180_000 }),
+      settled("a", 2, trialRunId(9), { cost_status: "unreported", cost_usd: undefined, active_ms: 360_000, elapsed_ms: 385_000 }),
+      settled("b", 2, trialRunId(10), { active_ms: 180_000 }),
+    ],
+  },
+  {
+    id: "eval-completed-search",
+    owned: true,
+    comparison_fixture: true,
+    repo_id: "repo-uzi",
+    issue_iid: 4753,
+    issue_title: "Handle empty search results",
+    issue_body: "Show an empty results state when no issues match the query.",
+    created_at: minsAgo(60 * 58),
+    status: "completed",
+    revision: 3,
+    finished_at: minsAgo(60 * 57),
+    summary: mockEvalSummary({ repoId: "repo-uzi", candidates: mockEvalCandidates(2, 2), publication: "draft_pr", cross: true }),
+    trials: [
+      settled("a", 1, trialRunId(11), { active_ms: 380_000, elapsed_ms: 400_000 }),
+      settled("b", 1, trialRunId(12), { status: "failed", patch_size: undefined, failure_reason: "eval_trial_failed", active_ms: 190_000 }),
+      settled("a", 2, trialRunId(13), { cost_status: "unreported", cost_usd: undefined, active_ms: 380_000, elapsed_ms: 400_000 }),
+      settled("b", 2, trialRunId(14), { active_ms: 190_000 }),
+    ],
+  },
+  {
     id: "eval-foreign",
     owned: false,
     repo_id: "repo-uzi",
@@ -272,7 +314,7 @@ export const mockEvalSeeds: MockEvalSeed[] = [
   },
 ];
 
-export function mockCompletedEvalEvidence(trials: EvalTrial[], publicationId: string): Partial<EvalReport> {
+export function mockCompletedEvalEvidence(evalId: string, trials: EvalTrial[], publicationId: string): Partial<EvalReport> {
   const [a1, b1, a2, b2] = trials;
   const usage = { input_tokens: 3_900, output_tokens: 435, cache_read_tokens: 850, cache_creation_tokens: 0, cost_status: "metered" } as const;
   const grade = (trial: EvalTrial, reviewer: "lead" | "cross", verdict: "pass" | "fail"): EvalReportGrade => ({
@@ -344,7 +386,7 @@ export function mockCompletedEvalEvidence(trials: EvalTrial[], publicationId: st
         stage: "published",
         ci_on_live_target: {
           pr_id: 14001, pr_number: 298, repository_id: 8001,
-          source_ref: `refs/heads/uzi/eval/eval-completed/${"a".repeat(32)}`,
+          source_ref: `refs/heads/uzi/eval/${evalId}/${"a".repeat(32)}`,
           target_ref: MOCK_EVAL_TARGET_REF,
           head_sha: head,
           published_base_sha: MOCK_EVAL_DEFAULT_BASE,
@@ -361,7 +403,7 @@ export function mockCompletedEvalEvidence(trials: EvalTrial[], publicationId: st
         reason: "draft_route_renamed",
         rename_cleanup: {
           publication_id: publicationId,
-          source_ref: `refs/heads/uzi/eval/eval-completed/${"b".repeat(32)}`,
+          source_ref: `refs/heads/uzi/eval/${evalId}/${"b".repeat(32)}`,
           repository_id: "8001",
           forge_origin: "https://github.com",
         },

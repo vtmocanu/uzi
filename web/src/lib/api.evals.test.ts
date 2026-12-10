@@ -56,6 +56,38 @@ describe("abort signal", () => {
   });
 });
 
+describe("comparison transport", () => {
+  it("sends one encoded selector per abortable GET and keeps explicit IDs ordered", async () => {
+    vi.stubGlobal("document", { cookie: "", hidden: false });
+    const fetch = stubFetch();
+    const { signal } = new AbortController();
+    const fingerprint = "ab".repeat(32);
+    await api.compareEvals({ ids: ["second/id", "first+id"] }, signal);
+    await api.compareEvals({ fingerprint }, signal);
+    const calls = callsOf(fetch);
+    expect(calls.map(([url]) => url)).toEqual([
+      "/api/evals/compare?ids=second%2Fid%2Cfirst%2Bid",
+      `/api/evals/compare?fingerprint=${fingerprint}`,
+    ]);
+    for (const [, init] of calls) expect(init).toMatchObject({ method: "GET", signal, credentials: "same-origin" });
+  });
+
+  it("PUTs numeric owner-wide weights with CSRF and accepts the empty 204", async () => {
+    vi.stubGlobal("document", { cookie: "uzi_csrf=tok", hidden: false });
+    const fetch = stubFetch(() => new Response(null, { status: 204 }));
+    const weights = { quality: 23.45, cost: 0, active_time: 100 };
+    await api.putEvalWeights(weights);
+    const [[url, init]] = callsOf(fetch);
+    expect(url).toBe("/api/evals/weights");
+    expect(init).toMatchObject({
+      method: "PUT",
+      body: JSON.stringify(weights),
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": "tok" },
+      credentials: "same-origin",
+    });
+  });
+});
+
 describe("eval writes", () => {
   it("send JSON with the CSRF echo and reach the documented routes", async () => {
     vi.stubGlobal("document", { cookie: "uzi_csrf=tok", hidden: false });

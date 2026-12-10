@@ -10,6 +10,7 @@ import type { EvalListItem } from "../lib/apiTypes";
 import { evalReasonText } from "../lib/evalReasons";
 import { Alert, Button, Card, EmptyState, ListSkeleton, PageHeader } from "../components/ui";
 import { EvalsIcon, PlusIcon } from "../components/icons";
+import { EvalComparisonPanel } from "./evals/EvalComparisonPanel";
 import { EvalStatusBadge, humanReason, LINK_BUTTON_CLASS, LocalTime, useRepoLabels } from "./evals/evalParts";
 
 function CreateEvalLink() {
@@ -22,6 +23,7 @@ function CreateEvalLink() {
 
 const TH = "px-4 py-3 font-medium whitespace-nowrap";
 const TD = "px-4 py-3 align-top";
+const MAX_SELECTED = 50;
 
 export function Evals() {
   const repoLabel = useRepoLabels();
@@ -41,35 +43,55 @@ export function Evals() {
   const [loaded, setLoaded] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
-  // The cursor the next page asks for; a click while a page is loading is ignored.
-  const busyRef = useRef(false);
+  const [selected, setSelected] = useState<string[]>([]);
+  const pendingPage = useRef<AbortController>(null);
+  const loadMoreRef = useRef<HTMLButtonElement>(null);
+  const pageSummaryRef = useRef<HTMLSpanElement>(null);
+
+  function toggleSelection(id: string) {
+    setSelected((ids) => {
+      if (ids.includes(id)) return ids.filter((selectedId) => selectedId !== id);
+      return ids.length < MAX_SELECTED ? [...ids, id] : ids;
+    });
+  }
 
   const loadPage = useCallback((after?: string) => {
-    if (busyRef.current) return;
-    busyRef.current = true;
+    if (pendingPage.current) return;
+    const controller = new AbortController();
+    pendingPage.current = controller;
     setError("");
     if (after) setLoadingMore(true);
     api
-      .listEvals(after)
+      .listEvals(after, controller.signal)
       .then(
         (page) => {
+          if (controller.signal.aborted) return;
           setRows((prev) => (after ? [...prev, ...page.evals] : page.evals));
+          if (!page.next_cursor && document.activeElement === loadMoreRef.current) {
+            pageSummaryRef.current?.focus();
+          }
           setCursor(page.next_cursor);
           setLoaded(true);
         },
         (err: unknown) => {
+          if (controller.signal.aborted) return;
           const text = evalReasonText(err);
           setError(text.nextStep ? `${text.message} ${text.nextStep}` : text.message);
         },
       )
       .finally(() => {
-        busyRef.current = false;
+        if (controller.signal.aborted) return;
+        pendingPage.current = null;
         setLoadingMore(false);
       });
   }, []);
 
   useEffect(() => {
     loadPage();
+    return () => {
+      pendingPage.current?.abort();
+      pendingPage.current = null;
+    };
   }, [loadPage]);
 
   return (
@@ -114,6 +136,7 @@ export function Evals() {
         />
       ) : (
         <>
+          <EvalComparisonPanel selected={selected} rows={rows} repoLabel={repoLabel} />
           <Card flush>
             {/* Scrolls sideways on a narrow screen; focusable so a keyboard user can reach the
                 columns past the edge. */}
@@ -128,6 +151,7 @@ export function Evals() {
                 <caption className="sr-only">Your evals, newest first</caption>
                 <thead>
                   <tr className="border-b border-edge text-[12.5px] text-muted">
+                    <th scope="col" className={TH}>Select</th>
                     <th scope="col" className={TH}>Repo</th>
                     <th scope="col" className={TH}>Issue</th>
                     <th scope="col" className={TH}>Status</th>
@@ -139,8 +163,20 @@ export function Evals() {
                 <tbody className="divide-y divide-edge">
                   {rows.map((row) => {
                     const repo = repoLabel(row.repo_id);
+                    const checked = selected.includes(row.id);
                     return (
                       <tr key={row.id} className="hover:bg-raised/40">
+                        <td className={TD}>
+                          <input
+                            type="checkbox"
+                            aria-label={`Select eval: ${repo}, issue #${row.issue_iid}, ${row.id}`}
+                            aria-describedby="eval-selection-limit"
+                            checked={checked}
+                            disabled={!checked && selected.length >= MAX_SELECTED}
+                            onChange={() => toggleSelection(row.id)}
+                            className="size-4 accent-brand"
+                          />
+                        </td>
                         <td className={`${TD} min-w-40`}>
                           <Link
                             to={`/evals/${encodeURIComponent(row.id)}`}
@@ -174,12 +210,19 @@ export function Evals() {
             </div>
           </Card>
           <div className="flex flex-wrap items-center gap-3 text-sm text-muted">
-            <span role="status">
+            <span role="status" tabIndex={-1} ref={pageSummaryRef}>
               {rows.length === 1 ? "1 eval" : `${rows.length} evals`}
               {cursor ? " shown" : ""}
             </span>
             {cursor && (
-              <Button variant="secondary" size="sm" disabled={loadingMore} onClick={() => loadPage(cursor)}>
+              <Button
+                ref={loadMoreRef}
+                variant="secondary"
+                size="sm"
+                aria-disabled={loadingMore}
+                className="aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+                onClick={() => loadPage(cursor)}
+              >
                 {loadingMore ? "Loading…" : "Load more"}
               </Button>
             )}

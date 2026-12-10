@@ -32,6 +32,8 @@ vi.mock("../lib/api", async (original) => ({
     deleteEval: vi.fn(),
     listRepos: vi.fn(),
     listEvals: vi.fn(),
+    compareEvals: vi.fn(),
+    putEvalWeights: vi.fn(),
     listProviders: vi.fn(),
     getBoard: vi.fn(),
     createEval: vi.fn(),
@@ -259,6 +261,91 @@ describe.each(["dawn", "ember"])("eval list at %s, 390px", (theme) => {
     expect(cell.getBoundingClientRect().width).toBeGreaterThanOrEqual(150);
     const lineHeight = parseFloat(getComputedStyle(atlas).lineHeight);
     expect(atlas.getBoundingClientRect().height).toBeLessThanOrEqual(lineHeight * 2 + 1);
+  });
+});
+
+describe.each(["dawn", "ember"])("eval comparison at %s, 390px", (theme) => {
+  it("supports keyboard selection and discovery with readable stats and owner weights", async () => {
+    await page.viewport(WIDTH, 844);
+    document.documentElement.setAttribute("data-theme", theme);
+    ctl.reset("fixtures");
+    vi.mocked(api.listEvals).mockImplementation(evalsApi.listEvals);
+    vi.mocked(api.compareEvals).mockImplementation(evalsApi.compareEvals);
+    vi.mocked(api.putEvalWeights).mockImplementation(evalsApi.putEvalWeights);
+    vi.mocked(api.listRepos).mockResolvedValue({
+      repos: [{ id: "repo-uzi", path_with_namespace: "vtmocanu/uzi" }] as Repo[],
+    });
+    render(
+      <MemoryRouter initialEntries={["/evals"]}>
+        <main className="min-w-0 px-4 py-4">
+          <Routes><Route path="/evals" element={<Evals />} /></Routes>
+        </main>
+      </MemoryRouter>,
+    );
+
+    const list = await screen.findByRole("region", { name: "Eval list" });
+    const checkbox = within(list).getByRole<HTMLInputElement>("checkbox", { name: /issue #4801,/ });
+    within(list).getByRole("link", { name: "#4810" }).focus();
+    await userEvent.tab();
+    expect(document.activeElement).toBe(checkbox);
+    expect(checkbox.matches(":focus-visible")).toBe(true);
+    expect(getComputedStyle(checkbox).boxShadow).not.toBe("none");
+    const box = checkbox.getBoundingClientRect();
+    expect(box.left).toBeGreaterThanOrEqual(list.getBoundingClientRect().left);
+    expect(box.right).toBeLessThanOrEqual(WIDTH);
+    await userEvent.keyboard(" ");
+    expect(checkbox.checked).toBe(true);
+
+    const submit = screen.getByRole("button", { name: "Compare selected evals" });
+    list.focus();
+    await userEvent.tab({ shift: true });
+    expect(document.activeElement).toBe(submit);
+    await userEvent.keyboard("{Enter}");
+    await screen.findByText("Pass-rate difference: Insufficient data");
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Compare evals" }));
+    expect(screen.getByText("20.655% to 100%")).toBeTruthy();
+    expect(screen.getByText("Active selector: Explicit IDs · 1 selected")).toBeTruthy();
+
+    await userEvent.tab();
+    await userEvent.tab();
+    await userEvent.tab();
+    const discover = screen.getByRole("button", { name: "Discover evals by fingerprint" });
+    expect(document.activeElement).toBe(discover);
+    expect(discover.matches(":focus-visible")).toBe(true);
+    await userEvent.keyboard("{Enter}");
+    await screen.findByText("Pass-rate difference: not assessed");
+    expect(screen.getByRole("heading", { name: "Eligible evals (3)" })).toBeTruthy();
+
+    const paired = screen.getByRole("region", { name: "Paired differences table" });
+    expect(paired.tabIndex).toBe(0);
+    expect(paired.scrollWidth).toBeGreaterThan(paired.clientWidth);
+    const pairedTable = within(paired).getByRole("table", { name: "Paired issue differences" });
+    expect(within(pairedTable).getByRole("cell", { name: "0.25 to 0.75" })).toBeTruthy();
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(WIDTH);
+
+    const quality = screen.getByRole("spinbutton", { name: "Quality weight" });
+    const cost = screen.getByRole("spinbutton", { name: "Cost weight" });
+    const activeTime = screen.getByRole("spinbutton", { name: "Active time weight" });
+    await page.getByRole("spinbutton", { name: "Quality weight" }).fill("75.01");
+    expect(document.activeElement).toBe(quality);
+    await userEvent.tab();
+    expect(document.activeElement).toBe(cost);
+    await userEvent.tab();
+    expect(document.activeElement).toBe(activeTime);
+    expect(getComputedStyle(activeTime).boxShadow).not.toBe("none");
+    await page.getByRole("spinbutton", { name: "Active time weight" }).fill("0");
+    await userEvent.tab();
+    const save = screen.getByRole("button", { name: "Save weights" });
+    expect(document.activeElement).toBe(save);
+    await userEvent.keyboard("{Enter}");
+    await screen.findByRole("columnheader", { name: "Saved weights" });
+    expect(screen.getByText("Weights saved.")).toBeTruthy();
+    expect(api.putEvalWeights).toHaveBeenCalledTimes(1);
+    const comparisonCalls = vi.mocked(api.compareEvals).mock.calls;
+    expect(comparisonCalls).toHaveLength(3);
+    expect(comparisonCalls[2][0]).toEqual(comparisonCalls[1][0]);
+    expect(document.activeElement).toBe(save);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(WIDTH);
   });
 });
 

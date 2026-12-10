@@ -205,6 +205,9 @@ import type {
   EvalCreateRequest,
   EvalHoldoutMetadata,
   EvalListPage,
+  EvalComparison,
+  EvalComparisonSelector,
+  EvalWeights,
   EvalPublicationCleanupVerification,
   EvalPublicationPolicy,
   EvalPublicationPolicyInput,
@@ -2744,6 +2747,13 @@ const realApi = {
       true,
       signal,
     ),
+  compareEvals: (selector: EvalComparisonSelector, signal?: AbortSignal) => {
+    const query = new URLSearchParams(selector.ids
+      ? { ids: selector.ids.join(",") }
+      : { fingerprint: selector.fingerprint });
+    return request<EvalComparison>("GET", `/evals/compare?${query}`, undefined, undefined, true, signal);
+  },
+  putEvalWeights: (weights: EvalWeights) => request<void>("PUT", "/evals/weights", weights),
   getEval: (id: string, signal?: AbortSignal) =>
     request<EvalView>("GET", `/evals/${encodeURIComponent(id)}`, undefined, undefined, true, signal),
   getEvalReport: async (id: string, signal?: AbortSignal) =>
