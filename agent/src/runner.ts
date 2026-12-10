@@ -11533,6 +11533,10 @@ export class RunRunner {
         await this.client.uploadEvalArtifact(flight.runId, flight.claimGeneration, captured, boundSignal, scanProof);
       });
     } catch (error) {
+      if (isCodexBoundaryError(error) && currentEvalOutputGuard(flight.runId)) {
+        const { actionError } = error as { actionError?: unknown };
+        if (actionError instanceof EvalArtifactUploadUnknownError) throw actionError;
+      }
       if (error instanceof EvalTrialError || error instanceof EvalOutputGuardError ||
           error instanceof EvalArtifactUploadUnknownError) throw error;
       flight.runLog.warn("eval artifact capture or upload failed", { error: flight.redactText(errMessage(error)) });

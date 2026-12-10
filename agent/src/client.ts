@@ -3153,7 +3153,7 @@ export class WorkerClient {
     await this.withGenerationFallback(included, (includeField) => {
       const body: MessagesRequest = { messages };
       if (includeField) body.claim_generation = generation;
-      return this.postJSON(path, body, this.httpTimeoutMs, signal);
+      return this.postEvalUsageJSON(runId, path, body, signal);
     });
   }
 
@@ -3176,8 +3176,18 @@ export class WorkerClient {
     await this.withGenerationFallback(included, (includeField) => {
       const wire: UsageWireRequest & { claim_generation?: number } = { ...body };
       if (includeField) wire.claim_generation = generation;
-      return this.postJSON(path, wire, this.httpTimeoutMs, signal);
+      return this.postEvalUsageJSON(runId, path, wire, signal);
     });
+  }
+
+  private async postEvalUsageJSON(runId: string, path: string, body: unknown, signal?: AbortSignal): Promise<unknown> {
+    const guard = currentEvalOutputGuard(runId);
+    if (!guard) return this.postJSON(path, body, this.httpTimeoutMs, signal);
+    const res = await this.fetchRaw("POST", path, body, this.httpTimeoutMs, signal);
+    if (res.status >= 400) throw await this.toError("POST", path, res);
+    if (ownedResponses.has(res)) await discardResponse(res);
+    else if (res.body) void res.body.cancel().catch(() => undefined);
+    if (res.status !== 204) guard.refuse();
   }
 
   async codeCrossCheckStatus(runId: string, generation: number, signal?: AbortSignal): Promise<CodeCrossCheckStatus> {
@@ -6709,6 +6719,7 @@ export class WorkerClient {
       const evalRun = guardedEvalJsonPath.exec(path)?.[1];
       const guard = evalRun === undefined ? undefined : currentEvalOutputGuard(evalRun);
       init.body = guard ? guard.encode(serialize) : serialize();
+      if (guard) init.redirect = "error";
     }
     return maintenanceFetch(this.transport ?? fetch, this.baseUrl + path, init,
       this.custodyAuthority && custody ? { authority: this.custodyAuthority, desc: custody } : undefined);

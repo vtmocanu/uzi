@@ -215,6 +215,11 @@ export class LeadConfigReporter {
    *  executor before the turn starts, bounded to {@link LEAD_CONFIG_ENTER_WAIT_MS}; the post then
    *  continues in the background. Never throws. */
   async enterPhase(phase: LeadPhase, request: LeadRequest): Promise<PhaseEntry> {
+    // Eval trials accept implement observations only. Do not enqueue an unsupported phase.
+    if (this.strictDelivery && phase !== "implement") {
+      this.lastPhase = phase;
+      return { phase, entry: 1 };
+    }
     let entry: PhaseEntry;
     let wait: Promise<void> | undefined;
     try {
@@ -254,6 +259,7 @@ export class LeadConfigReporter {
    *  when `entry` is still the latest of its phase and the observed side differs from the entry's last
    *  row, within the entry's observation budget. Never throws. */
   observe(entry: PhaseEntry, obs: LeadObservation): void {
+    if (this.strictDelivery && entry.phase !== "implement") return;
     try {
       const ps = this.phases[entry.phase];
       const es = ps.latest;

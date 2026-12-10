@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { test } from "node:test";
 import { WorkerClient } from "../src/client.js";
 import { runEvalGrade } from "../src/eval-grade.js";
@@ -119,6 +120,73 @@ test("generation compatibility rechecks each actual encoded variant under the or
   ]);
 });
 
+test("marked telemetry requires HTTP 204 and rejects redirects on both generation attempts", async t => {
+  const attempts: Array<number | undefined> = [];
+  let redirected = 0;
+  let fallback = false;
+  let status = 204;
+  const server = createServer(async (req, res) => {
+    const body: Buffer[] = [];
+    for await (const chunk of req) body.push(chunk);
+    if (req.url === "/api/worker/register") {
+      res.writeHead(200, { "Content-Type": "application/json" }).end('{"worker_id":"worker"}');
+      return;
+    }
+    if (req.url === "/wrong-endpoint") {
+      redirected++;
+      res.writeHead(204).end();
+      return;
+    }
+    const { claim_generation } = JSON.parse(Buffer.concat(body).toString());
+    attempts.push(claim_generation);
+    if (fallback && claim_generation !== undefined) {
+      res.writeHead(400, { "Content-Type": "application/json" }).end('{"error":"invalid request body"}');
+      return;
+    }
+    if (status === 307) {
+      res.writeHead(status, { Location: "/wrong-endpoint" }).end();
+      return;
+    }
+    res.writeHead(status, { "Content-Type": "application/json" }).end(status === 200 ? "{}" : undefined);
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const client = new WorkerClient(`http://127.0.0.1:${address.port}`, "join-fixture", "test", nullLogger());
+  await client.register("worker", "base", 1, undefined, capabilities);
+  const posts = {
+    messages: () => client.postMessages(id, [{ kind: "status", agent: "lead", seq: 1, payload: {} }], generation),
+    usage: () => client.postUsage(id, { messages: [], legs: [{ leg_id: "leg-fixture" }] }, generation),
+  };
+  for (const [route, post] of Object.entries(posts)) {
+    for (const useFallback of [false, true]) {
+      for (const replyStatus of [204, 200, 307]) {
+        await t.test(`${route} HTTP ${replyStatus} (generation fallback: ${useFallback})`, async () => {
+          fallback = useFallback;
+          status = replyStatus;
+          attempts.length = 0;
+          redirected = 0;
+          await withEvalOutputGuard(claim(), key, async () => {
+            if (status === 204) await post();
+            else if (status === 200) await assert.rejects(post(), { message: "eval_output_guard_refused" });
+            else await assert.rejects(post(), TypeError);
+          });
+          assert.deepEqual(attempts, fallback ? [generation, undefined] : [generation]);
+          assert.equal(redirected, 0);
+        });
+      }
+    }
+    fallback = false;
+    status = 200;
+    await post();
+    status = 307;
+    redirected = 0;
+    await post();
+    assert.equal(redirected, 1, "unmarked telemetry still follows redirects");
+  }
+});
+
 test("raw grade request checks decoded and Go-canonicalized strings and sends the original safe bytes", async () => {
   const calls: Request[] = [];
   const client = new WorkerClient("http://fixture.invalid", "join-fixture", "test", nullLogger(), {
@@ -188,7 +256,7 @@ test("strict lead config refuses an HTTP rejection, an expired drain or an overf
       active: true, logger: nullLogger(), strictDrain, timers: { setTimeout(fn) { queueMicrotask(fn); }, clearTimeout() {} } });
   }
   const rejected = makeReporter(async () => ({ kind: "http", status: 409 }));
-  await rejected.enterPhase("plan", request);
+  await rejected.enterPhase("implement", request);
   await assert.rejects(rejected.awaitPending(signal), /eval_output_guard_lead_config/);
   const legacy = makeReporter(async () => ({ kind: "http", status: 409 }), false);
   await legacy.enterPhase("plan", request);
@@ -204,9 +272,12 @@ test("strict lead config refuses an HTTP rejection, an expired drain or an overf
       await new Promise<void>(resolve => abort!.addEventListener("abort", () => resolve(), { once: true }));
       return { kind: "transport", error: new Error("cancelled") };
     });
-    await reporter.enterPhase("plan", request);
+    await reporter.enterPhase("implement", request);
     if (overflow) {
-      for (const phase of ["implement", "plan", "implement", "plan", "implement"] as const) await reporter.enterPhase(phase, request);
+      for (let index = 0; index < 5; index++) {
+        await reporter.enterPhase("plan", request);
+        await reporter.enterPhase("implement", request);
+      }
     }
     const waiting = reporter.awaitPending(drain.signal);
     if (!overflow) drain.abort();
