@@ -423,7 +423,12 @@ function Trials({ trials, settled, report }: { trials: EvalTrial[]; settled: boo
           aria-label="Trial table"
           tabIndex={0}
           data-testid="trial-scroller"
-          className="overflow-x-auto rounded-xl border border-edge bg-surface"
+          onFocus={(event) => {
+            if (event.target !== event.currentTarget && event.target instanceof HTMLElement) {
+              event.target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+            }
+          }}
+          className="overflow-x-auto scroll-pl-24 scroll-pr-2 rounded-xl border border-edge bg-surface"
         >
           <table className="w-full min-w-[34rem] text-left text-sm">
             <thead>

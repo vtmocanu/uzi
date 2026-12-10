@@ -1688,8 +1688,8 @@ const realApi = {
     }
     return request<CrossCheckHistoryDTO>("GET", `/cross-checks?${query}`);
   },
-  getRun: (id: string, reconciliationBeforeGateRevision?: number, passive = false, signal?: AbortSignal) =>
-    request<{ run: Run }>("GET", `/runs/${id}${reconciliationBeforeGateRevision === undefined ? "" : `?reconciliation_before_gate_revision=${reconciliationBeforeGateRevision}`}`, undefined, passive ? { "X-Uzi-Passive": "1" } : undefined, true, signal),
+  getRun: (id: string, reconciliationBeforeGateRevision?: number, passive = false) =>
+    request<{ run: Run }>("GET", `/runs/${id}${reconciliationBeforeGateRevision === undefined ? "" : `?reconciliation_before_gate_revision=${reconciliationBeforeGateRevision}`}`, undefined, passive ? { "X-Uzi-Passive": "1" } : undefined),
   /** The caller's own token/cost usage (PRD #40): lifetime + last-7-days + run count. */
   getUsage: () => request<SelfUsage>("GET", "/usage"),
   /** Factory-wide usage + per-user breakdown (PRD #40). Admin-only — a non-admin 403s. */

@@ -40,7 +40,7 @@ export function CandidateEvidence({ count }: { count?: EvalReportCandidate }) {
         ["Excluded (infrastructure)", count.infrastructure_failures],
         ...(allPassed ? [[count.infrastructure_failures ? "All counted trials passed" : "All trials passed", humanReason(allPassed)]] as [string, string][] : []),
       ]} />
-      {count.timing_notice && <p className="text-xs text-muted">{count.timing_notice}</p>}
+      {count.timing_notice && <p className="text-xs text-muted">{count.timing_notice} Response times depend on the provider endpoint’s hardware.</p>}
     </div>
   );
 }
@@ -291,7 +291,11 @@ function Pairwise({ report, labels }: { report: EvalReport; labels: Map<string, 
 function cleanupRefusal(err: unknown) {
   switch (err instanceof ApiError ? err.status : undefined) {
     case 404: return "Publication unavailable. Review the refreshed report.";
-    case 409: return "Cleanup could not be verified. Keep the forge connection and investigate the publication ID and ref with your forge administrator or support before retrying.";
+    case 409:
+      if (err instanceof ApiError && err.message === "eval publication changed during cleanup verification. Retry verification.") {
+        return "Publication changed during verification. Review the refreshed report and retry.";
+      }
+      return "Cleanup could not be verified. Keep the forge connection and investigate the publication ID and ref with your forge administrator or support before retrying.";
     case 429: return "Cleanup verification is busy. Retry shortly.";
     default: return "Cleanup verification failed. Review the refreshed report before retrying.";
   }

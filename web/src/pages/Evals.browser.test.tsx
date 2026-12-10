@@ -184,8 +184,6 @@ describe.each(["dawn", "ember"])("eval detail at %s, 390px", (theme) => {
     await userEvent.tab();
     expect(document.activeElement).toBe(a1.getByRole("link", { name: "Open the run for trial A1" }));
     await userEvent.tab();
-    expect(document.activeElement).toBe(a1.getByText("Trial token usage"));
-    await userEvent.tab();
     const lead = a1.getAllByText("Rubric and reviewer")[0];
     expect(document.activeElement).toBe(lead);
     expect(lead.matches(":focus-visible")).toBe(true);
@@ -198,7 +196,11 @@ describe.each(["dawn", "ember"])("eval detail at %s, 390px", (theme) => {
     await userEvent.tab();
     expect(document.activeElement).toBe(a1.getByText("Holdout evidence"));
     await userEvent.tab();
-    expect(document.activeElement).toBe(a1.getByRole("button", { name: "Download patch for trial A1" }));
+    const download = a1.getByRole("button", { name: "Download patch for trial A1" });
+    expect(document.activeElement).toBe(download);
+    const buttonBounds = download.getBoundingClientRect();
+    expect(buttonBounds.left).toBeGreaterThan(rows[0].getBoundingClientRect().right);
+    expect(buttonBounds.right).toBeLessThan(scroller.getBoundingClientRect().right);
     expect(api.getEvalPatch).not.toHaveBeenCalled();
 
     scroller.scrollLeft = scroller.scrollWidth;

@@ -478,7 +478,7 @@ describe("terminal eval evidence", () => {
         trial.ordinal === 1 ? { ...trial, cost_status: "metered", cost_usd: 0 } : trial),
       candidate_counts: [
         { label: "a", passes: 0, denominator: 1, infrastructure_failures: 0, ungraded: 1, all_trials_passed: "no" },
-        { label: "b", passes: 1, denominator: 1, infrastructure_failures: 1, all_trials_passed: "yes" },
+        { label: "b", passes: 1, denominator: 1, infrastructure_failures: 1, all_trials_passed: "yes", timing_notice: "Duration includes the selected provider's response time." },
       ],
     });
     renderAt("/evals/eval-completed");
@@ -492,6 +492,7 @@ describe("terminal eval evidence", () => {
     expect(arm("A").getByText("Failed").nextElementSibling?.textContent).toBe("1");
     expect(arm("A").getByText("Ungraded").nextElementSibling?.textContent).toBe("1");
     expect(arm("A").queryByText("All trials passed")).toBeNull();
+    expect(arm("B").getByText(/response times depend on the provider endpoint/i)).toBeTruthy();
     expect(arm("B").getByText("All counted trials passed").nextElementSibling?.textContent).toBe("Yes");
   });
 
