@@ -3,7 +3,7 @@
 **Issue**: #5028
 **Umbrella**: #4319
 **Priority / area**: High / security
-**Status**: M1 merged in #5066. M2 merged in #5085. M3 is approved, with validation pending. The M4 validation attempt failed at the existing Docker base layer. Hosted owner acceptance remains pending.
+**Status**: M1 merged in #5066. M2 merged in #5085. M3 is approved, with validation pending. The required `task test:codex-m4` check failed at the Docker image prerequisite. Hosted owner acceptance remains pending.
 **Entry prerequisites**: #4540 M1 and M2 merged (organization-funded Claude keys, PR #4888). Owner order (2026-12-05): no milestone is dispatched before both #4322 M3 and #4900 (organization-funded Claude evals) have merged; each milestone re-anchors on `main` at dispatch.
 **Disposition**: one milestone per gated run, no on-deck enrollment. Each PR is `non_closing` (`Refs #5028`). The issue closes when the owner acceptance rows pass.
 
@@ -155,7 +155,7 @@ outage left no replayable segment on the guarded lane. The three per-user key-sh
 retained their segments and attempted replay.
 On the pre-M3 base, the new admission regression returned 404 for a granted Codex definition.
 Removing the marker, D38 refusal or SQL capability gate in isolated exports failed the
-corresponding claim and eligibility assertions. The M4 validation attempt failed in the same
+corresponding claim and eligibility assertions. The required `task test:codex-m4` check failed in the same
 Docker prerequisite layer on the implementation and the base. Remaining in-run validation,
 exact-head PR CI and hosted owner acceptance are pending.
 

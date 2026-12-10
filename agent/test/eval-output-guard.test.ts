@@ -293,6 +293,31 @@ test("marked eval scope screens helper log records and fixes outer execution dia
   }), { message: "eval_grade_stopped" });
 });
 
+for (const [budget, observations, expected] of [["phase entry", 0, 9], ["observation and sequence", 4, 32]] as const) {
+  test(`strict lead config drains admitted reports after the ${budget} budget`, async () => {
+    const request = { modelSource: "builtin", effortMode: "runtime_default", effortSource: "builtin" } as const;
+    const rows: LeadConfigReportBody[] = [];
+    const reporter = new LeadConfigReporter({
+      client: { async recordLeadConfig(_id, row) { rows.push(row); return { kind: "ok" }; } },
+      runId: id, claimGeneration: generation, active: true, logger: nullLogger(), strictDrain: true,
+    });
+    for (let phaseEntry = 0; phaseEntry < 9; phaseEntry++) {
+      await reporter.enterPhase("plan", request);
+      const entry = await reporter.enterPhase("implement", request);
+      for (let observation = 0; observation < observations; observation++) {
+        reporter.observe(entry, {
+          model: `test-model-${observation}`, modelEvidence: null, effort: null, effortEvidence: null,
+        });
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    await reporter.awaitPending(signal);
+    assert.equal(rows.length, expected);
+    assert.equal(rows.at(-1)?.truncated, true);
+    assert.ok(rows.every(row => row.observed_model !== "test-model-3"));
+  });
+}
+
 test("strict lead config refuses an HTTP rejection, an expired drain or an overflowing queue", async () => {
   const request = { modelSource: "builtin", effortMode: "runtime_default", effortSource: "builtin" } as const;
   function makeReporter(recordLeadConfig: WorkerClient["recordLeadConfig"], strictDrain = true) {

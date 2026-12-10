@@ -229,7 +229,6 @@ export class LeadConfigReporter {
       }
       this.lastPhase = phase;
       if (ps.entries >= LEAD_CONFIG_MAX_ENTRIES) {
-        this.failStrictDelivery();
         // A 9th entry: record that later changes are not kept, once, then stop the phase.
         ps.entries += 1;
         entry = { phase, entry: ps.entries };
@@ -272,7 +271,6 @@ export class LeadConfigReporter {
       if (ps.stopped) return;
       if (sameObservation(es.lastObserved, obs)) return;
       if (es.observationRows >= LEAD_CONFIG_MAX_OBSERVATIONS_PER_ENTRY) {
-        this.failStrictDelivery();
         this.log.info("lead config: dropped an observation beyond the entry budget", {
           run_id: this.runId, phase: entry.phase, entry: entry.entry,
         });
@@ -296,7 +294,6 @@ export class LeadConfigReporter {
     observed: LeadObservation,
   ): Promise<void> | undefined {
     if (ps.lastSeq + 1 >= LEAD_CONFIG_MAX_SEQ) {
-      this.failStrictDelivery();
       // The next row would need the last seq: it becomes the truncation row carrying the latest known values.
       this.log.warn("lead config: seq budget exhausted; recording truncation", { run_id: this.runId, phase });
       es.lastObserved = observed;
