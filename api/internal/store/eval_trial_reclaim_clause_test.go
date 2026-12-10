@@ -79,6 +79,11 @@ func TestEvalTrialReclaimClauseSitesPinned(t *testing.T) {
 			}
 		}
 	}
+	wakeDemand := generatedQuerySQL(t, "hibernation.sql.go", "listHibernationWakeDemand")
+	recordedWake := "fn_codex_operator_eval_protocol_admits(hww.protocol_capabilities, r.harness, r.model_provider_key_mode)"
+	if strings.Count(wakeDemand, recordedWake) != 1 {
+		t.Errorf("ListHibernationWakeDemand must check the recorded worker's capabilities against the run's frozen mode")
+	}
 	for name := range evalSites {
 		if !seen[name] {
 			t.Errorf("missing eval eligibility query %s", name)

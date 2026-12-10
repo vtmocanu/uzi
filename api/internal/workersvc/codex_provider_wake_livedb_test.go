@@ -143,6 +143,50 @@ func TestProviderWakeCapabilityControls(t *testing.T) {
 	}
 }
 
+func TestCodexOrganizationEvalReplacesStaleWakeLiveDB(t *testing.T) {
+	p := newOpEvalClaimFor(t, harnessCodex)
+	f := &hibFx{t: t, env: p.env, svc: p.svc, set: &fakeHibSettings{on: true},
+		user: p.userID, repo: p.repoID, actor: HibernationActor{ID: p.userID, Label: "admin"}, deploy: uuid.NewString()}
+	f.svc.SetHibernationSettings(f.set)
+	f.advertise(1, 5, 0)
+	f.env.exec(`UPDATE workers SET status='offline' WHERE id=$1`, p.workerID)
+	run := p.runID()
+	caps := append(codexWakeCaps(), capability.CodexCustomModelV1, capability.CodexProviderOperatorV1,
+		capability.CodexProviderOperatorEvalV1, capability.EvalTrialV1, capability.EvalTrialReclaimV1)
+	recorded, replacement := f.sleepingWorker(), f.sleepingWorker()
+	setWakeCaps(f, recorded, caps)
+	setWakeCaps(f, replacement, caps)
+	wantCodexWake(t, f, run, recorded)
+
+	checkRecordedWake := func(want bool) {
+		t.Helper()
+		if got, err := f.env.q.WorkerHasPendingWakeDemand(f.env.ctx, recorded); err != nil || got != want {
+			t.Fatalf("recorded worker pending demand = %t, %v; want %t", got, err, want)
+		}
+		if got, err := f.env.q.RunHasWakingHibernationWake(f.env.ctx, run); err != nil || got != want {
+			t.Fatalf("run has an eligible waking worker = %t, %v; want %t", got, err, want)
+		}
+	}
+	checkRecordedWake(true)
+	if got := wakeCandidate(t, f, run); got != uuid.Nil {
+		t.Fatalf("valid wake did not exclude a second worker: %s", got)
+	}
+	if got, err := f.svc.DemandWake(f.env.ctx, run, replacement); err != nil || got != DemandWakeNone {
+		t.Fatalf("valid recorded wake accepted a replacement: %v, %v", got, err)
+	}
+
+	f.env.exec(`UPDATE workers SET protocol_capabilities=array_remove(protocol_capabilities, $2) WHERE id=$1`,
+		recorded, capability.CodexRuntimeV3)
+	checkRecordedWake(false)
+	if got := wakeCandidate(t, f, run); got != replacement {
+		t.Fatalf("demand behind runtime-ineligible recorded wake = %s, want %s", got, replacement)
+	}
+	if f.wakeWorker(run) != recorded {
+		t.Fatal("test must exercise replacement before stale wake cleanup")
+	}
+	wantCodexWake(t, f, run, replacement)
+}
+
 func TestCodexProviderWakePlacementLiveDB(t *testing.T) {
 	for _, tc := range []struct {
 		name string
