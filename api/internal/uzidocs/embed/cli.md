@@ -4751,8 +4751,8 @@ A run's raw `status` (in `run get --json`, `run list --json` and
   example the switch landed before it was saved, on any account), starts one
   fresh session in the same directory with a `resume_lineage_break` notice,
   reason `credential_switch_resume_refused`; with a separate planning model,
-  when the refused resume was the turn checking the planning settings, that
-  fresh session must pass the same check first, otherwise the run is held).
+  that fresh session must pass the planning settings check first, otherwise
+  the run is held).
   If the worker cannot prove whether that switch took effect, the run is
   `paused` with no hold reason and a `credential_switch_uncertain` message in
   the run feed (posted by the worker):

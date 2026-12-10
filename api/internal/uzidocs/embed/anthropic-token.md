@@ -358,10 +358,9 @@ regardless of the worker.
   landed before the session was saved), the run continues once in a fresh
   session in the same directory and the feed notes the break
   (`resume_lineage_break`, reason `credential_switch_resume_refused`). With a
-  separate planning model, when the refused resume was itself the turn checking
-  the planning settings (a resumed planning turn or the first implementation
-  turn), that fresh session must first pass the same check; if the refusal
-  cannot be confirmed or the check fails, the run is held instead
+  separate planning model, that fresh session must first pass the planning
+  settings check; if the refusal cannot be confirmed or the check fails, the
+  run is held instead
   ([planning model](worker-model.md)). An older worker releases its claim at
   the next opportunity instead, losing at most the step in flight (the run
   page says so before you confirm); the next claim then carries the token. Switching to a token that looks tight can warn instead of refuse

@@ -917,11 +917,9 @@ interface RunDrive {
   /** PRD #3252 D8: phases whose settings barrier returned a passing verdict this claim. Set only by that
    *  verdict, so an in-place restart or an event-free retry before a verdict verifies again. */
   phaseVerified?: Set<"plan" | "implement">;
-  /** Issue #5065: whether the most recent driveTurn required the settings barrier (its `verifyPhase`). */
-  lastTurnVerifyRequired?: boolean;
   /** Issue #5065: the phase whose fresh restart after a refused resume must pass the settings barrier even
-   *  though it has no session to resume. Set by the refusal arm when the refused attempt required
-   *  verification; it outranks an earlier verdict and is cleared only once a query of that phase has both
+   *  though it has no session to resume. Set by the refusal arm on every run with phase settings
+   *  (an earlier verdict in the phase excuses only resumes); it outranks an earlier verdict and is cleared only once a query of that phase has both
    *  passed its own settings verdict and established a session. */
   forceVerifyPhase?: "plan" | "implement";
 }
@@ -5388,7 +5386,6 @@ export class SdkExecutor implements Executor {
     state.lastTurnPostSwitch = postSwitchResume;
     state.lastTurnModelEvidence = false;
     state.lastTurnFailedTerminal = false;
-    state.lastTurnVerifyRequired = false;
     // A trip may already be pending (e.g. a cancel that landed during the gate).
     if (state.tripReason) throw this.tripError(state);
 
@@ -5530,7 +5527,6 @@ export class SdkExecutor implements Executor {
       // re-drive of the replacement verifies again too.
       const verifyPhase = ctx.config?.plan_phase !== undefined && (state.forceVerifyPhase === phase ||
         (!state.phaseVerified?.has(phase) && (phase === "implement" || resumeId !== undefined)));
-      state.lastTurnVerifyRequired = verifyPhase;
       const request: RunTurnRequest = {
         semanticPlanning: ctx.semanticPlanning,
         ownerDecisionRequested: ctx.completionInterlock === true && resolveRunKind(ctx.kind) === "issue" && !ctx.interactive,
@@ -5983,9 +5979,10 @@ export class SdkExecutor implements Executor {
                   !(err instanceof LimitReachedError) && isResumeTranscriptIncompatible(err)))) {
             resumeRefusalSpent = true;
             resumeId = undefined;
-            // Issue #5065: the fresh restart has no resume, so it would skip the settings barrier; when the
-            // refused attempt required it, the restart must pass it before its prompt is sent.
-            if (state.lastTurnVerifyRequired === true) state.forceVerifyPhase = phase;
+            // Issue #5065: the fresh restart has no resume, so it would skip the settings barrier. On a run with
+            // phase settings it is a new query that needs its own verdict before its prompt is sent, whether or not
+            // the refused attempt was barrier-checked (an earlier verdict in this phase excuses only resumes).
+            if (ctx.config?.plan_phase !== undefined) state.forceVerifyPhase = phase;
             // The refused attempt may have consumed beforeDispatch's once-only suffix (the interrupted-calls
             // note, issue #3179): the restart re-sends exactly what that dispatch appended.
             replayAfterEventFree = hookConsulted;

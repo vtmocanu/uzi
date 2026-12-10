@@ -1389,6 +1389,44 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         assert.strictEqual(gates, 2);
       });
 
+      it("a phase verified before the switch still makes the fresh restart verify: a mismatch holds before its prompt", async () => {
+        // Implement turn 1 passes its barrier (the implement phase is now verified). The switch trips before turn 2
+        // is dispatched. The post-switch resume of S skips the barrier (the phase is already verified) and is
+        // refused. The fresh restart is a new query with no verdict of its own, so it must still verify.
+        const cancel = new AbortController();
+        const hook = applying();
+        const initS = { type: "system", subtype: "init", session_id: "S" } as unknown as SDKMessage;
+        const freshImpl: Script = [
+          { type: "system", subtype: "init", session_id: "S2" } as unknown as SDKMessage,
+          ...doneTurn("S2"),
+        ];
+        const { queryFn, turns } = barrierQueries([
+          { script: [initS, submitPlan("# Plan", "S"), resultSuccess("S")] },
+          { script: [initS, resultSuccess("S")] },
+          { script: [refusalFrame("S")] },
+          { script: freshImpl, applied: () => ({ model: "claude-opus-5-5", effort: "high" }) },
+          { script: doneTurn("S2") },
+        ]);
+        const { ctx } = makeCtx({
+          ...hook.overrides,
+          config: PHASE_CONFIG,
+          signal: cancel.signal,
+          reportIteration: async (n) => { if (n === 2) cancel.abort(new CredentialSwitchSignal()); return undefined; },
+        });
+        const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 0 }).run(ctx);
+        const [, impl1, refused, fresh] = turns;
+        assert.ok(impl1!.settingsAt !== undefined && impl1!.settingsAt < impl1!.promptAt!, "implement turn 1 passed its barrier before the switch");
+        assert.strictEqual(refused!.resume, "S");
+        assert.strictEqual(refused!.token, NEW_OAUTH);
+        assert.strictEqual(refused!.settingsAt, undefined, "the post-switch resume skipped the barrier: the phase was already verified");
+        assert.strictEqual(result.phaseSwitchHeld?.cause, "model_mismatch", "the implement phase holds on the mismatch");
+        assert.strictEqual(result.phaseSwitchHeld?.phase, "implement");
+        assert.strictEqual(fresh!.resume, undefined, "one restart without resume");
+        assert.ok(fresh!.settingsAt !== undefined, "the fresh restart's settings were read");
+        assert.strictEqual(fresh!.promptAt, undefined, "no prompt reached the mismatched fresh restart");
+        assert.strictEqual(turns.length, 4, "no further query");
+      });
+
       it("a resume that no switch armed keeps today's hold: the rejected barrier is never read past", async () => {
         const { queryFn, turns } = barrierQueries([{ refusalOf: "sess-1" }, { script: freshPlan }]);
         const { ctx } = makeCtx({ config: PHASE_CONFIG, sessionId: "sess-1" });
