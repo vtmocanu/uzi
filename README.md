@@ -33,7 +33,7 @@ Not a *fully* dark factory, and on purpose: those two decisions stay human, and 
   <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/readme/dashboard-dark.png">
       <img src=".github/readme/dashboard-light.png" width="820"
-           alt="The uzi dashboard: active runs, workers online, recent runs, and usage">
+           alt="The uzi dashboard: decisions waiting on you, the issue pipeline from queued to PR open, active runs, and fleet capacity">
     </picture>
 </p>
 
@@ -60,7 +60,7 @@ The unit of work is an **issue**, not a chat message. The forge stays the source
   <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/readme/run-plan-gate-dark.png">
       <img src=".github/readme/run-plan-gate-light.png" width="820"
-           alt="A run paused at the plan-approval gate, with the proposed plan in view">
+           alt="A run paused at the plan-approval gate: the agent picker, proposed milestones, run requirements, and the plan">
     </picture>
 </p>
 
@@ -131,7 +131,7 @@ Nothing about a run is a black box. A per-agent activity feed shows what each ro
   <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/readme/activity-dark.png">
       <img src=".github/readme/activity-light.png" width="760"
-           alt="The run activity feed grouped by agent: lead, coder, reviewer, auditor, and fact-checker, each with its current step and milestone">
+           alt="The run activity feed grouped by agent (lead, worker, reviewer, coder, and tester) with each agent's recent activity">
     </picture>
 </p>
 
@@ -161,7 +161,7 @@ An optional **run judge** gives every finished run a retrospective: it reads the
   <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/readme/run-judge-dark.png">
       <img src=".github/readme/run-judge-light.png" width="820"
-           alt="A finished run's judge review: a verdict, a retrospective, token and cost stats, and a triage panel">
+           alt="A finished run's judge review: a verdict, a structured retrospective, token and cost stats, and three recommendations to triage">
     </picture>
 </p>
 
@@ -187,7 +187,7 @@ uzi ships a catalogue of standing automations you can enable per repo, so the fa
   <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/readme/schedules-dark.png">
       <img src=".github/readme/schedules-light.png" width="820"
-           alt="The schedules page, showing the standing automations including feature bingo">
+           alt="The schedules page: the standing automations, including CI repair, on-deck, bug-triage and planned-work sweeps, and self-improvement">
     </picture>
 </p>
 
@@ -224,7 +224,7 @@ An agent drives it fully headless with a Bearer token in `UZI_TOKEN`: no browser
   <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/readme/tui-floor-dark.png">
       <img src=".github/readme/tui-floor-light.png" width="760"
-           alt="The uzi TUI floor view: runs waiting at the plan gate, runs in flight, and account rate-limit meters">
+           alt="The uzi TUI floor view: runs that need you at the plan gate, runs in flight with account and cost, finished runs with judge verdicts, and account rate-limit meters">
     </picture>
 </p>
 
@@ -232,7 +232,7 @@ An agent drives it fully headless with a Bearer token in `UZI_TOKEN`: no browser
   <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/readme/tui-transcript-dark.png">
       <img src=".github/readme/tui-transcript-light.png" width="760"
-           alt="The uzi TUI run view: the crew, milestones, account rate-limit meters, and the live agent transcript">
+           alt="The uzi TUI run view: the crew with the lead's context meter, progress, milestones, spend, account rate-limit meters, and the live agent transcript">
     </picture>
 </p>
 

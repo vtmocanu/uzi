@@ -920,13 +920,23 @@ func laneMsgs(now time.Time) []apitypes.MessageDTO {
 		msgDTO(2, "tool_use", "coder", "toolu_01aaaaaa3v6ptu", "scheduler headroom", "`Edit`", now.Add(-90*time.Second)),
 		msgDTO(3, "text", "coder", "toolu_01aaaaaa3v6ptu", "scheduler headroom", "Adjusted `pollInterval` to back off when the usage window is within 10% of the cap. Running the unit tests now.", now.Add(-40*time.Second)),
 		msgDTO(4, "tool_use", "tester", "toolu_01bbbbbb2k9xqf", "regression sweep", "`Bash`", now.Add(-8*time.Second)),
-		// A lead usage frame carrying a cool/quiet context reading (pct 62, below the 70 molten
+		// A lead text frame carrying a cool/quiet context reading (pct 62, below the 70 molten
 		// cutoff) so it renders un-accented (faint) — matching the issue's mock, which shows 62%.
 		// This exercises the crew rail's inline context-window meter (#565) in the regenerated scenes.
+		// Production rides the reading on the lead's ordinary text frames ({text, usage, context}),
+		// never on a standalone "usage"-kind frame, which the transcript would draw as raw JSON.
 		// Placed LAST so the fixture's slice order is ascending seq (1,2,3,4,5); addFrame appends in
 		// slice order without sorting, matching production's always-ascending seq.
-		leadCtxMsg(5, 124000, 200000, 62, now.Add(-30*time.Second)),
+		leadTextCtxMsg(5, "Both subagents are on it. I'll review the diff once the regression sweep is green.", 124000, 200000, 62, now.Add(-30*time.Second)),
 	}
+}
+
+// leadTextCtxMsg is a lead text frame that also carries a usage object and a top-level
+// "context" reading, the production shape the crew rail's context meter reads (#565).
+func leadTextCtxMsg(seq int32, text string, used, window, pct float64, at time.Time) apitypes.MessageDTO {
+	agent := "lead"
+	payload := fmt.Sprintf(`{"text":%s,"usage":{"input_tokens":1},"context":{"used":%v,"window":%v,"pct":%v}}`, quoteJSON(text), used, window, pct)
+	return apitypes.MessageDTO{Seq: seq, Kind: "text", CreatedAt: at, Agent: &agent, Payload: json.RawMessage(payload)}
 }
 
 // detailAccountingBackfill drives retained lead/child accounting through the real
@@ -1121,9 +1131,9 @@ func crewAutofoldMsgs(now time.Time) []apitypes.MessageDTO {
 		msgDTO(8, "tool_use", "reviewer", "toolu_rev01gggg", "Review the backoff diff", "`Read`", now.Add(-90*time.Second)),
 		msgDTO(9, "tool_use", "auditor", "toolu_aud01hhhh", "Audit the trust boundary", "`Grep`", now.Add(-80*time.Second)),
 		msgDTO(10, "tool_use", "documenter", "toolu_doc01iiii", "Update the scheduler docs", "`Edit`", now.Add(-30*time.Second)),
-		// A lead usage frame so the crew rail's inline context-window meter (#565) shows on the
+		// A lead text frame carrying a context reading so the crew rail's inline context-window meter (#565) shows on the
 		// lead lane, matching detail-running. Placed last: addFrame appends in ascending seq.
-		leadCtxMsg(11, 124000, 200000, 62, now.Add(-20*time.Second)),
+		leadTextCtxMsg(11, "Crew dispatched; waiting on the regression sweep.", 124000, 200000, 62, now.Add(-20*time.Second)),
 	}
 }
 
