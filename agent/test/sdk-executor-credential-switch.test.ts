@@ -1815,6 +1815,32 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         declined(r, 3);
       });
 
+      // Mutation B3: the positive replay exemption `interruptedContextDelivered && !(replay && firstOrdinaryOwner)` is
+      // dropped to `= interruptedContextDelivered`. The first implement dispatch carried the interrupted snapshot, a
+      // switch interrupted it before model evidence, and the replay (the first ordinary owner of that context) is
+      // refused: the replay re-delivers the snapshot itself, so the fresh restart is allowed and carries it.
+      it("B3: a refused resume of the first-turn replay that carried the snapshot restarts once with the snapshot note", async () => {
+        const cancel = new AbortController();
+        const interrupt: Script = (signal) => { cancel.abort(new CredentialSwitchSignal()); return hangUntilAbort(signal); };
+        const r = await driveWith({
+          plan: `# Plan\n${PLAN_TOKEN}`,
+          before: [interrupt],
+          ctx: {
+            interruptedSnapshot: { base: "interrupted", interruptedEdits: false, commits: 0 },
+            config: { max_iterations: 5 },
+            signal: cancel.signal,
+            reportIteration: async () => undefined,
+          },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.strictEqual(r.outcome, undefined, String(r.outcome));
+        assert.strictEqual(r.turns.length, 4, "plan, interrupted turn, refused replay, one fresh restart");
+        assert.match(r.prompts[2]!, /unvalidated interrupted snapshot/, "the replay carried the snapshot");
+        assert.strictEqual(r.turns[3]!.resume, undefined, "the restart resumes nothing");
+        assert.match(r.prompts[3]!, /unvalidated interrupted snapshot/, "the restart re-delivers the snapshot note");
+        assert.match(r.prompts[3]!, new RegExp(PLAN_TOKEN), "the restart restates the plan");
+        assert.strictEqual(refusal(r.emits).length, 1);
+      });
+
       // D(i): an owner clarification answered on an earlier implement turn (ask_user), then a later refusal.
       it("D1: an implement clarification answer on an earlier turn fails a later refused resume closed", async () => {
         const ask: Script = [{

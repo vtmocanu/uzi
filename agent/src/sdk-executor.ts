@@ -3397,7 +3397,7 @@ export class SdkExecutor implements Executor {
       // Issue #5065: the follow-up text built from a park_run answer (bare answers, the question is not restated), so a
       // session-less rebuild of the turn that carries it fails closed.
       let parkRunFollowUp: string | undefined;
-      let completionRework:{ text: string; answered: boolean } | undefined;
+      let completionRework: { text: string; answered: boolean } | undefined;
       // Issue #1800 / #3137: the owner's follow-up batch (never empty), built (fillOwnerBatch) from steering ONLY immediately before an
       // ordinary implement prompt is built, carried across loop iterations, and cleared only when
       // the turn whose prompt held it first yields a model-evidencing event (evidencesModelProcessing;
