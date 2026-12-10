@@ -205,12 +205,17 @@ describe("owner eval report", () => {
   });
 
   it("preserves distinct int64 app IDs in live-target CI evidence", async () => {
+    const name = 'unit example "app_id":9007199254740993, evidence';
     stubFetch(() => new Response(
-      '{"publications":[{"ci_on_live_target":{"checks":[{"app_id":9007199254740992,"name":"unit"},{"app_id":9007199254740993,"name":"unit"},{"app_id":4,"name":"unit"}]}}]}',
+      '{"admission_summary":{"publication":{"expected_check_pairs":[{"app_id":9007199254740992,"name":"unit"}]}},"publications":[{"ci_on_live_target":{"checks":[' +
+      `{"app_id":9007199254740992,"name":${JSON.stringify(name)}},{"app_id":9007199254740993,"name":"unit"},{"app_id":4,"name":"unit"}` +
+      ']}}]}',
     ));
     const report = await api.getEvalReport("e1");
     expect(report.publications?.[0]?.ci_on_live_target?.checks.map((check) => check.app_id))
       .toEqual(["9007199254740992", "9007199254740993", 4]);
+    expect(report.publications?.[0]?.ci_on_live_target?.checks[0].name).toBe(name);
+    expect(report.admission_summary.publication?.expected_check_pairs?.[0].app_id).toBe(9007199254740992);
   });
 
   it("parses a patch refusal as an ApiError and aborts an in-flight download", async () => {

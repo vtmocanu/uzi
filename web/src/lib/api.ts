@@ -535,15 +535,24 @@ async function readApiJson<T>(res: Response, notifyUnauthorized = true, parse = 
 
 const evalReportIdentifierFields = new Set(["app_id", "pr_id", "pr_number", "repository_id", "check_run_id"]);
 
-function parseEvalReport(text: string): unknown {
-  return JSON.parse(text, (key: string, value: unknown, context?: { source?: string }) => {
-    if (!evalReportIdentifierFields.has(key) || typeof value !== "number" || Number.isSafeInteger(value)) {
-      return value;
-    }
-    // Parse the full int64 without rounding when primitive source is supported.
-    const source = context?.source;
-    return source && /^\d+$/.test(source) ? source : null;
-  });
+function parseEvalReport(text: string): EvalReport {
+  // Consume full JSON string tokens so digits inside quoted evidence or names are untouched.
+  const exactIDs = text.replace(/("(?:[^"\\]|\\[\s\S])*")(?:([\t\n\r ]*:[\t\n\r ]*)([0-9]{16,})(?=[\t\n\r ]*[,}]))?/g,
+    (match, key: string, separator?: string, digits?: string) =>
+      digits && evalReportIdentifierFields.has(key.slice(1, -1)) && !Number.isSafeInteger(Number(digits))
+        ? `${key}${separator}"${digits}"`
+        : match,
+  );
+  const report: EvalReport = JSON.parse(text);
+  if (exactIDs === text || !report.publications) return report;
+
+  // Keep the embedded frozen view on the same DTO as the light endpoint.
+  const exactReport: EvalReport = JSON.parse(exactIDs);
+  for (const [index, publication] of report.publications.entries()) {
+    const ci = exactReport.publications?.[index]?.ci_on_live_target;
+    if (ci) publication.ci_on_live_target = ci;
+  }
+  return report;
 }
 
 // moduleApiRequest is the transport behind a runtime web module's `sdk.api.request`

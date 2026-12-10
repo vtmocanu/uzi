@@ -521,7 +521,7 @@ describe("terminal eval evidence", () => {
     }
   });
 
-  it.each(["success", "refusal"] as const)("queues a fresh report after cleanup %s", async (outcome) => {
+  it.each(["success", "refusal", "conflict"] as const)("queues a fresh report after cleanup %s", async (outcome) => {
     const original = await evalsApi.getEvalReport("eval-completed");
     const identity = original.publications?.find((p) => p.rename_cleanup)?.rename_cleanup;
     let finishRead: (report: EvalReport) => void = () => {};
@@ -529,6 +529,9 @@ describe("terminal eval evidence", () => {
       finishRead = resolve;
     }));
     if (outcome === "refusal") mocked.verifyEvalPublicationCleanup.mockRejectedValueOnce(new ApiError(409, "not verified"));
+    if (outcome === "conflict") mocked.verifyEvalPublicationCleanup.mockRejectedValueOnce(new ApiError(
+      409, "eval publication changed during cleanup verification. Retry verification.",
+    ));
 
     renderAt("/evals/eval-completed");
     const verify = await screen.findByRole("button", { name: "Verify cleanup for trial A2" });
@@ -537,7 +540,12 @@ describe("terminal eval evidence", () => {
     fireEvent.click(screen.getByRole("button", { name: "Refresh report" }));
     expect(mocked.getEvalReport).toHaveBeenCalledTimes(2);
     fireEvent.click(verify);
-    const notice = await screen.findByText(outcome === "success" ? /Cleanup verified/ : /Cleanup could not be verified/);
+    const expectedNotice = {
+      success: /Cleanup verified/,
+      refusal: /Cleanup could not be verified/,
+      conflict: /Publication changed during verification. Review the refreshed report and retry./,
+    };
+    const notice = await screen.findByText(expectedNotice[outcome]);
     expect(document.activeElement).toBe(notice);
     expect(mocked.verifyEvalPublicationCleanup).toHaveBeenCalledWith(identity?.publication_id, expect.any(AbortSignal));
     expect(mocked.getEvalReport).toHaveBeenCalledTimes(2);
