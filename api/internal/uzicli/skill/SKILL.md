@@ -214,7 +214,7 @@ uzi run logs <run-id> [--follow] [--after <seq>] [--tail <n>]
 uzi run plan <run-id> [--version N] [--diff] [--json]
 uzi run wait <run-id> [--until <status,...>] [--interval <dur>] [--timeout <dur>] [--min-plan-seq <n>]
 uzi run review <run-id>
-uzi run create --repo <repo-id> --issue <issue-iid> [--wait-on-limit[=false]] [--mr-rework[=false]] [--plan-file <path>] [--agent-source own|repo] [--exclude-agents <a,b>] [--planned-commit <sha>] [--require-base] [--token <label>|auto|default|inherit] [--harness claude|codex] [--model <id>] [--effort low|medium|high|xhigh|max]
+uzi run create --repo <repo-id> --issue <issue-iid> [--wait-on-limit[=false]] [--mr-rework[=false]] [--plan-file <path>] [--agent-source own|repo] [--exclude-agents <a,b>] [--planned-commit <sha>] [--require-base] [--token <label>|auto|default|inherit] [--harness claude|codex] [--provider <name|uuid>|none] [--model <id>] [--effort low|medium|high|xhigh|max]
 uzi run approve <run-id> [--agent-source own|repo] [--exclude-agents <a,b>] [--token <label>|auto|default|inherit] [--expected-gate-revision <n>]
 uzi run reject <run-id> [--message <text>] [--expected-gate-revision <n>]
 uzi run revise <run-id> [--message <text>] [--expected-gate-revision <n>]
@@ -242,10 +242,10 @@ uzi run held <run-id> [--json]
 uzi run held expire <run-id> [--yes]
 uzi run lead-config <run-id> [--json]
 uzi run fetches <run-id> [--json]
-uzi schedule create --repo <repo-id> [--repo <repo-id>]... (--issue <iid> | --sweep [--label <l>]... [--create-missing-labels] | --prompt <text> | --ci-watch [--workflow <key|name>]... [--prompt <text>]) (--at <rfc3339> | --cron <expr>) [--tz <iana>] [--enabled[=false]] [--auto-approve[=false]] [--wait-on-limit] [--remove-label-on-dispatch[=false]] [--mr-rework[=false]] [--output mr|issues] [--token <label>|auto|default|inherit] [--harness claude|codex]
+uzi schedule create --repo <repo-id> [--repo <repo-id>]... (--issue <iid> | --sweep [--label <l>]... [--create-missing-labels] | --prompt <text> | --ci-watch [--workflow <key|name>]... [--prompt <text>]) (--at <rfc3339> | --cron <expr>) [--tz <iana>] [--enabled[=false]] [--auto-approve[=false]] [--wait-on-limit] [--remove-label-on-dispatch[=false]] [--mr-rework[=false]] [--output mr|issues] [--token <label>|auto|default|inherit] [--harness claude|codex] [--provider <name|uuid>|none]
 uzi schedule list
 uzi schedule get <schedule-id> [--episodes-cursor <cursor>]
-uzi schedule edit <schedule-id> [--workflow <key|name>... | --clear-workflows] [--repo <repo-id>] [--cron <expr> | --at <rfc3339>] [--tz <iana>] [--prompt <text>] [--label <l>]... [--create-missing-labels] [--guidance <text> | --clear-guidance] [--max-issues <n> | --clear-max-issues] [--output mr|issues|""] [--auto-approve[=false]] [--wait-on-limit[=false]] [--remove-label-on-dispatch[=false]] [--mr-rework[=false] | --clear-mr-rework] [--model <alias|id>] [--apply-model-to-agents[=false]] [--token <label>|auto|default|inherit] [--harness claude|codex|""]
+uzi schedule edit <schedule-id> [--workflow <key|name>... | --clear-workflows] [--repo <repo-id>] [--cron <expr> | --at <rfc3339>] [--tz <iana>] [--prompt <text>] [--label <l>]... [--create-missing-labels] [--guidance <text> | --clear-guidance] [--max-issues <n> | --clear-max-issues] [--output mr|issues|""] [--auto-approve[=false]] [--wait-on-limit[=false]] [--remove-label-on-dispatch[=false]] [--mr-rework[=false] | --clear-mr-rework] [--model <alias|id>] [--apply-model-to-agents[=false]] [--token <label>|auto|default|inherit] [--harness claude|codex|""] [--provider <name|uuid>|none|""]
 uzi schedule pause <schedule-id>
 uzi schedule resume <schedule-id>
 uzi schedule pause-all --until <when>
@@ -290,7 +290,7 @@ uzi provider create --name <name> --base-url <url> [--auth-style bearer|x_api_ke
 uzi provider edit <name|id> [--name <name>] [--model <alias>=<model>[:<window>] ...]
 uzi provider test <name|id>
 uzi provider retire <name|id>
-uzi provider use <name|id> | --none
+uzi provider use <name|id> | --none --engine claude|codex
 uzi rate-limits [--provider claude|codex]
 uzi memory list
 uzi memory rm <memory-id>
@@ -783,6 +783,17 @@ uzi version
   `--harness claude|codex` picks which harness this run uses, validated client-side
   before any request; omit it to let the server resolve your effective default. A value
   outside `claude`/`codex` is a usage error before any request is sent.
+
+  `--provider <name|uuid>|none` is an explicit choice for this issue start.
+  Omit it for normal account source resolution. A named gateway selects its
+  engine, requires your own enabled key (including on a shared definition),
+  and must agree with any explicit harness and issue harness label. Remove
+  any vendor token override before choosing it. For vendor credentials
+  only, use `--provider none`, which bypasses both account provider sources.
+  For example, `uzi run create --repo "$REPO_ID" --issue 42 --provider code-gw`
+  uses that gateway without changing Settings. Use a UUID for an ambiguous
+  name. Inspect `run get --json` for `provider_choice` (`named` or `none`)
+  and the bound `provider_id`. Resume keeps the original binding and choice.
 
   `--model <id>` and `--effort low|medium|high|xhigh|max` choose this run's model and
   reasoning effort (PRD #3250). Each is sent only when passed, verbatim, and frozen on
@@ -1312,6 +1323,15 @@ nothing a manual start cannot.
     Anthropic credential override every run this schedule fires carries — the same
     label/mode vocabulary as `run set-token` above, resolved client-side. Omit it and a
     fired run has no override (inherits the claiming worker's binding).
+  - `--provider <name|uuid>|none` applies to pinned-issue and sweep schedules.
+    Omit on create to inherit your account sources at fire time. Omit on edit
+    to preserve the saved choice. `schedule edit "$SCHEDULE_ID" --provider ""`
+    clears the choice to inheritance, while `--provider none` saves vendor-only
+    mode. `schedule get` shows the choice. A disabled or missing key, deleted
+    or retired gateway, or disallowed URL leaves a named choice saved.
+    A one-time scheduled fire holds on that refusal, a recurring fire skips
+    and advances, and `run-now` returns the skip without changing cadence or
+    fire history. See `uzi docs show scheduling` for repair and rollout.
   - `--harness claude|codex` (valid on every target, including `self_improve` defaults)
     pins the harness every run this schedule fires uses; omit it to resolve the
     effective harness per fire instead of pinning one.
@@ -2076,8 +2096,9 @@ into `file`/`dismiss`/`resolve`. `undo` keys on the `disposition_id` field (read
   before you branch on the value. An un-pooled token reports `not_pooled` there
   rather than the table's `-`.
 - `uzi token test <label> [--kind anthropic|codex|openai-key]` — test one enabled credential on demand. A label shared by kinds requires `--kind`. The response is a bounded, metadata-only outcome (`ok`, `rejected`, `permission_denied`, or `inconclusive`); Anthropic may spend about one token on its Messages check. Saving a credential does not wait for this verdict.
-- `uzi provider list|create|edit|test|retire|use` — your model providers: named
-  Anthropic-compatible gateways Claude can be pointed at (docs: `uzi docs show providers`).
+- `uzi provider list|create|edit|test|retire|use` — named Anthropic-compatible
+  gateways for Claude and Responses-compatible gateways for Codex. See
+  `uzi docs show providers`.
   `list` shows NAME, URL, AUTH, MODELS, KEY (`yes`/`no`/`disabled`), TEST (`<auth>/<tool>` or `-`),
   RETIRED and MANAGED BY (`you` for your own, `admin` for a definition your admin shares, whose key is your own;
   `edit` and `retire` refuse those, and a name shared by an owned and a shared definition needs
@@ -2086,9 +2107,11 @@ into `file`/`dismiss`/`resolve`. `undo` keys on the `disposition_id` field (read
   (exactly an allowlisted URL) and `--model haiku=<model>[:<window>]` (repeatable for sonnet,
   opus, fable). `edit` renames and/or replaces the whole model map. `test` prints the auth and
   tool-call results separately; neither certifies full compatibility. `retire` is permanent.
-  `use <name|id>` selects the provider your Claude runs start on (`use --none` goes back to
-  Anthropic); it refuses a retired, keyless or not-allowlisted provider (`provider_source_unusable`)
-  and a run already started keeps its binding. A run bound to a provider shows `provider_id` and
+  `use <name|id>` sets the account source for that provider's engine.
+  `use --none --engine claude|codex` clears the corresponding account source.
+  Source selection refuses a retired, keyless or not-allowlisted provider
+  (`provider_source_unusable`). A run keeps its binding when the account source
+  changes. A run bound to a provider shows `provider_id` and
   `provider_name` (null for a vendor run; the name is null if the provider was deleted) and its
   cost reads unknown, never $0.
   The API key, a base URL or auth-style change, and deleting a provider are web-only (cookie)

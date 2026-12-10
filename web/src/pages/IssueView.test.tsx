@@ -721,7 +721,8 @@ describe("IssueView Start gate (PRD #764)", () => {
     harness.focus();
     fireEvent.change(harness, { target: { value: "codex" } });
     expect(within(dialog).queryByLabelText("Anthropic token")).toBeNull();
-    const start = within(dialog).getByRole("button", { name: "Start run" });
+    const start = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Start run" });
+    await waitFor(() => expect(start.disabled).toBe(false));
     start.focus();
     fireEvent.click(start);
     await waitFor(() => expect(mockApi.createRun).toHaveBeenCalled());
@@ -795,7 +796,9 @@ describe("IssueView Start gate (PRD #764)", () => {
 
     const { dialog } = await openOptions();
     fireEvent.change(within(dialog).getByLabelText("Reasoning effort"), { target: { value: "xhigh" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Start run" }));
+    const start = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Start run" });
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.click(start);
     await waitFor(() => expect(within(dialog).getByRole("alert").textContent).toBe(text));
     expect(mockApi.createRun.mock.calls).toEqual([["repo-1", 7, { effort: "xhigh" }]]);
     expect((within(dialog).getByLabelText("Reasoning effort") as HTMLSelectElement).value).toBe("xhigh");
@@ -823,7 +826,9 @@ describe("IssueView Start gate (PRD #764)", () => {
 
     const { dialog } = await openOptions();
     fireEvent.change(within(dialog).getByLabelText("Reasoning effort"), { target: { value: "xhigh" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Start run" }));
+    const start = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Start run" });
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.click(start);
     // The settle reload has landed: the page no longer offers Start or Options.
     await waitFor(() => expect(mockApi.getIssue).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Run options for #7" })).toBeNull());
@@ -977,6 +982,7 @@ describe("IssueView Start gate (PRD #764)", () => {
 
     // The second attempt is declined at the open-MR confirm (no error of its own), so
     // the only thing that can remove the first error is the attempt-start clear.
+    await waitFor(() => expect(startBtn().disabled).toBe(false));
     fireEvent.click(startBtn());
     await waitFor(() => expect(confirmSpy).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(startBtn().disabled).toBe(false));
@@ -1804,7 +1810,45 @@ describe("IssueView — run-start preview (#3261)", () => {
     expect(within(panel).getByText("Model").nextElementSibling?.textContent).toContain("opus");
     expect(within(panel).getByRole("link", { name: "Models" }).getAttribute("href")).toBe("/settings/models");
     expect([gets(), posts()]).toEqual([1, 1]);
-    expect(mockApi.previewStartSettings.mock.calls[0][0]).toEqual({ harness: null, credential_override: null });
+    expect(mockApi.previewStartSettings.mock.calls[0][0]).toEqual({
+      repo_id: "repo-1", issue_iid: 7, harness: null, credential_override: null,
+    });
+  });
+
+  it("keeps Options available when the account source is refused and waits for the typed model preview", async () => {
+    const gateway = { id: "claude-gateway", name: "Team Gateway", engine: "claude" };
+    mockApi.previewStartSettings.mockImplementation(async (request) => {
+      if (!request.provider) {
+        return {
+          version: 1, harness: null, credential: null, refusal: "provider_source_unusable",
+          refusal_detail: "key_disabled", provider_candidates: [gateway],
+        };
+      }
+      return { ...named("claude"), credential: null, provider: gateway, provider_candidates: [gateway] };
+    });
+    renderIssueView();
+    await screen.findByRole("button", { name: /If it started now: The chosen provider key is disabled/ });
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Start run" }).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Run options for #7" }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.change(await dialog.findByLabelText("Provider"), { target: { value: gateway.id } });
+    const start = dialog.getByRole<HTMLButtonElement>("button", { name: "Start run" });
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.change(dialog.getByLabelText("Model"), { target: { value: "custom" } });
+    fireEvent.change(dialog.getByLabelText("Custom model ID"), { target: { value: "claude-draft" } });
+    expect(start.disabled).toBe(true);
+    expect(mockApi.previewStartSettings).not.toHaveBeenCalledWith(expect.objectContaining({ model: "claude-draft" }));
+    fireEvent.click(start);
+    expect(mockApi.createRun).not.toHaveBeenCalled();
+
+    await waitFor(() => expect(start.disabled).toBe(false));
+    expect(mockApi.previewStartSettings).toHaveBeenCalledWith({
+      repo_id: "repo-1", issue_iid: 7, harness: null, credential_override: null,
+      provider: gateway.id, model: "claude-draft",
+    });
+    mockApi.createRun.mockResolvedValueOnce({ run: { id: "run-provider" } as Run });
+    fireEvent.click(start);
+    expect(mockApi.createRun).toHaveBeenCalledWith("repo-1", 7, { provider: gateway.id, model: "claude-draft" });
   });
 
   it("a reload after a refused start is a new generation: one more GET and POST", async () => {

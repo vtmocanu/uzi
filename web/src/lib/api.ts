@@ -1659,6 +1659,7 @@ const realApi = {
       ...(start.harness ? { harness: start.harness } : {}),
       ...(start.model !== undefined ? { model: start.model } : {}),
       ...(start.effort !== undefined ? { effort: start.effort } : {}),
+      ...(start.provider !== undefined ? { provider: start.provider } : {}),
     }),
   /** Queue a CI-fix run for a failed pipeline on a watched ref (PRD #6). */
   createCIFixRun: (repoId: string, ref: string) =>

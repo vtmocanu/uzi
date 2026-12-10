@@ -18,6 +18,9 @@ import type {
 } from "./apiTypes";
 import { codexRuntimeDefaultLabel, modelSettingSourceLabel } from "./modelSettings";
 import { stripUnsafeChars } from "./safeText";
+import { sanitizeLabel } from "./sanitizeLabel";
+import type { StartRunGate } from "./runStream";
+import type { StartPreviewResult } from "./startPreviewStore";
 import { runStartBody, type RunStartFacts, type RunStartOptions } from "./startRun";
 
 type Refusal = NonNullable<StartPreview["refusal"]>;
@@ -73,29 +76,71 @@ export function startRefusalLabel(refusal: Refusal, detail?: RefusalDetail): str
 
 // startPreviewRequest builds the request FROM runStartBody, so a preview submits exactly
 // what Start would send: hidden rows and Default (empty) model/effort never reach it.
-export function startPreviewRequest(options: RunStartOptions, facts: RunStartFacts): StartPreviewRequest {
+export function startPreviewRequest(
+  options: RunStartOptions,
+  facts: RunStartFacts,
+  issue?: { repo_id: string; issue_iid: number },
+): StartPreviewRequest {
   const body = runStartBody(options, facts);
   const req: StartPreviewRequest = {
+    ...issue,
     harness: body.harness ?? null,
     credential_override: body.credential_override ?? null,
   };
   if (body.model !== undefined) req.model = body.model;
   if (body.effort !== undefined) req.effort = body.effort;
+  if (body.provider !== undefined) req.provider = body.provider;
   return req;
 }
 
 // The one-click Start choice: every row on Default.
 export const DEFAULT_START_PREVIEW_REQUEST: StartPreviewRequest = { harness: null, credential_override: null };
 
-// startPreviewKey is the dedup key of a choice, secret_id included.
+// Context and every submitted choice contribute to the dedup key.
 export function startPreviewKey(req: StartPreviewRequest): string {
   return JSON.stringify([
+    req.repo_id ?? null,
+    req.issue_iid ?? null,
+    req.provider ?? null,
     req.harness ?? null,
     req.credential_override?.mode ?? null,
     req.credential_override?.secret_id ?? null,
     req.model ?? null,
     req.effort ?? null,
   ]);
+}
+
+// A confirmed contextual preview can authorize an account source even when local
+// vendor-credential facts are false. Explicit provider choices require confirmation
+// from this issue's current preview, including on an older API or a transport failure.
+export function issueStartGate(
+  eligibility: StartRunGate,
+  fallback: StartRunGate,
+  result: StartPreviewResult | null,
+  provider?: RunStartOptions["provider"],
+): StartRunGate {
+  if (!eligibility.enabled) return eligibility;
+  if (result?.status === "loading") return { enabled: false, reason: "Checking this start…" };
+  const preview = result?.preview;
+  if (preview?.refusal) {
+    return { enabled: false, reason: startRefusalLabel(preview.refusal, preview.refusal_detail) };
+  }
+  if (provider && provider !== "none") {
+    const confirmed = preview?.provider?.id === provider.id && preview.provider.engine === provider.engine &&
+      preview.provider_candidates?.some((candidate) => candidate.id === provider.id && candidate.engine === provider.engine);
+    return confirmed
+      ? eligibility
+      : { enabled: false, reason: "The chosen provider could not be confirmed for this run." };
+  }
+  const alternatives = preview?.alternatives ?? [];
+  const resolved = preview?.harness?.value || alternatives.some((alt) => !alt.refusal);
+  if (resolved && (provider !== "none" || preview?.provider_candidates)) return eligibility;
+  const branchRefusal = alternatives.find((alt) => alt.refusal);
+  if (branchRefusal?.refusal) {
+    return { enabled: false, reason: startRefusalLabel(branchRefusal.refusal, branchRefusal.refusal_detail) };
+  }
+  if (provider === "none") return { enabled: false, reason: "Vendor credentials could not be confirmed for this run." };
+  return fallback;
 }
 
 export interface ValueView {
@@ -128,6 +173,7 @@ export interface StartPreviewViewModel {
   model: ValueView | null;
   effort: ValueView | null;
   alternatives: BranchView[];
+  provider?: string;
   /**
    * Whether any shown cell is fixed at claim (a prediction), and whether the request itself
    * carried a choice (override), as opposed to a default that merely happens to be fixed at create.
@@ -232,6 +278,7 @@ export function startPreviewView(preview: StartPreview, effective: EffectiveSett
     notes: hv ? noteWords(hv.notes) : [],
     refusal: preview.refusal ? startRefusalLabel(preview.refusal, preview.refusal_detail) : null,
     credential: credentialLabel(preview.credential),
+    ...(preview.provider ? { provider: sanitizeLabel(preview.provider.name) } : {}),
     model: null as ValueView | null,
     effort: null as ValueView | null,
     alternatives: [] as BranchView[],
@@ -263,7 +310,9 @@ function capitalize(s: string): string {
 export function compactSummary(view: StartPreviewViewModel): string {
   if (view.refusal) return view.refusal;
   if (view.chosenAtCreate || view.harness === null) return "Chosen when started";
-  return [capitalize(view.harness), view.model?.short ?? "unknown", view.effort?.short ?? "unknown"].join(" · ");
+  const parts = [capitalize(view.harness), view.model?.short ?? "unknown", view.effort?.short ?? "unknown"];
+  if (view.provider) parts.push(view.provider);
+  return parts.join(" · ");
 }
 
 export interface DefaultChoiceLabels {

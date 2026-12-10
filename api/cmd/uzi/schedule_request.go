@@ -74,6 +74,17 @@ func scheduleHarnessFlag(cmd *cobra.Command) (apitypes.OptionalHarness, bool, er
 	}
 }
 
+func scheduleProviderEditFlag(cmd *cobra.Command) apitypes.OptionalText {
+	value := modelProviderFlag(cmd)
+	if value == nil {
+		return apitypes.OptionalText{}
+	}
+	if *value == "" {
+		return apitypes.OptionalText{Present: true}
+	}
+	return apitypes.OptionalText{Present: true, Value: value}
+}
+
 // buildScheduleRequest assembles the ScheduleRequest from the create flags, enforcing
 // the one-of TARGET and one-of TIMING constraints client-side so a bad invocation is a
 // clean exit-2 usage error before any request is sent (the server also enforces them).
@@ -154,7 +165,11 @@ func buildScheduleRequest(cmd *cobra.Command, c uzicli.Client) (apitypes.Schedul
 		return apitypes.ScheduleRequest{}, nil, uzicli.Exitf(uzicli.ExitUsage, "--output is only valid with --prompt")
 	}
 
-	req := apitypes.ScheduleRequest{RemoveLabelOnDispatch: scheduleRemoveLabelFlag(cmd)}
+	provider := modelProviderFlag(cmd)
+	req := apitypes.ScheduleRequest{
+		Provider:              apitypes.OptionalText{Present: provider != nil, Value: provider},
+		RemoveLabelOnDispatch: scheduleRemoveLabelFlag(cmd),
+	}
 	switch {
 	case ciWatch:
 		workflows, werr := ciWorkflowFlags(cmd)
@@ -317,8 +332,13 @@ func parseAt(s string) (time.Time, error) {
 		"--at must be an RFC3339 timestamp (e.g. 2026-08-08T09:00:00Z)")
 }
 
-// buildScheduleEditRequest builds a full ScheduleRequest for `schedule edit` from the
-// FETCHED schedule, then overlays only the flags the caller explicitly Changed().
+type scheduleEditRequest struct {
+	apitypes.ScheduleRequest
+	providerOnly bool // Use the sparse endpoint body so the server keeps concurrent config edits.
+}
+
+// buildScheduleEditRequest builds a sparse request for a provider-only edit.
+// For other edits it rebuilds the config from the fetched schedule and overlays the changed flags.
 //
 // A typed rebuild from the DTO's config fields (rather than re-posting the raw DTO) is
 // deliberate: the PATCH endpoint decodes with DisallowUnknownFields, so the DTO's
@@ -329,11 +349,12 @@ func parseAt(s string) (time.Time, error) {
 // — so those MUST be re-sent from the fetched row, or a --cron-only edit would silently
 // wipe them. Enabled is left nil so a config edit never touches the pause flag
 // (enable/disable is pause/resume's job).
-func buildScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apitypes.ScheduleDTO) (apitypes.ScheduleRequest, error) {
+func buildScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apitypes.ScheduleDTO) (scheduleEditRequest, error) {
 	if s.Origin == schedOriginDefault {
 		return buildDefaultScheduleEditRequest(cmd, c, s)
 	}
 	req := apitypes.ScheduleRequest{
+		Provider:  scheduleProviderEditFlag(cmd),
 		Target:    s.Target,
 		IssueIID:  s.IssueIID,
 		Labels:    s.Labels,
@@ -384,34 +405,34 @@ func buildScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apitypes.Sc
 
 	// --cron and --at both restate TIMING; at most one may win.
 	if cronSet && atSet {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage,
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage,
 			"specify at most one timing: --cron <expr> (recurring) or --at <RFC3339> (once)")
 	}
 	// Target-scoped flags: reject an EXPLICIT set on the wrong target (mirrors create).
 	if promptSet && s.Target != schedTargetPrompt && s.Target != schedTargetCIWatch {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--prompt is only valid on a prompt or ci_watch schedule")
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--prompt is only valid on a prompt or ci_watch schedule")
 	}
 	if f.Changed("output") && s.Target != schedTargetPrompt {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--output is only valid on a prompt-target schedule")
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--output is only valid on a prompt-target schedule")
 	}
 	if labelSet && s.Target != schedTargetSweep {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--label is only valid on a sweep-target schedule")
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--label is only valid on a sweep-target schedule")
 	}
 	if (guidanceSet || clearGuidance) && s.Target != schedTargetIssue && s.Target != schedTargetSweep {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--guidance/--clear-guidance are only valid on an issue or sweep target")
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--guidance/--clear-guidance are only valid on an issue or sweep target")
 	}
 	if (maxIssuesSet || clearMaxIssues) && s.Target != schedTargetSweep {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--max-issues/--clear-max-issues are only valid on a sweep target")
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--max-issues/--clear-max-issues are only valid on a sweep target")
 	}
 	// Set-vs-clear conflicts: a field cannot be both changed and cleared in one edit.
 	if guidanceSet && clearGuidance {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--guidance and --clear-guidance are mutually exclusive")
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--guidance and --clear-guidance are mutually exclusive")
 	}
 	if maxIssuesSet && clearMaxIssues {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--max-issues and --clear-max-issues are mutually exclusive")
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--max-issues and --clear-max-issues are mutually exclusive")
 	}
 	if f.Changed("mr-rework") && clearMrRework {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--mr-rework and --clear-mr-rework are mutually exclusive")
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--mr-rework and --clear-mr-rework are mutually exclusive")
 	}
 
 	req.RemoveLabelOnDispatch = scheduleRemoveLabelFlag(cmd)
@@ -427,7 +448,7 @@ func buildScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apitypes.Sc
 		atStr, _ := f.GetString("at")
 		runAt, err := parseAt(atStr)
 		if err != nil {
-			return apitypes.ScheduleRequest{}, err
+			return scheduleEditRequest{}, err
 		}
 		req.Timing = schedTimingOnce
 		req.RunAt = &runAt
@@ -445,7 +466,7 @@ func buildScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apitypes.Sc
 	}
 	ciChanged, ciErr := applyCIWorkflowEditFlags(cmd, s.Target, &req)
 	if ciErr != nil {
-		return apitypes.ScheduleRequest{}, ciErr
+		return scheduleEditRequest{}, ciErr
 	}
 	changed = changed || ciChanged
 	if labelSet {
@@ -520,7 +541,7 @@ func buildScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apitypes.Sc
 	// sends the resolved override and counts as a change (so a --token-only edit is valid).
 	co, present, terr := scheduleCredentialOverrideFlag(cmd, c)
 	if terr != nil {
-		return apitypes.ScheduleRequest{}, terr
+		return scheduleEditRequest{}, terr
 	}
 	if present {
 		req.CredentialOverride = co
@@ -533,7 +554,7 @@ func buildScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apitypes.Sc
 	// sends the resolved pin and counts as a change.
 	harness, hpresent, herr := scheduleHarnessFlag(cmd)
 	if herr != nil {
-		return apitypes.ScheduleRequest{}, herr
+		return scheduleEditRequest{}, herr
 	}
 	if hpresent {
 		req.Harness = harness
@@ -541,13 +562,16 @@ func buildScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apitypes.Sc
 	}
 	capacityChanged, capacityErr := applyScheduleCapacityFlags(cmd, &req)
 	if capacityErr != nil {
-		return apitypes.ScheduleRequest{}, capacityErr
+		return scheduleEditRequest{}, capacityErr
 	}
 	changed = changed || capacityChanged
-	if !changed {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage, "nothing to edit (pass at least one field to change)")
+	if !changed && req.Provider.Present {
+		return scheduleEditRequest{ScheduleRequest: apitypes.ScheduleRequest{Provider: req.Provider}, providerOnly: true}, nil
 	}
-	return req, nil
+	if !changed {
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage, "nothing to edit (pass at least one field to change)")
+	}
+	return scheduleEditRequest{ScheduleRequest: req}, nil
 }
 
 // buildDefaultScheduleEditRequest builds the PATCH body for a `schedule edit` on a
@@ -578,7 +602,7 @@ func buildScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apitypes.Sc
 // issue/self_improve default guidance stays catalog-owned, so those flags are rejected
 // client-side. The remaining catalog-owned flags (--prompt/--label/--repo/--at) are likewise
 // rejected client-side with a usage error pointing at `schedule clone`.
-func buildDefaultScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apitypes.ScheduleDTO) (apitypes.ScheduleRequest, error) {
+func buildDefaultScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apitypes.ScheduleDTO) (scheduleEditRequest, error) {
 	f := cmd.Flags()
 
 	// Catalog-owned fields cannot be edited on a default; fail fast client-side with a
@@ -587,7 +611,7 @@ func buildDefaultScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apit
 	// #675) the owner may edit it, so it is handled below rather than in this blanket reject.
 	for _, flag := range []string{"prompt", "label", "repo", "at"} {
 		if f.Changed(flag) {
-			return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage,
+			return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage,
 				"--%s is catalog-owned on a default schedule; clone it first with `uzi schedule clone`", flag)
 		}
 	}
@@ -599,29 +623,29 @@ func buildDefaultScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apit
 	guidanceSet := f.Changed("guidance")
 	clearGuidance := f.Changed("clear-guidance")
 	if (guidanceSet || clearGuidance) && s.Target != schedTargetPrompt && s.Target != schedTargetSweep && s.Target != schedTargetCIWatch {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage,
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage,
 			"--guidance/--clear-guidance are catalog-owned on this default schedule; clone it first with `uzi schedule clone`")
 	}
 	if guidanceSet && clearGuidance {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--guidance and --clear-guidance are mutually exclusive")
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--guidance and --clear-guidance are mutually exclusive")
 	}
 	// --output is owner-editable on a PROMPT-target default (PRD #929 M1) but prompt-only:
 	// on a sweep/issue/self_improve default it is meaningless, so reject it client-side.
 	if f.Changed("output") && s.Target != schedTargetPrompt {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage,
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage,
 			"--output is only valid on a prompt-target schedule")
 	}
 	maxIssuesSet := f.Changed("max-issues")
 	clearMaxIssues := f.Changed("clear-max-issues")
 	clearMrRework := f.Changed("clear-mr-rework")
 	if (maxIssuesSet || clearMaxIssues) && s.Target != schedTargetSweep {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--max-issues/--clear-max-issues are only valid on a sweep target")
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--max-issues/--clear-max-issues are only valid on a sweep target")
 	}
 	if maxIssuesSet && clearMaxIssues {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--max-issues and --clear-max-issues are mutually exclusive")
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--max-issues and --clear-max-issues are mutually exclusive")
 	}
 	if f.Changed("mr-rework") && clearMrRework {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--mr-rework and --clear-mr-rework are mutually exclusive")
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage, "--mr-rework and --clear-mr-rework are mutually exclusive")
 	}
 
 	// FRESH minimal request: only catalog-editable fields. Restate model/override from the
@@ -629,6 +653,7 @@ func buildDefaultScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apit
 	// overrides below (issue #691 — see the doc comment). Leave
 	// Target/Labels/Prompt/Guidance/IssueIID/Timing/RunAt/RepoID at zero so the guard passes.
 	req := apitypes.ScheduleRequest{
+		Provider:              scheduleProviderEditFlag(cmd),
 		CronExpr:              s.CronExpr,
 		Timezone:              s.Timezone,
 		Model:                 s.Model,
@@ -748,7 +773,7 @@ func buildDefaultScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apit
 	// never restated. An explicit --token counts as a change.
 	co, present, terr := scheduleCredentialOverrideFlag(cmd, c)
 	if terr != nil {
-		return apitypes.ScheduleRequest{}, terr
+		return scheduleEditRequest{}, terr
 	}
 	if present {
 		req.CredentialOverride = co
@@ -760,7 +785,7 @@ func buildDefaultScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apit
 	// (including "" to clear back to implicit) counts as a change.
 	harness, hpresent, herr := scheduleHarnessFlag(cmd)
 	if herr != nil {
-		return apitypes.ScheduleRequest{}, herr
+		return scheduleEditRequest{}, herr
 	}
 	if hpresent {
 		req.Harness = harness
@@ -768,19 +793,22 @@ func buildDefaultScheduleEditRequest(cmd *cobra.Command, c uzicli.Client, s apit
 	}
 	ciChanged, ciErr := applyCIWorkflowEditFlags(cmd, s.Target, &req)
 	if ciErr != nil {
-		return apitypes.ScheduleRequest{}, ciErr
+		return scheduleEditRequest{}, ciErr
 	}
 	changed = changed || ciChanged
 	capacityChanged, capacityErr := applyScheduleCapacityFlags(cmd, &req)
 	if capacityErr != nil {
-		return apitypes.ScheduleRequest{}, capacityErr
+		return scheduleEditRequest{}, capacityErr
 	}
 	changed = changed || capacityChanged
-	if !changed {
-		return apitypes.ScheduleRequest{}, uzicli.Exitf(uzicli.ExitUsage,
-			"nothing to edit (pass at least one editable field: --cron, --tz, --auto-approve, --wait-on-limit, --mr-rework, --max-issues, --guidance, --model, --output, --apply-model-to-agents, --token, --harness, --workflow, --clear-workflows, --remove-label-on-dispatch)")
+	if !changed && req.Provider.Present {
+		return scheduleEditRequest{ScheduleRequest: apitypes.ScheduleRequest{Provider: req.Provider}, providerOnly: true}, nil
 	}
-	return req, nil
+	if !changed {
+		return scheduleEditRequest{}, uzicli.Exitf(uzicli.ExitUsage,
+			"nothing to edit (pass at least one editable field: --cron, --tz, --auto-approve, --wait-on-limit, --mr-rework, --max-issues, --guidance, --model, --output, --apply-model-to-agents, --token, --harness, --provider, --workflow, --clear-workflows, --remove-label-on-dispatch)")
+	}
+	return scheduleEditRequest{ScheduleRequest: req}, nil
 }
 
 // scheduleRemoveLabelFlag preserves omission for create and both edit paths.

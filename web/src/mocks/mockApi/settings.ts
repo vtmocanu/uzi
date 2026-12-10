@@ -30,7 +30,7 @@ import { daysAgo, mockBuildInfo, MOCK_WEEKLY_WARNING_MARGIN_PTS } from "../data"
 import { hasAnthropicToken, isCodexUsable } from "../../lib/hasToken";
 import { trustedBotsValueError } from "../../lib/trustedReviewBots";
 import { mockVaultMaterial, state } from "../store";
-import { mockClaudeProviderId, mockCodexProviderId, mockSelectedSourceState } from "./providers";
+import { mockClaudeProviderId, mockCodexProviderId, mockIssueProviderCandidates, mockSelectedSourceState } from "./providers";
 import { delay, mockScenario, oidcDemo, requireSession, users } from "./shared";
 import { agentSource, mockAllowedAgentSourceHosts } from "./agentSource";
 import { secrets } from "./secrets";
@@ -2239,7 +2239,41 @@ export const settingsApi = {
     const previews = recordedEffectiveScenario().start_previews;
     // An unrecorded request gets the scenario's default case: the recorded no-harness, no-override start.
     const hit = previews.find(p => previewRequestKey(p.request) === key) ?? previews.find(p => previewRequestKey(p.request) === previewRequestKey({ harness: null, credential_override: null })) ?? previews[0];
-    return delay(structuredClone(hit.response), 60);
+    const preview = structuredClone(hit.response);
+    if (body.repo_id || body.issue_iid || body.provider) {
+      if (!body.repo_id || !body.issue_iid) throw new ApiError(400, "repo_id and issue_iid are required");
+      if (!state.boards.get(body.repo_id)?.cards.some((card) => card.iid === body.issue_iid)) {
+        throw new ApiError(404, "issue not found");
+      }
+      const tokenOverride = body.credential_override != null && body.credential_override.mode !== "inherit";
+      const candidates = mockIssueProviderCandidates(body.harness, body.model, tokenOverride)
+        .map(({ id, name, engine }) => ({ id, name, engine }));
+      preview.provider_candidates = candidates;
+      if (body.provider && body.provider !== "none") {
+        const provider = candidates.find((candidate) => candidate.id === body.provider);
+        if (!provider) {
+          const available = mockIssueProviderCandidates().find((candidate) => candidate.id === body.provider);
+          let refusal: StartPreview["refusal"] = "provider_model_unmapped";
+          if (!available) refusal = "provider_not_found";
+          else if (tokenOverride) refusal = "credential_override_provider_source";
+          else if (body.harness && available.engine !== body.harness) refusal = "provider_harness_conflict";
+          return delay({
+            version: preview.version, provider_candidates: candidates, harness: null, credential: null,
+            refusal_detail: null, refusal,
+          }, 60);
+        }
+        return delay({
+          version: preview.version, provider_candidates: candidates, provider, refusal: null, refusal_detail: null,
+          credential: null, harness: { value: provider.engine, source: "run_override", fixed_at: "create", notes: [] },
+          ...(body.model ? { worker_model: {
+            harness: provider.engine, default_model: body.model, default_source: "builtin", resolved_model: body.model,
+            model: body.model, source: "run_override" as const,
+          } } : {}),
+          ...(body.effort ? { worker_effort: { ...mockEffortCell(provider.engine, body.effort), source: "run_override" } } : {}),
+        }, 60);
+      }
+    }
+    return delay(preview, 60);
   },
   // PRD #3254 M3: the recorded schedule-preview behavior for the active demo scenario. The corpus
   // records no refused schedule alternative (none is reachable with real data), so the mock serves

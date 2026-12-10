@@ -514,6 +514,10 @@ func (r *CreatedRunResult) UnmarshalJSON(data []byte) error {
 }
 
 func (c *HTTPClient) CreateRun(ctx context.Context, repoID string, issueIID int64, waitOnLimit *bool, mrReworkEnabled *bool, force bool, seed *CreateRunSeed, agentSource string, credOverride *CreateRunCredentialOverride, harness, model, effort string) (CreatedRunResult, error) {
+	return c.CreateRunWithProvider(ctx, repoID, issueIID, waitOnLimit, mrReworkEnabled, force, seed, agentSource, credOverride, harness, model, effort, nil)
+}
+
+func (c *HTTPClient) CreateRunWithProvider(ctx context.Context, repoID string, issueIID int64, waitOnLimit *bool, mrReworkEnabled *bool, force bool, seed *CreateRunSeed, agentSource string, credOverride *CreateRunCredentialOverride, harness, model, effort string, provider *string) (CreatedRunResult, error) {
 	var env struct {
 		Run    apitypes.RunDTO `json:"run"`
 		Notice string          `json:"notice"`
@@ -567,9 +571,10 @@ func (c *HTTPClient) CreateRun(ctx context.Context, repoID string, issueIID int6
 		CredentialOverride *createRunCredentialOverride `json:"credential_override,omitempty"`
 		Harness            string                       `json:"harness,omitempty"`
 		// PRD #3250: the start-time model and effort; "" (flag omitted) sends no key.
-		Model  string `json:"model,omitempty"`
-		Effort string `json:"effort,omitempty"`
-	}{IssueIID: issueIID, WaitOnLimit: waitOnLimit, MrReworkEnabled: mrReworkEnabled, Force: force, Harness: harness, Model: model, Effort: effort}
+		Model    string  `json:"model,omitempty"`
+		Effort   string  `json:"effort,omitempty"`
+		Provider *string `json:"provider,omitempty"`
+	}{IssueIID: issueIID, WaitOnLimit: waitOnLimit, MrReworkEnabled: mrReworkEnabled, Force: force, Harness: harness, Model: model, Effort: effort, Provider: provider}
 	if seed != nil {
 		reqBody.PlanMD = &seed.PlanMD
 		reqBody.Selection = seed.Selection

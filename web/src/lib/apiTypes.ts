@@ -5337,6 +5337,8 @@ export interface RunStartBody {
   harness?: Harness;
   model?: string;
   effort?: string;
+  /** Omit to use the account source. A provider ID selects a gateway; "none" uses vendor credentials. */
+  provider?: string;
 }
 
 /** CredentialEpoch is one claim's credential attribution (PRD #1247 M1, D7): the

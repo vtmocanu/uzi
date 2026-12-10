@@ -163,6 +163,18 @@ export interface StartRunGate {
   reason: string;
 }
 
+// Options stays reachable when the account source is refused: the issue may have
+// a usable named provider even when there are no vendor credentials.
+export function startOptionsGate(
+  p: Pick<StartRunPreconditions, "closed" | "hasWorker" | "activeRunExists"> & { eligible?: boolean },
+): StartRunGate {
+  if (p.closed) return { enabled: false, reason: "This issue is closed." };
+  if (p.eligible === false) return { enabled: false, reason: "This issue is not eligible for runs." };
+  if (!p.hasWorker) return { enabled: false, reason: "Connect a worker first (Settings → Workers)." };
+  if (p.activeRunExists) return { enabled: false, reason: "A run is already in progress for this issue." };
+  return { enabled: true, reason: "" };
+}
+
 // startRunGate decides whether "Start run" is offered for a card, and if not, the
 // single clearest reason. Order matters: the reason shown is the first unmet
 // precondition, cheapest-to-fix last so the user is nudged toward the real

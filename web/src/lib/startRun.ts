@@ -5,8 +5,7 @@
 //
 // The force-retry preservation is structural: the body is built ONCE in
 // startRunWithOptions below and captured in the `createAndOpen` closure, so the retry after
-// the user confirms the open-MR overwrite re-sends the SAME harness, token, model and
-// effort rather than dropping any of them.
+// the user confirms the open-MR overwrite re-sends the same options, including the provider.
 
 import { api, ApiError, isOpenMRConflict, openMRConflictMRIID, type Harness, type RunStartBody } from "./api";
 import { errorMessage } from "./apiError";
@@ -28,6 +27,7 @@ export interface RunStartOptions {
   credential: CredentialSelection;
   model: string;
   effort: string;
+  provider?: "none" | { id: string; name: string; engine: Harness };
 }
 
 export const DEFAULT_RUN_START_OPTIONS: RunStartOptions = {
@@ -51,6 +51,14 @@ export interface RunStartFacts {
 // only when both harnesses are usable (D2); a hidden picker contributes "inherit". The
 // Anthropic token row hides when the run will effectively start on Codex.
 export function startRunRows(options: RunStartOptions, facts: RunStartFacts) {
+  if (options.provider && options.provider !== "none") {
+    return {
+      showHarness: false,
+      harness: INHERIT_HARNESS,
+      showToken: false,
+      effectiveHarness: options.provider.engine,
+    };
+  }
   const showHarness = bothHarnessesUsable(facts.claudeUsable, facts.codexUsable);
   const harness = showHarness ? options.harness : INHERIT_HARNESS;
   const startsOnCodex = effectiveHarnessIsCodex(harness, facts.claudeUsable, facts.codexUsable, facts.defaultHarness);
@@ -77,6 +85,7 @@ export function runStartBody(options: RunStartOptions, facts: RunStartFacts): Ru
   if (harness) body.harness = harness;
   if (options.model !== "") body.model = options.model;
   if (options.effort !== "") body.effort = options.effort;
+  if (options.provider) body.provider = options.provider === "none" ? "none" : options.provider.id;
   return body;
 }
 

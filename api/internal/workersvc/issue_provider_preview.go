@@ -46,10 +46,10 @@ func (s *Service) PreviewIssueProviders(ctx context.Context, userID, repoID uuid
 // an issue. When iid is zero, the picker checks repository access and defers
 // label compatibility until the sweep encounters each issue.
 func (s *Service) PreviewScheduleProviders(ctx context.Context, userID, repoID uuid.UUID, iid int64, explicit *Harness, value, model *string, tokenOverride, overrideSubagentModel bool) (IssueProviderPreview, error) {
-	return s.previewProviders(ctx, repoID, iid, explicit, value, tokenOverride, scheduleProviderModelRun(userID, model, overrideSubagentModel), iid == 0)
+	return s.previewProviders(ctx, repoID, iid, explicit, value, tokenOverride, scheduleProviderModelRun(userID, model, overrideSubagentModel), true)
 }
 
-func (s *Service) previewProviders(ctx context.Context, repoID uuid.UUID, iid int64, explicit *Harness, value *string, tokenOverride bool, run store.Run, sweep bool) (IssueProviderPreview, error) {
+func (s *Service) previewProviders(ctx context.Context, repoID uuid.UUID, iid int64, explicit *Harness, value *string, tokenOverride bool, run store.Run, scheduled bool) (IssueProviderPreview, error) {
 	out := IssueProviderPreview{Candidates: []IssueProviderCandidate{}}
 	userID := run.UserID
 	q, ok := s.q.(*store.Queries)
@@ -67,7 +67,7 @@ func (s *Service) previewProviders(ctx context.Context, repoID uuid.UUID, iid in
 		return out, err
 	}
 	var capture *issueinput.Capture
-	if !sweep {
+	if !scheduled || iid > 0 {
 		if _, err := q.GetIssueByIID(ctx, store.GetIssueByIIDParams{RepoID: repoID, ForgeIssueIid: iid}); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return out, ErrIssueNotFound
@@ -87,7 +87,9 @@ func (s *Service) previewProviders(ctx context.Context, repoID uuid.UUID, iid in
 		}
 	}
 	out.VendorOnly = choice.vendorOnly()
-	if out.VendorOnly && capture != nil {
+	// A scheduled fire applies issue harness labels also to vendor choices.
+	// Manual starts use them only to validate a named provider.
+	if scheduled && out.VendorOnly && capture != nil {
 		out.VendorHarness, out.Refusal = ResolveIssueHarness(capture, repo.ForgeProjectID, iid, explicit)
 	}
 	rows, err := q.ListVisibleProviders(ctx, userID)

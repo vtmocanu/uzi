@@ -185,6 +185,7 @@ type FakeClient struct {
 	// --token was omitted), so a test can assert the CLI resolved a label to {pinned,
 	// secret_id} client-side and sent auto/default/inherit as a bare mode.
 	LastCreateCredOverride *CreateRunCredentialOverride
+	LastCreateProvider     *string
 	// LastCreateHarness captures PRD #1429 M5's create-time explicit harness selection (""
 	// when --harness was omitted), so a test can assert the CLI forwarded the validated
 	// claude|codex value (or sent none at all).

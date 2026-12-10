@@ -20,7 +20,7 @@ import { maskRepoPath } from "../lib/demoMask";
 import { humanizeCron } from "../lib/schedulePresets";
 import { nextFireOf } from "../lib/scheduleList";
 import { modelChipText } from "../lib/modelChip";
-import { defaultModelChipSuffix } from "../lib/schedulePreview";
+import { defaultModelChipSuffix, scheduleProviderLabel } from "../lib/schedulePreview";
 import { useSchedulePreview } from "../lib/useSchedulePreview";
 import { relativeFromNow } from "./ScheduleModal";
 import { LastRunOutcome, LastFireDetail, RecentFiresPanel, formatStamp } from "./LastRun";
@@ -39,8 +39,10 @@ const SCHEDULE_COLS = 6;
 const ISSUE_NO_MULTI_REPO = "Issue schedules can't span repos - issue numbers are repo-relative";
 
 // Reset's scope, verbatim from D4 (it restores more than the cadence).
-const RESET_TOOLTIP =
-  "Restores all editable settings to the catalog defaults and clears your guidance, harness and token overrides. The shipped prompt and labels are unchanged.";
+function resetTooltip(hasProvider: boolean): string {
+  const overrides = hasProvider ? "guidance, provider, harness and token" : "guidance, harness and token";
+  return `Restores all editable settings to the catalog defaults and clears your ${overrides} overrides. The shipped prompt and labels are unchanged.`;
+}
 
 // The element a reveal (D12) scrolls to and focuses: the row's name block.
 export const scheduleNameId = (id: string) => `schedule-name-${id}`;
@@ -115,6 +117,7 @@ export function ScheduleListRow({
 }) {
   const demo = useDemoMode();
   const isDefault = s.origin === "default";
+  const resetTitle = resetTooltip(!!s.provider);
   const off = !s.enabled;
   const fired = s.timing === "once" && s.status === "fired";
   const parked = s.status === "error";
@@ -381,7 +384,7 @@ export function ScheduleListRow({
             {isDefault && s.customized && (
               <button
                 type="button"
-                title={s.target === "ci_watch" ? `${RESET_TOOLTIP} Also clears artifact selectors (fetch none) and workflow selectors (watch all).` : RESET_TOOLTIP}
+                title={s.target === "ci_watch" ? `${resetTitle} Also clears artifact selectors (fetch none) and workflow selectors (watch all).` : resetTitle}
                 aria-label={`Reset ${on} to catalog defaults`}
                 disabled={busy}
                 onClick={onReset}
@@ -516,11 +519,12 @@ function ModelChips({ s }: { s: Schedule }) {
   const unpinned = !s.model?.trim();
   const preview = useSchedulePreview(unpinned ? { schedule_id: s.id, target: s.target } : null, {
     debounceMs: 0,
-    refreshKey: JSON.stringify([s.harness ?? null, s.credential_override ?? null, s.override_subagent_model, s.model ?? null]),
+    refreshKey: JSON.stringify([s.repo_id, s.issue_iid, s.provider, s.harness, s.credential_override, s.override_subagent_model]),
   });
   const suffix = unpinned && preview.status === "ready" && preview.preview ? defaultModelChipSuffix(preview.preview) : null;
   return (
     <>
+      {s.provider && <OptionChip>Provider: {scheduleProviderLabel(s.provider, s.provider_name)}</OptionChip>}
       <OptionChip>
         {modelChipText(s.model)}
         {suffix ? ` · ${suffix}` : ""}

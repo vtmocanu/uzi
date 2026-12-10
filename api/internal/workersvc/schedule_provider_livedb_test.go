@@ -106,6 +106,18 @@ func TestScheduleProviderPickerLiveDB(t *testing.T) {
 	}
 }
 
+func TestManualVendorPreviewDoesNotApplyScheduleLabelsLiveDB(t *testing.T) {
+	fx := newProvFix(t)
+	fx.iid++
+	seedEligibleIssue(t, fx.env, fx.repoID, fx.iid)
+	fx.svc.SetForges(originDriftForges{f: &scheduleLabelForge{}})
+	vendor, claude := "none", HarnessClaude
+	out, err := fx.svc.PreviewIssueProviders(fx.env.ctx, fx.userID, fx.repoID, fx.iid, &claude, &vendor, nil, false)
+	if err != nil || !out.VendorOnly || out.Refusal != nil || out.VendorHarness.Explicit != nil {
+		t.Fatalf("manual vendor-only preview applied schedule label rules: %+v, %v", out, err)
+	}
+}
+
 func TestVendorScheduleCredentialsLiveDB(t *testing.T) {
 	fx := newProvFix(t)
 	fx.addProvider(pvDefaultMap, true)

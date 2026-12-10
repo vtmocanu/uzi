@@ -165,6 +165,50 @@ and your key are still the ones it tested; if they are not, it stores no result 
 separately for each lock, so the total wait is not bounded. When one of those waits runs out, the
 Test stores no result, answers 409 (test again) and frees your Test slot.
 
+## Choose a provider for one issue run
+
+On an issue card or issue page, open **Options** beside **Start run**. In
+**Provider**, choose **Account source**, **Vendor only**, or an available
+named gateway. The dialog checks an explicit choice in the preview before
+enabling **Start run**. The one-click **Start run** uses your account defaults.
+Choices here apply to the run and leave both account sources in Settings
+untouched. For a saved issue or sweep, see
+[Choosing a provider for a schedule](./scheduling.md#choosing-a-provider-for-a-schedule).
+
+- **Account source** uses normal harness and source resolution. If the run
+  needs an account source that has become unusable, the start is refused.
+- **Named provider** takes precedence over the account source and selects its
+  own engine, bypassing automatic harness choice and overflow. A supplied
+  harness must agree, and an invalid or conflicting issue harness label stops
+  the start. Choose your own definition or an
+  admin-shared definition with your own enabled key. Organization-funded keys
+  can still be used through an authorized account source. A named choice
+  requires the run's models to resolve through the provider's map and rules out
+  a vendor token override.
+- **Vendor only** bypasses both account provider sources for this start. Normal
+  vendor harness and credential resolution applies, including compatible token
+  overrides. If there is no usable vendor credential, the start is refused.
+
+For `POST /api/repos/{id}/runs`, omit `provider` or send `null` to inherit,
+send a provider name or UUID to choose a gateway, or send `"provider":"none"`
+for vendor only.
+For example, `{"issue_iid":42,"provider":"code-gw"}` starts issue 42 on the
+Codex gateway `code-gw`, assuming the issue and the gateway are eligible. Use
+a UUID for an ambiguous name or a provider named `none`. A disabled or missing
+key, retired definition, or disallowed URL stops the start with
+`provider_source_unusable`. A deleted definition returns `provider_not_found`.
+Repair the gateway or choose an available credential before retrying.
+
+The created run records `provider_choice` as `named` or `none` for these
+explicit choices. Inherited starts omit that field. A provider-bound run also
+records its binding, including the provider UUID, revision and key identity.
+Run details mark a named provider as **selected for this run** and show
+**Vendor only** for an explicit vendor choice. The display uses the current
+provider name when it can resolve it. The recorded UUID survives deletion.
+Changing your account source or schedule choice affects future starts.
+A resume or a successor that inherits the run keeps its original binding
+and choice. See [CLI examples](./cli.md#commands).
+
 ## Use a provider as your Claude source
 
 Your **Claude source** decides which credential your Claude runs and chats use. Unset (the
@@ -197,7 +241,7 @@ unless the provider is yours (or an [admin-shared definition](#admin-shared-prov
 - **Deleting a selected provider is refused** (`provider_in_use_as_source`). Clear the source first.
   Retiring is allowed and leaves the source set, so the next run is refused as above.
 - **No overrides.** A per-run credential override (`--token`) and switching a running run's
-  credential are refused for a provider-sourced owner.
+  credential are refused on a provider-bound run.
 - **Automatic harness choice and overflow skip Claude** while a provider is your source: unknown
   usage is never compared with vendor readings, and your run never moves to another engine's
   credential.
@@ -514,8 +558,9 @@ unavailable with no verdict (`provider_source_unusable` internally; no new publi
 
 - **Scheduled provider choices.** When upgrading from an image that predates per-schedule
   provider choices, stop the old API and scheduler and drain in-flight work, including
-  **Run Now** requests, before allowing provider-choice writes on the upgraded API. For a
-  downgrade, follow [Rolling back the API image](./scheduling.md#rolling-back-the-api-image).
+  **Run Now** requests. Confirm the old instances have exited before allowing
+  provider-choice writes on the upgraded API so an old dispatch cannot still
+  use the old inheritance rules. For a downgrade, follow [Rolling back the API image](./scheduling.md#rolling-back-the-api-image).
 - **Organization-funded claims.** Workers also need `codex_provider_operator_v1` for organization-funded
   Codex runs, judges and checkers. This gates credential delivery to workers with provider-key screening.
   If otherwise eligible workers lack it, queued runs report “no worker that supports organization-funded

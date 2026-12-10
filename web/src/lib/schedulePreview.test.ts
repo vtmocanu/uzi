@@ -247,6 +247,23 @@ describe("schedulePreviewRequest", () => {
     expect("credential_override" in r).toBe(false);
   });
 
+  it("carries provider context for issue and sweep targets only", () => {
+    const repoId = "repo";
+    const issueIid = 42;
+    const providerPatch = "cb527013-a6ea-48b3-a5fa-7edfad8c26e2";
+    const input = { ...draft, repoId, issueIid, providerPatch };
+    expect(schedulePreviewRequest({ ...input, target: "issue" })).toMatchObject({
+      repo_id: repoId, issue_iid: issueIid, provider: providerPatch,
+    });
+    const sweep = schedulePreviewRequest({ ...input, providerPatch: null });
+    expect(sweep).toMatchObject({ repo_id: repoId, provider: null });
+    expect(sweep).not.toHaveProperty("issue_iid");
+    const prompt = schedulePreviewRequest({ ...input, target: "prompt" });
+    expect(prompt).not.toHaveProperty("repo_id");
+    expect(prompt).not.toHaveProperty("issue_iid");
+    expect(prompt).not.toHaveProperty("provider");
+  });
+
   it("blank model is null", () => {
     expect(schedulePreviewRequest({ ...draft, model: "   " }).model).toBeNull();
   });
@@ -269,6 +286,18 @@ describe("schedulePreviewKey", () => {
     expect(keys.size).toBe(9);
     expect(schedulePreviewKey(base)).toBe(schedulePreviewKey({ ...base }));
   });
+});
+
+it("keys provider omission, clear, vendor-only, named choice, repo and issue separately", () => {
+  const request = { target: "issue", repo_id: "repo", issue_iid: 42 };
+  expect(new Set([
+    schedulePreviewKey(request),
+    schedulePreviewKey({ ...request, provider: null }),
+    schedulePreviewKey({ ...request, provider: "none" }),
+    schedulePreviewKey({ ...request, provider: "cb527013-a6ea-48b3-a5fa-7edfad8c26e2" }),
+    schedulePreviewKey({ ...request, repo_id: "other-repo" }),
+    schedulePreviewKey({ ...request, issue_iid: 43 }),
+  ]).size).toBe(6);
 });
 
 describe("scheduleRefusalLabel", () => {

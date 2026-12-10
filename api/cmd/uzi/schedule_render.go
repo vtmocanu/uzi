@@ -81,6 +81,7 @@ func renderScheduleDetail(p *uzicli.Printer, s apitypes.ScheduleDTO) error {
 	}
 	rows = append(rows,
 		[]string{"MODEL", strOr(s.Model, "default (worker model)")},
+		[]string{"PROVIDER", scheduleProviderCell(s)},
 		[]string{"APPLY_MODEL_TO_AGENTS", boolStr(s.OverrideSubagentModel != nil && *s.OverrideSubagentModel)},
 		[]string{"AUTO_APPROVE", boolStr(s.AutoApprove)},
 		[]string{"WAIT_ON_LIMIT", boolStr(s.WaitOnLimit)},
@@ -113,6 +114,19 @@ func renderScheduleDetail(p *uzicli.Printer, s apitypes.ScheduleDTO) error {
 		renderCIWatchDetail(p, s)
 	}
 	return nil
+}
+
+func scheduleProviderCell(s apitypes.ScheduleDTO) string {
+	if s.Provider == nil {
+		return "inherit (account selection)"
+	}
+	if *s.Provider == "none" {
+		return "none (vendor only)"
+	}
+	if s.ProviderName != nil && *s.ProviderName != "" {
+		return fmt.Sprintf("%s (%s, pinned)", *s.ProviderName, *s.Provider)
+	}
+	return fmt.Sprintf("%s (pinned)", *s.Provider)
 }
 
 // scheduleTokenCell renders the TOKEN detail row (PRD #1247 M6): the pinned token's LABEL for

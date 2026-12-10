@@ -47,11 +47,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-type Props = { req: ScheduleSettingsPreviewRequest | null; refreshKey?: string };
+type Props = { req: ScheduleSettingsPreviewRequest | null; refreshKey?: string; otherRepoIds?: string[] };
 
 function setup(initial: Props, debounceMs = 0, strict = false) {
   const wrapper = strict ? ({ children }: { children: ReactNode }) => <StrictMode>{children}</StrictMode> : undefined;
-  return renderHook(({ req, refreshKey }: Props) => useSchedulePreview(req, { debounceMs, refreshKey }), {
+  return renderHook(({ req, refreshKey, otherRepoIds }: Props) => useSchedulePreview(req, { debounceMs, refreshKey, otherRepoIds }), {
     initialProps: initial,
     wrapper,
   });
@@ -75,6 +75,33 @@ describe("useSchedulePreview", () => {
     expect(result.current.view?.harness?.chosenAtCreate).toBe(true);
     expect(previewScheduleSettings).toHaveBeenCalledTimes(1);
     expect(previewScheduleSettings).toHaveBeenCalledWith(reqA);
+  });
+
+  it("hides stale rosters when repo selection changes and intersects the current results", async () => {
+    const shared = { id: "shared", name: "Shared Gateway", engine: "codex" };
+    const local = { id: "local", name: "Local Gateway", engine: "claude" };
+    const first = { ...respA, provider_candidates: [shared, local] };
+    const req = { ...reqA, repo_id: "repo-a" };
+    previewScheduleSettings.mockResolvedValueOnce(first);
+    const { result, rerender } = setup({ req });
+    await flush();
+    expect(result.current.providerCandidates).toEqual([shared, local]);
+
+    const obsolete = deferred<ScheduleSettingsPreview>();
+    previewScheduleSettings.mockResolvedValueOnce(first).mockReturnValueOnce(obsolete.promise);
+    rerender({ req, otherRepoIds: ["repo-b"] });
+    expect(result.current.providerCandidates).toBeUndefined();
+    await flush();
+
+    previewScheduleSettings.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...respA, provider_candidates: [shared] });
+    rerender({ req, otherRepoIds: ["repo-c"] });
+    await flush();
+    expect(previewScheduleSettings).toHaveBeenLastCalledWith({ ...req, repo_id: "repo-c" });
+    expect(result.current.preview).toBe(first);
+    expect(result.current.providerCandidates).toEqual([shared]);
+    obsolete.resolve({ ...respA, provider_candidates: [local] });
+    await act(async () => {});
+    expect(result.current.providerCandidates).toEqual([shared]);
   });
 
   it("rejection is error", async () => {

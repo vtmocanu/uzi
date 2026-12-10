@@ -16,9 +16,10 @@ import type {
   StartPreviewCredentialOverride,
 } from "./apiTypes";
 import { codexRuntimeDefaultLabel, modelSettingSourceLabel } from "./modelSettings";
-import { stripUnsafeChars } from "./safeText";
+import { stripDisplayCell, stripUnsafeChars } from "./safeText";
 import { SCHEDULE_SKIP_REASON_LABELS } from "./scheduleSkipReasons";
 import { REFUSAL_LABELS, refusalDetailLabel } from "./startPreview";
+import { supportsScheduleProvider } from "./scheduleProvider";
 
 type ScheduleRefusal = NonNullable<ScheduleSettingsPreview["refusal"]>;
 
@@ -44,6 +45,9 @@ export interface SchedulePreviewDraft {
   /** Set when editing an existing schedule. */
   scheduleId?: string;
   target: string;
+  repoId?: string;
+  issueIid?: number;
+  providerPatch?: string | null;
   /** The modal's harness patch: undefined untouched, null cleared, else a pin. */
   harnessPatch: Harness | null | undefined;
   /** The modal's credential patch: undefined untouched (always so for self_improve). */
@@ -59,6 +63,11 @@ export interface SchedulePreviewDraft {
 export function schedulePreviewRequest(draft: SchedulePreviewDraft): ScheduleSettingsPreviewRequest {
   const req: ScheduleSettingsPreviewRequest = { target: draft.target };
   if (draft.scheduleId) req.schedule_id = draft.scheduleId;
+  if (supportsScheduleProvider(draft.target)) {
+    if (draft.repoId) req.repo_id = draft.repoId;
+    if (draft.target === "issue" && draft.issueIid !== undefined) req.issue_iid = draft.issueIid;
+    if (draft.providerPatch !== undefined) req.provider = draft.providerPatch;
+  }
   if (draft.harnessPatch !== undefined) req.harness = draft.harnessPatch;
   if (draft.credentialPatch !== undefined && draft.target !== "self_improve") {
     req.credential_override = draft.credentialPatch;
@@ -68,14 +77,21 @@ export function schedulePreviewRequest(draft: SchedulePreviewDraft): ScheduleSet
   return req;
 }
 
-// schedulePreviewKey is the dedup key of a request. Omitted and null are distinct for harness
-// and credential_override.
+export function scheduleProviderLabel(choice: string, name?: string): string {
+  if (choice === "none") return "Vendor credentials only";
+  return stripDisplayCell(name).trim() || stripDisplayCell(choice).trim() || "Named provider";
+}
+
+// Omitted and null are distinct for provider, harness and credential_override.
 export function schedulePreviewKey(req: ScheduleSettingsPreviewRequest): string {
   const tri = <T,>(v: T | null | undefined, f: (x: T) => unknown): unknown =>
     v === undefined ? ["omit"] : v === null ? ["null"] : ["set", f(v)];
   return JSON.stringify([
     req.schedule_id ?? null,
     req.target ?? null,
+    req.repo_id ?? null,
+    req.issue_iid ?? null,
+    tri(req.provider, (p) => p),
     tri(req.harness, (h) => h),
     tri(req.credential_override, (c) => [c.mode, c.secret_id ?? null]),
     req.model ?? null,
@@ -125,6 +141,7 @@ export interface ScheduleBranchView {
 }
 
 export interface SchedulePreviewView {
+  provider: string | null;
   harness: HarnessRow | null;
   model: ValueRow | null;
   effort: ValueRow | null;
@@ -260,6 +277,7 @@ export function schedulePreviewView(preview: ScheduleSettingsPreview): ScheduleP
     });
   }
   return {
+    provider: preview.provider ? scheduleProviderLabel(preview.provider.id, preview.provider.name) : null,
     harness,
     model,
     effort: effortRow(preview.worker_effort),

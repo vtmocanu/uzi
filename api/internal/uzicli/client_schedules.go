@@ -68,6 +68,17 @@ func (c *HTTPClient) SetScheduleEnabled(ctx context.Context, id string, enabled 
 }
 
 func (c *HTTPClient) PatchSchedule(ctx context.Context, id string, req apitypes.ScheduleRequest) (apitypes.ScheduleDTO, error) {
+	return c.patchSchedule(ctx, id, req)
+}
+
+// PatchScheduleProvider edits only the provider. A nil value explicitly clears the choice.
+func (c *HTTPClient) PatchScheduleProvider(ctx context.Context, id string, provider apitypes.OptionalText) (apitypes.ScheduleDTO, error) {
+	return c.patchSchedule(ctx, id, struct {
+		Provider *string `json:"provider"`
+	}{Provider: provider.Value})
+}
+
+func (c *HTTPClient) patchSchedule(ctx context.Context, id string, req any) (apitypes.ScheduleDTO, error) {
 	var out apitypes.ScheduleDTO
 	if err := c.patch(ctx, "/api/schedules/"+url.PathEscape(id), req, &out); err != nil {
 		return apitypes.ScheduleDTO{}, err

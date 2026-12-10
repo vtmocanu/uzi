@@ -462,6 +462,7 @@ type Client interface {
 	// otherwise sent verbatim after the CLI's own usage checks. The server checks the model
 	// against the run's harness (422) and the shape of both (400).
 	CreateRun(ctx context.Context, repoID string, issueIID int64, waitOnLimit *bool, mrReworkEnabled *bool, force bool, seed *CreateRunSeed, agentSource string, credOverride *CreateRunCredentialOverride, harness, model, effort string) (CreatedRunResult, error)
+	CreateRunWithProvider(ctx context.Context, repoID string, issueIID int64, waitOnLimit *bool, mrReworkEnabled *bool, force bool, seed *CreateRunSeed, agentSource string, credOverride *CreateRunCredentialOverride, harness, model, effort string, provider *string) (CreatedRunResult, error)
 	// CreateTaskRun queues a handoff/task run on a repo (PRD #400 M3). A nil
 	// continuedIssueIID omits the optional existing-issue link:
 	// POST /api/repos/{id}/task-runs {context, base_branch?, open_mr}. The server
@@ -614,6 +615,7 @@ type Client interface {
 	// nil clears them — while keeping the rest on empty). Enabled is left nil here so the
 	// pause flag is untouched; a config PATCH re-activates a terminal/parked schedule.
 	PatchSchedule(ctx context.Context, id string, req apitypes.ScheduleRequest) (apitypes.ScheduleDTO, error)
+	PatchScheduleProvider(ctx context.Context, id string, provider apitypes.OptionalText) (apitypes.ScheduleDTO, error)
 	// DeleteSchedule removes an owner-scoped schedule: DELETE /api/schedules/{id} (204).
 	// A foreign/absent id is a 404 (exit 4). Run history is preserved server-side (the
 	// runs.schedule_id FK is ON DELETE SET NULL), so this deletes the schedule only.

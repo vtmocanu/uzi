@@ -5,12 +5,10 @@
 // so nothing is fetched. No timers.
 //
 // Ordering rule: a response is published only while (a) the effect that requested it is still
-// live (its passive cleanup has not run) AND (b) its scope is still the scope the latest commit
-// carries (a ref set in a layout effect). (b) is needed because React commits a new scope before
-// it runs passive cleanups, and outside act those cleanups can run as a later task, so a
-// response settling in between would pass (a) alone. A key change is covered by (a) and the
-// visibility key check. Every scope object is created purely (no render-phase mutation), so
-// React StrictMode's double render and double effect run are harmless; the per-scope promise
+// live (its passive cleanup has not run) AND (b) its scope and key match the latest commit.
+// The layout effect records the commit before React runs passive cleanups. Every scope
+// object is created without mutating state during render, so React StrictMode's double
+// render and double effect run are harmless. The per-scope promise
 // maps keep that to one request each. After A -> B -> A the first A scope is a different
 // object and stays dead. A user change or logout drops every published value.
 
@@ -58,9 +56,8 @@ function scopePost(scope: Scope, key: string, request: StartPreviewRequest): Pro
 }
 
 interface Published {
-  userId: string;
+  scope: Scope;
   key: string;
-  error: boolean;
   preview: StartPreview | null;
   effective: EffectiveSettings | null;
 }
@@ -74,7 +71,7 @@ export interface StartPreviewResult {
 
 // useStartPreview returns null outside a provider (the surface renders nothing). A null
 // request means "do not fetch" (status idle).
-export function useStartPreview(request: StartPreviewRequest | null): StartPreviewResult | null {
+export function useStartPreview(request: StartPreviewRequest | null, requireFresh = false): StartPreviewResult | null {
   const store = useContext(StoreContext);
   const key = request ? startPreviewKey(request) : null;
   const requestRef = useRef(request);
@@ -88,29 +85,28 @@ export function useStartPreview(request: StartPreviewRequest | null): StartPrevi
 
   // A different user (or logout) never sees the previous user's value.
   useEffect(() => {
-    setPublished((p) => (p && p.userId !== userId ? null : p));
+    setPublished((p) => (p && p.scope.userId !== userId ? null : p));
   }, [userId]);
 
   // The scope the latest COMMIT carries. Layout effects run synchronously during commit, before
   // any passive cleanup, so this moves the moment a new scope commits; the passive cleanup below
   // can run a task later, and a response settling in that gap must not publish.
-  const currentScope = useRef<Scope | null>(scope);
+  const current = useRef({ scope, key });
   useLayoutEffect(() => {
-    currentScope.current = scope;
-  }, [scope]);
+    current.current = { scope, key };
+  }, [scope, key]);
 
   useEffect(() => {
     const req = requestRef.current;
     if (!scope || !req || key === null || scope.userId === null || scope.generation === null) return;
-    const uid = scope.userId;
     let live = true;
     void Promise.allSettled([scopeGet(scope), scopePost(scope, key, req)]).then(([g, p]) => {
-      if (!live || currentScope.current !== scope) return;
+      if (!live || current.current.scope !== scope || current.current.key !== key) return;
+      const preview = p.status === "fulfilled" ? p.value ?? null : null;
       setPublished({
-        userId: uid,
+        scope,
         key,
-        error: p.status === "rejected",
-        preview: p.status === "fulfilled" ? p.value : null,
+        preview,
         effective: g.status === "fulfilled" ? g.value : null,
       });
     });
@@ -119,14 +115,18 @@ export function useStartPreview(request: StartPreviewRequest | null): StartPrevi
     };
   }, [scope, key]);
 
-  const visible = published && published.userId === userId && published.key === key ? published : null;
+  const contextual = request?.repo_id != null;
+  // Context-free displays can keep their last prediction while refreshing. Issue
+  // start controls must only see a confirmation from the current generation.
+  const visible = published && published.scope.userId === userId && published.key === key &&
+    (!(contextual || requireFresh) || published.scope === scope) ? published : null;
   const view = useMemo(
     () => (visible?.preview ? startPreviewView(visible.preview, visible.effective) : null),
     [visible],
   );
   if (!store) return null;
-  if (key === null) return { status: "idle", view: null, preview: null, effective: null };
+  if (key === null || (contextual && userId === null)) return { status: "idle", view: null, preview: null, effective: null };
   if (!visible) return { status: "loading", view: null, preview: null, effective: null };
-  if (visible.error) return { status: "error", view: null, preview: null, effective: visible.effective };
+  if (!visible.preview) return { status: "error", view: null, preview: null, effective: visible.effective };
   return { status: "ready", view, preview: visible.preview, effective: visible.effective };
 }

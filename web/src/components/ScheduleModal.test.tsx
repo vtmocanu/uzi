@@ -9,6 +9,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { MemoryRouter } from "react-router-dom";
 import { ScheduleModal } from "./ScheduleModal";
 import { api, ApiError, type Schedule, type SecretMeta } from "../lib/api";
+import type { ScheduleSettingsPreview } from "../lib/apiTypes";
 import { useAuth } from "../auth/AuthContext";
 import { browserTimezone } from "../lib/timezone";
 // The REAL mock (distinct from the vi.mock'd `api` above) — used to exercise the mock's
@@ -25,6 +26,7 @@ vi.mock("../lib/api", async (importOriginal) => {
       listScheduleCatalog: vi.fn().mockResolvedValue({ entries: [], enablements: [] }),
       listRepos: vi.fn().mockResolvedValue({ repos: [] }),
       previewSchedule: vi.fn(),
+      previewScheduleSettings: vi.fn(),
       createSchedule: vi.fn(),
       updateSchedule: vi.fn(),
       deleteSchedule: vi.fn(),
@@ -66,6 +68,7 @@ beforeEach(async () => {
   vi.mocked(useAuth).mockReturnValue({ uziLabel: "uzi" } as unknown as ReturnType<typeof useAuth>);
   mockApi.listScheduleCatalog.mockResolvedValue(await realMockApi.listScheduleCatalog());
   mockApi.previewSchedule.mockResolvedValue({ fires: [] });
+  mockApi.previewScheduleSettings.mockReset();
   mockApi.listRepos.mockResolvedValue({ repos: [] });
   mockApi.checkRepoLabels.mockResolvedValue({ missing: [] });
   mockApi.ensureRepoLabels.mockResolvedValue({ ensured: [] });
@@ -341,6 +344,137 @@ function schedFixture(over: Partial<Schedule> = {}): Schedule {
     ...over,
   };
 }
+
+describe("schedule providers", () => {
+  const gateway = { id: "cb527013-a6ea-48b3-a5fa-7edfad8c26e2", engine: "codex", name: "Team Gateway" };
+  const alternate = { id: "fe61690d-fc22-445a-a5ae-e1c154cc0923", engine: "claude", name: "One Repo Gateway" };
+  const preview: ScheduleSettingsPreview = {
+    version: 1, provider_candidates: [], harness: null, refusal: null, refusal_detail: null,
+    worker_model: null, worker_effort: null, credential: null, subagents: null, notes: [],
+  };
+  const providerPicker = () => screen.getByRole("combobox", { name: "Provider" });
+  const chooseProvider = (value: string) => fireEvent.change(providerPicker(), { target: { value } });
+  const saveButton = () => screen.getByRole("button", { name: "Save changes" }) as HTMLButtonElement;
+  const setRepos = () => mockApi.listRepos.mockResolvedValue({
+    repos: [
+      { id: "repo-uzi", path_with_namespace: "vtmocanu/uzi" },
+      { id: "repo-other", path_with_namespace: "vtmocanu/other" },
+    ] as Awaited<ReturnType<typeof api.listRepos>>["repos"],
+  });
+  const openEdit = (editing: Schedule, onSaved = vi.fn()) => render(
+    <MemoryRouter><ScheduleModal editing={editing} onClose={vi.fn()} onSaved={onSaved} /></MemoryRouter>,
+  );
+
+  it.each(["user", "default"] as const)("clears an unavailable saved choice with a sparse %s patch", async (origin) => {
+    const saved = schedFixture({
+      origin, provider: gateway.id, provider_name: "Old\u202e gateway",
+      model: "sonnet", harness: "claude", credential_override: { mode: "pinned", label: "Existing token" },
+      capacity_limit: 4, capacity_room_needed: 2,
+      ...(origin === "user" ? { target: "issue", issue_iid: 142, timing: "once", run_at: "2020-01-01T04:30:25Z" } : {}),
+    });
+    mockApi.previewScheduleSettings.mockResolvedValue({ ...preview, refusal: "provider_source_unusable" });
+    mockApi.updateSchedule.mockResolvedValue(saved);
+    openEdit(saved);
+    const unavailable = await within(providerPicker()).findByRole("option", { name: "Old gateway (unavailable)" });
+    expect((unavailable as HTMLOptionElement).disabled).toBe(true);
+    expect((providerPicker() as HTMLSelectElement).value).toBe(gateway.id);
+    chooseProvider("");
+    expect(saveButton().disabled).toBe(false);
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(mockApi.updateSchedule).toHaveBeenCalledWith(saved.id, { provider: null }));
+  });
+
+  it("keeps a saved unavailable provider on an ordinary edit and shows the server save refusal", async () => {
+    const saved = schedFixture({ provider: gateway.id });
+    const onSaved = vi.fn();
+    mockApi.previewScheduleSettings.mockResolvedValue({ ...preview, refusal: "provider_source_unusable" });
+    mockApi.updateSchedule.mockRejectedValue(new ApiError(409, "The provider binding changed"));
+    openEdit(saved, onSaved);
+    await within(providerPicker()).findByRole("option", { name: gateway.id + " (unavailable)" });
+    fireEvent.change(screen.getByLabelText("Guidance (optional)"), { target: { value: "Use regression tests" } });
+    expect(saveButton().disabled).toBe(false);
+    fireEvent.click(saveButton());
+    await screen.findByText("The provider binding changed");
+    const [, submitted] = mockApi.updateSchedule.mock.calls[0];
+    expect(submitted.guidance).toBe("Use regression tests");
+    expect(submitted).not.toHaveProperty("provider");
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+
+  it("blocks converting a schedule with a saved choice until it is cleared and saved", async () => {
+    mockApi.previewScheduleSettings.mockResolvedValue(preview);
+    openEdit(schedFixture({ provider: "none" }));
+    expect((providerPicker() as HTMLSelectElement).value).toBe("none");
+    fireEvent.click(screen.getByRole("radio", { name: /Prompt/ }));
+    fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "Review dependencies" } });
+    expect(screen.queryByRole("combobox", { name: "Provider" })).toBeNull();
+    expect(screen.getByText(/save before changing to this target/)).toBeTruthy();
+    expect(saveButton().disabled).toBe(true);
+    expect(mockApi.updateSchedule).not.toHaveBeenCalled();
+  });
+
+  it("omits a previous draft choice when saving an unsupported target", async () => {
+    setRepos();
+    mockApi.previewScheduleSettings.mockResolvedValue(preview);
+    mockApi.createSchedule.mockResolvedValue(schedFixture());
+    renderModal();
+    chooseProvider("none");
+    fireEvent.click(screen.getByRole("radio", { name: /Prompt/ }));
+    fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "Review dependencies" } });
+    expect(screen.queryByRole("combobox", { name: "Provider" })).toBeNull();
+    const create = screen.getByRole<HTMLButtonElement>("button", { name: "Create schedule" });
+    await waitFor(() => expect(create.disabled).toBe(false));
+    fireEvent.click(create);
+    await waitFor(() => expect(mockApi.createSchedule).toHaveBeenCalledTimes(1));
+    expect(mockApi.createSchedule.mock.calls[0][1]).not.toHaveProperty("provider");
+    await waitFor(() => expect(mockApi.previewScheduleSettings).toHaveBeenCalledWith(expect.objectContaining({ target: "prompt" })));
+    expect(mockApi.previewScheduleSettings.mock.lastCall?.[0]).not.toHaveProperty("provider");
+  });
+
+  it("checks each selected sweep repo once per draft and saves only a named provider eligible on both", async () => {
+    setRepos();
+    mockApi.previewScheduleSettings.mockImplementation(async ({ repo_id }) => ({
+      ...preview,
+      provider_candidates: repo_id === "repo-uzi" ? [gateway, alternate] : [gateway],
+    }));
+    mockApi.createSchedule.mockResolvedValue(schedFixture());
+    renderModal();
+    fireEvent.click(screen.getByRole("radio", { name: /Label sweep/ }));
+    await screen.findByRole("option", { name: "One Repo Gateway · Claude" });
+    fireEvent.click(screen.getByLabelText("vtmocanu/other"));
+    expect(screen.queryByRole("option", { name: "One Repo Gateway · Claude" })).toBeNull();
+    await screen.findByRole("option", { name: "Team Gateway · Codex" });
+    expect(within(providerPicker()).queryByRole("option", { name: "One Repo Gateway · Claude" })).toBeNull();
+    expect(screen.getByText(/Harness labels are checked on each issue/)).toBeTruthy();
+
+    mockApi.previewScheduleSettings.mockClear();
+    chooseProvider(gateway.id);
+    const create = screen.getByRole("button", { name: "Create schedule" }) as HTMLButtonElement;
+    expect(create.disabled).toBe(true);
+    await waitFor(() => expect(create.disabled).toBe(false));
+    expect(mockApi.previewScheduleSettings.mock.calls.map(([r]) => [r.repo_id, r.provider, r.issue_iid])).toEqual([
+      ["repo-uzi", gateway.id, undefined], ["repo-other", gateway.id, undefined],
+    ]);
+    fireEvent.click(create);
+    await waitFor(() => expect(mockApi.createSchedule).toHaveBeenCalledTimes(2));
+    expect(mockApi.createSchedule.mock.calls.map(([repo, body]) => [repo, body.provider])).toEqual([
+      ["repo-uzi", gateway.id], ["repo-other", gateway.id],
+    ]);
+  });
+
+  it("saves an explicit vendor choice alongside a changed flag", async () => {
+    const saved = schedFixture();
+    mockApi.previewScheduleSettings.mockResolvedValue(preview);
+    mockApi.updateSchedule.mockResolvedValue(saved);
+    openEdit(saved);
+    chooseProvider("none");
+    fireEvent.click(screen.getByRole("switch", { name: "Wait on usage limit" }));
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(mockApi.updateSchedule).toHaveBeenCalledWith(
+      saved.id, expect.objectContaining({ provider: "none", wait_on_limit: false }),
+    ));
+  });
+});
 
 describe("the per-schedule model control (PRD #300)", () => {
   it("shows the frozen model when editing and flows a change into the submitted input", async () => {

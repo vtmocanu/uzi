@@ -2,19 +2,21 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
-import type { ScheduleSettingsPreview, ScheduleSettingsPreviewRequest } from "./apiTypes";
+import type { ScheduleSettingsPreview, ScheduleSettingsPreviewRequest, StartPreviewProvider } from "./apiTypes";
 import { schedulePreviewKey, schedulePreviewView, type SchedulePreviewView } from "./schedulePreview";
 
 export interface SchedulePreviewResult {
   status: "idle" | "loading" | "ready" | "error";
   preview: ScheduleSettingsPreview | null;
   view: SchedulePreviewView | null;
+  /** Present when every requested context returned a roster. */
+  providerCandidates?: StartPreviewProvider[];
 }
 
 interface Published {
   key: string;
-  error: boolean;
   preview: ScheduleSettingsPreview | null;
+  providerCandidates?: StartPreviewProvider[];
 }
 
 const IDLE: SchedulePreviewResult = { status: "idle", preview: null, view: null };
@@ -28,41 +30,53 @@ const ERROR: SchedulePreviewResult = { status: "error", preview: null, view: nul
 // key publishes.
 export function useSchedulePreview(
   request: ScheduleSettingsPreviewRequest | null,
-  opts: { debounceMs?: number; refreshKey?: string } = {},
+  opts: { debounceMs?: number; refreshKey?: string; otherRepoIds?: string[] } = {},
 ): SchedulePreviewResult {
   const debounceMs = opts.debounceMs ?? 0;
-  const key = request ? `${schedulePreviewKey(request)}|${opts.refreshKey ?? ""}` : null;
-  const requestRef = useRef(request);
+  const otherRepoIds = opts.otherRepoIds ?? [];
+  const key = request ? JSON.stringify([schedulePreviewKey(request), opts.refreshKey, otherRepoIds, debounceMs]) : null;
+  const inputRef = useRef({ request, otherRepoIds });
   const currentKey = useRef<string | null>(key);
+  const [previousKey, setPreviousKey] = useState(key);
   const [published, setPublished] = useState<Published | null>(null);
+  if (previousKey !== key) {
+    setPreviousKey(key);
+    setPublished(null);
+  }
 
   useEffect(() => {
-    requestRef.current = request;
+    inputRef.current = { request, otherRepoIds };
   });
 
   useLayoutEffect(() => {
     currentKey.current = key;
   }, [key]);
 
-  // Relies on the requestRef effect above having run first: passive effects run in declaration
-  // order, so requestRef.current is already this render's request here.
+  // The inputRef effect runs first, so these requests match this key.
   useEffect(() => {
-    const req = requestRef.current;
+    const { request: req, otherRepoIds: repoIds } = inputRef.current;
     if (key === null || !req) return;
     let live = true;
-    // A fresh fetch starts: whatever was published (even under this same key) is no longer shown.
-    setPublished((p) => (p === null ? p : null));
+    const fetchPreview = async (body: ScheduleSettingsPreviewRequest) => {
+      try {
+        return await api.previewScheduleSettings(body);
+      } catch {
+        return null;
+      }
+    };
     const timer = setTimeout(() => {
-      void Promise.resolve()
-        .then(() => api.previewScheduleSettings(req))
-        .then(
-          (preview) => ({ error: false, preview }),
-          () => ({ error: true, preview: null }),
-        )
-        .then((r) => {
-          if (!live || currentKey.current !== key) return;
-          setPublished({ key, error: r.error, preview: r.preview });
-        });
+      void Promise.all([
+        fetchPreview(req),
+        ...repoIds.map((repo_id) => fetchPreview({ ...req, repo_id })),
+      ]).then(([preview, ...others]) => {
+        if (!live || currentKey.current !== key) return;
+        const rosters = others.map((result) => result?.provider_candidates);
+        const providerCandidates = rosters.every((roster) => roster !== undefined)
+          ? preview?.provider_candidates?.filter((candidate) =>
+            rosters.every((roster) => roster?.some(({ id }) => id === candidate.id)))
+          : undefined;
+        setPublished({ key, preview, providerCandidates });
+      });
     }, debounceMs);
     return () => {
       live = false;
@@ -74,6 +88,6 @@ export function useSchedulePreview(
   const view = useMemo(() => (visible?.preview ? schedulePreviewView(visible.preview) : null), [visible]);
   if (key === null) return IDLE;
   if (!visible) return LOADING;
-  if (visible.error || !visible.preview) return ERROR;
-  return { status: "ready", preview: visible.preview, view };
+  if (!visible.preview) return ERROR;
+  return { status: "ready", preview: visible.preview, view, providerCandidates: visible.providerCandidates };
 }
