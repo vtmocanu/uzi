@@ -3,6 +3,7 @@ package store_test
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -45,6 +46,10 @@ func TestEvalTrialReclaimClauseSitesPinned(t *testing.T) {
 		"DeleteLockedEphemeralWorkers":          1,
 		"GetClaimedEvalGrade":                   1,
 	}
+	// Match the admission operands as well as counting the calls. A NULL
+	// provider mode would bypass the organization-funded guard.
+	trialMode := regexp.MustCompile(`fn_codex_operator_eval_protocol_admits\([^,]+, (?:r\.harness, r\.model_provider_key_mode|run\.harness, run\.model_provider_key_mode)\)`)
+	gradeMode := regexp.MustCompile(`fn_eval_grade_run_protocol_admits\([^,]+, (?:r\.harness, r\.model_provider_key_mode IS NOT NULL, r\.model_provider_key_mode, r\.id|run\.harness, run\.model_provider_key_mode IS NOT NULL, run\.model_provider_key_mode, run\.id)\)`)
 	reclaim := map[string]int{}
 	base := map[string]int{}
 	seen := map[string]bool{}
@@ -70,6 +75,16 @@ func TestEvalTrialReclaimClauseSitesPinned(t *testing.T) {
 			}
 			if n := strings.Count(code, "fn_eval_grade_run_protocol_admits("); n != wantGrade {
 				t.Errorf("%s has %d eval grade protocol clauses, want %d", name, n, wantGrade)
+			}
+			compact := strings.Join(strings.Fields(code), " ")
+			trialOperands, gradeOperands := len(trialMode.FindAllStringIndex(compact, -1)), len(gradeMode.FindAllStringIndex(compact, -1))
+			if name == "CountOnlineWorkersSatisfyingProvider" {
+				trialOperands = strings.Count(compact, "fn_codex_operator_eval_protocol_admits(w.protocol_capabilities, @engine::text, sqlc.narg('model_provider_key_mode')::text)")
+				gradeOperands = strings.Count(compact, "fn_eval_grade_run_protocol_admits(w.protocol_capabilities, @engine::text, true, sqlc.narg('model_provider_key_mode')::text, sqlc.narg(eval_grade_run_id)::uuid)")
+			}
+			if trialOperands != wantTrial || gradeOperands != wantGrade {
+				t.Errorf("%s passes the frozen provider mode to %d/%d trial and %d/%d grade admission calls",
+					name, trialOperands, wantTrial, gradeOperands, wantGrade)
 			}
 			if n := strings.Count(code, "'eval_trial_reclaim_v1'"); n > 0 {
 				reclaim[name] = n

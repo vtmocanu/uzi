@@ -144,6 +144,8 @@ func newCodexEvalFx(t *testing.T) *codexEvalFx {
 		owner: owner, ownerToken: cliMintToken(t, pool, owner, "user"), repo: repo}
 }
 
+const codexEvalProviderRevision = 1
+
 // seedOrgDefinition inserts an organization-funded definition of engine with revision 1 at the fixture's
 // destination and an enabled sealed custody key, straight through SQL and the store, so no admin writer is under
 // test. It is removed with the test (selections first: a selected definition cannot be deleted).
@@ -153,7 +155,7 @@ func (fx *codexEvalFx) seedOrgDefinition(engine string) uuid.UUID {
 	ctx := context.Background()
 	id := uuid.New()
 	cliMustExec(t, fx.pool, `INSERT INTO model_providers (id, name, engine, current_revision, credential_mode, scope_owner_id)
-		VALUES ($1, $2, $3, 1, 'operator_key', $4)`, id, "eval-"+engine+"-org-"+id.String()[:8], engine, uuid.Nil)
+		VALUES ($1, $2, $3, $4, 'operator_key', $5)`, id, "eval-"+engine+"-org-"+id.String()[:8], engine, codexEvalProviderRevision, uuid.Nil)
 	t.Cleanup(func() {
 		bg := context.Background()
 		_, _ = fx.pool.Exec(bg, `UPDATE users SET claude_provider_id=NULL, claude_provider_scope_id=NULL WHERE claude_provider_id=$1`, id)
@@ -167,7 +169,7 @@ func (fx *codexEvalFx) seedOrgDefinition(engine string) uuid.UUID {
 		protocol, models = "openai_responses", `{"default":{"model":"gateway-default"},"gpt-6-sol":{"model":"gateway-default"}}`
 	}
 	if err := fx.q.InsertModelProviderRevision(ctx, store.InsertModelProviderRevisionParams{
-		ProviderID: id, Revision: 1, Protocol: protocol, BaseUrl: codexEvalEndpoint, AuthStyle: "bearer", ModelMap: []byte(models),
+		ProviderID: id, Revision: codexEvalProviderRevision, Protocol: protocol, BaseUrl: codexEvalEndpoint, AuthStyle: "bearer", ModelMap: []byte(models),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -303,6 +305,11 @@ func TestCodexOperatorEvalCandidateLiveDB(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			fx := newCodexEvalFx(t)
 			definition := fx.seedOrgDefinition("codex")
+			ctx := context.Background()
+			key, err := fx.q.GetOperatorProviderKeyIdentity(ctx, definition)
+			if err != nil {
+				t.Fatalf("read seeded organization key identity: %v", err)
+			}
 			fx.grant(definition, mode)
 			fallback := fx.seedCodexVendorFallback()
 			fx.selectCodexSource(definition)
@@ -315,11 +322,19 @@ func TestCodexOperatorEvalCandidateLiveDB(t *testing.T) {
 				{"selected in slot b", claudeCand("a"), codexCand("b", ""), "b"},
 			} {
 				draft := fx.admitted(tc.name, fx.post(tc.a, tc.b))
-				if n := countRowsPool(t, fx.pool, `SELECT count(*) FROM eval_candidates
-					WHERE eval_id=$1 AND label=$2 AND harness='codex' AND provider_id=$3
-					  AND provider_key_mode='operator_key' AND provider_key_secret_id IS NOT NULL
-					  AND provider_key_rev IS NOT NULL AND vendor_secret_id IS NULL`, draft, tc.label, definition); n != 1 {
-					t.Fatalf("%s: frozen organization bindings = %d, want 1", tc.name, n)
+				var keyID uuid.UUID
+				var keyRev int64
+				var revision int32
+				err := fx.pool.QueryRow(ctx, `SELECT provider_key_secret_id, provider_key_rev, provider_revision
+					FROM eval_candidates WHERE eval_id=$1 AND label=$2 AND harness='codex' AND provider_id=$3
+					  AND provider_key_mode='operator_key' AND vendor_secret_id IS NULL`,
+					draft, tc.label, definition).Scan(&keyID, &keyRev, &revision)
+				if err != nil {
+					t.Fatalf("%s: read frozen organization binding: %v", tc.name, err)
+				}
+				if keyID != key.ID || keyRev != key.KeyRev || revision != codexEvalProviderRevision {
+					t.Fatalf("%s: frozen binding = (%s, %d, %d), want (%s, %d, %d)",
+						tc.name, keyID, keyRev, revision, key.ID, key.KeyRev, codexEvalProviderRevision)
 				}
 				fx.deleteDraft(tc.name, draft)
 			}
