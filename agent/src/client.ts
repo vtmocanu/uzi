@@ -1,5 +1,6 @@
+import { CODEX_PROVIDER_OPERATOR_EVAL_CAPABILITY, currentEvalOutputGuard, EvalOutputGuardError, validateEvalOutputGuard } from "./eval-output-guard.js";
 import { decodeEvalGradeInput, EVAL_GRADE_INPUT_LIMIT, EVAL_GRADE_PROVIDER_CAPABILITY, EVAL_GRADE_RESULT_LIMIT } from "./eval-grade-contract.js";
-import type { EvalArtifact } from "./eval-trial.js";
+import { EvalArtifactUploadUnknownError, type EvalArtifact } from "./eval-trial.js";
 import {
   validatePolicyHoldRequest, decodePolicyHoldReply, POLICY_HOLD_MAX_BYTES, normalizePolicyPreserveClaim,
   validatePolicyRecoveryVerifiedRequest, decodePolicyRecoveryVerifiedReply, POLICY_RECOVERY_VERIFIED_MAX_BYTES,
@@ -37,7 +38,8 @@ import {
   type HibernationInventoryMember,
 } from "./hibernation-inventory.js";
 import { isHarnessEffort } from "./harness.js";
-import type { Logger } from "./log.js";
+import { guardedClaimLog, type Logger } from "./log.js";
+import { providerKeyForms } from "./redact.js";
 import type { ResidueQuarantineState } from "./residue-quarantine.js";
 import type { UsageWireRequest } from "./usage-recorder.js";
 import {
@@ -1459,6 +1461,8 @@ class RawJsonBody {
   constructor(readonly text: string) {}
 }
 
+const guardedEvalJsonPath = /^\/api\/worker\/runs\/([a-f0-9-]+)\/(?:messages|usage|state|lead-config)$/i;
+
 /**
  * issue #3639: a present, well-formed `memory_park_reference` stays; a malformed one is removed (with a warning that
  * never echoes the value). Removal is safe for every consumer: an absent reference never creates or consumes a
@@ -1630,6 +1634,7 @@ export class WorkerClient {
   /** Whether this registration advertised claude_provider_v1; a provider claim is refused without it. */
   private hasClaudeProviderCapability = false;
   private hasEvalGradeProviderCapability = false;
+  private hasOperatorEvalCapability = false;
   private hasClaudeProviderJudgeCapability = false;
   private hasCodexProviderJudgeCapability = false;
   private hasCodexProviderCheckerCapability = false;
@@ -2237,6 +2242,7 @@ export class WorkerClient {
     this.hasExactHoldCapability = false;
     this.hasClaudeProviderCapability = false;
     this.hasEvalGradeProviderCapability = false;
+    this.hasOperatorEvalCapability = false;
     this.hasClaudeProviderJudgeCapability = false;
     this.hasCodexProviderJudgeCapability = false;
     this.hasCodexProviderCheckerCapability = false;
@@ -2328,6 +2334,7 @@ export class WorkerClient {
     this.hasBindinglessHoldCapability = originalCapabilities?.includes("recovery_bindingless_closed_v1") ?? false;
     this.hasMemoryAuthorityClaimCapability = originalCapabilities?.includes("worker_memory_authority_claim_v1") ?? false;
     this.hasClaudeProviderCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_CAPABILITY) ?? false;
+    this.hasOperatorEvalCapability = originalCapabilities?.includes(CODEX_PROVIDER_OPERATOR_EVAL_CAPABILITY) ?? false;
     this.hasEvalGradeProviderCapability = originalCapabilities?.includes("eval_grade_v1") === true &&
       originalCapabilities.includes(EVAL_GRADE_PROVIDER_CAPABILITY);
     this.hasClaudeProviderJudgeCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_JUDGE_CAPABILITY) ?? false;
@@ -2818,6 +2825,7 @@ export class WorkerClient {
     const admissionEpoch = this.codexAdmissionEpoch;
     const incarnation = this.completionIncarnation;
     const ticket = this.beginCompletionObservation();
+    let guardMarked = false;
     try {
       // The same deadline reaches fetch AND its body. Await the real request rather than a race:
       // admission must remain held until a late transport has definitively stopped.
@@ -2860,6 +2868,7 @@ export class WorkerClient {
         ? JSON.parse(await readCrossCheckText(res, 2 * 1024 * 1024, deadline,
           dedicated || marker === "cross_check" ? "claim" : undefined, steeringAllowance))
         : JSON.parse(await readBoundedText(res, CLAIM_RESPONSE_MAX_BYTES, true, deadline))) as ClaimResponse;
+      guardMarked = claim?.organization_output_guard_required !== undefined;
       if (claim?.kind === "eval_holdout") {
         // Completion admission can otherwise accept an identity with no recorded claim.
         if (incarnation === this.completionIncarnation && terminalUUID(claim.run_id) &&
@@ -2876,12 +2885,16 @@ export class WorkerClient {
       if (isRecord(claim) && claim.semantic_planning !== undefined) claim.semantic_planning = parseSemanticEnrollment(claim.semantic_planning);
       // PRD #4320 module 5: a provider binding is decoded fail-closed (throws on any malformed or
       // vendor-contradicting binding, naming the rule and never a value).
+      let claimLog = this.log;
       if (isRecord(claim) && isRecord(claim.secrets)) {
         const provider = decodeProviderBinding(claim.secrets);
-        if (provider) {
-          this.requireProviderCapability(provider.engine, claim.kind, claim.isolated_fetch != null);
-          claim.secrets.provider = provider;
+        if (provider) claim.secrets.provider = provider;
+        const guardedProvider = validateEvalOutputGuard(claim, true);
+        if (guardedProvider) {
+          if (!this.hasOperatorEvalCapability) throw new EvalOutputGuardError("eval_output_guard_claim");
+          claimLog = guardedClaimLog(this.log, { forms: providerKeyForms(guardedProvider.credential), onRefusal: () => undefined });
         }
+        if (provider) this.requireProviderCapability(provider.engine, claim.kind, claim.isolated_fetch != null);
         // PRD #4416 M2: run_env / run_env_redact are decoded fail-closed and bounded (a malformed list
         // throws a RunEnvClaimError naming the field and rule, never a value). Empty lists are removed,
         // so a claim without variables keeps today's shape.
@@ -2890,6 +2903,8 @@ export class WorkerClient {
           if (runEnv.length > 0) claim.secrets.run_env = runEnv; else delete claim.secrets.run_env;
           if (runEnvRedact.length > 0) claim.secrets.run_env_redact = runEnvRedact; else delete claim.secrets.run_env_redact;
         }
+      } else {
+        validateEvalOutputGuard(claim, true);
       }
       // PRD #1230 M4: a present-but-malformed maintainer-pending projection fails the claim closed.
       if (isRecord(claim) && isRecord(claim.config) && Object.hasOwn(claim.config, "completion_pending")) {
@@ -2902,8 +2917,8 @@ export class WorkerClient {
       }
       deadline.throwIfAborted();
       validateClaimMemory(claim);
-      dropMalformedMemoryParkReference(claim, this.log);
-      this.dropUnknownDefaultEffort(claim);
+      dropMalformedMemoryParkReference(claim, claimLog);
+      this.dropUnknownDefaultEffort(claim, claimLog);
       if (isRecord(claim)) normalizePolicyPreserveClaim(claim as unknown as Record<string, unknown>);
       if (isRecord(claim) && claim.inventory_guarded !== undefined &&
           (typeof claim.inventory_guarded !== "boolean" ||
@@ -2936,7 +2951,7 @@ export class WorkerClient {
         const pr = decodePrState(claim.pr_description);
         if (pr === undefined) {
           delete claim.pr_description;
-          this.log.warn("claim pr_description is malformed; ignoring it", { run_id: claim.run_id });
+          claimLog.warn("claim pr_description is malformed; ignoring it", { run_id: claim.run_id });
         } else {
           claim.pr_description = pr;
         }
@@ -2946,7 +2961,7 @@ export class WorkerClient {
       // non-closing (fail closed), and linkedIssueKey renders "the linked issue" for it.
       if (isRecord(claim) && claim.issue_key !== undefined && typeof claim.issue_key !== "string") {
         claim.issue_key = "";
-        this.log.warn("claim issue_key is not a string; treating the run as linked without a key", { run_id: claim.run_id });
+        claimLog.warn("claim issue_key is not a string; treating the run as linked without a key", { run_id: claim.run_id });
       }
       if (incarnation === this.completionIncarnation && isRecord(claim) && terminalUUID(claim.run_id) && terminalGeneration(claim.claim_generation) && claim.claim_generation > 0) {
         const kind = claim.kind ?? "issue";
@@ -2981,6 +2996,9 @@ export class WorkerClient {
       }
       this.bindCodexAdmission(claim, admissionEpoch);
       return claim;
+    } catch (error) {
+      if (guardMarked && !(error instanceof EvalOutputGuardError)) throw new EvalOutputGuardError("eval_output_guard_claim");
+      throw error;
     } finally { this.endCompletionObservation(ticket); }
   }
 
@@ -3042,11 +3060,11 @@ export class WorkerClient {
   /** Claim guard (PRD #3247): a `config.default_effort` outside the closed HARNESS_EFFORTS set
    *  (the server-side `runtime` token, an unknown level, "" or a non-string) is deleted so the
    *  harness falls back to its own default. The warning never echoes the untrusted value. */
-  private dropUnknownDefaultEffort(claim: unknown): void {
+  private dropUnknownDefaultEffort(claim: unknown, log = this.log): void {
     if (!isRecord(claim) || !isRecord(claim.config) || !Object.hasOwn(claim.config, "default_effort")) return;
     if (isHarnessEffort(claim.config.default_effort)) return;
     delete claim.config.default_effort;
-    this.log.warn("claim default_effort outside the closed effort set; dropped", {
+    log.warn("claim default_effort outside the closed effort set; dropped", {
       run_id: claim.run_id,
     });
   }
@@ -3116,6 +3134,7 @@ export class WorkerClient {
     signal?: AbortSignal,
   ): Promise<void> {
     if (messages.length === 0) return;
+    currentEvalOutputGuard(runId)?.requireGeneration(generation);
     const path = `${WORKER_API_PREFIX}/runs/${runId}/messages`;
     // PRD #1247 fix round: stamp the claim generation through the shared send-gate. A
     // credential_switch_v1 capability worker stamps OPTIMISTICALLY (its runs are fenced
@@ -3151,6 +3170,7 @@ export class WorkerClient {
     signal?: AbortSignal,
   ): Promise<void> {
     if (body.messages.length === 0 && body.legs.length === 0) return;
+    currentEvalOutputGuard(runId)?.requireGeneration(generation);
     const path = `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/usage`;
     const included = this.includeClaimGeneration(generation);
     await this.withGenerationFallback(included, (includeField) => {
@@ -3377,6 +3397,7 @@ export class WorkerClient {
   async reportState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal,
     options?: { iterationCancellation?: true; registrationEpoch?: number; checkpointPublication?: CheckpointPublicationInput; retainedHandoffSessionId?: string }): Promise<StateAck> {
     const path = `${WORKER_API_PREFIX}/runs/${runId}/state`;
+    currentEvalOutputGuard(runId)?.requireGeneration(body.claim_generation);
     if (options?.iterationCancellation) {
       // Snapshot before any asynchronous work; only the iteration sink cancellation
       // may bypass compatibility negotiation, with its exact claim authority intact.
@@ -4370,8 +4391,14 @@ export class WorkerClient {
   }
 
   async postEvalGradeResult(runId: string, generation: number, result: string, signal: AbortSignal): Promise<void> {
-    if (Buffer.byteLength(result) > EVAL_GRADE_RESULT_LIMIT) throw new Error("eval grade result exceeds byte limit");
-    const { response } = await this.evalGradeRequest("POST", runId, generation, signal, result);
+    const guard = currentEvalOutputGuard(runId);
+    guard?.requireGeneration(generation);
+    if (Buffer.byteLength(result) > EVAL_GRADE_RESULT_LIMIT) {
+      if (guard) guard.refuse();
+      throw new Error("eval grade result exceeds byte limit");
+    }
+    const wire = guard ? guard.encode(() => result) : result;
+    const { response } = await this.evalGradeRequest("POST", runId, generation, signal, wire);
     await response.body?.cancel();
   }
 
@@ -4418,19 +4445,30 @@ export class WorkerClient {
     }
     const body = oversized ? undefined : Buffer.concat([artifact.patch, artifact.pack]);
     const url = this.baseUrl + `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/eval-artifact`;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      signal.throwIfAborted();
-      const response = await (this.transport ?? fetch)(url, {
-        method: "POST", headers, body: body as RequestInit["body"], redirect: "error",
-        signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-      }).catch(error => {
-        if (attempt !== 0 || signal.aborted) throw error;
-        return undefined;
-      });
-      if (!response) continue;
-      await response.body?.cancel().catch(() => undefined);
-      if (response.ok) return;
-      if (response.status < 500 || attempt !== 0) throw new Error(`eval artifact HTTP ${response.status}`);
+    const guard = currentEvalOutputGuard(runId);
+    guard?.requireGeneration(generation);
+    let ambiguous = false;
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        signal.throwIfAborted();
+        guard?.check();
+        const response = await (this.transport ?? fetch)(url, {
+          method: "POST", headers, body: body as RequestInit["body"], redirect: "error",
+          signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+        }).catch(error => {
+          ambiguous = true;
+          if (attempt !== 0 || signal.aborted) throw error;
+          return undefined;
+        });
+        if (!response) continue;
+        await response.body?.cancel().catch(() => undefined);
+        if (response.ok) return;
+        ambiguous ||= isTransientStatus(response.status);
+        if (response.status < 500 || attempt !== 0) throw new Error(`eval artifact HTTP ${response.status}`);
+      }
+    } catch (error) {
+      if (guard && ambiguous) throw new EvalArtifactUploadUnknownError();
+      throw error;
     }
   }
 
@@ -6174,9 +6212,19 @@ export class WorkerClient {
     runId: string,
     body: LeadConfigReportBody,
     timeoutMs = 5_000,
+    signal?: AbortSignal,
   ): Promise<LeadConfigPostOutcome> {
     try {
-      await this.postJSON(`${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/lead-config`, body, timeoutMs);
+      const path = `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/lead-config`;
+      const guard = currentEvalOutputGuard(runId);
+      if (guard) {
+        guard.requireGeneration(body.claim_generation);
+        const res = await this.fetchRaw("POST", path, body, timeoutMs, signal);
+        if (res.status !== 204) throw await this.toError("POST", path, res);
+        if (ownedResponses.has(res)) await discardResponse(res);
+      } else {
+        await this.postJSON(path, body, timeoutMs);
+      }
       return { kind: "ok" };
     } catch (err) {
       if (err instanceof RequestError) {
@@ -6654,7 +6702,14 @@ export class WorkerClient {
         ? AbortSignal.any([callerSignal, maintenanceSignal(timeoutMs)])
         : maintenanceSignal(timeoutMs),
     };
-    if (body !== undefined) init.body = body instanceof RawJsonBody ? body.text : JSON.stringify(body);
+    if (body !== undefined) {
+      const serialize = () => body instanceof RawJsonBody ? body.text : JSON.stringify(body);
+      // The path retains the original run on compatibility variants that erase
+      // claim_generation. Check exactly the encoding assigned to RequestInit.
+      const evalRun = guardedEvalJsonPath.exec(path)?.[1];
+      const guard = evalRun === undefined ? undefined : currentEvalOutputGuard(evalRun);
+      init.body = guard ? guard.encode(serialize) : serialize();
+    }
     return maintenanceFetch(this.transport ?? fetch, this.baseUrl + path, init,
       this.custodyAuthority && custody ? { authority: this.custodyAuthority, desc: custody } : undefined);
   }
@@ -7431,7 +7486,7 @@ export function isTransientStatus(status: number): boolean {
 export function isTransient(err: unknown): boolean {
   // A malformed 2xx pr-description body: the api answered, so retrying could re-apply a write.
   if (err instanceof PrDescriptionMalformedResponse || err instanceof ResponseBodyOverflowError ||
-      err instanceof MemorySettlementResponseError) return false;
+      err instanceof MemorySettlementResponseError || err instanceof EvalOutputGuardError) return false;
   if (err instanceof RequestError) {
     return isTransientStatus(err.status);
   }

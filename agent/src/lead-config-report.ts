@@ -10,6 +10,7 @@
 // never changes the lead's run; it fails such a check closed, reported as checker_unavailable
 // (internal reason model_unresolved), so a dropped report costs a check, not safety.
 
+import { EvalOutputGuardError } from "./eval-output-guard.js";
 import type { LeadConfigPostOutcome } from "./client.js";
 import { isCodexRoleModel } from "./codex/render.js";
 import type { HarnessEffort } from "./harness.js";
@@ -111,7 +112,7 @@ export interface LeadObservation {
 }
 
 export interface LeadConfigClient {
-  recordLeadConfig(runId: string, body: LeadConfigReportBody, timeoutMs?: number): Promise<LeadConfigPostOutcome>;
+  recordLeadConfig(runId: string, body: LeadConfigReportBody, timeoutMs?: number, signal?: AbortSignal): Promise<LeadConfigPostOutcome>;
 }
 
 export interface LeadConfigTimers {
@@ -169,6 +170,8 @@ export interface LeadConfigReporterOptions {
   active: boolean;
   logger: Logger;
   timers?: LeadConfigTimers;
+  /** Guarded eval artifacts require every allocated row to be acknowledged. */
+  strictDrain?: boolean;
 }
 
 /** Exactly one per claim generation, constructed by the runner and carried as
@@ -188,6 +191,9 @@ export class LeadConfigReporter {
   private queue: QueuedRow[] = [];
   private inFlight = false;
   private lastQueued?: Promise<void>;
+  private readonly strictDelivery?: AbortController;
+  private sealed = false;
+  private deliveryFailed = false;
 
   constructor(opts: LeadConfigReporterOptions) {
     this.client = opts.client;
@@ -196,6 +202,7 @@ export class LeadConfigReporter {
     this.log = opts.logger;
     this.timers = opts.timers ?? defaultTimers;
     this.disabled = !opts.active || !(opts.claimGeneration >= 1);
+    if (opts.strictDrain) this.strictDelivery = new AbortController();
   }
 
   /** Whether rows are still being sent (inactive and disabled reporters answer false). */
@@ -217,6 +224,7 @@ export class LeadConfigReporter {
       }
       this.lastPhase = phase;
       if (ps.entries >= LEAD_CONFIG_MAX_ENTRIES) {
+        this.failStrictDelivery();
         // A 9th entry: record that later changes are not kept, once, then stop the phase.
         ps.entries += 1;
         entry = { phase, entry: ps.entries };
@@ -234,6 +242,7 @@ export class LeadConfigReporter {
         if (!ps.stopped) wait = this.allocateAndPost(phase, ps, es, request, NO_OBSERVATION);
       }
     } catch (err) {
+      this.failStrictDelivery();
       this.log.warn("lead config: enterPhase failed", { run_id: this.runId, error: errText(err) });
       return { phase, entry: this.phases[phase].latest?.entry ?? 1 };
     }
@@ -257,6 +266,7 @@ export class LeadConfigReporter {
       if (ps.stopped) return;
       if (sameObservation(es.lastObserved, obs)) return;
       if (es.observationRows >= LEAD_CONFIG_MAX_OBSERVATIONS_PER_ENTRY) {
+        this.failStrictDelivery();
         this.log.info("lead config: dropped an observation beyond the entry budget", {
           run_id: this.runId, phase: entry.phase, entry: entry.entry,
         });
@@ -265,6 +275,7 @@ export class LeadConfigReporter {
       es.observationRows += 1;
       void this.allocateAndPost(entry.phase, ps, es, es.request, obs);
     } catch (err) {
+      this.failStrictDelivery();
       this.log.warn("lead config: observe failed", { run_id: this.runId, error: errText(err) });
     }
   }
@@ -279,6 +290,7 @@ export class LeadConfigReporter {
     observed: LeadObservation,
   ): Promise<void> | undefined {
     if (ps.lastSeq + 1 >= LEAD_CONFIG_MAX_SEQ) {
+      this.failStrictDelivery();
       // The next row would need the last seq: it becomes the truncation row carrying the latest known values.
       this.log.warn("lead config: seq budget exhausted; recording truncation", { run_id: this.runId, phase });
       es.lastObserved = observed;
@@ -331,17 +343,37 @@ export class LeadConfigReporter {
 
   /** Give a finishing eval trial a bounded chance to deliver its final observation. */
   async awaitPending(signal: AbortSignal): Promise<void> {
+    if (this.strictDelivery) this.sealed = true;
     const pending = this.lastQueued;
-    if (!pending || signal.aborted) return;
-    let stopped!: () => void;
-    const abort = new Promise<void>((resolve) => { stopped = resolve; });
-    signal.addEventListener("abort", stopped, { once: true });
-    try { await Promise.race([pending, abort]); }
-    finally { signal.removeEventListener("abort", stopped); }
+    if (pending && !signal.aborted) {
+      let stopped!: () => void;
+      const abort = new Promise<void>((resolve) => { stopped = resolve; });
+      signal.addEventListener("abort", stopped, { once: true });
+      try { await Promise.race([pending, abort]); }
+      finally { signal.removeEventListener("abort", stopped); }
+    }
+    if (signal.aborted) this.failStrictDelivery();
+    if (this.deliveryFailed) throw new EvalOutputGuardError("eval_output_guard_lead_config");
+  }
+
+  stop(): void {
+    this.disabled = true;
+    this.strictDelivery?.abort();
+    this.drainQueue();
+  }
+
+  private failStrictDelivery(): void {
+    if (!this.strictDelivery) return;
+    this.deliveryFailed = true;
+    this.stop();
   }
 
   private enqueue(body: LeadConfigReportBody): Promise<void> | undefined {
-    if (this.disabled) return undefined;
+    if (this.disabled || this.sealed) return undefined;
+    if (this.strictDelivery && this.queue.length >= LEAD_CONFIG_QUEUE_MAX) {
+      this.failStrictDelivery();
+      return undefined;
+    }
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => { settle = resolve; });
     this.lastQueued = settled;
@@ -372,6 +404,7 @@ export class LeadConfigReporter {
         if (this.disabled) this.drainQueue();
       }
     } catch (err) {
+      this.failStrictDelivery();
       this.log.warn("lead config: delivery failed", { run_id: this.runId, error: errText(err) });
     } finally {
       this.inFlight = false;
@@ -380,9 +413,11 @@ export class LeadConfigReporter {
 
   private async deliver(body: LeadConfigReportBody): Promise<void> {
     let outcome = await this.send(body);
-    if (outcome.kind === "transport") {
+    if (outcome.kind === "transport" && !(outcome.error instanceof EvalOutputGuardError) &&
+        !this.strictDelivery?.signal.aborted) {
       outcome = await this.send(body); // one retry on a transport error
     }
+    if (outcome.kind !== "ok") this.failStrictDelivery();
     switch (outcome.kind) {
       case "ok":
         return;
@@ -397,7 +432,9 @@ export class LeadConfigReporter {
 
   private async send(body: LeadConfigReportBody): Promise<LeadConfigPostOutcome> {
     try {
-      return await this.client.recordLeadConfig(this.runId, body, POST_TIMEOUT_MS);
+      return await (this.strictDelivery
+        ? this.client.recordLeadConfig(this.runId, body, POST_TIMEOUT_MS, this.strictDelivery.signal)
+        : this.client.recordLeadConfig(this.runId, body, POST_TIMEOUT_MS));
     } catch (error) {
       return { kind: "transport", error };
     }

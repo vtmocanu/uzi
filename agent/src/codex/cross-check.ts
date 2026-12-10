@@ -459,7 +459,7 @@ export class CodexCrossCheck {
 
  async runGrade(claim: EvalGradeClaim, prompt: string, checkout: string, home: string, signal: AbortSignal,
   postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup: () => void,
-  observeModel?: (model: string) => void): Promise<string> {
+  observeModel?: (model: string) => void, log?: Logger): Promise<string> {
   const capability = claim.eval_grade?.codex_capability;
   const authMode = claim.eval_grade?.codex_auth_mode;
   const provider = claim.secrets.provider;
@@ -474,7 +474,7 @@ export class CodexCrossCheck {
   const grade = provider ? { prompt } : { prompt, capability: capability!, authMode: authMode as "api_key" | "subscription" };
   try {
    return await this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, undefined,
-    grade, observeModel);
+    grade, observeModel, log);
   } catch (error) {
    if (error instanceof CrossCheckMalformedError) throw new InvalidEvalGradeResult();
    throw error;

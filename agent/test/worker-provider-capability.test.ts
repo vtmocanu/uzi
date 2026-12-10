@@ -14,6 +14,7 @@ async function registeredCaps(
   advertise: boolean,
   crossCheck: { slots: number; runner: boolean } = { slots: 0, runner: false },
   lane: { fetcherUrl?: string; fetcherCaFile?: string; uidSplit?: boolean } = {},
+  evalWiring: { executor?: "sdk" | "stub"; grade?: boolean } = {},
 ): Promise<string[]> {
   const { Worker } = await import("../src/worker.js");
   const { WorkerClient } = await import("../src/client.js");
@@ -31,12 +32,15 @@ async function registeredCaps(
     workerName: "prov", workerTemplate: "base", maxConcurrentRuns: 1, crossCheckSlots: crossCheck.slots,
     heartbeatIntervalMs: 15_000, pollIntervalMs: 1000, dataDir: ".",
     codexHarness: { advertise },
+    executor: evalWiring.executor,
     ...(lane.fetcherUrl !== undefined ? { fetcherUrl: lane.fetcherUrl } : {}),
     ...(lane.fetcherCaFile !== undefined ? { fetcherCaFile: lane.fetcherCaFile } : {}),
   } as Config, client, {} as RunRunner, {} as ChatRunner, {} as JudgeRunner, {} as ReviewRunner,
   nullLogger(), () => ({ ok: true, missing: [] }), undefined, undefined, new ActiveRunRegistry(),
   undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
-  crossCheck.runner ? { execute: async () => {} } : undefined);
+  crossCheck.runner ? { execute: async () => {} } : undefined,
+  undefined, undefined, undefined, undefined, undefined, undefined,
+  evalWiring.grade ? async () => {} : undefined);
   // The uid-split detector reads the process env at registration. A case that names it pins it for the call
   // (restored after); one that does not leaves the ambient value, as before.
   const savedSplit = process.env.UZI_UID_SPLIT;
@@ -142,6 +146,18 @@ it("a Codex-harness worker advertises codex_provider_operator_v1, with or withou
     assert.equal(on.includes(CODEX_PROVIDER_CAPABILITY), true, `${label}: it rides with codex_provider_v1`);
     const off = await registeredCaps(false, crossCheck);
     assert.equal(off.includes("codex_provider_operator_v1"), false, `${label}, no Codex harness`);
+  }
+});
+
+it("advertises the Codex organization eval guard only with the real trial and grade wiring", async () => {
+  for (const [advertise, executor, grade, expected] of [
+    [true, "sdk", true, true],
+    [false, "sdk", true, false],
+    [true, "stub", true, false],
+    [true, "sdk", false, false],
+  ] as const) {
+    const caps = await registeredCaps(advertise, undefined, undefined, { executor, grade });
+    assert.equal(caps.includes("codex_provider_operator_eval_v1"), expected, JSON.stringify({ advertise, executor, grade }));
   }
 });
 

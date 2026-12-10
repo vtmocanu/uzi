@@ -30,6 +30,10 @@ export class EvalTrialError extends Error {
   }
 }
 
+export class EvalArtifactUploadUnknownError extends Error {
+  constructor() { super("eval_artifact_upload_unknown"); }
+}
+
 export function validateEvalClaim(claim: ClaimResponse): void {
   if (claim.kind !== "eval_trial") {
     if (claim.eval_trial !== undefined || claim.secrets?.forge_fetch_pat !== undefined)

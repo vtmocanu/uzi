@@ -1,4 +1,5 @@
 import type { WorkerClient, PlanCrossCheckResponse } from "./client.js";
+import { EvalOutputGuardError } from "./eval-output-guard.js";
 import { RequestError, isTransient } from "./client.js";
 import type { Logger } from "./log.js";
 import type { EmittedMessage } from "./executor.js";
@@ -1710,6 +1711,10 @@ export class MessageBatcher {
       return true;
     }
     const lastSeq = batch[0]?.msg.seq ?? this.seq;
+    if (err instanceof EvalOutputGuardError) {
+      this.trip("eval output guard refused a message batch", lastSeq);
+      return true;
+    }
 
     // Issue #4842: classify by the batch that was actually POSTED, never the live buffer (a required
     // frame emitted while this POST was held must not make an optional-only failure read as required).

@@ -1,3 +1,4 @@
+import { CODEX_PROVIDER_OPERATOR_EVAL_CAPABILITY, EvalOutputGuardError } from "./eval-output-guard.js";
 import { EVAL_GRADE_PAIRWISE_CAPABILITY, EVAL_GRADE_PROVIDER_CAPABILITY } from "./eval-grade-contract.js";
 import { policyOwnershipGeneration } from "./policy-resolve.js";
 import { freshResumeCapabilities } from "./fresh-resume.js";
@@ -1179,6 +1180,7 @@ export class Worker {
           // Codex claim on every lane. Deliberately NOT in the crossCheckSlots block below: a slot-less worker
           // still takes organization-funded runs and judges.
           protocolCapabilities.push(CODEX_PROVIDER_OPERATOR_CAPABILITY);
+          if (this.supportsOperatorEval()) protocolCapabilities.push(CODEX_PROVIDER_OPERATOR_EVAL_CAPABILITY);
         }
         // issue #3639: the settlement capability rides only with the pressure capability (the same guard), so a worker
         // that cannot park for memory never offers to deliver a settlement receipt.
@@ -1568,6 +1570,11 @@ export class Worker {
    */
   // Both run-based lanes share admission, snapshot and cleanup mechanics. Each poll is
   // bounded by httpTimeoutMs; a failed cycle backs off one poll without blocking siblings.
+  private supportsOperatorEval(): boolean {
+    return this.config.codexHarness?.advertise === true && this.config.executor === "sdk" &&
+      this.executeEvalGrade !== undefined;
+  }
+
   private async claimLoop(signal: AbortSignal, crossCheckLane = false): Promise<void> {
     const cap = crossCheckLane ? this.config.crossCheckSlots : this.config.maxConcurrentRuns;
     const active = crossCheckLane ? this.crossCheckActive : this.runActive;
@@ -1654,6 +1661,11 @@ export class Worker {
         const claim = crossCheckLane
           ? await this.client.claimCrossCheck(this.buildActiveSnapshot(), signal, this.config.httpTimeoutMs)
           : await this.client.claimRun(this.buildActiveSnapshot(), signal, this.config.httpTimeoutMs);
+        const guardRequested = claim?.organization_output_guard_required !== undefined;
+        if (claim && guardRequested && (claim.organization_output_guard_required !== true || !this.supportsOperatorEval() ||
+            crossCheckLane || (claim.kind !== "eval_trial" && claim.kind !== "eval_grade"))) {
+          throw new EvalOutputGuardError("eval_output_guard_claim");
+        }
         if (claim?.kind === "eval_holdout") {
           throw new Error("eval_holdout requires a dedicated claim lane");
         }
@@ -1672,6 +1684,7 @@ export class Worker {
           // hold, no double-execution. `claimed` stays false so the loop backs off one poll
           // rather than tight-looping on a persistently-buggy server. This is ADDITIVE — the
           // Set<Promise> semaphore and the shutdown drain below are untouched.
+          if (guardRequested) throw new EvalOutputGuardError("eval_output_guard_claim");
           this.log.error(
             "claim returned a run this worker is already executing; refusing to double-execute",
             { run_id: claim.run_id },
@@ -1722,11 +1735,13 @@ export class Worker {
           } catch (err) {
             releaseAdmitted();
             releaseProtection?.();
+            if (claim.organization_output_guard_required === true) throw new EvalOutputGuardError("eval_output_guard_refused");
             throw err;
           }
-          const run = exec.catch((err) =>
-            this.log.warn("claim/execute cycle failed", { error: errMessage(err) }),
-          );
+          const run = exec.catch((err) => {
+            if (claim.organization_output_guard_required === true) this.log.warn("eval stopped");
+            else this.log.warn("claim/execute cycle failed", { error: errMessage(err) });
+          });
           claimed = true;
           active.add(run);
           // issue #1759: the ending is activity the DinD prune's custody check orders against.
@@ -1740,7 +1755,8 @@ export class Worker {
           });
         }
       } catch (err) {
-        this.log.warn("claim/execute cycle failed", { error: errMessage(err) });
+        if (err instanceof EvalOutputGuardError) this.log.warn("eval stopped");
+        else this.log.warn("claim/execute cycle failed", { error: errMessage(err) });
       } finally {
         releaseAdmission?.();
         gate?.exitClaim();

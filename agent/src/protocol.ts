@@ -1953,6 +1953,8 @@ export interface ClaimResponse extends ClaimMemoryState {
    *  approved skills of the product that started the job (PRD #1909 D9; none for a uzc_ job).
    *  The prompt and input contents are UNTRUSTED caller text. */
   job?: ClaimJob;
+  /** Initial claim assertion for organization-funded Codex eval output screening. */
+  organization_output_guard_required?: boolean;
   eval_trial?: { base_sha: string; wall_deadline_at: string };
   /** PRD #1908: the job's wall-clock budget in seconds; the job runner aborts and reports
    *  failed at this bound. Present only on a job claim. */

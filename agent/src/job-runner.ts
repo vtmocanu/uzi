@@ -53,7 +53,6 @@ import type { ActiveRunRegistry } from "./active-run-registry.js";
 import { MessageBatcher } from "./batcher.js";
 import { chunkedTimeout } from "./chunked-timeout.js";
 import { JobFileTimeoutError, type WorkerClient } from "./client.js";
-import { guardedClaimLog } from "./cross-check-runner.js";
 import type { EmittedMessage } from "./executor.js";
 import { buildFetchToolsServer, FETCH_SERVER_NAME, SOURCES_DIR } from "./fetch-tools.js";
 import {
@@ -85,7 +84,7 @@ import {
 } from "./job-workspace.js";
 import { OUTPUT_FILES_MAX, outputDisplayName, outputNameCarriesKey, partitionOutputFiles, resolveOutputFile, uploadJobOutputs, uploadPhaseDeadline, validateOutputFilePaths } from "./job-outputs.js";
 import { classifyLimitFailure, describeLimit, LimitReachedError, RateLimitObserver } from "./limit.js";
-import type { Logger } from "./log.js";
+import { guardedClaimLog, type Logger } from "./log.js";
 import type { Outbox } from "./outbox.js";
 import { fenceNonce } from "./prompt.js";
 import type {

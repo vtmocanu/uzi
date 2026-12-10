@@ -12,7 +12,7 @@ import path from "node:path";
 import { RequestError, type WorkerClient, type PlanCrossCheckFindings } from "./client.js";
 import type { ClaimResponse } from "./protocol.js";
 import type { GitCache, CodeSnapshotBootCandidate } from "./git.js";
-import { snapshotLogRecord, type LogGuard, type Logger } from "./log.js";
+import { guardedClaimLog, type Logger } from "./log.js";
 import type { ActiveRunRegistry } from "./active-run-registry.js";
 import type { Outbox } from "./outbox.js";
 import { CODEX_USAGE_CHECKPOINT_EVENT, CodexCrossCheck, CrossCheckMalformedError, guardedProviderVerdict, validateCodeVerdict } from "./codex/cross-check.js";
@@ -49,9 +49,6 @@ const PLAN_VERDICT_BYTES = 64 * 1024;
 /** The diagnostic codes of the worker's own provider-key refusals of a verdict, a frame or a record. */
 const PROVIDER_KEY_REFUSALS: ReadonlySet<string> = new Set(["provider_redaction_withheld", "provider_key_residual", "provider_key_sink"]);
 
-/** The msg of the fixed record a field-checking logger writes in place of a record that carried a form of the provider key. */
-const LOG_KEY_WITHHELD_MSG = "log record withheld: provider key form";
-
 /**
  * PRD #4322 D38: the key of a provider binding has a shape providerKeyShapeRefusal refuses, so the worker would not be able to say
  * whether a serialization it never sees spells it. The checker is unavailable for such a claim: nothing was sent to a model or a gateway.
@@ -61,44 +58,6 @@ class ProviderKeyShapeError extends CrossCheckCheckerUnavailableError {
     super();
     this.name = "ProviderKeyShapeError";
   }
-}
-
-/**
- * The logger of one provider-bound claim: `base.guarded` when it has one (the real logger checks every record it writes, after its own
- * scrub), else a wrapper that does the same over the fields it is handed. A logger that cannot guard is never used bare.
- */
-export function guardedClaimLog(base: Logger, guard: LogGuard): Logger {
-  return base.guarded?.(guard) ?? fieldGuardedLogger(base, guard, {}, base);
-}
-
-/**
- * The guard for a logger with no `guarded` of its own. Check inert snapshots of the call and child
- * fields, and give the base logger the same data. The fixed refusal goes through the root logger
- * without any child fields. This wrapper cannot check the base logger's own later transformations.
- */
-function fieldGuardedLogger(base: Logger, guard: LogGuard, bound: Record<string, unknown> | null, root: Logger): Logger {
-  const hit = makeProviderSerializationCheck(guard.forms);
-  const write = (level: "debug" | "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>): void => {
-    const snapshot = fields === undefined ? undefined : snapshotLogRecord(fields);
-    const record = bound === null || (fields !== undefined && snapshot === undefined)
-      ? undefined : snapshotLogRecord({ msg }, bound, snapshot ?? {});
-    if (record !== undefined && !hit(record)) base[level](msg, snapshot);
-    else { guard.onRefusal(); root[level](LOG_KEY_WITHHELD_MSG); }
-  };
-  return {
-    debug: (msg, fields) => { write("debug", msg, fields); },
-    info: (msg, fields) => { write("info", msg, fields); },
-    warn: (msg, fields) => { write("warn", msg, fields); },
-    error: (msg, fields) => { write("error", msg, fields); },
-    addSecret: (secret) => { base.addSecret(secret); },
-    removeSecret: (secret) => { base.removeSecret(secret); },
-    child: (fields) => {
-      const snapshot = snapshotLogRecord(fields);
-      const combined = bound === null || snapshot === undefined ? undefined : snapshotLogRecord(bound, snapshot);
-      return fieldGuardedLogger(base.child(snapshot ?? {}), guard, combined ?? null, root);
-    },
-    guarded: (extra) => fieldGuardedLogger(base, { forms: [...guard.forms, ...extra.forms], onRefusal: () => { guard.onRefusal(); extra.onRefusal(); } }, bound, root),
-  };
 }
 
 interface CrossCheckRunnerOptions {

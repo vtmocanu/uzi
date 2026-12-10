@@ -408,6 +408,77 @@ for (const engine of ["claude", "codex"] as const) test(`pairwise ${engine} uses
   assert.deepEqual(execFileSync("git", ["-C", bare, "count-objects", "-v"]), before);
 });
 
+for (const mode of ["single", "pairwise"] as const) test(`marked Codex ${mode} grade fences usage before posting a result`, async t => {
+  const { fixture, git, cache, baseSha, directory } = await setup(t);
+  await fs.writeFile(path.join(fixture.originPath, "README.md"), "Verified guarded grade fixture\n");
+  git("add", "README.md");
+  const artifact = {
+    base_sha: baseSha, tree_sha: git("write-tree").toString().trim(),
+    patch: git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha).toString("base64"),
+  };
+  const id = "b7659d3e-4f0b-4bd7-b0f3-d881ccf82d3b";
+  const deadline = Date.now() + 10_000;
+  const claim = {
+    kind: "eval_grade", run_id: id, claim_generation: 1, repo: { clone_url: fixture.originPath },
+    organization_output_guard_required: true,
+    config: { default_model: "default" },
+    eval_grade: { mode, harness: "codex", wall_deadline_at: new Date(deadline).toISOString() },
+    secrets: { forge_pat: "", provider: { engine: "codex", provider_id: "fixture", revision: 1,
+      base_url: "https://gateway.invalid", protocol: "openai_responses", auth_style: "bearer",
+      credential: "u0026grade-output-fixture", model_map: { default: { model: "fixture-model" } } } },
+  } as EvalGradeClaim;
+  const input = mode === "single" ? { ...artifact, prompt: "Frozen input" }
+    : { mode, prompt: "Frozen input", artifacts: [artifact, artifact] };
+  const seen: Array<{ endpoint: string; body: Record<string, unknown> }> = [];
+  let refuseUsage = false;
+  const client = new WorkerClient("http://fixture.invalid", "join-fixture", "test", nullLogger(), {
+    fetch: async (url, init) => {
+      const endpoint = String(url).split("/").at(-1)!;
+      if (endpoint === "eval-grade-input") return Response.json(input);
+      seen.push({ endpoint, body: JSON.parse(String(init?.body)) });
+      return new Response(null, { status: 204 });
+    },
+  });
+  const result = mode === "single" ? '{"rubric_version":1,"verdict":"unknown"}' : '{"rubric_version":1,"preference":"X"}';
+  const usage = () => ({
+    fixture: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
+      inference_geo: refuseUsage ? "&grade-output-fixture" : "fixture-region" },
+  });
+  let calls = 0;
+  let seq = 0;
+  const run = () => runEvalGrade(claim, {
+    client, git: cache, log: nullLogger(), homeRoot: directory, deadline, signal: new AbortController().signal,
+    postUsage: payload => client.postMessages(id, [{ kind: "status", agent: "eval-grader", seq: ++seq, payload }], 1),
+    claude: { runGrade: async () => assert.fail("unexpected Claude checker") },
+    codex: { runGrade: async (_claim, _prompt, _checkout, _home, _signal, postUsage, cleanup) => {
+      assert.equal(mode, "single");
+      calls++;
+      try {
+        await postUsage({ event: "init" });
+        await postUsage({ event: "result", modelUsage: usage() });
+        return result;
+      } finally { cleanup(); }
+    } },
+    pairwise: { queryFn: (() => assert.fail("unexpected Claude advice")) as SdkQueryFn, buildCodex: async () => ({
+      run: async (request: AdviceRequest) => {
+        assert.equal(mode, "pairwise");
+        calls++;
+        request.usageObserver?.(usage());
+        return { text: result };
+      },
+    } as never) },
+  });
+  await run();
+  assert.deepEqual(seen.map(call => call.endpoint), ["messages", "messages", "eval-grade-result"]);
+  assert.deepEqual(seen.at(-1)?.body, JSON.parse(result));
+  seen.length = 0;
+  refuseUsage = true;
+  await assert.rejects(run(), /eval_output_guard_refused/);
+  assert.deepEqual(seen.map(call => call.endpoint), ["messages"]);
+  assert.equal(calls, 2);
+  assert.deepEqual(await fs.readdir(directory), []);
+});
+
 test("pairwise input and result preserve UTF-8 and original rubric-version limits", () => {
   const artifact = { base_sha: "a".repeat(40), tree_sha: "b".repeat(40), patch: "eA==" };
   const body = { mode: "pairwise", artifacts: [artifact, artifact],
