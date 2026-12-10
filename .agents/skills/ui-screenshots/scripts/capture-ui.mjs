@@ -33,7 +33,7 @@
 //     --no-branding    skip the branding vanilla-flip/restore
 //     --keep-open      leave the CDP connection open at the end
 
-import { writeFileSync, mkdirSync, readFileSync } from "node:fs";
+import { writeFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 
@@ -135,6 +135,17 @@ async function applyTheme(label) {
 // Scan only the text that will actually be IN the shot (the captured element for a
 // panel shot; the whole page for a viewport shot) so an off-panel link/path elsewhere
 // on the run page is not a false positive.
+// Blur tokens still in the rendered text after capture: a phrase split across inline
+// nodes (shell highlighting) or a message streamed in after the blur pass. innerText
+// joins inline nodes, so this catches both; a hit means the PNG may show the value.
+const blurLeft = (text) => [...BLUR, ...BLUR_ITEM].filter((k) => text.toLowerCase().includes(k));
+function blurGuard(slug, theme, text) {
+  const left = text === null ? ["unreadable"] : blurLeft(text);
+  if (!left.length) return true;
+  console.log(`  ⚠ SKIP ${slug}-${theme}: blur token(s) visible after capture (${left.join(", ")}) — not written`);
+  flags.push(`${slug}-${theme}: unredacted blur token`);
+  return false;
+}
 function leakScan(slug, theme, text) {
   const t = (text || "").toLowerCase();
   const hits = DENY.filter((d) => t.includes(d));
@@ -242,7 +253,9 @@ async function shoot(shot, theme) {
     // Opt-in diagnostic for fixing a wrong hide offline. Written after blur/hide, owner-only:
     // it is the whole authenticated page and must never be published.
     const dom = join(STAGE, `${shot.slug}-${theme}.dom.html.private`);
-    writeFileSync(dom, await page.content(), { mode: 0o600 });
+    // Replace, never overwrite: an existing dump keeps its old (maybe wider) mode.
+    rmSync(dom, { force: true });
+    writeFileSync(dom, await page.content(), { mode: 0o600, flag: "wx" });
     console.log(`  DOM dump (private, do not publish): ${dom}`);
   }
 
@@ -291,6 +304,7 @@ async function shoot(shot, theme) {
       flags.push(`${shot.slug}: panel '${shot.panel}' not found`);
       return;
     }
+    if (!blurGuard(shot.slug, theme, await card.innerText({ timeout: 4000 }).catch(() => null))) return;
     writeFileSync(file, buf);
     console.log(`  captured ${shot.slug}-${theme}.png (panel)${hits.length ? "  ⚠" : ""}`);
     if (hits.length) flags.push(`${shot.slug}-${theme}: ${hits.join(", ")}`);
@@ -300,6 +314,7 @@ async function shoot(shot, theme) {
   const pageText = await page.evaluate(() => document.body.innerText); // throws = no capture
   const hits = leakScan(shot.slug, theme, pageText);
   const shotData = await cdp.send("Page.captureScreenshot", { format: "png", clip: { x: 0, y: 0, width: vp.width, height: vp.height, scale: 1 }, captureBeyondViewport: false });
+  if (!blurGuard(shot.slug, theme, await page.evaluate(() => document.body.innerText).catch(() => null))) return;
   writeFileSync(file, Buffer.from(shotData.data, "base64"));
   console.log(`  captured ${shot.slug}-${theme}.png${hits.length ? "  ⚠" : ""}`);
   if (hits.length) flags.push(`${shot.slug}-${theme}: ${hits.join(", ")}`);
