@@ -3819,6 +3819,9 @@ export class SdkExecutor implements Executor {
         // #3174): an in-place replay of a turn no model processed re-sends it, status posted once.
         const firstImplementTurn = (iteration === 1 && !hasParked) || replay;
         const firstOrdinaryOwner = (!interruptedOwnerDispatched || replay) && followUp === undefined && !reworkForTurn;
+        // Issue #5065: the interrupted-owner context (snapshot note, interrupted-calls note) went to the model on an
+        // EARLIER turn and does not ride this one, so a session-less rebuild of this turn cannot restate it.
+        const interruptedContextEarlier = interruptedOwnerDispatched && !replay;
         const priorDecisionsMemo =
           firstImplementTurn &&
           !ctx.sessionId &&
@@ -3969,6 +3972,7 @@ export class SdkExecutor implements Executor {
         const sessionlessPrompt = (): string | undefined => {
           if (!sessionlessRebuildAllowed(ctx, state, earlierTexts, turnTexts.filter((t): t is string => !!t))) return undefined;
           if (reworkForTurn?.answered || hasClaimedOwnerCompletionScope(ctx) || drive.approvedContractSuperseded) return undefined;
+          if (interruptedContextEarlier && (ctx.interruptedSnapshot || interruptedCallsNote(ctx.getInterruptedCalls?.()))) return undefined;
           const gateWithoutSession = state.gateAdopted === true && !drive.checkedPlan;
           const prefix = repeatingContract ? checkedContext : "";
           const body = embedSeededPlan({

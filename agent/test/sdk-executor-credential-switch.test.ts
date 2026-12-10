@@ -1741,6 +1741,122 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         const r = await driveWith({ ctx: { sessionId: "sess-1" } }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
         declined(r, 2);
       });
+
+      // Mutation N1: the builder keeps rebuilding a later turn without the interrupted-owner context.
+      it("N1: interrupted-owner context dispatched on an earlier turn fails a later turn's rebuild closed", async () => {
+        const r = await driveWith({
+          before: [work()],
+          ctx: {
+            interruptedSnapshot: { base: "interrupted", interruptedEdits: false, commits: 0 },
+            config: { max_iterations: 5 },
+            getInterruptedCalls: () => m3Calls(),
+          },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.match(r.prompts[1]!, /interrupted_calls_/, "the earlier turn carried the note");
+        declined(r, 3);
+      });
+
+      // Mutation F: dropping `reworkForTurn?.answered` from the builder's fail-closed line. The answered rework's
+      // text rides the refused turn itself, so only that line stops the rebuild restating the superseded contract.
+      // (`drive.approvedContractSuperseded` alone is unreachable here: a later turn is stopped by the earlier-text
+      // check, and the claimed-scope case by hasClaimedOwnerCompletionScope.)
+      it("F: a refusal of the answered completion-rework turn fails closed instead of restating the superseded contract", async () => {
+        const milestones = [{ id: "m2", title: "M2-TITLE" }];
+        const canonical = { plan: "server canonical contract CANON-TOKEN", milestones, candidate_digest: "a".repeat(64), claimGeneration: 7 };
+        const cancel = new AbortController();
+        const askDone: Script = [{
+          type: "assistant", session_id: "sess-1",
+          message: { content: [{ type: "tool_use", id: "d", name: "mcp__uzi__signal_done", input: { owner_decision_requested: { reason: "Need scope decision" } } }] },
+        } as unknown as SDKMessage, resultSuccess()];
+        let attempts = 0;
+        let iterations = 0;
+        const r = await driveWith({
+          before: [askDone],
+          ctx: {
+            kind: "issue", completionInterlock: true, claimGeneration: 7, frozenMilestones: milestones,
+            config: { max_iterations: 8 },
+            signal: cancel.signal,
+            gatePlan: async () => ({ kind: "approve", approval: "cross_check", selection: { status: "absent" }, canonical }) as never,
+            recordCompletionAttempt: async () => ({ unmet: ["m2"], attemptCount: ++attempts }),
+            askCompletionQuestion: async () => ({ outcome: "continue", guidance: "OWNER-GUIDANCE-F" }),
+            reportIteration: async () => { if (++iterations === 2) cancel.abort(new CredentialSwitchSignal()); return undefined; },
+          },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.match(r.prompts[1]!, /CANON-TOKEN/, "the first implement turn repeated the checked contract");
+        declined(r, 3);
+      });
+
+      // Mutation H: `recordDeliveredTexts(state, [feedback])` -> `[]`.
+      it("H: a human plan revision's feedback delivered earlier fails a refused implement resume closed", async () => {
+        const cancel = new AbortController();
+        const hook = applying();
+        let gates = 0;
+        const { queryFn, turns, prompts } = recordingWithPrompts([
+          [initFrame("sess-1"), submitPlan(`# Plan ${PLAN_TOKEN}`), resultSuccess()],
+          [submitPlan("# Plan v2"), resultSuccess()],
+          [refusalFrame("sess-1")],
+          doneTurn("fresh-2"),
+        ]);
+        const { ctx, emits } = makeCtx({
+          ...hook.overrides, ownerHistoryEmpty: true, signal: cancel.signal,
+          gatePlan: async () => {
+            gates++;
+            return (gates === 1 ? { kind: "revise", feedback: "FEEDBACK-H-TOKEN" } : { kind: "approve", selection: { status: "absent" } }) as PlanVerdict;
+          },
+          reportIteration: async (n) => { if (n === 1) cancel.abort(new CredentialSwitchSignal()); return undefined; },
+        });
+        const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 0 }).run(ctx).then(() => undefined, (e: unknown) => e);
+        assert.match(prompts[1]!, /FEEDBACK-H-TOKEN/, "the revision delivered the feedback");
+        declined({ outcome, turns, emits }, 3);
+      });
+
+      describe("a decisions memo the plan prompt already placed", () => {
+        const MEMO = "MEMO-TOKEN-5065";
+        const injected = (emits: EmittedMessage[]): number => statusTexts(emits).filter((t) => /decisions memo injected/.test(t)).length;
+        const memoCount = (p: string): number => p.split(MEMO).length - 1;
+
+        // Mutation E: the rebuilt prompt carries the memo and announces it, once more than the plan prompt did.
+        it("E: the rebuilt prompt carries the memo and its placement is announced", async () => {
+          const r = await driveWith({ ctx: { decisionsMemo: MEMO } }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+          assert.strictEqual(r.outcome, undefined, String(r.outcome));
+          assert.strictEqual(memoCount(r.prompts[0]!), 1, "the plan prompt placed it");
+          assert.strictEqual(memoCount(r.prompts[1]!), 0, "the resumed turn did not");
+          assert.strictEqual(memoCount(r.prompts[2]!), 1, "the rebuilt restart carries it once");
+          assert.strictEqual(injected(r.emits), 2, "the plan placement and the rebuilt restart's");
+        });
+
+        // Mutation G: dropping the try/catch around `sessionlessPrompt?.()`. The announce emit is the one natural
+        // throw path inside the builder (the second memo announcement throws).
+        it("G: a builder that throws leaves the original refusal, with no fresh query", async () => {
+          const seen: EmittedMessage[] = [];
+          let announces = 0;
+          const r = await driveWith({
+            ctx: {
+              decisionsMemo: MEMO,
+              emit: (m) => {
+                seen.push(m);
+                if (m.kind === "status" && /decisions memo injected/.test(String((m.payload as { text?: string }).text)) && ++announces === 2) {
+                  throw new Error("announce failed");
+                }
+              },
+            },
+          }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+          declined({ outcome: r.outcome, turns: r.turns, emits: seen }, 2);
+          assert.strictEqual(announces, 2, "the builder was reached");
+        });
+      });
+
+      // Mutation L: `wipRecovered: firstImplementTurn ? ctx.wipRecovered : undefined` -> `ctx.wipRecovered`.
+      it("L: a later turn's rebuild does not restate the WIP-recovered note", async () => {
+        const r = await driveWith({
+          before: [work()],
+          ctx: { wipRecovered: true, resumed: true, config: { max_iterations: 5 } },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.strictEqual(r.outcome, undefined, String(r.outcome));
+        assert.match(r.prompts[1]!, /UNCOMMITTED changes recovered/, "the first turn carried the note");
+        assert.doesNotMatch(r.prompts[3]!, /UNCOMMITTED changes recovered/);
+        assert.match(r.prompts[3]!, /could not be resumed after a credential switch/, "it is the rebuilt restart");
+      });
     });
 
     it("another failure with no model evidence (auth) is not a refusal", async () => {
