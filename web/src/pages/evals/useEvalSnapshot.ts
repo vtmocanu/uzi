@@ -22,9 +22,9 @@
 //    restarts polling under the same backoff, so `reconnecting` never sticks: the first read that
 //    succeeds renders the settled view and stops polling again.
 //
-// The fetcher and the stop predicate are parameters: M3 will poll GET /api/evals/{id}/report after
-// the view turns terminal, until the report shows no pending evidence. That report polling is
-// deferred to M3; M1 polls only the frozen view.
+// The terminal report serializes all reads, including explicit refreshes. A refresh during a read
+// queues one trailing read, so an observation starting before a cleanup action cannot satisfy the
+// refresh requested after the action. The light snapshot keeps its concurrent draft refreshes.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "../../lib/apiError";
@@ -38,6 +38,12 @@ interface Options<T> {
   idOf: (view: T) => string;
   /** True once the view needs no more polling. */
   isSettled: (view: T) => boolean;
+  /** Delay mounting the report until the light view has handed off. */
+  enabled?: boolean;
+  /** End light-view reads (including in-flight refreshes) when the report takes over. */
+  handoffWhen?: (view: T) => boolean;
+  /** Serialize report reads and refresh them on foregrounding, even when settled. */
+  report?: boolean;
   intervalMs?: number;
   maxBackoffMs?: number;
 }
@@ -89,6 +95,8 @@ function hidden(): boolean {
 }
 
 export function useEvalSnapshot<T>(id: string, options: Options<T>): Snapshot<T> {
+  const enabled = options.enabled ?? true;
+  const report = options.report ?? false;
   const intervalMs = options.intervalMs ?? DEFAULT_INTERVAL_MS;
   const maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
   const optsRef = useRef(options);
@@ -104,6 +112,8 @@ export function useEvalSnapshot<T>(id: string, options: Options<T>): Snapshot<T>
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollingRef = useRef(false);
   const stoppedRef = useRef(false);
+  const unavailableRef = useRef(false);
+  const queuedRef = useRef<number | null>(null);
   const failuresRef = useRef(0);
   // Set by the effect so the read and schedule helpers can call each other without a cycle in
   // the hook's dependency lists.
@@ -147,19 +157,26 @@ export function useEvalSnapshot<T>(id: string, options: Options<T>): Snapshot<T>
     (view: T, seq: number, forId: string) => {
       renderedRef.current = seq;
       stoppedRef.current = optsRef.current.isSettled(view);
+      unavailableRef.current = false;
       if (stoppedRef.current) clearTimer();
+      if (optsRef.current.handoffWhen?.(view)) ctrlRef.current?.abort();
       setState({ forId, view, renderedSeq: seq, reconnecting: false, unavailable: false, error: null });
     },
     [],
   );
 
   const read = useCallback(
-    (kind: "poll" | "refresh"): number => {
-      const seq = ++seqRef.current;
+    function readSnapshot(kind: "poll" | "refresh", seq = ++seqRef.current): number {
       const forId = idRef.current;
       const ctrl = ctrlRef.current;
-      if (!ctrl) return seq;
-      if (kind === "poll") pollingRef.current = true;
+      if (!ctrl || ctrl.signal.aborted) return seq;
+      const isPollingRead = kind === "poll" || report;
+      if (report && pollingRef.current) {
+        queuedRef.current = seq;
+        return seq;
+      }
+      if (isPollingRead) pollingRef.current = true;
+      if (report) clearTimer();
       const stale = () => ctrl.signal.aborted || forId !== idRef.current;
       optsRef.current
         .fetcher(forId, ctrl.signal)
@@ -176,6 +193,7 @@ export function useEvalSnapshot<T>(id: string, options: Options<T>): Snapshot<T>
               if (seq <= renderedRef.current) return;
               renderedRef.current = seq;
               stoppedRef.current = true;
+              unavailableRef.current = true;
               clearTimer();
               setState((s) => ({ ...(s.forId === forId ? s : initial<T>(forId)), unavailable: true, reconnecting: false }));
               return;
@@ -183,60 +201,76 @@ export function useEvalSnapshot<T>(id: string, options: Options<T>): Snapshot<T>
             // A failure older than the rendered view says nothing about the eval now, nor about the
             // connection: a read that started after it already succeeded. It leaves the backoff alone.
             if (seq <= renderedRef.current) return;
-            if (kind === "poll") failuresRef.current += 1;
+            if (isPollingRead) failuresRef.current += 1;
             if (stoppedRef.current) {
               // Nothing is polling to clear `reconnecting`: retry under the backoff until a read
               // succeeds, which renders the settled view and stops polling again.
               stoppedRef.current = false;
-              failuresRef.current += 1;
+              if (!isPollingRead) failuresRef.current += 1;
             }
             setState((s) => ({ ...(s.forId === forId ? s : initial<T>(forId)), reconnecting: true, error: err }));
           },
         )
         .finally(() => {
           if (stale()) return;
-          if (kind === "poll") {
+          if (isPollingRead) {
             pollingRef.current = false;
-            schedule(nextDelay());
+            const queued = queuedRef.current;
+            queuedRef.current = null;
+            if (queued !== null && !unavailableRef.current) {
+              readSnapshot("refresh", queued);
+            } else {
+              schedule(nextDelay());
+            }
           } else {
             resumeIfNeeded(nextDelay());
           }
         });
       return seq;
     },
-    [nextDelay, render, resumeIfNeeded, schedule],
+    [nextDelay, render, report, resumeIfNeeded, schedule],
   );
 
   useEffect(() => {
+    if (!enabled) return;
     idRef.current = id;
     const ctrl = new AbortController();
     ctrlRef.current = ctrl;
     stoppedRef.current = false;
+    unavailableRef.current = false;
+    queuedRef.current = null;
     pollingRef.current = false;
     failuresRef.current = 0;
     pollRef.current = () => {
       if (!pollingRef.current && !stoppedRef.current) read("poll");
     };
-    pollRef.current();
+    if (report && hidden()) schedule(intervalMs);
+    else pollRef.current();
     const onVisibility = () => {
-      if (hidden() || stoppedRef.current || pollingRef.current) return;
-      clearTimer();
-      pollRef.current();
+      if (hidden() || unavailableRef.current) return;
+      if (report) {
+        read("refresh");
+      } else if (!stoppedRef.current && !pollingRef.current) {
+        clearTimer();
+        pollRef.current();
+      }
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       document.removeEventListener("visibilitychange", onVisibility);
       ctrl.abort();
+      ctrlRef.current = null;
       clearTimer();
       pollingRef.current = false;
     };
-  }, [id, read]);
+  }, [enabled, id, intervalMs, read, report, schedule]);
 
   const refresh = useCallback(() => read("refresh"), [read]);
 
   const applyView = useCallback(
     (view: T) => {
       const seq = ++seqRef.current;
+      if (!ctrlRef.current || ctrlRef.current.signal.aborted) return seq;
       render(view, seq, idRef.current);
       resumeIfNeeded(intervalMs);
       return seq;

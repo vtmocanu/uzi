@@ -11,9 +11,9 @@ import { EvalView } from "./EvalView";
 import { ProtectedRoute } from "../components/RouteGuards";
 import { api, type Repo } from "../lib/api";
 import { ApiError } from "../lib/apiError";
-import type { EvalView as EvalViewData } from "../lib/apiTypes";
+import type { EvalReport, EvalView as EvalViewData } from "../lib/apiTypes";
 import { evalReasonText } from "../lib/evalReasons";
-import { useAuth } from "../auth/AuthContext";
+import { useAuth, useOptionalAuth } from "../auth/AuthContext";
 import { setDemoMode } from "../lib/demoMode";
 import { evalMockControls as ctl, evalsApi } from "../mocks/mockApi/evals";
 
@@ -26,10 +26,13 @@ vi.mock("../mocks/mockApi/shared", async (original) => ({
 vi.mock("../lib/api", async (original) => ({
   ...(await original<typeof import("../lib/api")>()),
   // A draft also reads its holdout metadata (M2's review panel, covered in EvalView.draft.test.tsx).
-  api: { getEval: vi.fn(), cancelEval: vi.fn(), deleteEval: vi.fn(), listRepos: vi.fn(), getEvalHoldout: vi.fn() },
+  api: {
+    getEval: vi.fn(), getEvalReport: vi.fn(), getEvalPatch: vi.fn(), verifyEvalPublicationCleanup: vi.fn(),
+    cancelEval: vi.fn(), deleteEval: vi.fn(), listRepos: vi.fn(), getEvalHoldout: vi.fn(),
+  },
 }));
 
-vi.mock("../auth/AuthContext", () => ({ useAuth: vi.fn() }));
+vi.mock("../auth/AuthContext", () => ({ useAuth: vi.fn(), useOptionalAuth: vi.fn() }));
 
 const mocked = vi.mocked(api);
 const REPOS = [
@@ -38,7 +41,9 @@ const REPOS = [
 ] as Repo[];
 
 function signedIn(user: { id: string } | null = { id: "owner" }) {
-  vi.mocked(useAuth).mockReturnValue({ user, loading: false, serverUnreachable: false } as ReturnType<typeof useAuth>);
+  const session = { user, loading: false, serverUnreachable: false } as ReturnType<typeof useAuth>;
+  vi.mocked(useAuth).mockReturnValue(session);
+  vi.mocked(useOptionalAuth).mockReturnValue(session);
 }
 
 function Where() {
@@ -52,8 +57,8 @@ function Where() {
 }
 
 // The protected route exactly as App.tsx wraps it, plus the list and login targets it can leave for.
-function renderAt(path: string) {
-  return render(
+function evalRoute(path: string) {
+  return (
     <MemoryRouter initialEntries={[path]}>
       <Routes>
         <Route path="/evals" element={<p>Eval list page</p>} />
@@ -68,8 +73,12 @@ function renderAt(path: string) {
         <Route path="/login" element={<p>Login page</p>} />
       </Routes>
       <Where />
-    </MemoryRouter>,
+    </MemoryRouter>
   );
+}
+
+function renderAt(path: string) {
+  return render(evalRoute(path));
 }
 
 // The page heading once the first read settled ("Eval" is the loading placeholder's title).
@@ -83,6 +92,9 @@ beforeEach(() => {
   ctl.reset("fixtures");
   signedIn();
   mocked.getEval.mockImplementation(evalsApi.getEval);
+  mocked.getEvalReport.mockImplementation(evalsApi.getEvalReport);
+  mocked.getEvalPatch.mockImplementation(evalsApi.getEvalPatch);
+  mocked.verifyEvalPublicationCleanup.mockImplementation(evalsApi.verifyEvalPublicationCleanup);
   mocked.cancelEval.mockImplementation(evalsApi.cancelEval);
   mocked.deleteEval.mockImplementation(evalsApi.deleteEval);
   mocked.listRepos.mockResolvedValue({ repos: REPOS });
@@ -134,7 +146,7 @@ describe("EvalView", () => {
     expect(mocked.getEval).toHaveBeenCalledTimes(2);
   });
 
-  it("polls a running eval through to its terminal status, then stops", async () => {
+  it("hands a terminal eval off to the report and stops after the settled report", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     renderAt("/evals/eval-running");
     await heading();
@@ -151,10 +163,13 @@ describe("EvalView", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Delete eval" })).toBeTruthy());
     expect(screen.getAllByText("Completed").length).toBeGreaterThan(0);
     const reads = mocked.getEval.mock.calls.length;
+    expect(mocked.getEval.mock.calls[reads - 1]?.[1]?.aborted).toBe(true);
+    expect(mocked.getEvalReport).toHaveBeenCalledWith("eval-running", expect.any(AbortSignal));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(60_000);
     });
     expect(mocked.getEval.mock.calls.length).toBe(reads);
+    expect(mocked.getEvalReport).toHaveBeenCalledTimes(1);
   });
 
   it("cancels after a confirmation and renders the returned view", async () => {
@@ -173,6 +188,66 @@ describe("EvalView", () => {
     expect(screen.queryByRole("button", { name: "Cancel eval" })).toBeNull();
     expect(screen.getByRole("button", { name: "Delete eval" })).toBeTruthy();
     expect(screen.getAllByText("Cancelled").length).toBeGreaterThan(0);
+  });
+
+  it("aborts an outstanding light read before the report handoff on cancellation", async () => {
+    const running = await evalsApi.getEval("eval-running");
+    let finishLightRead!: (view: EvalViewData) => void;
+    mocked.getEval.mockResolvedValueOnce(running).mockImplementationOnce(() => new Promise((resolve) => {
+      finishLightRead = resolve;
+    }));
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    renderAt("/evals/eval-running");
+    await heading();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(mocked.getEval).toHaveBeenCalledTimes(2);
+    const lightSignal = mocked.getEval.mock.calls[1][1]!;
+    expect(lightSignal.aborted).toBe(false);
+
+    let lightAbortedAtReportStart = false;
+    mocked.getEvalReport.mockImplementationOnce((id, signal) => {
+      lightAbortedAtReportStart = lightSignal.aborted;
+      return evalsApi.getEvalReport(id, signal);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel eval" }));
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel eval" }));
+    await screen.findByText("Eval cancelled.");
+    await screen.findByRole("columnheader", { name: "Lead grade" });
+    expect(lightAbortedAtReportStart).toBe(true);
+
+    await act(async () => finishLightRead(running));
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(mocked.getEvalReport).toHaveBeenCalledTimes(1);
+    expect(mocked.getEval).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("button", { name: "Cancel eval" })).toBeNull();
+  });
+
+  it("refreshes a settled report when Cancel succeeds after the polling handoff", async () => {
+    const running = await evalsApi.getEval("eval-running");
+    const terminal: EvalViewData = { ...running, status: "completed" };
+    const report: EvalReport = {
+      ...await evalsApi.getEvalReport("eval-completed"),
+      id: running.id, publications: [], publication_reason: undefined,
+    };
+    mocked.getEval.mockResolvedValueOnce(running).mockResolvedValueOnce(terminal);
+    mocked.getEvalReport.mockResolvedValueOnce(report)
+      .mockResolvedValueOnce({ ...report, publication_reason: "authority_revoked" });
+    let finishCancel!: (view: EvalViewData) => void;
+    mocked.cancelEval.mockImplementationOnce(() => new Promise(resolve => { finishCancel = resolve; }));
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+
+    renderAt("/evals/eval-running");
+    await heading();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel eval" }));
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel eval" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    await screen.findByRole("columnheader", { name: "Lead grade" });
+    expect(mocked.getEvalReport).toHaveBeenCalledTimes(1);
+
+    await act(async () => finishCancel(terminal));
+    expect(mocked.getEvalReport).toHaveBeenCalledTimes(2);
+    expect(mocked.getEval).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText(/authority revoked/i)).toBeTruthy();
   });
 
   it("keeps the eval when the confirmation is dismissed", async () => {
@@ -348,13 +423,14 @@ describe("EvalView", () => {
     );
     renderAt("/evals/eval-completed");
     await heading();
-    const readsBefore = mocked.getEval.mock.calls.length;
+    await screen.findByRole("heading", { name: "Publication evidence" });
+    const readsBefore = mocked.getEvalReport.mock.calls.length;
     fireEvent.click(screen.getByRole("button", { name: "Delete eval" }));
     fireEvent.click(within(dialog()).getByRole("button", { name: "Delete eval" }));
     const line = "The eval's state changed before this action applied. Its current status is shown below.";
     await screen.findByText(line);
     await waitFor(() => expect(focusedText()).toBe(line));
-    await waitFor(() => expect(mocked.getEval.mock.calls.length).toBeGreaterThan(readsBefore));
+    await waitFor(() => expect(mocked.getEvalReport.mock.calls.length).toBeGreaterThan(readsBefore));
     expect(screen.getByTestId("where").textContent).toBe("/evals/eval-completed");
   });
 
@@ -426,4 +502,218 @@ describe("EvalView", () => {
     expect(screen.getByTestId("where").textContent).toBe("/login");
     expect(mocked.getEval).not.toHaveBeenCalled();
   });
+});
+
+describe("terminal eval evidence", () => {
+  it("shows reviewer grades without holdout placeholders when the report has no holdout", async () => {
+    const report = await evalsApi.getEvalReport("eval-completed");
+    mocked.getEvalReport.mockResolvedValueOnce({
+      ...report,
+      trials: report.trials?.map(({ holdout: _holdout, model_verdict: _model, joined_verdict: _joined, ...trial }) => trial),
+    });
+    renderAt("/evals/eval-completed");
+    await screen.findByRole("columnheader", { name: "Lead grade" });
+    const table = within(screen.getByRole("region", { name: "Trial table" }));
+    expect(table.getAllByText("Pass", { exact: true }).length).toBeGreaterThan(0);
+    expect(table.queryByRole("columnheader", { name: "Holdout and joined verdict" })).toBeNull();
+    expect(table.queryByText("Model verdict", { exact: true })).toBeNull();
+  });
+
+  it("shows owner evidence and fetches an expired patch only on demand", async () => {
+    mocked.getEvalPatch.mockRejectedValueOnce(new ApiError(404, "not found"));
+    renderAt("/evals/eval-completed");
+    const table = await screen.findByRole("columnheader", { name: "Cross grade" });
+    expect(table).toBeTruthy();
+    expect(screen.getAllByRole("rowheader")).toHaveLength(4);
+    expect(screen.getByText("Reviewers disagree")).toBeTruthy();
+    expect(screen.getByText("Ungradable")).toBeTruthy();
+    expect(screen.getByText("Active time includes any usage-limit waits.")).toBeTruthy();
+    const publication = screen.getByRole("region", { name: "Publication evidence" });
+    expect(within(publication).getByText(/optional browser tests.*app 15368/, { selector: "li" }).textContent).toContain("Ungraded");
+    const card = screen.getByRole("heading", { name: "Candidate A" }).closest("li")!;
+    expect(within(card).getByText("1 of 1")).toBeTruthy();
+    expect(within(card).queryByText("All trials passed")).toBeNull();
+    expect(screen.queryByRole("link", { name: /pull request|draft/i })).toBeNull();
+    expect(mocked.getEvalPatch).not.toHaveBeenCalled();
+
+    const patch = screen.getByRole("button", { name: "Download patch for trial A1" });
+    const size = within(patch.closest("td")!).getByText(/bytes recorded/);
+    const trial = (await evalsApi.getEvalReport("eval-completed")).trials?.[0];
+    fireEvent.click(patch);
+    await screen.findByText("Patch no longer available. The recorded size is retained.");
+    expect(size.isConnected).toBe(true);
+    expect(mocked.getEvalPatch).toHaveBeenCalledWith("eval-completed", trial?.id, expect.any(AbortSignal));
+  });
+
+  it("clears the settled report on an owner change and drops the former owner's outstanding read", async () => {
+    const path = "/evals/eval-completed";
+    const oldReport = await evalsApi.getEvalReport("eval-completed");
+    const page = renderAt(path);
+    await screen.findByRole("columnheader", { name: "Cross grade" });
+    let finishRead!: (value: EvalReport) => void;
+    mocked.getEvalReport.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh report" }));
+    const oldSignal = mocked.getEvalReport.mock.calls[1][1]!;
+    expect(oldSignal.aborted).toBe(false);
+
+    signedIn({ id: "other-owner" });
+    mocked.getEval.mockRejectedValueOnce(new ApiError(404, "not found"));
+    page.rerender(evalRoute(path));
+    expect(oldSignal.aborted).toBe(true);
+    expect(screen.queryByRole("columnheader", { name: "Cross grade" })).toBeNull();
+    await act(async () => finishRead(oldReport));
+    await screen.findByRole("heading", { name: "Eval unavailable" });
+    expect(screen.queryByRole("columnheader", { name: "Cross grade" })).toBeNull();
+  });
+
+  it("keeps incomplete arm counts and distinguishes metered zero from missing and provider costs", async () => {
+    const report = await evalsApi.getEvalReport("eval-completed");
+    mocked.getEvalReport.mockResolvedValueOnce({
+      ...report,
+      admission_summary: {
+        ...report.admission_summary,
+        candidates: report.admission_summary.candidates?.map((candidate) =>
+          candidate.label === "b" ? { ...candidate, provider_id: "provider-b" } : candidate),
+      },
+      trials: report.trials?.map((trial) =>
+        trial.ordinal === 1 ? { ...trial, cost_status: "metered", cost_usd: 0 } : trial),
+      candidate_counts: [
+        { label: "a", passes: 0, denominator: 1, infrastructure_failures: 0, ungraded: 1, all_trials_passed: "no" },
+        { label: "b", passes: 1, denominator: 1, infrastructure_failures: 1, all_trials_passed: "yes", timing_notice: "Duration includes the selected provider's response time." },
+      ],
+    });
+    renderAt("/evals/eval-completed");
+    await screen.findByRole("columnheader", { name: "Lead grade" });
+    const row = (label: string) => within(screen.getByRole("rowheader", { name: new RegExp(label + "$") }).closest("tr")!);
+    expect(row("A1").getByText("Trial cost").nextElementSibling?.textContent).toContain("$0.00");
+    expect(row("A2").getByText("Trial cost").nextElementSibling?.textContent).toBe("Unavailable");
+    expect(row("B1").getByText("Trial cost").nextElementSibling?.textContent).toContain("Unknown");
+    expect(row("B1").getByText("Trial cost").nextElementSibling?.textContent).not.toContain("$0.00");
+    const arm = (label: string) => within(screen.getByRole("heading", { name: "Candidate " + label }).closest("li")!);
+    expect(arm("A").getByText("Failed").nextElementSibling?.textContent).toBe("1");
+    expect(arm("A").getByText("Ungraded").nextElementSibling?.textContent).toBe("1");
+    expect(arm("A").queryByText("All trials passed")).toBeNull();
+    expect(arm("B").getByText(/response times depend on the provider endpoint/i)).toBeTruthy();
+    expect(arm("B").getByText("All counted trials passed").nextElementSibling?.textContent).toBe("Yes");
+  });
+
+  it("downloads the returned Blob using a temporary URL", async () => {
+    const blob = new Blob(["patch"]);
+    mocked.getEvalPatch.mockResolvedValueOnce(blob);
+    const createObjectURL = vi.fn(() => "blob:eval-test");
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL = createObjectURL;
+      static revokeObjectURL = revokeObjectURL;
+    });
+    let filename: string | undefined;
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      filename = this.download;
+    });
+    try {
+      renderAt("/evals/eval-completed");
+      fireEvent.click(await screen.findByRole("button", { name: "Download patch for trial A1" }));
+      await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith("blob:eval-test"));
+      expect(createObjectURL).toHaveBeenCalledWith(blob);
+      expect(filename).toBe("trial-A1.patch");
+    } finally {
+      click.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(["success", "refusal", "conflict"] as const)("queues a fresh report after cleanup %s", async (outcome) => {
+    const original = await evalsApi.getEvalReport("eval-completed");
+    const identity = original.publications?.find((p) => p.rename_cleanup)?.rename_cleanup;
+    let finishRead: (report: EvalReport) => void = () => {};
+    mocked.getEvalReport.mockResolvedValueOnce(original).mockImplementationOnce(() => new Promise((resolve) => {
+      finishRead = resolve;
+    }));
+    if (outcome === "refusal") {
+      mocked.verifyEvalPublicationCleanup.mockRejectedValueOnce(new ApiError(
+        409, "eval publication cleanup could not be verified. Keep the forge connection and investigate the publication ID and ref with your forge administrator or support before retrying.",
+      ));
+      // The rename-cleanup trial has no draft CI. The fresh report can still
+      // carry a newer CI snapshot for another trial while the ref stays held.
+      mocked.getEvalReport.mockResolvedValueOnce({
+        ...original,
+        publications: original.publications?.map((publication) => {
+          const ci = publication.ci_on_live_target;
+          if (!ci) return publication;
+          return {
+            ...publication,
+            ci_on_live_target: {
+              ...ci,
+              checks: ci.checks.map(({ check_run_id: _id, ...check }) => ({ ...check, status: "ungraded" })),
+            },
+          };
+        }),
+      });
+    }
+    if (outcome === "conflict") mocked.verifyEvalPublicationCleanup.mockRejectedValueOnce(new ApiError(
+      409, "eval publication changed during cleanup verification. Retry verification.",
+    ));
+
+    renderAt("/evals/eval-completed");
+    const verify = await screen.findByRole("button", { name: "Verify cleanup for trial A2" });
+    expect(identity).toBeDefined();
+    for (const value of Object.values(identity!)) expect(screen.getAllByText(value).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh report" }));
+    expect(mocked.getEvalReport).toHaveBeenCalledTimes(2);
+    fireEvent.click(verify);
+    const expectedNotice = {
+      success: /Cleanup verified/,
+      refusal: /Cleanup could not be verified/,
+      conflict: /Publication changed during verification. Review the refreshed report and retry./,
+    };
+    const notice = await screen.findByText(expectedNotice[outcome]);
+    expect(document.activeElement).toBe(notice);
+    expect(mocked.verifyEvalPublicationCleanup).toHaveBeenCalledWith(identity?.publication_id, expect.any(AbortSignal));
+    expect(mocked.getEvalReport).toHaveBeenCalledTimes(2);
+    const ciCheck = () => within(screen.getByRole("region", { name: "Publication evidence" }))
+      .getByText(/^build \(app 15368\)/, { selector: "li" });
+    if (outcome === "refusal") expect(ciCheck().textContent).toContain("Passed");
+
+    await act(async () => finishRead(original));
+    await waitFor(() => expect(mocked.getEvalReport).toHaveBeenCalledTimes(3));
+    if (outcome === "success") {
+      await screen.findByText("A2 · Released");
+      expect(screen.queryByRole("button", { name: "Verify cleanup for trial A2" })).toBeNull();
+    } else {
+      expect(screen.getByRole("button", { name: "Verify cleanup for trial A2" })).toBeTruthy();
+      if (outcome === "refusal") await waitFor(() => expect(ciCheck().textContent).toContain("Ungraded"));
+    }
+  });
+});
+
+it("polls explicit publication retries, in-progress stages, and published pending CI, then settles", async () => {
+  const original = await evalsApi.getEvalReport("eval-completed");
+  const [published, manual] = original.publications!;
+  const ci = published.ci_on_live_target!;
+  const stage = (value: string): EvalReport => ({ ...original, publications: [{ trial_id: published.trial_id, stage: value }, manual] });
+  const sequence: EvalReport[] = [
+    { ...original, publications: [], publication_reason: "repository_capacity" },
+    { ...original, publications: [], publication_reason: "artifact_changed" },
+    ...["reserved", "ref_pending", "ref_created", "draft_pending", "cleanup_pending"].map(stage),
+    { ...original, publications: [{ ...published, ci_on_live_target: { ...ci, checks: [{ ...ci.checks[0], status: "pending" }] } }, manual] },
+    {
+      ...original,
+      trials: original.trials?.map((t, i) => i === 0 ? { ...t, holdout: { verdict: "pending" } } : t),
+    },
+  ];
+  for (const report of sequence) mocked.getEvalReport.mockResolvedValueOnce(report);
+  vi.useFakeTimers();
+  renderAt("/evals/eval-completed");
+  await act(async () => {});
+  expect(mocked.getEvalReport).toHaveBeenCalledTimes(1);
+  for (let i = 1; i < sequence.length; i++) {
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(mocked.getEvalReport).toHaveBeenCalledTimes(i + 1);
+  }
+  expect(screen.getByText("A2 · Manual cleanup")).toBeTruthy();
+  const holdout = within(screen.getByRole("rowheader", { name: /A1$/ }).closest("tr")!).getByText("Holdout");
+  expect(holdout.parentElement?.textContent).toContain("Unavailable");
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(mocked.getEvalReport).toHaveBeenCalledTimes(sequence.length);
+  expect(mocked.getEval).toHaveBeenCalledTimes(1);
 });

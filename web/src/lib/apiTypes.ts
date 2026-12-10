@@ -8297,6 +8297,74 @@ export interface EvalListPage {
   next_cursor?: string;
 }
 
+/** GET /api/evals/compare accepts exactly one selector. IDs retain their request order. */
+export type EvalComparisonSelector = { ids: readonly string[]; fingerprint?: never } | { fingerprint: string; ids?: never };
+
+export interface EvalComparison {
+  pass_rate_difference_status: string;
+  fingerprint: string;
+  eval_ids: string[];
+  excluded_evals: { eval_id: string; reason: string }[];
+  candidates: [EvalComparisonCandidate, EvalComparisonCandidate];
+  quality: EvalComparisonMetric;
+  cost_usd: EvalComparisonMetric;
+  active_ms: EvalComparisonMetric;
+  trade_off: {
+    descriptive: boolean;
+    non_dominated: string[];
+    unknown_cost: string[];
+    unavailable_quality: string[];
+  };
+  composite: {
+    descriptive: boolean;
+    status: string;
+    weight_source: string;
+    weights: EvalWeights;
+    effective_weights: EvalWeights;
+    dropped_terms: string[];
+    scores: [number | null, number | null];
+  };
+}
+
+export interface EvalComparisonCandidate {
+  label: string;
+  fingerprint: string;
+  passes: number;
+  n: number;
+  ungraded: number;
+  pending: number;
+  pass_rate: number | null;
+  pass_interval: EvalInterval | null;
+  infrastructure_failures: string[] | null;
+  stopped_trials: { id: string; reason: string }[] | null;
+  quality_excluded_trials: string[] | null;
+  estimates: Record<"quality" | "cost_usd" | "active_ms", EvalEstimate>;
+}
+
+export interface EvalComparisonMetric {
+  n: number;
+  mean: number | null;
+  interval: EvalInterval | null;
+  status: string;
+  better_candidate?: string;
+}
+
+export interface EvalInterval {
+  lower: number;
+  upper: number;
+}
+
+export interface EvalWeights {
+  quality: number;
+  cost: number;
+  active_time: number;
+}
+
+interface EvalEstimate {
+  value: number | null;
+  n: number;
+}
+
 /** The holdout outcome a trial row carries once its holdout settled. */
 export interface EvalTrialHoldout {
   verdict: string;
@@ -8422,6 +8490,106 @@ export interface EvalView {
   failure_reason?: string;
   admission_summary: EvalAdmissionSummary;
   trial_id?: string;
+}
+
+/** GET /api/evals/{id}/report embeds the frozen view and owner-visible evidence. */
+export interface EvalReport extends EvalView {
+  publications?: EvalReportPublication[];
+  publication_reason?: string;
+  publication_ci_notice?: string;
+  preferences?: EvalReportPreference[];
+  preference_tallies?: EvalReportPreferenceTally[];
+  grades?: EvalReportGrade[];
+  candidate_counts: EvalReportCandidate[] | null;
+  cost_notice: string;
+  timing_notice: string;
+}
+
+export interface EvalReportCandidate {
+  label: string;
+  passes: number;
+  denominator: number;
+  infrastructure_failures: number;
+  ungraded?: number;
+  pending?: number;
+  all_trials_passed?: "yes" | "no" | "unavailable";
+  timing_notice?: string;
+}
+
+export interface EvalReportPublication {
+  trial_id: string;
+  stage: string;
+  reason?: string;
+  rename_cleanup?: {
+    publication_id: string;
+    source_ref: string;
+    repository_id: string;
+    forge_origin: string;
+  };
+  ci_on_live_target?: {
+    pr_id: number | string;
+    pr_number: number | string;
+    repository_id: number | string;
+    source_ref?: string;
+    target_ref?: string;
+    head_sha?: string;
+    published_base_sha?: string;
+    checks: {
+      app_id: number | string;
+      name: string;
+      status: string;
+      check_run_id?: number | string;
+      observed_at?: string;
+      observed_base_sha?: string;
+    }[];
+  };
+}
+
+export interface EvalPublicationCleanupVerification {
+  publication_id: string;
+  stage: "released";
+}
+
+export type EvalReportUsage = Partial<Omit<RunUsage, "cost_usd">>;
+
+export interface EvalReportGrade {
+  trial_id: string;
+  reviewer: string;
+  reviewer_shares_model?: boolean;
+  reviewer_model_identity?: string;
+  usage: EvalReportUsage | null;
+  cost_usd?: number;
+  result?: {
+    rubric_version: number;
+    verdict: "pass" | "fail" | "unknown";
+    criteria?: Record<string, { score: number | null; evidence: string }>;
+    findings?: string[];
+    reason?: string;
+  };
+}
+
+export interface EvalReportPreference {
+  ordinal: number;
+  reviewer: string;
+  outcome: string;
+  reason?: string;
+  orders: {
+    order: number;
+    x_trial_id?: string;
+    y_trial_id?: string;
+    run_id?: string;
+    skip_reason?: string;
+    result?: { rubric_version: number; preference: "X" | "Y" | "tie" | "unknown"; reason?: string };
+    usage?: EvalReportUsage | null;
+    cost_usd?: number;
+  }[];
+}
+
+export interface EvalReportPreferenceTally {
+  reviewer: string;
+  compared: number;
+  requested: number;
+  outcomes: Record<string, number>;
 }
 
 /** POST /api/evals. A changed form needs a new idempotency_key; a retried submit reuses it. */

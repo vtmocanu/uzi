@@ -372,3 +372,60 @@ describe("useEvalSnapshot", () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("report-mode snapshots", () => {
+  it("serializes explicit and foreground reads, rechecks settled reports, and aborts on id change", async () => {
+    const { fetcher, calls } = controlledFetcher();
+    const { result, rerender } = renderHook(({ id, enabled }) => useEvalSnapshot(id, {
+      fetcher, idOf: (v) => v.id, isSettled: settled, enabled, report: true,
+    }), { initialProps: { id: "e1", enabled: false } });
+    expect(calls).toHaveLength(0);
+    rerender({ id: "e1", enabled: true });
+    expect(calls).toHaveLength(1);
+    act(() => {
+      result.current.refresh();
+      setVisibility("hidden");
+      setVisibility("visible");
+      result.current.refresh();
+    });
+    expect(calls).toHaveLength(1);
+
+    const finished = { ...running(1), status: "completed" };
+    await act(async () => calls[0].resolve(finished));
+    expect(calls).toHaveLength(2);
+    await act(async () => calls[1].resolve(finished));
+    await advance(60_000);
+    expect(calls).toHaveLength(2);
+
+    act(() => {
+      setVisibility("hidden");
+      setVisibility("visible");
+    });
+    expect(calls).toHaveLength(3);
+    act(() => { result.current.refresh(); });
+    rerender({ id: "e2", enabled: true });
+    expect(calls[2].signal.aborted).toBe(true);
+    await flush();
+    expect(calls.map((call) => call.id)).toEqual(["e1", "e1", "e1", "e2"]);
+    expect(result.current.view).toBeNull();
+  });
+
+  it("preserves settled report evidence when a foreground refresh fails and retries with backoff", async () => {
+    const finished = { ...running(1), status: "completed" };
+    const fetcher = scriptedFetcher((call) => call === 2 ? new ApiError(503, "temporary") : finished);
+    const { result } = renderHook(() => useEvalSnapshot("e1", {
+      fetcher, idOf: (v) => v.id, isSettled: settled, report: true,
+    }));
+    await flush();
+    await act(async () => { result.current.refresh(); });
+    expect(result.current.view).toBe(finished);
+    expect(result.current.reconnecting).toBe(true);
+    await advance(9_999);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await advance(1);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(result.current.reconnecting).toBe(false);
+    await advance(60_000);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+});

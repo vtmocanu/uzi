@@ -205,8 +205,13 @@ import type {
   EvalCreateRequest,
   EvalHoldoutMetadata,
   EvalListPage,
+  EvalComparison,
+  EvalComparisonSelector,
+  EvalWeights,
+  EvalPublicationCleanupVerification,
   EvalPublicationPolicy,
   EvalPublicationPolicyInput,
+  EvalReport,
   EvalView,
   HoldoutImageList,
 } from "./apiTypes";
@@ -473,6 +478,17 @@ async function request<T>(
   // Forwarded to fetch so a polling view can abort its in-flight read on a route change.
   signal?: AbortSignal,
 ): Promise<T> {
+  const res = await fetchApi(method, path, body, extraHeaders, signal);
+  return readApiJson<T>(res, notifyUnauthorized);
+}
+
+function fetchApi(
+  method: string,
+  path: string,
+  body?: unknown,
+  extraHeaders?: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<Response> {
   const headers: Record<string, string> = {};
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -484,19 +500,21 @@ async function request<T>(
   // Hidden traffic must never restore a vault, regardless of caller headers.
   if (typeof document !== "undefined" && document.hidden) headers["X-Uzi-Passive"] = "1";
 
-  const res = await fetch(`/api${path}`, {
+  return fetch(`/api${path}`, {
     method,
     headers,
     credentials: "same-origin",
     body: body !== undefined ? JSON.stringify(body) : undefined,
     signal,
   });
+}
 
+async function readApiJson<T>(res: Response, notifyUnauthorized = true, parse = JSON.parse): Promise<T> {
   let payload: unknown = null;
   const text = await res.text();
   if (text) {
     try {
-      payload = JSON.parse(text);
+      payload = parse(text);
     } catch {
       payload = null;
     }
@@ -516,6 +534,28 @@ async function request<T>(
     throw new ApiError(res.status, message, payload);
   }
   return payload as T;
+}
+
+const evalReportIdentifierFields = new Set(["app_id", "pr_id", "pr_number", "repository_id", "check_run_id"]);
+
+function parseEvalReport(text: string): EvalReport {
+  // Consume full JSON string tokens so digits inside quoted evidence or names are untouched.
+  const exactIDs = text.replace(/("(?:[^"\\]|\\[\s\S])*")(?:([\t\n\r ]*:[\t\n\r ]*)([0-9]{16,})(?=[\t\n\r ]*[,}]))?/g,
+    (match, key: string, separator?: string, digits?: string) =>
+      digits && evalReportIdentifierFields.has(key.slice(1, -1)) && !Number.isSafeInteger(Number(digits))
+        ? `${key}${separator}"${digits}"`
+        : match,
+  );
+  const report: EvalReport = JSON.parse(text);
+  if (exactIDs === text || !report.publications) return report;
+
+  // Keep the embedded frozen view on the same DTO as the light endpoint.
+  const exactReport: EvalReport = JSON.parse(exactIDs);
+  for (const [index, publication] of report.publications.entries()) {
+    const ci = exactReport.publications?.[index]?.ci_on_live_target;
+    if (ci) publication.ci_on_live_target = ci;
+  }
+  return report;
 }
 
 // moduleApiRequest is the transport behind a runtime web module's `sdk.api.request`
@@ -2708,8 +2748,24 @@ const realApi = {
       true,
       signal,
     ),
+  compareEvals: (selector: EvalComparisonSelector, signal?: AbortSignal) => {
+    const query = new URLSearchParams(selector.ids
+      ? { ids: selector.ids.join(",") }
+      : { fingerprint: selector.fingerprint });
+    return request<EvalComparison>("GET", `/evals/compare?${query}`, undefined, undefined, true, signal);
+  },
+  putEvalWeights: (weights: EvalWeights) => request<void>("PUT", "/evals/weights", weights),
   getEval: (id: string, signal?: AbortSignal) =>
     request<EvalView>("GET", `/evals/${encodeURIComponent(id)}`, undefined, undefined, true, signal),
+  getEvalReport: async (id: string, signal?: AbortSignal) =>
+    readApiJson<EvalReport>(await fetchApi("GET", `/evals/${encodeURIComponent(id)}/report`, undefined, undefined, signal), true, parseEvalReport),
+  verifyEvalPublicationCleanup: (publicationId: string, signal?: AbortSignal) =>
+    request<EvalPublicationCleanupVerification>("POST", `/evals/publication/verify-cleanup/${encodeURIComponent(publicationId)}`, undefined, undefined, true, signal),
+  getEvalPatch: async (id: string, trialId: string, signal?: AbortSignal): Promise<Blob> => {
+    const res = await fetchApi("GET", `/evals/${encodeURIComponent(id)}/trials/${encodeURIComponent(trialId)}/patch`, undefined, undefined, signal);
+    return res.ok ? res.blob() : readApiJson<never>(res);
+  },
+
   // A changed form needs a new idempotency_key; a retried submit reuses the same one.
   createEval: (body: EvalCreateRequest) => request<EvalView>("POST", "/evals", body),
   // A 409 that carries a refreshed draft (publication admission changed) arrives as an ApiError
