@@ -33,7 +33,7 @@ $$;
 -- +goose StatementEnd
 
 -- PRD #5028 M3: widen 00603's candidate CHECK to both supported harnesses.
--- Validate in 00609 so the swap does not scan under the exclusive lock.
+-- Validate in 00612 so the swap does not scan under the exclusive lock.
 ALTER TABLE eval_candidates DROP CONSTRAINT eval_candidates_provider_key_mode_check;
 ALTER TABLE eval_candidates ADD CONSTRAINT eval_candidates_provider_key_mode_check
     CHECK (provider_key_mode IN ('user_key', 'operator_key') AND (provider_key_mode <> 'operator_key' OR harness IN ('claude', 'codex'))) NOT VALID;
@@ -59,7 +59,7 @@ BEGIN
            OR (e.grade_config -> 'cross_reviewer' ->> 'harness' = 'codex'
                AND e.grade_config -> 'cross_binding' ->> 'provider_key_mode' = 'operator_key')
     ) THEN
-        RAISE EXCEPTION 'refusing to roll back 00608: Codex organization-funded eval state exists (operator_key candidate or reviewer pin)';
+        RAISE EXCEPTION 'refusing to roll back 00611: Codex organization-funded eval state exists (operator_key candidate or reviewer pin)';
     END IF;
 END
 $$;

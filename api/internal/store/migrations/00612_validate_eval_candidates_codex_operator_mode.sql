@@ -3,7 +3,7 @@ SET LOCAL lock_timeout = '5s';
 
 ALTER TABLE eval_candidates VALIDATE CONSTRAINT eval_candidates_provider_key_mode_check;
 
--- The Down keeps the expanded CHECK validated, with the same guard as 00608.
+-- The Down keeps the expanded CHECK validated, with the same guard as 00611.
 -- +goose Down
 SET LOCAL lock_timeout = '5s';
 SET LOCAL transaction_timeout = '30s';
@@ -25,7 +25,7 @@ BEGIN
            OR (e.grade_config -> 'cross_reviewer' ->> 'harness' = 'codex'
                AND e.grade_config -> 'cross_binding' ->> 'provider_key_mode' = 'operator_key')
     ) THEN
-        RAISE EXCEPTION 'refusing to roll back 00609: Codex organization-funded eval state exists (operator_key candidate or reviewer pin)';
+        RAISE EXCEPTION 'refusing to roll back 00612: Codex organization-funded eval state exists (operator_key candidate or reviewer pin)';
     END IF;
 END
 $$;
