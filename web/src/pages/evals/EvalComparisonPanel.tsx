@@ -54,6 +54,7 @@ export function EvalComparisonPanel({ ownerID, selected, rows, repoLabel }: {
   const heading = useRef<HTMLHeadingElement>(null);
   const weightsForm = useRef<HTMLFormElement>(null);
   const previousWeights = useRef<EvalWeights>(null);
+  const submittedWeights = useRef<EvalWeights>(null);
 
   const read = useCallback((selector: EvalComparisonSelector) => {
     active.current?.controller.abort();
@@ -115,7 +116,10 @@ export function EvalComparisonPanel({ ownerID, selected, rows, repoLabel }: {
     try {
       await api.putEvalWeights(weights);
       outcome = "saved";
-      if (mounted.current) setWriteState({ status: "saved" });
+      if (mounted.current) {
+        submittedWeights.current = weights;
+        setWriteState({ status: "saved" });
+      }
     } catch (err) {
       if (mounted.current) setWriteState({ status: "failed", error: failureText(err) });
       else outcome = "unreported failure";
@@ -132,11 +136,14 @@ export function EvalComparisonPanel({ ownerID, selected, rows, repoLabel }: {
   useEffect(() => {
     const previous = previousWeights.current;
     previousWeights.current = serverWeights ?? null;
-    if (!previous || !serverWeights) return;
+    if (!serverWeights) return;
+    const submitted = submittedWeights.current;
+    submittedWeights.current = null;
     for (const [name] of comparisonWeightFields) {
       const field = weightsForm.current?.elements.namedItem(name);
-      if (serverWeights[name] === previous[name] || !(field instanceof HTMLInputElement)) continue;
-      if (field.value !== "" && Number(field.value) === previous[name]) {
+      if (!(field instanceof HTMLInputElement) || field.value === "") continue;
+      const value = Number(field.value);
+      if (value !== serverWeights[name] && (value === previous?.[name] || value === submitted?.[name])) {
         field.value = String(serverWeights[name]);
       }
     }

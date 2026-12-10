@@ -427,6 +427,25 @@ describe("Evals comparison", () => {
     expect(quality.value).toBe("65");
   });
 
+  it("reconciles submitted fields to the latest owner weights returned after a save", async () => {
+    mocked.putEvalWeights.mockImplementationOnce(async (weights) => {
+      await evalsApi.putEvalWeights(weights);
+      // A newer save commits before this tab's follow-up comparison reads the weights.
+      await evalsApi.putEvalWeights({ ...weights, quality: 80 });
+    });
+    renderList();
+    await table();
+    choose(4801);
+    compare();
+    const quality = await screen.findByRole<HTMLInputElement>("spinbutton", { name: "Quality weight" });
+    fireEvent.change(quality, { target: { value: "65" } });
+    fireEvent.submit(screen.getByRole("button", { name: "Save weights" }).closest("form")!);
+    await screen.findByRole("columnheader", { name: "Saved weights" });
+    expect(screen.getByRole("spinbutton", { name: "Quality weight" })).toBe(quality);
+    expect(quality.value).toBe("80");
+    expect(mocked.putEvalWeights).toHaveBeenCalledTimes(1);
+  });
+
   it("ignores an older response even when the client resolves it after abort", async () => {
     const old = deferred<Awaited<ReturnType<typeof api.compareEvals>>>();
     mocked.compareEvals.mockReturnValueOnce(old.promise);
