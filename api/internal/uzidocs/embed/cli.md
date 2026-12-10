@@ -4751,14 +4751,11 @@ A run's raw `status` (in `run get --json`, `run list --json` and
   example the switch landed before it was saved, on any account), restarts once
   in a fresh session in the same directory with a `resume_lineage_break` notice,
   reason `credential_switch_resume_refused`, when its prompt can be rebuilt
-  (the session started in this execution of the run, the run's earlier owner
-  follow-up history was read successfully and is empty, no other follow-up,
-  answer or guidance was delivered earlier in this run's current execution
-  other than a follow-up, answer to the agent's question (not a park answer), steering, completion
-  rework not answered by the owner, or revision feedback riding the refused turn again (a planning
-  clarification answer or plan-missing guidance given in this execution always
-  prevents the restart), and no interrupted-work note from a previous attempt reached an earlier turn or is
-  missing from the refused turn);
+  without the lost session (it cannot be, for example, for a session inherited
+  from an earlier claim, earlier owner follow-ups, answers or guidance the lost
+  session carried, an owner-approved completion scope or a superseded approved
+  contract; [ADR-4201](../adr/4201-in-place-credential-switch.md) lists every
+  condition);
   with a separate planning model, that fresh
   session must pass the planning settings check first. Otherwise no fresh
   session starts: the run is held when the refusal hit the planning settings

@@ -358,17 +358,12 @@ regardless of the worker.
   landed before the session was saved), the run restarts once in a fresh
   session in the same directory and the feed notes the break
   (`resume_lineage_break`, reason `credential_switch_resume_refused`), but only
-  when the prompt can be rebuilt without the lost session: the session started
-  in this execution of the run (not inherited from an earlier claim), the run's
-  earlier owner follow-up history was read successfully and is empty, no other
-  follow-up, answer or guidance was delivered earlier in this run's current
-  execution (a follow-up, an answer to the agent's question other than a park answer, steering, a
-  completion rework not answered by the owner, or revision feedback may ride the refused turn again; a
-  planning clarification answer or plan-missing guidance given in this
-  execution always prevents the restart), and no
-  note about interrupted work from a previous attempt (the
-  interrupted-snapshot or interrupted-calls note) reached an earlier turn of
-  this execution or is missing from the refused turn. With a separate planning
+  when the prompt can be rebuilt without the lost session. It cannot be, for
+  example, when the session was inherited from an earlier claim, when the run
+  has earlier owner follow-ups, answers or guidance that the lost session
+  carried, or when an owner-approved completion scope or a superseded approved
+  contract applies; [ADR-4201](../adr/4201-in-place-credential-switch.md) lists
+  every condition. With a separate planning
   model, that fresh session must first pass the planning settings check. When
   the prompt cannot be rebuilt, no fresh session starts: the run is held if
   the refusal hit the planning settings check

@@ -304,22 +304,16 @@ session was saved, the resumed turn is refused before any model call
 refusal at the settings check, the refused turn never gets the agent's prompt;
 a resume whose phase was already verified does send its prompt, and the CLI
 refuses it before any model call. If the prompt can be
-rebuilt without the lost session (the session started in this execution of the
-run, the run's earlier owner follow-up history was read successfully and is
-empty, no other owner or worker text was delivered earlier in the run's current
-execution: a follow-up, an answer to the agent's question other than a park answer, steering, a
-completion rework not answered by the owner, or revision feedback may ride the refused turn again, but a
-planning clarification answer or plan-missing guidance given in this execution
-always prevents the restart, and no interrupted-work note from a previous attempt, the
-interrupted-snapshot or interrupted-calls note, reached an earlier turn or is
-missing from the refused turn), the run starts
+rebuilt without the lost session, the run starts
 exactly one fresh session in the same directory with a `resume_lineage_break`
 notice (reason `credential_switch_resume_refused`), and that session's model and
 effort are verified the same way before it gets the prompt. If the refusal
 cannot be confirmed, or the
 fresh session fails verification, the run holds as above. If the prompt cannot
-be rebuilt (for example a session inherited from an earlier claim, or any other
-missing context), no fresh
+be rebuilt (for example a session inherited from an earlier claim, earlier owner
+follow-ups, answers or guidance the lost session carried, an owner-approved
+completion scope or a superseded approved contract;
+[ADR-4201](../adr/4201-in-place-credential-switch.md) lists every condition), no fresh
 session starts: the run holds when the refusal hit the settings check, else it
 fails with the original error.
 
