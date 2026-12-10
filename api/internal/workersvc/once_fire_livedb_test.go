@@ -342,7 +342,7 @@ func (t *lostAckTx) Commit(ctx context.Context) error {
 	armed := t.b.armed.CompareAndSwap(true, false)
 	if armed && t.b.rollback {
 		// Abort the transaction and let pgx interpret the server's ROLLBACK tag.
-		_, _ = t.Tx.Exec(ctx, "SELECT 1 / 0")
+		_, _ = t.Exec(ctx, "SELECT 1 / 0")
 		return t.Tx.Commit(ctx)
 	}
 	if err := t.Tx.Commit(ctx); err != nil {

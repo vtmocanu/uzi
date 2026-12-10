@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2152,15 +2153,7 @@ func startedIIDs(o FireOutcome) []int64 {
 }
 
 func eqInt64s(a, b []int64) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return slices.Equal(a, b)
 }
 
 // TestFireSweepBackfillFillsSlotPastSkip is the flagship case: a window whose 2nd candidate
