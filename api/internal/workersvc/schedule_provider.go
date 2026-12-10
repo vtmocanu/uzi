@@ -3,6 +3,7 @@ package workersvc
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -38,8 +39,23 @@ func (s *Service) ResolveScheduleProviderOn(ctx context.Context, q *store.Querie
 	}
 	if choice.named() {
 		run := scheduleProviderModelRun(userID, model, overrideSubagentModel)
-		if _, err := s.checkNamedProviderModels(ctx, q, run, choice.snapshot, false); err != nil {
+		// The same model-only query as the picker checks the entire allocated
+		// roster without returning templates or prompt bodies. Use q so a
+		// config PATCH already holding a connection never needs a second one.
+		models, err := s.checkNamedProviderModels(ctx, q, run, choice.snapshot, true)
+		if err != nil {
 			return ScheduleProviderSelection{}, err
+		}
+		if models != nil {
+			checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			refusals, err := readProviderTemplateRefusals(checkCtx, q, userID, []previewProviderMap{{ID: choice.snapshot.ID, Models: models}})
+			if err != nil {
+				return ScheduleProviderSelection{}, err
+			}
+			if err := refusals[choice.snapshot.ID]; err != nil {
+				return ScheduleProviderSelection{}, err
+			}
 		}
 	}
 	return ScheduleProviderSelection{choice: choice}, nil

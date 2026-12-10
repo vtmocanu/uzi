@@ -71,6 +71,7 @@ const SKIP_REASON_TONES: Record<ScheduleSkipReason, BadgeTone> = {
   provider_binding_stale: "warning",
   provider_destination_not_allowed: "warning",
   provider_not_granted: "warning",
+  schedule_dispatch_stale: "warning",
   credential_override_provider_source: "warning",
   // PRD #2865 (ci_watch): self-resolving outcomes of a CI-repair fire read neutral; a halted
   // episode or a repo without a default branch needs the owner, so it reads amber.

@@ -36,6 +36,15 @@ func (p *schedulePatch) UnmarshalJSON(b []byte) error {
 	return json.Unmarshal(b, &p.keys)
 }
 
+func (p schedulePatch) has(field string) bool {
+	for key := range p.keys {
+		if strings.EqualFold(key, field) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p schedulePatch) providerOnly(cur store.RunSchedule) bool {
 	if !p.Provider.Present {
 		return false

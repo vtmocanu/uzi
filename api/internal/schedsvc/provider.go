@@ -23,7 +23,7 @@ func namedProviderSkip(err error) (Skip, bool) {
 	case errors.Is(err, workersvc.ErrIssueProviderModeUnsupported):
 		return Skip{Reason: SkipProviderSourceUnusable, Detail: workersvc.ErrIssueProviderModeUnsupported.Error()}, true
 	case errors.Is(err, workersvc.ErrIssueProviderTokenConflict):
-		return Skip{Reason: SkipProviderSourceUnusable, Detail: workersvc.ErrIssueProviderTokenConflict.Error()}, true
+		return Skip{Reason: SkipProviderSourceUnusable, Detail: "credential_override_provider_source"}, true
 	case errors.Is(err, workersvc.ErrIssueProviderHarnessConflict):
 		return Skip{Reason: SkipProviderSourceUnusable, Detail: workersvc.ErrIssueProviderHarnessConflict.Error()}, true
 	}

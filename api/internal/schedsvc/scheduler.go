@@ -429,6 +429,19 @@ func (e *Scheduler) process(ctx context.Context, sched store.RunSchedule, pc *pa
 		e.advance(ctx, sched, FireOutcome{Matched: 1, Skips: []Skip{{Reason: SkipSchedulesPaused}}}, nil)
 		return
 	}
+	// Settle an occurrence that already committed its entire admission
+	// before checking a provider or a token it no longer needs.
+	if sched.Timing == "once" && (sched.Target == "issue" || namedProvider(sched)) {
+		spent, err := e.onceOccurrenceSpent(ctx, sched)
+		if err != nil {
+			e.logger.Warn("scheduler: read once occurrence progress, will retry", "schedule", sched.ID.String(), "error", err)
+			return
+		}
+		if spent {
+			e.advance(ctx, sched, FireOutcome{}, nil)
+			return
+		}
+	}
 	// PRD #1732 D2: a one-time row whose stored pin or pinned harness is disabled waits. The
 	// pre-check runs before fireOne, so a held row makes no forge call; the in-fire refusal
 	// (a disable landing after the pre-check) is held the same way below.
@@ -472,7 +485,7 @@ func (e *Scheduler) process(ctx context.Context, sched store.RunSchedule, pc *pa
 		// tick. A summary of the progress so far, with the observed capacity, says why it waits;
 		// its dedupe ignores the volatile in-flight and room numbers.
 		e.logger.Debug("scheduler: once sweep continuation held, no capacity room", "schedule", sched.ID.String())
-		e.writeOnceSweepSummary(ctx, sched, out, onceSummaryPartial)
+		e.writeOnceSummary(ctx, sched, out, onceSummaryPartial)
 		return
 	}
 	if errors.Is(fireErr, workersvc.ErrOnceFireStale) {
@@ -496,10 +509,10 @@ func (e *Scheduler) holdOnceCredentialDisabled(ctx context.Context, sched store.
 }
 
 func (e *Scheduler) recordOnceHold(ctx context.Context, sched store.RunSchedule, out FireOutcome) {
-	if sched.Target == "sweep" {
-		// Issue #4512: a one-time sweep's hold is written under the schedule row lock, keeping
+	if providerTarget(sched) {
+		// A one-time issue or sweep hold is written under the schedule row lock, keeping
 		// the admitted starts of a partially admitted fire in the summary.
-		e.writeOnceSweepSummary(ctx, sched, out, onceSummaryHeld)
+		e.writeOnceSummary(ctx, sched, out, onceSummaryHeld)
 		return
 	}
 	if lastFireIsHold(sched.LastFire, out) {
@@ -610,11 +623,9 @@ func (e *Scheduler) RunNow(ctx context.Context, sched store.RunSchedule) (FireOu
 //     than tick-storm; the owner fixes forge protection or an admin allows the repo)
 //   - any other error              → transient (do NOT advance; retry next tick)
 //
-// On any non-nil error the returned FireOutcome is the zero value: the outcome is only
-// meaningful on the success/benign advance path (M2 persists it there).
-//
-// scheduled is true only for a scheduler tick (process); RunNow passes false. Only a scheduled
-// tick on a one-time sweep uses the durable per-fire progress (issue #4512).
+// On a provider hold, the outcome carries the skip and any admissions that committed.
+// A tick on a one-time issue or sweep records admissions in the occurrence ledger.
+// Run Now is a separate dispatch and leaves the ledger and timing alone.
 func (e *Scheduler) fireOne(ctx context.Context, sched store.RunSchedule, scheduled bool) (FireOutcome, error) {
 	if sched.RemoveLabelOnDispatch && (sched.Target != "sweep" || sched.Timing != "recurring") {
 		return FireOutcome{Matched: 1, Skips: []Skip{{Reason: SkipConfigNotSupported}}}, nil
@@ -696,7 +707,18 @@ func (e *Scheduler) fireIssue(ctx context.Context, sched store.RunSchedule, disp
 		return FireOutcome{}, fmt.Errorf("get issue %d: %w", iid, err) // transient forge error
 	}
 	issue := capture.Issue
-	return e.createIssueRun(issueinput.WithCapture(ctx, capture), sched, repo.ID, iid, issue.Title, issue.Description, issue.WebURL, capture, repo.ForgeProjectID, nil, dispatch)
+	var progress *workersvc.OnceFireProgress
+	if dispatch.Tick && sched.Timing == "once" {
+		cap := 1
+		progress = &workersvc.OnceFireProgress{
+			ScheduleID: sched.ID, UserID: sched.UserID, FireEpoch: sched.FireEpoch, EffectiveCap: &cap,
+		}
+	}
+	out, err := e.createIssueRun(issueinput.WithCapture(ctx, capture), sched, repo.ID, iid, issue.Title, issue.Description, issue.WebURL, capture, repo.ForgeProjectID, progress, dispatch)
+	if errors.Is(err, workersvc.ErrOnceFireCandidateRecorded) || errors.Is(err, workersvc.ErrOnceFireCapSpent) {
+		return FireOutcome{}, nil // the locked summary folds the already admitted issue
+	}
+	return out, err
 }
 
 // fireSweep resolves the label selector (an empty/NULL selector defaults to the PRD
@@ -992,7 +1014,14 @@ func (e *Scheduler) fireSweep(ctx context.Context, sched store.RunSchedule, sche
 		// This attempt's own starts: the ledger-folded prior starts must not steer the arms below.
 		newStarts := len(out.Started) - len(prior)
 		if errors.Is(err, workersvc.ErrOnceFireStale) {
-			return FireOutcome{}, err // the occurrence moved on: stop, no advance
+			if scheduled || len(out.Started) == 0 {
+				return FireOutcome{}, err
+			}
+			// A Run Now response still owns its already committed starts even
+			// if a later candidate sees newer schedule configuration.
+			out.Skips = append(out.Skips, Skip{IssueIID: &iidCopy, Title: issue.Title, Reason: SkipScheduleDispatchStale, WebURL: issue.WebURL})
+			out.Matched = len(out.Started) + len(out.Skips)
+			return out, nil
 		}
 		if errors.Is(err, workersvc.ErrOnceFireIdentity) {
 			e.logger.Error("scheduler: once fire progress identity mismatch (bug), will retry", "schedule", sched.ID.String(), "issue", iid, "error", err)
@@ -1012,7 +1041,7 @@ func (e *Scheduler) fireSweep(ctx context.Context, sched store.RunSchedule, sche
 			}
 		}
 		var chosenLookupErr *storedOverrideLookupError
-		if vendorOnly(sched) && errors.As(err, &chosenLookupErr) {
+		if onceProgress && vendorOnly(sched) && errors.As(err, &chosenLookupErr) {
 			return out, err
 		}
 		if holdsOnceCredentialDisabled(sched, err) {
@@ -1056,7 +1085,7 @@ func (e *Scheduler) fireSweep(ctx context.Context, sched store.RunSchedule, sche
 				if len(out.Started) > 0 {
 					partial := out
 					partial.Skips = append(append([]Skip(nil), out.Skips...), Skip{IssueIID: &iidCopy, Title: issue.Title, Reason: SkipConsumerGateBusy, WebURL: issue.WebURL})
-					e.writeOnceSweepSummary(ctx, sched, partial, onceSummaryPartial)
+					e.writeOnceSummary(ctx, sched, partial, onceSummaryPartial)
 				}
 				return FireOutcome{}, err
 			}
@@ -1067,7 +1096,7 @@ func (e *Scheduler) fireSweep(ctx context.Context, sched store.RunSchedule, sche
 			out.Skips = append(out.Skips, Skip{IssueIID: &iidCopy, Title: issue.Title, Reason: SkipConsumerGateBusy, WebURL: issue.WebURL})
 			break
 		}
-		if err != nil && namedProvider(sched) {
+		if err != nil && onceProgress && namedProvider(sched) {
 			return out, err
 		}
 		if err != nil {
@@ -1498,10 +1527,10 @@ func (e *Scheduler) advance(ctx context.Context, sched store.RunSchedule, out Fi
 		return
 	}
 
-	if sched.Timing == "once" && sched.Target == "sweep" {
-		// Issue #4512: the completing advance of a one-time sweep is composed from the ledger
+	if sched.Timing == "once" && providerTarget(sched) {
+		// The completing advance is composed from the ledger
 		// under the schedule row lock, never from this fire's in-memory Started.
-		e.writeOnceSweepSummary(ctx, sched, out, onceSummaryComplete)
+		e.writeOnceSummary(ctx, sched, out, onceSummaryComplete)
 		return
 	}
 	now := e.now()

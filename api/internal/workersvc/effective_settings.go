@@ -352,8 +352,8 @@ func (s *Service) PredictLead(ctx context.Context, userID uuid.UUID, harness Har
 
 // PredictScheduleProviderLead presents the schedule pin without loading
 // subagent templates. The provider chooser checks their models in PostgreSQL.
-func (s *Service) PredictScheduleProviderLead(ctx context.Context, userID uuid.UUID, harness Harness, model *string) (LeadPrediction, error) {
-	return s.predictLead(ctx, userID, harness, leadRunChoice{model: model, leadOnly: true}, false, false)
+func (s *Service) PredictScheduleProviderLead(ctx context.Context, userID uuid.UUID, harness Harness, model *string, overrideSubagent bool) (LeadPrediction, error) {
+	return s.predictLead(ctx, userID, harness, leadRunChoice{model: model, leadOnly: true}, overrideSubagent, false)
 }
 
 // PredictRunOverrideLead predicts the lead only for a manual start with a start-time model and/or
@@ -459,8 +459,14 @@ func (s *Service) predictLead(ctx context.Context, userID uuid.UUID, harness Har
 		out.Model, out.ModelSource = out.DefaultModel, out.DefaultModelSource
 	}
 
-	if choice.runOverride || choice.leadOnly {
-		// The start preview does not display subagents or need their template bodies.
+	if choice.runOverride {
+		// The start preview has no subagent response.
+		return out, nil
+	}
+	if choice.leadOnly {
+		if overrideSubagent && (harness == HarnessCodex || out.Model != "") {
+			out.Subagents = &SubagentPrediction{Mode: SubagentModeFollowLead, LeadValue: out.Model}
+		}
 		return out, nil
 	}
 	subs, err := s.predictSubagents(ctx, q, userID, harness, out.Model, overrideSubagent)

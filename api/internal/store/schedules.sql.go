@@ -1873,15 +1873,16 @@ const updateScheduleProviderChoice = `-- name: UpdateScheduleProviderChoice :one
 UPDATE run_schedules
 SET provider_choice_mode = $1,
     provider_choice_id = $2,
-    customized = customized OR (origin = 'default' AND $1::text IS NOT NULL),
+    customized = CASE WHEN origin = 'default' THEN $3::boolean ELSE customized END,
     updated_at = now()
-WHERE id = $3 AND user_id = $4
+WHERE id = $4 AND user_id = $5
 RETURNING id, user_id, repo_id, target, issue_iid, labels, prompt, timing, cron_expr, run_at, timezone, next_fire_at, last_fired_at, auto_approve, wait_on_limit, enabled, status, created_at, updated_at, max_issues, guidance, model, override_subagent_model, last_fire, origin, catalog_slug, customized, sibling_group_id, mr_rework_enabled, output_mode, harness, credential_override_mode, credential_override_secret_id, capacity_limit, capacity_room_needed, remove_label_on_dispatch, recent_fires, ci_workflows, ci_artifacts, fire_epoch, provider_choice_mode, provider_choice_id, dispatch_revision
 `
 
 type UpdateScheduleProviderChoiceParams struct {
 	ProviderChoiceMode pgtype.Text `json:"provider_choice_mode"`
 	ProviderChoiceID   pgtype.UUID `json:"provider_choice_id"`
+	Customized         bool        `json:"customized"`
 	ID                 uuid.UUID   `json:"id"`
 	UserID             uuid.UUID   `json:"user_id"`
 }
@@ -1891,6 +1892,7 @@ func (q *Queries) UpdateScheduleProviderChoice(ctx context.Context, arg UpdateSc
 	row := q.db.QueryRow(ctx, updateScheduleProviderChoice,
 		arg.ProviderChoiceMode,
 		arg.ProviderChoiceID,
+		arg.Customized,
 		arg.ID,
 		arg.UserID,
 	)

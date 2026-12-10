@@ -230,6 +230,8 @@ var visibilityTable = map[string]visEntry{
 	"LockProviderBindingRevisionForKeyShareNowait": {class: classVIS, id: "@owner_user_id::uuid", exact: exactSQL["LockProviderBindingRevisionForKeyShareNowait"]},
 	"ListRunProviderNames": {class: classVIS, id: "r.user_id", exact: exactSQL["ListRunProviderNames"],
 		grantAware: true, callers: []string{"workersvc/run_provider_names.go"}},
+	"ListScheduleProviderNames": {class: classVIS, id: "@user_id::uuid", must: []string{"p.id = ANY(@provider_ids::uuid[])", "AND p.credential_mode IS DISTINCT FROM 'operator_key'"},
+		callers: []string{"handler/schedules_dto.go"}},
 	"ListVisibleProviders": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["ListVisibleProviders"],
 		grantAware: true, callers: []string{"handler/providers.go", "workersvc/issue_provider.go", "workersvc/issue_provider_preview.go"}},
 	// evalsvc/credential.go (eval candidate freeze) reads a per-user-key or owned definition through this
@@ -239,7 +241,7 @@ var visibilityTable = map[string]visEntry{
 	// administrator's in-flight edit. The freeze takes nothing else from that row; every fact it keeps is read
 	// after the definition lock.
 	"GetVisibleProviderForUse": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["GetVisibleProviderForUse"],
-		grantAware: true, callers: []string{evalFreezeFile, "handler/providers.go", "handler/providers_probe.go", "handler/providers_source.go", "handler/schedules_dto.go", "workersvc/issue_provider.go"}},
+		grantAware: true, callers: []string{evalFreezeFile, "handler/providers.go", "handler/providers_probe.go", "handler/providers_source.go", "workersvc/issue_provider.go"}},
 	// The select lock (R6): FOR SHARE, the same predicate; the grant and usability are re-read by a separate
 	// statement after it (a locking statement's own predicate sees its pre-wait snapshot).
 	"LockProviderForSelect": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["LockProviderForSelect"],

@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
@@ -242,6 +244,27 @@ func TestScheduleProviderChoicePatchLiveDB(t *testing.T) {
 		res := f.patchScheduleProviderTest(t, prompt.ID, body)
 		if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), "provider_schedule_target_unsupported") {
 			t.Fatalf("unsupported PATCH %s: %d %s", body, res.Code, res.Body.String())
+		}
+	}
+}
+
+func TestNamedSchedulePreviewAcceptsTokenInheritanceLiveDB(t *testing.T) {
+	f := newScheduleFixture(context.Background(), t)
+	id := f.seedScheduleProvider(t, "preview-gateway")
+	for _, inherit := range []string{"null", `{"mode":"inherit"}`} {
+		body := fmt.Sprintf(`{"target":"sweep","repo_id":%q,"provider":%q,"model":"sonnet","override_subagent_model":true,"credential_override":%s}`, f.repoID.String(), id.String(), inherit)
+		res := httptest.NewRecorder()
+		f.h.PreviewScheduleSettings(res, userReq(http.MethodPost, "/api/me/effective-settings/schedule-preview", body, f.owner.ID, nil))
+		if res.Code != http.StatusOK {
+			t.Fatalf("preview = %d: %s", res.Code, res.Body.String())
+		}
+		var dto apitypes.ScheduleSettingsPreviewDTO
+		if err := json.Unmarshal(res.Body.Bytes(), &dto); err != nil {
+			t.Fatal(err)
+		}
+		if dto.Provider == nil || dto.Provider.ID != id.String() || dto.Refusal != nil ||
+			dto.Subagents == nil || dto.Subagents.Mode != "follow_lead" {
+			t.Fatalf("named provider and inheritance preview = %s", res.Body.String())
 		}
 	}
 }

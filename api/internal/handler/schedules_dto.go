@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -37,6 +39,34 @@ func (h *Handler) repoPathFor(ctx context.Context, s store.RunSchedule) string {
 // Best-effort: a missing/renamed/deleted token (or any lookup error) leaves the label nil
 // rather than failing the response, mirroring the run-DTO enrichment.
 func (h *Handler) scheduleDTOWithLabel(ctx context.Context, s store.RunSchedule, repoPath string) apitypes.ScheduleDTO {
+	return h.scheduleDTOWithNames(ctx, s, repoPath, h.scheduleProviderNames(ctx, s.UserID, []store.RunSchedule{s}))
+}
+
+func (h *Handler) scheduleProviderNames(ctx context.Context, userID uuid.UUID, schedules []store.RunSchedule) map[uuid.UUID]string {
+	ids := make(map[uuid.UUID]struct{})
+	for _, schedule := range schedules {
+		if schedule.ProviderChoiceID.Valid {
+			ids[uuid.UUID(schedule.ProviderChoiceID.Bytes)] = struct{}{}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := h.q.ListScheduleProviderNames(ctx, store.ListScheduleProviderNamesParams{
+		UserID: userID, ProviderIds: slices.Collect(maps.Keys(ids)),
+	})
+	if err != nil {
+		slog.Error("resolve schedule provider names", "error", err)
+		return nil
+	}
+	names := make(map[uuid.UUID]string, len(rows))
+	for _, row := range rows {
+		names[row.ID] = row.Name
+	}
+	return names
+}
+
+func (h *Handler) scheduleDTOWithNames(ctx context.Context, s store.RunSchedule, repoPath string, names map[uuid.UUID]string) apitypes.ScheduleDTO {
 	dto := h.scheduleDTO(s, repoPath)
 	// PRD #4173 M6: the issue tracker key of an issue schedule's issue on a linked repo. The
 	// pure scheduleDTO has no store, so the project short name is read here, only for a
@@ -57,16 +87,10 @@ func (h *Handler) scheduleDTOWithLabel(ctx context.Context, s store.RunSchedule,
 			dto.CredentialOverride.Label = &label
 		}
 	}
-	if s.ProviderChoiceID.Valid {
-		provider, err := h.q.GetVisibleProviderForUse(ctx, store.GetVisibleProviderForUseParams{
-			ID: uuid.UUID(s.ProviderChoiceID.Bytes), UserID: s.UserID,
-		})
-		if err == nil {
-			dto.ProviderName = &provider.Name
-		} else if !errors.Is(err, pgx.ErrNoRows) {
-			slog.Error("resolve schedule provider name", "error", err, "schedule", s.ID.String())
-		}
+	if name, ok := names[uuid.UUID(s.ProviderChoiceID.Bytes)]; s.ProviderChoiceID.Valid && ok {
+		dto.ProviderName = &name
 	}
+
 	return dto
 }
 

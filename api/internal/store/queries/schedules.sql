@@ -186,7 +186,7 @@ RETURNING *;
 UPDATE run_schedules
 SET provider_choice_mode = sqlc.narg('provider_choice_mode'),
     provider_choice_id = sqlc.narg('provider_choice_id'),
-    customized = customized OR (origin = 'default' AND sqlc.narg('provider_choice_mode')::text IS NOT NULL),
+    customized = CASE WHEN origin = 'default' THEN @customized::boolean ELSE customized END,
     updated_at = now()
 WHERE id = @id AND user_id = @user_id
 RETURNING *;

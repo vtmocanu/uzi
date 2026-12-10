@@ -180,9 +180,10 @@ func (h *Handler) ListMySchedules(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	names := h.scheduleProviderNames(r.Context(), user.ID, rows)
 	out := make([]apitypes.ScheduleDTO, 0, len(rows))
 	for _, s := range rows {
-		out = append(out, h.scheduleDTOWithLabel(r.Context(), s, h.repoPathFor(r.Context(), s)))
+		out = append(out, h.scheduleDTOWithNames(r.Context(), s, h.repoPathFor(r.Context(), s), names))
 	}
 	httpx.JSON(w, http.StatusOK, out)
 }
@@ -238,7 +239,8 @@ func (h *Handler) PatchSchedule(w http.ResponseWriter, r *http.Request) {
 	// Repoint must hold both repo rows before the schedule. The locked schedule
 	// must still belong to the source repo named by the pre-read.
 	dest := cur.RepoID
-	if req.RepoID != "" && cur.Origin != "default" {
+	explicitRepo := req.RepoID != "" && cur.Origin != "default"
+	if explicitRepo {
 		var err error
 		dest, err = uuid.Parse(strings.TrimSpace(req.RepoID))
 		if err != nil {
@@ -247,7 +249,7 @@ func (h *Handler) PatchSchedule(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var repos []uuid.UUID
-	if dest != cur.RepoID {
+	if explicitRepo {
 		repos = []uuid.UUID{cur.RepoID, dest}
 	}
 	lock, locked, ok := h.lockScheduleForConfig(w, r.Context(), user.ID, id, repos...)
@@ -255,7 +257,7 @@ func (h *Handler) PatchSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer lock.rollback()
-	if len(repos) > 0 && locked.RepoID != cur.RepoID {
+	if explicitRepo && locked.RepoID != cur.RepoID {
 		httpx.Error(w, http.StatusConflict, "the schedule's repository changed; reload and retry")
 		return
 	}
@@ -268,6 +270,7 @@ func (h *Handler) PatchSchedule(w http.ResponseWriter, r *http.Request) {
 		}
 		final, err = qw.UpdateScheduleProviderChoice(r.Context(), store.UpdateScheduleProviderChoiceParams{
 			ID: id, UserID: user.ID, ProviderChoiceMode: provider.mode, ProviderChoiceID: provider.id,
+			Customized: sparseScheduleCustomized(cur, provider),
 		})
 		if err != nil {
 			slog.Error("update schedule provider choice", "error", err)
@@ -320,7 +323,7 @@ func (h *Handler) PatchSchedule(w http.ResponseWriter, r *http.Request) {
 		// CONVERT an issue/sweep/prompt row into one — that would be a create-by-patch the
 		// direct POST path deliberately blocks. So allow the self_improve arm only when the row
 		// is already self_improve (PRD #590 follow-up, item 1).
-		keepRunAt := merged.Timing == "once" && sameScheduleRunAt(cur, merged.RunAt)
+		keepRunAt := req.Provider.Present && merged.Timing == "once" && sameScheduleRunAt(cur, merged.RunAt)
 		m, status, msg := validateScheduleConfig(merged, h.clock(), cur.Target == "self_improve", keepRunAt)
 		if status != 0 {
 			httpx.Error(w, status, msg)
@@ -360,7 +363,7 @@ func (h *Handler) PatchSchedule(w http.ResponseWriter, r *http.Request) {
 		draft := scheduleWithHarness(cur, harnessCols)
 		draft.Target, draft.RepoID, draft.IssueIid = m.Target, repoID, issueIID
 		draft.Model, draft.OverrideSubagentModel = modelColumn(m), overrideSubagentModelColumn(m)
-		checkStored := harness != cur.Harness || req.CredentialOverride.Present || (req.Model != nil && draft.Model != cur.Model) ||
+		checkStored := harness != cur.Harness || req.CredentialOverride.Present || (patch.has("model") && draft.Model != cur.Model) ||
 			(req.OverrideSubagentModel != nil && draft.OverrideSubagentModel != cur.OverrideSubagentModel) || draft.IssueIid != cur.IssueIid
 		provider, ok := h.resolveScheduleProvider(w, r, qw, draft, req, checkStored)
 		if !ok {

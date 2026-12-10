@@ -3,6 +3,7 @@ package schedsvc
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -181,43 +182,71 @@ func TestNamedScheduleUnavailableBeforeCandidatesLiveDB(t *testing.T) {
 }
 
 func TestNamedOnceSweepHoldsAfterPartialThenCompletesLiveDB(t *testing.T) {
-	fx := newOnceRetryFx(t, 3)
-	fx.issues(96, 97, 98)
-	id, key := fx.provider(t, "rotation")
-	added := 0
-	var mutationErr error
-	fx.providerScheduler(func(ctx context.Context) {
-		added++
-		if added == 2 {
-			_, mutationErr = fx.pool.Exec(ctx, `UPDATE user_secrets SET disabled_at=now(),enablement_rev=enablement_rev+1 WHERE id=$1`, key)
-		}
-	})
-	sc := fx.providerChoice(t, "named", id)
-	fx.fire(sc)
-	if mutationErr != nil {
-		t.Fatal(mutationErr)
-	}
-	held := fx.row()
-	fx.wantPending(held)
-	rec := fx.lastFire(held)
-	fx.wantStarted(rec, 96)
-	if len(rec.Skips) != 1 || rec.Skips[0].Reason != string(SkipProviderSourceUnusable) || rec.Skips[0].Detail != "key_disabled" || len(fx.ledger(sc.FireEpoch)) != 1 {
-		t.Fatalf("partial hold = %+v", rec)
-	}
-	fx.setRunStatus(96, "completed")
-	// The second attempt starts with prior progress and still sees a disabled key.
-	fx.fire(held)
-	fx.wantPending(fx.row())
-	fx.wantStarted(fx.lastFire(fx.row()), 96)
-	if _, err := fx.pool.Exec(fx.ctx, `UPDATE user_secrets SET disabled_at=NULL,enablement_rev=enablement_rev+1 WHERE id=$1`, key); err != nil {
-		t.Fatal(err)
-	}
-	fx.providerScheduler(nil)
-	fx.fire(fx.row())
-	done := fx.row()
-	fx.wantStarted(fx.lastFire(done), 96, 97, 98)
-	if done.Status != "fired" || done.NextFireAt.Valid || fx.totalRuns() != 3 || len(fx.ledger(sc.FireEpoch)) != 3 {
-		t.Fatalf("repair did not finish the same fire: status %q ledger %d runs %d", done.Status, len(fx.ledger(sc.FireEpoch)), fx.totalRuns())
+	for _, replaceChoice := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace_provider_%t", replaceChoice), func(t *testing.T) {
+			fx := newOnceRetryFx(t, 3)
+			fx.issues(96, 97, 98)
+			id, key := fx.provider(t, "rotation")
+			added := 0
+			var mutationErr error
+			fx.providerScheduler(func(ctx context.Context) {
+				added++
+				if added == 2 {
+					_, mutationErr = fx.pool.Exec(ctx, `UPDATE user_secrets SET disabled_at=now(),enablement_rev=enablement_rev+1 WHERE id=$1`, key)
+				}
+			})
+			sc := fx.providerChoice(t, "named", id)
+			fx.fire(sc)
+			if mutationErr != nil {
+				t.Fatal(mutationErr)
+			}
+			held := fx.row()
+			fx.wantPending(held)
+			rec := fx.lastFire(held)
+			fx.wantStarted(rec, 96)
+			if len(rec.Skips) != 1 || rec.Skips[0].Reason != string(SkipProviderSourceUnusable) || rec.Skips[0].Detail != "key_disabled" || len(fx.ledger(sc.FireEpoch)) != 1 {
+				t.Fatalf("partial hold = %+v", rec)
+			}
+			fx.setRunStatus(96, "completed")
+			// A second tick observes a usable key at preflight, then loses it
+			// at the fence with a committed start from an earlier attempt.
+			if _, err := fx.pool.Exec(fx.ctx, `UPDATE user_secrets SET disabled_at=NULL,enablement_rev=enablement_rev+1 WHERE id=$1`, key); err != nil {
+				t.Fatal(err)
+			}
+			fx.providerScheduler(func(ctx context.Context) {
+				_, mutationErr = fx.pool.Exec(ctx, `UPDATE user_secrets SET disabled_at=now(),enablement_rev=enablement_rev+1 WHERE id=$1`, key)
+			})
+			fx.fire(held)
+			if mutationErr != nil {
+				t.Fatal(mutationErr)
+			}
+			retryHold := fx.row()
+			fx.wantPending(retryHold)
+			fx.wantStarted(fx.lastFire(retryHold), 96)
+			if fx.totalRuns() != 1 || len(fx.lastFire(retryHold).Skips) != 1 || fx.lastFire(retryHold).Skips[0].Detail != "key_disabled" {
+				t.Fatal("late refusal lost or duplicated earlier admissions")
+			}
+			wantID := id
+			if replaceChoice {
+				wantID, _ = fx.provider(t, "replacement")
+				updated := fx.providerChoice(t, "named", wantID)
+				if updated.FireEpoch != sc.FireEpoch || updated.NextFireAt != sc.NextFireAt {
+					t.Fatal("provider repair changed the pending slot")
+				}
+			} else if _, err := fx.pool.Exec(fx.ctx, `UPDATE user_secrets SET disabled_at=NULL,enablement_rev=enablement_rev+1 WHERE id=$1`, key); err != nil {
+				t.Fatal(err)
+			}
+			fx.providerScheduler(nil)
+			fx.fire(fx.row())
+			fx.assertProviderRun(t, 96, id, true)
+			fx.assertProviderRun(t, 97, wantID, true)
+			fx.assertProviderRun(t, 98, wantID, true)
+			done := fx.row()
+			fx.wantStarted(fx.lastFire(done), 96, 97, 98)
+			if done.Status != "fired" || done.NextFireAt.Valid || fx.totalRuns() != 3 || len(fx.ledger(sc.FireEpoch)) != 3 {
+				t.Fatalf("repair did not finish the same fire: status %q ledger %d runs %d", done.Status, len(fx.ledger(sc.FireEpoch)), fx.totalRuns())
+			}
+		})
 	}
 }
 
@@ -292,5 +321,92 @@ func TestNamedScheduleRunNowRetainsStartsOnLateRefusalLiveDB(t *testing.T) {
 	assertRunNowScheduleUnchanged(t, sc, fx.row())
 	if fx.totalRuns() != 1 || len(fx.ledger(sc.FireEpoch)) != 0 {
 		t.Fatal("Run Now touched the scheduled ledger or created a fallback run")
+	}
+}
+
+func TestOnceProviderScheduleSettlesSpentOccurrenceLiveDB(t *testing.T) {
+	for _, target := range []string{"issue", "sweep"} {
+		t.Run(target, func(t *testing.T) {
+			fx := newOnceRetryFx(t, 1)
+			fx.issues(96)
+			fx.configureProviderSchedule(t, target, false, true)
+			id, key := fx.provider(t, "settle-gateway")
+			fx.providerScheduler(nil)
+			sc := fx.providerChoice(t, "named", id)
+			// Leave the occurrence due after the run committed. The ledger
+			// records that no slot remains, independently of active-run dedup.
+			fx.runs.lostAck[96] = errors.New("admission acknowledgment lost")
+			fx.fire(sc)
+			if fx.totalRuns() != 1 || len(fx.ledger(sc.FireEpoch)) != 1 || fx.row().Status != "active" {
+				t.Fatalf("want committed admission and a due occurrence: status %s, runs %d", fx.row().Status, fx.totalRuns())
+			}
+			fx.setRunStatus(96, "completed")
+			if target == "issue" {
+				fx.providerChoice(t, "vendor_only", uuid.Nil)
+			} else if _, err := fx.pool.Exec(fx.ctx, `UPDATE user_secrets SET disabled_at=now() WHERE id=$1`, key); err != nil {
+				t.Fatal(err)
+			}
+			fx.fire(fx.row())
+			final := fx.row()
+			fx.wantStarted(fx.lastFire(final), 96)
+			if fx.totalRuns() != 1 || final.Status != "fired" || final.NextFireAt.Valid {
+				t.Fatalf("spent occurrence did not settle: status %s, runs %d", final.Status, fx.totalRuns())
+			}
+		})
+	}
+}
+
+func TestNamedScheduleRunNowRetainsStartsOnScheduleEditLiveDB(t *testing.T) {
+	fx := newOnceRetryFx(t, 2)
+	fx.issues(96, 97)
+	id, _ := fx.provider(t, "run-now-edit-gateway")
+	admissions := 0
+	var editErr error
+	fx.providerScheduler(func(ctx context.Context) {
+		admissions++
+		if admissions == 2 {
+			_, editErr = fx.q.UpdateScheduleProviderChoice(ctx, store.UpdateScheduleProviderChoiceParams{ID: fx.id, UserID: fx.user})
+		}
+	})
+	sc := fx.providerChoice(t, "named", id)
+	out, err := fx.sched.RunNow(fx.ctx, sc)
+	if editErr != nil {
+		t.Fatal(editErr)
+	}
+	if err != nil || len(out.Started) != 1 || len(out.Skips) != 1 || out.Skips[0].Reason != SkipScheduleDispatchStale || out.Matched != 2 {
+		t.Fatalf("Run Now after partial start and config edit = %+v, %v", out, err)
+	}
+	assertRunNowScheduleUnchanged(t, sc, fx.row())
+	if fx.totalRuns() != 1 || len(fx.ledger(sc.FireEpoch)) != 0 {
+		t.Fatal("Run Now made a second run or wrote scheduled progress")
+	}
+}
+
+type transientProviderScheduleRuns struct {
+	*onceRetryRuns
+}
+
+func (r transientProviderScheduleRuns) CreateScheduledAutopilotRun(ctx context.Context, user, repo uuid.UUID, iid int64, desc string, wait, rework *bool, model *string, sub bool, cred *workersvc.CredentialOverride, h *workersvc.Harness, p *workersvc.OnceFireProgress, dispatch ...workersvc.ScheduleDispatch) (store.Run, error) {
+	if iid == 97 {
+		return store.Run{}, errors.New("admission database temporarily unavailable")
+	}
+	return r.onceRetryRuns.CreateScheduledAutopilotRun(ctx, user, repo, iid, desc, wait, rework, model, sub, cred, h, p, dispatch...)
+}
+
+func TestNamedRecurringSweepBackfillsAfterTransientAdmissionLiveDB(t *testing.T) {
+	fx := newOnceRetryFx(t, 2)
+	fx.issues(96, 97, 98, 99)
+	fx.configureProviderSchedule(t, "sweep", true, true)
+	id, _ := fx.provider(t, "named-recurring")
+	fx.providerScheduler(nil)
+	fx.sched.runs = transientProviderScheduleRuns{fx.runs}
+	sc := fx.providerChoice(t, "named", id)
+	fx.fire(sc)
+	after := fx.row()
+	rec := fx.lastFire(after)
+	fx.wantStarted(rec, 96, 98)
+	if len(rec.Skips) != 1 || rec.Skips[0].Reason != string(SkipFetchFailed) || fx.totalRuns() != 2 ||
+		!after.NextFireAt.Valid || !after.NextFireAt.Time.After(sc.NextFireAt.Time) {
+		t.Fatalf("partial recurring fire did not advance with its cap: due %v, runs %d, skips %+v", after.NextFireAt, fx.totalRuns(), rec.Skips)
 	}
 }

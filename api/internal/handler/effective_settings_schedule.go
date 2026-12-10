@@ -279,7 +279,7 @@ func (h *Handler) scheduleDraftFromRequest(ctx context.Context, userID uuid.UUID
 			return badDraft(http.StatusBadRequest, "repo_id and the issue number are required to preview an issue provider"), nil
 		}
 		var err error
-		d.provider, err = h.wsvc.PreviewScheduleProviders(ctx, userID, repoID, issueIID, d.pin, value, d.model, parsed != nil, d.overrideSubagent)
+		d.provider, err = h.wsvc.PreviewScheduleProviders(ctx, userID, repoID, issueIID, d.pin, value, d.model, parsed != nil && parsed.Mode != workersvc.CredentialOverrideModeInherit, d.overrideSubagent)
 		if errors.Is(err, workersvc.ErrRepoNotFound) || errors.Is(err, workersvc.ErrIssueNotFound) {
 			return badDraft(http.StatusNotFound, "repo or issue not found"), nil
 		}
@@ -298,6 +298,9 @@ func (h *Handler) scheduleDraftFromRequest(ctx context.Context, userID uuid.UUID
 		effectiveSchedule := store.RunSchedule{UserID: userID, Harness: harnessCol}
 		resolve := h.wsvc.ResolveCredentialOverrideOn
 		if d.provider.VendorOnly {
+			if explicit := d.provider.VendorHarness.Explicit; explicit != nil {
+				effectiveSchedule.Harness = pgtype.Text{String: string(*explicit), Valid: true}
+			}
 			effectiveSchedule.ProviderChoiceMode = pgtype.Text{String: "vendor_only", Valid: true}
 			resolve = h.wsvc.ResolveVendorScheduleCredentialOverrideOn
 		}
@@ -462,7 +465,7 @@ func (h *Handler) scheduleBranch(ctx context.Context, d scheduleDraft, hn worker
 	}
 	var lead workersvc.LeadPrediction
 	if d.provider.Candidates != nil {
-		lead, err = h.wsvc.PredictScheduleProviderLead(ctx, d.userID, hn, d.model)
+		lead, err = h.wsvc.PredictScheduleProviderLead(ctx, d.userID, hn, d.model, d.overrideSubagent)
 	} else {
 		lead, err = h.wsvc.PredictLead(ctx, d.userID, hn, d.model, d.overrideSubagent, false)
 	}
@@ -560,7 +563,11 @@ func (h *Handler) buildScheduleSettingsPreview(ctx context.Context, d scheduleDr
 	// A one-time schedule's tick runs the disabled-credential hold before it fires, so it outranks
 	// any harness refusal. The harness is still reported when it resolves.
 	hold := h.onceDisabledHold(ctx, d)
-	pred, ref, err := h.predictFire(ctx, d, d.pin)
+	pin := d.pin
+	if d.provider.VendorHarness.Explicit != nil {
+		pin = d.provider.VendorHarness.Explicit
+	}
+	pred, ref, err := h.predictFire(ctx, d, pin)
 	if err != nil {
 		return dto, err
 	}

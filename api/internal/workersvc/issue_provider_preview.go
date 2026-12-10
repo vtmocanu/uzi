@@ -25,10 +25,11 @@ type IssueProviderCandidate struct {
 }
 
 type IssueProviderPreview struct {
-	Candidates []IssueProviderCandidate
-	Selected   *IssueProviderCandidate
-	VendorOnly bool
-	Refusal    error
+	Candidates    []IssueProviderCandidate
+	Selected      *IssueProviderCandidate
+	VendorOnly    bool
+	VendorHarness IssueHarnessSelection
+	Refusal       error
 }
 
 // PreviewIssueProviders uses a fresh label snapshot for the authorized issue and includes only
@@ -86,6 +87,9 @@ func (s *Service) previewProviders(ctx context.Context, repoID uuid.UUID, iid in
 		}
 	}
 	out.VendorOnly = choice.vendorOnly()
+	if out.VendorOnly && capture != nil {
+		out.VendorHarness, out.Refusal = ResolveIssueHarness(capture, repo.ForgeProjectID, iid, explicit)
+	}
 	rows, err := q.ListVisibleProviders(ctx, userID)
 	if err != nil {
 		return out, err
@@ -202,12 +206,6 @@ func (s *Service) previewTemplateRefusals(ctx context.Context, userID uuid.UUID,
 	if len(candidates) == 0 {
 		return nil, nil
 	}
-	encoded, err := json.Marshal(candidates)
-	if err != nil {
-		return nil, fmt.Errorf("provider model preview: maps: %w", err)
-	}
-	// Match the Unicode whitespace trimmed by strings.TrimSpace in modelMapped.
-	const whitespace = " \t\n\v\f\r\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 	// The check covers the entire roster in one statement. Limit its database
 	// time without accepting a partial result or loading a page into Go.
 	if s.txBeginner == nil {
@@ -230,7 +228,17 @@ func (s *Service) previewTemplateRefusals(ctx context.Context, userID uuid.UUID,
 	if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = '2s'"); err != nil {
 		return nil, fmt.Errorf("provider model preview: deadline: %w", err)
 	}
-	checks, err := store.New(tx).CheckPreviewProviderTemplates(ctx, store.CheckPreviewProviderTemplatesParams{
+	return readProviderTemplateRefusals(ctx, store.New(tx), userID, candidates)
+}
+
+func readProviderTemplateRefusals(ctx context.Context, q *store.Queries, userID uuid.UUID, candidates []previewProviderMap) (map[uuid.UUID]error, error) {
+	encoded, err := json.Marshal(candidates)
+	if err != nil {
+		return nil, fmt.Errorf("provider model preview: maps: %w", err)
+	}
+	// Match the Unicode whitespace trimmed by strings.TrimSpace in modelMapped.
+	const whitespace = " \t\n\v\f\r\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+	checks, err := q.CheckPreviewProviderTemplates(ctx, store.CheckPreviewProviderTemplatesParams{
 		UserID: pgconv.UUID(userID), Aliases: providers.ModelAliases, Candidates: encoded, Whitespace: whitespace,
 	})
 	if err != nil {

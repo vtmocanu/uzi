@@ -1430,6 +1430,44 @@ func (q *Queries) ListRunProviderNames(ctx context.Context, runIds []uuid.UUID) 
 	return items, nil
 }
 
+const listScheduleProviderNames = `-- name: ListScheduleProviderNames :many
+SELECT p.id, p.name
+FROM model_providers p
+WHERE p.id = ANY($1::uuid[]) AND p.credential_mode IS DISTINCT FROM 'operator_key'
+  AND (p.owner_user_id = $2::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+`
+
+type ListScheduleProviderNamesParams struct {
+	ProviderIds []uuid.UUID `json:"provider_ids"`
+	UserID      uuid.UUID   `json:"user_id"`
+}
+
+type ListScheduleProviderNamesRow struct {
+	ID   uuid.UUID `json:"id"`
+	Name string    `json:"name"`
+}
+
+// Resolve only names for saved, caller-visible personal-key definitions.
+func (q *Queries) ListScheduleProviderNames(ctx context.Context, arg ListScheduleProviderNamesParams) ([]ListScheduleProviderNamesRow, error) {
+	rows, err := q.db.Query(ctx, listScheduleProviderNames, arg.ProviderIds, arg.UserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListScheduleProviderNamesRow{}
+	for rows.Next() {
+		var i ListScheduleProviderNamesRow
+		if err := rows.Scan(&i.ID, &i.Name); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSharedModelProvidersAdmin = `-- name: ListSharedModelProvidersAdmin :many
 SELECT p.id, p.name, p.engine, p.current_revision, p.retired_at, p.created_at,
        p.credential_mode, p.operator_all_users,

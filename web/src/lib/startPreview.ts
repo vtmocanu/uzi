@@ -39,6 +39,12 @@ export const REFUSAL_LABELS: Record<Refusal, string> = {
   provider_destination_not_allowed: "The model provider destination is not allowed",
   credential_override_provider_source: "A token choice does not apply to this model provider",
   provider_not_granted: "The model provider is no longer shared with you",
+  provider_not_found: "The chosen provider was not found",
+  provider_ambiguous: "More than one provider uses that name. Choose its ID.",
+  provider_mode_unsupported: "An organization-funded provider can only be selected as the account source",
+  provider_harness_conflict: "The chosen provider uses a different harness",
+  harness_label_invalid: "The issue has invalid or conflicting harness labels",
+  harness_label_conflict: "The issue harness label conflicts with this choice",
 };
 
 type RefusalDetail = StartPreview["refusal_detail"];
@@ -48,6 +54,13 @@ type RefusalDetail = StartPreview["refusal_detail"];
 // details refine reasons the label already names.
 const REFUSAL_DETAIL_LABELS: Partial<Record<NonNullable<RefusalDetail>, string>> = {
   not_granted: "The model provider is not shared with you",
+  provider_missing: "The chosen provider is unavailable",
+  retired: "The chosen provider has been retired",
+  base_url_not_allowed: "The chosen provider destination is outside the operator allowlist",
+  key_missing: "The chosen provider needs a key",
+  key_disabled: "The chosen provider key is disabled",
+  provider_invalid: "The chosen provider configuration is invalid",
+  binding_changed: "The provider changed during validation. Try again.",
 };
 
 export function refusalDetailLabel(detail: RefusalDetail | undefined): string | undefined {

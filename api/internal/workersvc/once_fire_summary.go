@@ -12,7 +12,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// Issue #4512 (ADR-4007 T3a), summary writes. Every once-sweep summary (the partial write, the
+// Issue #4512 (ADR-4007 T3a), summary writes. Every one-time issue or sweep summary (the partial write, the
 // held write and the completing advance) goes through WriteOnceFireSummary: one short
 // transaction, no forge I/O, that takes the SAME schedule row lock an admission holds from its
 // step 7 to its commit, so the ledger it composes from is complete for every admission that
@@ -55,7 +55,7 @@ type OnceFireWrite struct {
 }
 
 // OnceFireSummaryResult reports what WriteOnceFireSummary did. Stale: the schedule is gone, no
-// longer an active once sweep, or its occurrence moved on (nothing was written; the caller must
+// longer an active one-time issue or sweep, or its occurrence moved on (nothing was written; the caller must
 // not notify or advance). Wrote: a row was updated.
 type OnceFireSummaryResult struct {
 	Stale bool
@@ -95,7 +95,7 @@ func (s *Service) WriteOnceFireSummary(ctx context.Context, scheduleID, userID u
 		}
 		return OnceFireSummaryResult{}, err
 	}
-	if sched.Timing != "once" || sched.Target != "sweep" || sched.Status != "active" || sched.FireEpoch != fireEpoch {
+	if sched.Timing != "once" || (sched.Target != "sweep" && sched.Target != "issue") || sched.Status != "active" || sched.FireEpoch != fireEpoch {
 		return OnceFireSummaryResult{Stale: true}, nil
 	}
 	if len(observed) > 0 && !ScheduleDispatchMatches(observed[0], sched, true) {

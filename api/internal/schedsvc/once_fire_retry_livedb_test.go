@@ -485,9 +485,9 @@ func TestOnceFireRetry_E_RearmIsNewOccurrenceStaleWriterRefusedLiveDB(t *testing
 		if stale.Status != "active" || stale.LastFiredAt.Valid || string(stale.LastFire) != string(before.LastFire) || fx.totalRuns() != 1 {
 			t.Fatalf("stale fire changed the new occurrence: status=%q last_fire=%s runs=%d", stale.Status, stale.LastFire, fx.totalRuns())
 		}
-		fx.sched.writeOnceSweepSummary(fx.ctx, old, FireOutcome{Matched: 1, Skips: []Skip{{Reason: SkipCredentialDisabled}}}, onceSummaryComplete)
-		fx.sched.writeOnceSweepSummary(fx.ctx, old, FireOutcome{Matched: 1, Skips: []Skip{{Reason: SkipCredentialDisabled}}}, onceSummaryHeld)
-		fx.sched.writeOnceSweepSummary(fx.ctx, old, FireOutcome{Matched: 1, Skips: []Skip{{Reason: SkipConsumerGateBusy}}}, onceSummaryPartial)
+		fx.sched.writeOnceSummary(fx.ctx, old, FireOutcome{Matched: 1, Skips: []Skip{{Reason: SkipCredentialDisabled}}}, onceSummaryComplete)
+		fx.sched.writeOnceSummary(fx.ctx, old, FireOutcome{Matched: 1, Skips: []Skip{{Reason: SkipCredentialDisabled}}}, onceSummaryHeld)
+		fx.sched.writeOnceSummary(fx.ctx, old, FireOutcome{Matched: 1, Skips: []Skip{{Reason: SkipConsumerGateBusy}}}, onceSummaryPartial)
 		if again := fx.row(); again.Status != "active" || again.LastFiredAt.Valid || string(again.LastFire) != string(before.LastFire) {
 			t.Fatalf("a stale summary writer changed the row: status=%q last_fire=%s", again.Status, again.LastFire)
 		}
@@ -630,11 +630,11 @@ func TestOnceFireRetry_N_StaleViewWriterKeepsLedgerStartsLiveDB(t *testing.T) {
 	fx.fire(snap) // 96 and 97 start, 98 busy: partial summary lists both
 	staleView := FireOutcome{Matched: 2, Started: []Started{{IssueIID: ptrI64(96), RunID: uuid.New(), Title: "candidate"}}, Skips: []Skip{{IssueIID: ptrI64(98), Reason: SkipConsumerGateBusy}}}
 	for _, mode := range []onceSummaryMode{onceSummaryPartial, onceSummaryHeld} {
-		fx.sched.writeOnceSweepSummary(fx.ctx, snap, staleView, mode)
+		fx.sched.writeOnceSummary(fx.ctx, snap, staleView, mode)
 		fx.wantStarted(fx.lastFire(fx.row()), 96, 97)
 	}
 	// The completion likewise: it lists 96 and 97 (with their ledger run ids), not the stale view.
-	fx.sched.writeOnceSweepSummary(fx.ctx, snap, staleView, onceSummaryComplete)
+	fx.sched.writeOnceSummary(fx.ctx, snap, staleView, onceSummaryComplete)
 	done := fx.row()
 	fx.wantFired(done)
 	fx.wantStarted(fx.lastFire(done), 96, 97)

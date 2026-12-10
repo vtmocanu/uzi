@@ -93,6 +93,17 @@ func TestScheduleProviderPickerLiveDB(t *testing.T) {
 	if err != nil || out.Selected != nil || len(out.Candidates) != 0 || !errors.Is(out.Refusal, ErrHarnessLabelConflict) {
 		t.Fatalf("fixed issue picker uses fresh forge labels: %+v, %v", out, err)
 	}
+	vendor := "none"
+	out, err = fx.svc.PreviewScheduleProviders(ctx, fx.userID, fx.repoID, fx.iid, nil, &vendor, &model, false, true)
+	if err != nil || !out.VendorOnly || out.Refusal != nil || out.VendorHarness.Explicit == nil ||
+		*out.VendorHarness.Explicit != HarnessCodex || !out.VendorHarness.LabelSelected {
+		t.Fatalf("vendor-only prediction ignored the fresh label: %+v, %v", out, err)
+	}
+	claude := HarnessClaude
+	out, err = fx.svc.PreviewScheduleProviders(ctx, fx.userID, fx.repoID, fx.iid, &claude, &vendor, &model, false, true)
+	if err != nil || !errors.Is(out.Refusal, ErrHarnessLabelConflict) {
+		t.Fatalf("vendor-only prediction ignored the label/pin conflict: %+v, %v", out, err)
+	}
 }
 
 func TestVendorScheduleCredentialsLiveDB(t *testing.T) {

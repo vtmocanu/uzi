@@ -44,9 +44,9 @@ func lastWritten(t *testing.T, raw []byte) lastFireRecord {
 	return rec
 }
 
-// The discriminator: only a scheduled tick on a one-time sweep loads progress and passes a
-// progress context; RunNow, recurring sweeps and the issue target never do.
-func TestOnceFireRetry_ProgressOnlyForScheduledOnceSweep(t *testing.T) {
+// Scheduled one-time issue and sweep fires record admissions. Run Now and
+// recurring fires do not reserve slots in the occurrence ledger.
+func TestOnceFireRetry_ProgressOnlyForScheduledOnce(t *testing.T) {
 	t.Run("scheduled once sweep threads the claimed epoch, identity and cap", func(t *testing.T) {
 		h := newHarness()
 		h.st.sweepRows = sweepRows(96, 97)
@@ -86,13 +86,13 @@ func TestOnceFireRetry_ProgressOnlyForScheduledOnceSweep(t *testing.T) {
 			t.Fatalf("recurring advance epoch = %d", h.st.writeEpochs[0])
 		}
 	})
-	t.Run("once issue target advances through the guarded once advance", func(t *testing.T) {
+	t.Run("one-time issue records a single ledger slot", func(t *testing.T) {
 		h := newHarness()
 		s := h.issueSchedule()
 		s.Timing, s.CronExpr, s.FireEpoch = "once", pgtype.Text{}, 5
 		h.st.due = []store.RunSchedule{s}
 		h.sched.Boot(context.Background())
-		if len(h.runs.progressSeen) != 0 || h.runs.summaryCalls != 0 || len(h.st.advanceCalls) != 1 || h.st.advanceCalls[0].Status != "fired" || h.st.writeEpochs[0] != 5 {
+		if len(h.runs.progressSeen) != 1 || h.runs.summaryCalls != 1 || len(h.st.advanceCalls) != 1 || h.st.advanceCalls[0].Status != "fired" || h.st.writeEpochs[0] != 5 {
 			t.Fatalf("once issue fire: progress=%d summary=%d advances=%+v epochs=%v", len(h.runs.progressSeen), h.runs.summaryCalls, h.st.advanceCalls, h.st.writeEpochs)
 		}
 	})

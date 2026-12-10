@@ -69,6 +69,15 @@ func (h *Handler) lockScheduleForConfig(w http.ResponseWriter, ctx context.Conte
 		return nil, store.RunSchedule{}, false
 	}
 	lock := &scheduleConfigLock{tx: tx, q: h.q.WithTx(tx)}
+	// Token deletion locks the secret first and can cascade to its schedules.
+	// Take the shared owner mutation fence before locking repos or schedules
+	// that might be updated or copied with the stored credential foreign key.
+	if err := store.LockSecretMutationShared(ctx, tx, userID); err != nil {
+		lock.rollback()
+		slog.Error("lock schedule for config: credential fence", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal error")
+		return nil, store.RunSchedule{}, false
+	}
 	slices.SortFunc(repos, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
 	for _, repoID := range slices.Compact(repos) {
 		if _, err := lock.q.GetRepoForUser(ctx, store.GetRepoForUserParams{ID: repoID, UserID: userID}); err != nil {

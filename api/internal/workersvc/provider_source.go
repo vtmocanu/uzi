@@ -643,7 +643,7 @@ func checkProviderLeadModels(ctx context.Context, q *store.Queries, run store.Ru
 	}
 	// The worker only overrides subagents when the phase has a lead model.
 	// An implementation model also supplies planning's fallback when unset.
-	return run.Kind != runkind.Chat && !(run.OverrideSubagentModel && lead != ""), nil
+	return run.Kind != runkind.Chat && (!run.OverrideSubagentModel || lead == ""), nil
 }
 
 func checkProviderTemplateModels(ctx context.Context, q *store.Queries, run store.Run, src providerSource) error {

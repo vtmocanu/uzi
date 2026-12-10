@@ -13,8 +13,8 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// Issue #4512 (ADR-4007 T3a): durable per-fire progress for one-time sweeps. A scheduled
-// once-sweep fire passes an OnceFireProgress to CreateScheduledRun / CreateScheduledAutopilotRun,
+// Issue #4512 (ADR-4007 T3a): durable progress for one-time fires. A scheduled
+// issue or sweep passes OnceFireProgress to CreateScheduledRun or CreateScheduledAutopilotRun,
 // and the run, the fire header and the ledger row commit in the SAME transaction.
 
 var (
@@ -37,9 +37,8 @@ var (
 // it is a lost race for the same issue, not an active-run conflict.
 const onceFireRunsPkey = "schedule_once_fire_runs_pkey"
 
-// OnceFireProgress is the scheduler's per-admission context for a scheduled one-time sweep
-// fire. Nil (every other caller: RunNow, recurring sweeps, the issue target) is exactly
-// today's behaviour.
+// OnceFireProgress carries a scheduled one-time admission's occurrence and candidate.
+// Run Now and recurring schedules leave it nil.
 type OnceFireProgress struct {
 	ScheduleID uuid.UUID
 	UserID     uuid.UUID
@@ -120,7 +119,7 @@ func (d ScheduleDispatch) checkArgs(userID, repoID uuid.UUID, iid int64, p *Once
 	default:
 		return ErrOnceFireIdentity
 	}
-	if p != nil && (!d.Tick || s.Target != "sweep" || s.Timing != "once" || p.ScheduleID != s.ID || p.FireEpoch != s.FireEpoch) {
+	if p != nil && (!d.Tick || s.Timing != "once" || p.ScheduleID != s.ID || p.FireEpoch != s.FireEpoch) {
 		return ErrOnceFireIdentity
 	}
 	return nil
@@ -158,7 +157,8 @@ func lockScheduleForAdmission(ctx context.Context, q *store.Queries, scheduleID,
 // admitOnceFire applies the existing ledger identity and cap checks after the
 // schedule row has been locked and its dispatch snapshot checked.
 func admitOnceFire(ctx context.Context, q *store.Queries, p *OnceFireProgress, sched store.RunSchedule, repoID uuid.UUID) error {
-	if sched.Timing != "once" || sched.Target != "sweep" || sched.Status != "active" || sched.FireEpoch != p.FireEpoch {
+	if sched.Timing != "once" || sched.Status != "active" || sched.FireEpoch != p.FireEpoch ||
+		(sched.Target != "sweep" && (sched.Target != "issue" || !sched.IssueIid.Valid || sched.IssueIid.Int64 != p.IssueIID)) {
 		return ErrOnceFireStale
 	}
 	if sched.RepoID != repoID {

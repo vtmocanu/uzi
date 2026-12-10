@@ -757,3 +757,21 @@ func defaultEditableDiverges(job schedtmpl.DefaultJob, cron, tz string, model pg
 	}
 	return false
 }
+
+// sparseScheduleCustomized compares the catalog baseline while preserving all
+// other columns of a provider-only edit.
+func sparseScheduleCustomized(s store.RunSchedule, provider scheduleProviderColumns) bool {
+	if s.Origin != "default" {
+		return s.Customized
+	}
+	if provider.mode.Valid || s.Harness.Valid || s.CredentialOverrideMode.Valid || s.OverrideSubagentModel ||
+		s.Guidance.Valid || len(ciWorkflowsFromColumn(s.CiWorkflows)) > 0 || len(ciArtifactsFromColumn(s.CiArtifacts)) > 0 {
+		return true
+	}
+	job, ok := schedtmpl.BySlug(s.CatalogSlug.String)
+	if !ok {
+		return s.Customized
+	}
+	return defaultEditableDiverges(job, s.CronExpr.String, s.Timezone, s.Model, s.AutoApprove, s.WaitOnLimit, s.MrReworkEnabled,
+		s.MaxIssues, s.OutputMode, s.RemoveLabelOnDispatch, s.CapacityLimit, s.CapacityRoomNeeded)
+}

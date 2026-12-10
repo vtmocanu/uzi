@@ -394,10 +394,13 @@ type EffectiveRefusal =
   | "credential_override_harness_unsupported" | "credential_override_invalid"
   | "model_incompatible_with_harness" | "provider_source_unusable"
   | "provider_lane_unsupported" | "provider_model_unmapped" | "provider_binding_stale"
-  | "provider_destination_not_allowed" | "credential_override_provider_source" | "provider_not_granted";
+  | "provider_destination_not_allowed" | "credential_override_provider_source" | "provider_not_granted"
+  | "provider_not_found" | "provider_ambiguous" | "provider_mode_unsupported" | "provider_harness_conflict"
+  | "harness_label_invalid" | "harness_label_conflict";
 /** PRD #4540 R7: `not_granted` comes with `provider_source_unusable` when the selected
  *  organization-funded provider is no longer shared with the caller. */
-type EffectiveRefusalDetail = "credential_disabled" | "codex_pool_unavailable" | "not_granted";
+type EffectiveRefusalDetail = "credential_disabled" | "codex_pool_unavailable" | "not_granted"
+  | "provider_missing" | "retired" | "base_url_not_allowed" | "key_missing" | "key_disabled" | "provider_invalid" | "binding_changed";
 type EffectiveModelSetting = "worker_model" | "planning_model" | "judge_model" | "summary_model" | "task_review_model" | "cross_check_plan" | "cross_check_code";
 type EffectiveEffortSetting = "worker_effort" | "planning_effort" | "task_review_effort" | "cross_check_plan" | "cross_check_code";
 
@@ -565,6 +568,9 @@ type ScheduleRefusal =
  *  `target` is required; with it, supplied fields replace the stored ones. `harness`, `model` and
  *  `credential_override` distinguish omitted (as stored) from null (clear). */
 export interface ScheduleSettingsPreviewRequest {
+  provider?: string | null;
+  repo_id?: string;
+  issue_iid?: number;
   schedule_id?: string;
   target?: string;
   harness?: string | null;
@@ -611,6 +617,8 @@ export interface ScheduleAlternative {
  *  save-step failure, a failure before the harness is decided, a fire-rule refusal on a known
  *  harness, or when every alternative is refused for the same reason. */
 export interface ScheduleSettingsPreview {
+  provider_candidates?: StartPreviewProvider[];
+  provider?: StartPreviewProvider;
   version: number;
   harness: HarnessValue | null;
   refusal: ScheduleRefusal | null;
@@ -3026,6 +3034,7 @@ export type ScheduleSkipReason =
   | "provider_binding_stale"
   | "provider_destination_not_allowed"
   | "provider_not_granted"
+  | "schedule_dispatch_stale"
   | "credential_override_provider_source"
   | "ci_green"
   | "ci_already_handled"
@@ -3055,6 +3064,7 @@ export interface LastFireStarted {
 // One candidate a persisted fire considered but started nothing for, with its typed
 // reason (never free text).
 export interface LastFireSkip {
+  detail?: string;
   issue_iid: number | null;
   title: string;
   reason: ScheduleSkipReason;
@@ -3121,6 +3131,9 @@ export interface CIEpisodePage {
 }
 
 export interface Schedule {
+  /** A saved UUID or "none". Omitted means account inheritance. */
+  provider?: string;
+  provider_name?: string;
   ci_artifacts?: string[];
   ci_workflows?: string[];
   ci_episodes?: CIEpisodePage;
@@ -3308,6 +3321,8 @@ export interface ScheduleCatalog {
 // wait_on_limit=true, enabled=true). On PATCH a field present is applied and an
 // absent one is left unchanged, so a per-row enable toggle sends just { enabled }.
 export interface ScheduleInput {
+  /** A name or ID, "none" for vendor credentials, or null to restore inheritance. */
+  provider?: string | null;
   // Omitted preserves PATCH selectors; null or [] fetches no artifacts.
   ci_artifacts?: string[] | null;
   // Omitted preserves PATCH selectors; null or [] watches all workflows.
