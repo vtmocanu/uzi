@@ -374,6 +374,7 @@ export function ScheduleModal({
   // below (modelWarning) mirroring the server's ValidateModel reject.
   const [model, setModel] = useState<string>(editing?.model ?? "");
   const modelWarning = modelFieldWarning(model);
+  const modelPin = model.trim() || null;
   // PRD #1247 M6/M7: per-schedule Anthropic credential override. Seeded from the stored
   // read-side override ({mode,label}); a pinned label is resolved to an id once the token
   // list loads. `credentialTouched` gates the omit-vs-send decision: an UNTOUCHED picker
@@ -785,7 +786,7 @@ export function ScheduleModal({
     remove_label_on_dispatch: removalPatch(),
     capacity_limit: capacityOn ? capacityLimit : null,
     capacity_room_needed: capacityOn ? capacityRoom : null,
-    model: model.trim() === "" ? null : model,
+    model: modelPin,
     // PRD #929 M1: output mode on the prompt target only; explicit null clears to the
     // catalog default. Omitted (undefined) on non-prompt so the server never sees a stray field.
     output_mode:
@@ -849,7 +850,7 @@ export function ScheduleModal({
     mr_rework_enabled: mrRework,
     // Model override on EVERY target (all-targets field, unlike guidance); an empty
     // control sends explicit null to clear-to-inherit (replace-semantics).
-    model: model.trim() === "" ? null : model,
+    model: modelPin,
     // PRD #929 M1: output mode on the prompt target only; explicit null clears to the
     // catalog default. Omitted (undefined) on non-prompt so the server never sees a stray field.
     output_mode:

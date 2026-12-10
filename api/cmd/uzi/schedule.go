@@ -448,7 +448,7 @@ func newScheduleEditCmd(env Env, gf *globalFlags) *cobra.Command {
 				if req.Provider.Present {
 					provider = " · provider " + uzicli.CellText(scheduleProviderCell(updated))
 				}
-				p.Printf("updated %s · %s · next %s%s\n", updated.ID, scheduleWhen(updated), scheduleNext(updated, time.Now()), provider)
+				p.Printf("updated %s · %s · next %s%s\n", uzicli.CellText(updated.ID), uzicli.CellText(scheduleWhen(updated)), scheduleNext(updated, time.Now()), provider)
 			}
 			return nil
 		},

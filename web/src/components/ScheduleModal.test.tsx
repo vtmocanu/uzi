@@ -520,6 +520,16 @@ describe("schedule providers", () => {
     await waitFor(() => expect(mockApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(saved.id, { provider: "none" }));
   });
 
+  it("keeps a provider edit sparse when the model differs only by outer whitespace", async () => {
+    const saved = schedFixture({ target: "issue", issue_iid: 142, model: "claude-custom" });
+    mockApi.updateSchedule.mockResolvedValue(saved);
+    openEdit(saved);
+    fireEvent.change(screen.getByLabelText("Custom model ID"), { target: { value: "claude-custom " } });
+    chooseProvider("none");
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(mockApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(saved.id, { provider: "none" }));
+  });
+
   it("distinguishes providers with the same displayed name and engine", async () => {
     const duplicate = { ...gateway, id: alternate.id, name: "Team\u202e Gateway" };
     mockApi.previewScheduleSettings.mockResolvedValue({ ...preview, provider_candidates: [gateway, duplicate] });

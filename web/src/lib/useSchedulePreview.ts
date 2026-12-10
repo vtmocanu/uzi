@@ -66,23 +66,32 @@ export function useSchedulePreview(
       }
     };
     const loadPreviews = async () => {
-      const requests = [req, ...repoIds.map((repo_id) => ({ ...req, repo_id }))];
-      const results: (ScheduleSettingsPreview | null)[] = [];
-      // Check each repo once. A failed request makes the roster unknown but still lets
-      // the other requests finish. A superseded draft stops before dispatching more work.
-      for (let start = 0; start < requests.length && isCurrent(); start += PREVIEW_BATCH_SIZE) {
-        const batch = requests.slice(start, start + PREVIEW_BATCH_SIZE);
-        results.push(...await Promise.all(batch.map(fetchPreview)));
-      }
       if (!isCurrent()) return;
-
-      const [preview = null, ...others] = results;
-      const rosters = others.map((result) => result?.provider_candidates);
-      const providerCandidates = rosters.every((roster) => roster !== undefined)
-        ? preview?.provider_candidates?.filter((candidate) =>
-          rosters.every((roster) => roster?.some(({ id }) => id === candidate.id)))
-        : undefined;
-      setPublished({ key, preview, providerCandidates });
+      const fetchRepos = (ids: string[]) => ids.map((repo_id) => fetchPreview({ ...req, repo_id }));
+      const [preview, ...others] = await Promise.all([
+        fetchPreview(req),
+        ...fetchRepos(repoIds.slice(0, PREVIEW_BATCH_SIZE - 1)),
+      ]);
+      let providerCandidates = preview?.provider_candidates;
+      const intersect = (results: (ScheduleSettingsPreview | null)[]) => {
+        for (const result of results) {
+          if (!result?.provider_candidates) {
+            providerCandidates = undefined;
+            return;
+          }
+          const eligible = new Set(result.provider_candidates.map(({ id }) => id));
+          providerCandidates = providerCandidates?.filter(({ id }) => eligible.has(id));
+        }
+      };
+      intersect(others);
+      // Keep only the intersection as each batch finishes. No further requests can
+      // recover a missing result or add an option to an empty intersection.
+      for (let start = PREVIEW_BATCH_SIZE - 1;
+        start < repoIds.length && isCurrent() && providerCandidates?.length;
+        start += PREVIEW_BATCH_SIZE) {
+        intersect(await Promise.all(fetchRepos(repoIds.slice(start, start + PREVIEW_BATCH_SIZE))));
+      }
+      if (isCurrent()) setPublished({ key, preview, providerCandidates });
     };
     const timer = setTimeout(() => { void loadPreviews(); }, debounceMs);
     return () => {

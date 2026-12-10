@@ -182,14 +182,14 @@ func TestScheduleProviderEditPrintsOneLine(t *testing.T) {
 		case http.MethodGet:
 			_, _ = io.WriteString(w, `{"id":"s1","origin":"user","target":"sweep","timing":"recurring"}`)
 		case http.MethodPatch:
-			_, _ = fmt.Fprintf(w, `{"id":"s1","provider":%q,"provider_name":"Team\nGateway"}`, selectionProviderID)
+			_, _ = fmt.Fprintf(w, `{"id":"s1","timing":"recurring","cron_expr":"0\n4 * * *","provider":%q,"provider_name":"Team\nGateway"}`, selectionProviderID)
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL)
 			http.NotFound(w, r)
 		}
 	})
 	out, stderr, code := runCLI(t, env, "schedule", "edit", "s1", "--provider", selectionProviderID)
-	if code != 0 || !strings.Contains(out, "Team Gateway") || strings.Count(out, "\n") != 1 {
+	if code != 0 || !strings.Contains(out, "Team Gateway") || !strings.Contains(out, "0 4 * * *") || strings.Count(out, "\n") != 1 {
 		t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out, stderr)
 	}
 }

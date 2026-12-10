@@ -230,7 +230,7 @@ describe("schedulePreviewRequest", () => {
 
   it("an edit carries schedule_id", () => {
     const r = schedulePreviewRequest({ ...draft, scheduleId: "s1", model: " opus ", overrideSubagentModel: true });
-    expect(r).toEqual({ target: "sweep", schedule_id: "s1", model: " opus ", override_subagent_model: true });
+    expect(r).toEqual({ target: "sweep", schedule_id: "s1", model: "opus", override_subagent_model: true });
     expect("harness" in r).toBe(false);
     expect("credential_override" in r).toBe(false);
   });

@@ -260,7 +260,7 @@ export function RunOptionsDialog({
                 ))}
                 {chosen && !candidates?.some((provider) => provider.id === chosen.id) && (
                   <option value={chosen.id} disabled>
-                    {sanitizeLabel(chosen.name)} · {selected?.status === "loading" ? "checking…" : "unavailable"}
+                    {sanitizeLabel(chosen.name)} · {(debouncing || selected?.status === "loading") ? "checking…" : "unavailable"}
                   </option>
                 )}
               </Select>

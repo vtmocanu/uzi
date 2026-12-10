@@ -135,6 +135,21 @@ describe("useSchedulePreview", () => {
     expect(result.current.providerCandidates).toEqual([shared]);
   });
 
+  it("stops scheduling preview batches when no candidate could match every repo", async () => {
+    const shared = { id: "shared", name: "Shared Gateway", engine: "codex" };
+    previewScheduleSettings.mockImplementation(async ({ repo_id }) => ({
+      ...respA, provider_candidates: repo_id === "repo-b" ? [] : [shared],
+    }));
+    const { result } = setup({
+      req: { ...reqA, repo_id: "repo-a" },
+      otherRepoIds: ["repo-b", "repo-c", "repo-d", "repo-e"],
+    });
+    await flush();
+    expect(result.current.status).toBe("ready");
+    expect(result.current.providerCandidates).toEqual([]);
+    expect(previewScheduleSettings.mock.calls.map(([req]) => req.repo_id)).toEqual(["repo-a", "repo-b", "repo-c"]);
+  });
+
   it("aborts a superseded batch and stops dispatching its queued repos", async () => {
     const previous = deferred<ScheduleSettingsPreview>();
     const latest = deferred<ScheduleSettingsPreview>();

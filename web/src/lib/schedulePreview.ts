@@ -72,7 +72,7 @@ export function schedulePreviewRequest(draft: SchedulePreviewDraft): ScheduleSet
   if (draft.credentialPatch !== undefined && draft.target !== "self_improve") {
     req.credential_override = draft.credentialPatch;
   }
-  req.model = draft.model.trim() === "" ? null : draft.model;
+  req.model = draft.model.trim() || null;
   req.override_subagent_model = draft.overrideSubagentModel;
   return req;
 }
