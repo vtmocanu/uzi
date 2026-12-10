@@ -1605,6 +1605,35 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         declined(r, 3);
       });
 
+      // Mutation A3: owner entries keyed by body alone. Two owner inputs with the same text are two instructions (the
+      // lost transcript carried both), so a later one riding the refused turn does not stand in for the earlier one.
+      it("A3: an earlier owner follow-up whose text equals a different owner follow-up riding the refused turn fails closed", async () => {
+        let pulls = 0;
+        const r = await driveWith({
+          before: [work()],
+          ctx: {
+            config: { max_iterations: 5 },
+            pullFollowUps: () => (pulls++ === 0 ? [{ id: 1, body: "SAME-OWNER-TOKEN" }] : pulls === 2 ? [{ id: 2, body: "SAME-OWNER-TOKEN" }] : []),
+          },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.match(r.prompts[1]!, /SAME-OWNER-TOKEN/, "the earlier turn delivered id 1");
+        assert.match(r.prompts[2]!, /SAME-OWNER-TOKEN/, "the refused turn carries id 2 with the same text");
+        declined(r, 3);
+      });
+
+      it("C2: the same owner follow-up riding the earlier turn and the refused turn again does not block the restart", async () => {
+        const r = await driveWith({
+          plan: `# Plan\n${PLAN_TOKEN}`,
+          before: [work()],
+          ctx: { config: { max_iterations: 5 }, pullFollowUps: () => [{ id: 1, body: "OWNER-TOKEN-SAME" }] },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.strictEqual(r.outcome, undefined, String(r.outcome));
+        assert.strictEqual(r.turns.length, 4);
+        assert.match(r.prompts[3]!, new RegExp(PLAN_TOKEN));
+        assert.match(r.prompts[3]!, /OWNER-TOKEN-SAME/);
+        assert.strictEqual(refusal(r.emits).length, 1);
+      });
+
       it("C2: a text that rides both the earlier turn and the refused turn again does not block the restart", async () => {
         const r = await driveWith({
           plan: `# Plan\n${PLAN_TOKEN}`,

@@ -3989,7 +3989,7 @@ export class SdkExecutor implements Executor {
           followUp ? deliveredEntry("followUp", followUp) : undefined,
           reworkForTurn?.text ? deliveredEntry("rework", reworkForTurn.text) : undefined,
           safetySteer ? deliveredEntry("steer", safetySteer) : undefined,
-          ...(ownerRides?.map((f) => deliveredEntry("owner", f.body)) ?? []),
+          ...(ownerRides?.map((f) => deliveredEntry("owner", String(f.id), f.body)) ?? []),
         ];
         // Issue #5065: the interrupted-calls note this turn's hook appended (set at dispatch, read by the rebuild).
         let turnInterruptedNote = "";
