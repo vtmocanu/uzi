@@ -935,13 +935,29 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
     /** Plan turn, then the switch trips the first implement turn (reportIteration), the hook applies, and
      *  `restart` scripts the turn the restart runs; `after` scripts the turns that follow it. */
     async function drive(restart: Script, ...after: Script[]) {
-      const { queryFn, turns, prompts } = recordingWithPrompts([[initFrame("sess-1"), submitPlan("# Plan"), resultSuccess()], restart, ...after]);
+      return driveWith({}, restart, ...after);
+    }
+
+    /** Issue #5065: `drive` with ctx overrides, a chosen plan text, and `before` turns that run, without the
+     *  switch, ahead of the tripped one (the switch then trips at implement iteration `before.length + 1`).
+     *  The run's own plan turn born the session ("sess-1"), and the runner read an empty owner history. */
+    async function driveWith(
+      opts: { ctx?: Partial<RunContext>; plan?: string; before?: Script[] },
+      restart: Script,
+      ...after: Script[]
+    ) {
+      const before = opts.before ?? [];
+      const { queryFn, turns, prompts } = recordingWithPrompts([
+        [initFrame("sess-1"), submitPlan(opts.plan ?? "# Plan"), resultSuccess()], ...before, restart, ...after,
+      ]);
       const cancel = new AbortController();
       const hook = applying();
       const { ctx, emits } = makeCtx({
         ...hook.overrides,
+        ownerHistoryEmpty: true,
         signal: cancel.signal,
-        reportIteration: async (n) => { if (n === 1) cancel.abort(new CredentialSwitchSignal()); return undefined; },
+        reportIteration: async (n) => { if (n === before.length + 1) cancel.abort(new CredentialSwitchSignal()); return undefined; },
+        ...opts.ctx,
       });
       const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 0 }).run(ctx).then(() => undefined, (e: unknown) => e);
       return { turns, emits, outcome, prompts };
@@ -1002,21 +1018,64 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
       } as Partial<RunContext>);
     }
 
+    // The interrupted-calls note rides the first ordinary implement dispatch; this run's own plan turn born the
+    // session, so the refused first dispatch is rebuilt (issue #5065) and the restart re-sends the note.
     it("N3: the fresh-session restart re-sends the interrupted-calls note the refused attempt appended", async () => {
-      const prompts: string[] = [];
       let calls = 0;
       const refusedThenDone: Script = () => {
         calls++;
         if (calls === 1) return failingStream("No conversation found with session ID: sess-1");
         return (async function* () { for (const m of doneTurn("fresh-2")) yield m; })();
       };
-      const { ctx, emits } = seededCtx();
-      const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn: withPrompts([refusedThenDone], prompts) }).run(ctx).then(() => undefined, (e: unknown) => e);
+      const r = await driveWith({
+        ctx: {
+          interruptedSnapshot: { base: "interrupted", interruptedEdits: false, commits: 0 },
+          config: { max_iterations: 5 },
+          getInterruptedCalls: () => m3Calls(),
+        },
+      }, refusedThenDone);
+      assert.strictEqual(r.outcome, undefined, String(r.outcome));
+      assert.strictEqual(r.prompts.length, 3, "the plan turn, the refused attempt and its one restart");
+      assert.match(r.prompts[1]!, /interrupted_calls_/, "the refused attempt carried the note");
+      assert.match(r.prompts[2]!, /could not be resumed after a credential switch/, "the restart is the fresh-session restart");
+      assert.match(r.prompts[2]!, /interrupted_calls_/, "the restart carries the note again");
+      assert.strictEqual(refusal(r.emits).length, 1);
+    });
+
+    // Issue #5065 (owner-approved behaviour change): a session inherited from an earlier claim may carry context
+    // this execution never saw, so its refused resume is not rebuilt: the run fails as before the restart existed.
+    it("R12: a refused resume of an inherited session fails closed, with no fresh query and no lineage break", async () => {
+      const prompts: string[] = [];
+      const { ctx, emits } = seededCtx({ ownerHistoryEmpty: true });
+      const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn: withPrompts([[refusalFrame("sess-1")]], prompts) }).run(ctx).then(() => undefined, (e: unknown) => e);
+      assertPlainRefusal(outcome);
+      assert.strictEqual(prompts.length, 1, "the refused attempt only: no fresh query");
+      assert.strictEqual(refusal(emits).length, 0);
+    });
+
+    it("a seeded run's own first implement session, refused after a switch, restarts with the seeded plan restated", async () => {
+      const SEEDED = "# Seeded plan SEEDED-BODY-5065";
+      const { queryFn, turns, prompts } = recordingWithPrompts([
+        [initFrame("sess-a"), textTurn("sess-a"), resultSuccess("sess-a")],
+        [refusalFrame("sess-a")],
+        doneTurn("fresh-2"),
+      ]);
+      const cancel = new AbortController();
+      const hook = applying();
+      const { ctx, emits } = makeCtx({
+        ...hook.overrides, ownerHistoryEmpty: true, seeded: true, planApproved: true, approvedPlan: SEEDED,
+        signal: cancel.signal, config: { max_iterations: 5 },
+        reportIteration: async (n) => { if (n === 2) cancel.abort(new CredentialSwitchSignal()); return undefined; },
+      });
+      const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 0 }).run(ctx).then(() => undefined, (e: unknown) => e);
       assert.strictEqual(outcome, undefined, String(outcome));
-      assert.strictEqual(prompts.length, 2, "the refused attempt and its one restart");
-      assert.match(prompts[0]!, /interrupted_calls_/, "the refused attempt carried the note");
-      assert.match(prompts[1]!, /could not be resumed after a credential switch/, "the restart is the fresh-session restart");
-      assert.match(prompts[1]!, /interrupted_calls_/, "the restart carries the note again");
+      assert.strictEqual(turns.length, 3);
+      assert.strictEqual(turns[2]!.resume, undefined);
+      assert.match(prompts[0]!, /SEEDED-BODY-5065/, "the first turn, with no session, carried the plan");
+      assert.doesNotMatch(prompts[1]!, /SEEDED-BODY-5065/, "the resumed turn did not");
+      assert.match(prompts[2]!, /SEEDED-BODY-5065/, "the rebuilt restart restates the seeded plan");
+      assert.match(prompts[2]!, /you supplied for this run/, "the seeded framing, not the plan-gate framing");
+      assert.doesNotMatch(prompts[2]!, /approved at the plan gate/);
       assert.strictEqual(refusal(emits).length, 1);
     });
 
@@ -1047,7 +1106,7 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
       const cancel = new AbortController();
       const hook = applying();
       const { ctx, emits } = makeCtx({
-        ...hook.overrides, signal: cancel.signal,
+        ...hook.overrides, ownerHistoryEmpty: true, signal: cancel.signal,
         reportIteration: async (n) => { if (n === 1) cancel.abort(new CredentialSwitchSignal()); return undefined; },
       });
       const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx).then(() => undefined, (e: unknown) => e);
@@ -1091,7 +1150,9 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         assert.strictEqual((events[0]!.payload as { reason?: string }).reason, "credential_switch_resume_refused");
         assert.strictEqual(events[0]!.credentialEpochOrdinal, 1);
         assert.match(r.prompts[2]!, /could not be resumed after a credential switch/);
-        assert.match(r.prompts[2]!, /re-read the plan/, "the implement wording");
+        assert.match(r.prompts[2]!, /the approved plan is restated below/, "the implement wording");
+        assert.doesNotMatch(r.prompts[2]!, /re-read the plan/, "the plan is restated, not left to be re-read");
+        assert.match(r.prompts[2]!, /<plan>/, "the rebuilt prompt carries the plan block");
         assert.doesNotMatch(r.prompts[2]!, /before planning/);
         assert.doesNotMatch(r.prompts[1]!, /could not be resumed/, "only the restart carries the note");
       });
@@ -1110,7 +1171,7 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
           [initFrame("S2"), submitPlan("# Plan", "S2"), resultSuccess("S2")],
           doneTurn("S2"),
         ]);
-        const { ctx, emits } = makeCtx({ ...hook.overrides, signal: cancel.signal });
+        const { ctx, emits } = makeCtx({ ...hook.overrides, ownerHistoryEmpty: true, signal: cancel.signal });
         const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 0 }).run(ctx).then(() => undefined, (e: unknown) => e);
         assert.strictEqual(outcome, undefined, String(outcome));
         assert.deepEqual(hook.calls, [{ site: "plan_turn", laneSettled: true }]);
@@ -1268,13 +1329,15 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         resultSuccess("S2"),
       ];
 
-      async function drivePlan(specs: BarrierSpec[]) {
+      async function drivePlan(specs: BarrierSpec[], extra: Partial<RunContext> = {}) {
         const cancel = new AbortController();
         const hook = applying();
         let gates = 0;
         const { queryFn, turns } = barrierQueries([{ script: planTrip(cancel) }, ...specs]);
         const { ctx, emits } = makeCtx({
           ...hook.overrides,
+          ownerHistoryEmpty: true,
+          ...extra,
           config: PHASE_CONFIG,
           signal: cancel.signal,
           gatePlan: async () => { gates++; return { kind: "approve", selection: { status: "absent" } } as PlanVerdict; },
@@ -1373,6 +1436,7 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         ]);
         const { ctx } = makeCtx({
           ...hook.overrides,
+          ownerHistoryEmpty: true,
           config: PHASE_CONFIG,
           signal: cancel.signal,
           gatePlan: async () => {
@@ -1409,6 +1473,7 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         ]);
         const { ctx } = makeCtx({
           ...hook.overrides,
+          ownerHistoryEmpty: true,
           config: PHASE_CONFIG,
           signal: cancel.signal,
           reportIteration: async (n) => { if (n === 2) cancel.abort(new CredentialSwitchSignal()); return undefined; },
@@ -1427,6 +1492,20 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         assert.strictEqual(turns.length, 4, "no further query");
       });
 
+      it("R4: a barrier-probed refusal whose context cannot be rebuilt holds the phase, with no fresh query and no lineage break", async () => {
+        const r = await drivePlan([
+          { refusalOf: "S" },
+          { script: freshPlan },
+          { script: doneTurn("S2") },
+        ], { ownerHistoryEmpty: false });
+        assert.ok(r.outcome instanceof PhaseSwitchUnverifiedError, String(r.outcome));
+        assert.strictEqual(r.turns.length, 2, "the tripped plan turn and the refused resume: no fresh query");
+        assert.strictEqual(r.turns[1]!.promptAt, undefined, "the refused query never received a prompt");
+        assert.strictEqual(refusal(r.emits).length, 0, "no resume_lineage_break");
+        assert.strictEqual(r.gates(), 0, "the plan gate is never reached");
+        assert.ok(r.emits.some((e) => e.kind === "status" && /cannot be rebuilt safely/.test(String((e.payload as { text?: string }).text))));
+      });
+
       it("a resume that no switch armed keeps today's hold: the rejected barrier is never read past", async () => {
         const { queryFn, turns } = barrierQueries([{ refusalOf: "sess-1" }, { script: freshPlan }]);
         const { ctx } = makeCtx({ config: PHASE_CONFIG, sessionId: "sess-1" });
@@ -1436,6 +1515,231 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         assert.strictEqual(turns.length, 1, "no restart");
         assert.strictEqual(turns[0]!.reads, 0, "no frame was read");
         assert.strictEqual(turns[0]!.promptAt, undefined);
+      });
+    });
+
+    // Issue #5065: the fresh session after a refused resume has no plan and no transcript, so the turn is rebuilt
+    // as a session-less one, and where that cannot be proven safe the refusal fails as it did before the restart.
+    describe("the fresh restart rebuilds the refused turn, or fails closed (issue #5065)", () => {
+      const PLAN_TOKEN = "PLAN-BODY-TOKEN-5065";
+      const work = (): Script => [textTurn(), resultSuccess()];
+      const statusTexts = (emits: EmittedMessage[]): string[] =>
+        emits.filter((e) => e.kind === "status").map((e) => String((e.payload as { text?: string }).text));
+      const declined = (r: { outcome: unknown; turns: unknown[]; emits: EmittedMessage[] }, queries: number): void => {
+        assertPlainRefusal(r.outcome);
+        assert.strictEqual(r.turns.length, queries, "no fresh-session query was started");
+        assert.strictEqual(refusal(r.emits).length, 0, "no resume_lineage_break");
+        assert.ok(statusTexts(r.emits).some((t) => /cannot be rebuilt safely; not starting a fresh session/.test(t)), "the decline is named in the feed");
+      };
+
+      it("R1: the restart's prompt restates the approved plan the resumed prompt left to the lost session", async () => {
+        const r = await driveWith({ plan: `# Plan\n${PLAN_TOKEN}` }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.strictEqual(r.outcome, undefined, String(r.outcome));
+        assert.strictEqual(r.turns.length, 3);
+        assert.doesNotMatch(r.prompts[1]!, new RegExp(PLAN_TOKEN), "the resumed turn did not carry the plan");
+        assert.match(r.prompts[2]!, new RegExp(PLAN_TOKEN), "the restart does");
+        assert.match(r.prompts[2]!, /approved at the plan gate/);
+        assert.match(r.prompts[2]!, /could not be resumed after a credential switch/);
+        assert.strictEqual(r.prompts[2]!.split(PLAN_TOKEN).length - 1, 1, "the plan body appears once");
+        assert.strictEqual(refusal(r.emits).length, 1);
+      });
+
+      it("C1: the ordinary resumed prompt is byte-identical to a run with no switch", async () => {
+        const { queryFn, prompts } = recordingWithPrompts([[initFrame("sess-1"), submitPlan(`# Plan\n${PLAN_TOKEN}`), resultSuccess()], doneTurn("sess-1")]);
+        const { ctx } = makeCtx({ ownerHistoryEmpty: true });
+        await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
+        const r = await driveWith({ plan: `# Plan\n${PLAN_TOKEN}` }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.strictEqual(prompts.length, 2);
+        assert.strictEqual(r.prompts[1], prompts[1], "the switch changes nothing about the resumed turn's prompt");
+      });
+
+      for (const value of [false, undefined] as const) {
+        it(`R3: an owner history that is ${value === false ? "non-empty or incomplete" : "unreported"} fails closed`, async () => {
+          const r = await driveWith({ ctx: { ownerHistoryEmpty: value } }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+          declined(r, 2);
+        });
+      }
+
+      it("R5: an owner completion scope on the claim fails closed", async () => {
+        const r = await driveWith({
+          ctx: { config: { max_iterations: 5, completion_scope: { deferred: [{ milestone_id: "m1", title: "t", reason: "r" }] } } },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        declined(r, 2);
+      });
+
+      it("R6: a safety steer an earlier turn delivered that does not ride the refused turn fails closed", async () => {
+        let pulls = 0;
+        const r = await driveWith({
+          before: [work()],
+          ctx: { config: { max_iterations: 5 }, pullSafetySteer: () => (pulls++ === 0 ? "STEER-TOKEN-ONE" : undefined) },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.match(r.prompts[1]!, /STEER-TOKEN-ONE/, "the earlier turn delivered it");
+        declined(r, 3);
+      });
+
+      it("R6: an owner follow-up batch an earlier turn delivered that does not ride the refused turn fails closed", async () => {
+        let pulls = 0;
+        const r = await driveWith({
+          before: [work()],
+          ctx: { config: { max_iterations: 5 }, pullFollowUps: () => (pulls++ === 0 ? [{ id: 1, body: "OWNER-TOKEN-ONE" }] : []) },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.match(r.prompts[1]!, /OWNER-TOKEN-ONE/, "the earlier turn delivered it");
+        declined(r, 3);
+      });
+
+      it("C2: a text that rides both the earlier turn and the refused turn again does not block the restart", async () => {
+        const r = await driveWith({
+          plan: `# Plan\n${PLAN_TOKEN}`,
+          before: [work()],
+          ctx: { config: { max_iterations: 5 }, pullSafetySteer: () => "STEER-TOKEN-SAME" },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.strictEqual(r.outcome, undefined, String(r.outcome));
+        assert.strictEqual(r.turns.length, 4);
+        assert.match(r.prompts[3]!, new RegExp(PLAN_TOKEN));
+        assert.match(r.prompts[3]!, /STEER-TOKEN-SAME/);
+        assert.strictEqual(refusal(r.emits).length, 1);
+      });
+
+      it("P1: a live owner follow-up riding the refused turn renders after the restated plan", async () => {
+        let pulls = 0;
+        const r = await driveWith({
+          plan: `# Plan\n${PLAN_TOKEN}`,
+          ctx: { pullFollowUps: () => (pulls++ === 0 ? [{ id: 7, body: "OWNER-LIVE-TOKEN" }] : []) },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.strictEqual(r.outcome, undefined, String(r.outcome));
+        const p = r.prompts[2]!;
+        assert.ok(p.indexOf(PLAN_TOKEN) >= 0 && p.indexOf("OWNER-LIVE-TOKEN") > p.indexOf(PLAN_TOKEN), "follow-up after the plan");
+        assert.strictEqual(p.split("OWNER-LIVE-TOKEN").length - 1, 1, "delivered once");
+      });
+
+      it("C3: a cross-checked contract keeps its checked context and the plan body appears once", async () => {
+        const canonical = { plan: "server canonical contract CANON-TOKEN", milestones: [], candidate_digest: "a".repeat(64), claimGeneration: 7 };
+        const r = await driveWith({
+          ctx: {
+            claimGeneration: 7,
+            gatePlan: async () => ({ kind: "approve", approval: "cross_check", selection: { status: "absent" }, canonical }) as never,
+          },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.strictEqual(r.outcome, undefined, String(r.outcome));
+        const count = (p: string) => p.split("CANON-TOKEN").length - 1;
+        assert.strictEqual(count(r.prompts[1]!), 1, "the resumed turn repeats the checked contract");
+        assert.strictEqual(count(r.prompts[2]!), 1, "the restart keeps it, once");
+        assert.doesNotMatch(r.prompts[2]!, /approved at the plan gate/);
+      });
+
+      /** The plan turn asks a question, the owner answers, the plan follows; then the switch trips implement. */
+      it("R7: a planning clarification answer in this execution fails the implement restart closed", async () => {
+        const ask: Script = [initFrame("sess-1"), {
+          type: "assistant", session_id: "sess-1",
+          message: { content: [{ type: "tool_use", id: "ta", name: "mcp__uzi__ask_user", input: { questions: [{ question: "Which db?" }] } }] },
+        } as unknown as SDKMessage, resultSuccess()];
+        const { queryFn, turns, prompts } = recordingWithPrompts([ask, [submitPlan("# Plan"), resultSuccess()], [refusalFrame("sess-1")], doneTurn("fresh-2")]);
+        const cancel = new AbortController();
+        const hook = applying();
+        const { ctx, emits } = makeCtx({
+          ...hook.overrides, ownerHistoryEmpty: true, signal: cancel.signal,
+          askUser: async () => ({ kind: "answer", answers: ["postgres"] }),
+          reportIteration: async (n) => { if (n === 1) cancel.abort(new CredentialSwitchSignal()); return undefined; },
+        });
+        const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 0 }).run(ctx).then(() => undefined, (e: unknown) => e);
+        declined({ outcome, turns, emits }, 3);
+        assert.strictEqual(prompts.length, 3);
+      });
+
+      it("R8: a planning clarification answer fails a refused plan-phase resume closed", async () => {
+        const ask: Script = [initFrame("sess-1"), {
+          type: "assistant", session_id: "sess-1",
+          message: { content: [{ type: "tool_use", id: "ta", name: "mcp__uzi__ask_user", input: { questions: [{ question: "Which db?" }] } }] },
+        } as unknown as SDKMessage, resultSuccess()];
+        const { queryFn, turns } = recordingWithPrompts([ask, [refusalFrame("sess-1")], [submitPlan("# Plan"), resultSuccess()], doneTurn("fresh-2")]);
+        const cancel = new AbortController();
+        const hook = applying();
+        const { ctx, emits } = makeCtx({
+          ...hook.overrides, ownerHistoryEmpty: true, signal: cancel.signal,
+          // The switch lands as the answer is delivered: the plan restart resumes the session after an answer.
+          askUser: async () => { cancel.abort(new CredentialSwitchSignal()); return { kind: "answer", answers: ["postgres"] }; },
+        });
+        const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 0 }).run(ctx).then(() => undefined, (e: unknown) => e);
+        declined({ outcome, turns, emits }, 2);
+      });
+
+      it("R11: plan-missing owner guidance in this execution fails the implement restart closed", async () => {
+        const prose: Script = [initFrame("sess-1"), textTurn(), resultSuccess()];
+        const { queryFn, turns, prompts } = recordingWithPrompts([
+          prose, prose, [submitPlan("# Plan"), resultSuccess()], [refusalFrame("sess-1")], doneTurn("fresh-2"),
+        ]);
+        const cancel = new AbortController();
+        const hook = applying();
+        const { ctx, emits } = makeCtx({
+          ...hook.overrides, ownerHistoryEmpty: true, signal: cancel.signal,
+          askPlanMissing: async () => ({ kind: "answer", answers: ["use approach B"] }),
+          reportIteration: async (n) => { if (n === 1) cancel.abort(new CredentialSwitchSignal()); return undefined; },
+        });
+        const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 0 }).run(ctx).then(() => undefined, (e: unknown) => e);
+        assert.match(prompts[2]!, /use approach B/, "the guidance turn ran");
+        declined({ outcome, turns, emits }, 4);
+      });
+
+      describe("a refused plan revision", () => {
+        const DRAFT = "DRAFT-PLAN-TOKEN";
+        const FEEDBACK = "FEEDBACK-TOKEN";
+        const humanRevise = { kind: "revise", feedback: FEEDBACK } as PlanVerdict;
+        const autoRevise = { kind: "revise", automatic: true, feedback: FEEDBACK, round: 1, items: [] } as PlanVerdict;
+
+        /** The plan turn submits DRAFT; a switch lands at the first gate wait and applies; the re-run gate asks to
+         *  revise; the revision turn is the first after the switch, resumes sess-1 and is refused. */
+        async function driveRevision(first: PlanVerdict, extra: Partial<RunContext>, ...scripts: Script[]) {
+          const { queryFn, turns, prompts } = recordingWithPrompts([
+            [initFrame("sess-1"), submitPlan(`# Plan ${DRAFT}`), resultSuccess()], ...scripts,
+          ]);
+          const hook = applying();
+          let gates = 0;
+          const { ctx, emits } = makeCtx({
+            ...hook.overrides, ownerHistoryEmpty: true, ...extra,
+            deferCredentialSwitch: async (fn) => fn(),
+            gatePlan: async () => {
+              gates++;
+              if (gates === 1) throw new CredentialSwitchSignal();
+              return (gates === 2 ? first : { kind: "approve", selection: { status: "absent" } }) as PlanVerdict;
+            },
+          });
+          const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 0 }).run(ctx).then(() => undefined, (e: unknown) => e);
+          return { turns, emits, outcome, prompts };
+        }
+        const revised: Script = [initFrame("fresh-2"), submitPlan("# Plan v2", "fresh-2"), resultSuccess("fresh-2")];
+
+        it("R2: a human revision restarts on the planning prompt with the submitted draft and the feedback", async () => {
+          const r = await driveRevision(humanRevise, {}, [refusalFrame("sess-1")], revised, doneTurn("fresh-2"));
+          assert.strictEqual(r.outcome, undefined, String(r.outcome));
+          assert.strictEqual(r.turns[2]!.resume, undefined, "one restart without resume");
+          assert.match(r.prompts[1]!, new RegExp(FEEDBACK), "the resumed revision carried the feedback");
+          assert.doesNotMatch(r.prompts[1]!, new RegExp(DRAFT), "and relied on the session for the draft");
+          assert.match(r.prompts[2]!, new RegExp(DRAFT), "the restart embeds the submitted draft");
+          assert.match(r.prompts[2]!, new RegExp(FEEDBACK));
+          assert.match(r.prompts[2]!, /Fix thing/, "and is the full planning prompt");
+          assert.match(r.prompts[2]!, /could not be resumed after a credential switch/);
+          assert.strictEqual(refusal(r.emits).length, 1);
+        });
+
+        it("R2: an automatic revision restarts with its fenced advice and the draft", async () => {
+          const r = await driveRevision(autoRevise, {}, [refusalFrame("sess-1")], revised, doneTurn("fresh-2"));
+          assert.strictEqual(r.outcome, undefined, String(r.outcome));
+          assert.strictEqual(r.turns[2]!.resume, undefined);
+          assert.match(r.prompts[2]!, /An automated checker suggested revisions/);
+          assert.match(r.prompts[2]!, new RegExp(FEEDBACK));
+          assert.match(r.prompts[2]!, new RegExp(DRAFT));
+          assert.match(r.prompts[2]!, /Fix thing/);
+        });
+
+        it("R10: a revision with a non-empty owner claim history fails closed", async () => {
+          const r = await driveRevision(humanRevise, { ownerHistoryEmpty: false }, [refusalFrame("sess-1")], revised, doneTurn("fresh-2"));
+          declined(r, 2);
+        });
+      });
+
+      it("R12: an inherited session fails closed even with an empty owner history", async () => {
+        const r = await driveWith({ ctx: { sessionId: "sess-1" } }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        declined(r, 2);
       });
     });
 

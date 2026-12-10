@@ -511,6 +511,10 @@ export interface RunContext {
   /** Issue #3149: true when follow-up `id` reaches the lead live on this claim (steering
    *  isLiveDeliveryId), so the history replay skips it by id and it is delivered once. */
   isLiveFollowUpId?: (id: number) => boolean;
+  /** Issue #5065: true only when the runner positively read an empty, complete earlier-owner-follow-up
+   *  history for this run. Absent or false means the session-less rebuild after a refused post-switch
+   *  resume cannot prove no owner context is lost, so it fails closed. */
+  ownerHistoryEmpty?: boolean;
   /** PRD #759 M2: the reseed recovered an uncommitted WIP snapshot (a wip(park): marker
    *  reset --soft back to the working tree at adopt time), so the tree carries uncommitted
    *  mid-edit changes rather than a clean checkout. Set by the RUNNER from the runner clone.

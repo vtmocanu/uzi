@@ -84,6 +84,7 @@ import {
 import {
   buildCIFixPlanPrompt,
   buildImplementPrompt,
+  type ImplementPromptInput,
   selectPriorOwnerHistory,
   interruptedCallsNote,
   buildLeadSystemPrompt,
@@ -340,8 +341,8 @@ const CREDENTIAL_SWITCH_RESUME_REFUSED = "credential_switch_resume_refused";
 /** Issue #4201: prepended to the prompt of the one fresh-session restart, which has lost the session's history. */
 const RESUME_REFUSED_PROMPT_NOTE =
   "Note: your earlier session could not be resumed after a credential switch, so this is a fresh session " +
-  "in the same working directory. Your work so far is in the tree and the branch; re-read the plan and " +
-  "the current state before continuing.\n\n";
+  "in the same working directory. Your work so far is in the tree and the branch; the approved plan is " +
+  "restated below, so check the current state of the tree against it before continuing.\n\n";
 /** Issue #5065: the planning-phase variant; a plan turn has no plan to re-read yet. */
 const RESUME_REFUSED_PLAN_PROMPT_NOTE =
   "Note: your earlier session could not be resumed after a credential switch, so this is a fresh session " +
@@ -701,6 +702,36 @@ function hasDecisionsMemo(memo: string | undefined | null): memo is string {
   return typeof memo === "string" && memo.trim() !== "";
 }
 
+/**
+ * Issue #5065: whether the fresh session that follows a refused post-switch resume may be handed a
+ * session-less rebuild of the refused turn. Fails closed (false) wherever the lost session could have
+ * carried context the rebuild cannot restate: an inherited session from an earlier claim, an owner
+ * history that is not positively empty, a planning clarification answer or plan-missing guidance given
+ * in this execution, or any text delivered by an EARLIER dispatch that does not also ride the refused
+ * turn itself (`earlier` is the delivered-text set before that dispatch; `current` the texts it carries).
+ */
+function sessionlessRebuildAllowed(
+  ctx: RunContext,
+  state: RunDrive,
+  earlier: ReadonlySet<string>,
+  current: readonly string[],
+): boolean {
+  if (ctx.sessionId != null) return false;
+  if (ctx.ownerHistoryEmpty !== true) return false;
+  if (state.planAnswerGiven === true || state.planMissingGuided === true) return false;
+  const riding = new Set(current);
+  for (const text of earlier) if (!riding.has(text)) return false;
+  return true;
+}
+
+/** Issue #5065: snapshot the delivered texts, then record the ones this dispatch carries. */
+function recordDeliveredTexts(state: RunDrive, texts: readonly (string | undefined)[]): ReadonlySet<string> {
+  const delivered = (state.deliveredTexts ??= new Set<string>());
+  const earlier: ReadonlySet<string> = new Set(delivered);
+  for (const text of texts) if (text) delivered.add(text);
+  return earlier;
+}
+
 function throwIfDiskStop(ctx: RunContext): void {
   if (ctx.pauseModeRequested?.() === "disk") throw new DiskParkSignal(false);
 }
@@ -922,6 +953,16 @@ interface RunDrive {
    *  (an earlier verdict in the phase excuses only resumes); it outranks an earlier verdict and is cleared only once a query of that phase has both
    *  passed its own settings verdict and established a session. */
   forceVerifyPhase?: "plan" | "implement";
+  /** Issue #5065: every text an earlier dispatch of this execution delivered to a model (implement follow-ups,
+   *  rework, safety steers, owner batches, plan-revision feedback). Run-scoped, shared by plan and implement.
+   *  Read by sessionlessRebuildAllowed. */
+  deliveredTexts?: Set<string>;
+  /** Issue #5065: a planning clarification answer was delivered in this execution. */
+  planAnswerGiven?: boolean;
+  /** Issue #5065: plan-missing owner guidance was delivered in this execution. */
+  planMissingGuided?: boolean;
+  /** Issue #5065: the plan gate verdict was adopted in this execution (not a pre-approved start). */
+  gateAdopted?: boolean;
 }
 
 /** PRD #3252 D8: on a provider run the CLI resolves an alias through the gateway map, so the runtime
@@ -2858,10 +2899,14 @@ export class SdkExecutor implements Executor {
           // Issue #3174: a give-up re-runs this closure; a plan turn that started session-less resumes
           // the session the aborted attempt ran (the last planning round's, after a clarification).
           let planResume = resumeId;
+          // Issue #5065: a refused post-switch resume of the first planning turn restarts on the full plan prompt.
+          const planEarlier = recordDeliveredTexts(state, []);
+          const planSessionless = (): string | undefined =>
+            sessionlessRebuildAllowed(ctx, state, planEarlier, []) ? planPrompt : undefined;
           const planStep = await this.runThroughSwitch(ctx, state, async () => {
             await reportPlanSource();
             try {
-              return await this.drivePlanningTurn(ctx, baseConfig, planResume, planPrompt, state, idleMs, budget);
+              return await this.drivePlanningTurn(ctx, baseConfig, planResume, planPrompt, state, idleMs, budget, false, planSessionless);
             } catch (err) {
               if (err instanceof CredentialSwitchSignal && planResume === undefined) planResume = state.lastTurnSessionId;
               throw err;
@@ -3015,8 +3060,22 @@ export class SdkExecutor implements Executor {
             decisionsMemoPlaced = true;
           const sourceStep = await this.runThroughSwitch(ctx, state, reportPlanSource, undefined, { site: "plan_source" });
           if ("released" in sourceStep) return { branch: ctx.branch, switchReleased: true };
+          // Issue #5065: a refused post-switch resume of this revision restarts on the full planning prompt with
+          // the submitted draft and this feedback embedded, as the session-less revision above builds it. The
+          // draft is captured by value now: approvedPlan is replaced when the revised plan arrives.
+          const draftBeingRevised = approvedPlan;
+          const revisionItems = verdict.automatic === true ? verdict.items ?? [] : [];
+          const revisionEarlier = recordDeliveredTexts(state, [feedback]);
+          const revisionSessionless = (): string | undefined => {
+            if (!sessionlessRebuildAllowed(ctx, state, revisionEarlier, [feedback])) return undefined;
+            const advice = automatic
+              ? buildAutomaticRevisionPrompt("plan", { summary: feedback, items: revisionItems }, draftBeingRevised)
+              : buildRevisePlanPrompt(feedback, draftBeingRevised);
+            if (!isCIFix && !isSelfImprove && announceDecisionsMemo(ctx)) decisionsMemoPlaced = true;
+            return `${planPrompt}\n\n${advice}`;
+          };
           const runRevisionTurn = () =>
-            this.drivePlanningTurn(ctx, baseConfig, resumeId, revisePrompt, state, idleMs, budget, !automatic);
+            this.drivePlanningTurn(ctx, baseConfig, resumeId, revisePrompt, state, idleMs, budget, !automatic, revisionSessionless);
           // Issue #4806: a HUMAN revision keeps its defer window open from before the planning turn (including its
           // ask_user sub-park) until the revised gate is confirmed published and its revise settled, so no switch
           // trips between the turn and the revised gate. The runner closes it early through releaseSwitchDefer;
@@ -3085,6 +3144,8 @@ export class SdkExecutor implements Executor {
         // Issue #3178: keyed on the post-gate resumeId (a revise turn may have produced a
         // session), never ctx.sessionId. Cross-check approvals carry the canonical contract.
         drive.gateApprovedWithoutSession = verdict.approval !== "cross_check" && resumeId === undefined;
+        // Issue #5065: this execution adopted a gate verdict, so a session-less rebuild may restate the plan.
+        state.gateAdopted = true;
         approvedSelection = gateVerdictSelection(verdict.selection, ctx.approvedSelection, ctx.requestedAgentSource);
         // PRD #122 M6: freeze the APPROVED milestone breakdown for the implement loop.
         // `candidateMilestones` is block-scoped and REPLACED across revision rounds
@@ -3810,12 +3871,7 @@ export class SdkExecutor implements Executor {
           ownerFirstEvent?.();
           historyProcessed = true;
         };
-        const turnPromise = this.driveTurnWithEmptyRecovery(
-          ctx,
-          implementConfig,
-          "implement",
-          resumeId,
-          (reworkForTurn?.answered || drive.approvedContractSuperseded ? "" : checkedContext) + buildImplementPrompt({
+        const implementInput: ImplementPromptInput = {
             branch: ctx.branch,
             subagentNames: selectedNames,
             // PRD #266 M1: the implement roster's OWN capability map (selectedCanWrite),
@@ -3901,7 +3957,55 @@ export class SdkExecutor implements Executor {
             // Issue #2083: ask the lead for decisions_memo (same gate as the signal param).
             decisionsMemo:
               ctx.decisionsMemoEnabled === true && isDecisionsMemoKind(resolveRunKind(ctx.kind)),
-          }),
+        };
+        const implementPrefix = reworkForTurn?.answered || drive.approvedContractSuperseded ? "" : checkedContext;
+        // Issue #5065: the texts this dispatch carries, recorded for the later gate (the set is snapshotted first,
+        // so a text delivered by an EARLIER dispatch that does not ride this turn again fails the rebuild closed).
+        const turnTexts = [followUp, reworkForTurn?.text, safetySteer, ...(ownerRides?.map((f) => f.body) ?? [])];
+        const earlierTexts = recordDeliveredTexts(state, turnTexts);
+        // Issue #5065: the session-less prompt of this turn, for the one fresh restart after a refused post-switch
+        // resume. The restarted session has no plan and no transcript, so the turn is rebuilt as the first turn a
+        // session-less run would get; undefined (fail closed) wherever that cannot be reproduced.
+        const sessionlessPrompt = (): string | undefined => {
+          if (!sessionlessRebuildAllowed(ctx, state, earlierTexts, turnTexts.filter((t): t is string => !!t))) return undefined;
+          if (reworkForTurn?.answered || hasClaimedOwnerCompletionScope(ctx) || drive.approvedContractSuperseded) return undefined;
+          const gateWithoutSession = state.gateAdopted === true && !drive.checkedPlan;
+          const prefix = repeatingContract ? checkedContext : "";
+          const body = embedSeededPlan({
+            preApproved,
+            seeded: ctx.seeded === true,
+            reviewedResume: ctx.reviewedPlanResume === true,
+            gateApprovedWithoutSession: gateWithoutSession,
+            hasSession: false,
+          })
+            ? approvedPlan
+            : undefined;
+          if (prefix === "" && body === undefined) return undefined;
+          const memo = hasDecisionsMemo(ctx.decisionsMemo) ? ctx.decisionsMemo : undefined;
+          if (memo !== undefined) {
+            if (!decisionsMemoImplementInjected) announceDecisionsMemo(ctx);
+            decisionsMemoImplementInjected = true;
+          }
+          return prefix + buildImplementPrompt({
+            ...implementInput,
+            first: true,
+            seededPlan: body,
+            seeded: ctx.seeded,
+            reviewedPlanResume: ctx.reviewedPlanResume === true,
+            gateApprovedWithoutSession: gateWithoutSession,
+            dockerScratchResume: ctx.dockerScratchResume,
+            resumed: !firstImplementTurn && ctx.wipRecovered ? undefined : ctx.resumed,
+            wipRecovered: firstImplementTurn ? ctx.wipRecovered : undefined,
+            priorWork: (preApproved || gateWithoutSession) && (!ctx.interruptedSnapshot || firstOrdinaryOwner) ? ctx.priorWork : undefined,
+            priorDecisionsMemo: memo,
+          });
+        };
+        const turnPromise = this.driveTurnWithEmptyRecovery(
+          ctx,
+          implementConfig,
+          "implement",
+          resumeId,
+          implementPrefix + buildImplementPrompt(implementInput),
           state,
           idleMs,
           onProgress,
@@ -3912,6 +4016,7 @@ export class SdkExecutor implements Executor {
             interruptedOwnerDispatched = true;
             return note ? `${prompt}\n\n${note}` : prompt;
           } : undefined,
+          sessionlessPrompt,
         );
         // PRD #1190 M2: await the turn through a catch for a `now` pause abort. driveTurn is an
         // async function, so even a synchronous trip check surfaces as a REJECTED promise here
@@ -5202,6 +5307,8 @@ export class SdkExecutor implements Executor {
     idleMs: number,
     budget: { asked: number },
     humanRevision = false,
+    // Issue #5065: the session-less rebuild of `prompt`; forwarded only while the turn still carries `prompt`.
+    sessionlessPrompt?: () => string | undefined,
   ): Promise<TurnResult & { plan: string }> {
     // issue #2213: a quarantined worker stops at the planning boundary, before the prompt is used;
     // the queryFn call-site gate remains the guarantee.
@@ -5229,6 +5336,8 @@ export class SdkExecutor implements Executor {
         if (humanRevision) await ctx.beforePlanRevisionTurn?.();
         turn = await this.driveTurnWithEmptyRecovery(
           ctx, config, "plan", resumeId, turnPrompt, state, idleMs,
+          undefined, undefined, undefined,
+          turnPrompt === prompt ? sessionlessPrompt : undefined,
         );
       } catch (error) {
         if (humanRevision && error instanceof TransientRecoveryError && error.providerOrigin && ctx.retryPlanRevisionTurn) {
@@ -5268,6 +5377,7 @@ export class SdkExecutor implements Executor {
         const r = await resolvePlanMissing(ctx, turn.finalText!);
         if (r.kind === "cancel") throw new Error(REASON_CANCELLED);
         fallbackUsed = true;
+        state.planMissingGuided = true;
         turnPrompt = r.prompt;
         continue;
       }
@@ -5284,6 +5394,7 @@ export class SdkExecutor implements Executor {
       const verdict = await this.askUserOrContinue(ctx, asked, budget.asked);
       if (verdict.cancelled) throw new Error(REASON_CANCELLED);
       if (verdict.parked) budget.asked++;
+      state.planAnswerGiven = true;
       turnPrompt = buildPlanAfterAnswerPrompt(verdict.followUp);
     }
   }
@@ -5822,6 +5933,10 @@ export class SdkExecutor implements Executor {
     onProgress?: (progress: MilestoneProgress) => void,
     onFirstEvent?: () => void,
     beforeDispatch?: (prompt: string) => string,
+    // Issue #5065: rebuilds this turn's prompt for a session that has no history (the one fresh restart after a
+    // refused post-switch resume). Undefined, or returning undefined, means the context cannot be rebuilt
+    // safely and the refusal is not recovered.
+    sessionlessPrompt?: () => string | undefined,
   ): Promise<TurnResult> {
     // issue #1088: a driveTurn either RETURNS a result (possibly positively-empty) or
     // THROWS. A ProviderTransientError throw is captured (retry it, like an empty turn);
@@ -5977,6 +6092,22 @@ export class SdkExecutor implements Executor {
                 (state.lastTurnFailedTerminal !== true &&
                   !(err instanceof ProviderTransientError) && !(err instanceof SpendLimitHoldError) &&
                   !(err instanceof LimitReachedError) && isResumeTranscriptIncompatible(err)))) {
+            // Issue #5065: the fresh session has no plan or transcript, so it gets a session-less rebuild of
+            // this turn's prompt. Asked before any state changes: with no builder, or one that cannot rebuild
+            // safely (it returns undefined or throws), nothing restarts and the refusal leaves exactly as a
+            // declined one does (the phase hold on a probed refusal, otherwise the plain error).
+            let rebuilt: string | undefined;
+            try { rebuilt = sessionlessPrompt?.(); } catch { rebuilt = undefined; }
+            if (rebuilt === undefined) {
+              ctx.emit({
+                kind: "status",
+                agent: "worker",
+                payload: {
+                  text: "the earlier session could not be resumed and its context cannot be rebuilt safely; not starting a fresh session",
+                },
+              });
+              throw err instanceof ResumeTranscriptRefusedError ? (err.heldUnverified ?? err.original) : err;
+            }
             resumeRefusalSpent = true;
             resumeId = undefined;
             // Issue #5065: the fresh restart has no resume, so it would skip the settings barrier. On a run with
@@ -5986,7 +6117,7 @@ export class SdkExecutor implements Executor {
             // The refused attempt may have consumed beforeDispatch's once-only suffix (the interrupted-calls
             // note, issue #3179): the restart re-sends exactly what that dispatch appended.
             replayAfterEventFree = hookConsulted;
-            prompt = (phase === "plan" ? RESUME_REFUSED_PLAN_PROMPT_NOTE : RESUME_REFUSED_PROMPT_NOTE) + prompt;
+            prompt = (phase === "plan" ? RESUME_REFUSED_PLAN_PROMPT_NOTE : RESUME_REFUSED_PROMPT_NOTE) + rebuilt;
             this.emitCredentialResumeRefused(ctx, state, ctx.credential?.().ordinal ?? 0);
             continue;
           }

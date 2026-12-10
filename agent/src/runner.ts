@@ -18481,6 +18481,9 @@ export class RunRunner {
       priorOwnerFollowUps:
         (m4ResumeReviewedPlan || policyFreshContext) && priorOwnerHistory.status === "complete" ? priorOwnerHistory.entries : undefined,
       isLiveFollowUpId: (id: number) => steering.isLiveDeliveryId(id),
+      // Issue #5065: positively no earlier owner follow-up was ever consumed on this run, so a fresh session
+      // rebuilt after a refused resume has no history to lose. An incomplete or non-empty snapshot is false.
+      ownerHistoryEmpty: priorOwnerHistory.status === "complete" && priorOwnerHistory.entries.length === 0,
       // PRD #759 M2: the reseed recovered an uncommitted WIP snapshot (a wip(park):
       // marker reset --soft back to the tree), so a cold resumed lead is told to treat
       // the dirty tree as mid-edit and reconcile it against the plan (R1).
