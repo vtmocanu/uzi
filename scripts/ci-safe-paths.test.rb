@@ -188,14 +188,25 @@ raise 'missing safe classification step' unless safe_step
 assert.call(jobs.fetch('changes').fetch('outputs').fetch('skip_components'), '${{ steps.safe.outputs.skip_components }}', 'classification output wiring')
 safe_env = safe_step.fetch('env')
 assert.call(safe_env.reject { |key, _| key == 'SAFE_ROOTS' }, {'ALL_COUNT' => '${{ steps.filter.outputs.all_count }}', 'SAFE_COUNT' => '${{ steps.filter.outputs.component_safe_count }}', 'CONSUMED_COUNT' => '${{ steps.filter.outputs.component_consumed_count }}', 'EXPECTED_COUNT' => '${{ github.event.pull_request.changed_files }}'}, 'count source wiring')
-# A pin-veto fixture repo: a tracked file under each safe root, optionally holding text.
+filter_step = jobs.fetch('changes').fetch('steps').find { |step| step['id'] == 'filter' }
+rules = YAML.safe_load(filter_step.fetch('with').fetch('filters'))
+# Safe roots that are one exact file (no trailing /**), e.g. the root README.md.
+file_roots = rules.fetch('component_safe').map { |rule| rule.values.first }.reject { |pattern| pattern.end_with?('/**') }
+# A pin-veto fixture repo: a tracked file at each exact-file root and under each
+# directory root, optionally holding text.
 pin_repo = lambda do |text, pin_root = nil|
   dir = Dir.mktmpdir('ci-safe-pins')
   git_env = {'GIT_CONFIG_GLOBAL' => '/dev/null', 'GIT_CONFIG_SYSTEM' => '/dev/null'}
   Open3.capture3(git_env, 'git', 'init', '-q', dir)
   safe_env.fetch('SAFE_ROOTS').split.each do |root_path|
-    FileUtils.mkdir_p(File.join(dir, root_path))
-    File.write(File.join(dir, root_path, 'SKILL.md'), "# skill\n#{pin_root.nil? || pin_root == root_path ? text : 'no pins here'}\n")
+    body = "# skill\n#{pin_root.nil? || pin_root == root_path ? text : 'no pins here'}\n"
+    if file_roots.include?(root_path)
+      FileUtils.mkdir_p(File.dirname(File.join(dir, root_path)))
+      File.write(File.join(dir, root_path), body)
+    else
+      FileUtils.mkdir_p(File.join(dir, root_path))
+      File.write(File.join(dir, root_path, 'SKILL.md'), body)
+    end
   end
   File.write(File.join(dir, 'outside.md'), 'codex-cli ' + "0.0.1\n")
   _, err, status = Open3.capture3(git_env, 'git', '-C', dir, 'add', '-A')
@@ -236,8 +247,6 @@ assert.call(scan_pattern.split('|'), pin_prefixes, 'veto prefixes match the agen
 [['2', '1', '2'], ['0', '0', '0'], ['', '', ''], ['x', 'x', 'x'], ['01', '01', '01'], ['2', '2', '3'], ['2', '2', ''], ['3000', '3000', '3001']].each do |counts|
   assert.call(classify.call(*counts), 'skip_components=0', "unsafe/malformed/truncated counts #{counts}")
 end
-filter_step = jobs.fetch('changes').fetch('steps').find { |step| step['id'] == 'filter' }
-rules = YAML.safe_load(filter_step.fetch('with').fetch('filters'))
 assert.call(rules.fetch('all'), ['**'], 'all changed paths counted')
 # Conservatively collect literal PRD paths in Go/TS tests that exist in THIS checkout.
 # Most PRD path strings describe temp clones or DTOs. Only these three exact pairs
@@ -256,7 +265,7 @@ consumed_prds = test_paths.lines.map(&:strip).select { |path| path.match?(/(?:_t
   existing - value_only_prds.fetch(path, [])
 end.uniq.sort
 assert.call(rules.fetch('component_consumed').sort, consumed_prds, 'every existing literal PRD consumer retains full component CI')
-assert.call(rules.fetch('component_safe'), [{'added|modified' => '.agents/skills/uzi-lander/**'}, {'added|modified' => 'changelog.d/**'}, {'added|modified' => 'prds/**'}], 'only audited additions/modifications allowed')
+assert.call(rules.fetch('component_safe'), [{'added|modified' => '.agents/skills/uzi-lander/**'}, {'added|modified' => 'changelog.d/**'}, {'added|modified' => 'prds/**'}, {'added|modified' => '.agents/skills/ui-screenshots/**'}, {'added|modified' => '.github/readme/**'}, {'added|modified' => 'README.md'}], 'only audited additions/modifications allowed')
 assert.call(safe_env.fetch('SAFE_ROOTS').split, rules.fetch('component_safe').map { |rule| rule.values.first.delete_suffix('/**') }, 'veto roots are exactly the component_safe roots')
 flags = File::FNM_PATHNAME | File::FNM_DOTMATCH
 # A file counts as safe when any component_safe rule matches it (dorny counts it once).
@@ -291,7 +300,19 @@ fixtures = [
   [false, [['modified', '.agents/skills/uzi-watcher/scripts/backup-runs.sh']]],
   [false, [['deleted', 'changelog.d/0b8e1c2a-1d3f-4c5e-9a7b-6f2d4e8c1a3b.md']]],
   [false, [['added', 'changelog.d/0b8e1c2a-1d3f-4c5e-9a7b-6f2d4e8c1a3b.md'], ['modified', 'web/src/App.tsx']]],
-  [false, [['modified', 'CHANGELOG.md']]]
+  [false, [['modified', 'CHANGELOG.md']]],
+  [true, [['modified', 'README.md']]],
+  [true, [['modified', '.github/readme/board-dark.png'], ['added', '.github/readme/new-light.png']]],
+  [true, [['modified', '.agents/skills/ui-screenshots/scripts/capture-ui.mjs'], ['modified', '.github/readme/board-light.png'], ['modified', 'README.md']]],
+  [false, [['modified', '.github/readme/tui-floor-dark.png'], ['modified', 'api/cmd/uzi/uxlab_gen_test.go']]],
+  [false, [['deleted', '.github/readme/old.png']]],
+  [false, [['deleted', '.github/readme/old.png'], ['added', '.github/readme/new.png']]],
+  [false, [['deleted', 'README.md']]],
+  [false, [['modified', 'docs/README.md']]],
+  [false, [['modified', 'web/README.md']]],
+  [false, [['modified', '.github/workflows/ci.yml']]],
+  [false, [['added', '.github/readme.md']]],
+  [false, [['deleted', '.agents/skills/ui-screenshots/shots.json']]]
 ]
 fixtures.each_with_index do |(skips, files), index|
   safe = files.count { |status, path| safe_file.call(status, path) }
@@ -307,6 +328,15 @@ end
 assert.call(File.read(File.join(root, 'agent/test/codex-pins.ts')).include?('":(exclude)changelog.d/**"'), true, 'agent pin scan excludes changelog.d')
 component_refs, _, refs_status = Open3.capture3('git', '-C', root, 'grep', '-l', '-F', 'changelog.d', '--', 'api', 'web', 'controller', 'agent', 'docs', 'deploy/chart', 'e2e', ':!agent/test/codex-pins.ts')
 assert.call([refs_status.exitstatus, component_refs], [1, ''], 'no direct component reference to changelog.d')
+# The README screenshot roots are safe only while no component or e2e tree names them;
+# README.md (exact path) is read by check-docs:web, which lint-repo runs unconditionally.
+# Dynamic reader caveat: rollupbench loadTextPool can sample README.md and tracked skill
+# text, but its corpus test checks behavior and pins no sampled content or digest.
+# Re-audit these entries if that test gains a digest, as for changelog.d above.
+%w[ui-screenshots .github/readme].each do |needle|
+  refs, _, refs_st = Open3.capture3('git', '-C', root, 'grep', '-l', '-F', needle, '--', 'api', 'web', 'controller', 'agent', 'docs', 'deploy/chart', 'e2e')
+  assert.call([refs_st.exitstatus, refs], [1, ''], "no direct component reference to #{needle}")
+end
 # Unlike changelog.d, prds/ already appears in runtime prompt/path strings, comments,
 # isolated fixture data and documentation. Exact audited files only, never directory
 # wildcards: a newly referencing file requires a reader audit before widening this list.
