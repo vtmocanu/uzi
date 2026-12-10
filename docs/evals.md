@@ -103,7 +103,7 @@ Before a reviewer reads the proposed tree (see [Grading](#grading)), the worker 
 These limits are fixed and do not grow with the base:
 
 - Up to 4,096 bytes per symlink target, subject to the filesystem's limit.
-- A deadline of up to 120 seconds for each reconstruction and export. Patch validation occurs before this deadline starts, and cleanup can finish after it expires.
+- A deadline of up to 120 seconds for each reconstruction and export. The binary-patch expansion check runs before this deadline is set. Symlink validation and cleanup can continue after it expires. The worker checks for expiry after symlink validation before returning the checkout for grading.
 
 Before the rebuild, the patch also goes through a binary-patch expansion check with a 128 MiB limit. A patch that check refuses closes the grade `artifact_mismatch` instead of `reviewer_unavailable`.
 
