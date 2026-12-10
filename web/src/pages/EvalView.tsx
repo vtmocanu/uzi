@@ -16,6 +16,8 @@ import type {
   EvalAdmissionCandidate,
   EvalAdmissionSummary,
   EvalPublicationDisclosure,
+  EvalReport,
+  EvalReportCandidate,
   EvalReviewer,
   EvalTrial,
   EvalView as EvalViewData,
@@ -39,6 +41,7 @@ import {
 } from "./evals/evalParts";
 import { DraftBanner, DraftReview } from "./evals/DraftReview";
 import { useEvalSnapshot } from "./evals/useEvalSnapshot";
+import { CandidateEvidence, ReportEvidence, TrialReportCells, reportIsSettled } from "./evals/EvalReportEvidence";
 
 /** The frozen view shows at most six trial rows (two candidates, up to three trials each). */
 const MAX_TRIAL_ROWS = 6;
@@ -86,12 +89,22 @@ function EvalViewPage({ id }: { id: string }) {
   const snap = useEvalSnapshot<EvalViewData>(id, {
     fetcher: (evalId, signal) =>
       api.getEval(evalId, signal).then((view) => {
-        observeRef.current(view);
+        if (!signal.aborted) observeRef.current(view);
         return view;
       }),
     idOf: (view) => view.id,
     isSettled: isEvalSettled,
+    handoffWhen: (view) => TERMINAL.has(view.status),
   });
+  const reportPhase = snap.view !== null && TERMINAL.has(snap.view.status);
+  const reportSnap = useEvalSnapshot<EvalReport>(id, {
+    enabled: reportPhase,
+    report: true,
+    fetcher: (evalId, signal) => api.getEvalReport(evalId, signal),
+    idOf: (report) => report.id,
+    isSettled: reportIsSettled,
+  });
+  const refresh = reportPhase ? reportSnap.refresh : snap.refresh;
   const [confirm, setConfirm] = useState<"cancel" | "delete" | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
@@ -115,9 +128,10 @@ function EvalViewPage({ id }: { id: string }) {
     navigate({ pathname: location.pathname, search: location.search, hash: location.hash }, { replace: true, state: null });
   }, [arrivedFromCreate, shown, navigate, location.pathname, location.search, location.hash]);
 
-  if (snap.unavailable) return <Unavailable />;
+  if (snap.unavailable || reportSnap.unavailable) return <Unavailable />;
 
-  const view = snap.view;
+  const report = reportSnap.view;
+  const view = report ?? snap.view;
   if (!view) {
     return (
       <div className="space-y-6">
@@ -150,7 +164,7 @@ function EvalViewPage({ id }: { id: string }) {
         // A 409 eval_state_conflict means the eval's state changed under the cancel: say so, then
         // show its current state, which the refetch below renders on this page.
         setNotice({ tone: "danger", text: stateRefusalLine(err) });
-        snap.refresh();
+        refresh();
         setBusy(false);
         setConfirm(null);
       },
@@ -164,7 +178,7 @@ function EvalViewPage({ id }: { id: string }) {
       (err: unknown) => {
         // holdout_teardown_pending: the eval stays until cleanup is confirmed.
         setNotice({ tone: "danger", text: deleteRefusalLine(err) });
-        snap.refresh();
+        refresh();
         setBusy(false);
         setConfirm(null);
       },
@@ -189,13 +203,16 @@ function EvalViewPage({ id }: { id: string }) {
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted">
               <EvalStatusBadge status={view.status} />
               <span>Revision {view.revision}</span>
-              <ReconnectStatus reconnecting={snap.reconnecting} inline />
+              <ReconnectStatus reconnecting={reportPhase ? reportSnap.reconnecting : snap.reconnecting} inline />
             </div>
           </div>
         }
         actions={
-          (canCancel || canDelete) && (
+          (reportPhase || canCancel || canDelete) && (
             <>
+              {reportPhase && (
+                <Button variant="secondary" onClick={refresh}>Refresh report</Button>
+              )}
               {canCancel && (
                 <Button variant="secondary" onClick={() => { setNotice(null); setConfirm("cancel"); }}>
                   Cancel eval
@@ -223,8 +240,10 @@ function EvalViewPage({ id }: { id: string }) {
       {view.status === "draft" && <DraftBanner revision={view.revision} />}
 
       <FrozenIdentity view={view} repo={repo} />
-      <Candidates candidates={summary.candidates ?? (summary.candidate ? [summary.candidate] : [])} />
-      <Trials trials={view.trials ?? []} settled={TERMINAL.has(view.status)} />
+      <Candidates candidates={summary.candidates ?? (summary.candidate ? [summary.candidate] : [])} counts={report?.candidate_counts} />
+      {reportPhase && !report && !reportSnap.reconnecting && <p role="status" className="text-sm text-muted">Loading report…</p>}
+      <Trials trials={view.trials ?? []} settled={reportPhase} report={report} />
+      {report && <ReportEvidence report={report} refresh={reportSnap.refresh} />}
 
       <div className="grid gap-4 lg:grid-cols-2">
         <LimitsAndSpend summary={summary} />
@@ -351,7 +370,7 @@ function FrozenIdentity({ view, repo }: { view: EvalViewData; repo: string }) {
 const HARNESS: Record<string, string> = { claude: "Claude", codex: "Codex" };
 const harnessName = (harness: string) => HARNESS[harness] ?? harness;
 
-function Candidates({ candidates }: { candidates: EvalAdmissionCandidate[] }) {
+function Candidates({ candidates, counts }: { candidates: EvalAdmissionCandidate[]; counts?: EvalReportCandidate[] | null }) {
   if (candidates.length === 0) return null;
   return (
     <section aria-labelledby="candidates-heading" className="space-y-3">
@@ -374,6 +393,7 @@ function Candidates({ candidates }: { candidates: EvalAdmissionCandidate[] }) {
                 ...(c.provider_id ? ([["Provider", <Mono key="provider">{c.provider_id}</Mono>]] as [string, ReactNode][]) : []),
               ]}
             />
+            <CandidateEvidence count={counts?.find((count) => count.label === c.label)} />
           </li>
         ))}
       </ul>
@@ -388,7 +408,7 @@ const STICKY_CELL =
   "sticky left-0 z-10 w-px whitespace-nowrap bg-surface px-4 py-3 shadow-[inset_-1px_0_0_0_rgb(var(--edge))]";
 
 // settled: the eval is terminal, so a trial without a run will never get one.
-function Trials({ trials, settled }: { trials: EvalTrial[]; settled: boolean }) {
+function Trials({ trials, settled, report }: { trials: EvalTrial[]; settled: boolean; report: EvalReport | null }) {
   const rows = trials.slice(0, MAX_TRIAL_ROWS);
   return (
     <section aria-labelledby="trials-heading" className="space-y-3">
@@ -414,6 +434,9 @@ function Trials({ trials, settled }: { trials: EvalTrial[]; settled: boolean }) 
                 <th scope="col" className="px-4 py-3 font-medium">Status</th>
                 <th scope="col" className="px-4 py-3 font-medium">Reason</th>
                 <th scope="col" className="px-4 py-3 font-medium">Run</th>
+                {report && ["Implementation", "Lead grade", ...(report.admission_summary.grading?.cross_reviewer ? ["Cross grade"] : []), "Holdout and joined verdict", "Patch"].map((header) => (
+                  <th key={header} scope="col" className="px-4 py-3 font-medium">{header}</th>
+                ))}
               </tr>
             </thead>
             <tbody className="divide-y divide-edge">
@@ -447,6 +470,7 @@ function Trials({ trials, settled }: { trials: EvalTrial[]; settled: boolean }) 
                         <span className="text-faint">{settled || t.failure_reason ? "No run" : "No run yet"}</span>
                       )}
                     </td>
+                    {report && <TrialReportCells report={report} trial={t} />}
                   </tr>
                 );
               })}

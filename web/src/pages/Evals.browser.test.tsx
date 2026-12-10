@@ -26,6 +26,8 @@ vi.mock("../lib/api", async (original) => ({
   ...(await original<typeof import("../lib/api")>()),
   api: {
     getEval: vi.fn(),
+    getEvalReport: vi.fn(),
+    getEvalPatch: vi.fn(),
     cancelEval: vi.fn(),
     deleteEval: vi.fn(),
     listRepos: vi.fn(),
@@ -147,6 +149,67 @@ describe.each(["dawn", "ember"])("eval detail at %s, 390px", (theme) => {
       const style = getComputedStyle(stop);
       expect(style.boxShadow, `${stop.tagName} ring`).not.toBe("none");
     }
+  });
+  it("keeps the settled evidence readable and reachable by keyboard", async () => {
+    await page.viewport(WIDTH, 844);
+    document.documentElement.setAttribute("data-theme", theme);
+    ctl.reset("fixtures");
+    vi.mocked(api.getEval).mockImplementation(evalsApi.getEval);
+    vi.mocked(api.getEvalReport).mockImplementation(evalsApi.getEvalReport);
+    vi.mocked(api.listRepos).mockResolvedValue({ repos: [{ id: "repo-uzi", path_with_namespace: "vtmocanu/uzi" }] as Repo[] });
+
+    render(
+      <MemoryRouter initialEntries={["/evals/eval-completed"]}>
+        <main className="min-w-0 px-4 py-4">
+          <Routes><Route path="/evals/:id" element={<EvalView />} /></Routes>
+        </main>
+      </MemoryRouter>,
+    );
+    await screen.findByRole("columnheader", { name: "Cross grade" });
+    const scroller = screen.getByRole("region", { name: "Trial table" });
+    const rows = within(scroller).getAllByRole("rowheader");
+    expect(rows.map((th) => th.textContent)).toEqual(["AA1", "BB1", "AA2", "BB2"]);
+    const a1 = within(rows[0].closest("tr")!);
+    expect(a1.getByText("Limit waits").nextElementSibling?.textContent).toBe("1");
+    const a2 = within(rows[2].closest("tr")!);
+    expect(a2.getByText("Reviewers disagree")).toBeTruthy();
+    expect(a2.getByText("Ungradable")).toBeTruthy();
+    const cost = a2.getByText("Trial cost").nextElementSibling;
+    expect(cost?.textContent).toBe("Unavailable");
+    const publication = screen.getByRole("region", { name: "Publication evidence" });
+    expect(within(publication).getByText(/optional browser tests.*app 15368/, { selector: "li" }).textContent).toContain("Ungraded");
+    expect(screen.getByText("Active time includes any usage-limit waits.")).toBeTruthy();
+
+    scroller.focus();
+    await userEvent.tab();
+    expect(document.activeElement).toBe(a1.getByRole("link", { name: "Open the run for trial A1" }));
+    await userEvent.tab();
+    expect(document.activeElement).toBe(a1.getByText("Trial token usage"));
+    await userEvent.tab();
+    const lead = a1.getAllByText("Rubric and reviewer")[0];
+    expect(document.activeElement).toBe(lead);
+    expect(lead.matches(":focus-visible")).toBe(true);
+    expect(getComputedStyle(lead).boxShadow).not.toBe("none");
+    await userEvent.keyboard("{Enter}");
+    expect(lead.closest("details")?.open).toBe(true);
+    expect(a1.getByText("Same model as trial")).toBeTruthy();
+    expect(a1.getAllByText("Score 5 of 5").length).toBeGreaterThan(0);
+    await userEvent.tab();
+    await userEvent.tab();
+    expect(document.activeElement).toBe(a1.getByText("Holdout evidence"));
+    await userEvent.tab();
+    expect(document.activeElement).toBe(a1.getByRole("button", { name: "Download patch for trial A1" }));
+    expect(api.getEvalPatch).not.toHaveBeenCalled();
+
+    scroller.scrollLeft = scroller.scrollWidth;
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    const box = scroller.getBoundingClientRect();
+    expect(scroller.scrollLeft).toBeGreaterThan(0);
+    for (const cell of rows) {
+      expect(getComputedStyle(cell).position).toBe("sticky");
+      expect(Math.abs(cell.getBoundingClientRect().left - box.left)).toBeLessThan(2);
+    }
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(WIDTH);
   });
 });
 

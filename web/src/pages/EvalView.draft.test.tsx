@@ -34,6 +34,7 @@ vi.mock("../lib/api", async (original) => ({
   ...(await original<typeof import("../lib/api")>()),
   api: {
     getEval: vi.fn(),
+    getEvalReport: vi.fn(),
     cancelEval: vi.fn(),
     deleteEval: vi.fn(),
     listRepos: vi.fn(),
@@ -55,6 +56,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   ctl.reset("empty");
   mocked.getEval.mockImplementation(evalsApi.getEval);
+  mocked.getEvalReport.mockImplementation(evalsApi.getEvalReport);
   mocked.cancelEval.mockImplementation(evalsApi.cancelEval);
   mocked.deleteEval.mockImplementation(evalsApi.deleteEval);
   mocked.confirmEval.mockImplementation(evalsApi.confirmEval);

@@ -21,9 +21,12 @@ import type {
   EvalHoldoutMetadata,
   EvalListItem,
   EvalListPage,
+  EvalPublicationCleanupVerification,
   EvalPublicationDisclosure,
   EvalPublicationPolicy,
   EvalPublicationPolicyInput,
+  EvalReport,
+  EvalReportCandidate,
   EvalReviewer,
   EvalStatus,
   EvalTrial,
@@ -36,7 +39,9 @@ import type { Harness, Run, RunStatus } from "../../lib/api";
 import { ApiError } from "../../lib/apiError";
 import {
   MOCK_EVAL_DEFAULT_BASE,
+  MOCK_EVAL_PATCH,
   MOCK_EVAL_TARGET_REF,
+  mockCompletedEvalEvidence,
   mockEvalPolicySeeds,
   mockEvalSeeds,
   mockHoldoutImageSeeds,
@@ -96,6 +101,8 @@ interface MockEval {
   finishedAt?: string;
   summary: EvalAdmissionSummary;
   trials: MockTrial[];
+  evidence?: Partial<EvalReport>;
+  verifiedCleanupId?: string;
   baseSha: string;
   implicitBase: boolean;
   idempotencyKey?: string;
@@ -243,8 +250,41 @@ function viewOf(e: MockEval): EvalView {
   });
 }
 
+function reportOf(e: MockEval): EvalReport {
+  const view = viewOf(e);
+  const grading = e.summary.grading !== undefined;
+  const counts = (e.summary.candidates ?? []).map(({ label }) => {
+    const count: EvalReportCandidate = { label, passes: 0, denominator: 0, infrastructure_failures: 0 };
+    for (const trial of e.trials) {
+      if (trial.candidate !== label) continue;
+      if (trial.status === "infra_failure") count.infrastructure_failures += 1;
+      else if (grading && (trial.status === "running" || (trial.status === "not_started" && !trial.failure_reason))) {
+        count.pending = (count.pending ?? 0) + 1;
+      } else if (grading && trial.status === "completed" && (trial.patch_size ?? 0) > 0) {
+        count.ungraded = (count.ungraded ?? 0) + 1;
+      } else if (grading || trial.status === "failed" || trial.status === "completed") {
+        count.denominator += 1;
+        if (!grading && trial.status === "completed" && (trial.patch_size ?? 0) > 0) count.passes += 1;
+      }
+    }
+    if (grading) {
+      count.all_trials_passed = count.passes < count.denominator ? "no"
+        : count.pending || count.ungraded || !count.denominator ? "unavailable" : "yes";
+    }
+    return count;
+  });
+  return clone({
+    ...view,
+    candidate_counts: counts,
+    cost_notice: "Only metered costs count toward the soft spend threshold. Subscription and unreported costs are unknown.",
+    timing_notice: "Active time includes any usage-limit waits.",
+    ...e.evidence,
+  });
+}
+
 function toRecord(seed: MockEvalSeed): MockEval {
   const summary = clone(seed.summary);
+  const trials = seed.trials.map((t) => ({ ...clone(t), id: mockUuid(1) }));
   return {
     id: seed.id,
     owned: seed.owned,
@@ -259,7 +299,8 @@ function toRecord(seed: MockEvalSeed): MockEval {
     failureReason: seed.failure_reason,
     finishedAt: seed.finished_at,
     summary,
-    trials: seed.trials.map((t) => ({ ...clone(t), id: mockUuid(1) })),
+    trials,
+    ...(seed.id === "eval-completed" ? { evidence: mockCompletedEvalEvidence(trials.map(trialView), mockUuid(0xb)) } : {}),
     baseSha: summary.base_sha,
     implicitBase: summary.publication?.implicit_base ?? true,
     requestedPublication: summary.publication?.reason === "local_requested" ? "local" : "",
@@ -271,7 +312,7 @@ function toRecord(seed: MockEvalSeed): MockEval {
 
 // ── Trial runs in the mock runs store ─────────────────────────────────────────
 
-// Run ids of trials admitted or cloned after load. Seeded owned trials use fixed suffixes 1..4 (data/evals.ts);
+// Run ids of trials admitted or cloned after load. Seeded owned trials use fixed suffixes (data/evals.ts);
 // this counter starts above them and is never reset, so a run id is never reused after a fixtures reset
 // (a discarded recovery archive is keyed by run id).
 let runIdSeq = 0x100;
@@ -310,6 +351,11 @@ function syncTrialRun(e: MockEval, t: MockTrial, seededAt?: string) {
       effort: cand.effort ?? null,
       model_source: null,
       title: null,
+      usage: t.usageFinalized ? {
+        input_tokens: 18_500, output_tokens: 1_940, cache_read_tokens: 2_500, cache_creation_tokens: 0,
+        cost_status: t.cost_status === "metered" ? "metered" : "unreported",
+        cost_usd: t.cost_usd ?? 0,
+      } : null,
       created_at: at,
       updated_at: at,
       status_since: at,
@@ -863,6 +909,38 @@ export const evalsApi = {
     return respond(viewOf(findEval(id)), signal);
   },
 
+  getEvalReport: async (id: string, signal?: AbortSignal): Promise<EvalReport> => {
+    requireSession();
+    throwIfAborted(signal);
+    return respond(reportOf(findEval(id)), signal);
+  },
+  getEvalPatch: async (id: string, trialId: string, signal?: AbortSignal): Promise<Blob> => {
+    requireSession();
+    throwIfAborted(signal);
+    const e = findEval(id);
+    const trial = e.trials.find((t) => t.id === trialId);
+    const retained = !e.finishedAt || Date.parse(e.finishedAt) > Date.now() - 30 * 24 * 60 * 60 * 1000;
+    if (trial?.patch_size === undefined || !retained) throw notFound();
+    return respond(new Blob(trial.patch_size === 0 ? [] : [MOCK_EVAL_PATCH], { type: "application/octet-stream" }), signal);
+  },
+  verifyEvalPublicationCleanup: async (publicationId: string, signal?: AbortSignal): Promise<EvalPublicationCleanupVerification> => {
+    requireSession();
+    throwIfAborted(signal);
+    const released = { publication_id: publicationId, stage: "released" } as const;
+    const ownerEvals = evals.filter((e) => e.owned);
+    if (ownerEvals.some((e) => e.verifiedCleanupId === publicationId)) return respond(released, signal);
+    for (const e of ownerEvals) {
+      const publication = e.evidence?.publications?.find((p) => p.rename_cleanup?.publication_id === publicationId);
+      if (!publication) continue;
+      publication.stage = "released";
+      publication.reason = "cleanup_verified";
+      delete publication.rename_cleanup;
+      e.verifiedCleanupId = publicationId;
+      return respond(released, signal);
+    }
+    throw notFound();
+  },
+
   createEval: async (body: EvalCreateRequest): Promise<EvalView> => {
     requireSession();
     const providers = Array.isArray(body.candidates) && body.candidates.some((candidate) => candidate?.provider_id)
@@ -1086,7 +1164,7 @@ export const evalMockControls = {
     t.status = outcome;
     t.elapsed_ms = 262_000;
     t.active_ms = 240_000;
-    if (outcome === "completed") t.patch_size = 1_800;
+    if (outcome === "completed") t.patch_size = MOCK_EVAL_PATCH.length;
     else t.failure_reason = "eval_trial_failed";
     syncTrialRun(e, t);
   },
@@ -1165,6 +1243,7 @@ export const evalMockControls = {
     for (let i = 0; i < count; i++) {
       const record = toRecord(mockEvalSeeds.find((s) => s.id === "eval-completed") as MockEvalSeed);
       record.id = mockUuid(0xc);
+      record.evidence = undefined;
       record.createdAt = new Date(Date.UTC(2020, 0, 1) + i * 60_000).toISOString();
       for (const t of record.trials) {
         if (!t.run_id) continue;

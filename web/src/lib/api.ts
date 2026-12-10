@@ -205,8 +205,10 @@ import type {
   EvalCreateRequest,
   EvalHoldoutMetadata,
   EvalListPage,
+  EvalPublicationCleanupVerification,
   EvalPublicationPolicy,
   EvalPublicationPolicyInput,
+  EvalReport,
   EvalView,
   HoldoutImageList,
 } from "./apiTypes";
@@ -473,6 +475,17 @@ async function request<T>(
   // Forwarded to fetch so a polling view can abort its in-flight read on a route change.
   signal?: AbortSignal,
 ): Promise<T> {
+  const res = await fetchApi(method, path, body, extraHeaders, signal);
+  return readApiJson<T>(res, notifyUnauthorized);
+}
+
+function fetchApi(
+  method: string,
+  path: string,
+  body?: unknown,
+  extraHeaders?: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<Response> {
   const headers: Record<string, string> = {};
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -484,14 +497,16 @@ async function request<T>(
   // Hidden traffic must never restore a vault, regardless of caller headers.
   if (typeof document !== "undefined" && document.hidden) headers["X-Uzi-Passive"] = "1";
 
-  const res = await fetch(`/api${path}`, {
+  return fetch(`/api${path}`, {
     method,
     headers,
     credentials: "same-origin",
     body: body !== undefined ? JSON.stringify(body) : undefined,
     signal,
   });
+}
 
+async function readApiJson<T>(res: Response, notifyUnauthorized = true): Promise<T> {
   let payload: unknown = null;
   const text = await res.text();
   if (text) {
@@ -1673,8 +1688,8 @@ const realApi = {
     }
     return request<CrossCheckHistoryDTO>("GET", `/cross-checks?${query}`);
   },
-  getRun: (id: string, reconciliationBeforeGateRevision?: number, passive = false) =>
-    request<{ run: Run }>("GET", `/runs/${id}${reconciliationBeforeGateRevision === undefined ? "" : `?reconciliation_before_gate_revision=${reconciliationBeforeGateRevision}`}`, undefined, passive ? { "X-Uzi-Passive": "1" } : undefined),
+  getRun: (id: string, reconciliationBeforeGateRevision?: number, passive = false, signal?: AbortSignal) =>
+    request<{ run: Run }>("GET", `/runs/${id}${reconciliationBeforeGateRevision === undefined ? "" : `?reconciliation_before_gate_revision=${reconciliationBeforeGateRevision}`}`, undefined, passive ? { "X-Uzi-Passive": "1" } : undefined, true, signal),
   /** The caller's own token/cost usage (PRD #40): lifetime + last-7-days + run count. */
   getUsage: () => request<SelfUsage>("GET", "/usage"),
   /** Factory-wide usage + per-user breakdown (PRD #40). Admin-only — a non-admin 403s. */
@@ -2709,6 +2724,16 @@ const realApi = {
     ),
   getEval: (id: string, signal?: AbortSignal) =>
     request<EvalView>("GET", `/evals/${encodeURIComponent(id)}`, undefined, undefined, true, signal),
+  getEvalReport: (id: string, signal?: AbortSignal) =>
+    request<EvalReport>("GET", `/evals/${encodeURIComponent(id)}/report`, undefined, undefined, true, signal),
+  verifyEvalPublicationCleanup: (publicationId: string, signal?: AbortSignal) =>
+    request<EvalPublicationCleanupVerification>("POST", `/evals/publication/verify-cleanup/${encodeURIComponent(publicationId)}`, undefined, undefined, true, signal),
+  getEvalPatch: async (id: string, trialId: string, signal?: AbortSignal): Promise<Blob> => {
+    const res = await fetchApi("GET", `/evals/${encodeURIComponent(id)}/trials/${encodeURIComponent(trialId)}/patch`, undefined, undefined, signal);
+    return res.ok ? res.blob() : readApiJson<never>(res);
+  },
+
+  // A changed form needs a new idempotency_key; a retried submit reuses the same one.
   // A changed form needs a new idempotency_key; a retried submit reuses the same one.
   createEval: (body: EvalCreateRequest) => request<EvalView>("POST", "/evals", body),
   // A 409 that carries a refreshed draft (publication admission changed) arrives as an ApiError

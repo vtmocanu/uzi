@@ -7,6 +7,8 @@ import type {
   EvalAdmissionSummary,
   EvalCandidate,
   EvalExpectedCheck,
+  EvalReport,
+  EvalReportGrade,
   EvalReviewer,
   EvalStatus,
   EvalTrial,
@@ -20,6 +22,16 @@ export const MOCK_EVAL_DEFAULT_BASE = "0123456789abcdef0123456789abcdef01234567"
 export const MOCK_EVAL_TARGET_REF = "refs/heads/main";
 
 const hex64 = (digit: string) => digit.repeat(64);
+
+export const MOCK_EVAL_PATCH = [
+  "diff --git a/retry.txt b/retry.txt",
+  "--- a/retry.txt",
+  "+++ b/retry.txt",
+  "@@ -1 +1 @@",
+  "-retry immediately",
+  "+retry with backoff",
+  "",
+].join("\n");
 
 /** The approved holdout image digests the mock instance starts with. */
 export const mockHoldoutImageSeeds: string[] = [`sha256:${hex64("a")}`, `sha256:${hex64("b")}`];
@@ -159,7 +171,7 @@ const settled = (candidate: string, ordinal: number, runId: string, extra: Parti
   limit_wait_count: 0,
   cost_status: "metered",
   cost_usd: 1.84,
-  patch_size: 2_310,
+  patch_size: MOCK_EVAL_PATCH.length,
   ...extra,
 });
 
@@ -197,11 +209,12 @@ export const mockEvalSeeds: MockEvalSeed[] = [
     status: "completed",
     revision: 3,
     finished_at: minsAgo(60 * 4),
-    summary: mockEvalSummary({ repoId: "repo-uzi", candidates: mockEvalCandidates(1, 1), publication: "draft_pr", cross: true }),
+    summary: mockEvalSummary({ repoId: "repo-uzi", candidates: mockEvalCandidates(2, 2), publication: "draft_pr", cross: true }),
     trials: [
-      settled("a", 1, trialRunId(2), { model_verdict: "pass", joined_verdict: "pass", disagree: false }),
-      // The worker pairs eval_trial_failed with a failed trial, never a completed one.
-      settled("b", 1, trialRunId(3), { status: "failed", model_verdict: "pass", joined_verdict: "fail", disagree: true, failure_reason: "eval_trial_failed" }),
+      settled("a", 1, trialRunId(2), { limit_wait_count: 1 }),
+      settled("b", 1, trialRunId(3), { status: "failed", patch_size: undefined, failure_reason: "eval_trial_failed" }),
+      settled("a", 2, trialRunId(5), { cost_status: "unreported", cost_usd: undefined }),
+      settled("b", 2, trialRunId(6)),
     ],
   },
   {
@@ -218,7 +231,7 @@ export const mockEvalSeeds: MockEvalSeed[] = [
     // No cost history for a candidate: the estimate is unknown (null), never zero.
     summary: mockEvalSummary({ repoId: "repo-atlas", candidates: mockEvalCandidates(1, 1), publication: "local", spend: null }),
     trials: [
-      settled("a", 1, trialRunId(4), { status: "cancelled", runTerminal: true, failure_reason: "cancelled" }),
+      settled("a", 1, trialRunId(4), { status: "cancelled", runTerminal: true, patch_size: undefined, failure_reason: "cancelled" }),
       // What a real cancel leaves on a trial that never started: not_started, reason cancelled, no run.
       { candidate: "b", ordinal: 1, status: "not_started", failure_reason: "cancelled" },
     ],
@@ -258,3 +271,102 @@ export const mockEvalSeeds: MockEvalSeed[] = [
     ],
   },
 ];
+
+export function mockCompletedEvalEvidence(trials: EvalTrial[], publicationId: string): Partial<EvalReport> {
+  const [a1, b1, a2, b2] = trials;
+  const usage = { input_tokens: 3_900, output_tokens: 435, cache_read_tokens: 850, cache_creation_tokens: 0, cost_status: "metered" } as const;
+  const grade = (trial: EvalTrial, reviewer: "lead" | "cross", verdict: "pass" | "fail"): EvalReportGrade => ({
+    trial_id: trial.id,
+    reviewer,
+    reviewer_shares_model: reviewer === (trial.candidate === "a" ? "lead" : "cross"),
+    usage,
+    cost_usd: 0.12,
+    result: {
+      rubric_version: 1,
+      verdict,
+      criteria: {
+        solves_issue: { score: 5, evidence: "Retries use bounded backoff." },
+        acceptance_criteria: { score: 4, evidence: "The receiver retries temporary failures." },
+        correctness: { score: 4, evidence: "Successful deliveries are not retried." },
+        tests: { score: verdict === "pass" ? 5 : 2, evidence: "Tests cover transient delivery failures." },
+        scope_discipline: { score: 5, evidence: "The change stays in webhook delivery." },
+        maintainability: { score: 4, evidence: "The existing retry helper is reused." },
+      },
+    },
+  });
+  const head = "b".repeat(40);
+  return {
+    trials: [
+      { ...a1, disagree: false, holdout: { verdict: "pass", elapsed_ms: 6_700 }, model_verdict: "pass", joined_verdict: "pass" },
+      b1,
+      { ...a2, disagree: true, holdout: { verdict: "ungradable", reason: "verifier_unavailable" }, model_verdict: "fail", joined_verdict: "ungraded" },
+      { ...b2, disagree: false, holdout: { verdict: "pass", elapsed_ms: 4_300 }, model_verdict: "pass", joined_verdict: "pass" },
+    ],
+    grades: [
+      grade(a1, "lead", "pass"), grade(a1, "cross", "pass"),
+      grade(a2, "lead", "pass"), grade(a2, "cross", "fail"),
+      grade(b2, "lead", "pass"), grade(b2, "cross", "pass"),
+    ],
+    candidate_counts: [
+      { label: "a", passes: 1, denominator: 1, infrastructure_failures: 0, ungraded: 1, all_trials_passed: "unavailable" },
+      { label: "b", passes: 1, denominator: 2, infrastructure_failures: 0, all_trials_passed: "no" },
+    ],
+    preferences: [
+      ...(["lead", "cross"] as const).map((reviewer) => ({
+        ordinal: 1,
+        reviewer,
+        outcome: "one_sided",
+        reason: "trial_failed",
+        orders: [{ order: 1, skip_reason: "trial_failed" }, { order: 2, skip_reason: "trial_failed" }],
+      })),
+      {
+        ordinal: 2, reviewer: "lead", outcome: "inconsistent",
+        orders: [
+          { order: 1, x_trial_id: a2.id, y_trial_id: b2.id, result: { rubric_version: 1, preference: "X" }, usage, cost_usd: 0.09 },
+          { order: 2, x_trial_id: b2.id, y_trial_id: a2.id, result: { rubric_version: 1, preference: "X" }, usage, cost_usd: 0.09 },
+        ],
+      },
+      {
+        ordinal: 2, reviewer: "cross", outcome: "tie",
+        orders: [
+          { order: 1, x_trial_id: a2.id, y_trial_id: b2.id, result: { rubric_version: 1, preference: "tie" }, usage, cost_usd: 0.09 },
+          { order: 2, x_trial_id: b2.id, y_trial_id: a2.id, result: { rubric_version: 1, preference: "tie" }, usage, cost_usd: 0.09 },
+        ],
+      },
+    ],
+    preference_tallies: [
+      { reviewer: "lead", compared: 1, requested: 2, outcomes: { one_sided: 1, inconsistent: 1 } },
+      { reviewer: "cross", compared: 1, requested: 2, outcomes: { one_sided: 1, tie: 1 } },
+    ],
+    publications: [
+      {
+        trial_id: a1.id,
+        stage: "published",
+        ci_on_live_target: {
+          pr_id: 14001, pr_number: 298, repository_id: 8001,
+          source_ref: `refs/heads/uzi/eval/eval-completed/${"a".repeat(32)}`,
+          target_ref: MOCK_EVAL_TARGET_REF,
+          head_sha: head,
+          published_base_sha: MOCK_EVAL_DEFAULT_BASE,
+          checks: [
+            { app_id: 15368, name: "build", status: "passed", check_run_id: 40302, observed_at: minsAgo(240), observed_base_sha: MOCK_EVAL_DEFAULT_BASE },
+            // A skipped check is exposed as ungraded by the owner report.
+            { app_id: 15368, name: "optional browser tests", status: "ungraded", observed_at: minsAgo(240), observed_base_sha: MOCK_EVAL_DEFAULT_BASE },
+          ],
+        },
+      },
+      {
+        trial_id: a2.id,
+        stage: "manual_cleanup",
+        reason: "draft_route_renamed",
+        rename_cleanup: {
+          publication_id: publicationId,
+          source_ref: `refs/heads/uzi/eval/eval-completed/${"b".repeat(32)}`,
+          repository_id: "8001",
+          forge_origin: "https://github.com",
+        },
+      },
+    ],
+    publication_ci_notice: "CI on live target records observed check evidence. A target move and return between polls can go undetected. The tested merge SHA is unknown.",
+  };
+}

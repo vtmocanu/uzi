@@ -1,6 +1,6 @@
 # PRD #4814: Evals tab
 
-**Status**: In progress (M1 and M2 shipped in #5080, with mock and test follow-ups in #5086; M3 and M4 pending)  
+**Status**: In progress (M1 and M2 shipped in #5080, with mock and test follow-ups in #5086; M3 implemented on the second delivery branch; M4 pending)
 **Priority**: Normal  
 **Umbrella**: #4808  
 **Prerequisites merged**: #4809, #4810, #4811, #4812 (M1 and M2), #4813. Holdouts
@@ -235,6 +235,13 @@ holdout results, and timings including the limit-wait disclosure. Keep pending,
 ungraded, failed, and unavailable values visually distinct.
 Acceptance: example 2. Check narrow and keyboard navigation, a skipped CI check,
 an unavailable cost and an active-time value that includes wait time.
+
+The second delivery branch adds the owner report to finished evals. It keeps trial
+and reviewer spend separate, shows rubric and pairwise evidence, distinguishes
+the holdout verdict from the joined verdict, and renders live-target CI and
+rename cleanup. The report refreshes during visible automatic publication work,
+on return to the tab, and on request. The trial patch can be downloaded on demand
+while it is retained.
 
 ### M4. Render statistics and trade-offs
 

@@ -1185,3 +1185,47 @@ describe("confirming a cancelled draft", () => {
     await expectReason(confirmAt(view), 409, "eval_revision_conflict");
   });
 });
+
+describe("owner eval report and patch", () => {
+  it("seeds four trials with both reviewers, held cleanup, and downloadable patch bytes", async () => {
+    const report = await mockApi.getEvalReport("eval-completed");
+    expect(report.trials).toHaveLength(4);
+    expect(new Set(report.grades?.map((grade) => grade.reviewer))).toEqual(new Set(["lead", "cross"]));
+    expect(report.trials?.[2]).toMatchObject({
+      disagree: true, holdout: { verdict: "ungradable" }, joined_verdict: "ungraded", cost_status: "unreported",
+    });
+    const trial = report.trials![0];
+    expect(trial.limit_wait_count).toBe(1);
+    const patch = await mockApi.getEvalPatch(report.id, trial.id);
+    expect(patch).toBeInstanceOf(Blob);
+    expect(patch.size).toBe(trial.patch_size);
+    expect(await patch.text()).toContain("diff --git a/retry.txt b/retry.txt");
+    await expect(mockApi.getEvalPatch(report.id, report.trials![1].id)).rejects.toMatchObject({ status: 404 });
+    await expect(mockApi.getEvalPatch("eval-foreign", trial.id)).rejects.toMatchObject({ status: 404 });
+    await expect(mockApi.getEvalReport("eval-foreign")).rejects.toMatchObject({ status: 404 });
+
+    const publicationId = report.publications![1].rename_cleanup!.publication_id;
+    await expect(mockApi.verifyEvalPublicationCleanup(publicationId)).resolves.toEqual({ publication_id: publicationId, stage: "released" });
+    const refreshed = await mockApi.getEvalReport(report.id);
+    await expect(mockApi.verifyEvalPublicationCleanup(publicationId)).resolves.toEqual({ publication_id: publicationId, stage: "released" });
+    expect(refreshed.publications![1]).toMatchObject({ stage: "released", reason: "cleanup_verified" });
+    expect(refreshed.publications![1].rename_cleanup).toBeUndefined();
+  });
+
+  it("retains patch size after the patch expires and honors aborted owner reads", async () => {
+    const report = await mockApi.getEvalReport("eval-completed");
+    const trial = report.trials![0];
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(Date.now() + 31 * 24 * 60 * 60 * 1000));
+      await expect(mockApi.getEvalPatch(report.id, trial.id)).rejects.toMatchObject({ status: 404 });
+      expect((await mockApi.getEvalReport(report.id)).trials![0].patch_size).toBe(trial.patch_size);
+      const controller = new AbortController();
+      controller.abort();
+      await expect(mockApi.getEvalReport(report.id, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+      await expect(mockApi.getEvalPatch(report.id, trial.id, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

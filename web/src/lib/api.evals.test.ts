@@ -175,3 +175,48 @@ describe("admin holdout images", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 });
+
+describe("owner eval report", () => {
+  it("uses the owner session and forwards the signal on report, cleanup and binary patch routes", async () => {
+    vi.stubGlobal("document", { cookie: "uzi_csrf=tok", hidden: true });
+    const bytes = new Uint8Array([0, 10, 255]);
+    const fetch = stubFetch((url) => new Response(
+      url.endsWith("/patch") ? bytes : '{"publication_id":"p/1","stage":"released"}',
+    ));
+    const { signal } = new AbortController();
+    await api.getEvalReport("e/1", signal);
+    await expect(api.verifyEvalPublicationCleanup("p/1", signal)).resolves.toEqual({ publication_id: "p/1", stage: "released" });
+    const patch = await api.getEvalPatch("e/1", "t/1", signal);
+    expect(patch).toBeInstanceOf(Blob);
+    expect(new Uint8Array(await patch.arrayBuffer())).toEqual(bytes);
+    const calls = callsOf(fetch);
+    expect(calls.map(([url, init]) => `${init.method} ${url}`)).toEqual([
+      "GET /api/evals/e%2F1/report",
+      "POST /api/evals/publication/verify-cleanup/p%2F1",
+      "GET /api/evals/e%2F1/trials/t%2F1/patch",
+    ]);
+    for (const [, init] of calls) {
+      expect(init).toMatchObject({
+        credentials: "same-origin", signal,
+        headers: { "X-CSRF-Token": "tok", "X-Uzi-Passive": "1" },
+      });
+      expect(init.body).toBeUndefined();
+    }
+  });
+
+  it("parses a patch refusal as an ApiError and aborts an in-flight download", async () => {
+    vi.stubGlobal("document", { cookie: "", hidden: false });
+    stubFetch(() => new Response('{"error":"eval not found"}', { status: 404 }));
+    await expect(api.getEvalPatch("e1", "t1")).rejects.toMatchObject({
+      status: 404, body: { error: "eval not found" },
+    });
+
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    })));
+    const controller = new AbortController();
+    const pending = api.getEvalPatch("e1", "t1", controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  });
+});
