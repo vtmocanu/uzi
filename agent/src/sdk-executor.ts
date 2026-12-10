@@ -3073,7 +3073,7 @@ export class SdkExecutor implements Executor {
           const revisionItems = verdict.automatic === true ? verdict.items ?? [] : [];
           // The entry carries the structured items of an automatic revision, so a later revision with the same summary but
           // different items is not mistaken for a re-carry.
-          const revisionEntry = deliveredEntry("revision", feedback, JSON.stringify(revisionItems));
+          const revisionEntry = deliveredEntry(verdict.automatic === true ? "revision:auto" : "revision:human", feedback, JSON.stringify(revisionItems));
           const revisionEarlier = recordDeliveredTexts(state, [revisionEntry]);
           const revisionSessionless = (): string | undefined => {
             if (!sessionlessRebuildAllowed(ctx, state, revisionEarlier, [revisionEntry])) return undefined;
@@ -3394,7 +3394,10 @@ export class SdkExecutor implements Executor {
       // remediation): worker-authored turn prompts that own the next implement turn outright.
       // Owner follow-ups never ride this variable; they live in ownerBatch below.
       let followUp: string | undefined;
-      let completionRework: { text: string; answered: boolean } | undefined;
+      // Issue #5065: the follow-up text built from a park_run answer (bare answers, the question is not restated), so a
+      // session-less rebuild of the turn that carries it fails closed.
+      let parkRunFollowUp: string | undefined;
+      let completionRework:{ text: string; answered: boolean } | undefined;
       // Issue #1800 / #3137: the owner's follow-up batch (never empty), built (fillOwnerBatch) from steering ONLY immediately before an
       // ordinary implement prompt is built, carried across loop iterations, and cleared only when
       // the turn whose prompt held it first yields a model-evidencing event (evidencesModelProcessing;
@@ -3837,7 +3840,9 @@ export class SdkExecutor implements Executor {
         const firstOrdinaryOwner = (!interruptedOwnerDispatched || replay) && followUp === undefined && !reworkForTurn;
         // Issue #5065: the interrupted-owner context (snapshot note, interrupted-calls note) went to the model on an
         // EARLIER turn and does not ride this one, so a session-less rebuild of this turn cannot restate it.
-        const interruptedContextEarlier = interruptedContextDelivered && !replay;
+        // Only the replay of the very turn that carried it (a first ordinary owner) may restate it; the replay of a
+        // later turn (an ask_user answer reusing iteration 1) cannot.
+        const interruptedContextEarlier = interruptedContextDelivered && !(replay && firstOrdinaryOwner);
         const priorDecisionsMemo =
           firstImplementTurn &&
           !ctx.sessionId &&
@@ -3996,6 +4001,8 @@ export class SdkExecutor implements Executor {
           if (!sessionlessRebuildAllowed(ctx, state, earlierTexts, turnTexts.filter((t): t is string => !!t))) return undefined;
           if (reworkForTurn?.answered || hasClaimedOwnerCompletionScope(ctx) || drive.approvedContractSuperseded) return undefined;
           if (interruptedContextEarlier) return undefined;
+          // A park_run answer carries the bare answers without the question, which the fresh session never saw.
+          if (followUp !== undefined && followUp === parkRunFollowUp) return undefined;
           // An in-place replay that carries no note although the original dispatch delivered one (the calls getter
           // was invalidated by the re-arm) cannot restate what the lost session was told. Compared by presence:
           // each rendering fences its note with a fresh nonce.
@@ -4214,6 +4221,7 @@ export class SdkExecutor implements Executor {
             if (disposition.kind === "paused") { pausedAt = parkAt; break; }
             if (disposition.kind === "cancel") throw new PlanRejectedError("run cancelled while awaiting clarification");
             followUp = disposition.answers.join("\n") + "\n\n" + (parkRunEnabled(ctx, "implement") ? PARK_RUN_CONTINUATION : "");
+            parkRunFollowUp = followUp;
             iteration--;
             resetStallState();
             continue;

@@ -1836,10 +1836,34 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         declined(r, 4);
       });
 
-      // R7 (implement park): the switch lands while the lead's park_run question waits (question_reentry). The park turn
-      // delivered no owner text, and the re-asked answer rides the refused turn itself, so nothing is lost beyond the
-      // transcript every later turn's rebuild already forgoes (see C2 and L): the rebuild is allowed.
-      it("R7b: a refused resume of the turn after an implement park re-entry restarts on the rebuilt prompt", async () => {
+      // Mutation B2: the replay exemption `!replay` of the interrupted-context latch applies to a replay of a LATER
+      // first-implement turn. Turn J carried the snapshot and asked; the answer turn reuses iteration 1 without the
+      // snapshot, a switch interrupts it before model evidence, and the replay's refused resume must fail closed.
+      it("B2: a replay of the ask_user answer turn after the snapshot turn fails a refused resume closed", async () => {
+        const ask: Script = [{
+          type: "assistant", session_id: "sess-1",
+          message: { content: [{ type: "tool_use", id: "ta", name: "mcp__uzi__ask_user", input: { questions: [{ question: "Which db?" }] } }] },
+        } as unknown as SDKMessage, resultSuccess()];
+        const cancel = new AbortController();
+        const interrupt: Script = (signal) => { cancel.abort(new CredentialSwitchSignal()); return hangUntilAbort(signal); };
+        const r = await driveWith({
+          before: [ask, interrupt],
+          ctx: {
+            interruptedSnapshot: { base: "interrupted", interruptedEdits: false, commits: 0 },
+            config: { max_iterations: 5 },
+            signal: cancel.signal,
+            askUser: async () => ({ kind: "answer", answers: ["ANSWER-B2-TOKEN"] }),
+            reportIteration: async () => undefined,
+          },
+        }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
+        assert.ok(r.prompts.some((p) => /ANSWER-B2-TOKEN/.test(p)), "the answer reached the interrupted turn");
+        declined(r, 4);
+      });
+
+      // R7 (implement park): the switch lands while the lead's park_run question waits (question_reentry). The re-asked
+      // answer rides the refused turn as bare answers: the question is not restated, so the fresh session cannot be
+      // handed it and the rebuild fails closed.
+      it("R7b: a refused resume of the turn after an implement park re-entry fails closed", async () => {
         let n = 0;
         const r = await driveWith({
           ctx: {
@@ -1853,11 +1877,7 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
           },
           before: [[parkRunTurn(), resultSuccess()]],
         }, [refusalFrame("sess-1")], doneTurn("fresh-2"));
-        assert.strictEqual(r.outcome, undefined, String(r.outcome));
-        assert.strictEqual(r.turns.length, 4, "plan, park turn, the refused re-entry turn and its one restart");
-        assert.strictEqual(r.turns[3]!.resume, undefined, "the restart runs without resume");
-        assert.strictEqual(r.prompts[3]!.split("PARK-ANSWER-TOKEN").length - 1, 1, "the answer rides the rebuilt restart once");
-        assert.match(r.prompts[3]!, /could not be resumed after a credential switch/);
+        declined(r, 3);
       });
 
       // R12 (preapproved): an ordinary, non-seeded preapproved run that inherited a session from an earlier claim.
