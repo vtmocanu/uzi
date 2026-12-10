@@ -21,6 +21,12 @@
 //     --run <id>       run id for run-detail shots (/runs/<id>)
 //     --themes <list>  which themes to shoot (default light,dark)
 //     --deny <list>    extra comma-separated leak-scan substrings
+//     --blur <list>    comma-separated substrings (case-insensitive) blurred
+//                      in place before the shot (just the matched text)
+//     --blur-item <list>  like --blur, but blurs the whole list item
+//                      (li/tr/article, else parent) holding the match.
+//                      Blurred text is excluded from the leak scan. Keep blur
+//                      values on the command line, never in shots.json
 //     --port <n>       CDP port (default 9222)
 //     --no-branding    skip the branding vanilla-flip/restore
 //     --keep-open      leave the CDP connection open at the end
@@ -51,6 +57,9 @@ const REPO = opt("repo");
 const RUN = opt("run");
 const ONLY = opt("only") ? opt("only").split(",").map((s) => s.trim()) : null;
 const DO_BRANDING = !has("no-branding");
+const list = (n) => (opt(n) ? opt(n).split(",") : []).map((s) => s.trim().toLowerCase()).filter(Boolean);
+const BLUR = list("blur");
+const BLUR_ITEM = list("blur-item");
 const FORCE_THIN = has("force-thin"); // capture even when the downgrade guard says a shot is thin
 mkdirSync(STAGE, { recursive: true });
 
@@ -131,6 +140,17 @@ function leakScan(slug, theme, text) {
   return hits;
 }
 
+// Text the shot shows legibly: rendered text nodes outside [data-uzi-blur].
+const visibleText = (root) => root.evaluate((r) => {
+  const out = []; const tw = document.createTreeWalker(r, NodeFilter.SHOW_TEXT); let t;
+  while ((t = tw.nextNode())) {
+    const e = t.parentElement;
+    if (!e || e.closest("[data-uzi-blur]") || !e.checkVisibility()) continue;
+    out.push(t.data);
+  }
+  return out.join(" ");
+});
+
 const flags = [];
 async function shoot(shot, theme) {
   const vp = M.viewports[shot.viewport];
@@ -157,6 +177,40 @@ async function shoot(shot, theme) {
     await page.waitForTimeout(500);
   }
 
+  // --blur: blur just the matched text; --blur-item: blur its whole list item.
+  if (BLUR.length || BLUR_ITEM.length) {
+    const n = await page.evaluate(({ toks, items }) => {
+      let n = 0; const hits = []; const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); let t;
+      while ((t = tw.nextNode())) {
+        const d = t.data.toLowerCase();
+        if (t.parentElement && (toks.some((k) => d.includes(k)) || items.some((k) => d.includes(k)))) hits.push(t);
+      }
+      for (const t of hits) {
+        const d = t.data.toLowerCase();
+        if (!t.parentElement || t.parentElement.closest("[data-uzi-blur]")) continue;
+        if (items.some((k) => d.includes(k))) {
+          const el = t.parentElement.closest("li, tr, article") || t.parentElement;
+          el.setAttribute("data-uzi-blur", ""); el.style.filter = "blur(7px)"; n++; continue;
+        }
+        // wrap each token occurrence in a blurred span (split the text node in place)
+        let node = t;
+        for (;;) {
+          const low = node.data.toLowerCase();
+          let at = -1, len = 0;
+          for (const k of toks) { const i = low.indexOf(k); if (i !== -1 && (at === -1 || i < at)) { at = i; len = k.length; } }
+          if (at === -1) break;
+          const mid = node.splitText(at); const rest = mid.splitText(len);
+          const span = document.createElement("span");
+          span.setAttribute("data-uzi-blur", ""); span.style.filter = "blur(5px)"; span.style.display = "inline-block";
+          mid.parentNode.replaceChild(span, mid); span.appendChild(mid); n++;
+          node = rest;
+        }
+      }
+      return n;
+    }, { toks: BLUR, items: BLUR_ITEM });
+    if (n) console.log(`  blurred ${n} match(es) on ${shot.slug}-${theme}`);
+  }
+
   // downgrade guard 2: DOM richness (e.g. board must have enough cards).
   if (shot.richness && !FORCE_THIN) {
     const n = await page.evaluate((sel) => document.querySelectorAll(sel).length, shot.richness.domSelector);
@@ -165,6 +219,32 @@ async function shoot(shot, theme) {
       flags.push(`${shot.slug}: thin (${shot.richness.label} ${n} < ${shot.richness.min})`);
       return;
     }
+  }
+
+  // manifest "hide": headings whose nearest card is removed from the shot (e.g. a
+  // cross-check card that would dominate the plan-gate panel). Missing = no-op.
+  if (shot.hide?.length) {
+    // Kept beside the PNG so a wrong hide can be fixed offline, without re-creating the state.
+    writeFileSync(join(STAGE, `${shot.slug}-${theme}.dom.html`), await page.content());
+  }
+  for (const h of shot.hide || []) {
+    const n = await page.evaluate(({ h, panel }) => {
+      // Hide the heading's own card: its nearest rounded/bordered ancestor (else its parent),
+      // widened only through wrappers that add no text of their own. The panel the shot
+      // anchors on may CONTAIN that card, so never climb into an element holding the anchor.
+      const has = (el) => panel && el.textContent.toLowerCase().includes(panel.toLowerCase());
+      let n = 0;
+      for (const e of document.querySelectorAll("h1,h2,h3,h4,[role=heading]")) {
+        if (e.textContent.trim().toLowerCase() !== h.toLowerCase()) continue; // exact: "Plan cross-check (round 1) …" plan headings must not match
+        let el = e.parentElement?.closest('[class*="rounded"],[class*="border"],section') || e.parentElement;
+        if (!el || has(el)) continue;
+        while (el.parentElement && el.parentElement !== document.body && !has(el.parentElement) &&
+               el.parentElement.textContent.trim() === el.textContent.trim()) el = el.parentElement;
+        el.style.display = "none"; n++;
+      }
+      return n;
+    }, { h, panel: shot.panel || "" });
+    console.log(`  hid ${n} '${h}' card(s) on ${shot.slug}-${theme}`);
   }
 
   const file = join(STAGE, `${shot.slug}-${theme}.png`);
@@ -197,7 +277,7 @@ async function shoot(shot, theme) {
     const card = anchor.locator('xpath=ancestor-or-self::div[contains(@class,"rounded-xl") and (contains(@class,"border-edge") or contains(@class,"border-warn"))][1]');
     await card.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
     await page.waitForTimeout(400);
-    const cardText = await card.innerText().catch(() => "");
+    const cardText = await visibleText(card).catch(() => "");
     const hits = leakScan(shot.slug, theme, cardText);
     const buf = await card.screenshot({ type: "png" }).catch(() => null);
     if (!buf) {
@@ -211,7 +291,7 @@ async function shoot(shot, theme) {
     return;
   }
 
-  const pageText = await page.evaluate(() => document.body.innerText || "");
+  const pageText = await visibleText(page.locator("body"));
   const hits = leakScan(shot.slug, theme, pageText);
   const shotData = await cdp.send("Page.captureScreenshot", { format: "png", clip: { x: 0, y: 0, width: vp.width, height: vp.height, scale: 1 }, captureBeyondViewport: false });
   writeFileSync(file, Buffer.from(shotData.data, "base64"));

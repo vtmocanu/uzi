@@ -74,6 +74,19 @@ cleanup() {
   echo "cleanup…"
   rm -f "$BODYFILE" 2>/dev/null || true
   [ -n "$RUN_ID" ] && uzi run cancel "$RUN_ID" -m "screenshot fixture done" >/dev/null 2>&1 || true
+  # A cancelled run leaves a recovery hold that counts against the worker's capacity.
+  # This fixture never commits (plan-only, sleep milestones), so its OWN run's holds
+  # hold nothing worth keeping: wait for them to appear, then discard each by exact id.
+  if [ -n "$RUN_ID" ]; then
+    for _ in $(seq 1 24); do
+      HOLDS="$(uzi run recovery "$RUN_ID" 2>/dev/null | awk '$1 ~ /^[0-9a-f-]{36}$/ && / open / {print $1}')"
+      [ -n "$HOLDS" ] && break
+      sleep 5
+    done
+    for h in $HOLDS; do
+      uzi run discard "$RUN_ID" --hold "$h" --yes >/dev/null 2>&1 && echo "discarded fixture hold $h" || echo "could not discard hold $h on $RUN_ID: discard it by hand" >&2
+    done
+  fi
   # if the plan was approved, agents may have opened a branch/MR — close + delete it.
   for n in $(gh pr list --repo "$GHREPO" --head "agent/issue-$IID" --state all --json number -q '.[].number' 2>/dev/null); do
     gh pr close "$n" --repo "$GHREPO" --delete-branch >/dev/null 2>&1 || true
@@ -101,9 +114,10 @@ done
 [ -n "$RUN_ID" ] || { echo "could not start run after retries" >&2; exit 4; }
 echo "run: $RUN_ID"
 
-# 3) poll until the plan gate (awaiting_approval), up to ~6 min.
+# 3) poll until the plan gate (awaiting_approval), up to GATE_WAIT seconds (default
+# 900: planning plus a plan cross-check now routinely takes more than 6 minutes).
 echo "waiting for the plan gate…"
-for _ in $(seq 1 72); do
+for _ in $(seq 1 $(( ${GATE_WAIT:-900} / 5 ))); do
   ST="$(uzi run get "$RUN_ID" --json 2>/dev/null | grep -oE '"status"[: ]+"[^"]+"' | head -1 | sed -E 's/.*"([^"]+)"$/\1/')"
   echo "  status: ${ST:-?}"
   [ "$ST" = "awaiting_approval" ] && break
