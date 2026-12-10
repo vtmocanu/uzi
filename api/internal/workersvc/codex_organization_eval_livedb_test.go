@@ -168,6 +168,7 @@ func TestCodexOrganizationEvalQueueHealthLiveDB(t *testing.T) {
 	}{
 		{name: "trial needs only screening", want: reasonNoOrganizationEvalOutputGuardWorker},
 		{name: "trial also needs M2 operator", missing: capability.CodexProviderOperatorV1, want: reasonNoCodexProviderOperatorCapableWorker},
+		{name: "trial also needs current runtime", missing: capability.CodexRuntimeV3, want: reasonNoCurrentCodexRuntime},
 		{name: "trial also needs base eval", missing: capability.EvalTrialV1, want: reasonNoEvalTrialCapableWorker},
 		{name: "trial also needs reclaim", missing: capability.EvalTrialReclaimV1, want: reasonNoEvalTrialReclaimWorker},
 		{name: "pairwise grade needs only screening", pairwise: true, want: reasonNoOrganizationEvalOutputGuardWorker},
@@ -193,9 +194,24 @@ func TestCodexOrganizationEvalQueueHealthLiveDB(t *testing.T) {
 		providerCaps = append(providerCaps, capability.CodexProviderOperatorEvalV1)
 		f.env.exec(`INSERT INTO workers (id, user_id, name, token_hash, status, last_heartbeat_at, protocol_capabilities)
 			VALUES ($1, $2, 'provider-only', $3, 'online', now(), $4)`, other, f.userID, other[:], providerCaps)
-		if got := f.svc.queuedReasonAfterPrerequisites(f.env.ctx, now, row, nil, false); got != reasonNoProviderCapableWorker {
-			t.Fatalf("health reason with split capabilities = %q, want %q", got, reasonNoProviderCapableWorker)
+		check := func(stage string) {
+			t.Helper()
+			if got := f.svc.queuedReasonAfterPrerequisites(f.env.ctx, now, row, nil, false); got != reasonNoProviderCapableWorker {
+				t.Fatalf("%s: health reason = %q, want %q", stage, got, reasonNoProviderCapableWorker)
+			}
 		}
+		check("split capabilities")
+		fenced := uuid.New()
+		f.env.exec(`INSERT INTO workers (id, user_id, name, token_hash, status, last_heartbeat_at, protocol_capabilities, maintenance_fenced)
+			VALUES ($1, $2, 'fenced', $3, 'online', now(), $4, true)`, fenced, f.userID, fenced[:], caps)
+		check("worker missing the screen is fenced")
+		otherRun := uuid.New()
+		f.env.exec(`INSERT INTO runs (id, user_id, repo_id, kind, branch, issue_title, issue_description)
+			SELECT $1, user_id, repo_id, 'task', 'other-run', 'Other task', '' FROM runs WHERE id = $2`, otherRun, row.ID)
+		f.env.exec(`UPDATE workers SET kind='hosted', hosted_size='m', template_declared='base',
+			ephemeral=true, ephemeral_run_id=$2, maintenance_fenced=false, protocol_capabilities=array_append(protocol_capabilities, $3) WHERE id=$1`,
+			fenced, otherRun, capability.CodexProviderOperatorEvalV1)
+		check("screened worker is bound to another run")
 	})
 }
 
