@@ -20,6 +20,7 @@ import { stripDisplayCell, stripUnsafeChars } from "./safeText";
 import { SCHEDULE_SKIP_REASON_LABELS } from "./scheduleSkipReasons";
 import { REFUSAL_LABELS, refusalDetailLabel } from "./startPreview";
 import { supportsScheduleProvider } from "./scheduleProvider";
+import { trimProductText } from "./productText";
 
 type ScheduleRefusal = NonNullable<ScheduleSettingsPreview["refusal"]>;
 
@@ -72,7 +73,7 @@ export function schedulePreviewRequest(draft: SchedulePreviewDraft): ScheduleSet
   if (draft.credentialPatch !== undefined && draft.target !== "self_improve") {
     req.credential_override = draft.credentialPatch;
   }
-  req.model = draft.model.trim() || null;
+  req.model = trimProductText(draft.model) || null;
   req.override_subagent_model = draft.overrideSubagentModel;
   return req;
 }

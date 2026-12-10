@@ -520,14 +520,39 @@ describe("schedule providers", () => {
     await waitFor(() => expect(mockApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(saved.id, { provider: "none" }));
   });
 
-  it("keeps a provider edit sparse when the model differs only by outer whitespace", async () => {
+  it.each([" ", "\u0085"])("keeps a provider edit sparse for outer model whitespace %j", async (whitespace) => {
     const saved = schedFixture({ target: "issue", issue_iid: 142, model: "claude-custom" });
     mockApi.updateSchedule.mockResolvedValue(saved);
     openEdit(saved);
-    fireEvent.change(screen.getByLabelText("Custom model ID"), { target: { value: "claude-custom " } });
+    fireEvent.change(screen.getByLabelText("Custom model ID"), { target: { value: `claude-custom${whitespace}` } });
     chooseProvider("none");
     fireEvent.click(saveButton());
     await waitFor(() => expect(mockApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(saved.id, { provider: "none" }));
+  });
+
+  it("refuses a model suffix that the server treats as a format character", async () => {
+    const saved = schedFixture({ target: "issue", issue_iid: 142, model: "claude-custom" });
+    openEdit(saved);
+    fireEvent.change(screen.getByLabelText("Custom model ID"), { target: { value: "claude-custom\uFEFF" } });
+    chooseProvider("none");
+    expect(screen.getByText(/Model contains a newline, control, or format character/)).toBeTruthy();
+    expect(saveButton().disabled).toBe(true);
+    fireEvent.click(saveButton());
+    expect(mockApi.updateSchedule).not.toHaveBeenCalled();
+  });
+
+  it("clears a catalog model pin along with a provider edit", async () => {
+    const saved = schedFixture({ origin: "default", catalog_slug: "bug-triage", target: "sweep", model: "sonnet" });
+    mockApi.updateSchedule.mockResolvedValue(saved);
+    openEdit(saved);
+    const model = screen.getByLabelText("Model (optional)");
+    fireEvent.change(model, { target: { value: "inherit" } });
+    chooseProvider("none");
+    await waitFor(() => expect(saveButton().disabled).toBe(false));
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(mockApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(
+      saved.id, expect.objectContaining({ provider: "none", model: "" }),
+    ));
   });
 
   it("distinguishes providers with the same displayed name and engine", async () => {

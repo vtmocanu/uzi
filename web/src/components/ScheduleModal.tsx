@@ -70,6 +70,7 @@ import { supportsScheduleProvider } from "../lib/scheduleProvider";
 import { useSchedulePreview } from "../lib/useSchedulePreview";
 import { providerOptionLabel } from "../lib/providerOptionLabel";
 import { modelFieldWarning } from "../lib/agentTemplates";
+import { trimProductText } from "../lib/productText";
 import { browserTimezone } from "../lib/timezone";
 import {
   cronFromPreset,
@@ -373,8 +374,8 @@ export function ScheduleModal({
   // Applies to ALL targets (unlike guidance). Injection-suspect custom IDs are gated
   // below (modelWarning) mirroring the server's ValidateModel reject.
   const [model, setModel] = useState<string>(editing?.model ?? "");
-  const modelWarning = modelFieldWarning(model);
-  const modelPin = model.trim() || null;
+  const modelWarning = modelFieldWarning(model, trimProductText);
+  const modelPin = trimProductText(model) || null;
   // PRD #1247 M6/M7: per-schedule Anthropic credential override. Seeded from the stored
   // read-side override ({mode,label}); a pinned label is resolved to an id once the token
   // list loads. `credentialTouched` gates the omit-vs-send decision: an UNTOUCHED picker
@@ -786,7 +787,8 @@ export function ScheduleModal({
     remove_label_on_dispatch: removalPatch(),
     capacity_limit: capacityOn ? capacityLimit : null,
     capacity_room_needed: capacityOn ? capacityRoom : null,
-    model: modelPin,
+    // Catalog PATCH treats null as omission. An empty string clears an existing pin.
+    model: modelPin ?? (editing?.model ? "" : null),
     // PRD #929 M1: output mode on the prompt target only; explicit null clears to the
     // catalog default. Omitted (undefined) on non-prompt so the server never sees a stray field.
     output_mode:
