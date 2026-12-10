@@ -120,6 +120,39 @@ test("generation compatibility rechecks each actual encoded variant under the or
   ]);
 });
 
+test("marked telemetry stamps generation before feature negotiation", async () => {
+  const sent: Array<{ endpoint: string; generation?: number }> = [];
+  const client = new WorkerClient("http://fixture.invalid", "join-fixture", "test", nullLogger(), {
+    fetch: async (url, init) => {
+      const body = JSON.parse(String(init?.body)) as { claim_generation?: number };
+      sent.push({ endpoint: String(url).split("/").at(-1)!, generation: body.claim_generation });
+      return new Response(null, { status: 204 });
+    },
+  });
+  const post = async () => {
+    await client.postMessages(id, [{ kind: "status", agent: "worker", seq: 1, payload: {} }], generation);
+    await client.postUsage(id, { messages: [], legs: [{ leg_id: "fixture" }] }, generation);
+  };
+  await post();
+  await withEvalOutputGuard(claim(), key, post);
+  assert.deepEqual(sent, [
+    { endpoint: "messages", generation: undefined }, { endpoint: "usage", generation: undefined },
+    { endpoint: "messages", generation }, { endpoint: "usage", generation },
+  ]);
+});
+
+test("marked grade fails closed if its guarded logger cannot be installed", async () => {
+  const marked = claim();
+  marked.eval_grade!.mode = "single";
+  const unexpected = () => assert.fail("grade proceeded after the logger setup failed");
+  await assert.rejects(runEvalGrade(marked, {
+    client: { fetchEvalGradeInput: unexpected, postEvalGradeResult: unexpected },
+    git: {} as never, log: { ...nullLogger(), guarded() { throw new Error(key); } },
+    homeRoot: "", deadline: Date.now() + 10_000, signal,
+    claude: { runGrade: unexpected }, codex: { runGrade: unexpected }, postUsage: unexpected,
+  }), { message: "eval_output_guard_setup" });
+});
+
 test("marked telemetry requires HTTP 204 and rejects redirects on both generation attempts", async t => {
   const attempts: Array<{ generation?: number; path: string; method?: string }> = [];
   let redirected = 0;

@@ -60,7 +60,12 @@ export async function runEvalGrade(claim: EvalGradeClaim, options: EvalGradeOpti
   claim = { ...claim, secrets: { ...claim.secrets, provider } };
   return withEvalOutputGuard(claim, provider.credential, async () => {
     const guard = currentEvalOutputGuard(claim.run_id)!;
-    const log = guardedClaimLog(options.log, { forms: guard.forms, onRefusal: () => { guard.markRefused(); } });
+    let log: Logger;
+    try {
+      log = guardedClaimLog(options.log, { forms: guard.forms, onRefusal: () => { guard.markRefused(); } });
+    } catch {
+      throw new EvalOutputGuardError("eval_output_guard_setup");
+    }
     try {
       const codex: EvalGradeOptions["codex"] = {
         runGrade: (claim, prompt, checkout, home, signal, postUsage, cleanup, observeModel) =>
