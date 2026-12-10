@@ -23,7 +23,7 @@ Use `--effort a=high` or `--provider-id b=<provider-id>` for a candidate-specifi
 
 Use `uzi eval list` to find evals and `uzi eval get <eval-id>` to see the draft and current trials. Both show the eval's repository and issue (the CLI still works against an older server that omits them). `list --cursor <cursor>` continues a page. `get`, `list` and `report` support `--json`. `uzi eval cancel <eval-id>` stops admission, cancels active trial and grading work, and revokes holdout custody for teardown. Eval trial and holdout runs belong to their eval: inputs sent to them through `POST /api/runs/{id}/inputs` (cancel, follow-up, plan decisions, pause, extend and the other input kinds) or through the chat steer route, or the chat cancel route (except for an orphaned trial, below), are refused with HTTP 409 and reason `eval_input_not_allowed`. To stop one, use `uzi eval cancel <eval-id>`; a holdout run finishes once its teardown is confirmed. One exception: deleting an eval removes its trial links but can leave a nonterminal trial run behind. You can end that orphaned run with `uzi run cancel <run-id>` (`POST /api/runs/{id}/inputs` with kind `cancel`, or the chat cancel route, which submits the same input), which succeeds only once the run's eval trial link no longer exists. A trial of an existing eval is still refused with "this run is controlled through its eval; to stop it, cancel the eval", every other input on any eval trial is still refused, and so is resume-now. `uzi eval delete <eval-id>` removes a draft or a finished eval and its artifacts.
 
-The report distinguishes trials that never started, worker loss, and other failures. For older evals with neither a reviewer nor a holdout, a completed trial with a nonempty patch counts as a pass. Infrastructure failures are reported separately. Queue time ends at first start. Active time excludes budget pauses and includes usage-limit waits. A custom provider's response time contributes to trial duration. A trial whose base commit the capture cannot stage fails with `unsupported_base` before any model call; see [Repository size limits](#repository-size-limits).
+The report distinguishes trials that never started, worker loss, and other failures. For older evals with neither a reviewer nor a holdout, a completed trial with a nonempty patch counts as a pass. Infrastructure failures are reported separately. Queue time ends at first start. Active time excludes budget pauses and includes usage-limit waits. A base refused by preflight fails with `unsupported_base` before any model call. Worktree expansion that exceeds a capture allowance fails with `artifact_capture` after model work. See [Repository size limits](#repository-size-limits).
 
 Use `uzi eval patch --json` to receive the patch in the `patch_base64` field. For finished evals, patch bytes are retained for up to 30 days and subject to a 200 MiB patch-and-pack cap per owner. Size and outcome summaries remain after artifact removal. Ordinary trials have no hard sandbox disk quota on a cold fetch or checkout.
 
@@ -58,7 +58,7 @@ The check covers the base tree itself: its entries, files, listing, file content
 The capture takes its allowances from the base the check admitted. Exceeding one ends the trial with `artifact_capture`. These allowances are relative to the base:
 
 - Up to 8,192 paths that are not in the base.
-- A listing up to the base's listing plus 2 MiB, directory records included.
+- A listing up to the base's listing plus 2 MiB, with directory records counted when listing trees. This includes the final staged tree.
 - Worktree reads up to the base's file content plus 64 MiB.
 - Attribute output, stdout and stderr each, up to 6 × (the base's listing plus 2 MiB).
 
@@ -102,8 +102,8 @@ Before a reviewer reads the proposed tree (see [Grading](#grading)), the worker 
 
 These limits are fixed and do not grow with the base:
 
-- Symlink targets shorter than 4,096 bytes.
-- 120 seconds for each reconstruction and export.
+- Up to 4,096 bytes per symlink target, subject to the filesystem's limit.
+- A deadline of up to 120 seconds for each reconstruction and export. Patch validation occurs before this deadline starts, and cleanup can finish after it expires.
 
 Before the rebuild, the patch also goes through a binary-patch expansion check with a 128 MiB limit. A patch that check refuses closes the grade `artifact_mismatch` instead of `reviewer_unavailable`.
 

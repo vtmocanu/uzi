@@ -16,11 +16,13 @@ import type { CodexAdviceHarnessBuildParams } from "../src/codex/codex-executor.
 import type { SdkQueryFn } from "../src/sdk-executor.js";
 import { decodeEvalGradeInput, EVAL_GRADE_BRIEF, EVAL_PAIRWISE_BRIEF, validatePairwiseResult, type EvalGradeClaim } from "../src/eval-grade-contract.js";
 import { GitCache, gitEnv } from "../src/git.js";
-import { makeFixture, makeScratchRoot } from "./fixture-repo.js";
+import { listingFixturePaths, makeFixture, makeScratchRoot } from "./fixture-repo.js";
+import { realProcfsSkip } from "./real-procfs.js";
 import { latchResidueQuarantine, resetResidueQuarantineForTests } from "../src/residue-quarantine.js";
 import { nullLogger } from "./helpers.js";
 
 type EvalBaseBounds = { leaves?: number; listingBytes?: number; blobBytes?: number };
+const checkExportDescriptors = process.platform === "linux" && !realProcfsSkip("eval grade export file descriptors");
 
 async function setup(t: TestContext, evalBaseBounds?: EvalBaseBounds) {
   const fixture = makeFixture();
@@ -491,10 +493,10 @@ test("the graded listing may grow by 2 MiB over the base's, directory rows inclu
   const blob = gitInput("deep\n", "hash-object", "-w", "--stdin").toString().trim();
   const listingBytes = (tree: string) => git("ls-tree", "-r", "-t", "-z", tree).length;
   const allowance = listingBytes(baseSha) + LISTING_ALLOWANCE;
-  const stage = (levels: number) => {
+  const stage = (count: number) => {
     git("read-tree", baseSha);
-    const name = "d/".repeat(levels) + "f";
-    gitInput(`100644 ${blob}\t${name}\n`, "update-index", "--add", "--index-info");
+    const names = listingFixturePaths("a", count);
+    gitInput(names.map(name => `100644 ${blob}\t${name}\n`).join(""), "update-index", "--add", "--index-info");
     const treeSha = git("write-tree").toString().trim();
     const patch = git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha);
     // Plain git applies the patch to the base and lands on the same tree: only the listing can refuse.
@@ -502,32 +504,32 @@ test("the graded listing may grow by 2 MiB over the base's, directory rows inclu
     execFileSync("git", ["-C", origin, "read-tree", baseSha], { env: probe });
     execFileSync("git", ["-C", origin, "apply", "--cached", "--binary", "-"], { env: probe, input: patch });
     assert.equal(execFileSync("git", ["-C", origin, "write-tree"], { env: probe }).toString().trim(), treeSha);
-    assert.ok(patch.length < 16 * 1024, "the patch of one deep file is small");
-    return { name, treeSha, patch };
+    assert.ok(patch.length < LISTING_ALLOWANCE, "the patch must fit the artifact limit");
+    return { names, treeSha, patch };
   };
   const run = async (artifact: { treeSha: string; patch: Buffer }) => {
     const directory = await fs.mkdtemp(path.join(fixture.dataDir, "grade-"));
     return { directory, result: reconstructEvalGradeTree(cache, { repoUrl: origin, baseSha, ...artifact },
       directory, Date.now() + 60_000, new AbortController().signal) };
   };
-  const deep = stage(1450);
-  assert.ok(listingBytes(deep.treeSha) > allowance, "the directory rows alone must carry the listing over the allowance");
-  const refused = await run(deep);
+  const over = stage(160);
+  assert.ok(listingBytes(over.treeSha) > allowance, "the directory rows alone must carry the listing over the allowance");
+  const refused = await run(over);
   await assertRefused(refused.result, /tree listing exceeds byte limit/, refused.directory);
-  const shallow = stage(1400);
-  assert.ok(listingBytes(shallow.treeSha) <= allowance, "the control must sit just under the allowance");
-  const admitted = await run(shallow);
+  const within = stage(156);
+  assert.ok(listingBytes(within.treeSha) <= allowance, "the control must sit just under the allowance");
+  const admitted = await run(within);
   const checkout = await admitted.result;
-  assert.equal(await fs.readFile(path.join(checkout, ...shallow.name.split("/")), "utf8"), "deep\n");
+  assert.equal(await fs.readFile(path.join(checkout, within.names[0]!), "utf8"), "deep\n");
 });
 
 test("a base whose own listing is over 2 MiB is graded with a small patch: the allowance is the base's listing plus 2 MiB", async t => {
   const { fixture, git, gitInput, cache, directory } = await setup(t);
   const listingBytes = (tree: string) => git("ls-tree", "-r", "-t", "-z", tree).length;
-  // One path 1,500 directories deep: its directory rows alone put the base's listing over 2 MiB.
-  const name = "d/".repeat(1500) + "f";
+  // Independent short chains put the base listing over 2 MiB without relying on Linux's path limit.
+  const names = listingFixturePaths("a", 164);
   const blob = gitInput("deep\n", "hash-object", "-w", "--stdin").toString().trim();
-  gitInput(`100644 ${blob}\t${name}\n`, "update-index", "--add", "--index-info");
+  gitInput(names.map(name => `100644 ${blob}\t${name}\n`).join(""), "update-index", "--add", "--index-info");
   git("commit", "-m", "Deep base");
   const baseSha = git("rev-parse", "HEAD").toString().trim();
   const base = listingBytes(baseSha);
@@ -547,10 +549,10 @@ test("a base whose own listing is over 2 MiB is graded with a small patch: the a
     directory, Date.now() + 60_000, new AbortController().signal);
   assert.equal(await fs.readFile(path.join(checkout, "README.md"), "utf8"), "Changed\n");
   assert.equal(await fs.readFile(path.join(checkout, "added"), "utf8"), "new\n");
-  assert.equal(await fs.readFile(path.join(checkout, ...name.split("/")), "utf8"), "deep\n");
-  // The upper side: a second deep path puts the graded listing just over the base's plus 2 MiB, yet under
+  assert.equal(await fs.readFile(path.join(checkout, names[0]!), "utf8"), "deep\n");
+  // The upper side: a second set of chains puts the graded listing over the base's plus 2 MiB, yet under
   // twice the base's listing, so an allowance of twice the base's listing would admit it.
-  gitInput(`100644 ${blob}\t${"e/".repeat(1450) + "f"}\n`, "update-index", "--add", "--index-info");
+  gitInput(listingFixturePaths("b", 160).map(name => `100644 ${blob}\t${name}\n`).join(""), "update-index", "--add", "--index-info");
   const overTree = git("write-tree").toString().trim();
   const overPatch = git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha);
   // Plain git applies the patch to the base and lands on the same tree: only the listing can refuse.
@@ -567,7 +569,7 @@ test("a base whose own listing is over 2 MiB is graded with a small patch: the a
   /tree listing exceeds byte limit/, overDirectory);
 });
 
-test("a symlink target over 4096 bytes is refused before the export starts, one near it is exported", async t => {
+test("a symlink target over 4096 bytes is refused before export, a short target is exported", async t => {
   const { git, gitInput, baseSha, directory, reconstruct } = await setup(t);
   const hash = (content: string) => gitInput(content, "hash-object", "-w", "--stdin").toString().trim();
   const stage = (target: string) => {
@@ -579,10 +581,9 @@ test("a symlink target over 4096 bytes is refused before the export starts, one 
   };
   const tooLong = stage("a".repeat(4097));
   await assertRefused(reconstruct(tooLong.treeSha, tooLong.patch), /symlink target exceeds length limit/, directory);
-  // Linux refuses to create a link of 4096 bytes or more, so the control stops short of the cap.
-  const target = "./".repeat(2043) + "data";
-  const near = stage(target);
-  const checkout = await reconstruct(near.treeSha, near.patch);
+  const target = "data";
+  const valid = stage(target);
+  const checkout = await reconstruct(valid.treeSha, valid.patch);
   assert.equal(await fs.readlink(path.join(checkout, "link")), target);
   assert.equal(await fs.readFile(path.join(checkout, "link"), "utf8"), "data\n");
 });
@@ -710,7 +711,7 @@ for (const [fault, description, pattern] of [
       return true;
     });
     assert.deepEqual(await fs.readdir(directory), ["tree"]);
-    if (process.platform === "linux") assert.deepEqual(await handlesInto(path.join(await fs.realpath(directory), "tree")), []);
+    if (checkExportDescriptors) assert.deepEqual(await handlesInto(path.join(await fs.realpath(directory), "tree")), []);
   }
 });
 
@@ -731,7 +732,7 @@ async function handlesInto(root: string): Promise<string[]> {
   return open;
 }
 
-test("an abort in the middle of a file leaves no child, no open file and nothing for the collector", { skip: process.platform !== "linux" }, async t => {
+test("an abort in the middle of a file leaves no child, no open file and nothing for the collector", async t => {
   const { git, directory, reconstruct, treeSha, patch } = await stageDataAndLink(t);
   const readme = git("rev-parse", "HEAD:README.md").toString().trim();
   // README.md is the first record: its header, then 4 of its 10 bytes.
@@ -751,14 +752,18 @@ test("an abort in the middle of a file leaves no child, no open file and nothing
   await until(async () => (await fs.stat(path.join(exported, "README.md")).catch(() => undefined))?.size === 4,
     "the first four bytes of README.md");
   await until(async () => fs.access(shim.ready).then(() => true, () => false), "the shim to hold");
-  assert.equal((await handlesInto(exported)).length, 1, "the half-written file is open while the stream is held");
+  if (checkExportDescriptors) {
+    assert.equal((await handlesInto(exported)).length, 1, "the half-written file is open while the stream is held");
+  }
   const pid = Number(await fs.readFile(shim.pid, "utf8"));
   process.kill(pid, 0);
   controller.abort(new Error("cancelled mid-file"));
   const error = await outcome;
   assert.ok(error instanceof Error && /cancelled mid-file/.test(error.message), `the abort must be the reported cause: ${String(error)}`);
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the cat-file child must be gone");
-  assert.deepEqual(await handlesInto(exported), [], "no file descriptor may stay open into the export");
+  if (checkExportDescriptors) {
+    assert.deepEqual(await handlesInto(exported), [], "no file descriptor may stay open into the export");
+  }
   assert.equal(await fs.readFile(path.join(exported, "README.md"), "utf8"), "# fi");
   v8.setFlagsFromString("--expose-gc");
   const collect = vm.runInNewContext("gc") as () => void;

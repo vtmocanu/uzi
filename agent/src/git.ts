@@ -10452,12 +10452,13 @@ export class GitCache {
     const bytes = (args: string[], input?: Buffer) => this.runGitAsRunnerBytes(clonePath, args, {
       env, input, maxBuffer: EVAL_ARTIFACT_LIMIT + 1,
     });
+    const listTree = (object: string, maxBuffer: number) => this.runGitAsRunnerBytes(clonePath, [
+      "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "ls-tree", "-r", "-t", "-z", object,
+    ], { env, maxBuffer });
     try {
       const parent = (await git(["rev-parse", "--verify", "HEAD^{commit}"])).trim();
       // Prove the base is the listing the preflight measured before any limit derived from it is used.
-      const baseListing = await this.runGitAsRunnerBytes(clonePath, [
-        "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "ls-tree", "-r", "-t", "-z", base,
-      ], { env, maxBuffer: Math.max(admission.listingBytes, EVAL_METADATA_LIMIT) });
+      const baseListing = await listTree(base, Math.max(admission.listingBytes, EVAL_METADATA_LIMIT));
       if (baseListing.exceeded) throw new Error("eval base listing changed");
       if (baseListing.code !== 0) throw new Error("eval staging Git command failed");
       if (baseListing.stdout.length !== admission.listingBytes ||
@@ -10465,6 +10466,12 @@ export class GitCache {
         throw new Error("eval base listing changed");
       }
       const tree = await this.stageEvalTree(clonePath, parent, base, evalLeafMap(baseListing.stdout), admission, conversionRepo, env);
+      // The input index lists leaves only. Apply grading's directory-inclusive limit to the result.
+      const stagedListing = await listTree(tree, admission.listingBytes + EVAL_METADATA_LIMIT);
+      if (stagedListing.exceeded && stagedListing.exceededStream === "stdout") {
+        throw new Error("eval staged tree listing exceeds byte limit");
+      }
+      if (stagedListing.exceeded || stagedListing.code !== 0) throw new Error("eval staging Git command failed");
       if (await git(["ls-tree", tree, "--", ".uzi/scratch"])) throw new Error("tracked eval scratch");
       // The binary diff and patch round trip can inflate both sides before emitting
       // any output. Size the exact changed blobs first, including deletions.

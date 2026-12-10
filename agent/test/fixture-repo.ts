@@ -11,6 +11,12 @@ export interface Fixture {
   cleanup(): void;
 }
 
+/** Independent, short directory chains that make a recursive tree listing much larger than its leaf list. */
+export function listingFixturePaths(prefix: string, count: number): string[] {
+  const chain = `${"d".repeat(22)}/`.repeat(30);
+  return Array.from({ length: count }, (_, index) => `${prefix}-${String(index).padStart(3, "0")}/${chain}f`);
+}
+
 /**
  * Turn git's AUTO-MAINTENANCE off in a throwaway repo (issue #127).
  *

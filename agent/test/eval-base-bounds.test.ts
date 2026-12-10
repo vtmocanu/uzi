@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import { deflateSync } from "node:zlib";
 import { EVAL_ARTIFACT_LIMIT, type EvalPublicationScanInputs } from "../src/eval-trial.js";
 import { GitCache, gitEnv, type GitCacheOptions } from "../src/git.js";
-import { makeFixture } from "./fixture-repo.js";
+import { listingFixturePaths, makeFixture } from "./fixture-repo.js";
 import { nullLogger } from "./helpers.js";
 
 // Issue #5090 m1: the eval trial base is admitted by its own measured size (leaves, listing bytes,
@@ -20,7 +20,14 @@ import { nullLogger } from "./helpers.js";
 const MIB = 1024 * 1024;
 // A base with more files than the old fixed 8,192 staging path budget.
 const LARGE_FILES = 8_300;
-const hasGitleaks = fs.existsSync("/usr/local/bin/gitleaks");
+const gitleaksBin = (process.env.PATH ?? "").split(path.delimiter).map(dir => path.resolve(dir, "gitleaks")).find(file => {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+});
 
 type EvalBounds = NonNullable<GitCacheOptions["evalBaseBounds"]>;
 type Entry = { path: string; data?: Buffer | string; oid?: string; mode?: string };
@@ -892,9 +899,11 @@ test("on a large base, the optional publication scan is gated at 16,384 changed 
   assert.equal(delivered.length, 1, "16,386 changed entries are over the gate");
 });
 
-test("the publication scan refuses more than 16,384 path components", { skip: !hasGitleaks }, async t => {
+test("the publication scan refuses more than 16,384 path components",
+  { skip: !gitleaksBin && process.env.GITHUB_ACTIONS !== "true" }, async t => {
+  assert.ok(gitleaksBin, "CI installs gitleaks on PATH");
   const r = newRepo(t);
-  const cache = r.cache();
+  const cache = new GitCache(r.dataDir, nullLogger(), undefined, { gitleaksBin });
   const inputs = (names: string[]): EvalPublicationScanInputs => ({
     text: [Buffer.from("plain text\n")],
     sides: [names.map(name => ({ name: Buffer.from(name), body: Buffer.from("ok\n") }))],
@@ -1025,10 +1034,8 @@ function longListingBase(r: Repo): string {
   return base;
 }
 
-// The capture reads three listings of the candidate's repository, each sized from the admission and not
-// from the fixed 2 MiB metadata limit: the re-listing of the base (the cap max(listingBytes, 2 MiB)), the
-// listing of HEAD's tree when HEAD is not the base, and `ls-files --stage` (each admission.listingBytes + 2 MiB).
-// The first test below pins the re-listing and the index listing, the second also pins the parent listing.
+// The capture sizes its base re-listing, parent tree, staging index and final tree reads from the admission.
+// The first test pins the base, staging index and final tree caps. The second also pins the parent cap.
 
 test("a base whose listing is over 2 MiB is admitted and a one-file change is captured (re-listing and index listing)", async t => {
   const r = newRepo(t);
@@ -1047,11 +1054,13 @@ test("a base whose listing is over 2 MiB is admitted and a one-file change is ca
   assert.equal(artifact.patch.toString().match(/^diff --git /gm)?.length, 1);
   assert.match(artifact.patch.toString(), /\+# changed/);
 
-  // The two listings above 2 MiB were read whole, with HEAD being the base so no third one was needed.
+  // HEAD is the base, so the two tree listings are the base and the final staged tree.
   const listings = calls.filter(call => call.args.includes("ls-tree"));
-  assert.equal(listings.length, 1);
+  assert.equal(listings.length, 2);
   assert.ok(listings[0]!.args.includes(base) && listings[0]!.stdout.length === listing.length && !listings[0]!.exceeded);
   assert.equal(listings[0]!.maxBuffer, Math.max(admission.listingBytes, 2 * MIB), "the re-listing cap");
+  assert.ok(listings[1]!.args.includes(artifact.tree) && listings[1]!.stdout.length > 2 * MIB && !listings[1]!.exceeded);
+  assert.equal(listings[1]!.maxBuffer, admission.listingBytes + 2 * MIB, "the final tree listing cap");
   const staged = calls.filter(call => call.args.includes("ls-files") && call.args.includes("--stage"));
   assert.equal(staged.length, 1);
   assert.ok(staged[0]!.stdout.length > 2 * MIB && !staged[0]!.exceeded);
@@ -1082,6 +1091,26 @@ test("a base whose listing is over 2 MiB is captured when HEAD is a child of the
   const staged = calls.filter(call => call.args.includes("ls-files") && call.args.includes("--stage"));
   assert.equal(staged.length, 1);
   assert.equal(staged[0]!.maxBuffer, admission.listingBytes + 2 * MIB, "the index listing cap");
+});
+
+test("capture refuses a staged tree whose directory-inclusive listing exceeds its allowance", async t => {
+  const r = newRepo(t);
+  const base = r.git(["rev-parse", "HEAD"]);
+  const cache = r.cache();
+  const admission = await admit(cache, r.repo, base);
+  const limit = admission.listingBytes + 2 * MIB;
+  for (const name of listingFixturePaths("a", 160)) {
+    const file = path.join(r.repo, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "fixture\n");
+  }
+  r.git(["add", "--all"]);
+  const tree = r.git(["write-tree"]);
+  assert.equal(r.git(["rev-parse", "HEAD"]), base);
+  assert.ok(r.bytes(["ls-files", "--stage", "-z"]).length < limit);
+  assert.ok(r.bytes(["ls-tree", "-r", "-z", tree]).length < limit);
+  assert.ok(r.bytes(["ls-tree", "-r", "-t", "-z", tree]).length > limit);
+  await assert.rejects(cache.captureEvalArtifact(r.repo, base, admission, []), /eval staged tree listing exceeds byte limit/);
 });
 
 // ---------------------------------------------------------------------------------------------
