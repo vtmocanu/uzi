@@ -352,6 +352,8 @@ describe.each(["dawn", "ember"])("eval comparison at %s, 390px", (theme) => {
     await screen.findByRole("columnheader", { name: "Saved weights" });
     await expect.poll(() => refresh.getAttribute("aria-disabled")).toBe("false");
     expect(document.activeElement).toBe(refresh);
+    expect(comparisonCalls).toHaveLength(4);
+    expect(comparisonCalls[3][0]).toEqual(comparisonCalls[2][0]);
 
     await page.getByRole("spinbutton", { name: "Quality weight" }).fill("60");
     await userEvent.keyboard("{Enter}");

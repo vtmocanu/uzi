@@ -21,6 +21,9 @@ vi.mock("../lib/api", async (original) => ({
   api: { listEvals: vi.fn(), listRepos: vi.fn(), compareEvals: vi.fn(), putEvalWeights: vi.fn() },
 }));
 
+let authOwnerID = "owner";
+vi.mock("../auth/AuthContext", () => ({ useOptionalAuth: () => ({ user: { id: authOwnerID } }) }));
+
 const mocked = vi.mocked(api);
 
 function RouterState() {
@@ -43,6 +46,7 @@ const bodyRows = (t: HTMLElement) => within(t).getAllByRole("row").slice(1);
 
 beforeEach(() => {
   vi.resetAllMocks();
+  authOwnerID = "owner";
   ctl.reset("fixtures");
   mocked.listEvals.mockImplementation(evalsApi.listEvals);
   mocked.compareEvals.mockImplementation(evalsApi.compareEvals);
@@ -168,8 +172,9 @@ function editQualityOnly() {
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 describe("Evals comparison", () => {
@@ -308,7 +313,7 @@ describe("Evals comparison", () => {
     expect(within(composite).getByText("100%")).toBeTruthy();
   });
 
-  it("keeps a weight save single flight after reopening Evals during the PUT", async () => {
+  it.each(["saved", "refused"])("keeps the PUT single flight after reopening Evals when the save is %s", async (outcome) => {
     const save = deferred<void>();
     mocked.putEvalWeights.mockImplementationOnce(async (weights) => {
       await save.promise;
@@ -333,6 +338,14 @@ describe("Evals comparison", () => {
     fireEvent.submit(button.closest("form")!);
     expect(mocked.putEvalWeights).toHaveBeenCalledTimes(1);
 
+    if (outcome === "refused") {
+      await act(async () => save.reject(new ApiError(403, "refused")));
+      expect((await screen.findByRole("alert")).textContent).toBe("Could not save weights. The pending save did not complete. Try again.");
+      expect(mocked.compareEvals).toHaveBeenCalledTimes(2);
+      expect(button.getAttribute("aria-disabled")).toBe("false");
+      return;
+    }
+
     await act(async () => save.resolve(undefined));
     await screen.findByRole("columnheader", { name: "Saved weights" });
     expect(mocked.compareEvals.mock.calls.map(([selector]) => selector)).toEqual([
@@ -343,6 +356,46 @@ describe("Evals comparison", () => {
     const quality = screen.getByRole<HTMLInputElement>("spinbutton", { name: "Quality weight" });
     expect(quality.value).toBe("75.01");
     expect(button.getAttribute("aria-disabled")).toBe("false");
+  });
+
+  it("isolates pending saves and failures from another owner in the same tab", async () => {
+    const save = deferred<void>();
+    mocked.putEvalWeights.mockReturnValueOnce(save.promise);
+    const first = renderList();
+    await table();
+    choose(4801);
+    compare();
+    fireEvent.submit((await screen.findByRole("button", { name: "Save weights" })).closest("form")!);
+
+    first.unmount();
+    authOwnerID = "different-owner";
+    renderList();
+    await table();
+    choose(4772);
+    compare();
+    const button = await screen.findByRole("button", { name: "Save weights" });
+    expect(button.getAttribute("aria-disabled")).toBe("false");
+    expect(screen.queryByText("Saving weights…")).toBeNull();
+
+    await act(async () => save.reject(new ApiError(403, "refused")));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(mocked.compareEvals).toHaveBeenCalledTimes(2);
+  });
+
+  it("refreshes a changed saved weight without clearing drafts in other fields", async () => {
+    renderList();
+    await table();
+    choose(4801);
+    compare();
+    const quality = await screen.findByRole<HTMLInputElement>("spinbutton", { name: "Quality weight" });
+    fireEvent.change(quality, { target: { value: "65" } });
+    await evalsApi.putEvalWeights({ quality: 100, cost: 50, active_time: 100 });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh comparison" }));
+    await screen.findByRole("columnheader", { name: "Saved weights" });
+    const cost = screen.getByRole<HTMLInputElement>("spinbutton", { name: "Cost weight" });
+    expect(cost.value).toBe("50");
+    expect(screen.getByRole("spinbutton", { name: "Quality weight" })).toBe(quality);
+    expect(quality.value).toBe("65");
   });
 
   it("ignores an older response even when the client resolves it after abort", async () => {

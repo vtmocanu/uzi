@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { api } from "../../lib/api";
+import { useOptionalAuth } from "../../auth/AuthContext";
 import { ApiError } from "../../lib/apiError";
 import type { EvalComparison, EvalComparisonSelector, EvalListItem, EvalWeights } from "../../lib/apiTypes";
 import { evalReasonText } from "../../lib/evalReasons";
@@ -17,20 +18,21 @@ type WriteState = { status: "saved" } | { status: "failed"; error: string };
 
 // A save may finish after navigation. Keep the write lock for this tab until
 // the response arrives, and notify the currently mounted comparison on success.
-let weightSavePending = false;
-const weightSaveListeners = new Set<(saved: boolean) => void>();
+type OwnerID = string | undefined;
+const pendingWeightSaves = new Set<OwnerID>();
+type SaveOutcome = "saved" | "unreported failure";
+const weightSaveListeners = new Set<(ownerID: OwnerID, outcome?: SaveOutcome) => void>();
 
-function subscribeToWeightSaves(listener: (saved: boolean) => void) {
+function subscribeToWeightSaves(listener: (ownerID: OwnerID, outcome?: SaveOutcome) => void) {
   weightSaveListeners.add(listener);
   return () => { weightSaveListeners.delete(listener); };
 }
 
-function updateWeightSave(pending: boolean, saved = false) {
-  weightSavePending = pending;
-  for (const listener of weightSaveListeners) listener(saved);
+function updateWeightSave(ownerID: OwnerID, pending: boolean, outcome?: SaveOutcome) {
+  if (pending) pendingWeightSaves.add(ownerID);
+  else pendingWeightSaves.delete(ownerID);
+  for (const listener of weightSaveListeners) listener(ownerID, outcome);
 }
-
-const isWeightSavePending = () => weightSavePending;
 
 function failureText(err: unknown) {
   const { message, nextStep } = evalReasonText(err);
@@ -47,10 +49,12 @@ export function EvalComparisonPanel({ selected, rows, repoLabel }: {
   const [explicit, setExplicit] = useState<EvalComparisonSelector>();
   const [writeState, setWriteState] = useState<WriteState>();
   const active = useRef<{ selector: EvalComparisonSelector; controller: AbortController }>(null);
-  const saving = useSyncExternalStore(subscribeToWeightSaves, isWeightSavePending);
+  const ownerID = useOptionalAuth()?.user?.id;
+  const saving = useSyncExternalStore(subscribeToWeightSaves, () => pendingWeightSaves.has(ownerID));
   const mounted = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
   const weightsForm = useRef<HTMLFormElement>(null);
+  const previousWeights = useRef<EvalWeights>(null);
 
   const read = useCallback((selector: EvalComparisonSelector) => {
     active.current?.controller.abort();
@@ -73,15 +77,19 @@ export function EvalComparisonPanel({ selected, rows, repoLabel }: {
 
   useEffect(() => {
     mounted.current = true;
-    const unsubscribe = subscribeToWeightSaves((saved) => {
-      if (saved && active.current) read(active.current.selector);
+    const unsubscribe = subscribeToWeightSaves((affectedOwner, outcome) => {
+      if (affectedOwner !== ownerID) return;
+      if (outcome === "saved" && active.current) read(active.current.selector);
+      if (outcome === "unreported failure") {
+        setWriteState({ status: "failed", error: "The pending save did not complete. Try again." });
+      }
     });
     return () => {
       unsubscribe();
       mounted.current = false;
       active.current?.controller.abort();
     };
-  }, [read]);
+  }, [ownerID, read]);
 
   function activate(selector: EvalComparisonSelector) {
     heading.current?.focus();
@@ -90,7 +98,7 @@ export function EvalComparisonPanel({ selected, rows, repoLabel }: {
 
   async function saveWeights(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (weightSavePending || !readState?.result || readState.loading) return;
+    if (pendingWeightSaves.has(ownerID) || !readState?.result || readState.loading) return;
     const form = event.currentTarget;
     const values = new FormData(form);
     const weights: EvalWeights = {
@@ -102,17 +110,18 @@ export function EvalComparisonPanel({ selected, rows, repoLabel }: {
       setWriteState({ status: "failed", error: "Enter a weight greater than zero for at least one term." });
       return;
     }
-    updateWeightSave(true);
+    updateWeightSave(ownerID, true);
     setWriteState(undefined);
-    let saved = false;
+    let outcome: SaveOutcome | undefined;
     try {
       await api.putEvalWeights(weights);
-      saved = true;
+      outcome = "saved";
       if (mounted.current) setWriteState({ status: "saved" });
     } catch (err) {
       if (mounted.current) setWriteState({ status: "failed", error: failureText(err) });
+      else outcome = "unreported failure";
     } finally {
-      updateWeightSave(false, saved);
+      updateWeightSave(ownerID, false, outcome);
     }
   }
 
@@ -120,10 +129,18 @@ export function EvalComparisonPanel({ selected, rows, repoLabel }: {
   const fingerprint = readState?.selector.fingerprint;
   const explicitIDs = readState?.selector.ids;
   const weightsBusy = saving || !!readState?.loading;
-  const { quality, cost, active_time: activeTime } = result?.composite.weights ?? {};
+  const serverWeights = result?.composite.weights;
   useEffect(() => {
-    weightsForm.current?.reset();
-  }, [quality, cost, activeTime]);
+    const previous = previousWeights.current;
+    previousWeights.current = serverWeights ?? null;
+    if (!previous || !serverWeights) return;
+    for (const [name] of comparisonWeightFields) {
+      const field = weightsForm.current?.elements.namedItem(name);
+      if (serverWeights[name] !== previous[name] && field instanceof HTMLInputElement) {
+        field.value = String(serverWeights[name]);
+      }
+    }
+  }, [serverWeights]);
 
   return (
     <section aria-labelledby="eval-comparison-title" className="space-y-4">
