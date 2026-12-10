@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/vtmocanu/uzi/api/internal/capability"
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -143,16 +144,22 @@ func TestProviderWakeCapabilityControls(t *testing.T) {
 	}
 }
 
-func TestCodexOrganizationEvalReplacesStaleWakeLiveDB(t *testing.T) {
+func codexOrganizationEvalWakeFixture(t *testing.T) (*opEvalClaim, *hibFx, []string) {
+	t.Helper()
 	p := newOpEvalClaimFor(t, harnessCodex)
 	f := &hibFx{t: t, env: p.env, svc: p.svc, set: &fakeHibSettings{on: true},
 		user: p.userID, repo: p.repoID, actor: HibernationActor{ID: p.userID, Label: "admin"}, deploy: uuid.NewString()}
 	f.svc.SetHibernationSettings(f.set)
 	f.advertise(1, 5, 0)
 	f.env.exec(`UPDATE workers SET status='offline' WHERE id=$1`, p.workerID)
-	run := p.runID()
 	caps := append(codexWakeCaps(), capability.CodexCustomModelV1, capability.CodexProviderOperatorV1,
 		capability.CodexProviderOperatorEvalV1, capability.EvalTrialV1, capability.EvalTrialReclaimV1)
+	return p, f, caps
+}
+
+func TestCodexOrganizationEvalReplacesStaleWakeLiveDB(t *testing.T) {
+	p, f, caps := codexOrganizationEvalWakeFixture(t)
+	run := p.runID()
 	recorded, replacement := f.sleepingWorker(), f.sleepingWorker()
 	setWakeCaps(f, recorded, caps)
 	setWakeCaps(f, replacement, caps)
@@ -185,6 +192,44 @@ func TestCodexOrganizationEvalReplacesStaleWakeLiveDB(t *testing.T) {
 		t.Fatal("test must exercise replacement before stale wake cleanup")
 	}
 	wantCodexWake(t, f, run, replacement)
+}
+
+func TestCodexOrganizationEvalReplacesWrongProvenanceWakeLiveDB(t *testing.T) {
+	p, f, caps := codexOrganizationEvalWakeFixture(t)
+	run := p.runID()
+	recorded := f.sleepingWorker()
+	claimant, _ := f.worker()
+	setWakeCaps(f, recorded, caps)
+	setWakeCaps(f, claimant, caps)
+	f.env.exec(`UPDATE workers SET status='offline' WHERE id=$1`, claimant)
+	wantCodexWake(t, f, run, recorded)
+
+	// A different worker won the first claim. It was never started and can
+	// re-claim, but the original wake row is still pointing to the first worker.
+	f.env.exec(`UPDATE workers SET status='online' WHERE id=$1`, claimant)
+	payload, err := f.svc.Claim(f.env.ctx, f.row(claimant), nil)
+	if err != nil || payload == nil || payload.RunID != run.String() || !payload.OrganizationOutputGuardRequired {
+		t.Fatalf("first claim by another worker: delivered=%t, err=%v", payload != nil, err)
+	}
+	claimed := mustRun(t, f.env, run)
+	released, err := f.env.q.ReleaseUndeliveredEvalTrialClaim(f.env.ctx, store.ReleaseUndeliveredEvalTrialClaimParams{
+		ID: run, WorkerID: pgconv.UUID(claimant), ClaimGeneration: claimed.ClaimGeneration, ExpectedEpoch: claimed.CodexClaimEpoch,
+	})
+	if err != nil || released != 1 {
+		t.Fatalf("release of unstarted claim = %d, %v", released, err)
+	}
+	f.env.exec(`UPDATE workers SET hibernation_state='hibernated', hibernation_op_id=gen_random_uuid(),
+		hibernated_at=now() WHERE id=$1`, claimant)
+	if !workerSupportsRunProvider(f.row(recorded), claimed, false) || !workerSupportsRunProvider(f.row(claimant), claimed, false) {
+		t.Fatal("both workers must retain the full provider protocol")
+	}
+	if got := wakeCandidate(t, f, run); got != claimant {
+		t.Fatalf("wake discovery behind a wrong-worker wake = %s, want claimant %s", got, claimant)
+	}
+	if f.wakeWorker(run) != recorded {
+		t.Fatal("test must exercise provenance before stale wake cleanup")
+	}
+	wantCodexWake(t, f, run, claimant)
 }
 
 func TestCodexProviderWakePlacementLiveDB(t *testing.T) {
