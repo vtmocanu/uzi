@@ -62,6 +62,10 @@ const DO_BRANDING = !has("no-branding");
 const list = (n) => (opt(n) ? opt(n).split(",") : []).map((s) => s.trim().toLowerCase()).filter(Boolean);
 const BLUR = list("blur");
 const BLUR_ITEM = list("blur-item");
+// A present flag with no usable operand would capture unredacted: refuse instead.
+for (const [n, v] of [["blur", BLUR], ["blur-item", BLUR_ITEM]]) {
+  if (has(n) && !v.length) { console.error(`--${n} needs a comma-separated list of terms`); process.exit(2); }
+}
 const FORCE_THIN = has("force-thin"); // capture even when the downgrade guard says a shot is thin
 mkdirSync(STAGE, { recursive: true });
 
@@ -198,19 +202,21 @@ async function shoot(shot, theme) {
           while ((x = iw.nextNode())) x.data = x.data.replace(/\S/g, "•");
           el.setAttribute("data-uzi-blur", ""); el.style.filter = "blur(7px)"; n++; continue;
         }
-        // wrap each token occurrence in a blurred span (split the text node in place)
-        let node = t;
-        for (;;) {
-          const low = node.data.toLowerCase();
-          let at = -1, len = 0;
-          for (const k of toks) { const i = low.indexOf(k); if (i !== -1 && (at === -1 || i < at)) { at = i; len = k.length; } }
-          if (at === -1) break;
-          const mid = node.splitText(at); const rest = mid.splitText(len);
+        // Every match interval on the original text, overlaps merged (tokens sharing a
+        // prefix or overlapping must not leave a tail visible), applied right to left so
+        // earlier offsets stay valid while the node is split.
+        const low = d; const iv = [];
+        for (const k of toks) for (let i = low.indexOf(k); i !== -1; i = low.indexOf(k, i + 1)) iv.push([i, i + k.length]);
+        iv.sort((a, b) => a[0] - b[0]);
+        const merged = [];
+        for (const [a, b] of iv) { const last = merged[merged.length - 1]; if (last && a <= last[1]) last[1] = Math.max(last[1], b); else merged.push([a, b]); }
+        for (const [at, end] of merged.reverse()) {
+          const len = end - at;
+          const mid = t.splitText(at); mid.splitText(len);
           const span = document.createElement("span");
           span.setAttribute("data-uzi-blur", ""); span.style.filter = "blur(5px)"; span.style.display = "inline-block";
           mid.data = "•".repeat(len); // redact, then blur for looks
           mid.parentNode.replaceChild(span, mid); span.appendChild(mid); n++;
-          node = rest;
         }
       }
       return n;
