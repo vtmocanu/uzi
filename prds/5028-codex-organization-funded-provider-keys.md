@@ -149,8 +149,10 @@ orders and preservation of the committed message prefix after wall expiry or wor
 including a write whose HTTP reply was lost. A Node worker used an actual claim to exercise
 the result and usage fences through the PostgreSQL-backed API. The unsafe fixture reached
 neither route. Accepted bare and wrapped grades appeared in the public report with usage.
-A child process stopped during a delivery outage
-left no replayable segment on the guarded lane. The three per-user key-shape controls retained their segments and attempted replay.
+The joined proof runs in the existing Node-enabled CI lane. Removing either final output fence
+in an isolated export failed the refusal assertion. A child process stopped during a delivery
+outage left no replayable segment on the guarded lane. The three per-user key-shape controls
+retained their segments and attempted replay.
 On the pre-M3 base, the new admission regression returned 404 for a granted Codex definition.
 Removing the marker, D38 refusal or SQL capability gate in isolated exports failed the
 corresponding claim and eligibility assertions. The M4 validation attempt failed in the same

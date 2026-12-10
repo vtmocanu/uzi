@@ -242,8 +242,8 @@ func TestCodexOrganizationPairwiseGradeHealthLiveDB(t *testing.T) {
 		t.Fatalf("pairwise grade missing only screening: %q", got)
 	}
 	f.env.exec(`UPDATE eval_gradings SET deadline_at=clock_timestamp()-interval '1 second' WHERE run_id=$1`, f.run)
-	if got := reason(); got == reasonNoOrganizationEvalOutputGuardWorker {
-		t.Fatal("an expired grade was diagnosed as missing the screening capability")
+	if got := reason(); got != "waiting for eval grade settlement" {
+		t.Fatalf("expired pairwise grade: %q", got)
 	}
 	f.env.exec(`UPDATE eval_gradings SET deadline_at=clock_timestamp()+interval '1 hour' WHERE run_id=$1`, f.run)
 	f.env.exec(`UPDATE workers SET protocol_capabilities=array_remove(protocol_capabilities, $2) WHERE id=$1`,

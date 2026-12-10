@@ -217,15 +217,22 @@ case " $* " in
     esac
     printf 'ok\t%s\t0.01s\n' "$root"
     exit 0 ;;
-  *" ^Test(Codex(RefreshLostReply|RetainedStop)|PrerequisiteClosureRelease|RecoveryRestoreWorkerClientSmall|FreshResumeSeparateWorker)E2E$ "*)
+  *" ^Test(Codex(RefreshLostReply|RetainedStop|OrganizationGradePublicationTransport)|PrerequisiteClosureRelease|RecoveryRestoreWorkerClientSmall|FreshResumeSeparateWorker)E2E$ "*)
     if [ "$SCENARIO" = retained-go-fail ]; then echo "retained process failed"; exit 9; fi
-    for name in TestCodexRefreshLostReplyE2E TestCodexRetainedStopE2E TestPrerequisiteClosureReleaseE2E TestRecoveryRestoreWorkerClientSmallE2E TestFreshResumeSeparateWorkerE2E; do
+    for name in TestCodexRefreshLostReplyE2E TestCodexRetainedStopE2E TestPrerequisiteClosureReleaseE2E TestRecoveryRestoreWorkerClientSmallE2E TestFreshResumeSeparateWorkerE2E TestCodexOrganizationGradePublicationTransportE2E; do
       if { [ "$name" != TestCodexRetainedStopE2E ] || [ "$SCENARIO" != retained-missing-run ]; } &&
         { [ "$name" != TestPrerequisiteClosureReleaseE2E ] || [ "$SCENARIO" != retained-missing-closure-run ]; }; then
         echo "=== RUN   $name"
       fi
       if [ "$name" != TestCodexRetainedStopE2E ] || [ "$SCENARIO" != retained-missing-pass ]; then
         echo "--- PASS: $name (0.01s)"
+      fi
+    done
+    for outcome in refused bare wrapped; do
+      proof="TestCodexOrganizationGradePublicationTransportE2E/$outcome"
+      echo "=== RUN   $proof"
+      if [ "$SCENARIO" != retained-missing-publication-case ] || [ "$outcome" != refused ]; then
+        echo "    --- PASS: $proof (0.01s)"
       fi
     done
     # The fresh resume proof's pinned subtests; a scenario drops one subtest's RUN or PASS line.
@@ -299,7 +306,7 @@ assert_case() {
 
 # Explicit expected order, independent of the runner's PKGS array.
 expected_pkgs=(store handler forgesvc evalsvc schedsvc workersvc recovery poller hostedsvc issuetrackersvc runlifecycle weeklywarn analyticsprecompute)
-for scenario in success optional retained-missing-run retained-missing-closure-run retained-missing-pass retained-missing-fresh-subtest-run retained-missing-fresh-subtest-pass retained-top-skip retained-sub-skip retained-go-fail go-fail no-tests missing-ok top-skip sub-skip; do
+for scenario in success optional retained-missing-run retained-missing-closure-run retained-missing-pass retained-missing-fresh-subtest-run retained-missing-fresh-subtest-pass retained-missing-publication-case retained-top-skip retained-sub-skip retained-go-fail go-fail no-tests missing-ok top-skip sub-skip; do
   case_dir="$TMP/$scenario"
   mkdir -p "$case_dir"
   optional=""
@@ -327,7 +334,7 @@ for scenario in success optional retained-missing-run retained-missing-closure-r
   done
   if [ "$scenario" = optional ] || [[ "$scenario" = retained-* ]]; then
     # The optional leg retains its own selector and an explicit 30m timeout.
-    printf '%s\ttest\t-buildvcs=false\t-count=1\t-v\t-race\t-p\t1\t-timeout\t30m\t-run\t^Test(Codex(RefreshLostReply|RetainedStop)|PrerequisiteClosureRelease|RecoveryRestoreWorkerClientSmall|FreshResumeSeparateWorker)E2E$\t./internal/handler/...\n' \
+    printf '%s\ttest\t-buildvcs=false\t-count=1\t-v\t-race\t-p\t1\t-timeout\t30m\t-run\t^Test(Codex(RefreshLostReply|RetainedStop|OrganizationGradePublicationTransport)|PrerequisiteClosureRelease|RecoveryRestoreWorkerClientSmall|FreshResumeSeparateWorker)E2E$\t./internal/handler/...\n' \
       "$dsn" >> "$case_dir/expected"
   fi
   assert_case "ordered calls, exact flags, timeout reset and shared DSN" \
@@ -358,7 +365,7 @@ for scenario in success optional retained-missing-run retained-missing-closure-r
         retained-go-fail)
           assert_case "optional Go failure survives tee" test "$rc" -eq 9
           ;;
-        retained-missing-run|retained-missing-closure-run|retained-missing-pass|retained-missing-fresh-subtest-run|retained-missing-fresh-subtest-pass|retained-top-skip|retained-sub-skip)
+        retained-missing-run|retained-missing-closure-run|retained-missing-pass|retained-missing-fresh-subtest-run|retained-missing-fresh-subtest-pass|retained-missing-publication-case|retained-top-skip|retained-sub-skip)
           assert_case "retained proof guard reports missing evidence or skip" \
             grep -qE 'combined recovery proof (skipped|did not run and pass)' "$case_dir/output"
           ;;
@@ -522,7 +529,7 @@ for scenario in group-unset group-workersvc group-rest group-rest-proof group-em
   esac
   for entry in "${want[@]}"; do group_line "$dsn" "${entry%%:*}" "${entry#*:}" >> "$case_dir/expected"; done
   if [ "$scenario" = group-rest-proof ]; then
-    printf '%s\ttest\t-buildvcs=false\t-count=1\t-v\t-race\t-p\t1\t-timeout\t30m\t-run\t^Test(Codex(RefreshLostReply|RetainedStop)|PrerequisiteClosureRelease|RecoveryRestoreWorkerClientSmall|FreshResumeSeparateWorker)E2E$\t./internal/handler/...\n' \
+    printf '%s\ttest\t-buildvcs=false\t-count=1\t-v\t-race\t-p\t1\t-timeout\t30m\t-run\t^Test(Codex(RefreshLostReply|RetainedStop|OrganizationGradePublicationTransport)|PrerequisiteClosureRelease|RecoveryRestoreWorkerClientSmall|FreshResumeSeparateWorker)E2E$\t./internal/handler/...\n' \
       "$dsn" >> "$case_dir/expected"
   fi
   assert_case "group runs exactly its packages in order, then any proof, on one DSN" \

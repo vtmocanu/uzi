@@ -33,7 +33,10 @@
 # with any opt-in proof env var below. RUN's regex syntax is NOT pre-validated: Go
 # rejects a malformed pattern after the database has started.
 # The regex can match a non-LiveDB test, so the "every top-level test ends in LiveDB"
-# check runs AFTER the tests and fails the proof then. The focused log is retained
+# check runs AFTER the tests and fails the proof then. The Node-backed Codex eval
+# publication proof is also available with UZI_STORE_IT_PKG=handler and
+# UZI_STORE_IT_RUN='^TestCodexOrganizationGradePublicationTransportE2E$'.
+# The focused log is retained
 # on success and failure; its path is printed when it is created (and again as `Log:`
 # on success). A focused pass is never the required sweep: CI's groups are.
 # Scratch setup keeping temp files in the worktree:
@@ -363,6 +366,10 @@ if [ -n "$FOCUS" ]; then
   for focus_name in "${FOCUS_NAMES[@]}"; do
     case "$focus_name" in
       *LiveDB) ;;
+      TestCodexOrganizationGradePublicationTransportE2E)
+        if [ "$FOCUS_PKG" != handler ] || [ "$RUN_RE" != "^$focus_name\$" ]; then
+          focus_bad+=("$focus_name")
+        fi ;;
       *) focus_bad+=("$focus_name") ;;
     esac
   done
@@ -424,13 +431,13 @@ fi
 if [ -n "${UZI_CODEX_REFRESH_LOSTREPLY_E2E:-}" ]; then
   E2E_LOG="$(mktemp "${TMPDIR:-/tmp}/codex-recovery-log.XXXXXX")"
   UZI_TEST_DATABASE_URL="$DSN" go test -buildvcs=false -count=1 -v -race -p 1 -timeout 30m \
-    -run '^Test(Codex(RefreshLostReply|RetainedStop)|PrerequisiteClosureRelease|RecoveryRestoreWorkerClientSmall|FreshResumeSeparateWorker)E2E$' ./internal/handler/... 2>&1 | tee "$E2E_LOG"
+    -run '^Test(Codex(RefreshLostReply|RetainedStop|OrganizationGradePublicationTransport)|PrerequisiteClosureRelease|RecoveryRestoreWorkerClientSmall|FreshResumeSeparateWorker)E2E$' ./internal/handler/... 2>&1 | tee "$E2E_LOG"
   # A named RUN and PASS are mandatory; inspect all indentation levels for skips.
   if grep -q -- '--- SKIP:' "$E2E_LOG"; then
     echo "combined recovery proof skipped: $E2E_LOG" >&2
     exit 1
   fi
-  for proof in TestCodexRefreshLostReplyE2E TestCodexRetainedStopE2E TestPrerequisiteClosureReleaseE2E TestRecoveryRestoreWorkerClientSmallE2E TestFreshResumeSeparateWorkerE2E; do
+  for proof in TestCodexRefreshLostReplyE2E TestCodexRetainedStopE2E TestPrerequisiteClosureReleaseE2E TestRecoveryRestoreWorkerClientSmallE2E TestFreshResumeSeparateWorkerE2E TestCodexOrganizationGradePublicationTransportE2E; do
     if ! grep -Fxq "=== RUN   $proof" "$E2E_LOG" ||
       ! grep -q "^--- PASS: $proof " "$E2E_LOG"; then
       echo "combined recovery proof did not run and pass: $proof ($E2E_LOG)" >&2
@@ -461,6 +468,14 @@ if [ -n "${UZI_CODEX_REFRESH_LOSTREPLY_E2E:-}" ]; then
     if ! grep -Fxq "=== RUN   $fresh_resume_name/$fresh_resume_case" "$E2E_LOG" ||
       ! grep -Eq "^[[:space:]]*--- PASS: $fresh_resume_name/$fresh_resume_case \\(" "$E2E_LOG"; then
       echo "combined recovery proof did not run and pass: $fresh_resume_name/$fresh_resume_case ($E2E_LOG)" >&2
+      exit 1
+    fi
+  done
+  for outcome in refused bare wrapped; do
+    proof="TestCodexOrganizationGradePublicationTransportE2E/$outcome"
+    if ! grep -Fxq "=== RUN   $proof" "$E2E_LOG" ||
+      ! grep -Eq "^[[:space:]]*--- PASS: $proof \(" "$E2E_LOG"; then
+      echo "combined recovery proof did not run and pass: $proof ($E2E_LOG)" >&2
       exit 1
     fi
   done

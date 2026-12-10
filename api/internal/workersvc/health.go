@@ -1614,6 +1614,9 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 		return ReasonWorkersUpgrading
 	}
 	orgEval := r.ModelProviderKeyMode.Valid && organizationCodexEval(r.Harness, r.Kind, r.ModelProviderKeyMode.String)
+	if orgEval && r.Kind == runkind.EvalGrade && eligibilityErr == nil && !eligibility.EvalGradeAdmissible {
+		return "waiting for eval grade settlement"
+	}
 	// The full per-run projection also knows about eligible ephemeral leases.
 	orgEvalEligible := orgEval && eligibilityErr == nil && eligibility.IntakeEligible > 0
 	if orgEval && eligibilityErr == nil && !orgEvalEligible {
@@ -1689,12 +1692,14 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 				return unavailable
 			}
 			if slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
-				return matches(w, capability.CodexProviderOperatorEvalV1, capability.CodexProviderOperatorV1)
+				return !slices.Contains(w.ProtocolCapabilities, capability.CodexProviderOperatorV1) &&
+					matches(w, capability.CodexProviderOperatorEvalV1, capability.CodexProviderOperatorV1)
 			}) {
 				return reasonNoCodexProviderOperatorCapableWorker
 			}
 			if slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
-				return matches(w, capability.CodexRuntimeV3, capability.CodexProviderOperatorEvalV1)
+				return !slices.Contains(w.ProtocolCapabilities, capability.CodexRuntimeV3) &&
+					matches(w, capability.CodexRuntimeV3, capability.CodexProviderOperatorEvalV1)
 			}) {
 				return reasonNoCurrentCodexRuntime
 			}

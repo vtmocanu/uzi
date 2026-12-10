@@ -75,7 +75,7 @@ func TestEvalGradeWorkerFlowLiveDB(t *testing.T) {
 	})
 }
 
-func TestCodexOrganizationGradePublicationTransportLiveDB(t *testing.T) {
+func TestCodexOrganizationGradePublicationTransportE2E(t *testing.T) {
 	for _, outcome := range []string{"refused", "bare", "wrapped"} {
 		t.Run(outcome, func(t *testing.T) {
 			testEvalWorkerFlow(t, "grade_provider_operator_codex_"+outcome, "completed", "")

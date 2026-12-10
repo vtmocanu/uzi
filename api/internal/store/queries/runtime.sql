@@ -12717,12 +12717,14 @@ WITH checker_template_pins AS MATERIALIZED (
         SELECT r.user_id FROM runs r
         WHERE r.id = @run_id AND r.kind = 'cross_check' AND r.harness = 'codex'
     ) owners
+), admissible_eval_grade AS MATERIALIZED (
+    SELECT r.id FROM runs r
+    JOIN eval_gradings eg ON eg.run_id = r.id
+    WHERE r.id = @run_id AND r.kind = 'eval_grade' AND r.claim_generation = 0
+      AND eg.finished_at IS NULL AND eg.deadline_at > clock_timestamp()
 ), candidates AS (
 SELECT w.id,
-       (run.kind <> 'eval_grade' OR (run.claim_generation = 0 AND EXISTS (
-           SELECT 1 FROM eval_gradings eg WHERE eg.run_id = run.id
-           AND eg.finished_at IS NULL AND eg.deadline_at > clock_timestamp()
-       ))) AS eval_grade_admissible,
+       (run.kind <> 'eval_grade' OR EXISTS (SELECT 1 FROM admissible_eval_grade)) AS eval_grade_admissible,
        fn_forge_origin_eligible(w,run,@cross_check_evaluated_at::timestamptz)::boolean AS forge_eligible,
        EXISTS (SELECT 1 FROM authorized_forge_origins a JOIN forge_origin_cooldowns c
                ON c.user_id = a.user_id AND c.origin IN (a.origin, a.api_origin) AND c.worker_id = w.id
@@ -12953,7 +12955,8 @@ WHERE run.id = @run_id
        OR run.released_worker_id <> w.id
        OR run.released_worker_nonce IS DISTINCT FROM w.snapshot_register_nonce)
 )
-SELECT COALESCE(bool_or(own_worker AND automatic_hold), false)::boolean AS automatic_owner_hold,
+SELECT EXISTS (SELECT 1 FROM admissible_eval_grade)::boolean AS eval_grade_admissible,
+       COALESCE(bool_or(own_worker AND automatic_hold), false)::boolean AS automatic_owner_hold,
        count(*) FILTER (WHERE admission_eligible AND forge_eligible AND strict_candidate AND heartbeat_recent AND online AND affinity AND strict_binding)::bigint AS strict_eligible,
        count(*) FILTER (WHERE admission_eligible AND forge_eligible AND strict_candidate AND heartbeat_recent AND online AND affinity AND strict_binding
                              AND eval_grade_admissible AND NOT hard_fenced AND (accepts_intake OR own_worker))::bigint AS intake_eligible,
