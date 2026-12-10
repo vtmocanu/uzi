@@ -306,10 +306,11 @@ a resume whose phase was already verified does send its prompt, and the CLI
 refuses it before any model call. If the prompt can be
 rebuilt without the lost session (the session started in this execution of the
 run, the run's earlier owner follow-up history was read successfully and is
-empty, no other owner or worker text (follow-up, answer, steering, completion
-rework, revision feedback, clarification or plan-missing guidance) was delivered
-earlier in the run's current execution except the same text riding the refused
-turn again, and no interrupted-work note from a previous attempt, the
+empty, no other owner or worker text was delivered earlier in the run's current
+execution: a follow-up, an answer to the agent's question other than a park answer, steering, a
+completion rework or revision feedback may ride the refused turn again, but a
+planning clarification answer or plan-missing guidance given in this execution
+always prevents the restart, and no interrupted-work note from a previous attempt, the
 interrupted-snapshot or interrupted-calls note, reached an earlier turn or is
 missing from the refused turn), the run starts
 exactly one fresh session in the same directory with a `resume_lineage_break`

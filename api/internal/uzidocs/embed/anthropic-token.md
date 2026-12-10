@@ -362,7 +362,10 @@ regardless of the worker.
   in this execution of the run (not inherited from an earlier claim), the run's
   earlier owner follow-up history was read successfully and is empty, no other
   follow-up, answer or guidance was delivered earlier in this run's current
-  execution (other than the same text riding the refused turn again), and no
+  execution (a follow-up, an answer to the agent's question other than a park answer, steering, a
+  completion rework or revision feedback may ride the refused turn again; a
+  planning clarification answer or plan-missing guidance given in this
+  execution always prevents the restart), and no
   note about interrupted work from a previous attempt (the
   interrupted-snapshot or interrupted-calls note) reached an earlier turn of
   this execution or is missing from the refused turn. With a separate planning
