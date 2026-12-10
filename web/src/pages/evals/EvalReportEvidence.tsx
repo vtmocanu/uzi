@@ -348,24 +348,24 @@ function PublicationEvidence({ publication, label, refresh }: {
         <div className="space-y-2">
           <h4 className="font-medium">CI on live target</h4>
           <ul className="space-y-1">
-            {ci.checks.map((check) => (
-              <li key={`${check.app_id}:${check.name}`} className="break-words">
-                {check.name} (app {check.app_id}) · <EvidenceStatus status={check.status} />
+            {ci.checks.map((check, index) => (
+              <li key={`${check.app_id === null ? `unknown-${index}` : check.app_id}:${check.name}`} className="break-words">
+                {check.name} (app {check.app_id ?? "unavailable"}) · <EvidenceStatus status={check.status} />
               </li>
             ))}
           </ul>
           <Details label="Live target evidence">
             <Facts rows={[
-              ["Pull request", `#${ci.pr_number} (ID ${ci.pr_id})`],
-              ["Repository ID", ci.repository_id],
+              ["Pull request", `#${ci.pr_number ?? "unavailable"} (ID ${ci.pr_id ?? "unavailable"})`],
+              ["Repository ID", ci.repository_id ?? "Unavailable"],
               ["Source ref", <Mono key="source-ref">{ci.source_ref ?? "Unavailable"}</Mono>],
               ["Target ref", <Mono key="target-ref">{ci.target_ref ?? "Unavailable"}</Mono>],
               ["Published head", <Mono key="published-head">{ci.head_sha ?? "Unavailable"}</Mono>],
               ["Published base", <Mono key="published-base">{ci.published_base_sha ?? "Unavailable"}</Mono>],
             ]} />
-            {ci.checks.map((check) => (
-              <div key={`${check.app_id}:${check.name}`} className="space-y-2">
-                <h5 className="font-medium">{check.name} (app {check.app_id})</h5>
+            {ci.checks.map((check, index) => (
+              <div key={`${check.app_id === null ? `unknown-${index}` : check.app_id}:${check.name}`} className="space-y-2">
+                <h5 className="font-medium">{check.name} (app {check.app_id ?? "unavailable"})</h5>
                 <Facts rows={[
                   ["Check run", check.check_run_id ?? "Unavailable"],
                   ["Observed at", check.observed_at ? <LocalTime key="observed-at" iso={check.observed_at} /> : "Unavailable"],

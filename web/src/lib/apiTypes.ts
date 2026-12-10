@@ -8429,19 +8429,21 @@ export interface EvalReportPublication {
     forge_origin: string;
   };
   ci_on_live_target?: {
-    pr_id: number;
-    pr_number: number;
-    repository_id: number;
+    pr_id: number | string | null;
+    pr_number: number | string | null;
+    repository_id: number | string | null;
     source_ref?: string;
     target_ref?: string;
     head_sha?: string;
     published_base_sha?: string;
-    checks: (EvalExpectedCheck & {
+    checks: {
+      app_id: number | string | null;
+      name: string;
       status: string;
-      check_run_id?: number;
+      check_run_id?: number | string | null;
       observed_at?: string;
       observed_base_sha?: string;
-    })[];
+    }[];
   };
 }
 
