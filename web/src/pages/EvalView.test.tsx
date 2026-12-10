@@ -660,13 +660,14 @@ describe("terminal eval evidence", () => {
     for (const value of Object.values(identity!)) expect(screen.getAllByText(value).length).toBeGreaterThan(0);
     fireEvent.click(screen.getByRole("button", { name: "Refresh report" }));
     expect(mocked.getEvalReport).toHaveBeenCalledTimes(2);
-    fireEvent.click(verify);
+    // Flush the cleanup response and its focus effect while the earlier report read is held.
+    await act(async () => { fireEvent.click(verify); });
     const expectedNotice = {
-      success: /Cleanup verified/,
+      success: /Cleanup verified\. Publication slot released\./,
       refusal: /Cleanup could not be verified/,
       conflict: /Publication changed during verification. Review the refreshed report and retry./,
     };
-    const notice = await screen.findByText(expectedNotice[outcome]);
+    const notice = screen.getByText(expectedNotice[outcome]);
     expect(document.activeElement).toBe(notice);
     expect(mocked.verifyEvalPublicationCleanup).toHaveBeenCalledWith(identity?.publication_id, expect.any(AbortSignal));
     expect(mocked.getEvalReport).toHaveBeenCalledTimes(2);
@@ -683,6 +684,8 @@ describe("terminal eval evidence", () => {
       expect(screen.getByRole("button", { name: "Verify cleanup for trial A2" })).toBeTruthy();
       if (outcome === "refusal") await waitFor(() => expect(ciCheck().textContent).toContain("Ungraded"));
     }
+    expect(screen.getByText(expectedNotice[outcome])).toBe(notice);
+    expect(document.activeElement).toBe(notice);
   });
 });
 
