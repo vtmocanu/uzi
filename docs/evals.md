@@ -33,7 +33,7 @@ The worker measures a trial's base commit against fixed limits before any model 
 
 ### Base commit check
 
-Before any model call, the worker checks the trial's base commit and refuses it with `failure_reason` `unsupported_base` when the base:
+After preparing the trial clone and before any model call, the worker checks the base commit and refuses it with `failure_reason` `unsupported_base` when the base:
 
 | Kind | The base |
 |---|---|
@@ -47,7 +47,7 @@ Before any model call, the worker checks the trial's base commit and refuses it 
 
 `failure_reason` stays `unsupported_base` for every kind. The trial run's log carries a worker status line naming the kind, the measured value and the limit. The value reads "at least" when the measurement stopped at the limit.
 
-A base that tracks a path at or under `.uzi/scratch`, tracks `.uzi` as a file or symlink, or has ignore rules that un-ignore `.uzi/scratch/` is refused earlier, when the worker prepares the trial's clone. That trial ends with `failure_reason` `eval_trial_failed`, without the status line.
+A base that tracks a path at or under `.uzi/scratch`, tracks `.uzi` as a file or symlink, or has ignore rules that un-ignore `.uzi/scratch/` is refused earlier, when the worker prepares the trial's clone. An entry Git itself refuses at checkout, such as a literal `.` path component, also fails during clone preparation. These trials end with `failure_reason` `eval_trial_failed`, without the preflight status line.
 
 At ordinary path lengths the listing limit is reached before the file count: each file takes its path plus 54 bytes, and each directory adds a record of the same shape. At about 100 bytes per file, directory records included, 4 MiB holds roughly 40,000 files.
 
@@ -84,13 +84,13 @@ The patch and its pack are 2 MiB each. Over either, the trial records only the s
 
 ### Publication scan
 
-The publication scan is optional. The worker attaches the scan inputs only when all of these hold:
+The optional publication scan is eligible only when all of these hold:
 
 - There are at most 16,384 changed file versions, counted on both sides of the diff between the base and the result: a modified file counts twice, an added or deleted file once.
 - The scan text and the snapshot are within 8 MiB each.
 - The patch has no binary hunk.
 
-The scanner also stops at 16,384 path components. Otherwise the scan is skipped and the artifact carries no publication-scan proof. The trial is not refused; draft publication requires a clean scan, as described in [Review trials in GitHub drafts](#review-trials-in-github-drafts).
+The worker skips an eligible scan if capture leaves 15 seconds or less before the trial deadline. A started scan also yields no proof if it exceeds 16,384 path components, times out, or is aborted. An artifact uploaded without proof remains available locally. Draft publication is refused for it with `publication_scan_unverified`. See [Review trials in GitHub drafts](#review-trials-in-github-drafts).
 
 ### Grading limits
 

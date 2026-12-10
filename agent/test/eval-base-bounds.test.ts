@@ -868,11 +868,42 @@ test("on a large base, the optional publication scan is gated by bytes alone and
 
   // The same edit of a 3 MiB file stays inside the cap, and is delivered.
   fs.writeFileSync(path.join(r.repo, "large.txt"), large);
-  fs.writeFileSync(path.join(r.repo, "small.txt"), small.replace("entry 0:", "entry X:"));
+  const editedSmall = small.replace("entry 0:", "entry X:");
+  fs.writeFileSync(path.join(r.repo, "small.txt"), editedSmall);
   const control = await capture();
   assert.ok("patch" in control);
   assert.equal(delivered.length, 1);
-  assert.ok(delivered[0]!.text.length > 0);
+  const originalBytes = Buffer.from(small);
+  const editedBytes = Buffer.from(editedSmall);
+  assert.ok(delivered[0]!.text.some(part => part.equals(originalBytes)), "scan text includes the original small.txt");
+  assert.ok(delivered[0]!.text.some(part => part.equals(editedBytes)), "scan text includes the edited small.txt");
+});
+
+test("the optional publication scan counts identical blobs at each snapshot path", async t => {
+  const r = newRepo(t);
+  const names = ["first.txt", "second.txt"];
+  const original = compressibleText(3 * MIB);
+  const edited = original.replace("entry 0:", "entry X:");
+  const base = importCommit(r, names.map(path => ({ path, data: original })));
+  checkout(r, base);
+  const cache = r.cache();
+  const admission = await admit(cache, r.repo, base);
+  for (const name of names) fs.writeFileSync(path.join(r.repo, name), edited);
+
+  const delivered: EvalPublicationScanInputs[] = [];
+  const artifact = await cache.captureEvalArtifact(r.repo, base, admission, [], inputs => { delivered.push(inputs); });
+  assert.ok("patch" in artifact);
+  assert.ok(artifact.patch.length > 0 && artifact.patch.length < EVAL_ARTIFACT_LIMIT);
+  assert.ok(artifact.pack.length > 0 && artifact.pack.length < EVAL_ARTIFACT_LIMIT);
+  assert.ok(!artifact.patch.includes("\nGIT binary patch\n"));
+  assert.deepEqual(r.bytes(["diff", "--name-only", "-z", base, artifact.tree]).toString().split("\0").filter(Boolean), names);
+
+  // The text holds each of the two blobs once. The snapshot holds both versions at both paths.
+  const blobBytes = Buffer.byteLength(original) + Buffer.byteLength(edited);
+  const nameBytes = names.reduce((total, name) => total + Buffer.byteLength(name) + 1, 0);
+  assert.ok(blobBytes + artifact.patch.length + nameBytes + 3 < 8 * MIB, "scan text fits");
+  assert.ok(2 * (blobBytes + nameBytes) > 8 * MIB, "per-path snapshot exceeds the limit");
+  assert.equal(delivered.length, 0, "the snapshot limit must withhold the scan inputs");
 });
 
 test("on a large base, the optional publication scan is gated at 16,384 changed entries", async t => {
