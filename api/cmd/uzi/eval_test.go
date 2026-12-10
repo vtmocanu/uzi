@@ -98,6 +98,21 @@ func TestEvalCreate(t *testing.T) {
 	}
 }
 
+func TestEvalCreateModelDefaultRequired(t *testing.T) {
+	code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/evals" {
+			t.Errorf("unexpected create request: %s %s", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":"candidate \"b\" needs an explicit model or a saved default","reason":"model_default_required"}`)
+	}, false, "create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=claude:sonnet", "--candidate", "b=claude:inherit",
+		"--lead-reviewer", "claude:opus")
+	if code != uzicli.ExitUsage || out != "" || !strings.Contains(stderr, `candidate "b"`) ||
+		!strings.Contains(stderr, "model_default_required") {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+}
+
 func TestEvalCreateLegacyEmptyOverrides(t *testing.T) {
 	req := evalCreateRequest{RepoID: evalTestRepo, IssueIID: 42, IdempotencyKey: "retry-key"}
 	err := req.prepare([]string{"a=codex:model"}, []string{""}, []string{""}, 1, false, 0)

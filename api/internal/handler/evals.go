@@ -250,6 +250,8 @@ func writeEvalError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, evalsvc.ErrNotFound):
 		httpx.ErrorReason(w, http.StatusNotFound, "eval resource not found", evalsvc.ErrNotFound.Error())
+	case errors.Is(err, evalsvc.ErrModelDefaultRequired):
+		httpx.ErrorReason(w, http.StatusBadRequest, err.Error(), evalsvc.ErrModelDefaultRequired.Error())
 	case errors.Is(err, evalsvc.ErrInvalidRequest):
 		httpx.ErrorReason(w, http.StatusBadRequest, err.Error(), evalsvc.ErrInvalidRequest.Error())
 	case errors.Is(err, evalsvc.ErrIssueTooLarge):
