@@ -3,6 +3,9 @@ package evalsvc
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -100,9 +103,11 @@ func TestCodexOrganizationEvalTrialCommittedPrefixLiveDB(t *testing.T) {
 	for _, tc := range []struct {
 		name, status, reason string
 		age                  int32
+		lostReply            bool
 	}{
 		{name: "wall", status: "failed", reason: "wall_exceeded", age: trialWallSeconds - 3},
 		{name: "worker loss", status: "infra_failure", reason: "worker_lost"},
+		{name: "worker loss after a lost reply", status: "infra_failure", reason: "worker_lost", lostReply: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -129,7 +134,40 @@ func TestCodexOrganizationEvalTrialCommittedPrefixLiveDB(t *testing.T) {
 					{Seq: seq, Kind: "status", Agent: "worker", Payload: []byte(payload)},
 				}, &generation)
 			}
-			if err := appendFrame(1, `{"text":"acknowledged prefix"}`); err != nil {
+			const prefix = `{"text":"committed prefix"}`
+			if tc.lostReply {
+				delivery := make(chan error, 1)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if err := appendFrame(1, prefix); err != nil {
+						delivery <- err
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					// PostgreSQL has committed before the worker loses this reply.
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err == nil {
+						err = conn.Close()
+					} else {
+						w.WriteHeader(http.StatusInternalServerError)
+					}
+					delivery <- err
+				}))
+				defer server.Close()
+				client := server.Client()
+				client.Timeout = 5 * time.Second
+				resp, err := client.Post(server.URL, "application/json", nil)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				select {
+				case writeErr := <-delivery:
+					if writeErr != nil || !errors.Is(err, io.EOF) {
+						t.Fatalf("want committed write and lost HTTP acknowledgment: write=%v reply=%v", writeErr, err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("the test transport did not report settlement")
+				}
+			} else if err := appendFrame(1, prefix); err != nil {
 				t.Fatal(err)
 			}
 			if tc.age > 0 {
@@ -165,7 +203,7 @@ func TestCodexOrganizationEvalTrialCommittedPrefixLiveDB(t *testing.T) {
 				t.Fatalf("append after the claim closed: %v", err)
 			}
 			var intact bool
-			if err := f.pool.QueryRow(ctx, `SELECT count(*) = 1 AND bool_and(seq=1 AND claim_generation=$2 AND payload->>'text'='acknowledged prefix')
+			if err := f.pool.QueryRow(ctx, `SELECT count(*) = 1 AND bool_and(seq=1 AND claim_generation=$2 AND payload->>'text'='committed prefix')
 				FROM run_messages WHERE run_id=$1`, f.runID, generation).Scan(&intact); err != nil || !intact {
 				t.Fatalf("settlement did not preserve the committed prefix: %v", err)
 			}

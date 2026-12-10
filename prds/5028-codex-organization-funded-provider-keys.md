@@ -143,10 +143,11 @@ stopped-API check must report each case and surviving nonterminal eval runs.
 claim-marker and D38 refusals, both mixed reviewer assignments, revocation before grader input,
 and grade report encoding. Both downgrade guards refused after a concurrent reviewer-pin write
 committed, and the documented rollback query identified the expected blockers. The affected Go
-packages passed with the race detector. The focused cases also exercised same-worker capability checks,
-pairwise results in both orders, and preservation of the accepted message prefix after wall expiry
-or worker loss. A child process stopped during a delivery outage left no replayable segment on the
-guarded lane. The three per-user key-shape controls retained their segments and attempted replay.
+packages passed with the race detector. The health comparison uses the same per-run eligibility
+query with only the eval screening capability supplied. Focused cases exercised both pairwise
+orders and preservation of the committed message prefix after wall expiry or worker loss,
+including a write whose HTTP reply was lost. A child process stopped during a delivery outage
+left no replayable segment on the guarded lane. The three per-user key-shape controls retained their segments and attempted replay.
 On the pre-M3 base, the new admission regression returned 404 for a granted Codex definition.
 Removing the marker, D38 refusal or SQL capability gate in isolated exports failed the
 corresponding claim and eligibility assertions. The M4 validation attempt failed in the same

@@ -42,6 +42,10 @@ func (s *Service) WorkerEligibilityForHealth(ctx context.Context, now time.Time,
 }
 
 func (s *Service) workerEligibilityForHealth(ctx context.Context, now time.Time, runID uuid.UUID, capAware bool) (store.CountOnlineWorkersClaimableForRunRow, error) {
+	return s.workerEligibilityForHealthAssumingEvalScreen(ctx, now, runID, capAware, false)
+}
+
+func (s *Service) workerEligibilityForHealthAssumingEvalScreen(ctx context.Context, now time.Time, runID uuid.UUID, capAware, assumeScreen bool) (store.CountOnlineWorkersClaimableForRunRow, error) {
 	allowlist := []uuid.UUID{}
 	if s.dockerAllowlist != nil {
 		var err error
@@ -60,6 +64,7 @@ func (s *Service) workerEligibilityForHealth(ctx context.Context, now time.Time,
 	}
 	return s.q.CountOnlineWorkersClaimableForRun(ctx, store.CountOnlineWorkersClaimableForRunParams{
 		RunID:                    runID,
+		AssumeOrgEvalScreen:      assumeScreen,
 		HeartbeatCutoff:          pgconv.Time(now.Add(-s.p.WorkerHeartbeatStale)),
 		AffinityCutoff:           pgconv.Time(now.Add(-s.p.WorkerAffinityCeiling)),
 		StaleRequeueCutoff:       StaleRequeueCutoff(now, s.p.WorkerStaleRequeueGrace),
@@ -1610,7 +1615,7 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 	}
 	orgEval := r.ModelProviderKeyMode.Valid && organizationCodexEval(r.Harness, r.Kind, r.ModelProviderKeyMode.String)
 	// The full per-run projection also knows about eligible ephemeral leases.
-	orgEvalEligible := orgEval && eligibilityErr == nil && eligibility.StrictEligible > 0
+	orgEvalEligible := orgEval && eligibilityErr == nil && eligibility.IntakeEligible > 0
 	if (r.Kind == runkind.EvalTrial || r.Kind == runkind.EvalGrade) && !orgEvalEligible {
 		protocol, unavailable := capability.EvalTrialV1, reasonNoEvalTrialCapableWorker
 		if r.Kind == runkind.EvalGrade {
@@ -1627,6 +1632,9 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 			}
 			if !orgEval {
 				return true
+			}
+			if !w.LastHeartbeatAt.Valid || w.LastHeartbeatAt.Time.Before(now.Add(-s.p.WorkerHeartbeatStale)) {
+				return false
 			}
 			if w.Ephemeral && w.EphemeralRunID != pgconv.UUID(r.ID) {
 				return false
@@ -1670,12 +1678,15 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 			if !slices.ContainsFunc(workers, evalProtocol) {
 				return unavailable
 			}
-			// Only relax capabilities on an otherwise eligible individual worker.
-			// Separate provider and eval counts would let different workers mask a gap.
-			if slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
-				return matches(w, capability.CodexProviderOperatorEvalV1)
-			}) {
-				return reasonNoOrganizationEvalOutputGuardWorker
+			// Compare the full per-run predicate with only screening assumed.
+			// A fenced, stale or unrelated worker must not determine this cue.
+			if eligibilityErr == nil {
+				relaxed, err := s.workerEligibilityForHealthAssumingEvalScreen(ctx, now, r.ID, capAware, true)
+				if err != nil {
+					slog.Error("health: read eval eligibility with screening assumed", "run_id", r.ID, "error", err)
+				} else if relaxed.IntakeEligible > 0 {
+					return reasonNoOrganizationEvalOutputGuardWorker
+				}
 			}
 			if slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
 				return matches(w, capability.CodexProviderOperatorEvalV1, capability.CodexProviderOperatorV1)

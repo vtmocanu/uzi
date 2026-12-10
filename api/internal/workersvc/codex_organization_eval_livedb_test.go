@@ -146,6 +146,8 @@ func TestCodexOrganizationEvalTrialClaimLiveDB(t *testing.T) {
 
 func TestCodexOrganizationEvalQueueHealthLiveDB(t *testing.T) {
 	f := newOpEvalClaimFor(t, harnessCodex)
+	f.svc.p.WorkerHeartbeatStale = time.Minute
+	f.env.exec("UPDATE workers SET last_heartbeat_at = now() WHERE id = $1", f.workerID)
 	now := time.Now()
 	row := store.ListActiveRunsForHealthRow{
 		ID: f.runID(), UserID: f.userID, Kind: runkind.EvalTrial, Harness: harnessCodex,
@@ -212,6 +214,17 @@ func TestCodexOrganizationEvalQueueHealthLiveDB(t *testing.T) {
 			ephemeral=true, ephemeral_run_id=$2, maintenance_fenced=false, protocol_capabilities=array_append(protocol_capabilities, $3) WHERE id=$1`,
 			fenced, otherRun, capability.CodexProviderOperatorEvalV1)
 		check("screened worker is bound to another run")
+		f.env.exec(`UPDATE workers SET ephemeral=false, ephemeral_run_id=NULL,
+			last_heartbeat_at=now()-interval '1 hour', protocol_capabilities=$2 WHERE id=$1`, fenced, caps)
+		check("worker missing the screen has a stale heartbeat")
+
+		f.env.exec(`UPDATE workers SET ephemeral=true, ephemeral_run_id=$2, maintenance_fenced=true,
+			last_heartbeat_at=now(), protocol_capabilities=array_append(protocol_capabilities, $3) WHERE id=$1`,
+			fenced, row.ID, capability.CodexProviderOperatorEvalV1)
+		f.env.exec("UPDATE workers SET protocol_capabilities = $2 WHERE id = $1", f.workerID, caps)
+		if got := f.svc.queuedReasonAfterPrerequisites(f.env.ctx, now, row, nil, false); got != reasonNoOrganizationEvalOutputGuardWorker {
+			t.Fatalf("the fenced worker masked the eligible peer's missing screen: %q", got)
+		}
 	})
 }
 
