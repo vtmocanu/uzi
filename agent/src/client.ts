@@ -3134,7 +3134,8 @@ export class WorkerClient {
     signal?: AbortSignal,
   ): Promise<void> {
     if (messages.length === 0) return;
-    currentEvalOutputGuard(runId)?.requireGeneration(generation);
+    const evalGuard = currentEvalOutputGuard(runId);
+    evalGuard?.requireGeneration(generation);
     const path = `${WORKER_API_PREFIX}/runs/${runId}/messages`;
     // PRD #1247 fix round: stamp the claim generation through the shared send-gate. A
     // credential_switch_v1 capability worker stamps OPTIMISTICALLY (its runs are fenced
@@ -3149,7 +3150,7 @@ export class WorkerClient {
     // A genuine unstorable/invalid-message 400 has a DIFFERENT body and propagates
     // unchanged, so the batcher's bisection still runs and the generation is never
     // stripped off a genuine-poison batch.
-    const included = this.includeClaimGeneration(generation);
+    const included = evalGuard !== undefined || this.includeClaimGeneration(generation);
     await this.withGenerationFallback(included, (includeField) => {
       const body: MessagesRequest = { messages };
       if (includeField) body.claim_generation = generation;
@@ -3170,9 +3171,10 @@ export class WorkerClient {
     signal?: AbortSignal,
   ): Promise<void> {
     if (body.messages.length === 0 && body.legs.length === 0) return;
-    currentEvalOutputGuard(runId)?.requireGeneration(generation);
+    const evalGuard = currentEvalOutputGuard(runId);
+    evalGuard?.requireGeneration(generation);
     const path = `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/usage`;
-    const included = this.includeClaimGeneration(generation);
+    const included = evalGuard !== undefined || this.includeClaimGeneration(generation);
     await this.withGenerationFallback(included, (includeField) => {
       const wire: UsageWireRequest & { claim_generation?: number } = { ...body };
       if (includeField) wire.claim_generation = generation;
@@ -3407,7 +3409,8 @@ export class WorkerClient {
   async reportState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal,
     options?: { iterationCancellation?: true; registrationEpoch?: number; checkpointPublication?: CheckpointPublicationInput; retainedHandoffSessionId?: string }): Promise<StateAck> {
     const path = `${WORKER_API_PREFIX}/runs/${runId}/state`;
-    currentEvalOutputGuard(runId)?.requireGeneration(body.claim_generation);
+    const evalGuard = currentEvalOutputGuard(runId);
+    evalGuard?.requireGeneration(body.claim_generation);
     if (options?.iterationCancellation) {
       // Snapshot before any asynchronous work; only the iteration sink cancellation
       // may bypass compatibility negotiation, with its exact claim authority intact.
@@ -3688,7 +3691,9 @@ export class WorkerClient {
     }
     if (!this.hasFeature("provider_progress_on_recovery_park_v1")) delete outbound.provider_progress_turns;
     if (!this.hasFeature("recovery_completed_publication_v1")) delete outbound.completion_final_head;
-    const included = this.includeClaimGeneration(body.claim_generation);
+    // The initial organization marker comes from an API that requires
+    // this generation even before the ordinary feature gate has caught up.
+    const included = evalGuard !== undefined || this.includeClaimGeneration(body.claim_generation);
     if (!included) delete outbound.provider_progress_turns;
     // Issue #3859: the registration witness. Only this generic path can carry it: a `running`
     // report never takes the credential-switch, memory-park, publication, retained-recovery,

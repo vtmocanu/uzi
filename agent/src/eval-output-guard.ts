@@ -11,7 +11,7 @@ import { RUN_ID_RE } from "./util.js";
 export const CODEX_PROVIDER_OPERATOR_EVAL_CAPABILITY = "codex_provider_operator_eval_v1";
 
 export class EvalOutputGuardError extends Error {
-  constructor(code: "eval_output_guard_claim" | "eval_output_guard_key_shape" | "eval_output_guard_refused" | "eval_output_guard_lead_config") {
+  constructor(code: "eval_output_guard_claim" | "eval_output_guard_key_shape" | "eval_output_guard_setup" | "eval_output_guard_refused" | "eval_output_guard_lead_config") {
     super(code);
     this.name = "EvalOutputGuardError";
   }
@@ -105,8 +105,17 @@ export function currentEvalOutputGuard(runId: string): EvalOutputGuard | undefin
 }
 
 export function withEvalOutputGuard<T>(claim: EvalGradeClaim, key: string, action: () => T): T {
-  const guard = new EvalOutputGuard(claim.run_id, claim.claim_generation!, key);
-  // Shared helpers (GitCache, WorkerClient, and subprocess loggers) use their own
-  // logger. The scope also protects those records and follows owned late work.
-  return scope.run(guard, () => withLogGuard({ forms: guard.forms, onRefusal: () => { guard.markRefused(); } }, action));
+  let installed = false;
+  try {
+    const guard = new EvalOutputGuard(claim.run_id, claim.claim_generation!, key);
+    // Shared helpers use their own loggers. The scope also protects those
+    // records and follows work that outlives the immediate call.
+    return scope.run(guard, () => withLogGuard({ forms: guard.forms, onRefusal: () => { guard.markRefused(); } }, () => {
+      installed = true;
+      return action();
+    }));
+  } catch (error) {
+    if (installed) throw error;
+    throw new EvalOutputGuardError("eval_output_guard_setup");
+  }
 }

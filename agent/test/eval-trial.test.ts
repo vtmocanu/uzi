@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -6,6 +7,7 @@ import { randomBytes } from "node:crypto";
 import { describe, test, type TestContext } from "node:test";
 import { WorkerClient } from "../src/client.js";
 import { CodexBoundaryError } from "../src/codex/safety.js";
+import { runEvalGrade } from "../src/eval-grade.js";
 import { EVAL_ARTIFACT_LIMIT, EvalArtifactUploadUnknownError, EvalTrialError, evalPublicationScanProof, validateEvalClaim } from "../src/eval-trial.js";
 import { Outbox } from "../src/outbox.js";
 import { LeadConfigReporter } from "../src/lead-config-report.js";
@@ -441,6 +443,43 @@ describe("eval worker delivery", () => {
     assert.equal(requests.length, before);
   });
 
+  test("marked eval guard installation failure stops both entry points before any claim output or model use", async t => {
+    const key = "guard-installation-fixture";
+    const claim = markedTrial(inspectGit(fx.originPath, "rev-parse", "HEAD"), key);
+    const start = requests.length;
+    const run = AsyncLocalStorage.prototype.run;
+    t.mock.method(AsyncLocalStorage.prototype, "run", function (this: AsyncLocalStorage<unknown>,
+      value: unknown, action: (...args: unknown[]) => unknown, ...args: unknown[]) {
+      if (value?.constructor.name === "EvalOutputGuard") throw new Error(key);
+      return run.call(this, value, action, ...args);
+    });
+    const unexpected = () => assert.fail("claim proceeded after guard setup failed");
+    await assert.rejects(runnerWith(unexpected, fakeGitlab().gitlab).execute(claim), { message: "eval_output_guard_setup" });
+    await assert.rejects(runEvalGrade({
+      ...claim, kind: "eval_grade", eval_trial: undefined,
+      eval_grade: { harness: "codex", mode: "single", wall_deadline_at: claim.eval_trial!.wall_deadline_at },
+    }, {
+      client: { fetchEvalGradeInput: unexpected, postEvalGradeResult: unexpected },
+      git, log: nullLogger(), homeRoot: fx.dataDir, deadline: Date.now() + 10_000,
+      signal: new AbortController().signal, claude: { runGrade: unexpected }, codex: { runGrade: unexpected },
+      postUsage: unexpected,
+    }), { message: "eval_output_guard_setup" });
+    assert.equal(requests.length, start);
+  });
+
+  test("marked trial withholds running and failure state when the key is fixed protocol text", async () => {
+    const start = requests.length;
+    const claim = markedTrial(inspectGit(fx.originPath, "rev-parse", "HEAD"), "claim_generation");
+    let turns = 0;
+    const trial = runner({ async run(ctx) {
+      turns++;
+      return { branch: ctx.branch };
+    } }, fakeGitlab().gitlab);
+    await assert.rejects(trial.execute(claim), { message: "eval_output_guard_refused" });
+    assert.equal(turns, 0);
+    assert.ok(requests.slice(start).every(call => !call.url.endsWith("/state") && !call.url.endsWith("/eval-artifact")));
+  });
+
   test("marked trial withholds a Go-reconstructed key in the plan state", async () => {
     requests.length = 0;
     const claim = markedTrial(inspectGit(fx.originPath, "rev-parse", "HEAD"), "u0026plan-fixture-suffix");
@@ -566,6 +605,16 @@ describe("eval worker delivery", () => {
       const provider = claim.secrets.provider;
       assert.equal(provider?.engine, "codex");
       const rig = refusal ? codexRig({ provider }) : undefined;
+      let atFinalDrain = Promise.resolve();
+      if (rig) {
+        let entered!: () => void;
+        atFinalDrain = new Promise<void>(resolve => { entered = resolve; });
+        const awaitPending = LeadConfigReporter.prototype.awaitPending;
+        t.mock.method(LeadConfigReporter.prototype, "awaitPending", async function (this: LeadConfigReporter, signal: AbortSignal) {
+          entered();
+          return awaitPending.call(this, signal);
+        });
+      }
       let received!: () => void;
       const atHold = new Promise<void>(resolve => { received = resolve; });
       let otherAccepted!: () => void;
@@ -625,7 +674,7 @@ describe("eval worker delivery", () => {
       let result: unknown;
       try {
         await Promise.race([
-          Promise.all([atHold, otherAck]),
+          Promise.all([atHold, otherAck, atFinalDrain]),
           run.then(() => assert.fail(`trial settled before the ACK gates (rows: ${rows.map(row => row.phase).join(", ")})`)),
         ]);
         assert.ok(!events.includes("artifact upload"), "no upload while either ACK is held");
