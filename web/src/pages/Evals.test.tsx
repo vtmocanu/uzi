@@ -228,6 +228,8 @@ describe("Evals comparison", () => {
       result.candidates[0].infrastructure_failures = ["trial-infra"];
       result.candidates[0].stopped_trials = [{ id: "trial-stopped", reason: "cancelled" }];
       result.candidates[1].quality_excluded_trials = ["trial-incomplete-rubric"];
+      result.candidates[1].ungraded = 2;
+      result.candidates[1].pending = 1;
       return result;
     });
     renderList();
@@ -237,18 +239,28 @@ describe("Evals comparison", () => {
     compare();
 
     const pass = await screen.findByRole("region", { name: "Model-review pass rates" });
-    expect(within(pass).getAllByText("9.453% to 90.547%")).toHaveLength(2);
-    expect(within(pass).getAllByText("Sample size (n)")[0].nextElementSibling?.textContent).toBe("2");
-    expect(within(pass).getAllByText("Ungraded")[0].nextElementSibling?.textContent).toBe("0");
+    const passTable = within(pass).getByRole("table", { name: "Model-review pass rates" });
+    expect(within(passTable).getAllByRole("columnheader").map((th) => th.textContent)).toEqual([
+      "Candidate", "Pass rate", "95% Wilson interval", "Passes", "Sample size (n)", "Ungraded", "Pending",
+    ]);
+    for (const [label, ungraded, pending] of [["a", "0", "0"], ["b", "2", "1"]]) {
+      const row = within(passTable).getByRole("rowheader", { name: label }).closest("tr")!;
+      expect(within(row).getAllByRole("cell").map((cell) => cell.textContent)).toEqual([
+        "50%", "9.453% to 90.547%", "1", "2", ungraded, pending,
+      ]);
+    }
     expect(within(pass).getByText("Pass-rate difference: Insufficient data")).toBeTruthy();
+    const estimates = screen.getByRole("region", { name: "Candidate estimates" });
+    expect(within(estimates).getByText("4.5 (n = 1)")).toBeTruthy();
+    expect(within(estimates).getByText("Unknown cost (n = 0)")).toBeTruthy();
     const paired = screen.getByRole("table", { name: "Paired issue differences" });
     const cost = within(paired).getByRole("rowheader", { name: "Cost (USD)" }).closest("tr")!;
     expect(within(cost).getAllByRole("cell").map((cell) => cell.textContent)).toEqual([
-      "Insufficient data", "Insufficient data", "0", "Insufficient data",
+      "Unavailable", "Unavailable", "0", "Insufficient data",
     ]);
     const quality = within(paired).getByRole("rowheader", { name: "Quality (1–5)" }).closest("tr")!;
     expect(within(quality).getAllByRole("cell").map((cell) => cell.textContent)).toEqual([
-      "0.5", "Insufficient data", "1", "Insufficient data",
+      "0.5", "Unavailable", "1", "Insufficient data",
     ]);
     const evidence = screen.getByRole("region", { name: "Eligible evals and exclusions" });
     expect(within(evidence).getByRole("heading", { name: "Eligible evals (1)" })).toBeTruthy();
@@ -271,6 +283,25 @@ describe("Evals comparison", () => {
     expect(within(completeQuality).getAllByRole("cell").map((cell) => cell.textContent)).toEqual([
       "0.5", "0.25 to 0.75", "3", "separated · Favors a",
     ]);
+  });
+
+  it("labels null comparison values as unavailable and retains the server assessment", async () => {
+    renderList();
+    await table();
+    choose(4810);
+    compare();
+
+    const composite = await screen.findByRole("region", { name: "Descriptive composite" });
+    expect(within(composite).getAllByText("Unavailable")).toHaveLength(2);
+    const pass = screen.getByRole("region", { name: "Model-review pass rates" });
+    const passTable = within(pass).getByRole("table", { name: "Model-review pass rates" });
+    const first = within(passTable).getByRole("rowheader", { name: "Candidate A" }).closest("tr")!;
+    expect(within(first).getAllByRole("cell").map((cell) => cell.textContent)).toEqual([
+      "Unavailable", "Unavailable", "0", "0", "0", "0",
+    ]);
+    expect(within(pass).getByText("Pass-rate difference: Insufficient data")).toBeTruthy();
+    const estimates = screen.getByRole("region", { name: "Candidate estimates" });
+    expect(within(estimates).getAllByText("Unavailable (n = 0)")).toHaveLength(6);
   });
 
   it("keeps the PUT single flight after switching to B and refreshes B when A's save succeeds", async () => {

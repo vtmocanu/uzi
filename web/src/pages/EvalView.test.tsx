@@ -184,6 +184,38 @@ describe("EvalView", () => {
     expect(screen.getAllByText("Cancelled").length).toBeGreaterThan(0);
   });
 
+  it("aborts an outstanding light read before the report handoff on cancellation", async () => {
+    const running = await evalsApi.getEval("eval-running");
+    let finishLightRead!: (view: EvalViewData) => void;
+    mocked.getEval.mockResolvedValueOnce(running).mockImplementationOnce(() => new Promise((resolve) => {
+      finishLightRead = resolve;
+    }));
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    renderAt("/evals/eval-running");
+    await heading();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(mocked.getEval).toHaveBeenCalledTimes(2);
+    const lightSignal = mocked.getEval.mock.calls[1][1]!;
+    expect(lightSignal.aborted).toBe(false);
+
+    let lightAbortedAtReportStart = false;
+    mocked.getEvalReport.mockImplementationOnce((id, signal) => {
+      lightAbortedAtReportStart = lightSignal.aborted;
+      return evalsApi.getEvalReport(id, signal);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel eval" }));
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel eval" }));
+    await screen.findByText("Eval cancelled.");
+    await screen.findByRole("columnheader", { name: "Lead grade" });
+    expect(lightAbortedAtReportStart).toBe(true);
+
+    await act(async () => finishLightRead(running));
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(mocked.getEvalReport).toHaveBeenCalledTimes(1);
+    expect(mocked.getEval).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("button", { name: "Cancel eval" })).toBeNull();
+  });
+
   it("keeps the eval when the confirmation is dismissed", async () => {
     renderAt("/evals/eval-running");
     await heading();
@@ -439,6 +471,20 @@ describe("EvalView", () => {
 });
 
 describe("terminal eval evidence", () => {
+  it("shows reviewer grades without holdout placeholders when the report has no holdout", async () => {
+    const report = await evalsApi.getEvalReport("eval-completed");
+    mocked.getEvalReport.mockResolvedValueOnce({
+      ...report,
+      trials: report.trials?.map(({ holdout: _holdout, model_verdict: _model, joined_verdict: _joined, ...trial }) => trial),
+    });
+    renderAt("/evals/eval-completed");
+    await screen.findByRole("columnheader", { name: "Lead grade" });
+    const table = within(screen.getByRole("region", { name: "Trial table" }));
+    expect(table.getAllByText("Pass", { exact: true }).length).toBeGreaterThan(0);
+    expect(table.queryByRole("columnheader", { name: "Holdout and joined verdict" })).toBeNull();
+    expect(table.queryByText("Model verdict", { exact: true })).toBeNull();
+  });
+
   it("shows owner evidence and fetches an expired patch only on demand", async () => {
     mocked.getEvalPatch.mockRejectedValueOnce(new ApiError(404, "not found"));
     renderAt("/evals/eval-completed");
@@ -528,7 +574,27 @@ describe("terminal eval evidence", () => {
     mocked.getEvalReport.mockResolvedValueOnce(original).mockImplementationOnce(() => new Promise((resolve) => {
       finishRead = resolve;
     }));
-    if (outcome === "refusal") mocked.verifyEvalPublicationCleanup.mockRejectedValueOnce(new ApiError(409, "not verified"));
+    if (outcome === "refusal") {
+      mocked.verifyEvalPublicationCleanup.mockRejectedValueOnce(new ApiError(
+        409, "eval publication cleanup could not be verified. Keep the forge connection and investigate the publication ID and ref with your forge administrator or support before retrying.",
+      ));
+      // The rename-cleanup trial has no draft CI. The fresh report can still
+      // carry a newer CI snapshot for another trial while the ref stays held.
+      mocked.getEvalReport.mockResolvedValueOnce({
+        ...original,
+        publications: original.publications?.map((publication) => {
+          const ci = publication.ci_on_live_target;
+          if (!ci) return publication;
+          return {
+            ...publication,
+            ci_on_live_target: {
+              ...ci,
+              checks: ci.checks.map(({ check_run_id: _id, ...check }) => ({ ...check, status: "ungraded" })),
+            },
+          };
+        }),
+      });
+    }
     if (outcome === "conflict") mocked.verifyEvalPublicationCleanup.mockRejectedValueOnce(new ApiError(
       409, "eval publication changed during cleanup verification. Retry verification.",
     ));
@@ -549,6 +615,9 @@ describe("terminal eval evidence", () => {
     expect(document.activeElement).toBe(notice);
     expect(mocked.verifyEvalPublicationCleanup).toHaveBeenCalledWith(identity?.publication_id, expect.any(AbortSignal));
     expect(mocked.getEvalReport).toHaveBeenCalledTimes(2);
+    const ciCheck = () => within(screen.getByRole("region", { name: "Publication evidence" }))
+      .getByText(/^build \(app 15368\)/, { selector: "li" });
+    if (outcome === "refusal") expect(ciCheck().textContent).toContain("Passed");
 
     await act(async () => finishRead(original));
     await waitFor(() => expect(mocked.getEvalReport).toHaveBeenCalledTimes(3));
@@ -557,6 +626,7 @@ describe("terminal eval evidence", () => {
       expect(screen.queryByRole("button", { name: "Verify cleanup for trial A2" })).toBeNull();
     } else {
       expect(screen.getByRole("button", { name: "Verify cleanup for trial A2" })).toBeTruthy();
+      if (outcome === "refusal") await waitFor(() => expect(ciCheck().textContent).toContain("Ungraded"));
     }
   });
 });

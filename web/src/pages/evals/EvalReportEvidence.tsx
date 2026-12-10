@@ -192,7 +192,11 @@ function PatchDownload({ evalId, trial }: { evalId: string; trial: EvalTrial }) 
   );
 }
 
-export function TrialReportCells({ report, trial }: { report: EvalReport; trial: EvalTrial }) {
+export function TrialReportCells({ report, trial, showHoldout }: {
+  report: EvalReport;
+  trial: EvalTrial;
+  showHoldout: boolean;
+}) {
   const summary = report.admission_summary;
   const candidate = (summary.candidates ?? (summary.candidate ? [summary.candidate] : [])).find((c) => c.label === trial.candidate);
   const grade = (reviewer: string) => report.grades?.find((g) => g.trial_id === trial.id && g.reviewer === reviewer);
@@ -211,23 +215,25 @@ export function TrialReportCells({ report, trial }: { report: EvalReport; trial:
       </td>
       <td className={cell}><Grade grade={grade("lead")} configured={summary.grading?.lead_reviewer} disagreement={trial.disagree} /></td>
       {cross && <td className={cell}><Grade grade={grade("cross")} configured={cross} /></td>}
-      <td className={cell}>
-        <Facts rows={[
-          ["Holdout", <EvidenceStatus key="holdout" status={trial.holdout?.verdict === "pending" ? undefined : trial.holdout?.verdict} />],
-          ...(trial.holdout?.reason ? [["Holdout reason", humanReason(trial.holdout.reason)]] as [string, string][] : []),
-          ["Model verdict", <EvidenceStatus key="model-verdict" status={trial.model_verdict} />],
-          ["Joined verdict", <EvidenceStatus key="joined-verdict" status={trial.joined_verdict} />],
-        ]} />
-        {trial.holdout && <div className="mt-2">
-          <Details label="Holdout evidence">
-            <Facts rows={[
-              ["Elapsed", duration(trial.holdout.elapsed_ms)],
-              ["Artifact digest", <Mono key="artifact-digest">{trial.holdout.artifact_digest ?? "Unavailable"}</Mono>],
-              ["Tree SHA", <Mono key="tree-sha">{trial.holdout.tree_sha ?? "Unavailable"}</Mono>],
-            ]} />
-          </Details>
-        </div>}
-      </td>
+      {showHoldout && (
+        <td className={cell}>
+          <Facts rows={[
+            ["Holdout", <EvidenceStatus key="holdout" status={trial.holdout?.verdict === "pending" ? undefined : trial.holdout?.verdict} />],
+            ...(trial.holdout?.reason ? [["Holdout reason", humanReason(trial.holdout.reason)]] as [string, string][] : []),
+            ["Model verdict", <EvidenceStatus key="model-verdict" status={trial.model_verdict} />],
+            ["Joined verdict", <EvidenceStatus key="joined-verdict" status={trial.joined_verdict} />],
+          ]} />
+          {trial.holdout && <div className="mt-2">
+            <Details label="Holdout evidence">
+              <Facts rows={[
+                ["Elapsed", duration(trial.holdout.elapsed_ms)],
+                ["Artifact digest", <Mono key="artifact-digest">{trial.holdout.artifact_digest ?? "Unavailable"}</Mono>],
+                ["Tree SHA", <Mono key="tree-sha">{trial.holdout.tree_sha ?? "Unavailable"}</Mono>],
+              ]} />
+            </Details>
+          </div>}
+        </td>
+      )}
       <td className={cell}><PatchDownload evalId={report.id} trial={trial} /></td>
     </>
   );

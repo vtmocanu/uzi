@@ -303,7 +303,8 @@ describe.each(["dawn", "ember"])("eval comparison at %s, 390px", (theme) => {
     await userEvent.keyboard("{Enter}");
     await screen.findByText("Pass-rate difference: Insufficient data");
     expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Compare evals" }));
-    expect(screen.getAllByText("9.453% to 90.547%")).toHaveLength(2);
+    const passTable = screen.getByRole("table", { name: "Model-review pass rates" });
+    expect(within(passTable).getAllByRole("cell", { name: "9.453% to 90.547%" })).toHaveLength(2);
     expect(screen.getByText("Active selector: Explicit IDs · 1 selected")).toBeTruthy();
 
     await userEvent.tab();
@@ -315,6 +316,16 @@ describe.each(["dawn", "ember"])("eval comparison at %s, 390px", (theme) => {
     await userEvent.keyboard("{Enter}");
     await screen.findByText("Pass-rate difference: not assessed");
     expect(screen.getByRole("heading", { name: "Eligible evals (3)" })).toBeTruthy();
+
+    const refresh = screen.getByRole("button", { name: "Refresh comparison" });
+    const passRates = screen.getByRole("region", { name: "Pass rates table" });
+    refresh.focus();
+    await userEvent.tab();
+    expect(document.activeElement).toBe(passRates);
+    expect(passRates.matches(":focus-visible")).toBe(true);
+    expect(passRates.scrollWidth).toBeGreaterThan(passRates.clientWidth);
+    await userEvent.keyboard("{ArrowRight}");
+    await expect.poll(() => passRates.scrollLeft).toBeGreaterThan(0);
 
     const paired = screen.getByRole("region", { name: "Paired differences table" });
     expect(paired.tabIndex).toBe(0);
@@ -346,7 +357,6 @@ describe.each(["dawn", "ember"])("eval comparison at %s, 390px", (theme) => {
     expect(comparisonCalls[2][0]).toEqual(comparisonCalls[1][0]);
     expect(document.activeElement).toBe(save);
 
-    const refresh = screen.getByRole("button", { name: "Refresh comparison" });
     refresh.focus();
     await userEvent.keyboard("{Enter}");
     await screen.findByRole("columnheader", { name: "Saved weights" });

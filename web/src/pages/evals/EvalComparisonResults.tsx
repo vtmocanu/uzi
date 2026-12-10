@@ -5,7 +5,7 @@ import { humanReason } from "./evalParts";
 
 const number = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 8 });
 const percent = new Intl.NumberFormat(undefined, { style: "percent", maximumSignificantDigits: 5 });
-const insufficient = "Insufficient data";
+const unavailable = "Unavailable";
 const td = "px-3 py-2 align-top";
 
 const metrics = [
@@ -20,14 +20,14 @@ export const comparisonWeightFields: [keyof EvalWeights, string][] = [
   ["active_time", "Active time"],
 ];
 
-const displayValue = (value: number | null, format = number) => value === null ? insufficient : format.format(value);
+const displayValue = (value: number | null, format = number) => value === null ? unavailable : format.format(value);
 const displayInterval = (value: EvalInterval | null, format = number) =>
-  value === null ? insufficient : `${format.format(value.lower)} to ${format.format(value.upper)}`;
-const statusText = (status: string) => status === "insufficient data" ? insufficient : status;
+  value === null ? unavailable : `${format.format(value.lower)} to ${format.format(value.upper)}`;
+const statusText = (status: string) => status === "insufficient data" ? "Insufficient data" : status;
 const candidateName = (candidate: EvalComparisonCandidate, index: number) =>
   candidate.label || (index === 0 ? "Candidate A" : "Candidate B");
 
-function CandidateEvidence({ candidate, name, unknownCost }: {
+function CandidateEstimates({ candidate, name, unknownCost }: {
   candidate: EvalComparisonCandidate;
   name: string;
   unknownCost: boolean;
@@ -41,15 +41,6 @@ function CandidateEvidence({ candidate, name, unknownCost }: {
         </p>
       )}
       <dl className="mt-3 grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 text-sm">
-        <dt>Pass rate</dt><dd>{displayValue(candidate.pass_rate, percent)}</dd>
-        <dt>95% Wilson interval</dt><dd>{displayInterval(candidate.pass_interval, percent)}</dd>
-        <dt>Passes</dt><dd>{candidate.passes}</dd>
-        <dt>Sample size (n)</dt><dd>{candidate.n}</dd>
-        <dt>Ungraded</dt><dd>{candidate.ungraded}</dd>
-        <dt>Pending</dt><dd>{candidate.pending}</dd>
-      </dl>
-      <h5 className="mt-4 font-medium">Candidate estimates</h5>
-      <dl className="mt-1 grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 text-sm">
         {metrics.map(([key, label]) => {
           const { value, n } = candidate.estimates[key];
           return (
@@ -106,9 +97,38 @@ export function EvalComparisonResults({ result, rows, repoLabel }: {
       <section aria-labelledby="eval-comparison-pass" className="space-y-2">
         <h3 id="eval-comparison-pass" className="font-semibold">Model-review pass rates</h3>
         <p className="text-sm">Pass-rate difference: {statusText(result.pass_rate_difference_status)}</p>
+        <div role="region" aria-label="Pass rates table" tabIndex={0} className="overflow-x-auto rounded-lg border border-edge">
+          <table className="w-full min-w-[36rem] text-left text-sm">
+            <caption className="sr-only">Model-review pass rates</caption>
+            <thead>
+              <tr className="border-b border-edge bg-raised">
+                {["Candidate", "Pass rate", "95% Wilson interval", "Passes", "Sample size (n)", "Ungraded", "Pending"].map((label) => (
+                  <th scope="col" className={td} key={label}>{label}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-edge">
+              {candidates.map((candidate, i) => (
+                <tr key={i}>
+                  <th scope="row" className={`${td} [overflow-wrap:anywhere]`}>{candidateName(candidate, i)}</th>
+                  <td className={td}>{displayValue(candidate.pass_rate, percent)}</td>
+                  <td className={td}>{displayInterval(candidate.pass_interval, percent)}</td>
+                  <td className={td}>{candidate.passes}</td>
+                  <td className={td}>{candidate.n}</td>
+                  <td className={td}>{candidate.ungraded}</td>
+                  <td className={td}>{candidate.pending}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="eval-comparison-estimates" className="space-y-2">
+        <h3 id="eval-comparison-estimates" className="font-semibold">Candidate estimates</h3>
         <div className="grid gap-3 lg:grid-cols-2">
           {candidates.map((candidate, i) => (
-            <CandidateEvidence
+            <CandidateEstimates
               key={i}
               candidate={candidate}
               name={candidateName(candidate, i)}

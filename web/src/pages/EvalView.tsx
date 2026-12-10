@@ -410,6 +410,10 @@ const STICKY_CELL =
 // settled: the eval is terminal, so a trial without a run will never get one.
 function Trials({ trials, settled, report }: { trials: EvalTrial[]; settled: boolean; report: EvalReport | null }) {
   const rows = trials.slice(0, MAX_TRIAL_ROWS);
+  // The server adds these fields only to a report with a holdout.
+  const showHoldout = report?.trials?.some((trial) =>
+    trial.holdout !== undefined || trial.model_verdict !== undefined || trial.joined_verdict !== undefined,
+  ) ?? false;
   return (
     <section aria-labelledby="trials-heading" className="space-y-3">
       <SectionHeading id="trials-heading">Trials</SectionHeading>
@@ -439,7 +443,7 @@ function Trials({ trials, settled, report }: { trials: EvalTrial[]; settled: boo
                 <th scope="col" className="px-4 py-3 font-medium">Status</th>
                 <th scope="col" className="px-4 py-3 font-medium">Reason</th>
                 <th scope="col" className="px-4 py-3 font-medium">Run</th>
-                {report && ["Implementation", "Lead grade", ...(report.admission_summary.grading?.cross_reviewer ? ["Cross grade"] : []), "Holdout and joined verdict", "Patch"].map((header) => (
+                {report && ["Implementation", "Lead grade", ...(report.admission_summary.grading?.cross_reviewer ? ["Cross grade"] : []), ...(showHoldout ? ["Holdout and joined verdict"] : []), "Patch"].map((header) => (
                   <th key={header} scope="col" className="px-4 py-3 font-medium">{header}</th>
                 ))}
               </tr>
@@ -475,7 +479,7 @@ function Trials({ trials, settled, report }: { trials: EvalTrial[]; settled: boo
                         <span className="text-faint">{settled || t.failure_reason ? "No run" : "No run yet"}</span>
                       )}
                     </td>
-                    {report && <TrialReportCells report={report} trial={t} />}
+                    {report && <TrialReportCells report={report} trial={t} showHoldout={showHoldout} />}
                   </tr>
                 );
               })}

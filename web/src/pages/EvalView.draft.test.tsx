@@ -109,6 +109,16 @@ describe("draft review: exposure and consent", () => {
     expect(result.current.status.consent.grading).toBe(true);
   });
 
+  it("never fetches a terminal report while the draft is displayed", async () => {
+    const draft = await createDraft();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    renderEval(draft.id);
+    await heading();
+    await advance(60_000);
+    expect(screen.getByRole("heading", { name: "Waiting for your confirmation" })).toBeTruthy();
+    expect(mocked.getEvalReport).not.toHaveBeenCalled();
+  });
+
   it("states a lead-only exposure in the CLI's words and enables Confirm once it is ticked", async () => {
     const draft = await createDraft();
     // The mock always discloses pairwise runs; a lead-only draft without them is a constructed view.
