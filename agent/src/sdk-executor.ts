@@ -921,7 +921,8 @@ interface RunDrive {
   lastTurnVerifyRequired?: boolean;
   /** Issue #5065: the phase whose fresh restart after a refused resume must pass the settings barrier even
    *  though it has no session to resume. Set by the refusal arm when the refused attempt required
-   *  verification; cleared only by that phase's passing verdict. */
+   *  verification; it outranks an earlier verdict and is cleared only once a query of that phase has both
+   *  passed its own settings verdict and established a session. */
   forceVerifyPhase?: "plan" | "implement";
 }
 

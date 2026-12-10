@@ -1360,6 +1360,35 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         assert.strictEqual(r.gates(), 1);
       });
 
+      it("once the verified fresh restart has a session, later turns of the phase are not forced to verify", async () => {
+        const cancel = new AbortController();
+        const hook = applying();
+        let gates = 0;
+        const { queryFn, turns } = barrierQueries([
+          { script: planTrip(cancel) },
+          { refusalOf: "S" },
+          { script: freshPlan },
+          { script: freshPlan },
+          { script: doneTurn("S2") },
+        ]);
+        const { ctx } = makeCtx({
+          ...hook.overrides,
+          config: PHASE_CONFIG,
+          signal: cancel.signal,
+          gatePlan: async () => {
+            gates++;
+            return (gates === 1 ? { kind: "revise", feedback: "tighten it" } : { kind: "approve", selection: { status: "absent" } }) as PlanVerdict;
+          },
+        });
+        const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 0 }).run(ctx).then(() => undefined, (e: unknown) => e);
+        assert.strictEqual(outcome, undefined, String(outcome));
+        const [, , fresh, revision] = turns;
+        assert.ok(fresh!.settingsAt !== undefined, "the fresh restart was verified");
+        assert.strictEqual(revision!.resume, "S2", "the revision resumes the fresh restart's session");
+        assert.strictEqual(revision!.settingsAt, undefined, "the force ended with the verified, established fresh session");
+        assert.strictEqual(gates, 2);
+      });
+
       it("a resume that no switch armed keeps today's hold: the rejected barrier is never read past", async () => {
         const { queryFn, turns } = barrierQueries([{ refusalOf: "sess-1" }, { script: freshPlan }]);
         const { ctx } = makeCtx({ config: PHASE_CONFIG, sessionId: "sess-1" });

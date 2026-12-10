@@ -149,11 +149,12 @@ function isZero(value: unknown): boolean {
   return typeof value === "number" && value === 0;
 }
 
-/** Every number anywhere in `value` (recursively, through arrays and objects) is 0. */
 /** A usage counter key at any depth (`input_tokens`, `thinking_tokens`, `web_search_requests`, ...): its value
  *  must be the number 0, never a string, null or another shape. */
 const USAGE_COUNTER_KEY_RE = /(?:_tokens|_requests)$/;
 
+/** Every number anywhere in `value` (recursively, through arrays and objects) is 0, and every usage counter
+ *  key holds exactly the number 0. */
 function allNumbersZero(value: unknown): boolean {
   if (typeof value === "number") return value === 0;
   if (Array.isArray(value)) return value.every(allNumbersZero);
