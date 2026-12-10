@@ -226,9 +226,8 @@ func TestCodexOrganizationEvalQueueHealthLiveDB(t *testing.T) {
 func TestCodexOrganizationPairwiseGradeHealthLiveDB(t *testing.T) {
 	f := newOpGradeClaimFor(t, harnessCodex)
 	f.svc.p.WorkerHeartbeatStale = time.Minute
-	f.env.exec(`UPDATE eval_gradings SET mode='pairwise', comparison_order=1 WHERE run_id=$1`, f.run)
-	f.env.exec(`UPDATE workers SET last_heartbeat_at=now(),
-		protocol_capabilities=array_append(protocol_capabilities, $2) WHERE id=$1`, f.workerID, capability.EvalGradePairwiseV1)
+	f.enablePairwise()
+	f.env.exec(`UPDATE workers SET last_heartbeat_at=now() WHERE id=$1`, f.workerID)
 	removeOrganizationEvalCapability(f.pcFix)
 	now := time.Now()
 	row := store.ListActiveRunsForHealthRow{
@@ -347,6 +346,38 @@ func TestCodexOrganizationEvalGradeClaimLiveDB(t *testing.T) {
 			f.env.exec(`UPDATE model_provider_operator_keys SET ciphertext=$2 WHERE id=$1`, f.d.custody, f.d.seal(key))
 			p, err := f.claim(t)
 			f.wantRefused(t, p, err)
+		})
+	}
+}
+
+func TestCodexOrganizationPairwiseGradeKeyShapeLiveDB(t *testing.T) {
+	for _, tc := range []struct {
+		name, refusedKey string
+	}{
+		{name: "supported key"},
+		{name: "numeric-only key", refusedKey: "1234567890123456"},
+		{name: "JSON structural character", refusedKey: "synthetic:key-shape"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOpGradeClaimFor(t, harnessCodex)
+			f.enablePairwise()
+			if tc.refusedKey != "" {
+				f.env.exec(`UPDATE model_provider_operator_keys SET ciphertext=$2 WHERE id=$1`,
+					f.d.custody, f.d.seal(tc.refusedKey))
+			}
+			p, err := f.claim(t)
+			if tc.refusedKey != "" {
+				f.wantRefused(t, p, err)
+			} else {
+				f.wantDelivered(t, p, err)
+				assertOrganizationEvalSignal(t, p, f.d)
+				if p.EvalGrade.Mode != "pairwise" || p.EvalGrade.Harness != harnessCodex {
+					t.Fatalf("grade claim mode=%q harness=%q, want pairwise Codex", p.EvalGrade.Mode, p.EvalGrade.Harness)
+				}
+				f.gw.wantRequests(t, 1, f.d.plain)
+			}
+			f.wantOpens(t, 1, 1)
+			f.wantContained(t)
 		})
 	}
 }

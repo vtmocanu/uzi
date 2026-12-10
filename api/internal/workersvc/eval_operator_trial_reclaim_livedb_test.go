@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/capability"
@@ -297,5 +298,137 @@ func TestEvalOperatorTrialReclaimLiveDB(t *testing.T) {
 		if got := reason(); got == reasonNoEvalTrialReclaimWorker || got == reasonNoEvalTrialCapableWorker {
 			t.Fatalf("queued reason with a capable worker = %q, want neither eval capability reason", got)
 		}
+	})
+}
+
+// releaseCodexTrialUnderEdit drives the first claim into real definition-row contention and captures
+// the undelivered assembly for the reclaim assertions.
+func (f *opEvalClaim) releaseCodexTrialUnderEdit(t *testing.T) (store.Run, *ClaimPayload) {
+	t.Helper()
+	defer func(d time.Duration) { finishRunClaimRetryDelay = d }(finishRunClaimRetryDelay)
+	finishRunClaimRetryDelay = time.Millisecond
+	release := f.d.holdEdit()
+	defer release()
+	defer func() { f.svc.claimHooks = nil }()
+
+	var abandonedRun store.Run
+	var abandonedPayload *ClaimPayload
+	f.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, run store.Run, p *ClaimPayload, err error) {
+		if err != nil || p == nil || p.EvalTrial == nil || p.Secrets.Provider == nil {
+			t.Fatalf("generation-1 assembly missing trial or provider: %v", err)
+		}
+		if run.ClaimGeneration != 1 || p.EvalTrial.WallDeadlineAt.IsZero() || p.Secrets.Provider.Credential != f.d.plain {
+			t.Fatal("generation-1 assembly did not carry the original wall and opened key")
+		}
+		assertOrganizationEvalSignal(t, p, f.d)
+		abandonedRun, abandonedPayload = run, p
+	}}
+
+	ctx, cancel := context.WithTimeout(f.env.ctx, 5*time.Second)
+	defer cancel()
+	p, err := f.svc.Claim(ctx, f.worker(t), nil)
+	f.gw.workerSends(t, p)
+	if p != nil || err != nil || abandonedPayload == nil {
+		t.Fatalf("claim under held edit: assembled=%t delivered=%t error=%v, want assembled and quietly released",
+			abandonedPayload != nil, p != nil, err)
+	}
+	fences := f.trace.named(evalFenceMarker)
+	if len(fences) != finishRunClaimAttempts {
+		t.Fatalf("definition fence attempts=%d, want %d", len(fences), finishRunClaimAttempts)
+	}
+	for i, r := range fences {
+		if !isLockNotAvailable(r.err) {
+			t.Fatalf("definition fence attempt %d: error=%v, want SQLSTATE 55P03", i+1, r.err)
+		}
+	}
+	if reads, opens := sinkReads(f.trace), sinkOpens(f.trace); reads != 1 || opens != 1 {
+		t.Fatalf("abandoned claim made %d key reads (%d matched), want one open", reads, opens)
+	}
+	f.gw.wantRequests(t, 0, f.d.plain)
+	f.wantQueuedRelease(t, 1, abandonedPayload.EvalTrial.WallDeadlineAt)
+	return abandonedRun, abandonedPayload
+}
+
+func TestCodexOrganizationEvalTrialReclaimLiveDB(t *testing.T) {
+	t.Run("same worker reclaims at the original wall", func(t *testing.T) {
+		f := newOpEvalClaimFor(t, harnessCodex)
+		abandonedRun, abandonedPayload := f.releaseCodexTrialUnderEdit(t)
+		wall := abandonedPayload.EvalTrial.WallDeadlineAt
+
+		owner := f.worker(t)
+		peerID := seedSnapshotWorker(t, f.env, f.userID, "nonce-"+uuid.NewString())
+		f.env.exec(`UPDATE workers SET protocol_capabilities=$2 WHERE id=$1`, peerID, owner.ProtocolCapabilities)
+		// Expire ordinary affinity while keeping the wall and Codex claim provenance intact.
+		f.env.exec(`UPDATE runs SET updated_at=$2 WHERE id=$1`,
+			f.runID(), f.svc.now().Add(-f.svc.p.WorkerAffinityCeiling-time.Minute))
+		p, err := f.svc.Claim(f.env.ctx, wkrRow(t, f.env, peerID), nil)
+		f.gw.workerSends(t, p)
+		if p != nil || err != nil {
+			t.Fatalf("claim by equally capable peer past affinity: delivered=%t error=%v, want idle", p != nil, err)
+		}
+		f.wantQueuedRelease(t, 1, wall)
+		f.gw.wantRequests(t, 0, f.d.plain)
+
+		p, err = f.claim(t)
+		f.wantDelivered(t, p, err)
+		assertOrganizationEvalSignal(t, p, f.d)
+		if p.ClaimGeneration != 2 || !p.EvalTrial.WallDeadlineAt.Equal(wall) {
+			t.Fatalf("reclaim generation=%d wall=%v, want generation 2 at %v", p.ClaimGeneration, p.EvalTrial.WallDeadlineAt, wall)
+		}
+		trial, err := f.env.q.GetEvalTrialByRun(f.env.ctx, f.trial.RunID)
+		if err != nil || trial.Status != "running" || !trial.WallDeadlineAt.Valid || !trial.WallDeadlineAt.Time.Equal(wall) {
+			t.Fatalf("reclaimed trial: status=%q wall=%v error=%v, want running at %v", trial.Status, trial.WallDeadlineAt, err, wall)
+		}
+
+		identity := claimRecoveryIdentity{workerID: owner.ID, workerRegistration: owner.SnapshotRegisterNonce}
+		p, err = f.svc.finishRunClaim(f.env.ctx, abandonedRun, abandonedPayload, nil, identity)
+		if p != nil || err != nil {
+			t.Fatalf("replayed abandoned finish: delivered=%t error=%v, want idle", p != nil, err)
+		}
+		run := mustRun(t, f.env, f.runID())
+		if run.Status != "claimed" || run.ClaimGeneration != 2 || len(f.settled) != 0 {
+			t.Fatalf("after stale finish: status=%s generation=%d settlements=%d, want claimed at 2", run.Status, run.ClaimGeneration, len(f.settled))
+		}
+		f.gw.wantRequests(t, 1, f.d.plain)
+		f.wantContained(t)
+	})
+
+	t.Run("grant revoked between release and reclaim", func(t *testing.T) {
+		f := newOpEvalClaimFor(t, harnessCodex)
+		other := f.otherGrantee(t)
+		f.releaseCodexTrialUnderEdit(t)
+		f.d.revoke()
+		f.wantStillGranted(t, other)
+
+		p, err := f.claim(t)
+		f.wantRefused(t, p, err, "provider_not_granted")
+		run := mustRun(t, f.env, f.runID())
+		if run.ClaimGeneration != 2 || sinkReads(f.trace) != 1 {
+			t.Fatalf("refused reclaim: generation=%d cumulative key reads=%d, want generation 2 and only the abandoned claim's read",
+				run.ClaimGeneration, sinkReads(f.trace))
+		}
+		f.wantContained(t)
+	})
+
+	t.Run("first_started_at alone prevents reclaim", func(t *testing.T) {
+		f := newOpEvalClaimFor(t, harnessCodex)
+		f.releaseCodexTrialUnderEdit(t)
+		// Keep the real queued release, its valid provenance, grant and worker. Change only first_started_at.
+		f.env.exec(`UPDATE runs SET first_started_at=clock_timestamp() WHERE id=$1`, f.runID())
+		before := mustRun(t, f.env, f.runID())
+		if !before.FirstStartedAt.Valid || before.StopKind.Valid {
+			t.Fatal("expected a started, unstopped queued release")
+		}
+		p, err := f.claim(t)
+		if p != nil || err != nil {
+			t.Fatalf("claim of previously started trial: delivered=%t error=%v, want idle", p != nil, err)
+		}
+		after := mustRun(t, f.env, f.runID())
+		if after.Status != before.Status || after.ClaimGeneration != before.ClaimGeneration ||
+			after.UpdatedAt != before.UpdatedAt || sinkReads(f.trace) != 1 || len(f.settled) != 0 {
+			t.Fatalf("started trial changed on poll: status=%s generation=%d key reads=%d settlements=%d",
+				after.Status, after.ClaimGeneration, sinkReads(f.trace), len(f.settled))
+		}
+		f.gw.wantRequests(t, 0, f.d.plain)
 	})
 }

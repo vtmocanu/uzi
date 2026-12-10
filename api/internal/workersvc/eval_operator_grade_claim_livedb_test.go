@@ -1,6 +1,7 @@
 package workersvc
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
@@ -11,18 +12,14 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// eval_operator_grade_claim_livedb_test.go is issue #4900's eval GRADE claim of an organization-funded
-// (operator_key) Claude reviewer against a real Postgres, through the actual claim path (Claim,
+// eval_operator_grade_claim_livedb_test.go is issue #4900's eval grade claim of an organization-funded
+// (operator_key) reviewer, exercised on Claude and Codex against a real Postgres, through the actual claim path (Claim,
 // assembleGradeClaim, gradeProviderBinding, the provider assembly and fenceGradeProviderDelivery). The oracles
 // are the ones of the eval trial claim test (eval_operator_trial_claim_livedb_test.go): the statement trace of
 // the sealed-key read (one read per open), the run row a refused claim leaves, and a loopback gateway stub that
 // counts the requests a worker could make with the delivered key (the test emulates the worker: a delivered
 // payload makes exactly one request, no payload makes none). Skipped unless UZI_TEST_DATABASE_URL points at a
 // throwaway Postgres; run via ./e2e/run-store-it.sh.
-
-// gradeFenceFirstMarker is the trace marker of the delivery fence's first named statement: the worker row lock
-// the fence takes when it begins. The claim path takes the same lock earlier, before the key is read.
-const gradeFenceFirstMarker = "-- name: GetWorkerForUpdate :one"
 
 // opGradeClaim is an eval-grade claim fixture: a worker advertising the grade and Claude provider
 // capabilities, an organization-funded definition whose revision points at the gateway stub (the one allowlisted
@@ -37,13 +34,7 @@ type opGradeClaim struct {
 	trace *queryTrace
 }
 
-// newOpGradeClaim seeds the fixture. Each mutate edits the reviewer pin (the JSON the eval froze) before it is
-// stored, so a test can make the pin disagree with the run.
-func newOpGradeClaim(t *testing.T, mutate ...func(pin map[string]any)) *opGradeClaim {
-	t.Helper()
-	return newOpGradeClaimFor(t, harnessClaude, mutate...)
-}
-
+// Each mutate edits the frozen reviewer pin before it is stored.
 func newOpGradeClaimFor(t *testing.T, engine string, mutate ...func(pin map[string]any)) *opGradeClaim {
 	t.Helper()
 	pf := newPCFix(t)
@@ -60,7 +51,7 @@ func newOpGradeClaimFor(t *testing.T, engine string, mutate ...func(pin map[stri
 	pf.svc.p.ProviderAllowedBaseURLs = []string{gw.base}
 	pf.svc.p.ProviderAllowLoopback = true
 	f := &opGradeClaim{pcFix: pf, d: d, gw: gw, run: uuid.New()}
-	// The decoy is the fallback a wrong code path would find: the owner's own Claude provider key, filed under
+	// The decoy is the fallback a wrong code path would find: the owner's own provider key, filed under
 	// the SAME id as the organization custody row and for the same definition.
 	pf.env.exec(`INSERT INTO user_secrets (id, user_id, kind, label, is_default, auto_eligible, ciphertext, sealed_with, provider_id, provider_scope_id)
 	    VALUES ($1, $2, $5, $3, false, false, decode('01','hex'), 'master', $4, '00000000-0000-0000-0000-000000000000'::uuid)`,
@@ -91,6 +82,12 @@ func newOpGradeClaimFor(t *testing.T, engine string, mutate ...func(pin map[stri
 	pf.env.exec(`UPDATE evals SET grade_config = $2 WHERE id = (SELECT eval_id FROM eval_gradings WHERE run_id = $1)`, f.run, raw)
 	f.trace = traceService(t, pf.env, pf.svc, false, nil)
 	return f
+}
+
+func (f *opGradeClaim) enablePairwise() {
+	f.env.exec(`UPDATE eval_gradings SET mode='pairwise', comparison_order=1 WHERE run_id=$1`, f.run)
+	f.env.exec(`UPDATE workers SET protocol_capabilities=array_append(protocol_capabilities, $2) WHERE id=$1`,
+		f.workerID, capability.EvalGradePairwiseV1)
 }
 
 // claim is the worker's poll followed by the worker's request, if a payload came back.
@@ -186,8 +183,17 @@ func (f *opGradeClaim) wantContained(t *testing.T) {
 }
 
 func TestEvalOperatorGradeClaimLiveDB(t *testing.T) {
+	testEvalOperatorGradeClaim(t, harnessClaude)
+}
+
+func TestCodexOrganizationEvalGradeFencesLiveDB(t *testing.T) {
+	testEvalOperatorGradeClaim(t, harnessCodex)
+}
+
+func testEvalOperatorGradeClaim(t *testing.T, engine string) {
+	t.Helper()
 	t.Run("delivered", func(t *testing.T) {
-		f := newOpGradeClaim(t)
+		f := newOpGradeClaimFor(t, engine)
 		payload, err := f.claim(t)
 		f.wantDelivered(t, payload, err)
 		f.wantOpens(t, 1, 1)
@@ -205,7 +211,7 @@ func TestEvalOperatorGradeClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("a pin without a mode while the run is organization-funded", func(t *testing.T) {
-		f := newOpGradeClaim(t, func(pin map[string]any) { delete(pin, "provider_key_mode") })
+		f := newOpGradeClaimFor(t, engine, func(pin map[string]any) { delete(pin, "provider_key_mode") })
 		payload, err := f.claim(t)
 		f.wantRefused(t, payload, err)
 		f.wantOpens(t, 0, 0)
@@ -213,7 +219,7 @@ func TestEvalOperatorGradeClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("a pin of the personal mode while the run is organization-funded", func(t *testing.T) {
-		f := newOpGradeClaim(t, func(pin map[string]any) { pin["provider_key_mode"] = providerKeyModeUser })
+		f := newOpGradeClaimFor(t, engine, func(pin map[string]any) { pin["provider_key_mode"] = providerKeyModeUser })
 		payload, err := f.claim(t)
 		f.wantRefused(t, payload, err)
 		f.wantOpens(t, 0, 0)
@@ -222,7 +228,7 @@ func TestEvalOperatorGradeClaimLiveDB(t *testing.T) {
 
 	t.Run("a pin generation that is not the run's", func(t *testing.T) {
 		// A custody generation is never negative, so -1 can never be the run's.
-		f := newOpGradeClaim(t, func(pin map[string]any) { pin["provider_key_rev"] = int64(-1) })
+		f := newOpGradeClaimFor(t, engine, func(pin map[string]any) { pin["provider_key_rev"] = int64(-1) })
 		payload, err := f.claim(t)
 		f.wantRefused(t, payload, err)
 		f.wantOpens(t, 0, 0)
@@ -230,7 +236,7 @@ func TestEvalOperatorGradeClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("a pin destination that is not the revision's", func(t *testing.T) {
-		f := newOpGradeClaim(t, func(pin map[string]any) { pin["endpoint"] = pcOtherURL })
+		f := newOpGradeClaimFor(t, engine, func(pin map[string]any) { pin["endpoint"] = pcOtherURL })
 		payload, err := f.claim(t)
 		f.wantRefused(t, payload, err)
 		// The pin's destination is judged after the binding is assembled, so the key was opened and not sent.
@@ -239,7 +245,7 @@ func TestEvalOperatorGradeClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("revoked before the claim", func(t *testing.T) {
-		f := newOpGradeClaim(t)
+		f := newOpGradeClaimFor(t, engine)
 		other := f.otherGrantee(t)
 		f.d.revoke()
 		f.wantOtherStillGranted(t, other)
@@ -253,16 +259,23 @@ func TestEvalOperatorGradeClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("revoked after the open, before the fence", func(t *testing.T) {
-		f := newOpGradeClaim(t)
+		f := newOpGradeClaimFor(t, engine)
 		other := f.otherGrantee(t)
 		revoked := 0
-		// The worker row lock is the fence's first named statement, but an earlier claim step takes the same lock
-		// before the key is read; arming after the sealed-key read skips that one.
-		hook := &opHookTracer{armAfter: opSinkMarker, prefix: gradeFenceFirstMarker, fn: func(error) { revoked++; f.d.revoke() }}
-		f.trace = traceService(t, f.env, f.svc, false, hook)
+		f.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, _ store.Run, p *ClaimPayload, err error) {
+			if err != nil || p == nil || p.Secrets.Provider == nil {
+				t.Fatalf("before revoke: assembled provider binding missing, error=%v", err)
+			}
+			b := p.Secrets.Provider
+			if b.KeyMode != providerKeyModeOperator || b.CustodyID != f.d.custody || b.Credential != f.d.plain {
+				t.Fatal("before revoke: assembly did not open the frozen organization key")
+			}
+			revoked++
+			f.d.revoke()
+		}}
 		payload, err := f.claim(t)
-		if revoked != 1 || !hook.fired {
-			t.Fatalf("the revoke hook ran %d times (fired %t), want once, between the sealed-key read and the fence", revoked, hook.fired)
+		if revoked != 1 {
+			t.Fatalf("afterAssembly ran %d times, want one revoke after opening the key", revoked)
 		}
 		f.wantOtherStillGranted(t, other)
 		f.wantRefused(t, payload, err)
@@ -275,7 +288,7 @@ func TestEvalOperatorGradeClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("key rotated before the claim", func(t *testing.T) {
-		f := newOpGradeClaim(t)
+		f := newOpGradeClaimFor(t, engine)
 		f.d.replaceKey()
 		payload, err := f.claim(t)
 		f.wantRefused(t, payload, err)
@@ -284,11 +297,21 @@ func TestEvalOperatorGradeClaimLiveDB(t *testing.T) {
 	})
 
 	t.Run("destination removed from the allowlist", func(t *testing.T) {
-		f := newOpGradeClaim(t)
+		f := newOpGradeClaimFor(t, engine)
 		f.svc.p.ProviderAllowedBaseURLs = []string{pvBase}
 		payload, err := f.claim(t)
 		f.wantRefused(t, payload, err)
 		f.wantOpens(t, 0, 0)
 		f.wantContained(t)
 	})
+	t.Run("admitted grade survives retirement", func(t *testing.T) {
+		f := newOpGradeClaimFor(t, engine)
+		f.env.exec(`UPDATE model_providers SET retired_at = now() WHERE id = $1`, f.d.op)
+		payload, err := f.claim(t)
+		f.wantDelivered(t, payload, err)
+		f.wantOpens(t, 1, 1)
+		f.gw.wantRequests(t, 1, f.d.plain)
+		f.wantContained(t)
+	})
+
 }
