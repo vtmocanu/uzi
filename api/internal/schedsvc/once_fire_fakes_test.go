@@ -106,14 +106,13 @@ func (f *fakeRuns) admitOnce(p *workersvc.OnceFireProgress) error {
 	return f.ledger.admit(p)
 }
 
-// finishOnce commits the ledger row with the run (same transaction) and then, for a scripted
-// lost ack, fails the call.
+// finishOnce records the ledger row when applicable, then fails the call on a scripted lost ack.
 func (f *fakeRuns) finishOnce(p *workersvc.OnceFireProgress, iid int64, run store.Run) (store.Run, error) {
 	if p != nil && f.ledger != nil {
 		f.ledger.record(p, run.ID)
-		if err := f.lostAck[iid]; err != nil {
-			return store.Run{}, err
-		}
+	}
+	if err := f.lostAck[iid]; err != nil {
+		return store.Run{}, err
 	}
 	return run, nil
 }

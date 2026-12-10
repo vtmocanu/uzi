@@ -325,32 +325,49 @@ func TestNamedScheduleRunNowRetainsStartsOnLateRefusalLiveDB(t *testing.T) {
 }
 
 func TestOnceProviderScheduleSettlesSpentOccurrenceLiveDB(t *testing.T) {
-	for _, target := range []string{"issue", "sweep"} {
-		t.Run(target, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, mode string
+	}{
+		{name: "issue/vendor_only", target: "issue", mode: "vendor_only"},
+		{name: "sweep/named", target: "sweep", mode: "named"},
+		{name: "sweep/vendor_only", target: "sweep", mode: "vendor_only"},
+		{name: "sweep/cleared", target: "sweep"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			fx := newOnceRetryFx(t, 1)
 			fx.issues(96)
-			fx.configureProviderSchedule(t, target, false, true)
+			fx.configureProviderSchedule(t, tc.target, false, true)
 			id, key := fx.provider(t, "settle-gateway")
 			fx.providerScheduler(nil)
 			sc := fx.providerChoice(t, "named", id)
 			// Leave the occurrence due after the run committed. The ledger
 			// records that no slot remains, independently of active-run dedup.
-			fx.runs.lostAck[96] = errors.New("admission acknowledgment lost")
+			fx.runs.lostAck[96] = fmt.Errorf("%w: admission acknowledgement lost", workersvc.ErrScheduleAdmissionUncertain)
 			fx.fire(sc)
 			if fx.totalRuns() != 1 || len(fx.ledger(sc.FireEpoch)) != 1 || fx.row().Status != "active" {
 				t.Fatalf("want committed admission and a due occurrence: status %s, runs %d", fx.row().Status, fx.totalRuns())
 			}
 			fx.setRunStatus(96, "completed")
-			if target == "issue" {
-				fx.providerChoice(t, "vendor_only", uuid.Nil)
-			} else if _, err := fx.pool.Exec(fx.ctx, `UPDATE user_secrets SET disabled_at=now() WHERE id=$1`, key); err != nil {
-				t.Fatal(err)
+			if tc.mode == "named" {
+				if _, err := fx.pool.Exec(fx.ctx, `UPDATE user_secrets SET disabled_at=now() WHERE id=$1`, key); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				fx.providerChoice(t, tc.mode, uuid.Nil)
+				fx.pinCredential()
+				fx.setPin(false)
 			}
-			fx.fire(fx.row())
+			retry := fx.row()
+			if retry.FireEpoch != sc.FireEpoch || !retry.NextFireAt.Valid || !retry.NextFireAt.Time.Equal(sc.NextFireAt.Time) {
+				t.Fatal("repair moved the due occurrence")
+			}
+			fx.fire(retry)
 			final := fx.row()
-			fx.wantStarted(fx.lastFire(final), 96)
-			if fx.totalRuns() != 1 || final.Status != "fired" || final.NextFireAt.Valid {
-				t.Fatalf("spent occurrence did not settle: status %s, runs %d", final.Status, fx.totalRuns())
+			rec := fx.lastFire(final)
+			fx.wantStarted(rec, 96)
+			if fx.totalRuns() != 1 || final.Status != "fired" || final.NextFireAt.Valid ||
+				rec.Matched != 1 || len(rec.Skips) != 0 || rec.Started[0].RunID != fx.runsFor(96)[0].ID.String() {
+				t.Fatalf("spent occurrence did not settle: status %s, runs %d, outcome %+v", final.Status, fx.totalRuns(), rec)
 			}
 		})
 	}

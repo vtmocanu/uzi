@@ -17,7 +17,7 @@ type Started struct {
 	WebURL string
 }
 
-// Skip records one candidate a fire considered but started nothing for, with the typed
+// Skip records one candidate without an acknowledged start, with a typed
 // reason (never free text). IssueIID is nil for an issue-less prompt schedule; Title may
 // be empty when the candidate's title was not fetched (a pre-check skip does not pay for
 // an extra forge call just to label a skip).
@@ -72,4 +72,7 @@ type FireOutcome struct {
 	IneligibleMatched *int64
 	Started           []Started
 	Skips             []Skip
+
+	// admissionUncertain requests a bounded recurring advance after a lost COMMIT reply.
+	admissionUncertain bool
 }

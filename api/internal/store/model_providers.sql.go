@@ -1433,13 +1433,18 @@ func (q *Queries) ListRunProviderNames(ctx context.Context, runIds []uuid.UUID) 
 const listScheduleProviderNames = `-- name: ListScheduleProviderNames :many
 SELECT p.id, p.name
 FROM model_providers p
-WHERE p.id = ANY($1::uuid[]) AND p.credential_mode IS DISTINCT FROM 'operator_key'
-  AND (p.owner_user_id = $2::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+WHERE p.credential_mode IS DISTINCT FROM 'operator_key'
+  AND (p.owner_user_id = $1::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+  AND EXISTS (
+      SELECT 1 FROM run_schedules s
+      WHERE s.user_id = $1::uuid AND s.provider_choice_id = p.id AND s.provider_choice_mode = 'named'
+        AND ($2::uuid IS NULL OR s.id = $2::uuid)
+  )
 `
 
 type ListScheduleProviderNamesParams struct {
-	ProviderIds []uuid.UUID `json:"provider_ids"`
-	UserID      uuid.UUID   `json:"user_id"`
+	UserID     uuid.UUID   `json:"user_id"`
+	ScheduleID pgtype.UUID `json:"schedule_id"`
 }
 
 type ListScheduleProviderNamesRow struct {
@@ -1447,9 +1452,9 @@ type ListScheduleProviderNamesRow struct {
 	Name string    `json:"name"`
 }
 
-// Resolve only names for saved, caller-visible personal-key definitions.
+// Resolve names for the caller's saved selections without collecting deleted provider IDs.
 func (q *Queries) ListScheduleProviderNames(ctx context.Context, arg ListScheduleProviderNamesParams) ([]ListScheduleProviderNamesRow, error) {
-	rows, err := q.db.Query(ctx, listScheduleProviderNames, arg.ProviderIds, arg.UserID)
+	rows, err := q.db.Query(ctx, listScheduleProviderNames, arg.UserID, arg.ScheduleID)
 	if err != nil {
 		return nil, err
 	}

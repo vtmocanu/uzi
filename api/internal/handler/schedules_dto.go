@@ -5,11 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"maps"
 	"slices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/schedsvc"
@@ -43,17 +43,15 @@ func (h *Handler) scheduleDTOWithLabel(ctx context.Context, s store.RunSchedule,
 }
 
 func (h *Handler) scheduleProviderNames(ctx context.Context, userID uuid.UUID, schedules []store.RunSchedule) map[uuid.UUID]string {
-	ids := make(map[uuid.UUID]struct{})
-	for _, schedule := range schedules {
-		if schedule.ProviderChoiceID.Valid {
-			ids[uuid.UUID(schedule.ProviderChoiceID.Bytes)] = struct{}{}
-		}
-	}
-	if len(ids) == 0 {
+	if !slices.ContainsFunc(schedules, func(s store.RunSchedule) bool { return s.ProviderChoiceID.Valid }) {
 		return nil
 	}
+	var scheduleID pgtype.UUID
+	if len(schedules) == 1 {
+		scheduleID = pgtype.UUID{Bytes: schedules[0].ID, Valid: true}
+	}
 	rows, err := h.q.ListScheduleProviderNames(ctx, store.ListScheduleProviderNamesParams{
-		UserID: userID, ProviderIds: slices.Collect(maps.Keys(ids)),
+		UserID: userID, ScheduleID: scheduleID,
 	})
 	if err != nil {
 		slog.Error("resolve schedule provider names", "error", err)

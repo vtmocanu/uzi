@@ -26,6 +26,7 @@ func TestSkipReasonEnumIsHonest(t *testing.T) {
 		SkipDescriptionTooLarge:     true,
 		SkipFetchFailed:             true,
 		SkipConsumerGateBusy:        true,
+		SkipScheduleDispatchStale:   true,
 		SkipVaultLocked:             true,
 		SkipSelfImproveMRCapReached: true,
 		SkipOpenMRExists:            true,

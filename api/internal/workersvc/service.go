@@ -9135,10 +9135,14 @@ func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issue
 		return created, nil
 	}, harnessCreationOrigin{
 		Kind: "issue", TriggerSource: triggerSource, Explicit: explicit, Model: model, ProviderChoice: choice,
+		ScheduledIssue:    triggerSource == "schedule" || ctx.Value(scheduleApprovalKey{}) == true,
 		AnthropicOverride: credOverride != nil || (rawOverride != nil && rawOverride.Mode != CredentialOverrideModeInherit),
 		ConsumerGateRepo:  gateRepoOf(repoID),
 	})
 	if err != nil {
+		if errors.Is(err, ErrScheduleAdmissionUncertain) {
+			return store.Run{}, err
+		}
 		// Issue #4512: a 23505 on the ledger's primary key is a lost race for the same issue,
 		// not an active-run conflict; it must be matched before the generic arm below.
 		if isOnceFireLedgerConflict(err) {

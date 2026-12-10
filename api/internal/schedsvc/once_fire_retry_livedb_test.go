@@ -607,9 +607,13 @@ func TestOnceFireRetry_K_PartialVisibleNoRecentFiresDuplicationLiveDB(t *testing
 func TestOnceFireRetry_L_LostAckStartedOnceLiveDB(t *testing.T) {
 	fx := newOnceRetryFx(t, 2)
 	fx.issues(96, 97, 98)
-	fx.runs.lostAck[96] = errors.New("connection reset after commit")
+	fx.runs.lostAck[96] = fmt.Errorf("%w: connection reset after commit", workersvc.ErrScheduleAdmissionUncertain)
 	snap := fx.snapshot()
 	fx.fire(snap)
+	if fx.totalRuns() != 1 || fx.row().Status != "active" {
+		t.Fatal("an uncertain admission must leave the once sweep due for ledger recovery")
+	}
+	fx.fire(fx.row())
 	done := fx.row()
 	fx.wantFired(done)
 	rec := fx.lastFire(done)

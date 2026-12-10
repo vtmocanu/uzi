@@ -136,17 +136,18 @@ func scheduleTokenCell(s apitypes.ScheduleDTO) string {
 // reason falls back to the raw wire string in skipReasonLabel, so a new server-side reason
 // degrades gracefully rather than rendering blank.
 var skipReasonLabels = map[string]string{ //nolint:gosec // G101: schedule skip-reason labels (credential_disabled is a VOCABULARY value), no credential.
-	"config_not_supported":   "configuration not supported",
-	"not_eligible":           "not eligible",
-	"already_running":        "already running",
-	"description_too_large":  "description too large",
-	"fetch_failed":           "fetch failed",
-	"consumer_gate_busy":     "repository busy",
-	"schedules_paused":       "all schedules paused",
-	"credential_disabled":    "pinned credential is disabled",
-	"codex_pool_unavailable": "no pooled Codex account is available",
-	"harness_label_conflict": "issue harness label conflicts with schedule pin",
-	"harness_label_invalid":  "invalid issue harness labels",
+	"config_not_supported":    "configuration not supported",
+	"not_eligible":            "not eligible",
+	"schedule_dispatch_stale": "schedule changed during dispatch",
+	"already_running":         "already running",
+	"description_too_large":   "description too large",
+	"fetch_failed":            "fetch failed",
+	"consumer_gate_busy":      "repository busy",
+	"schedules_paused":        "all schedules paused",
+	"credential_disabled":     "pinned credential is disabled",
+	"codex_pool_unavailable":  "no pooled Codex account is available",
+	"harness_label_conflict":  "issue harness label conflicts with schedule pin",
+	"harness_label_invalid":   "invalid issue harness labels",
 	// The remaining non-CI reasons, so every schedsvc skip reason renders a label (the same
 	// wording as web/src/lib/scheduleSkipReasons.ts).
 	"vault_locked":                "vault locked",

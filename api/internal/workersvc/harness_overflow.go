@@ -29,6 +29,7 @@ type harnessCreationOrigin struct {
 	Explicit          *Harness
 	Model             *string
 	AnthropicOverride bool
+	ScheduledIssue    bool
 	ProviderChoice    issueProviderChoice
 	// InheritFrom is the source run of a SUCCESSOR (mr_rework, task child, chat continuation; PRD
 	// #4320). A provider-bound source gives a provider-bound successor with the binding copied

@@ -420,7 +420,7 @@ type fakeRuns struct {
 	progressSeen []workersvc.OnceFireProgress
 	summaryCalls int
 	summaryErr   error
-	// lostAck makes a scheduled create for the iid commit (run and ledger row) and THEN fail.
+	// lostAck makes a scheduled create for the iid commit and then fail.
 	lostAck map[int64]error
 }
 
@@ -1592,6 +1592,8 @@ func TestSkipReasonForErr(t *testing.T) {
 		{workersvc.ErrBranchInUse, SkipAlreadyRunning, true},
 		{workersvc.ErrActivePromptExists, "", false},
 		{workersvc.ErrRepoNotFound, "", false},
+		{workersvc.ErrOnceFireStale, "", false}, // Only the partial Run Now sweep handles this as a skip.
+		{workersvc.ErrScheduleAdmissionUncertain, "", false},
 		{context.DeadlineExceeded, "", false},
 	}
 	for _, c := range cases {
@@ -1599,19 +1601,6 @@ func TestSkipReasonForErr(t *testing.T) {
 		if ok != c.ok || got != c.want {
 			t.Fatalf("skipReasonForErr(%v) = (%q,%v), want (%q,%v)", c.err, got, ok, c.want, c.ok)
 		}
-	}
-	// AllSkipReasons enumerates the full closed set (PRD #590 M1 added vault_locked;
-	// PRD #686 D10 added self_improve_mr_cap_reached; PRD #764 retired not_eligible;
-	// issue #856 added open_mr_exists; PRD #1093 M1 added schedules_paused; PRD #1429 M2 added
-	// codex_override_conflict; a PRD #1429 review fix added no_usable_credential; PRD #1732 added
-	// credential_disabled; issue #2853 added harness_label_conflict and harness_label_invalid).
-	// PRD #2865 added the eleven ci_watch reasons (ci_green .. ci_config_changed).
-	// Issue #3719 added codex_pool_unavailable.
-	// PRD #4320 M4 added the six provider-source reasons.
-	// PRD #4540 M2 added provider_not_granted.
-	// Issue #4488's narrowed partial-fire outcome adds consumer_gate_busy.
-	if len(AllSkipReasons) != 34 {
-		t.Fatalf("AllSkipReasons has %d reasons, want 34", len(AllSkipReasons))
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -65,6 +66,25 @@ func (p schedulePatch) providerOnly(cur store.RunSchedule) bool {
 
 func sameScheduleRunAt(cur store.RunSchedule, requested *time.Time) bool {
 	return cur.Timing == "once" && cur.RunAt.Valid && (requested == nil || cur.RunAt.Time.Equal(*requested))
+}
+
+func sameScheduleTarget(cur store.RunSchedule, merged apitypes.ScheduleRequest) bool {
+	if merged.Target != cur.Target {
+		return false
+	}
+	switch cur.Target {
+	case "issue":
+		return cur.IssueIid.Valid && merged.IssueIID != nil && cur.IssueIid.Int64 == *merged.IssueIID
+	case "sweep":
+		// Sweep matching uses label containment, so order and duplicates do not affect identity.
+		stored := nonBlankLabels(scheduleLabelsToSlice(cur.Labels))
+		requested := nonBlankLabels(merged.Labels)
+		slices.Sort(stored)
+		slices.Sort(requested)
+		return slices.Equal(slices.Compact(stored), slices.Compact(requested))
+	default:
+		return false // only issue and sweep schedules support provider repairs
+	}
 }
 
 func providerScheduleTarget(target string) bool { return target == "issue" || target == "sweep" }

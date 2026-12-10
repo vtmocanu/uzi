@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/codexselect"
@@ -872,7 +873,7 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 		}
 		if origin.ConsumerGateRepo.Valid {
 			// Test-only path: a gated create still takes the gate, in a transaction of its own.
-			run, err := s.insertGatedNoBeginner(ctx, q, origin.ConsumerGateRepo.Bytes, res, insert)
+			run, err := s.insertGatedNoBeginner(ctx, q, origin, res, insert)
 			if err != nil {
 				return store.Run{}, resolvedHarness{}, err
 			}
@@ -896,8 +897,8 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 		// would have returned, rather than a raw driver error.
 		return store.Run{}, resolvedHarness{}, consumerGateIsolationErr(err)
 	}
-	// A no-op after a successful Commit; on any early return it rolls back the run INSERT and
-	// any Codex freeze, so a create that does not fully succeed commits nothing.
+	// An early return before Commit rolls back the run INSERT and any Codex freeze.
+	// Rollback is a no-op after Commit has closed the transaction.
 	defer func() { _ = tx.Rollback(ctx) }()
 	qtx := store.New(tx)
 
@@ -1005,7 +1006,7 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 		if err := s.beforeCommit(run); err != nil {
 			return store.Run{}, resolvedHarness{}, err
 		}
-		if err := tx.Commit(ctx); err != nil {
+		if err := commitRunAdmission(ctx, tx, origin.ScheduledIssue); err != nil {
 			return store.Run{}, resolvedHarness{}, err
 		}
 		return run, res, nil
@@ -1236,10 +1237,32 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 	if err := s.beforeCommit(run); err != nil {
 		return store.Run{}, resolvedHarness{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := commitRunAdmission(ctx, tx, origin.ScheduledIssue); err != nil {
 		return store.Run{}, resolvedHarness{}, err
 	}
 	return run, res, nil
+}
+
+// ErrScheduleAdmissionUncertain means a scheduled issue admission's COMMIT
+// may have succeeded. The cause is preserved for diagnosis.
+var ErrScheduleAdmissionUncertain = errors.New("schedule: run admission commit outcome is uncertain")
+
+// commitRunAdmission classifies only scheduled issue admissions. The scheduler
+// can backfill after a definitive rejection, but a lost reply may hide a run.
+func commitRunAdmission(ctx context.Context, tx pgx.Tx, scheduledIssue bool) error {
+	err := tx.Commit(ctx)
+	if err == nil || !scheduledIssue || pgconn.SafeToRetry(err) ||
+		errors.Is(err, pgx.ErrTxCommitRollback) || errors.Is(err, pgx.ErrTxClosed) {
+		return err
+	}
+	// The SQLSTATEs for unknown statement completion and transaction resolution
+	// leave the outcome ambiguous even in a server error response.
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.SeverityUnlocalized == "ERROR" &&
+		pgErr.Code != "40003" && pgErr.Code != "08007" {
+		return err // PostgreSQL rejected COMMIT; connection-level failures may have lost the reply.
+	}
+	return fmt.Errorf("%w: %w", ErrScheduleAdmissionUncertain, err)
 }
 
 // codexDefaultMeta resolves the user's default secret of one codex kind to its (id,

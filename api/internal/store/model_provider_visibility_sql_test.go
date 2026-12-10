@@ -230,7 +230,7 @@ var visibilityTable = map[string]visEntry{
 	"LockProviderBindingRevisionForKeyShareNowait": {class: classVIS, id: "@owner_user_id::uuid", exact: exactSQL["LockProviderBindingRevisionForKeyShareNowait"]},
 	"ListRunProviderNames": {class: classVIS, id: "r.user_id", exact: exactSQL["ListRunProviderNames"],
 		grantAware: true, callers: []string{"workersvc/run_provider_names.go"}},
-	"ListScheduleProviderNames": {class: classVIS, id: "@user_id::uuid", must: []string{"p.id = ANY(@provider_ids::uuid[])", "AND p.credential_mode IS DISTINCT FROM 'operator_key'"},
+	"ListScheduleProviderNames": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["ListScheduleProviderNames"],
 		callers: []string{"handler/schedules_dto.go"}},
 	"ListVisibleProviders": {class: classVIS, id: "@user_id::uuid", exact: exactSQL["ListVisibleProviders"],
 		grantAware: true, callers: []string{"handler/providers.go", "workersvc/issue_provider.go", "workersvc/issue_provider_preview.go"}},

@@ -431,7 +431,7 @@ func (e *Scheduler) process(ctx context.Context, sched store.RunSchedule, pc *pa
 	}
 	// Settle an occurrence that already committed its entire admission
 	// before checking a provider or a token it no longer needs.
-	if sched.Timing == "once" && (sched.Target == "issue" || namedProvider(sched)) {
+	if sched.Timing == "once" && providerTarget(sched) {
 		spent, err := e.onceOccurrenceSpent(ctx, sched)
 		if err != nil {
 			e.logger.Warn("scheduler: read once occurrence progress, will retry", "schedule", sched.ID.String(), "error", err)
@@ -724,9 +724,9 @@ func (e *Scheduler) fireIssue(ctx context.Context, sched store.RunSchedule, disp
 // fireSweep resolves the label selector (an empty/NULL selector defaults to the PRD
 // label — NEVER an empty jsonb array, which `labels @> '[]'` would match against
 // every open issue, Decisions 7/9), lists the matching open issues, and fires each
-// through the same per-issue flow as fireIssue. Per-issue failures are logged and
-// skipped so one bad issue does not abort the fan-out; only a failure to resolve the
-// repo/forge or to LIST is treated as transient for the whole schedule.
+// through the same per-issue flow as fireIssue. A definite candidate failure
+// generally allows backfill. On an uncertain admission, a scheduled once sweep
+// retries from its ledger. Other sweeps stop with the starts they can confirm.
 //
 // The schedule's max_issues cap (PRD #274 M2) counts runs STARTED, not candidates
 // matched (issue #416): the fan-out fetches a bounded scan window of the OLDEST
@@ -1011,6 +1011,18 @@ func (e *Scheduler) fireSweep(ctx context.Context, sched store.RunSchedule, sche
 		}
 		issue := capture.Issue
 		res, err := e.createIssueRun(issueinput.WithCapture(ctx, capture), sched, repo.ID, iid, issue.Title, issue.Description, issue.WebURL, capture, repo.ForgeProjectID, progressTpl, dispatch)
+		if errors.Is(err, workersvc.ErrScheduleAdmissionUncertain) {
+			if onceProgress {
+				// Retry from the ledger to learn whether this attempt spent a slot.
+				return FireOutcome{}, err
+			}
+			// A sweep without a ledger cannot tell whether this candidate spent
+			// a slot. Keep acknowledged starts and settle without backfilling.
+			e.logger.Warn("scheduler: sweep admission outcome uncertain", "schedule", sched.ID.String(), "issue", iid, "error", err)
+			out.Skips = append(out.Skips, Skip{IssueIID: &iidCopy, Title: issue.Title, Reason: SkipFetchFailed, WebURL: issue.WebURL})
+			out.admissionUncertain = true
+			break
+		}
 		// This attempt's own starts: the ledger-folded prior starts must not steer the arms below.
 		newStarts := len(out.Started) - len(prior)
 		if errors.Is(err, workersvc.ErrOnceFireStale) {
@@ -1363,6 +1375,9 @@ func (e *Scheduler) createIssueRun(ctx context.Context, sched store.RunSchedule,
 	if err == nil {
 		return FireOutcome{Matched: 1, Started: []Started{{IssueIID: &iidCopy, RunID: run.ID, Title: title, WebURL: webURL}}}, nil
 	}
+	if errors.Is(err, workersvc.ErrScheduleAdmissionUncertain) {
+		return FireOutcome{}, err
+	}
 	if namedProvider(sched) {
 		if _, ok := namedProviderSkip(err); ok {
 			return FireOutcome{}, err
@@ -1489,19 +1504,20 @@ func (e *Scheduler) resolveRepoForge(ctx context.Context, sched store.RunSchedul
 // park and transient branches never touch last_fire, so a parked/transient fire keeps the
 // prior last_fire or none (Decision 5).
 func (e *Scheduler) advance(ctx context.Context, sched store.RunSchedule, out FireOutcome, fireErr error) {
-	// A gate wait can end because this context was canceled AFTER a candidate
-	// committed. Preserve the narrowed partial-fire disposition independently of
-	// that cancellation, but bound this metadata write. No further runs are created.
-	// This detach is for the recurring arm only: a one-time sweep's summary has its own detached
-	// bounded context inside WriteOnceFireSummary (issue #4512).
-	if fireErr == nil && sched.Timing == "recurring" && len(out.Started) > 0 {
+	// Cancellation during a gate wait or COMMIT can follow an admission. Give
+	// the guarded recurring advance a bounded context so it can settle that tick.
+	if fireErr == nil && sched.Timing == "recurring" {
+		settle := out.admissionUncertain
 		for _, skip := range out.Skips {
-			if skip.Reason == SkipConsumerGateBusy {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
+			if skip.Reason == SkipConsumerGateBusy && len(out.Started) > 0 {
+				settle = true
 				break
 			}
+		}
+		if settle {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
 		}
 	}
 	if fireErr != nil {

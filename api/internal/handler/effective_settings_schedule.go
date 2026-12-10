@@ -290,7 +290,7 @@ func (h *Handler) scheduleDraftFromRequest(ctx context.Context, userID uuid.UUID
 
 	// An explicit token is validated using the draft's provider mode.
 	switch {
-	case req.CredentialOverride.Present && d.provider.Refusal == nil && d.provider.Selected == nil:
+	case req.CredentialOverride.Present && (d.provider.Refusal == nil || d.provider.VendorOnly) && d.provider.Selected == nil:
 		mode, secretID := workersvc.CredentialOverrideModeInherit, (*uuid.UUID)(nil)
 		if parsed != nil {
 			mode, secretID = parsed.Mode, parsed.SecretID
@@ -298,9 +298,8 @@ func (h *Handler) scheduleDraftFromRequest(ctx context.Context, userID uuid.UUID
 		effectiveSchedule := store.RunSchedule{UserID: userID, Harness: harnessCol}
 		resolve := h.wsvc.ResolveCredentialOverrideOn
 		if d.provider.VendorOnly {
-			if explicit := d.provider.VendorHarness.Explicit; explicit != nil {
-				effectiveSchedule.Harness = pgtype.Text{String: string(*explicit), Valid: true}
-			}
+			// The save validates against the schedule pin or account default. The issue's
+			// label (including a label refusal) applies when predicting the fire.
 			effectiveSchedule.ProviderChoiceMode = pgtype.Text{String: "vendor_only", Valid: true}
 			resolve = h.wsvc.ResolveVendorScheduleCredentialOverrideOn
 		}
@@ -548,7 +547,13 @@ func scheduleAlternatives(branches []scheduleBranch) ([]apitypes.ScheduleAlterna
 func (h *Handler) buildScheduleSettingsPreview(ctx context.Context, d scheduleDraft) (apitypes.ScheduleSettingsPreviewDTO, error) {
 	dto := apitypes.ScheduleSettingsPreviewDTO{Version: apitypes.EffectiveSettingsVersion, Notes: scheduleTargetNotes(d.target)}
 	if d.provider.Refusal != nil {
-		dto.Refusal, dto.RefusalDetail = issueProviderPreviewRefusal(d.provider.Refusal).ptrs()
+		ref := issueProviderPreviewRefusal(d.provider.Refusal)
+		if d.provider.VendorOnly {
+			if hold := h.onceDisabledHold(ctx, d); hold.Token != "" {
+				ref = hold
+			}
+		}
+		dto.Refusal, dto.RefusalDetail = ref.ptrs()
 		return dto, nil
 	}
 	if selected := d.provider.Selected; selected != nil {

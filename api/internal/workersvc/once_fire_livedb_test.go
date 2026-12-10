@@ -262,8 +262,8 @@ func TestOnceFireRollbackLiveDB(t *testing.T) {
 		boom := errors.New("injected failure after the ledger insert")
 		var sawRun store.Run
 		f.svc.createBeforeCommitErrHook = func(run store.Run) error { sawRun = run; return boom }
-		if _, err := f.admit(iid, f.progress(iid, onceCap(2))); !errors.Is(err, boom) {
-			t.Fatalf("admission = %v, want the injected error", err)
+		if _, err := f.admit(iid, f.progress(iid, onceCap(2))); !errors.Is(err, boom) || errors.Is(err, ErrScheduleAdmissionUncertain) {
+			t.Fatalf("admission = %v, want a definitive pre-commit error", err)
 		}
 		if sawRun.ID == uuid.Nil {
 			t.Fatal("the hook never saw the created run: the failure was not after the writes")
@@ -315,11 +315,12 @@ func TestOnceFireRollbackLiveDB(t *testing.T) {
 	})
 }
 
-// lostAckBeginner wraps the pool so the armed transaction's Commit really commits and then reports an
-// error: the acknowledgement is lost, the data is not.
+// lostAckBeginner wraps the pool so one armed Commit either loses its reply
+// after committing or is rejected by PostgreSQL after the transaction aborts.
 type lostAckBeginner struct {
-	inner TxBeginner
-	armed atomic.Bool
+	inner    TxBeginner
+	armed    atomic.Bool
+	rollback bool
 }
 
 var errLostAck = errors.New("injected: commit acknowledgement lost")
@@ -338,13 +339,62 @@ type lostAckTx struct {
 }
 
 func (t *lostAckTx) Commit(ctx context.Context) error {
+	armed := t.b.armed.CompareAndSwap(true, false)
+	if armed && t.b.rollback {
+		// Abort the transaction and let pgx interpret the server's ROLLBACK tag.
+		_, _ = t.Tx.Exec(ctx, "SELECT 1 / 0")
+		return t.Tx.Commit(ctx)
+	}
 	if err := t.Tx.Commit(ctx); err != nil {
 		return err
 	}
-	if t.b.armed.CompareAndSwap(true, false) {
+	if armed {
 		return errLostAck
 	}
 	return nil
+}
+
+func TestScheduleAdmissionCommitClassificationLiveDB(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		scheduled bool
+		rollback  bool
+	}{
+		{name: "inherited schedule without progress", scheduled: true},
+		{name: "poller"},
+		{name: "definitive rollback", scheduled: true, rollback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOnceFx(t)
+			iid := f.issue(t)
+			beginner := &lostAckBeginner{inner: f.env.pool, rollback: tc.rollback}
+			f.svc.txBeginner = beginner
+			beginner.armed.Store(true)
+			var err error
+			if tc.scheduled {
+				dispatch := ScheduleDispatch{Schedule: f.sched}
+				_, err = f.svc.CreateScheduledRun(f.env.ctx, f.user, f.repo, iid, "desc", nil, nil, nil, false, nil, nil, nil, nil, dispatch)
+			} else {
+				_, err = f.svc.CreateAutopilotRun(f.env.ctx, f.user, f.repo, iid, "desc", nil)
+			}
+			if tc.rollback {
+				if !errors.Is(err, pgx.ErrTxCommitRollback) || errors.Is(err, ErrScheduleAdmissionUncertain) {
+					t.Fatalf("admission = %v, want definitive COMMIT rollback", err)
+				}
+				f.assertNothing(t, "after the COMMIT rollback")
+				return
+			}
+			if !errors.Is(err, errLostAck) || errors.Is(err, ErrScheduleAdmissionUncertain) != tc.scheduled {
+				t.Fatalf("admission = %v, want lost acknowledgement (scheduled=%v)", err, tc.scheduled)
+			}
+			if n := f.runs(t); n != 1 {
+				t.Fatalf("runs = %d, want the committed admission", n)
+			}
+			if h, r := f.ledgerRows(t); h != 0 || r != 0 {
+				t.Fatalf("admission without progress wrote headers=%d rows=%d", h, r)
+			}
+		})
+	}
 }
 
 // TestOnceFireLostAckLiveDB: a real commit whose acknowledgement is lost leaves the run and the ledger
@@ -356,8 +406,8 @@ func TestOnceFireLostAckLiveDB(t *testing.T) {
 	iid := f.issue(t)
 
 	beginner.armed.Store(true)
-	if _, err := f.admit(iid, f.progress(iid, onceCap(2))); !errors.Is(err, errLostAck) {
-		t.Fatalf("admission = %v, want the lost acknowledgement", err)
+	if _, err := f.admit(iid, f.progress(iid, onceCap(2))); !errors.Is(err, ErrScheduleAdmissionUncertain) || !errors.Is(err, errLostAck) {
+		t.Fatalf("admission = %v, want an uncertain admission wrapping the lost acknowledgement", err)
 	}
 	if n := f.runs(t); n != 1 {
 		t.Fatalf("runs after the lost ack = %d, want 1 (the commit happened)", n)
