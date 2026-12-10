@@ -16,7 +16,7 @@ import { mockOtherRunOwners, mockRepos, mockSecrets } from "../data";
 import { minsAgo } from "../data/time";
 import { nextRunId, state } from "../store";
 import { delay, requireSession } from "./shared";
-import { appSettings, settingsApi } from "./settings";
+import { appSettings, previewRecordedScheduleSettings } from "./settings";
 import { repos } from "./forge";
 import { mockIssueProviderCandidates } from "./providers";
 import type { ScheduleSettingsPreviewRequest } from "../../lib/apiTypes";
@@ -912,7 +912,7 @@ export const schedulesApi = {
     const saved = schedules.find(({ id }) => id === body.schedule_id);
     const target = body.target ?? saved?.target;
     const provider = body.provider === undefined ? saved?.provider : body.provider;
-    const base = await settingsApi.previewScheduleSettings({ ...body, target });
+    const base = await previewRecordedScheduleSettings({ ...body, target });
     if (!target || !supportsScheduleProvider(target)) {
       if (provider !== undefined) throw new ApiError(400, "provider is only valid for issue and sweep schedules");
       return base;

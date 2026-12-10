@@ -968,6 +968,11 @@ describe("IssueView Start gate (PRD #764)", () => {
   it("clears a failed start's error when the next attempt starts (#1727)", async () => {
     setAuth();
     runnable();
+    const scenario = RECORDED_EFFECTIVE_SCENARIOS[0];
+    mockApi.getEffectiveSettings.mockResolvedValue(structuredClone(scenario.get));
+    mockApi.previewStartSettings.mockResolvedValue(structuredClone(
+      scenario.start_previews.find((preview) => preview.name === "claude")!.response,
+    ));
     const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
     mockApi.createRun
       .mockRejectedValueOnce(new ApiError(500, "worker pool is full"))
@@ -975,16 +980,21 @@ describe("IssueView Start gate (PRD #764)", () => {
     renderIssueView();
 
     const startBtn = () => screen.getByRole("button", { name: /start run/i }) as HTMLButtonElement;
-    await screen.findByText("A small typo fix");
+    await screen.findByRole("button", { name: /If it started now: Claude/ });
     await waitFor(() => expect(startBtn().disabled).toBe(false));
+    mockApi.previewStartSettings.mockRejectedValue(new Error("preview refresh failed"));
     fireEvent.click(startBtn());
     await screen.findByText("worker pool is full");
+    // Settlement reloads the issue and invalidates its start preview. Wait for the
+    // refreshed preview to settle before retrying instead of clicking a transient button.
+    await screen.findByText("Preview unavailable; Start will validate your choices.");
 
     // The second attempt is declined at the open-MR confirm (no error of its own), so
     // the only thing that can remove the first error is the attempt-start clear.
     await waitFor(() => expect(startBtn().disabled).toBe(false));
     fireEvent.click(startBtn());
-    await waitFor(() => expect(confirmSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mockApi.createRun).toHaveBeenCalledTimes(2));
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(startBtn().disabled).toBe(false));
     expect(screen.queryByText("worker pool is full")).toBeNull();
     confirmSpy.mockRestore();

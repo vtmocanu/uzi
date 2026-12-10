@@ -1478,6 +1478,18 @@ function bothHarnessesUsable(): boolean {
     half("codex", isCodexUsable(secrets, userSettings.codex_account_mode));
 }
 
+// PRD #3254 M3: serve the recorded preview for this demo scenario. An unrecorded
+// draft gets the plain case for its target, or the scenario's first preview.
+export async function previewRecordedScheduleSettings(body: ScheduleSettingsPreviewRequest): Promise<ScheduleSettingsPreview> {
+  requireSession();
+  const key = scheduleRequestKey(body);
+  const previews = recordedEffectiveScenario().schedule_previews;
+  const hit = previews.find(p => scheduleRequestKey(p.request) === key)
+    ?? previews.find(p => scheduleRequestKey(p.request) === scheduleRequestKey({ target: body.target }))
+    ?? previews[0];
+  return delay(structuredClone(hit.response), 60);
+}
+
 export const settingsApi = {
   vaultStatus: async () => delay(mockVaultStatus(), 40),
   vaultDisable: async (): Promise<VaultDisableResponse> => {
@@ -2274,18 +2286,6 @@ export const settingsApi = {
       }
     }
     return delay(preview, 60);
-  },
-  // PRD #3254 M3: the recorded schedule-preview behavior for the active demo scenario. The corpus
-  // records no refused schedule alternative (none is reachable with real data), so the mock serves
-  // none. An unrecorded request gets the scenario's plain case for the same target, else its first.
-  previewScheduleSettings: async (body: ScheduleSettingsPreviewRequest): Promise<ScheduleSettingsPreview> => {
-    requireSession();
-    const key = scheduleRequestKey(body);
-    const previews = recordedEffectiveScenario().schedule_previews;
-    const hit = previews.find(p => scheduleRequestKey(p.request) === key)
-      ?? previews.find(p => scheduleRequestKey(p.request) === scheduleRequestKey({ target: body.target }))
-      ?? previews[0];
-    return delay(structuredClone(hit.response), 60);
   },
   putMySettings: async (patch: UserSettingsPatch) => {
     // Staged into a LOCAL copy first and committed only after every field validates, so a
