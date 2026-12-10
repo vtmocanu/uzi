@@ -1151,6 +1151,12 @@ jobs:
               - added|modified: 'changelog.d/**'
               # PRDs and mockups: check-docs:web runs unconditionally in lint-repo.
               - added|modified: 'prds/**'
+              # README screenshots and the skill that captures them: referenced only by
+              # README.md and the blog. The root README itself (exact path) is link-checked
+              # by check-docs:web in lint-repo.
+              - added|modified: '.agents/skills/ui-screenshots/**'
+              - added|modified: '.github/readme/**'
+              - added|modified: 'README.md'
             # Direct component-test inputs within otherwise safe roots. Keep this
             # exact-path inventory aligned with the reader audit in ci-safe-paths.test.rb.
             component_consumed:
@@ -1198,7 +1204,7 @@ jobs:
           CONSUMED_COUNT: ${{ steps.filter.outputs.component_consumed_count }}
           EXPECTED_COUNT: ${{ github.event.pull_request.changed_files }}
           # The component_safe roots, space-separated, without the trailing /**.
-          SAFE_ROOTS: .agents/skills/uzi-lander changelog.d prds
+          SAFE_ROOTS: .agents/skills/uzi-lander changelog.d prds .agents/skills/ui-screenshots .github/readme README.md
         run: |
           # Only a nonempty, entirely allowlisted diff authorizes skipping.
           # Numeric sentinel avoids Actions' case-insensitive string comparisons;
