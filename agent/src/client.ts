@@ -3112,16 +3112,18 @@ export class WorkerClient {
    * the api rolls forward, while a non-capability worker calls clearFeatures() (today's
    * sticky behavior). A genuine (non-strict-decode) 400 — e.g. an unstorable/invalid
    * message — propagates unchanged, so it is never mistaken for a rollback and the field
-   * is never stripped off a genuine-poison request.
+   * is never stripped off a genuine-poison request. Guarded eval sends require the
+   * exact generation and must disable this fallback.
    */
   private async withGenerationFallback<T>(
     included: boolean,
     send: (includeField: boolean) => Promise<T>,
+    requireFence = false,
   ): Promise<T> {
     try {
       return await send(included);
     } catch (err) {
-      if (!included || !isStrictDecodeError(err)) throw err;
+      if (requireFence || !included || !isStrictDecodeError(err)) throw err;
       if (!this.hasCredentialSwitchCapability) this.clearFeatures();
       return await send(false);
     }
@@ -3142,8 +3144,8 @@ export class WorkerClient {
     // server-side, so a register that missed the negotiated `claim_generation_fence`
     // feature under rollout skew must not silently drop the fence); a non-capability
     // (#1391-era) worker keeps the feature gate. `0` is chat's legacy sentinel and is
-    // never sent. On the EXACT strict-decode 400 from a rolled-back api the field is
-    // stripped and the identical batch retried ONCE — the batcher classifies only that
+    // never sent. For unguarded runs, an EXACT strict-decode 400 from a rolled-back api
+    // strips the field and retries the identical batch once. The batcher classifies only that
     // second response, so it sees exactly one outcome. A capability worker does NOT clear
     // its features on the fallback (it stays optimistic, so the next batch self-recovers
     // once the api rolls forward); a non-capability worker clears them (sticky, as today).
@@ -3155,14 +3157,14 @@ export class WorkerClient {
       const body: MessagesRequest = { messages };
       if (includeField) body.claim_generation = generation;
       return this.postEvalUsageJSON(runId, path, body, signal);
-    });
+    }, evalGuard !== undefined);
   }
 
   /**
    * Issue #2014 (ADR-2014 D3): post one usage-tail report (POST /worker/runs/{id}/usage). The claim
-   * generation is stamped exactly as postMessages does, through the same send-gate and skew-safe
-   * strict-decode fallback. `signal` aborts the request in flight (a drain that ran out of time).
-   * Throws RequestError on 4xx/5xx; the recorder branches on the status and the typed `reason`.
+   * generation follows the same send gate and fallback as postMessages. The fallback
+   * applies only to unguarded runs. `signal` aborts the request if the drain runs out of time.
+   * The recorder branches on the RequestError status and typed `reason` for 4xx/5xx.
    */
   async postUsage(
     runId: string,
@@ -3179,7 +3181,7 @@ export class WorkerClient {
       const wire: UsageWireRequest & { claim_generation?: number } = { ...body };
       if (includeField) wire.claim_generation = generation;
       return this.postEvalUsageJSON(runId, path, wire, signal);
-    });
+    }, evalGuard !== undefined);
   }
 
   private async postEvalUsageJSON(runId: string, path: string, body: unknown, signal?: AbortSignal): Promise<unknown> {
@@ -3743,7 +3745,10 @@ export class WorkerClient {
       }
     };
     try {
-      if (outbound.registration_evidence !== undefined) {
+      if (evalGuard !== undefined) {
+        // A guarded eval state write must retain its exact claim generation.
+        ack = await sendOne(outbound, true);
+      } else if (outbound.registration_evidence !== undefined) {
         // Issue #3859. Ordering with the older claim_generation fallback: the evidence strip comes
         // FIRST (it is the newer field). Attempt 1 carries evidence and claim_generation; on the
         // exact strict-decode 400 attempt 2 is the identical body with ONLY registration_evidence

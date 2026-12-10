@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
-import { WorkerClient } from "../src/client.js";
+import { RequestError, WorkerClient } from "../src/client.js";
 import { runEvalGrade } from "../src/eval-grade.js";
 import type { EvalGradeClaim } from "../src/eval-grade-contract.js";
 import { validateEvalOutputGuard, withEvalOutputGuard } from "../src/eval-output-guard.js";
@@ -88,37 +88,47 @@ test("marked JSON sinks screen the serialized message, plan state, usage and lea
   for (const body of calls) assert.ok(body.includes(fixtureSecret));
 });
 
-test("generation compatibility rechecks each actual encoded variant under the original guard", async () => {
-  const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
-  const payload = {
-    toJSON() {
-      const firstMessageAttempt = !calls.some(call => call.path.endsWith("/messages"));
-      return { evidence: firstMessageAttempt ? "safe" : fixtureSecret };
-    },
-  };
-  const client = new WorkerClient("http://fixture.invalid", "join-fixture", "test", nullLogger(), {
-    fetch: async (url, init) => {
-      const path = String(url);
-      if (path.endsWith("/register")) return Response.json({ worker_id: "worker" });
-      const body = JSON.parse(String(init?.body));
-      calls.push({ path, body });
-      return body.claim_generation ? Response.json({ error: "invalid request body" }, { status: 400 })
-        : new Response(null, { status: 204 });
-    },
-  });
-  await client.register("worker", "base", 1, undefined, capabilities);
-  await withEvalOutputGuard(claim(), key, () =>
-    assert.rejects(client.postMessages(id, [{ kind: "status", agent: "grader", seq: 1, payload }], generation), /eval_output_guard_refused/));
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0]?.body.claim_generation, generation);
-  await withEvalOutputGuard(claim(), key, () => client.reportState(id, {
+const guardedTelemetry = {
+  messages: (client: WorkerClient) => client.postMessages(id, [
+    { kind: "status", agent: "grader", seq: 1, payload: { text: "safe message" } },
+  ], generation),
+  usage: (client: WorkerClient) => client.postUsage(id, {
+    messages: [], legs: [{ leg_id: "fixture" }],
+  }, generation),
+  state: (client: WorkerClient) => client.reportState(id, {
     status: "running", claim_generation: generation, plan_md: "safe plan",
-  }));
-  assert.deepEqual(calls.slice(1).map(call => call.body), [
-    { status: "running", claim_generation: generation, plan_md: "safe plan" },
-    { status: "running", plan_md: "safe plan" },
-  ]);
-});
+  }),
+};
+
+for (const [endpoint, send] of Object.entries(guardedTelemetry)) {
+  test(`marked ${endpoint} keeps the generation after a strict-decode 400`, async () => {
+    const requests: Array<number | undefined> = [];
+    const client = new WorkerClient("http://fixture.invalid", "join-fixture", "test", nullLogger(), {
+      fetch: async (url, init) => {
+        if (String(url).endsWith("/register")) return Response.json({ worker_id: "worker" });
+        assert.ok(String(url).endsWith(`/${endpoint}`));
+        const body = JSON.parse(String(init?.body)) as { claim_generation?: number };
+        requests.push(body.claim_generation);
+        return body.claim_generation === undefined
+          ? new Response(null, { status: 204 })
+          : Response.json({ error: "invalid request body" }, { status: 400 });
+      },
+    });
+    await client.register("worker", "base", 1, undefined, capabilities);
+
+    const result = await withEvalOutputGuard(claim(), key, () => Promise.allSettled([send(client)]));
+    assert.deepEqual(requests, [generation], "the guarded endpoint must never resend without the fence");
+    assert.equal(result[0]?.status, "rejected");
+    if (result[0]?.status === "rejected") {
+      assert.ok(result[0].reason instanceof RequestError);
+      assert.equal(result[0].reason.status, 400);
+    }
+
+    requests.length = 0;
+    await send(client);
+    assert.deepEqual(requests, [generation, undefined], "unmarked runs retain the compatibility retry");
+  });
+}
 
 test("marked telemetry stamps generation before feature negotiation", async () => {
   const sent: Array<{ endpoint: string; generation?: number }> = [];
@@ -153,10 +163,9 @@ test("marked grade fails closed if its guarded logger cannot be installed", asyn
   }), { message: "eval_output_guard_setup" });
 });
 
-test("marked telemetry requires HTTP 204 and rejects redirects on both generation attempts", async t => {
+test("marked telemetry requires HTTP 204 and rejects redirects", async t => {
   const attempts: Array<{ generation?: number; path: string; method?: string }> = [];
   let redirected = 0;
-  let fallback = false;
   let status = 204;
   const server = createServer(async (req, res) => {
     const body: Buffer[] = [];
@@ -181,10 +190,6 @@ test("marked telemetry requires HTTP 204 and rejects redirects on both generatio
     }
     const { claim_generation } = JSON.parse(Buffer.concat(body).toString());
     attempts.push({ generation: claim_generation, path: req.url ?? "", method: req.method });
-    if (fallback && claim_generation !== undefined) {
-      res.writeHead(400, { "Content-Type": "application/json" }).end('{"error":"invalid request body"}');
-      return;
-    }
     if (status === 307) {
       res.writeHead(status, { Location: "/wrong-endpoint" }).end();
       return;
@@ -202,26 +207,22 @@ test("marked telemetry requires HTTP 204 and rejects redirects on both generatio
     usage: () => client.postUsage(id, { messages: [], legs: [{ leg_id: "leg-fixture" }] }, generation),
   };
   for (const [route, post] of Object.entries(posts)) {
-    for (const useFallback of [false, true]) {
-      for (const replyStatus of [204, 200, 307]) {
-        await t.test(`${route} HTTP ${replyStatus} (generation fallback: ${useFallback})`, async () => {
-          fallback = useFallback;
-          status = replyStatus;
-          attempts.length = 0;
-          redirected = 0;
-          await withEvalOutputGuard(claim(), key, async () => {
-            if (status === 204) await post();
-            else if (status === 200) await assert.rejects(post(), { message: "eval_output_guard_refused" });
-            else await assert.rejects(post(), TypeError);
-          });
-          assert.deepEqual(attempts, (fallback ? [generation, undefined] : [generation]).map(stamp => ({
-            generation: stamp, path: `/api/worker/runs/${id}/${route}`, method: "POST",
-          })));
-          assert.equal(redirected, 0);
+    for (const replyStatus of [204, 200, 307]) {
+      await t.test(`${route} HTTP ${replyStatus}`, async () => {
+        status = replyStatus;
+        attempts.length = 0;
+        redirected = 0;
+        await withEvalOutputGuard(claim(), key, async () => {
+          if (status === 204) await post();
+          else if (status === 200) await assert.rejects(post(), { message: "eval_output_guard_refused" });
+          else await assert.rejects(post(), TypeError);
         });
-      }
+        assert.deepEqual(attempts, [{
+          generation, path: `/api/worker/runs/${id}/${route}`, method: "POST",
+        }]);
+        assert.equal(redirected, 0);
+      });
     }
-    fallback = false;
     status = 200;
     await post();
     status = 307;
