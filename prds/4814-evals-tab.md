@@ -1,6 +1,6 @@
 # PRD #4814: Evals tab
 
-**Status**: In progress (M1 and M2 implemented, pending PR CI; M3 and M4 pending)  
+**Status**: In progress (M1 and M2 shipped in #5080, with mock and test follow-ups in #5086; M3 and M4 pending)  
 **Priority**: Normal  
 **Umbrella**: #4808  
 **Prerequisites merged**: #4809, #4810, #4811, #4812 (M1 and M2), #4813. Holdouts
@@ -285,3 +285,8 @@ The existing in-app Evals guide describes the web flow after sync.
   flag, so an attached draft shows as blocked once an owner operation (upload,
   verify or confirm) returns `holdouts_disabled`. The server still refuses
   confirmation; verify is never used as a probe.
+- 2026-12-10 dispatch scope (owner decision): the second run delivers M3 and M4
+  on the Codex harness, building on the shipped M1 and M2 code
+  (`web/src/pages/evals/`, `useEvalSnapshot.ts`). The deferred draft-review timing
+  races (#5083) stay out of scope. If M4 completes, the PR may close #4814;
+  otherwise it references #4814 without closing it.
