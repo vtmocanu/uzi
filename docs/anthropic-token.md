@@ -352,10 +352,10 @@ regardless of the worker.
   that supports **in-place switching** (and an api that serves it), the run
   keeps its worker, claim and working directory: the worker proves its own
   processes stopped, gets the new token from one fenced step, and restarts
-  the agent on it, resuming the same session where the provider allows. If the
-  provider refuses that session, the run continues in a fresh session in the
-  same directory and the feed notes the break (`resume_lineage_break`, reason
-  `credential_switch_resume_refused`). An older worker releases its claim at
+  the agent on it, resuming the same session. If that session cannot be
+  resumed (for example the switch landed before the session was saved), the run
+  continues in a fresh session in the same directory and the feed notes the
+  break (`resume_lineage_break`, reason `credential_switch_resume_refused`). An older worker releases its claim at
   the next opportunity instead, losing at most the step in flight (the run
   page says so before you confirm); the next claim then carries the token. Switching to a token that looks tight can warn instead of refuse
   — see [Claude rate limits](rate-limits.md).

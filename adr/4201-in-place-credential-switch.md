@@ -8,7 +8,7 @@
 
 ## Decision (summary)
 
-A live Claude run's owner can switch its Anthropic token **in place**. On a worker that negotiated the capability `credential_switch_in_place_v1`, against an api that serves the feature `credential_switch_apply_v1`, `uzi run set-token` (and the web override) no longer releases the claim and waits for the next one. The worker proves its own processes are quiescent, then asks one fenced, idempotent route for the new token, restarts the SDK on it, resuming the same session where the provider allows, and carries on. The worker, the claim generation and the working directory stay the same. If the provider refuses the resume, the run gets a fresh session in the same directory with a `resume_lineage_break` notice, reason `credential_switch_resume_refused`.
+A live Claude run's owner can switch its Anthropic token **in place**. On a worker that negotiated the capability `credential_switch_in_place_v1`, against an api that serves the feature `credential_switch_apply_v1`, `uzi run set-token` (and the web override) no longer releases the claim and waits for the next one. The worker proves its own processes are quiescent, then asks one fenced, idempotent route for the new token, restarts the SDK on it, resuming the same session when the bundled CLI can find that session's saved transcript, and carries on. The worker, the claim generation and the working directory stay the same. If the CLI refuses the resume because that transcript is not saved on disk, the run gets a fresh session in the same directory with a `resume_lineage_break` notice, reason `credential_switch_resume_refused` (see the amendment of 2026-12-10, #5065).
 
 Workers without the capability (v1) keep the release/reclaim path of ADR-1247 until the fleet cutoff. Removing that path is **m3b**, a later PR under #4201 that is blocked by the fleet cutoff. It has not been done; the checklist at the end of this ADR is its scope.
 
@@ -298,6 +298,18 @@ Proposed tests, none written yet:
 ### Validation
 
 Covered by `agent/test/runner-worker-memory-claude.test.ts`, `agent/test/runner-credential-switch-revision-memory.test.ts`, the shared harness `agent/test/gate-switch-harness.ts`, `agent/test/runner-credential-switch-in-place.test.ts` and `agent/test/sdk-executor-credential-switch.test.ts`. These are fake-provider and fake-API tests; the proposal above has no tests.
+
+## Amendment 2026-12-10 (#5065): the refused resume is a local, first-frame result
+
+**Mechanism.** The restart passes `--resume <session id>`. The bundled Claude CLI resolves it locally, against the transcript under the run's per-run home directory (`$HOME/.claude/projects/<dir>/<session-id>.jsonl`), before any network call. A switch that lands before the CLI has saved that transcript (for example seconds after a fresh planning init) finds none, and the CLI refuses the resume on any account. The new token's account plays no part: a switch to a token on the same account fails the same way. Earlier text here that had the provider or the new account refusing the session was wrong.
+
+**Evidence (probe of the pinned SDK 0.3.332's bundled CLI, offline, empty scratch home, clean environment, `--resume` of a random UUID).** The CLI answers with one result frame, the first and only frame of the query, with no init frame: `subtype: "error_during_execution"`, `is_error: true`, zero turns, zero API time, zero cost, every usage counter 0, `modelUsage: {}`, `session_id` equal to the requested id, `errors: ["No conversation found with session ID: <id>"]`, and neither an `api_error_status` nor a `terminal_reason` key. With the prompt withheld behind the settings barrier, `getSettings()` rejected after about 0.4 s and the queued result frame was still readable as the next frame.
+
+**Fix.** The worker's fallback previously matched only thrown error text, so it never fired for this frame. It now also recognises the frame's shape: it names exactly the requested id, it is the query's first raw frame, and it carries zero turns, usage and cost. On the first turn after an applied switch, with no model activity, such a frame takes the same one-shot fallback as before: a fresh session in the same working directory, the `resume_lineage_break` notice (reason `credential_switch_resume_refused`) and a note prepended to the prompt. During planning the note says to re-read the task, because there is no plan yet; during implementation it says to re-read the plan. A second refusal, a refusal after model activity, a result that mixes other errors, and an api-error frame that merely carries the phrase keep their existing failure or provider path, and an unrecovered refusal fails exactly as before.
+
+**Planning-model runs (exception, owner-approved).** On a run with separate planning settings ([ADR-3252](3252-phase-model-switch.md)) the resumed plan turn's pre-prompt `getSettings` check is rejected by the same refusal, which used to park the run on `phase_switch_unavailable`. On the first resumed turn after an applied switch the worker now treats a confirmed refusal as no verdict. The conditions and the unchanged general rule are in the amendment recorded in ADR-3252.
+
+**Unchanged.** The fence, quiescence, apply route, epoch journal and hold semantics; the one-shot limit on the fresh session; and the general rule that an unverified phase switch holds. Codex resume refusal is separate and untouched.
 
 ## Consequences
 

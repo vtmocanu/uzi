@@ -868,8 +868,9 @@ one transaction journals a child epoch (`run_credential_switch_epochs`),
 withdraws the switch stamp and appends the `credential_switch` feed message,
 and returns the token only after COMMIT. The worker, claim generation and
 working directory stay the same and the SDK restarts on the new token,
-resuming the same session where the provider allows (otherwise a fresh session
-in the same directory, with a notice). A legacy Claude worker without the capability still crosses an actual claim
+resuming the same session (if the CLI cannot find its saved transcript, for
+example because the switch landed before it was written, a fresh session in the
+same directory, with a notice). A legacy Claude worker without the capability still crosses an actual claim
 boundary: it releases the claim (`claim_released_at` fence) and the next claim
 delivers the token. Where quiescence cannot be proven the run is held `paused`
 for the owner (`credential_switch_settling`, then `credential_switch_unsettled`)

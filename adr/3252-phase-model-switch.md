@@ -70,6 +70,18 @@ Two nullable user columns store the pair; the settings API stays tri-state and t
 
 Deploy the API before relying on the capability. A worker deployed first against an older API keeps legacy behavior because the API never sends it a planning pair.
 
+## Amendment 2026-12-10 (#5065): a confirmed post-switch resume refusal is no verdict
+
+Approved by the owner, 2026-12-10, #5065. This records one narrow exception to the hold and nothing else.
+
+An in-place credential switch ([ADR-4201](4201-in-place-credential-switch.md)) restarts the run's session with `--resume`. If the switch lands before the CLI has saved that session's transcript, the CLI refuses the resume locally and the resumed plan turn's pre-prompt `getSettings` check is rejected, which used to park the run on `phase_switch_unavailable`. On the first resumed turn after an applied switch, the worker now treats a confirmed refusal as no verdict instead of an unverified switch:
+
+- **C1.** The refused query never receives a prompt. With the prompt still withheld, the worker reads the query's first frame, bounded at 5 s and abort-safe.
+- **C2.** The run gets exactly one fresh session, and that session's model and effort are verified independently, by the same barrier, before its prompt is released.
+- **C3.** Missing or ambiguous refusal evidence (the first frame is not the exact refusal, the read times out or fails), or a failed verification of the fresh session, keeps the existing `phase_switch_unavailable` hold.
+
+**Unchanged.** The general rule: a missing method, a timeout or a malformed answer holds, and an unverified switch never continues on the planning pair. The Rejected list above (abort-on-init, an unverified switch, and a fresh-conversation fallback while the barrier holds) stands; this exception does not run a fresh conversation while the barrier is unverified, because the fresh session must itself pass the barrier before it receives a prompt.
+
 ## Consequences and residual risks
 
 - **Gateway rewriting.** A provider gateway that rewrites model ids can make a correct switch look like a mismatch and hold the run.
