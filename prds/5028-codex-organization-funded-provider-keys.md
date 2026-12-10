@@ -163,8 +163,9 @@ The repair pass exercised the Codex trial and grader authority fences on Postgre
 admission, progression, claim delivery and grader input. The contended trial reclaimed on the
 original worker at its original wall, with a separate started-trial refusal. The actual HTTP
 trial claim emitted the marker only for a Codex organization binding. Pairwise grade claims
-refused both D38 key shapes and admitted an eligible control. In the worker, normal lead-config
-budget limits kept screened delivery active and delivery failures still stopped the drain.
+refused both D38 key shapes and admitted an eligible control. The lead-config reporter tests
+used a stub transport to check budget drops, truncation rows, drain completion and delivery
+failures. The separate worker client tests exercised screening of serialized lead-config bodies.
 
 ### Owner acceptance (outside the milestones)
 Hosted, on a real gateway fronting a local model: an admin creates and tests a Codex organization key; a granted user runs a Codex issue run, a Codex judge and a Codex checker on it; a revoke stops the next claim; an ungranted user sees nothing; restricted worker egress still reaches the gateway; after M3, a Codex organization-funded eval trial and grade, with a revoke before grader input refused at the input fence (`evalsvc/grade_result.go`).
