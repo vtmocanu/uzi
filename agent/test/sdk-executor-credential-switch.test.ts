@@ -3,13 +3,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { Options as SdkOptions, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { SdkExecutor, type SdkQueryFn } from "../src/sdk-executor.js";
 import type { EmittedMessage, RunContext } from "../src/executor.js";
 import type { PlanVerdict } from "../src/steering.js";
 import { CredentialSwitchSignal, PauseNowSignal } from "../src/steering.js";
 import { nonexistentWorktreeFactory, nullLogger } from "./helpers.js";
 import { m3Calls } from "./m3-recovery-fixture.js";
+import { honouredSettings } from "./phase-settings-fake.js";
+import { PhaseSwitchUnverifiedError } from "../src/phase-switch-unverified.js";
+import type { ClaimConfig } from "../src/protocol.js";
 
 // PRD #1247 M5b — the SdkExecutor half of a held-state credential switch, driven directly (the
 // pause-honor.test.ts harness shape): a switch that lands MID-TURN must abort the in-flight SDK
@@ -1174,6 +1177,164 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
         assert.strictEqual(r.turns.length, 3, "plan, the first post-switch turn, the refused later turn");
         assert.strictEqual(r.turns[2]!.resume, "sess-1");
         assert.strictEqual(refusal(r.emits).length, 0);
+      });
+    });
+
+    // Issue #5065, the issue's own order: a planning-model run (`config.plan_phase`) whose plan turn is
+    // tripped by the switch before any model frame. The resumed plan turn's settings barrier is the first
+    // thing the refused query meets: the CLI rejects `getSettings`, then queues the refusal result frame.
+    describe("a planning-model run whose resumed plan turn is refused (issue #5065)", () => {
+      const PHASE_CONFIG: ClaimConfig = {
+        default_model: "sonnet", default_model_source: "user_default",
+        default_effort: "medium", default_effort_source: "user_default",
+        plan_phase: { model: "opus", effort: "high", model_source: "user_planning_default", effort_source: "user_planning_default" },
+      };
+
+      interface BarrierSpec {
+        script?: Script;
+        /** The query CLI-refuses to resume this id: `getSettings` rejects, then the refusal frame arrives. */
+        refusalOf?: string;
+        /** What `getSettings` reports for a normal query's options (default: the runtime honoured them). */
+        applied?: (options: SdkOptions) => { model?: string; effort?: string };
+      }
+      interface BarrierTurn {
+        token: string | undefined;
+        resume: string | undefined;
+        cwd: string | undefined;
+        reads: number;
+        settingsAt?: number;
+        promptAt?: number;
+      }
+      /** Queries that read the prompt eagerly (as the pinned SDK does) and stamp, in one shared order, when
+       *  `getSettings` was called and when a prompt message was consumed. */
+      function barrierQueries(specs: BarrierSpec[]) {
+        const turns: BarrierTurn[] = [];
+        let seq = 0;
+        let i = 0;
+        const queryFn: SdkQueryFn = (params) => {
+          const spec = specs[Math.min(i, specs.length - 1)]!;
+          i++;
+          const env = params.options.env as Record<string, string | undefined>;
+          const turn: BarrierTurn = { token: env.CLAUDE_CODE_OAUTH_TOKEN, resume: params.options.resume, cwd: params.options.cwd, reads: 0 };
+          turns.push(turn);
+          const started = (async () => {
+            for await (const _ of params.prompt) {
+              if (turn.promptAt === undefined) turn.promptAt = ++seq;
+            }
+          })();
+          if (spec.refusalOf !== undefined) {
+            const id = spec.refusalOf;
+            return {
+              [Symbol.asyncIterator]: () => ({
+                next: async () => {
+                  turn.reads++;
+                  if (turn.reads === 1) return { done: false, value: refusalFrame(id) };
+                  throw new Error("the query throws after its refusal frame");
+                },
+                return: async () => ({ done: true, value: undefined }),
+              }),
+              getSettings: async () => {
+                turn.settingsAt = ++seq;
+                throw new Error(`Claude Code returned an error result: No conversation found with session ID: ${id}`);
+              },
+            } as unknown as ReturnType<SdkQueryFn>;
+          }
+          const script = spec.script ?? [];
+          const gen = (async function* () {
+            await started;
+            const out = typeof script === "function" ? script(params.options.abortController!.signal) : script;
+            if (Array.isArray(out)) for (const m of out) yield m;
+            else yield* out as AsyncIterable<SDKMessage>;
+          })();
+          (gen as unknown as Record<string, unknown>)["getSettings"] = async () => {
+            turn.settingsAt = ++seq;
+            return { applied: (spec.applied ?? honouredSettings)(params.options) };
+          };
+          return gen;
+        };
+        return { queryFn, turns };
+      }
+
+      /** The switch trips the first plan turn after its init frame, before any model frame. */
+      const planTrip = (cancel: AbortController): Script => (signal) => (async function* () {
+        yield initFrame("S");
+        cancel.abort(new CredentialSwitchSignal());
+        yield* hangUntilAbort(signal) as AsyncIterable<SDKMessage>;
+      })();
+      // The shared `initFrame` names model "m", which a verified phase would rightly call a contradiction.
+      const freshPlan: Script = [
+        { type: "system", subtype: "init", session_id: "S2" } as unknown as SDKMessage,
+        submitPlan("# Plan", "S2"),
+        resultSuccess("S2"),
+      ];
+
+      async function drivePlan(specs: BarrierSpec[]) {
+        const cancel = new AbortController();
+        const hook = applying();
+        let gates = 0;
+        const { queryFn, turns } = barrierQueries([{ script: planTrip(cancel) }, ...specs]);
+        const { ctx, emits } = makeCtx({
+          ...hook.overrides,
+          config: PHASE_CONFIG,
+          signal: cancel.signal,
+          gatePlan: async () => { gates++; return { kind: "approve", selection: { status: "absent" } } as PlanVerdict; },
+        });
+        const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 0 }).run(ctx).then(() => undefined, (e: unknown) => e);
+        return { turns, emits, outcome, gates: () => gates };
+      }
+
+      it("the refused resume never gets a prompt; one verified fresh restart does, on the new token", async () => {
+        const r = await drivePlan([
+          { refusalOf: "S" },
+          { script: freshPlan },
+          { script: doneTurn("S2") },
+        ]);
+        assert.strictEqual(r.outcome, undefined, String(r.outcome));
+        assert.strictEqual(r.turns.length, 4, "the tripped plan turn, the refused resume, one fresh restart, implement");
+        const [, refused, fresh] = r.turns;
+        assert.strictEqual(refused!.resume, "S");
+        assert.strictEqual(refused!.promptAt, undefined, "the refused query never received a prompt");
+        assert.strictEqual(refused!.reads, 1, "exactly one read of the refused query after the rejection");
+        assert.strictEqual(fresh!.resume, undefined, "exactly one restart without resume");
+        assert.ok(fresh!.settingsAt !== undefined, "the fresh query's settings were read");
+        assert.ok(fresh!.promptAt !== undefined, "the fresh query received its prompt");
+        assert.ok(fresh!.settingsAt! < fresh!.promptAt!, "the fresh query's settings were verified before its prompt");
+        assert.strictEqual(refused!.token, NEW_OAUTH);
+        assert.strictEqual(fresh!.token, NEW_OAUTH);
+        assert.strictEqual(new Set(r.turns.map((t) => t.cwd)).size, 1, "same cwd");
+        assert.strictEqual(r.gates(), 1, "the plan gate is reached");
+        const events = refusal(r.emits);
+        assert.strictEqual(events.length, 1, "exactly one lineage break");
+        assert.strictEqual(events[0]!.credentialEpochOrdinal, 1);
+      });
+
+      it("a fresh restart whose settings do not match holds before its prompt, with no third query", async () => {
+        const r = await drivePlan([
+          { refusalOf: "S" },
+          { script: freshPlan, applied: () => ({ model: "claude-sonnet-5-5", effort: "high" }) },
+          { script: doneTurn("S2") },
+        ]);
+        assert.ok(r.outcome instanceof PhaseSwitchUnverifiedError, String(r.outcome));
+        assert.strictEqual(r.outcome.cause, "model_mismatch");
+        assert.strictEqual(r.turns.length, 3, "the tripped plan turn, the refused resume, the fresh restart: no more");
+        const fresh = r.turns[2]!;
+        assert.strictEqual(fresh.resume, undefined);
+        assert.ok(fresh.settingsAt !== undefined, "getSettings was called on the fresh query");
+        assert.strictEqual(fresh.promptAt, undefined, "no prompt reached the fresh query");
+        assert.strictEqual(r.turns[1]!.promptAt, undefined);
+        assert.strictEqual(r.gates(), 0, "the plan gate is never reached");
+        assert.strictEqual(refusal(r.emits).length, 1, "the one restart was spent");
+      });
+
+      it("a resume that no switch armed keeps today's hold: the rejected barrier is never read past", async () => {
+        const { queryFn, turns } = barrierQueries([{ refusalOf: "sess-1" }, { script: freshPlan }]);
+        const { ctx } = makeCtx({ config: PHASE_CONFIG, sessionId: "sess-1" });
+        const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 0 }).run(ctx).then(() => undefined, (e: unknown) => e);
+        assert.ok(outcome instanceof PhaseSwitchUnverifiedError, String(outcome));
+        assert.strictEqual(outcome.cause, "malformed");
+        assert.strictEqual(turns.length, 1, "no restart");
+        assert.strictEqual(turns[0]!.reads, 0, "no frame was read");
+        assert.strictEqual(turns[0]!.promptAt, undefined);
       });
     });
 

@@ -448,6 +448,13 @@ export interface RunTurnRequest {
   verifyApplied?: { model?: string; effort?: string };
   /** Called once when the barrier's verdict admitted the turn (the owner latches "verified" on it). */
   onPhaseVerified?: () => void;
+  /** Issue #5065 (Claude only, meaningful with `verifyApplied` and a non-empty `resumeSessionId`): the owner
+   *  asks for a bounded, read-only look at the query's first frame when the barrier's `getSettings` is
+   *  REJECTED, because the CLI rejects it when it refuses to resume a transcript it never saved and queues
+   *  that refusal as a result frame. The prompt is never released on this path. An eligible refusal frame is
+   *  yielded as a failed `turn_finished` whose terminal carries `barrierHold`; anything else keeps the
+   *  barrier's PhaseSwitchUnverifiedError. Codex ignores it. */
+  resumeRefusalProbe?: true;
   agents: Readonly<Record<string, HarnessAgent>>;
   leadSkills: readonly string[];
   // false suppresses attribution; true/absent preserve today's SDK default.
