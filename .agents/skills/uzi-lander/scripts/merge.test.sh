@@ -1627,6 +1627,13 @@ for guard in agent/src/runner.ts agent/package.json e2e/lib.sh scripts/lint-shel
   grep -qF 'MAIN_CI_GATE_REFUSED: agent/** outside agent/test/' "$WORK/policy.out" ||
     fail "guard path $guard was refused for another reason"
 done
+PR_FILES_JSON='[{"filename":".github/readme/board-dark.png","status":"modified"},{"filename":"README.md","status":"modified"}]' CHECKS_JSON='[]' \
+  policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate accepts README screenshots under .github/readme' 0 1
+for guard in .github/readme.md .github/readme-x/a.png .github/readme/guard.sh .github/readme/.config.yml .github/readme/sub/a.png; do
+  PR_FILES_JSON="[{\"filename\":\"$guard\",\"status\":\"modified\"}]" policy_run vtmocanu/uzi --main-ci-gate
+  pol_want "main CI gate refuses .github path $guard" 2 0
+done
 PR_FILES_JSON='[{"filename":"docs/old-guard.md","status":"renamed","previous_filename":"web/scripts/vite-mf-no-new-function.mjs"}]' \
   policy_run vtmocanu/uzi --main-ci-gate
 pol_want 'main CI gate refuses a renamed-away guard path' 2 0
