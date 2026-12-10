@@ -303,7 +303,8 @@ session was saved, the resumed turn is refused before any model call
 (see [Where you can pick it](./anthropic-token.md#where-you-can-pick-it)). When uzi confirms that
 refusal, the refused turn never gets the agent's prompt. If the prompt can be
 rebuilt without the lost session (the session started in this execution of the
-run, and no earlier follow-up, answer or guidance reached it), the run starts
+run, and no earlier follow-up, answer or guidance was delivered earlier in the
+run's current execution), the run starts
 exactly one fresh session, and that session's model and effort are verified the
 same way before it gets the prompt. If the refusal cannot be confirmed, or the
 fresh session fails verification, the run holds as above. If the prompt cannot
