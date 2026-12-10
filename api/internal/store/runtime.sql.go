@@ -3357,6 +3357,10 @@ WITH checker_template_pins AS MATERIALIZED (
     ) owners
 ), candidates AS (
 SELECT w.id,
+       (run.kind <> 'eval_grade' OR (run.claim_generation = 0 AND EXISTS (
+           SELECT 1 FROM eval_gradings eg WHERE eg.run_id = run.id
+           AND eg.finished_at IS NULL AND eg.deadline_at > clock_timestamp()
+       ))) AS eval_grade_admissible,
        fn_forge_origin_eligible(w,run,$2::timestamptz)::boolean AS forge_eligible,
        EXISTS (SELECT 1 FROM authorized_forge_origins a JOIN forge_origin_cooldowns c
                ON c.user_id = a.user_id AND c.origin IN (a.origin, a.api_origin) AND c.worker_id = w.id
@@ -3588,7 +3592,7 @@ WHERE run.id = $1
 SELECT COALESCE(bool_or(own_worker AND automatic_hold), false)::boolean AS automatic_owner_hold,
        count(*) FILTER (WHERE admission_eligible AND forge_eligible AND strict_candidate AND heartbeat_recent AND online AND affinity AND strict_binding)::bigint AS strict_eligible,
        count(*) FILTER (WHERE admission_eligible AND forge_eligible AND strict_candidate AND heartbeat_recent AND online AND affinity AND strict_binding
-                             AND NOT hard_fenced AND (accepts_intake OR own_worker))::bigint AS intake_eligible,
+                             AND eval_grade_admissible AND NOT hard_fenced AND (accepts_intake OR own_worker))::bigint AS intake_eligible,
        count(*) FILTER (WHERE admission_eligible AND NOT forge_eligible AND has_cooldown AND strict_candidate AND heartbeat_recent AND online
                              AND NOT hard_fenced AND (accepts_intake OR own_worker) AND affinity AND strict_binding AND capacity_free)::bigint AS forge_blocked,
        -- Legacy advisory availability deliberately ignores status and affinity.

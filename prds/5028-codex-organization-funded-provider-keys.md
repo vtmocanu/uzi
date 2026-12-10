@@ -146,7 +146,10 @@ committed, and the documented rollback query identified the expected blockers. T
 packages passed with the race detector. The health comparison uses the same per-run eligibility
 query with only the eval screening capability supplied. Focused cases exercised both pairwise
 orders and preservation of the committed message prefix after wall expiry or worker loss,
-including a write whose HTTP reply was lost. A child process stopped during a delivery outage
+including a write whose HTTP reply was lost. A Node worker used an actual claim to exercise
+the result and usage fences through the PostgreSQL-backed API. The unsafe fixture reached
+neither route. Accepted bare and wrapped grades appeared in the public report with usage.
+A child process stopped during a delivery outage
 left no replayable segment on the guarded lane. The three per-user key-shape controls retained their segments and attempted replay.
 On the pre-M3 base, the new admission regression returned 404 for a granted Codex definition.
 Removing the marker, D38 refusal or SQL capability gate in isolated exports failed the

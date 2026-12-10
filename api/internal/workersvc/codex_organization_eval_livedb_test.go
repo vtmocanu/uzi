@@ -154,33 +154,22 @@ func TestCodexOrganizationEvalQueueHealthLiveDB(t *testing.T) {
 		Status: "queued", StatusSince: pgconv.Time(now.Add(-time.Hour)),
 		ModelProviderKeyMode: pgconv.TextOrNull(providerKeyModeOperator),
 	}
-	makeRow := func(pairwise bool) store.ListActiveRunsForHealthRow {
-		r := row
-		if pairwise {
-			r.Kind, r.EvalGradePairwise = runkind.EvalGrade, true
-		}
-		return r
-	}
 	caps := append([]string{capability.CodexProviderOperatorV1, capability.CodexProviderCheckerV1,
 		capability.EvalTrialV1, capability.EvalTrialReclaimV1, capability.EvalGradeV1,
 		capability.EvalGradeProviderV1, capability.EvalGradePairwiseV1}, codexOperatorFloorCaps...)
 	for _, tc := range []struct {
 		name, missing, want string
-		pairwise            bool
 	}{
 		{name: "trial needs only screening", want: reasonNoOrganizationEvalOutputGuardWorker},
 		{name: "trial also needs M2 operator", missing: capability.CodexProviderOperatorV1, want: reasonNoCodexProviderOperatorCapableWorker},
 		{name: "trial also needs current runtime", missing: capability.CodexRuntimeV3, want: reasonNoCurrentCodexRuntime},
 		{name: "trial also needs base eval", missing: capability.EvalTrialV1, want: reasonNoEvalTrialCapableWorker},
 		{name: "trial also needs reclaim", missing: capability.EvalTrialReclaimV1, want: reasonNoEvalTrialReclaimWorker},
-		{name: "pairwise grade needs only screening", pairwise: true, want: reasonNoOrganizationEvalOutputGuardWorker},
-		{name: "grade also needs pairwise", missing: capability.EvalGradePairwiseV1, pairwise: true,
-			want: "no worker that supports eval grading is online"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f.env.exec(`UPDATE workers SET protocol_capabilities = array_remove($2::text[], $3) WHERE id = $1`,
 				f.workerID, caps, tc.missing)
-			got := f.svc.queuedReasonAfterPrerequisites(f.env.ctx, now, makeRow(tc.pairwise), nil, false)
+			got := f.svc.queuedReasonAfterPrerequisites(f.env.ctx, now, row, nil, false)
 			if got != tc.want {
 				t.Fatalf("health reason = %q, want %q", got, tc.want)
 			}
@@ -225,7 +214,43 @@ func TestCodexOrganizationEvalQueueHealthLiveDB(t *testing.T) {
 		if got := f.svc.queuedReasonAfterPrerequisites(f.env.ctx, now, row, nil, false); got != reasonNoOrganizationEvalOutputGuardWorker {
 			t.Fatalf("the fenced worker masked the eligible peer's missing screen: %q", got)
 		}
+		f.env.exec(`UPDATE workers SET ephemeral=false, ephemeral_run_id=NULL, maintenance_fenced=false,
+			docker_enabled=true WHERE id=$1`, fenced)
+		if got := f.svc.queuedReasonAfterPrerequisites(f.env.ctx, now, row, nil, false); got != reasonNoOrganizationEvalOutputGuardWorker {
+			t.Fatalf("the Docker-ineligible worker masked the eligible peer's missing screen: %q", got)
+		}
 	})
+}
+
+func TestCodexOrganizationPairwiseGradeHealthLiveDB(t *testing.T) {
+	f := newOpGradeClaimFor(t, harnessCodex)
+	f.svc.p.WorkerHeartbeatStale = time.Minute
+	f.env.exec(`UPDATE eval_gradings SET mode='pairwise', comparison_order=1 WHERE run_id=$1`, f.run)
+	f.env.exec(`UPDATE workers SET last_heartbeat_at=now(),
+		protocol_capabilities=array_append(protocol_capabilities, $2) WHERE id=$1`, f.workerID, capability.EvalGradePairwiseV1)
+	removeOrganizationEvalCapability(f.pcFix)
+	now := time.Now()
+	row := store.ListActiveRunsForHealthRow{
+		ID: f.run, UserID: f.userID, Kind: runkind.EvalGrade, Harness: harnessCodex,
+		Status: "queued", StatusSince: pgconv.Time(now.Add(-time.Hour)),
+		ModelProviderKeyMode: pgconv.TextOrNull(providerKeyModeOperator), EvalGradePairwise: true,
+	}
+	reason := func() string {
+		return f.svc.queuedReasonAfterPrerequisites(f.env.ctx, now, row, nil, false)
+	}
+	if got := reason(); got != reasonNoOrganizationEvalOutputGuardWorker {
+		t.Fatalf("pairwise grade missing only screening: %q", got)
+	}
+	f.env.exec(`UPDATE eval_gradings SET deadline_at=clock_timestamp()-interval '1 second' WHERE run_id=$1`, f.run)
+	if got := reason(); got == reasonNoOrganizationEvalOutputGuardWorker {
+		t.Fatal("an expired grade was diagnosed as missing the screening capability")
+	}
+	f.env.exec(`UPDATE eval_gradings SET deadline_at=clock_timestamp()+interval '1 hour' WHERE run_id=$1`, f.run)
+	f.env.exec(`UPDATE workers SET protocol_capabilities=array_remove(protocol_capabilities, $2) WHERE id=$1`,
+		f.workerID, capability.EvalGradePairwiseV1)
+	if got := reason(); got != "no worker that supports eval grading is online" {
+		t.Fatalf("pairwise grade missing its protocol: %q", got)
+	}
 }
 
 func TestCodexOrganizationEvalGradeClaimLiveDB(t *testing.T) {

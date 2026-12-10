@@ -1616,6 +1616,16 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 	orgEval := r.ModelProviderKeyMode.Valid && organizationCodexEval(r.Harness, r.Kind, r.ModelProviderKeyMode.String)
 	// The full per-run projection also knows about eligible ephemeral leases.
 	orgEvalEligible := orgEval && eligibilityErr == nil && eligibility.IntakeEligible > 0
+	if orgEval && eligibilityErr == nil && !orgEvalEligible {
+		// Compare the full per-run predicate before the fleet-level fallback.
+		// Only the new screening capability is assumed by this query.
+		relaxed, err := s.workerEligibilityForHealthAssumingEvalScreen(ctx, now, r.ID, capAware, true)
+		if err != nil {
+			slog.Error("health: read eval eligibility with screening assumed", "run_id", r.ID, "error", err)
+		} else if relaxed.IntakeEligible > 0 {
+			return reasonNoOrganizationEvalOutputGuardWorker
+		}
+	}
 	if (r.Kind == runkind.EvalTrial || r.Kind == runkind.EvalGrade) && !orgEvalEligible {
 		protocol, unavailable := capability.EvalTrialV1, reasonNoEvalTrialCapableWorker
 		if r.Kind == runkind.EvalGrade {
@@ -1677,16 +1687,6 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 			}
 			if !slices.ContainsFunc(workers, evalProtocol) {
 				return unavailable
-			}
-			// Compare the full per-run predicate with only screening assumed.
-			// A fenced, stale or unrelated worker must not determine this cue.
-			if eligibilityErr == nil {
-				relaxed, err := s.workerEligibilityForHealthAssumingEvalScreen(ctx, now, r.ID, capAware, true)
-				if err != nil {
-					slog.Error("health: read eval eligibility with screening assumed", "run_id", r.ID, "error", err)
-				} else if relaxed.IntakeEligible > 0 {
-					return reasonNoOrganizationEvalOutputGuardWorker
-				}
 			}
 			if slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
 				return matches(w, capability.CodexProviderOperatorEvalV1, capability.CodexProviderOperatorV1)

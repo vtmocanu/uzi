@@ -26,17 +26,10 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
-// PRD #5028 M2 leaves eval creation closed for an organization-funded Codex definition: the readers a granted
-// recipient uses (GetVisibleProviderForUse, ListVisibleProviders) no longer carry a Claude-only engine term, but
-// Codex evals are a later milestone. These tests drive the real POST /api/evals through the real router and pin
-// the two seams M2 opened in evalsvc.freezeCandidate:
-//
-//   - a Codex candidate (explicit provider id, or the owner's selected Codex source) never reaches the
-//     organization arms, so a granted Codex organization definition answers the same opaque 404 as an unknown id
-//     and nothing is frozen;
-//   - a Claude candidate that names a granted Codex organization definition now reaches the organization arm
-//     (the base readers answered 404 there) and is refused 400 "provider and candidate harness differ" before
-//     anything is written.
+// PRD #5028 M3 exercises the real eval creation route. A Codex candidate can
+// freeze a granted organization definition by explicit ID or selected source.
+// Unknown and revoked IDs receive the same opaque 404. A granted definition
+// named by the other harness receives a mismatch before any binding is written.
 
 // codexEvalEndpoint is the one gateway destination the fixture's provider allowlist admits.
 const codexEvalEndpoint = "https://reviewer.example.test"
