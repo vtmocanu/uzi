@@ -11492,6 +11492,8 @@ export class RunRunner {
     if (!result || !worktreePath || result.pausedAt || result.iterationParked || result.completionHeld ||
         result.phaseSwitchHeld || result.switchReleased) throw new EvalTrialError("eval_trial_failed");
     const signal = AbortSignal.any([flight.cancel.signal, flight.steering.terminalLifecycleSignal(), this.shutdownSignal.signal]);
+    const guard = currentEvalOutputGuard(flight.runId);
+    let artifactAcknowledged = false;
     try {
       const remaining = () => Math.max(0, deadline - Date.now());
       if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
@@ -11516,7 +11518,6 @@ export class RunRunner {
       signal.throwIfAborted();
       await this.withCodexBoundaryOnly(executor, { boundary: "finalize", deadlineMs: remaining() }, async permit => {
         const boundSignal = AbortSignal.any([signal, AbortSignal.timeout(remaining()), ...(permit ? [permit.signal] : [])]);
-        const guard = currentEvalOutputGuard(flight.runId);
         const flushed = guard ? await flight.batcher.flushOwned(boundSignal) : await flight.batcher.flushOwnedMessages(boundSignal);
         if (!flushed) throw new EvalTrialError(remaining() === 0 ? "wall_exceeded" : "eval_usage_unacknowledged");
         await this.quiesceOrBlockSink(flight, executor, "eval_artifact", {
@@ -11531,11 +11532,18 @@ export class RunRunner {
         boundSignal.throwIfAborted();
         guard?.check();
         await this.client.uploadEvalArtifact(flight.runId, flight.claimGeneration, captured, boundSignal, scanProof);
+        artifactAcknowledged = true;
       });
     } catch (error) {
-      if (isCodexBoundaryError(error) && currentEvalOutputGuard(flight.runId)) {
+      if (guard && artifactAcknowledged) {
+        flight.runLog.warn("eval artifact acknowledged before finalization cleanup failed");
+        return;
+      }
+      if (guard && isCodexBoundaryError(error)) {
         const { actionError } = error as { actionError?: unknown };
-        if (actionError instanceof EvalArtifactUploadUnknownError) throw actionError;
+        if (actionError instanceof EvalArtifactUploadUnknownError || actionError instanceof EvalOutputGuardError) {
+          throw actionError;
+        }
       }
       if (error instanceof EvalTrialError || error instanceof EvalOutputGuardError ||
           error instanceof EvalArtifactUploadUnknownError) throw error;

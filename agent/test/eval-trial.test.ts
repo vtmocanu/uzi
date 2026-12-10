@@ -508,7 +508,7 @@ describe("eval worker delivery", () => {
     assert.ok(states.every(state => state.status !== "failed"));
   });
 
-  test("marked trial holds a wrapped unknown upload outcome for reconciliation", async t => {
+  for (const acknowledged of [false, true]) test(`marked trial never replaces the upload outcome after boundary cleanup (acknowledged: ${acknowledged})`, async t => {
     requests.length = 0;
     const claim = markedTrial(inspectGit(fx.originPath, "rev-parse", "HEAD"), "wrapped-upload-fixture");
     const provider = claim.secrets.provider;
@@ -525,10 +525,15 @@ describe("eval worker delivery", () => {
       }
     });
     let attempts = 0;
+    let statesBeforeUpload = 0;
+    const stateRequests = () => requests.filter(call => new URL(call.url).pathname.endsWith("/state"));
     artifactResponse = () => {
-      if (++attempts === 1) throw new Error("fixture response lost");
+      if (++attempts === 1) {
+        statesBeforeUpload = stateRequests().length;
+        if (!acknowledged) throw new Error("fixture response lost");
+      }
       rig.registry.poison({ category: "unknown", message: "fixture cleanup could not be verified" });
-      return new Response(null, { status: 409 });
+      return new Response(null, { status: acknowledged ? 200 : 409 });
     };
     t.after(() => { artifactResponse = undefined; });
     const executor = new FakeCodexExecutor(rig.safety, async ctx => {
@@ -536,14 +541,18 @@ describe("eval worker delivery", () => {
       return { branch: ctx.branch };
     }, rig.settle, rig.capture);
     const error = await runner(executor, fakeGitlab().gitlab).execute(claim).catch((error: unknown) => error);
-    assert.equal(attempts, 2, "the first upload reply was lost and the retry was refused");
+    assert.equal(attempts, acknowledged ? 1 : 2);
     assert.ok(wrapped instanceof CodexBoundaryError);
-    assert.equal(wrapped.stage, "action");
-    assert.ok(wrapped.actionError instanceof EvalArtifactUploadUnknownError);
-    const states = api.states.filter(state => state.runId === claim.run_id).map(state => state.body.status);
-    assert.ok(states.includes("running"));
-    assert.ok(!states.includes("failed"), "an upload with an unknown outcome must never report failed");
-    assert.equal(error, wrapped.actionError);
+    assert.ok(statesBeforeUpload > 0, "positive control: the worker reported running");
+    assert.equal(stateRequests().length, statesBeforeUpload, "no replacement state after upload");
+    if (acknowledged) {
+      assert.equal(wrapped.actionError, undefined);
+      assert.equal(error, undefined);
+    } else {
+      assert.equal(wrapped.stage, "action");
+      assert.ok(wrapped.actionError instanceof EvalArtifactUploadUnknownError);
+      assert.equal(error, wrapped.actionError);
+    }
   });
 
   for (const delayed of ["lead-config", "usage", "lead-config 409"] as const) {
@@ -554,6 +563,9 @@ describe("eval worker delivery", () => {
       const events: string[] = [];
       const rows: LeadConfigReportBody[] = [];
       const refusal = delayed === "lead-config 409";
+      const provider = claim.secrets.provider;
+      assert.equal(provider?.engine, "codex");
+      const rig = refusal ? codexRig({ provider }) : undefined;
       let received!: () => void;
       const atHold = new Promise<void>(resolve => { received = resolve; });
       let otherAccepted!: () => void;
@@ -573,6 +585,7 @@ describe("eval worker delivery", () => {
           await hold;
         }
         events.push(refusal ? "implement observation 409" : "implement observation ACK");
+        rig?.registry.poison({ category: "unknown", message: "fixture cleanup could not be verified" });
         if (delayed === "usage") otherAccepted();
         return refusal ? Response.json({ reason: "claim_not_current" }, { status: 409 }) : new Response(null, { status: 204 });
       };
@@ -589,7 +602,7 @@ describe("eval worker delivery", () => {
       };
       onArtifactRequest = () => { events.push("artifact upload"); };
       t.after(() => { leadConfigResponse = undefined; usageResponse = undefined; onArtifactRequest = undefined; });
-      const run = runner({ async run(ctx) {
+      const execute: FakeCodexExecutor["run"] = async ctx => {
         const request = {
           model: "gpt-6-sol", modelSource: "run_override", effortMode: "runtime_default", effortSource: "builtin",
         } as const;
@@ -606,7 +619,9 @@ describe("eval worker delivery", () => {
         leg.close();
         fs.writeFileSync(path.join(ctx.worktreePath, "eval-changed.txt"), "trial work\n");
         return { branch: ctx.branch };
-      } }, fakeGitlab().gitlab).execute(claim).catch((error: unknown) => error);
+      };
+      const executor = rig ? new FakeCodexExecutor(rig.safety, execute, rig.settle, rig.capture) : { run: execute };
+      const run = runner(executor, fakeGitlab().gitlab).execute(claim).catch((error: unknown) => error);
       let result: unknown;
       try {
         await Promise.race([

@@ -121,13 +121,22 @@ test("generation compatibility rechecks each actual encoded variant under the or
 });
 
 test("marked telemetry requires HTTP 204 and rejects redirects on both generation attempts", async t => {
-  const attempts: Array<number | undefined> = [];
+  const attempts: Array<{ generation?: number; path: string; method?: string }> = [];
   let redirected = 0;
   let fallback = false;
   let status = 204;
   const server = createServer(async (req, res) => {
     const body: Buffer[] = [];
-    for await (const chunk of req) body.push(chunk);
+    let bytes = 0;
+    for await (const chunk of req) {
+      const buffer = Buffer.from(chunk);
+      bytes += buffer.length;
+      if (bytes > 16 * 1024) {
+        res.writeHead(413, { Connection: "close" }).end();
+        return;
+      }
+      body.push(buffer);
+    }
     if (req.url === "/api/worker/register") {
       res.writeHead(200, { "Content-Type": "application/json" }).end('{"worker_id":"worker"}');
       return;
@@ -138,7 +147,7 @@ test("marked telemetry requires HTTP 204 and rejects redirects on both generatio
       return;
     }
     const { claim_generation } = JSON.parse(Buffer.concat(body).toString());
-    attempts.push(claim_generation);
+    attempts.push({ generation: claim_generation, path: req.url ?? "", method: req.method });
     if (fallback && claim_generation !== undefined) {
       res.writeHead(400, { "Content-Type": "application/json" }).end('{"error":"invalid request body"}');
       return;
@@ -172,7 +181,9 @@ test("marked telemetry requires HTTP 204 and rejects redirects on both generatio
             else if (status === 200) await assert.rejects(post(), { message: "eval_output_guard_refused" });
             else await assert.rejects(post(), TypeError);
           });
-          assert.deepEqual(attempts, fallback ? [generation, undefined] : [generation]);
+          assert.deepEqual(attempts, (fallback ? [generation, undefined] : [generation]).map(stamp => ({
+            generation: stamp, path: `/api/worker/runs/${id}/${route}`, method: "POST",
+          })));
           assert.equal(redirected, 0);
         });
       }
