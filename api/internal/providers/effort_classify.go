@@ -309,7 +309,7 @@ func effortRejected(body []byte, level, wire string) bool {
 		return evidence
 	}
 	msg = strings.ToLower(msg)
-	if hasDisqualifier(msg) {
+	if hasDisqualifier(msg) || hasNotFound(msg) {
 		return false
 	}
 	fills := fillWords(level, wire)
@@ -379,6 +379,18 @@ func hasDisqualifier(lower string) bool {
 func hasTypedConflict(lower string) bool {
 	for _, tok := range strings.FieldsFunc(lower, func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') }) {
 		if tok == "model" || tok == "found" {
+			return true
+		}
+	}
+	return false
+}
+
+// hasNotFound reports whether the lower-cased message says something was not found ("model not
+// found", "model 'x' not found"): a missing model, not a refused effort, anywhere in the message.
+func hasNotFound(lower string) bool {
+	toks := strings.FieldsFunc(lower, func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') })
+	for i := 1; i < len(toks); i++ {
+		if toks[i-1] == "not" && toks[i] == "found" {
 			return true
 		}
 	}

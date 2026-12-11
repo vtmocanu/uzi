@@ -257,6 +257,9 @@ func TestEffortAuthCauseInCodeOrType(t *testing.T) {
 		{"auth type with no message", `{"error":{"type":"authentication_error","param":"reasoning.effort","code":"unsupported_value"}}`, EffortInconclusive},
 		{"model_not_found code beside an effort phrase", `{"error":{"code":"model_not_found","param":null,"message":` + jsonString(msg) + `}}`, EffortInconclusive},
 		{"not_found_error type beside an effort phrase", `{"type":"error","error":{"type":"not_found_error","message":` + jsonString(msg) + `}}`, EffortInconclusive},
+		{"generic code with a model-not-found clause", `{"error":{"code":"400","param":null,"message":"Model not found. reasoning_effort: unsupported value"}}`, EffortInconclusive},
+		{"generic code with a quoted model not found", `{"error":{"code":"400","param":null,"message":"model 'x-1' not found; reasoning_effort is invalid"}}`, EffortInconclusive},
+		{"generic code with a model that does not support the effort parameter", `{"error":{"code":"400","param":null,"message":"this model does not support the effort parameter"}}`, EffortRejected},
 		{"model_not_found code beside the observed F3 message", `{"error":{"code":"model_not_found","param":null,"message":` + jsonString(observedEffortError) + `}}`, EffortInconclusive},
 
 		{"invalid_request_error type", `{"type":"error","error":{"type":"invalid_request_error","message":` + jsonString(msg) + `}}`, EffortRejected},
