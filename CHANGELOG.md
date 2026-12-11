@@ -564,6 +564,30 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Automation DMs re-check the Slack link after reading notification preferences ([#4909](https://github.com/vtmocanu/uzi/pull/4909), [#5074](https://github.com/vtmocanu/uzi/pull/5074)).**
   The final delivery check now runs after the preference read, so an unlink saved while uzi reads an owner's preferences is seen by that check: the automation DM is not posted, and a durable notice is handled as for any owner without a Slack link. An owner whose unlink is saved after that check starts may still receive it.
 
+- **Forgejo merge-request review feedback past the first 50 reviews is read ([#5087](https://github.com/vtmocanu/uzi/pull/5087)).**
+  The driver stopped after Forgejo's first page of reviews, so review watch and rework missed newer review comments; it now pages until the counted reviews are covered, within a 128 MiB per-read response budget, and fails rather than returning a partial list when it detects an incomplete read or exceeds those limits (open Forgejo MRs with over 50 reviews may trigger one rework wave after upgrade).
+
+- **Evals run on repositories with more than 8,192 files ([#5090](https://github.com/vtmocanu/uzi/pull/5090), [#5093](https://github.com/vtmocanu/uzi/pull/5093)).**
+  The trial preflight now admits a base of up to 65,536 files and symlinks, a 4 MiB tree listing, 512 MiB of file content and 128 MiB per file. A base refused by preflight fails with `unsupported_base`, and the trial log names the refusal kind, measured value and limit. Worktree expansion that exceeds a capture allowance still fails with `artifact_capture` after model work. Capture allowances derive from the admitted base, and changed-content limits stay fixed. Grading rebuilds and exports the proposed tree with base-derived allowances and a batched export. Holdout staging limits still apply.
+
+- **A CI fix no longer shows a missing job log as an empty log block ([#5109](https://github.com/vtmocanu/uzi/pull/5109)).**
+  When a failed job's log could not be captured, the Claude lead's plan prompt now says the log is unavailable and asks the lead to name the evidence its diagnosis rests on.
+
+- **An in-place token switch during planning no longer fails the run when the session was never saved ([#5065](https://github.com/vtmocanu/uzi/pull/5065), [#5099](https://github.com/vtmocanu/uzi/pull/5099)).**
+  The CLI resolves the resume against the transcript saved under the run's home and answers a missing one with a first-frame result, not an error, so the one-shot fresh-session fallback never fired; it now recognises that frame (any account, same-account switches included), and, when the prompt can be rebuilt without the lost session, the run restarts once in a fresh session (verified first on a planning-model run) instead of holding on `phase_switch_unavailable`. Otherwise the original failure, or the existing hold when the settings check hit the refusal, applies and no fresh query starts. The owner approved on 2026-12-10 that a session inherited from an earlier claim no longer auto-recovers this way; ordinary resumes that succeed are unaffected.
+
+- **The eval candidate effort default now reads "Use your effort setting for this harness" ([#5084](https://github.com/vtmocanu/uzi/pull/5084), [#5086](https://github.com/vtmocanu/uzi/pull/5086)).**
+  A blank candidate effort uses your effort setting for that harness, which is not the Runtime default effort choice.
+
+- **The new eval page lists only providers for the selected harness and puts Provider under Harness ([#5089](https://github.com/vtmocanu/uzi/pull/5089), [#5091](https://github.com/vtmocanu/uzi/pull/5091)).**
+  A provider that no longer matches clears when a harness changes; fields read Harness, Provider, Model, Effort, Trials.
+
+- **Eval creation names the candidate that needs a model ([#5095](https://github.com/vtmocanu/uzi/pull/5095)).**
+  When a vendor candidate uses inherit without a saved default for its harness, uzi identifies the candidate and explains how to set a model.
+
+- **The eval report now says when publication or live-target CI is still pending ([#5100](https://github.com/vtmocanu/uzi/pull/5100), [#5110](https://github.com/vtmocanu/uzi/pull/5110)).**
+  `GET /api/evals/{id}/report` adds `publication_reservation_pending` and per-check `awaiting_observation` hints, and the web report also keeps polling while they are set; the CI hint clears at the latest about 10 seconds after the 60-minute deadline.
+
 ### Added
 
 - **A preview of the new Overview at /overview/next, decisions first ([#3878](https://github.com/vtmocanu/uzi/pull/3878), [#3952](https://github.com/vtmocanu/uzi/pull/3952)).**
@@ -965,6 +989,18 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Evals tab in the web app ([#4814](https://github.com/vtmocanu/uzi/pull/4814), [#5080](https://github.com/vtmocanu/uzi/pull/5080)).**
   Owners can list, create, confirm, watch, cancel and delete evals in the browser, and admins can manage approved holdout images; the eval API, `uzi eval list` (new Repo and Issue columns) and `uzi eval get` now show each eval's repository and issue; report and compare views follow later.
 
+- **Evals can use organization-funded Codex providers ([#5028](https://github.com/vtmocanu/uzi/pull/5028), [#5103](https://github.com/vtmocanu/uzi/pull/5103)).**
+  Granted users can bind the key to a Codex candidate or reviewer. Claims require a worker with both organization-provider capabilities, and guarded trials keep pending output in memory.
+
+- **Choose a model provider for issue runs and schedules ([#5070](https://github.com/vtmocanu/uzi/pull/5070), [#5094](https://github.com/vtmocanu/uzi/pull/5094)).**
+  Select a personal-key provider or vendor credentials for an issue run, issue schedule, or sweep without changing the account default.
+
+- **Read finished reports and compare evals in Work → Evals ([#4814](https://github.com/vtmocanu/uzi/pull/4814), [#5098](https://github.com/vtmocanu/uzi/pull/5098)).**
+  Review lead and cross grades, pairwise preferences, holdouts, costs, timing and draft CI evidence, verify publication cleanup and download retained patches. Compare up to 50 selected evals using model-review statistics and descriptive trade-offs, and save weights shared across your comparisons.
+
+- **Granted recipients can use organization-funded Codex providers ([#5028](https://github.com/vtmocanu/uzi/pull/5028), [#5085](https://github.com/vtmocanu/uzi/pull/5085)).**
+  Supported runs, judges and cross-checks require a worker with `codex_provider_operator_v1`. Every claim rechecks the grant and frozen binding, without falling back to another credential.
+
 ### Changed
 
 - **Routine dependency updates ([#5067](https://github.com/vtmocanu/uzi/pull/5067)).**
@@ -1297,6 +1333,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Slack names a run held at its own custody hold limit ([#4224](https://github.com/vtmocanu/uzi/pull/4224), [#5072](https://github.com/vtmocanu/uzi/pull/5072)).**
   A queued run blocked by its own custody hold limit now shows "at its own custody hold limit" on its Slack root instead of "waiting for a worker".
 
+- **Plan cross-check checkers now see the lead's issue-comment snapshot ([#3168](https://github.com/vtmocanu/uzi/pull/3168), [#5088](https://github.com/vtmocanu/uzi/pull/5088)).**
+  Both checker families receive the creation-time, bot-filtered snapshot as fenced untrusted data, `not supplied` when absent, isolated or over the envelope limit; comments never waive an issue or PRD requirement, change the safety defect rule, or count as owner steering, and code-stage checkers are unchanged.
+
 ### Security
 
 - **A run can no longer rewrite the repo agents its later claims use ([#3913](https://github.com/vtmocanu/uzi/pull/3913), [#3940](https://github.com/vtmocanu/uzi/pull/3940)).**
@@ -1334,6 +1373,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **Strengthened worker Git integrity checks (6fafad2a2).**
   Verify repository history before retaining recovery references.
+
+- **golang.org/x/net is updated to v0.64.0 in the API and controller ([#5108](https://github.com/vtmocanu/uzi/pull/5108)).**
+  Fixes GO-2026-7051 (excessive CPU in IDNA processing) and GO-2026-7052 (excessive CPU in a reverse proxy forwarding many trailers).
 
 ### Removed
 
