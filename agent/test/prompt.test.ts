@@ -1713,6 +1713,68 @@ describe("buildCIFixPlanPrompt", () => {
   });
 });
 
+describe("buildCIFixPlanPrompt empty log tail note", () => {
+  const NOTE = "no usable log tail";
+  const build = (failedJobs: { name: string; stage: string; logTail: string }[]) =>
+    buildCIFixPlanPrompt({ ref: "main", branch: "b", pipelineWebURL: "u", failedJobs, subagentNames: [] });
+  // Fence lines are the standalone open/close tags; the frame paragraph names them inline.
+  const fenceOpenLines = (p: string) => p.split("\n").filter((l) => /^<job_log_[0-9a-f]+>$/.test(l));
+  // Lines from a job's header up to (not including) the next blank line.
+  const jobBlock = (p: string, name: string): string[] => {
+    const ls = p.split("\n");
+    const start = ls.findIndex((l) => l.startsWith(`Failed job \`${name}\``));
+    assert.ok(start >= 0, `header for ${name} present`);
+    const end = ls.indexOf("", start);
+    return ls.slice(start, end < 0 ? ls.length : end);
+  };
+
+  for (const [label, tail] of [["empty", ""], ["whitespace-only", "  \n\t"]] as const) {
+    it(`renders the note and no fence for a ${label} tail (R1/R2/R3)`, () => {
+      const p = build([{ name: "lint-repo", stage: "lint", logTail: tail }]);
+      const block = jobBlock(p, "lint-repo");
+      assert.equal(block.length, 2, "header + note, nothing else");
+      assert.ok(block[1]?.includes(NOTE), "note follows the header");
+      assert.ok(!block.some((l) => /^<\/?job_log_/.test(l)), "no fence line for the empty job");
+      assert.equal(fenceOpenLines(p).length, 0);
+    });
+  }
+
+  it("keeps a non-empty job fenced beside an empty one, note outside every fence (R4)", () => {
+    const p = build([
+      { name: "a", stage: "s", logTail: "" },
+      { name: "b", stage: "s", logTail: "boom line" },
+    ]);
+    const opens = fenceOpenLines(p);
+    assert.equal(opens.length, 1, "one fence for the one non-empty job");
+    const open = opens[0]!;
+    const close = open.replace("<", "</");
+    const openIdx = p.indexOf(`\n${open}\n`);
+    const closeIdx = p.indexOf(`\n${close}\n`);
+    const contentIdx = p.indexOf("boom line");
+    assert.ok(openIdx >= 0 && contentIdx > openIdx && contentIdx < closeIdx, "content inside its fence");
+    const noteIdx = p.indexOf(NOTE);
+    assert.ok(noteIdx >= 0 && (noteIdx < openIdx || noteIdx > closeIdx), "note outside the fence");
+    assert.deepEqual(jobBlock(p, "b").slice(1), [open, "boom line", close]);
+  });
+
+  it("states the evidence requirement without changing any verdict (R5)", () => {
+    const p = build([{ name: "a", stage: "s", logTail: "" }]);
+    assert.ok(p.includes("A missing log is not evidence that the failure is not a code problem."));
+    assert.ok(p.includes("Say in your plan that this job's log was unavailable"));
+  });
+
+  it("adds no note when every tail is non-empty (C1)", () => {
+    assert.ok(!build([{ name: "a", stage: "s", logTail: "x" }]).includes(NOTE));
+  });
+
+  it("still offers all three submit_plan outcomes with an empty tail (C2)", () => {
+    const p = build([{ name: "a", stage: "s", logTail: "" }]);
+    assert.match(p, /A root-cause analysis and a concrete plan to fix the CODE/);
+    assert.ok(p.includes(CI_CONFIG_MARKER));
+    assert.ok(p.includes(NOT_CODE_MARKER));
+  });
+});
+
 describe("buildSelfImprovePlanPrompt (PRD #90 write/read symmetry)", () => {
   const base = { branch: "self-improve/main", recommendations: "backlog item", subagentNames: ["coder"] };
 
