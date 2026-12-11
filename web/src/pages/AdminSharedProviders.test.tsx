@@ -1161,6 +1161,35 @@ describe("AdminSharedProviders — organization key effort check (issue #5112)",
     await waitFor(() => expect(block()).toBeNull());
   });
 
+  // Re-enabling restores the exact key state the Test described, so the hide while the key was off
+  // comes from the tuple alone; only the panel's own clear on a key write keeps the stale result from
+  // coming back once the reload has landed and the panel is idle again.
+  it("does not bring the result back when the key is disabled and enabled again", async () => {
+    await renderPage([operator()]);
+    fireEvent.change(picker(), { target: { value: "high" } });
+    await runTest(ACCEPTED);
+    expect(lines()).toEqual([ACCEPTED_TEXT, CAVEAT]);
+
+    const disabled = operator({ operator_key: { present: true, enabled: false, set_at: "2026-11-20T10:00:00Z" } });
+    mockApi.adminSetOperatorKeyEnabled.mockResolvedValue({ provider: disabled });
+    mockApi.adminListSharedProviders.mockResolvedValue({ providers: [disabled] });
+    fireEvent.click(screen.getByRole("button", { name: "Disable organization key for org-gateway" }));
+    await waitFor(() => expect(mockApi.adminSetOperatorKeyEnabled).toHaveBeenCalledWith("o1", false));
+    await waitFor(() => expect(block()).toBeNull());
+    const enableButton = () => screen.getByRole("button", { name: "Enable organization key for org-gateway" }) as HTMLButtonElement;
+    await waitFor(() => expect(enableButton().disabled).toBe(false));
+
+    mockApi.adminSetOperatorKeyEnabled.mockResolvedValue({ provider: tested() });
+    mockApi.adminListSharedProviders.mockResolvedValue({ providers: [tested()] });
+    const loads = mockApi.adminListSharedProviders.mock.calls.length;
+    fireEvent.click(enableButton());
+    await waitFor(() => expect(mockApi.adminSetOperatorKeyEnabled).toHaveBeenLastCalledWith("o1", true));
+    await waitFor(() => expect(mockApi.adminListSharedProviders.mock.calls.length).toBeGreaterThan(loads));
+    await waitFor(() => expect(testButton().disabled).toBe(false));
+    expect(screen.getByTestId("key-status-o1").textContent).toMatch(/^Key set, enabled\./);
+    expect(block()).toBeNull();
+  });
+
   it("hides the result when a reload shows another admin replaced the key", async () => {
     await renderPage([operator()]);
     fireEvent.change(picker(), { target: { value: "high" } });

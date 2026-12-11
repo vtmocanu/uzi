@@ -59,7 +59,7 @@ export function EffortCheckResult({ check, testId }: { check: ProviderEffortChec
       data-testid={testId}
       data-outcome={sent || check.outcome === "not_run" ? check.outcome : "unrecognised"}
     >
-      <p className={rejected ? "font-medium text-warn" : undefined}>{headline(check)}</p>
+      <p className={cx("[overflow-wrap:anywhere]", rejected && "font-medium text-warn")}>{headline(check)}</p>
       {rejected && <p className="text-muted">Runs that send this level through this provider may fail.</p>}
       {sent && <p className="text-faint">{CAVEAT}</p>}
     </div>
