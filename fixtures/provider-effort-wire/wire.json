@@ -1,0 +1,173 @@
+{
+  "schema": 1,
+  "captured_with": {
+    "claude_agent_sdk": "0.3.332",
+    "claude_cli": "2.1.332",
+    "codex": "0.172.0"
+  },
+  "protocols": {
+    "anthropic_messages": {
+      "levels": {
+        "low": {
+          "effort_fields": {
+            "output_config.effort": "low"
+          },
+          "companion_body": {
+            "thinking": {
+              "type": "adaptive"
+            }
+          },
+          "companion_headers": {
+            "anthropic-beta": [
+              "effort-2025-11-24"
+            ]
+          },
+          "budget": {
+            "field": "max_tokens",
+            "value": 32000
+          }
+        },
+        "medium": {
+          "effort_fields": {
+            "output_config.effort": "medium"
+          },
+          "companion_body": {
+            "thinking": {
+              "type": "adaptive"
+            }
+          },
+          "companion_headers": {
+            "anthropic-beta": [
+              "effort-2025-11-24"
+            ]
+          },
+          "budget": {
+            "field": "max_tokens",
+            "value": 32000
+          }
+        },
+        "high": {
+          "effort_fields": {
+            "output_config.effort": "high"
+          },
+          "companion_body": {
+            "thinking": {
+              "type": "adaptive"
+            }
+          },
+          "companion_headers": {
+            "anthropic-beta": [
+              "effort-2025-11-24"
+            ]
+          },
+          "budget": {
+            "field": "max_tokens",
+            "value": 32000
+          }
+        },
+        "xhigh": {
+          "effort_fields": {
+            "output_config.effort": "xhigh"
+          },
+          "companion_body": {
+            "thinking": {
+              "type": "adaptive"
+            }
+          },
+          "companion_headers": {
+            "anthropic-beta": [
+              "effort-2025-11-24"
+            ]
+          },
+          "budget": {
+            "field": "max_tokens",
+            "value": 32000
+          }
+        },
+        "max": {
+          "effort_fields": {
+            "output_config.effort": "max"
+          },
+          "companion_body": {
+            "thinking": {
+              "type": "adaptive"
+            }
+          },
+          "companion_headers": {
+            "anthropic-beta": [
+              "effort-2025-11-24"
+            ]
+          },
+          "budget": {
+            "field": "max_tokens",
+            "value": 32000
+          }
+        }
+      }
+    },
+    "openai_responses": {
+      "levels": {
+        "low": {
+          "effort_fields": {
+            "reasoning.effort": "low"
+          },
+          "companion_body": {
+            "reasoning": {
+              "context": "all_turns"
+            }
+          },
+          "companion_headers": {},
+          "budget": null
+        },
+        "medium": {
+          "effort_fields": {
+            "reasoning.effort": "medium"
+          },
+          "companion_body": {
+            "reasoning": {
+              "context": "all_turns"
+            }
+          },
+          "companion_headers": {},
+          "budget": null
+        },
+        "high": {
+          "effort_fields": {
+            "reasoning.effort": "high"
+          },
+          "companion_body": {
+            "reasoning": {
+              "context": "all_turns"
+            }
+          },
+          "companion_headers": {},
+          "budget": null
+        },
+        "xhigh": {
+          "effort_fields": {
+            "reasoning.effort": "xhigh"
+          },
+          "companion_body": {
+            "reasoning": {
+              "context": "all_turns"
+            }
+          },
+          "companion_headers": {},
+          "budget": null
+        },
+        "max": {
+          "effort_fields": {
+            "reasoning.effort": "max"
+          },
+          "companion_body": {
+            "reasoning": {
+              "context": "all_turns"
+            }
+          },
+          "companion_headers": {},
+          "budget": null
+        }
+      }
+    }
+  }
+}

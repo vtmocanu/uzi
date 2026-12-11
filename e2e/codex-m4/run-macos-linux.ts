@@ -18,6 +18,7 @@ function whichDocker(): string | undefined {
 // The Taskfile runs this with `dir: agent`, so cwd is the agent package root.
 const agentDir = process.cwd();
 const e2eDir = path.resolve(process.cwd(), "../e2e");
+const effortWireFixtureDir = path.resolve(process.cwd(), "../fixtures/provider-effort-wire");
 
 try {
   // The per-invocation host evidence file (unique-per-run, set by `task test:codex-m4`). The
@@ -45,6 +46,7 @@ try {
     etcCodexPresent: existsSync("/etc/codex"),
     agentDir,
     e2eDir,
+    effortWireFixtureDir,
     evidenceHostFile,
     depsVolume,
     codexVolume,
