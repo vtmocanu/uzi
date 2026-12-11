@@ -777,10 +777,95 @@ describe("draft-review timing races (#5083)", () => {
       consentAll();
       expect(confirmDisabled()).toBe(false);
     });
+
+    it("N3: a confirm's late holdouts_disabled does not block after an upload accepted since it was sent", async () => {
+      ctl.setHoldoutsEnabled(true);
+      const draft = await createDraft();
+      await openDraft(draft.id);
+      await attachFromPage(2);
+      consentAll();
+      const refuseConfirm = holdConfirm();
+      fireEvent.click(confirmButton());
+      expect(confirmButton().textContent).toBe("Confirming…");
+      // A second upload is accepted and the read shows the new version attached.
+      chooseFile(manifestFile(APPROVED_IMAGE, "suite-3"));
+      await screen.findByText(/The draft is now revision 3/);
+      await waitFor(() => expect(screen.getByText("Version").nextElementSibling?.textContent).toBe("2"));
+
+      await refuseConfirm("holdouts_disabled");
+      await screen.findByText(/Holdouts are turned off on this instance\./);
+      await waitFor(() => expect(consentLocked()).toBe(false));
+      expect(screen.queryByText(BLOCKED)).toBeNull();
+      consentAll();
+      expect(confirmDisabled()).toBe(false);
+    });
+
+    it("B1: a confirm's late holdouts_disabled does not discard a newer upload refusal still waiting on the read", async () => {
+      ctl.setHoldoutsEnabled(true);
+      const draft = await createDraft();
+      await openDraft(draft.id);
+      await attachFromPage(2);
+      consentAll();
+      const refuseConfirm = holdConfirm();
+      fireEvent.click(confirmButton());
+      expect(confirmButton().textContent).toBe("Confirming…");
+      // An upload is accepted; the holdout goes back to loading and its reads are held.
+      const held = holdPlainReads();
+      chooseFile(manifestFile(APPROVED_IMAGE, "suite-3"));
+      await screen.findByText(/The draft is now revision 3/);
+      // Holdouts are turned off; a second upload is refused while the read is still loading.
+      ctl.setHoldoutsEnabled(false);
+      chooseFile(manifestFile());
+      await screen.findByText(/A draft with a holdout attached cannot be confirmed until/);
+      expect(screen.queryByText(BLOCKED)).toBeNull();
+
+      await refuseConfirm("holdouts_disabled");
+      await settlePlain(held);
+      await screen.findByText(BLOCKED);
+    });
   });
 
   describe("a holdouts_disabled upload refusal that lands while the holdout is still loading", () => {
     const attachedNotice = /A draft with a holdout attached cannot be confirmed until/;
+
+    it("N1: an upload accepted after the refusal drops it, so the attached draft is not blocked", async () => {
+      ctl.setHoldoutsEnabled(true);
+      const draft = await createDraft();
+      ctl.putHoldoutFromAnotherClient(draft.id);
+      ctl.setHoldoutsEnabled(false);
+      const held = holdPlainReads();
+      await openDraft(draft.id);
+      chooseFile(manifestFile());
+      await screen.findByText(attachedNotice);
+
+      ctl.setHoldoutsEnabled(true);
+      chooseFile(manifestFile(APPROVED_IMAGE, "suite-again"));
+      await screen.findByText(/Uploaded holdout version/);
+      await settlePlain(held);
+      await waitFor(() => expect(screen.getByText("Version").nextElementSibling?.textContent).toBe("2"));
+      await waitFor(() => expect(consentLocked()).toBe(false));
+      expect(screen.queryByText(BLOCKED)).toBeNull();
+      consentAll();
+      expect(confirmDisabled()).toBe(false);
+    });
+
+    it("N4: a newer notice that replaced the refusal is kept when the read finds nothing attached", async () => {
+      const draft = await createDraft();
+      const held = holdPlainReads();
+      await openDraft(draft.id);
+      chooseFile(manifestFile());
+      await screen.findByText(attachedNotice);
+      // Another upload fails for an unrelated reason and replaces the notice; the refusal stays pending.
+      mocked.putEvalHoldout.mockRejectedValueOnce(new ApiError(500, "boom", { error: "boom" }));
+      chooseFile(manifestFile());
+      await waitFor(() => expect(screen.queryByText(attachedNotice)).toBeNull());
+      expect(screen.getByRole("alert")).toBeTruthy();
+
+      await settlePlain(held);
+      await waitFor(() => expect(screen.getByText("No holdout is attached to this draft.")).toBeTruthy());
+      expect(screen.queryByText(OFF_UNATTACHED)).toBeNull();
+      expect(screen.getByRole("alert")).toBeTruthy();
+    });
 
     it("blocks the draft the read then shows as attached, and leaves its red receipt standing", async () => {
       ctl.setHoldoutsEnabled(true);
@@ -840,6 +925,29 @@ describe("draft-review timing races (#5083)", () => {
   });
 
   describe("a verification_required confirm refusal marks the receipt that was sent, not the one on screen later", () => {
+    it("N2: a holdouts_disabled confirm that newly blocks marks the red that was sent, not a newer one", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      ctl.setHoldoutsEnabled(true);
+      const draft = await createDraft();
+      await openDraft(draft.id);
+      await attachRed(draft.id);
+      consentAll();
+      const refuseConfirm = holdConfirm();
+      fireEvent.click(confirmButton());
+      expect(confirmButton().textContent).toBe("Confirming…");
+      const newer = await evalsApi.verifyEvalHoldout(draft.id);
+      ctl.completeVerification(draft.id, "red");
+      await visible();
+      await waitFor(async () => expect((await lastPlain())?.attempt_id).toBe(newer.attempt_id));
+      await advance(10);
+
+      await refuseConfirm("holdouts_disabled");
+      await screen.findByText(BLOCKED);
+      await advance(10);
+      expect(receipt()).toMatch(/Verified red/);
+      expect(receipt()).not.toMatch(STALE_RECEIPT);
+    });
+
     it("a newer red attempt that appeared while the confirm was in flight is not marked stale", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       ctl.setHoldoutsEnabled(true);

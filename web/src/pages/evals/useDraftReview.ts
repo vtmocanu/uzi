@@ -188,7 +188,8 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
   // Bumped by every outcome that proves the instance allows holdouts (nextPolicyBlock's clearing
   // evidence). A confirm sent before one of them cannot speak for the policy after it.
   const holdoutOkSeqRef = useRef(0);
-  // An upload refused holdouts_disabled while the plain read was still loading: nextPolicyBlock cannot
+  // An upload refused holdouts_disabled while the plain read was loading (first load or after an
+  // upload): nextPolicyBlock cannot
   // tell whether a holdout is attached yet, so the first settled read decides (the effect on holdout).
   const pendingDisabledRef = useRef(false);
   // The notice that refusal set, so the unattached warning replaces only that one.
@@ -225,6 +226,9 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
       reuploadCandidateRef.current = null;
       if (meta && meta.version === re.version) setReuploadVersion(re.version);
     }
+    // The read-gated check below is defence in depth: needsReupload and receiptStale are already
+    // keyed by version and attempt, so no rendered state distinguishes it. It keeps the hook's
+    // internal state truthful (a candidate never outlives the read that could judge it).
     const stale = staleCandidateRef.current;
     if (stale && seq >= stale.afterSeq) {
       staleCandidateRef.current = null;
@@ -319,6 +323,7 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
         (op === "verify" && outcome.reason === "holdout_image_not_allowed")
       ) {
         pendingDisabledRef.current = false;
+        pendingNoticeRef.current = null;
       }
       // A receipt from before the switch was turned off does not count after it is turned back on.
       if (blocked && !before) onNewBlock();
@@ -326,7 +331,8 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
     [dispatch, markReceiptStale],
   );
 
-  // An upload refused holdouts_disabled before the first read settled: apply it to what the read shows.
+  // An upload refused holdouts_disabled while the plain read was loading (first load or after an
+  // upload): apply it to what the read shows once it settles.
   useEffect(() => {
     if (!pendingDisabledRef.current || holdout.kind === "loading") return;
     pendingDisabledRef.current = false;
@@ -527,10 +533,11 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
             const markSentStale = () => {
               if (sentRed) staleCandidateRef.current = { ...sentRed, afterSeq };
             };
-            // An accepted verify or upload after this confirm was sent proves the policy allowed
-            // holdouts later than the confirm was judged, so its refusal does not block.
+            // An operation answered after this confirm was sent is treated as newer evidence about
+            // the policy than the confirm's own judgment, so the confirm's refusal does not block.
+            // This is the accepted fail-open: the policy could in principle have been turned off
+            // again between that operation and the confirm's judgment.
             if (okSeqAtSend === holdoutOkSeqRef.current) setPolicy("confirm", { ok: false, reason }, markSentStale);
-            else if (reason === "holdouts_disabled") pendingDisabledRef.current = false;
             if (reason === "holdout_verification_required") markSentStale();
             if (reason === "holdout_reupload_required") raiseReupload(startVersion, afterSeq);
             return;
