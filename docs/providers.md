@@ -198,7 +198,7 @@ ignore effort, or behave differently for another model, a run override or a suba
 
 Known limits of `rejected`. Some real rejections read as `inconclusive`: a double-quoted value, a
 wrapper other than a LiteLLM or `<Provider>Exception - ` prefix, a trailing period after a plain
-"is not supported" message, an unquoted list of allowed values, a gateway that translates the level
+"is not supported" message, a bare `allowed values` list (advisory, whatever it lists), a gateway that translates the level
 before quoting it, and a message whose model-group or other text contains a word such as `key`.
 Some replies read as `rejected` that are not purely about effort: one that names a second cause
 without a recognised refusal word (for example `max_tokens exceeds the limit. reasoning_effort:

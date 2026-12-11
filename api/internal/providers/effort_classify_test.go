@@ -238,7 +238,10 @@ func TestEffortRefusalObjectAndAllowedList(t *testing.T) {
 		{"another field as the purpose object with trailing words", "reasoning_effort: invalid; invalid value for max_tokens on this endpoint", "", EffortInconclusive},
 		{"the effort clause alone", "reasoning.effort: invalid", "", EffortRejected},
 		{"an allowed list holding the submitted level", "allowed values 'medium' or 'high' for reasoning_effort", "", EffortInconclusive},
-		{"an allowed list without the submitted level", "allowed values 'low' or 'high' for reasoning_effort", "", EffortRejected},
+		{"an allowed list without the submitted level", "allowed values 'low' or 'high' for reasoning_effort", "", EffortInconclusive},
+		{"a field label before an allowed list", "reasoning_effort: allowed values", "", EffortInconclusive},
+		{"an allowed list for the field", "allowed values for reasoning_effort", "", EffortInconclusive},
+		{"must be one of stays a refusal", "reasoning_effort must be one of 'low', 'high'", "", EffortRejected},
 		{"a refusal of the companion field", "reasoning.context is invalid for the effort parameter", "", EffortInconclusive},
 	}
 	runErrorCases(t, cases, 2)

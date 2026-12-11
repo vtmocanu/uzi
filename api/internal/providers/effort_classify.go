@@ -454,7 +454,7 @@ var (
 	fieldTails = stringSet([]string{"parameter", "field", "value"})
 )
 
-// indicators are the phrases that say a value is refused; the last four may be followed by a value
+// indicators are the phrases that say a value is refused; the last three may be followed by a value
 // list.
 var indicators = []struct {
 	words []string
@@ -468,7 +468,6 @@ var indicators = []struct {
 	{[]string{"not", "permitted"}, false},
 	{[]string{"must", "be", "one", "of"}, true},
 	{[]string{"not", "one", "of"}, true},
-	{[]string{"allowed", "values"}, true},
 	{[]string{"input", "should", "be"}, true},
 }
 
