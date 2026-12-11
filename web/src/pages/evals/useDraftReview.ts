@@ -506,6 +506,9 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
     setHoldoutNotice(null);
     const startVersion = attachedVersion();
     const sendSeq = plainSeqRef.current;
+    const plainAtSend = holdoutRef.current;
+    const plainAttemptAtSend = plainAtSend.kind === "attached" ? plainAtSend.meta.attempt_id : undefined;
+    const followedAttemptAtSend = attemptRef.current?.id;
     api.verifyEvalHoldout(evalId).then(
       (meta) => {
         if (!liveRef.current) return;
@@ -519,6 +522,13 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
           named !== undefined &&
           ((h.kind === "attached" && h.meta.attempt_id === named && !pending(h.meta)) ||
             (t?.id === named && !pending(t.meta)));
+        // A read started before the send can first reveal another attempt while the POST is held.
+        // Keep that receipt until a fresh read reconciles it with the reply, even if it is terminal.
+        const newlyVisible = (id: string | undefined) =>
+          id !== undefined && id !== named && id !== plainAttemptAtSend && id !== followedAttemptAtSend;
+        const changedAttempt =
+          (h.kind === "attached" && h.meta.version === meta.version && newlyVisible(h.meta.attempt_id)) ||
+          (t !== null && t.meta.version === meta.version && newlyVisible(t.id));
         // (i)/(ii) Something newer on this version was followed or read after this verify was sent.
         // (iv) A different attempt on this same version is open in the target, at any seq: a version
         // cannot have two open attempts, so the target is newer than this reply (keep it), or older and
@@ -531,7 +541,8 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
               h.seq > sendSeq &&
               h.meta.version === meta.version &&
               h.meta.attempt_id !== named) ||
-            (t !== null && pending(t.meta) && t.id !== named && t.meta.version === meta.version));
+            (t !== null && pending(t.meta) && t.id !== named && t.meta.version === meta.version) ||
+            changedAttempt);
         // A reply for an older holdout version than the one shown: its attempt is not installed.
         const olderVersion =
           !finished &&
@@ -551,7 +562,9 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
           refetchPlain();
           setHoldoutNotice({
             tone: "info",
-            text: "Verification started; this page follows the attempt now in progress.",
+            text: pending(shownReceiptRef.current())
+              ? "Verification started; this page follows the attempt now in progress."
+              : "That reply was for a different verification attempt. Refreshing the holdout status.",
           });
         } else {
           if (named) setAttempt({ id: named, meta, since: plainSeqRef.current });

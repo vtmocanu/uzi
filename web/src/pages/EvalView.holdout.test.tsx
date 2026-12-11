@@ -1249,6 +1249,34 @@ describe("item 6: the attempt the panel shows is the one polled (#5083)", () => 
     expect(receipt()).not.toMatch(/Verifying/);
   });
 
+  it("keeps terminal B from a read started before the delayed Verify POST for A", async () => {
+    // Mutant: remove the check for an attempt that first became visible after the send.
+    const draft = await attached();
+    let releaseRead!: () => void;
+    mocked.getEvalHoldout.mockImplementationOnce((id, attempt, signal) =>
+      new Promise((resolve, reject) => {
+        releaseRead = () => evalsApi.getEvalHoldout(id, attempt, signal).then(resolve, reject);
+      }),
+    );
+    await visible(); // starts the plain read before Verify is sent
+    const releaseReply = holdNextVerifyReply();
+    await clickVerify();
+    ctl.completeVerification(draft.id, "red");
+    await evalsApi.verifyEvalHoldout(draft.id); // B replaces A
+    ctl.completeVerification(draft.id, "green");
+    await act(async () => releaseRead());
+    await waitFor(() => expect(receipt()).toMatch(/passes on the pinned base/));
+
+    const readsBeforeReply = mocked.getEvalHoldout.mock.calls.length;
+    await releaseReply();
+    expect(receipt()).toMatch(/passes on the pinned base/);
+    expect(screen.getByText(/That reply was for a different verification attempt/)).toBeTruthy();
+    expect(verifyBtn().disabled).toBe(false);
+    expect(mocked.getEvalHoldout.mock.calls.length).toBeGreaterThan(readsBeforeReply);
+    await advance(3000);
+    expect(exactCallCount()).toBe(0);
+  });
+
   it("GUARD: a delayed verify reply for an attempt the page already shows finished changes nothing", async () => {
     // Mutants: drop (c'); drop (iii) of the verify reply rule.
     const draft = await attached();
