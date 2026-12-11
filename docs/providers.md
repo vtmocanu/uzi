@@ -180,10 +180,11 @@ ignore effort, or behave differently for another model, a run override or a suba
 
 - **accepted**: a valid success reply.
 - **rejected**: a 400 or 422 whose error message names the effort field as unsupported or invalid.
-  A message that names only the effort value (`'xhigh' is not supported`) is `inconclusive`. In the
+  A message that names only the effort value (`'xhigh' is not supported`) is, on its own, `inconclusive`. In the
   quoted-list form (`unsupported <field> value: '<level>', expected one of (...)`) the field must be
   the effort field and the quoted value must equal the value sent. Alternatively, the error's typed
-  `param` names the effort field and its `code` is `unsupported_value`, `unsupported_parameter` or
+  `param` is exactly the effort path that was sent (`output_config.effort` for Claude,
+  `reasoning.effort` for Codex) and its `code` is `unsupported_value`, `unsupported_parameter` or
   `invalid_value`; that works even when the error has no message. Either way nothing else may point
   at another cause: the message, `code` and `type` must not mention a key, token, credential,
   permission, rate or quota, and the message must not refuse a different field (`max_tokens`,
@@ -209,8 +210,8 @@ flag. Limits: one test at a time per user, 30 per hour per user, and at most 4 t
 api restarts. Past any of these limits the request fails with the reason `provider_probe_rate_limited`.
 
 Each request keeps its own 20 second timeout, so a Test can take up to about 60 seconds of gateway
-time, and the api's response deadline is 70 seconds. A Test holds its slot for up to about 70
-seconds, typically, plus the result write described below. The bundled web proxy (Compose and the Helm chart) gives the two Test routes a 90 second
+time, and the api's response deadline is 70 seconds. A Test holds its slot for at most about
+60 seconds of probing (three 20 second steps), plus the result write described below. The bundled web proxy (Compose and the Helm chart) gives the two Test routes a 90 second
 read timeout, so it does not cut a Test whose requests each stay within their 20 seconds. A proxy in
 front of it can still cut one:
 
@@ -219,7 +220,7 @@ front of it can still cut one:
   left at its default `{}`, the chart sets no route timeout, so the gateway's own default applies
   (commonly 15 seconds for Envoy-based gateways). Set `web.httpRoute.rootTimeouts` (`request` and
   `backendRequest`, each a Gateway API duration such as `"90s"`) above about 75 seconds, or accept
-  that a Test that reaches the effort step may be cut.
+  cut Tests.
 - The chart's default Ingress (`web.ingress.annotations`) sets 3600 seconds for ingress-nginx, so it
   does not cut a Test.
 

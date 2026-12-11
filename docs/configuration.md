@@ -415,7 +415,7 @@ gateway on the network, which is separate from any worker egress rule.
   can take about 60 s and the api's response deadline is 70 s; request body at
   most 4 KiB; at most 64 KiB of the response is read; nothing from a response body is logged or
   returned. Per user: one probe in flight and 30 per hour (create and retire do not reset it); four in
-  flight instance-wide. A slot is typically held about 70 s, plus the result write. The bundled web proxy (Compose and the chart)
+  flight instance-wide. A slot is held for at most about 60 s of probing, plus the result write. The bundled web proxy (Compose and the chart)
   gives the two Test routes a 90 s read timeout; an external proxy shorter than about 75 s can still
   cut a slow Test. With `web.httpRoute.enabled` and `web.httpRoute.rootTimeouts` left at its default
   `{}`, the chart sets no route timeout and the gateway's own default applies (commonly 15 s for
