@@ -669,8 +669,9 @@ var (
 )
 
 // providerEffortCheckLine is the one text line for the effort check, built only from the known
-// vocabulary: an outcome, reason or level outside it prints the word "unrecognised", and the one
-// free-form field, the model, passes through cellText. A nil check is a server that predates it.
+// vocabulary: an outcome or level outside it prints the word "unrecognised", a not_run reason outside
+// it prints "reason not recognised", and the one free-form field, the model, passes through
+// cellText. A nil check is a server that predates it.
 func providerEffortCheckLine(ec *apitypes.ProviderEffortCheckDTO) string {
 	if ec == nil {
 		return "effort: not reported by this server"
@@ -679,14 +680,15 @@ func providerEffortCheckLine(ec *apitypes.ProviderEffortCheckDTO) string {
 		return "effort: unrecognised"
 	}
 	if ec.Outcome == "not_run" {
+		// The same fixed wording as the web: "Effort check not run: <label>".
 		label, ok := providerEffortNotRunLabels[ec.Reason]
 		switch {
 		case ec.Reason == "":
-			return "effort: not run"
+			return "Effort check not run"
 		case !ok:
-			return "effort: not run \u2014 unrecognised reason"
+			return "Effort check not run: reason not recognised"
 		}
-		return "effort: not run \u2014 " + label
+		return "Effort check not run: " + label
 	}
 	level := "unrecognised level"
 	if slices.Contains(crossCheckEffortLevels, ec.Level) {

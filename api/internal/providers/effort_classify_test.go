@@ -341,7 +341,10 @@ func TestEffortStructuredEvidenceWithoutMessage(t *testing.T) {
 	}{
 		{"no message key", `{"error":{"param":"reasoning.effort","code":"unsupported_value"}}`, EffortRejected},
 		{"message null", `{"error":{"message":null,"param":"output_config.effort","code":"unsupported_parameter"}}`, EffortRejected},
-		{"message a number", `{"error":{"message":7,"param":"reasoning.effort","code":"invalid_value"}}`, EffortRejected},
+		{"message a number is malformed", `{"error":{"message":7,"param":"reasoning.effort","code":"invalid_value"}}`, EffortInconclusive},
+		{"message an array is malformed", `{"error":{"message":[],"param":"reasoning.effort","code":"invalid_value"}}`, EffortInconclusive},
+		{"message an object is malformed", `{"error":{"message":{},"param":"reasoning.effort","code":"invalid_value"}}`, EffortInconclusive},
+		{"message a bool is malformed", `{"error":{"message":true,"param":"output_config.effort","code":"unsupported_value"}}`, EffortInconclusive},
 		{"no message and a code that is not structured evidence", `{"error":{"param":"reasoning.effort","code":"400"}}`, EffortInconclusive},
 		{"no message and another param", `{"error":{"param":"max_tokens","code":"unsupported_value"}}`, EffortInconclusive},
 		{"no message and no param", `{"error":{"code":"unsupported_value"}}`, EffortInconclusive},
@@ -352,6 +355,53 @@ func TestEffortStructuredEvidenceWithoutMessage(t *testing.T) {
 			for _, c := range cases {
 				t.Run(pr.name+"/"+strconv.Itoa(status)+"/"+c.name, func(t *testing.T) {
 					res, reqs := probeEffort(t, g, pr, "medium", pr.okAuth(), pr.okTool(), reply{status: status, body: c.body})
+					if len(reqs) != 3 || res.Effort != c.want {
+						t.Fatalf("result = %+v, %d requests, want effort %q", res, len(reqs), c.want)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A typed param that names another field vetoes the effort reading of the message. Effort aliases
+// are effort fields for the veto but are not structured evidence.
+func TestEffortConflictingTypedParam(t *testing.T) {
+	const f3 = observedEffortError
+	cases := []struct {
+		name  string
+		param string // a JSON value, or "" to omit the key
+		code  string
+		msg   string
+		want  string
+	}{
+		{"param max_tokens with an effort-worded message", `"max_tokens"`, `"invalid_value"`, "invalid value for reasoning_effort", EffortInconclusive},
+		{"param stream with an effort-worded message", `"stream"`, `"invalid_value"`, "invalid value for reasoning_effort", EffortInconclusive},
+		{"param max_tokens with the observed F3 message", `"max_tokens"`, `"invalid_value"`, f3, EffortInconclusive},
+		{"param nested max_tokens", `"body.max_tokens"`, `"invalid_value"`, "invalid value for reasoning_effort", EffortInconclusive},
+		{"param max_tokens in other case with spaces", `"  Max_Tokens "`, `"invalid_value"`, "invalid value for reasoning_effort", EffortInconclusive},
+		{"param an unknown field", `"foo"`, `"invalid_value"`, "invalid value for reasoning_effort", EffortInconclusive},
+		{"param reasoning_effort with the observed F3 message", `"reasoning_effort"`, `"invalid_value"`, f3, EffortRejected},
+		{"param effort with the observed F3 message", `"effort"`, `"invalid_value"`, f3, EffortRejected},
+		{"param Reasoning_Effort padded with the observed F3 message", `" Reasoning_Effort "`, `null`, f3, EffortRejected},
+		{"param reasoning.effort with an effort-worded message", `"reasoning.effort"`, `"invalid_value"`, "invalid value for reasoning_effort", EffortRejected},
+		{"param null with the observed F3 message", `null`, `"invalid_value"`, f3, EffortRejected},
+		{"param empty string with the observed F3 message", `""`, `"invalid_value"`, f3, EffortRejected},
+		{"param absent with the observed F3 message", ``, `"invalid_value"`, f3, EffortRejected},
+		{"alias param is not structured evidence", `"reasoning_effort"`, `"unsupported_value"`, "bad", EffortInconclusive},
+		{"leaf param is not structured evidence", `"effort"`, `"unsupported_value"`, "bad", EffortInconclusive},
+	}
+	g := newEffortGateway(t)
+	for _, pr := range effortProtos {
+		for _, status := range []int{400, 422} {
+			for _, c := range cases {
+				t.Run(pr.name+"/"+strconv.Itoa(status)+"/"+c.name, func(t *testing.T) {
+					body := `{"error":{"message":` + jsonString(c.msg)
+					if c.param != "" {
+						body += `,"param":` + c.param
+					}
+					body += `,"code":` + c.code + `}}`
+					res, reqs := probeEffort(t, g, pr, "medium", pr.okAuth(), pr.okTool(), reply{status: status, body: body})
 					if len(reqs) != 3 || res.Effort != c.want {
 						t.Fatalf("result = %+v, %d requests, want effort %q", res, len(reqs), c.want)
 					}

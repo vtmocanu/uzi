@@ -3171,9 +3171,10 @@ source](./providers.md#use-a-provider-as-your-codex-source).
 that the gateway accepted this one request; it may ignore effort, or behave differently for another
 model, a run override or a subagent." and "No result certifies full compatibility with its engine."
 The effort line is `effort: <outcome> (<level>, model <model>)` with the outcome `accepted`,
-`rejected` or `inconclusive`, or `effort: not run — <reason>` with one of "authentication did not
-succeed", "Runtime default (no effort level is sent)", "this provider is tested only with an
-explicit level (pass --effort)" or "this gateway has no effort value to send for this level". A
+`rejected` or `inconclusive`, or `Effort check not run: <reason>` (the web's wording) with one of
+"authentication did not succeed", "Runtime default (no effort level is sent)", "this provider is
+tested only with an explicit level (pass --effort)" or "this gateway has no effort value to send for
+this level"; a reason the CLI does not know prints `Effort check not run: reason not recognised`. A
 server that predates the check prints `effort: not reported by this server`.
 
 `--effort <level>` (`low`, `medium`, `high`, `xhigh` or `max`) picks the level to check; any other

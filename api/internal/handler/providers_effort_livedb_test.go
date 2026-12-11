@@ -40,6 +40,9 @@ const (
 	// reach a response, an audit line or a log record.
 	effortSentinelPrefix = "zqsentinelzq"
 	effortSentinelList   = "zqlistsentinelzq"
+	// effortSentinelValue is the quoted value in the different-level control: a value that is not the
+	// level the Test sent.
+	effortSentinelValue = "zqvaluesentinelzq"
 )
 
 // effortGatewayReq is one request the fake gateway received.
@@ -552,24 +555,39 @@ func TestProviderTestEffortGatewayTextNeverLeaksLiveDB(t *testing.T) {
 
 	// A refusal that is not an effort refusal is inconclusive and just as silent.
 	gw.refuseEffort(http.StatusBadRequest, `{"error":{"type":"invalid_request_error","message":"`+effortSentinelPrefix+` something else failed"}}`)
-	inconclusive := decodeTestResult(t, bearerReqBody(s.f.router, http.MethodPost, testPathOf(userProvider), s.f.uzc, `{"effort":"medium"}`))
-	wantEffortCheck(t, "unrelated 400", inconclusive.EffortCheck, apitypes.ProviderEffortCheckDTO{Outcome: "inconclusive", Level: "medium", Model: "corp-haiku", Source: "requested"})
+	inconclusiveRec := bearerReqBody(s.f.router, http.MethodPost, testPathOf(userProvider), s.f.uzc, `{"effort":"medium"}`)
+	wantEffortCheck(t, "unrelated 400", decodeTestResult(t, inconclusiveRec).EffortCheck, apitypes.ProviderEffortCheckDTO{Outcome: "inconclusive", Level: "medium", Model: "corp-haiku", Source: "requested"})
 
+	// The observed shape with a quoted value that is not the level sent (F3 different-level control) is
+	// inconclusive, on both routes, and just as silent.
+	gw.refuseEffort(http.StatusBadRequest,
+		`{"error":{"type":"invalid_request_error","message":"`+effortSentinelPrefix+`exception - unsupported reasoning_effort value: '`+effortSentinelValue+`', expected one of ('`+effortSentinelList+`','high','low','off')"}}`)
+	diffUserRec := bearerReqBody(s.f.router, http.MethodPost, testPathOf(userProvider), s.f.uzc, `{"effort":"medium"}`)
+	diffAdminRec := s.adminDo(t, http.MethodPost, testRoute(op.ID), `{"effort":"medium"}`)
+	wantEffortCheck(t, "different-level user", decodeTestResult(t, diffUserRec).EffortCheck, apitypes.ProviderEffortCheckDTO{Outcome: "inconclusive", Level: "medium", Model: "corp-haiku", Source: "requested"})
+	wantEffortCheck(t, "different-level admin", decodeTestResult(t, diffAdminRec).EffortCheck, apitypes.ProviderEffortCheckDTO{Outcome: "inconclusive", Level: "medium", Model: "corp-haiku", Source: "requested"})
+
+	// Every response and the audit and log output (the admin_test line included) are scanned,
+	// case-insensitively, for every sentinel and both keys.
 	surfaces := map[string]string{
-		"user response":  userRec.Body.String(),
-		"admin response": adminRec.Body.String(),
-		"logs":           logs.String(),
+		"user response":                  userRec.Body.String(),
+		"admin response":                 adminRec.Body.String(),
+		"unrelated 400 response":         inconclusiveRec.Body.String(),
+		"different-level user response":  diffUserRec.Body.String(),
+		"different-level admin response": diffAdminRec.Body.String(),
+		"audit and log output":           logs.String(),
 	}
 	for name, text := range surfaces {
 		lower := strings.ToLower(text)
-		for _, secret := range []string{effortSentinelPrefix, effortSentinelList, strings.ToLower(testProviderKey), strings.ToLower(orgKey), "expected one of"} {
+		for _, secret := range []string{effortSentinelPrefix, effortSentinelList, effortSentinelValue, strings.ToLower(testProviderKey), strings.ToLower(orgKey), "expected one of"} {
 			if strings.Contains(lower, secret) {
 				t.Errorf("%s carries %q: %s", name, secret, text)
 			}
 		}
 	}
-	if len(auditEvents(logs, "admin_test")) != 1 {
-		t.Errorf("admin_test audit lines = %v, want exactly one", auditEvents(logs, "admin_test"))
+	// One admin_test line per admin Test: the observed-shape one and the different-level control.
+	if len(auditEvents(logs, "admin_test")) != 2 {
+		t.Errorf("admin_test audit lines = %v, want exactly two", auditEvents(logs, "admin_test"))
 	}
 }
 

@@ -248,6 +248,13 @@ var structuredCodes = map[string]bool{"unsupported_value": true, "unsupported_pa
 // form ("invalid value for the effort parameter", "... given the effort parameter") is not direct, as
 // its subject is whatever precedes the indicator. Nothing but "model" is ever exempt. A clause that is
 // only a non-effort field name also vetoes: the ". " split cut it off from the sentence it labels.
+//
+// Two body-level rules come before the clauses. A typed param that is a non-empty string and not an
+// effort field (max_tokens, stream, body.max_tokens) points the error at another field, so the body is
+// inconclusive whatever the message says; effort and reasoning_effort count as effort fields for that
+// veto only and are never structured evidence, which stays the exact effort path. A message that is
+// present but neither a string nor null is a malformed body and is inconclusive; an absent or null
+// message lets structured evidence stand alone.
 func effortRejected(body []byte, level, wire string) bool {
 	top, ok := rawObject(body)
 	if !ok {
@@ -265,10 +272,25 @@ func effortRejected(body []byte, level, wire string) bool {
 	if hasDisqualifier(strings.ToLower(code)) || hasDisqualifier(strings.ToLower(errType)) {
 		return false
 	}
-	evidence := effortPathSet[strings.ToLower(strings.TrimSpace(param))] && structuredCodes[strings.ToLower(strings.TrimSpace(code))]
+	// A typed param that names another field says the error is about that field, whatever the message
+	// words. An effort alias (reasoning_effort, effort) is an effort field for this veto only; it is
+	// not structured evidence below, which stays an exact path.
+	paramNorm := strings.ToLower(strings.TrimSpace(param))
+	if paramNorm != "" && !effortFieldSet[paramNorm] {
+		return false
+	}
+	evidence := effortPathSet[paramNorm] && structuredCodes[strings.ToLower(strings.TrimSpace(code))]
 
-	msg, hasMsg := rawString(e["message"])
-	if !hasMsg {
+	// An absent or null message leaves structured evidence to stand alone. A message that is present
+	// but not a string is a malformed body, so it is inconclusive.
+	var msg string
+	if rawMsg := bytes.TrimSpace(e["message"]); len(rawMsg) > 0 && !bytes.Equal(rawMsg, []byte("null")) {
+		m, ok := rawString(rawMsg)
+		if !ok {
+			return false
+		}
+		msg = m
+	} else {
 		return evidence
 	}
 	msg = strings.ToLower(msg)
